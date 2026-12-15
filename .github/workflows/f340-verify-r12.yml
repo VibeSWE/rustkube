@@ -1,0 +1,402 @@
+# DO NOT LAND: F-340 r12 branch-only verify (audit2 R11-1).
+# HEAD: fmt, xtask ci-fast, clippy (all targets; lib+bins), every slice
+# alone (+ the shipping binary), nextest of the touched crates + doctests,
+# the release shipping binary, the CRI gate, MSRV.
+name: F-340 verify r12
+
+on:
+  push:
+    branches:
+      - t3/rc17-f340-verify-r12*
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+  HEAD_REV: 0ac0ccfe6e4ad62a94daefa1dbc88168434aa028
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_REV }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with: { components: "clippy, rustfmt" }
+      - run: git log --oneline -10
+      - name: fmt (files this stack touches; base drift PR52-FMT is fixed separately)
+        run: |
+          cargo fmt --all -- --check > fmt.log 2>&1 || true
+          sed -n 's|^Diff in '"$PWD"'/\(.*\):[0-9]*:$|\1|p' fmt.log | sort -u > diffs.txt
+          git diff --name-only 9f336568d HEAD -- '*.rs' | sort -u > touched.txt
+          ours=$(comm -12 diffs.txt touched.txt)
+          if [ -n "$ours" ]; then echo "fmt diffs in stack files:"; echo "$ours"; exit 1; fi
+      - name: xtask lints
+        run: cargo xtask ci-fast
+      - name: clippy (lib + bins, no dev-dep feature unification)
+        run: >-
+          cargo clippy --locked -p rustkube-rt -p rk-kubelet -p rustkube-kubelet-rt -p rustkube-cri-client
+          --no-deps --lib --bins -- -D warnings
+      - name: clippy rustkube-server-single (cri)
+        run: >-
+          cargo clippy --locked -p rustkube-server-single --features cri
+          --no-deps --lib --tests -- -D warnings
+
+  slices:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_REV }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with: { components: "clippy" }
+      - name: every slice alone (clippy all targets + the shipping binary)
+        run: |
+          set -e
+          failed=0
+          for rev in ac6c131109152ad1ccb77ebd45c161d1bb6ff4cb 0ac0ccfe6e4ad62a94daefa1dbc88168434aa028; do
+            git checkout -q "$rev"
+            echo "::group::slice $(git log -1 --format='%h %s' "$rev")"
+            cargo clippy --locked -p rustkube-rt -p rk-kubelet -p rustkube-kubelet-rt -p rustkube-cri-client --no-deps --all-targets -- -D warnings || { echo "::endgroup::"; echo "CLIPPY FAILED $rev"; failed=1; continue; }
+            if git diff --name-only "$rev~1" "$rev" | grep -q '^crates/rustkube-server-single/'; then
+              cargo clippy --locked -p rustkube-server-single --features cri --no-deps --lib --tests -- -D warnings
+            fi
+            cargo check --locked -p rustkube --bin rustkube || { echo "::endgroup::"; echo "CHECK FAILED $rev"; failed=1; continue; }
+            echo "::endgroup::"
+            echo "OK $rev"
+          done
+          exit "$failed"
+
+  release-binary:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_REV }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - run: git log --oneline -1
+      - name: release shipping binary
+        run: cargo build --locked --release -p rustkube --bin rustkube
+      - run: ls -l target/release/rustkube
+
+  test-rt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_REV }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - name: nextest rustkube-rt + rustkube-kubelet-rt
+        run: |
+          set -o pipefail
+          cargo nextest run --locked --no-fail-fast --status-level skip --success-output immediate -p rustkube-rt -p rustkube-kubelet-rt 2>&1 | tee rt.log
+      - name: every new F-340 rt test ran and passed
+        if: always()
+        run: |
+          for t in f340_r4_9_a_synthesized_start_failure_is_start_error \
+                   f340_r3_4_a_launcher_never_spawned_leaves_the_container_created \
+                   f340_r3_9_a_pending_directory_keeps_a_shared_pid_sandbox_unknown \
+                   f340_r3_10_one_unknown_sandbox_never_blocks_the_others \
+                   f340_r2_9_an_unopenable_sandbox_directory_is_unknown_never_lost \
+                   f340_r2_9_an_unverifiable_shared_pid_namespace_is_unknown \
+                   f340_r2_10_one_unverifiable_sandbox_never_hides_the_others \
+                   f340_userns_check_tells_a_mismatch_from_a_failed_look \
+                   f340_inconclusive_pin_check_is_retryable_never_not_ready; do
+            grep -E "PASS .*::$t\$" rt.log || { echo "MISSING/FAILED: $t"; exit 1; }
+          done
+          if grep -E "skipped: this user reads mode-000" rt.log; then echo "EACCES not injectable"; exit 1; fi
+      - name: doctests
+        run: cargo test --doc --locked -p rustkube-rt -p rustkube-kubelet-rt
+
+  test-kubelet:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_REV }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - name: nextest rk-kubelet and rustkube-cri-client (lib + suite)
+        run: |
+          set -o pipefail
+          CI=true cargo nextest run --locked --no-fail-fast --status-level skip --success-output immediate -p rk-kubelet -p rustkube-cri-client 2>&1 | tee kubelet.log
+      - name: no failed, no skipped F-340 tmpfs test
+        if: always()
+        run: |
+          if grep -E "^\s+FAIL " kubelet.log; then exit 1; fi
+          if grep -E "skipped: /dev/shm is not tmpfs" kubelet.log; then exit 1; fi
+      - name: every new F-340 kubelet test ran and passed
+        if: always()
+        run: |
+          for unit in f340_r9_2_only_local_advancement_proves_nonissuance f340_r9_3_only_unissued_first_preparations_allow_a_never_sandbox; do
+            grep -E "PASS .*::$unit$" kubelet.log || exit 1
+          done
+          for t in f340_r11_1_debugger_proof \
+                   f340_r11_1_debugger_reboot \
+                   f340_r11_1_app_proof \
+                   f340_r11_1_app_reboot \
+                   f340_r11_1_late_debugger_reboot \
+                   f340_r11_1_late_app_reboot \
+                   f340_r11_1_failed_relist_reboot \
+                   f340_r11_1_pre_call_refusal_rolls_back \
+                   f340_r11_1_runtime_refusal_delays_retry \
+                   f340_r11_1_forced_init_keeps_prior_exit_and_duty \
+                   f340_r10_2_chain_round_trip_and_spend \
+                   f340_r10_2_higher_or_contradictory_evidence_never_proves_a_chain \
+                   f340_r10_1_image_marker_same_worker \
+                   f340_r10_1_image_marker_adoption \
+                   f340_r10_1_image_marker_live_sibling \
+                   f340_r10_1_current_replacement_owed \
+                   f340_r10_2_confirmed_refusal_preserves_chain_before_removal \
+                   f340_r10_2_local_debugger_preparations \
+                   f340_r10_2_issued_debugger_stays_spent \
+                   f340_r10_2_higher_unstarted_is_not_proof \
+                   f340_r10_3_loaded_repair_needs_sync \
+                   f340_r10_3_reread_repair_needs_sync \
+                   f340_r10_3_cut_before_repair_restores_spend \
+                   f340_r10_3_reopened_exit_waits_for_sync \
+                   f340_r10_3_acknowledged_exit_survives_cut \
+                   f340_r9_1_sidecar_listed_predecessor \
+                   f340_r9_1_sidecar_removed_predecessor \
+                   f340_r9_1_sidecar_missing_publication \
+                   f340_r9_1_sidecar_waits_for_live_sibling \
+                   f340_r9_2_rule_app_before_create \
+                   f340_r9_2_rule_init_before_create \
+                   f340_r9_2_rule_app_lost_reply \
+                   f340_r9_2_rule_init_lost_reply \
+                   f340_r9_3_never_first_without_sandbox \
+                   f340_r9_3_never_spent_without_sandbox \
+                   f340_r9_4_reopen_after_equal_retry \
+                   f340_r9_4_remove_only_after_repair \
+                   f340_r8_1_deferred_debugger_volatile \
+                   f340_r8_1_deferred_debugger_durable \
+                   f340_r8_2_previous_exit_cannot_restart_lost_app \
+                   f340_r8_2_previous_exit_cannot_restart_lost_init \
+                   f340_r8_3_refused_init_keeps_retry \
+                   f340_r8_3_checkpointed_init_keeps_retry \
+                   f340_r8_4_first_debugger_create \
+                   f340_r8_4_first_app_create \
+                   f340_r8_4_abort_after_create \
+                   f340_r8_4_lost_reply_never_replays \
+                   f340_r8_4_failed_spend_backs_off_before_first_launch \
+                   f340_r7_4_local_successor_spends_only_at_launch \
+                   f340_r7_1_second_recovery_keeps_debugger_exit \
+                   f340_r7_2_missing_app_finishes \
+                   f340_r7_2_runtime_unknown_app_finishes \
+                   f340_r7_2_missing_init_finishes \
+                   f340_r7_2_full_wipe_replays_an_eligible_init \
+                   f340_r7_2_completion_distinguishes_real_137 \
+                   f340_r7_3_forced_init_retained \
+                   f340_r7_3_forced_init_lost \
+                   f340_r7_4_cut_during_debugger_create \
+                   f340_r7_4_cut_during_app_create_after_log_floor \
+                   f340_r7_5_adapter_preserves_created_until_worker_cleanup \
+                   f340_r7_5_worker_retries_only_local_refusal \
+                   f340_r6_1_replacement_spent_before_the_next_listing \
+                   f340_r6_2_stale_created_app \
+                   f340_r6_2_stale_created_debugger \
+                   f340_r6_3_failed_removal_blocks_create \
+                   f340_r6_3_two_unstarted_debuggers \
+                   f340_r6_3_old_created_never_supersedes_exit \
+                   f340_r6_4_every_pre_stop_observation_is_durable \
+                   f340_r6_5_probe_uses_only_real_exit_codes \
+                   f340_r6_6_confirmed_success \
+                   f340_r6_6_delayed_success \
+                   f340_r6_3_retained_real_exit \
+                   f340_r6_3_retained_ambiguous_start \
+                   f340_r6_3_created_cannot_reset_a_used_debugger \
+                   f340_r6_6_only_pending_restarts_overlay_an_exit \
+                   f340_r3_1_an_observed_exit_survives_a_power_cut \
+                   f340_r3_2_a_failed_replacement_setup_never_reports_running \
+                   f340_r3_3_a_previous_exit_is_never_the_new_attempts \
+                   f340_r3_4_only_a_never_launched_start_is_retried \
+                   f340_r3_5_a_resize_restart_survives_a_lost_runtime \
+                   f340_r3_6_an_unknown_stop_is_replaced_even_after_a_clean_exit \
+                   f340_r3_6_a_forced_replacement_survives_the_exit_and_a_reload \
+                   f340_r3_7_damaged_history_never_strands_restartable_work \
+                   f340_r3_8_no_log_is_no_proof_a_debug_container_never_ran \
+                   f340_r3_11_a_container_restart_policy_overrides_the_pods \
+                   f340_r3_12_a_failed_history_write_keeps_the_mandatory_stop \
+                   f340_r3_13_256_init_containers_then_the_app \
+                   f340_r3_13_a_large_pod_history_always_fits \
+                   f340_r4_1_an_absent_directory_reruns \
+                   f340_r4_1_a_crash_before_the_seed_stays_fresh \
+                   f340_r4_1_an_rc16_directory_never_reruns \
+                   f340_r4_1_a_tmpfs_directory_never_reruns \
+                   f340_r4_1_an_absent_directory_is_fresh_across_reopens \
+                   f340_r4_1_an_rc16_directory_is_never_fresh \
+                   f340_r4_1_a_tmpfs_store_is_never_fresh \
+                   f340_r4_1_only_a_readable_fresh_marker_is_fresh \
+                   f340_r4_2_a_generated_terminal_phase_starts_nothing \
+                   f340_r4_3_a_sidecar_never_stalls_a_full_wipe \
+                   f340_r4_4_a_durable_exit_converges_after_a_lost_publication \
+                   f340_r4_5_a_lost_start_listing_keeps_a_siblings_exit \
+                   f340_r4_6_a_failed_flush_publishes_nothing \
+                   f340_r4_8_a_created_retry_is_never_recovered_as_lost \
+                   f340_r4_8_an_unstarted_orphan_keeps_its_retry \
+                   f340_r4_10_a_failed_replacement_keeps_the_obligation \
+                   f340_r4_11_a_resize_stop_is_never_repeated \
+                   f340_r4_12_an_unknown_never_init_never_authorizes_the_app \
+                   f340_r4_13_a_restart_all_rule_is_a_restart \
+                   f340_r4_14_history_framing_is_never_charged \
+                   f340_r4_14_opaque_rows_are_charged_whole \
+                   f340_r4_15_damaged_history_holds_a_completed_init \
+                   f340_r5_matrix_a_running_never_container_is_never_restarted \
+                   f340_r5_matrix_published_exits_by_policy \
+                   f340_r5_a_counted_lost_attempt_is_never_seeded_as_an_exit \
+                   f340_r6_decision_and_hint_flags_round_trip_and_default_clear \
+                   f340_r5_8_a_failed_probe_is_never_fresh \
+                   f340_r5_1_a_retried_payload_runs_once \
+                   f340_r5_2_an_always_service_gets_its_sandbox \
+                   f340_r5_3_a_created_debugger_keeps_its_first_start \
+                   f340_r5_4_a_pre_adoption_relist_is_kept \
+                   f340_r5_5_a_created_replacement_never_finalizes \
+                   f340_r5_6_an_unknown_init_ignores_its_rules \
+                   f340_r5_7_an_older_record_never_hides_a_durable_exit \
+                   f340_r5_8_a_failed_probe_never_replays \
+                   f340_r4_a_the_first_status_is_reconciled \
+                   f340_r4_b_a_published_status_is_only_a_hint \
+                   f340_r4_c_a_lost_attempt_is_counted_once \
+                   f340_power_cut_history_comes_from_the_published_status_not_logs \
+                   f340_r2_1_a_partly_initialized_never_pod_runs_nothing_again \
+                   f340_r2_2_a_failed_sandbox_creation_keeps_the_published_history \
+                   f340_r2_3_a_newer_completed_attempt_wins_over_an_older_one \
+                   f340_r2_4_a_crash_during_recovery_keeps_the_pod_uncertain \
+                   f340_r2_5_a_newer_file_is_never_overwritten \
+                   f340_r2_6_a_running_app_stopped_with_its_stale_sandbox_is_replaced \
+                   f340_r2_7_a_start_is_recorded_before_it_is_issued \
+                   f340_r2_8_an_ambiguous_start_keeps_the_real_exit \
+                   a_crash_during_recovery_keeps_the_pods_uncertain \
+                   a_damaged_file_is_set_aside_and_bound_pods_become_uncertain \
+                   a_newer_file_is_never_applied_or_overwritten \
+                   an_unreadable_file_is_never_taken_as_empty \
+                   f340_corrupt_history_restarts_onfailure_work_and_reports \
+                   f340_history_survives_a_kubelet_crash_between_release_and_start; do
+            grep -E "PASS .*::$t\$" kubelet.log || { echo "MISSING/FAILED: $t"; exit 1; }
+          done
+      - name: repeat the two controlled recovery cases on the same executable
+        run: |
+          set -euo pipefail
+          suite=$(cargo test --locked -p rk-kubelet --test suite --no-run --message-format=json | jq -r 'select(.reason == "compiler-artifact" and .target.name == "suite" and .executable != null) | .executable')
+          test -x "$suite"
+          sha256sum "$suite"
+          for i in $(seq 1 60); do
+            "$suite" --exact f340_r5::f340_r5_a_counted_lost_attempt_is_never_seeded_as_an_exit f340_r6::f340_r5_5_a_created_replacement_never_finalizes > repeat.log || { cat repeat.log; exit 1; }
+            grep -q '2 passed; 0 failed' repeat.log || { cat repeat.log; exit 1; }
+          done
+          echo "60/60 controlled pairs passed"
+          for i in $(seq 1 15); do
+            "$suite" f340_r7:: > repeat-r7.log || { cat repeat-r7.log; exit 1; }
+            grep -q '12 passed; 0 failed' repeat-r7.log || { cat repeat-r7.log; exit 1; }
+          done
+          echo "15/15 r7 sets passed"
+          for i in $(seq 1 15); do
+            "$suite" f340_r8:: > repeat-r8.log || { cat repeat-r8.log; exit 1; }
+            grep -q '10 passed; 0 failed' repeat-r8.log || { cat repeat-r8.log; exit 1; }
+          done
+          echo "15/15 r8 sets passed"
+          for i in $(seq 1 15); do
+            "$suite" f340_r9:: > repeat-r9.log || { cat repeat-r9.log; exit 1; }
+            grep -q '11 passed; 0 failed' repeat-r9.log || { cat repeat-r9.log; exit 1; }
+          done
+          echo "15/15 r9 sets passed"
+          for i in $(seq 1 15); do
+            "$suite" f340_r10:: > repeat-r10.log || { cat repeat-r10.log; exit 1; }
+            grep -q '12 passed; 0 failed' repeat-r10.log || { cat repeat-r10.log; exit 1; }
+          done
+          echo "15/15 r10 sets passed"
+          for i in $(seq 1 15); do
+            "$suite" f340_r11:: > repeat-r11.log || { cat repeat-r11.log; exit 1; }
+            grep -q '13 passed; 0 failed' repeat-r11.log || { cat repeat-r11.log; exit 1; }
+          done
+          echo "15/15 r11 sets passed"
+          for i in $(seq 1 15); do
+            "$suite" f340_r12:: > repeat-r12.log || { cat repeat-r12.log; exit 1; }
+            grep -q '10 passed; 0 failed' repeat-r12.log || { cat repeat-r12.log; exit 1; }
+          done
+          echo "15/15 r12 sets passed"
+          for i in $(seq 1 15); do
+            "$suite" f340_r3_12_a_failed_history_write_keeps_the_mandatory_stop > repeat-r312.log || { cat repeat-r312.log; exit 1; }
+            grep -q '1 passed; 0 failed' repeat-r312.log || { cat repeat-r312.log; exit 1; }
+          done
+          echo "15/15 adjusted R3-12 fixture passed"
+      - name: doctests rk-kubelet
+        run: cargo test --doc --locked -p rk-kubelet -p rustkube-cri-client
+
+  cri-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { side: head, rev: "0ac0ccfe6e4ad62a94daefa1dbc88168434aa028", expect: pass }
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ matrix.rev }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -2
+      - name: F340-R2-11 CRI gate (${{ matrix.side }})
+        run: |
+          set +e
+          cargo nextest run --locked --no-fail-fast -p rustkube-server-single --features cri \
+            -E 'test(cri_staging_gate_refuses_before_create_container_through_the_server)' > cri.log 2>&1
+          rc=$?
+          set -e
+          grep -nE "^\s+(PASS|FAIL|TIMEOUT) |panicked|durable checkpoint|Summary" cri.log | head -20
+          tail -30 cri.log
+          if [ "${{ matrix.expect }}" = pass ]; then
+            test $rc -eq 0 && grep -qE "PASS .*cri_staging_gate_refuses_before_create_container_through_the_server" cri.log
+          else
+            test $rc -ne 0 && grep -q "the CRI kubelet opened no durable checkpoint directory" cri.log
+          fi
+
+  msrv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_REV }}" }
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: MSRV check of the touched crates
+        run: cargo check --locked -p rustkube-rt -p rk-kubelet -p rustkube-kubelet-rt -p rustkube-cri-client --all-targets
