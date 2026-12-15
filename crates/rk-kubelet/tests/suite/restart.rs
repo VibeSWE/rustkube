@@ -1344,17 +1344,32 @@ async fn f336_failed_post_start_stop_is_sent_before_shutdown_returns() {
     let next = Kubelet::new(h.deps(), h.config.clone()).expect("kubelet");
     h.kubelet = next;
     h.kubelet.start().await.expect("restart");
-    // Past the grace (virtual time): the runtime's deadline SIGKILLs it.
-    wait_until("runtime deadline kill", Duration::from_secs(4000), || {
-        !h.ops_matching("sigkill").is_empty() && !app_running(&h, &uid)
-    })
-    .await;
+    // Past the grace (virtual time): the runtime's deadline SIGKILLs attempt
+    // 0. Its exit, not "no app running": the restart policy replaces it at
+    // once with attempt 1, whose own postStart fails the same way.
+    let sent = h.ops_matching("stop app#0 grace=");
     assert_eq!(
-        h.ops_matching("stop app#0 grace=").len(),
+        sent.len(),
         1,
         "stopped once, by the request the stopping kubelet sent: {:?}",
         h.rt.op_names()
     );
+    let sent_at = sent[0].at;
+    let grace: u64 = sent[0]
+        .op
+        .trim_start_matches("stop app#0 grace=")
+        .trim_end_matches('s')
+        .parse()
+        .expect("grace");
+    wait_until(
+        "runtime deadline kill of app#0",
+        Duration::from_secs(4000),
+        || h.op_index("exited app#0 code=137").is_some(),
+    )
+    .await;
+    let first_at = |prefix: &str| h.ops_matching(prefix).first().map(|o| o.at - sent_at);
+    let killed = first_at("sigkill").expect("SIGKILL by the runtime deadline");
+    let exited = first_at("exited app#0 code=137").expect("exit");
     // restartPolicy Always: the exit is restarted.
     wait_until(
         "restarted per restartPolicy",
@@ -1362,6 +1377,21 @@ async fn f336_failed_post_start_stop_is_sent_before_shutdown_returns() {
         || h.op_index("start app#1").is_some(),
     )
     .await;
+    let restarted = first_at("start app#1").expect("start app#1");
+    eprintln!(
+        "F336-2 virtual timings from the stop request (grace {grace}s): \
+         sigkill +{killed:?}, exited app#0 +{exited:?}, start app#1 +{restarted:?}"
+    );
+    assert!(
+        killed >= Duration::from_secs(grace) && killed < Duration::from_secs(grace + 1),
+        "the runtime deadline fires at the grace: {killed:?}"
+    );
+    assert_eq!(
+        h.ops_matching("stop app#0 grace=").len(),
+        1,
+        "{:?}",
+        h.rt.op_names()
+    );
     h.kubelet.shutdown().await;
 }
 
