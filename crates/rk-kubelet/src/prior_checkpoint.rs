@@ -169,6 +169,8 @@ enum FileState {
 struct Inner {
     entries: BTreeMap<String, Sections>,
     /// A failed synchronized write may have installed a different body.
+    /// Opening or rereading a visible file proves neither that its rename
+    /// was synchronized nor that it will survive a power loss.
     /// Only a successful whole-file replacement clears this under the lock.
     rewrite_required: bool,
     state: FileState,
@@ -415,6 +417,8 @@ fn encode_marker(uids: &BTreeSet<String>) -> String {
 
 /// The outcome of reading both files.
 struct Read {
+    /// Even a valid, empty checkpoint may be an unsynchronized replacement.
+    loaded_history: bool,
     entries: BTreeMap<String, Sections>,
     state: FileState,
     uncertain: BTreeSet<String>,
@@ -424,6 +428,7 @@ struct Read {
 
 fn read_files(store: &CheckpointDir) -> Read {
     let mut read = Read {
+        loaded_history: false,
         entries: BTreeMap::new(),
         state: FileState::Ready,
         uncertain: BTreeSet::new(),
@@ -445,7 +450,10 @@ fn read_files(store: &CheckpointDir) -> Read {
     match store.load_classified(PRIOR_FILE) {
         Loaded::Missing => {}
         Loaded::Body(raw) => match decode(&raw) {
-            Ok(e) => read.entries = e,
+            Ok(e) => {
+                read.entries = e;
+                read.loaded_history = true;
+            }
             Err(_newer_or_corrupt) => {
                 read.state = FileState::NeedsRecovery;
                 read.aside = true;
@@ -482,7 +490,7 @@ impl PriorCheckpoint {
         let inventory = read_inventory(&store);
         let mut inner = Inner {
             entries: read.entries,
-            rewrite_required: false,
+            rewrite_required: read.loaded_history,
             state: read.state,
             aside_pending: read.aside,
             uncertain: read.uncertain,
@@ -616,6 +624,7 @@ impl PriorCheckpoint {
                 format!("{PRIOR_FILE} is unreadable: nothing is written until it is read"),
             ));
         }
+        g.rewrite_required = read.loaded_history;
         g.entries = read.entries;
         g.uncertain = read.uncertain;
         g.state = read.state;
@@ -639,7 +648,7 @@ impl PriorCheckpoint {
     }
 
     /// Durably replaces pod `uid`'s history with `recs` (none: removes it).
-    /// Unchanged history writes nothing unless a failed write needs repair.
+    /// Unchanged history writes nothing after successful synchronization.
     ///
     /// # Errors
     /// As [`Self::record_section`].
@@ -663,7 +672,7 @@ impl PriorCheckpoint {
     }
 
     /// Durably replaces pod `uid`'s container journal with `entries` (none:
-    /// removes it). Unchanged entries write nothing unless repairing a failed write.
+    /// removes it). Unchanged entries write nothing after synchronization.
     ///
     /// # Errors
     /// As [`Self::record_section`].
@@ -694,7 +703,7 @@ impl PriorCheckpoint {
 
     /// Durably replaces section `tag` of pod `uid` with `lines` (an empty
     /// slice clears it); the pod's other sections are kept. Unchanged lines
-    /// write nothing unless repairing a failed write. Lines are opaque.
+    /// write nothing after synchronization. Lines are opaque.
     ///
     /// # Errors
     /// A line holding a raw `\n`, a whitespace or control `tag`, an opaque
