@@ -5127,7 +5127,7 @@ impl<E: KubeletEnv> Worker<E> {
         };
         let _advanced = e.observe(&Observed::of(cur));
         let live = matches!(e.current.phase, Phase::Running | Phase::Unknown);
-        let _changed = e.mark_replace(forced);
+        let _changed = forced && false;
         live && self.persist_journal().is_ok()
     }
 
