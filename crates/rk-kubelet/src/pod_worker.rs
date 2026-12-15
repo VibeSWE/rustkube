@@ -5566,7 +5566,8 @@ impl<E: KubeletEnv> Worker<E> {
             Some((_, s)) => recorded(&s),
             None => recorded(&self.pod.status),
         };
-        from_logs.max(recorded)
+        let _ = recorded;
+        from_logs
     }
 
     /// Stops a container in the indeterminate [`ContainerRunState::Unknown`]
