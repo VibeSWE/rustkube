@@ -1963,8 +1963,7 @@ impl<E: KubeletEnv> Worker<E> {
             return Box::pin(self.finish_without_sandbox()).await;
         }
         Box::pin(self.maybe_refresh_volumes()).await;
-        let mut groups = self.containers().await?;
-        self.reconcile_journal(&groups)?;
+        let mut groups = self.observe(true).await?;
         Box::pin(self.adopt_and_verify(&groups)).await;
         self.confirm_lost_starts(&groups);
         let resize = Box::pin(self.sync_resize(&groups)).await;
@@ -2023,12 +2022,10 @@ impl<E: KubeletEnv> Worker<E> {
         resize_killed: bool,
     ) -> Result<HashMap<String, Incarnations>> {
         if resize_killed {
-            groups = self.containers().await?;
-            self.reconcile_journal(&groups)?;
+            groups = self.observe(true).await?;
         }
         if Box::pin(self.kill_for_restart(&groups)).await {
-            groups = self.containers().await?;
-            self.reconcile_journal(&groups)?;
+            groups = self.observe(true).await?;
         }
         Ok(groups)
     }
@@ -2050,10 +2047,9 @@ impl<E: KubeletEnv> Worker<E> {
         if self.st.resize_in_progress.is_none() {
             return;
         }
-        if let Ok(after) = self.containers().await {
-            // F340-R4-5: merged whole before it decides anything.
-            self.reconcile_entries(&after);
-            let _pending = self.persist_journal().is_err();
+        // F340-R4-5: merged whole and durable before it decides anything
+        // ([`Self::observe`]).
+        if let Ok(after) = self.observe(true).await {
             if self.all_actuated(&after) {
                 self.st.resize_in_progress = None;
                 let msg = resize_message("Pod resize completed", &self.pod, "");
@@ -3661,13 +3657,43 @@ impl<E: KubeletEnv> Worker<E> {
         }
     }
 
-    async fn containers(&self) -> Result<HashMap<String, Incarnations>> {
-        let rt = &self.sh.deps.runtime;
+    /// F340-R5-4 (coordinator r6 (A)): the one observation funnel. Every
+    /// successful runtime listing this worker takes while the pod may still
+    /// start anything is merged **whole** into the journal (every record,
+    /// the garbage past the two newest incarnations included; advance only,
+    /// lost attempts recovered and completed regular init containers
+    /// synthesized: [`Self::reconcile_entries`]) and durably written
+    /// **before** this returns: no status, predicate, probe cleanup or
+    /// garbage collection ever acts on a listing that is not durable.
+    /// Garbage is removed only after that write, and only with `collect`
+    /// (never before a sandbox was attempted: F-330 lists read-only then).
+    /// `Err` (the listing or the write failed): the caller decides nothing
+    /// from it. Before the journal is loaded nothing is merged
+    /// ([`Self::ensure_journal`] reconciles its own listing).
+    ///
+    /// Outside it, by design: admission's [`Self::has_existing_runtime_state`]
+    /// (no journal exists yet; it decides only admission), and the
+    /// termination paths (`kill_attempt`, [`Self::cleanup`],
+    /// [`Self::wait_logs_drained`], teardown), after which the pod never
+    /// starts anything again.
+    async fn observe(&mut self, collect: bool) -> Result<HashMap<String, Incarnations>> {
+        let rt = Arc::clone(&self.sh.deps.runtime);
         let list = rt.list_containers(Some(&self.uid)).await?;
-        self.st.kill_marks.retain(&list);
+        if collect {
+            self.st.kill_marks.retain(&list);
+        }
+        if self.st.journal_ready {
+            self.journal_merge(&list);
+        }
         let (groups, garbage) = group_containers(list);
-        for id in garbage {
-            let _gc = rt.remove_container(&id).await.is_err();
+        if self.st.journal_ready {
+            self.reconcile_entries(&groups);
+            self.persist_journal()?;
+        }
+        if collect {
+            for id in garbage {
+                let _gc = rt.remove_container(&id).await.is_err();
+            }
         }
         Ok(groups)
     }
@@ -4934,8 +4960,7 @@ impl<E: KubeletEnv> Worker<E> {
             Box::pin(self.write_status(false)).await?;
             return Ok(Outcome::Continue);
         }
-        let groups = self.containers().await?;
-        self.reconcile_journal(&groups)?;
+        let _groups = self.observe(true).await?;
         // Held containers are what keeps the sandbox away: reported here,
         // as no start path sees them.
         let held: Vec<String> = self
@@ -5601,15 +5626,6 @@ impl<E: KubeletEnv> Worker<E> {
                 }
             }
         }
-    }
-
-    /// F-340: advances the journal from the runtime's records and recovers
-    /// every attempt intended or running that the runtime holds no record of
-    /// (exited `255` / `Unknown`); durably written. Err: nothing is decided
-    /// this sync (retried).
-    fn reconcile_journal(&mut self, groups: &HashMap<String, Incarnations>) -> Result<()> {
-        self.reconcile_entries(groups);
-        self.persist_journal()
     }
 
     /// F-340 rule 1: merges a reliable runtime listing into the journal
@@ -7168,31 +7184,23 @@ impl<E: KubeletEnv> Worker<E> {
     async fn generate_status(&mut self, terminating: bool) -> Result<v1::PodStatus> {
         self.st.term_pending = false;
         let observed = self.st.sandbox_attempted || self.kubelet_disruption().is_some();
-        let groups = if observed {
-            self.containers().await?
-        } else {
-            HashMap::new()
-        };
         // F-340 rule 1: the listing behind this status is merged into the
-        // journal (and fsynced) before the status is built; a failed write
-        // stays pending (the next one retries). F-330: before any sandbox
-        // was attempted the runtime is still listed read-only, so a
-        // container it no longer has is reported as gone; one it lists
-        // stays unobserved until adoption; a failed listing leaves every
-        // container unobserved.
-        let listing = if observed {
-            Some(groups.clone())
+        // journal and durable before the status is built
+        // ([`Self::observe`]). F-330: before any sandbox was attempted the
+        // runtime is still listed read-only, so a container it no longer
+        // has is reported as gone; one it lists stays unobserved until
+        // adoption; a failed listing leaves every container unobserved.
+        let (groups, listing) = if observed {
+            let g = self.observe(true).await?;
+            (g.clone(), Some(g))
         } else {
-            self.list_groups().await.ok()
+            (HashMap::new(), self.observe(false).await.ok())
         };
         if self.st.journal_ready {
-            if let Some(l) = listing.as_ref() {
-                self.reconcile_entries(l);
-            }
             // F340-R4-6: nothing is published from evidence that is not
-            // durable: the journal (this listing, and anything an earlier
-            // failed write left pending in memory) is written first, and a
-            // failed write publishes nothing (retried).
+            // durable: anything an earlier failed write left pending in
+            // memory is written first, and a failed write publishes
+            // nothing (retried).
             self.persist_journal()?;
         }
         let unobserved =
