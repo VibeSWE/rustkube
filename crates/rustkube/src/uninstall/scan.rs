@@ -168,7 +168,7 @@ pub fn stray_pids(exes: &[PathBuf], runtime_cgroups: &[PathBuf]) -> Vec<u32> {
     };
     let ids: Vec<(u64, u64)> = exes
         .iter()
-        .filter_map(|e| std::fs::metadata(e).ok())
+        .filter_map(|e| std::fs::symlink_metadata(e).ok())
         .filter(std::fs::Metadata::is_file)
         .map(|m| {
             use std::os::unix::fs::MetadataExt as _;

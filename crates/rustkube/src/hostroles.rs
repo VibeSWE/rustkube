@@ -321,6 +321,8 @@ pub struct Roles {
     pub agent: Option<UnitSettings>,
     /// The agent runtime unit is present.
     pub agent_rt: bool,
+    /// Effective runtime settings from the same fragment and drop-ins.
+    pub runtime: Option<UnitSettings>,
     /// F-324 R9-9: each present unit's unit file text as [`discover`]
     /// read it (through its checked `read`), by unit name: reused, never
     /// read again.
@@ -379,7 +381,10 @@ pub fn discover(
         match u.name.as_str() {
             SERVER_UNIT => roles.server = Some(settings),
             AGENT_UNIT => roles.agent = Some(settings),
-            AGENT_RT_UNIT => roles.agent_rt = true,
+            AGENT_RT_UNIT => {
+                roles.agent_rt = true;
+                roles.runtime = Some(settings);
+            }
             _ => {}
         }
     }
