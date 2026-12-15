@@ -2737,6 +2737,7 @@ name = "rustkube-server-single"
 version = "0.0.1"
 dependencies = [
  "bytes",
+ "flate2",
  "http",
  "http-body",
  "http-body-util",
@@ -2771,6 +2772,7 @@ dependencies = [
  "rk-crypto-kms",
  "rk-csi-local",
  "rk-csi-node",
+ "rk-dns-wire",
  "rk-informer",
  "rk-kubelet",
  "rk-kubelet-streaming",
@@ -2802,6 +2804,7 @@ dependencies = [
  "tonic",
  "tower-service",
  "zeroize",
+ "zstd",
 ]
 
 [[package]]

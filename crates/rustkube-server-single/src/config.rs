@@ -528,6 +528,13 @@ pub struct ServerConfig {
     /// (`--no-coredns` clears it; needs the controllers and either the
     /// in-process agent or joining workers: HA voters / agent join).
     pub coredns: bool,
+    /// Cluster DNS serving mode (`--dns-mode`): stock `kube-system/coredns`
+    /// pod add-on (default) or in-process `rk-dns-wire` server fed by shared
+    /// `Service` and `EndpointSlice` informers.
+    pub dns_mode: crate::dns::DnsMode,
+    /// Optional explicit UDP/TCP bind address for [`crate::dns::DnsMode::InProcess`]
+    /// (`--in-process-dns-bind`; defaults to `(<cluster-dns-ip>, 53)`).
+    pub in_process_dns_bind: Option<SocketAddr>,
     /// Transport the in-process HPA controller reads the metrics APIs
     /// through (`None`: authenticated mTLS HTTPS against the server's own
     /// API listener as `system:rk-controller-manager`, so aggregated
@@ -967,6 +974,8 @@ impl ServerConfig {
             resolv_conf: PathBuf::from(DEFAULT_RESOLV_CONF),
             enable_controllers: true,
             coredns: true,
+            dns_mode: crate::dns::DnsMode::CoreDns,
+            in_process_dns_bind: None,
             hpa_metrics: None,
             enable_proxy: true,
             enable_metrics_api: false,
