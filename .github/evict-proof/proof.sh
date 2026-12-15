@@ -9,7 +9,10 @@
 # logs) is a 512 MiB ext4 loop filesystem (-m 0: available == free) made on the runner and bound into rkn2 before the
 # agent starts. Effective settings come from the agent kubelet's /configz, read through the API server's node proxy
 # (fallback: a kube-apiserver-kubelet-client cert minted from the ha-pki CA); filesystem stats from its /stats/summary.
-# Order (one agent, restarted between phases):
+# Sides: NEG wave5 bfc9373d9; POS = eviction-A r2 head (params.env, HELD until audit2 r2 OK).
+# Order (one agent, restarted between phases; A, 3a, C, F, D, E):
+#   3a the agent unit exactly as install-service wrote it, once (RUSTKUBE_AGENT_ARGS empty, real token file), 20 s
+#        evict_installed_unit_as_written_info  its state + journal (service.rs:243 --join/--token-file vs agent parse_args)
 #   A  no flags: join; configz thresholds; /stats/summary nodefs/imagefs vs df of the loop fs
 #        evict_defaults_configz              [AGENT-EVICTION-FLAGS] evictionHard == the upstream Linux defaults
 #                                            (memory.available<100Mi nodefs.available<10% nodefs.inodesFree<5%
@@ -24,6 +27,13 @@
 #      then the loop fs is filled to ~11% free
 #        evict_hard5_no_diskpressure_at_11pct [AGENT-EVICTION-FLAGS] DiskPressure stays False for 150 s (sampled every
 #                                            10 s; free space recorded)
+#   F  repeated/duplicate --eviction-hard (upstream map-flag semantics), the fs still at ~11% free
+#        evict_hard_duplicate_key_last_wins_no_diskpressure [AGENT-EVICTION-R1-02]
+#                                            --eviction-hard=imagefs.available<15%,imagefs.available<5%: configz
+#                                            evictionHard {imagefs 5%} (last value wins) and no DiskPressure for 150 s
+#        evict_hard_repeated_flags_merge_configz [AGENT-EVICTION-R1-02]
+#                                            --eviction-hard=imagefs.available<5% --eviction-hard=nodefs.available<5%:
+#                                            configz evictionHard has both
 #   D  RUSTKUBE_AGENT_ARGS="" (defaults), the fs still at ~11% free
 #        evict_default_diskpressure_at_11pct [AGENT-EVICTION-FLAGS] DiskPressure True within 240 s (imagefs 15% crossed);
 #                                            a control on NEG (both sides use the defaults here)
@@ -44,7 +54,7 @@ MNT=/var/lib/rk-evict-fs; IMG=$W/agent-data.img
 FLAGS1="--eviction-hard=imagefs.available<5%,nodefs.available<5% --eviction-minimum-reclaim=imagefs.available=10%,nodefs.available=10%"
 BAD="--eviction-hard=nodefs.available<abc"
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/evict.log"; }
-case_line() { local t=""; [ "$2" = INFO ] || [ "${1%_info}" != "$1" ] || t="[AGENT-EVICTION-FLAGS] "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
+case_line() { local t=""; [ "$2" = INFO ] || [ "${1%_info}" != "$1" ] || t="[${CASE_TAG:-AGENT-EVICTION-FLAGS}] "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
 note() { echo "NOTE $*" | tee -a "$O/cases.txt"; }
 die() { log "SETUP FAILED: $*"; exit 4; }
 in_node() { echo "[$1] $2" >>"$O/commands.txt"; ssh -o BatchMode=yes -o ConnectTimeout=10 "$1" 'sudo -n bash -euo pipefail -s' <<<"$2"; }
@@ -128,19 +138,38 @@ fi
 note "loop fs: $LOOP ${LOOPWHY:+($LOOPWHY)} $(df -h --output=source,size,avail "$MNT" 2>/dev/null | tail -1)"
 
 # ------------------------------------------------------------------------------------------------- agent units
-log "[3] agent units on $AG (install-service --agent + drop-in; flags via RUSTKUBE_AGENT_ARGS)"
+log "[3] agent units on $AG (install-service --agent; once as written, then the drop-in; flags via RUSTKUBE_AGENT_ARGS)"
 BASE="--server https://$SIP:6443 --ca-cert /etc/rustkube/pki/ca.crt --bootstrap-token $BT --node-name $AG --node-ip $AIP --cni-bin-dir /opt/rk-cni/bin"
 set_args() { printf 'RUSTKUBE_AGENT_ARGS="%s"\n' "$BASE${1:+ $1}" >"$RA/etc/rustkube/rustkube.env"; chmod 0600 "$RA/etc/rustkube/rustkube.env"; }
-set_args ""
-in_node "$AG" "echo unused | install -m 0600 /dev/stdin /etc/rustkube/join-token; T=\$(mktemp -d)
+# 3a: the agent unit exactly as install-service wrote it (service.rs:243 ExecStart: rustkube agent --join URL --token-file
+# /etc/rustkube/join-token --data-dir /var/lib/rustkube-agent $RUSTKUBE_AGENT_ARGS), RUSTKUBE_AGENT_ARGS empty, the join
+# token file holding the same real bootstrap token the drop-in passes, so a failure can only come from the command line.
+# (Token written from the runner, never on an in_node command line: commands.txt is uploaded.)
+printf 'RUSTKUBE_AGENT_ARGS=""\n' >"$RA/etc/rustkube/rustkube.env"; chmod 0600 "$RA/etc/rustkube/rustkube.env"
+(umask 077; printf '%s\n' "$BT" >"$RA/etc/rustkube/join-token")
+in_node "$AG" "T=\$(mktemp -d)
   rustkube install-service --agent --join https://$SIP:6443 --unit-dir \$T --no-start >/dev/null 2>&1 || true
   test -s \$T/rustkube-agent.service && test -s \$T/rustkube-agent-rt.service
   install -m 0644 \$T/rustkube-agent.service \$T/rustkube-agent-rt.service /etc/systemd/system/
-  install -d /etc/systemd/system/rustkube-agent.service.d
-  printf '%s\n' '[Service]' 'EnvironmentFile=/etc/rustkube/rustkube.env' 'ExecStart=' 'ExecStart=/usr/local/bin/rustkube agent --data-dir $ADD \$RUSTKUBE_AGENT_ARGS' \
-    >/etc/systemd/system/rustkube-agent.service.d/rk-evict.conf
+  grep -h '^ExecStart=' /etc/systemd/system/rustkube-agent.service
   systemctl daemon-reload; systemctl enable --quiet rustkube-agent-rt.service rustkube-agent.service
   systemctl start rustkube-agent-rt.service rustkube-agent.service" >"$O/$AG-install-agent.log" 2>&1 || { cat "$O/$AG-install-agent.log"; die "agent units"; }
+[ "$(tr -d ' \n' <"$RA/etc/rustkube/join-token")" = "$BT" ] && note "unit as written: /etc/rustkube/join-token holds the bootstrap token after install-service"
+sleep 20
+aw_st=$(in_node "$AG" "systemctl is-active rustkube-agent.service" 2>/dev/null); aw_nr=$(in_node "$AG" "systemctl show -p NRestarts --value rustkube-agent.service" 2>/dev/null)
+aw_es=$(grep -m1 '^ExecStart=' "$O/$AG-install-agent.log" | sed "s/$BT/<token>/g" | cut -c1-220)
+in_node "$AG" "journalctl -u rustkube-agent.service --no-pager -o cat | grep -v '^\\(Started\\|Stopped\\|Starting\\|Stopping\\) ' | tail -n 5" >"$O/$AG-unit-as-written.journal" 2>&1
+aw_j=$(grep -iE 'unrecognized|invalid|error|usage' "$O/$AG-unit-as-written.journal" | tail -n 1 | sed "s/$BT/<token>/g" | cut -c1-240)
+[ -z "$aw_j" ] && [ "$aw_st" = active ] && [ "$aw_nr" = 0 ] && aw_j=started
+[ -z "$aw_j" ] && aw_j="no error line; last: $(tail -n 1 "$O/$AG-unit-as-written.journal" | sed "s/$BT/<token>/g" | cut -c1-200)"
+case_line evict_installed_unit_as_written_info INFO "install-service --agent unit as written (${aw_es:-ExecStart not captured}; RUSTKUBE_AGENT_ARGS empty; real token file): $aw_st, NRestarts $aw_nr after 20 s; journal: '$aw_j' (source: service.rs:243 ExecStart vs agent.rs parse_args, no --join/--token-file arms at edec658ec; F-323 / AGENT-EVICTION-R1-04, counted [F-323] once install-service r10 lands)"
+in_node "$AG" "systemctl stop rustkube-agent.service; systemctl reset-failed rustkube-agent.service 2>/dev/null || true" >/dev/null 2>&1
+# 3b: the drop-in (as kta-proof) for every leg below
+set_args ""
+in_node "$AG" "install -d /etc/systemd/system/rustkube-agent.service.d
+  printf '%s\n' '[Service]' 'EnvironmentFile=/etc/rustkube/rustkube.env' 'ExecStart=' 'ExecStart=/usr/local/bin/rustkube agent --data-dir $ADD \$RUSTKUBE_AGENT_ARGS' \
+    >/etc/systemd/system/rustkube-agent.service.d/rk-evict.conf
+  systemctl daemon-reload; systemctl start rustkube-agent-rt.service rustkube-agent.service" >>"$O/$AG-install-agent.log" 2>&1 || { cat "$O/$AG-install-agent.log"; die "agent drop-in"; }
 cond() { rk get node "$AG" -o "jsonpath={.status.conditions[?(@.type==\"$1\")].status}" 2>/dev/null || true; }
 node_ready() { [ "$(cond Ready)" = True ]; }
 until_true 400 node_ready || die "worker $AG not Ready"
@@ -229,6 +258,34 @@ else
   if [ "$ds" = False ] && [[ "$seen" != *T* ]]; then case_line evict_hard5_no_diskpressure_at_11pct PASS "$w"
   else case_line evict_hard5_no_diskpressure_at_11pct FAIL "$w (want no DiskPressure)"; fi
 fi
+
+# ------------------------------------------------------------------------------------------------- F: repeated / duplicate keys
+DUP="--eviction-hard=imagefs.available<15%,imagefs.available<5%"
+log "[F] duplicate key in one value: $DUP"
+restart_agent "$DUP"; sleep 15
+up=no; agent_stays_up && until_true 120 node_ready && up=yes
+c=$(evict_cfg); jl=$(journal_new | grep -iE 'unrecognized flag|invalid --eviction' | head -n 1 | cut -c1-260)
+wantd='hard={"imagefs.available":"5%"}'
+if [ "$up" != yes ]; then
+  CASE_TAG=AGENT-EVICTION-R1-02 case_line evict_hard_duplicate_key_last_wins_no_diskpressure FAIL "RUSTKUBE_AGENT_ARGS += $DUP: agent did not start (unit '$(active)', NRestarts $(nrestarts)); journal: ${jl:-none}"
+elif [ "$LOOP" != yes ] || [ "$FILLED" != yes ]; then
+  case_line evict_hard_duplicate_key_last_wins_no_diskpressure_info INFO "NOT_COVERED (no filled loop fs: ${LOOPWHY:-fill failed}); configz (via $VIA) ${c:-unreadable}"
+else
+  seen=""; t0=$(date +%s)
+  while [ $(( $(date +%s) - t0 )) -lt 150 ]; do seen+="$(cond DiskPressure | cut -c1) "; sleep 10; done
+  ds=$(cond DiskPressure)
+  w="RUSTKUBE_AGENT_ARGS += $DUP at ~11% free: configz (via $VIA) ${c%% reclaim=*}; DiskPressure samples (10 s, 150 s) [$seen] now '$ds'; $(dfa); /stats/summary $(fsstats)"
+  if [ "${c%% reclaim=*}" = "$wantd" ] && [ "$ds" = False ] && [[ "$seen" != *T* ]]; then CASE_TAG=AGENT-EVICTION-R1-02 case_line evict_hard_duplicate_key_last_wins_no_diskpressure PASS "$w"
+  else CASE_TAG=AGENT-EVICTION-R1-02 case_line evict_hard_duplicate_key_last_wins_no_diskpressure FAIL "$w (want $wantd, last value wins as upstream, and no DiskPressure)"; fi
+fi
+REP="--eviction-hard=imagefs.available<5% --eviction-hard=nodefs.available<5%"
+log "[F] two signals across repeated flags: $REP"
+restart_agent "$REP"; sleep 15
+up=no; agent_stays_up && until_true 120 node_ready && up=yes
+c=$(evict_cfg); jl=$(journal_new | grep -iE 'unrecognized flag|invalid --eviction' | head -n 1 | cut -c1-260)
+wantr='hard={"imagefs.available":"5%","nodefs.available":"5%"}'
+if [ "$up" = yes ] && [ "${c%% reclaim=*}" = "$wantr" ]; then CASE_TAG=AGENT-EVICTION-R1-02 case_line evict_hard_repeated_flags_merge_configz PASS "RUSTKUBE_AGENT_ARGS += $REP: configz (via $VIA) ${c%% reclaim=*}"
+else CASE_TAG=AGENT-EVICTION-R1-02 case_line evict_hard_repeated_flags_merge_configz FAIL "RUSTKUBE_AGENT_ARGS += $REP: up '$up', configz (via $VIA) '${c:-unreadable}' (want $wantr); journal: ${jl:-none}"; fi
 
 # ------------------------------------------------------------------------------------------------- D: defaults at 11% free
 log "[D] defaults again, fs at ~11% free"

@@ -1,7 +1,7 @@
 # evict-proof: release-binary NEG/POS pair for AGENT-EVICTION-FLAGS (`rustkube agent` accepts the kubelet --eviction-* flags,
 # carries them into its effective kubelet config, and rejects invalid values) on a fresh 1-voter HA + one joined worker
 # (booted nspawn nodes) whose whole data dir sits on a 512 MiB loop ext4 filled to ~11% free for the DiskPressure legs.
-# Landing evidence only, never qualifying. Cases: .github/evict-proof/proof.sh. Params: .github/evict-proof/params.env.
+# Counted tags [AGENT-EVICTION-FLAGS] and [AGENT-EVICTION-R1-02]. Landing evidence only, never qualifying. Cases: .github/evict-proof/proof.sh. Params: .github/evict-proof/params.env.
 name: evict-proof
 on:
   push:
@@ -127,7 +127,7 @@ jobs:
               return d
           neg, pos = load(sys.argv[1]), load(sys.argv[2])
           CONTROLS = {"evict_defaults_configz", "evict_default_diskpressure_at_11pct"}
-          print("| case | tag | neg (wave5 3e4072398) | pos (r1 edec658ec) | pair |\n|---|---|---|---|---|")
+          print("| case | tag | neg (wave5 bfc9373d9) | pos (eviction-A r2) | pair |\n|---|---|---|---|---|")
           bad = 0
           for c in sorted(set(neg) | set(pos)):
               (n, tn), (p, tp) = neg.get(c, ("-", "-")), pos.get(c, ("-", "-"))
