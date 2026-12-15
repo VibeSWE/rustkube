@@ -101,6 +101,7 @@
 //!   from storage before the next routing decision), never stale.
 
 pub(crate) mod client;
+pub mod imported_trust;
 pub mod proxy;
 pub(crate) mod remote;
 pub mod resolver;
@@ -259,6 +260,33 @@ pub struct AggregationConfig {
     /// ever dialing: the front-proxy client certificate is never presented
     /// over an unverified TLS connection.
     pub allow_insecure_skip_tls_verify: bool,
+    /// MIGRATE-METRICS-APISERVICE: told once per `(name, uid)` whenever an
+    /// `insecureSkipTLSVerify: true` `APIService` the server policy refuses
+    /// is dialed anyway under its migration import record
+    /// ([`imported_trust`]), and once per invalid record; servers log it.
+    pub notice: Option<NoticeSink>,
+}
+
+/// Receives [`AggregationNotice`]s ([`AggregationConfig::notice`]).
+pub type NoticeSink = Arc<dyn Fn(&AggregationNotice) + Send + Sync>;
+
+/// `APIService` name → client TLS of its spec (and whether unverified TLS
+/// was allowed for it).
+type TlsCache = BTreeMap<String, (APIServiceSpec, bool, Arc<ClientTls>)>;
+
+/// An operator-relevant aggregation event ([`AggregationConfig::notice`]).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AggregationNotice {
+    /// `name` (uid `uid`) is dialed with unverified TLS because the
+    /// migration import recorded it ([`imported_trust::REMEDY`] ends that).
+    ImportedInsecureAllowed {
+        /// `APIService` name.
+        name: String,
+        /// Its `metadata.uid`.
+        uid: String,
+    },
+    /// An import record that does not parse (it grants nothing).
+    InvalidImportRecord(String),
 }
 
 impl core::fmt::Debug for AggregationConfig {
@@ -321,6 +349,7 @@ impl AggregationConfig {
             requestheader_uid_headers: vec![REMOTE_UID.to_owned()],
             requestheader_extra_headers_prefix: vec![REMOTE_EXTRA_PREFIX.to_owned()],
             allow_insecure_skip_tls_verify: true,
+            notice: None,
         }
     }
 
@@ -397,6 +426,13 @@ impl AggregationConfig {
     #[must_use]
     pub const fn with_allow_insecure_skip_tls_verify(mut self, allow: bool) -> Self {
         self.allow_insecure_skip_tls_verify = allow;
+        self
+    }
+
+    /// Installs the [`AggregationConfig::notice`] sink.
+    #[must_use]
+    pub fn with_notice(mut self, f: impl Fn(&AggregationNotice) + Send + Sync + 'static) -> Self {
+        self.notice = Some(Arc::new(f));
         self
     }
 
@@ -666,8 +702,14 @@ pub(crate) struct AggregationState {
     /// takes the install lock.
     #[cfg(test)]
     before_install: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
-    /// `APIService` name → client TLS of its spec.
-    tls: Mutex<BTreeMap<String, (APIServiceSpec, Arc<ClientTls>)>>,
+    /// `APIService` name → client TLS of its spec (and whether unverified
+    /// TLS was allowed for it).
+    tls: Mutex<TlsCache>,
+    /// The migration import records last read from storage
+    /// ([`imported_trust`]).
+    imported: RwLock<Arc<imported_trust::ImportedInsecure>>,
+    /// Notices already given ([`AggregationConfig::notice`]).
+    noticed: Mutex<BTreeSet<AggregationNotice>>,
     /// `APIService` name → last fetched documents.
     docs: Mutex<BTreeMap<String, Docs>>,
     /// The last reconcile error.
@@ -706,6 +748,8 @@ impl AggregationState {
             #[cfg(test)]
             before_install: Mutex::new(None),
             tls: Mutex::new(BTreeMap::new()),
+            imported: RwLock::new(Arc::default()),
+            noticed: Mutex::new(BTreeSet::new()),
             docs: Mutex::new(BTreeMap::new()),
             last_error: Mutex::new(None),
         }
@@ -773,11 +817,20 @@ impl AggregationState {
             .insert(name);
     }
 
-    /// The (cached) client TLS of `a`.
+    /// The (cached) client TLS of `a`. Unverified TLS is allowed when the
+    /// server allows it, or when the migration import recorded `a` with its
+    /// current uid ([`imported_trust::ImportedInsecure::permits`]).
     fn tls_for(&self, a: &APIService) -> ApiResult<Arc<ClientTls>> {
+        let imported = !self.cfg.allow_insecure_skip_tls_verify
+            && self
+                .imported
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .permits(a);
+        let allow = self.cfg.allow_insecure_skip_tls_verify || imported;
         let mut g = self.tls.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((spec, t)) = g.get(&a.metadata.name) {
-            if spec == &a.spec {
+        if let Some((spec, allowed, t)) = g.get(&a.metadata.name) {
+            if spec == &a.spec && *allowed == allow {
                 return Ok(Arc::clone(t));
             }
         }
@@ -785,10 +838,46 @@ impl AggregationState {
             &a.spec,
             &self.cfg.proxy_client_cert_chain,
             &self.cfg.proxy_client_key,
-            self.cfg.allow_insecure_skip_tls_verify,
+            allow,
         )?);
-        g.insert(a.metadata.name.clone(), (a.spec.clone(), Arc::clone(&t)));
+        g.insert(
+            a.metadata.name.clone(),
+            (a.spec.clone(), allow, Arc::clone(&t)),
+        );
+        drop(g);
+        if imported {
+            self.notify(&AggregationNotice::ImportedInsecureAllowed {
+                name: a.metadata.name.clone(),
+                uid: a.metadata.uid.clone(),
+            });
+        }
         Ok(t)
+    }
+
+    /// Replaces the import records ([`imported_trust`]).
+    fn set_imported(&self, records: imported_trust::ImportedInsecure) {
+        for why in &records.invalid {
+            self.notify(&AggregationNotice::InvalidImportRecord(why.clone()));
+        }
+        *self
+            .imported
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::new(records);
+    }
+
+    /// Gives `n` to [`AggregationConfig::notice`] once per process.
+    fn notify(&self, n: &AggregationNotice) {
+        let Some(sink) = &self.cfg.notice else {
+            return;
+        };
+        let fresh = self
+            .noticed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(n.clone());
+        if fresh {
+            sink(n);
+        }
     }
 
     fn docs_of(&self, a: &APIService) -> Docs {
@@ -1537,6 +1626,9 @@ where
             Ok(s) => s,
             Err(e) => return Err(st.invalidate_routes(e).await),
         };
+        if let Err(e) = self.load_imported_insecure(st, None).await {
+            return Err(st.invalidate_routes(e).await);
+        }
         for a in services.iter().filter(|a| a.spec.service.is_some()) {
             let check = Box::pin(self.check_remote(st, a)).await;
             if let Err(e) = Box::pin(self.write_available(a, &check)).await {
@@ -1548,6 +1640,27 @@ where
             guard.disarm();
         }
         published
+    }
+
+    /// Reads the migration import records ([`imported_trust`]) at `at` (or
+    /// the latest revision) into `st`.
+    async fn load_imported_insecure(
+        &self,
+        st: &AggregationState,
+        at: Option<Revision>,
+    ) -> ApiResult<()> {
+        if st.cfg.allow_insecure_skip_tls_verify {
+            // Every `insecureSkipTLSVerify` APIService is dialed anyway.
+            return Ok(());
+        }
+        let (entries, _) = self
+            .list_entries(imported_trust::IMPORTED_INSECURE_PREFIX, at)
+            .await
+            .map_err(|e| ApiError::store(crate::error::gr(GROUP, "apiservices"), "", &e))?;
+        st.set_imported(imported_trust::ImportedInsecure::from_entries(
+            entries.iter().map(|e| (e.key.as_ref(), e.value.as_ref())),
+        ));
+        Ok(())
     }
 
     /// Upstream `autoregister` + `crdregistration`: a local `APIService` per
@@ -2009,6 +2122,12 @@ where
                     ));
                 }
             };
+            // The import records at the listing's revision: a route is
+            // built from the registrations and the records of one snapshot.
+            if let Err(e) = self.load_imported_insecure(st, Some(rev)).await {
+                st.invalidate_sync();
+                return Err(e);
+            }
             let settled = st.writes_in_flight.load(Ordering::SeqCst) == 0;
             match self.publish_listed(st, &services, rev.get(), epoch) {
                 Publication::Installed => {
