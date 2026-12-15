@@ -390,6 +390,10 @@ struct SnapSend {
     acked: u64,
     sent: u64,
     idle: u32,
+    /// Offset already fast-retransmitted on a duplicate ACK, cleared on
+    /// progress, reset, or idle timeout so out-of-order in-flight chunks do
+    /// not trigger repeated full-window replays.
+    dup_retransmitted: Option<u64>,
 }
 
 impl SnapSend {
@@ -400,6 +404,7 @@ impl SnapSend {
             self.blob = Arc::clone(src);
             self.acked = 0;
             self.sent = 0;
+            self.dup_retransmitted = None;
         }
     }
 }
@@ -1198,6 +1203,7 @@ impl RaftNode {
                         acked: 0,
                         sent: 0,
                         idle: 0,
+                        dup_retransmitted: None,
                     });
                 }
             }
@@ -2874,6 +2880,7 @@ impl RaftNode {
             acked: 0,
             sent: 0,
             idle: 0,
+            dup_retransmitted: None,
         });
         self.pump_snapshot(to);
     }
@@ -2937,6 +2944,7 @@ impl RaftNode {
                 if s.idle >= limit {
                     s.sent = s.acked;
                     s.idle = 0;
+                    s.dup_retransmitted = None;
                     let newer_on_disk = meta.is_some_and(|m| m.index > s.blob.index)
                         && src.is_none_or(|b| b.index < meta.map_or(0, |m| m.index));
                     if newer_on_disk {
@@ -2972,6 +2980,7 @@ impl RaftNode {
         if reject {
             s.acked = 0;
             s.sent = 0;
+            s.dup_retransmitted = None;
             // Restart from the newest eligible snapshot, never keep re-streaming a stale
             // (e.g. oversized) blob the receiver refuses.
             let newer_on_disk = self.snap_meta.is_some_and(|m| m.index > s.blob.index)
@@ -2995,14 +3004,20 @@ impl RaftNode {
             // its partial buffer): rewind the stream to what it really has.
             s.acked = next;
             s.sent = next;
+            s.dup_retransmitted = None;
         } else if next == s.acked && next < s.sent {
-            // Duplicate acknowledgement below our send high-water mark: rewind to
-            // retransmit from the acknowledged offset.
-            s.sent = next;
+            // Deduplicate fast retransmits at the same acknowledged offset so
+            // subsequent out-of-order chunks in the window do not trigger
+            // repeated full-window replays before progress or idle timeout.
+            if s.dup_retransmitted != Some(next) {
+                s.dup_retransmitted = Some(next);
+                s.sent = next;
+            }
         } else {
             // Advancing partial acknowledgement: preserve the send high-water mark
             // so already in-flight chunks are not needlessly retransmitted.
             s.acked = next;
+            s.dup_retransmitted = None;
         }
         self.pump_snapshot(from);
     }

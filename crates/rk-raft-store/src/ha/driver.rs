@@ -182,12 +182,26 @@ impl<T: RaftTransport, K: RaftClock> HaDriver<T, K> {
         self.next_tick.saturating_sub(self.clock.now_ms())
     }
 
+    /// Refreshes the replica's monotonic clock and fires any overdue election /
+    /// heartbeat ticks BEFORE stepping client requests or inbound peer messages,
+    /// ensuring neither stale clock reads nor post-heartbeat overdue tick bursts
+    /// can violate opt-in leader lease bounds.
+    fn advance_clock_and_due_ticks(&mut self) {
+        let now = self.clock.now_ms();
+        self.replica.set_now_ms(now);
+        if now >= self.next_tick {
+            let behind = (now - self.next_tick) / self.tick_ms + 1;
+            // After a long stall, fire a bounded burst instead of hundreds of ticks.
+            for _ in 0..behind.min(4) {
+                self.replica.tick();
+            }
+            self.next_tick = now + self.tick_ms;
+        }
+    }
+
     /// A client request.
     pub fn submit(&mut self, id: ReqId, req: Request) {
-        // Always refresh the monotonic clock BEFORE evaluating any read or
-        // non-mutating proposal outcome so a stalled event loop never reads a
-        // stale timestamp from the previous `poll()`.
-        self.replica.set_now_ms(self.clock.now_ms());
+        self.advance_clock_and_due_ticks();
         // Reads never need WAL v3 capability; writes check the lock-free transport
         // generation so `TlsTransport.inner.peers` is never locked on steady-state submits.
         if !matches!(req, Request::Read) {
@@ -213,6 +227,7 @@ impl<T: RaftTransport, K: RaftClock> HaDriver<T, K> {
 
     /// One inbound peer message.
     pub fn on_message(&mut self, m: Message) {
+        self.advance_clock_and_due_ticks();
         self.replica.step(m);
     }
 
@@ -244,17 +259,8 @@ impl<T: RaftTransport, K: RaftClock> HaDriver<T, K> {
 
     /// Runs due ticks, advances the replica, sends its messages; returns the rest.
     pub fn poll(&mut self, ckpts: &mut dyn CheckpointStore) -> DriverOutput {
-        let now = self.clock.now_ms();
-        self.replica.set_now_ms(now);
+        self.advance_clock_and_due_ticks();
         self.maybe_refresh_wal_v3();
-        if now >= self.next_tick {
-            let behind = (now - self.next_tick) / self.tick_ms + 1;
-            // After a long stall, fire a bounded burst instead of hundreds of ticks.
-            for _ in 0..behind.min(4) {
-                self.replica.tick();
-            }
-            self.next_tick = now + self.tick_ms;
-        }
         let mut ready = self.replica.advance(ckpts);
         for m in ready.messages.drain(..) {
             self.transport.send(m);

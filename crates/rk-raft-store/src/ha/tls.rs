@@ -1059,14 +1059,25 @@ fn sender_loop(inner: &Inner, to: NodeId, q: &PeerQueue) {
                 Ok((d, cap)) => {
                     inner.counters.connects.fetch_add(1, Ordering::Relaxed);
                     backoff = cfg.backoff_min;
-                    // Only publish negotiated capabilities if the peer was not
-                    // re-addressed while this handshake was in flight.
-                    if q.addr_gen.load(Ordering::Acquire) == generation {
-                        let prev = q.wal_v3.swap(cap.wal_v3, Ordering::Release);
-                        q.zstd.store(cap.zstd, Ordering::Release);
-                        if prev != cap.wal_v3 {
-                            inner.wal_v3_gen.fetch_add(1, Ordering::Release);
+                    // Hold `q.addr` across generation validation and capability
+                    // publication so a concurrent `set_peer` (which also holds
+                    // `q.addr` while incrementing the generation and clearing
+                    // capabilities) can never interleave and have stale
+                    // capabilities published onto the replacement endpoint.
+                    let accepted = {
+                        let a = lock(&q.addr);
+                        if a.1 == generation {
+                            let prev = q.wal_v3.swap(cap.wal_v3, Ordering::Release);
+                            q.zstd.store(cap.zstd, Ordering::Release);
+                            if prev != cap.wal_v3 {
+                                inner.wal_v3_gen.fetch_add(1, Ordering::Release);
+                            }
+                            true
+                        } else {
+                            false
                         }
+                    };
+                    if accepted {
                         conn = Some(d);
                     } else {
                         close_dialed(d);

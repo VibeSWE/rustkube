@@ -1576,11 +1576,13 @@ impl MvccCacher {
 
         drop(snap);
 
-        // 1. History first: push all revisions under a single ring write lock,
-        //    deferring atomic `core.floor` publication until after `core.current`
-        //    exposes the new head so readers never observe `floor > head`.
+        // 1. History + Snapshot + Floor publication: keep `core.ring` write-locked
+        //    until `core.current` and `core.floor` are both published so no
+        //    concurrent historical reader can observe a ring floor beyond the
+        //    currently visible head snapshot.
         let now = self.now();
-        let (floor, forced, evicted) = {
+        let next = Arc::new(Snapshot { rev: rev_u64, tree });
+        let (floor, prev_floor, forced, evicted) = {
             let mut ring = write(&core.ring);
             let before = ring.forced_evictions();
             let mut floor = 0u64;
@@ -1590,33 +1592,18 @@ impl MvccCacher {
                     StagedRev::Batch(ds) => ring.push_batch_at(ds.clone(), now),
                 };
             }
-            (
-                floor,
-                ring.forced_evictions().saturating_sub(before),
-                ring.evicted_bytes(),
-            )
-        };
+            let forced = ring.forced_evictions().saturating_sub(before);
+            let evicted = ring.evicted_bytes();
 
-        // 2. Publish final snapshot atomically with secondary index.
-        let next = Arc::new(Snapshot { rev: rev_u64, tree });
-        match &core.index {
-            Some(ix) => {
-                let mut ix = write(ix);
-                let mut range_idx = 0usize;
-                for rev_stage in &staged {
-                    match rev_stage {
-                        StagedRev::Single(d) => {
-                            let slice = w
-                                .label_ranges
-                                .get(range_idx)
-                                .copied()
-                                .flatten()
-                                .and_then(|(lo, hi)| w.label_flat.get(lo..hi));
-                            range_idx += 1;
-                            ix.apply_slice(d.key(), d.cur.as_deref(), slice);
-                        }
-                        StagedRev::Batch(ds) => {
-                            for d in ds {
+            // 2. Publish final snapshot atomically with secondary index while
+            //    `ring` stays write-locked (lock order: ring -> index -> current).
+            match &core.index {
+                Some(ix) => {
+                    let mut ix = write(ix);
+                    let mut range_idx = 0usize;
+                    for rev_stage in &staged {
+                        match rev_stage {
+                            StagedRev::Single(d) => {
                                 let slice = w
                                     .label_ranges
                                     .get(range_idx)
@@ -1626,18 +1613,29 @@ impl MvccCacher {
                                 range_idx += 1;
                                 ix.apply_slice(d.key(), d.cur.as_deref(), slice);
                             }
+                            StagedRev::Batch(ds) => {
+                                for d in ds {
+                                    let slice = w
+                                        .label_ranges
+                                        .get(range_idx)
+                                        .copied()
+                                        .flatten()
+                                        .and_then(|(lo, hi)| w.label_flat.get(lo..hi));
+                                    range_idx += 1;
+                                    ix.apply_slice(d.key(), d.cur.as_deref(), slice);
+                                }
+                            }
                         }
                     }
+                    *write(&core.current) = next;
                 }
-                *write(&core.current) = next;
+                None => *write(&core.current) = next,
             }
-            None => *write(&core.current) = next,
-        }
+            let prev_floor = core.floor.swap(floor, Ordering::AcqRel);
+            (floor, prev_floor, forced, evicted)
+        };
         w.reset_label_scratch();
 
-        // Publish the updated ring floor only after `core.current` exposes
-        // `rev_u64`, so concurrent readers cannot see a floor beyond the head.
-        let prev_floor = core.floor.swap(floor, Ordering::AcqRel);
         if floor > prev_floor {
             lock(&core.pins).prune_overlay_below(floor);
             core.note_history_evicted(floor, evicted);

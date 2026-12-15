@@ -1314,6 +1314,7 @@ impl<S: BlockStore> WalWriter<S> {
         let hs0 = first_job.hard_state;
         for (idx, job) in jobs.iter().enumerate() {
             if self.needs_hard_state(job)
+                || (job.entries.is_empty() && job.reset.is_none())
                 || (idx > 0
                     && (job.reset.is_some()
                         || job.hard_state.term != hs0.term

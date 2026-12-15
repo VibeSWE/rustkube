@@ -4270,14 +4270,21 @@ async fn recv_dra(subs: &mut Option<Box<DraSubs>>) -> Option<DraEvent> {
 
 type PendingPodMap = HashMap<String, HashMap<String, Arc<PodObject>>>;
 
+#[derive(Debug, Default)]
+struct PendingPodInner {
+    pods: PendingPodMap,
+    rv: RvTracker,
+    key_buf: String,
+}
+
 /// Compact concurrent map of currently pending (unassigned, non-terminating,
-/// non-terminal) pods maintained synchronously at Pod informer ingestion so
-/// `preempt_report` and `failure_report` freshness checks reflect committed
-/// informer state immediately (even while the scheduler event loop has a
-/// backlog) without retaining bound/running pods in memory.
+/// non-terminal) pods maintained synchronously at Pod informer ingestion with
+/// the same [`RvTracker`] admission, tombstone, and RV-floor semantics as
+/// [`SchedulerCore`] so `preempt_report` and `failure_report` freshness checks
+/// reflect committed informer state immediately without retaining bound pods.
 #[derive(Clone, Debug, Default)]
 struct PendingPodStore {
-    inner: Arc<std::sync::RwLock<PendingPodMap>>,
+    inner: Arc<std::sync::RwLock<PendingPodInner>>,
 }
 
 impl PendingPodStore {
@@ -4286,44 +4293,54 @@ impl PendingPodStore {
             .inner
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.get(namespace).and_then(|ns| ns.get(name)).cloned()
+        guard
+            .pods
+            .get(namespace)
+            .and_then(|ns| ns.get(name))
+            .cloned()
     }
 
-    fn is_stale_same_uid(existing: &Pod, incoming: &Pod) -> bool {
-        if existing.metadata.uid != incoming.metadata.uid {
-            return false;
-        }
-        match (
-            existing.metadata.resource_version.parse::<u64>(),
-            incoming.metadata.resource_version.parse::<u64>(),
-        ) {
-            (Ok(cur), Ok(next)) => next < cur,
-            _ => false,
-        }
+    fn seal(&self, list_rv: &str) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.rv.seal(list_rv);
     }
 
-    /// Applies an informer event at ingestion. Bound, terminating, terminal,
-    /// and deleted pods are removed immediately with zero heap allocations so
-    /// retained memory scales only with pending pods.
+    /// Applies an informer event at ingestion using [`RvTracker`] admission.
+    /// Bound, terminating, terminal, and deleted pods are removed immediately
+    /// without heap allocations so retained `Pod` payloads scale only with
+    /// pending pods.
     fn apply(&self, event: &InformerEvent<PodObject>) {
         let mut guard = self
             .inner
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let PendingPodInner { pods, rv, key_buf } = &mut *guard;
         match event {
             InformerEvent::Deleted(obj) => {
                 let p = &obj.0;
+                key_buf.clear();
+                write_pod_key(key_buf, p);
+                let admitted = rv.admit_delete(
+                    key_buf.as_str(),
+                    &p.metadata.uid,
+                    &p.metadata.resource_version,
+                );
+                if key_buf.capacity() > KEY_BUF_MAX_CAPACITY {
+                    *key_buf = String::new();
+                }
+                if !admitted {
+                    return;
+                }
                 let ns = p.metadata.namespace.as_str();
                 let name = p.metadata.name.as_str();
-                if let Some(ns_map) = guard.get_mut(ns) {
-                    let should_remove = ns_map.get(name).is_some_and(|cur| {
-                        p.metadata.uid.is_empty() || cur.0.metadata.uid == p.metadata.uid
-                    });
-                    if should_remove {
-                        ns_map.remove(name);
+                if let Some(ns_map) = pods.get_mut(ns) {
+                    if ns_map.remove(name).is_some() {
                         if ns_map.is_empty() {
-                            guard.remove(ns);
-                            Self::maybe_shrink_outer(&mut guard);
+                            pods.remove(ns);
+                            Self::maybe_shrink_outer(pods);
                         } else {
                             Self::maybe_shrink_inner(ns_map);
                         }
@@ -4334,34 +4351,42 @@ impl PendingPodStore {
             | InformerEvent::Resync(obj)
             | InformerEvent::Modified { new: obj, .. } => {
                 let p = &obj.0;
+                key_buf.clear();
+                write_pod_key(key_buf, p);
+                let admitted = rv.admit_upsert(
+                    key_buf.as_str(),
+                    &p.metadata.uid,
+                    &p.metadata.resource_version,
+                );
+                if key_buf.capacity() > KEY_BUF_MAX_CAPACITY {
+                    *key_buf = String::new();
+                }
+                if !admitted {
+                    return;
+                }
                 let ns = p.metadata.namespace.as_str();
                 let name = p.metadata.name.as_str();
                 if is_assigned(p) || p.metadata.deletion_timestamp.is_some() || is_terminal(p) {
-                    if let Some(ns_map) = guard.get_mut(ns) {
-                        let stale = ns_map
-                            .get(name)
-                            .is_some_and(|cur| Self::is_stale_same_uid(&cur.0, p));
-                        if !stale && ns_map.remove(name).is_some() {
+                    if let Some(ns_map) = pods.get_mut(ns) {
+                        if ns_map.remove(name).is_some() {
                             if ns_map.is_empty() {
-                                guard.remove(ns);
-                                Self::maybe_shrink_outer(&mut guard);
+                                pods.remove(ns);
+                                Self::maybe_shrink_outer(pods);
                             } else {
                                 Self::maybe_shrink_inner(ns_map);
                             }
                         }
                     }
-                } else if let Some(ns_map) = guard.get_mut(ns) {
+                } else if let Some(ns_map) = pods.get_mut(ns) {
                     if let Some(slot) = ns_map.get_mut(name) {
-                        if !Self::is_stale_same_uid(&slot.0, p) {
-                            *slot = Arc::clone(obj);
-                        }
+                        *slot = Arc::clone(obj);
                     } else {
                         ns_map.insert(name.to_owned(), Arc::clone(obj));
                     }
                 } else {
                     let mut ns_map = HashMap::new();
                     ns_map.insert(name.to_owned(), Arc::clone(obj));
-                    guard.insert(ns.to_owned(), ns_map);
+                    pods.insert(ns.to_owned(), ns_map);
                 }
             }
         }
@@ -4375,12 +4400,13 @@ impl PendingPodStore {
             .inner
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(ns_map) = guard.get_mut(ns) {
+        let pods = &mut guard.pods;
+        if let Some(ns_map) = pods.get_mut(ns) {
             if ns_map.get(name).is_some_and(|p| p.0.metadata.uid == uid) {
                 ns_map.remove(name);
                 if ns_map.is_empty() {
-                    guard.remove(ns);
-                    Self::maybe_shrink_outer(&mut guard);
+                    pods.remove(ns);
+                    Self::maybe_shrink_outer(pods);
                 } else {
                     Self::maybe_shrink_inner(ns_map);
                 }
@@ -4516,8 +4542,10 @@ impl StorelessInformers {
         }
     }
 
-    fn seal_pods<K: Clock>(&self, core: &mut SchedulerCore<K>) {
-        core.seed_pods(&[], self.pods.initial_dispatch_rv().unwrap_or_default());
+    fn seal_pods<K: Clock>(&self, core: &mut SchedulerCore<K>, pending_pods: &PendingPodStore) {
+        let rv = self.pods.initial_dispatch_rv().unwrap_or_default();
+        pending_pods.seal(rv);
+        core.seed_pods(&[], rv);
     }
 }
 
@@ -4605,6 +4633,7 @@ async fn drain_initial_pods(
     core: &mut SchedulerCore<TokioClock>,
     infs: &StorelessInformers,
     subs: &mut LiveSubs,
+    pending_pods: &PendingPodStore,
     shutdown: &mut ShutdownSignal,
 ) -> bool {
     let mut pending_init: Vec<InformerEvent<PodObject>> = Vec::new();
@@ -4644,7 +4673,7 @@ async fn drain_initial_pods(
     for e in &pending_init {
         core.on_pod_event(e);
     }
-    infs.seal_pods(core);
+    infs.seal_pods(core, pending_pods);
     for e in &watch_tail {
         core.on_pod_event(e);
     }
@@ -4835,6 +4864,7 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Scheduler<C> {
             &mut core,
             &storeless_infs,
             &mut subs,
+            &io.pods,
             &mut shutdown,
         ))
         .await;
@@ -6227,24 +6257,7 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
                     (PatchResult::NotNeeded, PreemptionResult::Cancelled)
                 }
                 Some(r) => {
-                    let fail_ev = pod_event(
-                        p,
-                        &component,
-                        EventType::Warning,
-                        REASON_FAILED_SCHEDULING,
-                        "Scheduling",
-                        &message,
-                        event_suffix(),
-                    );
-                    events.record(fail_ev);
-                    (PatchResult::NotNeeded, r)
-                }
-                None => {
-                    let current = lister.get(&p.metadata.namespace, &p.metadata.name);
-                    if !preemptor_live() || !report_is_current(current.as_deref().map(|c| &c.0), p)
-                    {
-                        (PatchResult::Obsolete, PreemptionResult::Cancelled)
-                    } else {
+                    if preemptor_live() {
                         let fail_ev = pod_event(
                             p,
                             &component,
@@ -6255,8 +6268,20 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
                             event_suffix(),
                         );
                         events.record(fail_ev);
-                        if has_pod_scheduled_false(p, REASON_UNSCHEDULABLE, &req.message)
-                            && p.status.nominated_node_name == req.nominated_node
+                    }
+                    (PatchResult::NotNeeded, r)
+                }
+                None => {
+                    let current = lister.get(&p.metadata.namespace, &p.metadata.name);
+                    if !preemptor_live() || !report_is_current(current.as_deref().map(|c| &c.0), p)
+                    {
+                        (PatchResult::Obsolete, PreemptionResult::Cancelled)
+                    } else {
+                        let (patch, result) = if has_pod_scheduled_false(
+                            p,
+                            REASON_UNSCHEDULABLE,
+                            &req.message,
+                        ) && p.status.nominated_node_name == req.nominated_node
                         {
                             let ack_rv = current
                                 .as_deref()
@@ -6284,7 +6309,20 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
                                 PatchResult::Failed(m) => PreemptionResult::Failed(m.clone()),
                             };
                             (patch, result)
+                        };
+                        if !matches!(patch, PatchResult::Obsolete) {
+                            let fail_ev = pod_event(
+                                p,
+                                &component,
+                                EventType::Warning,
+                                REASON_FAILED_SCHEDULING,
+                                "Scheduling",
+                                &message,
+                                event_suffix(),
+                            );
+                            events.record(fail_ev);
                         }
+                        (patch, result)
                     }
                 }
             };
@@ -6332,17 +6370,7 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
             let patch = if !report_is_current(current.as_deref().map(|c| &c.0), p) {
                 PatchResult::Obsolete
             } else {
-                let event = pod_event(
-                    p,
-                    &component,
-                    EventType::Warning,
-                    REASON_FAILED_SCHEDULING,
-                    "Scheduling",
-                    &message,
-                    event_suffix(),
-                );
-                events.record(event);
-                if has_pod_scheduled_false(p, reason, &message) && !clear_needed {
+                let patch = if has_pod_scheduled_false(p, reason, &message) && !clear_needed {
                     PatchResult::NotNeeded
                 } else {
                     patch_pod_status(
@@ -6356,7 +6384,20 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
                     )
                     .await
                     .0
+                };
+                if !matches!(patch, PatchResult::Obsolete) {
+                    let event = pod_event(
+                        p,
+                        &component,
+                        EventType::Warning,
+                        REASON_FAILED_SCHEDULING,
+                        "Scheduling",
+                        &message,
+                        event_suffix(),
+                    );
+                    events.record(event);
                 }
+                patch
             };
             ReportDone {
                 key,

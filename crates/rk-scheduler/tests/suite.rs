@@ -1031,6 +1031,37 @@ async fn pass(gate: Option<Arc<Semaphore>>) {
     }
 }
 
+struct EventInflightGuard {
+    counter: Option<Arc<std::sync::atomic::AtomicUsize>>,
+}
+
+impl EventInflightGuard {
+    fn enter(
+        inflight: &Arc<std::sync::atomic::AtomicUsize>,
+        peak: &Arc<std::sync::atomic::AtomicUsize>,
+        active: bool,
+    ) -> Self {
+        if active {
+            use std::sync::atomic::Ordering;
+            let now = inflight.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            Self {
+                counter: Some(Arc::clone(inflight)),
+            }
+        } else {
+            Self { counter: None }
+        }
+    }
+}
+
+impl Drop for EventInflightGuard {
+    fn drop(&mut self) {
+        if let Some(counter) = self.counter.take() {
+            counter.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
 impl RkClient for Router {
     type Watch = MockWatchStream;
     type TypedWatch<T: ResourceObject> = MappedWatchStream<MockWatchStream, T>;
@@ -1072,7 +1103,6 @@ impl RkClient for Router {
         body: EncodedBody,
         opts: &CreateOptions,
     ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
-        use std::sync::atomic::Ordering;
         let is_event = collection.gvr.resource == "events";
         let gate = if is_event {
             self.event_gate.clone()
@@ -1086,10 +1116,7 @@ impl RkClient for Router {
         let mock = self.route(&collection.gvr).clone();
         let (ctx, collection, opts) = (ctx.clone(), collection.clone(), opts.clone());
         async move {
-            if is_event {
-                let now = inflight.fetch_add(1, Ordering::SeqCst) + 1;
-                peak.fetch_max(now, Ordering::SeqCst);
-            }
+            let _inflight_guard = EventInflightGuard::enter(&inflight, &peak, is_event);
             pass(gate).await;
             if is_event {
                 if let Ok(ev) = EventObject::decode(&body) {
@@ -1098,11 +1125,7 @@ impl RkClient for Router {
                     }
                 }
             }
-            let res = mock.create(&ctx, &collection, body, &opts).await;
-            if is_event {
-                inflight.fetch_sub(1, Ordering::SeqCst);
-            }
-            res
+            mock.create(&ctx, &collection, body, &opts).await
         }
     }
 
@@ -1146,26 +1169,7 @@ impl RkClient for Router {
         let mock = self.route(&target.gvr).clone();
         let (ctx, target, opts) = (ctx.clone(), target.clone(), opts.clone());
         async move {
-            use std::sync::atomic::{AtomicUsize, Ordering};
-            struct InflightGuard {
-                counter: Arc<AtomicUsize>,
-                active: bool,
-            }
-            impl Drop for InflightGuard {
-                fn drop(&mut self) {
-                    if self.active {
-                        self.counter.fetch_sub(1, Ordering::SeqCst);
-                    }
-                }
-            }
-            if is_event {
-                let now = inflight.fetch_add(1, Ordering::SeqCst) + 1;
-                peak.fetch_max(now, Ordering::SeqCst);
-            }
-            let _inflight_guard = InflightGuard {
-                counter: inflight,
-                active: is_event,
-            };
+            let _inflight_guard = EventInflightGuard::enter(&inflight, &peak, is_event);
             pass(gate).await;
             let res = if patch.patch_type == rk_client_api::PatchType::MergePatch
                 && (target.gvr.resource == "persistentvolumes"

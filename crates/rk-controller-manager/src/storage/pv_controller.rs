@@ -78,13 +78,19 @@ enum BindOutcome {
 struct PendingPvIndex {
     available_by_class: HashMap<String, Vec<Arc<PvObj>>>,
     prebound_by_claim: HashMap<(String, String), Vec<Arc<PvObj>>>,
+    pvs_gen: u64,
     default_class: Option<Arc<ClassObj>>,
     classes_gen: u64,
     bound_pvs: HashSet<String>,
 }
 
 impl PendingPvIndex {
-    fn build(pvs: &[Arc<PvObj>], classes: &[Arc<ClassObj>], classes_gen: u64) -> Self {
+    fn index_pvs(
+        pvs: &[Arc<PvObj>],
+    ) -> (
+        HashMap<String, Vec<Arc<PvObj>>>,
+        HashMap<(String, String), Vec<Arc<PvObj>>>,
+    ) {
         let mut available_by_class: HashMap<String, Vec<Arc<PvObj>>> = HashMap::new();
         let mut prebound_by_claim: HashMap<(String, String), Vec<Arc<PvObj>>> = HashMap::new();
         for pv in pvs {
@@ -103,6 +109,16 @@ impl PendingPvIndex {
                     .push(Arc::clone(pv));
             }
         }
+        (available_by_class, prebound_by_claim)
+    }
+
+    fn build(
+        pvs: &[Arc<PvObj>],
+        pvs_gen: u64,
+        classes: &[Arc<ClassObj>],
+        classes_gen: u64,
+    ) -> Self {
+        let (available_by_class, prebound_by_claim) = Self::index_pvs(pvs);
         let default_class = default_storage_class(classes.iter().map(|c| &c.0))
             .map(|sc| sc.metadata.name.as_str())
             .and_then(|name| classes.iter().find(|c| c.metadata.name == name))
@@ -110,24 +126,33 @@ impl PendingPvIndex {
         Self {
             available_by_class,
             prebound_by_claim,
+            pvs_gen,
             default_class,
             classes_gen,
             bound_pvs: HashSet::new(),
         }
     }
 
-    fn refresh_default_class(&mut self, classes: &Lister<ClassObj>) {
+    fn refresh(&mut self, pvs: &Lister<PvObj>, classes: &Lister<ClassObj>) {
+        let pv_snap = pvs.snapshot();
+        let cur_pvs_gen = pv_snap.generation();
+        if cur_pvs_gen != self.pvs_gen {
+            let all_pvs = pv_snap.list_all();
+            let (available_by_class, prebound_by_claim) = Self::index_pvs(&all_pvs);
+            self.available_by_class = available_by_class;
+            self.prebound_by_claim = prebound_by_claim;
+            self.pvs_gen = cur_pvs_gen;
+        }
         let snap = classes.snapshot();
         let cur_gen = snap.generation();
-        if cur_gen == self.classes_gen {
-            return;
+        if cur_gen != self.classes_gen {
+            let all_classes = snap.list_all();
+            self.default_class = default_storage_class(all_classes.iter().map(|c| &c.0))
+                .map(|sc| sc.metadata.name.as_str())
+                .and_then(|name| all_classes.iter().find(|c| c.metadata.name == name))
+                .cloned();
+            self.classes_gen = cur_gen;
         }
-        let all_classes = snap.list_all();
-        self.default_class = default_storage_class(all_classes.iter().map(|c| &c.0))
-            .map(|sc| sc.metadata.name.as_str())
-            .and_then(|name| all_classes.iter().find(|c| c.metadata.name == name))
-            .cloned();
-        self.classes_gen = cur_gen;
     }
 
     fn candidates_for<'a>(&'a self, pvc: &PersistentVolumeClaim) -> Vec<&'a PersistentVolume> {
@@ -411,10 +436,16 @@ where
         if pvcs.is_empty() {
             return Ok(ReconcileAction::Done);
         }
-        let all_pvs = self.pvs.list_all();
+        let pv_snap = self.pvs.snapshot();
+        let all_pvs = pv_snap.list_all();
         let class_snap = self.classes.snapshot();
         let all_classes = class_snap.list_all();
-        let mut index = PendingPvIndex::build(&all_pvs, &all_classes, class_snap.generation());
+        let mut index = PendingPvIndex::build(
+            &all_pvs,
+            pv_snap.generation(),
+            &all_classes,
+            class_snap.generation(),
+        );
         let mut first_err = None;
         for pvc in pvcs {
             if let Err(e) = Box::pin(self.sync_unbound_claim(&pvc, Some(&mut index))).await {
@@ -440,7 +471,7 @@ where
             return Ok(ReconcileAction::Done);
         }
         if let Some(index) = pending_index.as_deref_mut() {
-            index.refresh_default_class(&self.classes);
+            index.refresh(&self.pvs, &self.classes);
         }
         let cached_default = pending_index.as_deref().map(|i| &i.default_class);
         let (class, mode) = self.class_of_with_default(pvc, cached_default);
@@ -478,6 +509,9 @@ where
             let delay = mode == ClassMode::Delay;
             debug_assert_eq!(delay, is_delay_binding_mode(class.as_deref().map(|c| &c.0)));
             if let Some(index) = pending_index {
+                // Re-check PV informer generation after any awaited default-class
+                // write so newly arrived pre-bound or available PVs are visible.
+                index.refresh(&self.pvs, &self.classes);
                 let matched = {
                     let refs = index.candidates_for(pvc);
                     find_best_match_for_claim(pvc, &refs, delay).cloned()
