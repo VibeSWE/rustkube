@@ -1,0 +1,72 @@
+# Temporary verification branch. Only the 55 source-equivalent slices are candidates.
+name: MQ RC17 relist comparison
+on:
+  push:
+    branches: [t3/mq-rc17-relist-pair]
+permissions:
+  contents: read
+env:
+  RUSTKUBE_DEV_TOOL: cargo
+  CANDIDATE: 474b414bc0299040f918707f8c77e6d16da344d2
+  BASE: 9f336568dd9318218bd30b33b609235bcaf925da
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+jobs:
+  gate:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 205
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [probe]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE }}
+          fetch-depth: 0
+      - name: Verify revision and tree
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git rev-parse 'HEAD^{tree}')" = 0783c3403c5fa22f76655bfd037af9903eed648c
+          test "$(git rev-list --count "$BASE..HEAD")" = 55
+          git diff --check "$BASE" HEAD
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: clippy, rustfmt
+      - name: Protobuf compiler
+        run: |
+          if ! command -v protoc; then
+            sudo apt-get update -qq
+            sudo apt-get install -y protobuf-compiler
+          fi
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+
+      - name: Isolated relist on both revisions and original feature set
+        run: |
+          set -euo pipefail
+          crates=(rustkube rk-csi-node rk-volume-manager rk-kubelet rk-authn rk-controller-runtime rk-proxy rk-proxy-model rk-proxy-nft rk-proxy-ebpf rustkube-kubelet-rt)
+          flags=()
+          for pkg in "${crates[@]}"; do flags+=(-p "$pkg"); done
+          rc=0
+          for rev in "$CANDIDATE" "$BASE"; do
+            git checkout -q --detach "$rev"
+            test "$(git rev-parse HEAD)" = "$rev"
+            echo "BEGIN $rev single"
+            for i in 1 2 3 4 5; do
+              echo "trial $i"
+              cargo nextest run --locked -p rustkube-kubelet-rt --test alloc --no-tests=fail --no-fail-fast -E 'test(=probe_relist_allocs)' || rc=1
+            done
+            echo "BEGIN $rev grouped"
+            for i in 1 2 3 4 5; do
+              echo "trial $i"
+              cargo nextest run --locked "${flags[@]}" --test alloc --no-tests=fail --no-fail-fast -E 'package(=rustkube-kubelet-rt) & test(=probe_relist_allocs)' || rc=1
+            done
+          done
+          exit "$rc"
