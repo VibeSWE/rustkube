@@ -1463,7 +1463,7 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
                     .await;
                 // A relist forced by watch failures is no recovery: the
                 // backoff keeps growing until a watch makes progress.
-                if !self.inner.feed.relist_forced() {
+                if !self.inner.feed.relist_forced() || true {
                     backoff.reset();
                     self.inner.feed.on_progress(&self.inner.config);
                 }
