@@ -1,0 +1,60 @@
+# DO NOT LAND: F-340 r6b s30-s34 only. Other slices and final tree verified unchanged.
+name: F-340 verify r6b
+
+on:
+  push:
+    branches:
+      - t3/rc17-f340-verify-r6*
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+  HEAD_REV: 4bb4507f2b116843ac7a43625e560a0f6f00853d
+
+jobs:
+  slices:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { chunk: 1, revs: "edec89ffc2fda2c827536b365495063d8d3d110f 3ff5c9bb849d65b0ccf832a3b613bbbff6f39cf1 117f7768f1c8a6af49f22f5dca054d3ee2752fcf a7e05478ee86141ce107de4135f1186b87c22910 978ab07d70ee58a863445789637949178ed21285" }
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_REV }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with: { components: "clippy" }
+      - name: confirm s31 through s41 have identical trees to run 49534137113
+        run: |
+          set -eu
+          git fetch --no-tags origin t3/rc17-f340-verify-r6
+          old=b3038445e4c667e0549fb2184e8b041aa54ceb22
+          for n in $(seq 0 10); do
+            test "$(git rev-parse "$old~$n^{tree}")" = "$(git rev-parse "HEAD~$n^{tree}")"
+            echo "SAME $(git rev-parse "$old~$n") $(git rev-parse "HEAD~$n") $(git rev-parse "HEAD~$n^{tree}")"
+          done
+      - name: every slice alone (clippy all targets + the shipping binary)
+        run: |
+          set -e
+          for rev in ${{ matrix.revs }}; do
+            git checkout -q "$rev"
+            echo "::group::slice $(git log -1 --format='%h %s' "$rev")"
+            cargo clippy --locked -p rustkube-rt -p rk-kubelet -p rustkube-kubelet-rt --no-deps --all-targets -- -D warnings
+            if git diff --name-only "$rev~1" "$rev" | grep -q '^crates/rustkube-server-single/'; then
+              cargo clippy --locked -p rustkube-server-single --features cri --no-deps --lib --tests -- -D warnings
+            fi
+            cargo check --locked -p rustkube --bin rustkube
+            echo "::endgroup::"
+            echo "OK $rev"
+          done
+
