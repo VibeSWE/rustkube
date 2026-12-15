@@ -348,3 +348,82 @@ async fn f340_r6_6_confirmed_success() {
 async fn f340_r6_6_delayed_success() {
     lost_success(1).await;
 }
+
+// A later issued attempt and its log survive, only the earlier Created
+// orphan is still listed. Check both sides of the exit checkpoint write.
+async fn retained_debugger(ambiguous: bool) {
+    use rk_kubelet::container_journal::Phase;
+
+    let (mut h, uid) = orphan_debugger().await;
+    let store = Arc::new(CheckpointDir::in_memory_fresh());
+    h.config.checkpoints = Some(Arc::clone(&store));
+    h.rt.exit_before_lost_start_replies("debugger", 1);
+    if ambiguous {
+        h.rt.list_outage_after_lost_start(10_000);
+    }
+    start_kubelet(&mut h).await;
+    wait_until("lost debugger reply", LIMIT, || {
+        h.op_index("start_reply_lost debugger#1").is_some()
+            && h.op_index("exited debugger#1 code=0").is_some()
+            && if ambiguous {
+                h.rt.list_containers_failures() > 0
+            } else {
+                h.pod("web").is_some_and(|p| {
+                    p.status
+                        .ephemeral_container_statuses
+                        .iter()
+                        .any(|s| s.restart_count == 1 && s.state.terminated.is_some())
+                })
+            }
+    })
+    .await;
+    h.kubelet.shutdown().await;
+    h.rt.fail_list_containers(0);
+    let journal = PriorCheckpoint::new(Arc::clone(&store)).journal(&uid);
+    let entry = journal
+        .iter()
+        .find(|e| e.name == "debugger")
+        .expect("durable debugger");
+    assert_eq!(entry.current.attempt, 1);
+    assert!(!entry.unstarted && !entry.current.synthetic);
+    if ambiguous {
+        assert_eq!(entry.current.phase, Phase::Intent);
+    } else {
+        assert_eq!(entry.current.phase, Phase::Exited);
+        assert!(entry.current.exit.as_ref().is_some_and(|x| x.code == 0));
+        assert!(h.pod("web").is_some_and(|p| {
+            p.status
+                .ephemeral_container_statuses
+                .iter()
+                .any(|s| s.restart_count == 1 && s.state.terminated.is_some())
+        }));
+    }
+    let logs = tempfile::tempdir().expect("logs");
+    h.config.log_root = logs.path().to_path_buf();
+    let dir = logs.path().join(format!("{NS}_web_{uid}/debugger"));
+    std::fs::create_dir_all(&dir).expect("debugger directory");
+    std::fs::write(dir.join("1.log"), b"ran").expect("log floor");
+    leave_created(&h, &uid, "web", "debugger", 0).await;
+    h.rt.remove_container(&container_id(&uid, "debugger", 1))
+        .await
+        .expect("remove #1");
+    start_kubelet(&mut h).await;
+    tokio::time::sleep(LIMIT).await;
+    assert_eq!(
+        starts(&h, "debugger"),
+        ["start debugger#1"],
+        "retained attempt replayed, ambiguous={ambiguous}: {:?}",
+        h.rt.op_names()
+    );
+    h.kubelet.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn f340_r6_3_retained_real_exit() {
+    retained_debugger(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn f340_r6_3_retained_ambiguous_start() {
+    retained_debugger(true).await;
+}
