@@ -370,7 +370,8 @@ fn f320_a2_4_typed_union_enforces_string_formats() {
         r#""type":"string","#,
         r#""type":"integer","#,
         r#""type":"object","#,
-        r#""type":"array","#,
+        // Structural schemas need `items` (schema/validation.go:113-115).
+        r#""type":"array","items":{"type":"string"},"#,
     ] {
         let s = CompiledSchema::from_json_str(&format!(
             r#"{{"type":"object","properties":{{"v":{{{t}"format":"hostname","x-kubernetes-int-or-string":true}}}}}}"#
