@@ -535,7 +535,7 @@ pub struct ServerConfig {
     /// `--vxlan-*`; [`crate::pod_overlay`]). Boxed: futures that own a
     /// `ServerConfig` stay under the `large_futures` limit.
     pub pod_overlay: Box<crate::pod_overlay::PodNetworkSettings>,
-    /// Registry `host[:port]` entries pulled over plaintext HTTP
+    /// Loopback registry `host:port` entries pulled over plaintext HTTP
     /// (`--insecure-registry`, e.g. an air-gapped `127.0.0.1:5000`).
     pub insecure_registries: Vec<String>,
     /// Device-plugin directory (`--device-plugin-dir`; `None`: no device
@@ -810,6 +810,11 @@ impl core::fmt::Debug for AgentJoin {
 }
 
 impl ServerConfig {
+    pub(crate) fn registry_config(&self) -> Result<rustkube_oci::RegistryConfig, ServerError> {
+        rustkube_oci::RegistryConfig::for_loopback_http(&self.insecure_registries)
+            .map_err(|e| err_config(e.to_string()))
+    }
+
     /// The Node IPAM policy: [`Self::pod_cidr`] in
     /// [`Self::node_cidr_mask_size`] blocks.
     ///
@@ -1313,17 +1318,7 @@ impl ServerConfig {
         if self.cni.bin_dirs.is_empty() {
             return Err(err_config("at least one --cni-bin-dir is required"));
         }
-        if let Some(bad) = self
-            .insecure_registries
-            .iter()
-            .find(|r| r.is_empty() || r.contains(['/', ' ', '@']))
-        {
-            return Err(err_config(format!(
-                "--insecure-registry {:?} must be a bare host[:port] \
-                 (no scheme, path, or user:password@)",
-                redact_value(bad)
-            )));
-        }
+        self.registry_config()?;
         if let Some(join) = &self.agent_join {
             if join.node_lease_grace < Duration::from_secs(1) {
                 return Err(err_config("agent join node lease grace must be >= 1s"));

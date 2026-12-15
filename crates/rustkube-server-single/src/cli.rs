@@ -208,7 +208,9 @@ Options:
   --vxlan-port <PORT>          Its UDP port, open between Nodes (default: 8472); vxlan refuses
                                to start when a vxlan device (K3s flannel.1) holds it on our VNI
   --vxlan-device <NAME>        Its device (default: rk.vxlan)
-  --insecure-registry <HOST>   Pull from HOST[:PORT] over plain HTTP, repeatable
+  --insecure-registry <HOST:PORT>
+                               HTTP only for this loopback registry (localhost, 127.0.0.0/8
+                               or [::1], explicit port, repeatable). Defaults to HTTPS.
   --device-plugin-dir <PATH>   Device plugin dir: kubelet.sock is served there while the
                                runtime can create device nodes (default:
                                /var/lib/kubelet/device-plugins; empty: no device plugins)
@@ -2524,6 +2526,43 @@ mod tests {
         assert!(
             parse_args(["server", "--single-node", "--insecure-registry", "http://x"]).is_err()
         );
+    }
+
+    #[test]
+    fn insecure_registry_requires_explicit_loopback_authorities() {
+        let Command::RunSingleNode(cfg) = parse_args([
+            "server",
+            "--single-node",
+            "--insecure-registry=localhost:9000",
+            "--insecure-registry",
+            "[::1]:80",
+            "--insecure-registry",
+            "127.1.2.3:123",
+        ])
+        .unwrap() else {
+            panic!("expected single-node config")
+        };
+        assert_eq!(
+            cfg.registry_config().unwrap().insecure_registries,
+            ["localhost:9000", "[::1]:80", "127.1.2.3:123"]
+        );
+        for bad in [
+            "registry.example:80",
+            "10.0.0.1:80",
+            "[::]:80",
+            "localhost",
+            "localhost:0",
+            "user:registry-secret@localhost:80",
+        ] {
+            let err = parse_args(["server", "--single-node", "--insecure-registry", bad])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("--insecure-registry") && err.contains("loopback"),
+                "{err}"
+            );
+            assert!(!err.contains("registry-secret"));
+        }
     }
 
     /// Astra R1 P1 #4: an EXTERNAL runtime (`--runtime-socket`, no

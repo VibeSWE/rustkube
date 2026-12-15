@@ -468,6 +468,8 @@ async fn bearer_auth_image_pull_secret_and_cross_origin_redirect_strips_auth() {
     let client = RegistryClient::new(
         RegistryConfig::default()
             .with_insecure_registry(reg_addr.to_string())
+            .with_insecure_registry(cdn_addr.to_string())
+            .with_insecure_registry(token_addr.to_string())
             .with_trusted_auth_realm(token_addr.to_string())
             .with_auth_store(auth_store),
     )
@@ -1262,10 +1264,28 @@ async fn cross_origin_401_and_untrusted_realm_never_receive_basic_credentials() 
     );
     let auth_store = AuthStore::from_image_pull_secret_json(secret_json.as_bytes()).unwrap();
 
+    // Allowing the registry alone must not allow a different HTTP port
+    // named by its redirect or token challenge.
+    let limited = RegistryClient::new(
+        RegistryConfig::default()
+            .with_insecure_registry(reg1_addr.to_string())
+            .with_insecure_registry(reg2_addr.to_string()),
+    )
+    .unwrap();
+    for addr in [reg1_addr, reg2_addr] {
+        let image = ImageReference::parse(&format!("{addr}/org/app:v1")).unwrap();
+        let err = limited.fetch_manifest(&image, None).await.unwrap_err();
+        assert!(err.to_string().contains("--insecure-registry"), "{err}");
+    }
+
+    // Explicitly allow the mock HTTP destinations so the existing
+    // credential isolation assertions exercise the full redirects.
     let client = RegistryClient::new(
         RegistryConfig::default()
             .with_insecure_registry(reg1_addr.to_string())
             .with_insecure_registry(reg2_addr.to_string())
+            .with_insecure_registry(evil_cdn_addr.to_string())
+            .with_insecure_registry(attacker_addr.to_string())
             .with_auth_store(auth_store),
     )
     .unwrap();

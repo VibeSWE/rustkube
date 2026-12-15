@@ -41,7 +41,6 @@ use rk_wal::{
     ProbeConfig, ProbeOutcome, SyncChoice, SyncMode,
 };
 use rustkube_kubelet_rt::{RtPodRuntime, RtRuntimeConfig};
-use rustkube_oci::RegistryConfig;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
@@ -4815,10 +4814,7 @@ where
     if config.managed_runtime.is_none() {
         let _ = runtime.probe_capabilities();
     }
-    let registry = RegistryConfig {
-        insecure_registries: config.insecure_registries.clone(),
-        ..RegistryConfig::default()
-    };
+    let registry = config.registry_config()?;
     let images = Arc::new(
         OciImageService::new(config.data_dir.join("images"), registry)
             .map_err(|e| err_kubelet(format!("init OCI image service: {e}")))?,
@@ -5155,10 +5151,7 @@ where
             // `CriPodRuntime` staging gate (runtime-view inode proof) before
             // `CreateContainer`.
             let runtime = Arc::new(crate::cri::connect_runtime(socket, staging_root, &kcfg)?);
-            let registry = RegistryConfig {
-                insecure_registries: config.insecure_registries.clone(),
-                ..RegistryConfig::default()
-            };
+            let registry = config.registry_config()?;
             let images = Arc::new(
                 OciImageService::new(config.data_dir.join("images"), registry)
                     .map_err(|e| err_kubelet(format!("init OCI image service: {e}")))?,
