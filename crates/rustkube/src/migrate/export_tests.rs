@@ -230,10 +230,16 @@ fn sample_rksnap() -> Vec<u8> {
                 csi: Some(Box::new(CSIPersistentVolumeSource {
                     driver: LOCAL_CSI_DRIVER.to_owned(),
                     volume_handle: "pvc-new-1".to_owned(),
-                    volume_attributes: Some(BTreeMap::from([(
-                        LOCAL_CSI_PATH_ATTR.to_owned(),
-                        "/var/lib/rustkube/volumes/pvc-new-1".to_owned(),
-                    )])),
+                    volume_attributes: Some(BTreeMap::from([
+                        (
+                            LOCAL_CSI_PATH_ATTR.to_owned(),
+                            "/var/lib/rustkube/csi-local/volumes/pvc-new-1".to_owned(),
+                        ),
+                        (
+                            "local.csi.rustkube.io/origin".to_owned(),
+                            "provisioned".to_owned(),
+                        ),
+                    ])),
                     ..CSIPersistentVolumeSource::default()
                 })),
                 ..PersistentVolumeSource::default()
@@ -393,7 +399,7 @@ fn assert_f036_export_markers(pv_new: &PersistentVolume, pv_old: &PersistentVolu
         new_anns
             .get("rustkube.io/exported-local-pv")
             .map(String::as_str),
-        Some("node-a:/var/lib/rustkube/volumes/pvc-new-1")
+        Some("node-a:/var/lib/rustkube/csi-local/volumes/pvc-new-1")
     );
     assert_eq!(
         new_anns
@@ -498,7 +504,7 @@ fn exports_all_kinds_converts_ctb_hpa_local_pvs_remaps_crs_and_preserves_uids() 
         .host_path
         .as_ref()
         .unwrap();
-    assert_eq!(hp.path, "/var/lib/rustkube/volumes/pvc-new-1");
+    assert_eq!(hp.path, "/var/lib/rustkube/csi-local/volumes/pvc-new-1");
     assert_eq!(hp.type_.as_deref(), Some("Directory"));
     assert_eq!(pv_new.spec.persistent_volume_reclaim_policy, "Retain");
     assert_eq!(pv_new.spec.claim_ref.as_ref().unwrap().uid, "uid-pvc-0");
