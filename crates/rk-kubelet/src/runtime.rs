@@ -425,10 +425,14 @@ pub struct Mount {
 }
 
 /// Permission bits a created `subPath` component inherits from its volume
-/// root: rwx for user/group/other **plus `setgid`** (`0o2000`), so the
-/// group inheritance of a volume prepared as `02770` (e.g. `fsGroup`)
-/// survives on every nested component.
-pub const SUB_PATH_INHERITED_MODE_BITS: u32 = 0o2777;
+/// root: rwx for user/group/other plus `setgid` (`0o2000`) and sticky
+/// (`0o1000`). `setgid` keeps the group inheritance of a volume prepared as
+/// `02770` (e.g. `fsGroup`) on every nested component; sticky keeps a
+/// `/tmp`-like `01777` root from producing a non-sticky world-writable
+/// directory (where any host user could unlink the container's files).
+/// `setuid` is deliberately never inherited (meaningless on Linux
+/// directories, and `rk-mount` only ever adds `S_ISGID | S_ISVTX`).
+pub const SUB_PATH_INHERITED_MODE_BITS: u32 = 0o3777;
 
 /// Mode of a created `subPath` component for a volume root mode `root_mode`:
 /// the root's [`SUB_PATH_INHERITED_MODE_BITS`], falling back to `0o750`

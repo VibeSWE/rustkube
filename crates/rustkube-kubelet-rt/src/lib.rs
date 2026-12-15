@@ -1306,10 +1306,15 @@ pub fn prepare_mounts_confined(
     csi_publish_root: Option<&Path>,
     mounts: &[Mount],
 ) -> Result<(Vec<MountSpec>, Vec<OwnedFd>)> {
-    let mut specs = Vec::with_capacity(mounts.len());
-    let mut fds = Vec::new();
+    // First pass: decide which mounts are handed over by fd and reject
+    // statically invalid requests (volume-root confinement, CSI publish
+    // handle, non-UTF-8 path, MAX_API_FDS) BEFORE opening anything. Opening
+    // may create a missing writable `subPath`, so a container that is going
+    // to be refused must not leave host directories behind.
+    let mut pass_fd = Vec::with_capacity(mounts.len());
+    let mut passed = 0usize;
     for m in mounts {
-        let mut pass_fd = m.is_host_path;
+        let mut fd = m.is_host_path;
         if !m.is_host_path {
             if let Some(vroot) = volume_root {
                 if strictly_below(&m.host_path, vroot).is_none() {
@@ -1328,26 +1333,42 @@ pub fn prepare_mounts_confined(
                         ));
                     };
                     verify_csi_publish_handle(m, csi_root, rel)?;
-                    pass_fd = true;
+                    fd = true;
                 }
             }
         }
-        let (spec, fd) = mount_spec_with_fd_as(m, pass_fd)?;
-        if let Some(fd) = fd {
-            fds.push(fd);
+        if m.host_path.to_str().is_none() {
+            return Err(err(
+                ErrorKind::Invalid,
+                "mount host path is not UTF-8",
+                &m.host_path.to_string_lossy(),
+            ));
         }
-        specs.push(spec);
+        if fd {
+            passed += 1;
+        }
+        pass_fd.push(fd);
     }
-    if fds.len() > rustkube_rt::api::MAX_API_FDS {
+    if passed > rustkube_rt::api::MAX_API_FDS {
         return Err(err(
             ErrorKind::Volume,
             "too many hostPath mounts",
             &format!(
-                "container has {} hostPath mounts, exceeding RT MAX_API_FDS ({})",
-                fds.len(),
+                "container has {passed} hostPath mounts, exceeding RT MAX_API_FDS ({})",
                 rustkube_rt::api::MAX_API_FDS
             ),
         ));
+    }
+    // Second pass: the only place a mount source is opened (and a missing
+    // writable `subPath` may be created).
+    let mut specs = Vec::with_capacity(mounts.len());
+    let mut fds = Vec::with_capacity(passed);
+    for (m, fd) in mounts.iter().zip(pass_fd) {
+        let (spec, fd) = mount_spec_with_fd_as(m, fd)?;
+        if let Some(fd) = fd {
+            fds.push(fd);
+        }
+        specs.push(spec);
     }
     Ok((specs, fds))
 }
@@ -1775,6 +1796,18 @@ fn open_device_nodes(devices: &[DeviceMapping]) -> Result<Vec<OwnedFd>> {
 /// [`ErrorKind::Volume`] / [`ErrorKind::Config`] for unpinned or escaping mounts,
 /// [`ErrorKind::Invalid`] for unusable ids or non-UTF-8 mount paths.
 pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
+    container_spec_inner(cfg, true)
+}
+
+/// [`container_spec`] with an explicit mount-opening choice.
+///
+/// `open_mounts: false` keeps every non-mount validation (ids, propagation
+/// policy, seccomp / AppArmor) but leaves [`ContainerSpec::mounts`] empty:
+/// `create_container` uses it so that no `open_source` (which may create a
+/// missing `subPath`) runs before the rest of the container request is
+/// validated, and [`prepare_mounts_confined`] does the single opening pass on
+/// the blocking pool.
+fn container_spec_inner(cfg: &ContainerConfig, open_mounts: bool) -> Result<ContainerSpec> {
     let id = cid(&cfg.id)?;
     let pid_target = match cfg.pid_target.as_deref() {
         Some(target) => {
@@ -1793,7 +1826,9 @@ pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
     let mut mounts = Vec::with_capacity(cfg.mounts.len());
     for m in &cfg.mounts {
         check_mount_propagation(m, cfg.security.privileged, false)?;
-        mounts.push(mount_spec(m)?);
+        if open_mounts {
+            mounts.push(mount_spec(m)?);
+        }
     }
     let s = &cfg.security;
     let capabilities = if s.privileged {
@@ -3962,7 +3997,9 @@ impl PodRuntime for RtPodRuntime {
     }
 
     async fn create_container(&self, cfg: &ContainerConfig) -> Result<()> {
-        let mut spec = container_spec(cfg)?;
+        // Mounts are opened once, in the blocking closure below, after every
+        // other check: opening may create a missing writable `subPath`.
+        let mut spec = container_spec_inner(cfg, false)?;
         require_layers(&cfg.image.layers)?;
         let layers = cfg.image.layers.clone();
         let mounts = cfg.mounts.clone();
@@ -4800,6 +4837,82 @@ mod tests {
         let e = mount_spec(&hand).expect_err("missing hostPath subPath");
         assert_eq!(e.kind(), ErrorKind::Config);
         assert!(!dir.join("other").exists(), "nothing created on the host");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A refused container mount table opens no mount source: confinement is
+    /// checked for every mount before the first `open_source`, so a preceding
+    /// writable `hostPath` with a missing `subPath` is never created.
+    #[test]
+    fn refused_mount_table_creates_no_host_path_sub_path() {
+        let base = std::env::temp_dir().join(format!("rk-kubelet-rt-order-{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        let host = base.join("host");
+        let volume_root = base.join("volume-root");
+        std::fs::create_dir_all(&host).expect("host");
+        std::fs::create_dir_all(&volume_root).expect("volume root");
+        let m = Mount {
+            host_path: host.clone(),
+            root: Some(pin_dir(&host)),
+            sub_path: "would-be-created".to_owned(),
+            container_path: "/host".to_owned(),
+            read_only: false,
+            atomic_writer: false,
+            kubelet_managed: false,
+            create_missing_sub_path: true,
+            is_host_path: true,
+            propagation: Default::default(),
+        };
+        let outside = Mount {
+            host_path: base.join("outside"),
+            root: Some(pin_dir(&host)),
+            sub_path: String::new(),
+            container_path: "/outside".to_owned(),
+            read_only: false,
+            atomic_writer: false,
+            kubelet_managed: false,
+            create_missing_sub_path: false,
+            is_host_path: false,
+            propagation: Default::default(),
+        };
+        std::fs::create_dir_all(&outside.host_path).expect("outside");
+        let e = prepare_mounts_confined(Some(&volume_root), None, &[m, outside])
+            .expect_err("outside volume root");
+        assert_eq!(e.kind(), ErrorKind::Volume);
+        assert!(
+            !host.join("would-be-created").exists(),
+            "nothing opened before the refusal"
+        );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// The mount-free spec builder keeps the rest of the validation but does
+    /// not open (or create) any mount source; the public one still does.
+    #[test]
+    fn mount_free_spec_builder_opens_nothing() {
+        let dir = std::env::temp_dir().join(format!("rk-kubelet-rt-bare-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).expect("dir");
+        let mut cfg = container_cfg();
+        cfg.mounts = vec![Mount {
+            host_path: dir.clone(),
+            root: Some(pin_dir(&dir)),
+            sub_path: String::new(),
+            container_path: "/data".to_owned(),
+            read_only: false,
+            atomic_writer: false,
+            kubelet_managed: true,
+            create_missing_sub_path: false,
+            is_host_path: false,
+            propagation: Default::default(),
+        }];
+        assert_eq!(container_spec(&cfg).expect("full spec").mounts.len(), 1);
+        assert!(
+            container_spec_inner(&cfg, false)
+                .expect("mount-free spec")
+                .mounts
+                .is_empty()
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

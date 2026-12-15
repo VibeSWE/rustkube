@@ -1023,7 +1023,7 @@ fn writable_sub_path_beneath_a_host_path_root_is_created_strictly() {
     let root = scratch("hostpath-subpath");
     let host_dir = root.join("host-outside-volume-root");
     std::fs::create_dir_all(&host_dir).expect("host dir");
-    std::fs::set_permissions(&host_dir, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+    std::fs::set_permissions(&host_dir, std::fs::Permissions::from_mode(0o1777)).expect("chmod");
     let mgr = HostVolumeManager::new(&root.join("kubelet"), false);
     let plans = vec![
         VolumePlan {
@@ -1102,7 +1102,11 @@ fn writable_sub_path_beneath_a_host_path_root_is_created_strictly() {
     let pinned = std::fs::File::from(fd).metadata().expect("fstat resolved");
     let on_disk = std::fs::metadata(&made).expect("stat created");
     assert!(on_disk.is_dir());
-    assert_eq!(on_disk.mode() & 0o7777, 0o777, "root mode inherited");
+    assert_eq!(
+        on_disk.mode() & 0o7777,
+        0o1777,
+        "root mode inherited (incl. sticky)"
+    );
     assert_eq!(
         (pinned.dev(), pinned.ino()),
         (on_disk.dev(), on_disk.ino()),
@@ -1151,13 +1155,23 @@ fn writable_sub_path_beneath_a_host_path_root_is_created_strictly() {
     assert!(!host_dir.join("real/planted").exists());
     assert!(!host_dir.join("nowhere").exists());
     assert!(!root.join("outside").exists());
-    // A read-only volume claim still sets the flag (the volume is a
-    // hostPath) but `open_source` never creates beneath it.
+    // An intermediate component that is a regular file is a wrong type, not
+    // a directory to create through.
+    std::fs::write(host_dir.join("plain-file"), b"x").expect("plain file");
+    let not_dir = Mount {
+        sub_path: "plain-file/child".to_owned(),
+        ..host.clone()
+    };
+    let e = not_dir.open_source().expect_err("file as intermediate");
+    assert_eq!(e.kind(), ErrorKind::Config, "{}", e.detail());
+    assert!(host_dir.join("plain-file").is_file());
+    // A read-only volume claim still refuses creation (`open_source` is
+    // defense in depth) and the mount flag is already cleared.
     let host_ro = mounts
         .iter()
         .find(|m| m.container_path == "/host-ro")
         .expect("read-only hostPath mount");
-    assert!(host_ro.read_only && host_ro.create_missing_sub_path);
+    assert!(host_ro.read_only && !host_ro.create_missing_sub_path);
     assert_eq!(
         host_ro.open_source().map_err(|e| e.kind()).err(),
         Some(ErrorKind::Config)
@@ -1222,11 +1236,12 @@ fn nested_writable_sub_path_creation_preserves_setgid() {
 
     assert_eq!(sub_path_dir_mode(0o42770), 0o2770);
     assert_eq!(sub_path_dir_mode(0o40777), 0o777);
-    // Sticky (e.g. a `/tmp` hostPath root, `01777`) is deliberately not
-    // inherited: only rwx + setgid are.
-    assert_eq!(sub_path_dir_mode(0o41777), 0o777);
+    // Sticky (a `/tmp` hostPath root) survives; setuid never does.
+    assert_eq!(sub_path_dir_mode(0o41777), 0o1777);
+    assert_eq!(sub_path_dir_mode(0o44755), 0o755);
     assert_eq!(sub_path_dir_mode(0o42000), 0o750);
     assert_eq!(sub_path_dir_mode(0o40000), 0o750);
+    assert_eq!(sub_path_dir_mode(0o41000), 0o750);
 
     let root = scratch("setgid-subpath");
     let mgr = HostVolumeManager::new(&root, false);

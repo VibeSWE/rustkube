@@ -5670,7 +5670,12 @@ impl<E: KubeletEnv> Worker<E> {
             &|s| s.to_owned(),
         ) {
             Ok(ms) => match ms.into_iter().next() {
-                Some(mount) => {
+                Some(mut mount) => {
+                    // Reading a termination message must never create
+                    // anything: the subPath existed when the container
+                    // started, and a fresh empty directory cannot hold the
+                    // message. Only resolve what is already there.
+                    mount.create_missing_sub_path = false;
                     let v = TermVolume {
                         mount,
                         ident: rec.ident,

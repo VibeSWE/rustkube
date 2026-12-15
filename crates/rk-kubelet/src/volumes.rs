@@ -2854,9 +2854,12 @@ pub fn container_mounts(
                 // creates a missing writable `subPath` for every volume type,
                 // `hostPath` included (`SafeMakeDir` beneath the volume
                 // path). `Mount::open_source` keeps that confined to the
-                // pinned root and still refuses a read-only mount.
-                create_missing_sub_path: (vols.kubelet_managed.contains(&vm.name)
-                    || vols.host_paths.contains(&vm.name))
+                // pinned root and still refuses a read-only mount, so the
+                // flag is cleared for one (defense in depth: no mount ever
+                // asks for creation it must not perform).
+                create_missing_sub_path: !effective_ro
+                    && (vols.kubelet_managed.contains(&vm.name)
+                        || vols.host_paths.contains(&vm.name))
                     && !image,
                 is_host_path: vols.host_paths.contains(&vm.name),
                 propagation,
