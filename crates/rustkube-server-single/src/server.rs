@@ -3184,7 +3184,39 @@ fn spawn_compactor<S: rk_store_api::KvStore>(
 pub(crate) fn renewal_gate(config: &ServerConfig) -> Option<RenewalGateOptions> {
     config.agent_join.as_ref().map(|_| RenewalGateOptions {
         lease_identity: Some(crate::authz::node_controller_identity()),
+        on_lease_feed_health: Some(rk_informer::FeedHealthHook::new(log_lease_feed_health)),
     })
+}
+
+/// F-326 r13 (D38): one warning when the renewal gate's node Lease feed
+/// made no progress for a while (the Nodes it holds stay held), and one
+/// line on its recovery.
+fn log_lease_feed_health(health: rk_informer::FeedHealth) {
+    match health {
+        rk_informer::FeedHealth::Failing {
+            errors,
+            failing_for,
+        } => log::warn(
+            "scheduler",
+            "node-lease-feed-failing",
+            format!(
+                "no node Lease list/watch progress for {}s ({errors} consecutive errors); \
+                 Nodes awaiting a Lease renewal stay held",
+                failing_for.as_secs()
+            ),
+        ),
+        rk_informer::FeedHealth::Recovered {
+            errors,
+            failing_for,
+        } => log::info(
+            "scheduler",
+            "node-lease-feed-recovered",
+            format!(
+                "node Lease feed recovered after {}s ({errors} errors)",
+                failing_for.as_secs()
+            ),
+        ),
+    }
 }
 
 /// Spawns the node-lifecycle controller, reporting its initial

@@ -985,6 +985,21 @@ struct Router {
     /// Event creations currently in flight / their high-water mark.
     event_inflight: Arc<std::sync::atomic::AtomicUsize>,
     event_peak: Arc<std::sync::atomic::AtomicUsize>,
+    /// F-326 D38: node Lease LISTs / watches answered `503` while set.
+    lease_list_down: Arc<std::sync::atomic::AtomicBool>,
+    lease_watch_down: Arc<std::sync::atomic::AtomicBool>,
+    /// F-326 D38: the Lease seeded into `rest` before each node Lease LIST
+    /// is answered (in order; `None`: unchanged).
+    lease_list_versions: Arc<std::sync::Mutex<std::collections::VecDeque<Option<LeaseObject>>>>,
+}
+
+/// A `503 Service Unavailable` API error.
+fn unavailable() -> ClientError {
+    ClientError::from_status(rk_api_meta::Status::failure(
+        503,
+        "ServiceUnavailable",
+        "injected",
+    ))
 }
 
 impl Router {
@@ -1072,9 +1087,27 @@ impl RkClient for Router {
             None
         };
         let mock = self.route(&collection.gvr).clone();
+        let lease = (collection.gvr.resource == "leases").then(|| {
+            let down = self
+                .lease_list_down
+                .load(std::sync::atomic::Ordering::SeqCst);
+            let next = self.lease_list_versions.lock().unwrap().pop_front();
+            (down, next.flatten())
+        });
         let (ctx, collection, opts) = (ctx.clone(), collection.clone(), opts.clone());
         async move {
             pass(gate).await;
+            match lease {
+                Some((true, _)) => return Err(unavailable()),
+                Some((false, Some(l))) => {
+                    let m = &l.0.metadata;
+                    mock.seed_object(
+                        &ObjectRef::namespaced(LeaseObject::gvr(), &m.namespace, &m.name),
+                        raw(&l),
+                    )?;
+                }
+                _ => {}
+            }
             mock.list(&ctx, &collection, &opts).await
         }
     }
@@ -1166,7 +1199,18 @@ impl RkClient for Router {
         collection: &CollectionRef,
         opts: &WatchOptions,
     ) -> impl Future<Output = Result<Self::Watch, ClientError>> + Send {
-        self.route(&collection.gvr).watch(ctx, collection, opts)
+        let down = collection.gvr.resource == "leases"
+            && self
+                .lease_watch_down
+                .load(std::sync::atomic::Ordering::SeqCst);
+        let mock = self.route(&collection.gvr).clone();
+        let (ctx, collection, opts) = (ctx.clone(), collection.clone(), opts.clone());
+        async move {
+            if down {
+                return Err(unavailable());
+            }
+            mock.watch(&ctx, &collection, &opts).await
+        }
     }
 
     fn watch_typed<T: ResourceObject>(
@@ -3142,6 +3186,168 @@ async fn r12_d33_buffered_initial_lease_added_after_its_delete_holds_the_worker(
             pod: "ns/to-w".into(),
             node: "w".into()
         }
+    );
+    stop(jh, &ctl).await;
+}
+
+/// The next observer event that is not an `Unschedulable` report, within
+/// `secs` of (paused) time; `None` on timeout.
+async fn next_outcome(
+    rx: &mut mpsc::Receiver<SchedulerEvent>,
+    secs: u64,
+) -> Option<SchedulerEvent> {
+    let until = tokio::time::Instant::now() + Duration::from_secs(secs);
+    loop {
+        match tokio::time::timeout_at(until, rx.recv()).await {
+            Ok(Some(SchedulerEvent::Unschedulable { .. })) => {}
+            Ok(e) => return e,
+            Err(_) => return None,
+        }
+    }
+}
+
+/// F-326 D38: w with its node Lease at T (revision 1000) in the initial
+/// LIST, every Lease watch failing with `503`, and the next two Lease LISTs
+/// returning T+10 and T+20 at newer revisions; a Pod pinned to w.
+fn d38_watch_down_cluster(now: i64) -> Cluster {
+    use std::sync::atomic::Ordering;
+    let cluster = Cluster::new(&[ready_node("w", "True")], &[pinned_pod("to-w", "w")]);
+    let mut lease = node_lease("w", Some("uid-w"), Some(now));
+    lease.0.metadata.resource_version = "1000".to_owned();
+    cluster
+        .router
+        .rest
+        .seed_object(
+            &ObjectRef::namespaced(LeaseObject::gvr(), "kube-node-lease", "w"),
+            raw(&lease),
+        )
+        .unwrap();
+    cluster
+        .router
+        .lease_watch_down
+        .store(true, Ordering::SeqCst);
+    let mut versions = cluster.router.lease_list_versions.lock().unwrap();
+    versions.push_back(None);
+    for (rv, at) in [("1001", now + 10), ("1002", now + 20)] {
+        let mut l = lease.clone();
+        l.0.metadata.resource_version = rv.to_owned();
+        l.0.spec.renew_time = Some(rk_api_meta::MicroTime::from_unix(at, 0));
+        versions.push_back(Some(l));
+    }
+    drop(versions);
+    cluster
+}
+
+fn bound_to_w() -> Option<SchedulerEvent> {
+    Some(SchedulerEvent::Bound {
+        pod: "ns/to-w".into(),
+        node: "w".into(),
+    })
+}
+
+/// F-326 r13 (D38), audit2's proof: the initial node Lease LIST (w at T)
+/// succeeds, then every Lease watch fails with `503`. The informer falls
+/// back to its own relist after three failures; the relisted Lease (T+10,
+/// a newer revision) is a renewal, and the Pod pinned to w binds.
+#[tokio::test(start_paused = true)]
+async fn r13_d38_failing_lease_watches_fall_back_to_relists() {
+    let cluster = d38_watch_down_cluster(1_900_000_000);
+    let options = SchedulerOptions {
+        renewal_gate: Some(rk_scheduler::RenewalGateOptions::default()),
+        ..SchedulerOptions::default()
+    };
+    let (jh, ctl, mut rx) = cluster.start_with(options, None);
+    assert_eq!(
+        next_outcome(&mut rx, 120).await,
+        bound_to_w(),
+        "D38: no relist re-observed w's Lease while its watch failed"
+    );
+    stop(jh, &ctl).await;
+}
+
+/// F-326 r13 (D38): the renewal gate reports its node Lease feed's health
+/// through [`rk_scheduler::RenewalGateOptions::on_lease_feed_health`]: one
+/// `Failing` once the watch failed for a minute (relists alone are no
+/// recovery), and one `Recovered` at the first progress of a watch.
+#[tokio::test(start_paused = true)]
+async fn r13_d38_lease_feed_health_is_reported_once_each_way() {
+    let cluster = d38_watch_down_cluster(1_900_000_000);
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let options = SchedulerOptions {
+        renewal_gate: Some(rk_scheduler::RenewalGateOptions {
+            on_lease_feed_health: Some(rk_informer::FeedHealthHook::new(move |h| {
+                sink.lock().unwrap().push(h);
+            })),
+            ..rk_scheduler::RenewalGateOptions::default()
+        }),
+        ..SchedulerOptions::default()
+    };
+    let (jh, ctl, mut rx) = cluster.start_with(options, None);
+    assert_eq!(next_outcome(&mut rx, 120).await, bound_to_w());
+    tokio::time::sleep(Duration::from_secs(180)).await;
+    let failing = |s: &[rk_informer::FeedHealth]| {
+        matches!(s, [rk_informer::FeedHealth::Failing { failing_for, .. }]
+            if *failing_for >= Duration::from_secs(60))
+    };
+    assert!(failing(&seen.lock().unwrap()), "{:?}", seen.lock().unwrap());
+    let (watch, stream) = MockWatchStream::pair();
+    cluster.router.rest.enqueue_watch(stream);
+    cluster
+        .router
+        .lease_watch_down
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    watch.push_event(ClientWatchEvent::bookmark("2000"));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let seen = seen.lock().unwrap().clone();
+    assert!(
+        matches!(
+            seen.as_slice(),
+            [
+                rk_informer::FeedHealth::Failing { .. },
+                rk_informer::FeedHealth::Recovered { .. }
+            ]
+        ),
+        "{seen:?}"
+    );
+    stop(jh, &ctl).await;
+}
+
+/// F-326 r13 (D38), audit2's proof: every node Lease LIST fails. The first
+/// cycle does not wait for the Lease sync: once the local Node's
+/// [`NodeGate`] opens, a Pod selecting it binds, while the listed worker
+/// stays held (unverified) and its Pod unbound.
+#[tokio::test(start_paused = true)]
+async fn r13_d38_a_failing_lease_list_never_blocks_the_local_node() {
+    let cluster = Cluster::new(
+        &[ready_node("cp", "True"), ready_node("w", "True")],
+        &[pinned_pod("to-w", "w"), pinned_pod("to-cp", "cp")],
+    );
+    cluster
+        .router
+        .lease_list_down
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let gate = NodeGate::closed("cp");
+    let options = SchedulerOptions {
+        held_node: Some(Arc::clone(&gate)),
+        renewal_gate: Some(rk_scheduler::RenewalGateOptions::default()),
+        ..SchedulerOptions::default()
+    };
+    let (jh, ctl, mut rx) = cluster.start_with(options, None);
+    gate.open();
+    assert_eq!(
+        next_outcome(&mut rx, 120).await,
+        Some(SchedulerEvent::Bound {
+            pod: "ns/to-cp".into(),
+            node: "cp".into()
+        }),
+        "D38: the failing Lease LIST blocked the local Node's Pod"
+    );
+    assert_eq!(
+        next_outcome(&mut rx, 60).await,
+        None,
+        "D38: w stays held while no Lease LIST landed"
     );
     stop(jh, &ctl).await;
 }

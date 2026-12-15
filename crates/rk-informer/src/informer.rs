@@ -19,6 +19,7 @@ use crate::error::InformerError;
 use crate::events::{
     EventHub, EventSubscription, InformerEvent, SubscriptionConfig, SyncHandlerGuard,
 };
+use crate::feed::{DEFAULT_FEED_WARN_AFTER, FeedHealthHook, FeedTracker};
 use crate::index::IndexDef;
 use crate::key::ObjectKey;
 use crate::store::{IndexerStore, Lister};
@@ -74,6 +75,18 @@ pub struct InformerConfig {
     pub clock: InformerClock,
     /// Identity and tracing metadata attached to every `RkClient` list/watch call.
     pub request_context: RequestContext,
+    /// When `Some(n)`: after `n` consecutive watch failures without progress
+    /// (errors other than `410 Gone`, or early ends), the reflector relists
+    /// instead of re-opening the watch, and keeps relisting on every further
+    /// failure until a watch makes progress. Such relists keep the backoff
+    /// growing (bounded by [`BackoffConfig::max`]). `None` (the default):
+    /// only `410 Gone` relists.
+    pub relist_after_watch_failures: Option<u32>,
+    /// Receives [`crate::FeedHealth`] changes (`None`: none reported).
+    pub feed_health: Option<FeedHealthHook>,
+    /// How long a failure episode lasts before
+    /// [`crate::FeedHealth::Failing`] is reported.
+    pub feed_warn_after: Duration,
 }
 
 impl Default for InformerConfig {
@@ -91,6 +104,9 @@ impl Default for InformerConfig {
             backoff: BackoffConfig::default(),
             clock: InformerClock::Tokio,
             request_context: RequestContext::new(Identity::kube_controller_manager()),
+            relist_after_watch_failures: None,
+            feed_health: None,
+            feed_warn_after: DEFAULT_FEED_WARN_AFTER,
         }
     }
 }
@@ -186,6 +202,21 @@ impl InformerConfig {
         self
     }
 
+    /// Sets [`Self::relist_after_watch_failures`] (`>= 1`).
+    #[must_use]
+    pub const fn with_relist_after_watch_failures(mut self, failures: u32) -> Self {
+        self.relist_after_watch_failures = Some(failures);
+        self
+    }
+
+    /// Sets [`Self::feed_health`] and [`Self::feed_warn_after`].
+    #[must_use]
+    pub fn with_feed_health(mut self, hook: FeedHealthHook, warn_after: Duration) -> Self {
+        self.feed_health = Some(hook);
+        self.feed_warn_after = warn_after;
+        self
+    }
+
     /// Validates configuration invariants against `is_namespaced`.
     pub fn validate(&self, is_namespaced: bool) -> Result<(), InformerError> {
         if self.max_objects == 0 {
@@ -202,6 +233,11 @@ impl InformerConfig {
                     "watch_timeout_seconds must be non-negative",
                 ));
             }
+        }
+        if self.relist_after_watch_failures == Some(0) {
+            return Err(InformerError::invalid_config(
+                "relist_after_watch_failures must be >= 1 when set",
+            ));
         }
         if let Some(period) = self.resync_period {
             if period.is_zero() {
@@ -368,6 +404,7 @@ struct InformerInner<T> {
     sync_tx: watch::Sender<SyncSnapshot>,
     run_exited: Notify,
     stats: AtomicStats,
+    feed: FeedTracker,
 }
 
 impl<T> InformerInner<T> {
@@ -467,6 +504,7 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
                 sync_tx,
                 run_exited: Notify::new(),
                 stats: AtomicStats::default(),
+                feed: FeedTracker::default(),
             }),
         })
     }
@@ -1213,6 +1251,7 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
                     if progress {
                         made_progress = true;
                         backoff.reset();
+                        self.inner.feed.on_progress(&self.inner.config);
                     }
                 }
                 LiveEventOutcome::WatchError(err) => {
@@ -1276,6 +1315,7 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
                             if progress {
                                 made_progress = true;
                                 backoff.reset();
+                                self.inner.feed.on_progress(&self.inner.config);
                             }
                         }
                         LiveEventOutcome::WatchError(err) => {
@@ -1304,8 +1344,13 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
         if made_progress || elapsed >= MIN_HEALTHY_WATCH_DURATION {
             backoff.reset();
         } else {
+            let relist = self.inner.feed.on_watch_failure(&self.inner.config);
             let delay = backoff.next_delay(None);
             self.sleep_cancellable(delay, shutdown).await;
+            if relist {
+                self.inner.stats.relists.fetch_add(1, Ordering::Relaxed);
+                return ReflectorPhase::NeedSync;
+            }
         }
         ReflectorPhase::OpenWatch { rv }
     }
@@ -1416,7 +1461,12 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
                     .hub
                     .dispatch_batch_to(targets, deltas, shutdown)
                     .await;
-                backoff.reset();
+                // A relist forced by watch failures is no recovery: the
+                // backoff keeps growing until a watch makes progress.
+                if !self.inner.feed.relist_forced() {
+                    backoff.reset();
+                    self.inner.feed.on_progress(&self.inner.config);
+                }
                 ReflectorPhase::OpenWatch { rv: rv.to_owned() }
             }
             Err(err) => {
@@ -1434,10 +1484,11 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
         shutdown: &mut ShutdownSignal,
     ) -> ReflectorPhase<S> {
         self.inner.stats.errors.fetch_add(1, Ordering::Relaxed);
+        let relist = is_relist_trigger(err) || self.inner.feed.on_watch_failure(&self.inner.config);
         let delay = backoff.next_delay(err.retry_after_seconds());
         self.sleep_cancellable(delay, shutdown).await;
 
-        if is_relist_trigger(err) {
+        if relist {
             self.inner.stats.relists.fetch_add(1, Ordering::Relaxed);
             ReflectorPhase::NeedSync
         } else {
@@ -1452,6 +1503,7 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
         shutdown: &mut ShutdownSignal,
     ) {
         self.inner.stats.errors.fetch_add(1, Ordering::Relaxed);
+        self.inner.feed.on_error(&self.inner.config);
         if err.kind() == crate::error::InformerErrorKind::CapacityExceeded {
             self.inner
                 .stats

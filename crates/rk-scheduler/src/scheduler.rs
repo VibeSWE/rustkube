@@ -60,8 +60,9 @@ use rk_client_api::{
     PatchOptions, RequestContext, ResourceObject, RkClient, Subresource, USER_AGENT_KUBE_SCHEDULER,
 };
 use rk_informer::{
-    EventSubscription, InformerConfig, InformerError, InformerEvent, Lister, OverflowPolicy,
-    SharedIndexInformer, SharedInformerFactory, ShutdownSignal, SubscriptionConfig,
+    DEFAULT_FEED_WARN_AFTER, EventSubscription, FactoryHandle, FeedHealthHook, InformerConfig,
+    InformerError, InformerEvent, Lister, OverflowPolicy, SharedIndexInformer,
+    SharedInformerFactory, ShutdownSignal, SubscriptionConfig,
 };
 use rk_scheduler_core::{
     ClusterSnapshot, DraPodAllocationPlan, DraPodPreFilter, ExtVerdict, FailReason,
@@ -185,10 +186,14 @@ const NODE_LEASE_NAMESPACE: &str = "kube-node-lease";
 /// ([`SchedulerOptions::renewal_gate`]).
 ///
 /// Each scheduler run (a standalone boot, every HA term) builds its own
-/// gate from its OWN initial LISTs, before its first cycle: every Node that
-/// exists then (keyed by `metadata.uid`) is held, and the `renewTime` of the
-/// same-name node Lease (`kube-node-lease`) in that LIST is the Node's
-/// baseline, whatever the Lease's UID or owner. The Lease LIST's
+/// gate from its OWN initial LISTs: every Node of its initial Node LIST
+/// (keyed by `metadata.uid`) is held from its first cycle on, and the
+/// `renewTime` of the same-name node Lease (`kube-node-lease`) in its own
+/// Lease LIST is the Node's baseline, whatever the Lease's UID or owner.
+/// The node Leases sync on their own (D38): the first cycle never waits for
+/// them, so a Node no renewal gate holds (the local Node, once its
+/// [`NodeGate`] opens) schedules at once, while every listed Node stays
+/// held, unverified, until the Lease LIST lands. The Lease LIST's
 /// `resourceVersion` seals a per-name revision filter: an event the LIST
 /// already covers (a buffered initial `Added`, a superseded value) is
 /// dropped before anything else, also for names absent from it (D33).
@@ -217,12 +222,25 @@ const NODE_LEASE_NAMESPACE: &str = "kube-node-lease";
 /// here: its [`NodeGate`] opens only once the in-process kubelet
 /// registered. Once released, a Node is scheduled as usual (taints,
 /// cordon, Ready).
+///
+/// A Lease watch that fails [`LEASE_WATCH_FAILURES_BEFORE_RELIST`] times in
+/// a row without progress falls back to the informer's own relist, with a
+/// bounded backoff, until a watch makes progress (D38); the revision filter
+/// and the baselines carry over, so a relisted newer value is an ordinary
+/// sample. A prolonged Lease feed failure, and the recovery after it, are
+/// reported once each ([`Self::on_lease_feed_health`]).
 #[derive(Clone, Debug, Default)]
 pub struct RenewalGateOptions {
     /// The identity this scheduler watches node Leases as (`None`: its own
     /// request context).
     pub lease_identity: Option<rk_client_api::Identity>,
+    /// Receives the node Lease feed's health changes (`None`: unreported).
+    pub on_lease_feed_health: Option<FeedHealthHook>,
 }
+
+/// Consecutive node Lease watch failures without progress after which the
+/// renewal gate's informer relists ([`RenewalGateOptions`]).
+pub const LEASE_WATCH_FAILURES_BEFORE_RELIST: u32 = 3;
 
 /// One Node the renewal gate holds.
 #[derive(Debug)]
@@ -243,6 +261,9 @@ struct RenewalGate {
     progress: BTreeMap<String, RenewProgress>,
     /// D33: node Lease revisions, sealed at the Lease LIST.
     revs: RvTracker,
+    /// D38: the Lease LIST landed ([`SchedulerCore::seed_renewal_leases`]);
+    /// until then every Lease event is dropped (the LIST covers it).
+    seeded: bool,
 }
 
 /// `true` when `lease` is the node Lease of the Node with UID `node_uid`:
@@ -2510,31 +2531,26 @@ impl<K: Clock> SchedulerCore<K> {
         }
     }
 
-    /// F-326 r11/r12: begins this run's renewal gate
-    /// ([`RenewalGateOptions`]) from its initial LISTs, before the first
-    /// cycle: every listed Node (but the [`SchedulerOptions::held_node`]
-    /// one) is held; each same-name Lease's `renewTime` in `leases` is its
-    /// baseline, and `lease_list_rv` (the `resourceVersion` of that same
-    /// Lease snapshot) seals the Lease revision filter. A Node already
-    /// admitted is re-admitted as held.
+    /// F-326 r11/r12: begins this run's renewal gate in one step
+    /// ([`Self::hold_listed_nodes`], then [`Self::seed_renewal_leases`]).
     pub fn begin_renewal_gate(
         &mut self,
         nodes: &[Arc<NodeObject>],
         leases: &[Arc<LeaseObject>],
         lease_list_rv: &str,
     ) {
+        self.hold_listed_nodes(nodes);
+        self.seed_renewal_leases(leases, lease_list_rv);
+    }
+
+    /// F-326 r11-r13: begins this run's renewal gate
+    /// ([`RenewalGateOptions`]) from its initial Node LIST, before the first
+    /// cycle: every listed Node (but the [`SchedulerOptions::held_node`]
+    /// one) is held, unverified until [`Self::seed_renewal_leases`]. A Node
+    /// already admitted is re-admitted as held.
+    pub fn hold_listed_nodes(&mut self, nodes: &[Arc<NodeObject>]) {
         let exempt = self.held_node.as_ref().map(|g| g.node().to_owned());
         let mut gate = RenewalGate::default();
-        for l in leases {
-            let m = &l.0.metadata;
-            if m.namespace != NODE_LEASE_NAMESPACE {
-                continue;
-            }
-            let _seeded = gate.revs.admit_upsert(&m.name, &m.uid, &m.resource_version);
-            gate.progress
-                .insert(m.name.clone(), RenewProgress::new(l.0.spec.renew_time));
-        }
-        gate.revs.seal(lease_list_rv);
         let mut admitted = Vec::new();
         for n in nodes {
             let m = &n.0.metadata;
@@ -2559,14 +2575,38 @@ impl<K: Clock> SchedulerCore<K> {
         }
     }
 
-    /// F-326 r11/r12: applies a node Lease informer event to the renewal
-    /// gate, in the same serialized sequence as Node events. An event the
-    /// Lease LIST covers, or older than one applied, is dropped first (D33);
+    /// F-326 r12/r13 (D33, D38): seeds the renewal gate from its own Lease
+    /// LIST, once: each same-name Lease's `renewTime` in `leases` is its
+    /// baseline, and `lease_list_rv` (the `resourceVersion` of that same
+    /// Lease snapshot) seals the Lease revision filter. Lease events are
+    /// applied from then on. No-op without a gate or once seeded.
+    pub fn seed_renewal_leases(&mut self, leases: &[Arc<LeaseObject>], lease_list_rv: &str) {
+        let Some(gate) = self.renewal.as_mut().filter(|g| !g.seeded) else {
+            return;
+        };
+        for l in leases {
+            let m = &l.0.metadata;
+            if m.namespace != NODE_LEASE_NAMESPACE {
+                continue;
+            }
+            let _seeded = gate.revs.admit_upsert(&m.name, &m.uid, &m.resource_version);
+            gate.progress
+                .insert(m.name.clone(), RenewProgress::new(l.0.spec.renew_time));
+        }
+        gate.revs.seal(lease_list_rv);
+        gate.seeded = true;
+    }
+
+    /// F-326 r11-r13: applies a node Lease informer event to the renewal
+    /// gate, in the same serialized sequence as Node events. Before the
+    /// gate's Lease LIST is seeded every event is dropped (D38: that LIST,
+    /// taken later, covers it). An event the Lease LIST covers, or older
+    /// than one applied, is dropped first (D33);
     /// a renewal of a held Node's Lease (D34) releases it, and its latest
     /// accepted object is re-admitted as a candidate. `true` when a Node
     /// was released.
     pub fn on_lease_event(&mut self, event: &InformerEvent<LeaseObject>) -> bool {
-        let Some(g) = self.renewal.as_mut() else {
+        let Some(g) = self.renewal.as_mut().filter(|g| g.seeded) else {
             return false;
         };
         let lease = match event {
@@ -4573,8 +4613,7 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Scheduler<C> {
         let ns_inf = factory.informer::<NamespaceObject>()?;
         let pod_inf = factory.informer::<PodObject>()?;
         let nodes = node_inf.subscribe(sub)?;
-        let (lease_inf, leases) =
-            lease_feed(&factory, &ctx, options.renewal_gate.as_ref(), sub)?.unzip();
+        let lease = lease_feed(&client, &ctx, options.renewal_gate.as_ref(), sub)?;
         let namespaces = ns_inf.subscribe(sub)?;
         let pods = pod_inf.subscribe(sub)?;
         let (spread_inf, spread) = if options.default_spread {
@@ -4621,27 +4660,22 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Scheduler<C> {
             options.max_in_flight_reports,
         );
         // Subscribed before seeding: an opening after it always wakes the loop.
+        let gated = lease.is_some();
+        let (lease_factory, lease_sync, leases) = match lease {
+            Some((f, i, l)) => (Some(f), Some(i), Some(l)),
+            None => (None, None, None),
+        };
         let mut gates = Gates {
             node: options.held_node.as_ref().map(|g| g.subscribe()),
+            lease_sync,
             leases,
         };
         drop(options);
-        let handle = factory.start()?;
-        let synced = tokio::select! {
-            () = shutdown.cancelled() => None,
-            r = handle.wait_for_cache_sync() => Some(r),
+        let Some((handle, lease_handle)) =
+            start_and_sync(&factory, lease_factory.as_ref(), &mut shutdown).await?
+        else {
+            return Ok(RunStats::default());
         };
-        match synced {
-            None => {
-                handle.shutdown_and_join().await;
-                return Ok(RunStats::default());
-            }
-            Some(Err(e)) => {
-                handle.shutdown_and_join().await;
-                return Err(e);
-            }
-            Some(Ok(())) => {}
-        }
         // Seed the full listed state before the first cycle: every bound pod
         // is accounted before any pending pod is considered.
         if let Some(v) = &volume_inf {
@@ -4653,8 +4687,12 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Scheduler<C> {
         if let Some(d) = &dra_inf {
             d.seed(&mut core);
         }
-        let feeds = (&ns_inf, &node_inf, lease_inf.as_ref());
-        seed_core(&mut core, feeds, spread_inf.as_ref(), &io.pods);
+        seed_core(
+            &mut core,
+            (&ns_inf, &node_inf, gated),
+            spread_inf.as_ref(),
+            &io.pods,
+        );
 
         let mut subs = LiveSubs {
             nodes,
@@ -4677,7 +4715,42 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Scheduler<C> {
         ))
         .await;
         handle.shutdown_and_join().await;
+        stop_handle(lease_handle).await;
         Ok(stats)
+    }
+}
+
+/// Starts `factory` and, under its own handle, `lease_factory` (D38: the
+/// node Lease informer stays outside the cache sync the first cycle waits
+/// for), then waits for `factory`'s sync. `None`: `shutdown` fired first;
+/// both handles are joined on `None` and on an error.
+async fn start_and_sync<C: RkClient + Clone + Send + Sync + 'static>(
+    factory: &SharedInformerFactory<C>,
+    lease_factory: Option<&SharedInformerFactory<C>>,
+    shutdown: &mut ShutdownSignal,
+) -> Result<Option<(FactoryHandle, Option<FactoryHandle>)>, InformerError> {
+    let lease_handle = lease_factory
+        .map(SharedInformerFactory::start)
+        .transpose()?;
+    let handle = factory.start()?;
+    let synced = tokio::select! {
+        () = shutdown.cancelled() => None,
+        r = handle.wait_for_cache_sync() => Some(r),
+    };
+    match synced {
+        Some(Ok(())) => Ok(Some((handle, lease_handle))),
+        failed => {
+            handle.shutdown_and_join().await;
+            stop_handle(lease_handle).await;
+            failed.transpose().map(|_| None)
+        }
+    }
+}
+
+/// Shuts down and joins an optional informer handle.
+async fn stop_handle(handle: Option<FactoryHandle>) {
+    if let Some(h) = handle {
+        h.shutdown_and_join().await;
     }
 }
 
@@ -4693,16 +4766,20 @@ async fn gate_opened(gate: &mut Option<watch::Receiver<bool>>) -> Option<()> {
     opened.then_some(())
 }
 
-/// The scheduling gates [`event_loop`] watches: the [`NodeGate`]'s opening
-/// and the renewal gate's node Leases.
+/// The scheduling gates [`event_loop`] watches: the [`NodeGate`]'s opening,
+/// the renewal gate's node Lease LIST (D38: awaited here, not before the
+/// first cycle) and its node Lease events.
 struct Gates {
     node: Option<watch::Receiver<bool>>,
+    lease_sync: Option<SharedIndexInformer<LeaseObject>>,
     leases: Option<EventSubscription<LeaseObject>>,
 }
 
 /// What [`Gates::changed`] saw.
 enum GateChange {
     NodeOpened,
+    /// The node Lease snapshot and its `resourceVersion`.
+    LeaseSynced(Vec<Arc<LeaseObject>>, String),
     Lease(InformerEvent<LeaseObject>),
 }
 
@@ -4712,6 +4789,7 @@ impl Gates {
     async fn changed(&mut self) -> Option<GateChange> {
         tokio::select! {
             Some(()) = gate_opened(&mut self.node) => Some(GateChange::NodeOpened),
+            Some((l, rv)) = lease_synced(&mut self.lease_sync) => Some(GateChange::LeaseSynced(l, rv)),
             Some(e) = recv_lease(&mut self.leases) => Some(GateChange::Lease(e)),
             else => None,
         }
@@ -4724,10 +4802,25 @@ fn on_gate_change(core: &mut SchedulerCore<TokioClock>, change: GateChange) {
         GateChange::NodeOpened => {
             core.on_gate_opened();
         }
+        GateChange::LeaseSynced(leases, rv) => core.seed_renewal_leases(&leases, &rv),
         GateChange::Lease(e) => {
             core.on_lease_event(&e);
         }
     }
+}
+
+/// The node Lease snapshot once the renewal gate's Lease informer synced
+/// (then `sync` is cleared); `None` at once without one (the branch stays
+/// disabled) or when it stopped before syncing (the listed Nodes stay
+/// held).
+async fn lease_synced(
+    sync: &mut Option<SharedIndexInformer<LeaseObject>>,
+) -> Option<(Vec<Arc<LeaseObject>>, String)> {
+    let synced = sync.as_ref()?.wait_for_sync().await;
+    let inf = sync.take()?;
+    synced.ok()?;
+    let snap = inf.lister().snapshot();
+    Some((snap.list_all(), snap.last_resource_version().to_owned()))
 }
 
 /// The next node Lease event; `None` at once when the renewal gate watches
@@ -5182,23 +5275,18 @@ fn report_watch_confirmed<C: RkClient + Clone + Send + Sync + 'static, K: Clock>
 /// then pods.
 fn seed_core<K: Clock>(
     core: &mut SchedulerCore<K>,
-    (ns_inf, node_inf, lease_inf): SeedFeeds<'_>,
+    (ns_inf, node_inf, gated): SeedFeeds<'_>,
     spread_inf: Option<&SpreadInformers>,
     pods: &Lister<PodObject>,
 ) {
     let ns_snap = ns_inf.lister().snapshot();
     core.seed_namespaces(&ns_snap.list_all(), ns_snap.last_resource_version());
     let node_snap = node_inf.lister().snapshot();
-    if let Some(l) = lease_inf {
-        // F-326 r11/r12: this run's renewal gate, from its own initial
-        // LISTs (one Lease snapshot: its objects and its resourceVersion),
-        // before the Nodes are seeded and before the first cycle.
-        let leases = l.lister().snapshot();
-        core.begin_renewal_gate(
-            &node_snap.list_all(),
-            &leases.list_all(),
-            leases.last_resource_version(),
-        );
+    if gated {
+        // F-326 r11-r13: this run's renewal gate holds every Node of its
+        // initial LIST before the Nodes are seeded and before the first
+        // cycle; its Lease LIST seeds it later ([`Gates`], D38).
+        core.hold_listed_nodes(&node_snap.list_all());
     }
     core.seed_nodes(&node_snap.list_all(), node_snap.last_resource_version());
     if let Some(i) = spread_inf {
@@ -5208,30 +5296,35 @@ fn seed_core<K: Clock>(
     core.seed_pods(&pod_snap.list_all(), pod_snap.last_resource_version());
 }
 
-/// The informers [`seed_core`] seeds from: Namespaces, Nodes and, with a
-/// renewal gate, node Leases.
+/// The informers [`seed_core`] seeds from: Namespaces and Nodes, and
+/// whether a renewal gate holds the listed Nodes.
 type SeedFeeds<'a> = (
     &'a SharedIndexInformer<NamespaceObject>,
     &'a SharedIndexInformer<NodeObject>,
-    Option<&'a SharedIndexInformer<LeaseObject>>,
+    bool,
 );
 
-/// A node Lease informer and its live subscription ([`lease_feed`]).
-type LeaseFeed = (
+/// A node Lease informer, its own factory and its live subscription
+/// ([`lease_feed`]).
+type LeaseFeed<C> = (
+    SharedInformerFactory<C>,
     SharedIndexInformer<LeaseObject>,
     EventSubscription<LeaseObject>,
 );
 
-/// F-326 r11: the renewal gate's node Lease informer (`kube-node-lease`
-/// only, read as [`RenewalGateOptions::lease_identity`], else as `ctx`) and
-/// its live subscription, synced with every other informer before the
-/// first cycle; `None` without a gate.
+/// F-326 r11-r13: the renewal gate's node Lease informer
+/// (`kube-node-lease` only, read as [`RenewalGateOptions::lease_identity`],
+/// else as `ctx`), in a factory of its own so the first cycle never waits
+/// for its sync (D38), relisting after
+/// [`LEASE_WATCH_FAILURES_BEFORE_RELIST`] watch failures, reporting to
+/// [`RenewalGateOptions::on_lease_feed_health`]; and its live subscription.
+/// `None` without a gate.
 fn lease_feed<C: RkClient + Clone + Send + Sync + 'static>(
-    factory: &SharedInformerFactory<C>,
+    client: &C,
     ctx: &RequestContext,
     gate: Option<&RenewalGateOptions>,
     sub: SubscriptionConfig,
-) -> Result<Option<LeaseFeed>, InformerError> {
+) -> Result<Option<LeaseFeed<C>>, InformerError> {
     let Some(g) = gate else {
         return Ok(None);
     };
@@ -5239,12 +5332,17 @@ fn lease_feed<C: RkClient + Clone + Send + Sync + 'static>(
         .lease_identity
         .clone()
         .map_or_else(|| ctx.clone(), RequestContext::new);
-    let cfg = InformerConfig::new()
+    let mut cfg = InformerConfig::new()
         .with_request_context(lease_ctx)
-        .with_scope(NamespaceScope::namespaced(NODE_LEASE_NAMESPACE));
+        .with_scope(NamespaceScope::namespaced(NODE_LEASE_NAMESPACE))
+        .with_relist_after_watch_failures(LEASE_WATCH_FAILURES_BEFORE_RELIST);
+    if let Some(hook) = &g.on_lease_feed_health {
+        cfg = cfg.with_feed_health(hook.clone(), DEFAULT_FEED_WARN_AFTER);
+    }
+    let factory = SharedInformerFactory::new(client.clone());
     let inf = factory.informer_with::<LeaseObject>(cfg)?;
     let live = inf.subscribe(sub)?;
-    Ok(Some((inf, live)))
+    Ok(Some((factory, inf, live)))
 }
 
 /// One scheduling cycle plus its follow-up task.

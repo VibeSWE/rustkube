@@ -44,6 +44,7 @@ pub mod clock;
 pub mod error;
 pub mod events;
 pub mod factory;
+pub mod feed;
 pub mod index;
 pub mod informer;
 pub mod key;
@@ -62,6 +63,7 @@ pub use events::{
     SubscriptionConfig, SyncHandlerGuard,
 };
 pub use factory::{FactoryHandle, SharedInformerFactory};
+pub use feed::{DEFAULT_FEED_WARN_AFTER, FeedHealth, FeedHealthHook};
 pub use index::{INDEX_BY_NAMESPACE, INDEX_BY_OWNER_UID, IndexDef, IndexFunc};
 pub use informer::{
     DEFAULT_LIST_PAGE_LIMIT, InformerConfig, InformerStats, SharedIndexInformer, SyncMode,
