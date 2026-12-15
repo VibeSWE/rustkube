@@ -88,6 +88,7 @@ fn peer(name: &str, cidr: &str, addr: Option<&str>) -> PeerNode {
     PeerNode {
         name: name.to_owned(),
         pod_cidr: cidr.to_owned(),
+        claims: crate::node_ipam::ipv4_network(cidr).into_iter().collect(),
         internal_ip: addr.map(ip),
         vtep_mac: None,
         backend: None,
@@ -107,7 +108,7 @@ fn desired_routes_skip_self_and_flag_unroutable_peers() {
         peer("noip", "10.244.4.0/24", None),
         peer("dup", "10.244.5.0/24", Some("192.0.2.10")),
         peer("v6", "fd00::/64", Some("192.0.2.13")),
-        peer("overlap", "10.244.0.0/16", Some("192.0.2.14")),
+        peer("overlap", "10.244.0.0/24", Some("192.0.2.14")),
     ];
     let (want, problems) = desired_routes("me", own, Some(policy()), &peers, &host());
     assert_eq!(
@@ -551,6 +552,10 @@ fn policy() -> NodeCidrPolicy {
 
 #[test]
 fn only_node_blocks_of_the_cluster_network_with_one_owner_are_routed() {
+    // F-326 D12: a route destination is exactly one node block of the
+    // policy, and ownership counts EVERY range a Node names: a supernet
+    // (here the default route and the whole cluster range) makes every
+    // block it covers ambiguous, so nothing it covers is routed.
     let peers = [
         peer("a", "10.244.1.0/24", Some("192.0.2.11")),
         peer("outside", "198.51.100.0/24", Some("192.0.2.12")),
@@ -560,6 +565,34 @@ fn only_node_blocks_of_the_cluster_network_with_one_owner_are_routed() {
         peer("dup2", "10.244.7.0/24", Some("192.0.2.16")),
     ];
     let (want, problems) = desired_routes("", None, Some(policy()), &peers, &host());
+    assert!(want.is_empty(), "{want:?}");
+    let flagged: BTreeMap<&str, &str> = problems
+        .iter()
+        .map(|(p, m)| (p.as_str(), m.as_str()))
+        .collect();
+    assert_eq!(
+        flagged.keys().copied().collect::<Vec<_>>(),
+        ["a", "default", "dup1", "dup2", "outside", "wide"]
+    );
+    assert!(
+        flagged["a"].contains("overlaps peer node default's range 0.0.0.0/0"),
+        "{}",
+        flagged["a"]
+    );
+    assert!(flagged["outside"].contains("outside the cluster pod network 10.244.0.0/16"));
+    assert!(flagged["default"].contains("outside the cluster pod network"));
+    assert!(flagged["wide"].contains("not one /24 node block"));
+    assert!(flagged["dup1"].contains("ambiguous owner"));
+    assert!(flagged["dup2"].contains("ambiguous owner"));
+
+    // Without the supernets: the single-owner block is routed; a range
+    // outside the cluster refuses no one it does not intersect.
+    let narrow: Vec<PeerNode> = peers
+        .iter()
+        .filter(|p| p.name != "default" && p.name != "wide")
+        .cloned()
+        .collect();
+    let (want, problems) = desired_routes("", None, Some(policy()), &narrow, &host());
     assert_eq!(
         want,
         vec![GatewayRoute {
@@ -569,19 +602,8 @@ fn only_node_blocks_of_the_cluster_network_with_one_owner_are_routed() {
             onlink: None,
         }]
     );
-    let flagged: BTreeMap<&str, &str> = problems
-        .iter()
-        .map(|(p, m)| (p.as_str(), m.as_str()))
-        .collect();
-    assert_eq!(
-        flagged.keys().copied().collect::<Vec<_>>(),
-        ["default", "dup1", "dup2", "outside", "wide"]
-    );
-    assert!(flagged["outside"].contains("outside the cluster pod network 10.244.0.0/16"));
-    assert!(flagged["default"].contains("outside the cluster pod network"));
-    assert!(flagged["wide"].contains("not one /24 node block"));
-    assert!(flagged["dup1"].contains("overlaps peer node dup2's"));
-    assert!(flagged["dup2"].contains("overlaps peer node dup1's"));
+    let flagged: Vec<&str> = problems.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(flagged, ["outside", "dup1", "dup2"]);
 
     // Without a known policy only overlaps are refused: the wide range
     // makes every block inside it ambiguous (fail closed).
@@ -593,6 +615,88 @@ fn only_node_blocks_of_the_cluster_network_with_one_owner_are_routed() {
             .any(|(p, m)| p == "a" && m.contains("ambiguous owner")),
         "{problems:?}"
     );
+}
+
+/// F-326 D12: ownership counts every range a Node names, whatever its
+/// size; route destinations stay exact node blocks. An imported `/25`
+/// secondary of a dual-stack (IPv6-primary) Node, a disagreeing larger
+/// scalar, a dual-stack Node's IPv6 secondary and a range outside the
+/// cluster, seen by a worker and by a route-only voter alike. B3: every
+/// list is one the API accepts (at most one range per family).
+#[test]
+fn any_intersecting_range_blocks_a_route_but_only_node_blocks_are_routed() {
+    let peers = [
+        from_fields("a", "10.244.1.0/24", &["10.244.1.0/24"], "192.0.2.31"),
+        from_fields("sub", "", &["fd00:2::/64", "10.244.1.128/25"], "192.0.2.32"),
+        from_fields("big", "10.244.2.0/23", &["10.244.20.0/24"], "192.0.2.33"),
+        from_fields("b2", "", &["10.244.2.0/24"], "192.0.2.34"),
+        from_fields("b3", "10.244.3.0/24", &["10.244.3.0/24"], "192.0.2.35"),
+        from_fields(
+            "unrelated",
+            "",
+            &["10.244.30.0/24", "fd00:30::/64"],
+            "192.0.2.36",
+        ),
+        from_fields("outside", "", &["198.51.100.0/24"], "192.0.2.38"),
+        from_fields("plain", "", &["10.244.31.0/24"], "192.0.2.37"),
+    ];
+    let mut worker = peers.to_vec();
+    worker.push(from_fields(
+        "me",
+        "10.244.5.0/24",
+        &["10.244.5.0/24"],
+        "192.0.2.10",
+    ));
+    for (own, own_cidr, all) in [
+        ("", None, peers.to_vec()),
+        ("me", parse_pod_cidr("10.244.5.0/24"), worker),
+    ] {
+        let (want, problems) = desired_routes(own, own_cidr, Some(policy()), &all, &host());
+        let routed: Vec<String> = want
+            .iter()
+            .map(|r| format!("{}/{}", r.dst, r.dst_len))
+            .collect();
+        assert_eq!(
+            routed,
+            ["10.244.30.0/24", "10.244.31.0/24"],
+            "{own:?}: {problems:?}"
+        );
+        let flagged: BTreeMap<&str, &str> = problems
+            .iter()
+            .map(|(p, m)| (p.as_str(), m.as_str()))
+            .collect();
+        assert!(
+            flagged["a"].contains("overlaps peer node sub's range 10.244.1.128/25"),
+            "{own:?}: {problems:?}"
+        );
+        for b in ["b2", "b3"] {
+            assert!(
+                flagged[b].contains("overlaps peer node big's range 10.244.2.0/23"),
+                "{own:?} {b}: {problems:?}"
+            );
+        }
+        // `big` routes nothing (inconsistent fields); `sub` (an IPv6
+        // primary) and `outside` (not a cluster block) are only noted as not
+        // routed, never as an ambiguous owner; `unrelated` (dual-stack,
+        // IPv4 first) and `plain` are not flagged at all.
+        assert!(
+            flagged["sub"].contains("not an IPv4 CIDR"),
+            "{own:?}: {problems:?}"
+        );
+        assert!(
+            flagged["outside"].contains("outside the cluster pod network"),
+            "{own:?}: {problems:?}"
+        );
+        for noted in ["sub", "outside"] {
+            assert!(
+                !flagged[noted].contains("overlaps"),
+                "{own:?} {noted}: {problems:?}"
+            );
+        }
+        for fine in ["unrelated", "plain", "big"] {
+            assert!(!flagged.contains_key(fine), "{own:?} {fine}: {problems:?}");
+        }
+    }
 }
 
 #[test]
@@ -1278,6 +1382,35 @@ fn diff_touches_only_owned_routes_and_respects_foreign_ones() {
 }
 
 #[test]
+fn peer_node_reads_the_primary_pod_cidr() {
+    // F-326 D2: `spec.podCIDRs[0]`, else `spec.podCIDR`; disagreeing
+    // fields give no range.
+    let cases: [(&str, &[&str], &str); 6] = [
+        ("", &[], ""),
+        ("10.244.1.0/24", &[], "10.244.1.0/24"),
+        ("", &["10.244.2.0/24"], "10.244.2.0/24"),
+        ("", &["10.244.3.0/24", "fd00:3::/64"], "10.244.3.0/24"),
+        (
+            "10.244.4.0/24",
+            &["10.244.4.0/24", "fd00:4::/64"],
+            "10.244.4.0/24",
+        ),
+        ("10.244.5.0/24", &["10.244.6.0/24"], ""),
+    ];
+    for (scalar, list, want) in cases {
+        let mut n = Node::default();
+        n.metadata.name = "w".to_owned();
+        n.spec.pod_cidr = scalar.to_owned();
+        n.spec.pod_cidrs = list.iter().map(|c| (*c).to_owned()).collect();
+        assert_eq!(
+            PeerNode::from_node(&n).pod_cidr,
+            want,
+            "{scalar:?} {list:?}"
+        );
+    }
+}
+
+#[test]
 fn peer_node_reads_the_first_ipv4_internal_ip() {
     let mut n = Node::default();
     n.metadata.name = "w".to_owned();
@@ -1500,4 +1633,151 @@ async fn f276_the_forward_recheck_follows_note_pass_and_stops_on_shutdown() {
     let n = count();
     tokio::time::sleep(every * 5).await;
     assert_eq!(count(), n, "F-276: nothing is checked after shutdown");
+}
+
+/// A peer as the informer delivers it: from a Node object, so
+/// [`PeerNode::claims`] comes from both fields.
+fn from_fields(name: &str, scalar: &str, list: &[&str], addr: &str) -> PeerNode {
+    let mut n = Node::default();
+    n.metadata.name = name.to_owned();
+    n.spec.pod_cidr = scalar.to_owned();
+    n.spec.pod_cidrs = list.iter().map(|c| (*c).to_owned()).collect();
+    n.status.addresses = vec![rk_api_core::NodeAddress {
+        type_: "InternalIP".to_owned(),
+        address: addr.to_owned(),
+    }];
+    PeerNode::from_node(&n)
+}
+
+/// F-326 D6: the routed range stays the primary, but every collision check
+/// (this node's own block, the pinned claim, and peer routes) counts every
+/// IPv4 range a Node names: an IPv4 secondary behind an IPv6 primary, a
+/// secondary entry, a disagreeing scalar, and a range with host bits.
+/// Unrelated Nodes stay routed; no ambiguous range is served.
+#[test]
+fn every_named_ipv4_range_collides_but_only_the_primary_is_routed() {
+    let peers = [
+        from_fields(
+            "v6first",
+            "",
+            &["fd00:1::/64", "10.244.1.0/24"],
+            "192.0.2.21",
+        ),
+        from_fields(
+            "second",
+            "",
+            &["10.244.0.0/24", "10.244.3.0/24"],
+            "192.0.2.22",
+        ),
+        from_fields("scalar", "10.244.2.0/24", &["10.244.9.0/24"], "192.0.2.23"),
+        from_fields("hostbits", "", &["10.244.4.9/24"], "192.0.2.24"),
+        from_fields("plain", "10.244.6.0/24", &["10.244.6.0/24"], "192.0.2.25"),
+    ];
+    assert_eq!(
+        peers.first().map(|p| (p.pod_cidr.as_str(), p.claims.len())),
+        Some(("fd00:1::/64", 1)),
+        "the IPv6 primary is routed (refused: IPv4 only); its IPv4 entry collides"
+    );
+    // Explicit claims of this node's own (or pinned) block, one per field.
+    for (own, holder) in [
+        ("10.244.1.0/24", "v6first"),
+        ("10.244.3.0/24", "second"),
+        ("10.244.2.0/24", "scalar"),
+        ("10.244.9.0/24", "scalar"),
+        ("10.244.4.0/24", "hostbits"),
+    ] {
+        let why = own_block_problem("me", own, Some(policy()), &peers)
+            .unwrap_or_else(|| panic!("{own} collides with {holder}"));
+        assert!(why.contains(holder), "{own}: {why}");
+        let pinned = pinned_block_problem("me", own, Some(own), Some(policy()), &peers)
+            .unwrap_or_else(|| panic!("pinned {own} collides with {holder}"));
+        assert!(pinned.contains(holder), "{own}: {pinned}");
+    }
+    assert_eq!(
+        own_block_problem("me", "10.244.5.0/24", Some(policy()), &peers),
+        None
+    );
+    assert_eq!(
+        pinned_block_problem(
+            "me",
+            "10.244.5.0/24",
+            Some("10.244.5.0/24"),
+            Some(policy()),
+            &peers
+        ),
+        None
+    );
+
+    // Pre-existing collisions between peers: a Node whose primary another
+    // Node names in any field is not routed; unrelated Nodes are.
+    let mut all = peers.to_vec();
+    all.push(from_fields(
+        "me",
+        "10.244.5.0/24",
+        &["10.244.5.0/24"],
+        "192.0.2.10",
+    ));
+    all.push(from_fields(
+        "on-second",
+        "10.244.3.0/24",
+        &["10.244.3.0/24"],
+        "192.0.2.26",
+    ));
+    all.push(from_fields(
+        "on-scalar",
+        "",
+        &["10.244.9.0/24"],
+        "192.0.2.27",
+    ));
+    all.push(from_fields(
+        "on-v6first",
+        "",
+        &["10.244.1.0/24"],
+        "192.0.2.28",
+    ));
+    all.push(from_fields(
+        "on-hostbits",
+        "10.244.4.0/24",
+        &["10.244.4.0/24"],
+        "192.0.2.29",
+    ));
+    // This node's own secondary collides with a peer's primary too.
+    all.retain(|p| p.name != "me");
+    all.push(from_fields(
+        "me",
+        "",
+        &["10.244.5.0/24", "10.244.7.0/24"],
+        "192.0.2.10",
+    ));
+    all.push(from_fields(
+        "on-own",
+        "10.244.7.0/24",
+        &["10.244.7.0/24"],
+        "192.0.2.30",
+    ));
+    let own = parse_pod_cidr("10.244.5.0/24");
+    let (want, problems) = desired_routes("me", own, Some(policy()), &all, &host());
+    let routed: Vec<String> = want
+        .iter()
+        .map(|r| format!("{}/{}", r.dst, r.dst_len))
+        .collect();
+    // `second` (10.244.0.0/24) and `plain` (10.244.6.0/24) only.
+    assert_eq!(routed, ["10.244.0.0/24", "10.244.6.0/24"], "{problems:?}");
+    let flagged: BTreeSet<&str> = problems.iter().map(|(p, _)| p.as_str()).collect();
+    // `scalar` names no routed range at all (inconsistent: skipped).
+    for name in [
+        "v6first",
+        "hostbits",
+        "on-second",
+        "on-scalar",
+        "on-v6first",
+        "on-hostbits",
+        "on-own",
+    ] {
+        assert!(flagged.contains(name), "{name} refused: {problems:?}");
+    }
+    assert!(
+        !flagged.contains("plain") && !flagged.contains("second"),
+        "{problems:?}"
+    );
 }

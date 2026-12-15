@@ -2936,7 +2936,9 @@ pub use rk_controller_manager::endpointslice::ENDPOINTSLICE_CONTROLLER_USER;
 ///   `approve`) `kubernetes.io/kube-apiserver-client`, `get` Nodes
 ///   (to refuse bootstrap requests for an existing node's identity), and
 ///   `create` / `get` / `update` its durable node-identity claim
-///   `ConfigMap`s (`kube-system/rk-node-claim-*`, never any other);
+///   `ConfigMap`s (`kube-system/rk-node-claim-*`, never any other), and
+///   `create` core/v1 Events in `default` only (a node-bound token's
+///   `NodeIdentityAdopted`, F-326);
 /// * `system:serviceaccount:kube-system:node-controller` may read the `kube-node-lease`
 ///   Leases (Lease-age readiness of joined workers);
 /// * `system:controller:endpointslice-controller` holds upstream's
@@ -2944,6 +2946,10 @@ pub use rk_controller_manager::endpointslice::ENDPOINTSLICE_CONTROLLER_USER;
 ///   Services, Pods and Nodes, `update services/finalizers`, read / list /
 ///   watch / create / update / delete EndpointSlices, and record Events.
 struct AgentJoinAuthorizer;
+
+/// The one namespace the certificate controller may `create` core/v1
+/// Events in (F-326 `NodeIdentityAdopted` on a cluster-scoped Node).
+const CSR_CONTROLLER_EVENT_NAMESPACE: &str = "default";
 
 impl AgentJoinAuthorizer {
     fn allowed(attrs: &Attributes<'_>) -> bool {
@@ -2980,8 +2986,16 @@ impl AgentJoinAuthorizer {
                     )
             }
             ("" | "events.k8s.io", "events", "") => {
-                user.name == ENDPOINTSLICE_CONTROLLER_USER
-                    && matches!(verb, "create" | "update" | "patch")
+                (user.name == ENDPOINTSLICE_CONTROLLER_USER
+                    && matches!(verb, "create" | "update" | "patch"))
+                    // F-326: ONLY `create` of a core/v1 Event in `default`
+                    // (where the `NodeIdentityAdopted` Event of a
+                    // node-bound adoption is recorded for the cluster-scoped
+                    // Node); no other verb, group or namespace.
+                    || (user.name == CSR_CONTROLLER_USER
+                        && verb == "create"
+                        && res.group.is_empty()
+                        && attrs.request.namespace == CSR_CONTROLLER_EVENT_NAMESPACE)
             }
             ("", "nodes", "") => user.name == CSR_CONTROLLER_USER && verb == "get",
             // Every joined node reads the published worker settings
@@ -4869,6 +4883,71 @@ mod tests {
         ] {
             assert_eq!(
                 authz.decide(&denied),
+                RbacDecision::NoOpinion,
+                "unexpected allow for {denied:?}"
+            );
+        }
+    }
+
+    /// F-326: the certificate controller's Event grant is exactly `create`
+    /// of a core/v1 `events` object in `default`, in both the agent-join
+    /// and the controllers-only authorizer; nothing else about Events (or
+    /// any other new resource) is granted.
+    #[test]
+    fn csr_controller_may_only_create_core_events_in_default() {
+        let groups = vec!["system:authenticated".to_owned()];
+        let csr = UserInfo::new(CSR_CONTROLLER_USER, &groups);
+        let other = UserInfo::new("system:controller:other", &groups);
+        fn mk<'a>(
+            user: UserInfo<'a>,
+            verb: &'static str,
+            group: &'static str,
+            resource: &'static str,
+            namespace: &'static str,
+        ) -> Attributes<'a> {
+            Attributes::new(AuthzRequest {
+                user,
+                verb,
+                namespace,
+                target: Target::Resource(ResourceAttrs {
+                    group,
+                    resource,
+                    subresource: "",
+                    name: "",
+                }),
+            })
+        }
+        let allowed = mk(csr, "create", "", "events", "default");
+        assert_eq!(AgentJoinAuthorizer.decide(&allowed), RbacDecision::Allow);
+        assert_eq!(
+            CsrControllerAuthorizer.decide(&allowed),
+            RbacDecision::Allow
+        );
+        for denied in [
+            mk(csr, "patch", "", "events", "default"),
+            mk(csr, "update", "", "events", "default"),
+            mk(csr, "delete", "", "events", "default"),
+            mk(csr, "deletecollection", "", "events", "default"),
+            mk(csr, "get", "", "events", "default"),
+            mk(csr, "list", "", "events", "default"),
+            mk(csr, "watch", "", "events", "default"),
+            mk(csr, "create", "", "events", "kube-system"),
+            mk(csr, "create", "", "events", ""),
+            mk(csr, "create", "events.k8s.io", "events", "default"),
+            mk(csr, "patch", "events.k8s.io", "events", "default"),
+            mk(csr, "create", "", "nodes", ""),
+            mk(csr, "update", "", "nodes", ""),
+            mk(csr, "patch", "", "nodes", ""),
+            mk(csr, "create", "", "secrets", "default"),
+            mk(other, "create", "", "events", "default"),
+        ] {
+            assert_eq!(
+                AgentJoinAuthorizer.decide(&denied),
+                RbacDecision::NoOpinion,
+                "unexpected allow for {denied:?}"
+            );
+            assert_eq!(
+                CsrControllerAuthorizer.decide(&denied),
                 RbacDecision::NoOpinion,
                 "unexpected allow for {denied:?}"
             );

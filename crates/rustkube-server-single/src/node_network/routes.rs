@@ -162,8 +162,9 @@ pub fn desired_routes(
 /// peer (`overlay`: this node's device, `None` when it has none), pending
 /// (no vtep MAC published yet) or a problem. Peers without a podCIDR yet are
 /// skipped silently; so is, for a route-only peer (`own` empty, no
-/// `own_cidr`), a worker on this very host. Every podCIDR must be one node
-/// block of `policy` with a single owner (F-126).
+/// `own_cidr`), a worker on this very host. Every routed podCIDR must be
+/// one node block of `policy` (F-126) that intersects no range any other
+/// Node names (F-326 D12).
 #[must_use]
 pub fn plan_peers(
     own: &str,
@@ -175,19 +176,31 @@ pub fn plan_peers(
     overlay: Option<Onlink>,
 ) -> PeerPlan {
     let mut plan = PeerPlan::default();
-    // Every other peer's valid range: two peers claiming overlapping ranges
-    // are both refused (no unambiguous owner).
+    // OWNERSHIP (F-326 D6/D12): every IPv4 range another peer names (each
+    // `spec.podCIDRs` entry and the scalar, agreeing or not, host bits
+    // masked), whatever its size: an imported subrange (a `/25`) or a
+    // supernet counts as much as a node block. A route DESTINATION is only
+    // ever a peer's primary that is exactly one node block of `policy`
+    // ([`peer_target`]), and it is not installed while it intersects a
+    // range another peer names (no unambiguous owner).
     let claimed: Vec<(&str, Ipv4Cidr)> = peers
         .iter()
         .filter(|p| p.name != own)
-        .filter_map(|p| Some((p.name.as_str(), parse_pod_cidr(&p.pod_cidr)?)))
-        .filter(|(_, c)| outside_policy(*c, policy).is_none())
+        .flat_map(|p| p.claims.iter().map(move |c| (p.name.as_str(), *c)))
         .collect();
+    // This node's routed range and every other range it names.
+    let mut own_claims: Vec<Ipv4Cidr> = own_cidr.into_iter().collect();
+    own_claims.extend(
+        peers
+            .iter()
+            .filter(|p| !own.is_empty() && p.name == own)
+            .flat_map(|p| p.claims.iter().copied()),
+    );
     for p in peers {
         if p.name == own || p.pod_cidr.is_empty() {
             continue;
         }
-        let Some((cidr, ip)) = peer_target(p, own_cidr, policy, &claimed, &mut plan.problems)
+        let Some((cidr, ip)) = peer_target(p, &own_claims, policy, &claimed, &mut plan.problems)
         else {
             continue;
         };

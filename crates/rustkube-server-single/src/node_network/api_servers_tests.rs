@@ -77,6 +77,7 @@ fn node(name: &str, addr: &str) -> PeerNode {
     PeerNode {
         name: name.to_owned(),
         pod_cidr: String::new(),
+        claims: Vec::new(),
         internal_ip: Some(ip(addr)),
         vtep_mac: None,
         backend: None,

@@ -179,8 +179,24 @@ options:
   --client-ca-file <PATH>         CA bundle (PEM) the API server's kubelet client
                                   certificate must chain to (default: --ca-cert in
                                   bootstrap-token mode; never the kubeconfig's server CA)
-  --data-dir <PATH>               agent state root (default: /var/lib/rustkube-agent)
-  --pod-cidr <CIDR>               spec.podCIDR registered for this Node
+  --data-dir <PATH>               agent state root (default: /var/lib/rustkube-agent);
+                                  holds the enrollment key: keep it across retries and
+                                  reinstalls (`rustkube uninstall --keep-data`). An
+                                  interrupted join resumes from it; with it lost, the
+                                  name stays claimed by the earlier key until the claim
+                                  expires (default first enrollment: server
+                                  --kubelet-cert-ttl-secs + 5 min after approval,
+                                  default ~24h; each renewal raises it to that cert's
+                                  expiry; check the claim's data.expiresAt). Sooner,
+                                  once the old key is destroyed (its certificates stay
+                                  valid until they expire): an admin deletes EVERY
+                                  remaining issued kubelet client CSR for the node
+                                  (bootstrap and renewals; some may already be
+                                  collected), then ConfigMap
+                                  kube-system/rk-node-claim-<node-name>
+  --pod-cidr <CIDR>               spec.podCIDR registered for a NEW Node; joining an
+                                  existing Node (e.g. imported, with a node-bound token)
+                                  keeps its stored range: omit it or pass that range
   --register-with-taints <LIST>   registration taints KEY[=VALUE]:EFFECT[,…]
                                   (EFFECT: NoSchedule, PreferNoSchedule, NoExecute)
   --node-labels <LIST>            extra Node labels KEY=VALUE[,…] (only labels upstream

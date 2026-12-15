@@ -41,10 +41,11 @@ use rk_client_api::{
 use rk_informer::{InformerEvent, ShutdownController};
 use rk_scheduler::{
     BackoffPolicy, BindCompletion, BindOutcome, BindVerdict, BindingObject, ClusterEvent,
-    CycleOutcome, EventObject, FakeClock, MAX_ASSUME_TTL, NamespaceObject, NodeObject, PodObject,
-    QueueLocation, ReplicaSetObject, RunStats, Scheduler, SchedulerCore, SchedulerEvent,
+    CycleOutcome, EventObject, FakeClock, MAX_ASSUME_TTL, NamespaceObject, NodeGate, NodeObject,
+    PodObject, QueueLocation, ReplicaSetObject, RunStats, Scheduler, SchedulerCore, SchedulerEvent,
     SchedulerOptions, SchedulingQueue, ServiceObject, SpreadSourceEvent, SpreadSourceKind,
-    bind_error_is_ambiguous, bind_verdict, pod_to_input, quantity_milli, report_is_current,
+    WorkerBarrier, bind_error_is_ambiguous, bind_verdict, pod_to_input, quantity_milli,
+    report_is_current,
 };
 use rk_scheduler_core::{
     ClusterSnapshot, Plugin, PluginSet, ResourceScoringStrategy, SchedulerConfig,
@@ -1483,6 +1484,51 @@ async fn e2e_bind_failure_rolls_back_and_retries_after_backoff() {
     assert_eq!(stats.backoff_timer_fires, 1);
 }
 
+/// F-326 D16/D17 through the running scheduler: with the held Node's gate
+/// closed from the start, a Pod selecting it is never bound there (the
+/// first cycle included) while an ordinary Pod binds to the worker;
+/// opening the gate admits the Node and the waiting Pod binds to it.
+#[tokio::test(start_paused = true)]
+async fn e2e_held_node_gets_no_binding_until_its_gate_opens() {
+    let mut want_cp = pod("default", "want-cp", "1", "1Gi");
+    want_cp.spec.node_selector = Some(smap(&[("kubernetes.io/hostname", "cp")]));
+    let cluster = Cluster::new(
+        &[node("cp", "64", "256Gi"), node("w1", "4", "8Gi")],
+        &[want_cp, pod("default", "anywhere", "1", "1Gi")],
+    );
+    let gate = NodeGate::closed("cp");
+    let (jh, ctl, mut rx) = cluster.start_with(
+        SchedulerOptions {
+            held_node: Some(Arc::clone(&gate)),
+            ..SchedulerOptions::default()
+        },
+        None,
+    );
+    let mut first = Vec::new();
+    for _ in 0..2 {
+        first.push(match next(&mut rx).await {
+            SchedulerEvent::Bound { pod, node } => format!("bound {pod} {node}"),
+            SchedulerEvent::Unschedulable { pod, .. } => format!("unschedulable {pod}"),
+            other => panic!("unexpected {other:?}"),
+        });
+    }
+    first.sort();
+    assert_eq!(
+        first,
+        ["bound default/anywhere w1", "unschedulable default/want-cp"]
+    );
+    gate.open();
+    assert_eq!(
+        next(&mut rx).await,
+        SchedulerEvent::Bound {
+            pod: "default/want-cp".into(),
+            node: "cp".into()
+        }
+    );
+    let stats = stop(jh, &ctl).await;
+    assert_eq!(stats.bound, 2);
+}
+
 #[tokio::test(start_paused = true)]
 async fn e2e_unschedulable_patches_condition_then_schedules_on_node_add_without_timers() {
     let cluster = Cluster::new(
@@ -2248,6 +2294,233 @@ fn core_scoring_strategy_and_system_default_spread() {
     }
     add_pod(&mut c, owned("api-new"));
     assert_eq!(cycle(&mut c).as_deref(), Some("n1"));
+}
+
+/// F-326 D16/D17: a held Node ([`NodeGate`]) is never a binding
+/// candidate while its gate is closed, from the first cycle on and however
+/// Ready and untainted it looks; other Nodes schedule normally. Opening the
+/// gate admits it as last seen and the Pod waiting for it binds there.
+#[test]
+fn core_held_node_is_excluded_until_its_gate_opens() {
+    let gate = NodeGate::closed("cp");
+    let options = SchedulerOptions {
+        held_node: Some(Arc::clone(&gate)),
+        ..SchedulerOptions::default()
+    };
+    let clock = FakeClock::new();
+    let mut c: Core = SchedulerCore::new(&options, Arc::clone(&clock));
+    let mut cp = node("cp", "64", "256Gi");
+    add_node(&mut c, cp.clone());
+    add_node(&mut c, node("w1", "4", "8Gi"));
+    assert_eq!(c.snapshot().num_nodes(), 1, "only w1 is admitted");
+
+    let mut want_cp = pod("ns", "want-cp", "1", "1Gi");
+    want_cp.spec.node_selector = Some(smap(&[("kubernetes.io/hostname", "cp")]));
+    add_pod(&mut c, want_cp);
+    assert_eq!(cycle(&mut c), None, "never bound to the held Node");
+    add_pod(&mut c, pod("ns", "anywhere", "1", "1Gi"));
+    assert_eq!(cycle(&mut c).as_deref(), Some("w1"));
+
+    // A later update while closed is kept, still not admitted.
+    cp.metadata.labels = Some(smap(&[("kubernetes.io/hostname", "cp"), ("zone", "a")]));
+    cp.metadata.resource_version = next_rv();
+    assert!(c.on_node_event(&InformerEvent::Modified {
+        old: Arc::new(NodeObject(cp.clone())),
+        new: Arc::new(NodeObject(cp)),
+    }));
+    assert_eq!(c.snapshot().num_nodes(), 1);
+
+    gate.open();
+    assert!(c.on_gate_opened());
+    assert_eq!(c.snapshot().num_nodes(), 2, "admitted as last seen");
+    clock.advance(Duration::from_secs(60));
+    c.queue_mut().flush_backoff_completed();
+    assert_eq!(cycle(&mut c).as_deref(), Some("cp"));
+    assert!(!c.on_gate_opened(), "nothing left to admit");
+}
+
+/// A core whose Node `cp` is held by a closed [`NodeGate`], with `cp` held
+/// at its first accepted version.
+fn held_core(cp: &Node) -> (Core, Arc<FakeClock>, Arc<NodeGate>) {
+    let gate = NodeGate::closed("cp");
+    let options = SchedulerOptions {
+        held_node: Some(Arc::clone(&gate)),
+        ..SchedulerOptions::default()
+    };
+    let clock = FakeClock::new();
+    let mut c: Core = SchedulerCore::new(&options, Arc::clone(&clock));
+    add_node(&mut c, cp.clone());
+    assert_eq!(c.snapshot().num_nodes(), 0);
+    (c, clock, gate)
+}
+
+fn modified(old: &Node, new: &Node) -> InformerEvent<NodeObject> {
+    InformerEvent::Modified {
+        old: Arc::new(NodeObject(old.clone())),
+        new: Arc::new(NodeObject(new.clone())),
+    }
+}
+
+fn cp_only_pod(name: &str) -> Pod {
+    let mut p = pod("ns", name, "1", "1Gi");
+    p.spec.node_selector = Some(smap(&[("kubernetes.io/hostname", "cp")]));
+    p
+}
+
+/// F-326 D20: a cordon accepted after the [`NodeGate`] opened but BEFORE
+/// the core's opening step is what the opening admits (never the older
+/// held version), and a cordon after the opening step applies as usual:
+/// a cp-only Pod has no candidate either way.
+#[test]
+fn d20_opening_the_gate_never_undoes_a_newer_cordon() {
+    for cordon_first in [true, false] {
+        let cp = node("cp", "64", "256Gi");
+        let (mut c, _clock, gate) = held_core(&cp);
+        let mut cordoned = cp.clone();
+        cordoned.spec.unschedulable = true;
+        cordoned.metadata.resource_version = next_rv();
+        gate.open();
+        if cordon_first {
+            assert!(c.on_node_event(&modified(&cp, &cordoned)));
+            assert!(c.on_gate_opened(), "admits the latest accepted cp");
+        } else {
+            assert!(c.on_gate_opened());
+            assert!(c.on_node_event(&modified(&cp, &cordoned)));
+        }
+        assert!(!c.on_gate_opened(), "opens once");
+        assert_eq!(c.snapshot().num_nodes(), 1);
+        add_pod(&mut c, cp_only_pod("want-cp"));
+        assert_eq!(cycle(&mut c), None, "cordon_first={cordon_first}");
+    }
+}
+
+/// F-326 D20: a gated Node deleted while held leaves nothing to admit. A
+/// replacement (new uid, cordoned; a relist delivers no deletion) accepted
+/// while the core is gated is what the opening admits, whether it arrived
+/// before the gate opened or after it opened and before the opening step:
+/// the held incarnation is never admitted over it.
+#[test]
+fn d20_a_node_deleted_or_replaced_while_gated_opens_as_its_latest_incarnation() {
+    let cp = node("cp", "64", "256Gi");
+    let (mut c, _clock, gate) = held_core(&cp);
+    let mut gone = cp.clone();
+    gone.metadata.resource_version = next_rv();
+    gate.open();
+    assert!(c.on_node_event(&deleted(NodeObject(gone))));
+    assert!(!c.on_gate_opened(), "deleted while held: nothing to admit");
+    assert_eq!(c.snapshot().num_nodes(), 0);
+
+    for before_open in [true, false] {
+        let (mut c, _clock, gate) = held_core(&cp);
+        let mut replaced = node("cp", "64", "256Gi");
+        replaced.metadata.uid = "uid-cp-2".to_owned();
+        replaced.spec.unschedulable = true;
+        if before_open {
+            add_node(&mut c, replaced.clone());
+            assert_eq!(
+                c.snapshot().num_nodes(),
+                0,
+                "a replacement of the held Node stays held while the gate is closed"
+            );
+            gate.open();
+        } else {
+            gate.open();
+            add_node(&mut c, replaced.clone());
+        }
+        let _opened = c.on_gate_opened();
+        assert_eq!(c.snapshot().num_nodes(), 1);
+        add_pod(&mut c, cp_only_pod("want-cp"));
+        assert_eq!(
+            cycle(&mut c),
+            None,
+            "before_open={before_open}: the cordoned replacement, not the held cp"
+        );
+    }
+}
+
+/// A Node whose `Ready` condition is `status`.
+fn ready_node(name: &str, status: &str) -> Node {
+    let mut n = node(name, "64", "256Gi");
+    n.status.conditions = vec![rk_api_core::NodeCondition {
+        type_: "Ready".to_owned(),
+        status: status.to_owned(),
+        ..rk_api_core::NodeCondition::default()
+    }];
+    n
+}
+
+fn pinned_pod(name: &str, node: &str) -> Pod {
+    let mut p = pod("ns", name, "1", "1Gi");
+    p.spec.node_selector = Some(smap(&[("kubernetes.io/hostname", node)]));
+    p
+}
+
+/// F-326 D26: a worker held by the [`WorkerBarrier`] is never a binding
+/// candidate until a version of it is safe. Untainted `Ready=Unknown`, and
+/// a stale `Ready=True` with no live kubelet attested, stay out. The
+/// barrier taint releases a worker, which its taint then filters. A live
+/// attestation releases a `Ready=True` worker. Deletion releases, and the
+/// re-registered Node schedules as usual. A Node never held is unaffected.
+#[test]
+fn d26_a_held_worker_is_excluded_until_a_safe_version_is_seen() {
+    let barrier = WorkerBarrier::new();
+    barrier.hold(["w-dead", "w-live", "w-gone"].map(str::to_owned));
+    let options = SchedulerOptions {
+        worker_barrier: Some(Arc::clone(&barrier)),
+        ..SchedulerOptions::default()
+    };
+    let clock = FakeClock::new();
+    let mut c: Core = SchedulerCore::new(&options, Arc::clone(&clock));
+    let dead = ready_node("w-dead", "Unknown");
+    add_node(&mut c, dead.clone());
+    add_node(&mut c, ready_node("w-live", "True"));
+    let gone = ready_node("w-gone", "True");
+    add_node(&mut c, gone.clone());
+    add_node(&mut c, ready_node("w-new", "True"));
+    assert_eq!(c.snapshot().num_nodes(), 1, "only w-new, never held");
+    add_pod(&mut c, pinned_pod("to-dead", "w-dead"));
+    assert_eq!(
+        cycle(&mut c),
+        None,
+        "untainted Ready=Unknown w-dead is held"
+    );
+    add_pod(&mut c, pinned_pod("to-live", "w-live"));
+    assert_eq!(cycle(&mut c), None, "a stale Ready=True is held");
+    add_pod(&mut c, pinned_pod("to-new", "w-new"));
+    assert_eq!(cycle(&mut c).as_deref(), Some("w-new"));
+
+    let mut tainted = taint_node(dead.clone(), "node.kubernetes.io/unreachable", "NoSchedule");
+    tainted.metadata.resource_version = next_rv();
+    assert!(c.on_node_event(&modified(&dead, &tainted)));
+    assert_eq!(
+        c.snapshot().num_nodes(),
+        2,
+        "the barrier taint releases w-dead"
+    );
+    add_pod(&mut c, pinned_pod("to-dead-2", "w-dead"));
+    assert_eq!(
+        cycle(&mut c),
+        None,
+        "released w-dead is filtered by its taint"
+    );
+
+    barrier.attest_live("w-live");
+    assert!(c.on_barrier_changed(), "a live kubelet releases w-live");
+    add_pod(&mut c, pinned_pod("to-live-2", "w-live"));
+    assert_eq!(cycle(&mut c).as_deref(), Some("w-live"));
+
+    let mut removed = gone.clone();
+    removed.metadata.resource_version = next_rv();
+    assert!(c.on_node_event(&deleted(NodeObject(removed))));
+    let mut again = ready_node("w-gone", "True");
+    again.metadata.uid = "uid-w-gone-2".to_owned();
+    add_node(&mut c, again);
+    add_pod(&mut c, pinned_pod("to-gone", "w-gone"));
+    assert_eq!(
+        cycle(&mut c).as_deref(),
+        Some("w-gone"),
+        "released by its deletion"
+    );
 }
 
 /// `allowed_node`: a single-node server never admits any other Node as a

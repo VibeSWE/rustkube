@@ -27,6 +27,73 @@
 //!   renew strictly as themselves (`selfnodeclient`), which needs no
 //!   bootstrap token at all.
 //!
+//! # Node-bound bootstrap tokens: adopting an existing `Node` (F-326)
+//!
+//! An operator may bind a bootstrap token to exactly ONE node name
+//! (`<id>.<secret> node=<name>` in `--bootstrap-token-file`,
+//! [`rk_authn::BootstrapToken::parse_spec`]). The API server's bootstrap
+//! authenticator alone stamps that name into the requester's
+//! `extra[`[`rk_authn::EXTRA_BOOTSTRAP_NODE_NAME`]`]` (copied onto
+//! `spec.extra` from authentication, never from the request body;
+//! impersonating the key is refused). Such a request
+//! ([`bootstrap_token_binding`]) may claim ONLY its bound name, and for that
+//! name the "a `Node` of that name exists" rule is waived: this is how a
+//! worker re-joins under a `Node` kept by `rustkube migrate import` (its
+//! `spec.podCIDR`, labels, taints, PV node affinity and bound Pods all key
+//! on the name). Every other rule still applies (reserved names, another
+//! CSR's issued certificate, a live claim of another key), the approval is
+//! recorded as [`REASON_NODE_BOUND_ADOPTION`] naming the token, and a
+//! [`EVENT_REASON_NODE_ADOPTED`] Event is recorded on the `Node`. An
+//! unbound token keeps the denial; a token bound to another name is denied
+//! for every name but its own. Upstream (kubeadm's `nodeclient` approver)
+//! auto-approves ANY bootstrap token for any existing node name; RustKube
+//! keeps its stricter anti-hijack default and only relaxes it per node,
+//! by explicit operator binding.
+//!
+//! **Restart vs. replacement.** The adoption is not repeatable with a NEW
+//! key: once its request is issued, another request's certificate (until
+//! CSR garbage collection, [`CsrControllerConfig::completed_ttl`], 1 h) and
+//! then the adoption's durable claim deny every other key — bound token or
+//! not. A RESTARTED agent keeps its key: its enrollment (request + key) is
+//! persisted under its `--data-dir` before submission, so an interrupted
+//! join resumes the same request and gets that exact certificate back
+//! ([`recoverable_certificate`]). A REPLACED agent (data dir wiped, e.g.
+//! `rustkube uninstall` without `--keep-data`) waits out the claim.
+//!
+//! *Claim expiry vs. certificate validity.* For a DEFAULT FIRST
+//! enrollment the claim's `expiresAt` is set at approval to approval time
+//! plus the issued validity (the server's `--kubelet-cert-ttl-secs`,
+//! default 24 h, or a shorter `expirationSeconds` the request asked for)
+//! plus [`CLAIM_SLACK`] (5 min), so it ends about 5 min after that
+//! certificate does. It is only ever raised: every later issued kubelet client
+//! certificate for the Node (the agent renews as the Node at 70 % of the
+//! lifetime) raises it to max(previous expiry, that certificate's
+//! `notAfter`), without the 5 min again. While ANY issued kubelet client
+//! CSR for the Node still exists (the bootstrap request or a renewal) a
+//! missing claim is backfilled from it (see [`ClaimIssuer::Backfill`]).
+//! The certificate itself is never revoked: it stays valid until its
+//! `notAfter`, whatever happens to the claim. The current expiry is the
+//! claim's [`CLAIM_KEY_EXPIRES_AT`] value: `kubectl -n kube-system get
+//! configmap rk-node-claim-<node> -o jsonpath='{.data.expiresAt}'`.
+//!
+//! *Manual lost-key recovery* (coordinated, operator only): first make
+//! sure the old key is destroyed (the old host's agent stopped and its
+//! data dir wiped, or the host retired), because the old certificate keeps
+//! authenticating as `system:node:<name>` until it expires; then delete
+//! EVERY remaining issued kubelet client CSR for that node: the `Approved`
+//! bootstrap request from `system:bootstrap:<token-id>` (e.g. with reason
+//! [`REASON_NODE_BOUND_ADOPTION`]) AND each renewal the node requested as
+//! `system:node:<name>` (`kubectl get csr` shows the requestor; cleanup
+//! may already have collected some, or all, of them, which is fine), THEN
+//! the claim `kubectl -n kube-system delete configmap
+//! rk-node-claim-<node>` (in that order: any live issued CSR backfills a
+//! deleted claim; if the claim comes back, a CSR was missed), and re-join
+//! with the bound token. No automatic replacement exists by design.
+//!
+//! Every HA voter must carry the same token lines (the voter that serves
+//! the agent's CSR `create` stamps the binding). Token files are read only
+//! at start: restart EACH voter after editing its file.
+//!
 //! # Node-identity claims ([`acquire_claim`])
 //!
 //! BEFORE a bootstrap request is approved, the controller atomically
@@ -260,6 +327,13 @@ const MSG_AUTO_APPROVE_SELF_NODE: &str =
 /// `Approved` message written when auto-approved via `nodeclient`.
 const MSG_AUTO_APPROVE_NODE_CLIENT: &str =
     "Auto approving kubelet client certificate after SubjectAccessReview.";
+/// `Approved` reason of a bootstrap request whose NODE-BOUND token
+/// ([`bootstrap_token_binding`]) adopted an EXISTING `Node` of its bound
+/// name (F-326).
+pub const REASON_NODE_BOUND_ADOPTION: &str = "AutoApprovedNodeBoundAdoption";
+/// `Event` reason recorded on a `Node` adopted by a node-bound bootstrap
+/// token (F-326).
+pub const EVENT_REASON_NODE_ADOPTED: &str = "NodeIdentityAdopted";
 /// `Approved` reason of a bootstrap request that re-publishes the
 /// still-valid certificate already issued for its exact PKCS#10 request.
 pub const REASON_RECOVERED: &str = "AutoApprovedRecoveredCertificate";
@@ -460,6 +534,7 @@ fn approved_condition_path(csr: &CertificateSigningRequest, node: &str) -> Optio
         }
         if c.reason == "NodeClientAutoApprove"
             || c.reason == REASON_RECOVERED
+            || c.reason == REASON_NODE_BOUND_ADOPTION
             || (c.reason == REASON_AUTO_APPROVED && c.message == MSG_AUTO_APPROVE_NODE_CLIENT)
         {
             return Some(ApprovalPath::Bootstrap);
@@ -701,6 +776,45 @@ pub fn presented_cert_sha256(csr: &CertificateSigningRequest) -> Option<&str> {
     {
         [one] if is_sha256_hex(one) => Some(one.as_str()),
         _ => None,
+    }
+}
+
+/// The node binding of a bootstrap request's token (F-326), read from the
+/// server-stamped `spec.extra[`[`rk_authn::EXTRA_BOOTSTRAP_NODE_NAME`]`]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenBinding<'a> {
+    /// No binding: the token may claim only names nobody holds.
+    Unbound,
+    /// Bound to exactly this node name.
+    Bound(&'a str),
+    /// The key is present but not exactly one non-empty name stamped for a
+    /// `system:bootstrap:<id>` requester in `system:bootstrappers`: fails
+    /// closed (every name is denied).
+    Malformed,
+}
+
+/// [`TokenBinding`] of `csr` (see the module docs): only a
+/// `system:bootstrap:<id>` requester in `system:bootstrappers` can carry a
+/// binding, and only as exactly one non-empty value.
+#[must_use]
+pub fn bootstrap_token_binding(csr: &CertificateSigningRequest) -> TokenBinding<'_> {
+    let Some(values) = csr
+        .spec
+        .extra
+        .as_ref()
+        .and_then(|e| e.get(rk_authn::EXTRA_BOOTSTRAP_NODE_NAME))
+    else {
+        return TokenBinding::Unbound;
+    };
+    let bootstrapper = csr
+        .spec
+        .username
+        .strip_prefix(rk_authn::BOOTSTRAP_USER_PREFIX)
+        .is_some_and(|id| !id.is_empty())
+        && csr.spec.groups.iter().any(|g| g == GROUP_BOOTSTRAPPERS);
+    match values.as_deref() {
+        Some([one]) if bootstrapper && !one.is_empty() => TokenBinding::Bound(one),
+        _ => TokenBinding::Malformed,
     }
 }
 
@@ -1892,19 +2006,45 @@ pub async fn node_identity_claimed<C: RkClient>(
     node: &str,
     name: &str,
 ) -> Option<bool> {
-    match client
+    let held = node_identity_holders(client, ctx, node, name).await?;
+    Some(held.node_uid.is_some() || held.issued_elsewhere)
+}
+
+/// Who already holds the identity `system:node:<node>`
+/// ([`node_identity_holders`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeIdentityHolders {
+    /// `metadata.uid` of the existing `Node` named `node`, if any.
+    pub node_uid: Option<String>,
+    /// Another CSR (not the requesting one) was issued a kubelet client
+    /// certificate for `node`.
+    pub issued_elsewhere: bool,
+}
+
+/// [`NodeIdentityHolders`] of `node` for the request `name`; `None` on a
+/// read error other than "not found" (the caller retries).
+pub async fn node_identity_holders<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    node: &str,
+    name: &str,
+) -> Option<NodeIdentityHolders> {
+    let node_uid = match client
         .get_typed::<Kube<Node>>(ctx, NamespaceScope::Cluster, node, &GetOptions::default())
         .await
     {
-        Ok(_) => return Some(true),
-        Err(e) if e.is_not_found() => {}
+        Ok(n) => Some(n.0.metadata.uid),
+        Err(e) if e.is_not_found() => None,
         Err(_) => return None,
-    }
+    };
     let csrs = client
         .list_typed::<CsrObj>(ctx, NamespaceScope::Cluster, &ListOptions::default())
         .await
         .ok()?;
-    Some(csrs.items.iter().any(|c| issued_for_node(&c.0, name, node)))
+    Some(NodeIdentityHolders {
+        node_uid,
+        issued_elsewhere: csrs.items.iter().any(|c| issued_for_node(&c.0, name, node)),
+    })
 }
 
 /// Validates and signs an approved `csr`: the issued certificate, a
@@ -2151,9 +2291,25 @@ pub fn csr_controller_identity() -> Identity {
     id
 }
 
-/// Bootstrap verdict for `node`: `Ok(())` when the requesting CSR holds
+/// A positive node-identity verdict ([`identity_verdict`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IdentityGrant {
+    /// A fresh bootstrap identity or a valid self-renewal.
+    Granted,
+    /// A node-bound bootstrap token adopts the EXISTING `Node` of its bound
+    /// name (F-326): the `Node`'s `metadata.uid`.
+    Adopted {
+        /// `metadata.uid` of the adopted `Node`.
+        node_uid: String,
+    },
+}
+
+/// Bootstrap verdict for `node`: `Ok(_)` when the requesting CSR holds
 /// (or just acquired) the node-identity claim, `Err(message)` to deny /
-/// fail it. `None` on a transient API error (the caller retries).
+/// fail it. `None` on a transient API error (the caller retries). A
+/// node-bound token ([`bootstrap_token_binding`]) may only ever claim its
+/// bound name, and for it an existing `Node` is adopted
+/// ([`IdentityGrant::Adopted`]) instead of denied.
 async fn bootstrap_identity_verdict<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
@@ -2161,7 +2317,25 @@ async fn bootstrap_identity_verdict<C: RkClient>(
     csr: &CertificateSigningRequest,
     node: &str,
     now: i64,
-) -> Option<Result<(), String>> {
+) -> Option<Result<IdentityGrant, String>> {
+    let binding = bootstrap_token_binding(csr);
+    match binding {
+        TokenBinding::Unbound => {}
+        TokenBinding::Bound(bound) if bound == node => {}
+        TokenBinding::Bound(bound) => {
+            return Some(Err(format!(
+                "the bootstrap token of {:?} is bound to node {bound:?} and may not request \
+                 the identity of node {node:?}",
+                csr.spec.username
+            )));
+        }
+        TokenBinding::Malformed => {
+            return Some(Err(format!(
+                "the bootstrap token node binding of {:?} is malformed",
+                csr.spec.username
+            )));
+        }
+    }
     if cfg.reserved_node_names.iter().any(|r| r == node) {
         return Some(Err(format!(
             "node name {node:?} is reserved (the control plane's own node) and can never \
@@ -2173,13 +2347,25 @@ async fn bootstrap_identity_verdict<C: RkClient>(
             "node name {node:?} is not a claimable DNS subdomain"
         )));
     }
-    if node_identity_claimed(client, ctx, node, &csr.metadata.name).await? {
-        return Some(Err(
-            "a bootstrap token may not request the identity of an existing node; \
-             the node must renew with its own client certificate"
-                .to_owned(),
-        ));
+    let held = node_identity_holders(client, ctx, node, &csr.metadata.name).await?;
+    if held.issued_elsewhere {
+        return Some(Err(format!(
+            "node identity {node:?} was already issued a client certificate to another \
+             request; the node must renew with its own client certificate"
+        )));
     }
+    let grant = match (held.node_uid, binding) {
+        (None, _) => IdentityGrant::Granted,
+        (Some(node_uid), TokenBinding::Bound(_)) => IdentityGrant::Adopted { node_uid },
+        (Some(_), _) => {
+            return Some(Err(
+                "a bootstrap token may not request the identity of an existing node; \
+                 the node must renew with its own client certificate (or re-join with a \
+                 bootstrap token bound to this node name: `<id>.<secret> node=<name>`)"
+                    .to_owned(),
+            ));
+        }
+    };
     let validity =
         i64::try_from((issued_validity(csr, cfg) + CLAIM_SLACK).as_secs()).unwrap_or(i64::MAX);
     let expires_at = now.saturating_add(validity);
@@ -2195,7 +2381,7 @@ async fn bootstrap_identity_verdict<C: RkClient>(
     )
     .await?
     {
-        ClaimOutcome::Ours => Some(Ok(())),
+        ClaimOutcome::Ours => Some(Ok(grant)),
         ClaimOutcome::Theirs(c) => Some(Err(format!(
             "node identity {node:?} is claimed by another request (csr uid {:?}) until \
              unix {}",
@@ -2220,7 +2406,7 @@ async fn self_renewal_verdict<C: RkClient>(
     csr: &CertificateSigningRequest,
     node: &str,
     now: i64,
-) -> Option<Result<(), String>> {
+) -> Option<Result<IdentityGrant, String>> {
     if csr
         .spec
         .username
@@ -2262,7 +2448,7 @@ async fn self_renewal_verdict<C: RkClient>(
     // returned claim is a legacy migration to persist.
     match issuer.next(NodeClaim::from_config_map(&cm.0), node, i64::MIN, now) {
         Err(why) => Some(Err(why)),
-        Ok(None) => Some(Ok(())),
+        Ok(None) => Some(Ok(IdentityGrant::Granted)),
         Ok(Some(pinned)) => {
             pinned.write_into(&mut cm.0);
             // `update_typed` carries the GET's resourceVersion (precondition).
@@ -2270,7 +2456,7 @@ async fn self_renewal_verdict<C: RkClient>(
                 .update_typed(ctx, &cm, &UpdateOptions::default())
                 .await
                 .ok()
-                .map(|_| Ok(()))
+                .map(|_| Ok(IdentityGrant::Granted))
         }
     }
 }
@@ -2285,7 +2471,7 @@ async fn identity_verdict<C: RkClient>(
     path: ApprovalPath,
     node: &str,
     now: i64,
-) -> Option<Result<(), String>> {
+) -> Option<Result<IdentityGrant, String>> {
     match path {
         ApprovalPath::Bootstrap => {
             bootstrap_identity_verdict(client, ctx, cfg, csr, node, now).await
@@ -2735,9 +2921,18 @@ async fn approve_pending_step<C: RkClient>(
         // hijacker; leave it pending for explicit operator `/approval`.
         return Err(Step::Return(true));
     }
+    let adopted = match &verdict {
+        Ok(IdentityGrant::Adopted { node_uid }) => Some(node_uid.clone()),
+        _ => None,
+    };
     csr.0.status.conditions.push(match verdict {
         Err(message) => condition("Denied", REASON_NODE_IDENTITY_CLAIMED, &message),
-        Ok(()) => {
+        Ok(IdentityGrant::Adopted { .. }) => condition(
+            "Approved",
+            REASON_NODE_BOUND_ADOPTION,
+            &adoption_message(&csr.0.spec.username, &node),
+        ),
+        Ok(IdentityGrant::Granted) => {
             let (reason, message) = approval_message(path);
             condition("Approved", reason, message)
         }
@@ -2759,7 +2954,61 @@ async fn approve_pending_step<C: RkClient>(
     if denied {
         return Err(Step::Return(true));
     }
+    if let Some(node_uid) = adopted {
+        record_adoption_event(client, ctx, &csr.0, &node, &node_uid).await;
+    }
     Ok((path, node))
+}
+
+/// The `Approved` message of a node-bound adoption (F-326).
+fn adoption_message(requester: &str, node: &str) -> String {
+    format!(
+        "Auto approving kubelet client certificate: node-bound bootstrap token {requester:?} \
+         adopts the existing Node {node:?} (its labels, taints, podCIDR and pods are kept)"
+    )
+}
+
+/// Records a best-effort `NodeIdentityAdopted` `Event` on the adopted
+/// `Node` (namespace `default`, as upstream records cluster-scoped
+/// objects' events). The durable record is the CSR's
+/// [`REASON_NODE_BOUND_ADOPTION`] condition (and the audit log entry of its
+/// approval write); a failed Event write never blocks the approval.
+async fn record_adoption_event<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    csr: &CertificateSigningRequest,
+    node: &str,
+    node_uid: &str,
+) {
+    let now = Time::from_unix_seconds(unix_now());
+    let mut ev = rk_api_core::Event::default();
+    ev.metadata.name = format!("node-adopted.{}", csr.metadata.uid);
+    ev.metadata.namespace = "default".to_owned();
+    ev.involved_object = rk_api_core::ObjectReference {
+        kind: "Node".to_owned(),
+        name: node.to_owned(),
+        uid: node_uid.to_owned(),
+        api_version: "v1".to_owned(),
+        ..rk_api_core::ObjectReference::default()
+    };
+    ev.reason = EVENT_REASON_NODE_ADOPTED.to_owned();
+    ev.message = format!(
+        "{} (CertificateSigningRequest {:?})",
+        adoption_message(&csr.spec.username, node),
+        csr.metadata.name
+    );
+    ev.type_ = "Normal".to_owned();
+    ev.source = rk_api_core::EventSource {
+        component: "certificate-controller".to_owned(),
+        host: String::new(),
+    };
+    ev.reporting_component = "certificate-controller".to_owned();
+    ev.first_timestamp = now;
+    ev.last_timestamp = now;
+    ev.count = 1;
+    let _ignored = client
+        .create_typed(ctx, &Kube::new(ev), &CreateOptions::default())
+        .await;
 }
 
 /// [`reconcile_csr`] with an explicit unix `now` for claim expiry.
@@ -2828,7 +3077,7 @@ async fn reconcile_csr_inner<C: RkClient>(
             // approved self-renewal must still belong to the CURRENT
             // ownership period.
             match identity_verdict(client, ctx, cfg, &csr.0, *path, node, now).await {
-                Some(Ok(())) => {}
+                Some(Ok(_)) => {}
                 Some(Err(why)) => {
                     csr.0.status.conditions.push(condition(
                         "Failed",
@@ -3037,6 +3286,54 @@ mod tests {
         // Serving and foreign signers are not auto-approved.
         let c = csr("a", "system:node:a", &[NODES_GROUP], SIGNER_KUBELET_SERVING);
         assert!(approval_decision(&c, &cfg).is_none());
+    }
+
+    /// F-326: the node binding is read only from the server-stamped
+    /// `spec.extra` of a `system:bootstrap:<id>` requester in
+    /// `system:bootstrappers`, as exactly one non-empty value; anything
+    /// else carrying the key fails closed.
+    #[test]
+    fn bootstrap_token_binding_is_strict() {
+        let signer = SIGNER_KUBE_APISERVER_CLIENT_KUBELET;
+        let with_extra = |user: &str, groups: &[&str], v: Option<Vec<&str>>| {
+            let mut c = csr("n1", user, groups, signer);
+            c.spec.extra = Some(BTreeMap::from([(
+                rk_authn::EXTRA_BOOTSTRAP_NODE_NAME.to_owned(),
+                v.map(|v| v.into_iter().map(str::to_owned).collect()),
+            )]));
+            c
+        };
+        let boot = "system:bootstrap:abcdef";
+        let plain = csr("n1", boot, &[GROUP_BOOTSTRAPPERS], signer);
+        assert_eq!(bootstrap_token_binding(&plain), TokenBinding::Unbound);
+        let c = with_extra(boot, &[GROUP_BOOTSTRAPPERS], Some(vec!["n1"]));
+        assert_eq!(bootstrap_token_binding(&c), TokenBinding::Bound("n1"));
+        for bad in [
+            with_extra(boot, &[GROUP_BOOTSTRAPPERS], Some(vec![])),
+            with_extra(boot, &[GROUP_BOOTSTRAPPERS], Some(vec![""])),
+            with_extra(boot, &[GROUP_BOOTSTRAPPERS], Some(vec!["n1", "n2"])),
+            with_extra(boot, &[GROUP_BOOTSTRAPPERS], None),
+            with_extra(boot, &["system:authenticated"], Some(vec!["n1"])),
+            with_extra("system:node:n1", &[NODES_GROUP], Some(vec!["n1"])),
+            with_extra(
+                "system:bootstrap:",
+                &[GROUP_BOOTSTRAPPERS],
+                Some(vec!["n1"]),
+            ),
+        ] {
+            assert_eq!(bootstrap_token_binding(&bad), TokenBinding::Malformed);
+        }
+        // The adoption reason is recognized as a bootstrap approval.
+        let mut approved = c.clone();
+        approved.status.conditions.push(condition(
+            "Approved",
+            REASON_NODE_BOUND_ADOPTION,
+            &adoption_message(boot, "n1"),
+        ));
+        assert_eq!(
+            approved_condition_path(&approved, "n1"),
+            Some(ApprovalPath::Bootstrap)
+        );
     }
 
     #[test]
