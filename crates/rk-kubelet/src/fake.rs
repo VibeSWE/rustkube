@@ -1435,6 +1435,9 @@ struct RtState {
     fail_removals: HashMap<String, u32>,
     failed_create_delay: Duration,
     successful_create_delay: Duration,
+    lose_create_reply: Option<(String, bool)>,
+    pending_create: Option<FakeContainer>,
+    lost_create_id: Option<String>,
     remove_reply_delay: Duration,
     start_requests: Vec<String>,
     outage_on_failed_removal: bool,
@@ -1716,6 +1719,9 @@ impl FakeRuntime {
                     fail_removals: HashMap::new(),
                     failed_create_delay: Duration::ZERO,
                     successful_create_delay: Duration::ZERO,
+                    lose_create_reply: None,
+                    pending_create: None,
+                    lost_create_id: None,
                     remove_reply_delay: Duration::ZERO,
                     start_requests: Vec::new(),
                     outage_on_failed_removal: false,
@@ -2077,6 +2083,19 @@ impl FakeRuntime {
                 None,
                 Err(err(ErrorKind::Runtime, "injected list_containers failure")),
             );
+        }
+        if let (Some(uid), Some(id)) = (pod_uid, &st.lost_create_id) {
+            let pending = st.pending_create.as_ref().filter(|c| c.info.pod_uid == uid);
+            let visible = st.containers.get(id).filter(|c| c.info.pod_uid == uid);
+            if let Some(c) = pending.or(visible) {
+                let state = if pending.is_some() {
+                    "pending"
+                } else {
+                    "visible"
+                };
+                let op = format!("relist_{state} {}#{}", c.info.name, c.info.attempt);
+                RtInner::op(&mut st, op);
+            }
         }
         let out = st
             .containers
@@ -2716,6 +2735,26 @@ impl FakeRuntime {
         lock(&self.inner.state).start_requests.clone()
     }
 
+    /// Lose one successful Create reply. A late Create remains invisible
+    /// until the test completes it after an empty worker inventory.
+    pub fn lose_create_reply(&self, name: &str, late: bool) {
+        lock(&self.inner.state).lose_create_reply = Some((name.to_owned(), late));
+    }
+
+    /// Finish a Create whose caller already received a transport error.
+    pub fn finish_late_create(&self) {
+        let mut st = lock(&self.inner.state);
+        if let Some(c) = st.pending_create.take() {
+            RtInner::emit(
+                &st,
+                &c.info.pod_uid,
+                &c.info.id,
+                RuntimeEventKind::ResyncAll,
+            );
+            st.containers.insert(c.info.id.clone(), c);
+        }
+    }
+
     /// Delay the create reply after the Created record is visible.
     pub fn delay_successful_creates(&self, delay: Duration) {
         lock(&self.inner.state).successful_create_delay = delay;
@@ -3266,7 +3305,23 @@ impl PodRuntime for FakeRuntime {
                     exit_task: None,
                 },
             );
-            Ok(())
+            if st
+                .lose_create_reply
+                .as_ref()
+                .is_some_and(|(name, _)| *name == cfg.name)
+            {
+                if let Some((_, true)) = st.lose_create_reply.take() {
+                    st.pending_create = st.containers.remove(&cfg.id);
+                }
+                st.lost_create_id = Some(cfg.id.clone());
+                RtInner::op(
+                    &mut st,
+                    format!("create_reply_lost {}#{}", cfg.name, cfg.attempt),
+                );
+                Err(rt_err("injected lost Create reply"))
+            } else {
+                Ok(())
+            }
         };
         let delay = if out.is_err() {
             st.failed_create_delay

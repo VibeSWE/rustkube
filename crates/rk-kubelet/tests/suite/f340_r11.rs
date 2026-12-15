@@ -367,7 +367,7 @@ async fn f340_r10_2_higher_unstarted_is_not_proof() {
     renumber(Debugger::Higher).await;
 }
 
-fn durable_entry(store: &CheckpointDir, uid: &str, name: &str) -> Entry {
+pub(super) fn durable_entry(store: &CheckpointDir, uid: &str, name: &str) -> Entry {
     let snapshot = Arc::new(CheckpointDir::in_memory_fresh());
     let body = store
         .synchronized_body(PRIOR_FILE)

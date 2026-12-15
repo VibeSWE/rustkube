@@ -25,7 +25,7 @@ fn localhost() -> AppArmorProfile {
     AppArmorProfile::Localhost(PROFILE.to_owned())
 }
 
-fn localhost_ctx() -> Option<Box<v1::SecurityContext>> {
+pub(super) fn localhost_ctx() -> Option<Box<v1::SecurityContext>> {
     Some(Box::new(v1::SecurityContext {
         app_armor_profile: Some(Box::new(v1::AppArmorProfile {
             type_: "Localhost".to_owned(),
