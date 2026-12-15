@@ -78,10 +78,11 @@ pub(crate) fn cleanup_dir(
 
 /// Creates the global dir + staging path and records the stage intent
 /// *before* `NodeStageVolume` (stage state only: no owners, rc17 audit2 r8
-/// S1). A `complete` record of the same volume is kept as it is (an older
-/// one's mount proof made sticky, r9 R9-5); any other is replaced by the
-/// intent, keeping its sticky mount requirement (`journal` carries the
-/// actor's own). A record naming another volume is refused (held). Every path (fresh journal *or* a retry reusing an
+/// S1). A `complete` record of the same volume is kept as it is (rewritten
+/// only to record the actor's proven mount requirement, `journal`'s); any
+/// other is replaced by the intent, keeping its sticky mount requirement.
+/// A record naming another volume or PV, or a foreign one, is refused
+/// (held, unchanged). Every path (fresh journal *or* a retry reusing an
 /// existing one, rewritten or not) `fsync`s the global dir and its whole
 /// ancestor chain through `dirs` before returning (zero cache, see
 /// [`DurableDirs`]), so neither a failed `fsync` of an earlier attempt nor
@@ -102,11 +103,9 @@ pub(crate) fn prepare_stage(
         Some(existing) => {
             check_record_identity(&dir, &existing, journal)?;
             if existing.state == JournalState::Complete {
-                // Rewritten only to drop an inherited owner list, or to
-                // make an earlier record's mount proof sticky (r9 R9-5).
-                let promote = existing.stage_mounted && !existing.stage_mount_required;
-                (!existing.consumers.is_empty() || promote).then(|| VolData {
-                    stage_mount_required: existing.mount_required(),
+                let promote = journal.stage_mount_required && !existing.mount_required();
+                promote.then_some(VolData {
+                    stage_mount_required: true,
                     ..existing
                 })
             } else {
@@ -137,31 +136,40 @@ pub(crate) fn discard_empty_stage_dirs(dir: &Path) {
     let _not_empty = std::fs::remove_dir(dir);
 }
 
-/// Refuses a global record whose identity (driver, volume handle, and the
-/// PV when both name one) is not `want`'s (rc17 audit2 r8 S1): the stage
-/// is held and reported, never adopted for another PV.
+/// Refuses a record whose identity (driver, volume handle, and the PV and
+/// pod when both name one) is not `want`'s (rc17 audit2 r8 S1; r10 (D),
+/// RC16FC-05-R9-08 for pod journals): the stage or publication is held and
+/// reported, never adopted for another volume, PV or pod.
 pub(crate) fn check_record_identity(dir: &Path, have: &VolData, want: &VolData) -> Result<()> {
-    let pv_differs =
-        !have.pv_name.is_empty() && !want.pv_name.is_empty() && have.pv_name != want.pv_name;
+    let differs = |a: &str, b: &str| !a.is_empty() && !b.is_empty() && a != b;
     if have.driver_name != want.driver_name
         || have.volume_handle != want.volume_handle
-        || pv_differs
+        || differs(&have.pv_name, &want.pv_name)
+        || differs(&have.pod_uid, &want.pod_uid)
     {
-        return Err(Error::new(
-            ErrorKind::InvalidSpec,
-            format!(
-                "the global stage record in {} names {}^{} (PV {:?}), not {}^{} (PV {:?}): held",
-                dir.display(),
-                have.driver_name,
-                have.volume_handle,
-                have.pv_name,
-                want.driver_name,
-                want.volume_handle,
-                want.pv_name
-            ),
-        ));
+        return Err(identity_conflict(dir, have, want));
     }
     Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn identity_conflict(dir: &Path, have: &VolData, want: &VolData) -> Error {
+    Error::new(
+        ErrorKind::InvalidSpec,
+        format!(
+            "the record in {} names {}^{} (PV {:?}, pod {:?}), not {}^{} (PV {:?}, pod {:?}): held",
+            dir.display(),
+            have.driver_name,
+            have.volume_handle,
+            have.pv_name,
+            have.pod_uid,
+            want.driver_name,
+            want.volume_handle,
+            want.pv_name,
+            want.pod_uid
+        ),
+    )
 }
 
 /// Records completion (or teardown intent) in a journal directory,
@@ -176,13 +184,15 @@ pub(crate) fn set_journal_state(
 }
 
 /// Records a completed publication (no ownership owed any more), durably;
-/// the pod journal must exist ([`VolData::set_complete`]).
+/// the pod journal must exist and name `want`'s pod and volume
+/// ([`VolData::set_complete`]).
 pub(crate) fn set_journal_complete(
     paths: &KubeletPaths,
     dirs: &DurableDirs,
     dir: &Path,
+    want: &VolData,
 ) -> Result<()> {
-    VolData::set_complete(dir, paths.root(), dirs)
+    VolData::set_complete(dir, want, paths.root(), dirs)
 }
 
 /// Removes the global dir after a successful unstage.
@@ -214,6 +224,8 @@ pub(crate) fn cleanup_stage(
 /// journal at all (rc17 audit2 r9 R9-6, RC16FC-05-I-complete): a live
 /// unattributed target may have been handed off before its journal was
 /// lost, so it is never taken for a first-ever completion and never walked.
+/// A journal there naming another pod, volume or PV, or a foreign one, is
+/// refused unchanged (rc17 audit2 r10 (D), RC16FC-05-R9-08).
 pub(crate) fn prepare_publish(
     root: &File,
     paths: &KubeletPaths,
@@ -229,10 +241,20 @@ pub(crate) fn prepare_publish(
     );
     ensure_dir(root, &rel)?;
     let dir = paths.root().join(rel);
-    let before = VolData::load(&dir).map_or(true, |j| match j {
-        Some(j) => j.completed_once(),
-        None => target_live,
-    });
+    let before = match VolData::load_classified(&dir) {
+        // rc17 audit2 r10 (D)/(E): a journal of another pod or volume, or a
+        // foreign one, is never overwritten (held).
+        Ok(Ok(Some(j))) if !j.is_current() => {
+            return Err(crate::journal::foreign_record(&dir, j.format));
+        }
+        Ok(Ok(Some(j))) => {
+            check_record_identity(&dir, &j, &journal)?;
+            j.completed_once()
+        }
+        Ok(Ok(None)) => target_live,
+        // Unreadable or corrupt: the conservative answer (completed).
+        Ok(Err(_)) | Err(_) => true,
+    };
     if before {
         journal.ever_completed = true;
         journal.ownership_owed = false;
