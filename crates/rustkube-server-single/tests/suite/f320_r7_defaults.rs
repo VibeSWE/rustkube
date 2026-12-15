@@ -528,3 +528,241 @@ async fn f320_r7_1_rc16_map_payload_survives_restart_status_and_label_writes() {
     assert_eq!(stored.matches(r#""count":7"#).count(), 2, "{stored}");
     handle.shutdown().await.unwrap();
 }
+
+/// Independent rc16 seed per operation. The first rewrite of the raw number
+/// must be the operation under test, including when that operation is a PUT.
+async fn seed_map(dir: &TempDir, count: &str) -> (ServerHandle, String, String) {
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), "map-seed"))
+        .await
+        .unwrap();
+    let admin = Https::admin(&handle);
+    let map = json!({"type":"object","additionalProperties":true});
+    let mut crd = new_crd("maps", &json!({"m":map,"s":{"type":"string"}}));
+    let v = &mut crd["spec"]["versions"][0];
+    v["subresources"] = json!({"status":{}});
+    v["schema"]["openAPIV3Schema"]["properties"]["status"] = json!({
+        "type":"object","properties":{"ready":{"type":"boolean"},"m":map}
+    });
+    let mut alt = v.clone();
+    alt["name"] = json!("v1beta1");
+    alt["storage"] = json!(false);
+    crd["spec"]["versions"].as_array_mut().unwrap().push(alt);
+    admin.post(CRDS, &crd).await.expect(201);
+    let base = format!("/apis/{GROUP}/v1/namespaces/default/maps");
+    wait_listable(&admin, &base).await;
+    let obj = json!({"apiVersion":format!("{GROUP}/v1"),"kind":"Maps",
+        "metadata":{"name":"a"},"spec":{"m":{"k":{}},"s":"x"}});
+    admin.post(&base, &obj).await.expect(201);
+    let key = format!("/registry/crds/{GROUP}/maps/default/a");
+    let now = stored_text(&handle, &key).await;
+    let rc16 = now.replacen(r#""k":{}"#, &format!(r#""k":{{"count":{count}}}"#), 1);
+    assert_ne!(rc16, now, "{now}");
+    let rc16 = format!(
+        r#"{},"status":{{"m":{{"k":{{"count":7}}}}}}}}"#,
+        rc16.strip_suffix('}').unwrap()
+    );
+    handle
+        .store()
+        .txn(TxnRequest::put(key.clone(), rc16.into_bytes()))
+        .await
+        .unwrap();
+    handle.shutdown().await.unwrap();
+    let handle = reopen_map(dir, &base).await;
+    (handle, base, key)
+}
+
+async fn reopen_map(dir: &TempDir, base: &str) -> ServerHandle {
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), "map-seed"))
+        .await
+        .unwrap();
+    wait_listable(&Https::admin(&handle), base).await;
+    handle
+}
+
+async fn patch_status_map(version: &str, json_patch: bool) {
+    let dir = TempDir::new().unwrap();
+    let (handle, base, key) = seed_map(&dir, "7").await;
+    let admin = Https::admin(&handle);
+    let path = format!("{base}/a");
+    let av = format!("{GROUP}/{version}");
+    let (mime, body) = if json_patch {
+        (
+            "application/json-patch+json",
+            json!([
+                {"op":"replace","path":"/apiVersion","value":av},
+                {"op":"add","path":"/status/ready","value":true},
+                {"op":"add","path":"/status/m/n","value":{"extra":9}}
+            ]),
+        )
+    } else {
+        (
+            "application/merge-patch+json",
+            json!({"apiVersion":av,"status":{"ready":true}}),
+        )
+    };
+    let mode = if json_patch { "Warn" } else { "Strict" };
+    let resp = admin
+        .send_typed(
+            "PATCH",
+            &format!("{path}/status?fieldValidation={mode}"),
+            mime,
+            &body.to_string(),
+        )
+        .await
+        .expect(200);
+    let check = |v: &Value| {
+        assert_eq!(v["status"]["ready"], true, "{v}");
+        assert_eq!(v["spec"]["m"]["k"]["count"], 7, "{v}");
+        assert_eq!(v["status"]["m"]["k"]["count"], 7, "status map lost: {v}");
+        if json_patch {
+            assert_eq!(v["status"]["m"]["n"], json!({}), "{v}");
+        }
+    };
+    check(&resp.json);
+    assert_eq!(
+        resp.warnings.iter().any(|w| w.contains("status.m.n.extra")),
+        json_patch,
+        "{:?}",
+        resp.warnings
+    );
+    assert!(
+        !resp.warnings.iter().any(|w| w.contains("count")),
+        "{:?}",
+        resp.warnings
+    );
+    check(&serde_json::from_str(&stored_text(&handle, &key).await).unwrap());
+    check(&admin.get(&path).await.expect(200).json);
+    let bad = json!({"apiVersion":av,"status":{"m":{"k":{"count":8}}}});
+    admin
+        .send_typed(
+            "PATCH",
+            &format!("{path}/status?fieldValidation=Strict"),
+            "application/merge-patch+json",
+            &bad.to_string(),
+        )
+        .await
+        .expect(422);
+    handle.shutdown().await.unwrap();
+    let handle = reopen_map(&dir, &base).await;
+    check(&Https::admin(&handle).get(&path).await.expect(200).json);
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f320_r8_1_status_merge_patch_other_version() {
+    patch_status_map("v1beta1", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f320_r8_1_status_json_patch_other_version() {
+    patch_status_map("v1beta1", true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f320_r8_1_status_patch_same_version() {
+    patch_status_map("v1", false).await;
+    patch_status_map("v1", true).await;
+}
+
+/// The float is exactly 1000000000000000128 in binary64, but the Go wire
+/// token is a different exact signed integer. One more than that token
+/// would round to the very same float, yet is a genuine edit.
+const LEGACY_FLOAT: &str = "1.0000000000000001e+18";
+const GO_INTEGER: &str = LEGACY_FLOAT;
+
+async fn write_old_float(op: &str) {
+    let dir = TempDir::new().unwrap();
+    let (handle, base, key) = seed_map(&dir, LEGACY_FLOAT).await;
+    let admin = Https::admin(&handle);
+    let path = format!("{base}/a");
+    let got = admin.get(&path).await.expect(200);
+    let token = format!(r#""count":{GO_INTEGER}}}"#);
+    assert!(
+        got.text.contains(&token),
+        "unexpected GET spelling: {}",
+        got.text
+    );
+    assert!(stored_text(&handle, &key).await.contains(LEGACY_FLOAT));
+    let resp = match op {
+        "merge" => {
+            admin
+                .send_typed(
+                    "PATCH",
+                    &path,
+                    "application/merge-patch+json",
+                    r#"{"metadata":{"labels":{"a":"b"}}}"#,
+                )
+                .await
+        }
+        "json" => {
+            admin
+                .send_typed(
+                    "PATCH",
+                    &path,
+                    "application/json-patch+json",
+                    r#"[{"op":"replace","path":"/spec/s","value":"z"}]"#,
+                )
+                .await
+        }
+        "put" => admin.send_raw("PUT", &path, &got.text).await,
+        "edit" => {
+            let edit = got.text.replacen(GO_INTEGER, "1000000000000000101", 1);
+            assert_ne!(edit, got.text);
+            admin
+                .send_raw("PUT", &format!("{path}?fieldValidation=Strict"), &edit)
+                .await
+                .expect(400);
+            assert!(stored_text(&handle, &key).await.contains(LEGACY_FLOAT));
+            admin
+                .send_raw("PUT", &format!("{path}?fieldValidation=Warn"), &edit)
+                .await
+        }
+        _ => unreachable!(),
+    }
+    .expect(200);
+    let check = |text: &str| {
+        let v: Value = serde_json::from_str(text).unwrap();
+        if op == "edit" {
+            assert_eq!(v["spec"]["m"]["k"], json!({}), "{text}");
+        } else {
+            assert!(text.contains(&token), "{op} lost wire token: {text}");
+        }
+        if op == "merge" {
+            assert_eq!(v["metadata"]["labels"]["a"], "b", "{text}");
+        }
+        if op == "json" {
+            assert_eq!(v["spec"]["s"], "z", "{text}");
+        }
+        assert_eq!(v["status"]["m"]["k"]["count"], 7, "{text}");
+    };
+    check(&resp.text);
+    assert_eq!(
+        resp.warnings.iter().any(|w| w.contains("spec.m.k.count")),
+        op == "edit",
+        "{:?}",
+        resp.warnings
+    );
+    check(&stored_text(&handle, &key).await);
+    check(&admin.get(&path).await.expect(200).text);
+    handle.shutdown().await.unwrap();
+    let handle = reopen_map(&dir, &base).await;
+    check(&Https::admin(&handle).get(&path).await.expect(200).text);
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f347_a2_2_legacy_float_label_merge() {
+    write_old_float("merge").await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f347_a2_2_legacy_float_json_patch() {
+    write_old_float("json").await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f347_a2_2_legacy_float_raw_put() {
+    write_old_float("put").await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f347_a2_2_legacy_float_one_unit_edit() {
+    write_old_float("edit").await;
+}
