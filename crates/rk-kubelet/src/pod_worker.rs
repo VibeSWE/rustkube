@@ -4711,7 +4711,13 @@ impl<E: KubeletEnv> Worker<E> {
             if is_sidecar(c) || i < progress {
                 continue;
             }
-            if let Some(x) = self.effective(groups, &c.name).current {
+            let eff = self.effective(groups, &c.name);
+            // F340-R5-6: the kubelet's own final decision: failed, whatever
+            // a rule says about the code it is rendered with.
+            if eff.decided {
+                return true;
+            }
+            if let Some(x) = eff.current {
                 if x.state == ContainerRunState::Exited
                     && !x.succeeded()
                     && !exit_restarts(c, policy, &x)
@@ -4853,6 +4859,11 @@ impl<E: KubeletEnv> Worker<E> {
             }
             if self.st.initialized || (previously_initialized && cur.is_none()) {
                 continue;
+            }
+            // F340-R5-6: the kubelet's final decision on this init container
+            // (failed): nothing runs past it and no rule is evaluated.
+            if eff.decided {
+                return Ok(false);
             }
             match cur {
                 // A regular init container killed for a spec change (or one
@@ -5133,7 +5144,7 @@ impl<E: KubeletEnv> Worker<E> {
             current: Some(e.info(&self.uid)),
             previous,
             from_journal: true,
-            decided: false,
+            decided: e.decided,
             renderable: e.current.phase == Phase::Exited
                 && !quiet_attempt(&e.current)
                 && !e.held
@@ -5141,19 +5152,16 @@ impl<E: KubeletEnv> Worker<E> {
         }
     }
 
-    /// F340-R4-12: the journal's durable decision on the very attempt the
-    /// runtime lists (a failed CRI-unknown regular init container under an
-    /// effective `Never`, [`Self::fail_unknown_init`]) is final over a later
-    /// runtime exit (a clean exit on the stop). Only that decision can make
-    /// the two differ: real exits are final and merged from the runtime.
+    /// F340-R4-12 / R5-6: the journal's durable decision on the very attempt
+    /// the runtime lists (a failed CRI-unknown regular init container under
+    /// an effective `Never`, [`Self::fail_unknown_init`]) is final over any
+    /// later runtime exit of it (a clean exit on the stop, or one with the
+    /// very code it is rendered with): the persisted decision flag decides,
+    /// never a comparison of exit codes.
     fn decided(&self, groups: &HashMap<String, Incarnations>, name: &str) -> Option<ContainerInfo> {
         let e = self.st.journal.get(name)?;
         let x = groups.get(name).and_then(|g| g.current.as_ref())?;
-        let a = &e.current;
-        let code = |z: &Option<crate::runtime::ContainerExit>| z.as_ref().map(|z| z.code);
-        let same = x.state == ContainerRunState::Exited && code(&x.exit) == code(&a.exit);
-        (x.id == a.id && a.phase == Phase::Exited && !a.synthetic && !same)
-            .then(|| e.info(&self.uid))
+        (e.decided && x.id == e.current.id).then(|| e.info(&self.uid))
     }
 
     /// F340-R4-12: records (durably, before anything is stopped) that the
@@ -5183,6 +5191,9 @@ impl<E: KubeletEnv> Worker<E> {
         e.current.synthetic = false;
         e.replace = false;
         e.forced = false;
+        // F340-R5-6: a decision, persisted as one (never an exit code a
+        // restart rule could match).
+        e.decided = true;
         if self.persist_journal().is_err() {
             self.set_wake(UNKNOWN_STATE_RESYNC);
             return;
@@ -7009,9 +7020,7 @@ impl<E: KubeletEnv> Worker<E> {
         let eff = self.effective(groups, &c.name);
         if eff.renderable && (eff.decided || eff.from_journal) {
             inc.current.clone_from(&eff.current);
-            if !eff.decided {
-                inc.previous.clone_from(&eff.previous);
-            }
+            inc.previous.clone_from(&eff.previous);
         }
         // F-340 rule 1: rendering is keyed on runtime evidence. A container
         // the runtime does not list is reported from its previous API status
@@ -7109,6 +7118,8 @@ impl<E: KubeletEnv> Worker<E> {
             restart_pending,
             supports_recursive_read_only: self.supports_recursive_read_only(),
             unobserved: false,
+            decided_failed: eff.decided
+                && find_spec(&self.pod, &c.name).is_some_and(|(_, init)| init),
         }
     }
 

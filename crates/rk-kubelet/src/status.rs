@@ -121,6 +121,12 @@ pub struct ContainerView {
     /// one derived from its previous API status (F-330: only a container
     /// the runtime provably does not list is reported as gone).
     pub unobserved: bool,
+    /// F340-R5-6: the kubelet's persisted final decision on this regular
+    /// init container: it failed (a CRI-unknown attempt under an effective
+    /// `Never`, upstream kuberuntime_container.go:1244-1262, which ignores
+    /// restart rules for an unknown state). The pod fails; its rendered
+    /// exit code is presentation only and never matched against a rule.
+    pub decided_failed: bool,
 }
 
 impl ContainerView {
@@ -210,6 +216,11 @@ pub fn compute_phase(pod: &v1::Pod, input: &PodStatusInput) -> &'static str {
         "Succeeded" => return "Succeeded",
         "Failed" => return "Failed",
         _ => {}
+    }
+    // F340-R5-6: upstream `failedInitializationNotRestartable`, decided by
+    // the kubelet itself (never by a rule over the rendered 137).
+    if input.init.iter().any(|v| v.decided_failed && !v.sidecar) {
+        return "Failed";
     }
     let init_done = input
         .init
@@ -1281,10 +1292,12 @@ fn same_view(a: &ContainerView, b: &ContainerView) -> bool {
         last_state_carried,
         supports_recursive_read_only,
         unobserved,
+        decided_failed,
     } = a;
     *sidecar == b.sidecar
         && *supports_recursive_read_only == b.supports_recursive_read_only
         && *unobserved == b.unobserved
+        && *decided_failed == b.decided_failed
         && *started == b.started
         && *ready == b.ready
         && *restart_pending == b.restart_pending
@@ -2244,7 +2257,7 @@ mod tests {
     /// One random change to a container view (numerically equal but
     /// textually different quantities included).
     fn mutate_view(rng: &mut Rng, v: &mut ContainerView) {
-        match rng.below(9) {
+        match rng.below(10) {
             0 => v.ready = !v.ready,
             1 => v.started = !v.started,
             2 => v.current = random_current(rng),
@@ -2267,6 +2280,7 @@ mod tests {
                 });
             }
             7 => v.unobserved = !v.unobserved,
+            8 => v.decided_failed = !v.decided_failed,
             _ => v.restart_pending = !v.restart_pending,
         }
     }
