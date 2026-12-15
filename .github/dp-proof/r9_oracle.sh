@@ -206,7 +206,9 @@ EOF
   R9_CLEAN+=("${R9_KEY}x" "${R9_KEY}n"); R9_SVC=${R9_KEY}x
   r9_wait_eps "${R9_KEY}x" r9-b && r9_wait_eps "${R9_KEY}n" r9-b || { R9_SETUP_ERR="endpoints x '$(r9_eps "${R9_KEY}x")' n '$(r9_eps "${R9_KEY}n")' (want r9-b)"; return 1; }
   R9_E+=("$X $P $R9_B 5353" "$R9_NODEIP $P $R9_B 5353" "$R9_FOREIGN $P $R9_B 5353")
-  R9_ROLEARGS+=(--role "ExternalIP=$X" --port "nodePort=$P"); }
+  # r13c: the local variant's ExternalIP IS the node address (already the NodeAddr role); naming it twice made r9_roles.py
+  # exit ("value given two names") = an empty, unparsable role set on every side (r13 pair 49428430766, kind included)
+  if [ "$X" = "$R9_NODEIP" ]; then R9_ROLEARGS+=(--port "nodePort=$P"); else R9_ROLEARGS+=(--role "ExternalIP=$X" --port "nodePort=$P"); fi; }
 r10c_shared_np() { r9_label "$R9_KX" off b
   r9_wait_eps "$R9_SVC" "" || R9_SETUP_ERR="after withdrawing B from $R9_SVC: endpoints '$(r9_eps "$R9_SVC")'"
   R9_NOTE="B withdrawn from the ExternalIP Service; the NodePort Service on the same port number still selects B"; }
