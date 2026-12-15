@@ -1,0 +1,52 @@
+# DO NOT LAND: F-340 r3 quick check (clippy + unit tests of rk-kubelet).
+name: F-340 r5 check
+
+on:
+  push:
+    branches:
+      - t3/rc17-f340-r5-check*
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+  HEAD_REV: 42afd0d739376e46b482579b6a6663ea78614176
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_REV }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with: { components: "clippy, rustfmt" }
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -3
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        if: always()
+        run: cargo clippy --locked -p rk-kubelet -p rustkube-rt -p rustkube-kubelet-rt --no-deps --all-targets -- -D warnings
+      - name: shipping binary compiles
+        if: always()
+        run: cargo check --locked -p rustkube --bin rustkube
+      - name: tests
+        if: always()
+        run: |
+          set -o pipefail
+          rc=0
+          cargo nextest run --locked --no-fail-fast --status-level fail --final-status-level fail \
+            --success-output never --failure-output final \
+            -p rk-kubelet -p rustkube-kubelet-rt -E 'not binary(privileged_e2e)' 2>&1 | tail -600 || rc=1
+          cargo nextest run --locked --no-fail-fast --status-level fail --final-status-level fail \
+            --success-output never --failure-output final -p rustkube-rt --lib 2>&1 | tail -300 || rc=1
+          exit $rc
