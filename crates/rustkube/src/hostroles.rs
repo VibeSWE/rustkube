@@ -321,6 +321,10 @@ pub struct Roles {
     pub agent: Option<UnitSettings>,
     /// The agent runtime unit is present.
     pub agent_rt: bool,
+    /// F-324 R9-9: each present unit's unit file text as [`discover`]
+    /// read it (through its checked `read`), by unit name: reused, never
+    /// read again.
+    pub fragments: BTreeMap<String, String>,
 }
 
 impl Roles {
@@ -369,6 +373,9 @@ pub fn discover(
             })?);
         }
         let settings = unit_settings(&texts);
+        if let Some(t) = texts.first() {
+            roles.fragments.insert(u.name.clone(), t.clone());
+        }
         match u.name.as_str() {
             SERVER_UNIT => roles.server = Some(settings),
             AGENT_UNIT => roles.agent = Some(settings),

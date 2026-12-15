@@ -243,6 +243,15 @@ pub trait Probe {
     /// # Errors
     /// I/O.
     fn read(&self, p: &Path) -> std::io::Result<String>;
+    /// F-324 R9-9: a unit file or drop-in's text through the checked
+    /// reader (on a host [`crate::hostroles::read_file`]: nonblocking, a
+    /// regular file only, bounded; never a symlink, FIFO or mount).
+    ///
+    /// # Errors
+    /// Unsafe or unreadable.
+    fn read_unit(&self, p: &Path) -> std::io::Result<String> {
+        self.read(p)
+    }
     /// Process `pid`'s argv, decoded losslessly ([`decode_cmdline`]).
     fn cmdline(&self, pid: u32) -> Option<Vec<String>> {
         decode_cmdline(&self.cmdline_bytes(pid)?)
@@ -308,6 +317,10 @@ impl Probe for Host {
 
     fn read(&self, p: &Path) -> std::io::Result<String> {
         std::fs::read_to_string(p)
+    }
+
+    fn read_unit(&self, p: &Path) -> std::io::Result<String> {
+        crate::hostroles::read_file(p)
     }
 }
 
@@ -712,10 +725,15 @@ fn changes_command(text: &str) -> bool {
 
 /// Every present RustKube unit is a plain `/etc/systemd/system` fragment,
 /// and nothing else in the unit search path ([`UNIT_SEARCH_DIRS`]) could
-/// replace or amend one.
+/// replace or amend one. F-324 R9-9: of a global `service.d` drop-in
+/// directory only the entries systemd applies (`*.conf`) are read, each
+/// through [`Probe::read_unit`] (nonblocking, checked, bounded); another
+/// name is skipped unopened, and an applicable drop-in that cannot be read
+/// refuses (it might change RustKube's command).
 ///
 /// # Errors
-/// The first unit file or drop-in that is not allowed.
+/// The first unit file or drop-in that is not allowed, or an applicable
+/// drop-in that cannot be read.
 pub fn check_units(units: &[UnitState], probe: &dyn Probe) -> Result<(), String> {
     for u in units.iter().filter(|u| u.present()) {
         let want = Path::new(DEFAULT_UNIT_DIR).join(&u.name);
@@ -756,8 +774,17 @@ pub fn check_units(units: &[UnitState], probe: &dyn Probe) -> Result<(), String>
             }
             if name == "service.d" {
                 for conf in probe.list(&path) {
+                    if !conf.ends_with(".conf") {
+                        continue;
+                    }
                     let f = path.join(&conf);
-                    let text = probe.read(&f).unwrap_or_default();
+                    let text = probe.read_unit(&f).map_err(|e| {
+                        format!(
+                            "{SCOPE}: the drop-in {} cannot be read ({e}): it applies to every \
+                             service, RustKube's included: make it a regular file or remove it",
+                            f.display()
+                        )
+                    })?;
                     if changes_command(&text) {
                         return Err(format!(
                             "{SCOPE}: the drop-in {} changes every service's command or \
