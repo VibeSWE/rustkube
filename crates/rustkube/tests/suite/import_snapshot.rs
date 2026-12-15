@@ -3672,61 +3672,75 @@ bundle_corrupt! {
     ), "JSON bundle document 2: duplicate key `scope` in one object at spec ";
 }
 
-/// F-329 A2-R8-3/R8-4 and r13 (A): swapping the two values of a repeated member
-/// never changes the result: a definition's `scope`, a list item's revision
-/// (`11` above the list's `10` first, or `9` first), and two conflicting
-/// definitions that both repeat `scope`.
+/// F-329 r13 (A): bundles `a` and `b` (one repeated member's two values
+/// swapped) are both corrupt with `want` and the identical message.
+fn assert_order_independent(label: &str, a: &str, b: &str, want: &str) {
+    let first = assert_bundle_corrupt(&format!("import-dup-order-{label}-a"), a, want);
+    let second = assert_bundle_corrupt(&format!("import-dup-order-{label}-b"), b, want);
+    assert_eq!(first, second, "{label}: the order changed the result");
+}
+
+/// The `things` CRD with `metadata` revisions spelled `rvs` (raw JSON text after
+/// the first `"resourceVersion":`).
+fn things_with_revisions(rvs: &str) -> String {
+    things_text(
+        r#""generation":1"#,
+        &format!(r#""generation":1,"resourceVersion":{rvs}"#),
+    )
+}
+
+/// The `things` CRD with another uid.
+fn other_uid(text: &str) -> String {
+    text.replacen(
+        "c0000000-0000-4000-8000-0000000000f1",
+        "c0000000-0000-4000-8000-0000000000ff",
+        1,
+    )
+}
+
+/// F-329 r13 (A): a definition's `scope` twice, either value first.
 #[test]
-fn bundle_duplicate_order_never_changes_the_result() {
-    let item = |rvs: &str| {
-        things_text(
-            r#""generation":1"#,
-            &format!(r#""generation":1,"resourceVersion":{rvs}"#),
-        )
-    };
-    // `resourceVersion` goes inside `metadata`, next to `generation`.
-    let rv_first = list_of("10", &item(r#""11","resourceVersion":"9""#));
-    let rv_second = list_of("10", &item(r#""9","resourceVersion":"11""#));
-    let other_uid = |t: String| {
-        t.replacen(
-            "c0000000-0000-4000-8000-0000000000f1",
-            "c0000000-0000-4000-8000-0000000000ff",
-            1,
-        )
-    };
-    let pairs = [
-        (
-            "scope",
-            format!("{}\n{KEEP_CM}", things_text(SCOPE, SCOPE_TWICE)),
-            format!("{}\n{KEEP_CM}", things_text(SCOPE, SCOPE_TWICE_SWAPPED)),
-            "JSON bundle document 1: duplicate key `scope` in one object at spec ",
-        ),
-        (
-            "item-rv",
-            format!("{rv_first}\n{KEEP_CM}"),
-            format!("{rv_second}\n{KEEP_CM}"),
-            "JSON bundle document 1: duplicate key `resourceVersion` in one object at items[0].metadata ",
-        ),
-        (
-            "two-marked-copies",
-            format!(
-                "{}\n{}\n{KEEP_CM}",
-                things_text(SCOPE, SCOPE_TWICE),
-                other_uid(things_text(SCOPE, SCOPE_TWICE))
-            ),
-            format!(
-                "{}\n{}\n{KEEP_CM}",
-                other_uid(things_text(SCOPE, SCOPE_TWICE)),
-                things_text(SCOPE, SCOPE_TWICE)
-            ),
-            "JSON bundle document 1: duplicate key `scope` in one object at spec ",
-        ),
-    ];
-    for (label, a, b, want) in pairs {
-        let first = assert_bundle_corrupt(&format!("import-dup-order-{label}-a"), &a, want);
-        let second = assert_bundle_corrupt(&format!("import-dup-order-{label}-b"), &b, want);
-        assert_eq!(first, second, "{label}: the order changed the result");
-    }
+fn bundle_dup_scope_order_never_changes_the_result() {
+    assert_order_independent(
+        "scope",
+        &format!("{}\n{KEEP_CM}", things_text(SCOPE, SCOPE_TWICE)),
+        &format!("{}\n{KEEP_CM}", things_text(SCOPE, SCOPE_TWICE_SWAPPED)),
+        "JSON bundle document 1: duplicate key `scope` in one object at spec ",
+    );
+}
+
+/// F-329 A2-R8-3: a list item's revision twice (`11` above the list's `10`
+/// first, or `9` first): the identical corrupt result.
+#[test]
+fn bundle_dup_item_revision_order_never_changes_the_result() {
+    let a = list_of(
+        "10",
+        &things_with_revisions(r#""11","resourceVersion":"9""#),
+    );
+    let b = list_of(
+        "10",
+        &things_with_revisions(r#""9","resourceVersion":"11""#),
+    );
+    assert_order_independent(
+        "item-rv",
+        &format!("{a}\n{KEEP_CM}"),
+        &format!("{b}\n{KEEP_CM}"),
+        "JSON bundle document 1: duplicate key `resourceVersion` in one object at items[0].metadata ",
+    );
+}
+
+/// F-329 A2-R8-4: two conflicting definitions that both repeat `scope`, either
+/// one first: corrupt, never two mandatory rejects.
+#[test]
+fn bundle_two_conflicting_repeated_definitions_are_corrupt_in_either_order() {
+    let twice = things_text(SCOPE, SCOPE_TWICE);
+    let other = other_uid(&twice);
+    assert_order_independent(
+        "two-marked-copies",
+        &format!("{twice}\n{other}\n{KEEP_CM}"),
+        &format!("{other}\n{twice}\n{KEEP_CM}"),
+        "JSON bundle document 1: duplicate key `scope` in one object at spec ",
+    );
 }
 
 /// F-329 A2-R8-3 control: a unique item revision above its list's collection

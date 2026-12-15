@@ -1317,31 +1317,32 @@ fn bundle_keeps_a_literal_marker_like_example_key() {
     ));
 }
 
-/// F-329 r13 (A): a repeated member anywhere in a bundle document is corrupt
-/// input, the error naming the document, the path and the key, whatever order
-/// the two values come in.
+/// F-329 r13 (A): a native CRD bundle document (after a ConfigMap) with `scope`
+/// spelled `twice` is corrupt input, the error naming the document, the path and
+/// the key.
+fn assert_bundle_scope_twice_corrupt(label: &str, twice: &str) {
+    let mut json = b"{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{\"name\":\"a\",\"namespace\":\"default\"}}\n".to_vec();
+    json.extend(native_with(r#""scope":"Namespaced""#, twice));
+    let e = match crate::migrate::bundle::read_bundle(&json) {
+        Ok(src) => format!("read: {:?} rejects", src.rejects),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        e.contains("JSON bundle document 2: duplicate key `scope` in one object at spec "),
+        "{label}: {e}"
+    );
+}
+
+/// F-329 r13 (A): the kept value first.
 #[test]
-fn bundle_duplicate_anywhere_is_corrupt_in_either_order() {
-    for (label, from, to) in [
-        (
-            "first",
-            r#""scope":"Namespaced""#,
-            r#""scope":"Namespaced","scope":"Cluster""#,
-        ),
-        (
-            "second",
-            r#""scope":"Namespaced""#,
-            r#""scope":"Cluster","scope":"Namespaced""#,
-        ),
-    ] {
-        let mut json = b"{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{\"name\":\"a\",\"namespace\":\"default\"}}\n".to_vec();
-        json.extend(native_with(from, to));
-        let e = crate::migrate::bundle::read_bundle(&json)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            e.contains("JSON bundle document 2: duplicate key `scope` in one object at spec "),
-            "{label}: {e}"
-        );
-    }
+fn bundle_duplicate_scope_is_corrupt_first_value_valid() {
+    let twice = r#""scope":"Namespaced","scope":"Cluster""#;
+    assert_bundle_scope_twice_corrupt("first", twice);
+}
+
+/// F-329 r13 (A): the same values swapped: the identical result.
+#[test]
+fn bundle_duplicate_scope_is_corrupt_second_value_valid() {
+    let twice = r#""scope":"Cluster","scope":"Namespaced""#;
+    assert_bundle_scope_twice_corrupt("second", twice);
 }
