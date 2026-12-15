@@ -38,6 +38,7 @@ mod ha_save;
 mod ha_seed;
 mod import_snapshot;
 mod native_ctl;
+mod persisted_roundtrip;
 
 fn test_dir(name: &str) -> PathBuf {
     let d = Path::new(env!("CARGO_TARGET_TMPDIR"))

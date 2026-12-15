@@ -819,4 +819,84 @@ mod tests {
         let errs = validate_crd_update(&replacement, &structural);
         assert!(errs.is_empty(), "{errs:?}");
     }
+
+    /// F-320 audit2 R4-2: the JSON comparator of `semantic.rs` differs from
+    /// Go only for invalid UTF-8 inside a schema value (Go reads each bad
+    /// byte as U+FFFD). Its served callers, the update ratchet
+    /// (`Ratchet::admission`) and the generation check
+    /// (`crd_specs_semantically_equal`, rk-apiserver `kind.rs` `spec_eq`),
+    /// only act on CRDs that compile, and such a value (a JSON-wire body is
+    /// refused earlier; only `set_raw_bytes` on the protobuf wire can store
+    /// it) never compiles under any admission mode. So a create, an update
+    /// whichever mode the comparator picks, a load and a migration all refuse
+    /// it, and no answer of the comparator is ever used for it.
+    #[test]
+    fn f320_r4_2_invalid_utf8_schema_values_never_compile() {
+        let mut bad = crd(&serde_json::json!({"p": {"type": "string", "default": "x"}}));
+        let p = bad
+            .spec
+            .versions
+            .as_mut()
+            .and_then(|v| v.first_mut())
+            .and_then(|v| v.schema.as_mut())
+            .and_then(|s| s.open_api_v3_schema.as_mut())
+            .and_then(|s| s.properties.as_mut())
+            .and_then(|m| m.get_mut("spec"))
+            .and_then(|s| s.properties.as_mut())
+            .and_then(|m| m.get_mut("p"))
+            .unwrap();
+        p.default = Some(rk_api_meta::wellknown::Json::new(b"\"\xff\"".to_vec()));
+        let v = bad.spec.versions.as_ref().and_then(|v| v.first()).unwrap();
+        let path = FieldPath::new("spec").child("versions").index(0);
+        for admission in [
+            SchemaAdmission::Strict,
+            SchemaAdmission::Unchanged,
+            SchemaAdmission::Stored,
+        ] {
+            let mut errs = ErrorList::new();
+            let compiled = crate::compile_version_as(v, &path, &mut errs, admission);
+            assert!(compiled.is_none() && !errs.is_empty(), "{admission:?}");
+        }
+        assert!(
+            crate::compile_crd(&bad).is_err(),
+            "load, refresh, watch, migration"
+        );
+        assert!(!validate_crd(&bad).is_empty(), "create");
+        let good = crd(&serde_json::json!({"p": {"type": "string", "default": "\u{fffd}"}}));
+        assert!(!validate_crd_update(&bad, &good).is_empty(), "update");
+        assert!(
+            !validate_crd_update(&bad, &bad).is_empty(),
+            "unchanged update"
+        );
+    }
+
+    /// F-320 audit2 R7-2: an embedded resource without properties (and
+    /// without preserve-unknown-fields) fails upstream `ValidateStructural`
+    /// (`validation.go:190-192`), so its unpruned default lifts nothing;
+    /// nor does an embedded `kind` that is not a string (`:177-181`).
+    #[test]
+    fn f320_r7_2_nonstructural_embedded_resources_lift_no_pruning() {
+        let replacement = crd(&serde_json::json!({"p": {"type": "object",
+            "properties": {"kept": {"type": "string"}}, "default": {"kept": "yes", "extra": "x"}}}));
+        let default = serde_json::json!({"apiVersion": "v1", "kind": "K",
+            "metadata": {"name": "n", "bogus": 1}});
+        let bare = crd(&serde_json::json!({"e": {"type": "object",
+            "x-kubernetes-embedded-resource": true, "default": default}}));
+        assert!(crate::compile_crd(&bare).is_ok(), "the old CRD serves");
+        assert!(!crate::old_has_unpruned_defaults(&bare));
+        assert_eq!(
+            causes(&validate_crd_update(&replacement, &bare)),
+            vec![("FieldValueInvalid", format!("{SPEC}.properties[p].default"))]
+        );
+        let int_kind = crd(&serde_json::json!({"e": {"type": "object",
+            "x-kubernetes-embedded-resource": true,
+            "properties": {"kind": {"type": "integer"}, "s": {"type": "string"}},
+            "default": default}}));
+        assert!(!crate::old_has_unpruned_defaults(&int_kind));
+        // Preserving unknown fields, no properties are needed.
+        let preserving = crd(&serde_json::json!({"e": {"type": "object",
+            "x-kubernetes-embedded-resource": true, "x-kubernetes-preserve-unknown-fields": true,
+            "default": default}}));
+        assert!(crate::old_has_unpruned_defaults(&preserving));
+    }
 }
