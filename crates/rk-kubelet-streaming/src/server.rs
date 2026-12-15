@@ -46,6 +46,11 @@ use crate::route::{self, Query, Route};
 use crate::stats::{self, ResourceStatsSource, StaticStatsSource};
 use crate::summary::{self, CollectCtx, Summary, SummaryError, SummaryOptions, SummarySource};
 
+/// Maximum HTTP/1.1 header + request-line buffer size on the kubelet streaming
+/// server (1 MiB query/header budget matching upstream Go
+/// `http.DefaultMaxHeaderBytes`, plus 64 KiB headroom).
+const MAX_HTTP1_HEAD_BYTES: usize = 1024 * 1024 + 64 * 1024;
+
 /// Most `/stats/summary` collections running at once (each runs on a blocking
 /// thread; a request beyond this waits up to [`STATS_SUMMARY_TIMEOUT`]).
 pub const MAX_CONCURRENT_STATS_SUMMARY: usize = 4;
@@ -633,7 +638,8 @@ async fn serve_connection(
     let mut builder = http1::Builder::new();
     builder
         .timer(TokioTimer::new())
-        .header_read_timeout(state.limits.header_read_timeout);
+        .header_read_timeout(state.limits.header_read_timeout)
+        .max_buf_size(MAX_HTTP1_HEAD_BYTES);
 
     let mut stop = state.shutdown.clone();
     let svc = service_fn(move |req: Request<Incoming>| {
@@ -822,7 +828,7 @@ async fn handle_metrics_resource(state: Arc<SharedState>) -> Response<ResBody> {
 const CONFIGZ_CONTENT_TYPE: &str = "application/json";
 
 /// Largest form-encoded `POST /stats/summary` body read.
-pub const MAX_STATS_SUMMARY_FORM_BYTES: usize = route::MAX_QUERY_LEN;
+pub const MAX_STATS_SUMMARY_FORM_BYTES: usize = 16 * 1024;
 
 /// `Content-Type: application/x-www-form-urlencoded` (parameters ignored).
 fn is_form_urlencoded(headers: &http::HeaderMap) -> bool {
@@ -1355,6 +1361,7 @@ mod tests {
                     stderr: None,
                 },
                 exit: Box::pin(async { Ok(0) }),
+                detach_on_stdin_close: false,
             })))
         }
 

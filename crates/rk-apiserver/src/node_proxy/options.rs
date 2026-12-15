@@ -9,8 +9,9 @@ use rk_api_meta::{Status, Time, TypeMeta};
 use super::route::hex;
 use crate::error::{ApiError, ApiResult};
 
-/// Longest accepted raw query string.
-pub const MAX_QUERY_LEN: usize = 16 * 1024;
+/// Longest accepted raw query string (1 MiB, matching upstream Go
+/// `http.DefaultMaxHeaderBytes` so long `kubectl exec` commands succeed).
+pub const MAX_QUERY_LEN: usize = 1024 * 1024;
 /// Most `key=value` pairs accepted in one query.
 pub const MAX_QUERY_PAIRS: usize = 256;
 /// Most `command` arguments accepted for `exec`.

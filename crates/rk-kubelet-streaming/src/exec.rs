@@ -768,7 +768,11 @@ async fn pump_process(
             }
         }
     };
-    let ProcessIo { stdio, exit } = proc_io;
+    let ProcessIo {
+        stdio,
+        exit,
+        detach_on_stdin_close,
+    } = proc_io;
     let exit_res = match stdio {
         ProcessStdio::Pty { master } => {
             pump_pty(
@@ -794,7 +798,17 @@ async fn pump_process(
                 stderr,
                 tty_master: None,
             };
-            pump_pipes(pipes, opts, exit, &tx, rx, stdin_stalled, None).await
+            pump_pipes(
+                pipes,
+                opts,
+                exit,
+                &tx,
+                rx,
+                stdin_stalled,
+                None,
+                detach_on_stdin_close,
+            )
+            .await
         }
         ProcessStdio::AttachTty {
             output,
@@ -807,7 +821,17 @@ async fn pump_process(
                 stderr: None,
                 tty_master: Some(master),
             };
-            pump_pipes(pipes, opts, exit, &tx, rx, stdin_stalled, resize_rx).await
+            pump_pipes(
+                pipes,
+                opts,
+                exit,
+                &tx,
+                rx,
+                stdin_stalled,
+                resize_rx,
+                detach_on_stdin_close,
+            )
+            .await
         }
     };
 
@@ -1125,7 +1149,7 @@ struct PipeStdio {
     tty_master: Option<std::os::fd::OwnedFd>,
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn pump_pipes(
     pipes: PipeStdio,
     opts: StreamOptions,
@@ -1134,6 +1158,7 @@ async fn pump_pipes(
     mut rx: mpsc::Receiver<ChannelMsg>,
     stdin_stalled: Option<watch::Sender<bool>>,
     mut resize_rx: Option<watch::Receiver<Option<TerminalSize>>>,
+    detach_on_stdin_close: bool,
 ) -> Result<i32, crate::error::BackendError> {
     let PipeStdio {
         stdin,
@@ -1226,8 +1251,16 @@ async fn pump_pipes(
                 }
                 ChannelMsg::Close(Channel::Stdin) => {
                     // Drop write end immediately so the process receives EOF on stdin
-                    // (for an attached TTY this only ends this session's input).
+                    // (for an attached TTY or `stdinOnce: false` attach, this only ends
+                    // this session's input; when `detach_on_stdin_close` is set, detach
+                    // the attach session like upstream `containerd` `ContainerIO.Attach`).
                     stdin_io = None;
+                    if detach_on_stdin_close {
+                        if let Some(ref flag) = stdin_stalled {
+                            flag.send_replace(false);
+                        }
+                        return true;
+                    }
                 }
                 ChannelMsg::Resize(size) => {
                     if let Some(m) = master {
@@ -1241,6 +1274,7 @@ async fn pump_pipes(
             flag.send_replace(false);
         }
         drop(stdin_io);
+        false
     };
 
     // Out-of-band resize (WebSocket): never queued behind a blocked stdin write.
@@ -1275,8 +1309,11 @@ async fn pump_pipes(
     loop {
         tokio::select! {
             exit_res = &mut done_fut => return exit_res,
-            () = &mut stdin_fut, if stdin_active => {
+            detached = &mut stdin_fut, if stdin_active => {
                 stdin_active = false;
+                if detached {
+                    return Ok(0);
+                }
             }
             () = &mut resize_fut, if resize_active => {
                 resize_active = false;
@@ -1600,6 +1637,7 @@ mod tests {
                 stdin_rx,
                 None,
                 None,
+                false,
             ),
         )
         .await
@@ -1697,6 +1735,7 @@ mod tests {
                 stdin_rx,
                 None,
                 None,
+                false,
             ),
         )
         .await
@@ -1800,6 +1839,7 @@ mod tests {
                     .expect("wait");
                 Ok(st.code().unwrap_or(-1))
             }),
+            detach_on_stdin_close: false,
         };
         let opts = StreamOptions {
             stdin: true,
@@ -1944,7 +1984,7 @@ mod tests {
         let (in_tx, in_rx) = mpsc::channel(8);
         let (resize_tx, resize_rx) = watch::channel::<Option<TerminalSize>>(None);
         let pump = tokio::spawn(async move {
-            pump_pipes(pipes, opts, exit, &tx, in_rx, None, Some(resize_rx)).await
+            pump_pipes(pipes, opts, exit, &tx, in_rx, None, Some(resize_rx), false).await
         });
 
         // In-band resize, then a line of input: both reach the terminal in order.
@@ -2041,7 +2081,87 @@ mod tests {
                 stderr: None,
             },
             exit: Box::pin(async move { Ok(code) }),
+            detach_on_stdin_close: false,
         }
+    }
+
+    /// F-359 (`kubectl run --attach --leave-stdin-open`): when
+    /// `detach_on_stdin_close` is set, receiving `ChannelMsg::Close(Stdin)`
+    /// flushes prior stdin bytes, drops the session's stdin handle, and
+    /// finishes the attach stream with `Status::success()` even though the
+    /// container's stdout and exit future stay open.
+    #[tokio::test]
+    async fn attach_detaches_cleanly_on_stdin_close_when_leave_stdin_open() {
+        let (in_r, in_w) = rustix::pipe::pipe().unwrap();
+        let (_out_r_keep, out_w_keep) = rustix::pipe::pipe().unwrap();
+        let (out_r, _out_w_drop) = rustix::pipe::pipe().unwrap();
+        drop(_out_r_keep);
+        // Hold `out_w_keep` open so stdout never hits EOF while the container stays running.
+        let _keep_open = out_w_keep;
+
+        let proc_io = ProcessIo {
+            stdio: ProcessStdio::Pipes {
+                stdin: Some(in_w),
+                stdout: Some(out_r),
+                stderr: None,
+            },
+            exit: Box::pin(core::future::pending()),
+            detach_on_stdin_close: true,
+        };
+        let opts = StreamOptions {
+            stdin: true,
+            stdout: true,
+            stderr: false,
+            tty: false,
+        };
+        let (client_set, proc_set) = ChannelSet::pair(16);
+        let pump = tokio::spawn(pump_process(
+            ProcSource::Ready(proc_io),
+            opts,
+            proc_set,
+            None,
+            None,
+            64 * 1024,
+        ));
+
+        client_set
+            .tx
+            .send(ChannelMsg::Data(
+                Channel::Stdin,
+                Bytes::from_static(b"abcd1234\n"),
+            ))
+            .await
+            .unwrap();
+        client_set
+            .tx
+            .send(ChannelMsg::Close(Channel::Stdin))
+            .await
+            .unwrap();
+
+        let mut rx = client_set.rx;
+        let status = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(msg) = rx.recv().await {
+                if let ChannelMsg::Status(s) = msg {
+                    return s;
+                }
+            }
+            panic!("channel closed without Status");
+        })
+        .await
+        .expect("attach must detach promptly on stdin close");
+        assert!(
+            std::str::from_utf8(&status)
+                .unwrap_or("")
+                .contains("\"Success\""),
+            "expected Success status, got {:?}",
+            String::from_utf8_lossy(&status)
+        );
+        pump.await.unwrap();
+
+        let in_r_io = FdIo::new(in_r).unwrap();
+        let mut buf = [0_u8; 32];
+        let n = in_r_io.read(&mut buf).await.unwrap();
+        assert_eq!(buf.get(..n).unwrap(), b"abcd1234\n");
     }
 
     /// A deferred TTY exec starter that records the size it was started with.

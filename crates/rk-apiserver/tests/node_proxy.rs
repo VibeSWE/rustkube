@@ -391,6 +391,7 @@ fn process(stdio: ProcessStdio, f: impl FnOnce() -> i32 + Send + 'static) -> Pro
             rx.await
                 .map_err(|_closed| BackendError::internal("process died"))
         }),
+        detach_on_stdin_close: false,
     }
 }
 

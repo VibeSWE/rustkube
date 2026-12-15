@@ -633,6 +633,13 @@ async fn accept_loop<S>(
     }
 }
 
+/// Maximum HTTP/1.1 request-head buffer and HTTP/2 header-list size (1 MiB
+/// matching upstream Go `http.DefaultMaxHeaderBytes`, plus 64 KiB headroom).
+/// Prevents spurious `431 Request Header Fields Too Large` on large `kubectl`
+/// query strings (e.g. long `exec` commands or 70 KB query strings).
+const MAX_HTTP_HEAD_BYTES: usize = 1024 * 1024 + 64 * 1024;
+const MAX_HTTP2_HEADER_LIST_BYTES: u32 = 1024 * 1024 + 64 * 1024;
+
 async fn serve_conn<S, I>(
     io: TokioIo<I>,
     peer_addr: SocketAddr,
@@ -646,11 +653,15 @@ async fn serve_conn<S, I>(
     let mut stop = shared.stop.clone();
     let peer = Arc::new(ConnPeer::new(certs));
     let mut builder = AutoBuilder::new(TokioExecutor::new());
-    builder.http1().timer(TokioTimer::new());
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .max_buf_size(MAX_HTTP_HEAD_BYTES);
     builder
         .http2()
         .timer(TokioTimer::new())
         .max_concurrent_streams(1024)
+        .max_header_list_size(MAX_HTTP2_HEADER_LIST_BYTES)
         .keep_alive_interval(Some(Duration::from_secs(30)))
         .keep_alive_timeout(Duration::from_secs(20));
     let svc = hyper::service::service_fn(move |mut req: Request<Incoming>| {

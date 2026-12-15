@@ -705,15 +705,45 @@ impl NodeStreamingBackend {
         req: &StreamRequest,
     ) -> Result<ProcessIo, BackendError> {
         let (_, c) = self.running(target).await?;
+        let stdin_once = self.container_stdin_once(target, &c);
         match &self.runtime {
             NodeRuntime::Fake(rt) => spawn_sim(req, Program::Attach, sim_ctx(rt, target, &c)),
-            NodeRuntime::Rt(rt) => rt_attach(rt, &c, req).await,
+            NodeRuntime::Rt(rt) => rt_attach(rt, &c, req, stdin_once).await,
             #[cfg(feature = "cri")]
             NodeRuntime::Cri(_) => Err(BackendError::new(
                 ErrorKind::Unavailable,
                 "attach is not served by the opt-in CRI runtime backend",
             )),
         }
+    }
+
+    /// Looks up `stdinOnce` for the target container in the pod spec (default
+    /// `false` per Kubernetes `Container.stdinOnce` semantics).
+    fn container_stdin_once(&self, target: &ContainerRef, c: &ContainerInfo) -> bool {
+        let Some(pods) = &self.pods else {
+            return false;
+        };
+        let Some((pod, _)) = pods.pod_and_status(&target.pod.namespace, &target.pod.name) else {
+            return false;
+        };
+        if pod.metadata.uid != c.pod_uid {
+            return false;
+        }
+        let spec = &pod.spec;
+        spec.containers
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .chain(&spec.init_containers)
+            .find(|ct| ct.name == target.container)
+            .map(|ct| ct.stdin_once)
+            .or_else(|| {
+                spec.ephemeral_containers
+                    .iter()
+                    .find(|ct| ct.ephemeral_container_common.name == target.container)
+                    .map(|ct| ct.ephemeral_container_common.stdin_once)
+            })
+            .unwrap_or(false)
     }
 
     /// Resolves `(pod_uid, pinned_sandbox, optional_netns)` for `/portForward`:
@@ -1198,7 +1228,11 @@ async fn rt_exec(
     // The exit future owns the process: dropping it (the session ended first)
     // kills it ([`StreamingExec`] is kill-on-drop).
     let exit = Box::pin(wait_exec_exit(exec));
-    Ok(ProcessIo { stdio, exit })
+    Ok(ProcessIo {
+        stdio,
+        exit,
+        detach_on_stdin_close: false,
+    })
 }
 
 /// Awaits the exec'd process' exit on its pidfd's epoll readiness: no thread
@@ -1232,6 +1266,7 @@ async fn rt_attach(
     rt: &Arc<RtPodRuntime>,
     c: &ContainerInfo,
     req: &StreamRequest,
+    stdin_once: bool,
 ) -> Result<ProcessIo, BackendError> {
     // R3 P1-5: upstream CRI `ValidateAttachRequest` ("tty and stderr cannot
     // both be true": one terminal cannot be split into two streams). kubectl
@@ -1264,6 +1299,7 @@ async fn rt_attach(
     // the container's stdin pipe. Otherwise (container `stdin: false`, closed
     // `stdinOnce`, or an older runtime), accept and discard attached input as
     // containerd does for a container without an open stdin.
+    let has_container_stdin = out.stdin.is_some();
     let (sink, stdin) = if !req.stdin {
         (None, None)
     } else if let Some(fd) = out.stdin {
@@ -1294,6 +1330,11 @@ async fn rt_attach(
             stderr: out.stderr,
         },
         exit,
+        // F-359: match upstream `containerd` `ContainerIO.Attach` — when the
+        // container keeps stdin open (`stdin: true, stdinOnce: false`, e.g.
+        // `kubectl run --attach --leave-stdin-open`), closing client stdin
+        // detaches this attach session while leaving the container running.
+        detach_on_stdin_close: req.stdin && has_container_stdin && !stdin_once,
     })
 }
 
@@ -1310,6 +1351,7 @@ fn rt_attach_tty(
     stdin: Option<OwnedFd>,
 ) -> ProcessIo {
     let stdin = stdin.filter(|_| req.stdin);
+    let detach_on_stdin_close = stdin.is_some();
     let watch = attach_exit_watch(rt, c);
     ProcessIo {
         stdio: ProcessStdio::AttachTty {
@@ -1318,10 +1360,15 @@ fn rt_attach_tty(
             stdin,
         },
         exit: Box::pin(watch),
+        detach_on_stdin_close,
     }
 }
 
-/// Resolves with the attached container's exit code once it stops running.
+/// Resolves once the attached container stops running.
+///
+/// Upstream CRI `Attach` (`staging/src/k8s.io/kubelet/pkg/cri/streaming/remotecommand/attach.go`)
+/// does not propagate the container's exit code as a `NonZeroExitCode` stream
+/// status (unlike `Exec`), so stopping cleanly returns `Ok(0)`.
 fn attach_exit_watch(
     rt: &Arc<RtPodRuntime>,
     c: &ContainerInfo,
@@ -1337,8 +1384,7 @@ fn attach_exit_watch(
                 .map_err(|e| runtime_error(&e))?;
             match cs.into_iter().find(|c| c.id == id) {
                 Some(c) if c.state == ContainerRunState::Running => {}
-                Some(c) => return Ok(c.exit.map_or(0, |e| e.code)),
-                None => return Ok(0),
+                Some(_) | None => return Ok(0),
             }
         }
     }
@@ -1602,7 +1648,11 @@ fn spawn_sim(
         rx.await
             .map_err(|_closed| BackendError::internal("fake runtime session ended"))
     });
-    Ok(ProcessIo { stdio, exit })
+    Ok(ProcessIo {
+        stdio,
+        exit,
+        detach_on_stdin_close: false,
+    })
 }
 
 /// The simulated main process: `cat` with stdin, else attached until the
@@ -2318,7 +2368,7 @@ mod tests {
                 ..StreamRequest::default()
             };
             let io = backend.exec(&target(Some(UID_A)), &req).await.unwrap();
-            let ProcessIo { stdio, exit } = io;
+            let ProcessIo { stdio, exit, .. } = io;
             let session = tokio::spawn(exit);
             // Let the session start waiting for the exit.
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2497,7 +2547,8 @@ mod tests {
             stderr: true,
             ..StreamRequest::default()
         };
-        let ProcessIo { stdio, exit } = backend.attach(&target(Some(UID_A)), &req).await.unwrap();
+        let ProcessIo { stdio, exit, .. } =
+            backend.attach(&target(Some(UID_A)), &req).await.unwrap();
         // The session drives the exit future (which also drains stdin).
         let session = tokio::spawn(exit);
         let ProcessStdio::Pipes {
@@ -2638,7 +2689,8 @@ mod tests {
             tty: true,
             ..StreamRequest::default()
         };
-        let ProcessIo { stdio, exit } = backend.attach(&target(Some(UID_A)), &req).await.unwrap();
+        let ProcessIo { stdio, exit, .. } =
+            backend.attach(&target(Some(UID_A)), &req).await.unwrap();
         drop(exit);
         let ProcessStdio::AttachTty {
             output,
@@ -2733,7 +2785,8 @@ mod tests {
             stderr: true,
             ..StreamRequest::default()
         };
-        let ProcessIo { stdio, exit } = backend.attach(&target(Some(UID_A)), &req).await.unwrap();
+        let ProcessIo { stdio, exit, .. } =
+            backend.attach(&target(Some(UID_A)), &req).await.unwrap();
         drop(exit);
         let ProcessStdio::Pipes {
             stdin: None,
