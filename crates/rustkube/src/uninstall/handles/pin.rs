@@ -58,16 +58,29 @@ enum Target {
         /// path to it may cross.
         allowed: Vec<u64>,
     },
-    /// A CNI attachment's journal dir and the records present at plan.
+    /// A CNI attachment's journal dir and its records at plan.
     Records {
         /// The journal dir's identity.
         dir: Ident,
-        /// `(file name, identity)` of each record present.
-        records: Vec<(OsString, Ident)>,
+        /// R9-4: the attachment's whole record set (deleting, committed and
+        /// pending names, in that order): each present one with its
+        /// identity and full bytes, `None` for an absent name (its absence
+        /// is bound too: a deleting intent that appears takes priority).
+        records: Vec<(OsString, Option<Record>)>,
     },
     /// A host network interface by index.
     Link(u32),
 }
+
+/// A CNI record as read at plan (R9-4).
+#[derive(Debug, Eq, PartialEq)]
+struct Record {
+    id: Ident,
+    bytes: Vec<u8>,
+}
+
+/// The largest CNI record read (a record is a small JSON document).
+const RECORD_MAX: u64 = 1 << 20;
 
 /// What an entry was.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -698,35 +711,29 @@ fn record_names(a: &CniAttachment) -> Vec<OsString> {
     .collect()
 }
 
-/// R8-4: the records of `a` present in journal dir `dir`, each opened as one
-/// component without symlinks or mount crossings.
+/// R8-4 / R9-4: the whole record set of `a` in journal dir `dir`, in
+/// [`record_names`] order: each record opened as one component without
+/// symlinks or mount crossings, non-blocking, a regular file of at most
+/// [`RECORD_MAX`] bytes, read whole (`None`: absent).
+///
+/// # Errors
+/// A record that cannot be read so, or no record at all.
 fn present_records(
     dir: BorrowedFd<'_>,
     a: &CniAttachment,
-) -> Result<Vec<(OsString, Ident)>, String> {
+) -> Result<Vec<(OsString, Option<Record>)>, String> {
     let mut out = Vec::new();
     for name in record_names(a) {
-        match open_path(dir, Path::new(&name)) {
-            Ok(fd) => out.push((
-                name,
-                ident(fd.as_fd()).ok_or("a CNI record has no identity")?,
-            )),
-            Err(Errno::NOENT) => {}
-            Err(e) => {
-                return Err(format!(
-                    "CNI record {} in {}: not read ({}): no CNI DEL",
-                    String::from_utf8_lossy(name.as_bytes()),
-                    a.state_dir.display(),
-                    if e == Errno::XDEV {
-                        "on another mount".to_owned()
-                    } else {
-                        e.to_string()
-                    }
-                ));
-            }
-        }
+        let r = read_record(dir, &name).map_err(|e| {
+            format!(
+                "CNI record {} in {}: not read ({e}): no CNI DEL",
+                String::from_utf8_lossy(name.as_bytes()),
+                a.state_dir.display()
+            )
+        })?;
+        out.push((name, r));
     }
-    if out.is_empty() {
+    if out.iter().all(|(_, r)| r.is_none()) {
         return Err(format!(
             "no CNI record of {} in {} at plan: no CNI DEL",
             a.container_id,
@@ -736,23 +743,69 @@ fn present_records(
     Ok(out)
 }
 
-/// R8-4: the records in `dir` are exactly the pinned ones, unchanged.
+/// One CNI record `name` in `dir` ([`present_records`]).
+fn read_record(dir: BorrowedFd<'_>, name: &OsString) -> Result<Option<Record>, String> {
+    use std::io::Read as _;
+    let fd = match rustix::fs::openat2(
+        dir,
+        Path::new(name),
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+        strict(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(Errno::XDEV) => return Err("on another mount".to_owned()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let st = rustix::fs::fstat(&fd).map_err(|e| e.to_string())?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err("not a regular file".to_owned());
+    }
+    let len = u64::try_from(st.st_size).unwrap_or(u64::MAX);
+    if len > RECORD_MAX {
+        return Err(format!("{len} bytes, over {RECORD_MAX}"));
+    }
+    let id = ident(fd.as_fd()).ok_or("no identity")?;
+    let mut bytes = Vec::new();
+    std::fs::File::from(fd)
+        .take(RECORD_MAX + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > RECORD_MAX {
+        return Err(format!("over {RECORD_MAX} bytes"));
+    }
+    Ok(Some(Record { id, bytes }))
+}
+
+/// R8-4 / R9-4: the record set in `dir` is exactly the pinned one: the
+/// same names present and absent (a new deleting intent, a removed or an
+/// added record all count), each present record the same file with the
+/// same bytes.
 fn verify_records(
     dir: BorrowedFd<'_>,
     at: &Path,
-    pinned: &[(OsString, Ident)],
+    pinned: &[(OsString, Option<Record>)],
 ) -> Result<(), String> {
-    for (name, id) in pinned {
-        match open_path(dir, Path::new(name)) {
-            Ok(fd) if ident(fd.as_fd()).is_some_and(|now| now == *id) => {}
-            Ok(_) => return Err(changed(at, "holds a replaced CNI record")),
-            Err(Errno::NOENT) => return Err(changed(at, "lost a CNI record")),
-            Err(e) => {
+    for (name, was) in pinned {
+        let now = read_record(dir, name)
+            .map_err(|e| changed(at, &format!("holds an unreadable CNI record ({e})")))?;
+        let shown = String::from_utf8_lossy(name.as_bytes());
+        match (was, now) {
+            (None, Some(_)) => {
+                return Err(changed(at, &format!("gained a CNI record ({shown})")));
+            }
+            (Some(_), None) => return Err(changed(at, &format!("lost a CNI record ({shown})"))),
+            (Some(w), Some(n)) if w.id != n.id => {
+                return Err(changed(at, &format!("holds a replaced CNI record ({shown})")));
+            }
+            (Some(w), Some(n)) if w.bytes != n.bytes => {
                 return Err(changed(
                     at,
-                    &format!("holds an unreadable CNI record ({e})"),
+                    &format!("holds a rewritten CNI record ({shown})"),
                 ));
             }
+            (None, None) | (Some(_), Some(_)) => {}
         }
     }
     Ok(())
