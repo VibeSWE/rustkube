@@ -311,8 +311,15 @@ impl ValidateCtx<'_> {
             return;
         }
         // KEP-4008 ratcheting fast path: identical subtree in `new` and `old` suppresses all errors.
+        // F-347-A2-4: also correlate a submitted signed integer with an old float whose Go
+        // wire encoding is that exact signed integer token (never the reverse direction).
         if let (Some(old_doc), Some(old_id)) = (self.old_doc, old_node_id) {
-            if self.doc.subtree_eq(node_id, old_doc, old_id) {
+            if self.doc.subtree_eq_exact_with_int_float(
+                node_id,
+                old_doc,
+                old_id,
+                crate::stored_ratchet::same_wire_integer,
+            ) {
                 return;
             }
         }
@@ -877,12 +884,32 @@ impl ValidateCtx<'_> {
                     for &old_id in old_slice {
                         if let Some(old_val) = od.get(old_id) {
                             if old_val.kind() == ValueKind::Object {
-                                let h =
-                                    hash_map_key_tuple(self.schema, od, old_val, map_keys, &seed);
+                                let h = hash_map_key_tuple(
+                                    self.schema,
+                                    od,
+                                    old_val,
+                                    map_keys,
+                                    &seed,
+                                    false,
+                                );
                                 table
                                     .entry(h)
                                     .and_modify(|b| b.push(old_id))
                                     .or_insert(IdBucket::One(old_id));
+                                let h_wire = hash_map_key_tuple(
+                                    self.schema,
+                                    od,
+                                    old_val,
+                                    map_keys,
+                                    &seed,
+                                    true,
+                                );
+                                if h_wire != h {
+                                    table
+                                        .entry(h_wire)
+                                        .and_modify(|b| b.push(old_id))
+                                        .or_insert(IdBucket::One(old_id));
+                                }
                             }
                         }
                     }
@@ -903,11 +930,11 @@ impl ValidateCtx<'_> {
                 if new_val.kind() != ValueKind::Object {
                     return None;
                 }
-                let h = hash_map_key_tuple(self.schema, self.doc, new_val, map_keys, seed);
+                let h = hash_map_key_tuple(self.schema, self.doc, new_val, map_keys, seed, false);
                 let bucket = table.get(&h)?;
                 bucket.find(|old_id| {
                     od.get(old_id)
-                        .is_some_and(|ov| self.map_keys_equal(new_val, od, ov, map_keys))
+                        .is_some_and(|ov| self.map_keys_equal_ratchet(new_val, od, ov, map_keys))
                 })
             });
             self.validate_node(item_schema_id, elem_id, matched_old, depth + 1);
@@ -921,7 +948,7 @@ impl ValidateCtx<'_> {
             HashMap::with_capacity_and_hasher(elems.len(), BuildHasherDefault::default());
         let saved_len = self.path.len();
         for (i, &cur) in elems.iter().enumerate() {
-            let h = hash_node_json_numeric(self.doc, cur, &seed);
+            let h = hash_node_json_numeric(self.doc, cur, &seed, false);
             let is_dup = seen.get(&h).is_some_and(|bucket| {
                 bucket
                     .find(|p| self.doc.subtree_eq_json_numeric(p, self.doc, cur))
@@ -959,7 +986,7 @@ impl ValidateCtx<'_> {
                 // if `items` were absent, emit TypeInvalid directly here as a safeguard.
                 continue;
             }
-            let h = hash_map_key_tuple(self.schema, self.doc, cur_val, map_keys, &seed);
+            let h = hash_map_key_tuple(self.schema, self.doc, cur_val, map_keys, &seed, false);
             let is_dup = seen.get(&h).is_some_and(|bucket| {
                 bucket
                     .find(|prev_id| {
@@ -1014,6 +1041,34 @@ impl ValidateCtx<'_> {
                 }
                 // Missing map keys map to an `Unspecified` sentinel so two items missing the
                 // same key are treated as colliding tuples.
+                (None, None) => {}
+                (Some(_), None) | (None, Some(_)) => return false,
+            }
+        }
+        true
+    }
+
+    fn map_keys_equal_ratchet(
+        &self,
+        a: ValueRef<'_>,
+        doc_b: &DynDoc,
+        b: ValueRef<'_>,
+        map_keys: &[u32],
+    ) -> bool {
+        for &kidx in map_keys {
+            let key = self.schema.str_by_idx(kidx);
+            match (a.field(key), b.field(key)) {
+                (Some(va), Some(vb)) => {
+                    if !self.doc.subtree_eq_with_int_float(
+                        va.node_id(),
+                        doc_b,
+                        vb.node_id(),
+                        crate::stored_ratchet::same_wire_integer,
+                        crate::stored_ratchet::float_persists_as_stored_int,
+                    ) {
+                        return false;
+                    }
+                }
                 (None, None) => {}
                 (Some(_), None) | (None, Some(_)) => return false,
             }
@@ -1777,8 +1832,15 @@ impl<const N: usize> core::fmt::Write for StackFmtBuf<N> {
 }
 
 /// Computes a JSON-numeric canonical hash for a `DynDoc` node so `Int(1) == Float(1.0)`
-/// and `Int(0) == Float(-0.0)` always land in the same hash bucket.
-fn hash_node_json_numeric(doc: &DynDoc, root_id: NodeId, seed: &RandomState) -> u64 {
+/// and `Int(0) == Float(-0.0)` always land in the same hash bucket. When `wire_old_floats`
+/// is true, floats whose Go wire token is a signed integer are hashed as that integer so
+/// an unchanged `list-type=map` item keyed by a legacy float correlates with its served token.
+fn hash_node_json_numeric(
+    doc: &DynDoc,
+    root_id: NodeId,
+    seed: &RandomState,
+    wire_old_floats: bool,
+) -> u64 {
     let mut hasher = seed.build_hasher();
     let mut stack: Vec<(NodeId, usize)> = Vec::with_capacity(8);
     stack.push((root_id, 0));
@@ -1800,7 +1862,15 @@ fn hash_node_json_numeric(doc: &DynDoc, root_id: NodeId, seed: &RandomState) -> 
             }
             DynNode::Int(v) => hash_canonical_int(v, &mut hasher),
             DynNode::Uint(v) => hash_canonical_uint(v, &mut hasher),
-            DynNode::Float(f) => hash_canonical_float(f, &mut hasher),
+            DynNode::Float(f) => {
+                if wire_old_floats {
+                    if let Some(i) = crate::stored_ratchet::wire_integer(f) {
+                        hash_canonical_int(i, &mut hasher);
+                        continue;
+                    }
+                }
+                hash_canonical_float(f, &mut hasher);
+            }
             DynNode::String(sp) => {
                 6u8.hash(&mut hasher);
                 doc.get(id).and_then(ValueRef::as_str).hash(&mut hasher);
@@ -1873,6 +1943,7 @@ fn hash_map_key_tuple(
     obj: ValueRef<'_>,
     map_keys: &[u32],
     seed: &RandomState,
+    wire_old_floats: bool,
 ) -> u64 {
     let mut hasher = seed.build_hasher();
     for &kidx in map_keys {
@@ -1880,7 +1951,7 @@ fn hash_map_key_tuple(
         match obj.field(key) {
             Some(v) => {
                 1u8.hash(&mut hasher);
-                hash_node_json_numeric(doc, v.node_id(), seed).hash(&mut hasher);
+                hash_node_json_numeric(doc, v.node_id(), seed, wire_old_floats).hash(&mut hasher);
             }
             None => {
                 // `Unspecified` sentinel for missing map key.

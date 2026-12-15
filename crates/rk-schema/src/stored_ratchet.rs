@@ -82,7 +82,7 @@ pub(crate) fn same_wire_integer(submitted: i64, stored: f64) -> bool {
 /// signed integer only when both its exact mathematical value and its
 /// persisted Go JSON token equal `stored` (excluding `-0.0` against `0`,
 /// which Go would write as `-0`).
-fn float_persists_as_stored_int(submitted: f64, stored: i64) -> bool {
+pub(crate) fn float_persists_as_stored_int(submitted: f64, stored: i64) -> bool {
     if !submitted.is_finite()
         || submitted.fract().to_bits() != 0
         || submitted.to_bits() == (-0.0f64).to_bits()

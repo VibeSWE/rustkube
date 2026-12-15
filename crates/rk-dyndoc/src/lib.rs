@@ -393,6 +393,25 @@ impl DynDoc {
         })
     }
 
+    /// Like [`Self::subtree_eq`] (exact numeric kinds), with a directional
+    /// comparison for signed integer tokens in this document against floats in
+    /// `other`. Used by update validation ratcheting to recognize Go's signed
+    /// wire integer for an unchanged legacy float without loosening exact-kind
+    /// checks in the reverse direction.
+    #[must_use]
+    pub fn subtree_eq_exact_with_int_float(
+        &self,
+        a: NodeId,
+        other: &Self,
+        b: NodeId,
+        int_float: impl Fn(i64, f64) -> bool,
+    ) -> bool {
+        path::subtree_eq_by(self, a, other, b, |x, y| match (x, y) {
+            (DynNode::Int(i), DynNode::Float(f)) => int_float(i, f),
+            _ => path::numbers_eq(x, y, false),
+        })
+    }
+
     /// Clones a subtree from `src[src_id]` into `self`'s arena and returns the new [`NodeId`].
     pub fn clone_subtree_from(&mut self, src: &Self, src_id: NodeId) -> Result<NodeId, Error> {
         path::clone_subtree_iterative(self, src, src_id)
