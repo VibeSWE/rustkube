@@ -10589,6 +10589,26 @@ async fn r16_10_stage_only_unrelated_hold_persists_pending_uid_across_restart() 
             .unwrap();
         assert!(rec.pv_uids.is_empty());
         assert_eq!(rec.pending_pv_uids, BTreeSet::from(["uid-1".to_owned()]));
+
+        // While pu is STILL unreadable (only pending_pv_uid on disk, rkPvUID empty),
+        // distinct uid-2 must already be refused explicitly with zero new publishes.
+        let pubs_held = d.call_count(NODE_PUBLISH_VOLUME);
+        mgr.add_pod(&pod("two_held").with_volume("v", pv_with_uid(d.name(), "h1", "uid-2")))
+            .unwrap();
+        wait_until("distinct uid-2 refused while hold still active", || {
+            mgr.volume_status(&k1).is_some_and(|v| {
+                v.last_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("stage PV UID mismatch") || e.contains("names "))
+            })
+        })
+        .await;
+        assert_eq!(d.call_count(NODE_PUBLISH_VOLUME), pubs_held);
+        let g_still_pending = VolData::load(&g1).unwrap().unwrap();
+        assert!(g_still_pending.pv_uid.is_empty());
+        assert_eq!(g_still_pending.pending_pv_uid, "uid-1");
+        mgr.remove_pod(&uid("two_held"));
+
         std::fs::remove_dir(&pu_file).unwrap();
         pu_j.store(&pu_dir).unwrap();
         mgr.mark_desired_state_populated();
@@ -10753,18 +10773,31 @@ async fn r16_11_manager_conflict_unnamed_defense_and_update_conservation() {
     mgr.mark_desired_state_populated();
     assert!(mgr.wait_for_pod_volumes_torn_down(&pa, T).await);
     assert!(mgr.wait_for_pod_volumes_torn_down(&pb, T).await);
+    let k_hc = UniqueVolumeName::csi(d.name(), "hc");
+    let pubs_before = d.call_count(NODE_PUBLISH_VOLUME);
     mgr.add_pod(&pod("new").with_volume("v", pv_with_uid(d.name(), "hc", "uid-2")))
         .unwrap();
+    wait_until(
+        "manager-only conflict stage explicitly refuses new pod",
+        || {
+            mgr.volume_status(&k_hc).is_some_and(|v| {
+                v.last_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("conflicting stage PV UID"))
+            })
+        },
+    )
+    .await;
+    assert_eq!(d.call_count(NODE_PUBLISH_VOLUME), pubs_before);
     assert!(
-        mgr.wait_for_pod_volumes_mounted(&uid("new"), Duration::from_millis(350))
-            .await
-            .is_err(),
-        "manager-only conflict stage admitted new pod"
+        !mgr.paths()
+            .pod_volume_dir(&uid("new"), VolumePlugin::Csi, "pv-hc")
+            .exists()
     );
     assert!(VolData::load(&gdir).unwrap().unwrap().pv_uid.is_empty());
     mgr.remove_pod(&uid("new"));
     d.clear_faults();
-    wait_volume_gone(&mgr, &UniqueVolumeName::csi(d.name(), "hc")).await;
+    wait_volume_gone(&mgr, &k_hc).await;
 
     // 2) update_pod_volumes durably conserves legacy pod UID during an unrelated hold
     // BEFORE returning Ok(()), while keeping global rkPvUID empty.
@@ -10795,6 +10828,49 @@ async fn r16_11_manager_conflict_unnamed_defense_and_update_conservation() {
         .unwrap();
     assert_eq!(VolData::load(&p1_dir).unwrap().unwrap().pv_uid, "uid-1");
     assert!(VolData::load(&g1).unwrap().unwrap().pv_uid.is_empty());
+
+    // 3) Unnamed legacy TearingDown stage cannot be restaged by a named PV pod.
+    let tmp3 = tempfile::tempdir().unwrap();
+    let mounts3 = FakeMounts::default();
+    let d3 = driver("r16un.csi", true, &mounts3);
+    let start3 = || manager_with(r14_config(tmp3.path()), in_process(&[&d3]), &mounts3);
+    let k3 = UniqueVolumeName::csi(d3.name(), "hu");
+    let mgr3 = start3();
+    let g3 = mgr3.paths().csi_global_dir(d3.name(), "hu");
+    mgr3.add_pod(&pod("p1").with_volume("v", pv_with_uid(d3.name(), "hu", "")))
+        .unwrap();
+    mgr3.wait_for_pod_volumes_mounted(&uid("p1"), T)
+        .await
+        .unwrap();
+    d3.fail_next(NODE_UNSTAGE_VOLUME, Code::Internal, "held", 100);
+    mgr3.remove_pod(&uid("p1"));
+    assert!(mgr3.wait_for_pod_volumes_torn_down(&uid("p1"), T).await);
+    wait_until("unnamed unstage attempted", || {
+        d3.call_count(NODE_UNSTAGE_VOLUME) > 0
+    })
+    .await;
+    drop(mgr3);
+    let mut gu = VolData::load(&g3).unwrap().unwrap();
+    gu.pv_name.clear();
+    gu.pv_uid.clear();
+    gu.state = JournalState::TearingDown;
+    gu.store(&g3).unwrap();
+    let stages_before = d3.call_count(NODE_STAGE_VOLUME);
+    let mgr3 = start3();
+    mgr3.reconstruct().await.unwrap();
+    mgr3.add_pod(&pod("p2").with_volume("v", pv_with_uid(d3.name(), "hu", "uid-1")))
+        .unwrap();
+    wait_until("unnamed legacy stage restage refused", || {
+        mgr3.volume_status(&k3).is_some_and(|v| {
+            v.last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("unnamed legacy stage cannot be restaged"))
+        })
+    })
+    .await;
+    assert_eq!(d3.call_count(NODE_STAGE_VOLUME), stages_before);
+    let gu_after = VolData::load(&g3).unwrap().unwrap();
+    assert!(gu_after.pv_name.is_empty() && gu_after.pv_uid.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -11054,4 +11130,576 @@ async fn r16_14_pending_stage_promotes_on_hold_clear_and_unstages_for_recreated_
         g2_after.pv_uid.is_empty(),
         "conflicting hold clear promoted pending uid-1: {g2_after:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r16_15_stage_and_verify_during_hold_preserve_pending_uid() {
+    // 1) Legacy named TearingDown stage-only global + unrelated unreadable hold:
+    // restaging (prepare_stage_record + NodeStageVolume + set_stage_complete)
+    // must keep rkPvUID empty and preserve rkPendingPvUID="uid-1" while hold is active.
+    let tmp = tempfile::tempdir().unwrap();
+    let mounts = FakeMounts::default();
+    let d = driver("r16sh.csi", true, &mounts);
+    let faults = TargetFaults::new(in_process(&[&d]));
+    let start = || manager_with(r14_config(tmp.path()), faults.clone(), &mounts);
+    let k1 = UniqueVolumeName::csi(d.name(), "h1");
+    let (g1, pu_dir, pu_j) = prepare_stage_only_and_unreadable_pu(start(), &d).await;
+    let pu_file = pu_dir.join("vol_data.json");
+    let mut g = VolData::load(&g1).unwrap().unwrap();
+    g.pv_uid.clear();
+    g.state = JournalState::TearingDown;
+    g.store(&g1).unwrap();
+
+    // Hold publish in preflight so only Op::Stage runs (first failing after
+    // prepare_stage_record writes Pending intent, then completing via set_stage_complete).
+    d.clear_faults();
+    d.fail_next(NODE_STAGE_VOLUME, Code::Unavailable, "transient", 1);
+    faults
+        .held_pods
+        .lock()
+        .unwrap()
+        .insert("one".into(), Duration::ZERO);
+    let stages_before = d.call_count(NODE_STAGE_VOLUME);
+    let mgr = start();
+    assert!(!mgr.reconstruct().await.unwrap().unreadable_dirs.is_empty());
+    mgr.add_pod(&pod("one").with_volume("v", pv_with_uid(d.name(), "h1", "uid-1")))
+        .unwrap();
+    wait_until("restage completed while publish held", || {
+        d.call_count(NODE_STAGE_VOLUME) >= stages_before + 2
+            && VolData::load(&g1)
+                .ok()
+                .flatten()
+                .is_some_and(|j| j.state == JournalState::Complete)
+    })
+    .await;
+    let g_staged = VolData::load(&g1).unwrap().unwrap();
+    assert!(
+        g_staged.pv_uid.is_empty(),
+        "restage during active hold prematurely promoted rkPvUID: {g_staged:?}"
+    );
+    assert_eq!(g_staged.pending_pv_uid, "uid-1");
+    mgr.remove_pod(&uid("one"));
+    drop(mgr);
+
+    // Cold restart while pu is still unreadable: stage-only h1 must remain pending-only.
+    faults.held_pods.lock().unwrap().clear();
+    let mgr = start();
+    let rep = mgr.reconstruct().await.unwrap();
+    assert!(!rep.unreadable_dirs.is_empty());
+    let rec = rep
+        .volumes
+        .iter()
+        .find(|v| v.volume_handle == "h1")
+        .unwrap();
+    assert!(
+        rec.pv_uids.is_empty(),
+        "reconstruct classified held restage as established: {rec:?}"
+    );
+    assert_eq!(rec.pending_pv_uids, BTreeSet::from(["uid-1".to_owned()]));
+
+    // 2) Stage verify path (FailedPrecondition on NodePublishVolume -> Op::Stage { verify: true })
+    // on Complete pending stage while hold is still active must also preserve pending only.
+    d.fail_next(NODE_PUBLISH_VOLUME, Code::FailedPrecondition, "verify", 1);
+    let stages_pre_verify = d.call_count(NODE_STAGE_VOLUME);
+    mgr.add_pod(&pod("two").with_volume("v", pv_with_uid(d.name(), "h1", "uid-1")))
+        .unwrap();
+    wait_until("stage verify ran during hold", || {
+        d.call_count(NODE_STAGE_VOLUME) > stages_pre_verify
+    })
+    .await;
+    mgr.wait_for_pod_volumes_mounted(&uid("two"), T)
+        .await
+        .unwrap();
+    let g_verified = VolData::load(&g1).unwrap().unwrap();
+    assert!(
+        g_verified.pv_uid.is_empty(),
+        "stage verify during active hold prematurely promoted rkPvUID: {g_verified:?}"
+    );
+    assert_eq!(g_verified.pending_pv_uid, "uid-1");
+
+    // Repair pu to clear hold, then pod two leaves and promotes pending -> established.
+    std::fs::remove_dir(&pu_file).unwrap();
+    pu_j.store(&pu_dir).unwrap();
+    wait_until("unrelated hold cleared", || {
+        mgr.unresolved_mounts().is_empty()
+    })
+    .await;
+    d.fail_next(NODE_UNSTAGE_VOLUME, Code::Internal, "held", 100);
+    mgr.remove_pod(&uid("two"));
+    assert!(mgr.wait_for_pod_volumes_torn_down(&uid("two"), T).await);
+    let g_promoted = VolData::load(&g1).unwrap().unwrap();
+    assert_eq!(g_promoted.pv_uid, "uid-1");
+    assert!(g_promoted.pending_pv_uid.is_empty());
+    mgr.remove_pod(&uid("pu"));
+    assert!(mgr.wait_for_pod_volumes_torn_down(&uid("pu"), T).await);
+    mgr.mark_desired_state_populated();
+    d.clear_faults();
+    wait_volume_gone(&mgr, &k1).await;
+}
+
+#[derive(Clone)]
+struct PauseFirstUnstage {
+    inner: InProcess,
+    first: Arc<std::sync::atomic::AtomicBool>,
+    started: Arc<tokio::sync::Notify>,
+    resume: Arc<tokio::sync::Notify>,
+}
+
+impl VolumeBackend for PauseFirstUnstage {
+    async fn node_capabilities(&self, driver: &str) -> Result<NodeCapabilities, Status> {
+        self.inner.node_capabilities(driver).await
+    }
+
+    fn publication_link(&self, driver: &str, volume_id: &str, target: &Path) -> Option<PathBuf> {
+        self.inner.publication_link(driver, volume_id, target)
+    }
+
+    async fn node_stage_volume(
+        &self,
+        driver: &str,
+        req: NodeStageVolumeRequest,
+    ) -> Result<(), Status> {
+        self.inner.node_stage_volume(driver, req).await
+    }
+
+    async fn node_unstage_volume(
+        &self,
+        driver: &str,
+        req: NodeUnstageVolumeRequest,
+    ) -> Result<(), Status> {
+        if self.first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.started.notify_one();
+            self.resume.notified().await;
+        }
+        self.inner.node_unstage_volume(driver, req).await
+    }
+
+    async fn node_publish_volume(
+        &self,
+        driver: &str,
+        req: NodePublishVolumeRequest,
+    ) -> Result<(), Status> {
+        self.inner.node_publish_volume(driver, req).await
+    }
+
+    async fn node_unpublish_volume(
+        &self,
+        driver: &str,
+        req: NodeUnpublishVolumeRequest,
+    ) -> Result<(), Status> {
+        self.inner.node_unpublish_volume(driver, req).await
+    }
+}
+
+/// A recovered named stage whose unstage RPC completes cleanly while a new pod
+/// arrives in DSW must clear its stale `reconstructed` marker so the arriving
+/// pod can stage fresh instead of being refused as an unnamed legacy stage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r16_16_recovered_stage_reacquired_while_unstage_rpc_is_in_flight() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mounts = FakeMounts::default();
+    let d = driver("rejoin.csi", true, &mounts);
+    let backend = PauseFirstUnstage {
+        inner: in_process(&[&d]),
+        first: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        started: Arc::default(),
+        resume: Arc::default(),
+    };
+    let start = || manager_with(r14_config(tmp.path()), backend.clone(), &mounts);
+    let p = uid("old");
+    let q = uid("new");
+    let make = |n| pod(n).with_volume("data", pv_with_uid(d.name(), "h1", "uid-1"));
+    let mgr = start();
+    let dir = mgr.paths().csi_global_dir(d.name(), "h1");
+    mgr.add_pod(&make("old")).unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    assert_eq!(VolData::load(&dir).unwrap().unwrap().pv_uid, "uid-1");
+    drop(mgr);
+
+    let mgr = start();
+    mgr.reconstruct().await.unwrap();
+    mgr.mark_desired_state_populated();
+    assert!(mgr.wait_for_pod_volumes_torn_down(&p, T).await);
+    assert_eq!(mgr.confirm_unowned_stages(&none()).len(), 1);
+    tokio::time::timeout(T, backend.started.notified())
+        .await
+        .expect("unstage RPC started");
+    let prior = VolData::load(&dir).unwrap().unwrap();
+    assert_eq!(prior.state, JournalState::TearingDown);
+    assert_eq!(prior.pv_uid, "uid-1");
+    let arriving = mgr.add_pod(&make("new"));
+    backend.resume.notify_one();
+    arriving.expect("registration during unstage");
+    mgr.wait_for_pod_volumes_mounted(&q, T)
+        .await
+        .expect("fresh stage for the returning owner");
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 1);
+    assert_eq!(d.call_count(NODE_STAGE_VOLUME), 2);
+    assert_eq!(d.call_count(NODE_PUBLISH_VOLUME), 2);
+    let now = VolData::load(&dir).unwrap().unwrap();
+    assert_eq!(now.pv_uid, "uid-1");
+    assert_eq!(now.pv_name, "pv-h1");
+    assert_eq!(now.state, JournalState::Complete);
+}
+
+/// A valid, named pod record remains after a reboot that loses all mounts and
+/// the global record: matching same PV+UID cleanly rebuilds the absent stage,
+/// while a different UID, unnamed/conflicting pod, or unreadable hold cannot
+/// assert stage ownership.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r16_17_named_pod_reconstructs_after_global_record_and_mounts_lost() {
+    // 1) Positive: matching named pod (pv-h1, uid-1) rebuilds absent stage cleanly.
+    let tmp = tempfile::tempdir().unwrap();
+    let p = uid("keep");
+    let spec = pod("keep").with_volume("data", pv_with_uid("reboot.csi", "h1", "uid-1"));
+    let roots = {
+        let mounts = FakeMounts::default();
+        let d = driver("reboot.csi", true, &mounts);
+        let mgr = manager_with(r14_config(tmp.path()), in_process(&[&d]), &mounts);
+        mgr.add_pod(&spec).unwrap();
+        mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+        mgr.paths().clone()
+    };
+    let dir = roots.csi_global_dir("reboot.csi", "h1");
+    let pdir = roots.pod_volume_dir(&p, VolumePlugin::Csi, "pv-h1");
+    let j = VolData::load(&pdir).unwrap().unwrap();
+    assert_eq!(j.pv_name, "pv-h1");
+    assert_eq!(j.pv_uid, "uid-1");
+    assert!(!j.staging_path.is_empty());
+    std::fs::remove_file(dir.join("vol_data.json")).unwrap();
+
+    // 2) Negative A: different UID (uid-2) cannot assert stage ownership over uid-1 pod.
+    let key = UniqueVolumeName::csi("reboot.csi", "h1");
+    {
+        let mounts = FakeMounts::default();
+        let d = driver("reboot.csi", true, &mounts);
+        let mgr = manager_with(r14_config(tmp.path()), in_process(&[&d]), &mounts);
+        mgr.reconstruct().await.unwrap();
+        mgr.add_pod(&pod("other").with_volume("data", pv_with_uid("reboot.csi", "h1", "uid-2")))
+            .unwrap();
+        wait_until("different UID refused on absent stage", || {
+            mgr.volume_status(&key).is_some_and(|v| {
+                v.last_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("stage PV UID mismatch"))
+            })
+        })
+        .await;
+        assert_eq!(d.call_count(NODE_STAGE_VOLUME), 0);
+        assert!(VolData::load(&dir).unwrap().is_none());
+    }
+
+    // 3) Negative B: active unreadable hold blocks asserting stage ownership until clear.
+    let pu_dir = roots.pod_volume_dir(&uid("pu"), VolumePlugin::Csi, "pv-u");
+    std::fs::create_dir_all(pu_dir.join("vol_data.json")).unwrap();
+    {
+        let mounts = FakeMounts::default();
+        let d = driver("reboot.csi", true, &mounts);
+        let mgr = manager_with(r14_config(tmp.path()), in_process(&[&d]), &mounts);
+        assert!(!mgr.reconstruct().await.unwrap().unreadable_dirs.is_empty());
+        mgr.add_pod(&spec).unwrap();
+        wait_until("unreadable hold blocks absent-stage rebuild", || {
+            mgr.volume_status(&key).is_some_and(|v| {
+                v.last_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("unreadable recovery holds block staging"))
+            })
+        })
+        .await;
+        assert_eq!(d.call_count(NODE_STAGE_VOLUME), 0);
+        assert!(VolData::load(&dir).unwrap().is_none());
+    }
+    std::fs::remove_dir_all(roots.pods_dir().join("pu")).unwrap();
+
+    // 4) Positive after clean reboot: matching named pod rebuilds lost stage cleanly.
+    {
+        let mounts = FakeMounts::default();
+        let d = driver("reboot.csi", true, &mounts);
+        let mgr = manager_with(r14_config(tmp.path()), in_process(&[&d]), &mounts);
+        let report = mgr.reconstruct().await.unwrap();
+        assert!(report.unreadable_dirs.is_empty(), "{report:?}");
+        assert!(report.unrecorded_stages.is_empty(), "{report:?}");
+        assert!(report.leaked_mounts.is_empty(), "{report:?}");
+        mgr.add_pod(&spec).unwrap();
+        mgr.mark_desired_state_populated();
+        mgr.wait_for_pod_volumes_mounted(&p, T)
+            .await
+            .expect("matching named pod may rebuild its lost stage");
+        assert_eq!(d.call_count(NODE_STAGE_VOLUME), 1);
+        assert_eq!(d.call_count(NODE_PUBLISH_VOLUME), 1);
+        let now = VolData::load(&dir).unwrap().unwrap();
+        assert_eq!(now.pv_uid, "uid-1");
+        assert_eq!(now.pv_name, "pv-h1");
+        assert_eq!(now.state, JournalState::Complete);
+    }
+
+    // 5) Negative C: unnamed surviving pod publication blocks asserting stage ownership.
+    std::fs::remove_file(dir.join("vol_data.json")).unwrap();
+    let mut unnamed = VolData::load(&pdir).unwrap().unwrap();
+    unnamed.pv_name.clear();
+    unnamed.pv_uid.clear();
+    unnamed.store(&pdir).unwrap();
+    {
+        let mounts = FakeMounts::default();
+        let d = driver("reboot.csi", true, &mounts);
+        let mgr = manager_with(r14_config(tmp.path()), in_process(&[&d]), &mounts);
+        mgr.reconstruct().await.unwrap();
+        mgr.add_pod(&spec).unwrap();
+        wait_until("unnamed surviving pod blocks absent-stage rebuild", || {
+            mgr.volume_status(&key).is_some_and(|v| {
+                v.last_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("unnamed surviving pod publication blocks staging"))
+            })
+        })
+        .await;
+        assert_eq!(d.call_count(NODE_STAGE_VOLUME), 0);
+        assert!(VolData::load(&dir).unwrap().is_none());
+    }
+}
+
+/// A conflicting pod-only journal left after reboot (no global stage/mounts)
+/// must refuse early staging while it survives, then clear the stale conflict
+/// once the last conflicting publication is durably unpublished so an already-
+/// desired clean pod can stage and mount.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r16_18_absent_stage_conflict_clears_after_last_pod_unpublish_and_rebuilds() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = uid("old");
+    let new = uid("new");
+    let old_spec = pod("old").with_volume("data", pv_with_uid("rebc.csi", "h1", "uid-1"));
+    let new_spec = pod("new").with_volume("data", pv_with_uid("rebc.csi", "h1", "uid-1"));
+    let roots = {
+        let mounts = FakeMounts::default();
+        let d = driver("rebc.csi", true, &mounts);
+        let mgr = manager_with(r14_config(tmp.path()), in_process(&[&d]), &mounts);
+        mgr.add_pod(&old_spec).unwrap();
+        mgr.wait_for_pod_volumes_mounted(&old, T).await.unwrap();
+        mgr.paths().clone()
+    };
+    let gdir = roots.csi_global_dir("rebc.csi", "h1");
+    let old_dir = roots.pod_volume_dir(&old, VolumePlugin::Csi, "pv-h1");
+    std::fs::remove_file(gdir.join("vol_data.json")).unwrap();
+    // Corrupt pod journal with stray rkPendingPvUID -> conflicting_pod_record sets
+    // stage_uid_conflict=true while global=NotStaged, stage_dispatched=false.
+    let mut pj = VolData::load(&old_dir).unwrap().unwrap();
+    pj.pending_pv_uid = "uid-1".into();
+    pj.store(&old_dir).unwrap();
+
+    let mounts = FakeMounts::default();
+    let d = driver("rebc.csi", true, &mounts);
+    let mgr = manager_with(r14_config(tmp.path()), in_process(&[&d]), &mounts);
+    let key = UniqueVolumeName::csi("rebc.csi", "h1");
+    mgr.reconstruct().await.unwrap();
+
+    // While old conflicting publication survives (population still Pending),
+    // new pod must be refused before NodeStageVolume with no global record created.
+    mgr.add_pod(&new_spec).unwrap();
+    wait_until("conflicting pod-only journal blocks early stage", || {
+        mgr.volume_status(&key).is_some_and(|v| {
+            v.last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("conflicting stage PV UID"))
+        })
+    })
+    .await;
+    assert_eq!(d.call_count(NODE_STAGE_VOLUME), 0);
+    assert!(VolData::load(&gdir).unwrap().is_none());
+    assert!(!mgr.pod_has_actual_volumes(&new));
+
+    // Releasing old while new is already desired unpublishes and cleans old,
+    // clearing the stale absent-stage conflict so new cleanly stages and mounts.
+    mgr.remove_pod(&old);
+    assert!(mgr.wait_for_pod_volumes_torn_down(&old, T).await);
+    mgr.wait_for_pod_volumes_mounted(&new, T)
+        .await
+        .expect("new pod must stage and mount after conflicting pod-only journal is cleaned");
+    assert_eq!(d.call_count(NODE_STAGE_VOLUME), 1);
+    assert_eq!(d.call_count(NODE_PUBLISH_VOLUME), 1);
+    let now = VolData::load(&gdir).unwrap().unwrap();
+    assert_eq!(now.pv_name, "pv-h1");
+    assert_eq!(now.pv_uid, "uid-1");
+    assert_eq!(now.state, JournalState::Complete);
+
+    // Arm 2: last conflicting pod unpublishes while an unrelated unreadable hold
+    // is active -> conflict MUST stay held until the hold clears, then rebuilds.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let roots2 = {
+        let mounts = FakeMounts::default();
+        let d = driver("rebc2.csi", true, &mounts);
+        let mgr = manager_with(r14_config(tmp2.path()), in_process(&[&d]), &mounts);
+        mgr.add_pod(&pod("old").with_volume("data", pv_with_uid("rebc2.csi", "h1", "uid-1")))
+            .unwrap();
+        mgr.wait_for_pod_volumes_mounted(&old, T).await.unwrap();
+        mgr.paths().clone()
+    };
+    let gdir2 = roots2.csi_global_dir("rebc2.csi", "h1");
+    let old_dir2 = roots2.pod_volume_dir(&old, VolumePlugin::Csi, "pv-h1");
+    std::fs::remove_file(gdir2.join("vol_data.json")).unwrap();
+    let mut pj2 = VolData::load(&old_dir2).unwrap().unwrap();
+    pj2.pending_pv_uid = "uid-1".into();
+    pj2.store(&old_dir2).unwrap();
+    let pu_dir2 = roots2.pod_volume_dir(&uid("pu"), VolumePlugin::Csi, "pv-u");
+    std::fs::create_dir_all(pu_dir2.join("vol_data.json")).unwrap();
+
+    let mounts2 = FakeMounts::default();
+    let d2 = driver("rebc2.csi", true, &mounts2);
+    let mgr2 = manager_with(r14_config(tmp2.path()), in_process(&[&d2]), &mounts2);
+    let key2 = UniqueVolumeName::csi("rebc2.csi", "h1");
+    assert!(!mgr2.reconstruct().await.unwrap().unreadable_dirs.is_empty());
+    mgr2.add_pod(&pod("new").with_volume("data", pv_with_uid("rebc2.csi", "h1", "uid-1")))
+        .unwrap();
+    mgr2.remove_pod(&old);
+    assert!(mgr2.wait_for_pod_volumes_torn_down(&old, T).await);
+    wait_until("deferred hold keeps absent-stage conflict refused", || {
+        mgr2.volume_status(&key2).is_some_and(|v| {
+            v.last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("unreadable recovery holds block staging"))
+        })
+    })
+    .await;
+    assert_eq!(d2.call_count(NODE_STAGE_VOLUME), 0);
+    assert!(VolData::load(&gdir2).unwrap().is_none());
+    // Clearing the unreadable hold lets apply_hold_rescan clear the stale conflict
+    // so the already-desired new pod cleanly stages and mounts.
+    std::fs::remove_dir_all(roots2.pods_dir().join("pu")).unwrap();
+    mgr2.mark_desired_state_populated();
+    mgr2.wait_for_pod_volumes_mounted(&new, T)
+        .await
+        .expect("new pod must stage after deferred hold clears");
+    assert_eq!(d2.call_count(NODE_STAGE_VOLUME), 1);
+    let now2 = VolData::load(&gdir2).unwrap().unwrap();
+    assert_eq!(now2.pv_uid, "uid-1");
+    assert_eq!(now2.state, JournalState::Complete);
+}
+
+#[derive(Clone)]
+struct PauseFirstStage {
+    inner: InProcess,
+    first: Arc<std::sync::atomic::AtomicBool>,
+    started: Arc<tokio::sync::Notify>,
+    resume: Arc<tokio::sync::Notify>,
+}
+
+impl VolumeBackend for PauseFirstStage {
+    async fn node_capabilities(&self, driver: &str) -> Result<NodeCapabilities, Status> {
+        self.inner.node_capabilities(driver).await
+    }
+
+    fn publication_link(&self, driver: &str, volume_id: &str, target: &Path) -> Option<PathBuf> {
+        self.inner.publication_link(driver, volume_id, target)
+    }
+
+    async fn node_stage_volume(
+        &self,
+        driver: &str,
+        req: NodeStageVolumeRequest,
+    ) -> Result<(), Status> {
+        if self.first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.started.notify_one();
+            self.resume.notified().await;
+        }
+        self.inner.node_stage_volume(driver, req).await
+    }
+
+    async fn node_unstage_volume(
+        &self,
+        driver: &str,
+        req: NodeUnstageVolumeRequest,
+    ) -> Result<(), Status> {
+        self.inner.node_unstage_volume(driver, req).await
+    }
+
+    async fn node_publish_volume(
+        &self,
+        driver: &str,
+        req: NodePublishVolumeRequest,
+    ) -> Result<(), Status> {
+        self.inner.node_publish_volume(driver, req).await
+    }
+
+    async fn node_unpublish_volume(
+        &self,
+        driver: &str,
+        req: NodeUnpublishVolumeRequest,
+    ) -> Result<(), Status> {
+        self.inner.node_unpublish_volume(driver, req).await
+    }
+}
+
+/// If a concurrent reconstruct() discovers an unrelated unreadable hold while an
+/// absent-stage rebuild is in flight, the completed global journal must stay
+/// pending-only (`rkPvUID=""`, `rkPendingPvUID="uid-1"`) until the hold clears.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r16_19_absent_stage_rebuild_honors_concurrent_hold_race() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = uid("keep");
+    let spec = pod("keep").with_volume("data", pv_with_uid("raceh.csi", "h1", "uid-1"));
+    let roots = {
+        let mounts = FakeMounts::default();
+        let d = driver("raceh.csi", true, &mounts);
+        let mgr = manager_with(r14_config(tmp.path()), in_process(&[&d]), &mounts);
+        mgr.add_pod(&spec).unwrap();
+        mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+        mgr.paths().clone()
+    };
+    let gdir = roots.csi_global_dir("raceh.csi", "h1");
+    std::fs::remove_file(gdir.join("vol_data.json")).unwrap();
+
+    let mounts = FakeMounts::default();
+    let d = driver("raceh.csi", true, &mounts);
+    let backend = PauseFirstStage {
+        inner: in_process(&[&d]),
+        first: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        started: Arc::default(),
+        resume: Arc::default(),
+    };
+    let mgr = manager_with(r14_config(tmp.path()), backend.clone(), &mounts);
+    mgr.reconstruct().await.unwrap();
+    mgr.add_pod(&spec).unwrap();
+    tokio::time::timeout(T, backend.started.notified())
+        .await
+        .expect("absent-stage NodeStageVolume started");
+
+    // Concurrent reconstruct() discovers an unrelated unreadable pod dir hold
+    // while NodeStageVolume is in flight.
+    let pu_dir = roots.pod_volume_dir(&uid("pu"), VolumePlugin::Csi, "pv-u");
+    std::fs::create_dir_all(pu_dir.join("vol_data.json")).unwrap();
+    assert!(!mgr.reconstruct().await.unwrap().unreadable_dirs.is_empty());
+
+    backend.resume.notify_one();
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    let g_after = VolData::load(&gdir).unwrap().unwrap();
+    assert_eq!(g_after.state, JournalState::Complete);
+    assert!(
+        g_after.pv_uid.is_empty(),
+        "concurrent hold during absent-stage rebuild prematurely established rkPvUID: {g_after:?}"
+    );
+    assert_eq!(g_after.pending_pv_uid, "uid-1");
+
+    // Removing the sole pod while pu is still unreadable must NOT promote pending_pv_uid
+    // (unpublish stays held by resolve_last_stage_identity while stage_pv_uid_durable=false).
+    let key = UniqueVolumeName::csi("raceh.csi", "h1");
+    mgr.remove_pod(&p);
+    wait_until("sole pod unpublish held while hold active", || {
+        mgr.volume_status(&key).is_some_and(|v| {
+            v.last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("unresolved holds remain"))
+        })
+    })
+    .await;
+    let g_held = VolData::load(&gdir).unwrap().unwrap();
+    assert!(g_held.pv_uid.is_empty());
+    assert_eq!(g_held.pending_pv_uid, "uid-1");
+
+    // Clearing pu allows unpublish to promote pending_pv_uid -> established rkPvUID.
+    d.fail_next(NODE_UNSTAGE_VOLUME, Code::Internal, "held", 100);
+    std::fs::remove_dir_all(roots.pods_dir().join("pu")).unwrap();
+    mgr.mark_desired_state_populated();
+    assert!(mgr.wait_for_pod_volumes_torn_down(&p, T).await);
+    let g_promoted = VolData::load(&gdir).unwrap().unwrap();
+    assert_eq!(g_promoted.pv_uid, "uid-1");
+    assert!(g_promoted.pending_pv_uid.is_empty());
 }
