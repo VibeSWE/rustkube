@@ -8,6 +8,7 @@ The privacy scan of this directory lives in tools/nightly-conformance/test_unit.
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import pathlib
@@ -165,19 +166,90 @@ class ColabJobTest(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn(b"is not defined in Cargo.toml", r.stderr)
 
-    def test_result_cache_hit(self) -> None:
+    def test_cache_requires_explicit_matching_builder(self) -> None:
         repo = self._repo()
         env = self._env_with_repo(repo)
-        head = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True, text=True,
-                              check=True).stdout.strip()
+        # Abort before any network call on a cache miss.
+        git = pathlib.Path(self.home, "bin", "git")
+        git.write_text('#!/bin/sh\n[ "$1" = ls-remote ] && exit 1\nexec /usr/bin/git "$@"\n')
+        git.chmod(0o755)
+        env["RK_COLAB_LANE"] = "offline-test"  # Unavailable SHA with no local repo must not queue.
+
+        def git_cmd(*args: str) -> str:
+            return subprocess.check_output(["git", "-C", repo, "-c", "user.name=t", "-c",
+                                            "user.email=test" + "@" + "example.invalid", *args], text=True).strip()
+
+        legacy = git_cmd("rev-parse", "HEAD")
+        dev = pathlib.Path(repo, "dev")
+        dev.write_text("#!/bin/sh\n#   ./dev setup [--msrv]\n")
+        git_cmd("add", "dev")
+        git_cmd("commit", "-qm", "inert helper")
+        inert = git_cmd("rev-parse", "HEAD")
+        dev.chmod(0o755)
+        git_cmd("update-index", "--chmod=+x", "dev")
+        git_cmd("commit", "-qm", "executable helper")
+        helper_only = git_cmd("rev-parse", "HEAD")
+        (dev.parent / "scripts").mkdir()
+        verify = dev.parent / "scripts" / "verify-crate.sh"
+        verify.write_text("cargo nextest run --locked\n")
+        git_cmd("add", "scripts")
+        git_cmd("commit", "-qm", "Cargo verification")
+        legacy_verify = git_cmd("rev-parse", "HEAD")
+        verify.write_text("./dev nextest run --locked\n")
+        git_cmd("add", "scripts")
+        git_cmd("commit", "-qm", "use development tool for verification")
+        current = git_cmd("rev-parse", "HEAD")
+        verify.rename(verify.with_name("verify-real.sh"))
+        verify.symlink_to("verify-real.sh")
+        git_cmd("add", "scripts")
+        git_cmd("commit", "-qm", "linked verifier")
+        linked = git_cmd("rev-parse", "HEAD")
+        git_cmd("replace", current, legacy)
+        dev.unlink()  # The local checkout must not decide if an implicit run can be reused.
         old = pathlib.Path(env["RK_COLAB_CACHE"], "rkc-20000101-000000-x-aaaaaa")
         old.mkdir(parents=True)
-        (old / "result.json").write_text(json.dumps({
-            "commit": head, "mode": "crate-test", "args": ["rk-wal"], "status": "passed", "out_dir": str(old),
-            "dev_tool": "forge"}))
-        r = run(["HEAD", "crate-test", "rk-wal"], env)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(json.loads(r.stdout.splitlines()[-1])["cached_from"], str(old))
+        cargo, forge = {"RUSTKUBE_DEV_TOOL": "cargo"}, {"RUSTKUBE_DEV_TOOL": "forge"}
+        # No implicit selection can reuse either kind of result, even with a
+        # legacy commit, a missing object, local replacements or a symlink.
+        implicit = (
+            (legacy, "crate-test"), (inert, "crate-test"), (helper_only, "verify-crate"),
+            (legacy_verify, "verify-crate"), (current, "crate-test"), (current, "verify-crate"),
+            (linked, "verify-crate"), (current, "workspace-test"), (current, "ci-tier1"),
+            ("f" * 40, "crate-test"),
+        )
+        cases = tuple((h, m, t, False, {}) for h, m in implicit for t in ("cargo", "forge")) + (
+            (current, "crate-test", "cargo", True, cargo),
+            (current, "crate-test", "forge", False, cargo),
+            (current, "crate-test", "forge", True, forge),
+            (current, "crate-test", "cargo", False, forge),
+            (current, "verify-crate", "cargo", True, cargo),
+            (current, "verify-crate", "forge", False, cargo),
+            (current, "verify-crate", "forge", True, forge),
+            (current, "verify-crate", "cargo", False, forge),
+            (current, "verify-crate", "cargo", False, {"CI": "true"}),
+            (current, "verify-crate", "forge", False, {**forge, "CI": "true"}),
+            (current, "verify-crate", "cargo", False, {**forge, "CI": "true"}),
+            (current, "verify-crate", "cargo", True, {**cargo, "CI": "true"}),
+            (current, "workspace-test", "forge", False, forge),
+            (current, "ci-tier1", "cargo", True, cargo),
+            (current, "crate-test", "forge", False, {**forge, "RK_COLAB_NO_CACHE": "1"}),
+        )
+        for head, mode, tool, hit, opts in cases + tuple(
+            (h, m, t, expected, {**o, "RK_REPO_DIR": str(verify.parent)})
+            for h, m, t, expected, o in cases
+        ):
+            with self.subTest(head=head, mode=mode, tool=tool, opts=opts):
+                args = ["rk-wal"] if mode in ("crate-test", "verify-crate") else []
+                (old / "result.json").write_text(json.dumps({
+                    "commit": head, "mode": mode, "args": args, "status": "passed",
+                    "out_dir": str(old), "dev_tool": tool}))
+                r = run([head, mode, *args], {**env, **opts})
+                if hit:
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertEqual(json.loads(r.stdout.splitlines()[-1])["cached_from"], str(old))
+                else:
+                    self.assertNotIn(b"cached_from", r.stdout)
+                    self.assertNotEqual(r.returncode, 0)
 
     def test_cache_lookup_python_compiles(self) -> None:
         m = re.search(r"<<'PY2'\n(.*?)\nPY2\n", SCRIPT.read_text(), re.S)
@@ -195,41 +267,121 @@ class ColabJobTest(unittest.TestCase):
                 {"commit": "c0", "mode": mode, "args": [], "status": "passed", "out_dir": name, **extra}))
 
         def hit(mode: str) -> str:
-            r = subprocess.run([sys.executable, "-I", "-c", m.group(1), str(cache), "c0", mode, "0", "600", "release"],
+            r = subprocess.run([sys.executable, "-I", "-c", m.group(1), str(cache), "c0", mode, "0", "600", "release", "cargo"],
                                capture_output=True, text=True, check=True)
             return json.loads(r.stdout)["cached_from"] if r.stdout.strip() else ""
         self.assertEqual(hit("crate-test"), "")
-        self.assertEqual(hit("release-server"), "rkc-2")
+        self.assertEqual(hit("release-server"), "")
         self.assertEqual(hit("verify-crate"), "rkc-3")
 
-    def _run_dev_mode(self, mode: str, args: list[str], forge: bool, *,
-                      standard_junit: bool = False) -> tuple[str, str]:
-        """Run the runtime job's dev-tool selection and run_mode in a fake checkout with fake tools."""
-        job = re.search(r"<<'JOB'\n(.*?)\nJOB\n", SCRIPT.read_text(), re.S).group(1)
-        body = job[job.index("collect_junit() {"):job.index("main() {")]
-        tmp = pathlib.Path(self.home)
+    def _launcher_env(self, tmp: pathlib.Path, mode: str, requested: str, host_ci: str) -> list[str]:
+        """Extract the real env command without starting a Colab runtime."""
+        src = SCRIPT.read_text()
+        policy = src[src.index("DEV_REQUEST=cargo\n"):src.index("# Only an explicit")]
+        opener, body = next((k, v) for k, v in heredocs(src).items() if '"$STAGE/launch.py"' in k)
+        script = ('RKJOB_WARM=1 PROFILE=release COMMIT=c0 REPO_URL=url NEED_BUNDLE=0 MAX_SECS=120\n'
+                  'EXTRA=(rk-wire)\n' + policy + opener + "\n" + body + "PY\n")
+        host = {"PATH": "/usr/bin:/bin", "MODE": mode, "RUSTKUBE_DEV_TOOL": requested, "STAGE": str(tmp)}
+        if host_ci:
+            host["CI"] = host_ci
+        subprocess.run(["bash", "-eu", "-c", script], env=host, capture_output=True, check=True)
+        tree = ast.parse((tmp / "launch.py").read_text())
+        args = next(ast.literal_eval(call.args[0]) for call in ast.walk(tree) if isinstance(call, ast.Call)
+                    and isinstance(call.func, ast.Attribute) and call.func.attr == "Popen")
+        self.assertEqual(args[args.index("bash") + 1:][:2], ["/content/rkjob/job.sh", mode])
+        return args[args.index("env"):args.index("bash")]
+
+    def _run_dev_mode(self, mode: str, args: list[str], forge: bool, *, standard_junit: bool = False,
+                      requested: str = "forge", fail: str = "", real_verify: bool = False,
+                      host_ci: str = "", worker_ci: str = "", legacy_verify: bool = False) -> tuple[str, str]:
+        """Run the embedded job in a fake warm checkout, including the result serializers."""
+        src = SCRIPT.read_text()
+        job = re.search(r"<<'JOB'\n(.*?)\nJOB\n", src, re.S).group(1)
+        body = job[job.index("clear_outputs() {"):job.index('\nmain "$@"')]
+        finish = job[job.index("finish() {"):job.index("trap 'finish 143'")]
+        result = src[src.index('  local extra="{}"'):src.index('  exit "$RC"\n}')]
+        tmp = pathlib.Path(tempfile.mkdtemp(dir=self.home))
         repo, bindir, out = tmp / "co", tmp / "fbin", tmp / "out"
         for d in (repo, bindir, out):
             d.mkdir()
         log = tmp / "calls"
         junit = "target/nextest/default" if standard_junit else "target/forge/nextest/default"
+        for d in ("target/nextest/default", "target/forge/nextest/default"):
+            (repo / d).mkdir(parents=True)
+            (repo / d / "junit.xml").write_text("stale")
+        (repo / "Cargo.toml").write_text('[workspace.package]\nrust-version = "1.85"\n')
         header = "#!/usr/bin/env bash\n#   ./dev setup [--msrv] [--offline]\n" if forge else "#!/usr/bin/env bash\n#   ./dev [cmd]\n"
         (repo / "dev").write_text(header + f"""echo "dev $*" >> {log}
+[ "$1" = "$FAIL" ] && exit 42
 [ "$1" = setup ] && {{ echo noise; echo 'rustc 1.100.1 (fake)'; }}
 [ "$1" = nextest ] && mkdir -p {junit} && echo '<testsuites tests="1"/>' > {junit}/junit.xml
 true
 """)
-        (bindir / "cargo").write_text(f"#!/bin/sh\necho \"cargo $*\" >> {log}\n")
+        (bindir / "cargo").write_text(f'#!/bin/sh\necho "cargo $*" >> {log}\n[ "$1" != "$FAIL" ]\n')
+        (bindir / "rustup").write_text(f'#!/bin/sh\necho "rustup $*" >> {log}\n[ "$1" = toolchain ]\n')
         (bindir / "ssh-keygen").write_text("#!/bin/sh\n")
-        for f in (repo / "dev", bindir / "cargo", bindir / "ssh-keygen"):
+        (repo / "scripts").mkdir()
+        for script in ("ci-tier1", "verify-crate"):
+            (repo / "scripts" / (script + ".sh")).write_text(
+                f'#!/bin/sh\nrun_step() {{ :; }}\nrun_step test ./dev nextest run --locked\necho "{script} $RUSTKUBE_DEV_TOOL $*" >> {log}\n[ "$FAIL" != {script} ]\n')
+        if legacy_verify:
+            # A setup-capable ./dev can coexist with an older Cargo-only verifier.
+            (repo / "scripts" / "verify-crate.sh").write_text("""#!/bin/sh
+set -e
+cargo nextest run --locked -p "$1"
+cargo test --doc --locked -p "$1"
+if [ "$2" = --msrv ]; then rustup run 1.85.0 cargo check --locked -p "$1" --all-targets; fi
+""")
+            (bindir / "rustup").write_text(f'#!/bin/sh\necho "rustup $*" >> {log}\n')
+        if real_verify:
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            for rel in ("dev", "scripts/verify-crate.sh", "Cargo.toml"):
+                (repo / rel).write_text((HERE.parents[1] / rel).read_text())
+            (bindir / "cargo-nextest").write_text("#!/bin/sh\nexit 99\n")
+            (bindir / "cargo").write_text(f"""#!/bin/sh
+echo "cargo $*" >> {log}
+case "$FAIL:$*" in 'nextest:nextest run '*|'doc:test --doc '*) exit 42 ;; esac
+""")
+            (bindir / "rustup").write_text(f"""#!/bin/sh
+echo "rustup $*" >> {log}
+case "$FAIL:$1" in msrv:run) exit 42 ;; esac
+""")
+        for f in (repo / "dev", *bindir.iterdir(), *(repo / "scripts").iterdir()):
             f.chmod(0o755)
-        driver = ("step() { shift; \"$@\"; }\n" + body +
-                  'cd "$1"; shift; dev_tool; if [ "${RKJOB_DEV:-}" = forge ]; then dev_setup "$@" || exit 3; fi\n'
-                  'run_mode "$@"; echo "rc=$? dev=${RKJOB_DEV:-} rustc=${RKJOB_RUSTC:-}"; ls "$OUT"\n')
-        r = subprocess.run(["bash", "-uo", "pipefail", "-c", driver, "job", str(repo), *args],
-                           env={"PATH": f"{bindir}:/usr/bin:/bin", "MODE": mode, "OUT": str(out)},
-                           capture_output=True, text=True, timeout=60)
+        driver = ("""step() { shift; "$@"; }
+setup_tools() { :; }
+fetch_src() { clear_outputs; }
+kill() { :; }
+dmesg() { :; }
+rustc() { echo 'fake stable'; }
+MEMPID=0 T0=$(date +%s) COMMIT=c0 RKJOB_WARM=1
+: > "$OUT/steps.tsv"; : > "$OUT/mem.csv"
+""" + finish + body + """
+cd "$1"; shift; main "$@"; rc=$?
+echo "rc=$rc dev=${RKJOB_DEV:-} rustc=${RKJOB_RUSTC:-}"
+echo "job-ci=${CI:-unset}"
+(finish "$rc")
+record() {
+  local JOB_ID=id STATUS=passed START=$T0 units=null SHAPE=x NEED_BUNDLE=0
+  local PHASE=run QUEUED_SECS=0 SID=x COLD=0 PROFILE=release
+  local EXTRA=("$@")
+""" + result + '\n}\nrecord "$@"; ls "$OUT"\n')
+        prefix = self._launcher_env(tmp, mode, requested, host_ci)
+        worker = {"PATH": f"{bindir}:/usr/bin:/bin", "MODE": mode, "OUT": str(out), "J": str(tmp),
+                  "HOME": str(tmp), "FAIL": fail, "RUSTKUBE_DEV_TOOL": "incorrect-inherited-value"}
+        if worker_ci:
+            worker["CI"] = worker_ci
+        r = subprocess.run([*prefix, "bash", "-uo", "pipefail", "-c", driver, "job", str(repo), *args],
+                           env=worker, capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
+        scoped = mode in ("crate-test", "verify-crate")
+        local = host_ci in ("", "0", "false")
+        tool = "forge" if scoped and local and forge and requested == "forge" and not legacy_verify else "cargo"
+        for filename in ("summary.json", "result.json"):
+            data = json.loads((out / filename).read_text())
+            self.assertEqual(data["dev_tool"], tool)
+            self.assertEqual(data["rc"] != 0, bool(fail))
+        self.assertFalse(any(f.read_text() == "stale" for f in repo.rglob("junit.xml")))
         return r.stdout, log.read_text()
 
     def test_dev_modes_use_forge_setup(self) -> None:
@@ -245,9 +397,69 @@ true
         self.assertIn("junit.xml", stdout)
 
     def test_verify_crate_msrv_setup(self) -> None:
-        # verify-crate itself calls ./dev; the fake checkout has no scripts/, so only setup is observed.
         _, calls = self._run_dev_mode("verify-crate", ["rk-wal", "--msrv"], forge=True)
-        self.assertEqual(calls.splitlines()[0], "dev setup --msrv")
+        self.assertEqual(calls.splitlines(), ["dev setup --msrv", "verify-crate forge rk-wal --msrv"])
+        _, calls = self._run_dev_mode("verify-crate", ["rk-wal", "--msrv"], forge=True, requested="cargo")
+        self.assertIn("rustup toolchain install 1.85.0 --profile minimal --no-self-update", calls)
+        self.assertIn("verify-crate cargo rk-wal --msrv", calls)
+        self.assertNotIn("dev setup", calls)
+
+    def test_gate_modes_record_cargo(self) -> None:
+        for mode in ("workspace-test", "ci-tier1"):
+            stdout, calls = self._run_dev_mode(mode, [], forge=True)
+            self.assertIn("rc=0 dev=cargo", stdout)
+            self.assertNotIn("dev setup", calls)
+            self.assertIn("cargo", calls)
+
+    def test_actual_verifier_receives_cargo_control(self) -> None:
+        version = re.search(r'^rust-version = "([^"]+)"', (HERE.parents[1] / "Cargo.toml").read_text(), re.M)[1]
+        msrv = version + ".0" if version.count(".") == 1 else version
+        commands = [
+            "cargo fmt --all -- --check",
+            "cargo run --locked --package xtask -- ci-fast --ledger conformance/ledger.toml",
+            "cargo clippy --locked -p rk-wire --no-deps --all-targets -- -D warnings",
+            "cargo nextest run --locked -p rk-wire",
+            "cargo test --doc --locked -p rk-wire",
+            f"rustup run {msrv} cargo check --locked -p rk-wire --all-targets",
+        ]
+        for failure, count in (("", 6), ("nextest", 4), ("doc", 5), ("msrv", 6)):
+            with self.subTest(failure=failure):
+                stdout, calls = self._run_dev_mode("verify-crate", ["rk-wire", "--msrv"], forge=True,
+                                                   requested="cargo", fail=failure, real_verify=True)
+                actual = [line for line in calls.splitlines() if line.startswith(("cargo ", "rustup run "))]
+                self.assertEqual(actual, commands[:count])
+                self.assertIn("test builder dev_tool=cargo", stdout)
+                if failure:
+                    self.assertNotIn("ALL CHECKS PASSED", stdout)
+                else:
+                    self.assertRegex(stdout, r"(?m)ALL CHECKS PASSED .*dev_tool=cargo$")
+
+    def test_failed_setup_or_tests_cannot_pass(self) -> None:
+        for fail in ("setup", "nextest", "test", "verify-crate"):
+            mode = "verify-crate" if fail == "verify-crate" else "crate-test"
+            stdout, calls = self._run_dev_mode(mode, ["rk-wal"], forge=True, fail=fail)
+            self.assertIn("rc=3 dev=forge" if fail == "setup" else "rc=1 dev=forge", stdout)
+            if fail == "setup":
+                self.assertEqual(calls, "dev setup\n")
+
+    def test_worker_cannot_override_host_ci(self) -> None:
+        for mode in ("crate-test", "verify-crate"):
+            for host in ("", "true"):
+                for worker in ("", "true"):
+                    with self.subTest(mode=mode, host=host, worker=worker):
+                        stdout, calls = self._run_dev_mode(mode, ["rk-wire"], forge=True,
+                                                           host_ci=host, worker_ci=worker)
+                        self.assertIn("job-ci=" + (host or "unset"), stdout)
+                        self.assertEqual("dev setup" in calls, not host)
+
+    def test_legacy_verifier_stays_on_cargo_with_setup_capable_dev(self) -> None:
+        stdout, calls = self._run_dev_mode("verify-crate", ["rk-wire", "--msrv"], forge=True,
+                                           requested="forge", legacy_verify=True)
+        self.assertIn("rc=0 dev=cargo", stdout)
+        self.assertNotIn("dev setup", calls)
+        self.assertIn("cargo nextest run --locked -p rk-wire", calls)
+        self.assertIn("cargo test --doc --locked -p rk-wire", calls)
+        self.assertIn("rustup run 1.85.0 cargo check --locked -p rk-wire --all-targets", calls)
 
     def test_historical_commits_keep_cargo(self) -> None:
         stdout, calls = self._run_dev_mode("crate-test", ["rk-wal", "rk-wire"], forge=False)

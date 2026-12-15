@@ -42,6 +42,7 @@ if ! [[ "$max_secs" =~ ^[0-9]+$ ]]; then
     exit 1
 fi
 gate_start=$(date +%s)
+echo "==> [tier1] part=$tier1_part dev_tool=cargo"
 
 configure_fast_linker() {
     # Use clang + mold (or lld) for fast dev/test linking on Linux x86_64,
@@ -280,6 +281,7 @@ run_step "isolated CI phase and budget tests" bash scripts/test-ci-tier1.sh
 run_step "load-test unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -s tools/load-test -p test_load_test.py
 run_step "forge-pgo syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/forge-pgo/forge_pgo.py tools/forge-pgo/test_unit.py
 run_step "forge-pgo unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -s tools/forge-pgo -p test_unit.py
+run_step "Colab job routing and result tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -s tools/colab-offload -p test_unit.py
 run_step "ClusterLoader2 unit tests" python3 -IB tools/clusterloader2/test_unit.py
 for script in tools/clusterloader2/*.sh; do
     run_step "$script syntax check" bash -n "$script"
@@ -409,7 +411,7 @@ fi # want lint
 gate_end=$(date +%s)
 total_elapsed=$((gate_end - gate_start))
 if (( total_elapsed >= max_secs )); then
-    message="Tier-1 $tier1_part checks passed but took ${total_elapsed}s (budget <${max_secs}s)"
+    message="Tier-1 $tier1_part checks passed but took ${total_elapsed}s (budget <${max_secs}s) dev_tool=cargo"
     if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
         echo "- $message" >> "$GITHUB_STEP_SUMMARY"
     fi
@@ -419,5 +421,5 @@ if (( total_elapsed >= max_secs )); then
     fi
     echo "WARNING: $message" >&2
 else
-    echo "==> [tier1] ALL CHECKS PASSED in ${total_elapsed}s (budget: <${max_secs}s)"
+    echo "==> [tier1] ALL CHECKS PASSED in ${total_elapsed}s (budget: <${max_secs}s) dev_tool=cargo"
 fi

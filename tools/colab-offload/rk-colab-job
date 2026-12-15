@@ -59,9 +59,10 @@
 #                         cache is left untouched); use for audits / suspected cache problems
 #   RK_COLAB_WARM_IDLE_SECS  an idle warm runtime self-releases after this long (default 1800)
 #   RK_COLAB_WARM_MAX_AGE    a warm runtime older than this is replaced before a job (default 43200)
-#   RK_COLAB_NO_CACHE=1   always run; by default an identical (commit, mode, args, cold) job that
-#                         passed or failed in the last RK_COLAB_CACHE_SECS (default 21600)
-#                         returns its result.json with "cached_from" instead of re-running
+#   RUSTKUBE_DEV_TOOL     cargo|forge. Result reuse requires an explicit selection matching the
+#                         effective mode, CI policy and recorded dev_tool. Unset always runs fresh.
+#   RK_COLAB_NO_CACHE=1   disable reuse even with a selected tool. Eligible results expire after
+#                         RK_COLAB_CACHE_SECS (default 21600) and include "cached_from" on reuse.
 #   RK_COLAB_TICKET_TS    epoch to queue with (a chained follow-up job keeps its first job's
 #                         place in the lane); clamped to at most 2*QUEUE_SECS in the past
 #
@@ -89,10 +90,11 @@
 #   Orphaned jobs get a result.json with "orphaned": true and "released_by" (guard/reaper/
 #   runtime) plus job.log.salvaged / watchdog.log.salvaged when the runtime was still reachable.
 #
-# Development toolchain: on commits whose ./dev offers `./dev setup`, crate-test and verify-crate
-# run `./dev setup` (pinned Forge and a supported Rust, beside the runtime's default stable) and
-# then ./dev, building in target/forge/. Older commits, release-*, workspace-test and ci-tier1 keep
-# the runtime's stable Cargo. summary.json/result.json record "dev_tool" (forge|cargo) for them.
+# Development toolchain: crate-test uses Forge when the checkout provides `./dev setup`.
+# verify-crate also requires a verifier that runs Nextest via ./dev. A Cargo-only verifier
+# keeps using Cargo even when Forge is requested. Older commits, release-*, workspace-test
+# and ci-tier1 use Cargo. RUSTKUBE_DEV_TOOL=cargo or CI on the host selects Cargo for scoped jobs.
+# summary.json and result.json record the tool actually used as "dev_tool" (forge|cargo).
 #
 # Colab runtimes CANNOT run RustKube live gates: no cgroup delegation (cgroupfs is
 # read-only), no /dev/kvm, no /dev/net/tun; it is a container. Use the test VMs / gboat.
@@ -409,6 +411,8 @@ done
 RKJOB_WARM=1; [ "$COLD" = 1 ] && RKJOB_WARM=0
 
 # ---------- resolve commit + decide public clone vs bundle ----------
+# A fresh runtime does not have local replacement refs. Resolve and bundle the same objects.
+export GIT_NO_REPLACE_OBJECTS=1
 if [ -n "${RK_REPO_DIR:-}" ]; then REPO_DIR=$RK_REPO_DIR
 elif git rev-parse --show-toplevel >/dev/null 2>&1 && git cat-file -e HEAD:crates/rustkube-server-single/Cargo.toml 2>/dev/null; then
   REPO_DIR=$(git rev-parse --show-toplevel)
@@ -438,11 +442,23 @@ if [ "$PROFILE" != release ]; then
   fi
 fi
 
-# ---------- result cache: identical job that already ran to completion ----------
-if [ "${RK_COLAB_NO_CACHE:-0}" != 1 ]; then
-  hit=$(python3 - "$CACHE" "$COMMIT" "$MODE" "$COLD" "$CACHE_SECS" "$PROFILE" "${EXTRA[@]}" <<'PY2'
+# Resolve the builder before cache lookup. A kernel's inherited CI flag must not
+# change that choice when we launch the job or any child ./dev process.
+DEV_REQUEST=cargo
+HOST_CI=false
+if [[ ${CI:-false} != false && ${CI:-} != 0 ]]; then HOST_CI=true; fi
+if [[ "$MODE" == crate-test || "$MODE" == verify-crate ]]; then
+  DEV_REQUEST=${RUSTKUBE_DEV_TOOL:-forge}
+  case "$DEV_REQUEST" in cargo|forge) ;; *) die "RUSTKUBE_DEV_TOOL must be forge or cargo" ;; esac
+  if [[ "$HOST_CI" == true ]]; then DEV_REQUEST=cargo; fi
+fi
+
+# Only an explicit, compatible selection may reuse a result. The checkout on the
+# worker selects the actual tool for implicit requests. Never predict it from host files.
+if [[ ${RK_COLAB_NO_CACHE:-0} != 1 && -n "$REPO_DIR" && ${RUSTKUBE_DEV_TOOL:-} == "$DEV_REQUEST" ]]; then
+  hit=$(python3 - "$CACHE" "$COMMIT" "$MODE" "$COLD" "$CACHE_SECS" "$PROFILE" "$DEV_REQUEST" "${EXTRA[@]}" <<'PY2'
 import glob, json, os, sys, time
-cache, commit, mode, cold, secs, profile = sys.argv[1:7]; args = sys.argv[7:]
+cache, commit, mode, cold, secs, profile, expected = sys.argv[1:8]; args = sys.argv[8:]
 best = None
 for p in glob.glob(os.path.join(cache, 'rkc-*', 'result.json')):
     try:
@@ -454,7 +470,7 @@ for p in glob.glob(os.path.join(cache, 'rkc-*', 'result.json')):
     if d.get('cached_from') or d.get('commit') != commit or d.get('mode') != mode or d.get('args', []) != args: continue
     if d.get('status') not in ('passed', 'failed'): continue
     if d.get('profile', 'release') != profile: continue
-    if mode in ('crate-test', 'verify-crate') and 'dev_tool' not in d: continue  # from before ./dev setup
+    if d.get('dev_tool') != expected: continue
     if cold == '1' and int(d.get('cold', 1)) != 1: continue  # results from before warm runtimes were cold builds
     if best is None or m > best[0]: best = (m, d)
 if best:
@@ -599,10 +615,13 @@ fetch_src() {
   [ -z "$(git status --porcelain)" ] || { echo "worktree not clean after checkout"; git status --short | head; return 1; }
   # Outputs that must never leak from an earlier job: nextest JUnit, and the release binaries
   # whose mere presence makes ci-tier1 run its size check (cargo re-links them when needed).
-  rm -f target/nextest/default/junit.xml target/forge/nextest/default/junit.xml target/release/rustkube target/release/rustkube-agent
+  clear_outputs || return 1
   git log -1 --format='HEAD %H %s'
   # JUnit for nextest (default profile) — only in this throwaway checkout.
   printf '\n[profile.default.junit]\npath = "junit.xml"\n' >> .config/nextest.toml
+}
+clear_outputs() {
+  rm -f target/nextest/default/junit.xml target/forge/nextest/default/junit.xml target/release/rustkube target/release/rustkube-agent
 }
 collect_junit() {
   # Nextest can use its standard report directory even when Forge built the tests.
@@ -611,17 +630,30 @@ collect_junit() {
   if [[ ${RKJOB_DEV:-} == forge && -f "$forge_j" ]]; then j=$forge_j; fi
   [ -f "$j" ] && cp "$j" "$OUT/junit.xml"; true
 }
-# crate-test/verify-crate: Forge through ./dev on commits that offer `./dev setup`, else stable Cargo.
+# Only scoped development checks can opt into Forge. Export the selection for verify-crate.sh.
 dev_tool() {
-  case "$MODE" in crate-test|verify-crate) ;; *) return 0 ;; esac
   RKJOB_DEV=cargo; DEV=(cargo)
-  if [ -x dev ] && grep -q '^#   \./dev setup' dev; then RKJOB_DEV=forge; DEV=(./dev); fi
+  if [[ "$MODE" == crate-test || "$MODE" == verify-crate ]] && [[ "$RUSTKUBE_DEV_TOOL" == forge ]] \
+      && [ -x dev ] && grep -q '^#   \./dev setup' dev \
+      && { [ "$MODE" = crate-test ] || grep -Eq '^[[:space:]]*(run_step .+ )?\./dev nextest run' scripts/verify-crate.sh; }; then
+    RKJOB_DEV=forge; DEV=(./dev)
+  fi
+  export RUSTKUBE_DEV_TOOL="$RKJOB_DEV"
   echo "[rkjob] development tool: $RKJOB_DEV"
 }
 dev_setup() {
   command -v ssh-keygen >/dev/null || timeout 300 bash -c 'apt-get update -qq && apt-get install -y -qq openssh-client >/dev/null' || return 1
   local a=(); for x in "$@"; do [ "$x" = --msrv ] && a=(--msrv); done
   RKJOB_RUSTC=$(./dev setup "${a[@]}" | tail -1) && [ -n "$RKJOB_RUSTC" ] && echo "$RKJOB_RUSTC"
+}
+cargo_msrv_setup() {
+  # The Cargo route bypasses ./dev setup. Use this revision's workspace MSRV.
+  local msrv
+  msrv=$(sed -nE 's/^[[:space:]]*rust-version[[:space:]]*=[[:space:]]*"([0-9]+\.[0-9]+(\.[0-9]+)?)".*/\1/p' Cargo.toml) || return 1
+  [[ "$msrv" =~ ^[0-9]+\.[0-9]+$ ]] && msrv+=.0
+  [[ "$msrv" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Missing or ambiguous workspace MSRV"; return 1; }
+  RUSTUP_AUTO_INSTALL=0 rustup which --toolchain "$msrv" cargo >/dev/null 2>&1 \
+    || rustup toolchain install "$msrv" --profile minimal --no-self-update
 }
 PDIR=${RKJOB_PROFILE:-release}; PFLAG=(--release); [ "$PDIR" = release ] || PFLAG=(--profile "$PDIR")
 EXCL=(--exclude rk-etcd-shim --exclude rk-raft-spike --exclude rk-apigen-spike --exclude rk-runtime-spike --exclude rk-wal-spike --exclude rk-proxy-spike)
@@ -651,7 +683,11 @@ main() {
   step setup setup_tools || return 3
   step fetch-source fetch_src || return 3
   dev_tool
-  if [ "${RKJOB_DEV:-}" = forge ]; then step dev-setup dev_setup "$@" || return 3; fi
+  if [ "$RKJOB_DEV" = forge ]; then
+    step dev-setup dev_setup "$@" || return 3
+  elif [[ "$MODE" == verify-crate && " $* " == *" --msrv "* ]]; then
+    step msrv-setup cargo_msrv_setup || return 3
+  fi
   # Use clang+mold when present (repo scripts do the same).
   if [[ "$MODE" != release-* ]] && command -v clang >/dev/null && command -v mold >/dev/null; then
     export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang RUSTFLAGS="-C link-arg=-fuse-ld=mold"
@@ -983,10 +1019,12 @@ if [ $NEED_BUNDLE -eq 1 ]; then
   rm -f -- "${STAGE:?}/src.bundle"
 fi
 
-python3 - "$RKJOB_WARM" "$PROFILE" "$MODE" "$COMMIT" "$REPO_URL" "$NEED_BUNDLE" "$MAX_SECS" "${EXTRA[@]}" > "$STAGE/launch.py" <<'PY'
+python3 - "$RKJOB_WARM" "$PROFILE" "$DEV_REQUEST" "$HOST_CI" "$MODE" "$COMMIT" "$REPO_URL" "$NEED_BUNDLE" "$MAX_SECS" "${EXTRA[@]}" > "$STAGE/launch.py" <<'PY'
 import sys
-warm, profile, rest = sys.argv[1], sys.argv[2], sys.argv[3:]
-args = ["timeout", "--signal=TERM", "--kill-after=60", rest[4], "env", "RKJOB_WARM=" + warm, "RKJOB_PROFILE=" + profile, "bash", "/content/rkjob/job.sh"] + rest
+warm, profile, request, host_ci, *rest = sys.argv[1:]
+ci = ["CI=true"] if host_ci == "true" else ["-u", "CI"]
+args = ["timeout", "--signal=TERM", "--kill-after=60", rest[4], "env", *ci, "RKJOB_WARM=" + warm,
+        "RKJOB_PROFILE=" + profile, "RUSTKUBE_DEV_TOOL=" + request, "bash", "/content/rkjob/job.sh"] + rest
 print(f"""import subprocess, os, shutil
 os.chdir('/content/rkjob')
 for f in ('rc', 'job.log', 'job.pid', 'out.tar.gz'):
