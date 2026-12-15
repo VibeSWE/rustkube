@@ -935,7 +935,7 @@ pub(crate) async fn drain<E: KubeletEnv>(
                 w.notify_one();
             }
         }
-        let deadline = crate::lifecycle::deadline_in(g.grace);
+        let deadline = tokio::time::Instant::now() + g.grace;
         for (uid, _) in bucket {
             let cleaned = async {
                 let Some(generation) = generation else {

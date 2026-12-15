@@ -6352,7 +6352,7 @@ async fn kill_container<E: KubeletEnv>(
         .await;
     };
     // Computed when the kill task runs (the F-349 r4 dispatch rule).
-    let deadline = deadline_in(grace);
+    let deadline = Instant::now() + grace;
     let mut shutdown = sh.shutdown.clone();
     let stopping = *shutdown.borrow_and_update();
     if !how.dispatch_on_shutdown {
@@ -6462,7 +6462,7 @@ async fn kill_container_until_stopped<E: KubeletEnv>(
         .enqueue(&target, EventType::Normal, reason::KILLING, message);
     let rt = &sh.deps.runtime;
     let (deadline, hooks) = match stop {
-        Stop::Graceful { grace, hooks } => (Some(deadline_in(grace)), hooks),
+        Stop::Graceful { grace, hooks } => (Some(Instant::now() + grace), hooks),
         Stop::Forced => (None, false),
     };
     // `preStop` needs a running container (never exec'd into an `Unknown` one).
