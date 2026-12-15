@@ -4749,7 +4749,7 @@ impl<E: KubeletEnv> Worker<E> {
                 if x.state == ContainerRunState::Exited
                     && !x.succeeded()
                     && !self.exit_restarts(c, policy, &x)
-                    && !self.st.spec_changed.contains(&x.id)
+                    && !self.replace_forced(&x.id)
                     && self
                         .st
                         .started_image
@@ -4824,7 +4824,10 @@ impl<E: KubeletEnv> Worker<E> {
             Some(p) if p.state == ContainerRunState::Created => {
                 Box::pin(self.start(c, p.attempt, true, None)).await?;
             }
-            Some(p) if !p.succeeded() && !self.exit_restarts(c, policy, &p) => {}
+            Some(p)
+                if !p.succeeded()
+                    && !self.replace_forced(&p.id)
+                    && !self.exit_restarts(c, policy, &p) => {}
             Some(p) => {
                 if self.held(&c.name).await {
                     // A held completed one is done.
@@ -7204,13 +7207,19 @@ impl<E: KubeletEnv> Worker<E> {
             && if app {
                 self.will_start(c, &eff)
             } else {
-                inc.current.as_ref().is_some_and(|x| {
-                    x.state == ContainerRunState::Exited
-                        && (self.st.spec_changed.contains(&x.id)
+                // A forced init replacement survives a lost sandbox and
+                // rides on the successor intent until the launch spend.
+                !eff.decided
+                    && self.pod.metadata.deletion_timestamp.is_none()
+                    && eff.current.as_ref().is_some_and(|x| {
+                        matches!(
+                            x.state,
+                            ContainerRunState::Exited | ContainerRunState::Created
+                        ) && (self.replace_forced(&x.id)
                             || (!never
                                 && (self.st.probe_killed.contains(&x.id)
                                     || self.journal_replace(&x.id))))
-                })
+                    })
             };
         let started_image = inc
             .current
