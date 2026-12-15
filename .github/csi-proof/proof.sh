@@ -126,7 +126,8 @@ declare -A TAG=([csi_r6_slow_failing_publish_does_not_block_healthy_pod]="[RC16F
   [csi_r4_pod_deleted_while_down_single_unstage]="[RC16FC-05-D-sync]" [csi_r5_crash_after_unpublish_before_unstage]="[RC16FC-05-D-unstage]"
   [csi_r10_r901_restart_never_shrinks_volumesinuse]="[RC16FC-05-R9-01]" [csi_r10_r902_stage_after_reported_in_use]="[RC16FC-05-R9-02]"
   [csi_r10_r902_staged_va_kept_after_consumer_left]="[RC16FC-05-R9-02]" [csi_r10_r905_unbound_claim_does_not_block_unstage]="[RC16FC-05-R9-05]"
-  [csi_r10_r906_departed_journal_lost_stage_kept]="[RC16FC-05-R9-06]" [csi_r10_r906_successor_waits_stage_kept]="[RC16FC-05-R9-06]")
+  [csi_r10_r906_departed_journal_lost_stage_kept]="[RC16FC-05-R9-06]" [csi_r10_r906_successor_waits_stage_kept]="[RC16FC-05-R9-06]"
+  [csi_r10_r906_stage_path_matches_upstream]="[RC16FC-05-R9-06]")
 case_line() { local t=""; [ "$2" = INFO ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
 HERE=$(cd "$(dirname "$0")" && pwd)
 die() { log "SETUP FAILED: $*"
@@ -1577,22 +1578,108 @@ if [ "$nsmp" -ge 90 ] && [ "$nva" -ge 60 ] && [ "$miss_viu" = 0 ] && [ "$miss_va
 else case_line csi_r10_r901_restart_never_shrinks_volumesinuse FAIL "$why (want the handle and VA kept on every answered sample, then exactly one unstage, volumesInUse and the VA gone)"; fi
 case_line csi_r10_r901_reconstruction_slowdown INFO "NOT_COVERED: no reconstruction slowdown leg; the server's startup reconstruction can only be slowed by running the release binary under ptrace/strace, which also slows the API whose samples are the evidence; the restart above runs at native speed"
 # ---- R9-02: NodeStage only after Node status lists the handle; a staged volume's VA kept once its consumer left
-pvc rk-r902 rk-hp Filesystem
-( kubectl --kubeconfig "$KC" --request-timeout=0 get node "$NODE" -w -o 'jsonpath={.status.volumesInUse}{"\n"}' 2>/dev/null \
-  | while IFS= read -r l; do echo "$(date +%s.%N) $l"; done ) >"$O/r10-r902-watch.txt" & WCH=$!
-sleep 2; RAW902=$(drv_raw | wc -l)
-pod r902 rk-r902 "" 'echo RESULT UP'; until_true 180 running r902 || true
-sleep 3; pkill -P "$WCH" 2>/dev/null || true; kill "$WCH" 2>/dev/null || true; wait "$WCH" 2>/dev/null || true
+pvc rk-r902 rk-hp Filesystem; until_true 120 bound rk-r902 || true
 H902=$(handle_of rk-r902); PV902=$(pv_of rk-r902)
-t_viu=$(awk -v h="$H902" 'h != "" && index($0, h) {print $1; exit}' "$O/r10-r902-watch.txt")
-t_stg=$(drv_raw | tail -n +"$((RAW902 + 1))" | awk -v h="$H902" 'index($0, "GRPC call: ") {c = index($0, "GRPC call: /csi.v1.Node/NodeStageVolume") ? $0 : ""; next}
-  c != "" && h != "" && index($0, h) && index($0, "staging_target_path") {print c; exit}' | klog_epoch || true)
-ord902=$(python3 -I -c 'import sys
-v, s = (float(x) if x else None for x in sys.argv[1:3])
-print("no data" if v is None or s is None else ("ok" if s >= v - 0.1 else "EARLY")) ' "$t_viu" "$t_stg")
-why="pod r902 on a fresh claim (handle ${H902:-none}) $(phase r902); volumesInUse first listed it (watch arrival) at ${t_viu:-never}; driver NodeStageVolume request at ${t_stg:-never} (driver clock, 0.1 s tolerance): $ord902"
-if [ "$ord902" = ok ]; then case_line csi_r10_r902_stage_after_reported_in_use PASS "$why"
-else case_line csi_r10_r902_stage_after_reported_in_use FAIL "$why (want the stage no earlier than the report)"; fi
+# apiserver side: a raw Node watch (list + watch from the list's resourceVersion, no gap) through kubectl proxy, each event
+# stamped on receipt (host wall clock, us) with its resourceVersion and the event's status.volumesInUse.
+cat >"$R/r10-nodewatch.py" <<'PY'
+import json, sys, time, urllib.request
+base, node, out = sys.argv[1:4]
+f = open(out, "a", buffering=1)
+u = f"{base}/api/v1/nodes?fieldSelector=metadata.name%3D{node}"
+def viu(o):
+    return ",".join(o.get("status", {}).get("volumesInUse") or []) or "-"
+def relist(tag):
+    l = json.load(urllib.request.urlopen(u, timeout=20))
+    f.write(f"{time.time():.6f} {tag} {l['metadata']['resourceVersion']} {viu(l['items'][0]) if l['items'] else '-'}\n")
+    return l["metadata"]["resourceVersion"]
+rv = relist("LIST")
+while True:
+    try:
+        r = urllib.request.urlopen(f"{u}&watch=1&resourceVersion={rv}&timeoutSeconds=900", timeout=960)
+        for line in r:
+            t = time.time()
+            e = json.loads(line)
+            o = e.get("object", {})
+            if e.get("type") == "ERROR":
+                f.write(f"{t:.6f} GAP watch-error {json.dumps(o)[:160]}\n"); rv = relist("RELIST"); break
+            rv = o.get("metadata", {}).get("resourceVersion", rv)
+            f.write(f"{t:.6f} {e.get('type')} {rv} {viu(o)}\n")
+        else:
+            f.write(f"{time.time():.6f} RECONNECT end-of-stream {rv}\n")
+    except Exception as x:
+        f.write(f"{time.time():.6f} GAP {type(x).__name__} {rv}\n"); time.sleep(1)
+        try:
+            rv = relist("RELIST")
+        except Exception:
+            pass
+PY
+: >"$O/r10-r902-proxy.txt"; : >"$O/r10-r902-watch.txt"
+kubectl --kubeconfig "$KC" proxy --address=127.0.0.1 --port=0 >"$O/r10-r902-proxy.txt" 2>&1 & KPX=$!
+for _ in $(seq 1 20); do grep -q 'Starting to serve on' "$O/r10-r902-proxy.txt" && break; sleep 1; done
+KPA=$(sed -n 's/.*Starting to serve on \([0-9.:]*\).*/\1/p' "$O/r10-r902-proxy.txt" | head -n 1); WCH=
+[ -n "$KPA" ] && { python3 -I "$R/r10-nodewatch.py" "http://$KPA" "$NODE" "$O/r10-r902-watch.txt" >>"$O/r10-r902-proxy.txt" 2>&1 & WCH=$!; }
+for _ in $(seq 1 20); do grep -q ' LIST ' "$O/r10-r902-watch.txt" && break; sleep 1; done
+sleep 2; RAW902=$(drv_raw | wc -l); T902P=$(date +%s.%N)
+pod r902 rk-r902 "" 'echo RESULT UP'; until_true 180 running r902 || true
+sleep 3
+[ -n "$WCH" ] && { kill "$WCH" 2>/dev/null || true; wait "$WCH" 2>/dev/null || true; }
+kill "$KPX" 2>/dev/null || true; wait "$KPX" 2>/dev/null || true
+# driver side: the NodeStageVolume "GRPC call" klog line (us) whose request line carries this handle
+drv_raw | tail -n +"$((RAW902 + 1))" | awk -v h="$H902" 'index($0, "GRPC call: ") {c = index($0, "GRPC call: /csi.v1.Node/NodeStageVolume") ? $0 : ""; next}
+  c != "" && h != "" && index($0, h) && index($0, "staging_target_path") {print c; exit}' >"$O/r10-r902-stage-line.txt" || true
+# PASS: the first watch event listing the handle was received >= EPS before the driver's NodeStageVolume record;
+# FAIL: the record precedes that receipt by >= EPS (or the handle was never listed on a gap-free watch while staged);
+# INFO (..._info): no handle / no stage record / no sub-second driver time / a watch gap before the stage / |delta| < EPS.
+res902=$(python3 -I - "$O/r10-r902-watch.txt" "$O/r10-r902-stage-line.txt" "$H902" "$T902P" <<'PY'
+import datetime, sys
+wf, sf, h, tp = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4])
+EPS = 0.1   # resolution: watch delivery through kubectl proxy + gRPC delivery to the driver (both well under 0.1 s)
+ev = [l.rstrip("\n").split(None, 3) for l in open(wf, errors="replace") if l.strip()]
+sl = open(sf, errors="replace").read().split("\n")[0].split()
+def out(v, s):
+    print(v, s); sys.exit(0)
+def has(v):   # volumesInUse entries are unique volume names, kubernetes.io/csi/<driver>^<handle>
+    return any(x == h or x.endswith("^" + h) for x in v.split(","))
+if not h:
+    out("INFO", "no volume handle (claim not bound)")
+lst = [e for e in ev if len(e) >= 3 and e[1] == "LIST"]
+if not lst:
+    out("INFO", "the Node watch never listed (kubectl proxy or watch did not start)")
+if lst and len(lst[0]) > 3 and has(lst[0][3]):
+    out("INFO", "the fresh handle was already listed before the pod existed")
+ts = None
+if len(sl) > 1 and len(sl[0]) == 5 and sl[0][0] in "IWEF":
+    y = datetime.datetime.now(datetime.timezone.utc).year
+    try:
+        ts = datetime.datetime.strptime(f"{y}{sl[0][1:]} {sl[1]}", "%Y%m%d %H:%M:%S.%f").replace(tzinfo=datetime.timezone.utc).timestamp()
+    except ValueError:
+        ts = None
+    if ts is not None and "." not in sl[1]:
+        out("INFO", f"driver NodeStageVolume time {sl[1]} has no sub-second part")
+if ts is None:
+    out("INFO", "no driver NodeStageVolume record (GRPC call + request line) for the handle")
+gaps = [e for e in ev if len(e) >= 2 and e[1] == "GAP" and float(e[0]) <= ts + EPS]
+hit = next((e for e in ev if len(e) >= 4 and e[1] in ("ADDED", "MODIFIED", "RELIST") and has(e[3])), None)
+nev = sum(1 for e in ev if len(e) >= 2 and e[1] in ("ADDED", "MODIFIED") and tp <= float(e[0]) <= ts)
+if gaps:
+    out("INFO", f"watch gap before the stage ({' '.join(gaps[0][:3])}); driver NodeStageVolume at {ts:.6f}")
+if hit is None:
+    out("FAIL", f"driver NodeStageVolume at {ts:.6f} (handle {h}) but no watch event ever listed the handle in status.volumesInUse (gap-free watch, {len(ev)} lines)")
+tv = float(hit[0]); d = ts - tv
+s = (f"first watch event listing the handle: {hit[1]} rv {hit[2]} received {tv:.6f}; driver NodeStageVolume record {ts:.6f}; "
+     f"delta (stage - receipt) {d:+.6f} s, EPS {EPS} s; Node events between pod create and stage: {nev}")
+if hit[1] == "RELIST":
+    out("INFO", s + " (seen first on a relist, not a watch event)")
+out("PASS" if d >= EPS else ("FAIL" if d <= -EPS else "INFO"), s + ("" if abs(d) >= EPS else " (|delta| below resolution)"))
+PY
+) || res902="INFO decision script failed"
+v902=${res902%% *}; why="pod r902 on a fresh claim (handle ${H902:-none}) $(phase r902); apiserver Node watch vs driver log, same host clock: ${res902#* }"
+case "$v902" in
+  PASS) case_line csi_r10_r902_stage_after_reported_in_use PASS "$why" ;;
+  FAIL) case_line csi_r10_r902_stage_after_reported_in_use FAIL "$why (want the handle in a watch event received before the stage)" ;;
+  *) case_line csi_r10_r902_stage_after_reported_in_use_info INFO "$why (comparison not reliable: no PASS/FAIL)" ;;
+esac
 echo "$H902" >"$R/r10-fail-unstage.txt"; RAW902B=$(drv_raw | wc -l)
 kc delete pod r902 --wait=false >/dev/null 2>&1 || true
 for _ in $(seq 1 120); do [ "$(pfail_n "$H902")" -ge 1 ] && break; sleep 1; done
@@ -1621,16 +1708,39 @@ if [ -n "$HA5" ] && [ -n "$HC5" ] && [ "$nA" -ge 1 ] && [ "$vA" = 0 ] && [ "$tA"
 else case_line csi_r10_r905_unbound_claim_does_not_block_unstage FAIL "$why (want A unstaged and out of volumesInUse within 120 s, C kept staged and listed)"; fi
 kc delete pod r905b r905c --wait=false >/dev/null 2>&1 || true
 # ---- R9-06: built-in local.csi.rustkube.io (StorageClass local-csi): a departed pod's lost journal / an assigned successor
-# Stage = <kubelet>/plugins/kubernetes.io/csi/<driver>/<sha256(handle)>/globalmount; publication =
-# <kubelet>/pods/<uid>/volumes/kubernetes.io~csi/<pv>/mount; both judged from the host mount table (mountpoint -q).
+# Stage path from UPSTREAM v1.37.3, not RustKube source: pkg/volume/csi/csi_attacher.go makeDeviceMountPath =
+# filepath.Join(GetPluginDir("kubernetes.io/csi"), driver, fmt.Sprintf("%x", sha256(volumeHandle)), "globalmount"), with
+# GetPluginDir = <kubelet root>/plugins/<plugin name>; the driver name (from the PV's spec.csi.driver) is NOT escaped.
+# Publication = <kubelet root>/pods/<uid>/volumes/kubernetes.io~csi/<pv>/mount. Both judged from the host mount table.
 pvc rk-r906 local-csi Filesystem; kc annotate pvc rk-r906 volume.kubernetes.io/selected-node="$NODE" --overwrite >/dev/null 2>&1 || true   # WaitForFirstConsumer + spec.nodeName (no scheduler pass)
 pod r906a rk-r906 "" 'echo RESULT UP'; pod r906b rk-r906 "" 'echo RESULT UP'
 until_true 180 running r906a || true; until_true 180 running r906b || true
 PV906=$(pv_of rk-r906); H906=$(handle_of rk-r906); U6A=$(uid_of r906a); U6B=$(uid_of r906b)
-G906="$KR/plugins/kubernetes.io/csi/local.csi.rustkube.io/$(printf %s "$H906" | sha256sum | cut -d' ' -f1)/globalmount"
+DRV906=$(kc get pv "$PV906" -o 'jsonpath={.spec.csi.driver}' 2>/dev/null || true)
+G906="$KR/plugins/kubernetes.io/csi/${DRV906:-none}/$(printf %s "$H906" | sha256sum | cut -d' ' -f1)/globalmount"
 stg() { mountpoint -q "$G906" 2>/dev/null && echo 1 || echo 0; }
 pub() { [ -n "$1" ] && mountpoint -q "$KR/pods/$1/volumes/kubernetes.io~csi/$PV906/mount" 2>/dev/null && echo 1 || echo 0; }
 stg0=$(stg); p6a0=$(pub "$U6A"); p6b0=$(pub "$U6B")
+# where RustKube actually mounts the stage, found by SOURCE: the mounts sharing r906a's publication (device, fs root),
+# outside the pod dirs; else mounts whose fs root names the handle or the PV; never by path guess
+ACT906=$(python3 -I - "$KR" "$KR/pods/$U6A/volumes/kubernetes.io~csi/$PV906/mount" "${H906:-none}" "${PV906:-none}" <<'PY'
+import sys
+kr, pubp, h, pv = sys.argv[1:5]
+un = lambda x: x.replace("\\040", " ").replace("\\011", "\t").replace("\\134", "\\")
+ms = [(f[2], un(f[3]), un(f[4])) for f in (l.split() for l in open("/proc/self/mountinfo")) if len(f) > 4]
+src = next(((d, r) for d, r, m in ms if m == pubp), None)
+pods = kr.rstrip("/") + "/pods/"
+if src:
+    c = sorted({m for d, r, m in ms if (d, r) == src and not m.startswith(pods)}); how = f"same source as r906a's publication (dev {src[0]} root {src[1]})"
+else:
+    c = sorted({m for d, r, m in ms if (h in r or pv in r) and not m.startswith(pods)}); how = "fs root names the handle or PV (r906a's publication not in the mount table)"
+print((",".join(c) or "none") + " | " + how)
+PY
+) || ACT906="none | mount-table scan failed"
+ACTP906=${ACT906%% | *}
+why="upstream v1.37.3 stage path (makeDeviceMountPath, driver ${DRV906:-none} unescaped): $G906 (mounted $stg0); RustKube's stage mount(s) by source: $ACT906"
+if [ "$ACTP906" != none ] && [ "$ACTP906" = "$G906" ]; then case_line csi_r10_r906_stage_path_matches_upstream PASS "$why"
+else case_line csi_r10_r906_stage_path_matches_upstream FAIL "$why (want exactly the upstream path; the R9-06 legs stay judged on the upstream path)"; fi
 pre906="PV ${PV906:-none} handle ${H906:-none} (local-csi); r906a $(phase r906a), r906b $(phase r906b); before the stop: stage mounted $stg0 ($(awk '$5 ~ /local\.csi\.rustkube\.io\/.*\/globalmount$/' /proc/self/mountinfo | wc -l) built-in globalmounts on the host), r906a published $p6a0, r906b published $p6b0"
 J6B="$KR/pods/$U6B/volumes/kubernetes.io~csi/$PV906/vol_data.json"
 stop_server; jrm=no; [ -n "$U6B" ] && [ -f "$J6B" ] && rm -f "${J6B:?}" && jrm=yes; dk=$(delkey r906b | tail -c 120 | tr '\n' ' ' || true)
