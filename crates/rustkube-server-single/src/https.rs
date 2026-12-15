@@ -39,7 +39,7 @@ use rk_apiserver::server::{
 };
 use rk_apiserver::{
     ApiError, ApiPipeline, Authenticator, Authorizer, AuthzAttributes, ConnPeer, Credentials,
-    Decision, ImpersonationRequest, NodeProxy, PreBodyDecision, RestReply, RestRequest,
+    Decision, ImpersonationRequest, NodeProxy, PreBodyDecision, Received, RestReply, RestRequest,
     RestResponse, TlsConfig, WatchOut,
 };
 use rk_client_api::Identity;
@@ -2001,6 +2001,47 @@ fn build_audit_completion(
     }
 }
 
+/// The answer to a request refused before its handler (a malformed
+/// `timeout`, or its deadline passed).
+fn refused(accept: &str, e: &ApiError) -> HandleOutcome {
+    HandleOutcome {
+        response: full(error_response(accept, e)),
+        identity: None,
+        status_code: e.code(),
+        reason: e.status().message.clone(),
+    }
+}
+
+/// [`handle_inner`] under the deadline started at receipt: `504` at the
+/// deadline. A mutating request owns its state, so one still committing
+/// at its deadline settles detached from the response
+/// ([`Received::serve_detached`]).
+async fn serve_received<S>(
+    shared: &Arc<Shared<S>>,
+    peer: &Arc<ConnPeer>,
+    req: Request<Incoming>,
+    (raw_method, method, target, path): (&str, Method, &str, &str),
+    received: Received,
+    accept: &str,
+) -> HandleOutcome
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    let timed_out = |e: ApiError| refused(accept, &e);
+    if received.is_bounded() && !matches!(method, Method::Get | Method::Head) {
+        let (shared, peer) = (Arc::clone(shared), Arc::clone(peer));
+        let (raw_method, target, path) =
+            (raw_method.to_owned(), target.to_owned(), path.to_owned());
+        let handler = async move {
+            handle_inner(&shared, &peer, req, &raw_method, method, &target, &path).await
+        };
+        return received.serve_detached(handler, timed_out).await;
+    }
+    let handler = handle_inner(shared, peer, req, raw_method, method, target, path);
+    received.serve(handler, timed_out).await
+}
+
 async fn handle<S>(
     shared: Arc<Shared<S>>,
     peer: Arc<ConnPeer>,
@@ -2021,12 +2062,34 @@ where
         .map_or_else(|| "/".to_owned(), |p| p.as_str().to_owned());
     let path = req.uri().path().to_owned();
 
-    let ((mut outcome, captured), authn_warnings) =
-        rk_apiserver::webhook::scope_request_warnings(scope_audit_capture(
-            shared.audit.enabled(),
-            handle_inner(&shared, &peer, req, &raw_method, method, &target, &path),
-        ))
-        .await;
+    // The request deadline starts at receipt (`filters/request_deadline.go:
+    // 64-99`): authentication, queueing, the body read, a remote
+    // `APIService` and the handler all spend it.
+    let ((mut outcome, captured), authn_warnings) = match Received::at(method, &target) {
+        Ok(received) => {
+            let accept = header_list(&req, &http::header::ACCEPT);
+            let served = serve_received(
+                &shared,
+                &peer,
+                req,
+                (&raw_method, method, &target, &path),
+                received,
+                &accept,
+            );
+            rk_apiserver::webhook::scope_request_warnings(scope_audit_capture(
+                shared.audit.enabled(),
+                served,
+            ))
+            .await
+        }
+        Err(e) => {
+            let accept = header_list(&req, &http::header::ACCEPT);
+            (
+                (refused(&accept, &e), crate::audit::AuditCapture::default()),
+                Vec::new(),
+            )
+        }
+    };
     append_request_warnings(outcome.response.headers_mut(), &authn_warnings);
     let duration = started.elapsed();
 
