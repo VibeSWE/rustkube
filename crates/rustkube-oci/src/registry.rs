@@ -6,8 +6,9 @@
 //!   `301`/`302`/`303`/`307`/`308` redirects (used by `registry.k8s.io`, `ghcr.io`,
 //!   Docker Hub CDN blob stores) compares `(scheme, host, port)` strictly, strips
 //!   `Authorization` whenever the origin changes, and refuses `https://` -> `http://`
-//!   downgrades unless the original registry is explicitly listed in
-//!   `insecure_registries`.
+//!   downgrades at every hop, including token requests. Explicit loopback HTTP
+//!   opt-ins permit initial HTTP requests and HTTP-to-HTTP redirects only to
+//!   listed destinations. They never permit leaving HTTPS for HTTP.
 //! * **Challenge origin binding & HTTPS token realm policy:** Basic credentials
 //!   and OAuth `identitytoken` refresh grants are NEVER sent to a token realm
 //!   returned by a cross-origin redirected `401`, NEVER sent to an insecure
@@ -569,13 +570,10 @@ impl RegistryClient {
         repository: &str,
         accept: Option<&str>,
     ) -> Result<(http::Response<Incoming>, PullAuthOutcome)> {
-        let allow_insecure_downgrade = self.config.is_insecure(registry);
         let err_timeout = safe_timeout_duration(self.config.request_timeout);
 
         // Attempt 1: send without auth (or challenge-response on 401).
-        let first = self
-            .send_get_following_redirects(url, accept, None, allow_insecure_downgrade)
-            .await?;
+        let first = self.send_get_following_redirects(url, accept, None).await?;
 
         if first.response.status().is_success() {
             // Served without any credential being sent.
@@ -651,7 +649,7 @@ impl RegistryClient {
         };
 
         let second = self
-            .send_get_following_redirects(url, accept, Some(&auth_header), allow_insecure_downgrade)
+            .send_get_following_redirects(url, accept, Some(&auth_header))
             .await?;
         if second.response.status().is_success() {
             return Ok((second.response, outcome));
@@ -677,12 +675,7 @@ impl RegistryClient {
                     .await?;
                 let retry_auth = format!("Bearer {fresh}");
                 let third = self
-                    .send_get_following_redirects(
-                        url,
-                        accept,
-                        Some(&retry_auth),
-                        allow_insecure_downgrade,
-                    )
+                    .send_get_following_redirects(url, accept, Some(&retry_auth))
                     .await?;
                 if third.response.status().is_success() {
                     return Ok((third.response, outcome));
@@ -759,7 +752,6 @@ impl RegistryClient {
         cred_fp: Option<Digest>,
         cache_result: bool,
     ) -> Result<String> {
-        let registry_is_insecure = self.config.is_insecure(registry);
         let req_timeout = safe_timeout_duration(self.config.request_timeout);
         let token_url = challenge.token_url();
 
@@ -769,7 +761,6 @@ impl RegistryClient {
                     &token_url,
                     Some("application/json"),
                     Some(&basic_auth),
-                    registry_is_insecure,
                 )
                 .await?
                 .response
@@ -785,24 +776,14 @@ impl RegistryClient {
                 )
                 .await?
             } else {
-                self.send_get_following_redirects(
-                    &token_url,
-                    Some("application/json"),
-                    None,
-                    registry_is_insecure,
-                )
-                .await?
-                .response
+                self.send_get_following_redirects(&token_url, Some("application/json"), None)
+                    .await?
+                    .response
             }
         } else {
-            self.send_get_following_redirects(
-                &token_url,
-                Some("application/json"),
-                None,
-                registry_is_insecure,
-            )
-            .await?
-            .response
+            self.send_get_following_redirects(&token_url, Some("application/json"), None)
+                .await?
+                .response
         };
 
         if !resp.status().is_success() {
@@ -832,7 +813,6 @@ impl RegistryClient {
         initial_url: &str,
         accept: Option<&str>,
         initial_auth: Option<&str>,
-        allow_insecure_downgrade: bool,
     ) -> Result<RedirectResponse> {
         let initial_parsed = ParsedUrl::parse(initial_url)?;
         let mut current_parsed = initial_parsed.clone();
@@ -873,9 +853,9 @@ impl RegistryClient {
                 let next_url = resolve_redirect_url(&current_parsed, &loc_raw)?;
                 let next_parsed = ParsedUrl::parse(&next_url)?;
 
-                // SECURITY INVARIANT: Refuse HTTPS -> HTTP redirect downgrade unless
-                // the original registry is explicitly listed in `insecure_registries`.
-                if current_parsed.is_https && !next_parsed.is_https && !allow_insecure_downgrade {
+                // Once a redirect chain reaches HTTPS, even an explicitly
+                // listed loopback HTTP destination would be a downgrade.
+                if current_parsed.is_https && !next_parsed.is_https {
                     return Err(Error::http(
                         "follow redirect",
                         format!(
