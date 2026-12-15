@@ -451,6 +451,7 @@ impl Ctx<'_> {
         v.adopt(
             pod.clone(),
             ActualPodMount {
+                journal_pv: Some(j.pv_name.clone()),
                 dir_name: name.to_owned(),
                 spec_name: name.to_owned(),
                 state: pod_state(j.state, mounted),
@@ -565,6 +566,7 @@ impl Ctx<'_> {
                 v.adopt(
                     pod.clone(),
                     ActualPodMount {
+                        journal_pv: Some(j.pv_name.clone()),
                         dir_name: name.to_owned(),
                         spec_name: alias,
                         state,
@@ -626,6 +628,7 @@ impl Ctx<'_> {
         v.adopt(
             pod.clone(),
             ActualPodMount {
+                journal_pv: None,
                 dir_name: name.to_owned(),
                 spec_name: name.to_owned(),
                 state,
