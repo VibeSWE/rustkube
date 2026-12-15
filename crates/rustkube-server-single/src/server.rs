@@ -4803,6 +4803,22 @@ fn install_eviction_provider(
     eviction.set_provider(Arc::new(provider));
 }
 
+/// Pre-creates the standard kubelet subdirectories (`pods`, `plugins`,
+/// `plugins_registry`) beneath `root_dir`, matching upstream kubelet
+/// `setupDataDirs` (`pkg/kubelet/kubelet.go`).
+///
+/// CSI driver pods (`csi-hostpath`, CSI mock driver, `node-driver-registrar`)
+/// mount these hostPaths with `type: Directory`, which fails pod creation if
+/// absent. Idempotent: existing directories, mounts, and files are untouched.
+fn ensure_kubelet_dirs(root_dir: &Path) -> Result<(), ServerError> {
+    for sub in ["pods", "plugins", "plugins_registry"] {
+        let dir = root_dir.join(sub);
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| err_kubelet(format!("create kubelet directory {}: {e}", dir.display())))?;
+    }
+    Ok(())
+}
+
 /// Builds the `RuntimeMode::Rt` kubelet and its HTTPS endpoint.
 #[allow(clippy::too_many_arguments)]
 fn build_rt_kubelet<S>(
@@ -4820,6 +4836,7 @@ where
     S::Watch: 'static,
 {
     let log_root = kcfg.log_root.clone();
+    ensure_kubelet_dirs(&kcfg.root_dir)?;
     // Allocations, actuated resources and user-namespace ranges
     // survive a kubelet restart (containers keep running under rt).
     let checkpoints =
@@ -5188,6 +5205,7 @@ where
             socket,
             staging_root,
         } => {
+            ensure_kubelet_dirs(&kcfg.root_dir)?;
             // Opt-in CRI backend: every pod's non-private volumes pass the
             // `CriPodRuntime` staging gate (runtime-view inode proof) before
             // `CreateContainer`.
@@ -5448,6 +5466,95 @@ mod node_resource_tests {
         };
         assert!(alloc.add_pod(&make_pod("fits", "3500m")).is_ok());
         assert!(alloc.add_pod(&make_pod("too-big", "100m")).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rt_kubelet_startup_precreates_kubelet_csi_dirs_idempotently() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let make_cfg = || {
+            let mut cfg = ServerConfig::for_tests(dir.path());
+            cfg.storage = StorageMode::Ephemeral;
+            cfg.metrics_bind_addr = None;
+            cfg.coredns = false;
+            cfg.enable_metrics_api = false;
+            cfg.enable_aggregation = false;
+            cfg.local_csi = false;
+            cfg.device_plugin_dir = None;
+            cfg.k3s_storage_root = dir.path().join("no-k3s");
+            cfg.runtime = RuntimeMode::Rt {
+                socket: dir.path().join("missing-rt.sock"),
+            };
+            cfg.startup_timeout = Duration::from_millis(200);
+            cfg
+        };
+
+        // First boot on a fresh data dir: `build_rt_kubelet` runs before the
+        // readiness wait times out on the absent runtime socket.
+        let err = SingleNodeServer::start(make_cfg())
+            .await
+            .expect_err("absent runtime socket should time out waiting for Ready");
+        assert_eq!(
+            err.kind(),
+            crate::ErrorKind::Kubelet,
+            "expected Kubelet readiness timeout after build_rt_kubelet, got {err}"
+        );
+        assert!(
+            err.message().contains("timed out"),
+            "expected readiness timeout message, got: {}",
+            err.message()
+        );
+
+        let kubelet_root = dir.path().join("kubelet");
+        assert!(kubelet_root.join("checkpoints").is_dir());
+        for sub in ["pods", "plugins", "plugins_registry"] {
+            assert!(
+                kubelet_root.join(sub).is_dir(),
+                "Rt kubelet startup must pre-create kubelet/{sub} for CSI hostPath type: Directory mounts"
+            );
+        }
+
+        // Restart over existing data: pre-existing volume and plugin files must
+        // survive startup completely untouched.
+        let sentinels = [
+            (
+                kubelet_root.join("pods/existing-pod/volumes/marker"),
+                b"pod-vol-data".as_slice(),
+            ),
+            (
+                kubelet_root.join("plugins/existing-driver/marker"),
+                b"plugin-data".as_slice(),
+            ),
+            (
+                kubelet_root.join("plugins_registry/marker"),
+                b"registry-data".as_slice(),
+            ),
+        ];
+        for (path, bytes) in &sentinels {
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(path, bytes).expect("write sentinel");
+        }
+
+        let err2 = SingleNodeServer::start(make_cfg())
+            .await
+            .expect_err("second start with absent runtime socket should also time out");
+        assert_eq!(
+            err2.kind(),
+            crate::ErrorKind::Kubelet,
+            "expected Kubelet readiness timeout on restart, got {err2}"
+        );
+        assert!(
+            err2.message().contains("timed out"),
+            "expected readiness timeout message on restart, got: {}",
+            err2.message()
+        );
+        for (path, bytes) in &sentinels {
+            assert_eq!(
+                std::fs::read(path).expect("read sentinel"),
+                *bytes,
+                "restart must not alter existing file {}",
+                path.display()
+            );
+        }
     }
 }
 
