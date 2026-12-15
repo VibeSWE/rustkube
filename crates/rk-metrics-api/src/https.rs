@@ -359,7 +359,10 @@ fn read_bounded<R: io::Read>(
 }
 
 impl KubeletHttpsSource {
-    fn scrape_inner(&self, permit: Option<crate::source::ScrapePermit>) -> BoxFuture<'_, Result<ResourceSample>> {
+    fn scrape_inner(
+        &self,
+        permit: Option<crate::source::ScrapePermit>,
+    ) -> BoxFuture<'_, Result<ResourceSample>> {
         Box::pin(async move {
             let limits = self.limits;
             tokio::time::timeout(self.timeout, async move {

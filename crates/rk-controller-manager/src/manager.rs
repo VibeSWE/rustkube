@@ -901,7 +901,9 @@ impl WorkloadInformers {
             revisions: opt(ds || sts).map(|()| gc_informer(f, cfg)).transpose()?,
             daemonsets: opt(ds).map(|()| gc_informer(f, cfg)).transpose()?,
             statefulsets: opt(sts || pdb).map(|()| gc_informer(f, cfg)).transpose()?,
-            pvcs: opt(sts || quota).map(|()| gc_informer(f, cfg)).transpose()?,
+            pvcs: opt(sts || quota)
+                .map(|()| gc_informer(f, cfg))
+                .transpose()?,
             jobs: opt(on(ControllerName::Job) || on(ControllerName::CronJob))
                 .map(|()| gc_informer(f, cfg))
                 .transpose()?,
@@ -1313,8 +1315,18 @@ where
                     gc_watch(&ctrl, &inf.sas, &mut typed, ignored);
                     gc_watch(&ctrl, &inf.cms, &mut typed, ignored);
                     gc_watch(&ctrl, &inf.secrets, &mut typed, ignored);
-                    gc_watch_opt(&ctrl, inf.workloads.daemonsets.as_ref(), &mut typed, ignored);
-                    gc_watch_opt(&ctrl, inf.workloads.statefulsets.as_ref(), &mut typed, ignored);
+                    gc_watch_opt(
+                        &ctrl,
+                        inf.workloads.daemonsets.as_ref(),
+                        &mut typed,
+                        ignored,
+                    );
+                    gc_watch_opt(
+                        &ctrl,
+                        inf.workloads.statefulsets.as_ref(),
+                        &mut typed,
+                        ignored,
+                    );
                     gc_watch_opt(&ctrl, inf.workloads.revisions.as_ref(), &mut typed, ignored);
                     gc_watch_opt(&ctrl, inf.workloads.jobs.as_ref(), &mut typed, ignored);
                     gc_watch_opt(&ctrl, inf.workloads.cronjobs.as_ref(), &mut typed, ignored);

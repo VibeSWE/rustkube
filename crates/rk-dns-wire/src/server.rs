@@ -1385,7 +1385,9 @@ impl UdpMuxForwarder {
     #[allow(clippy::too_many_lines)]
     fn handle_ready_slot(&mut self, idx: usize, reply_socket: &UdpSocket, ctx: &WorkerCtx) -> bool {
         enum SlotAction {
-            Continue { budget_hit: bool },
+            Continue {
+                budget_hit: bool,
+            },
             Done,
             Completed {
                 reply_len: usize,

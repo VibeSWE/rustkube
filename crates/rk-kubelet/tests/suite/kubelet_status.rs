@@ -905,7 +905,12 @@ async fn master_service_env_is_resolved_from_the_api() {
 async fn service_env_reads_from_service_informer_without_per_container_api_lists() {
     let h = Harness::start_with(config()).await;
     h.api
-        .create(&service("default", "kubernetes", "10.96.0.1", &[("https", 443)]))
+        .create(&service(
+            "default",
+            "kubernetes",
+            "10.96.0.1",
+            &[("https", 443)],
+        ))
         .expect("master svc");
     h.api
         .create(&service(NS, "backend", "10.96.1.10", &[("http", 80)]))
@@ -935,10 +940,9 @@ async fn service_env_reads_from_service_informer_without_per_container_api_lists
                     .is_some()
         })
         .await;
-        let cfg = h
-            .rt
-            .container_config(&container_id(&uid, "c1", 0))
-            .expect("c1 cfg");
+        let cfg =
+            h.rt.container_config(&container_id(&uid, "c1", 0))
+                .expect("c1 cfg");
         assert_eq!(get(&cfg.env, "KUBERNETES_SERVICE_HOST"), Some("10.96.0.1"));
         assert_eq!(get(&cfg.env, "BACKEND_SERVICE_HOST"), Some("10.96.1.10"));
     }

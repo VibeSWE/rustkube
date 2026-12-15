@@ -445,12 +445,9 @@ impl<C: RkClient + Clone + 'static> UsageSource for SyncSource<'_, C> {
         namespace: &str,
     ) -> Result<Option<i64>, String> {
         let cached = match (group, resource) {
-            ("", "configmaps") if self.cached.config_maps.synced_at_least(self.min_rv) => Some(
-                self.cached
-                    .config_maps
-                    .lister
-                    .namespace_len(namespace),
-            ),
+            ("", "configmaps") if self.cached.config_maps.synced_at_least(self.min_rv) => {
+                Some(self.cached.config_maps.lister.namespace_len(namespace))
+            }
             ("", "secrets") if self.cached.secrets.synced_at_least(self.min_rv) => {
                 Some(self.cached.secrets.lister.namespace_len(namespace))
             }

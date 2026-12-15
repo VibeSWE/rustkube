@@ -304,11 +304,9 @@ impl PreparedScrape {
                 _ => None,
             };
             let idx = containers.len();
-            let same_pod = containers
-                .last()
-                .is_some_and(|prev: &PreparedContainer| {
-                    prev.key.namespace == key.namespace && prev.key.pod == key.pod
-                });
+            let same_pod = containers.last().is_some_and(|prev: &PreparedContainer| {
+                prev.key.namespace == key.namespace && prev.key.pod == key.pod
+            });
             if same_pod {
                 if let Some(span) = pods.last_mut() {
                     span.end = idx.saturating_add(1);
@@ -747,8 +745,7 @@ impl NodeState {
                 .containers
                 .range((Bound::Included(start_key), Bound::Unbounded))
             {
-                if namespace.is_some_and(|ns| k.namespace != ns)
-                    || name.is_some_and(|n| k.pod != n)
+                if namespace.is_some_and(|ns| k.namespace != ns) || name.is_some_and(|n| k.pod != n)
                 {
                     break;
                 }
@@ -1196,7 +1193,10 @@ mod tests {
         let all_p1 = st.pods(None, Some("p1"), 20 * S, W);
         assert_eq!(all_p1.len(), 3);
 
-        assert!(st.pods(Some("alpha"), Some("missing"), 20 * S, W).is_empty());
+        assert!(
+            st.pods(Some("alpha"), Some("missing"), 20 * S, W)
+                .is_empty()
+        );
         assert!(st.pods(Some("missing"), None, 20 * S, W).is_empty());
         assert_eq!(
             st.pod_on_node("n1", "alpha", "p2", 20 * S, W)

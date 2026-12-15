@@ -1063,8 +1063,8 @@ impl<S: KvStore> ApiPipeline<S> {
                 Some(b) if b.captured_rev == Some(current_rev) => *b,
                 _ => Snapshot::default(),
             };
-            let snap = Box::pin(self.snapshot_into(base, a.ns, obj, false, a.ns_pin, needs))
-                .await?;
+            let snap =
+                Box::pin(self.snapshot_into(base, a.ns, obj, false, a.ns_pin, needs)).await?;
             match chain.admit_validate(&attrs, obj, old, &snap) {
                 Ok(out) => self.admission_outcome(out),
                 Err(e) => {

@@ -1095,8 +1095,12 @@ impl RegistryClient {
                 )
             })?
             .map_err(|err| Error::http("HTTP send_request", err.to_string()))?;
-        let returner =
-            ConnReturner::new(Arc::clone(&self.conn_pool), pool_key, sender, resp.headers());
+        let returner = ConnReturner::new(
+            Arc::clone(&self.conn_pool),
+            pool_key,
+            sender,
+            resp.headers(),
+        );
         Ok((resp, returner))
     }
 
@@ -1224,10 +1228,7 @@ fn safe_deadline(now: Instant, d: Duration) -> Instant {
         .unwrap_or(now)
 }
 
-async fn handshake_http1<IO>(
-    io: IO,
-    timeout: Duration,
-) -> Result<http1::SendRequest<Full<Bytes>>>
+async fn handshake_http1<IO>(io: IO, timeout: Duration) -> Result<http1::SendRequest<Full<Bytes>>>
 where
     IO: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
@@ -1628,10 +1629,9 @@ mod tests {
             }
         });
 
-        let client = RegistryClient::new(
-            RegistryConfig::default().with_insecure_registry(addr.to_string()),
-        )
-        .expect("client");
+        let client =
+            RegistryClient::new(RegistryConfig::default().with_insecure_registry(addr.to_string()))
+                .expect("client");
         let target = ParsedUrl::parse(&format!("http://{addr}/v2/")).expect("url");
 
         // 3 sequential GETs should reuse a single TCP connection.

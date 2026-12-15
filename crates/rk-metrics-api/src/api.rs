@@ -563,8 +563,12 @@ impl Inner {
         let mut store = self.store.write().unwrap_or_else(PoisonError::into_inner);
         match prepared {
             Ok(prepared) => {
-                let _ingested =
-                    store.ingest_prepared(s.node_name(), ts, prepared, self.cfg.limits.max_containers);
+                let _ingested = store.ingest_prepared(
+                    s.node_name(),
+                    ts,
+                    prepared,
+                    self.cfg.limits.max_containers,
+                );
             }
             Err(e) => store.scrape_failed(s.node_name(), e.message().to_owned()),
         }

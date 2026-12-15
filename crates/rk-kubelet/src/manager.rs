@@ -547,7 +547,8 @@ impl<E: KubeletEnv> Kubelet<E> {
     /// internal Service informer.
     pub fn set_service_informer(&self, informer: SharedIndexInformer<ServiceObj>) {
         *lock(&self.shared.service_informer) = Some(informer);
-        self.external_service_informer.store(true, Ordering::Release);
+        self.external_service_informer
+            .store(true, Ordering::Release);
     }
 
     /// Returns the active `v1/Service` informer (external or kubelet-owned),

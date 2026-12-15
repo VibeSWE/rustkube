@@ -1459,8 +1459,7 @@ where
                 if stale {
                     elsewhere_idx = Some(self.build_elsewhere_index(node));
                 }
-                let idx = elsewhere_idx
-                    .get_or_insert_with(|| self.build_elsewhere_index(node));
+                let idx = elsewhere_idx.get_or_insert_with(|| self.build_elsewhere_index(node));
                 match Box::pin(self.attached_elsewhere(node, name, d, idx)).await? {
                     Placement::Blocked => {
                         blocked = true;

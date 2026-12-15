@@ -4526,7 +4526,10 @@ impl StorelessInformers {
     }
 
     fn seal<K: Clock>(&self, core: &mut SchedulerCore<K>) {
-        core.seed_namespaces(&[], self.namespaces.initial_dispatch_rv().unwrap_or_default());
+        core.seed_namespaces(
+            &[],
+            self.namespaces.initial_dispatch_rv().unwrap_or_default(),
+        );
         core.seed_nodes(&[], self.nodes.initial_dispatch_rv().unwrap_or_default());
         if let Some(s) = &self.spread {
             s.seal(core);
@@ -6277,39 +6280,37 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Io<C> {
                     {
                         (PatchResult::Obsolete, PreemptionResult::Cancelled)
                     } else {
-                        let (patch, result) = if has_pod_scheduled_false(
-                            p,
-                            REASON_UNSCHEDULABLE,
-                            &req.message,
-                        ) && p.status.nominated_node_name == req.nominated_node
-                        {
-                            let ack_rv = current
-                                .as_deref()
-                                .and_then(|c| c.0.metadata.resource_version.parse().ok());
-                            (
-                                PatchResult::NotNeeded,
-                                PreemptionResult::Nominated { ack_rv },
-                            )
-                        } else {
-                            let (patch, ack_rv) = patch_pod_status(
-                                &client,
-                                &ctx,
-                                p,
-                                REASON_UNSCHEDULABLE,
-                                &req.message,
-                                Some(&req.nominated_node),
-                                attempts,
-                            )
-                            .await;
-                            let result = match &patch {
-                                PatchResult::Patched | PatchResult::NotNeeded => {
-                                    PreemptionResult::Nominated { ack_rv }
-                                }
-                                PatchResult::Obsolete => PreemptionResult::Cancelled,
-                                PatchResult::Failed(m) => PreemptionResult::Failed(m.clone()),
+                        let (patch, result) =
+                            if has_pod_scheduled_false(p, REASON_UNSCHEDULABLE, &req.message)
+                                && p.status.nominated_node_name == req.nominated_node
+                            {
+                                let ack_rv = current
+                                    .as_deref()
+                                    .and_then(|c| c.0.metadata.resource_version.parse().ok());
+                                (
+                                    PatchResult::NotNeeded,
+                                    PreemptionResult::Nominated { ack_rv },
+                                )
+                            } else {
+                                let (patch, ack_rv) = patch_pod_status(
+                                    &client,
+                                    &ctx,
+                                    p,
+                                    REASON_UNSCHEDULABLE,
+                                    &req.message,
+                                    Some(&req.nominated_node),
+                                    attempts,
+                                )
+                                .await;
+                                let result = match &patch {
+                                    PatchResult::Patched | PatchResult::NotNeeded => {
+                                        PreemptionResult::Nominated { ack_rv }
+                                    }
+                                    PatchResult::Obsolete => PreemptionResult::Cancelled,
+                                    PatchResult::Failed(m) => PreemptionResult::Failed(m.clone()),
+                                };
+                                (patch, result)
                             };
-                            (patch, result)
-                        };
                         if !matches!(patch, PatchResult::Obsolete) {
                             let fail_ev = pod_event(
                                 p,

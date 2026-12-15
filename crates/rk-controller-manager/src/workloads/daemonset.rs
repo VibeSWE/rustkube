@@ -1016,11 +1016,19 @@ where
         // Upstream order: expectations are read BEFORE the pod snapshot.
         let needs_sync = self.expectations.satisfied_expectations(key);
         let selector = ds.spec.selector.as_deref();
-        let pods =
-            crate::util::claim_candidates(&self.pod_lister, key.namespace(), &ds.metadata.uid, selector);
+        let pods = crate::util::claim_candidates(
+            &self.pod_lister,
+            key.namespace(),
+            &ds.metadata.uid,
+            selector,
+        );
         let mut pods = claim_children(&self.ctx, &ds.0, selector, pods, |_| true).await?;
-        let crs =
-            crate::util::claim_candidates(&self.cr_lister, key.namespace(), &ds.metadata.uid, selector);
+        let crs = crate::util::claim_candidates(
+            &self.cr_lister,
+            key.namespace(),
+            &ds.metadata.uid,
+            selector,
+        );
         let crs = claim_children(&self.ctx, &ds.0, selector, crs, |_| true).await?;
         let history = construct_daemon_history(&self.ctx, &ds.0, crs, &mut pods).await?;
         let hash = hash_of(&history.current).to_owned();

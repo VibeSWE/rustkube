@@ -1719,7 +1719,9 @@ impl<T: ResourceObject> IndexerStore<T> {
                         // previous `Arc<T>` and forward index entries will be retained.
                         if old_bucket
                             .and_then(|b| b.get(name_arc.as_ref()))
-                            .is_some_and(|old_obj| is_same_rv_and_uid(old_obj.as_ref(), obj.as_ref()))
+                            .is_some_and(|old_obj| {
+                                is_same_rv_and_uid(old_obj.as_ref(), obj.as_ref())
+                            })
                         {
                             continue;
                         }

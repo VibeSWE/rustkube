@@ -758,12 +758,21 @@ mod tests {
         );
         let target = EventTarget::node("n1", "u1");
         for i in 0..4 {
-            rec.record(&target, EventType::Normal, reason::STARTING, &format!("msg-{i}"))
-                .await;
+            rec.record(
+                &target,
+                EventType::Normal,
+                reason::STARTING,
+                &format!("msg-{i}"),
+            )
+            .await;
         }
         assert_eq!(rec.dropped(), 2, "excess events dropped non-blockingly");
         rec.shutdown().await;
-        assert_eq!(rec.counters(), (2, 0), "buffered events flushed on shutdown");
+        assert_eq!(
+            rec.counters(),
+            (2, 0),
+            "buffered events flushed on shutdown"
+        );
         assert_eq!(api.list::<v1::Event>().len(), 2);
     }
 }

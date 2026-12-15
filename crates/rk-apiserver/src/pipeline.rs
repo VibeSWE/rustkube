@@ -2971,9 +2971,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 // versioned non-Service PATCH/SSA input out of `*obj`, return a
                 // `storage_race` conflict to the outer re-patch loop rather
                 // than retrying internally with a cleared input.
-                Commit::Raced
-                    if !is_put && want.is_some() && K::DEF.id != ResourceId::Services =>
-                {
+                Commit::Raced if !is_put && want.is_some() && K::DEF.id != ResourceId::Services => {
                     return Err(ApiError::conflict_modified(qr::<K>(), name).storage_race());
                 }
                 // The object is unchanged but an auto-allocated value or an
@@ -3051,8 +3049,8 @@ impl<S: KvStore> ApiPipeline<S> {
                 }
                 let has_versioned_rv =
                     matches!(parse_object_rv(&obj.meta().resource_version), Ok(Some(_)));
-                let can_move = w.dry_run
-                    || (!is_put && has_versioned_rv && K::DEF.id != ResourceId::Services);
+                let can_move =
+                    w.dry_run || (!is_put && has_versioned_rv && K::DEF.id != ResourceId::Services);
                 let mut attempt = if can_move {
                     core::mem::take(*obj)
                 } else {

@@ -950,14 +950,14 @@ impl AsyncRtConn {
                             format!("connect {} timed out", socket.display()),
                         ));
                     }
-                    let _guard = tokio::time::timeout(left, afd.writable())
-                        .await
-                        .map_err(|_elapsed| {
+                    let _guard = tokio::time::timeout(left, afd.writable()).await.map_err(
+                        |_elapsed| {
                             io::Error::new(
                                 io::ErrorKind::TimedOut,
                                 format!("connect {} timed out", socket.display()),
                             )
-                        })??;
+                        },
+                    )??;
                     let fd = transport::finish_nonblocking_connect(afd.into_inner())?;
                     break register_async_fd(fd)?;
                 }
@@ -2476,7 +2476,9 @@ impl Inner {
     where
         F: FnMut(
             &mut AsyncRtConn,
-        ) -> std::pin::Pin<Box<dyn core::future::Future<Output = io::Result<T>> + Send + '_>>,
+        ) -> std::pin::Pin<
+            Box<dyn core::future::Future<Output = io::Result<T>> + Send + '_>,
+        >,
     {
         let pooled = lock(&self.async_pool).pop();
         let was_pooled = pooled.is_some();
@@ -7414,10 +7416,8 @@ mod tests {
 
     #[tokio::test]
     async fn runtime_ready_uses_version_and_pod_sandbox_uses_single_uid_lookup() {
-        let dir = std::env::temp_dir().join(format!(
-            "rk-kubelet-rt-async-reads-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("rk-kubelet-rt-async-reads-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).expect("mkdir");
         let sock = dir.join("rt.sock");

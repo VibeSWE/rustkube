@@ -1143,12 +1143,11 @@ fn volume_referenced_keys(pod: &v1::Pod) -> Vec<SourceKey> {
 pub(crate) fn pod_has_downward_api_volumes(pod: &v1::Pod) -> bool {
     pod.spec.volumes.iter().any(|vol| {
         vol.volume_source.downward_api.is_some()
-            || vol.volume_source.projected.as_ref().is_some_and(|p| {
-                p.sources
-                    .iter()
-                    .flatten()
-                    .any(|s| s.downward_api.is_some())
-            })
+            || vol
+                .volume_source
+                .projected
+                .as_ref()
+                .is_some_and(|p| p.sources.iter().flatten().any(|s| s.downward_api.is_some()))
     })
 }
 
@@ -1575,7 +1574,9 @@ impl VolumeSourceCache {
             let follower = {
                 let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
                 match st.entries.get(&key) {
-                    Some(CacheEntry::Immutable { payload, .. }) => return Ok(Some(payload.clone())),
+                    Some(CacheEntry::Immutable { payload, .. }) => {
+                        return Ok(Some(payload.clone()));
+                    }
                     Some(CacheEntry::Mutable {
                         payload,
                         fetched_at,

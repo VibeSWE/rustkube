@@ -658,12 +658,13 @@ where
     /// the selector-matched, controlled Pods — `controller_utils.go`).
     fn terminating_replicas(&self, rs: &ReplicaSet) -> i32 {
         let selector = rs.spec.selector.as_deref();
-        let n = list_namespace_by_owner_uid(&self.pod_lister, &rs.metadata.namespace, &rs.metadata.uid)
-            .iter()
-            .filter(|p| controller_ref(&p.metadata).is_some_and(|c| c.uid == rs.metadata.uid))
-            .filter(|p| selector_matches(selector, p.metadata.labels_or_empty()))
-            .filter(|p| p.metadata.deletion_timestamp.is_some() && !is_pod_terminal(p))
-            .count();
+        let n =
+            list_namespace_by_owner_uid(&self.pod_lister, &rs.metadata.namespace, &rs.metadata.uid)
+                .iter()
+                .filter(|p| controller_ref(&p.metadata).is_some_and(|c| c.uid == rs.metadata.uid))
+                .filter(|p| selector_matches(selector, p.metadata.labels_or_empty()))
+                .filter(|p| p.metadata.deletion_timestamp.is_some() && !is_pod_terminal(p))
+                .count();
         i32::try_from(n).unwrap_or(i32::MAX)
     }
 
@@ -675,8 +676,12 @@ where
         };
         let needs_sync = self.expectations.satisfied_expectations(key);
         let selector = rs.spec.selector.as_deref();
-        let candidates =
-            claim_candidates(&self.pod_lister, key.namespace(), &rs.metadata.uid, selector);
+        let candidates = claim_candidates(
+            &self.pod_lister,
+            key.namespace(),
+            &rs.metadata.uid,
+            selector,
+        );
         let mut active: Vec<Arc<PodObj>> = Vec::with_capacity(candidates.len());
         let mut terminating_count = 0usize;
         for p in candidates {

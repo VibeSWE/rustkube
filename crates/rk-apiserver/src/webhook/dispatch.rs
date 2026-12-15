@@ -954,7 +954,10 @@ impl<S: KvStore> ApiPipeline<S> {
             while active.len() < MAX_CONCURRENT_VALIDATING_WEBHOOKS && next_launch < total {
                 if let Some(&(w, view_idx)) = pending.get(next_launch) {
                     let request = build_request(view_idx);
-                    active.push((next_launch, Box::pin(self.call_admission_webhook(w, request))));
+                    active.push((
+                        next_launch,
+                        Box::pin(self.call_admission_webhook(w, request)),
+                    ));
                 }
                 next_launch += 1;
             }

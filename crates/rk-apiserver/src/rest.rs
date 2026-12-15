@@ -2256,10 +2256,7 @@ where
         identity: &Identity,
     ) -> ApiResult<PreAuthToken> {
         self.ensure_rbac_fresh_for(identity).await?;
-        let gen_before = self
-            .rbac_store
-            .as_ref()
-            .map(|s| s.load_with_generation().1);
+        let gen_before = self.rbac_store.as_ref().map(|s| s.load_with_generation().1);
         let method = Method::parse(raw_method);
         let mut scratch = UrlScratch::new();
         let no_frag = target.split_once('#').map_or(target, |(t, _)| t);
@@ -2393,62 +2390,59 @@ where
         zero_copy_body: bool,
     ) -> RestReply {
         let mut scratch = UrlScratch::new();
-        let res =
-            match rk_wire::parse_request_with_body_allow_dots_lenient(
-                req.method,
-                req.target,
-                !req.body.is_empty(),
-                &mut scratch,
-            ) {
-                Ok((info, query_err)) => {
-                    if let Some(st) = &self.crds {
-                        // Two atomic loads on the hot path; the (boxed) reload
-                        // only runs until the first load succeeded or after a
-                        // failed reconcile — and a `dryRun` or failing request
-                        // only loads (it never runs the writing controllers).
-                        if st.needs_reconcile() {
-                            let dry_run = query_err.is_some() || request_dry_run(&info, req);
-                            Box::pin(self.ensure_crds_loaded_slow(dry_run)).await;
-                        }
-                    }
-                    // A write admitted by the built-in chain may warn too
-                    // (`PodSecurity` `warn`), even when `enforce` denies, so it
-                    // also gets a warning sink.
-                    let writes = !matches!(req.method, Method::Get | Method::Head);
-                    if self.hooks.active() || (writes && self.cfg.admission.is_some()) {
-                        let (r, warnings) = Box::pin(crate::webhook::collect_warnings(
-                            self.dispatch(
-                                &info,
-                                query_err,
-                                raw_method,
-                                req,
-                                pre_auth,
-                                unchecked_pre_auth,
-                            ),
-                        ))
-                        .await;
-                        match r {
-                            Ok(reply) => with_warnings(Ok(reply), warnings),
-                            Err(e) => {
-                                let mut resp = error_response(req.accept, &e);
-                                resp.warnings.extend(warnings);
-                                Ok(RestReply::Response(resp))
-                            }
-                        }
-                    } else {
-                        self.dispatch(
-                            &info,
-                            query_err,
-                            raw_method,
-                            req,
-                            pre_auth,
-                            unchecked_pre_auth,
-                        )
-                        .await
+        let res = match rk_wire::parse_request_with_body_allow_dots_lenient(
+            req.method,
+            req.target,
+            !req.body.is_empty(),
+            &mut scratch,
+        ) {
+            Ok((info, query_err)) => {
+                if let Some(st) = &self.crds {
+                    // Two atomic loads on the hot path; the (boxed) reload
+                    // only runs until the first load succeeded or after a
+                    // failed reconcile — and a `dryRun` or failing request
+                    // only loads (it never runs the writing controllers).
+                    if st.needs_reconcile() {
+                        let dry_run = query_err.is_some() || request_dry_run(&info, req);
+                        Box::pin(self.ensure_crds_loaded_slow(dry_run)).await;
                     }
                 }
-                Err(e) => Err(ApiError::wire(&e)),
-            };
+                // A write admitted by the built-in chain may warn too
+                // (`PodSecurity` `warn`), even when `enforce` denies, so it
+                // also gets a warning sink.
+                let writes = !matches!(req.method, Method::Get | Method::Head);
+                if self.hooks.active() || (writes && self.cfg.admission.is_some()) {
+                    let (r, warnings) = Box::pin(crate::webhook::collect_warnings(self.dispatch(
+                        &info,
+                        query_err,
+                        raw_method,
+                        req,
+                        pre_auth,
+                        unchecked_pre_auth,
+                    )))
+                    .await;
+                    match r {
+                        Ok(reply) => with_warnings(Ok(reply), warnings),
+                        Err(e) => {
+                            let mut resp = error_response(req.accept, &e);
+                            resp.warnings.extend(warnings);
+                            Ok(RestReply::Response(resp))
+                        }
+                    }
+                } else {
+                    self.dispatch(
+                        &info,
+                        query_err,
+                        raw_method,
+                        req,
+                        pre_auth,
+                        unchecked_pre_auth,
+                    )
+                    .await
+                }
+            }
+            Err(e) => Err(ApiError::wire(&e)),
+        };
         let mut reply = res.unwrap_or_else(|e| RestReply::Response(error_response(req.accept, &e)));
         if !req.raw_items {
             if let RestReply::Response(resp) = &mut reply {

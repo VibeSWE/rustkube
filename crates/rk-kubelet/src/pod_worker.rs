@@ -1910,7 +1910,8 @@ impl<E: KubeletEnv> Worker<E> {
         let has_downward = pod_has_downward_api_volumes(&self.pod);
         Some(VolumeRefreshStamp {
             source_revs,
-            downward_labels: has_downward.then(|| self.pod.metadata.labels.clone().unwrap_or_default()),
+            downward_labels: has_downward
+                .then(|| self.pod.metadata.labels.clone().unwrap_or_default()),
             downward_annotations: has_downward
                 .then(|| self.pod.metadata.annotations.clone().unwrap_or_default()),
             pod_ips: if has_downward {
@@ -4209,7 +4210,11 @@ impl<E: KubeletEnv> Worker<E> {
     /// The Service list failed (the container is not created without its
     /// service environment; retried on the next sync).
     async fn service_env(&self) -> Result<Vec<(String, String)>> {
-        if let Some(svc_inf) = self.sh.service_informer().filter(rk_informer::SharedIndexInformer::has_synced) {
+        if let Some(svc_inf) = self
+            .sh
+            .service_informer()
+            .filter(rk_informer::SharedIndexInformer::has_synced)
+        {
             let lister = svc_inf.lister();
             let master = match lister.get("default", "kubernetes") {
                 Some(svc) => Some(crate::lifecycle::service_link_env(&svc.0)),

@@ -351,7 +351,12 @@ where
         let selector = d.spec.selector.as_deref();
         let mut out = Vec::new();
         let mut checked = false;
-        for rs in claim_candidates(&self.rs_lister, &d.metadata.namespace, &d.metadata.uid, selector) {
+        for rs in claim_candidates(
+            &self.rs_lister,
+            &d.metadata.namespace,
+            &d.metadata.uid,
+            selector,
+        ) {
             let matches = selector_matches(selector, rs.metadata.labels_or_empty());
             match classify_claim(&d.metadata, &rs.metadata, matches) {
                 ClaimDecision::Owned => out.push(rs),

@@ -335,7 +335,16 @@ async fn exchange_bytes<S: AsyncRead + AsyncWrite + Unpin>(
     buf.clear();
     let mut chunk = [0u8; 1024];
     let mut info_responses = 0u8;
-    let (proto, code, head_end, location, conn_close, has_transfer_encoding, content_length, content_length_invalid) = loop {
+    let (
+        proto,
+        code,
+        head_end,
+        location,
+        conn_close,
+        has_transfer_encoding,
+        content_length,
+        content_length_invalid,
+    ) = loop {
         let mut head_end = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
         while head_end.is_none() && buf.len() < MAX_HEAD {
             let want = (MAX_HEAD - buf.len()).min(chunk.len());

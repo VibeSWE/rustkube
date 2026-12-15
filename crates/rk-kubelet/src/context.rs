@@ -338,8 +338,10 @@ impl RuntimeClassCache {
                 let rv = rc.0.metadata.resource_version;
                 let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
                 if st.generation == gen_before {
-                    st.entries
-                        .insert(name.to_owned(), (handler.clone(), tokio::time::Instant::now()));
+                    st.entries.insert(
+                        name.to_owned(),
+                        (handler.clone(), tokio::time::Instant::now()),
+                    );
                     st.generation = st.generation.wrapping_add(1);
                 }
                 if st.watch_task.is_none() && !*self.shutdown.borrow() {
@@ -452,10 +454,7 @@ async fn run_runtime_class_watch<C: RkClient + 'static>(
                 _ = stop.changed() => break,
             }
         };
-        inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .watched = true;
+        inner.lock().unwrap_or_else(PoisonError::into_inner).watched = true;
         loop {
             let ev = tokio::select! {
                 ev = std::future::poll_fn(|cx| core::pin::Pin::new(&mut stream).poll_next_event(cx)) => ev,
@@ -513,10 +512,7 @@ async fn run_runtime_class_watch<C: RkClient + 'static>(
                 }
             }
         }
-        inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .watched = false;
+        inner.lock().unwrap_or_else(PoisonError::into_inner).watched = false;
     }
     let mut st = inner.lock().unwrap_or_else(PoisonError::into_inner);
     st.watched = false;

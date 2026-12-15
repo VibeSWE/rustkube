@@ -1302,9 +1302,8 @@ where
         expectations: ControllerExpectations<ObjectKey>,
     ) -> Self {
         crate::util::ensure_owner_uid_index(&inf.pods);
-        if let Ok(def) = rk_informer::IndexDef::new(
-            JOB_TRACKED_POD_OWNER_NAME_INDEX,
-            |pod: &PodObj, out| {
+        if let Ok(def) =
+            rk_informer::IndexDef::new(JOB_TRACKED_POD_OWNER_NAME_INDEX, |pod: &PodObj, out| {
                 if has_tracking_finalizer(pod) {
                     if let Some(cref) = controller_ref(&pod.metadata) {
                         if is_batch_job_ref(cref) {
@@ -1312,8 +1311,8 @@ where
                         }
                     }
                 }
-            },
-        ) {
+            })
+        {
             drop(inf.pods.add_index(def));
         }
         let timer = DeadlineTimer::new(ctx.clock.clone());

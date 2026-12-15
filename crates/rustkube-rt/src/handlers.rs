@@ -957,11 +957,10 @@ impl Rt {
         // sandbox is `NotReady`, shared-PID or not. (`retained_sandbox_path`
         // is `Some` iff `sandbox_dirs` holds the pod: test the map without
         // formatting the `/proc/<pid>/fd/<fd>/.` path per sandbox per list.)
-        let retained =
-            self.cfg.isolation != Isolation::Full || self.sandbox_dirs.contains_key(&s.spec.pod_uid);
-        let ready = !s.stopped
-            && retained
-            && (!s.spec.share_pid || self.shared_pid_alive(&s.spec.pod_uid));
+        let retained = self.cfg.isolation != Isolation::Full
+            || self.sandbox_dirs.contains_key(&s.spec.pod_uid);
+        let ready =
+            !s.stopped && retained && (!s.spec.share_pid || self.shared_pid_alive(&s.spec.pod_uid));
         SandboxStatus {
             spec,
             state: if ready {
