@@ -157,16 +157,18 @@ async fn refused_init(cut: bool) {
         assert_eq!(starts(&h, "init"), ["start init#0"]);
         assert!(starts(&h, "app").is_empty());
         h.rt.fail_list_containers(0);
-        h.images.fail_pulls(image, u32::MAX);
-        let before = h.images.pulls().len();
+        // Hold the orphan through a recovered sync. A cache hit can
+        // otherwise allow an immediate retry with no Waiting publication.
+        h.rt.fail_removals(&id, u32::MAX);
         start_kubelet(&mut h).await;
-        wait_until("retry or terminal", LIMIT, || {
-            h.images.pulls().len() > before
-                || h.pod("web").is_some_and(|p| p.status.phase == "Failed")
+        wait_until("recovered removal blocked", LIMIT, || {
+            h.ops_matching("remove_failed ").len() >= 2
         })
         .await;
         tokio::time::sleep(Duration::from_secs(5)).await;
-        h.images.fail_pulls(image, 0);
+        assert_eq!(starts(&h, "init"), ["start init#0"]);
+        assert!(starts(&h, "app").is_empty());
+        h.rt.fail_removals(&id, 0);
     }
     tokio::time::sleep(LIMIT).await;
     let history = h.api.history::<rk_api_core::core_v1::Pod>(NS, "web");
@@ -285,6 +287,8 @@ async fn first_launch(debugger: bool, cut: Cut) {
     store.set_fail_writes(false);
     if issued {
         assert!(!pending.unstarted);
+        // Inspect the spent record even if the missing app finalizes.
+        h.vols.fail_teardowns_of(&uid, true);
         h.rt.fail_list_containers(0);
         h.rt.remove_container(&id)
             .await
@@ -314,6 +318,9 @@ async fn first_launch(debugger: bool, cut: Cut) {
     if issued {
         assert_eq!(actual, [format!("start {name}#0")]);
         assert!(read_entry(&store, &uid, name).current.synthetic);
+        h.vols.fail_teardowns_of(&uid, false);
+        tokio::time::sleep(LIMIT).await;
+        assert_eq!(starts(&h, name), actual);
     } else {
         assert!(
             actual.len() == 1 && (cut == Cut::CleanAbort || pending.unstarted),
