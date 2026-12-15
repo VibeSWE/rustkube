@@ -2573,7 +2573,11 @@ impl<K: Clock> SchedulerCore<K> {
         };
         let m = &lease.0.metadata;
         if m.namespace != NODE_LEASE_NAMESPACE
-            || !g.revs.admit_upsert(&m.name, &m.uid, &m.resource_version)
+            || {
+                // MUTATION (D33): no revision filter.
+                let _ = g.revs.admit_upsert(&m.name, &m.uid, &m.resource_version);
+                false
+            }
         {
             return false;
         }
