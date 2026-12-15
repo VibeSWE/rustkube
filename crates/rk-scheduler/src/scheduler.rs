@@ -269,7 +269,10 @@ impl RenewalGate {
     fn renewed(&mut self, lease: &LeaseObject) -> Option<String> {
         let name = &lease.0.metadata.name;
         let uid = self.uid_of.get(name)?;
-        let time = lease.0.spec.renew_time?;
+        // MUTATION (D34): a cleared renewTime counts as a renewal.
+        let Some(time) = lease.0.spec.renew_time else {
+            return Some(uid.clone());
+        };
         if !lease_of_node(lease, uid) {
             self.baseline.insert(name.clone(), time);
             return None;
