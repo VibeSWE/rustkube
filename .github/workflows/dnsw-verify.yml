@@ -1,0 +1,84 @@
+name: dnsw-verify
+# [TEST-DNS-WIRE-BLACKHOLE-PRECONDITION] verifier run (DO NOT LAND): build the rk-dns-wire suite test binary for HEAD and
+# BASE on one runner, record each binary's sha256, run the target test 30x as root and 30x as the non-root runner user,
+# then each suite once in full. HEAD must be 30/30 + 30/30 and green; BASE is reported only.
+on:
+  push:
+    branches: ["t3/dnsw-verify-r1"]
+permissions:
+  contents: read
+concurrency:
+  group: dnsw-verify-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: wf
+      - name: Params
+        run: |
+          set -euo pipefail
+          . wf/.github/dnsw-verify/params.env
+          { echo "HEAD_COMMIT=$HEAD_COMMIT"; echo "HEAD_TREE=$HEAD_TREE"; echo "BASE_COMMIT=$BASE_COMMIT"; echo "TEST=$TEST"; echo "REPS=$REPS"; } >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.HEAD_COMMIT }}
+          path: head
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BASE_COMMIT }}
+          path: base
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Exact trees and build the suite binaries
+        run: |
+          set -euo pipefail
+          [ "$(git -C head rev-parse HEAD)" = "$HEAD_COMMIT" ] && [ "$(git -C head rev-parse 'HEAD^{tree}')" = "$HEAD_TREE" ]
+          [ "$(git -C base rev-parse HEAD)" = "$BASE_COMMIT" ]
+          mkdir -p out
+          for s in head base; do
+            (cd "$s" && cargo test --locked -p rk-dns-wire --test suite --no-run) >"out/build-$s.err" 2>&1 || { tail -n 40 "out/build-$s.err"; exit 1; }
+            exe=$(sed -nE 's/.*Executable tests\/suite\.rs \(([^)]+)\).*/\1/p' "out/build-$s.err" | tail -n 1)
+            [ -z "$exe" ] || exe="$s/$exe"
+            [ -n "$exe" ] || { tail -n 40 "out/build-$s.err"; exit 1; }
+            install -m 0755 "$exe" "out/suite-$s"
+            echo "$s $(sha256sum "out/suite-$s" | cut -c1-64) $(git -C "$s" rev-parse HEAD)" | tee -a out/binaries.txt
+          done
+          { echo "### binaries"; cat out/binaries.txt; } >> "$GITHUB_STEP_SUMMARY"
+          chmod 0755 out; chmod -R a+rX out
+      - name: Target test x30 as root and as non-root, then the full suites
+        run: |
+          # the Actions shell is bash -e: record every run
+          set +e -uo pipefail
+          cd out; : >reps.txt
+          for s in head base; do
+            for who in root user; do
+              pass=0; fail=0; : >"fails-$s-$who.txt"
+              for i in $(seq 1 "$REPS"); do
+                rc=0
+                if [ "$who" = root ]; then sudo -n env RUST_BACKTRACE=1 "./suite-$s" --exact "$TEST" --test-threads 1 >"rep.log" 2>&1 || rc=$?
+                else env RUST_BACKTRACE=1 "./suite-$s" --exact "$TEST" --test-threads 1 >"rep.log" 2>&1 || rc=$?; fi
+                ran=$(grep -cE "^test $TEST \.\.\. (ok|FAILED)" rep.log || :)
+                if [ "$rc" = 0 ] && [ "${ran:-0}" = 1 ]; then pass=$((pass + 1))
+                else fail=$((fail + 1)); { echo "--- $s $who rep $i rc=$rc ran=$ran"; grep -nE 'panicked at|suite\.rs:[0-9]+|FAILED|error' rep.log | head -n 12 || :; } >>"fails-$s-$who.txt"; fi
+              done
+              echo "$s $who $pass/$REPS passed ($fail failed)" | tee -a reps.txt
+            done
+            rc=0; env RUST_BACKTRACE=1 "./suite-$s" --test-threads 1 >"full-$s.log" 2>&1 || rc=$?
+            echo "$s full suite (non-root) rc=$rc $(grep -E '^test result:' "full-$s.log" | tail -n 1 || :)" | tee -a reps.txt
+          done
+          { echo "### reps"; cat reps.txt; for f in fails-*.txt; do [ -s "$f" ] && { echo "#### $f"; head -n 40 "$f"; }; done; } >> "$GITHUB_STEP_SUMMARY"
+          grep -q "^head root $REPS/$REPS passed" reps.txt && grep -q "^head user $REPS/$REPS passed" reps.txt && grep -q '^head full suite (non-root) rc=0 ' reps.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dnsw-verify
+          path: |
+            out/binaries.txt
+            out/reps.txt
+            out/fails-*.txt
+            out/full-*.log
+            out/build-*.err
+          retention-days: 14
