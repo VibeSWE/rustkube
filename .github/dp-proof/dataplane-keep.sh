@@ -72,7 +72,7 @@ declare -A TAG=([r9_restart_udp_slice_down]="[RC16FC-07-R8-2]" [r9_endpoint_remo
   [r9x_extip_port_eq_other_nodeport_live_kept]="[RC16FC-07-R9-1]"
   [r56_large_first_sync]="[RC16FC-07-R10-3]" [r56_large_readyz]="[RC16FC-07-R10-3]" [r56_large_stop]="[RC16FC-07-R10-3]"
   [r9_r10_shared_np_extip_withdrawn_live]="[RC16FC-07-R10-1]" [r9_r10_np_no_serving_entry_live]="[RC16FC-07-R10-2]"
-  [r11_nonlocal_extip_last_endpoint_withdrawn_cleared]="[RC16FC-07-R10-1]" [r9_r10_local_shared_np_extip_withdrawn_live]="[RC16FC-07-R10-1]"
+  [r11_nonlocal_extip_last_endpoint_withdrawn_cleared]="[RC16FC-07-R10-1]" [r9_r10_local_shared_np_extip_withdrawn_live]="[FC07-USER-SVCPROT]"
   [r12_r11_1_pna_dr_first_udp]="[RC16FC-07-R11-1]" [r12_r11_1_pna_dr_first_tcp]="[RC16FC-07-R11-1]" [r12_r11_1_pna_rep_first_udp]="[RC16FC-07-R11-1]"
   [r12_r11_1_pna_rep_first_tcp]="[RC16FC-07-R11-1]" [r12_r9_1_extip_agent_live_kept]="[RC16FC-07-R9-1]" [r12_r9_1_lb_agent_live_kept]="[RC16FC-07-R9-1]"
   [r12_r9_1_extip_server_live_kept]="[RC16FC-07-R9-1]" [r12_r9_1_lb_server_live_kept]="[RC16FC-07-R9-1]"
@@ -81,8 +81,12 @@ declare -A TAG=([r9_restart_udp_slice_down]="[RC16FC-07-R8-2]" [r9_endpoint_remo
   [r13b_2_itp_local_fallback_no_external_shield]="[RC16FC-07-R13-1]" [r13b_3_etp_local_fallback_shields_only_its_vip]="[RC16FC-07-R13-1]"
   [r13b_nodeport_flow_not_shielded_by_extip]="[RC16FC-07-R13-1]")
 GUARDS=" r9_restart_no_udp_slice_down r9_service_only_change_live r9_service_emptied_down udp_reject_vip_nodeport_collision udp_disable_reenable_reconciles live_anchor_death_removes agent_fake_runtime_proxy_removes server_stop_runtime_removes rollback_rc16_proxy_off rollback_rc16_proxy_on_after_reboot "
+# r13c (coordinator 2026-12-15): the local shared-NodePort ExternalIP case ties to the user's Service-protection decision:
+# reported INFO, never counted
+INFO_IDS=" r9_r10_local_shared_np_extip_withdrawn_live "
 case_line() { # id PASS|FAIL text; with CASE_INFO set (the superseded r7/r8 semantics) the line is INFO, never counted
   local t="${TAG[$1]:-[parity]}"; [ "${GUARDS/ $1 /}" != "$GUARDS" ] && t="[parity] guard"
+  if [ "${INFO_IDS/ $1 /}" != "$INFO_IDS" ]; then echo "CASE ${1}_info INFO $t (would-be $2): ${*:3}" | tee -a "$O/cases.txt"; return; fi
   if [ -n "${CASE_INFO:-}" ]; then echo "CASE ${1}_info INFO (would-be $2; $CASE_INFO): ${*:3}"; else echo "CASE $1 $2 $t ${*:3}"; fi | tee -a "$O/cases.txt"; }
 die() { log "SETUP FAILED: $*"; exit 4; }
 SSHO=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15)
