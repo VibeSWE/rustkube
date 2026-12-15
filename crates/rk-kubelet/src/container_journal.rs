@@ -8,11 +8,13 @@
 //! only **advances**:
 //!
 //! * the attempt number never decreases;
-//! * a runtime record or a published status advances an entry only with
-//!   positive evidence: a newer attempt ([`Entry::observe`]), or a later
-//!   state of the same attempt and container id (intent → running → exited,
-//!   or a real exit replacing the recovery guess). Older or equal evidence
-//!   never replaces it;
+//! * only a runtime record advances an entry, and only with positive
+//!   evidence: a newer attempt ([`Entry::observe`]), or a later state of the
+//!   same attempt and container id (intent → running → exited, or a real
+//!   exit replacing the recovery guess). Older or equal evidence never
+//!   replaces it. A published API status is never evidence (F-340 r5): it
+//!   is a rendering input, and seeds only a [`Entry::held`] entry while the
+//!   pod has no journal (see `PodWorker::seed_uninitialized`);
 //! * log file counts are never evidence (only a floor for the next attempt
 //!   number, decided by the caller);
 //! * on recovery, an attempt still recorded as intended or running that the
@@ -23,6 +25,17 @@
 //! ([`Entry::intend`]) and before every stop or teardown
 //! ([`Entry::mark_replace`]); a stopped running attempt keeps its
 //! replacement obligation when its real exit is merged.
+//!
+//! **Simplification on file (post-rc17; coordinator ruling r5 (3)):**
+//! rustkube-rt already keeps its container records in a durable event
+//! journal with a boot-id rule, but in its run directory, which a reboot
+//! clears — the only reason this journal must stand in for the runtime's
+//! records. Keeping those container records (not sandbox pins) in rt's
+//! persistent state directory, with containerd's boot rule (a running
+//! container of an earlier boot reads exited `255` / `Unknown`, completed
+//! exits kept), would let the kubelet decide from the runtime listing as
+//! upstream does, and most of this journal (held seeds, the inventory
+//! marker, recovery) would go, leaving intent-before-create. Not in rc17.
 //!
 //! **Rollback contract (F340-R3-14):** the journal can be the only record
 //! that a container completed, and a kubelet older than rc17 ignores it: an
@@ -38,7 +51,8 @@
 //! ```
 //!
 //! `kind`: `i` init, `a` app, `e` ephemeral. `flags`: any of `r` (replace),
-//! `f` (forced replace), `h` (held), `s` (current from the published status). `phase`: `i`
+//! `f` (forced replace), `h` (held); an `s` written by an unreleased r4
+//! build is read and dropped. `phase`: `i`
 //! intent, `r` running, `x` exited, `u` unknown. A legacy line (the r2
 //! container record: name, id, attempt, started, code, signal, finished,
 //! killed, held, reason) reads as an exited app attempt.
@@ -155,11 +169,11 @@ pub struct Entry {
     /// `RestartContainer` resize, a container in the CRI unknown state;
     /// F-303 replaces an unconfined adopted one). Implies [`Self::replace`].
     pub forced: bool,
-    /// Its history is uncertain (a damaged journal): not run again unless
-    /// `restartPolicy: Always`.
+    /// Seeded from the published status while the pod had no journal (an
+    /// earlier release's pod, a damaged journal): its current attempt is
+    /// not run again unless the container always restarts, until the
+    /// runtime's own record of it, or a newer attempt, replaces the seed.
     pub held: bool,
-    /// [`Self::current`] rests on the published status alone.
-    pub from_status: bool,
 }
 
 /// `s` cut to at most [`MAX_REASON`] bytes on a character boundary.
@@ -174,7 +188,7 @@ fn bounded(s: &str) -> String {
 impl Entry {
     /// A new entry from its first evidence.
     #[must_use]
-    pub fn first(name: &str, kind: Kind, o: &Observed, from_status: bool) -> Self {
+    pub fn first(name: &str, kind: Kind, o: &Observed) -> Self {
         Self {
             name: name.to_owned(),
             kind,
@@ -183,18 +197,17 @@ impl Entry {
             replace: false,
             forced: false,
             held: false,
-            from_status,
         }
     }
 
-    /// Advances the entry with a runtime record or a published status of
-    /// one attempt; `true` if it changed. A newer attempt replaces the
-    /// current one (which becomes `last` when it had exited); the same
-    /// attempt and id advance its state (intent → running → exited; a real
-    /// exit replaces the recovery guess, the runtime's exit replaces one
-    /// taken from the published status, a running observation revives it).
+    /// Advances the entry with a runtime record of one attempt; `true` if
+    /// it changed. A newer attempt replaces the current one (which becomes
+    /// `last` when it had exited); the same attempt and id advance its state
+    /// (intent → running → exited; a real exit replaces the recovery guess,
+    /// a running observation revives it). The runtime's record of a
+    /// [`Self::held`] seed replaces the seed whole and ends the hold.
     /// Anything older, or another id, changes nothing.
-    pub fn observe(&mut self, o: &Observed, from_status: bool) -> bool {
+    pub fn observe(&mut self, o: &Observed) -> bool {
         let cur = &self.current;
         if o.attempt > cur.attempt {
             let old = core::mem::replace(&mut self.current, attempt_of(o));
@@ -204,44 +217,38 @@ impl Entry {
             self.replace = false;
             self.forced = false;
             self.held = false;
-            self.from_status = from_status;
             return true;
         }
         if o.attempt < cur.attempt || o.id != cur.id {
             return false;
         }
-        // The runtime's own record of the attempt is positive evidence: a
-        // hold that rested on the published status alone ends.
-        let unheld = !from_status && core::mem::take(&mut self.held);
-        // F340-R3-3: an exit taken from the published status is replaced
-        // by the runtime's own record of the same attempt.
-        let status_exit = self.from_status && !from_status && o.phase == Phase::Exited;
-        let advance = match (cur.phase, o.phase) {
-            (Phase::Exited, Phase::Exited | Phase::Running) => cur.synthetic || status_exit,
-            (Phase::Exited, _) | (Phase::Running, Phase::Unknown) => false,
-            (Phase::Unknown, Phase::Running) => true,
-            (c, n) => n > c,
-        };
+        let seed = core::mem::take(&mut self.held);
+        let advance = seed
+            || match (cur.phase, o.phase) {
+                (Phase::Exited, Phase::Exited | Phase::Running) => cur.synthetic,
+                (Phase::Exited, _) | (Phase::Running, Phase::Unknown) => false,
+                (Phase::Unknown, Phase::Running) => true,
+                (c, n) => n > c,
+            };
         if !advance {
-            return unheld;
+            return false;
         }
         let mut next = attempt_of(o);
         if next.started_ns == 0 {
             next.started_ns = cur.started_ns;
         }
         self.current = next;
-        self.from_status = from_status;
         true
     }
 
-    /// The published `lastState.terminated` of this container, as `last`
-    /// when none is known yet; `true` if it changed.
-    pub fn observe_last(&mut self, t: &Observed) -> bool {
-        if self.last.is_some() || t.phase != Phase::Exited || t.attempt >= self.current.attempt {
-            return false;
-        }
-        self.last = Some(attempt_of(t));
-        true
+    /// A held seed (F-340 r5, `PodWorker::seed_uninitialized`): attempt
+    /// `o` of a container the runtime holds no record of, taken from the
+    /// published status while the pod had no journal.
+    #[must_use]
+    pub fn held_seed(name: &str, kind: Kind, o: &Observed) -> Self {
+        let mut e = Self::first(name, kind, o);
+        e.held = true;
+        e
     }
 
     /// Recovery: the runtime holds no record of the current attempt (nor a
@@ -280,7 +287,7 @@ impl Entry {
             id: id.to_owned(),
             ..Observed::default()
         };
-        self.observe(&o, false)
+        self.observe(&o)
     }
 
     /// The kubelet is about to stop the current attempt (teardown, kill for
@@ -384,12 +391,7 @@ pub fn encode(e: &Entry) -> String {
         Kind::Ephemeral => "e",
     };
     let mut flags = String::new();
-    for (on, c) in [
-        (e.replace, 'r'),
-        (e.forced, 'f'),
-        (e.held, 'h'),
-        (e.from_status, 's'),
-    ] {
+    for (on, c) in [(e.replace, 'r'), (e.forced, 'f'), (e.held, 'h')] {
         if on {
             flags.push(c);
         }
@@ -481,7 +483,6 @@ fn decode_legacy(line: &str) -> Option<Entry> {
         replace,
         forced: false,
         held,
-        from_status: held,
     })
 }
 
@@ -518,7 +519,6 @@ pub fn decode(line: &str) -> Option<Entry> {
         replace: flags.contains('r') || flags.contains('f'),
         forced: flags.contains('f'),
         held: flags.contains('h'),
-        from_status: flags.contains('s'),
     };
     (!entry.name.is_empty()).then_some(entry)
 }
@@ -558,12 +558,12 @@ mod tests {
 
     #[test]
     fn f340_r3_6_a_forced_replacement_survives_the_exit_and_a_reload() {
-        let mut e = Entry::first("a", Kind::App, &obs(1, Phase::Running, None), false);
+        let mut e = Entry::first("a", Kind::App, &obs(1, Phase::Running, None));
         assert!(e.mark_replace(false));
         assert!(e.mark_replace(true), "forced upgrades a plain replacement");
         assert!(!e.mark_replace(false) && !e.mark_replace(true));
         // A clean exit on the stop keeps it, and so does a reload.
-        assert!(e.observe(&obs(1, Phase::Exited, Some(0)), false));
+        assert!(e.observe(&obs(1, Phase::Exited, Some(0))));
         let mut back = decode(&encode(&e)).expect("decodes");
         assert!(back.replace && back.forced);
         // An exited attempt is never marked; a new attempt owes nothing.
@@ -577,28 +577,28 @@ mod tests {
 
     #[test]
     fn only_newer_evidence_advances_and_the_attempt_never_decreases() {
-        let mut e = Entry::first("a", Kind::App, &obs(1, Phase::Running, None), false);
+        let mut e = Entry::first("a", Kind::App, &obs(1, Phase::Running, None));
         assert!(e.mark_replace(false));
         // Its real exit after the stop keeps the replacement obligation.
-        assert!(e.observe(&obs(1, Phase::Exited, Some(0)), false));
+        assert!(e.observe(&obs(1, Phase::Exited, Some(0))));
         assert!(e.replace && e.current.exit.as_ref().unwrap().code == 0);
         // Stale snapshots (older attempt, or the same attempt still running)
         // change nothing.
-        assert!(!e.observe(&obs(0, Phase::Exited, Some(1)), false));
-        assert!(!e.observe(&obs(1, Phase::Running, None), true));
+        assert!(!e.observe(&obs(0, Phase::Exited, Some(1))));
+        assert!(!e.observe(&obs(1, Phase::Running, None)));
         assert!(!e.intend(1, "k1-a-1"));
         assert_eq!(e.current.attempt, 1);
         // A proven newer attempt advances; the exited one is `last`.
         assert!(e.intend(2, "k1-a-2"));
         assert!(!e.replace && e.current.phase == Phase::Intent);
         assert_eq!(e.last.as_ref().unwrap().attempt, 1);
-        assert!(e.observe(&obs(2, Phase::Running, None), false));
-        assert!(!e.observe(&obs(2, Phase::Intent, None), false));
+        assert!(e.observe(&obs(2, Phase::Running, None)));
+        assert!(!e.observe(&obs(2, Phase::Intent, None)));
     }
 
     #[test]
     fn recovery_is_255_unknown_and_a_real_exit_replaces_it() {
-        let mut e = Entry::first("a", Kind::App, &obs(0, Phase::Intent, None), false);
+        let mut e = Entry::first("a", Kind::App, &obs(0, Phase::Intent, None));
         assert!(e.recover_lost(7));
         let x = e.current.exit.clone().unwrap();
         assert_eq!(
@@ -606,21 +606,26 @@ mod tests {
             (255, "Unknown", 7)
         );
         assert!(!e.recover_lost(8), "an exit is never recovered again");
-        assert!(e.observe(&obs(0, Phase::Exited, Some(0)), true));
-        assert!(!e.current.synthetic && e.from_status);
-        // F340-R3-3: the runtime's own exit replaces one taken from the
-        // published status; after that, real exits are final.
-        assert!(e.observe(&obs(0, Phase::Exited, Some(1)), false));
-        assert!(!e.from_status && e.current.exit.as_ref().unwrap().code == 1);
+        assert!(e.observe(&obs(0, Phase::Exited, Some(1))));
+        assert!(!e.current.synthetic && e.current.exit.as_ref().unwrap().code == 1);
         assert!(
-            !e.observe(&obs(0, Phase::Exited, Some(2)), false),
+            !e.observe(&obs(0, Phase::Exited, Some(2))),
             "real exits are final"
         );
+        // F-340 r5: the runtime's record of a held seed replaces it whole
+        // (even an earlier state) and ends the hold.
+        let mut seed = Entry::held_seed("a", Kind::App, &obs(0, Phase::Exited, Some(0)));
+        assert!(seed.held);
+        let mut other = obs(0, Phase::Running, None);
+        other.id = "other".to_owned();
+        assert!(!seed.observe(&other), "another id is no evidence");
+        assert!(seed.observe(&obs(0, Phase::Intent, None)));
+        assert!(!seed.held && seed.current.phase == Phase::Intent);
     }
 
     #[test]
     fn lines_round_trip_and_legacy_records_read_as_exited() {
-        let mut e = Entry::first("n\tme", Kind::Init, &obs(3, Phase::Exited, Some(2)), true);
+        let mut e = Entry::first("n\tme", Kind::Init, &obs(3, Phase::Exited, Some(2)));
         e.last = Some(attempt_of(&obs(2, Phase::Exited, Some(1))));
         e.replace = true;
         e.held = true;
@@ -628,7 +633,7 @@ mod tests {
         let line = encode(&e);
         assert!(!line.contains('\n'));
         assert_eq!(decode(&line), Some(e.clone()));
-        let mut bare = Entry::first("b", Kind::Ephemeral, &obs(0, Phase::Running, None), false);
+        let mut bare = Entry::first("b", Kind::Ephemeral, &obs(0, Phase::Running, None));
         bare.current.synthetic = true;
         assert_eq!(decode(&encode(&bare)), Some(bare));
         let legacy = decode("a\tid\t3\t5\t1\t0\t9\t1\t0\tError").unwrap();
@@ -648,6 +653,6 @@ mod tests {
     }
 
     fn bare_entry(name: &str) -> Entry {
-        Entry::first(name, Kind::App, &obs(0, Phase::Exited, Some(0)), false)
+        Entry::first(name, Kind::App, &obs(0, Phase::Exited, Some(0)))
     }
 }
