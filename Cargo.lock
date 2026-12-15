@@ -2671,6 +2671,7 @@ dependencies = [
  "rk-controller-manager",
  "rk-crd",
  "rk-csi-local",
+ "rk-csi-node",
  "rk-informer",
  "rk-kubelet",
  "rk-kubelet-streaming",
