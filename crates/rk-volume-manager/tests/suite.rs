@@ -1653,7 +1653,11 @@ async fn stock_kubelet_pv_named_directory_with_pod_alias() {
     assert!(mounts.0.mount_points().contains(&target));
 
     let report = mgr.reconstruct().await.unwrap();
-    assert_eq!(report.foreign_records, vec![dir.clone()], "{report:?}");
+    assert_eq!(
+        report.foreign_records,
+        std::slice::from_ref(&dir),
+        "{report:?}"
+    );
     let spec = VolumeSpec::Csi(csi_spec("stock.csi", "h-123", "pvc-123"));
     let mut web = pod("web-0").with_volume("app-data", spec);
     web.runtime_use = RuntimeUse::InUse;
@@ -1967,7 +1971,11 @@ async fn a_foreign_format_record_is_held_whole_never_adopted() {
     for round in 0..2 {
         let mgr = manager(&root, backend.clone(), &mounts);
         let report = mgr.reconstruct().await.unwrap();
-        assert_eq!(report.foreign_records, [gdir.clone()], "round {round}");
+        assert_eq!(
+            report.foreign_records,
+            std::slice::from_ref(&gdir),
+            "round {round}"
+        );
         let st = mgr.volume_status(&key).expect("held volume");
         let held = st.held.clone().unwrap_or_default();
         assert!(

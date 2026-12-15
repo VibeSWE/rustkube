@@ -3848,7 +3848,7 @@ async fn csi_bridge_r10_volumes_in_use_never_shrinks_before_reconstruction_compl
     assert_eq!(status_sync(&b, &vm).await, None);
     assert_eq!(
         stored_in_use(&b).await,
-        [unique.clone()],
+        std::slice::from_ref(&unique),
         "converged to the reconstructed report"
     );
     Bridge::unpublish_direct(&csi2, &u).await;
@@ -3907,7 +3907,8 @@ async fn csi_bridge_r10_an_attachable_volume_is_staged_only_once_reported_in_use
     );
     // Reported, but detached at dispatch: still no stage.
     set_attachment(&b, &va, false, "1").await;
-    b.node_csi.mark_volumes_reported_in_use(&[unique.clone()]);
+    b.node_csi
+        .mark_volumes_reported_in_use(std::slice::from_ref(&unique));
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(
         called(mock, "NodeStageVolume", "h-aiu"),
