@@ -1,0 +1,153 @@
+# pr52-proof: release-binary negative/positive pair for the PR #52 audit2 fixes (CSI token safety, unused claims,
+# inline teardown across restart, portable clone quiescence / fidelity / durability). Landing evidence only: never
+# qualifying, never recorded against an RC manifest. Cases + ids: .github/pr52-proof/proof.sh; PR52_CASES in params.env
+# selects cases (empty = all) and the verdict ignores unselected rows; PR52_LABEL (e.g. DESIGN-EVIDENCE) is printed in
+# the verdict header and on every case line.
+name: pr52-proof
+on:
+  push:
+    branches: ["t3/pr52-proof-gha-r1", "t3/pr52-proof-gha-design-r1"]
+permissions:
+  contents: read
+concurrency:
+  group: pr52-proof-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [neg, pos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+      - uses: actions/checkout@v4
+        with:
+          path: wf
+      - name: Params
+        id: p
+        run: |
+          set -euo pipefail
+          . wf/.github/pr52-proof/params.env
+          S=${{ matrix.side }}; S=${S^^}
+          c=${S}_COMMIT; h=${S}_SHA256
+          [[ "${!c}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::${c} is not a 40-hex commit (held params?)"; exit 1; }
+          { echo "commit=${!c}"; echo "sha=${!h}"; echo "rustc=$RC_RUSTC"; echo "gcc=$RC_GCC"; } >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.p.outputs.commit }}
+          path: src
+      - name: RC toolchain (as root, CARGO_HOME=/root/.cargo, pinned GCC 13 revision)
+        run: |
+          set -euo pipefail
+          G='${{ steps.p.outputs.gcc }}'
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list; sudo apt-get update -qq || true
+          sudo apt-get install -y -qq protobuf-compiler gcc-13=$G gcc-13-x86-64-linux-gnu=$G libgcc-13-dev=$G >/dev/null
+          for p in gcc-13 gcc-13-x86-64-linux-gnu libgcc-13-dev; do got=$(dpkg-query -W -f='${Version}' $p); [ "$got" = "$G" ] || { echo "GCC pin not applied: $p $got"; exit 1; }; done; echo "GCC pin OK $G"
+          curl -sSf https://sh.rustup.rs | sudo -H sh -s -- -y -q --profile minimal --default-toolchain '${{ steps.p.outputs.rustc }}'
+      - name: Release build (rustkube, --locked, clean env)
+        run: |
+          set -euo pipefail
+          cd src; [ "$(git rev-parse HEAD)" = "${{ steps.p.outputs.commit }}" ]
+          sudo -H env -i HOME=/root PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            CARGO_INCREMENTAL=0 cargo build --locked --release -p rustkube --bin rustkube
+          mkdir -p ../kit; cp target/release/rustkube ../kit/rustkube
+          got=$(sha256sum ../kit/rustkube | cut -c1-64); want='${{ steps.p.outputs.sha }}'
+          echo "### ${{ matrix.side }}: ${{ steps.p.outputs.commit }} -> $got" >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$want" ] && [ "$got" != "$want" ]; then echo "NOT REPRODUCIBLE: built $got, want $want"; exit 1; fi
+          echo "$got  rustkube" > ../kit/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rk-pr52-${{ matrix.side }}
+          path: kit
+          retention-days: 7
+  proof:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [neg, pos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: wf
+      - uses: actions/download-artifact@v4
+        with:
+          name: rk-pr52-${{ matrix.side }}
+          path: dl
+      - name: Stage bytes + multicall aliases
+        run: |
+          set -euo pipefail
+          (cd dl && sha256sum -c SHA256SUMS)
+          sudo install -d -m 0755 /opt/rkp52/bin; sudo install -m 0755 dl/rustkube /opt/rkp52/bin/
+          for a in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do sudo ln -sfn rustkube /opt/rkp52/bin/$a; done
+      - name: PR #52 proof (root)
+        run: |
+          set +e -uo pipefail
+          sudo bash wf/.github/pr52-proof/proof.sh /opt/rkp52/bin ${{ matrix.side }} "$PWD/out"
+          rc=$?; sudo chown -R "$(id -u)" out 2>/dev/null
+          { echo "### ${{ matrix.side }} rc=$rc"; cat out/cases.txt 2>/dev/null; } >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr52-proof-${{ matrix.side }}
+          path: out
+          retention-days: 14
+  verdict:
+    needs: [proof]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: wf
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pr52-proof-*
+          path: res
+      - name: Pair verdict (audit2 ids; selected cases only)
+        run: |
+          set -uo pipefail
+          . wf/.github/pr52-proof/params.env
+          PR52_CASES="${PR52_CASES:-}" PR52_LABEL="${PR52_LABEL:-}" python3 -I - res <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import os, re, sys
+          r = sys.argv[1]
+          want = set(os.environ.get("PR52_CASES", "").split())
+          label = os.environ.get("PR52_LABEL", "")
+          key = re.compile(r"^pr52_(a2_\d{2}(?:_r2_\d{2})?)_")
+          def load(p):
+              d = {}
+              try:
+                  for l in open(p, encoding="utf-8", errors="replace"):
+                      f = l.split(None, 4)
+                      if len(f) >= 3 and f[0] == "CASE":
+                          m = key.match(f[1])
+                          if want and (not m or m.group(1) not in want):
+                              continue
+                          d[f[1]] = (f[2], f[3] if len(f) > 3 and f[3].startswith("[") else "")
+              except OSError:
+                  pass
+              return d
+          neg, pos = load(f"{r}/pr52-proof-neg/cases.txt"), load(f"{r}/pr52-proof-pos/cases.txt")
+          if label:
+              print(f"## {label} -- not citable (cases: {' '.join(sorted(want)) or 'all'})\n")
+          print("| case | audit2 id | neg | pos | pair |\n|---|---|---|---|---|")
+          bad = 0
+          for c in sorted(set(neg) | set(pos)):
+              n, p = neg.get(c, ("-", ""))[0], pos.get(c, ("-", ""))[0]
+              t = pos.get(c, neg.get(c, ("", "")))[1]
+              if n == "INFO" or p == "INFO":
+                  v = "INFO (not counted)"
+              elif c.endswith("_posonly"):
+                  v = "POSITIVE-ONLY (non-discriminating)" if p == "PASS" else "POS FAIL"
+              else:
+                  v = "PROVEN" if (p == "PASS" and n == "FAIL") else ("NOT DISCRIMINATING" if p == "PASS" else "POS FAIL")
+                  bad += p != "PASS"
+              print(f"| {c} | {t} | {n} | {p} | {v} |")
+          sys.exit(1 if bad or not pos else 0)
+          PY
