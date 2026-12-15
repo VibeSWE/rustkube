@@ -7280,7 +7280,7 @@ impl<E: KubeletEnv> Worker<E> {
         // (`pod_workers.go:1288-1295`), so neither `generateAPIPodStatus`
         // (`kubelet.go:2108`) nor `SetPodStatus` (`:2122`, `:2135`) runs: a
         // status with its history erased is never published.
-        let groups = self.list_groups().await?;
+        let groups = self.list_groups().await.unwrap_or_default();
         if self.st.journal_ready {
             // F-340 rule 1: the listing behind this status is merged into
             // the journal (and fsynced) before the status is built.
