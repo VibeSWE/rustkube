@@ -37,7 +37,7 @@ use crate::error::{ApiError, ApiResult, gr};
 use crate::kind::{ApiKind, label_lookup};
 use crate::pipeline::{
     ApiPipeline, ClientOptions, MAX_RETRIES, PatchRetry, UpdateMode, WriteOpts,
-    check_preconditions, encode_stored, qr, rv_string,
+    check_preconditions, encode_stored, qr, rv_string, validate_delete_options,
 };
 use crate::registry;
 
@@ -73,6 +73,21 @@ fn propagate_dry_run(ev: &mut Eviction, query: Vec<String>) -> ApiResult<DeleteO
         )));
     }
     Ok(d.clone())
+}
+
+/// Validates the effective [`DeleteOptions`] of an eviction before any Pod or
+/// PDB storage write. Eviction always pins the target Pod's UID and
+/// `resourceVersion` on the inner delete, so options incompatible with
+/// `.preconditions` (such as
+/// `ignoreStoreReadErrorWithClusterBreakingPotential`) are rejected up front
+/// rather than after decrementing a PDB or marking the Pod.
+fn validate_effective_eviction_delete_options(orig: &DeleteOptions) -> ApiResult<()> {
+    if orig.preconditions.is_some() {
+        return validate_delete_options(orig);
+    }
+    let mut effective = orig.clone();
+    effective.preconditions = Some(Box::new(Preconditions::default()));
+    validate_delete_options(&effective)
 }
 
 /// Applies an admitted `Binding` to `old` Pod (preconditions, node assignment,
@@ -796,6 +811,7 @@ impl<S: KvStore> ApiPipeline<S> {
         }
         let mut orig = propagate_dry_run(&mut ev, query_dry_run(w))?;
         Box::pin(self.admit_eviction_validate(ns, name, &ev, w)).await?;
+        validate_effective_eviction_delete_options(&orig)?;
         let dry_run = !orig.dry_run.is_empty();
         let wo = WriteOpts::new(w.identity, dry_run);
         let user_rv = orig
@@ -1144,5 +1160,48 @@ mod tests {
         assert!(!dra_cleanup_lease_active(&leased("True", t0), expired));
         assert!(!dra_cleanup_lease_active(&leased("True", 0), now));
         assert!(!dra_cleanup_lease_active(&Pod::default(), now));
+    }
+
+    #[test]
+    fn eviction_validates_effective_delete_options_with_injected_preconditions() {
+        let valid = DeleteOptions {
+            propagation_policy: Some("Background".to_owned()),
+            dry_run: vec!["All".to_owned()],
+            ..DeleteOptions::default()
+        };
+        assert!(validate_effective_eviction_delete_options(&valid).is_ok());
+
+        let bogus = DeleteOptions {
+            propagation_policy: Some("Bogus".to_owned()),
+            ..DeleteOptions::default()
+        };
+        let err = validate_effective_eviction_delete_options(&bogus).unwrap_err();
+        assert_eq!(err.code(), 422);
+        assert!(err.message().contains("propagationPolicy"), "{err}");
+
+        let conflicting = DeleteOptions {
+            orphan_dependents: Some(true),
+            propagation_policy: Some("Background".to_owned()),
+            ..DeleteOptions::default()
+        };
+        let err = validate_effective_eviction_delete_options(&conflicting).unwrap_err();
+        assert_eq!(err.code(), 422);
+        assert!(err.message().contains("orphanDependents"), "{err}");
+
+        let bad_dry = DeleteOptions {
+            dry_run: vec!["Bogus".to_owned()],
+            ..DeleteOptions::default()
+        };
+        let err = validate_effective_eviction_delete_options(&bad_dry).unwrap_err();
+        assert_eq!(err.code(), 422);
+        assert!(err.message().contains("dryRun"), "{err}");
+
+        let unsafe_read = DeleteOptions {
+            ignore_store_read_error_with_cluster_breaking_potential: Some(true),
+            ..DeleteOptions::default()
+        };
+        let err = validate_effective_eviction_delete_options(&unsafe_read).unwrap_err();
+        assert_eq!(err.code(), 422);
+        assert!(err.message().contains(".preconditions"), "{err}");
     }
 }
