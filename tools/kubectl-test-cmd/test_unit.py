@@ -170,7 +170,9 @@ class CompareTest(unittest.TestCase):
                                 "run_d_tests": True, "run_e_tests": False}, "")
         self.plan = {"functions": [{"name": f"run_{x}_tests", "junit": f"run_{x}_tests", "shard": "s1"}
                                    for x in "abcde"]}
-        self.devs = json.loads((HERE / "deviations.json").read_text())["deviations"]
+        self.devs = json.loads((HERE / "deviations.json").read_text())["deviations"] + [
+            {"id": "D-TEST-AUTHN", "evidence_re": r"Unauthorized|\b401\b|must be logged in"},
+        ]
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
@@ -183,7 +185,7 @@ class CompareTest(unittest.TestCase):
         self.assertTrue(any("Error in ./test/cmd/b.sh:10" in l for l in rows["run_b_tests"]["evidence"]))
         self.assertTrue(any("InternalError" in l for l in rows["run_b_tests"]["evidence"]))
         self.assertIn("cosmetic?", rows["run_c_tests"]["hints"])
-        self.assertIn("D-AUTHN", rows["run_d_tests"]["hints"])
+        self.assertIn("D-TEST-AUTHN", rows["run_d_tests"]["hints"])
         self.assertEqual(rows["run_e_tests"]["rk"], "missing")
         self.assertEqual(rows["run_e_tests"]["class"], "both-fail")
 

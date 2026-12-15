@@ -709,6 +709,182 @@ pub struct ServerConfig {
     /// [`Self::admission_webhook_client_cert`] (`--admission-webhook-client-key`;
     /// regular file with no group/other permissions).
     pub admission_webhook_client_key: Option<PathBuf>,
+    /// Optional CSV static bearer token file (`--token-auth-file`;
+    /// `token,user,uid[,"group1,group2"]`), matching upstream `kube-apiserver`.
+    pub token_auth_file: Option<PathBuf>,
+    /// Extra PEM client CA certificate bundles (`--client-ca-file`, repeatable)
+    /// trusted alongside the cluster root CA for mTLS client-certificate
+    /// authentication.
+    pub extra_client_ca_files: Vec<PathBuf>,
+    /// Admission plugins explicitly enabled (`--enable-admission-plugins`).
+    pub enable_admission_plugins: Vec<String>,
+    /// Admission plugins explicitly disabled (`--disable-admission-plugins`;
+    /// takes precedence over `--enable-admission-plugins`, matching upstream).
+    pub disable_admission_plugins: Vec<String>,
+    /// Ordered external authorization modes (`--authorization-mode`; empty
+    /// defaults to `[Node, RBAC]`).
+    pub authorization_modes: Vec<AuthorizationMode>,
+}
+
+/// Upstream `--authorization-mode` choices supported on the external API listener.
+///
+/// Default when omitted is `[AuthorizationMode::Node, AuthorizationMode::Rbac]`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum AuthorizationMode {
+    /// Node-scoped authorizer (`Node`).
+    Node,
+    /// Live RBAC authorizer (`RBAC`).
+    Rbac,
+    /// Unconditionally allow requests not previously denied (`AlwaysAllow`).
+    AlwaysAllow,
+    /// Unconditionally deny requests not previously allowed (`AlwaysDeny`).
+    AlwaysDeny,
+}
+
+/// Default `--authorization-mode` list (`Node,RBAC`).
+pub const DEFAULT_AUTHORIZATION_MODES: [AuthorizationMode; 2] =
+    [AuthorizationMode::Node, AuthorizationMode::Rbac];
+
+impl AuthorizationMode {
+    /// Upstream canonical mode name (`Node`, `RBAC`, `AlwaysAllow`, `AlwaysDeny`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Node => "Node",
+            Self::Rbac => "RBAC",
+            Self::AlwaysAllow => "AlwaysAllow",
+            Self::AlwaysDeny => "AlwaysDeny",
+        }
+    }
+}
+
+impl fmt::Display for AuthorizationMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AuthorizationMode {
+    type Err = ServerError;
+
+    fn from_str(s: &str) -> Result<Self, ServerError> {
+        match s {
+            "Node" => Ok(Self::Node),
+            "RBAC" => Ok(Self::Rbac),
+            "AlwaysAllow" => Ok(Self::AlwaysAllow),
+            "AlwaysDeny" => Ok(Self::AlwaysDeny),
+            _ => Err(err_config(format!(
+                "invalid --authorization-mode {s:?}: expected Node, RBAC, AlwaysAllow, or AlwaysDeny"
+            ))),
+        }
+    }
+}
+
+/// Which dynamic `admissionregistration.k8s.io/v1` families are active on the
+/// external API pipeline (controlled via `--enable-admission-plugins` /
+/// `--disable-admission-plugins`; all enabled by default).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DynamicAdmissionMask {
+    /// `MutatingAdmissionWebhook`.
+    pub mutating_webhooks: bool,
+    /// `ValidatingAdmissionWebhook`.
+    pub validating_webhooks: bool,
+    /// `MutatingAdmissionPolicy`.
+    pub mutating_policies: bool,
+    /// `ValidatingAdmissionPolicy`.
+    pub validating_policies: bool,
+}
+
+impl DynamicAdmissionMask {
+    /// Default mask with every dynamic admission family enabled.
+    #[must_use]
+    pub const fn all_enabled() -> Self {
+        Self {
+            mutating_webhooks: true,
+            validating_webhooks: true,
+            mutating_policies: true,
+            validating_policies: true,
+        }
+    }
+}
+
+impl Default for DynamicAdmissionMask {
+    fn default() -> Self {
+        Self::all_enabled()
+    }
+}
+
+/// Resolves a Kubernetes admission plugin name to either a compiled-in
+/// [`rk_admission::BuiltinPlugin`] or one of the four dynamic admission
+/// registration plugins.
+enum AdmissionPluginName {
+    Builtin(rk_admission::BuiltinPlugin),
+    MutatingWebhook,
+    ValidatingWebhook,
+    MutatingPolicy,
+    ValidatingPolicy,
+}
+
+fn parse_admission_plugin_name(name: &str) -> Result<AdmissionPluginName, ServerError> {
+    match name {
+        "NamespaceLifecycle" => Ok(AdmissionPluginName::Builtin(
+            rk_admission::BuiltinPlugin::NamespaceLifecycle,
+        )),
+        "LimitRanger" => Ok(AdmissionPluginName::Builtin(
+            rk_admission::BuiltinPlugin::LimitRanger,
+        )),
+        "ServiceAccount" => Ok(AdmissionPluginName::Builtin(
+            rk_admission::BuiltinPlugin::ServiceAccount,
+        )),
+        "TaintNodesByCondition" => Ok(AdmissionPluginName::Builtin(
+            rk_admission::BuiltinPlugin::TaintNodesByCondition,
+        )),
+        "Priority" => Ok(AdmissionPluginName::Builtin(
+            rk_admission::BuiltinPlugin::Priority,
+        )),
+        "DefaultTolerationSeconds" => Ok(AdmissionPluginName::Builtin(
+            rk_admission::BuiltinPlugin::DefaultTolerationSeconds,
+        )),
+        "NodeRestriction" => Ok(AdmissionPluginName::Builtin(
+            rk_admission::BuiltinPlugin::NodeRestriction,
+        )),
+        "StorageObjectInUseProtection" => Ok(AdmissionPluginName::Builtin(
+            rk_admission::BuiltinPlugin::StorageObjectInUseProtection,
+        )),
+        "DefaultStorageClass" => Ok(AdmissionPluginName::Builtin(
+            rk_admission::BuiltinPlugin::DefaultStorageClass,
+        )),
+        "PersistentVolumeClaimResize" => Ok(AdmissionPluginName::Builtin(
+            rk_admission::BuiltinPlugin::PersistentVolumeClaimResize,
+        )),
+        "RuntimeClass" => Ok(AdmissionPluginName::Builtin(
+            rk_admission::BuiltinPlugin::RuntimeClass,
+        )),
+        "CertificateSubjectRestriction" => Ok(AdmissionPluginName::Builtin(
+            rk_admission::BuiltinPlugin::CertificateSubjectRestriction,
+        )),
+        "DefaultIngressClass" => Ok(AdmissionPluginName::Builtin(
+            rk_admission::BuiltinPlugin::DefaultIngressClass,
+        )),
+        "PodSecurity" => Ok(AdmissionPluginName::Builtin(
+            rk_admission::BuiltinPlugin::PodSecurity,
+        )),
+        "ResourceQuota" => Ok(AdmissionPluginName::Builtin(
+            rk_admission::BuiltinPlugin::ResourceQuota,
+        )),
+        "MutatingAdmissionWebhook" => Ok(AdmissionPluginName::MutatingWebhook),
+        "ValidatingAdmissionWebhook" => Ok(AdmissionPluginName::ValidatingWebhook),
+        "MutatingAdmissionPolicy" => Ok(AdmissionPluginName::MutatingPolicy),
+        "ValidatingAdmissionPolicy" => Ok(AdmissionPluginName::ValidatingPolicy),
+        _ => Err(err_config(format!(
+            "unknown admission plugin {name:?}: expected one of NamespaceLifecycle, LimitRanger, \
+             ServiceAccount, TaintNodesByCondition, Priority, DefaultTolerationSeconds, \
+             NodeRestriction, StorageObjectInUseProtection, DefaultStorageClass, \
+             PersistentVolumeClaimResize, RuntimeClass, CertificateSubjectRestriction, \
+             DefaultIngressClass, PodSecurity, ResourceQuota, MutatingAdmissionWebhook, \
+             ValidatingAdmissionWebhook, MutatingAdmissionPolicy, ValidatingAdmissionPolicy"
+        ))),
+    }
 }
 
 /// Optional explicit node resource capacity and reservation overrides applied
@@ -992,6 +1168,11 @@ impl ServerConfig {
             node_resources: NodeResourceOverrides::default(),
             admission_webhook_client_cert: None,
             admission_webhook_client_key: None,
+            token_auth_file: None,
+            extra_client_ca_files: Vec::new(),
+            enable_admission_plugins: Vec::new(),
+            disable_admission_plugins: Vec::new(),
+            authorization_modes: Vec::new(),
         }
     }
 
@@ -1346,7 +1527,65 @@ impl ServerConfig {
                 "--admission-webhook-client-cert and --admission-webhook-client-key must be set together",
             ));
         }
+        self.resolved_admission_config()?;
+        self.validate_authorization_modes()?;
         self.validate_event_ttl()
+    }
+
+    /// Resolves `--enable-admission-plugins` and `--disable-admission-plugins`
+    /// (disable wins over enable, matching upstream `kube-apiserver`) onto the
+    /// default [`rk_admission::AdmissionConfig`] and [`DynamicAdmissionMask`].
+    ///
+    /// # Errors
+    /// [`ServerError`] if any plugin name is unrecognized.
+    pub fn resolved_admission_config(
+        &self,
+    ) -> Result<(rk_admission::AdmissionConfig, DynamicAdmissionMask), ServerError> {
+        let mut cfg = rk_admission::AdmissionConfig::default();
+        if self.psa_exemptions != rk_admission::PodSecurityExemptions::default() {
+            cfg = cfg.with_pod_security_exemptions(self.psa_exemptions.clone());
+        }
+        let mut mask = DynamicAdmissionMask::all_enabled();
+        for name in &self.enable_admission_plugins {
+            match parse_admission_plugin_name(name)? {
+                AdmissionPluginName::Builtin(p) => cfg = cfg.with_plugin(p, true),
+                AdmissionPluginName::MutatingWebhook => mask.mutating_webhooks = true,
+                AdmissionPluginName::ValidatingWebhook => mask.validating_webhooks = true,
+                AdmissionPluginName::MutatingPolicy => mask.mutating_policies = true,
+                AdmissionPluginName::ValidatingPolicy => mask.validating_policies = true,
+            }
+        }
+        for name in &self.disable_admission_plugins {
+            match parse_admission_plugin_name(name)? {
+                AdmissionPluginName::Builtin(p) => cfg = cfg.with_plugin(p, false),
+                AdmissionPluginName::MutatingWebhook => mask.mutating_webhooks = false,
+                AdmissionPluginName::ValidatingWebhook => mask.validating_webhooks = false,
+                AdmissionPluginName::MutatingPolicy => mask.mutating_policies = false,
+                AdmissionPluginName::ValidatingPolicy => mask.validating_policies = false,
+            }
+        }
+        Ok((cfg, mask))
+    }
+
+    /// Effective external `--authorization-mode` list (defaults to `[Node, RBAC]`).
+    #[must_use]
+    pub fn effective_authorization_modes(&self) -> &[AuthorizationMode] {
+        if self.authorization_modes.is_empty() {
+            &DEFAULT_AUTHORIZATION_MODES
+        } else {
+            &self.authorization_modes
+        }
+    }
+
+    fn validate_authorization_modes(&self) -> Result<(), ServerError> {
+        for (i, mode) in self.authorization_modes.iter().enumerate() {
+            if let Some(rest) = self.authorization_modes.get(i + 1..) {
+                if rest.contains(mode) {
+                    return Err(err_config(format!("duplicate --authorization-mode {mode}")));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `--compaction-interval` / `--compaction-retention` range checks and

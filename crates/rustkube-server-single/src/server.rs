@@ -46,14 +46,14 @@ use tokio::task::JoinHandle;
 
 use crate::addons::Addons;
 use crate::admission_sync::{
-    AdmissionLoadOutcome, load_admission_config, run_admission_config_sync,
+    AdmissionLoadOutcome, load_admission_config_with_mask, run_admission_config_sync_with_mask,
 };
 use crate::audit::{AuditSink, AuditingAuthorizer, AuditingLoopback};
 use crate::authz::{
     AuthorizerSet, BootstrapPhaseGate, BootstrapPlan, CORE_CONTROLLERS, CorednsAddonAuthorizer,
     DefaultServiceCidrReconcilerAuthorizer, KubernetesServiceEndpointsAuthorizer,
     KubernetesSliceReconcilerAuthorizer, MARKER_UPGRADE_PENDING, NodeConfigCreateGuard,
-    StartupRbac, USER_CONTROLLER_MANAGER, USER_GARBAGE_COLLECTOR, build_authorizer_full,
+    StartupRbac, USER_CONTROLLER_MANAGER, USER_GARBAGE_COLLECTOR, build_authorizer_with_modes,
     controller_manager_identity, load_rbac_for_startup, load_rbac_snapshot_from_store,
     node_controller_identity, write_bootstrap_marker,
 };
@@ -648,13 +648,14 @@ where
         external: rbac_authz,
         internal_bootstrap: bootstrap_authz,
         node_graph,
-    } = match build_authorizer_full(
+    } = match build_authorizer_with_modes(
         store.clone(),
         config.node_name.clone(),
         Arc::clone(&rbac_syncer_healthy),
         Arc::clone(&bootstrap_reconciled),
         agent_join,
         config.csr_controller_config().is_some(),
+        config.effective_authorization_modes(),
     ) {
         Ok(v) => v,
         Err(e) => {
@@ -717,14 +718,22 @@ where
     // `flowcontrol.apiserver.k8s.io/v1` objects (bootstrap-maintained
     // below) and enforced by the API HTTPS listener.
     let apf = Arc::new(ApfController::with_bootstrap(ApfConfig::default()));
+    let (external_admission_cfg, dynamic_admission_mask) = match config.resolved_admission_config()
+    {
+        Ok(v) => v,
+        Err(e) => {
+            shutdown_store(store).await;
+            return Err(e);
+        }
+    };
     let pipeline = Arc::new_cyclic(|this: &std::sync::Weak<ApiPipeline<St>>| {
         let this = this.clone();
         let health = Arc::clone(&component_health);
-        let mut external = new_pipeline(
+        let mut external = new_pipeline_with_admission(
             &store,
             service_alloc,
             audited_authz,
-            &config.psa_exemptions,
+            external_admission_cfg.clone(),
             config.event_ttl,
         )
         // F-225: the legacy-token last-used stamp is the server's own write;
@@ -965,14 +974,17 @@ where
     //     NO partial snapshot is published and the server boots DEGRADED
     //     (`/readyz` 503) until `run_admission_config_sync` (step 8)
     //     decodes a complete usable snapshot cleanly.
-    let degraded_admission = match load_admission_config(&store, pipeline.as_ref()).await {
-        Ok(AdmissionLoadOutcome::Loaded) => false,
-        Ok(AdmissionLoadOutcome::Corrupt(_)) => true,
-        Err(e) => {
-            shutdown_store(store).await;
-            return Err(err_storage(format!("load admission configuration: {e}")));
-        }
-    };
+    let degraded_admission =
+        match load_admission_config_with_mask(&store, pipeline.as_ref(), dynamic_admission_mask)
+            .await
+        {
+            Ok(AdmissionLoadOutcome::Loaded) => false,
+            Ok(AdmissionLoadOutcome::Corrupt(_)) => true,
+            Err(e) => {
+                shutdown_store(store).await;
+                return Err(err_storage(format!("load admission configuration: {e}")));
+            }
+        };
     let admission_syncer_healthy = Arc::new(AtomicBool::new(!degraded_admission));
 
     // 6c. Initialize any pre-existing ResourceQuotas whose `spec.hard` is
@@ -1014,16 +1026,14 @@ where
             return Err(e);
         }
     };
-    let authn_chain = match pki
-        .authenticator_chain_with_tokens(sa_issuer, bootstrap_tokens)
-        .map(|chain| chain.with_allow_anonymous(config.anonymous_auth))
-    {
-        Ok(c) => c,
-        Err(e) => {
-            shutdown_store(store).await;
-            return Err(e);
-        }
-    };
+    let (authn_chain, extra_client_cas) =
+        match pki.build_external_authn(&config, sa_issuer, bootstrap_tokens) {
+            Ok(pair) => pair,
+            Err(e) => {
+                shutdown_store(store).await;
+                return Err(e);
+            }
+        };
     let bound_source: Arc<dyn rk_apiserver::BoundObjectSource> =
         Arc::clone(&pipeline) as Arc<dyn rk_apiserver::BoundObjectSource>;
     let chain_authn = Arc::new(ChainAuthenticator::new(authn_chain, bound_source));
@@ -1079,7 +1089,7 @@ where
     let api_https = match serve_https(
         api_listener,
         actual_addr,
-        pki.tls_config(),
+        pki.tls_config_with_extra_client_cas(&extra_client_cas),
         Arc::clone(&pipeline),
         Arc::clone(&authn),
         Arc::clone(&metrics_authz),
@@ -1112,7 +1122,7 @@ where
         Some((ml, maddr)) => match serve_https(
             ml,
             maddr,
-            pki.tls_config(),
+            pki.tls_config_with_extra_client_cas(&extra_client_cas),
             Arc::clone(&pipeline),
             Arc::clone(&authn),
             Arc::clone(&metrics_authz),
@@ -1197,12 +1207,13 @@ where
         Some(rbac_ready_tx),
         bg_shutdown.signal(),
     ))];
-    bg_tasks.push(tokio::spawn(run_admission_config_sync(
+    bg_tasks.push(tokio::spawn(run_admission_config_sync_with_mask(
         store.clone(),
         Arc::clone(&pipeline),
         Arc::clone(&admission_syncer_healthy),
         Some(admission_ready_tx),
         bg_shutdown.signal(),
+        dynamic_admission_mask,
     )));
     // Built here, not held from the early install above: nothing new lives
     // across the start future's awaits (`large_futures`).
@@ -2283,13 +2294,14 @@ async fn start_ha_control_plane(
         external: rbac_authz,
         internal_bootstrap: bootstrap_authz,
         node_graph,
-    } = match build_authorizer_full(
+    } = match build_authorizer_with_modes(
         store.clone(),
         config.node_name.clone(),
         Arc::clone(&rbac_syncer_healthy),
         Arc::clone(&bootstrap_reconciled),
         agent_join,
         config.csr_controller_config().is_some(),
+        config.effective_authorization_modes(),
     ) {
         Ok(v) => v,
         Err(e) => {
@@ -2335,14 +2347,21 @@ async fn start_ha_control_plane(
     let component_health = Arc::new(ComponentHealthTracker::new(controllers_enabled));
     component_health.mark_etcd_running();
     let apf = Arc::new(ApfController::with_bootstrap(ApfConfig::default()));
+    let (ha_admission_cfg, _) = match config.resolved_admission_config() {
+        Ok(v) => v,
+        Err(e) => {
+            shutdown_store(store).await;
+            return Err(e);
+        }
+    };
     let pipeline = Arc::new_cyclic(|this: &std::sync::Weak<ApiPipeline<ServerStore>>| {
         let this = this.clone();
         let health = Arc::clone(&component_health);
-        let mut external = new_pipeline(
+        let mut external = new_pipeline_with_admission(
             &store,
             service_alloc,
             audited_authz,
-            &config.psa_exemptions,
+            ha_admission_cfg.clone(),
             config.event_ttl,
         )
         // F-157: the reserved worker settings, on the decoded create name.
@@ -2466,16 +2485,14 @@ async fn start_ha_control_plane(
             return Err(e);
         }
     };
-    let authn_chain = match pki
-        .authenticator_chain_with_tokens(sa_issuer, bootstrap_tokens)
-        .map(|chain| chain.with_allow_anonymous(config.anonymous_auth))
-    {
-        Ok(c) => c,
-        Err(e) => {
-            shutdown_store(store).await;
-            return Err(e);
-        }
-    };
+    let (authn_chain, extra_client_cas) =
+        match pki.build_external_authn(&config, sa_issuer, bootstrap_tokens) {
+            Ok(pair) => pair,
+            Err(e) => {
+                shutdown_store(store).await;
+                return Err(e);
+            }
+        };
     let bound_source: Arc<dyn rk_apiserver::BoundObjectSource> =
         Arc::clone(&pipeline) as Arc<dyn rk_apiserver::BoundObjectSource>;
     let chain_authn = Arc::new(ChainAuthenticator::new(authn_chain, bound_source));
@@ -2509,7 +2526,7 @@ async fn start_ha_control_plane(
     let api_https = match serve_https(
         api_listener,
         actual_addr,
-        pki.tls_config(),
+        pki.tls_config_with_extra_client_cas(&extra_client_cas),
         Arc::clone(&pipeline),
         Arc::clone(&authn),
         Arc::clone(&metrics_authz),
@@ -2533,7 +2550,7 @@ async fn start_ha_control_plane(
         Some((ml, maddr)) => match serve_https(
             ml,
             maddr,
-            pki.tls_config(),
+            pki.tls_config_with_extra_client_cas(&extra_client_cas),
             Arc::clone(&pipeline),
             Arc::clone(&authn),
             Arc::clone(&metrics_authz),
@@ -3989,6 +4006,19 @@ where
     if *psa != PodSecurityExemptions::default() {
         admission = admission.with_pod_security_exemptions(psa.clone());
     }
+    new_pipeline_with_admission(store, service_alloc, authz, admission, event_ttl)
+}
+
+fn new_pipeline_with_admission<S>(
+    store: &S,
+    service_alloc: rk_apiserver::alloc::ServiceAllocConfig,
+    authz: impl rk_apiserver::Authorizer + 'static,
+    admission: AdmissionConfig,
+    event_ttl: Duration,
+) -> ApiPipeline<S>
+where
+    S: KvStore + Clone,
+{
     ApiPipeline::new(store.clone())
         .with_config(PipelineConfig {
             elide_noop_updates: true,

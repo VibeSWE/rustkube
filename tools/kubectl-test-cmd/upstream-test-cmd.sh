@@ -12,9 +12,8 @@
 # api-resources step; see plan.py). Writes <out>/junit/junit_test-cmd.xml, <out>/test-cmd.log and
 # <out>/exit. Exit 0 once the suite ran (results are the junit), 2 usage, 4 setup failure.
 # --admission rustkube (deviations.json D-ADMISSION-VARIANT) runs a copy of test-cmd.sh whose only
-# change is an empty DISABLE_ADMISSION_PLUGINS, i.e. upstream with the admission plugins RustKube
-# always runs (ServiceAccount, DefaultTolerationSeconds, ...): a function failing there too fails
-# on RustKube because of that admission set (D-ADMISSION), not a RustKube bug.
+# change is an empty DISABLE_ADMISSION_PLUGINS, i.e. upstream with RustKube's default admission
+# plugins (ServiceAccount, DefaultTolerationSeconds, ...) enabled.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 W=""; WHAT_FILE=""; OUT=""; ADMISSION=upstream

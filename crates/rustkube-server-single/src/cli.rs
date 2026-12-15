@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::config::{
-    AgentJoin, DEFAULT_DATA_DIR, DEFAULT_RUNTIME_SOCKET, HaClusterConfig, Ipv4Cidr, ManagedRuntime,
-    RuntimeMode, ServerConfig, StorageMode, WalSync, WalTuning,
+    AgentJoin, AuthorizationMode, DEFAULT_DATA_DIR, DEFAULT_RUNTIME_SOCKET, HaClusterConfig,
+    Ipv4Cidr, ManagedRuntime, RuntimeMode, ServerConfig, StorageMode, WalSync, WalTuning,
 };
 use crate::error::{ErrorCode, ServerError, err_config};
 use crate::ha_voter::{
@@ -301,6 +301,15 @@ Options:
                                PEM client cert chain presented to mTLS webhooks
   --admission-webhook-client-key <PATH>
                                PEM private key for --admission-webhook-client-cert (0600)
+  --token-auth-file <PATH>     CSV static bearer token file (`token,user,uid[,groups]`)
+  --client-ca-file <PATH>      Extra PEM client CA bundle trusted for mTLS authn (repeatable)
+  --enable-admission-plugins <LIST>
+                               Admission plugins to enable, comma-separated / repeatable
+  --disable-admission-plugins <LIST>
+                               Admission plugins to disable, comma-separated / repeatable
+                               (takes precedence over --enable-admission-plugins)
+  --authorization-mode <LIST>  Ordered external authorization modes: Node, RBAC, AlwaysAllow,
+                               AlwaysDeny (comma-separated / repeatable; default: Node,RBAC)
   -h, --help                   Show this help message
 
 HA control-plane & voter options (`--ha-cluster` / `--node-id` + `--initial-cluster`, or `--ha-voter`):
@@ -887,8 +896,63 @@ fn apply_extra_flag(
             cfg.admission_webhook_client_key = Some(PathBuf::from(value));
             Some(Ok(()))
         }
+        "--token-auth-file" => {
+            if value.is_empty() {
+                return Some(Err(err_config("--token-auth-file must not be empty")));
+            }
+            cfg.token_auth_file = Some(PathBuf::from(value));
+            Some(Ok(()))
+        }
+        "--client-ca-file" => {
+            if value.is_empty() {
+                return Some(Err(err_config("--client-ca-file must not be empty")));
+            }
+            cfg.extra_client_ca_files.push(PathBuf::from(value));
+            Some(Ok(()))
+        }
+        "--enable-admission-plugins" => Some(extend_plugin_csv(
+            &mut cfg.enable_admission_plugins,
+            flag,
+            value,
+        )),
+        "--disable-admission-plugins" => Some(extend_plugin_csv(
+            &mut cfg.disable_admission_plugins,
+            flag,
+            value,
+        )),
+        "--authorization-mode" => Some(extend_authz_modes(&mut cfg.authorization_modes, value)),
         _ => None,
     }
+}
+
+fn extend_plugin_csv(out: &mut Vec<String>, flag: &str, value: &str) -> Result<(), ServerError> {
+    if value.trim().is_empty() {
+        return Ok(());
+    }
+    for item in value.split(',').map(str::trim) {
+        if item.is_empty() {
+            return Err(err_config(format!("invalid {flag} {value:?}: empty entry")));
+        }
+        out.push(item.to_owned());
+    }
+    Ok(())
+}
+
+fn extend_authz_modes(out: &mut Vec<AuthorizationMode>, value: &str) -> Result<(), ServerError> {
+    if value.trim().is_empty() {
+        return Err(err_config(
+            "--authorization-mode must specify at least one mode",
+        ));
+    }
+    for item in value.split(',').map(str::trim) {
+        if item.is_empty() {
+            return Err(err_config(format!(
+                "invalid --authorization-mode {value:?}: empty entry"
+            )));
+        }
+        out.push(item.parse::<AuthorizationMode>()?);
+    }
+    Ok(())
 }
 
 fn apply_ha_cluster_flag(
@@ -4243,5 +4307,77 @@ mod tests {
 
         assert!(parse_args(["csi-clear-stale-publication", "--volume", "pvc-1"]).is_err());
         assert!(parse_args(["csi-clear-stale-publication", "--target", "/tmp/t"]).is_err());
+    }
+
+    #[test]
+    fn upstream_authn_authz_and_admission_flags_parse_and_validate() {
+        let Command::RunSingleNode(cfg) = parse_args([
+            "server",
+            "--no-agent",
+            "--token-auth-file",
+            "/tmp/tokens.csv",
+            "--client-ca-file",
+            "/tmp/extra-ca1.crt",
+            "--client-ca-file=/tmp/extra-ca2.crt",
+            "--enable-admission-plugins=LimitRanger,ResourceQuota",
+            "--disable-admission-plugins=ServiceAccount,DefaultStorageClass,DefaultTolerationSeconds,MutatingAdmissionWebhook,ValidatingAdmissionWebhook,StorageObjectInUseProtection",
+            "--authorization-mode=RBAC,AlwaysAllow",
+        ])
+        .unwrap()
+        else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(cfg.token_auth_file, Some(PathBuf::from("/tmp/tokens.csv")));
+        assert_eq!(
+            cfg.extra_client_ca_files,
+            vec![
+                PathBuf::from("/tmp/extra-ca1.crt"),
+                PathBuf::from("/tmp/extra-ca2.crt"),
+            ]
+        );
+        assert_eq!(
+            cfg.effective_authorization_modes(),
+            &[AuthorizationMode::Rbac, AuthorizationMode::AlwaysAllow]
+        );
+        let (adm, mask) = cfg.resolved_admission_config().unwrap();
+        assert!(adm.is_enabled(rk_admission::BuiltinPlugin::LimitRanger));
+        assert!(adm.is_enabled(rk_admission::BuiltinPlugin::ResourceQuota));
+        assert!(!adm.is_enabled(rk_admission::BuiltinPlugin::ServiceAccount));
+        assert!(!adm.is_enabled(rk_admission::BuiltinPlugin::DefaultStorageClass));
+        assert!(!adm.is_enabled(rk_admission::BuiltinPlugin::DefaultTolerationSeconds));
+        assert!(!adm.is_enabled(rk_admission::BuiltinPlugin::StorageObjectInUseProtection));
+        assert!(!mask.mutating_webhooks);
+        assert!(!mask.validating_webhooks);
+        assert!(mask.mutating_policies);
+        assert!(mask.validating_policies);
+
+        // Disable wins over enable (matching upstream kube-apiserver).
+        let Command::RunSingleNode(conflict) = parse_args([
+            "server",
+            "--no-agent",
+            "--enable-admission-plugins=ServiceAccount",
+            "--disable-admission-plugins=ServiceAccount",
+        ])
+        .unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        let (adm2, _) = conflict.resolved_admission_config().unwrap();
+        assert!(!adm2.is_enabled(rk_admission::BuiltinPlugin::ServiceAccount));
+
+        // Empty --disable-admission-plugins= is an accepted no-op.
+        assert!(parse_args(["server", "--no-agent", "--disable-admission-plugins="]).is_ok());
+
+        // Unknown plugins, unknown modes, and duplicate modes fail closed.
+        assert!(
+            parse_args([
+                "server",
+                "--no-agent",
+                "--disable-admission-plugins=NoSuchPlugin"
+            ])
+            .is_err()
+        );
+        assert!(parse_args(["server", "--no-agent", "--authorization-mode=Bogus"]).is_err());
+        assert!(parse_args(["server", "--no-agent", "--authorization-mode=RBAC,RBAC"]).is_err());
+        assert!(parse_args(["server", "--no-agent", "--authorization-mode="]).is_err());
     }
 }
