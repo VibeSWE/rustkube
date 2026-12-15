@@ -313,11 +313,13 @@ impl ValidateCtx<'_> {
         if sn.schema_type.is_none() && sn.format.is_none() {
             return; // `Applies` (`type.go:131-137`)
         }
-        // `schemaInfoForType` for the values JSON decoding yields: int64
-        // integers, float64 for every other number.
+        // `schemaInfoForType` for the values JSON decoding yields
+        // (`type.go:97-104`): int64 integers, float64 for every other
+        // number, named by Go kind (`int64`, `float64`, `helpers.go:70-76`),
+        // not by OpenAPI format (F-320 audit2 R7-4).
         let (sch_type, data_format) = match val.raw() {
             DynNode::Int(_) => ("integer", "int64"),
-            DynNode::Uint(_) | DynNode::Float(_) => ("number", "double"),
+            DynNode::Uint(_) | DynNode::Float(_) => ("number", "float64"),
             DynNode::String(_) => ("string", ""),
             DynNode::Bool(_) => ("boolean", ""),
             DynNode::Array(_) => ("array", ""),
@@ -328,16 +330,18 @@ impl ValidateCtx<'_> {
         let is_float_int = sch_type == "number" && is_integral_float(val) && contains("integer");
         let is_int_float = sch_type == "integer" && contains("number");
         let string_or_slice = matches!(val.kind(), ValueKind::String | ValueKind::Array);
-        if let Some(format) = sn.format {
-            let same_format = matches!(
-                (format, data_format),
-                (FormatKind::Int64, "int64") | (FormatKind::Double, "double")
-            );
+        if sn.format.is_some() {
+            // `format == t.Format`: the raw schema format against the Go
+            // kind, so `double` never matches a float64 (`type.go:155-163`;
+            // `isLowerInt` / `isLowerFloat` need an int32 / float32, which
+            // JSON decoding never yields).
+            let schema = self.schema;
+            let name = schema.format_name(sn);
+            let same_format = name == data_format;
             if !string_or_slice
                 && !(contains(sch_type) || same_format || is_float_int || is_int_float)
             {
-                let name = self.schema.format_name(sn).to_owned();
-                self.push_invalid_type(&name, data_format);
+                self.push_invalid_type(name, data_format);
                 return;
             }
             if !(contains("number") || contains("integer")) && string_or_slice {
@@ -2083,6 +2087,32 @@ mod openapi_tests {
                 "7"
             ),
             type_invalid("", "integer")
+        );
+        // F-320 audit2 R7-4: a float64 is named `float64`, and a raw
+        // `float64` format admits it where `double` does not.
+        assert_eq!(check(ios, "2.5"), type_invalid("", "float64"));
+        let schema = CompiledSchema::from_json_str(&format!(
+            r#"{{"type": "object", "properties": {{"p": {ios}}}}}"#
+        ))
+        .expect("compile");
+        let node = schema.property(schema.root(), "p").expect("p");
+        let errs = schema.validate_openapi_value(node, &DynDoc::parse_str("2.5").expect("v"));
+        let details: Vec<&str> = errs.iter().map(|e| e.detail.as_str()).collect();
+        assert!(
+            details.len() == 1
+                && details
+                    .iter()
+                    .all(|d| d.ends_with(r#"must be of type ipv4: "float64""#)
+                        && !d.contains("double")),
+            "{details:?}"
+        );
+        assert_eq!(
+            check(r#"{"type": "integer", "format": "double"}"#, "2.5"),
+            type_invalid("", "float64")
+        );
+        assert_eq!(
+            check(r#"{"type": "integer", "format": "float64"}"#, "2.5"),
+            type_invalid("", "number")
         );
         // Nested: the path is relative to the value.
         let nested = r#"{"type": "object", "properties": {"d": {"type": "string", "format": "date"},
