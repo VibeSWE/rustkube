@@ -20,6 +20,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// No volume handle wanted by a listed pod (the synced pod list names none
+/// of the stages a test confirms: [`VolumeManager::confirm_unowned_stages`]).
+fn none() -> std::collections::BTreeSet<(String, String)> {
+    std::collections::BTreeSet::new()
+}
+
 use bytes::Bytes;
 use rk_api_core::CSIPersistentVolumeSource;
 use rk_csi_node::csi::{
@@ -898,11 +904,18 @@ async fn crash_during_teardown_finishes_unstage_after_restart() {
         d.call_count(NODE_UNSTAGE_VOLUME) == 1
     })
     .await;
-    assert!(
-        !mgr1.is_pod_unmounted(&p),
-        "the last user waits for the unstage"
+    // rc17 audit2 r9 R9-1 (upstream `podVolumesExist` / `UnmountDevice`):
+    // the last user is released after its own unpublish; the stage is
+    // reported by itself (`volumesInUse`, `csi_holders`) until its unstage
+    // and cleanup succeed.
+    let key = UniqueVolumeName::csi("td.csi", "h");
+    assert!(mgr1.is_pod_unmounted(&p), "the stage pinned its last user");
+    assert_eq!(mgr1.mount_state(&p, "v"), MountState::TornDown);
+    assert!(mgr1.csi_volumes_in_use().contains(&key.as_str().to_owned()));
+    assert_eq!(
+        mgr1.volume_status(&key).map(|s| s.global),
+        Some(GlobalMountState::Unstaging)
     );
-    assert_eq!(mgr1.mount_state(&p, "v"), MountState::Unstaging);
     drop(mgr1);
 
     let mgr2 = manager(&root, backend.clone(), &mounts);
@@ -913,15 +926,15 @@ async fn crash_during_teardown_finishes_unstage_after_restart() {
         0,
         "{report:?}"
     );
-    let key = UniqueVolumeName::csi("td.csi", "h");
     let status = mgr2.volume_status(&key).unwrap();
     assert_eq!(status.global, GlobalMountState::Unstaging);
     // No pod journal references the stage and no pod desires it: it has no
-    // derived owner (r8 S1), yet it is held until the DSW is populated. The
-    // release pin was in memory only: the restarted node no longer holds
-    // the pod (the record carries the unstage).
+    // derived owner (r8 S1), yet it is held until the DSW is populated, and
+    // stays in `volumesInUse` meanwhile (r9 R9-1: the record carries the
+    // unstage, never the pod).
     assert!(status.consumers.is_empty(), "{status:?}");
     assert!(mgr2.is_pod_unmounted(&p));
+    assert!(mgr2.csi_volumes_in_use().contains(&key.as_str().to_owned()));
     // Nothing is torn down until the DSW is populated (the pod is gone).
     assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 1);
     d.fail_next(NODE_UNSTAGE_VOLUME, Code::Internal, "target is busy", 3);
@@ -997,9 +1010,10 @@ async fn multi_pod_shared_volume_unstages_only_after_last_consumer() {
     assert_eq!(mgr.mount_state(&p2, "shared"), MountState::Published);
     assert!(gdir.exists());
 
-    // Pod 2 (last user) leaves: unpublish, then unstage; pod 2 stays
-    // "mounted" until the unstage has completed (an in-memory release pin,
-    // never an owner: rc17 audit2 r8 S1), and so does `volumesInUse`.
+    // Pod 2 (last user) leaves: unpublish, then unstage. Pod 2 is released
+    // once its own unpublish and cleanup are done (rc17 audit2 r9 R9-1,
+    // upstream `podVolumesExist`); the stage stays in `volumesInUse` until
+    // `NodeUnstageVolume` and its cleanup finished.
     d.inject(
         NODE_UNSTAGE_VOLUME,
         Fault::Delay(Duration::from_millis(400)),
@@ -1015,13 +1029,10 @@ async fn multi_pod_shared_volume_unstages_only_after_last_consumer() {
         mgr.csi_volumes_in_use().contains(&key.as_str().to_owned()),
         "left volumesInUse before NodeUnstageVolume finished"
     );
-    assert!(
-        !mgr.is_pod_unmounted(&p2),
-        "the last user waits for NodeUnstageVolume"
-    );
-    assert_eq!(mgr.mount_state(&p2, "shared"), MountState::Unstaging);
-    assert!(mgr.wait_for_pod_volumes_torn_down(&p2, T).await);
+    assert!(mgr.is_pod_unmounted(&p2), "the stage pinned its last user");
+    assert_eq!(mgr.mount_state(&p2, "shared"), MountState::TornDown);
     wait_volume_gone(&mgr, &key).await;
+    assert!(!mgr.csi_volumes_in_use().contains(&key.as_str().to_owned()));
     assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 2);
     assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 1);
     assert!(d.staged().is_empty());
@@ -1326,12 +1337,13 @@ fn reboot(mounts: &FakeMounts) {
     }
 }
 
-/// [P1-1b] The sole pod removed while `NodeStageVolume` is in flight stays
-/// "mounted" until the stage finished *and* the unstage + cleanup succeeded
-/// (an in-memory release pin, never an owner: rc17 audit2 r8 S1). The
-/// global record never carries an owner list.
+/// [P1-1b] The sole pod removed while `NodeStageVolume` is in flight: the
+/// pod holds no publication and is released at once (rc17 audit2 r9 R9-1,
+/// upstream `podVolumesExist`), while its stage stays in `volumesInUse`
+/// and `csi_holders` until the stage finished *and* the unstage + cleanup
+/// succeeded. The global record never carries an owner list.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn sole_pod_removed_mid_stage_stays_pinned_until_unstage_cleanup() {
+async fn sole_pod_removed_mid_stage_keeps_its_stage_in_use_until_unstage_cleanup() {
     let tmp = tempfile::tempdir().unwrap();
     let mounts = FakeMounts::default();
     let d = driver("ms.csi", true, &mounts);
@@ -1349,14 +1361,25 @@ async fn sole_pod_removed_mid_stage_stays_pinned_until_unstage_cleanup() {
     let gdir = mgr.paths().csi_global_dir("ms.csi", "h");
     assert!(VolData::load(&gdir).unwrap().unwrap().consumers.is_empty());
     mgr.remove_pod(&p);
-    assert!(!mgr.is_pod_unmounted(&p), "stage in flight pins the pod");
-    assert_eq!(mgr.mount_state(&p, "v"), MountState::Staging);
+    let key = UniqueVolumeName::csi("ms.csi", "h");
+    let id = ("ms.csi".to_owned(), "h".to_owned());
+    let in_use = || {
+        mgr.csi_volumes_in_use().contains(&key.as_str().to_owned())
+            && mgr.csi_holders().contains_key(&id)
+    };
+    assert!(mgr.is_pod_unmounted(&p), "a stage pinned the pod");
+    assert_eq!(mgr.mount_state(&p, "v"), MountState::TornDown);
+    assert!(in_use(), "a stage in flight left volumesInUse");
     wait_until("unstage in flight", || {
         d.call_count(NODE_UNSTAGE_VOLUME) == 1
     })
     .await;
-    assert!(!mgr.is_pod_unmounted(&p), "unstage in flight pins the pod");
-    assert!(mgr.wait_for_pod_volumes_torn_down(&p, T).await);
+    assert!(
+        in_use(),
+        "left volumesInUse before NodeUnstageVolume finished"
+    );
+    wait_volume_gone(&mgr, &key).await;
+    assert!(!in_use());
     assert_eq!(d.call_count(NODE_PUBLISH_VOLUME), 0);
     assert!(d.staged().is_empty());
     assert!(!gdir.exists());
@@ -4176,8 +4199,8 @@ mod alloc_probe {
 /// removal releases it after its unpublish, but the stage it leaves is
 /// unstaged only once the desired state is synced (rc17 audit2 r8 S1:
 /// owners are derived, so an unsynced node may still hold an unseen user).
-/// With no confirmer listening, no pod is pinned to that wait: the stage is
-/// held by its reservation, with the reason reported (r8 item 5).
+/// No pod is pinned to that wait (r9 R9-1): the stage is held by its own
+/// reservation, with the reason reported (r8 item 5).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn removed_pod_is_released_while_a_reconstructed_consumer_holds_the_stage() {
     let tmp = tempfile::tempdir().unwrap();
@@ -5106,7 +5129,7 @@ async fn a_departed_last_consumer_stage_stays_in_use_until_the_unstage() {
         mgr.reconstruct().await.unwrap();
         assert!(!mgr.pod_has_actual_volumes(&a), "round {round}: pinned");
         assert!(
-            !mgr.confirm_unowned_stages().is_empty(),
+            !mgr.confirm_unowned_stages(&none()).is_empty(),
             "round {round}: the unowned stage was not found"
         );
         let unstages = d.call_count(NODE_UNSTAGE_VOLUME);
@@ -5129,7 +5152,7 @@ async fn a_departed_last_consumer_stage_stays_in_use_until_the_unstage() {
     d.clear_faults();
     let mgr = manager(&root, backend.clone(), &mounts);
     mgr.reconstruct().await.unwrap();
-    assert!(!mgr.confirm_unowned_stages().is_empty());
+    assert!(!mgr.confirm_unowned_stages(&none()).is_empty());
     wait_until("unstage to finish", || mgr.volume_status(&key).is_none()).await;
     assert!(d.staged().is_empty(), "never unstaged");
     assert!(!in_use(&mgr));
@@ -5356,9 +5379,9 @@ fn recorded(paths: &KubeletPaths, driver: &str, handle: &str) -> bool {
 /// in memory only, so across a restart the stage keeps its reservation
 /// (`volumesInUse`, an empty holder set) until the synced desired state
 /// confirms it unowned, and then it is unstaged. Without a restart,
-/// removing `b` before its first successful preflight releases `b` (no
-/// confirmer listens) and leaves the stage held until the desired state is
-/// synced, and then it is unstaged as well.
+/// removing `b` before its first successful preflight releases `b` (a
+/// stage never holds a pod, r9 R9-1) and leaves the stage held until the
+/// desired state is synced, and then it is unstaged as well.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_held_successor_desire_keeps_the_stage_after_the_last_user_goes() {
     let tmp = tempfile::tempdir().unwrap();
@@ -5409,7 +5432,7 @@ async fn a_held_successor_desire_keeps_the_stage_after_the_last_user_goes() {
             assert!(mgr3.csi_volumes_in_use().contains(&key.as_str().to_owned()));
             tokio::time::sleep(Duration::from_millis(200)).await;
             assert!(d.staged().contains_key(&h), "unstaged unconfirmed");
-            assert!(!mgr3.confirm_unowned_stages().is_empty());
+            assert!(!mgr3.confirm_unowned_stages(&none()).is_empty());
             mgr3
         } else {
             mgr2.remove_pod(&b);
@@ -5470,7 +5493,7 @@ async fn an_ownerless_recovered_stage_is_unstaged_only_behind_every_gate() {
     assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 0, "unstaged unconfirmed");
     assert!(reserved(&mgr2), "the ownerless stage lost its reservation");
     // Confirmed unowned, but a live mount of unknown owner holds it.
-    assert!(!mgr2.confirm_unowned_stages().is_empty());
+    assert!(!mgr2.confirm_unowned_stages(&none()).is_empty());
     wait_until("the unstage held by the live mount", || {
         last_error_contains(&mgr2, &key, "NodeUnstageVolume held")
     })
@@ -5731,7 +5754,7 @@ async fn seeded_stage_record_invariant() {
                     }
                     // The server confirms only with a synced desired state:
                     // every live pod is added again (the restart arm).
-                    _ => drop(mgr.confirm_unowned_stages()),
+                    _ => drop(mgr.confirm_unowned_stages(&none())),
                 }
                 tokio::time::sleep(Duration::from_millis(rng.below(40))).await;
             }
@@ -5741,7 +5764,7 @@ async fn seeded_stage_record_invariant() {
             }
             wait_until("every pod gone, the stage unstaged", || {
                 // The server confirms on every pass (level-triggered).
-                drop(mgr.confirm_unowned_stages());
+                drop(mgr.confirm_unowned_stages(&none()));
                 !d.staged().contains_key("vol-s1")
             })
             .await;
@@ -6184,7 +6207,10 @@ async fn r7_an_ownerless_stage_is_reconciled_again_when_its_last_desire_goes() {
     drop(signal.borrow_and_update());
     mgr.add_pod(&on("b")).unwrap();
     wait_until("b's stage held", || faults.stage_holds() >= 1).await;
-    assert!(mgr.confirm_unowned_stages().is_empty(), "b desires it");
+    assert!(
+        mgr.confirm_unowned_stages(&none()).is_empty(),
+        "b desires it"
+    );
     let unstages = d.call_count(NODE_UNSTAGE_VOLUME);
     mgr.remove_pod(&b);
     faults.hold_stage(false);
@@ -6192,7 +6218,7 @@ async fn r7_an_ownerless_stage_is_reconciled_again_when_its_last_desire_goes() {
         .await
         .expect("no reconcile signal once the stage's last desire went")
         .unwrap();
-    assert!(!mgr.confirm_unowned_stages().is_empty());
+    assert!(!mgr.confirm_unowned_stages(&none()).is_empty());
     wait_until("the ownerless stage unstaged and released", || {
         d.call_count(NODE_UNSTAGE_VOLUME) > unstages
             && !d.staged().contains_key("h-rc")

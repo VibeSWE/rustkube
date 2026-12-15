@@ -1128,6 +1128,17 @@ fn applied(mock: &MockCsiDriver, volume_id: &str) -> (usize, usize) {
     (staged, published)
 }
 
+/// Waits until `volume_id` is neither staged nor published on `mock`: a
+/// pod is released after its own unpublish, and the stage it leaves is
+/// unstaged independently right after (rc17 audit2 r9 R9-1, upstream
+/// `podVolumesExist` / `UnmountDevice`).
+async fn unstaged_eventually(mock: &MockCsiDriver, volume_id: &str) {
+    eventually(&format!("{volume_id} unstaged"), || async {
+        (applied(mock, volume_id) == (0, 0)).then_some(())
+    })
+    .await;
+}
+
 /// RC16FC-02-A: the PV's required nodeAffinity is re-checked before every
 /// stage / publish attempt of the volume manager, retries included: labels
 /// that change while the driver is unavailable suspend the pending setup
@@ -1593,11 +1604,7 @@ async fn csi_bridge_keeps_local_volume_ownership_across_a_restart() {
     Bridge::unpublish_direct(&csi2, &uid("e")).await;
     assert_eq!(applied(&b.rec.mock, "pvc-rst"), (1, 1), "d keeps the stage");
     Bridge::unpublish_direct(&csi2, &uid("d")).await;
-    assert_eq!(
-        applied(&b.rec.mock, "pvc-rst"),
-        (0, 0),
-        "last user unstaged"
-    );
+    unstaged_eventually(&b.rec.mock, "pvc-rst").await;
     csi2.shutdown();
     b.stop().await;
 }
@@ -1643,7 +1650,7 @@ async fn csi_bridge_restart_never_reowns_a_running_pods_own_volume() {
         "one idempotent republish"
     );
     Bridge::unpublish_direct(&csi2, &uid).await;
-    assert_eq!(applied(&b.rec.mock, "pvc-own"), (0, 0));
+    unstaged_eventually(&b.rec.mock, "pvc-own").await;
     csi2.shutdown();
     b.stop().await;
 }
@@ -1684,7 +1691,7 @@ async fn csi_bridge_releases_a_deleted_pod_while_an_unreadded_consumer_holds_the
         "unstaged (or unpublished a) while a still uses the volume"
     );
     Bridge::unpublish_direct(&csi2, &pa.metadata.uid).await;
-    assert_eq!(applied(&b.rec.mock, "h-hold"), (0, 0), "last user unstaged");
+    unstaged_eventually(&b.rec.mock, "h-hold").await;
     csi2.shutdown();
     b.stop().await;
 }
@@ -2202,7 +2209,7 @@ async fn csi_bridge_retires_a_consumer_deleted_before_the_restart() {
         started.elapsed() < Duration::from_secs(8),
         "b released late"
     );
-    assert_eq!(applied(&b.rec.mock, "h-dep"), (0, 0), "never unstaged");
+    unstaged_eventually(&b.rec.mock, "h-dep").await;
     assert_eq!(
         b.rec.mock.call_count(rk_csi_node::csi::NODE_UNSTAGE_VOLUME),
         1
@@ -2306,7 +2313,7 @@ async fn csi_bridge_reserves_recovered_identities_before_new_registrations() {
     assert_eq!(tokens(), ["x-token", "x-token"]);
     Bridge::unpublish_direct(&csi2, &px.metadata.uid).await;
     unpublish_eventually(&csi2, &py.metadata.uid).await;
-    assert_eq!(applied(&b.rec.mock, "h-rev"), (0, 0));
+    unstaged_eventually(&b.rec.mock, "h-rev").await;
     csi2.shutdown();
     b.stop().await;
 }
@@ -2667,7 +2674,7 @@ async fn csi_bridge_unstages_a_stage_only_departed_pods_pin_without_any_caller()
     assert_eq!(pod_calls(mock), departed_calls, "a call for a departed pod");
     assert_eq!(mock.call_count(NODE_UNPUBLISH_VOLUME), 1);
     Bridge::unpublish_direct(&csi3, &uc).await;
-    assert_eq!(applied(mock, "h-u1"), (0, 0));
+    unstaged_eventually(mock, "h-u1").await;
     csi3.shutdown();
     b.stop().await;
 }
@@ -2759,8 +2766,8 @@ async fn csi_bridge_releases_only_the_reservation_a_partial_teardown_finished() 
     for u in [&pbx.metadata.uid, &pby.metadata.uid] {
         Bridge::unpublish_direct(&csi2, u).await;
     }
-    assert_eq!(applied(mock, "hx"), (0, 0));
-    assert_eq!(applied(mock, "hy"), (0, 0));
+    unstaged_eventually(mock, "hx").await;
+    unstaged_eventually(mock, "hy").await;
     csi2.shutdown();
     b.stop().await;
 }
@@ -3021,7 +3028,7 @@ async fn csi_bridge_refreshes_an_existing_publication_while_another_claim_waits(
         0
     );
     Bridge::unpublish_direct(&csi2, &uid).await;
-    assert_eq!(applied(&rpb.mock, "mx-ext"), (0, 0));
+    unstaged_eventually(&rpb.mock, "mx-ext").await;
     csi2.shutdown();
     drop(rpb);
     b.stop().await;
