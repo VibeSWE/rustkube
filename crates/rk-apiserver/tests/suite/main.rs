@@ -177,6 +177,8 @@ mod ssa;
 mod ssa_r1;
 mod ssa_r2;
 mod storage_version_migrations;
+#[path = "../../src/test_cert.rs"]
+mod test_cert;
 mod test_cmd_parity;
 mod watch_parity;
 mod write_retry;
