@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use rk_client_api::RkClient;
 pub use rk_crypto_kms::EncryptionConfig;
 #[cfg(unix)]
 use rk_crypto_kms::KmsV2UnixSocketProvider;
@@ -30,7 +31,9 @@ use rk_store_api::{
 };
 use zeroize::Zeroizing;
 
+use crate::audit::AuditingLoopback;
 use crate::error::{ServerError, err_config, err_storage};
+use crate::kubelet_env::NodeClient;
 
 /// Default KMS provider name for `--kms-key-file` (`k8s:enc:kms:v2:local-kms:`).
 pub const DEFAULT_LOCAL_KMS_PROVIDER: &str = "local-kms";
@@ -1006,6 +1009,16 @@ pub trait ControlPlaneStore: KvStore + Clone + Send + Sync + 'static
 where
     Self::Watch: 'static,
 {
+    /// Client type passed to [`rk_kubelet::Kubelet`] and [`rk_scheduler::Scheduler`].
+    ///
+    /// [`ServerStore`] wraps its loopback in [`NodeClient`] so the shipped
+    /// `rustkube` multicall binary shares ONE `Kubelet` and ONE `Scheduler`
+    /// instantiation across `server`, `agent`, and `scheduler`.
+    type RuntimeClient: RkClient + Clone + Send + Sync + 'static;
+
+    /// Wraps `loopback` into [`Self::RuntimeClient`].
+    fn wrap_runtime_client(loopback: AuditingLoopback<Self>) -> Self::RuntimeClient;
+
     /// Local applied MVCC snapshot for graph authorization and aggregate
     /// storage gauges. Encrypted values remain opaque in this view.
     fn mvcc_snapshot(&self) -> Arc<Snapshot>;
@@ -1044,6 +1057,12 @@ where
 }
 
 impl ControlPlaneStore for RaftStore {
+    type RuntimeClient = AuditingLoopback<Self>;
+
+    fn wrap_runtime_client(loopback: AuditingLoopback<Self>) -> Self::RuntimeClient {
+        loopback
+    }
+
     fn mvcc_snapshot(&self) -> Arc<Snapshot> {
         self.mvcc().snapshot()
     }
@@ -1071,6 +1090,12 @@ impl ControlPlaneStore for RaftStore {
 }
 
 impl ControlPlaneStore for HaStoreHandle {
+    type RuntimeClient = AuditingLoopback<Self>;
+
+    fn wrap_runtime_client(loopback: AuditingLoopback<Self>) -> Self::RuntimeClient {
+        loopback
+    }
+
     fn mvcc_snapshot(&self) -> Arc<Snapshot> {
         self.0.mvcc().snapshot()
     }
@@ -1549,6 +1574,12 @@ impl KvStore for ServerStore {
 }
 
 impl ControlPlaneStore for ServerStore {
+    type RuntimeClient = NodeClient;
+
+    fn wrap_runtime_client(loopback: AuditingLoopback<Self>) -> Self::RuntimeClient {
+        NodeClient::Loopback(loopback)
+    }
+
     fn mvcc_snapshot(&self) -> Arc<Snapshot> {
         match self {
             Self::Single(s) => s.mvcc().snapshot(),

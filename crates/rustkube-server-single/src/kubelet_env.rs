@@ -1,0 +1,452 @@
+//! Unified enum-dispatched [`KubeletEnv`] and [`NodeClient`] types.
+//!
+//! Instead of monomorphizing the ~50k-line `rk-kubelet` crate four times
+//! (`{Rt, Fake} × {Server Loopback, Agent Remote}`) and `rk-scheduler` three
+//! times (`Single Loopback`, `HA Fenced Loopback`, `Remote`), the shipped
+//! `rustkube` multicall binary wires ONE [`UnifiedKubeletEnv`] and ONE
+//! [`NodeClient`] (`TransportClient<AuditingLoopback<ServerStore>, RemoteClient>`).
+//!
+//! Dispatch is static (`enum` match, zero `dyn`, zero heap allocation), adding
+//! a single predicted branch per runtime/API boundary call while eliminating
+//! megabytes of duplicate `.text` and improving instruction-cache locality.
+
+use core::marker::PhantomData;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use rk_client_api::{RkClient, TransportClient};
+use rk_client_remote::RemoteClient;
+use rk_kubelet::adapters::{CniNetwork, OciImageService};
+use rk_kubelet::fake::{FakeImages, FakeNetwork, FakeRuntime, FakeVolumes};
+use rk_kubelet::runtime::{
+    ContainerConfig, ExecResult, ImageRef, ImageService, LeakedRootfsInventory, NetworkAttachment,
+    PodIps, PodNetwork, PodRuntime, RegistryAuth, ResourceLimits, RuntimeEvent, SandboxConfig,
+    SandboxInfo, SandboxNetworkMode, SeccompProfile, TeardownHold, VolumeHandle,
+};
+use rk_kubelet::volumes::{
+    CsiExpandOutcome, HostVolumeManager, ImageVolume, PodVolumes, VolumeManager, VolumePlan,
+};
+use rk_kubelet::{KubeletEnv, Result};
+use rustkube_kubelet_rt::RtPodRuntime;
+use tokio::sync::mpsc;
+
+use crate::audit::AuditingLoopback;
+use crate::store::ServerStore;
+
+/// Shared API client for [`rk_kubelet::Kubelet`] and [`rk_scheduler::Scheduler`]
+/// across single-node server, HA server, `rustkube agent`, and `rustkube scheduler`.
+pub type NodeClient = TransportClient<AuditingLoopback<ServerStore>, RemoteClient>;
+
+/// Unified [`KubeletEnv`] shared by both `rustkube server` and `rustkube agent`.
+pub type UnifiedKubeletEnv = NodeKubeletEnv<NodeClient>;
+
+/// Enum-dispatched [`KubeletEnv`] parameterized only by its API client `C`.
+#[derive(Debug)]
+pub struct NodeKubeletEnv<C>(PhantomData<fn() -> C>);
+
+impl<C: RkClient + 'static> KubeletEnv for NodeKubeletEnv<C> {
+    type Client = C;
+    type Runtime = NodePodRuntime;
+    type Images = NodeImageService;
+    type Volumes = NodeVolumeManager;
+    type Network = NodePodNetwork;
+}
+
+/// Static enum dispatch over production `rustkube-rt`, in-memory `FakeRuntime`,
+/// and opt-in CRI (`--features cri`) container runtimes.
+#[derive(Clone, Debug)]
+pub enum NodePodRuntime {
+    /// Production `rustkube-rt` backend.
+    Rt(Arc<RtPodRuntime>),
+    /// In-memory fake runtime (`--fake-runtime`).
+    Fake(Arc<FakeRuntime>),
+    /// Opt-in CRI v1 runtime (`--features cri`).
+    #[cfg(feature = "cri")]
+    Cri(Arc<rustkube_cri_client::CriPodRuntime>),
+}
+
+macro_rules! dispatch_rt {
+    ($self:expr, $r:ident => $body:expr) => {
+        match $self {
+            Self::Rt($r) => $body,
+            Self::Fake($r) => $body,
+            #[cfg(feature = "cri")]
+            Self::Cri($r) => $body,
+        }
+    };
+}
+
+macro_rules! dispatch_rt_async {
+    ($self:expr, $r:ident => $body:expr) => {
+        match $self {
+            Self::Rt($r) => $body.await,
+            Self::Fake($r) => $body.await,
+            #[cfg(feature = "cri")]
+            Self::Cri($r) => $body.await,
+        }
+    };
+}
+
+impl PodRuntime for NodePodRuntime {
+    async fn create_sandbox(&self, cfg: &SandboxConfig) -> Result<()> {
+        dispatch_rt_async!(self, r => r.create_sandbox(cfg))
+    }
+
+    fn check_sandbox(&self, cfg: &SandboxConfig) -> Result<()> {
+        dispatch_rt!(self, r => r.check_sandbox(cfg))
+    }
+
+    async fn stop_sandbox(&self, pod_uid: &str, grace: Duration) -> Result<()> {
+        dispatch_rt_async!(self, r => r.stop_sandbox(pod_uid, grace))
+    }
+
+    async fn remove_sandbox(&self, pod_uid: &str) -> Result<()> {
+        dispatch_rt_async!(self, r => r.remove_sandbox(pod_uid))
+    }
+
+    async fn release_container_filesystems(&self, pod_uid: &str) -> Result<()> {
+        dispatch_rt_async!(self, r => r.release_container_filesystems(pod_uid))
+    }
+
+    async fn unstage_all_staging_mounts(&self) -> Result<()> {
+        dispatch_rt_async!(self, r => r.unstage_all_staging_mounts())
+    }
+
+    async fn stop_sandbox_held(
+        &self,
+        pod_uid: &str,
+        grace: Duration,
+        hold: TeardownHold,
+    ) -> Result<()> {
+        dispatch_rt_async!(self, r => r.stop_sandbox_held(pod_uid, grace, hold))
+    }
+
+    async fn remove_sandbox_held(&self, pod_uid: &str, hold: TeardownHold) -> Result<()> {
+        dispatch_rt_async!(self, r => r.remove_sandbox_held(pod_uid, hold))
+    }
+
+    async fn stop_container_held(
+        &self,
+        id: &str,
+        grace: Duration,
+        hold: TeardownHold,
+    ) -> Result<()> {
+        dispatch_rt_async!(self, r => r.stop_container_held(id, grace, hold))
+    }
+
+    async fn list_sandboxes(&self) -> Result<Vec<SandboxInfo>> {
+        dispatch_rt_async!(self, r => r.list_sandboxes())
+    }
+
+    async fn pod_sandbox(
+        &self,
+        pod_uid: &str,
+        runtime_handler: &str,
+    ) -> Result<Option<SandboxInfo>> {
+        dispatch_rt_async!(self, r => r.pod_sandbox(pod_uid, runtime_handler))
+    }
+
+    fn runtime_handler_matches(&self, recorded: &str, requested: &str) -> bool {
+        dispatch_rt!(self, r => r.runtime_handler_matches(recorded, requested))
+    }
+
+    fn sandbox_matches_handler(&self, sandbox: &SandboxInfo, requested: &str) -> bool {
+        dispatch_rt!(self, r => r.sandbox_matches_handler(sandbox, requested))
+    }
+
+    async fn runtime_ready(&self) -> bool {
+        dispatch_rt_async!(self, r => r.runtime_ready())
+    }
+
+    async fn create_container(&self, cfg: &ContainerConfig) -> Result<()> {
+        dispatch_rt_async!(self, r => r.create_container(cfg))
+    }
+
+    async fn start_container(&self, id: &str) -> Result<()> {
+        dispatch_rt_async!(self, r => r.start_container(id))
+    }
+
+    async fn stop_container(&self, id: &str, grace: Duration) -> Result<()> {
+        dispatch_rt_async!(self, r => r.stop_container(id, grace))
+    }
+
+    async fn remove_container(&self, id: &str) -> Result<()> {
+        dispatch_rt_async!(self, r => r.remove_container(id))
+    }
+
+    fn supports_resource_update(&self) -> bool {
+        dispatch_rt!(self, r => r.supports_resource_update())
+    }
+
+    async fn update_container_resources(&self, id: &str, limits: &ResourceLimits) -> Result<()> {
+        dispatch_rt_async!(self, r => r.update_container_resources(id, limits))
+    }
+
+    async fn update_pod_resources(&self, pod_uid: &str, limits: &ResourceLimits) -> Result<()> {
+        dispatch_rt_async!(self, r => r.update_pod_resources(pod_uid, limits))
+    }
+
+    fn supports_user_namespaces(&self) -> bool {
+        dispatch_rt!(self, r => r.supports_user_namespaces())
+    }
+
+    fn supports_runtime_handler(&self, runtime_handler: &str) -> bool {
+        dispatch_rt!(self, r => r.supports_runtime_handler(runtime_handler))
+    }
+
+    fn supports_user_namespaces_for_handler(&self, runtime_handler: &str) -> bool {
+        dispatch_rt!(self, r => r.supports_user_namespaces_for_handler(runtime_handler))
+    }
+
+    fn supports_seccomp_profile(&self, profile: &SeccompProfile) -> bool {
+        dispatch_rt!(self, r => r.supports_seccomp_profile(profile))
+    }
+
+    fn supports_pid_target(&self) -> bool {
+        dispatch_rt!(self, r => r.supports_pid_target())
+    }
+
+    async fn reclaim_rootfs_cache(&self) -> Result<usize> {
+        dispatch_rt_async!(self, r => r.reclaim_rootfs_cache())
+    }
+
+    async fn list_containers(
+        &self,
+        pod_uid: Option<&str>,
+    ) -> Result<Vec<rk_kubelet::runtime::ContainerInfo>> {
+        dispatch_rt_async!(self, r => r.list_containers(pod_uid))
+    }
+
+    async fn exec_sync(&self, id: &str, cmd: &[String], timeout: Duration) -> Result<ExecResult> {
+        dispatch_rt_async!(self, r => r.exec_sync(id, cmd, timeout))
+    }
+
+    async fn list_leaked_pod_uids(&self) -> Result<LeakedRootfsInventory> {
+        dispatch_rt_async!(self, r => r.list_leaked_pod_uids())
+    }
+
+    async fn list_offline_pod_uids(&self) -> Result<Vec<String>> {
+        dispatch_rt_async!(self, r => r.list_offline_pod_uids())
+    }
+
+    async fn kill_pod_offline(&self, pod_uid: &str, hold: TeardownHold) -> Result<()> {
+        dispatch_rt_async!(self, r => r.kill_pod_offline(pod_uid, hold))
+    }
+
+    async fn release_pod_offline(&self, pod_uid: &str, hold: TeardownHold) -> Result<()> {
+        dispatch_rt_async!(self, r => r.release_pod_offline(pod_uid, hold))
+    }
+
+    async fn sandbox_ips(&self, pod_uid: &str) -> Result<Option<Vec<String>>> {
+        dispatch_rt_async!(self, r => r.sandbox_ips(pod_uid))
+    }
+
+    async fn sandbox_network_mode(&self, pod_uid: &str) -> Result<SandboxNetworkMode> {
+        dispatch_rt_async!(self, r => r.sandbox_network_mode(pod_uid))
+    }
+
+    fn take_events(&self) -> Option<mpsc::Receiver<RuntimeEvent>> {
+        dispatch_rt!(self, r => r.take_events())
+    }
+
+    fn sandbox_netns(&self, pod_uid: &str) -> PathBuf {
+        dispatch_rt!(self, r => r.sandbox_netns(pod_uid))
+    }
+}
+
+/// Static enum dispatch over OCI and in-memory fake image services.
+#[derive(Clone, Debug)]
+pub enum NodeImageService {
+    /// Production `rustkube-oci` image service.
+    Oci(Arc<OciImageService>),
+    /// In-memory fake image service (`--fake-runtime`).
+    Fake(Arc<FakeImages>),
+}
+
+impl ImageService for NodeImageService {
+    async fn image_status(&self, image: &str) -> Result<Option<ImageRef>> {
+        match self {
+            Self::Oci(i) => i.image_status(image).await,
+            Self::Fake(i) => i.image_status(image).await,
+        }
+    }
+
+    async fn pull_image(&self, image: &str, pull_secrets: &[Vec<u8>]) -> Result<ImageRef> {
+        match self {
+            Self::Oci(i) => i.pull_image(image, pull_secrets).await,
+            Self::Fake(i) => i.pull_image(image, pull_secrets).await,
+        }
+    }
+
+    fn credential_ids(&self, image: &str, pull_secrets: &[Vec<u8>]) -> Vec<String> {
+        match self {
+            Self::Oci(i) => i.credential_ids(image, pull_secrets),
+            Self::Fake(i) => i.credential_ids(image, pull_secrets),
+        }
+    }
+
+    fn registry_auth(&self, image: &str, pull_secrets: &[Vec<u8>]) -> Option<RegistryAuth> {
+        match self {
+            Self::Oci(i) => i.registry_auth(image, pull_secrets),
+            Self::Fake(i) => i.registry_auth(image, pull_secrets),
+        }
+    }
+
+    async fn reclaim_unused(&self, in_use: &HashSet<String>) -> Result<usize> {
+        match self {
+            Self::Oci(i) => i.reclaim_unused(in_use).await,
+            Self::Fake(i) => i.reclaim_unused(in_use).await,
+        }
+    }
+}
+
+/// Static enum dispatch over host and in-memory fake volume managers.
+#[derive(Clone, Debug)]
+pub enum NodeVolumeManager {
+    /// Production host volume manager (`rk-mount` / `rk-projected` / CSI).
+    Host(Arc<HostVolumeManager>),
+    /// In-memory fake volume manager (`--fake-runtime`).
+    Fake(Arc<FakeVolumes>),
+}
+
+macro_rules! dispatch_vol {
+    ($self:expr, $v:ident => $body:expr) => {
+        match $self {
+            Self::Host($v) => $body,
+            Self::Fake($v) => $body,
+        }
+    };
+}
+
+impl VolumeManager for NodeVolumeManager {
+    fn setup(&self, pod_uid: &str, plans: &[VolumePlan]) -> Result<PodVolumes> {
+        dispatch_vol!(self, v => v.setup(pod_uid, plans))
+    }
+
+    fn teardown(&self, pod_uid: &str) -> Result<()> {
+        dispatch_vol!(self, v => v.teardown(pod_uid))
+    }
+
+    fn list_pods(&self) -> Result<Vec<String>> {
+        dispatch_vol!(self, v => v.list_pods())
+    }
+
+    fn release_memory_volumes(
+        &self,
+        pod_uid: &str,
+        trusted_memory_empty_dirs: &BTreeSet<String>,
+    ) -> Result<usize> {
+        dispatch_vol!(self, v => v.release_memory_volumes(pod_uid, trusted_memory_empty_dirs))
+    }
+
+    fn write_pod_file(
+        &self,
+        pod_uid: &str,
+        name: &str,
+        content: &[u8],
+    ) -> Result<Option<(PathBuf, VolumeHandle)>> {
+        dispatch_vol!(self, v => v.write_pod_file(pod_uid, name, content))
+    }
+
+    fn create_termination_log(
+        &self,
+        pod_uid: &str,
+        file: &str,
+    ) -> Result<Option<(PathBuf, VolumeHandle)>> {
+        dispatch_vol!(self, v => v.create_termination_log(pod_uid, file))
+    }
+
+    fn read_termination_log(
+        &self,
+        pod_uid: &str,
+        file: &str,
+        max: usize,
+    ) -> Result<Option<Vec<u8>>> {
+        dispatch_vol!(self, v => v.read_termination_log(pod_uid, file, max))
+    }
+
+    fn write_termination_source(&self, pod_uid: &str, file: &str, record: &[u8]) -> Result<()> {
+        dispatch_vol!(self, v => v.write_termination_source(pod_uid, file, record))
+    }
+
+    fn read_termination_source(&self, pod_uid: &str, file: &str) -> Result<Option<Vec<u8>>> {
+        dispatch_vol!(self, v => v.read_termination_source(pod_uid, file))
+    }
+
+    fn volumes_in_use(&self) -> Vec<String> {
+        dispatch_vol!(self, v => v.volumes_in_use())
+    }
+
+    fn recorded_image_volumes(&self, pod_uid: &str) -> Result<BTreeMap<String, ImageVolume>> {
+        dispatch_vol!(self, v => v.recorded_image_volumes(pod_uid))
+    }
+
+    fn image_volume_gc_roots(&self) -> Result<Vec<String>> {
+        dispatch_vol!(self, v => v.image_volume_gc_roots())
+    }
+
+    fn expand_csi(
+        &self,
+        pod_uid: &str,
+        volume_name: &str,
+        required_bytes: i64,
+        secrets: &BTreeMap<String, String>,
+    ) -> Result<CsiExpandOutcome> {
+        dispatch_vol!(self, v => v.expand_csi(pod_uid, volume_name, required_bytes, secrets))
+    }
+
+    fn csi_expand_supported(&self, pod_uid: &str, volume_name: &str) -> Result<bool> {
+        dispatch_vol!(self, v => v.csi_expand_supported(pod_uid, volume_name))
+    }
+}
+
+/// Static enum dispatch over CNI, in-memory fake, and opt-in CRI pod networks.
+#[derive(Clone, Debug)]
+pub enum NodePodNetwork {
+    /// Production CNI pod network (`rk-cni`).
+    Cni(Arc<CniNetwork>),
+    /// In-memory fake pod network (`--fake-runtime`).
+    Fake(Arc<FakeNetwork>),
+    /// Opt-in CRI runtime-owned pod network (`--features cri`).
+    #[cfg(feature = "cri")]
+    Cri(Arc<crate::cri::CriRuntimeNetwork>),
+}
+
+macro_rules! dispatch_net_async {
+    ($self:expr, $n:ident => $body:expr) => {
+        match $self {
+            Self::Cni($n) => $body.await,
+            Self::Fake($n) => $body.await,
+            #[cfg(feature = "cri")]
+            Self::Cri($n) => $body.await,
+        }
+    };
+}
+
+impl PodNetwork for NodePodNetwork {
+    async fn setup(&self, att: &NetworkAttachment) -> Result<PodIps> {
+        dispatch_net_async!(self, n => n.setup(att))
+    }
+
+    async fn teardown(&self, att: &NetworkAttachment) -> Result<()> {
+        dispatch_net_async!(self, n => n.teardown(att))
+    }
+
+    async fn teardown_held(&self, att: &NetworkAttachment, hold: TeardownHold) -> Result<()> {
+        dispatch_net_async!(self, n => n.teardown_held(att, hold))
+    }
+
+    async fn status(&self, pod_uid: &str) -> Result<Option<PodIps>> {
+        dispatch_net_async!(self, n => n.status(pod_uid))
+    }
+
+    async fn attached(&self, pod_uid: &str) -> Result<bool> {
+        dispatch_net_async!(self, n => PodNetwork::attached(&**n, pod_uid))
+    }
+
+    async fn ready(&self) -> bool {
+        dispatch_net_async!(self, n => n.ready())
+    }
+}

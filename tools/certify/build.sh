@@ -21,7 +21,12 @@ git check-ref-format "$source_ref"
     exit 2
 }
 [[ -z "$(git status --porcelain)" ]] || { echo "Candidate source must be clean" >&2; exit 2; }
-export CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu RUSTKUBE_TARGET_CPU=portable RUSTKUBE_USE_LLD=0
+export CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu RUSTKUBE_TARGET_CPU=portable
+export RUSTKUBE_USE_LLD=${RUSTKUBE_USE_LLD:-1} RUSTKUBE_USE_RELR=${RUSTKUBE_USE_RELR:-0}
+if [[ "$RUSTKUBE_USE_LLD" == "1" ]] && ! command -v ld.lld >/dev/null 2>&1; then
+    echo "RUSTKUBE_USE_LLD=1 requires ld.lld in PATH (install lld or pass RUSTKUBE_USE_LLD=0)" >&2
+    exit 2
+fi
 export RELEASE_PROFILE=release CARGO_INCREMENTAL=0
 unset RUSTKUBE_PGO_USE RUSTKUBE_PGO_GENERATE CARGO_PROFILE_RELEASE_LTO CARGO_PROFILE_RELEASE_CODEGEN_UNITS
 version=$(python3 -I -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
