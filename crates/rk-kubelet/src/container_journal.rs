@@ -299,9 +299,6 @@ impl Entry {
         if attempt == cur.attempt && id == cur.id && cur.phase == Phase::Intent {
             return true;
         }
-        if attempt <= cur.attempt {
-            return false;
-        }
         let o = Observed {
             attempt,
             id: id.to_owned(),
