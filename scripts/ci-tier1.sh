@@ -42,6 +42,7 @@ if ! [[ "$max_secs" =~ ^[0-9]+$ ]]; then
     exit 1
 fi
 gate_start=$(date +%s)
+echo "==> [tier1] part=$tier1_part dev_tool=cargo"
 
 configure_fast_linker() {
     # Use clang + mold (or lld) for fast dev/test linking on Linux x86_64,
@@ -102,7 +103,7 @@ run_step() {
     elapsed=$((step_end - step_start))
     if (( rc != 0 )); then result="failed (exit $rc)"; fi
     echo "    [tier1] $label $result (${elapsed}s)"
-    if [[ -n "${GITHUB_STEP_SUMMARY:-}" && "$tier1_part" == test-* && "$tier1_part" != test-rest ]]; then
+    if [[ -n "${GITHUB_STEP_SUMMARY:-}" && "$tier1_part" == test-* ]]; then
         echo "- $label $result in ${elapsed}s" >> "$GITHUB_STEP_SUMMARY"
     fi
     return "$rc"
@@ -141,46 +142,6 @@ for pkg in "${workspace_exclude_pkgs[@]}"; do
     workspace_excludes+=(--exclude "$pkg")
 done
 
-discover_doctest_pkg_flags() {
-    # Dynamically find non-excluded workspace library crates containing doc-test
-    # code fences (`/// ``` ` or `//! ``` `) so `cargo test --doc` skips empty
-    # crates (and generated `rk-api-*` crates with no doctests) while picking up
-    # any newly added doctest automatically.
-    doctest_pkg_flags=()
-    local manifest crate_dir pkg excluded skip
-    for manifest in crates/*/Cargo.toml; do
-        [[ -f "$manifest" ]] || continue
-        crate_dir=$(dirname "$manifest")
-        pkg=$(awk '
-            /^[[:space:]]*\[/ { in_pkg = ($0 ~ /^[[:space:]]*\[package\][[:space:]]*(#.*)?$/); next }
-            in_pkg && /^[[:space:]]*name[[:space:]]*=/ {
-                val = $0
-                sub(/^[[:space:]]*name[[:space:]]*=[[:space:]]*/, "", val)
-                sub(/[[:space:]]*(#.*)?$/, "", val)
-                gsub(/^["'\'']|["'\'']$/, "", val)
-                print val
-                exit
-            }
-        ' "$manifest")
-        [[ -n "$pkg" ]] || continue
-        skip=0
-        for excluded in "${workspace_exclude_pkgs[@]}"; do
-            if [[ "$pkg" == "$excluded" ]]; then
-                skip=1
-                break
-            fi
-        done
-        (( skip == 0 )) || continue
-        # `cargo test --doc -p <pkg>` errors if the package has no library target.
-        if [[ ! -f "$crate_dir/src/lib.rs" ]] && ! grep -Eq '^[[:space:]]*\[lib\]([[:space:]]*(#.*)?)?$' "$manifest"; then
-            continue
-        fi
-        if [[ -d "$crate_dir/src" ]] && grep -Erq --include='*.rs' '^[[:space:]]*//[/!].*```' "$crate_dir/src"; then
-            doctest_pkg_flags+=(-p "$pkg")
-        fi
-    done
-}
-
 if want lint; then
     run_step "clippy (--locked --workspace --all-targets -D warnings)" cargo clippy --locked --workspace "${workspace_excludes[@]}" --all-targets -- -D warnings
 fi
@@ -191,25 +152,24 @@ if [[ "$tier1_part" == test-* && "$tier1_part" != test-rest ]]; then
     run_step "compile $pkg tests" cargo test --locked -p "$pkg" --no-run
     run_step "run $pkg tests and doctests" cargo test --locked -p "$pkg"
 elif want test || [[ "$tier1_part" == test-rest ]]; then
-# Prune stale snapshot binaries and rebuild workspace bins (e.g. rustkube-anchor, rustkube-launch)
-# before running integration tests so warm snapshots never leak pre-rename binaries.
-rm -f target/debug/rustkube-anchor target/debug/rustkube-launch
-run_step "workspace binaries (--locked --workspace --bins)" cargo build --locked --workspace "${workspace_excludes[@]}" --bins
 if [[ "$tier1_part" == test-rest ]]; then
-    # Exclude only from tests. Other suites still need the workspace binaries.
+    # Exclude isolated packages from both --bins and tests: no test-rest suite
+    # invokes isolated binaries (rustkube-server-single, rk-linearizability).
     workspace_exclude_pkgs+=("${isolated_test_pkgs[@]}")
     for pkg in "${isolated_test_pkgs[@]}"; do
         workspace_excludes+=(--exclude "$pkg")
     done
 fi
+# Prune stale snapshot binaries and rebuild workspace bins (e.g. rustkube-anchor, rustkube-launch)
+# before running integration tests so warm snapshots never leak pre-rename binaries.
+rm -f target/debug/rustkube-anchor target/debug/rustkube-launch
+run_step "workspace binaries (--locked --workspace --bins)" cargo build --locked --workspace "${workspace_excludes[@]}" --bins
 if command -v cargo-nextest >/dev/null 2>&1 || cargo nextest --version >/dev/null 2>&1; then
     run_step "workspace tests (nextest)" cargo nextest run --locked --workspace "${workspace_excludes[@]}"
-    discover_doctest_pkg_flags
-    if (( ${#doctest_pkg_flags[@]} > 0 )); then
-        run_step "workspace doctests ($(( ${#doctest_pkg_flags[@]} / 2 )) crates)" cargo test --doc --locked "${doctest_pkg_flags[@]}"
-    else
-        echo "==> [tier1] workspace doctests (no library crates with doc fences; skipped)"
-    fi
+    # Match the exact `--workspace --exclude ...` package set used by nextest so
+    # Cargo preserves unified feature fingerprints instead of recompiling crates
+    # under a narrower `-p` subset (saved ~275s on hosted runners).
+    run_step "workspace doctests" cargo test --doc --locked --workspace "${workspace_excludes[@]}"
 else
     run_step "workspace tests (cargo test)" cargo test --locked --workspace "${workspace_excludes[@]}"
 fi
@@ -321,6 +281,7 @@ run_step "isolated CI phase and budget tests" bash scripts/test-ci-tier1.sh
 run_step "load-test unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -s tools/load-test -p test_load_test.py
 run_step "forge-pgo syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/forge-pgo/forge_pgo.py tools/forge-pgo/test_unit.py
 run_step "forge-pgo unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -s tools/forge-pgo -p test_unit.py
+run_step "Colab job routing and result tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -s tools/colab-offload -p test_unit.py
 run_step "ClusterLoader2 unit tests" python3 -IB tools/clusterloader2/test_unit.py
 for script in tools/clusterloader2/*.sh; do
     run_step "$script syntax check" bash -n "$script"
@@ -450,7 +411,7 @@ fi # want lint
 gate_end=$(date +%s)
 total_elapsed=$((gate_end - gate_start))
 if (( total_elapsed >= max_secs )); then
-    message="Tier-1 $tier1_part checks passed but took ${total_elapsed}s (budget <${max_secs}s)"
+    message="Tier-1 $tier1_part checks passed but took ${total_elapsed}s (budget <${max_secs}s) dev_tool=cargo"
     if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
         echo "- $message" >> "$GITHUB_STEP_SUMMARY"
     fi
@@ -460,5 +421,5 @@ if (( total_elapsed >= max_secs )); then
     fi
     echo "WARNING: $message" >&2
 else
-    echo "==> [tier1] ALL CHECKS PASSED in ${total_elapsed}s (budget: <${max_secs}s)"
+    echo "==> [tier1] ALL CHECKS PASSED in ${total_elapsed}s (budget: <${max_secs}s) dev_tool=cargo"
 fi

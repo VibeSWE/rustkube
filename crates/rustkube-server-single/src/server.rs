@@ -4,7 +4,6 @@
 //! audit, cluster bootstrap, in-process controllers, `rk-scheduler`, and
 //! `rk-kubelet` over `AuditingLoopback`.
 
-use core::marker::PhantomData;
 use std::io::{self, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -82,6 +81,9 @@ use crate::ha_server::{
 };
 use crate::ha_voter::open_ha_replica_store;
 use crate::https::{HttpsHandle, bind_tcp_listener, serve_https};
+use crate::kubelet_env::{
+    NodeImageService, NodeKubeletEnv, NodePodNetwork, NodePodRuntime, NodeVolumeManager,
+};
 use crate::log;
 use crate::node_graph::run_node_graph_feeder;
 use crate::node_ipam::SharedIpam;
@@ -143,47 +145,6 @@ impl KubeletEnv for CriKubeletEnv {
     type Network = crate::cri::CriRuntimeNetwork;
 }
 
-struct RtKubeletEnvFor<S>(PhantomData<fn() -> S>);
-
-impl<S: KvStore + 'static> KubeletEnv for RtKubeletEnvFor<S>
-where
-    S::Watch: 'static,
-{
-    type Client = AuditingLoopback<S>;
-    type Runtime = RtPodRuntime;
-    type Images = OciImageService;
-    type Volumes = HostVolumeManager;
-    type Network = CniNetwork;
-}
-
-struct FakeKubeletEnvFor<S>(PhantomData<fn() -> S>);
-
-impl<S: KvStore + 'static> KubeletEnv for FakeKubeletEnvFor<S>
-where
-    S::Watch: 'static,
-{
-    type Client = AuditingLoopback<S>;
-    type Runtime = FakeRuntime;
-    type Images = FakeImages;
-    type Volumes = FakeVolumes;
-    type Network = FakeNetwork;
-}
-
-#[cfg(feature = "cri")]
-struct CriKubeletEnvFor<S>(PhantomData<fn() -> S>);
-
-#[cfg(feature = "cri")]
-impl<S: KvStore + 'static> KubeletEnv for CriKubeletEnvFor<S>
-where
-    S::Watch: 'static,
-{
-    type Client = AuditingLoopback<S>;
-    type Runtime = rustkube_cri_client::CriPodRuntime;
-    type Images = OciImageService;
-    type Volumes = HostVolumeManager;
-    type Network = crate::cri::CriRuntimeNetwork;
-}
-
 /// Optional handles to the in-memory fake kubelet backends (populated when
 /// `RuntimeMode::Fake` is used, allowing tests to inspect runtime/network state).
 #[derive(Clone, Debug)]
@@ -200,42 +161,26 @@ pub struct FakeKubeletHandles {
     pub pods: rk_kubelet::KubeletPodLookup,
 }
 
-enum KubeletInstance<S: KvStore + 'static>
+struct KubeletInstance<S: ControlPlaneStore>
 where
     S::Watch: 'static,
 {
-    Rt(Kubelet<RtKubeletEnvFor<S>>),
-    Fake(Kubelet<FakeKubeletEnvFor<S>>, FakeKubeletHandles),
-    #[cfg(feature = "cri")]
-    Cri(Kubelet<CriKubeletEnvFor<S>>),
+    kubelet: Kubelet<NodeKubeletEnv<S::RuntimeClient>>,
+    fake: Option<FakeKubeletHandles>,
 }
 
-impl<S: KvStore + 'static> KubeletInstance<S>
+impl<S: ControlPlaneStore> KubeletInstance<S>
 where
     S::Watch: 'static,
 {
     async fn start(&self) -> Result<(), ServerError> {
-        match self {
-            Self::Rt(k) => Box::pin(k.start())
-                .await
-                .map_err(|e| err_kubelet(format!("start rt kubelet: {e}"))),
-            Self::Fake(k, _) => Box::pin(k.start())
-                .await
-                .map_err(|e| err_kubelet(format!("start fake kubelet: {e}"))),
-            #[cfg(feature = "cri")]
-            Self::Cri(k) => Box::pin(k.start())
-                .await
-                .map_err(|e| err_kubelet(format!("start cri kubelet: {e}"))),
-        }
+        Box::pin(self.kubelet.start())
+            .await
+            .map_err(|e| err_kubelet(format!("start kubelet: {e}")))
     }
 
     async fn shutdown(&self) {
-        match self {
-            Self::Rt(k) => k.shutdown().await,
-            Self::Fake(k, _) => k.shutdown().await,
-            #[cfg(feature = "cri")]
-            Self::Cri(k) => k.shutdown().await,
-        }
+        self.kubelet.shutdown().await;
     }
 
     /// [`Self::shutdown`], then — when the node runtime this process owns is
@@ -247,22 +192,15 @@ where
         if !owns_runtime {
             return Ok(());
         }
-        let res = match self {
-            Self::Rt(k) => k.teardown_all_pods_for_shutdown().await,
-            Self::Fake(k, _) => k.teardown_all_pods_for_shutdown().await,
-            #[cfg(feature = "cri")]
-            Self::Cri(k) => k.teardown_all_pods_for_shutdown().await,
-        };
-        res.map(|_n| ())
+        self.kubelet
+            .teardown_all_pods_for_shutdown()
+            .await
+            .map(|_n| ())
             .map_err(|e| err_kubelet(format!("tear down pods of the owned runtime: {e}")))
     }
 
     fn fake_handles(&self) -> Option<&FakeKubeletHandles> {
-        if let Self::Fake(_, h) = self {
-            Some(h)
-        } else {
-            None
-        }
+        self.fake.as_ref()
     }
 
     fn service_informer(&self) -> Option<SharedIndexInformer<ServiceObj>> {
@@ -286,24 +224,9 @@ where
     /// condition, as a diagnosis code plus a sentence), or `None` when it is
     /// `true`; feeds the startup node-readiness timeout.
     fn readiness_blocker(&self) -> Option<(ErrorCode, &'static str)> {
-        let (h, updates, published) = match self {
-            Self::Rt(k) => (
-                k.health().snapshot(),
-                k.stats().node_status_updates,
-                k.last_published_ready(),
-            ),
-            Self::Fake(k, _) => (
-                k.health().snapshot(),
-                k.stats().node_status_updates,
-                k.last_published_ready(),
-            ),
-            #[cfg(feature = "cri")]
-            Self::Cri(k) => (
-                k.health().snapshot(),
-                k.stats().node_status_updates,
-                k.last_published_ready(),
-            ),
-        };
+        let h = self.kubelet.health().snapshot();
+        let updates = self.kubelet.stats().node_status_updates;
+        let published = self.kubelet.last_published_ready();
         if !h.runtime_ready {
             Some((
                 ErrorCode::RuntimeNotReady,
@@ -1201,7 +1124,7 @@ where
         dra: Some(DraOptions::default()),
         ..SchedulerOptions::default()
     };
-    let scheduler = match Scheduler::new(loopback.clone(), sched_opts) {
+    let scheduler = match Scheduler::new(St::wrap_runtime_client(loopback.clone()), sched_opts) {
         Ok(s) => s,
         Err(e) => {
             cleanup_listeners(api_https, metrics_https, store).await;
@@ -3429,7 +3352,7 @@ async fn degraded_bringup<S>(
     config: ServerConfig,
     loopback: AuditingLoopback<S>,
     deferred: Option<DeferredBootstrap<S>>,
-    scheduler: Scheduler<AuditingLoopback<S>>,
+    scheduler: Scheduler<S::RuntimeClient>,
     local_csi: LocalCsi,
     root_ca_pem: String,
     hpa_metrics: Option<rk_controller_manager::podautoscaler::metrics::MetricsFetch>,
@@ -4675,7 +4598,7 @@ fn build_rt_kubelet<S>(
     clock: Arc<SystemClock>,
 ) -> Result<(KubeletInstance<S>, KubeletEndpoint), ServerError>
 where
-    S: KvStore + 'static,
+    S: ControlPlaneStore,
     S::Watch: 'static,
 {
     let log_root = kcfg.log_root.clone();
@@ -4757,12 +4680,12 @@ where
         ..CniRuntimeConfig::default()
     };
     let network = Arc::new(CniNetwork::new(CniRuntime::new(cni_cfg)));
-    let deps = Deps::<RtKubeletEnvFor<S>> {
-        client: Arc::new(loopback),
-        runtime: Arc::clone(&runtime),
-        images,
-        volumes,
-        network,
+    let deps = Deps::<NodeKubeletEnv<S::RuntimeClient>> {
+        client: Arc::new(S::wrap_runtime_client(loopback)),
+        runtime: Arc::new(NodePodRuntime::Rt(Arc::clone(&runtime))),
+        images: Arc::new(NodeImageService::Oci(images)),
+        volumes: Arc::new(NodeVolumeManager::Host(volumes)),
+        network: Arc::new(NodePodNetwork::Cni(network)),
         clock,
     };
     let kubelet =
@@ -4770,7 +4693,13 @@ where
     install_eviction_provider(config, kubelet.eviction(), false);
     let pods = kubelet.pod_lookup();
     let endpoint = endpoint.start(config, NodeRuntime::Rt(runtime), pods, log_root)?;
-    Ok((KubeletInstance::Rt(kubelet), endpoint))
+    Ok((
+        KubeletInstance {
+            kubelet,
+            fake: None,
+        },
+        endpoint,
+    ))
 }
 
 struct SharedServiceInformerGuard<S>
@@ -4869,7 +4798,7 @@ fn build_kubelet<S>(
     service_informer: Option<SharedIndexInformer<ServiceObj>>,
 ) -> Result<(KubeletInstance<S>, KubeletEndpoint), ServerError>
 where
-    S: KvStore + 'static,
+    S: ControlPlaneStore,
     S::Watch: 'static,
 {
     let mut kcfg = build_kubelet_config(config, endpoint.port());
@@ -4883,12 +4812,12 @@ where
             let images = Arc::new(FakeImages::default());
             let volumes = Arc::new(FakeVolumes::default());
             let network = Arc::new(FakeNetwork::default());
-            let deps = Deps::<FakeKubeletEnvFor<S>> {
-                client: Arc::new(loopback),
-                runtime: Arc::clone(&runtime),
-                images: Arc::clone(&images),
-                volumes: Arc::clone(&volumes),
-                network: Arc::clone(&network),
+            let deps = Deps::<NodeKubeletEnv<S::RuntimeClient>> {
+                client: Arc::new(S::wrap_runtime_client(loopback)),
+                runtime: Arc::new(NodePodRuntime::Fake(Arc::clone(&runtime))),
+                images: Arc::new(NodeImageService::Fake(Arc::clone(&images))),
+                volumes: Arc::new(NodeVolumeManager::Fake(Arc::clone(&volumes))),
+                network: Arc::new(NodePodNetwork::Fake(Arc::clone(&network))),
                 clock,
             };
             let kubelet = Kubelet::new(deps, kcfg)
@@ -4905,16 +4834,16 @@ where
                 log_root,
             )?;
             Ok((
-                KubeletInstance::Fake(
+                KubeletInstance {
                     kubelet,
-                    FakeKubeletHandles {
+                    fake: Some(FakeKubeletHandles {
                         runtime,
                         images,
                         volumes,
                         network,
                         pods,
-                    },
-                ),
+                    }),
+                },
                 endpoint,
             ))
         }
@@ -4949,12 +4878,12 @@ where
                 loopback.clone(),
             ));
             let network = Arc::new(crate::cri::CriRuntimeNetwork::new(Arc::clone(&runtime)));
-            let deps = Deps::<CriKubeletEnvFor<S>> {
-                client: Arc::new(loopback),
-                runtime: Arc::clone(&runtime),
-                images,
-                volumes,
-                network,
+            let deps = Deps::<NodeKubeletEnv<S::RuntimeClient>> {
+                client: Arc::new(S::wrap_runtime_client(loopback)),
+                runtime: Arc::new(NodePodRuntime::Cri(Arc::clone(&runtime))),
+                images: Arc::new(NodeImageService::Oci(images)),
+                volumes: Arc::new(NodeVolumeManager::Host(volumes)),
+                network: Arc::new(NodePodNetwork::Cri(network)),
                 clock,
             };
             let kubelet = Kubelet::new(deps, kcfg)
@@ -4965,7 +4894,13 @@ where
             install_eviction_provider(config, kubelet.eviction(), false);
             let pods = kubelet.pod_lookup();
             let endpoint = endpoint.start(config, NodeRuntime::Cri(runtime), pods, log_root)?;
-            Ok((KubeletInstance::Cri(kubelet), endpoint))
+            Ok((
+                KubeletInstance {
+                    kubelet,
+                    fake: None,
+                },
+                endpoint,
+            ))
         }
     }
 }
@@ -5008,7 +4943,7 @@ async fn wait_node_schedulable<S>(
     shutdown: &mut ShutdownSignal,
 ) -> Result<(), ServerError>
 where
-    S: KvStore + 'static,
+    S: ControlPlaneStore,
     S::Watch: 'static,
 {
     let ctx = RequestContext::new(node_controller_identity())

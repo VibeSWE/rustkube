@@ -3667,3 +3667,503 @@ async fn r10_layer_flight_never_shares_another_pulls_budget() {
         drop(std::fs::remove_dir_all(&root));
     }
 }
+
+// ============================================================================
+// Performance & Resilience: Keep-alive pooling, retries, parallel layers, HEAD
+// ============================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connection_pool_reuses_keep_alive_and_recovers_from_stale_idle_socket() {
+    let mut layers = Vec::new();
+    for i in 0..6 {
+        let mut tb = TarBuilder::new();
+        tb.add_file_full(
+            &format!("opt/layer-{i}.txt"),
+            0o644,
+            0,
+            0,
+            format!("payload-{i}").as_bytes(),
+            &[],
+        );
+        layers.push(tb.finish_gz());
+    }
+    let (cfg_bytes, cfg_digest, man_bytes, _) = make_oci_config_and_manifest("amd64", &layers);
+    let mut blobs = HashMap::new();
+    blobs.insert(cfg_digest.as_canonical_string(), cfg_bytes);
+    for (gz, blob_d, _) in &layers {
+        blobs.insert(blob_d.as_canonical_string(), gz.clone());
+    }
+    let manifests = Arc::new(HashMap::from([(
+        "pool/app:v1".to_owned(),
+        (MEDIA_TYPE_OCI_MANIFEST_V1.to_owned(), man_bytes),
+    )]));
+    let blobs = Arc::new(blobs);
+
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    {
+        let accepted = Arc::clone(&accepted);
+        let requests = Arc::clone(&requests);
+        let manifests = Arc::clone(&manifests);
+        let blobs = Arc::clone(&blobs);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                accepted.fetch_add(1, Ordering::SeqCst);
+                let requests = Arc::clone(&requests);
+                let manifests = Arc::clone(&manifests);
+                let blobs = Arc::clone(&blobs);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        requests.fetch_add(1, Ordering::SeqCst);
+                        let path = req.uri().path().to_owned();
+                        let manifests = Arc::clone(&manifests);
+                        let blobs = Arc::clone(&blobs);
+                        async move {
+                            if let Some(rest) = path.strip_prefix("/v2/") {
+                                if let Some((repo, reference)) = rest.split_once("/manifests/") {
+                                    let key = format!("{repo}:{reference}");
+                                    if let Some((ct, body)) = manifests.get(&key) {
+                                        return Ok::<_, Infallible>(
+                                            Response::builder()
+                                                .status(StatusCode::OK)
+                                                .header(CONTENT_TYPE, ct.as_str())
+                                                .body(Full::new(Bytes::from(body.clone())))
+                                                .unwrap(),
+                                        );
+                                    }
+                                } else if let Some((_, digest)) = rest.split_once("/blobs/") {
+                                    if let Some(body) = blobs.get(digest) {
+                                        return Ok(Response::builder()
+                                            .status(StatusCode::OK)
+                                            .body(Full::new(Bytes::from(body.clone())))
+                                            .unwrap());
+                                    }
+                                }
+                            }
+                            Ok(Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap())
+                        }
+                    });
+                    drop(
+                        http1::Builder::new()
+                            .keep_alive(true)
+                            .serve_connection(TokioIo::new(stream), svc)
+                            .await,
+                    );
+                });
+            }
+        });
+    }
+
+    // 1. Sequential pull (1 manifest + 1 config + 6 layers = 8 HTTP requests)
+    //    must reuse a SINGLE keep-alive TCP connection!
+    let tmp_root = make_temp_dir("conn-pool-seq");
+    let client =
+        RegistryClient::new(RegistryConfig::default().with_insecure_registry(addr.to_string()))
+            .unwrap();
+    let puller = ImagePuller::new(client.clone(), ImageStore::open(&tmp_root).unwrap())
+        .with_max_concurrent_layers(1);
+    let img_ref = format!("{addr}/pool/app:v1");
+    let pulled = puller
+        .pull_for_platform(&img_ref, &Platform::linux_amd64())
+        .await
+        .unwrap();
+    assert_eq!(pulled.layer_dirs.len(), 6);
+    assert_eq!(requests.load(Ordering::SeqCst), 8);
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        1,
+        "8 sequential HTTP requests must reuse 1 keep-alive TCP connection"
+    );
+
+    // 2. Warm pull re-verifying all 7 blobs via HEAD also reuses the SAME connection!
+    puller
+        .pull_for_platform(&img_ref, &Platform::linux_amd64())
+        .await
+        .unwrap();
+    assert_eq!(requests.load(Ordering::SeqCst), 16);
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        1,
+        "warm pull with HEAD verify_blob_access must reuse the existing pooled connection"
+    );
+    drop(std::fs::remove_dir_all(&tmp_root));
+
+    // 3. Stale idle keep-alive recovery: server serves 1 request over keep-alive
+    //    then immediately closes the socket; client's 2nd request must detect
+    //    the dead pooled socket and transparently redial and succeed.
+    let stale_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stale_addr = stale_listener.local_addr().unwrap();
+    let stale_accepts = Arc::new(AtomicUsize::new(0));
+    {
+        let stale_accepts = Arc::clone(&stale_accepts);
+        let manifests = Arc::clone(&manifests);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = stale_listener.accept().await {
+                use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                stale_accepts.fetch_add(1, Ordering::SeqCst);
+                let (_, body) = manifests.get("pool/app:v1").unwrap().clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    drop(stream.read(&mut buf).await);
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {MEDIA_TYPE_OCI_MANIFEST_V1}\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    drop(stream.write_all(hdr.as_bytes()).await);
+                    drop(stream.write_all(&body).await);
+                    drop(stream.flush().await);
+                    // Abruptly close socket WITHOUT sending `Connection: close`!
+                    drop(stream);
+                });
+            }
+        });
+    }
+    let stale_client = RegistryClient::new(
+        RegistryConfig::default()
+            .with_insecure_registry(stale_addr.to_string())
+            .with_max_retries(0),
+    )
+    .unwrap();
+    let stale_ref = ImageReference::parse(&format!("{stale_addr}/pool/app:v1")).unwrap();
+    stale_client.fetch_manifest(&stale_ref, None).await.unwrap();
+    // Give the server task a moment to close the TCP socket after sending response #1.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    stale_client.fetch_manifest(&stale_ref, None).await.unwrap();
+    assert_eq!(
+        stale_accepts.load(Ordering::SeqCst),
+        2,
+        "stale pooled socket must transparently redial even with max_retries=0"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transient_registry_errors_retry_with_backoff_while_non_retryable_fail_fast() {
+    let mut tb = TarBuilder::new();
+    tb.add_file_full("bin/ok", 0o755, 0, 0, b"ok", &[]);
+    let layer = tb.finish_gz();
+    let (cfg_bytes, cfg_digest, man_bytes, _) =
+        make_oci_config_and_manifest("amd64", std::slice::from_ref(&layer));
+    let blobs = Arc::new(HashMap::from([
+        (cfg_digest.as_canonical_string(), cfg_bytes),
+        (layer.1.as_canonical_string(), layer.0),
+    ]));
+    let man_bytes = Arc::new(man_bytes);
+
+    let manifest_attempts = Arc::new(AtomicUsize::new(0));
+    let blob_attempts = Arc::new(AtomicUsize::new(0));
+    let not_found_attempts = Arc::new(AtomicUsize::new(0));
+    let addr = {
+        let manifest_attempts = Arc::clone(&manifest_attempts);
+        let blob_attempts = Arc::clone(&blob_attempts);
+        let not_found_attempts = Arc::clone(&not_found_attempts);
+        let blobs = Arc::clone(&blobs);
+        let man_bytes = Arc::clone(&man_bytes);
+        start_http_server(move |req: Request<Incoming>| {
+            let path = req.uri().path().to_owned();
+            let manifest_attempts = Arc::clone(&manifest_attempts);
+            let blob_attempts = Arc::clone(&blob_attempts);
+            let not_found_attempts = Arc::clone(&not_found_attempts);
+            let blobs = Arc::clone(&blobs);
+            let man_bytes = Arc::clone(&man_bytes);
+            async move {
+                if path == "/v2/retry/app/manifests/v1" {
+                    let n = manifest_attempts.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        return Response::builder()
+                            .status(StatusCode::SERVICE_UNAVAILABLE)
+                            .header("Retry-After", "0")
+                            .body(Full::new(Bytes::from_static(b"starting up")))
+                            .unwrap();
+                    }
+                    if n == 1 {
+                        return Response::builder()
+                            .status(StatusCode::TOO_MANY_REQUESTS)
+                            .header("Retry-After", "0")
+                            .body(Full::new(Bytes::from_static(b"rate limited")))
+                            .unwrap();
+                    }
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, MEDIA_TYPE_OCI_MANIFEST_V1)
+                        .body(Full::new(Bytes::from(man_bytes.as_ref().clone())))
+                        .unwrap();
+                }
+                if path == "/v2/retry/missing/manifests/v1" {
+                    not_found_attempts.fetch_add(1, Ordering::SeqCst);
+                    return Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .body(Full::new(Bytes::from_static(b"missing")))
+                        .unwrap();
+                }
+                if let Some((_, digest)) = path.split_once("/blobs/") {
+                    let n = blob_attempts.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        return Response::builder()
+                            .status(StatusCode::BAD_GATEWAY)
+                            .body(Full::new(Bytes::from_static(b"upstream gateway")))
+                            .unwrap();
+                    }
+                    if let Some(body) = blobs.get(digest) {
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .body(Full::new(Bytes::from(body.clone())))
+                            .unwrap();
+                    }
+                }
+                Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap()
+            }
+        })
+        .await
+    };
+
+    let mut cfg = RegistryConfig::default().with_insecure_registry(addr.to_string());
+    cfg.retry_base_delay = Duration::from_millis(10);
+    cfg.retry_max_delay = Duration::from_millis(50);
+    let client = RegistryClient::new(cfg).unwrap();
+    let tmp_root = make_temp_dir("transient-retry");
+    let puller = ImagePuller::new(client.clone(), ImageStore::open(&tmp_root).unwrap());
+
+    let pulled = puller
+        .pull_for_platform(&format!("{addr}/retry/app:v1"), &Platform::linux_amd64())
+        .await
+        .expect("transient 503/429/502 errors must recover automatically");
+    assert_eq!(pulled.layer_dirs.len(), 1);
+    assert_eq!(manifest_attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(blob_attempts.load(Ordering::SeqCst), 3); // 1 failed 502 + config + layer
+
+    // 404 must fail immediately with 0 retries.
+    let missing_ref = ImageReference::parse(&format!("{addr}/retry/missing:v1")).unwrap();
+    let err = client.fetch_manifest(&missing_ref, None).await.unwrap_err();
+    assert!(matches!(
+        err.kind(),
+        ErrorKind::RegistryStatus { status: 404, .. }
+    ));
+    assert_eq!(
+        not_found_attempts.load(Ordering::SeqCst),
+        1,
+        "404 must not be retried"
+    );
+    drop(std::fs::remove_dir_all(&tmp_root));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_layer_pull_overlaps_downloads_and_preserves_manifest_order() {
+    let mut layers = Vec::new();
+    for i in 0..8 {
+        let mut tb = TarBuilder::new();
+        tb.add_file_full(
+            &format!("etc/layer_{i}.txt"),
+            0o644,
+            0,
+            0,
+            format!("content-{i}").as_bytes(),
+            &[],
+        );
+        layers.push(tb.finish_gz());
+    }
+    let (cfg_bytes, cfg_digest, man_bytes, _) = make_oci_config_and_manifest("amd64", &layers);
+    let mut blobs = HashMap::new();
+    blobs.insert(cfg_digest.as_canonical_string(), cfg_bytes);
+    for (gz, blob_d, _) in &layers {
+        blobs.insert(blob_d.as_canonical_string(), gz.clone());
+    }
+    let blobs = Arc::new(blobs);
+    let man_bytes = Arc::new(man_bytes);
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let layer_blob_digests: Arc<std::collections::HashSet<String>> = Arc::new(
+        layers
+            .iter()
+            .map(|(_, d, _)| d.as_canonical_string())
+            .collect(),
+    );
+
+    let addr = {
+        let blobs = Arc::clone(&blobs);
+        let man_bytes = Arc::clone(&man_bytes);
+        let in_flight = Arc::clone(&in_flight);
+        let max_in_flight = Arc::clone(&max_in_flight);
+        let layer_blob_digests = Arc::clone(&layer_blob_digests);
+        start_http_server(move |req: Request<Incoming>| {
+            let path = req.uri().path().to_owned();
+            let blobs = Arc::clone(&blobs);
+            let man_bytes = Arc::clone(&man_bytes);
+            let in_flight = Arc::clone(&in_flight);
+            let max_in_flight = Arc::clone(&max_in_flight);
+            let layer_blob_digests = Arc::clone(&layer_blob_digests);
+            async move {
+                if path == "/v2/par/app/manifests/v1" {
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, MEDIA_TYPE_OCI_MANIFEST_V1)
+                        .body(Full::new(Bytes::from(man_bytes.as_ref().clone())))
+                        .unwrap();
+                }
+                if let Some((_, digest)) = path.split_once("/blobs/") {
+                    let is_layer = layer_blob_digests.contains(digest);
+                    if is_layer {
+                        let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    if let Some(body) = blobs.get(digest) {
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .body(Full::new(Bytes::from(body.clone())))
+                            .unwrap();
+                    }
+                }
+                Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap()
+            }
+        })
+        .await
+    };
+
+    let tmp_root = make_temp_dir("parallel-layers");
+    let client =
+        RegistryClient::new(RegistryConfig::default().with_insecure_registry(addr.to_string()))
+            .unwrap();
+    let puller = ImagePuller::new(client, ImageStore::open(&tmp_root).unwrap())
+        .with_max_concurrent_layers(4);
+
+    let t0 = std::time::Instant::now();
+    let pulled = puller
+        .pull_for_platform(&format!("{addr}/par/app:v1"), &Platform::linux_amd64())
+        .await
+        .unwrap();
+    let elapsed = t0.elapsed();
+
+    // 8 layers x 60ms serial would take >= 480ms; 4-way parallel completes in ~120-200ms.
+    let peak = max_in_flight.load(Ordering::SeqCst);
+    assert!(
+        (2..=4).contains(&peak),
+        "expected bounded parallel layer fetches in 2..=4, observed peak={peak}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(400),
+        "parallel 8-layer pull should beat serial 480ms baseline (took {elapsed:?})"
+    );
+    assert_eq!(pulled.layer_dirs.len(), 8);
+    // Verify exact base-first manifest order is preserved.
+    for (i, dir) in pulled.layer_dirs.iter().enumerate() {
+        let got = std::fs::read_to_string(dir.join(format!("etc/layer_{i}.txt"))).unwrap();
+        assert_eq!(got, format!("content-{i}"));
+    }
+    drop(std::fs::remove_dir_all(&tmp_root));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verify_blob_access_uses_head_and_falls_back_to_get_on_405() {
+    let mut tb = TarBuilder::new();
+    tb.add_file_full("hello.txt", 0o644, 0, 0, b"hi", &[]);
+    let layer = tb.finish_gz();
+    let (cfg_bytes, cfg_digest, man_bytes, _) =
+        make_oci_config_and_manifest("amd64", std::slice::from_ref(&layer));
+    let blobs = Arc::new(HashMap::from([
+        (cfg_digest.as_canonical_string(), cfg_bytes),
+        (layer.1.as_canonical_string(), layer.0),
+    ]));
+    let man_bytes = Arc::new(man_bytes);
+    let head_hits = Arc::new(AtomicUsize::new(0));
+    let get_blob_hits = Arc::new(AtomicUsize::new(0));
+    let reject_head_with_405 = Arc::new(AtomicBool::new(false));
+
+    let addr = {
+        let blobs = Arc::clone(&blobs);
+        let man_bytes = Arc::clone(&man_bytes);
+        let head_hits = Arc::clone(&head_hits);
+        let get_blob_hits = Arc::clone(&get_blob_hits);
+        let reject_head_with_405 = Arc::clone(&reject_head_with_405);
+        start_http_server(move |req: Request<Incoming>| {
+            let method = req.method().clone();
+            let path = req.uri().path().to_owned();
+            let blobs = Arc::clone(&blobs);
+            let man_bytes = Arc::clone(&man_bytes);
+            let head_hits = Arc::clone(&head_hits);
+            let get_blob_hits = Arc::clone(&get_blob_hits);
+            let reject_head_with_405 = Arc::clone(&reject_head_with_405);
+            async move {
+                if path == "/v2/headtest/app/manifests/v1" {
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, MEDIA_TYPE_OCI_MANIFEST_V1)
+                        .body(Full::new(Bytes::from(man_bytes.as_ref().clone())))
+                        .unwrap();
+                }
+                if let Some((_, digest)) = path.split_once("/blobs/") {
+                    if method == http::Method::HEAD {
+                        head_hits.fetch_add(1, Ordering::SeqCst);
+                        if reject_head_with_405.load(Ordering::SeqCst) {
+                            return Response::builder()
+                                .status(StatusCode::METHOD_NOT_ALLOWED)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap();
+                        }
+                        if blobs.contains_key(digest) {
+                            return Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap();
+                        }
+                    } else if let Some(body) = blobs.get(digest) {
+                        get_blob_hits.fetch_add(1, Ordering::SeqCst);
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .body(Full::new(Bytes::from(body.clone())))
+                            .unwrap();
+                    }
+                }
+                Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap()
+            }
+        })
+        .await
+    };
+
+    let tmp_root = make_temp_dir("head-verify");
+    let client =
+        RegistryClient::new(RegistryConfig::default().with_insecure_registry(addr.to_string()))
+            .unwrap();
+    let puller = ImagePuller::new(client, ImageStore::open(&tmp_root).unwrap());
+    let img_ref = format!("{addr}/headtest/app:v1");
+
+    // Cold pull downloads config + layer via GET.
+    puller
+        .pull_for_platform(&img_ref, &Platform::linux_amd64())
+        .await
+        .unwrap();
+    assert_eq!(get_blob_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(head_hits.load(Ordering::SeqCst), 0);
+
+    // Warm pull verifies both cached blobs via HEAD without issuing GETs.
+    puller
+        .pull_for_platform(&img_ref, &Platform::linux_amd64())
+        .await
+        .unwrap();
+    assert_eq!(head_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(get_blob_hits.load(Ordering::SeqCst), 2);
+
+    // If registry rejects HEAD with 405, verify_blob_access falls back cleanly to GET.
+    reject_head_with_405.store(true, Ordering::SeqCst);
+    puller
+        .pull_for_platform(&img_ref, &Platform::linux_amd64())
+        .await
+        .unwrap();
+    assert_eq!(head_hits.load(Ordering::SeqCst), 4);
+    assert_eq!(get_blob_hits.load(Ordering::SeqCst), 4);
+    drop(std::fs::remove_dir_all(&tmp_root));
+}

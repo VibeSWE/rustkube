@@ -6,7 +6,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 bin=$work/bin
 pybin=$work/pybin
-home=$work/cache/rustkube/forge/v0.2.0/x86_64-unknown-linux-gnu
+home=$work/cache/rustkube/forge/v0.2.1/x86_64-unknown-linux-gnu
 plugin=librustc_codegen_forge.so
 mkdir -p "$bin" "$pybin" "$home/bin" "$home/backend/1.99.1"
 
@@ -24,6 +24,12 @@ cat > "$bin/cargo" <<'EOF'
 [[ $1 == --version ]] && exit 0
 [[ -z ${FORGE_HOME:-} && -z ${CARGO_TARGET_DIR:-} ]] || exit 3
 echo "cargo $*"
+case "$*" in
+    'nextest --version') exit "${PROBE_EXIT:-1}" ;;
+    'nextest run '*) exit "${NEXTEST_EXIT:-0}" ;;
+    'test --doc '*) exit "${DOC_EXIT:-0}" ;;
+    'run --locked --package xtask -- '*) exit "${LOCK_EXIT:-0}" ;;
+esac
 EOF
 cat > "$bin/cargo-nextest" <<'EOF'
 #!/usr/bin/env bash
@@ -37,11 +43,16 @@ cat > "$home/bin/forge" <<'EOF'
 [[ $FORGE_BACKEND == "${EXPECT_BACKEND:-$FORGE_HOME/backend/librustc_codegen_forge.so}" ]] || exit 8
 [[ -z ${FORGE_STORE:-}${FORGE_STORE_S3_BUCKET:-}${FORGE_PGO_USE:-} ]] || exit 9
 echo "forge $*"
+case "$*" in
+    'test --doc '*) exit "${DOC_EXIT:-0}" ;;
+    'run --locked --package xtask -- '*) exit "${LOCK_EXIT:-0}" ;;
+esac
 exit "${FORGE_EXIT:-0}"
 EOF
 cat > "$bin/rustup" <<'EOF'
 #!/usr/bin/env bash
 [[ $1 == --version ]] && exit 0
+[[ $1 == run ]] && exit "${MSRV_EXIT:-0}"
 [[ $RUSTUP_AUTO_INSTALL == 0 ]] || touch "$HOME/unexpected-install"
 [[ $1 == which && " ${INSTALLED-1.100.1} " == *" $3 "* ]]
 EOF
@@ -50,9 +61,15 @@ cat > "$bin/curl" <<'EOF'
 #!/usr/bin/env bash
 printf invalid > "${!#}"
 EOF
-printf '#!/bin/sh\necho "python3 $*"\n' > "$pybin/python3"
+cat > "$pybin/python3" <<'EOF'
+#!/usr/bin/env bash
+if [[ $2 == */forge_pgo.py ]]; then
+    [[ $RUSTKUBE_FORGE_VERSION == v0.2.1 ]] || exit 10
+fi
+echo "python3 $*"
+EOF
 touch "$home/backend/$plugin" "$home/backend/1.99.1/$plugin"
-echo v0.2.0 > "$home/.rustkube-forge"
+echo v0.2.1 > "$home/.rustkube-forge"
 chmod +x "$bin"/* "$pybin/python3" "$home/bin/forge"
 invoke() {
     env -i PATH="$bin:/usr/bin:/bin" HOME="$work" XDG_CACHE_HOME="$work/cache" "$@"
@@ -93,12 +110,12 @@ other=$work/preinstalled
 mkdir -p "$other/bin" "$other/backend/1.99.1"
 cp "$home/bin/forge" "$other/bin/"
 touch "$other/backend/1.99.1/$plugin"
-echo '{"name": "forge", "version": "v0.2.0"}' > "$other/manifest.json"
+echo '{"name": "forge", "version": "v0.2.1"}' > "$other/manifest.json"
 expect 'forge check' EXPECT_BACKEND="$other/backend/1.99.1/$plugin" FORGE_HOME="$other" RUSTUP_TOOLCHAIN=1.99.1 ./dev check
 refuse 'no backend for Rust 1.100.1' FORGE_HOME="$other" ./dev check
-echo '{"name": "forge", "version": "v0.1.3"}' > "$other/manifest.json"
+echo '{"name": "forge", "version": "v0.2.0"}' > "$other/manifest.json"
 expect 'forge check' FORGE_HOME="$other" ./dev check
-refuse 'is not a Forge v0.2.0 installation' RUSTKUBE_FORGE_HOME="$other" ./dev check
+refuse 'is not a Forge v0.2.1 installation' RUSTKUBE_FORGE_HOME="$other" ./dev check
 
 mkdir -p "$work/.cargo/bin"
 mv "$bin/cargo-nextest" "$work/.cargo/bin/"
@@ -108,6 +125,45 @@ grep -Fxq 'forge run --locked --package xtask -- ci-fast --ledger conformance/le
 grep -Fxq 'forge clippy --locked -p rk-wire --no-deps --all-targets -- -D warnings' "$work/scoped"
 grep -Fxq 'forge --color=auto test --no-run --locked -p rk-wire' "$work/scoped"
 grep -Fxq 'forge test --doc --locked -p rk-wire' "$work/scoped"
+tail -1 "$work/scoped" | grep -q 'ALL CHECKS PASSED .*dev_tool=forge$'
+for override in RUSTKUBE_DEV_TOOL=cargo CI=true; do
+    invoke "$override" ./scripts/verify-crate.sh rk-wire >"$work/scoped"
+    grep -Fxq 'cargo nextest run --locked -p rk-wire' "$work/scoped"
+    tail -1 "$work/scoped" | grep -q 'ALL CHECKS PASSED .*dev_tool=cargo$'
+done
+
+scoped_failure() {
+    local expected=$1 status=0
+    shift
+    invoke "$@" >"$work/scoped" 2>"$work/stderr" || status=$?
+    if [[ $status != "$expected" ]] || grep -q 'ALL CHECKS PASSED' "$work/scoped"; then
+        cat "$work/scoped" "$work/stderr" >&2
+        echo "Expected exit $expected, got $status for $*" >&2
+        exit 1
+    fi
+}
+for builder in forge cargo; do
+    scoped_failure 42 RUSTKUBE_DEV_TOOL="$builder" DOC_EXIT=42 ./scripts/verify-crate.sh rk-wire
+    scoped_failure 43 RUSTKUBE_DEV_TOOL="$builder" LOCK_EXIT=43 ./scripts/verify-crate.sh rk-wire
+    grep -Fq 'run --locked --package xtask -- ci-fast' "$work/scoped"
+    scoped_failure 44 RUSTKUBE_DEV_TOOL="$builder" INSTALLED='1.100.1 1.87.0' MSRV_EXIT=44 ./scripts/verify-crate.sh rk-wire --msrv
+done
+
+# A Cargo subcommand can be present without a separate executable.
+mv "$work/.cargo/bin/cargo-nextest" "$work/nextest"
+# A system-wide plugin must not leak into the missing-executable fixtures.
+for cmd in bash dirname git date grep sed uname; do
+    ln -s "$(command -v "$cmd")" "$bin/$cmd"
+done
+scoped_failure 42 PATH="$bin" RUSTKUBE_DEV_TOOL=cargo PROBE_EXIT=0 NEXTEST_EXIT=42 ./scripts/verify-crate.sh rk-wire
+grep -Fxq 'cargo nextest run --locked -p rk-wire' "$work/scoped"
+scoped_failure 2 PATH="$bin" PROBE_EXIT=0 ./scripts/verify-crate.sh rk-wire
+grep -q 'Forge needs a cargo-nextest executable' "$work/stderr"
+for builder in forge cargo; do
+    invoke PATH="$bin" RUSTKUBE_DEV_TOOL="$builder" PROBE_EXIT=1 ./scripts/verify-crate.sh rk-wire >"$work/scoped"
+    grep -Fxq "$builder test --locked -p rk-wire" "$work/scoped"
+done
+mv "$work/nextest" "$work/.cargo/bin/cargo-nextest"
 
 # Cargo stays the tool for formatting, explicit toolchains, CI and releases.
 expect 'cargo check' RUSTKUBE_DEV_TOOL=cargo ./dev check
@@ -128,7 +184,7 @@ expect 'cargo publish --dry-run' ./dev publish --dry-run
 [[ $(invoke ./scripts/build-release.sh) == 'cargo build --locked --workspace '*'--profile release' ]]
 
 # Benchmark binaries: Forge PGO by default, with an explicit Cargo/LLVM control.
-expect "python3 -B $PWD/tools/forge-pgo/forge_pgo.py --forge $home/bin/forge mixed" PATH="$pybin:$bin:/usr/bin:/bin" ./dev release mixed
+expect "python3 -B $PWD/tools/forge-pgo/forge_pgo.py --forge $home/bin/forge mixed" PATH="$pybin:$bin:/usr/bin:/bin" RUSTKUBE_FORGE_VERSION=v0.2.0 ./dev release mixed
 expect 'cargo build --release --locked -p rustkube --bin rustkube' RUSTKUBE_DEV_TOOL=cargo ./dev release
 expect 'cargo build --release --locked -p rustkube --bin rustkube' CI=1 ./dev release
 refuse 'takes no options' RUSTKUBE_DEV_TOOL=cargo ./dev release mixed
@@ -151,7 +207,7 @@ expect "$load --help" PATH="$load_path" tools/load-test/run.sh --help
 if invoke RK_LOAD_TEST_BUILD=llvm tools/load-test/run.sh >/dev/null 2>&1; then exit 1; fi
 
 # No silent fallback: unsupported toolchains and a missing Forge stop the build.
-refuse 'has no Forge v0.2.0 backend' VERSION=1.87.0 ./dev build
+refuse 'has no Forge v0.2.1 backend' VERSION=1.87.0 ./dev build
 refuse 'not RUSTUP_TOOLCHAIN=1.87.0' RUSTUP_TOOLCHAIN=1.87.0 ./dev check
 refuse 'rustup toolchain install 1.100.1' INSTALLED= ./dev check
 refuse 'RUSTKUBE_DEV_TOOL must be' RUSTKUBE_DEV_TOOL=llvm ./dev check

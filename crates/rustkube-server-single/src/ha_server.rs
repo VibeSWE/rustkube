@@ -13,8 +13,9 @@
 //! `coordination.k8s.io/v1` `Lease/kube-system/kube-controller-manager` runs
 //! controllers, and only the single active holder of
 //! `Lease/kube-system/kube-scheduler` runs `rk-scheduler`. Every mutation they
-//! issue goes through a [`LeaseFencedClient`] bound to the active term, so a
-//! reconciliation already in flight when the term is revoked can never commit.
+//! issue goes through an [`AuditingLoopback::with_lease_fence`] client bound to
+//! the active term, so a reconciliation already in flight when the term is
+//! revoked can never commit.
 //! On every controller-manager term (bootstrap or takeover) the holder
 //! re-publishes `default/kubernetes` Service / Endpoints / EndpointSlice for
 //! its own apiserver listener and creates any missing CoreDNS add-on object
@@ -72,7 +73,7 @@ use crate::controllers::{
     run_dra_controllers, run_node_controller_with_join, run_rbac_syncer_with_source,
 };
 use crate::error::{ServerError, err_cancelled, err_config, err_storage};
-use crate::lease_fence::LeaseFencedClient;
+use crate::kubelet_env::NodeClient;
 use crate::server::{
     ComponentHealthTracker, ComponentTaskGuard, ENDPOINTSLICE_WORKERS, coredns_addon_loopback,
     default_service_cidr_reconciler_loopback, kubernetes_service_endpoints_loopback,
@@ -670,12 +671,8 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
     let sched_raft = Arc::clone(&ha_store);
     tasks.spawn(async move {
         campaign_while_raft_leader(&sched_elector, &sched_raft, sched_sig, move |term| {
-            let fenced = LeaseFencedClient::new(
-                loopback.clone(),
-                term.clone(),
-                LEASE_NAMESPACE,
-                SCHEDULER_LEASE_NAME,
-            );
+            let fenced =
+                loopback.with_lease_fence(term.clone(), LEASE_NAMESPACE, SCHEDULER_LEASE_NAME);
             let opts = scheduler_options.clone();
             let leading_flag = Arc::clone(&scheduler_leading);
             let health = Arc::clone(&component_health);
@@ -683,7 +680,7 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
                 let _guard = LeadingGuard::enter(leading_flag);
                 let sched_alive = health.start_scheduler();
                 let _health_guard = ComponentTaskGuard(sched_alive);
-                match Scheduler::new(fenced, opts) {
+                match Scheduler::new(NodeClient::Loopback(fenced), opts) {
                     Ok(scheduler) => {
                         let _stats = scheduler.run(term.shutdown_signal()).await;
                     }
@@ -780,7 +777,7 @@ struct ControllerTermArgs {
 /// (retrying while the term lasts), then finishes any pending owned-slice
 /// finalization.
 async fn reconcile_kubernetes_endpoints_for_term(
-    client: LeaseFencedClient<AuditingLoopback<ServerStore>>,
+    client: AuditingLoopback<ServerStore>,
     store: ServerStore,
     config: ServerConfig,
     apiserver_port: u16,
@@ -817,8 +814,7 @@ async fn run_controller_manager_term(term: LeaseTerm, args: Arc<ControllerTermAr
     // Every mutation of every term task is checked against THIS term
     // immediately before dispatch (fails closed once revoked / expired) AND
     // fenced on the term's Lease `mod_rev` atomically at the store commit.
-    let fenced = LeaseFencedClient::new(
-        args.loopback.clone(),
+    let fenced = args.loopback.with_lease_fence(
         term.clone(),
         LEASE_NAMESPACE,
         CONTROLLER_MANAGER_LEASE_NAME,
@@ -827,8 +823,7 @@ async fn run_controller_manager_term(term: LeaseTerm, args: Arc<ControllerTermAr
     // Publish THIS voter's apiserver address behind `default/kubernetes` so
     // in-cluster clients follow Lease takeover.
     term_tasks.spawn(Box::pin(reconcile_kubernetes_endpoints_for_term(
-        LeaseFencedClient::new(
-            args.endpoints_loopback.clone(),
+        args.endpoints_loopback.with_lease_fence(
             term.clone(),
             LEASE_NAMESPACE,
             CONTROLLER_MANAGER_LEASE_NAME,
@@ -843,8 +838,7 @@ async fn run_controller_manager_term(term: LeaseTerm, args: Arc<ControllerTermAr
     // active controller-manager Lease term.
     term_tasks.spawn(run_default_service_cidr_reconciler(
         args.store.clone(),
-        LeaseFencedClient::new(
-            args.cidr_loopback.clone(),
+        args.cidr_loopback.with_lease_fence(
             term.clone(),
             LEASE_NAMESPACE,
             CONTROLLER_MANAGER_LEASE_NAME,
@@ -856,12 +850,8 @@ async fn run_controller_manager_term(term: LeaseTerm, args: Arc<ControllerTermAr
     // The cluster DNS add-on, created when absent by exactly one voter (the
     // Lease holder) and repaired by whichever voter takes over (F-104).
     if let Some(lb) = &args.coredns_loopback {
-        let client = LeaseFencedClient::new(
-            lb.clone(),
-            term.clone(),
-            LEASE_NAMESPACE,
-            CONTROLLER_MANAGER_LEASE_NAME,
-        );
+        let client =
+            lb.with_lease_fence(term.clone(), LEASE_NAMESPACE, CONTROLLER_MANAGER_LEASE_NAME);
         let cfg = args.config.clone();
         let sig = term_sig.clone();
         term_tasks.spawn(async move {
@@ -935,7 +925,7 @@ async fn run_controller_manager_term(term: LeaseTerm, args: Arc<ControllerTermAr
     while term_tasks.join_next().await.is_some() {}
 }
 
-type HaFencedClient = LeaseFencedClient<AuditingLoopback<ServerStore>>;
+type HaFencedClient = AuditingLoopback<ServerStore>;
 
 #[derive(Default)]
 struct TermControllers {

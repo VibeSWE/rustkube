@@ -52,6 +52,7 @@ rk-apiserver.workspace = true
 rk-authn.workspace = true
 rk-authz.workspace = true
 rk-client-api.workspace = true
+rk-client-remote.workspace = true
 rk-cni.workspace = true
 rk-controller-manager.workspace = true
 rk-controller-runtime.workspace = true
@@ -104,7 +105,6 @@ rk-api-autoscaling.workspace = true
 rk-api-batch.workspace = true
 rk-client-api = { workspace = true, features = ["testutil"] }
 rk-mvcc-cacher.workspace = true
-rk-client-remote.workspace = true
 rk-volume-binding.workspace = true
 # The runtime's real CRI log writer and wire protocol (tested by log-follower
 # and node-stream tests against real files/rotations and wire frames).

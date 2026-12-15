@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """Build the rustkube multicall binary with Forge native PGO for local and VM benchmarks.
 
-Run through `./dev release [z|mixed]`, which selects the pinned Forge v0.2.0,
-its backend for the active rustc, and the matching Cargo. Iteration builds
-only: never release, RC or conformance evidence (those use Cargo/LLVM).
+Run through `./dev release [z|mixed]`, which selects the pinned Forge release,
+its backend for the active rustc, and the matching Cargo. Use Cargo/LLVM for
+official releases, release candidates and conformance evidence.
 
-Recipe (measured on Rust 1.99.1, x86-64, 4 jobs):
-  z      release profile with opt-level z for cold code; the checked-in
-         `[profile.release.package.*] opt-level = 3` hot-kernel overrides stay.
-  mixed  z plus opt-level 3 for rustkube, serde_json, rk-api-meta, bytes and
-         rk-ssa: larger binary, faster imports.
+  z      Compact release with opt-level z for cold code. Keep the workspace's
+         hot-kernel overrides and use level 3 for rk-raft-store-snapshot.
+  mixed  For faster imports and exports, also use level 3 for rustkube,
+         serde_json, rk-api-meta, bytes and rk-ssa.
+
 Pass 1 instruments only the rustkube binary, training runs an import dry run
 and the disposable ConfigMap load test, then pass 2 rebuilds only the final
 executable with the profiles and reuses every compiled library. Each run uses
@@ -35,7 +35,13 @@ import time
 
 REPO = Path(__file__).resolve().parents[2]
 PUBLISH_DIR = Path('target') / 'forge-pgo' / 'release'
-MIXED_PACKAGES = ('rustkube', 'serde_json', 'rk-api-meta', 'bytes', 'rk-ssa')
+# A dry import doesn't exercise the archive reader. Both profiles optimize
+# it explicitly, in addition to the hot kernels in Cargo.toml.
+Z_PACKAGES = ('rk-raft-store-snapshot',)
+PROFILE_PACKAGES = {
+    'z': Z_PACKAGES,
+    'mixed': Z_PACKAGES + ('rustkube', 'serde_json', 'rk-api-meta', 'bytes', 'rk-ssa'),
+}
 # Settings that would make the passes differ or leave the private build.
 CLEARED_ENV = ('FORGE_PGO_GEN', 'FORGE_PGO_GEN_OUT', 'FORGE_PGO_ATOMIC', 'FORGE_PGO_USE',
                'FORGE_OPT', 'FORGE_LTO', 'FORGE_LAZY_LIBS', 'FORGE_LLVM', 'CARGO_TARGET_DIR',
@@ -73,13 +79,17 @@ def build_flags(forge, policy, jobs, target_dir, frozen):
     flags = [str(forge), 'build', '--release', '--frozen' if frozen else '--locked',
              '-p', 'rustkube', '--bin', 'rustkube', f'-j{jobs}', '--timings',
              '--target-dir', str(target_dir), '--no-store', '--no-llvm-fallback']
-    if policy == 'mixed':
-        for package in MIXED_PACKAGES:
-            flags += ['--config', f'profile.release.package.{package}.opt-level=3']
-        flags += ['--config', 'profile.release.package.rustkube.strip="symbols"']
-    elif policy != 'z':
+    if policy not in PROFILE_PACKAGES:
         raise ValueError(policy)
+    for package in PROFILE_PACKAGES[policy]:
+        flags += ['--config', f'profile.release.package.{package}.opt-level=3']
+    if policy == 'mixed':
+        flags += ['--config', 'profile.release.package.rustkube.strip="symbols"']
     return flags
+
+
+def profile_description(policy):
+    return 'release, opt-level z, hot package overrides kept, opt-level 3 for ' + ' '.join(PROFILE_PACKAGES[policy])
 
 
 def profile_match(log):
@@ -169,7 +179,7 @@ def git_revision():
 def parse_args(argv):
     parser = argparse.ArgumentParser(prog='./dev release', description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('policy', choices=('z', 'mixed'), nargs='?', default='z')
+    parser.add_argument('policy', choices=tuple(PROFILE_PACKAGES), nargs='?', default='z')
     parser.add_argument('--forge', type=Path, required=True, help=argparse.SUPPRESS)
     parser.add_argument('--jobs', type=int, default=4, help='Build jobs (measured with 4)')
     parser.add_argument('--offline', '--frozen', action='store_true', help='Require cached Forge and dependencies')
@@ -183,7 +193,7 @@ def parse_args(argv):
 
 
 def check_environment(env):
-    for key in ('FORGE_RUSTC', 'FORGE_CARGO', 'FORGE_BACKEND'):
+    for key in ('FORGE_RUSTC', 'FORGE_CARGO', 'FORGE_BACKEND', 'RUSTKUBE_FORGE_VERSION'):
         if not env.get(key):
             return f'{key} is unset. Run this through ./dev release.'
     if env.get('CARGO_BUILD_TARGET') or env.get('CARGO_BUILD_BUILD_DIR'):
@@ -217,11 +227,10 @@ def main(argv=None):
     frozen = opts.offline or env.get('CARGO_NET_OFFLINE') in ('true', '1')
     binary = out / 'build' / 'release' / 'rustkube'
     flags = build_flags(opts.forge, opts.policy, opts.jobs, out / 'build', frozen)
-    summary = dict(policy=opts.policy, tool='forge v0.2.0 native PGO',
+    summary = dict(policy=opts.policy, tool=f"forge {env['RUSTKUBE_FORGE_VERSION']} native PGO",
                    revision=git_revision(), backend=env['FORGE_BACKEND'],
                    rustc=subprocess.check_output([env['RK_RUSTC'], '-Vv'], text=True),
-                   profile='release, opt-level z, hot package overrides kept'
-                           + (', opt-level 3 for ' + ' '.join(MIXED_PACKAGES) if opts.policy == 'mixed' else ''))
+                   profile=profile_description(opts.policy))
     start = time.monotonic()
 
     def cpu():

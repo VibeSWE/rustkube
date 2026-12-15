@@ -43,8 +43,13 @@ Slots, warm runtimes and the result cache
   It is released on any infra error or signal, by the runtime watchdog after
   RK_COLAB_WARM_IDLE_SECS (default 1800) without a client, and replaced after
   RK_COLAB_WARM_MAX_AGE (default 43200). Use RK_COLAB_COLD=1 for builds that must be clean.
-- An identical job (commit, mode, args, cold, profile) that passed or failed within
-  RK_COLAB_CACHE_SECS (default 21600) returns its earlier result.json with "cached_from".
+- Scoped development uses Forge when ./dev setup is available. The verify-crate mode
+  also needs the checkout's verifier to use ./dev for Nextest. A verifier that calls Cargo
+  directly stays on Cargo. The host's CI setting applies to the job and its children.
+- Jobs run fresh unless RUSTKUBE_DEV_TOOL=cargo or RUSTKUBE_DEV_TOOL=forge is set explicitly.
+  A cached result must match the effective tool, commit, mode, arguments, profile and cold-build
+  requirement. It expires after RK_COLAB_CACHE_SECS (default 21600). A cache hit reports
+  "cached_from". Check "dev_tool" for the actual builder. Use Cargo for release evidence.
 - A follow-up job can keep its predecessor's place in the lane with RK_COLAB_TICKET_TS=<epoch>.
 - Upgrading the script while jobs are queued: install with `mv --exchange` and keep the old file
   under another name until its wrappers exit, so they keep a live path.

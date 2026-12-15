@@ -125,8 +125,11 @@ use rk_proxy::{
 };
 use rustkube_kubelet_rt::{RtPodRuntime, RtRuntimeConfig};
 use rustkube_oci::RegistryConfig;
-use rustkube_server_single::NodeRuntime;
 use rustkube_server_single::node_metrics::UsageMode;
+use rustkube_server_single::{
+    NodeClient, NodeImageService, NodePodNetwork, NodePodRuntime, NodeRuntime, NodeVolumeManager,
+    UnifiedKubeletEnv,
+};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
@@ -2011,10 +2014,7 @@ impl KubeletEnv for AgentRtEnv {
     type Network = CniNetwork;
 }
 
-enum AgentKubelet {
-    Fake(Kubelet<AgentFakeEnv>),
-    Rt(Kubelet<AgentRtEnv>),
-}
+struct AgentKubelet(Kubelet<UnifiedKubeletEnv>);
 
 /// Opens the agent's durable kubelet checkpoint directory and constructs the
 /// `rustkube-rt` runtime adapter with `Request::Version` capability negotiation.
@@ -2133,25 +2133,27 @@ impl AgentKubelet {
             kcfg.lease_renew_interval = every;
         }
         let clock = Arc::new(SystemClock);
-        let client = Arc::new(client);
+        let client = Arc::new(NodeClient::Remote(client));
         match &cfg.runtime {
             AgentRuntime::Fake => {
                 let runtime = Arc::new(FakeRuntime::new(clock.clone()));
-                let deps = Deps::<AgentFakeEnv> {
+                let deps = Deps::<UnifiedKubeletEnv> {
                     client,
-                    runtime: Arc::clone(&runtime),
-                    images: Arc::new(FakeImages::default()),
-                    volumes: Arc::new(FakeVolumes::default()),
-                    network: Arc::new(match cfg.pod_cidr.as_deref() {
-                        Some(cidr) => FakeNetwork::default().with_pod_cidr(cidr),
-                        None => FakeNetwork::default(),
-                    }),
+                    runtime: Arc::new(NodePodRuntime::Fake(Arc::clone(&runtime))),
+                    images: Arc::new(NodeImageService::Fake(Arc::new(FakeImages::default()))),
+                    volumes: Arc::new(NodeVolumeManager::Fake(Arc::new(FakeVolumes::default()))),
+                    network: Arc::new(NodePodNetwork::Fake(Arc::new(
+                        match cfg.pod_cidr.as_deref() {
+                            Some(cidr) => FakeNetwork::default().with_pod_cidr(cidr),
+                            None => FakeNetwork::default(),
+                        },
+                    ))),
                     clock,
                 };
                 let kubelet = Kubelet::new(deps, kcfg.clone())
                     .map_err(|e| agent_err(format!("init kubelet: {e}")))?;
                 install_agent_eviction_provider(cfg, &kcfg, kubelet.eviction(), true);
-                Ok((Self::Fake(kubelet), NodeRuntime::Fake(runtime)))
+                Ok((Self(kubelet), NodeRuntime::Fake(runtime)))
             }
             AgentRuntime::Rt {
                 socket,
@@ -2176,49 +2178,38 @@ impl AgentKubelet {
                     state_dir: cfg.data_dir.join("cni"),
                     ..CniRuntimeConfig::default()
                 })));
-                let deps = Deps::<AgentRtEnv> {
+                let deps = Deps::<UnifiedKubeletEnv> {
                     client,
-                    runtime: Arc::clone(&runtime),
-                    images,
-                    volumes,
-                    network,
+                    runtime: Arc::new(NodePodRuntime::Rt(Arc::clone(&runtime))),
+                    images: Arc::new(NodeImageService::Oci(images)),
+                    volumes: Arc::new(NodeVolumeManager::Host(volumes)),
+                    network: Arc::new(NodePodNetwork::Cni(network)),
                     clock,
                 };
                 let kubelet = Kubelet::new(deps, kcfg.clone())
                     .map_err(|e| agent_err(format!("init kubelet: {e}")))?;
                 install_agent_eviction_provider(cfg, &kcfg, kubelet.eviction(), false);
-                Ok((Self::Rt(kubelet), NodeRuntime::Rt(runtime)))
+                Ok((Self(kubelet), NodeRuntime::Rt(runtime)))
             }
         }
     }
 
     async fn start(&self) -> Result<(), AgentError> {
-        match self {
-            Self::Fake(k) => Box::pin(k.start()).await,
-            Self::Rt(k) => Box::pin(k.start()).await,
-        }
-        .map_err(|e| agent_err(format!("start kubelet: {e}")))
+        Box::pin(self.0.start())
+            .await
+            .map_err(|e| agent_err(format!("start kubelet: {e}")))
     }
 
     async fn shutdown(&self) {
-        match self {
-            Self::Fake(k) => k.shutdown().await,
-            Self::Rt(k) => k.shutdown().await,
-        }
+        self.0.shutdown().await;
     }
 
     fn published_ready(&self) -> bool {
-        match self {
-            Self::Fake(k) => k.last_published_ready(),
-            Self::Rt(k) => k.last_published_ready(),
-        }
+        self.0.last_published_ready()
     }
 
     fn pod_lookup(&self) -> rk_kubelet::KubeletPodLookup {
-        match self {
-            Self::Fake(k) => k.pod_lookup(),
-            Self::Rt(k) => k.pod_lookup(),
-        }
+        self.0.pod_lookup()
     }
 
     /// Where the endpoint reads pod / container usage: the in-memory

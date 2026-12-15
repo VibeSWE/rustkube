@@ -17,7 +17,7 @@ use rk_api_meta::Status;
 use rk_apiserver::rest::error_response;
 use rk_apiserver::{
     Authorizer, AuthzAttributes, Decision, ImpersonationRequest, LoopbackClient, LoopbackWatch,
-    RestReply, RestRequest, RestResponse,
+    RestReply, RestRequest, RestResponse, StorageFence, with_storage_fence,
 };
 use rk_client_api::{
     ClientError, CollectionRef, ContentFormat, CreateOptions, DeleteCollectionOptions,
@@ -26,12 +26,14 @@ use rk_client_api::{
     RawObject, RequestContext, ResourceObject, RkClient, Subresource, UpdateOptions, WatchOptions,
     watch_typed_mapped,
 };
+use rk_controller_runtime::LeaseTerm;
 use rk_metrics::{ApiRequestLabels, ApiVerb, HttpCode, RequestScope};
 use rk_raft_store::RaftStore;
 use rk_store_api::KvStore;
 use rk_wire::{Method, WireFormat};
 
 use crate::error::{ServerError, err_io};
+use crate::lease_fence::LeaseFence;
 use crate::pki::create_dir_all_durable;
 
 /// Authorization decision captured in an [`AuditRecord`], kept distinct from
@@ -1234,6 +1236,7 @@ fn no_identity() -> (String, String, Vec<String>, BTreeMap<String, Vec<String>>)
 pub struct AuditingLoopback<S: KvStore = RaftStore> {
     inner: LoopbackClient<S>,
     sink: Arc<AuditSink>,
+    fence: Option<Arc<LeaseFence>>,
 }
 
 impl<S: KvStore> Clone for AuditingLoopback<S> {
@@ -1241,6 +1244,7 @@ impl<S: KvStore> Clone for AuditingLoopback<S> {
         Self {
             inner: self.inner.clone(),
             sink: Arc::clone(&self.sink),
+            fence: self.fence.clone(),
         }
     }
 }
@@ -1250,6 +1254,7 @@ impl<S: KvStore> core::fmt::Debug for AuditingLoopback<S> {
         f.debug_struct("AuditingLoopback")
             .field("inner", &self.inner)
             .field("sink", &self.sink)
+            .field("fence", &self.fence)
             .finish()
     }
 }
@@ -1258,7 +1263,11 @@ impl<S: KvStore> AuditingLoopback<S> {
     /// Creates an audited loopback client wrapping `inner` and reporting to `sink`.
     #[must_use]
     pub fn new(inner: LoopbackClient<S>, sink: Arc<AuditSink>) -> Self {
-        Self { inner, sink }
+        Self {
+            inner,
+            sink,
+            fence: None,
+        }
     }
 
     /// Underlying unwrapped [`LoopbackClient`].
@@ -1275,11 +1284,34 @@ impl<S: KvStore> AuditingLoopback<S> {
         Self {
             inner: self.inner.clone().with_format(format),
             sink: Arc::clone(&self.sink),
+            fence: self.fence.clone(),
         }
     }
 
+    /// Returns a clone of this loopback client whose mutating verbs are gated
+    /// on `term` and commit-fenced on `Lease/<lease_namespace>/<lease_name>`
+    /// (3-layer fencing contract implemented by [`crate::lease_fence::LeaseFence`],
+    /// without monomorphizing controllers and scheduler a second time).
+    #[must_use]
+    pub(crate) fn with_lease_fence(
+        &self,
+        term: LeaseTerm,
+        lease_namespace: &str,
+        lease_name: &str,
+    ) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            sink: Arc::clone(&self.sink),
+            fence: Some(Arc::new(LeaseFence::new(term, lease_namespace, lease_name))),
+        }
+    }
+
+    fn fence_gate(&self, verb: &str) -> Result<Option<StorageFence>, ClientError> {
+        self.fence.as_ref().map(|f| f.gate(verb)).transpose()
+    }
+
     #[allow(clippy::too_many_arguments)]
-    async fn run_audited<T, F>(
+    async fn run_audited_inner<T, F>(
         &self,
         ctx: &RequestContext,
         verb: &str,
@@ -1289,16 +1321,27 @@ impl<S: KvStore> AuditingLoopback<S> {
         namespace: &str,
         name: &str,
         ok_code: u16,
+        fenced: bool,
         fut: F,
     ) -> Result<T, ClientError>
     where
         F: Future<Output = Result<T, ClientError>>,
     {
+        let fence = if fenced { self.fence_gate(verb)? } else { None };
         let enabled = self.sink.enabled();
         let started = Instant::now();
         // One Box::pin keeps `AuditingLoopback` futures well under `clippy::large_futures`
-        // (4096 B) while avoiding the inner two heap pins previously paid per loopback call.
-        let (res, captured) = Box::pin(scope_audit_capture(enabled, started, fut)).await;
+        // (4096 B) with zero extra heap allocation on unfenced loopback calls.
+        let (res, captured) = match fence {
+            Some(sf) => {
+                Box::pin(with_storage_fence(
+                    sf,
+                    scope_audit_capture(enabled, started, fut),
+                ))
+                .await
+            }
+            None => Box::pin(scope_audit_capture(enabled, started, fut)).await,
+        };
         self.finish_audited(
             enabled,
             ctx,
@@ -1314,6 +1357,66 @@ impl<S: KvStore> AuditingLoopback<S> {
             captured,
         );
         res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_audited<'a, T: 'a, F>(
+        &'a self,
+        ctx: &'a RequestContext,
+        verb: &'a str,
+        api_group: &'a str,
+        resource: &'a str,
+        subresource: &'a str,
+        namespace: &'a str,
+        name: &'a str,
+        ok_code: u16,
+        fut: F,
+    ) -> impl Future<Output = Result<T, ClientError>> + 'a
+    where
+        F: Future<Output = Result<T, ClientError>> + 'a,
+    {
+        self.run_audited_inner(
+            ctx,
+            verb,
+            api_group,
+            resource,
+            subresource,
+            namespace,
+            name,
+            ok_code,
+            false,
+            fut,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_fenced_audited<'a, T: 'a, F>(
+        &'a self,
+        ctx: &'a RequestContext,
+        verb: &'a str,
+        api_group: &'a str,
+        resource: &'a str,
+        subresource: &'a str,
+        namespace: &'a str,
+        name: &'a str,
+        ok_code: u16,
+        fut: F,
+    ) -> impl Future<Output = Result<T, ClientError>> + 'a
+    where
+        F: Future<Output = Result<T, ClientError>> + 'a,
+    {
+        self.run_audited_inner(
+            ctx,
+            verb,
+            api_group,
+            resource,
+            subresource,
+            namespace,
+            name,
+            ok_code,
+            true,
+            fut,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1768,7 +1871,7 @@ where
         body: EncodedBody,
         opts: &CreateOptions,
     ) -> Result<RawObject, ClientError> {
-        Box::pin(self.run_audited(
+        Box::pin(self.run_fenced_audited(
             ctx,
             "create",
             &collection.gvr.group,
@@ -1789,6 +1892,7 @@ where
         body: EncodedBody,
         opts: &UpdateOptions,
     ) -> Result<RawObject, ClientError> {
+        let fence = self.fence_gate("update")?;
         let started = Instant::now();
         let target_path = match target.api_path() {
             Ok(p) => build_write_target(
@@ -1819,18 +1923,30 @@ where
             }
         };
 
-        let (reply, captured) = Box::pin(scope_audit_capture(
-            self.sink.enabled(),
-            started,
-            Box::pin(self.call_pipeline(
-                ctx,
-                Method::Put,
-                &target_path,
-                &body.bytes,
-                body.format.content_type(),
-            )),
-        ))
-        .await;
+        let call = self.call_pipeline(
+            ctx,
+            Method::Put,
+            &target_path,
+            &body.bytes,
+            body.format.content_type(),
+        );
+        let (reply, captured) = match fence {
+            Some(sf) => {
+                Box::pin(with_storage_fence(
+                    sf,
+                    scope_audit_capture(self.sink.enabled(), started, Box::pin(call)),
+                ))
+                .await
+            }
+            None => {
+                Box::pin(scope_audit_capture(
+                    self.sink.enabled(),
+                    started,
+                    Box::pin(call),
+                ))
+                .await
+            }
+        };
         let duration = started.elapsed();
 
         let (status_code, err_reason, res) = match reply {
@@ -1878,7 +1994,7 @@ where
         patch: PatchBody,
         opts: &PatchOptions,
     ) -> Result<RawObject, ClientError> {
-        Box::pin(self.run_audited(
+        Box::pin(self.run_fenced_audited(
             ctx,
             "patch",
             &target.gvr.group,
@@ -1898,6 +2014,7 @@ where
         target: &ObjectRef,
         opts: &DeleteOptions,
     ) -> Result<DeleteResult<RawObject>, ClientError> {
+        let fence = self.fence_gate("delete")?;
         let started = Instant::now();
         let target_path = match target.api_path() {
             Ok(p) => p,
@@ -1925,18 +2042,30 @@ where
         let mut del_body = Vec::new();
         let _encoded = rk_wire::encode_json(opts, &mut del_body);
 
-        let (reply, captured) = Box::pin(scope_audit_capture(
-            self.sink.enabled(),
-            started,
-            Box::pin(self.call_pipeline(
-                ctx,
-                Method::Delete,
-                &target_path,
-                &del_body,
-                "application/json",
-            )),
-        ))
-        .await;
+        let call = self.call_pipeline(
+            ctx,
+            Method::Delete,
+            &target_path,
+            &del_body,
+            "application/json",
+        );
+        let (reply, captured) = match fence {
+            Some(sf) => {
+                Box::pin(with_storage_fence(
+                    sf,
+                    scope_audit_capture(self.sink.enabled(), started, Box::pin(call)),
+                ))
+                .await
+            }
+            None => {
+                Box::pin(scope_audit_capture(
+                    self.sink.enabled(),
+                    started,
+                    Box::pin(call),
+                ))
+                .await
+            }
+        };
         let duration = started.elapsed();
 
         let (status_code, err_reason, res) = match reply {
@@ -1994,7 +2123,7 @@ where
         collection: &CollectionRef,
         opts: &DeleteCollectionOptions,
     ) -> Result<DeleteCollectionResult, ClientError> {
-        self.run_audited(
+        self.run_fenced_audited(
             ctx,
             "deletecollection",
             &collection.gvr.group,
@@ -2087,7 +2216,7 @@ where
         opts: &UpdateOptions,
     ) -> Result<RawObject, ClientError> {
         Box::pin(
-            self.run_audited(
+            self.run_fenced_audited(
                 ctx,
                 "update",
                 &target.gvr.group,
@@ -2112,7 +2241,7 @@ where
         opts: &PatchOptions,
     ) -> Result<RawObject, ClientError> {
         Box::pin(
-            self.run_audited(
+            self.run_fenced_audited(
                 ctx,
                 "patch",
                 &target.gvr.group,
@@ -2137,7 +2266,7 @@ where
         opts: &CreateOptions,
     ) -> Result<RawObject, ClientError> {
         Box::pin(
-            self.run_audited(
+            self.run_fenced_audited(
                 ctx,
                 "create",
                 &target.gvr.group,
