@@ -3688,6 +3688,16 @@ impl MountGate {
     }
 }
 
+/// Opens its [`MountGate`] when dropped: a failed assertion never leaves
+/// the node CSI stack blocked at the gate (declare it after the stack).
+struct OpenOnDrop(MountGate);
+
+impl Drop for OpenOnDrop {
+    fn drop(&mut self) {
+        self.0.open();
+    }
+}
+
 /// [`start_node_csi`] whose mount table waits at `gate`.
 fn start_node_csi_gated(b: &Bridge, gate: &MountGate) -> NodeCsi {
     let kubelet_root = b.data.join("kubelet");
@@ -3807,6 +3817,7 @@ async fn csi_bridge_r10_volumes_in_use_never_shrinks_before_reconstruction_compl
 
     let gate = MountGate::default();
     let csi2 = Arc::new(start_node_csi_gated(&b, &gate));
+    let _open_on_exit = OpenOnDrop(gate.clone());
     let host = Arc::clone(&csi2) as Arc<dyn CsiVolumeHost>;
     let vm = HostVolumeManager::new(&b.data.join("kubelet"), false).with_csi(host);
     for round in 0..3 {
