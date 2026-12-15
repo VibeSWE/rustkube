@@ -1792,7 +1792,8 @@ fn remember_desired_pod_uids(st: &mut State, pod: &PodUid, keys: &[UniqueVolumeN
         };
         if v.foreign.is_some()
             || v.stage_uid_conflict
-            || (v.global != GlobalMountState::NotStaged && v.stage_pv != spec_pv)
+            || (v.global != GlobalMountState::NotStaged
+                && (v.stage_pv.is_empty() || v.stage_pv != spec_pv))
         {
             continue;
         }
@@ -1807,6 +1808,14 @@ fn remember_desired_pod_uids(st: &mut State, pod: &PodUid, keys: &[UniqueVolumeN
                 m.journal_pv_uid = Some(spec_uid.to_owned());
                 updated = true;
             }
+        } else if v.global != GlobalMountState::NotStaged
+            && !v.has_publications()
+            && !v.stage_pv.is_empty()
+            && v.stage_pv == spec_pv
+            && v.stage_pv_uid.is_empty()
+        {
+            v.stage_pv_uid = spec_uid.to_owned();
+            v.stage_pv_uid_durable = false;
         }
         if updated {
             reconcile_stage_uid_from_publications(v);
@@ -1814,15 +1823,17 @@ fn remember_desired_pod_uids(st: &mut State, pod: &PodUid, keys: &[UniqueVolumeN
     }
 }
 
-async fn conserve_held_legacy_pod_uid<B: VolumeBackend>(
+async fn conserve_held_legacy_identities<B: VolumeBackend>(
     shared: &Arc<Shared<B>>,
     key: &UniqueVolumeName,
     op: &Op,
 ) {
-    let Op::Publish { pod, mount, .. } = op else {
-        return;
+    let (spec, pod_mount) = match op {
+        Op::Publish { pod, mount, .. } => (mount.spec.as_csi(), Some((pod, mount))),
+        Op::Stage { spec, .. } => (Some(spec), None),
+        _ => return,
     };
-    let Some(spec) = mount.spec.as_csi().filter(|c| !c.ephemeral) else {
+    let Some(spec) = spec.filter(|c| !c.ephemeral) else {
         return;
     };
     let spec_pv = spec.pv_name.as_deref().unwrap_or("");
@@ -1830,44 +1841,90 @@ async fn conserve_held_legacy_pod_uid<B: VolumeBackend>(
     if spec_pv.is_empty() || spec_uid.is_empty() {
         return;
     }
-    let eligible = {
+    let (promote_pod, promote_global) = {
         let st = shared.lock();
-        st.holds.is_empty()
-            && st.asw.volume(key).is_some_and(|v| {
-                v.foreign.is_none()
-                    && !v.stage_uid_conflict
-                    && (v.global == GlobalMountState::NotStaged || v.stage_pv == spec_pv)
-                    && (v.stage_pv_uid.is_empty() || v.stage_pv_uid == spec_uid)
-                    && v.pods.get(pod).is_some_and(|m| {
-                        m.dir_name == mount.dir_name && m.journal_pv.as_deref() == Some(spec_pv)
+        st.asw.volume(key).map_or((false, false), |v| {
+            let base = v.foreign.is_none()
+                && !v.stage_uid_conflict
+                && (v.global == GlobalMountState::NotStaged
+                    || (!v.stage_pv.is_empty() && v.stage_pv == spec_pv))
+                && (v.stage_pv_uid.is_empty() || v.stage_pv_uid == spec_uid);
+            let pod_ok = base
+                && pod_mount.is_some_and(|(pod, mount)| {
+                    v.pods.get(pod).is_some_and(|m| {
+                        m.reconstructed
+                            && m.dir_name == mount.dir_name
+                            && m.journal_pv.as_deref() == Some(spec_pv)
                     })
-            })
-    };
-    if !eligible {
-        return;
-    }
-    let dir = shared
-        .paths
-        .pod_volume_dir(pod, VolumePlugin::Csi, &mount.dir_name);
-    let want = pending_journal(
-        &shared.config.node_name,
-        pod,
-        spec,
-        mount,
-        String::new(),
-        false,
-        false,
-    );
-    let s = Arc::clone(shared);
-    // Best-effort durable conservation while a pre-prepare hold blocks publish;
-    // foreign/unnamed/conflicting/unreadable records are left untouched.
-    drop(
-        blocking(move || {
-            VolData::check_and_promote_uid(&dir, &want, false, true, s.paths.root(), &s.durable)
-                .map(|_| ())
+                });
+            let global_ok = base
+                && st.holds.is_empty()
+                && v.reconstructed
+                && v.global != GlobalMountState::NotStaged
+                && !v.has_publications()
+                && !v.stage_pv.is_empty()
+                && v.stage_pv == spec_pv
+                && !v.stage_pv_uid_durable;
+            (pod_ok, global_ok)
         })
-        .await,
-    );
+    };
+    if promote_pod {
+        if let Some((pod, mount)) = pod_mount {
+            let dir = shared
+                .paths
+                .pod_volume_dir(pod, VolumePlugin::Csi, &mount.dir_name);
+            let want = pending_journal(
+                &shared.config.node_name,
+                pod,
+                spec,
+                mount,
+                String::new(),
+                false,
+                false,
+            );
+            let s = Arc::clone(shared);
+            drop(
+                blocking(move || {
+                    VolData::check_and_promote_uid(
+                        &dir,
+                        &want,
+                        false,
+                        true,
+                        s.paths.root(),
+                        &s.durable,
+                    )
+                    .map(|_| ())
+                })
+                .await,
+            );
+        }
+    }
+    if promote_global {
+        let dir = shared
+            .paths
+            .csi_global_dir(&spec.driver, &spec.volume_handle);
+        let want = record_identity(&csi_identity(spec), spec_pv, spec_uid);
+        let s = Arc::clone(shared);
+        let promoted = blocking(move || {
+            VolData::check_and_promote_uid(&dir, &want, false, true, s.paths.root(), &s.durable)
+        })
+        .await;
+        if matches!(promoted, Ok(true)) {
+            let mut st = shared.lock();
+            if st.holds.is_empty() {
+                if let Some(v) = st.asw.volume_mut(key) {
+                    if v.foreign.is_none()
+                        && !v.stage_uid_conflict
+                        && v.stage_pv == spec_pv
+                        && (v.stage_pv_uid.is_empty() || v.stage_pv_uid == spec_uid)
+                    {
+                        v.stage_pv_uid = spec_uid.to_owned();
+                        v.stage_pv_uid_durable = true;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// rc17 audit2 r7 R1: before any API preflight of a stage-dependent
@@ -1883,6 +1940,7 @@ async fn observe_first<B: VolumeBackend>(
     op: &Op,
     turn: &Slot,
 ) -> Before {
+    conserve_held_legacy_identities(shared, key, op).await;
     let (stage, target) = match op {
         Op::Stage { verify: true, .. } => (true, None),
         Op::Publish {
@@ -1915,7 +1973,6 @@ async fn observe_first<B: VolumeBackend>(
                 return Before::Replan;
             }
             Seen::Observed(Observed::Unknown(why)) => {
-                conserve_held_legacy_pod_uid(shared, key, op).await;
                 hold_op(
                     shared,
                     key,
@@ -1937,7 +1994,6 @@ async fn observe_first<B: VolumeBackend>(
             Before::Replan
         }
         Seen::Observed(Observed::Unknown(why)) => {
-            conserve_held_legacy_pod_uid(shared, key, op).await;
             hold_op(
                 shared,
                 key,
@@ -2416,7 +2472,7 @@ async fn preflight<B: VolumeBackend>(
     match outcome {
         Some(res) => res,
         None => {
-            conserve_held_legacy_pod_uid(shared, key, &op).await;
+            conserve_held_legacy_identities(shared, key, &op).await;
             Preflight::Replan
         }
     }
@@ -4027,6 +4083,18 @@ async fn unstage<B: VolumeBackend>(shared: &Arc<Shared<B>>, csi: &CsiIdentity) -
         .await?;
         return Ok(Outcome::StageLost);
     }
+    if !pv_uid.is_empty() {
+        if let Some(v) = shared.lock().asw.volume_mut(&key) {
+            if !v.stage_uid_conflict
+                && !v.stage_pv.is_empty()
+                && v.stage_pv == pv
+                && (v.stage_pv_uid.is_empty() || v.stage_pv_uid == pv_uid)
+            {
+                v.stage_pv_uid.clone_from(&pv_uid);
+                v.stage_pv_uid_durable = true;
+            }
+        }
+    }
     // rc17 audit2 r10 (B), RC16FC-05-R9-03: the latest decision is checked
     // once more after the durable intent, right before dispatch: a newer
     // pass or desire that wants the stage supersedes it here too. The
@@ -4311,6 +4379,18 @@ async fn check_stage_record<B: VolumeBackend>(
     let dir = shared
         .paths
         .csi_global_dir(&spec.driver, &spec.volume_handle);
+    let spec_uid = spec.pv_uid.as_deref().unwrap_or("");
+    if !spec_uid.is_empty() {
+        let key = UniqueVolumeName::csi(&spec.driver, &spec.volume_handle);
+        if shared
+            .lock()
+            .asw
+            .volume(&key)
+            .is_some_and(|v| !v.stage_pv_uid.is_empty() && v.stage_pv_uid != spec_uid)
+        {
+            return Err(record_held(&dir, "stage PV UID mismatch"));
+        }
+    }
     let want = record_identity(
         &csi_identity(spec),
         spec.pv_name.as_deref().unwrap_or(""),
@@ -4883,6 +4963,20 @@ struct LastStageProbe<'a> {
     journal_pv_uid: Option<&'a str>,
 }
 
+fn pod_record_identity(
+    pod: &PodUid,
+    csi: &CsiIdentity,
+    dir_name: &str,
+    pv_name: &str,
+    pv_uid: &str,
+) -> VolData {
+    let mut want = record_identity(csi, pv_name, pv_uid);
+    want.pod_uid = pod.as_str().to_owned();
+    want.spec_vol_id = dir_name.to_owned();
+    want.volume_lifecycle_mode = lifecycle_mode(csi.ephemeral).into();
+    want
+}
+
 async fn resolve_last_stage_identity<B: VolumeBackend>(
     shared: &Arc<Shared<B>>,
     probe: &LastStageProbe<'_>,
@@ -4929,9 +5023,18 @@ async fn resolve_last_stage_identity<B: VolumeBackend>(
     } else {
         String::new()
     };
+    let mut pod_needs_promote = false;
     if !stage_pv.is_empty() {
         let at = probe.dir.to_path_buf();
-        if let Ok(Some(d)) = blocking(move || VolData::load(&at)).await {
+        let expected_pod = pod_record_identity(
+            probe.pod,
+            probe.csi,
+            probe.dir_name,
+            probe.journal_pv.unwrap_or_default(),
+            probe.journal_pv_uid.unwrap_or_default(),
+        );
+        if let Some(d) = blocking(move || VolData::load(&at)).await? {
+            fsops::check_record_identity(probe.dir, &d, &expected_pod)?;
             if d.pv_name.is_empty() || d.pv_name != stage_pv {
                 return Ok(Some((stage_pv, String::new())));
             }
@@ -4940,10 +5043,23 @@ async fn resolve_last_stage_identity<B: VolumeBackend>(
                     return Ok(Some((stage_pv, String::new())));
                 }
                 candidate = d.pv_uid;
+            } else if !candidate.is_empty() && has_holds {
+                pod_needs_promote = true;
             }
         }
     }
     if !candidate.is_empty() && has_holds {
+        if pod_needs_promote {
+            let at = probe.dir.to_path_buf();
+            let want =
+                pod_record_identity(probe.pod, probe.csi, probe.dir_name, &stage_pv, &candidate);
+            let s = Arc::clone(shared);
+            blocking(move || {
+                VolData::check_and_promote_uid(&at, &want, false, true, s.paths.root(), &s.durable)
+                    .map(|_| ())
+            })
+            .await?;
+        }
         return Err(record_held(
             probe.dir,
             "unresolved holds remain before promoting legacy stage PV UID",
@@ -5009,14 +5125,13 @@ async fn unpublish_csi<B: VolumeBackend>(
         return Err(record_held(&dir, "inline identity mismatch"));
     }
     let orphan = journal_pv.is_none();
-    let mut want = record_identity(
+    let want = pod_record_identity(
+        pod,
         csi,
+        dir_name,
         journal_pv.unwrap_or_default(),
         journal_pv_uid.unwrap_or_default(),
     );
-    want.pod_uid = pod.as_str().to_owned();
-    want.spec_vol_id = dir_name.to_owned();
-    want.volume_lifecycle_mode = lifecycle_mode(csi.ephemeral).into();
     let (dir, want) = blocking(move || {
         fsops::check_unpublish(&dir, &want, orphan, Some((&s.paths, &s.durable)))?;
         fsops::check_unpublish(&dir, &want, orphan, None)?;

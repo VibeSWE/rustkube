@@ -10133,3 +10133,368 @@ async fn r16_06_preflight_replaced_pv_conserves_known_uid_and_rejects_other_owne
     d.clear_faults();
     wait_volume_gone(&mgr, &key).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r16_07_stage_only_legacy_global_pre_prepare_hold_and_cancel_conserves_uid() {
+    for mode in [
+        "complete_preflight_hold",
+        "tearing_down_stage_hold",
+        "cancel_before_worker",
+        "unnamed_stage_only",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mounts = FakeMounts::default();
+        let d = driver("r16so.csi", true, &mounts);
+        let faults = TargetFaults::new(in_process(&[&d]));
+        let start = || manager_with(r14_config(tmp.path()), faults.clone(), &mounts);
+        let handle = format!("h-{mode}");
+        let key = UniqueVolumeName::csi(d.name(), &handle);
+        let p = uid("one");
+
+        let mgr = start();
+        let gdir = mgr.paths().csi_global_dir(d.name(), &handle);
+        mgr.add_pod(&pod("one").with_volume("v", pv_with_uid(d.name(), &handle, "")))
+            .unwrap();
+        mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+        // Cleanly unpublish the pod while withholding unstage so the mock driver
+        // has no dangling target and disk retains ONLY the legacy global stage.
+        d.fail_next(NODE_UNSTAGE_VOLUME, Code::Internal, "held", 100);
+        mgr.remove_pod(&p);
+        assert!(mgr.wait_for_pod_volumes_torn_down(&p, T).await);
+        wait_until("initial unstage attempted", || {
+            d.call_count(NODE_UNSTAGE_VOLUME) > 0
+        })
+        .await;
+        drop(mgr);
+
+        let mut g = VolData::load(&gdir).unwrap().unwrap();
+        g.pv_uid.clear();
+        g.state = if mode == "tearing_down_stage_hold" {
+            JournalState::TearingDown
+        } else {
+            JournalState::Complete
+        };
+        if mode == "unnamed_stage_only" {
+            g.pv_name.clear();
+        }
+        g.store(&gdir).unwrap();
+
+        let hold_pod = mode == "complete_preflight_hold" || mode == "unnamed_stage_only";
+        if hold_pod {
+            faults
+                .held_pods
+                .lock()
+                .unwrap()
+                .insert("one".into(), Duration::ZERO);
+        }
+        faults.hold_stage.store(
+            mode == "tearing_down_stage_hold",
+            std::sync::atomic::Ordering::SeqCst,
+        );
+
+        let pubs_before = d.call_count(NODE_PUBLISH_VOLUME);
+        let unstages_before = d.call_count(NODE_UNSTAGE_VOLUME);
+        d.fail_next(NODE_UNSTAGE_VOLUME, Code::Internal, "held", 100);
+        let mgr = start();
+        mgr.reconstruct().await.unwrap();
+        mgr.add_pod(&pod("one").with_volume("v", pv_with_uid(d.name(), &handle, "uid-1")))
+            .unwrap();
+        if hold_pod {
+            wait_until("stage-only preflight held", || faults.holds() > 0).await;
+            assert_eq!(d.call_count(NODE_PUBLISH_VOLUME), pubs_before);
+        } else if mode == "tearing_down_stage_hold" {
+            wait_until("stage hold", || faults.stage_holds() > 0).await;
+        }
+        if mode == "complete_preflight_hold" || mode == "tearing_down_stage_hold" {
+            assert_eq!(VolData::load(&gdir).unwrap().unwrap().pv_uid, "uid-1");
+        }
+        // In cancel_before_worker, remove_pod runs immediately with zero yield.
+        mgr.remove_pod(&p);
+        mgr.mark_desired_state_populated();
+        assert_eq!(mgr.confirm_unowned_stages(&none()).len(), 1);
+        wait_until("stage-only unstage attempted", || {
+            d.call_count(NODE_UNSTAGE_VOLUME) > unstages_before
+        })
+        .await;
+        drop(mgr);
+
+        let settled = VolData::load(&gdir).unwrap().unwrap();
+        assert_eq!(settled.state, JournalState::TearingDown);
+        if mode == "unnamed_stage_only" {
+            assert!(settled.pv_uid.is_empty(), "unnamed stage-only adopted UID");
+            continue;
+        }
+        assert_eq!(settled.pv_uid, "uid-1", "stage-only lost uid-1 ({mode})");
+        faults.held_pods.lock().unwrap().clear();
+        faults
+            .hold_stage
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let mgr = start();
+        let rep = mgr.reconstruct().await.unwrap();
+        let rec = rep
+            .volumes
+            .iter()
+            .find(|v| v.volume_handle == handle)
+            .unwrap();
+        assert_eq!(rec.pv_uids, BTreeSet::from(["uid-1".to_owned()]));
+        mgr.add_pod(&pod("two").with_volume("v", pv_with_uid(d.name(), &handle, "uid-2")))
+            .unwrap();
+        assert!(
+            mgr.wait_for_pod_volumes_mounted(&uid("two"), Duration::from_millis(350))
+                .await
+                .is_err(),
+            "recreated uid-2 reused stage-only held stage ({mode})"
+        );
+        mgr.remove_pod(&uid("two"));
+        d.clear_faults();
+        mgr.mark_desired_state_populated();
+        mgr.confirm_unowned_stages(&none());
+        wait_volume_gone(&mgr, &key).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r16_08_unrelated_hold_conserves_pod_uid_across_mid_hold_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mounts = FakeMounts::default();
+    let d = driver("r16mr.csi", true, &mounts);
+    let faults = TargetFaults::new(in_process(&[&d]));
+    let start = || manager_with(r14_config(tmp.path()), faults.clone(), &mounts);
+    let k1 = UniqueVolumeName::csi(d.name(), "h1");
+
+    let mgr = start();
+    let pa = uid("pa");
+    let pu = uid("pu");
+    let g1 = mgr.paths().csi_global_dir(d.name(), "h1");
+    let pa_dir = mgr.paths().pod_volume_dir(&pa, VolumePlugin::Csi, "pv-h1");
+    let pu_dir = mgr.paths().pod_volume_dir(&pu, VolumePlugin::Csi, "pv-h2");
+    mgr.add_pod(&pod("pa").with_volume("v", pv_with_uid(d.name(), "h1", "")))
+        .unwrap();
+    mgr.add_pod(&pod("pu").with_volume("v", pv_with_uid(d.name(), "h2", "uid-u")))
+        .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&pa, T).await.unwrap();
+    mgr.wait_for_pod_volumes_mounted(&pu, T).await.unwrap();
+    drop(mgr);
+
+    let pu_j = VolData::load(&pu_dir).unwrap().unwrap();
+    let pu_file = pu_dir.join("vol_data.json");
+    std::fs::remove_file(&pu_file).unwrap();
+    std::fs::create_dir(&pu_file).unwrap();
+
+    // Restart #1 during unrelated unreadable hold on pu: pa returns with uid-1
+    // under preflight hold, then is removed. Pod journal must conserve uid-1
+    // while global stays empty until the unrelated hold clears.
+    faults
+        .held_pods
+        .lock()
+        .unwrap()
+        .insert("pa".into(), Duration::ZERO);
+    d.fail_next(NODE_UNSTAGE_VOLUME, Code::Internal, "held", 100);
+    let mgr = start();
+    assert!(!mgr.reconstruct().await.unwrap().unreadable_dirs.is_empty());
+    mgr.add_pod(&pod("pa").with_volume("v", pv_with_uid(d.name(), "h1", "uid-1")))
+        .unwrap();
+    wait_until("pa pod journal promoted during unrelated hold", || {
+        VolData::load(&pa_dir).unwrap().unwrap().pv_uid == "uid-1"
+    })
+    .await;
+    assert!(VolData::load(&g1).unwrap().unwrap().pv_uid.is_empty());
+    mgr.remove_pod(&pa);
+    mgr.mark_desired_state_populated();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(pa_dir.exists());
+    assert!(VolData::load(&g1).unwrap().unwrap().pv_uid.is_empty());
+    drop(mgr);
+
+    // Cold restart #2 while pu is STILL unreadable, then clear pu's hold.
+    faults.held_pods.lock().unwrap().clear();
+    let mgr = start();
+    assert!(!mgr.reconstruct().await.unwrap().unreadable_dirs.is_empty());
+    std::fs::remove_dir(&pu_file).unwrap();
+    pu_j.store(&pu_dir).unwrap();
+    mgr.mark_desired_state_populated();
+    assert!(mgr.wait_for_pod_volumes_torn_down(&pa, T).await);
+    assert!(mgr.wait_for_pod_volumes_torn_down(&pu, T).await);
+    mgr.confirm_unowned_stages(&none());
+    wait_until("h1 settled after mid-hold restart", || {
+        VolData::load(&g1)
+            .unwrap()
+            .is_some_and(|j| j.state == JournalState::TearingDown)
+    })
+    .await;
+    assert_eq!(VolData::load(&g1).unwrap().unwrap().pv_uid, "uid-1");
+    drop(mgr);
+
+    let mgr = start();
+    mgr.reconstruct().await.unwrap();
+    mgr.add_pod(&pod("two").with_volume("v", pv_with_uid(d.name(), "h1", "uid-2")))
+        .unwrap();
+    assert!(
+        mgr.wait_for_pod_volumes_mounted(&uid("two"), Duration::from_millis(350))
+            .await
+            .is_err()
+    );
+    mgr.remove_pod(&uid("two"));
+    d.clear_faults();
+    mgr.mark_desired_state_populated();
+    mgr.confirm_unowned_stages(&none());
+    wait_volume_gone(&mgr, &k1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r16_08_conflicting_hold_does_not_promote_global_across_mid_hold_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mounts = FakeMounts::default();
+    let d = driver("r16mc.csi", true, &mounts);
+    let faults = TargetFaults::new(in_process(&[&d]));
+    let start = || manager_with(r14_config(tmp.path()), faults.clone(), &mounts);
+    let key = UniqueVolumeName::csi(d.name(), "hc");
+
+    let mgr = start();
+    let pa = uid("pa");
+    let pb = uid("pb");
+    let gdir = mgr.paths().csi_global_dir(d.name(), "hc");
+    let pa_dir = mgr.paths().pod_volume_dir(&pa, VolumePlugin::Csi, "pv-hc");
+    let pb_dir = mgr.paths().pod_volume_dir(&pb, VolumePlugin::Csi, "pv-hc");
+    mgr.add_pod(&pod("pa").with_volume("v", pv_with_uid(d.name(), "hc", "")))
+        .unwrap();
+    mgr.add_pod(&pod("pb").with_volume("v", pv_with_uid(d.name(), "hc", "")))
+        .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&pa, T).await.unwrap();
+    mgr.wait_for_pod_volumes_mounted(&pb, T).await.unwrap();
+    drop(mgr);
+
+    let mut pb_j = VolData::load(&pb_dir).unwrap().unwrap();
+    pb_j.pv_uid = "uid-2".into();
+    let pb_file = pb_dir.join("vol_data.json");
+    std::fs::remove_file(&pb_file).unwrap();
+    std::fs::create_dir(&pb_file).unwrap();
+
+    faults
+        .held_pods
+        .lock()
+        .unwrap()
+        .insert("pa".into(), Duration::ZERO);
+    d.fail_next(NODE_UNSTAGE_VOLUME, Code::Internal, "held", 100);
+    let mgr = start();
+    assert!(!mgr.reconstruct().await.unwrap().unreadable_dirs.is_empty());
+    mgr.add_pod(&pod("pa").with_volume("v", pv_with_uid(d.name(), "hc", "uid-1")))
+        .unwrap();
+    wait_until("pa pod journal promoted while pb hidden", || {
+        VolData::load(&pa_dir).unwrap().unwrap().pv_uid == "uid-1"
+    })
+    .await;
+    assert!(
+        VolData::load(&gdir).unwrap().unwrap().pv_uid.is_empty(),
+        "global journal must NOT promote while unreadable hold could hide conflict"
+    );
+    mgr.remove_pod(&pa);
+    mgr.mark_desired_state_populated();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(VolData::load(&gdir).unwrap().unwrap().pv_uid.is_empty());
+    drop(mgr);
+
+    // Cold restart #2, reveal conflicting pb (uid-2), tear down both -> global stays empty.
+    faults.held_pods.lock().unwrap().clear();
+    std::fs::remove_dir(&pb_file).unwrap();
+    pb_j.store(&pb_dir).unwrap();
+    let unstages_before = d.call_count(NODE_UNSTAGE_VOLUME);
+    let mgr = start();
+    let rep = mgr.reconstruct().await.unwrap();
+    let rec = rep
+        .volumes
+        .iter()
+        .find(|v| v.volume_handle == "hc")
+        .expect("conflicting volume recovered");
+    assert_eq!(
+        rec.pv_uids,
+        BTreeSet::from(["uid-1".to_owned(), "uid-2".to_owned()])
+    );
+    mgr.mark_desired_state_populated();
+    assert!(mgr.wait_for_pod_volumes_torn_down(&pa, T).await);
+    assert!(mgr.wait_for_pod_volumes_torn_down(&pb, T).await);
+    mgr.confirm_unowned_stages(&none());
+    wait_until("conflicting unstage attempted", || {
+        d.call_count(NODE_UNSTAGE_VOLUME) > unstages_before
+    })
+    .await;
+    assert!(
+        VolData::load(&gdir).unwrap().unwrap().pv_uid.is_empty(),
+        "conflicting hidden pod UID must keep global journal empty"
+    );
+    d.clear_faults();
+    wait_volume_gone(&mgr, &key).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r16_09_replaced_pod_journal_leaves_both_records_unchanged() {
+    for with_hold in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mounts = FakeMounts::default();
+        let d = driver("r16rj.csi", true, &mounts);
+        let faults = TargetFaults::new(in_process(&[&d]));
+        let start = || manager_with(r14_config(tmp.path()), faults.clone(), &mounts);
+        let k1 = UniqueVolumeName::csi(d.name(), "h1");
+        let pa = uid("pa");
+        let pu = uid("pu");
+
+        let mgr = start();
+        let g1 = mgr.paths().csi_global_dir(d.name(), "h1");
+        let pa_dir = mgr.paths().pod_volume_dir(&pa, VolumePlugin::Csi, "pv-h1");
+        let pu_dir = mgr.paths().pod_volume_dir(&pu, VolumePlugin::Csi, "pv-h2");
+        mgr.add_pod(&pod("pa").with_volume("v", pv_with_uid(d.name(), "h1", "")))
+            .unwrap();
+        mgr.wait_for_pod_volumes_mounted(&pa, T).await.unwrap();
+        if with_hold {
+            mgr.add_pod(&pod("pu").with_volume("v", pv_with_uid(d.name(), "h2", "uid-u")))
+                .unwrap();
+            mgr.wait_for_pod_volumes_mounted(&pu, T).await.unwrap();
+        }
+        drop(mgr);
+
+        if with_hold {
+            let pu_file = pu_dir.join("vol_data.json");
+            std::fs::remove_file(&pu_file).unwrap();
+            std::fs::create_dir(&pu_file).unwrap();
+        }
+
+        // Restart #1: reconstruct legacy empty global + pod journals, then
+        // give pa in-memory uid-1 (paused before observe_first/preflight runs
+        // would write, or via immediate cancel) and swap pa_dir's journal to an
+        // alien volume with the SAME pv_name before unpublish runs.
+        let mgr = start();
+        mgr.reconstruct().await.unwrap();
+        let mut alien = VolData::load(&pa_dir).unwrap().unwrap();
+        alien.volume_handle = "h-alien".into();
+        alien.pod_uid = "alien-pod".into();
+        alien.pv_uid = if with_hold {
+            String::new()
+        } else {
+            "uid-alien".into()
+        };
+        alien.store(&pa_dir).unwrap();
+
+        if with_hold {
+            // Remember uid-1 in memory without running observe_first, then cancel
+            // immediately so resolve_last_stage_identity hits has_holds with candidate=uid-1.
+            mgr.add_pod(&pod("pa").with_volume("v", pv_with_uid(d.name(), "h1", "uid-1")))
+                .unwrap();
+            mgr.remove_pod(&pa);
+        }
+        mgr.mark_desired_state_populated();
+        wait_until("replaced pod journal rejected", || {
+            mgr.volume_status(&k1).is_some_and(|v| v.failures > 0)
+        })
+        .await;
+
+        assert_eq!(
+            VolData::load(&pa_dir).unwrap().unwrap(),
+            alien,
+            "replaced alien pod journal was modified (with_hold={with_hold})"
+        );
+        assert!(
+            VolData::load(&g1).unwrap().unwrap().pv_uid.is_empty(),
+            "global journal adopted UID from replaced pod journal (with_hold={with_hold})"
+        );
+    }
+}
