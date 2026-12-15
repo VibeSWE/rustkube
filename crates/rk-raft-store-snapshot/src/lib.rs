@@ -287,7 +287,7 @@ pub fn open_restored_single_voter(
     open_restored_single_voter_with_options(
         data_dir,
         wal,
-        rk_raft_store::RaftOpenOptions::new(raft),
+        rk_raft_store::RaftOpenOptions::from(raft),
     )
 }
 
@@ -353,7 +353,7 @@ pub(crate) fn open_restored_pinned(
         data_dir,
         m,
         wal,
-        rk_raft_store::RaftOpenOptions::new(raft),
+        rk_raft_store::RaftOpenOptions::from(raft),
     )
 }
 
@@ -372,7 +372,7 @@ fn open_restored_pinned_with_options(
         lock.fd.as_fd(),
         data_dir,
         m,
-        raft_opts.raft.max_checkpoint_bytes,
+        raft_opts.config.max_checkpoint_bytes,
     )?;
     fsx::fault::hit("open:before-store", data_dir)?;
     let store_path = data_dir.join(STORE_SUBDIR);
@@ -397,9 +397,9 @@ fn open_restored_pinned_with_options(
         .map_err(|e| error::store_err("open restored store", &e))?;
     let served = guard::ServedLog::default();
     let guarded = guard::GuardedCheckpoints::new(ckpts, m.clone(), served.clone());
-    raft_opts.raft.strict_checkpoint_recovery = true;
+    raft_opts.config.strict_checkpoint_recovery = true;
     // Astra 6.2 R5 P1-1: exactly the preflighted checkpoint, or nothing is touched.
-    raft_opts.raft.required_checkpoint_index = Some(verified);
+    raft_opts.config.required_checkpoint_index = Some(verified);
     let (store, report) =
         rk_raft_store::RaftStore::open_with_options(wal_store, guarded, raft_opts)
             .map_err(|e| error::store_err("open restored store", &e))?;

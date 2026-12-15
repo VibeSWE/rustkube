@@ -1235,15 +1235,21 @@ impl ServerConfig {
     }
 
     /// Effective DNS server IP injected into `ClusterFirst` pods'
-    /// `/etc/resolv.conf`: under `DnsMode::InProcess` (without an explicit
-    /// `--cluster-dns` override), advertises the reachable port-53 listener IP
-    /// directly so pods resolve against the bound in-process server.
+    /// `/etc/resolv.conf` (and published to joined workers via
+    /// `kube-system/rustkube-node-config`): under `DnsMode::InProcess`
+    /// (without an explicit `--cluster-dns` override), advertises the concrete
+    /// reachable port-53 listener IP (substituting `node_ip` when binding
+    /// wildcard `0.0.0.0:53` / `[::]:53`).
     #[must_use]
     pub fn effective_cluster_dns_ip(&self) -> IpAddr {
         if self.dns_mode == crate::dns::DnsMode::InProcess && self.cluster_dns.is_none() {
             let bind = self.effective_in_process_dns_bind();
-            if bind.port() == 53 && !bind.ip().is_unspecified() {
-                return bind.ip();
+            if bind.port() == 53 {
+                return if bind.ip().is_unspecified() {
+                    self.node_ip
+                } else {
+                    bind.ip()
+                };
             }
         }
         self.cluster_dns_ip()
@@ -1336,6 +1342,26 @@ impl ServerConfig {
                 "--cluster-domain {:?} is not a valid DNS domain",
                 self.cluster_domain
             )));
+        }
+        if self.dns_mode == crate::dns::DnsMode::InProcess {
+            let bind = self.effective_in_process_dns_bind();
+            if bind.port() != 53
+                && bind.port() != 0
+                && self.cluster_dns.is_none()
+                && !self.disable_agent
+            {
+                return Err(err_config(
+                    "--in-process-dns-bind must listen on port 53 (or pass --cluster-dns for an external forwarder) when the kubelet agent is enabled",
+                ));
+            }
+            if self.agent_join.is_some()
+                && self.effective_cluster_dns_ip().is_loopback()
+                && self.cluster_dns.is_none()
+            {
+                return Err(err_config(
+                    "--dns-mode=in-process with --agent-join requires a non-loopback --in-process-dns-bind or --node-ip reachable by joined workers",
+                ));
+            }
         }
         if self.pod_cidr.prefix > 30 {
             return Err(err_config("--pod-cidr is too small"));

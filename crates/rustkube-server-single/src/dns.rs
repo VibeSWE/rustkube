@@ -153,12 +153,14 @@ fn is_valid_wire_label(label: &str) -> bool {
 }
 
 /// Parses upstream DNS resolver addresses from `resolv_conf` (or
-/// `/etc/resolv.conf`), excluding unspecified addresses and any address that
-/// would recurse back onto `bind_addr`.
+/// `/etc/resolv.conf`), excluding unspecified addresses and any local address
+/// that would recurse back onto `bind_addr` (while keeping remote external
+/// resolvers when binding wildcard `0.0.0.0:53` / `[::]:53`).
 #[cfg(unix)]
 fn load_upstream_resolvers(
     resolv_conf: Option<&std::path::Path>,
     bind_addr: SocketAddr,
+    node_ip: IpAddr,
 ) -> Vec<SocketAddr> {
     let path = resolv_conf.unwrap_or_else(|| std::path::Path::new("/etc/resolv.conf"));
     let Ok(contents) = std::fs::read_to_string(path) else {
@@ -182,11 +184,14 @@ fn load_upstream_resolvers(
         if ip.is_unspecified() {
             continue;
         }
-        // Avoid recursive forwarding back into the in-process DNS listener.
+        // Avoid recursive forwarding back into the in-process DNS listener
+        // without discarding remote resolvers when bound on wildcard `:53`.
         let addr = SocketAddr::new(ip, 53);
-        if addr == bind_addr
-            || (bind_addr.port() == 53 && (bind_addr.ip().is_unspecified() || ip == bind_addr.ip()))
-        {
+        let is_self = addr == bind_addr
+            || (bind_addr.port() == 53
+                && (ip == bind_addr.ip()
+                    || (bind_addr.ip().is_unspecified() && (ip.is_loopback() || ip == node_ip))));
+        if is_self {
             continue;
         }
         if !out.contains(&addr) {
@@ -236,9 +241,14 @@ pub fn build_catalog(
     };
     let mut builder = CatalogBuilder::with_config(cfg);
 
+    let domain_trimmed = cluster_domain.trim_end_matches('.');
     for svc_obj in services {
         let svc = &svc_obj.0;
-        if !is_valid_wire_label(&svc.metadata.namespace) || !is_valid_wire_label(&svc.metadata.name)
+        let svc_fqdn_len =
+            svc.metadata.name.len() + 1 + svc.metadata.namespace.len() + 5 + domain_trimmed.len();
+        if !is_valid_wire_label(&svc.metadata.namespace)
+            || !is_valid_wire_label(&svc.metadata.name)
+            || svc_fqdn_len > 253
         {
             crate::log::warn(
                 "in-process-dns",
@@ -285,7 +295,7 @@ pub fn build_catalog(
                         let hostname = ep
                             .hostname
                             .as_deref()
-                            .filter(|h| is_valid_wire_label(h))
+                            .filter(|h| is_valid_wire_label(h) && h.len() + 1 + svc_fqdn_len <= 253)
                             .map(str::to_owned);
                         for raw_addr in ep.addresses.iter().flatten() {
                             let Ok(ip) = raw_addr.parse::<IpAddr>() else {
@@ -397,13 +407,15 @@ impl InProcessDnsHandle {
 #[allow(clippy::too_many_arguments)]
 pub async fn start_in_process_dns(
     bind_addr: SocketAddr,
+    node_ip: IpAddr,
     cluster_domain: String,
     resolv_conf: Option<&std::path::Path>,
     svc_inf: SharedIndexInformer<ServiceObj>,
     eps_inf: SharedIndexInformer<EndpointSliceObj>,
     factory_handle: &rk_informer::FactoryHandle,
     sync_timeout: std::time::Duration,
-    mut shutdown: ShutdownSignal,
+    sync_cancel: &mut ShutdownSignal,
+    mut run_shutdown: ShutdownSignal,
 ) -> Result<InProcessDnsHandle, ServerError> {
     let sub_cfg = SubscriptionConfig::new(256)
         .with_overflow_policy(OverflowPolicy::Wait)
@@ -417,11 +429,16 @@ pub async fn start_in_process_dns(
 
     // Wait for both Service and EndpointSlice informers to complete their
     // initial LIST sync BEFORE binding sockets and serving authoritative
-    // NXDOMAIN answers.
+    // NXDOMAIN answers, honoring external startup/bringup cancellation.
     let synced = tokio::select! {
-        () = shutdown.cancelled() => {
+        () = sync_cancel.cancelled() => {
             return Err(crate::error::err_cancelled(
                 "startup cancelled waiting for in-process DNS informer sync",
+            ));
+        }
+        () = run_shutdown.cancelled() => {
+            return Err(crate::error::err_cancelled(
+                "shutdown triggered waiting for in-process DNS informer sync",
             ));
         }
         () = tokio::time::sleep(sync_timeout) => {
@@ -441,7 +458,7 @@ pub async fn start_in_process_dns(
     if bind_addr.port() != 0 {
         srv_cfg.tcp_bind = Some(bind_addr);
     }
-    srv_cfg.upstreams = load_upstream_resolvers(resolv_conf, bind_addr);
+    srv_cfg.upstreams = load_upstream_resolvers(resolv_conf, bind_addr, node_ip);
     let server = DnsServer::start(srv_cfg, initial_catalog)
         .map_err(|e| err_server(format!("start in-process rk-dns-wire on {bind_addr}: {e}")))?;
     let handle = server.catalog_handle();
@@ -466,7 +483,7 @@ pub async fn start_in_process_dns(
 
         loop {
             let woke = tokio::select! {
-                () = shutdown.cancelled() => false,
+                () = run_shutdown.cancelled() => false,
                 ev = svc_sub.recv() => ev.is_some(),
                 ev = eps_sub.recv() => ev.is_some(),
             };
@@ -687,8 +704,11 @@ mod tests {
                 "# comment\nnameserver 0.0.0.0\nnameserver 10.0.0.2\nnameserver 8.8.8.8\nnameserver 8.8.8.8\n",
             )
             .expect("write resolv.conf");
-            let upstreams =
-                load_upstream_resolvers(Some(&rc), "10.0.0.2:53".parse().expect("bind"));
+            let upstreams = load_upstream_resolvers(
+                Some(&rc),
+                "0.0.0.0:53".parse().expect("wildcard bind"),
+                "10.0.0.2".parse().expect("node ip"),
+            );
             assert_eq!(upstreams, vec!["8.8.8.8:53".parse().expect("8.8.8.8")]);
         }
     }

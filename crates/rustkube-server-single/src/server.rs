@@ -1600,10 +1600,10 @@ where
     #[cfg(unix)]
     let in_process_dns = if want_in_process_dns {
         let bind_addr = config.effective_in_process_dns_bind();
-        let (Some(svc_inf), Some(eps_inf), Some(ref guard)) = (
+        let (Some(svc_inf), Some(eps_inf), Some(guard)) = (
             shared_svc_for_kubelet.clone(),
             shared_eps_for_dns,
-            shared_service_informers,
+            shared_service_informers.as_ref(),
         ) else {
             if let Some(h) = shared_service_informers {
                 h.shutdown_and_join().await;
@@ -1616,12 +1616,14 @@ where
         };
         match crate::dns::start_in_process_dns(
             bind_addr,
+            config.node_ip,
             config.cluster_domain.clone(),
             config.resolv_conf.as_deref(),
             svc_inf,
             eps_inf,
             &guard.handle,
             config.startup_timeout,
+            &mut shutdown,
             bg_shutdown.signal(),
         )
         .await
@@ -3555,12 +3557,14 @@ where
                 if let Some(eps_inf) = shared.endpointslices {
                     match crate::dns::start_in_process_dns(
                         bind_addr,
+                        config.node_ip,
                         config.cluster_domain.clone(),
                         config.resolv_conf.as_deref(),
                         shared.service,
                         eps_inf,
                         &shared.handle.handle,
                         config.startup_timeout,
+                        &mut cancel,
                         bg_signal.clone(),
                     )
                     .await
@@ -5522,7 +5526,7 @@ mod wave2_integration_tests {
         let sel = rk_raft_store::LabelSelector::parse("wave2=indexed").expect("parse selector");
         let selected = handle
             .store()
-            .select_serializable(
+            .select(
                 rk_apiserver::registry::CONFIGMAPS.prefix.as_bytes(),
                 Some("default"),
                 &sel,
