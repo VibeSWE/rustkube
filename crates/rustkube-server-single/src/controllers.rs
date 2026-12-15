@@ -1914,7 +1914,8 @@ pub async fn run_node_controller_with_join<C>(
                 // D32: an event carrying exactly a revision this controller
                 // wrote neither runs the Node now nor clears its backoff;
                 // every other event queues it (upstream `Add`).
-                if !own_writes.is_own_event(&ev) {
+                {
+                    let _own = own_writes.is_own_event(&ev);
                     queue.enqueue_all(node_event_names(&tracker, &ev));
                 }
                 if deleted {
