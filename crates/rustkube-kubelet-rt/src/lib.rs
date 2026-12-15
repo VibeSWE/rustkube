@@ -1935,13 +1935,27 @@ pub fn rt_apparmor_profile_gated(
     }
 }
 
-/// Maps a runtime exit record.
+/// Reason of a start that failed before or around the payload's exec,
+/// as containerd reports it (CRI `StartError`, exit 128).
+pub const REASON_START_ERROR: &str = "StartError";
+
+/// Maps a runtime exit record. F340-R4-9 (coordinator ruling r5, upstream
+/// parity): rt's synthesized start-failure exit (128, `Synthesized`) is a
+/// consumed attempt, rendered as containerd's `StartError` / 128 — which
+/// upstream does not restart under `Never` either.
 #[must_use]
 pub fn container_exit(e: &ExitInfo) -> ContainerExit {
+    let start_error = e.code == rustkube_rt::supervise::START_FAILED_EXIT
+        && e.signal == 0
+        && e.via == rustkube_rt::api::ExitVia::Synthesized;
     ContainerExit {
         code: e.code,
         signal: e.signal,
-        reason: e.reason.as_str().to_owned(),
+        reason: if start_error {
+            REASON_START_ERROR.to_owned()
+        } else {
+            e.reason.as_str().to_owned()
+        },
         finished_ns: e.finished_ns,
     }
 }
@@ -6518,6 +6532,28 @@ mod tests {
         assert!(!rt.runtime_handler_matches("", "kata"));
         drop(rt);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// F340-R4-9: rt's synthesized start failure renders as containerd's
+    /// `StartError` / 128; a real exit 128 stays `Error`.
+    #[test]
+    fn f340_r4_9_a_synthesized_start_failure_is_start_error() {
+        let exit = |via| ExitInfo {
+            code: 128,
+            signal: 0,
+            reason: ExitReason::Error,
+            via,
+            oom_kills: 0,
+            finished_ns: 3,
+        };
+        assert_eq!(
+            container_exit(&exit(ExitVia::Synthesized)).reason,
+            "StartError"
+        );
+        assert_eq!(
+            container_exit(&exit(ExitVia::PidfdInfoExit)).reason,
+            "Error"
+        );
     }
 
     #[test]
