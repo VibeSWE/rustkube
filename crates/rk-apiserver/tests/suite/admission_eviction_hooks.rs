@@ -420,3 +420,6 @@ async fn eviction_unreachable_webhook_follows_failure_policy() {
     }
     assert_evicted(&api, "e", "failurePolicy Ignore").await;
 }
+
+#[path = "admission_eviction_compat.rs"]
+mod compatibility;
