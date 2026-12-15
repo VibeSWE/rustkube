@@ -3869,6 +3869,101 @@ async fn csi_bridge_r10_volumes_in_use_never_shrinks_before_reconstruction_compl
     b.stop().await;
 }
 
+/// [PR52-A2-N1-R2] rc17 audit2 pr52-fixes-r2: one recovery state machine
+/// across a restart whose journal scan is first held (its mount table at a
+/// gate), then incomplete (a corrupt record of another stage), with an
+/// external driver's stage whose consumer departed meanwhile. The stored
+/// `volumesInUse` keeps the handle, nothing is unpublished or unstaged and
+/// population stays pending. Once access is restored a clean rescan
+/// completes; the publication still waits for its pod's teardown (the
+/// kubelet's orphan sweep), which unpublishes it; the synced pod list then
+/// confirms the stage unowned, it is unstaged, and the status converges.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_pr52_a2_n1_r2_an_incomplete_scan_holds_a_departed_stage_until_a_clean_rescan() {
+    let b = Box::pin(Bridge::start()).await;
+    b.bind("n1", "pv-n1", REC, "h-n1", |_| {}).await;
+    let p = b.create_pod(pod("n1-a", NODE, "n1", false)).await;
+    let u = p.metadata.uid.clone();
+    let csi = b.planned_csi(&p).await;
+    Bridge::publish_direct(&b.node_csi, &u, &csi).await.unwrap();
+    b.node_csi.shutdown();
+    depart(&b, &["n1-a"]).await;
+    let unique = format!("kubernetes.io/csi/{REC}^h-n1");
+    Box::pin(seed_status_node(&b, std::slice::from_ref(&unique))).await;
+    let corrupt = rk_volume_manager::KubeletPaths::new(csi_root(&b.data.join("kubelet")))
+        .csi_global_dir(REC, "h-n1-corrupt");
+    std::fs::create_dir_all(&corrupt).unwrap();
+    std::fs::write(corrupt.join("vol_data.json"), b"{not json").unwrap();
+    let mock = &b.rec.mock;
+    let released = |m: &MockCsiDriver| {
+        m.calls()
+            .iter()
+            .filter(|c| c.volume_id == "h-n1")
+            .filter(|c| {
+                c.method.ends_with("NodeUnpublishVolume") || c.method.ends_with("NodeUnstageVolume")
+            })
+            .count()
+    };
+    assert_eq!(released(mock), 0);
+
+    let gate = MountGate::default();
+    let csi2 = Arc::new(start_node_csi_gated(&b, &gate));
+    let _open_on_exit = OpenOnDrop(gate.clone());
+    let host = Arc::clone(&csi2) as Arc<dyn CsiVolumeHost>;
+    let vm = HostVolumeManager::new(&b.data.join("kubelet"), false).with_csi(host);
+    for round in 0..2 {
+        let hint = Box::pin(status_sync(&b, &vm)).await;
+        assert!(hint.is_some(), "round {round}: synced while held");
+        assert_eq!(
+            stored_in_use(&b).await,
+            std::slice::from_ref(&unique),
+            "round {round}"
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    gate.open();
+    let (vmr, c) = (&vm, &corrupt);
+    eventually("the incomplete pass", move || async move {
+        vmr.volumes_in_use_synced()
+            .err()
+            .filter(|h| h.contains(&*c.file_name().unwrap().to_string_lossy()))
+    })
+    .await;
+    // Several recovery passes run meanwhile.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    Box::pin(status_sync(&b, &vm))
+        .await
+        .expect("still not synced");
+    assert_eq!(stored_in_use(&b).await, std::slice::from_ref(&unique));
+    assert_eq!(released(mock), 0, "released before a clean scan");
+    assert_eq!(applied(mock, "h-n1"), (1, 1));
+
+    std::fs::remove_dir_all(&corrupt).unwrap();
+    eventually("a clean pass", move || async move {
+        vmr.volumes_in_use_synced().ok()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        applied(mock, "h-n1"),
+        (1, 1),
+        "a publication of a pod not torn down yet was released"
+    );
+    Bridge::unpublish_direct(&csi2, &u).await;
+    unstaged_eventually(mock, "h-n1").await;
+    let br = &b;
+    eventually("volumesInUse converged", move || async move {
+        Box::pin(status_sync(br, vmr))
+            .await
+            .is_none()
+            .then_some(())?;
+        stored_in_use(br).await.is_empty().then_some(())
+    })
+    .await;
+    csi2.shutdown();
+    b.stop().await;
+}
+
 /// Marks what `host` reports in use as reported, every 100 ms (the
 /// kubelet's node status updates succeeding; until `host` is dropped).
 fn spawn_in_use_reporter(host: &Arc<NodeCsi>) -> tokio::task::JoinHandle<()> {
