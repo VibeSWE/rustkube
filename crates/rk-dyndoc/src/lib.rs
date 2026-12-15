@@ -217,6 +217,20 @@ impl DynDoc {
         }
     }
 
+    /// Convert unsigned integers outside the signed 64-bit range to
+    /// binary64 for comparison with a schema decoded by Go's Kubernetes
+    /// JSON decoder. The integer nodes within the signed range stay exact.
+    /// Use only on a validation view, never on the copy to be persisted.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn normalize_go_numbers(&mut self) {
+        for node in &mut self.nodes {
+            if let DynNode::Uint(v) = *node {
+                // Both the parser and alloc_uint put smaller values in Int.
+                *node = DynNode::Float(v as f64);
+            }
+        }
+    }
+
     /// Parses JSON bytes using [`ParseLimits::default`].
     pub fn parse(input: &[u8]) -> Result<Self, Error> {
         let mut scratch = ParseScratch::new();
