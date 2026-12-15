@@ -234,14 +234,6 @@ pub struct ActualPodMount {
     /// re-processed is published again while it keeps counting as mounted
     /// (a failure keeps the mount and is retried).
     pub remount: bool,
-    /// A `pending` journal without `rkOwnershipOwed` found on a live target
-    /// at startup (rc17 audit2 RC16FC-05-I): an rc16 republish interrupted
-    /// mid-way (rc16 rewrote a live `complete` journal to `pending` before
-    /// every publish) or an rc16 first bind. Ambiguous: published again
-    /// without an ownership walk while the runtime shows the pod in use,
-    /// set up as a first bind (walk included) only when it shows no
-    /// sandbox, and held otherwise ([`crate::RuntimeUse`]).
-    pub legacy: bool,
     /// What the target opened to when its last setup completed (rc17
     /// audit2 r7 R1 / R2): the only root a verified handle may pin.
     pub(crate) root: Option<crate::observe::Root>,
@@ -333,6 +325,24 @@ pub struct ActualVolume {
     /// re-stage completes only once a verifiable mount is observed again;
     /// it goes only with a successful unstage.
     pub(crate) mount_proven: bool,
+    /// A foreign-format record of this volume was found (rc17 audit2 r10
+    /// (E)): the volume is held, with this operator hint. Nothing is
+    /// published, staged, unstaged, rewritten or removed for it; it stays
+    /// reported in use.
+    pub(crate) foreign: Option<String>,
+    /// A mounted root that observation rejected as not this stage's (a
+    /// root other than the recorded generation, or a mount where the
+    /// completed stage recorded none; rc17 audit2 r10 (E),
+    /// RC16FC-05-R9-11): kept through demotion, so a re-stage that finds
+    /// that same mount at the staging path is held rather than adopted,
+    /// whatever `NodeStageVolume` returned. Cleared by a completed stage
+    /// of another root or a successful unstage.
+    pub(crate) foreign_root: Option<crate::journal::StageGeneration>,
+    /// Whether the volume is attachable, as last resolved for a stage
+    /// ([`crate::CsiVolumeSpec::attachable`]): a desired volume known not
+    /// to be attachable leaves the in-use report until something of it is
+    /// actually on the node (rc17 audit2 r10 (A)).
+    pub(crate) attachable: Option<bool>,
     /// Last operation error.
     pub last_error: Option<String>,
     /// Consecutive failed operations.
@@ -361,6 +371,9 @@ impl ActualVolume {
             intent_leftover: false,
             stage_pv: String::new(),
             mount_proven: false,
+            foreign: None,
+            foreign_root: None,
+            attachable: None,
             last_error: None,
             failures: 0,
         }

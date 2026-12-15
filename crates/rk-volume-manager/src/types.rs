@@ -241,6 +241,12 @@ pub struct CsiVolumeSpec {
     /// (upstream `csiPlugin.RequiresRemount` + `MarkRemountRequired`),
     /// while it keeps counting as mounted.
     pub requires_republish: bool,
+    /// Whether the volume is attachable (`CSIDriver.spec.attachRequired`
+    /// is not `false`), as the backend resolved it right before a stage
+    /// (`None`: not known). An attachable volume is staged only once a
+    /// node status update reporting it in use has succeeded (rc17 audit2
+    /// r10 (A), upstream `waitForVolumeAttach` / `ReportedInUse`).
+    pub attachable: Option<bool>,
 }
 
 /// Secret keys only: CSI node secrets are credentials and their values
@@ -274,6 +280,7 @@ impl fmt::Debug for CsiVolumeSpec {
             .field("fs_group_policy", &self.fs_group_policy)
             .field("pv_access_modes_rwo", &self.pv_access_modes_rwo)
             .field("requires_republish", &self.requires_republish)
+            .field("attachable", &self.attachable)
             .finish()
     }
 }

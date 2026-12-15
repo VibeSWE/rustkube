@@ -42,15 +42,13 @@ pub enum JournalState {
 /// audit2 r8 S1): the owners of a stage are derived, as upstream does, from
 /// the pod journals that reference it and the synced desired state.
 ///
-/// Rollback: rc16 reads `rkConsumers` (rc16 `reconstruct.rs:273-274`) but
-/// never for an unstage decision. Its unstage gate (rc16
-/// `manager.rs:311-321`) is "no publication left" and then "desired state
-/// populated, or not reconstructed"; the list only feeds its unpublish
-/// `staged` hint and its pod mount-state reports. An in-use stage always
-/// has a pod journal, so a rolled-back rc16 holds it through its
-/// publication whatever the list says. Every write here therefore drops
-/// `rkConsumers` ([`Self::consumers`] is read, never serialized), so rc16
-/// sees an empty list rather than a stale one.
+/// Format (rc17 audit2 r10 (E)): every write stamps [`RECORD_FORMAT`]
+/// ([`Self::format`]). A record with any other format (an rc16 .. r9
+/// record, or an upstream-format `vol_data.json`) is *foreign*:
+/// [`Self::load`] refuses it, so it is never published, completed,
+/// unstaged, rewritten or removed, and reconstruction holds its volume
+/// with an operator hint. Nothing is upgraded or promoted from it (no
+/// production store has such records: rc16 was never rolled out).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VolData {
     /// CSI driver.
@@ -104,11 +102,10 @@ pub struct VolData {
         skip_serializing_if = "String::is_empty"
     )]
     pub alias: String,
-    /// Global journals written by rc16 .. rc17 r7: the stage owner list.
-    /// Read for compatibility only and never written back (see the
-    /// rollback note on [`VolData`]); nothing decides on it.
-    #[serde(rename = "rkConsumers", default, skip_serializing)]
-    pub consumers: Vec<String>,
+    /// The record format ([`RECORD_FORMAT`] for every record written now;
+    /// `0` when absent).
+    #[serde(rename = "rkFormat", default)]
+    pub format: u32,
     /// Pod journals: the kubelet-applied ownership (`fsGroup`) of this
     /// publication is still owed. Set with the `pending` intent before the
     /// first `NodePublishVolume` of a target that was not mounted, cleared
@@ -155,6 +152,10 @@ pub struct VolData {
     pub stage_generation: Option<StageGeneration>,
 }
 
+/// The current `vol_data.json` format (`rkFormat`), stamped by every write;
+/// a record with another one is foreign and held (see [`VolData`]).
+pub const RECORD_FORMAT: u32 = 1;
+
 /// The identity of a completed stage's root (`statx` of the staging path
 /// right after the stage): device, inode and mount id.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,9 +180,11 @@ impl VolData {
     /// Reads `<dir>/vol_data.json` (`Ok(None)` if absent).
     ///
     /// # Errors
-    /// I/O failures other than `NotFound`, or malformed JSON.
+    /// I/O failures other than `NotFound`, malformed JSON, or a foreign
+    /// record ([`Self::is_current`]: held, never used or rewritten).
     pub fn load(dir: &Path) -> Result<Option<Self>> {
         match Self::load_classified(dir) {
+            Ok(Ok(Some(j))) if !j.is_current() => Err(foreign_record(dir, j.format)),
             Ok(Ok(j)) => Ok(j),
             Ok(Err(corrupt)) => Err(crate::error::Error::new(
                 crate::error::ErrorKind::Io,
@@ -191,10 +194,18 @@ impl VolData {
         }
     }
 
+    /// Whether this record has the current format ([`RECORD_FORMAT`]).
+    #[must_use]
+    pub const fn is_current(&self) -> bool {
+        self.format == RECORD_FORMAT
+    }
+
     /// [`Self::load`] keeping the two failure classes apart: the outer
     /// `Err` is an I/O error reading the file (`EIO`, `EACCES`, `EISDIR`,
     /// ...; never `NotFound`), which may be transient, while the inner
-    /// `Err` describes malformed JSON, which a re-read never fixes.
+    /// `Err` describes malformed JSON, which a re-read never fixes. A
+    /// foreign record is returned as it is: the caller checks
+    /// [`Self::is_current`].
     ///
     /// # Errors
     /// I/O failures other than `NotFound`.
@@ -226,7 +237,11 @@ impl VolData {
     /// Writes + `fsync`s `vol_data.json.tmp` and renames it over the
     /// journal; the directory `fsync` is the caller's.
     fn write_renamed(&self, dir: &Path) -> Result<()> {
-        let bytes = serde_json::to_vec(self)
+        let stamped = Self {
+            format: RECORD_FORMAT,
+            ..self.clone()
+        };
+        let bytes = serde_json::to_vec(&stamped)
             .map_err(|e| crate::error::Error::new(crate::error::ErrorKind::Io, e.to_string()))?;
         let tmp = dir.join(VOL_DATA_TMP_FILE);
         {
@@ -292,14 +307,18 @@ impl VolData {
     /// durably. The pod journal must exist (rc17 audit2 r9 R9-6,
     /// RC16FC-05-I-complete): a first handoff never happens without the
     /// durable completion record that attributes the stage to the pod and
-    /// keeps its ownership walk from ever repeating.
+    /// keeps its ownership walk from ever repeating. It must name `want`'s
+    /// pod and volume (driver, handle, and PV when both name one; rc17
+    /// audit2 r10 (D), RC16FC-05-R9-08): a journal of another volume found
+    /// here is refused unchanged, and the caller hands nothing off.
     ///
     /// # Errors
-    /// I/O failures, or an absent journal.
-    pub fn set_complete(dir: &Path, root: &Path, dirs: &DurableDirs) -> Result<()> {
+    /// I/O failures, an absent journal, or one naming another pod or volume.
+    pub fn set_complete(dir: &Path, want: &Self, root: &Path, dirs: &DurableDirs) -> Result<()> {
         let Some(mut d) = Self::load(dir)? else {
             return Err(absent_pod_journal(dir));
         };
+        crate::fsops::check_record_identity(dir, &d, want)?;
         let changed = d.state != JournalState::Complete || d.ownership_owed || !d.ever_completed;
         d.state = JournalState::Complete;
         d.ownership_owed = false;
@@ -308,16 +327,16 @@ impl VolData {
     }
 
     /// Whether this pod journal shows a completed publication (rc17 audit2
-    /// r8 S2): `complete` now, or [`Self::ever_completed`].
+    /// r8 S2): `complete` now, or [`Self::ever_completed`] (a current
+    /// `complete` record always has both).
     #[must_use]
     pub fn completed_once(&self) -> bool {
         self.state == JournalState::Complete || self.ever_completed
     }
 
     /// Whether this global record shows a stage once proven a mount point:
-    /// the sticky [`Self::stage_mount_required`], or a record written
-    /// before it existed that says the completed stage was a mount
-    /// ([`Self::stage_mounted`], rc17 audit2 r9 R9-5, RC16FC-05-L-restage).
+    /// the sticky [`Self::stage_mount_required`], or a completion that was
+    /// a mount ([`Self::stage_mounted`], rc17 audit2 RC16FC-05-L-restage).
     #[must_use]
     pub fn mount_required(&self) -> bool {
         self.stage_mount_required || self.stage_mounted
@@ -350,7 +369,7 @@ impl VolData {
         next.stage_mounted = mounted;
         next.stage_mount_required = d.mount_required() || mounted;
         next.stage_generation = if mounted { generation } else { None };
-        let changed = next != d || !d.consumers.is_empty();
+        let changed = next != d;
         next.commit(changed, dir, root, dirs)
     }
 
@@ -367,10 +386,27 @@ impl VolData {
             return Err(absent_record(dir));
         };
         crate::fsops::check_record_identity(dir, &d, want)?;
-        let changed = d.state != JournalState::TearingDown || !d.consumers.is_empty();
+        let changed = d.state != JournalState::TearingDown;
         d.state = JournalState::TearingDown;
         d.commit(changed, dir, root, dirs)
     }
+}
+
+/// A record with another format than [`RECORD_FORMAT`] (rc17 audit2 r10
+/// (E)): held, never used, rewritten or removed.
+#[cold]
+#[inline(never)]
+pub(crate) fn foreign_record(dir: &Path, format: u32) -> Error {
+    Error::new(
+        ErrorKind::NotPublished,
+        format!(
+            "{} has record format {format}, not {RECORD_FORMAT} (an older RustKube release or \
+             another kubelet wrote it): held, never published, unstaged or removed. Hint: drain \
+             the pods using this volume, check and unmount anything mounted beneath this \
+             directory by hand, then remove the directory",
+            dir.join(VOL_DATA_FILE).display()
+        ),
+    )
 }
 
 /// A pod journal that is absent where a completion must be recorded.
@@ -512,64 +548,51 @@ mod tests {
         let json = serde_json::to_string(&d).unwrap();
         assert_eq!(
             json,
-            r#"{"driverName":"d","volumeHandle":"h","rkState":"complete"}"#
+            r#"{"driverName":"d","volumeHandle":"h","rkState":"complete","rkFormat":0}"#
         );
-        // Upstream-written files (no rk fields) still parse.
+        // Upstream-written files (no rk fields) still parse, as foreign
+        // records (r10 (E)).
         let up: VolData = serde_json::from_str(
             r#"{"driverName":"d","volumeHandle":"h","specVolID":"pv1","attachmentID":"x"}"#,
         )
         .unwrap();
         assert_eq!(up.state, JournalState::Pending);
         assert_eq!(up.spec_vol_id, "pv1");
+        assert!(!up.is_current());
     }
 
-    /// rc17 audit2 r8 S1 rollback rule: a global record written by r5 .. r7
-    /// (`rkConsumers` listed) loses the list on every r8 rewrite, so a
-    /// rolled-back rc16 never reads a stale owner list.
+    /// rc17 audit2 r10 (E): a record without the current format (an r7
+    /// one here) is refused by every reader and writer and never rewritten.
     #[test]
-    fn every_rewrite_of_a_record_drops_its_inherited_owner_list() {
+    fn a_foreign_record_is_refused_and_never_rewritten() {
         let tmp = tempfile::tempdir().unwrap();
-        let old = r#"{"driverName":"d","volumeHandle":"h","rkState":"complete","rkConsumers":["a","b"],"rkStageMounted":true}"#;
+        let old =
+            r#"{"driverName":"d","volumeHandle":"h","rkState":"complete","rkStageMounted":true}"#;
         std::fs::write(tmp.path().join(VOL_DATA_FILE), old).unwrap();
-        let read = VolData::load(tmp.path()).unwrap().unwrap();
-        assert_eq!(read.consumers, ["a", "b"], "still readable");
-        let on_disk = || std::fs::read_to_string(tmp.path().join(VOL_DATA_FILE)).unwrap();
-        // A plain store, a completion that changes nothing else, and the
-        // unstage intent: none of them writes the list back.
-        read.store(tmp.path()).unwrap();
-        assert!(!on_disk().contains("rkConsumers"), "{}", on_disk());
-        std::fs::write(tmp.path().join(VOL_DATA_FILE), old).unwrap();
+        let err = VolData::load(tmp.path()).unwrap_err().to_string();
+        assert!(
+            err.contains("record format 0") && err.contains("Hint"),
+            "{err}"
+        );
         let (dirs, root) = (DurableDirs::default(), tmp.path());
         let want = VolData {
             driver_name: "d".into(),
             volume_handle: "h".into(),
             ..VolData::default()
         };
-        VolData::set_stage_complete(tmp.path(), &want, true, None, root, &dirs).unwrap();
-        assert!(!on_disk().contains("rkConsumers"), "{}", on_disk());
-        assert!(on_disk().contains(r#""rkStageMountRequired":true"#));
-        std::fs::write(tmp.path().join(VOL_DATA_FILE), old).unwrap();
-        VolData::set_unstaging(tmp.path(), &want, root, &dirs).unwrap();
-        assert!(!on_disk().contains("rkConsumers"), "{}", on_disk());
-        assert!(on_disk().contains(r#""rkState":"tearingDown""#));
-        // A mount requirement, once proven, survives a mountless completion.
+        assert!(VolData::set_stage_complete(tmp.path(), &want, true, None, root, &dirs).is_err());
+        assert!(VolData::set_unstaging(tmp.path(), &want, root, &dirs).is_err());
+        assert!(VolData::set_complete(tmp.path(), &want, root, &dirs).is_err());
+        assert!(VolData::set_state(tmp.path(), JournalState::TearingDown, root, &dirs).is_err());
+        let on_disk = std::fs::read_to_string(tmp.path().join(VOL_DATA_FILE)).unwrap();
+        assert_eq!(on_disk, old, "a foreign record was rewritten");
+        // A current record keeps a proven mount requirement through a
+        // mountless completion.
+        want.store(tmp.path()).unwrap();
         VolData::set_stage_complete(tmp.path(), &want, true, None, root, &dirs).unwrap();
         VolData::set_stage_complete(tmp.path(), &want, false, None, root, &dirs).unwrap();
         let back = VolData::load(tmp.path()).unwrap().unwrap();
-        assert!(back.stage_mount_required && !back.stage_mounted);
-        // r9 R9-5: an r7 record that says only `rkStageMounted` keeps the
-        // requirement through a mountless completion.
-        let r7 =
-            r#"{"driverName":"d","volumeHandle":"h","rkState":"complete","rkStageMounted":true}"#;
-        std::fs::write(tmp.path().join(VOL_DATA_FILE), r7).unwrap();
-        assert!(VolData::load(tmp.path()).unwrap().unwrap().mount_required());
-        VolData::set_stage_complete(tmp.path(), &want, false, None, root, &dirs).unwrap();
-        assert!(
-            VolData::load(tmp.path())
-                .unwrap()
-                .unwrap()
-                .stage_mount_required
-        );
+        assert!(back.stage_mount_required && !back.stage_mounted && back.is_current());
     }
 
     #[test]
@@ -616,7 +639,7 @@ mod tests {
         let root = empty.path();
         assert!(VolData::set_stage_complete(empty.path(), &d, true, None, root, &dirs).is_err());
         assert!(VolData::set_unstaging(empty.path(), &d, root, &dirs).is_err());
-        assert!(VolData::set_complete(empty.path(), root, &dirs).is_err());
+        assert!(VolData::set_complete(empty.path(), &d, root, &dirs).is_err());
         assert!(VolData::load(empty.path()).unwrap().is_none());
         // r9 R9-4: a record of another volume is refused unchanged.
         let other = VolData {

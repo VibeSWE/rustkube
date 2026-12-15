@@ -1359,7 +1359,7 @@ async fn sole_pod_removed_mid_stage_keeps_its_stage_in_use_until_unstage_cleanup
     wait_until("stage in flight", || d.call_count(NODE_STAGE_VOLUME) == 1).await;
     // The stage intent was journaled before NodeStageVolume, without owners.
     let gdir = mgr.paths().csi_global_dir("ms.csi", "h");
-    assert!(VolData::load(&gdir).unwrap().unwrap().consumers.is_empty());
+    assert!(VolData::load(&gdir).unwrap().unwrap().is_current());
     mgr.remove_pod(&p);
     let key = UniqueVolumeName::csi("ms.csi", "h");
     let id = ("ms.csi".to_owned(), "h".to_owned());
@@ -1950,15 +1950,14 @@ fn last_error_contains<B: VolumeBackend>(
         .is_some_and(|e| e.contains(needle))
 }
 
-/// [R2 P1-1, rc17 audit2 r8 S1] A global record that carries an
-/// `rkConsumers` owner list (rc16 / r7) is stage state only to r8: the list
-/// never pins a pod and is dropped by the first r8 rewrite of the record.
-/// The owner of the reconstructed stage is derived from the pod journal
-/// (its publication); once that publication is torn down the pod is
-/// released, and the stage is unstaged behind the synced desired state
-/// (still after a restart, from the record alone).
+/// [RC16FC-05-R9-10] rc17 audit2 r10 (E): a record without the current
+/// format (an rc16 .. r9 global record, here an r7 one with its
+/// `rkConsumers` list and no `rkFormat`) is held whole: never published,
+/// unstaged, rewritten or removed, its bytes untouched, the volume reported
+/// in use with the operator hint and no in-memory promotion, through a
+/// complete synced pass and a restart alike.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn legacy_global_owner_list_never_pins_and_is_dropped_on_rewrite() {
+async fn a_foreign_format_record_is_held_whole_never_adopted() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("kubelet");
     let mounts = FakeMounts::default();
@@ -1974,57 +1973,47 @@ async fn legacy_global_owner_list_never_pins_and_is_dropped_on_rewrite() {
     let paths = canonical_paths(&root);
     let gdir = paths.csi_global_dir("lc.csi", "h");
     let pdir = paths.pod_volume_dir(&p, VolumePlugin::Csi, "pv-h");
-    let mut g = VolData::load(&gdir).unwrap().unwrap();
-    assert!(g.consumers.is_empty(), "r8 never writes an owner list");
-    // An rc16 / r7 record: its owner list names the pod and a ghost.
     let raw = std::fs::read_to_string(gdir.join("vol_data.json")).unwrap();
     let mut v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(v["rkFormat"], 1, "{raw}");
+    v.as_object_mut().unwrap().remove("rkFormat");
     v["rkConsumers"] = serde_json::json!(["p", "ghost"]);
     std::fs::write(gdir.join("vol_data.json"), v.to_string()).unwrap();
-    g = VolData::load(&gdir).unwrap().unwrap();
-    assert_eq!(g.consumers, ["p", "ghost"]);
-    d.fail_next(NODE_UNSTAGE_VOLUME, Code::Internal, "unstage fails", 1_000);
+    let held_bytes = std::fs::read(gdir.join("vol_data.json")).unwrap();
+    let pod_bytes = std::fs::read(pdir.join("vol_data.json")).unwrap();
     let key = UniqueVolumeName::csi("lc.csi", "h");
-    {
-        let mgr2 = manager(&root, backend.clone(), &mounts);
-        mgr2.reconstruct().await.unwrap();
-        let owners = mgr2.volume_status(&key).unwrap().consumers;
-        assert_eq!(
-            owners.iter().collect::<Vec<_>>(),
-            [&p],
-            "owners derive from the pod journal, never from rkConsumers"
-        );
-        // Empty DSW: the publication is torn down, the unstage keeps failing.
-        mgr2.mark_desired_state_populated();
-        wait_until("unpublish done, unstage failing", || {
-            !pdir.exists() && d.call_count(NODE_UNSTAGE_VOLUME) >= 1
-        })
-        .await;
-        assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 1);
+    for round in 0..2 {
+        let mgr = manager(&root, backend.clone(), &mounts);
+        let report = mgr.reconstruct().await.unwrap();
+        assert_eq!(report.foreign_records, [gdir.clone()], "round {round}");
+        let st = mgr.volume_status(&key).expect("held volume");
+        let held = st.held.clone().unwrap_or_default();
         assert!(
-            mgr2.wait_for_pod_volumes_torn_down(&p, T).await,
-            "a failing unstage does not pin a pod without a publication"
+            held.contains("record format 0") && held.contains("Hint"),
+            "{st:?}"
         );
-        let g = VolData::load(&gdir).unwrap().unwrap();
-        assert!(g.consumers.is_empty(), "the r8 rewrite dropped the list");
-        let raw = std::fs::read_to_string(gdir.join("vol_data.json")).unwrap();
-        assert!(!raw.contains("rkConsumers"), "{raw}");
-        assert_eq!(g.state, JournalState::TearingDown);
+        assert!(mgr.csi_volumes_in_use().contains(&key.as_str().to_owned()));
+        // A complete synced pass (nothing wanted) and an explicit removal.
+        mgr.mark_desired_state_populated();
+        drop(mgr.confirm_unowned_stages(&none()));
+        mgr.remove_pod(&p);
+        assert!(
+            !mgr.wait_for_pod_volumes_torn_down(&p, Duration::from_millis(600))
+                .await,
+            "a held volume's publication is never torn down"
+        );
+        assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 0, "round {round}");
+        assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 0, "round {round}");
+        assert_eq!(d.call_count(NODE_STAGE_VOLUME), 1, "round {round}");
+        assert_eq!(
+            std::fs::read(gdir.join("vol_data.json")).unwrap(),
+            held_bytes
+        );
+        assert_eq!(
+            std::fs::read(pdir.join("vol_data.json")).unwrap(),
+            pod_bytes
+        );
     }
-    // Second restart: only the global record remains.
-    let mgr3 = manager(&root, backend.clone(), &mounts);
-    mgr3.reconstruct().await.unwrap();
-    assert!(mgr3.is_pod_unmounted(&p));
-    let before = d.call_count(NODE_UNSTAGE_VOLUME);
-    mgr3.mark_desired_state_populated();
-    wait_until("unstage retried", || {
-        d.call_count(NODE_UNSTAGE_VOLUME) > before
-    })
-    .await;
-    d.clear_faults();
-    wait_until("unstage to finish", || mgr3.volume_status(&key).is_none()).await;
-    assert!(d.staged().is_empty());
-    assert!(!gdir.exists());
 }
 
 /// [R2 P1-4a] A `Publishing` intent at a held, unattributed live mount path
@@ -4957,16 +4946,16 @@ async fn a_recovered_target_lost_before_its_republish_is_set_up_with_its_walk() 
 
 /// An rc16 interrupted republish: the live `complete` journal rewritten
 /// `pending` before `NodePublishVolume`, without `rkOwnershipOwed` (rc16
-/// never recorded it).
+/// never recorded it) and without the current `rkFormat`.
 fn interrupt_publication_rc16(dir: &Path) {
     let file = dir.join("vol_data.json");
     let text = std::fs::read_to_string(&file).unwrap();
     assert!(text.contains("\"rkState\":\"complete\""), "{text}");
-    std::fs::write(
-        &file,
-        never_completed(&text).replace("\"rkState\":\"complete\"", "\"rkState\":\"pending\""),
-    )
-    .unwrap();
+    let text =
+        never_completed(&text).replace("\"rkState\":\"complete\"", "\"rkState\":\"pending\"");
+    let mut v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    v.as_object_mut().unwrap().remove("rkFormat");
+    std::fs::write(&file, v.to_string()).unwrap();
 }
 
 /// Publishes `(pod, handle)` local-policy volumes of `own.csi` under a
@@ -5006,90 +4995,6 @@ async fn interrupted_publications(
         set_mode(&private, 0o600);
     }
     targets
-}
-
-/// rc17 audit2 RC16FC-05-I (upstream `local` `SetUpAt` keeps the ownership
-/// of a volume in use): a live `pending` journal without `rkOwnershipOwed`
-/// (an rc16 republish interrupted mid-way) is ambiguous. Its running pod
-/// (runtime shows the sandbox) keeps every file's ownership, a private
-/// `0600` child included, and its journal completes, while a genuine
-/// interrupted first bind next to it (ownership owed) is finished, walk
-/// included. On another node directory the same rc16 journal with the
-/// runtime use unknown holds (nothing published, nothing re-owned, no
-/// teardown); with no sandbox it is a first bind that walks.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_rc16_interrupted_republish_keeps_a_running_pods_ownership() {
-    use std::os::unix::fs::MetadataExt;
-    let tmp = tempfile::tempdir().unwrap();
-    let gid = std::fs::metadata(tmp.path()).unwrap().gid();
-    let mounts = FakeMounts::default();
-    let d = owning_driver("own.csi", &mounts);
-    let backend = in_process(&[&d]);
-    let using = |name: &str, handle: &str, runtime_use: RuntimeUse| {
-        let mut p = local_policy_pod_of(name, handle, gid);
-        p.runtime_use = runtime_use;
-        p
-    };
-    let (a, b, c) = (uid("a"), uid("b"), uid("c"));
-
-    // An rc16 interrupted republish of a running pod next to a genuine
-    // interrupted first bind.
-    let root = tmp.path().join("kubelet");
-    let targets = interrupted_publications(
-        &root,
-        &backend,
-        &mounts,
-        gid,
-        &[("a", "h-i1", true), ("b", "h-i2", false)],
-    )
-    .await;
-    let [ta, tb] = [&targets[0], &targets[1]];
-    let mgr2 = manager(&root, backend.clone(), &mounts);
-    mgr2.reconstruct().await.unwrap();
-    mgr2.add_pod(&using("a", "h-i1", RuntimeUse::InUse))
-        .unwrap();
-    mgr2.add_pod(&using("b", "h-i2", RuntimeUse::InUse))
-        .unwrap();
-    mgr2.wait_for_pod_volumes_mounted(&a, T).await.unwrap();
-    mgr2.wait_for_pod_volumes_mounted(&b, T).await.unwrap();
-    assert_eq!(
-        (mode_of(&ta.join("child")), mode_of(&ta.join("private"))),
-        (0o600, 0o600),
-        "the running pod's files were re-owned"
-    );
-    let journal = std::fs::read_to_string(ta.parent().unwrap().join("vol_data.json")).unwrap();
-    assert!(journal.contains("\"rkState\":\"complete\""), "{journal}");
-    assert_eq!(
-        (mode_of(&tb.join("child")), mode_of(&tb.join("private"))),
-        (0o660, 0o660),
-        "the genuine interrupted first bind was not finished"
-    );
-    assert!(mounts.0.mount_points().contains(ta));
-    drop(mgr2);
-
-    // The same rc16 journal, its pod's runtime use unknown, then absent.
-    let root = tmp.path().join("kubelet-c");
-    let targets =
-        interrupted_publications(&root, &backend, &mounts, gid, &[("c", "h-i3", true)]).await;
-    let tc = &targets[0];
-    let mgr3 = manager(&root, backend.clone(), &mounts);
-    mgr3.reconstruct().await.unwrap();
-    mgr3.add_pod(&using("c", "h-i3", RuntimeUse::Unknown))
-        .unwrap();
-    let key_c = UniqueVolumeName::csi("own.csi", "h-i3");
-    wait_until("the unknown-use publication held", || {
-        last_error_contains(&mgr3, &key_c, "runtime use is unknown")
-    })
-    .await;
-    assert_ne!(mgr3.mount_state(&c, "data"), MountState::Published);
-    assert_eq!(mode_of(&tc.join("private")), 0o600, "re-owned while held");
-    assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 0, "torn down");
-    // No sandbox exists: an rc16 first bind, walked.
-    mgr3.add_pod(&using("c", "h-i3", RuntimeUse::NotInUse))
-        .unwrap();
-    mgr3.wait_for_pod_volumes_mounted(&c, T).await.unwrap();
-    assert_eq!(mode_of(&tc.join("private")), 0o660);
-    assert!(mounts.0.mount_points().contains(tc));
 }
 
 /// rc17 audit2 RC16FC-05-D (upstream unmounts an unused device once the
@@ -5512,15 +5417,14 @@ async fn an_ownerless_recovered_stage_is_unstaged_only_behind_every_gate() {
     assert!(!recorded(&paths, "ol.csi", "h-ol"));
 }
 
-/// rc17 audit2 RC16FC-05-I (upstream keeps the ownership of a volume in
-/// use): an rc16 interrupted republish (live mount, `pending`, no
-/// `rkOwnershipOwed`) of a running pod, its CSIDriver at `fsGroupPolicy:
-/// None`. The republish is refused transiently and the policy then changes
-/// to `File`. The retry still knows the mount is the running pod's own: no
-/// file is re-owned (a private `0600` child included), nothing is torn
-/// down, and the journal completes without ownership owed.
+/// [RC16FC-05-R9-10] rc17 audit2 r10 (E): an rc16 interrupted republish
+/// (live mount, `pending`, no `rkOwnershipOwed`, no `rkFormat`) of a
+/// running pod is a foreign record: held. Nothing is published over it or
+/// re-owned (a private `0600` child included), nothing is torn down, its
+/// bytes stay, and the volume carries the operator hint (formerly adopted
+/// as the running pod's own: r9 `a_failed_legacy_republish_keeps_...`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_failed_legacy_republish_keeps_the_running_pods_ownership_across_a_policy_change() {
+async fn an_rc16_interrupted_republish_is_held_not_adopted() {
     use rk_volume_manager::RuntimeUse;
     use std::os::unix::fs::MetadataExt;
     let tmp = tempfile::tempdir().unwrap();
@@ -5537,33 +5441,41 @@ async fn a_failed_legacy_republish_keeps_the_running_pods_ownership_across_a_pol
     )
     .await;
     let ta = &targets[0];
-    let with_policy = |policy: FsGroupPolicy| {
-        let mut c = csi_spec("own.csi", "h-pc", "pv-h-pc");
-        c.fs_group_policy = policy;
-        let mut p = pod("a").with_volume("data", VolumeSpec::Csi(c));
-        p.fs_group = Some(gid);
-        p.runtime_use = RuntimeUse::InUse;
-        p
-    };
-    let a = uid("a");
-    let faults = TargetFaults::new(in_process(&[&d]));
-    faults.refuse(ta, true);
-    let mgr = manager(&root, faults.clone(), &mounts);
-    mgr.reconstruct().await.unwrap();
-    mgr.add_pod(&with_policy(FsGroupPolicy::None)).unwrap();
-    wait_until("the legacy republish refused", || faults.refusals() >= 1).await;
-    mgr.add_pod(&with_policy(FsGroupPolicy::File)).unwrap();
-    faults.refuse(ta, false);
-    mgr.wait_for_pod_volumes_mounted(&a, T).await.unwrap();
+    let journal = ta.parent().unwrap().join("vol_data.json");
+    let bytes = std::fs::read(&journal).unwrap();
+    let mut c = csi_spec("own.csi", "h-pc", "pv-h-pc");
+    c.fs_group_policy = FsGroupPolicy::File;
+    let mut p = pod("a").with_volume("data", VolumeSpec::Csi(c));
+    p.fs_group = Some(gid);
+    p.runtime_use = RuntimeUse::InUse;
+    let publishes = d.call_count(NODE_PUBLISH_VOLUME);
+    let mgr = manager(&root, in_process(&[&d]), &mounts);
+    let report = mgr.reconstruct().await.unwrap();
+    assert_eq!(report.foreign_records.len(), 1, "{report:?}");
+    mgr.add_pod(&p).unwrap();
+    assert!(
+        mgr.wait_for_pod_volumes_mounted(&uid("a"), Duration::from_millis(800))
+            .await
+            .is_err(),
+        "a held volume is never handed out"
+    );
+    mgr.remove_pod(&uid("a"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let key = UniqueVolumeName::csi("own.csi", "h-pc");
+    let held = mgr
+        .volume_status(&key)
+        .and_then(|s| s.held)
+        .unwrap_or_default();
+    assert!(held.contains("record format 0"), "{held}");
+    assert_eq!(d.call_count(NODE_PUBLISH_VOLUME), publishes);
+    assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 0);
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 0);
     assert_eq!(
         (mode_of(&ta.join("child")), mode_of(&ta.join("private"))),
         (0o600, 0o600),
-        "the running pod's files were re-owned after the policy change"
+        "nothing re-owned"
     );
-    let journal = std::fs::read_to_string(ta.parent().unwrap().join("vol_data.json")).unwrap();
-    assert!(journal.contains("\"rkState\":\"complete\""), "{journal}");
-    assert!(!journal.contains("rkOwnershipOwed"), "{journal}");
-    assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 0);
+    assert_eq!(std::fs::read(&journal).unwrap(), bytes);
     assert!(mounts.0.mount_points().contains(ta));
 }
 
@@ -6282,7 +6194,7 @@ async fn r8_a_lost_record_is_recreated_without_an_owner_set() {
         (g.driver_name.as_str(), g.volume_handle.as_str()),
         ("dj.csi", "h-dj")
     );
-    assert!(g.consumers.is_empty());
+    assert!(g.is_current());
     assert!(g.stage_mounted && g.stage_mount_required, "{g:?}");
     assert_eq!(
         mgr3.csi_holders().get(&id),
@@ -6349,7 +6261,7 @@ async fn r7_an_unrecorded_mounted_stage_is_held_until_its_volume_adopts_it() {
         "re-staged instead of adopted"
     );
     let g = VolData::load(&global).unwrap().expect("record recreated");
-    assert!(g.consumers.is_empty() && g.stage_mounted, "{g:?}");
+    assert!(g.is_current() && g.stage_mounted, "{g:?}");
     mgr.remove_pod(&b);
     assert!(mgr.wait_for_pod_volumes_torn_down(&b, T).await);
     wait_until("the adopted stage unstaged", || d.staged().is_empty()).await;
@@ -6821,7 +6733,7 @@ async fn r8_a_surviving_pod_journal_adopts_its_unrecorded_stage() {
         (g.driver_name.as_str(), g.volume_handle.as_str()),
         ("da.csi", "vol-da")
     );
-    assert!(g.stage_mounted && g.consumers.is_empty(), "{g:?}");
+    assert!(g.stage_mounted && g.is_current(), "{g:?}");
     assert!(mgr2.unrecorded_stages().is_empty());
     mgr2.pin_published(&a, "data")
         .expect("a verified republish");
