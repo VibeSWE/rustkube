@@ -687,6 +687,25 @@ mod tests {
     }
 
     #[test]
+    fn f340_r7_4_local_successor_spends_only_at_launch() {
+        let mut e = Entry::first("debugger", Kind::Ephemeral, &obs(0, Phase::Intent, None));
+        e.unstarted = true;
+        let mut external = e.clone();
+        assert!(external.observe(&obs(1, Phase::Intent, None)));
+        assert!(!external.unstarted);
+        assert!(e.intend(1, "k1-a-1"));
+        let mut prepared = decode(&encode(&e)).expect("prepared");
+        assert!(
+            prepared.unstarted && !prepared.recover_lost(23),
+            "successor spent before create"
+        );
+        assert!(prepared.consume_start("k1-a-1").is_some());
+        let mut issued = decode(&encode(&prepared)).expect("issued");
+        assert!(!issued.unstarted && issued.recover_lost(23));
+        assert!(issued.current.synthetic);
+    }
+
+    #[test]
     fn f340_r6_3_created_cannot_reset_a_used_debugger() {
         for phase in [Phase::Running, Phase::Unknown, Phase::Exited] {
             let code = (phase == Phase::Exited).then_some(0);

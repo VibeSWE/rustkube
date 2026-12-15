@@ -114,7 +114,7 @@ async fn f340_r6_2_stale_created_debugger() {
     stale_orphan(true).await;
 }
 
-async fn orphan_debugger() -> (Harness, String) {
+pub(super) async fn orphan_debugger() -> (Harness, String) {
     let h = Harness::start().await;
     let uid = h
         .create_pod(&pod("web", vec![container("app")]))
