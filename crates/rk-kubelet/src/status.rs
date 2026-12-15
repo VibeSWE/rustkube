@@ -945,9 +945,10 @@ pub fn qos_class(pod: &v1::Pod) -> &'static str {
 const LINEAR_READINESS_GATES: usize = 4;
 
 /// A condition type the kubelet computes itself (everything else is foreign:
-/// scheduler, readiness gates, controllers).
-fn kubelet_owned_condition(ty: &str) -> bool {
-    KUBELET_CONDITIONS.contains(&ty) || RESIZE_CONDITIONS.contains(&ty)
+/// scheduler, readiness gates, controllers): the upstream ones, resize, and
+/// F-340's [`HISTORY_CONDITION`].
+pub(crate) fn kubelet_owned_condition(ty: &str) -> bool {
+    KUBELET_CONDITIONS.contains(&ty) || RESIZE_CONDITIONS.contains(&ty) || ty == HISTORY_CONDITION
 }
 
 /// `ContainersReady` and `Ready` of a non-terminal pod from the container

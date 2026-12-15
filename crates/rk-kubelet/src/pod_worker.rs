@@ -6901,9 +6901,16 @@ impl<E: KubeletEnv> Worker<E> {
                 inc.current = Some(e.info(&self.uid));
             }
             let rt_attempt = inc.current.as_ref().map(|x| x.attempt);
+            // F-330: only the attempt right before the current one stands
+            // in for the runtime's older incarnation (upstream
+            // `kubelet_pods.go:2733-2737`); after a lost attempt in between
+            // (never journaled as exited) `lastState` is carried from the
+            // previous status below, as upstream does.
             if inc.previous.is_none()
                 && rt_attempt == Some(e.current.attempt)
-                && e.last.as_ref().is_some_and(|l| !l.synthetic)
+                && e.last.as_ref().is_some_and(|l| {
+                    !l.synthetic && l.attempt.saturating_add(1) == e.current.attempt
+                })
             {
                 inc.previous = e.last_info(&self.uid);
                 quiet_previous = e.last.as_ref().is_some_and(quiet_attempt);
@@ -7315,10 +7322,7 @@ impl<E: KubeletEnv> Worker<E> {
             return Arc::clone(&self.pod);
         };
         let mut pod = (*self.pod).clone();
-        let owned = |c: &v1::PodCondition| {
-            crate::status::KUBELET_CONDITIONS.contains(&c.type_.as_str())
-                || crate::status::RESIZE_CONDITIONS.contains(&c.type_.as_str())
-        };
+        let owned = |c: &v1::PodCondition| crate::status::kubelet_owned_condition(&c.type_);
         let mut conditions: Vec<v1::PodCondition> = status
             .conditions
             .iter()
