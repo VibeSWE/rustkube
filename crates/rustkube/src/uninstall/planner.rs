@@ -226,6 +226,12 @@ pub struct Layout {
     /// Further --bin values can confirm a nonstandard generated role
     /// program. Never used as file targets or added to all_exes directly.
     pub confirmed_bins: Vec<PathBuf>,
+    /// The server unit's own cgroup, independent of pod subtrees. Its
+    /// members can veto teardown, never authorize signals by filename.
+    pub server_unit_group: Option<PathBuf>,
+    /// Configured standalone server runtime programs. Evidence for the
+    /// post-stop check only, never a source of aliases or removal targets.
+    pub managed_bin_dir: Option<PathBuf>,
     /// systemd system unit directory.
     pub unit_dir: PathBuf,
     /// `/etc/rustkube` (config.yaml, join token, env file).
@@ -367,6 +373,8 @@ impl Layout {
         Self {
             bin: PathBuf::from(service::DEFAULT_BIN),
             confirmed_bins: Vec::new(),
+            server_unit_group: None,
+            managed_bin_dir: None,
             unit_dir: PathBuf::from(service::DEFAULT_UNIT_DIR),
             etc_dir: PathBuf::from(service::ETC_DIR),
             data_dirs: vec![
@@ -535,6 +543,7 @@ impl Layout {
             }
         }
         if let Some(m) = &cfg.managed_runtime {
+            self.managed_bin_dir.clone_from(&m.bin_dir);
             push_unique(&mut self.cgroup_parents, m.cgroup_parent.clone());
         }
         if let Some(p) = &cfg.external_rt_cgroup_parent {

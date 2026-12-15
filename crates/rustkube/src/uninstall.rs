@@ -109,6 +109,7 @@ use crate::json;
 
 pub mod exec;
 pub mod handles;
+mod managed;
 pub mod overlay;
 pub(crate) mod pending;
 pub mod planner;
@@ -140,6 +141,10 @@ options:
                   confirm process ownership only, never extra file removals.
                   Example: --bin /opt/voter/rk-v --bin /opt/worker/rk-w
   -o json         one JSON object on stdout
+
+A detached server anchor or runtime blocks removal, even after a binary
+move. If necessary, restart the server with --stop-runtime-on-exit and
+stop it cleanly before retrying. This stops its pods.
 
 An interrupted tree removal blocks retries, including --keep-data. Inspect
 /var/lib/.rustkube-uninstall.pending for the original and staged paths and
@@ -545,7 +550,15 @@ fn stop_then_act_with(
     } else {
         (backend.query)(&names)
     };
-    if let Err(e) = quiescent(&stops, &results, &units, &states, &sc.stray_pids) {
+    if let Err(e) = verify_stopped(
+        layout,
+        Path::new("/proc"),
+        &stops,
+        &results,
+        &units,
+        &states,
+        &sc.stray_pids,
+    ) {
         return Err(match mask.unmask() {
             Ok(()) => e,
             Err(m) => format!("{e}; {m}"),
@@ -577,6 +590,26 @@ fn stop_then_act_with(
         results,
         warnings,
     ))
+}
+
+/// The service manager may report MainPID zero even with a detached
+/// anchor running. Check both sources before planning any destructive act.
+fn verify_stopped(
+    layout: &Layout,
+    procfs: &Path,
+    stops: &[Step],
+    results: &[Result<(), String>],
+    units: &[String],
+    states: &Result<Vec<crate::hostroles::UnitState>, String>,
+    stray: &[u32],
+) -> Result<(), String> {
+    quiescent(stops, results, units, states, stray)?;
+    managed::check(layout, procfs).map_err(|e| {
+        format!(
+            "cannot confirm the server runtime stopped ({e}): nothing was removed. \
+         Shut down the managed runtime fully (server --stop-runtime-on-exit) before retrying"
+        )
+    })
 }
 
 /// F-324 R8-7 / R9-2: the quiescence gate before any destructive step:
@@ -787,6 +820,9 @@ pub fn resolve_roles(
         if let Some(f) = &u.fragment {
             layout.unit_files.push((u.name.clone(), f.clone()));
         }
+    }
+    if role != Role::Agent {
+        layout.server_unit_group = Some(unit_cg(&roles, crate::service::SERVER_UNIT));
     }
     if dual {
         fixed_layout(layout, &roles, read, probe, warnings)?;

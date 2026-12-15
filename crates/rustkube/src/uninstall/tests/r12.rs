@@ -218,3 +218,188 @@ fn additional_binary_must_match_a_generated_role_before_selection() {
     );
     assert!(resolve(&files).is_err());
 }
+
+/// A checked server unit and its temporary configuration. Everything
+/// beneath proc/ and group/ is a regular fixture file or link.
+fn runtime_layout(root: &Path, separate: bool) -> Layout {
+    let bin = root.join("rustkube");
+    std::fs::write(&bin, b"server").unwrap();
+    let name = service::SERVER_UNIT;
+    let fragment = root.join(name);
+    let config = root.join("config.yaml");
+    let group = root.join("group");
+    std::fs::create_dir_all(&group).unwrap();
+    std::fs::write(group.join("cgroup.events"), "populated 0\n").unwrap();
+    let mut text = "single-node: true\nspawn-runtime: true\nnode-name: synthetic\n".to_owned();
+    if separate {
+        text.push_str("runtime-bin-dir: ");
+        text.push_str(root.to_str().unwrap());
+        text.push('\n');
+    }
+    std::fs::write(&config, text).unwrap();
+    let unit = crate::hostroles::UnitState {
+        name: name.to_owned(),
+        loaded: true,
+        fragment: Some(fragment.clone()),
+        cgroup: Some(group),
+        ..Default::default()
+    };
+    let (_, body) = service::render(&service::Mode::Server, &bin, true)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let read = |p: &Path| {
+        if p == fragment {
+            Ok(body.clone())
+        } else if p == Path::new(service::ENV_FILE) {
+            Ok(format!("RUSTKUBE_CONFIG={}\n", config.display()))
+        } else if p == config {
+            std::fs::read_to_string(p)
+        } else {
+            Err(std::io::ErrorKind::NotFound.into())
+        }
+    };
+    let mut l = Layout::defaults();
+    l.bin = bin;
+    let mut warnings = Vec::new();
+    resolve_roles(
+        &mut l,
+        Role::All,
+        true,
+        Ok(vec![unit]),
+        &read,
+        &NoHost,
+        &mut warnings,
+    )
+    .unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    l
+}
+
+fn runtime_gate(layout: &Layout, procfs: &Path) -> Result<(), String> {
+    let name = service::SERVER_UNIT;
+    let masked = crate::hostroles::parse_show(
+        &format!("Id={name}\nLoadState=masked\nActiveState=inactive\nMainPID=0\n"),
+        &[name],
+    );
+    let pids = scan::stray_pids_at(procfs, &layout.all_exes(), &layout.spared_cgroups());
+    assert!(
+        pids.is_empty(),
+        "an unproven process became a signal target: {pids:?}"
+    );
+    verify_stopped(
+        layout,
+        procfs,
+        &[Step::StopUnit(name.to_owned())],
+        &[Ok(())],
+        &[name.to_owned()],
+        &Ok(masked),
+        &pids,
+    )
+}
+
+fn survivor(adopted: bool, anchor: bool) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let l = runtime_layout(&root, !adopted);
+    let procfs = root.join("proc");
+    let pid = procfs.join("42424242");
+    std::fs::create_dir_all(&pid).unwrap();
+    let executable = if adopted {
+        root.join("old/rustkube")
+    } else if anchor {
+        root.join("rustkube-anchor")
+    } else {
+        root.join("rustkube-rt")
+    };
+    std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+    std::fs::write(&executable, b"separate inode").unwrap();
+    std::os::unix::fs::symlink(&executable, pid.join("exe")).unwrap();
+    std::fs::write(pid.join("cgroup"), "0::/system.slice/rustkube.service\n").unwrap();
+    let rt = if adopted {
+        "/proc/self/exe\0__rt".to_owned()
+    } else {
+        root.join("rustkube-rt").display().to_string()
+    };
+    let prefix = if anchor {
+        let program = if adopted {
+            "rustkube-anchor".to_owned()
+        } else {
+            executable.display().to_string()
+        };
+        format!("{program}\0--socket\0rustkube-anchor-42\0--\0")
+    } else {
+        String::new()
+    };
+    std::fs::write(
+        pid.join("cmdline"),
+        format!(
+            "{prefix}{rt}\0--anchor\0rustkube-anchor-42\0--run-dir\0{}\0--launch\0/proc/self/exe\0",
+            service::RUN_DIR
+        ),
+    )
+    .unwrap();
+    let result = runtime_gate(&l, &procfs);
+    assert!(
+        result
+            .as_ref()
+            .is_err_and(|e| e.contains("42424242") && e.contains("nothing was removed")),
+        "R11-1 DEFECT: admitted a surviving supervisor (adopted={adopted}, anchor={anchor}): {result:?}"
+    );
+}
+
+#[test]
+fn r11_1_separate_anchor_blocks_teardown() {
+    survivor(false, true);
+}
+#[test]
+fn r11_1_separate_runtime_blocks_teardown() {
+    survivor(false, false);
+}
+#[test]
+fn r11_1_adopted_anchor_on_old_path_blocks_teardown() {
+    survivor(true, true);
+}
+#[test]
+fn r11_1_adopted_runtime_on_old_path_blocks_teardown() {
+    survivor(true, false);
+}
+
+#[test]
+fn r11_1_populated_unit_blocks_even_after_main_pid_disappears() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let l = runtime_layout(&root, false);
+    let procfs = root.join("proc");
+    std::fs::create_dir(&procfs).unwrap();
+    let events = root.join("group/cgroup.events");
+    std::fs::write(&events, "populated 1\n").unwrap();
+    assert!(
+        runtime_gate(&l, &procfs).is_err(),
+        "R11-1 DEFECT: admitted populated server cgroup"
+    );
+    std::fs::remove_file(events).unwrap();
+    assert!(runtime_gate(&l, &procfs).is_err());
+    assert!(runtime_gate(&l, &root.join("missing-proc")).is_err());
+}
+
+#[test]
+fn unrelated_siblings_neither_block_nor_authorize_signals() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let l = runtime_layout(&root, false);
+    let procfs = root.join("proc");
+    for (pid, name) in [("4100", "rustkube-anchor"), ("4200", "rustkube-rt")] {
+        let dir = procfs.join(pid);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = root.join(name);
+        std::fs::write(&path, b"unrelated").unwrap();
+        std::os::unix::fs::symlink(&path, dir.join("exe")).unwrap();
+        std::fs::write(
+            dir.join("cmdline"),
+            format!("{}\0--socket\0other\0", path.display()),
+        )
+        .unwrap();
+    }
+    runtime_gate(&l, &procfs).unwrap();
+}
