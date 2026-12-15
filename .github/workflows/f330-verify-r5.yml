@@ -1,0 +1,104 @@
+# DO NOT LAND: F-330 r5 (restacked on F-340 r4 f2096395) broad verify:
+# F-330 tests first, head lint, and every slice alone (clippy + nextest).
+name: F-330 verify r5c
+
+on:
+  push:
+    branches:
+      - t3/rc17-f330-verify-r5c*
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  first:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: f32107b4464841dc47cc2fd69f62f632f80e49ee, fetch-depth: 1 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -1
+      - name: F-330 tests first
+        run: cargo nextest run --locked --no-fail-fast -p rk-kubelet -E 'test(/stale_status/)' 2>&1 | tail -120; exit ${PIPESTATUS[0]}
+
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: f32107b4464841dc47cc2fd69f62f632f80e49ee, fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with: { components: "clippy, rustfmt" }
+      - run: git log --oneline -1
+      - run: cargo fmt --all -- --check
+      - run: cargo xtask ci-fast
+      - run: cargo clippy --locked -p rk-kubelet --no-deps --lib --bins -- -D warnings
+
+  slice:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        sha:
+          - 082206e237d6a4843b9f97ce8e57e37911bae60b
+          - 313722accdc185a80e8fd7d177af5926eeaa9d36
+          - 0d92fec4d34aa578d753a88e30bd2a57caee8c34
+          - 9ed8b3247a04c1909621f7c68acda79864a8ce1c
+          - 80ba291437a5db5a2f3eb095e705bb2586896780
+          - c4424ba60d70ad559ff42251f89a24bbbbe0157b
+          - c1a3d2acf8bcf089fa127ad4ba3a29e2318dbfdb
+          - 90d66a8474a8b1fd05f9918d01872ca11a9f079c
+          - b2ec5cc634d2dd45593fd95b7a2c4ddb0d553a2e
+          - 7ae57f0367119ccf2f29769420d2ef7d681198ef
+          - f388371fa355765b84a3e5fa65e88f1eef79e37d
+          - 42506bb717642002777fb0c451f1e5b3554ca904
+          - 18e88bb39485cd0122402f9ae07608be57e92f78
+          - cc52effa9b65c8567c2f759539d31553a00b1e01
+          - 522470f279cfdb38744bcfbfad22e96ddcd48452
+          - f32107b4464841dc47cc2fd69f62f632f80e49ee
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 1
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with: { components: "clippy, rustfmt" }
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -1
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy --locked -p rk-kubelet --no-deps --all-targets -- -D warnings 2>&1 | tail -150; exit ${PIPESTATUS[0]}
+      - name: nextest rk-kubelet
+        run: |
+          set -o pipefail
+          cargo nextest run --locked --no-fail-fast -p rk-kubelet 2>&1 | tee nt.log
+      - name: failures
+        if: always()
+        run: |
+          grep -E '^\s+FAIL' nt.log | sort -u || true
+          grep -E 'Summary|^error' nt.log || true
+          grep -A4 'panicked at' nt.log | grep -v '^--$' | cut -c1-400 || true
