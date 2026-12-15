@@ -969,6 +969,9 @@ struct Router {
     bind_gate: Option<Arc<Semaphore>>,
     /// Blocks pod `GET`s (bind reconciliation) until permits are added.
     get_gate: Option<Arc<Semaphore>>,
+    /// Blocks pod `LIST`s (the informer's initial LIST) until permits are
+    /// added.
+    list_gate: Option<Arc<Semaphore>>,
     /// Blocks `GET`s and updates of `stall_resource` until permits are added.
     stall_gate: Option<Arc<Semaphore>>,
     /// Resource stalled by `stall_gate`.
@@ -1063,7 +1066,17 @@ impl RkClient for Router {
         collection: &CollectionRef,
         opts: &ListOptions,
     ) -> impl Future<Output = Result<ListResult<RawObject>, ClientError>> + Send {
-        self.route(&collection.gvr).list(ctx, collection, opts)
+        let gate = if collection.gvr.resource == "pods" {
+            self.list_gate.clone()
+        } else {
+            None
+        };
+        let mock = self.route(&collection.gvr).clone();
+        let (ctx, collection, opts) = (ctx.clone(), collection.clone(), opts.clone());
+        async move {
+            pass(gate).await;
+            mock.list(&ctx, &collection, &opts).await
+        }
     }
 
     fn create(
@@ -2488,6 +2501,19 @@ fn renew_lease(c: &mut Core, old: &LeaseObject, renew: i64) -> (bool, LeaseObjec
     (admitted, new)
 }
 
+/// Begins `c`'s renewal gate from a Node LIST and a Lease LIST taken at
+/// `lease_list_rv` (r12: that Lease snapshot's `resourceVersion`).
+fn begin_gate(c: &mut Core, nodes: &[Node], leases: &[&LeaseObject], lease_list_rv: &str) {
+    let nodes: Vec<Arc<NodeObject>> = nodes
+        .iter()
+        .map(|n| Arc::new(NodeObject(n.clone())))
+        .collect();
+    let leases: Vec<Arc<LeaseObject>> = leases.iter().map(|l| Arc::new((*l).clone())).collect();
+    // NC on r11: its gate takes no Lease LIST resourceVersion.
+    let _ = lease_list_rv;
+    c.begin_renewal_gate(&nodes, &leases);
+}
+
 /// F-326 r11 (D29-D31): the scheduler-local renewal gate. Every Node of
 /// this scheduler's initial LIST is held until THIS scheduler observes a
 /// renewal of its node Lease. A Lease renewed just before the LIST (now, or
@@ -2525,22 +2551,23 @@ fn r11_renewal_gate_holds_listed_nodes_until_this_scheduler_sees_a_renewal() {
     let future_lease = node_lease("w-future", Some("uid-w-future"), Some(now + 3600));
     let other_lease = node_lease("w-other", Some("uid-w-other-0"), Some(now));
     let taint_lease = node_lease("w-taint", None, Some(now - 600));
-    let leases =
-        [&now_lease, &future_lease, &other_lease, &taint_lease].map(|l| Arc::new(l.clone()));
-    let objs: Vec<Arc<NodeObject>> = listed
-        .iter()
-        .map(|n| Arc::new(NodeObject(n.clone())))
-        .collect();
-    c.begin_renewal_gate(&objs, &leases);
+    let leases = [&now_lease, &future_lease, &other_lease, &taint_lease];
+    begin_gate(&mut c, &listed, &leases, &next_rv());
     for n in &listed {
         add_node(&mut c, n.clone());
     }
     add_node(&mut c, ready_node("w-new", "True"));
     assert_eq!(
         c.snapshot().num_nodes(),
-        1,
-        "only w-new: every listed Node is held (cp by its own gate)"
+        7,
+        "r12 (D35): held Nodes stay in the snapshot (cp is out: its own gate)"
     );
+    for n in &listed[..6] {
+        assert!(
+            c.is_renewal_held(&n.metadata.name),
+            "every listed worker is held"
+        );
+    }
     assert!(
         !c.is_renewal_held("cp"),
         "the gated local Node is its gate's"
@@ -2633,6 +2660,306 @@ fn r11_renewal_gate_holds_listed_nodes_until_this_scheduler_sees_a_renewal() {
         !c.is_renewal_held("w-other"),
         "a new UID under a held name ends the old hold"
     );
+}
+
+/// A pinned Pod's outcome: the Node it binds to, `None` when it is
+/// unschedulable (or nothing was queued).
+fn bound_now(c: &mut Core) -> Option<String> {
+    match c.schedule_one()? {
+        CycleOutcome::Bind(req) => {
+            assert!(c.on_bind_result(&req.key, &req.uid, req.attempt, BindOutcome::Bound));
+            Some(req.node)
+        }
+        CycleOutcome::Preempt(_)
+        | CycleOutcome::Unschedulable(_)
+        | CycleOutcome::Error(_)
+        | CycleOutcome::Skipped(_) => None,
+    }
+}
+
+/// `old` with fresh revision `rv` and `renewTime` `renew`.
+fn lease_at(old: &LeaseObject, renew: Option<i64>) -> LeaseObject {
+    let mut l = old.clone();
+    l.0.metadata.resource_version = next_rv();
+    l.0.spec.renew_time = renew.map(|s| rk_api_meta::MicroTime::from_unix(s, 0));
+    l
+}
+
+fn lease_modified(old: &LeaseObject, new: &LeaseObject) -> InformerEvent<LeaseObject> {
+    InformerEvent::Modified {
+        old: Arc::new(old.clone()),
+        new: Arc::new(new.clone()),
+    }
+}
+
+/// F-326 r12 (D34): a renewal is ONLY a present `renewTime` that differs
+/// from the per-name baseline (that Lease name's `renewTime` in this
+/// scheduler's Lease LIST), kept across Lease UID and owner changes. A
+/// cleared `renewTime`, its return to the baseline, a re-created Lease (new
+/// UID) with the baseline time, an empty Lease where none was and an owner
+/// repair release nothing, and the held Node's pinned Pod stays unbound. A
+/// present value moving backward counts (no clock comparison). A release
+/// requeues the Pod the hold rejected without any Node or Pod change.
+#[test]
+fn r12_d34_only_a_changed_present_renew_time_is_a_renewal() {
+    let now = 1_900_000_000;
+    let gated = |name: &str, lease: Option<&LeaseObject>| {
+        let clock = FakeClock::new();
+        let mut c: Core = SchedulerCore::new(&SchedulerOptions::default(), Arc::clone(&clock));
+        let n = ready_node(name, "True");
+        begin_gate(
+            &mut c,
+            std::slice::from_ref(&n),
+            &lease.into_iter().collect::<Vec<_>>(),
+            &next_rv(),
+        );
+        add_node(&mut c, n);
+        add_pod(&mut c, pinned_pod(&format!("to-{name}"), name));
+        assert_eq!(bound_now(&mut c), None, "{name} is held at the start");
+        (c, clock)
+    };
+    let still_held = |c: &mut Core, clock: &Arc<FakeClock>, name: &str, what: &str| {
+        assert!(c.is_renewal_held(name), "D34: {what} released {name}");
+        clock.advance(Duration::from_secs(20));
+        c.queue_mut().flush_unschedulable();
+        assert_eq!(bound_now(c), None, "D34: {what}: the Pod bound to {name}");
+    };
+    let released = |c: &mut Core, clock: &Arc<FakeClock>, name: &str| {
+        assert!(!c.is_renewal_held(name));
+        clock.advance(Duration::from_secs(20));
+        assert_eq!(
+            bound_now(c).as_deref(),
+            Some(name),
+            "D35: its release requeues the Pod the hold rejected"
+        );
+    };
+
+    // renewTime -> None, then back to the baseline: no renewal.
+    let base = node_lease("w-now", Some("uid-w-now"), Some(now));
+    let (mut c, clock) = gated("w-now", Some(&base));
+    let cleared = lease_at(&base, None);
+    assert!(!c.on_lease_event(&lease_modified(&base, &cleared)));
+    still_held(&mut c, &clock, "w-now", "renewTime -> None");
+    let back = lease_at(&cleared, Some(now));
+    assert!(!c.on_lease_event(&lease_modified(&cleared, &back)));
+    still_held(&mut c, &clock, "w-now", "renewTime back to the baseline");
+    let renewed = lease_at(&back, Some(now + 10));
+    assert!(c.on_lease_event(&lease_modified(&back, &renewed)));
+    released(&mut c, &clock, "w-now");
+
+    // A re-created Lease (another UID) with exactly the baseline time.
+    let (mut c, clock) = gated("w-now", Some(&base));
+    assert!(!c.on_lease_event(&InformerEvent::Deleted(Arc::new(lease_at(
+        &base,
+        Some(now)
+    )))));
+    let mut again = lease_at(&base, Some(now));
+    again.0.metadata.uid = "lease-w-now-2".to_owned();
+    assert!(!c.on_lease_event(&InformerEvent::Added(Arc::new(again.clone()))));
+    still_held(
+        &mut c,
+        &clock,
+        "w-now",
+        "a re-created Lease with the baseline time",
+    );
+    let renewed = lease_at(&again, Some(now + 10));
+    assert!(c.on_lease_event(&lease_modified(&again, &renewed)));
+    released(&mut c, &clock, "w-now");
+
+    // An empty Lease where none was listed.
+    let (mut c, clock) = gated("w-none", None);
+    let empty = node_lease("w-none", Some("uid-w-none"), None);
+    assert!(!c.on_lease_event(&InformerEvent::Added(Arc::new(empty.clone()))));
+    still_held(&mut c, &clock, "w-none", "an empty Lease");
+    let renewed = lease_at(&empty, Some(now));
+    assert!(c.on_lease_event(&lease_modified(&empty, &renewed)));
+    released(&mut c, &clock, "w-none");
+
+    // An owner repair (another Node UID -> this one) at the same time.
+    let foreign = node_lease("w-rep", Some("uid-w-rep-0"), Some(now));
+    let (mut c, clock) = gated("w-rep", Some(&foreign));
+    let mut repaired = lease_at(&foreign, Some(now));
+    repaired.0.metadata.owner_references[0].uid = "uid-w-rep".to_owned();
+    assert!(!c.on_lease_event(&lease_modified(&foreign, &repaired)));
+    still_held(&mut c, &clock, "w-rep", "an owner repair");
+    let renewed = lease_at(&repaired, Some(now + 10));
+    assert!(c.on_lease_event(&lease_modified(&repaired, &renewed)));
+    released(&mut c, &clock, "w-rep");
+
+    // A present value moving backward (from a future baseline) counts.
+    let future = node_lease("w-back", None, Some(now + 3600));
+    let (mut c, clock) = gated("w-back", Some(&future));
+    let back = lease_at(&future, Some(now));
+    assert!(
+        c.on_lease_event(&lease_modified(&future, &back)),
+        "D34: a backward renewTime change is a renewal"
+    );
+    released(&mut c, &clock, "w-back");
+}
+
+/// F-326 r12 (D33): the Lease LIST's `resourceVersion` seals the gate's
+/// per-name revision filter. A buffered event the LIST covers (an initial
+/// `Added` replayed after its Lease was deleted, a superseded value of a
+/// listed Lease) releases nothing, also for a name absent from the LIST;
+/// the first event after the floor does.
+#[test]
+fn r12_d33_events_the_lease_list_covers_release_nothing() {
+    let now = 1_900_000_000;
+    let clock = FakeClock::new();
+    let mut c: Core = SchedulerCore::new(&SchedulerOptions::default(), Arc::clone(&clock));
+    let gone = node_lease("w", Some("uid-w"), Some(now));
+    let stale_listed = node_lease("w2", Some("uid-w2"), Some(now - 30));
+    let listed = node_lease("w2", Some("uid-w2"), Some(now));
+    let nodes = [ready_node("w", "True"), ready_node("w2", "True")];
+    let list_rv = next_rv();
+    begin_gate(&mut c, &nodes, &[&listed], &list_rv);
+    for n in &nodes {
+        add_node(&mut c, n.clone());
+    }
+    assert!(
+        !c.on_lease_event(&InformerEvent::Added(Arc::new(gone.clone()))),
+        "D33: a buffered initial Added of a Lease deleted before the LIST released w"
+    );
+    assert!(!c.on_lease_event(&InformerEvent::Deleted(Arc::new(gone.clone()))));
+    assert!(
+        !c.on_lease_event(&InformerEvent::Added(Arc::new(stale_listed.clone()))),
+        "D33: a superseded value of a listed Lease released w2"
+    );
+    assert!(c.is_renewal_held("w") && c.is_renewal_held("w2"));
+    add_pod(&mut c, pinned_pod("to-w", "w"));
+    assert_eq!(bound_now(&mut c), None, "D33: the Pod bound to w");
+    let renewed = lease_at(&gone, Some(now + 10));
+    assert!(c.on_lease_event(&InformerEvent::Added(Arc::new(renewed))));
+    clock.advance(Duration::from_secs(20));
+    assert_eq!(bound_now(&mut c).as_deref(), Some("w"));
+}
+
+/// Required anti-affinity to `app=db` Pods by zone.
+fn zone_anti_db(mut p: Pod) -> Pod {
+    p.spec.affinity = Some(Box::new(Affinity {
+        pod_anti_affinity: Some(Box::new(PodAntiAffinity {
+            required_during_scheduling_ignored_during_execution: vec![PodAffinityTerm {
+                label_selector: selector("app", "db"),
+                topology_key: "topology.kubernetes.io/zone".to_owned(),
+                ..PodAffinityTerm::default()
+            }],
+            preferred_during_scheduling_ignored_during_execution: Vec::new(),
+        })),
+        ..Affinity::default()
+    }));
+    p
+}
+
+/// F-326 r12 (D35): a held Node stays in the snapshot. Its labels and bound
+/// Pods count for inter-Pod anti-affinity: a and b share zone `z`, an
+/// `app=db` Pod runs on held b, only a is renewed; a Pod with required zone
+/// anti-affinity to `app=db` has no candidate (a by anti-affinity, b by
+/// the hold). Control: b renewed too, both are rejected by anti-affinity.
+#[test]
+fn r12_d35_a_held_nodes_pods_count_for_zone_anti_affinity() {
+    let now = 1_900_000_000;
+    for renew_b in [false, true] {
+        let clock = FakeClock::new();
+        let mut c: Core = SchedulerCore::new(&SchedulerOptions::default(), Arc::clone(&clock));
+        let zoned = |n: &str| label_node(ready_node(n, "True"), "topology.kubernetes.io/zone", "z");
+        let nodes = [zoned("a"), zoned("b")];
+        let la = node_lease("a", Some("uid-a"), Some(now));
+        let lb = node_lease("b", Some("uid-b"), Some(now));
+        begin_gate(&mut c, &nodes, &[&la, &lb], &next_rv());
+        for n in &nodes {
+            add_node(&mut c, n.clone());
+        }
+        add_pod(
+            &mut c,
+            on_node(labeled(pod("ns", "db", "100m", "64Mi"), "app", "db"), "b"),
+        );
+        assert!(
+            renew_lease(&mut c, &la, now + 10).0,
+            "a's renewal releases a"
+        );
+        if renew_b {
+            assert!(renew_lease(&mut c, &lb, now + 10).0);
+        }
+        add_pod(&mut c, zone_anti_db(pod("ns", "web", "100m", "64Mi")));
+        let message = match c.schedule_one().expect("web is queued") {
+            CycleOutcome::Unschedulable(r) => r.message,
+            other => panic!(
+                "D35 (b renewed: {renew_b}): the zone anti-affinity Pod must not bind: {other:?}"
+            ),
+        };
+        let expected = if renew_b {
+            "0/2 nodes are available: 2 node(s) didn't match pod anti-affinity rules."
+        } else {
+            "0/2 nodes are available: 1 node(s) didn't match pod anti-affinity rules, 1 node(s) had no Lease renewal since this scheduler started."
+        };
+        assert_eq!(message, expected);
+    }
+}
+
+/// F-326 r12 (D33), audit2's proof: the Pod LIST is blocked while the Lease
+/// informer lists w's Lease (resourceVersion 10) and its watch consumes
+/// `Deleted` (11). Once the Pods list, the buffered initial `Added(10)`
+/// releases nothing: the Pod pinned to w stays unbound with no further
+/// write, and a genuine renewal (12) then binds it.
+#[tokio::test(start_paused = true)]
+async fn r12_d33_buffered_initial_lease_added_after_its_delete_holds_the_worker() {
+    let now = 1_900_000_000;
+    let mut cluster = Cluster::new(&[ready_node("w", "True")], &[pinned_pod("to-w", "w")]);
+    let pods_listed = Arc::new(Semaphore::new(0));
+    cluster.router.list_gate = Some(Arc::clone(&pods_listed));
+    let mut lease = node_lease("w", Some("uid-w"), Some(now));
+    lease.0.metadata.resource_version = "10".to_owned();
+    cluster
+        .router
+        .rest
+        .seed_object(
+            &ObjectRef::namespaced(LeaseObject::gvr(), "kube-node-lease", "w"),
+            raw(&lease),
+        )
+        .unwrap();
+    let (lease_watch, stream) = MockWatchStream::pair();
+    cluster.router.rest.enqueue_watch(stream);
+    let options = SchedulerOptions {
+        renewal_gate: Some(rk_scheduler::RenewalGateOptions::default()),
+        ..SchedulerOptions::default()
+    };
+    let (jh, ctl, mut rx) = cluster.start_with(options, None);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut deleted = lease.clone();
+    deleted.0.metadata.resource_version = "11".to_owned();
+    lease_watch.push_event(ClientWatchEvent::Deleted(raw(&deleted)));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    pods_listed.add_permits(1);
+    // Only a binding fails: w held reports the Pod unschedulable.
+    let quiet = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut held_reported = false;
+    while let Ok(Some(e)) = tokio::time::timeout_at(quiet, rx.recv()).await {
+        assert!(
+            !matches!(e, SchedulerEvent::Bound { .. }),
+            "D33: the buffered initial Lease Added released w after its Lease was deleted: {e:?}"
+        );
+        held_reported |= matches!(&e, SchedulerEvent::Unschedulable { message, .. }
+            if message.contains("had no Lease renewal"));
+    }
+    assert!(held_reported, "D33: the Pod was rejected by the hold");
+    let mut renewed = lease.clone();
+    renewed.0.metadata.resource_version = "12".to_owned();
+    renewed.0.spec.renew_time = Some(rk_api_meta::MicroTime::from_unix(now + 10, 0));
+    lease_watch.push_event(ClientWatchEvent::Added(raw(&renewed)));
+    let bound = loop {
+        match next(&mut rx).await {
+            SchedulerEvent::Unschedulable { .. } => {}
+            other => break other,
+        }
+    };
+    assert_eq!(
+        bound,
+        SchedulerEvent::Bound {
+            pod: "ns/to-w".into(),
+            node: "w".into()
+        }
+    );
+    stop(jh, &ctl).await;
 }
 
 /// `allowed_node`: a single-node server never admits any other Node as a
