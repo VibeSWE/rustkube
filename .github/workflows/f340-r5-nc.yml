@@ -1,4 +1,4 @@
-# DO NOT LAND: F-340 r5 negative control (r4 head f2096395 + the FINAL r5 tests of ed059bfce, exact bytes).
+# DO NOT LAND: F-340 r5 negative control (r4 head f2096395 + the FINAL r5 tests of cd51d5a5c, exact bytes).
 name: F-340 r5 NC
 
 on:
@@ -13,8 +13,8 @@ env:
   CARGO_TERM_COLOR: never
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_BUILD_JOBS: "2"
-  FINAL: ed059bfcef02ba03c44ba3f449eefb1de348a71a
-  FINAL_REF: t3/rc17-f340-verify-r5d
+  FINAL: cd51d5a5c8d9658ae9c1c73ff35d68c0b5235b2a
+  FINAL_REF: t3/rc17-f340-verify-r5e
 
 jobs:
   nc:
