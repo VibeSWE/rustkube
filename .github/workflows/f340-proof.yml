@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        side: [neg, pos]
+        side: [neg, negw, pos]   # r4: negw = r4 before s18 (d663f6d27), the NEG of the [F340-USER-WIPE] total-wipe leg
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -65,11 +65,11 @@ jobs:
           retention-days: 7
   reboot:
     needs: [build, oracle]   # r4: the kind keep-state signature (sig.txt) is the OnFailure reference
-    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    if: ${{ !cancelled() }}   # r4: per-side artifacts; one failed build must not skip the other legs
     strategy:
       fail-fast: false
       matrix:
-        side: [neg, pos]
+        side: [neg, negw, pos]   # r4: negw = r4 before s18 (d663f6d27), the NEG of the [F340-USER-WIPE] total-wipe leg
     runs-on: ubuntu-24.04
     timeout-minutes: 105
     steps:
@@ -146,7 +146,7 @@ jobs:
       - name: NEG vs POS
         run: |
           set -uo pipefail
-          python3 -I - res/f340-reboot-neg/cases.txt res/f340-reboot-pos/cases.txt res/f340-reboot-kind/cases.txt <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -I - res/f340-reboot-neg/cases.txt res/f340-reboot-pos/cases.txt res/f340-reboot-kind/cases.txt res/f340-reboot-negw/cases.txt <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
           import sys
           def load(p):
               d, info = {}, []
@@ -161,9 +161,9 @@ jobs:
               except OSError:
                   pass
               return d, info
-          (n, ni), (p, pi), (k, ki) = load(sys.argv[1]), load(sys.argv[2]), load(sys.argv[3])
+          (n, ni), (p, pi), (k, ki), (nw, nwi) = load(sys.argv[1]), load(sys.argv[2]), load(sys.argv[3]), load(sys.argv[4])
           tag = {}
-          for path in sys.argv[1:3]:
+          for path in sys.argv[1:3] + sys.argv[4:5]:
               try:
                   for l in open(path):
                       f = l.split(None, 3)
@@ -171,14 +171,16 @@ jobs:
                           tag[f[1]] = f[3].split("]", 1)[0] + "]"
               except OSError:
                   pass
-          print("| case | tag | NEG (previous round) | POS | kind (reference) | reading |\n|---|---|---|---|---|---|")
+          # r4: [F340-USER-WIPE] cases are judged against NEGW (r4 before s18); every other case against NEG (r2)
+          print("| case | tag | NEG r2 | NEGW r4-pre-s18 | POS | kind (reference) | reading (vs the NEG for the tag) |\n|---|---|---|---|---|---|---|")
           bad = 0
-          for c in sorted(set(n) | set(p)):
-              a, b = n.get(c, "-"), p.get(c, "-")
-              r = "discriminating" if (a != "PASS" and b == "PASS") else ("NON-DISCRIMINATING" if a == b == "PASS" else "POS FAIL")
+          for c in sorted(set(n) | set(p) | set(nw)):
+              a, aw, b = n.get(c, "-"), nw.get(c, "-"), p.get(c, "-")
+              ref = aw if tag.get(c) == "[F340-USER-WIPE]" else a
+              r = "discriminating" if (ref != "PASS" and b == "PASS") else ("NON-DISCRIMINATING" if ref == b == "PASS" else "POS FAIL")
               bad += b != "PASS"
-              print(f"| {c} | {tag.get(c, '')} | {a} | {b} | {k.get(c, '-')} | {r} |")
-          for side, lines in (("NEG", ni), ("POS", pi), ("KIND", ki)):
+              print(f"| {c} | {tag.get(c, '')} | {a} | {aw} | {b} | {k.get(c, '-')} | {r} |")
+          for side, lines in (("NEG", ni), ("NEGW", nwi), ("POS", pi), ("KIND", ki)):
               for l in lines:
                   print(f"\n{side} {l}")
           print(f"\nPOS non-PASS counted cases: {bad}")

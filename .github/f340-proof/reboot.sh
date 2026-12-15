@@ -602,6 +602,10 @@ case_line f340_rw_onfailure_availability_info INFO "$gw; f340-o3 phase $(phase f
 # [tw] r5 (USER DECISION 2026-12-14 23:21Z, [F340-USER-WIPE]): a TOTAL loss = the runtime run dir AND the kubelet's own
 # container history (container_history_state, found under the node's data dir) are gone. Never and ephemeral containers
 # re-run as upstream; OnFailure restarts. Judged per workload against the kind total wipe (`SIG f340_tw` in sig.txt).
+# r4 READY (coordinator 2026-12-15): OnFailure restarts WITH a Warning event (user decision) -> the PASS also needs a Warning
+# event on an f340-o* pod that is new after the total wipe (name/reason/count not present before it)
+owarn() { kc get events -A -o 'jsonpath={range .items[*]}{.involvedObject.name}{" "}{.type}{" "}{.reason}{" "}{.count}{"\n"}{end}' 2>/dev/null | awk '$1 ~ /^f340-o/ && $2 == "Warning" {print $1, $3, $4}' | sort -u; }
+owarn >"$O/tw-warn-before.txt"
 t0=$w1; BT0=$(bootid); log "[tw] total loss: power cut, rm -rf $RUN + every container_history_state, start (boot $BT0; counts $t0)"
 machinectl terminate "$N" >/dev/null 2>&1 || true
 for _ in $(seq 1 60); do machinectl show "$N" >/dev/null 2>&1 || break; sleep 1; done
@@ -625,12 +629,14 @@ twup() { [ "$(nb_count "$1" "${BT:-x}")" -ge 2 ] && echo up || echo down; }
 tsig="nv:+$(twd nv-runs):$(phase f340-nv) ni:+$(twd ni-init-runs) oc:+$(twd oc-runs):$(phase f340-oc) o3a:+$(twd o3-a-runs):$(phase f340-o3):b-$(twup f340-o3) ofa:+$(twd a-runs):$(phase f340-of):b-$(twup f340-of) dbg:+$(twd dbg-runs)"
 tref=""; [ -n "$KSIG" ] && [ -s "$KSIG" ] && tref=$(sed -n 's/^SIG f340_tw //p' "$KSIG" | head -1)
 twarn=$(kc get events -A -o 'jsonpath={range .items[*]}{.involvedObject.name}{" "}{.type}{" "}{.reason}{"\n"}{end}' 2>/dev/null | awk '$1 ~ /^f340-o/ && $2 == "Warning"' | sort | uniq -c | tr '\n' ';' | cut -c1-300)
+owarn >"$O/tw-warn-after.txt"; twnew=$(comm -13 "$O/tw-warn-before.txt" "$O/tw-warn-after.txt" | tr '\n' ';' | cut -c1-200)
 gt="total wipe ${tsetup:-ok} (removed: ${HIST:-none}), boot $BT0 -> ${BT:-?}, kubelet running pods again (f340-bd beats on the new boot): $tguard; run counts before [$t0] after [$t1]"
 td="per workload RustKube [$tsig] vs kind total wipe [${tref:-none}]; OnFailure warnings: ${twarn:-none}; f340-nv [$(cst f340-nv | tr '\n' ' ')]; f340-bd [$(cst f340-bd | tr '\n' ' ')]; f340-o3 [$(cst f340-o3 | tr '\n' ' ')]"
 if [ -n "$tsetup" ] || [ "$tguard" != yes ]; then case_line f340_tw_total_wipe_reruns_like_kind FAIL "guard/setup not met: $gt; $td"
 elif [ -z "$tref" ]; then case_line f340_tw_total_wipe_reruns_like_kind_info INFO "ORACLE MISSING (no kind total-wipe signature): $gt; $td"
-elif [ "$tsig" = "$tref" ]; then case_line f340_tw_total_wipe_reruns_like_kind PASS "$gt; $td"
-else case_line f340_tw_total_wipe_reruns_like_kind FAIL "$gt; $td"; fi
+elif [ "$tsig" = "$tref" ] && [ -n "$twnew" ]; then case_line f340_tw_total_wipe_reruns_like_kind PASS "$gt; $td; new OnFailure Warning events: $twnew"
+elif [ "$tsig" = "$tref" ]; then case_line f340_tw_total_wipe_reruns_like_kind FAIL "$gt; $td; re-runs match kind but NO new Warning event on an OnFailure pod (want a warning with the restart)"
+else case_line f340_tw_total_wipe_reruns_like_kind FAIL "$gt; $td; new OnFailure Warning events: ${twnew:-none}"; fi
 case_line f340_r211_cri_kubelet_history_info INFO "NOT_COVERED [F340-R2-11]: the CRI kubelet (--cri-endpoint) needs a containerd/CRI runtime staged in the nspawn node; this venue runs the rt kubelet only"
 log "[4] reboot 2 (INFO): graceful machinectl poweroff + start"
 T_CUT2_E=$(now); machinectl poweroff "$N" >/dev/null 2>&1 || true
