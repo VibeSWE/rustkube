@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        side: [neg, pos]
+        side: [neg, neg7, pos]
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -66,7 +66,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        side: [neg, pos]
+        side: [neg, neg7, pos]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -214,7 +214,10 @@ jobs:
                   for l in open(p, encoding="utf-8", errors="replace"):
                       f = l.split(None, 4)
                       if kw == "CASE" and len(f) >= 3 and f[0] == "CASE":
-                          d[f[1]] = (f[2], f[3] if len(f) > 3 and f[3].startswith("[") else "")
+                          st = f[2]
+                          if st == "FAIL" and len(f) > 4 and f[4].startswith("precondition:"):
+                              st = "PRECOND"
+                          d[f[1]] = (st, f[3] if len(f) > 3 and f[3].startswith("[") else "")
                       elif kw == "VAL" and len(f) >= 3 and f[0] == "VAL":
                           d[f[1]] = f[2]
               except OSError:
@@ -236,9 +239,24 @@ jobs:
                   if p == "PASS" and n == "PASS" and not r10:
                       v = "REGRESSION OK (fixed before r10; NEG r9 passes too)"
                   else:
-                      v = "PROVEN" if (p == "PASS" and n == "FAIL") else ("NOT DISCRIMINATING" if p == "PASS" else "POS FAIL")
+                      v = "PROVEN" if (p == "PASS" and n == "FAIL") else ("NOT DISCRIMINATING (NEG precondition)" if (p == "PASS" and n == "PRECOND") else ("NOT DISCRIMINATING" if p == "PASS" else "POS FAIL"))
                   bad += p != "PASS"
               print(f"| {c} | {t} | {n} | {p} | {v} |")
+          neg7 = load(f"{r}/csi-proof-neg7/cases.txt")
+          if neg7:
+              print("\n| case (NEG7 = audit2 r7 bacf8577d) | ledger id | neg7 | pos | pair |\n|---|---|---|---|---|")
+              for c in sorted(neg7):
+                  t = neg7[c][1]
+                  if not any(x in t for x in ("A2-4-R7-5", "A2-4-R7-4")):
+                      continue
+                  n7, p = neg7[c][0], pos.get(c, ("-", ""))[0]
+                  if n7 == "INFO" or p == "INFO":
+                      v = "INFO (not counted)"
+                  elif "R7-4" in t:
+                      v = "SUPPORTING (refused_before_scan; " + ("pre-fix NEG7 fails" if n7 == "FAIL" else "NEG7 passes too") + ")"
+                  else:
+                      v = "PROVEN" if (p == "PASS" and n7 == "FAIL") else ("NOT DISCRIMINATING (NEG7 precondition)" if (p == "PASS" and n7 == "PRECOND") else ("NOT DISCRIMINATING" if p == "PASS" else "POS FAIL"))
+                  print(f"| {c} | {t} | {n7} | {p} | {v} |")
           vn, vp, vk = load(f"{r}/csi-proof-neg/values.txt", "VAL"), load(f"{r}/csi-proof-pos/values.txt", "VAL"), load(f"{r}/csi-kind/values.txt", "VAL")
           if vk:
               print("\n| value | ledger id | neg | pos | kind (upstream v1.37.3) | pos == kind |\n|---|---|---|---|---|---|")

@@ -399,6 +399,7 @@ print(sum(len(k.encode())+len(v.encode()) for k,v in a.items()), len(a.get(sys.a
     why="$([ "$ok" = yes ] || echo "$ok; ")$G published before the restart: $gpub; annotations padded to $tot0 B (budget 262144, pad $pad0 B); after the restart (G's plugin gone) its nodeID removed after: ${gone_at:-never (120 s)} s; annotations now $tot1 B, pad $pad1 B; $DRV entry '$hpn'; 422/too-long lines in the server log since the restart: $e422"
     if [ "$gpub" = yes ] && [ "$tot0" = 262128 ] && [ -n "$gone_at" ] && [ "$pad1" = "$pad0" ] && [ "${e422:-0}" -eq 0 ] && [ "$hpn" = "$NODE" ]; then
       case_line topo_r8_r7_5_stale_nodeid_pruned_near_full_budget PASS "$why"
+    elif [ "$gpub" != yes ]; then case_line topo_r8_r7_5_stale_nodeid_pruned_near_full_budget FAIL "precondition: $G was not published before the restart, so pruning was not exercised; $why"
     else case_line topo_r8_r7_5_stale_nodeid_pruned_near_full_budget FAIL "$why (want the stale nodeID pruned, padding kept, no 422)"; fi
     kc patch node "$NODE" --type=merge -p "{\"metadata\":{\"annotations\":{\"$PADK\":null}}}" >/dev/null 2>&1 || log "pad not removed"
     [ -n "$(nid_for "$G")" ] && log "stale $G nodeID still present after the R7-5 leg"
