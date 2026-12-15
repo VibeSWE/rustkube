@@ -2222,6 +2222,10 @@ async fn pump(
 }
 
 #[cfg(test)]
+#[path = "https_deadline_tests.rs"]
+mod deadline_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -3034,7 +3038,7 @@ mod tests {
         }
     }
 
-    fn open_ephemeral_store() -> rk_raft_store::RaftStore {
+    pub(super) fn open_ephemeral_store() -> rk_raft_store::RaftStore {
         let geo = rk_wal::Geometry {
             segment_len: 4 << 20,
             slots: 4,
@@ -3049,7 +3053,7 @@ mod tests {
         store
     }
 
-    fn bob_one_seat_apf(queue: bool, wait_limit: Duration) -> Arc<ApfController> {
+    pub(super) fn bob_one_seat_apf(queue: bool, wait_limit: Duration) -> Arc<ApfController> {
         use rk_apf::rk_api_flowcontrol::{
             FlowSchema, FlowSchemaSpec, LimitResponse, LimitedPriorityLevelConfiguration,
             PolicyRulesWithSubjects, PriorityLevelConfiguration,
@@ -3165,7 +3169,7 @@ mod tests {
         ))
     }
 
-    async fn spawn_test_conn_server(
+    pub(super) async fn spawn_test_conn_server(
         pipeline: Arc<ApiPipeline<rk_raft_store::RaftStore>>,
         apf: Arc<ApfController>,
         body_read_timeout: Duration,
