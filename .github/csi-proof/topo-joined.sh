@@ -10,6 +10,7 @@
 #   topo_joined_pvc_binds  an Immediate PVC of a StorageClass whose allowedTopologies name the agent's segment binds,
 #                        and its PV's nodeAffinity carries the topology key (a pod using it is reported, not gated:
 #                        Bidirectional mounts inside nspawn are not under test)
+#   topo_joined_r9_*     (r9) R8-1 / R8-2 / R8-3 with fake plugins on the agent node (see the r9 block below)
 # Exit 0 after the cases are written, 4 on a setup failure.
 set -euo pipefail
 B=$1; SIDE=$2; O=$3
@@ -17,7 +18,9 @@ mkdir -p "$O"; : >"$O/cases.txt"
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/../.." && pwd); TN=$REPO/tools/two-node-cluster
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/joined.log"; }
 declare -A TAG=([topo_joined_fc01b_builtin_published]="[RC16FC-01-B]" [topo_joined_fc01b_builtin_entry_healed]="[RC16FC-01-B]"
-  [topo_joined_fc01b_csinode_deleted_healed]="[RC16FC-01-B]")
+  [topo_joined_fc01b_csinode_deleted_healed]="[RC16FC-01-B]" [topo_joined_label]="[RC16FC-01-B]" [topo_joined_nodeid]="[RC16FC-01-B]"
+  [topo_joined_r9_r8_1_refused_reregistration_unregisters]="[F-321-A2-4-R8-1]" [topo_joined_r9_r8_2_protected_label_never_blocks_other]="[F-321-A2-4-R8-2]"
+  [topo_joined_r9_r8_3_unparsable_annotation_builtin_healed]="[RC16FC-01-B-R8-3]")
 case_line() { local t=""; [ "$2" = INFO ] || [ "${1%_info}" != "$1" ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
 die() { log "SETUP FAILED: $*"; exit 4; }
 SSHO=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15)
@@ -202,4 +205,83 @@ own=$(kc get csinode "$WK" -o jsonpath='{.metadata.ownerReferences[*].uid}' 2>/d
 why="CSINode $WK deleted (uid $u0); recreated uid '${u1}', both $BI and $DRV back after ${healed} s (limit 240 s): drivers [$(drivers)]; owner uid '$own' (Node uid $nuid; reported, not gated)"
 if [ "$healed" != - ] && [ -n "$u1" ] && [ "$u1" != "$u0" ]; then case_line topo_joined_fc01b_csinode_deleted_healed PASS "$why"
 else case_line topo_joined_fc01b_csinode_deleted_healed FAIL "$why"; fi
+# r9 (coordinator 2026-12-15, F-321 r9 READY): fake plugins (.github/csi-proof/fake_plugin.py, grpcio) on the AGENT node, whose
+# Node writes carry the node identity (NodeRestriction): expectations from upstream (no kind run for these legs)
+#   topo_joined_r9_r8_1_refused_reregistration_unregisters [F-321-A2-4-R8-1] a working fake driver x.rkf.io (x-1) is
+#        re-registered from a second socket whose NodeGetInfo topology is node-restriction.kubernetes.io/zone=z1 (the node may
+#        not set it: refused): x.rkf.io leaves the CSINode and the nodeid annotation (the working registration included), stays
+#        gone 30 s, and the protected label is never written
+#   topo_joined_r9_r8_2_protected_label_never_blocks_other [F-321-A2-4-R8-2] x2.rkf.io registers with that protected label the
+#        Node already carries (z1); an admin changes it to z2; y.rkf.io (no topology) still registers (CSINode + nodeid) and the
+#        protected label stays z2 past a resync
+#   topo_joined_r9_r8_3_unparsable_annotation_builtin_healed [RC16FC-01-B-R8-3] the nodeid annotation set to "{" (unparsable),
+#        the built-in entry removed from the CSINode: it comes back, the annotation stays "{", the external entry stays
+FP=$HERE/fake_plugin.py; FPOK=no; ZK=node-restriction.kubernetes.io/zone
+scp -q "${SSHO[@]}" "$FP" rkB:/var/tmp/fake_plugin.py || log "scp fake_plugin.py failed"
+on rkB "python3 -I -c 'import grpc' 2>/dev/null || sudo -n apt-get install -y -q python3-grpcio >/dev/null 2>&1 || sudo -n python3 -m pip install -q --break-system-packages grpcio==1.86.1 >/dev/null 2>&1; python3 -I -c 'import grpc' && echo GRPC_OK" 2>"$O/grpc-install.err" | grep -q GRPC_OK && FPOK=yes
+fakej() { # tag mode name node-id [topo]: a fake plugin on the agent node (registration socket <name>-<tag>.sock)
+  on rkB "sudo -n mkdir -p $KR/plugins/$3-$1; sudo -n env TOPO='${5:-}' setsid python3 /var/tmp/fake_plugin.py $2 $3 $4 $KR/plugins_registry/$3-$1.sock $KR/plugins/$3-$1/csi.sock /var/tmp/rkf-$1.log >/dev/null 2>&1 </dev/null & echo \$! | sudo -n tee /var/tmp/rkf-$1.pid >/dev/null" || true; }
+fakej_stop() { # tag name
+  on rkB "sudo -n kill \$(cat /var/tmp/rkf-$1.pid) 2>/dev/null; sudo -n rm -f $KR/plugins_registry/$2-$1.sock; sleep 1; cat /var/tmp/rkf-$1.log" >"$O/fake-$1.log" 2>&1 || true; }
+nid_of() { nid "$WK" | python3 -I -c 'import json,sys
+s=sys.stdin.read().strip()
+try: print(json.loads(s).get(sys.argv[1], "") if s else "")
+except ValueError: print("UNPARSABLE")' "$1"; }
+zone() { kc get node "$WK" -o jsonpath='{.metadata.labels.node-restriction\.kubernetes\.io/zone}' 2>/dev/null || true; }
+published() { [ "$(has "$1")" -ge 1 ] && [ "$(nid_of "$1")" = "$2" ]; }
+unpublished() { [ "$(has "$1")" -eq 0 ] && [ -z "$(nid_of "$1")" ]; }
+if [ "$FPOK" != yes ]; then
+  for c in topo_joined_r9_r8_1_refused_reregistration_unregisters topo_joined_r9_r8_2_protected_label_never_blocks_other; do
+    case_line "$c" FAIL "setup: grpcio unavailable on the agent node ($(tail -c 200 "$O/grpc-install.err" | tr '\n' ' '))"; done
+else
+  log "[r9] R8-1: refused re-registration of a working driver"
+  fakej r81a ok x.rkf.io x-1
+  if ! until_true 90 published x.rkf.io x-1; then
+    case_line topo_joined_r9_r8_1_refused_reregistration_unregisters FAIL "setup: x.rkf.io (x-1) never published (CSINode [$(drivers)], nodeid $(nid "$WK"))"
+  else
+    fakej r81b ok x.rkf.io x-2 "$ZK=z1"; t0=$(date +%s); gone=-
+    for _ in $(seq 1 90); do unpublished x.rkf.io && { gone=$(( $(date +%s) - t0 )); break; }; sleep 1; done
+    sleep 30; still=no; unpublished x.rkf.io && still=yes; z=$(zone)
+    nack=$(on rkB "grep -c 'NotifyRegistrationStatus registered=False' /var/tmp/rkf-r81b.log" 2>/dev/null) || nack=0
+    why="x.rkf.io (x-1) published; second socket (x-2, topology $ZK=z1 the node may not set): unpublished from CSINode + nodeid after ${gone} s (limit 90 s), still unpublished 30 s later: $still (CSINode [$(drivers)], nodeid entry '$(nid_of x.rkf.io)'); $ZK label '${z}'; NotifyRegistrationStatus(false) to the second plugin: $nack"
+    if [ "$gone" != - ] && [ "$still" = yes ] && [ -z "$z" ]; then case_line topo_joined_r9_r8_1_refused_reregistration_unregisters PASS "$why"
+    else case_line topo_joined_r9_r8_1_refused_reregistration_unregisters FAIL "$why (want the name gone everywhere, as upstream unregisterDriver)"; fi
+  fi
+  fakej_stop r81b x.rkf.io; fakej_stop r81a x.rkf.io
+
+  log "[r9] R8-2: another driver's protected label never blocks a registration"
+  kc label node "$WK" "$ZK=z1" --overwrite >/dev/null || true
+  fakej r82x ok x2.rkf.io x2-1 "$ZK=z1"
+  if ! until_true 90 published x2.rkf.io x2-1; then
+    case_line topo_joined_r9_r8_2_protected_label_never_blocks_other FAIL "setup: x2.rkf.io (x2-1, label already z1) never published (CSINode [$(drivers)], nodeid $(nid "$WK"))"
+  else
+    kc label node "$WK" "$ZK=z2" --overwrite >/dev/null || true; sleep 3
+    fakej r82y ok y.rkf.io y-1; t0=$(date +%s); yin=-
+    for _ in $(seq 1 90); do published y.rkf.io y-1 && { yin=$(( $(date +%s) - t0 )); break; }; sleep 1; done
+    sleep 35; z=$(zone); ystill=no; published y.rkf.io y-1 && ystill=yes
+    why="x2.rkf.io registered with $ZK=z1 already on the Node; admin set it to z2; y.rkf.io (no topology) published after ${yin} s (limit 90 s), still published 35 s later: $ystill; $ZK now '${z}' (want z2: the refused restore never wins); x2.rkf.io still listed: $(has x2.rkf.io) (reported)"
+    if [ "$yin" != - ] && [ "$ystill" = yes ] && [ "$z" = z2 ]; then case_line topo_joined_r9_r8_2_protected_label_never_blocks_other PASS "$why"
+    else case_line topo_joined_r9_r8_2_protected_label_never_blocks_other FAIL "$why"; fi
+  fi
+  fakej_stop r82y y.rkf.io; fakej_stop r82x x2.rkf.io; kc label node "$WK" "$ZK-" >/dev/null 2>&1 || true
+fi
+
+log "[r9] R8-3: an unparsable nodeid annotation never blocks the built-in entry"
+orig=$(nid "$WK")
+kc annotate node "$WK" "csi.volume.kubernetes.io/nodeid={" --overwrite >/dev/null 2>"$O/r83-annotate.err" || true
+sleep 3
+idx=$(kc get csinode "$WK" -o json 2>/dev/null | python3 -I -c 'import json, sys
+d = json.load(sys.stdin)["spec"]["drivers"]; print(next((i for i, x in enumerate(d) if x["name"] == sys.argv[1]), ""))' "$BI" 2>/dev/null || true)
+if [ "$(nid "$WK")" != "{" ] || [ -z "$idx" ]; then
+  case_line topo_joined_r9_r8_3_unparsable_annotation_builtin_healed FAIL "setup: annotation '$(nid "$WK")' (want '{'), $BI index '${idx}' in CSINode [$(drivers)]"
+else
+  kc patch csinode "$WK" --type=json -p "[{\"op\": \"remove\", \"path\": \"/spec/drivers/$idx\"}]" >/dev/null 2>"$O/r83-patch.err" || true
+  sleep 2; d1=$(drivers); t0=$(date +%s); healed=-
+  for _ in $(seq 1 90); do [ "$(has $BI)" -ge 1 ] && { healed=$(( $(date +%s) - t0 )); break; }; sleep 1; done
+  sleep 5; ann=$(nid "$WK")
+  why="nodeid annotation set to '{' (was '$orig'); $BI removed from CSINode $WK (drivers right after: [$d1]); back after ${healed} s (limit 90 s); annotation now '$ann' (want left alone); $DRV entry kept: $(has $DRV); drivers [$(drivers)]"
+  if [ "$healed" != - ] && [ "${d1/$BI/}" = "$d1" ] && [ "$ann" = "{" ] && [ "$(has $DRV)" -ge 1 ]; then case_line topo_joined_r9_r8_3_unparsable_annotation_builtin_healed PASS "$why"
+  else case_line topo_joined_r9_r8_3_unparsable_annotation_builtin_healed FAIL "$why"; fi
+fi
+[ -n "$orig" ] && kc annotate node "$WK" "csi.volume.kubernetes.io/nodeid=$orig" --overwrite >/dev/null 2>&1 || true
 log "cases: $(grep -c ' PASS ' "$O/cases.txt" || true) PASS, $(grep -c ' FAIL ' "$O/cases.txt" || true) FAIL ($SIDE, joined)"

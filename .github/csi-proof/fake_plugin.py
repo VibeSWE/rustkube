@@ -15,6 +15,8 @@ import grpc
 
 mode, name, node_id, reg_sock, csi_sock, logf = sys.argv[1:7]
 HOLD = float(os.environ.get("HOLD_S", "100"))
+# TOPO="k=v,k2=v2": NodeGetInfo accessible_topology segments (r9: a NodeRestriction-protected key for F-321 R8-1 / R8-2)
+TOPO = [kv.split("=", 1) for kv in os.environ.get("TOPO", "").split(",") if "=" in kv]
 
 def log(*a):
     with open(logf, "a") as f:
@@ -31,6 +33,9 @@ def varint(n):
 
 def fstr(num, s):
     b = s.encode()
+    return varint(num << 3 | 2) + varint(len(b)) + b
+
+def fbytes(num, b):
     return varint(num << 3 | 2) + varint(len(b)) + b
 
 def parse(b):
@@ -85,7 +90,11 @@ def node_get_info(req, ctx):
         log("NodeGetInfo", "hold-end")
     else:
         log("NodeGetInfo")
-    return fstr(1, node_id)
+    resp = fstr(1, node_id)
+    if TOPO:
+        seg = b"".join(fbytes(1, fstr(1, k) + fstr(2, v)) for k, v in TOPO)   # map<string,string> segments = 1
+        resp += fbytes(3, seg)                                                 # Topology accessible_topology = 3
+    return resp
 
 def empty(method):
     def h(req, ctx):
