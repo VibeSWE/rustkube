@@ -998,6 +998,25 @@ impl NodeStatusReporter {
     }
 }
 
+/// NC shim: r9's node status step (writes what the volumes report now).
+pub async fn sync_node_status_volumes<C: RkClient, V: crate::volumes::VolumeManager + ?Sized>(
+    reporter: &mut NodeStatusReporter,
+    volumes: &V,
+    client: &C,
+    ctx: &RequestContext,
+    cfg: &KubeletConfig,
+    health: HealthSnapshot,
+    now: SystemTime,
+) -> (Result<NodeStatusOutcome>, Option<String>) {
+    let in_use = volumes.volumes_in_use();
+    (
+        reporter
+            .sync_with_volumes(client, ctx, cfg, health, now, &in_use)
+            .await,
+        None,
+    )
+}
+
 /// Reasons the kubelet itself uses for `NetworkUnavailable`.
 const KUBELET_NET_REASONS: [&str; 2] = ["NetworkReady", "NetworkNotReady"];
 
