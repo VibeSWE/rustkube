@@ -143,9 +143,11 @@ fn seed_store_with_kms(root: &std::path::Path) -> (std::path::PathBuf, std::path
         pb(pvc),
     );
 
-    // The RustKube-provisioned volume directory, with data in it: F-036
-    // re-cutover adopts it in place only when it exists on the importing host.
-    let vol = root.join("vols").join("pvc-rk-0");
+    // The RustKube-provisioned volume directory, with data in it, where the
+    // provisioner's layout puts it (`<data-dir>/csi-local/volumes/<handle>`):
+    // F-036 re-cutover adopts it in place only when it exists on the
+    // importing host.
+    let vol = root.join("csi-local").join("volumes").join("pvc-rk-0");
     fs::create_dir_all(&vol).unwrap();
     fs::write(vol.join("payload"), b"f036-data").unwrap();
     let pv = PersistentVolume {
@@ -160,10 +162,13 @@ fn seed_store_with_kms(root: &std::path::Path) -> (std::path::PathBuf, std::path
                 csi: Some(Box::new(CSIPersistentVolumeSource {
                     driver: "local.csi.rustkube.io".to_owned(),
                     volume_handle: "pvc-rk-0".to_owned(),
-                    volume_attributes: Some(BTreeMap::from([(
-                        "local.csi.rustkube.io/path".to_owned(),
-                        s(&vol).to_owned(),
-                    )])),
+                    volume_attributes: Some(BTreeMap::from([
+                        ("local.csi.rustkube.io/path".to_owned(), s(&vol).to_owned()),
+                        (
+                            "local.csi.rustkube.io/origin".to_owned(),
+                            "provisioned".to_owned(),
+                        ),
+                    ])),
                     ..CSIPersistentVolumeSource::default()
                 })),
                 ..PersistentVolumeSource::default()
@@ -504,7 +509,7 @@ fn cli_roundtrip_save_export_verify_reimport_with_kms_and_conversions() {
     assert_eq!(csi.driver, "local.csi.rustkube.io");
     assert_eq!(csi.volume_handle, "pvc-rk-0");
     let attrs = csi.volume_attributes.as_ref().unwrap();
-    let vol = root.join("vols").join("pvc-rk-0");
+    let vol = root.join("csi-local").join("volumes").join("pvc-rk-0");
     assert_eq!(
         attrs.get("local.csi.rustkube.io/path").map(String::as_str),
         Some(s(&vol))
@@ -573,7 +578,7 @@ fn cli_reimport_refuses_tampered_export_marker_and_unmarked_local_pv_alone() {
 
     let root = test_dir("export-f036-neg");
     let (src_dir, kek) = seed_store_with_kms(&root);
-    let vol = root.join("vols").join("pvc-rk-0");
+    let vol = root.join("csi-local").join("volumes").join("pvc-rk-0");
     let local_pv = |name: &str, marker: Option<String>| {
         let mut pv = PersistentVolume {
             metadata: ObjectMeta {
@@ -791,7 +796,7 @@ fn cli_reimport_refuses_tampered_export_marker_and_unmarked_local_pv_alone() {
     // Data gone from node-1: refused on node-1 itself, but NOT on another
     // node, whose disk says nothing about node-1's (the pre-F-077 import
     // checked whatever host it ran on).
-    let moved = root.join("vols").join("moved-away");
+    let moved = root.join("csi-local").join("moved-away");
     fs::rename(&vol, &moved).unwrap();
     let on_node_1 = reimport(&["--node-name", "node-1", "--dry-run"]);
     assert_eq!(on_node_1.code, 6, "{}", on_node_1.stdout);
@@ -2216,6 +2221,87 @@ fn cli_export_refuses_csi_pvs_adopted_outside_import() {
             assert!(!out.exists(), "{tag}: a refused export writes nothing");
         }
     }
+}
+
+/// RC16FA-11-R11-02: a `local.csi.rustkube.io` PV pinned to one node is
+/// exported only when the built-in provisioner made it: origin
+/// `provisioned` and the path attribute its layout gives the volume handle.
+/// A PV without an origin (handle `pvc-a`, path of `pvc-b`), one with an
+/// unknown origin, and a provisioned one whose path is another volume's
+/// directory all refuse the export (exit 6, nothing written), overrides or
+/// not, naming the PV and the reason. Before the fix all three exported a
+/// hostPath to the path attribute, a directory RustKube never wrote to.
+#[test]
+fn cli_export_local_csi_needs_provisioned_origin_and_its_handle_path() {
+    let vols = "/var/lib/rustkube/csi-local/volumes";
+    let pv = |origin: Option<&str>, path: &str| {
+        let mut pv = adopted_csi_pv("pvc-a", path, "Delete", Some("node-1"));
+        let attrs = pv
+            .spec
+            .persistent_volume_source
+            .csi
+            .as_mut()
+            .unwrap()
+            .volume_attributes
+            .as_mut()
+            .unwrap();
+        match origin {
+            Some(o) => attrs.insert("local.csi.rustkube.io/origin".to_owned(), o.to_owned()),
+            None => attrs.remove("local.csi.rustkube.io/origin"),
+        };
+        pv.spec.storage_class_name = "rustkube-local".to_owned();
+        pv
+    };
+    let other = format!("{vols}/pvc-b");
+    let own = format!("{vols}/pvc-a");
+    let cases = [
+        ("no-origin", pv(None, &other), "has origin (none)"),
+        (
+            "unknown-origin",
+            pv(Some("static"), &own),
+            "has origin \"static\"",
+        ),
+        (
+            "conflicting-path",
+            pv(Some("provisioned"), &other),
+            "is not the built-in provisioner's directory for volume handle \"pvc-a\"",
+        ),
+    ];
+    for (tag, pv, why) in &cases {
+        for (i, extra) in [
+            &["-o", "json"][..],
+            &["--force", "--skip-rejects", "-o", "json"][..],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let tag = format!("r11-02-{tag}-{i}");
+            let (refused, out) = export_pvs(&tag, std::slice::from_ref(pv), extra);
+            assert_eq!(refused.code, 6, "{tag}: stdout={}", refused.stdout);
+            assert!(
+                refused.stdout.contains("pvc-a") && refused.stdout.contains(why),
+                "{tag}: want `pvc-a` and `{why}`: stdout={}",
+                refused.stdout
+            );
+            assert!(!out.exists(), "{tag}: a refused export writes nothing");
+        }
+    }
+    // The provisioner's own volume still exports, to its own directory.
+    let (ok, out) = export_pvs(
+        "r11-02-ok",
+        &[pv(Some("provisioned"), &own)],
+        &["-o", "json"],
+    );
+    assert_eq!(ok.code, 0, "stdout={} stderr={}", ok.stdout, ok.stderr);
+    let hp = exported_pv(&out, "pvc-a")
+        .spec
+        .persistent_volume_source
+        .host_path
+        .unwrap();
+    assert_eq!(
+        (hp.path.as_str(), hp.type_.as_deref()),
+        (own.as_str(), Some("Directory"))
+    );
 }
 
 /// A `NodeSelectorTerm` requiring `key In values`.
