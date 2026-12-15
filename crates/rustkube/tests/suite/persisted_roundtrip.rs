@@ -334,3 +334,53 @@ fn f333_r3_1_array_stored_under_a_removed_format_moves_unchanged() {
     }];
     assert_eq!(round_trip("persisted-f333-r3-1", &crds, &crs), 1);
 }
+
+/// F-347 audit2 A2-1: Go writes the float64s ±1e20 in fixed point
+/// (`100000000000000000000`); sigs.k8s.io/json reads such a literal back as a
+/// float64 (`decode.go:928-941`). Stored under `type: number` they move
+/// unchanged in both modes, with zero skips, identical bytes and no finding.
+#[test]
+fn f347_a2_1_go_fixed_point_floats_move_unchanged() {
+    let crds = [StoredCrd {
+        plural: "floats",
+        kind: "Float",
+        spec_props: json!({"n": {"type": "number"}}),
+    }];
+    let crs = [
+        StoredCr {
+            plural: "floats",
+            kind: "Float",
+            name: "p1e20",
+            spec: r#"{"n":100000000000000000000}"#,
+        },
+        StoredCr {
+            plural: "floats",
+            kind: "Float",
+            name: "m1e20",
+            spec: r#"{"n":-100000000000000000000}"#,
+        },
+    ];
+    assert_eq!(round_trip("persisted-f347-1e20", &crds, &crs), 0);
+}
+
+/// F-347 audit2 A2-1: a `type: number` field whose default and enum are
+/// spelled `9223372036854775808` (2^63, a float64 to Go) and a stored value
+/// Go wrote as `9223372036854776000` (the same float64) move unchanged in
+/// both modes; to Go the value is the enum member, so there is no finding.
+#[test]
+fn f347_a2_1_two_pow_63_default_enum_and_go_spelling_move_unchanged() {
+    let crds = [StoredCrd {
+        plural: "pows",
+        kind: "Pow",
+        spec_props: json!({"q": {"type": "number",
+            "default": 9_223_372_036_854_775_808_u64,
+            "enum": [9_223_372_036_854_775_808_u64]}}),
+    }];
+    let crs = [StoredCr {
+        plural: "pows",
+        kind: "Pow",
+        name: "go",
+        spec: r#"{"q":9223372036854776000}"#,
+    }];
+    assert_eq!(round_trip("persisted-f347-2p63", &crds, &crs), 0);
+}
