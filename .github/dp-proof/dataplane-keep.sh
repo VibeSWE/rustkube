@@ -651,6 +651,8 @@ EOF
     helper stop agent >>"$O/dp.log"; sleep 3; tstart=$(date +%s); helper start agent >>"$O/dp.log"; agent_ready; sleep 20; tend=$(date +%s)
     sa=$(present "$pa"); sb=$(present "$pb")
     surv=; [ "${sa:-0}" -ge 1 ] && surv=${surv}dupa; [ "${sb:-0}" -ge 1 ] && surv=${surv}${surv:+,}dupb
+    # r13c: the local flow log is written only by flow_stop, so snapshot the live log first (r13b read a missing file)
+    on "${FN:-rkB}" "cat /var/tmp/rkdp-f40066.log" >"$O/udp-flow-40066.log" 2>/dev/null || true
     read -r x o t < <(answers 40066 "$own" $((tend - 10)) "$tend")
     legs="$legs ${surv:-none}"
     whys="$whys | leg $n: injected dupa:$pa ($ia) dupb:$pb ($ib) -> surviving [${surv:-none}]; owner flow last 10 s $own=$x other=$o none=$t"
@@ -1103,7 +1105,7 @@ r13b_cycle() { # np-prefix wait-cond-cmd... : agent down, move the NodePort's ba
   k label pod -n rkdp "$pf-a" "app=rkdp-$pf-retired" --overwrite >/dev/null; k label pod -n rkdp "$pf-a2" "app=rkdp-$pf-a" --overwrite >/dev/null
   "$@"
   R13B_DOWNSTATE=""; R13B_PRE=miss; for _ in $(seq 1 30); do [ "$(eps "rkdp-$pf-n")" = "$pf-a2" ] && r13b_ready_cond && { R13B_PRE=ok; break; }; sleep 1; done
-  R13B_DOWNSTATE="np eps '$(eps "rkdp-$pf-n")', vip eps '$(r13b_cond "rkdp-$pf-v")'"; sleep 2
+  R13B_DOWNSTATE="np eps '$(eps "rkdp-$pf-n")', vip eps '$(r13b_cond "rkdp-$pf-v")', vip pods Ready '$(k get pods -n rkdp -l "app=rkdp-$pf-v" -o 'jsonpath={range .items[*]}{.metadata.name}={.status.conditions[?(@.type=="Ready")].status} {end}' 2>/dev/null)', node $WK Ready '$(k get node "$WK" -o 'jsonpath={.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)' ($(( $(date +%s) - R13B_TDOWN )) s after the agent stop)"; sleep 2
   helper start agent >>"$O/dp.log"; agent_ready || log "r13b: agent not Ready after its start"
   sleep 20; R13B_TEND=$(date +%s); }
 r13b_verdict() { # case-id why judge-lines... -> PASS when every judge line is ok (NOT_COVERED when the down-state precondition was
