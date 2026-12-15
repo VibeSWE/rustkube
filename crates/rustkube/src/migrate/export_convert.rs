@@ -50,7 +50,8 @@ pub struct ConvertedLocalPv {
     pub name: String,
     /// PV `metadata.uid`.
     pub uid: String,
-    /// Exported volume kind (always `"hostPath"`, of type `Directory`).
+    /// Exported volume kind: `"hostPath"` (of type `Directory`), or `"local"`
+    /// for an adopted PV recorded with `spec.local` (exported unchanged).
     pub target_kind: String,
     /// Host directory path preserved on the node.
     pub path: String,
@@ -60,6 +61,10 @@ pub struct ConvertedLocalPv {
     /// import-time record); `false` for a RustKube-provisioned
     /// `local.csi.rustkube.io` PV converted back.
     pub rancher: bool,
+    /// The recorded `hostPath` type (`"DirectoryOrCreate"`, or `""` when
+    /// unset) of an adopted PV exported as type `Directory` instead; `None`
+    /// when the type was kept.
+    pub rewritten_from: Option<String>,
 }
 
 pub(crate) fn storage_opts() -> DecodeOptions {
@@ -154,12 +159,15 @@ pub(crate) fn export_hpa(raw: &[u8]) -> Result<(Vec<u8>, ObjectMeta, bool), Stri
 ///   RustKube export marker (import restores every marked PV to CSI form) are
 ///   refused.
 ///
-/// Every exported node-local PV is a `Retain` `hostPath` of type `Directory`:
-/// K3s's kubelet refuses to mount it when the directory is missing on its
-/// node instead of creating an empty one, so data identity at mount after
-/// rollback is K3s's responsibility, as upstream
-/// (`pkg/volume/hostpath/host_path.go:481-489`). All other PVs (SeaweedFS
-/// CSI, unrelated `hostPath` / `local`) pass through byte-for-byte.
+/// Every exported node-local PV is `Retain` and fails closed on K3s: a
+/// `hostPath` of type `Directory`, which K3s's kubelet refuses to mount when
+/// the directory is missing on its node instead of creating an empty one
+/// (`pkg/volume/hostpath/host_path.go:481-489`), or an adopted PV's recorded
+/// `spec.local`, exported unchanged since its bind mount fails on a missing
+/// source (`pkg/volume/local/local.go` `SetUpAt`; ROLLBACK-PV-LOCAL-SPEC).
+/// Data identity at mount after rollback is then K3s's responsibility. All
+/// other PVs (SeaweedFS CSI, unrelated `hostPath` / `local`) pass through
+/// byte-for-byte.
 ///
 /// # Errors
 /// Why the PV cannot be rolled back (a mandatory reject: nothing is
@@ -333,6 +341,7 @@ fn export_provisioned(
         path: path.to_owned(),
         node: pinned,
         rancher: false,
+        rewritten_from: None,
     };
     self_checked(out, info)
 }
