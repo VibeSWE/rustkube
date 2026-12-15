@@ -352,6 +352,8 @@ async fn f340_r5_5_a_created_replacement_never_finalizes() {
     let store = Arc::new(CheckpointDir::in_memory());
     let mut h = on_store(&store).await;
     let mut c = sized("c1", "100Mi");
+    // The first run cached this image. Recovery must actually try the pull.
+    c.image_pull_policy = "Always".to_owned();
     c.resize_policy = vec![v1::ContainerResizePolicy {
         resource_name: "memory".to_owned(),
         restart_policy: "RestartContainer".to_owned(),
@@ -396,6 +398,7 @@ async fn f340_r5_5_a_created_replacement_never_finalizes() {
         leave_created(&h, &uid, "job", "c1", 1).await;
     }
     h.rt.fail_starts("c1", 0);
+    let recovery = h.api.history::<v1::Pod>(NS, "job").len();
     h.images.fail_pulls("registry.local/c1:1.0", 1);
     start_kubelet(&mut h).await;
     let replaced = |h: &Harness| {
@@ -425,6 +428,26 @@ async fn f340_r5_5_a_created_replacement_never_finalizes() {
         replaced(&h),
         "the replacement never ran: {:?}",
         h.rt.op_names()
+    );
+    assert!(
+        h.api
+            .history::<v1::Pod>(NS, "job")
+            .iter()
+            .skip(recovery)
+            .any(|p| {
+                status_of(p, "c1").is_some_and(|s| {
+                    s.restart_count == 1
+                        && s.state
+                            .waiting
+                            .as_ref()
+                            .is_some_and(|w| w.reason == "ErrImagePull")
+                        && s.last_state
+                            .terminated
+                            .as_ref()
+                            .is_some_and(|t| t.exit_code == 0)
+                })
+            }),
+        "the recovery pull never deferred the replacement over the clean exit"
     );
     h.kubelet.shutdown().await;
 }
