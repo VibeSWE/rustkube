@@ -15,7 +15,9 @@ use rk_client_api::{
     ClientError, ClientErrorKind, CreateOptions, NamespaceScope, PatchBody, PatchOptions,
     RequestContext, ResourceObject, RkClient,
 };
-use rk_event_record::{BoundedCache, EventCorrelator, MAX_EVENT_CORRELATOR_ENTRIES};
+use rk_event_record::{
+    BoundedCache, CorrelatorOptions, EventCorrelator, MAX_EVENT_CORRELATOR_ENTRIES,
+};
 use tokio::sync::mpsc;
 
 use crate::objects::{BindingObject, EventObject};
@@ -509,12 +511,18 @@ pub(crate) async fn run_event_recorder<C: RkClient>(
     let create_opts = CreateOptions::default();
     let patch_opts = PatchOptions::default();
     let mut spam_filter = EventSourceObjectSpamFilter::new();
-    let mut correlator = EventCorrelator::new();
+    let mut correlator = EventCorrelator::with_options(CorrelatorOptions {
+        burst_size: u32::MAX,
+        ..CorrelatorOptions::default()
+    });
     while let Some(ev) = rx.recv().await {
         // Upstream `client-go/tools/record/events_cache.go:514-518`: aggregate
         // and observe/count BEFORE checking the spam filter so suppressed
         // observations still advance the cached count when tokens later refill.
-        let mut correlated = correlator.correlate(ev.0);
+        let Some(mut correlated) = correlator.correlate(ev.0) else {
+            pending.fetch_sub(1, Ordering::AcqRel);
+            continue;
+        };
         if spam_filter.filter(&correlated.event, tokio::time::Instant::now()) {
             // Deliberate spam suppression is not a failure.
             pending.fetch_sub(1, Ordering::AcqRel);

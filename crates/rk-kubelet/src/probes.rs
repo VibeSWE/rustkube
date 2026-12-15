@@ -103,9 +103,12 @@ impl ProbeTiming {
 /// Outcome of one handler execution.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HandlerOutcome {
-    /// Success.
+    /// Success (upstream `probe.Success` or `probe.Warning`).
     pub ok: bool,
-    /// Failure detail (upstream event message suffix).
+    /// Upstream `probe.Warning`: a success that is also reported as a
+    /// `ProbeWarning` event ([`Self::message`] is its detail).
+    pub warning: bool,
+    /// Failure or warning detail (upstream event message suffix).
     pub message: String,
 }
 
@@ -113,12 +116,21 @@ impl HandlerOutcome {
     fn ok() -> Self {
         Self {
             ok: true,
+            warning: false,
             message: String::new(),
         }
     }
     fn fail(message: impl Into<String>) -> Self {
         Self {
             ok: false,
+            warning: false,
+            message: message.into(),
+        }
+    }
+    fn warning(message: impl Into<String>) -> Self {
+        Self {
+            ok: true,
+            warning: true,
             message: message.into(),
         }
     }
@@ -145,6 +157,9 @@ pub const MAX_HTTP_REQUESTS: usize = 10;
 const MAX_HEAD: usize = 8 * 1024;
 /// Maximum HTTP/1.1 response body drained to keep a probe socket reusable.
 const MAX_KEEPALIVE_DRAIN: usize = 64 * 1024;
+/// Upstream `maxRespBodyLength` (pkg/probe/http): at most 10 KiB of a
+/// response body is read.
+const MAX_BODY: usize = 10 * 1024;
 
 /// An `http(s)://host:port/path` probe target.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -259,6 +274,9 @@ pub struct HttpResponse {
     pub code: u16,
     /// `Location` header, if any.
     pub location: Option<String>,
+    /// The first [`MAX_BODY`] bytes of the body, read only for a 3xx (the
+    /// `ProbeWarning` detail); empty otherwise.
+    pub body: String,
 }
 
 fn build_request_with_connection(
@@ -342,6 +360,7 @@ async fn exchange_bytes<S: AsyncRead + AsyncWrite + Unpin>(
         location,
         conn_close,
         has_transfer_encoding,
+        is_chunked,
         content_length,
         content_length_invalid,
     ) = loop {
@@ -396,6 +415,7 @@ async fn exchange_bytes<S: AsyncRead + AsyncWrite + Unpin>(
                 HttpResponse {
                     code,
                     location: None,
+                    body: String::new(),
                 },
                 false,
             ));
@@ -404,6 +424,7 @@ async fn exchange_bytes<S: AsyncRead + AsyncWrite + Unpin>(
         let mut location = None;
         let mut conn_close = false;
         let mut has_transfer_encoding = false;
+        let mut is_chunked = false;
         let mut content_length: Option<usize> = None;
         let mut content_length_invalid = false;
         for l in lines.take_while(|l| !l.is_empty()) {
@@ -420,6 +441,9 @@ async fn exchange_bytes<S: AsyncRead + AsyncWrite + Unpin>(
                 }
             } else if k.eq_ignore_ascii_case("transfer-encoding") {
                 has_transfer_encoding = true;
+                if v.eq_ignore_ascii_case("chunked") {
+                    is_chunked = true;
+                }
             } else if k.eq_ignore_ascii_case("content-length") {
                 // RFC 9112 §6.3: reject invalid or conflicting Content-Length
                 // values for connection reuse.
@@ -448,6 +472,7 @@ async fn exchange_bytes<S: AsyncRead + AsyncWrite + Unpin>(
             location,
             conn_close,
             has_transfer_encoding,
+            is_chunked,
             content_length,
             content_length_invalid,
         );
@@ -458,6 +483,25 @@ async fn exchange_bytes<S: AsyncRead + AsyncWrite + Unpin>(
     }
     if content_length_invalid {
         return Err("conflicting or invalid Content-Length header".to_owned());
+    }
+
+    if (300..400).contains(&code) {
+        let buffered = head_end.and_then(|end| buf.get(end..)).unwrap_or_default();
+        let body = redirect_body(
+            s,
+            buffered,
+            content_length.filter(|_| !is_chunked),
+            is_chunked,
+        )
+        .await;
+        return Ok((
+            HttpResponse {
+                code,
+                location,
+                body,
+            },
+            false,
+        ));
     }
 
     let mut reusable = false;
@@ -500,7 +544,14 @@ async fn exchange_bytes<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
 
-    Ok((HttpResponse { code, location }, reusable))
+    Ok((
+        HttpResponse {
+            code,
+            location,
+            body: String::new(),
+        },
+        reusable,
+    ))
 }
 
 async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
@@ -513,6 +564,53 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     exchange_bytes(s, req.as_bytes(), false, buf)
         .await
         .map(|(r, _)| r)
+}
+
+/// The body of a 3xx (at most [`MAX_BODY`] bytes, lossy UTF-8): what was
+/// buffered with the head plus the rest of the stream.
+async fn redirect_body<S: AsyncRead + Unpin>(
+    s: &mut S,
+    buffered: &[u8],
+    length: Option<usize>,
+    chunked: bool,
+) -> String {
+    let mut body = buffered.to_vec();
+    read_body(s, &mut body, length).await;
+    let body = if chunked { dechunk(&body) } else { body };
+    String::from_utf8_lossy(body.get(..MAX_BODY).unwrap_or(&body)).into_owned()
+}
+
+/// Reads the rest of a body into `body`: up to `length` (`Content-Length`)
+/// or end of stream, never past [`MAX_BODY`] (+ chunk framing). A read
+/// error ends the body where it is (it is only a warning's detail).
+async fn read_body<S: AsyncRead + Unpin>(s: &mut S, body: &mut Vec<u8>, length: Option<usize>) {
+    let want = length.unwrap_or(MAX_BODY + 1024).min(MAX_BODY + 1024);
+    // Straight into `body` (no stack buffer: the probe future stays small);
+    // a read error ends the body like end of stream.
+    let left = u64::try_from(want.saturating_sub(body.len())).unwrap_or(0);
+    let _bytes_or_err = (&mut *s).take(left).read_to_end(body).await.is_ok();
+    body.truncate(want);
+}
+
+/// Decodes `Transfer-Encoding: chunked` (as far as it goes).
+fn dechunk(mut raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some(eol) = raw.windows(2).position(|w| w == b"\r\n") {
+        let size = raw
+            .get(..eol)
+            .and_then(|l| std::str::from_utf8(l).ok())
+            .and_then(|l| usize::from_str_radix(l.split(';').next().unwrap_or("").trim(), 16).ok());
+        let Some(size) = size.filter(|n| *n > 0) else {
+            break;
+        };
+        let start = eol.saturating_add(2);
+        let end = start.saturating_add(size).min(raw.len());
+        out.extend_from_slice(raw.get(start..end).unwrap_or_default());
+        raw = raw
+            .get(end.saturating_add(2).min(raw.len())..)
+            .unwrap_or_default();
+    }
+    out
 }
 
 /// `InsecureSkipVerify`: upstream HTTPS probes never verify the serving
@@ -650,20 +748,20 @@ async fn http_get_following_with_buf(
     mut url: ProbeUrl,
     headers: &[v1::HTTPHeader],
     buf: &mut Vec<u8>,
-) -> Result<u16, String> {
+) -> Result<HttpResponse, String> {
     let origin = url.host.clone();
     let mut requests = 0usize;
     loop {
         requests += 1;
         let r = http_get_with_buf(&url, headers, buf).await?;
         if !(300..400).contains(&r.code) {
-            return Ok(r.code);
+            return Ok(r);
         }
         let Some(next) = r.location.as_deref().and_then(|l| url.join(l)) else {
-            return Ok(r.code);
+            return Ok(r);
         };
         if !next.host.eq_ignore_ascii_case(&origin) {
-            return Ok(r.code);
+            return Ok(r);
         }
         if requests >= MAX_HTTP_REQUESTS {
             return Err("stopped after 10 redirects".to_owned());
@@ -673,12 +771,15 @@ async fn http_get_following_with_buf(
 }
 
 /// `GET` following same-host redirects (at most [`MAX_HTTP_REQUESTS`]
-/// requests). A redirect to another host is not followed: its 3xx status is
-/// the result, exactly like upstream ("Probe terminated redirects").
+/// requests). A redirect to another host is not followed: its 3xx response
+/// is the result, exactly like upstream ("Probe terminated redirects").
 ///
 /// # Errors
 /// Transport failures or too many redirects.
-pub async fn http_get_following(url: ProbeUrl, headers: &[v1::HTTPHeader]) -> Result<u16, String> {
+pub async fn http_get_following(
+    url: ProbeUrl,
+    headers: &[v1::HTTPHeader],
+) -> Result<HttpResponse, String> {
     let mut buf = Vec::new();
     http_get_following_with_buf(url, headers, &mut buf).await
 }
@@ -718,7 +819,7 @@ async fn http_get_cached_following(
     allow_keep_alive: bool,
     buf: &mut Vec<u8>,
     cached_conn: &mut Option<HttpProbeConn>,
-) -> Result<u16, String> {
+) -> Result<HttpResponse, String> {
     // First hop: reuse cached keep-alive connection when available, retrying
     // cleanly once on a fresh dial if the idle socket was closed by the server.
     let first = if let Some(mut conn) = cached_conn.take() {
@@ -748,14 +849,14 @@ async fn http_get_cached_following(
     };
 
     if !(300..400).contains(&first.code) {
-        return Ok(first.code);
+        return Ok(first);
     }
     let origin = url.host.as_str();
     let Some(mut next_url) = first.location.as_deref().and_then(|l| url.join(l)) else {
-        return Ok(first.code);
+        return Ok(first);
     };
     if !next_url.host.eq_ignore_ascii_case(origin) {
-        return Ok(first.code);
+        return Ok(first);
     }
     // Follow remaining redirects (up to MAX_HTTP_REQUESTS total requests).
     let mut requests = 1usize;
@@ -766,13 +867,13 @@ async fn http_get_cached_following(
         requests += 1;
         let r = http_get_with_buf(&next_url, headers, buf).await?;
         if !(300..400).contains(&r.code) {
-            return Ok(r.code);
+            return Ok(r);
         }
         let Some(next) = r.location.as_deref().and_then(|l| next_url.join(l)) else {
-            return Ok(r.code);
+            return Ok(r);
         };
         if !next.host.eq_ignore_ascii_case(origin) {
-            return Ok(r.code);
+            return Ok(r);
         }
         next_url = next;
     }
@@ -800,8 +901,14 @@ async fn run_http_cached(
             HandlerOutcome::fail(format!("Get \"{shown}\": context deadline exceeded"))
         }
         Ok(Err(e)) => HandlerOutcome::fail(format!("Get \"{shown}\": {e}")),
-        Ok(Ok(code)) if (200..400).contains(&code) => HandlerOutcome::ok(),
-        Ok(Ok(code)) => HandlerOutcome::fail(format!("HTTP probe failed with statuscode: {code}")),
+        // Upstream `DoHTTPProbe`: a final 3xx is `probe.Warning` (success,
+        // plus a `ProbeWarning` event carrying the body).
+        Ok(Ok(r)) if (300..400).contains(&r.code) => HandlerOutcome::warning(format!(
+            "Probe terminated redirects, Response body: {}",
+            r.body
+        )),
+        Ok(Ok(r)) if (200..300).contains(&r.code) => HandlerOutcome::ok(),
+        Ok(Ok(r)) => HandlerOutcome::fail(format!("HTTP probe failed with statuscode: {}", r.code)),
     }
 }
 
@@ -815,8 +922,14 @@ async fn run_http_url(
     match tokio::time::timeout(timeout, http_get_following_with_buf(url, headers, buf)).await {
         Err(_) => HandlerOutcome::fail(format!("Get \"{shown}\": context deadline exceeded")),
         Ok(Err(e)) => HandlerOutcome::fail(format!("Get \"{shown}\": {e}")),
-        Ok(Ok(code)) if (200..400).contains(&code) => HandlerOutcome::ok(),
-        Ok(Ok(code)) => HandlerOutcome::fail(format!("HTTP probe failed with statuscode: {code}")),
+        // Upstream `DoHTTPProbe`: a final 3xx is `probe.Warning` (success,
+        // plus a `ProbeWarning` event carrying the body).
+        Ok(Ok(r)) if (300..400).contains(&r.code) => HandlerOutcome::warning(format!(
+            "Probe terminated redirects, Response body: {}",
+            r.body
+        )),
+        Ok(Ok(r)) if (200..300).contains(&r.code) => HandlerOutcome::ok(),
+        Ok(Ok(r)) => HandlerOutcome::fail(format!("HTTP probe failed with statuscode: {}", r.code)),
     }
 }
 
@@ -1322,8 +1435,12 @@ pub struct ProbeEvent {
     pub result: bool,
     /// The stored result changed.
     pub transition: bool,
-    /// Failure message (empty on success).
+    /// Failure message (empty on success), or with [`Self::warning`] the
+    /// `ProbeWarning` message.
     pub message: String,
+    /// Upstream `probe.Warning`: record [`Self::message`] as a Warning
+    /// `ProbeWarning` event (not `Unhealthy`).
+    pub warning: bool,
 }
 
 type ProbeSlots = [Option<ProbeState>; 3];
@@ -1604,8 +1721,10 @@ impl ProbeManager {
             (ProbeKind::Readiness, container.readiness_probe.as_deref()),
         ];
         let has_startup = container.startup_probe.is_some();
-        // A single readiness worker can be asleep when startup succeeds.
-        // Notify stores the permit even if success races the wait below.
+        // Upstream `prober_manager.UpdatePodStatus`: once the container is
+        // started, a readiness probe with no result yet runs at once
+        // (`manualTriggerCh`) instead of waiting out its period. Notify stores
+        // the permit even if success races the wait below.
         let startup_ready =
             (has_startup && !target.seed_started && container.readiness_probe.is_some())
                 .then(|| Arc::new(Notify::new()));
@@ -1697,6 +1816,8 @@ struct Worker<R> {
     timing: ProbeTiming,
     handler: ResolvedHandler,
     has_startup: bool,
+    /// Signalled by the startup worker when its probe succeeds; the
+    /// readiness worker then probes without waiting out its period.
     startup_ready: Option<Arc<Notify>>,
 }
 
@@ -1756,7 +1877,7 @@ impl<R: PodRuntime> Worker<R> {
         }
     }
 
-    fn emit(&self, result: bool, transition: bool, message: String) {
+    fn emit(&self, result: bool, transition: bool, message: String, warning: bool) {
         // Bounded: a full queue only drops the event; the pod worker's periodic
         // resync still observes the stored result.
         let _dropped = self
@@ -1769,6 +1890,7 @@ impl<R: PodRuntime> Worker<R> {
                 result,
                 transition,
                 message,
+                warning,
             })
             .is_err();
     }
@@ -1836,13 +1958,17 @@ impl<R: PodRuntime> Worker<R> {
                 };
                 let transition = decided.is_some_and(|v| self.set(v));
                 let current = decided.or_else(|| self.get(self.kind)).unwrap_or(false);
-                if (!out.ok && !early) || transition {
-                    let msg = if out.ok || early {
+                if (!out.ok && !early) || out.warning || transition {
+                    // Upstream `prober.runProbe`: "<Kind> probe warning: …"
+                    // (`ProbeWarning`) / "<Kind> probe failed: …" (`Unhealthy`).
+                    let msg = if out.warning {
+                        format!("{} probe warning: {}", self.kind.label(), out.message)
+                    } else if out.ok || early {
                         String::new()
                     } else {
                         format!("{} probe failed: {}", self.kind.label(), out.message)
                     };
-                    self.emit(current, transition, msg);
+                    self.emit(current, transition, msg, out.warning);
                 }
                 // A succeeded startup probe never runs again; a failed
                 // liveness / startup probe holds until the container restarts.

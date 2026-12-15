@@ -35,6 +35,11 @@ pub enum ErrorKind {
     Timeout,
     /// The kubelet is shutting down.
     Shutdown,
+    /// The runtime refused a container start because it needs the device
+    /// cgroup (a non-privileged `hostPath` device bind) and the device
+    /// program could not be attached (F-301):
+    /// [`crate::events::reason::DEVICE_CGROUP_UNAVAILABLE`].
+    DeviceCgroupUnavailable,
 }
 
 impl ErrorKind {
@@ -55,6 +60,7 @@ impl ErrorKind {
             Self::Unsupported => "unsupported",
             Self::Timeout => "timeout",
             Self::Shutdown => "shutdown",
+            Self::DeviceCgroupUnavailable => "device-cgroup-unavailable",
         }
     }
 }

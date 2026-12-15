@@ -1814,6 +1814,9 @@ mod extension {
 // PDB-Aware DefaultPreemption
 // ============================================================================
 
+#[path = "suite/prop_invariants.rs"]
+mod prop_invariants;
+
 mod preemption_tests {
     use super::*;
     use rk_scheduler_core::{

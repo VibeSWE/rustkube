@@ -80,8 +80,9 @@ def errors(argv: list[str]) -> list[str]:
 
 def source_flags(path: Path, *, stop_at_tests: bool = True) -> set[str]:
     text = path.read_text(encoding="utf-8")
-    if stop_at_tests and "#[cfg(test)]" in text:
-        text = text.split("#[cfg(test)]", 1)[0]
+    if stop_at_tests:
+        # The test module, not a lone `#[cfg(test)]` item earlier in the file.
+        text = re.split(r"#\[cfg\(test\)\]\s*mod tests\b", text, maxsplit=1)[0]
     return set(re.findall(r'"(--[a-z0-9][a-z0-9-]*)"', text))
 
 
@@ -279,6 +280,13 @@ class FlagsMatchShippedBinaries(unittest.TestCase):
 class Rendering(unittest.TestCase):
     def setUp(self):
         self.p = plan()
+
+    def test_local_csi_is_opt_in(self):
+        self.assertIn("--no-local-csi", t.server_argv(self.p))
+        self.p.local_csi = True
+        argv = t.server_argv(self.p)
+        self.assertNotIn("--no-local-csi", argv)
+        self.assertEqual(argv[:4], ["/opt/rk/bin/rustkube-server-single", "server", "--single-node", "--spawn-runtime"])
 
     def test_server_argv_values(self):
         argv = t.server_argv(self.p)
@@ -532,6 +540,53 @@ class Rendering(unittest.TestCase):
         with self.assertRaises(t.HarnessError):
             t.systemd_run_argv("k3s.service", ["/bin/x"], "/w/l", "/w", "d")
 
+    def test_server_kill_mode_matches_installed_service(self):
+        argv = t.server_argv(plan())
+        self.assertIn("--stop-runtime-on-exit", argv)  # the default harness argv keeps the transient path
+        self.assertEqual(t.server_kill_mode(argv), "control-group")
+        self.assertEqual(t.server_kill_mode([a for a in argv if a != "--stop-runtime-on-exit"]), "process")
+        self.assertEqual(t.server_kill_mode(t.agent_argv(plan())), "control-group")
+
+    def test_unit_file_text(self):
+        txt = t.unit_file_text(["/opt/b/rustkube-server-single", "server", "--spawn-runtime"], "/w/s.log", "/w", "rk two-node abc server", {"RK_MVCC_STATS_SECS": "10"}, "process")
+        self.assertIn("ExecStart=/opt/b/rustkube-server-single server --spawn-runtime\n", txt)
+        self.assertIn("KillMode=process\n", txt)
+        self.assertIn("StandardOutput=append:/w/s.log\n", txt)
+        self.assertIn("Environment=RUST_LOG=info\n", txt)
+        self.assertIn("Environment=RK_MVCC_STATS_SECS=10\n", txt)
+        for bad_argv in (["/x", "a b"], ["/x", "%n"], ["/x", "$HOME"], ["/x", "a;b"], ["/x", 'a"b']):
+            with self.assertRaises(t.HarnessError):
+                t.unit_file_text(bad_argv, "/l", "/w", "d", None, "process")
+        with self.assertRaises(t.HarnessError):
+            t.unit_file_text(["/x"], "/l", "/w", "d", None, "mixed")
+        with self.assertRaises(t.HarnessError):
+            t._unit_file("k3s.service")
+
+    def test_start_unit_path_selection(self):
+        calls = []
+        orig = (t.sh, t.UNIT_FILE_DIR, t.unit_state)
+        with tempfile.TemporaryDirectory() as d:
+            try:
+                t.sh = lambda argv, timeout=None: (calls.append(argv), (0, "", ""))[1]
+                t.UNIT_FILE_DIR = d
+                u = "rk2n-abcd1234-server-server.service"
+                argv = t.server_argv(plan())
+                t._start_unit(u, argv, "/w/l", "/w", "desc")
+                self.assertEqual(calls[-1][0], "systemd-run")  # default argv: transient, unchanged
+                self.assertFalse(os.path.exists(os.path.join(d, u)))
+                t._start_unit(u, [a for a in argv if a != "--stop-runtime-on-exit"], "/w/l", "/w", "desc")
+                self.assertEqual(calls[-1], ["systemctl", "start", u])
+                self.assertIn("KillMode=process\n", open(os.path.join(d, u)).read())
+                t._start_unit(u, argv, "/w/l", "/w", "desc")  # unit file exists: stays a unit file, control-group
+                self.assertEqual(calls[-1], ["systemctl", "start", u])
+                self.assertIn("KillMode=control-group\n", open(os.path.join(d, u)).read())
+                t.unit_state = lambda unit: ("loaded", "inactive")
+                self.assertIn("unit file removed", t._stop_unit(u))
+                self.assertFalse(os.path.exists(os.path.join(d, u)))
+                self.assertIn(["systemctl", "kill", "--kill-whom=all", "--signal=SIGKILL", u], calls)
+            finally:
+                t.sh, t.UNIT_FILE_DIR, t.unit_state = orig
+
     def test_mvcc_stats_env_is_opt_in_and_server_only(self):
         u = "rk2n-abcd1234-server-server.service"
         self.assertEqual(t.server_env(plan()), {})
@@ -685,6 +740,9 @@ class NodeParsers(unittest.TestCase):
         self.assertFalse(t.route_is_direct([], "eth0")[0])
 
     def test_proxy_table_and_route_ownership(self):
+        self.assertTrue(t.nft_table_listed("table inet rustkube_netpol\n", t.NETPOL_TABLE))
+        self.assertFalse(t.nft_table_listed("table inet rustkube_netpol_x\n", t.NETPOL_TABLE))
+        self.assertEqual([k for _, k in t.RUN_TABLES], ["owns_proxy_table", "owns_netpol_table"])
         self.assertTrue(t.proxy_table_listed("table ip filter\ntable inet rustkube_proxy\n"))
         self.assertFalse(t.proxy_table_listed("table inet rustkube_proxy_x\ntable ip nat\n"))
         self.assertTrue(t.our_route_present([{"dst": "10.247.1.0/24", "protocol": "247"}], "10.247.1.0/24"))
@@ -814,14 +872,15 @@ class Teardown(unittest.TestCase):
         (cg / "pod-x").mkdir(parents=True)
         calls: list[list[str]] = []
         routes = {"present": True}
-        tables = {"present": True}
+        # F-274: both node-network tables a run leaves behind when its processes are killed.
+        tables = {"present": {"inet rustkube_proxy", "inet rustkube_netpol"}}
 
         def fake_sh(argv, **kw):
             calls.append(list(argv))
             if argv[:3] == ["nft", "list", "tables"]:
-                return 0, ("table inet rustkube_proxy\n" if tables["present"] else "table ip filter\n"), ""
+                return 0, "".join(f"table {x}\n" for x in ["ip filter", *sorted(tables["present"])]), ""
             if argv[:3] == ["nft", "delete", "table"]:
-                tables["present"] = False
+                tables["present"].discard(" ".join(argv[3:5]))
                 return 0, "", ""
             if argv[:4] == ["ip", "-j", "route", "show"]:
                 return 0, json.dumps([{"dst": argv[4], "protocol": "247"}] if routes["present"] else []), ""
@@ -851,11 +910,16 @@ class Teardown(unittest.TestCase):
             return res, calls, os.path.exists(wd), cg.exists(), tables
 
     def test_full_teardown_owned(self):
-        res, calls, wd_left, cg_left, tables = self.run_teardown({"run_id": "abcd1234", "role": "agent", "owns_proxy_table": True})
+        res, calls, wd_left, cg_left, tables = self.run_teardown(
+            {"run_id": "abcd1234", "role": "agent", "owns_proxy_table": True, "owns_netpol_table": True}
+        )
         self.assertTrue(res["ok"], res)
         self.assertFalse(wd_left)
         self.assertFalse(cg_left)
         self.assertIn(["nft", "delete", "table", "inet", "rustkube_proxy"], calls)
+        # F-274: the netpol table goes too, or the next run's node (a new name) is refused by it.
+        self.assertIn(["nft", "delete", "table", "inet", "rustkube_netpol"], calls)
+        self.assertEqual(tables["present"], set())
         self.assertIn(["ip", "route", "del", "10.247.0.0/24", "proto", "247"], calls)  # agent deletes its route to A's pods
         self.assertEqual(list(res["steps"]), t.teardown_steps("agent"))
 
@@ -866,6 +930,16 @@ class Teardown(unittest.TestCase):
         self.assertIn("kept", res["steps"]["nft-table"])
         res, calls, *_ = self.run_teardown(None)  # no state at all: never delete
         self.assertNotIn(["nft", "delete", "table", "inet", "rustkube_proxy"], calls)
+        self.assertNotIn(["nft", "delete", "table", "inet", "rustkube_netpol"], calls)
+
+    def test_netpol_table_deleted_only_with_ownership_record(self):
+        # F-274: a state file without the record (an older run) keeps the netpol table and says so.
+        res, calls, *_ = self.run_teardown({"run_id": "abcd1234", "role": "agent", "owns_proxy_table": True})
+        self.assertIn(["nft", "delete", "table", "inet", "rustkube_proxy"], calls)
+        self.assertNotIn(["nft", "delete", "table", "inet", "rustkube_netpol"], calls)
+        self.assertFalse(res["ok"])
+        self.assertIn("inet rustkube_netpol: kept", res["steps"]["nft-table"])
+        self.assertTrue(any("rustkube_netpol exists but this run has no ownership record" in x for x in res["problems"]))
 
     def test_recorded_plan_cidrs_win(self):
         with tempfile.TemporaryDirectory() as d:
@@ -881,7 +955,7 @@ class Teardown(unittest.TestCase):
 
     def test_lingering_mount_keeps_workdir(self):
         with tempfile.TemporaryDirectory() as d:
-            p, role, wd, cg, calls, patches, _ = self._sandbox(d, {"run_id": "abcd1234", "role": "agent", "owns_proxy_table": True})
+            p, role, wd, cg, calls, patches, _ = self._sandbox(d, {"run_id": "abcd1234", "role": "agent", "owns_proxy_table": True, "owns_netpol_table": True})
             stuck = wd + "/agent-data/kubelet/pods"
             patches[3] = mock.patch.object(t, "read_mountinfo", side_effect=lambda: Mounts.mi(stuck))
             with contextlib.ExitStack() as st:

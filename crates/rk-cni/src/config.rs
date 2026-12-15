@@ -68,7 +68,8 @@ impl PluginConfig {
 /// Normalized CNI network configuration list (from `.conflist`, `.conf`, or `.json`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct NetworkConfigList {
-    /// Selected CNI specification version (`"1.0.0"` or `"1.1.0"`).
+    /// Selected CNI specification version (the highest offered one of
+    /// [`CniVersion::SUPPORTED`]: 0.1.0 – 1.1.0, F-280).
     pub cni_version: String,
     /// Optional CNI 1.1.0 `cniVersions` array for multi-version negotiation with plugins.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -130,7 +131,8 @@ fn parse_config_versions(obj: &Map<String, Value>) -> Result<(String, Vec<String
 
     // Evaluate the union of `cniVersion` and `cniVersions` per the CNI spec so
     // backwards-compatible configs like `cniVersion: "0.4.0"` + `cniVersions: ["1.1.0"]`
-    // select the highest supported CNI 1.x version instead of being rejected.
+    // select the highest supported version (F-280: every version upstream
+    // `libcni` accepts, 0.1.0 – 1.1.0, so stock flannel's `0.3.1` loads).
     let mut offered_versions = Vec::new();
     if let Some(ver_str) = explicit_version {
         let _: CniVersion = ver_str.parse()?;
@@ -162,7 +164,7 @@ fn parse_config_versions(obj: &Map<String, Value>) -> Result<(String, Vec<String
     let mut best: Option<(CniVersion, String)> = None;
     for v_str in &offered_versions {
         let parsed: CniVersion = v_str.parse()?;
-        if parsed.is_cni_1x() {
+        if parsed.is_supported() {
             let replace = match &best {
                 Some((cur, _)) => parsed > *cur,
                 None => true,
@@ -174,7 +176,7 @@ fn parse_config_versions(obj: &Map<String, Value>) -> Result<(String, Vec<String
     }
     let Some((_, cni_version)) = best else {
         return Err(CniError::new(CniErrorKind::UnsupportedVersion {
-            required: "1.0.0 or 1.1.0".to_string(),
+            required: CniVersion::SUPPORTED_TEXT.to_string(),
             found: offered_versions.join(", "),
         }));
     };
@@ -260,19 +262,19 @@ impl NetworkConfigList {
         })
     }
 
-    /// Return all supported CNI 1.x candidate versions from the union of
-    /// `cniVersion` and `cniVersions`, sorted from highest to lowest.
+    /// Return all supported ([`CniVersion::SUPPORTED`]) candidate versions from
+    /// the union of `cniVersion` and `cniVersions`, sorted from highest to lowest.
     pub fn candidate_versions(&self) -> Result<Vec<CniVersion>, CniError> {
         let mut versions = Vec::new();
         for v in &self.cni_versions {
             let parsed: CniVersion = v.parse()?;
-            if parsed.is_cni_1x() && !versions.contains(&parsed) {
+            if parsed.is_supported() && !versions.contains(&parsed) {
                 versions.push(parsed);
             }
         }
         if !self.cni_version.trim().is_empty() {
             let primary = self.parsed_version()?;
-            if primary.is_cni_1x() && !versions.contains(&primary) {
+            if primary.is_supported() && !versions.contains(&primary) {
                 versions.push(primary);
             }
         }
@@ -320,9 +322,7 @@ impl NetworkConfigList {
         obj.remove("cni.dev/attachments");
 
         if let Some(prev) = prev_result {
-            let val = serde_json::to_value(prev)
-                .map_err(|e| CniError::json("serialize prevResult", e))?;
-            obj.insert("prevResult".to_string(), val);
+            obj.insert("prevResult".to_string(), prev.to_prev_result()?);
         }
 
         if let Some(rc) = runtime_config {
@@ -718,7 +718,10 @@ mod tests {
         assert_eq!(list.cni_version, "1.1.0");
         assert_eq!(list.cni_versions, vec!["0.4.0", "1.0.0", "1.1.0"]);
         let cands = list.candidate_versions().unwrap();
-        assert_eq!(cands, vec![CniVersion::V1_1_0, CniVersion::V1_0_0]);
+        assert_eq!(
+            cands,
+            vec![CniVersion::V1_1_0, CniVersion::V1_0_0, CniVersion::V0_4_0]
+        );
 
         let bytes = list
             .build_plugin_stdin(&list.plugins[0], None, None, None)
@@ -738,7 +741,10 @@ mod tests {
         }"#;
         let list = NetworkConfigList::from_json_str(raw, true).unwrap();
         assert_eq!(list.cni_version, "1.1.0");
-        assert_eq!(list.candidate_versions().unwrap(), vec![CniVersion::V1_1_0]);
+        assert_eq!(
+            list.candidate_versions().unwrap(),
+            vec![CniVersion::V1_1_0, CniVersion::V0_4_0]
+        );
 
         let bytes = list
             .build_plugin_stdin(&list.plugins[0], None, None, None)
@@ -758,20 +764,123 @@ mod tests {
         assert_eq!(both_list.cni_version, "1.1.0");
         assert_eq!(
             both_list.candidate_versions().unwrap(),
-            vec![CniVersion::V1_1_0, CniVersion::V1_0_0]
+            vec![CniVersion::V1_1_0, CniVersion::V1_0_0, CniVersion::V0_4_0]
         );
 
-        // Union with no 1.x version is still rejected.
-        let unsupported = r#"{
+        // F-280: a union of 0.x versions runs at its highest one.
+        let old = r#"{
             "cniVersion": "0.4.0",
             "cniVersions": ["0.3.1"],
             "name": "old-net",
             "plugins": [{ "type": "loopback" }]
         }"#;
-        let err = NetworkConfigList::from_json_str(unsupported, true).unwrap_err();
-        assert!(matches!(
-            err.kind(),
-            CniErrorKind::UnsupportedVersion { .. }
-        ));
+        let old = NetworkConfigList::from_json_str(old, true).unwrap();
+        assert_eq!(old.cni_version, "0.4.0");
+        assert_eq!(
+            old.candidate_versions().unwrap(),
+            vec![CniVersion::V0_4_0, CniVersion::V0_3_1]
+        );
+
+        // A version upstream libcni does not know is still rejected.
+        for v in ["0.5.0", "0.3.2", "1.2.0", "2.0.0"] {
+            let unsupported = format!(
+                r#"{{"cniVersion":"{v}","name":"new-net","plugins":[{{"type":"loopback"}}]}}"#
+            );
+            let err = NetworkConfigList::from_json_str(&unsupported, true).unwrap_err();
+            assert!(
+                matches!(err.kind(), CniErrorKind::UnsupportedVersion { .. }),
+                "{v}: {err}"
+            );
+        }
+    }
+
+    /// F-280: stock 0.x configs (flannel's 0.3.1 conflist, bridge / host-local
+    /// conflists at 0.3.0 and 0.4.0, and 0.1.0 / 0.2.0 single-plugin
+    /// `.conf` files) load at their own version and are picked as the
+    /// default network ahead of a later 1.x file. Before F-280 every one was
+    /// rejected (`UnsupportedVersion`) and discovery fell through to
+    /// `20-later.conflist`.
+    #[test]
+    fn f280_stock_0x_configs_load_and_are_selected() {
+        let flannel = r#"{"name":"cbr0","cniVersion":"0.3.1","plugins":[{"type":"flannel","delegate":{"hairpinMode":true,"isDefaultGateway":true}},{"type":"portmap","capabilities":{"portMappings":true}}]}"#;
+        let bridge = |v: &str| {
+            format!(
+                r#"{{"cniVersion":"{v}","name":"containerd-net","plugins":[{{"type":"bridge","bridge":"cni0","isGateway":true,"ipMasq":true,"promiscMode":true,"ipam":{{"type":"host-local","ranges":[[{{"subnet":"10.88.0.0/16"}}]],"routes":[{{"dst":"0.0.0.0/0"}}]}}}},{{"type":"portmap","capabilities":{{"portMappings":true}}}}]}}"#
+            )
+        };
+        let single = |v: &str| {
+            format!(
+                r#"{{"cniVersion":"{v}","name":"mynet","type":"bridge","bridge":"cni0","isGateway":true,"ipMasq":true,"ipam":{{"type":"host-local","subnet":"10.22.0.0/16","routes":[{{"dst":"0.0.0.0/0"}}]}}}}"#
+            )
+        };
+        let cases = [
+            (
+                "10-flannel.conflist",
+                flannel.to_owned(),
+                "0.3.1",
+                "cbr0",
+                2,
+            ),
+            (
+                "10-bridge.conflist",
+                bridge("0.3.0"),
+                "0.3.0",
+                "containerd-net",
+                2,
+            ),
+            (
+                "10-bridge.conflist",
+                bridge("0.3.1"),
+                "0.3.1",
+                "containerd-net",
+                2,
+            ),
+            (
+                "10-bridge.conflist",
+                bridge("0.4.0"),
+                "0.4.0",
+                "containerd-net",
+                2,
+            ),
+            ("10-mynet.conf", single("0.2.0"), "0.2.0", "mynet", 1),
+            ("10-mynet.conf", single("0.1.0"), "0.1.0", "mynet", 1),
+        ];
+        for (file, raw, version, name, plugins) in cases {
+            let dir = temp_dir("f280");
+            fs::write(dir.join(file), &raw).unwrap();
+            fs::write(
+                dir.join("20-later.conflist"),
+                r#"{"cniVersion":"1.0.0","name":"later","plugins":[{"type":"loopback"}]}"#,
+            )
+            .unwrap();
+            for got in [
+                discover_default_network(&dir).unwrap(),
+                discover_default_network_strict(&dir).unwrap(),
+            ] {
+                assert_eq!(
+                    (
+                        got.cni_version.as_str(),
+                        got.name.as_str(),
+                        got.plugins.len()
+                    ),
+                    (version, name, plugins),
+                    "{file} at {version}"
+                );
+                assert_eq!(
+                    got.candidate_versions().unwrap(),
+                    vec![version.parse::<CniVersion>().unwrap()]
+                );
+                let stdin: Value = serde_json::from_slice(
+                    &got.build_plugin_stdin(&got.plugins[0], None, None, None)
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(
+                    stdin["cniVersion"], version,
+                    "{file}: the plugin sees its version"
+                );
+            }
+            fs::remove_dir_all(&dir).unwrap();
+        }
     }
 }

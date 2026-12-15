@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::cli::{Command, USAGE, parse_args};
 use crate::diagnose::{self, Context, HostFacts, OutputOptions};
 #[cfg(unix)]
-use crate::managed_rt::{ManagedRuntime, READY_TIMEOUT};
+use crate::managed_rt::{CpuController, ManagedRuntime, READY_TIMEOUT};
 use crate::store_repair::{StoreDeleteKeyConfig, delete_key};
 use crate::{ControlPlaneServer, ErrorCode, ErrorKind, ServerConfig, ServerError};
 use rk_informer::ShutdownController;
@@ -94,6 +94,16 @@ async fn wait_for_signal() {
     let _ignored = tokio::signal::ctrl_c().await;
 }
 
+/// Fatal unless `--no-preflight` (the preflight's opt-out) was given.
+#[cfg(unix)]
+fn cpu_controller_policy(opts: OutputOptions) -> CpuController {
+    if opts.skip_preflight {
+        CpuController::WarnIfUnavailable
+    } else {
+        CpuController::Require
+    }
+}
+
 /// `--spawn-runtime`: spawns the server-owned `rustkube-anchor` + `rustkube-rt`
 /// and waits for OUR rt to serve `rt.sock` (cancellable by SIGINT/SIGTERM).
 /// `Ok(None)` when the runtime is supervised externally.
@@ -108,16 +118,35 @@ async fn start_managed_runtime(
     };
     // F-128: adopting may wait (bounded, `managed_rt::ADOPT_WAIT`) for a
     // recorded runtime that is respawning its rt: never on a runtime thread.
-    let (spawn_cfg, spawn_m) = (cfg.clone(), m.clone());
-    let spawned = tokio::task::spawn_blocking(move || ManagedRuntime::spawn(&spawn_cfg, &spawn_m))
-        .await
-        .unwrap_or_else(|e| {
-            Err(crate::ServerError::new(
-                crate::ErrorKind::Server,
-                format!("managed runtime start task: {e}"),
-            ))
-        });
+    // A runtime cgroup without the `cpu` controller fails every pod with a
+    // CPU request or limit while the node looks healthy: fatal unless the
+    // host checks were skipped (`--no-preflight`), then reported once here.
+    let (spawn_cfg, spawn_m, cpu) = (cfg.clone(), m.clone(), cpu_controller_policy(opts));
+    let spawned =
+        tokio::task::spawn_blocking(move || ManagedRuntime::spawn_with(&spawn_cfg, &spawn_m, cpu))
+            .await
+            .unwrap_or_else(|e| {
+                Err(crate::ServerError::new(
+                    crate::ErrorKind::Server,
+                    format!("managed runtime start task: {e}"),
+                ))
+            });
     let mut rt = spawned.map_err(|e| report(&e, "start managed runtime", Some(cfg), opts))?;
+    if let Some(e) = rt.cpu_warning() {
+        let ctx = Context {
+            action: "start managed runtime",
+            cfg: Some(cfg),
+            facts: HostFacts::probe(),
+        };
+        let mut d = diagnose::diagnose(e, &ctx);
+        d.severity = diagnose::Severity::Warning;
+        write_stderr(&diagnose::render(
+            core::slice::from_ref(&d),
+            "start managed runtime",
+            "server",
+            opts,
+        ));
+    }
     // R4 P1-1: what crash recovery of a predecessor did (its subtree and
     // every socket-LB pin directory released).
     if let Some(recovery) = rt.recovery() {
@@ -177,6 +206,32 @@ fn runtime_exit(stop_on_exit: bool, runtime_failed: bool) -> RuntimeExit {
         RuntimeExit::Stop
     } else {
         RuntimeExit::Detach
+    }
+}
+
+/// RC16FC-07-A2-3: whether a failed start must retire the Service proxy
+/// table it kept: only when the managed runtime stops with it (asked by
+/// `--stop-runtime-on-exit`, or its anchor died); a detached runtime keeps
+/// its pods and their Service forwarding.
+#[cfg(target_os = "linux")]
+fn failed_start_retires_proxy_table(exit: RuntimeExit) -> bool {
+    exit == RuntimeExit::Stop
+}
+
+/// [`crate::addons::retire_kept_proxy_table`] after a failed start whose
+/// runtime stopped; a failure is reported (the table then stays until the
+/// next start or `rustkube uninstall`), never fatal on top of the start
+/// error.
+#[cfg(target_os = "linux")]
+fn retire_proxy_table_after_failed_start(data_dir: &std::path::Path) {
+    match crate::addons::retire_kept_proxy_table(data_dir) {
+        Ok(crate::proxy_owner::Retired::Deleted) => write_stdout(
+            "rustkube-server-single: removed the Service proxy table with the stopped runtime\n",
+        ),
+        Ok(_) => {}
+        Err(e) => write_stderr(&format!(
+            "error: remove the Service proxy table after the runtime stopped: {e}\n"
+        )),
     }
 }
 
@@ -263,6 +318,12 @@ fn supervise_anchor(
         ctl.shutdown();
     })))
 }
+
+/// Printed once ready when a non-root `server` defaulted to control plane only.
+pub(crate) const UNPRIVILEGED_NOTE: &str = "\
+note: not running as root, so this host runs the control plane only: no node, and pods stay Pending until a node joins
+note: for a node on this host run `sudo rustkube server`; `--no-agent` picks control plane only explicitly and hides this note
+";
 
 /// Runs `server --single-node` until SIGINT/SIGTERM (or a managed-runtime
 /// failure) and returns the process exit code.
@@ -383,6 +444,13 @@ async fn run_single_node(mut cfg: Box<crate::ServerConfig>, opts: OutputOptions)
             if let Some(rt) = managed_rt.take() {
                 let exit = runtime_exit(stop_on_exit, runtime_failed.load(Ordering::SeqCst));
                 let _failed = release_managed_runtime(rt, exit).await;
+                // RC16FC-07-A2-3: the failed start kept the proxy table for
+                // pods the runtime keeps; when the runtime stops instead
+                // (asked, or its anchor died), the table goes with them.
+                #[cfg(target_os = "linux")]
+                if failed_start_retires_proxy_table(exit) {
+                    retire_proxy_table_after_failed_start(&diag_cfg.data_dir);
+                }
             }
             if runtime_failed.load(Ordering::SeqCst) {
                 write_stderr(&format!(
@@ -425,15 +493,30 @@ async fn run_single_node(mut cfg: Box<crate::ServerConfig>, opts: OutputOptions)
         },
         handle.kubeconfig_path().display(),
     ));
+    if diag_cfg.unprivileged_control_plane {
+        write_stdout(UNPRIVILEGED_NOTE);
+    }
     if handle.is_ready() && handle.raft_addr().is_none() {
         write_stdout(&format!(
             "next: export KUBECONFIG={} && kubectl get nodes\n",
             handle.kubeconfig_path().display()
         ));
     }
+    // Graceful node shutdown (logind `PrepareForShutdown`): with a managed
+    // runtime the drained server stops for good (below); otherwise the
+    // kubelet releases the lock itself and the server keeps serving.
+    let node_shutdown = handle.node_shutdown().cloned();
+    let host_shutdown = handle.host_shutdown().cloned();
+    let node_shutdown_log = node_shutdown.clone().map(log_node_shutdown);
     let mut run_sig = shutdown_ctl.signal();
-    run_sig.cancelled().await;
-    signal_task.abort();
+    #[cfg(unix)]
+    let managed = managed_rt.is_some();
+    #[cfg(not(unix))]
+    let managed = false;
+    let cause = wait_for_stop(&mut run_sig, node_shutdown.clone().filter(|_| managed)).await;
+    if cause == StopCause::Signal {
+        signal_task.abort();
+    }
     // Stop watching BEFORE the orderly stop (an anchor exit from
     // here on is ours, not a failure).
     #[cfg(unix)]
@@ -447,7 +530,13 @@ async fn run_single_node(mut cfg: Box<crate::ServerConfig>, opts: OutputOptions)
     // first tears every pod sandbox down (CNI DEL, netns, overlay) while rt
     // and CNI are still up; Pod objects stay in the API.
     let mut failed = runtime_failed.load(Ordering::SeqCst);
-    let exit = runtime_exit(stop_on_exit, failed);
+    // Once the host announced its shutdown the runtime is stopped for good
+    // (pods first), so systemd's final sweep finds nothing; a plain stop,
+    // restart or upgrade never gets here.
+    let node_down = node_shutdown
+        .as_ref()
+        .is_some_and(rk_kubelet::node_shutdown::NodeShutdownHandle::started);
+    let exit = runtime_exit(stop_on_exit || node_down, failed);
     #[cfg(unix)]
     let teardown = managed_rt.is_some() && exit == RuntimeExit::Stop && !stop_on_exit;
     #[cfg(not(unix))]
@@ -463,16 +552,131 @@ async fn run_single_node(mut cfg: Box<crate::ServerConfig>, opts: OutputOptions)
             failed = true;
         }
     }
+    if let Some(log) = node_shutdown_log {
+        log.abort();
+    }
+    // Only now may the host go down.
+    if node_down && node_shutdown.as_ref().is_some_and(|ns| ns.lock().release()) {
+        write_stdout("rustkube-server-single node-shutdown: released the logind delay lock\n");
+    }
+    let mut ok = true;
     if let Err(e) = res {
         write_stderr(&format!("error: shutdown failed: {e}\n"));
-        return ExitCode::FAILURE;
-    }
-    if failed {
+        ok = false;
+    } else if failed {
         write_stderr("rustkube-server-single stopped after a managed runtime failure\n");
+        ok = false;
+    }
+    // Once the host announced its shutdown, stay up (stopped) until systemd
+    // stops this unit as part of it, on the failure paths too (S-22): an
+    // exit now could have `Restart=always` bring a fresh server (and
+    // runtime) up on a host that is going down. A cancelled shutdown ends
+    // the wait (F-179): exit non-zero so systemd brings the server back.
+    if cause == StopCause::NodeShutdown || node_down {
+        write_stdout(
+            "rustkube-server-single stopped for the node shutdown; waiting for SIGTERM \
+             (exits so systemd restarts it if the host cancels the shutdown)\n",
+        );
+        let end = wait_after_node_shutdown(&mut run_sig, host_shutdown).await;
+        signal_task.abort();
+        if end == AfterNodeShutdown::Cancelled {
+            write_stderr(
+                "rustkube-server-single: the host shutdown was cancelled after the drain; \
+                 exiting so systemd restarts the server and its runtime\n",
+            );
+            return ExitCode::FAILURE;
+        }
+    }
+    if !ok {
         return ExitCode::FAILURE;
     }
     write_stdout("rustkube-server-single stopped\n");
     ExitCode::SUCCESS
+}
+
+/// How the wait of a server stopped for a node shutdown ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AfterNodeShutdown {
+    /// SIGTERM / SIGINT: systemd stops the unit as part of the shutdown.
+    Signal,
+    /// The host called the shutdown off (`PrepareForShutdown(false)`).
+    Cancelled,
+}
+
+/// Waits, after the stop for a node shutdown, until systemd stops this unit
+/// or the host cancels the shutdown (`host`, F-179; a SIGTERM wins a tie).
+async fn wait_after_node_shutdown(
+    run_sig: &mut rk_informer::ShutdownSignal,
+    host: Option<crate::host_shutdown::HostShutdownWatch>,
+) -> AfterNodeShutdown {
+    let Some(mut host) = host else {
+        run_sig.cancelled().await;
+        return AfterNodeShutdown::Signal;
+    };
+    tokio::select! {
+        biased;
+        () = run_sig.cancelled() => AfterNodeShutdown::Signal,
+        () = host.cancelled() => AfterNodeShutdown::Cancelled,
+    }
+}
+
+/// Why the server stops.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StopCause {
+    /// SIGTERM / SIGINT (or a fatal runtime failure).
+    Signal,
+    /// The host's shutdown drained every pod (managed runtime only).
+    NodeShutdown,
+}
+
+/// Waits for a stop signal or, when `node_shutdown` is given, a drained
+/// node shutdown.
+async fn wait_for_stop(
+    run_sig: &mut rk_informer::ShutdownSignal,
+    node_shutdown: Option<rk_kubelet::node_shutdown::NodeShutdownHandle>,
+) -> StopCause {
+    let Some(mut ns) = node_shutdown else {
+        run_sig.cancelled().await;
+        return StopCause::Signal;
+    };
+    tokio::select! {
+        () = run_sig.cancelled() => StopCause::Signal,
+        () = ns.drained() => StopCause::NodeShutdown,
+    }
+}
+
+/// One stdout line per graceful-node-shutdown phase.
+fn node_shutdown_line(p: &rk_kubelet::node_shutdown::NodeShutdownPhase) -> Option<String> {
+    use rk_kubelet::node_shutdown::NodeShutdownPhase as P;
+    let what = match p {
+        P::Starting => return None,
+        P::Unavailable(why) => format!("off: {why}"),
+        P::Armed(detail) => format!("armed: {detail}"),
+        P::ShuttingDown => "host shutdown announced: Node NotReady, terminating pods".to_owned(),
+        P::Drained => "every pod group handled".to_owned(),
+    };
+    Some(format!("rustkube-server-single node-shutdown: {what}\n"))
+}
+
+/// Prints each phase change until the manager stops.
+fn log_node_shutdown(
+    mut ns: rk_kubelet::node_shutdown::NodeShutdownHandle,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut last = None;
+        loop {
+            let phase = ns.phase();
+            if last.as_ref() != Some(&phase) {
+                if let Some(line) = node_shutdown_line(&phase) {
+                    write_stdout(&line);
+                }
+                last = Some(phase);
+            }
+            if ns.changed().await.is_none() {
+                return;
+            }
+        }
+    })
 }
 
 /// `server --ha-voter`: serve one durable `rk-raft-store-ha` voter until
@@ -624,7 +828,6 @@ fn install_heap_trim_hook() {
 /// Maximum blocking worker threads for synchronous OCI/volume/WAL operations
 /// (matches the standalone agent to avoid `spawn_blocking` starvation).
 const MAX_BLOCKING_THREADS: usize = 32;
-
 fn build_runtime(workers: usize) -> Result<tokio::runtime::Runtime, ExitCode> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
@@ -702,6 +905,8 @@ pub fn run(args: &[String]) -> ExitCode {
             write_stdout(USAGE);
             #[cfg(feature = "cri")]
             write_stdout(crate::cli::CRI_USAGE);
+            #[cfg(feature = "ha-fault-hooks")]
+            write_stdout(crate::cli::FAULT_USAGE);
             ExitCode::SUCCESS
         }
         Command::Version => {
@@ -847,13 +1052,109 @@ fn run_preflight(cfg: &crate::ServerConfig) -> ExitCode {
 mod tests {
     use super::*;
 
+    /// F-179 (Savant S-21): after the server stopped for a drained node
+    /// shutdown (kubelet, pods and managed runtime stopped, the kubelet's
+    /// node-shutdown manager gone), a later `PrepareForShutdown(false)` must
+    /// end the wait: the process then exits non-zero and `Restart=always`
+    /// brings the server back. A re-announced shutdown is no cancel, and a
+    /// SIGTERM still ends the wait as before.
+    #[tokio::test]
+    async fn f179_cancel_after_the_drained_stop_ends_the_wait() {
+        use rk_kubelet::node_shutdown::{ChannelShutdownSource, InhibitLock};
+        use std::time::Duration;
+        let (source, tx) = ChannelShutdownSource::pair();
+        let (mut manager_source, host) = crate::host_shutdown::tee(Box::new(source));
+        manager_source
+            .inhibit(&InhibitLock::default())
+            .await
+            .unwrap();
+        tx.send(true).await.unwrap();
+        assert_eq!(manager_source.next().await, Some(true));
+        drop(manager_source); // the kubelet stopped with the server
+        let ctl = ShutdownController::new();
+        let mut run_sig = ctl.signal();
+        tx.send(false).await.unwrap();
+        let end = tokio::time::timeout(
+            Duration::from_secs(10),
+            wait_after_node_shutdown(&mut run_sig, Some(host.clone())),
+        )
+        .await;
+        assert_eq!(
+            end.ok(),
+            Some(AfterNodeShutdown::Cancelled),
+            "a cancelled host shutdown left the stopped server waiting for SIGTERM"
+        );
+
+        tx.send(true).await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while host.state() != crate::host_shutdown::HostShutdown::Announced {
+            assert!(tokio::time::Instant::now() < deadline, "re-announce lost");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        ctl.shutdown();
+        assert_eq!(
+            wait_after_node_shutdown(&mut run_sig, Some(host)).await,
+            AfterNodeShutdown::Signal
+        );
+    }
+
     /// Item 1: only `--stop-runtime-on-exit` or a dead runtime stops the
     /// managed runtime; every other exit detaches (pods keep running).
+    #[test]
+    fn node_shutdown_phases_print_one_line_each() {
+        use rk_kubelet::node_shutdown::NodeShutdownPhase as P;
+        assert_eq!(node_shutdown_line(&P::Starting), None);
+        assert_eq!(
+            node_shutdown_line(&P::Unavailable("no logind".to_owned())).as_deref(),
+            Some("rustkube-server-single node-shutdown: off: no logind\n")
+        );
+        assert!(
+            node_shutdown_line(&P::Armed("logind delay lock held".to_owned()))
+                .is_some_and(|l| l.contains("armed: logind delay lock held"))
+        );
+        assert!(
+            node_shutdown_line(&P::ShuttingDown).is_some_and(|l| l.contains("terminating pods"))
+        );
+        assert!(
+            node_shutdown_line(&P::Drained).is_some_and(|l| l.contains("every pod group handled"))
+        );
+    }
+
     #[test]
     fn runtime_exit_detaches_unless_asked_or_failed() {
         assert_eq!(runtime_exit(false, false), RuntimeExit::Detach);
         assert_eq!(runtime_exit(true, false), RuntimeExit::Stop);
         assert_eq!(runtime_exit(false, true), RuntimeExit::Stop);
         assert_eq!(runtime_exit(true, true), RuntimeExit::Stop);
+    }
+
+    /// RC16FC-07-A2-3: a failed start retires the kept Service proxy table
+    /// exactly when the runtime stops — its anchor died during startup
+    /// (`runtime_failed`) or `--stop-runtime-on-exit` — and keeps it for an
+    /// ordinary cancellation that leaves the runtime and its pods running.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_start_retires_the_proxy_table_only_with_the_runtime() {
+        let retires = |stop_on_exit, runtime_failed| {
+            failed_start_retires_proxy_table(runtime_exit(stop_on_exit, runtime_failed))
+        };
+        assert!(retires(false, true), "anchor died during startup");
+        assert!(retires(true, false), "--stop-runtime-on-exit");
+        assert!(!retires(false, false), "ordinary cancellation keeps it");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cpu_controller_is_required_unless_preflight_is_skipped() {
+        let scan = |a: &[&str]| {
+            let a: Vec<String> = a.iter().map(|s| (*s).to_owned()).collect();
+            cpu_controller_policy(OutputOptions::scan(&a, None))
+        };
+        assert_eq!(scan(&["server"]), CpuController::Require);
+        assert_eq!(
+            scan(&["server", "--no-preflight"]),
+            CpuController::WarnIfUnavailable
+        );
+        assert_eq!(scan(&["--no-preflight=false"]), CpuController::Require);
     }
 }

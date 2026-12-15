@@ -15,10 +15,18 @@
 //! `interval` old. History therefore always spans at least `interval` (the
 //! minimum upstream `storage/etcd3/compact.go` keeps by compacting to the
 //! previous tick's revision), while any revision is compacted within
-//! `1.25 * interval` of its write plus a few ticks of timer jitter, whatever the
-//! phase of the write against the ticks; the conformance test `API chunking
-//! should support continue listing ... compacted away` waits at most
-//! `2 * DefaultCompactInterval` for its `410`. When `retention > interval`,
+//! `1.25 * interval + C` of its write plus a few ticks of timer jitter, whatever
+//! the phase of the write against the ticks, where `C` is the duration of one
+//! [`KvStore::compact`] that finishes within a tick; the conformance test `API
+//! chunking should support continue listing ... compacted away` waits at most
+//! `2 * DefaultCompactInterval` for its `410`.
+//!
+//! **Slow compacts (F-063).** The loop anchors each deadline at the tick's
+//! wake-up, before its compact. A compact longer than `tick_period` therefore
+//! stretches the tick spacing to `g = max(tick_period, C)` (the following tick
+//! starts as soon as it returns, with no burst), and the bound becomes
+//! `g + ceil(interval / g) * g + C` (`2 * interval` for `C = interval / 2`). It
+//! reduces to `1.25 * interval + C` for `C <= tick_period`. When `retention > interval`,
 //! planning is retention-only on `interval` ticks, unchanged (the bound is
 //! `retention + interval` plus one tick of sampling jitter).
 //!
@@ -128,6 +136,16 @@ impl CompactionConfig {
     #[must_use]
     pub const fn is_bounded_lag(self) -> bool {
         self.is_enabled() && self.retention.as_nanos() <= self.interval.as_nanos()
+    }
+
+    /// `true` when enabled with `retention < interval` (F-062). The planner
+    /// never keeps less than `interval` of history (upstream's minimum, see
+    /// [`CompactionTracker::for_config`]), so such a retention would be
+    /// silently raised to `interval`: the shipped CLIs reject it as a
+    /// configuration error instead of keeping more history than requested.
+    #[must_use]
+    pub const fn retention_shorter_than_interval(self) -> bool {
+        self.is_enabled() && self.retention.as_nanos() < self.interval.as_nanos()
     }
 
     /// Delay between two compactor ticks (each samples and may compact).
@@ -575,8 +593,12 @@ where
 /// mode) after the previous tick's observed wake-up (not on a fixed
 /// `start + k * interval` grid), so a late tick delays the following one by a full
 /// interval (no catch-up bursts) and timer jitter never makes an aged
-/// checkpoint look younger than `retention`. `stop` is polled first on every wake-up, so shutdown
-/// never waits for a tick or an in-flight `KvStore::compact`.
+/// checkpoint look younger than `retention`. The deadline is taken from the
+/// wake-up *before* the tick's compact: a compact longer than the tick period
+/// makes the next tick start as soon as it returns, which adds its duration to
+/// the lag bound (module docs, F-063). `stop` is polled first on every
+/// wake-up, so shutdown never waits for a tick or an in-flight
+/// `KvStore::compact`.
 ///
 /// Returns immediately with zeroed stats if `!config.is_enabled()`.
 pub async fn run_compaction_loop<S, F, T, TF>(
@@ -945,7 +967,9 @@ mod tests {
     }
 
     /// Drives `tracker` like [`run_compaction_loop`] does: ticks every `period`
-    /// after the previous *observed* wake-up, each waking `jitter[k]` late. One
+    /// after the previous *observed* wake-up, each waking `jitter[k]` late. A
+    /// planned compaction takes `cost` (a revision counts as reclaimed when it
+    /// returns), and the next tick waits for it: `max(deadline, done)`. One
     /// write commits `phase` after start (before or after the first tick), then
     /// one 1 ms after every tick. Asserts that no compaction ever reclaims a
     /// revision younger than `min_age` and that every write older than `bound` at
@@ -957,6 +981,7 @@ mod tests {
         phase: Duration,
         min_age: Duration,
         bound: Duration,
+        cost: Duration,
     ) -> Duration {
         let t0 = Instant::now();
         tracker.seed(t0, rev(0), rev(0));
@@ -974,8 +999,10 @@ mod tests {
                 .map(|(_, r, _)| *r)
                 .max()
                 .unwrap_or(rev(0));
+            let mut done = now;
             if let Some(target) = tracker.plan(now, head, floor) {
                 assert!(target <= head, "never past watch progress");
+                done = now + cost;
                 for (committed, r, compacted) in &mut writes {
                     if *r <= target && compacted.is_none() {
                         assert!(
@@ -983,7 +1010,7 @@ mod tests {
                             "compacted {r:?} only {:?} after its commit",
                             now.duration_since(*committed),
                         );
-                        *compacted = Some(now);
+                        *compacted = Some(done);
                     }
                 }
                 tracker.record_compacted(target);
@@ -991,7 +1018,7 @@ mod tests {
             }
             let next = Revision(u64::try_from(writes.len()).unwrap() + INITIAL_REVISION + 1);
             writes.push((now + Duration::from_millis(1), next, None));
-            deadline = next_tick_deadline(now, period).expect("in range");
+            deadline = next_tick_deadline(now, period).expect("in range").max(done);
         }
         for (committed, r, compacted) in &writes {
             if now.duration_since(*committed) > bound {
@@ -1036,6 +1063,7 @@ mod tests {
                 phase,
                 i,
                 i * 5 / 4 + eps,
+                Duration::ZERO,
             );
             assert!(lag <= i * 5 / 4 + eps, "phase {phase:?}: lag {lag:?}");
             assert!(lag >= i, "phase {phase:?}: lag {lag:?}");
@@ -1051,6 +1079,7 @@ mod tests {
             Duration::from_millis(1),
             small.interval,
             small.interval * 5 / 4 + eps,
+            Duration::ZERO,
         );
         assert!(lag <= small.interval * 5 / 4 + eps, "lag {lag:?}");
         // The F-028 schedule (one tick per interval) lags ~2 x interval at the
@@ -1062,6 +1091,7 @@ mod tests {
             Duration::from_millis(1),
             i,
             3 * i,
+            Duration::ZERO,
         );
         assert!(old > i * 3 / 2, "one-tick-per-interval lag {old:?}");
     }
@@ -1102,6 +1132,96 @@ mod tests {
         // Rounded up: four ticks always span at least `interval`.
         let odd = CompactionConfig::new(Duration::from_nanos(301), Duration::from_nanos(301));
         assert_eq!(odd.tick_period(), Duration::from_nanos(76));
+    }
+
+    /// The documented lag bound for a compact taking `cost` (module docs,
+    /// F-063): `g + ceil(interval / g) * g + cost`, `g = max(tick_period, cost)`.
+    fn documented_lag_bound(cfg: CompactionConfig, cost: Duration) -> Duration {
+        let g = cfg.tick_period().max(cost);
+        let ticks = u32::try_from(cfg.interval.as_nanos().div_ceil(g.as_nanos())).unwrap();
+        g + g * ticks + cost
+    }
+
+    /// F-063: the lag bound accounts for compact time. A compact that finishes
+    /// within a tick adds exactly its duration (`1.25 * interval + C`); one
+    /// that takes two ticks stretches the tick spacing, so the old
+    /// `1.25 * interval` (even `+ C`) claim is exceeded while the documented
+    /// bound holds, at every phase. No revision younger than `interval` is
+    /// ever compacted, however slow the compact.
+    #[test]
+    fn bounded_lag_bound_includes_compact_time_even_past_one_tick() {
+        let cfg = CompactionConfig::default();
+        let i = cfg.interval;
+        let period = cfg.tick_period();
+        let jitter = [
+            Duration::from_millis(900),
+            Duration::ZERO,
+            Duration::from_millis(400),
+        ];
+        let eps = 5 * Duration::from_millis(900);
+        let phases = [
+            Duration::from_millis(1),
+            period / 2,
+            period - Duration::from_millis(1),
+            period + Duration::from_millis(1),
+        ];
+        let worst = |cost: Duration| {
+            let bound = documented_lag_bound(cfg, cost) + eps;
+            phases
+                .iter()
+                .map(|&phase| {
+                    worst_lag_at(
+                        CompactionTracker::for_config(cfg),
+                        period,
+                        &jitter,
+                        phase,
+                        i,
+                        bound,
+                        cost,
+                    )
+                })
+                .max()
+                .unwrap()
+        };
+        assert_eq!(
+            documented_lag_bound(cfg, Duration::ZERO),
+            i * 5 / 4,
+            "reduces to the F-037 bound"
+        );
+        // Within a tick: exactly `1.25 * interval + C` (+ jitter).
+        let c = Duration::from_secs(30);
+        let lag = worst(c);
+        assert_eq!(documented_lag_bound(cfg, c), i * 5 / 4 + c);
+        assert!(lag <= i * 5 / 4 + c + eps, "C={c:?}: lag {lag:?}");
+        assert!(lag > i * 5 / 4, "C={c:?}: compact time is part of the lag");
+        // Two ticks per compact: past the old claim, inside the documented one.
+        let slow = 2 * period;
+        let lag = worst(slow);
+        assert_eq!(documented_lag_bound(cfg, slow), 2 * i);
+        assert!(lag > i * 5 / 4 + slow, "C={slow:?}: lag {lag:?}");
+        assert!(
+            lag <= documented_lag_bound(cfg, slow) + eps,
+            "C={slow:?}: lag {lag:?}"
+        );
+    }
+
+    /// F-062: a retention shorter than the interval is flagged (the shipped
+    /// CLIs reject it); equal or longer, or a disabled policy, is not.
+    #[test]
+    fn retention_shorter_than_interval_is_flagged() {
+        let m = Duration::from_secs(60);
+        assert!(CompactionConfig::new(10 * m, m).retention_shorter_than_interval());
+        assert!(CompactionConfig::new(m, Duration::ZERO).retention_shorter_than_interval());
+        assert!(!CompactionConfig::new(m, m).retention_shorter_than_interval());
+        assert!(
+            CompactionConfig::new(m, m - Duration::from_nanos(1)).retention_shorter_than_interval()
+        );
+        assert!(!CompactionConfig::new(m, 10 * m).retention_shorter_than_interval());
+        assert!(!CompactionConfig::default().retention_shorter_than_interval());
+        assert!(
+            !CompactionConfig::new(Duration::ZERO, m).retention_shorter_than_interval(),
+            "disabled"
+        );
     }
 
     /// F-028 negative: bounded-lag mode never compacts past the watch-progress
@@ -1182,5 +1302,101 @@ mod tests {
         // Once the durable floor covers the head, the idle store stays quiet.
         let t9 = t0 + Duration::from_secs(540);
         assert_eq!(tracker.plan(t9, rev(100), rev(100)), None);
+    }
+
+    // Mutation-testing survivors (cargo-mutants, .github/workflows/mutants.yml).
+
+    #[test]
+    fn duration_cap_and_enable_flag() {
+        assert_eq!(MAX_COMPACTION_DURATION, Duration::from_secs(31_536_000));
+        assert!(!CompactionConfig::disabled().is_enabled());
+        assert!(CompactionConfig::new(Duration::from_millis(1), Duration::ZERO).is_enabled());
+    }
+
+    #[test]
+    fn sample_gap_is_retention_over_half_the_ring() {
+        let t = CompactionTracker::with_max_samples(Duration::from_secs(100), 10);
+        assert_eq!(t.min_sample_gap, Duration::from_secs(20));
+    }
+
+    #[test]
+    fn samples_need_both_progress_and_the_minimum_gap() {
+        let t0 = Instant::now();
+        let mut t = CompactionTracker::with_max_samples(Duration::from_secs(100), 10);
+        t.seed(t0, rev(5), rev(0));
+        let n = t.sample_count();
+        let late = t0 + Duration::from_secs(60);
+        // Same revision, long after: no new checkpoint.
+        assert_eq!(t.plan(late, rev(5), rev(0)), None);
+        assert_eq!(t.sample_count(), n);
+        // New revision, but inside the minimum gap: no new checkpoint.
+        assert_eq!(t.plan(t0 + Duration::from_secs(1), rev(6), rev(0)), None);
+        assert_eq!(t.sample_count(), n);
+        // New revision past the gap: recorded.
+        assert_eq!(t.plan(late, rev(7), rev(0)), None);
+        assert_eq!(t.sample_count(), n + 1);
+    }
+
+    #[test]
+    fn drained_ring_gives_its_memory_back() {
+        let t0 = Instant::now();
+        let mut t = CompactionTracker::with_max_samples(Duration::from_secs(1), 1000);
+        t.seed(t0, rev(1), rev(0));
+        for i in 2..200u64 {
+            let _ = t.plan(t0 + Duration::from_millis(10 * i), rev(i), rev(0));
+        }
+        assert!(t.samples.capacity() > 64, "precondition: the ring grew");
+        t.record_compacted(rev(500));
+        assert_eq!(t.sample_count(), 0);
+        assert!(
+            t.samples.capacity() <= 64,
+            "capacity {}",
+            t.samples.capacity()
+        );
+    }
+
+    #[test]
+    fn loop_state_counts_ticks_and_respects_the_gate() {
+        use core::sync::atomic::{AtomicBool, Ordering};
+        let open = Arc::new(AtomicBool::new(false));
+        let gate_open = Arc::clone(&open);
+        let hooks = CompactionHooks {
+            gate: Some(Arc::new(move || gate_open.load(Ordering::SeqCst))),
+            ..CompactionHooks::default()
+        };
+        let retention = Duration::from_secs(10);
+        let mut st = CompactionLoopState::new(
+            CompactionConfig::new(Duration::from_secs(5), retention),
+            hooks,
+        );
+        let t0 = Instant::now();
+        st.tracker.seed(t0, rev(10), rev(0));
+        let aged = t0 + retention + Duration::from_secs(1);
+        // Gate closed: no proposal, but the aged sample is kept.
+        assert_eq!(st.plan_tick(aged, rev(20), rev(0)), None);
+        assert_eq!((st.stats.ticks, st.stats.noop_ticks), (1, 1));
+        open.store(true, Ordering::SeqCst);
+        let target = st
+            .plan_tick(aged, rev(20), rev(0))
+            .expect("aged sample proposes once the gate opens");
+        assert_eq!((st.stats.ticks, st.stats.noop_ticks), (2, 1));
+
+        // A Raft store may answer with a live floor above the target: only the
+        // target counts as durably compacted, the stats show the live floor.
+        st.finish_compact(target, Ok(rev(15)), Duration::ZERO);
+        assert_eq!(st.stats.compactions, 1);
+        assert_eq!(st.stats.last_compacted_rev, rev(15).get());
+        assert_eq!(st.tracker.last_compacted, target.min(rev(15)));
+        st.finish_compact(target, Ok(rev(12)), Duration::ZERO);
+        assert_eq!(st.stats.compactions, 2);
+        assert_eq!(
+            st.stats.last_compacted_rev,
+            rev(15).get(),
+            "max, never regresses"
+        );
+        st.finish_compact(target, Err(StoreError::Transient("x")), Duration::ZERO);
+        assert_eq!((st.stats.compactions, st.stats.errors), (2, 1));
+        st.finish_compact(target, Err(StoreError::Transient("y")), Duration::ZERO);
+        assert_eq!(st.stats.errors, 2);
     }
 }

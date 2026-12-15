@@ -667,6 +667,12 @@ pub struct ProcessIo {
     pub stdio: ProcessStdio,
     /// Its exit code.
     pub exit: ExitFuture,
+    /// When `true` (attach sessions whose container leaves stdin open, i.e.
+    /// `!stdinOnce || tty`, matching upstream `containerd` `ContainerIO.Attach`),
+    /// receiving a client stdin EOF (`ChannelMsg::Close(Channel::Stdin)`)
+    /// detaches this attach session cleanly instead of waiting for container
+    /// exit.
+    pub detach_on_stdin_close: bool,
 }
 
 impl core::fmt::Debug for ProcessIo {

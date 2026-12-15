@@ -39,16 +39,68 @@ fn join(errs: &[String]) -> String {
     errs.join(",")
 }
 
+/// A non-empty `names` member that must be a DNS-1035 label (`plural`,
+/// `singular`).
+fn validate_dns1035_name(v: &str, path: &FieldPath, errs: &mut ErrorList) {
+    let e = is_dns1035_label(v);
+    if !v.is_empty() && !e.is_empty() {
+        errs.push(FieldError::invalid(path, v, join(&e)));
+    }
+}
+
+/// `spec.group`: required, a DNS-1123 subdomain with at least one dot.
+fn validate_group(group: &str, path: &FieldPath, errs: &mut ErrorList) {
+    if group.is_empty() {
+        errs.push(FieldError::required(path, ""));
+        return;
+    }
+    let e = is_dns1123_subdomain(group);
+    if !e.is_empty() {
+        errs.push(FieldError::invalid(path, group, join(&e)));
+    } else if group.split('.').count() < 2 {
+        errs.push(FieldError::invalid(
+            path,
+            group,
+            "should be a domain with at least one dot",
+        ));
+    }
+}
+
+/// `spec.names.plural`: required (`ValidateCustomResourceDefinitionSpec`).
+fn validate_plural_required(plural: &str, path: &FieldPath, errs: &mut ErrorList) {
+    if plural.is_empty() {
+        errs.push(FieldError::required(path, ""));
+    }
+}
+
+/// The identity rules of `ValidateCustomResourceDefinition`, through the very
+/// checks [`validate_crd`] runs: `metadata.name` a DNS-1123 subdomain of at most
+/// 253 bytes (`NameIsDNSSubdomain`, as `ValidateObjectMeta` applies it) equal to
+/// `spec.names.plural + "." + spec.group`, the group a DNS-1123 subdomain with at
+/// least one dot, the plural required and a DNS-1035 label. The migration import
+/// (F-329) applies them first, before it trusts anything else of a definition.
+#[must_use]
+pub fn validate_identity(crd: &CustomResourceDefinition) -> ErrorList {
+    let mut errs = ErrorList::new();
+    let name = &crd.metadata.name;
+    let e = name_is_dns_subdomain(name, false);
+    if !e.is_empty() {
+        let path = FieldPath::new("metadata").child("name");
+        errs.push(FieldError::invalid(&path, name.as_str(), join(&e)));
+    }
+    validate_metadata_name(crd, &mut errs);
+    let spec = FieldPath::new("spec");
+    validate_group(&crd.spec.group, &spec.child("group"), &mut errs);
+    let plural = spec.child("names").child("plural");
+    validate_plural_required(&crd.spec.names.plural, &plural, &mut errs);
+    validate_dns1035_name(&crd.spec.names.plural, &plural, &mut errs);
+    errs
+}
+
 /// `ValidateCustomResourceDefinitionNames`.
 fn validate_names(names: &CustomResourceDefinitionNames, path: &FieldPath, errs: &mut ErrorList) {
-    let dns = |v: &str, p: FieldPath, errs: &mut ErrorList| {
-        let e = is_dns1035_label(v);
-        if !v.is_empty() && !e.is_empty() {
-            errs.push(FieldError::invalid(&p, v, join(&e)));
-        }
-    };
-    dns(&names.plural, path.child("plural"), errs);
-    dns(&names.singular, path.child("singular"), errs);
+    validate_dns1035_name(&names.plural, &path.child("plural"), errs);
+    validate_dns1035_name(&names.singular, &path.child("singular"), errs);
     let kind_lc = names.kind.to_lowercase();
     let e = is_dns1035_label(&kind_lc);
     if !names.kind.is_empty() && !e.is_empty() {
@@ -106,24 +158,7 @@ fn validate_names(names: &CustomResourceDefinitionNames, path: &FieldPath, errs:
 fn validate_spec(crd: &CustomResourceDefinition, errs: &mut ErrorList) {
     let spec = &crd.spec;
     let path = FieldPath::new("spec");
-    if spec.group.is_empty() {
-        errs.push(FieldError::required(&path.child("group"), ""));
-    } else {
-        let e = is_dns1123_subdomain(&spec.group);
-        if !e.is_empty() {
-            errs.push(FieldError::invalid(
-                &path.child("group"),
-                spec.group.as_str(),
-                join(&e),
-            ));
-        } else if spec.group.split('.').count() < 2 {
-            errs.push(FieldError::invalid(
-                &path.child("group"),
-                spec.group.as_str(),
-                "should be a domain with at least one dot",
-            ));
-        }
-    }
+    validate_group(&spec.group, &path.child("group"), errs);
     match spec.scope.as_str() {
         "" => errs.push(FieldError::required(&path.child("scope"), "")),
         "Cluster" | "Namespaced" => {}
@@ -134,9 +169,7 @@ fn validate_spec(crd: &CustomResourceDefinition, errs: &mut ErrorList) {
         )),
     }
     let names = path.child("names");
-    if spec.names.plural.is_empty() {
-        errs.push(FieldError::required(&names.child("plural"), ""));
-    }
+    validate_plural_required(&spec.names.plural, &names.child("plural"), errs);
     if spec.names.singular.is_empty() {
         errs.push(FieldError::required(&names.child("singular"), ""));
     }
@@ -440,6 +473,55 @@ pub fn prepare_for_status_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A definition named `<plural>.<group>`.
+    fn named(plural: &str, group: &str) -> CustomResourceDefinition {
+        let mut crd = CustomResourceDefinition::default();
+        crd.metadata.name = format!("{plural}.{group}");
+        crd.spec.group = group.to_owned();
+        crd.spec.names.plural = plural.to_owned();
+        crd
+    }
+
+    /// A group of `n` labels of `len` bytes each (`a…`, `b…`, …).
+    fn long_group(len: usize, n: u8) -> String {
+        (0..n)
+            .map(|i| char::from(b'a' + i).to_string().repeat(len))
+            .collect::<Vec<_>>()
+            .join(".")
+    }
+
+    /// F-329-A2-R7-1: an empty plural is refused by the identity checks (the
+    /// name `.example.com` is `<plural>.<group>` for it).
+    #[test]
+    fn identity_requires_a_plural() {
+        let errs = validate_identity(&named("", "example.com"));
+        assert!(
+            errs.iter()
+                .any(|e| e.field == "spec.names.plural" && e.to_string().contains("Required")),
+            "an empty plural passed the identity checks: {errs:?}"
+        );
+    }
+
+    /// F-329-A2-R7-1: a 254-byte name is refused by the identity checks; the
+    /// same rules pass a 253-byte one (the control).
+    #[test]
+    fn identity_limits_the_name_to_253_bytes() {
+        let over = named("things", &long_group(61, 4));
+        assert_eq!(over.metadata.name.len(), 254);
+        let errs = validate_identity(&over);
+        assert!(
+            errs.iter()
+                .any(|e| e.field == "metadata.name" && e.to_string().contains("253")),
+            "a 254-byte name passed the identity checks: {errs:?}"
+        );
+        let mut group = long_group(61, 3);
+        group.push('.');
+        group.push_str(&"d".repeat(60));
+        let max = named("things", &group);
+        assert_eq!(max.metadata.name.len(), 253);
+        assert!(validate_identity(&max).is_empty());
+    }
 
     #[test]
     fn deprecation_warnings_must_be_printable_and_non_empty() {

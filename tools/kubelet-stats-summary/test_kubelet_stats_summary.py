@@ -356,10 +356,11 @@ def server_cmd(bin_dir: Path, workdir: Path, node: top.RealNode, cni_bin: Path, 
     server's node proxy refuses loopback node IPs)."""
     cmd = top.server_cmd(bin_dir, workdir, node.run_dir, node.rt_cgroup_parent, node.cni_conf, cni_bin,
                          node.registry_addr, api_port, metrics_port)
+    # The built-in metrics API is on by default: turn it off explicitly.
     cmd = [a for a in cmd if a != "--enable-metrics-api"]
     i = cmd.index("--node-name")
     cmd[i + 1] = NODE
-    return [*cmd, "--node-ip", top.EXT_IP]
+    return [*cmd, "--node-ip", top.EXT_IP, "--no-metrics-api"]
 
 
 # ---------------------------------------------------------------------------

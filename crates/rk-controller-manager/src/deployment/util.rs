@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use rk_api_apps::{Deployment, DeploymentCondition, DeploymentStatus, ReplicaSet};
 use rk_api_core::PodTemplateSpec;
-use rk_api_meta::{LabelSelector, Time};
+use rk_api_meta::{LabelSelector, ObjectMeta, Time};
 
 use crate::util::scaled_value_from_int_or_percent;
 
@@ -304,6 +304,33 @@ pub fn set_new_rs_annotations(
     changed
 }
 
+/// Zero-allocation check for whether [`set_new_rs_annotations`] with
+/// `exists = true` could mutate `rs` (or hits an unparsable revision
+/// annotation and needs the slow path).
+#[must_use]
+pub(crate) fn existing_new_rs_annotations_need_update(
+    d: &Deployment,
+    rs: &ReplicaSet,
+    new_revision: i64,
+) -> bool {
+    let old = match rs.metadata.annotation(REVISION_ANNOTATION) {
+        None | Some("") => 0,
+        Some(v) => match v.parse::<i64>() {
+            Ok(n) => n,
+            Err(_) => return true,
+        },
+    };
+    if old < new_revision {
+        return true;
+    }
+    let Some(src) = d.metadata.annotations.as_ref() else {
+        return false;
+    };
+    let dst = rs.metadata.annotations.as_ref();
+    src.iter()
+        .any(|(k, v)| !skip_copy_annotation(k) && dst.and_then(|m| m.get(k)) != Some(v))
+}
+
 /// Removes the `pod-template-hash` label from a template clone.
 #[must_use]
 pub fn strip_hash(template: &PodTemplateSpec) -> PodTemplateSpec {
@@ -317,10 +344,87 @@ pub fn strip_hash(template: &PodTemplateSpec) -> PodTemplateSpec {
     t
 }
 
-/// `EqualIgnoreHash(t1, t2)`.
+/// Compares two label maps ignoring `pod-template-hash` and treating `None`,
+/// `Some({})`, and `Some({"pod-template-hash": _})` as equal (matching
+/// [`strip_hash`]).
+fn labels_equal_ignore_hash(
+    a: Option<&BTreeMap<String, String>>,
+    b: Option<&BTreeMap<String, String>>,
+) -> bool {
+    let ia = a
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| k.as_str() != POD_TEMPLATE_HASH_LABEL);
+    let ib = b
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| k.as_str() != POD_TEMPLATE_HASH_LABEL);
+    ia.eq(ib)
+}
+
+/// `EqualIgnoreHash(t1, t2)` without cloning either template.
 #[must_use]
 pub fn equal_ignore_hash(t1: &PodTemplateSpec, t2: &PodTemplateSpec) -> bool {
-    strip_hash(t1) == strip_hash(t2)
+    let PodTemplateSpec {
+        metadata: m1,
+        spec: s1,
+    } = t1;
+    let PodTemplateSpec {
+        metadata: m2,
+        spec: s2,
+    } = t2;
+    if s1 != s2 {
+        return false;
+    }
+    let ObjectMeta {
+        name: n1,
+        generate_name: gn1,
+        namespace: ns1,
+        self_link: sl1,
+        uid: u1,
+        resource_version: rv1,
+        generation: g1,
+        creation_timestamp: ct1,
+        deletion_timestamp: dt1,
+        deletion_grace_period_seconds: dgp1,
+        labels: l1,
+        annotations: a1,
+        owner_references: or1,
+        finalizers: f1,
+        managed_fields: mf1,
+    } = m1;
+    let ObjectMeta {
+        name: n2,
+        generate_name: gn2,
+        namespace: ns2,
+        self_link: sl2,
+        uid: u2,
+        resource_version: rv2,
+        generation: g2,
+        creation_timestamp: ct2,
+        deletion_timestamp: dt2,
+        deletion_grace_period_seconds: dgp2,
+        labels: l2,
+        annotations: a2,
+        owner_references: or2,
+        finalizers: f2,
+        managed_fields: mf2,
+    } = m2;
+    n1 == n2
+        && gn1 == gn2
+        && ns1 == ns2
+        && sl1 == sl2
+        && u1 == u2
+        && rv1 == rv2
+        && g1 == g2
+        && ct1 == ct2
+        && dt1 == dt2
+        && dgp1 == dgp2
+        && labels_equal_ignore_hash(l1.as_ref(), l2.as_ref())
+        && a1 == a2
+        && or1 == or2
+        && f1 == f2
+        && mf1 == mf2
 }
 
 /// `CloneSelectorAndAddLabel(selector, key, value)`.
@@ -652,5 +756,157 @@ mod tests {
         set_new_rs_annotations(&d, &mut a, 2, false, 1);
         assert_eq!(last_revision([&rs, &a]), 2);
         assert_eq!(max_revision([&rs, &a]), 3);
+    }
+
+    #[test]
+    fn equal_ignore_hash_matches_strip_hash_across_label_and_metadata_cases() {
+        use rk_api_core::Container;
+        use rk_api_meta::{FieldsV1, ManagedFieldsEntry, OwnerReference};
+
+        let label_variants: Vec<Option<BTreeMap<String, String>>> = vec![
+            None,
+            Some(BTreeMap::new()),
+            Some(BTreeMap::from([(
+                POD_TEMPLATE_HASH_LABEL.to_owned(),
+                "abc".to_owned(),
+            )])),
+            Some(BTreeMap::from([(
+                POD_TEMPLATE_HASH_LABEL.to_owned(),
+                "xyz".to_owned(),
+            )])),
+            Some(BTreeMap::from([("app".to_owned(), "web".to_owned())])),
+            Some(BTreeMap::from([
+                ("app".to_owned(), "web".to_owned()),
+                (POD_TEMPLATE_HASH_LABEL.to_owned(), "abc".to_owned()),
+            ])),
+            Some(BTreeMap::from([
+                ("app".to_owned(), "web".to_owned()),
+                (POD_TEMPLATE_HASH_LABEL.to_owned(), "xyz".to_owned()),
+                ("zone".to_owned(), "a".to_owned()),
+            ])),
+            Some(BTreeMap::from([
+                ("app".to_owned(), "web".to_owned()),
+                ("zone".to_owned(), "a".to_owned()),
+            ])),
+            Some(BTreeMap::from([
+                ("app".to_owned(), "api".to_owned()),
+                (POD_TEMPLATE_HASH_LABEL.to_owned(), "abc".to_owned()),
+            ])),
+        ];
+
+        for l1 in &label_variants {
+            for l2 in &label_variants {
+                let mut t1 = PodTemplateSpec::default();
+                let mut t2 = PodTemplateSpec::default();
+                t1.metadata.labels.clone_from(l1);
+                t2.metadata.labels.clone_from(l2);
+                assert_eq!(
+                    equal_ignore_hash(&t1, &t2),
+                    strip_hash(&t1) == strip_hash(&t2),
+                    "mismatch for labels {l1:?} vs {l2:?}"
+                );
+            }
+        }
+
+        // Verify every single ObjectMeta field and spec field breaks equality.
+        let mut base = PodTemplateSpec::default();
+        base.metadata.labels = Some(BTreeMap::from([
+            ("app".to_owned(), "web".to_owned()),
+            (POD_TEMPLATE_HASH_LABEL.to_owned(), "h1".to_owned()),
+        ]));
+        base.spec.containers = Some(vec![Container {
+            name: "c".to_owned(),
+            image: "nginx:1.27".to_owned(),
+            ..Container::default()
+        }]);
+        let mut with_other_hash = base.clone();
+        if let Some(labels) = with_other_hash.metadata.labels.as_mut() {
+            labels.insert(POD_TEMPLATE_HASH_LABEL.to_owned(), "h2".to_owned());
+        }
+        assert!(equal_ignore_hash(&base, &with_other_hash));
+
+        let mutations: Vec<fn(&mut PodTemplateSpec)> = vec![
+            |t| t.metadata.name = "n".to_owned(),
+            |t| t.metadata.generate_name = "g".to_owned(),
+            |t| t.metadata.namespace = "ns".to_owned(),
+            |t| t.metadata.self_link = "/s".to_owned(),
+            |t| t.metadata.uid = "u".to_owned(),
+            |t| t.metadata.resource_version = "1".to_owned(),
+            |t| t.metadata.generation = 7,
+            |t| t.metadata.creation_timestamp = Time::from_unix_seconds(10),
+            |t| t.metadata.deletion_timestamp = Some(Time::from_unix_seconds(20)),
+            |t| t.metadata.deletion_grace_period_seconds = Some(30),
+            |t| {
+                t.metadata.annotations = Some(BTreeMap::from([("k".to_owned(), "v".to_owned())]));
+            },
+            |t| t.metadata.owner_references.push(OwnerReference::default()),
+            |t| t.metadata.finalizers.push("f".to_owned()),
+            |t| {
+                t.metadata.managed_fields.push(ManagedFieldsEntry {
+                    fields_v1: Some(FieldsV1::new(b"{}".to_vec())),
+                    ..ManagedFieldsEntry::default()
+                });
+            },
+            |t| {
+                if let Some(c) = t.spec.containers.as_mut().and_then(|v| v.first_mut()) {
+                    c.image = "nginx:1.28".to_owned();
+                }
+            },
+        ];
+        for (idx, mutate) in mutations.iter().enumerate() {
+            let mut other = with_other_hash.clone();
+            mutate(&mut other);
+            assert!(
+                !equal_ignore_hash(&base, &other),
+                "mutation {idx} was ignored by equal_ignore_hash"
+            );
+            assert_eq!(
+                equal_ignore_hash(&base, &other),
+                strip_hash(&base) == strip_hash(&other),
+                "mutation {idx} disagreed with strip_hash"
+            );
+        }
+    }
+
+    #[test]
+    fn existing_new_rs_annotations_need_update_matches_set_new_rs_annotations() {
+        let mut d = deployment(2, 1.into(), 0.into());
+        d.metadata.annotations = Some(BTreeMap::from([
+            ("user/key".to_owned(), "v1".to_owned()),
+            (REVISION_ANNOTATION.to_owned(), "99".to_owned()),
+            (LAST_APPLIED_ANNOTATION.to_owned(), "{}".to_owned()),
+        ]));
+
+        let mut rs = ReplicaSet::default();
+        rs.metadata.annotations = Some(BTreeMap::from([
+            ("user/key".to_owned(), "v1".to_owned()),
+            (REVISION_ANNOTATION.to_owned(), "5".to_owned()),
+        ]));
+
+        // Steady state: revision >= new_revision and all non-skipped annotations present.
+        assert!(!existing_new_rs_annotations_need_update(&d, &rs, 5));
+        let mut copy = rs.clone();
+        assert!(!set_new_rs_annotations(&d, &mut copy, 5, true, 1));
+
+        // Higher new_revision needs update.
+        assert!(existing_new_rs_annotations_need_update(&d, &rs, 6));
+        let mut copy = rs.clone();
+        assert!(set_new_rs_annotations(&d, &mut copy, 6, true, 1));
+
+        // Changed non-skipped deployment annotation needs update.
+        let mut d2 = d.clone();
+        if let Some(ann) = d2.metadata.annotations.as_mut() {
+            ann.insert("user/key".to_owned(), "v2".to_owned());
+        }
+        assert!(existing_new_rs_annotations_need_update(&d2, &rs, 5));
+        let mut copy = rs.clone();
+        assert!(set_new_rs_annotations(&d2, &mut copy, 5, true, 1));
+
+        // Unparsable revision takes slow path (`true`).
+        let mut bad_rs = rs.clone();
+        if let Some(ann) = bad_rs.metadata.annotations.as_mut() {
+            ann.insert(REVISION_ANNOTATION.to_owned(), "not-a-number".to_owned());
+        }
+        assert!(existing_new_rs_annotations_need_update(&d, &bad_rs, 5));
     }
 }

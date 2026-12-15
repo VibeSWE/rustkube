@@ -38,7 +38,10 @@ repo_root=$(git -C "$script_dir/../.." rev-parse --show-toplevel 2>/dev/null || 
 #   tools/kubectl-port-forward-proxy/run.sh [--fake-runtime] [--bin-dir <dir>] [...]   unprivileged pre-flight (never PASS)
 #   tools/kubectl-port-forward-proxy/run.sh --node-local --bin-dir <dir> [...]         the gate (root, real containers)
 #   tools/kubectl-port-forward-proxy/run.sh --self-test                                unit + mock-server tests
-# Without --bin-dir the release binaries are built (RK_RELEASE_BIN_DIR=<dir> skips the build).
+# Without --bin-dir `rustkube` is built with tools/lib/build-rk.sh (`gate` profile ->
+# target/gate/ + historical-name symlinks; RK_BUILD_PROFILE=release only for
+# qualifying/measured runs); RK_RELEASE_BIN_DIR=<dir> skips the build. Colab-built
+# binaries for non-qualifying runs: RK_COLAB_PROFILE=gate rk-colab-job <rev> release-server.
 if [[ -z "${RK_APISERVER_HARNESS_BIN:-}" && "${RK_KUBECTL_GATE_DRIVER:-release}" != "client-go-harness" ]]; then
     have_bin_dir=0
     for arg in "$@"; do
@@ -55,10 +58,10 @@ if [[ -z "${RK_APISERVER_HARNESS_BIN:-}" && "${RK_KUBECTL_GATE_DRIVER:-release}"
         have_bin_dir=1
     fi
     if (( ! have_bin_dir )); then
-        # The release build runs under the supervised helper, which this PID becomes
+        # The build runs under the supervised helper, which this PID becomes
         # (`exec`): SIGINT/SIGTERM during the build kill Cargo's whole process group
         # (and every adopted descendant) at once and exit 130/143; after a clean build
-        # it `exec`s pf_release.py with `--bin-dir <target>/release`.
+        # it `exec`s pf_release.py with `--bin-dir <dir of rustkube>`.
         exec python3 "${script_dir}/../kubectl-logs/rk_release_build.py" --gate test-kubectl-port-forward-proxy --repo-root "$repo_root" \
             -- "${script_dir}/pf_release.py" "${release_args[@]}" "$@"
     fi

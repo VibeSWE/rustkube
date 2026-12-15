@@ -3,6 +3,7 @@
 //! `k8s.io/apimachinery/pkg/util/intstr`, and `k8s.io/apimachinery/pkg/util/rand`.
 
 use core::cmp::Reverse;
+use core::time::Duration;
 use std::collections::BTreeMap;
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -22,114 +23,48 @@ use crate::resource::{ApiKind, Kube};
 
 /// Default bounded capacity of the asynchronous Event recorder channel.
 pub const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 256;
-// The `client-go/tools/record` correlator lives in `rk-event-record`, shared with the kubelet.
-use rk_event_record::{BoundedCache, next_event_unix_nano};
+// The `client-go/tools/record` correlator (aggregation, dedup and the spam filter)
+// lives in `rk-event-record`, shared with the kubelet.
 pub use rk_event_record::{
-    CorrelatedEvent, DEFAULT_AGGREGATE_INTERVAL_SECS, DEFAULT_AGGREGATE_MAX_EVENTS,
-    EventCorrelationKey, EventCorrelator, MAX_EVENT_CORRELATOR_ENTRIES,
+    CorrelatedEvent, CorrelatorOptions, DEFAULT_AGGREGATE_INTERVAL_SECS,
+    DEFAULT_AGGREGATE_MAX_EVENTS, DEFAULT_SPAM_BURST, DEFAULT_SPAM_QPS, EventCorrelationKey,
+    EventCorrelator, EventSourceObjectSpamFilter, MAX_EVENT_CORRELATOR_ENTRIES,
 };
-/// Upstream `defaultSpamBurst` (`client-go/tools/record/events_cache.go:47`):
-/// burst of 25 events allowed per `(source, involvedObject, type)`.
-pub const DEFAULT_SPAM_BURST: u32 = 25;
-/// Upstream `defaultSpamQPS` (`client-go/tools/record/events_cache.go:48`):
-/// refill rate of 1 token per 300 seconds (5 minutes).
-pub const DEFAULT_SPAM_QPS: f64 = 1.0 / 300.0;
+use rk_event_record::{PassiveClock, next_event_unix_nano};
 
-/// Spam-filter key (`client-go/tools/record/events_cache.go:70-82` `getSpamKey`).
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct SpamEventKey {
-    component: String,
-    host: String,
-    kind: String,
-    namespace: String,
-    name: String,
-    uid: String,
-    api_version: String,
-    event_type: String,
-}
-
-impl SpamEventKey {
-    fn from_event(ev: &Event) -> Self {
-        Self {
-            component: ev.source.component.clone(),
-            host: ev.source.host.clone(),
-            kind: ev.involved_object.kind.clone(),
-            namespace: ev.involved_object.namespace.clone(),
-            name: ev.involved_object.name.clone(),
-            uid: ev.involved_object.uid.clone(),
-            api_version: ev.involved_object.api_version.clone(),
-            event_type: ev.type_.clone(),
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-struct SpamBucket {
-    tokens: f64,
-    last_refill: RuntimeInstant,
-}
-
-/// Upstream `client-go/tools/record.EventSourceObjectSpamFilter`
-/// (`client-go/tools/record/events_cache.go:43-152,514`): per-source+object
-/// token bucket with burst 25 and refill rate 1 token per 300 seconds.
+/// The event correlator's spam-filter clock over a [`RuntimeClock`]: its monotonic
+/// time since this adapter was made, so a manual runtime clock drives the token
+/// refill in tests.
 #[derive(Debug)]
-pub struct EventSourceObjectSpamFilter {
-    burst: f64,
-    qps: f64,
-    buckets: BoundedCache<SpamEventKey, SpamBucket>,
+pub struct RuntimeSpamClock {
+    clock: RuntimeClock,
+    origin: RuntimeInstant,
 }
 
-impl Default for EventSourceObjectSpamFilter {
-    fn default() -> Self {
-        Self::new()
+impl RuntimeSpamClock {
+    /// Reads `clock` from now on.
+    #[must_use]
+    pub fn new(clock: RuntimeClock) -> Self {
+        let origin = clock.now_monotonic();
+        Self { clock, origin }
     }
 }
 
-impl EventSourceObjectSpamFilter {
-    /// Creates an [`EventSourceObjectSpamFilter`] with upstream defaults
-    /// (`maxLruCacheEntries = 4096`, `defaultSpamBurst = 25`,
-    /// `defaultSpamQPS = 1/300`).
-    #[must_use]
-    pub fn new() -> Self {
-        Self::with_limits(
-            MAX_EVENT_CORRELATOR_ENTRIES,
-            DEFAULT_SPAM_BURST,
-            DEFAULT_SPAM_QPS,
-        )
+impl PassiveClock for RuntimeSpamClock {
+    fn now(&self) -> Duration {
+        self.clock
+            .now_monotonic()
+            .saturating_duration_since(self.origin)
     }
+}
 
-    /// Creates a spam filter with explicit LRU capacity, burst and QPS.
-    #[must_use]
-    pub fn with_limits(max_entries: usize, burst: u32, qps: f64) -> Self {
-        Self {
-            burst: f64::from(burst),
-            qps: qps.max(0.0),
-            buckets: BoundedCache::new(max_entries),
-        }
-    }
-
-    /// Returns `true` when `event` exceeds the per-(source, object, type)
-    /// token bucket and MUST be suppressed (`events_cache.go:128-152`).
-    pub fn filter(&mut self, event: &Event, now: RuntimeInstant) -> bool {
-        let key = SpamEventKey::from_event(event);
-        let mut bucket = self.buckets.get(&key).cloned().unwrap_or(SpamBucket {
-            tokens: self.burst,
-            last_refill: now,
-        });
-        let elapsed = now
-            .saturating_duration_since(bucket.last_refill)
-            .as_secs_f64();
-        bucket.tokens = (bucket.tokens + elapsed * self.qps).min(self.burst);
-        bucket.last_refill = now;
-        let filtered = if bucket.tokens >= 1.0 {
-            bucket.tokens -= 1.0;
-            false
-        } else {
-            true
-        };
-        self.buckets.insert(key, bucket);
-        filtered
-    }
+/// An upstream-default [`EventCorrelator`] whose spam filter reads `clock`.
+#[must_use]
+pub fn event_correlator(clock: &RuntimeClock) -> EventCorrelator {
+    EventCorrelator::with_options(CorrelatorOptions {
+        clock: Some(Arc::new(RuntimeSpamClock::new(clock.clone()))),
+        ..CorrelatorOptions::default()
+    })
 }
 
 /// Queued `core/v1` [`Event`] together with an optional per-controller
@@ -848,6 +783,7 @@ fn deletion_rank(pod: &Pod, colocated: usize, now: Time) -> DeletionRank<'_> {
 /// Whether `a` should be deleted before `b` under `ActivePodsWithRanks`.
 /// Unassigned, earlier-phase, unready, lower-cost, and more densely
 /// colocated pods go first, followed by the time and restart tie-breakers.
+/// Guaranteed to be a strict weak order (derived total order on [`DeletionRank`]).
 #[must_use]
 pub fn pod_deletion_less(a: &Pod, rank_a: usize, b: &Pod, rank_b: usize, now: Time) -> bool {
     deletion_rank(a, rank_a, now) < deletion_rank(b, rank_b, now)
@@ -954,6 +890,32 @@ pub fn safe_encode_string(s: &str) -> String {
             SAFE_ALPHANUMS.get(idx).map_or('b', |&b| char::from(b))
         })
         .collect()
+}
+
+/// Upstream `rand.SafeEncodeString(fmt.Sprint(v))` without an intermediate
+/// decimal `String` or growth reallocations (exactly one output allocation).
+#[must_use]
+pub(crate) fn safe_encode_u32(mut v: u32) -> String {
+    let mut digits = [0_u8; 10];
+    let mut pos = digits.len();
+    loop {
+        pos -= 1;
+        let d = u8::try_from(v % 10).unwrap_or(0);
+        v /= 10;
+        if let Some(slot) = digits.get_mut(pos) {
+            *slot = b'0' + d;
+        }
+        if v == 0 {
+            break;
+        }
+    }
+    let slice = digits.get(pos..).unwrap_or_default();
+    let mut out = String::with_capacity(slice.len());
+    for &b in slice {
+        let idx = usize::from(b) % SAFE_ALPHANUMS.len();
+        out.push(SAFE_ALPHANUMS.get(idx).map_or('b', |&c| char::from(c)));
+    }
+    out
 }
 
 /// FNV-1a 32-bit (`hash/fnv.New32a`).
@@ -1116,6 +1078,109 @@ mod tests {
         assert!(deletion_age(Time::ZERO, Time::ZERO) < deletion_age(newer, Time::ZERO));
     }
 
+    /// A Ready `Running` pod on `n1` with an explicit UID, ready time,
+    /// container restarts and creation time.
+    fn ready_pod(uid: &str, ready_at: i64, restarts: i32, created: i64) -> Arc<Kube<Pod>> {
+        let mut p = Pod::default();
+        p.metadata.name = uid.to_owned();
+        p.metadata.uid = uid.to_owned();
+        p.metadata.creation_timestamp = Time::from_unix_seconds(created);
+        p.spec.node_name = "n1".to_owned();
+        p.status.phase = phase::RUNNING.to_owned();
+        p.status.conditions.push(rk_api_core::PodCondition {
+            type_: "Ready".to_owned(),
+            status: "True".to_owned(),
+            last_transition_time: Time::from_unix_seconds(ready_at),
+            ..Default::default()
+        });
+        p.status
+            .container_statuses
+            .push(rk_api_core::ContainerStatus {
+                restart_count: restarts,
+                ..Default::default()
+            });
+        Arc::new(Kube(p))
+    }
+
+    /// Every violation of a strict weak order by [`pod_deletion_less`] over
+    /// `pods` (irreflexivity, asymmetry, transitivity of `<` and of
+    /// incomparability), as `(a, b, c)` UIDs.
+    fn order_violations(pods: &[Arc<Kube<Pod>>], now: Time) -> Vec<(String, String, String)> {
+        let less = |a: &Kube<Pod>, b: &Kube<Pod>| pod_deletion_less(a, 0, b, 0, now);
+        let eq = |a: &Kube<Pod>, b: &Kube<Pod>| !less(a, b) && !less(b, a);
+        let uid = |p: &Kube<Pod>| p.metadata.uid.clone();
+        let mut out = Vec::new();
+        for a in pods {
+            if less(a, a) {
+                out.push((uid(a), uid(a), uid(a)));
+            }
+            for b in pods {
+                if less(a, b) && less(b, a) {
+                    out.push((uid(a), uid(b), uid(b)));
+                }
+                for c in pods {
+                    let bad_lt = less(a, b) && less(b, c) && !less(a, c);
+                    let bad_eq = eq(a, b) && eq(b, c) && !eq(a, c);
+                    if bad_lt || bad_eq {
+                        out.push((uid(a), uid(b), uid(c)));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn deletion_order_is_a_strict_weak_order_with_equal_times() {
+        let now = Time::from_unix_seconds(100_000);
+        // A and B became Ready in the same second (exactly equal times), C one
+        // second later (the same log2 bucket). Upstream's Less ranks A against B
+        // by restarts but each against C by UID: uid-1 < uid-2 < uid-3 < uid-1.
+        let a = ready_pod("uid-1", 99_000, 0, 98_000);
+        let b = ready_pod("uid-3", 99_000, 1, 98_000);
+        let c = ready_pod("uid-2", 99_001, 0, 98_000);
+        // Non-ready pods: equal creation times fall through the same way.
+        let mut d = (*ready_pod("uid-4", 0, 0, 98_000)).clone();
+        d.status.conditions.clear();
+        let mut e = (*ready_pod("uid-6", 0, 0, 98_000)).clone();
+        e.status.conditions.clear();
+        let mut f = (*ready_pod("uid-5", 0, 0, 98_001)).clone();
+        f.status.conditions.clear();
+        let zero = ready_pod("uid-0", 0, 0, 0);
+        let pods = [a, b, c, Arc::new(d), Arc::new(e), Arc::new(f), zero];
+        assert_eq!(order_violations(&pods, now), Vec::new());
+        assert_eq!(order_violations(&pods, Time::default()), Vec::new());
+    }
+
+    #[test]
+    fn scale_down_of_pods_ready_in_the_same_second_never_panics() {
+        // The clusterloader2 load test shape: hundreds of replicas that became
+        // Ready within a few seconds of each other, some with restarts. Before
+        // the fix `sort_by` aborted the server here ("user-provided comparison
+        // function does not correctly implement a total order").
+        let now = Time::from_unix_seconds(100_000);
+        let pods: Vec<_> = (0..300_i64)
+            .map(|i| {
+                let uid = format!("uid-{:03}", (i * 7919) % 300);
+                ready_pod(&uid, 99_000 + i % 3, i32::from(i % 5 == 0), 98_000 + i % 2)
+            })
+            .collect();
+        let victims = pods_to_delete(&pods, &pods, 150, now);
+        assert_eq!(victims.len(), 150);
+        // Same ready-age bucket: higher restarts go first, then UID order.
+        let mut keys: Vec<_> = victims
+            .iter()
+            .map(|p| (Reverse(max_container_restarts(p)), p.metadata.uid.clone()))
+            .collect();
+        let sorted = {
+            let mut s = keys.clone();
+            s.sort();
+            s
+        };
+        assert_eq!(keys, sorted);
+        keys.dedup();
+        assert_eq!(keys.len(), 150);
+    }
     fn status_error(code: i32, causes: &[&str]) -> ControllerError {
         let details = (!causes.is_empty()).then(|| {
             Box::new(rk_api_meta::StatusDetails {
@@ -1200,40 +1265,44 @@ mod tests {
 
     #[test]
     fn event_spam_filter_enforces_burst_25_and_300s_refill() {
-        use core::time::Duration;
         let clock = rk_controller_runtime::ManualRuntimeClock::with_offsets(Duration::ZERO, 1_000);
         let rt_clock = RuntimeClock::Manual(Arc::clone(&clock));
-        let mut filter = EventSourceObjectSpamFilter::new();
-        let mut ev = Event::default();
-        ev.source.component = "controllermanager".to_owned();
-        ev.involved_object = ObjectReference {
-            api_version: "policy/v1".to_owned(),
-            kind: "PodDisruptionBudget".to_owned(),
-            namespace: "ns".to_owned(),
-            name: "pdb-1".to_owned(),
-            uid: "uid-1".to_owned(),
-            ..ObjectReference::default()
+        let mut corr = event_correlator(&rt_clock);
+        let ev = |i: u32| {
+            let mut ev = Event::default();
+            ev.source.component = "controllermanager".to_owned();
+            ev.involved_object = ObjectReference {
+                api_version: "policy/v1".to_owned(),
+                kind: "PodDisruptionBudget".to_owned(),
+                namespace: "ns".to_owned(),
+                name: "pdb-1".to_owned(),
+                uid: "uid-1".to_owned(),
+                ..ObjectReference::default()
+            };
+            ev.type_ = "Warning".to_owned();
+            ev.reason = "UnmanagedPods".to_owned();
+            // Distinct messages: the spam bucket ignores reason and message.
+            ev.message = format!("m{i}");
+            ev
         };
-        ev.type_ = "Warning".to_owned();
-        ev.reason = "UnmanagedPods".to_owned();
 
         for i in 0..DEFAULT_SPAM_BURST {
             assert!(
-                !filter.filter(&ev, rt_clock.now_monotonic()),
+                corr.correlate(ev(i)).is_some(),
                 "event {i} within burst 25 must pass"
             );
         }
         assert!(
-            filter.filter(&ev, rt_clock.now_monotonic()),
+            corr.correlate(ev(25)).is_none(),
             "26th event within 5m must be suppressed"
         );
         // 299s is not enough for 1 token (rate = 1/300s).
         clock.advance(Duration::from_secs(299));
-        assert!(filter.filter(&ev, rt_clock.now_monotonic()));
-        // At 300s, 1 token refills and passes, then 27th is suppressed again.
+        assert!(corr.correlate(ev(26)).is_none());
+        // At 300s, 1 token refills and passes, then the next is suppressed again.
         clock.advance(Duration::from_secs(1));
-        assert!(!filter.filter(&ev, rt_clock.now_monotonic()));
-        assert!(filter.filter(&ev, rt_clock.now_monotonic()));
+        assert!(corr.correlate(ev(27)).is_some());
+        assert!(corr.correlate(ev(28)).is_none());
     }
 
     #[test]
@@ -1262,7 +1331,7 @@ mod tests {
             ev.first_timestamp = t;
             ev.last_timestamp = t;
             ev.count = 1;
-            let res = corr.correlate(ev);
+            let res = corr.correlate(ev).expect("within the spam burst");
             if i + 1 == DEFAULT_AGGREGATE_MAX_EVENTS {
                 last_agg = Some(res.event);
             }
@@ -1331,7 +1400,7 @@ mod tests {
             ev
         };
 
-        let first = corr.correlate(make("pdb-1.aaa", 100));
+        let first = corr.correlate(make("pdb-1.aaa", 100)).expect("first");
         assert!(first.patch.is_none());
         assert_eq!(first.event.count, 1);
         assert_eq!(first.event.metadata.name, "pdb-1.aaa");
@@ -1341,7 +1410,7 @@ mod tests {
         saved.metadata.resource_version = "42".to_owned();
         corr.update_state(first.key, &saved);
 
-        let second = corr.correlate(make("pdb-1.bbb", 105));
+        let second = corr.correlate(make("pdb-1.bbb", 105)).expect("second");
         let patch_bytes = second
             .patch
             .expect("duplicate event must produce merge patch");

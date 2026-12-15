@@ -14,11 +14,15 @@
 //! * `/stats/summary` → HTTP-method verb (`get` for `GET`, `create` for `POST`) on
 //!   `nodes/stats`
 //! * `/healthz` → `get` on `nodes/healthz`, falling back to `get` on `nodes/proxy`
+//! * `/configz` → `get` on `nodes/configz`, falling back to `get` on `nodes/proxy`
+//!   (upstream `KubeletFineGrainedAuthz`, default-on)
 
 use std::sync::Arc;
 
 use http::Method;
-use rk_authn::{AuthRequest, AuthenticatorChain, BoundObjectLookup, Clock, SystemClock};
+use rk_authn::{
+    AuthRequest, AuthenticatorChain, BoundObjectLookup, Clock, SystemClock, X509ConnCache,
+};
 use rk_authz::{Attributes, Authorizer, AuthzRequest, Decision, ResourceAttrs, sar::Extra};
 use rk_client_api::{GROUP_SYSTEM_UNAUTHENTICATED, Identity};
 
@@ -34,6 +38,9 @@ pub const SUBRESOURCE_STATS: &str = "stats";
 pub const SUBRESOURCE_METRICS: &str = "metrics";
 /// Kubelet `nodes/healthz` subresource.
 pub const SUBRESOURCE_HEALTHZ: &str = "healthz";
+/// Kubelet `nodes/configz` subresource (`/configz`, upstream
+/// `KubeletFineGrainedAuthz`).
+pub const SUBRESOURCE_CONFIGZ: &str = "configz";
 
 /// Returns `true` when `identity` represents an anonymous or unauthenticated caller
 /// (`system:anonymous` or member of `system:unauthenticated`).
@@ -49,6 +56,13 @@ pub struct Credentials<'a> {
     pub client_cert_chain: &'a [&'a [u8]],
     /// Raw `Authorization` HTTP header value, if present.
     pub authorization_header: Option<&'a str>,
+    /// The serving TLS connection's X.509 memo (one per connection, never
+    /// shared across connections; the peer chain is fixed for its lifetime):
+    /// an authenticator may reuse a verified success through
+    /// [`rk_authn::X509Authenticator::authenticate_der_cached`], which keys it
+    /// to the exact presented chain, the active CA bundle snapshot and the
+    /// chain's intersected validity window. `None`: verify from scratch.
+    pub x509_cache: Option<&'a X509ConnCache>,
 }
 
 impl core::fmt::Debug for Credentials<'_> {
@@ -59,6 +73,7 @@ impl core::fmt::Debug for Credentials<'_> {
                 "authorization_header",
                 &self.authorization_header.map(|_| "[REDACTED]"),
             )
+            .field("x509_cache", &self.x509_cache.is_some())
             .finish()
     }
 }
@@ -135,6 +150,28 @@ impl ChainAuthenticator {
 
 impl KubeletAuthenticator for ChainAuthenticator {
     fn authenticate(&self, creds: &Credentials<'_>) -> Result<Identity, String> {
+        // X.509 first, through the TLS connection's memo when the listener
+        // hands one (exact chain, CA snapshot and validity window; failures
+        // never memoized), like the API server; a failure falls through to
+        // the whole chain exactly as before (F-244 follow-up).
+        if let (Some(memo), Some(x509), Some((leaf, intermediates))) = (
+            creds.x509_cache,
+            self.chain.x509(),
+            creds.client_cert_chain.split_first(),
+        ) {
+            if let Ok(identity) = x509.authenticate_der_cached(
+                memo,
+                leaf,
+                intermediates,
+                &*self.clock,
+                core::convert::identity,
+            ) {
+                if is_unauthenticated_identity(&identity) {
+                    return Err(String::from("anonymous requests are disallowed on kubelet"));
+                }
+                return Ok(identity);
+            }
+        }
         let req = AuthRequest {
             client_cert_chain: creds.client_cert_chain,
             authorization_header: creds.authorization_header,
@@ -156,7 +193,8 @@ impl KubeletAuthenticator for ChainAuthenticator {
 pub struct AuthzAttrs<'a> {
     /// Kubernetes verb (`"get"`, `"create"`, `"update"`, `"patch"`, `"delete"`).
     pub verb: &'a str,
-    /// `nodes` subresource (`"proxy"`, `"metrics"`, `"stats"`, `"log"`, `"healthz"`).
+    /// `nodes` subresource (`"proxy"`, `"metrics"`, `"stats"`, `"log"`, `"healthz"`,
+    /// `"configz"`).
     pub subresource: &'a str,
     /// Serving node name (`resourceName`).
     pub node_name: &'a str,
@@ -244,8 +282,10 @@ pub fn http_method_to_verb(method: &Method) -> &'static str {
 /// Map a routed endpoint and HTTP method to its primary upstream kubelet
 /// `nodes/<subresource>` permission (`pkg/kubelet/server/auth.go`).
 ///
-/// For `/healthz`, [`authorize_route`] checks `get nodes/healthz` first and falls back to
-/// `get nodes/proxy` if denied (matching upstream `pkg/kubelet/server/auth.go:93-125`).
+/// For `/healthz` and `/configz`, [`authorize_route`] checks `get nodes/healthz` (or
+/// `get nodes/configz`) first and falls back to `get nodes/proxy` if denied (matching
+/// upstream `pkg/kubelet/server/auth.go` `GetRequestAttributes` with
+/// `KubeletFineGrainedAuthz`).
 #[must_use]
 pub fn route_permission(route: &Route, method: &Method) -> RoutePermission {
     let verb = http_method_to_verb(method);
@@ -253,6 +293,7 @@ pub fn route_permission(route: &Route, method: &Method) -> RoutePermission {
         Route::MetricsResource => SUBRESOURCE_METRICS,
         Route::StatsSummary => SUBRESOURCE_STATS,
         Route::Healthz => SUBRESOURCE_HEALTHZ,
+        Route::Configz => SUBRESOURCE_CONFIGZ,
         Route::ContainerLogs(_) | Route::Exec(_) | Route::Attach(_) | Route::PortForward(_) => {
             SUBRESOURCE_PROXY
         }
@@ -260,10 +301,17 @@ pub fn route_permission(route: &Route, method: &Method) -> RoutePermission {
     RoutePermission { verb, subresource }
 }
 
+/// Whether `route` is authorized by `nodes/proxy` when its fine-grained
+/// subresource is denied (upstream checks `[healthz|configz, proxy]`).
+const fn has_proxy_fallback(route: &Route) -> bool {
+    matches!(route, Route::Healthz | Route::Configz)
+}
+
 /// Evaluate whether `identity` may invoke `route` with `method` on `node_name`.
 ///
-/// For `/healthz`, checks least-privilege `get nodes/healthz` first and falls back to
-/// `get nodes/proxy` only if denied. `/containerLogs` stays strictly on `get nodes/proxy`.
+/// For `/healthz` and `/configz`, checks least-privilege `get nodes/healthz` (or
+/// `get nodes/configz`) first and falls back to `get nodes/proxy` only if denied.
+/// `/containerLogs` stays strictly on `get nodes/proxy`.
 #[must_use]
 pub fn authorize_route(
     authorizer: &dyn KubeletAuthorizer,
@@ -281,7 +329,7 @@ pub fn authorize_route(
     if authorizer.authorize(identity, &attrs) {
         return true;
     }
-    if matches!(route, Route::Healthz) {
+    if has_proxy_fallback(route) {
         let fallback = AuthzAttrs {
             verb: perm.verb,
             subresource: SUBRESOURCE_PROXY,
@@ -293,7 +341,7 @@ pub fn authorize_route(
 }
 
 /// [`authorize_route`] through [`KubeletAuthorizer::authorize_async`] (same
-/// permissions and `/healthz` fallback); what the server evaluates per request.
+/// permissions and `/healthz` / `/configz` fallback); what the server evaluates per request.
 pub async fn authorize_route_async(
     authorizer: &dyn KubeletAuthorizer,
     identity: &Identity,
@@ -310,7 +358,7 @@ pub async fn authorize_route_async(
     if authorizer.authorize_async(identity, attrs).await {
         return true;
     }
-    if matches!(route, Route::Healthz) {
+    if has_proxy_fallback(route) {
         let fallback = AuthzAttrs {
             verb: perm.verb,
             subresource: SUBRESOURCE_PROXY,
@@ -721,6 +769,136 @@ mod tests {
         }
     }
 
+    /// Upstream `KubeletFineGrainedAuthz`: `/configz` is `get nodes/configz`,
+    /// falling back to `get nodes/proxy`; no other subresource (not even
+    /// `nodes/healthz`) grants it, and `nodes/configz` grants nothing else.
+    #[test]
+    fn configz_requires_nodes_configz_or_proxy() {
+        let id = Identity::new("e2e-node");
+        let route = Route::Configz;
+        assert_eq!(
+            route_permission(&route, &Method::GET),
+            RoutePermission {
+                verb: "get",
+                subresource: SUBRESOURCE_CONFIGZ
+            }
+        );
+        let allow = |subresource| SubresourceAllow {
+            verb: "get",
+            subresource,
+            node: "node-1",
+        };
+        for sub in [SUBRESOURCE_CONFIGZ, SUBRESOURCE_PROXY] {
+            assert!(
+                authorize_route(&allow(sub), &id, &route, &Method::GET, "node-1"),
+                "{sub}"
+            );
+            assert!(
+                !authorize_route(&allow(sub), &id, &route, &Method::GET, "node-2"),
+                "{sub} on another node"
+            );
+        }
+        for sub in [
+            SUBRESOURCE_HEALTHZ,
+            SUBRESOURCE_STATS,
+            SUBRESOURCE_METRICS,
+            SUBRESOURCE_LOG,
+        ] {
+            assert!(
+                !authorize_route(&allow(sub), &id, &route, &Method::GET, "node-1"),
+                "{sub}"
+            );
+        }
+        let configz_only = allow(SUBRESOURCE_CONFIGZ);
+        for other in [Route::Healthz, Route::StatsSummary, Route::MetricsResource] {
+            assert!(
+                !authorize_route(&configz_only, &id, &other, &Method::GET, "node-1"),
+                "{other:?}"
+            );
+        }
+    }
+
+    /// F-244 follow-up (audit2): the library [`ChainAuthenticator`]
+    /// honours the connection memo the listener hands it: repeated requests
+    /// of one connection verify the chain once, with the identity of an
+    /// un-memoized verification; another memo verifies on its own.
+    #[test]
+    fn chain_authenticator_verifies_x509_once_per_connection_memo() {
+        use rk_authn::{CaBootstrapConfig, CaBundle, ClusterCa, LeafCertSpec, X509Authenticator};
+        let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
+        let alice = ca
+            .sign_leaf(
+                &LeafCertSpec::client("alice", vec!["devs".to_owned()]),
+                &SystemClock,
+            )
+            .unwrap();
+        let x509 = Arc::new(X509Authenticator::new(
+            CaBundle::from_single_der(ca.cert_der()).unwrap(),
+        ));
+        let chain = AuthenticatorChain::new().with_x509(x509);
+        let auth =
+            ChainAuthenticator::new(Arc::new(chain), Arc::new(InMemoryBoundObjectStore::new()));
+        let certs: [&[u8]; 1] = [&alice.cert_der];
+        let creds = |memo| Credentials {
+            client_cert_chain: &certs,
+            authorization_header: None,
+            x509_cache: memo,
+        };
+        let fresh = auth.authenticate(&creds(None)).unwrap();
+        assert_eq!(fresh.username, "alice");
+        let (one, two) = (X509ConnCache::new(), X509ConnCache::new());
+        for _ in 0..3 {
+            assert_eq!(auth.authenticate(&creds(Some(&one))).unwrap(), fresh);
+        }
+        assert_eq!(
+            one.full_verifications(),
+            1,
+            "one chain verification per connection memo"
+        );
+        assert!(one.is_warm());
+        assert_eq!(auth.authenticate(&creds(Some(&two))).unwrap(), fresh);
+        assert_eq!(two.full_verifications(), 1);
+        assert_eq!(one.full_verifications(), 1);
+    }
+
+    /// The memo path keeps the "anonymous is always rejected" contract: a
+    /// CA-signed certificate naming `system:anonymous` or the
+    /// `system:unauthenticated` group is refused on every request of a
+    /// connection (audit2 on F-256).
+    #[test]
+    fn chain_authenticator_memo_path_rejects_anonymous_certificates() {
+        use rk_authn::{CaBootstrapConfig, CaBundle, ClusterCa, LeafCertSpec, X509Authenticator};
+        let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
+        let x509 = Arc::new(X509Authenticator::new(
+            CaBundle::from_single_der(ca.cert_der()).unwrap(),
+        ));
+        let auth = ChainAuthenticator::new(
+            Arc::new(AuthenticatorChain::new().with_x509(x509)),
+            Arc::new(InMemoryBoundObjectStore::new()),
+        );
+        for (cn, groups) in [
+            ("system:anonymous", vec![]),
+            ("mallory", vec![GROUP_SYSTEM_UNAUTHENTICATED.to_owned()]),
+        ] {
+            let cert = ca
+                .sign_leaf(&LeafCertSpec::client(cn, groups), &SystemClock)
+                .unwrap();
+            let certs: [&[u8]; 1] = [&cert.cert_der];
+            let memo = X509ConnCache::new();
+            for i in 0..2 {
+                let creds = Credentials {
+                    client_cert_chain: &certs,
+                    authorization_header: None,
+                    x509_cache: Some(&memo),
+                };
+                assert!(
+                    auth.authenticate(&creds).is_err(),
+                    "{cn}: request {i} on the memo path must be rejected as anonymous"
+                );
+            }
+        }
+    }
+
     #[test]
     fn chain_authenticator_rejects_anonymous_even_when_chain_enables_it() {
         let lookup = Arc::new(InMemoryBoundObjectStore::new());
@@ -729,6 +907,7 @@ mod tests {
         let creds = Credentials {
             client_cert_chain: &[],
             authorization_header: None,
+            x509_cache: None,
         };
         assert!(auth.authenticate(&creds).is_err());
     }
@@ -763,6 +942,7 @@ mod tests {
         let creds = Credentials {
             client_cert_chain: &[],
             authorization_header: Some(&header),
+            x509_cache: None,
         };
         let id = auth.authenticate(&creds).unwrap();
         assert_eq!(id.username, "system:serviceaccount:default:app-sa");

@@ -8,7 +8,9 @@
 
 use core::ops::{Deref, DerefMut};
 
+use rk_api_admissionregistration::ValidatingAdmissionPolicy;
 use rk_api_apps::{ControllerRevision, DaemonSet, Deployment, ReplicaSet, StatefulSet};
+use rk_api_authentication::TokenReview;
 use rk_api_authorization::SubjectAccessReview;
 use rk_api_autoscaling::Scale;
 use rk_api_batch::{CronJob, Job};
@@ -22,6 +24,7 @@ use rk_api_discovery::EndpointSlice;
 use rk_api_meta::schema::Message;
 use rk_api_meta::{ObjectMeta, PartialObjectMetadata, TypeMeta};
 use rk_api_policy::PodDisruptionBudget;
+use rk_api_rbac::ClusterRole;
 use rk_api_resource::{DeviceTaintRule, ResourceClaim, ResourceClaimTemplate, ResourceSlice};
 use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment, VolumeAttributesClass};
 use rk_api_storagemigration::StorageVersionMigration;
@@ -91,12 +94,30 @@ macro_rules! api_kind {
 
 api_kind!(Pod, "", "v1", "v1", "Pod", "pods", true);
 api_kind!(
+    ValidatingAdmissionPolicy,
+    "admissionregistration.k8s.io",
+    "v1",
+    "admissionregistration.k8s.io/v1",
+    "ValidatingAdmissionPolicy",
+    "validatingadmissionpolicies",
+    false
+);
+api_kind!(
     CertificateSigningRequest,
     "certificates.k8s.io",
     "v1",
     "certificates.k8s.io/v1",
     "CertificateSigningRequest",
     "certificatesigningrequests",
+    false
+);
+api_kind!(
+    TokenReview,
+    "authentication.k8s.io",
+    "v1",
+    "authentication.k8s.io/v1",
+    "TokenReview",
+    "tokenreviews",
     false
 );
 api_kind!(
@@ -345,6 +366,15 @@ api_kind!(
     "storagemigration.k8s.io/v1",
     "StorageVersionMigration",
     "storageversionmigrations",
+    false
+);
+api_kind!(
+    ClusterRole,
+    "rbac.authorization.k8s.io",
+    "v1",
+    "rbac.authorization.k8s.io/v1",
+    "ClusterRole",
+    "clusterroles",
     false
 );
 

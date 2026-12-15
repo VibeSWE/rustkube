@@ -25,7 +25,15 @@ path = "src/main.rs"
 # the default `rustkube-server-single` build does not contain it.
 [features]
 default = []
-cri = ["dep:rustkube-cri-client"]
+cri = [
+    "dep:rustkube-cri-client",
+    "rustkube-server-base/cri",
+    "rustkube-server-node-stream/cri",
+]
+# F-170: test-only HA fault-injection controls (`--fault-rbac-publish-delay-ms`);
+# a release build neither parses nor documents them. Enabled for this package's
+# own tests by the self dev-dependency below; never in a shipped build.
+ha-fault-hooks = []
 
 [dependencies]
 bytes.workspace = true
@@ -62,6 +70,8 @@ rk-csi-node.workspace = true
 rk-dns-wire.workspace = true
 rk-informer.workspace = true
 rk-kubelet.workspace = true
+# Service load balancers: pools, ARP/NDP speaker (`crate::lb`).
+rk-lb.workspace = true
 # Built-in metrics.k8s.io/v1beta1 (`node_metrics`): the kubelet's cgroup v2
 # reader + `/metrics/resource` encoder, the metrics engine, and rustkube-rt's
 # `pod-<uid>/ctr-<id>` cgroup layout (already linked via rustkube-kubelet-rt).
@@ -82,6 +92,8 @@ ring = "0.17"
 rustkube-cri-client = { workspace = true, optional = true }
 rustkube-kubelet-rt.workspace = true
 rustkube-oci.workspace = true
+rustkube-server-base.workspace = true
+rustkube-server-node-stream.workspace = true
 rustkube-rt.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1"
@@ -93,9 +105,12 @@ zeroize = "1"
 zstd = { version = "0.13", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
+rustkube-server-managed-rt.workspace = true
 rustix = { workspace = true, features = ["event", "fs", "param", "process", "pty", "termios"] }
 
 [dev-dependencies]
+# F-170: the integration tests drive the real binary with the test-only fault hooks.
+rustkube-server-single = { path = ".", features = ["ha-fault-hooks"] }
 hyper = { version = "1", features = ["client", "http1", "http2"] }
 # The `--features cri` gate test serves a mock CRI v1 runtime (`tonic` server)
 # on a real Unix socket; dev-only, never in a shipped closure.

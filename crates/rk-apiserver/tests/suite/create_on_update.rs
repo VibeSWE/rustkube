@@ -1363,7 +1363,9 @@ fn r3_p1_1_concurrent_put_create_collision_retries_as_update() {
     );
     assert_eq!(err.reason(), "Invalid", "{}", err.message());
 
-    // 4. Perpetual collisions are bounded by MAX_RETRIES and return 409 Conflict.
+    // 4. Perpetual collisions retry until the request deadline like upstream
+    //    `GuaranteedUpdate` (F-308): the 1024-round backstop ends them with
+    //    upstream's 504 Timeout.
     let store = RacingCreateStore::perpetual_collision(
         "/registry/services/endpoints/ns/race-ep",
         winner_bytes,
@@ -1386,15 +1388,15 @@ fn r3_p1_1_concurrent_put_create_collision_retries_as_update() {
     .unwrap_err();
     assert_eq!(
         err.code(),
-        409,
-        "bounded retry exhaustion must return 409: {}",
+        504,
+        "retry exhaustion must return upstream's 504: {}",
         err.message()
     );
-    assert_eq!(err.reason(), "Conflict", "{}", err.message());
+    assert_eq!(err.reason(), "Timeout", "{}", err.message());
     assert_eq!(
         raced.store().attempts.load(Ordering::SeqCst),
-        16,
-        "GuaranteedUpdate loop must be bounded to MAX_RETRIES (16)"
+        1024,
+        "GuaranteedUpdate loop ends at the 1024-round backstop"
     );
 }
 

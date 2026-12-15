@@ -3270,7 +3270,7 @@ def start_owned_server(
 ) -> OwnedServer:
     server_bin = pathlib.Path(bin_dir).resolve() / SERVER_BIN
     if not server_bin.is_file() or not os.access(server_bin, os.X_OK):
-        raise GateError(f"{server_bin} is missing or not executable (build: cargo build --release -p {SERVER_BIN})")
+        raise GateError(f"{server_bin} is missing or not executable (build: tools/lib/build-rk.sh --default-profile gate, which prints the bin dir)")
     data_dir = workdir / "server-data"
     kubeconfig = workdir / "admin.kubeconfig"
     log_path = workdir / "server.log"

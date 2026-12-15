@@ -10,8 +10,12 @@ publish.workspace = true
 # Tier 2: zero `rk-store-*` (every mutation flows through `RkClient` / `WriteSink`;
 # `cargo xtask dep-lint`), zero HTTP/TLS crates.
 [dependencies]
+# `admissionregistration.k8s.io/v1` ValidatingAdmissionPolicy status.
+rk-api-admissionregistration.workspace = true
 rk-api-apps.workspace = true
 rk-api-autoscaling.workspace = true
+# KUBELET-TOKEN-AUTHN: the agent kubelet's `TokenReview` (webhook authentication).
+rk-api-authentication.workspace = true
 # Shadow-mode RBAC preflight (`SelfSubjectAccessReview`).
 rk-api-authorization.workspace = true
 rk-api-batch.workspace = true
@@ -21,15 +25,23 @@ rk-api-core.workspace = true
 rk-api-discovery.workspace = true
 rk-api-meta.workspace = true
 rk-api-policy.workspace = true
+# `rbac.authorization.k8s.io/v1` ClusterRoles (clusterrole aggregation).
+rk-api-rbac.workspace = true
 rk-api-resource.workspace = true
 rk-api-storage.workspace = true
 # `storagemigration.k8s.io/v1` (the storage version migrator).
 rk-api-storagemigration.workspace = true
 rk-authn.workspace = true
+# `aggregationRule` resolution shared with the authorizer (one implementation).
+rk-authz.workspace = true
+# `ValidatingAdmissionPolicy` type checking (cel-go diagnostics).
+rk-cel.workspace = true
 rk-client-api.workspace = true
 rk-controller-runtime.workspace = true
 rk-event-record.workspace = true
 rk-informer.workspace = true
+# `service-lb-controller`: pools, allocator, election (no I/O).
+rk-lb.workspace = true
 # HPA: the scale target's string label selector (`labels.Parse`).
 rk-meta-soa.workspace = true
 rk-volume-binding.workspace = true
@@ -40,6 +52,8 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
 
 [dev-dependencies]
+# W5b property tests over the pure decision kernels (`tests/suite/prop_w5b.rs`).
+proptest.workspace = true
 # Track 09: the built-in `StorageObjectInUseProtection` admission plugin on
 # the fake server's create path.
 rk-admission.workspace = true
@@ -47,7 +61,7 @@ rk-client-api = { workspace = true, features = ["testutil"] }
 # Track 09 end-to-end: the real scheduler's `VolumeBinding` drives WFFC binding.
 rk-scheduler.workspace = true
 rk-ssa.workspace = true
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time", "test-util"] }
 
 [[test]]
 name = "suite"

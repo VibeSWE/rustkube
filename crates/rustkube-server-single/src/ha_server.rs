@@ -17,9 +17,13 @@
 //! the active term, so a reconciliation already in flight when the term is
 //! revoked can never commit.
 //! On every controller-manager term (bootstrap or takeover) the holder
-//! re-publishes `default/kubernetes` Service / Endpoints / EndpointSlice for
-//! its own apiserver listener and creates any missing CoreDNS add-on object
-//! (`crate::coredns::reconcile_for_term`).
+//! re-publishes `Service/default/kubernetes` for its own apiserver listener
+//! and creates any missing CoreDNS add-on object
+//! (`crate::coredns::reconcile_for_term`). The Service's backends
+//! (`Endpoints` / `EndpointSlice` `default/kubernetes`) list EVERY live
+//! apiserver: each voter renews its own lease and reconciles them to the
+//! union of the live leases ([`crate::apiserver_leases`]), independent of
+//! any Lease term.
 //!
 //! Both electors campaign ONLY while this voter is the Raft leader
 //! (`campaign_while_raft_leader`): voters forward follower writes to the
@@ -55,7 +59,8 @@ use rk_store_api::{KvStore as _, Revision};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
-use crate::admission_sync::run_admission_config_sync;
+use crate::admission_sync::run_admission_config_sync_with_mask;
+use crate::apiserver_leases::{ApiserverLeaseReconciler, run_apiserver_lease_reconciler};
 use crate::audit::{AuditSink, AuditingLoopback};
 use crate::authz::{
     BootstrapPhaseGate, BootstrapPlan, PREFIX_CLUSTERROLEBINDINGS, PREFIX_CLUSTERROLES,
@@ -63,9 +68,8 @@ use crate::authz::{
     load_rbac_snapshot_from_store, read_rbac_migration_marker,
 };
 use crate::bootstrap::{
-    bootstrap_cluster_with_outcome, reconcile_kubernetes_service_endpoints,
+    bootstrap_cluster_with_outcome, reconcile_kubernetes_service,
     reconcile_steady_system_node_binding, run_default_service_cidr_reconciler,
-    run_kubernetes_endpoint_slice_reconciler,
 };
 use crate::config::{HaClusterConfig, ServerConfig};
 use crate::controllers::{
@@ -76,8 +80,9 @@ use crate::error::{ServerError, err_cancelled, err_config, err_storage};
 use crate::kubelet_env::NodeClient;
 use crate::server::{
     ComponentHealthTracker, ComponentTaskGuard, ENDPOINTSLICE_WORKERS, coredns_addon_loopback,
-    default_service_cidr_reconciler_loopback, kubernetes_service_endpoints_loopback,
-    run_flowcontrol, runs_standalone_endpointslice, start_core_controllers,
+    default_service_cidr_reconciler_loopback, kubernetes_service_endpoints_loopback_shared,
+    run_flowcontrol, run_legacy_token_tracking_controller, runs_standalone_endpointslice,
+    start_core_controllers,
 };
 use crate::storage_protection::{StorageProtectionHandle, start_storage_protection_controllers};
 use crate::store::{EncryptionMarkerCheck, ServerStore, check_or_init_encryption_marker};
@@ -107,7 +112,7 @@ const HA_BOOTSTRAP_RETRY_MAX: Duration = Duration::from_millis(500);
 /// lost to a concurrent write before admission fails closed (each one already
 /// scanned every Secret; a store that never stops moving needs an operator).
 const HA_MARKER_MAX_REAUDITS: u32 = 8;
-/// Backoff ceiling of the per-term `default/kubernetes` endpoint reconciler.
+/// Backoff ceiling of the per-term `Service/default/kubernetes` reconciler.
 const ENDPOINTS_RETRY_MAX: Duration = Duration::from_secs(2);
 
 /// Blocks HA startup (cancellably) until the durable cluster Secrets
@@ -469,8 +474,8 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
                         }
                     };
                     // A pending `default/kubernetes` slice finalization is
-                    // finished by the controller-manager term's endpoint
-                    // reconciler (which re-runs on every term).
+                    // finished by every voter's lease endpoint reconciler
+                    // (which retries on every pass).
                     if outcome.is_ok() {
                         if let Ok((cache, rev)) =
                             Box::pin(load_rbac_snapshot_from_store(&store)).await
@@ -540,12 +545,17 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
     }
 
     let (admission_tx, admission_rx) = oneshot::channel();
-    tasks.spawn(run_admission_config_sync(
+    let admission_mask = config.resolved_admission_config().map_or_else(
+        |_| crate::config::DynamicAdmissionMask::all_enabled(),
+        |(_, m)| m,
+    );
+    tasks.spawn(run_admission_config_sync_with_mask(
         store.clone(),
         Arc::clone(&pipeline),
         Arc::clone(&admission_syncer_healthy),
         Some(admission_tx),
         bg_signal.clone(),
+        admission_mask,
     ));
     let admission_ok = tokio::select! {
         () = bg_signal.cancelled() => false,
@@ -618,12 +628,21 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
         }
     }
     tasks.spawn(run_flowcontrol(Arc::clone(&pipeline), bg_signal.clone()));
+    tasks.spawn(run_legacy_token_tracking_controller(
+        Arc::clone(&pipeline),
+        bg_signal.clone(),
+    ));
     // Every voter (not only the leader) routes worker pod CIDRs so
     // webhooks / aggregated APIs / port-forwards reach worker pods.
+    // F-209: its lease carries its VXLAN VTEP record while its overlay is up
+    // (workers only peer with a voter that advertises theirs).
+    let mut advert = None;
     if crate::node_network::route_only_peer(&config) {
+        let net = crate::node_network::route_only_config(&config);
+        advert.clone_from(&net.advert);
         tasks.spawn(Box::pin(crate::node_network::run(
             NodeClient::Loopback(loopback.clone()),
-            crate::node_network::route_only_config(&config),
+            net,
             bg_signal.clone(),
         )));
     }
@@ -631,6 +650,25 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
     // Flip `/readyz` from `503` -> `200 ok` on this voter (both leader and
     // followers serve linearizable ReadIndex reads and watches).
     pipeline.mark_ready();
+
+    // Every voter with a reachable address renews its own apiserver lease
+    // and keeps `default/kubernetes` listing every live voter (upstream
+    // `--endpoint-reconciler-type=lease`); on shutdown it removes itself.
+    if let Some(ip) = config.kubernetes_endpoint_ip() {
+        let reconciler = ApiserverLeaseReconciler::new(
+            store.clone(),
+            kubernetes_service_endpoints_loopback_shared(&loopback, &audit),
+            ip,
+            apiserver_port,
+        )
+        .with_event_ttl(config.event_ttl)
+        .with_advert(advert)
+        .with_fingerprint(crate::node_config::voter_settings_fingerprint(&config));
+        tasks.spawn(Box::pin(run_apiserver_lease_reconciler(
+            reconciler,
+            bg_signal.clone(),
+        )));
+    }
 
     // Phase 3: Start Lease-fenced controller-manager (`kube-system/kube-controller-manager`)
     // and Lease-fenced scheduler (`kube-system/kube-scheduler`) with the electors
@@ -641,7 +679,7 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
         scheduler_options,
     } = electors;
     let cm_args = Arc::new(ControllerTermArgs {
-        endpoints_loopback: kubernetes_service_endpoints_loopback(&loopback, &audit),
+        endpoints_loopback: kubernetes_service_endpoints_loopback_shared(&loopback, &audit),
         cidr_loopback: default_service_cidr_reconciler_loopback(&loopback, &audit),
         coredns_loopback: crate::coredns::term_reconcile_needed(&config)
             .then(|| coredns_addon_loopback(&loopback, &audit)),
@@ -756,7 +794,8 @@ struct ControllerTermArgs {
     pipeline: Arc<ApiPipeline<ServerStore>>,
     loopback: AuditingLoopback<ServerStore>,
     /// Private loopback authorized ONLY for `default/kubernetes` Service /
-    /// Endpoints / EndpointSlice (see `KubernetesServiceEndpointsAuthorizer`).
+    /// Endpoints / EndpointSlice (see `KubernetesServiceEndpointsAuthorizer`);
+    /// the term uses it for the Service alone.
     endpoints_loopback: AuditingLoopback<ServerStore>,
     /// Private loopback authorized ONLY for `ServiceCIDR/kubernetes`
     /// (see `DefaultServiceCidrReconcilerAuthorizer`).
@@ -772,37 +811,30 @@ struct ControllerTermArgs {
     leading_flag: Arc<AtomicBool>,
 }
 
-/// Re-publishes `default/kubernetes` Service / Endpoints / EndpointSlice for
-/// this voter's listener at the start of every controller-manager term
-/// (retrying while the term lasts), then finishes any pending owned-slice
-/// finalization.
-async fn reconcile_kubernetes_endpoints_for_term(
+/// Re-publishes `Service/default/kubernetes` for this voter's listener at the
+/// start of every controller-manager term (retrying while the term lasts).
+/// The backends are NOT touched: they list every live apiserver lease
+/// ([`crate::apiserver_leases`]), so a takeover never shrinks them.
+async fn reconcile_kubernetes_service_for_term(
     client: AuditingLoopback<ServerStore>,
-    store: ServerStore,
     config: ServerConfig,
     apiserver_port: u16,
     mut shutdown: ShutdownSignal,
 ) {
     let mut backoff = HA_BOOTSTRAP_POLL;
-    let pending = loop {
+    loop {
         let res = tokio::select! {
             () = shutdown.cancelled() => return,
-            r = Box::pin(reconcile_kubernetes_service_endpoints(&client, &config, apiserver_port)) => r,
+            r = Box::pin(reconcile_kubernetes_service(&client, &config, apiserver_port)) => r,
         };
-        if let Ok(pending) = res {
-            break pending;
+        if res.is_ok() {
+            return;
         }
         tokio::select! {
             () = shutdown.cancelled() => return,
             () = tokio::time::sleep(backoff) => {}
         }
         backoff = (backoff * 2).min(ENDPOINTS_RETRY_MAX);
-    };
-    if let Some(pending) = pending {
-        Box::pin(run_kubernetes_endpoint_slice_reconciler(
-            store, client, pending, shutdown,
-        ))
-        .await;
     }
 }
 
@@ -820,15 +852,13 @@ async fn run_controller_manager_term(term: LeaseTerm, args: Arc<ControllerTermAr
         CONTROLLER_MANAGER_LEASE_NAME,
     );
 
-    // Publish THIS voter's apiserver address behind `default/kubernetes` so
-    // in-cluster clients follow Lease takeover.
-    term_tasks.spawn(Box::pin(reconcile_kubernetes_endpoints_for_term(
+    // Point `Service/default/kubernetes` at THIS voter's listener port.
+    term_tasks.spawn(Box::pin(reconcile_kubernetes_service_for_term(
         args.endpoints_loopback.with_lease_fence(
             term.clone(),
             LEASE_NAMESPACE,
             CONTROLLER_MANAGER_LEASE_NAME,
         ),
-        args.store.clone(),
         args.config.clone(),
         args.apiserver_port,
         term_sig.clone(),
@@ -1019,10 +1049,10 @@ const RBAC_PREFIXES: [&[u8]; 4] = [
 /// requires the published RBAC snapshot to reflect at least `need`:
 ///
 /// * published at `>= need`: fresh;
-/// * else (single-flight) the RBAC objects live at `need` are compared with those of
+/// * else (single-flight) the RBAC objects live at a revision `>= need` are compared with those of
 ///   the published revision `p` — none modified after `p` and the same count means the
-///   identical set (a key alive at `need` with `mod_rev <= p` is unchanged since `p`) —
-///   and the publisher's revision advances to `need` atomically with its stale-check
+///   identical set (a key alive there with `mod_rev <= p` is unchanged since `p`) —
+///   and the publisher's revision advances to that revision atomically with its stale-check
 ///   ([`RbacSnapshotPublisher::certify_current`]), so the RBAC syncer can never
 ///   install an older snapshot afterwards;
 /// * else the snapshot is reloaded at a ReadIndex `>= need` and published.
@@ -1133,8 +1163,19 @@ impl RbacFreshness {
             };
             if let Some(base) = base {
                 *counted = Some((p, base));
+                // The request's quorum ReadIndex already ran. One immutable
+                // applied snapshot can cover this caller and others queued
+                // behind it, without a new Raft round trip for every prefix.
+                let unchanged = unchanged_rbac_through(&self.ha.mvcc().snapshot(), p, need, base);
+                if let Some(through) = unchanged {
+                    if !self.ha.is_closed() && self.publisher.certify_current(p, through) {
+                        *counted = Some((through, base));
+                        return Ok(());
+                    }
+                }
                 if let Ok((n, newest)) = rbac_digest(&*self.ha, need).await {
                     if n == base && newest <= p && self.publisher.certify_current(p, need) {
+                        *counted = Some((need, base));
                         return Ok(());
                     }
                 }
@@ -1150,6 +1191,33 @@ impl RbacFreshness {
             Err("RBAC freshness barrier: reload behind the read index")
         }
     }
+}
+
+/// Prove equality to the published policy at `basis` on one pinned view.
+/// Bound synchronous work on the request worker. Larger policies, lag and
+/// changes take the existing paginated path. A deletion changes the count,
+/// and any replacement (even with the same count) has a newer mod revision.
+fn unchanged_rbac_through(
+    snapshot: &rk_mvcc_cacher::Snapshot,
+    basis: Revision,
+    need: Revision,
+    count: u64,
+) -> Option<Revision> {
+    const MAX_INLINE_OBJECTS: u64 = 1024;
+    let through = snapshot.revision();
+    if through < need || through < basis || count > MAX_INLINE_OBJECTS {
+        return None;
+    }
+    let mut remaining = count;
+    for prefix in RBAC_PREFIXES {
+        for entry in snapshot.iter_prefix(prefix) {
+            if entry.mod_rev > basis {
+                return None;
+            }
+            remaining = remaining.checked_sub(1)?;
+        }
+    }
+    (remaining == 0).then_some(through)
 }
 
 /// `(live RBAC objects, newest mod revision among them)` at `at`.
@@ -1180,4 +1248,82 @@ async fn rbac_digest<S: rk_store_api::KvStore>(
 
 async fn drain_join_set(tasks: &mut JoinSet<()>) {
     while tasks.join_next().await.is_some() {}
+}
+
+#[cfg(test)]
+mod freshness_tests {
+    use super::*;
+    use rk_store_api::{KvStore, TxnRequest};
+
+    #[tokio::test]
+    async fn one_refresh_covers_queued_read_indices_and_retains_the_proven_count() {
+        let store = crate::store::tests::mem_ha();
+        let policy = RbacObjectCache::new();
+        let publisher = Arc::new(RbacSnapshotPublisher::new(Arc::new(
+            rk_authz::SnapshotStore::new(policy.compile()),
+        )));
+        let fresh = RbacFreshness::new(
+            Arc::clone(store.inner()),
+            Arc::clone(&publisher),
+            Arc::new(AtomicBool::new(true)),
+        );
+        let churn = || store.txn(TxnRequest::put("/registry/pods/ns/a", "v"));
+        churn().await.unwrap();
+        assert!(publisher.publish(&policy, store.read_index().await.unwrap()));
+        churn().await.unwrap();
+        let need = store.read_index().await.unwrap();
+        // More writes completed while this request waited for the refresh lock.
+        churn().await.unwrap();
+        let later = store.read_index().await.unwrap();
+        assert!(later > need);
+        fresh.refresh(need).await.unwrap();
+        assert_eq!(publisher.published_revision(), Some(later));
+        assert_eq!(*fresh.counted.lock().await, Some((later, 0)));
+
+        // An undecodable new grant cannot be certified by a cached count.
+        store
+            .txn(TxnRequest::put("/registry/roles/ns/bad", "bad"))
+            .await
+            .unwrap();
+        assert!(fresh.ensure_fresh().await.is_err());
+        assert_eq!(publisher.published_revision(), Some(later));
+        store.inner().shutdown();
+        assert!(fresh.ensure_fresh().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn snapshot_proof_rejects_lag_deletion_and_equal_count_replacement() {
+        let store = rk_mvcc_cacher::MvccCacher::new();
+        for prefix in RBAC_PREFIXES {
+            let key = [prefix, b"example"].concat();
+            store
+                .txn(TxnRequest::put(key.clone(), "first"))
+                .await
+                .unwrap();
+            let basis = store.current_revision();
+            store
+                .txn(TxnRequest::put("/registry/pods/ns/p", "churn"))
+                .await
+                .unwrap();
+            let need = store.current_revision();
+            let pinned = store.snapshot();
+            assert_eq!(unchanged_rbac_through(&pinned, basis, need, 1), Some(need));
+            assert_eq!(unchanged_rbac_through(&pinned, basis, need, 0), None);
+            store
+                .txn(TxnRequest::put(key.clone(), "replacement"))
+                .await
+                .unwrap();
+            let next = store.current_revision();
+            assert_eq!(unchanged_rbac_through(&pinned, basis, next, 1), None);
+            assert_eq!(
+                unchanged_rbac_through(&store.snapshot(), basis, next, 1),
+                None
+            );
+            store.txn(TxnRequest::delete(key, None)).await.unwrap();
+            assert_eq!(
+                unchanged_rbac_through(&store.snapshot(), next, next, 1),
+                None
+            );
+        }
+    }
 }

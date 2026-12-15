@@ -27,10 +27,12 @@
 //! * `mountPropagation`: a privileged `Bidirectional` bind returns a mount made
 //!   in the container to the host, `HostToContainer` only receives host mounts,
 //!   `None` neither; unauthorized / private-source `Bidirectional` fails closed.
-//! * Device access (SeaweedFS CSI `hostPath: /dev` → `/dev`): only an explicitly
+//! * Device access (SeaweedFS CSI `hostPath: /dev` → `/dev`): an explicitly
 //!   privileged, fully capable bind with `devices` keeps device nodes usable
 //!   (`nosuid`, no `nodev`); without it start fails on `/dev/null` (`EACCES`),
-//!   and an unauthorized request is refused at create.
+//!   and an unauthorized request is refused at create. F-298(a): a
+//!   non-privileged `devices` bind skips `nodev` only under its attached
+//!   device program, else the start is refused.
 
 #![allow(
     clippy::unwrap_used,
@@ -385,6 +387,1307 @@ fn ec2_rootfs_identity_exec() {
     c.remove_sandbox(&pod).unwrap();
     drop(root);
     println!("RK e2e rootfs_exec ok");
+}
+
+/// The host pid behind `pidfd` (`Pid:` of its fdinfo).
+fn pidfd_pid(pidfd: &std::os::fd::OwnedFd) -> i32 {
+    use std::os::fd::AsRawFd;
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", pidfd.as_raw_fd())).unwrap();
+    info.lines()
+        .find_map(|l| l.strip_prefix("Pid:"))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap()
+}
+
+/// F-271: with the exit-status relay (`--exit-info fallback`, so on every
+/// kernel) the relay launcher stays the session's parent until it exits. It
+/// must not keep a `pids.max` slot of the container cgroup for that time: as
+/// with containerd's shim, the session is the ONLY process an exec adds to
+/// the container's leaf, and the relay (the session's parent) lives outside
+/// it. Before the fix the leaf held `session + relay` for the whole exec.
+fn exec_relay_outside_container_cgroup() {
+    let mut s = stack("exec-relay", &["--exit-info", "fallback"]);
+    let mut c = s.client();
+    assert_ne!(
+        c.version().unwrap().exit_info,
+        "supported",
+        "--exit-info fallback"
+    );
+    let pod = Stack::sandbox(&mut c, "p9", "relay-host");
+    let long = s.run_sh(&mut c, &pod, "long", "echo up; exec sleep 1000", |_| {});
+    Stack::wait_log(&mut c, long, "up");
+    let leaf = leaf(&s, "p9", "long");
+    let read = |f: &str| std::fs::read_to_string(leaf.join(f)).unwrap();
+    let pids = || read("pids.current").trim().parse::<u64>().unwrap();
+    let baseline = pids();
+
+    let mut x = c
+        .exec(
+            long,
+            vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "echo ready; read line; exit 6".into(),
+            ],
+            false,
+        )
+        .unwrap();
+    assert_eq!(x.stdio.len(), 3);
+    let stdin = x.stdio.remove(0);
+    let out = read_until(x.stdio.remove(0), "ready", Duration::from_secs(10));
+    assert!(out.contains("ready"), "{out:?}");
+    let session = pidfd_pid(&x.pidfd);
+    let relay: i32 = status_field(session, "PPid:").parse().unwrap();
+    assert_ne!(
+        relay,
+        Stack::rt_pid(&mut c),
+        "the session's parent is the relay"
+    );
+    let procs = || -> Vec<i32> {
+        read("cgroup.procs")
+            .split_whitespace()
+            .filter_map(|p| p.parse().ok())
+            .collect()
+    };
+    let settled = wait_until(Duration::from_secs(5), || {
+        pids() == baseline + 1 && !procs().contains(&relay)
+    });
+    assert!(
+        settled,
+        "the exec relay must not hold a pid of the container cgroup: pids.current {} \
+         (baseline {baseline}, session {session}, relay {relay}), cgroup.procs {:?}",
+        pids(),
+        procs()
+    );
+    assert!(
+        procs().contains(&session),
+        "the session runs in the container leaf"
+    );
+    let relay_cg = std::fs::read_to_string(format!("/proc/{relay}/cgroup")).unwrap();
+    assert!(!relay_cg.contains("ctr-long"), "relay cgroup {relay_cg:?}");
+
+    // The relay still relays the session's status.
+    drop(stdin); // `read` sees EOF
+    assert!(rustkube_rt::util::wait_readable(
+        &x.pidfd,
+        Duration::from_secs(10)
+    ));
+    assert_eq!(x.wait(Duration::from_secs(5)), Some(6));
+    assert!(wait_until(Duration::from_secs(5), || pids() == baseline));
+    c.stop_sandbox(&pod, 0).unwrap();
+    c.remove_sandbox(&pod).unwrap();
+    println!("RK e2e exec_relay_outside_container_cgroup ok");
+}
+
+/// F-298(b): a privileged container sees the host's devices in `/dev`
+/// (containerd `WithHostDevices`): here `/dev/net/tun`, `/dev/fuse` and a
+/// loop block device the test attaches to a marker file, each with the host's
+/// type and major:minor, and each opens (the loop device reads the marker).
+/// The `/dev` tmpfs itself stays `nodev`. A non-privileged container of the
+/// same pod sees none of them (only the six standard nodes), and neither does
+/// a privileged container in a user-namespaced pod (`hostUsers: false`).
+/// The device binds exist only in the container's mount namespace (never the
+/// host's) and are gone from every mount namespace once the pod is removed.
+fn privileged_host_devices() {
+    let scratch = common::private_tempdir("hostdevs");
+    let lo = LoopDetach::attach_marker(&scratch.join("loop.img"));
+    let loopdev = lo.0.clone();
+    let want = host_dev_types(&[loopdev.as_str(), "/dev/net/tun", "/dev/fuse"]);
+
+    let s = stack("hostdevs", &[]);
+    let mut c = s.client();
+    let root = make_rootfs(&s.dir);
+    let pod = Stack::sandbox(&mut c, "phostdevs", "hostdevs-host");
+    let script = format!(
+        "for p in {l} /dev/net/tun /dev/fuse; do echo \"T $p $(stat -c '%F|%t:%T' $p 2>&1)\"; done; \
+         if [ -c /dev/net/tun ] && (: <>/dev/net/tun) 2>/dev/null; then echo 'O tun ok'; else echo 'O tun fail'; fi; \
+         if [ -c /dev/fuse ] && (: <>/dev/fuse) 2>/dev/null; then echo 'O fuse ok'; else echo 'O fuse fail'; fi; \
+         echo \"D $(head -c 17 {l} 2>&1)\"; \
+         awk '$5==\"/dev\" {{l=$0}} END {{print \"MI:\" l}}' /proc/self/mountinfo; \
+         echo \"C $(ls /dev | wc -l)\"; echo done; exec sleep 1000",
+        l = loopdev
+    );
+    let spec = |id: &str, privileged: bool, caps: u64| rustkube_rt::api::ContainerSpec {
+        id: Some(ContainerId::new(id).unwrap()),
+        pod_uid: Some(pod.clone()),
+        name: id.into(),
+        argv: vec!["/bin/sh".into(), "-c".into(), script.clone()],
+        rootfs: root.to_string_lossy().into_owned(),
+        env: vec!["PATH=/usr/sbin:/usr/bin:/sbin:/bin".into()],
+        capabilities: caps,
+        privileged,
+        ..rustkube_rt::api::ContainerSpec::default()
+    };
+    let mut logs = Vec::new();
+    for (id, privileged, caps) in [
+        ("hdpriv", true, rustkube_rt::launch::PRIVILEGED_CAPS),
+        ("hdplain", false, DEFAULT_CAPS),
+    ] {
+        let cid = ContainerId::new(id).unwrap();
+        c.create_container(spec(id, privileged, caps)).unwrap();
+        c.start_container(cid).unwrap();
+        Stack::wait_log(&mut c, cid, "done");
+        let log = std::fs::read_to_string(c.container_status(cid).unwrap().log_path).unwrap();
+        println!("RK e2e privileged_host_devices {id}:\n{log}");
+        logs.push(log);
+    }
+    let (priv_log, plain_log) = (&logs[0], &logs[1]);
+    for (p, t) in &want {
+        assert!(
+            priv_log.contains(&format!("T {p} {t}")),
+            "privileged: {p} must be the host node {t}:\n{priv_log}"
+        );
+        assert!(
+            !plain_log.contains(&format!("T {p} {t}")),
+            "non-privileged: {p} must be absent:\n{plain_log}"
+        );
+    }
+    assert!(
+        priv_log.contains("O tun ok"),
+        "privileged opens /dev/net/tun:\n{priv_log}"
+    );
+    assert!(
+        priv_log.contains("O fuse ok"),
+        "privileged opens /dev/fuse:\n{priv_log}"
+    );
+    assert!(
+        priv_log.contains("D F298B-LOOP-MARKER"),
+        "privileged reads {loopdev}:\n{priv_log}"
+    );
+    for log in [priv_log, plain_log] {
+        // `<id> <parent> <dev> <root> /dev <opts> ... - tmpfs ...`
+        let m = log
+            .lines()
+            .find_map(|l| l.split_once("MI:").map(|(_, m)| m.trim()))
+            .unwrap_or_default();
+        let opts = m.split(' ').nth(5).unwrap_or_default();
+        assert!(
+            m.contains(" - tmpfs ") && opts.split(',').any(|o| o == "nodev"),
+            "/dev tmpfs stays nodev: {m}"
+        );
+    }
+    let priv_pid = c
+        .container_status(ContainerId::new("hdpriv").unwrap())
+        .unwrap()
+        .pid;
+    assert_dev_bind_confined(priv_pid, &loopdev);
+    c.stop_sandbox(&pod, 0).unwrap();
+    c.remove_sandbox(&pod).unwrap();
+    let loop_root = loopdev.trim_start_matches("/dev");
+    assert!(
+        wait_until(Duration::from_secs(15), || dev_bind_holders(
+            loop_root, &loopdev
+        )
+        .is_empty()),
+        "{loopdev} bind outlived the pod in: {:?}",
+        dev_bind_holders(loop_root, &loopdev)
+    );
+
+    privileged_userns_gets_no_host_devices(&mut c, &spec, &want);
+    drop(root);
+    println!("RK e2e privileged_host_devices ok");
+}
+
+/// A loop device attached to a 1 MiB file starting with `F298B-LOOP-MARKER`;
+/// detached on drop.
+struct LoopDetach(String);
+
+impl LoopDetach {
+    fn attach_marker(img: &Path) -> Self {
+        let mut data = b"F298B-LOOP-MARKER".to_vec();
+        data.resize(1 << 20, 0);
+        std::fs::write(img, &data).unwrap();
+        let out = std::process::Command::new("losetup")
+            .args(["--find", "--show"])
+            .arg(img)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "losetup: {out:?}");
+        Self(String::from_utf8(out.stdout).unwrap().trim().to_owned())
+    }
+}
+
+impl Drop for LoopDetach {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("losetup")
+            .args(["-d", &self.0])
+            .status();
+    }
+}
+
+/// `(path, "<type>|<major hex>:<minor hex>")` of each host device node.
+fn host_dev_types(paths: &[&str]) -> Vec<(String, String)> {
+    paths
+        .iter()
+        .map(|p| {
+            let o = std::process::Command::new("stat")
+                .args(["-c", "%F|%t:%T", p])
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "host has no {p}: {o:?}");
+            (
+                (*p).to_owned(),
+                String::from_utf8(o.stdout).unwrap().trim().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// The loop node's bind is held by the privileged container's mount
+/// namespace (`priv_pid`) and never by the host's.
+fn assert_dev_bind_confined(priv_pid: i32, loopdev: &str) {
+    let loop_root = loopdev.trim_start_matches("/dev");
+    let holders = dev_bind_holders(loop_root, loopdev);
+    assert!(
+        holders.contains(&priv_pid),
+        "the privileged container ({priv_pid}) holds the {loopdev} bind: {holders:?}"
+    );
+    let own = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    assert!(
+        !own.lines().any(|l| is_dev_bind(l, loop_root, loopdev)),
+        "{loopdev} bind leaked into the host mount namespace:\n{own}"
+    );
+}
+
+/// `hostUsers: false`: a privileged container gets no host devices.
+fn privileged_userns_gets_no_host_devices(
+    c: &mut Client,
+    spec: &impl Fn(&str, bool, u64) -> rustkube_rt::api::ContainerSpec,
+    want: &[(String, String)],
+) {
+    let upod = PodUid::new("phostdevsu").unwrap();
+    c.create_sandbox(rustkube_rt::api::SandboxSpec {
+        pod_uid: upod.clone(),
+        name: "phostdevsu".into(),
+        namespace: "default".into(),
+        hostname: "hostdevs-userns".into(),
+        share_pid: false,
+        host_network: false,
+        host_pid: false,
+        host_ipc: false,
+        user_ns: Some(rustkube_rt::api::UserNsMapping {
+            host_start: 65_536,
+            length: 65_536,
+        }),
+    })
+    .unwrap();
+    let ucid = ContainerId::new("hdprivu").unwrap();
+    c.create_container(rustkube_rt::api::ContainerSpec {
+        pod_uid: Some(upod.clone()),
+        ..spec("hdprivu", true, rustkube_rt::launch::PRIVILEGED_CAPS)
+    })
+    .unwrap();
+    c.start_container(ucid).unwrap();
+    Stack::wait_log(c, ucid, "done");
+    let ulog = std::fs::read_to_string(c.container_status(ucid).unwrap().log_path).unwrap();
+    println!("RK e2e privileged_host_devices hdprivu:\n{ulog}");
+    for (p, t) in want {
+        assert!(
+            !ulog.contains(&format!("T {p} {t}")),
+            "privileged + user namespace: {p} must be absent:\n{ulog}"
+        );
+    }
+    c.stop_sandbox(&upod, 0).unwrap();
+    c.remove_sandbox(&upod).unwrap();
+}
+
+/// Whether a `mountinfo` line is the bind of the host device node `/dev<root>`
+/// onto `mount_point` (root field = the node's path inside devtmpfs).
+fn is_dev_bind(line: &str, root: &str, mount_point: &str) -> bool {
+    let mut f = line.split(' ').skip(3);
+    f.next() == Some(root) && f.next() == Some(mount_point)
+}
+
+/// Pids whose mount namespace has the bind of `/dev<root>` on `mount_point`.
+fn dev_bind_holders(root: &str, mount_point: &str) -> Vec<i32> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir("/proc").unwrap().flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|p| p.parse::<i32>().ok()) else {
+            continue;
+        };
+        let Ok(mi) = std::fs::read_to_string(e.path().join("mountinfo")) else {
+            continue;
+        };
+        if mi.lines().any(|l| is_dev_bind(l, root, mount_point)) {
+            out.push(pid);
+        }
+    }
+    out
+}
+
+/// containerd's default capability set (CRI non-privileged), incl. `CAP_MKNOD`.
+const DEFAULT_CAPS: u64 = (1 << 0)
+    | (1 << 1)
+    | (1 << 3)
+    | (1 << 4)
+    | (1 << 5)
+    | (1 << 6)
+    | (1 << 7)
+    | (1 << 8)
+    | (1 << 10)
+    | (1 << 13)
+    | (1 << 18)
+    | (1 << 27)
+    | (1 << 29)
+    | (1 << 31);
+
+/// Device nodes the device-cgroup probe creates: `(name, type, major, minor)`.
+/// The first group is runc's default allow list, the second is not on it.
+const DEVCG_ALLOWED: [(&str, &str, u32, u32); 9] = [
+    ("null", "c", 1, 3),
+    ("zero", "c", 1, 5),
+    ("full", "c", 1, 7),
+    ("random", "c", 1, 8),
+    ("urandom", "c", 1, 9),
+    ("tty", "c", 5, 0),
+    ("ptmx", "c", 5, 2),
+    ("pts0", "c", 136, 0),
+    ("tun", "c", 10, 200),
+];
+const DEVCG_DENIED: [(&str, &str, u32, u32); 6] = [
+    ("kmsg", "c", 1, 11),
+    ("mem", "c", 1, 1),
+    ("console", "c", 5, 1),
+    ("fuse", "c", 10, 229),
+    ("loop0", "b", 7, 0),
+    ("sda", "b", 8, 0),
+];
+
+/// Runs a host helper, **inside** `leaf` when given (it writes its own pid to
+/// `cgroup.procs`) that `mknod`s every [`DEVCG_ALLOWED`] / [`DEVCG_DENIED`]
+/// node in a fresh host directory and opens each one. Returns, per node,
+/// `(mknod ok, open denied by the device cgroup)`; the device cgroup answers
+/// `EPERM`, while a node whose driver refuses the open (`ENXIO`, `ENODEV`, …)
+/// counts as not denied.
+fn devcg_probe(leaf: Option<&Path>, phase: &str) -> Vec<(String, bool, bool)> {
+    use std::fmt::Write as _;
+    let dir = common::private_tempdir(&format!("devcg-{phase}"));
+    let mut script = String::new();
+    if let Some(leaf) = leaf {
+        writeln!(
+            script,
+            "echo $$ > '{}/cgroup.procs' || exit 9",
+            leaf.display()
+        )
+        .unwrap();
+    }
+    for (n, t, ma, mi) in DEVCG_ALLOWED.iter().chain(DEVCG_DENIED.iter()) {
+        let p = dir.join(n);
+        let p = p.display();
+        writeln!(
+            script,
+            "if mknod '{p}' {t} {ma} {mi} 2>/dev/null; then m=1; else m=0; fi\n\
+             e=$(dd if='{p}' of=/dev/null bs=1 count=0 2>&1) && e=OPENED\n\
+             echo \"N {n} $m $e\""
+        )
+        .unwrap();
+    }
+    let out = std::process::Command::new("/bin/sh")
+        .args(["-c", &script])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    println!(
+        "RK e2e device_cgroup {phase}: {}",
+        text.replace('\n', " ; ")
+    );
+    assert!(out.status.success(), "{phase}: helper failed: {out:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let rows: Vec<(String, bool, bool)> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("N "))
+        .map(|l| {
+            let mut it = l.splitn(3, ' ');
+            let n = it.next().unwrap().to_owned();
+            let m = it.next() == Some("1");
+            let e = it.next().unwrap_or("");
+            (n, m, e.contains("Operation not permitted"))
+        })
+        .collect();
+    assert_eq!(
+        rows.len(),
+        DEVCG_ALLOWED.len() + DEVCG_DENIED.len(),
+        "{text}"
+    );
+    rows
+}
+
+/// F-300: the capability probe passes the open cgroup by value. Require
+/// an independently successful borrowed query first, so a host refusing
+/// both queries cannot hide a descriptor closed before the syscall.
+fn device_cgroup_owned_query() {
+    use rustkube_rt::sys::bpf_query_cgroup_device;
+
+    let dir = std::fs::File::open("/sys/fs/cgroup").unwrap();
+    let borrowed = bpf_query_cgroup_device(&dir).expect("borrowed cgroup query");
+    println!("RK e2e device_cgroup_owned_query borrowed={borrowed}");
+    let owned = bpf_query_cgroup_device(dir).expect("owned cgroup query");
+    println!("RK e2e device_cgroup_owned_query owned={owned}");
+    assert_eq!(owned, borrowed);
+}
+
+fn devcg_programs(leaf: &Path) -> u32 {
+    let d = std::fs::File::open(leaf).unwrap();
+    rustkube_rt::sys::bpf_query_cgroup_device(&d).unwrap()
+}
+
+/// F-301: a non-privileged container's leaf carries a default-deny device
+/// cgroup that matches runc's default exactly: any char/block node may be
+/// `mknod`ed, only runc's allow list may be opened (`/dev/kmsg`, `/dev/mem`, a
+/// loop or disk node are `EPERM` even on a filesystem without `nodev`), and
+/// the container's own `/dev/null` / `/dev/zero` keep working. The program
+/// belongs to the cgroup, so it survives an rt respawn. A privileged
+/// container's leaf has no program (every device allowed).
+fn device_cgroup_default_deny() {
+    let mut s = stack("devcg", &[]);
+    let mut c = s.client();
+    // F-301 s1b: the start-up probe already says so, before any container.
+    assert!(
+        c.device_cgroup_support().unwrap(),
+        "CAP_DEVICE_CGROUP before any launch (start-up probe)"
+    );
+    let pod = Stack::sandbox(&mut c, "pdevcg", "devcg-host");
+    // The venue: outside any leaf, every node opens (no `nodev` on the scratch fs).
+    let host = devcg_probe(None, "host");
+    for (n, m, denied) in &host {
+        assert!(
+            *m && !*denied,
+            "venue: {n} must mknod + open outside a leaf: {host:?}"
+        );
+    }
+    let script = "head -c 8 /dev/zero > /dev/null && echo x > /dev/null && \
+                  head -c 8 /dev/urandom > /dev/null && echo up; exec sleep 1000";
+    let plain = s.run_sh(&mut c, &pod, "devplain", script, |_| {});
+    Stack::wait_log(&mut c, plain, "up");
+    let all = rustkube_rt::launch::PRIVILEGED_CAPS;
+    let privd = s.run_sh(&mut c, &pod, "devpriv", script, |sp| {
+        sp.privileged = true;
+        sp.capabilities = all;
+    });
+    Stack::wait_log(&mut c, privd, "up");
+    let (lp, lv) = (
+        leaf(&s, "pdevcg", "devplain"),
+        leaf(&s, "pdevcg", "devpriv"),
+    );
+
+    let check_plain = |phase: &str| {
+        let rows = devcg_probe(Some(lp.as_path()), phase);
+        for (n, m, denied) in &rows {
+            assert!(
+                *m,
+                "{phase}: mknod of {n} is allowed (runc `c *:* m`, `b *:* m`)"
+            );
+            let want = DEVCG_DENIED.iter().any(|d| d.0 == n);
+            assert_eq!(
+                *denied, want,
+                "{phase}: open of {n}: denied={denied}, runc's default says {want}: {rows:?}"
+            );
+        }
+        assert_eq!(
+            devcg_programs(&lp),
+            1,
+            "{phase}: one device program on the leaf"
+        );
+    };
+    check_plain("plain");
+    let applied = applied_of(&mut s, "devplain");
+    assert!(
+        applied.split(',').any(|b| b == "devices"),
+        "applied={applied}"
+    );
+    let applied = applied_of(&mut s, "devpriv");
+    assert!(
+        !applied.split(',').any(|b| b == "devices"),
+        "privileged: applied={applied}"
+    );
+    assert_eq!(
+        devcg_programs(&lv),
+        0,
+        "a privileged leaf has no device program"
+    );
+    for (n, m, denied) in devcg_probe(Some(lv.as_path()), "privileged") {
+        assert!(m && !denied, "privileged: {n} must mknod + open");
+    }
+
+    // The attachment is the cgroup's: a respawned rt changes nothing.
+    s.kill_rt(&mut c);
+    let mut c = s.client();
+    assert_eq!(
+        c.container_status(plain).unwrap().state,
+        ContainerState::Running
+    );
+    check_plain("after-rt-respawn");
+    assert_eq!(devcg_programs(&lv), 0);
+    assert!(
+        c.device_cgroup_support().unwrap(),
+        "CAP_DEVICE_CGROUP after the launches"
+    );
+
+    c.stop_sandbox(&pod, 0).unwrap();
+    c.remove_sandbox(&pod).unwrap();
+    println!("RK e2e device_cgroup_default_deny ok");
+}
+
+/// The `applied=` list rt logged for container `id`.
+fn applied_of(s: &mut Stack, id: &str) -> String {
+    let want = format!("RK rt started id={id} ");
+    let l = s
+        .lines
+        .wait_from(0, "rt started", Duration::from_secs(10), |l| {
+            l.starts_with(&want)
+        });
+    common::field(&l, "applied").unwrap_or_default().to_owned()
+}
+
+/// F-301 fallback (the attach-denied path). Runs only when `bpf(2)` is refused
+/// to this process (CI runs it under `systemd-run -p SystemCallFilter=~bpf`);
+/// otherwise it returns at once. A non-privileged container still RUNS, with no
+/// device program (`applied` lacks `devices`) and `nodev` as the barrier: with
+/// containerd's default capabilities (`CAP_MKNOD`) it can `mknod` a `/dev/kmsg`
+/// node on `/dev` and `/dev/shm`, but every open FAILS with `EACCES`.
+fn device_cgroup_fallback() {
+    let probe = std::fs::File::open("/sys/fs/cgroup").unwrap();
+    match rustkube_rt::sys::bpf_query_cgroup_device(&probe) {
+        Ok(_) => {
+            println!("RK e2e device_cgroup_fallback skipped: bpf(2) is available here");
+            return;
+        }
+        Err(e) => println!("RK e2e device_cgroup_fallback: bpf(2) refused here: {e}"),
+    }
+    let mut s = stack("devcg-fb", &[]);
+    let mut c = s.client();
+    // F-301 s1b: the start-up probe was refused too.
+    assert!(
+        !c.device_cgroup_support().unwrap(),
+        "no CAP_DEVICE_CGROUP where bpf(2) is refused"
+    );
+    let root = make_rootfs(&s.dir);
+    let pod = Stack::sandbox(&mut c, "pdevfb", "devfb-host");
+    let script = "for d in /dev /dev/shm; do \
+                    if mknod $d/f301-kmsg c 1 11 2>/dev/null; then m=1; else m=0; fi; \
+                    e=$(dd if=$d/f301-kmsg of=/dev/null bs=1 count=0 2>&1) && e=OPENED; \
+                    echo \"R $d $m $e\"; \
+                  done; echo done; exec sleep 1000";
+    let cid = ContainerId::new("devfb").unwrap();
+    c.create_container(rustkube_rt::api::ContainerSpec {
+        id: Some(cid),
+        pod_uid: Some(pod.clone()),
+        name: "devfb".into(),
+        argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+        rootfs: root.path.to_string_lossy().into_owned(),
+        env: vec!["PATH=/usr/sbin:/usr/bin:/sbin:/bin".into()],
+        capabilities: DEFAULT_CAPS,
+        ..rustkube_rt::api::ContainerSpec::default()
+    })
+    .unwrap();
+    c.start_container(cid).unwrap();
+    Stack::wait_log(&mut c, cid, "done");
+    let applied = applied_of(&mut s, "devfb");
+    assert!(
+        !applied.split(',').any(|b| b == "devices"),
+        "no device program can be attached here: applied={applied}"
+    );
+    assert!(
+        !c.device_cgroup_support().unwrap(),
+        "still no CAP_DEVICE_CGROUP after a refused launch"
+    );
+    let log = std::fs::read_to_string(c.container_status(cid).unwrap().log_path).unwrap();
+    let rows: Vec<&str> = log
+        .lines()
+        .filter_map(|l| l.split_once("R /").map(|(_, r)| r))
+        .collect();
+    println!("RK e2e device_cgroup_fallback rows: {rows:?}");
+    assert_eq!(rows.len(), 2, "{log}");
+    for r in &rows {
+        assert!(r.contains(" 1 "), "mknod must succeed (CAP_MKNOD): {r}");
+        assert!(!r.contains("OPENED"), "the open must FAIL: {r}");
+        assert!(
+            r.contains("Permission denied"),
+            "nodev must refuse it with EACCES: {r}"
+        );
+    }
+    assert_eq!(
+        c.container_status(cid).unwrap().state,
+        ContainerState::Running
+    );
+    c.stop_sandbox(&pod, 0).unwrap();
+    c.remove_sandbox(&pod).unwrap();
+    drop(root);
+    println!("RK e2e device_cgroup_fallback ok");
+}
+
+/// `L` (listing), `O` (open results) and `MI:` (`<point> <options>`) rows
+/// of a [`hostpath_device_nodes_devcg`] container's log, once it printed `done`.
+fn hpdev_rows(c: &mut Client, cid: ContainerId) -> [Vec<String>; 3] {
+    Stack::wait_log(c, cid, "done");
+    let log = std::fs::read_to_string(c.container_status(cid).unwrap().log_path).unwrap();
+    println!("RK e2e hostpath_device_nodes_devcg {cid:?}:\n{log}");
+    ["L ", "O ", "MI:"].map(|p| {
+        log.lines()
+            .filter_map(|l| l.splitn(4, ' ').nth(3))
+            .filter_map(|l| l.strip_prefix(p))
+            .map(|l| l.trim().to_owned())
+            .collect()
+    })
+}
+
+/// Per-mount options of the `MI:` row for `point` ([`hpdev_rows`]).
+fn hpdev_opts(mi: &[String], point: &str) -> Vec<String> {
+    let l = mi
+        .iter()
+        .find(|l| l.split(' ').next() == Some(point))
+        .unwrap_or_else(|| panic!("no {point} mount: {mi:?}"));
+    l.split(' ')
+        .nth(1)
+        .unwrap_or_default()
+        .split(',')
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The `O` row of node `n` ([`hpdev_rows`]).
+fn hpdev_open<'a>(opens: &'a [String], n: &str) -> &'a str {
+    opens
+        .iter()
+        .find(|o| o.starts_with(&format!("{n} ")))
+        .unwrap_or_else(|| panic!("{n}: {opens:?}"))
+}
+
+/// The staged `hostPath` of [`hostpath_device_nodes_devcg`]: `card0` =
+/// char 1:3 (runc's default allow list) and `kmsg` = char 1:11 (outside it).
+fn hpdev_nodes(dri: &Path) {
+    std::fs::create_dir_all(dri).unwrap();
+    for (n, minor) in [("card0", "3"), ("kmsg", "11")] {
+        let node = dri.join(n);
+        let st = std::process::Command::new("mknod")
+            .args(["-m", "0666"])
+            .arg(&node)
+            .args(["c", "1", minor])
+            .status()
+            .unwrap();
+        assert!(st.success(), "mknod {}", node.display());
+    }
+}
+
+const HPDEV_SCRIPT: &str = "echo \"L $(ls /hd | tr '\\n' ' ')\"; \
+    for n in card0 kmsg; do \
+      e=$(dd if=/hd/$n of=/dev/null bs=1 count=0 2>&1) && e=OPENED; \
+      echo \"O $n $e\"; \
+    done; \
+    awk '$5==\"/hd\" || $5==\"/pl\" {print \"MI:\" $5 \" \" $6}' /proc/self/mountinfo; \
+    echo done; exec sleep 1000";
+
+/// F-298(a) (non-privileged, real launches): a `hostPath` of device nodes
+/// (the GPU device-plugin `hostPath: /dev/dri` shape, [`hpdev_nodes`]) bound
+/// with `devices` into a non-privileged container with containerd's default
+/// capabilities, next to a plain bind:
+/// * device program attached (`applied` has `devices`): both nodes are
+///   listed, the device bind has no `nodev` (the plain one keeps it),
+///   `card0` opens and `kmsg` fails with `EPERM` from the program;
+/// * `bpf(2)` refused (the `SystemCallFilter=~bpf` venue of
+///   [`device_cgroup_fallback`]): the start is refused with
+///   `devcg::DEVCG_REFUSED` and the payload never runs;
+/// * without `devices` (rc12, the F-298 bug) the bind is `nodev` and both
+///   opens fail with `EACCES`.
+fn hostpath_device_nodes_devcg() {
+    let probe = std::fs::File::open("/sys/fs/cgroup").unwrap();
+    let bpf = rustkube_rt::sys::bpf_query_cgroup_device(&probe).is_ok();
+    println!("RK e2e hostpath_device_nodes_devcg: bpf(2) available={bpf}");
+    let scratch = std::fs::canonicalize(common::private_tempdir("hpdev")).unwrap();
+    let vroot = scratch.join("pods");
+    let (dri, plain) = (vroot.join("u1/volumes/dri"), vroot.join("u1/volumes/plain"));
+    hpdev_nodes(&dri);
+    std::fs::create_dir_all(&plain).unwrap();
+    let vr = vroot.to_string_lossy().into_owned();
+    let mut s = stack("hpdev", &["--volume-root", &vr]);
+    let mut c = s.client();
+    let root = make_rootfs(&s.dir);
+    std::fs::create_dir_all(root.join("hd")).unwrap();
+    std::fs::create_dir_all(root.join("pl")).unwrap();
+    let pod = Stack::sandbox(&mut c, "phpdev", "hpdev-host");
+    let create = |c: &mut Client, id: &str, devices: bool| {
+        let cid = ContainerId::new(id).unwrap();
+        c.create_container(rustkube_rt::api::ContainerSpec {
+            id: Some(cid),
+            pod_uid: Some(pod.clone()),
+            name: id.into(),
+            argv: vec!["/bin/sh".into(), "-c".into(), HPDEV_SCRIPT.into()],
+            rootfs: root.to_string_lossy().into_owned(),
+            env: vec!["PATH=/usr/sbin:/usr/bin:/sbin:/bin".into()],
+            capabilities: DEFAULT_CAPS,
+            mounts: vec![
+                rustkube_rt::api::MountSpec {
+                    devices,
+                    ..vol_mount(&dri, "", "/hd", false)
+                },
+                vol_mount(&plain, "", "/pl", false),
+            ],
+            ..rustkube_rt::api::ContainerSpec::default()
+        })
+        .unwrap();
+        cid
+    };
+
+    // rc12 shape: no `devices`, so `nodev` refuses every open with EACCES.
+    let nd = create(&mut c, "hpnodev", false);
+    c.start_container(nd).unwrap();
+    let [ls, opens, mi] = hpdev_rows(&mut c, nd);
+    assert_eq!(ls, ["card0 kmsg"], "{ls:?}");
+    assert!(
+        hpdev_opts(&mi, "/hd").iter().any(|o| o == "nodev"),
+        "{mi:?}"
+    );
+    assert_eq!(opens.len(), 2, "{opens:?}");
+    for o in &opens {
+        assert!(
+            !o.contains("OPENED") && o.contains("Permission denied"),
+            "nodev: {o}"
+        );
+    }
+
+    let dv = create(&mut c, "hpdev", true);
+    if bpf {
+        c.start_container(dv).unwrap();
+        let applied = applied_of(&mut s, "hpdev");
+        assert!(
+            applied.split(',').any(|b| b == "devices"),
+            "device program attached: applied={applied}"
+        );
+        let [ls, opens, mi] = hpdev_rows(&mut c, dv);
+        assert_eq!(ls, ["card0 kmsg"], "{ls:?}");
+        let hd = hpdev_opts(&mi, "/hd");
+        assert!(
+            hd.iter().any(|o| o == "nosuid") && !hd.iter().any(|o| o == "nodev"),
+            "{mi:?}"
+        );
+        assert!(
+            hpdev_opts(&mi, "/pl").iter().any(|o| o == "nodev"),
+            "{mi:?}"
+        );
+        assert_eq!(opens.len(), 2, "{opens:?}");
+        assert!(hpdev_open(&opens, "card0").contains("OPENED"), "{opens:?}");
+        let k = hpdev_open(&opens, "kmsg");
+        assert!(
+            !k.contains("OPENED") && k.contains("Operation not permitted"),
+            "the device program must refuse kmsg with EPERM: {k}"
+        );
+        assert_eq!(
+            c.container_status(dv).unwrap().state,
+            ContainerState::Running
+        );
+    } else {
+        let e = c.start_container(dv).unwrap_err().to_string();
+        println!("RK e2e hostpath_device_nodes_devcg refused: {e}");
+        assert!(rustkube_rt::devcg::is_devcg_refusal(&e), "{e}");
+        assert!(e.contains("mount /hd: "), "{e}");
+        assert_ne!(
+            c.container_status(dv).unwrap().state,
+            ContainerState::Running
+        );
+    }
+    c.stop_sandbox(&pod, 0).unwrap();
+    c.remove_sandbox(&pod).unwrap();
+    drop(root);
+    common::remove_tree_unless_mounted(&scratch).unwrap();
+    let how = if bpf { "attached" } else { "refused" };
+    println!("RK e2e hostpath_device_nodes_devcg {how} ok");
+}
+
+/// F-300 (S5, real launches): a device-plugin allocation. The host node is a
+/// `fuse`-numbered char node (10:229, outside runc's default allow list) in a
+/// scratch directory, passed as an `O_PATH` fd with a `devices` entry for
+/// `/dev/gpu0`; rt resolves the numbers from the fd (the client sends none):
+/// * device program attached: `/dev/gpu0` opens inside the container, and the
+///   leaf's program now allows exactly 10:229 on top of runc's default list —
+///   every other [`DEVCG_DENIED`] sibling (`kmsg`, `mem`, `loop0`, …) is still
+///   `EPERM`;
+/// * `bpf(2)` refused: the start is refused with `devcg::DEVCG_REFUSED` naming
+///   the device path, and the payload never runs.
+fn allocated_devices_devcg() {
+    use rustkube_rt::api::{DEVICE_ACCESS_READ, DEVICE_ACCESS_WRITE, DeviceKind, DeviceSpec};
+    use std::os::fd::AsFd as _;
+    let probe = std::fs::File::open("/sys/fs/cgroup").unwrap();
+    let bpf = rustkube_rt::sys::bpf_query_cgroup_device(&probe).is_ok();
+    println!("RK e2e allocated_devices_devcg: bpf(2) available={bpf}");
+    let scratch = std::fs::canonicalize(common::private_tempdir("allocdev")).unwrap();
+    let node = scratch.join("gpu0");
+    let st = std::process::Command::new("mknod")
+        .args(["-m", "0666"])
+        .arg(&node)
+        .args(["c", "10", "229"])
+        .status()
+        .unwrap();
+    assert!(st.success(), "mknod {}", node.display());
+    let host = rustix::fs::open(
+        &node,
+        rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .unwrap();
+    // The scratch node above is on a data filesystem. A real plugin also
+    // needs to work on devtmpfs, outside the six canonical /dev paths.
+    let dev_node = rustix::fs::open(
+        "/dev/null",
+        rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .unwrap();
+    let mut s = stack("allocdev", &[]);
+    let mut c = s.client();
+    let root = make_rootfs(&s.dir);
+    let pod = Stack::sandbox(&mut c, "pallocdev", "allocdev-host");
+    let script = "awk '$5==\"/dev/plugin-null\" {print \"PLUGIN_MOUNT \" $6}' /proc/self/mountinfo; \
+                  printf test >/dev/plugin-null && echo PLUGIN_WRITE_OK; \
+                  e=$(dd if=/dev/gpu0 of=/dev/null bs=1 count=0 2>&1) && e=OPENED; \
+                  echo \"G $e\"; echo done; exec sleep 1000";
+    let mapping = |path: &str| DeviceSpec {
+        container_path: path.into(),
+        access: DEVICE_ACCESS_READ | DEVICE_ACCESS_WRITE,
+        kind: DeviceKind::Unresolved,
+        major: 0,
+        minor: 0,
+    };
+    let cid = ContainerId::new("allocdev").unwrap();
+    c.create_container_with_fds(
+        rustkube_rt::api::ContainerSpec {
+            id: Some(cid),
+            pod_uid: Some(pod.clone()),
+            name: "allocdev".into(),
+            argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+            rootfs: root.path.to_string_lossy().into_owned(),
+            env: vec!["PATH=/usr/sbin:/usr/bin:/sbin:/bin".into()],
+            capabilities: DEFAULT_CAPS,
+            devices: vec![mapping("/dev/gpu0"), mapping("/dev/plugin-null")],
+            ..rustkube_rt::api::ContainerSpec::default()
+        },
+        &[host.as_fd(), dev_node.as_fd()],
+    )
+    .unwrap();
+    drop(host);
+    drop(dev_node);
+    if bpf {
+        c.start_container(cid).unwrap();
+        Stack::wait_log(&mut c, cid, "done");
+        let applied = applied_of(&mut s, "allocdev");
+        assert!(
+            applied.split(',').any(|b| b == "devices"),
+            "device program attached: applied={applied}"
+        );
+        let log = std::fs::read_to_string(c.container_status(cid).unwrap().log_path).unwrap();
+        println!("RK e2e allocated_devices_devcg log:\n{log}");
+        let g: Vec<&str> = log.lines().filter(|l| l.contains(" G ")).collect();
+        assert_eq!(g.len(), 1, "{log}");
+        assert!(g[0].contains("OPENED"), "the allocated device opens: {log}");
+        let opts = log
+            .lines()
+            .find_map(|line| line.split_once("PLUGIN_MOUNT ").map(|(_, flags)| flags))
+            .expect("missing plugin node in mountinfo");
+        assert!(opts.split(',').any(|f| f == "ro"), "{log}");
+        assert!(log.contains("PLUGIN_WRITE_OK"), "{log}");
+        let lp = leaf(&s, "pallocdev", "allocdev");
+        let rows = devcg_probe(Some(lp.as_path()), "allocated");
+        for (n, m, denied) in &rows {
+            assert!(*m, "allocated: mknod of {n} is allowed");
+            let want = n != "fuse" && DEVCG_DENIED.iter().any(|d| d.0 == n);
+            assert_eq!(
+                *denied, want,
+                "allocated: open of {n}: denied={denied}, want {want}: {rows:?}"
+            );
+        }
+        assert_eq!(devcg_programs(&lp), 1, "one device program on the leaf");
+        assert_eq!(
+            c.container_status(cid).unwrap().state,
+            ContainerState::Running
+        );
+    } else {
+        let e = c.start_container(cid).unwrap_err().to_string();
+        println!("RK e2e allocated_devices_devcg refused: {e}");
+        assert!(rustkube_rt::devcg::is_devcg_refusal(&e), "{e}");
+        assert!(e.contains("/dev/gpu0"), "{e}");
+        assert_ne!(
+            c.container_status(cid).unwrap().state,
+            ContainerState::Running
+        );
+    }
+    c.stop_sandbox(&pod, 0).unwrap();
+    c.remove_sandbox(&pod).unwrap();
+    drop(root);
+    common::remove_tree_unless_mounted(&scratch).unwrap();
+    let how = if bpf { "attached" } else { "refused" };
+    println!("RK e2e allocated_devices_devcg {how} ok");
+}
+
+/// Loads (`-r`) or removes (`-R`) an `AppArmor` profile with `apparmor_parser`.
+fn apparmor_parser(op: &str, profile: &str) {
+    use std::io::Write as _;
+    let mut p = std::process::Command::new("apparmor_parser")
+        .arg(op)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("apparmor_parser (apt install apparmor)");
+    p.stdin
+        .take()
+        .unwrap()
+        .write_all(profile.as_bytes())
+        .unwrap();
+    assert!(p.wait().unwrap().success(), "apparmor_parser {op}");
+}
+
+/// F-286: a container with an `AppArmor` profile (upstream `localhost/<name>`)
+/// runs in it from its first instruction — a write the profile denies fails,
+/// and `attr/apparmor/current` names the profile — and so does an exec
+/// session into it; a container without one stays unconfined; an unloaded
+/// profile is refused at create with containerd's message. On a host without
+/// `AppArmor` every profile is refused (`apparmor is not supported`), unless
+/// `RK_REQUIRE_APPARMOR=1` demands an `AppArmor` host.
+fn apparmor_profile_enforced() {
+    let mut s = stack("apparmor", &[]);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let pod = Stack::sandbox(&mut c, "p-aa", "aa-host");
+    let named = |id: &str, profile: &str| rustkube_rt::api::ContainerSpec {
+        id: Some(ContainerId::new(id).unwrap()),
+        pod_uid: Some(pod.clone()),
+        name: id.into(),
+        argv: vec!["/bin/true".into()],
+        apparmor_profile: Some(profile.into()),
+        ..rustkube_rt::api::ContainerSpec::default()
+    };
+    if !rustkube_rt::apparmor::host_enabled() {
+        assert_ne!(
+            std::env::var("RK_REQUIRE_APPARMOR").as_deref(),
+            Ok("1"),
+            "RK_REQUIRE_APPARMOR=1 on a host without AppArmor"
+        );
+        let e = c.create_container(named("aa-off", "p")).unwrap_err();
+        assert!(e.to_string().contains("apparmor is not supported"), "{e}");
+        println!("RK e2e apparmor_profile_enforced ok (host without AppArmor)");
+        return;
+    }
+    let name = format!("rk-e2e-deny-write-{}", std::process::id());
+    let profile = format!(
+        "#include <tunables/global>\nprofile {name} flags=(attach_disconnected) {{\n  \
+         #include <abstractions/base>\n  file,\n  deny /** w,\n}}\n"
+    );
+    apparmor_parser("-r", &profile);
+
+    // Unloaded: refused at create, nothing runs.
+    let e = c
+        .create_container(named("aa-missing", "rk-e2e-not-loaded"))
+        .unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("apparmor profile not found rk-e2e-not-loaded"),
+        "{e}"
+    );
+
+    let probe = "read -r cur < /proc/self/attr/apparmor/current; echo \"label=$cur\"; \
+                 if echo x > \"$RK_DIR/aa-$RK_ID\"; then exit 0; else exit 13; fi";
+    let confined = s.run_sh(&mut c, &pod, "aa-deny", probe, |sp| {
+        sp.apparmor_profile = Some(name.clone());
+    });
+    let e = exit_of(&wait_exit(&mut ev, confined, Duration::from_secs(10)));
+    assert_eq!(e.code, 13, "the profile denies the write");
+    Stack::wait_log(&mut c, confined, &format!("label={name} (enforce)"));
+    assert!(!s.dir.join("aa-aa-deny").exists());
+    // Control: the same probe without a profile writes.
+    let free = s.run_sh(&mut c, &pod, "aa-free", probe, |_| {});
+    let e = exit_of(&wait_exit(&mut ev, free, Duration::from_secs(10)));
+    Stack::wait_log(&mut c, free, "label=unconfined");
+    assert_eq!(e.code, 0);
+    assert!(s.dir.join("aa-aa-free").exists());
+
+    // An exec session enters the container's profile too.
+    let long = s.run_sh(&mut c, &pod, "aa-long", "echo up; exec sleep 1000", |sp| {
+        sp.apparmor_profile = Some(name.clone());
+    });
+    Stack::wait_log(&mut c, long, "up");
+    let mut x = c
+        .exec(
+            long,
+            vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "read -r cur < /proc/self/attr/apparmor/current; echo \"label=$cur\"; \
+                 echo x > /tmp/rk-aa-exec-probe || echo denied"
+                    .into(),
+            ],
+            false,
+        )
+        .unwrap();
+    drop(x.stdio.remove(0));
+    let out = read_until(x.stdio.remove(0), "denied", Duration::from_secs(10));
+    assert!(out.contains(&format!("label={name} (enforce)")), "{out:?}");
+    assert!(out.contains("denied"), "{out:?}");
+    assert!(!Path::new("/tmp/rk-aa-exec-probe").exists());
+    assert_eq!(x.wait(Duration::from_secs(10)), Some(0));
+
+    default_profile_applied(&mut s, &mut c, &mut ev, &pod);
+
+    c.stop_sandbox(&pod, 0).unwrap();
+    c.remove_sandbox(&pod).unwrap();
+    apparmor_parser("-R", &profile);
+    println!("RK e2e apparmor_profile_enforced ok");
+}
+
+/// F-293: appends an extension tag no released rt writes (`0xC7`, as a
+/// newer rt would journal a new setting) to every journal record that
+/// carries the spec of one of `ids` (`ContainerCreated` events and compacted
+/// container records), re-framing each. Returns how many records changed.
+fn tag_journal_records_as_future(journal: &Path, ids: &[ContainerId]) -> usize {
+    use rustkube_rt::journal::{Record, decode_record, scan_records};
+    let data = std::fs::read(journal).unwrap();
+    let (bodies, _) = scan_records(&data);
+    let mut out = Vec::with_capacity(data.len() + 64);
+    let mut tagged = 0;
+    for body in bodies {
+        let id = match decode_record(body) {
+            Ok(Record::Event(Event {
+                kind: EventKind::ContainerCreated(spec),
+                ..
+            })) => spec.id,
+            Ok(Record::Container(c)) => c.spec.id,
+            _ => None,
+        };
+        let mut b = body.to_vec();
+        if id.is_some_and(|i| ids.contains(&i)) {
+            b.push(0xC7);
+            tagged += 1;
+        }
+        out.extend_from_slice(&u32::try_from(b.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(&rustkube_rt::codec::crc32(&b).to_le_bytes());
+        out.extend_from_slice(&b);
+    }
+    // Atomically (the anchor respawns rt ~100 ms after the kill): a
+    // private temp file renamed over the journal.
+    let tmp = journal.with_extension("f293");
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .unwrap();
+        f.write_all(&out).unwrap();
+        f.sync_all().unwrap();
+    }
+    std::fs::rename(&tmp, journal).unwrap();
+    tagged
+}
+
+/// F-293: the respawned rt reported every tagged record unreadable and
+/// every running tagged container killed, and retired the created one.
+fn assert_rollback_reports(s: &mut Stack, mark: usize, tagged: usize, gone: &[ContainerId]) {
+    let loaded = s
+        .lines
+        .wait_from(mark, "journal_loaded", Duration::from_secs(5), |l| {
+            l.starts_with("RK rt journal_loaded")
+        });
+    assert_eq!(
+        common::field(&loaded, "unreadable"),
+        Some(tagged.to_string().as_str()),
+        "{loaded}"
+    );
+    let recovery = s
+        .lines
+        .wait_from(mark, "recovery_done", Duration::from_secs(5), |l| {
+            l.starts_with("RK rt recovery_done")
+        });
+    println!("RK e2e f293 tagged={tagged} {recovery}");
+    assert_eq!(
+        common::field(&recovery, "unreadable_killed"),
+        Some(gone.len().to_string().as_str()),
+        "{recovery}"
+    );
+    assert_eq!(
+        common::field(&recovery, "unreadable_retired"),
+        Some("1"),
+        "{recovery}"
+    );
+    for id in gone {
+        s.lines
+            .wait_from(mark, "unreadable report", Duration::from_secs(5), |l| {
+                l.starts_with("RK rt recovery_unreadable_container")
+                    && common::field(l, "id") == Some(id.to_string().as_str())
+                    && common::field(l, "action") == Some("killed")
+            });
+    }
+}
+
+/// F-293: each retired container is `Exited{137, ContainerStatusUnknown}`,
+/// can be neither started nor exec'd, and its process (`pids`) is no
+/// longer running.
+fn assert_never_run_again(c: &mut Client, ids: &[ContainerId], pids: &[i32]) {
+    for id in ids.iter().copied() {
+        let st = c.container_status(id).unwrap();
+        assert_eq!(st.state, ContainerState::Exited, "{id}");
+        let exit = st.exit.unwrap();
+        assert_eq!((exit.code, exit.reason), (137, ExitReason::Unknown), "{id}");
+        let e = c.start_container(id).unwrap_err().to_string();
+        assert!(e.contains("not in state Created"), "{id}: {e}");
+        assert!(
+            c.exec(id, vec!["/bin/true".into()], false).is_err(),
+            "{id} exec"
+        );
+    }
+    // Gone or a zombie (reaped once the anchor removes it): never running.
+    let running = |pid: i32| {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|st| {
+            st.rsplit_once(") ")
+                .is_some_and(|(_, r)| !r.starts_with('Z'))
+        })
+    };
+    for &pid in pids {
+        assert!(
+            wait_until(Duration::from_secs(5), || !running(pid)),
+            "pid {pid} still running"
+        );
+    }
+}
+
+/// F-293: a rollback onto this rt from a newer one. While no rt is alive,
+/// the journal records of a privileged, an unmasked-procMount and (on an
+/// AppArmor host) an AppArmor-profiled running container, plus a created
+/// privileged one, gain an extension tag this rt does not know. The
+/// respawned rt must open the journal, keep the plain container running and
+/// logging, and kill + report the unreadable ones as `Exited{137,
+/// ContainerStatusUnknown}`; none is ever started or exec'd again.
+fn journal_rollback_quarantine() {
+    let mut s = stack("f293", &[]);
+    let mut c = s.client();
+    let pod = Stack::sandbox(&mut c, "p1", "f293");
+    let aa = rustkube_rt::apparmor::host_enabled();
+    let name = format!("rk-e2e-f293-{}", std::process::id());
+    let profile = format!(
+        "#include <tunables/global>\nprofile {name} flags=(attach_disconnected) {{\n  \
+         #include <abstractions/base>\n  file,\n}}\n"
+    );
+    if aa {
+        apparmor_parser("-r", &profile);
+    }
+    let plain = s.run_sh(
+        &mut c,
+        &pod,
+        "plain",
+        "i=0; while :; do echo \"tick $i\"; i=$((i+1)); sleep 0.2; done",
+        |_| {},
+    );
+    let sleeper = "echo up; exec sleep 1000";
+    let mut gone = vec![
+        s.run_sh(&mut c, &pod, "priv", sleeper, |sp| sp.privileged = true),
+        s.run_sh(&mut c, &pod, "procmount", sleeper, |sp| {
+            sp.unmasked_proc_mount = true;
+        }),
+    ];
+    if aa {
+        let n = name.clone();
+        gone.push(s.run_sh(&mut c, &pod, "aa", sleeper, move |sp| {
+            sp.apparmor_profile = Some(n);
+        }));
+    }
+    let pending = ContainerId::new("pending").unwrap();
+    c.create_container(rustkube_rt::api::ContainerSpec {
+        id: Some(pending),
+        pod_uid: Some(pod.clone()),
+        name: "pending".into(),
+        argv: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "touch \"$RK_DIR/pending-ran\"".into(),
+        ],
+        env: vec![format!("RK_DIR={}", s.dir.display())],
+        privileged: true,
+        ..rustkube_rt::api::ContainerSpec::default()
+    })
+    .unwrap();
+    let mut pids = Vec::new();
+    for id in &gone {
+        Stack::wait_log(&mut c, *id, "up");
+        pids.push(c.container_status(*id).unwrap().pid);
+    }
+    Stack::wait_log(&mut c, plain, "tick 2");
+
+    let journal = s.run_dir.join("journal").join("events.journal");
+    let mut ids = gone.clone();
+    ids.push(pending);
+    let mut tagged = 0;
+    let mark = s.lines.mark();
+    s.kill_rt_with(&mut c, || {
+        tagged = tag_journal_records_as_future(&journal, &ids);
+    });
+    assert!(tagged >= ids.len(), "tagged {tagged} records for {ids:?}");
+    assert_rollback_reports(&mut s, mark, tagged, &gone);
+
+    let mut c = s.client();
+    assert_never_run_again(&mut c, &ids, &pids);
+    assert!(
+        !s.dir.join("pending-ran").exists(),
+        "the created container never ran"
+    );
+    let st = c.container_status(plain).unwrap();
+    assert_eq!(
+        st.state,
+        ContainerState::Running,
+        "the readable container survives"
+    );
+    let before = std::fs::read_to_string(&st.log_path)
+        .unwrap()
+        .lines()
+        .count();
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            std::fs::read_to_string(&st.log_path)
+                .unwrap()
+                .lines()
+                .count()
+                > before + 2
+        }),
+        "plain keeps logging"
+    );
+    c.stop_sandbox(&pod, 0).unwrap();
+    c.remove_sandbox(&pod).unwrap();
+    if aa {
+        apparmor_parser("-R", &profile);
+    }
+    println!("RK e2e journal_rollback_quarantine ok");
+}
+
+/// F-289: the runtime's default profile (what the kubelet sends for
+/// `RuntimeDefault` and an unset profile) is generated and loaded at create
+/// on first use, and the payload runs in it from its first instruction while
+/// still writing its own files.
+fn default_profile_applied(s: &mut Stack, c: &mut Client, ev: &mut Client, pod: &PodUid) {
+    let d = rustkube_rt::apparmor::DEFAULT_PROFILE;
+    if !rustkube_rt::apparmor::host_supports() {
+        assert_ne!(
+            std::env::var("RK_REQUIRE_APPARMOR").as_deref(),
+            Ok("1"),
+            "RK_REQUIRE_APPARMOR=1 without containerd's hostSupports (apparmor_parser)"
+        );
+        println!("RK e2e default_profile skipped (no AppArmor support)");
+        return;
+    }
+    let probe = "read -r cur < /proc/self/attr/apparmor/current; echo \"label=$cur\"; \
+                 echo x > \"$RK_DIR/aa-$RK_ID\" && echo wrote";
+    let id = s.run_sh(c, pod, "aa-default", probe, |sp| {
+        sp.apparmor_profile = Some(d.into());
+    });
+    let e = exit_of(&wait_exit(ev, id, Duration::from_secs(10)));
+    assert_eq!(
+        e.code, 0,
+        "the default profile allows the container's own writes"
+    );
+    Stack::wait_log(c, id, &format!("label={d} (enforce)"));
+    assert!(s.dir.join("aa-aa-default").exists());
+    let list = std::fs::read_to_string(rustkube_rt::apparmor::PROFILES_LIST).unwrap();
+    assert!(
+        rustkube_rt::apparmor::profile_listed(&list, d),
+        "{d} loaded on first use"
+    );
+    println!("RK e2e default_profile ok: {d} (enforce)");
 }
 
 /// P0-2: a writable root (and its writable submount) is `nodev` on every
@@ -1158,12 +2461,36 @@ fn volume_mount_propagation() {
     println!("RK e2e volume_mount_propagation ok");
 }
 
+/// The `/dev` mount a process in the container sees, from the `MI:<line>`
+/// rows of a CRI log (every `/proc/self/mountinfo` line whose mount point is
+/// `/dev`): the one no other `/dev` mount is stacked on, i.e. whose mount id is
+/// nobody's parent id. Never the last line: a bind attached with `move_mount`
+/// onto the runtime's `/dev` tmpfs can be listed before that tmpfs.
+fn top_dev_mount(log: &str) -> String {
+    let rows: Vec<&str> = log
+        .lines()
+        .filter_map(|l| l.splitn(4, ' ').nth(3))
+        .filter_map(|l| l.strip_prefix("MI:"))
+        .map(str::trim)
+        .filter(|l| l.split(' ').nth(4) == Some("/dev"))
+        .collect();
+    println!("RK e2e /dev mountinfo rows: {rows:#?}");
+    let field = |l: &str, i: usize| l.split(' ').nth(i).unwrap_or_default().to_owned();
+    let top: Vec<&str> = rows
+        .iter()
+        .copied()
+        .filter(|l| !rows.iter().any(|o| field(o, 1) == field(l, 0)))
+        .collect();
+    assert_eq!(top.len(), 1, "exactly one top /dev mount: {rows:#?}\n{log}");
+    top.first().map(|l| (*l).to_owned()).unwrap_or_default()
+}
+
 /// SeaweedFS CSI regression end to end (privileged, real launches): the
 /// host's `/dev`, staged beneath `--volume-root` the way
 /// `rustkube-kubelet-rt` forwards a non-propagating `hostPath: /dev`
 /// (`host_path: false`), bound over the container's `/dev`:
-/// * rt refuses `devices` at create for `privileged: false` (even with every
-///   capability) and for a privileged container missing `CAP_MKNOD`;
+/// * rt refuses `devices` at create for a privileged container missing
+///   `CAP_MKNOD` (`privileged: false` is `hostpath_device_nodes_devcg`);
 /// * without `devices` (the verifier failure) start fails on the launcher's
 ///   own `open /dev/null` with `EACCES`: the bind is `nodev`;
 /// * with `devices` (explicitly privileged, every capability, no user
@@ -1208,17 +2535,14 @@ fn privileged_host_dev_volume() {
             mounts: vec![dev(devices)],
             ..rustkube_rt::api::ContainerSpec::default()
         };
-    for (id, privileged, caps) in [
-        ("dev-unpriv", false, all),
-        ("dev-nomknod", true, all & !(1 << 27)),
-    ] {
-        let e = c
-            .create_container(spec_for(id, privileged, caps, true))
-            .unwrap_err()
-            .to_string();
-        println!("RK e2e hostdev refused {id}: {e}");
-        assert!(e.contains("privileged"), "{id}: {e}");
-    }
+    // A `privileged: false` request is deferred to the launcher's
+    // device-program gate (F-298(a), `hostpath_device_nodes_devcg`).
+    let e = c
+        .create_container(spec_for("dev-nomknod", true, all & !(1 << 27), true))
+        .unwrap_err()
+        .to_string();
+    println!("RK e2e hostdev refused dev-nomknod: {e}");
+    assert!(e.contains("privileged"), "dev-nomknod: {e}");
     let nd = ContainerId::new("dev-nodev").unwrap();
     c.create_container(spec_for("dev-nodev", true, all, false))
         .unwrap();
@@ -1230,7 +2554,7 @@ fn privileged_host_dev_volume() {
     );
 
     let script = "echo x > /dev/null && echo null-ok || echo NULL_FAILED; \
-        awk '$5==\"/dev\" {l=$0} END {print \"MI:\" l}' /proc/self/mountinfo; echo done";
+        awk '$5==\"/dev\" {print \"MI:\" $0}' /proc/self/mountinfo; echo done";
     let cid = s.run_sh(&mut c, &pod, "dev-priv", script, |sp| {
         sp.rootfs = root.to_string_lossy().into_owned();
         sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
@@ -1252,13 +2576,7 @@ fn privileged_host_dev_volume() {
     assert_eq!(exit.code, 0, "{text}");
     assert!(text.contains("null-ok"), "{text}");
     // Each CRI log line is `<timestamp> <stream> <F|P> <payload>`.
-    let mi = text
-        .lines()
-        .filter_map(|l| l.splitn(4, ' ').nth(3))
-        .find_map(|l| l.strip_prefix("MI:"))
-        .map(str::trim)
-        .filter(|l| l.split(' ').nth(4) == Some("/dev"))
-        .unwrap_or_else(|| panic!("no /dev mountinfo line: {text}"));
+    let mi = top_dev_mount(&text);
     let opts: Vec<&str> = mi
         .split(' ')
         .nth(5)
@@ -2635,7 +3953,10 @@ fn ephemeral_target_confinement_and_seccomp() {
         "  me=$(awk '/^Uid:/{print $2}' /proc/$$/status 2>/dev/null || true); ",
         "  [ -n \"$me\" ] || ok=0; ",
         "  for p in /proc/[0-9]*; do ",
-        "    [ -d \"$p\" ] || { ok=0; continue; }; ",
+        // Listed by the glob but gone now: a PID that exited in between
+        // (the debugger forks `cat`/`sleep` every 20 ms) is the benign race,
+        // not a blind read.
+        "    [ -d \"$p\" ] || continue; ",
         "    pid=${p#/proc/}; ",
         "    [ \"$pid\" = \"1\" ] || [ \"$pid\" = \"$$\" ] && continue; ",
         "    st=$(cat \"$p/status\" 2>/dev/null || true); ",
@@ -3786,9 +5107,20 @@ fn main() -> ExitCode {
         ("teardown_mount_guards", teardown_mount_guards),
         ("ec2_exit_codes_oom_cleanup", ec2_exit_codes_oom_cleanup),
         ("ec2_rootfs_identity_exec", ec2_rootfs_identity_exec),
+        (
+            "exec_relay_outside_container_cgroup",
+            exec_relay_outside_container_cgroup,
+        ),
+        ("apparmor_profile_enforced", apparmor_profile_enforced),
         ("volume_bind_mounts", volume_bind_mounts),
         ("volume_mount_propagation", volume_mount_propagation),
         ("privileged_host_dev_volume", privileged_host_dev_volume),
+        ("privileged_host_devices", privileged_host_devices),
+        ("device_cgroup_owned_query", device_cgroup_owned_query),
+        ("device_cgroup_default_deny", device_cgroup_default_deny),
+        ("device_cgroup_fallback", device_cgroup_fallback),
+        ("hostpath_device_nodes_devcg", hostpath_device_nodes_devcg),
+        ("allocated_devices_devcg", allocated_devices_devcg),
         (
             "host_path_passed_fd_confinement_symlink_and_mountinfo",
             host_path_passed_fd_confinement_symlink_and_mountinfo,
@@ -3798,6 +5130,7 @@ fn main() -> ExitCode {
             systemd_logs_passed_fd_attach_failure_aborts_before_payload,
         ),
         ("ec1_crash_recovery", ec1_crash_recovery),
+        ("journal_rollback_quarantine", journal_rollback_quarantine),
         ("ec3_journal_replay", ec3_journal_replay),
         ("cri_rotation", cri_rotation),
         ("exec_mount_ns_confinement", exec_mount_ns_confinement),

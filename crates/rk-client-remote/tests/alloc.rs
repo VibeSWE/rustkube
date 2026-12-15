@@ -145,7 +145,6 @@ fn short_key_from_and_rv_scan_escaped_keys_perform_zero_heap_allocations() {
 /// (`clippy::large_futures`); warm-up calls absorb one-time runtime, pool and
 /// `Bytes` promotion allocations.
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn remote_get_request_path_alloc_probe() {
     const WARMUP: usize = 4;
     const REQUESTS: usize = 32;
@@ -193,7 +192,7 @@ fn remote_get_request_path_alloc_probe() {
     let _warmup_allocs = run(WARMUP);
     let n = run(REQUESTS);
 
-    const REQUEST_PATH_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const REQUEST_PATH_ALLOCS_BUDGET: usize = 544;
     assert!(
         n <= REQUEST_PATH_ALLOCS_BUDGET,
         "REQUEST_PATH_ALLOCS measured {n}"

@@ -137,7 +137,9 @@ fn dispatch<E: KubeletEnv>(sh: &Arc<Shared<E>>, ev: &InformerEvent<PodObj>) {
 
 /// Upstream `ActivePodsFunc`: admitted pods that have not terminated, paired
 /// with the trusted [`PodSource`] assigned at ingestion.
-fn active_pods<E: KubeletEnv>(sh: &Shared<E>) -> Vec<crate::eviction::SourcedPod<Arc<PodObj>>> {
+pub(crate) fn active_pods<E: KubeletEnv>(
+    sh: &Shared<E>,
+) -> Vec<crate::eviction::SourcedPod<Arc<PodObj>>> {
     lock(&sh.senders)
         .iter()
         .filter(|(uid, _)| sh.registry.stage(uid) == Some(WorkerStage::Syncing))
@@ -149,6 +151,28 @@ fn active_pods<E: KubeletEnv>(sh: &Shared<E>) -> Vec<crate::eviction::SourcedPod
             }
         })
         .filter(|p| !crate::status::is_terminal_phase(&p.pod.status.phase))
+        .collect()
+}
+
+/// The pods a graceful node shutdown terminates (upstream nodeshutdown
+/// `getPods` = `GetActivePods` / `filterOutInactivePods`): every worker that
+/// has not terminated, including pods still gated behind a same-name
+/// predecessor and pods whose termination is already in flight (the
+/// shutdown caps their grace); a terminal-phase pod only while it is still
+/// terminating.
+pub(crate) fn shutdown_pods<E: KubeletEnv>(sh: &Shared<E>) -> Vec<Arc<PodObj>> {
+    lock(&sh.senders)
+        .iter()
+        .filter_map(|(uid, tx)| {
+            let stage = sh.registry.stage(uid)?;
+            let pod = Arc::clone(&tx.borrow().pod);
+            let terminal = crate::status::is_terminal_phase(&pod.status.phase);
+            match stage {
+                WorkerStage::Terminating => Some(pod),
+                WorkerStage::Gated | WorkerStage::Syncing if !terminal => Some(pod),
+                WorkerStage::Gated | WorkerStage::Syncing | WorkerStage::Terminated => None,
+            }
+        })
         .collect()
 }
 
@@ -470,6 +494,24 @@ impl<E: KubeletEnv> Kubelet<E> {
             .checkpoints
             .clone()
             .unwrap_or_else(|| Arc::new(crate::checkpoint::CheckpointDir::in_memory()));
+        let health = Arc::new(NodeHealth::default());
+        let alloc =
+            crate::allocation::AllocationManager::new(&config.resources, Arc::clone(&checkpoints))?;
+        // The pods admitted before a restart: the suspects if the device
+        // checkpoint is unreadable.
+        let device_switch = config
+            .device_plugins
+            .as_ref()
+            .map(|h| Arc::new(crate::devices::PluginSwitch::new(Arc::clone(&h.0))));
+        let devices = device_switch.as_ref().map(|s| {
+            let plugins: Arc<dyn crate::devices::DevicePlugins> = s.clone();
+            crate::devices::DeviceManager::new(plugins, Arc::clone(&checkpoints), alloc.uids())
+        });
+        let former_devices = if devices.is_none() {
+            crate::devices::DeviceManager::former_node_resources(&checkpoints)
+        } else {
+            Vec::new()
+        };
         let shared = Arc::new(Shared {
             senders: Mutex::new(HashMap::new()),
             workers: Mutex::new(HashMap::new()),
@@ -489,10 +531,10 @@ impl<E: KubeletEnv> Kubelet<E> {
                 config.backoff_reset,
             ),
             registry: PodRegistry::default(),
-            alloc: crate::allocation::AllocationManager::new(
-                &config.resources,
-                Arc::clone(&checkpoints),
-            )?,
+            alloc,
+            devices,
+            device_switch,
+            former_devices,
             eviction: crate::eviction::EvictionManager::new(config.eviction.clone()),
             userns: crate::userns::UserNsManager::new(
                 config.resources.pods,
@@ -504,6 +546,11 @@ impl<E: KubeletEnv> Kubelet<E> {
             volumes_changed: tokio::sync::Notify::new(),
             sweep_lock: tokio::sync::Mutex::new(()),
             image_gc_gate: tokio::sync::RwLock::new(()),
+            apparmor_host: config
+                .apparmor_enabled
+                .unwrap_or_else(crate::apparmor::host_enabled),
+            node_shutdown: crate::node_shutdown::ShutdownGate::default(),
+            drain_cordon: crate::node_drain::CordonSlot::default(),
             eviction_ckpt: crate::eviction_checkpoint::EvictionCheckpoint::new(checkpoints)?,
             unknown_network_mode_skips: std::sync::atomic::AtomicU64::new(0),
             volume_cache: VolumeSourceCache::with_ttl(config.volume_refresh_interval)
@@ -512,13 +559,14 @@ impl<E: KubeletEnv> Kubelet<E> {
             runtime_class_cache: RuntimeClassCache::new(shutdown_rx),
             pleg_active: AtomicBool::new(false),
             deps,
+            health: Arc::clone(&health),
             config,
             ctx,
         });
         Ok(Self {
             shared,
             shutdown_tx,
-            health: Arc::new(NodeHealth::default()),
+            health,
             lease,
             informer,
             informer_stop: ShutdownController::new(),
@@ -558,6 +606,11 @@ impl<E: KubeletEnv> Kubelet<E> {
         self.shared.service_informer()
     }
 
+    /// The shared state the workers use (unit tests).
+    #[cfg(test)]
+    pub(crate) fn shared(&self) -> &Arc<Shared<E>> {
+        &self.shared
+    }
     /// The node-pressure eviction manager (install a stats source with
     /// [`crate::eviction::EvictionManager::set_provider`] to activate it).
     #[must_use]
@@ -575,6 +628,82 @@ impl<E: KubeletEnv> Kubelet<E> {
     #[must_use]
     pub fn userns(&self) -> &crate::userns::UserNsManager {
         &self.shared.userns
+    }
+
+    /// Drains the node while it stays connected ([`crate::node_drain`]):
+    /// self-cordon, admission closed, pods terminated over `budget`'s
+    /// priority groups; the node stays `Ready`. Undone by [`Self::rejoin`].
+    ///
+    /// # Errors
+    ///
+    /// `budget` is off or invalid, or a host shutdown is in progress.
+    pub async fn drain(
+        &self,
+        budget: &crate::node_shutdown::NodeShutdownConfig,
+    ) -> Result<crate::node_drain::DrainReport> {
+        budget
+            .validate()
+            .map_err(|e| err(ErrorKind::Invalid, format!("drain budget: {e}")))?;
+        let groups = budget.groups();
+        if groups.is_empty() {
+            return Err(err(ErrorKind::Invalid, "drain budget: no grace period"));
+        }
+        crate::node_drain::drain(&self.shared, &groups).await
+    }
+
+    /// Ends a drain ([`crate::node_drain`]): admission reopens and the
+    /// node's own cordon is lifted (also one left by an earlier process).
+    ///
+    /// # Errors
+    ///
+    /// A host shutdown is in progress.
+    pub async fn rejoin(&self) -> Result<crate::node_drain::RejoinReport> {
+        crate::node_drain::rejoin(&self.shared).await
+    }
+
+    /// The leave in effect (a drain or a host shutdown).
+    #[must_use]
+    pub fn leave_mode(&self) -> Option<crate::node_shutdown::LeaveMode> {
+        self.shared.node_shutdown.mode()
+    }
+
+    /// The drain / rejoin cordon: `(drained, state)` of the latest intent
+    /// (`None`: this kubelet never drained or rejoined).
+    #[must_use]
+    pub fn cordon_state(&self) -> Option<(bool, crate::node_drain::CordonState)> {
+        self.shared.drain_cordon.state()
+    }
+
+    /// Arms graceful node shutdown ([`crate::node_shutdown`]) over `source`
+    /// when [`KubeletConfig::node_shutdown`] enables it (`None` otherwise).
+    /// Call after [`Self::start`]; the manager task stops with
+    /// [`Self::shutdown`]. With `release_after_drain == false` the inhibitor
+    /// lock outlives the drain: the embedder releases it
+    /// ([`crate::node_shutdown::NodeShutdownHandle::lock`]) once it has
+    /// stopped everything else the host must not kill (or exits).
+    pub fn start_node_shutdown(
+        &self,
+        source: Box<dyn crate::node_shutdown::ShutdownSource>,
+        release_after_drain: bool,
+    ) -> Option<crate::node_shutdown::NodeShutdownHandle> {
+        let groups = self.shared.config.node_shutdown.groups();
+        if groups.is_empty() {
+            return None;
+        }
+        let lock = crate::node_shutdown::InhibitLock::default();
+        let (phase, handle) = crate::node_shutdown::channel(&lock);
+        let manager = crate::node_shutdown::Manager {
+            sh: Arc::clone(&self.shared),
+            health: Arc::clone(&self.health),
+            source,
+            lock,
+            phase,
+            groups,
+            release_after_drain,
+            asleep: None,
+        };
+        self.spawn(Box::pin(manager.run()));
+        Some(handle)
     }
 
     /// Node health inputs (runtime / network readiness, pressure).
@@ -696,6 +825,9 @@ impl<E: KubeletEnv> Kubelet<E> {
             sh.deps.clock.now(),
         )
         .await?;
+        if let Some(dm) = &sh.devices {
+            dm.adopt_node_resources(&node);
+        }
         self.lease.set_node_uid(&node.metadata.uid);
         // Upstream `kubelet.go`: the node lease controller runs on its own
         // right after registration, independent of pod sync / orphan sweeps.
@@ -724,6 +856,7 @@ impl<E: KubeletEnv> Kubelet<E> {
         ));
         self.spawn(node_status_loop(
             Arc::clone(sh),
+            node.metadata.uid.clone(),
             Arc::clone(&self.health),
             Arc::clone(&self.lease),
             Arc::clone(&self.stats),
@@ -1251,6 +1384,11 @@ fn queue_checkpoint_only<E: KubeletEnv>(
     let mut checkpoint_only: HashSet<String> = HashSet::new();
     let mut stale_ckpts: Vec<String> = sh.userns.uids();
     stale_ckpts.extend(sh.alloc.uids());
+    stale_ckpts.extend(
+        sh.devices
+            .iter()
+            .flat_map(crate::devices::DeviceManager::uids),
+    );
     stale_ckpts.extend(lock(pending_releases).iter().cloned());
     for uid in stale_ckpts {
         if !known.contains(&uid) && !candidates.contains_key(&uid) {
@@ -1354,7 +1492,8 @@ async fn sweep_orphans<E: KubeletEnv>(
                 // release the orphan's allocation and user-ID range WHILE
                 // still holding the reap claim, so no concurrent worker can
                 // race the release.
-                let alloc_ok = sh.alloc.remove_pod(uid).is_ok();
+                // Free devices before ending this orphan's admission deferral.
+                let alloc_ok = sh.release_devices(uid) && sh.alloc.remove_pod(uid).is_ok();
                 let userns_ok = sh.userns.release(uid).is_ok();
                 let ev_ok = sh.eviction_ckpt.release(uid).is_ok();
                 drop(claim);
@@ -1605,8 +1744,13 @@ async fn probe_pump<E: KubeletEnv>(sh: Arc<Shared<E>>, mut rx: mpsc::Receiver<Pr
                     format!("spec.containers{{{}}}", ev.container_name)
                 };
                 let target = EventTarget::pod(&pod, fp);
+                let why = if ev.warning {
+                    reason::PROBE_WARNING
+                } else {
+                    reason::UNHEALTHY
+                };
                 sh.recorder
-                    .record(&target, EventType::Warning, reason::UNHEALTHY, &ev.message)
+                    .record(&target, EventType::Warning, why, &ev.message)
                     .await;
             }
         }
@@ -1640,7 +1784,7 @@ async fn lease_loop<E: KubeletEnv>(
         let mut s = lock(&stats);
         if ok {
             s.lease_renewals += 1;
-            delay = sh.config.lease_renew_interval;
+            delay = lease.renew_interval(sh.config.lease_renew_interval);
             retry = initial_retry;
         } else {
             s.lease_failures += 1;
@@ -1659,6 +1803,123 @@ async fn check_health<E: KubeletEnv>(sh: &Shared<E>, health: &NodeHealth) {
     health.set_runtime_ready(runtime_ok);
     let network_ok = sh.deps.network.ready().await;
     health.set_network_ready(network_ok);
+    if sh.apparmor_host && runtime_ok {
+        use crate::runtime::LocalhostAppArmorSupport as S;
+        // F-303: only a definitive answer moves the condition; a probe
+        // that errored keeps the last one.
+        health.set_localhost_apparmor(match sh.deps.runtime.localhost_apparmor_support().await {
+            S::Applies => Some(true),
+            S::Missing => Some(false),
+            S::Unknown(_) => None,
+        });
+    }
+    if runtime_ok {
+        // F-301: `None` (no answer this time) keeps the last status.
+        health.set_device_cgroup(sh.deps.runtime.device_cgroup_support().await);
+        follow_device_support(sh).await;
+    }
+}
+
+/// F-300: the device-plugin service runs while the runtime can create
+/// device nodes; re-asked on every health check, so a runtime restarted
+/// onto newer bytes starts it and a rollback stops it. The names served so
+/// far are checkpointed first, so a pod requesting one is refused while
+/// the service is stopped, even across a restart.
+async fn follow_device_support<E: KubeletEnv>(sh: &Shared<E>) {
+    use crate::devices::SwitchChange as C;
+    let (Some(switch), Some(dm)) = (&sh.device_switch, &sh.devices) else {
+        return;
+    };
+    // A failed write keeps the names in memory and is retried next time.
+    let _retried_later = dm.sync_registered().is_err();
+    let capable = sh.deps.runtime.device_mappings_support().await;
+    let (ty, msg) = match switch.follow(capable) {
+        C::None => return,
+        C::Started => (
+            EventType::Normal,
+            "device plugin service started: the container runtime creates device nodes".to_owned(),
+        ),
+        C::Stopped => (
+            EventType::Warning,
+            "device plugin service stopped: the container runtime cannot create device nodes; \
+             pods requesting plugin devices are refused until it can"
+                .to_owned(),
+        ),
+        C::Failed(e) => {
+            // The initial health check precedes Node registration, so the
+            // warning Event alone may not reach the operator.
+            use std::io::Write as _;
+            let _ignored = writeln!(std::io::stderr().lock(), "error: kubelet: {e}");
+            (EventType::Warning, e)
+        }
+    };
+    let node = EventTarget::node(&sh.config.node_name, &sh.config.node_name);
+    sh.recorder
+        .record(
+            &node,
+            ty,
+            crate::devices::REASON_DEVICE_PLUGIN_SERVICE,
+            &msg,
+        )
+        .await;
+}
+
+/// Most pods a [`reason::NETWORK_POLICY_NOT_ENFORCED`] node event names.
+const UNFILTERED_PODS_NAMED: usize = 20;
+
+/// F-208: a [`crate::node::PodNetworkHold::BridgeFilter`] hold stops new pod
+/// networks, but a pod whose network was attached before it (adopted after
+/// a restart, or running when the bridge filter was lost) keeps unfiltered
+/// bridged traffic, and a pod tolerating `not-ready` is never evicted. Each
+/// such pod gets a [`reason::NETWORK_POLICY_NOT_ENFORCED`] warning, and the
+/// node one naming them, so the operator can fix the host and recreate
+/// them. (Enforcing in the nft `bridge` family instead is a larger change.)
+async fn report_unfiltered_pods<E: KubeletEnv>(sh: &Shared<E>, node_uid: &str) {
+    let pods: Vec<Arc<crate::api::PodObj>> = lock(&sh.senders)
+        .values()
+        .map(|tx| Arc::clone(&tx.borrow().pod))
+        .collect();
+    let mut named = Vec::new();
+    for pod in pods {
+        if pod.spec.host_network
+            || !matches!(sh.deps.network.attached(&pod.metadata.uid).await, Ok(true))
+        {
+            continue;
+        }
+        sh.recorder
+            .record(
+                &EventTarget::pod(&pod, ""),
+                EventType::Warning,
+                reason::NETWORK_POLICY_NOT_ENFORCED,
+                "NetworkPolicy is not enforced on this pod's bridged traffic: its network was \
+                 attached before enforcement was lost on this node; recreate the pod after the \
+                 node is Ready again",
+            )
+            .await;
+        named.push(format!("{}/{}", pod.metadata.namespace, pod.metadata.name));
+    }
+    if named.is_empty() {
+        return;
+    }
+    named.sort();
+    let more = named.len().saturating_sub(UNFILTERED_PODS_NAMED);
+    named.truncate(UNFILTERED_PODS_NAMED);
+    let mut msg = format!(
+        "NetworkPolicy is not enforced on the bridged traffic of pods attached before \
+         enforcement was lost (recreate them once the node is Ready): {}",
+        named.join(", ")
+    );
+    if more > 0 {
+        msg = format!("{msg} (+{more} more)");
+    }
+    sh.recorder
+        .record(
+            &EventTarget::node(&sh.config.node_name, node_uid),
+            EventType::Warning,
+            reason::NETWORK_POLICY_NOT_ENFORCED,
+            &msg,
+        )
+        .await;
 }
 
 /// Watches this node's own `v1/Node` object (`fieldSelector=metadata.name=<node>`)
@@ -1726,8 +1987,10 @@ async fn node_watch_loop<E: KubeletEnv>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn node_status_loop<E: KubeletEnv>(
     sh: Arc<Shared<E>>,
+    mut node_uid: String,
     health: Arc<NodeHealth>,
     lease: Arc<LeaseController>,
     stats: Arc<Mutex<KubeletStats>>,
@@ -1737,13 +2000,30 @@ async fn node_status_loop<E: KubeletEnv>(
 ) {
     let mut stop = sh.shutdown.clone();
     let mut reporter = NodeStatusReporter::default();
+    let mut holds = crate::node::PodNetworkHolds::default();
     loop {
         if node_deleted.swap(false, Ordering::AcqRel) {
             reporter.invalidate();
         }
+        // A drain / rejoin cordon that could not be written yet (offline,
+        // or right after a resume before the network is back).
+        let _cordon = crate::node_drain::bounded_cordon(&sh).await;
         check_health(&sh, &health).await;
         let snap = health.snapshot();
+        if snap
+            .pod_network_holds
+            .added_since(holds)
+            .contains(crate::node::PodNetworkHold::BridgeFilter)
+        {
+            report_unfiltered_pods(&sh, &node_uid).await;
+        }
+        holds = snap.pod_network_holds;
         let in_use = sh.deps.volumes.volumes_in_use();
+        reporter.set_runtime_handlers(crate::node::runtime_handlers(&*sh.deps.runtime));
+        reporter.set_device_resources(sh.devices.as_ref().map_or_else(
+            || sh.former_devices.clone(),
+            crate::devices::DeviceManager::node_resources,
+        ));
         let out = reporter
             .sync_with_volumes(
                 &*sh.deps.client,
@@ -1771,6 +2051,7 @@ async fn node_status_loop<E: KubeletEnv>(
                 .await
                 {
                     lease.set_node_uid(&node.metadata.uid);
+                    node_uid.clone_from(&node.metadata.uid);
                     reporter = NodeStatusReporter::default();
                     lock(&stats).node_reregistrations += 1;
                     continue;

@@ -18,6 +18,8 @@
 //!   from scheduled pods, `Node.status.volumesAttached`, safe detach
 //!   (`volumesInUse`, 6-minute unhealthy-node force detach, out-of-service
 //!   taint) and CSINode `allocatable.count` limits.
+//! * [`expand::ExpandController`] (`persistentvolume-expander-controller`):
+//!   hands a claim whose storage request grew to its volume's resizer.
 //! * [`volume_controllers::start_volume_controllers`]: the binder and the
 //!   attach-detach controller started on their own informer factory under
 //!   a dedicated identity.
@@ -27,6 +29,7 @@
 //! cached `resourceVersion`, so two workers can never bind one PV twice.
 
 pub mod attach_detach;
+pub mod expand;
 pub mod protection;
 pub mod pv_controller;
 pub mod vac_protection;
@@ -41,6 +44,7 @@ pub use attach_detach::{
     AttachDetachController, AttachDetachInformers, DEFAULT_AMBIGUOUS_CREATE_FENCE,
     DEFAULT_MAX_WAIT_FOR_UNMOUNT,
 };
+pub use expand::ExpandController;
 pub use protection::{PvProtectionController, PvcProtectionController};
 pub use pv_controller::{PENDING_CLAIM_RESYNC, PersistentVolumeController, PvKey};
 pub use vac_protection::{VAC_PROTECTION_FINALIZER, VacProtectionController};

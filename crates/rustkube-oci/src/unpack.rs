@@ -870,7 +870,6 @@ impl<R: BufRead> Read for MultiZstdDecoder<R> {
         }
     }
 }
-
 /// Unpacks a compressed or uncompressed OCI tar layer file into `dest_dir`,
 /// verifying the uncompressed `diff_id` SHA-256 on the fly.
 ///

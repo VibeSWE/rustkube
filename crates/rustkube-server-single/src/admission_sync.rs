@@ -27,6 +27,7 @@ use std::io::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::config::DynamicAdmissionMask;
 use bytes::Bytes;
 use rk_apiserver::kind::ApiKind;
 use rk_apiserver::registry::{
@@ -146,24 +147,27 @@ impl State {
         self.objects.remove(key);
     }
 
-    /// The configuration to install.
-    fn snapshot(&self) -> StoredAdmissionConfig {
+    /// The configuration to install, filtered by `mask`.
+    fn snapshot(&self, mask: DynamicAdmissionMask) -> StoredAdmissionConfig {
         let mut c = StoredAdmissionConfig::default();
         for o in self.objects.values() {
             match o {
-                Stored::Mwc(x) => c.mutating_webhooks.push(x.clone()),
-                Stored::Vwc(x) => c.validating_webhooks.push(x.clone()),
-                Stored::Vap(x) => c.validating_policies.push(x.clone()),
-                Stored::Vapb(x) => c.validating_bindings.push(x.clone()),
-                Stored::Map(x) => c.mutating_policies.push(x.clone()),
-                Stored::Mapb(x) => c.mutating_bindings.push(x.clone()),
+                Stored::Mwc(x) if mask.mutating_webhooks => c.mutating_webhooks.push(x.clone()),
+                Stored::Vwc(x) if mask.validating_webhooks => c.validating_webhooks.push(x.clone()),
+                Stored::Vap(x) if mask.validating_policies => c.validating_policies.push(x.clone()),
+                Stored::Vapb(x) if mask.validating_policies => {
+                    c.validating_bindings.push(x.clone());
+                }
+                Stored::Map(x) if mask.mutating_policies => c.mutating_policies.push(x.clone()),
+                Stored::Mapb(x) if mask.mutating_policies => c.mutating_bindings.push(x.clone()),
+                _ => {}
             }
         }
         c
     }
 
-    fn install<P: KvStore>(&self, pipeline: &ApiPipeline<P>) {
-        report(&pipeline.install_stored_admission_config(&self.snapshot()));
+    fn install<P: KvStore>(&self, pipeline: &ApiPipeline<P>, mask: DynamicAdmissionMask) {
+        report(&pipeline.install_stored_admission_config(&self.snapshot(mask)));
     }
 }
 
@@ -193,6 +197,19 @@ fn prefixes() -> [&'static [u8]; 6] {
 pub async fn load_admission_config<S: KvStore, P: KvStore>(
     store: &S,
     pipeline: &ApiPipeline<P>,
+) -> Result<AdmissionLoadOutcome, StoreError> {
+    load_admission_config_with_mask(store, pipeline, DynamicAdmissionMask::all_enabled()).await
+}
+
+/// [`load_admission_config`] applying `mask` to suppress disabled dynamic
+/// admission plugins (`--disable-admission-plugins`).
+///
+/// # Errors
+/// A store read failure.
+pub async fn load_admission_config_with_mask<S: KvStore, P: KvStore>(
+    store: &S,
+    pipeline: &ApiPipeline<P>,
+    mask: DynamicAdmissionMask,
 ) -> Result<AdmissionLoadOutcome, StoreError> {
     'retry: for attempt in 0..SNAPSHOT_RETRIES {
         let mut state = State::default();
@@ -228,7 +245,7 @@ pub async fn load_admission_config<S: KvStore, P: KvStore>(
         if !decode_errors.is_empty() {
             return Ok(AdmissionLoadOutcome::Corrupt(decode_errors));
         }
-        state.install(pipeline);
+        state.install(pipeline, mask);
         return Ok(AdmissionLoadOutcome::Loaded);
     }
     Err(StoreError::Transient(
@@ -249,8 +266,29 @@ pub async fn run_admission_config_sync<S: KvStore, P: KvStore>(
     store: S,
     pipeline: Arc<ApiPipeline<P>>,
     healthy: Arc<AtomicBool>,
+    ready_tx: Option<oneshot::Sender<bool>>,
+    shutdown: ShutdownSignal,
+) {
+    run_admission_config_sync_with_mask(
+        store,
+        pipeline,
+        healthy,
+        ready_tx,
+        shutdown,
+        DynamicAdmissionMask::all_enabled(),
+    )
+    .await;
+}
+
+/// [`run_admission_config_sync`] applying `mask` to suppress disabled dynamic
+/// admission plugins (`--disable-admission-plugins`).
+pub async fn run_admission_config_sync_with_mask<S: KvStore, P: KvStore>(
+    store: S,
+    pipeline: Arc<ApiPipeline<P>>,
+    healthy: Arc<AtomicBool>,
     mut ready_tx: Option<oneshot::Sender<bool>>,
     mut shutdown: ShutdownSignal,
+    mask: DynamicAdmissionMask,
 ) {
     let prefixes = prefixes();
     loop {
@@ -288,7 +326,7 @@ pub async fn run_admission_config_sync<S: KvStore, P: KvStore>(
                     }
                 }
                 if synced && dirty && !cursor.rev_has_more() {
-                    state.install(pipeline.as_ref());
+                    state.install(pipeline.as_ref(), mask);
                     healthy.store(true, Ordering::Release);
                     if let Some(tx) = ready_tx.take() {
                         let _ignored = tx.send(true);
@@ -577,7 +615,12 @@ mod tests {
             version: 1,
         })
         .unwrap();
-        assert_eq!(s.snapshot().validating_policies.len(), 1);
+        assert_eq!(
+            s.snapshot(DynamicAdmissionMask::all_enabled())
+                .validating_policies
+                .len(),
+            1
+        );
 
         assert!(
             s.upsert(&KvEntry {
@@ -590,7 +633,9 @@ mod tests {
             .is_err()
         );
         assert_eq!(
-            s.snapshot().validating_policies.len(),
+            s.snapshot(DynamicAdmissionMask::all_enabled())
+                .validating_policies
+                .len(),
             1,
             "corrupt upsert must retain last-good entry"
         );

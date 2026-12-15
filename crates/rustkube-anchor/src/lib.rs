@@ -64,6 +64,7 @@ pub mod anchor;
 pub mod cli;
 pub mod log;
 pub mod table;
+pub mod trim;
 pub mod wire;
 
 pub use wire::{ContainerId, Msg, Op};

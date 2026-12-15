@@ -34,6 +34,9 @@
 //! * [`regress_r9`] — multi-removal survivors (`{3, 4, 5}` from `[1..5]`) recovering
 //!   authoritatively with original `initial_voters`, and authoritative empty-voter
 //!   pre-join checkpoints staying non-voting;
+//! * [`regress_rc17`] — RC17 audit2 A2-2: two of three voters truncate the same
+//!   acknowledged WAL entry at once (an up-to-date third repairs both; a lagging third
+//!   never wins);
 //! * [`regress_r11`] — Astra 6.2 R11 findings (`P1-1` immediate §4.1 membership on
 //!   log append + rollback + §4.2.2 leader self-removal, `P1-2` full-ring single-node
 //!   upgrade compaction, `P1-3` WAL-only single-node singleton guard, `P2-4`
@@ -113,6 +116,7 @@ mod regress_r6;
 mod regress_r7;
 mod regress_r8;
 mod regress_r9;
+mod regress_rc17;
 mod seed;
 mod sim;
 mod slow_sidecar;

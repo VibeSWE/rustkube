@@ -15,6 +15,41 @@ pub(crate) fn parse_expr(
     max_nodes: usize,
     cel_bind: bool,
 ) -> Result<ExprArena, CelError> {
+    parse_inner(src, max_bytes, max_depth, max_nodes, cel_bind, None).map(|(arena, _)| arena)
+}
+
+/// [`parse_expr`] that also returns, for every node of the arena, the byte
+/// offset of the source token cel-go positions that node at (the operator of a
+/// unary, binary or ternary expression, the `.` of a selection, the `(` of a
+/// call or macro, the `[` of an index or list, the `{` of a map, and the token
+/// itself for literals and identifiers). Only the diagnostic entry point
+/// ([`crate::diag`]) records offsets; compilation never pays for them.
+pub(crate) fn parse_expr_with_offsets(
+    src: &str,
+    max_bytes: usize,
+    max_depth: usize,
+    max_nodes: usize,
+    cel_bind: bool,
+) -> Result<(ExprArena, Vec<usize>), CelError> {
+    parse_inner(
+        src,
+        max_bytes,
+        max_depth,
+        max_nodes,
+        cel_bind,
+        Some(Vec::with_capacity(16)),
+    )
+    .map(|(arena, offsets)| (arena, offsets.unwrap_or_default()))
+}
+
+fn parse_inner(
+    src: &str,
+    max_bytes: usize,
+    max_depth: usize,
+    max_nodes: usize,
+    cel_bind: bool,
+    offsets: Option<Vec<usize>>,
+) -> Result<(ExprArena, Option<Vec<usize>>), CelError> {
     let tokens = tokenize(src, max_bytes)?;
     let mut parser = Parser {
         tokens: &tokens,
@@ -25,6 +60,7 @@ pub(crate) fn parse_expr(
         max_depth,
         max_nodes,
         cel_bind,
+        offsets,
     };
     let root = parser.parse_conditional()?;
     if !matches!(parser.peek_kind(), TokenKind::Eof) {
@@ -35,7 +71,7 @@ pub(crate) fn parse_expr(
         ));
     }
     parser.arena.root = root;
-    Ok(parser.arena)
+    Ok((parser.arena, parser.offsets))
 }
 
 struct Parser<'a> {
@@ -48,6 +84,8 @@ struct Parser<'a> {
     max_nodes: usize,
     /// Whether `cel.bind(...)` is a macro in this environment.
     cel_bind: bool,
+    /// Per-node source byte offsets, recorded only by [`parse_expr_with_offsets`].
+    offsets: Option<Vec<usize>>,
 }
 
 impl<'a> Parser<'a> {
@@ -61,6 +99,28 @@ impl<'a> Parser<'a> {
 
     fn peek_offset(&self) -> usize {
         self.peek().map_or(0, |t| t.offset)
+    }
+
+    /// Byte offset of the most recently consumed token.
+    fn prev_offset(&self) -> usize {
+        self.pos
+            .checked_sub(1)
+            .and_then(|i| self.tokens.get(i))
+            .map_or(0, |t| t.offset)
+    }
+
+    /// Overrides the recorded source offset of `id` (diagnostic parses only).
+    fn set_offset(&mut self, id: ExprId, offset: usize) {
+        if let Some(slot) = self.offsets.as_mut().and_then(|o| o.get_mut(id.as_usize())) {
+            *slot = offset;
+        }
+    }
+
+    /// [`Self::push`], positioned at `offset`.
+    fn push_at(&mut self, expr: Expr, offset: usize) -> Result<ExprId, CelError> {
+        let id = self.push(expr)?;
+        self.set_offset(id, offset);
+        Ok(id)
     }
 
     fn advance(&mut self) -> Option<&'a Token> {
@@ -162,6 +222,12 @@ impl<'a> Parser<'a> {
         }
         let id = self.arena.push_node(expr, self.max_nodes)?;
         self.node_depths.push(node_depth);
+        if self.offsets.is_some() {
+            let offset = self.prev_offset();
+            if let Some(offsets) = self.offsets.as_mut() {
+                offsets.push(offset);
+            }
+        }
         Ok(id)
     }
 
@@ -171,6 +237,7 @@ impl<'a> Parser<'a> {
         let res = (|| {
             let cond = self.parse_or()?;
             if matches!(self.peek_kind(), TokenKind::Question) {
+                let op_off = self.peek_offset();
                 self.advance();
                 let then_br = self.parse_or()?;
                 if !matches!(self.peek_kind(), TokenKind::Colon) {
@@ -182,11 +249,14 @@ impl<'a> Parser<'a> {
                 }
                 self.advance();
                 let else_br = self.parse_conditional()?;
-                self.push(Expr::Ternary {
-                    cond,
-                    then_br,
-                    else_br,
-                })
+                self.push_at(
+                    Expr::Ternary {
+                        cond,
+                        then_br,
+                        else_br,
+                    },
+                    op_off,
+                )
             } else {
                 Ok(cond)
             }
@@ -199,13 +269,17 @@ impl<'a> Parser<'a> {
     fn parse_or(&mut self) -> Result<ExprId, CelError> {
         let mut lhs = self.parse_and()?;
         while matches!(self.peek_kind(), TokenKind::Or) {
+            let op_off = self.peek_offset();
             self.advance();
             let rhs = self.parse_and()?;
-            lhs = self.push(Expr::Binary {
-                op: BinaryOp::Or,
-                lhs,
-                rhs,
-            })?;
+            lhs = self.push_at(
+                Expr::Binary {
+                    op: BinaryOp::Or,
+                    lhs,
+                    rhs,
+                },
+                op_off,
+            )?;
         }
         Ok(lhs)
     }
@@ -214,13 +288,17 @@ impl<'a> Parser<'a> {
     fn parse_and(&mut self) -> Result<ExprId, CelError> {
         let mut lhs = self.parse_relation()?;
         while matches!(self.peek_kind(), TokenKind::And) {
+            let op_off = self.peek_offset();
             self.advance();
             let rhs = self.parse_relation()?;
-            lhs = self.push(Expr::Binary {
-                op: BinaryOp::And,
-                lhs,
-                rhs,
-            })?;
+            lhs = self.push_at(
+                Expr::Binary {
+                    op: BinaryOp::And,
+                    lhs,
+                    rhs,
+                },
+                op_off,
+            )?;
         }
         Ok(lhs)
     }
@@ -238,9 +316,10 @@ impl<'a> Parser<'a> {
             TokenKind::In => Some(BinaryOp::In),
             _ => None,
         } {
+            let op_off = self.peek_offset();
             self.advance();
             let rhs = self.parse_addition()?;
-            lhs = self.push(Expr::Binary { op, lhs, rhs })?;
+            lhs = self.push_at(Expr::Binary { op, lhs, rhs }, op_off)?;
         }
         Ok(lhs)
     }
@@ -253,9 +332,10 @@ impl<'a> Parser<'a> {
             TokenKind::Minus => Some(BinaryOp::Sub),
             _ => None,
         } {
+            let op_off = self.peek_offset();
             self.advance();
             let rhs = self.parse_multiplication()?;
-            lhs = self.push(Expr::Binary { op, lhs, rhs })?;
+            lhs = self.push_at(Expr::Binary { op, lhs, rhs }, op_off)?;
         }
         Ok(lhs)
     }
@@ -269,9 +349,10 @@ impl<'a> Parser<'a> {
             TokenKind::Percent => Some(BinaryOp::Rem),
             _ => None,
         } {
+            let op_off = self.peek_offset();
             self.advance();
             let rhs = self.parse_unary()?;
-            lhs = self.push(Expr::Binary { op, lhs, rhs })?;
+            lhs = self.push_at(Expr::Binary { op, lhs, rhs }, op_off)?;
         }
         Ok(lhs)
     }
@@ -280,15 +361,19 @@ impl<'a> Parser<'a> {
     fn parse_unary(&mut self) -> Result<ExprId, CelError> {
         match self.peek_kind() {
             TokenKind::Bang => {
+                let op_off = self.peek_offset();
                 self.advance();
                 self.enter_depth()?;
                 let operand = self.parse_unary();
                 self.exit_depth();
                 let operand = operand?;
-                self.push(Expr::Unary {
-                    op: UnaryOp::Not,
-                    operand,
-                })
+                self.push_at(
+                    Expr::Unary {
+                        op: UnaryOp::Not,
+                        operand,
+                    },
+                    op_off,
+                )
             }
             TokenKind::Minus => {
                 let minus_off = self.peek_offset();
@@ -296,17 +381,19 @@ impl<'a> Parser<'a> {
                 // Special case: `-9223372036854775808` -> `i64::MIN` literal directly.
                 if let TokenKind::Int(i64::MIN) = self.peek_kind() {
                     self.advance();
-                    return self.push(Expr::Int(i64::MIN));
+                    return self.push_at(Expr::Int(i64::MIN), minus_off);
                 }
                 self.enter_depth()?;
                 let operand = self.parse_unary();
                 self.exit_depth();
                 let operand = operand?;
-                let _ = minus_off;
-                self.push(Expr::Unary {
-                    op: UnaryOp::Neg,
-                    operand,
-                })
+                self.push_at(
+                    Expr::Unary {
+                        op: UnaryOp::Neg,
+                        operand,
+                    },
+                    minus_off,
+                )
             }
             _ => self.parse_postfix(),
         }
@@ -318,20 +405,24 @@ impl<'a> Parser<'a> {
         loop {
             match self.peek_kind() {
                 TokenKind::Dot => {
+                    let op_off = self.peek_offset();
                     self.advance();
-                    expr = self.parse_dot_suffix(expr, false)?;
+                    expr = self.parse_dot_suffix(expr, false, op_off)?;
                 }
                 TokenKind::DotQuestion => {
+                    let op_off = self.peek_offset();
                     self.advance();
-                    expr = self.parse_dot_suffix(expr, true)?;
+                    expr = self.parse_dot_suffix(expr, true, op_off)?;
                 }
                 TokenKind::LBracket => {
+                    let op_off = self.peek_offset();
                     self.advance();
-                    expr = self.parse_index_suffix(expr, false)?;
+                    expr = self.parse_index_suffix(expr, false, op_off)?;
                 }
                 TokenKind::BracketQuestion => {
+                    let op_off = self.peek_offset();
                     self.advance();
-                    expr = self.parse_index_suffix(expr, true)?;
+                    expr = self.parse_index_suffix(expr, true, op_off)?;
                 }
                 _ => break,
             }
@@ -339,7 +430,12 @@ impl<'a> Parser<'a> {
         Ok(expr)
     }
 
-    fn parse_dot_suffix(&mut self, target: ExprId, optional: bool) -> Result<ExprId, CelError> {
+    fn parse_dot_suffix(
+        &mut self,
+        target: ExprId,
+        optional: bool,
+        dot_off: usize,
+    ) -> Result<ExprId, CelError> {
         let field_off = self.peek_offset();
         let field_name = match self.peek_kind() {
             TokenKind::Ident(s) => s.as_str(),
@@ -355,37 +451,52 @@ impl<'a> Parser<'a> {
         self.advance();
 
         if !optional && matches!(self.peek_kind(), TokenKind::LParen) {
+            let lparen_off = self.peek_offset();
             self.advance();
             let args = self.parse_arg_list()?;
             if self.cel_bind
                 && field_name == "bind"
                 && matches!(self.arena.node(target), Some(Expr::Ident(ns)) if self.arena.str_at(ns) == "cel")
             {
-                return self.expand_bind(&args, field_off);
+                let id = self.expand_bind(&args, field_off)?;
+                self.set_offset(id, lparen_off);
+                return Ok(id);
             }
             if let Some(comp) = self.try_expand_macro(target, field_name, &args, field_off)? {
+                self.set_offset(comp, lparen_off);
                 return Ok(comp);
             }
             let func = self.arena.intern_str(field_name)?;
             let (args_start, args_len) = self.arena.push_args(&args)?;
-            self.push(Expr::Call {
-                target,
-                func,
-                args_start,
-                args_len,
-            })
+            self.push_at(
+                Expr::Call {
+                    target,
+                    func,
+                    args_start,
+                    args_len,
+                },
+                lparen_off,
+            )
         } else {
             let field = self.arena.intern_str(field_name)?;
             let flags = if optional { SELECT_OPTIONAL } else { 0 };
-            self.push(Expr::Select {
-                operand: target,
-                field,
-                flags,
-            })
+            self.push_at(
+                Expr::Select {
+                    operand: target,
+                    field,
+                    flags,
+                },
+                dot_off,
+            )
         }
     }
 
-    fn parse_index_suffix(&mut self, operand: ExprId, optional: bool) -> Result<ExprId, CelError> {
+    fn parse_index_suffix(
+        &mut self,
+        operand: ExprId,
+        optional: bool,
+        bracket_off: usize,
+    ) -> Result<ExprId, CelError> {
         let index = self.parse_conditional()?;
         if !matches!(self.peek_kind(), TokenKind::RBracket) {
             return Err(err_at(
@@ -395,11 +506,14 @@ impl<'a> Parser<'a> {
             ));
         }
         self.advance();
-        self.push(Expr::Index {
-            operand,
-            index,
-            optional,
-        })
+        self.push_at(
+            Expr::Index {
+                operand,
+                index,
+                optional,
+            },
+            bracket_off,
+        )
     }
 
     fn parse_primary(&mut self) -> Result<ExprId, CelError> {
@@ -453,19 +567,25 @@ impl<'a> Parser<'a> {
                 let name = name.as_str();
                 self.advance();
                 if matches!(self.peek_kind(), TokenKind::LParen) {
+                    let lparen_off = self.peek_offset();
                     self.advance();
                     let args = self.parse_arg_list()?;
                     if name == "has" {
-                        return self.expand_has(&args, off);
+                        let id = self.expand_has(&args, off)?;
+                        self.set_offset(id, lparen_off);
+                        return Ok(id);
                     }
                     let func = self.arena.intern_str(name)?;
                     let (args_start, args_len) = self.arena.push_args(&args)?;
-                    self.push(Expr::Call {
-                        target: NO_EXPR,
-                        func,
-                        args_start,
-                        args_len,
-                    })
+                    self.push_at(
+                        Expr::Call {
+                            target: NO_EXPR,
+                            func,
+                            args_start,
+                            args_len,
+                        },
+                        lparen_off,
+                    )
                 } else if let Some(skip) = self.message_type_tail() {
                     // `Object{…}` / `Object.spec{…}` / `JSONPatch{…}` message
                     // construction (Kubernetes `MutatingAdmissionPolicy`
@@ -479,7 +599,7 @@ impl<'a> Parser<'a> {
                     self.parse_message_literal()
                 } else {
                     let idx = self.arena.intern_str(name)?;
-                    self.push(Expr::Ident(idx))
+                    self.push_at(Expr::Ident(idx), off)
                 }
             }
             TokenKind::LParen => {
@@ -497,11 +617,15 @@ impl<'a> Parser<'a> {
             }
             TokenKind::LBracket => {
                 self.advance();
-                self.parse_list_literal()
+                let id = self.parse_list_literal()?;
+                self.set_offset(id, off);
+                Ok(id)
             }
             TokenKind::LBrace => {
                 self.advance();
-                self.parse_map_literal()
+                let id = self.parse_map_literal()?;
+                self.set_offset(id, off);
+                Ok(id)
             }
             _ => Err(err_at(
                 CelErrorKind::SyntaxError,

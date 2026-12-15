@@ -20,6 +20,14 @@
 //!    | `Exited` | entry | exit already journaled: adopt to drain pipes, then `Remove` |
 //!    | `Running` | none | state lost (anchor restarted): `cgroup.kill` the orphaned leaf, `ContainerExited{137, ContainerStatusUnknown}` |
 //!    | none / removed | entry | untracked: `SIGKILL`, drain, `Remove` |
+//!    | `Running`, unreadable (F-293) | entry | `SIGKILL` + `cgroup.kill`, journal `ContainerExited{137, ContainerStatusUnknown}`, drain, `Remove` |
+//!    | `Created`, unreadable (F-293) | none | never started: journal `ContainerExited{137, ContainerStatusUnknown}` |
+//!
+//!    "Unreadable" = a container whose journal record this rt could not fully
+//!    read (e.g. written by a newer rt before a rollback; see
+//!    [`crate::journal::State::unreadable_containers`]): its settings are
+//!    unknown, so it is never adopted, started or exec'd. The other rows
+//!    apply to it unchanged (`Running` without an entry is killed as lost).
 //!
 //!    `sandboxes/*` directories without a journal record (a crash inside
 //!    `CreateSandbox`) are unpinned and removed, with their pod cgroup; then every
@@ -384,9 +392,21 @@ pub struct Rt {
     /// container starts, rolls back, or is removed; never persists across an
     /// rt restart/reexec (fail closed at `StartContainer`).
     pub(crate) pending_mount_fds: BTreeMap<ContainerId, Vec<Option<OwnedFd>>>,
+    /// F-300: the device-node `O_PATH` fds passed in `CreateContainer`, one
+    /// per `spec.devices` entry, in order. Same lifetime as
+    /// [`Self::pending_mount_fds`] ([`Self::drop_pending_fds`]): an rt
+    /// restart loses them and `StartContainer` then fails loud (recreate).
+    pub(crate) pending_device_fds: BTreeMap<ContainerId, Vec<OwnedFd>>,
     /// R4 P1-1: the `--isolation` mode each container was created under
     /// (durable, next to the journal); start / exec refuse a weaker mode.
     pub(crate) iso_ledger: crate::isoledger::IsolationLedger,
+    /// F-301: whether device programs attach on this host
+    /// ([`crate::api::CAP_DEVICE_CGROUP`]): probed once at start
+    /// (`--isolation full` only), then the outcome of each non-privileged
+    /// launch.
+    pub(crate) devcg: crate::devcg::AttachState,
+    /// F-096: when [`crate::sys::release_clean_exe_pages`] runs next.
+    pub(crate) exe_trim: rustkube_anchor::trim::TrimSchedule,
 }
 
 /// Name of the API socket inside the run dir.
@@ -449,10 +469,11 @@ pub fn run(cfg: RtConfig) -> io::Result<()> {
     let (run_dir_fd, journal, report) = open_run_dir(&cfg.run_dir, cfg.journal)?;
     let support = probe_support(cfg.force_fallback)?;
     emit!(
-        "RK rt journal_loaded records={} events={} truncated_bytes={} head_seq={} sandboxes={} containers={}",
+        "RK rt journal_loaded records={} events={} truncated_bytes={} unreadable={} head_seq={} sandboxes={} containers={}",
         report.records,
         report.events,
         report.truncated_bytes,
+        report.unreadable,
         journal.head_seq(),
         journal.state().sandboxes.len(),
         journal.state().containers.len()
@@ -464,6 +485,23 @@ pub fn run(cfg: RtConfig) -> io::Result<()> {
         emit!(
             "RK rt cgroup_parent path={} controllers=\"{ctl}\"",
             rt.cfg.cgroup_parent.display()
+        );
+        // Reported ONCE here; pods never retry `+cpu` (a CPU-limited pod
+        // then fails with `cgroup::no_cpu_controller`).
+        if !crate::cgroup::has_controller(&ctl, "cpu") {
+            use crate::cgroup::ControlFiles as _;
+            let offered = crate::cgroup::CgroupFs
+                .read(&rt.cfg.cgroup_parent, crate::cgroup::CONTROLLERS)
+                .unwrap_or_default();
+            emit!(
+                "RK rt cgroup_cpu_unavailable path={} offered=\"{}\" effect=\"pods with a CPU request or limit fail\" fix=\"enable cpu in the parent cgroup's cgroup.subtree_control (systemd: Delegate=yes or CPUWeight= on the enclosing unit)\"",
+                rt.cfg.cgroup_parent.display(),
+                offered.trim()
+            );
+        }
+        rt.set_devcg(
+            crate::devcg::probe_attach(&rt.cfg.cgroup_parent).map_err(|e| e.to_string()),
+            "probe",
         );
     }
     rt.run_dir_fd = Some(run_dir_fd.try_clone()?);
@@ -542,6 +580,31 @@ pub enum Reconcile {
     Drain,
     /// Not in the journal: kill, drain, `Remove`.
     KillUntracked,
+    /// F-293: journal-`Running` but its record is unreadable (settings
+    /// unknown): kill, journal `Exited{137, ContainerStatusUnknown}`, drain,
+    /// `Remove` — never adopted.
+    KillUnreadable,
+}
+
+/// F-293: [`reconcile_entry`] for a container whose journal record is
+/// unreadable: what would be adopted is killed instead.
+#[must_use]
+pub fn reconcile_unreadable(decision: Reconcile, unreadable: bool) -> Reconcile {
+    match decision {
+        Reconcile::Adopt if unreadable => Reconcile::KillUnreadable,
+        d => d,
+    }
+}
+
+/// The synthesized exit of a container whose real status is unrecoverable
+/// (`137`, `ContainerStatusUnknown`).
+fn unknown_exit() -> crate::api::ExitInfo {
+    pleg::classify_exit(
+        exitinfo::WaitStatus::Other(exitinfo::UNKNOWN_EXIT_CODE << 8),
+        ExitVia::Unknown,
+        0,
+        now_ns(),
+    )
 }
 
 /// Decides how to treat an anchor entry given the journal state for its id.
@@ -576,6 +639,7 @@ impl Rt {
             crate::isoledger::IsolationLedger::load_at(journal.dir_fd(), journal.state())?;
         let rt = Rt {
             iso_ledger,
+            devcg: crate::devcg::AttachState::Unknown,
             epoll: epoll::create(epoll::CreateFlags::CLOEXEC)?,
             anchor,
             listener: None,
@@ -610,6 +674,8 @@ impl Rt {
                 .as_deref()
                 .and_then(|p| crate::launch::PinnedVolumeRoot::pin(p).ok()),
             pending_mount_fds: BTreeMap::new(),
+            pending_device_fds: BTreeMap::new(),
+            exe_trim: rustkube_anchor::trim::TrimSchedule::new(Instant::now()),
             cfg,
         };
         epoll::add(
@@ -629,6 +695,36 @@ impl Rt {
 }
 
 impl Rt {
+    /// Closes every fd still pinned for container `id` (mount sources and,
+    /// F-300, device nodes): on start, rollback, stop, remove and pod teardown.
+    pub(crate) fn drop_pending_fds(&mut self, id: &ContainerId) {
+        self.pending_mount_fds.remove(id);
+        self.pending_device_fds.remove(id);
+    }
+
+    /// F-301: records whether a device program attached (`source`: `probe`
+    /// at start, `launch` for a non-privileged container), logging each
+    /// change once: an `Err` is the host's refusal, so the node's containers
+    /// run with `nodev` on every mount and no device program.
+    pub(crate) fn set_devcg(&mut self, outcome: Result<(), String>, source: &str) {
+        use crate::devcg::AttachState;
+        let next = if outcome.is_ok() {
+            AttachState::Attaches
+        } else {
+            AttachState::Refused
+        };
+        if next == self.devcg {
+            return;
+        }
+        self.devcg = next;
+        match outcome {
+            Ok(()) => emit!("RK rt device_cgroup state=attaches source={source}"),
+            Err(e) => emit!(
+                "RK rt device_cgroup state=refused source={source} error=\"{e}\" effect=\"containers run with nodev on every mount and no device program; hostPath device binds are refused\" fix=\"allow bpf(2) BPF_PROG_LOAD + BPF_PROG_ATTACH for the runtime (CAP_BPF or CAP_SYS_ADMIN, no seccomp filter on bpf, CONFIG_CGROUP_BPF)\""
+            ),
+        }
+    }
+
     /// Anchor `recv` with a deadline (the socket is non-blocking).
     pub(crate) fn anchor_recv(&self, timeout: Duration) -> io::Result<(Msg, wire::Fds)> {
         let deadline = Instant::now() + timeout;
@@ -696,6 +792,7 @@ impl Rt {
         };
         let mut seen = BTreeSet::new();
         let (mut adopted, mut drained, mut killed, mut uncommitted) = (0u32, 0u32, 0u32, 0u32);
+        let mut unreadable_killed = 0u32;
         for (msg, fds3, parked_stdin) in entries {
             let rec = self
                 .journal
@@ -703,14 +800,19 @@ impl Rt {
                 .containers
                 .get(&msg.id)
                 .map(|c| (c.state, c.pid));
-            let decision = reconcile_entry(rec, msg.pid);
+            let decision = reconcile_unreadable(
+                reconcile_entry(rec, msg.pid),
+                self.journal.state().container_unreadable(&msg.id).is_some(),
+            );
             if decision != Reconcile::KillUntracked {
                 seen.insert(msg.id);
             }
             match decision {
                 Reconcile::Adopt => adopted += 1,
                 Reconcile::Drain => drained += 1,
-                Reconcile::RollbackUncommitted | Reconcile::KillUntracked => {
+                Reconcile::RollbackUncommitted
+                | Reconcile::KillUntracked
+                | Reconcile::KillUnreadable => {
                     let _ =
                         rustix::process::pidfd_send_signal(&fds3[0], rustix::process::Signal::KILL);
                 }
@@ -735,6 +837,10 @@ impl Rt {
                 Reconcile::KillUntracked => {
                     killed += 1;
                     self.mark_exit_done(i);
+                }
+                Reconcile::KillUnreadable => {
+                    unreadable_killed += 1;
+                    self.retire_unreadable_live(i, msg.id)?;
                 }
                 Reconcile::RollbackUncommitted => {
                     uncommitted += 1;
@@ -775,14 +881,15 @@ impl Rt {
             if let Some(pod) = pod {
                 let _ = self.reclaim_existing_leaf(&pod, id);
             }
-            let exit = pleg::classify_exit(
-                exitinfo::WaitStatus::Other(exitinfo::UNKNOWN_EXIT_CODE << 8),
-                ExitVia::Unknown,
-                0,
-                now_ns(),
-            );
-            self.append(EventKind::ContainerExited { id: *id, exit })?;
+            self.append(EventKind::ContainerExited {
+                id: *id,
+                exit: unknown_exit(),
+            })?;
+            if self.journal.state().container_unreadable(id).is_some() {
+                self.report_unreadable(id, "killed_lost");
+            }
         }
+        let unreadable_retired = self.retire_unreadable_created(&seen)?;
         let slotless_leaves = self.reclaim_slotless_leaves(&seen);
         let orphan_sandboxes = self.sweep_orphan_sandboxes(run_dir_fd);
         let unretained_sandboxes = self.retain_sandbox_dirs(run_dir_fd);
@@ -822,7 +929,7 @@ impl Rt {
             self.resolve_blocking(i);
         }
         emit!(
-            "RK rt recovery_done gen={} entries={} adopted={adopted} uncommitted_rolled_back={uncommitted} drained={drained} killed_untracked={killed} lost={} slotless_leaves_parked={slotless_leaves} crash_window_exits={crash_window_exits} reaped_during_replay={} orphan_sandboxes={orphan_sandboxes} unretained_sandboxes={unretained_sandboxes} orphan_pod_cgroups={orphan_pod_cgroups} anchor_capacity={capacity} head_seq={} took_us={}",
+            "RK rt recovery_done gen={} entries={} adopted={adopted} uncommitted_rolled_back={uncommitted} drained={drained} killed_untracked={killed} lost={} slotless_leaves_parked={slotless_leaves} crash_window_exits={crash_window_exits} reaped_during_replay={} orphan_sandboxes={orphan_sandboxes} unretained_sandboxes={unretained_sandboxes} orphan_pod_cgroups={orphan_pod_cgroups} unreadable_killed={unreadable_killed} unreadable_retired={unreadable_retired} anchor_capacity={capacity} head_seq={} took_us={}",
             self.cfg.generation,
             seen.len(),
             lost.len(),
@@ -831,6 +938,78 @@ impl Rt {
             t0.elapsed().as_micros()
         );
         Ok(())
+    }
+
+    /// F-293 ([`Reconcile::KillUnreadable`]): an adopted slot whose journal
+    /// record is unreadable, already `SIGKILL`ed: `cgroup.kill` its leaf,
+    /// journal `Exited{137, ContainerStatusUnknown}`, then drain and
+    /// `Remove` like any journaled exit.
+    fn retire_unreadable_live(&mut self, i: usize, id: ContainerId) -> io::Result<()> {
+        // The payload was already `SIGKILL`ed through its verified pidfd;
+        // the leaf kill reaches anything it forked. A failed leaf kill is
+        // reported: the leaf stays for the usual leftovers cleanup.
+        let leaf_kill = match self.live(&id).and_then(|l| l.leaf.clone()) {
+            Some(leaf) => match crate::cgroup::kill_all(&leaf) {
+                Ok(()) => "ok".to_owned(),
+                Err(e) => format!("failed:{:?}", e.kind()),
+            },
+            None => "no_leaf".to_owned(),
+        };
+        self.append(EventKind::ContainerExited {
+            id,
+            exit: unknown_exit(),
+        })?;
+        self.mark_exit_done(i);
+        self.report_unreadable(&id, &format!("killed leaf_kill={leaf_kill}"));
+        Ok(())
+    }
+
+    /// F-293: every unreadable container still `Created` and without an
+    /// anchor entry is journaled `Exited{137, ContainerStatusUnknown}` so it
+    /// can never be started (the kubelet re-creates it from its pod spec);
+    /// the other unreadable containers and sandboxes are reported. Returns
+    /// how many were retired.
+    fn retire_unreadable_created(&mut self, seen: &BTreeSet<ContainerId>) -> io::Result<u32> {
+        let st = self.journal.state();
+        let created: Vec<ContainerId> = st
+            .unreadable_containers
+            .keys()
+            .filter(|id| {
+                !seen.contains(*id)
+                    && st
+                        .containers
+                        .get(*id)
+                        .is_some_and(|c| c.state == crate::api::ContainerState::Created)
+            })
+            .copied()
+            .collect();
+        for id in &created {
+            self.append(EventKind::ContainerExited {
+                id: *id,
+                exit: unknown_exit(),
+            })?;
+            self.report_unreadable(id, "never_started");
+        }
+        let st = self.journal.state();
+        for (pod, why) in &st.unreadable_sandboxes {
+            emit!("RK rt recovery_unreadable_sandbox pod={pod} why=\"{why}\" action=not_ready");
+        }
+        Ok(u32::try_from(created.len()).unwrap_or(u32::MAX))
+    }
+
+    /// F-293: one report line per unreadable container acted on.
+    fn report_unreadable(&self, id: &ContainerId, action: &str) {
+        let st = self.journal.state();
+        let why = st.container_unreadable(id).unwrap_or_default();
+        let pod = st
+            .containers
+            .get(id)
+            .and_then(|c| c.spec.pod_uid.as_ref())
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        emit!(
+            "RK rt recovery_unreadable_container id={id} pod={pod} why=\"{why}\" action={action}"
+        );
     }
 
     /// Astra R4 P1-2: the in-memory [`Self::busy_leaves`] are lost on restart.
@@ -1291,15 +1470,20 @@ impl Rt {
         let mut events: Vec<epoll::Event> = Vec::with_capacity(256);
         let mut hits = Vec::new();
         while !self.reexec {
-            let ts = self.timeout().map(|d| rustix::event::Timespec {
-                tv_sec: i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
-                tv_nsec: i64::from(d.subsec_nanos()),
-            });
+            // The F-096 release deadline bounds the wait, so that an idle rt
+            // also releases (one extra wakeup per `trim::EVERY`). It stays
+            // out of `timeout()`, which holds only container work.
+            let trim_in = self.exe_trim.until(Instant::now());
+            let wait = self.timeout().map_or(trim_in, |d| d.min(trim_in));
+            let ts = rustix::event::Timespec {
+                tv_sec: i64::try_from(wait.as_secs()).unwrap_or(i64::MAX),
+                tv_nsec: i64::from(wait.subsec_nanos()),
+            };
             events.clear();
             match epoll::wait(
                 &self.epoll,
                 rustix::buffer::spare_capacity(&mut events),
-                ts.as_ref(),
+                Some(&ts),
             ) {
                 Ok(_) | Err(rustix::io::Errno::INTR) => {}
                 Err(e) => return Err(e.into()),
@@ -1329,6 +1513,9 @@ impl Rt {
                 hits.clear();
             }
             self.tick();
+            if self.exe_trim.due(Instant::now()) {
+                crate::sys::release_clean_exe_pages();
+            }
             if self.anchor_broken {
                 emit!(
                     "RK rt anchor_link_broken gen={} exiting (anchor respawns + replays)",
@@ -2104,5 +2291,74 @@ mod tests {
         drop(rt);
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&tdir);
+    }
+
+    /// F-293: what would be adopted is killed when the record is unreadable.
+    #[test]
+    fn reconcile_unreadable_matrix() {
+        use Reconcile as R;
+        for d in [R::Adopt, R::RollbackUncommitted, R::Drain, R::KillUntracked] {
+            assert_eq!(reconcile_unreadable(d, false), d);
+        }
+        assert_eq!(reconcile_unreadable(R::Adopt, true), R::KillUnreadable);
+        for d in [R::RollbackUncommitted, R::Drain, R::KillUntracked] {
+            assert_eq!(reconcile_unreadable(d, true), d);
+        }
+    }
+
+    /// F-293: recovery retires every unreadable container (a `Created` one
+    /// is never started, a `Running` one without an anchor entry is killed
+    /// as lost), both journaled `Exited{137, ContainerStatusUnknown}`; a
+    /// readable neighbour is untouched and compaction resumes.
+    #[test]
+    fn recovery_retires_unreadable_containers() {
+        use crate::api::{ContainerSpec, ContainerState as S, ExitReason};
+        let (mut rt, peer, dir) = testkit::rt("f293-recover");
+        let pod = PodUid::new("p").unwrap();
+        let ids = ["created", "running", "ok"].map(|n| ContainerId::new(n).unwrap());
+        for id in ids {
+            rt.append(EventKind::ContainerCreated(Box::new(ContainerSpec {
+                id: Some(id),
+                pod_uid: Some(pod.clone()),
+                argv: vec!["/bin/true".into()],
+                ..ContainerSpec::default()
+            })))
+            .unwrap();
+        }
+        let [created, running, ok] = ids;
+        rt.append(EventKind::ContainerStarted {
+            id: running,
+            pid: 999_999,
+        })
+        .unwrap();
+        let st = rt.journal.state_mut_for_test();
+        st.unreadable_containers
+            .insert(created, "container ext tag");
+        st.unreadable_containers
+            .insert(running, "container ext tag");
+        assert!(rt.journal.compact().is_err());
+
+        // The anchor replays nothing: just `End`.
+        wire::send(&peer, &Msg::bare(Op::End), &[]).unwrap();
+        let run_fd = rustix::fs::open(
+            &dir,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+        rt.recover(run_fd.as_fd()).unwrap();
+        let st = rt.journal.state();
+        for id in [created, running] {
+            let c = &st.containers[&id];
+            assert_eq!(c.state, S::Exited, "{id}");
+            let exit = c.exit.unwrap();
+            assert_eq!((exit.code, exit.reason), (137, ExitReason::Unknown), "{id}");
+        }
+        assert_eq!(st.containers[&ok].state, S::Created);
+        let (code, msg) = rt.start_container(created).unwrap_err();
+        assert_eq!(code, crate::api::ErrorCode::FailedPrecondition, "{msg}");
+        rt.journal.compact().unwrap();
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -125,6 +125,22 @@ impl CheckpointDir {
     /// # Errors
     /// I/O failures (the previous content is then still in place).
     pub fn store(&self, name: &str, body: &[u8]) -> Result<()> {
+        self.store_inner(name, body, false)
+    }
+
+    /// [`Self::store`], and the directory `fsync` that makes the rename
+    /// durable must succeed too (state that must survive a power loss once
+    /// the caller acts on it, e.g. device allocations before a container
+    /// starts).
+    ///
+    /// # Errors
+    /// As [`Self::store`], plus a failed directory `fsync` (the new content
+    /// may then already be in place, but is not known durable).
+    pub fn store_synced(&self, name: &str, body: &[u8]) -> Result<()> {
+        self.store_inner(name, body, true)
+    }
+
+    fn store_inner(&self, name: &str, body: &[u8], strict: bool) -> Result<()> {
         if self.fail_writes.load(Ordering::Acquire) {
             return Err(err(
                 ErrorKind::Volume,
@@ -153,9 +169,11 @@ impl CheckpointDir {
             .map_err(io)?;
         f.sync_all().map_err(io)?;
         fs::renameat(dir, tmp.as_str(), dir, name).map_err(|e| io(e.into()))?;
-        // Best effort: make the rename itself durable.
-        let _synced = fs::fsync(dir).is_err();
-        Ok(())
+        // Make the rename itself durable (best effort unless `strict`).
+        match fs::fsync(dir) {
+            Err(e) if strict => Err(io(e.into())),
+            _ => Ok(()),
+        }
     }
 }
 

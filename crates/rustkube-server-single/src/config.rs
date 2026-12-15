@@ -16,6 +16,7 @@ use crate::error::{ServerError, err_config};
 use crate::ha_voter::{DEFAULT_CLUSTER_TOKEN, DEFAULT_RAFT_DNS_SUFFIX, HaVoterConfig, MAX_VOTERS};
 use crate::redact::{redact_value, scrub};
 use crate::store::KmsConfig;
+pub use rustkube_server_base::runtime::{DEFAULT_RT_CGROUP_PARENT, ManagedRuntime, RuntimeMode};
 
 /// Default `--bind-addr` (upstream `--secure-port=6443`, loopback only).
 pub const DEFAULT_BIND_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 6443);
@@ -173,39 +174,6 @@ impl Default for WalTuning {
     }
 }
 
-/// Container runtime backing the in-process kubelet.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum RuntimeMode {
-    /// `rustkube-kubelet-rt::RtPodRuntime` talking to a `rustkube-rt`
-    /// supervisor on `socket`, with the `rustkube-oci` image service, host
-    /// volumes and `rk-cni` networking (production).
-    Rt {
-        /// `rustkube-rt` API socket.
-        socket: PathBuf,
-    },
-    /// Deterministic in-memory `rk_kubelet::fake` runtime, images, volumes and
-    /// network: the full API path (scheduling, binding, status) is real, no
-    /// process is started and no privilege is needed (CI, sandboxes).
-    Fake,
-    /// Opt-in (`--features cri`, `--cri-endpoint`): `rustkube-cri-client`'s
-    /// `CriPodRuntime` on an existing CRI v1 runtime (containerd, CRI-O) as
-    /// the node's default runtime, with the `rustkube-oci` image service
-    /// (the kubelet authorizes and pins the image digest; the runtime pulls
-    /// that digest into its own store), host volumes, and pod networking
-    /// owned by the runtime (sandbox IPs from `PodSandboxStatus`, node
-    /// `NetworkReady` from CRI `Status`). Every volume that is not a
-    /// kubelet-private path is staged beneath `staging_root` and handed over
-    /// only after the runtime's own view proves the pinned inode.
-    #[cfg(feature = "cri")]
-    Cri {
-        /// Canonical absolute path of the CRI runtime's Unix socket.
-        socket: PathBuf,
-        /// Kubelet-owned `0700` directory where non-private volumes are
-        /// staged for the runtime (must be visible in its mount namespace).
-        staging_root: PathBuf,
-    },
-}
-
 /// Default `--cri-staging-root` ([`RuntimeMode::Cri`]).
 #[cfg(feature = "cri")]
 pub const DEFAULT_CRI_STAGING_ROOT: &str = rustkube_cri_client::runtime::DEFAULT_STAGING_ROOT;
@@ -214,8 +182,6 @@ pub const DEFAULT_CRI_STAGING_ROOT: &str = rustkube_cri_client::runtime::DEFAULT
 pub const DEFAULT_CNI_CONF_DIR: &str = rk_cni::DEFAULT_CONF_DIR;
 /// Default `--cni-bin-dir` (upstream kubelet `--cni-bin-dir`).
 pub const DEFAULT_CNI_BIN_DIR: &str = "/opt/cni/bin";
-/// Default `--rt-cgroup-parent` for a [`ManagedRuntime`] (`rustkube-rt`'s own default).
-pub const DEFAULT_RT_CGROUP_PARENT: &str = "/sys/fs/cgroup/rustkube";
 
 /// Where `rk-cni` finds network configs and plugin binaries.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -235,48 +201,6 @@ impl Default for CniSettings {
             conf_dir: PathBuf::from(DEFAULT_CNI_CONF_DIR),
             bin_dirs: vec![PathBuf::from(DEFAULT_CNI_BIN_DIR)],
             default_config: true,
-        }
-    }
-}
-
-/// `--spawn-runtime`: the server launches its own `rustkube-anchor --
-/// rustkube-rt` pair instead of connecting to an externally supervised one,
-/// so one command brings up the whole node.
-///
-/// The runtime outlives the server process: a stop **detaches** from it
-/// (pods keep running, the recovery record stays) and the next start
-/// **adopts** it after verifying it is the very runtime this run dir
-/// recorded (see [`crate::managed_rt`]), so a restart or a binary upgrade
-/// never restarts workloads. [`Self::stop_on_exit`]
-/// (`--stop-runtime-on-exit`) restores the full stop: every pod torn down
-/// (CNI `DEL`, sandbox removal), then the anchor, rt and owned subtree.
-///
-/// The anchor is started with `--socket <name>` (abstract `AF_UNIX`) and
-/// `rustkube-rt --anchor <name> --run-dir <socket dir> --launch
-/// <bin_dir>/rustkube-launch --log-root <data-dir>/logs --cgroup-parent
-/// <cgroup_parent>/rk-managed-<pid>-<nonce>` (an instance-owned subtree, the
-/// only cgroup the server ever kills or removes); `rustkube-rt` serves
-/// `<socket dir>/rt.sock`. See [`crate::managed_rt`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ManagedRuntime {
-    /// Directory holding `rustkube-anchor`, `rustkube-rt` and
-    /// `rustkube-launch` (default: the directory of the running executable).
-    pub bin_dir: Option<PathBuf>,
-    /// Shared cgroup v2 parent under which the server creates its own
-    /// `rk-managed-<pid>-<nonce>` subtree for `rustkube-rt`'s pod leaves
-    /// (the parent itself and its other children are never touched).
-    pub cgroup_parent: PathBuf,
-    /// `--stop-runtime-on-exit`: on shutdown, tear every pod down and stop
-    /// the runtime (uninstall / maintenance) instead of detaching from it.
-    pub stop_on_exit: bool,
-}
-
-impl Default for ManagedRuntime {
-    fn default() -> Self {
-        Self {
-            bin_dir: None,
-            cgroup_parent: PathBuf::from(DEFAULT_RT_CGROUP_PARENT),
-            stop_on_exit: false,
         }
     }
 }
@@ -547,17 +471,39 @@ pub struct ServerConfig {
     pub enable_proxy: bool,
     /// Serve the built-in `metrics.k8s.io/v1beta1` (`NodeMetrics` /
     /// `PodMetrics` of the local node, [`crate::node_metrics`]). Default
-    /// **off** (opt in with `--enable-metrics-api`): the group is then absent
-    /// from discovery / OpenAPI (the served surface matches upstream
-    /// kube-apiserver) and no local `onstart` `v1beta1.metrics.k8s.io`
-    /// APIService exists, so an external metrics-server `APIService` is
-    /// served purely through the aggregation layer. `--no-metrics-api`
-    /// forces it off (last wins).
+    /// **on** (`kubectl top` works out of the box); `--no-metrics-api` (or
+    /// `--disable metrics-api`, or `no-metrics-api: true` in the YAML
+    /// config) turns it off, `--enable-metrics-api` is the accepted no-op
+    /// default (last wins).
+    ///
+    /// The built-in is registered as the local automanaged `onstart`
+    /// `v1beta1.metrics.k8s.io` APIService and always steps aside for an
+    /// external one (metrics-server, e.g. a cluster migrated from K3s): a
+    /// create of a `spec.service` APIService atomically replaces the local
+    /// one, a stored external one is never taken back, and deleting it hands
+    /// the group back to the built-in on the next aggregation pass
+    /// (`rk_apiserver::aggregation`). Off, the group is absent from
+    /// discovery / OpenAPI and a local `onstart` one left by an earlier run
+    /// is pruned at startup.
     pub enable_metrics_api: bool,
     /// `rk-proxy` dataplane mode (`--proxy-mode`): nftables-only (default) or
     /// `hybrid` (cgroup socket-LB fast path on top of nftables, degrading to
     /// nftables-only when BPF is unavailable).
     pub proxy_mode: rk_proxy::ProxyMode,
+    /// NetworkPolicy enforcement (`--network-policy`): `native` (built-in
+    /// nftables, see [`crate::netpol_addon`]; the default) or `off` (an external
+    /// CNI enforces, and a table left by a native run is removed). Under
+    /// `native` the node-wide read grant
+    /// ([`crate::authz::network_policy_agent_cluster_role_binding`], F-085) is
+    /// reconciled on every start, like upstream's auto-updated bootstrap roles
+    /// (`autoupdate: "false"` opts an object out); the supported way to drop
+    /// that privilege widening is `--network-policy=off` (an external CNI
+    /// enforces), which removes it. The YAML `--config` key (usability
+    /// step 3) is the flag name, `network-policy`.
+    pub network_policy: rk_proxy::NetworkPolicyMode,
+    /// Service load balancers (`--lb-mode`, `--lb-pool`, `--lb-interface`,
+    /// `--lb-failover-timeout`, `--lb-avoid-buggy-ips`; [`crate::lb`]).
+    pub lb: crate::lb::LbSettings,
     /// bpffs root under which `hybrid` mode pins socket-LB reverse
     /// translation (default [`rk_proxy::rk_proxy_ebpf::DEFAULT_PIN_ROOT`],
     /// `/sys/fs/bpf/rustkube-proxy`; `--proxy-bpf-pin-root`). The node's pin
@@ -592,11 +538,28 @@ pub struct ServerConfig {
     pub startup_timeout: Duration,
     /// `rk-cni` config and plugin directories ([`RuntimeMode::Rt`] only).
     pub cni: CniSettings,
-    /// Registry `host[:port]` entries pulled over plaintext HTTP
+    /// Default pod network backend between nodes (`--pod-network-backend`,
+    /// `--vxlan-*`; [`crate::pod_overlay`]). Boxed: futures that own a
+    /// `ServerConfig` stay under the `large_futures` limit.
+    pub pod_overlay: Box<crate::pod_overlay::PodNetworkSettings>,
+    /// Loopback registry `host:port` entries pulled over plaintext HTTP
     /// (`--insecure-registry`, e.g. an air-gapped `127.0.0.1:5000`).
     pub insecure_registries: Vec<String>,
+    /// Device-plugin directory (`--device-plugin-dir`; `None`: no device
+    /// plugins). The built-in runtime's kubelet serves `kubelet.sock` there
+    /// while the runtime can create device nodes (F-300).
+    pub device_plugin_dir: Option<PathBuf>,
     /// Node-pressure eviction thresholds and timing (`--eviction-*`).
     pub eviction: rk_kubelet::eviction::EvictionConfig,
+    /// Graceful node shutdown (`--shutdown-grace-period*`). Default ON
+    /// ([`rk_kubelet::node_shutdown::DEFAULT_GRACE_PERIOD`], a third
+    /// reserved for critical pods), unlike upstream's off: a server stop only DETACHES from its
+    /// runtime, so without it a host reboot would leave every pod to
+    /// systemd's final SIGKILL sweep (no preStop hooks, no graceful exit,
+    /// stale `Running` statuses). Armed only where systemd-logind is
+    /// reachable (off with a log line otherwise) and only for a real
+    /// runtime; only a logind `PrepareForShutdown(true)` triggers it.
+    pub node_shutdown: rk_kubelet::node_shutdown::NodeShutdownConfig,
     /// `Some` when the server supervises its own `rustkube-anchor` +
     /// `rustkube-rt` (`--spawn-runtime`; [`RuntimeMode::Rt`] only).
     pub managed_runtime: Option<ManagedRuntime>,
@@ -725,6 +688,10 @@ pub struct ServerConfig {
     /// scheduler, bootstrap, and metrics/healthz while skipping the in-process
     /// kubelet, container runtime, CNI, `rk-proxy`, and local-node registration.
     pub disable_agent: bool,
+    /// `true` when `server` chose control plane only on its own because a non-root user
+    /// gave no node flags (the runtime, CNI and Service proxy need root). Only adds a
+    /// start-up note saying so; behaviour is exactly `--disable-agent`.
+    pub unprivileged_control_plane: bool,
     /// Explicit shared cluster PKI directory (`--pki-dir`; default `<data-dir>/pki`).
     /// Shared across all 3 HA voters so every voter serves HTTPS under the same
     /// cluster CA and verifies the same ServiceAccount signing key (`sa.key`).
@@ -749,6 +716,183 @@ pub struct ServerConfig {
     /// [`Self::admission_webhook_client_cert`] (`--admission-webhook-client-key`;
     /// regular file with no group/other permissions).
     pub admission_webhook_client_key: Option<PathBuf>,
+    /// Optional CSV static bearer token file (`--token-auth-file`;
+    /// `token,user,uid[,"group1,group2"]`), matching upstream `kube-apiserver`.
+    pub token_auth_file: Option<PathBuf>,
+    /// Extra PEM client CA certificate bundles (`--client-ca-file`, repeatable)
+    /// trusted alongside the cluster root CA for mTLS client-certificate
+    /// authentication.
+    pub extra_client_ca_files: Vec<PathBuf>,
+    /// Admission plugins explicitly enabled (`--enable-admission-plugins`).
+    pub enable_admission_plugins: Vec<String>,
+    /// Admission plugins explicitly disabled (`--disable-admission-plugins`;
+    /// overlapping names with `--enable-admission-plugins` are rejected,
+    /// matching upstream `kube-apiserver`).
+    pub disable_admission_plugins: Vec<String>,
+    /// Ordered external authorization modes (`--authorization-mode`; empty
+    /// defaults to `[Node, RBAC]`).
+    pub authorization_modes: Vec<AuthorizationMode>,
+}
+
+/// Upstream `--authorization-mode` choices supported on the external API listener.
+///
+/// Default when omitted is `[AuthorizationMode::Node, AuthorizationMode::Rbac]`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum AuthorizationMode {
+    /// Node-scoped authorizer (`Node`).
+    Node,
+    /// Live RBAC authorizer (`RBAC`).
+    Rbac,
+    /// Unconditionally allow requests not previously denied (`AlwaysAllow`).
+    AlwaysAllow,
+    /// Unconditionally deny requests not previously allowed (`AlwaysDeny`).
+    AlwaysDeny,
+}
+
+/// Default `--authorization-mode` list (`Node,RBAC`).
+pub const DEFAULT_AUTHORIZATION_MODES: [AuthorizationMode; 2] =
+    [AuthorizationMode::Node, AuthorizationMode::Rbac];
+
+impl AuthorizationMode {
+    /// Upstream canonical mode name (`Node`, `RBAC`, `AlwaysAllow`, `AlwaysDeny`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Node => "Node",
+            Self::Rbac => "RBAC",
+            Self::AlwaysAllow => "AlwaysAllow",
+            Self::AlwaysDeny => "AlwaysDeny",
+        }
+    }
+}
+
+impl fmt::Display for AuthorizationMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AuthorizationMode {
+    type Err = ServerError;
+
+    fn from_str(s: &str) -> Result<Self, ServerError> {
+        match s {
+            "Node" => Ok(Self::Node),
+            "RBAC" => Ok(Self::Rbac),
+            "AlwaysAllow" => Ok(Self::AlwaysAllow),
+            "AlwaysDeny" => Ok(Self::AlwaysDeny),
+            _ => Err(err_config(format!(
+                "invalid --authorization-mode {s:?}: expected Node, RBAC, AlwaysAllow, or AlwaysDeny"
+            ))),
+        }
+    }
+}
+
+/// Which dynamic `admissionregistration.k8s.io/v1` families are active on the
+/// external API pipeline (controlled via `--enable-admission-plugins` /
+/// `--disable-admission-plugins`; all enabled by default).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DynamicAdmissionMask {
+    /// `MutatingAdmissionWebhook`.
+    pub mutating_webhooks: bool,
+    /// `ValidatingAdmissionWebhook`.
+    pub validating_webhooks: bool,
+    /// `MutatingAdmissionPolicy`.
+    pub mutating_policies: bool,
+    /// `ValidatingAdmissionPolicy`.
+    pub validating_policies: bool,
+}
+
+impl DynamicAdmissionMask {
+    /// Default mask with every dynamic admission family enabled.
+    #[must_use]
+    pub const fn all_enabled() -> Self {
+        Self {
+            mutating_webhooks: true,
+            validating_webhooks: true,
+            mutating_policies: true,
+            validating_policies: true,
+        }
+    }
+}
+
+impl Default for DynamicAdmissionMask {
+    fn default() -> Self {
+        Self::all_enabled()
+    }
+}
+
+/// Resolves a Kubernetes admission plugin name to either a compiled-in
+/// [`rk_admission::BuiltinPlugin`] or one of the four dynamic admission
+/// registration plugins.
+enum AdmissionPluginName {
+    Builtin(rk_admission::BuiltinPlugin),
+    MutatingWebhook,
+    ValidatingWebhook,
+    MutatingPolicy,
+    ValidatingPolicy,
+}
+
+fn parse_admission_plugin_name(name: &str) -> Result<AdmissionPluginName, ServerError> {
+    match name {
+        "NamespaceLifecycle" => Ok(AdmissionPluginName::Builtin(
+            rk_admission::BuiltinPlugin::NamespaceLifecycle,
+        )),
+        "LimitRanger" => Ok(AdmissionPluginName::Builtin(
+            rk_admission::BuiltinPlugin::LimitRanger,
+        )),
+        "ServiceAccount" => Ok(AdmissionPluginName::Builtin(
+            rk_admission::BuiltinPlugin::ServiceAccount,
+        )),
+        "TaintNodesByCondition" => Ok(AdmissionPluginName::Builtin(
+            rk_admission::BuiltinPlugin::TaintNodesByCondition,
+        )),
+        "Priority" => Ok(AdmissionPluginName::Builtin(
+            rk_admission::BuiltinPlugin::Priority,
+        )),
+        "DefaultTolerationSeconds" => Ok(AdmissionPluginName::Builtin(
+            rk_admission::BuiltinPlugin::DefaultTolerationSeconds,
+        )),
+        "NodeRestriction" => Ok(AdmissionPluginName::Builtin(
+            rk_admission::BuiltinPlugin::NodeRestriction,
+        )),
+        "StorageObjectInUseProtection" => Ok(AdmissionPluginName::Builtin(
+            rk_admission::BuiltinPlugin::StorageObjectInUseProtection,
+        )),
+        "DefaultStorageClass" => Ok(AdmissionPluginName::Builtin(
+            rk_admission::BuiltinPlugin::DefaultStorageClass,
+        )),
+        "PersistentVolumeClaimResize" => Ok(AdmissionPluginName::Builtin(
+            rk_admission::BuiltinPlugin::PersistentVolumeClaimResize,
+        )),
+        "RuntimeClass" => Ok(AdmissionPluginName::Builtin(
+            rk_admission::BuiltinPlugin::RuntimeClass,
+        )),
+        "CertificateSubjectRestriction" => Ok(AdmissionPluginName::Builtin(
+            rk_admission::BuiltinPlugin::CertificateSubjectRestriction,
+        )),
+        "DefaultIngressClass" => Ok(AdmissionPluginName::Builtin(
+            rk_admission::BuiltinPlugin::DefaultIngressClass,
+        )),
+        "PodSecurity" => Ok(AdmissionPluginName::Builtin(
+            rk_admission::BuiltinPlugin::PodSecurity,
+        )),
+        "ResourceQuota" => Ok(AdmissionPluginName::Builtin(
+            rk_admission::BuiltinPlugin::ResourceQuota,
+        )),
+        "MutatingAdmissionWebhook" => Ok(AdmissionPluginName::MutatingWebhook),
+        "ValidatingAdmissionWebhook" => Ok(AdmissionPluginName::ValidatingWebhook),
+        "MutatingAdmissionPolicy" => Ok(AdmissionPluginName::MutatingPolicy),
+        "ValidatingAdmissionPolicy" => Ok(AdmissionPluginName::ValidatingPolicy),
+        _ => Err(err_config(format!(
+            "unknown admission plugin {name:?}: expected one of NamespaceLifecycle, LimitRanger, \
+             ServiceAccount, TaintNodesByCondition, Priority, DefaultTolerationSeconds, \
+             NodeRestriction, StorageObjectInUseProtection, DefaultStorageClass, \
+             PersistentVolumeClaimResize, RuntimeClass, CertificateSubjectRestriction, \
+             DefaultIngressClass, PodSecurity, ResourceQuota, MutatingAdmissionWebhook, \
+             ValidatingAdmissionWebhook, MutatingAdmissionPolicy, ValidatingAdmissionPolicy"
+        ))),
+    }
 }
 
 /// Optional explicit node resource capacity and reservation overrides applied
@@ -850,6 +994,11 @@ impl core::fmt::Debug for AgentJoin {
 }
 
 impl ServerConfig {
+    pub(crate) fn registry_config(&self) -> Result<rustkube_oci::RegistryConfig, ServerError> {
+        rustkube_oci::RegistryConfig::for_loopback_http(&self.insecure_registries)
+            .map_err(|e| err_config(e.to_string()))
+    }
+
     /// The Node IPAM policy: [`Self::pod_cidr`] in
     /// [`Self::node_cidr_mask_size`] blocks.
     ///
@@ -873,8 +1022,9 @@ impl ServerConfig {
     /// Without agent-join nothing is ever auto-approved for a bootstrap
     /// token (there are none); the controller still signs every **approved**
     /// `kubernetes.io/kubelet-serving` /
-    /// `kubernetes.io/kube-apiserver-client-kubelet` request that is valid
-    /// for its signer (upstream `csrsigning`), approves a node's own client
+    /// `kubernetes.io/kube-apiserver-client-kubelet` /
+    /// `kubernetes.io/kube-apiserver-client` request that is valid for its
+    /// signer (upstream `csrsigning`, cluster signing CA), approves a node's own client
     /// renewal (`selfnodeclient`), and garbage-collects old requests
     /// (`csrcleaner`).
     #[must_use]
@@ -884,6 +1034,9 @@ impl ServerConfig {
             return None;
         }
         Some(rk_controller_manager::csr::CsrControllerConfig {
+            // `--kubelet-cert-ttl-secs` caps the kubelet signers only;
+            // `kube-apiserver-client` keeps the default
+            // `client_max_duration` (upstream `--cluster-signing-duration`).
             max_duration: join.map_or(rk_controller_manager::csr::DEFAULT_MAX_DURATION, |j| {
                 j.kubelet_cert_ttl
             }),
@@ -978,8 +1131,10 @@ impl ServerConfig {
             in_process_dns_bind: None,
             hpa_metrics: None,
             enable_proxy: true,
-            enable_metrics_api: false,
+            enable_metrics_api: true,
             proxy_mode: rk_proxy::ProxyMode::Nftables,
+            network_policy: rk_proxy::NetworkPolicyMode::Native,
+            lb: crate::lb::LbSettings::default(),
             proxy_bpf_pin_root: PathBuf::from(rk_proxy::rk_proxy_ebpf::DEFAULT_PIN_ROOT),
             runtime: RuntimeMode::Rt {
                 socket: PathBuf::from(DEFAULT_RUNTIME_SOCKET),
@@ -990,8 +1145,11 @@ impl ServerConfig {
             automount_default_sa_token: true,
             startup_timeout: DEFAULT_STARTUP_TIMEOUT,
             cni: CniSettings::default(),
+            pod_overlay: Box::default(),
             insecure_registries: Vec::new(),
+            device_plugin_dir: Some(PathBuf::from(rk_kubelet::devices::DEFAULT_PLUGIN_DIR)),
             eviction: rk_kubelet::eviction::EvictionConfig::default(),
+            node_shutdown: rk_kubelet::node_shutdown::NodeShutdownConfig::rustkube_default(),
             managed_runtime: None,
             rt_pod_cgroup_parent: None,
             external_rt_cgroup_parent: None,
@@ -1013,12 +1171,18 @@ impl ServerConfig {
             aggregation_resolver: None,
             psa_exemptions: rk_admission::PodSecurityExemptions::default(),
             disable_agent: false,
+            unprivileged_control_plane: false,
             pki_dir: None,
             kms: None,
             ha: None,
             node_resources: NodeResourceOverrides::default(),
             admission_webhook_client_cert: None,
             admission_webhook_client_key: None,
+            token_auth_file: None,
+            extra_client_ca_files: Vec::new(),
+            enable_admission_plugins: Vec::new(),
+            disable_admission_plugins: Vec::new(),
+            authorization_modes: Vec::new(),
         }
     }
 
@@ -1033,6 +1197,8 @@ impl ServerConfig {
         c.runtime = RuntimeMode::Fake;
         c.enable_controllers = false;
         c.enable_proxy = false;
+        // Like the proxy: suites opt in (it also reconciles a node RBAC grant).
+        c.network_policy = rk_proxy::NetworkPolicyMode::Off;
         c.wal = WalTuning {
             segment_bytes: 4 << 20,
             slots: 4,
@@ -1041,6 +1207,7 @@ impl ServerConfig {
         };
         c.startup_timeout = Duration::from_secs(5);
         c.audit_ring = true;
+        c.k3s_storage_root = c.data_dir.join("absent-k3s-storage");
         c
     }
 
@@ -1337,7 +1504,7 @@ impl ServerConfig {
             return Err(err_config("startup_timeout must be > 0"));
         }
         // Rendered verbatim into every pod's `/etc/resolv.conf` search line.
-        if !rk_kubelet::dns::is_valid_dns_domain(&self.cluster_domain) {
+        if rk_kubelet::dns::normalize_cluster_domain(&self.cluster_domain).is_none() {
             return Err(err_config(format!(
                 "--cluster-domain {:?} is not a valid DNS domain",
                 self.cluster_domain
@@ -1374,17 +1541,7 @@ impl ServerConfig {
         if self.cni.bin_dirs.is_empty() {
             return Err(err_config("at least one --cni-bin-dir is required"));
         }
-        if let Some(bad) = self
-            .insecure_registries
-            .iter()
-            .find(|r| r.is_empty() || r.contains(['/', ' ', '@']))
-        {
-            return Err(err_config(format!(
-                "--insecure-registry {:?} must be a bare host[:port] \
-                 (no scheme, path, or user:password@)",
-                redact_value(bad)
-            )));
-        }
+        self.registry_config()?;
         if let Some(join) = &self.agent_join {
             if join.node_lease_grace < Duration::from_secs(1) {
                 return Err(err_config("agent join node lease grace must be >= 1s"));
@@ -1401,7 +1558,88 @@ impl ServerConfig {
             }
         }
         self.validate_wal()?;
+        crate::lb::validate(self)?;
         self.validate_service_account_urls()?;
+        self.validate_compaction()?;
+        self.history.validate()?;
+        if self.admission_webhook_client_cert.is_some()
+            != self.admission_webhook_client_key.is_some()
+        {
+            return Err(err_config(
+                "--admission-webhook-client-cert and --admission-webhook-client-key must be set together",
+            ));
+        }
+        self.resolved_admission_config()?;
+        self.validate_authorization_modes()?;
+        self.validate_event_ttl()
+    }
+
+    /// Resolves `--enable-admission-plugins` and `--disable-admission-plugins`
+    /// onto the default [`rk_admission::AdmissionConfig`] and
+    /// [`DynamicAdmissionMask`], rejecting any plugin listed in both flags
+    /// (matching upstream `staging/src/k8s.io/apiserver/pkg/server/options/admission.go:204-209`).
+    ///
+    /// # Errors
+    /// [`ServerError`] if any plugin name is unrecognized or appears in both
+    /// `--enable-admission-plugins` and `--disable-admission-plugins`.
+    pub fn resolved_admission_config(
+        &self,
+    ) -> Result<(rk_admission::AdmissionConfig, DynamicAdmissionMask), ServerError> {
+        let mut cfg = rk_admission::AdmissionConfig::default();
+        if self.psa_exemptions != rk_admission::PodSecurityExemptions::default() {
+            cfg = cfg.with_pod_security_exemptions(self.psa_exemptions.clone());
+        }
+        let mut mask = DynamicAdmissionMask::all_enabled();
+        for name in &self.enable_admission_plugins {
+            if self.disable_admission_plugins.iter().any(|d| d == name) {
+                return Err(err_config(format!(
+                    "admission plugin {name:?} is specified in both --enable-admission-plugins and --disable-admission-plugins"
+                )));
+            }
+            match parse_admission_plugin_name(name)? {
+                AdmissionPluginName::Builtin(p) => cfg = cfg.with_plugin(p, true),
+                AdmissionPluginName::MutatingWebhook => mask.mutating_webhooks = true,
+                AdmissionPluginName::ValidatingWebhook => mask.validating_webhooks = true,
+                AdmissionPluginName::MutatingPolicy => mask.mutating_policies = true,
+                AdmissionPluginName::ValidatingPolicy => mask.validating_policies = true,
+            }
+        }
+        for name in &self.disable_admission_plugins {
+            match parse_admission_plugin_name(name)? {
+                AdmissionPluginName::Builtin(p) => cfg = cfg.with_plugin(p, false),
+                AdmissionPluginName::MutatingWebhook => mask.mutating_webhooks = false,
+                AdmissionPluginName::ValidatingWebhook => mask.validating_webhooks = false,
+                AdmissionPluginName::MutatingPolicy => mask.mutating_policies = false,
+                AdmissionPluginName::ValidatingPolicy => mask.validating_policies = false,
+            }
+        }
+        Ok((cfg, mask))
+    }
+
+    /// Effective external `--authorization-mode` list (defaults to `[Node, RBAC]`).
+    #[must_use]
+    pub fn effective_authorization_modes(&self) -> &[AuthorizationMode] {
+        if self.authorization_modes.is_empty() {
+            &DEFAULT_AUTHORIZATION_MODES
+        } else {
+            &self.authorization_modes
+        }
+    }
+
+    fn validate_authorization_modes(&self) -> Result<(), ServerError> {
+        for (i, mode) in self.authorization_modes.iter().enumerate() {
+            if let Some(rest) = self.authorization_modes.get(i + 1..) {
+                if rest.contains(mode) {
+                    return Err(err_config(format!("duplicate --authorization-mode {mode}")));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `--compaction-interval` / `--compaction-retention` range checks and
+    /// the F-062 rule (retention never shorter than the interval).
+    fn validate_compaction(&self) -> Result<(), ServerError> {
         if self.compaction.interval > rk_apiserver::MAX_COMPACTION_DURATION {
             return Err(err_config(
                 "--compaction-interval exceeds maximum supported duration (365d)",
@@ -1412,15 +1650,17 @@ impl ServerConfig {
                 "--compaction-retention exceeds maximum supported duration (365d)",
             ));
         }
-        self.history.validate()?;
-        if self.admission_webhook_client_cert.is_some()
-            != self.admission_webhook_client_key.is_some()
-        {
-            return Err(err_config(
-                "--admission-webhook-client-cert and --admission-webhook-client-key must be set together",
-            ));
+        if self.compaction.retention_shorter_than_interval() {
+            // F-062: history always spans at least one interval (upstream's
+            // minimum), so a shorter retention would be silently raised.
+            return Err(err_config(format!(
+                "--compaction-retention ({:?}) is shorter than --compaction-interval ({:?}): \
+                 at least one interval of history is always kept; set the retention to at \
+                 least the interval, or shorten the interval",
+                self.compaction.retention, self.compaction.interval,
+            )));
         }
-        self.validate_event_ttl()
+        Ok(())
     }
 
     /// `--service-account-issuer` (each valid, none repeated) and
@@ -1831,9 +2071,84 @@ pub fn is_dns1123_subdomain(s: &str) -> bool {
         })
 }
 
+/// What the split-out managed runtime (`crate::managed_rt`) reads from the
+/// server configuration.
+#[cfg(unix)]
+impl crate::managed_rt::RuntimeHost for ServerConfig {
+    fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    fn runtime(&self) -> &RuntimeMode {
+        &self.runtime
+    }
+
+    fn socket_lb_pin_dir(&self) -> Option<PathBuf> {
+        Self::socket_lb_pin_dir(self)
+    }
+
+    fn socket_lb_loader_pin_dir(&self) -> Option<PathBuf> {
+        Self::socket_lb_loader_pin_dir(self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R5 P1 (moved from `managed_rt` with the crate split): the loader pin
+    /// directory exists only in hybrid mode with the proxy enabled.
+    #[test]
+    fn socket_lb_loader_pin_dir_rules() {
+        let mut cfg = ServerConfig::new("/var/lib/rk");
+        cfg.runtime = RuntimeMode::Rt {
+            socket: PathBuf::from("/run/rk/rt.sock"),
+        };
+        cfg.node_name = "worker.example.org".to_owned();
+        cfg.proxy_bpf_pin_root = PathBuf::from("/sys/fs/bpf/rk-test");
+        let pins = cfg.socket_lb_pin_dir().expect("bpffs-safe node name");
+        assert_eq!(cfg.socket_lb_loader_pin_dir(), None, "nftables never pins");
+        cfg.proxy_mode = rk_proxy::ProxyMode::Hybrid;
+        assert_eq!(cfg.socket_lb_loader_pin_dir(), Some(pins));
+        cfg.enable_proxy = false;
+        assert_eq!(cfg.socket_lb_loader_pin_dir(), None, "no proxy, no pins");
+        #[cfg(unix)]
+        {
+            use crate::managed_rt::RuntimeHost;
+            cfg.enable_proxy = true;
+            assert_eq!(
+                RuntimeHost::socket_lb_loader_pin_dir(&cfg),
+                ServerConfig::socket_lb_loader_pin_dir(&cfg),
+                "the trait delegates to the inherent rule"
+            );
+        }
+    }
+
+    /// RC16FB-01-A: agent join (24 h default kubelet TTL, or
+    /// `--kubelet-cert-ttl-secs`) caps only the kubelet signers; ordinary
+    /// `kube-apiserver-client` certificates keep the cluster signing
+    /// duration (upstream `--cluster-signing-duration`, 1 y).
+    #[test]
+    fn rc17_fb01a_agent_join_caps_only_kubelet_certificates() {
+        use rk_controller_manager::csr::DEFAULT_MAX_DURATION;
+        let mut c = ServerConfig::new("/var/lib/rk");
+        c.enable_controllers = true;
+        let off = c.csr_controller_config().unwrap();
+        assert_eq!(off.max_duration, DEFAULT_MAX_DURATION);
+        assert_eq!(off.client_max_duration, DEFAULT_MAX_DURATION);
+        for ttl in [DEFAULT_KUBELET_CERT_TTL, Duration::from_secs(7200)] {
+            c.agent_join = Some(AgentJoin {
+                kubelet_cert_ttl: ttl,
+                ..AgentJoin::default()
+            });
+            let on = c.csr_controller_config().unwrap();
+            assert_eq!(
+                on.max_duration, ttl,
+                "kubelet signers follow the kubelet TTL"
+            );
+            assert_eq!(on.client_max_duration, DEFAULT_MAX_DURATION);
+        }
+    }
 
     #[test]
     fn cidr_parse_and_first_host() {
@@ -1887,6 +2202,20 @@ mod tests {
         c.compaction = rk_apiserver::CompactionConfig::default();
         c.compaction.retention = rk_apiserver::MAX_COMPACTION_DURATION + Duration::from_secs(1);
         assert!(c.validate().is_err());
+        // F-062: retention below the interval is a config error, never ignored.
+        c.compaction =
+            rk_apiserver::CompactionConfig::new(Duration::from_secs(600), Duration::from_secs(60));
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("--compaction-retention"), "{err}");
+        c.compaction.retention = c.compaction.interval;
+        assert!(c.validate().is_ok());
+        c.compaction.interval = Duration::ZERO;
+        c.compaction.retention = Duration::from_secs(1);
+        assert!(
+            c.validate().is_ok(),
+            "disabled compaction ignores retention"
+        );
+        c.compaction = rk_apiserver::CompactionConfig::default();
     }
 
     /// Opus P2 (rk-controllers-workloads): with the controller manager the

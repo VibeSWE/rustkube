@@ -2818,6 +2818,7 @@ fn manual_state_at(vip: IpAddr, ports: &[(u16, u16, Protocol)]) -> ProxyState {
                 internal_endpoints: Arc::clone(&eps),
                 external_endpoints: Arc::clone(&eps),
                 cluster_endpoints: eps,
+                serving_endpoints: vec![ep],
                 local_ready_ips: BTreeSet::new(),
                 local_endpoint_count: 1,
             },

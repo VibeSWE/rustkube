@@ -247,14 +247,11 @@ pub(crate) struct PreparedContainer {
     key: ContainerKey,
     reading: Option<(u64, u64, u64)>,
     start_ns: Option<u64>,
-}
-
-/// Contiguous range `[start, end)` in [`PreparedScrape::containers`] belonging
-/// to a single `(namespace, pod)`, with per-pod completeness pre-checked.
-struct PodSpan {
-    start: usize,
-    end: usize,
-    usable: bool,
+    /// Number of containers in this pod (set on the first container of each pod, `0` otherwise).
+    pod_len: usize,
+    /// Whether every container in this pod has a complete, in-bounds reading
+    /// (valid on the first container of each pod).
+    pod_usable: bool,
 }
 
 /// Pre-validated scrape computed outside the global [`Store`] write lock so
@@ -265,7 +262,6 @@ pub(crate) struct PreparedScrape {
     scrape_error: bool,
     node_reading: Option<(u64, u64, u64)>,
     containers: Vec<PreparedContainer>,
-    pods: Vec<PodSpan>,
 }
 
 impl PreparedScrape {
@@ -279,7 +275,6 @@ impl PreparedScrape {
                 scrape_error: sample.scrape_error,
                 node_reading: None,
                 containers: Vec::new(),
-                pods: Vec::new(),
             };
         }
 
@@ -292,8 +287,8 @@ impl PreparedScrape {
             _ => None,
         };
 
-        let mut containers = Vec::with_capacity(sample.containers.len());
-        let mut pods: Vec<PodSpan> = Vec::new();
+        let mut containers: Vec<PreparedContainer> = Vec::with_capacity(sample.containers.len());
+        let mut pod_head: Option<usize> = None;
         for (key, p) in sample.containers {
             let reading = match (
                 p.usage.cpu_ns,
@@ -304,28 +299,33 @@ impl PreparedScrape {
                 _ => None,
             };
             let idx = containers.len();
-            let same_pod = containers.last().is_some_and(|prev: &PreparedContainer| {
-                prev.key.namespace == key.namespace && prev.key.pod == key.pod
-            });
+            let same_pod = pod_head
+                .and_then(|h| containers.get(h))
+                .is_some_and(|prev| prev.key.namespace == key.namespace && prev.key.pod == key.pod);
             if same_pod {
-                if let Some(span) = pods.last_mut() {
-                    span.end = idx.saturating_add(1);
+                if let Some(head) = pod_head.and_then(|h| containers.get_mut(h)) {
+                    head.pod_len = head.pod_len.saturating_add(1);
                     if reading.is_none() {
-                        span.usable = false;
+                        head.pod_usable = false;
                     }
                 }
+                containers.push(PreparedContainer {
+                    key,
+                    reading,
+                    start_ns: p.start_ns,
+                    pod_len: 0,
+                    pod_usable: false,
+                });
             } else {
-                pods.push(PodSpan {
-                    start: idx,
-                    end: idx.saturating_add(1),
-                    usable: reading.is_some(),
+                pod_head = Some(idx);
+                containers.push(PreparedContainer {
+                    key,
+                    reading,
+                    start_ns: p.start_ns,
+                    pod_len: 1,
+                    pod_usable: reading.is_some(),
                 });
             }
-            containers.push(PreparedContainer {
-                key,
-                reading,
-                start_ns: p.start_ns,
-            });
         }
 
         Self {
@@ -333,7 +333,6 @@ impl PreparedScrape {
             scrape_error: sample.scrape_error,
             node_reading,
             containers,
-            pods,
         }
     }
 }
@@ -387,7 +386,7 @@ impl Store {
         max_containers: usize,
     ) -> bool {
         let prepared = PreparedScrape::from_sample(sample.clone(), scrape_ts_ns);
-        self.ingest_prepared(node, scrape_ts_ns, prepared, max_containers)
+        self.ingest_prepared(node, scrape_ts_ns, &prepared, max_containers)
     }
 
     /// Ingests a pre-validated [`PreparedScrape`] under the store write lock.
@@ -400,7 +399,7 @@ impl Store {
         &mut self,
         node: &str,
         scrape_ts_ns: u64,
-        prepared: PreparedScrape,
+        prepared: &PreparedScrape,
         max_containers: usize,
     ) -> bool {
         if prepared.truncated {
@@ -442,22 +441,17 @@ impl Store {
         });
 
         let mut tracked = st.containers.len();
-        let mut containers_iter = prepared.containers.into_iter();
-        let mut consumed = 0usize;
-
-        for span in prepared.pods {
-            let count = span.end.saturating_sub(span.start);
-            // Collect this pod's owned container entries (small: typically 1-4).
-            let mut pod_items: Vec<PreparedContainer> = Vec::with_capacity(count);
-            for _ in 0..count {
-                if let Some(item) = containers_iter.next() {
-                    pod_items.push(item);
-                }
-            }
-            consumed = consumed.saturating_add(count);
+        let mut idx = 0usize;
+        while let Some(head) = prepared.containers.get(idx) {
+            let count = head.pod_len.max(1);
+            let usable = head.pod_usable;
+            let end = idx.saturating_add(count).min(prepared.containers.len());
+            let Some(slice) = prepared.containers.get(idx..end) else {
+                break;
+            };
 
             let mut all_have_room = true;
-            for c in &pod_items {
+            for c in slice {
                 let room = st.containers.contains_key(&c.key) || {
                     let fits = tracked < max_containers;
                     tracked += usize::from(fits);
@@ -467,12 +461,13 @@ impl Store {
                     all_have_room = false;
                 }
             }
-            if !span.usable || !all_have_room {
+            if !usable || !all_have_room {
+                idx = end;
                 continue;
             }
 
-            if pod_items.len() == 1 {
-                if let Some(c) = pod_items.into_iter().next() {
+            if slice.len() == 1 {
+                if let Some(c) = slice.first() {
                     if let Some((cpu, ts, mem)) = c.reading {
                         if let Some(s) = st.containers.get_mut(&c.key) {
                             if s.observe(cpu, ts, mem, c.start_ns, scrape_ts_ns) {
@@ -483,38 +478,26 @@ impl Store {
                             if s.observe(cpu, ts, mem, c.start_ns, scrape_ts_ns) {
                                 s.seen = seq;
                             }
-                            st.containers.insert(c.key, s);
+                            st.containers.insert(c.key.clone(), s);
                         }
                     }
                 }
+                idx = end;
                 continue;
             }
 
             let mut all_accepted = true;
-            // Track keys of containers in this pod so we can mark `seen = seq`
-            // iff every container in the pod was accepted.
-            let mut mark_keys: Vec<Option<ContainerKey>> = Vec::with_capacity(pod_items.len());
-            for c in pod_items {
+            for c in slice {
                 let Some((cpu, ts, mem)) = c.reading else {
                     all_accepted = false;
                     continue;
                 };
                 let accepted = if let Some(s) = st.containers.get_mut(&c.key) {
-                    let ok = s.observe(cpu, ts, mem, c.start_ns, scrape_ts_ns);
-                    mark_keys.push(Some(c.key));
-                    ok
+                    s.observe(cpu, ts, mem, c.start_ns, scrape_ts_ns)
                 } else {
                     let mut s = Series::default();
                     let ok = s.observe(cpu, ts, mem, c.start_ns, scrape_ts_ns);
-                    // Only clone the key if we'll actually need a second lookup,
-                    // or store it via index; cloning on first sight of multi-container
-                    // pods only happens once per container lifetime.
-                    if ok && all_accepted {
-                        mark_keys.push(Some(c.key.clone()));
-                    } else {
-                        mark_keys.push(None);
-                    }
-                    st.containers.insert(c.key, s);
+                    st.containers.insert(c.key.clone(), s);
                     ok
                 };
                 if !accepted {
@@ -522,14 +505,14 @@ impl Store {
                 }
             }
             if all_accepted {
-                for key in mark_keys.into_iter().flatten() {
-                    if let Some(s) = st.containers.get_mut(&key) {
+                for c in slice {
+                    if let Some(s) = st.containers.get_mut(&c.key) {
                         s.seen = seq;
                     }
                 }
             }
+            idx = end;
         }
-        let _ = consumed;
         true
     }
 

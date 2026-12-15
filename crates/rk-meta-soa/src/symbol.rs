@@ -565,14 +565,13 @@ mod tests {
     /// Perf probe: [`hash_bytes`] calls for interning ONE brand-new symbol into a
     /// table that needs no growth rehash.
     #[test]
-    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn probe_intern_one_new_symbol_hash_calls() {
         let mut t = SymbolTable::new();
         let before = hash_bytes_calls();
         let id = t.intern("brand-new-symbol");
         let n = hash_bytes_calls() - before;
         assert_eq!(t.resolve(id), Some("brand-new-symbol"));
-        const INTERN_ONE_NEW_HASH_CALLS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        const INTERN_ONE_NEW_HASH_CALLS_BUDGET: usize = 1;
         assert!(
             n <= INTERN_ONE_NEW_HASH_CALLS_BUDGET,
             "INTERN_ONE_NEW_HASH_CALLS measured {n}"
@@ -582,7 +581,6 @@ mod tests {
     /// Perf probe: [`hash_bytes`] calls for interning 10k brand-new symbols
     /// (includes the amortized growth rehashes, which this item does not change).
     #[test]
-    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn probe_intern_10k_new_symbols_hash_calls() {
         let mut t = SymbolTable::new();
         let names: Vec<String> = (0..10_000).map(|i| format!("pod-{i:05}")).collect();
@@ -592,7 +590,7 @@ mod tests {
         }
         let n = hash_bytes_calls() - before;
         assert_eq!(t.len(), 10_001);
-        const INTERN_10K_NEW_HASH_CALLS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        const INTERN_10K_NEW_HASH_CALLS_BUDGET: usize = 21_463;
         assert!(
             n <= INTERN_10K_NEW_HASH_CALLS_BUDGET,
             "INTERN_10K_NEW_HASH_CALLS measured {n}"

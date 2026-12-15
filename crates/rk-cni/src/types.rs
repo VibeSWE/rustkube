@@ -1,4 +1,6 @@
-//! CNI 1.0.0 / 1.1.0 protocol types, capability-driven `runtimeConfig`, `CNI_ARGS`,
+//! CNI protocol types (configs at every version upstream `libcni` accepts,
+//! 0.1.0 – 1.1.0, [`CniVersion::SUPPORTED`]; results normalized to the CNI 1.0
+//! shape, [`CniResult::from_plugin_stdout`]), capability-driven `runtimeConfig`, `CNI_ARGS`,
 //! dual-stack `podIPs` extraction, and deterministic 64-hex `CNI_CONTAINERID` derivation.
 
 use core::fmt;
@@ -25,6 +27,40 @@ pub struct CniVersion {
 }
 
 impl CniVersion {
+    /// CNI specification v0.1.0 (results carry `ip4` / `ip6`).
+    pub const V0_1_0: Self = Self::new(0, 1, 0);
+    /// CNI specification v0.2.0 (results carry `ip4` / `ip6`; `VERSION`).
+    pub const V0_2_0: Self = Self::new(0, 2, 0);
+    /// CNI specification v0.3.0 (`.conflist` chains with `prevResult`;
+    /// results carry `interfaces` and `ips[]` with a `version`).
+    pub const V0_3_0: Self = Self::new(0, 3, 0);
+    /// CNI specification v0.3.1 (stock flannel's conflist).
+    pub const V0_3_1: Self = Self::new(0, 3, 1);
+    /// CNI specification v0.4.0 (adds `CHECK`; `DEL` gets `prevResult`).
+    pub const V0_4_0: Self = Self::new(0, 4, 0);
+    /// F-280: every version upstream `libcni` accepts for a config
+    /// (`version.All`), ascending. A result at any of them is decoded
+    /// ([`CniResult::from_plugin_stdout`]); another version is refused.
+    pub const SUPPORTED: [Self; 7] = [
+        Self::V0_1_0,
+        Self::V0_2_0,
+        Self::V0_3_0,
+        Self::V0_3_1,
+        Self::V0_4_0,
+        Self::V1_0_0,
+        Self::V1_1_0,
+    ];
+    /// [`Self::SUPPORTED`] as text, for errors.
+    pub const SUPPORTED_TEXT: &'static str = "0.1.0, 0.2.0, 0.3.0, 0.3.1, 0.4.0, 1.0.0 or 1.1.0";
+
+    const fn new(major: u32, minor: u32, patch: u32) -> Self {
+        Self {
+            major,
+            minor,
+            patch,
+        }
+    }
+
     /// CNI specification v1.0.0.
     pub const V1_0_0: Self = Self {
         major: 1,
@@ -54,6 +90,26 @@ impl CniVersion {
     #[inline]
     pub const fn supports_gc(self) -> bool {
         self.major > 1 || (self.major == 1 && self.minor >= 1)
+    }
+
+    /// Returns `true` if this version is one of [`Self::SUPPORTED`].
+    #[inline]
+    pub fn is_supported(self) -> bool {
+        Self::SUPPORTED.contains(&self)
+    }
+
+    /// Returns `true` for the 0.1.0 / 0.2.0 result shape (`ip4` / `ip6`,
+    /// upstream `types020`).
+    #[inline]
+    pub const fn has_v020_result(self) -> bool {
+        self.major == 0 && self.minor < 3
+    }
+
+    /// Returns `true` if `DEL` is given the cached `prevResult` (>= 0.4.0,
+    /// as upstream `libcni`'s `DelNetworkList`).
+    #[inline]
+    pub const fn del_gets_prev_result(self) -> bool {
+        self.supports_check()
     }
 
     /// Returns `true` if this version belongs to the CNI 1.0 / 1.1 specification line.
@@ -155,10 +211,11 @@ impl VersionInfo {
     }
 }
 
-/// CNI 1.0.0 / 1.1.0 `ADD` result payload (also passed back as `prevResult`).
+/// A CNI `ADD` result in the CNI 1.0 shape (also passed back as `prevResult`),
+/// whatever its `cniVersion` ([`Self::from_plugin_stdout`]).
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CniResult {
-    /// CNI specification version of this result (`"1.0.0"` or `"1.1.0"`).
+    /// CNI specification version of this result (one of [`CniVersion::SUPPORTED`]).
     #[serde(rename = "cniVersion")]
     pub cni_version: String,
     /// Network interfaces created or configured by the plugin chain.
@@ -178,7 +235,128 @@ pub struct CniResult {
     pub extra: Map<String, Value>,
 }
 
+/// One `ip4` / `ip6` entry of a 0.1.0 / 0.2.0 result (upstream `types020.IPConfig`).
+#[derive(Deserialize)]
+struct V020IpConfig {
+    ip: String,
+    #[serde(default)]
+    gateway: Option<String>,
+    #[serde(default)]
+    routes: Vec<Route>,
+}
+
+/// `Some(true)` for an IPv6 route destination, `None` when unparsable.
+fn route_is_v6(r: &Route) -> Option<bool> {
+    let ip: IpAddr = r.dst.split('/').next()?.parse().ok()?;
+    Some(ip.is_ipv6())
+}
+
 impl CniResult {
+    /// F-280: decodes a plugin's `ADD` result at any [`CniVersion::SUPPORTED`]
+    /// version into the CNI 1.0 shape every reader uses (`ips`, `routes`,
+    /// `interfaces`: pod IPs, the journal), keeping its `cniVersion`:
+    /// - 0.3.0 – 1.1.0 already have it (0.3.x / 0.4.0 add `ips[].version`,
+    ///   kept verbatim in [`IpConfig::extra`], so a chained `prevResult` is
+    ///   the plugin's own result);
+    /// - 0.1.0 / 0.2.0 carry one `ip4` and one `ip6` (`ip`, `gateway`,
+    ///   `routes`): converted like upstream `types020` → `types040`, one
+    ///   [`IpConfig`] each without an interface, their routes appended in
+    ///   order. [`Self::to_prev_result`] converts back.
+    ///
+    /// # Errors
+    /// Invalid JSON, or a result that does not decode at its version.
+    pub fn from_plugin_stdout(stdout: &[u8]) -> Result<Self, serde_json::Error> {
+        let mut v: Value = serde_json::from_slice(stdout)?;
+        let legacy = v
+            .get("cniVersion")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<CniVersion>().ok())
+            .is_some_and(CniVersion::has_v020_result);
+        let mut ips = Vec::new();
+        let mut routes = Vec::new();
+        if let (true, Some(obj)) = (legacy, v.as_object_mut()) {
+            for key in ["ip4", "ip6"] {
+                let Some(ipc) = obj.remove(key).filter(|c| !c.is_null()) else {
+                    continue;
+                };
+                let c: V020IpConfig = serde_json::from_value(ipc)?;
+                ips.push(IpConfig {
+                    address: c.ip,
+                    gateway: c.gateway,
+                    interface: None,
+                    extra: Map::new(),
+                });
+                routes.extend(c.routes);
+            }
+        }
+        let mut r: Self = serde_json::from_value(v)?;
+        if legacy {
+            ips.append(&mut r.ips);
+            routes.append(&mut r.routes);
+            r.ips = ips;
+            r.routes = routes;
+        }
+        Ok(r)
+    }
+
+    /// The `prevResult` handed to the next plugin, in this result's own
+    /// version's shape: as serialized, except (F-280) a 0.1.0 / 0.2.0 one as
+    /// `ip4` / `ip6`, like upstream `types040` → `types020`: the first IPv4
+    /// and the first IPv6 [`IpConfig`], each with the routes of its family
+    /// (interfaces have no 0.2.0 form and are dropped).
+    ///
+    /// # Errors
+    /// A serialization failure, or a 0.1.0 / 0.2.0 result without an
+    /// address (upstream: "cannot convert: no valid IP addresses").
+    pub fn to_prev_result(&self) -> Result<Value, CniError> {
+        let mut v =
+            serde_json::to_value(self).map_err(|e| CniError::json("serialize prevResult", e))?;
+        let legacy = self
+            .cni_version
+            .parse::<CniVersion>()
+            .is_ok_and(CniVersion::has_v020_result);
+        let Some(obj) = v.as_object_mut().filter(|_| legacy) else {
+            return Ok(v);
+        };
+        for key in ["interfaces", "ips", "routes"] {
+            obj.remove(key);
+        }
+        let mut found = false;
+        for (key, v6) in [("ip4", false), ("ip6", true)] {
+            let Some(ip) = self
+                .ips
+                .iter()
+                .find(|c| c.ip_addr().is_some_and(|a| a.is_ipv6() == v6))
+            else {
+                continue;
+            };
+            let mut m = Map::new();
+            m.insert("ip".to_owned(), Value::String(ip.address.clone()));
+            if let Some(gw) = &ip.gateway {
+                m.insert("gateway".to_owned(), Value::String(gw.clone()));
+            }
+            let routes: Vec<&Route> = self
+                .routes
+                .iter()
+                .filter(|r| route_is_v6(r) == Some(v6))
+                .collect();
+            if !routes.is_empty() {
+                let rv = serde_json::to_value(routes)
+                    .map_err(|e| CniError::json("serialize prevResult routes", e))?;
+                m.insert("routes".to_owned(), rv);
+            }
+            obj.insert(key.to_owned(), Value::Object(m));
+            found = true;
+        }
+        if !found {
+            return Err(CniError::invalid_config(format!(
+                "cannot convert a CNI {} prevResult: no valid IP addresses",
+                self.cni_version
+            )));
+        }
+        Ok(v)
+    }
+
     /// Extract all IP addresses assigned to sandbox interfaces matching `ifname`.
     ///
     /// If an [`IpConfig`] has `interface: Some(idx)`, it is included when the
@@ -898,5 +1076,90 @@ mod tests {
             ..Default::default()
         };
         assert!(bad_nul.to_cni_args().is_err());
+    }
+
+    /// F-280: stock 0.3.0 / 0.3.1 / 0.4.0 results (bridge + host-local, as
+    /// flannel delegates) decode with their pod IP, interface index and
+    /// `ips[].version` kept, and round-trip as `prevResult` unchanged.
+    #[test]
+    fn f280_v03x_v040_results_decode_and_chain_verbatim() {
+        for v in ["0.3.0", "0.3.1", "0.4.0"] {
+            let raw = format!(
+                r#"{{"cniVersion":"{v}","interfaces":[{{"name":"cni0","mac":"aa:bb:cc:dd:ee:01"}},{{"name":"veth1","mac":"aa:bb:cc:dd:ee:02"}},{{"name":"eth0","mac":"aa:bb:cc:dd:ee:03","sandbox":"/var/run/netns/p1"}}],"ips":[{{"version":"4","interface":2,"address":"10.244.1.5/24","gateway":"10.244.1.1"}}],"routes":[{{"dst":"10.244.0.0/16"}},{{"dst":"0.0.0.0/0","gw":"10.244.1.1"}}],"dns":{{}}}}"#
+            );
+            let r = CniResult::from_plugin_stdout(raw.as_bytes()).unwrap();
+            assert_eq!(r.cni_version, v);
+            assert_eq!(
+                r.pod_ips("eth0", false),
+                vec!["10.244.1.5".parse::<IpAddr>().unwrap()],
+                "{v}"
+            );
+            assert_eq!(r.ips[0].interface, Some(2));
+            assert_eq!(r.routes.len(), 2);
+            let prev = r.to_prev_result().unwrap();
+            let want: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(prev["ips"], want["ips"], "{v}: ips[].version is passed on");
+            assert_eq!(prev["interfaces"], want["interfaces"]);
+            assert_eq!(prev["routes"], want["routes"]);
+        }
+    }
+
+    /// F-280: a 0.1.0 / 0.2.0 result (`ip4` / `ip6`) decodes into `ips` /
+    /// `routes` (pod IPs, the journal) and goes back to the 0.2.0 shape as a
+    /// `prevResult`; one without an address cannot be converted (upstream).
+    #[test]
+    fn f280_v020_results_convert_both_ways() {
+        for v in ["0.1.0", "0.2.0"] {
+            let raw = format!(
+                r#"{{"cniVersion":"{v}","ip4":{{"ip":"10.22.0.5/16","gateway":"10.22.0.1","routes":[{{"dst":"0.0.0.0/0"}}]}},"ip6":{{"ip":"fd00::5/64","routes":[{{"dst":"::/0","gw":"fd00::1"}}]}},"dns":{{"nameservers":["10.96.0.10"]}}}}"#
+            );
+            let r = CniResult::from_plugin_stdout(raw.as_bytes()).unwrap();
+            assert_eq!(r.cni_version, v);
+            assert_eq!(
+                r.pod_ips("eth0", false),
+                vec![
+                    "10.22.0.5".parse::<IpAddr>().unwrap(),
+                    "fd00::5".parse::<IpAddr>().unwrap()
+                ],
+                "{v}: a v020 result has no interfaces, so its IPs are the pod's"
+            );
+            assert_eq!(r.ips[0].gateway.as_deref(), Some("10.22.0.1"));
+            assert_eq!(
+                r.routes.iter().map(|x| x.dst.as_str()).collect::<Vec<_>>(),
+                vec!["0.0.0.0/0", "::/0"]
+            );
+            assert!(r.extra.get("ip4").is_none() && r.extra.get("ip6").is_none());
+            assert_eq!(r.dns.nameservers, vec!["10.96.0.10"]);
+            let prev = r.to_prev_result().unwrap();
+            let want: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(prev, want, "{v}: the prevResult is the plugin's own shape");
+            // The journal's serde form round-trips.
+            let back: CniResult =
+                serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
+            assert_eq!(back, r);
+        }
+        let none = CniResult::from_plugin_stdout(br#"{"cniVersion":"0.2.0","dns":{}}"#).unwrap();
+        assert!(none.ips.is_empty());
+        assert!(none.to_prev_result().is_err());
+        assert!(
+            CniResult::from_plugin_stdout(
+                br#"{"cniVersion":"0.2.0","ip4":{"gateway":"10.0.0.1"}}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn f280_supported_versions() {
+        for v in CniVersion::SUPPORTED {
+            assert!(v.is_supported());
+            assert_eq!(v.to_string().parse::<CniVersion>().unwrap(), v);
+            assert_eq!(v.has_v020_result(), v < CniVersion::V0_3_0);
+            assert_eq!(v.del_gets_prev_result(), v >= CniVersion::V0_4_0);
+        }
+        for v in ["0.0.1", "0.3.2", "0.5.0", "1.0.1", "1.2.0", "2.0.0"] {
+            assert!(!v.parse::<CniVersion>().unwrap().is_supported(), "{v}");
+        }
+        assert!(CniVersion::SUPPORTED.windows(2).all(|w| w[0] < w[1]));
     }
 }

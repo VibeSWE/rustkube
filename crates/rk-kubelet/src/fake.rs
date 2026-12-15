@@ -228,6 +228,11 @@ struct ApiState {
     open_watches: usize,
     /// Per-resource `GET` latency (tokio time).
     get_delays: HashMap<String, Duration>,
+    /// One-shot `events` create latencies: the next create whose body
+    /// contains the needle is answered (and stored) after the delay.
+    event_holds: Vec<(String, Duration)>,
+    /// [`FakeApiServer::hold_event_patch`].
+    event_patch_holds: Vec<(Vec<String>, Duration)>,
     /// Maximum `TokenRequest` lifetime the server grants (seconds).
     token_ttl_cap: Option<i64>,
 }
@@ -716,6 +721,9 @@ fn op_patch_node_status(
     if keys.contains("volumesInUse") {
         cur.status.volumes_in_use = p.status.volumes_in_use;
     }
+    if keys.contains("runtimeHandlers") {
+        cur.status.runtime_handlers = p.status.runtime_handlers;
+    }
     store_obj(st, key, cur, LogKind::Modified)
 }
 
@@ -1041,6 +1049,23 @@ impl FakeApiServer {
             .push_back((verb, resource.to_owned(), error));
     }
 
+    /// Holds the next `events` create whose encoded body contains `needle`
+    /// (e.g. an event message) for `d` (tokio time) before it is stored and
+    /// answered; later creates are not held.
+    pub fn hold_event_create(&self, needle: &str, d: Duration) {
+        lock(&self.inner.state)
+            .event_holds
+            .push((needle.to_owned(), d));
+    }
+
+    /// Holds the next `events` merge patch whose body contains every one
+    /// of `needles` (e.g. `"count":2,` and an event message) for `d` (tokio
+    /// time) before it is applied and answered; later patches are not held.
+    pub fn hold_event_patch(&self, needles: &[&str], d: Duration) {
+        let needles = needles.iter().map(|n| (*n).to_owned()).collect();
+        lock(&self.inner.state).event_patch_holds.push((needles, d));
+    }
+
     /// Delays every `GET` of `resource` by `d` (tokio time; the call is
     /// logged and faults are taken when it arrives, the object is read when
     /// the delay elapsed). `Duration::ZERO` removes the delay.
@@ -1362,16 +1387,33 @@ impl RkClient for FakeApiServer {
         _opts: &CreateOptions,
     ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
         let res = collection.gvr.resource.as_str();
-        let now = self.now();
+        let held = (res == "events")
+            .then(|| {
+                let mut st = lock(&self.inner.state);
+                let i = st.event_holds.iter().position(|(needle, _)| {
+                    body.bytes
+                        .windows(needle.len().max(1))
+                        .any(|w| w == needle.as_bytes())
+                })?;
+                Some(st.event_holds.remove(i).1)
+            })
+            .flatten();
         let len = body.as_slice().len();
-        let out = self
-            .begin(FakeVerb::Create, res, &ns_of(&collection.namespace), "")
-            .and_then(|mut st| {
-                st.request_bytes
-                    .push((FakeVerb::Create, res.to_owned(), len));
-                dispatch!(res, op_create, &mut st, now, collection, &body)
-            });
-        ready(out)
+        let this = self.clone();
+        let collection = collection.clone();
+        async move {
+            if let Some(d) = held {
+                tokio::time::sleep(d).await;
+            }
+            let res = collection.gvr.resource.as_str();
+            let now = this.now();
+            this.begin(FakeVerb::Create, res, &ns_of(&collection.namespace), "")
+                .and_then(|mut st| {
+                    st.request_bytes
+                        .push((FakeVerb::Create, res.to_owned(), len));
+                    dispatch!(res, op_create, &mut st, now, &collection, &body)
+                })
+        }
     }
 
     fn update(
@@ -1406,10 +1448,29 @@ impl RkClient for FakeApiServer {
         patch: PatchBody,
         _opts: &PatchOptions,
     ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
-        let res = target.gvr.resource.as_str();
+        let held = (target.gvr.resource == "events")
+            .then(|| {
+                let mut st = lock(&self.inner.state);
+                let i = st.event_patch_holds.iter().position(|(needles, _)| {
+                    needles.iter().all(|needle| {
+                        patch
+                            .bytes
+                            .windows(needle.len().max(1))
+                            .any(|w| w == needle.as_bytes())
+                    })
+                })?;
+                Some(st.event_patch_holds.remove(i).1)
+            })
+            .flatten();
         let len = patch.bytes.len();
-        let out = self
-            .begin(
+        let this = self.clone();
+        let target = target.clone();
+        async move {
+            if let Some(d) = held {
+                tokio::time::sleep(d).await;
+            }
+            let res = target.gvr.resource.as_str();
+            this.begin(
                 FakeVerb::Patch,
                 res,
                 &ns_of(&target.namespace),
@@ -1426,12 +1487,12 @@ impl RkClient for FakeApiServer {
                     return Err(unsupported(res, "patch"));
                 }
                 match res {
-                    "events" => op_patch_event(&mut st, target, &patch),
-                    "leases" => op_patch_lease(&mut st, target, &patch),
+                    "events" => op_patch_event(&mut st, &target, &patch),
+                    "leases" => op_patch_lease(&mut st, &target, &patch),
                     _ => Err(unsupported(res, "patch")),
                 }
-            });
-        ready(out)
+            })
+        }
     }
 
     fn delete(
@@ -1728,6 +1789,19 @@ impl ContainerScript {
     }
 }
 
+/// One scripted `list_containers(Some(pod_uid))` answer
+/// ([`FakeRuntime::script_container_listing`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ListingStep {
+    /// Fails at once.
+    Fail,
+    /// Stays pending this long (tokio time), then fails.
+    Pending(Duration),
+    /// Stays pending this long (tokio time), then answers normally (the
+    /// containers as they were when it was called).
+    Slow(Duration),
+}
+
 /// One runtime operation (for ordering assertions).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RuntimeOp {
@@ -1785,6 +1859,10 @@ struct RtState {
     leaked: BTreeSet<String>,
     /// Remaining injected `start_container` failures per container name.
     fail_starts: HashMap<String, u32>,
+    /// F-301: remaining device-cgroup start refusals per container name.
+    devcg_refusals: HashMap<String, u32>,
+    /// F-301: the reported device cgroup answer (`None` = not reported).
+    device_cgroup: Option<bool>,
     /// Remaining `start_container` calls per container name that start the
     /// container but then lose the reply (F-119).
     lose_start_replies: HashMap<String, u32>,
@@ -1793,6 +1871,15 @@ struct RtState {
     list_outage_after_lost_start: u32,
     /// `remove_container` refuses a running container (like `rustkube-rt`).
     refuse_remove_running: bool,
+    /// F-303: `Some` models a runtime that applies (or definitively lacks,
+    /// or cannot yet tell) `Localhost` `AppArmor` and reports each running
+    /// container's label; `None` = no `Localhost` support, nothing reported.
+    localhost_apparmor: Option<crate::runtime::LocalhostAppArmorSupport>,
+    /// F-303: label overrides per container id (else derived from the
+    /// created config: `<name> (enforce)` or `unconfined`).
+    apparmor_labels: HashMap<String, String>,
+    /// F-303: remaining injected label-read failures.
+    fail_apparmor_label_reads: u32,
     /// Remaining injected `stop_container` failures per container name
     /// (the container keeps running, like a stuck `SIGKILL`).
     fail_stops: HashMap<String, u32>,
@@ -1805,8 +1892,12 @@ struct RtState {
     resource_update: bool,
     /// `supports_user_namespaces` (default `false`).
     user_namespaces: bool,
+    /// `supports_recursive_read_only_for_handler("")` (default `false`).
+    recursive_read_only: bool,
     /// `supports_pid_target` (default `true`).
     pid_target: bool,
+    /// `device_mappings_support` (default `true`).
+    device_mappings: bool,
     /// Remaining injected `update_container_resources` failures per name.
     fail_updates: HashMap<String, u32>,
     /// Leaked rootfs whose owner marker is unreadable (owner unknown):
@@ -1839,6 +1930,11 @@ struct RtState {
     /// Remaining injected transient `list_sandboxes` failures.
     fail_list_sandboxes: u32,
     fail_list_containers: u32,
+    /// Pods whose `list_containers(Some(uid))` keeps failing (see
+    /// [`FakeRuntime::fail_container_listing_of`]).
+    fail_listing_of: BTreeSet<String>,
+    /// Scripted answers of `list_containers(Some(pod_uid))`, per pod.
+    listing_script: HashMap<String, VecDeque<ListingStep>>,
     list_containers_failures: u32,
     arm_fail_list_containers_on_stop: HashMap<String, u32>,
     /// Like `RtPodRuntime`: `hostUsers: false` sandboxes are refused by
@@ -2012,15 +2108,22 @@ impl FakeRuntime {
                     events: None,
                     leaked: BTreeSet::new(),
                     fail_starts: HashMap::new(),
+                    devcg_refusals: HashMap::new(),
+                    device_cgroup: None,
                     lose_start_replies: HashMap::new(),
                     list_outage_after_lost_start: 0,
                     refuse_remove_running: false,
+                    localhost_apparmor: None,
+                    apparmor_labels: HashMap::new(),
+                    fail_apparmor_label_reads: 0,
                     fail_stops: HashMap::new(),
                     list_calls: 0,
                     fail_leaked_listing: 0,
                     resource_update: true,
                     user_namespaces: false,
+                    recursive_read_only: false,
                     pid_target: true,
+                    device_mappings: true,
                     fail_updates: HashMap::new(),
                     unreadable_markers: 0,
                     unreadable_on_remove: HashSet::new(),
@@ -2031,6 +2134,8 @@ impl FakeRuntime {
                     race_modes: BTreeMap::new(),
                     fail_list_sandboxes: 0,
                     fail_list_containers: 0,
+                    fail_listing_of: BTreeSet::new(),
+                    listing_script: HashMap::new(),
                     list_containers_failures: 0,
                     arm_fail_list_containers_on_stop: HashMap::new(),
                     reject_user_namespaces: false,
@@ -2062,6 +2167,12 @@ impl FakeRuntime {
     /// Whether the runtime supports `hostUsers: false` pods on the default handler.
     pub fn set_user_namespaces(&self, v: bool) {
         lock(&self.inner.state).user_namespaces = v;
+    }
+
+    /// Whether the default handler binds read-only mounts recursively
+    /// read-only (`supports_recursive_read_only_for_handler("")`).
+    pub fn set_recursive_read_only(&self, v: bool) {
+        lock(&self.inner.state).recursive_read_only = v;
     }
 
     /// Registers a non-default runtime handler (`RuntimeClass.handler`) and
@@ -2099,6 +2210,11 @@ impl FakeRuntime {
         lock(&self.inner.state).list_leaked_barrier =
             Some((Arc::clone(&entered), Arc::clone(&release)));
         (entered, release)
+    }
+
+    /// Whether the runtime honours `ContainerConfig::devices`.
+    pub fn set_device_mappings(&self, v: bool) {
+        lock(&self.inner.state).device_mappings = v;
     }
 
     /// Whether the runtime honours `ContainerConfig::pid_target`.
@@ -2308,6 +2424,89 @@ impl FakeRuntime {
         lock(&self.inner.state).fail_list_sandboxes = n;
     }
 
+    /// `list_containers` decided at call time: an optional reply delay
+    /// ([`ListingStep::Pending`]) and the result.
+    fn list_containers_now(
+        &self,
+        pod_uid: Option<&str>,
+    ) -> (Option<Duration>, Result<Vec<ContainerInfo>>) {
+        let mut st = lock(&self.inner.state);
+        st.list_calls += 1;
+        let step = pod_uid
+            .and_then(|u| st.listing_script.get_mut(u))
+            .and_then(VecDeque::pop_front);
+        let slow = match step {
+            Some(ListingStep::Slow(d)) => Some(d),
+            Some(step) => {
+                st.list_containers_failures += 1;
+                let delay = match step {
+                    ListingStep::Pending(d) => Some(d),
+                    ListingStep::Fail | ListingStep::Slow(_) => None,
+                };
+                return (
+                    delay,
+                    Err(err(ErrorKind::Runtime, "scripted list_containers failure")),
+                );
+            }
+            None => None,
+        };
+        if pod_uid.is_some_and(|u| st.fail_listing_of.contains(u)) {
+            st.list_containers_failures += 1;
+            return (
+                None,
+                Err(err(
+                    ErrorKind::Runtime,
+                    "injected list_containers failure for this pod",
+                )),
+            );
+        }
+        if st.fail_list_containers > 0 {
+            st.fail_list_containers -= 1;
+            st.list_containers_failures += 1;
+            return (
+                None,
+                Err(err(ErrorKind::Runtime, "injected list_containers failure")),
+            );
+        }
+        let out = st
+            .containers
+            .values()
+            .filter(|c| pod_uid.is_none_or(|u| u == c.info.pod_uid))
+            .map(|c| c.info.clone())
+            .collect();
+        (slow, Ok(out))
+    }
+
+    /// Answers the next `list_containers(Some(pod_uid))` calls with `steps`,
+    /// one per call, before any other listing fault applies; afterwards
+    /// listings are normal again.
+    pub fn script_container_listing(&self, pod_uid: &str, steps: &[ListingStep]) {
+        lock(&self.inner.state)
+            .listing_script
+            .insert(pod_uid.to_owned(), steps.iter().copied().collect());
+    }
+
+    /// Scripted listing answers of `pod_uid` not yet given.
+    #[must_use]
+    pub fn listing_steps_left(&self, pod_uid: &str) -> usize {
+        lock(&self.inner.state)
+            .listing_script
+            .get(pod_uid)
+            .map_or(0, VecDeque::len)
+    }
+
+    /// While `fail` is set, `list_containers(Some(pod_uid))` fails (the
+    /// runtime cannot confirm that pod's containers are stopped); listings
+    /// of other pods and of all pods are unaffected.
+    pub fn fail_container_listing_of(&self, pod_uid: &str, fail: bool) {
+        let mut st = lock(&self.inner.state);
+        if fail {
+            st.fail_listing_of.insert(pod_uid.to_owned());
+        } else {
+            st.fail_listing_of.remove(pod_uid);
+        }
+    }
+
     /// Fails the next `n` `list_containers` calls (a transient runtime
     /// observation error).
     pub fn fail_list_containers(&self, n: u32) {
@@ -2464,6 +2663,22 @@ impl FakeRuntime {
         lock(&self.inner.state)
             .fail_starts
             .insert(name.to_owned(), n);
+    }
+
+    /// F-301: the next `n` `start_container` calls of containers named
+    /// `name` are refused like `rustkube-rt` refuses a non-privileged
+    /// `hostPath` device bind without the device program
+    /// ([`ErrorKind::DeviceCgroupUnavailable`]).
+    pub fn refuse_starts_device_cgroup(&self, name: &str, n: u32) {
+        lock(&self.inner.state)
+            .devcg_refusals
+            .insert(name.to_owned(), n);
+    }
+
+    /// F-301: models a runtime that attaches (`Some(true)`) or does not
+    /// attach (`Some(false)`) the device cgroup program; `None`: not reported.
+    pub fn set_device_cgroup(&self, attached: Option<bool>) {
+        lock(&self.inner.state).device_cgroup = attached;
     }
 
     /// The next `n` `start_container` calls of containers named `name`
@@ -2731,6 +2946,31 @@ impl FakeRuntime {
             .values()
             .map(|c| c.info.clone())
             .collect()
+    }
+
+    /// F-303: models a runtime whose `Localhost` `AppArmor` support is
+    /// `support` (`None` = no support, labels not reported).
+    pub fn set_localhost_apparmor(
+        &self,
+        support: Option<crate::runtime::LocalhostAppArmorSupport>,
+    ) {
+        lock(&self.inner.state).localhost_apparmor = support;
+    }
+
+    /// F-303: running container `id`'s reported `AppArmor` label (e.g.
+    /// `unconfined` for one an older runtime started); `None` restores the
+    /// label derived from its config.
+    pub fn set_apparmor_label(&self, id: &str, label: Option<&str>) {
+        let mut st = lock(&self.inner.state);
+        match label {
+            Some(l) => st.apparmor_labels.insert(id.to_owned(), l.to_owned()),
+            None => st.apparmor_labels.remove(id),
+        };
+    }
+
+    /// F-303: the next `n` label reads fail.
+    pub fn fail_apparmor_label_reads(&self, n: u32) {
+        lock(&self.inner.state).fail_apparmor_label_reads = n;
     }
 
     /// Container configs as created (env / argv / mounts / security).
@@ -3285,6 +3525,17 @@ impl PodRuntime for FakeRuntime {
                 drop(st);
                 return ready(Err(rt_err(format!("injected start failure for {name:?}"))));
             }
+            if let Some(n) = st.devcg_refusals.get_mut(&name).filter(|n| **n > 0) {
+                *n -= 1;
+                RtInner::op(&mut st, format!("start_failed {name}"));
+                drop(st);
+                return ready(Err(err(
+                    ErrorKind::DeviceCgroupUnavailable,
+                    "rustkube-rt start container: mount /dev/fake: device access needs the \
+                     device cgroup, which is not attached; refusing"
+                        .to_owned(),
+                )));
+            }
         }
         let pid_target_check = st.containers.get(id).and_then(|c| {
             let target_id = c.cfg.pid_target.as_deref()?;
@@ -3404,6 +3655,16 @@ impl PodRuntime for FakeRuntime {
                 .contains_key(runtime_handler)
     }
 
+    fn supports_recursive_read_only_for_handler(&self, runtime_handler: &str) -> bool {
+        runtime_handler.is_empty() && lock(&self.inner.state).recursive_read_only
+    }
+
+    fn runtime_handler_names(&self) -> Vec<String> {
+        core::iter::once(String::new())
+            .chain(lock(&self.inner.state).runtime_handlers.keys().cloned())
+            .collect()
+    }
+
     fn supports_user_namespaces_for_handler(&self, runtime_handler: &str) -> bool {
         let st = lock(&self.inner.state);
         if runtime_handler.is_empty() {
@@ -3425,6 +3686,10 @@ impl PodRuntime for FakeRuntime {
         }
     }
 
+    fn device_mappings_support(&self) -> impl Future<Output = Option<bool>> + Send {
+        ready(Some(lock(&self.inner.state).device_mappings))
+    }
+
     fn reclaim_rootfs_cache(&self) -> impl Future<Output = Result<usize>> + Send {
         lock(&self.inner.state).rootfs_cache_reclaims += 1;
         ready(Ok(1))
@@ -3432,6 +3697,59 @@ impl PodRuntime for FakeRuntime {
 
     fn supports_pid_target(&self) -> bool {
         lock(&self.inner.state).pid_target
+    }
+
+    fn supports_apparmor_profile(&self, profile: &crate::runtime::AppArmorProfile) -> bool {
+        use crate::runtime::AppArmorProfile as P;
+        matches!(profile, P::Unset | P::Unconfined)
+            || lock(&self.inner.state).localhost_apparmor.is_some()
+    }
+
+    fn device_cgroup_support(&self) -> impl Future<Output = Option<bool>> + Send {
+        ready(lock(&self.inner.state).device_cgroup)
+    }
+
+    fn localhost_apparmor_support(
+        &self,
+    ) -> impl Future<Output = crate::runtime::LocalhostAppArmorSupport> + Send {
+        ready(
+            lock(&self.inner.state)
+                .localhost_apparmor
+                .clone()
+                .unwrap_or(crate::runtime::LocalhostAppArmorSupport::Applies),
+        )
+    }
+
+    fn apparmor_confinement(
+        &self,
+        id: &str,
+    ) -> impl Future<Output = Result<crate::runtime::AppArmorConfinement>> + Send {
+        use crate::runtime::{AppArmorConfinement as C, AppArmorProfile as P};
+        let mut st = lock(&self.inner.state);
+        let r = if st.localhost_apparmor.is_none() {
+            Ok(C::NotReported)
+        } else if st.fail_apparmor_label_reads > 0 {
+            st.fail_apparmor_label_reads -= 1;
+            Err(rt_err(format!(
+                "read AppArmor label of {id}: injected failure"
+            )))
+        } else {
+            match st.containers.get(id) {
+                Some(c) if c.info.state == ContainerRunState::Running => Ok(C::Label(
+                    st.apparmor_labels.get(id).cloned().unwrap_or_else(|| {
+                        match &c.cfg.security.apparmor_profile {
+                            P::Localhost(n) => format!("{n} (enforce)"),
+                            _ => "unconfined".to_owned(),
+                        }
+                    }),
+                )),
+                _ => Err(err(
+                    ErrorKind::NotFound,
+                    format!("container {id} not running"),
+                )),
+            }
+        };
+        ready(r)
     }
 
     fn update_container_resources(
@@ -3555,25 +3873,13 @@ impl PodRuntime for FakeRuntime {
         &self,
         pod_uid: Option<&str>,
     ) -> impl Future<Output = Result<Vec<ContainerInfo>>> + Send {
-        let mut st = lock(&self.inner.state);
-        st.list_calls += 1;
-        if st.fail_list_containers > 0 {
-            st.fail_list_containers -= 1;
-            st.list_containers_failures += 1;
-            drop(st);
-            return ready(Err(err(
-                ErrorKind::Runtime,
-                "injected list_containers failure",
-            )));
+        let (delay, out) = self.list_containers_now(pod_uid);
+        async move {
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+            }
+            out
         }
-        let out = st
-            .containers
-            .values()
-            .filter(|c| pod_uid.is_none_or(|u| u == c.info.pod_uid))
-            .map(|c| c.info.clone())
-            .collect();
-        drop(st);
-        ready(Ok(out))
     }
 
     fn exec_sync(
@@ -4180,6 +4486,19 @@ impl VolumeManager for FakeVolumes {
                 .filter(|p| matches!(p.kind, VolumeKind::Image(_)))
                 .map(|p| p.name.clone())
                 .collect(),
+            read_only: plans
+                .iter()
+                .filter(|p| {
+                    matches!(
+                        p.kind,
+                        VolumeKind::HostPath {
+                            read_only: true,
+                            ..
+                        }
+                    )
+                })
+                .map(|p| p.name.clone())
+                .collect(),
             paths: plans
                 .iter()
                 .map(|p| {
@@ -4369,6 +4688,9 @@ pub struct FakeNetwork {
     op_log: Mutex<Option<Arc<FakeRuntime>>>,
     /// `hostPort` forwards of the latest `ADD` of each pod UID.
     port_mappings: Mutex<BTreeMap<String, Vec<crate::runtime::HostPortMapping>>>,
+    /// F-158's `ADD` gate, applied exactly as [`crate::adapters::CniNetwork`]
+    /// applies it ([`crate::adapters::CniAddGate::admits`]).
+    add_gate: Mutex<Option<crate::adapters::CniAddGate>>,
 }
 
 impl FakeNetwork {
@@ -4441,6 +4763,18 @@ impl FakeNetwork {
     #[must_use]
     pub fn deleting(&self) -> BTreeSet<String> {
         lock(&self.deleting).clone()
+    }
+
+    /// Gates new `ADD`s like [`crate::adapters::CniNetwork::with_add_gate`]:
+    /// while `gate` is closed, `setup` is refused before it reaches the
+    /// plugin (not recorded in [`Self::setups`]) and `ready` is `false`;
+    /// `teardown` is never gated.
+    pub fn set_add_gate(&self, gate: crate::adapters::CniAddGate) {
+        *lock(&self.add_gate) = Some(gate);
+    }
+
+    fn add_admitted(&self) -> bool {
+        crate::adapters::CniAddGate::admits(lock(&self.add_gate).as_ref())
     }
 
     /// Default-network readiness reported by [`PodNetwork::ready`].
@@ -4517,6 +4851,12 @@ impl FakeNetwork {
 
 impl PodNetwork for FakeNetwork {
     fn setup(&self, att: &NetworkAttachment) -> impl Future<Output = Result<PodIps>> + Send {
+        if !self.add_admitted() {
+            return ready(Err(err(
+                ErrorKind::Network,
+                "CNI ADD withheld: the node's pod-CIDR ownership is not confirmed yet (retry)",
+            )));
+        }
         self.log_op("cni_add", &att.pod_uid);
         lock(&self.setups).push(att.pod_uid.clone());
         lock(&self.port_mappings).insert(att.pod_uid.clone(), att.port_mappings.clone());
@@ -4616,7 +4956,7 @@ impl PodNetwork for FakeNetwork {
     }
 
     fn ready(&self) -> impl Future<Output = bool> + Send {
-        ready(!*lock(&self.not_ready))
+        ready(!*lock(&self.not_ready) && self.add_admitted())
     }
 }
 

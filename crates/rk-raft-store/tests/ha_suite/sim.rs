@@ -750,6 +750,14 @@ impl Cluster {
                 }
             }
         }
+        // Idle WAL next-slot preparation, one bounded step per idle millisecond (the
+        // production writer's idle loop).
+        if n.disk_q.is_empty() && now >= n.stall_until && wal.needs_prepare() {
+            if let Err(e) = wal.prepare_step() {
+                self.violations
+                    .push(format!("replica {id}: WAL slot preparation failed: {e}"));
+            }
+        }
         if n.snap_q.as_ref().is_some_and(|(due, _)| *due <= now) {
             let (_, task) = n.snap_q.take().unwrap();
             d.on_snapshot_done(task.run(&mut n.ckpts));

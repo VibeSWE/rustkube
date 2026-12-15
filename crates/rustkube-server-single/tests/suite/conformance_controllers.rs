@@ -20,7 +20,7 @@ use rk_api_discovery::EndpointSlice;
 use rk_api_meta::{IntOrString, ObjectMeta};
 use rk_client_api::{
     CreateOptions, DeleteOptions, GetOptions, Identity, ListOptions, NamespaceScope,
-    RequestContext, RkClient, UpdateOptions,
+    RequestContext, ResourceObject, RkClient, UpdateOptions,
 };
 use rk_client_remote::RemoteClient;
 use rk_controller_manager::Kube;
@@ -70,6 +70,54 @@ fn make_pod(name: &str, labels: &[(&str, &str)], ports: &[(&str, i32)]) -> PodKu
         ..PodSpec::default()
     };
     Kube::new(p)
+}
+
+/// F-203: typed client-go `retry.RetryOnConflict(retry.DefaultRetry, ..)`
+/// (5 steps, 10 ms apart): GET `default/name`, apply `edit`, PUT. The shipped
+/// RC controller and kubelet write the same object (status, ownerReferences)
+/// between the GET and the PUT, and the apiserver then rightly answers `409`
+/// to the stale `resourceVersion` (upstream optimistic concurrency); real
+/// clients retry it. Each retry first proves the conflict was real: the re-read
+/// `resourceVersion` must differ from the one the rejected PUT carried.
+async fn update_retrying_conflicts<T: ResourceObject>(
+    remote: &RemoteClient,
+    ctx: &RequestContext,
+    name: &str,
+    rv_of: fn(&T) -> String,
+    mut edit: impl FnMut(&mut T),
+) {
+    const STEPS: usize = 5;
+    let mut rejected_rv: Option<String> = None;
+    for attempt in 1..=STEPS {
+        let mut cur: T = remote
+            .get_typed(
+                ctx,
+                NamespaceScope::Namespaced("default".to_owned()),
+                name,
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap();
+        let rv = rv_of(&cur);
+        if let Some(prev) = &rejected_rv {
+            assert_ne!(
+                &rv, prev,
+                "{name}: 409 Conflict but resourceVersion {prev} never changed (spurious conflict)"
+            );
+        }
+        edit(&mut cur);
+        match remote
+            .update_typed(ctx, &cur, &UpdateOptions::default())
+            .await
+        {
+            Ok(_) => return,
+            Err(e) if e.is_conflict() && attempt < STEPS => {
+                rejected_rv = Some(rv);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(e) => panic!("update {name} (attempt {attempt}): {e:?}"),
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -180,15 +228,15 @@ async fn rest_replication_controller_defaults_validates_scales_adopts_and_releas
     .await;
 
     // 3. Relabel the adopted pod -> RC releases it and creates a replacement.
-    let mut orphan_cur = remote
-        .get_typed::<PodKube>(&ctx, ns(), "rc-orphan", &GetOptions::default())
-        .await
-        .unwrap();
-    orphan_cur.0.metadata.labels = Some(lbl(&[("app", "detached")]));
-    remote
-        .update_typed(&ctx, &orphan_cur, &UpdateOptions::default())
-        .await
-        .unwrap();
+    // Boxed: the retry future is ~6 KiB (clippy::large_futures).
+    Box::pin(update_retrying_conflicts::<PodKube>(
+        &remote,
+        &ctx,
+        "rc-orphan",
+        |p| p.0.metadata.resource_version.clone(),
+        |p| p.0.metadata.labels = Some(lbl(&[("app", "detached")])),
+    ))
+    .await;
 
     Box::pin(eventually(
         "RC releases relabeled pod and replaces it",
@@ -224,15 +272,15 @@ async fn rest_replication_controller_defaults_validates_scales_adopts_and_releas
     .await;
 
     // 4. Scale down from 2 -> 1.
-    let mut cur_rc = remote
-        .get_typed::<RcObj>(&ctx, ns(), "rc-demo", &GetOptions::default())
-        .await
-        .unwrap();
-    cur_rc.0.spec.replicas = Some(1);
-    remote
-        .update_typed(&ctx, &cur_rc, &UpdateOptions::default())
-        .await
-        .unwrap();
+    // Boxed: the retry future is ~6 KiB (clippy::large_futures).
+    Box::pin(update_retrying_conflicts::<RcObj>(
+        &remote,
+        &ctx,
+        "rc-demo",
+        |rc| rc.0.metadata.resource_version.clone(),
+        |rc| rc.0.spec.replicas = Some(1),
+    ))
+    .await;
 
     eventually(
         "RC scales down to 1 replica",

@@ -55,6 +55,8 @@ rk-authn.workspace = true
 rk-authz.workspace = true
 rk-authz-eval.workspace = true
 rk-apf.workspace = true
+# `rustkube_x509_conn_cache_{hits,misses}_total` (already linked through rk-apf).
+rk-metrics.workspace = true
 rk-ssa.workspace = true
 # Upgrade-aware node proxy (`node_proxy`): WebSocket / SPDY protocol vocabulary and
 # the RFC 6455 accept-key check of the kubelet's `101 Switching Protocols`.
@@ -78,6 +80,9 @@ hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1"
+# Already linked through rustls: names its `CaUsedAsEndEntity` refusal for
+# the `caBundle` verifier (`src/server_trust.rs`).
+rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 [dev-dependencies]

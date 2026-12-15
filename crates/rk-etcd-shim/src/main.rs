@@ -285,6 +285,15 @@ fn resolve_auto_compaction(opts: &mut CliOptions) -> Result<(), String> {
             cfg.interval = interval;
         }
     }
+    if cfg.retention_shorter_than_interval() {
+        // F-062: at least one interval of history is always kept, so a shorter
+        // retention would be silently raised; refuse it instead.
+        return Err(format!(
+            "{FLAG} ({:?}) is shorter than --auto-compaction-interval ({:?}): at least one \
+             interval of history is always kept; raise the retention or shorten the interval",
+            cfg.retention, cfg.interval,
+        ));
+    }
     opts.auto_compaction = cfg;
     opts.auto_compaction_revision_mode = false;
     Ok(())
@@ -1480,6 +1489,12 @@ mod tests {
                 "etcd",
                 "--auto-compaction-retention=1",
                 "--auto-compaction-interval=x",
+            ][..],
+            // F-062: retention below the interval is refused, never ignored.
+            &[
+                "etcd",
+                "--auto-compaction-retention=1m",
+                "--auto-compaction-interval=10m",
             ][..],
         ] {
             assert!(parse_args_test(args(bad)).is_err(), "{bad:?}");

@@ -10,11 +10,16 @@
     clippy::large_futures
 )]
 
+mod clusterroleaggregation;
 mod conformance_controllers;
 mod csr_pin;
+mod ephemeral;
 mod fake;
 mod patch_writes;
 mod podgc;
+mod prop_w5b;
+mod pvexpand;
+mod rc17_gc_absent_owner;
 mod regress;
 mod regress_f113;
 mod regress_r10;
@@ -30,6 +35,8 @@ mod regress_r8;
 mod regress_r9;
 mod regress_rest_r6;
 mod resourceclaim;
+mod satoken;
+mod servicelb;
 mod shadow;
 mod storage;
 mod storageversionmigrator;

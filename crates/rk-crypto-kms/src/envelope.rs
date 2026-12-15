@@ -584,6 +584,97 @@ mod tests {
         }
     }
 
+    /// The write path reserves `encoded_len_hint` once and seals plaintext in
+    /// place, so the hint must cover the whole envelope: an underestimate
+    /// would reallocate (and leave a copy of) a buffer holding plaintext.
+    #[test]
+    fn encoded_len_hint_covers_the_whole_envelope() {
+        let mut one = Annotations::new();
+        one.insert("a.example.com".into(), b"v".to_vec());
+        let long_kid = "k".repeat(MAX_KEY_ID_LEN);
+        for ann in [Annotations::new(), one] {
+            for (data_len, kid, wrapped) in [
+                (0usize, "k", &b"w"[..]),
+                (100, "key-v1", &[7u8; 60][..]),
+                (70_000, long_kid.as_str(), &[7u8; MAX_DEK_SOURCE_LEN][..]),
+            ] {
+                let mut out = Vec::new();
+                encode(
+                    &mut out,
+                    &vec![0u8; data_len],
+                    kid,
+                    wrapped,
+                    &ann,
+                    DekSourceType::HkdfSha256XNonceAesGcmSeed,
+                );
+                let hint = encoded_len_hint(data_len, kid, wrapped, &ann);
+                assert!(
+                    hint >= out.len(),
+                    "hint {hint} < {} ({data_len})",
+                    out.len()
+                );
+            }
+        }
+    }
+
+    /// 253 bytes is the longest FQDN; one more is not a name.
+    #[test]
+    fn fqdn_length_limit_is_253_bytes() {
+        let l63 = "a".repeat(63);
+        let name = format!("{l63}.{l63}.{l63}.{}", "a".repeat(61));
+        assert_eq!(name.len(), 253);
+        assert!(is_fqdn(&name));
+        assert!(is_fqdn(&format!("{name}.")));
+        let long = format!("{l63}.{l63}.{l63}.{}", "a".repeat(62));
+        assert!(!is_fqdn(&long));
+        assert!(!is_fqdn(&format!("{l63}.{l63}.{l63}.{l63}.{l63}")));
+    }
+
+    /// A KMS reply and a stored envelope accept a key ID / wrapped DEK of up
+    /// to 1 KiB and nothing longer.
+    #[test]
+    fn key_id_and_dek_source_limits_are_inclusive_1_kib() {
+        let at = "k".repeat(MAX_KEY_ID_LEN);
+        let over = "k".repeat(MAX_KEY_ID_LEN + 1);
+        let far = "k".repeat(MAX_KEY_ID_LEN * 2);
+        assert!(check_key_id(&at).is_ok());
+        for bad in ["", over.as_str(), far.as_str()] {
+            assert_eq!(
+                check_key_id(bad).map_err(|e| e.kind()),
+                Err(KmsErrorKind::ProtocolError)
+            );
+        }
+        assert!(check_dek_source(at.as_bytes()).is_ok());
+        for bad in [&b""[..], over.as_bytes(), far.as_bytes()] {
+            assert_eq!(
+                check_dek_source(bad).map_err(|e| e.kind()),
+                Err(KmsErrorKind::ProtocolError)
+            );
+        }
+
+        let ann = Annotations::new();
+        let ty = DekSourceType::HkdfSha256XNonceAesGcmSeed;
+        let enc = |kid: &str, dek: &[u8]| {
+            let mut out = Vec::new();
+            encode(&mut out, b"data", kid, dek, &ann, ty);
+            out
+        };
+        let ok = enc(&at, at.as_bytes());
+        let o = decode(&ok).expect("1 KiB key ID and DEK source decode");
+        assert_eq!((o.key_id.len(), o.encrypted_dek_source.len()), (1024, 1024));
+        for body in [
+            enc(&over, b"w"),
+            enc(&far, b"w"),
+            enc("kid", over.as_bytes()),
+            enc("kid", far.as_bytes()),
+        ] {
+            assert_eq!(
+                decode(&body).map(|_| ()).map_err(|e| e.kind()),
+                Err(KmsErrorKind::CorruptEnvelope)
+            );
+        }
+    }
+
     #[test]
     fn encode_decode_roundtrip_layout_and_strictness() {
         let mut ann = Annotations::new();
@@ -824,11 +915,11 @@ mod tests {
     /// annotations. `encryptedData` is sealed with exactly the steps of [`seal_seed`]
     /// (`info || nonce || AES-256-GCM(seed_key(seed, info)) || tag`) because
     /// `seal_seed` draws its info / nonce from the CSPRNG; the production read path
-    /// must open it. The digest pins the on-disk bytes byte for byte.
-    #[test]
-    #[ignore = "golden pending pin"]
-    fn golden_kms_v2_envelope_bytes() {
-        const GOLDEN: u64 = 0; // owner pins from a1b4ed6d
+    /// must open it. F-038: the full stored bytes are pinned in
+    /// `src/testdata/kms_v2_envelope.hex` (captured from the wave5 tip); the
+    /// seed, info, nonce and wrapped seed are fixed synthetic test values,
+    /// never real key material.
+    fn golden_kms_v2_stored() -> Vec<u8> {
         let seed = SecretKey::from_bytes([0x5A; 32]);
         let info = [0x11u8; INFO_LEN];
         let nonce = [0x22u8; NONCE_LEN];
@@ -870,8 +961,31 @@ mod tests {
                 .as_slice(),
             plaintext
         );
-        let digest = fnv1a64(&stored);
-        assert_eq!(digest, GOLDEN, "kms v2 envelope digest {digest:#018x}");
+        stored
+    }
+
+    const KMS_V2_FIXTURE: &str = "src/testdata/kms_v2_envelope.hex";
+
+    #[test]
+    fn golden_kms_v2_envelope_bytes() {
+        let stored = golden_kms_v2_stored();
+        crate::golden_fixture::assert_golden(
+            &format!("kms v2 envelope (fnv1a64 {:#018x})", fnv1a64(&stored)),
+            include_str!("testdata/kms_v2_envelope.hex"),
+            &stored,
+        );
+    }
+
+    /// Regenerates [`KMS_V2_FIXTURE`] (a deliberate format change only).
+    #[test]
+    #[ignore = "regenerates the golden fixture; run deliberately"]
+    fn regenerate_kms_v2_envelope_fixture() {
+        crate::golden_fixture::regenerate(
+            &format!("{}/{KMS_V2_FIXTURE}", env!("CARGO_MANIFEST_DIR")),
+            "F-038 golden: KMS v2 stored value (envelope::tests::golden_kms_v2_stored); \
+             regenerate: cargo test -p rk-crypto-kms --lib regenerate_kms_v2_envelope_fixture -- --ignored",
+            &golden_kms_v2_stored(),
+        );
     }
 
     #[test]

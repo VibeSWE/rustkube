@@ -11,7 +11,7 @@ use rk_raft_store_snapshot::load_verified;
 use rk_store_api::Revision;
 
 use crate::ha_fixture::{MARKER, head_rev, hold_wal_lock, three_voters};
-use crate::{s, test_dir};
+use crate::{Gated, s, test_dir};
 
 const KEYS: u64 = 7;
 
@@ -32,7 +32,7 @@ fn save(out: &Path, dirs: &str, fence: u64) -> Output {
             "-o",
             "json",
         ])
-        .output()
+        .gated_output()
         .unwrap()
 }
 
@@ -80,7 +80,7 @@ fn the_real_binary_saves_stopped_ha_voters_at_the_fence_and_refuses_otherwise() 
     let st = Command::new(env!("CARGO_BIN_EXE_rustkube"))
         .args(["ctl", "snapshot", "save", s(&root.join("u.rksnap"))])
         .args(["--ha-data-dirs", &list])
-        .output()
+        .gated_output()
         .unwrap();
     assert_eq!(st.status.code(), Some(2), "{st:?}");
 }
@@ -90,7 +90,7 @@ fn voter_id(dir: &Path, node: &str) -> Output {
         .args(["ctl", "snapshot", "voter-id", s(dir)])
         .args(["--voter-id", node, "--cluster-token", "f120-token"])
         .args(["--unsafe-allow-volatile", "-o", "json"])
-        .output()
+        .gated_output()
         .unwrap()
 }
 
@@ -130,7 +130,7 @@ fn the_real_binary_records_a_legacy_voters_identity_once_offline() {
     let st = Command::new(env!("CARGO_BIN_EXE_rustkube"))
         .args(["ctl", "snapshot", "voter-id", s(&dirs[2])])
         .args(["--cluster-token", "t"])
-        .output()
+        .gated_output()
         .unwrap();
     assert_eq!(st.status.code(), Some(2), "{st:?}");
 }

@@ -1,0 +1,163 @@
+# `--lb-mode=l2` proof on a free GitHub-hosted runner, and the same allocation scenario against MetalLB:
+#   build        gate-profile `rustkube` binary
+#   proof        three systemd-nspawn nodes (tools/multinode-quickstart/setup-nodes.sh); the runner host is the
+#                LAN client on their bridge: HTTP to the VIP, ARP answered by the announcing worker only,
+#                failover after killing it, forged foreign status never answered, release + reuse
+#                (tools/lb-proof/proof.sh), then tools/lb-proof/scenario.sh
+#   metallb      kind + MetalLB (pinned) running the same scenario.sh
+#   differential RESULT lines must match, except tools/lb-proof/known-differences.txt
+name: LB proof (l2 + MetalLB differential)
+
+on:
+  push:
+    branches: ["t3/lb-proof*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lb-proof-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  KUBECTL_VERSION: v1.37.3
+  METALLB_VERSION: v0.15.2
+  KIND_VERSION: v0.29.0
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+      - uses: actions/checkout@v4
+      - name: Build (gate profile)
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.1 build --locked --profile gate -p rustkube --bin rustkube
+          mkdir -p stage/bin; install -m 0755 target/gate/rustkube stage/bin/rustkube
+          ( cd stage/bin && sha256sum rustkube > SHA256SUMS && cat SHA256SUMS )
+          tar -C stage -cJf rk-bin.tar.xz bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rk-lb-bin-${{ github.sha }}
+          path: rk-bin.tar.xz
+          retention-days: 7
+
+  proof:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Free runner disk and stop Docker
+        run: |
+          sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: rk-lb-bin-${{ github.sha }}
+      - name: Kit (binary + pinned kubectl + arping)
+        run: |
+          set -euo pipefail
+          KIT=$RUNNER_TEMP/kit; echo "KIT=$KIT" >> "$GITHUB_ENV"
+          mkdir -p "$KIT"; tar -C "$KIT" -xJf rk-bin.tar.xz
+          ( cd "$KIT/bin" && sha256sum -c --quiet SHA256SUMS )
+          curl -fsSLo "$KIT/kubectl" "https://dl.k8s.io/release/$KUBECTL_VERSION/bin/linux/amd64/kubectl"
+          echo "$(curl -fsSL "https://dl.k8s.io/release/$KUBECTL_VERSION/bin/linux/amd64/kubectl.sha256")  $KIT/kubectl" | sha256sum -c --quiet
+          chmod 0755 "$KIT/kubectl"
+          sudo apt-get install -y -qq iputils-arping >/dev/null
+      - name: shellcheck
+        run: shellcheck -S warning tools/lb-proof/proof.sh tools/lb-proof/scenario.sh
+      - name: Boot three nspawn nodes
+        run: sudo env RK_NSPAWN_DNS="1.1.1.1 8.8.8.8" RK_NSPAWN_NODES="rkA rkB rkC" bash tools/multinode-quickstart/setup-nodes.sh "$(id -un)"
+      - name: Run the proof
+        run: |
+          set -euo pipefail
+          export RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          bash tools/lb-proof/proof.sh
+      - name: Summary
+        if: always()
+        run: |
+          { echo '```'; cat "$KIT/lb-report.txt" 2>/dev/null || echo "no report"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p results && cp -r "$KIT/lb-report.txt" "$KIT/scenario-rustkube.txt" "$KIT/logs" results/ 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lb-proof-${{ github.sha }}
+          path: results/
+          if-no-files-found: warn
+          retention-days: 30
+
+  metallb:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: kind + MetalLB
+        run: |
+          set -euo pipefail
+          curl -fsSLo kind "https://kind.sigs.k8s.io/dl/$KIND_VERSION/kind-linux-amd64"; chmod +x kind
+          ./kind create cluster --name lb --wait 120s
+          kubectl apply -f "https://raw.githubusercontent.com/metallb/metallb/$METALLB_VERSION/config/manifests/metallb-native.yaml"
+          kubectl -n metallb-system wait --for=condition=Available deploy/controller --timeout=180s
+          kubectl -n metallb-system rollout status ds/speaker --timeout=180s
+          SUB=$(docker network inspect kind -f '{{range .IPAM.Config}}{{.Subnet}} {{end}}' | tr ' ' '\n' | grep -m1 '\.')
+          BASE="${SUB%%.*}.$(echo "$SUB" | cut -d. -f2).255.250"
+          echo "POOL_BASE=$BASE" >> "$GITHUB_ENV"
+          for i in $(seq 1 30); do
+            kubectl apply -f - <<YAML && break || sleep 5
+          apiVersion: metallb.io/v1beta1
+          kind: IPAddressPool
+          metadata: {name: diff, namespace: metallb-system}
+          spec: {addresses: ["$BASE-${BASE%.*}.252"]}
+          ---
+          apiVersion: metallb.io/v1beta1
+          kind: L2Advertisement
+          metadata: {name: diff, namespace: metallb-system}
+          spec: {ipAddressPools: [diff]}
+          YAML
+          done
+      - name: Scenario
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          bash tools/lb-proof/scenario.sh kubectl | tee results/scenario-metallb.txt
+          kubectl -n metallb-system logs deploy/controller > results/metallb-controller.log 2>&1 || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lb-metallb-${{ github.sha }}
+          path: results/
+          retention-days: 30
+
+  differential:
+    needs: [proof, metallb]
+    if: always() && needs.metallb.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: "lb-proof-${{ github.sha }}", path: rk}
+      - uses: actions/download-artifact@v4
+        with: {name: "lb-metallb-${{ github.sha }}", path: mlb}
+      - name: Compare
+        run: |
+          set -euo pipefail
+          grep '^RESULT' rk/scenario-rustkube.txt | sort > rk.txt
+          grep '^RESULT' mlb/scenario-metallb.txt | sort > mlb.txt
+          { echo '### RustKube vs MetalLB'; echo '```'; diff -u mlb.txt rk.txt || true; echo '```';
+            echo 'Events (warnings)'; echo '```'; grep '^EVENT' rk/scenario-rustkube.txt mlb/scenario-metallb.txt || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          allowed=$(grep -v '^#' tools/lb-proof/known-differences.txt | sed 's/ *#.*//' | grep . || true)
+          bad=0
+          while read -r line; do
+            key=$(cut -d' ' -f1-3 <<<"$line")
+            grep -qxF "$line" mlb.txt && continue
+            grep -qxF "$key" <<<"$allowed" && { echo "allowed difference: $line"; continue; }
+            echo "::error::RustKube differs from MetalLB: $line (MetalLB: $(grep "^$key " mlb.txt || echo missing))"; bad=1
+          done < rk.txt
+          [ "$(wc -l < rk.txt)" = "$(wc -l < mlb.txt)" ] || { echo "::error::result counts differ"; bad=1; }
+          exit $bad

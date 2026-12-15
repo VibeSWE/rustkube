@@ -5,8 +5,9 @@
 #
 #   tools/upgrade-rollback-format/run.sh --bin-dir-n <dir> [--bin-dir-n1 <dir>]
 #
-# <dir> holds a release `rustkube-server-single`:
-#     cargo build --release --locked -p rustkube-server-single --bins
+# <dir> holds `rustkube` and its `rustkube-server-single` symlink; this prints it:
+#     tools/lib/build-rk.sh --default-profile gate   (RK_BUILD_PROFILE=release only
+#     for qualifying/measured runs)
 # `--bin-dir-n1` defaults to `--bin-dir-n` (self-upgrade compatibility). Runs
 # unprivileged (`--fake-runtime --no-proxy`); prints PASS and exits 0 on success.
 set -euo pipefail

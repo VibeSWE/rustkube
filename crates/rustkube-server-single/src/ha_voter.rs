@@ -30,6 +30,11 @@
 //! `--fault-wal-stall-file <PATH>` is a fault-injection hook for chaos tests: while
 //! `<PATH>` exists every durable WAL write of this voter blocks (bounded by
 //! [`MAX_WAL_STALL`]), modelling a stalled NVMe without stopping the process.
+//! F-170 (Astra rc5, accepted P3 by design): it stays in the release binary because
+//! the `test-ha-chaos` gate must qualify on that binary, but it is hidden from
+//! `--help` ([`crate::cli::HIDDEN_FLAGS`]), refused unless `<PATH>` lies inside the
+//! node's data dir (outside its `ha/` store), and announced by a `WARN ha
+//! fault_injection_enabled` line at every start.
 
 use core::convert::Infallible;
 use std::collections::BTreeMap;
@@ -49,7 +54,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use ring::rand::{SecureRandom as _, SystemRandom};
 use rk_authn::{CaBootstrapConfig, ClusterCa, LeafCertSpec, LeafKeyUsage, SystemClock};
 use rk_raft_store::ha::identity::{
-    VOTER_ID_FILE, VoterIdentity, read_voter_identity, write_voter_identity,
+    VOTER_ID_FILE, VoterIdentity, is_voter_identity_temp, read_voter_identity, write_voter_identity,
 };
 use rk_raft_store::ha::tls::{TlsIdentity, TlsTransport, TlsTransportConfig, peer_dns_name};
 use rk_raft_store::ha::{
@@ -557,6 +562,53 @@ pub fn load_ha_identity(dir: &Path, id: NodeId) -> Result<TlsIdentity, ServerErr
 
 // ------------------------------------------------------------------- WAL stall injector
 
+/// F-170: `--fault-wal-stall-file` is accepted only inside the node's data dir
+/// (lexically, after making both paths absolute; no `.`/`..` components; never the
+/// data dir itself or anything under its `ha/` store), and every start that uses it
+/// logs a loud `WARN` naming the flag as a fault-injection control. Checked before
+/// anything is read or written.
+fn check_fault_wal_stall_file(cfg: &HaVoterConfig) -> Result<(), ServerError> {
+    use std::path::Component;
+    let Some(path) = cfg.fault_wal_stall_file.as_deref() else {
+        return Ok(());
+    };
+    let absolute = |p: &Path| {
+        std::path::absolute(p)
+            .map_err(|e| err_config(format!("--fault-wal-stall-file {}: {e}", p.display())))
+    };
+    let (file, data) = (absolute(path)?, absolute(&cfg.data_dir)?);
+    let dotted = |p: &Path| {
+        p.components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    };
+    let inside = !dotted(&file)
+        && !dotted(&data)
+        && file != data
+        && file.starts_with(&data)
+        && !file.starts_with(data.join("ha"));
+    if !inside {
+        return Err(err_config(format!(
+            "--fault-wal-stall-file {} refused: this fault-injection control must name a \
+             file inside the data dir {} (not its ha/ store, no `..`)",
+            path.display(),
+            cfg.data_dir.display()
+        )));
+    }
+    crate::log::warn(
+        "ha",
+        "fault_injection_enabled",
+        format!(
+            "flag=--fault-wal-stall-file path={} node_id={}: FAULT-INJECTION CONTROL for chaos \
+             testing; every durable WAL write of this voter blocks (up to {} s) while the file \
+             exists; never set it on a production voter",
+            file.display(),
+            cfg.node_id,
+            MAX_WAL_STALL.as_secs()
+        ),
+    );
+    Ok(())
+}
+
 /// A [`BlockStore`] whose durable writes block while a control file exists
 /// (`--fault-wal-stall-file`); a pass-through when no control file is configured.
 #[derive(Debug)]
@@ -718,8 +770,48 @@ fn check_voter_identity(
     }
 }
 
+/// F-163 (Astra rc5): publishes `me` unless already `recorded`, then re-reads it.
+/// Callers hold `<data-dir>/.init.lock` from before the first identity read until the
+/// WAL `flock` is held (every server entry point: the HA cluster server, the
+/// standalone `--ha-voter`, reseal). The record is published without replacement
+/// ([`write_voter_identity`]) and must name exactly `me` before the WAL opens or the
+/// transport starts, so a racing writer (an offline `ctl snapshot voter-id`) can
+/// never leave this process serving as a member the store does not record.
+fn publish_voter_identity(
+    ha_dir: &Path,
+    me: &VoterIdentity,
+    recorded: bool,
+    data_dir: &Path,
+) -> Result<(), ServerError> {
+    if !recorded {
+        match write_voter_identity(ha_dir, me) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(err_storage(format!("write HA voter identity: {e}"))),
+        }
+    }
+    match read_voter_identity(ha_dir)
+        .map_err(|e| err_storage(format!("re-read HA voter identity: {e}")))?
+    {
+        Some(id) if id == *me => Ok(()),
+        Some(id) => Err(err_config(format!(
+            "refusing to start HA voter {} of cluster {:016x} on {}: another writer recorded \
+             voter {} of cluster {:016x} for this store first; nothing else was written",
+            me.node_id,
+            me.cluster_id,
+            data_dir.display(),
+            id.node_id,
+            id.cluster_id
+        ))),
+        None => Err(err_storage(format!(
+            "HA voter identity for {} vanished after it was published",
+            data_dir.display()
+        ))),
+    }
+}
+
 /// F-120: the first entry of the replica store `ha_dir` that is replica state:
-/// anything but the identity file, its temp file and empty `wal/` / `checkpoints/`
+/// anything but the identity file, its temp files and empty `wal/` / `checkpoints/`
 /// directories. `None` for a missing or stateless store.
 fn replica_state_entry(ha_dir: &Path) -> Result<Option<String>, ServerError> {
     let inspect =
@@ -729,11 +821,10 @@ fn replica_state_entry(ha_dir: &Path) -> Result<Option<String>, ServerError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(inspect(e)),
     };
-    let tmp = format!(".{VOTER_ID_FILE}.tmp");
     for entry in entries {
         let entry = entry.map_err(inspect)?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name == VOTER_ID_FILE || name == tmp {
+        if name == VOTER_ID_FILE || is_voter_identity_temp(&name) {
             continue;
         }
         let is_dir = entry.file_type().map_err(inspect)?.is_dir();
@@ -753,6 +844,7 @@ fn replica_state_entry(ha_dir: &Path) -> Result<Option<String>, ServerError> {
 }
 
 fn open_replica(cfg: &HaVoterConfig, stalls: &Arc<AtomicU64>) -> Result<Opened, ServerError> {
+    check_fault_wal_stall_file(cfg)?;
     // F-043: never create an empty `ha/` replica over a restored data dir.
     crate::restore_gate::refuse_restored_for_ha(&cfg.data_dir)?;
     // F-060: a seeded dir opens only as the voter of the cluster it was seeded for, and
@@ -799,10 +891,7 @@ fn open_replica(cfg: &HaVoterConfig, stalls: &Arc<AtomicU64>) -> Result<Opened, 
     // F-120: this voter's identity is durable before any replica state exists and
     // before the transport starts (the first start's votes are cast as `me`), after
     // the read-only preflight (seed, identity, geometry sidecar, TLS identity, listener).
-    if !recorded {
-        write_voter_identity(&ha_dir, &me)
-            .map_err(|e| err_storage(format!("write HA voter identity: {e}")))?;
-    }
+    publish_voter_identity(&ha_dir, &me, recorded, &cfg.data_dir)?;
     ensure_private_dir(&ha_dir.join("wal"))?;
     ensure_private_dir(&ha_dir.join("checkpoints"))?;
 
@@ -934,9 +1023,15 @@ impl HaVoter {
         let wal_stalls = Arc::new(AtomicU64::new(0));
         let open_cfg = cfg.clone();
         let stalls = Arc::clone(&wal_stalls);
-        let opened = tokio::task::spawn_blocking(move || open_replica(&open_cfg, &stalls))
-            .await
-            .map_err(|e| err_server(format!("HA replica open task failed: {e}")))??;
+        // F-163: the same `<data-dir>/.init.lock` the HA cluster entry holds, from
+        // before the first identity read until the replica (and its WAL `flock`) is
+        // open, so concurrent starts on one data dir are serialized.
+        let opened = tokio::task::spawn_blocking(move || {
+            let _init_lock = acquire_init_lock(&open_cfg.data_dir)?;
+            open_replica(&open_cfg, &stalls)
+        })
+        .await
+        .map_err(|e| err_server(format!("HA replica open task failed: {e}")))??;
         let shared = Arc::new(Shared {
             store: Arc::new(opened.store),
             voters: cfg.voters(),
@@ -2150,5 +2245,113 @@ mod tests {
         assert!(open_ha_replica_store(&voter2, &stalls).is_err());
         let (store, _) = open_ha_replica_store(&voter1, &stalls).unwrap();
         store.shutdown();
+    }
+
+    /// F-163 (Astra rc5): two standalone voter starts with different valid voter
+    /// configurations on one fresh data dir are serialized by `.init.lock`: exactly
+    /// one starts, the store records exactly its identity, the other fails before
+    /// opening a WAL or a transport, and no temp record is left behind.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn f163_concurrent_standalone_starts_publish_one_identity() {
+        for round in 0..4 {
+            let dir = tempfile::tempdir().unwrap();
+            let cfgs: Vec<HaVoterConfig> = [1, 2]
+                .into_iter()
+                .map(|n| {
+                    let mut c = f120_voter(dir.path(), n);
+                    c.client_bind_addr = "127.0.0.1:0".parse().unwrap();
+                    c
+                })
+                .collect();
+            let starts: Vec<_> = cfgs
+                .iter()
+                .cloned()
+                .map(|c| tokio::spawn(HaVoter::start(c)))
+                .collect();
+            let mut winners = Vec::new();
+            let mut losers = Vec::new();
+            for (cfg, h) in cfgs.iter().zip(starts) {
+                match h.await.unwrap() {
+                    Ok(v) => winners.push((cfg.node_id, v)),
+                    Err(e) => losers.push((cfg.node_id, e)),
+                }
+            }
+            assert_eq!(
+                (winners.len(), losers.len()),
+                (1, 1),
+                "round {round}: losers {:?}",
+                losers
+                    .iter()
+                    .map(|(n, e)| format!("{n}: {e}"))
+                    .collect::<Vec<_>>()
+            );
+            let (won, voter) = winners.pop().unwrap();
+            let (lost, err) = losers.pop().unwrap();
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&format!("belongs to voter {won}")),
+                "round {round}: voter {lost}: {msg}"
+            );
+            let ha_dir = cfgs.first().unwrap().ha_dir();
+            let recorded = read_voter_identity(&ha_dir).unwrap().unwrap();
+            assert_eq!(recorded.node_id, won, "round {round}");
+            assert!(
+                std::fs::read_dir(&ha_dir)
+                    .unwrap()
+                    .all(|e| !is_voter_identity_temp(&e.unwrap().file_name().to_string_lossy())),
+                "round {round}: temp record left"
+            );
+            voter.shutdown().await;
+            // The winner restarts on its own store; the loser still cannot.
+            let again = cfgs.iter().find(|c| c.node_id == won).unwrap().clone();
+            HaVoter::start(again).await.unwrap().shutdown().await;
+            let other = cfgs.iter().find(|c| c.node_id == lost).unwrap().clone();
+            assert!(HaVoter::start(other).await.is_err(), "round {round}");
+            assert_eq!(read_voter_identity(&ha_dir).unwrap(), Some(recorded));
+        }
+    }
+
+    /// F-170 (accepted P3 by design): the release WAL stall control is hidden from
+    /// `--help`, confined to the node's data dir and announced by a WARN line.
+    #[test]
+    fn f170_wal_stall_control_is_hidden_confined_and_announced() {
+        assert!(!crate::cli::USAGE.contains("--fault-wal-stall-file"));
+        assert!(crate::cli::HIDDEN_FLAGS.contains(&"--fault-wal-stall-file"));
+        let data = std::path::PathBuf::from("/var/lib/rk-f170");
+        let cfg = |stall: Option<&str>| HaVoterConfig {
+            data_dir: data.clone(),
+            node_id: 2,
+            fault_wal_stall_file: stall.map(std::path::PathBuf::from),
+            ..HaVoterConfig::default()
+        };
+        assert!(check_fault_wal_stall_file(&cfg(None)).is_ok());
+        for bad in [
+            "/tmp/stall",
+            "/var/lib/rk-f170",
+            "/var/lib/rk-f170/ha/stall",
+            "/var/lib/rk-f170/../etc/stall",
+            "/var/lib/rk-f170x/stall",
+            "relative-stall",
+        ] {
+            let err = check_fault_wal_stall_file(&cfg(Some(bad))).unwrap_err();
+            assert_eq!(err.kind(), crate::ErrorKind::Config, "{bad}: {err}");
+            assert!(
+                err.to_string().contains("fault-injection control"),
+                "{bad}: {err}"
+            );
+        }
+        let since = crate::log::cursor();
+        check_fault_wal_stall_file(&cfg(Some("/var/lib/rk-f170/wal-stall"))).unwrap();
+        check_fault_wal_stall_file(&cfg(Some("/var/lib/rk-f170/chaos/stall-2"))).unwrap();
+        let warns: Vec<_> = crate::log::entries_since(since)
+            .into_iter()
+            .filter(|e| {
+                e.level == crate::log::LogLevel::Warn
+                    && e.event == "fault_injection_enabled"
+                    && e.detail.contains("flag=--fault-wal-stall-file")
+                    && e.detail.contains("FAULT-INJECTION CONTROL")
+            })
+            .collect();
+        assert!(warns.len() >= 2, "{warns:?}");
     }
 }

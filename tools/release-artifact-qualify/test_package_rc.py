@@ -127,7 +127,9 @@ class RcFixture(unittest.TestCase):
     def conformance_run(self, *, passed: int = 462, sha: str | None = None, server_sha: str | None = None) -> pathlib.Path:
         d = pathlib.Path(tempfile.mkdtemp(prefix="conf-", dir=self.tmp))
         (d / "META").write_text(f"SHA={sha or self.commit}\nMODE=full\nSTATUS=complete\n")
-        rows = [{"status": "passed"}] * passed + [{"status": "failed"}] * (462 - passed)
+        ids = [sid for path in sorted((pk.REPO_ROOT / "tools/nightly-conformance/slices").glob("s??.ids"))
+               for sid in path.read_text().splitlines()]
+        rows = [{"id": sid, "status": "passed" if i < passed else "failed"} for i, sid in enumerate(ids)]
         (d / "results.json").write_text(json.dumps(rows))
         (d / "SHA256SUMS").write_text(f"{server_sha or self.sha('rustkube-server-single')}  rustkube-server-single\n")
         return d
@@ -305,6 +307,17 @@ class EvidenceTests(RcFixture):
         doc = self.doc(out)
         self.assertEqual((code, doc["result"], doc["passed"], doc["failed"]), (1, "fail", 461, 1))
         self.assertIn("evidence-failed", tu.codes(qa.verify_evidence("conformance", doc, doc["artifact_digest"])))
+
+    def test_conformance_duplicate_pass_does_not_replace_a_missing_spec(self) -> None:
+        rd = self.conformance_run()
+        results = rd / "results.json"
+        rows = json.loads(results.read_text())
+        rows[-1] = rows[0]
+        results.write_text(json.dumps(rows))
+        code, _, out = self.emit("conformance", "--run-dir", rd)
+        doc = self.doc(out)
+        self.assertEqual((code, doc["result"], doc["conformance_100"]), (1, "fail", "INCOMPLETE"))
+        self.assertIn("1 missing", " ".join(doc["reasons"]))
 
     def test_conformance_unbound_run_is_refused(self) -> None:
         for kw in ({"sha": "f" * 40}, {"server_sha": "0" * 64}):

@@ -696,7 +696,11 @@ impl fmt::Display for BoundObjectKind {
 }
 
 /// Live metadata record returned by [`BoundObjectLookup::get`].
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+///
+/// `Debug` is hand-written: it shows `secret_token` only as its length, so
+/// a record (or a store holding one) in a log line, error or test failure
+/// never leaks a live bearer token.
+#[derive(Clone, Default, Eq, PartialEq)]
 pub struct BoundObjectRecord {
     /// Kubernetes object UID.
     pub uid: String,
@@ -708,6 +712,42 @@ pub struct BoundObjectRecord {
     pub node_name: Option<String>,
     /// For `Pod` objects: scheduled Node UID (if resolved).
     pub node_uid: Option<String>,
+    /// For `Secret` objects: `type`.
+    pub secret_type: Option<String>,
+    /// For `Secret` objects: `data["token"]` (compared against a presented
+    /// legacy token; never logged).
+    pub secret_token: Option<Vec<u8>>,
+    /// For `Secret` objects: the
+    /// [`LEGACY_TOKEN_INVALID_SINCE_LABEL`](crate::legacy::LEGACY_TOKEN_INVALID_SINCE_LABEL)
+    /// label is set.
+    pub legacy_token_invalidated: bool,
+}
+
+/// `Debug` stand-in for secret bytes: only their length.
+struct RedactedLen(usize);
+
+impl fmt::Debug for RedactedLen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<redacted {} bytes>", self.0)
+    }
+}
+
+impl fmt::Debug for BoundObjectRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BoundObjectRecord")
+            .field("uid", &self.uid)
+            .field("deletion_timestamp", &self.deletion_timestamp)
+            .field("service_account_name", &self.service_account_name)
+            .field("node_name", &self.node_name)
+            .field("node_uid", &self.node_uid)
+            .field("secret_type", &self.secret_type)
+            .field(
+                "secret_token",
+                &self.secret_token.as_ref().map(|t| RedactedLen(t.len())),
+            )
+            .field("legacy_token_invalidated", &self.legacy_token_invalidated)
+            .finish()
+    }
 }
 
 impl BoundObjectRecord {
@@ -720,6 +760,9 @@ impl BoundObjectRecord {
             service_account_name: None,
             node_name: None,
             node_uid: None,
+            secret_type: None,
+            secret_token: None,
+            legacy_token_invalidated: false,
         }
     }
 
@@ -1102,12 +1145,15 @@ pub struct VerifiedToken {
 /// [`ServiceAccountTokenAuthenticator::verify_bound_objects`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SignatureVerifiedToken {
-    identity: Identity,
-    claims: Box<ServiceAccountClaims>,
-    matched_audiences: Vec<String>,
-    kid: String,
-    now: i64,
-    not_before_unix: i64,
+    pub(crate) identity: Identity,
+    pub(crate) claims: Box<ServiceAccountClaims>,
+    pub(crate) matched_audiences: Vec<String>,
+    pub(crate) kid: String,
+    pub(crate) now: i64,
+    pub(crate) not_before_unix: i64,
+    /// SHA-256 of the presented token when it is a legacy Secret-based
+    /// token ([`crate::legacy`]); `None` for a bound token.
+    pub(crate) legacy_token_sha256: Option<[u8; 32]>,
 }
 
 impl SignatureVerifiedToken {
@@ -1130,6 +1176,12 @@ impl SignatureVerifiedToken {
     #[must_use]
     pub const fn not_before_unix(&self) -> i64 {
         self.not_before_unix
+    }
+
+    /// `true` for a legacy Secret-based token ([`crate::legacy`]).
+    #[must_use]
+    pub fn is_legacy(&self) -> bool {
+        self.legacy_token_sha256.is_some()
     }
 }
 
@@ -1632,6 +1684,18 @@ impl ServiceAccountTokenAuthenticator {
             },
         };
 
+        let (token, kid) = self.sign_claims(&claims)?;
+        Ok(IssuedToken {
+            token,
+            kid,
+            exp_unix: exp,
+            claims,
+        })
+    }
+
+    /// Signs `claims` as a compact ES256 JWS with the active key; returns
+    /// `(token, kid)`.
+    pub(crate) fn sign_claims<T: Serialize>(&self, claims: &T) -> AuthResult<(String, String)> {
         let snap = self.key_ring.snapshot();
         let active_key = Arc::clone(&snap.active);
         let kid = active_key.kid().to_owned();
@@ -1645,7 +1709,7 @@ impl ServiceAccountTokenAuthenticator {
 
         let header_json = serde_json::to_vec(&header)
             .map_err(|e| AuthError::crypto(format!("failed to encode JWT header: {e}")))?;
-        let payload_json = serde_json::to_vec(&claims)
+        let payload_json = serde_json::to_vec(claims)
             .map_err(|e| AuthError::crypto(format!("failed to encode JWT claims: {e}")))?;
 
         let header_b64 = B64URL.encode(&header_json);
@@ -1671,13 +1735,7 @@ impl ServiceAccountTokenAuthenticator {
                 MAX_JWT_BYTES
             )));
         }
-
-        Ok(IssuedToken {
-            token,
-            kid,
-            exp_unix: exp,
-            claims,
-        })
+        Ok((token, kid))
     }
 
     /// Strictly verifies a compact ES256 bound ServiceAccount JWT.
@@ -1773,6 +1831,15 @@ impl ServiceAccountTokenAuthenticator {
         let payload_bytes = B64URL
             .decode(payload_b64.as_bytes())
             .map_err(|_err| AuthError::invalid_token("invalid base64url in JWT payload"))?;
+        if crate::legacy::has_legacy_issuer(&payload_bytes) {
+            return self.verify_legacy_claims(
+                token,
+                &payload_bytes,
+                verified_kid,
+                required_audiences,
+                clock,
+            );
+        }
         let claims: ServiceAccountClaims = serde_json::from_slice(&payload_bytes).map_err(|e| {
             AuthError::invalid_token(format!("malformed or unsupported JWT claims JSON: {e}"))
         })?;
@@ -1832,6 +1899,7 @@ impl ServiceAccountTokenAuthenticator {
             kid: verified_kid,
             now,
             not_before_unix,
+            legacy_token_sha256: None,
         })
     }
 
@@ -1851,14 +1919,18 @@ impl ServiceAccountTokenAuthenticator {
             kid,
             now,
             not_before_unix: _,
+            legacy_token_sha256,
         } = verified;
-        let identity = verify_bound_sa_identity(
-            identity,
-            &claims,
-            lookup,
-            now,
-            self.deletion_grace_period_secs,
-        )?;
+        let identity = match legacy_token_sha256 {
+            Some(sha) => crate::legacy::verify_legacy_bound(identity, &claims, &sha, lookup)?,
+            None => verify_bound_sa_identity(
+                identity,
+                &claims,
+                lookup,
+                now,
+                self.deletion_grace_period_secs,
+            )?,
+        };
         Ok(VerifiedToken {
             identity,
             claims: *claims,
@@ -2126,7 +2198,7 @@ fn validate_optional_node_ref(obj: Option<&NodeRef>, require_uid: bool) -> AuthR
 /// `authenticator.Audiences(tokenAudiences).Intersect(requestedAudiences)`
 /// (`pkg/serviceaccount/jwt.go:402`,
 /// `staging/src/k8s.io/apiserver/pkg/authentication/authenticator/audiences.go:55`).
-fn match_audiences(
+pub(crate) fn match_audiences(
     token_auds: &[String],
     required_audiences: &[&str],
     default_audiences: &[String],
@@ -2453,6 +2525,32 @@ fn generate_uuid_v4() -> AuthResult<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// F-200: a live Secret record's token never reaches `Debug` output
+    /// (log lines, errors, test failure messages), alone or via a store.
+    #[test]
+    fn bound_object_record_debug_redacts_the_secret_token() {
+        let token = "eyJhbGciOiJFUzI1NiJ9.legacy-payload.signature-bytes";
+        let mut rec = BoundObjectRecord::new("secret-uid");
+        rec.secret_type = Some("kubernetes.io/service-account-token".to_owned());
+        rec.secret_token = Some(token.as_bytes().to_vec());
+        let store = InMemoryBoundObjectStore::new();
+        store.insert_record(BoundObjectKind::Secret, "ns", "builder-token", rec.clone());
+        let as_bytes = format!("{:?}", token.as_bytes());
+        for out in [
+            format!("{rec:?}"),
+            format!("{rec:#?}"),
+            format!("{store:?}"),
+        ] {
+            assert!(!out.contains(token), "{out}");
+            assert!(!out.contains(&as_bytes), "{out}");
+            assert!(!out.contains("legacy-payload"), "{out}");
+            assert!(
+                out.contains("secret-uid"),
+                "other fields stay visible: {out}"
+            );
+        }
+    }
 
     /// Pre-change reference for
     /// [`ServiceAccountTokenAuthenticator::verify_signature_for_header`]:

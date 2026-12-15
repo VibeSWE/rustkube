@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rk_api_core::core_v1 as v1;
-use rk_kubelet::runtime::{PodRuntime, SandboxConfig};
+use rk_kubelet::adapters::CniAddGate;
+use rk_kubelet::node::PodNetworkHold;
+use rk_kubelet::runtime::{PodNetwork as _, PodRuntime, SandboxConfig};
 
 use crate::harness::{HOST_IP, Harness, config, container, pod, wait_until};
 
@@ -421,4 +423,157 @@ async fn corrupt_or_missing_host_network_sidecar_starts_cleanly_and_skips_cni_de
         );
         h.kubelet.shutdown().await;
     }
+}
+
+/// F-208: while native NetworkPolicy enforcement is unverified the node
+/// holds new pod networks: no CNI `ADD` (a `NetworkNotReady` event, the pod
+/// stays pending), `hostNetwork` pods are unaffected; releasing the hold
+/// lets the pod start.
+#[tokio::test(start_paused = true)]
+async fn a_held_pod_network_runs_no_cni_add_until_released() {
+    let h = Harness::start().await;
+    h.kubelet
+        .health()
+        .hold_pod_network(PodNetworkHold::BridgeFilter);
+    let mut hostnet = pod("held-hostnet", vec![container("app")]);
+    hostnet.spec.host_network = true;
+    h.create_pod(&hostnet);
+    h.create_pod(&pod("held", vec![container("app")]));
+    wait_until("hostNetwork pod running", Duration::from_secs(10), || {
+        h.pod("held-hostnet")
+            .is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    wait_until("NetworkNotReady event", Duration::from_secs(10), || {
+        h.has_event(
+            "NetworkNotReady",
+            "NetworkPolicy enforcement is not verified",
+        )
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(h.net.setups().is_empty(), "no CNI ADD while held");
+    assert_ne!(
+        h.pod("held").map(|p| p.status.phase),
+        Some("Running".to_owned())
+    );
+
+    h.kubelet
+        .health()
+        .release_pod_network(PodNetworkHold::BridgeFilter);
+    wait_until("released pod running", Duration::from_secs(600), || {
+        h.pod("held").is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    assert_eq!(h.net.setups().len(), 1);
+    h.kubelet.shutdown().await;
+}
+
+/// F-208 x F-158: the node's reason-keyed pod-network hold (F-208) and the
+/// CNI `ADD` gate of pod-CIDR ownership (F-158) block new pod networks
+/// independently: with both active, releasing either one alone still runs
+/// no `ADD` (and never reports the network ready); only once both are
+/// released does the pod start. `hostNetwork` pods are never blocked.
+#[tokio::test(start_paused = true)]
+async fn both_pod_network_holds_must_clear_before_a_cni_add() {
+    let h = Harness::start().await;
+    let gate = CniAddGate::closed();
+    h.net.set_add_gate(gate.clone());
+    h.kubelet
+        .health()
+        .hold_pod_network(PodNetworkHold::BridgeFilter);
+    let mut hostnet = pod("both-hostnet", vec![container("app")]);
+    hostnet.spec.host_network = true;
+    h.create_pod(&hostnet);
+    h.create_pod(&pod("both", vec![container("app")]));
+    wait_until("hostNetwork pod running", Duration::from_secs(10), || {
+        h.pod("both-hostnet")
+            .is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    let not_running = || h.pod("both").is_none_or(|p| p.status.phase != "Running");
+
+    // Release the F-208 hold: the F-158 gate still blocks ADD.
+    h.kubelet
+        .health()
+        .release_pod_network(PodNetworkHold::BridgeFilter);
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert!(
+        h.net.setups().is_empty(),
+        "the closed gate still blocks ADD"
+    );
+    assert!(not_running());
+    assert!(!h.net.ready().await, "a closed gate is not network-ready");
+
+    // Hold again, then open the gate: the F-208 hold still blocks ADD.
+    h.kubelet
+        .health()
+        .hold_pod_network(PodNetworkHold::BridgeFilter);
+    gate.open();
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert!(h.net.setups().is_empty(), "the F-208 hold still blocks ADD");
+    assert!(not_running());
+    assert!(h.kubelet.health().snapshot().pod_network_held());
+
+    // Both cleared: the pod starts with exactly one ADD.
+    h.kubelet
+        .health()
+        .release_pod_network(PodNetworkHold::BridgeFilter);
+    wait_until("released pod running", Duration::from_secs(600), || {
+        h.pod("both").is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    assert_eq!(h.net.setups().len(), 1);
+    h.kubelet.shutdown().await;
+}
+
+/// F-208 r2: a bridge-filter hold cannot filter a pod network attached
+/// before it (running, or adopted after a restart): each such pod gets a
+/// `NetworkPolicyNotEnforced` warning and the node one naming it; a
+/// `hostNetwork` pod (no pod network) is not named.
+#[tokio::test(start_paused = true)]
+async fn a_bridge_filter_hold_names_the_pods_attached_before_it() {
+    let h = Harness::start().await;
+    let mut hostnet = pod("early-hostnet", vec![container("app")]);
+    hostnet.spec.host_network = true;
+    h.create_pod(&hostnet);
+    h.create_pod(&pod("early", vec![container("app")]));
+    wait_until("both running", Duration::from_secs(30), || {
+        ["early", "early-hostnet"]
+            .iter()
+            .all(|n| h.pod(n).is_some_and(|p| p.status.phase == "Running"))
+    })
+    .await;
+    assert!(
+        !h.has_event("NetworkPolicyNotEnforced", ""),
+        "nothing held yet"
+    );
+
+    h.kubelet
+        .health()
+        .hold_pod_network(PodNetworkHold::BridgeFilter);
+    let named = |kind: &str, name: &str| {
+        h.events().into_iter().any(|e| {
+            e.reason == "NetworkPolicyNotEnforced"
+                && e.involved_object.kind == kind
+                && e.involved_object.name == name
+        })
+    };
+    wait_until("affected pod warned", Duration::from_secs(30), || {
+        named("Pod", "early")
+    })
+    .await;
+    wait_until("node event names it", Duration::from_secs(30), || {
+        h.has_event("NetworkPolicyNotEnforced", "default/early")
+    })
+    .await;
+    assert!(
+        !named("Pod", "early-hostnet"),
+        "hostNetwork has no pod network"
+    );
+    assert!(
+        !h.has_event("NetworkPolicyNotEnforced", "early-hostnet"),
+        "hostNetwork pod not named"
+    );
+    h.kubelet.shutdown().await;
 }

@@ -406,7 +406,7 @@ fn int_eq_float(i: i64, f: f64) -> bool {
     // Exact IEEE-754 bit patterns: -2^63 and +2^63.
     const MIN_I64_F64: f64 = f64::from_bits(0xc3e0_0000_0000_0000);
     const MAX_I64_EXCL_F64: f64 = f64::from_bits(0x43e0_0000_0000_0000);
-    if f < MIN_I64_F64 || f >= MAX_I64_EXCL_F64 {
+    if !(MIN_I64_F64..MAX_I64_EXCL_F64).contains(&f) {
         return false;
     }
     // f is an exact integer in [i64::MIN, i64::MAX]; converting f -> i64 is lossless.

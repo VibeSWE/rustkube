@@ -813,6 +813,7 @@ trait RelistEventSink {
     fn flush_replacements(&mut self);
     fn push_deleted(&mut self, obj: ErasedObj);
     fn is_empty(&self) -> bool;
+    fn apply_soa_deltas(&self, soa: &mut SoaMetaIndex);
 }
 
 struct TypedRelistSink<T> {
@@ -833,7 +834,7 @@ impl<T> TypedRelistSink<T> {
     }
 }
 
-impl<T: Send + Sync + 'static> RelistEventSink for TypedRelistSink<T> {
+impl<T: ResourceObject> RelistEventSink for TypedRelistSink<T> {
     fn push_install_added(&mut self, obj: ErasedObj) {
         if let Ok(typed) = obj.downcast::<T>() {
             self.installs.push(InformerEvent::Added(typed));
@@ -870,6 +871,10 @@ impl<T: Send + Sync + 'static> RelistEventSink for TypedRelistSink<T> {
 
     fn is_empty(&self) -> bool {
         self.installs.is_empty() && self.replacements.is_empty()
+    }
+
+    fn apply_soa_deltas(&self, soa: &mut SoaMetaIndex) {
+        soa.apply_relist_deltas(&self.installs);
     }
 }
 
@@ -1840,19 +1845,7 @@ impl IndexerStoreCore {
             }
             if guard.indexes.is_empty() {
                 let snapshot = guard.replace_staged_retained(staged, list_rv, None, sink)?;
-                {
-                    let mut meta_guard = self.meta.write().unwrap_or_else(PoisonError::into_inner);
-                    if let Some(soa) = meta_guard.soa.as_mut() {
-                        let meta_of = self.ops.meta_of;
-                        soa.rebuild_from_meta(snapshot.by_ns.iter().flat_map(|(ns, bucket)| {
-                            bucket.iter().map(move |(name, obj)| {
-                                (ns.as_ref(), name.as_ref(), meta_of(obj.as_ref()))
-                            })
-                        }));
-                    }
-                    meta_guard.snapshot = Arc::clone(&snapshot);
-                }
-                self.snap_tx.send_replace(snapshot);
+                self.publish_retained_relist_locked(&snapshot, sink);
                 if !sink.is_empty() {
                     capture_targets();
                 }
@@ -1917,25 +1910,37 @@ impl IndexerStoreCore {
 
             let snapshot =
                 guard.replace_staged_retained(staged, list_rv, Some(&extracted), sink)?;
-            {
-                let mut meta_guard = self.meta.write().unwrap_or_else(PoisonError::into_inner);
-                if let Some(soa) = meta_guard.soa.as_mut() {
-                    let meta_of = self.ops.meta_of;
-                    soa.rebuild_from_meta(snapshot.by_ns.iter().flat_map(|(ns, bucket)| {
-                        bucket.iter().map(move |(name, obj)| {
-                            (ns.as_ref(), name.as_ref(), meta_of(obj.as_ref()))
-                        })
-                    }));
-                }
-                meta_guard.snapshot = Arc::clone(&snapshot);
-            }
-            self.snap_tx.send_replace(snapshot);
+            self.publish_retained_relist_locked(&snapshot, sink);
             if !sink.is_empty() {
                 capture_targets();
             }
             drop(guard);
             return Ok(());
         }
+    }
+
+    fn publish_retained_relist_locked(
+        &self,
+        snapshot: &Arc<CacheSnapshot>,
+        sink: &dyn RelistEventSink,
+    ) {
+        {
+            let mut meta_guard = self.meta.write().unwrap_or_else(PoisonError::into_inner);
+            if let Some(soa) = meta_guard.soa.as_mut() {
+                if soa.should_rebuild_on_relist(snapshot.len) {
+                    let meta_of = self.ops.meta_of;
+                    soa.rebuild_from_meta(snapshot.by_ns.iter().flat_map(|(ns, bucket)| {
+                        bucket.iter().map(move |(name, obj)| {
+                            (ns.as_ref(), name.as_ref(), meta_of(obj.as_ref()))
+                        })
+                    }));
+                } else {
+                    sink.apply_soa_deltas(soa);
+                }
+            }
+            meta_guard.snapshot = Arc::clone(snapshot);
+        }
+        self.snap_tx.send_replace(Arc::clone(snapshot));
     }
 
     fn publish_snapshot_only_locked(&self, snap: Arc<CacheSnapshot>) {

@@ -54,8 +54,8 @@ use crate::auth::{AuthzAttributes, check};
 use crate::error::{ApiError, ApiResult};
 use crate::patch::{self, PatchKind};
 use crate::pipeline::{
-    ApiPipeline, CONTINUE_EXPIRED, FRESH_LIST_RETRIES, ListParams, MAX_RETRIES, NS_FENCE_ATTEMPTS,
-    NamespaceFence, REMAINING_COUNT_BUDGET, WriteOpts, apply_gc_finalizers,
+    ApiPipeline, CONTINUE_EXPIRED, FRESH_LIST_RETRIES, ListParams, NS_FENCE_ATTEMPTS,
+    NamespaceFence, PatchRetry, REMAINING_COUNT_BUDGET, WriteOpts, apply_gc_finalizers,
     check_delete_collection_options, dedup_owner_references, encode_continue,
     encode_inconsistent_continue, grow_list_fetch_limit, mark_as_deleting, parse_rv, rel_key,
     rv_string, validate_delete_options, validate_list_params,
@@ -241,6 +241,7 @@ impl<'a> CrWrite<'a> {
             dry_run: self.dry_run,
             tracking: Tracking::Off,
             patch: false,
+            exact: false,
         }
     }
 
@@ -776,16 +777,55 @@ async fn collect_cr_list_page(
 }
 
 /// JSON-only content negotiation of a custom resource endpoint.
+const CR_SERVED: ServedFormats = ServedFormats::JSON_ONLY.with(WireFormat::Yaml);
+
 fn negotiate(accept: &str, endpoint: EndpointKind) -> ApiResult<Negotiated> {
+    let served = if endpoint == EndpointKind::Watch {
+        ServedFormats::JSON_ONLY
+    } else {
+        CR_SERVED
+    };
     rk_wire::negotiate_output(
         accept,
         &NegotiationContext {
-            served: ServedFormats::JSON_ONLY,
+            served,
             endpoint,
             tables: true,
         },
     )
     .map_err(|e| ApiError::wire(&e))
+}
+
+fn encode_cr_value(v: &Value, format: WireFormat, pretty: bool) -> ApiResult<Vec<u8>> {
+    if format == WireFormat::Yaml {
+        let j = json(v, false)?;
+        let mut out = Vec::new();
+        crate::yaml_wire::json_to_yaml(&j, &mut out)?;
+        return Ok(out);
+    }
+    json(v, pretty)
+}
+
+fn decode_cr_request_body(
+    ver: &CompiledVersion,
+    req: &RestRequest<'_>,
+    fv: rk_wire::FieldValidation,
+) -> ApiResult<(Value, Vec<String>)> {
+    if req.body.is_empty() {
+        return Err(ApiError::bad_request("the request body must not be empty"));
+    }
+    let format =
+        rk_wire::negotiate_input(req.content_type, CR_SERVED).map_err(|e| ApiError::wire(&e))?;
+    let mut warnings = Vec::new();
+    let yaml_json = if format == WireFormat::Yaml {
+        Some(crate::yaml_wire::yaml_to_json(req.body, fv, &mut warnings)?)
+    } else {
+        None
+    };
+    let raw = yaml_json.as_deref().unwrap_or(req.body);
+    let (obj, mut w2) = decode_body(ver, raw, fv)?;
+    warnings.append(&mut w2);
+    Ok((obj, warnings))
 }
 
 fn json(v: &Value, pretty: bool) -> ApiResult<Vec<u8>> {
@@ -1181,9 +1221,10 @@ where
                 self.cr_object_reply(c, r, n, 200, &obj, Vec::new())
             }
             (Verb::Get, "scale") => {
-                let n = negotiate(c.req.accept, EndpointKind::Other)?;
+                let n = negotiate(c.req.accept, EndpointKind::Get)?;
+                Self::validate_table_opts(c, n)?;
                 let (_, obj) = self.cr_fetch(r, ns, c.name()).await?;
-                scale_reply(c, n, 200, &scale_of(r, &obj, true)?)
+                self.scale_object_reply(c, n, 200, &scale_of(r, &obj, true)?)
             }
             (Verb::List, "") => self.cr_list_reply(c, r).await,
             (Verb::Watch, "") => self.cr_watch_reply(c, r).await,
@@ -1775,7 +1816,7 @@ where
     ) -> ApiResult<RestReply> {
         let pretty = c.pretty(n);
         let body = match n.target {
-            Target::Object => json(obj, pretty)?,
+            Target::Object => encode_cr_value(obj, n.format, pretty)?,
             Target::Table => {
                 let opts = self.cr_table_opts(c, n)?;
                 let meta = TableListMeta {
@@ -1783,11 +1824,13 @@ where
                     ..TableListMeta::default()
                 };
                 let t = rk_crd::table::table(&r.ver, core::iter::once(obj), &meta, &opts);
-                json(&t, pretty)?
+                encode_cr_value(&t, n.format, pretty)?
             }
-            Target::PartialObjectMetadata => {
-                json(&partial(obj, n.meta_version.api_version()), pretty)?
-            }
+            Target::PartialObjectMetadata => encode_cr_value(
+                &partial(obj, n.meta_version.api_version()),
+                n.format,
+                pretty,
+            )?,
             // Upstream `endpoints/handlers/response.go:438`.
             Target::PartialObjectMetadataList => {
                 return Err(ApiError::not_acceptable(
@@ -1846,12 +1889,12 @@ where
                 l.insert("kind".into(), Value::from(r.crd.names.list_kind.clone()));
                 l.insert("metadata".into(), list_meta_json(meta));
                 l.insert("items".into(), Value::Array(items));
-                json(&Value::Object(l), pretty)?
+                encode_cr_value(&Value::Object(l), n.format, pretty)?
             }
             Target::Table => {
                 let opts = self.cr_table_opts(c, n)?;
                 let t = rk_crd::table::table(&r.ver, &items, meta, &opts);
-                json(&t, pretty)?
+                encode_cr_value(&t, n.format, pretty)?
             }
             // Upstream `endpoints/handlers/response.go:418`.
             Target::PartialObjectMetadata => {
@@ -1869,7 +1912,7 @@ where
                     "items".into(),
                     Value::Array(items.iter().map(|o| partial(o, mav)).collect()),
                 );
-                json(&Value::Object(l), pretty)?
+                encode_cr_value(&Value::Object(l), n.format, pretty)?
             }
         };
         Ok(RestReply::Response(RestResponse {
@@ -1898,7 +1941,12 @@ where
         let (at, start_from) = self.list_start(p, &prefix).await?;
         let is_continuation = start_from.is_some();
         let mut require_lease = at.is_some() && is_continuation;
-        let limit = usize::try_from(p.limit).unwrap_or(0);
+        // Upstream `cacher.go:701-715`: `resourceVersion=0` without `continue` ignores `limit`.
+        let limit = if p.resource_version == "0" && p.continue_token.is_empty() {
+            0
+        } else {
+            usize::try_from(p.limit).unwrap_or(0)
+        };
         let desired_api_version = r.crd.api_version(&r.ver.name);
         // Upstream `registry/generic/registry/store.go:474-489`: narrow an
         // exact-name LIST without a continue token to a single storage key
@@ -2115,7 +2163,7 @@ where
         check_write_options("CreateOptions", c.q().field_manager)?;
         Self::check_not_terminating(&r.crd, "create")?;
         let fv = c.q().field_validation;
-        let (mut obj, mut warnings) = decode_body(&r.ver, c.req.body, fv)?;
+        let (mut obj, mut warnings) = decode_cr_request_body(&r.ver, c.req, fv)?;
         check_gvk(&obj, &r.crd, &r.ver)?;
         let mut meta = meta_of(&obj, fv, &mut warnings)?;
         if let Some(w_msg) = dedup_owner_references(&mut meta.owner_references, false) {
@@ -2363,7 +2411,7 @@ where
         let n = negotiate(c.req.accept, EndpointKind::Other)?;
         check_write_options("UpdateOptions", c.q().field_manager)?;
         let fv = c.q().field_validation;
-        let (mut obj, mut warnings) = decode_body(&r.ver, c.req.body, fv)?;
+        let (mut obj, mut warnings) = decode_cr_request_body(&r.ver, c.req, fv)?;
         check_gvk(&obj, &r.crd, &r.ver)?;
         let mut meta = meta_of(&obj, fv, &mut warnings)?;
         if let Some(w_msg) = dedup_owner_references(&mut meta.owner_references, false) {
@@ -2455,7 +2503,11 @@ where
                 .await?
                 .ok_or_else(|| ApiError::conflict_modified(r.gr(), name).storage_race());
         }
-        for _ in 0..MAX_RETRIES {
+        // F-308: a lost CAS re-runs the PUT against the winning object
+        // (its resourceVersion check then decides) until the request
+        // deadline, like upstream `GuaranteedUpdate`.
+        let mut budget = PatchRetry::new();
+        while budget.next_round().await {
             if let Some(out) = self
                 .cr_update_attempt(r, ns, name, new.clone(), nmeta.clone(), sub, w, None, true)
                 .await?
@@ -2463,7 +2515,7 @@ where
                 return Ok(out);
             }
         }
-        Err(ApiError::conflict_modified(r.gr(), name))
+        Err(ApiError::patch_retry_timeout())
     }
 
     /// Executes one CR `GuaranteedUpdate` attempt. Returns `Ok(None)` on a CAS
@@ -2699,6 +2751,7 @@ where
         n: Negotiated,
         kind: PatchKind,
     ) -> ApiResult<RestReply> {
+        crate::rest::validate_json_patch_syntax(c.req.body)?;
         let fv = c.q().field_validation;
         let ns = c.ns;
         let w = CrWrite {
@@ -2707,7 +2760,8 @@ where
             identity: Some(c.req.identity),
         };
         let pinned = patch_pinned_rv(kind, c.req.body);
-        for _ in 0..MAX_RETRIES {
+        let mut budget = PatchRetry::new();
+        while budget.next_round().await {
             let (entry, cur) = self.cr_fetch(r, ns, c.name()).await?;
             let cur_json = json(&cur, false)?;
             let (patched, mut warnings) = patch::apply_untyped(kind, &cur_json, c.req.body, fv)?;
@@ -2773,7 +2827,7 @@ where
                 Err(e) => return Err(e),
             }
         }
-        Err(ApiError::conflict_modified(r.gr(), c.name()))
+        Err(ApiError::patch_retry_timeout())
     }
 
     /// Server-side apply (`application/apply-patch+yaml`).
@@ -2788,7 +2842,8 @@ where
             identity: Some(c.req.identity),
         };
         let mut create_ok = false;
-        for _ in 0..MAX_RETRIES {
+        let mut budget = PatchRetry::new();
+        while budget.next_round().await {
             let key = r.key(ns, name);
             let live = match self.cr_entry(r, &key, name).await? {
                 Some(e) => {
@@ -2868,7 +2923,7 @@ where
                 Err(e) => return Err(e),
             }
         }
-        Err(ApiError::conflict_modified(r.gr(), name))
+        Err(ApiError::patch_retry_timeout())
     }
 
     // -----------------------------------------------------------------------
@@ -2893,10 +2948,12 @@ where
         let Some(kind) = kind else {
             return self.cr_apply_scale(c, r, n).await;
         };
+        crate::rest::validate_json_patch_syntax(c.req.body)?;
         let fv = c.q().field_validation;
         let opts = rk_wire::DecodeOptions::with_validation(fv);
         let pinned = patch_pinned_rv(kind, c.req.body);
-        for _ in 0..MAX_RETRIES {
+        let mut budget = PatchRetry::new();
+        while budget.next_round().await {
             let (entry, obj) = self.cr_fetch(r, c.ns, c.name()).await?;
             let cur = scale_of(r, &obj, false)?;
             let cur_json = encode_msg(&cur, WireFormat::Json, false)?;
@@ -2920,7 +2977,7 @@ where
                 Err(e) => return Err(e),
             }
         }
-        Err(ApiError::conflict_modified(r.gr(), c.name()))
+        Err(ApiError::patch_retry_timeout())
     }
 
     /// Writes `scale.spec.replicas` through the `specReplicasPath` (onto
@@ -2962,8 +3019,10 @@ where
             .map(|(v, p)| (v.as_str(), p.as_deref()))
             .collect();
         let api_version = r.crd.api_version(&r.ver.name);
-        let max_attempts = if is_put { MAX_RETRIES } else { 1 };
-        for _ in 0..max_attempts {
+        // F-308: a PUT retries lost races until the request deadline; a
+        // PATCH runs one attempt here (its own loop re-reads and re-patches).
+        let mut budget = PatchRetry::new();
+        while base.is_some() || (is_put && budget.next_round().await) {
             let (entry, mut obj) = match base.take() {
                 Some(b) => b,
                 None => self.cr_fetch(r, c.ns, c.name()).await?,
@@ -3075,7 +3134,11 @@ where
                 Err(e) => return Err(e),
             }
         }
-        Err(ApiError::conflict_modified(r.gr(), c.name()))
+        Err(if is_put {
+            ApiError::patch_retry_timeout()
+        } else {
+            ApiError::conflict_modified(r.gr(), c.name())
+        })
     }
 
     /// Server-side apply of an `autoscaling/v1.Scale` through `/scale`:
@@ -3112,7 +3175,8 @@ where
             tracking: Tracking::Applied,
             identity: Some(c.req.identity),
         };
-        for _ in 0..MAX_RETRIES {
+        let mut budget = PatchRetry::new();
+        while budget.next_round().await {
             let (entry, mut obj) = self.cr_fetch(r, c.ns, name).await?;
             let mut meta = stored_meta(&obj)?;
             let mut live = scale_of(r, &obj, false)?;
@@ -3173,7 +3237,7 @@ where
                 Err(e) => return Err(e),
             }
         }
-        Err(ApiError::conflict_modified(r.gr(), name))
+        Err(ApiError::patch_retry_timeout())
     }
 
     // -----------------------------------------------------------------------
@@ -3332,7 +3396,9 @@ where
             tracking: Tracking::Off,
             identity,
         };
-        for _ in 0..MAX_RETRIES {
+        // F-308: lost delete races retry until the request deadline.
+        let mut budget = PatchRetry::new();
+        while budget.next_round().await {
             let entry = self
                 .cr_entry(r, &key, name)
                 .await?
@@ -3437,7 +3503,7 @@ where
             }
             return Ok((obj, true));
         }
-        Err(ApiError::conflict_modified(r.gr(), name))
+        Err(ApiError::patch_retry_timeout())
     }
 
     async fn cr_delete_reply(&self, c: &Call<'_, '_>, r: &CrRef) -> ApiResult<RestReply> {
@@ -3877,10 +3943,15 @@ fn map_cr_patch_decode_err(
 }
 
 fn scale_reply(c: &Call<'_, '_>, n: Negotiated, code: u16, s: &Scale) -> ApiResult<RestReply> {
+    let format = if n.format == WireFormat::Yaml {
+        WireFormat::Yaml
+    } else {
+        WireFormat::Json
+    };
     Ok(RestReply::Response(RestResponse {
         code,
         content_type: n.content_type(),
-        body: encode_msg(s, WireFormat::Json, c.pretty(n))?,
+        body: encode_msg(s, format, c.pretty(n))?,
         resource_version: s.metadata.resource_version.clone(),
         ..RestResponse::default()
     }))

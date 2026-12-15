@@ -27,9 +27,7 @@ OPS_PER_WORKER="${LINCHECK_OPS_PER_WORKER:-20}"
 KEYS="${LINCHECK_KEYS:-4}"
 WATCHES="${LINCHECK_WATCHES:-2}"
 SEED="${LINCHECK_SEED:-1373}"
-# Stock kube-apiserver retries a UID-only Delete without bound and never
-# answers 409 for a precondition that still holds, so the model is told the
-# server has no retry budget (the RustKube default is 16).
+# Neither stock kube-apiserver nor RustKube uses 409 for retry exhaustion.
 DELETE_RETRY_BUDGET="${LINCHECK_DELETE_RETRY_BUDGET:-0}"
 # Seconds of silence between the workload and the drain sentinel (exercises
 # watch availability across quiet periods), and the server-side timeout of

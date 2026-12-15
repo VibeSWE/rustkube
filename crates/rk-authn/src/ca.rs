@@ -13,11 +13,11 @@ use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _
 use zeroize::Zeroizing;
 
 use crate::clock::Clock;
+use crate::csr::{ParsedCsr, SubjectAttributes};
 use crate::der::{
     self, OID_AUTHORITY_KEY_IDENTIFIER, OID_BASIC_CONSTRAINTS, OID_EKU_CLIENT_AUTH,
     OID_EKU_SERVER_AUTH, OID_EXT_KEY_USAGE, OID_KEY_USAGE, OID_SUBJECT_ALT_NAME,
     OID_SUBJECT_KEY_IDENTIFIER, TAG_CTX_EXPLICIT_0, TAG_CTX_EXPLICIT_3, TAG_CTX_IMPLICIT_0,
-    TAG_CTX_IMPLICIT_2, TAG_CTX_IMPLICIT_7,
 };
 use crate::error::{AuthError, AuthResult};
 
@@ -239,6 +239,17 @@ pub struct LeafCertSpec {
     pub validity_secs: u64,
     /// Backdate `notBefore` by this many seconds (default 300 s).
     pub not_before_skew_secs: u64,
+    /// The other standard subject attributes (`C`, `ST`, `L`, `street`,
+    /// `postalCode`, `OU`, `serialNumber`; default none).
+    pub subject_attributes: SubjectAttributes,
+    /// Subject Alternative Name `rfc822Name`s (default none).
+    pub email_addresses: Vec<String>,
+    /// Subject Alternative Name `uniformResourceIdentifier`s (default none).
+    pub uris: Vec<String>,
+    /// `true` for [`Self::from_request`]: the subject and SANs are a
+    /// signature-verified request's, signed as requested (an absent `CN`
+    /// included) without the operator-input checks other leaves get.
+    pub from_request: bool,
 }
 
 impl LeafCertSpec {
@@ -255,6 +266,43 @@ impl LeafCertSpec {
             key_usage: KeyUsageBits::DIGITAL_SIGNATURE,
             validity_secs: DEFAULT_LEAF_VALIDITY_SECS,
             not_before_skew_secs: DEFAULT_NOT_BEFORE_SKEW_SECS,
+            subject_attributes: SubjectAttributes::default(),
+            email_addresses: Vec::new(),
+            uris: Vec::new(),
+            from_request: false,
+        }
+    }
+
+    /// The certificate upstream `authority.Sign` (v1.37.3) builds from a
+    /// parsed request: the request's subject as Go `pkix.Name` carries it
+    /// (`CN`, which may be absent, `O` and the [`SubjectAttributes`]; other
+    /// attributes such as the Kubernetes user `UID` are not part of
+    /// `pkix.Name`'s marshalled form and are dropped, as upstream drops
+    /// them) and its DNS, e-mail, IP and URI SANs. Every requested extension
+    /// is discarded; the caller sets usages and lifetime (client
+    /// authentication and the default lifetime until then).
+    #[must_use]
+    pub fn from_request(csr: &ParsedCsr) -> Self {
+        Self {
+            common_name: csr.subject_cn.clone().unwrap_or_default(),
+            organizations: csr.subject_orgs.clone(),
+            uid: None,
+            dns_names: csr.dns_names.clone(),
+            // Go `marshalSANs` writes `IP.To4()` when it exists, so an
+            // IPv4-mapped IPv6 SAN is issued as 4 bytes.
+            ip_addresses: csr.ip_addresses.iter().map(IpAddr::to_canonical).collect(),
+            usages: LeafKeyUsage::ClientAuth,
+            key_usage: KeyUsageBits::DIGITAL_SIGNATURE,
+            validity_secs: DEFAULT_LEAF_VALIDITY_SECS,
+            not_before_skew_secs: DEFAULT_NOT_BEFORE_SKEW_SECS,
+            subject_attributes: csr.subject_attributes.clone(),
+            email_addresses: csr.email_addresses.clone(),
+            uris: csr
+                .uris
+                .iter()
+                .map(|u| der::go_url_with_lowercase_scheme(u))
+                .collect(),
+            from_request: true,
         }
     }
 
@@ -275,6 +323,10 @@ impl LeafCertSpec {
             key_usage: KeyUsageBits::DIGITAL_SIGNATURE,
             validity_secs: DEFAULT_LEAF_VALIDITY_SECS,
             not_before_skew_secs: DEFAULT_NOT_BEFORE_SKEW_SECS,
+            subject_attributes: SubjectAttributes::default(),
+            email_addresses: Vec::new(),
+            uris: Vec::new(),
+            from_request: false,
         }
     }
 
@@ -788,18 +840,30 @@ impl ClusterCa {
             .ok_or_else(|| AuthError::invalid_argument("leaf notAfter timestamp overflow"))?
             .min(self.not_after_unix);
 
-        let subject_der =
-            der::encode_name_with_uid(&spec.common_name, &spec.organizations, spec.uid.as_deref());
+        // A request's subject is re-encoded as Go does for upstream's
+        // `authority.Sign` (`Subject: cr.Subject`); other leaves keep the
+        // historical encoding.
+        let subject_der = if spec.from_request {
+            der::encode_name_go(
+                &spec.common_name,
+                &spec.organizations,
+                &spec.subject_attributes,
+            )
+        } else {
+            der::encode_name_full(
+                &spec.common_name,
+                &spec.organizations,
+                &spec.subject_attributes,
+                spec.uid.as_deref(),
+            )
+        };
         let leaf_ski = compute_ski(leaf_pub);
 
-        let exts = build_leaf_extensions(
-            spec.usages,
-            spec.key_usage,
-            &leaf_ski,
-            &self.subject_key_id,
-            &spec.dns_names,
-            &spec.ip_addresses,
-        );
+        // RFC 5280 4.2.1.6 / Go `buildCertExtensions`: with an empty
+        // subject the identity lives only in the SANs, which are then
+        // critical.
+        let san_critical = subject_der == der::EMPTY_NAME_DER;
+        let exts = build_leaf_extensions(spec, &leaf_ski, &self.subject_key_id, san_critical);
         let tbs = build_tbs_certificate_with_spki(
             serial,
             &self.subject_der,
@@ -838,6 +902,18 @@ pub struct IssuedCertificate {
 }
 
 fn validate_leaf_spec(spec: &LeafCertSpec) -> AuthResult<()> {
+    if spec.from_request {
+        // Go `x509.CreateCertificate` signs whatever subject and SANs the
+        // verified request carried (its SANs already passed Go's
+        // `parseSANExtension` rules when the request was parsed).
+        return if spec.validity_secs == 0 {
+            Err(AuthError::invalid_argument(
+                "leaf validity_secs must be greater than zero",
+            ))
+        } else {
+            Ok(())
+        };
+    }
     validate_dn_component("leaf common_name", &spec.common_name)?;
     for org in &spec.organizations {
         validate_dn_component("leaf organization", org)?;
@@ -1134,14 +1210,21 @@ fn build_ca_extensions(ski: &[u8; 20]) -> Vec<u8> {
     der::encode_sequence(&seq_body)
 }
 
+/// The extensions of the leaf `spec` (usages, key usage and SANs, the
+/// latter critical when `san_critical`).
 fn build_leaf_extensions(
-    usages: LeafKeyUsage,
-    key_usage: KeyUsageBits,
+    spec: &LeafCertSpec,
     leaf_ski: &[u8; 20],
     ca_ski: &[u8],
-    dns_names: &[String],
-    ip_addresses: &[IpAddr],
+    san_critical: bool,
 ) -> Vec<u8> {
+    let (usages, key_usage) = (spec.usages, spec.key_usage);
+    let (dns_names, email_addresses, ip_addresses, uris) = (
+        &spec.dns_names,
+        &spec.email_addresses,
+        &spec.ip_addresses,
+        &spec.uris,
+    );
     let mut seq_body = Vec::new();
 
     // BasicConstraints (critical): SEQUENCE {} (cA defaults to FALSE).
@@ -1190,26 +1273,16 @@ fn build_leaf_extensions(
         ));
     }
 
-    // SubjectAltName (if DNS or IP SANs were supplied)
-    if !dns_names.is_empty() || !ip_addresses.is_empty() {
-        let mut san_body = Vec::new();
-        for dns in dns_names {
-            san_body.extend_from_slice(&der::encode_tlv(TAG_CTX_IMPLICIT_2, dns.as_bytes()));
-        }
-        for ip in ip_addresses {
-            match ip {
-                IpAddr::V4(v4) => {
-                    san_body.extend_from_slice(&der::encode_tlv(TAG_CTX_IMPLICIT_7, &v4.octets()));
-                }
-                IpAddr::V6(v6) => {
-                    san_body.extend_from_slice(&der::encode_tlv(TAG_CTX_IMPLICIT_7, &v6.octets()));
-                }
-            }
-        }
-        let san_val = der::encode_sequence(&san_body);
+    // SubjectAltName (if any SAN was supplied), Go `marshalSANs` order.
+    if !dns_names.is_empty()
+        || !email_addresses.is_empty()
+        || !ip_addresses.is_empty()
+        || !uris.is_empty()
+    {
+        let san_val = der::encode_san_value(dns_names, email_addresses, ip_addresses, uris);
         seq_body.extend_from_slice(&der::encode_extension(
             OID_SUBJECT_ALT_NAME,
-            false,
+            san_critical,
             &san_val,
         ));
     }
@@ -1381,6 +1454,77 @@ mod tests {
         assert_eq!(loaded.key_pkcs8_der(), ca.key_pkcs8_der());
     }
 
+    /// A key file that exists but cannot be read is an error, never "no CA
+    /// yet": only a missing file may lead to bootstrapping a new CA.
+    #[test]
+    fn unreadable_ca_key_is_an_error_not_a_missing_ca() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cert_path = dir.path().join("ca.crt");
+        let key_path = dir.path().join("ca.key");
+        let clock = FixedClock::new(TEST_NOW);
+        let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &clock).expect("gen ca");
+        fs::write(&cert_path, ca.cert_pem()).expect("write ca.crt");
+        assert!(
+            try_load_existing_ca(&cert_path, &key_path)
+                .expect("missing ca.key")
+                .is_none()
+        );
+        fs::create_dir(&key_path).expect("ca.key as a directory");
+        let err = try_load_existing_ca(&cert_path, &key_path)
+            .expect_err("a ca.key that cannot be read must fail");
+        assert_eq!(err.kind(), AuthErrorKind::Io);
+
+        // The same for ca.crt.
+        let cert_dir = dir.path().join("crt-dir");
+        fs::create_dir(&cert_dir).expect("ca.crt as a directory");
+        let err = try_load_existing_ca(&cert_dir, &key_path)
+            .expect_err("a ca.crt that cannot be read must fail");
+        assert_eq!(err.kind(), AuthErrorKind::Io);
+    }
+
+    /// The issuing CA may sign from the first second of its validity.
+    #[test]
+    fn intermediate_can_be_signed_at_the_root_not_before() {
+        let root = ClusterCa::generate(&CaBootstrapConfig::default(), &FixedClock::new(TEST_NOW))
+            .expect("root");
+        let cfg = CaBootstrapConfig {
+            common_name: "rustkube-intermediate".to_owned(),
+            organization: None,
+            ..CaBootstrapConfig::default()
+        };
+        let start = root.not_before_unix();
+        root.sign_intermediate_ca(&cfg, &FixedClock::new(start))
+            .expect("signing at not_before");
+        let err = root
+            .sign_intermediate_ca(&cfg, &FixedClock::new(start - 1))
+            .expect_err("signing before not_before");
+        assert_eq!(err.kind(), AuthErrorKind::ExpiredToken);
+    }
+
+    /// SKI is the first 20 bytes of SHA-256(key) and differs per key, so
+    /// AKI-based issuer selection cannot confuse two CAs.
+    #[test]
+    fn subject_key_identifier_is_a_per_key_digest() {
+        let a = compute_ski(b"key-a");
+        let b = compute_ski(b"key-b");
+        assert_ne!(a, b);
+        assert_eq!(
+            a.as_slice(),
+            digest(&SHA256, b"key-a").as_ref().get(..20).expect("20")
+        );
+    }
+
+    #[test]
+    fn validity_defaults_and_key_usage_bit_positions() {
+        assert_eq!(DEFAULT_CA_VALIDITY_SECS, 315_360_000);
+        assert_eq!(DEFAULT_LEAF_VALIDITY_SECS, 31_536_000);
+        let bits = [
+            KeyUsageBits::DIGITAL_SIGNATURE,
+            KeyUsageBits::CONTENT_COMMITMENT,
+        ];
+        assert_eq!(bits.map(|b| b.0), [1, 2]);
+    }
+
     #[test]
     fn r3a_p2_2_key_usage_bits_maps_all_k8s_csr_usages_and_encodes_canonically() {
         let all = KeyUsageBits::from_csr_usages(&[
@@ -1508,5 +1652,681 @@ mod tests {
                 | KeyUsageBits::KEY_AGREEMENT
                 | KeyUsageBits::DECIPHER_ONLY
         );
+    }
+
+    /// Go `asn1.Marshal(pkix.Name{C: [US], O: [ops dev ""], OU: [b-team
+    /// a&team], CN: alice, SerialNumber: 7}.ToRDNSequence())` (Go 1.27):
+    /// one RDN per attribute, its values sorted by encoded bytes
+    /// (`a&team` is a `UTF8String`, 0x0c, so it sorts first), the empty `O`
+    /// kept.
+    const GO_GROUPED_NAME_HEX: &str = "306c310b300906035504061302555331213007060355040a1300300a06\
+        0355040a1303646576300a060355040a13036f7073311e300d060355040b0c0661267465616d300d060355\
+        040b1306622d7465616d310e300c06035504031305616c696365310a30080603550405130137";
+
+    fn unhex(s: &str) -> Vec<u8> {
+        let nibbles: Vec<u8> = s
+            .chars()
+            .map(|c| u8::try_from(c.to_digit(16).unwrap()).unwrap())
+            .collect();
+        nibbles
+            .chunks_exact(2)
+            .map(|p| (p[0] << 4) | p[1])
+            .collect()
+    }
+
+    /// Signs a request for `subject_der` (with `extensions`) the way the
+    /// `kube-apiserver-client` signer does and parses the certificate.
+    fn sign_request(subject_der: &[u8], extensions: &[Vec<u8>]) -> der::ParsedCertificate {
+        let clock = FixedClock::new(TEST_NOW);
+        let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &clock).expect("gen ca");
+        let g = crate::csr::generate_csr_with_subject_der(subject_der, extensions).unwrap();
+        let parsed = crate::csr::parse_csr_pem_first(g.csr_pem.as_bytes()).unwrap();
+        let spec = LeafCertSpec::from_request(&parsed);
+        let issued = ca.sign_spki(&spec, &parsed.spki_der, &clock).unwrap();
+        der::parse_certificate(&issued.cert_der).unwrap()
+    }
+
+    /// RC16FB-01-H: a request's repeated `O` / `OU` come out grouped as Go
+    /// `pkix.Name.ToRDNSequence` groups them, byte for byte, whether the
+    /// request already grouped them or put each value in its own RDN.
+    #[test]
+    fn rc17_fb01h_request_subject_is_reencoded_like_go() {
+        let go = unhex(GO_GROUPED_NAME_HEX);
+        let orgs = ["ops".to_owned(), "dev".to_owned(), String::new()];
+        let attrs = crate::csr::SubjectAttributes {
+            country: vec!["US".to_owned()],
+            organizational_unit: vec!["b-team".to_owned(), "a&team".to_owned()],
+            serial_number: Some("7".to_owned()),
+            ..crate::csr::SubjectAttributes::default()
+        };
+        assert_eq!(crate::csr::encode_subject_name("alice", &orgs, &attrs), go);
+
+        // The same values, one single-valued RDN each, in request order.
+        let mut ungrouped = Vec::new();
+        for (oid, value) in [
+            (der::OID_COUNTRY, "US"),
+            (der::OID_ORGANIZATION, "ops"),
+            (der::OID_ORGANIZATIONAL_UNIT, "b-team"),
+            (der::OID_ORGANIZATION, "dev"),
+            (der::OID_ORGANIZATION, ""),
+            (der::OID_ORGANIZATIONAL_UNIT, "a&team"),
+            (der::OID_COMMON_NAME, "alice"),
+            (der::OID_SERIAL_NUMBER, "7"),
+        ] {
+            let mut atv = der::encode_oid(oid);
+            atv.extend_from_slice(&der::encode_utf8_string(value));
+            ungrouped.extend_from_slice(&der::encode_set(&der::encode_sequence(&atv)));
+        }
+        let ungrouped = der::encode_sequence(&ungrouped);
+        assert_ne!(ungrouped, go);
+
+        for subject in [&go, &ungrouped] {
+            let cert = sign_request(subject, &[]);
+            assert_eq!(cert.subject_der, go);
+            assert_eq!(cert.subject_orgs, ["", "dev", "ops"]);
+        }
+    }
+
+    /// RC16FB-01-F: with an empty subject the SANs carry the whole identity
+    /// and are critical (RFC 5280 4.2.1.6, Go `buildCertExtensions`); the
+    /// `O`-only control keeps them non-critical.
+    #[test]
+    fn rc17_fb01f_san_is_critical_exactly_when_the_subject_is_empty() {
+        let san = crate::csr::subject_alt_name_extension_all(
+            &[],
+            &[],
+            &[],
+            &["spiffe://cluster.local/ns/rc17/sa/app".to_owned()],
+        );
+        let empty = sign_request(der::EMPTY_NAME_DER, core::slice::from_ref(&san));
+        assert_eq!(empty.subject_der, der::EMPTY_NAME_DER);
+        assert_eq!(empty.uris, ["spiffe://cluster.local/ns/rc17/sa/app"]);
+        assert!(empty.san_is_critical());
+
+        let o_only = crate::csr::encode_subject_name(
+            "",
+            &["rc17-team".to_owned()],
+            &crate::csr::SubjectAttributes::default(),
+        );
+        let control = sign_request(&o_only, &[san]);
+        assert_eq!(control.subject_der, o_only);
+        assert_eq!(control.subject_orgs, ["rc17-team"]);
+        assert!(!control.san_is_critical());
+    }
+
+    /// RC16FB-01-I: a request subject `CN=alice` (`PrintableString`),
+    /// `postalCode=78701` as `NumericString`, `serialNumber` as `INTEGER 7`
+    /// and `OU` as `OCTET STRING`, raw bytes. Go 1.27
+    /// `x509.ParseCertificateRequest` accepts it, keeps the postal code,
+    /// skips the two non-string values, and upstream signs it with
+    /// [`GO_NUMERIC_ISSUED_SUBJECT_HEX`].
+    const RAW_NUMERIC_SUBJECT_HEX: &str = "303a310e300c06035504031305616c696365310e300c060355041112\
+        053738373031310a30080603550405020107310c300a060355040b0403726177";
+    /// Go `asn1.Marshal(csr.Subject.ToRDNSequence())` for
+    /// [`RAW_NUMERIC_SUBJECT_HEX`]: the postal code re-encoded as a
+    /// `PrintableString`.
+    const GO_NUMERIC_ISSUED_SUBJECT_HEX: &str =
+        "3020310e300c060355041113053738373031310e300c06035504031305616c696365";
+
+    /// RC16FB-01-I: request subject attributes are read as Go reads them:
+    /// `NumericString` accepted, non-string values skipped, and a value Go
+    /// refuses fails the whole request; certificate parsing of the issued
+    /// subject is unchanged.
+    #[test]
+    fn rc17_fb01i_request_attributes_decode_like_go() {
+        let raw = unhex(RAW_NUMERIC_SUBJECT_HEX);
+        let g = crate::csr::generate_csr_with_subject_der(&raw, &[]).unwrap();
+        let parsed = crate::csr::parse_csr_pem_first(g.csr_pem.as_bytes()).unwrap();
+        assert_eq!(parsed.subject_cn.as_deref(), Some("alice"));
+        assert_eq!(
+            parsed.subject_attributes,
+            crate::csr::SubjectAttributes {
+                postal_code: vec!["78701".to_owned()],
+                ..crate::csr::SubjectAttributes::default()
+            }
+        );
+        let cert = sign_request(&raw, &[]);
+        assert_eq!(cert.subject_der, unhex(GO_NUMERIC_ISSUED_SUBJECT_HEX));
+        assert_eq!(cert.subject_cn.as_deref(), Some("alice"));
+        assert_eq!(
+            der::parse_name_attributes(&cert.subject_der)
+                .unwrap()
+                .postal_code,
+            ["78701"]
+        );
+
+        // Go refuses `78a01` as a NumericString, and with it the whole
+        // request: so does create validation, and the request never parses
+        // for signing.
+        let bad_subject =
+            one_attribute_subject(der::OID_POSTAL_CODE, der::TAG_NUMERIC_STRING, b"78a01");
+        let g = crate::csr::generate_csr_with_subject_der(&bad_subject, &[]).unwrap();
+        assert!(crate::csr::verify_pkcs10_pem(g.csr_pem.as_bytes()).is_err());
+        assert!(crate::csr::parse_csr_pem_first(g.csr_pem.as_bytes()).is_err());
+    }
+
+    /// `SEQUENCE { SET { SEQUENCE { oid, tag value } } }`.
+    fn one_attribute_subject(oid: &[u8], tag: u8, value: &[u8]) -> Vec<u8> {
+        let mut atv = der::encode_oid(oid);
+        atv.extend_from_slice(&der::encode_tlv(tag, value));
+        der::encode_sequence(&der::encode_set(&der::encode_sequence(&atv)))
+    }
+
+    /// What upstream v1.37.3's Go (1.26.11) `x509.ParseCertificateRequest`
+    /// (`encoding/asn1` into `pkix.RDNSequence`) makes of one subject
+    /// attribute value.
+    #[derive(Debug, PartialEq, Eq)]
+    enum GoReads {
+        /// Accepted as this string.
+        Text(&'static str),
+        /// Accepted, not a string: skipped by `FillFromRDNSequence`.
+        Skipped,
+        /// The whole request refused.
+        Refused,
+    }
+
+    /// `(attribute OID, value tag, value, what Go makes of it)`, each
+    /// recorded from Go 1.26.11 `x509.ParseCertificateRequest` of a request
+    /// carrying that one attribute (Go 1.27, whose parser moved to
+    /// cryptobyte, differs only in refusing fractional `GeneralizedTime`
+    /// seconds).
+    const GO_CASES: &[(&[u8], u8, &[u8], GoReads)] = {
+        use GoReads::{Refused, Skipped, Text};
+        &[
+            (der::OID_ORGANIZATIONAL_UNIT, 0x12, b"78701", Text("78701")),
+            (der::OID_POSTAL_CODE, 0x12, b"78701", Text("78701")),
+            (der::OID_POSTAL_CODE, 0x12, b"78a01", Refused),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x13, b"a@b", Refused),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x13, b"a*b&", Text("a*b&")),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x0c, &[0xff], Refused),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x14, &[0xe9], Text("\u{e9}")),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x16, b"caf\xe9", Refused),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x1e, &[0x00, 0x61], Text("a")),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x1e,
+                &[0x00, 0x61, 0x00],
+                Refused,
+            ),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x1e, &[0xd8, 0x00], Refused),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x1e,
+                &[0x00, 0x61, 0x00, 0x00],
+                Text("a"),
+            ),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x1e, &[0xff, 0xfe], Refused),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x1e, &[0xfd, 0xd0], Refused),
+            (der::OID_SERIAL_NUMBER, 0x02, &[0x07], Skipped),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x02, &[0x00, 0x07], Refused),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x02, &[0xff, 0x80], Refused),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x02, &[], Refused),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x02,
+                &[1, 2, 3, 4, 5, 6, 7, 8],
+                Skipped,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x02,
+                &[1, 2, 3, 4, 5, 6, 7, 8, 9],
+                Refused,
+            ),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x03, &[0x00], Skipped),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x03, &[0x01], Refused),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x03, &[0x07, 0x80], Skipped),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x03, &[0x07, 0x81], Refused),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x03, &[0x08, 0xff], Refused),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x03, &[], Refused),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x06, &[0x2a, 0x03], Skipped),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x06, &[], Refused),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x06,
+                &[0x2a, 0x80, 0x01],
+                Refused,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x06,
+                &[0x2a, 0xff, 0xff, 0xff, 0xff, 0x7f],
+                Refused,
+            ),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x06, &[0x2a, 0x81], Refused),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x06,
+                &[0x8f, 0xff, 0xff, 0xff, 0x7f],
+                Refused,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x06,
+                &[0x87, 0xff, 0xff, 0xff, 0x7f],
+                Skipped,
+            ),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x17, b"2601010000Z", Skipped),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x17,
+                b"260101000000Z",
+                Skipped,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x17,
+                b"260101000000+0000",
+                Refused,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x17,
+                b"260101000000-0000",
+                Refused,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x17,
+                b"260101000000+0130",
+                Skipped,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x17,
+                b"260230000000Z",
+                Refused,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x17,
+                b"000229000000Z",
+                Skipped,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x17,
+                b"690229000000Z",
+                Refused,
+            ),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x17, b"2601012400Z", Refused),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x17,
+                b"260101000060Z",
+                Refused,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x17,
+                b"260101000000+2400",
+                Skipped,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x17,
+                b"260101000000+2401",
+                Skipped,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x17,
+                b"260101000000+2500",
+                Refused,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x17,
+                b"260101000000+0060",
+                Refused,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x17,
+                b"2601010000+0100",
+                Skipped,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x17,
+                b"260101000000.5Z",
+                Refused,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x18,
+                b"20260101000000Z",
+                Skipped,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x18,
+                b"20260101000000.5Z",
+                Skipped,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x18,
+                b"20260101000000.123456789Z",
+                Skipped,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x18,
+                b"20260101000000.000000001Z",
+                Skipped,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x18,
+                b"20260101000000.5+0100",
+                Skipped,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x18,
+                b"20260101000000.50Z",
+                Refused,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x18,
+                b"20260101000000.0Z",
+                Refused,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x18,
+                b"20260101000000.Z",
+                Refused,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x18,
+                b"20260101000000.1234567891Z",
+                Refused,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x18,
+                b"20260101000000.5",
+                Refused,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x18,
+                b"20260101000000,5Z",
+                Refused,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x18,
+                b"202601010000Z",
+                Refused,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x18,
+                b"21000229000000Z",
+                Refused,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x18,
+                b"20000229000000-2359",
+                Skipped,
+            ),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x01, &[0xff], Skipped),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x01, &[0x00], Skipped),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x01, &[0x01], Refused),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x01, &[0x00, 0x00], Refused),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x01, &[], Refused),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x05, &[], Skipped),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x05, &[0x00], Skipped),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x04, b"raw", Skipped),
+            (der::OID_ORGANIZATIONAL_UNIT, 0xa0, b"x", Skipped),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x30, &[], Skipped),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x2c,
+                &[0x0c, 0x01, 0x61],
+                Skipped,
+            ),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x80, &[0x01], Skipped),
+            (der::OID_COMMON_NAME, 0x12, b"123", Text("123")),
+            (der::OID_COMMON_NAME, 0x02, &[0x07], Skipped),
+            (der::OID_COMMON_NAME, 0x13, b"a@b", Refused),
+            (der::OID_ORGANIZATION, 0x12, b"42", Text("42")),
+            (der::OID_ORGANIZATION, 0x04, b"o", Skipped),
+            (der::OID_ORGANIZATION, 0x0c, &[0xff], Refused),
+        ]
+    };
+
+    /// `CN=alice` as Go `pkix.Name.ToRDNSequence` encodes it: the subject
+    /// Go issues when every other attribute is dropped.
+    const CN_ALICE_NAME_DER: &[u8] = &[
+        0x30, 0x10, 0x31, 0x0e, 0x30, 0x0c, 0x06, 0x03, 0x55, 0x04, 0x03, 0x13, 0x05, b'a', b'l',
+        b'i', b'c', b'e',
+    ];
+
+    /// `(attribute type OID contents, whole value element, Go accepts)` in a
+    /// subject that also carries `CN=alice` (`UTF8String`), each recorded
+    /// from Go 1.26.11 `x509.ParseCertificateRequest` (`encoding/asn1`): an
+    /// invalid attribute type OID (known or not) or a malformed
+    /// high-tag-number identifier refuses the request; a valid
+    /// high-tag-number, constructed or non-universal value is not decoded
+    /// and its attribute is dropped (under `O` too), so the issued subject
+    /// is `CN=alice` alone.
+    const GO_TYPE_AND_IDENTIFIER_CASES: &[(&[u8], &[u8], bool)] = &[
+        // Attribute types.
+        (&[0x80, 0x01], &[0x0c, 0x01, 0x61], false),
+        (&[], &[0x0c, 0x01, 0x61], false),
+        (&[0x55, 0x84], &[0x0c, 0x01, 0x61], false),
+        (&[0x55, 0x80, 0x04, 0x0a], &[0x0c, 0x01, 0x61], false),
+        (&[0x8f, 0xff, 0xff, 0xff, 0x7f], &[0x0c, 0x01, 0x61], false),
+        (
+            &[0x2a, 0x88, 0x80, 0x80, 0x80, 0x00],
+            &[0x0c, 0x01, 0x61],
+            false,
+        ),
+        (
+            &[0x2a, 0x87, 0xff, 0xff, 0xff, 0x7f],
+            &[0x0c, 0x01, 0x61],
+            true,
+        ),
+        // Value identifiers.
+        (&[0x55, 0x04, 0x0b], &[0x5f, 0x21, 0x01, 0x41], true),
+        (&[0x55, 0x04, 0x0b], &[0x1f, 0x21, 0x01, 0x41], true),
+        (&[0x55, 0x04, 0x0b], &[0x9f, 0x21, 0x01, 0x41], true),
+        (&[0x55, 0x04, 0x0b], &[0x3f, 0x21, 0x00], true),
+        (&[0x55, 0x04, 0x0b], &[0x1f, 0x81, 0x00, 0x01, 0x41], true),
+        (
+            &[0x55, 0x04, 0x0b],
+            &[0x1f, 0x87, 0xff, 0xff, 0xff, 0x7f, 0x01, 0x41],
+            true,
+        ),
+        (&[0x55, 0x04, 0x0b], &[0x5e, 0x01, 0x41], true),
+        (&[0x55, 0x04, 0x03], &[0x1f, 0x21, 0x01, 0x41], true),
+        (
+            &[0x55, 0x04, 0x0a],
+            &[0x1f, 0x81, 0x00, 0x03, b'a', b'b', b'c'],
+            true,
+        ),
+        (&[0x55, 0x04, 0x0b], &[0x1f, 0x80, 0x21, 0x01, 0x41], false),
+        (&[0x55, 0x04, 0x0b], &[0x1f, 0x1e, 0x01, 0x41], false),
+        (
+            &[0x55, 0x04, 0x0b],
+            &[0x1f, 0x8f, 0x80, 0x80, 0x80, 0x00, 0x01, 0x41],
+            false,
+        ),
+        (&[0x55, 0x04, 0x0b], &[0x1f, 0x21, 0x81], false),
+        (&[0x55, 0x04, 0x0b], &[0x1f, 0x21, 0x82, 0x00, 0x01], false),
+    ];
+
+    /// RC16FB-01-I: a request subject keeping an ordinary `CN=alice` beside
+    /// an invalid attribute type OID or a malformed identifier is refused at
+    /// create (with Go's parse error) and never parsed for signing; beside a
+    /// valid high-tag-number or other undecoded value it is accepted, the
+    /// value is no `O` (no group), and the certificate's subject is exactly
+    /// Go's `CN=alice` ([`GO_TYPE_AND_IDENTIFIER_CASES`]).
+    #[test]
+    fn rc17_fb01i_attribute_types_and_identifiers_match_go_parse() {
+        for (oid, element, accepted) in GO_TYPE_AND_IDENTIFIER_CASES {
+            let case = format!("type {oid:02x?} value {element:02x?}");
+            let mut cn = der::encode_oid(der::OID_COMMON_NAME);
+            cn.extend_from_slice(&der::encode_utf8_string("alice"));
+            let mut atv = der::encode_tlv(der::TAG_OID, oid);
+            atv.extend_from_slice(element);
+            let mut rdns = der::encode_set(&der::encode_sequence(&cn));
+            rdns.extend_from_slice(&der::encode_set(&der::encode_sequence(&atv)));
+            let subject = der::encode_sequence(&rdns);
+            let g = crate::csr::generate_csr_with_subject_der(&subject, &[]).unwrap();
+            let pem = g.csr_pem.as_bytes();
+            let created = crate::csr::verify_pkcs10_pem(pem);
+            let parsed = crate::csr::parse_csr_pem_first(pem);
+            if !accepted {
+                assert!(created.is_err(), "{case}: create must refuse");
+                assert!(parsed.is_err(), "{case}: never parsed for signing");
+                continue;
+            }
+            created.unwrap_or_else(|e| panic!("{case}: create refused: {e}"));
+            let parsed = parsed.unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(parsed.subject_cn.as_deref(), Some("alice"), "{case}");
+            assert!(parsed.subject_orgs.is_empty(), "{case}: no group");
+            let cert = sign_request(&subject, &[]);
+            assert_eq!(cert.subject_der, CN_ALICE_NAME_DER, "{case}");
+            assert!(cert.subject_orgs.is_empty(), "{case}");
+        }
+        // Go's parse errors, as upstream's create validation reports them.
+        for (oid, go) in [
+            (
+                &[0x55, 0x80, 0x04, 0x0a][..],
+                "asn1: syntax error: integer is not minimally encoded",
+            ),
+            (
+                &[0x55, 0x84][..],
+                "asn1: syntax error: truncated base 128 integer",
+            ),
+        ] {
+            let mut cn = der::encode_oid(der::OID_COMMON_NAME);
+            cn.extend_from_slice(&der::encode_utf8_string("alice"));
+            let mut atv = der::encode_tlv(der::TAG_OID, oid);
+            atv.extend_from_slice(&[0x0c, 0x01, 0x61]);
+            let mut rdns = der::encode_set(&der::encode_sequence(&cn));
+            rdns.extend_from_slice(&der::encode_set(&der::encode_sequence(&atv)));
+            let g = crate::csr::generate_csr_with_subject_der(&der::encode_sequence(&rdns), &[])
+                .unwrap();
+            let e = crate::csr::verify_pkcs10_pem(g.csr_pem.as_bytes()).unwrap_err();
+            assert!(e.to_string().contains(go), "{e}");
+        }
+        // The restriction checks see the subject after the drop, as Go's:
+        // a high-tag `O` beside `O=system:nodes` leaves exactly
+        // `[system:nodes]`; alone it leaves no group.
+        let high_tag_o = [0x1f, 0x81, 0x00, 0x03, b'a', b'b', b'c'];
+        let rdn = |oid: &[u8], element: &[u8]| {
+            let mut atv = der::encode_tlv(der::TAG_OID, oid);
+            atv.extend_from_slice(element);
+            der::encode_set(&der::encode_sequence(&atv))
+        };
+        let node_cn = der::encode_tlv(0x13, b"system:node:n1");
+        let nodes = der::encode_tlv(0x13, b"system:nodes");
+        let usages = ["client auth".to_owned(), "digital signature".to_owned()];
+        for (with_nodes, want) in [(true, Ok("n1")), (false, Err(()))] {
+            let mut rdns = rdn(der::OID_COMMON_NAME, &node_cn);
+            if with_nodes {
+                rdns.extend_from_slice(&rdn(der::OID_ORGANIZATION, &nodes));
+            }
+            rdns.extend_from_slice(&rdn(der::OID_ORGANIZATION, &high_tag_o));
+            let subject = der::encode_sequence(&rdns);
+            let g = crate::csr::generate_csr_with_subject_der(&subject, &[]).unwrap();
+            let parsed = crate::csr::parse_csr_pem_first(g.csr_pem.as_bytes()).unwrap();
+            let expected: &[&str] = if with_nodes { &["system:nodes"] } else { &[] };
+            assert_eq!(parsed.subject_orgs, expected);
+            assert_eq!(
+                crate::csr::validate_kubelet_client_csr(&parsed, &usages).map_err(|e| {
+                    assert!(!e.is_empty());
+                }),
+                want
+            );
+        }
+    }
+
+    /// RC16FB-01-I: every attribute value of a request subject (`CN` and `O`
+    /// included) is read as Go 1.26.11 reads it, case by case as recorded from
+    /// `x509.ParseCertificateRequest` of a request carrying that one
+    /// attribute: create validation refuses exactly the requests Go
+    /// refuses, the signer never parses them, and an accepted one keeps the
+    /// string values and skips the others.
+    #[test]
+    fn rc17_fb01i_request_values_match_go_parse() {
+        use GoReads::{Refused, Text};
+        for (oid, tag, value, want) in GO_CASES {
+            let case = format!("oid {oid:02x?} tag 0x{tag:02x} value {value:02x?}");
+            let subject = one_attribute_subject(oid, *tag, value);
+            let g = crate::csr::generate_csr_with_subject_der(&subject, &[]).unwrap();
+            let pem = g.csr_pem.as_bytes();
+            let created = crate::csr::verify_pkcs10_pem(pem);
+            let parsed = crate::csr::parse_csr_pem_first(pem);
+            if *want == Refused {
+                assert!(created.is_err(), "{case}: create must refuse");
+                assert!(parsed.is_err(), "{case}: never parsed for signing");
+                continue;
+            }
+            created.unwrap_or_else(|e| panic!("{case}: create refused: {e}"));
+            let parsed = parsed.unwrap_or_else(|e| panic!("{case}: {e}"));
+            let a = &parsed.subject_attributes;
+            let got: Vec<String> = match *oid {
+                o if o == der::OID_COMMON_NAME => parsed.subject_cn.clone().into_iter().collect(),
+                o if o == der::OID_ORGANIZATION => parsed.subject_orgs.clone(),
+                o if o == der::OID_ORGANIZATIONAL_UNIT => a.organizational_unit.clone(),
+                o if o == der::OID_POSTAL_CODE => a.postal_code.clone(),
+                _ => a.serial_number.clone().into_iter().collect(),
+            };
+            let expected: Vec<String> = match want {
+                Text(t) => vec![(*t).to_owned()],
+                _ => Vec::new(),
+            };
+            assert_eq!(got, expected, "{case}");
+            let cert = sign_request(&subject, &[]);
+            assert_eq!(cert.subject_cn, parsed.subject_cn, "{case}");
+            assert_eq!(cert.subject_orgs, parsed.subject_orgs, "{case}");
+        }
+    }
+
+    /// RC16FB-01-K: Go issues a request's IPv4-mapped IPv6 SAN as 4 bytes
+    /// and its URI SAN with a lowercase scheme. Go 1.27 SAN value of
+    /// `CreateCertificate` for `::ffff:10.0.0.7` and
+    /// `SPIFFE://cluster.local/ns/a`.
+    #[test]
+    fn rc17_fb01k_request_ip_and_uri_sans_normalize_like_go() {
+        const GO_SAN_HEX: &str = "302387040a000007861b7370696666653a2f2f636c75737465722e6c6f\
+            63616c2f6e732f61";
+        let mapped: IpAddr = "::ffff:10.0.0.7".parse().unwrap();
+        let san = crate::csr::subject_alt_name_extension_all(
+            &[],
+            &[],
+            &[mapped],
+            &["SPIFFE://cluster.local/ns/a".to_owned()],
+        );
+        let cert = sign_request(der::EMPTY_NAME_DER, &[san]);
+        let v4: IpAddr = "10.0.0.7".parse().unwrap();
+        assert_eq!(cert.ip_addresses, [v4]);
+        assert_eq!(cert.uris, ["spiffe://cluster.local/ns/a"]);
+        assert_eq!(
+            der::encode_san_value(&[], &[], &cert.ip_addresses, &cert.uris),
+            unhex(GO_SAN_HEX)
+        );
+
+        // Other leaves keep the address as given.
+        let clock = FixedClock::new(TEST_NOW);
+        let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &clock).unwrap();
+        let leaf = ca
+            .sign_leaf(
+                &LeafCertSpec::server("svc", vec!["svc".to_owned()], vec![mapped]),
+                &clock,
+            )
+            .unwrap();
+        let parsed = der::parse_certificate(&leaf.cert_der).unwrap();
+        assert_eq!(parsed.ip_addresses, [mapped]);
     }
 }

@@ -37,6 +37,7 @@
 
 mod addons;
 pub mod admission_sync;
+mod apiserver_leases;
 pub mod audit;
 pub mod authz;
 pub mod bootstrap;
@@ -60,13 +61,21 @@ pub mod ha_server;
 pub mod ha_voter;
 pub mod heap_trim;
 pub mod history;
+pub mod host_shutdown;
 mod https;
+pub mod kubelet_configz;
 pub mod kubelet_env;
+pub mod lb;
 mod lease_fence;
 pub mod log;
+// Split into its own crate (compiles in parallel with rk-apiserver);
+// `crate::managed_rt::…` paths stay valid.
 #[cfg(unix)]
-pub mod managed_rt;
+pub use rustkube_server_managed_rt as managed_rt;
 pub mod mvcc_stats;
+#[cfg(target_os = "linux")]
+pub mod netpol_addon;
+pub mod netpol_gate;
 pub mod node_config;
 pub mod node_graph;
 pub mod node_ipam;
@@ -74,21 +83,27 @@ pub mod node_metrics;
 pub mod node_network;
 mod node_proxy;
 pub mod node_role;
-mod node_stream;
+// Split into its own crate so it compiles in parallel with rk-apiserver;
+// `crate::node_stream::…` paths stay valid.
+use rustkube_server_node_stream as node_stream;
 pub mod pki;
+pub mod pod_cidr_migration;
 pub mod pod_masq;
+pub mod pod_overlay;
 #[cfg(unix)]
 pub mod proxy_owner;
 pub mod rbac_migration;
 pub mod redact;
 pub mod reseal;
 mod restore_gate;
+pub use restore_gate::IMPORT_PENDING_FILE;
 pub mod rlimit;
 mod scrape;
 pub mod server;
 pub mod storage_protection;
 pub mod store;
 pub mod store_repair;
+mod vap_schema;
 pub mod volume_controllers;
 
 #[cfg(target_os = "linux")]

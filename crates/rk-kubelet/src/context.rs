@@ -526,6 +526,9 @@ pub(crate) struct Shared<E: KubeletEnv> {
     /// Recently finished UIDs (bounded): late informer events never respawn them.
     pub(crate) finished: Mutex<std::collections::VecDeque<String>>,
     pub(crate) deps: Deps<E>,
+    /// The node's health inputs (shared with the status loop): workers read
+    /// [`crate::node::HealthSnapshot::pod_network_holds`] before a CNI `ADD`.
+    pub(crate) health: Arc<crate::node::NodeHealth>,
     pub(crate) config: KubeletConfig,
     pub(crate) ctx: RequestContext,
     pub(crate) recorder: EventRecorder<E::Client>,
@@ -535,6 +538,14 @@ pub(crate) struct Shared<E: KubeletEnv> {
     pub(crate) registry: PodRegistry,
     /// Admission against node allocatable + in-place resize allocations.
     pub(crate) alloc: crate::allocation::AllocationManager,
+    /// Device-plugin allocations (`None` without device plugins).
+    pub(crate) devices: Option<crate::devices::DeviceManager>,
+    /// The device-plugin service, run while the runtime can create device
+    /// nodes (`None` without device plugins).
+    pub(crate) device_switch: Option<std::sync::Arc<crate::devices::PluginSwitch>>,
+    /// Without device plugins: the resources served before, reported 0/0
+    /// ([`crate::devices::DeviceManager::former_node_resources`]).
+    pub(crate) former_devices: Vec<(String, usize, usize)>,
     /// Node-pressure eviction.
     pub(crate) eviction: crate::eviction::EvictionManager,
     /// `hostUsers: false` ID ranges.
@@ -556,6 +567,13 @@ pub(crate) struct Shared<E: KubeletEnv> {
     /// has persisted the ownership records (the GC roots); image GC holds
     /// it EXCLUSIVELY across collecting its roots and sweeping the store.
     pub(crate) image_gc_gate: tokio::sync::RwLock<()>,
+    /// The host runs `AppArmor` (F-286; detected once at kubelet start
+    /// unless [`KubeletConfig::apparmor_enabled`] says).
+    pub(crate) apparmor_host: bool,
+    /// Graceful node shutdown: admission gate + pending terminations.
+    pub(crate) node_shutdown: crate::node_shutdown::ShutdownGate,
+    /// The drain / rejoin cordon this node wants ([`crate::node_drain`]).
+    pub(crate) drain_cordon: crate::node_drain::CordonSlot,
     /// Persisted eviction decisions (survive kubelet restarts).
     pub(crate) eviction_ckpt: crate::eviction_checkpoint::EvictionCheckpoint,
     /// Count of API-less teardowns where CNI `DEL` was skipped because neither
@@ -571,6 +589,16 @@ pub(crate) struct Shared<E: KubeletEnv> {
     pub(crate) runtime_class_cache: RuntimeClassCache,
     /// `true` once event-driven PLEG (`PodRuntime::take_events`) is active.
     pub(crate) pleg_active: AtomicBool,
+}
+
+impl<E: KubeletEnv> Shared<E> {
+    /// Forgets `uid`'s device allocations (`true` when there are none left
+    /// to forget or the checkpoint write succeeded).
+    pub(crate) fn release_devices(&self, uid: &str) -> bool {
+        self.devices
+            .as_ref()
+            .is_none_or(|d| d.remove_pod(uid).is_ok())
+    }
 }
 
 impl<E: KubeletEnv> Shared<E> {

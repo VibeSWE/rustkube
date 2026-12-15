@@ -44,6 +44,20 @@ pub fn is_valid_dns_domain(s: &str) -> bool {
         })
 }
 
+/// F-138: the one cluster-domain spelling a server publishes and every
+/// kubelet (embedded or `rustkube agent`) renders: [`is_valid_dns_domain`]
+/// grammar (the server's `--cluster-domain` rule), surrounding whitespace
+/// and one trailing dot dropped, ASCII-lowercased (DNS names are case
+/// insensitive). `None`: not a valid domain.
+#[must_use]
+pub fn normalize_cluster_domain(s: &str) -> Option<String> {
+    let d = s.trim();
+    if !is_valid_dns_domain(d) {
+        return None;
+    }
+    Some(d.strip_suffix('.').unwrap_or(d).to_ascii_lowercase())
+}
+
 /// `true` for a resolver option name (`ndots`, `edns0`, `single-request-reopen`, ...).
 fn is_valid_option_name(s: &str) -> bool {
     !s.is_empty()
@@ -416,12 +430,15 @@ pub fn render_pod_hosts(
          fe00::2\tip6-allrouters\n",
     );
 
-    let hostname = if pod.spec.hostname.is_empty() {
-        pod.metadata.name.as_str()
-    } else {
-        pod.spec.hostname.as_str()
+    // Upstream `GeneratePodHostNameAndDomain`: a `hostnameOverride` is the
+    // hostname and the pod has no domain (no FQDN entry).
+    let (hostname, subdomain) = match pod.spec.hostname_override.as_deref() {
+        Some(o) => (o, ""),
+        None if pod.spec.hostname.is_empty() => {
+            (pod.metadata.name.as_str(), pod.spec.subdomain.as_str())
+        }
+        None => (pod.spec.hostname.as_str(), pod.spec.subdomain.as_str()),
     };
-    let subdomain = pod.spec.subdomain.as_str();
     let ns = if pod.metadata.namespace.is_empty() {
         "default"
     } else {
@@ -485,6 +502,25 @@ fn push_host_aliases(out: &mut String, pod: &v1::Pod) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cluster_domain_spellings_normalize_to_one() {
+        for (input, want) in [
+            ("cluster.local", "cluster.local"),
+            ("k8s.example.", "k8s.example"),
+            ("K8s.Example", "k8s.example"),
+            (" corp_zone.Internal. ", "corp_zone.internal"),
+        ] {
+            assert_eq!(
+                normalize_cluster_domain(input).as_deref(),
+                Some(want),
+                "{input:?}"
+            );
+        }
+        for bad in ["", ".", "a..b", "-a.b", "a b", "a\nsearch evil", "x.."] {
+            assert_eq!(normalize_cluster_domain(bad), None, "{bad:?}");
+        }
+    }
+
     use super::*;
 
     fn pod_in(ns: &str, policy: &str) -> v1::Pod {
@@ -768,6 +804,25 @@ mod tests {
         ] {
             assert!(!is_valid_dns_domain(bad), "{bad:?}");
         }
+    }
+
+    /// Upstream `GeneratePodHostNameAndDomain`: `hostnameOverride` wins
+    /// over `hostname` and drops the subdomain FQDN.
+    #[test]
+    fn render_pod_hosts_uses_the_hostname_override_without_a_domain() {
+        let mut pod = pod_in("prod", "ClusterFirst");
+        pod.metadata.name = "web-0".to_owned();
+        pod.spec.hostname = "custom-host".to_owned();
+        pod.spec.subdomain = "headless".to_owned();
+        pod.spec.hostname_override = Some("override-host".to_owned());
+        let rendered = render_pod_hosts(&pod, &["10.244.0.5".to_owned()], &kubelet_cfg(), None)
+            .expect("managed hosts");
+        assert!(
+            rendered.contains("10.244.0.5\toverride-host\n"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("custom-host"), "{rendered}");
+        assert!(!rendered.contains("headless"), "{rendered}");
     }
 
     #[test]

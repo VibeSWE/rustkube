@@ -925,3 +925,88 @@ fn typed_render_matches_wire_render() {
     }
     assert!(typed > 0 && bailed > 0, "typed={typed} bailed={bailed}");
 }
+
+/// Reference hash via full `String` render + `fnv32a` + `safe_encode_string`.
+fn reference_compute_hash(template: &PodTemplateSpec, collision_count: Option<i32>) -> String {
+    let mut dump = String::new();
+    render(template, &mut dump);
+    let cc = collision_count.map(|c| {
+        let [b0, b1, b2, b3] = c.to_le_bytes();
+        [b0, b1, b2, b3, 0, 0, 0, 0]
+    });
+    let h = match &cc {
+        Some(bytes) => crate::util::fnv32a(&[dump.as_bytes(), bytes]),
+        None => crate::util::fnv32a(&[dump.as_bytes()]),
+    };
+    crate::util::safe_encode_string(&h.to_string())
+}
+
+/// Streaming `compute_hash` (both typed and wire-fallback paths) produces the
+/// exact same hash string as buffering `render` into a `String` and hashing
+/// with `fnv32a` + `safe_encode_string`.
+#[test]
+fn streaming_compute_hash_matches_buffered_reference() {
+    let ccs = [None, Some(0), Some(1), Some(-1), Some(i32::MAX)];
+    for c in golden() {
+        let name = c["name"].as_str().unwrap();
+        let t = decode(&c["template"]);
+        for cc in ccs {
+            assert_eq!(
+                compute_hash(&t, cc),
+                reference_compute_hash(&t, cc),
+                "{name} cc={cc:?}"
+            );
+        }
+    }
+
+    // Wire-fallback (`FieldsV1`) path.
+    let mut managed = PodTemplateSpec::default();
+    managed
+        .metadata
+        .managed_fields
+        .push(rk_api_meta::ManagedFieldsEntry {
+            fields_v1: Some(rk_api_meta::FieldsV1::new(
+                br#"{"f:z":{},"f:a":"hello"}"#.to_vec(),
+            )),
+            ..rk_api_meta::ManagedFieldsEntry::default()
+        });
+    for cc in ccs {
+        assert_eq!(
+            compute_hash(&managed, cc),
+            reference_compute_hash(&managed, cc),
+            "managedFields cc={cc:?}"
+        );
+    }
+
+    // Randomized templates exercising both typed and wire-fallback paths.
+    for seed in 1..=256_u64 {
+        let mut t = PodTemplateSpec::default();
+        t.accept_mut(&mut Fill::new(seed));
+        for cc in [None, Some(0), Some(7)] {
+            assert_eq!(
+                compute_hash(&t, cc),
+                reference_compute_hash(&t, cc),
+                "seed={seed} cc={cc:?}"
+            );
+        }
+    }
+
+    // `safe_encode_u32` boundary equivalence.
+    for v in [
+        0_u32,
+        1,
+        9,
+        10,
+        99,
+        1_000_000,
+        u32::try_from(i32::MAX).unwrap(),
+        u32::MAX - 1,
+        u32::MAX,
+    ] {
+        assert_eq!(
+            crate::util::safe_encode_u32(v),
+            crate::util::safe_encode_string(&v.to_string()),
+            "safe_encode_u32({v})"
+        );
+    }
+}

@@ -5,17 +5,25 @@
 //! replicated `Compact`, a batch, a delete and a `resourceVersion`-stamped value, then a WAL
 //! tail written after the checkpoint.
 //!
-//! * **Upgrade (N -> N+1):** this build opens the committed bytes and serves every key, value,
-//!   revision and version, then keeps writing to the same directory.
-//! * **Rollback (N+1 -> N):** this build reproduces the committed bytes exactly
-//!   ([`golden_v2_bytes_are_reproduced_by_this_build`]), so the binary that wrote the fixture
-//!   reads whatever this one writes. A deliberate format change fails that test: bump the
-//!   format version (`rk_wal::FORMAT_VERSION` / `CHECKPOINT_VERSION`), keep reading `v2/`, and
-//!   add a fixture for the new version.
+//! `v2-minor1/` is the same history written by this build: WAL minor revision 1
+//! (`rk_wal::MINOR_ZEROED`, recycled slots cleared before reuse). `v2/` stays as the rc16
+//! (minor 0) fixture.
+//!
+//! * **Upgrade (N -> N+1):** this build opens the committed `v2/` bytes and serves every key,
+//!   value, revision and version, then keeps writing to the same directory.
+//! * **Rollback (N+1 -> N):** this build reproduces `v2-minor1/` exactly
+//!   ([`golden_v2_bytes_are_reproduced_by_this_build`]), and `v2-minor1/` differs from `v2/`
+//!   only where a minor-0 reader looks past
+//!   ([`minor1_differs_from_v2_only_where_a_minor0_reader_looks_past`]): a segment header's
+//!   minor byte and CRC, and bytes that are zero in `v2-minor1/` (cleared
+//!   leftovers of a recycled slot, or the header of a compacted segment retired early). The
+//!   binary that wrote `v2/` therefore reads whatever this one writes. A deliberate format
+//!   change fails these tests: bump the format version (`rk_wal::FORMAT_VERSION` /
+//!   `CHECKPOINT_VERSION`), keep reading the old fixtures, and add one for the new version.
 //! * **Unknown future versions** fail closed with [`ErrorKind::UnsupportedFormat`] and leave
 //!   every file byte-identical (nothing pruned, scrubbed or written).
 //!
-//! Regenerate (only together with a format version bump):
+//! Regenerate `v2-minor1/` (only together with a format version or minor bump):
 //! `RK_REGEN_FORMAT_GOLDEN=1 cargo test -p rk-raft-store --test linux_e2e format_golden`.
 
 use std::collections::BTreeMap;
@@ -30,8 +38,15 @@ use super::{block_on, committed, wal_cfg};
 const SEGMENT_LEN: u64 = 16 * 1024;
 const SLOTS: u32 = 4;
 
-fn fixture_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/format_golden/v2")
+/// The rc16 fixture (WAL minor 0): read by the upgrade and refusal tests.
+const V2: &str = "v2";
+/// The fixture this build writes byte-for-byte (WAL minor 1).
+const V2_MINOR1: &str = "v2-minor1";
+
+fn fixture_dir(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/format_golden")
+        .join(name)
 }
 
 /// Every regular, non-hidden file under `root/{wal,ckpt}`, by relative path (lock files are
@@ -57,12 +72,17 @@ fn snapshot_files(root: &Path) -> BTreeMap<String, Vec<u8>> {
 
 /// A fresh copy of the committed fixture under `CARGO_TARGET_TMPDIR`.
 fn fixture_copy(name: &str) -> PathBuf {
+    fixture_copy_of(V2, name)
+}
+
+/// A fresh copy of the committed fixture `fixture` under `CARGO_TARGET_TMPDIR`.
+fn fixture_copy_of(fixture: &str, name: &str) -> PathBuf {
     let root = super::test_dir(name);
-    let files = snapshot_files(&fixture_dir());
+    let files = snapshot_files(&fixture_dir(fixture));
     assert!(
         files.keys().any(|k| k.starts_with("wal/")) && files.keys().any(|k| k.starts_with("ckpt/")),
         "missing committed fixture under {}: {:?}",
-        fixture_dir().display(),
+        fixture_dir(fixture).display(),
         files.keys().collect::<Vec<_>>()
     );
     for sub in ["wal", "ckpt"] {
@@ -159,7 +179,7 @@ fn regenerate_when_requested() {
     }
     let root = super::test_dir("format-golden-regen");
     generate(&root);
-    let dst = fixture_dir();
+    let dst = fixture_dir(V2_MINOR1);
     drop(fs::remove_dir_all(&dst));
     for (rel, bytes) in snapshot_files(&root) {
         let path = dst.join(&rel);
@@ -174,17 +194,17 @@ fn golden_v2_bytes_are_reproduced_by_this_build() {
     let root = super::test_dir("format-golden-repro");
     generate(&root);
     let fresh = snapshot_files(&root);
-    let golden = snapshot_files(&fixture_dir());
+    let golden = snapshot_files(&fixture_dir(V2_MINOR1));
     assert_eq!(
         fresh.keys().collect::<Vec<_>>(),
         golden.keys().collect::<Vec<_>>(),
-        "file set differs from the committed v2 fixture"
+        "file set differs from the committed v2-minor1 fixture"
     );
     for (name, bytes) in &golden {
         assert!(
             fresh[name] == *bytes,
-            "{name}: this build no longer writes on-disk format v2 byte-for-byte; bump the \
-             format version and keep reading the committed v2 fixture (module docs)"
+            "{name}: this build no longer writes on-disk format v2 (minor 1) byte-for-byte; \
+             bump the format version and keep reading the committed fixtures (module docs)"
         );
     }
     // Recycled ring + checkpoint + post-checkpoint tail: the fixture exercises all of them.
@@ -390,18 +410,80 @@ fn future_wal_segment_version_refuses_and_keeps_every_file() {
     );
 }
 
-#[test]
-fn compatible_minor_wal_revision_opens_with_every_object() {
-    let root = fixture_copy("format-golden-wal-minor");
+/// Sets the minor byte of every segment header under `root/wal` to `minor` (resealed).
+fn set_wal_minor(root: &Path, minor: u8) {
     for ent in fs::read_dir(root.join("wal")).unwrap() {
         let p = ent.unwrap().path();
         let mut b = fs::read(&p).unwrap();
         if b[..4] == *b"RKWS" {
-            b[5] = 1;
+            b[5] = minor;
             reseal_segment(&mut b);
             fs::write(&p, &b).unwrap();
         }
     }
+}
+
+/// A later additive minor revision (which keeps the zero-initialised promise of minor 1)
+/// still opens and serves every object.
+#[test]
+fn compatible_minor_wal_revision_opens_with_every_object() {
+    let root = fixture_copy_of(V2_MINOR1, "format-golden-wal-minor");
+    set_wal_minor(&root, rk_wal::FORMAT_MINOR + 1);
+    let store = open(&root).unwrap();
+    assert_eq!(entries(&store).len(), 10);
+    store.shutdown();
+    drop(store);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// Rollback proof for the minor-1 revision: every byte where `v2-minor1/` differs from the
+/// rc16 `v2/` fixture is either a segment header's minor byte or CRC (the header otherwise
+/// identical) or zero in `v2-minor1/` (a cleared leftover, or a retired compacted segment's
+/// header). A minor-0 reader ignores the minor byte and stops at zeros exactly where it stops
+/// at a previous life's frames, so it recovers the same log; the checkpoint is identical.
+#[test]
+fn minor1_differs_from_v2_only_where_a_minor0_reader_looks_past() {
+    let old = snapshot_files(&fixture_dir(V2));
+    let new = snapshot_files(&fixture_dir(V2_MINOR1));
+    assert_eq!(
+        old.keys().collect::<Vec<_>>(),
+        new.keys().collect::<Vec<_>>()
+    );
+    let mut cleared = 0usize;
+    for (name, o) in &old {
+        let n = &new[name];
+        assert_eq!(o.len(), n.len(), "{name}: length");
+        if name.starts_with("ckpt/") {
+            assert!(o == n, "{name}: checkpoint bytes differ");
+            continue;
+        }
+        let header_same_but_minor = o[..4] == *b"RKWS"
+            && n[..4] == *b"RKWS"
+            && o[..5] == n[..5]
+            && o[6..48] == n[6..48]
+            && o[52..rk_wal::BLOCK] == n[52..rk_wal::BLOCK];
+        for (i, (a, b)) in o.iter().zip(n).enumerate() {
+            if a == b {
+                continue;
+            }
+            let minor_or_crc = header_same_but_minor && (i == 5 || (48..52).contains(&i));
+            assert!(
+                minor_or_crc || *b == 0,
+                "{name}: byte {i} is {b:#04x} in v2-minor1 but {a:#04x} in v2"
+            );
+            cleared += usize::from(!minor_or_crc);
+        }
+    }
+    // The fixture recycles slots, so some leftovers were cleared.
+    assert!(cleared > 0, "no recycled slot was cleared");
+}
+
+/// The minor-1 fixture recovers under the minor-0 rule too (headers rewritten to minor 0):
+/// this build's legacy path, the closest in-tree stand-in for an rc16 reader.
+#[test]
+fn minor1_fixture_opens_under_the_minor0_rule() {
+    let root = fixture_copy_of(V2_MINOR1, "format-golden-minor1-as-minor0");
+    set_wal_minor(&root, 0);
     let store = open(&root).unwrap();
     assert_eq!(entries(&store).len(), 10);
     store.shutdown();

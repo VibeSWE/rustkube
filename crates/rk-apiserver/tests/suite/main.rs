@@ -13,6 +13,11 @@
 //! * [`compat`] — all 7 upstream golden transcripts + `K8sModelOracle`
 //!   differential sweep over `MvccCacher` and `SimKvStore`.
 //! * [`semantics`] — REST-level v1.37 semantics.
+//! * [`prop_api_semantics`] — seeded DST sweeps: writes and dry-run against
+//!   a model, paginated selector lists as one snapshot, concurrent patches.
+//! * [`patch_retry`] — F-297: a PATCH without a resourceVersion precondition
+//!   re-applies itself to the latest object after lost write races (bounded
+//!   by the request deadline); pinned / replaced objects still fail.
 //! * [`loopback`] — in-process `RkClient`.
 //! * [`http`] — hyper HTTP/1.1 + HTTP/2 (+ TLS / mTLS) end-to-end.
 //! * [`pod_certificate`] — `PodCertificateRequest` proof of possession,
@@ -151,12 +156,15 @@ mod dra_r4;
 mod dra_r5;
 mod dra_smp;
 mod dra_taint_rules;
+mod evictions_w5b;
 mod flowcontrol;
 mod http;
 mod list_delete_p2;
 mod loopback;
+mod patch_retry;
 mod pod_certificate;
 mod pod_subresources;
+mod prop_api_semantics;
 mod r3;
 mod r4;
 mod r5;
@@ -164,9 +172,14 @@ mod r6;
 mod r7;
 mod semantics;
 mod served_r2;
+mod smp_restore_errors;
 mod ssa;
 mod ssa_r1;
 mod ssa_r2;
 mod storage_version_migrations;
+#[path = "../../src/test_cert.rs"]
+mod test_cert;
+mod test_cmd_parity;
 mod watch_parity;
+mod write_retry;
 mod x509_conn_cache;

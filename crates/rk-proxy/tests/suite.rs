@@ -1930,7 +1930,9 @@ async fn r3_p2_6_graceful_shutdown_propagates_final_flush_error() {
 
 #[tokio::test]
 async fn r4_p1_3_p1_5_p1_8_udp_conntrack_failure_advances_nft_baseline_when_endpoint_returns() {
-    use rk_proxy_nft::{FakeConntrackCleaner, NftError, NftErrorKind, SetElemData};
+    use rk_proxy_nft::{
+        CtEntry, CtTuple, FakeConntrackCleaner, NFPROTO_IPV4, NftError, NftErrorKind, SetElemData,
+    };
 
     let mock = MockClient::with_format(ContentFormat::Protobuf);
     let udp_svc = ServiceResource(build_service(
@@ -2011,12 +2013,47 @@ async fn r4_p1_3_p1_5_p1_8_udp_conntrack_failure_advances_nft_baseline_when_endp
             .expect("sync timeout")
     );
 
-    // Step 1: `{A, B} -> {A}` succeeds in nftables while conntrack eviction FAILS!
-    cleaner.inject_error(NftError::new(
-        NftErrorKind::Io,
-        "ctnetlink",
-        "transient ct eviction failure",
-    ));
+    // Live sessions through the VIP to A, B and C.
+    let flow = |client: u8, backend: u8| {
+        let ip = |o: [u8; 4]| IpAddr::V4(Ipv4Addr::from(o));
+        let (cl, vip, be) = (
+            ip([10, 244, 2, client]),
+            ip([10, 96, 55, 1]),
+            ip([10, 244, 1, backend]),
+        );
+        CtEntry {
+            family: NFPROTO_IPV4,
+            orig: CtTuple {
+                src_ip: cl,
+                dst_ip: vip,
+                proto: 17,
+                src_port: 4000,
+                dst_port: 53,
+            },
+            reply: CtTuple {
+                src_ip: be,
+                dst_ip: cl,
+                proto: 17,
+                src_port: 5353,
+                dst_port: 4000,
+            },
+            id: None,
+        }
+    };
+    let (flow_a, flow_b, flow_c) = (flow(1, 10), flow(2, 11), flow(3, 12));
+    for f in [flow_a, flow_b, flow_c] {
+        cleaner.insert_entry(f);
+    }
+
+    // Step 1: `{A, B, C} -> {A}` succeeds in nftables while conntrack cleanup FAILS!
+    let fail = || {
+        NftError::new(
+            NftErrorKind::Io,
+            "ctnetlink",
+            "transient ct cleanup failure",
+        )
+    };
+    cleaner.inject_reconcile_error(fail());
     let eps_a = make_udp_eps("3", &["10.244.1.10"]);
     assert!(
         eps_watch_tx.push_event(ClientWatchEvent::Modified(encode_raw(
@@ -2049,9 +2086,9 @@ async fn r4_p1_3_p1_5_p1_8_udp_conntrack_failure_advances_nft_baseline_when_endp
 
     // Step 2: BEFORE the 250ms retry fires, `{A, B}` returns (restoring `B` while `C` stays removed)!
     // Because controller advanced its committed baseline to `{A}`, diff(`{A}`, `{A, B}`) MUST
-    // re-add `B` in nftables (moving back to `svc_vmap_v4` with 2 backends) AND drain the
-    // pending UDP conntrack eviction queue cleanly (evicting still-removed `C` while skipping
-    // the stale queued eviction for restored `B`!).
+    // re-add `B` in nftables (moving back to `svc_vmap_v4` with 2 backends) AND retry the
+    // owed UDP conntrack cleanup against that latest state (deleting still-removed `C`'s
+    // flow while keeping restored `B`'s).
     let eps_ab_back = make_udp_eps("4", &["10.244.1.10", "10.244.1.11"]);
     assert!(
         eps_watch_tx.push_event(ClientWatchEvent::Modified(encode_raw(
@@ -2078,10 +2115,7 @@ async fn r4_p1_3_p1_5_p1_8_udp_conntrack_failure_advances_nft_baseline_when_endp
                             && s.elements.values().any(|v| v == &want_b)
                     })
             });
-        let evicted_c = cleaner
-            .evicted()
-            .iter()
-            .any(|t| t.backend_ip == IpAddr::V4(Ipv4Addr::new(10, 244, 1, 12)));
+        let evicted_c = !cleaner.entries().contains(&flow_c);
         if has_both_in_nft && evicted_c {
             break;
         }
@@ -2091,12 +2125,10 @@ async fn r4_p1_3_p1_5_p1_8_udp_conntrack_failure_advances_nft_baseline_when_endp
         );
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
-    assert!(
-        !cleaner
-            .evicted()
-            .iter()
-            .any(|t| t.backend_ip == IpAddr::V4(Ipv4Addr::new(10, 244, 1, 11))),
-        "restored backend B must NOT be evicted by stale delayed eviction"
+    assert_eq!(
+        cleaner.entries(),
+        vec![flow_a, flow_b],
+        "restored backend B's flow must NOT be deleted by the delayed cleanup"
     );
 
     handle.shutdown();
@@ -2892,24 +2924,28 @@ async fn p1_1_post_commit_cleanup_error_still_syncs_bpf_before_propagating() {
     use rk_proxy_ebpf::{
         BackendVal, BpfPod, EbpfConfig, HybridDataplane, InMemoryBpfMaps, MapKind, NetnsScope,
     };
-    use rk_proxy_nft::{
-        ConntrackCleaner, NftError, NftErrorKind, UdpConntrackEviction, UdpSourceClassifier,
-    };
+    use rk_proxy_nft::{ConntrackCleaner, NftError, NftErrorKind, UdpStaleFilter};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct AlwaysFailCleaner(Arc<AtomicUsize>);
+    /// Fails every UDP cleanup after the initial sync's, with no spacing
+    /// between cleanups.
+    struct AlwaysFailCleaner(Arc<AtomicUsize>, usize);
     impl ConntrackCleaner for AlwaysFailCleaner {
-        fn evict_udp_endpoints(
-            &mut self,
-            _removed: &[UdpConntrackEviction],
-            _classifier: &UdpSourceClassifier,
-        ) -> Result<usize, NftError> {
+        fn reconcile_udp(&mut self, _filter: &UdpStaleFilter) -> Result<usize, NftError> {
+            self.1 += 1;
+            if self.1 == 1 {
+                return Ok(0);
+            }
             self.0.fetch_add(1, Ordering::SeqCst);
             Err(NftError::new(
                 NftErrorKind::Io,
                 "conntrack",
                 "injected persistent post-commit cleanup failure",
             ))
+        }
+
+        fn min_reconcile_interval(&self) -> Duration {
+            Duration::ZERO
         }
     }
 
@@ -2996,7 +3032,7 @@ async fn p1_1_post_commit_cleanup_error_still_syncs_bpf_before_propagating() {
         .with_retry_backoff(Duration::from_millis(25), Duration::from_millis(100));
     let controller = ProxyController::new(cfg, Arc::clone(&backend))
         .expect("controller")
-        .with_conntrack_cleaner(AlwaysFailCleaner(Arc::clone(&cleaner_calls)))
+        .with_conntrack_cleaner(AlwaysFailCleaner(Arc::clone(&cleaner_calls), 0))
         .with_fast_path(HybridDataplane::from_load(Ok(maps.clone()), ebpf_cfg));
     let handle = controller.handle();
 
@@ -3180,7 +3216,6 @@ fn informer_cache_corpus() -> (
 /// at 87613e85: `list_all()` (one `Vec<Arc<_>>` each) followed by a deep clone
 /// of every cached Service and EndpointSlice before compiling.
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn probe_reconcile_lister_compile_allocations() {
     let (cfg, svc_cache, eps_cache) = informer_cache_corpus();
     let (n, state) = count_allocs(|| {
@@ -3191,7 +3226,10 @@ fn probe_reconcile_lister_compile_allocations() {
         ProxyState::from_snapshots(&cfg, &svcs, &slices)
     });
     assert!(state.service_count() >= 45);
-    const LISTER_COMPILE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    // RC16FC-07-R3-2: +2 per UDP rule (7 here) for its serving set.
+    // RC16FC-07-R9: +1 per UDP slice (7 here) formatting it into the UDP
+    // cleanup-trigger digest.
+    const LISTER_COMPILE_ALLOCS_BUDGET: usize = 2_150;
     assert!(
         n <= LISTER_COMPILE_ALLOCS_BUDGET,
         "LISTER_COMPILE_ALLOCS measured {n}"
@@ -3202,7 +3240,6 @@ fn probe_reconcile_lister_compile_allocations() {
 /// `list_all()` then `from_snapshot_refs` over the cached `Arc`s, with no deep
 /// clone; the result must equal `from_snapshots` over owned copies.
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn probe_reconcile_lister_refs_compile_allocations() {
     let (cfg, svc_cache, eps_cache) = informer_cache_corpus();
     let (n, state) = count_allocs(|| {
@@ -3216,7 +3253,10 @@ fn probe_reconcile_lister_refs_compile_allocations() {
     });
     let (services, slices) = build_43_service_homelab_corpus();
     assert_eq!(state, ProxyState::from_snapshots(&cfg, &services, &slices));
-    const LISTER_REFS_COMPILE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    // RC16FC-07-R3-2: +2 per UDP rule (7 here) for its serving set.
+    // RC16FC-07-R9: +1 per UDP slice (7 here) formatting it into the UDP
+    // cleanup-trigger digest.
+    const LISTER_REFS_COMPILE_ALLOCS_BUDGET: usize = 1_030;
     assert!(
         n <= LISTER_REFS_COMPILE_ALLOCS_BUDGET,
         "LISTER_REFS_COMPILE_ALLOCS measured {n}"
@@ -3225,13 +3265,15 @@ fn probe_reconcile_lister_refs_compile_allocations() {
 
 /// `ProxyState::from_snapshots` alone over owned snapshots (model compile cost).
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn probe_model_compile_allocations() {
     let cfg = ProxyConfig::for_node("node-1");
     let (services, slices) = build_43_service_homelab_corpus();
     let (n, state) = count_allocs(|| ProxyState::from_snapshots(&cfg, &services, &slices));
     assert!(state.service_count() >= 45);
-    const MODEL_COMPILE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    // RC16FC-07-R3-2: +2 per UDP rule (7 here) for its serving set.
+    // RC16FC-07-R9: +1 per UDP slice (7 here) formatting it into the UDP
+    // cleanup-trigger digest.
+    const MODEL_COMPILE_ALLOCS_BUDGET: usize = 1_028;
     assert!(
         n <= MODEL_COMPILE_ALLOCS_BUDGET,
         "MODEL_COMPILE_ALLOCS measured {n}"
@@ -3242,14 +3284,14 @@ fn probe_model_compile_allocations() {
 /// the target to the blocking apply task (`initial_sync` did the same for
 /// `sync_full`).
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn probe_reconcile_target_clone_allocations() {
     let cfg = ProxyConfig::for_node("node-1");
     let (services, slices) = build_43_service_homelab_corpus();
     let state = ProxyState::from_snapshots(&cfg, &services, &slices);
     let (n, cloned) = count_allocs(|| state.clone());
     assert_eq!(cloned, state);
-    const TARGET_CLONE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    // RC16FC-07-R3-2: +1 per UDP rule (7 here) for its serving set.
+    const TARGET_CLONE_ALLOCS_BUDGET: usize = 735;
     assert!(
         n <= TARGET_CLONE_ALLOCS_BUDGET,
         "TARGET_CLONE_ALLOCS measured {n}"
@@ -3258,7 +3300,6 @@ fn probe_reconcile_target_clone_allocations() {
 
 /// `diff` for a one-endpoint EndpointSlice change in the 43-Service corpus.
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn probe_model_diff_allocations() {
     let cfg = ProxyConfig::for_node("node-1");
     let (services, mut slices) = build_43_service_homelab_corpus();
@@ -3277,7 +3318,7 @@ fn probe_model_diff_allocations() {
     let new = ProxyState::from_snapshots(&cfg, &services, &slices);
     let (n, delta) = count_allocs(|| diff(&old, &new));
     assert_eq!(delta.touched_service_count(), 1);
-    const DIFF_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const DIFF_ALLOCS_BUDGET: usize = 26;
     assert!(n <= DIFF_ALLOCS_BUDGET, "DIFF_ALLOCS measured {n}");
 }
 
@@ -3668,9 +3709,7 @@ fn golden_rules_and_nft_ops_digest() {
             .expect("applier")
             .with_owner_marker(format!("{OWNER_MARKER_PREFIX}golden").into_bytes())
             .expect("owner marker")
-            .with_conntrack_cleaner(cleaner.clone())
-            .with_node_port_addr_discoverer(|_| Ok(Vec::new()))
-            .with_local_route_discoverer(|| Ok(Vec::new()));
+            .with_conntrack_cleaner(cleaner.clone());
 
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut prev = ProxyState::empty(cfg.clone());
@@ -3701,7 +3740,8 @@ fn golden_rules_and_nft_ops_digest() {
             h = fnv1a64(h, format!("{:?}\n", batch.transaction.ops).as_bytes());
         }
         seen_batches = history.len();
-        h = fnv1a64(h, format!("{:?}\n", cleaner.evicted()).as_bytes());
+        let cleanups = cleaner.reconciles().len();
+        h = fnv1a64(h, format!("{cleanups:?}\n").as_bytes());
         prev = next;
     }
     assert!(
@@ -3710,4 +3750,478 @@ fn golden_rules_and_nft_ops_digest() {
     );
     const GOLDEN: u64 = 0; // owner pins from 87613e85
     assert_eq!(h, GOLDEN, "proxy rules + nft ops golden digest = {h:#018x}");
+}
+
+mod netpol_controller {
+    //! The NetworkPolicy controller end to end over mock informers and the
+    //! in-memory `nf_tables` fake.
+
+    use super::*;
+    use rk_api_core::{Namespace, Node, Pod, PodIP};
+    use rk_api_networking::NetworkPolicy;
+    use rk_proxy::rk_netpol_nft::{MAP_INGRESS, NETPOL_OWNER_PREFIX, NETPOL_TABLE, SET_KNOWN};
+    use rk_proxy::{
+        NamespaceResource, NetpolController, NetpolControllerConfig, NetworkPolicyResource,
+        NodeResource, PodResource,
+    };
+    use rk_proxy_nft::{NftBackend, NftTransaction};
+
+    fn meta(ns: &str, name: &str, labels: &[(&str, &str)]) -> ObjectMeta {
+        ObjectMeta {
+            namespace: ns.to_owned(),
+            name: name.to_owned(),
+            resource_version: "1".to_owned(),
+            uid: format!("uid-{ns}-{name}"),
+            labels: Some(
+                labels
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
+            ),
+            ..ObjectMeta::default()
+        }
+    }
+
+    fn pod(name: &str, node: &str, ip: &str) -> PodResource {
+        let mut p = Pod {
+            metadata: meta("x", name, &[("pod", name)]),
+            ..Pod::default()
+        };
+        p.spec.node_name = node.to_owned();
+        p.status.phase = "Running".to_owned();
+        p.status.pod_ip = ip.to_owned();
+        p.status.pod_ips = vec![PodIP { ip: ip.to_owned() }];
+        PodResource(p)
+    }
+
+    fn deny_a() -> NetworkPolicyResource {
+        let mut np = NetworkPolicy {
+            metadata: meta("x", "deny-a", &[]),
+            ..NetworkPolicy::default()
+        };
+        np.spec.pod_selector.match_labels =
+            Some([("pod".to_owned(), "a".to_owned())].into_iter().collect());
+        np.spec.policy_types = vec!["Ingress".to_owned()];
+        NetworkPolicyResource(np)
+    }
+
+    fn table_view(b: &FakeNftBackend) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let st = b.state_snapshot();
+        let Some(t) = st.tables.get(&(NFPROTO_INET, NETPOL_TABLE.to_owned())) else {
+            return (Vec::new(), Vec::new());
+        };
+        let keys = |set: &str| t.sets[set].elements.keys().cloned().collect::<Vec<_>>();
+        (keys(SET_KNOWN[0]), keys(MAP_INGRESS[0]))
+    }
+
+    struct Running {
+        backend: Arc<FakeNftBackend>,
+        handle: rk_proxy::NetpolHandle,
+        metrics: &'static ProxyMetrics,
+        shutdown: ShutdownController,
+        task: tokio::task::JoinHandle<Result<(), rk_proxy::ProxyError>>,
+        np_tx: MockWatchHandle,
+        keep: Vec<MockWatchHandle>,
+    }
+
+    /// A synced controller on `node-1` enforcing `deny-a` over pods a, b
+    /// (local) and c (remote).
+    async fn start(resync: Duration) -> Running {
+        start_with(resync, Duration::from_secs(10)).await
+    }
+
+    /// [`start`] with the retry ceiling (also the stale-object reclaim
+    /// period, F-247) set to `retry_max`.
+    async fn start_with(resync: Duration, retry_max: Duration) -> Running {
+        let mock = MockClient::with_format(ContentFormat::Protobuf);
+        let mut node = Node {
+            metadata: meta("", "node-1", &[]),
+            ..Node::default()
+        };
+        node.spec.pod_cidrs = vec!["10.244.0.0/16".to_owned()];
+        let ns = NamespaceResource(Namespace {
+            metadata: meta("", "x", &[("kubernetes.io/metadata.name", "x")]),
+            ..Namespace::default()
+        });
+        let np = deny_a();
+        let objs: Vec<(ObjectRef, RawObject)> = vec![
+            (
+                np.object_ref().expect("object ref"),
+                encode_raw(&np, ContentFormat::Protobuf),
+            ),
+            (
+                ns.object_ref().expect("object ref"),
+                encode_raw(&ns, ContentFormat::Protobuf),
+            ),
+            {
+                let n = NodeResource(node);
+                (
+                    n.object_ref().expect("object ref"),
+                    encode_raw(&n, ContentFormat::Protobuf),
+                )
+            },
+        ];
+        for (r, o) in objs {
+            mock.seed_object(&r, o).expect("seed");
+        }
+        for p in [
+            pod("a", "node-1", "10.244.0.10"),
+            pod("b", "node-1", "10.244.0.11"),
+            pod("c", "node-2", "10.244.1.10"),
+        ] {
+            mock.seed_object(
+                &p.object_ref().expect("object ref"),
+                encode_raw(&p, ContentFormat::Protobuf),
+            )
+            .expect("seed pod");
+        }
+        let client = RoutingMockClient::new(mock);
+        let (np_tx, np_rx) = MockWatchStream::pair();
+        client.enqueue_watch_for("networkpolicies", np_rx);
+        let mut keep = Vec::new();
+        for r in ["pods", "namespaces", "nodes"] {
+            let (tx, rx) = MockWatchStream::pair();
+            client.enqueue_watch_for(r, rx);
+            keep.push(tx);
+        }
+        let factory = Arc::new(SharedInformerFactory::new(client));
+        let backend = Arc::new(FakeNftBackend::new());
+        let mut cfg = NetpolControllerConfig::for_node("node-1");
+        cfg.debounce = Duration::from_millis(10);
+        cfg.resync_interval = resync;
+        cfg.retry_max = retry_max;
+        cfg.extra_gate_cidrs =
+            vec![rk_proxy::rk_netpol::Cidr::parse("10.244.0.0/16").expect("cidr")];
+        let marker = format!("{NETPOL_OWNER_PREFIX}node-1").into_bytes();
+        let metrics: &'static ProxyMetrics = Box::leak(Box::new(ProxyMetrics::new()));
+        let ctl = NetpolController::new(cfg, Arc::clone(&backend), marker)
+            .expect("controller")
+            .with_metrics(metrics);
+        let handle = ctl.handle();
+        let shutdown = ShutdownController::new();
+        let (f, sig) = (Arc::clone(&factory), shutdown.signal());
+        let task = tokio::spawn(async move { ctl.run(&f, sig).await });
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), handle.wait_synced())
+                .await
+                .expect("sync timeout")
+        );
+        Running {
+            backend,
+            handle,
+            metrics,
+            shutdown,
+            task,
+            np_tx,
+            keep,
+        }
+    }
+
+    #[tokio::test]
+    async fn programs_local_pods_and_follows_policy_deletion() {
+        let Running {
+            backend,
+            handle,
+            metrics,
+            shutdown,
+            task,
+            np_tx,
+            keep,
+        } = start(Duration::ZERO).await;
+        // x/a is isolated; every pod IP (the remote one too) is known.
+        let (known, ing) = table_view(&backend);
+        assert_eq!(known.len(), 3);
+        assert_eq!(ing, vec![vec![10, 244, 0, 10]]);
+        assert_eq!(handle.stats().isolated_pods, 1);
+        assert!(!metrics.network_policy_sync_duration_seconds.is_empty());
+        assert_eq!(metrics.network_policy_degraded.get(), 0);
+
+        let mut gone = deny_a();
+        gone.0.metadata.resource_version = "2".to_owned();
+        assert!(np_tx.push_event(ClientWatchEvent::Deleted(encode_raw(
+            &gone,
+            ContentFormat::Protobuf
+        ))));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        // The last policy is gone: rules and the fail-closed gate both clear.
+        while table_view(&backend) != (Vec::new(), Vec::new()) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "policy deletion not applied"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        shutdown.shutdown();
+        task.await.expect("join").expect("clean exit");
+        // Fail-closed: shutdown leaves the table in place.
+        assert!(
+            backend
+                .state_snapshot()
+                .tables
+                .contains_key(&(NFPROTO_INET, NETPOL_TABLE.to_owned()))
+        );
+        drop(keep);
+    }
+
+    /// F-191: a failed sync (here a transient I/O error on the periodic
+    /// resync) is published with its reason on the degraded watch the node's
+    /// `NetworkPolicyDegraded` condition follows, and cleared by the retry.
+    #[tokio::test]
+    async fn degraded_watch_reports_a_failed_sync_until_the_retry_succeeds() {
+        let Running {
+            backend,
+            handle,
+            shutdown,
+            task,
+            np_tx,
+            keep,
+            ..
+        } = start(Duration::from_millis(300)).await;
+        let mut rx = handle.degraded_watch();
+        assert_eq!(
+            *rx.borrow_and_update(),
+            None,
+            "healthy after the first sync"
+        );
+        // Transient and not a genid conflict (EBUSY would be retried inside
+        // the applier and never surface).
+        backend.inject_error(rk_proxy_nft::NftError::new(
+            rk_proxy_nft::NftErrorKind::Io,
+            "netpol cutover",
+            "injected io failure",
+        ));
+        let failed = tokio::time::timeout(Duration::from_secs(5), rx.wait_for(Option::is_some))
+            .await
+            .expect("degraded not reported")
+            .expect("controller alive")
+            .clone()
+            .expect("some");
+        assert!(
+            failed.contains("NetworkPolicy sync failed") && failed.contains("injected io failure"),
+            "{failed}"
+        );
+        tokio::time::timeout(Duration::from_secs(5), rx.wait_for(Option::is_none))
+            .await
+            .expect("degraded not cleared by the retry")
+            .expect("controller alive");
+        assert!(!handle.stats().degraded);
+        shutdown.shutdown();
+        task.await.expect("join").expect("clean exit");
+        drop((np_tx, keep));
+    }
+
+    /// F-247: a cleanup that fails after a successful cutover leaves stale
+    /// per-generation objects. They are published on the stale-objects
+    /// watch (not as degraded: enforcement is unaffected) and reclaimed by
+    /// the controller's retry while nothing else changes.
+    #[tokio::test]
+    async fn stale_objects_are_surfaced_and_reclaimed_while_nothing_changes() {
+        let Running {
+            backend,
+            handle,
+            shutdown,
+            task,
+            np_tx,
+            keep,
+            ..
+        } = start_with(Duration::ZERO, Duration::from_millis(200)).await;
+        let mut rx = handle.stale_objects_watch();
+        assert_eq!(
+            *rx.borrow_and_update(),
+            0,
+            "nothing stale after the first sync"
+        );
+        // Deleting the last policy: the allow-all generation's only batch is
+        // its cutover; the cleanup of the deny generation after it fails.
+        backend.inject_error_after(
+            1,
+            rk_proxy_nft::NftError::new(
+                rk_proxy_nft::NftErrorKind::Io,
+                "netpol cleanup",
+                "injected io failure",
+            ),
+        );
+        let mut gone = deny_a();
+        gone.0.metadata.resource_version = "2".to_owned();
+        assert!(np_tx.push_event(ClientWatchEvent::Deleted(encode_raw(
+            &gone,
+            ContentFormat::Protobuf
+        ))));
+        let stale = *tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|n| *n > 0))
+            .await
+            .expect("stale objects a failed cleanup left must be surfaced on the watch")
+            .expect("controller alive");
+        assert!(stale > 0);
+        assert_eq!(
+            *handle.degraded_watch().borrow(),
+            None,
+            "stale objects are not a sync failure"
+        );
+        tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|n| *n == 0))
+            .await
+            .expect("the controller's retry must reclaim the stale objects")
+            .expect("controller alive");
+        assert_eq!(handle.stats().stale_objects, 0);
+        let st = backend.state_snapshot();
+        let t = &st.tables[&(NFPROTO_INET, NETPOL_TABLE.to_owned())];
+        assert!(
+            t.chains
+                .keys()
+                .chain(t.sets.keys())
+                .all(|n| rk_proxy::rk_netpol_nft::render::generation_of(n).is_none()),
+            "every per-generation object reclaimed: {:?}",
+            t.chains.keys().collect::<Vec<_>>()
+        );
+        shutdown.shutdown();
+        task.await.expect("join").expect("clean exit");
+        drop(keep);
+    }
+
+    /// An unmet node precondition is reported with its reason from the start.
+    #[tokio::test]
+    async fn degraded_watch_carries_the_precondition_reason() {
+        let backend = Arc::new(FakeNftBackend::new());
+        let marker = format!("{NETPOL_OWNER_PREFIX}node-1").into_bytes();
+        let ctl =
+            NetpolController::new(NetpolControllerConfig::for_node("node-1"), backend, marker)
+                .expect("controller")
+                .with_precondition_reason(Some("br_netfilter is not loaded".to_owned()));
+        let rx = ctl.handle().degraded_watch();
+        assert_eq!(rx.borrow().as_deref(), Some("br_netfilter is not loaded"));
+        let off = ctl.with_precondition_failure(false);
+        assert_eq!(*off.handle().degraded_watch().borrow(), None);
+    }
+
+    /// Kernel drift (a known set flushed by hand, which while a policy exists
+    /// drops every pod) is repaired by the periodic resync even though no
+    /// object changed.
+    #[tokio::test]
+    async fn periodic_resync_repairs_a_flushed_known_set() {
+        let resync = Duration::from_millis(300);
+        let Running {
+            backend,
+            handle,
+            shutdown,
+            task,
+            metrics,
+            np_tx,
+            keep,
+        } = start(resync).await;
+        let before = table_view(&backend);
+        assert_eq!(before.0.len(), 3);
+        let generation = handle.stats().generation;
+        let programs = metrics
+            .network_policy_program_duration_seconds
+            .snapshot()
+            .count;
+        let latencies = metrics
+            .network_policy_sync_duration_seconds
+            .snapshot()
+            .count;
+        let mut flush = NftTransaction::new();
+        for set in [SET_KNOWN[0], MAP_INGRESS[0]] {
+            flush.push(NftOp::FlushSet {
+                family: NFPROTO_INET,
+                table: Arc::from(NETPOL_TABLE),
+                set: set.to_owned(),
+            });
+        }
+        backend.apply_transaction(&flush).expect("flush");
+        assert_eq!(table_view(&backend), (Vec::new(), Vec::new()));
+        let started = tokio::time::Instant::now();
+        while table_view(&backend) != before {
+            assert!(
+                started.elapsed() < resync * 3,
+                "flushed sets not repaired within the resync interval"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let stats = handle.stats();
+        assert!(stats.generation > generation, "{stats:?}");
+        assert!(stats.repairs >= 1, "{stats:?}");
+        assert_eq!(stats.syncs, 1, "a repair is not a policy change: {stats:?}");
+        // The repair's cost is visible; it is not a change-latency sample.
+        assert!(
+            metrics
+                .network_policy_program_duration_seconds
+                .snapshot()
+                .count
+                > programs
+        );
+        assert_eq!(
+            metrics
+                .network_policy_sync_duration_seconds
+                .snapshot()
+                .count,
+            latencies
+        );
+        shutdown.shutdown();
+        task.await.expect("join").expect("clean exit");
+        drop((np_tx, keep));
+    }
+
+    /// Steady pod churn (a write every third of the interval) must not starve
+    /// drift repair: every write is a full program, so a set flushed mid-churn
+    /// is back within one interval (fleet scale: writes every 20 s, 60 s).
+    #[tokio::test]
+    async fn drift_is_repaired_under_steady_pod_churn() {
+        let resync = Duration::from_millis(600);
+        let Running {
+            backend,
+            handle,
+            shutdown,
+            task,
+            np_tx,
+            keep,
+            ..
+        } = start(resync).await;
+        let pods = keep.first().expect("pod watch");
+        let mut flushed_at = None;
+        let mut repaired = None;
+        for i in 0..9u8 {
+            let p = pod(
+                &format!("churn-{i}"),
+                "node-2",
+                &format!("10.244.1.{}", 100 + i),
+            );
+            assert!(pods.push_event(ClientWatchEvent::Added(encode_raw(
+                &p,
+                ContentFormat::Protobuf
+            ))));
+            if i == 3 {
+                let mut flush = NftTransaction::new();
+                flush.push(NftOp::FlushSet {
+                    family: NFPROTO_INET,
+                    table: Arc::from(NETPOL_TABLE),
+                    set: SET_KNOWN[0].to_owned(),
+                });
+                backend.apply_transaction(&flush).expect("flush");
+                flushed_at = Some(tokio::time::Instant::now());
+            }
+            let tick = tokio::time::Instant::now() + resync / 3;
+            while tokio::time::Instant::now() < tick {
+                if let (Some(at), None) = (flushed_at, repaired) {
+                    if table_view(&backend).0.contains(&vec![10, 244, 0, 10]) {
+                        repaired = Some(at.elapsed());
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        let took = repaired.expect("known set never repaired under churn");
+        assert!(took <= resync * 2, "repair took {took:?} under churn");
+        // Every pod, the churned ones too, is known at the end.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while table_view(&backend).0.len() != 12 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{:?}",
+                handle.stats()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        shutdown.shutdown();
+        task.await.expect("join").expect("clean exit");
+        drop((np_tx, keep));
+    }
 }

@@ -7,8 +7,9 @@
 //!    client cert CN=kube-apiserver-kubelet-client (client CA)
 //!    verifies this endpoint's serving cert against the cluster CA + node IP SAN
 //!    and that its subject is system:node:<this node>
-//!                                 │ authn: X.509 client cert chained to the client CA
-//!                                 │ authz: SubjectAccessReview (nodes/<subresource>, this node)
+//!                                 │ authn: X.509 client cert chained to the client CA,
+//!                                 │        else a bearer token (TokenReview, cached)
+//!                                 │ authz: SubjectAccessReview (nodes/<subresource>, this node, cached)
 //!                                 ▼
 //!  rustkube_server_single::node_kubelet_server (the SAME handlers as the embedded node)
 //! ```
@@ -40,17 +41,19 @@
 //!   static `--kubeconfig` client credential): new handshakes get the new
 //!   pair, established streams keep theirs. Failures retry with backoff; the
 //!   old certificate keeps serving until it expires.
-//! * **Never unauthenticated.** Only an X.509 client certificate chaining to
-//!   the CLIENT CA authenticates (bearer tokens are refused: there is no
-//!   TokenReview here): `--client-ca-file`, else (bootstrap-token mode only)
-//!   `--ca-cert`. A `--bootstrap-kubeconfig` / `--kubeconfig` agent never
+//! * **Never unauthenticated.** An X.509 client certificate chaining to the
+//!   CLIENT CA authenticates: `--client-ca-file`, else (bootstrap-token mode
+//!   only) `--ca-cert`. Otherwise a bearer token does, reviewed by the API
+//!   server (`TokenReview`, upstream `--authentication-token-webhook`,
+//!   KUBELET-TOKEN-AUTHN: [`super::kubelet_webhook`]); a request with neither
+//!   is refused (`401`, upstream's default `anonymous.enabled: false`). A `--bootstrap-kubeconfig` / `--kubeconfig` agent never
 //!   trusts its outbound API-server CA for inbound clients (e.g. K3s signs
 //!   every client with a separate CA): it serves only with BOTH an explicit
 //!   `--kubelet-port` and `--client-ca-file` ([`endpoint_plan`]). Every
 //!   request is then authorized by a `SubjectAccessReview` of the CALLER for
 //!   `nodes/<subresource>` of THIS node (upstream
-//!   `pkg/kubelet/server/auth.go`), created by the node itself. Any SAR
-//!   error or timeout denies.
+//!   `pkg/kubelet/server/auth.go`), created by the node itself and cached
+//!   (allowed 5m, denied 30s). Any review error or timeout refuses.
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -73,16 +76,16 @@ use rk_kubelet::KubeletPodLookup;
 use rk_kubelet_streaming::auth::{
     AuthzAttrs, Credentials, KubeletAuthenticator, KubeletAuthorizer,
 };
-use rk_kubelet_streaming::backend::BoxFuture;
 use rk_kubelet_streaming::{KubeletServer, ReloadableServingCert, ServerHandle, TlsMaterial};
 use rustkube_server_single::node_metrics::UsageMode;
 use rustkube_server_single::{NodeKubeletSources, NodeRuntime, node_kubelet_server};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
+use super::kubelet_webhook::{ApiReviewer, CachedSarAuthorizer, WebhookAuthenticator};
 use super::{
     AgentError, BootstrapSource, CSR_ISSUE_TIMEOUT, CSR_POLL_INTERVAL, CertInfo,
     MAX_CERT_FILE_BYTES, agent_err, blocking, combined_pem, enroll_ctx, hex, open_pki_dir,
@@ -100,16 +103,34 @@ pub const DEFAULT_KUBELET_PORT: u16 = 0;
 pub const SERVING_CERT_FILE: &str = "kubelet-server-current.pem";
 /// A serving certificate reused at startup must stay valid at least this long.
 const SERVING_MIN_REMAINING_SECS: i64 = 60;
-/// Longest one `SubjectAccessReview` may take before the request is denied.
-const SAR_TIMEOUT: Duration = Duration::from_secs(10);
 /// Poll interval once a serving CSR has been pending for
 /// [`CSR_ISSUE_TIMEOUT`] (it is waited on, never re-submitted, until it is
 /// issued, denied, failed or deleted).
 const SERVING_SLOW_POLL: Duration = Duration::from_secs(5);
+/// F-152: how long a serving CSR may stay pending before the agent says it
+/// waits for an admin (RustKube never auto-approves `kubelet-serving`).
+const SERVING_PENDING_HINT_AFTER: Duration = Duration::from_secs(10);
+const _: () = assert!(SERVING_PENDING_HINT_AFTER.as_secs() < CSR_ISSUE_TIMEOUT.as_secs());
 /// First retry pause after a failed serving-certificate attempt (doubling).
 const SERVING_RETRY_MIN: Duration = Duration::from_secs(1);
 /// Largest retry pause after failed serving-certificate attempts.
 const SERVING_RETRY_MAX: Duration = Duration::from_secs(300);
+
+/// F-230: a TLS fatal `internal_error` alert record. While the endpoint has
+/// no serving certificate it answers every `ClientHello` with this at once,
+/// as upstream does (`pkg/kubelet/kubelet.go:962-967` v1.37.3: `GetCertificate`
+/// fails with "no serving certificate available for the kubelet", so Go's
+/// `crypto/tls` aborts the handshake with `alertInternalError`). The API
+/// server's dial then fails at once ("error dialing backend: received fatal
+/// alert: InternalError", plus the pending CSR it finds) instead of waiting
+/// for its dial timeout on a socket nobody accepts on.
+pub const NO_SERVING_CERT_ALERT: [u8; 7] = [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x50];
+/// Most connections being refused at once while pending (excess ones are
+/// just closed).
+const PENDING_REFUSALS_MAX: usize = 64;
+/// How long a refused connection may take to send its `ClientHello`, and
+/// then to close after the alert.
+const PENDING_REFUSAL_IO: Duration = Duration::from_secs(2);
 
 /// Where the endpoint stands (see [`super::AgentHandle::kubelet_endpoint`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -409,7 +430,9 @@ pub async fn await_serving_certificate<C: RkClient>(
     name: &str,
 ) -> Result<String, AgentError> {
     let ctx = enroll_ctx();
-    let fast_until = tokio::time::Instant::now() + CSR_ISSUE_TIMEOUT;
+    let started = tokio::time::Instant::now();
+    let fast_until = started + CSR_ISSUE_TIMEOUT;
+    let mut hinted = false;
     let mut error_pause = CSR_POLL_INTERVAL;
     loop {
         let got: CsrObj = match client
@@ -434,6 +457,18 @@ pub async fn await_serving_certificate<C: RkClient>(
             return String::from_utf8(cert)
                 .map_err(|e| agent_err(format!("serving CSR {name}: not UTF-8: {e}")));
         }
+        if !hinted && started.elapsed() >= SERVING_PENDING_HINT_AFTER {
+            hinted = true;
+            rustkube_server_single::log::warn(
+                "kubelet-endpoint",
+                "serving_csr_pending",
+                format!(
+                    "csr={} hint={}",
+                    rustkube_server_single::log::quote_value(name),
+                    rustkube_server_single::log::quote_value(&pending_hint(name))
+                ),
+            );
+        }
         let pause = if tokio::time::Instant::now() < fast_until {
             CSR_POLL_INTERVAL
         } else {
@@ -441,6 +476,18 @@ pub async fn await_serving_certificate<C: RkClient>(
         };
         tokio::time::sleep(pause).await;
     }
+}
+
+/// F-152: what a pending serving request blocks and the one command that
+/// unblocks it (logged once while [`await_serving_certificate`] waits).
+#[must_use]
+pub fn pending_hint(name: &str) -> String {
+    format!(
+        "serving CSR {name} waits for a cluster admin: until it is approved, kubectl logs / exec \
+         / attach / port-forward for pods on this node fail with \"error dialing backend\". \
+         Check its SANs (`kubectl get csr {name} -o yaml`), then run `kubectl certificate \
+         approve {name}`"
+    )
 }
 
 /// Why a `--bootstrap-kubeconfig` / `--kubeconfig` agent without
@@ -499,6 +546,24 @@ pub fn ca_file_ders(path: &Path) -> Result<Vec<Vec<u8>>, AgentError> {
 /// An unreadable CA, no certificate, or a source that pins no CA (WebPKI
 /// roots / insecure): no serving certificate could be verified.
 pub(super) fn serving_ca_ders(src: &BootstrapSource) -> Result<Vec<Vec<u8>>, AgentError> {
+    pinned_ca_ders(src)?.ok_or_else(|| {
+        agent_err(
+            "the credential pins no cluster CA: the kubelet serving certificate cannot be \
+             verified",
+        )
+    })
+}
+
+/// The ONE loader of the cluster CA the credential pins (F-160): the API
+/// server balancer's probes and every agent API client trust exactly these
+/// certificates, read once under [`MAX_CERT_FILE_BYTES`]
+/// ([`super::server_lb::ApiRoute::apply`] hands them to the clients, which
+/// never re-read the file under another bound). `None`: the credential pins
+/// no CA (WebPKI roots / insecure).
+///
+/// # Errors
+/// An unreadable, oversized or invalid CA: never a silent fallback.
+pub(super) fn pinned_ca_ders(src: &BootstrapSource) -> Result<Option<Vec<Vec<u8>>>, AgentError> {
     let trust = match src {
         BootstrapSource::Token { ca_cert, .. } => CaTrust::File(ca_cert.clone()),
         BootstrapSource::Kubeconfig(p) | BootstrapSource::NodeKubeconfig(p) => {
@@ -509,16 +574,11 @@ pub(super) fn serving_ca_ders(src: &BootstrapSource) -> Result<Vec<Vec<u8>>, Age
     };
     let raw = match trust {
         CaTrust::Pem(pem) => pem,
-        CaTrust::Der(ders) => return non_empty(ders),
+        CaTrust::Der(ders) => return non_empty(ders).map(Some),
         CaTrust::File(path) => read_ca_file(&path)?,
-        CaTrust::WebPkiRoots | CaTrust::InsecureSkipVerify => {
-            return Err(agent_err(
-                "the credential pins no cluster CA: the kubelet serving certificate cannot be \
-                 verified",
-            ));
-        }
+        CaTrust::WebPkiRoots | CaTrust::InsecureSkipVerify => return Ok(None),
     };
-    ca_ders(raw)
+    ca_ders(raw).map(Some)
 }
 
 /// Certificates of a PEM bundle or a single raw DER certificate.
@@ -592,31 +652,20 @@ impl KubeletAuthenticator for ClientCertAuthenticator {
                 "a client certificate is required".to_owned()
             });
         };
-        self.0
-            .authenticate_der(leaf, intermediates, &SystemClock)
-            .map_err(|e| e.to_string())
-    }
-}
-
-/// Authorizes each request by a `SubjectAccessReview` of the caller for
-/// `nodes/<subresource>` of this node, created by the node itself over its
-/// own mTLS client (upstream kubelet `--authorization-mode=Webhook`).
-/// Errors and timeouts deny.
-pub struct SarAuthorizer {
-    client: RemoteClient,
-}
-
-impl core::fmt::Debug for SarAuthorizer {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("SarAuthorizer")
-    }
-}
-
-impl SarAuthorizer {
-    /// Reviews over `client` (the node's own credential).
-    #[must_use]
-    pub const fn new(client: RemoteClient) -> Self {
-        Self { client }
+        // F-244: through the TLS connection's memo when the listener hands
+        // one (exact chain, CA snapshot and validity window; failures are
+        // never memoized), like the API server and the embedded node.
+        match creds.x509_cache {
+            Some(memo) => self.0.authenticate_der_cached(
+                memo,
+                leaf,
+                intermediates,
+                &SystemClock,
+                core::convert::identity,
+            ),
+            None => self.0.authenticate_der(leaf, intermediates, &SystemClock),
+        }
+        .map_err(|e| e.to_string())
     }
 }
 
@@ -649,32 +698,6 @@ pub fn kubelet_sar(identity: &Identity, attrs: &AuthzAttrs<'_>) -> SubjectAccess
     }
 }
 
-impl KubeletAuthorizer for SarAuthorizer {
-    fn authorize(&self, _identity: &Identity, _attrs: &AuthzAttrs<'_>) -> bool {
-        // Only the async path can ask the API server; never allow blindly.
-        false
-    }
-
-    fn authorize_async<'a>(
-        &'a self,
-        identity: &'a Identity,
-        attrs: AuthzAttrs<'a>,
-    ) -> BoxFuture<'a, bool> {
-        Box::pin(async move {
-            let (ctx, sar, opts) = (
-                enroll_ctx(),
-                Kube::new(kubelet_sar(identity, &attrs)),
-                CreateOptions::default(),
-            );
-            let review = self.client.create_typed(&ctx, &sar, &opts);
-            match tokio::time::timeout(SAR_TIMEOUT, review).await {
-                Ok(Ok(reply)) => reply.0.status.allowed && !reply.0.status.denied,
-                _ => false,
-            }
-        })
-    }
-}
-
 /// Everything the endpoint task needs (see [`spawn`]).
 pub(super) struct EndpointParams {
     pub(super) node: String,
@@ -691,6 +714,9 @@ pub(super) struct EndpointParams {
     pub(super) usage: UsageMode,
     pub(super) pods: KubeletPodLookup,
     pub(super) log_root: PathBuf,
+    /// The `/configz` document of the agent's kubelet
+    /// (`rustkube_server_single::kubelet_configz::render`).
+    pub(super) configz: Vec<u8>,
 }
 
 /// The current serving pair: the on-disk one when still usable, else a
@@ -796,7 +822,8 @@ pub(super) fn spawn(
 }
 
 /// The endpoint server presenting `pair` (rotatable), trusting exactly the
-/// client CA for client certificates, authorizing through SAR.
+/// client CA for client certificates, reviewing bearer tokens (TokenReview)
+/// and authorizing (SubjectAccessReview) through the API server, cached.
 fn build_server(
     p: &EndpointParams,
     pair: &ServingPair,
@@ -805,9 +832,12 @@ fn build_server(
         ReloadableServingCert::new(pair.chain.clone(), pair.key())
             .map_err(|e| agent_err(format!("serving certificate: {e}")))?,
     );
-    let authn: Arc<dyn KubeletAuthenticator> =
-        Arc::new(ClientCertAuthenticator::new(&p.client_ca)?);
-    let authz: Arc<dyn KubeletAuthorizer> = Arc::new(SarAuthorizer::new(p.client.clone()));
+    let reviewer = ApiReviewer(p.client.clone());
+    let authn: Arc<dyn KubeletAuthenticator> = Arc::new(WebhookAuthenticator::new(
+        ClientCertAuthenticator::new(&p.client_ca)?,
+        reviewer.clone(),
+    )?);
+    let authz: Arc<dyn KubeletAuthorizer> = Arc::new(CachedSarAuthorizer::new(reviewer));
     let tls = TlsMaterial {
         cert_chain: pair.chain.clone(),
         key: pair.key(),
@@ -831,26 +861,65 @@ fn build_server(
         authz,
     )
     .map_err(|e| agent_err(format!("kubelet endpoint: {e}")))?
-    .with_serving_cert(Arc::clone(&serving));
+    .with_serving_cert(Arc::clone(&serving))
+    .with_configz(p.configz.clone());
     Ok((server, serving))
 }
 
-/// Obtains the first certificate (with backoff), builds and starts the
-/// server. `None` on shutdown or a non-retryable server construction error.
-async fn start(
+/// F-230: until the first serving certificate is installed, answers every
+/// connection on `listener` with [`NO_SERVING_CERT_ALERT`] (after reading
+/// its `ClientHello`, so the close never resets the connection under the
+/// alert). No TLS session is ever established and nothing else is sent.
+/// Runs until dropped.
+pub(super) async fn refuse_while_pending(listener: &TcpListener) -> core::convert::Infallible {
+    let slots = Arc::new(tokio::sync::Semaphore::new(PENDING_REFUSALS_MAX));
+    loop {
+        let Ok((conn, _peer)) = listener.accept().await else {
+            // e.g. out of file descriptors: retry shortly.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        };
+        let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
+            continue;
+        };
+        tokio::spawn(async move {
+            refuse_one(conn).await;
+            drop(slot);
+        });
+    }
+}
+
+async fn refuse_one(mut conn: TcpStream) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let mut buf = [0_u8; 2048];
+    if tokio::time::timeout(PENDING_REFUSAL_IO, conn.read(&mut buf))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    if conn.write_all(&NO_SERVING_CERT_ALERT).await.is_err() {
+        return;
+    }
+    drop(conn.shutdown().await);
+    let drain = async { while matches!(conn.read(&mut buf).await, Ok(n) if n > 0) {} };
+    drop(tokio::time::timeout(PENDING_REFUSAL_IO, drain).await);
+}
+
+/// The first serving pair (with backoff); `None` on shutdown.
+async fn first_pair(
     p: &EndpointParams,
-    listener: TcpListener,
     tx: &watch::Sender<EndpointState>,
     shutdown: &mut ShutdownSignal,
-) -> Option<(ServerHandle, Arc<ReloadableServingCert>, CertInfo)> {
+) -> Option<ServingPair> {
     let mut retry = SERVING_RETRY_MIN;
-    let pair = loop {
+    loop {
         let got = tokio::select! {
             () = shutdown.cancelled() => return None,
             r = Box::pin(obtain(p, true)) => r,
         };
         match got {
-            Ok(pair) => break pair,
+            Ok(pair) => return Some(pair),
             Err(e) => {
                 tx.send_replace(EndpointState::Failed(e.to_string()));
                 if !pause(retry, shutdown).await {
@@ -859,6 +928,21 @@ async fn start(
                 retry = next_backoff(retry);
             }
         }
+    }
+}
+
+/// Obtains the first certificate (with backoff; meanwhile every connection
+/// is refused at once, [`refuse_while_pending`]), builds and starts the
+/// server. `None` on shutdown or a non-retryable server construction error.
+async fn start(
+    p: &EndpointParams,
+    listener: TcpListener,
+    tx: &watch::Sender<EndpointState>,
+    shutdown: &mut ShutdownSignal,
+) -> Option<(ServerHandle, Arc<ReloadableServingCert>, CertInfo)> {
+    let pair = tokio::select! {
+        pair = Box::pin(first_pair(p, tx, shutdown)) => pair?,
+        never = refuse_while_pending(&listener) => match never {},
     };
     let (server, serving) = match build_server(p, &pair) {
         Ok(b) => b,
@@ -888,6 +972,68 @@ mod tests {
     fn ca() -> rk_authn::ClusterCa {
         rk_authn::ClusterCa::generate(&rk_authn::CaBootstrapConfig::default(), &SystemClock)
             .expect("ca")
+    }
+
+    /// F-230: while the serving certificate is pending, a TLS client is
+    /// refused at once with upstream's `internal_error` alert, never left
+    /// hanging until its own dial timeout (and never handed a session).
+    #[tokio::test]
+    async fn pending_endpoint_refuses_tls_at_once() {
+        let listener = reserve(IpAddr::from([127, 0, 0, 1]), 0)
+            .await
+            .expect("bind")
+            .expect("loopback");
+        let addr = listener.local_addr().expect("addr");
+        let refusing = tokio::spawn(async move { refuse_while_pending(&listener).await });
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(ca().cert_der().to_vec()))
+            .expect("root");
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
+        for attempt in 1..=3 {
+            let started = tokio::time::Instant::now();
+            let tcp = TcpStream::connect(addr).await.expect("connect");
+            let name = ServerName::IpAddress(addr.ip().into());
+            let res =
+                tokio::time::timeout(Duration::from_secs(5), connector.connect(name, tcp)).await;
+            let waited = started.elapsed();
+            let err = match res {
+                Err(_elapsed) => panic!(
+                    "a pending kubelet endpoint must refuse the TLS handshake at once, not hang \
+                     (attempt {attempt}, waited {waited:?})"
+                ),
+                Ok(Ok(_)) => panic!("no TLS session may be established without a serving cert"),
+                Ok(Err(e)) => e,
+            };
+            assert!(
+                waited < Duration::from_secs(2),
+                "refused only after {waited:?} (attempt {attempt})"
+            );
+            assert!(err.to_string().contains("InternalError"), "{err}");
+        }
+        refusing.abort();
+    }
+
+    /// F-152: a pending serving request names what it blocks and the
+    /// exact approve command.
+    #[test]
+    fn pending_serving_csr_hint_names_the_approve_command() {
+        let h = pending_hint("node-serving-rkd-1a2b");
+        for want in [
+            "kubectl certificate approve node-serving-rkd-1a2b",
+            "kubectl get csr node-serving-rkd-1a2b -o yaml",
+            "kubectl logs / exec",
+            "error dialing backend",
+        ] {
+            assert!(h.contains(want), "{want:?} missing: {h}");
+        }
     }
 
     /// The exact-SAN / subject / EKU / key checks of an issued serving

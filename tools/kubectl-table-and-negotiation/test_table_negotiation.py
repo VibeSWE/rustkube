@@ -73,6 +73,7 @@ from skewharness.util import (  # noqa: E402
 DEFAULT_STARTUP_TIMEOUT_S = 30.0
 
 CT_JSON = "application/json"
+CT_YAML = "application/yaml"
 CT_PB = "application/vnd.kubernetes.protobuf"
 ACCEPT_TABLE_V1 = "application/json;as=Table;v=v1;g=meta.k8s.io"
 ACCEPT_TABLE_V1BETA1 = "application/json;as=Table;v=v1beta1;g=meta.k8s.io"
@@ -1487,10 +1488,12 @@ class Runner:
         )
 
         # 2. Quality-weight (`q=`) negotiation & wildcard.
+        # Server preference order matches upstream Kubernetes: JSON, YAML, Protobuf.
         q_cases = [
             (f"{CT_PB};q=0.5, {CT_JSON};q=0.9", CT_JSON),
             (f"{CT_JSON};q=0.5, {CT_PB};q=0.9", CT_PB),
-            (f"{CT_JSON};q=0, */*", CT_PB),
+            (f"{CT_JSON};q=0, */*", CT_YAML),
+            (f"{CT_JSON};q=0, {CT_YAML};q=0, */*", CT_PB),
             ("*/*", CT_JSON),
         ]
         for accept_hdr, want_ct in q_cases:
@@ -1501,6 +1504,9 @@ class Runner:
             )
             if want_ct == CT_PB:
                 expect(bq.startswith(b"k8s\x00"), f"Accept: {accept_hdr!r} missing k8s\\0 magic")
+            elif want_ct == CT_YAML:
+                text = bq.decode("utf-8")
+                expect("kind: ConfigMap" in text, f"Accept: {accept_hdr!r} bad YAML: {text[:200]!r}")
             else:
                 expect(json.loads(bq).get("kind") == "ConfigMap", f"Accept: {accept_hdr!r} bad JSON")
 

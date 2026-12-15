@@ -179,6 +179,45 @@ fn publish_at(d: &LocalDriver, id: &str, target: &Path) -> Result<(), rk_csi_nod
     d.node_publish_volume(&req).map(drop)
 }
 
+/// CSI `NodePublishVolume`: a `SINGLE_NODE_SINGLE_WRITER` volume published
+/// at one target is `FAILED_PRECONDITION` at a second (csi-sanity "should
+/// fail when volume with single node single writer access mode is already
+/// mounted at a different target path"); the same target stays idempotent,
+/// and once unpublished the volume publishes elsewhere. `SINGLE_NODE_WRITER`
+/// (`ReadWriteOnce`: several pods on one node) is never limited.
+#[test]
+fn single_node_single_writer_publishes_at_one_target() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = no_stage(tmp.path());
+    create(&d, "v", MIB);
+    let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+    let snsw = |target: &Path| {
+        let mut req = publish_req("v", Path::new(""), target, &BTreeMap::new());
+        req.staging_target_path.clear();
+        req.volume_capability = Some(VolumeCapability::mount(
+            "",
+            Vec::new(),
+            AccessModeKind::SingleNodeSingleWriter,
+        ));
+        d.node_publish_volume(&req).map(drop)
+    };
+    snsw(&a).unwrap();
+    snsw(&a).unwrap();
+    let e = snsw(&b).unwrap_err();
+    assert_eq!(e.code(), Code::FailedPrecondition, "{e}");
+    assert!(e.message().contains("SINGLE_NODE_SINGLE_WRITER"), "{e}");
+    assert!(
+        std::fs::symlink_metadata(&b).is_err(),
+        "nothing created at b"
+    );
+    assert_eq!(d.publications().len(), 1);
+    unpublish_at(&d, "v", &a).unwrap();
+    snsw(&b).unwrap();
+    // SINGLE_NODE_WRITER: a second target on the node is fine.
+    publish_at(&d, "v", &a).unwrap();
+    assert_eq!(d.publications().len(), 2);
+}
+
 fn unpublish_at(d: &LocalDriver, id: &str, target: &Path) -> Result<(), rk_csi_node::Status> {
     d.node_unpublish_volume(&NodeUnpublishVolumeRequest {
         volume_id: id.into(),

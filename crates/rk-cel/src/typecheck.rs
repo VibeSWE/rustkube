@@ -7,6 +7,10 @@ use crate::ast::{
     BinaryOp, CompKind, CompKind2, Expr, ExprArena, ExprId, SELECT_OPTIONAL, SELECT_TEST_ONLY,
     TwoVarComp, UnaryOp,
 };
+use crate::diag::{
+    celgo_assignable, celgo_equivalent, msg_expected_type, msg_no_overload, msg_not_a_range,
+    msg_undeclared, msg_undefined_field, msg_unselectable,
+};
 use crate::error::{CelError, CelErrorKind, err_cold, err_depth_limit, err_msg1, err_msg2};
 use crate::regex_nfa::NfaRegex;
 use crate::schema::{CelListType, CelType, ObjectSchema};
@@ -194,6 +198,7 @@ pub(crate) fn typecheck(
         uses_old_self: false,
         depth: 0,
         max_depth,
+        diag: None,
     };
     let root_type = tc.check(arena.root)?;
     Ok(TypeCheckResult {
@@ -202,6 +207,68 @@ pub(crate) fn typecheck(
         uses_old_self: tc.uses_old_self,
         root_type,
     })
+}
+
+/// Collecting type check behind [`crate::diag::check_diagnostics`]: every
+/// node-local type error is recorded, in cel-go's wording, at the source byte
+/// offset cel-go reports it at (`offsets`, one per arena node), and the failing
+/// node is typed `dyn` so that one mistake does not cascade, as cel-go types
+/// it `error`. Where cel-go's checker is stricter than [`typecheck`] (equality
+/// and ternary operand assignability, `in`, `size`, indexing and iterating
+/// object types, logical operands, comprehension predicates and homogeneous
+/// aggregate literals) this mode applies cel-go's rule; [`typecheck`] itself
+/// is unchanged. Only resource limits (`DepthLimitExceeded`) stay hard errors.
+pub(crate) fn typecheck_collect(
+    arena: &ExprArena,
+    env: &CompileEnv,
+    max_depth: usize,
+    offsets: Vec<usize>,
+) -> Result<(Vec<(usize, String)>, CelType), CelError> {
+    let mut tc = TypeChecker {
+        arena,
+        env,
+        node_types: vec![CelType::Dyn; arena.nodes.len()],
+        compiled_regexes: Vec::new(),
+        scopes: Vec::new(),
+        uses_old_self: false,
+        depth: 0,
+        max_depth,
+        diag: Some(Box::new(DiagState {
+            offsets,
+            issues: Vec::new(),
+            literals: Vec::new(),
+        })),
+    };
+    let root_type = tc.check(arena.root)?;
+    let Some(mut diag) = tc.diag.take() else {
+        return Ok((Vec::new(), root_type));
+    };
+    if diag.issues.is_empty() {
+        // cel-go's `ValidateHomogeneousAggregateLiterals` AST validator runs
+        // only after a clean check, and compares exact element types.
+        let literals = core::mem::take(&mut diag.literals);
+        for lit in literals {
+            tc.validate_homogeneous_literal(lit, &mut diag);
+        }
+    }
+    Ok((diag.issues, root_type))
+}
+
+/// Collecting-mode state of [`typecheck_collect`].
+struct DiagState {
+    /// Source byte offset of every arena node.
+    offsets: Vec<usize>,
+    /// Recorded `(byte offset, cel-go message)` issues, in check order.
+    issues: Vec<(usize, String)>,
+    /// List and map literals, for the homogeneous-literal validation pass.
+    literals: Vec<ExprId>,
+}
+
+impl DiagState {
+    fn record(&mut self, at: ExprId, message: String) {
+        let offset = self.offsets.get(at.as_usize()).copied().unwrap_or(0);
+        self.issues.push((offset, message));
+    }
 }
 
 /// Built-in type identifier names recognized in CEL (e.g., `type(x) == int`).
@@ -238,6 +305,8 @@ struct TypeChecker<'a> {
     uses_old_self: bool,
     depth: usize,
     max_depth: usize,
+    /// `Some` only in the collecting diagnostic mode ([`typecheck_collect`]).
+    diag: Option<Box<DiagState>>,
 }
 
 impl<'a> TypeChecker<'a> {
@@ -249,7 +318,182 @@ impl<'a> TypeChecker<'a> {
         }
         let res = self.check_inner(id);
         self.depth -= 1;
-        res
+        match res {
+            Err(err) if self.diag.is_some() && err.kind() != CelErrorKind::DepthLimitExceeded => {
+                Ok(self.collect_failure(id, &err))
+            }
+            other => other,
+        }
+    }
+
+    /// Type of an already checked node (`dyn` when unknown).
+    fn ty(&self, id: ExprId) -> CelType {
+        self.node_types
+            .get(id.as_usize())
+            .cloned()
+            .unwrap_or(CelType::Dyn)
+    }
+
+    /// Records a collecting-mode issue at `at`.
+    fn record(&mut self, at: ExprId, message: String) {
+        if let Some(diag) = self.diag.as_mut() {
+            diag.record(at, message);
+        }
+    }
+
+    /// Records the cel-go diagnostic for a node whose check failed and types it `dyn`.
+    #[cold]
+    #[inline(never)]
+    fn collect_failure(&mut self, id: ExprId, err: &CelError) -> CelType {
+        let message = self.celgo_message(id, err);
+        self.record(id, message);
+        if let Some(slot) = self.node_types.get_mut(id.as_usize()) {
+            *slot = CelType::Dyn;
+        }
+        CelType::Dyn
+    }
+
+    /// cel-go's wording of the error `err` raised while checking node `id`;
+    /// children were checked first, so their types are recorded.
+    fn celgo_message(&self, id: ExprId, err: &CelError) -> String {
+        let Some(expr) = self.arena.node(id) else {
+            return err.message().to_owned();
+        };
+        match expr {
+            Expr::Ident(idx) => msg_undeclared(self.arena.str_at(idx)),
+            Expr::Select { operand, field, .. } => {
+                let target = self.ty(operand);
+                let base = match &target {
+                    CelType::Optional(inner) => inner.as_ref(),
+                    other => other,
+                };
+                if matches!(base, CelType::Object(_) | CelType::Map(_)) {
+                    msg_undefined_field(self.arena.str_at(field))
+                } else {
+                    msg_unselectable(base)
+                }
+            }
+            Expr::Unary { op, operand } => {
+                let name = match op {
+                    UnaryOp::Not => "!_",
+                    UnaryOp::Neg => "-_",
+                };
+                msg_no_overload(name, None, &[self.ty(operand)])
+            }
+            Expr::Binary { op, lhs, rhs } => {
+                msg_no_overload(binary_op_name(op), None, &[self.ty(lhs), self.ty(rhs)])
+            }
+            Expr::Ternary {
+                cond,
+                then_br,
+                else_br,
+            } => msg_no_overload(
+                "_?_:_",
+                None,
+                &[self.ty(cond), self.ty(then_br), self.ty(else_br)],
+            ),
+            Expr::Index {
+                operand,
+                index,
+                optional,
+            } => msg_no_overload(
+                if optional { "_[?_]" } else { "_[_]" },
+                None,
+                &[self.ty(operand), self.ty(index)],
+            ),
+            Expr::Call {
+                target,
+                func,
+                args_start,
+                args_len,
+            } => {
+                let func = self.arena.str_at(func);
+                if err.kind() == CelErrorKind::UnknownIdentifier {
+                    return msg_undeclared(func);
+                }
+                let args: Vec<CelType> = self
+                    .arena
+                    .arg_slice(args_start, args_len)
+                    .iter()
+                    .map(|&a| self.ty(a))
+                    .collect();
+                if !target.is_present() {
+                    return msg_no_overload(func, None, &args);
+                }
+                if let Some(Expr::Ident(ns_idx)) = self.arena.node(target) {
+                    let ns = self.arena.str_at(ns_idx);
+                    if is_builtin_namespace(ns) && !self.is_local_or_env_var(ns_idx, ns) {
+                        let mut qualified = String::with_capacity(ns.len() + func.len() + 1);
+                        qualified.push_str(ns);
+                        qualified.push('.');
+                        qualified.push_str(func);
+                        return msg_no_overload(&qualified, None, &args);
+                    }
+                }
+                msg_no_overload(func, Some(&self.ty(target)), &args)
+            }
+            _ => err.message().to_owned(),
+        }
+    }
+
+    /// cel-go `ValidateHomogeneousAggregateLiterals`: list elements (first
+    /// mismatch only) and map keys and values (every mismatch) must have the
+    /// exact type of the first entry.
+    fn validate_homogeneous_literal(&self, lit: ExprId, diag: &mut DiagState) {
+        match self.arena.node(lit) {
+            Some(Expr::List { start, len }) => {
+                let elems = self.arena.arg_slice(start, len);
+                let Some((&first, rest)) = elems.split_first() else {
+                    return;
+                };
+                let first_ty = self.ty(first);
+                for &e in rest {
+                    let t = self.ty(e);
+                    if !celgo_equivalent(&first_ty, &t) {
+                        diag.record(e, msg_expected_type(&first_ty, &t));
+                        break;
+                    }
+                }
+            }
+            Some(Expr::Map { start, len }) => {
+                let entries = self.arena.map_slice(start, len);
+                let Some((first, rest)) = entries.split_first() else {
+                    return;
+                };
+                let (kt0, vt0) = (self.ty(first.key), self.ty(first.value));
+                for e in rest {
+                    let (kt, vt) = (self.ty(e.key), self.ty(e.value));
+                    if !celgo_equivalent(&kt0, &kt) {
+                        diag.record(e.key, msg_expected_type(&kt0, &kt));
+                    }
+                    if !celgo_equivalent(&vt0, &vt) {
+                        diag.record(e.value, msg_expected_type(&vt0, &vt));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// cel-go `joinTypes` for aggregate literals under
+    /// `HomogeneousAggregateLiterals`: a later entry must be assignable to the
+    /// type joined so far, else a mismatch is reported at it and the join
+    /// becomes `dyn` (cel-go's `error`, which absorbs later entries).
+    fn join_literal_type(&mut self, prev: Option<CelType>, at: ExprId, t: CelType) -> CelType {
+        match prev {
+            None => t,
+            Some(prev) if celgo_assignable(&prev, &t) => {
+                if matches!(prev, CelType::Dyn) || matches!(t, CelType::Dyn) {
+                    CelType::Dyn
+                } else {
+                    unify_types(&prev, &t)
+                }
+            }
+            Some(prev) => {
+                self.record(at, msg_expected_type(&prev, &t));
+                CelType::Dyn
+            }
+        }
     }
 
     fn check_inner(&mut self, id: ExprId) -> Result<CelType, CelError> {
@@ -271,8 +515,18 @@ impl<'a> TypeChecker<'a> {
                 CelType::bytes_bounded(len)
             }
             Expr::Ident(idx) => self.check_ident(idx)?,
-            Expr::List { start, len } => self.check_list(start, len)?,
-            Expr::Map { start, len } => self.check_map(start, len)?,
+            Expr::List { start, len } => {
+                if let Some(diag) = self.diag.as_mut() {
+                    diag.literals.push(id);
+                }
+                self.check_list(start, len)?
+            }
+            Expr::Map { start, len } => {
+                if let Some(diag) = self.diag.as_mut() {
+                    diag.literals.push(id);
+                }
+                self.check_map(start, len)?
+            }
             Expr::Unary { op, operand } => self.check_unary(op, operand)?,
             Expr::Binary { op, lhs, rhs } => self.check_binary(op, lhs, rhs)?,
             Expr::Ternary {
@@ -302,7 +556,7 @@ impl<'a> TypeChecker<'a> {
                 kind,
                 filter,
                 body,
-            } => self.check_comprehension(iter_range, iter_var, kind, filter, body)?,
+            } => self.check_comprehension(id, iter_range, iter_var, kind, filter, body)?,
             Expr::Comprehension2(idx) => {
                 let comp = self.arena.two_var_comp(idx).ok_or_else(|| {
                     err_cold(
@@ -310,7 +564,7 @@ impl<'a> TypeChecker<'a> {
                         "invalid two-var comprehension id",
                     )
                 })?;
-                self.check_comprehension2(comp)?
+                self.check_comprehension2(id, comp)?
             }
             Expr::Bind { var, init, body } => self.check_bind(var, init, body)?,
         };
@@ -364,6 +618,16 @@ impl<'a> TypeChecker<'a> {
     fn check_list(&mut self, start: u32, len: u32) -> Result<CelType, CelError> {
         let elems = self.arena.arg_slice(start, len);
         let mut elem_ty: Option<CelType> = None;
+        if self.diag.is_some() {
+            for &e in elems {
+                let t = self.check(e)?;
+                elem_ty = Some(self.join_literal_type(elem_ty, e, t));
+            }
+            return Ok(CelType::list_bounded(
+                elem_ty.unwrap_or(CelType::Dyn),
+                u64::from(len),
+            ));
+        }
         for &e in elems {
             let t = self.check(e)?;
             elem_ty = Some(match elem_ty {
@@ -381,6 +645,19 @@ impl<'a> TypeChecker<'a> {
         let entries = self.arena.map_slice(start, len);
         let mut key_ty: Option<CelType> = None;
         let mut val_ty: Option<CelType> = None;
+        if self.diag.is_some() {
+            for entry in entries {
+                let kt = self.check(entry.key)?;
+                key_ty = Some(self.join_literal_type(key_ty, entry.key, kt));
+                let vt = self.check(entry.value)?;
+                val_ty = Some(self.join_literal_type(val_ty, entry.value, vt));
+            }
+            return Ok(CelType::map_bounded(
+                key_ty.unwrap_or(CelType::Dyn),
+                val_ty.unwrap_or(CelType::Dyn),
+                u64::from(len),
+            ));
+        }
         for entry in entries {
             let kt = self.check(entry.key)?;
             if !matches!(
@@ -445,6 +722,11 @@ impl<'a> TypeChecker<'a> {
     ) -> Result<CelType, CelError> {
         let lt = self.check(lhs)?;
         let rt = self.check(rhs)?;
+        if self.diag.is_some() {
+            if let Some(ty) = self.check_binary_celgo(op, lhs, &lt, rhs, &rt)? {
+                return Ok(ty);
+            }
+        }
         match op {
             BinaryOp::Or | BinaryOp::And => {
                 if !matches!(lt, CelType::Bool | CelType::Dyn)
@@ -478,12 +760,68 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Collecting-mode operator rules where cel-go is stricter than
+    /// [`Self::check_binary`]: `Some(type)` settles the operator, `None` defers
+    /// to the ordinary rule.
+    fn check_binary_celgo(
+        &mut self,
+        op: BinaryOp,
+        lhs: ExprId,
+        lt: &CelType,
+        rhs: ExprId,
+        rt: &CelType,
+    ) -> Result<Option<CelType>, CelError> {
+        match op {
+            BinaryOp::Or | BinaryOp::And => {
+                // cel-go reports each non-bool operand at the operand itself.
+                for (at, t) in [(lhs, lt), (rhs, rt)] {
+                    if !matches!(t, CelType::Bool | CelType::Dyn) {
+                        self.record(at, msg_expected_type(&CelType::Bool, t));
+                    }
+                }
+                Ok(Some(CelType::Bool))
+            }
+            BinaryOp::Eq | BinaryOp::Ne if !celgo_assignable(lt, rt) => Err(err_type_mismatch()),
+            BinaryOp::In => {
+                let ok = match rt {
+                    CelType::List(ls) => celgo_assignable(lt, &ls.elem),
+                    CelType::Map(ms) => celgo_assignable(lt, &ms.key),
+                    CelType::Dyn => true,
+                    _ => false,
+                };
+                if ok {
+                    Ok(Some(CelType::Bool))
+                } else {
+                    Err(err_type_mismatch())
+                }
+            }
+            BinaryOp::Add => match (lt, rt) {
+                (CelType::List(a), CelType::List(b)) if !celgo_assignable(&a.elem, &b.elem) => {
+                    Err(err_type_mismatch())
+                }
+                _ => Ok(None),
+            },
+            _ => Ok(None),
+        }
+    }
+
     fn check_ternary(
         &mut self,
         cond: ExprId,
         then_br: ExprId,
         else_br: ExprId,
     ) -> Result<CelType, CelError> {
+        if self.diag.is_some() {
+            // cel-go's `_?_:_(bool, A, A)` overload: every operand is checked
+            // before resolution, and both branches must share a type.
+            let ct = self.check(cond)?;
+            let tt = self.check(then_br)?;
+            let et = self.check(else_br)?;
+            if !matches!(ct, CelType::Bool | CelType::Dyn) || !celgo_assignable(&tt, &et) {
+                return Err(err_type_mismatch());
+            }
+            return Ok(unify_types(&tt, &et));
+        }
         let ct = self.check(cond)?;
         if !matches!(ct, CelType::Bool | CelType::Dyn) {
             return Err(err_cold(
@@ -578,6 +916,8 @@ impl<'a> TypeChecker<'a> {
                 }
                 ms.value.clone()
             }
+            // cel-go object (message) types have no index overload.
+            CelType::Object(_) if self.diag.is_some() => return Err(err_type_mismatch()),
             CelType::Object(obj) => {
                 if !matches!(idx_ty, CelType::String { .. } | CelType::Dyn) {
                     return Err(err_cold(
@@ -643,6 +983,7 @@ impl<'a> TypeChecker<'a> {
 
     fn check_comprehension(
         &mut self,
+        id: ExprId,
         iter_range: ExprId,
         iter_var: u32,
         kind: CompKind,
@@ -653,6 +994,11 @@ impl<'a> TypeChecker<'a> {
         let (var_ty, max_items) = match &range_ty {
             CelType::List(ls) => (ls.elem.clone(), ls.max_items),
             CelType::Map(ms) => (ms.key.clone(), ms.max_properties),
+            // cel-go: only list, map and dyn ranges; the loop still type checks.
+            _ if self.diag.is_some() && !matches!(range_ty, CelType::Dyn) => {
+                self.record(iter_range, msg_not_a_range(&range_ty));
+                (CelType::Dyn, crate::schema::UNBOUNDED)
+            }
             CelType::Object(obj) => (
                 CelType::string(),
                 obj.max_properties().unwrap_or(crate::schema::UNBOUNDED),
@@ -667,6 +1013,11 @@ impl<'a> TypeChecker<'a> {
         };
 
         self.scopes.push((iter_var, var_ty.clone()));
+        if self.diag.is_some() {
+            let res = self.check_comprehension_celgo(id, kind, filter, body, var_ty, max_items);
+            self.scopes.pop();
+            return res;
+        }
         let res = (|| {
             if filter.is_present() {
                 let ft = self.check(filter)?;
@@ -704,6 +1055,61 @@ impl<'a> TypeChecker<'a> {
         res
     }
 
+    /// Collecting-mode comprehension body rules, as cel-go checks the macro
+    /// expansion: `all` / `exists` fold the predicate with `&&` / `||` (a
+    /// non-bool predicate is reported at the predicate); `exists_one`,
+    /// `filter` and the filtering `map` test it with `_?_:_` (reported at the
+    /// macro call).
+    fn check_comprehension_celgo(
+        &mut self,
+        id: ExprId,
+        kind: CompKind,
+        filter: ExprId,
+        body: ExprId,
+        var_ty: CelType,
+        max_items: u64,
+    ) -> Result<CelType, CelError> {
+        let ft = if filter.is_present() {
+            Some(self.check(filter)?)
+        } else {
+            None
+        };
+        let bt = self.check(body)?;
+        let not_bool = |t: &CelType| !matches!(t, CelType::Bool | CelType::Dyn);
+        match kind {
+            CompKind::All | CompKind::Exists => {
+                if not_bool(&bt) {
+                    self.record(body, msg_expected_type(&CelType::Bool, &bt));
+                }
+                Ok(CelType::Bool)
+            }
+            CompKind::ExistsOne => {
+                if not_bool(&bt) {
+                    let msg = msg_no_overload("_?_:_", None, &[bt, CelType::Int, CelType::Int]);
+                    self.record(id, msg);
+                }
+                Ok(CelType::Bool)
+            }
+            CompKind::Filter => {
+                let list = CelType::list_bounded(var_ty, max_items);
+                if not_bool(&bt) {
+                    let msg = msg_no_overload("_?_:_", None, &[bt, list.clone(), list.clone()]);
+                    self.record(id, msg);
+                }
+                Ok(list)
+            }
+            CompKind::Map => Ok(CelType::list_bounded(bt, max_items)),
+            CompKind::MapFilter => {
+                let list = CelType::list_bounded(bt, max_items);
+                if let Some(ft) = ft.filter(not_bool) {
+                    let msg = msg_no_overload("_?_:_", None, &[ft, list.clone(), list.clone()]);
+                    self.record(id, msg);
+                }
+                Ok(list)
+            }
+        }
+    }
+
     fn check_bind(&mut self, var: u32, init: ExprId, body: ExprId) -> Result<CelType, CelError> {
         let init_ty = self.check(init)?;
         self.scopes.push((var, init_ty));
@@ -712,11 +1118,15 @@ impl<'a> TypeChecker<'a> {
         res
     }
 
-    fn check_comprehension2(&mut self, comp: TwoVarComp) -> Result<CelType, CelError> {
+    fn check_comprehension2(&mut self, id: ExprId, comp: TwoVarComp) -> Result<CelType, CelError> {
         let range_ty = self.check(comp.iter_range)?;
         let (var1_ty, var2_ty, max_items) = match &range_ty {
             CelType::List(ls) => (CelType::Int, ls.elem.clone(), ls.max_items),
             CelType::Map(ms) => (ms.key.clone(), ms.value.clone(), ms.max_properties),
+            _ if self.diag.is_some() && !matches!(range_ty, CelType::Dyn) => {
+                self.record(comp.iter_range, msg_not_a_range(&range_ty));
+                (CelType::Dyn, CelType::Dyn, crate::schema::UNBOUNDED)
+            }
             CelType::Object(obj) => (
                 CelType::string(),
                 if obj.fields().is_empty() {
@@ -737,17 +1147,26 @@ impl<'a> TypeChecker<'a> {
 
         self.scopes.push((comp.iter_var1, var1_ty.clone()));
         self.scopes.push((comp.iter_var2, var2_ty));
+        let checked_body = if self.diag.is_some() {
+            Some(self.check_comprehension2_predicates(id, comp)?)
+        } else {
+            None
+        };
         let res = (|| {
-            if comp.filter.is_present() {
-                let ft = self.check(comp.filter)?;
-                if !matches!(ft, CelType::Bool | CelType::Dyn) {
-                    return Err(err_cold(
-                        CelErrorKind::TypeError,
-                        "comprehension filter predicate must return bool",
-                    ));
+            let bt = if let Some(bt) = checked_body {
+                bt
+            } else {
+                if comp.filter.is_present() {
+                    let ft = self.check(comp.filter)?;
+                    if !matches!(ft, CelType::Bool | CelType::Dyn) {
+                        return Err(err_cold(
+                            CelErrorKind::TypeError,
+                            "comprehension filter predicate must return bool",
+                        ));
+                    }
                 }
-            }
-            let bt = self.check(comp.body)?;
+                self.check(comp.body)?
+            };
             match comp.kind {
                 CompKind2::All | CompKind2::Exists | CompKind2::ExistsOne => {
                     if !matches!(bt, CelType::Bool | CelType::Dyn) {
@@ -783,6 +1202,39 @@ impl<'a> TypeChecker<'a> {
         res
     }
 
+    /// Collecting-mode two-variable predicate rules (see
+    /// [`Self::check_comprehension_celgo`]): a non-bool `all` / `exists`
+    /// predicate is reported at the predicate, a non-bool `existsOne`
+    /// predicate as `_?_:_` at the macro call, a non-bool transform filter at
+    /// the filter. Returns the body type, `dyn` once reported, so the ordinary
+    /// result rules accept it.
+    fn check_comprehension2_predicates(
+        &mut self,
+        id: ExprId,
+        comp: TwoVarComp,
+    ) -> Result<CelType, CelError> {
+        let not_bool = |t: &CelType| !matches!(t, CelType::Bool | CelType::Dyn);
+        if comp.filter.is_present() {
+            let ft = self.check(comp.filter)?;
+            if not_bool(&ft) {
+                self.record(comp.filter, msg_expected_type(&CelType::Bool, &ft));
+            }
+        }
+        let bt = self.check(comp.body)?;
+        match comp.kind {
+            CompKind2::All | CompKind2::Exists if not_bool(&bt) => {
+                self.record(comp.body, msg_expected_type(&CelType::Bool, &bt));
+                Ok(CelType::Dyn)
+            }
+            CompKind2::ExistsOne if not_bool(&bt) => {
+                let msg = msg_no_overload("_?_:_", None, &[bt, CelType::Int, CelType::Int]);
+                self.record(id, msg);
+                Ok(CelType::Dyn)
+            }
+            _ => Ok(bt),
+        }
+    }
+
     fn check_call(
         &mut self,
         call_id: ExprId,
@@ -800,7 +1252,16 @@ impl<'a> TypeChecker<'a> {
                 let ns = self.arena.str_at(ns_idx);
                 if is_builtin_namespace(ns) && !self.is_local_or_env_var(ns_idx, ns) {
                     let arg_types = self.check_arg_types(arg_ids)?;
-                    return self.check_namespaced_call(call_id, ns, func, arg_ids, &arg_types);
+                    let r = self.check_namespaced_call(call_id, ns, func, arg_ids, &arg_types);
+                    if self.diag.is_some()
+                        && matches!(&r, Err(e) if e.kind() == CelErrorKind::UnknownIdentifier)
+                    {
+                        // cel-go: no `ns.func` overload, so `ns` is resolved
+                        // as an identifier (undeclared) and `func` as a
+                        // member function (reported at the call).
+                        self.record(target, msg_undeclared(ns));
+                    }
+                    return r;
                 }
             }
             let recv_ty = self.check(target)?;
@@ -809,6 +1270,12 @@ impl<'a> TypeChecker<'a> {
         }
 
         let arg_types = self.check_arg_types(arg_ids)?;
+        // Diagnostic mode only: cel-go's conversion overloads.
+        if self.diag.is_some()
+            && matches!(arg_types.as_slice(), [arg] if !celgo_converts(func, arg))
+        {
+            return Err(err_type_mismatch());
+        }
         self.check_global_call(call_id, func, arg_ids, &arg_types)
     }
 
@@ -953,6 +1420,9 @@ impl<'a> TypeChecker<'a> {
         match func {
             "size" => {
                 require_arity(func, args.len(), 1)?;
+                if self.diag.is_some() && !args.first().is_some_and(celgo_sized) {
+                    return Err(err_type_mismatch());
+                }
                 match args.first() {
                     Some(
                         CelType::String { .. }
@@ -1079,6 +1549,9 @@ impl<'a> TypeChecker<'a> {
     ) -> Result<CelType, CelError> {
         if func == "size" {
             require_arity(func, args.len(), 0)?;
+            if self.diag.is_some() && !celgo_sized(recv) {
+                return Err(err_type_mismatch());
+            }
             return Ok(CelType::Int);
         }
         if let Some(res) = self.try_check_string_method(call_id, recv, func, arg_ids, args)? {
@@ -1792,6 +2265,87 @@ fn resolve_object_field_type(obj: &ObjectSchema, field: &str) -> Result<CelType,
         "undefined field on closed object schema",
         field,
     ))
+}
+
+/// cel-go operator function name of a binary operator.
+const fn binary_op_name(op: BinaryOp) -> &'static str {
+    match op {
+        BinaryOp::Or => "_||_",
+        BinaryOp::And => "_&&_",
+        BinaryOp::Eq => "_==_",
+        BinaryOp::Ne => "_!=_",
+        BinaryOp::Lt => "_<_",
+        BinaryOp::Le => "_<=_",
+        BinaryOp::Gt => "_>_",
+        BinaryOp::Ge => "_>=_",
+        BinaryOp::In => "@in",
+        BinaryOp::Add => "_+_",
+        BinaryOp::Sub => "_-_",
+        BinaryOp::Mul => "_*_",
+        BinaryOp::Div => "_/_",
+        BinaryOp::Rem => "_%_",
+    }
+}
+
+/// Types cel-go's `size` overloads accept (an object type has none).
+fn celgo_sized(t: &CelType) -> bool {
+    matches!(
+        t,
+        CelType::String { .. }
+            | CelType::Bytes { .. }
+            | CelType::List(_)
+            | CelType::Map(_)
+            | CelType::IntOrString
+            | CelType::Dyn
+    )
+}
+
+/// cel-go's type conversion overloads (`common/stdlib/standard.go`, plus
+/// the Kubernetes `string(ip)` / `string(cidr)` overloads): whether
+/// `func(arg)` has one. Not a conversion: `true`. `int(null)` and
+/// `string(null)` type check in cel-go (null is assignable to their
+/// wrapper-typed overloads); `timestamp(null)` / `duration(null)` are left
+/// to cel-go's literal validators, which this checker does not run.
+fn celgo_converts(func: &str, arg: &CelType) -> bool {
+    use CelType as T;
+    if matches!(arg, T::Dyn | T::IntOrString) {
+        return true;
+    }
+    match func {
+        "bool" => matches!(arg, T::Bool | T::String { .. }),
+        "bytes" => matches!(arg, T::Bytes { .. } | T::String { .. }),
+        "double" => matches!(arg, T::Double | T::Int | T::Uint | T::String { .. }),
+        "int" => matches!(
+            arg,
+            T::Int | T::Uint | T::Double | T::String { .. } | T::Timestamp | T::Duration | T::Null
+        ),
+        "uint" => matches!(arg, T::Uint | T::Int | T::Double | T::String { .. }),
+        "string" => matches!(
+            arg,
+            T::String { .. }
+                | T::Bool
+                | T::Bytes { .. }
+                | T::Double
+                | T::Int
+                | T::Uint
+                | T::Timestamp
+                | T::Duration
+                | T::Ip
+                | T::Cidr
+                | T::Null
+        ),
+        "timestamp" => matches!(arg, T::Timestamp | T::String { .. } | T::Int | T::Null),
+        "duration" => matches!(arg, T::Duration | T::String { .. } | T::Null),
+        _ => true,
+    }
+}
+
+/// Collecting-mode "no overload matches" marker; the cel-go message is built
+/// from the node kind and its operand types by `celgo_message`.
+#[cold]
+#[inline(never)]
+fn err_type_mismatch() -> CelError {
+    err_cold(CelErrorKind::TypeError, "no matching overload")
 }
 
 fn require_arity(func: &str, got: usize, expected: usize) -> Result<(), CelError> {

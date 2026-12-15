@@ -25,8 +25,11 @@
 //!      kubelet (`pkg/kubelet/server/auth.go`), verb from the HTTP method:
 //!        /stats/*   → nodes/stats   (GET → get, POST → create)
 //!        /metrics/* → nodes/metrics
-//!        /containerLogs /exec /attach /portForward /healthz → nodes/proxy
+//!        /containerLogs /exec /attach /portForward → nodes/proxy
+//!        /healthz → nodes/healthz, /configz → nodes/configz (both falling
+//!        back to nodes/proxy, upstream KubeletFineGrainedAuthz)
 //!      ├─ crate::node_stream::NodeStreamingBackend (runtime seam)
+//!      ├─ crate::kubelet_configz::render (/configz)
 //!      ├─ crate::node_metrics::KubeletResourceStats (/metrics/resource)
 //!      └─ crate::node_metrics::KubeletSummaryStats (/stats/summary)
 //!  pods/proxy, services/proxy: dialed directly at the pod / endpoint address
@@ -92,7 +95,7 @@ use crate::pki::ClusterPki;
 
 /// `--kubelet-preferred-address-types` as kubeadm sets it: the node's IP
 /// first. A Node's `Hostname` is its name, which need not resolve anywhere.
-const KUBELET_ADDRESS_TYPES: [&str; 3] = ["InternalIP", "ExternalIP", "Hostname"];
+pub(crate) const KUBELET_ADDRESS_TYPES: [&str; 3] = ["InternalIP", "ExternalIP", "Hostname"];
 
 /// Reserves the kubelet endpoint's socket (`--node-ip`:`--kubelet-port`)
 /// without accepting on it, so the bound port can be published with the Node.
@@ -197,6 +200,9 @@ pub(crate) struct KubeletEndpointSetup {
     /// The server's live authorizer (RBAC behind `system:masters` and the
     /// Node authorizer, audited).
     authz: Arc<dyn Authorizer>,
+    /// The `/configz` document ([`crate::kubelet_configz`]), once the
+    /// kubelet's configuration is final.
+    configz: Option<bytes::Bytes>,
 }
 
 impl core::fmt::Debug for KubeletEndpointSetup {
@@ -229,7 +235,16 @@ impl KubeletEndpointSetup {
             },
             authn,
             authz,
+            configz: None,
         })
+    }
+
+    /// Serves `document` ([`crate::kubelet_configz::render`] of the kubelet's
+    /// final configuration) on `/configz`.
+    #[must_use]
+    pub(crate) fn with_configz(mut self, document: Vec<u8>) -> Self {
+        self.configz = Some(bytes::Bytes::from(document));
+        self
     }
 
     /// The port the endpoint will listen on (published with the Node).
@@ -260,7 +275,7 @@ impl KubeletEndpointSetup {
         };
         let authn: Arc<dyn KubeletAuthenticator> = Arc::new(ClusterKubeletAuthn(self.authn));
         let authz: Arc<dyn KubeletAuthorizer> = Arc::new(NodeSubresourceAuthz(self.authz));
-        let handle = node_kubelet_server(
+        let server = node_kubelet_server(
             NodeKubeletSources {
                 node_name: &config.node_name,
                 data_dir: &config.data_dir,
@@ -272,9 +287,14 @@ impl KubeletEndpointSetup {
             self.tls,
             authn,
             authz,
-        )?
-        .serve_on(listener)
-        .map_err(|e| err_kubelet(format!("serve kubelet endpoint: {e}")))?;
+        )?;
+        let server = match self.configz {
+            Some(document) => server.with_configz(document),
+            None => server,
+        };
+        let handle = server
+            .serve_on(listener)
+            .map_err(|e| err_kubelet(format!("serve kubelet endpoint: {e}")))?;
         Ok(KubeletEndpoint(Some(handle)))
     }
 }
@@ -416,9 +436,10 @@ impl KubeletAuthenticator for ClusterKubeletAuthn {
             let api_creds = ApiCredentials {
                 client_cert_chain: creds.client_cert_chain,
                 authorization: creds.authorization_header,
-                // The kubelet streaming listener has no per-connection
-                // memo plumbed through; verify from scratch.
-                x509_cache: None,
+                // F-059: the kubelet connection's own memo, with the API
+                // server path's semantics (exact chain, CA bundle snapshot,
+                // the chain's intersected validity window).
+                x509_cache: creds.x509_cache,
             };
             let identity = self
                 .0
@@ -453,5 +474,66 @@ impl KubeletAuthorizer for NodeSubresourceAuthz {
             field_selector: "",
             label_selector: "",
         }) == Decision::Allow
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use rk_authn::X509ConnCache;
+
+    use super::*;
+
+    /// Records the X.509 memo each request handed the cluster chain.
+    #[derive(Default)]
+    struct SeenMemo(Mutex<Vec<Option<usize>>>);
+
+    impl Authenticator for SeenMemo {
+        fn authenticate<'a>(
+            &'a self,
+            creds: &'a ApiCredentials<'a>,
+        ) -> rk_apiserver::auth::AuthFuture<'a> {
+            let memo = creds.x509_cache.map(|m| std::ptr::from_ref(m).addr());
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(memo);
+            Box::pin(async {
+                Ok(Identity::new("alice").with_group(rk_client_api::GROUP_SYSTEM_AUTHENTICATED))
+            })
+        }
+    }
+
+    /// F-059: the bridge hands the cluster authenticator the kubelet
+    /// connection's own X.509 memo (the API server path then keys it to the
+    /// exact chain and the chain's validity window), never another one and
+    /// never none.
+    #[tokio::test]
+    async fn bridge_hands_the_cluster_chain_the_connection_memo() {
+        let seen = Arc::new(SeenMemo::default());
+        let bridge = ClusterKubeletAuthn(Arc::clone(&seen) as Arc<dyn Authenticator>);
+        let (one, two) = (X509ConnCache::new(), X509ConnCache::new());
+        let chain: [&[u8]; 1] = [b"leaf"];
+        for memo in [&one, &two, &one] {
+            let creds = KubeletCredentials {
+                client_cert_chain: &chain,
+                authorization_header: None,
+                x509_cache: Some(memo),
+            };
+            let id = bridge
+                .authenticate_async(&creds)
+                .await
+                .expect("authenticated");
+            assert_eq!(id.username, "alice");
+        }
+        let addr = |m: &X509ConnCache| Some(std::ptr::from_ref(m).addr());
+        assert_eq!(
+            *seen
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![addr(&one), addr(&two), addr(&one)]
+        );
     }
 }

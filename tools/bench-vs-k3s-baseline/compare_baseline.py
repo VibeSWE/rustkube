@@ -225,12 +225,16 @@ COMPARE_METRICS: Tuple[Tuple[str, str, Tuple[str, ...], float, str, str, Optiona
      ("latency", "api", "reads", "p95_ms"), 1.0, "ms", REQUIRED, ("latency", "api", "reads", "count"), "speedup"),
     ("api_read_p99_ms", "API read latency p99 (GET/LIST)",
      ("latency", "api", "reads", "p99_ms"), 1.0, "ms", REQUIRED, ("latency", "api", "reads", "count"), "speedup"),
-    ("etcd_p50_ms", "etcd/store latency p50",
-     ("latency", "etcd", "p50_ms"), 1.0, "ms", ADVISORY, ("latency", "etcd", "count"), "speedup"),
-    ("etcd_p95_ms", "etcd/store latency p95",
-     ("latency", "etcd", "p95_ms"), 1.0, "ms", ADVISORY, ("latency", "etcd", "count"), "speedup"),
-    ("etcd_p99_ms", "etcd/store latency p99",
-     ("latency", "etcd", "p99_ms"), 1.0, "ms", ADVISORY, ("latency", "etcd", "count"), "speedup"),
+    # Like for like (rc17 bench tail investigation): committed mutations only on BOTH sides
+    # (measure.ETCD_MUTATION_OPS). The all-operation latency.etcd mixes K3s's etcd reads with RustKube's
+    # commit-only histogram, so it is not compared. ADVISORY like every row of that tier: a side without the
+    # value is SKIPped, but a measured regression on both sides still FAILs the verdict.
+    ("etcd_p50_ms", "etcd/store mutation latency p50 (create/update/delete/txn)",
+     ("latency", "etcd_mutations", "p50_ms"), 1.0, "ms", ADVISORY, ("latency", "etcd_mutations", "count"), "speedup"),
+    ("etcd_p95_ms", "etcd/store mutation latency p95 (create/update/delete/txn)",
+     ("latency", "etcd_mutations", "p95_ms"), 1.0, "ms", ADVISORY, ("latency", "etcd_mutations", "count"), "speedup"),
+    ("etcd_p99_ms", "etcd/store mutation latency p99 (create/update/delete/txn)",
+     ("latency", "etcd_mutations", "p99_ms"), 1.0, "ms", ADVISORY, ("latency", "etcd_mutations", "count"), "speedup"),
     ("idle_cpu_pct", "Idle CPU (% of 1 core)",
      ("cpu_and_scheduling", "idle_cpu_percent_of_one_core"), 1.0, "%", ADVISORY, None, "reduction"),
     ("wakeups_per_sec", "Wakeups / sec",

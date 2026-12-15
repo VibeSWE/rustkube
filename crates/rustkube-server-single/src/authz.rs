@@ -40,7 +40,8 @@ use rk_authz::{
     RbacObjectCache, ResourceAttrs, SnapshotStore, Target, UserInfo, bootstrap as rbac_bootstrap,
 };
 use rk_client_api::{
-    GROUP_SYSTEM_AUTHENTICATED, GROUP_SYSTEM_SERVICE_ACCOUNTS, Identity, NODE_USER_PREFIX,
+    GROUP_SYSTEM_AUTHENTICATED, GROUP_SYSTEM_MASTERS, GROUP_SYSTEM_SERVICE_ACCOUNTS, Identity,
+    NODE_USER_PREFIX,
 };
 use rk_store_api::{KvStore, Revision, StoreError, TxnOutcome, TxnRequest};
 
@@ -313,12 +314,49 @@ pub const MIGRATION_V12_CSR_AUTOAPPROVE: &[u8] = b"v12-csr-autoapprove";
 /// additive reconciliation. Administrator `autoupdate: "false"` opt-outs and
 /// extra rules/subjects are preserved.
 pub const MIGRATION_V13_STORAGE_VERSION_MIGRATOR: &[u8] = b"v13-storage-version-migrator";
-/// Migration marker (current): reconciles all 7 in-process
+/// Migration marker: reconciles all 7 in-process
 /// `system:controller:*` `ClusterRole`s and `ClusterRoleBinding`s to upstream's
 /// `kube-system` `ServiceAccount` subjects (`RemoveExtraSubjects=false`,
 /// preserving legacy `User` subjects on existing RustKube stores for rollback
 /// and respecting `rbac.authorization.kubernetes.io/autoupdate: "false"`).
 pub const MIGRATION_V14_CONTROLLER_SERVICE_ACCOUNTS: &[u8] = b"v14-controller-service-accounts";
+/// Migration marker: on top of
+/// [`MIGRATION_V14_CONTROLLER_SERVICE_ACCOUNTS`], the ephemeral volume
+/// controller ([`rk_controller_manager::ephemeral`]) is granted upstream's
+/// `system:controller:ephemeral-volume-controller` role and its `kube-system`
+/// ServiceAccount binding ([`ephemeral_volume_controller_cluster_role`]) via
+/// upstream additive reconciliation; every earlier role stays as it was.
+pub const MIGRATION_V15_EPHEMERAL_VOLUME_CONTROLLER: &[u8] = b"v15-ephemeral-volume-controller";
+/// Migration marker: on top of
+/// [`MIGRATION_V15_EPHEMERAL_VOLUME_CONTROLLER`], the ClusterRole
+/// aggregation controller ([`rk_controller_manager::clusterroleaggregation`])
+/// is granted upstream's `system:controller:clusterrole-aggregation-controller`
+/// role and its `kube-system` ServiceAccount binding
+/// ([`clusterrole_aggregation_controller_cluster_role`]) via upstream
+/// additive reconciliation; every earlier role stays as it was.
+pub const MIGRATION_V16_CLUSTERROLE_AGGREGATION: &[u8] = b"v16-clusterrole-aggregation-controller";
+/// Migration marker: on top of
+/// [`MIGRATION_V16_CLUSTERROLE_AGGREGATION`], the in-process local CSI
+/// resizer ([`crate::csi_provisioner::resize`]) is granted `update` on
+/// `persistentvolumeclaims/status` through the additive
+/// [`ROLE_LOCAL_CSI_RESIZER`] role bound to the provisioner's user
+/// ([`local_csi_resizer_cluster_role`]); the provisioner's own one-time role
+/// is never patched.
+pub const MIGRATION_V17_LOCAL_CSI_RESIZER: &[u8] = b"v17-local-csi-resizer";
+/// Migration marker: on top of [`MIGRATION_V17_LOCAL_CSI_RESIZER`],
+/// the Service load-balancer controller
+/// ([`rk_controller_manager::servicelb`]) is granted
+/// [`service_lb_controller_cluster_role`] and its `kube-system`
+/// ServiceAccount binding; every earlier role stays as it was.
+pub const MIGRATION_V18_SERVICE_LB_CONTROLLER: &[u8] = b"v18-service-lb-controller";
+/// Migration marker (current): on top of
+/// [`MIGRATION_V18_SERVICE_LB_CONTROLLER`], the ValidatingAdmissionPolicy
+/// status controller ([`rk_controller_manager::vapstatus`]) is granted
+/// upstream's `system:controller:validatingadmissionpolicy-status-controller`
+/// role and its `kube-system` ServiceAccount binding
+/// ([`vap_status_controller_cluster_role`]) via upstream additive
+/// reconciliation; every earlier role stays as it was.
+pub const MIGRATION_V19_VAP_STATUS: &[u8] = b"v19-validatingadmissionpolicy-status-controller";
 /// Server-private key recording the one-time kubelet-client RBAC binding
 /// migration (`ClusterRoleBinding/kubeadm:apiserver-kubelet-client` ->
 /// `ClusterRole/system:kubelet-api-admin`, outside all Kubernetes API prefixes).
@@ -603,6 +641,48 @@ pub const LEGACY_USER_STORAGE_VERSION_MIGRATOR_CONTROLLER: &str =
 pub const ROLE_STORAGE_VERSION_MIGRATOR_CONTROLLER: &str =
     "system:controller:storage-version-migrator-controller";
 
+/// ServiceAccount name of the in-process ephemeral volume controller.
+pub const SA_EPHEMERAL_VOLUME_CONTROLLER: &str = "ephemeral-volume-controller";
+/// Username of the in-process ephemeral volume controller (upstream
+/// `kube-system/ephemeral-volume-controller`).
+pub const USER_EPHEMERAL_VOLUME_CONTROLLER: &str =
+    "system:serviceaccount:kube-system:ephemeral-volume-controller";
+/// ClusterRole / ClusterRoleBinding name for the ephemeral volume controller.
+pub const ROLE_EPHEMERAL_VOLUME_CONTROLLER: &str = "system:controller:ephemeral-volume-controller";
+
+/// ServiceAccount name of the in-process ClusterRole aggregation controller.
+pub const SA_CLUSTERROLE_AGGREGATION_CONTROLLER: &str = "clusterrole-aggregation-controller";
+/// Username of the in-process ClusterRole aggregation controller (upstream
+/// `kube-system/clusterrole-aggregation-controller`).
+pub const USER_CLUSTERROLE_AGGREGATION_CONTROLLER: &str =
+    "system:serviceaccount:kube-system:clusterrole-aggregation-controller";
+/// ClusterRole / ClusterRoleBinding name for the ClusterRole aggregation
+/// controller.
+pub const ROLE_CLUSTERROLE_AGGREGATION_CONTROLLER: &str =
+    "system:controller:clusterrole-aggregation-controller";
+
+/// ServiceAccount name of the in-process ValidatingAdmissionPolicy status
+/// controller ([`rk_controller_manager::vapstatus`]).
+pub const SA_VAP_STATUS_CONTROLLER: &str = "validatingadmissionpolicy-status-controller";
+/// Username of the in-process ValidatingAdmissionPolicy status controller
+/// (upstream `kube-system/validatingadmissionpolicy-status-controller`).
+pub const USER_VAP_STATUS_CONTROLLER: &str =
+    "system:serviceaccount:kube-system:validatingadmissionpolicy-status-controller";
+/// ClusterRole / ClusterRoleBinding name for the ValidatingAdmissionPolicy
+/// status controller.
+pub const ROLE_VAP_STATUS_CONTROLLER: &str =
+    "system:controller:validatingadmissionpolicy-status-controller";
+
+/// ServiceAccount name of the in-process Service load-balancer controller
+/// ([`rk_controller_manager::servicelb`]).
+pub const SA_SERVICE_LB_CONTROLLER: &str = "service-lb-controller";
+/// Username of the in-process Service load-balancer controller.
+pub const USER_SERVICE_LB_CONTROLLER: &str =
+    "system:serviceaccount:kube-system:service-lb-controller";
+/// ClusterRole / ClusterRoleBinding name for the Service load-balancer
+/// controller.
+pub const ROLE_SERVICE_LB_CONTROLLER: &str = "system:controller:service-lb-controller";
+
 /// Username of the in-process RBAC snapshot syncer.
 pub const USER_RBAC_SYNCER: &str = "system:rk-rbac-syncer";
 /// ClusterRole / ClusterRoleBinding name for the RBAC snapshot syncer.
@@ -735,6 +815,34 @@ pub fn device_taint_eviction_controller_identity() -> Identity {
 #[must_use]
 pub fn storage_version_migrator_controller_identity() -> Identity {
     controller_sa_identity(USER_STORAGE_VERSION_MIGRATOR_CONTROLLER)
+}
+
+/// Least-privilege identity for the in-process ephemeral volume controller
+/// ([`ephemeral_volume_controller_cluster_role`]).
+#[must_use]
+pub fn ephemeral_volume_controller_identity() -> Identity {
+    controller_sa_identity(USER_EPHEMERAL_VOLUME_CONTROLLER)
+}
+
+/// Least-privilege identity for the in-process Service load-balancer
+/// controller ([`service_lb_controller_cluster_role`]).
+#[must_use]
+pub fn service_lb_controller_identity() -> Identity {
+    controller_sa_identity(USER_SERVICE_LB_CONTROLLER)
+}
+
+/// Least-privilege identity for the in-process ValidatingAdmissionPolicy
+/// status controller ([`vap_status_controller_cluster_role`]).
+#[must_use]
+pub fn vap_status_controller_identity() -> Identity {
+    controller_sa_identity(USER_VAP_STATUS_CONTROLLER)
+}
+
+/// Least-privilege identity for the in-process ClusterRole aggregation
+/// controller ([`clusterrole_aggregation_controller_cluster_role`]).
+#[must_use]
+pub fn clusterrole_aggregation_controller_identity() -> Identity {
+    controller_sa_identity(USER_CLUSTERROLE_AGGREGATION_CONTROLLER)
 }
 
 fn rbac_meta(name: &str) -> ObjectMeta {
@@ -995,6 +1103,68 @@ pub fn rbac_syncer_cluster_role_binding() -> ClusterRoleBinding {
     single_user_binding(ROLE_RBAC_SYNCER, USER_RBAC_SYNCER)
 }
 
+/// `ClusterRole` + `Group("system:nodes")` binding letting every node agent
+/// read what native NetworkPolicy enforcement (`--network-policy=native`,
+/// `rk_proxy::netpol`) compiles from: NetworkPolicies, Namespaces and Pods
+/// (read-only). Nodes are deliberately not granted: `system:node` is bound per
+/// node name, so a stale node identity must keep getting 403 on Nodes.
+pub const ROLE_NETWORK_POLICY_AGENT: &str = "system:rk-network-policy-agent";
+
+/// See [`ROLE_NETWORK_POLICY_AGENT`].
+#[must_use]
+pub fn network_policy_agent_cluster_role() -> ClusterRole {
+    let read = || {
+        Some(vec![
+            "get".to_owned(),
+            "list".to_owned(),
+            "watch".to_owned(),
+        ])
+    };
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_NETWORK_POLICY_AGENT),
+        rules: Some(vec![
+            PolicyRule {
+                verbs: read(),
+                api_groups: vec!["networking.k8s.io".to_owned()],
+                resources: vec!["networkpolicies".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+            PolicyRule {
+                verbs: read(),
+                api_groups: vec![String::new()],
+                resources: vec!["namespaces".to_owned(), "pods".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+        ]),
+        aggregation_rule: None,
+    }
+}
+
+/// See [`ROLE_NETWORK_POLICY_AGENT`]. Bound to every node identity, which is a
+/// deliberate widening of the NodeRestriction model (cluster-wide read of
+/// Pods and Namespaces, as K3s grants its embedded kube-router; F-085). Under
+/// `--network-policy=native` (the default) bootstrap reconciles it with
+/// upstream `autoupdate` semantics; `off` (the supported opt-out) deletes it;
+/// an administrator's `autoupdate: "false"` leaves it untouched either way. A
+/// dedicated netpol identity or server-side per-node rule sets would remove
+/// the widening.
+#[must_use]
+pub fn network_policy_agent_cluster_role_binding() -> ClusterRoleBinding {
+    ClusterRoleBinding {
+        type_meta: ClusterRoleBinding::type_meta(),
+        metadata: rbac_meta(ROLE_NETWORK_POLICY_AGENT),
+        subjects: vec![rbac_bootstrap::group("system:nodes")],
+        role_ref: RoleRef {
+            api_group: "rbac.authorization.k8s.io".to_owned(),
+            kind: "ClusterRole".to_owned(),
+            name: ROLE_NETWORK_POLICY_AGENT.to_owned(),
+        },
+    }
+}
+
 /// Returns the narrow persisted `ClusterRole` for `system:rk-bootstrap`
 /// (no Secrets, no Pods, no Nodes, no `escalate`/`bind` after startup).
 #[must_use]
@@ -1043,7 +1213,9 @@ pub fn bootstrap_cluster_role() -> ClusterRole {
 /// `get/list/watch/create/update/delete` (provision, finalizer, reclaim),
 /// PVCs and StorageClasses read-only, its node's `CSINode`
 /// `get/create/update`, Nodes `get` (the `CSINode` owner reference), and
-/// Events `create`. No Secrets, no Pods, no PVC writes, no `patch`.
+/// Events `create`. No Secrets, no Pods, no PVC writes, no `patch` (the
+/// resizer's claim `/status` writes come from the additive
+/// [`local_csi_resizer_cluster_role`], V17).
 #[must_use]
 pub fn local_csi_provisioner_cluster_role() -> ClusterRole {
     let rule = |verbs: &[&str], group: &str, resources: &[&str]| PolicyRule {
@@ -1078,6 +1250,40 @@ pub fn local_csi_provisioner_cluster_role() -> ClusterRole {
         ]),
         aggregation_rule: None,
     }
+}
+
+/// Additive `ClusterRole` of the in-process local CSI resizer.
+pub const ROLE_LOCAL_CSI_RESIZER: &str = "system:rk-local-csi-provisioner:resizer";
+
+/// What the in-process resizer ([`crate::csi_provisioner::resize`]) needs
+/// on top of [`local_csi_provisioner_cluster_role`] (upstream
+/// `external-resizer-runner`'s `persistentvolumeclaims/status` rule, `update`
+/// only: every write is an RV-guarded replace). Claims, PVs and Events are
+/// already granted.
+#[must_use]
+pub fn local_csi_resizer_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_LOCAL_CSI_RESIZER),
+        rules: Some(vec![PolicyRule {
+            verbs: Some(strs(&["update"])),
+            api_groups: vec![String::new()],
+            resources: strs(&["persistentvolumeclaims/status"]),
+            resource_names: Vec::new(),
+            non_resource_urls: Vec::new(),
+        }]),
+        aggregation_rule: None,
+    }
+}
+
+/// Binds `User("system:rk-local-csi-provisioner")` to
+/// [`local_csi_resizer_cluster_role`].
+#[must_use]
+pub fn local_csi_resizer_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(
+        ROLE_LOCAL_CSI_RESIZER,
+        crate::csi_provisioner::USER_LOCAL_CSI_PROVISIONER,
+    )
 }
 
 /// Binds `User("system:rk-local-csi-provisioner")` to
@@ -1141,8 +1347,34 @@ pub const CORE_CONTROLLERS: [rk_controller_manager::ControllerName; 11] = [
 /// * `PodGarbageCollector`: force deletes orphaned, unscheduled-terminating,
 ///   out-of-service and excess terminated pods. It needs nothing beyond
 ///   [`controller_manager_cluster_role`] (`get list watch delete` on `pods`
-///   and `nodes`, `update` on `pods/status`), so no RBAC migration row.
-pub const REST_CONTROLLERS: [rk_controller_manager::ControllerName; 7] = [
+///   and `nodes`, `update` on `pods/status`), so no RBAC migration row;
+/// * `EphemeralVolume`: creates the PVCs of generic ephemeral volumes, as
+///   its own upstream identity ([`ephemeral_volume_controller_identity`],
+///   V15 grant);
+/// * `ClusterRoleAggregation`: writes aggregated `ClusterRole` rules, as its
+///   own upstream identity ([`clusterrole_aggregation_controller_identity`],
+///   V16 grant);
+/// * `PersistentVolumeExpander`: hands grown claims to their volume's
+///   resizer (an `ExternalExpanding` Event, and the
+///   `volume.kubernetes.io/storage-resizer` annotation for CSI-migrated
+///   in-tree volumes) as the controller manager: it reads claims and PVs and
+///   updates claims, all already granted by
+///   [`controller_manager_cluster_role`], so no RBAC migration row.
+/// * `ServiceAccountToken`: fills and cleans up legacy ServiceAccount token
+///   Secrets as the controller manager (upstream runs it with the
+///   kube-controller-manager's own credentials, not a per-controller
+///   ServiceAccount). [`controller_manager_cluster_role`] already grants
+///   `get list watch update delete` on `secrets` and `get update` on
+///   `serviceaccounts` (a deleted token Secret's reference is removed), so
+///   no RBAC migration row.
+/// * `ServiceLb`: gives `type: LoadBalancer` Services their addresses
+///   (`--lb-mode`; in `off` it only releases what it served), as its own
+///   identity ([`service_lb_controller_identity`], V18 grant).
+/// * `ValidatingAdmissionPolicyStatus`: writes
+///   `validatingadmissionpolicies/status` (`observedGeneration`), as its
+///   own upstream identity
+///   ([`vap_status_controller_identity`], V19 grant).
+pub const REST_CONTROLLERS: [rk_controller_manager::ControllerName; 13] = [
     rk_controller_manager::ControllerName::CronJob,
     rk_controller_manager::ControllerName::HorizontalPodAutoscaler,
     rk_controller_manager::ControllerName::ResourceQuota,
@@ -1150,6 +1382,12 @@ pub const REST_CONTROLLERS: [rk_controller_manager::ControllerName; 7] = [
     rk_controller_manager::ControllerName::Endpoints,
     rk_controller_manager::ControllerName::EndpointSliceMirroring,
     rk_controller_manager::ControllerName::PodGarbageCollector,
+    rk_controller_manager::ControllerName::EphemeralVolume,
+    rk_controller_manager::ControllerName::ClusterRoleAggregation,
+    rk_controller_manager::ControllerName::PersistentVolumeExpander,
+    rk_controller_manager::ControllerName::ServiceAccountToken,
+    rk_controller_manager::ControllerName::ServiceLb,
+    rk_controller_manager::ControllerName::ValidatingAdmissionPolicyStatus,
 ];
 
 /// Returns the additive `ClusterRole` of [`REST_CONTROLLERS`] (bound to the
@@ -1875,6 +2113,166 @@ pub fn storage_version_migrator_controller_cluster_role_binding() -> ClusterRole
     )
 }
 
+/// Upstream `system:controller:ephemeral-volume-controller`
+/// (`plugin/pkg/auth/authorizer/rbac/bootstrappolicy/controller_policy.go`):
+///
+/// ```text
+/// NewRule("get", "list", "watch").Groups(legacyGroup).Resources("pods")
+/// NewRule("update").Groups(legacyGroup).Resources("pods/finalizers")
+/// NewRule("get", "list", "watch", "create").Groups(legacyGroup).Resources("persistentvolumeclaims")
+/// eventsRule()
+/// ```
+#[must_use]
+pub fn ephemeral_volume_controller_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_EPHEMERAL_VOLUME_CONTROLLER),
+        rules: Some(vec![
+            wildcard_rule(&["get", "list", "watch"], &[""], &["pods"]),
+            wildcard_rule(&["update"], &[""], &["pods/finalizers"]),
+            wildcard_rule(
+                &["get", "list", "watch", "create"],
+                &[""],
+                &["persistentvolumeclaims"],
+            ),
+            wildcard_rule(
+                &["create", "update", "patch"],
+                &["", "events.k8s.io"],
+                &["events"],
+            ),
+        ]),
+        aggregation_rule: None,
+    }
+}
+
+/// Binds [`ephemeral_volume_controller_cluster_role`] to
+/// `ServiceAccount("kube-system/ephemeral-volume-controller")`.
+#[must_use]
+pub fn ephemeral_volume_controller_cluster_role_binding() -> ClusterRoleBinding {
+    single_sa_binding(
+        ROLE_EPHEMERAL_VOLUME_CONTROLLER,
+        SA_EPHEMERAL_VOLUME_CONTROLLER,
+    )
+}
+
+/// `system:controller:service-lb-controller`: upstream's
+/// `system:controller:service-controller` (cloud-controller-manager:
+/// read Services and Nodes, write `services/status`, events) plus what this
+/// in-cluster implementation needs on top: `update` on `services` (its
+/// finalizer and the `lb.rustkube.io/announced-by` annotation), read-only
+/// EndpointSlices (`externalTrafficPolicy: Local` announcers) and read-only
+/// Leases (node liveness in `kube-node-lease`).
+#[must_use]
+pub fn service_lb_controller_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_SERVICE_LB_CONTROLLER),
+        rules: Some(vec![
+            wildcard_rule(&["get", "list", "watch", "update"], &[""], &["services"]),
+            wildcard_rule(&["update", "patch"], &[""], &["services/status"]),
+            wildcard_rule(&["get", "list", "watch"], &[""], &["nodes"]),
+            wildcard_rule(
+                &["get", "list", "watch"],
+                &["discovery.k8s.io"],
+                &["endpointslices"],
+            ),
+            wildcard_rule(
+                &["get", "list", "watch"],
+                &["coordination.k8s.io"],
+                &["leases"],
+            ),
+            wildcard_rule(
+                &["create", "update", "patch"],
+                &["", "events.k8s.io"],
+                &["events"],
+            ),
+        ]),
+        aggregation_rule: None,
+    }
+}
+
+/// Binds [`service_lb_controller_cluster_role`] to
+/// `ServiceAccount("kube-system/service-lb-controller")`.
+#[must_use]
+pub fn service_lb_controller_cluster_role_binding() -> ClusterRoleBinding {
+    single_sa_binding(ROLE_SERVICE_LB_CONTROLLER, SA_SERVICE_LB_CONTROLLER)
+}
+
+/// Upstream `system:controller:validatingadmissionpolicy-status-controller`
+/// (`plugin/pkg/auth/authorizer/rbac/bootstrappolicy/controller_policy.go`):
+///
+/// ```text
+/// NewRule("get", "list", "watch").Groups(admissionRegistrationGroup).Resources("validatingadmissionpolicies")
+/// NewRule("get", "patch", "update").Groups(admissionRegistrationGroup).Resources("validatingadmissionpolicies/status")
+/// eventsRule()
+/// ```
+#[must_use]
+pub fn vap_status_controller_cluster_role() -> ClusterRole {
+    const GROUP: &str = "admissionregistration.k8s.io";
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_VAP_STATUS_CONTROLLER),
+        rules: Some(vec![
+            wildcard_rule(
+                &["get", "list", "watch"],
+                &[GROUP],
+                &["validatingadmissionpolicies"],
+            ),
+            wildcard_rule(
+                &["get", "patch", "update"],
+                &[GROUP],
+                &["validatingadmissionpolicies/status"],
+            ),
+            wildcard_rule(
+                &["create", "update", "patch"],
+                &["", "events.k8s.io"],
+                &["events"],
+            ),
+        ]),
+        aggregation_rule: None,
+    }
+}
+
+/// Binds [`vap_status_controller_cluster_role`] to
+/// `ServiceAccount("kube-system/validatingadmissionpolicy-status-controller")`.
+#[must_use]
+pub fn vap_status_controller_cluster_role_binding() -> ClusterRoleBinding {
+    single_sa_binding(ROLE_VAP_STATUS_CONTROLLER, SA_VAP_STATUS_CONTROLLER)
+}
+
+/// Upstream `system:controller:clusterrole-aggregation-controller`
+/// (`plugin/pkg/auth/authorizer/rbac/bootstrappolicy/controller_policy.go`):
+///
+/// ```text
+/// NewRule("escalate", "get", "list", "watch", "update", "patch").Groups(rbacGroup).Resources("clusterroles")
+/// ```
+///
+/// `escalate` lets it write rules it does not itself hold (an aggregated
+/// role's rules are those of the roles it selects).
+#[must_use]
+pub fn clusterrole_aggregation_controller_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_CLUSTERROLE_AGGREGATION_CONTROLLER),
+        rules: Some(vec![wildcard_rule(
+            &["escalate", "get", "list", "watch", "update", "patch"],
+            &["rbac.authorization.k8s.io"],
+            &["clusterroles"],
+        )]),
+        aggregation_rule: None,
+    }
+}
+
+/// Binds [`clusterrole_aggregation_controller_cluster_role`] to
+/// `ServiceAccount("kube-system/clusterrole-aggregation-controller")`.
+#[must_use]
+pub fn clusterrole_aggregation_controller_cluster_role_binding() -> ClusterRoleBinding {
+    single_sa_binding(
+        ROLE_CLUSTERROLE_AGGREGATION_CONTROLLER,
+        SA_CLUSTERROLE_AGGREGATION_CONTROLLER,
+    )
+}
+
 fn is_node_graph_scoped_resource(resource: &str) -> bool {
     let base = resource.split_once('/').map_or(resource, |(b, _)| b);
     matches!(
@@ -2062,6 +2460,7 @@ pub fn bootstrap_cluster_roles() -> Vec<ClusterRole> {
     roles.push(resourceclaim_controller_cluster_role());
     roles.push(rbac_syncer_cluster_role());
     roles.push(bootstrap_cluster_role());
+    roles.push(network_policy_agent_cluster_role());
     roles
 }
 
@@ -2180,7 +2579,15 @@ impl Drop for BootstrapActiveGuard<'_> {
 /// [`AuthorizerSet::external`], which never contains it. Even there it is
 /// active ONLY while a [`BootstrapActiveGuard`] is alive. Never grants
 /// `system:masters` or access to Pods, Secrets, or Nodes; ConfigMaps,
-/// Services and Deployments only by name for the CoreDNS add-on.
+/// Services and Deployments only by name for the CoreDNS add-on, plus
+/// `update` of the worker settings ConfigMap (F-156). EndpointSlices only in
+/// `default`: `kubernetes`, plus (F-220) `delete` of the canonical per-port
+/// `kubernetes-<port>` names and a `list` with exactly
+/// [`crate::bootstrap::KUBERNETES_OWNED_SLICES_SELECTOR`]. Core `events`:
+/// collection `create` in `default` (F-234: the `EndpointSliceConflict`
+/// Warning about a foreign `kubernetes` slice) and `kube-system` (F-250: the
+/// CoreDNS add-on's `CorefileRoutingUnchecked` Warning) only; no other verb,
+/// no `events.k8s.io`.
 struct BootstrapPhaseAuthorizer {
     gate: BootstrapPhaseGate,
 }
@@ -2207,7 +2614,16 @@ impl BootstrapPhaseAuthorizer {
             )
             && ((verb == "create" && res.name.is_empty())
                 || (matches!(verb, "create" | "get")
-                    && crate::coredns::is_addon_object(res.resource, res.name)))
+                    && crate::coredns::is_addon_object(res.resource, res.name))
+                // F-250: read (only) the ConfigMap a K3s-style Corefile
+                // imports server blocks from.
+                || (verb == "get" && crate::coredns::is_addon_read_only(res.resource, res.name))
+                // F-156: the worker settings are this server's (F-139):
+                // `node_config::ensure` rewrites a differing or legacy object
+                // at startup. Update of that one object only.
+                || (verb == "update"
+                    && res.resource == "configmaps"
+                    && res.name == crate::node_config::NAME))
         {
             return true;
         }
@@ -2218,8 +2634,32 @@ impl BootstrapPhaseAuthorizer {
                     && (res.name.is_empty() || res.name == "kubernetes")
             }
             ("", "services" | "endpoints", "", "get" | "update")
-            | ("discovery.k8s.io", "endpointslices", "", "get" | "update" | "delete") => {
+            | ("discovery.k8s.io", "endpointslices", "", "get" | "update") => {
                 attrs.request.namespace == "default" && res.name == "kubernetes"
+            }
+            // F-220: a single-node start deletes the per-port slices an
+            // earlier HA voter set left (`publish_boot_endpoints`): delete of
+            // canonical `kubernetes-<port>` names and a `list` with exactly
+            // the owned-slice selector, in `default` only.
+            ("discovery.k8s.io", "endpointslices", "", "delete") => {
+                attrs.request.namespace == "default"
+                    && (res.name == "kubernetes"
+                        || crate::bootstrap::kubernetes_port_slice_port(res.name).is_some())
+            }
+            ("discovery.k8s.io", "endpointslices", "", "list") => {
+                attrs.request.namespace == "default"
+                    && res.name.is_empty()
+                    && attrs.label_selector.is_some_and(|l| {
+                        l.raw_selector == crate::bootstrap::KUBERNETES_OWNED_SLICES_SELECTOR
+                    })
+            }
+            // Collection POST of core Events in two namespaces only: F-234's
+            // `EndpointSliceConflict` Warning in `default`, and F-250's
+            // CoreDNS add-on `CorefileRoutingUnchecked` Warning in
+            // `kube-system`.
+            ("", "events", "", "create") => {
+                (attrs.request.namespace == "default" || attrs.request.namespace == "kube-system")
+                    && res.name.is_empty()
             }
             // Read-only: start-up validation of persisted ClusterIPs against
             // `--service-cidr` (`bootstrap::validate_persisted_service_ips`).
@@ -2492,7 +2932,8 @@ pub use rk_controller_manager::endpointslice::ENDPOINTSLICE_CONTROLLER_USER;
 ///   unnamed `watch`: a bootstrap token never sees other nodes' requests);
 /// * `system:controller:certificate-controller` may read / list / watch /
 ///   delete (garbage collection) CSRs, update their `approval` and `status`
-///   subresources, `approve`/`sign` the kubelet signers, `get` Nodes
+///   subresources, `approve`/`sign` the kubelet signers, `sign` (never
+///   `approve`) `kubernetes.io/kube-apiserver-client`, `get` Nodes
 ///   (to refuse bootstrap requests for an existing node's identity), and
 ///   `create` / `get` / `update` its durable node-identity claim
 ///   `ConfigMap`s (`kube-system/rk-node-claim-*`, never any other);
@@ -2586,14 +3027,26 @@ impl AgentJoinAuthorizer {
             ("authorization.k8s.io", "subjectaccessreviews", "") => {
                 user.name == CSR_CONTROLLER_USER && verb == "create"
             }
+            // Upstream's certificate-controller role: `approve` only the
+            // kubelet signers it auto-approves, `sign` those plus
+            // kube-apiserver-client (issued only after an explicit
+            // `/approval` by someone else, RC16FB-01).
             ("certificates.k8s.io", "signers", "") => {
                 user.name == CSR_CONTROLLER_USER
-                    && matches!(verb, "approve" | "sign")
-                    && matches!(
-                        res.name,
-                        rk_authn::SIGNER_KUBE_APISERVER_CLIENT_KUBELET
-                            | rk_authn::SIGNER_KUBELET_SERVING
-                    )
+                    && match verb {
+                        "approve" => matches!(
+                            res.name,
+                            rk_authn::SIGNER_KUBE_APISERVER_CLIENT_KUBELET
+                                | rk_authn::SIGNER_KUBELET_SERVING
+                        ),
+                        "sign" => matches!(
+                            res.name,
+                            rk_authn::SIGNER_KUBE_APISERVER_CLIENT_KUBELET
+                                | rk_authn::SIGNER_KUBELET_SERVING
+                                | rk_authn::SIGNER_KUBE_APISERVER_CLIENT
+                        ),
+                        _ => false,
+                    }
             }
             _ => false,
         }
@@ -3023,6 +3476,130 @@ impl RbacTraitAuthorizer for HealthGatedRbacAuthorizer {
     }
 }
 
+/// Chain name of [`NodeConfigGuard`].
+const NODE_CONFIG_GUARD: &str = "node-config-guard";
+
+/// Deny reason of [`NodeConfigGuard`].
+pub const NODE_CONFIG_GUARD_DENY_REASON: &str =
+    "kube-system/rustkube-node-config is written only by the RustKube control plane";
+
+/// F-157: the worker settings ConfigMap ([`crate::node_config`]), which
+/// workers trust for their host network, is written only by this server:
+/// its `system:rk-bootstrap` publisher (the startup bootstrap loopback, or
+/// the Lease-fenced add-on loopback of an HA term, which has its own
+/// authorizer; never an HTTPS caller) and `system:masters` break-glass
+/// (decided before this guard; the next start or term rewrites the object
+/// from the flags). Every other `create` / `update` / `patch` / `delete` of
+/// that object, and a `deletecollection` of `kube-system` ConfigMaps (which
+/// would include it), is denied, whatever RBAC grants. A collection `POST`
+/// is authorized with an empty name: [`NodeConfigCreateGuard`] rejects it in
+/// admission on the decoded name (rc6).
+#[derive(Clone, Copy, Debug)]
+struct NodeConfigGuard {
+    /// `system:rk-bootstrap` passes (the internal bootstrap chain only).
+    allow_bootstrap: bool,
+}
+
+impl NodeConfigGuard {
+    fn denies(self, attrs: &Attributes<'_>) -> bool {
+        let Target::Resource(res) = attrs.request.target else {
+            return false;
+        };
+        if !res.group.is_empty()
+            || res.resource != "configmaps"
+            || attrs.request.namespace != crate::node_config::NAMESPACE
+            || (self.allow_bootstrap && attrs.request.user.name == USER_BOOTSTRAP)
+        {
+            return false;
+        }
+        match attrs.request.verb {
+            "deletecollection" => true,
+            "create" | "update" | "patch" | "delete" => res.name == crate::node_config::NAME,
+            _ => false,
+        }
+    }
+}
+
+impl RbacTraitAuthorizer for NodeConfigGuard {
+    fn decide(&self, attrs: &Attributes<'_>) -> RbacDecision {
+        if self.denies(attrs) {
+            RbacDecision::Deny
+        } else {
+            RbacDecision::NoOpinion
+        }
+    }
+
+    fn explain(&self, attrs: &Attributes<'_>) -> AuthorizerResult {
+        if self.denies(attrs) {
+            AuthorizerResult {
+                decision: RbacDecision::Deny,
+                reason: NODE_CONFIG_GUARD_DENY_REASON.to_owned(),
+                error: String::new(),
+            }
+        } else {
+            AuthorizerResult::bare(RbacDecision::NoOpinion)
+        }
+    }
+
+    fn rules_for(&self, _user: &rk_authz::Subject<'_>, _ns: &str) -> rk_authz::RuleResolution {
+        rk_authz::RuleResolution::default()
+    }
+}
+
+/// Admission plugin name of [`NodeConfigCreateGuard`].
+const NODE_CONFIG_CREATE_GUARD: &str = "RustKubeNodeConfigGuard";
+
+/// F-157 (rc6): [`NodeConfigGuard`] on the decoded object, for the one write
+/// authorization cannot see: an HTTP collection `POST` is authorized on its
+/// URL, whose object name is empty (upstream
+/// `apiserver/pkg/endpoints/filters/authorization.go`); the body's name is
+/// known only after decoding. Validating admission of every external (HTTPS)
+/// pipeline therefore rejects a `create` of `kube-system/`
+/// [`crate::node_config::NAME`] by anyone but `system:masters` break-glass.
+/// The server's own publishers write through private loopbacks
+/// (bootstrap, HA add-on term) that never carry this plugin, so — as with
+/// [`NodeConfigGuard`]`{ allow_bootstrap: false }` — no HTTPS caller creates
+/// it, even one presenting or impersonating `system:rk-bootstrap`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct NodeConfigCreateGuard;
+
+impl NodeConfigCreateGuard {
+    fn denies(attrs: &rk_admission::AdmissionAttributes, name: &str) -> bool {
+        attrs.operation == rk_admission::AdmissionOperation::Create
+            && attrs.subresource.is_none()
+            && attrs.gvr.group.is_empty()
+            && attrs.gvr.resource == "configmaps"
+            && attrs.namespace == crate::node_config::NAMESPACE
+            && (attrs.name == crate::node_config::NAME || name == crate::node_config::NAME)
+            && !attrs.identity.in_group(GROUP_SYSTEM_MASTERS)
+    }
+}
+
+impl rk_apiserver::AdmissionPlugin for NodeConfigCreateGuard {
+    fn validate(
+        &self,
+        attrs: &rk_admission::AdmissionAttributes,
+        obj: &rk_admission::AdmissionObject,
+        _old: Option<&rk_admission::AdmissionObject>,
+    ) -> Result<(), rk_admission::AdmissionError> {
+        if Self::denies(attrs, &obj.metadata().name) {
+            return Err(node_config_create_denied());
+        }
+        Ok(())
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn node_config_create_denied() -> rk_admission::AdmissionError {
+    rk_admission::AdmissionError::forbidden(
+        NODE_CONFIG_CREATE_GUARD,
+        rk_api_meta::GroupResource::new("", "configmaps"),
+        crate::node_config::NAME,
+        NODE_CONFIG_GUARD_DENY_REASON,
+    )
+}
+
 /// Authorizer chains built by [`build_authorizer`].
 #[derive(Debug)]
 pub struct AuthorizerSet {
@@ -3031,12 +3608,18 @@ pub struct AuthorizerSet {
     pub snapshot_store: Arc<SnapshotStore>,
     /// Switch of the startup-only bootstrap authorizer (inactive).
     pub bootstrap_gate: BootstrapPhaseGate,
-    /// `system:masters` -> node-scoped resource graph -> live gated RBAC.
-    /// Used by the HTTPS listeners (requests AND impersonation checks) and
-    /// by every long-running in-process component. It NEVER contains the
-    /// bootstrap authorizer, so no HTTPS caller (even one presenting or
-    /// impersonating `system:rk-bootstrap`) can ever receive its grants.
+    /// External authorizer chain configured by `--authorization-mode`
+    /// (default: `system:masters` -> `NODE_CONFIG_GUARD` -> node-scoped -> live
+    /// gated RBAC). Used by the HTTPS listeners (requests AND impersonation
+    /// checks) and `ServerHandle::loopback()`. It NEVER contains the bootstrap
+    /// authorizer, so no HTTPS caller can ever receive startup bootstrap grants.
     pub external: ChainAuthorizerAdapter,
+    /// `system:masters` -> `NODE_CONFIG_GUARD` -> node-scoped -> live gated
+    /// RBAC (NO startup bootstrap gate, unaffected by external
+    /// `--authorization-mode`). Used by long-running in-process controllers
+    /// and scheduler so `--authorization-mode=AlwaysDeny` never breaks
+    /// controller startup or readiness.
+    pub internal_controllers: ChainAuthorizerAdapter,
     /// `system:masters` -> startup-only bootstrap -> node-scoped -> live
     /// gated RBAC. Used ONLY by the internal bootstrap `Loopback`.
     pub internal_bootstrap: ChainAuthorizerAdapter,
@@ -3126,6 +3709,45 @@ where
     S: ControlPlaneStore,
     S::Watch: 'static,
 {
+    build_authorizer_with_modes(
+        store,
+        local_node_name,
+        rbac_healthy,
+        bootstrap_reconciled,
+        agent_join,
+        csr_controller,
+        &crate::config::DEFAULT_AUTHORIZATION_MODES,
+    )
+}
+
+/// [`build_authorizer_full`] with configurable external `--authorization-mode`
+/// chain (`Node`, `RBAC`, `AlwaysAllow`, `AlwaysDeny`).
+///
+/// The internal bootstrap authorizer always retains the full `Node` + `RBAC`
+/// chain so startup bootstrap and in-process controllers never lose access.
+///
+/// # Errors
+/// [`ServerError`] if `modes` is empty or authorizer chain construction fails.
+pub fn build_authorizer_with_modes<S>(
+    store: S,
+    local_node_name: String,
+    rbac_healthy: Arc<AtomicBool>,
+    bootstrap_reconciled: Arc<AtomicBool>,
+    agent_join: bool,
+    csr_controller: bool,
+    modes: &[crate::config::AuthorizationMode],
+) -> Result<AuthorizerSet, ServerError>
+where
+    S: ControlPlaneStore,
+    S::Watch: 'static,
+{
+    use crate::config::AuthorizationMode;
+
+    if modes.is_empty() {
+        return Err(err_auth(
+            "--authorization-mode must contain at least one mode",
+        ));
+    }
     let empty_snapshot = RbacObjectCache::new().compile();
     let snapshot_store = Arc::new(SnapshotStore::new(empty_snapshot));
     let bootstrap_gate = BootstrapPhaseGate::new();
@@ -3152,25 +3774,73 @@ where
         reconciled: bootstrap_reconciled,
     });
 
-    let mut external: Vec<(String, Arc<dyn RbacTraitAuthorizer>)> =
-        vec![("node".to_owned(), Arc::clone(&node_authz) as _)];
-    let mut internal: Vec<(String, Arc<dyn RbacTraitAuthorizer>)> = vec![
-        ("bootstrap".to_owned(), bootstrap_authz as _),
-        ("node".to_owned(), node_authz as _),
+    // F-157: right after `system:masters`, before any grant.
+    let mut external: Vec<(String, Arc<dyn RbacTraitAuthorizer>)> = vec![(
+        NODE_CONFIG_GUARD.to_owned(),
+        Arc::new(NodeConfigGuard {
+            allow_bootstrap: false,
+        }) as _,
+    )];
+    let mut controllers: Vec<(String, Arc<dyn RbacTraitAuthorizer>)> = vec![
+        (
+            NODE_CONFIG_GUARD.to_owned(),
+            Arc::new(NodeConfigGuard {
+                allow_bootstrap: false,
+            }) as _,
+        ),
+        ("node".to_owned(), Arc::clone(&node_authz) as _),
     ];
+    let mut internal: Vec<(String, Arc<dyn RbacTraitAuthorizer>)> = vec![
+        (
+            NODE_CONFIG_GUARD.to_owned(),
+            Arc::new(NodeConfigGuard {
+                allow_bootstrap: true,
+            }) as _,
+        ),
+        ("bootstrap".to_owned(), bootstrap_authz as _),
+        ("node".to_owned(), Arc::clone(&node_authz) as _),
+    ];
+    let mut extra_node_authorizer: Option<(&'static str, Arc<dyn RbacTraitAuthorizer>)> = None;
     if agent_join {
         let join: Arc<dyn RbacTraitAuthorizer> = Arc::new(AgentJoinAuthorizer);
-        external.push(("agent-join".to_owned(), Arc::clone(&join)));
-        internal.push(("agent-join".to_owned(), join));
+        controllers.push(("agent-join".to_owned(), Arc::clone(&join)));
+        internal.push(("agent-join".to_owned(), Arc::clone(&join)));
+        extra_node_authorizer = Some(("agent-join", join));
     } else if csr_controller {
         let csr: Arc<dyn RbacTraitAuthorizer> = Arc::new(CsrControllerAuthorizer);
-        external.push(("certificate-controller".to_owned(), Arc::clone(&csr)));
-        internal.push(("certificate-controller".to_owned(), csr));
+        controllers.push(("certificate-controller".to_owned(), Arc::clone(&csr)));
+        internal.push(("certificate-controller".to_owned(), Arc::clone(&csr)));
+        extra_node_authorizer = Some(("certificate-controller", csr));
     }
-    external.push(("rbac".to_owned(), Arc::clone(&rbac_authz) as _));
-    internal.push(("rbac".to_owned(), rbac_authz as _));
+    controllers.push(("rbac".to_owned(), Arc::clone(&rbac_authz) as _));
+    internal.push(("rbac".to_owned(), Arc::clone(&rbac_authz) as _));
+
+    for &mode in modes {
+        match mode {
+            AuthorizationMode::Node => {
+                external.push(("node".to_owned(), Arc::clone(&node_authz) as _));
+                if let Some((name, ref authz)) = extra_node_authorizer {
+                    external.push((name.to_owned(), Arc::clone(authz)));
+                }
+            }
+            AuthorizationMode::Rbac => {
+                external.push(("rbac".to_owned(), Arc::clone(&rbac_authz) as _));
+            }
+            AuthorizationMode::AlwaysAllow => {
+                external.push((
+                    "AlwaysAllow".to_owned(),
+                    Arc::new(rk_authz::AlwaysAllow) as _,
+                ));
+            }
+            AuthorizationMode::AlwaysDeny => {
+                external.push(("AlwaysDeny".to_owned(), Arc::new(rk_authz::AlwaysDeny) as _));
+            }
+        }
+    }
     let external = AuthorizerChain::with_privileged_group(external)
         .map_err(|e| err_auth(format!("build external AuthorizerChain: {e}")))?;
+    let internal_controllers = AuthorizerChain::with_privileged_group(controllers)
+        .map_err(|e| err_auth(format!("build internal controllers AuthorizerChain: {e}")))?;
     let internal_bootstrap = AuthorizerChain::with_privileged_group(internal)
         .map_err(|e| err_auth(format!("build internal bootstrap AuthorizerChain: {e}")))?;
 
@@ -3178,6 +3848,9 @@ where
         snapshot_store,
         bootstrap_gate,
         external: ChainAuthorizerAdapter { chain: external },
+        internal_controllers: ChainAuthorizerAdapter {
+            chain: internal_controllers,
+        },
         internal_bootstrap: ChainAuthorizerAdapter {
             chain: internal_bootstrap,
         },
@@ -3307,18 +3980,24 @@ impl ApiserverAuthorizer for DefaultServiceCidrReconcilerAuthorizer {
     }
 }
 
-/// Narrowly scoped internal authorizer for the HA Lease-takeover reconciler of
-/// the apiserver's own `default/kubernetes` Service endpoints
-/// ([`crate::bootstrap::reconcile_kubernetes_service_endpoints`]).
+/// Narrowly scoped internal authorizer for the apiserver's own
+/// `default/kubernetes` Service and backends: the HA Lease-term Service
+/// reconciler ([`crate::bootstrap::reconcile_kubernetes_service`]) and every
+/// HA voter's lease endpoint reconciler ([`crate::apiserver_leases`]).
 ///
-/// Wired ONLY into the private in-process loopback the active
-/// `kube-controller-manager` Lease holder uses (wrapped in a Lease-term fence)
-/// — never into [`AuthorizerSet::external`], any HTTPS listener, or
+/// Wired ONLY into those private in-process loopbacks (the term's is wrapped
+/// in a Lease-term fence) — never into [`AuthorizerSet::external`], any HTTPS listener, or
 /// [`crate::ServerHandle`]. Grants `system:rk-bootstrap` EXCLUSIVELY:
 /// `get`/`create`/`update` on core `services` and `endpoints` named
-/// `default/kubernetes`, and `get`/`create`/`update`/`delete` on
-/// `discovery.k8s.io/endpointslices` `default/kubernetes` (no subresources,
-/// other names or namespaces, RBAC, or `system:masters`).
+/// `default/kubernetes`, `get`/`create`/`update`/`delete` on
+/// `discovery.k8s.io/endpointslices` `default/kubernetes` and on the HA
+/// voters' per-port slices `default/kubernetes-<port>`
+/// ([`crate::bootstrap::kubernetes_port_slice_name`]), and `list` of
+/// `default` endpointslices with exactly
+/// [`crate::bootstrap::KUBERNETES_OWNED_SLICES_SELECTOR`], and `create` of
+/// core `events` in `default` (F-221's `EndpointSliceConflict` Warning; no
+/// get/list/update/delete of Events, no `events.k8s.io`) — no subresources,
+/// other names, selectors or namespaces, RBAC, or `system:masters`.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct KubernetesServiceEndpointsAuthorizer;
 
@@ -3334,11 +4013,22 @@ impl KubernetesServiceEndpointsAuthorizer {
         let named = |create_collection: bool| {
             attrs.name == "kubernetes" || (create_collection && attrs.name.is_empty())
         };
+        let port_slice = || crate::bootstrap::kubernetes_port_slice_port(attrs.name).is_some();
         match (attrs.api_group, attrs.resource, attrs.verb) {
-            ("", "services" | "endpoints", "get" | "update")
-            | ("discovery.k8s.io", "endpointslices", "get" | "update" | "delete") => named(false),
-            ("", "services" | "endpoints", "create")
-            | ("discovery.k8s.io", "endpointslices", "create") => named(true),
+            ("", "services" | "endpoints", "get" | "update") => named(false),
+            ("discovery.k8s.io", "endpointslices", "get" | "update" | "delete") => {
+                named(false) || port_slice()
+            }
+            ("", "services" | "endpoints", "create") => named(true),
+            ("discovery.k8s.io", "endpointslices", "create") => named(true) || port_slice(),
+            // Stale per-port slice discovery (`delete_stale_kubernetes_port_slices`).
+            ("discovery.k8s.io", "endpointslices", "list") => {
+                attrs.name.is_empty()
+                    && attrs.label_selector == crate::bootstrap::KUBERNETES_OWNED_SLICES_SELECTOR
+            }
+            // F-221: the `EndpointSliceConflict` Warning Event (collection
+            // POST of core Events in `default` only).
+            ("", "events", "create") => attrs.name.is_empty(),
             _ => false,
         }
     }
@@ -3413,10 +4103,24 @@ impl CorednsAddonAuthorizer {
                 let named = crate::coredns::is_addon_object(attrs.resource, attrs.name);
                 attrs.namespace == "kube-system"
                     && match attrs.verb {
-                        "get" => named,
+                        // F-250: also read (only) the ConfigMap a K3s-style
+                        // Corefile imports server blocks from.
+                        "get" => {
+                            named || crate::coredns::is_addon_read_only(attrs.resource, attrs.name)
+                        }
                         "create" => named || attrs.name.is_empty(),
+                        // F-139: the worker settings are this server's,
+                        // not user-owned like the CoreDNS objects.
+                        "update" => {
+                            attrs.resource == "configmaps" && attrs.name == crate::node_config::NAME
+                        }
                         _ => false,
                     }
+            }
+            // F-250: the `CorefileRoutingUnchecked` Warning Event
+            // (collection POST of core Events in `kube-system` only).
+            ("", "events") => {
+                attrs.namespace == "kube-system" && attrs.verb == "create" && attrs.name.is_empty()
             }
             ("rbac.authorization.k8s.io", "clusterroles" | "clusterrolebindings") => {
                 attrs.namespace.is_empty()
@@ -3722,6 +4426,49 @@ mod tests {
         );
     }
 
+    /// The expand controller runs as `system:rk-controller-manager`: every
+    /// request it makes is already granted, so no RBAC migration row.
+    #[test]
+    fn controller_manager_role_covers_expand_controller() {
+        let role = controller_manager_cluster_role();
+        for (r, verb) in [
+            ("persistentvolumeclaims", "list"),
+            ("persistentvolumeclaims", "watch"),
+            ("persistentvolumeclaims", "update"),
+            ("persistentvolumes", "get"),
+            ("events", "create"),
+        ] {
+            assert!(role_allows(&role, "", r, verb), "{verb} {r}");
+        }
+        assert!(
+            REST_CONTROLLERS
+                .contains(&rk_controller_manager::ControllerName::PersistentVolumeExpander)
+        );
+    }
+
+    /// The tokens controller runs as `system:rk-controller-manager`
+    /// (upstream: the controller manager's own client): every request it
+    /// makes is already granted, so it needs no RBAC migration row.
+    #[test]
+    fn controller_manager_role_covers_sa_token_controller() {
+        let role = controller_manager_cluster_role();
+        for (r, verb) in [
+            ("secrets", "list"),
+            ("secrets", "watch"),
+            ("secrets", "get"),
+            ("secrets", "update"),
+            ("secrets", "delete"),
+            ("serviceaccounts", "list"),
+            ("serviceaccounts", "watch"),
+            ("serviceaccounts", "get"),
+        ] {
+            assert!(role_allows(&role, "", r, verb), "{verb} {r}");
+        }
+        assert!(
+            REST_CONTROLLERS.contains(&rk_controller_manager::ControllerName::ServiceAccountToken)
+        );
+    }
+
     #[test]
     fn chain_authorizer_adapter_forwards_explain_authz_and_rules_for() {
         let mut cache = RbacObjectCache::with_bootstrap_policy();
@@ -3810,6 +4557,325 @@ mod tests {
         );
     }
 
+    /// F-157: only the server writes the worker settings ConfigMap.
+    #[test]
+    fn node_config_guard_denies_every_other_writer() {
+        let mk = |user: &'static str,
+                  verb: &'static str,
+                  namespace: &'static str,
+                  name: &'static str| {
+            let user = UserInfo::new(user, &[]);
+            NodeConfigGuard {
+                allow_bootstrap: true,
+            }
+            .decide(&Attributes::new(AuthzRequest {
+                user,
+                verb,
+                namespace,
+                target: Target::Resource(ResourceAttrs {
+                    group: "",
+                    resource: "configmaps",
+                    subresource: "",
+                    name,
+                }),
+            }))
+        };
+        let name = crate::node_config::NAME;
+        for verb in ["create", "update", "patch", "delete"] {
+            assert_eq!(
+                mk("alice", verb, "kube-system", name),
+                RbacDecision::Deny,
+                "{verb}"
+            );
+            assert_eq!(
+                mk(USER_BOOTSTRAP, verb, "kube-system", name),
+                RbacDecision::NoOpinion,
+                "the internal publisher may {verb}"
+            );
+            assert_eq!(
+                mk("alice", verb, "kube-system", "other"),
+                RbacDecision::NoOpinion
+            );
+            assert_eq!(mk("alice", verb, "default", name), RbacDecision::NoOpinion);
+        }
+        assert_eq!(
+            mk("alice", "deletecollection", "kube-system", ""),
+            RbacDecision::Deny
+        );
+        for verb in ["get", "list", "watch"] {
+            assert_eq!(
+                mk("alice", verb, "kube-system", name),
+                RbacDecision::NoOpinion
+            );
+        }
+        let external = NodeConfigGuard {
+            allow_bootstrap: false,
+        };
+        let attrs = Attributes::new(AuthzRequest {
+            user: UserInfo::new(USER_BOOTSTRAP, &[]),
+            verb: "update",
+            namespace: "kube-system",
+            target: Target::Resource(ResourceAttrs {
+                group: "",
+                resource: "configmaps",
+                subresource: "",
+                name,
+            }),
+        });
+        assert_eq!(
+            external.decide(&attrs),
+            RbacDecision::Deny,
+            "no HTTPS caller writes it, even as system:rk-bootstrap"
+        );
+    }
+
+    /// F-157 (rc6): the decoded-name half of the reservation. A collection
+    /// `POST` is authorized with an empty name, so admission rejects a
+    /// create whose body (or `generateName` result) is the reserved object.
+    #[test]
+    fn node_config_create_guard_checks_the_decoded_name() {
+        use rk_admission::{AdmissionAttributes, AdmissionObject, AdmissionOperation};
+        use rk_apiserver::AdmissionPlugin as _;
+        use rk_client_api::GroupVersionResource;
+
+        let check = |op: AdmissionOperation,
+                     resource: &str,
+                     namespace: &str,
+                     url_name: &str,
+                     body_name: &str,
+                     identity: Identity| {
+            let mut attrs =
+                AdmissionAttributes::new(GroupVersionResource::core_v1(resource), op, identity);
+            namespace.clone_into(&mut attrs.namespace);
+            url_name.clone_into(&mut attrs.name);
+            let obj = AdmissionObject::other(ObjectMeta {
+                name: body_name.to_owned(),
+                namespace: namespace.to_owned(),
+                ..ObjectMeta::default()
+            });
+            NodeConfigCreateGuard.validate(&attrs, &obj, None).is_ok()
+        };
+        let ns = crate::node_config::NAMESPACE;
+        let name = crate::node_config::NAME;
+        let alice = || Identity::new("alice").with_group(GROUP_SYSTEM_AUTHENTICATED);
+        let create = AdmissionOperation::Create;
+        assert!(
+            !check(create, "configmaps", ns, "", name, alice()),
+            "collection POST: the body names the reserved object"
+        );
+        assert!(!check(create, "configmaps", ns, name, name, alice()));
+        assert!(
+            !check(
+                create,
+                "configmaps",
+                ns,
+                "",
+                name,
+                Identity::new(USER_BOOTSTRAP)
+            ),
+            "no HTTPS caller creates it, even as system:rk-bootstrap"
+        );
+        assert!(
+            check(
+                create,
+                "configmaps",
+                ns,
+                "",
+                name,
+                alice().with_group(GROUP_SYSTEM_MASTERS)
+            ),
+            "system:masters break-glass"
+        );
+        assert!(check(create, "configmaps", ns, "", "other", alice()));
+        assert!(check(create, "configmaps", "default", "", name, alice()));
+        assert!(check(create, "secrets", ns, "", name, alice()));
+        assert!(
+            check(
+                AdmissionOperation::Update,
+                "configmaps",
+                ns,
+                name,
+                name,
+                alice()
+            ),
+            "named writes are the authorization guard's"
+        );
+    }
+
+    /// F-220: the single-node start's per-port slice clean-up grants are
+    /// exactly `list` with the owned-slice selector and `delete` of canonical
+    /// `kubernetes-<port>` names, in `default`, while the gate is active.
+    #[test]
+    fn bootstrap_phase_scopes_the_per_port_slice_cleanup_grants() {
+        let gate = BootstrapPhaseGate::new();
+        let authz = BootstrapPhaseAuthorizer { gate: gate.clone() };
+        let user = UserInfo::new(USER_BOOTSTRAP, &[]);
+        let owned = rk_authz::selectors::LabelSelectorAttributes {
+            raw_selector: crate::bootstrap::KUBERNETES_OWNED_SLICES_SELECTOR.to_owned(),
+            requirements: Vec::new(),
+        };
+        let other = rk_authz::selectors::LabelSelectorAttributes {
+            raw_selector: "kubernetes.io/service-name=kubernetes".to_owned(),
+            requirements: Vec::new(),
+        };
+        let decide =
+            |verb: &'static str,
+             resource: &'static str,
+             ns: &'static str,
+             name: &'static str,
+             sel: Option<&rk_authz::selectors::LabelSelectorAttributes>| {
+                let group = if resource == "endpointslices" {
+                    "discovery.k8s.io"
+                } else {
+                    ""
+                };
+                let mut attrs = Attributes::new(AuthzRequest {
+                    user,
+                    verb,
+                    namespace: ns,
+                    target: Target::Resource(ResourceAttrs {
+                        group,
+                        resource,
+                        subresource: "",
+                        name,
+                    }),
+                });
+                attrs.label_selector = sel;
+                authz.decide(&attrs) == RbacDecision::Allow
+            };
+        let es = "endpointslices";
+        assert!(!decide("list", es, "default", "", Some(&owned)), "gated");
+        assert!(!decide("delete", es, "default", "kubernetes-7443", None));
+        let _active = gate.activate();
+        assert!(decide("list", es, "default", "", Some(&owned)));
+        assert!(decide("delete", es, "default", "kubernetes-7443", None));
+        // Other selectors, namespaces, resources and verbs stay denied.
+        assert!(!decide("list", es, "default", "", None));
+        assert!(!decide("list", es, "default", "", Some(&other)));
+        assert!(!decide("list", es, "kube-system", "", Some(&owned)));
+        assert!(!decide("list", es, "", "", Some(&owned)));
+        assert!(!decide("list", "endpoints", "default", "", Some(&owned)));
+        for verb in ["watch", "deletecollection"] {
+            assert!(!decide(verb, es, "default", "", Some(&owned)), "{verb}");
+        }
+        // Other names and namespaces stay denied for delete.
+        for name in [
+            "kubernetes-07443",
+            "kubernetes-x",
+            "kubernetes-",
+            "kube-7443",
+            "other",
+        ] {
+            assert!(!decide("delete", es, "default", name, None), "{name}");
+        }
+        assert!(!decide(
+            "delete",
+            es,
+            "kube-system",
+            "kubernetes-7443",
+            None
+        ));
+        assert!(!decide(
+            "delete",
+            "endpoints",
+            "default",
+            "kubernetes-7443",
+            None
+        ));
+        assert!(!decide(
+            "delete",
+            "services",
+            "default",
+            "kubernetes-7443",
+            None
+        ));
+        // The per-port names get nothing but delete.
+        for verb in ["get", "create", "update", "patch"] {
+            assert!(
+                !decide(verb, es, "default", "kubernetes-7443", None),
+                "{verb}"
+            );
+        }
+    }
+
+    /// F-234: the single-node start may create core Events in `default`
+    /// (the `EndpointSliceConflict` Warning) and, F-250, in `kube-system`
+    /// (the CoreDNS add-on's `CorefileRoutingUnchecked` Warning), and nothing
+    /// else on Events, only while the gate is active.
+    #[test]
+    fn bootstrap_phase_grants_only_event_create_in_default_and_kube_system() {
+        let gate = BootstrapPhaseGate::new();
+        let authz = BootstrapPhaseAuthorizer { gate: gate.clone() };
+        let decide_res = |resource: &'static str, ns: &'static str| {
+            let attrs = Attributes::new(AuthzRequest {
+                user: UserInfo::new(USER_BOOTSTRAP, &[]),
+                verb: "create",
+                namespace: ns,
+                target: Target::Resource(ResourceAttrs {
+                    group: "",
+                    resource,
+                    subresource: "",
+                    name: "",
+                }),
+            });
+            authz.decide(&attrs) == RbacDecision::Allow
+        };
+        let decide = |user: &'static str,
+                      verb: &'static str,
+                      group: &'static str,
+                      ns: &'static str,
+                      name: &'static str| {
+            let attrs = Attributes::new(AuthzRequest {
+                user: UserInfo::new(user, &[]),
+                verb,
+                namespace: ns,
+                target: Target::Resource(ResourceAttrs {
+                    group,
+                    resource: "events",
+                    subresource: "",
+                    name,
+                }),
+            });
+            authz.decide(&attrs) == RbacDecision::Allow
+        };
+        assert!(
+            !decide(USER_BOOTSTRAP, "create", "", "default", ""),
+            "gated"
+        );
+        let _active = gate.activate();
+        assert!(decide(USER_BOOTSTRAP, "create", "", "default", ""));
+        assert!(!decide("someone", "create", "", "default", ""));
+        assert!(decide(USER_BOOTSTRAP, "create", "", "kube-system", ""));
+        assert!(!decide("someone", "create", "", "kube-system", ""));
+        assert!(!decide(USER_BOOTSTRAP, "create", "", "kube-system", "x"));
+        for ns in ["default", "kube-system"] {
+            assert!(!decide(USER_BOOTSTRAP, "create", "events.k8s.io", ns, ""));
+        }
+        for verb in ["get", "list", "watch", "update", "patch", "delete"] {
+            for ns in ["default", "kube-system"] {
+                assert!(!decide(USER_BOOTSTRAP, verb, "", ns, ""), "{verb} {ns}");
+                assert!(
+                    !decide(USER_BOOTSTRAP, verb, "", ns, "kubernetes.x"),
+                    "{verb} {ns}"
+                );
+            }
+        }
+        // Never outside those two (cluster scope included), and the grant
+        // adds no other resource there.
+        for ns in ["", "kube-public", "other"] {
+            assert!(
+                !decide(USER_BOOTSTRAP, "create", "", ns, ""),
+                "events in {ns:?}"
+            );
+        }
+        for resource in ["pods", "secrets", "configmaps", "nodes", "leases"] {
+            assert!(
+                !decide_res(resource, "default"),
+                "create {resource} in default"
+            );
+        }
+    }
+
     #[test]
     fn bootstrap_phase_allows_only_the_named_coredns_addon_objects() {
         let gate = BootstrapPhaseGate::new();
@@ -3842,6 +4908,9 @@ mod tests {
             ("get", "apps", "deployments", "coredns"),
             ("create", "", "services", ""),
             ("get", "", "services", "kube-dns"),
+            // F-156: a standalone restart rewrites the worker settings.
+            ("get", "", "configmaps", crate::node_config::NAME),
+            ("update", "", "configmaps", crate::node_config::NAME),
         ] {
             assert_eq!(
                 authz.decide(&mk(verb, group, resource, "kube-system", name)),
@@ -3855,6 +4924,28 @@ mod tests {
             mk("get", "", "configmaps", "kube-system", ""),
             mk("update", "", "configmaps", "kube-system", "coredns"),
             mk("update", "apps", "deployments", "kube-system", "coredns"),
+            mk("update", "", "configmaps", "kube-system", "other"),
+            mk(
+                "update",
+                "",
+                "configmaps",
+                "default",
+                crate::node_config::NAME,
+            ),
+            mk(
+                "patch",
+                "",
+                "configmaps",
+                "kube-system",
+                crate::node_config::NAME,
+            ),
+            mk(
+                "delete",
+                "",
+                "configmaps",
+                "kube-system",
+                crate::node_config::NAME,
+            ),
             mk("create", "", "secrets", "kube-system", ""),
             mk("create", "", "pods", "kube-system", ""),
         ] {
@@ -3906,6 +4997,55 @@ mod tests {
             mk(node, "get", "default", name),
             mk(not_node, "get", ns, name),
             mk(bootstrapper, "get", ns, name),
+        ] {
+            assert_eq!(
+                AgentJoinAuthorizer.decide(&denied),
+                RbacDecision::NoOpinion,
+                "unexpected allow for {denied:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rc16fb_01_csr_controller_signs_but_never_approves_apiserver_client() {
+        let groups = vec!["system:authenticated".to_owned()];
+        let ctrl = UserInfo::new(CSR_CONTROLLER_USER, &groups);
+        let other = UserInfo::new("alice", &groups);
+        fn mk<'a>(user: UserInfo<'a>, verb: &'static str, name: &'static str) -> Attributes<'a> {
+            Attributes::new(AuthzRequest {
+                user,
+                verb,
+                namespace: "",
+                target: Target::Resource(ResourceAttrs {
+                    group: "certificates.k8s.io",
+                    resource: "signers",
+                    subresource: "",
+                    name,
+                }),
+            })
+        }
+        let client = rk_authn::SIGNER_KUBE_APISERVER_CLIENT;
+        let kubelet = rk_authn::SIGNER_KUBE_APISERVER_CLIENT_KUBELET;
+        let serving = rk_authn::SIGNER_KUBELET_SERVING;
+        for allowed in [
+            mk(ctrl, "sign", client),
+            mk(ctrl, "sign", kubelet),
+            mk(ctrl, "sign", serving),
+            mk(ctrl, "approve", kubelet),
+            mk(ctrl, "approve", serving),
+        ] {
+            assert_eq!(
+                AgentJoinAuthorizer.decide(&allowed),
+                RbacDecision::Allow,
+                "unexpected deny for {allowed:?}"
+            );
+        }
+        for denied in [
+            mk(ctrl, "approve", client),
+            mk(ctrl, "sign", "kubernetes.io/legacy-unknown"),
+            mk(ctrl, "sign", "example.com/custom"),
+            mk(ctrl, "attest", client),
+            mk(other, "sign", client),
         ] {
             assert_eq!(
                 AgentJoinAuthorizer.decide(&denied),
@@ -4280,6 +5420,42 @@ mod tests {
                 ("get", "", "pods", "", "kube-system", "coredns"),
             ),
         ]);
+        // F-250: the K3s `coredns-custom` ConfigMap is read only, and the
+        // `CorefileRoutingUnchecked` Event is a kube-system collection POST.
+        let custom = crate::coredns::IMPORT_CONFIG_MAP;
+        cases.push((
+            false,
+            true,
+            ("get", "", "configmaps", "", "kube-system", custom),
+        ));
+        cases.push((
+            true,
+            false,
+            ("get", "", "configmaps", "", "kube-system", custom),
+        ));
+        cases.push((
+            false,
+            false,
+            ("get", "", "configmaps", "", "default", custom),
+        ));
+        for verb in ["create", "update", "patch", "delete", "list", "watch"] {
+            cases.push((
+                false,
+                false,
+                (verb, "", "configmaps", "", "kube-system", custom),
+            ));
+        }
+        cases.push((false, true, ("create", "", "events", "", "kube-system", "")));
+        cases.push((true, false, ("create", "", "events", "", "kube-system", "")));
+        cases.push((false, false, ("create", "", "events", "", "default", "")));
+        cases.push((
+            false,
+            false,
+            ("create", "", "events", "", "kube-system", "x"),
+        ));
+        for verb in ["get", "update", "patch", "delete", "list"] {
+            cases.push((false, false, (verb, "", "events", "", "kube-system", "x")));
+        }
         assert_coredns_cases(&cases);
     }
 
@@ -4344,6 +5520,139 @@ mod tests {
             ),
         ]);
         assert_coredns_cases(&cases);
+    }
+
+    #[test]
+    fn kubernetes_service_endpoints_authorizer_scopes_the_per_port_slices() {
+        let authz = KubernetesServiceEndpointsAuthorizer;
+        let boot = bootstrap_identity();
+        let allowed = |verb: &str, resource: &str, ns: &str, name: &str, selector: &str| {
+            authz.authorize(&AuthzAttributes {
+                identity: &boot,
+                verb,
+                resource_request: true,
+                api_group: if resource == "endpointslices" {
+                    "discovery.k8s.io"
+                } else {
+                    ""
+                },
+                api_version: "",
+                resource,
+                subresource: "",
+                namespace: ns,
+                name,
+                path: "",
+                field_selector: "",
+                label_selector: selector,
+            }) == ApiDecision::Allow
+        };
+        let sel = crate::bootstrap::KUBERNETES_OWNED_SLICES_SELECTOR;
+        for verb in ["get", "create", "update", "delete"] {
+            assert!(allowed(
+                verb,
+                "endpointslices",
+                "default",
+                "kubernetes-7443",
+                ""
+            ));
+            for name in [
+                "kubernetes-07443",
+                "kubernetes-x",
+                "kubernetes-",
+                "kube-7443",
+            ] {
+                assert!(
+                    !allowed(verb, "endpointslices", "default", name, ""),
+                    "{verb} {name}"
+                );
+            }
+            assert!(!allowed(
+                verb,
+                "endpointslices",
+                "kube-system",
+                "kubernetes-7443",
+                ""
+            ));
+            assert!(!allowed(
+                verb,
+                "endpoints",
+                "default",
+                "kubernetes-7443",
+                ""
+            ));
+            assert!(!allowed(verb, "services", "default", "kubernetes-7443", ""));
+        }
+        assert!(allowed("list", "endpointslices", "default", "", sel));
+        assert!(!allowed("list", "endpointslices", "default", "", ""));
+        assert!(!allowed(
+            "list",
+            "endpointslices",
+            "default",
+            "",
+            "kubernetes.io/service-name=kubernetes"
+        ));
+        assert!(!allowed("list", "endpointslices", "kube-system", "", sel));
+        assert!(!allowed("list", "endpointslices", "", "", sel));
+        assert!(!allowed("list", "endpoints", "default", "", sel));
+        assert!(!allowed("watch", "endpointslices", "default", "", sel));
+        assert!(!allowed(
+            "deletecollection",
+            "endpointslices",
+            "default",
+            "",
+            sel
+        ));
+    }
+
+    /// F-221: the loopback may only create core Events in `default` (the
+    /// `EndpointSliceConflict` Warning), nothing else on Events.
+    #[test]
+    fn kubernetes_service_endpoints_authorizer_scopes_the_conflict_event() {
+        let boot = bootstrap_identity();
+        let allowed = |verb: &str, group: &str, resource: &str, ns: &str, name: &str| {
+            KubernetesServiceEndpointsAuthorizer.authorize(&AuthzAttributes {
+                identity: &boot,
+                verb,
+                resource_request: true,
+                api_group: group,
+                api_version: "",
+                resource,
+                subresource: "",
+                namespace: ns,
+                name,
+                path: "",
+                field_selector: "",
+                label_selector: "",
+            }) == ApiDecision::Allow
+        };
+        assert!(allowed("create", "", "events", "default", ""));
+        for verb in ["get", "list", "watch", "update", "patch", "delete"] {
+            assert!(!allowed(verb, "", "events", "default", ""), "{verb}");
+            assert!(
+                !allowed(verb, "", "events", "default", "kubernetes.x"),
+                "{verb}"
+            );
+        }
+        assert!(!allowed("create", "", "events", "default", "kubernetes.x"));
+        assert!(!allowed("create", "", "events", "kube-system", ""));
+        assert!(!allowed("create", "", "events", "", ""));
+        assert!(!allowed("create", "events.k8s.io", "events", "default", ""));
+        let anon = Identity::new("system:anonymous");
+        let other = KubernetesServiceEndpointsAuthorizer.authorize(&AuthzAttributes {
+            identity: &anon,
+            verb: "create",
+            resource_request: true,
+            api_group: "",
+            api_version: "",
+            resource: "events",
+            subresource: "",
+            namespace: "default",
+            name: "",
+            path: "",
+            field_selector: "",
+            label_selector: "",
+        });
+        assert!(other != ApiDecision::Allow, "only system:rk-bootstrap");
     }
 
     #[test]
@@ -4828,5 +6137,78 @@ mod tests {
             msg.contains("upstream webhook failed"),
             "evaluation error with empty reason must surface: {msg}"
         );
+    }
+
+    #[test]
+    fn authorization_modes_support_rbac_always_allow_and_always_deny() {
+        use crate::config::AuthorizationMode;
+
+        let geo = rk_wal::Geometry {
+            segment_len: 4 << 20,
+            slots: 4,
+        };
+        let mem_wal = rk_wal::MemStore::new(geo).expect("mem wal");
+        let (store, _) = rk_raft_store::RaftStore::open(
+            mem_wal,
+            rk_raft_store::MemCheckpointStore::default(),
+            rk_raft_store::RaftConfig::default(),
+        )
+        .expect("open ephemeral store");
+        let healthy = Arc::new(AtomicBool::new(true));
+        let reconciled = Arc::new(AtomicBool::new(true));
+
+        let allow_set = build_authorizer_with_modes(
+            store.clone(),
+            "n1".to_owned(),
+            Arc::clone(&healthy),
+            Arc::clone(&reconciled),
+            false,
+            false,
+            &[AuthorizationMode::Rbac, AuthorizationMode::AlwaysAllow],
+        )
+        .expect("RBAC,AlwaysAllow");
+        let deny_set = build_authorizer_with_modes(
+            store.clone(),
+            "n1".to_owned(),
+            healthy,
+            reconciled,
+            false,
+            false,
+            &[AuthorizationMode::AlwaysDeny],
+        )
+        .expect("AlwaysDeny");
+
+        let alice = Identity::new("alice").with_group("system:authenticated");
+        let attrs = AuthzAttributes {
+            identity: &alice,
+            verb: "get",
+            resource_request: true,
+            api_group: "",
+            api_version: "v1",
+            resource: "pods",
+            subresource: "",
+            namespace: "default",
+            name: "p1",
+            path: "/api/v1/namespaces/default/pods/p1",
+            field_selector: "",
+            label_selector: "",
+        };
+        assert_eq!(allow_set.external.evaluate(&attrs), ApiDecision::Allow);
+        assert!(matches!(
+            deny_set.external.evaluate(&attrs),
+            ApiDecision::Deny(_)
+        ));
+        // Even under external AlwaysDeny, internal_controllers retains Node+RBAC
+        // (and rejects ungranted ordinary users while still allowing RBAC/Node grants).
+        assert!(matches!(
+            deny_set.internal_controllers.evaluate(&attrs),
+            ApiDecision::Deny(_)
+        ));
+        // Under external AlwaysAllow, internal_controllers does NOT grant AlwaysAllow.
+        assert!(matches!(
+            allow_set.internal_controllers.evaluate(&attrs),
+            ApiDecision::Deny(_)
+        ));
+        store.shutdown();
     }
 }

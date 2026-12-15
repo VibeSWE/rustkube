@@ -558,8 +558,57 @@ const fn scale_duration_ratio(base: Duration, num: u64, den: u64) -> Duration {
     Duration::new(secs, subsec)
 }
 
+/// Precomputed shared `HeaderValue`s for `X-Kubernetes-PF-FlowSchema-UID` and
+/// `X-Kubernetes-PF-PriorityLevel-UID`, allocated and promoted to shared
+/// `Bytes` storage once when compiling a snapshot so request-path
+/// [`Classification::write_http_headers`] clones them with zero heap
+/// allocations.
+#[derive(Debug)]
+pub(crate) struct PrecomputedUidHeaders {
+    pub(crate) priority_level_index: usize,
+    flow_schema_uid: Option<HeaderValue>,
+    priority_level_uid: Option<HeaderValue>,
+}
+
+impl PrecomputedUidHeaders {
+    /// Combines a flow-schema UID with an already-promoted priority-level UID
+    /// header.
+    pub(crate) fn new(
+        flow_schema_uid: &str,
+        priority_level_index: usize,
+        pl_uid_headers: &[Option<HeaderValue>],
+    ) -> Self {
+        Self {
+            flow_schema_uid: precompute_header_value(flow_schema_uid),
+            priority_level_index,
+            priority_level_uid: pl_uid_headers
+                .get(priority_level_index)
+                .and_then(Clone::clone),
+        }
+    }
+}
+
+/// Parses `uid` into a [`HeaderValue`] and eagerly promotes its backing
+/// `Bytes` from promotable-Vec to shared-Arc storage at compile time so even
+/// the very first request-path `.clone()` performs zero heap allocations.
+pub(crate) fn precompute_header_value(uid: &str) -> Option<HeaderValue> {
+    let hdr = HeaderValue::from_str(uid).ok()?;
+    drop(HeaderValue::clone(&hdr));
+    Some(hdr)
+}
+
+#[inline]
+fn uid_header_value(cached: Option<&HeaderValue>, uid: &str) -> Option<HeaderValue> {
+    if let Some(hdr) = cached {
+        if hdr.as_bytes() == uid.as_bytes() {
+            return Some(hdr.clone());
+        }
+    }
+    HeaderValue::from_str(uid).ok()
+}
+
 /// Output of classifying a [`RequestInfo`] against a compiled APF snapshot.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Classification {
     /// Matched `FlowSchema` name.
     pub flow_schema_name: Arc<str>,
@@ -575,9 +624,26 @@ pub struct Classification {
     pub flow_hash: u64,
     /// `true` if the matched priority level is `Exempt`.
     pub is_exempt: bool,
-    /// Index of the priority level within the compiled snapshot.
-    pub(crate) priority_level_index: usize,
+    /// Share the snapshot index and cached UID headers in one pointer.
+    pub(crate) uid_headers: Arc<PrecomputedUidHeaders>,
 }
+
+const _: () = assert!(core::mem::size_of::<Classification>() <= 112);
+
+impl PartialEq for Classification {
+    fn eq(&self, other: &Self) -> bool {
+        self.flow_schema_name == other.flow_schema_name
+            && self.flow_schema_uid == other.flow_schema_uid
+            && self.priority_level_name == other.priority_level_name
+            && self.priority_level_uid == other.priority_level_uid
+            && self.distinguisher == other.distinguisher
+            && self.flow_hash == other.flow_hash
+            && self.is_exempt == other.is_exempt
+            && self.uid_headers.priority_level_index == other.uid_headers.priority_level_index
+    }
+}
+
+impl Eq for Classification {}
 
 impl Classification {
     /// Returns the two canonical Kubernetes APF response header `(name, value)` pairs.
@@ -593,13 +659,19 @@ impl Classification {
     /// Inserts `X-Kubernetes-PF-FlowSchema-UID` and `X-Kubernetes-PF-PriorityLevel-UID`
     /// into an [`http::HeaderMap`].
     pub fn write_http_headers(&self, headers: &mut http::HeaderMap) {
-        if let Ok(val) = HeaderValue::from_str(&self.flow_schema_uid) {
+        if let Some(val) = uid_header_value(
+            self.uid_headers.flow_schema_uid.as_ref(),
+            &self.flow_schema_uid,
+        ) {
             headers.insert(
                 HeaderName::from_static("x-kubernetes-pf-flowschema-uid"),
                 val,
             );
         }
-        if let Ok(val) = HeaderValue::from_str(&self.priority_level_uid) {
+        if let Some(val) = uid_header_value(
+            self.uid_headers.priority_level_uid.as_ref(),
+            &self.priority_level_uid,
+        ) {
             headers.insert(
                 HeaderName::from_static("x-kubernetes-pf-prioritylevel-uid"),
                 val,

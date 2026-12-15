@@ -38,7 +38,8 @@ pub struct ServiceHealthTarget {
     pub namespace: String,
     /// Service name.
     pub name: String,
-    /// Number of ready (non-terminating) node-local endpoints for this Service.
+    /// Number of distinct local Ready endpoint IPs for this Service (a Ready
+    /// terminating endpoint counts, as upstream).
     pub local_endpoints: usize,
 }
 
@@ -186,8 +187,8 @@ struct HealthAccum {
 
 /// Extracts the desired `(healthCheckNodePort -> ServiceHealthTarget)` map from `state`.
 ///
-/// Counts distinct ready (non-terminating) local endpoint target IPs across ALL ports of
-/// the Service within each IP family (matching upstream `endpointschangetracker.go:241-275`),
+/// Counts distinct local Ready endpoint target IPs across ALL ports of the Service
+/// within each IP family (matching upstream `endpointschangetracker.go:270-298`),
 /// NOT `max` over individual ports!
 #[must_use]
 pub fn collect_health_targets(state: &ProxyState) -> BTreeMap<u16, ServiceHealthTarget> {

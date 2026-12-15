@@ -11,27 +11,21 @@
 //! empty-Local `DROP`, stable refreshing `sessionAffinity: ClientIP` timeout maps,
 //! and UDP conntrack eviction on stale backend transitions.
 
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
+use std::time::Instant;
 
 use rk_proxy_model::{
-    BackendEndpoint, DispatchChange, DispatchKey, DispatchTarget, IpCidr, IpFamily, Ipv4Cidr,
-    Ipv6Cidr, Protocol, ProxyConfig, ProxyDiff, ProxyState, ServicePortId, ServicePortRule,
-    SessionAffinity, TailscaleConfig, TrafficClass, TrafficPolicy,
+    BackendEndpoint, DispatchChange, DispatchKey, DispatchTarget, IpCidr, IpFamily, Protocol,
+    ProxyConfig, ProxyDiff, ProxyState, ServicePortId, ServicePortRule, SessionAffinity,
+    TailscaleConfig, TrafficClass, TrafficPolicy, UdpSliceDigest,
 };
 
 use crate::backend::{
-    CommitStats, DEFAULT_MAX_GENID_RETRIES, NetlinkNftBackend, NftBackend, RouteSocketOpener,
-    TableInventory,
+    CommitStats, DEFAULT_MAX_GENID_RETRIES, NetlinkNftBackend, NftBackend, TableInventory,
 };
-use crate::conntrack::{
-    ConntrackCleaner, LocalRouteTable, UdpAllowedSourceRanges, UdpConntrackEviction,
-    UdpConntrackTuple, UdpDstPrefixMatcher, UdpExposureOrigins, UdpExposurePolicy,
-    UdpSourceClassifier, discover_local_node_port_addrs, discover_local_node_port_addrs_via,
-    discover_local_route_table, discover_local_route_table_via,
-};
+use crate::conntrack::{ConntrackCleaner, UdpStaleFilter};
 pub use crate::error::{ApplyKind, ApplyReport};
 use crate::error::{ERRNO_ENOENT, NftError, NftErrorKind};
 use crate::fwmark::{nft_bitwise_and_params, nft_bitwise_or_params};
@@ -124,6 +118,85 @@ pub fn generation_object_name(base: &str, sync_gen: u64) -> String {
         base.to_owned()
     } else {
         format!("{base}_g{sync_gen}")
+    }
+}
+
+/// RC16FC-07-R4-5: the UDP frontends `inet <table>` translates, as a
+/// [`UdpStaleFilter`] that finds every UDP conntrack entry the table created
+/// stale once nothing serves them (`rustkube uninstall`, before an older
+/// release starts): each UDP `ip:port` of the Service dispatch sets (single
+/// DNAT, verdict map, reject, drop; every generation present) with an empty
+/// serving set, and each UDP NodePort of the NodePort dispatch sets
+/// [retired](UdpStaleFilter::retire_node_port) (translated flows to
+/// `local_destinations` only, R5-3: the host's local prefixes, where a NodePort
+/// accepts traffic). An absent table yields an empty filter.
+///
+/// Read it **before** deleting the table and apply it **after** (so no new
+/// entry is translated in between).
+pub fn kept_table_udp_frontends<B: NftBackend + ?Sized>(
+    backend: &B,
+    table: &str,
+    local_destinations: &[IpCidr],
+) -> Result<UdpStaleFilter, NftError> {
+    const SVC: [&str; 8] = [
+        SET_SVC_DNAT_SINGLE_V4,
+        SET_SVC_VMAP_V4,
+        SET_SVC_REJECT_V4,
+        SET_SVC_DROP_V4,
+        SET_SVC_DNAT_SINGLE_V6,
+        SET_SVC_VMAP_V6,
+        SET_SVC_REJECT_V6,
+        SET_SVC_DROP_V6,
+    ];
+    const NODE_PORT: [(&str, bool); 6] = [
+        (SET_NODEPORT_VMAP_V4, false),
+        (SET_NODEPORT_REJECT_V4, false),
+        (SET_NODEPORT_DROP_V4, false),
+        (SET_NODEPORT_VMAP_V6, true),
+        (SET_NODEPORT_REJECT_V6, true),
+        (SET_NODEPORT_DROP_V6, true),
+    ];
+    let udp = Protocol::Udp.number();
+    let mut filter = UdpStaleFilter::default();
+    filter.set_node_port_destinations(local_destinations.to_vec());
+    for set in backend.list_table_objects(table)?.sets {
+        let base = generation_base_name(&set);
+        let node_port = NODE_PORT.iter().find(|(name, _)| *name == base);
+        if !SVC.contains(&base) && node_port.is_none() {
+            continue;
+        }
+        for key in backend.list_set_keys(table, &set)? {
+            match (node_port, key.as_slice()) {
+                (Some(&(_, v6)), &[proto, 0, 0, 0, p0, p1, 0, 0]) if proto == udp => {
+                    filter.retire_node_port(v6, u16::from_be_bytes([p0, p1]));
+                }
+                (None, &[a, b, c, d, proto, 0, 0, 0, p0, p1, 0, 0]) if proto == udp => {
+                    let ip = IpAddr::from([a, b, c, d]);
+                    filter.add_ip_frontend(ip, u16::from_be_bytes([p0, p1]), []);
+                }
+                (None, key) if key.len() == 24 => {
+                    let (Some(ip), Some(&[proto, 0, 0, 0, p0, p1, 0, 0])) =
+                        (key.first_chunk::<16>(), key.last_chunk::<8>())
+                    else {
+                        continue;
+                    };
+                    if proto == udp {
+                        let ip = IpAddr::from(*ip);
+                        filter.add_ip_frontend(ip, u16::from_be_bytes([p0, p1]), []);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(filter)
+}
+
+/// `base` of a [`generation_object_name`] (`{base}_g{N}` or `base`).
+fn generation_base_name(name: &str) -> &str {
+    match name.rsplit_once("_g") {
+        Some((base, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => base,
+        _ => name,
     }
 }
 
@@ -325,675 +398,6 @@ enum InstalledDispatch {
 struct InstalledAffinityMap {
     set_name: String,
     timeout_seconds: u32,
-}
-
-/// Concrete UDP dataplane frontend identity without address-scope metadata, used to match
-/// retained/previous routes against the currently committed active dispatch table.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-enum UdpFrontendKey {
-    /// Concrete IPv4 or IPv6 VIP (`ClusterIP`, `ExternalIP`, or `LoadBalancer` ingress IP) + port.
-    IpPort { vip: IpAddr, port: u16 },
-    /// NodePort on `(family, port)`.
-    NodePort { family: IpFamily, port: u16 },
-}
-
-/// Snapshotted NodePort address serving policy captured when a UDP route is exposed or retired,
-/// so delayed conntrack eviction retries still evict across every address that was serving
-/// the NodePort even if a subsequent `sync_full` narrows `node_port_addresses`.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-enum NodePortAddrScope {
-    /// Served on all local host addresses (`node_port_addresses` was empty), with the
-    /// Tailscale CGNAT exclusion policy snapshotted at exposure/retirement time.
-    AllLocal {
-        exclude_cgnat: bool,
-        cgnat_v4: Ipv4Cidr,
-        cgnat_v6: Ipv6Cidr,
-    },
-    /// Served on an explicit filtered list of concrete local host addresses.
-    Explicit(Vec<IpAddr>),
-}
-
-/// Concrete UDP dataplane frontend exposed by a committed or ambiguously committed
-/// nftables dispatch map entry.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-enum ExposedUdpFrontend {
-    IpPort {
-        vip: IpAddr,
-        port: u16,
-    },
-    /// NodePort traffic temporarily unshadowed at a concrete `(vip, port)` because a shadowing
-    /// UDP NAT VIP was deleted in a committed or ambiguous incremental cutover datagram.
-    UnshadowedNodePortIp {
-        vip: IpAddr,
-        port: u16,
-        require_dst_local: bool,
-    },
-    NodePort {
-        family: IpFamily,
-        port: u16,
-        scope: NodePortAddrScope,
-    },
-}
-
-impl ExposedUdpFrontend {
-    #[inline]
-    const fn key(&self) -> UdpFrontendKey {
-        match *self {
-            Self::IpPort { vip, port } | Self::UnshadowedNodePortIp { vip, port, .. } => {
-                UdpFrontendKey::IpPort { vip, port }
-            }
-            Self::NodePort { family, port, .. } => UdpFrontendKey::NodePort { family, port },
-        }
-    }
-}
-
-/// Set of source IPs allowed to reach one traffic-origin half (`in_cluster` or `external`)
-/// of an exposed UDP route, matching nftables `loadBalancerSourceRanges` (`fw_*` chain).
-#[derive(Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
-enum AllowedSourceRanges {
-    /// Unrestricted (`loadBalancerSourceRanges` is empty).
-    #[default]
-    All,
-    /// Sorted, deduplicated non-empty allowlist of source CIDRs.
-    Cidrs(Vec<IpCidr>),
-}
-
-impl AllowedSourceRanges {
-    fn from_source_ranges(ranges: &[IpCidr]) -> Self {
-        if ranges.is_empty() {
-            Self::All
-        } else {
-            let mut cidrs = ranges.to_vec();
-            cidrs.sort_unstable();
-            cidrs.dedup();
-            Self::Cidrs(cidrs)
-        }
-    }
-
-    fn union(&self, other: &Self) -> Self {
-        match (self, other) {
-            (Self::All, _) | (_, Self::All) => Self::All,
-            (Self::Cidrs(a), Self::Cidrs(b)) => {
-                let mut merged = Vec::with_capacity(a.len() + b.len());
-                merged.extend_from_slice(a);
-                merged.extend_from_slice(b);
-                merged.sort_unstable();
-                merged.dedup();
-                Self::Cidrs(merged)
-            }
-        }
-    }
-
-    fn covers_all_for_family(&self, family: IpFamily) -> bool {
-        match self {
-            Self::All => true,
-            Self::Cidrs(cidrs) => cidrs.iter().any(|c| match (family, c) {
-                (IpFamily::V4, IpCidr::V4(v4)) => v4.prefix_len() == 0,
-                (IpFamily::V6, IpCidr::V6(v6)) => v6.prefix_len() == 0,
-                _ => false,
-            }),
-        }
-    }
-
-    fn is_superset_of(&self, old: &Self, family: IpFamily) -> bool {
-        match (self, old) {
-            (Self::All, _) => true,
-            (Self::Cidrs(_), Self::All) => self.covers_all_for_family(family),
-            (Self::Cidrs(new_cidrs), Self::Cidrs(old_cidrs)) => old_cidrs
-                .iter()
-                .all(|oc| new_cidrs.iter().any(|nc| cidr_covers(*nc, *oc))),
-        }
-    }
-
-    fn to_conntrack_ranges(&self) -> UdpAllowedSourceRanges {
-        match self {
-            Self::All => UdpAllowedSourceRanges::All,
-            Self::Cidrs(cidrs) => UdpAllowedSourceRanges::Cidrs(cidrs.clone()),
-        }
-    }
-}
-
-fn cidr_matches_family(cidr: IpCidr, family: IpFamily) -> bool {
-    matches!(
-        (family, cidr),
-        (IpFamily::V4, IpCidr::V4(_)) | (IpFamily::V6, IpCidr::V6(_))
-    )
-}
-
-fn cluster_cidrs_equal_for_family(a: &[IpCidr], b: &[IpCidr], family: IpFamily) -> bool {
-    let mut ia = a
-        .iter()
-        .copied()
-        .filter(|c| cidr_matches_family(*c, family));
-    let mut ib = b
-        .iter()
-        .copied()
-        .filter(|c| cidr_matches_family(*c, family));
-    loop {
-        match (ia.next(), ib.next()) {
-            (None, None) => return true,
-            (Some(x), Some(y)) if x == y => {}
-            _ => return false,
-        }
-    }
-}
-
-fn cluster_cidrs_cover_all_for_family(sup: &[IpCidr], sub: &[IpCidr], family: IpFamily) -> bool {
-    sub.iter()
-        .copied()
-        .filter(|c| cidr_matches_family(*c, family))
-        .all(|sc| sup.iter().any(|pc| cidr_covers(*pc, sc)))
-}
-
-fn active_half_covers(
-    active_half: Option<&AllowedSourceRanges>,
-    old: &AllowedSourceRanges,
-    family: IpFamily,
-) -> bool {
-    active_half.is_some_and(|act| act.is_superset_of(old, family))
-}
-
-#[inline]
-fn cidr_prefix_len(cidr: IpCidr) -> u8 {
-    match cidr {
-        IpCidr::V4(v4) => v4.prefix_len(),
-        IpCidr::V6(v6) => v6.prefix_len(),
-    }
-}
-
-fn cidr_covers(sup: IpCidr, sub: IpCidr) -> bool {
-    match (sup, sub) {
-        (IpCidr::V4(a), IpCidr::V4(b)) => {
-            a.prefix_len() <= b.prefix_len() && a.contains(b.network())
-        }
-        (IpCidr::V6(a), IpCidr::V6(b)) => {
-            a.prefix_len() <= b.prefix_len() && a.contains(b.network())
-        }
-        _ => false,
-    }
-}
-
-fn cidr_strictly_covers(sup: IpCidr, sub: IpCidr) -> bool {
-    match (sup, sub) {
-        (IpCidr::V4(a), IpCidr::V4(b)) => {
-            a.prefix_len() < b.prefix_len() && a.contains(b.network())
-        }
-        (IpCidr::V6(a), IpCidr::V6(b)) => {
-            a.prefix_len() < b.prefix_len() && a.contains(b.network())
-        }
-        _ => false,
-    }
-}
-
-fn cidrs_overlap(a: IpCidr, b: IpCidr) -> bool {
-    cidr_covers(a, b) || cidr_covers(b, a)
-}
-
-#[inline]
-fn cidr_network_ip(cidr: IpCidr) -> IpAddr {
-    match cidr {
-        IpCidr::V4(v4) => IpAddr::V4(v4.network()),
-        IpCidr::V6(v6) => IpAddr::V6(v6.network()),
-    }
-}
-
-fn union_allowed_opt(
-    a: Option<&AllowedSourceRanges>,
-    b: Option<&AllowedSourceRanges>,
-) -> Option<AllowedSourceRanges> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(x.union(y)),
-        (Some(x), None) => Some(x.clone()),
-        (None, Some(y)) => Some(y.clone()),
-        (None, None) => None,
-    }
-}
-
-fn retired_half_preserved_ranges(
-    old_half: Option<&AllowedSourceRanges>,
-    active_half: Option<&AllowedSourceRanges>,
-    family: IpFamily,
-) -> Option<Vec<IpCidr>> {
-    let old_sr = old_half?;
-    match active_half {
-        None => Some(Vec::new()),
-        Some(active_sr) => {
-            if active_sr.is_superset_of(old_sr, family) {
-                None
-            } else {
-                match active_sr {
-                    AllowedSourceRanges::All => None,
-                    AllowedSourceRanges::Cidrs(cidrs) => Some(cidrs.clone()),
-                }
-            }
-        }
-    }
-}
-
-/// Independent in-cluster/host-local and external exposure policy (including optional
-/// `loadBalancerSourceRanges` allowlist) for one UDP `(frontend, backend)` route.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
-struct UdpRouteExposure {
-    in_cluster: Option<AllowedSourceRanges>,
-    external: Option<AllowedSourceRanges>,
-}
-
-impl UdpRouteExposure {
-    fn both(ranges: AllowedSourceRanges) -> Self {
-        Self {
-            in_cluster: Some(ranges.clone()),
-            external: Some(ranges),
-        }
-    }
-
-    fn in_cluster_only(ranges: AllowedSourceRanges) -> Self {
-        Self {
-            in_cluster: Some(ranges),
-            external: None,
-        }
-    }
-
-    fn external_only(ranges: AllowedSourceRanges) -> Self {
-        Self {
-            in_cluster: None,
-            external: Some(ranges),
-        }
-    }
-
-    fn union_in_place(&mut self, other: &Self) {
-        self.in_cluster = union_allowed_opt(self.in_cluster.as_ref(), other.in_cluster.as_ref());
-        self.external = union_allowed_opt(self.external.as_ref(), other.external.as_ref());
-    }
-
-    fn is_origin_sensitive(&self) -> bool {
-        self.in_cluster != self.external
-    }
-
-    fn has_bounded_source_ranges(&self, family: IpFamily) -> bool {
-        self.in_cluster
-            .as_ref()
-            .is_some_and(|r| !r.covers_all_for_family(family))
-            || self
-                .external
-                .as_ref()
-                .is_some_and(|r| !r.covers_all_for_family(family))
-    }
-
-    fn to_eviction_policy(
-        &self,
-        cluster_cidrs: Option<Vec<IpCidr>>,
-        local_routes: Option<LocalRouteTable>,
-        local_addrs: Option<Arc<[IpAddr]>>,
-    ) -> UdpExposurePolicy {
-        UdpExposurePolicy {
-            in_cluster: self
-                .in_cluster
-                .as_ref()
-                .map(AllowedSourceRanges::to_conntrack_ranges),
-            external: self
-                .external
-                .as_ref()
-                .map(AllowedSourceRanges::to_conntrack_ranges),
-            cluster_cidrs,
-            local_routes,
-            local_addrs,
-        }
-    }
-
-    fn has_retired_relative_to(&self, active: Option<&Self>, family: IpFamily) -> bool {
-        retired_half_preserved_ranges(
-            self.in_cluster.as_ref(),
-            active.and_then(|a| a.in_cluster.as_ref()),
-            family,
-        )
-        .is_some()
-            || retired_half_preserved_ranges(
-                self.external.as_ref(),
-                active.and_then(|a| a.external.as_ref()),
-                family,
-            )
-            .is_some()
-    }
-
-    fn may_have_retired_relative_to(
-        &self,
-        active: Option<&Self>,
-        family: IpFamily,
-        old_cluster_cidrs: &[IpCidr],
-        next_cluster_cidrs: &[IpCidr],
-        local_identity_changed: bool,
-    ) -> bool {
-        let cluster_cidrs_same =
-            cluster_cidrs_equal_for_family(old_cluster_cidrs, next_cluster_cidrs, family);
-        if (cluster_cidrs_same && !local_identity_changed)
-            || (!self.is_origin_sensitive() && active.is_none_or(|a| !a.is_origin_sensitive()))
-        {
-            return self.has_retired_relative_to(active, family);
-        }
-        let can_leave_in_cluster = local_identity_changed
-            || !cluster_cidrs_cover_all_for_family(next_cluster_cidrs, old_cluster_cidrs, family);
-        let can_enter_in_cluster = local_identity_changed
-            || !cluster_cidrs_cover_all_for_family(old_cluster_cidrs, next_cluster_cidrs, family);
-        let act_in = active.and_then(|a| a.in_cluster.as_ref());
-        let act_ext = active.and_then(|a| a.external.as_ref());
-        let in_retired = self.in_cluster.as_ref().is_some_and(|old_in| {
-            !active_half_covers(act_in, old_in, family)
-                || (can_leave_in_cluster && !active_half_covers(act_ext, old_in, family))
-        });
-        let ext_retired = self.external.as_ref().is_some_and(|old_ext| {
-            !active_half_covers(act_ext, old_ext, family)
-                || (can_enter_in_cluster && !active_half_covers(act_in, old_ext, family))
-        });
-        in_retired || ext_retired
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn retired_evictions_relative_to(
-        &self,
-        active: Option<&Self>,
-        tuple: UdpConntrackTuple,
-        old_cluster_cidrs: &[IpCidr],
-        current_cluster_cidrs: &[IpCidr],
-        old_local_snapshot: &RetiredLocalSourceSnapshot,
-        current_local_routes: Option<&LocalRouteTable>,
-        current_local_addrs: Option<&[IpAddr]>,
-    ) -> Vec<UdpConntrackEviction> {
-        let family = IpFamily::of_ip(tuple.service_ip);
-        let cluster_cidrs_changed =
-            !cluster_cidrs_equal_for_family(old_cluster_cidrs, current_cluster_cidrs, family);
-        let local_routes_changed = self.is_origin_sensitive()
-            && old_local_snapshot
-                .local_routes
-                .as_ref()
-                .is_some_and(|old_r| current_local_routes != Some(old_r));
-        let local_addrs_changed = self.is_origin_sensitive()
-            && old_local_snapshot
-                .local_addrs
-                .as_deref()
-                .is_some_and(|old_a| current_local_addrs != Some(old_a));
-        let local_identity_changed = local_routes_changed || local_addrs_changed;
-        let origin_sensitive =
-            self.is_origin_sensitive() || active.is_some_and(Self::is_origin_sensitive);
-        if ((cluster_cidrs_changed || local_identity_changed) && origin_sensitive)
-            || self.has_bounded_source_ranges(family)
-        {
-            if !self.may_have_retired_relative_to(
-                active,
-                family,
-                old_cluster_cidrs,
-                current_cluster_cidrs,
-                local_identity_changed,
-            ) {
-                return Vec::new();
-            }
-            let retired_cidrs = if cluster_cidrs_changed && self.is_origin_sensitive() {
-                Some(old_cluster_cidrs.to_vec())
-            } else {
-                None
-            };
-            let retired_routes = if local_routes_changed {
-                old_local_snapshot.local_routes.clone()
-            } else {
-                None
-            };
-            let retired_addrs = if local_addrs_changed {
-                old_local_snapshot.local_addrs.clone()
-            } else {
-                None
-            };
-            let retired = self.to_eviction_policy(retired_cidrs, retired_routes, retired_addrs);
-            let surviving = active.map(|a| a.to_eviction_policy(None, None, None));
-            return vec![UdpConntrackEviction::policy_diff(tuple, retired, surviving)];
-        }
-        let in_retired = retired_half_preserved_ranges(
-            self.in_cluster.as_ref(),
-            active.and_then(|a| a.in_cluster.as_ref()),
-            family,
-        );
-        let ext_retired = retired_half_preserved_ranges(
-            self.external.as_ref(),
-            active.and_then(|a| a.external.as_ref()),
-            family,
-        );
-        match (in_retired, ext_retired) {
-            (None, None) => Vec::new(),
-            (Some(in_pres), None) => vec![UdpConntrackEviction::outside_source_ranges(
-                tuple,
-                UdpExposureOrigins::InClusterOnly,
-                in_pres,
-            )],
-            (None, Some(ext_pres)) => vec![UdpConntrackEviction::outside_source_ranges(
-                tuple,
-                UdpExposureOrigins::ExternalOnly,
-                ext_pres,
-            )],
-            (Some(in_pres), Some(ext_pres)) if in_pres == ext_pres => {
-                vec![UdpConntrackEviction::outside_source_ranges(
-                    tuple,
-                    UdpExposureOrigins::Both,
-                    in_pres,
-                )]
-            }
-            (Some(in_pres), Some(ext_pres)) => vec![
-                UdpConntrackEviction::outside_source_ranges(
-                    tuple,
-                    UdpExposureOrigins::InClusterOnly,
-                    in_pres,
-                ),
-                UdpConntrackEviction::outside_source_ranges(
-                    tuple,
-                    UdpExposureOrigins::ExternalOnly,
-                    ext_pres,
-                ),
-            ],
-        }
-    }
-}
-
-/// Deduplicated `(frontend, backend)` UDP route key mapped to its independent
-/// [`UdpRouteExposure`] (`in_cluster` / `external` + `loadBalancerSourceRanges`).
-///
-/// Retained in a [`BTreeMap`] across failed partial/ambiguous cutovers so repeated ambiguous
-/// cutovers with identical desired state deduplicate in `O(unique routes)` memory, untouched
-/// frontends of the same Service are never marked exposed, and removed/temporary frontends
-/// (such as a temporary NodePort added then reverted) are accurately evicted on recovery.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-struct ExposedUdpRouteKey {
-    frontend: ExposedUdpFrontend,
-    backend: BackendEndpoint,
-}
-
-/// Deduplicated key for UDP routes retained across failed partial/ambiguous cutovers,
-/// preserving both the snapshotted `cluster_cidrs` and (for `NodePort` frontends) the
-/// sorted, deduplicated UDP NAT VIPs that atomically shadowed the NodePort in the same
-/// full-sync or single-datagram cutover snapshot.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-struct RetainedExposedUdpRouteKey {
-    route: ExposedUdpRouteKey,
-    cluster_cidrs: Vec<IpCidr>,
-    excluded_vips: Vec<IpAddr>,
-}
-
-type ExposedUdpRouteMap = BTreeMap<ExposedUdpRouteKey, UdpRouteExposure>;
-type RetainedExposedUdpRouteMap = BTreeMap<RetainedExposedUdpRouteKey, UdpRouteExposure>;
-type ReadyUdpEvictionEntry = (
-    PendingConcreteUdpEvictionKey,
-    UdpRouteExposure,
-    Vec<UdpConntrackEviction>,
-);
-
-/// Kernel host-locality verification state for a pending concrete [`PendingUdpDst::Exact`]
-/// UDP conntrack eviction target.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-enum ExactDstLocalCheck {
-    /// Destination locality is already confirmed (or not required, e.g. VIP / Explicit NodePort).
-    Confirmed,
-    /// Destination was discovered via `RTM_GETADDR` while `RTM_GETROUTE` was transiently
-    /// unavailable; requires `RTM_GETROUTE` to confirm no non-local route in `RT_TABLE_LOCAL`
-    /// overrides it, then transitions permanently to [`Self::Confirmed`].
-    VerifyNotOverriddenByLocalRoute,
-    /// `RTM_GETADDR` was already checked at retirement time and did NOT contain `service_ip`
-    /// (or `service_ip` is unspecified/multicast), while `RTM_GETROUTE` was transiently
-    /// unavailable; requires an affirmative `RTN_LOCAL` route match (`routes.lookup(dst_ip) ==
-    /// Some(true)`) in `RT_TABLE_LOCAL` to confirm locality, dropping the candidate on `None`
-    /// or `Some(false)` without re-consulting a newer `RTM_GETADDR` dump.
-    VerifyLocalRouteOnly,
-    /// `RT_TABLE_LOCAL` was already checked at retirement time and had no matching entry for
-    /// `service_ip` (no non-local route overrode it), while `RTM_GETADDR` was transiently
-    /// unavailable; requires only `RTM_GETADDR` to confirm `service_ip` was assigned on a host
-    /// interface, then transitions permanently to [`Self::Confirmed`] without letting a
-    /// post-retirement non-local route cancel the eviction.
-    VerifyAssignedLocalAddr,
-    /// Destination is a shadowing/unshadowed `AllLocal` NodePort VIP candidate; requires kernel
-    /// local-destination verification (`RT_TABLE_LOCAL` taking precedence over `RTM_GETADDR`),
-    /// then transitions permanently to [`Self::Confirmed`] so subsequent cleaner retries retain
-    /// confirmed historical locality even if the local route is withdrawn before retry.
-    RequireLocal,
-}
-
-/// Outcome of evaluating [`ExactDstLocalCheck`] for a pending concrete UDP eviction target.
-enum ExactLocalCheckOutcome {
-    /// Destination is confirmed local (and `local_check` has transitioned to `Confirmed`).
-    Proceed,
-    /// Destination is confirmed non-local; drop the eviction target.
-    Drop,
-    /// Netlink discovery failed transiently; defer the target for retry.
-    Defer,
-}
-
-/// Destination selector for a pending UDP conntrack eviction: either an exact concrete
-/// destination IP or a non-host `RT_TABLE_LOCAL` `RTN_LOCAL` route prefix expanded from an
-/// `AllLocal` NodePort eviction intent.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-enum PendingUdpDst {
-    /// Concrete destination IP (`tuple.service_ip`), optionally guarded by a kernel local-dst
-    /// check (`local_check`) for `AllLocal` NodePort VIP-shadowing or partial-discovery checks.
-    Exact {
-        service_ip: IpAddr,
-        local_check: ExactDstLocalCheck,
-    },
-    /// Non-host `RT_TABLE_LOCAL` `RTN_LOCAL` route prefix (e.g. `127.0.0.0/8`), carrying any
-    /// excluded CIDRs (Tailscale CGNAT and overriding non-`RTN_LOCAL` routes such as
-    /// `broadcast 127.255.255.255/32` or `unicast 192.0.2.50/32`) and any continuously
-    /// shadowed local NAT VIPs excluded at retirement time.
-    LocalPrefix {
-        prefix: IpCidr,
-        excluded_cidrs: Vec<IpCidr>,
-        excluded_vips: Vec<IpAddr>,
-    },
-}
-
-/// Optional retirement-time snapshots of kernel host-local identity (`RT_TABLE_LOCAL` routes
-/// and canonicalized `RTM_GETADDR` interface addresses with `exclude_cgnat = false`) captured
-/// for origin-scoped (`externalTrafficPolicy: Local`) evictions so retries after route
-/// withdrawals or interface-IP removals preserve historical host-origin source classification.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
-struct RetiredLocalSourceSnapshot {
-    local_routes: Option<LocalRouteTable>,
-    local_addrs: Option<Arc<[IpAddr]>>,
-}
-
-/// Pending UDP conntrack eviction key carrying its destination selector (`Exact` or
-/// `LocalPrefix`), service/backend ports, snapshotted `cluster_cidrs`, and optional
-/// retirement-time host-local source snapshot so retrying after `cluster_cidrs` changes,
-/// route withdrawals, or interface-IP removals still evaluates exact
-/// `matches(retired) && !matches(surviving)` source classification.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-struct PendingConcreteUdpEvictionKey {
-    dst: PendingUdpDst,
-    service_port: u16,
-    backend_ip: IpAddr,
-    backend_port: u16,
-    cluster_cidrs: Vec<IpCidr>,
-    local_snapshot: RetiredLocalSourceSnapshot,
-}
-
-impl PendingConcreteUdpEvictionKey {
-    fn exact(
-        tuple: UdpConntrackTuple,
-        cluster_cidrs: Vec<IpCidr>,
-        local_check: ExactDstLocalCheck,
-        local_snapshot: RetiredLocalSourceSnapshot,
-    ) -> Self {
-        Self {
-            dst: PendingUdpDst::Exact {
-                service_ip: tuple.service_ip,
-                local_check,
-            },
-            service_port: tuple.service_port,
-            backend_ip: tuple.backend_ip,
-            backend_port: tuple.backend_port,
-            cluster_cidrs,
-            local_snapshot,
-        }
-    }
-}
-
-/// Deferred UDP NodePort conntrack eviction intent key carrying its snapshotted
-/// [`NodePortAddrScope`], `cluster_cidrs`, continuously shadowed pre-sync local NAT VIPs,
-/// independent `RTM_GETADDR` / `RTM_GETROUTE` expansion progress, and any already-discovered
-/// retirement-time `LocalRouteTable` / `RTM_GETADDR` snapshots so a transient failure of one
-/// netlink dump never discards targets or historical locality discovered by the other.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-struct PendingNodePortUdpEvictionKey {
-    family: IpFamily,
-    node_port: u16,
-    backend_ip: IpAddr,
-    backend_port: u16,
-    scope: NodePortAddrScope,
-    cluster_cidrs: Vec<IpCidr>,
-    /// Sorted, deduplicated local NAT VIPs `(vip, node_port)` that continuously shadowed this
-    /// NodePort in the pre-sync state (empty for `retained_exposed` recovery routes).
-    excluded_vips: Vec<IpAddr>,
-    /// Whether the `RTM_GETADDR` interface-IP half has already been expanded for this intent.
-    addrs_expanded: bool,
-    /// Whether the `RTM_GETROUTE` `RT_TABLE_LOCAL` half has already been expanded for this intent.
-    routes_expanded: bool,
-    /// Snapshotted `RT_TABLE_LOCAL` table captured when `routes_expanded` succeeded while
-    /// `addrs_expanded` was pending, so delayed `RTM_GETADDR` recovery filters discovered
-    /// interface addresses (and origin-scoped retired policies) against the retirement-time
-    /// route table rather than a newer table.
-    routes_snapshot: Option<LocalRouteTable>,
-    /// Snapshotted canonicalized `RTM_GETADDR` interface addresses (`exclude_cgnat = false`)
-    /// captured for origin-sensitive intents whenever the unfiltered source-classification dump
-    /// succeeds (independently of whether the CGNAT-filtered `RTM_GETADDR` or `RTM_GETROUTE`
-    /// dump is still pending), shared via `Arc` across expanded eviction targets.
-    addrs_snapshot: Option<Arc<[IpAddr]>>,
-}
-
-type DiscoveredLocalAddrsCache = BTreeMap<(bool, Ipv4Cidr, Ipv6Cidr), Result<Arc<[IpAddr]>, ()>>;
-
-struct ScopedLocalAddrs {
-    addrs: Arc<[IpAddr]>,
-    unfiltered: Option<Arc<[IpAddr]>>,
-}
-type NodePortAddrDiscoverer =
-    Box<dyn FnMut(&TailscaleConfig) -> Result<Vec<IpAddr>, NftError> + Send>;
-type LocalRouteDiscoverer = Box<dyn FnMut() -> Result<LocalRouteTable, NftError> + Send>;
-
-/// R6 P1-2: the default `RTM_GETADDR` discoverer — on sockets from the
-/// backend's `opener` (its pinned namespace; a namespace mismatch fails the
-/// discovery before any request) when it has one, else the calling thread's.
-fn default_node_port_addr_discoverer(opener: Option<RouteSocketOpener>) -> NodePortAddrDiscoverer {
-    match opener {
-        None => Box::new(discover_local_node_port_addrs),
-        Some(open) => Box::new(move |tailscale: &TailscaleConfig| {
-            discover_local_node_port_addrs_via(tailscale, open.as_ref())
-        }),
-    }
-}
-
-enum LocalRouteSource {
-    /// Live `NETLINK_ROUTE` `RTM_GETROUTE` (`RT_TABLE_LOCAL`) dump, on a socket
-    /// from the backend's [`NftBackend::route_socket_opener`] when it has one
-    /// (R6 P1-2: the backend's pinned namespace), else the calling thread's.
-    KernelDefault(Option<RouteSocketOpener>),
-    /// Isolated empty route table when a test replaces `node_port_addr_discoverer` without
-    /// configuring a custom route discoverer.
-    Empty,
-    /// Custom `RT_TABLE_LOCAL` route-table discoverer injected via
-    /// `with_local_route_table_discoverer` or `with_local_route_discoverer`.
-    Custom(LocalRouteDiscoverer),
 }
 
 /// Post-cutover retired chains and sets awaiting deletion, retained across transient
@@ -1207,7 +611,6 @@ struct InstalledTracker {
     gen_counter: u64,
     dispatch: BTreeMap<DispatchKey, InstalledDispatch>,
     affinity_maps: BTreeMap<ServicePortId, InstalledAffinityMap>,
-    active_udp_routes: ExposedUdpRouteMap,
     hairpin_v4: BTreeSet<Ipv4Addr>,
     hairpin_v6: BTreeSet<Ipv6Addr>,
 }
@@ -1268,12 +671,7 @@ impl StagedTrackerPatch {
         self.affinity_maps.insert(id, Some(map));
     }
 
-    fn commit(
-        self,
-        tracker: &mut InstalledTracker,
-        diff: &ProxyDiff,
-        next_active_udp_routes: Option<ExposedUdpRouteMap>,
-    ) {
+    fn commit(self, tracker: &mut InstalledTracker, diff: &ProxyDiff) {
         tracker.gen_counter = self.gen_counter;
         for (key, opt) in self.dispatch {
             match opt {
@@ -1307,9 +705,6 @@ impl StagedTrackerPatch {
         for &ip in &diff.hairpin_v6_removed {
             tracker.hairpin_v6.remove(&ip);
         }
-        if let Some(routes) = next_active_udp_routes {
-            tracker.active_udp_routes = routes;
-        }
     }
 }
 
@@ -1325,11 +720,38 @@ pub struct ProxyNftApplier<B> {
     cluster_cidrs: Vec<IpCidr>,
     node_port_addresses: Vec<IpAddr>,
     conntrack_cleaner: Option<Box<dyn ConntrackCleaner>>,
-    node_port_addr_discoverer: NodePortAddrDiscoverer,
-    local_route_source: LocalRouteSource,
-    pending_udp_evictions: BTreeMap<PendingConcreteUdpEvictionKey, UdpRouteExposure>,
-    pending_nodeport_udp_evictions: BTreeMap<PendingNodePortUdpEvictionKey, UdpRouteExposure>,
-    exposed_udp_routes: RetainedExposedUdpRouteMap,
+    /// RC16FC-07: the upstream cleanup filter of the last committed state
+    /// ([`UdpStaleFilter::for_state`]), `None` before this applier's first
+    /// commit. R5-1: an apply that fails keeps it (a definite failure leaves
+    /// the old generation live; an uncertain or partial one sets
+    /// `needs_full_resync`, and no cleanup runs until a full sync commits and
+    /// replaces it).
+    udp_committed: Option<UdpStaleFilter>,
+    /// RC16FC-07-R9: the UDP EndpointSlice digest of the last apply attempt,
+    /// `None` before the first. Upstream compares each sync's EndpointSlices
+    /// with the previous sync's, whether that one succeeded or not (the
+    /// changes are checked out before the transaction runs,
+    /// `nftables/proxier.go:1202-1216`).
+    udp_slices_seen: Option<UdpSliceDigest>,
+    /// RC16FC-07-R9: per family ([`family_index`]), a UDP conntrack cleanup
+    /// is due. It decides only WHETHER a cleanup runs, never what it deletes
+    /// ([`UdpStaleFilter`] of the committed state). It is set at process start
+    /// (`true` in a new applier), and when an apply attempt sees a UDP
+    /// EndpointSlice change of that family ([`UdpSliceDigest`]: upstream's
+    /// `ConntrackCleanupRequired`, endpointschangetracker.go:211-229, run by
+    /// `nftables/proxier.go:1916-1919`). It stays set after a failed sync or
+    /// cleanup, and only a completed cleanup of that family clears it.
+    ///
+    /// The retry after a failure is a deliberate closure of upstream's
+    /// lost-trigger gap: upstream checks the changes out before its
+    /// transaction runs, so a failed sync never cleans for them. The retry
+    /// deletes nothing upstream would not: the filter is upstream's, applied
+    /// to the state that did commit. A restart resets this to set, so a
+    /// lost flag can only cause one extra cleanup.
+    udp_reconcile_due: [bool; 2],
+    /// RC16FC-07-R9: when the last cleanup ran (on the cleaner's clock),
+    /// for [`ConntrackCleaner::min_reconcile_interval`].
+    udp_last_reconcile: Option<Instant>,
     pending_cleanup: PendingCleanup,
     tracker: InstalledTracker,
     /// R5 P1-3: whether this applier itself created `inet <table>` (see
@@ -1466,9 +888,6 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         let table: Arc<str> = Arc::from(table);
         validate_ifname(&tailscale.interface)?;
         let conntrack_cleaner = backend.default_conntrack_cleaner()?;
-        // R6 P1-2: default route/address discovery follows the backend's
-        // (pinned) network namespace, never the calling thread's.
-        let route_opener = backend.route_socket_opener();
         Ok(Self {
             backend,
             table,
@@ -1476,11 +895,10 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             cluster_cidrs: Vec::new(),
             node_port_addresses: Vec::new(),
             conntrack_cleaner,
-            node_port_addr_discoverer: default_node_port_addr_discoverer(route_opener.clone()),
-            local_route_source: LocalRouteSource::KernelDefault(route_opener),
-            pending_udp_evictions: BTreeMap::new(),
-            pending_nodeport_udp_evictions: BTreeMap::new(),
-            exposed_udp_routes: BTreeMap::new(),
+            udp_committed: None,
+            udp_slices_seen: None,
+            udp_reconcile_due: [true, true],
+            udp_last_reconcile: None,
             pending_cleanup: PendingCleanup::default(),
             tracker: InstalledTracker::default(),
             table_ownership: TableOwnershipState::NotOwned,
@@ -1563,73 +981,6 @@ impl<B> ProxyNftApplier<B> {
         self.conntrack_cleaner.is_some()
     }
 
-    /// Overrides the local NodePort IP address discoverer (default:
-    /// [`discover_local_node_port_addrs`] via `NETLINK_ROUTE` `RTM_GETADDR`).
-    ///
-    /// When no custom local-route discoverer has been configured via
-    /// [`Self::with_local_route_discoverer`] or [`Self::set_local_route_discoverer`],
-    /// this also isolates the applier from live host `RTM_GETROUTE` dumps.
-    #[must_use]
-    pub fn with_node_port_addr_discoverer(
-        mut self,
-        discoverer: impl FnMut(&TailscaleConfig) -> Result<Vec<IpAddr>, NftError> + Send + 'static,
-    ) -> Self {
-        self.set_node_port_addr_discoverer(discoverer);
-        self
-    }
-
-    /// Replaces the local NodePort IP address discoverer on an existing applier.
-    pub fn set_node_port_addr_discoverer(
-        &mut self,
-        discoverer: impl FnMut(&TailscaleConfig) -> Result<Vec<IpAddr>, NftError> + Send + 'static,
-    ) {
-        self.node_port_addr_discoverer = Box::new(discoverer);
-        if matches!(self.local_route_source, LocalRouteSource::KernelDefault(_)) {
-            self.local_route_source = LocalRouteSource::Empty;
-        }
-    }
-
-    /// Overrides the kernel `RT_TABLE_LOCAL` route-table discoverer (default:
-    /// [`discover_local_route_table`] via `NETLINK_ROUTE` `RTM_GETROUTE`), preserving both
-    /// `RTN_LOCAL` prefixes and non-`RTN_LOCAL` overrides (e.g. `broadcast 127.255.255.255/32`).
-    #[must_use]
-    pub fn with_local_route_table_discoverer(
-        mut self,
-        discoverer: impl FnMut() -> Result<LocalRouteTable, NftError> + Send + 'static,
-    ) -> Self {
-        self.set_local_route_table_discoverer(discoverer);
-        self
-    }
-
-    /// Replaces the kernel `RT_TABLE_LOCAL` route-table discoverer on an existing applier.
-    pub fn set_local_route_table_discoverer(
-        &mut self,
-        discoverer: impl FnMut() -> Result<LocalRouteTable, NftError> + Send + 'static,
-    ) {
-        self.local_route_source = LocalRouteSource::Custom(Box::new(discoverer));
-    }
-
-    /// Overrides the kernel `RTN_LOCAL` route-prefix discoverer (convenience wrapper over
-    /// [`Self::with_local_route_table_discoverer`] with no non-local overrides).
-    #[must_use]
-    pub fn with_local_route_discoverer(
-        mut self,
-        discoverer: impl FnMut() -> Result<Vec<IpCidr>, NftError> + Send + 'static,
-    ) -> Self {
-        self.set_local_route_discoverer(discoverer);
-        self
-    }
-
-    /// Replaces the kernel `RTN_LOCAL` route-prefix discoverer on an existing applier.
-    pub fn set_local_route_discoverer(
-        &mut self,
-        mut discoverer: impl FnMut() -> Result<Vec<IpCidr>, NftError> + Send + 'static,
-    ) {
-        self.set_local_route_table_discoverer(move || {
-            discoverer().map(LocalRouteTable::from_local_prefixes)
-        });
-    }
-
     /// Returns `true` when retired nftables chains or sets from a prior committed cutover
     /// remain queued for post-cutover cleanup retry.
     #[inline]
@@ -1638,30 +989,20 @@ impl<B> ProxyNftApplier<B> {
         !self.pending_cleanup.is_empty()
     }
 
-    /// Returns `true` when stale UDP conntrack tuples or deferred NodePort eviction
-    /// intents remain queued for retry after a prior eviction or address-discovery failure.
+    /// Returns `true` when a UDP conntrack cleanup of the committed state is
+    /// due ([`Self::udp_reconcile_due`]), for retry: after a failure, or
+    /// while [`ConntrackCleaner::min_reconcile_interval`] defers it.
     #[inline]
     #[must_use]
     pub fn has_pending_udp_evictions(&self) -> bool {
-        !self.pending_udp_evictions.is_empty() || !self.pending_nodeport_udp_evictions.is_empty()
+        self.udp_reconcile_owed()
     }
 
-    /// Number of stale UDP conntrack tuples and deferred NodePort eviction intents
-    /// currently queued for retry.
-    #[inline]
-    #[must_use]
-    pub fn pending_udp_eviction_count(&self) -> usize {
-        self.pending_udp_evictions
-            .len()
-            .saturating_add(self.pending_nodeport_udp_evictions.len())
-    }
-
-    /// Number of deduplicated UDP `(frontend, backend)` routes retained from earlier
-    /// partially committed or ambiguous cutovers awaiting recovery reconciliation.
-    #[inline]
-    #[must_use]
-    pub fn retained_exposed_udp_route_count(&self) -> usize {
-        self.exposed_udp_routes.len()
+    /// Whether a UDP conntrack reconcile of the committed state is owed.
+    fn udp_reconcile_owed(&self) -> bool {
+        self.conntrack_cleaner.is_some()
+            && self.udp_reconcile_due.contains(&true)
+            && self.udp_committed.is_some()
     }
 
     /// Active full-sync generation index (`0, 1, 2, ...`), or `None` before bootstrap.
@@ -1941,6 +1282,8 @@ impl<B: NftBackend> ProxyNftApplier<B> {
     #[allow(clippy::too_many_lines)]
     pub fn sync_full(&mut self, state: &ProxyState) -> Result<ApplyReport, NftError> {
         validate_ifname(&state.config.tailscale.interface)?;
+        self.note_udp_slices(state);
+        let udp_target = UdpStaleFilter::for_state(state);
 
         // Probe kernel `nf_tables` availability via the fixed `NFT_MSG_GETGEN` request on
         // startup so missing nftables (`EINVAL` -> `Unsupported`) aborts immediately!
@@ -1989,7 +1332,6 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             create,
         )?;
 
-        let next_np_scope = snapshot_nodeport_addr_scope(&state.config);
         let mut next_tracker = InstalledTracker {
             bootstrapped: true,
             needs_full_resync: false,
@@ -1998,7 +1340,6 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             gen_counter: base_gen_counter,
             dispatch: BTreeMap::new(),
             affinity_maps: BTreeMap::new(),
-            active_udp_routes: collect_state_udp_routes(state, &next_np_scope),
             hairpin_v4: state.hairpin_v4.clone(),
             hairpin_v6: state.hairpin_v6.clone(),
         };
@@ -2096,51 +1437,17 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             self.backend.max_datagram_bytes(),
             allow_merge_single,
         )?;
-        let next_cluster_cidrs = canonical_cluster_cidrs(&state.config.cluster_cidrs);
-        let next_active_nat_vips = active_nat_udp_vips(&next_tracker.dispatch);
-        let (mut total, used_merged_single) = self.commit_full_sync_cutover(
-            &compiled,
-            target_sync_gen,
-            next_tracker.gen_counter,
-            &next_tracker.active_udp_routes,
-            &next_cluster_cidrs,
-            &next_active_nat_vips,
-        )?;
-
-        // Compute stale UDP evictions against each retired/exposed route's snapshotted
-        // `NodePortAddrScope`, `loadBalancerSourceRanges`, and pre-sync `cluster_cidrs` BEFORE
-        // adopting `state.config`, so narrowing `node_port_addresses` or `cluster_cidrs` during
-        // or after retirement never shrinks the eviction scope or misclassifies retired pod CIDRs,
-        // and any route exposed by earlier partially committed or ambiguous cutovers (including
-        // removed/temporary frontends) that is absent from the newly committed dispatch state is
-        // accurately evicted!
-        let prev_cluster_cidrs = canonical_cluster_cidrs(&self.cluster_cidrs);
-        let retained_exposed = core::mem::take(&mut self.exposed_udp_routes);
-        let mut concrete_udp = BTreeMap::new();
-        let mut np_intents = BTreeMap::new();
-        if !self.tracker.active_udp_routes.is_empty() || !retained_exposed.is_empty() {
-            let prev_active_nat_vips = active_nat_udp_vips(&self.tracker.dispatch);
-            collect_stale_udp_route_evictions(
-                &self.tracker.active_udp_routes,
-                &prev_cluster_cidrs,
-                &retained_exposed,
-                &prev_active_nat_vips,
-                &next_active_nat_vips,
-                &next_tracker.active_udp_routes,
-                &next_cluster_cidrs,
-                &mut concrete_udp,
-                &mut np_intents,
-            );
-        }
+        let (mut total, used_merged_single) =
+            self.commit_full_sync_cutover(&compiled, target_sync_gen, next_tracker.gen_counter)?;
 
         // IMMEDIATELY adopt the committed new generation/tracker/config right after cutover!
         self.adopt_state_config(&state.config);
         self.tracker = next_tracker;
+        self.udp_committed = Some(udp_target);
         self.pending_cleanup.verify_active_gen = false;
         if !used_merged_single {
             self.pending_cleanup.extend_from(&compiled.cleanup_targets);
         }
-        self.enqueue_udp_evictions(&concrete_udp, &np_intents);
 
         // Stage 3 (Post-cutover cleanup): any failure retains remaining cleanup objects in
         // `self.pending_cleanup` and returns `Err(err.with_committed_report(report))` so the
@@ -2183,6 +1490,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         diff: &ProxyDiff,
         target_state: &ProxyState,
     ) -> Result<ApplyReport, NftError> {
+        self.note_udp_slices(target_state);
         if !self.tracker.bootstrapped {
             return self.sync_full(target_state);
         }
@@ -2211,6 +1519,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         let Some(active_gen) = self.tracker.active_gen.clone() else {
             return self.sync_full(target_state);
         };
+        let udp_target = UdpStaleFilter::for_state(target_state);
 
         let mut staged = StagedPlan::default();
         let mut patch = StagedTrackerPatch::new(self.tracker.gen_counter);
@@ -2237,18 +1546,9 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             &mut patch,
         );
 
-        let active_config = self.current_config();
-        let active_np_scope = snapshot_nodeport_addr_scope(&active_config);
-
         // Pair each affected DispatchKey's `DeleteSetElems(old)` + `AddSetElems(new)` inside
         // ONE indivisible `CutoverGroup` so `pack_op_groups_into_batches` NEVER splits a live
         // VIP's delete and replacement insert across two datagrams!
-        let mut udp_cutover_routes: BTreeMap<(String, SmallKey), ExposedUdpRouteMap> =
-            BTreeMap::new();
-        let mut udp_cutover_added_nat_vips: BTreeMap<(String, SmallKey), (IpAddr, u16)> =
-            BTreeMap::new();
-        let mut udp_cutover_deleted_nat_vips: BTreeMap<(String, SmallKey), (IpAddr, u16)> =
-            BTreeMap::new();
         for &key in &affected_keys {
             let mut key_cutover_ops: Vec<NftOp> = Vec::new();
             let prev_installed = self.tracker.dispatch.get(&key);
@@ -2269,7 +1569,6 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             };
             let new_rule = new_target.and_then(|t| target_state.services.get(&t.service));
 
-            let mut new_is_nat = false;
             if let (Some(target), Some(rule)) = (new_target, new_rule) {
                 let aff_name = match patch.affinity_maps.get(&rule.id) {
                     Some(opt) => opt.as_ref().map(|m| m.set_name.as_str()),
@@ -2279,7 +1578,6 @@ impl<B: NftBackend> ProxyNftApplier<B> {
                         .get(&rule.id)
                         .map(|m| m.set_name.as_str()),
                 };
-                let insert_start = key_cutover_ops.len();
                 let installed = queue_install_dispatch_for_config(
                     &mut staged.prepare,
                     &mut key_cutover_ops,
@@ -2292,55 +1590,9 @@ impl<B: NftBackend> ProxyNftApplier<B> {
                     aff_name,
                     &mut patch.gen_counter,
                 )?;
-                new_is_nat = matches!(
-                    installed,
-                    InstalledDispatch::SingleDnat(_) | InstalledDispatch::Vmap { .. }
-                );
-                if key.protocol() == Protocol::Udp {
-                    record_udp_cutover_insert_routes(
-                        key,
-                        target,
-                        rule,
-                        &active_np_scope,
-                        new_is_nat,
-                        key_cutover_ops.get(insert_start..).unwrap_or(&[]),
-                        &mut udp_cutover_routes,
-                        &mut udp_cutover_added_nat_vips,
-                    );
-                }
                 patch.dispatch.insert(key, Some(installed));
             } else if prev_installed.is_some() {
                 patch.dispatch.insert(key, None);
-            }
-
-            // If this cutover removes a UDP NAT VIP without atomically replacing it with another
-            // NAT VIP in the same `CutoverGroup`, record the deleted `(nat_set, encoded_vip_key)`
-            // so `extract_exposed_udp_routes_from_cutover_batches` can check whether a NodePort
-            // on the same `(family, port)` is ACTUALLY still live AFTER that atomic datagram!
-            if !new_is_nat {
-                if let (
-                    DispatchKey::Vip {
-                        ip,
-                        protocol: Protocol::Udp,
-                        port,
-                    },
-                    Some(prev),
-                ) = (key, prev_installed)
-                {
-                    let deleted_nat_set = match prev {
-                        InstalledDispatch::SingleDnat(_) => {
-                            Some(active_gen.single_dnat_set_for(key.family()))
-                        }
-                        InstalledDispatch::Vmap { .. } => Some(active_gen.vmap_set_for(key)),
-                        InstalledDispatch::Reject | InstalledDispatch::Drop => None,
-                    };
-                    if let Some(nat_set) = deleted_nat_set {
-                        udp_cutover_deleted_nat_vips.insert(
-                            (nat_set.to_owned(), encode_dispatch_small_key(key)),
-                            (ip, port),
-                        );
-                    }
-                }
             }
 
             if !key_cutover_ops.is_empty() {
@@ -2362,53 +1614,9 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             staged.cutover_groups.push(CutoverGroup::new(vec![op]));
         }
 
-        // Recompute active UDP `(frontend, backend)` routes ONLY when at least one UDP key or
-        // UDP service changed (steady-state TCP-only updates skip the full UDP scan cleanly).
-        let any_udp_affected = affected_keys.iter().any(|k| k.protocol() == Protocol::Udp)
-            || diff
-                .deleted_services
-                .iter()
-                .any(|id| id.protocol == Protocol::Udp)
-            || diff
-                .updated_services
-                .iter()
-                .any(|u| u.id.protocol == Protocol::Udp)
-            || diff
-                .added_services
-                .iter()
-                .any(|s| s.id.protocol == Protocol::Udp);
-        let next_active_udp_routes =
-            any_udp_affected.then(|| collect_state_udp_routes(target_state, &active_np_scope));
-        let prev_cluster_cidrs = canonical_cluster_cidrs(&self.cluster_cidrs);
-
         if staged.is_empty() {
-            let retained_exposed = core::mem::take(&mut self.exposed_udp_routes);
-            let mut concrete_udp = BTreeMap::new();
-            let mut np_intents = BTreeMap::new();
-            if !self.tracker.active_udp_routes.is_empty() || !retained_exposed.is_empty() {
-                let prev_active_nat_vips = active_nat_udp_vips(&self.tracker.dispatch);
-                let next_active_nat_vips =
-                    active_nat_udp_vips_with_patch(&prev_active_nat_vips, &patch.dispatch);
-                let effective_next_udp = next_active_udp_routes
-                    .as_ref()
-                    .unwrap_or(&self.tracker.active_udp_routes);
-                collect_stale_udp_route_evictions(
-                    &self.tracker.active_udp_routes,
-                    &prev_cluster_cidrs,
-                    &retained_exposed,
-                    &prev_active_nat_vips,
-                    &next_active_nat_vips,
-                    effective_next_udp,
-                    &prev_cluster_cidrs,
-                    &mut concrete_udp,
-                    &mut np_intents,
-                );
-            }
-            if let Some(routes) = next_active_udp_routes {
-                self.tracker.active_udp_routes = routes;
-            }
+            self.udp_committed = Some(udp_target);
             let mut commit = CommitStats::default();
-            self.enqueue_udp_evictions(&concrete_udp, &np_intents);
             if let Err(cleanup_err) = self.flush_pending_cleanup(&mut commit) {
                 if self.tracker.needs_full_resync {
                     return self.sync_full_as_fallback(target_state);
@@ -2431,87 +1639,19 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         }
 
         let compiled = staged.compile(&self.table, self.backend.max_datagram_bytes(), true)?;
-        let (mut total, used_merged_single) = match self.commit_incremental_cutover(
-            &compiled,
-            &active_gen,
-            patch.gen_counter,
-            &udp_cutover_routes,
-            &udp_cutover_added_nat_vips,
-            &udp_cutover_deleted_nat_vips,
-            &prev_cluster_cidrs,
-        ) {
-            Ok(res) => res,
-            Err(err) if err.is_desync() => return self.sync_full_as_fallback(target_state),
-            Err(err) => return Err(err),
-        };
-
-        let mut retained_exposed = core::mem::take(&mut self.exposed_udp_routes);
-        if !used_merged_single && compiled.cutover.len() > 1 {
-            // If a multi-datagram incremental cutover split a VIP delete into an earlier
-            // datagram before deleting the same-port NodePort in a later datagram, record ONLY
-            // the briefly unshadowed `UnshadowedNodePortIp` exposure so it is still evicted.
-            let intermediate_cutovers = compiled
-                .cutover
-                .get(..compiled.cutover.len().saturating_sub(1))
-                .unwrap_or(&[]);
-            let initial_live_np = collect_live_nodeport_routes_by_set_key(
-                &self.tracker.active_udp_routes,
-                &active_gen,
-            );
-            let initial_live_nat_vips = active_nat_udp_vips(&self.tracker.dispatch);
-            let mut intermediate_exposed = BTreeMap::new();
-            extract_exposed_udp_routes_from_cutover_batches(
-                intermediate_cutovers,
-                &udp_cutover_routes,
-                &udp_cutover_added_nat_vips,
-                &udp_cutover_deleted_nat_vips,
-                &initial_live_nat_vips,
-                &initial_live_np,
-                &active_gen.nodeport_vmap_v4,
-                &active_gen.nodeport_vmap_v6,
-                &prev_cluster_cidrs,
-                &mut intermediate_exposed,
-            );
-            for (rk, exp) in intermediate_exposed {
-                if matches!(
-                    rk.route.frontend,
-                    ExposedUdpFrontend::UnshadowedNodePortIp { .. }
-                ) {
-                    retained_exposed
-                        .entry(rk)
-                        .and_modify(|cur| cur.union_in_place(&exp))
-                        .or_insert(exp);
-                }
-            }
-        }
-        let mut concrete_udp = BTreeMap::new();
-        let mut np_intents = BTreeMap::new();
-        if !self.tracker.active_udp_routes.is_empty() || !retained_exposed.is_empty() {
-            let prev_active_nat_vips = active_nat_udp_vips(&self.tracker.dispatch);
-            let next_active_nat_vips =
-                active_nat_udp_vips_with_patch(&prev_active_nat_vips, &patch.dispatch);
-            let effective_next_udp = next_active_udp_routes
-                .as_ref()
-                .unwrap_or(&self.tracker.active_udp_routes);
-            collect_stale_udp_route_evictions(
-                &self.tracker.active_udp_routes,
-                &prev_cluster_cidrs,
-                &retained_exposed,
-                &prev_active_nat_vips,
-                &next_active_nat_vips,
-                effective_next_udp,
-                &prev_cluster_cidrs,
-                &mut concrete_udp,
-                &mut np_intents,
-            );
-        }
+        let (mut total, used_merged_single) =
+            match self.commit_incremental_cutover(&compiled, patch.gen_counter) {
+                Ok(res) => res,
+                Err(err) if err.is_desync() => return self.sync_full_as_fallback(target_state),
+                Err(err) => return Err(err),
+            };
 
         // IMMEDIATELY commit the staged O(Δ) tracker patch right after cutover!
-        patch.commit(&mut self.tracker, diff, next_active_udp_routes);
+        patch.commit(&mut self.tracker, diff);
+        self.udp_committed = Some(udp_target);
         if !used_merged_single {
             self.pending_cleanup.extend_from(&compiled.cleanup_targets);
         }
-        self.enqueue_udp_evictions(&concrete_udp, &np_intents);
 
         if let Err(cleanup_err) = self.flush_pending_cleanup(&mut total) {
             let _ = self.flush_pending_udp_evictions().ok();
@@ -2560,9 +1700,6 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         compiled: &CompiledStages,
         target_sync_gen: u64,
         next_gen_counter: u64,
-        next_udp_routes: &ExposedUdpRouteMap,
-        next_cluster_cidrs: &[IpCidr],
-        next_active_nat_vips: &BTreeSet<(IpAddr, u16)>,
     ) -> Result<(CommitStats, bool), NftError> {
         if let Some(single) = &compiled.merged_single {
             let res = self.apply_owned_batch(single);
@@ -2577,12 +1714,6 @@ impl<B: NftBackend> ProxyNftApplier<B> {
                         self.tracker.needs_full_resync = true;
                         self.tracker.next_sync_gen = target_sync_gen.wrapping_add(1);
                         self.tracker.gen_counter = next_gen_counter;
-                        extend_retained_udp_routes(
-                            &mut self.exposed_udp_routes,
-                            next_udp_routes,
-                            next_cluster_cidrs,
-                            next_active_nat_vips,
-                        );
                     }
                     return Err(err);
                 }
@@ -2635,14 +1766,6 @@ impl<B: NftBackend> ProxyNftApplier<B> {
                     self.tracker.gen_counter = next_gen_counter;
                     if err.is_desync() || idx > 0 || err.is_ambiguous_commit() {
                         self.tracker.needs_full_resync = true;
-                    }
-                    if idx > 0 || err.is_ambiguous_commit() {
-                        extend_retained_udp_routes(
-                            &mut self.exposed_udp_routes,
-                            next_udp_routes,
-                            next_cluster_cidrs,
-                            next_active_nat_vips,
-                        );
                     }
                     return Err(err);
                 }
@@ -2802,16 +1925,10 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn commit_incremental_cutover(
         &mut self,
         compiled: &CompiledStages,
-        active_gen: &GenerationNames,
         next_gen_counter: u64,
-        udp_cutover_routes: &BTreeMap<(String, SmallKey), ExposedUdpRouteMap>,
-        udp_cutover_added_nat_vips: &BTreeMap<(String, SmallKey), (IpAddr, u16)>,
-        udp_cutover_deleted_nat_vips: &BTreeMap<(String, SmallKey), (IpAddr, u16)>,
-        cluster_cidrs: &[IpCidr],
     ) -> Result<(CommitStats, bool), NftError> {
         if let Some(single) = &compiled.merged_single {
             return match self.apply_owned_batch(single) {
@@ -2820,23 +1937,6 @@ impl<B: NftBackend> ProxyNftApplier<B> {
                     if err.is_ambiguous_commit() {
                         self.tracker.needs_full_resync = true;
                         self.tracker.gen_counter = next_gen_counter;
-                        let initial_live_np = collect_live_nodeport_routes_by_set_key(
-                            &self.tracker.active_udp_routes,
-                            active_gen,
-                        );
-                        let initial_live_nat_vips = active_nat_udp_vips(&self.tracker.dispatch);
-                        extract_exposed_udp_routes_from_cutover_batches(
-                            core::slice::from_ref(single),
-                            udp_cutover_routes,
-                            udp_cutover_added_nat_vips,
-                            udp_cutover_deleted_nat_vips,
-                            &initial_live_nat_vips,
-                            &initial_live_np,
-                            &active_gen.nodeport_vmap_v4,
-                            &active_gen.nodeport_vmap_v6,
-                            cluster_cidrs,
-                            &mut self.exposed_udp_routes,
-                        );
                     }
                     Err(err)
                 }
@@ -2877,28 +1977,6 @@ impl<B: NftBackend> ProxyNftApplier<B> {
                     self.tracker.gen_counter = next_gen_counter;
                     if idx > 0 || err.is_ambiguous_commit() {
                         self.tracker.needs_full_resync = true;
-                        let exposed_batches = if err.is_ambiguous_commit() {
-                            compiled.cutover.get(..=idx).unwrap_or(&compiled.cutover)
-                        } else {
-                            compiled.cutover.get(..idx).unwrap_or(&[])
-                        };
-                        let initial_live_np = collect_live_nodeport_routes_by_set_key(
-                            &self.tracker.active_udp_routes,
-                            active_gen,
-                        );
-                        let initial_live_nat_vips = active_nat_udp_vips(&self.tracker.dispatch);
-                        extract_exposed_udp_routes_from_cutover_batches(
-                            exposed_batches,
-                            udp_cutover_routes,
-                            udp_cutover_added_nat_vips,
-                            udp_cutover_deleted_nat_vips,
-                            &initial_live_nat_vips,
-                            &initial_live_np,
-                            &active_gen.nodeport_vmap_v4,
-                            &active_gen.nodeport_vmap_v6,
-                            cluster_cidrs,
-                            &mut self.exposed_udp_routes,
-                        );
                     }
                     return Err(err);
                 }
@@ -2908,1075 +1986,86 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         Ok((total, false))
     }
 
-    fn enqueue_udp_evictions(
-        &mut self,
-        removed_udp: &BTreeMap<PendingConcreteUdpEvictionKey, UdpRouteExposure>,
-        nodeport_intents: &BTreeMap<PendingNodePortUdpEvictionKey, UdpRouteExposure>,
-    ) {
-        if self.conntrack_cleaner.is_some() {
-            for (key, exposure) in removed_udp {
-                insert_concrete_udp_eviction(
-                    &mut self.pending_udp_evictions,
-                    key.clone(),
-                    exposure.clone(),
-                );
-            }
-            for (intent, exposure) in nodeport_intents {
-                insert_nodeport_udp_eviction(
-                    &mut self.pending_nodeport_udp_evictions,
-                    intent.clone(),
-                    exposure.clone(),
-                );
-            }
-        }
-    }
-
-    fn discover_local_addrs_cached<'a>(
-        discoverer: &mut NodePortAddrDiscoverer,
-        tailscale_template: &TailscaleConfig,
-        cache: &'a mut DiscoveredLocalAddrsCache,
-        discovery_err: &mut Option<NftError>,
-        exclude_cgnat: bool,
-        cgnat_v4: Ipv4Cidr,
-        cgnat_v6: Ipv6Cidr,
-    ) -> Option<&'a Arc<[IpAddr]>> {
-        let key = if exclude_cgnat {
-            (true, cgnat_v4, cgnat_v6)
-        } else {
-            (
-                false,
-                tailscale_template.cgnat_v4,
-                tailscale_template.cgnat_v6,
-            )
-        };
-        if let Entry::Vacant(entry) = cache.entry(key) {
-            let ts_snap = TailscaleConfig {
-                exclude_cgnat_from_nodeport: exclude_cgnat,
-                cgnat_v4,
-                cgnat_v6,
-                ..tailscale_template.clone()
-            };
-            match discoverer(&ts_snap) {
-                Ok(addrs) => {
-                    entry.insert(Ok(canonical_local_addrs(&addrs)));
-                }
-                Err(err) => {
-                    if discovery_err.is_none() {
-                        *discovery_err = Some(err);
-                    }
-                    entry.insert(Err(()));
-                }
-            }
-        }
-        match cache.get(&key) {
-            Some(Ok(addrs)) => Some(addrs),
-            _ => None,
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn discover_local_addrs_for_nodeport_scope(
-        discoverer: &mut NodePortAddrDiscoverer,
-        tailscale_template: &TailscaleConfig,
-        cache: &mut DiscoveredLocalAddrsCache,
-        discovery_err: &mut Option<NftError>,
-        deferred_filtered_err: &mut Option<NftError>,
-        exclude_cgnat: bool,
-        cgnat_v4: Ipv4Cidr,
-        cgnat_v6: Ipv6Cidr,
-        allow_unfiltered_query: bool,
-    ) -> Option<ScopedLocalAddrs> {
-        let mut filtered_err: Option<NftError> = None;
-        if let Some(addrs) = Self::discover_local_addrs_cached(
-            discoverer,
-            tailscale_template,
-            cache,
-            &mut filtered_err,
-            exclude_cgnat,
-            cgnat_v4,
-            cgnat_v6,
-        ) {
-            let addrs = Arc::clone(addrs);
-            let unfiltered = (!exclude_cgnat).then(|| Arc::clone(&addrs));
-            return Some(ScopedLocalAddrs { addrs, unfiltered });
-        }
-        if exclude_cgnat {
-            // If a separate CGNAT-filtered `RTM_GETADDR` query failed, reuse an already-cached
-            // unfiltered dump (or query unfiltered when any intent in the flush needs it) and
-            // apply the exact CGNAT exclusion predicate in-memory so retirement-time assigned IPs
-            // are never lost.
-            let unfiltered_opt = cache
-                .get(&(
-                    false,
-                    tailscale_template.cgnat_v4,
-                    tailscale_template.cgnat_v6,
-                ))
-                .and_then(|res| res.as_ref().ok())
-                .cloned()
-                .or_else(|| {
-                    if allow_unfiltered_query {
-                        Self::discover_local_addrs_cached(
-                            discoverer,
-                            tailscale_template,
-                            cache,
-                            discovery_err,
-                            false,
-                            tailscale_template.cgnat_v4,
-                            tailscale_template.cgnat_v6,
-                        )
-                        .cloned()
-                    } else {
-                        None
-                    }
-                });
-            if let Some(unfiltered) = unfiltered_opt {
-                let addrs =
-                    filter_local_addrs_for_nodeport(&unfiltered, exclude_cgnat, cgnat_v4, cgnat_v6);
-                return Some(ScopedLocalAddrs {
-                    addrs,
-                    unfiltered: Some(unfiltered),
-                });
-            }
-            if !allow_unfiltered_query {
-                if deferred_filtered_err.is_none() {
-                    *deferred_filtered_err = filtered_err;
-                }
-                return None;
-            }
-        }
-        if discovery_err.is_none() {
-            *discovery_err = filtered_err;
-        }
-        None
-    }
-
-    fn discover_local_routes_cached<'a>(
-        source: &mut LocalRouteSource,
-        cache: &'a mut Option<Result<LocalRouteTable, ()>>,
-        discovery_err: &mut Option<NftError>,
-    ) -> Option<&'a LocalRouteTable> {
-        if cache.is_none() {
-            let res = match source {
-                LocalRouteSource::KernelDefault(None) => discover_local_route_table(),
-                LocalRouteSource::KernelDefault(Some(open)) => {
-                    discover_local_route_table_via(open.as_ref())
-                }
-                LocalRouteSource::Empty => Ok(LocalRouteTable::default()),
-                LocalRouteSource::Custom(discoverer) => discoverer(),
-            };
-            match res {
-                Ok(table) => {
-                    *cache = Some(Ok(table));
-                }
-                Err(err) => {
-                    if discovery_err.is_none() {
-                        *discovery_err = Some(err);
-                    }
-                    *cache = Some(Err(()));
-                }
-            }
-        }
-        match cache.as_ref() {
-            Some(Ok(table)) => Some(table),
-            _ => None,
-        }
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn resolve_pending_nodeport_udp_evictions(
-        &mut self,
-        discovered_cache: &mut DiscoveredLocalAddrsCache,
-        discovered_routes_cache: &mut Option<Result<LocalRouteTable, ()>>,
-        discovery_err: &mut Option<NftError>,
-        deferred_filtered_err: &mut Option<NftError>,
-    ) {
-        if self.pending_nodeport_udp_evictions.is_empty() {
-            return;
-        }
-        let pending = core::mem::take(&mut self.pending_nodeport_udp_evictions);
-        // Make unfiltered `RTM_GETADDR` fallback order-independent across all pending NodePort
-        // intents in this flush: if ANY pending `AllLocal` intent needs an unfiltered dump,
-        // earlier intents (e.g. `externalTrafficPolicy: Cluster` on a lower port) share it too.
-        let allow_unfiltered_fallback = pending.iter().any(|(intent, exposure)| {
-            matches!(intent.scope, NodePortAddrScope::AllLocal { .. })
-                && intent.addrs_snapshot.is_none()
-                && (exposure.is_origin_sensitive()
-                    || (!intent.addrs_expanded
-                        && matches!(
-                            intent.scope,
-                            NodePortAddrScope::AllLocal {
-                                exclude_cgnat: false,
-                                ..
-                            }
-                        )))
-        });
-        let mut retained = BTreeMap::new();
-
-        for (mut intent, exposure) in pending {
-            match &intent.scope {
-                NodePortAddrScope::Explicit(addrs) => {
-                    expand_nodeport_intent(
-                        &intent,
-                        &exposure,
-                        addrs,
-                        ExactDstLocalCheck::Confirmed,
-                        &RetiredLocalSourceSnapshot::default(),
-                        &mut self.pending_udp_evictions,
-                    );
-                }
-                NodePortAddrScope::AllLocal {
-                    exclude_cgnat,
-                    cgnat_v4,
-                    cgnat_v6,
-                } => {
-                    let exclude_cgnat = *exclude_cgnat;
-                    let cgnat_v4 = *cgnat_v4;
-                    let cgnat_v6 = *cgnat_v6;
-                    if !intent.routes_expanded {
-                        let routes_opt = Self::discover_local_routes_cached(
-                            &mut self.local_route_source,
-                            discovered_routes_cache,
-                            discovery_err,
-                        )
-                        .cloned();
-                        if let Some(routes) = routes_opt {
-                            let local_snapshot = if exposure.is_origin_sensitive() {
-                                RetiredLocalSourceSnapshot {
-                                    local_routes: Some(routes.clone()),
-                                    local_addrs: intent.addrs_snapshot.clone(),
-                                }
-                            } else {
-                                RetiredLocalSourceSnapshot::default()
-                            };
-                            expand_all_local_routes_for_intent(
-                                &intent,
-                                &exposure,
-                                &routes,
-                                exclude_cgnat,
-                                cgnat_v4,
-                                cgnat_v6,
-                                &local_snapshot,
-                                &mut self.pending_udp_evictions,
-                            );
-                            intent.routes_expanded = true;
-                            intent.routes_snapshot = Some(routes);
-                        }
-                    }
-                    if !intent.addrs_expanded {
-                        let scoped_opt =
-                            if let Some(saved_unfiltered) = intent.addrs_snapshot.as_ref() {
-                                Some(ScopedLocalAddrs {
-                                    addrs: filter_local_addrs_for_nodeport(
-                                        saved_unfiltered,
-                                        exclude_cgnat,
-                                        cgnat_v4,
-                                        cgnat_v6,
-                                    ),
-                                    unfiltered: None,
-                                })
-                            } else {
-                                Self::discover_local_addrs_for_nodeport_scope(
-                                    &mut self.node_port_addr_discoverer,
-                                    &self.tailscale,
-                                    discovered_cache,
-                                    discovery_err,
-                                    deferred_filtered_err,
-                                    exclude_cgnat,
-                                    cgnat_v4,
-                                    cgnat_v6,
-                                    allow_unfiltered_fallback || exposure.is_origin_sensitive(),
-                                )
-                            };
-                        if let Some(ScopedLocalAddrs {
-                            addrs,
-                            unfiltered: fallback_unfiltered,
-                        }) = scoped_opt
-                        {
-                            if exposure.is_origin_sensitive() && intent.addrs_snapshot.is_none() {
-                                if let Some(unfiltered) = fallback_unfiltered {
-                                    intent.addrs_snapshot = Some(unfiltered);
-                                } else if !intent.routes_expanded {
-                                    intent.addrs_snapshot = Self::discover_local_addrs_cached(
-                                        &mut self.node_port_addr_discoverer,
-                                        &self.tailscale,
-                                        discovered_cache,
-                                        discovery_err,
-                                        false,
-                                        self.tailscale.cgnat_v4,
-                                        self.tailscale.cgnat_v6,
-                                    )
-                                    .cloned();
-                                }
-                            }
-                            let local_snapshot = if exposure.is_origin_sensitive() {
-                                RetiredLocalSourceSnapshot {
-                                    local_routes: intent.routes_snapshot.clone(),
-                                    local_addrs: intent.addrs_snapshot.clone(),
-                                }
-                            } else {
-                                RetiredLocalSourceSnapshot::default()
-                            };
-                            if let Some(routes) = intent.routes_snapshot.as_ref() {
-                                // Explicit non-local `RT_TABLE_LOCAL` routes from the
-                                // retirement-time route snapshot override `RTM_GETADDR`.
-                                let non_overridden: Vec<IpAddr> = addrs
-                                    .iter()
-                                    .copied()
-                                    .filter(|&ip| routes.lookup(ip) != Some(false))
-                                    .collect();
-                                expand_nodeport_intent(
-                                    &intent,
-                                    &exposure,
-                                    &non_overridden,
-                                    ExactDstLocalCheck::Confirmed,
-                                    &local_snapshot,
-                                    &mut self.pending_udp_evictions,
-                                );
-                            } else {
-                                expand_nodeport_intent(
-                                    &intent,
-                                    &exposure,
-                                    &addrs,
-                                    ExactDstLocalCheck::VerifyNotOverriddenByLocalRoute,
-                                    &local_snapshot,
-                                    &mut self.pending_udp_evictions,
-                                );
-                            }
-                            intent.addrs_expanded = true;
-                        }
-                    }
-                    if !(intent.routes_expanded && intent.addrs_expanded) {
-                        // Preserve any successful unfiltered source-classification `RTM_GETADDR`
-                        // dump on the deferred intent independently of whether the CGNAT-filtered
-                        // dump succeeded, so delayed target expansion still retains the
-                        // retirement-time host-origin address snapshot even if an interface IP is
-                        // removed before recovery.
-                        if exposure.is_origin_sensitive() && intent.addrs_snapshot.is_none() {
-                            intent.addrs_snapshot = Self::discover_local_addrs_cached(
-                                &mut self.node_port_addr_discoverer,
-                                &self.tailscale,
-                                discovered_cache,
-                                discovery_err,
-                                false,
-                                self.tailscale.cgnat_v4,
-                                self.tailscale.cgnat_v6,
-                            )
-                            .cloned();
-                        }
-                        insert_nodeport_udp_eviction(&mut retained, intent, exposure);
-                    }
-                }
-            }
-        }
-        self.pending_nodeport_udp_evictions = retained;
-    }
-
-    fn resolve_exact_dst_local_check(
-        &mut self,
-        dst_ip: IpAddr,
-        local_check: &mut ExactDstLocalCheck,
-        discovered_cache: &mut DiscoveredLocalAddrsCache,
-        discovered_routes_cache: &mut Option<Result<LocalRouteTable, ()>>,
-        discovery_err: &mut Option<NftError>,
-    ) -> ExactLocalCheckOutcome {
-        match *local_check {
-            ExactDstLocalCheck::Confirmed => ExactLocalCheckOutcome::Proceed,
-            ExactDstLocalCheck::VerifyNotOverriddenByLocalRoute => {
-                let Some(routes) = Self::discover_local_routes_cached(
-                    &mut self.local_route_source,
-                    discovered_routes_cache,
-                    discovery_err,
-                ) else {
-                    return ExactLocalCheckOutcome::Defer;
-                };
-                if routes.lookup(dst_ip) == Some(false) {
-                    return ExactLocalCheckOutcome::Drop;
-                }
-                *local_check = ExactDstLocalCheck::Confirmed;
-                ExactLocalCheckOutcome::Proceed
-            }
-            ExactDstLocalCheck::VerifyLocalRouteOnly => {
-                let Some(routes) = Self::discover_local_routes_cached(
-                    &mut self.local_route_source,
-                    discovered_routes_cache,
-                    discovery_err,
-                ) else {
-                    return ExactLocalCheckOutcome::Defer;
-                };
-                if routes.lookup(dst_ip) != Some(true) {
-                    return ExactLocalCheckOutcome::Drop;
-                }
-                *local_check = ExactDstLocalCheck::Confirmed;
-                ExactLocalCheckOutcome::Proceed
-            }
-            ExactDstLocalCheck::VerifyAssignedLocalAddr => {
-                let Some(addrs) = Self::discover_local_addrs_cached(
-                    &mut self.node_port_addr_discoverer,
-                    &self.tailscale,
-                    discovered_cache,
-                    discovery_err,
-                    false,
-                    self.tailscale.cgnat_v4,
-                    self.tailscale.cgnat_v6,
-                ) else {
-                    return ExactLocalCheckOutcome::Defer;
-                };
-                if dst_ip.is_unspecified() || dst_ip.is_multicast() || !addrs.contains(&dst_ip) {
-                    return ExactLocalCheckOutcome::Drop;
-                }
-                *local_check = ExactDstLocalCheck::Confirmed;
-                ExactLocalCheckOutcome::Proceed
-            }
-            ExactDstLocalCheck::RequireLocal => {
-                let routes_opt = Self::discover_local_routes_cached(
-                    &mut self.local_route_source,
-                    discovered_routes_cache,
-                    discovery_err,
-                );
-                if let Some(routes) = routes_opt {
-                    match routes.lookup(dst_ip) {
-                        Some(true) => {
-                            *local_check = ExactDstLocalCheck::Confirmed;
-                            return ExactLocalCheckOutcome::Proceed;
-                        }
-                        Some(false) => return ExactLocalCheckOutcome::Drop,
-                        None => {}
-                    }
-                    let Some(addrs) = Self::discover_local_addrs_cached(
-                        &mut self.node_port_addr_discoverer,
-                        &self.tailscale,
-                        discovered_cache,
-                        discovery_err,
-                        false,
-                        self.tailscale.cgnat_v4,
-                        self.tailscale.cgnat_v6,
-                    ) else {
-                        *local_check = ExactDstLocalCheck::VerifyAssignedLocalAddr;
-                        return ExactLocalCheckOutcome::Defer;
-                    };
-                    if dst_ip.is_unspecified() || dst_ip.is_multicast() || !addrs.contains(&dst_ip)
-                    {
-                        return ExactLocalCheckOutcome::Drop;
-                    }
-                    *local_check = ExactDstLocalCheck::Confirmed;
-                    ExactLocalCheckOutcome::Proceed
-                } else {
-                    if let Some(addrs) = Self::discover_local_addrs_cached(
-                        &mut self.node_port_addr_discoverer,
-                        &self.tailscale,
-                        discovered_cache,
-                        discovery_err,
-                        false,
-                        self.tailscale.cgnat_v4,
-                        self.tailscale.cgnat_v6,
-                    ) {
-                        if !dst_ip.is_unspecified()
-                            && !dst_ip.is_multicast()
-                            && addrs.contains(&dst_ip)
-                        {
-                            *local_check = ExactDstLocalCheck::VerifyNotOverriddenByLocalRoute;
-                        } else {
-                            *local_check = ExactDstLocalCheck::VerifyLocalRouteOnly;
-                        }
-                    }
-                    ExactLocalCheckOutcome::Defer
-                }
-            }
-        }
-    }
-
-    fn ensure_current_local_snapshot_for_revalidation(
-        &mut self,
-        exposure: &UdpRouteExposure,
-        local_snapshot: &RetiredLocalSourceSnapshot,
-        discovered_cache: &mut DiscoveredLocalAddrsCache,
-        discovered_routes_cache: &mut Option<Result<LocalRouteTable, ()>>,
-        discovery_err: &mut Option<NftError>,
-    ) {
-        if !exposure.is_origin_sensitive() {
-            return;
-        }
-        if local_snapshot.local_routes.is_some() {
-            let _ = Self::discover_local_routes_cached(
-                &mut self.local_route_source,
-                discovered_routes_cache,
-                discovery_err,
-            );
-        }
-        if local_snapshot.local_addrs.is_some() {
-            let _ = Self::discover_local_addrs_cached(
-                &mut self.node_port_addr_discoverer,
-                &self.tailscale,
-                discovered_cache,
-                discovery_err,
-                false,
-                self.tailscale.cgnat_v4,
-                self.tailscale.cgnat_v6,
-            );
-        }
-    }
-
+    /// Runs the owed UDP conntrack cleanup ([`Self::flush_udp_reconcile`]).
     fn flush_pending_udp_evictions(&mut self) -> Result<(), NftError> {
-        if self.pending_udp_evictions.is_empty() && self.pending_nodeport_udp_evictions.is_empty() {
-            return Ok(());
-        }
-        if self.conntrack_cleaner.is_none() {
-            self.pending_udp_evictions.clear();
-            self.pending_nodeport_udp_evictions.clear();
-            return Ok(());
-        }
+        self.flush_udp_reconcile()
+    }
 
-        // Step 1: Resolve deferred NodePort eviction intents using EACH intent's snapshotted
-        // `NodePortAddrScope` and `cluster_cidrs` (so narrowing `node_port_addresses` or
-        // `cluster_cidrs` later NEVER drops old NodePort addresses or pod CIDRs!). On discovery
-        // error/timeout, retain unresolved `AllLocal` intents for retry!
-        let mut discovery_err: Option<NftError> = None;
-        let mut deferred_filtered_err: Option<NftError> = None;
-        let mut discovered_cache: DiscoveredLocalAddrsCache = BTreeMap::new();
-        let mut discovered_routes_cache: Option<Result<LocalRouteTable, ()>> = None;
-        let unfiltered_key = (false, self.tailscale.cgnat_v4, self.tailscale.cgnat_v6);
-
-        loop {
-            let had_unfiltered_before =
-                matches!(discovered_cache.get(&unfiltered_key), Some(Ok(_)));
-            self.resolve_pending_nodeport_udp_evictions(
-                &mut discovered_cache,
-                &mut discovered_routes_cache,
-                &mut discovery_err,
-                &mut deferred_filtered_err,
-            );
-
-            // Step 2: Revalidate EVERY pending concrete UDP eviction entry against ALL currently
-            // committed surviving frontends (ClusterIP, ExternalIP, LoadBalancerIP with its latest
-            // `loadBalancerSourceRanges`, AND active NodePort concrete addresses resolved from the
-            // same local address & `RTN_LOCAL` route cache!) right before sending to conntrack.
-            if let Err(err) = self.flush_pending_concrete_udp_evictions(
-                &mut discovered_cache,
-                &mut discovered_routes_cache,
-                &mut discovery_err,
-                &mut deferred_filtered_err,
-            ) {
-                if !had_unfiltered_before
-                    && matches!(discovered_cache.get(&unfiltered_key), Some(Ok(_)))
-                    && deferred_filtered_err.is_some()
-                    && !self.pending_nodeport_udp_evictions.is_empty()
-                {
-                    let mut retry_filtered_err = None;
-                    self.resolve_pending_nodeport_udp_evictions(
-                        &mut discovered_cache,
-                        &mut discovered_routes_cache,
-                        &mut discovery_err,
-                        &mut retry_filtered_err,
-                    );
+    /// RC16FC-07-R9: an apply attempt towards `target` begins. For each
+    /// family whose UDP EndpointSlice digest differs from the previous
+    /// attempt's, a cleanup of that family becomes due (upstream's trigger,
+    /// see [`Self::udp_reconcile_due`]); it stays due, whatever the attempt's
+    /// outcome, until a cleanup of that family completes. A Service-only
+    /// change (a new Service without endpoints, a new port number or frontend
+    /// address) leaves the digest alone and is no trigger.
+    fn note_udp_slices(&mut self, target: &ProxyState) {
+        if let Some(seen) = &self.udp_slices_seen {
+            for family in [IpFamily::V4, IpFamily::V6] {
+                if seen.family(family) != target.udp_slices.family(family) {
+                    if let Some(due) = self
+                        .udp_reconcile_due
+                        .get_mut(family_index(family == IpFamily::V6))
+                    {
+                        *due = true;
+                    }
                 }
-                self.backfill_cached_snapshots_into_pending(
-                    &discovered_cache,
-                    &discovered_routes_cache,
-                );
-                return Err(err);
             }
+        }
+        self.udp_slices_seen = Some(target.udp_slices);
+    }
 
-            let has_unfiltered_after = matches!(discovered_cache.get(&unfiltered_key), Some(Ok(_)));
-            if !had_unfiltered_before
-                && has_unfiltered_after
-                && deferred_filtered_err.is_some()
-                && (!self.pending_nodeport_udp_evictions.is_empty()
-                    || !self.pending_udp_evictions.is_empty())
-            {
-                deferred_filtered_err = None;
+    /// RC16FC-07-R9: upstream `CleanStaleEntries` (v1.37.3
+    /// `pkg/proxy/conntrack/cleanup.go`) for each family whose cleanup is due
+    /// ([`Self::udp_reconcile_due`]): one dump, deleting every UDP entry the
+    /// committed state's [`UdpStaleFilter`] finds stale. A family without
+    /// UDP frontends has nothing that could be stale: its cleanup completes
+    /// without a dump. At most one cleanup runs per
+    /// [`ConntrackCleaner::min_reconcile_interval`] (upstream's
+    /// `minSyncPeriod` bound); a deferred one stays due, as does a failed or
+    /// incomplete one ([`NftError::is_incomplete`]). Without a conntrack
+    /// cleaner nothing is owed.
+    fn flush_udp_reconcile(&mut self) -> Result<(), NftError> {
+        // R5-1: after an uncertain or partial commit the live rules match no
+        // known state; the full sync that follows commits one first.
+        if !self.udp_reconcile_owed() || self.tracker.needs_full_resync {
+            return Ok(());
+        }
+        let (Some(committed), Some(cleaner)) =
+            (self.udp_committed.as_ref(), self.conntrack_cleaner.as_mut())
+        else {
+            return Ok(());
+        };
+        let now = cleaner.now();
+        if let Some(last) = self.udp_last_reconcile {
+            if now.saturating_duration_since(last) < cleaner.min_reconcile_interval() {
+                return Ok(());
+            }
+        }
+        // R10 (R9-3): every due family is attempted once per pass, each with
+        // its own dump, as upstream's per-family proxiers clean independently
+        // (nftables/proxier.go:1916-1919). Only the families that completed
+        // stop being due; the first error is returned after the loop, so a
+        // family that keeps failing never starves the other one.
+        let mut first_err = None;
+        for is_ipv6 in [false, true] {
+            let i = family_index(is_ipv6);
+            if self.udp_reconcile_due.get(i) != Some(&true) {
                 continue;
             }
-            break;
-        }
-
-        self.backfill_cached_snapshots_into_pending(&discovered_cache, &discovered_routes_cache);
-
-        if discovery_err.is_none() {
-            discovery_err = deferred_filtered_err;
-        }
-        if let Some(err) = discovery_err {
-            return Err(err);
-        }
-        Ok(())
-    }
-
-    fn backfill_cached_snapshots_into_pending(
-        &mut self,
-        discovered_cache: &DiscoveredLocalAddrsCache,
-        discovered_routes_cache: &Option<Result<LocalRouteTable, ()>>,
-    ) {
-        let cached_routes = match discovered_routes_cache.as_ref() {
-            Some(Ok(routes)) => Some(routes),
-            _ => None,
-        };
-        let cached_addrs = discovered_cache
-            .get(&(false, self.tailscale.cgnat_v4, self.tailscale.cgnat_v6))
-            .and_then(|res| res.as_ref().ok());
-        if cached_routes.is_none() && cached_addrs.is_none() {
-            return;
-        }
-
-        if !self.pending_udp_evictions.is_empty() {
-            let cgnat_v4 = self.tailscale.cgnat_v4;
-            let cgnat_v6 = self.tailscale.cgnat_v6;
-            let pending = core::mem::take(&mut self.pending_udp_evictions);
-            let mut updated = BTreeMap::new();
-            for (mut key, exposure) in pending {
-                populate_local_snapshot_from_caches(
-                    &mut key,
-                    &exposure,
-                    discovered_cache,
-                    discovered_routes_cache,
-                    cgnat_v4,
-                    cgnat_v6,
-                );
-                insert_concrete_udp_eviction(&mut updated, key, exposure);
-            }
-            self.pending_udp_evictions = updated;
-        }
-
-        if !self.pending_nodeport_udp_evictions.is_empty() {
-            let pending_np = core::mem::take(&mut self.pending_nodeport_udp_evictions);
-            let mut updated_np = BTreeMap::new();
-            for (mut intent, exposure) in pending_np {
-                if matches!(intent.scope, NodePortAddrScope::AllLocal { .. }) {
-                    if intent.routes_snapshot.is_none() {
-                        if let Some(routes) = cached_routes {
-                            intent.routes_snapshot = Some(routes.clone());
-                        }
-                    }
-                    if intent.addrs_snapshot.is_none()
-                        && (exposure.is_origin_sensitive() || !intent.addrs_expanded)
-                    {
-                        if let Some(addrs) = cached_addrs {
-                            intent.addrs_snapshot = Some(Arc::clone(addrs));
-                        }
-                    }
-                }
-                insert_nodeport_udp_eviction(&mut updated_np, intent, exposure);
-            }
-            self.pending_nodeport_udp_evictions = updated_np;
-        }
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn flush_pending_concrete_udp_evictions(
-        &mut self,
-        discovered_cache: &mut DiscoveredLocalAddrsCache,
-        discovered_routes_cache: &mut Option<Result<LocalRouteTable, ()>>,
-        discovery_err: &mut Option<NftError>,
-        deferred_filtered_err: &mut Option<NftError>,
-    ) -> Result<(), NftError> {
-        if self.pending_udp_evictions.is_empty() {
-            return Ok(());
-        }
-        // Honor exact `disp_nat` VIP-before-NodePort dispatch precedence: any `(ip, port)`
-        // actively dispatched by a VIP (`SingleDnat` / `Vmap`) intercepts traffic ahead of
-        // `nodeport_vmap`, so a shadowed NodePort MUST NOT mark `(ip, port) -> backend` as
-        // surviving!
-        let active_nat_vips = active_nat_udp_vips(&self.tracker.dispatch);
-
-        let mut needed_np_ips: BTreeMap<(IpFamily, u16, BackendEndpoint), BTreeSet<IpAddr>> =
-            BTreeMap::new();
-        let mut needed_np_prefixes: BTreeSet<(IpFamily, u16, BackendEndpoint)> = BTreeSet::new();
-        for k in self.pending_udp_evictions.keys() {
-            let backend = BackendEndpoint::new(k.backend_ip, k.backend_port);
-            match &k.dst {
-                PendingUdpDst::Exact { service_ip, .. } => {
-                    if !active_nat_vips.contains(&(*service_ip, k.service_port)) {
-                        needed_np_ips
-                            .entry((IpFamily::of_ip(*service_ip), k.service_port, backend))
-                            .or_default()
-                            .insert(*service_ip);
-                    }
-                }
-                PendingUdpDst::LocalPrefix { prefix, .. } => {
-                    let family = match prefix {
-                        IpCidr::V4(_) => IpFamily::V4,
-                        IpCidr::V6(_) => IpFamily::V6,
-                    };
-                    needed_np_prefixes.insert((family, k.service_port, backend));
+            // R6-2: only the triggered family is dumped.
+            let filter = committed.for_family(is_ipv6);
+            if !filter.is_empty() {
+                self.udp_last_reconcile = Some(now);
+                if let Err(err) = cleaner.reconcile_udp(&filter) {
+                    first_err.get_or_insert(err);
+                    continue;
                 }
             }
-        }
-
-        let mut surviving_concrete: BTreeMap<UdpConntrackTuple, UdpRouteExposure> = BTreeMap::new();
-        let mut surviving_all_local_np: BTreeMap<
-            (IpFamily, u16, BackendEndpoint),
-            (NodePortAddrScope, UdpRouteExposure),
-        > = BTreeMap::new();
-        let mut unresolved_active_np: BTreeSet<(IpFamily, u16, BackendEndpoint)> = BTreeSet::new();
-
-        for (route_key, active_exposure) in &self.tracker.active_udp_routes {
-            match &route_key.frontend {
-                ExposedUdpFrontend::IpPort { vip, port }
-                | ExposedUdpFrontend::UnshadowedNodePortIp { vip, port, .. } => {
-                    insert_surviving_concrete_exposure(
-                        &mut surviving_concrete,
-                        UdpConntrackTuple {
-                            service_ip: *vip,
-                            service_port: *port,
-                            backend_ip: route_key.backend.ip,
-                            backend_port: route_key.backend.port,
-                        },
-                        active_exposure,
-                    );
-                }
-                ExposedUdpFrontend::NodePort {
-                    family,
-                    port,
-                    scope,
-                } => {
-                    let np_match_key = (*family, *port, route_key.backend);
-                    let candidate_ips = needed_np_ips.get(&np_match_key);
-                    let has_prefix_pending = needed_np_prefixes.contains(&np_match_key);
-                    if candidate_ips.is_none() && !has_prefix_pending {
-                        continue;
-                    }
-                    match scope {
-                        NodePortAddrScope::Explicit(addrs) => {
-                            expand_active_nodeport_concrete(
-                                *family,
-                                *port,
-                                route_key.backend,
-                                active_exposure,
-                                addrs,
-                                &active_nat_vips,
-                                &mut surviving_concrete,
-                            );
-                        }
-                        NodePortAddrScope::AllLocal {
-                            exclude_cgnat,
-                            cgnat_v4,
-                            cgnat_v6,
-                        } => {
-                            if has_prefix_pending {
-                                surviving_all_local_np
-                                    .entry(np_match_key)
-                                    .and_modify(|(_, exp)| {
-                                        exp.union_in_place(active_exposure);
-                                    })
-                                    .or_insert_with(|| (scope.clone(), active_exposure.clone()));
-                            }
-                            if candidate_ips.is_some() || has_prefix_pending {
-                                let scoped_opt = Self::discover_local_addrs_for_nodeport_scope(
-                                    &mut self.node_port_addr_discoverer,
-                                    &self.tailscale,
-                                    discovered_cache,
-                                    discovery_err,
-                                    deferred_filtered_err,
-                                    *exclude_cgnat,
-                                    *cgnat_v4,
-                                    *cgnat_v6,
-                                    false,
-                                );
-                                let routes_opt = Self::discover_local_routes_cached(
-                                    &mut self.local_route_source,
-                                    discovered_routes_cache,
-                                    discovery_err,
-                                );
-                                if let (Some(scoped), Some(routes)) = (scoped_opt, routes_opt) {
-                                    expand_active_all_local_nodeport_concrete(
-                                        *family,
-                                        *port,
-                                        route_key.backend,
-                                        scope,
-                                        active_exposure,
-                                        &scoped.addrs,
-                                        routes,
-                                        has_prefix_pending,
-                                        candidate_ips,
-                                        &active_nat_vips,
-                                        &mut surviving_concrete,
-                                    );
-                                } else {
-                                    unresolved_active_np.insert(np_match_key);
-                                }
-                            }
-                        }
-                    }
-                }
+            if let Some(due) = self.udp_reconcile_due.get_mut(i) {
+                *due = false;
             }
         }
-
-        let current_cluster_cidrs = canonical_cluster_cidrs(&self.cluster_cidrs);
-        let pending_concrete = core::mem::take(&mut self.pending_udp_evictions);
-        let mut ready_entries: Vec<(
-            PendingConcreteUdpEvictionKey,
-            UdpRouteExposure,
-            Vec<UdpConntrackEviction>,
-        )> = Vec::new();
-        let mut deferred: BTreeMap<PendingConcreteUdpEvictionKey, UdpRouteExposure> =
-            BTreeMap::new();
-
-        for (mut pending_key, old_exposure) in pending_concrete {
-            let cgnat_v4 = self.tailscale.cgnat_v4;
-            let cgnat_v6 = self.tailscale.cgnat_v6;
-            match &mut pending_key.dst {
-                PendingUdpDst::Exact {
-                    service_ip,
-                    local_check,
-                } => {
-                    let dst_ip = *service_ip;
-                    match self.resolve_exact_dst_local_check(
-                        dst_ip,
-                        local_check,
-                        discovered_cache,
-                        discovered_routes_cache,
-                        discovery_err,
-                    ) {
-                        ExactLocalCheckOutcome::Proceed => {}
-                        ExactLocalCheckOutcome::Drop => continue,
-                        ExactLocalCheckOutcome::Defer => {
-                            populate_local_snapshot_from_caches(
-                                &mut pending_key,
-                                &old_exposure,
-                                discovered_cache,
-                                discovered_routes_cache,
-                                cgnat_v4,
-                                cgnat_v6,
-                            );
-                            insert_concrete_udp_eviction(&mut deferred, pending_key, old_exposure);
-                            continue;
-                        }
-                    }
-                    self.ensure_current_local_snapshot_for_revalidation(
-                        &old_exposure,
-                        &pending_key.local_snapshot,
-                        discovered_cache,
-                        discovered_routes_cache,
-                        discovery_err,
-                    );
-                    let current_routes = match discovered_routes_cache.as_ref() {
-                        Some(Ok(table)) => Some(table),
-                        _ => None,
-                    };
-                    let current_addrs = discovered_cache
-                        .get(&(false, cgnat_v4, cgnat_v6))
-                        .and_then(|res| res.as_ref().ok())
-                        .map(Arc::as_ref);
-                    let tuple = UdpConntrackTuple {
-                        service_ip: dst_ip,
-                        service_port: pending_key.service_port,
-                        backend_ip: pending_key.backend_ip,
-                        backend_port: pending_key.backend_port,
-                    };
-                    let evictions = old_exposure.retired_evictions_relative_to(
-                        surviving_concrete.get(&tuple),
-                        tuple,
-                        &pending_key.cluster_cidrs,
-                        &current_cluster_cidrs,
-                        &pending_key.local_snapshot,
-                        current_routes,
-                        current_addrs,
-                    );
-                    if evictions.is_empty() {
-                        continue;
-                    }
-                    let np_match_key = (
-                        IpFamily::of_ip(dst_ip),
-                        pending_key.service_port,
-                        BackendEndpoint::new(pending_key.backend_ip, pending_key.backend_port),
-                    );
-                    if !active_nat_vips.contains(&(dst_ip, pending_key.service_port))
-                        && unresolved_active_np.contains(&np_match_key)
-                    {
-                        populate_local_snapshot_from_caches(
-                            &mut pending_key,
-                            &old_exposure,
-                            discovered_cache,
-                            discovered_routes_cache,
-                            cgnat_v4,
-                            cgnat_v6,
-                        );
-                        insert_concrete_udp_eviction(&mut deferred, pending_key, old_exposure);
-                    } else {
-                        ready_entries.push((pending_key, old_exposure, evictions));
-                    }
-                }
-                PendingUdpDst::LocalPrefix {
-                    prefix,
-                    excluded_cidrs,
-                    excluded_vips,
-                } => {
-                    let family = match prefix {
-                        IpCidr::V4(_) => IpFamily::V4,
-                        IpCidr::V6(_) => IpFamily::V6,
-                    };
-                    let backend =
-                        BackendEndpoint::new(pending_key.backend_ip, pending_key.backend_port);
-                    let np_match_key = (family, pending_key.service_port, backend);
-                    if unresolved_active_np.contains(&np_match_key) {
-                        populate_local_snapshot_from_caches(
-                            &mut pending_key,
-                            &old_exposure,
-                            discovered_cache,
-                            discovered_routes_cache,
-                            cgnat_v4,
-                            cgnat_v6,
-                        );
-                        insert_concrete_udp_eviction(&mut deferred, pending_key, old_exposure);
-                        continue;
-                    }
-                    self.ensure_current_local_snapshot_for_revalidation(
-                        &old_exposure,
-                        &pending_key.local_snapshot,
-                        discovered_cache,
-                        discovered_routes_cache,
-                        discovery_err,
-                    );
-                    let current_routes = match discovered_routes_cache.as_ref() {
-                        Some(Ok(table)) => Some(table),
-                        _ => None,
-                    };
-                    let current_addrs = discovered_cache
-                        .get(&(false, cgnat_v4, cgnat_v6))
-                        .and_then(|res| res.as_ref().ok())
-                        .map(Arc::as_ref);
-                    let evictions = revalidate_local_prefix_eviction(
-                        *prefix,
-                        excluded_cidrs,
-                        excluded_vips,
-                        pending_key.service_port,
-                        backend,
-                        &old_exposure,
-                        &pending_key.cluster_cidrs,
-                        &current_cluster_cidrs,
-                        &pending_key.local_snapshot,
-                        &active_nat_vips,
-                        &surviving_concrete,
-                        surviving_all_local_np.get(&np_match_key),
-                        current_routes,
-                        current_addrs,
-                    );
-                    if !evictions.is_empty() {
-                        ready_entries.push((pending_key, old_exposure, evictions));
-                    }
-                }
-            }
-        }
-
-        if !ready_entries.is_empty() {
-            if let Err(err) = self.send_ready_udp_evictions(
-                ready_entries,
-                &current_cluster_cidrs,
-                discovered_cache,
-                discovered_routes_cache,
-                discovery_err,
-                &mut deferred,
-            ) {
-                self.pending_udp_evictions = deferred;
-                return Err(err);
-            }
-        }
-        self.pending_udp_evictions = deferred;
-        Ok(())
-    }
-
-    fn send_ready_udp_evictions(
-        &mut self,
-        ready_entries: Vec<ReadyUdpEvictionEntry>,
-        current_cluster_cidrs: &[IpCidr],
-        discovered_cache: &mut DiscoveredLocalAddrsCache,
-        discovered_routes_cache: &mut Option<Result<LocalRouteTable, ()>>,
-        discovery_err: &mut Option<NftError>,
-        deferred: &mut BTreeMap<PendingConcreteUdpEvictionKey, UdpRouteExposure>,
-    ) -> Result<(), NftError> {
-        let needs_origin_classification = ready_entries.iter().any(|(_, _, evs)| {
-            evs.iter()
-                .any(UdpConntrackEviction::requires_origin_classification)
-        });
-        // Build `UdpSourceClassifier` local host identity STRICTLY from kernel-discovered
-        // `RTM_GETADDR` interface addresses + `RTM_GETROUTE` `RT_TABLE_LOCAL` routes
-        // (matching nftables `fib saddr type == RTN_LOCAL`), NEVER merging configured
-        // `node_port_addresses`!
-        let (addrs_opt, routes_opt): (Option<Arc<[IpAddr]>>, Option<LocalRouteTable>) =
-            if needs_origin_classification {
-                let addrs_opt = Self::discover_local_addrs_cached(
-                    &mut self.node_port_addr_discoverer,
-                    &self.tailscale,
-                    discovered_cache,
-                    discovery_err,
-                    false,
-                    self.tailscale.cgnat_v4,
-                    self.tailscale.cgnat_v6,
-                )
-                .cloned();
-                let routes_opt = Self::discover_local_routes_cached(
-                    &mut self.local_route_source,
-                    discovered_routes_cache,
-                    discovery_err,
-                )
-                .cloned();
-                (addrs_opt, routes_opt)
-            } else {
-                (Some(Arc::from([])), Some(LocalRouteTable::default()))
-            };
-        let has_discovered_local = addrs_opt.is_some() && routes_opt.is_some();
-
-        let mut to_send: Vec<ReadyUdpEvictionEntry> = Vec::with_capacity(ready_entries.len());
-        for mut entry in ready_entries {
-            let is_origin_scoped = entry
-                .2
-                .iter()
-                .any(UdpConntrackEviction::requires_origin_classification);
-            if is_origin_scoped && !has_discovered_local {
-                if entry.1.is_origin_sensitive() {
-                    if entry.0.local_snapshot.local_routes.is_none() {
-                        entry.0.local_snapshot.local_routes = routes_opt.clone();
-                    }
-                    if entry.0.local_snapshot.local_addrs.is_none() {
-                        entry.0.local_snapshot.local_addrs = addrs_opt.clone();
-                    }
-                }
-                insert_concrete_udp_eviction(deferred, entry.0, entry.1);
-            } else {
-                to_send.push(entry);
-            }
-        }
-        if to_send.is_empty() {
-            return Ok(());
-        }
-
-        let (local_node_ips, local_routes) = match (addrs_opt, routes_opt) {
-            (Some(addrs), Some(routes)) => (addrs, routes),
-            _ => (Arc::from([]), LocalRouteTable::default()),
-        };
-        let classifier = UdpSourceClassifier {
-            cluster_cidrs: current_cluster_cidrs.to_vec(),
-            local_node_ips: local_node_ips.to_vec(),
-            local_routes: local_routes.clone(),
-        };
-        let mut seen = BTreeSet::new();
-        let mut batch = Vec::new();
-        for (_, _, evs) in &to_send {
-            for ev in evs {
-                if seen.insert(ev.clone()) {
-                    batch.push(ev.clone());
-                }
-            }
-        }
-        if let Some(cleaner) = self.conntrack_cleaner.as_mut() {
-            if let Err(err) = cleaner.evict_udp_endpoints(&batch, &classifier) {
-                for (mut k, exp, evs) in to_send {
-                    if exp.is_origin_sensitive()
-                        && evs
-                            .iter()
-                            .any(UdpConntrackEviction::requires_origin_classification)
-                    {
-                        if k.local_snapshot.local_routes.is_none() {
-                            k.local_snapshot.local_routes = Some(local_routes.clone());
-                        }
-                        if k.local_snapshot.local_addrs.is_none() {
-                            k.local_snapshot.local_addrs = Some(Arc::clone(&local_node_ips));
-                        }
-                    }
-                    insert_concrete_udp_eviction(deferred, k, exp);
-                }
-                return Err(err);
-            }
-        }
-        Ok(())
+        first_err.map_or(Ok(()), Err)
     }
 
     /// Ownership-gated, generation-pinned delete of `inet <table>` (R5
@@ -4137,11 +2226,11 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         self.tracker.active_gen = None;
         self.tracker.dispatch.clear();
         self.tracker.affinity_maps.clear();
-        self.tracker.active_udp_routes.clear();
         self.tracker.hairpin_v4.clear();
         self.tracker.hairpin_v6.clear();
-        self.exposed_udp_routes.clear();
         self.pending_cleanup.clear();
+        self.udp_committed = None;
+        self.udp_reconcile_due = [true, true];
     }
 }
 
@@ -4161,663 +2250,6 @@ fn err_foreign_table(table: &str, userdata: Option<&[u8]>) -> NftError {
              refusing to program it — remove it (`nft delete table inet {table}`) if it is stale"
         ),
     )
-}
-
-fn canonical_cluster_cidrs(cidrs: &[IpCidr]) -> Vec<IpCidr> {
-    let mut out = cidrs.to_vec();
-    out.sort_unstable();
-    out.dedup();
-    out
-}
-
-fn canonical_local_addrs(addrs: &[IpAddr]) -> Arc<[IpAddr]> {
-    let mut out = addrs.to_vec();
-    out.sort_unstable();
-    out.dedup();
-    Arc::from(out)
-}
-
-fn filter_local_addrs_for_nodeport(
-    addrs: &[IpAddr],
-    exclude_cgnat: bool,
-    cgnat_v4: Ipv4Cidr,
-    cgnat_v6: Ipv6Cidr,
-) -> Arc<[IpAddr]> {
-    let filtered: Vec<IpAddr> = addrs
-        .iter()
-        .copied()
-        .filter(|&ip| {
-            let excluded = ip.is_unspecified()
-                || ip.is_multicast()
-                || (exclude_cgnat
-                    && match ip {
-                        IpAddr::V4(v4) => cgnat_v4.contains(v4),
-                        IpAddr::V6(v6) => cgnat_v6.contains(v6),
-                    });
-            !excluded
-        })
-        .collect();
-    Arc::from(filtered)
-}
-
-fn populate_local_snapshot_from_caches(
-    key: &mut PendingConcreteUdpEvictionKey,
-    exposure: &UdpRouteExposure,
-    discovered_cache: &DiscoveredLocalAddrsCache,
-    discovered_routes_cache: &Option<Result<LocalRouteTable, ()>>,
-    cgnat_v4: Ipv4Cidr,
-    cgnat_v6: Ipv6Cidr,
-) {
-    if !exposure.is_origin_sensitive() {
-        return;
-    }
-    if key.local_snapshot.local_routes.is_none() {
-        if let Some(Ok(routes)) = discovered_routes_cache.as_ref() {
-            key.local_snapshot.local_routes = Some(routes.clone());
-        }
-    }
-    if key.local_snapshot.local_addrs.is_none() {
-        if let Some(Ok(addrs)) = discovered_cache.get(&(false, cgnat_v4, cgnat_v6)) {
-            key.local_snapshot.local_addrs = Some(Arc::clone(addrs));
-        }
-    }
-}
-
-fn active_nat_udp_vips(
-    dispatch: &BTreeMap<DispatchKey, InstalledDispatch>,
-) -> BTreeSet<(IpAddr, u16)> {
-    dispatch
-        .iter()
-        .filter_map(|(key, installed)| match (key, installed) {
-            (
-                DispatchKey::Vip {
-                    ip,
-                    protocol: Protocol::Udp,
-                    port,
-                },
-                InstalledDispatch::SingleDnat(_) | InstalledDispatch::Vmap { .. },
-            ) => Some((*ip, *port)),
-            _ => None,
-        })
-        .collect()
-}
-
-fn active_nat_udp_vips_with_patch(
-    base_vips: &BTreeSet<(IpAddr, u16)>,
-    dispatch_patch: &BTreeMap<DispatchKey, Option<InstalledDispatch>>,
-) -> BTreeSet<(IpAddr, u16)> {
-    let mut next = base_vips.clone();
-    for (&key, opt) in dispatch_patch {
-        if let DispatchKey::Vip {
-            ip,
-            protocol: Protocol::Udp,
-            port,
-        } = key
-        {
-            match opt {
-                Some(InstalledDispatch::SingleDnat(_) | InstalledDispatch::Vmap { .. }) => {
-                    next.insert((ip, port));
-                }
-                Some(InstalledDispatch::Reject | InstalledDispatch::Drop) | None => {
-                    next.remove(&(ip, port));
-                }
-            }
-        }
-    }
-    next
-}
-
-fn insert_udp_route(
-    out: &mut ExposedUdpRouteMap,
-    frontend: ExposedUdpFrontend,
-    backend: BackendEndpoint,
-    exposure: UdpRouteExposure,
-) {
-    out.entry(ExposedUdpRouteKey { frontend, backend })
-        .and_modify(|cur| cur.union_in_place(&exposure))
-        .or_insert(exposure);
-}
-
-fn extend_udp_routes(dst: &mut ExposedUdpRouteMap, src: &ExposedUdpRouteMap) {
-    for (k, exposure) in src {
-        dst.entry(k.clone())
-            .and_modify(|cur| cur.union_in_place(exposure))
-            .or_insert_with(|| exposure.clone());
-    }
-}
-
-fn extend_retained_udp_routes(
-    dst: &mut RetainedExposedUdpRouteMap,
-    src: &ExposedUdpRouteMap,
-    cluster_cidrs: &[IpCidr],
-    active_nat_vips: &BTreeSet<(IpAddr, u16)>,
-) {
-    let snap_cidrs = canonical_cluster_cidrs(cluster_cidrs);
-    for (k, exposure) in src {
-        let excluded_vips: Vec<IpAddr> = match &k.frontend {
-            ExposedUdpFrontend::NodePort { family, port, .. } => active_nat_vips
-                .iter()
-                .filter_map(|&(vip_ip, vip_port)| {
-                    (vip_port == *port && IpFamily::of_ip(vip_ip) == *family).then_some(vip_ip)
-                })
-                .collect(),
-            ExposedUdpFrontend::IpPort { .. } | ExposedUdpFrontend::UnshadowedNodePortIp { .. } => {
-                Vec::new()
-            }
-        };
-        dst.entry(RetainedExposedUdpRouteKey {
-            route: k.clone(),
-            cluster_cidrs: snap_cidrs.clone(),
-            excluded_vips,
-        })
-        .and_modify(|cur| cur.union_in_place(exposure))
-        .or_insert_with(|| exposure.clone());
-    }
-}
-
-fn insert_concrete_udp_eviction(
-    out: &mut BTreeMap<PendingConcreteUdpEvictionKey, UdpRouteExposure>,
-    key: PendingConcreteUdpEvictionKey,
-    exposure: UdpRouteExposure,
-) {
-    out.entry(key)
-        .and_modify(|cur| cur.union_in_place(&exposure))
-        .or_insert(exposure);
-}
-
-fn insert_surviving_concrete_exposure(
-    out: &mut BTreeMap<UdpConntrackTuple, UdpRouteExposure>,
-    tuple: UdpConntrackTuple,
-    exposure: &UdpRouteExposure,
-) {
-    out.entry(tuple)
-        .and_modify(|cur| cur.union_in_place(exposure))
-        .or_insert_with(|| exposure.clone());
-}
-
-fn insert_nodeport_udp_eviction(
-    out: &mut BTreeMap<PendingNodePortUdpEvictionKey, UdpRouteExposure>,
-    key: PendingNodePortUdpEvictionKey,
-    exposure: UdpRouteExposure,
-) {
-    out.entry(key)
-        .and_modify(|cur| cur.union_in_place(&exposure))
-        .or_insert(exposure);
-}
-
-fn expand_nodeport_intent(
-    intent: &PendingNodePortUdpEvictionKey,
-    exposure: &UdpRouteExposure,
-    addrs: &[IpAddr],
-    local_check: ExactDstLocalCheck,
-    local_snapshot: &RetiredLocalSourceSnapshot,
-    out: &mut BTreeMap<PendingConcreteUdpEvictionKey, UdpRouteExposure>,
-) {
-    for &ip in addrs {
-        let family_matches = matches!(
-            (intent.family, ip),
-            (IpFamily::V4, IpAddr::V4(_)) | (IpFamily::V6, IpAddr::V6(_))
-        );
-        if family_matches && intent.excluded_vips.binary_search(&ip).is_err() {
-            insert_concrete_udp_eviction(
-                out,
-                PendingConcreteUdpEvictionKey::exact(
-                    UdpConntrackTuple {
-                        service_ip: ip,
-                        service_port: intent.node_port,
-                        backend_ip: intent.backend_ip,
-                        backend_port: intent.backend_port,
-                    },
-                    intent.cluster_cidrs.clone(),
-                    local_check,
-                    local_snapshot.clone(),
-                ),
-                exposure.clone(),
-            );
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn expand_all_local_routes_for_intent(
-    intent: &PendingNodePortUdpEvictionKey,
-    exposure: &UdpRouteExposure,
-    routes: &LocalRouteTable,
-    exclude_cgnat: bool,
-    cgnat_v4: Ipv4Cidr,
-    cgnat_v6: Ipv6Cidr,
-    local_snapshot: &RetiredLocalSourceSnapshot,
-    out: &mut BTreeMap<PendingConcreteUdpEvictionKey, UdpRouteExposure>,
-) {
-    for entry in routes.entries.iter() {
-        if !entry.is_local {
-            continue;
-        }
-        let cidr = entry.prefix;
-        if let Some(host_ip) = single_host_cidr_ip(cidr) {
-            if nodeport_scope_could_include_ip(&intent.scope, intent.family, host_ip)
-                && intent.excluded_vips.binary_search(&host_ip).is_err()
-                && routes.is_local(host_ip)
-            {
-                expand_nodeport_intent(
-                    intent,
-                    exposure,
-                    core::slice::from_ref(&host_ip),
-                    ExactDstLocalCheck::Confirmed,
-                    local_snapshot,
-                    out,
-                );
-            }
-        } else if cidr_matches_family(cidr, intent.family) {
-            let mut excluded_cidrs = routes.non_local_overrides_for(cidr, entry.metric);
-            if excluded_cidrs.iter().any(|&c| cidr_covers(c, cidr)) {
-                continue;
-            }
-            if exclude_cgnat {
-                let cgnat = match intent.family {
-                    IpFamily::V4 => IpCidr::V4(cgnat_v4),
-                    IpFamily::V6 => IpCidr::V6(cgnat_v6),
-                };
-                if cidr_covers(cgnat, cidr) {
-                    continue;
-                }
-                if cidrs_overlap(cidr, cgnat) {
-                    excluded_cidrs.push(cgnat);
-                }
-            }
-            excluded_cidrs.sort_unstable();
-            excluded_cidrs.dedup();
-            let excluded_vips: Vec<IpAddr> = intent
-                .excluded_vips
-                .iter()
-                .copied()
-                .filter(|&ip| {
-                    cidr.contains(ip) && !excluded_cidrs.iter().any(|excl| excl.contains(ip))
-                })
-                .collect();
-            insert_concrete_udp_eviction(
-                out,
-                PendingConcreteUdpEvictionKey {
-                    dst: PendingUdpDst::LocalPrefix {
-                        prefix: cidr,
-                        excluded_cidrs,
-                        excluded_vips,
-                    },
-                    service_port: intent.node_port,
-                    backend_ip: intent.backend_ip,
-                    backend_port: intent.backend_port,
-                    cluster_cidrs: intent.cluster_cidrs.clone(),
-                    local_snapshot: local_snapshot.clone(),
-                },
-                exposure.clone(),
-            );
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn revalidate_local_prefix_eviction(
-    prefix: IpCidr,
-    retired_excluded_cidrs: &[IpCidr],
-    excluded_vips: &[IpAddr],
-    service_port: u16,
-    backend: BackendEndpoint,
-    old_exposure: &UdpRouteExposure,
-    old_cluster_cidrs: &[IpCidr],
-    current_cluster_cidrs: &[IpCidr],
-    old_local_snapshot: &RetiredLocalSourceSnapshot,
-    active_nat_vips: &BTreeSet<(IpAddr, u16)>,
-    surviving_concrete: &BTreeMap<UdpConntrackTuple, UdpRouteExposure>,
-    surviving_all_local: Option<&(NodePortAddrScope, UdpRouteExposure)>,
-    current_routes: Option<&LocalRouteTable>,
-    current_addrs: Option<&[IpAddr]>,
-) -> Vec<UdpConntrackEviction> {
-    let mut evictions = Vec::new();
-    let mut special_ips: BTreeSet<IpAddr> = BTreeSet::new();
-    let in_retired_prefix = |ip: IpAddr| -> bool {
-        !ip.is_unspecified()
-            && !ip.is_multicast()
-            && prefix.contains(ip)
-            && !retired_excluded_cidrs.iter().any(|c| c.contains(ip))
-            && excluded_vips.binary_search(&ip).is_err()
-    };
-    for &(vip_ip, vip_port) in active_nat_vips {
-        if vip_port == service_port && in_retired_prefix(vip_ip) {
-            special_ips.insert(vip_ip);
-        }
-    }
-    for tuple in surviving_concrete.keys() {
-        if tuple.service_port == service_port
-            && tuple.backend_ip == backend.ip
-            && tuple.backend_port == backend.port
-            && in_retired_prefix(tuple.service_ip)
-        {
-            special_ips.insert(tuple.service_ip);
-        }
-    }
-
-    for &ip in &special_ips {
-        let tuple = UdpConntrackTuple {
-            service_ip: ip,
-            service_port,
-            backend_ip: backend.ip,
-            backend_port: backend.port,
-        };
-        evictions.extend(old_exposure.retired_evictions_relative_to(
-            surviving_concrete.get(&tuple),
-            tuple,
-            old_cluster_cidrs,
-            current_cluster_cidrs,
-            old_local_snapshot,
-            current_routes,
-            current_addrs,
-        ));
-    }
-
-    let mut all_excluded_ips: Vec<IpAddr> =
-        Vec::with_capacity(excluded_vips.len().saturating_add(special_ips.len()));
-    all_excluded_ips.extend_from_slice(excluded_vips);
-    all_excluded_ips.extend(special_ips.iter().copied());
-    all_excluded_ips.sort_unstable();
-    all_excluded_ips.dedup();
-
-    let family = match prefix {
-        IpCidr::V4(_) => IpFamily::V4,
-        IpCidr::V6(_) => IpFamily::V6,
-    };
-    let push_prefix_evictions =
-        |out: &mut Vec<UdpConntrackEviction>,
-         sub_prefix: IpCidr,
-         extra_excl_cidrs: &[IpCidr],
-         surviving: Option<&UdpRouteExposure>| {
-            let mut excl_cidrs = Vec::new();
-            for &c in retired_excluded_cidrs.iter().chain(extra_excl_cidrs.iter()) {
-                if cidr_covers(c, sub_prefix) {
-                    return;
-                }
-                if cidrs_overlap(sub_prefix, c) {
-                    excl_cidrs.push(c);
-                }
-            }
-            if let Some(host_ip) = single_host_cidr_ip(sub_prefix) {
-                if host_ip.is_unspecified()
-                    || host_ip.is_multicast()
-                    || all_excluded_ips.binary_search(&host_ip).is_ok()
-                {
-                    return;
-                }
-                let tuple = UdpConntrackTuple {
-                    service_ip: host_ip,
-                    service_port,
-                    backend_ip: backend.ip,
-                    backend_port: backend.port,
-                };
-                out.extend(old_exposure.retired_evictions_relative_to(
-                    surviving,
-                    tuple,
-                    old_cluster_cidrs,
-                    current_cluster_cidrs,
-                    old_local_snapshot,
-                    current_routes,
-                    current_addrs,
-                ));
-                return;
-            }
-            let sub_excl_ips: Vec<IpAddr> = all_excluded_ips
-                .iter()
-                .copied()
-                .filter(|&ip| sub_prefix.contains(ip) && !excl_cidrs.iter().any(|c| c.contains(ip)))
-                .collect();
-            let base_tuple = UdpConntrackTuple {
-                service_ip: cidr_network_ip(sub_prefix),
-                service_port,
-                backend_ip: backend.ip,
-                backend_port: backend.port,
-            };
-            let matcher = UdpDstPrefixMatcher::new(sub_prefix, excl_cidrs, sub_excl_ips);
-            for ev in old_exposure.retired_evictions_relative_to(
-                surviving,
-                base_tuple,
-                old_cluster_cidrs,
-                current_cluster_cidrs,
-                old_local_snapshot,
-                current_routes,
-                current_addrs,
-            ) {
-                out.push(ev.with_dst_prefix(matcher.clone()));
-            }
-        };
-
-    match surviving_all_local {
-        Some((
-            NodePortAddrScope::AllLocal {
-                exclude_cgnat: surv_excl,
-                cgnat_v4: surv_v4,
-                cgnat_v6: surv_v6,
-            },
-            surv_exposure,
-        )) => {
-            let empty_routes = LocalRouteTable::default();
-            let routes = current_routes.unwrap_or(&empty_routes);
-            let surv_cgnat = if *surv_excl {
-                Some(match family {
-                    IpFamily::V4 => IpCidr::V4(*surv_v4),
-                    IpFamily::V6 => IpCidr::V6(*surv_v6),
-                })
-            } else {
-                None
-            };
-
-            // Only non-host currently-local `RTN_LOCAL` prefixes overlapping `prefix` that are
-            // not completely overridden by an equal-length lower-metric or earlier-in-FIB-order
-            // non-local route remain covered by `surviving_all_local` (any currently-local
-            // `RTM_GETADDR` interface IP or `/32`/`/128` host route is already revalidated
-            // individually in `special_ips`!).
-            let curr_local_non_host: Vec<(IpCidr, u32, usize)> = routes
-                .entries
-                .iter()
-                .enumerate()
-                .filter(|&(_, e)| {
-                    e.is_local
-                        && single_host_cidr_ip(e.prefix).is_none()
-                        && cidrs_overlap(prefix, e.prefix)
-                        && !routes
-                            .non_local_overrides_for(e.prefix, e.metric)
-                            .iter()
-                            .any(|&nl| cidr_covers(nl, e.prefix))
-                })
-                .map(|(idx, e)| (e.prefix, e.metric, idx))
-                .collect();
-
-            // 1. Revalidate currently-local parts against `Some(surv_exposure)`, excluding any
-            //    `surv_cgnat` range and any current non-local overrides.
-            for &(c, metric, _) in &curr_local_non_host {
-                let sub = if cidr_covers(prefix, c) { c } else { prefix };
-                let mut extra_excl = routes.non_local_overrides_for(c, metric);
-                if let Some(sc) = surv_cgnat {
-                    extra_excl.push(sc);
-                }
-                push_prefix_evictions(&mut evictions, sub, &extra_excl, Some(surv_exposure));
-            }
-
-            // 2. Evict any newly excluded `surv_cgnat` intersection with `surviving = None`.
-            let uncovered_cgnat = surv_cgnat.filter(|&sc| {
-                cidrs_overlap(prefix, sc)
-                    && !retired_excluded_cidrs
-                        .iter()
-                        .any(|&old_c| cidr_covers(old_c, sc))
-            });
-            if let Some(sc) = uncovered_cgnat {
-                let intersection = if cidr_covers(prefix, sc) { sc } else { prefix };
-                push_prefix_evictions(&mut evictions, intersection, &[], None);
-            }
-
-            // 3. Evict any portion of `prefix` no longer covered by a current `RTN_LOCAL` route
-            //    (e.g. `192.0.2.0/24` was withdrawn, narrowed to `192.0.2.0/25`, or overridden
-            //    by a lower-metric / earlier-in-FIB-order equal-length non-local route) with
-            //    `surviving = None`!
-            let fully_covered_by_curr_local = curr_local_non_host
-                .iter()
-                .any(|&(c, _, _)| cidr_covers(c, prefix));
-            if !fully_covered_by_curr_local {
-                let mut extra_excl: Vec<IpCidr> =
-                    curr_local_non_host.iter().map(|&(c, _, _)| c).collect();
-                if let Some(sc) = uncovered_cgnat {
-                    extra_excl.push(sc);
-                }
-                push_prefix_evictions(&mut evictions, prefix, &extra_excl, None);
-            }
-
-            // 4. Evict any holes newly carved out of `curr_local_non_host` by current
-            //    non-`RTN_LOCAL` overrides (e.g. a newly added `unicast` route inside `prefix`),
-            //    excluding any more-specific, lower-metric, or earlier-in-FIB-order surviving
-            //    `RTN_LOCAL` sub-prefixes inside the hole.
-            for (nl_idx, nl_entry) in routes.entries.iter().enumerate() {
-                if nl_entry.is_local {
-                    continue;
-                }
-                let nl = nl_entry.prefix;
-                let nl_metric = nl_entry.metric;
-                if !cidrs_overlap(prefix, nl) {
-                    continue;
-                }
-                if !curr_local_non_host
-                    .iter()
-                    .any(|&(c, _, _)| cidr_strictly_covers(c, nl))
-                {
-                    continue;
-                }
-                let nl_sub = if cidr_covers(prefix, nl) { nl } else { prefix };
-                if curr_local_non_host.iter().any(|&(c, c_metric, c_idx)| {
-                    cidr_covers(c, nl_sub)
-                        && (cidr_prefix_len(c) > cidr_prefix_len(nl)
-                            || (cidr_prefix_len(c) == cidr_prefix_len(nl)
-                                && (c_metric < nl_metric
-                                    || (c_metric == nl_metric && c_idx < nl_idx))))
-                }) {
-                    continue;
-                }
-                let mut extra_excl: Vec<IpCidr> = curr_local_non_host
-                    .iter()
-                    .copied()
-                    .filter(|&(c, _, _)| cidr_strictly_covers(nl_sub, c))
-                    .map(|(c, _, _)| c)
-                    .collect();
-                if let Some(sc) = uncovered_cgnat {
-                    extra_excl.push(sc);
-                }
-                push_prefix_evictions(&mut evictions, nl_sub, &extra_excl, None);
-            }
-        }
-        None | Some((NodePortAddrScope::Explicit(_), _)) => {
-            push_prefix_evictions(&mut evictions, prefix, &[], None);
-        }
-    }
-
-    evictions
-}
-
-#[allow(clippy::too_many_arguments)]
-fn expand_active_all_local_nodeport_concrete(
-    family: IpFamily,
-    node_port: u16,
-    backend: BackendEndpoint,
-    scope: &NodePortAddrScope,
-    exposure: &UdpRouteExposure,
-    addrs: &[IpAddr],
-    routes: &LocalRouteTable,
-    has_prefix_pending: bool,
-    candidate_ips: Option<&BTreeSet<IpAddr>>,
-    active_nat_vips: &BTreeSet<(IpAddr, u16)>,
-    out: &mut BTreeMap<UdpConntrackTuple, UdpRouteExposure>,
-) {
-    // Explicit non-local `RT_TABLE_LOCAL` routes override `RTM_GETADDR` interface addresses.
-    let effective_addrs: Vec<IpAddr> = addrs
-        .iter()
-        .copied()
-        .filter(|&ip| routes.lookup(ip) != Some(false))
-        .collect();
-    expand_active_nodeport_concrete(
-        family,
-        node_port,
-        backend,
-        exposure,
-        &effective_addrs,
-        active_nat_vips,
-        out,
-    );
-    if has_prefix_pending {
-        for entry in routes.entries.iter() {
-            if !entry.is_local {
-                continue;
-            }
-            if let Some(host_ip) = single_host_cidr_ip(entry.prefix) {
-                if !active_nat_vips.contains(&(host_ip, node_port))
-                    && nodeport_scope_could_include_ip(scope, family, host_ip)
-                    && routes.is_local(host_ip)
-                {
-                    insert_surviving_concrete_exposure(
-                        out,
-                        UdpConntrackTuple {
-                            service_ip: host_ip,
-                            service_port: node_port,
-                            backend_ip: backend.ip,
-                            backend_port: backend.port,
-                        },
-                        exposure,
-                    );
-                }
-            }
-        }
-    }
-    if let Some(candidate_ips) = candidate_ips {
-        for &ip in candidate_ips {
-            if !active_nat_vips.contains(&(ip, node_port))
-                && nodeport_scope_could_include_ip(scope, family, ip)
-                && routes.is_local(ip)
-            {
-                insert_surviving_concrete_exposure(
-                    out,
-                    UdpConntrackTuple {
-                        service_ip: ip,
-                        service_port: node_port,
-                        backend_ip: backend.ip,
-                        backend_port: backend.port,
-                    },
-                    exposure,
-                );
-            }
-        }
-    }
-}
-
-fn expand_active_nodeport_concrete(
-    family: IpFamily,
-    node_port: u16,
-    backend: BackendEndpoint,
-    exposure: &UdpRouteExposure,
-    addrs: &[IpAddr],
-    active_nat_vips: &BTreeSet<(IpAddr, u16)>,
-    out: &mut BTreeMap<UdpConntrackTuple, UdpRouteExposure>,
-) {
-    for &ip in addrs {
-        let family_matches = matches!(
-            (family, ip),
-            (IpFamily::V4, IpAddr::V4(_)) | (IpFamily::V6, IpAddr::V6(_))
-        );
-        if family_matches && !active_nat_vips.contains(&(ip, node_port)) {
-            insert_surviving_concrete_exposure(
-                out,
-                UdpConntrackTuple {
-                    service_ip: ip,
-                    service_port: node_port,
-                    backend_ip: backend.ip,
-                    backend_port: backend.port,
-                },
-                exposure,
-            );
-        }
-    }
 }
 
 fn parse_sync_gen_from_name(name: &str) -> Option<u64> {
@@ -4925,346 +2357,6 @@ fn enqueue_orphaned_prepare_objects(
     }
 }
 
-fn collect_dispatch_key_udp_routes(
-    key: DispatchKey,
-    target: &DispatchTarget,
-    rule: &ServicePortRule,
-    np_scope: &NodePortAddrScope,
-    out: &mut ExposedUdpRouteMap,
-) {
-    if key.protocol() != Protocol::Udp {
-        return;
-    }
-    let frontend = match key {
-        DispatchKey::Vip { ip, port, .. } => ExposedUdpFrontend::IpPort { vip: ip, port },
-        DispatchKey::NodePort { family, port, .. } => ExposedUdpFrontend::NodePort {
-            family,
-            port,
-            scope: np_scope.clone(),
-        },
-    };
-    let source_ranges = AllowedSourceRanges::from_source_ranges(&target.source_ranges);
-    match target.traffic_class {
-        TrafficClass::Internal => {
-            for &ep in &*rule.internal_endpoints {
-                insert_udp_route(
-                    out,
-                    frontend.clone(),
-                    ep,
-                    UdpRouteExposure::both(source_ranges.clone()),
-                );
-            }
-        }
-        TrafficClass::External => {
-            if rule.external_traffic_policy == TrafficPolicy::Local {
-                // Track external and in-cluster/host UDP membership independently along with
-                // `loadBalancerSourceRanges`: `external_endpoints` serves external
-                // NodePort/ExternalIP/LB traffic while `cluster_endpoints` serves in-cluster pod
-                // & host-local traffic. When a sole local backend enters terminating fallback
-                // while a remote ready backend stays in `cluster_endpoints`, it transitions
-                // `Both -> ExternalOnly`, retiring its `InClusterOnly` exposure and evicting
-                // in-cluster/host UDP flows. Narrowing `loadBalancerSourceRanges` also retires
-                // flows from newly excluded source CIDRs.
-                for &ep in &*rule.external_endpoints {
-                    insert_udp_route(
-                        out,
-                        frontend.clone(),
-                        ep,
-                        UdpRouteExposure::external_only(source_ranges.clone()),
-                    );
-                }
-                for &ep in &*rule.cluster_endpoints {
-                    insert_udp_route(
-                        out,
-                        frontend.clone(),
-                        ep,
-                        UdpRouteExposure::in_cluster_only(source_ranges.clone()),
-                    );
-                }
-            } else {
-                for &ep in &*rule.external_endpoints {
-                    insert_udp_route(
-                        out,
-                        frontend.clone(),
-                        ep,
-                        UdpRouteExposure::both(source_ranges.clone()),
-                    );
-                }
-            }
-        }
-    }
-}
-
-fn collect_state_udp_routes(
-    state: &ProxyState,
-    np_scope: &NodePortAddrScope,
-) -> ExposedUdpRouteMap {
-    let mut routes = BTreeMap::new();
-    for (&key, target) in state.dispatch_v4.iter().chain(state.dispatch_v6.iter()) {
-        if key.protocol() != Protocol::Udp {
-            continue;
-        }
-        if let Some(rule) = state.services.get(&target.service) {
-            collect_dispatch_key_udp_routes(key, target, rule, np_scope, &mut routes);
-        }
-    }
-    routes
-}
-
-fn single_host_cidr_ip(cidr: IpCidr) -> Option<IpAddr> {
-    match cidr {
-        IpCidr::V4(v4) if v4.prefix_len() == 32 => Some(IpAddr::V4(v4.network())),
-        IpCidr::V6(v6) if v6.prefix_len() == 128 => Some(IpAddr::V6(v6.network())),
-        _ => None,
-    }
-}
-
-fn collect_live_nodeport_routes_by_set_key(
-    active_udp_routes: &ExposedUdpRouteMap,
-    active_gen: &GenerationNames,
-) -> BTreeMap<(String, SmallKey), ExposedUdpRouteMap> {
-    let mut live: BTreeMap<(String, SmallKey), ExposedUdpRouteMap> = BTreeMap::new();
-    for (rk, exposure) in active_udp_routes {
-        if let ExposedUdpFrontend::NodePort { family, port, .. } = &rk.frontend {
-            let np_key = DispatchKey::NodePort {
-                family: *family,
-                protocol: Protocol::Udp,
-                port: *port,
-            };
-            let set_key = (
-                active_gen.vmap_set_for(np_key).to_owned(),
-                encode_dispatch_small_key(np_key),
-            );
-            let entry = live.entry(set_key).or_default();
-            entry
-                .entry(rk.clone())
-                .and_modify(|cur| cur.union_in_place(exposure))
-                .or_insert_with(|| exposure.clone());
-        }
-    }
-    live
-}
-
-#[allow(clippy::too_many_arguments)]
-fn record_udp_cutover_insert_routes(
-    key: DispatchKey,
-    target: &DispatchTarget,
-    rule: &ServicePortRule,
-    active_np_scope: &NodePortAddrScope,
-    new_is_nat: bool,
-    inserted_ops: &[NftOp],
-    udp_cutover_routes: &mut BTreeMap<(String, SmallKey), ExposedUdpRouteMap>,
-    udp_cutover_added_nat_vips: &mut BTreeMap<(String, SmallKey), (IpAddr, u16)>,
-) {
-    let mut key_routes = BTreeMap::new();
-    collect_dispatch_key_udp_routes(key, target, rule, active_np_scope, &mut key_routes);
-    if !key_routes.is_empty() {
-        for op in inserted_ops {
-            if let NftOp::AddSetElems { set, elems, .. } = op {
-                for elem in elems {
-                    let entry = udp_cutover_routes
-                        .entry((set.clone(), elem.key.clone()))
-                        .or_default();
-                    extend_udp_routes(entry, &key_routes);
-                }
-            }
-        }
-    }
-    if new_is_nat {
-        if let DispatchKey::Vip { ip, port, .. } = key {
-            for op in inserted_ops {
-                if let NftOp::AddSetElems { set, elems, .. } = op {
-                    for elem in elems {
-                        udp_cutover_added_nat_vips
-                            .insert((set.clone(), elem.key.clone()), (ip, port));
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn apply_cutover_batch_state_updates(
-    txn: &NftTransaction,
-    udp_cutover_routes: &BTreeMap<(String, SmallKey), ExposedUdpRouteMap>,
-    udp_cutover_added_nat_vips: &BTreeMap<(String, SmallKey), (IpAddr, u16)>,
-    udp_cutover_deleted_nat_vips: &BTreeMap<(String, SmallKey), (IpAddr, u16)>,
-    nodeport_vmap_v4: &str,
-    nodeport_vmap_v6: &str,
-    cluster_cidrs: &[IpCidr],
-    live_nat_vips: &mut BTreeSet<(IpAddr, u16)>,
-    live_nodeport_routes: &mut BTreeMap<(String, SmallKey), ExposedUdpRouteMap>,
-    out: &mut RetainedExposedUdpRouteMap,
-) {
-    for op in &txn.ops {
-        match op {
-            NftOp::DeleteSetElems { set, keys, .. } => {
-                let is_np_set = set == nodeport_vmap_v4 || set == nodeport_vmap_v6;
-                for key in keys {
-                    let set_key = (set.clone(), key.clone());
-                    if is_np_set {
-                        live_nodeport_routes.remove(&set_key);
-                    }
-                    if let Some(vp) = udp_cutover_deleted_nat_vips.get(&set_key) {
-                        live_nat_vips.remove(vp);
-                    }
-                }
-            }
-            NftOp::FlushSet { set, .. } if set == nodeport_vmap_v4 || set == nodeport_vmap_v6 => {
-                live_nodeport_routes.retain(|(s, _), _| s != set);
-            }
-            _ => {}
-        }
-    }
-    for op in &txn.ops {
-        if let NftOp::AddSetElems { set, elems, .. } = op {
-            let is_np_set = set == nodeport_vmap_v4 || set == nodeport_vmap_v6;
-            for elem in elems {
-                let set_key = (set.clone(), elem.key.clone());
-                if let Some(&vp) = udp_cutover_added_nat_vips.get(&set_key) {
-                    live_nat_vips.insert(vp);
-                }
-                if is_np_set {
-                    if let Some(routes) = udp_cutover_routes.get(&set_key) {
-                        let entry = live_nodeport_routes.entry(set_key).or_default();
-                        extend_udp_routes(entry, routes);
-                    }
-                }
-            }
-        }
-    }
-    for op in &txn.ops {
-        if let NftOp::AddSetElems { set, elems, .. } = op {
-            for elem in elems {
-                if let Some(routes) = udp_cutover_routes.get(&(set.clone(), elem.key.clone())) {
-                    extend_retained_udp_routes(out, routes, cluster_cidrs, live_nat_vips);
-                }
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn collect_unshadowed_nodeport_ips_for_batch(
-    txn: &NftTransaction,
-    udp_cutover_deleted_nat_vips: &BTreeMap<(String, SmallKey), (IpAddr, u16)>,
-    live_nat_vips: &BTreeSet<(IpAddr, u16)>,
-    live_nodeport_routes: &BTreeMap<(String, SmallKey), ExposedUdpRouteMap>,
-    nodeport_vmap_v4: &str,
-    nodeport_vmap_v6: &str,
-    cluster_cidrs: &[IpCidr],
-    out: &mut RetainedExposedUdpRouteMap,
-) {
-    if udp_cutover_deleted_nat_vips.is_empty() || live_nodeport_routes.is_empty() {
-        return;
-    }
-    let empty_nat_vips = BTreeSet::new();
-    for op in &txn.ops {
-        let NftOp::DeleteSetElems { set, keys, .. } = op else {
-            continue;
-        };
-        for key in keys {
-            let Some(&(vip, port)) = udp_cutover_deleted_nat_vips.get(&(set.clone(), key.clone()))
-            else {
-                continue;
-            };
-            if live_nat_vips.contains(&(vip, port)) {
-                continue;
-            }
-            let family = IpFamily::of_ip(vip);
-            let np_set = match family {
-                IpFamily::V4 => nodeport_vmap_v4,
-                IpFamily::V6 => nodeport_vmap_v6,
-            };
-            let np_key_bytes = encode_dispatch_small_key(DispatchKey::NodePort {
-                family,
-                protocol: Protocol::Udp,
-                port,
-            });
-            let Some(np_routes) = live_nodeport_routes.get(&(np_set.to_owned(), np_key_bytes))
-            else {
-                continue;
-            };
-            let mut unshadowed = BTreeMap::new();
-            for (rk, exposure) in np_routes {
-                if let ExposedUdpFrontend::NodePort {
-                    family: np_family,
-                    port: np_port,
-                    scope: np_scope,
-                } = &rk.frontend
-                {
-                    if *np_family == family
-                        && *np_port == port
-                        && nodeport_scope_could_include_ip(np_scope, family, vip)
-                    {
-                        insert_udp_route(
-                            &mut unshadowed,
-                            ExposedUdpFrontend::UnshadowedNodePortIp {
-                                vip,
-                                port,
-                                require_dst_local: matches!(
-                                    np_scope,
-                                    NodePortAddrScope::AllLocal { .. }
-                                ),
-                            },
-                            rk.backend,
-                            exposure.clone(),
-                        );
-                    }
-                }
-            }
-            if !unshadowed.is_empty() {
-                extend_retained_udp_routes(out, &unshadowed, cluster_cidrs, &empty_nat_vips);
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn extract_exposed_udp_routes_from_cutover_batches(
-    batches: &[NftTransaction],
-    udp_cutover_routes: &BTreeMap<(String, SmallKey), ExposedUdpRouteMap>,
-    udp_cutover_added_nat_vips: &BTreeMap<(String, SmallKey), (IpAddr, u16)>,
-    udp_cutover_deleted_nat_vips: &BTreeMap<(String, SmallKey), (IpAddr, u16)>,
-    initial_live_nat_vips: &BTreeSet<(IpAddr, u16)>,
-    initial_live_nodeport_routes: &BTreeMap<(String, SmallKey), ExposedUdpRouteMap>,
-    nodeport_vmap_v4: &str,
-    nodeport_vmap_v6: &str,
-    cluster_cidrs: &[IpCidr],
-    out: &mut RetainedExposedUdpRouteMap,
-) {
-    if udp_cutover_routes.is_empty() && udp_cutover_deleted_nat_vips.is_empty() {
-        return;
-    }
-    let mut live_nat_vips = initial_live_nat_vips.clone();
-    let mut live_nodeport_routes = initial_live_nodeport_routes.clone();
-    for txn in batches {
-        apply_cutover_batch_state_updates(
-            txn,
-            udp_cutover_routes,
-            udp_cutover_added_nat_vips,
-            udp_cutover_deleted_nat_vips,
-            nodeport_vmap_v4,
-            nodeport_vmap_v6,
-            cluster_cidrs,
-            &mut live_nat_vips,
-            &mut live_nodeport_routes,
-            out,
-        );
-        collect_unshadowed_nodeport_ips_for_batch(
-            txn,
-            udp_cutover_deleted_nat_vips,
-            &live_nat_vips,
-            &live_nodeport_routes,
-            nodeport_vmap_v4,
-            nodeport_vmap_v6,
-            cluster_cidrs,
-            out,
-        );
-    }
-}
-
 fn queue_old_generation_cleanup(staged: &mut StagedPlan, table: &str, prev: &InstalledTracker) {
     if let Some(old_gen) = &prev.active_gen {
         for chain in old_gen.all_dispatch_and_helper_chains() {
@@ -5337,6 +2429,11 @@ fn effective_node_port_addrs(config: &ProxyConfig) -> (BTreeSet<Ipv4Addr>, BTree
         }
     }
     (v4, v6)
+}
+
+/// `0` for IPv4, `1` for IPv6.
+const fn family_index(is_ipv6: bool) -> usize {
+    if is_ipv6 { 1 } else { 0 }
 }
 
 /// How a full sync's first batch treats `inet <table>` (R4 P1-3, R5 P1-2).
@@ -6578,302 +3675,6 @@ fn queue_remove_dispatch_staged(
                 staged.push_cleanup_set(table, set_name.clone());
             }
         }
-    }
-}
-
-fn nodeport_scope_is_guaranteed_superset(
-    old: &NodePortAddrScope,
-    new: &NodePortAddrScope,
-    family: IpFamily,
-) -> bool {
-    match (old, new) {
-        (
-            NodePortAddrScope::AllLocal {
-                exclude_cgnat: old_excl,
-                cgnat_v4: old_v4,
-                cgnat_v6: old_v6,
-            },
-            NodePortAddrScope::AllLocal {
-                exclude_cgnat: new_excl,
-                cgnat_v4: new_v4,
-                cgnat_v6: new_v6,
-            },
-        ) => {
-            if !*new_excl {
-                true
-            } else if !*old_excl {
-                false
-            } else {
-                match family {
-                    IpFamily::V4 => old_v4 == new_v4,
-                    IpFamily::V6 => old_v6 == new_v6,
-                }
-            }
-        }
-        (NodePortAddrScope::Explicit(old_addrs), NodePortAddrScope::Explicit(new_addrs)) => {
-            old_addrs.iter().all(|ip| {
-                let family_matches = matches!(
-                    (family, ip),
-                    (IpFamily::V4, IpAddr::V4(_)) | (IpFamily::V6, IpAddr::V6(_))
-                );
-                !family_matches || new_addrs.contains(ip)
-            })
-        }
-        (NodePortAddrScope::AllLocal { .. }, NodePortAddrScope::Explicit(_))
-        | (NodePortAddrScope::Explicit(_), NodePortAddrScope::AllLocal { .. }) => false,
-    }
-}
-
-fn nodeport_scope_could_include_ip(
-    scope: &NodePortAddrScope,
-    family: IpFamily,
-    ip: IpAddr,
-) -> bool {
-    if IpFamily::of_ip(ip) != family {
-        return false;
-    }
-    match scope {
-        NodePortAddrScope::Explicit(addrs) => addrs.contains(&ip),
-        NodePortAddrScope::AllLocal {
-            exclude_cgnat,
-            cgnat_v4,
-            cgnat_v6,
-        } => {
-            if ip.is_unspecified() || ip.is_multicast() {
-                return false;
-            }
-            if *exclude_cgnat {
-                match ip {
-                    IpAddr::V4(v4) if cgnat_v4.contains(v4) => return false,
-                    IpAddr::V6(v6) if cgnat_v6.contains(v6) => return false,
-                    _ => {}
-                }
-            }
-            true
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn collect_stale_udp_route_evictions(
-    active_prev_routes: &ExposedUdpRouteMap,
-    prev_cluster_cidrs: &[IpCidr],
-    retained_exposed: &RetainedExposedUdpRouteMap,
-    prev_active_nat_vips: &BTreeSet<(IpAddr, u16)>,
-    next_active_nat_vips: &BTreeSet<(IpAddr, u16)>,
-    active_routes: &ExposedUdpRouteMap,
-    next_cluster_cidrs: &[IpCidr],
-    out: &mut BTreeMap<PendingConcreteUdpEvictionKey, UdpRouteExposure>,
-    np_intents: &mut BTreeMap<PendingNodePortUdpEvictionKey, UdpRouteExposure>,
-) {
-    let mut active_by_key: BTreeMap<(UdpFrontendKey, BackendEndpoint), UdpRouteExposure> =
-        BTreeMap::new();
-    let mut active_np_scopes: BTreeMap<(UdpFrontendKey, BackendEndpoint), &NodePortAddrScope> =
-        BTreeMap::new();
-    for (route_key, exposure) in active_routes {
-        let pair = (route_key.frontend.key(), route_key.backend);
-        active_by_key
-            .entry(pair)
-            .and_modify(|cur| cur.union_in_place(exposure))
-            .or_insert_with(|| exposure.clone());
-        if let ExposedUdpFrontend::NodePort { scope, .. } = &route_key.frontend {
-            active_np_scopes.insert(pair, scope);
-        }
-    }
-
-    let newly_shadowing_vips: Vec<(IpAddr, u16)> = next_active_nat_vips
-        .iter()
-        .copied()
-        .filter(|vp| !prev_active_nat_vips.contains(vp))
-        .collect();
-    let all_next_nat_vips: Vec<(IpAddr, u16)> = next_active_nat_vips.iter().copied().collect();
-
-    let prev_cidrs_vec = prev_cluster_cidrs.to_vec();
-    let empty_excluded_vips: &[IpAddr] = &[];
-    let candidates = active_prev_routes
-        .iter()
-        .map(|(rk, exp)| (rk, exp, prev_cidrs_vec.as_slice(), None))
-        .chain(retained_exposed.iter().map(|(rk, exp)| {
-            (
-                &rk.route,
-                exp,
-                rk.cluster_cidrs.as_slice(),
-                Some(rk.excluded_vips.as_slice()),
-            )
-        }));
-
-    for (route_key, old_exposure, snap_cidrs, retained_excluded_vips) in candidates {
-        let pair = (route_key.frontend.key(), route_key.backend);
-        let active_exposure = active_by_key.get(&pair);
-
-        match &route_key.frontend {
-            ExposedUdpFrontend::IpPort { vip, port } => {
-                let family = IpFamily::of_ip(*vip);
-                if old_exposure.may_have_retired_relative_to(
-                    active_exposure,
-                    family,
-                    snap_cidrs,
-                    next_cluster_cidrs,
-                    false,
-                ) {
-                    insert_concrete_udp_eviction(
-                        out,
-                        PendingConcreteUdpEvictionKey::exact(
-                            UdpConntrackTuple {
-                                service_ip: *vip,
-                                service_port: *port,
-                                backend_ip: route_key.backend.ip,
-                                backend_port: route_key.backend.port,
-                            },
-                            snap_cidrs.to_vec(),
-                            ExactDstLocalCheck::Confirmed,
-                            RetiredLocalSourceSnapshot::default(),
-                        ),
-                        old_exposure.clone(),
-                    );
-                }
-            }
-            ExposedUdpFrontend::UnshadowedNodePortIp {
-                vip,
-                port,
-                require_dst_local,
-            } => {
-                let family = IpFamily::of_ip(*vip);
-                if old_exposure.may_have_retired_relative_to(
-                    active_exposure,
-                    family,
-                    snap_cidrs,
-                    next_cluster_cidrs,
-                    false,
-                ) {
-                    insert_concrete_udp_eviction(
-                        out,
-                        PendingConcreteUdpEvictionKey::exact(
-                            UdpConntrackTuple {
-                                service_ip: *vip,
-                                service_port: *port,
-                                backend_ip: route_key.backend.ip,
-                                backend_port: route_key.backend.port,
-                            },
-                            snap_cidrs.to_vec(),
-                            if *require_dst_local {
-                                ExactDstLocalCheck::RequireLocal
-                            } else {
-                                ExactDstLocalCheck::Confirmed
-                            },
-                            RetiredLocalSourceSnapshot::default(),
-                        ),
-                        old_exposure.clone(),
-                    );
-                }
-            }
-            ExposedUdpFrontend::NodePort {
-                family,
-                port,
-                scope: old_scope,
-            } => {
-                let scope_narrowed = active_np_scopes.get(&pair).is_none_or(|new_scope| {
-                    !nodeport_scope_is_guaranteed_superset(old_scope, new_scope, *family)
-                });
-                if scope_narrowed
-                    || old_exposure.may_have_retired_relative_to(
-                        active_exposure,
-                        *family,
-                        snap_cidrs,
-                        next_cluster_cidrs,
-                        false,
-                    )
-                {
-                    let excluded_vips: Vec<IpAddr> =
-                        if let Some(retained_excl) = retained_excluded_vips {
-                            retained_excl.to_vec()
-                        } else {
-                            prev_active_nat_vips
-                                .iter()
-                                .filter_map(|&(vip_ip, vip_port)| {
-                                    (vip_port == *port && IpFamily::of_ip(vip_ip) == *family)
-                                        .then_some(vip_ip)
-                                })
-                                .collect()
-                        };
-                    insert_nodeport_udp_eviction(
-                        np_intents,
-                        PendingNodePortUdpEvictionKey {
-                            family: *family,
-                            node_port: *port,
-                            backend_ip: route_key.backend.ip,
-                            backend_port: route_key.backend.port,
-                            scope: old_scope.clone(),
-                            cluster_cidrs: snap_cidrs.to_vec(),
-                            excluded_vips,
-                            addrs_expanded: false,
-                            routes_expanded: false,
-                            routes_snapshot: None,
-                            addrs_snapshot: None,
-                        },
-                        old_exposure.clone(),
-                    );
-                }
-
-                // Whenever a UDP VIP `(vip_ip, vip_port)` is newly installed (or was exposed
-                // during recovery without already shadowing this retained NodePort) and shadows
-                // this NodePort at `(vip_ip, vip_port)`, enqueue a concrete eviction for
-                // `(vip_ip, vip_port) -> old_np_backend` with the old NodePort's exposure
-                // (guarded by `RequireLocal` for `AllLocal` scopes so nonlocal VIPs never
-                // trigger spurious evictions!); pre-send revalidation automatically skips any
-                // backend/origin that the new VIP itself also serves!
-                let (shadowing_vips, already_shadowed) =
-                    if let Some(retained_excl) = retained_excluded_vips {
-                        (all_next_nat_vips.as_slice(), retained_excl)
-                    } else {
-                        (newly_shadowing_vips.as_slice(), empty_excluded_vips)
-                    };
-                for &(vip_ip, vip_port) in shadowing_vips {
-                    if vip_port == *port
-                        && already_shadowed.binary_search(&vip_ip).is_err()
-                        && nodeport_scope_could_include_ip(old_scope, *family, vip_ip)
-                    {
-                        insert_concrete_udp_eviction(
-                            out,
-                            PendingConcreteUdpEvictionKey::exact(
-                                UdpConntrackTuple {
-                                    service_ip: vip_ip,
-                                    service_port: vip_port,
-                                    backend_ip: route_key.backend.ip,
-                                    backend_port: route_key.backend.port,
-                                },
-                                snap_cidrs.to_vec(),
-                                if matches!(old_scope, NodePortAddrScope::AllLocal { .. }) {
-                                    ExactDstLocalCheck::RequireLocal
-                                } else {
-                                    ExactDstLocalCheck::Confirmed
-                                },
-                                RetiredLocalSourceSnapshot::default(),
-                            ),
-                            old_exposure.clone(),
-                        );
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn snapshot_nodeport_addr_scope(config: &ProxyConfig) -> NodePortAddrScope {
-    if config.node_port_addresses.is_empty() {
-        NodePortAddrScope::AllLocal {
-            exclude_cgnat: config.tailscale.exclude_cgnat_from_nodeport,
-            cgnat_v4: config.tailscale.cgnat_v4,
-            cgnat_v6: config.tailscale.cgnat_v6,
-        }
-    } else {
-        let (v4, v6) = effective_node_port_addrs(config);
-        let addrs: Vec<IpAddr> = v4
-            .into_iter()
-            .map(IpAddr::V4)
-            .chain(v6.into_iter().map(IpAddr::V6))
-            .collect();
-        NodePortAddrScope::Explicit(addrs)
     }
 }
 

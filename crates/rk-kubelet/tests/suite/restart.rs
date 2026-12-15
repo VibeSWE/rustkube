@@ -982,3 +982,204 @@ async fn wedged_earlier_alternate_does_not_block_forced_teardown_on_later_health
     assert!(net.teardowns().contains(&uid));
     k2.shutdown().await;
 }
+
+/// F-304 setup: a finished Job (cleanup pending: its volume teardown
+/// fails) is restored by a kubelet restart while the runtime cannot list
+/// its containers (its stop cannot be re-confirmed), and a pod `next` that
+/// fits once the Job is inactive is bound meanwhile. `pods: 1`. Returns
+/// `(job uid, next uid)`.
+async fn restart_with_unreconciled_finished_job(
+    h: &mut Harness,
+    slow_list: bool,
+) -> (String, String) {
+    h.rt.script(
+        "app",
+        ContainerScript::exits_after(Duration::from_secs(5), 0),
+    );
+    let mut job = pod("job", vec![container("app")]);
+    job.spec.restart_policy = "Never".to_owned();
+    let uid = h.create_pod(&job).metadata.uid;
+    h.vols.fail_teardowns_of(&uid, true);
+    wait_until("job Succeeded", Duration::from_secs(60), || {
+        h.pod("job").is_some_and(|p| p.status.phase == "Succeeded")
+    })
+    .await;
+    wait_until("sandbox stopped", Duration::from_secs(30), || {
+        h.rt.sandbox_ready(&uid) == Some(false)
+    })
+    .await;
+    assert!(h.kubelet.allocation().allocated(&uid).is_some());
+    h.kubelet.shutdown().await;
+    h.rt.fail_container_listing_of(&uid, true);
+    let next_uid = h
+        .create_pod(&pod("next", vec![container("web")]))
+        .metadata
+        .uid;
+    let grace = rk_kubelet::allocation::RECONCILE_GRACE;
+    if slow_list {
+        // No restored worker gets a chance to run until the first list succeeds.
+        h.api.inject_fault(
+            rk_kubelet::fake::FakeVerb::List,
+            "pods",
+            rk_client_api::ClientError::from_status(rk_api_meta::Status::too_many_requests(
+                "retry initial pod list",
+                i32::try_from(grace.as_secs() + 1).expect("retry fits in seconds"),
+            )),
+        );
+    }
+    let before = tokio::time::Instant::now();
+    h.restart_kubelet().await;
+    if slow_list {
+        assert!(before.elapsed() > grace);
+    }
+    (uid, next_uid)
+}
+
+/// `pods: 1`, with checkpoints that survive [`Harness::restart_kubelet`]
+/// (the default is a fresh in-memory directory per kubelet).
+fn pods_one() -> rk_kubelet::KubeletConfig {
+    let mut c = config();
+    c.resources.pods = 1;
+    c.checkpoints = Some(Arc::new(rk_kubelet::checkpoint::CheckpointDir::in_memory()));
+    c
+}
+
+/// F-304 (rc12 Astra RC12-03): a finished Job still in cleanup is restored
+/// from the allocation checkpoint after a kubelet restart and counts again
+/// until its worker re-confirms that its containers are stopped. A pod bound
+/// meanwhile that fits once the Job is known inactive must not be rejected
+/// `OutOfpods` (terminal `Failed`, never revived) in that window: its
+/// admission is deferred and it runs once the Job's stop is confirmed.
+#[tokio::test(start_paused = true)]
+async fn a_pod_that_fits_is_not_rejected_while_a_restored_finished_pod_reconciles() {
+    check_finished_job_reconciliation(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_initial_list_does_not_consume_restart_reconciliation_grace() {
+    check_finished_job_reconciliation(true).await;
+}
+
+async fn check_finished_job_reconciliation(slow_list: bool) {
+    let mut h = Harness::start_with(pods_one()).await;
+    let (uid, next_uid) = restart_with_unreconciled_finished_job(&mut h, slow_list).await;
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let next = h.pod("next").expect("next");
+    assert_ne!(
+        next.status.phase, "Failed",
+        "a pod that fits once the restored Job is reconciled was rejected: {} {}",
+        next.status.reason, next.status.message
+    );
+    // F-307: the deferral is reported once, never as a generic sync error
+    // per retry, and the retries are timed (2 s), not a spin.
+    assert!(
+        !h.has_event("FailedSync", "pod admission pending retry"),
+        "F-307: a pending admission is not a sync error: {:?}",
+        h.events()
+    );
+    let deferred: Vec<v1::Event> = h
+        .events()
+        .into_iter()
+        .filter(|e| e.message.contains("admission deferred"))
+        .collect();
+    assert_eq!(deferred.len(), 1, "{deferred:?}");
+    assert_eq!(deferred[0].count, 1, "{deferred:?}");
+    let tries = h.kubelet.allocation().deferred_admissions();
+    assert!(
+        (5..=15).contains(&tries),
+        "F-307: about one retry per 2 s over 20 s, got {tries}"
+    );
+    assert!(
+        h.kubelet.allocation().allocated(&next_uid).is_none(),
+        "next must not be admitted while the restored Job still counts"
+    );
+    assert!(h.kubelet.allocation().allocated(&uid).is_some());
+
+    // The Job's stop is confirmed: it stops counting, `next` is admitted.
+    h.rt.fail_container_listing_of(&uid, false);
+    wait_until("next Running", Duration::from_secs(60), || {
+        h.pod("next").is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    assert!(
+        h.kubelet.allocation().allocated(&uid).is_some(),
+        "the Job keeps its allocation until its cleanup finished"
+    );
+    h.vols.fail_teardowns_of(&uid, false);
+    wait_until("job cleaned up", Duration::from_secs(120), || {
+        h.kubelet.allocation().allocated(&uid).is_none()
+    })
+    .await;
+    h.kubelet.shutdown().await;
+}
+
+/// F-307: a finished Job restored by a kubelet restart is never
+/// re-admitted (it is terminal), yet it keeps its host port until its
+/// cleanup finishes, as it would without the restart. A pod bound meanwhile
+/// that wants the same port is rejected `NodePorts`, not started onto it.
+#[tokio::test(start_paused = true)]
+async fn a_restored_finished_pod_keeps_its_host_port_until_its_cleanup() {
+    let mut cfg = config();
+    cfg.checkpoints = Some(Arc::new(rk_kubelet::checkpoint::CheckpointDir::in_memory()));
+    let mut h = Harness::start_with(cfg).await;
+    h.rt.script(
+        "app",
+        ContainerScript::exits_after(Duration::from_secs(5), 0),
+    );
+    let with_port = |mut c: v1::Container| {
+        c.ports = vec![v1::ContainerPort {
+            host_port: 21017,
+            container_port: 80,
+            ..v1::ContainerPort::default()
+        }];
+        c
+    };
+    let mut job = pod("job", vec![with_port(container("app"))]);
+    job.spec.restart_policy = "Never".to_owned();
+    let uid = h.create_pod(&job).metadata.uid;
+    h.vols.fail_teardowns_of(&uid, true);
+    wait_until("job Succeeded", Duration::from_secs(60), || {
+        h.pod("job").is_some_and(|p| p.status.phase == "Succeeded")
+    })
+    .await;
+    h.restart_kubelet().await;
+    h.create_pod(&pod("next", vec![with_port(container("web"))]));
+    wait_until("next decided", Duration::from_secs(60), || {
+        h.pod("next")
+            .is_some_and(|p| p.status.phase == "Failed" || p.status.phase == "Running")
+    })
+    .await;
+    let next = h.pod("next").expect("next");
+    assert_eq!(
+        (next.status.phase.as_str(), next.status.reason.as_str()),
+        ("Failed", "NodePorts"),
+        "F-307: next took the restored Job's host port before its cleanup: {}",
+        next.status.message
+    );
+    assert!(h.kubelet.allocation().allocated(&uid).is_some());
+    h.vols.fail_teardowns_of(&uid, false);
+    h.kubelet.shutdown().await;
+}
+
+/// F-304: the deferral is bounded. When the restored Job never reconciles
+/// (its stop is never confirmed), `next` waits at most
+/// `RECONCILE_GRACE`, then gets its final admission decision with the Job
+/// counted as active (upstream counts every pod it cannot prove
+/// terminated): `Failed` / `OutOfpods`.
+#[tokio::test(start_paused = true)]
+async fn a_deferred_pod_gets_its_final_decision_when_the_reconcile_window_closes() {
+    let mut h = Harness::start_with(pods_one()).await;
+    let (uid, next_uid) = restart_with_unreconciled_finished_job(&mut h, false).await;
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_ne!(h.pod("next").expect("next").status.phase, "Failed");
+    let grace = rk_kubelet::allocation::RECONCILE_GRACE;
+    wait_until("next rejected", grace + Duration::from_secs(60), || {
+        h.pod("next").is_some_and(|p| p.status.phase == "Failed")
+    })
+    .await;
+    let next = h.pod("next").expect("next");
+    assert_eq!(next.status.reason, "OutOfpods", "{}", next.status.message);
+    assert!(h.kubelet.allocation().allocated(&next_uid).is_none());
+    assert!(h.kubelet.allocation().allocated(&uid).is_some());
+    h.kubelet.shutdown().await;
+}

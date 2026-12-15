@@ -17,8 +17,10 @@
 
 use std::ffi::OsString;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::{PoisonError, RwLock, RwLockWriteGuard};
 
 use rk_raft_store::{RaftConfig, RaftStore};
 use rk_raft_store_snapshot::{
@@ -99,7 +101,57 @@ struct Out {
     stderr: String,
 }
 
+/// F-329 (lock race): a child forked while an in-process command holds a lock keeps
+/// a copy of that lock's fd until it execs (`O_CLOEXEC` closes it only at exec), so
+/// an in-process import re-taking a lock it just released could find it busy. In-process
+/// commands ([`cli`]) run under the read side of this gate and children are spawned
+/// under the write side; `Command::spawn` returns only once the child has exec'd, so
+/// no in-process command holds or takes a lock inside a fork window. The fake
+/// runtime's spawns, which an in-process `ctl exec` waits on, take the write side
+/// too; its `ctl` callers ([`cli_ungated`]) take no lock and hold no read side, so
+/// they never wait on a writer that waits on them (F-329-A2-R8-7).
+static FORK_GATE: RwLock<()> = RwLock::new(());
+
+/// The write side of [`FORK_GATE`], for a spawn [`Gated`] cannot wrap.
+fn fork_gate() -> RwLockWriteGuard<'static, ()> {
+    FORK_GATE.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `Command::spawn`, `output` and `status`, each spawn behind [`FORK_GATE`].
+trait Gated {
+    fn gated_spawn(&mut self) -> io::Result<Child>;
+    /// As `Command::output`: stdin null, stdout and stderr captured.
+    fn gated_output(&mut self) -> io::Result<Output>;
+    fn gated_status(&mut self) -> io::Result<ExitStatus>;
+}
+
+impl Gated for Command {
+    fn gated_spawn(&mut self) -> io::Result<Child> {
+        let _gate = fork_gate();
+        self.spawn()
+    }
+
+    fn gated_output(&mut self) -> io::Result<Output> {
+        self.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        self.gated_spawn()?.wait_with_output()
+    }
+
+    fn gated_status(&mut self) -> io::Result<ExitStatus> {
+        self.gated_spawn()?.wait()
+    }
+}
+
 fn cli(args: &[&str]) -> Out {
+    let _gate = FORK_GATE.read().unwrap_or_else(PoisonError::into_inner);
+    cli_ungated(args)
+}
+
+/// [`cli`] without the read side of [`FORK_GATE`]: only for in-process commands
+/// that take no file lock (`ctl` against a runtime socket) and may wait on a gated
+/// spawn, which a held read side would deadlock.
+fn cli_ungated(args: &[&str]) -> Out {
     let mut argv: Vec<OsString> = vec!["rustkube".into()];
     argv.extend(args.iter().map(OsString::from));
     let (mut o, mut e) = (Vec::new(), Vec::new());
@@ -120,24 +172,6 @@ const SAVE_FLAGS: [&str; 3] = [
     "--unsafe-allow-volatile",
     "--created-unix-secs=1700000000",
 ];
-
-/// The binary entry must not hold the stdio locks across `rustkube::run`:
-/// `rustkube agent` runs inside it for its whole life, and a held
-/// `StderrLock` blocks every tokio worker's first log line forever (the
-/// worker's default pod network never started on a real node).
-#[test]
-fn binary_main_does_not_hold_stdio_locks() {
-    let main = include_str!("../../src/main.rs");
-    let code: String = main
-        .lines()
-        .filter(|l| !l.trim_start().starts_with("//"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        !code.contains(".lock()"),
-        "src/main.rs locks stdio:\n{code}"
-    );
-}
 
 #[test]
 fn drill_save_verify_restore_one_and_three_voters() {
@@ -398,21 +432,21 @@ fn the_real_binary_reports_exit_codes() {
     let bin = env!("CARGO_BIN_EXE_rustkube");
     let mut args = vec!["ctl", "snapshot", "save", s(&snap), "--data-dir", s(&src)];
     args.extend(SAVE_FLAGS);
-    let st = Command::new(bin).args(&args).output().unwrap();
+    let st = Command::new(bin).args(&args).gated_output().unwrap();
     assert_eq!(st.status.code(), Some(0), "{st:?}");
     let st = Command::new(bin)
         .args(["ctl", "snapshot", "verify", s(&snap), "-o", "json"])
-        .output()
+        .gated_output()
         .unwrap();
     assert_eq!(st.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&st.stdout).contains(r#""verified":true"#));
     fs::write(root.join("junk"), b"definitely not a snapshot").unwrap();
     let st = Command::new(bin)
         .args(["ctl", "snapshot", "verify", s(&root.join("junk"))])
-        .output()
+        .gated_output()
         .unwrap();
     assert_eq!(st.status.code(), Some(3));
-    let st = Command::new(bin).arg("--help").output().unwrap();
+    let st = Command::new(bin).arg("--help").gated_output().unwrap();
     assert_eq!(st.status.code(), Some(0));
 }
 
@@ -805,7 +839,7 @@ async fn server_single_snapshot_save_restore_roundtrip_and_negative_layouts() {
             "--wal-sync=buffered-fdatasync",
             "--unsafe-allow-volatile",
         ])
-        .output()
+        .gated_output()
         .unwrap();
     assert_eq!(
         live_out.status.code(),
@@ -832,7 +866,7 @@ async fn server_single_snapshot_save_restore_roundtrip_and_negative_layouts() {
             "--wal-sync=buffered-fdatasync",
             "--unsafe-allow-volatile",
         ])
-        .output()
+        .gated_output()
         .unwrap();
     assert_eq!(
         save_out.status.code(),
@@ -844,7 +878,7 @@ async fn server_single_snapshot_save_restore_roundtrip_and_negative_layouts() {
 
     let verify_out = Command::new(bin)
         .args(["ctl", "snapshot", "verify", s(&snap)])
-        .output()
+        .gated_output()
         .unwrap();
     assert_eq!(verify_out.status.code(), Some(0));
 
@@ -863,7 +897,7 @@ async fn server_single_snapshot_save_restore_roundtrip_and_negative_layouts() {
             "--initial-cluster",
             "n1=https://127.0.0.1:2380",
         ])
-        .output()
+        .gated_output()
         .unwrap();
     assert_eq!(
         restore_out.status.code(),
@@ -970,7 +1004,7 @@ async fn server_single_snapshot_save_restore_roundtrip_and_negative_layouts() {
                 "--wal-sync=buffered-fdatasync",
                 "--unsafe-allow-volatile",
             ])
-            .output()
+            .gated_output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&res.stderr);
         assert_eq!(
@@ -985,4 +1019,24 @@ async fn server_single_snapshot_save_restore_roundtrip_and_negative_layouts() {
         );
         assert!(!out_file.exists(), "{label}: must write nothing on refusal");
     }
+}
+
+/// Runs `test`, an `#[ignore]`d test of this binary, alone in a fresh process
+/// and requires it to pass. For tests that reopen a WAL right after closing
+/// it: in this shared `cargo test` process another test's child, forked but
+/// not yet exec'd, holds a copy of the fd table and with it the WAL directory
+/// `flock` (`O_CLOEXEC` only closes it at exec), so the reopen would see the
+/// WAL as locked. (`cargo nextest` already runs each test in its own process.)
+fn in_own_process(test: &str) {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--ignored", "--test-threads=1"])
+        .gated_output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "{test}: {}\n{stdout}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

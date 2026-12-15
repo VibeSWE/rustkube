@@ -12,8 +12,12 @@
 //! * `Delete` removes the PV and its directory, `Retain` keeps both;
 //! * a `WaitForFirstConsumer` `local-path` claim is provisioned only once a
 //!   pod is scheduled with it;
+//! * a scheduled PVC clone gets its own volume populated from the source;
 //! * a symlink planted at a volume's future path is never followed, and a
-//!   forged PV cannot delete another volume's data.
+//!   forged PV cannot delete another volume's data;
+//! * growing a bound claim of an expandable class expands the volume, the
+//!   PV and the claim's status in-process (no node step); a class without
+//!   `allowVolumeExpansion` rejects the growth at admission.
 
 use super::*;
 use std::os::unix::fs::MetadataExt as _;
@@ -234,6 +238,7 @@ async fn csi_local_provisions_binds_publishes_and_reclaims_in_the_server() {
     let dir = TempDir::new().unwrap();
     let data = dir.path().to_path_buf();
     let mut cfg = ServerConfig::for_tests(&data);
+    cfg.k3s_storage_root = dir.path().join("absent-k3s-storage");
     cfg.storage = StorageMode::Ephemeral;
     cfg.node_name = NODE.to_owned();
     cfg.enable_controllers = true;
@@ -706,8 +711,8 @@ async fn csi_local_provisions_binds_publishes_and_reclaims_in_the_server() {
     assert_eq!(optout_now.0.status.phase, "Pending");
     assert!(optout_now.0.spec.volume_name.is_empty());
 
-    // Astra R1 P1-7: claims with dataSource or selector are rejected with
-    // ProvisioningFailed and stay unbound (no empty volume bound).
+    // A missing clone source or unsupported selector must never yield an
+    // empty volume.
     let mut ds_claim = claim("c-datasource", "imm-delete");
     ds_claim.0.spec.data_source = Some(Box::new(rk_api_core::TypedLocalObjectReference {
         api_group: None,
@@ -723,7 +728,7 @@ async fn csi_local_provisions_binds_publishes_and_reclaims_in_the_server() {
     create(r, &sel_claim).await;
     for bad_name in ["c-datasource", "c-selector"] {
         eventually(
-            "ProvisioningFailed for unsupported claim",
+            "ProvisioningFailed for missing source or unsupported selector",
             move || async move {
                 events_for(r, bad_name)
                     .await
@@ -751,6 +756,50 @@ async fn csi_local_provisions_binds_publishes_and_reclaims_in_the_server() {
     })
     .await;
 
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_local_clones_a_bound_pvc_on_the_selected_node() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.k3s_storage_root = dir.path().join("absent-k3s-storage");
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.node_name = NODE.to_owned();
+    cfg.enable_controllers = true;
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let driver = handle.local_csi_driver().expect("built-in driver");
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let r = &remote;
+    create(r, &claim("original", "local-csi")).await;
+    create(r, &consumer("writer", "original")).await;
+    let source = bound(r, "original").await;
+    let source_id = &source.0.spec.volume_name;
+    let original = driver.volume(source_id).unwrap().path.join("data");
+    std::fs::write(&original, b"source content").unwrap();
+
+    let mut target = claim("copy", "local-csi");
+    target.0.spec.data_source = Some(Box::new(rk_api_core::TypedLocalObjectReference {
+        api_group: None,
+        kind: "PersistentVolumeClaim".to_owned(),
+        name: "original".to_owned(),
+    }));
+    create(r, &target).await;
+    create(r, &consumer("reader", "copy")).await;
+    let copy = bound(r, "copy").await;
+    let id = &copy.0.spec.volume_name;
+    assert_eq!(*id, format!("pvc-{}", copy.0.metadata.uid));
+    let pv = get::<LcPvObj>(r, id).await.unwrap();
+    assert_eq!(csi_volume(&pv.0).volume_handle, *id);
+    let record = driver.volume(id).unwrap();
+    assert_eq!(
+        record.source,
+        Some(rk_csi_local::state::SourceRef::Volume(source_id.clone()))
+    );
+    let cloned = record.path.join("data");
+    assert_eq!(std::fs::read(&cloned).unwrap(), b"source content");
+    std::fs::write(cloned, b"new content").unwrap();
+    assert_eq!(std::fs::read(original).unwrap(), b"source content");
     handle.shutdown().await.unwrap();
 }
 
@@ -2348,4 +2397,276 @@ async fn adopt_k3s_local_path_lifts_d7g_guard_and_enforces_per_pv_retain() {
         assert_eq!(std::fs::read(&sentinel).unwrap(), b"k3s-cutover-payload");
         handle.shutdown().await.unwrap();
     }
+}
+
+/// The in-process resizer through the shipped server: the built-in classes
+/// allow expansion; a bound claim grown from 16Mi to 32Mi gets its volume's
+/// quota raised (`ControllerExpandVolume`), the PV's capacity and the claim's
+/// `status.capacity` set to 32Mi with no resize state left behind, and a
+/// `VolumeResizeSuccessful` Event. The claim `/status` writes run as the
+/// provisioner's user, so this also proves the V17 grant. A class without
+/// `allowVolumeExpansion` refuses the growth at admission and nothing moves.
+#[allow(clippy::too_many_lines)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_local_expands_a_grown_claim_in_the_server() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().to_path_buf();
+    let mut cfg = ServerConfig::for_tests(&data);
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.node_name = NODE.to_owned();
+    cfg.enable_controllers = true;
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let driver = handle
+        .local_csi_driver()
+        .expect("built-in driver open")
+        .clone();
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let r = &remote;
+    for name in ["local-path", "local-csi"] {
+        let sc = get::<LcScObj>(r, name).await.expect("built-in class");
+        assert_eq!(sc.0.allow_volume_expansion, Some(true), "{name}");
+    }
+    let mut grow = class("imm-grow", "Immediate", "Delete");
+    grow.0.allow_volume_expansion = Some(true);
+    create(r, &grow).await;
+    create(r, &class("imm-fixed", "Immediate", "Delete")).await;
+    create(r, &claim("c-grow", "imm-grow")).await;
+    create(r, &claim("c-fixed", "imm-fixed")).await;
+    let c = bound(r, "c-grow").await;
+    let fixed = bound(r, "c-fixed").await;
+    let pv_name = c.0.spec.volume_name.clone();
+    eventually("claim status capacity 16Mi", move || async move {
+        get::<PvcObj>(r, "c-grow").await.filter(|c| {
+            c.0.status
+                .capacity
+                .as_ref()
+                .and_then(|m| m.get("storage"))
+                .is_some_and(|q| q.as_bytes_i64() == Some(16 << 20))
+        })
+    })
+    .await;
+
+    let set_request = |mut claim: PvcObj, bytes: i64| {
+        claim.0.spec.resources.requests = Some(BTreeMap::from([(
+            "storage".to_owned(),
+            Quantity::new(bytes, Format::BinarySI),
+        )]));
+        claim
+    };
+    let refused = remote
+        .update_typed(
+            &admin(),
+            &set_request(fixed, 32 << 20),
+            &UpdateOptions::default(),
+        )
+        .await
+        .expect_err("growth of a non-expandable class");
+    assert_eq!(refused.status_code(), Some(403), "{refused}");
+
+    let live = get::<PvcObj>(r, "c-grow").await.expect("claim");
+    remote
+        .update_typed(
+            &admin(),
+            &set_request(live, 32 << 20),
+            &UpdateOptions::default(),
+        )
+        .await
+        .expect("grow claim to 32Mi");
+    let done = eventually("claim status capacity 32Mi", move || async move {
+        get::<PvcObj>(r, "c-grow").await.filter(|c| {
+            c.0.status
+                .capacity
+                .as_ref()
+                .and_then(|m| m.get("storage"))
+                .is_some_and(|q| q.as_bytes_i64() == Some(32 << 20))
+        })
+    })
+    .await;
+    assert_eq!(done.0.status.allocated_resource_statuses, None);
+    assert_eq!(
+        done.0
+            .status
+            .allocated_resources
+            .as_ref()
+            .and_then(|m| m.get("storage"))
+            .and_then(rk_api_meta::Quantity::as_bytes_i64),
+        Some(32 << 20)
+    );
+    assert!(
+        done.0.status.conditions.is_empty(),
+        "{:?}",
+        done.0.status.conditions
+    );
+    let pv = get::<LcPvObj>(r, &pv_name).await.expect("pv");
+    assert_eq!(
+        pv.0.spec
+            .capacity
+            .as_ref()
+            .and_then(|m| m.get("storage"))
+            .and_then(rk_api_meta::Quantity::as_bytes_i64),
+        Some(32 << 20)
+    );
+    assert_eq!(
+        driver.volume(&pv_name).map(|v| v.capacity_bytes),
+        Some(32 << 20)
+    );
+    let events = events_for(r, "c-grow").await;
+    let enforced = driver.volume(&pv_name).is_some_and(|v| v.quota_enforced);
+    let honest = if enforced {
+        "quota limit raised to 32Mi"
+    } else {
+        "capacity 32Mi is nominal"
+    };
+    assert!(
+        events
+            .iter()
+            .any(|e| e.reason == "VolumeResizeSuccessful" && e.message.contains(honest)),
+        "{events:?}"
+    );
+    let fixed_pv = get::<LcPvObj>(r, &bound(r, "c-fixed").await.0.spec.volume_name)
+        .await
+        .expect("fixed pv");
+    assert_eq!(
+        fixed_pv
+            .0
+            .spec
+            .capacity
+            .as_ref()
+            .and_then(|m| m.get("storage"))
+            .and_then(rk_api_meta::Quantity::as_bytes_i64),
+        Some(16 << 20)
+    );
+    handle.shutdown().await.unwrap();
+}
+
+/// A pod with the generic ephemeral volume `data` (template on `cls`).
+fn ephemeral_consumer(name: &str, cls: &str) -> PodObj {
+    let mut pod = sample_pod(NS, name);
+    pod.0.spec.volumes = vec![Volume {
+        name: "data".to_owned(),
+        volume_source: VolumeSource {
+            ephemeral: Some(Box::new(rk_api_core::core_v1::EphemeralVolumeSource {
+                volume_claim_template: Some(Box::new(
+                    rk_api_core::core_v1::PersistentVolumeClaimTemplate {
+                        spec: claim("template", cls).0.spec,
+                        ..rk_api_core::core_v1::PersistentVolumeClaimTemplate::default()
+                    },
+                )),
+            })),
+            ..VolumeSource::default()
+        },
+    }];
+    pod
+}
+
+/// RC6-EPHEMERAL end to end in the shipped server: the ephemeral-volume
+/// controller creates `<pod>-data`, the built-in local CSI driver provisions
+/// and binds it, and the shipped kubelet path (`fetch_volume_sources` →
+/// `plan_volumes` → `HostVolumeManager`) mounts that claim's PV: data
+/// written through the pod's mount is read back from the volume. A
+/// same-name claim the pod does not control is never mounted.
+#[allow(clippy::too_many_lines)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn generic_ephemeral_volume_mounts_through_the_kubelet_and_refuses_a_foreign_claim() {
+    use rk_kubelet::downward::PodRuntimeFacts;
+    use rk_kubelet::volumes::{ClaimSource, fetch_volume_sources, plan_volumes};
+
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().to_path_buf();
+    let mut cfg = ServerConfig::for_tests(&data);
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.node_name = NODE.to_owned();
+    cfg.enable_controllers = true;
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let driver = handle
+        .local_csi_driver()
+        .expect("built-in driver open")
+        .clone();
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let r = &remote;
+    create(r, &class("eph-imm", "Immediate", "Delete")).await;
+
+    // Owned claim: created by the controller, provisioned, mounted.
+    create(r, &ephemeral_consumer("eph", "eph-imm")).await;
+    let pvc = bound(r, "eph-data").await;
+    let pod = get::<PodObj>(r, "eph").await.expect("pod").0;
+    assert!(
+        pvc.0
+            .metadata
+            .owner_references
+            .iter()
+            .any(|o| o.controller == Some(true) && o.uid == pod.metadata.uid),
+        "controller-created claim is controlled by the pod"
+    );
+    let sources = Box::pin(fetch_volume_sources(
+        r,
+        &admin(),
+        &pod,
+        None,
+        std::time::SystemTime::now(),
+    ))
+    .await
+    .expect("fetch_volume_sources");
+    let plans = plan_volumes(&pod, &sources, &PodRuntimeFacts::default())
+        .expect("ephemeral volume planned");
+    let kubelet_root = data.join("kubelet");
+    let (host, node_csi) =
+        node_csi_host_with(&LocalCsi::Ready(driver.clone()), &kubelet_root, NODE);
+    let node_csi = node_csi.expect("node CSI stack over the shared driver");
+    let mgr = Arc::new(HostVolumeManager::new(&kubelet_root, false).with_csi(host));
+    let m = Arc::clone(&mgr);
+    let uid = pod.metadata.uid.clone();
+    let vols = tokio::task::spawn_blocking(move || m.setup(&uid, &plans))
+        .await
+        .unwrap()
+        .expect("stage + publish the ephemeral claim");
+    let published = vols.paths.get("data").cloned().expect("published path");
+    let vol_dir = data
+        .join("csi-local")
+        .join("volumes")
+        .join(&pvc.0.spec.volume_name);
+    assert_eq!(ino(&published), ino(&vol_dir));
+    std::fs::write(published.join("scratch.txt"), b"ephemeral data").unwrap();
+    assert_eq!(
+        std::fs::read(vol_dir.join("scratch.txt")).unwrap(),
+        b"ephemeral data"
+    );
+    assert_eq!(
+        std::fs::read(published.join("scratch.txt")).unwrap(),
+        b"ephemeral data"
+    );
+    let m = Arc::clone(&mgr);
+    let uid = pod.metadata.uid.clone();
+    tokio::task::spawn_blocking(move || m.teardown(&uid))
+        .await
+        .unwrap()
+        .expect("unpublish + unstage");
+    assert!(driver.publications().is_empty());
+
+    // Foreign claim squatting the derived name: never resolved, never mounted.
+    create(r, &claim("squat-data", "eph-imm")).await;
+    let _ = bound(r, "squat-data").await;
+    create(r, &ephemeral_consumer("squat", "eph-imm")).await;
+    let pod = get::<PodObj>(r, "squat").await.expect("pod").0;
+    let sources = Box::pin(fetch_volume_sources(
+        r,
+        &admin(),
+        &pod,
+        None,
+        std::time::SystemTime::now(),
+    ))
+    .await
+    .expect("fetch_volume_sources");
+    match sources.claims.get("squat-data") {
+        Some(ClaimSource::Pending(why)) => assert!(why.contains("pod is not owner"), "{why}"),
+        other => panic!("foreign claim must not resolve: {other:?}"),
+    }
+    let refused = plan_volumes(&pod, &sources, &PodRuntimeFacts::default())
+        .expect_err("foreign claim must not be planned");
+    assert!(
+        refused.to_string().contains("pod is not owner"),
+        "{refused}"
+    );
+    assert!(driver.publications().is_empty());
+    node_csi.shutdown();
 }

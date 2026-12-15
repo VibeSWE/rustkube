@@ -2021,3 +2021,136 @@ async fn p2_9_cancellable_startup_drains_and_releases_wal_lock() {
     let handle = SingleNodeServer::start(ok_cfg).await.unwrap();
     handle.shutdown().await.unwrap();
 }
+
+async fn netpol_node_grant_exists(kubeconfig: &std::path::Path) -> bool {
+    let remote = RemoteClient::from_kubeconfig_file(kubeconfig).unwrap();
+    let ctx = RequestContext::new(Identity::default());
+    match remote
+        .get_typed::<CrbObj>(
+            &ctx,
+            NamespaceScope::Cluster,
+            rustkube_server_single::authz::ROLE_NETWORK_POLICY_AGENT,
+            &GetOptions::default(),
+        )
+        .await
+    {
+        Ok(_) => true,
+        Err(e) if e.is_not_found() => false,
+        Err(e) => panic!("get netpol binding: {e}"),
+    }
+}
+
+/// The node-wide NetworkPolicy read grant (cluster-wide Pods/Namespaces for
+/// every node identity) exists only while the server runs
+/// `--network-policy=native`, and switching back to `off` removes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn netpol_node_grant_follows_network_policy_mode() {
+    let dir = TempDir::new().unwrap();
+    let start = |mode| {
+        let mut cfg = ServerConfig::for_tests(dir.path());
+        cfg.storage = StorageMode::Durable;
+        cfg.network_policy = mode;
+        SingleNodeServer::start(cfg)
+    };
+    let mut seen = Vec::new();
+    for mode in [
+        rk_proxy::NetworkPolicyMode::Off,
+        rk_proxy::NetworkPolicyMode::Native,
+        rk_proxy::NetworkPolicyMode::Off,
+    ] {
+        let handle = start(mode).await.unwrap();
+        seen.push(netpol_node_grant_exists(handle.kubeconfig_path()).await);
+        handle.shutdown().await.unwrap();
+    }
+    assert_eq!(seen, [false, true, false]);
+}
+
+/// F-085 under native-by-default: the grant uses upstream bootstrap-RBAC
+/// `autoupdate` semantics. Labelled `rbac-defaults` and annotated
+/// `autoupdate: "true"`, a deleted role or an edited binding is repaired by the
+/// next native start; an administrator's `autoupdate: "false"` is left alone,
+/// by `native` and by `off` alike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn netpol_node_grant_has_upstream_autoupdate_semantics() {
+    use rk_proxy::NetworkPolicyMode::{Native, Off};
+    let dir = TempDir::new().unwrap();
+    let name = rustkube_server_single::authz::ROLE_NETWORK_POLICY_AGENT;
+    let ctx = RequestContext::new(Identity::default());
+    let start = |mode| {
+        let mut cfg = ServerConfig::for_tests(dir.path());
+        cfg.storage = StorageMode::Durable;
+        cfg.network_policy = mode;
+        SingleNodeServer::start(cfg)
+    };
+    let binding = |remote: RemoteClient| {
+        let ctx = ctx.clone();
+        async move {
+            remote
+                .get_typed::<CrbObj>(&ctx, NamespaceScope::Cluster, name, &GetOptions::default())
+                .await
+                .unwrap()
+        }
+    };
+    let nodes = rustkube_server_single::authz::network_policy_agent_cluster_role_binding().subjects;
+
+    let h = start(Native).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    let mut b = binding(remote.clone()).await;
+    let meta = &b.0.metadata;
+    assert_eq!(
+        meta.labels.as_ref().unwrap()["kubernetes.io/bootstrapping"],
+        "rbac-defaults"
+    );
+    assert_eq!(
+        meta.annotations.as_ref().unwrap()["rbac.authorization.kubernetes.io/autoupdate"],
+        "true"
+    );
+    assert_eq!(b.0.subjects, nodes);
+    // Tampered (autoupdate still "true"): subjects emptied, role deleted.
+    b.0.subjects.clear();
+    remote
+        .update_typed(&ctx, &b, &UpdateOptions::default())
+        .await
+        .unwrap();
+    remote
+        .delete_typed::<CrObj>(
+            &ctx,
+            NamespaceScope::Cluster,
+            name,
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    h.shutdown().await.unwrap();
+
+    let h = start(Native).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    let mut b = binding(remote.clone()).await;
+    assert_eq!(b.0.subjects, nodes, "native start repairs the binding");
+    remote
+        .get_typed::<CrObj>(&ctx, NamespaceScope::Cluster, name, &GetOptions::default())
+        .await
+        .expect("native start recreates the role");
+    // Administrator opt-out: autoupdate "false" plus an emptied binding.
+    b.0.subjects.clear();
+    b.0.metadata.annotations.as_mut().unwrap().insert(
+        "rbac.authorization.kubernetes.io/autoupdate".to_owned(),
+        "false".to_owned(),
+    );
+    remote
+        .update_typed(&ctx, &b, &UpdateOptions::default())
+        .await
+        .unwrap();
+    h.shutdown().await.unwrap();
+
+    for mode in [Native, Off] {
+        let h = start(mode).await.unwrap();
+        let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+        let b = binding(remote).await;
+        assert!(
+            b.0.subjects.is_empty(),
+            "{mode:?} touched an opted-out binding"
+        );
+        h.shutdown().await.unwrap();
+    }
+}

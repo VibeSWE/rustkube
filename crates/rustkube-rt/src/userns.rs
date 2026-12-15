@@ -151,15 +151,24 @@ pub fn open_trusted_proc_task() -> io::Result<OwnedFd> {
             format!("open trusted /proc/thread-self: {e}"),
         )
     })?;
-    #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
-    let f_type = rustix::fs::fstatfs(&fd)?.f_type as i64;
-    if f_type != PROC_SUPER_MAGIC {
+    if !fd_is_procfs(fd.as_fd())? {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "trusted /proc/thread-self is not on procfs",
         ));
     }
     Ok(fd)
+}
+
+/// `true` when `fd` lives on procfs (`fstatfs` `PROC_SUPER_MAGIC`).
+/// Raw syscall only: heap-free and async-signal-safe.
+///
+/// # Errors
+/// `fstatfs` errno.
+pub fn fd_is_procfs(fd: rustix::fd::BorrowedFd<'_>) -> rustix::io::Result<bool> {
+    #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
+    let f_type = rustix::fs::fstatfs(fd)?.f_type as i64;
+    Ok(f_type == PROC_SUPER_MAGIC)
 }
 
 /// Reads `name` (e.g. `uid_map`) relative to a trusted procfs task handle

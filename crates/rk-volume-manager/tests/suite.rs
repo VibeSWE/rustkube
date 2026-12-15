@@ -197,13 +197,13 @@ fn pv(driver: &str, handle: &str) -> VolumeSpec {
         volume_attributes: Some(BTreeMap::from([("tier".into(), "gold".into())])),
         ..CSIPersistentVolumeSource::default()
     };
-    VolumeSpec::Csi(CsiVolumeSpec::from_persistent_volume(
+    VolumeSpec::Csi(Box::new(CsiVolumeSpec::from_persistent_volume(
         &format!("pv-{handle}"),
         &src,
         AccessModeKind::MultiNodeMultiWriter,
         &["noatime".to_owned()],
         false,
-    ))
+    )))
 }
 
 fn pod(uid: &str) -> PodVolumes {
@@ -1353,7 +1353,7 @@ async fn per_pod_publish_settings_are_never_overwritten() {
         c.read_only = read_only;
         c.publish_secrets = BTreeMap::from([("token".to_owned(), secret.to_owned())]);
         c.publish_context = BTreeMap::from([("pod".to_owned(), secret.to_owned())]);
-        VolumeSpec::Csi(c)
+        VolumeSpec::Csi(Box::new(c))
     };
     // Both pods are admitted before any publish runs (the stage is slow).
     d.inject(NODE_STAGE_VOLUME, Fault::Delay(Duration::from_millis(300)));
@@ -1456,7 +1456,7 @@ async fn crash_before_fs_group_completes_local_setup_before_published() {
     let p = uid("p");
     let mut c = csi_spec("fsg.csi", "h", "pv-fsg");
     c.fs_type = "ext4".into();
-    let mut spec = pod("p").with_volume("data", VolumeSpec::Csi(c));
+    let mut spec = pod("p").with_volume("data", VolumeSpec::Csi(Box::new(c)));
     spec.fs_group = Some(gid);
 
     d.inject(NODE_PUBLISH_VOLUME, Fault::ApplyThenHang);
@@ -1611,7 +1611,7 @@ async fn stock_kubelet_pv_named_directory_with_pod_alias() {
     assert_eq!(report.uncertain_publications, 1, "{report:?}");
     assert_eq!(report.leaked_mounts, vec![target.clone()], "{report:?}");
     assert_eq!(report.unresolved_mounts, vec![target.clone()], "{report:?}");
-    let spec = VolumeSpec::Csi(csi_spec("stock.csi", "h-123", "pvc-123"));
+    let spec = VolumeSpec::Csi(Box::new(csi_spec("stock.csi", "h-123", "pvc-123")));
     mgr.add_pod(&pod("web-0").with_volume("app-data", spec))
         .unwrap();
     mgr.mark_desired_state_populated();
@@ -2115,8 +2115,11 @@ async fn reconstructed_alias_publication_is_never_overwritten() {
         .unwrap();
     let report = mgr.reconstruct().await.unwrap();
     assert_eq!(report.published, 1, "{report:?}");
-    mgr.add_pod(&pod("p").with_volume("v", VolumeSpec::Csi(csi_spec("al.csi", "h", "pv-h"))))
-        .unwrap();
+    mgr.add_pod(&pod("p").with_volume(
+        "v",
+        VolumeSpec::Csi(Box::new(csi_spec("al.csi", "h", "pv-h"))),
+    ))
+    .unwrap();
     // Not populated yet: the alias publication is neither overwritten nor
     // mistaken for the desired (PV-named) target.
     let err = mgr
@@ -2258,7 +2261,10 @@ async fn pending_journal_on_live_mount_keeps_unattributed_hold_across_restart() 
     let backend = in_process(&[&d]);
     let p = uid("p");
     let wants = |handle: &str| {
-        pod("p").with_volume("v", VolumeSpec::Csi(csi_spec("pj.csi", handle, "pv-x")))
+        pod("p").with_volume(
+            "v",
+            VolumeSpec::Csi(Box::new(csi_spec("pj.csi", handle, "pv-x"))),
+        )
     };
     {
         let mgr1 = manager(&root, backend.clone(), &mounts);
@@ -2361,8 +2367,7 @@ async fn rescan_after_unreadable_pod_dir_adopts_and_unpublishes_deleted_pod_moun
     let target = paths.csi_publish_target(&o, "pv-b");
     // Transient I/O error: `volumes` cannot be enumerated (ENOTDIR,
     // independent of privileges); the publication is still mounted.
-    std::fs::rename(&vols, &hidden).unwrap();
-    std::fs::write(&vols, b"").unwrap();
+    assert_eq!(hide_dir(&vols), hidden);
 
     let mgr2 = manager(&root, backend.clone(), &mounts);
     let report = mgr2.reconstruct().await.unwrap();
@@ -2383,8 +2388,7 @@ async fn rescan_after_unreadable_pod_dir_adopts_and_unpublishes_deleted_pod_moun
     assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 0);
     assert!(!mgr2.is_pod_unmounted(&o));
     // The directory becomes readable again: the re-scan adopts the journal.
-    std::fs::remove_file(&vols).unwrap();
-    std::fs::rename(&hidden, &vols).unwrap();
+    unhide_dir(&vols, &hidden);
     assert!(
         mgr2.wait_for_pod_volumes_torn_down(&o, T).await,
         "adopted publication unpublished and stage released: {:?}",
@@ -2416,8 +2420,11 @@ async fn reconstructed_duplicate_alias_and_pv_dirs_both_unpublish_before_unstage
     let p = uid("p");
     {
         let mgr1 = manager(&root, backend.clone(), &mounts);
-        mgr1.add_pod(&pod("p").with_volume("v", VolumeSpec::Csi(csi_spec("dp.csi", "h", "pv-h"))))
-            .unwrap();
+        mgr1.add_pod(&pod("p").with_volume(
+            "v",
+            VolumeSpec::Csi(Box::new(csi_spec("dp.csi", "h", "pv-h"))),
+        ))
+        .unwrap();
         mgr1.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
     }
     let paths = canonical_paths(&root);
@@ -2652,8 +2659,7 @@ async fn reconciler_rescans_unreadable_dir_and_unpublishes_deleted_pod_without_u
     let target_o = paths.csi_publish_target(&o, "pv-b");
     let target_s = paths.csi_publish_target(&s, "pv-b");
     // Transient I/O error (ENOTDIR, independent of privileges).
-    std::fs::rename(&vols, &hidden).unwrap();
-    std::fs::write(&vols, b"").unwrap();
+    assert_eq!(hide_dir(&vols), hidden);
 
     let mgr2 = manager(&root, backend.clone(), &mounts);
     let report = mgr2.reconstruct().await.unwrap();
@@ -2669,8 +2675,7 @@ async fn reconciler_rescans_unreadable_dir_and_unpublishes_deleted_pod_without_u
     assert!(mgr2.unresolved_mounts().contains(&vols));
     // Access recovers: no unstage is ever planned (`s` keeps the stage), yet
     // the re-scanner adopts and unpublishes `o`'s publication.
-    std::fs::remove_file(&vols).unwrap();
-    std::fs::rename(&hidden, &vols).unwrap();
+    unhide_dir(&vols, &hidden);
     assert!(
         mgr2.wait_for_pod_volumes_torn_down(&o, T).await,
         "hidden publication adopted and unpublished: {:?}",
@@ -2987,21 +2992,52 @@ async fn concurrent_sibling_volume_sync_always_fsyncs_shared_parent_after_mkdir(
 
 // ------------------------------------------------------------------ Astra 6.2 R5 regressions
 
+/// Atomically swaps the entries at `a` and `b` (`renameat2(RENAME_EXCHANGE)`).
+///
+/// `hide_dir` / `unhide_dir` must never leave `dir` missing, not even
+/// briefly: the hold re-scanner reads a missing directory as readable and
+/// empty (`read_dir_names` maps `NotFound` to `Ok(vec![])`), resolves the
+/// hold without adopting anything, and never re-scans it. A
+/// remove-then-rename swap leaves exactly that window, and under CPU load a
+/// re-scan tick landed in it (flaky
+/// `rescan_adopts_readable_pod_while_retaining_unreadable_sibling_hold`).
+///
+/// Filesystems without `RENAME_EXCHANGE` (`EINVAL`, e.g. FUSE test venues)
+/// fall back to a three-rename swap: non-atomic (the old, rarely racy
+/// behaviour) but never a false red.
+fn exchange(a: &Path, b: &Path) {
+    use rk_mount::rustix::fs::{CWD, RenameFlags, renameat_with};
+    use rk_mount::rustix::io::Errno;
+    match renameat_with(CWD, a, CWD, b, RenameFlags::EXCHANGE) {
+        Ok(()) => {}
+        Err(Errno::INVAL) => {
+            let tmp =
+                a.with_file_name(format!("{}.swap", a.file_name().unwrap().to_str().unwrap()));
+            std::fs::rename(a, &tmp).unwrap();
+            std::fs::rename(b, a).unwrap();
+            std::fs::rename(&tmp, b).unwrap();
+        }
+        Err(e) => panic!("renameat2(RENAME_EXCHANGE) {}: {e}", a.display()),
+    }
+}
+
 /// Turns `dir` into a regular file (`ENOTDIR` on enumeration, independent
-/// of privileges), stashing the real directory at `<dir>.hidden`.
+/// of privileges), stashing the real directory at `<dir>.hidden`. `dir` is
+/// a directory or a file at every instant, never missing.
 fn hide_dir(dir: &Path) -> PathBuf {
     let hidden = dir.with_file_name(format!(
         "{}.hidden",
         dir.file_name().unwrap().to_str().unwrap()
     ));
-    std::fs::rename(dir, &hidden).unwrap();
-    std::fs::write(dir, b"").unwrap();
+    std::fs::write(&hidden, b"").unwrap();
+    exchange(dir, &hidden);
     hidden
 }
 
+/// Inverse of [`hide_dir`], equally atomic for anyone reading `dir`.
 fn unhide_dir(dir: &Path, hidden: &Path) {
-    std::fs::remove_file(dir).unwrap();
-    std::fs::rename(hidden, dir).unwrap();
+    exchange(dir, hidden);
+    std::fs::remove_file(hidden).unwrap();
 }
 
 /// [R5 P1-1] `pods/` was unreadable at startup and recovers while
@@ -3937,6 +3973,116 @@ async fn clearing_mount_hold_under_publishing_intent_retains_pending_orphan() {
     wait_until("holds cleared", || mgr.unresolved_mounts().is_empty()).await;
 }
 
+#[tokio::test]
+async fn csi_requires_republish_republishes_on_spec_change_and_ephemeral_skips_stage() {
+    let dir = tempfile::tempdir().unwrap();
+    let mounts = FakeMounts::default();
+    let drv = driver("repub.csi.example.com", true, &mounts);
+    let mgr = manager(dir.path(), in_process(&[&drv]), &mounts);
+
+    let p = uid("pod-repub-1");
+    let mut spec = csi_spec("repub.csi.example.com", "vol-tok", "pv-tok");
+    spec.requires_republish = true;
+    spec.republish_generation = 0;
+    spec.volume_attributes
+        .insert("pv-attr".to_owned(), "shared-val".to_owned());
+    spec.publish_attributes.insert(
+        "csi.storage.k8s.io/pod.uid".to_owned(),
+        "pod-repub-1".to_owned(),
+    );
+    spec.publish_attributes.insert(
+        "csi.storage.k8s.io/serviceAccount.tokens".to_owned(),
+        "{\"aud\":{\"token\":\"sentinel-tok-1\"}}".to_owned(),
+    );
+    // Debug must redact token material and secrets.
+    spec.publish_secrets
+        .insert("secret-key".to_owned(), "super-secret-val".to_owned());
+    let dbg = format!("{spec:?}");
+    assert!(
+        !dbg.contains("sentinel-tok-1"),
+        "token leaked in Debug: {dbg}"
+    );
+    assert!(
+        !dbg.contains("super-secret-val"),
+        "publish secret leaked in Debug: {dbg}"
+    );
+
+    mgr.add_pod(&pod("pod-repub-1").with_volume("data", VolumeSpec::Csi(Box::new(spec.clone()))))
+        .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    assert_eq!(drv.call_count(NODE_STAGE_VOLUME), 1);
+    assert_eq!(drv.call_count(NODE_PUBLISH_VOLUME), 1);
+
+    // Periodic refresh with identical attributes/tokens but incremented
+    // republish_generation must trigger another NodePublishVolume without
+    // re-staging, and wait_for_pod_volumes_mounted must wait for it.
+    let mut periodic = spec.clone();
+    periodic.republish_generation = 1;
+    mgr.add_pod(&pod("pod-repub-1").with_volume("data", VolumeSpec::Csi(Box::new(periodic))))
+        .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    assert_eq!(drv.call_count(NODE_STAGE_VOLUME), 1);
+    assert_eq!(drv.call_count(NODE_PUBLISH_VOLUME), 2);
+
+    // A second pod sharing the staged PV gets its own publish_attributes
+    // without triggering a second NodeStageVolume.
+    let p2 = uid("pod-repub-2");
+    let mut spec2 = csi_spec("repub.csi.example.com", "vol-tok", "pv-tok");
+    spec2
+        .volume_attributes
+        .insert("pv-attr".to_owned(), "shared-val".to_owned());
+    spec2.publish_attributes.insert(
+        "csi.storage.k8s.io/pod.uid".to_owned(),
+        "pod-repub-2".to_owned(),
+    );
+    mgr.add_pod(&pod("pod-repub-2").with_volume("data", VolumeSpec::Csi(Box::new(spec2))))
+        .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p2, T).await.unwrap();
+    assert_eq!(drv.call_count(NODE_STAGE_VOLUME), 1);
+    assert_eq!(drv.call_count(NODE_PUBLISH_VOLUME), 3);
+
+    // Verify pod_volume_paths returns all desired paths in one pass.
+    let all_paths = mgr.pod_volume_paths(&p);
+    assert!(all_paths.contains_key("data"));
+
+    // Inline ephemeral CSI volume: never stages even though driver has
+    // STAGE_UNSTAGE_VOLUME, and never appears in csi_volumes_in_use().
+    let ep_uid = uid("pod-inline-1");
+    let ep_spec = CsiVolumeSpec::from_inline(
+        &rk_api_core::CSIVolumeSource {
+            driver: "repub.csi.example.com".to_owned(),
+            read_only: Some(true),
+            volume_attributes: Some(BTreeMap::from([("k".to_owned(), "v".to_owned())])),
+            ..Default::default()
+        },
+        &ep_uid,
+        "ephem",
+    );
+    mgr.add_pod(&pod("pod-inline-1").with_volume("ephem", VolumeSpec::Csi(Box::new(ep_spec))))
+        .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&ep_uid, T).await.unwrap();
+    assert_eq!(
+        drv.call_count(NODE_STAGE_VOLUME),
+        1,
+        "inline ephemeral volume must never invoke NodeStageVolume"
+    );
+    assert_eq!(drv.call_count(NODE_PUBLISH_VOLUME), 4);
+    let in_use = mgr.csi_volumes_in_use();
+    assert_eq!(
+        in_use.len(),
+        1,
+        "only persistent PV should be in_use: {in_use:?}"
+    );
+    assert!(in_use[0].contains("vol-tok"));
+
+    mgr.remove_pod(&ep_uid);
+    assert!(mgr.wait_for_pod_volumes_torn_down(&ep_uid, T).await);
+    mgr.remove_pod(&p2);
+    assert!(mgr.wait_for_pod_volumes_torn_down(&p2, T).await);
+    mgr.remove_pod(&p);
+    assert!(mgr.wait_for_pod_volumes_torn_down(&p, T).await);
+}
+
 // ------------------------------------------------------------------ alloc probes
 
 /// `CountingAlloc` probes. Counting is thread-isolated via `const`-initialised
@@ -4065,7 +4211,6 @@ mod alloc_probe {
     /// Probe: allocations of one full `/proc/self/mountinfo` parse (done
     /// for every built-in teardown, unpublish, unstage and hold re-scan).
     #[test]
-    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn mountinfo_parse_alloc_probe() {
         const LINES: usize = 512;
         let raw = mountinfo_fixture(LINES);
@@ -4081,12 +4226,12 @@ mod alloc_probe {
         assert_eq!(table.entries()[1].mount_options, "rw,noatime");
         drop(table);
 
-        const MOUNTINFO_PARSE_ALLOC_BYTES_BUDGET: usize = usize::MAX; // owner pins after measuring
+        const MOUNTINFO_PARSE_ALLOC_BYTES_BUDGET: usize = 270_897;
         assert!(
             bytes <= MOUNTINFO_PARSE_ALLOC_BYTES_BUDGET,
             "MOUNTINFO_PARSE_ALLOC_BYTES measured {bytes}"
         );
-        const MOUNTINFO_PARSE_ALLOC_BUDGET: usize = usize::MAX; // owner pins after measuring
+        const MOUNTINFO_PARSE_ALLOC_BUDGET: usize = 4_147;
         assert!(
             calls <= MOUNTINFO_PARSE_ALLOC_BUDGET,
             "MOUNTINFO_PARSE_ALLOC measured {calls}"

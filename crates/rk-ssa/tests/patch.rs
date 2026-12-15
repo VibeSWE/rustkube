@@ -3251,7 +3251,6 @@ mod ssa_perf {
     /// HPA-style replicas bump by a plain PUT echoing the live managed
     /// fields, values carrying `metadata.managedFields` like the apiserver's.
     #[test]
-    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn probe_track_update_allocs() {
         let (live, mf) = deploy_fixture();
         let mut new = live.clone();
@@ -3271,7 +3270,7 @@ mod ssa_perf {
         let n = allocs_of(|| {
             black_box(smd::track_update(&t, black_box(&input)));
         });
-        const TRACK_UPDATE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        const TRACK_UPDATE_ALLOCS_BUDGET: usize = 1_019;
         assert!(
             n <= TRACK_UPDATE_ALLOCS_BUDGET,
             "TRACK_UPDATE_ALLOCS measured {n}"
@@ -3281,7 +3280,6 @@ mod ssa_perf {
     /// Allocations of a steady-state re-apply of an unchanged configuration
     /// (the prune pass runs: the manager applied before).
     #[test]
-    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn probe_apply_reapply_allocs() {
         let (live, mf) = deploy_fixture();
         let config = deploy_config(DEPLOY_SPEC);
@@ -3292,7 +3290,7 @@ mod ssa_perf {
         let n = allocs_of(|| {
             black_box(smd::apply(&t, black_box(&live), &mf, &config, false).is_ok());
         });
-        const APPLY_REAPPLY_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        const APPLY_REAPPLY_ALLOCS_BUDGET: usize = 5_994;
         assert!(
             n <= APPLY_REAPPLY_ALLOCS_BUDGET,
             "APPLY_REAPPLY_ALLOCS measured {n}"
@@ -3302,7 +3300,6 @@ mod ssa_perf {
     /// Allocations of decoding and re-encoding every `FieldsV1` of the
     /// fixture (the per-write `managedFields` round trip).
     #[test]
-    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn probe_fields_v1_round_trip_allocs() {
         let (_, mf) = deploy_fixture();
         let raws: Vec<&[u8]> = mf
@@ -3316,7 +3313,7 @@ mod ssa_perf {
                 black_box(s.to_fields_v1());
             }
         });
-        const FIELDS_V1_ROUND_TRIP_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        const FIELDS_V1_ROUND_TRIP_ALLOCS_BUDGET: usize = 367;
         assert!(
             n <= FIELDS_V1_ROUND_TRIP_ALLOCS_BUDGET,
             "FIELDS_V1_ROUND_TRIP_ALLOCS measured {n}"
@@ -3325,14 +3322,13 @@ mod ssa_perf {
 
     /// Allocations of `ToFieldSet` over the fixture deployment.
     #[test]
-    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn probe_field_set_allocs() {
         let (live, _) = deploy_fixture();
         let d = desc::<Deployment>();
         let n = allocs_of(|| {
             black_box(smd::field_set(d, black_box(&live)));
         });
-        const FIELD_SET_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        const FIELD_SET_ALLOCS_BUDGET: usize = 387;
         assert!(
             n <= FIELD_SET_ALLOCS_BUDGET,
             "FIELD_SET_ALLOCS measured {n}"

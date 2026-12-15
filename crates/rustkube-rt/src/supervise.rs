@@ -58,6 +58,25 @@ pub type ApiErr = (ErrorCode, String);
 
 #[cold]
 #[inline(never)]
+/// F-293: a container whose journal record this rt could not fully read
+/// ([`crate::journal::State::unreadable_containers`]) is never started or
+/// exec'd: its spec holds only what decoded, so its security settings
+/// (privileged, procMount, AppArmor, ...) are unknown.
+pub(crate) fn refuse_unreadable(
+    st: &crate::journal::State,
+    id: &ContainerId,
+) -> Result<(), ApiErr> {
+    match st.container_unreadable(id) {
+        None => Ok(()),
+        Some(why) => Err(api_err(
+            ErrorCode::FailedPrecondition,
+            format!(
+                "container journal record is unreadable by this rt ({why}): refusing to run it"
+            ),
+        )),
+    }
+}
+
 pub(crate) fn api_err(code: ErrorCode, msg: impl Into<String>) -> ApiErr {
     (code, msg.into())
 }
@@ -375,6 +394,9 @@ pub fn launch_spec(
         caps: full.then_some(spec.capabilities),
         privileged: spec.privileged && full,
         unmasked_proc_mount: spec.unmasked_proc_mount && full,
+        // F-286: never filtered by `full` — the launcher refuses a profile
+        // outside `--isolation full` instead of dropping it (fail-closed).
+        apparmor_profile: spec.apparmor_profile.clone(),
         env: spec.env.iter().map(OsString::from).collect(),
         volume_root: None,
         volume_root_ident: None,
@@ -413,10 +435,71 @@ pub fn launch_spec(
                 spec.seccomp_profile,
                 crate::api::SeccompProfile::RuntimeDefault
             ),
+        // Only the launcher sets it, for `init` (F-298(a)).
+        devcg_attached: false,
+        devices: if full {
+            spec.devices
+                .iter()
+                .map(|d| crate::launch::LaunchDevice {
+                    container_path: PathBuf::from(&d.container_path),
+                    access: d.access,
+                    block: d.kind == crate::api::DeviceKind::Block,
+                    major: d.major,
+                    minor: d.minor,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
     }
 }
 
 impl Rt {
+    /// F-300: dups of the device fds passed at create, each still the node
+    /// rt journaled for it. Fails loud, never re-opens a path: the fds are
+    /// gone after an rt restart between create and start, and a node whose
+    /// type or numbers changed is not the granted one.
+    fn device_fds_for_start(
+        &self,
+        id: &ContainerId,
+        spec: &ContainerSpec,
+    ) -> Result<Vec<OwnedFd>, ApiErr> {
+        if spec.devices.is_empty() || self.cfg.isolation != Isolation::Full {
+            return Ok(Vec::new());
+        }
+        let stored = self
+            .pending_device_fds
+            .get(id)
+            .filter(|v| v.len() == spec.devices.len())
+            .ok_or_else(|| {
+                api_err(
+                    ErrorCode::FailedPrecondition,
+                    "passed device fd unavailable (container created before runtime restart): recreate container",
+                )
+            })?;
+        let mut out = Vec::with_capacity(stored.len());
+        for (d, fd) in spec.devices.iter().zip(stored) {
+            let want = (d.kind == crate::api::DeviceKind::Block, d.major, d.minor);
+            let got = launch::stat_device_fd(fd.as_fd())
+                .map_err(|e| api_err(ErrorCode::FailedPrecondition, e.to_string()))?;
+            if d.kind == crate::api::DeviceKind::Unresolved || got != want {
+                return Err(api_err(
+                    ErrorCode::FailedPrecondition,
+                    format!(
+                        "device {}: the passed node is not the one granted at create: recreate container",
+                        d.container_path
+                    ),
+                ));
+            }
+            out.push(
+                fd.try_clone().map_err(|e| {
+                    api_err(ErrorCode::Internal, format!("dup passed device fd: {e}"))
+                })?,
+            );
+        }
+        Ok(out)
+    }
+
     pub(crate) fn live_index(&self, id: &ContainerId) -> Option<usize> {
         self.by_id.get(id).copied()
     }
@@ -1342,7 +1425,7 @@ impl Rt {
         emit!(
             "RK rt launch_rolled_back id={id} reason={why} payload_exited={exited:?} cgroup_leaf={leaf}"
         );
-        self.pending_mount_fds.remove(&id);
+        self.drop_pending_fds(&id);
         let exit = pleg::classify_exit(
             WaitStatus::Exited(START_FAILED_EXIT),
             ExitVia::Synthesized,
@@ -1426,6 +1509,7 @@ impl Rt {
                 "container is not in state Created",
             ));
         }
+        refuse_unreadable(self.journal.state(), &id)?;
         let spec = rec.spec.clone();
         // Astra R5 P1-1: never start into a leaf whose cleanup is still
         // parked (a background retry is about to `cgroup.kill` it): one
@@ -1495,8 +1579,10 @@ impl Rt {
             )
             .map_err(|e| api_err(ErrorCode::FailedPrecondition, e.to_string()))?;
             // Device nodes (no `nodev`): explicitly privileged, every
-            // capability, no user namespace — re-authorized at every start
-            // (also for a journal-recovered spec); the launcher checks again.
+            // capability, no user namespace — or non-privileged with the
+            // device program attached, which only `init` can confirm
+            // (F-298(a)) — re-authorized at every start (also for a
+            // journal-recovered spec); the launcher checks again.
             crate::launch::check_mount_devices(
                 m.devices,
                 spec.privileged,
@@ -1616,6 +1702,7 @@ impl Rt {
             };
             (vr, dups)
         };
+        let device_fds = self.device_fds_for_start(&id, &spec)?;
         let leaf = self.leaf_for(&pod, &id);
         if let Some(l) = &leaf {
             let pod_dir = l.parent().map(PathBuf::from).unwrap_or_default();
@@ -1704,6 +1791,12 @@ impl Rt {
             }
         }
         drop(mount_fds);
+        if let Err(e) = launch::send_device_fds(ours.as_fd(), id, &device_fds) {
+            Self::abort_launcher(ours, child);
+            self.rollback(id, leaf.as_ref(), None, "device_handoff");
+            return Err(api_err(ErrorCode::Internal, format!("launch failed: {e}")));
+        }
+        drop(device_fds);
         if let Some((tpid, tpidfd)) = &target_pid_handoff {
             let handoff = Msg::for_id(launch::PID_TARGET_HANDOFF, id, *tpid);
             if let Err(e) = wire::send(&ours, &handoff, &[tpidfd.as_fd()]) {
@@ -1764,7 +1857,7 @@ impl Rt {
         if let Some(l) = self.slots.get_mut(i).and_then(Option::as_mut) {
             l.anchor_stdin = anchor_stdin;
         }
-        self.pending_mount_fds.remove(&id);
+        self.drop_pending_fds(&id);
         if let Err(e) = self.append(EventKind::ContainerStarted { id, pid: msg.pid }) {
             // Never committed: the launcher kills the payload; the adopted slot observes
             // that exit (journaled once the journal accepts writes) and drains.
@@ -1792,6 +1885,24 @@ impl Rt {
             ));
         }
         self.check_exit(i);
+        // F-301: a non-privileged leaf either got the device program or the
+        // host refused it (the launcher's WARN names why).
+        if self.cfg.isolation == Isolation::Full
+            && !spec.privileged
+            && msg.aux & crate::cgroup::applied::LEAF != 0
+        {
+            let attached = msg.aux & crate::cgroup::applied::DEVICES != 0;
+            self.set_devcg(
+                if attached {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "not attached to container {id} (see its launcher WARN)"
+                    ))
+                },
+                "launch",
+            );
+        }
         emit!(
             "RK rt started id={id} pid={} applied={} launch_us={} early_status={early:?}",
             msg.pid,
@@ -1865,6 +1976,7 @@ impl Rt {
         if argv.is_empty() {
             return Err(api_err(ErrorCode::InvalidArgument, "empty argv"));
         }
+        refuse_unreadable(self.journal.state(), &id)?;
         let l = self
             .live(&id)
             .filter(|l| l.phase == Phase::Running)
@@ -2344,6 +2456,63 @@ fn reap_launcher(
 mod tests {
     use super::*;
 
+    /// F-300: the device fds passed at create are the only source of a
+    /// device at start. Lost (rt restarted between create and start), or no
+    /// longer the node journaled at create: start fails loud with "recreate
+    /// container", never re-opening a path. `drop_pending_fds` (stop,
+    /// remove, rollback, pod teardown) closes them.
+    #[test]
+    fn device_fds_fail_loud_after_restart_or_a_changed_node() {
+        use crate::api::{DEVICE_ACCESS_READ, DeviceKind, DeviceSpec};
+        fn open(p: &str) -> OwnedFd {
+            rustix::fs::open(
+                p,
+                rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .unwrap()
+        }
+        let (mut rt, _peer, dir) = crate::rt::testkit::rt("devfds");
+        rt.cfg.isolation = Isolation::Full;
+        let id = ContainerId::new("c-dev").unwrap();
+        let spec = ContainerSpec {
+            id: Some(id),
+            devices: vec![DeviceSpec {
+                container_path: "/dev/fake0".into(),
+                access: DEVICE_ACCESS_READ,
+                kind: DeviceKind::Char,
+                major: 1,
+                minor: 3,
+            }],
+            ..ContainerSpec::default()
+        };
+        // An rt restart between create and start: nothing pending.
+        let (code, msg) = rt.device_fds_for_start(&id, &spec).unwrap_err();
+        assert_eq!(code, ErrorCode::FailedPrecondition);
+        assert!(
+            msg.contains("device fd unavailable") && msg.contains("recreate container"),
+            "{msg}"
+        );
+        // A node other than the journaled one (1:5, not 1:3).
+        rt.pending_device_fds.insert(id, vec![open("/dev/zero")]);
+        let (code, msg) = rt.device_fds_for_start(&id, &spec).unwrap_err();
+        assert_eq!(code, ErrorCode::FailedPrecondition);
+        assert!(
+            msg.contains("not the one granted") && msg.contains("recreate container"),
+            "{msg}"
+        );
+        // The granted node: one dup, the pending fd stays until start ends.
+        rt.pending_device_fds.insert(id, vec![open("/dev/null")]);
+        assert_eq!(rt.device_fds_for_start(&id, &spec).unwrap().len(), 1);
+        assert!(rt.pending_device_fds.contains_key(&id));
+        rt.drop_pending_fds(&id);
+        assert!(!rt.pending_device_fds.contains_key(&id));
+        // `--isolation none` never launches devices (validation refuses them).
+        rt.cfg.isolation = Isolation::None;
+        assert!(rt.device_fds_for_start(&id, &spec).unwrap().is_empty());
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
     /// The exec exit-status relay is selected by the same probe /
     /// `--exit-info fallback` result as the container path: never on a
     /// probe-validated 6.15+ kernel (the classic launcher and the client's
@@ -2356,7 +2525,6 @@ mod tests {
             assert!(exec_wants_relay(s), "{s:?}");
         }
     }
-
     fn tmpdir(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
             "rk-supervise-{tag}-{}-{}",

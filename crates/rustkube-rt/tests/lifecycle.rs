@@ -843,7 +843,10 @@ fn attach_upgrade_compatibility_both_orders() {
     rustix::io::ioctl_fionbio(&listener, false).unwrap();
     let srv = std::thread::spawn(move || {
         let mut writers = Vec::new();
-        for _ in 0..2 {
+        // The dropped AttachStreams is sent again once on a fresh
+        // connection (F-295: only the same rt dropping it twice predates
+        // it); the legacy Attach then follows on that third connection.
+        for _ in 0..3 {
             let Ok(conn) = rustix::net::accept(&listener) else {
                 break;
             };
@@ -856,6 +859,16 @@ fn attach_upgrade_compatibility_both_orders() {
                     break;
                 };
                 match req {
+                    Request::Version => {
+                        assert!(rustkube_rt::api::encode_frame(
+                            &mut wbuf,
+                            &Frame::Response {
+                                req_id,
+                                resp: old_rt_version(),
+                            },
+                        ));
+                        transport::send_frame(&conn, &wbuf, &[]).unwrap();
+                    }
                     Request::AttachStreams { .. } => {
                         // Old runtime rejects unknown op 17 by closing the socket.
                         break;
@@ -893,16 +906,43 @@ fn attach_upgrade_compatibility_both_orders() {
     println!("RK lifecycle attach_upgrade_compatibility_both_orders ok");
 }
 
+/// `Version` as every rt answers it (op 1 predates every other request):
+/// one fixed rt identity, so a request dropped twice is dropped by the same
+/// rt (F-295: only that predates the request; a changed `generation`/`pid`
+/// means the rt restarted under the client).
+fn old_rt_version() -> Response {
+    Response::Version {
+        api: rustkube_rt::api::API_VERSION_V1,
+        anchor_proto: 0,
+        generation: 1,
+        pid: 1,
+        exit_info: String::new(),
+        resource_update: false,
+    }
+}
+
 /// Requests a [`fake_rt`] saw, in order (their `Debug` form).
 type Seen = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 
 /// A scripted rt on its own socket for client-side contracts. Each decoded
-/// request is recorded, then `answer` returns `Some((resp, fds))` to reply or
+/// request is recorded; `Version` is answered with [`old_rt_version`] (a real
+/// rt always answers it), any other request goes to `answer`, which returns
+/// `Some((resp, fds))` to reply or
 /// `None` to drop the connection right there (an old rt rejecting an unknown
 /// op, or a transport failure after the request was sent). Connections are
 /// served one at a time; the thread exits once no client connects for 3 s.
 fn fake_rt(
     sock: &std::path::Path,
+    answer: impl FnMut(&Request) -> Option<(Response, Vec<std::os::fd::OwnedFd>)> + Send + 'static,
+) -> Seen {
+    fake_rt_with(sock, old_rt_version, answer)
+}
+
+/// [`fake_rt`] answering `Version` with `version()` (e.g. a new generation
+/// each time, for an rt that restarts on every dropped connection).
+fn fake_rt_with(
+    sock: &std::path::Path,
+    mut version: impl FnMut() -> Response + Send + 'static,
     mut answer: impl FnMut(&Request) -> Option<(Response, Vec<std::os::fd::OwnedFd>)> + Send + 'static,
 ) -> Seen {
     let listener = transport::listen(sock).unwrap();
@@ -932,7 +972,11 @@ fn fake_rt(
                     break;
                 };
                 log.lock().unwrap().push(format!("{req:?}"));
-                let Some((resp, fds)) = answer(&req) else {
+                let scripted = match req {
+                    Request::Version => Some((version(), Vec::new())),
+                    _ => answer(&req),
+                };
+                let Some((resp, fds)) = scripted else {
                     break;
                 };
                 assert!(rustkube_rt::api::encode_frame(
@@ -1436,6 +1480,201 @@ fn runtime_upgrade_accepts_legacy_allow_host_path_flag_as_noop() {
     println!("RK lifecycle runtime_upgrade_accepts_legacy_allow_host_path_flag_as_noop ok");
 }
 
+/// F-303: `Client::apparmor_localhost_support` against fake rts of each
+/// release (an answer of `None` drops the connection, as an rt that cannot
+/// decode the frame does) and against the real rt.
+fn apparmor_localhost_capability_probe() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let dir = common::private_tempdir("aa-cap");
+    let version = |generation: u32| Response::Version {
+        api: rustkube_rt::api::API_VERSION,
+        anchor_proto: 1,
+        generation,
+        pid: 4242,
+        exit_info: String::new(),
+        resource_update: true,
+    };
+    let refused = || Response::Error {
+        code: ErrorCode::InvalidArgument,
+        message: "id and pod_uid are required".to_owned(),
+    };
+
+    // rc11: knows neither `Capabilities` nor the AppArmor spec tag, and the
+    // same rt drops every resent probe: a definitive "predates".
+    let sock = dir.join("rc11.sock");
+    let seen = fake_rt(&sock, |_| None);
+    let mut c = Client::connect(&sock).unwrap();
+    assert!(!c.apparmor_localhost_support().unwrap());
+    assert_eq!(
+        count(&seen, "CreateContainer"),
+        2,
+        "{:?}",
+        seen.lock().unwrap()
+    );
+    drop(c);
+
+    // rc12: drops `Capabilities`, but decodes the tagged create and refuses
+    // it: applies `Localhost`.
+    let sock = dir.join("rc12.sock");
+    fake_rt(&sock, move |req| match req {
+        Request::CreateContainer(spec) => {
+            assert_eq!(spec.id, None, "the probe must never name a container");
+            assert_eq!(spec.pod_uid, None, "the probe must never name a pod");
+            Some((refused(), Vec::new()))
+        }
+        _ => None,
+    });
+    let mut c = Client::connect(&sock).unwrap();
+    assert!(c.apparmor_localhost_support().unwrap());
+    drop(c);
+
+    // An rt that restarts (new generation) on every drop: undecided, an
+    // error, never "predates".
+    let sock = dir.join("restarting.sock");
+    let generation = std::sync::Arc::new(AtomicU32::new(1));
+    fake_rt_with(
+        &sock,
+        move || version(generation.fetch_add(1, Ordering::SeqCst)),
+        |_| None,
+    );
+    let mut c = Client::connect(&sock).unwrap();
+    assert!(c.apparmor_localhost_support().is_err());
+    drop(c);
+
+    // This rt says so explicitly, and the probe never creates anything.
+    let s = stack("aa-cap", &[]);
+    let mut c = s.client();
+    assert!(c.apparmor_localhost_support().unwrap());
+    let e = c
+        .create_container(rustkube_rt::client::apparmor_probe_spec())
+        .unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}");
+    assert!(c.list_containers(None).unwrap().is_empty());
+}
+
+/// F-301: `Client::device_cgroup_support` reads [`CAP_DEVICE_CGROUP`]; an rt
+/// that predates `Capabilities` (drops it) predates F-301: `false`. The
+/// lifecycle rt runs `--isolation none` (no leaf, no program): `false`.
+///
+/// [`CAP_DEVICE_CGROUP`]: rustkube_rt::api::CAP_DEVICE_CGROUP
+fn device_cgroup_capability() {
+    let dir = common::private_tempdir("devcg-cap");
+    fn caps(
+        bits: u64,
+    ) -> impl FnMut(&Request) -> Option<(Response, Vec<std::os::fd::OwnedFd>)> + Send + 'static
+    {
+        move |req| match req {
+            Request::Capabilities => Some((Response::Capabilities { bits }, Vec::new())),
+            _ => None,
+        }
+    }
+    let sock = dir.join("attaches.sock");
+    fake_rt(&sock, caps(rustkube_rt::api::CAP_DEVICE_CGROUP | 1));
+    let mut c = Client::connect(&sock).unwrap();
+    assert!(c.device_cgroup_support().unwrap());
+    drop(c);
+    let sock = dir.join("refused.sock");
+    fake_rt(&sock, caps(rustkube_rt::api::CAP_APPARMOR_LOCALHOST));
+    let mut c = Client::connect(&sock).unwrap();
+    assert!(!c.device_cgroup_support().unwrap());
+    drop(c);
+    let sock = dir.join("rc12.sock");
+    fake_rt(&sock, |_| None);
+    let mut c = Client::connect(&sock).unwrap();
+    assert!(!c.device_cgroup_support().unwrap());
+    drop(c);
+    let s = stack("devcg-cap", &[]);
+    let mut c = s.client();
+    assert!(
+        !c.device_cgroup_support().unwrap(),
+        "--isolation none attaches nothing"
+    );
+}
+
+/// F-300: `Client::device_mappings_support` is `true` only for an rt that
+/// answers `Capabilities` with [`rustkube_rt::api::CAP_DEVICE_MAPPINGS`]:
+/// an rt that predates the op (the same rt drops the resent request), one
+/// that answers without the bit or `Unsupported` is `false`, and an rt that
+/// restarts on every drop is undecided (an error, never "creates devices").
+fn device_mappings_capability_probe() {
+    use rustkube_rt::api::{CAP_APPARMOR_LOCALHOST, CAP_DEVICE_CGROUP, CAP_DEVICE_MAPPINGS};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let dir = common::private_tempdir("dev-cap");
+    let sock = dir.join("predates.sock");
+    fake_rt(&sock, |_| None);
+    let mut c = Client::connect(&sock).unwrap();
+    assert!(!c.device_mappings_support().unwrap());
+    drop(c);
+    for (name, resp, want) in [
+        (
+            "rc13",
+            Response::Capabilities {
+                bits: CAP_APPARMOR_LOCALHOST,
+            },
+            false,
+        ),
+        (
+            "unsupported",
+            Response::Error {
+                code: ErrorCode::Unsupported,
+                message: "unknown request".to_owned(),
+            },
+            false,
+        ),
+        (
+            "cgroup_only",
+            Response::Capabilities {
+                bits: CAP_APPARMOR_LOCALHOST | CAP_DEVICE_CGROUP,
+            },
+            false,
+        ),
+        (
+            "both",
+            Response::Capabilities {
+                bits: CAP_APPARMOR_LOCALHOST | CAP_DEVICE_CGROUP | CAP_DEVICE_MAPPINGS,
+            },
+            true,
+        ),
+        (
+            "devices",
+            Response::Capabilities {
+                bits: CAP_APPARMOR_LOCALHOST | CAP_DEVICE_MAPPINGS,
+            },
+            true,
+        ),
+    ] {
+        let sock = dir.join(format!("{name}.sock"));
+        fake_rt(&sock, move |req| match req {
+            Request::Capabilities => Some((resp.clone(), Vec::new())),
+            _ => None,
+        });
+        let mut c = Client::connect(&sock).unwrap();
+        assert_eq!(c.device_mappings_support().unwrap(), want, "{name}");
+        drop(c);
+    }
+    let sock = dir.join("restarting.sock");
+    let generation = std::sync::Arc::new(AtomicU32::new(1));
+    fake_rt_with(
+        &sock,
+        move || Response::Version {
+            api: rustkube_rt::api::API_VERSION,
+            anchor_proto: 1,
+            generation: generation.fetch_add(1, Ordering::SeqCst),
+            pid: 4242,
+            exit_info: String::new(),
+            resource_update: true,
+        },
+        |_| None,
+    );
+    let mut c = Client::connect(&sock).unwrap();
+    assert!(c.device_mappings_support().is_err());
+    drop(c);
+    // The real rt answers definitively.
+    let s = stack("dev-cap", &[]);
+    let mut c = s.client();
+    assert!(!c.device_mappings_support().unwrap(), "--isolation none");
+}
+
 fn main() -> ExitCode {
     if let Some(code) = common::maybe_run_anchor() {
         return code;
@@ -1454,6 +1693,15 @@ fn main() -> ExitCode {
             exec_exit_code_forced_fallback,
         ),
         ("crash_recovery_and_replay", crash_recovery_and_replay),
+        (
+            "apparmor_localhost_capability_probe",
+            apparmor_localhost_capability_probe,
+        ),
+        (
+            "device_mappings_capability_probe",
+            device_mappings_capability_probe,
+        ),
+        ("device_cgroup_capability", device_cgroup_capability),
         ("log_rotation", log_rotation),
         ("near_max_frame_create", near_max_frame_create),
         ("id_reuse_after_drain", id_reuse_after_drain),

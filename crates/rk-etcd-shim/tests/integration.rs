@@ -5119,7 +5119,6 @@ fn kv_probe_entries() -> Vec<rk_store_api::KvEntry> {
 /// shared `Bytes` handle is not. Only entries with a non-empty value are counted,
 /// each converted twice (full, then `keys_only`): 3 buffers per entry.
 #[tokio::test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 async fn probe_entry_to_kv_buffer_copies() {
     let backend =
         rk_etcd_shim::EtcdBackend::new(Arc::new(MvccCacher::new()), ShimConfig::default());
@@ -5142,9 +5141,9 @@ async fn probe_entry_to_kv_buffer_copies() {
             n += 1;
         }
     }
-    const ENTRY_TO_KV_COPIES_BUDGET: usize = usize::MAX; // owner pins after measuring
-    assert!(
-        n <= ENTRY_TO_KV_COPIES_BUDGET,
+    const ENTRY_TO_KV_COPIES_BUDGET: usize = 0;
+    assert_eq!(
+        n, ENTRY_TO_KV_COPIES_BUDGET,
         "ENTRY_TO_KV_COPIES measured {n}"
     );
 }

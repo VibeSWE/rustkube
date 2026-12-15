@@ -342,10 +342,11 @@ fn options_and_body_validation() {
             .unwrap()
             .starts_with("CreateOptions.meta.k8s.io")
     );
-    // Anchors / aliases / tags fail closed.
+    // Unknown aliases and custom tags fail closed (standard YAML 1.1 tags and
+    // bounded anchors/aliases are supported).
     for bad in [
-        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm\ndata: &d\n  a: b\nbinaryData: *d\n",
-        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: !!str cm\n",
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm\ndata:\n  a: *missing\n",
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: !custom cm\n",
     ] {
         let r = apply(&api, &format!("{CMS}/cm?fieldManager=m"), bad);
         assert_eq!(r.code, 400, "{}", r.body);
@@ -353,7 +354,9 @@ fn options_and_body_validation() {
             r.body["message"]
                 .as_str()
                 .unwrap()
-                .starts_with("error decoding YAML: ")
+                .starts_with("error decoding YAML: "),
+            "{}",
+            r.body
         );
     }
     // Wrong kind, unknown field, managedFields in the configuration.

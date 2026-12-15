@@ -587,7 +587,7 @@ def!(CRONJOBS, CronJobs, "batch", "v1", "cronjobs", "cronjob", "CronJob", "CronJ
 // ---- scheduling.k8s.io/v1 ----------------------------------------------------
 def!(PRIORITYCLASSES, PriorityClasses, "scheduling.k8s.io", "v1", "priorityclasses",
     "priorityclass", "PriorityClass", "PriorityClassList", ns = false,
-    prefix = "/registry/priorityclasses/", sub = 0, gen = false, ret = false, cou = false,
+    prefix = "/registry/priorityclasses/", sub = 0, gen = true, ret = false, cou = false,
     uu = true, ttl = 0, short = ["pc"], fields = []);
 
 // ---- certificates.k8s.io/v1 --------------------------------------------------

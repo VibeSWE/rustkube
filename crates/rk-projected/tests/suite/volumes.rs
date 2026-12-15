@@ -8,7 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use crate::common::{self, TempDir, privileged};
 use rk_mount::rustix::fs as rfs;
 use rk_projected::{
-    AtomicWriter, EmptyDirMedium, Error, FileProjection, HostPathType, Payload,
+    AtomicWriter, EmptyDirMedium, Error, FileProjection, HostPathType, Payload, empty_dir_mode,
     host_path_mount_attrs, prepare_host_path, setup_empty_dir, setup_memory_backed_dir,
 };
 
@@ -21,6 +21,20 @@ fn fs_type(path: &std::path::Path) -> i64 {
 
 fn mode(path: &std::path::Path) -> u32 {
     std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+/// Upstream: a disk `emptyDir` is `0777`, a memory one is a tmpfs mounted
+/// without `mode=`, i.e. `1777` (the `EmptyDir volumes when FSGroup is
+/// specified` e2e specs expect `dgtrwxrwxrwx` on it after fsGroup).
+#[test]
+fn empty_dir_root_mode_follows_the_medium() {
+    assert_eq!(empty_dir_mode(EmptyDirMedium::Disk), 0o777);
+    assert_eq!(
+        empty_dir_mode(EmptyDirMedium::Memory {
+            size_limit_bytes: None
+        }),
+        0o1777
+    );
 }
 
 #[test]
@@ -59,7 +73,11 @@ fn empty_dir_memory_is_size_capped_tmpfs() {
     .unwrap();
     assert!(v.is_memory_backed());
     assert_eq!(fs_type(&t.join("scratch")), TMPFS_MAGIC);
-    assert_eq!(mode(&t.join("scratch")), 0o777);
+    assert_eq!(
+        mode(&t.join("scratch")),
+        0o1777,
+        "tmpfs emptyDir root keeps the tmpfs default 1777 (sticky)"
+    );
     let vfs = rfs::statvfs(t.join("scratch")).unwrap();
     assert_eq!(vfs.f_blocks * vfs.f_frsize, 2 << 20);
     assert!(

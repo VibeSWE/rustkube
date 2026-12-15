@@ -10,9 +10,11 @@
 #       `python3 -O` / `python3 -B -OO`: RK_PYTHON_FLAGS="-B -OO" run.sh --self-test
 #
 #   tools/dogfood-scheduler-on-k3s/run.sh [--bin-dir <dir>]
-#       Sandbox: the release `rustkube-server-single --fake-runtime --enable-agent-join`
+#       Sandbox: the shipped `rustkube-server-single --fake-runtime --enable-agent-join`
 #       with fixture Nodes in a private tempdir. Without --bin-dir (or
-#       RK_RELEASE_BIN_DIR) the release binaries are built first.
+#       RK_RELEASE_BIN_DIR) rustkube is built first with tools/lib/build-rk.sh
+#       (RK_BUILD_PROFILE, default gate -> target/gate/; release only for
+#       qualifying or measured runs).
 #
 #   tools/dogfood-scheduler-on-k3s/run.sh --bin-dir <dir> --kubeconfig <kc> --confirm-context <ctx> [--audit-log <file>]
 #       An EXISTING test cluster (e.g. a test-VM K3s), pinned to <ctx>. Creates
@@ -42,11 +44,7 @@ fi
 
 bin_dir="${RK_RELEASE_BIN_DIR:-}"
 if [[ -z "$bin_dir" ]]; then
-    echo "==> [dogfood-scheduler-on-k3s] building release rustkube + rustkube-server-single" >&2
-    (
-        cd "$repo_root"
-        cargo build --release --locked -p rustkube -p rustkube-server-single --bins
-    )
-    bin_dir="${CARGO_TARGET_DIR:-$repo_root/target}/release"
+    echo "==> [dogfood-scheduler-on-k3s] building rustkube (tools/lib/build-rk.sh, default profile gate)" >&2
+    bin_dir=$("$repo_root/tools/lib/build-rk.sh" --default-profile gate --repo-root "$repo_root")
 fi
 exec python3 "${py_flags[@]}" "${script_dir}/test_dogfood_scheduler.py" --bin-dir "$bin_dir" "$@"

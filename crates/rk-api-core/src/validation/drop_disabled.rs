@@ -58,7 +58,7 @@ pub fn drop_disabled_pod_spec_fields(spec: &mut PodSpec, old_spec: Option<&PodSp
     }
 
     // `GenericWorkload` (Beta, off at v1.37.3; `util.go:2129-2141`).
-    if !old_spec.is_some_and(|o| o.scheduling_group.is_some()) {
+    if old_spec.is_none_or(|o| o.scheduling_group.is_none()) {
         spec.scheduling_group = None;
     }
 
@@ -72,7 +72,7 @@ pub fn drop_disabled_pod_spec_fields(spec: &mut PodSpec, old_spec: Option<&PodSp
     }
 
     // `EvictionRequestAPI` (Alpha, off at v1.37.3; `util.go:2456-2468`).
-    if !old_spec.is_some_and(|o| !o.eviction_responders.is_empty()) {
+    if old_spec.is_none_or(|o| o.eviction_responders.is_empty()) {
         spec.eviction_responders.clear();
     }
 

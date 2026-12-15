@@ -30,7 +30,7 @@ use rk_api_meta::WellKnownRef;
 use rk_api_meta::schema::{FieldVisitor, Message, Value, ValueVisitor, WellKnown};
 use rk_api_meta::wellknown::{GO_ZERO_TIME_SECS, IntOrString, Quantity, Time};
 
-use super::{Field, Kind, Msg, NIL, Shape, quantity, spew_table};
+use super::{Field, Kind, Msg, NIL, Shape, SpewSink, quantity, spew_table};
 use super::{write_i64, write_int_or_string, write_time_secs};
 
 /// The typed walk cannot show its output equals the wire-JSON render.
@@ -43,27 +43,27 @@ type Typed = Result<(), Bail>;
 const MAX_RFC3339_SECS: i64 = 253_402_300_799;
 
 /// Appends `dump.ForHash(*template)` to `out`. On [`Bail`], `out` holds a
-/// partial render the caller must truncate.
-pub(super) fn render(template: &PodTemplateSpec, out: &mut String) -> Typed {
+/// partial render the caller must discard/truncate.
+pub(super) fn render<W: SpewSink + ?Sized>(template: &PodTemplateSpec, out: &mut W) -> Typed {
     out.push_str("(v1.PodTemplateSpec)");
     write_msg(out, &spew_table::CORE_V1_POD_TEMPLATE_SPEC, template)
 }
 
 /// A struct value: `{Name:(type)value ...}`.
-fn write_msg<M: Message>(out: &mut String, msg: &'static Msg, m: &M) -> Typed {
+fn write_msg<M: Message, W: SpewSink + ?Sized>(out: &mut W, msg: &'static Msg, m: &M) -> Typed {
     if usize::from(M::FIELD_COUNT) != msg.fields.len() {
         return Err(Bail);
     }
-    out.push('{');
+    out.push_ascii(b'{');
     for (i, f) in msg.fields.iter().enumerate() {
         if i > 0 {
-            out.push(' ');
+            out.push_ascii(b' ');
         }
         out.push_str(f.go);
-        out.push(':');
-        out.push('(');
+        out.push_ascii(b':');
+        out.push_ascii(b'(');
         out.push_str(f.go_type);
-        out.push(')');
+        out.push_ascii(b')');
         let idx = u8::try_from(i).map_err(|_e| Bail)?;
         let mut fr = FieldRender {
             out: &mut *out,
@@ -75,18 +75,18 @@ fn write_msg<M: Message>(out: &mut String, msg: &'static Msg, m: &M) -> Typed {
         }
         fr.res?;
     }
-    out.push('}');
+    out.push_ascii(b'}');
     Ok(())
 }
 
 /// Renders the visited field as `field` describes it.
-struct FieldRender<'o> {
-    out: &'o mut String,
+struct FieldRender<'o, W: SpewSink + ?Sized> {
+    out: &'o mut W,
     field: &'static Field,
     res: Typed,
 }
 
-impl FieldVisitor for FieldRender<'_> {
+impl<W: SpewSink + ?Sized> FieldVisitor for FieldRender<'_, W> {
     fn field<T: Value>(&mut self, _idx: u8, value: &T) {
         let f = self.field;
         self.res = if f.inline {
@@ -127,7 +127,12 @@ enum Mode {
     MapInner,
 }
 
-fn render_value<T: Value>(out: &mut String, kind: Kind, mode: Mode, value: &T) -> Typed {
+fn render_value<T: Value, W: SpewSink + ?Sized>(
+    out: &mut W,
+    kind: Kind,
+    mode: Mode,
+    value: &T,
+) -> Typed {
     let mut r = Render {
         out,
         kind,
@@ -140,14 +145,14 @@ fn render_value<T: Value>(out: &mut String, kind: Kind, mode: Mode, value: &T) -
 
 /// One value of spew kind `kind`; any storage the kind and mode do not
 /// expect leaves `res` at [`Bail`].
-struct Render<'o> {
-    out: &'o mut String,
+struct Render<'o, W: SpewSink + ?Sized> {
+    out: &'o mut W,
     kind: Kind,
     mode: Mode,
     res: Typed,
 }
 
-impl Render<'_> {
+impl<W: SpewSink + ?Sized> Render<'_, W> {
     fn bare(&self) -> bool {
         matches!(self.mode, Mode::Bare | Mode::Pointee)
     }
@@ -160,7 +165,7 @@ impl Render<'_> {
     }
 }
 
-impl ValueVisitor for Render<'_> {
+impl<W: SpewSink + ?Sized> ValueVisitor for Render<'_, W> {
     fn bool(&mut self, v: bool) {
         if self.bare() && matches!(self.kind, Kind::Bool) {
             self.out.push_str(if v { "true" } else { "false" });
@@ -191,7 +196,7 @@ impl ValueVisitor for Render<'_> {
 
     fn bytes(&mut self, _: &[u8]) {}
 
-    fn well_known<W: WellKnown>(&mut self, v: &W) {
+    fn well_known<K: WellKnown>(&mut self, v: &K) {
         if !self.bare() {
             return;
         }
@@ -240,17 +245,17 @@ impl ValueVisitor for Render<'_> {
             self.res = Ok(());
             return;
         }
-        self.out.push('[');
+        self.out.push_ascii(b'[');
         for (i, item) in items.iter().enumerate() {
             if i > 0 {
-                self.out.push(' ');
+                self.out.push_ascii(b' ');
             }
             if let Err(b) = render_value(self.out, self.kind, Mode::Bare, item) {
                 self.res = Err(b);
                 return;
             }
         }
-        self.out.push(']');
+        self.out.push_ascii(b']');
         self.res = Ok(());
     }
 
@@ -268,23 +273,23 @@ impl ValueVisitor for Render<'_> {
         self.out.push_str("map[");
         for (i, (k, val)) in m.iter().enumerate() {
             if i > 0 {
-                self.out.push(' ');
+                self.out.push_ascii(b' ');
             }
             self.out.push_str(k);
-            self.out.push(':');
+            self.out.push_ascii(b':');
             if let Err(b) = render_value(self.out, self.kind, Mode::Bare, val) {
                 self.res = Err(b);
                 return;
             }
         }
-        self.out.push(']');
+        self.out.push_ascii(b']');
         self.res = Ok(());
     }
 }
 
 /// `Quantity::write_json` emits `"` + `as_str()` + `"` unescaped; the wire
 /// path renders that text, or `"0"` when `omitzero` dropped a zero value.
-fn write_quantity(out: &mut String, q: &Quantity) -> Typed {
+fn write_quantity<W: SpewSink + ?Sized>(out: &mut W, q: &Quantity) -> Typed {
     let s = q.as_str();
     let plain = s
         .bytes()
@@ -298,7 +303,7 @@ fn write_quantity(out: &mut String, q: &Quantity) -> Typed {
 
 /// `IntOrString::write_json`: a JSON number for `Int`, a JSON string for
 /// `String` (exact for UTF-8 `StrVal`), an encode error otherwise.
-fn write_int_or_string_typed(out: &mut String, x: &IntOrString) -> Typed {
+fn write_int_or_string_typed<W: SpewSink + ?Sized>(out: &mut W, x: &IntOrString) -> Typed {
     match x.type_code() {
         0 => write_int_or_string(out, false, i64::from(x.int_val()), ""),
         1 => {
@@ -312,7 +317,7 @@ fn write_int_or_string_typed(out: &mut String, x: &IntOrString) -> Typed {
 
 /// `metav1.Time` as the wire path reads it back: JSON `null` (zero) or the
 /// RFC 3339 seconds (`time.Unix(sec, 0)`).
-fn write_time(out: &mut String, t: &Time, pointee: bool) -> Typed {
+fn write_time<W: SpewSink + ?Sized>(out: &mut W, t: &Time, pointee: bool) -> Typed {
     let secs = t.unix_seconds();
     if secs == GO_ZERO_TIME_SECS {
         // Zero (`null`) and sub-second-only (`"0001-01-01T00:00:00Z"`) both

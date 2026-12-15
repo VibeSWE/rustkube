@@ -9,7 +9,7 @@
 //! pod-cidr: 10.42.0.0/16
 //! disable: [proxy, metrics]
 //! insecure-registry:
-//!   - 10.0.0.5:5000
+//!   - 127.0.0.1:5000
 //! spawn-runtime: false
 //! ```
 //!
@@ -282,7 +282,7 @@ mod tests {
     #[test]
     fn parses_flat_k3s_style_config() {
         let text = "---\n# comment\nnode-name: mini-1   # trailing\npod-cidr: \"10.42.0.0/16\"\n\
-                    disable: [proxy, 'metrics']\ninsecure-registry:\n  - 10.0.0.5:5000\n  - \"r:5000\"\n\
+                    disable: [proxy, 'metrics']\ninsecure-registry:\n  - 127.0.0.1:5000\n  - \"localhost:5000\"\n\
                     spawn-runtime: no\nresolv-conf: '/etc/my#resolv'\n";
         let got = parse(text, p()).unwrap();
         assert_eq!(
@@ -292,8 +292,8 @@ mod tests {
                 ("pod-cidr", "10.42.0.0/16"),
                 ("disable", "proxy"),
                 ("disable", "metrics"),
-                ("insecure-registry", "10.0.0.5:5000"),
-                ("insecure-registry", "r:5000"),
+                ("insecure-registry", "127.0.0.1:5000"),
+                ("insecure-registry", "localhost:5000"),
                 ("spawn-runtime", "false"),
                 ("resolv-conf", "/etc/my#resolv"),
             ]

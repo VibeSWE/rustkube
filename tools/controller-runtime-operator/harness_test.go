@@ -132,8 +132,8 @@ func resolveServerBinary(t *testing.T) string {
 	}
 	info, err := os.Stat(abs)
 	if err != nil || info.IsDir() || info.Mode()&0o111 == 0 {
-		t.Fatalf("release rustkube-server-single binary not found or not executable at %s (build with "+
-			"`cargo build --release -p rustkube-server-single` or set RK_SERVER_SINGLE_BIN): %v", abs, err)
+		t.Fatalf("rustkube-server-single binary not found or not executable at %s (build with "+
+			"`tools/lib/build-rk.sh --default-profile gate` or set RK_SERVER_SINGLE_BIN): %v", abs, err)
 	}
 	return abs
 }

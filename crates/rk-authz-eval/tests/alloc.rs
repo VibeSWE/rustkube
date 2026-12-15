@@ -284,13 +284,12 @@ fn snapshot_build_allocation_budget() {
 /// `KeyMap` transient vectors, `BindingRecord.target` and role-key string
 /// work in round 2 move these numbers).
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn snapshot_build_only_allocs_and_retained_bytes_probe() {
     let builder = corpus_builder();
     let (snapshot, n, bytes) = measure_allocs(|| builder.build());
     assert_eq!(snapshot.stats().bindings, 206);
     eprintln!("rk-authz-eval build-only: {n} allocations / {bytes} bytes");
-    const SNAPSHOT_BUILD_ONLY_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const SNAPSHOT_BUILD_ONLY_ALLOCS_BUDGET: usize = 208;
     assert!(
         n <= SNAPSHOT_BUILD_ONLY_ALLOCS_BUDGET,
         "SNAPSHOT_BUILD_ONLY_ALLOCS_BUDGET measured {n}"
@@ -300,7 +299,7 @@ fn snapshot_build_only_allocs_and_retained_bytes_probe() {
     let (snapshot, calls, n) = measure_retained(corpus);
     assert_eq!(snapshot.stats().bindings, 206);
     eprintln!("rk-authz-eval snapshot retains {n} heap bytes ({calls} allocations incl. inputs)");
-    const SNAPSHOT_RETAINED_BYTES_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const SNAPSHOT_RETAINED_BYTES_BUDGET: usize = 257_920;
     assert!(
         n <= SNAPSHOT_RETAINED_BYTES_BUDGET,
         "SNAPSHOT_RETAINED_BYTES_BUDGET measured {n}"

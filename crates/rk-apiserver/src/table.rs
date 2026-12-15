@@ -7,8 +7,8 @@
 //! `k8s.io/kubernetes/pkg/printers/internalversion/printers.go` (`v1.37.3`).
 
 use rk_api_apiregistration::APIService;
-use rk_api_autoscaling::{HorizontalPodAutoscaler, autoscaling_v2};
-use rk_api_certificates::{ClusterTrustBundle, PodCertificateRequest};
+use rk_api_autoscaling::{HorizontalPodAutoscaler, Scale, autoscaling_v2};
+use rk_api_certificates::{CertificateSigningRequest, ClusterTrustBundle, PodCertificateRequest};
 use rk_api_events::Event as EventV1;
 use rk_api_flowcontrol::{FlowSchema, PriorityLevelConfiguration};
 use rk_api_meta::{ListMeta, Table};
@@ -41,6 +41,126 @@ fn dispatch<M: rk_api_meta::schema::Message>(
             print,
         ),
     }
+}
+
+// ===========================================================================
+// certificates.k8s.io/v1 CertificateSigningRequest
+// ===========================================================================
+
+const CSR_COLUMNS: &[Column] = &[
+    NAME,
+    AGE,
+    col(
+        "SignerName",
+        "string",
+        "Requested signer for the request. It is a qualified name in the form: `scope-hostname.io/name`.",
+    ),
+    col(
+        "Requestor",
+        "string",
+        "Information about the requesting user.",
+    ),
+    col(
+        "RequestedDuration",
+        "string",
+        "expirationSeconds is the requested duration of validity of the issued certificate.",
+    ),
+    col("Condition", "string", "Conditions applied to the request."),
+];
+
+fn extract_csr_status(csr: &CertificateSigningRequest) -> String {
+    let mut approved = false;
+    let mut denied = false;
+    let mut failed = false;
+    for c in &csr.status.conditions {
+        match c.type_.as_str() {
+            "Approved" => approved = true,
+            "Denied" => denied = true,
+            "Failed" => failed = true,
+            _ => {}
+        }
+    }
+    let mut status = String::with_capacity(24);
+    if denied {
+        status.push_str("Denied");
+    } else if approved {
+        status.push_str("Approved");
+    } else {
+        status.push_str("Pending");
+    }
+    if failed {
+        status.push_str(",Failed");
+    }
+    if csr
+        .status
+        .certificate
+        .as_deref()
+        .is_some_and(|c| !c.is_empty())
+    {
+        status.push_str(",Issued");
+    }
+    status
+}
+
+fn print_csr(csr: &CertificateSigningRequest, now_unix: i64, row: &mut Row) {
+    let signer = if csr.spec.signer_name.is_empty() {
+        "<none>"
+    } else {
+        csr.spec.signer_name.as_str()
+    };
+    let requested_duration = csr
+        .spec
+        .expiration_seconds
+        .map_or_else(|| "<none>".to_owned(), |s| human_duration(i64::from(s)));
+    row.push_str(&csr.metadata.name);
+    row.push_str(&since(&csr.metadata.creation_timestamp, now_unix));
+    row.push_str(signer);
+    row.push_str(&csr.spec.username);
+    row.push_str(&requested_duration);
+    row.push_str(&extract_csr_status(csr));
+}
+
+/// Server-side `Table` for `certificates.k8s.io/v1` `CertificateSigningRequest`
+/// (upstream `printCertificateSigningRequest` in `printers.go`).
+pub(crate) fn certificate_signing_request(
+    items: &[CertificateSigningRequest],
+    list: Option<&ListMeta>,
+    opts: &TableOptions,
+) -> Result<Table, WireError> {
+    dispatch(items, list, CSR_COLUMNS, opts, print_csr)
+}
+
+// ===========================================================================
+// autoscaling/v1 Scale (`/scale` subresource Table view)
+// ===========================================================================
+
+const SCALE_COLUMNS: &[Column] = &[
+    NAME,
+    col(
+        "Desired",
+        "integer",
+        "desired number of instances for the scaled object.",
+    ),
+    col(
+        "Available",
+        "integer",
+        "actual number of observed instances of the scaled object.",
+    ),
+    AGE,
+];
+
+fn print_scale(s: &Scale, now_unix: i64, row: &mut Row) {
+    row.push_str(&s.metadata.name);
+    row.push_int(i64::from(s.spec.replicas));
+    row.push_int(i64::from(s.status.replicas));
+    row.push_str(&since(&s.metadata.creation_timestamp, now_unix));
+}
+
+/// Server-side `Table` for `autoscaling/v1` `Scale` (upstream
+/// `pkg/printers/internalversion/printers.go:666-672`: `Name`, `Desired`,
+/// `Available`, `Age`).
+pub(crate) fn scale(s: &Scale, opts: &TableOptions) -> Result<Table, WireError> {
+    table_for_object_with(s, SCALE_COLUMNS, opts, print_scale)
 }
 
 // ===========================================================================
@@ -1900,5 +2020,81 @@ mod tests {
                 "\"60s\"",
             ]
         );
+    }
+
+    #[test]
+    fn csr_and_scale_table_printers_match_upstream() {
+        let opts = TableOptions::at(1000);
+        let ts = Time::from_unix(940, 0);
+        let csr = CertificateSigningRequest {
+            metadata: ObjectMeta {
+                name: "csr-1".into(),
+                creation_timestamp: ts,
+                ..ObjectMeta::default()
+            },
+            spec: rk_api_certificates::CertificateSigningRequestSpec {
+                signer_name: "kubernetes.io/kube-apiserver-client".into(),
+                username: "system:admin".into(),
+                expiration_seconds: Some(3600),
+                ..Default::default()
+            },
+            status: rk_api_certificates::CertificateSigningRequestStatus {
+                conditions: vec![rk_api_certificates::CertificateSigningRequestCondition {
+                    type_: "Approved".into(),
+                    status: "True".into(),
+                    ..Default::default()
+                }],
+                certificate: Some(b"cert-bytes".to_vec()),
+            },
+            ..CertificateSigningRequest::default()
+        };
+        let t = certificate_signing_request(&[csr], None, &opts).unwrap();
+        assert_eq!(
+            col_summary(&t),
+            [
+                ("Name", "string", 0),
+                ("Age", "string", 0),
+                ("SignerName", "string", 0),
+                ("Requestor", "string", 0),
+                ("RequestedDuration", "string", 0),
+                ("Condition", "string", 0),
+            ]
+        );
+        assert_eq!(
+            row_cells(&t),
+            [
+                "\"csr-1\"",
+                "\"60s\"",
+                "\"kubernetes.io/kube-apiserver-client\"",
+                "\"system:admin\"",
+                "\"60m\"",
+                "\"Approved,Issued\"",
+            ]
+        );
+
+        let sc = Scale {
+            metadata: ObjectMeta {
+                name: "web".into(),
+                creation_timestamp: ts,
+                ..ObjectMeta::default()
+            },
+            spec: rk_api_autoscaling::ScaleSpec { replicas: 5 },
+            status: rk_api_autoscaling::ScaleStatus {
+                replicas: 3,
+                ..Default::default()
+            },
+            ..Scale::default()
+        };
+        let st = scale(&sc, &opts).unwrap();
+        assert_eq!(
+            col_summary(&st),
+            [
+                ("Name", "string", 0),
+                ("Desired", "integer", 0),
+                ("Available", "integer", 0),
+                ("Age", "string", 0),
+            ]
+        );
+        assert_eq!(row_cells(&st), ["\"web\"", "5", "3", "\"60s\""]);
     }
 }

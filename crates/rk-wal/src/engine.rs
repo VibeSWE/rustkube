@@ -14,15 +14,18 @@
 //!    when every record in it is `<= compacted_index`. If the ring cannot supply enough slots
 //!    the batch fails with [`WalErrorKind::RingFull`] **before any byte is written** and the
 //!    engine is unchanged (non-sticky backpressure).
-//! 3. Write: activation = one durable 4 KiB header write (new epoch); then one durable write
-//!    per frame. A store error poisons the engine (sticky); frames already completed stay
+//! 3. Write: activation = one durable 4 KiB header write (new epoch, minor
+//!    [`crate::frame::MINOR_ZEROED`]) over a slot whose data region is already durably zero
+//!    (prepared ahead by [`WalEngine::prepare_step`] or at open, else synchronously first);
+//!    then one durable write per frame. A store error poisons the engine (sticky); frames already completed stay
 //!    durable and are reflected in [`WalEngine::durable_index`]. A non-store failure after the
 //!    first durable write also poisons it and surfaces as [`WalErrorKind::PartialWrite`] (never
 //!    `RingFull`), so a group-commit layer can never release indexes that are on media.
 //!
 //! **Error contract of [`WalEngine::commit`]:** `Err` with [`WalEngine::is_poisoned`] still
-//! `false` means **nothing was written** (pre-write `RecordTooLarge` / `InvalidConfig` /
-//! `RingFull` / `IndexExhausted`); the batch may be retried or its indexes reused.
+//! `false` means **no frame and no header was written** (pre-write `RecordTooLarge` /
+//! `InvalidConfig` / `RingFull` / `IndexExhausted`, or a read error while verifying the next
+//! slot is clear); the batch may be retried or its indexes reused.
 //!
 //! **Compaction floor at open** ([`EngineOptions::compacted_index`], the index covered by the
 //! caller's durable checkpoint):
@@ -55,16 +58,18 @@
 use core::ops::ControlFlow;
 use std::collections::VecDeque;
 
-use crate::error::{Result, WalError, WalErrorKind, err, unsupported_format};
+use crate::error::{Result, WalError, WalErrorKind, err, interior_damage, unsupported_format};
 use crate::frame::{
-    BLOCK, BLOCK_U64, BatchBuf, FRAME_HEADER_LEN, FrameError, FrameHeader, HeaderState,
-    LEGACY_MAX_FRAME_BYTES, RecordRef, Records, SegmentHeader, classify_segment_header,
-    decode_frame, encode_frame, encode_segment_header_versioned, frame_len_for, frame_payload_cap,
-    max_frame_len, max_single_record_len, needs_large_segment, peek_frame_len, split_frame_payload,
+    BLOCK, BLOCK_U64, BatchBuf, FORMAT_VERSION_LARGE, FRAME_HEADER_LEN, FrameError, FrameHeader,
+    HeaderState, InflightExtent, LEGACY_MAX_FRAME_BYTES, MINOR_ZEROED, RecordRef, Records,
+    SegmentHeader, classify_segment_header, crc_valid_frame, decode_frame, decode_successor,
+    encode_frame, encode_segment_header_versioned, frame_len_for, frame_payload_cap,
+    inflight_extent, max_frame_len, max_single_record_len, needs_large_segment, peek_frame_header,
+    peek_frame_len, segment_header_minor, split_frame_payload, torn_frame_consistent,
 };
 use crate::io::{AlignedBuf, BlockStore, Geometry};
 use crate::recovery::{
-    ChainBreakPolicy, RecoveryReport, SegmentInfo, SlotState, StopReason, Window,
+    ChainBreakPolicy, InteriorDamage, RecoveryReport, SegmentInfo, SlotState, StopReason, Window,
 };
 
 /// Options for [`WalEngine::open`].
@@ -102,7 +107,8 @@ pub struct EngineStats {
     pub records: u64,
     /// Segment activations.
     pub activations: u64,
-    /// Activations that recycled a previously live (compacted) segment.
+    /// Compacted chain segments retired for reuse (header zeroed, then cleared and taken by
+    /// a later activation; see [`WalEngine::prepare_step`]).
     pub recycled: u64,
     /// Batches refused with [`WalErrorKind::RingFull`].
     pub ring_full: u64,
@@ -125,6 +131,25 @@ const _: () = assert!(core::mem::size_of::<EngineStats>() <= 64);
 const _: () = assert!(core::mem::size_of::<ReplayStats>() <= 24);
 const _: () = assert!(core::mem::size_of::<ReplayCursor>() <= 256);
 const _: () = assert!(core::mem::size_of::<WalEngine<crate::io::MemStore>>() <= 512);
+
+const _: () = assert!(core::mem::size_of::<Prep>() <= 24);
+
+/// Preparation of the slot the next activation takes ([`WalEngine::prepare_step`]): its old
+/// header is already durably zero (the slot is [`SlotState::Unused`]) and its data region is
+/// cleared up to `next`; the slot is **ready** once `next >= segment_len`.
+#[derive(Clone, Copy, Debug, Default)]
+struct Prep {
+    slot: Option<u32>,
+    next: u64,
+    /// The slot's contents are unknown (unused at open, or left by a cut mid-preparation):
+    /// read each chunk and write zeros only where it is not already zero.
+    verify: bool,
+}
+
+/// Largest preparation write ([`WalEngine::prepare_step`]): bounds how long one background
+/// step can hold the writer (one durable 1 MiB write) and the buffer it keeps (allocated on
+/// the first preparation, then reused; never on the steady-state commit path).
+const PREP_CHUNK: usize = 1 << 20;
 
 /// One validated frame located in the read window.
 #[derive(Clone, Copy, Debug)]
@@ -172,23 +197,32 @@ pub struct WalEngine<S: BlockStore> {
     buf: AlignedBuf,
     report: RecoveryReport,
     stats: EngineStats,
+    prep: Prep,
+    /// All zero between preparation steps: a verified chunk read back as zeros, and a dirty
+    /// one is zero-filled before it is written.
+    prep_buf: AlignedBuf,
 }
 
 impl<S: BlockStore> WalEngine<S> {
     /// Recovers the ring (read-only), refuses on a chain break unless
     /// [`ChainBreakPolicy::TruncateToPrefix`], then calls
     /// [`BlockStore::prepare_for_writes`]. The recovered tail is **sealed**: the first commit
-    /// activates a fresh slot with a new epoch.
+    /// activates a fresh slot with a new epoch; that slot is prepared (cleared or verified
+    /// zero, [`Self::prepare_step`]) before `open` returns, an open-time cost of at most one
+    /// segment of I/O, so the first commit pays only the 4 KiB header write.
     pub fn open(store: S, opts: EngineOptions) -> Result<Self> {
-        let mut eng = Self::recovered(store, opts.chain_break)?;
+        let mut eng = Self::recovered(store, opts.chain_break, Some(opts.compacted_index))?;
+        eng.check_interior_damage(opts.chain_break, opts.compacted_index)?;
         let reset_to = eng.check_compaction_floor(opts.compacted_index)?;
         eng.compacted_index = opts.compacted_index;
         eng.store.prepare_for_writes()?;
+        eng.clear_transition_headers()?;
         eng.scrub_slots(reset_to.is_some())?;
         if let Some(next) = reset_to {
             eng.chain.clear();
             eng.next_index = next;
         }
+        eng.prepare_all()?;
         eng.buf.shrink_idle();
         Ok(eng)
     }
@@ -203,7 +237,8 @@ impl<S: BlockStore> WalEngine<S> {
         opts: EngineOptions,
         mut validate: impl FnMut(RecordRef<'_>) -> ControlFlow<()>,
     ) -> Result<Option<Self>> {
-        let mut eng = Self::recovered(store, opts.chain_break)?;
+        let mut eng = Self::recovered(store, opts.chain_break, Some(opts.compacted_index))?;
+        eng.check_interior_damage(opts.chain_break, opts.compacted_index)?;
         let reset_to = eng.check_compaction_floor(opts.compacted_index)?;
         eng.compacted_index = opts.compacted_index;
         let from = eng.first_index();
@@ -232,11 +267,13 @@ impl<S: BlockStore> WalEngine<S> {
             }
         }
         eng.store.prepare_for_writes()?;
+        eng.clear_transition_headers()?;
         eng.scrub_slots(reset_to.is_some())?;
         if let Some(next) = reset_to {
             eng.chain.clear();
             eng.next_index = next;
         }
+        eng.prepare_all()?;
         eng.buf.shrink_idle();
         Ok(Some(eng))
     }
@@ -247,9 +284,13 @@ impl<S: BlockStore> WalEngine<S> {
     /// [`Self::compacted_index`] is `first_index - 1`, so [`Self::replay`] serves every
     /// surviving record even when the ring already recycled its prefix (where
     /// [`Self::open`] with a lower floor fails with [`WalErrorKind::MissingPrefix`]).
-    /// The engine is poisoned: every [`Self::commit`] fails.
+    /// The engine is poisoned: every [`Self::commit`] fails. Under
+    /// [`ChainBreakPolicy::Refuse`], interior damage ([`crate::recovery`], step 3a) is refused
+    /// like in [`Self::open`] with no floor: a read-only consumer (cold snapshot save, repair
+    /// preflight, export) must never publish a log that silently lost acknowledged records.
     pub fn open_read_only(store: S, chain_break: ChainBreakPolicy) -> Result<Self> {
-        let mut eng = Self::recovered(store, chain_break)?;
+        let mut eng = Self::recovered(store, chain_break, None)?;
+        eng.check_interior_damage(chain_break, 0)?;
         eng.compacted_index = eng.first_index().saturating_sub(1);
         eng.poisoned = true;
         eng.buf.shrink_idle();
@@ -257,8 +298,10 @@ impl<S: BlockStore> WalEngine<S> {
     }
 
     /// Builds the engine and runs the read-only recovery (no writes), refusing a chain
-    /// break under [`ChainBreakPolicy::Refuse`].
-    fn recovered(store: S, chain_break: ChainBreakPolicy) -> Result<Self> {
+    /// break under [`ChainBreakPolicy::Refuse`]. `floor` is the caller's verified compaction
+    /// floor (`None` when unknown: a read-only open), used only to recognise an interrupted
+    /// slot transition.
+    fn recovered(store: S, chain_break: ChainBreakPolicy, floor: Option<u64>) -> Result<Self> {
         let geo = store.geometry().validate()?;
         let slots = usize::try_from(geo.slots)
             .map_err(|_e| err(WalErrorKind::InvalidConfig, "slots over usize"))?;
@@ -286,8 +329,10 @@ impl<S: BlockStore> WalEngine<S> {
             buf,
             report: RecoveryReport::default(),
             stats: EngineStats::default(),
+            prep: Prep::default(),
+            prep_buf: AlignedBuf::zeroed(BLOCK),
         };
-        eng.recover()?;
+        eng.recover(floor)?;
         if eng.report.chain_break() && chain_break == ChainBreakPolicy::Refuse {
             return Err(err(
                 WalErrorKind::Corrupt,
@@ -295,6 +340,19 @@ impl<S: BlockStore> WalEngine<S> {
             ));
         }
         Ok(eng)
+    }
+
+    /// Under [`ChainBreakPolicy::Refuse`], refuses (read-only, nothing modified) when interior
+    /// damage in the newest segment hides a record above `compacted` ([`crate::recovery`],
+    /// step 3a). [`ChainBreakPolicy::TruncateToPrefix`] keeps the valid prefix, as for a chain
+    /// break, and leaves the finding in [`RecoveryReport::interior_damage`].
+    fn check_interior_damage(&self, policy: ChainBreakPolicy, compacted: u64) -> Result<()> {
+        match self.report.interior_damage {
+            Some(d) if policy == ChainBreakPolicy::Refuse && d.last_hidden_index > compacted => {
+                Err(interior_damage(d.slot, d.offset))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Read-only compaction-floor checks (module docs). `Some(next_index)` when the ring must
@@ -323,8 +381,10 @@ impl<S: BlockStore> WalEngine<S> {
     }
 
     /// Read-only recovery (steps 1–4 of [`crate::recovery`]).
-    fn recover(&mut self) -> Result<()> {
-        let mut candidates: Vec<(u64, u32, SegmentHeader)> = Vec::with_capacity(self.slots.len());
+    fn recover(&mut self, floor: Option<u64>) -> Result<()> {
+        // (epoch, slot, header, (minor, large-frame segment)).
+        let mut candidates: Vec<(u64, u32, SegmentHeader, (u8, bool))> =
+            Vec::with_capacity(self.slots.len());
         let mut corrupt = 0u32;
         for slot in 0..self.geo.slots {
             match self.read_header(slot)? {
@@ -332,7 +392,9 @@ impl<S: BlockStore> WalEngine<S> {
                 HeaderState::Valid(h)
                     if h.slot == slot && h.segment_len == self.geo.segment_len =>
                 {
-                    candidates.push((h.epoch, slot, h));
+                    let block = self.buf.as_slice();
+                    let large = block.get(4) == Some(&FORMAT_VERSION_LARGE);
+                    candidates.push((h.epoch, slot, h, (segment_header_minor(block), large)));
                 }
                 HeaderState::Unsupported(v) => return Err(unsupported_format(Some(v))),
                 HeaderState::Valid(_) | HeaderState::Corrupt => {
@@ -341,14 +403,15 @@ impl<S: BlockStore> WalEngine<S> {
                 }
             }
         }
-        candidates.sort_unstable_by_key(|&(epoch, slot, _)| (epoch, slot));
+        candidates.sort_unstable_by_key(|&(epoch, slot, _, _)| (epoch, slot));
         let mut rep = RecoveryReport {
             corrupt_headers: corrupt,
             max_epoch: candidates.last().map_or(0, |c| c.0),
             ..RecoveryReport::default()
         };
         let mut prev: Option<SegmentInfo> = None;
-        for &(_, slot, h) in &candidates {
+        let mut newest: Option<(SegmentHeader, (u8, bool))> = None;
+        for &(_, slot, h, kind) in &candidates {
             let continues = prev.is_none_or(|p| {
                 h.epoch > p.epoch && h.base_seq == p.next_seq && h.base_index == p.next_index
             });
@@ -377,7 +440,24 @@ impl<S: BlockStore> WalEngine<S> {
             self.set_slot(slot, SlotState::Live(info));
             self.chain.push_back(slot);
             prev = Some(info);
+            newest = Some((h, kind));
         }
+        // The recovered chain's index range (its first index, its next index).
+        let span = prev.map(|p| (rep.first_index, p.next_index));
+        for slot in 0..self.geo.slots {
+            if matches!(self.slot_state(slot), SlotState::Corrupt)
+                && self.interrupted_transition(slot, span, rep.max_epoch, floor)?
+            {
+                self.set_slot(slot, SlotState::Unused);
+                rep.corrupt_headers = rep.corrupt_headers.saturating_sub(1);
+            }
+        }
+        rep.interior_damage = match (prev, newest, rep.tail_stop) {
+            (Some(p), Some((h, kind)), Some(StopReason::Frame(e))) => {
+                self.scan_tail(&h, kind, &p, e)?
+            }
+            _ => None,
+        };
         if let Some(p) = prev {
             rep.next_seq = p.next_seq;
             rep.next_index = p.next_index;
@@ -392,6 +472,82 @@ impl<S: BlockStore> WalEngine<S> {
         self.next_index = rep.next_index;
         self.report = rep;
         Ok(())
+    }
+
+    /// Step 1a of [`crate::recovery`] (audits RC16FA-01-R4-A3, R5-A3): `true` when the
+    /// corrupt block 0 of `slot` is a slot transition cut by a power loss rather than damage
+    /// the log needs, so the slot is unused:
+    /// * **unactivated**: every byte after block 0 is zero (an activation cut while writing
+    ///   the header over a prepared slot, or a scrub cut while zeroing it); no record can have
+    ///   been acknowledged without a frame;
+    /// * **retired**: a retirement cut while zeroing the header of the oldest segment
+    ///   ([`Self::retire_front`]). It is recognised by the chain alone, never by the slot's
+    ///   contents: the recovered chain (`span`: its first and next index) is non-empty and
+    ///   starts at `S <= floor + 1`, for a **known** floor (the writable open's verified
+    ///   compaction index, `0` included; audit R6-A2: the writer retires a logically empty
+    ///   oldest segment even at floor 0), so the floor and the chain hold every record from
+    ///   `floor + 1` on without this slot. Only a
+    ///   compacted chain segment is ever retired, and its header is zeroed before any byte of
+    ///   its data region changes, so its body is old frames (and any frame images their
+    ///   payloads carry) of records that are all `<= floor`.
+    ///
+    /// Guard: the same corrupt block 0 over the **newest** segment of a full ring (header rot
+    /// after its frames were acknowledged) also sits beside a chain that starts low enough,
+    /// so the slot is not retired when its block 1 holds a CRC-valid frame that continues the
+    /// chain (an epoch above every recovered segment's, `max_epoch`, or a first index at or
+    /// above the chain's next index): an old segment's first frame is older on both counts,
+    /// and nothing but a segment's first frame is ever written at block 1. A corrupt header
+    /// beside no chain, a chain starting above `floor + 1`, a read-only open (`None`) or a
+    /// continuing first frame stays corrupt and is refused. Media-only residual (documented on
+    /// [`InteriorDamage`]): header rot on the newest segment plus damage to its first frame is
+    /// retired. Open-time only, and only for a corrupt slot: one read of its data region until
+    /// its first written block.
+    fn interrupted_transition(
+        &mut self,
+        slot: u32,
+        span: Option<(u64, u64)>,
+        max_epoch: u64,
+        floor: Option<u64>,
+    ) -> Result<bool> {
+        let seg_len = self.geo.segment_len;
+        let mut win = Window::default();
+        let mut off = BLOCK_U64;
+        while seg_len.saturating_sub(off) >= BLOCK_U64 {
+            self.fill(&mut win, slot, off, BLOCK)?;
+            if win
+                .view(self.buf.as_slice(), off, BLOCK)
+                .iter()
+                .any(|&b| b != 0)
+            {
+                break;
+            }
+            off = off.saturating_add(BLOCK_U64);
+        }
+        if seg_len.saturating_sub(off) < BLOCK_U64 {
+            return Ok(true);
+        }
+        let (Some((first, next)), Some(floor)) = (span, floor) else {
+            return Ok(false);
+        };
+        if first > floor.saturating_add(1) {
+            return Ok(false);
+        }
+        self.fill(&mut win, slot, BLOCK_U64, BLOCK)?;
+        let avail = seg_len.saturating_sub(BLOCK_U64).min(self.frame_cap(true));
+        let Some(fh) = peek_frame_header(win.view(self.buf.as_slice(), BLOCK_U64, BLOCK))
+            .filter(|fh| u64::from(fh.frame_len) <= avail)
+        else {
+            return Ok(true);
+        };
+        let flen = usize::try_from(fh.frame_len).unwrap_or(usize::MAX);
+        if flen > self.buf.len() {
+            self.buf.ensure(flen)?;
+        }
+        let mut whole = Window::default();
+        self.fill(&mut whole, slot, BLOCK_U64, flen)?;
+        let continues = crc_valid_frame(whole.view(self.buf.as_slice(), BLOCK_U64, flen))
+            .is_some_and(|fh| fh.epoch > max_epoch || fh.first_index >= next);
+        Ok(!continues)
     }
 
     fn read_header(&mut self, slot: u32) -> Result<HeaderState> {
@@ -437,6 +593,231 @@ impl<S: BlockStore> WalEngine<S> {
                 Step::Stop(stop) => return Ok((info, stop, frames)),
             }
         }
+    }
+
+    /// Step 3a of [`crate::recovery`]: decides whether the newest segment's stop at
+    /// `at.end_offset` (frame error `stop`) is the one possibly outstanding append (`None`:
+    /// the valid prefix is the log) or damage that hides acknowledged records (`Some`).
+    /// Read-only and open-time only, nothing on the commit path: it reads the rest of the
+    /// segment in window-sized chunks, and frame CRC checks, the provenance check of a legacy
+    /// successor candidate ([`Self::enclosed_by_older`]) and resuming the probe after either
+    /// may reread overlapping windows (audit RC16FA-01-R5-B1).
+    ///
+    /// Only one write is ever in flight (frames are written one durable write at a time), and
+    /// it is at most one frame cap long ([`Self::frame_cap`]: 1 MiB in a v2 segment,
+    /// `max_frame_len` in a large-frame one), so the first undecodable frame is the only
+    /// possible outstanding append (audit RC16FA-01-R5 ruling). Its shape decides nothing but
+    /// its extent; it is truncated unless later writes prove it was not the last:
+    ///
+    /// * **Zero-initialised segment** (`minor >= MINOR_ZEROED`): every non-zero byte after the
+    ///   last frame was written in this epoch. The extent is the stop frame's `frame_len`
+    ///   when its known bytes give it, one frame cap when its length never landed, and the
+    ///   stop is damage outright when a written byte contradicts the expected frame
+    ///   ([`inflight_extent`]: no power cut leaves that). After the extent every byte must be
+    ///   zero: a CRC-valid later frame proves the hidden index, any other written byte is a
+    ///   later write that cannot be attributed (`u64::MAX`).
+    /// * **Legacy segment** (minor 0, activated by rc16 or earlier over a recycled slot that
+    ///   was not cleared): damage only when a CRC-valid frame of the same epoch with
+    ///   `seq >= next_seq` ([`decode_successor`]) follows the in-flight extent: the stop
+    ///   frame's own extent when its header is credible (structurally intact with exactly the
+    ///   expected epoch, `seq` and first index, a bad CRC, a `frame_len` within the cap and
+    ///   record prefixes in written sectors that agree with its lengths,
+    ///   [`torn_frame_consistent`]), else one frame cap (missing, a previous life's, or
+    ///   inconsistent: audit RC16FA-01-R3-3), since bytes inside the last attempted write are
+    ///   never taken as a successor; nor is a frame an intact older-epoch frame encloses
+    ///   ([`Self::enclosed_by_older`], audit R4-A2).
+    fn scan_tail(
+        &mut self,
+        h: &SegmentHeader,
+        (minor, large): (u8, bool),
+        at: &SegmentInfo,
+        stop: FrameError,
+    ) -> Result<Option<InteriorDamage>> {
+        let off = at.end_offset;
+        let cap = self.frame_cap(large);
+        let avail = self.geo.segment_len.saturating_sub(off);
+        let damage = |last_hidden_index| {
+            Some(InteriorDamage {
+                offset: off,
+                last_hidden_index,
+                slot: at.slot,
+            })
+        };
+        if minor < MINOR_ZEROED {
+            let mut win = Window::default();
+            self.fill(&mut win, at.slot, off, BLOCK)?;
+            let first = win.view(self.buf.as_slice(), off, BLOCK);
+            let announced = peek_frame_header(first).filter(|fh| {
+                stop == FrameError::BadCrc
+                    && fh.epoch == h.epoch
+                    && fh.seq == at.next_seq
+                    && fh.first_index == at.next_index
+                    && u64::from(fh.frame_len) <= cap.min(avail)
+            });
+            let credible = match announced {
+                Some(fh) => self.torn_extent(at.slot, off, &fh)?.then_some(fh),
+                None => None,
+            };
+            let from = credible.map_or(off.saturating_add(cap), |fh| {
+                off.saturating_add(u64::from(fh.frame_len))
+            });
+            return Ok(self.evidence_after(h, at, from, false)?.and_then(damage));
+        }
+        let from = match self.inflight(at, cap.min(avail))? {
+            InflightExtent::Unknown => off.saturating_add(cap),
+            InflightExtent::Frame(flen) => off.saturating_add(u64::from(flen)),
+            InflightExtent::Contradicts => return Ok(damage(u64::MAX)),
+        };
+        Ok(self.evidence_after(h, at, from, true)?.and_then(damage))
+    }
+
+    /// [`inflight_extent`] of the stop of a zero-initialised newest segment: judged on its
+    /// first block, then on the whole frame once its length is known (at most `max_len`).
+    fn inflight(&mut self, at: &SegmentInfo, max_len: u64) -> Result<InflightExtent> {
+        let off = at.end_offset;
+        let max = usize::try_from(max_len).unwrap_or(usize::MAX);
+        let mut win = Window::default();
+        self.fill(&mut win, at.slot, off, BLOCK)?;
+        let first = inflight_extent(win.view(self.buf.as_slice(), off, BLOCK), at.expect(), max);
+        let flen = match first {
+            InflightExtent::Frame(flen) if flen as usize > BLOCK => flen as usize,
+            other => return Ok(other),
+        };
+        if flen > self.buf.len() {
+            self.buf.ensure(flen)?;
+        }
+        let mut win = Window::default();
+        self.fill(&mut win, at.slot, off, flen)?;
+        let bytes = win.view(self.buf.as_slice(), off, flen);
+        Ok(inflight_extent(bytes, at.expect(), max))
+    }
+
+    /// The longest single write this segment can hold: [`max_frame_len`], limited to
+    /// [`LEGACY_MAX_FRAME_BYTES`] for a v2 (not large-frame) segment.
+    fn frame_cap(&self, large: bool) -> u64 {
+        let cap = max_frame_len(self.geo.segment_len);
+        if large {
+            cap
+        } else {
+            cap.min(LEGACY_MAX_FRAME_BYTES as u64)
+        }
+    }
+
+    /// For a legacy stop frame `fh` at `off` whose header is identity-intact: `true` when its
+    /// lengths agree with its readable record prefixes ([`torn_frame_consistent`]).
+    fn torn_extent(&mut self, slot: u32, off: u64, fh: &FrameHeader) -> Result<bool> {
+        let flen = usize::try_from(fh.frame_len).unwrap_or(usize::MAX);
+        if flen > self.buf.len() {
+            self.buf.ensure(flen)?;
+        }
+        let mut win = Window::default();
+        self.fill(&mut win, slot, off, flen)?;
+        Ok(torn_frame_consistent(
+            win.view(self.buf.as_slice(), off, flen),
+            fh,
+        ))
+    }
+
+    /// Probes `[from, segment_len)` of the newest segment for writes later than its stop
+    /// `at`, block by block: returns the highest record index proven by a CRC-valid frame of
+    /// epoch `h.epoch` with `seq >= at.next_seq` ([`decode_successor`]; such a frame is skipped
+    /// whole), or `u64::MAX` as soon as `strict` meets any other block holding a non-zero byte
+    /// (a later write that cannot be attributed, in a zero-initialised segment); `None` when
+    /// there is no evidence.
+    fn evidence_after(
+        &mut self,
+        h: &SegmentHeader,
+        at: &SegmentInfo,
+        from: u64,
+        strict: bool,
+    ) -> Result<Option<u64>> {
+        let seg_len = self.geo.segment_len;
+        let mut win = Window::default();
+        let mut off = from;
+        let mut last_hidden: Option<u64> = None;
+        while seg_len.saturating_sub(off) >= BLOCK_U64 {
+            self.fill(&mut win, at.slot, off, BLOCK)?;
+            let block = win.view(self.buf.as_slice(), off, BLOCK);
+            let mut step = BLOCK_U64;
+            if block.iter().any(|&b| b != 0) {
+                let avail = seg_len.saturating_sub(off);
+                let mut proven = None;
+                if let Some(fh) = peek_frame_header(block).filter(|fh| {
+                    fh.epoch == h.epoch && fh.seq >= at.next_seq && u64::from(fh.frame_len) <= avail
+                }) {
+                    let flen = usize::try_from(fh.frame_len).unwrap_or(usize::MAX);
+                    if flen > self.buf.len() {
+                        self.buf.ensure(flen)?;
+                        win = Window::default();
+                    }
+                    self.fill(&mut win, at.slot, off, flen)?;
+                    let bytes = win.view(self.buf.as_slice(), off, flen);
+                    proven = decode_successor(bytes, h.epoch, at.next_seq);
+                }
+                if proven.is_some() && !strict {
+                    // The provenance check reads through the same buffer.
+                    let enclosed = self.enclosed_by_older(h, at, off)?;
+                    win = Window::default();
+                    if enclosed {
+                        proven = None;
+                    }
+                }
+                match proven {
+                    Some(fh) => {
+                        let last = fh
+                            .first_index
+                            .saturating_add(u64::from(fh.record_count))
+                            .saturating_sub(1);
+                        last_hidden = Some(last_hidden.map_or(last, |m| m.max(last)));
+                        step = u64::from(fh.frame_len);
+                    }
+                    None if strict => return Ok(Some(u64::MAX)),
+                    None => {}
+                }
+            }
+            off = off.saturating_add(step);
+        }
+        Ok(last_hidden)
+    }
+
+    /// Legacy provenance (audit RC16FA-01-R4-A2): `true` when an intact frame of an **older**
+    /// epoch than `h` starts at a block between the stop `at.end_offset` and `x` and extends
+    /// past `x`, so the apparent successor at `x` is bytes of that frame's payload (old user
+    /// data a recycled rc16 slot never cleared), not a later write. Frames before the stop lie
+    /// inside the recovered chain's own frames, so they are never taken as the enclosing one.
+    /// Legacy open only, and only for a CRC-valid successor candidate. Per candidate it scans
+    /// the range of possible enclosing frame starts (at most one frame cap of block headers,
+    /// forward); checking an enclosing frame's CRC can reread up to one buffer, and the caller
+    /// then resumes its probe with a fresh window, so windows may be reread (audit
+    /// RC16FA-01-R5-B1).
+    fn enclosed_by_older(&mut self, h: &SegmentHeader, at: &SegmentInfo, x: u64) -> Result<bool> {
+        let seg_len = self.geo.segment_len;
+        let reach = max_frame_len(seg_len);
+        let lo = at.end_offset.max(x.saturating_sub(reach));
+        let mut win = Window::default();
+        let mut y = lo;
+        while y < x {
+            self.fill(&mut win, at.slot, y, BLOCK)?;
+            let block = win.view(self.buf.as_slice(), y, BLOCK);
+            let encloses = peek_frame_header(block).filter(|fh| {
+                let end = y.saturating_add(u64::from(fh.frame_len));
+                fh.epoch < h.epoch && end > x && end <= seg_len
+            });
+            if let Some(fh) = encloses {
+                let flen = usize::try_from(fh.frame_len).unwrap_or(usize::MAX);
+                if flen > self.buf.len() {
+                    self.buf.ensure(flen)?;
+                }
+                let mut whole = Window::default();
+                self.fill(&mut whole, at.slot, y, flen)?;
+                if crc_valid_frame(whole.view(self.buf.as_slice(), y, flen)).is_some() {
+                    return Ok(true);
+                }
+                win = Window::default();
+            }
+            y = y.saturating_add(BLOCK_U64);
+        }
+        Ok(false)
     }
 
     /// Streams every independently readable record of orphan segment `h` to `f` without
@@ -626,6 +1007,50 @@ impl<S: BlockStore> WalEngine<S> {
             step = chunk;
         }
         Ok(())
+    }
+
+    /// Durably zeroes block 0 of every slot recovery accepted as unused over a block 0 that
+    /// is not all zero: an interrupted slot transition (step 1a of [`crate::recovery`]), whose
+    /// leftover header bytes a later header write cut after a few bytes would otherwise
+    /// complete into the old, CRC-valid header (audit RC16FA-01-R6-A1). Runs on the writable
+    /// open paths after every read-only gate and before any other write (scrub, preparation,
+    /// activation), so a header is only ever written over a durably all-zero block 0. A cut
+    /// of this zeroing persists a prefix of zeros over the same leftover bytes, which recovery
+    /// classifies exactly as before (the same chain and floor; the data region is untouched).
+    /// Open-time only: one 4 KiB read per unused slot, and one 4 KiB write per dirty one.
+    fn clear_transition_headers(&mut self) -> Result<()> {
+        for slot in 0..self.geo.slots {
+            if matches!(self.slot_state(slot), SlotState::Unused)
+                && self.read_header(slot)? != HeaderState::Unused
+            {
+                self.zero_header(slot)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses (poisoning the engine, nothing written) to write a segment header over a
+    /// block 0 that does not read back all zero ([`Self::clear_transition_headers`] keeps that
+    /// invariant; this re-check at activation, audit RC16FA-01-R6-A1, costs one 4 KiB read per
+    /// activated segment).
+    fn check_header_block_zero(&mut self, slot: u32) -> Result<()> {
+        if let Err(e) = self.read_header(slot) {
+            self.poisoned = true;
+            return Err(e);
+        }
+        let zero = self
+            .buf
+            .as_slice()
+            .get(..BLOCK)
+            .is_some_and(|b| b.iter().all(|&x| x == 0));
+        if zero {
+            return Ok(());
+        }
+        self.poisoned = true;
+        Err(err(
+            WalErrorKind::Corrupt,
+            "slot header block is not zero before activation; refusing to write a header over it",
+        ))
     }
 
     fn zero_header(&mut self, slot: u32) -> Result<()> {
@@ -893,8 +1318,14 @@ impl<S: BlockStore> WalEngine<S> {
         u32::try_from(unused.saturating_add(recyclable)).unwrap_or(u32::MAX)
     }
 
-    /// The slot the next activation takes (same order as [`Self::reclaimable_slots`]).
+    /// The slot the next activation takes (same order as [`Self::reclaimable_slots`]; the slot
+    /// under preparation first, which is unused).
     fn next_activation_slot(&self) -> Option<u32> {
+        if let Some(s) = self.prep.slot {
+            if matches!(self.slot_state(s), SlotState::Unused) {
+                return Some(s);
+            }
+        }
         let slots = self.geo.slots;
         let start = self
             .chain
@@ -1002,17 +1433,18 @@ impl<S: BlockStore> WalEngine<S> {
         Ok(activated)
     }
 
-    /// Activates the next slot (gated): new epoch, durable header at offset 0 —
+    /// Activates the next slot (gated): finishes its preparation if [`Self::prepare_step`] has
+    /// not ([`Self::prepare_now`]), then writes the new epoch's durable header at offset 0 —
     /// [`crate::FORMAT_VERSION_LARGE`] when `large` (the triggering frame is over
-    /// [`LEGACY_MAX_FRAME_BYTES`]), else [`crate::FORMAT_VERSION`].
+    /// [`LEGACY_MAX_FRAME_BYTES`]), else [`crate::FORMAT_VERSION`]; always minor
+    /// [`MINOR_ZEROED`], since the data region below it is durably zero.
     fn activate_next(&mut self, large: bool) -> Result<()> {
-        let slot = self
-            .next_activation_slot()
-            .ok_or_else(|| err(WalErrorKind::RingFull, "ring full: no reclaimable slot"))?;
         let epoch = self
             .max_epoch
             .checked_add(1)
             .ok_or_else(|| err(WalErrorKind::IndexExhausted, "epoch exhausted"))?;
+        let slot = self.prepare_now()?;
+        self.check_header_block_zero(slot)?;
         let header = SegmentHeader {
             epoch,
             slot,
@@ -1031,17 +1463,163 @@ impl<S: BlockStore> WalEngine<S> {
             self.poisoned = true;
             return Err(e);
         }
-        let recycled = matches!(self.slot_state(slot), SlotState::Live(_));
-        if recycled {
-            self.chain.pop_front();
-            self.stats.recycled = self.stats.recycled.saturating_add(1);
-        }
+        self.prep = Prep::default();
         self.set_slot(slot, SlotState::Live(SegmentInfo::activated(&header)));
         self.chain.push_back(slot);
         self.max_epoch = epoch;
         self.active = true;
         self.active_large = large;
         self.stats.activations = self.stats.activations.saturating_add(1);
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Next-slot preparation (pre-zeroing)
+    // -----------------------------------------------------------------------------------------
+
+    /// One bounded unit of background work: durably clears at most one 1 MiB chunk of the
+    /// slot the next activation will take, so that activation finds it
+    /// ready and costs only its 4 KiB header write. Returns `Ok(true)` while preparation work
+    /// remains, `Ok(false)` when the next slot is ready or none can be prepared yet (ring full
+    /// until compaction advances; poisoned or read-only engine). Call it when idle (no commit
+    /// waiting) until it returns `false`; [`Self::needs_prepare`] says when to start again.
+    ///
+    /// **Durable order** (each write durable before the next): a recycled chain segment (all
+    /// its records `<= compacted_index`) first gets its **header** zeroed, so it leaves the
+    /// chain and the slot is unused (what recycling it would do anyway, one activation
+    /// early); then its data region is zeroed in ascending chunks; only then may an activation
+    /// write the new [`MINOR_ZEROED`] header. A cut at any point leaves either the old segment
+    /// (header intact, data untouched) or an unused slot, never a header over stale data. A
+    /// header write or zeroing cut partway leaves a corrupt block 0 over a zero data region
+    /// or over a compacted segment's frames, which recovery reads as unused (step 1a of
+    /// [`crate::recovery`]); the next writable open zeroes that block 0 before anything else
+    /// writes ([`Self::clear_transition_headers`]). A
+    /// slot that is unused at open (fresh, scrubbed, or left by a cut mid-preparation) is
+    /// **verified** instead: each chunk is read and only a non-zero one is overwritten.
+    ///
+    /// [`Self::open`] prepares the first activation's slot before returning. A commit that
+    /// finds its slot not ready finishes the preparation synchronously (always correct, but it
+    /// then pays for the clearing on its own latency). A store error poisons the engine like a
+    /// failed commit write.
+    pub fn prepare_step(&mut self) -> Result<bool> {
+        if self.poisoned {
+            return Ok(false);
+        }
+        let Some(slot) = self.prep_target()? else {
+            return Ok(false);
+        };
+        if self.prep.next < self.geo.segment_len {
+            self.prep_chunk(slot)?;
+        }
+        Ok(self.prep.next < self.geo.segment_len)
+    }
+
+    /// `true` when [`Self::prepare_step`] has work to do: the next activation's slot is known
+    /// and not ready yet.
+    #[must_use]
+    pub fn needs_prepare(&self) -> bool {
+        if self.poisoned {
+            return false;
+        }
+        match self.prep.slot {
+            Some(s) if matches!(self.slot_state(s), SlotState::Unused) => {
+                self.prep.next < self.geo.segment_len
+            }
+            _ => self.next_activation_slot().is_some(),
+        }
+    }
+
+    fn prepare_all(&mut self) -> Result<()> {
+        while self.prepare_step()? {}
+        Ok(())
+    }
+
+    /// The prepared slot for the next activation, finishing its preparation synchronously
+    /// when [`Self::prepare_step`] has not (the fallback for a caller that is never idle).
+    fn prepare_now(&mut self) -> Result<u32> {
+        loop {
+            let slot = self
+                .prep_target()?
+                .ok_or_else(|| err(WalErrorKind::RingFull, "ring full: no reclaimable slot"))?;
+            if self.prep.next >= self.geo.segment_len {
+                return Ok(slot);
+            }
+            self.prep_chunk(slot)?;
+        }
+    }
+
+    /// The slot under preparation, starting on [`Self::next_activation_slot`] (retiring it
+    /// first when it is a compacted chain segment) when there is none.
+    fn prep_target(&mut self) -> Result<Option<u32>> {
+        if let Some(s) = self.prep.slot {
+            if matches!(self.slot_state(s), SlotState::Unused) {
+                return Ok(Some(s));
+            }
+        }
+        self.prep = Prep::default();
+        let Some(slot) = self.next_activation_slot() else {
+            return Ok(None);
+        };
+        let verify = match self.slot_state(slot) {
+            SlotState::Unused => true,
+            SlotState::Live(_) => {
+                self.retire_front(slot)?;
+                false
+            }
+            SlotState::Orphan(_) | SlotState::Corrupt => return Ok(None),
+        };
+        self.prep = Prep {
+            slot: Some(slot),
+            next: BLOCK_U64,
+            verify,
+        };
+        Ok(Some(slot))
+    }
+
+    /// Durably zeroes the header of the oldest chain segment `slot` (every record in it is
+    /// `<= compacted_index`) and drops it from the chain: the first step of recycling it.
+    fn retire_front(&mut self, slot: u32) -> Result<()> {
+        if let Err(e) = self.zero_header(slot) {
+            self.poisoned = true;
+            return Err(e);
+        }
+        self.chain.pop_front();
+        self.stats.recycled = self.stats.recycled.saturating_add(1);
+        Ok(())
+    }
+
+    /// Clears the next chunk (`<= PREP_CHUNK`) of the slot under preparation (read first when
+    /// verifying; a chunk already zero is not rewritten).
+    fn prep_chunk(&mut self, slot: u32) -> Result<()> {
+        let start = self.prep.next;
+        let room = self.geo.segment_len.saturating_sub(BLOCK_U64);
+        let chunk = usize::try_from(room).map_or(PREP_CHUNK, |r| r.min(PREP_CHUNK));
+        self.prep_buf.ensure(chunk)?;
+        let stop = start.saturating_add(chunk as u64).min(self.geo.segment_len);
+        let len = usize::try_from(stop.saturating_sub(start)).unwrap_or(0);
+        let Some(bytes) = self.prep_buf.as_mut_slice().get_mut(..len) else {
+            return Err(err(
+                WalErrorKind::InvalidConfig,
+                "preparation buffer too small",
+            ));
+        };
+        let dirty = if self.prep.verify {
+            if let Err(e) = self.store.read_at(slot, start, bytes) {
+                bytes.fill(0);
+                return Err(e);
+            }
+            bytes.iter().any(|&b| b != 0)
+        } else {
+            true
+        };
+        if dirty {
+            bytes.fill(0);
+            if let Err(e) = self.store.write_durable(slot, start, bytes) {
+                self.poisoned = true;
+                return Err(e);
+            }
+        }
+        self.prep.next = stop;
         Ok(())
     }
 

@@ -835,10 +835,10 @@ pub fn drop_disabled_pod_spec_fields(spec: &mut PodSpec, old: Option<&PodSpec>) 
             drop_atomic_write_volume_users(v);
         }
     }
-    if !old.is_some_and(|o| o.scheduling_group.is_some()) {
+    if old.is_none_or(|o| o.scheduling_group.is_none()) {
         spec.scheduling_group = None;
     }
-    if !old.is_some_and(|o| !o.eviction_responders.is_empty()) {
+    if old.is_none_or(|o| o.eviction_responders.is_empty()) {
         spec.eviction_responders.clear();
     }
 }

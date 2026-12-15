@@ -21,6 +21,24 @@
 //! * **Catch-up from history.** `subscribe(from_rev)` registers for live events
 //!   `> head` atomically with commits, and replays `(from_rev, head]` by pulling
 //!   directly from the shared [`crate::DeltaRing`] (not counted against the queue).
+//! * **Cursor-local batches are budgeted (F-165).** A cursor's private batch of
+//!   catch-up deltas or WatchList initial entries holds strong references that
+//!   outlive ring eviction and a revoked snapshot, so it is charged to the same
+//!   store-wide meter as live queues ([`crate::MvccConfig::watch_buffer_max_bytes`])
+//!   *before* it is buffered, and given back once the batch is delivered (or the
+//!   cursor fails or is dropped). Catch-up charges whole atomic revisions, so a
+//!   revision is buffered completely or not at all; a cursor that cannot fit
+//!   even its next revision (initial entry) while holding nothing fails like an
+//!   overflowed watcher instead of buffering past the budget. See
+//!   `MvccWatch::reserve_buf` for why this charges instead of splitting a
+//!   revision with an intra-revision offset.
+//! * **One bounded reservation (F-165b).** Live fan-out and cursor-local
+//!   batches take headroom through the same compare-and-swap, [`try_reserve`]:
+//!   a live revision reserves its whole charge for a watcher before its first
+//!   delta is queued (and is accounted exactly once), so no interleaving of the
+//!   two producers can leave the meter above the budget. A live revision that
+//!   does not fit overflows the watcher as before (retryable close, or `410`
+//!   once compacted); nothing is queued partially or silently dropped.
 //! * **Strict capacity, sticky overflow.** Live events are handed to the consumer one
 //!   at a time straight from the bounded queue (no private prefetch), so at most
 //!   `queue_capacity` live events are ever undelivered. Overflow is checked before
@@ -84,6 +102,25 @@ const SCAN_BUDGET: usize = 1024;
 /// keep retained history within [`crate::MvccConfig::retained_history_max_bytes`].
 pub(crate) const WATCHLIST_SNAPSHOT_EVICTED: &str =
     "WatchList initial snapshot evicted: retained history over budget; retry";
+
+/// Retryable error of a WatchList cursor whose next initial entry does not fit
+/// [`crate::MvccConfig::watch_buffer_max_bytes`] while it buffers nothing
+/// (F-165): undelivered watch payload is over budget, the client re-lists.
+pub(crate) const WATCHLIST_BUFFER_OVER_BUDGET: &str =
+    "WatchList initial events over the watch buffer budget; retry";
+
+/// A drained cursor batch buffer above this many bytes of item slots is freed
+/// rather than kept for reuse (AGENTS.md `ScratchBuf`: a huge atomic revision
+/// must not pin its slot array once delivered).
+const BUF_SHRINK_BYTES: usize = 64 * 1024;
+
+/// Budget charge of one WatchList initial entry while it is buffered (F-165):
+/// key, value and the same fixed overhead a delta is charged.
+fn initial_charge(e: &KvEntry) -> usize {
+    crate::DELTA_OVERHEAD_BYTES
+        .saturating_add(e.key.len())
+        .saturating_add(e.value.len())
+}
 
 /// One pinned WatchList revision: its cursors and the snapshot they share.
 #[derive(Debug)]
@@ -215,6 +252,56 @@ const _: () = assert!(
     "MAX_REVISION must fit in the lower 63 bits of Item::Bookmark"
 );
 
+/// Reserve `charge` bytes of the store-wide watch-buffer `meter`, bounded by
+/// `budget` (`0` = unbounded). `false` (nothing reserved) when that would
+/// exceed `budget`.
+///
+/// F-165b: the single admission operation for **both** producers, live
+/// fan-out ([`Registry::fanout`] / [`Registry::fanout_batch`]) and
+/// cursor-local batches (`MvccWatch::reserve_buf`). Check and charge are one
+/// atomic step, so a cursor reserving while a live revision is being admitted
+/// cannot take the same headroom (a separate load, check and later
+/// `fetch_add` could, leaving both charged above the cap). One RMW per
+/// admitted revision and watcher, like the `fetch_add` it replaces; no
+/// allocation.
+#[inline]
+pub(crate) fn try_reserve(meter: &AtomicUsize, budget: usize, charge: usize) -> bool {
+    if charge == 0 {
+        return true;
+    }
+    if budget == 0 {
+        meter.fetch_add(charge, Ordering::Relaxed);
+        return true;
+    }
+    // A CAS loop rather than `fetch_update` (deprecated on current
+    // toolchains) / `try_update` (newer than the MSRV).
+    let mut cur = meter.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = cur.checked_add(charge).filter(|&n| n <= budget) else {
+            return false;
+        };
+        match meter.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(seen) => cur = seen,
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only (F-165b), one-shot: run by a live fan-out once it admitted a
+    /// watcher's revision against the watch-buffer budget and *before* that
+    /// revision is queued (hub and slot locks held: must not take either).
+    pub(crate) static LIVE_ADMIT_HOOK: core::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn live_admit_hook() {
+    if let Some(f) = LIVE_ADMIT_HOOK.with(|h| h.borrow_mut().take()) {
+        f();
+    }
+}
 #[derive(Debug)]
 pub(crate) enum Item {
     Delta(Arc<Delta>),
@@ -286,10 +373,10 @@ struct SlotState {
 }
 
 impl SlotState {
-    fn push_back(&mut self, item: Item, meter: &AtomicUsize) {
-        let c = item.queued_charge();
-        self.bytes = self.bytes.saturating_add(c);
-        meter.fetch_add(c, Ordering::Relaxed);
+    /// Queue `item` whose [`Item::queued_charge`] the caller already reserved
+    /// in the shared meter with [`try_reserve`] (F-165b: never charged twice).
+    fn push_reserved(&mut self, item: Item) {
+        self.bytes = self.bytes.saturating_add(item.queued_charge());
         self.queue.push_back(item);
     }
 
@@ -451,7 +538,6 @@ impl BatchScratch {
         }
     }
 }
-
 /// Watcher registry bucketed by exact prefix.
 #[derive(Debug, Default)]
 pub(crate) struct Registry {
@@ -506,10 +592,11 @@ impl Registry {
         self.watchers
     }
 
-    /// `true` when queuing `charge` more bytes would exceed the budget: the
+    /// Reserve `charge` bytes for a live revision about to be queued
+    /// ([`try_reserve`], F-165b). `false` (nothing reserved) = over budget: the
     /// watcher overflows instead (retryable, like a full queue).
-    fn over_budget(&self, charge: usize) -> bool {
-        self.budget != 0 && self.meter.load(Ordering::Relaxed).saturating_add(charge) > self.budget
+    fn reserve(&self, charge: usize) -> bool {
+        try_reserve(&self.meter, self.budget, charge)
     }
 
     /// Register `slot` under each of its (normalized) prefixes with one id.
@@ -600,8 +687,10 @@ impl Registry {
                     continue;
                 }
                 slot.last_matched.store(delta.rev, Ordering::Release);
+                // F-165b: the capacity check first, then one bounded
+                // reservation that is also the charge (no check-then-add).
                 let full = st.queue.len() >= st.cap;
-                if full || self.over_budget(delta.queued_charge()) {
+                if full || !self.reserve(delta.queued_charge()) {
                     if full {
                         observe(&slot.prefixes, WatchActivity::QueueFull);
                     }
@@ -616,7 +705,9 @@ impl Registry {
                     overflowed += 1;
                     self.evict.push((*id, slot.clone()));
                 } else {
-                    st.push_back(Item::Delta(delta.clone()), &self.meter);
+                    #[cfg(test)]
+                    live_admit_hook();
+                    st.push_reserved(Item::Delta(delta.clone()));
                 }
                 if let Some(w) = st.waker.take() {
                     wakers.push(w);
@@ -717,8 +808,10 @@ impl Registry {
                 continue;
             }
             slot.last_matched.store(rev, Ordering::Release);
+            // F-165b: the whole revision is reserved for this watcher in one
+            // bounded step before its first delta is queued.
             let full = st.queue.len().saturating_add(hits.len()) > st.cap;
-            if full || self.over_budget(charge) {
+            if full || !self.reserve(charge) {
                 if full {
                     observe(&slot.prefixes, WatchActivity::QueueFull);
                 }
@@ -728,10 +821,11 @@ impl Registry {
                 overflowed += 1;
                 self.evict.push((first.id, Arc::clone(slot)));
             } else {
-                // This lock covers the whole revision. Account it with one
-                // atomic operation before any consumer can dequeue an item.
+                #[cfg(test)]
+                live_admit_hook();
+                // `self.reserve(charge)` already charged `self.meter`; record
+                // the matching slot byte total before releasing `slot.state`.
                 st.bytes = st.bytes.saturating_add(charge);
-                self.meter.fetch_add(charge, Ordering::Relaxed);
                 st.queue.extend(
                     hits.iter()
                         .filter_map(|&(_, i)| deltas.get(i))
@@ -790,7 +884,8 @@ impl Registry {
                     continue;
                 }
                 st.last_bookmark = rev;
-                st.push_back(Item::bookmark(rev, false), &self.meter);
+                // Bookmarks carry no budget charge (nothing to reserve).
+                st.push_reserved(Item::bookmark(rev, false));
                 sent += 1;
                 if let Some(w) = st.waker.take() {
                     wakers.push(w);
@@ -832,6 +927,9 @@ pub struct MvccWatch {
     phase: Phase,
     /// Catch-up deltas / WatchList initial items only (never live-queue items).
     buf: VecDeque<Item>,
+    /// Watch-buffer budget bytes reserved for `buf`'s current batch (F-165),
+    /// given back to the shared meter when `buf` drains, on failure and on drop.
+    buf_bytes: usize,
     /// [`REGISTERED`] | [`WATCHLIST`] | [`MORE_IN_REV`].
     flags: u8,
     /// Snapshot revision pinned while [`WATCHLIST`] is set.
@@ -881,6 +979,7 @@ impl MvccWatch {
             pos: from,
             phase,
             buf: VecDeque::new(),
+            buf_bytes: 0,
             flags: REGISTERED,
             wl_rev: 0,
         })
@@ -913,6 +1012,7 @@ impl MvccWatch {
                 after: None,
             },
             buf: VecDeque::new(),
+            buf_bytes: 0,
             flags: REGISTERED | WATCHLIST,
             wl_rev: rev,
         })
@@ -970,7 +1070,75 @@ impl MvccWatch {
         self.deregister();
         self.release_watchlist();
         self.buf = VecDeque::new();
+        self.release_buf();
         self.phase = Phase::Failed(err);
+    }
+
+    /// Reserve `charge` bytes of the store-wide watch-buffer budget for a batch
+    /// about to stay in `buf` (F-165). `false` (nothing reserved) when that
+    /// would exceed [`crate::MvccConfig::watch_buffer_max_bytes`].
+    ///
+    /// Approach (F-165, residual of F-106): rather than streaming one atomic
+    /// revision in bounded chunks behind an intra-revision offset (which would
+    /// put partially delivered revisions in cursor state and every resume /
+    /// bookmark path), a batch is charged to the meter live queues already use,
+    /// before it is buffered. Revision completeness and ordering are untouched:
+    /// a batch is still whole revisions (or initial entries) in order, and a
+    /// cursor that cannot fit its next unit fails exactly like an overflowed
+    /// watcher, so the client resumes or re-lists. Cursor-held payload is thus
+    /// bounded by the same budget as queued live events, wherever the ring or
+    /// a revoked snapshot no longer holds it. One compare-and-swap per batch,
+    /// the same [`try_reserve`] live fan-out admits revisions with (F-165b).
+    fn reserve_buf(&mut self, charge: usize) -> bool {
+        let ok = try_reserve(
+            &self.slot.meter,
+            self.core.cfg.watch_buffer_max_bytes,
+            charge,
+        );
+        if ok {
+            self.buf_bytes = self.buf_bytes.saturating_add(charge);
+        }
+        ok
+    }
+
+    /// Test-only (F-165b): the cursor-side reservation, as a cursor batch
+    /// takes it.
+    #[cfg(test)]
+    pub(crate) fn reserve_for_test(&mut self, charge: usize) -> bool {
+        self.reserve_buf(charge)
+    }
+
+    /// Budget bytes a new batch may take now (a hint; [`Self::reserve_buf`]
+    /// re-checks atomically).
+    fn buf_headroom(&self) -> usize {
+        match self.core.cfg.watch_buffer_max_bytes {
+            0 => usize::MAX,
+            budget => budget.saturating_sub(self.slot.meter.load(Ordering::Relaxed)),
+        }
+    }
+
+    /// `buf` was drained or cleared: give its batch's charge back and free an
+    /// oversized slot array (F-165).
+    fn release_buf(&mut self) {
+        if self.buf_bytes != 0 {
+            self.slot.meter.fetch_sub(self.buf_bytes, Ordering::Relaxed);
+            self.buf_bytes = 0;
+        }
+        if self
+            .buf
+            .capacity()
+            .saturating_mul(core::mem::size_of::<Item>())
+            > BUF_SHRINK_BYTES
+        {
+            self.buf = VecDeque::new();
+        }
+    }
+
+    /// Fail a cursor whose next batch does not fit the watch-buffer budget
+    /// (F-165), the way [`Self::check_overflow`] fails an overflowed watcher.
+    fn fail_over_budget(&mut self, err: StoreError) {
+        self.core.overflows.fetch_add(1, Ordering::Relaxed);
+        self.fail(err);
     }
 
     /// Enter the sticky `503` state once the store closed this watcher
@@ -1008,6 +1176,11 @@ impl MvccWatch {
 
     /// Stream up to [`BATCH`] snapshot entries, prefix by prefix (normalized
     /// prefixes cover disjoint ascending key ranges, so this is key order).
+    ///
+    /// F-165: the batch is charged to the watch-buffer budget before the cursor
+    /// keeps it (it outlives a revoked snapshot); it stops early at the
+    /// budget, and a cursor that cannot fit even one entry fails with a
+    /// retryable `503` (the client re-lists). Only called with `buf` empty.
     fn fill_initial(&mut self) {
         let held = match &self.phase {
             Phase::Initial { snap, .. } => snap.upgrade(),
@@ -1019,40 +1192,65 @@ impl MvccWatch {
             self.fail(StoreError::Transient(WATCHLIST_SNAPSHOT_EVICTED));
             return;
         };
-        let Phase::Initial { idx, after, .. } = &mut self.phase else {
-            return;
-        };
-        while let Some(prefix) = self.slot.prefixes.get(*idx) {
-            let lo = match after.as_deref() {
-                Some(k) => Bound::Excluded(k),
-                None => Bound::Included(prefix.as_ref()),
-            };
-            let room = BATCH.saturating_sub(self.buf.len());
-            let mut last = None;
-            let mut n = 0;
-            for e in snap
-                .tree
-                .range_from(lo)
-                .take_while(|e| e.key.starts_with(prefix))
-                .take(room)
-            {
-                last = Some(e.key.clone());
-                self.buf.push_back(Item::Initial(e.clone()));
-                n += 1;
-            }
-            if n != 0 {
-                observe(
-                    std::slice::from_ref(prefix),
-                    WatchActivity::InitialEvents(n),
-                );
-            }
-            if n == room {
-                // Buffer full: resume after `last` within this prefix.
-                *after = last;
+        let headroom = self.buf_headroom();
+        let mut charge = 0usize;
+        let mut over = false;
+        let done = {
+            let Phase::Initial { idx, after, .. } = &mut self.phase else {
                 return;
+            };
+            loop {
+                let Some(prefix) = self.slot.prefixes.get(*idx) else {
+                    break true;
+                };
+                let lo = match after.as_deref() {
+                    Some(k) => Bound::Excluded(k),
+                    None => Bound::Included(prefix.as_ref()),
+                };
+                let room = BATCH.saturating_sub(self.buf.len());
+                let mut last = None;
+                let mut n = 0;
+                for e in snap
+                    .tree
+                    .range_from(lo)
+                    .take_while(|e| e.key.starts_with(prefix))
+                    .take(room)
+                {
+                    let c = initial_charge(e);
+                    if charge.saturating_add(c) > headroom {
+                        over = true;
+                        break;
+                    }
+                    charge = charge.saturating_add(c);
+                    last = Some(e.key.clone());
+                    self.buf.push_back(Item::Initial(e.clone()));
+                    n += 1;
+                }
+                if n != 0 {
+                    observe(
+                        std::slice::from_ref(prefix),
+                        WatchActivity::InitialEvents(n),
+                    );
+                }
+                if over || n == room {
+                    // Batch full (or at the budget): resume after `last` within
+                    // this prefix.
+                    if last.is_some() {
+                        *after = last;
+                    }
+                    break false;
+                }
+                *idx += 1;
+                *after = None;
             }
-            *idx += 1;
-            *after = None;
+        };
+        if !self.reserve_buf(charge) || (over && self.buf.is_empty()) {
+            drop(snap);
+            self.fail_over_budget(StoreError::Transient(WATCHLIST_BUFFER_OVER_BUDGET));
+            return;
+        }
+        if !done {
+            return;
         }
         let rev = snap.rev;
         drop(snap);
@@ -1062,6 +1260,16 @@ impl MvccWatch {
         self.release_watchlist();
     }
 
+    /// Buffer whole revisions of `(scanned, until]` from the ring, up to
+    /// [`BATCH`] items / [`SCAN_BUDGET`] scanned deltas.
+    ///
+    /// F-165: each revision's matching deltas are charged to the watch-buffer
+    /// budget before any of them is buffered, so a revision is buffered whole
+    /// or not at all and never past the budget: the batch ends before a
+    /// revision that does not fit, and a cursor that cannot fit its next
+    /// revision while holding nothing fails like an overflowed watcher
+    /// (closed for resume from its last delivered revision, or `410` once
+    /// history compacted past it). Only called with `buf` empty.
     fn fill_catch_up(&mut self, scanned: u64, until: u64) {
         let ring = read(&self.core.ring);
         if scanned < ring.floor() {
@@ -1073,13 +1281,26 @@ impl MvccWatch {
             self.fail(err);
             return;
         }
+        let headroom = self.buf_headroom();
+        let mut charge = 0usize;
+        let mut over = false;
         let mut pos = scanned;
         let mut scanned_deltas = 0usize;
         let (buf, prefixes) = (&mut self.buf, &self.slot.prefixes);
         let before = buf.len();
         for (rev, deltas) in ring.range_revs(scanned, until) {
-            // Consume an entire atomic revision before checking batch/scan budgets so
-            // multi-key single-revision commits are never split across catch-up steps.
+            // Charge the entire atomic revision before buffering any of it, and
+            // consume it whole before checking batch/scan budgets, so a
+            // multi-key single-revision commit is never split across steps.
+            let rev_charge = deltas
+                .iter()
+                .filter(|d| key_matches(prefixes, d.key()))
+                .fold(0usize, |acc, d| acc.saturating_add(d.queued_charge()));
+            if charge.saturating_add(rev_charge) > headroom {
+                over = true;
+                break;
+            }
+            charge = charge.saturating_add(rev_charge);
             for d in deltas {
                 scanned_deltas += 1;
                 if key_matches(prefixes, d.key()) {
@@ -1091,9 +1312,27 @@ impl MvccWatch {
                 break;
             }
         }
+        let floor = ring.floor();
         drop(ring);
-        if buf.len() > before {
-            observe(prefixes, WatchActivity::InitialEvents(buf.len() - before));
+        if !self.reserve_buf(charge) || (over && self.buf.is_empty()) {
+            // Nothing of this batch was exposed: everything delivered so far
+            // ends on a revision boundary, so resuming from `self.pos` is exact.
+            let err = if self.pos < floor {
+                StoreError::Compacted {
+                    requested: Revision(self.pos),
+                    compacted: Revision(floor),
+                }
+            } else {
+                StoreError::Transient(rk_store_api::WATCH_OVERFLOWED)
+            };
+            self.fail_over_budget(err);
+            return;
+        }
+        if self.buf.len() > before {
+            observe(
+                &self.slot.prefixes,
+                WatchActivity::InitialEvents(self.buf.len() - before),
+            );
         }
         self.phase = if pos >= until {
             Phase::Live
@@ -1222,11 +1461,14 @@ impl WatchCursor for MvccWatch {
                     (&item, self.buf.front()),
                     (Item::Delta(a), Some(Item::Delta(b))) if a.rev == b.rev
                 );
-                if self.buf.is_empty()
-                    && matches!(self.phase, Phase::Live)
-                    && self.buf.capacity() > WATCH_QUEUE_SHRINK_CAP
-                {
-                    self.buf = VecDeque::new();
+                if self.buf.is_empty() {
+                    // The batch is delivered (F-165): give its charge back.
+                    self.release_buf();
+                    if matches!(self.phase, Phase::Live)
+                        && self.buf.capacity() > WATCH_QUEUE_SHRINK_CAP
+                    {
+                        self.buf = VecDeque::new();
+                    }
                 }
                 return self.deliver(item, !more_same_rev);
             }
@@ -1259,6 +1501,9 @@ impl Drop for MvccWatch {
     fn drop(&mut self) {
         self.deregister();
         self.release_watchlist();
+        // Give a buffered batch's watch-buffer charge back (F-165).
+        self.buf.clear();
+        self.release_buf();
         // Free undelivered live events (and their watch-buffer charge) now, not
         // when the last `WatchProbe` lets go of the slot.
         let queued = {

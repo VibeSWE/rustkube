@@ -115,6 +115,9 @@ async fn psa_audit_annotations_reach_shipped_audit_log_for_allowed_and_denied_re
             e["namespace"] == "psa-audit-e2e"
                 && e["resource"] == "pods"
                 && e["verb"] == "create"
+                // The scheduler's `pods/binding` create is also a 201 on the
+                // allowed Pod; only the Pod create itself carries PSA annotations.
+                && e["subresource"].as_str().unwrap_or_default().is_empty()
                 && e["statusCode"] == expected_code
         });
         let ev = matched.unwrap_or_else(|| {

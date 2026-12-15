@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Release gate for build-graph node `rk-apiserver-aggregation` (shipped-server
-# Definition of Done): builds the RELEASE `rustkube-server-single` binary and
+# Definition of Done): builds the shipped `rustkube-server-single` (gate profile by
+# default, tools/lib/build-rk.sh) and
 # drives it with real upstream `kubectl v1.37.3` (pinned + sha256-verified via
 # tools/kubectl-skew-harness): `apiregistration.k8s.io/v1` discovery, the
 # `kube-system/extension-apiserver-authentication` ConfigMap, and a local HTTPS
@@ -18,7 +19,9 @@
 # Unprivileged: the server runs with --fake-runtime --no-proxy.
 #
 # Environment knobs:
-#   RK_AGG_SERVER_BIN=<path>   prebuilt release rustkube-server-single (skips cargo)
+#   RK_AGG_SERVER_BIN=<path>   prebuilt rustkube-server-single (skips cargo)
+#   RK_BUILD_PROFILE=gate|release  Self-build profile (tools/lib/build-rk.sh; default gate ->
+#                             target/gate/; release only for qualifying/measured runs)
 #   KUBECTL=<path>             kubectl to use (default: pinned v1.37.3)
 #   SKEW_HARNESS_CACHE=<dir>   pinned binary cache directory
 #
@@ -38,10 +41,9 @@ fi
 if [[ -n "${RK_AGG_SERVER_BIN:-}" ]]; then
     server_bin="${RK_AGG_SERVER_BIN}"
 else
-    echo "==> [apiserver-aggregation] building release rustkube-server-single" >&2
-    (cd "$repo_root" && cargo build --release --locked -p rustkube-server-single --bin rustkube-server-single)
-    target_dir="${CARGO_TARGET_DIR:-${repo_root}/target}"
-    server_bin="${target_dir}/release/rustkube-server-single"
+    echo "==> [apiserver-aggregation] building rustkube (tools/lib/build-rk.sh, default profile gate)" >&2
+    bin_dir=$("$repo_root/tools/lib/build-rk.sh" --default-profile gate --repo-root "$repo_root")
+    server_bin="${bin_dir}/rustkube-server-single"
 fi
 
 if [[ ! -x "$server_bin" ]]; then

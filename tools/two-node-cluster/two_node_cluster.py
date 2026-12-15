@@ -47,7 +47,9 @@ IP), and submits a UID+resourceVersion-bound `/approval` update (`pending_servin
 
 Teardown (always, also on SIGINT/SIGTERM/SIGHUP and via `teardown`) runs
 agent before server; per node: stop units, `cgroup.kill` the run's cgroup,
-delete the `inet rustkube_proxy` table only when this run created it,
+delete the `inet rustkube_proxy` and `inet rustkube_netpol` tables only
+when this run created them (F-274: a netpol table left behind made the next
+run, with a new node name, fail cluster-up),
 delete only this run's `proto 247` route, restore a sysctl this run changed,
 lazily unmount (`umount2(MNT_DETACH | UMOUNT_NOFOLLOW)`, deepest first)
 mounts STRICTLY under the run's workdir, remove the workdir, then verify no
@@ -91,6 +93,10 @@ RESULT_MARK = "RK2N-RESULT "
 # babel 42, bgp 186, isis 187, ospf 188, rip 189, eigrp 192).
 ROUTE_PROTO = 247
 PROXY_TABLE = ("inet", "rustkube_proxy")  # rk-proxy-nft RUSTKUBE_TABLE
+NETPOL_TABLE = ("inet", "rustkube_netpol")  # rk-netpol-nft NETPOL_TABLE
+# The nftables tables a run creates, with the state key recording that it did
+# (preflight proves each absent first). Native NetworkPolicy runs on both nodes.
+RUN_TABLES = ((PROXY_TABLE, "owns_proxy_table"), (NETPOL_TABLE, "owns_netpol_table"))
 CNI_NETWORK = "rk2n"
 CNI_CONF_NAME = "10-rk2n.conflist"
 CNI_PLUGINS = ("ptp", "host-local", "loopback")
@@ -182,8 +188,9 @@ COEXISTENCE: tuple[tuple[str, str, str, str], ...] = (
     (
         "netfilter",
         "kube-proxy iptables(-nft) KUBE-* chains, flannel FLANNEL-*, kube-router KUBE-ROUTER-*",
-        "rk-proxy owns only table `inet rustkube_proxy` (refused if it pre-exists; deleted on teardown): ClusterIP "
-        "rules match only --service-cidr, NodePort rules only --node-port-range; CNI uses no ipMasq/portmap",
+        "rk-proxy owns only table `inet rustkube_proxy`, native NetworkPolicy only `inet rustkube_netpol` (each refused if it "
+        "pre-exists; deleted on teardown): ClusterIP rules match only --service-cidr, NodePort rules only --node-port-range; "
+        "CNI uses no ipMasq/portmap",
         "isolated (shared-benign: both use the 0x4000 masquerade mark; K3s's nat binding at prio 100 precedes rk-proxy's 110)",
     ),
     ("cni-conf-dir", "/var/lib/rancher/k3s/agent/etc/cni/net.d", "<workdir>/cni/net.d (--cni-conf-dir)", "isolated"),
@@ -268,6 +275,10 @@ class Plan:
     k3s_cidrs: list[str] = field(default_factory=lambda: list(K3S_DEFAULT_CIDRS))
     k3s_node_port_range: str = K3S_DEFAULT_NODE_PORT_RANGE
     agent_proxy: bool = True
+    # Keep the server's built-in local.csi.rustkube.io driver (default off: `--no-local-csi`, so a
+    # server node that also hosts K3s never touches its local-path storage). Only for venues without
+    # K3s (the nspawn storage e2e venue).
+    local_csi: bool = False
     image: str = DEFAULT_IMAGE
     e2e_test: str | None = None
     resolv_conf: str | None = None
@@ -649,7 +660,7 @@ def server_argv(p: Plan) -> list[str]:
         f"{p.server_bin_dir}/rustkube-server-single",
         "server",
         "--single-node",
-        "--no-local-csi",
+        *([] if p.local_csi else ["--no-local-csi"]),
         "--spawn-runtime", "--stop-runtime-on-exit",
         "--no-coredns",  # nightly-2n applies its own coredns-2n.json
         "--enable-agent-join",
@@ -975,10 +986,15 @@ def route_is_direct(route_get: list, iface: str) -> tuple[bool, str]:
     return True, f"on-link via {iface}"
 
 
+def nft_table_listed(nft_tables_out: str, table: tuple[str, str]) -> bool:
+    """`nft list tables` contains `table <family> <name>`."""
+    want = f"table {table[0]} {table[1]}"
+    return any(line.strip() == want for line in nft_tables_out.splitlines())
+
+
 def proxy_table_listed(nft_tables_out: str) -> bool:
     """`nft list tables` contains `table inet rustkube_proxy`."""
-    want = f"table {PROXY_TABLE[0]} {PROXY_TABLE[1]}"
-    return any(line.strip() == want for line in nft_tables_out.splitlines())
+    return nft_table_listed(nft_tables_out, PROXY_TABLE)
 
 
 def our_route_present(route_show: list, cidr: str) -> bool:
@@ -1215,8 +1231,13 @@ def node_preflight(plan: Plan, role: str) -> dict:
     rc, out, err = sh(["nft", "list", "tables"])
     if rc != 0:
         viol.append(f"nft list tables failed: {err.strip()[:200]}")
-    elif proxy_table_listed(out):
-        viol.append(f"nft table {' '.join(PROXY_TABLE)} already exists (another RustKube on this node?)")
+    else:
+        for table, _ in RUN_TABLES:
+            if nft_table_listed(out, table):
+                viol.append(
+                    f"nft table {' '.join(table)} already exists (another RustKube on this node, or one an earlier "
+                    f"run left: `nft delete table {' '.join(table)}` once no RustKube runs here)"
+                )
     for unit in plan.units(role):
         load, active = unit_state(unit)
         if load not in ("not-found", "unknown") or active not in ("inactive", "unknown"):
@@ -1261,7 +1282,61 @@ def _write_state(path: str, state: dict) -> None:
     os.replace(tmp, path)
 
 
+UNIT_FILE_DIR = "/run/systemd/system"  # runtime units: gone at reboot, removed by teardown
+
+
+def server_kill_mode(argv: list[str]) -> str:
+    """KillMode for a server unit, as the shipped `rustkube install-service` unit: `process` when
+    the server spawns a managed runtime it detaches on stop (`--spawn-runtime` without
+    `--stop-runtime-on-exit`), so `systemctl stop` leaves rustkube-anchor / rustkube-rt and their
+    pods running for the next start to adopt; `control-group` otherwise."""
+    return "process" if "--spawn-runtime" in argv and "--stop-runtime-on-exit" not in argv else "control-group"
+
+
+def unit_file_text(argv: list[str], log_path: str, workdir: str, description: str, env: dict[str, str] | None, kill_mode: str) -> str:
+    """A persistent unit equivalent to systemd_run_argv's transient one, with KillMode `kill_mode`.
+    A transient unit whose stop leaves processes behind (KillMode=process) stays loaded and cannot be
+    started again under the same name; a unit file can, as the installed service is."""
+    expect(kill_mode in ("process", "control-group"), f"bad KillMode {kill_mode!r}")
+    safe = re.compile(r"[A-Za-z0-9_.,:=/@+-]+")
+    for a in [*argv, log_path, workdir]:
+        expect(safe.fullmatch(a) is not None, f"refusing unit-file argument {a!r}")
+    expect(re.fullmatch(r"[A-Za-z0-9 _.:/()-]{1,200}", description) is not None, f"refusing unit description {description!r}")
+    envs = ["RUST_LOG=info"]
+    for k, val in sorted((env or {}).items()):
+        expect(re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", k) is not None and re.fullmatch(r"[A-Za-z0-9_.,:=/-]{0,256}", val) is not None, f"refusing unit env {k!r}")
+        envs.append(f"{k}={val}")
+    return "".join([
+        "[Unit]\n", f"Description={description}\n", "\n[Service]\n", "Type=simple\n",
+        f"ExecStart={' '.join(argv)}\n", f"KillMode={kill_mode}\n", "TimeoutStopSec=60\n",
+        f"WorkingDirectory={workdir}\n", f"StandardOutput=append:{log_path}\n", f"StandardError=append:{log_path}\n",
+        *[f"Environment={e}\n" for e in envs],
+    ])
+
+
+def _unit_file(unit: str) -> str:
+    expect(unit.endswith(".service") and unit.startswith(PREFIX + "-") and "/" not in unit, f"refusing foreign unit name {unit!r}")
+    return os.path.join(UNIT_FILE_DIR, unit)
+
+
 def _start_unit(unit: str, argv: list[str], log_path: str, workdir: str, desc: str, env: dict[str, str] | None = None) -> None:
+    """Start `unit`: a transient systemd-run unit (KillMode=control-group), except a server whose
+    stop detaches its managed runtime (server_kill_mode == process) or whose unit file a previous
+    such start already wrote, which runs from a unit file so it can stop and start again with the
+    detached runtime still in its cgroup (the default harness argv keeps the transient path)."""
+    kill = server_kill_mode(argv)
+    path = _unit_file(unit)
+    if kill == "process" or os.path.exists(path):
+        tmp = path + ".tmp"
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+        write_private(tmp, unit_file_text(argv, log_path, workdir, desc, env, kill), 0o644)
+        os.replace(tmp, path)
+        rc, out, err = sh(["systemctl", "daemon-reload"], timeout=60)
+        expect(rc == 0, f"systemctl daemon-reload failed: {(out + err).strip()[-400:]}")
+        rc, out, err = sh(["systemctl", "start", unit], timeout=60)
+        expect(rc == 0, f"systemctl start {unit} failed: {(out + err).strip()[-400:]}")
+        return
     rc, out, err = sh(systemd_run_argv(unit, argv, log_path, workdir, desc, env), timeout=60)
     expect(rc == 0, f"systemd-run {unit} failed: {(out + err).strip()[-400:]}")
 
@@ -1291,6 +1366,8 @@ def _prepare_common(plan: Plan, role: str, state: dict) -> dict:
         # rk-proxy runs on the server node always, on the agent node unless --no-agent-proxy;
         # preflight proved the table absent, so this run creates it.
         owns_proxy_table=role == "server" or plan.agent_proxy,
+        # F-274: native NetworkPolicy (the default) programs its table on both nodes.
+        owns_netpol_table=True,
         route_added=False,
         cgroup_created=False,
         ip_forward_prev=pre["facts"].get("ip_forward"),
@@ -1386,6 +1463,29 @@ def teardown_steps(role: str) -> list[str]:
     return stops + tail
 
 
+def _remove_run_tables(state: dict, problems: list[str]) -> str:
+    """Delete each nft table of RUN_TABLES this run recorded creating; keep
+    (and report) one it has no ownership record for."""
+    rc, out, err = sh(["nft", "list", "tables"])
+    expect(rc == 0, f"nft list tables failed: {err.strip()[:200]}")
+    done = []
+    for table, key in RUN_TABLES:
+        name = " ".join(table)
+        if not nft_table_listed(out, table):
+            done.append(f"{name}: absent")
+        elif state.get(key):
+            rc, o2, e2 = sh(["nft", "delete", "table", *table])
+            if rc == 0:
+                done.append(f"{name}: deleted (created by this run)")
+            else:  # still try the next table
+                done.append(f"{name}: delete failed")
+                problems.append(f"nft delete table {name} failed: {(o2 + e2).strip()[:200]}")
+        else:
+            done.append(f"{name}: kept (not created by this run)")
+            problems.append(f"nft table {name} exists but this run has no ownership record")
+    return "; ".join(done)
+
+
 def _sweep_cni_nat(network: str) -> str:
     """Remove this run's ptp-ipMasq / portmap nat rules (pods killed with the
     cgroup never ran CNI DEL) and their now-unreferenced CNI-* chains."""
@@ -1415,6 +1515,14 @@ def _stop_unit(unit: str) -> str:
         sh(["systemctl", "kill", "--signal=SIGKILL", unit], timeout=30)
         time.sleep(1)
     sh(["systemctl", "reset-failed", unit], timeout=30)
+    path = _unit_file(unit)
+    if os.path.exists(path):  # a KillMode=process server unit: kill what its stop left, drop the file
+        sh(["systemctl", "kill", "--kill-whom=all", "--signal=SIGKILL", unit], timeout=30)
+        time.sleep(1)
+        os.unlink(path)
+        sh(["systemctl", "daemon-reload"], timeout=60)
+        sh(["systemctl", "reset-failed", unit], timeout=30)
+        return f"stopped ({unit_state(unit)[1]}), unit file removed"
     return f"stopped ({unit_state(unit)[1]})"
 
 
@@ -1517,17 +1625,7 @@ def node_teardown(plan: Plan, role: str) -> dict:
                 else:
                     results[step] = _sweep_cni_nat(plan.cni_network())
             elif step == "nft-table":
-                rc, out, _ = sh(["nft", "list", "tables"])
-                if rc == 0 and proxy_table_listed(out):
-                    if state.get("owns_proxy_table"):
-                        rc, o2, e2 = sh(["nft", "delete", "table", *PROXY_TABLE])
-                        expect(rc == 0, f"nft delete table failed: {(o2 + e2).strip()}")
-                        results[step] = "deleted (created by this run)"
-                    else:
-                        results[step] = "kept (not created by this run)"
-                        problems.append(f"nft table {' '.join(PROXY_TABLE)} exists but this run has no ownership record")
-                else:
-                    results[step] = "absent"
+                results[step] = _remove_run_tables(state, problems)
             elif step == "route":
                 cidr = plan.pod_cidr(plan.peer(role))
                 if our_route_present(sh_json(["ip", "-j", "route", "show", cidr]), cidr):
@@ -2296,6 +2394,11 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--k3s-cidrs", default=",".join(K3S_DEFAULT_CIDRS), help="K3s cluster+service CIDRs on node B (comma-separated)")
         sp.add_argument("--k3s-node-port-range", default=K3S_DEFAULT_NODE_PORT_RANGE)
         sp.add_argument("--no-agent-proxy", action="store_true", help="run `rustkube agent --disable-proxy` (no nftables on node B)")
+        sp.add_argument(
+            "--local-csi",
+            action="store_true",
+            help="keep node A's built-in local.csi.rustkube.io driver (default: --no-local-csi; never on a K3s host)",
+        )
         sp.add_argument("--image", default=DEFAULT_IMAGE, help=f"busybox image for test pods (default {DEFAULT_IMAGE})")
         sp.add_argument("--resolv-conf", help="host resolv.conf for both kubelets (server and agent --resolv-conf)")
         sp.add_argument(
@@ -2354,6 +2457,7 @@ def plan_from_args(a: argparse.Namespace) -> Plan:
         k3s_cidrs=[c.strip() for c in a.k3s_cidrs.split(",") if c.strip()],
         k3s_node_port_range=a.k3s_node_port_range,
         agent_proxy=not a.no_agent_proxy,
+        local_csi=getattr(a, "local_csi", False),
         image=a.image,
         e2e_test=a.e2e_test,
         resolv_conf=a.resolv_conf,

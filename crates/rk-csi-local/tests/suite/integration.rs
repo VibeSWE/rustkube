@@ -46,13 +46,13 @@ fn vm_config(root: &Path) -> VolumeManagerConfig {
 }
 
 fn pv_spec(pv_name: &str, src: &rk_api_core::CSIPersistentVolumeSource) -> VolumeSpec {
-    VolumeSpec::Csi(CsiVolumeSpec::from_persistent_volume(
+    VolumeSpec::Csi(Box::new(CsiVolumeSpec::from_persistent_volume(
         pv_name,
         src,
         AccessModeKind::SingleNodeWriter,
         &[],
         false,
-    ))
+    )))
 }
 
 /// The kubelet acknowledges with `NotifyRegistrationStatus` right after the
@@ -263,7 +263,8 @@ async fn hybrid_backend_mounts_adopted_local_path_pv_in_process_without_copy() {
         "true".to_owned(),
     );
     mgr.add_pod(
-        &PodVolumes::new(p.clone(), "shop", "web-0").with_volume("orders", VolumeSpec::Csi(spec)),
+        &PodVolumes::new(p.clone(), "shop", "web-0")
+            .with_volume("orders", VolumeSpec::Csi(Box::new(spec))),
     )
     .unwrap();
     mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();

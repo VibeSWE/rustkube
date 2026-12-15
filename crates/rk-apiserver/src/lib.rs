@@ -69,6 +69,7 @@ pub(crate) mod hpa;
 pub mod httpcache;
 pub mod kind;
 pub mod legacy_core;
+pub mod legacy_token_tracking;
 pub mod loopback;
 pub mod metrics_api;
 pub mod node_proxy;
@@ -83,11 +84,18 @@ pub mod registry;
 pub mod rest;
 pub mod selector;
 pub mod server;
+pub(crate) mod server_trust;
 pub mod ssa;
 pub mod subresource;
 pub(crate) mod table;
 pub mod watch;
 pub mod webhook;
+pub(crate) mod yaml_wire;
+
+#[cfg(test)]
+mod ca_leaf_tests;
+#[cfg(test)]
+mod test_cert;
 
 pub use admission::AdmissionPlugin;
 pub use aggregation::{
@@ -98,7 +106,8 @@ pub use auth::{
     AlwaysAllow, AnonymousAuthenticator, Authenticator, Authorizer, AuthzAttributes,
     BoundObjectSource, BoundObjects, ChainAuthenticator, ConnPeer, Credentials, Decision,
     IMPERSONATION_CACHE_TTL, ImpersonationAudit, ImpersonationOutcome, ImpersonationRequest,
-    ImpersonationTarget, RESERVED_CLIENT_CERT_EXTRAS, scope_impersonation_audit,
+    ImpersonationTarget, InternalWrite, InternalWriteAudit, LEGACY_STAMP_BACKOFF,
+    LEGACY_STAMP_TIMEOUT, LegacySecretUse, RESERVED_CLIENT_CERT_EXTRAS, scope_impersonation_audit,
 };
 pub use catalog::{
     ApiCatalog, CatalogSnapshot, GroupInfo, RemoteVersion, ResourceInfo, SubresourceInfo,

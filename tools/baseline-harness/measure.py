@@ -705,6 +705,88 @@ def add_histogram_buckets(
     return out
 
 
+# Like-for-like storage latency (bench tail investigation, rc17). The two systems fill
+# etcd_request_duration_seconds with different populations: kube-apiserver (K3s) times EVERY etcd3
+# client call (get, list, listWithCount, create, update, delete, ...), RustKube times only committed
+# mutations (record_storage_commit: create, update, delete, txn). Reads are fast, so an all-operation
+# percentile is not comparable across the two. latency.etcd_mutations keeps only the committed-mutation
+# `operation` labels on BOTH sides; latency.etcd (all operations) is unchanged.
+ETCD_MUTATION_OPS: Tuple[str, ...] = ("create", "update", "delete", "txn")
+
+
+def etcd_op_of(skey: SeriesKey) -> str:
+    """The `operation` label of one etcd histogram series ("" when absent)."""
+    for k, v in skey[2]:
+        if k == "operation":
+            return v
+    return ""
+
+
+def etcd_op_buckets(
+    prev_series: Optional[Dict[SeriesKey, Dict[float, float]]],
+    curr_series: Dict[SeriesKey, Dict[float, float]],
+    prev_ok: Optional[Set[str]] = None,
+    curr_ok: Optional[Set[str]] = None,
+) -> Dict[str, Dict[float, float]]:
+    """Per-operation buckets: the per-series delta (prev_series given) or the cumulative counts."""
+    by_op: Dict[str, Dict[SeriesKey, Dict[float, float]]] = {}
+    for skey, b in curr_series.items():
+        by_op.setdefault(etcd_op_of(skey), {})[skey] = b
+    out: Dict[str, Dict[float, float]] = {}
+    for op, sub in by_op.items():
+        if prev_series is None:
+            agg: Dict[float, float] = {}
+            for b in sub.values():
+                agg = add_histogram_buckets(agg, b)
+            out[op] = agg
+        else:
+            prev_sub = {k: v for k, v in prev_series.items() if etcd_op_of(k) == op}
+            out[op] = diff_histogram_series(prev_sub, sub, prev_ok, curr_ok)
+    return out
+
+
+def add_op_buckets(
+    acc: Dict[str, Dict[float, float]], inc: Dict[str, Dict[float, float]]
+) -> Dict[str, Dict[float, float]]:
+    out = dict(acc)
+    for op, b in inc.items():
+        out[op] = add_histogram_buckets(out.get(op, {}), b)
+    return out
+
+
+def etcd_mutations_summary(
+    by_op: Dict[str, Dict[float, float]],
+    dt_sec: Optional[float],
+    metric_name: Optional[str],
+    window: str,
+) -> Dict[str, Any]:
+    """latency.etcd_mutations: the committed-mutation operations only, with the per-operation counts seen."""
+    merged: Dict[float, float] = {}
+    for op in ETCD_MUTATION_OPS:
+        merged = add_histogram_buckets(merged, by_op.get(op, {}))
+    es = summarize_histogram_ms(merged, dt_sec)
+    avail = es["count"] > 0
+    return {
+        "available": avail,
+        "reason": None if avail else "no committed-mutation operation label in the window",
+        "window": window,
+        "metric_name": metric_name,
+        "ops_included": list(ETCD_MUTATION_OPS),
+        "ops_seen": {op or "(none)": int(round(_histogram_total(b))) for op, b in sorted(by_op.items())},
+        "p50_ms": es["p50_ms"],
+        "p95_ms": es["p95_ms"],
+        "p99_ms": es["p99_ms"],
+        "count": es["count"],
+        "rate_per_sec": es["rate_per_sec"],
+    }
+
+
+def etcd_mutations_unavailable(reason: Optional[str], window: str) -> Dict[str, Any]:
+    return {"available": False, "reason": reason, "window": window, "metric_name": None,
+            "ops_included": list(ETCD_MUTATION_OPS), "ops_seen": {}, "p50_ms": None, "p95_ms": None,
+            "p99_ms": None, "count": None, "rate_per_sec": None}
+
+
 def histogram_quantile_seconds(buckets: Dict[float, float], q: float) -> Optional[float]:
     """PromQL-compatible linear-interpolated histogram_quantile (returns seconds)."""
     if not buckets:
@@ -2848,6 +2930,14 @@ def compute_latency_alloc_pleg(
         es = summarize_histogram_ms(b_etcd, etcd_dt)
         if etcd_window == "cumulative_fallback":
             es["rate_per_sec"] = 0.0
+        if use_delta and etcd_window != "cumulative_fallback":
+            assert prev_raw is not None
+            etcd_ops = etcd_op_buckets(prev_raw.get("etcd_series") or {}, curr_raw["etcd_series"], prev_ok, curr_ok)
+        else:
+            etcd_ops = etcd_op_buckets(None, curr_raw["etcd_series"])
+        etcd_mut = etcd_mutations_summary(etcd_ops, etcd_dt, curr_raw["etcd_metric_name"], etcd_window)
+        if etcd_window == "cumulative_fallback":
+            etcd_mut["rate_per_sec"] = 0.0
         etcd_lat = {
             "available": True,
             "reason": None,
@@ -2875,10 +2965,12 @@ def compute_latency_alloc_pleg(
             "rate_per_sec": None,
             "wal_fsync": None,
         }
+        etcd_mut = etcd_mutations_unavailable(no_metrics_reason, window_label)
 
     latency_obj = {
         "api": api_lat,
         "etcd": etcd_lat,
+        "etcd_mutations": etcd_mut,
         "synthetic_probe": synthetic_probe,
     }
 
@@ -4205,6 +4297,7 @@ class HarnessRunner:
         acc_api_writes: Dict[float, float] = {}
         acc_api_reads: Dict[float, float] = {}
         acc_etcd: Dict[float, float] = {}
+        acc_etcd_ops: Dict[str, Dict[float, float]] = {}
         acc_wal: Dict[float, float] = {}
         acc_pleg: Dict[float, float] = {}
         acc_api_5xx: float = 0.0
@@ -4308,6 +4401,10 @@ class HarnessRunner:
                         prev_rm["etcd_series"], curr_rm["etcd_series"], prev_ok, curr_ok
                     ),
                 )
+                acc_etcd_ops = add_op_buckets(
+                    acc_etcd_ops,
+                    etcd_op_buckets(prev_rm["etcd_series"], curr_rm["etcd_series"], prev_ok, curr_ok),
+                )
                 acc_wal = add_histogram_buckets(
                     acc_wal,
                     diff_histogram_series(
@@ -4406,6 +4503,7 @@ class HarnessRunner:
                         acc_window_dt,
                         acc_sched_yield_observed_sec=acc_sched_yield_observed_sec,
                         acc_sched_yield_missing_intervals=acc_sched_yield_missing_intervals,
+                        acc_etcd_ops=acc_etcd_ops,
                         any_pss_approx=any_pss_approx,
                         max_pss_missing=max_pss_missing,
                         min_smaps_procs=min_smaps_procs,
@@ -4489,6 +4587,7 @@ class HarnessRunner:
             acc_window_dt,
             acc_sched_yield_observed_sec=acc_sched_yield_observed_sec,
             acc_sched_yield_missing_intervals=acc_sched_yield_missing_intervals,
+            acc_etcd_ops=acc_etcd_ops,
             any_pss_approx=any_pss_approx,
             max_pss_missing=max_pss_missing,
             min_smaps_procs=min_smaps_procs,
@@ -4528,6 +4627,7 @@ class HarnessRunner:
         *,
         acc_sched_yield_observed_sec: float = 0.0,
         acc_sched_yield_missing_intervals: int = 0,
+        acc_etcd_ops: Optional[Dict[str, Dict[float, float]]] = None,
         any_pss_approx: bool,
         max_pss_missing: int,
         min_smaps_procs: Optional[int],
@@ -4721,6 +4821,13 @@ class HarnessRunner:
             if acc_wal:
                 summary["latency"]["etcd"]["wal_fsync"] = summarize_histogram_ms(
                     acc_wal, acc_window_dt if acc_window_dt > 0 else None
+                )
+            if acc_etcd_ops is not None:
+                summary["latency"]["etcd_mutations"] = etcd_mutations_summary(
+                    acc_etcd_ops,
+                    acc_window_dt if acc_window_dt > 0 else None,
+                    summary["latency"]["etcd"].get("metric_name"),
+                    "delta_window",
                 )
         if acc_pleg:
             ps = summarize_histogram_ms(acc_pleg, acc_window_dt if acc_window_dt > 0 else None)
@@ -4991,6 +5098,41 @@ def _collect_warnings(sample: Dict[str, Any], kubectl_meta: Dict[str, Any]) -> L
 # ---------------------------------------------------------------------------
 # Multi-Node Cluster Merge (--merge)
 # ---------------------------------------------------------------------------
+
+
+def _merge_etcd_mutations(reports: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Worst-node merge of latency.etcd_mutations (absent on reports from an older harness)."""
+    parts = [r["summary"]["latency"].get("etcd_mutations") or {} for r in reports]
+    avail = any(p.get("available") for p in parts)
+
+    def _nums(key: str) -> List[float]:
+        return [float(p[key]) for p in parts if safe_float(p.get(key)) is not None]
+
+    def _max_opt(key: str) -> Optional[float]:
+        n = _nums(key)
+        return max(n) if n else None
+
+    def _sum_opt(key: str) -> Optional[float]:
+        n = _nums(key)
+        return sum(n) if n else None
+
+    seen: Dict[str, int] = {}
+    for p in parts:
+        for op, n in (p.get("ops_seen") or {}).items():
+            seen[op] = seen.get(op, 0) + int(n)
+    return {
+        "available": avail,
+        "reason": None if avail else "unavailable_on_all_nodes",
+        "window": "merged_worst_node",
+        "metric_name": next((p.get("metric_name") for p in parts if p.get("metric_name")), None),
+        "ops_included": list(ETCD_MUTATION_OPS),
+        "ops_seen": dict(sorted(seen.items())),
+        "p50_ms": round_opt(_max_opt("p50_ms"), 3),
+        "p95_ms": round_opt(_max_opt("p95_ms"), 3),
+        "p99_ms": round_opt(_max_opt("p99_ms"), 3),
+        "count": None if _sum_opt("count") is None else int(round(_sum_opt("count") or 0.0)),
+        "rate_per_sec": round_opt(_sum_opt("rate_per_sec"), 4),
+    }
 
 
 def merge_node_reports(
@@ -5389,6 +5531,7 @@ def merge_node_reports(
             "rate_per_sec": round_opt(_sum_opt(r["summary"]["latency"]["etcd"].get("rate_per_sec") for r in reports), 4),
             "wal_fsync": None,
         },
+        "etcd_mutations": _merge_etcd_mutations(reports),
         "synthetic_probe": {
             "available": syn_avail,
             "reason": None if syn_avail else "unavailable_on_all_nodes",
@@ -5641,6 +5784,9 @@ DIFF_METRICS: List[Tuple[str, str, Tuple[str, ...], float, str]] = [
     ("etcd/Store Latency p50", "etcd_p50_ms", ("latency", "etcd", "p50_ms"), 1.0, "ms"),
     ("etcd/Store Latency p95", "etcd_p95_ms", ("latency", "etcd", "p95_ms"), 1.0, "ms"),
     ("etcd/Store Latency p99", "etcd_p99_ms", ("latency", "etcd", "p99_ms"), 1.0, "ms"),
+    ("etcd/Store Mutation Latency p50", "etcd_mut_p50_ms", ("latency", "etcd_mutations", "p50_ms"), 1.0, "ms"),
+    ("etcd/Store Mutation Latency p95", "etcd_mut_p95_ms", ("latency", "etcd_mutations", "p95_ms"), 1.0, "ms"),
+    ("etcd/Store Mutation Latency p99", "etcd_mut_p99_ms", ("latency", "etcd_mutations", "p99_ms"), 1.0, "ms"),
     ("Alloc Churn Rate", "alloc_churn_kib_s", ("alloc_churn", "alloc_bytes_per_sec"), KIB, "KiB/s"),
     ("PLEG Relist Rate", "pleg_relist_rate_s", ("pleg", "relist_rate_per_sec"), 1.0, "RPC/s"),
     ("Idle CPU (% of 1 core)", "idle_cpu_pct", ("cpu_and_scheduling", "idle_cpu_percent_of_one_core"), 1.0, "%"),

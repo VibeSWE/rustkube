@@ -6,8 +6,9 @@
 //!   `301`/`302`/`303`/`307`/`308` redirects (used by `registry.k8s.io`, `ghcr.io`,
 //!   Docker Hub CDN blob stores) compares `(scheme, host, port)` strictly, strips
 //!   `Authorization` whenever the origin changes, and refuses `https://` -> `http://`
-//!   downgrades unless the original registry is explicitly listed in
-//!   `insecure_registries`.
+//!   downgrades at every hop, including token requests. Explicit loopback HTTP
+//!   opt-ins permit initial HTTP requests and HTTP-to-HTTP redirects only to
+//!   listed destinations. They never permit leaving HTTPS for HTTP.
 //! * **Challenge origin binding & HTTPS token realm policy:** Basic credentials
 //!   and OAuth `identitytoken` refresh grants are NEVER sent to a token realm
 //!   returned by a cross-origin redirected `401`, NEVER sent to an insecure
@@ -28,6 +29,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufWriter, Write as _};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -115,8 +117,8 @@ pub struct RegistryConfig {
     /// separate so the client can report **which** store's credential
     /// actually authenticated a pull ([`PullAuthOutcome`]).
     pub pod_auth: AuthStore,
-    /// Registry `host[:port]` entries allowed to use plaintext HTTP instead of HTTPS
-    /// (for local/air-gapped/test registries, e.g. `127.0.0.1:5000`, `localhost:5000`).
+    /// Exact loopback `host:port` entries allowed to use plaintext HTTP.
+    /// Each HTTP redirect or token endpoint must also be explicitly listed.
     pub insecure_registries: Vec<String>,
     /// Additional explicitly trusted token-server `host[:port]` entries permitted
     /// to receive Basic credentials or OAuth `identitytoken` refresh grants when
@@ -169,7 +171,52 @@ impl Default for RegistryConfig {
     }
 }
 
+/// Parse without DNS, including for localhost. Never echo invalid input because
+/// a mistakenly pasted URL may contain credentials.
+fn loopback_addresses(authority: &str) -> Result<Vec<SocketAddr>> {
+    let invalid = || {
+        Error::http(
+            "registry configuration",
+            "--insecure-registry requires a loopback HOST:PORT (localhost, 127.0.0.0/8 or [::1], port 1 to 65535)",
+        )
+    };
+    let (host, port) = authority.rsplit_once(':').ok_or_else(invalid)?;
+    if port.starts_with('0') || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let port = port.parse::<u16>().map_err(|_err| invalid())?;
+    if host.eq_ignore_ascii_case("localhost") {
+        return Ok(vec![
+            (Ipv4Addr::LOCALHOST, port).into(),
+            (Ipv6Addr::LOCALHOST, port).into(),
+        ]);
+    }
+    if host == "[::1]" {
+        return Ok(vec![(Ipv6Addr::LOCALHOST, port).into()]);
+    }
+    let ip = host
+        .parse::<Ipv4Addr>()
+        .ok()
+        .filter(Ipv4Addr::is_loopback)
+        .ok_or_else(invalid)?;
+    Ok(vec![(ip, port).into()])
+}
+
 impl RegistryConfig {
+    /// Build a node's HTTPS-default registry configuration. Only exact loopback
+    /// authorities with an explicit port may opt into HTTP.
+    pub fn for_loopback_http(registries: &[String]) -> Result<Self> {
+        let mut config = Self::default();
+        for registry in registries {
+            loopback_addresses(registry)?;
+            let registry = registry.to_ascii_lowercase();
+            if !config.insecure_registries.contains(&registry) {
+                config.insecure_registries.push(registry);
+            }
+        }
+        Ok(config)
+    }
+
     /// Marks a registry host (e.g. `127.0.0.1:5000` or `localhost:5000`) as plaintext HTTP.
     #[must_use]
     pub fn with_insecure_registry(mut self, registry: impl Into<String>) -> Self {
@@ -460,6 +507,10 @@ impl RegistryClient {
     /// Creates a new [`RegistryClient`] initialized with the `ring` TLS crypto
     /// provider and Mozilla `webpki-roots` trust anchors.
     pub fn new(config: RegistryConfig) -> Result<Self> {
+        // Public fields and the builder also allow callers to supply entries directly.
+        for registry in &config.insecure_registries {
+            loopback_addresses(registry)?;
+        }
         let mut root_store =
             RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         for der in &config.extra_root_certs_der {
@@ -798,18 +849,11 @@ impl RegistryClient {
         repository: &str,
         accept: Option<&str>,
     ) -> Result<(PooledResponse, PullAuthOutcome)> {
-        let allow_insecure_downgrade = self.config.is_insecure(registry);
         let err_timeout = safe_timeout_duration(self.config.request_timeout);
 
         // Attempt 1: send without auth (or challenge-response on 401).
         let first = self
-            .send_following_redirects_with_retry(
-                method.clone(),
-                url,
-                accept,
-                None,
-                allow_insecure_downgrade,
-            )
+            .send_following_redirects_with_retry(method.clone(), url, accept, None)
             .await?;
 
         if first.pooled.response.status().is_success() {
@@ -887,13 +931,7 @@ impl RegistryClient {
         };
 
         let second = self
-            .send_following_redirects_with_retry(
-                method.clone(),
-                url,
-                accept,
-                Some(&auth_header),
-                allow_insecure_downgrade,
-            )
+            .send_following_redirects_with_retry(method.clone(), url, accept, Some(&auth_header))
             .await?;
         if second.pooled.response.status().is_success() {
             return Ok((second.pooled, outcome));
@@ -919,13 +957,7 @@ impl RegistryClient {
                     .await?;
                 let retry_auth = format!("Bearer {fresh}");
                 let third = self
-                    .send_following_redirects_with_retry(
-                        method,
-                        url,
-                        accept,
-                        Some(&retry_auth),
-                        allow_insecure_downgrade,
-                    )
+                    .send_following_redirects_with_retry(method, url, accept, Some(&retry_auth))
                     .await?;
                 if third.pooled.response.status().is_success() {
                     return Ok((third.pooled, outcome));
@@ -1002,7 +1034,6 @@ impl RegistryClient {
         cred_fp: Option<Digest>,
         cache_result: bool,
     ) -> Result<String> {
-        let registry_is_insecure = self.config.is_insecure(registry);
         let req_timeout = safe_timeout_duration(self.config.request_timeout);
         let token_url = challenge.token_url();
 
@@ -1013,7 +1044,6 @@ impl RegistryClient {
                     &token_url,
                     Some("application/json"),
                     Some(&basic_auth),
-                    registry_is_insecure,
                 )
                 .await?
                 .pooled
@@ -1035,7 +1065,6 @@ impl RegistryClient {
                     &token_url,
                     Some("application/json"),
                     None,
-                    registry_is_insecure,
                 )
                 .await?
                 .pooled
@@ -1046,7 +1075,6 @@ impl RegistryClient {
                 &token_url,
                 Some("application/json"),
                 None,
-                registry_is_insecure,
             )
             .await?
             .pooled
@@ -1082,7 +1110,6 @@ impl RegistryClient {
         initial_url: &str,
         accept: Option<&str>,
         initial_auth: Option<&str>,
-        allow_insecure_downgrade: bool,
     ) -> Result<RedirectResponse> {
         let max_retries = if is_idempotent_method(&method) {
             self.config.max_retries
@@ -1094,13 +1121,7 @@ impl RegistryClient {
 
         for attempt in 0..=max_retries {
             match self
-                .send_following_redirects_once(
-                    method.clone(),
-                    initial_url,
-                    accept,
-                    initial_auth,
-                    allow_insecure_downgrade,
-                )
+                .send_following_redirects_once(method.clone(), initial_url, accept, initial_auth)
                 .await
             {
                 Ok(rr) => {
@@ -1132,7 +1153,6 @@ impl RegistryClient {
         initial_url: &str,
         accept: Option<&str>,
         initial_auth: Option<&str>,
-        allow_insecure_downgrade: bool,
     ) -> core::result::Result<RedirectResponse, SendAttemptErr> {
         let initial_parsed = ParsedUrl::parse(initial_url).map_err(SendAttemptErr::Fatal)?;
         let mut current_parsed = initial_parsed.clone();
@@ -1175,9 +1195,9 @@ impl RegistryClient {
                     .map_err(SendAttemptErr::Fatal)?;
                 let next_parsed = ParsedUrl::parse(&next_url).map_err(SendAttemptErr::Fatal)?;
 
-                // SECURITY INVARIANT: Refuse HTTPS -> HTTP redirect downgrade unless
-                // the original registry is explicitly listed in `insecure_registries`.
-                if current_parsed.is_https && !next_parsed.is_https && !allow_insecure_downgrade {
+                // Once a redirect chain reaches HTTPS, even an explicitly
+                // listed loopback HTTP destination would be a downgrade.
+                if current_parsed.is_https && !next_parsed.is_https {
                     return Err(SendAttemptErr::Fatal(Error::http(
                         "follow redirect",
                         format!(
@@ -1224,6 +1244,21 @@ impl RegistryClient {
         let request_timeout = safe_timeout_duration(self.config.request_timeout);
         let pool_key = PoolKey::from_url(target);
 
+        let connect_addr = format!("{}:{}", target.host, target.port);
+        // Check every plaintext hop, including redirects, token requests, and pooled reuse.
+        // Keep the requested Host header but bypass name resolution for HTTP.
+        let addresses = if target.is_https {
+            None
+        } else {
+            if !target.explicit_port || !self.config.is_insecure(&connect_addr) {
+                return Err(SendAttemptErr::Fatal(Error::http(
+                    "registry request",
+                    "HTTP destination is not explicitly allowed by --insecure-registry",
+                )));
+            }
+            Some(loopback_addresses(&connect_addr).map_err(SendAttemptErr::Fatal)?)
+        };
+
         // Reuse an idle keep-alive connection for idempotent requests when one is ready.
         // If a pooled connection was closed by the server while idle, discard it and
         // transparently fall through to dialing a fresh connection once.
@@ -1266,8 +1301,14 @@ impl RegistryClient {
 
         let req = build_http_request(method, target, accept, authorization, body_payload)
             .map_err(SendAttemptErr::Fatal)?;
-        let mut sender =
-            Box::pin(self.dial_http1_sender(target, connect_timeout, request_timeout)).await?;
+        let mut sender = Box::pin(self.dial_http1_sender(
+            target,
+            &connect_addr,
+            addresses.as_deref(),
+            connect_timeout,
+            request_timeout,
+        ))
+        .await?;
         let response = tokio::time::timeout(request_timeout, sender.send_request(req))
             .await
             .map_err(|elapsed| {
@@ -1287,11 +1328,18 @@ impl RegistryClient {
     async fn dial_http1_sender(
         &self,
         target: &ParsedUrl,
+        connect_addr: &str,
+        addresses: Option<&[SocketAddr]>,
         connect_timeout: Duration,
         request_timeout: Duration,
     ) -> core::result::Result<http1::SendRequest<Full<Bytes>>, SendAttemptErr> {
-        let connect_addr = format!("{}:{}", target.connect_host(), target.port);
-        let tcp = tokio::time::timeout(connect_timeout, TcpStream::connect(&connect_addr))
+        let connect = async {
+            match addresses {
+                Some(loopback) => TcpStream::connect(loopback).await,
+                None => TcpStream::connect(connect_addr).await,
+            }
+        };
+        let tcp = tokio::time::timeout(connect_timeout, connect)
             .await
             .map_err(|elapsed| {
                 SendAttemptErr::Fatal(Error::http(
@@ -1755,10 +1803,6 @@ impl ParsedUrl {
         self.is_https == other.is_https && self.host == other.host && self.port == other.port
     }
 
-    fn connect_host(&self) -> &str {
-        self.host.as_str()
-    }
-
     fn tls_server_name(&self) -> &str {
         self.host
             .strip_prefix('[')
@@ -1768,7 +1812,7 @@ impl ParsedUrl {
 
     fn host_header(&self) -> String {
         let default_port = if self.is_https { 443 } else { 80 };
-        if self.explicit_port && self.port != default_port {
+        if self.explicit_port && (!self.is_https || self.port != default_port) {
             format!("{}:{}", self.host, self.port)
         } else {
             self.host.clone()
@@ -1812,6 +1856,35 @@ pub(crate) fn resolve_redirect_url(base: &ParsedUrl, location: &str) -> Result<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plaintext_registry_targets_are_numeric_loopback_only() {
+        assert_eq!(
+            loopback_addresses("localhost:80").unwrap(),
+            [
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 80)),
+                SocketAddr::from((Ipv6Addr::LOCALHOST, 80))
+            ]
+        );
+        for host in ["127.1.2.3:1234", "[::1]:65535"] {
+            assert_eq!(
+                loopback_addresses(host).unwrap(),
+                [host.parse::<SocketAddr>().unwrap()]
+            );
+        }
+        for bad in [
+            "registry.example:80",
+            "localhost",
+            "[::]:80",
+            "localhost:0",
+            "127.0.0.1:+2",
+            "localhost:00080",
+        ] {
+            assert!(
+                RegistryClient::new(RegistryConfig::default().with_insecure_registry(bad)).is_err()
+            );
+        }
+    }
 
     #[test]
     fn parsed_url_rejects_invalid_ports_and_handles_query_relative_redirect() {

@@ -2,9 +2,10 @@
 //! with **anonymous requests denied by default** (HTTP 401).
 
 use core::fmt;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, RwLock};
 
+use ring::digest::{SHA256, digest};
 use rk_api_authentication::{TokenReview, TokenReviewStatus, UserInfo};
 use rk_api_meta::Time;
 use rk_client_api::{GROUP_SYSTEM_AUTHENTICATED, Identity};
@@ -307,6 +308,296 @@ impl BootstrapTokenAuthenticator {
     }
 }
 
+/// Maximum number of static bearer token entries loaded from `--token-auth-file`.
+const MAX_STATIC_TOKENS: usize = 10_000;
+
+/// One static bearer token entry loaded from a Kubernetes `--token-auth-file` CSV
+/// (`token,user,uid[,"group1,group2"]`).
+///
+/// Only the 32-byte SHA-256 digest of the secret token is retained in memory
+/// (wrapped in [`Zeroizing`]), eliminating both plaintext-secret retention and
+/// variable-length timing leaks during constant-time comparison.
+#[derive(Clone)]
+pub struct StaticToken {
+    token_sha256: Zeroizing<[u8; 32]>,
+    username: String,
+    uid: String,
+    groups: Vec<String>,
+}
+
+impl fmt::Debug for StaticToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StaticToken")
+            .field("username", &self.username)
+            .field("uid", &self.uid)
+            .field("groups", &self.groups)
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl StaticToken {
+    /// Creates a validated static bearer token entry.
+    pub fn new(
+        token: &str,
+        username: impl Into<String>,
+        uid: impl Into<String>,
+        groups: Vec<String>,
+    ) -> AuthResult<Self> {
+        if token.is_empty()
+            || token
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        {
+            return Err(AuthError::invalid_argument(
+                "static token must be non-empty and contain no whitespace or control characters",
+            ));
+        }
+        let username = username.into();
+        if username.is_empty() {
+            return Err(AuthError::invalid_argument(
+                "static token username must not be empty",
+            ));
+        }
+        let uid = uid.into();
+        let mut dedup_groups = Vec::with_capacity(groups.len() + 1);
+        for g in groups {
+            if !g.is_empty() && !dedup_groups.iter().any(|existing| existing == &g) {
+                dedup_groups.push(g);
+            }
+        }
+        if !dedup_groups.iter().any(|g| g == GROUP_SYSTEM_AUTHENTICATED) {
+            dedup_groups.push(GROUP_SYSTEM_AUTHENTICATED.to_owned());
+        }
+        Ok(Self {
+            token_sha256: Zeroizing::new(sha256_bytes(token.as_bytes())),
+            username,
+            uid,
+            groups: dedup_groups,
+        })
+    }
+
+    /// Username authenticated by this static token.
+    #[inline]
+    #[must_use]
+    pub fn username(&self) -> &str {
+        &self.username
+    }
+
+    /// UID authenticated by this static token.
+    #[inline]
+    #[must_use]
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    /// Groups assigned to this static token (always includes `system:authenticated`).
+    #[inline]
+    #[must_use]
+    pub fn groups(&self) -> &[String] {
+        &self.groups
+    }
+}
+
+fn sha256_bytes(input: &[u8]) -> [u8; 32] {
+    let d = digest(&SHA256, input);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(d.as_ref());
+    out
+}
+
+/// Constant-time (`subtle::ConstantTimeEq` over SHA-256 digests) static bearer
+/// token authenticator for upstream Kubernetes `--token-auth-file`.
+#[derive(Debug)]
+pub struct StaticTokenAuthenticator {
+    tokens: Arc<[StaticToken]>,
+}
+
+impl StaticTokenAuthenticator {
+    /// Builds a [`StaticTokenAuthenticator`] from pre-validated [`StaticToken`]s,
+    /// rejecting duplicate tokens.
+    pub fn new(tokens: Vec<StaticToken>) -> AuthResult<Self> {
+        if tokens.len() > MAX_STATIC_TOKENS {
+            return Err(AuthError::invalid_argument(format!(
+                "static token file exceeds maximum of {MAX_STATIC_TOKENS} entries"
+            )));
+        }
+        let mut seen = HashSet::with_capacity(tokens.len());
+        for entry in &tokens {
+            if !seen.insert(*entry.token_sha256) {
+                return Err(AuthError::invalid_argument(
+                    "duplicate token in static token file",
+                ));
+            }
+        }
+        Ok(Self {
+            tokens: Arc::from(tokens),
+        })
+    }
+
+    /// Parses Kubernetes `--token-auth-file` CSV (`token,user,uid[,"g1,g2"]`).
+    ///
+    /// Empty lines and `#`-prefixed comment lines are ignored; malformed CSV
+    /// lines, missing required columns, empty tokens/usernames, or duplicate
+    /// tokens fail closed.
+    pub fn from_csv(csv: &str) -> AuthResult<Self> {
+        let mut tokens = Vec::new();
+        for (idx, raw_line) in csv.lines().enumerate() {
+            let line_no = idx + 1;
+            let line = raw_line.trim_end_matches('\r');
+            if line.trim().is_empty() || line.trim_start().starts_with('#') {
+                continue;
+            }
+            let fields = parse_csv_record(line, line_no)?;
+            if fields.len() < 3 || fields.len() > 4 {
+                return Err(AuthError::invalid_argument(format!(
+                    "token-auth-file line {line_no}: expected 3 or 4 CSV fields, got {}",
+                    fields.len()
+                )));
+            }
+            let (Some(tok), Some(user), Some(uid)) = (fields.first(), fields.get(1), fields.get(2))
+            else {
+                return Err(AuthError::invalid_argument(format!(
+                    "token-auth-file line {line_no}: missing required fields"
+                )));
+            };
+            let groups = match fields.get(3) {
+                Some(raw_groups) if !raw_groups.is_empty() => raw_groups
+                    .split(',')
+                    .filter(|g| !g.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let entry = StaticToken::new(tok, user.clone(), uid.clone(), groups).map_err(|e| {
+                AuthError::invalid_argument(format!("token-auth-file line {line_no}: {e}"))
+            })?;
+            tokens.push(entry);
+            if tokens.len() > MAX_STATIC_TOKENS {
+                return Err(AuthError::invalid_argument(format!(
+                    "static token file exceeds maximum of {MAX_STATIC_TOKENS} entries"
+                )));
+            }
+        }
+        Self::new(tokens)
+    }
+
+    /// Number of configured static tokens.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.tokens.len()
+    }
+
+    /// Returns `true` when no static tokens are loaded.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.tokens.is_empty()
+    }
+
+    /// Verifies `presented_token` in constant time across all configured static tokens.
+    pub fn authenticate(&self, presented_token: &str) -> AuthResult<Identity> {
+        if presented_token.is_empty() || self.tokens.is_empty() {
+            return Err(AuthError::invalid_token("invalid bearer token"));
+        }
+        let presented_digest = Zeroizing::new(sha256_bytes(presented_token.as_bytes()));
+        let mut matched_idx: Option<usize> = None;
+        for (idx, candidate) in self.tokens.iter().enumerate() {
+            let eq = presented_digest
+                .as_ref()
+                .ct_eq(candidate.token_sha256.as_ref());
+            if bool::from(eq) {
+                matched_idx = Some(idx);
+            }
+        }
+        let Some(entry) = matched_idx.and_then(|i| self.tokens.get(i)) else {
+            return Err(AuthError::invalid_token("invalid bearer token"));
+        };
+        let mut identity = Identity::new(entry.username.clone()).with_groups(entry.groups.clone());
+        if !entry.uid.is_empty() {
+            identity = identity.with_uid(entry.uid.clone());
+        }
+        Ok(identity)
+    }
+}
+
+/// Parses a single RFC 4180 CSV line without external dependencies.
+fn parse_csv_record(line: &str, line_no: usize) -> AuthResult<Vec<String>> {
+    let bytes = line.as_bytes();
+    let mut fields = Vec::with_capacity(4);
+    let mut pos = 0usize;
+    loop {
+        if bytes.get(pos) == Some(&b'"') {
+            pos += 1;
+            let mut val = String::new();
+            let mut closed = false;
+            while let Some(&b) = bytes.get(pos) {
+                if b == b'"' {
+                    if bytes.get(pos + 1) == Some(&b'"') {
+                        val.push('"');
+                        pos += 2;
+                    } else {
+                        pos += 1;
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    let start = pos;
+                    while let Some(&c) = bytes.get(pos) {
+                        if c == b'"' {
+                            break;
+                        }
+                        pos += 1;
+                    }
+                    if let Some(chunk) = line.get(start..pos) {
+                        val.push_str(chunk);
+                    }
+                }
+            }
+            if !closed {
+                return Err(AuthError::invalid_argument(format!(
+                    "token-auth-file line {line_no}: unclosed quoted CSV field"
+                )));
+            }
+            fields.push(val);
+            match bytes.get(pos) {
+                None => break,
+                Some(&b',') => {
+                    pos += 1;
+                    continue;
+                }
+                Some(_) => {
+                    return Err(AuthError::invalid_argument(format!(
+                        "token-auth-file line {line_no}: unexpected character after closing quote"
+                    )));
+                }
+            }
+        } else {
+            let start = pos;
+            while let Some(&b) = bytes.get(pos) {
+                if b == b',' {
+                    break;
+                }
+                if b == b'"' {
+                    return Err(AuthError::invalid_argument(format!(
+                        "token-auth-file line {line_no}: bare quote in unquoted CSV field"
+                    )));
+                }
+                pos += 1;
+            }
+            let chunk = line.get(start..pos).unwrap_or("");
+            fields.push(chunk.to_owned());
+            if bytes.get(pos) == Some(&b',') {
+                pos += 1;
+                continue;
+            }
+            break;
+        }
+    }
+    Ok(fields)
+}
+
 /// Which authenticator in [`AuthenticatorChain`] authenticated a request.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 #[repr(u8)]
@@ -317,6 +608,8 @@ pub enum AuthMethod {
     ServiceAccountJwt,
     /// Authenticated via constant-time Kubernetes bootstrap token.
     BootstrapToken,
+    /// Authenticated via constant-time static bearer token (`--token-auth-file`).
+    StaticToken,
     /// Explicitly permitted anonymous caller (`system:anonymous`).
     Anonymous,
 }
@@ -378,6 +671,7 @@ impl fmt::Debug for AuthRequest<'_> {
 #[derive(Debug, Default)]
 pub struct AuthenticatorChain {
     x509: Option<Arc<X509Authenticator>>,
+    static_tokens: Option<Arc<StaticTokenAuthenticator>>,
     service_account: Option<Arc<ServiceAccountTokenAuthenticator>>,
     bootstrap: Option<Arc<BootstrapTokenAuthenticator>>,
     api_audiences: Vec<String>,
@@ -404,6 +698,14 @@ impl AuthenticatorChain {
     #[must_use]
     pub fn x509(&self) -> Option<&Arc<X509Authenticator>> {
         self.x509.as_ref()
+    }
+
+    /// Registers a [`StaticTokenAuthenticator`] for constant-time `--token-auth-file`
+    /// Bearer authentication.
+    #[must_use]
+    pub fn with_static_tokens(mut self, static_tokens: Arc<StaticTokenAuthenticator>) -> Self {
+        self.static_tokens = Some(static_tokens);
+        self
     }
 
     /// Registers a [`ServiceAccountTokenAuthenticator`] for Bearer JWTs.
@@ -628,6 +930,20 @@ impl AuthenticatorChain {
         required_audiences: &[&str],
         clock: &dyn Clock,
     ) -> AuthResult<BearerStep> {
+        // Check static bearer tokens (`--token-auth-file`) first when configured,
+        // matching upstream `authenticator/token/union` precedence. A miss falls
+        // through so ServiceAccount JWTs and bootstrap tokens keep working.
+        if let Some(static_tokens) = &self.static_tokens {
+            if let Ok(identity) = static_tokens.authenticate(token) {
+                let audiences = self.match_bootstrap_audiences(required_audiences)?;
+                return Ok(BearerStep::Authenticated(AuthOutcome {
+                    identity,
+                    method: AuthMethod::StaticToken,
+                    audiences,
+                }));
+            }
+        }
+
         let dot_count = token.bytes().filter(|&b| b == b'.').count();
 
         // Dispatch bootstrap-shaped tokens (`<id>.<secret>`, 1 dot) directly to BootstrapTokenAuthenticator
@@ -740,4 +1056,74 @@ pub fn parse_bearer_header(header: &str) -> AuthResult<&str> {
         ));
     }
     Ok(token)
+}
+
+#[cfg(test)]
+mod static_token_tests {
+    use super::*;
+    use crate::clock::FixedClock;
+    use crate::jwt::AllowAllBoundObjects;
+
+    #[test]
+    fn static_token_csv_parses_authenticates_and_redacts() {
+        let csv = concat!(
+            "# upstream test-cmd format\n",
+            "\n",
+            "admin-token,admin,admin,\"system:masters\"\n",
+            "dev-token,alice,uid-42,\"dev,ops\"\n",
+            "bare-token,bob,uid-99\n",
+        );
+        let auth = StaticTokenAuthenticator::from_csv(csv).expect("parse csv");
+        assert_eq!(auth.len(), 3);
+        assert!(!auth.is_empty());
+
+        let admin = auth.authenticate("admin-token").expect("admin");
+        assert_eq!(admin.username, "admin");
+        assert_eq!(admin.uid, "admin");
+        assert!(admin.groups.iter().any(|g| g == "system:masters"));
+        assert!(admin.groups.iter().any(|g| g == GROUP_SYSTEM_AUTHENTICATED));
+
+        let alice = auth.authenticate("dev-token").expect("alice");
+        assert_eq!(alice.username, "alice");
+        assert_eq!(alice.uid, "uid-42");
+        assert_eq!(alice.groups, vec!["dev", "ops", GROUP_SYSTEM_AUTHENTICATED]);
+
+        let bob = auth.authenticate("bare-token").expect("bob");
+        assert_eq!(bob.username, "bob");
+        assert_eq!(bob.groups, vec![GROUP_SYSTEM_AUTHENTICATED]);
+
+        assert!(auth.authenticate("wrong-token").is_err());
+        assert!(auth.authenticate("").is_err());
+
+        // Debug must redact the secret.
+        let dbg = format!("{auth:?}");
+        assert!(
+            !dbg.contains("admin-token"),
+            "leaked secret in Debug: {dbg}"
+        );
+        assert!(dbg.contains("[REDACTED]"));
+
+        // Chain integration + TokenReview.
+        let chain = AuthenticatorChain::new().with_static_tokens(Arc::new(auth));
+        let req = AuthRequest {
+            authorization_header: Some("Bearer admin-token"),
+            ..AuthRequest::default()
+        };
+        let out = chain
+            .authenticate(&req, &AllowAllBoundObjects, &FixedClock::new(1_700_000_000))
+            .expect("chain auth");
+        assert_eq!(out.method, AuthMethod::StaticToken);
+        assert_eq!(out.identity.username, "admin");
+    }
+
+    #[test]
+    fn static_token_csv_fails_closed_on_malformed_or_duplicate_entries() {
+        assert!(StaticTokenAuthenticator::from_csv("only,two").is_err());
+        assert!(StaticTokenAuthenticator::from_csv("a,b,c,d,e").is_err());
+        assert!(StaticTokenAuthenticator::from_csv(",user,uid").is_err());
+        assert!(StaticTokenAuthenticator::from_csv("tok,,uid").is_err());
+        assert!(StaticTokenAuthenticator::from_csv("bad tok,user,uid").is_err());
+        assert!(StaticTokenAuthenticator::from_csv("tok,u,id,\"unclosed").is_err());
+        assert!(StaticTokenAuthenticator::from_csv("dup,u1,1\ndup,u2,2\n").is_err());
+    }
 }

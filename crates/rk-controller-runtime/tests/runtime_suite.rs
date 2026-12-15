@@ -2,12 +2,7 @@
 //! expectations, `client-go` Lease wire interop, informer-wired `Controller`,
 //! and live vs dry-run `WriteSink`.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::panic,
-    clippy::too_many_lines,
-    clippy::absurd_extreme_comparisons
-)]
+#![allow(clippy::unwrap_used, clippy::panic, clippy::too_many_lines)]
 
 use core::time::Duration;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3001,7 +2996,7 @@ async fn alloc_probe_watch_event_to_enqueue_steady_state() {
     inf_shutdown.shutdown();
     inf_task.await.unwrap().unwrap();
 
-    const WATCH_EVENT_ENQUEUE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const WATCH_EVENT_ENQUEUE_ALLOCS_BUDGET: usize = 960;
     assert!(
         n <= WATCH_EVENT_ENQUEUE_ALLOCS_BUDGET,
         "WATCH_EVENT_ENQUEUE_ALLOCS_BUDGET measured {n}"
@@ -3040,7 +3035,7 @@ async fn alloc_probe_reconcile_dispatch_string_keys() {
     assert_eq!(stats.succeeded, expected);
     assert_eq!(stats.errors, 0);
 
-    const RECONCILE_DISPATCH_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const RECONCILE_DISPATCH_ALLOCS_BUDGET: usize = 140;
     assert!(
         n <= RECONCILE_DISPATCH_ALLOCS_BUDGET,
         "RECONCILE_DISPATCH_ALLOCS_BUDGET measured {n}"
@@ -3051,8 +3046,18 @@ async fn alloc_probe_reconcile_dispatch_string_keys() {
 /// already-cached pods from the informer lister (no live events during the
 /// seed run), reconciles each key once (`Done`) and stops. The lister
 /// snapshot itself runs on a blocking-pool thread and is not counted.
-#[tokio::test(flavor = "current_thread")]
-async fn alloc_probe_startup_seed_and_reconcile() {
+#[test]
+fn alloc_probe_startup_seed_and_reconcile() {
+    // Reuse the warmed worker even if it has yet to signal that it is idle.
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(probe_startup_seed_and_reconcile());
+}
+
+async fn probe_startup_seed_and_reconcile() {
     let api_mock = MockClient::with_format(ContentFormat::Json);
     let (watch_handle, watch_stream) = MockWatchStream::pair();
     api_mock.enqueue_watch(watch_stream);
@@ -3072,7 +3077,13 @@ async fn alloc_probe_startup_seed_and_reconcile() {
         tokio::spawn(async move { inf.run(&client, sig).await })
     };
     informer.wait_for_sync().await.unwrap();
-    assert_eq!(informer.lister().list_all().len(), PROBE_RECONCILES);
+    // Start the blocking worker during the cache check. Otherwise libtest's
+    // output capture hook allocates on the measured thread at first spawn.
+    let lister = informer.lister();
+    let cached = tokio::task::spawn_blocking(move || lister.list_all().len())
+        .await
+        .unwrap();
+    assert_eq!(cached, PROBE_RECONCILES);
 
     let stop = ShutdownController::new();
     let reconciled = Arc::new(AtomicUsize::new(0));
@@ -3101,7 +3112,7 @@ async fn alloc_probe_startup_seed_and_reconcile() {
     inf_shutdown.shutdown();
     inf_task.await.unwrap().unwrap();
 
-    const STARTUP_SEED_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const STARTUP_SEED_ALLOCS_BUDGET: usize = 228;
     assert!(
         n <= STARTUP_SEED_ALLOCS_BUDGET,
         "STARTUP_SEED_ALLOCS_BUDGET measured {n}"

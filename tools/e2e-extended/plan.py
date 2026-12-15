@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""Extended upstream e2e selection + sharding for .github/workflows/e2e-extended.yml.
+
+Picks the non-[Conformance] upstream kubernetes/kubernetes e2e.test v1.37.3 specs that a
+production cluster should pass (the 462 [Conformance] specs have their own workflow), splits them
+into N shards and writes, per shard, an exact-match ginkgo --focus regex. The same shard files drive
+the RustKube run (tools/nightly-conformance/nightly-2n.sh --focus) and the upstream kind baseline
+(run-upstream-kind.sh), so both sides run exactly the same specs.
+
+Tiers (by the spec-name tags; the source list is the checked-in `e2e.test --list-tests` output):
+  default  untagged specs, [Serial] (non-disruptive) specs, default-on [FeatureGate:*] / [Beta]
+           specs, plus the production-relevant [Feature:*] allowlist (FEATURE_ALLOW)
+  slow     the [Slow] specs that otherwise pass the default filters
+  all      default + slow
+Always excluded: [Conformance], [Disruptive], [Flaky], [Alpha], [Feature:OffByDefault],
+[Provider:*] (cloud-provider bound; they skip under --provider=skeleton anyway), Windows, and every
+[Feature:*] not in FEATURE_ALLOW (SELinux hosts, DRA, dual-stack, SCTP, LoadBalancer, GPUs, ...).
+
+Ginkgo matches --focus against "<suite description> <spec text>", so a spec is selected exactly by
+`(?:^|\\s)<escaped name>$`. `--verify-e2e <e2e.test>` dry-runs every shard and fails unless ginkgo
+selects exactly the planned number of specs (catches a regex/semantics drift before hours of runs).
+
+Usage:
+  plan.py --list <list-tests.txt> --tier default --shards 6 [--limit N] --out <dir> [--verify-e2e <e2e.test>]
+Writes <dir>/plan.json and <dir>/<shard>.focus (+ <shard>.txt, the plain spec names).
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+
+# [Feature:*] tags worth running for production workloads (everything else tagged Feature: is skipped).
+FEATURE_ALLOW = frozenset({
+    "NetworkPolicy", "HPA", "VolumeSnapshotDataSource", "Volumes", "PodPriority", "NodeAuthorizer",
+})
+ALWAYS_EXCLUDE_TAGS = frozenset({"Conformance", "Disruptive", "Flaky", "Alpha"})
+TIERS = ("default", "slow", "all")
+# Linux caps one argv string at 128 KiB (MAX_ARG_STRLEN); the focus travels as one argument.
+MAX_FOCUS_BYTES = 120_000
+_TAG = re.compile(r"\[([^\]]+)\]")
+_META = re.compile(r"([\\.+*?()|\[\]{}^$])")
+_RAN = re.compile(r"Ran (\d+) of (\d+) Specs")
+
+
+def tags(name):
+    return _TAG.findall(name)
+
+
+def exclusion_reason(name):
+    """Why a spec is outside every tier, or None if it is selectable."""
+    tg = tags(name)
+    for t in tg:
+        if t in ALWAYS_EXCLUDE_TAGS:
+            return t
+        if t.startswith("Provider:"):
+            return "Provider"
+        if t == "sig-windows" or t.startswith("Feature:Windows"):
+            return "Windows"
+        if t == "Feature:OffByDefault":
+            return "OffByDefault"
+    for t in tg:
+        if t.startswith("Feature:") and t[len("Feature:"):] not in FEATURE_ALLOW:
+            return t
+    return None
+
+
+def classify(name):
+    """'default', 'slow' or None (excluded)."""
+    if exclusion_reason(name) is not None:
+        return None
+    return "slow" if "Slow" in tags(name) else "default"
+
+
+def in_tier(name, tier):
+    c = classify(name)
+    if c is None:
+        return False
+    return tier == "all" or c == tier
+
+
+def read_list(path):
+    names = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.rstrip("\n")
+            if line and not line.startswith("#"):
+                names.append(line)
+    if len(set(names)) != len(names):
+        raise SystemExit(f"{path}: duplicate spec names")
+    return names
+
+
+def go_escape(name):
+    """Escape for Go RE2 (and Python re): backslash only the regex metacharacters."""
+    return _META.sub(r"\\\1", name)
+
+
+def focus_regex(names):
+    return r"(?:^|\s)(?:" + "|".join(go_escape(n) for n in names) + r")$"
+
+
+def thin(names, limit):
+    """Deterministic, evenly spread subset of at most `limit` names (0 = all)."""
+    if limit <= 0 or limit >= len(names):
+        return list(names)
+    step = len(names) / limit
+    return [names[int(i * step)] for i in range(limit)]
+
+
+def shard(names, n):
+    """Round-robin over the sorted names, [Serial] and parallel specs dealt separately, so every
+    shard gets an even share of the slow-to-run serial tail."""
+    serial = sorted(x for x in names if "Serial" in tags(x))
+    par = sorted(x for x in names if "Serial" not in tags(x))
+    out = [[] for _ in range(n)]
+    for i, x in enumerate(par):
+        out[i % n].append(x)
+    for i, x in enumerate(serial):
+        out[(i + len(par)) % n].append(x)
+    return [sorted(s) for s in out if s]
+
+
+def build_plan(names, tier, shards, limit=0):
+    if tier not in TIERS:
+        raise ValueError(f"tier must be one of {TIERS}")
+    if shards < 1 or shards > 20:
+        raise ValueError("shards must be 1..20")
+    picked = thin(sorted(x for x in names if in_tier(x, tier)), limit)
+    parts = shard(picked, shards)
+    plan = {"schema_version": 1, "tier": tier, "limit": limit, "source_spec_count": len(names),
+            "selected": len(picked), "shards": []}
+    for i, p in enumerate(parts):
+        rx = focus_regex(p)
+        if len(rx.encode()) > MAX_FOCUS_BYTES:
+            raise ValueError(f"shard {i}: focus regex is {len(rx.encode())} bytes "
+                             f"(> {MAX_FOCUS_BYTES}); use more shards")
+        plan["shards"].append({"id": f"s{i:02d}", "count": len(p),
+                               "serial": sum(1 for x in p if "Serial" in tags(x)),
+                               "names": p, "focus": rx})
+    return plan
+
+
+def excluded_summary(names):
+    counts = {}
+    for x in names:
+        r = exclusion_reason(x)
+        if r is not None:
+            counts[r] = counts.get(r, 0) + 1
+    return dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+
+
+def verify(plan, e2e):
+    """Dry-run each shard's focus through the real e2e.test; exact count or fail."""
+    bad = []
+    for s in plan["shards"]:
+        r = subprocess.run([e2e, "--ginkgo.dry-run", "--ginkgo.no-color", f"--ginkgo.focus={s['focus']}",
+                            "--provider=skeleton"], capture_output=True, text=True, timeout=600)
+        m = _RAN.findall(r.stdout + r.stderr)
+        got = int(m[-1][0]) if m else None
+        print(f"{s['id']}: planned {s['count']}, ginkgo dry-run selects {got}")
+        if got != s["count"]:
+            bad.append(s["id"])
+    if bad:
+        raise SystemExit(f"focus verification failed for {', '.join(bad)}")
+
+
+def write(plan, out):
+    os.makedirs(out, exist_ok=True)
+    for s in plan["shards"]:
+        with open(os.path.join(out, s["id"] + ".focus"), "w", encoding="utf-8") as f:
+            f.write(s["focus"])
+        with open(os.path.join(out, s["id"] + ".txt"), "w", encoding="utf-8") as f:
+            f.write("\n".join(s["names"]) + "\n")
+    slim = dict(plan, shards=[{k: v for k, v in s.items() if k != "focus"} for s in plan["shards"]])
+    with open(os.path.join(out, "plan.json"), "w", encoding="utf-8") as f:
+        json.dump(slim, f, indent=1)
+        f.write("\n")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--list", required=True, help="e2e.test --list-tests output (one spec per line)")
+    ap.add_argument("--tier", default="default", choices=TIERS)
+    ap.add_argument("--shards", type=int, default=6)
+    ap.add_argument("--limit", type=int, default=0, help="smoke run: at most N specs in total (0 = all)")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--verify-e2e", help="path to e2e.test: dry-run every shard and require exact counts")
+    ap.add_argument("--matrix-out", help="write the GitHub Actions matrix JSON (shard ids) here")
+    a = ap.parse_args(argv)
+    names = read_list(a.list)
+    try:
+        plan = build_plan(names, a.tier, a.shards, a.limit)
+    except ValueError as e:
+        raise SystemExit(str(e))
+    plan["excluded"] = excluded_summary(names)
+    write(plan, a.out)
+    print(f"tier={a.tier} selected={plan['selected']} of {len(names)} specs in {len(plan['shards'])} shards: "
+          + ", ".join(f"{s['id']}={s['count']} ({s['serial']} serial)" for s in plan["shards"]))
+    if a.verify_e2e:
+        verify(plan, a.verify_e2e)
+    if a.matrix_out:
+        with open(a.matrix_out, "w", encoding="utf-8") as f:
+            json.dump([s["id"] for s in plan["shards"]], f)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

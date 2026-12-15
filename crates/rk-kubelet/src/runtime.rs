@@ -358,6 +358,20 @@ impl Eq for VolumeHandle {}
 /// adapters without their own `rk-mount` dependency name the same type).
 pub use rk_mount::MountPropagation;
 
+/// A host device node exposed in a container (device plugins, F-300):
+/// a plugin's `DeviceSpec`, or a plugin mount of one of those same nodes.
+/// The runtime opens `host_path` itself, creates the node at
+/// `container_path` and allows it in the device cgroup with `permissions`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeviceMapping {
+    /// Device node on the host.
+    pub host_path: String,
+    /// Absolute path in the container.
+    pub container_path: String,
+    /// Device-cgroup access, a non-empty subset of `rwm`.
+    pub permissions: String,
+}
+
 /// One bind mount into a container.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Mount {
@@ -1525,6 +1539,76 @@ pub enum SeccompProfile {
     Localhost(String),
 }
 
+/// Effective `AppArmor` profile of a container (upstream
+/// `apparmor.GetProfile`: container field > `container.apparmor.security.
+/// beta.kubernetes.io/<name>` annotation > pod field), as the kubelet hands
+/// it to the runtime (CRI `LinuxContainerSecurityContext.apparmor`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum AppArmorProfile {
+    /// No profile requested (CRI field absent: the runtime's default).
+    #[default]
+    Unset,
+    /// `Unconfined`.
+    Unconfined,
+    /// `RuntimeDefault` (`runtime/default`).
+    RuntimeDefault,
+    /// `Localhost` (`localhost/<name>`): a profile loaded on the node.
+    Localhost(String),
+}
+
+/// What a runtime reports about a running container's effective `AppArmor`
+/// confinement (F-303: a container adopted across an upgrade may predate the
+/// runtime's `Localhost` support and run unconfined).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AppArmorConfinement {
+    /// The runtime does not report it: it applied the requested profile
+    /// itself when it created the container, and the kubelet trusts that, as
+    /// upstream does (a CRI runtime).
+    NotReported,
+    /// The `AppArmor` label of the container's init process, as
+    /// `/proc/<pid>/attr/current` reads (`<profile> (<mode>)` or
+    /// `unconfined`).
+    Label(String),
+}
+
+/// Whether the runtime applies `Localhost` `AppArmor` profiles (F-303: a
+/// runtime adopted from an older release may not).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LocalhostAppArmorSupport {
+    /// It applies them, to a container's init and to every exec.
+    Applies,
+    /// Definitively not (the same runtime answered so): an older runtime
+    /// adopted across an upgrade.
+    Missing,
+    /// Not decided yet (probe failed, runtime restarting): exec into a
+    /// `Localhost` container is refused, nothing is stopped for it.
+    Unknown(String),
+}
+
+/// The node condition type set while the runtime cannot apply `Localhost`
+/// `AppArmor` (F-303).
+pub const APPARMOR_CONDITION: &str = "RuntimeAppArmorUnavailable";
+/// [`APPARMOR_CONDITION`] reason while `True`.
+pub const APPARMOR_CONDITION_MISSING: &str = "AdoptedRuntimeLacksAppArmor";
+/// [`APPARMOR_CONDITION`] reason once a capable runtime is connected.
+pub const APPARMOR_CONDITION_APPLIES: &str = "RuntimeAppliesAppArmor";
+/// The node condition type set while the runtime does not attach the device
+/// cgroup program to non-privileged containers (F-301).
+pub const DEVICE_CGROUP_CONDITION: &str = "DeviceCgroupUnavailable";
+/// [`DEVICE_CGROUP_CONDITION`] reason while `True`.
+pub const DEVICE_CGROUP_CONDITION_MISSING: &str = "DeviceCgroupNotAttached";
+/// [`DEVICE_CGROUP_CONDITION`] reason while `False`.
+pub const DEVICE_CGROUP_CONDITION_ATTACHED: &str = "DeviceCgroupAttached";
+/// [`DEVICE_CGROUP_CONDITION`] message while `True`.
+pub const DEVICE_CGROUP_MISSING_MESSAGE: &str = "the container runtime does not attach the device \
+     cgroup program (bpf(2) refused by the host, --isolation none, or an older runtime): \
+     containers run with nodev on every mount and no device program, and hostPath device binds \
+     of non-privileged containers are refused; see the runtime log for the cause";
+
+/// What to do about [`LocalhostAppArmorSupport::Missing`].
+pub const APPARMOR_RESTART_HINT: &str = "adopted runtime cannot apply Localhost AppArmor; restart \
+     the runtime: stop the server with --stop-runtime-on-exit, then start it again";
+
 /// Process security settings (resolved from pod + container `securityContext`).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SecurityConfig {
@@ -1547,6 +1631,8 @@ pub struct SecurityConfig {
     pub unmasked_proc_mount: bool,
     /// Effective seccomp profile (container-or-pod-inherited).
     pub seccomp_profile: SeccompProfile,
+    /// Effective `AppArmor` profile (F-286).
+    pub apparmor_profile: AppArmorProfile,
 }
 
 /// cgroup limits.
@@ -1804,6 +1890,9 @@ pub struct ContainerConfig {
     pub working_dir: String,
     /// Mounts.
     pub mounts: Vec<Mount>,
+    /// Device nodes from device plugins (F-300). Non-empty only when the
+    /// runtime reports [`PodRuntime::device_mappings_support`].
+    pub devices: Vec<DeviceMapping>,
     /// Security.
     pub security: SecurityConfig,
     /// Limits.
@@ -2088,10 +2177,78 @@ pub trait PodRuntime: Send + Sync + 'static {
     fn supports_user_namespaces_for_handler(&self, runtime_handler: &str) -> bool {
         runtime_handler.is_empty() && self.supports_user_namespaces()
     }
+    /// `true` if every read-only mount `runtime_handler` (`""` = default
+    /// handler) binds is **recursively** read-only: each submount it carries
+    /// is `ro` too and none can arrive later (upstream CRI
+    /// `RuntimeHandlerFeatures.recursive_read_only_mounts`). The kubelet
+    /// refuses a `recursiveReadOnly: Enabled` mount on a handler without it
+    /// (upstream `resolveRecursiveReadOnly`, F-287) instead of running it
+    /// with plain `ro`. Default `false` (fail closed).
+    fn supports_recursive_read_only_for_handler(&self, runtime_handler: &str) -> bool {
+        let _ = runtime_handler;
+        false
+    }
+    /// Every runtime handler this runtime serves (`""` = the default
+    /// handler), default first: what `node.status.runtimeHandlers`
+    /// advertises (upstream CRI `RuntimeStatus.runtime_handlers`, F-292,
+    /// [`crate::node::runtime_handlers`]). Default: the default handler only.
+    fn runtime_handler_names(&self) -> Vec<String> {
+        vec![String::new()]
+    }
+    /// `Some(true)` if this runtime creates [`ContainerConfig::devices`]
+    /// (and allows them in the container's device cgroup); `None` while
+    /// that is not known (probe failed, runtime restarting). Asked on every
+    /// health check, which starts or stops the device-plugin service
+    /// ([`crate::devices::PluginSwitch`]; `None` keeps it as it is), and
+    /// before creating a container with devices, so a runtime restarted
+    /// onto other bytes moves both. Default: `Some(false)`, so the kubelet
+    /// refuses a container that was allocated plugin devices rather than
+    /// run it without them.
+    fn device_mappings_support(&self) -> impl Future<Output = Option<bool>> + Send {
+        core::future::ready(Some(false))
+    }
     /// `true` if this runtime can enforce `profile` on containers.
     /// Default: only [`SeccompProfile::Unconfined`].
     fn supports_seccomp_profile(&self, profile: &SeccompProfile) -> bool {
         matches!(profile, SeccompProfile::Unconfined)
+    }
+    /// `true` if this runtime applies `profile` (F-286). Default: only
+    /// [`AppArmorProfile::Unset`] / [`AppArmorProfile::Unconfined`], so a
+    /// runtime that cannot apply a profile refuses the container
+    /// (`CreateContainerConfigError`) instead of running it unconfined.
+    fn supports_apparmor_profile(&self, profile: &AppArmorProfile) -> bool {
+        matches!(
+            profile,
+            AppArmorProfile::Unset | AppArmorProfile::Unconfined
+        )
+    }
+    /// The effective `AppArmor` confinement of the running container `id`
+    /// (F-303). Default: [`AppArmorConfinement::NotReported`].
+    ///
+    /// # Errors
+    /// The runtime should report it but cannot (container gone, `/proc`
+    /// unreadable): the kubelet then treats a requested `Localhost` profile
+    /// as unverified and replaces the container.
+    fn apparmor_confinement(
+        &self,
+        _id: &str,
+    ) -> impl Future<Output = Result<AppArmorConfinement>> + Send {
+        core::future::ready(Ok(AppArmorConfinement::NotReported))
+    }
+    /// Whether this runtime applies `Localhost` `AppArmor` profiles
+    /// (F-303). Default: [`LocalhostAppArmorSupport::Applies`] — a runtime
+    /// that cannot refuses them at create
+    /// ([`Self::supports_apparmor_profile`]).
+    fn localhost_apparmor_support(&self) -> impl Future<Output = LocalhostAppArmorSupport> + Send {
+        core::future::ready(LocalhostAppArmorSupport::Applies)
+    }
+    /// Whether this runtime attaches the device cgroup program to
+    /// non-privileged containers right now (F-301, it can change while the
+    /// runtime runs): `Some(false)` sets [`DEVICE_CGROUP_CONDITION`].
+    /// `None`: not reported (a runtime without such a program, or no answer
+    /// this time) and the condition keeps its last status. Default `None`.
+    fn device_cgroup_support(&self) -> impl Future<Output = Option<bool>> + Send {
+        core::future::ready(None)
     }
     /// `true` if [`ContainerConfig::pid_target`] is honoured.
     fn supports_pid_target(&self) -> bool {

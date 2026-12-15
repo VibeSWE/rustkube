@@ -16,7 +16,7 @@
 
 use core::cmp::Ordering;
 
-use super::{write_i64, write_u64};
+use super::{SpewSink, write_i64, write_u64};
 
 /// `resource.Format` constants.
 const DECIMAL_SI: &str = "DecimalSI";
@@ -26,7 +26,7 @@ const DECIMAL_EXPONENT: &str = "DecimalExponent";
 /// `resource.Nano` (`-9`): the finest scale `ParseQuantity` keeps.
 const NANO: i32 = -9;
 /// `maxInt64Factors`.
-const MAX_INT64_FACTORS: i64 = 18;
+const MAX_INT64_FACTORS: usize = 18;
 /// Bound on the decimal shifts the slow path may materialise (canonical
 /// quantities need at most a few dozen; anything larger is rejected by the
 /// API server long before it reaches a template).
@@ -66,7 +66,7 @@ const ZERO: GoQuantity<'static> = GoQuantity {
 };
 
 /// Appends spew's `%#v` body (no leading type) of `ParseQuantity(text)`.
-pub(super) fn write(out: &mut String, text: &str) {
+pub(super) fn write<W: SpewSink + ?Sized>(out: &mut W, text: &str) {
     let q = parse(text).unwrap_or(ZERO);
     out.push_str("{i:(resource.int64Amount){value:(int64)");
     write_i64(out, q.value);
@@ -82,25 +82,25 @@ pub(super) fn write(out: &mut String, text: &str) {
             if d.abs.is_empty() {
                 out.push_str("<nil>");
             } else {
-                out.push('[');
+                out.push_ascii(b'[');
                 for (i, w) in d.abs.iter().enumerate() {
                     if i > 0 {
-                        out.push(' ');
+                        out.push_ascii(b' ');
                     }
                     write_u64(out, *w);
                 }
-                out.push(']');
+                out.push_ascii(b']');
             }
             out.push_str("} scale:(inf.Scale)");
             write_i64(out, i64::from(d.scale));
-            out.push('}');
+            out.push_ascii(b'}');
         }
     }
     out.push_str("} s:(string)");
     out.push_str(q.cached);
     out.push_str(" Format:(resource.Format)");
     out.push_str(q.format);
-    out.push('}');
+    out.push_ascii(b'}');
 }
 
 /// `parseQuantityString`: `(positive, value, num, denom, suffix)`.
@@ -245,30 +245,37 @@ pub(super) fn parse(text: &str) -> Option<GoQuantity<'_>> {
             (-1, 0, 1)
         }
     } else {
-        (MAX_INT64_FACTORS - digits, exponent, 1)
+        (i64::try_from(MAX_INT64_FACTORS).ok()? - digits, exponent, 1)
     };
 
     if precision >= 0 {
         scale = scale.wrapping_sub(i32::try_from(denom.len()).ok()?);
         if scale >= NANO {
-            let mut shifted = String::with_capacity(num.len() + denom.len());
-            shifted.push_str(num);
-            shifted.push_str(denom);
-            let v = go_parse_i64(&shifted)?;
-            if let Some(result) = v.checked_mul(mantissa) {
-                let result = if positive { result } else { -result };
-                let canonical = if format == BINARY_SI {
-                    exponent % 10 == 0 && v & 0x07 != 0
-                } else {
-                    scale % 3 == 0 && !shifted.ends_with("000") && !shifted.starts_with('0')
-                };
-                return Some(GoQuantity {
-                    value: result,
-                    scale,
-                    dec: None,
-                    cached: if canonical { text } else { "" },
-                    format,
-                });
+            let total = num.len() + denom.len();
+            // Non-negative precision bounds the combined digits to the
+            // int64 fast path. Keep both slices in that same stack buffer.
+            let mut buf = [0_u8; MAX_INT64_FACTORS];
+            if let Some(dst) = buf.get_mut(..total) {
+                let (whole, fraction) = dst.split_at_mut_checked(num.len())?;
+                whole.copy_from_slice(num.as_bytes());
+                fraction.copy_from_slice(denom.as_bytes());
+                let shifted = core::str::from_utf8(dst).ok()?;
+                let v = go_parse_i64(shifted)?;
+                if let Some(result) = v.checked_mul(mantissa) {
+                    let result = if positive { result } else { -result };
+                    let canonical = if format == BINARY_SI {
+                        exponent % 10 == 0 && v & 0x07 != 0
+                    } else {
+                        scale % 3 == 0 && !shifted.ends_with("000") && !shifted.starts_with('0')
+                    };
+                    return Some(GoQuantity {
+                        value: result,
+                        scale,
+                        dec: None,
+                        cached: if canonical { text } else { "" },
+                        format,
+                    });
+                }
             }
         }
     }

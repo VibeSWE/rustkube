@@ -7,6 +7,9 @@
 // Generators and renderers unwrap infallible `fmt::Write` / fixture parses.
 #![allow(clippy::unwrap_used)]
 
+#[path = "proptest_patch/ssa_model.rs"]
+mod ssa_model;
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 

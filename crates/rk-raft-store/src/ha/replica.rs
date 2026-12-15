@@ -2297,8 +2297,7 @@ impl Replica {
         if self.poisoned {
             return;
         }
-        if !self.latest.is_some_and(|l| l.index == res.index) || !self.node.needs_snapshot_source()
-        {
+        if self.latest.is_none_or(|l| l.index != res.index) || !self.node.needs_snapshot_source() {
             return;
         }
         match res.blob {

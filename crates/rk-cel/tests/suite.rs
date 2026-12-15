@@ -11,6 +11,8 @@
 
 #[path = "suite/celgo_cost.rs"]
 mod celgo_cost;
+#[path = "suite/celgo_diag.rs"]
+mod celgo_diag;
 #[path = "suite/k3s_crd_corpus.rs"]
 mod k3s_crd_corpus;
 

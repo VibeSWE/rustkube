@@ -8,8 +8,9 @@
 # Usage:
 #   tools/server-ha/run.sh [--bin-dir <dir>] [--report-out <json>] [--self-test]
 #
-# Without --bin-dir (or RK_SERVER_HA_BIN_DIR), builds release rustkube-server-single
-# unless --self-test is passed.
+# Without --bin-dir (or RK_SERVER_HA_BIN_DIR), builds rustkube with tools/lib/build-rk.sh
+# (RK_BUILD_PROFILE, default gate -> target/gate/; release only for qualifying/measured
+# runs) unless --self-test is passed.
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
@@ -25,9 +26,8 @@ for arg in "$@"; do
 done
 
 if [[ $is_self_test -eq 0 && $have_bin_dir -eq 0 && -z "${RK_SERVER_HA_BIN_DIR:-}" ]]; then
-    (cd "$repo_root" && cargo build --release --locked -p rustkube-server-single --bin rustkube-server-single)
-    target_dir="${CARGO_TARGET_DIR:-$repo_root/target}"
-    export RK_SERVER_HA_BIN_DIR="$target_dir/release"
+    bin_dir=$("$repo_root/tools/lib/build-rk.sh" --default-profile gate --repo-root "$repo_root")
+    export RK_SERVER_HA_BIN_DIR="$bin_dir"
 fi
 
 exec python3 "$script_dir/test_server_ha.py" "$@"

@@ -33,6 +33,25 @@ pub async fn scope_queue_wait<F: Future>(fut: F) -> (F::Output, Duration) {
         .await
 }
 
+#[inline(never)]
+fn finish_queued(
+    enqueued_at: Instant,
+    result: Result<Permit, ApfError>,
+) -> Result<Permit, ApfError> {
+    let _absent = QUEUE_WAIT.try_with(|total| {
+        let wait = result
+            .as_ref()
+            .ok()
+            .and_then(|p| p.queue_charge)
+            .map_or_else(
+                || enqueued_at.elapsed(),
+                |q| q.dispatched_at.saturating_duration_since(enqueued_at),
+            );
+        total.set(total.get().saturating_add(wait));
+    });
+    result
+}
+
 /// Default maximum non-mutating requests in flight (upstream `kube-apiserver`).
 pub const DEFAULT_MAX_REQUESTS_INFLIGHT: u32 = 400;
 /// Default maximum mutating requests in flight (upstream `kube-apiserver`).
@@ -902,19 +921,7 @@ impl QueueSetPool {
                     enqueued_at,
                     active: true,
                 };
-                let result = self.await_queued_permit(ticket, rx, classification).await;
-                let _absent = QUEUE_WAIT.try_with(|total| {
-                    let wait = result
-                        .as_ref()
-                        .ok()
-                        .and_then(|p| p.queue_charge)
-                        .map_or_else(
-                            || enqueued_at.elapsed(),
-                            |q| q.dispatched_at.saturating_duration_since(enqueued_at),
-                        );
-                    total.set(total.get().saturating_add(wait));
-                });
-                result
+                Box::pin(self.await_queued_permit(ticket, rx, classification)).await
             }
         }
     }
@@ -927,7 +934,7 @@ impl QueueSetPool {
     ) -> Result<Permit, ApfError> {
         if let Ok(token) = rx.try_recv() {
             ticket.disarm();
-            return Ok(token.into_permit(classification));
+            return finish_queued(ticket.enqueued_at, Ok(token.into_permit(classification)));
         }
         let wait_limit = self.request_wait_limit;
         match tokio::time::timeout(wait_limit, rx).await {
@@ -936,23 +943,30 @@ impl QueueSetPool {
                 // dispatch pop (P2-5), so dropping an unpolled receiver never
                 // inflates `current_queued`.
                 ticket.disarm();
-                Ok(token.into_permit(classification))
+                finish_queued(ticket.enqueued_at, Ok(token.into_permit(classification)))
             }
             Ok(Err(_closed)) => {
                 ticket.disarm();
-                Err(self.reject_error(
-                    RejectReason::Closed,
-                    classification,
-                    "queue closed while awaiting concurrency seat",
-                ))
+                finish_queued(
+                    ticket.enqueued_at,
+                    Err(self.reject_error(
+                        RejectReason::Closed,
+                        classification,
+                        "queue closed while awaiting concurrency seat",
+                    )),
+                )
             }
             Err(_elapsed) => {
+                let enqueued_at = ticket.enqueued_at;
                 drop(ticket);
-                Err(self.reject_error(
-                    RejectReason::Timeout,
-                    classification,
-                    "request exceeded APF queue wait limit",
-                ))
+                finish_queued(
+                    enqueued_at,
+                    Err(self.reject_error(
+                        RejectReason::Timeout,
+                        classification,
+                        "request exceeded APF queue wait limit",
+                    )),
+                )
             }
         }
     }

@@ -3,7 +3,7 @@
 //!
 //! Sources ([`source`]): an etcd v3 snapshot (`etcdctl snapshot save`,
 //! `k3s etcd-snapshot save`; bbolt, SHA-256 trailer verified when present —
-//! [`bolt`]), a K3s / kine SQLite `state.db` with its `-wal` sidecar ([`sqlite`]), or a
+//! [`bolt`]), a K3s / kine SQLite `state.db` without WAL frames ([`sqlite`]), or a
 //! JSON bundle of `kubectl get -o json` Lists ([`bundle`]). The planner ([`plan`])
 //! orders CRDs before custom resources, validates every object with the API server's
 //! own codecs and the CRDs' structural schemas, preserves `uid`s / owner references /
@@ -30,6 +30,7 @@ use crate::{help, usage_or_json, wants_json};
 
 pub mod bolt;
 pub mod bundle;
+pub mod crd_v1beta1;
 pub mod ctb;
 pub mod dra;
 pub mod export;
@@ -49,12 +50,15 @@ pub const USAGE: &str = "\
 usage: rustkube migrate import-snapshot <SOURCE> [--data-dir DIR] [flags]
 
   Imports a cluster snapshot into a fresh rustkube-server-single data dir
-  (<DIR>/store), then start the server with `--data-dir DIR`.
+  (<DIR>/store plus a sealed <DIR>/rk-cluster.manifest binding its checkpoint), then
+  start the server with `--data-dir DIR`: its first start verifies the imported
+  checkpoint exactly as after `ctl snapshot restore`, and an HA start refuses DIR.
 
   SOURCE is one of (detected from its contents, or --format):
     etcd     etcd v3 snapshot (etcdctl snapshot save, k3s etcd-snapshot save);
              an appended SHA-256 trailer is verified
-    sqlite   K3s / kine state.db (its state.db-wal sidecar is applied)
+    sqlite   K3s / kine state.db; refused while state.db-wal may contain frames
+             (stop K3s, copy state.db with state.db-wal, checkpoint the COPY)
     bundle   JSON: objects, arrays or Lists (kubectl get <types> -A -o json)
 
   CustomResourceDefinitions are imported before custom resources; every object is
@@ -74,9 +78,12 @@ usage: rustkube migrate import-snapshot <SOURCE> [--data-dir DIR] [flags]
                                 nothing (exit 0 if clean, 6 if any check fails)
       --dry-run                 read, validate and report (incl. the checkpoint SHA-256);
                                 write nothing
-      --force                   replace the store of a non-empty DIR (the previous one
-                                is kept as DIR/store.pre-import-*; PKI is kept); refused
-                                while a server runs on DIR
+      --force                   only finish an interrupted import: DIR may then hold just
+                                its rk-import.pending marker (and the manifest it placed)
+                                and .rk-import-* staging dirs (left in place and listed:
+                                inspect and remove them); never replaces a store or any
+                                other content (move DIR aside or pass a fresh
+                                --data-dir); refused while busy
       --skip-rejects            import even when some keys are rejected (default: refuse)
       --node-name NODE          the node this import runs on: an exported RustKube volume
                                 (rustkube.io/exported-local-pv) pinned to NODE must exist
@@ -84,6 +91,11 @@ usage: rustkube migrate import-snapshot <SOURCE> [--data-dir DIR] [flags]
                                 one, without this flag) is restored and listed as pending:
                                 its node's local.csi.rustkube.io serves it only from its
                                 own record of that volume at that path
+      --network-policy M        who enforces the imported NetworkPolicies on the target:
+                                native (default, like the server: its own enforcer) |
+                                external (an enforcing CNI such as Cilium or Calico) |
+                                off; `off` with NetworkPolicies in the source is
+                                refused (4)
       --unsafe-allow-volatile   permit a tmpfs data dir (tests only)
   -o, --output text|json        output format (default text)
 
@@ -108,7 +120,62 @@ const IMPORT: Spec = &[
     ("--skip-rejects", &[], false),
     ("--node-name", &[], true),
     ("--unsafe-allow-volatile", &[], false),
+    (FLAG_NETWORK_POLICY, &[], true),
 ];
+
+/// `--network-policy native|external|off`: who will enforce the source's
+/// NetworkPolicies once the imported data dir is served.
+pub const FLAG_NETWORK_POLICY: &str = "--network-policy";
+
+/// The registry resource the NetworkPolicy preflight counts.
+pub const NETWORK_POLICY_RESOURCE: &str = "networkpolicies.networking.k8s.io";
+
+/// Who enforces NetworkPolicy on the target cluster (`--network-policy`).
+///
+/// The cutover preflight refuses ([`ErrorKind::Refused`]) to import a source holding
+/// NetworkPolicies when the target is [`Self::Off`]: those objects would be served
+/// but silently unenforced, which fails *open* (every isolated pod becomes
+/// reachable). The default mirrors `rustkube-server-single`'s: [`Self::Native`]
+/// (the server's `--network-policy=native`, which itself fails closed when it
+/// cannot program the kernel); [`Self::External`] vouches for an enforcing CNI,
+/// and a target started with `--network-policy=off` must say so here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NetworkPolicyTarget {
+    /// The server's native enforcer (default, as on the server).
+    #[default]
+    Native,
+    /// An enforcing CNI (Cilium, Calico, …) the operator vouches for.
+    External,
+    /// Nothing enforces NetworkPolicy.
+    Off,
+}
+
+impl NetworkPolicyTarget {
+    /// Parses a `--network-policy` value.
+    ///
+    /// # Errors
+    /// An unknown value.
+    pub fn parse(v: &str) -> Result<Self, String> {
+        match v {
+            "native" => Ok(Self::Native),
+            "external" => Ok(Self::External),
+            "off" => Ok(Self::Off),
+            _ => Err(format!(
+                "{FLAG_NETWORK_POLICY} must be native, external or off (got `{v}`)"
+            )),
+        }
+    }
+
+    /// Stable name (as parsed).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::External => "external",
+            Self::Off => "off",
+        }
+    }
+}
 
 /// Failure category (stable exit codes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -224,6 +291,17 @@ pub struct Options {
     /// F-077: the node this import runs on (`--node-name`); see
     /// [`plan::plan_on_node`].
     pub node_name: Option<String>,
+    /// Who enforces the imported NetworkPolicies (cutover preflight).
+    pub network_policy: NetworkPolicyTarget,
+}
+
+/// Imported NetworkPolicy objects in a report.
+#[must_use]
+pub fn network_policy_count(r: &plan::Report) -> u64 {
+    r.resources
+        .get(NETWORK_POLICY_RESOURCE)
+        .copied()
+        .unwrap_or(0)
 }
 
 /// Reads, plans and (unless `dry_run` or `precheck`) installs `source_path` into
@@ -279,6 +357,19 @@ pub fn import(
             format!(
                 "{n} PersistentVolume(s) failed local-path adoption precheck (must be Retain and \
                  adoptable before cutover); nothing was written"
+            ),
+        );
+        return Err((e, Some(Box::new(outcome))));
+    }
+    let policies = network_policy_count(&outcome.plan.report);
+    if policies > 0 && opts.network_policy == NetworkPolicyTarget::Off {
+        let e = Error::new(
+            ErrorKind::Refused,
+            format!(
+                "{policies} NetworkPolicy object(s) would be served unenforced with \
+                 {FLAG_NETWORK_POLICY}=off (every isolated pod would become reachable); \
+                 use native (the server's enforcer) or external (an enforcing CNI); \
+                 nothing was written"
             ),
         );
         return Err((e, Some(Box::new(outcome))));
@@ -340,6 +431,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         data_dir: &data_dir,
         as_json: p.json,
         precheck: opts.precheck,
+        network_policy: opts.network_policy,
     };
     let code = match import(&file, &data_dir, &opts) {
         Ok(o) => print_outcome(out, &ctx, &o, None).map(|()| 0),
@@ -378,6 +470,11 @@ fn options(p: &Parsed) -> Result<(Options, PathBuf), String> {
             Some("") => return Err("--node-name must not be empty".to_owned()),
             n => n.map(str::to_owned),
         },
+        network_policy: p
+            .get(FLAG_NETWORK_POLICY)
+            .map(NetworkPolicyTarget::parse)
+            .transpose()?
+            .unwrap_or_default(),
     };
     Ok((opts, data_dir))
 }
@@ -402,6 +499,50 @@ fn converted_ctbs_json(items: &[plan::ConvertedClusterTrustBundle]) -> String {
             .str("from_version", &c.from_version)
             .finish()
     }))
+}
+
+fn helm_charts_json(items: &[plan::HelmChartItem]) -> String {
+    json::array(items.iter().map(|h| {
+        Obj::new()
+            .str("kind", &h.kind)
+            .str("namespace", &h.namespace)
+            .str("name", &h.name)
+            .str("chart", &h.chart)
+            .str("version", &h.version)
+            .str("repo", &h.repo)
+            .finish()
+    }))
+}
+
+/// The cutover warning for imported K3s Helm controller objects (exit code
+/// unchanged).
+pub const HELM_CHART_WARNING: &str = "nothing processes helm.cattle.io HelmChart/HelmChartConfig \
+objects after cutover: installed releases keep running, but upgrades through HelmChart stop; \
+upgrade them with `helm` directly";
+
+fn write_helm_charts(out: &mut dyn Write, charts: &[plan::HelmChartItem]) -> std::io::Result<()> {
+    if charts.is_empty() {
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "  WARNING: {} K3s Helm object(s): {HELM_CHART_WARNING}",
+        charts.len()
+    )?;
+    for h in charts {
+        write!(out, "    {} {}/{}", h.kind, h.namespace, h.name)?;
+        for (k, v) in [
+            ("chart", &h.chart),
+            ("version", &h.version),
+            ("repo", &h.repo),
+        ] {
+            if !v.is_empty() {
+                write!(out, " {k}={v}")?;
+            }
+        }
+        writeln!(out)?;
+    }
+    Ok(())
 }
 
 fn pv_issues_json(items: &[plan::PvAdoptionIssue]) -> String {
@@ -438,6 +579,12 @@ fn outcome_json(file: &Path, data_dir: &Path, o: &Outcome, failed: Option<&Error
         || "null".to_owned(),
         |p| json::string(&p.display().to_string()),
     );
+    let replaced_manifest = written
+        .and_then(|w| w.replaced_manifest.as_ref())
+        .map_or_else(
+            || "null".to_owned(),
+            |p| json::string(&p.display().to_string()),
+        );
     Obj::new()
         .bool("ok", failed.is_none())
         .str("command", "import-snapshot")
@@ -482,11 +629,22 @@ fn outcome_json(file: &Path, data_dir: &Path, o: &Outcome, failed: Option<&Error
             &json::array(r.preserved_markers.iter().map(|c| json::string(c))),
         )
         .raw("replaced_store", &replaced)
+        .raw("replaced_manifest", &replaced_manifest)
+        .raw(
+            "leftover_staging",
+            &json::array(
+                written
+                    .iter()
+                    .flat_map(|w| &w.leftover_staging)
+                    .map(|p| json::string(&p.display().to_string())),
+            ),
+        )
         .bool(
             "previous_identical",
             written.is_some_and(|w| w.previous_identical),
         )
         .raw("resources", &res.finish())
+        .num("network_policies", network_policy_count(r))
         .raw(
             "crd_names",
             &json::array(r.crds.iter().map(|c| json::string(c))),
@@ -496,12 +654,17 @@ fn outcome_json(file: &Path, data_dir: &Path, o: &Outcome, failed: Option<&Error
             &json::array(o.notes.iter().map(|c| json::string(c))),
         )
         .raw(
+            "converted_crds",
+            &json::array(r.converted_crds.iter().map(|c| json::string(c))),
+        )
+        .raw(
             "converted_cluster_trust_bundles",
             &converted_ctbs_json(&r.converted_cluster_trust_bundles),
         )
         .raw("skipped_keys", &items_json(&r.skipped, false))
         .raw("rejects", &items_json(&r.rejects, true))
         .raw("pv_adoption_issues", &pv_issues_json(&r.pv_adoption_issues))
+        .raw("helm_charts", &helm_charts_json(&r.helm_charts))
         .raw(
             "restored_exported_pvs",
             &json::array(r.restored_exported_pvs.iter().map(|n| json::string(n))),
@@ -518,6 +681,24 @@ struct OutputCtx<'a> {
     data_dir: &'a Path,
     as_json: bool,
     precheck: bool,
+    network_policy: NetworkPolicyTarget,
+}
+
+/// F-329: under the CRD count, how many came from upstream's v1beta1 storage.
+fn write_converted_crds(
+    out: &mut dyn Write,
+    resource: &str,
+    converted: &[String],
+) -> std::io::Result<()> {
+    if resource != "customresourcedefinitions.apiextensions.k8s.io" || converted.is_empty() {
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "      {} converted from {}",
+        converted.len(),
+        crd_v1beta1::API_VERSION_V1BETA1
+    )
 }
 
 fn write_converted_ctbs(
@@ -541,6 +722,24 @@ fn write_converted_ctbs(
         }
     }
     writeln!(out)
+}
+
+/// Where a forced import kept the previous store and manifest.
+fn write_kept(out: &mut dyn Write, w: &write::Written) -> std::io::Result<()> {
+    if let Some(p) = &w.replaced {
+        writeln!(out, "  previous store kept as {}", p.display())?;
+    }
+    if let Some(p) = &w.replaced_manifest {
+        writeln!(out, "  previous manifest kept as {}", p.display())?;
+    }
+    for p in &w.leftover_staging {
+        writeln!(
+            out,
+            "  left in place: {} (an interrupted attempt's staging dir: inspect and remove it)",
+            p.display()
+        )?;
+    }
+    Ok(())
 }
 
 fn print_outcome(
@@ -598,12 +797,21 @@ fn print_outcome(
         writeln!(out, "  per-kind counts:")?;
         for (res, count) in &r.resources {
             writeln!(out, "    {res}: {count}")?;
+            write_converted_crds(out, res, &r.converted_crds)?;
             if res == "clustertrustbundles.certificates.k8s.io"
                 && !r.converted_cluster_trust_bundles.is_empty()
             {
                 write_converted_ctbs(out, &r.converted_cluster_trust_bundles)?;
             }
         }
+    }
+    let policies = network_policy_count(r);
+    if policies > 0 {
+        writeln!(
+            out,
+            "  network policies: {policies} (enforcer: {FLAG_NETWORK_POLICY}={})",
+            ctx.network_policy.name()
+        )?;
     }
     writeln!(
         out,
@@ -616,8 +824,8 @@ fn print_outcome(
         rk_raft_store_snapshot::hex(&o.encoded.sha256),
         o.encoded.bytes.len()
     )?;
-    if let Some(p) = o.written.as_ref().and_then(|w| w.replaced.as_ref()) {
-        writeln!(out, "  previous store kept as {}", p.display())?;
+    if let Some(w) = o.written.as_ref() {
+        write_kept(out, w)?;
     }
     for i in &r.skipped {
         writeln!(out, "  skipped {}: {}", i.key, i.reason)?;
@@ -629,6 +837,7 @@ fn print_outcome(
             writeln!(out, "  REJECTED {}: {}", i.key, i.reason)?;
         }
     }
+    write_helm_charts(out, &r.helm_charts)?;
     for pv in &r.restored_exported_pvs {
         writeln!(
             out,

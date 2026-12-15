@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -1819,6 +1819,20 @@ fn wal_loop<S: BlockStore, C: CheckpointStore>(
                 Ok(c) => Some(c),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => return,
+            }
+        } else if queue.is_empty() && w.needs_prepare() {
+            // Idle: clear the next WAL slot ahead of its activation, one bounded step at a
+            // time, checking for work between steps.
+            match rx.try_recv() {
+                Ok(c) => Some(c),
+                Err(TryRecvError::Empty) => {
+                    if let Err(e) = w.prepare_step() {
+                        let _ = done.push_internal(Cmd::Persisted(Err(PersistFailure::Fatal(e))));
+                        return;
+                    }
+                    continue;
+                }
+                Err(TryRecvError::Disconnected) => return,
             }
         } else {
             match rx.recv() {

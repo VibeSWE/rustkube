@@ -5,8 +5,9 @@
 //! other serving requests (another node's address, a wildcard, another
 //! node's identity) stay pending too; the endpoint presents the issued
 //! certificate on `<node-ip>:<bound port>` (the port the Node publishes in
-//! `daemonEndpoints`), authenticates ONLY client certificates of its client
-//! CA, authorizes every request through a `SubjectAccessReview`, serves `pods/log` and `pods/exec` relayed by the
+//! `daemonEndpoints`), authenticates client certificates of its client CA
+//! (bearer tokens through a `TokenReview`: [`token_authn`]), authorizes
+//! every request through a `SubjectAccessReview`, serves `pods/log` and `pods/exec` relayed by the
 //! API server, persists its pair `0600`, reuses it on restart and replaces
 //! a persisted pair of another CA or with a mismatched key. A
 //! `--kubeconfig` agent trusts only `--client-ca-file` for clients.
@@ -19,6 +20,8 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, Server
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::*;
+
+mod token_authn;
 
 type Tls = tokio_rustls::client::TlsStream<TcpStream>;
 
@@ -445,14 +448,15 @@ async fn agent_kubelet_endpoint_serves_logs_and_exec_with_its_own_serving_certif
         "the serving certificate must not verify for another address"
     );
 
-    // Never unauthenticated: no client certificate, a bearer token, or a
+    // Never unauthenticated: no client certificate, a bearer token the API
+    // server does not authenticate (valid ones: [`token_authn`]), or a
     // certificate of another CA (even claiming the API server's identity).
     let healthz = get_head(addr, "/healthz");
     let (code, body) = request(addr, name.clone(), tls_config(&ca_pem, None), &healthz)
         .await
         .unwrap();
     assert_eq!(code, 401, "anonymous: {body}");
-    let bearer = format!("{healthz}\r\nAuthorization: Bearer {TOKEN}");
+    let bearer = format!("{healthz}\r\nAuthorization: Bearer rk-not-a-token");
     let (code, body) = request(addr, name.clone(), tls_config(&ca_pem, None), &bearer)
         .await
         .unwrap();

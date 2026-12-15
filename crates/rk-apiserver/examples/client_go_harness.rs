@@ -1991,6 +1991,7 @@ impl ExecAttachManager {
         Ok(ProcessIo {
             stdio,
             exit: Box::pin(async move { Err(BackendError::internal(msg)) }),
+            detach_on_stdin_close: false,
         })
     }
 
@@ -2076,6 +2077,7 @@ impl ExecAttachManager {
                 rx,
                 supervisor: Some(supervisor),
             }),
+            detach_on_stdin_close: false,
         })
     }
 
@@ -2698,6 +2700,7 @@ impl ExecAttachManager {
                     stderr: sub_err_r,
                 },
                 exit,
+                detach_on_stdin_close: req.stdin && !stdin_once,
             },
             (),
         ))
@@ -2729,6 +2732,7 @@ impl ExecAttachManager {
                 Ok(ProcessIo {
                     stdio: ProcessStdio::Pty { master },
                     exit,
+                    detach_on_stdin_close: req.stdin,
                 })
             }
         }

@@ -7,6 +7,9 @@
 //! - KEP-4008 ratcheting invariant: `validate_update(doc, doc)` ALWAYS passes even for
 //!   arbitrary invalid documents.
 
+#[path = "proptest_schema/oracle.rs"]
+mod oracle;
+
 use proptest::prelude::*;
 use rk_dyndoc::{DynDoc, ValueRef};
 use rk_schema::{CompiledSchema, FieldValidation};

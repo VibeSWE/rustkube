@@ -16,8 +16,9 @@
 //! | open-time kinds (`Locked`, `Layout`, `Corrupt`, `UnsupportedFormat`, `MissingPrefix`, `IndexRegression`, `VolatileFs`, `NoDurableMode`, `InvalidConfig`) | — | refused before any byte is written |
 //!
 //! [`crate::WalEngine::commit`] guarantees: an `Err` with [`crate::WalEngine::is_poisoned`]
-//! still `false` wrote **nothing** (the batch's indexes may be reused); every failure after the
-//! first byte reached the store poisons the engine.
+//! still `false` wrote **no frame and no segment header** (the batch's indexes may be reused;
+//! only next-slot preparation, which clears unused space, may have run); every failure after
+//! the first frame or header byte reached the store poisons the engine.
 
 use core::fmt;
 use std::io;
@@ -40,7 +41,9 @@ pub enum WalErrorKind {
     /// mismatch, shrinking ring, non-canonical / non-UTF-8 `seg-*.wal`, symlink, non-regular
     /// file, two slots sharing one `(dev, ino)`).
     Layout,
-    /// Recovery found a chain break or a corrupt (non-zero, invalid) segment header. The WAL
+    /// Recovery found a chain break, a corrupt (non-zero, invalid) segment header, or a damaged
+    /// frame followed by later valid frames of the newest segment
+    /// ([`WalError::damaged_frame_location`] names it). The WAL
     /// refuses to start and leaves every byte untouched (unless the caller opted into
     /// [`crate::ChainBreakPolicy::TruncateToPrefix`]).
     Corrupt,
@@ -112,6 +115,8 @@ struct ErrorInner {
     detail: &'static str,
     source: Option<io::Error>,
     found_version: Option<u8>,
+    /// `(slot, byte offset)` of the damaged frame for [`interior_damage`].
+    location: Option<(u32, u64)>,
 }
 
 /// WAL error: one boxed pointer (8 bytes).
@@ -133,6 +138,7 @@ pub fn err(kind: WalErrorKind, detail: &'static str) -> WalError {
         detail,
         source: None,
         found_version: None,
+        location: None,
     }))
 }
 
@@ -146,6 +152,7 @@ pub fn io_err(kind: WalErrorKind, detail: &'static str, source: io::Error) -> Wa
         detail,
         source: Some(source),
         found_version: None,
+        location: None,
     }))
 }
 
@@ -175,10 +182,41 @@ pub fn unsupported_format(found: Option<u8>) -> WalError {
         detail,
         source: None,
         found_version: found,
+        location: None,
+    }))
+}
+
+/// Builds the [`WalErrorKind::Corrupt`] refusal for tail damage: the frame at `offset` of ring
+/// slot `slot` (file `seg-NNNN.wal`) is invalid and a torn final append cannot explain it (a
+/// later write follows it, or it is damaged with every sector written), so truncating there
+/// could hide acknowledged records (see [`crate::recovery`], step 3a, and
+/// [`crate::InteriorDamage`] for the false-alarm cases). Only raised under
+/// [`crate::ChainBreakPolicy::Refuse`].
+#[cold]
+#[inline(never)]
+#[must_use]
+pub fn interior_damage(slot: u32, offset: u64) -> WalError {
+    WalError(Box::new(ErrorInner {
+        kind: WalErrorKind::Corrupt,
+        detail: "newest WAL segment ends in a damaged frame that a torn final write cannot \
+                 explain (data written after it, or every sector of it written): acknowledged \
+                 records may be lost; refusing to start (nothing modified): check the device \
+                 (a write cut by a device that garbles sectors also lands here), then keep or \
+                 restore the WAL from a snapshot or a healthy peer",
+        source: None,
+        found_version: None,
+        location: Some((slot, offset)),
     }))
 }
 
 impl WalError {
+    /// For interior damage ([`WalErrorKind::Corrupt`]): the ring slot and byte offset of the
+    /// first damaged frame.
+    #[must_use]
+    pub fn damaged_frame_location(&self) -> Option<(u32, u64)> {
+        self.0.location
+    }
+
     /// The category.
     #[must_use]
     pub fn kind(&self) -> WalErrorKind {
@@ -251,6 +289,14 @@ impl fmt::Display for WalError {
                 " [on-disk WAL format v{v}, this build reads v{}..=v{}]",
                 crate::frame::FORMAT_VERSION,
                 crate::frame::FORMAT_VERSION_LARGE
+            )?;
+        }
+        if let Some((slot, off)) = self.0.location {
+            write!(
+                f,
+                " [segment {}{slot:04}{} (slot {slot}), frame offset {off}]",
+                crate::device::SEGMENT_PREFIX,
+                crate::device::SEGMENT_SUFFIX
             )?;
         }
         if let Some(src) = &self.0.source {

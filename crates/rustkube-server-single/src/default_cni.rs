@@ -24,11 +24,19 @@
 //! whatever the range: narrowing a pre-IPAM `/16` config to the Node's `/24`
 //! leaves running pods' leases in place (released on teardown), and new
 //! pods get addresses of the new range only.
+//!
+//! With an overlay backend (`--pod-network-backend vxlan|auto`) the ptp
+//! plugin also gets `mtu` = the overlay device's MTU ([`PodMtu`]), and no
+//! config is written before that device is up: until then the kubelet
+//! reports `NetworkReady=false` and no pod starts with an MTU the overlay
+//! cannot carry. Pods keep the MTU they were created with (a backend switch
+//! applies to new pods).
 
 use std::path::{Path, PathBuf};
 
 use crate::config::{CniSettings, DEFAULT_CNI_BIN_DIR, RuntimeMode, ServerConfig};
 use crate::error::{ErrorCode, ServerError, err_io};
+use crate::pod_overlay::PodNetworkBackend;
 
 /// File name of the server-owned default config.
 pub const FILE_NAME: &str = "10-rustkube.conflist";
@@ -43,6 +51,39 @@ pub const DISTRO_BIN_DIRS: [&str; 2] = ["/usr/libexec/cni", "/usr/lib/cni"];
 /// Packages that install [`REQUIRED_PLUGINS`], for diagnostics.
 pub const PLUGIN_PACKAGES: &str =
     "Debian/Ubuntu/Fedora `containernetworking-plugins`, Arch `cni-plugins`";
+
+/// The pod MTU the default config carries.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PodMtu {
+    /// `host-gw`: no `mtu` key (the veth follows the plugin's default).
+    Default,
+    /// `vxlan` / `auto`: the overlay device's MTU (underlay - 50, after the
+    /// `tailscale0` clamp; [`crate::pod_overlay::overlay_mtu`]).
+    Overlay(u32),
+    /// An overlay backend whose device is not up yet: no config is written.
+    Pending,
+}
+
+impl PodMtu {
+    /// The pod MTU for `backend`, given the overlay device's MTU once it is up.
+    #[must_use]
+    pub const fn for_backend(backend: PodNetworkBackend, device_mtu: Option<u32>) -> Self {
+        match (backend.uses_overlay(), device_mtu) {
+            (false, _) => Self::Default,
+            (true, Some(m)) => Self::Overlay(m),
+            (true, None) => Self::Pending,
+        }
+    }
+
+    /// The ptp `mtu` value (`None`: no key).
+    #[must_use]
+    pub const fn key(self) -> Option<u32> {
+        match self {
+            Self::Overlay(m) => Some(m),
+            Self::Default | Self::Pending => None,
+        }
+    }
+}
 
 /// What startup does about the pod network config.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -70,7 +111,7 @@ pub enum ConfigRole {
 /// One `*.conflist|*.conf|*.json` file of a conf dir.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FoundConfig {
-    /// File name (the kubelet uses the lexically first pod network).
+    /// File name.
     pub file: String,
     /// Its `name`, when it parses.
     pub network: Option<String>,
@@ -175,27 +216,7 @@ pub fn conf_dir_decision(
         .map(|c| c.file.as_str())
         .collect();
     match plan {
-        Plan::Keep if default_config => {
-            let used = found.iter().find(|c| c.role == ConfigRole::PodNetwork)?;
-            Some((
-                "existing_config",
-                format!(
-                    "outcome=Kept dir={dir} file={} network={} plugins={} ignored={} hint={}",
-                    crate::log::quote_value(&used.file),
-                    crate::log::quote_value(used.network.as_deref().unwrap_or("?")),
-                    used.plugins.join(","),
-                    crate::log::quote_value(&ignored.join(",")),
-                    crate::log::quote_value(&format!(
-                        "the kubelet uses this existing config, so RustKube's default pod network \
-                         (ptp, {FILE_NAME}) is not written; if pods stay NetworkNotReady, install \
-                         its plugins ({}) in --cni-bin-dir, or move the file out of the directory \
-                         to get the default network; pass --cni-conf-dir explicitly to use it on \
-                         purpose",
-                        used.plugins.join(", ")
-                    )),
-                ),
-            ))
-        }
+        Plan::Keep if default_config => Some(kept_decision(conf_dir, &dir, &found)),
         Plan::Write(_) | Plan::MissingPlugins(_) if !ignored.is_empty() => Some((
             "foreign_config_ignored",
             format!(
@@ -211,6 +232,116 @@ pub fn conf_dir_decision(
         )),
         _ => None,
     }
+}
+
+/// The [`Plan::Keep`] line of [`conf_dir_decision`] (`dir` already quoted).
+///
+/// F-278: it names the file the kubelet's CNI ADD will use, found by the
+/// kubelet's own selection, [`rk_cni::config::discover_default_network`]:
+/// the first file, in filename byte order with hidden names skipped, that
+/// parses with a supported CNI version (F-280: 0.1.0 – 1.1.0, as upstream
+/// `libcni`, [`rk_cni::CniVersion::SUPPORTED`]). It is not the first file [`classify`]
+/// calls a pod network. A valid podman or loopback-only file that sorts
+/// earlier is what pods get, so the line says so, and it is not listed as
+/// ignored. When no file is usable, the line says pods stay NetworkNotReady.
+///
+/// F-281: the pod network configs the selected file shadows (non-hidden,
+/// sorting after it and usable by the kubelet, which never reaches them)
+/// are listed as ignored too, in `shadowed=`, with the reason in the hint.
+fn kept_decision(conf_dir: &Path, dir: &str, found: &[FoundConfig]) -> (&'static str, String) {
+    use crate::log::quote_value;
+    let selected = match rk_cni::config::discover_default_network(conf_dir) {
+        Ok(list) => list,
+        Err(e) => {
+            return (
+                "existing_config_unusable",
+                format!(
+                    "outcome=Kept dir={dir} file=none error={} hint={}",
+                    quote_value(&e.to_string()),
+                    quote_value(&format!(
+                        "this directory holds a pod network config, so RustKube's default pod \
+                         network (ptp, {FILE_NAME}) is not written, but the kubelet can use none \
+                         of its files (each must parse with cniVersion {}), so pods stay \
+                         NetworkNotReady; fix the config, or move the files out of the directory \
+                         to get the default network",
+                        rk_cni::CniVersion::SUPPORTED_TEXT
+                    )),
+                ),
+            );
+        }
+    };
+    let file = selected
+        .source_path
+        .as_deref()
+        .and_then(Path::file_name)
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let role = found
+        .iter()
+        .find(|c| c.file == file)
+        .map_or(ConfigRole::PodNetwork, |c| c.role);
+    let plugins: Vec<&str> = selected
+        .plugins
+        .iter()
+        .map(|p| p.plugin_type.as_str())
+        .collect();
+    let shadowed: Vec<&str> = found
+        .iter()
+        .filter(|c| {
+            c.role == ConfigRole::PodNetwork
+                && !c.file.starts_with('.')
+                && c.file.as_bytes() > file.as_bytes()
+                && rk_cni::config::NetworkConfigList::from_file(&conf_dir.join(&c.file)).is_ok()
+        })
+        .map(|c| c.file.as_str())
+        .collect();
+    let ignored: Vec<&str> = found
+        .iter()
+        .filter(|c| c.role != ConfigRole::PodNetwork && c.file != file)
+        .map(|c| c.file.as_str())
+        .chain(shadowed.iter().copied())
+        .collect();
+    let unused = if shadowed.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; the pod network config {} is not used: shadowed by the selected {file}, which \
+             the kubelet takes first by file name",
+            shadowed.join(", ")
+        )
+    };
+    let (event, why) = match role {
+        ConfigRole::PodNetwork => ("existing_config", "the kubelet uses this existing config"),
+        ConfigRole::ContainerEngine => (
+            "existing_config_not_pod_network",
+            "the kubelet uses this file for pods because it is the first usable config by file \
+             name, yet it is a container engine's own (podman) network, not a Kubernetes pod \
+             network: move it out of the directory or rename it to sort after the pod network's \
+             file",
+        ),
+        ConfigRole::LoopbackOnly => (
+            "existing_config_not_pod_network",
+            "the kubelet uses this file for pods because it is the first usable config by file \
+             name, yet it only sets up loopback, not a pod network: move it out of the directory \
+             or rename it to sort after the pod network's file",
+        ),
+    };
+    let detail = format!(
+        "outcome=Kept dir={dir} file={} network={} plugins={} ignored={} shadowed={} hint={}",
+        quote_value(&file),
+        quote_value(&selected.name),
+        plugins.join(","),
+        quote_value(&ignored.join(",")),
+        quote_value(&shadowed.join(",")),
+        quote_value(&format!(
+            "{why}{unused}; RustKube's default pod network (ptp, {FILE_NAME}) is not written; if pods \
+             stay NetworkNotReady, install its plugins ({}) in --cni-bin-dir, or move the file \
+             out of the directory to get the default network; pass --cni-conf-dir explicitly to \
+             use it on purpose",
+            plugins.join(", ")
+        )),
+    );
+    (event, detail)
 }
 
 /// Directory the default config is written to.
@@ -268,26 +399,31 @@ pub fn plan_dirs(
 }
 
 /// The default conflist of the node whose state root is `data_dir`, with
-/// host-local handing out `pod_cidr` (the Node's `spec.podCIDR`; stable
-/// bytes, so an unchanged file is never rewritten).
+/// host-local handing out `pod_cidr` (the Node's `spec.podCIDR`) and the
+/// ptp veth at `mtu` ([`PodMtu::key`]; `None`: no key). Stable bytes, so an
+/// unchanged file is never rewritten.
 #[must_use]
-pub fn render(data_dir: &Path, pod_cidr: &str) -> String {
+pub fn render(data_dir: &Path, pod_cidr: &str, mtu: Option<u32>) -> String {
     let ipam_dir = data_dir.join("cni").join("ipam");
+    let mut ptp = serde_json::json!({
+        "type": "ptp",
+        "ipMasq": false,
+        "ipam": {
+            "type": "host-local",
+            "dataDir": ipam_dir.display().to_string(),
+            "ranges": [[{ "subnet": pod_cidr }]],
+            "routes": [{ "dst": "0.0.0.0/0" }],
+        },
+    });
+    if let (Some(m), Some(o)) = (mtu, ptp.as_object_mut()) {
+        o.insert("mtu".to_owned(), m.into());
+    }
     let v = serde_json::json!({
         "cniVersion": "1.0.0",
         "name": "rustkube",
         MARKER_KEY: MARKER_VALUE,
         "plugins": [
-            {
-                "type": "ptp",
-                "ipMasq": false,
-                "ipam": {
-                    "type": "host-local",
-                    "dataDir": ipam_dir.display().to_string(),
-                    "ranges": [[{ "subnet": pod_cidr }]],
-                    "routes": [{ "dst": "0.0.0.0/0" }],
-                },
-            },
+            ptp,
             { "type": "portmap", "capabilities": { "portMappings": true }, "snat": true },
         ],
     });
@@ -305,6 +441,8 @@ pub enum WriteOutcome {
     Unchanged,
     /// A file without our marker is there; left untouched.
     Foreign,
+    /// Not written: the overlay device is not up yet ([`PodMtu::Pending`]).
+    Withheld,
 }
 
 /// Writes `contents` to `dir/`[`FILE_NAME`] unless an identical file or a
@@ -329,6 +467,69 @@ pub fn write_owned(dir: &Path, contents: &str) -> Result<WriteOutcome, ServerErr
     std::fs::write(&tmp, contents).map_err(|e| write_err(&tmp, &e))?;
     std::fs::rename(&tmp, &path).map_err(|e| write_err(&path, &e))?;
     Ok(WriteOutcome::Written)
+}
+
+/// F-141: removes our `dir/`[`FILE_NAME`] (never a file without
+/// [`MARKER_KEY`]) so no new pod gets an address until a validated config
+/// is written again; running pods keep theirs and are torn down from the
+/// CNI journal's recorded config. `true` when a file was removed.
+///
+/// # Errors
+/// [`ServerError`] on I/O failure.
+pub fn remove_owned(dir: &Path) -> Result<bool, ServerError> {
+    let path = dir.join(FILE_NAME);
+    match std::fs::read_to_string(&path) {
+        Ok(cur) if is_owned(&cur) => {}
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return Ok(false),
+        Err(e) => return Err(write_err(&path, &e)),
+    }
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(write_err(&path, &e)),
+    }
+}
+
+/// F-210: removes our config ([`remove_owned`]) and verifies none of ours
+/// is left (`true`: one was removed).
+fn withhold(dir: &Path) -> Result<bool, ServerError> {
+    let removed = remove_owned(dir)?;
+    let path = dir.join(FILE_NAME);
+    verify_absent(&path, std::fs::read_to_string(&path))?;
+    Ok(removed)
+}
+
+/// The verdict on re-reading `path` after [`remove_owned`]: absent only on
+/// `NotFound`; a file of ours still there, or any other read error (`EACCES`,
+/// `EIO`, ...), fails startup instead of reading as removed. A file that is
+/// not ours (no marker, or not UTF-8: [`remove_owned`]'s "foreign") stays.
+fn verify_absent(path: &Path, read: std::io::Result<String>) -> Result<(), ServerError> {
+    match read {
+        Ok(cur) if is_owned(&cur) => Err(still_there_err(path)),
+        Ok(_) => Ok(()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+            ) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(write_err(path, &e)),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn still_there_err(path: &Path) -> ServerError {
+    err_io(format!(
+        "default CNI config {} is still there after removing it: the overlay device is not up, \
+         so no pod may start over it",
+        path.display()
+    ))
+    .with_code(ErrorCode::CniDefaultConfigUnwritable)
 }
 
 fn is_owned(raw: &str) -> bool {
@@ -360,10 +561,34 @@ pub fn effective(cfg: &ServerConfig, pod_cidr: Option<&str>) -> Result<CniSettin
     let Plan::Write(settings) = plan else {
         return Ok(cfg.cni.clone());
     };
+    let mtu = PodMtu::for_backend(cfg.pod_overlay.backend, None);
+    if mtu == PodMtu::Pending {
+        // F-210: an overlay's pod MTU is known once its device is up, and
+        // the node's pod network loop ([`crate::node_network`]) writes the
+        // config then. Until that, no config of ours may be there when the
+        // kubelet starts (it starts before that loop): a previous run's (a
+        // restart, a host-gw -> vxlan switch) is removed and its absence
+        // verified now, so no sandbox gets yesterday's MTU.
+        let removed = withhold(&settings.conf_dir)?;
+        crate::log::info(
+            "cni",
+            "default_config",
+            format!(
+                "dir={} outcome={:?} removed_previous={removed} pod_cidr={}",
+                crate::log::quote_value(&settings.conf_dir.display().to_string()),
+                WriteOutcome::Withheld,
+                pod_cidr.unwrap_or("-")
+            ),
+        );
+        return Ok(settings);
+    }
     let Some(pod_cidr) = pod_cidr else {
         return Ok(settings);
     };
-    let outcome = write_owned(&settings.conf_dir, &render(&cfg.data_dir, pod_cidr))?;
+    let outcome = write_owned(
+        &settings.conf_dir,
+        &render(&cfg.data_dir, pod_cidr, mtu.key()),
+    )?;
     if outcome == WriteOutcome::Foreign {
         crate::log::warn(
             "cni",
@@ -410,6 +635,22 @@ mod tests {
     }
 
     #[test]
+    fn remove_owned_removes_only_our_marked_config() {
+        // F-141: quiescing never touches an operator's file.
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let dir = tmp.path().join("net.d");
+        assert_eq!(remove_owned(&dir).ok(), Some(false), "absent");
+        let ours = render(tmp.path(), "10.244.1.0/24", None);
+        assert_eq!(write_owned(&dir, &ours).ok(), Some(WriteOutcome::Written));
+        assert_eq!(remove_owned(&dir).ok(), Some(true));
+        assert!(!dir.join(FILE_NAME).exists());
+        std::fs::write(dir.join(FILE_NAME), "{\"name\":\"mine\"}")
+            .unwrap_or_else(|e| panic!("write: {e}"));
+        assert_eq!(remove_owned(&dir).ok(), Some(false), "foreign");
+        assert!(dir.join(FILE_NAME).exists());
+    }
+
+    #[test]
     fn writes_ptp_host_local_portmap_into_data_dir_and_is_idempotent() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
         let cfg = cfg_with(tmp.path(), &REQUIRED_PLUGINS);
@@ -439,7 +680,7 @@ mod tests {
         );
         // A changed podCIDR (e.g. a pre-IPAM /16) rewrites our own file.
         assert_eq!(
-            write_owned(&s.conf_dir, &render(&cfg.data_dir, "10.244.0.0/16")).ok(),
+            write_owned(&s.conf_dir, &render(&cfg.data_dir, "10.244.0.0/16", None)).ok(),
             Some(WriteOutcome::Written)
         );
         // No claimed podCIDR: the existing config is reused, untouched.
@@ -447,6 +688,88 @@ mod tests {
         assert_eq!(again.conf_dir, s.conf_dir);
         let kept = std::fs::read_to_string(s.conf_dir.join(FILE_NAME)).unwrap_or_default();
         assert!(kept.contains("10.244.0.0/16"), "{kept}");
+    }
+
+    #[test]
+    fn an_overlay_backend_withholds_the_startup_config_until_its_device_is_up() {
+        use crate::pod_overlay::PodNetworkBackend;
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let mut cfg = cfg_with(tmp.path(), &REQUIRED_PLUGINS);
+        cfg.pod_overlay.backend = PodNetworkBackend::Vxlan;
+        let s = effective(&cfg, Some("10.244.0.0/24")).unwrap_or_else(|e| panic!("effective: {e}"));
+        // Same dirs for the kubelet, but no config: NetworkReady=false until
+        // `node_network` writes it with the device's MTU.
+        assert_eq!(s.conf_dir, tmp.path().join("data/cni/net.d"));
+        assert!(!s.conf_dir.join(FILE_NAME).exists());
+        assert!(rk_cni::config::discover_default_network(&s.conf_dir).is_err());
+        assert_eq!(
+            PodMtu::for_backend(PodNetworkBackend::Auto, None),
+            PodMtu::Pending
+        );
+        assert_eq!(
+            PodMtu::for_backend(PodNetworkBackend::HostGw, None).key(),
+            None
+        );
+        let v: serde_json::Value =
+            serde_json::from_str(&render(tmp.path(), "10.244.0.0/24", Some(1450)))
+                .unwrap_or_default();
+        assert_eq!(v["plugins"][0]["mtu"], 1450);
+        cfg.pod_overlay.backend = PodNetworkBackend::HostGw;
+        let s = effective(&cfg, Some("10.244.0.0/24")).unwrap_or_else(|e| panic!("effective: {e}"));
+        let raw = std::fs::read_to_string(s.conf_dir.join(FILE_NAME)).unwrap_or_default();
+        assert!(!raw.contains("\"mtu\""), "{raw}");
+    }
+
+    /// F-210: a restart (or a host-gw -> vxlan switch) never leaves the
+    /// previous run's config for the kubelet to use before the device is up,
+    /// with or without a startup claim; an operator's file is left alone.
+    #[test]
+    fn an_overlay_startup_removes_the_previous_config_before_the_kubelet_starts() {
+        use crate::pod_overlay::PodNetworkBackend;
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let mut cfg = cfg_with(tmp.path(), &REQUIRED_PLUGINS);
+        let dir = tmp.path().join("data/cni/net.d");
+        for backend in [PodNetworkBackend::Vxlan, PodNetworkBackend::Auto] {
+            for claim in [Some("10.244.0.0/24"), None] {
+                // Yesterday's host-gw config (no MTU key).
+                let old = render(&cfg.data_dir, "10.244.0.0/24", None);
+                assert_eq!(write_owned(&dir, &old).ok(), Some(WriteOutcome::Written));
+                cfg.pod_overlay.backend = backend;
+                let s = effective(&cfg, claim).unwrap_or_else(|e| panic!("effective: {e}"));
+                assert_eq!(s.conf_dir, dir);
+                assert!(
+                    !dir.join(FILE_NAME).exists(),
+                    "{backend:?} claim={claim:?}: the previous config is still there"
+                );
+                assert!(rk_cni::config::discover_default_network(&dir).is_err());
+            }
+        }
+        std::fs::write(dir.join(FILE_NAME), "{\"name\":\"mine\"}")
+            .unwrap_or_else(|e| panic!("write: {e}"));
+        assert!(effective(&cfg, Some("10.244.0.0/24")).is_ok());
+        assert!(dir.join(FILE_NAME).exists(), "an operator's file is kept");
+    }
+
+    /// F-210: only `NotFound` reads as removed; any other error on the
+    /// re-read fails startup.
+    #[test]
+    fn the_removal_check_fails_closed_on_any_other_read_error() {
+        use std::io::{Error, ErrorKind};
+        let path = Path::new("/x/net.d").join(FILE_NAME);
+        assert!(verify_absent(&path, Err(Error::from(ErrorKind::NotFound))).is_ok());
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::Other,
+            ErrorKind::Interrupted,
+        ] {
+            assert!(
+                verify_absent(&path, Err(Error::from(kind))).is_err(),
+                "{kind:?} must not read as absent"
+            );
+        }
+        let ours = render(Path::new("/x"), "10.244.0.0/24", None);
+        assert!(verify_absent(&path, Ok(ours)).is_err(), "ours still there");
+        assert!(verify_absent(&path, Ok("{\"name\":\"mine\"}".to_owned())).is_ok());
     }
 
     #[test]
@@ -458,7 +781,7 @@ mod tests {
         std::fs::write(dir.join(FILE_NAME), mine).unwrap_or_else(|e| panic!("write: {e}"));
         let cfg = cfg_with(tmp.path(), &REQUIRED_PLUGINS);
         assert_eq!(
-            write_owned(&dir, &render(&cfg.data_dir, "10.244.0.0/24")).ok(),
+            write_owned(&dir, &render(&cfg.data_dir, "10.244.0.0/24", None)).ok(),
             Some(WriteOutcome::Foreign)
         );
         let after = std::fs::read_to_string(dir.join(FILE_NAME)).unwrap_or_default();
@@ -496,6 +819,12 @@ mod tests {
     /// Ubuntu 24.04's podman package ships this in /etc/cni/net.d.
     const PODMAN: &str = r#"{"cniVersion":"0.4.0","name":"podman","plugins":[{"type":"bridge","bridge":"cni-podman0","isGateway":true,"ipMasq":true,"hairpinMode":true,"ipam":{"type":"host-local","routes":[{"dst":"0.0.0.0/0"}],"ranges":[[{"subnet":"10.88.0.0/16","gateway":"10.88.0.1"}]]}},{"type":"portmap","capabilities":{"portMappings":true}},{"type":"firewall"},{"type":"tuning"}]}"#;
     const FLANNEL: &str = r#"{"name":"cbr0","cniVersion":"0.3.1","plugins":[{"type":"flannel","delegate":{"hairpinMode":true,"isDefaultGateway":true}},{"type":"portmap","capabilities":{"portMappings":true}}]}"#;
+
+    /// `raw` offering CNI 1.0.0 (a 1.x file next to the stock 0.x ones).
+    fn v1(raw: &str) -> String {
+        raw.replace("\"0.4.0\"", "\"1.0.0\"")
+            .replace("\"0.3.1\"", "\"1.0.0\"")
+    }
 
     #[test]
     fn classify_ignores_podman_and_loopback_only_but_keeps_anything_else() {
@@ -546,8 +875,9 @@ mod tests {
         let s = effective(&cfg, Some("10.244.0.0/24")).unwrap_or_else(|e| panic!("{e}"));
         assert!(s.conf_dir.join(FILE_NAME).is_file());
 
-        // A real pod network next to it wins, and the line names it.
-        std::fs::write(dir.join("10-flannel.conflist"), FLANNEL)
+        // A real pod network next to it wins, and the line names it (CNI
+        // 1.x: the kubelet skips a 0.x-only config, F-278).
+        std::fs::write(dir.join("10-flannel.conflist"), v1(FLANNEL))
             .unwrap_or_else(|e| panic!("write: {e}"));
         let p = plan(&cfg);
         assert_eq!(p, Plan::Keep);
@@ -562,5 +892,175 @@ mod tests {
         assert!(detail.contains("87-podman-bridge.conflist"), "{detail}");
         // An explicit --cni-conf-dir is the user's choice: no line.
         assert_eq!(conf_dir_decision(false, dir, &Plan::Keep), None);
+    }
+
+    /// F-278 (rc10 Astra RC10-02): a kept directory's line names the file
+    /// the kubelet's own discovery selects for CNI ADD, not the first one
+    /// [`classify`] calls a pod network.
+    #[test]
+    fn f278_a_kept_dir_names_the_file_the_kubelet_selects() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let dir = tmp.path().join("net.d");
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        let write = |name: &str, raw: &str| {
+            std::fs::write(dir.join(name), raw).unwrap_or_else(|e| panic!("write {name}: {e}"));
+        };
+        let remove = |name: &str| {
+            std::fs::remove_file(dir.join(name)).unwrap_or_else(|e| panic!("rm {name}: {e}"));
+        };
+        let decide = || {
+            let (event, detail) = conf_dir_decision(true, &dir, &Plan::Keep)
+                .unwrap_or_else(|| panic!("no decision line"));
+            let kubelet = rk_cni::config::discover_default_network(&dir)
+                .ok()
+                .and_then(|c| c.source_path)
+                .and_then(|p| p.file_name().map(|f| f.to_string_lossy().into_owned()));
+            println!("F-278 {event} {detail} (kubelet: {kubelet:?})");
+            (event, detail)
+        };
+
+        // Earlier names the kubelet skips: hidden, unparsable, a cniVersion
+        // libcni does not know. classify() calls each of them a pod network.
+        write(".00-hidden.conflist", &v1(FLANNEL));
+        write("01-broken.conflist", "{");
+        write(
+            "05-old.conflist",
+            &FLANNEL.replace("\"0.3.1\"", "\"0.5.0\""),
+        );
+        write("10-flannel.conflist", &v1(FLANNEL));
+        let (event, detail) = decide();
+        assert_eq!(event, "existing_config", "{detail}");
+        assert!(
+            detail.contains(r#"file="10-flannel.conflist" network="cbr0" plugins=flannel,portmap"#),
+            "F-278: the line must name the file the kubelet selects: {detail}"
+        );
+
+        // A valid podman config sorting before it is what pods get: the
+        // line names it and says so, never calls it ignored.
+        write("07-podman-bridge.conflist", &v1(PODMAN));
+        let (event, detail) = decide();
+        assert_eq!(event, "existing_config_not_pod_network", "{detail}");
+        assert!(
+            detail.contains(r#"file="07-podman-bridge.conflist" network="podman""#),
+            "{detail}"
+        );
+        // (F-281: the flannel config it shadows is ignored.)
+        assert!(
+            detail.contains(r#"ignored="10-flannel.conflist""#),
+            "{detail}"
+        );
+        assert!(detail.contains("container engine"), "{detail}");
+
+        // So is a valid loopback-only one sorting before both.
+        write(
+            "00-loopback.conf",
+            r#"{"cniVersion":"1.0.0","name":"lo","type":"loopback"}"#,
+        );
+        let (event, detail) = decide();
+        assert_eq!(event, "existing_config_not_pod_network", "{detail}");
+        assert!(
+            detail.contains(r#"file="00-loopback.conf" network="lo" plugins=loopback"#),
+            "{detail}"
+        );
+        assert!(
+            detail.contains(r#"ignored="07-podman-bridge.conflist,10-flannel.conflist""#),
+            "{detail}"
+        );
+        assert!(detail.contains("only sets up loopback"), "{detail}");
+
+        // No file the kubelet can use: pods stay NetworkNotReady, and the
+        // line says so instead of naming one.
+        for f in [
+            "00-loopback.conf",
+            "07-podman-bridge.conflist",
+            "10-flannel.conflist",
+        ] {
+            remove(f);
+        }
+        let (event, detail) = decide();
+        assert_eq!(event, "existing_config_unusable", "{detail}");
+        assert!(detail.contains("file=none"), "{detail}");
+        assert!(detail.contains("NetworkNotReady"), "{detail}");
+        assert!(detail.contains("0.1.0, 0.2.0"), "{detail}");
+
+        // F-280: stock flannel's own 0.3.1 conflist is what the kubelet uses.
+        write("10-flannel.conflist", FLANNEL);
+        let (event, detail) = decide();
+        assert_eq!(event, "existing_config", "{detail}");
+        assert!(
+            detail.contains(r#"file="10-flannel.conflist" network="cbr0" plugins=flannel,portmap"#),
+            "F-280: a 0.3.1 conflist is usable: {detail}"
+        );
+    }
+
+    /// F-281 (F-278 follow-up): the pod network configs a selected earlier
+    /// file shadows are listed as ignored, in `shadowed=`, and the hint
+    /// says they are not used and why. An unusable one (unparsable, an
+    /// unknown cniVersion, hidden) is never called shadowed.
+    #[test]
+    fn f281_pod_network_configs_shadowed_by_the_selected_file_are_ignored() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let dir = tmp.path().join("net.d");
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        let write = |name: &str, raw: &str| {
+            std::fs::write(dir.join(name), raw).unwrap_or_else(|e| panic!("write {name}: {e}"));
+        };
+        let decide = || {
+            let (event, detail) = conf_dir_decision(true, &dir, &Plan::Keep)
+                .unwrap_or_else(|| panic!("no decision line"));
+            println!("F-281 {event} {detail}");
+            (event, detail)
+        };
+        write(
+            "00-loopback.conf",
+            r#"{"cniVersion":"1.0.0","name":"lo","type":"loopback"}"#,
+        );
+        write("07-podman-bridge.conflist", &v1(PODMAN));
+        write("10-flannel.conflist", &v1(FLANNEL));
+        write("20-mine.conflist", &v1(FLANNEL).replace("cbr0", "mine"));
+        write("30-broken.conflist", "{");
+        write(
+            "40-old.conflist",
+            &FLANNEL.replace("\"0.3.1\"", "\"0.5.0\""),
+        );
+        write(".50-hidden.conflist", &v1(FLANNEL));
+
+        let (event, detail) = decide();
+        assert_eq!(event, "existing_config_not_pod_network", "{detail}");
+        assert!(detail.contains(r#"file="00-loopback.conf""#), "{detail}");
+        assert!(
+            detail.contains(
+                r#"ignored="07-podman-bridge.conflist,10-flannel.conflist,20-mine.conflist""#
+            ) && detail.contains(r#"shadowed="10-flannel.conflist,20-mine.conflist""#),
+            "F-281: the shadowed pod network configs must be listed as ignored: {detail}"
+        );
+        assert!(
+            detail.contains(
+                "the pod network config 10-flannel.conflist, 20-mine.conflist is not used: \
+                 shadowed by the selected 00-loopback.conf"
+            ),
+            "{detail}"
+        );
+
+        // A pod network selected first shadows the later one the same way.
+        for f in ["00-loopback.conf", "07-podman-bridge.conflist"] {
+            std::fs::remove_file(dir.join(f)).unwrap_or_else(|e| panic!("rm {f}: {e}"));
+        }
+        let (event, detail) = decide();
+        assert_eq!(event, "existing_config", "{detail}");
+        assert!(
+            detail.contains(r#"file="10-flannel.conflist""#)
+                && detail.contains(r#"ignored="20-mine.conflist" shadowed="20-mine.conflist""#)
+                && detail.contains("shadowed by the selected 10-flannel.conflist"),
+            "{detail}"
+        );
+
+        // Nothing usable after it: nothing shadowed, no such sentence.
+        std::fs::remove_file(dir.join("20-mine.conflist")).unwrap_or_else(|e| panic!("rm: {e}"));
+        let (_, detail) = decide();
+        assert!(
+            detail.contains(r#"ignored="" shadowed="""#) && !detail.contains("not used"),
+            "{detail}"
+        );
     }
 }

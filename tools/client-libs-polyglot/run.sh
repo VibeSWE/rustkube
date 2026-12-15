@@ -11,10 +11,12 @@
 #     --langs python,js,java,csharp    subset (a subset never counts for the gate)
 #     --report-out PATH                structured JSON report
 #
-# With neither --bin-dir nor --kubeconfig, defaults to --bin-dir <repo>/target/release.
+# With neither --bin-dir nor --kubeconfig, defaults to --bin-dir <target>/gate (or
+# <target>/release with RK_BUILD_PROFILE=release; <target> = CARGO_TARGET_DIR or <repo>/target).
 # Environment knobs:
-#   RK_POLYGLOT_BUILD=1   build the release server first
-#                         (cargo build --locked --release -p rustkube-server-single)
+#   RK_POLYGLOT_BUILD=1   build the server first (tools/lib/build-rk.sh) and use its bin dir
+#   RK_BUILD_PROFILE=gate|release  Self-build profile (tools/lib/build-rk.sh; default gate ->
+#                             target/gate/; release only for qualifying/measured runs)
 #
 # Exit codes: 0 PASS, 1 FAIL, 2 REFUSED/usage, 3 INCOMPLETE (a language or
 # step skipped/pending), 4 PASS that does not count for the gate (--require-gate).
@@ -36,13 +38,19 @@ for arg in "$@"; do
 done
 
 extra=()
-if [[ "$has_target" -eq 0 ]]; then
-    extra=(--bin-dir "${repo_root}/target/release")
-fi
-
 if [[ "${RK_POLYGLOT_BUILD:-0}" == "1" ]]; then
-    echo "==> [test-client-libs-polyglot] building release rustkube-server-single" >&2
-    (cd "$repo_root" && cargo build --locked --release -p rustkube-server-single)
+    echo "==> [test-client-libs-polyglot] building rustkube (tools/lib/build-rk.sh, default profile gate)" >&2
+    built_dir=$("$repo_root/tools/lib/build-rk.sh" --default-profile gate --repo-root "$repo_root")
+    if [[ "$has_target" -eq 0 ]]; then
+        extra=(--bin-dir "$built_dir")
+    fi
+elif [[ "$has_target" -eq 0 ]]; then
+    target_dir="${CARGO_TARGET_DIR:-${repo_root}/target}"
+    [[ "$target_dir" == /* ]] || target_dir="${repo_root}/${target_dir}"
+    case "${RK_BUILD_PROFILE:-gate}" in
+        release) extra=(--bin-dir "${target_dir}/release") ;;
+        *) extra=(--bin-dir "${target_dir}/gate") ;;
+    esac
 fi
 
 exec python3 "${script_dir}/run_polyglot.py" "${extra[@]}" "$@"

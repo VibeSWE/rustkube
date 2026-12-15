@@ -67,6 +67,60 @@ async fn startup_probe_gates_liveness_and_readiness() {
     h.kubelet.shutdown().await;
 }
 
+/// Upstream `prober_manager.UpdatePodStatus` runs a readiness probe with no
+/// result at once when the container becomes started; the node e2e
+/// "should be ready immediately after startupProbe succeeds" specs
+/// (regular and restartable init containers) allow 25 s with a 30 s
+/// readiness period.
+#[tokio::test(start_paused = true)]
+async fn readiness_runs_as_soon_as_the_startup_probe_succeeds() {
+    let h = Harness::start().await;
+    let startup_calls = Arc::new(AtomicU32::new(0));
+    let calls = Arc::clone(&startup_calls);
+    h.rt.script(
+        "app",
+        ContainerScript::default().with_exec(move |cmd| {
+            if cmd.first().map(String::as_str) == Some("startup") {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                return (Duration::ZERO, i32::from(n < 2), String::new());
+            }
+            (Duration::ZERO, 0, String::new())
+        }),
+    );
+    let mut c = container("app");
+    c.startup_probe = Some(exec_probe(&["startup"], 1, 120));
+    c.readiness_probe = Some(exec_probe(&["ready"], 30, 3));
+    h.create_pod(&pod("web", vec![c]));
+
+    wait_until("started", Duration::from_secs(30), || {
+        h.pod("web")
+            .and_then(|p| status_of(&p, "app").and_then(|s| s.started))
+            == Some(true)
+    })
+    .await;
+    let started_at = tokio::time::Instant::now();
+    wait_until("Ready", Duration::from_secs(60), || {
+        ready(&h, "web").as_deref() == Some("True")
+    })
+    .await;
+    let took = started_at.elapsed();
+    assert!(
+        took < Duration::from_secs(5),
+        "ready {took:?} after started; the 30 s readiness period was waited out"
+    );
+    let names = h.rt.op_names();
+    let startup_ok = names
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| o.starts_with("exec app startup"))
+        .nth(2)
+        .map(|(i, _)| i)
+        .expect("3rd startup probe succeeded");
+    let first_ready = names.iter().position(|o| o.starts_with("exec app ready"));
+    assert!(first_ready.is_some_and(|i| i > startup_ok), "{names:?}");
+    h.kubelet.shutdown().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn liveness_failure_restarts_with_probe_grace_override() {
     let h = Harness::start().await;
@@ -480,9 +534,10 @@ async fn https_probes_skip_verification_and_follow_same_host_redirects() {
 
     let out = run("/away").await;
     assert!(
-        out.ok,
-        "a cross-host 302 is not followed and counts as success"
+        out.ok && out.warning,
+        "a cross-host 302 is not followed and counts as success, with a warning"
     );
+    assert_eq!(out.message, "Probe terminated redirects, Response body: ");
     assert_eq!(hits.swap(0, Ordering::SeqCst), 1);
 
     let out = run("/fail").await;
@@ -498,6 +553,113 @@ async fn https_probes_skip_verification_and_follow_same_host_redirects() {
         out.message
     );
     assert_eq!(hits.load(Ordering::SeqCst), 10);
+    server.abort();
+}
+
+/// Answers every request with a `302` to `http://0.0.0.0/` (another host)
+/// carrying agnhost's `/redirect` body; `/chunked` sends it chunked.
+async fn redirect_server() -> (u16, tokio::task::JoinHandle<()>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = l.local_addr().expect("addr").port();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let mut n = 0;
+                while n < buf.len() {
+                    match s.read(&mut buf[n..]).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(k) => n += k,
+                    }
+                    if buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = "<a href=\"http://0.0.0.0/\">Found</a>.\n\n";
+                let head =
+                    "HTTP/1.1 302 Found\r\nLocation: http://0.0.0.0/\r\nConnection: close\r\n";
+                let resp = if req.starts_with("GET /chunked ") {
+                    let (a, b) = body.split_at(10);
+                    format!(
+                        "{head}Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{a}\r\n{:x}\r\n{b}\r\n0\r\n\r\n",
+                        a.len(),
+                        b.len()
+                    )
+                } else {
+                    format!("{head}Content-Length: {}\r\n\r\n{body}", body.len())
+                };
+                s.write_all(resp.as_bytes()).await.ok();
+            });
+        }
+    });
+    (port, task)
+}
+
+/// Upstream `DoHTTPProbe` + `prober.runProbe`: an HTTP probe stopped at a
+/// redirect to another host succeeds and is reported as a Warning
+/// `ProbeWarning` event "<Kind> probe warning: Probe terminated redirects,
+/// Response body: <body>" (node e2e "should *not* be restarted with a
+/// non-local redirect http liveness probe", containers and restartable
+/// init containers).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_local_redirect_is_a_probe_warning_event() {
+    let (port, server) = redirect_server().await;
+    let rt = FakeRuntime::default();
+    let get = |path: &str| v1::ProbeHandler {
+        http_get: Some(Box::new(v1::HTTPGetAction {
+            host: "127.0.0.1".to_owned(),
+            port: IntOrString::from_int(i32::from(port)),
+            path: path.to_owned(),
+            ..v1::HTTPGetAction::default()
+        })),
+        ..v1::ProbeHandler::default()
+    };
+    let want =
+        "Probe terminated redirects, Response body: <a href=\"http://0.0.0.0/\">Found</a>.\n\n";
+    for path in ["/redirect", "/chunked"] {
+        let out = run_probe(
+            &rt,
+            "cid",
+            &get(path),
+            &container("app"),
+            "127.0.0.1",
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(out.ok && out.warning, "{path}: {out:?}");
+        assert_eq!(out.message, want, "{path}");
+    }
+
+    let mut cfg = config();
+    cfg.internal_ips = vec!["127.0.0.1".to_owned()];
+    let h = Harness::start_with(cfg).await;
+    let mut c = container("app");
+    c.liveness_probe = Some(Box::new(v1::Probe {
+        probe_handler: get("/redirect"),
+        period_seconds: 1,
+        failure_threshold: 1,
+        ..v1::Probe::default()
+    }));
+    let mut p = pod("web", vec![c]);
+    p.spec.host_network = true;
+    h.create_pod(&p);
+    wait_until("ProbeWarning event", Duration::from_secs(15), || {
+        h.has_event(
+            "ProbeWarning",
+            "Liveness probe warning: Probe terminated redirects, Response body: <a href=\"http://0.0.0.0/\">Found</a>.",
+        )
+    })
+    .await;
+    assert!(
+        !h.has_event("Unhealthy", "Liveness probe"),
+        "a warning is not a failure"
+    );
+    assert_eq!(h.ops_matching("start app#").len(), 1, "never restarted");
+    h.kubelet.shutdown().await;
     server.abort();
 }
 

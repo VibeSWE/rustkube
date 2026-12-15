@@ -2,6 +2,9 @@
 //!
 //! * The counter is **per thread**, so the other tests of this binary that run
 //!   in parallel do not pollute a measurement.
+//! * Live delivery and catch-up batches (F-165: charged to the watch-buffer
+//!   budget with one atomic per batch) must not allocate once warm; a WatchList
+//!   initial batch allocates at most its B-tree iterator stack (one `Vec`).
 //! * Compare identical commits with and without watch subscribers, after
 //!   the queues and scratch buffers have reached steady state.
 //! * Values are `'static` so cloning them into events never allocates; keys
@@ -68,7 +71,8 @@ fn allocs_of<R>(f: impl FnOnce() -> R) -> (usize, R) {
     (after.wrapping_sub(before), out)
 }
 
-/// Exercise the production byte budget during fan-out.
+/// A store whose watch-buffer budget is on (production-like), so every batch
+/// takes the F-165 reservation path.
 fn budgeted() -> MvccCacher {
     MvccCacher::with_config(MvccConfig {
         watch_buffer_max_bytes: 1 << 20,
@@ -105,6 +109,47 @@ fn live_delivery_does_not_allocate_once_warm() {
         );
         assert_eq!(n, 0, "live delivery allocated");
     }
+}
+
+#[test]
+fn catch_up_batches_do_not_allocate_once_warm() {
+    let s = budgeted();
+    let from = s.current_revision();
+    for _ in 0..1000 {
+        s.txn_sync(TxnRequest::put("/c/k", "v")).unwrap();
+    }
+    let mut w = s.subscribe(b"/c/", from).unwrap();
+    // Warm-up: two 64-delta batches size the cursor's batch buffer.
+    assert_eq!(drain(&mut w, 128), 128);
+    let (n, delivered) = allocs_of(|| drain(&mut w, usize::MAX));
+    assert_eq!(delivered, 1000 - 128);
+    assert_eq!(n, 0, "catch-up batches allocated");
+    assert_eq!(
+        s.stats().watch_buffer_bytes,
+        0,
+        "every batch's charge returned"
+    );
+}
+
+#[test]
+fn watch_list_initial_batches_allocate_at_most_their_iterator_stack() {
+    let s = budgeted();
+    for i in 0..1000 {
+        s.txn_sync(TxnRequest::put(format!("/w/{i:04}"), "v"))
+            .unwrap();
+    }
+    let mut w = s.watch_list(b"/w/").unwrap();
+    assert_eq!(drain(&mut w, 128), 128);
+    // 872 entries + the end bookmark in 64-entry batches.
+    let (n, delivered) = allocs_of(|| drain(&mut w, usize::MAX));
+    assert_eq!(delivered, 1000 - 128 + 1);
+    let batches = (1000 - 128usize).div_ceil(64) + 1;
+    assert!(n <= batches, "{n} allocations for {batches} batches");
+    assert_eq!(
+        s.stats().watch_buffer_bytes,
+        0,
+        "every batch's charge returned"
+    );
 }
 
 /// Subtract the identical tree, history and result work of a store without

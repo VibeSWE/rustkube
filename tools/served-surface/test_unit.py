@@ -48,8 +48,27 @@ class FixtureTest(unittest.TestCase):
 
     def test_fixture_is_canonical_and_has_no_ledger(self):
         self.assertEqual((HERE / "surface.json").read_text(), surface.dump(FIXTURE))
-        self.assertEqual(sorted(FIXTURE), ["missing", "owners", "upstream"])
+        self.assertEqual(sorted(FIXTURE), ["addons", "missing", "owners", "upstream"])
         self.assertEqual(surface.missing_problems(FIXTURE), [])
+        self.assertEqual(surface.addon_problems(FIXTURE), [])
+
+    def test_the_builtin_metrics_api_is_the_only_addon(self):
+        # Default on (`--no-metrics-api` turns it off); upstream and K3s serve
+        # it via an aggregated metrics-server, so it is no upstream resource.
+        self.assertEqual(list(FIXTURE["addons"]), ["metrics.k8s.io/v1beta1"])
+        addon = FIXTURE["addons"]["metrics.k8s.io/v1beta1"]
+        self.assertIn("metrics-server", addon["reason"])
+        self.assertEqual(sorted(addon["resources"]), ["nodes", "pods"])
+        self.assertEqual(addon["resources"]["nodes"]["kind"], "NodeMetrics")
+        self.assertFalse(addon["resources"]["nodes"]["namespaced"])
+        self.assertTrue(addon["resources"]["pods"]["namespaced"])
+        # Served as recorded (the release default) the fixture passes too.
+        served = surface.expected_surface(FIXTURE)
+        served["resources"]["metrics.k8s.io/v1beta1"] = copy.deepcopy(addon["resources"])
+        served["groups"].append({"name": "metrics.k8s.io", "versions": ["v1beta1"], "preferredVersion": "v1beta1"})
+        failures, report = surface.compare(FIXTURE, served, STATUSES)
+        self.assertEqual(failures, [])
+        self.assertEqual(report["addons"], {"metrics.k8s.io/v1beta1": "served"})
 
     def test_the_served_baseline_passes_against_the_live_graph(self):
         failures, report = surface.compare(FIXTURE, surface.expected_surface(FIXTURE), STATUSES)
@@ -191,6 +210,50 @@ class CompareTest(unittest.TestCase):
     def test_nothing_outside_upstream_is_served(self):
         self.served["resources"]["v1"]["widgets"] = {}
         self.assertEqual(self.failures(), ["v1/widgets: served but not part of the upstream v9.9.9 surface"])
+
+    def test_an_addon_may_be_absent_or_served_exactly_as_recorded(self):
+        addon_rs = {"nodes": res("NodeMetrics", False, singularName=""), "pods": res("PodMetrics", singularName="")}
+        self.fixture["addons"] = {
+            "metrics.example/v1beta1": {"reason": "built-in add-on", "preferredVersion": "v1beta1", "resources": addon_rs}
+        }
+        # Absent (turned off): passes.
+        failures, report = surface.compare(self.fixture, self.served, self.statuses)
+        self.assertEqual(failures, [])
+        self.assertEqual(report["addons"], {"metrics.example/v1beta1": "absent"})
+        # Served as recorded, with its group: passes.
+        self.served["resources"]["metrics.example/v1beta1"] = copy.deepcopy(addon_rs)
+        self.served["groups"].append({"name": "metrics.example", "versions": ["v1beta1"], "preferredVersion": "v1beta1"})
+        self.assertEqual(self.failures(), [])
+        # Its group missing from /apis fails.
+        groups = self.served["groups"]
+        self.served["groups"] = [g for g in groups if g["name"] != "metrics.example"]
+        self.assertTrue(any(f.startswith("/apis groups:") for f in self.failures()))
+        self.served["groups"] = groups
+        # A different shape, an extra or a dropped resource fails.
+        self.served["resources"]["metrics.example/v1beta1"]["pods"]["verbs"] = ["get", "list", "watch"]
+        self.assertEqual(len(self.failures()), 1)
+        self.assertTrue(self.failures()[0].startswith("metrics.example/v1beta1/pods: verbs differs from the"))
+        self.served["resources"]["metrics.example/v1beta1"]["pods"] = copy.deepcopy(addon_rs["pods"])
+        self.served["resources"]["metrics.example/v1beta1"]["widgets"] = res("Widget")
+        self.assertEqual(self.failures(), ["metrics.example/v1beta1/widgets: served but not a resource of the metrics.example/v1beta1 add-on"])
+        del self.served["resources"]["metrics.example/v1beta1"]["widgets"]
+        del self.served["resources"]["metrics.example/v1beta1"]["nodes"]
+        self.assertEqual(self.failures(), ["metrics.example/v1beta1/nodes: the metrics.example/v1beta1 add-on is served without it"])
+
+    def test_an_addon_needs_a_reason_and_never_shadows_upstream(self):
+        self.fixture["addons"] = {
+            "metrics.example/v1beta1": {"reason": " ", "preferredVersion": "v1beta1", "resources": {"x": res("X")}},
+            "batch/v2": {"reason": "r", "preferredVersion": "v2", "resources": {"x": res("X")}},
+            "v2": {"reason": "r", "preferredVersion": "v2", "resources": {"x": res("X")}},
+        }
+        self.assertEqual(
+            surface.addon_problems(self.fixture),
+            [
+                "addon metrics.example/v1beta1: needs a non-empty `reason`",
+                "addon batch/v2: overlaps the upstream surface",
+                "addon v2: a core (legacy) group-version cannot be an add-on",
+            ],
+        )
 
     def test_group_and_version_lists_follow_the_resources(self):
         self.served["groups"] = [g for g in self.served["groups"] if g["name"] != "batch"]

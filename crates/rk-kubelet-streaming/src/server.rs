@@ -5,7 +5,7 @@
 //! TLS and every HTTP request passes [`KubeletAuthenticator`] (`401` on failure or
 //! anonymous identity) and [`KubeletAuthorizer`] (`403` on denial) before dispatching
 //! to `/containerLogs`, `/exec`, `/attach`, `/portForward`, `/metrics/resource`,
-//! `/stats/summary`, or `/healthz`.
+//! `/stats/summary`, `/healthz`, or `/configz`.
 
 use core::convert::Infallible;
 use std::collections::BTreeMap;
@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use bytes::Bytes;
 use http::header::{AUTHORIZATION, UPGRADE};
 use http::{Request, Response, StatusCode};
 use hyper::body::Incoming;
@@ -45,6 +46,11 @@ use crate::portforward::{self, BackendDialer, NetnsDialer};
 use crate::route::{self, Query, Route};
 use crate::stats::{self, ResourceStatsSource, StaticStatsSource};
 use crate::summary::{self, CollectCtx, Summary, SummaryError, SummaryOptions, SummarySource};
+
+/// Maximum HTTP/1.1 header + request-line buffer size on the kubelet streaming
+/// server (1 MiB query/header budget matching upstream Go
+/// `http.DefaultMaxHeaderBytes`, plus 64 KiB headroom).
+const MAX_HTTP1_HEAD_BYTES: usize = 1024 * 1024 + 64 * 1024;
 
 /// Most `/stats/summary` collections running at once (each runs on a blocking
 /// thread; a request beyond this waits up to [`STATS_SUMMARY_TIMEOUT`]).
@@ -355,6 +361,7 @@ struct SharedState {
     dialer: Arc<dyn NetnsDialer>,
     stats: Arc<dyn ResourceStatsSource>,
     summary: Option<Arc<dyn SummarySource>>,
+    configz: Option<Bytes>,
     summary_permits: Arc<Semaphore>,
     limits: ServerLimits,
     websockets_enabled: bool,
@@ -374,6 +381,7 @@ pub struct KubeletServer {
     dialer: Option<Arc<dyn NetnsDialer>>,
     stats: Arc<dyn ResourceStatsSource>,
     summary: Option<Arc<dyn SummarySource>>,
+    configz: Option<Bytes>,
     limits: ServerLimits,
     websockets_enabled: bool,
     upgrade_observer: Option<UpgradeObserver>,
@@ -410,6 +418,7 @@ impl KubeletServer {
             dialer: None,
             stats: Arc::new(StaticStatsSource::default()),
             summary: None,
+            configz: None,
             limits: ServerLimits::default(),
             websockets_enabled: true,
             upgrade_observer: None,
@@ -437,6 +446,18 @@ impl KubeletServer {
     #[must_use]
     pub fn with_summary(mut self, summary: Arc<dyn SummarySource>) -> Self {
         self.summary = Some(summary);
+        self
+    }
+
+    /// Serve `document` on `/configz` (`application/json`, `get nodes/configz`
+    /// or `get nodes/proxy`): upstream's `component-base/configz` body,
+    /// `{"kubeletconfig": {…}}`, rendered once by the embedder from the
+    /// configuration the kubelet actually runs with (the kubelet's
+    /// configuration is fixed for its lifetime, like upstream's, which sets
+    /// it once at start-up). Without one, `/configz` is `404`.
+    #[must_use]
+    pub fn with_configz(mut self, document: impl Into<Bytes>) -> Self {
+        self.configz = Some(document.into());
         self
     }
 
@@ -502,6 +523,7 @@ impl KubeletServer {
             dialer,
             stats: self.stats,
             summary: self.summary,
+            configz: self.configz,
             summary_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_STATS_SUMMARY)),
             limits: self.limits,
             websockets_enabled: self.websockets_enabled,
@@ -610,20 +632,26 @@ async fn serve_connection(
             .unwrap_or_default(),
     );
 
+    // F-059: the connection's X.509 memo, dropped with it.
+    let x509_cache = Arc::new(rk_authn::X509ConnCache::new());
+
     let io = TokioIo::new(tls_stream);
     let mut builder = http1::Builder::new();
     builder
         .keep_alive(true)
         .timer(TokioTimer::new())
         .header_read_timeout(state.limits.header_read_timeout)
-        .max_buf_size(64 * 1024);
+        .max_buf_size(MAX_HTTP1_HEAD_BYTES);
 
     let mut stop = state.shutdown.clone();
     let svc = service_fn(move |req: Request<Incoming>| {
         let st = Arc::clone(&state);
         let certs = Arc::clone(&peer_certs);
+        let memo = Arc::clone(&x509_cache);
         let permit = Arc::clone(&conn_permit);
-        async move { Ok::<_, Infallible>(Box::pin(handle_request(req, &certs, st, permit)).await) }
+        async move {
+            Ok::<_, Infallible>(Box::pin(handle_request(req, &certs, &memo, st, permit)).await)
+        }
     });
 
     let conn = builder.serve_connection(io, svc).with_upgrades();
@@ -642,9 +670,11 @@ async fn serve_connection(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn handle_request(
     req: Request<Incoming>,
     peer_certs: &[Vec<u8>],
+    x509_cache: &rk_authn::X509ConnCache,
     state: Arc<SharedState>,
     conn_permit: Arc<OwnedSemaphorePermit>,
 ) -> Response<ResBody> {
@@ -657,6 +687,7 @@ async fn handle_request(
     let creds = Credentials {
         client_cert_chain: &cert_slices,
         authorization_header: auth_header,
+        x509_cache: Some(x509_cache),
     };
     let identity = match state.authn.authenticate_async(&creds).await {
         Ok(id) if !is_unauthenticated_identity(&id) => id,
@@ -713,6 +744,10 @@ async fn handle_request(
     // 7. Dispatch.
     match route {
         Route::Healthz => body::text(StatusCode::OK, "ok"),
+        Route::Configz => match &state.configz {
+            Some(doc) => body::bytes_with_type(StatusCode::OK, CONFIGZ_CONTENT_TYPE, doc.clone()),
+            None => body::from_route_error(&route::RouteError::NotFound),
+        },
         Route::MetricsResource => {
             let negotiation = compress::negotiate(req.headers());
             handle_metrics_resource(state, negotiation).await
@@ -816,8 +851,11 @@ async fn handle_metrics_resource(
     }
 }
 
+/// `Content-Type` of `/configz` (upstream `configz.handle`).
+const CONFIGZ_CONTENT_TYPE: &str = "application/json";
+
 /// Largest form-encoded `POST /stats/summary` body read.
-pub const MAX_STATS_SUMMARY_FORM_BYTES: usize = route::MAX_QUERY_LEN;
+pub const MAX_STATS_SUMMARY_FORM_BYTES: usize = 16 * 1024;
 
 /// `Content-Type: application/x-www-form-urlencoded` (parameters ignored).
 fn is_form_urlencoded(headers: &http::HeaderMap) -> bool {
@@ -1465,6 +1503,7 @@ mod tests {
                     stderr: None,
                 },
                 exit: Box::pin(async { Ok(0) }),
+                detach_on_stdin_close: false,
             })))
         }
 

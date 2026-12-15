@@ -2034,3 +2034,7 @@ where
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "missing_metrics_tests.rs"]
+mod missing_metrics_tests;

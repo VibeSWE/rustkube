@@ -2,7 +2,7 @@
 # Build-graph node `rk-kubelet-stats-summary` (docs/build-graph/graph.yaml):
 # the kubelet `:10250` `/stats/summary` endpoint (upstream `stats/v1alpha1`
 # Summary, what the OpenTelemetry `kubeletstats` receiver reads), proven on the
-# RELEASE `rustkube-server-single` binary with its real runtime (kubelet on the
+# shipped `rustkube-server-single` binary with its real runtime (kubelet on the
 # non-loopback node IP): discovery, kernel cross-checks of the reported numbers,
 # and both authorization contracts -- DIRECT
 # `https://<node-ip>:<kubelet port>/stats/summary` needs `nodes/stats` (401 /
@@ -17,9 +17,13 @@
 # Environment knobs:
 #   RK_STATS_STAGES=unit,release   Stages (comma and/or space separated; default both;
 #                                  an empty or unknown name is an error, exit 2)
-#   RK_RELEASE_BIN_DIR=<dir>       Pre-built release binaries (rustkube-server-single,
+#   RK_RELEASE_BIN_DIR=<dir>       Pre-built binaries (rustkube-server-single,
 #                                  rustkube-anchor, rustkube-rt, rustkube-launch) instead of
-#                                  `cargo build --release`
+#                                  building `rustkube` with tools/lib/build-rk.sh (`gate`
+#                                  profile -> target/gate/ + historical-name symlinks;
+#                                  Colab: RK_COLAB_PROFILE=gate)
+#   RK_BUILD_PROFILE=gate|release  Self-build profile (default gate; release only for
+#                                  qualifying/measured runs)
 #   KUBECTL_SLOTS=1.36,1.37,1.38   Subset of pinned kubectl minors (default: all pinned)
 #   BUSYBOX=<path>, CNI_BIN_DIR=<dir>  As for tools/kubectl-top/run.sh
 #
@@ -55,9 +59,8 @@ fi
 if want release; then
     bin_dir="${RK_RELEASE_BIN_DIR:-}"
     if [[ -z "$bin_dir" ]]; then
-        echo "==> [rk-kubelet-stats-summary] building release rustkube-server-single + runtime (anchor, rt, launch)"
-        (cd "$repo_root" && cargo build --release --locked -p rustkube-server-single -p rustkube-anchor -p rustkube-rt --bins)
-        bin_dir="${CARGO_TARGET_DIR:-$repo_root/target}/release"
+        echo "==> [rk-kubelet-stats-summary] building rustkube (server + runtime names) with tools/lib/build-rk.sh"
+        bin_dir=$("$repo_root/tools/lib/build-rk.sh" --default-profile gate --repo-root "$repo_root")
     fi
     args=(--bin-dir "$bin_dir")
     if [[ -n "${KUBECTL_SLOTS:-}" ]]; then
