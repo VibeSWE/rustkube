@@ -328,4 +328,30 @@ mod tests {
         let (root, _fd) = capture_publication(&target, Some(own), None).expect("own mount");
         assert!(!root.is_link());
     }
+
+    /// rc17 audit2 r9 R9-7 (RC16FC-05-J-directory): a directory that
+    /// replaced the driver's declared symlink publication is refused, even
+    /// with the mount ID a synthetic mount-point entry derives from it; a
+    /// node driver's link membership never certifies a mount ID at all.
+    #[test]
+    fn a_directory_in_place_of_a_declared_link_is_refused() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let source = tmp.path().join("source");
+        std::fs::create_dir(&source).expect("mkdir source");
+        let target = tmp.path().join("target");
+        std::fs::create_dir(&target).expect("a directory replaced the link");
+        let synthetic = crate::mountinfo::MountTable::default()
+            .with_mount_points([target.clone()])
+            .mount_id_at(&target);
+        let own = identity(open_dir(&target, false).expect("open").as_fd())
+            .expect("identity")
+            .2;
+        for id in [synthetic, Some(own)] {
+            let err = capture_publication(&target, id, Some(&source)).expect_err("certified");
+            assert!(err.contains("not one"), "{err}");
+        }
+        let linked = crate::mountinfo::MountTable::default().with_mount_points([target.clone()]);
+        assert!(linked.is_mount_point(&target), "membership kept");
+        assert_eq!(linked.mount_id_at(&target), None, "a link point certified");
+    }
 }
