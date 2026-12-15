@@ -630,3 +630,29 @@ async fn quota_create_owes_initialization_across_stalled_read() {
 async fn quota_update_owes_initialization_across_stalled_read() {
     quota_initialization(true, true).await;
 }
+
+#[tokio::test]
+async fn direct_rest_rejects_invalid_timeout_before_other_options() {
+    let api = Api::new(GateStore::new());
+    let target = "/api/v1/namespaces?dryRun=Wrong&time%6fut=%ff&timeout=1s";
+    let obj = json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":"late"}});
+    let (code, status) = send(&api, Method::Post, target, &obj).await;
+    assert_eq!(code, 400, "{status}");
+    assert!(
+        status["message"]
+            .as_str()
+            .unwrap()
+            .contains("invalid timeout specified in the request URL"),
+        "{status}"
+    );
+    let (code, status) = send(
+        &api,
+        Method::Post,
+        "/api/v1/namespaces?dryRun=Wrong&timeout=1s",
+        &obj,
+    )
+    .await;
+    assert_eq!(code, 422, "{status}");
+    let (code, _) = send(&api, Method::Get, "/api/v1/namespaces/late", &Value::Null).await;
+    assert_eq!(code, 404);
+}

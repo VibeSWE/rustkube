@@ -178,6 +178,7 @@ struct ExtState {
     objects: Mutex<BTreeMap<String, Value>>,
     rv: Mutex<u64>,
     events: broadcast::Sender<Bytes>,
+    partial_closed: Arc<tokio::sync::Notify>,
 }
 
 struct Ext {
@@ -433,8 +434,11 @@ impl ExtState {
             (Flavor::Wardle, "GET", p) if p.strip_prefix(FLUNDERS) == Some("/partial") => {
                 let (tx, rx) = mpsc::channel(1);
                 tx.send(Bytes::from_static(b"{")).await.unwrap();
+                let closed = Arc::clone(&self.partial_closed);
                 tokio::spawn(async move {
-                    let _closed = timeout(Duration::from_secs(6), tx.closed()).await;
+                    if timeout(Duration::from_secs(6), tx.closed()).await.is_ok() {
+                        closed.notify_one();
+                    }
                 });
                 Response::builder()
                     .header("content-type", "application/json")
@@ -618,6 +622,7 @@ fn start_ext_with(
         objects: Mutex::new(BTreeMap::new()),
         rv: Mutex::new(1),
         events: broadcast::channel(64).0,
+        partial_closed: Arc::default(),
     });
     let st = Arc::clone(&state);
     let task = tokio::spawn(async move {
@@ -2404,4 +2409,104 @@ async fn a_partial_aggregated_response_expires_and_releases_its_slot() {
         "{elapsed:?}"
     );
     assert_eq!(code, StatusCode::OK, "slot still held");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_timeout_bytes_never_reach_the_extension() {
+    let mut rig = Rig::start().await;
+    let ext = available_wardle(&mut rig).await;
+    let path = format!("{FLUNDERS}/slow");
+    let (code, status) = rig
+        .call(
+            "alice",
+            "GET",
+            &format!("{path}?timeout=%FF&timeout=1s"),
+            &Value::Null,
+        )
+        .await;
+    let forwarded = ext.seen_path(&path).len();
+    assert_eq!((code, forwarded), (StatusCode::BAD_REQUEST, 0), "{status}");
+    assert!(
+        status["message"]
+            .as_str()
+            .unwrap()
+            .contains("invalid timeout specified in the request URL"),
+        "{status}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timeout_filter_preserves_extension_options_and_exempt_watch() {
+    let mut rig = Rig::start().await;
+    let ext = available_wardle(&mut rig).await;
+    for query in [
+        "timeout=5s&timeout=%FF",
+        "limit=%FF&timeout=5s",
+        "timeout=%zz&timeout=5s",
+    ] {
+        let (code, v) = rig
+            .call("alice", "GET", &format!("{FLUNDERS}?{query}"), &Value::Null)
+            .await;
+        assert_eq!(code, StatusCode::OK, "{query} {v}");
+    }
+    let r = rig
+        .send(
+            "alice",
+            false,
+            "GET",
+            &format!("{FLUNDERS}?watch=true&timeout=%FF"),
+            &[],
+            &[],
+        )
+        .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(ext.seen_path(FLUNDERS).len(), 4);
+}
+
+/// Hold the actual server response, not a client body that hyper can
+/// continue filling. The upstream and the semaphore must both be released
+/// before the downstream requests its first frame.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unpolled_aggregated_body_cancels_upstream_and_returns_capacity() {
+    let mut rig = Rig::start_with(|c| c.with_max_in_flight(1)).await;
+    let ext = available_wardle(&mut rig).await;
+    let path = format!("{FLUNDERS}/partial");
+    let target = format!("{path}?timeout=1s");
+    let route = rig.pipeline.aggregated_route(&path).await.unwrap().unwrap();
+    // Obtain an empty Incoming for the synthetic GET without constructing
+    // another server. HEAD never contributes any frames.
+    let empty = rig
+        .send("admin", false, "HEAD", "/version", &[], &[])
+        .await
+        .into_body();
+    assert!(empty.is_end_stream());
+    let request = Request::builder().uri(target.as_str()).body(empty).unwrap();
+    let (_stop, rx) = tokio::sync::watch::channel(None);
+    let identity = rk_client_api::Identity::new("admin").with_group("system:masters");
+    let received = rk_apiserver::Received::at(rk_wire::Method::Get, &target).unwrap();
+    let held = received
+        .serve(
+            rig.pipeline.proxy_aggregated(route, &identity, request, rx),
+            Err,
+        )
+        .await
+        .unwrap();
+    assert_eq!(held.status(), StatusCode::OK);
+    let (busy, _) = rig.call("admin", "GET", FLUNDERS, &Value::Null).await;
+    assert_eq!(busy, StatusCode::TOO_MANY_REQUESTS);
+    timeout(Duration::from_secs(3), ext.state.partial_closed.notified())
+        .await
+        .expect("backend cancelled before any body poll");
+    let (free, _) = rig.call("admin", "GET", FLUNDERS, &Value::Null).await;
+    assert_eq!(free, StatusCode::OK);
+    let mut body = held.into_body();
+    let err = timeout(T, body.frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::TimedOut
+    );
 }

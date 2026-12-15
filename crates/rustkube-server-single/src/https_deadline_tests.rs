@@ -399,3 +399,38 @@ async fn get_answers_before_due_stamp_settles() {
 async fn head_answers_before_due_stamp_settles() {
     read_during_stamp("HEAD").await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_timeout_bytes_precede_body_and_authz() {
+    let store = open_ephemeral_store();
+    let pipeline = Arc::new(ApiPipeline::new(store.clone()));
+    let (addr, shutdown, stop, task) = spawn_test_conn_server(
+        pipeline,
+        bob_one_seat_apf(false, Duration::from_millis(100)),
+        Duration::from_secs(10),
+    )
+    .await;
+    let path = "/api/v1/namespaces?dryRun=Wrong&timeout=%FF&timeout=1s";
+    let body = br#"{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"late"}}"#;
+    let (st, b, took) = exchange(
+        addr,
+        &request("POST", path, "admin", body.len()),
+        body,
+        Duration::from_millis(800),
+    )
+    .await;
+    assert!(
+        st.contains(" 400 ") && b.contains("invalid timeout specified in the request URL"),
+        "{st} {b}, first byte at {took:?}"
+    );
+    assert!(
+        took < Duration::from_millis(650),
+        "waited for body: {took:?}"
+    );
+    stop.send_replace(Some(tokio::time::Instant::now()));
+    let _ignored = shutdown.send(());
+    let _joined = task.await;
+    tokio::task::spawn_blocking(move || store.shutdown())
+        .await
+        .unwrap();
+}

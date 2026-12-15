@@ -311,3 +311,44 @@ async fn local_handler_only_caps_single_writes() {
     let watch = format!("{path}?watch=true&timeout=bad&limit=bad");
     assert!(!Received::at(Method::Get, &watch).unwrap().is_bounded());
 }
+
+#[test]
+fn invalid_first_timeout_bytes_fail_at_receipt() {
+    let target =
+        "/apis/wardle.example.com/v1alpha1/namespaces/default/flunders/slow?timeout=%FF&timeout=1s";
+    let err = Received::at(Method::Get, target).unwrap_err();
+    assert_eq!(err.code(), 400);
+    assert!(
+        err.message()
+            .contains("invalid timeout specified in the request URL"),
+        "{err}"
+    );
+}
+
+#[test]
+fn receipt_keeps_timeout_precedence_and_exemptions() {
+    let pods = "/api/v1/namespaces/default/pods";
+    for query in [
+        "timeout=2s&timeout=%FF",
+        "timeout=%zz&time%6Fut=2s",
+        "limit=%FF&timeout=2s",
+        "timeout=2s&labelSelector=%FF",
+    ] {
+        let before = Instant::now();
+        let received = Received::at(Method::Get, &format!("{pods}?{query}")).unwrap();
+        let (at, _, _) = received.deadline.unwrap();
+        let d = Duration::from_secs(2);
+        assert!(at >= before + d && at <= Instant::now() + d, "{query}");
+    }
+    for target in [
+        format!("{pods}?watch=true&timeout=%FF"),
+        format!("{pods}/p/log?timeout=%FF"),
+        format!("{pods}/p/proxy/x?timeout=%FF"),
+        "/debug/pprof/heap?timeout=%FF".to_owned(),
+    ] {
+        assert!(
+            !Received::at(Method::Get, &target).unwrap().is_bounded(),
+            "{target}"
+        );
+    }
+}
