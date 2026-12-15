@@ -1006,6 +1006,11 @@ async fn send_pty_eof_if_canonical(master_io: &FdIo, at_line_start: bool) {
     }
 }
 
+/// Upper bound on draining already-queued PTY stdin bytes when an attach
+/// session detaches on stdin close (`--leave-stdin-open`), so a container that
+/// is not reading its PTY slave cannot hang detach indefinitely.
+const PTY_DETACH_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn pump_pty(
     master: std::os::fd::OwnedFd,
@@ -1131,6 +1136,8 @@ async fn pump_pty(
     let mut resize_active = true;
     let mut writer_active = opts.stdin;
     let mut detach_after_writer = false;
+    let detach_deadline = tokio::time::sleep(PTY_DETACH_DRAIN_TIMEOUT);
+    tokio::pin!(detach_deadline);
     loop {
         tokio::select! {
             exit_res = &mut done_fut => return exit_res,
@@ -1144,8 +1151,11 @@ async fn pump_pty(
                     if !writer_active {
                         return Ok(0);
                     }
-                    // Wait for `writer_fut` to drain any already-queued stdin
-                    // chunks (ctrl_fut already closed input without pushing VEOF).
+                    // Wait (bounded) for `writer_fut` to drain any already-queued
+                    // stdin chunks (ctrl_fut already closed input without pushing VEOF).
+                    detach_deadline
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + PTY_DETACH_DRAIN_TIMEOUT);
                     detach_after_writer = true;
                 }
             }
@@ -1154,6 +1164,9 @@ async fn pump_pty(
                 if detach_after_writer {
                     return Ok(0);
                 }
+            }
+            () = &mut detach_deadline, if detach_after_writer => {
+                return Ok(0);
             }
         }
     }
@@ -2405,5 +2418,67 @@ mod tests {
         .expect("join");
         assert_eq!(line, b"hello-pty\n");
         drop(keepalive_master);
+    }
+
+    #[tokio::test]
+    async fn pty_attach_detach_bounds_drain_when_slave_is_unreadable() {
+        use rustix::pty::OpenptFlags;
+        use rustix::termios::{OptionalActions, tcgetattr, tcsetattr};
+
+        let master =
+            rustix::pty::openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)
+                .expect("openpt");
+        rustix::pty::grantpt(&master).expect("grantpt");
+        rustix::pty::unlockpt(&master).expect("unlockpt");
+        let slave = rustix::pty::ioctl_tiocgptpeer(
+            &master,
+            OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC,
+        )
+        .expect("tiocgptpeer");
+        // Raw PTY slave with no reader fills the kernel TTY input buffer well below 64 KiB.
+        let mut t = tcgetattr(&slave).expect("tcgetattr");
+        t.make_raw();
+        tcsetattr(&slave, OptionalActions::Now, &t).expect("tcsetattr");
+        let _keepalive_master = master.try_clone().expect("clone master");
+
+        let (tx, _out_rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let (in_tx, in_rx) = mpsc::channel(CHANNEL_CAPACITY);
+        in_tx
+            .send(ChannelMsg::Data(
+                Channel::Stdin,
+                Bytes::from(vec![b'x'; 65_536]),
+            ))
+            .await
+            .expect("send 64 KiB stdin");
+        in_tx
+            .send(ChannelMsg::Close(Channel::Stdin))
+            .await
+            .expect("send close");
+
+        let (_exit_tx, exit_rx) =
+            tokio::sync::oneshot::channel::<Result<i32, crate::error::BackendError>>();
+        let exit: crate::backend::ExitFuture = Box::pin(async move {
+            exit_rx
+                .await
+                .unwrap_or_else(|_| Err(crate::error::BackendError::internal("dropped")))
+        });
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            pump_pty(
+                master,
+                TTY_OPTS,
+                exit,
+                &tx,
+                in_rx,
+                None,
+                None,
+                PTY_STDIN_MIN_QUEUE_BYTES,
+                true,
+            ),
+        )
+        .await
+        .expect("pty detach must stay bounded even when slave is not reading");
+        assert_eq!(res.expect("bounded detach succeeds with exit 0"), 0);
+        drop(slave);
     }
 }
