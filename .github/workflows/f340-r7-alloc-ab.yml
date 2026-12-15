@@ -1,0 +1,100 @@
+# DO NOT LAND: TEST-ALLOC-RELIST-79 recurrence and missing adapter doctests.
+name: F-340 r7 relist AB
+
+on:
+  push:
+    branches:
+      - t3/rc17-f340-r7-alloc-ab
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  relist:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - name: Runner and toolchain
+        run: |
+          echo "runner=$RUNNER_OS $RUNNER_ARCH image=$ImageOS $ImageVersion"
+          uname -srmo
+          nproc
+          lscpu | grep -E 'Model name:|CPU\(s\):|Thread.s. per core:'
+          rustc -Vv
+          cargo -Vv
+          cargo nextest --version
+          git diff --exit-code 4bb4507f2 ba7964ce4 -- crates/rustkube-rt crates/rustkube-kubelet-rt
+      - name: A/B in the original nextest group, grouped libtest and isolated processes
+        run: |
+          set -euo pipefail
+          src=crates/rustkube-kubelet-rt/tests/alloc.rs
+          failed=0
+          for rev in 4bb4507f2b116843ac7a43625e560a0f6f00853d ba7964ce4eb4331cf81647087005949ff5ed8f23; do
+            git checkout -q "$rev"
+            git log -1 --format='%H %T %s'
+            grep -F 'const RELIST_ALLOCS_BUDGET: usize = 74;' "$src"
+            # Only expose the existing counters after disarming. The assertion stays intact.
+            sed -i '/const RELIST_ALLOCS_BUDGET: usize = 74;/a\    eprintln!("RAW_RELIST calls={n} bytes={bytes} limit={RELIST_ALLOCS_BUDGET}");' "$src"
+            git diff -- "$src"
+            test "$(git diff --numstat -- "$src" | cut -f1,2)" = "$(printf '1\t0')"
+            sha256sum "$src"
+            for i in $(seq 1 5); do
+              rc=0
+              CI=true cargo nextest run --locked --no-fail-fast --status-level skip --success-output immediate \
+                -p rustkube-rt -p rustkube-kubelet-rt > "$RUNNER_TEMP/group.log" 2>&1 || rc=$?
+              echo "side=$rev context=nextest round=$i rc=$rc"
+              grep -E 'Finished .test.|RAW_RELIST|RELIST_ALLOCS measured|^ +FAIL |^ +SKIP |Summary|panicked at' "$RUNNER_TEMP/group.log" || true
+              if [ "$rc" != 0 ] || ! grep -q 'RAW_RELIST' "$RUNNER_TEMP/group.log"; then
+                failed=1
+                tail -20 "$RUNNER_TEMP/group.log"
+              fi
+              if [ "$i" = 1 ]; then
+                bin=
+                for f in target/debug/deps/alloc-*; do
+                  if test -x "$f" && "$f" --list | grep -q '^probe_relist_allocs: test'; then bin=$f; break; fi
+                done
+                test -x "$bin"
+                sha256sum "$bin" > "$RUNNER_TEMP/bin.sha"
+              fi
+              sha256sum -c "$RUNNER_TEMP/bin.sha"
+            done
+            cat "$RUNNER_TEMP/bin.sha"
+            for i in $(seq 1 20); do
+              for context in grouped isolated; do
+                args=(--test-threads=1 --nocapture)
+                if [ "$context" = isolated ]; then args+=(--exact probe_relist_allocs); fi
+                rc=0
+                "$bin" "${args[@]}" > "$RUNNER_TEMP/direct.log" 2>&1 || rc=$?
+                echo "side=$rev context=$context round=$i rc=$rc"
+                grep -E 'RAW_RELIST|RELIST_ALLOCS measured|test result:' "$RUNNER_TEMP/direct.log" || true
+                if [ "$rc" != 0 ] || ! grep -q 'RAW_RELIST' "$RUNNER_TEMP/direct.log"; then
+                  failed=1
+                  cat "$RUNNER_TEMP/direct.log"
+                fi
+              done
+            done
+            git restore -- "$src"
+          done
+          exit "$failed"
+      - name: Missing runtime doctests on clean r7
+        if: always()
+        run: |
+          git checkout -q ba7964ce4eb4331cf81647087005949ff5ed8f23 -- crates/rustkube-kubelet-rt/tests/alloc.rs
+          git checkout -q ba7964ce4eb4331cf81647087005949ff5ed8f23
+          git diff --exit-code HEAD
+          git log -1 --format='%H %T %s'
+          cargo test --doc --locked -p rustkube-rt -p rustkube-kubelet-rt
