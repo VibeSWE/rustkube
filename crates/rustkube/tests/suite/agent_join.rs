@@ -19,6 +19,7 @@
 
 #![allow(clippy::print_stderr)] // netns test progress / skip diagnostics
 
+mod adopt;
 mod drain;
 mod endpoint;
 mod endpoint_x509_memo;

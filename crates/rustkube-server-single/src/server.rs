@@ -33,7 +33,8 @@ use rk_kubelet::{Deps, Kubelet, KubeletConfig, KubeletEnv};
 use rk_raft_store::ha::HaRaftStore;
 use rk_raft_store::{MemCheckpointStore, OpenReport, RaftConfig, RaftStore};
 use rk_scheduler::{
-    DraOptions, PreemptionOptions, Scheduler, SchedulerOptions, VolumeBindingOptions,
+    DraOptions, NodeGate, PreemptionOptions, RenewalGateOptions, Scheduler, SchedulerOptions,
+    VolumeBindingOptions,
 };
 use rk_store_api::KvStore;
 use rk_wal::{
@@ -65,7 +66,7 @@ use crate::bootstrap::{
 use crate::config::{RuntimeMode, ServerConfig, StorageMode, WalSync};
 use crate::controllers::{
     RbacSnapshotPublisher, RbacSnapshotSource, clear_ready_node_not_ready_taint,
-    node_has_not_ready_taint, node_is_ready, run_default_sa_controller,
+    mark_node_kubelet_withheld, node_has_not_ready_taint, node_is_ready, run_default_sa_controller,
     run_device_taint_eviction_controller, run_node_controller_with_join,
     run_rbac_syncer_with_source, run_resourceclaim_controller,
 };
@@ -176,15 +177,25 @@ where
         self.kubelet.health()
     }
 
+    /// F-326 D25: registers with (and checks adoption against) `cidr`
+    /// ([`Kubelet::configure_pod_cidr`]); `false` if one was configured.
+    fn configure_pod_cidr(&self, cidr: String) -> bool {
+        self.kubelet.configure_pod_cidr(cidr)
+    }
+
     #[cfg(target_os = "linux")]
     fn lease(&self) -> &rk_kubelet::lease::LeaseController {
         self.kubelet.lease()
     }
 
-    async fn start(&self) -> Result<(), ServerError> {
-        Box::pin(self.kubelet.start())
-            .await
-            .map_err(|e| err_kubelet(format!("start kubelet: {e}")))
+    /// Starts the kubelet. `Err((error, true))`: F-326 D11, Node
+    /// registration refused the stored Node's pod CIDRs
+    /// ([`rk_kubelet::ErrorKind::PodCidrRefused`]).
+    async fn start(&self) -> Result<(), (ServerError, bool)> {
+        Box::pin(self.kubelet.start()).await.map_err(|e| {
+            let refused = e.kind() == rk_kubelet::ErrorKind::PodCidrRefused;
+            (err_kubelet(format!("start kubelet: {e}")), refused)
+        })
     }
 
     async fn shutdown(&self) {
@@ -1157,8 +1168,25 @@ where
             format!("reason={}", log::quote_value(why)),
         );
     }
+    // F-326 D16/D17: the local scheduling gate. The in-process scheduler
+    // starts before the embedded kubelet's outcome is definitive (pod CIDR
+    // claim, default CNI build, registration), so this server's own Node
+    // is held out of it from the first cycle and admitted only once that
+    // kubelet registered. A withheld kubelet never opens it: the Node stays
+    // out of this scheduler for the whole boot, whether or not the durable
+    // `KubeletWithheld` mark reached the API (that mark keeps retrying in
+    // the background for every other client). Worker scheduling, admin
+    // cordons and the approved health taints are unchanged.
+    let local_gate = kubelet_setup
+        .as_ref()
+        .map(|_| NodeGate::closed(config.node_name.clone()));
+    // F-326 r11: in agent join, this scheduler holds every Node of its own
+    // initial LIST until it observes that Node's Lease renewal
+    // ([`renewal_gate`]).
     let sched_opts = SchedulerOptions {
         allowed_node: (!agent_join && !disable_agent).then(|| config.node_name.clone()),
+        held_node: local_gate.clone(),
+        renewal_gate: renewal_gate(&config),
         volume_binding: Some(VolumeBindingOptions::default()),
         preemption: Some(PreemptionOptions {
             watch_pdbs: true,
@@ -1339,6 +1367,7 @@ where
         // F-158: no new pod is attached until `degraded_bringup` checked the
         // claim and the embedded network watcher confirmed it.
         let add_gate = embedded_add_gate(&config);
+        let mut withheld = None;
         let (kubelet, kubelet_endpoint) = match kubelet_setup {
             // The node controller has not run yet: no podCIDR claim (an
             // existing default CNI config is reused, none is written, and
@@ -1353,6 +1382,13 @@ where
                     add_gate.as_ref(),
                 ) {
                     Ok((k, endpoint)) => (Some(Arc::new(k)), Some(endpoint)),
+                    // F-326 D11: withheld (in the bring-up, once the API
+                    // can mark the Node), not fatal.
+                    Err(e) if is_local_cni_failure(&e) => {
+                        log_local_cni_failure(&config, &e);
+                        withheld = Some(e.to_string());
+                        (None, None)
+                    }
                     Err(e) => {
                         cleanup_bg_and_listeners(
                             bg_shutdown,
@@ -1388,7 +1424,9 @@ where
             pki.ca_cert_pem().to_owned(),
             hpa_metrics,
             kubelet.clone(),
+            withheld,
             add_gate,
+            local_gate.clone(),
             Arc::clone(&pipeline),
             Arc::clone(&component_health),
             rbac_ready_rx,
@@ -1521,6 +1559,29 @@ where
     } else {
         drop((node_init_tx, node_init_rx));
     }
+    // F-326 D8/D10/D11: the local claim is decided BEFORE the scheduler
+    // starts, through the node controller's allocator; a failure to decide
+    // withholds the local kubelet and pod network, never startup.
+    let local_claim = match &kubelet_setup {
+        Some(_) => Some(Box::pin(claim_local_pod_cidr(&config, &loopback, &node_ipam)).await),
+        None => None,
+    };
+    let kubelet_setup = match &local_claim {
+        Some(LocalClaim::Withheld(why)) => {
+            bg_tasks.extend(
+                Box::pin(withhold_local_kubelet(
+                    &config,
+                    &loopback,
+                    Some(&node_ipam),
+                    why,
+                    &bg_shutdown.signal(),
+                ))
+                .await,
+            );
+            None
+        }
+        _ => kubelet_setup,
+    };
     // `--disable-agent` with joined workers: route their pod CIDRs.
     if crate::node_network::route_only_peer(&config) {
         let net = crate::node_network::route_only_config(&config);
@@ -1599,14 +1660,27 @@ where
     }
 
     // 9–10. Start in-process kubelet over authenticated Loopback and wait
-    //       for Node Ready=True (skipped when `--disable-agent` is set).
+    //       for Node Ready=True (skipped when `--disable-agent` is set, or
+    //       when the local kubelet is withheld, F-326 D11).
     let (kubelet, kubelet_endpoint) = match kubelet_setup {
         None => (None, None),
-        Some(setup) => {
-            // Node IPAM: the local Node's block, claimed after the node
-            // controller recorded every existing Node (its own podCIDR on
-            // a restart; the first free block on a fresh cluster).
-            let local_pod_cidr = node_ipam.allocate(&config.node_name);
+        Some(setup) => 'local: {
+            // Node IPAM: the local Node's block, claimed above (its own
+            // podCIDR on a restart; the first free block on a fresh
+            // cluster).
+            let Some(LocalClaim::Start(local_pod_cidr)) = local_claim else {
+                let e = err_config(format!(
+                    "no free /{} pod CIDR block left in --pod-cidr {} for node {:?}: delete \
+                         unused Nodes or use a larger --pod-cidr / --node-cidr-mask-size",
+                    node_ipam.with(|a| a.policy().mask),
+                    config.pod_cidr,
+                    config.node_name
+                ));
+                let _teardown = Box::pin(addons.stop()).await;
+                cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store)
+                    .await;
+                return Err(e);
+            };
             // F-131: a pre-IPAM install's Node holds the whole pod CIDR; it
             // keeps working, but no other node can join until it is
             // re-registered with one block.
@@ -1635,38 +1709,6 @@ where
                     ),
                 );
             }
-            if local_pod_cidr.is_none() {
-                let e = err_config(format!(
-                    "no free /{} pod CIDR block left in --pod-cidr {} for node {:?}: delete \
-                     unused Nodes or use a larger --pod-cidr / --node-cidr-mask-size",
-                    node_ipam.with(|a| a.policy().mask),
-                    config.pod_cidr,
-                    config.node_name
-                ));
-                let _teardown = Box::pin(addons.stop()).await;
-                cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store)
-                    .await;
-                return Err(e);
-            }
-            // F-158: fail closed: a stale default config that cannot be
-            // removed would keep handing out the invalid range.
-            let local_pod_cidr =
-                match quiesce_invalid_local_claim(&config, &node_ipam, local_pod_cidr.as_deref()) {
-                    Ok(true) => None,
-                    Ok(false) => local_pod_cidr,
-                    Err(e) => {
-                        let _teardown = Box::pin(addons.stop()).await;
-                        cleanup_bg_and_listeners(
-                            bg_shutdown,
-                            bg_tasks,
-                            api_https,
-                            metrics_https,
-                            store,
-                        )
-                        .await;
-                        return Err(e);
-                    }
-                };
             // F-158: ADD waits for the embedded network watcher's first
             // authoritative pass (and closes whenever a pass quiesces).
             let add_gate = embedded_add_gate(&config);
@@ -1679,6 +1721,22 @@ where
                 add_gate.as_ref(),
             ) {
                 Ok(v) => v,
+                // F-326 D11: our default CNI config could not be removed
+                // or written (nothing was started yet): withheld, not fatal.
+                Err(e) if is_local_cni_failure(&e) => {
+                    log_local_cni_failure(&config, &e);
+                    bg_tasks.extend(
+                        Box::pin(withhold_local_kubelet(
+                            &config,
+                            &loopback,
+                            Some(&node_ipam),
+                            &e.to_string(),
+                            &bg_shutdown.signal(),
+                        ))
+                        .await,
+                    );
+                    break 'local (None, None);
+                }
                 Err(e) => {
                     log::error(
                         "kubelet",
@@ -1706,10 +1764,10 @@ where
             addons.track_lb_speaker(kubelet.lease());
             addons.hold_pod_network_until_netpol_verified(&config.node_name, kubelet.health());
             let kubelet_start_res = tokio::select! {
-                () = shutdown.cancelled() => Err(err_cancelled("startup cancelled during kubelet start")),
+                () = shutdown.cancelled() => Err((err_cancelled("startup cancelled during kubelet start"), false)),
                 res = Box::pin(kubelet.start()) => res,
             };
-            if let Err(e) = kubelet_start_res {
+            if let Err((e, pod_cidr_refused)) = kubelet_start_res {
                 log::error(
                     "kubelet",
                     "start_failed",
@@ -1720,6 +1778,24 @@ where
                     ),
                 );
                 kubelet_endpoint.shutdown().await;
+                if pod_cidr_refused {
+                    // F-326 D11: a pod CIDR disagreement introduced after
+                    // the claim's check: withheld like any other local
+                    // failure. Pods a managed runtime still runs are kept
+                    // (no teardown).
+                    let _stopped = kubelet.stop(false).await;
+                    bg_tasks.extend(
+                        Box::pin(withhold_local_kubelet(
+                            &config,
+                            &loopback,
+                            Some(&node_ipam),
+                            &e.to_string(),
+                            &bg_shutdown.signal(),
+                        ))
+                        .await,
+                    );
+                    break 'local (None, None);
+                }
                 let _stopped = kubelet.stop(owns_runtime).await;
                 let _teardown = Box::pin(addons.stop()).await;
                 cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store)
@@ -1731,6 +1807,7 @@ where
                 "started",
                 format!("node={}", log::quote_value(&config.node_name)),
             );
+            open_local_gate(local_gate.as_deref());
             bg_tasks.extend(spawn_embedded_network(
                 &config,
                 &loopback,
@@ -3094,6 +3171,22 @@ fn spawn_compactor<S: rk_store_api::KvStore>(
     })
 }
 
+/// F-326 r11: the renewal gate every in-process scheduler run of an
+/// agent-join server builds (the standalone and repaired boots, every HA
+/// term, with or without the controller manager): each Node of its own
+/// initial LIST is held until it observes a renewal of that Node's Lease.
+/// Its node Lease informer reads as the node controller, whose agent-join
+/// grant covers `get` / `list` / `watch` of Leases in `kube-node-lease`
+/// (the bootstrap `system:kube-scheduler` role stays upstream's). Without
+/// agent join there is no joined worker and no worker liveness (no node
+/// Lease grace): the only candidate is the local Node (behind its own
+/// gate), or, under `--disable-agent`, scheduling is upstream's.
+pub(crate) fn renewal_gate(config: &ServerConfig) -> Option<RenewalGateOptions> {
+    config.agent_join.as_ref().map(|_| RenewalGateOptions {
+        lease_identity: Some(crate::authz::node_controller_identity()),
+    })
+}
+
 /// Spawns the node-lifecycle controller, reporting its initial
 /// abandoned-node reconciliation on `node_init_tx` (it exits after reporting
 /// `false`, so a failed attempt may simply be respawned).
@@ -3399,6 +3492,21 @@ where
     }
 }
 
+/// F-326 D16/D17: lifts the local scheduling gate once the embedded
+/// kubelet registered; the only place it opens.
+///
+/// HA residual: the gate is local to this server's scheduler. In an HA
+/// control plane another voter's scheduler may still bind to this Node
+/// while its stored status is a stale `Ready`, until the node lifecycle
+/// grace expires and the Node turns `Unknown` (or the `KubeletWithheld`
+/// mark lands) -- the same window upstream has for a kubelet that went
+/// down without updating its Node.
+fn open_local_gate(gate: Option<&NodeGate>) {
+    if let Some(gate) = gate {
+        gate.open();
+    }
+}
+
 /// Degraded-boot bringup: waits (unbounded, cancellable) for the live RBAC
 /// syncer's first clean snapshot after the admin repair (external RBAC STILL
 /// fails closed: `bootstrap_reconciled == false`), then runs the DEFERRED
@@ -3434,7 +3542,9 @@ async fn degraded_bringup<S>(
     root_ca_pem: String,
     hpa_metrics: Option<rk_controller_manager::podautoscaler::metrics::MetricsFetch>,
     kubelet: Option<Arc<KubeletInstance<S>>>,
+    withheld: Option<String>,
     add_gate: Option<CniAddGate>,
+    local_gate: Option<Arc<NodeGate>>,
     pipeline: Arc<ApiPipeline<S>>,
     component_health: Arc<ComponentHealthTracker>,
     rbac_ready_rx: oneshot::Receiver<bool>,
@@ -3516,6 +3626,48 @@ where
     } else {
         None
     };
+    // F-326 D8/D10/D11: the local claim is decided BEFORE the scheduler
+    // starts (as on healthy startup); a failure to decide withholds the
+    // local kubelet, as does a local step that already failed at boot
+    // (`withheld`: the default CNI config could not be removed or written).
+    let local_claim = match (withheld, &node_ipam, &kubelet) {
+        (Some(why), _, _) => Some(LocalClaim::Withheld(why)),
+        (None, Some(ipam), Some(_)) => {
+            Some(Box::pin(claim_local_pod_cidr(&config, &loopback, ipam)).await)
+        }
+        _ => None,
+    };
+    let kubelet = match &local_claim {
+        Some(LocalClaim::Withheld(why)) => {
+            tasks.extend(
+                Box::pin(withhold_local_kubelet(
+                    &config,
+                    &loopback,
+                    node_ipam.as_ref(),
+                    why,
+                    &bg_signal,
+                ))
+                .await,
+            );
+            None
+        }
+        _ => kubelet,
+    };
+    // F-326 D25: the degraded kubelet was built before the claim: it is
+    // configured with the validated claim now, so its registration enforces
+    // adoption consistency as on healthy startup (a stored local Node with
+    // another primary is refused and the kubelet withheld, releasing the
+    // pin). The pin is then held for this kubelet's lifetime.
+    // A claim no consumer takes is released under the allocation turn
+    // (waiting Nodes are requeued).
+    if let (Some(LocalClaim::Start(Some(claim))), Some(ipam)) = (&local_claim, &node_ipam) {
+        let taken = kubelet
+            .as_ref()
+            .is_some_and(|k| k.configure_pod_cidr(claim.clone()));
+        if !taken {
+            ipam.begin_allocation().await.unpin(&config.node_name);
+        }
+    }
     let sched_sig = bg_signal.clone();
     let sched_alive = component_health.start_scheduler();
     let sched_node = config.node_name.clone();
@@ -3569,20 +3721,48 @@ where
     // F-158: the same ownership check and network watcher as healthy
     // startup, BEFORE the kubelet starts (its ADDs stay gated until the
     // watcher's first authoritative pass); a withheld claim is retried.
+    // The embedded network stops with the bring-up or when the local
+    // kubelet is withheld at registration (F-326 D11).
+    let net_ctl = ShutdownController::new();
+    let net_signal = net_ctl.signal();
+    let (net_stop, net_stop_rx) = oneshot::channel::<()>();
+    let mut net_parent = bg_signal.clone();
+    tasks.push(tokio::spawn(async move {
+        tokio::select! {
+            () = net_parent.cancelled() => {}
+            // A dropped sender (the kubelet started) disables this branch.
+            Ok(()) = net_stop_rx => {}
+        }
+        net_ctl.shutdown();
+    }));
+    let local_ipam = node_ipam.clone();
     match (node_ipam, add_gate) {
         (Some(ipam), Some(gate)) => {
-            let claim = degraded_local_claim(&config, &ipam);
+            // F-326 (a) + D8: the claim decided above; a retry claims again
+            // through the allocator's turn from a fresh LIST.
+            let claim = match local_claim {
+                Some(LocalClaim::Start(claim)) => claim,
+                Some(LocalClaim::Exhausted) => {
+                    log_pod_cidr_exhausted(&config, &ipam);
+                    None
+                }
+                _ => None,
+            };
             tasks.push(tokio::spawn(Box::pin(run_embedded_network_reclaiming(
                 config.clone(),
                 loopback.clone(),
                 ipam,
                 claim,
                 gate,
-                bg_signal.clone(),
+                net_signal,
             ))));
         }
         (_, gate) => tasks.extend(spawn_embedded_network(
-            &config, &loopback, None, gate, &bg_signal,
+            &config,
+            &loopback,
+            None,
+            gate,
+            &net_signal,
         )),
     }
     addons.report_netpol_degraded(&config.node_name, kubelet.health());
@@ -3603,9 +3783,28 @@ where
                     "started",
                     format!("node={}", log::quote_value(&config.node_name)),
                 );
+                open_local_gate(local_gate.as_deref());
                 break;
             }
-            Err(e) => {
+            Err((e, true)) => {
+                // F-326 D11: a pod CIDR disagreement introduced after the
+                // claim's check: withheld (no retry), the API turns ready.
+                let _stopped = net_stop.send(());
+                kubelet.shutdown().await;
+                tasks.extend(
+                    Box::pin(withhold_local_kubelet(
+                        &config,
+                        &loopback,
+                        local_ipam.as_ref(),
+                        &e.to_string(),
+                        &bg_signal,
+                    ))
+                    .await,
+                );
+                pipeline.mark_ready();
+                return (tasks, addons);
+            }
+            Err((e, false)) => {
                 if !logged_kubelet_err {
                     logged_kubelet_err = true;
                     log::warn(
@@ -3867,7 +4066,7 @@ fn parse_bootstrap_tokens(
     join.bootstrap_tokens
         .iter()
         .map(|t| {
-            rk_authn::BootstrapToken::parse(t)
+            rk_authn::BootstrapToken::parse_spec(t)
                 .map_err(|e| crate::error::err_config(format!("invalid bootstrap token: {e}")))
         })
         .collect()
@@ -4899,32 +5098,230 @@ where
     ))))
 }
 
-/// F-158: the degraded bring-up's local claim, through the same ownership
-/// check as healthy startup ([`quiesce_invalid_local_claim`]) but never
-/// fatal (startup already returned): no free block, an invalid claim or a
-/// failed quiesce are logged and withhold the claim (`None`): the watcher
-/// keeps quiescing with `ADD` gated while [`run_embedded_network_reclaiming`]
-/// retries.
-fn degraded_local_claim(config: &ServerConfig, ipam: &SharedIpam) -> Option<String> {
-    let claim = ipam.allocate(&config.node_name);
-    if claim.is_none() {
-        log::error(
-            "node-ipam",
-            "pod_cidr_exhausted",
-            format!(
-                "node={} pod_cidr={} (no free /{} block: new pods stay withheld)",
-                log::quote_value(&config.node_name),
-                config.pod_cidr,
-                ipam.with(|a| a.policy().mask)
-            ),
-        );
+/// What the server's own pod CIDR claim decided ([`claim_local_pod_cidr`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum LocalClaim {
+    /// Start the local kubelet. `Some`: the block it registers and hands
+    /// addresses out from; `None`: F-141, the claim is invalid (overlapping
+    /// or outside the cluster pod CIDR): logged, our default CNI config
+    /// removed, and the kubelet runs without a local pod network.
+    Start(Option<String>),
+    /// No free block.
+    Exhausted,
+    /// F-326 D5/D11: the local kubelet and pod network are withheld, for
+    /// this reason ([`withhold_local_kubelet`]).
+    Withheld(String),
+}
+
+/// LIST attempts before an unanswered local claim is withheld.
+const LOCAL_CLAIM_ATTEMPTS: u32 = 3;
+
+/// F-326 D8/D11: the server's own pod CIDR claim, through the node
+/// controller's allocator ([`SharedIpam::begin_allocation`]): under the
+/// allocator's exclusive turn it LISTs every Node afresh (as the node
+/// controller's own least-privilege identity: the controller-manager's
+/// RBAC may have been revoked, and startup must not depend on it), checks
+/// the stored local Node, and PINS its block (D15: the primary an existing
+/// local Node names, else a fresh one): the block the embedded kubelet is
+/// configured with stays reserved for as long as that kubelet may create
+/// or re-create its Node, whatever later snapshots show, and is released
+/// only when the kubelet is withheld ([`withhold_local_kubelet`]) or starts
+/// without a pod CIDR (`Start(None)`). Every failure to decide is
+/// [`LocalClaim::Withheld`]: a LIST that keeps failing, an inconsistent
+/// local Node (D5), a stale default CNI config that cannot be removed.
+pub(crate) async fn claim_local_pod_cidr<C: RkClient>(
+    config: &ServerConfig,
+    client: &C,
+    ipam: &SharedIpam,
+) -> LocalClaim {
+    let ctx = RequestContext::new(node_controller_identity())
+        .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER);
+    let mut wait = Duration::from_millis(250);
+    let mut attempt = 1;
+    let (mut turn, nodes) = loop {
+        let mut turn = ipam.begin_allocation().await;
+        match Box::pin(turn.refresh(client, &ctx)).await {
+            Ok(nodes) => break (turn, nodes),
+            Err(e) if attempt >= LOCAL_CLAIM_ATTEMPTS => {
+                return LocalClaim::Withheld(format!(
+                    "the Node list for the local pod CIDR check failed: {e}"
+                ));
+            }
+            Err(_) => {
+                drop(turn);
+                tokio::time::sleep(wait).await;
+                wait *= 2;
+                attempt += 1;
+            }
+        }
+    };
+    let local = nodes.iter().find(|n| n.metadata.name == config.node_name);
+    if let Some(Err((scalar, first))) = local.map(crate::node_ipam::node_primary_pod_cidr) {
+        let repair = turn
+            .with(|a| a.claim_problem(&config.node_name))
+            .unwrap_or_default();
+        return LocalClaim::Withheld(format!(
+            "spec.podCIDR {scalar} and spec.podCIDRs[0] {first} disagree: {repair}"
+        ));
+    }
+    let Some(claim) = turn.pin(&config.node_name) else {
+        return LocalClaim::Exhausted;
+    };
+    match quiesce_invalid_local_claim(config, ipam, Some(&claim)) {
+        Ok(false) => LocalClaim::Start(Some(claim)),
+        // The kubelet starts without a pod CIDR: nothing to pin.
+        Ok(true) => {
+            turn.unpin(&config.node_name);
+            LocalClaim::Start(None)
+        }
+        // Released by the withholding ([`withhold_local_kubelet`]).
+        Err(e) => LocalClaim::Withheld(e.to_string()),
+    }
+}
+
+/// F-326 D10/D11: the ONE withheld-local outcome, whatever failed (an
+/// undecided or failed local claim, [`LocalClaim::Withheld`]; a pod CIDR
+/// refusal at kubelet registration, [`rk_kubelet::ErrorKind::PodCidrRefused`]):
+/// no local kubelet runs (so no pod is attached here); our default CNI
+/// config is removed so no pod gets an address from a stale range; and the
+/// stored local Node is marked unschedulable as upstream marks a
+/// non-reporting kubelet's Node ([`mark_node_kubelet_withheld`]:
+/// `Ready=Unknown` / `KubeletWithheld` plus `unreachable:NoSchedule`,
+/// never `spec.unschedulable`). Both are tried at once (before the
+/// scheduler starts, where the caller is); what failed is retried in the
+/// background until it succeeds or `signal` fires (returned task).
+/// Everything else (API, store, controllers, scheduler, other Nodes) keeps
+/// running and `/readyz` turns ready without the local Node; the kubelet
+/// starts again only on a restart after the repair.
+async fn withhold_local_kubelet<C>(
+    config: &ServerConfig,
+    client: &C,
+    ipam: Option<&SharedIpam>,
+    why: &str,
+    signal: &ShutdownSignal,
+) -> Option<JoinHandle<()>>
+where
+    C: RkClient + Clone + Send + Sync + 'static,
+{
+    // F-326 D18: the kubelet will not (re-)create its Node this boot: its
+    // pinned block is released under the allocator's turn (an outstanding
+    // controller write is untouched) and waiting Nodes are requeued.
+    if let Some(ipam) = ipam {
+        let mut turn = ipam.begin_allocation().await;
+        turn.unpin(&config.node_name);
+    }
+    let dir = crate::default_cni::conf_dir(&config.data_dir);
+    let removed = crate::default_cni::remove_owned(&dir);
+    let ctx = RequestContext::new(node_controller_identity())
+        .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER);
+    let marked = Box::pin(mark_node_kubelet_withheld(
+        client,
+        &ctx,
+        &config.node_name,
+        why,
+    ))
+    .await;
+    log::error(
+        "kubelet",
+        "local_kubelet_withheld",
+        format!(
+            "node={} reason={} pod_network=withheld default_cni_removed={} node_marked={} \
+             (repair, then restart the server)",
+            log::quote_value(&config.node_name),
+            log::quote_value(why),
+            log::quote_value(&format!("{removed:?}")),
+            log::quote_value(&format!("{marked:?}")),
+        ),
+    );
+    let (mut cleaned, mut marked) = (removed.is_ok(), marked.is_ok());
+    if cleaned && marked {
         return None;
     }
-    match quiesce_invalid_local_claim(config, ipam, claim.as_deref()) {
-        Ok(false) => claim,
-        // Already logged (`pod_cidr_quiesced`, with the removal error).
-        Ok(true) | Err(_) => None,
+    let mut signal = signal.clone();
+    let node = config.node_name.clone();
+    let why = why.to_owned();
+    let client = client.clone();
+    Some(tokio::spawn(async move {
+        let mut backoff = CLAIM_RETRY_INITIAL;
+        while !(cleaned && marked) {
+            tokio::select! {
+                () = signal.cancelled() => return,
+                () = tokio::time::sleep(backoff) => {}
+            }
+            backoff = (backoff * 2).min(CLAIM_RETRY_MAX);
+            cleaned = cleaned || crate::default_cni::remove_owned(&dir).is_ok();
+            marked = marked
+                || Box::pin(mark_node_kubelet_withheld(&client, &ctx, &node, &why))
+                    .await
+                    .is_ok();
+        }
+        log::info(
+            "kubelet",
+            "withheld_cleanup_done",
+            format!("node={}", log::quote_value(&node)),
+        );
+    }))
+}
+
+/// F-326 D11: a local default CNI config step failed ([`crate::default_cni`]:
+/// removing a previous config or writing ours, e.g. an immutable file):
+/// the local kubelet is withheld (the API keeps serving), never fatal.
+fn is_local_cni_failure(e: &ServerError) -> bool {
+    e.code() == ErrorCode::CniDefaultConfigUnwritable
+}
+
+/// Logs [`is_local_cni_failure`] with its step and path (both in `e`).
+fn log_local_cni_failure(config: &ServerConfig, e: &ServerError) {
+    log::error(
+        "kubelet",
+        "local_cni_failed",
+        format!(
+            "node={} step=default_cni error={}",
+            log::quote_value(&config.node_name),
+            log::quote_value(&e.to_string())
+        ),
+    );
+}
+
+/// F-158: the degraded bring-up's claim retry ([`claim_local_pod_cidr`]):
+/// a validated block, else `None` (logged; retried).
+async fn degraded_local_claim<C: RkClient>(
+    config: &ServerConfig,
+    client: &C,
+    ipam: &SharedIpam,
+) -> Option<String> {
+    match Box::pin(claim_local_pod_cidr(config, client, ipam)).await {
+        LocalClaim::Start(claim) => claim,
+        LocalClaim::Exhausted => {
+            log_pod_cidr_exhausted(config, ipam);
+            None
+        }
+        LocalClaim::Withheld(why) => {
+            log::warn(
+                "node-ipam",
+                "pod_cidr_claim_failed",
+                format!(
+                    "node={} error={} (retried)",
+                    log::quote_value(&config.node_name),
+                    log::quote_value(&why)
+                ),
+            );
+            None
+        }
     }
+}
+
+fn log_pod_cidr_exhausted(config: &ServerConfig, ipam: &SharedIpam) {
+    log::error(
+        "node-ipam",
+        "pod_cidr_exhausted",
+        format!(
+            "node={} pod_cidr={} (no free /{} block: new pods stay withheld)",
+            log::quote_value(&config.node_name),
+            config.pod_cidr,
+            ipam.with(|a| a.policy().mask)
+        ),
+    );
 }
 
 /// First and longest wait between two degraded-path claim retries
@@ -4935,10 +5332,11 @@ const CLAIM_RETRY_MAX: Duration = Duration::from_secs(30);
 /// F-158 (P3 liveness): retries `try_claim` (the degraded path's
 /// [`degraded_local_claim`]) with bounded exponential backoff until it
 /// yields a validated claim (`Some`) or `signal` fires (`None`).
-async fn retry_local_claim(
-    signal: &mut ShutdownSignal,
-    mut try_claim: impl FnMut() -> Option<String>,
-) -> Option<String> {
+async fn retry_local_claim<F, Fut>(signal: &mut ShutdownSignal, mut try_claim: F) -> Option<String>
+where
+    F: FnMut() -> Fut,
+    Fut: core::future::Future<Output = Option<String>>,
+{
     let mut backoff = CLAIM_RETRY_INITIAL;
     loop {
         let wait = backoff;
@@ -4947,7 +5345,7 @@ async fn retry_local_claim(
             () = signal.cancelled() => return None,
             () = tokio::time::sleep(wait) => {}
         }
-        if let Some(claim) = try_claim() {
+        if let Some(claim) = try_claim().await {
             return Some(claim);
         }
     }
@@ -4981,8 +5379,10 @@ async fn run_embedded_network_reclaiming<S>(
                 crate::node_network::embedded_config(&config, None).with_add_gate(gate.clone()),
                 withheld_ctl.signal(),
             )));
-            let claim =
-                retry_local_claim(&mut signal, || degraded_local_claim(&config, &ipam)).await;
+            let claim = retry_local_claim(&mut signal, || {
+                Box::pin(degraded_local_claim(&config, &loopback, &ipam))
+            })
+            .await;
             withheld_ctl.shutdown();
             let _joined = withheld.await;
             let Some(claim) = claim else {
@@ -5829,8 +6229,8 @@ mod local_claim_quiesce_tests {
     #[test]
     fn startup_quiesce_fails_closed_when_the_stale_config_cannot_be_removed() {
         // F-158: a colliding local claim is withheld and our stale default
-        // config removed; when the removal fails, startup stops instead of
-        // starting the kubelet over the stale config.
+        // config removed; when the removal fails, the local kubelet is
+        // withheld (F-326 D11) instead of starting over the stale config.
         let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
         let mut config = ServerConfig::for_tests(tmp.path());
         config.node_name = "cp".to_owned();
@@ -5862,38 +6262,68 @@ mod local_claim_quiesce_tests {
         assert!(err.to_string().contains(FILE_NAME), "{err}");
     }
 
-    #[test]
-    fn degraded_bringup_claims_through_the_same_ownership_check() {
-        // F-158 (rc6): the degraded bring-up used to start the kubelet with
-        // no claim check at all. It now claims from the node controller's
-        // IPAM and runs the same quiesce; an invalid claim or a failed
-        // quiesce withholds it (never fatal: startup already returned).
-        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+    fn api_with(nodes: &[(&str, &str, &[&str])]) -> rk_kubelet::fake::FakeApiServer {
+        let api = rk_kubelet::fake::FakeApiServer::new(Arc::new(SystemClock));
+        for (name, scalar, list) in nodes {
+            let mut n = rk_api_core::Node::default();
+            n.metadata.name = (*name).to_owned();
+            n.spec.pod_cidr = (*scalar).to_owned();
+            n.spec.pod_cidrs = list.iter().map(|c| (*c).to_owned()).collect();
+            api.create(&n)
+                .unwrap_or_else(|e| panic!("seed {name}: {e}"));
+        }
+        api
+    }
+
+    fn cp_config(tmp: &tempfile::TempDir) -> ServerConfig {
         let mut config = ServerConfig::for_tests(tmp.path());
         config.node_name = "cp".to_owned();
+        config
+    }
+
+    #[tokio::test]
+    async fn degraded_bringup_claims_through_the_same_ownership_check() {
+        // F-158 (rc6): the degraded bring-up used to start the kubelet with
+        // no claim check at all. It now claims through the node controller's
+        // allocator (F-326 D8: a fresh LIST under its turn) and runs the
+        // same quiesce; an invalid claim or a failed quiesce withholds it
+        // (never fatal: startup already returned).
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let config = cp_config(&tmp);
         assert!(
             embedded_add_gate(&config).is_none(),
             "no gate (and no watcher) unless the server owns the default conflist"
         );
+        let api = api_with(&[]);
         let ipam = SharedIpam::for_config(&config);
         let claim = "10.244.0.0/24";
         assert_eq!(
-            degraded_local_claim(&config, &ipam).as_deref(),
+            degraded_local_claim(&config, &api, &ipam).await.as_deref(),
             Some(claim),
             "a fresh valid claim"
         );
-        assert_eq!(degraded_local_claim(&config, &ipam).as_deref(), Some(claim));
-        // Another Node holds the same range: withheld, stale config removed.
-        ipam.with(|a| {
-            a.observe("w1", claim);
-        });
+        assert_eq!(
+            degraded_local_claim(&config, &api, &ipam).await.as_deref(),
+            Some(claim)
+        );
+        // Another Node names the same range: withheld, stale config removed.
+        let api = api_with(&[("w1", claim, &[])]);
         let dir = conf_dir(&config.data_dir);
         assert!(write_owned(&dir, &render(&config.data_dir, claim, None)).is_ok());
-        assert_eq!(degraded_local_claim(&config, &ipam), None);
+        assert_eq!(degraded_local_claim(&config, &api, &ipam).await, None);
         assert!(!dir.join(FILE_NAME).exists());
-        // A failed quiesce withholds it too (the watcher keeps retrying).
+        // The invalid claim was dropped (F-326 D15: nothing to pin), so a
+        // retry with no stored local Node takes a fresh, disjoint block.
+        assert_eq!(
+            degraded_local_claim(&config, &api, &ipam).await.as_deref(),
+            Some("10.244.1.0/24")
+        );
+        // A failed quiesce withholds it too (the watcher keeps retrying):
+        // the stored local Node names the overlapping range.
+        let api = api_with(&[("cp", claim, &[]), ("w1", claim, &[])]);
+        let ipam = SharedIpam::for_config(&config);
         std::fs::create_dir_all(dir.join(FILE_NAME)).unwrap_or_else(|e| panic!("mkdir: {e}"));
-        assert_eq!(degraded_local_claim(&config, &ipam), None);
+        assert_eq!(degraded_local_claim(&config, &api, &ipam).await, None);
     }
 
     #[tokio::test(start_paused = true)]
@@ -5904,21 +6334,18 @@ mod local_claim_quiesce_tests {
         // the first authoritative pass over the re-validated claim.
         use crate::node_network::{PeerNode, conflist_pass_and_gate, embedded_config};
         let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
-        let mut config = ServerConfig::for_tests(tmp.path());
-        config.node_name = "cp".to_owned();
+        let config = cp_config(&tmp);
         let claim = "10.244.0.0/24";
+        let api = api_with(&[("cp", claim, &[]), ("w1", claim, &[])]);
         let ipam = SharedIpam::for_config(&config);
-        ipam.with(|a| {
-            a.observe("cp", claim);
-            a.observe("w1", claim);
-        });
         let dir = conf_dir(&config.data_dir);
         std::fs::create_dir_all(dir.join(FILE_NAME)).unwrap_or_else(|e| panic!("mkdir: {e}"));
-        let first = degraded_local_claim(&config, &ipam);
+        let first = degraded_local_claim(&config, &api, &ipam).await;
         assert_eq!(first, None, "withheld by the blip");
         let peer = |name: &str, cidr: &str| PeerNode {
             name: name.to_owned(),
             pod_cidr: cidr.to_owned(),
+            claims: crate::node_ipam::ipv4_network(cidr).into_iter().collect(),
             internal_ip: None,
             vtep_mac: None,
             backend: None,
@@ -5940,10 +6367,10 @@ mod local_claim_quiesce_tests {
             attempts += 1;
             if attempts == 3 {
                 // The blip clears: the other Node is gone, the path is free.
-                ipam.with(|a| a.release("w1"));
+                let _gone = api.delete::<rk_api_core::Node>("", "w1", None);
                 let _gone = std::fs::remove_dir(dir.join(FILE_NAME));
             }
-            degraded_local_claim(&config, &ipam)
+            Box::pin(degraded_local_claim(&config, &api, &ipam))
         })
         .await;
         assert_eq!(reclaimed.as_deref(), Some(claim));
@@ -5961,13 +6388,384 @@ mod local_claim_quiesce_tests {
         assert!(gate.is_open(), "ADD opens on the authoritative pass");
 
         // A shutdown while still withheld ends the retry loop.
-        ipam.with(|a| {
-            a.observe("w1", claim);
-        });
+        api.create(&{
+            let mut n = rk_api_core::Node::default();
+            n.metadata.name = "w2".to_owned();
+            n.spec.pod_cidr = claim.to_owned();
+            n
+        })
+        .unwrap_or_else(|e| panic!("w2: {e}"));
         ctl.shutdown();
         assert_eq!(
-            retry_local_claim(&mut signal, || degraded_local_claim(&config, &ipam)).await,
+            retry_local_claim(&mut signal, || Box::pin(degraded_local_claim(
+                &config, &api, &ipam
+            )))
+            .await,
             None
+        );
+    }
+
+    /// F-326 D11: every way the local claim can fail to decide is the ONE
+    /// withheld outcome (never a startup failure): a Node LIST that keeps
+    /// failing, an inconsistent local Node, an invalid claim whose stale
+    /// default config cannot be removed. Exhaustion stays distinct.
+    #[tokio::test(start_paused = true)]
+    async fn every_undecided_local_claim_is_withheld() {
+        use rk_kubelet::fake::FakeVerb;
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let config = cp_config(&tmp);
+        let withheld = |c: LocalClaim| match c {
+            LocalClaim::Withheld(why) => why,
+            other => panic!("not withheld: {other:?}"),
+        };
+
+        let api = api_with(&[("w1", "10.244.1.0/24", &[])]);
+        for _ in 0..LOCAL_CLAIM_ATTEMPTS {
+            api.inject_fault(
+                FakeVerb::List,
+                "nodes",
+                rk_client_api::ClientError::from_status(rk_api_meta::Status::failure(
+                    503,
+                    "Unavailable",
+                    "x",
+                )),
+            );
+        }
+        let ipam = SharedIpam::for_config(&config);
+        let why = withheld(claim_local_pod_cidr(&config, &api, &ipam).await);
+        assert!(why.contains("Node list"), "{why}");
+        // A transient failure is retried within the claim.
+        api.inject_fault(
+            FakeVerb::List,
+            "nodes",
+            rk_client_api::ClientError::from_status(rk_api_meta::Status::failure(
+                503,
+                "Unavailable",
+                "x",
+            )),
+        );
+        assert_eq!(
+            claim_local_pod_cidr(&config, &api, &ipam).await,
+            LocalClaim::Start(Some("10.244.0.0/24".to_owned()))
+        );
+
+        let api = api_with(&[("cp", "10.244.0.0/24", &["10.244.2.0/24"])]);
+        let ipam = SharedIpam::for_config(&config);
+        let why = withheld(claim_local_pod_cidr(&config, &api, &ipam).await);
+        assert!(
+            why.contains("10.244.0.0/24") && why.contains("kubectl patch node cp"),
+            "{why}"
+        );
+
+        let api = api_with(&[("cp", "10.244.3.0/24", &[]), ("w1", "10.244.3.0/24", &[])]);
+        let ipam = SharedIpam::for_config(&config);
+        let dir = conf_dir(&config.data_dir);
+        std::fs::create_dir_all(dir.join(FILE_NAME)).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        let why = withheld(claim_local_pod_cidr(&config, &api, &ipam).await);
+        assert!(why.contains(FILE_NAME), "{why}");
+        std::fs::remove_dir(dir.join(FILE_NAME)).unwrap_or_else(|e| panic!("rmdir: {e}"));
+        assert_eq!(
+            claim_local_pod_cidr(&config, &api, &ipam).await,
+            LocalClaim::Start(None),
+            "an invalid claim alone only withholds the pod network (F-141)"
+        );
+
+        let mut tiny = config.clone();
+        tiny.pod_cidr = "10.244.0.0/24".parse().unwrap_or_else(|e| panic!("{e}"));
+        let api = api_with(&[("w1", "10.244.0.0/24", &[])]);
+        let ipam = SharedIpam::for_config(&tiny);
+        assert_eq!(
+            claim_local_pod_cidr(&tiny, &api, &ipam).await,
+            LocalClaim::Exhausted
+        );
+    }
+
+    fn spec(api: &rk_kubelet::fake::FakeApiServer, name: &str) -> Vec<String> {
+        api.get::<rk_api_core::Node>("", name)
+            .unwrap_or_else(|| panic!("{name} absent"))
+            .spec
+            .pod_cidrs
+    }
+
+    fn empty_node(name: &str) -> rk_api_core::Node {
+        let mut n = rk_api_core::Node::default();
+        n.metadata.name = name.to_owned();
+        n
+    }
+
+    /// F-326 D15: the embedded kubelet's block stays pinned while it may
+    /// (re-)create its Node: with cp deleted after the claim (before the
+    /// kubelet registers), a new worker gets a disjoint block, and cp
+    /// re-created with the claimed block overlaps nothing. The same after
+    /// a snapshot observed cp once on a fresh boot.
+    #[tokio::test]
+    async fn d15_the_embedded_kubelets_block_survives_its_nodes_deletion() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let config = cp_config(&tmp);
+        for observe_first in [false, true] {
+            let api = api_with(&[("cp", "10.244.0.0/24", &["10.244.0.0/24"])]);
+            let ipam = SharedIpam::for_config(&config);
+            let claim = match claim_local_pod_cidr(&config, &api, &ipam).await {
+                LocalClaim::Start(Some(c)) => c,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(claim, "10.244.0.0/24");
+            let mut next = 1;
+            if observe_first {
+                api.create(&empty_node("w0"))
+                    .unwrap_or_else(|e| panic!("w0: {e}"));
+                assert!(crate::controllers::reconcile_spec_for_test(&api, "w0", &ipam).await);
+                assert_eq!(spec(&api, "w0"), ["10.244.1.0/24"]);
+                next = 2;
+            }
+            api.delete::<rk_api_core::Node>("", "cp", None)
+                .unwrap_or_else(|e| panic!("delete cp: {e}"));
+            api.create(&empty_node("w"))
+                .unwrap_or_else(|e| panic!("w: {e}"));
+            assert!(crate::controllers::reconcile_spec_for_test(&api, "w", &ipam).await);
+            assert_eq!(
+                spec(&api, "w"),
+                [format!("10.244.{next}.0/24")],
+                "observe_first={observe_first}: never the pinned block"
+            );
+            // The kubelet registers its Node again with its configured block.
+            let mut cp = empty_node("cp");
+            cp.spec.pod_cidr.clone_from(&claim);
+            cp.spec.pod_cidrs = vec![claim.clone()];
+            api.create(&cp).unwrap_or_else(|e| panic!("cp: {e}"));
+            let nodes = api.list::<rk_api_core::Node>();
+            let problems = ipam.with(|a| {
+                a.report_snapshot(&nodes.iter().collect::<Vec<_>>());
+                a.take_reports()
+            });
+            assert!(problems.is_empty(), "disjoint: {problems:?}");
+        }
+    }
+
+    /// F-326 D18: a claim abandoned by the withholding (here a CNI config
+    /// path that cannot be written after the claim) frees its block under
+    /// the allocator's turn: on a one-block pool, a new worker gets it.
+    #[tokio::test(start_paused = true)]
+    async fn d18_an_abandoned_local_claim_frees_its_block() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let mut config = cp_config(&tmp);
+        config.pod_cidr = "10.244.0.0/24".parse().unwrap_or_else(|e| panic!("{e}"));
+        let api = api_with(&[]);
+        let ipam = SharedIpam::for_config(&config);
+        let claim = match claim_local_pod_cidr(&config, &api, &ipam).await {
+            LocalClaim::Start(Some(c)) => c,
+            other => panic!("{other:?}"),
+        };
+        let dir = conf_dir(&config.data_dir);
+        std::fs::create_dir_all(dir.join(FILE_NAME)).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        assert!(
+            write_owned(&dir, &render(&config.data_dir, &claim, None)).is_err(),
+            "the default CNI build fails after the claim"
+        );
+        let ctl = ShutdownController::new();
+        let cleanup =
+            withhold_local_kubelet(&config, &api, Some(&ipam), "cni", &ctl.signal()).await;
+        api.create(&empty_node("w"))
+            .unwrap_or_else(|e| panic!("w: {e}"));
+        assert!(crate::controllers::reconcile_spec_for_test(&api, "w", &ipam).await);
+        assert_eq!(spec(&api, "w"), ["10.244.0.0/24"], "the sole block");
+        ctl.shutdown();
+        if let Some(task) = cleanup {
+            let _done = task.await;
+        }
+    }
+
+    /// F-326 D11: a withheld local kubelet removes our default CNI config;
+    /// a removal that fails is retried in the background until it works.
+    #[tokio::test(start_paused = true)]
+    async fn withholding_retries_the_cleanup_in_the_background() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let config = cp_config(&tmp);
+        let dir = conf_dir(&config.data_dir);
+        let ctl = ShutdownController::new();
+        assert!(write_owned(&dir, &render(&config.data_dir, "10.244.0.0/24", None)).is_ok());
+        let api = api_with(&[]);
+        assert!(
+            withhold_local_kubelet(&config, &api, None, "test", &ctl.signal())
+                .await
+                .is_none()
+        );
+        assert!(!dir.join(FILE_NAME).exists(), "removed at once");
+
+        std::fs::create_dir_all(dir.join(FILE_NAME)).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        let retry = withhold_local_kubelet(&config, &api, None, "test", &ctl.signal())
+            .await
+            .unwrap_or_else(|| panic!("a failed removal is retried"));
+        tokio::time::sleep(CLAIM_RETRY_INITIAL * 3).await;
+        assert!(!retry.is_finished(), "still failing");
+        std::fs::remove_dir(dir.join(FILE_NAME)).unwrap_or_else(|e| panic!("rmdir: {e}"));
+        assert!(write_owned(&dir, &render(&config.data_dir, "10.244.0.0/24", None)).is_ok());
+        tokio::time::timeout(CLAIM_RETRY_MAX * 2, retry)
+            .await
+            .unwrap_or_else(|_e| panic!("the retry never finished"))
+            .unwrap_or_else(|e| panic!("join: {e}"));
+        assert!(!dir.join(FILE_NAME).exists(), "removed by the retry");
+    }
+
+    /// F-326 D11: on a healthy (or degraded) boot, a default CNI config
+    /// that can neither be removed nor written (an owned path the server
+    /// cannot replace) is the one withheld-local outcome, never fatal: the
+    /// boot classifies the kubelet build's error as local, the Node is
+    /// marked like a non-reporting kubelet's (`Ready=Unknown` /
+    /// `KubeletWithheld` naming the step and path, `unreachable:NoSchedule`)
+    /// and the cleanup is retried in the background. Any other kubelet
+    /// build error stays fatal.
+    #[tokio::test(start_paused = true)]
+    async fn an_unremovable_local_cni_config_at_boot_withholds_the_kubelet() {
+        use rk_controller_manager::workloads::common::{NO_SCHEDULE, TAINT_UNREACHABLE};
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let mut config = cp_config(&tmp);
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        for p in crate::default_cni::REQUIRED_PLUGINS {
+            std::fs::write(bin.join(p), b"").unwrap_or_else(|e| panic!("write: {e}"));
+        }
+        config.runtime = RuntimeMode::Rt {
+            socket: tmp.path().join("rt.sock"),
+        };
+        config.cni.conf_dir = tmp.path().join("etc-net.d");
+        config.cni.bin_dirs = vec![bin];
+        let path = conf_dir(&config.data_dir).join(FILE_NAME);
+        std::fs::create_dir_all(&path).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        let Err(e) = crate::default_cni::effective(&config, Some("10.244.0.0/24")) else {
+            panic!("the kubelet build's CNI step must fail");
+        };
+        assert!(is_local_cni_failure(&e), "{e}");
+        assert!(!is_local_cni_failure(&err_kubelet("init rt kubelet: x")));
+
+        let api = api_with(&[("cp", "10.244.0.0/24", &[])]);
+        let ctl = ShutdownController::new();
+        let retry = withhold_local_kubelet(&config, &api, None, &e.to_string(), &ctl.signal())
+            .await
+            .unwrap_or_else(|| panic!("the failed removal is retried"));
+        let node = api
+            .get::<rk_api_core::Node>("", "cp")
+            .unwrap_or_else(|| panic!("no Node cp"));
+        let ready = node
+            .status
+            .conditions
+            .iter()
+            .find(|c| c.type_ == "Ready")
+            .unwrap_or_else(|| panic!("no Ready condition"));
+        assert_eq!(
+            (ready.status.as_str(), ready.reason.as_str()),
+            ("Unknown", crate::controllers::REASON_KUBELET_WITHHELD)
+        );
+        assert!(
+            ready.message.contains(&path.display().to_string()),
+            "{}",
+            ready.message
+        );
+        assert!(
+            node.spec
+                .taints
+                .iter()
+                .any(|t| t.key == TAINT_UNREACHABLE && t.effect == NO_SCHEDULE),
+            "{:?}",
+            node.spec.taints
+        );
+        assert!(!node.spec.unschedulable, "spec.unschedulable is never set");
+        tokio::time::sleep(CLAIM_RETRY_INITIAL * 3).await;
+        assert!(!retry.is_finished(), "still retrying the cleanup");
+        std::fs::remove_dir(&path).unwrap_or_else(|e| panic!("rmdir: {e}"));
+        tokio::time::timeout(CLAIM_RETRY_MAX * 2, retry)
+            .await
+            .unwrap_or_else(|_e| panic!("the retry never finished"))
+            .unwrap_or_else(|e| panic!("join: {e}"));
+    }
+
+    /// F-326 D8: the server's own claim and a worker allocation share ONE
+    /// allocator. The local claim's LIST is held (an older snapshot) while
+    /// the worker's allocation runs, the informer's report pass runs, and
+    /// the local Node registers late: every durable list stays disjoint.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_local_list_never_overlaps_a_worker_commit() {
+        use crate::node_ipam::gate_client::GateClient;
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let config = cp_config(&tmp);
+        let api = api_with(&[("w", "", &[]), ("w2", "", &[])]);
+        let client = GateClient::new(api.clone());
+        let ipam = SharedIpam::for_config(&config);
+        let held = client.hold_next_list();
+        let local = tokio::spawn({
+            let (config, client, ipam) = (config.clone(), client.clone(), ipam.clone());
+            async move { claim_local_pod_cidr(&config, &client, &ipam).await }
+        });
+        tokio::time::timeout(Duration::from_secs(30), held.entered())
+            .await
+            .unwrap_or_else(|_e| panic!("the local LIST never ran"));
+        let worker = tokio::spawn({
+            let (client, ipam) = (client.clone(), ipam.clone());
+            async move { crate::controllers::reconcile_spec_for_test(&client, "w", &ipam).await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let pod_cidrs = |name: &str| {
+            api.get::<rk_api_core::Node>("", name)
+                .map(|n| (n.spec.pod_cidr.clone(), n.spec.pod_cidrs.clone()))
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            pod_cidrs("w"),
+            Default::default(),
+            "the worker waits its turn"
+        );
+        held.release();
+        let local = local.await.unwrap_or_else(|e| panic!("join: {e}"));
+        assert_eq!(local, LocalClaim::Start(Some("10.244.0.0/24".to_owned())));
+        assert!(worker.await.unwrap_or_else(|e| panic!("join: {e}")));
+        let block = |c: &str| (c.to_owned(), vec![c.to_owned()]);
+        assert_eq!(pod_cidrs("w"), block("10.244.1.0/24"));
+        // The informer's report pass never releases the local hold.
+        let nodes = api.list::<rk_api_core::Node>();
+        ipam.with(|a| a.report_snapshot(&nodes.iter().collect::<Vec<_>>()));
+        assert!(crate::controllers::reconcile_spec_for_test(&client, "w2", &ipam).await);
+        assert_eq!(pod_cidrs("w2"), block("10.244.2.0/24"));
+        // The local kubelet registers late with its claim.
+        let mut cp = rk_api_core::Node::default();
+        cp.metadata.name = "cp".to_owned();
+        cp.spec.pod_cidr = "10.244.0.0/24".to_owned();
+        cp.spec.pod_cidrs = vec!["10.244.0.0/24".to_owned()];
+        api.create(&cp).unwrap_or_else(|e| panic!("cp: {e}"));
+        let nodes = api.list::<rk_api_core::Node>();
+        ipam.with(|a| {
+            a.report_snapshot(&nodes.iter().collect::<Vec<_>>());
+            assert!(a.take_reports().is_empty(), "disjoint");
+        });
+
+        // The other order: a worker write in flight holds the turn, and
+        // the local claim LISTs only after its outcome.
+        let api = api_with(&[("w", "", &[])]);
+        let client = GateClient::new(api.clone());
+        let ipam = SharedIpam::for_config(&config);
+        let held = client.hold_next_list();
+        let worker = tokio::spawn({
+            let (client, ipam) = (client.clone(), ipam.clone());
+            async move { crate::controllers::reconcile_spec_for_test(&client, "w", &ipam).await }
+        });
+        tokio::time::timeout(Duration::from_secs(30), held.entered())
+            .await
+            .unwrap_or_else(|_e| panic!("the worker LIST never ran"));
+        let local = tokio::spawn({
+            let (config, client, ipam) = (config.clone(), client.clone(), ipam.clone());
+            async move { claim_local_pod_cidr(&config, &client, &ipam).await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!local.is_finished(), "the local claim waits its turn");
+        held.release();
+        assert!(worker.await.unwrap_or_else(|e| panic!("join: {e}")));
+        assert_eq!(
+            api.get::<rk_api_core::Node>("", "w")
+                .map(|n| n.spec.pod_cidr.clone()),
+            Some("10.244.0.0/24".to_owned())
+        );
+        assert_eq!(
+            local.await.unwrap_or_else(|e| panic!("join: {e}")),
+            LocalClaim::Start(Some("10.244.1.0/24".to_owned()))
         );
     }
 }

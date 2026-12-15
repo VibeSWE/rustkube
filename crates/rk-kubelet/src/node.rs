@@ -720,8 +720,33 @@ pub fn status_changed(a: &v1::NodeStatus, b: &v1::NodeStatus) -> bool {
 /// When the node disappears between `AlreadyExists` and the follow-up
 /// `GET`/`UPDATE` the create is simply retried.
 ///
+/// Adopting an existing `Node` (e.g. one kept by `rustkube migrate import`
+/// from another distribution, re-joined with a node-bound bootstrap token,
+/// F-326) follows upstream `tryRegisterWithAPIServer`
+/// (`pkg/kubelet/kubelet_node_status.go`): on `AlreadyExists` it only
+/// reconciles the kubelet's DEFAULT labels (`updateDefaultLabels`:
+/// hostname / os / arch, plus this kubelet's `--node-labels`) and NEVER
+/// touches `spec.providerID` (immutable once set, e.g. `k3s://<name>`),
+/// `spec.taints`, `spec.podCIDR(s)`, foreign labels (e.g.
+/// `node.kubernetes.io/instance-type=k3s`, `node-role.kubernetes.io/*`) or
+/// annotations (e.g. `k3s.io/*`, `flannel.alpha.coreos.com/*`): it
+/// reads the stored object and writes it back with only those labels
+/// changed. Status (addresses, capacity / allocatable, `nodeInfo`,
+/// kubelet-owned conditions) is refreshed by [`NodeStatusReporter`], as
+/// upstream's `syncNodeStatus` does. As upstream (`updatePodCIDR` from
+/// `node.Spec.PodCIDRs`), the stored PRIMARY pod CIDR is authoritative
+/// ([`stored_primary_pod_cidr`]: `spec.podCIDRs[0]`, else `spec.podCIDR`;
+/// a list-only or dual-stack Node counts): a configured
+/// [`KubeletConfig::pod_cidr`] that DIFFERS from it is refused (the kubelet
+/// would otherwise address pods from a range the cluster routes elsewhere)
+/// instead of being silently ignored, and a Node whose populated
+/// `spec.podCIDR` and `spec.podCIDRs[0]` disagree is refused outright. Both
+/// refusals happen BEFORE any write (no label update) and so before the
+/// kubelet starts its Lease ([`crate::manager`] registers first).
+///
 /// # Errors
-/// API failures.
+/// API failures; a pod CIDR conflict
+/// ([`crate::error::ErrorKind::PodCidrRefused`]).
 pub async fn register_node<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
@@ -769,6 +794,7 @@ async fn adopt_node<C: RkClient>(
             Err(e) if e.is_not_found() => return Ok(None),
             Err(e) => return Err(Error::api("get node", e)),
         };
+        check_adopted_pod_cidr(cfg, &existing.0)?;
         let want = node_labels(cfg);
         let labels = existing.0.metadata.labels.get_or_insert_with(BTreeMap::new);
         let missing = want.iter().any(|(k, v)| labels.get(k) != Some(v));
@@ -790,6 +816,63 @@ async fn adopt_node<C: RkClient>(
         crate::error::ErrorKind::Api,
         "node label reconcile: too many conflicts",
     ))
+}
+
+/// The stored primary pod CIDR of `node`: `spec.podCIDRs[0]` (the
+/// dual-stack list, which may be populated alone), else `spec.podCIDR`
+/// (`Ok(None)`: neither is set). `Err((scalar, first))` when both are
+/// populated and disagree (an inconsistent object: never guess).
+///
+/// # Errors
+/// The disagreeing `(spec.podCIDR, spec.podCIDRs[0])`.
+pub fn stored_primary_pod_cidr(
+    node: &v1::Node,
+) -> core::result::Result<Option<&str>, (&str, &str)> {
+    let scalar = node.spec.pod_cidr.trim();
+    let first = node
+        .spec
+        .pod_cidrs
+        .first()
+        .map(|c| c.trim())
+        .filter(|c| !c.is_empty());
+    match (scalar.is_empty(), first) {
+        (false, Some(first)) if first != scalar => Err((scalar, first)),
+        (_, Some(first)) => Ok(Some(first)),
+        (false, None) => Ok(Some(scalar)),
+        (true, None) => Ok(None),
+    }
+}
+
+/// Refuses to adopt `existing` when its pod CIDR fields disagree, or when
+/// the configured pod CIDR differs from its stored primary
+/// ([`stored_primary_pod_cidr`], see [`register_node`]).
+fn check_adopted_pod_cidr(cfg: &KubeletConfig, existing: &v1::Node) -> Result<()> {
+    let stored = match stored_primary_pod_cidr(existing) {
+        Ok(stored) => stored.unwrap_or_default(),
+        Err((scalar, first)) => {
+            return Err(crate::error::err(
+                crate::error::ErrorKind::PodCidrRefused,
+                format!(
+                    "node {:?} has inconsistent pod CIDRs: spec.podCIDR {scalar:?} but \
+                     spec.podCIDRs[0] {first:?}; repair the Node (both must name the same \
+                     primary range) before this kubelet adopts it",
+                    cfg.node_name
+                ),
+            ));
+        }
+    };
+    match cfg.pod_cidr.as_deref().map(str::trim) {
+        Some(want) if !stored.is_empty() && want != stored => Err(crate::error::err(
+            crate::error::ErrorKind::PodCidrRefused,
+            format!(
+                "node {:?} already has primary pod CIDR {stored:?} (spec.podCIDRs / \
+                 spec.podCIDR) but this kubelet is configured with pod CIDR {want:?}: drop the \
+                 pod CIDR setting (the stored one is kept) or set it to {stored:?}",
+                cfg.node_name
+            ),
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Tracks what was last posted so unchanged status is only re-posted every

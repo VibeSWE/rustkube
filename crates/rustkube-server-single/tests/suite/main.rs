@@ -254,6 +254,8 @@ mod anonymous_auth;
 mod astra_r1;
 mod astra_r2;
 mod audit_batch1;
+// F-326: the bootstrap-token node binding cannot be forged by another route.
+mod bootstrap_binding_forgery;
 // Uses `test_obj!` (above) and the helpers below.
 mod controllers_storage;
 // Uses `test_obj!` (above) and the helpers below.

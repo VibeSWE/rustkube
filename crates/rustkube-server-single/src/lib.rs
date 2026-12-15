@@ -80,6 +80,7 @@ pub mod node_ipam;
 pub mod node_metrics;
 pub mod node_network;
 mod node_proxy;
+mod node_queue;
 pub mod node_role;
 // Split into its own crate so it compiles in parallel with rk-apiserver;
 // `crate::node_stream::…` paths stay valid.

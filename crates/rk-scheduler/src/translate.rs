@@ -351,6 +351,7 @@ pub fn node_to_input(node: &Node) -> NodeInput {
         labels: pairs(node.metadata.labels.as_ref()),
         taints: node.spec.taints.iter().map(taint).collect(),
         unschedulable: node.spec.unschedulable,
+        held: false,
         allocatable: quantities(node.status.allocatable.as_ref()),
     }
 }

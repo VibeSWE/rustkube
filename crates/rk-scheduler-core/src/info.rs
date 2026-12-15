@@ -480,6 +480,8 @@ pub struct NodeInfo {
     pub taints: Box<[Taint]>,
     /// `spec.unschedulable`.
     pub unschedulable: bool,
+    /// [`NodeInput::held`].
+    pub held: bool,
     /// `status.allocatable`.
     pub allocatable: ResourceVec,
     /// `status.allocatable.pods`, exact (`0..=`[`MAX_AMOUNT`]; never
@@ -510,6 +512,7 @@ impl NodeInfo {
             labels,
             taints: taints.into_boxed_slice(),
             unschedulable: node.unschedulable,
+            held: node.held,
             allocatable,
             allowed_pods,
         })
