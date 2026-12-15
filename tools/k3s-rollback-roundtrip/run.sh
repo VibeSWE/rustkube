@@ -50,6 +50,15 @@ RK_RT_BIN_DIR="${RK_RT_BIN_DIR:-$(dirname "$RK_SERVER_BIN")}"
 RK_F084_IMAGE="${RK_F084_IMAGE:-registry.k8s.io/e2e-test-images/busybox:1.36.1-1}"
 F084_CNI_CACHE="$(mktemp -d /tmp/rk-f084-cni-XXXXXX)"
 
+rbac_dump() { # DO-NOT-LAND diagnostic (ROLLBACK-RBAC-RESIDUE)
+  local kc=$1 out=$2
+  mkdir -p "${RBAC_DIAG_DIR:-/tmp/rbac-diag}"
+  "$K3S_BIN" kubectl --kubeconfig "$kc" get clusterroles,clusterrolebindings,roles,rolebindings -A -o json \
+    >"${RBAC_DIAG_DIR:-/tmp/rbac-diag}/$out.json"
+  "$K3S_BIN" kubectl --kubeconfig "$kc" get configmap -n kube-system extension-apiserver-authentication -o json \
+    >"${RBAC_DIAG_DIR:-/tmp/rbac-diag}/$out-authcm.json" || true
+  echo "    RBAC-DIAG dumped $out ($(python3 -c 'import json,sys;print(len(json.load(open(sys.argv[1]))["items"]))' "${RBAC_DIAG_DIR:-/tmp/rbac-diag}/$out.json") objects)"
+}
 die() {
   echo "FAIL: $*" >&2
   exit 1
@@ -258,6 +267,7 @@ EOF
   [[ "$NC_SUBJ" == "ServiceAccount/kube-system/node-controller" ]] ||
     die "unexpected K3s stock node-controller binding subject: $NC_SUBJ"
 
+  rbac_dump "$K3S_KUBECONFIG" "$mode-1-k3s-pre"
   echo "[2/8] ($mode) Saving pre-cutover K3s etcd snapshot (Secrets decrypted)..."
   # Import refuses encrypted source values: an encrypted K3s is decrypted in
   # place first, then re-encrypted for the bootstrap snapshot and the
@@ -337,6 +347,14 @@ EOF_CAN_I
   fi
   echo "    ($mode) all 7 controller ServiceAccounts authorized on the imported store"
 
+  rbac_dump "$RK_KUBECONFIG" "$mode-2-rk-booted"
+  # User-window RBAC (class c controls), some with system-looking names.
+  kctl_rk create role window-user-role --verb=get --resource=configmaps -n default
+  kctl_rk create rolebinding window-user-rb --role=window-user-role --user=alice -n default
+  kctl_rk create clusterrole system:window-user-lookalike --verb=list --resource=pods
+  kctl_rk create clusterrolebinding rustkube.io:window-user-crb --clusterrole=system:window-user-lookalike --user=alice
+  kctl_rk create clusterrole rustkube-window-user --verb=get --resource=nodes
+  rbac_dump "$RK_KUBECONFIG" "$mode-3-rk-window"
   echo "[5/8] ($mode) Creating post-cutover writes on RustKube..."
   kctl_rk create configmap rk-post-cm --from-literal=written=on-rustkube
   kctl_rk create secret generic rk-post-secret --from-literal=pw=post-cutover-secret
@@ -703,6 +721,8 @@ PY
   local RTO_SECS
   RTO_SECS="$(( $(date +%s) - FENCE_START ))"
   echo "PASS [$mode]: F-023 disposable K3s round-trip verified (RPO=0, RTO=${RTO_SECS}s <= 900s)"
+  rbac_dump "$K3S_KUBECONFIG" "$mode-4-k3s-post"
+  if [[ -n "${RBAC_DIAG_STOP:-}" ]]; then echo "RBAC-DIAG stop after rollback dump"; return 0; fi
 
   echo "[9/9] ($mode) F-036 re-cutover: K3s -> RustKube restores the exported local.csi PV..."
   # On K3s the PV is a Retain `hostPath` PV of type `Directory` (a missing
