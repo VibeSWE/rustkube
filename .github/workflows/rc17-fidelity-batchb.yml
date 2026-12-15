@@ -1,0 +1,222 @@
+# DO-NOT-LAND: branch-only BATCH B verify of the rc17 migrate-fidelity r11 series
+# on F-329 r12r 8d601fb99 (tip 75adf0c20): negctl13 (r10b), full suites, MSRV, lint,
+# targeted, every slice alone, and the K3s Secrets rollback harness (three modes +
+# negctl13b) on the binary built from REV.
+name: rc17-fidelity-verify
+on:
+  push:
+    branches: [t3/rc17-fidelity-verify-*]
+permissions:
+  contents: read
+env:
+  REV: 69c6feba13861adaa6dca78a59e468380ba97273
+  SLICES_A: 6efeded2f87ae90f3dcbe7836da53939a089deea 2337fda954314e3bfed2251a46fbb273ea473a30 7f85f44db38ceeae08334ed5418a53b47bf18a4a 37dfdd3bc45f21d5ff94bf416264db2b77586df3
+  SLICES_B: 6c3139a5ada0f730499251cd55077e2d959dee8c 4631b8dced548a7a280a4927da97b8277ed0471f 261fa71d47e64f119a4367b6c3b7255c166e7622
+  SLICES_C: 07bfaf71cdb0d294d00d192243ef18d0ecb062cd f2147523e672b23a926963c9cbe118614d56d214 5f045c8e66a69408ac25ba7d5eecc9dd25a8fd57 69c6feba13861adaa6dca78a59e468380ba97273
+  NEG13B: 7e90076b0b6185cb09d9203b560eb73cb08dafa5
+  K3S_VERSION: v1.37.3+k3s1
+  K3S_SHA256: 08ff1663d3e1aa392785c3d8928a33b296ccb6753037e00b490ce35a9810ec3c
+  NEG13: bf8e58ee842b293798d3a610d6f4c7b58e4d2915
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [negctl13, rustkube-full, server-full, msrv, lint, targeted, slices-a, slices-b, slices-c]
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select the revision
+        run: |
+          case "${{ matrix.leg }}" in
+            negctl13) git fetch -q origin t3/rc17-fidelity-negctl13-DO-NOT-LAND && git checkout -q "$NEG13" ;;
+            *) git checkout -q "$REV" ;;
+          esac
+          git log --oneline -1
+      - name: DO-NOT-LAND verify-only base workaround (integrity r9 source.rs needless_pass_by_value)
+        run: |
+          f=crates/rustkube/src/migrate/source.rs
+          if grep -q '^fn ambiguous(msg: String) -> Error {' "$f"; then
+            sed -i 's/^fn ambiguous(msg: String) -> Error {/#[allow(clippy::needless_pass_by_value)]\nfn ambiguous(msg: String) -> Error {/' "$f"
+            grep -n -B1 '^fn ambiguous' "$f"
+          fi
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@master
+        if: matrix.leg == 'msrv'
+        with:
+          toolchain: "1.85.0"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: rustfmt + ci-fast + clippy (verify-crate steps 1-3)
+        if: matrix.leg == 'lint'
+        run: |
+          cargo fmt --all -- --check
+          cargo --locked xtask ci-fast
+          cargo clippy --locked -p rustkube -p rustkube-server-single --no-deps --all-targets -j 2 -- -D warnings
+          cargo clippy --locked -p rustkube -p rustkube-server-single --no-deps --lib --bins -j 2 -- -D warnings
+      - name: Every slice alone (fmt + clippy all targets; migrate lib + import/export suites)
+        if: startsWith(matrix.leg, 'slices-')
+        run: |
+          case "${{ matrix.leg }}" in
+            slices-a) list="$SLICES_A" ;;
+            slices-b) list="$SLICES_B" ;;
+            slices-c) list="$SLICES_C" ;;
+          esac
+          rc=0
+          for c in $list; do
+            git checkout -q "$c"
+            echo "::group::slice $(git log --oneline -1)"
+            ok=1
+            cargo fmt --all -- --check || ok=0
+            cargo clippy --locked -p rustkube -p rustkube-server-single --no-deps --all-targets -j 2 -- -D warnings || ok=0
+            cargo nextest run --locked -p rustkube --lib --no-fail-fast --build-jobs 2 -E 'test(/migrate::/) | test(/agent::/)' || ok=0
+            cargo nextest run --locked -p rustkube --test suite --no-fail-fast --build-jobs 2 \
+              --no-tests=fail -E 'test(/^import_snapshot::/) | test(/^export_snapshot::/)' || ok=0
+            echo "::endgroup::"
+            echo "SLICE $c ok=$ok" | tee -a "$RUNNER_TEMP/slices.txt"
+            [ "$ok" = 1 ] || rc=1
+          done
+          cat "$RUNNER_TEMP/slices.txt" >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
+      - name: targeted lib + suite tests
+        if: matrix.leg == 'targeted'
+        run: |
+          rc=0
+          cargo nextest run --locked -p rustkube --lib --no-fail-fast --build-jobs 2 -E 'test(/migrate::/) | test(/agent::/)' || rc=1
+          cargo nextest run --locked -p rustkube-server-single --lib --no-fail-fast --build-jobs 2 -E 'test(/csi/) | test(/store::/)'
+          cargo nextest run --locked -p rustkube --test suite --no-fail-fast --build-jobs 2 \
+            --no-tests=fail -E 'test(/^import_snapshot::/) | test(/^export_snapshot::/) | test(/^agent_join::/)' || rc=1
+          exit $rc
+      - name: Negative control (expected to FAIL on the r10b head)
+        if: matrix.leg == 'negctl13'
+        run: |
+          cargo nextest run --locked -p rustkube --lib --no-fail-fast --build-jobs 2 --no-tests=fail -E 'test(/^migrate::adopted_pv::/)' || true
+          cargo nextest run --locked -p rustkube --test suite --no-fail-fast --build-jobs 2 --no-tests=fail -E '
+            test(=import_snapshot::import_records_each_adopted_pv_and_carries_rustkube_records)
+            | test(=import_snapshot::adopted_rancher_volume_rolls_back_as_the_same_existing_directory)
+            | test(=export_snapshot::cli_export_adopted_pv_as_its_recorded_original)
+            | test(=export_snapshot::cli_export_refuses_a_recreated_or_changed_adopted_pv)
+            | test(=export_snapshot::cli_export_refuses_csi_pvs_adopted_outside_import)
+            | test(=export_snapshot::cli_export_wildcard_encryption_never_hides_a_local_pv)
+            | test(=export_snapshot::cli_refused_export_leaves_the_published_pair_byte_identical)'
+      - name: rustkube full (verify-crate step 4)
+        if: matrix.leg == 'rustkube-full'
+        run: |
+          cargo nextest run --locked -p rustkube --no-fail-fast --build-jobs 2
+          cargo test --doc --locked -p rustkube -j 2
+      - name: rustkube-server-single full (verify-crate step 4)
+        if: matrix.leg == 'server-full'
+        run: |
+          cargo nextest run --locked -p rustkube-server-single --no-fail-fast --build-jobs 2
+          cargo test --doc --locked -p rustkube-server-single -j 2
+      - name: MSRV 1.85.0 check (verify-crate step 5)
+        if: matrix.leg == 'msrv'
+        run: cargo +1.85.0 check --locked -p rustkube -p rustkube-server-single --all-targets -j 2
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: git checkout -q "$REV" && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - name: Build the single binary (gate profile)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler >/dev/null
+          CARGO_INCREMENTAL=0 cargo build --locked --profile gate -p rustkube --bin rustkube
+          mkdir -p kit && install -m 0755 target/gate/rustkube kit/rustkube
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rk-bin
+          path: kit
+          retention-days: 5
+  roundtrip:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [identity, aescbc, secretbox]
+    name: roundtrip ${{ matrix.mode }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: git checkout -q "$REV" && git log --oneline -1
+      - uses: actions/download-artifact@v4
+        with:
+          name: rk-bin
+          path: kit
+      - name: Venue (multicall layout, pinned K3s, AppArmor userns, docker off)
+        run: |
+          set -euo pipefail
+          S=/opt/rk/bin; sudo mkdir -p "$S"
+          sudo install -m 0755 kit/rustkube "$S/rustkube"
+          for a in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do sudo ln -s rustkube "$S/$a"; done
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/k3s" "https://github.com/k3s-io/k3s/releases/download/${K3S_VERSION/+/%2B}/k3s"
+          echo "$K3S_SHA256  $RUNNER_TEMP/k3s" | sha256sum -c --quiet
+          sudo install -m 0755 "$RUNNER_TEMP/k3s" /usr/local/bin/k3s
+          sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
+          [ ! -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] || sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo swapoff -a
+          k3s --version; uname -r; ls -l "$S"
+      - name: Run the harness (${{ matrix.mode }})
+        run: |
+          sudo env DISPOSABLE_K3S_VM=1 K3S_SECRETS_MODE=${{ matrix.mode }} \
+            RK_BIN=/opt/rk/bin/rustkube RK_SERVER_BIN=/opt/rk/bin/rustkube-server-single \
+            K3S_BIN=/usr/local/bin/k3s RK_RT_BIN_DIR=/opt/rk/bin \
+            bash tools/k3s-rollback-roundtrip/run.sh 2>&1 | tee "$RUNNER_TEMP/roundtrip.log"
+          exit "${PIPESTATUS[0]}"
+      - name: Summary
+        if: always()
+        run: |
+          { echo "### roundtrip ${{ matrix.mode }} @ $REV"; echo '```'; grep -E '^(PASS|FAIL|MISMATCH)' "$RUNNER_TEMP/roundtrip.log" || true; tail -n 3 "$RUNNER_TEMP/roundtrip.log"; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
+  negctl13b:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: git fetch -q origin t3/rc17-fidelity-negctl13-DO-NOT-LAND && git checkout -q "$NEG13B" && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Negative control (expected to FAIL on the r10b head)
+        env:
+          CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: |
+          cargo nextest run --locked -p rustkube --test suite --no-fail-fast --build-jobs 2 --no-tests=fail \
+            -E 'test(=export_snapshot::cli_refused_export_leaves_the_published_pair_byte_identical)'
