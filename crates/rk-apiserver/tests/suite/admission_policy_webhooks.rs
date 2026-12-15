@@ -17,13 +17,17 @@
 //! bookmarks vs parked conversions, bounded LIST conversion batches); and
 //! [`conf_admwebhook`]: the `AdmissionWebhook` conformance regressions
 //! (timeout error / `?timeout=` query, defaulting after mutation,
-//! `service.path` validation and webhook-configuration self-protection).
+//! `service.path` validation and webhook-configuration self-protection);
+//! [`ca_leaf`]: a self-signed CA served as its own `caBundle`.
 
 #[path = "admission_r3.rs"]
 mod r3;
 
 #[path = "admission_conf_admwebhook.rs"]
 mod conf_admwebhook;
+
+#[path = "admission_ca_leaf.rs"]
+mod ca_leaf;
 
 use core::future::Future;
 use core::pin::Pin;
@@ -197,6 +201,32 @@ async fn serve_async_on(p: &Pki, bind_addr: SocketAddr, handler: AsyncHandler) -
             &SystemClock,
         )
         .unwrap();
+    serve_cert_on(p, bind_addr, cert_of(&serving), key_of(&serving), handler).await
+}
+
+/// [`serve`] presenting `cert` / `key` (any certificate, e.g. a
+/// self-signed CA); client certificates still chain to `p`'s CA.
+pub(crate) async fn serve_cert(
+    p: &Pki,
+    cert: CertificateDer<'static>,
+    key: PrivateKeyDer<'static>,
+    handler: Handler,
+) -> Mock {
+    let h: AsyncHandler = Arc::new(move |path: String, review: Value| {
+        let r = handler(&path, &review);
+        Box::pin(async move { r })
+    });
+    let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    serve_cert_on(p, bind, cert, key, h).await
+}
+
+async fn serve_cert_on(
+    p: &Pki,
+    bind_addr: SocketAddr,
+    cert: CertificateDer<'static>,
+    key: PrivateKeyDer<'static>,
+    handler: AsyncHandler,
+) -> Mock {
     let mut roots = rustls::RootCertStore::empty();
     roots
         .add(CertificateDer::from(p.ca.cert_der().to_vec()))
@@ -209,7 +239,7 @@ async fn serve_async_on(p: &Pki, bind_addr: SocketAddr, handler: AsyncHandler) -
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_client_cert_verifier(verifier)
-        .with_single_cert(vec![cert_of(&serving)], key_of(&serving))
+        .with_single_cert(vec![cert], key)
         .unwrap();
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     let acceptor = TlsAcceptor::from(Arc::new(cfg));
