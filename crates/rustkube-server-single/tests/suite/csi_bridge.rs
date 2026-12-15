@@ -4238,3 +4238,51 @@ async fn csi_bridge_r10_an_unrelated_unbound_claim_never_pins_recovered_stages()
     csi2.shutdown();
     b.stop().await;
 }
+
+/// [PR52-A2-N1-R2] With only a global journal left, no publication
+/// implicitly pins the stage. An incomplete scan must still hold it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_r11_a_stage_without_a_publication_waits_for_a_complete_scan() {
+    let b = Box::pin(Bridge::start()).await;
+    b.bind("scan", "pv-scan", REC, "h-scan", |_| {}).await;
+    let p = b.create_pod(pod("scan-a", NODE, "scan", false)).await;
+    let c = b.planned_csi(&p).await;
+    let target = Bridge::publish_direct(&b.node_csi, &p.metadata.uid, &c)
+        .await
+        .unwrap();
+    b.node_csi.shutdown();
+    let mock = &b.rec.mock;
+    lose_target_mount(mock, "h-scan", &target).await;
+    std::fs::remove_dir_all(target.parent().unwrap()).unwrap();
+    delete_pod_now(&b, "scan-a").await;
+    let corrupt = rk_volume_manager::KubeletPaths::new(csi_root(&b.data.join("kubelet")))
+        .csi_global_dir(REC, "h-incomplete");
+    std::fs::create_dir_all(&corrupt).unwrap();
+    std::fs::write(corrupt.join("vol_data.json"), b"{incomplete").unwrap();
+    let host = Arc::new(start_node_csi(
+        &b.handle,
+        &b.data,
+        b.node_csi.driver().clone(),
+        &b.mounts,
+    ));
+    let h = &host;
+    eventually("the incomplete stage scan", move || async move {
+        h.volumes_in_use_synced()
+            .err()
+            .filter(|s| s.contains("incomplete"))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(host.volumes_in_use_synced().is_err());
+    assert_eq!(
+        called(mock, "NodeUnstageVolume", "h-scan"),
+        0,
+        "a stage-only journal was released before a clean scan"
+    );
+    assert!(in_use(&host, REC, "h-scan"));
+    std::fs::remove_dir_all(&corrupt).unwrap();
+    unstaged_eventually(mock, "h-scan").await;
+    assert!(host.volumes_in_use_synced().is_ok());
+    host.shutdown();
+    b.stop().await;
+}

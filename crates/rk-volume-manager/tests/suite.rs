@@ -7459,6 +7459,59 @@ async fn r10_a_newer_pass_that_wants_the_stage_revokes_an_earlier_unowned_decisi
     wait_until("unstaged", || d.call_count(NODE_UNSTAGE_VOLUME) == 1).await;
 }
 
+/// [RC16FC-05-R9-03] A retry after startup population still needs the
+/// latest pass's permission, even before the new pod registers locally.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r11_a_new_wanted_pass_revokes_an_unstage_retry_after_population() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    let d = driver("retry.csi", true, &mounts);
+    let key = UniqueVolumeName::csi("retry.csi", "h");
+    let p = uid("p");
+    let first = manager(&root, in_process(&[&d]), &mounts);
+    first
+        .add_pod(&pod("p").with_volume("data", pv("retry.csi", "h")))
+        .unwrap();
+    first.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    d.inject(NODE_UNSTAGE_VOLUME, Fault::Hang);
+    first.remove_pod(&p);
+    wait_until("interrupted unstage", || {
+        d.call_count(NODE_UNSTAGE_VOLUME) == 1
+    })
+    .await;
+    drop(first);
+
+    let mut cfg = config(&root);
+    cfg.initial_backoff = Duration::from_millis(500);
+    cfg.max_backoff = cfg.initial_backoff;
+    let mgr = manager_with(cfg, in_process(&[&d]), &mounts);
+    assert_eq!(mgr.reconstruct().await.unwrap().uncertain_stages, 1);
+    d.fail_next(NODE_UNSTAGE_VOLUME, Code::Internal, "busy", 100);
+    assert_eq!(mgr.confirm_unowned_stages(&none()).len(), 1);
+    assert_eq!(mgr.complete_population(&none()), Ok(true));
+    wait_until("failed unstage before the new pass", || {
+        mgr.volume_status(&key).is_some_and(|s| s.failures > 0)
+    })
+    .await;
+    let wanted = std::collections::BTreeSet::from([("h".to_owned(), "pv-h".to_owned())]);
+    assert!(mgr.confirm_unowned_stages(&wanted).is_empty());
+    assert_eq!(mgr.complete_population(&wanted), Ok(false));
+    let calls = d.call_count(NODE_UNSTAGE_VOLUME);
+    d.clear_faults();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(
+        d.call_count(NODE_UNSTAGE_VOLUME),
+        calls,
+        "population bypassed the newer pass and retried a wanted stage"
+    );
+    assert!(mgr.csi_volumes_in_use().contains(&key.as_str().to_owned()));
+    assert!(mgr.volume_status(&key).unwrap().held.is_some());
+    assert_eq!(mgr.confirm_unowned_stages(&none()).len(), 1);
+    wait_volume_gone(&mgr, &key).await;
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), calls + 1);
+}
+
 /// [RC16FC-05-R9-07] rc17 audit2 r10 (D): `a` is reconstructed with both
 /// journals and removed before any confirmation; the global record
 /// vanishes WHILE `NodeUnpublishVolume` runs. The final pod journal is
