@@ -33,11 +33,11 @@ const LOG: &str = "printf '%s' \"${0##*/}\" >>\"$RK_SHIM_LOG\"; for a do printf 
                    >>\"$RK_SHIM_LOG\"; done; echo >>\"$RK_SHIM_LOG\"\n";
 const GUARD: &str = "for a do case $a in /*) case $a in \"$RK_ALLOWED\"/*) ;; *) echo \"OUTSIDE \
                      ${0##*/} $a\" >>\"$RK_SHIM_LOG\"; exit 97 ;; esac ;; esac; done\n";
-const STUB: &str = "#!/bin/sh\necho \"stub $*\" >>\"$RK_SHIM_LOG\"\ncase $1 in\n  --version) \
+const STUB: &str = "#!/bin/sh\necho \"stub $*\" >>\"$RK_STUB_LOG\"\ncase $1 in\n  --version) \
                     echo 'rustkube 0.0.1'; exit 0 ;;\n  install-service) echo 'rustkube: stub \
                     refusal' >&2; exit 4 ;;\nesac\nexit 99\n";
 /// A binary whose every `install-service` (the `--check` included) passes.
-const STUB_OK: &str = "#!/bin/sh\necho \"stub $*\" >>\"$RK_SHIM_LOG\"\ncase $1 in\n  --version) \
+const STUB_OK: &str = "#!/bin/sh\necho \"stub $*\" >>\"$RK_STUB_LOG\"\ncase $1 in\n  --version) \
                        echo 'rustkube 0.0.1'; exit 0 ;;\n  install-service) exit 0 ;;\nesac\nexit \
                        99\n";
 /// The agent order's arguments; `@` is the temporary root.
@@ -146,6 +146,11 @@ fn run_sh(other: &[&str], args: &str, stub: &str, setup: &dyn Fn(&Path)) -> ShRu
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
     let r = root.display().to_string();
     let err_file = base.path().join("stderr");
+    // The staged binary runs in a pipeline with tee. Its stub can write
+    // while the tee shim is still appending arguments to its own line.
+    let stub_log = base.path().join("stub.log");
+    fs::write(&log, []).unwrap();
+    fs::write(&stub_log, []).unwrap();
     let mut child = Command::new("sh")
         .arg(&sh)
         .args(args.split_whitespace().map(|a| a.replace('@', &r)))
@@ -154,6 +159,7 @@ fn run_sh(other: &[&str], args: &str, stub: &str, setup: &dyn Fn(&Path)) -> ShRu
         .env("LC_ALL", "C")
         .env("TMPDIR", base.path().join("tmp"))
         .env("RK_SHIM_LOG", &log)
+        .env("RK_STUB_LOG", &stub_log)
         .env("RK_ALLOWED", base.path())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -173,7 +179,9 @@ fn run_sh(other: &[&str], args: &str, stub: &str, setup: &dyn Fn(&Path)) -> ShRu
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
     let stderr = fs::read_to_string(&err_file).unwrap_or_default();
-    let calls = fs::read_to_string(&log).unwrap_or_default();
+    let mut calls = fs::read_to_string(&log).unwrap();
+    calls.push('\n');
+    calls.push_str(&fs::read_to_string(&stub_log).unwrap());
     assert!(
         !calls.contains("OUTSIDE"),
         "a shim refused a host path:\n{calls}"
