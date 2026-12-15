@@ -450,3 +450,127 @@ impl PodNetwork for NodePodNetwork {
         dispatch_net_async!(self, n => n.ready())
     }
 }
+
+/// Static enum dispatch over production `NetlinkNftBackend` and in-memory
+/// `FakeNftBackend` so `rk-proxy` compiles once for both server and agent.
+#[cfg(target_os = "linux")]
+pub enum NodeNftBackend {
+    /// Production Linux `NETLINK_NETFILTER` backend.
+    Netlink(rk_proxy::rk_proxy_nft::NetlinkNftBackend),
+    /// In-memory fake backend for agent tests.
+    Fake(Arc<rk_proxy::rk_proxy_nft::FakeNftBackend>),
+}
+
+#[cfg(target_os = "linux")]
+impl core::fmt::Debug for NodeNftBackend {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Netlink(_) => f.write_str("NodeNftBackend::Netlink"),
+            Self::Fake(_) => f.write_str("NodeNftBackend::Fake"),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl rk_proxy::rk_proxy_nft::NftBackend for NodeNftBackend {
+    fn apply_transaction(
+        &self,
+        txn: &rk_proxy::rk_proxy_nft::NftTransaction,
+    ) -> core::result::Result<rk_proxy::rk_proxy_nft::CommitStats, rk_proxy::rk_proxy_nft::NftError>
+    {
+        match self {
+            Self::Netlink(b) => b.apply_transaction(txn),
+            Self::Fake(b) => b.apply_transaction(txn),
+        }
+    }
+
+    fn get_genid(&self) -> core::result::Result<u32, rk_proxy::rk_proxy_nft::NftError> {
+        match self {
+            Self::Netlink(b) => b.get_genid(),
+            Self::Fake(b) => b.get_genid(),
+        }
+    }
+
+    fn list_table_objects(
+        &self,
+        table: &str,
+    ) -> core::result::Result<
+        rk_proxy::rk_proxy_nft::TableInventory,
+        rk_proxy::rk_proxy_nft::NftError,
+    > {
+        match self {
+            Self::Netlink(b) => b.list_table_objects(table),
+            Self::Fake(b) => b.list_table_objects(table),
+        }
+    }
+
+    fn probe_table_owner(
+        &self,
+        table: &str,
+    ) -> core::result::Result<
+        rk_proxy::rk_proxy_nft::TableOwnerProbe,
+        rk_proxy::rk_proxy_nft::NftError,
+    > {
+        match self {
+            Self::Netlink(b) => b.probe_table_owner(table),
+            Self::Fake(b) => b.probe_table_owner(table),
+        }
+    }
+
+    fn apply_transaction_at_genid(
+        &self,
+        txn: &rk_proxy::rk_proxy_nft::NftTransaction,
+        genid: u32,
+    ) -> core::result::Result<rk_proxy::rk_proxy_nft::CommitStats, rk_proxy::rk_proxy_nft::NftError>
+    {
+        match self {
+            Self::Netlink(b) => b.apply_transaction_at_genid(txn, genid),
+            Self::Fake(b) => b.apply_transaction_at_genid(txn, genid),
+        }
+    }
+
+    fn max_datagram_bytes(&self) -> usize {
+        match self {
+            Self::Netlink(b) => b.max_datagram_bytes(),
+            Self::Fake(b) => b.max_datagram_bytes(),
+        }
+    }
+
+    fn default_conntrack_cleaner(
+        &self,
+    ) -> core::result::Result<
+        Option<Box<dyn rk_proxy::rk_proxy_nft::ConntrackCleaner>>,
+        rk_proxy::rk_proxy_nft::NftError,
+    > {
+        match self {
+            Self::Netlink(b) => b.default_conntrack_cleaner(),
+            Self::Fake(b) => b.default_conntrack_cleaner(),
+        }
+    }
+
+    fn route_socket_opener(&self) -> Option<rk_proxy::rk_proxy_nft::RouteSocketOpener> {
+        match self {
+            Self::Netlink(b) => b.route_socket_opener(),
+            Self::Fake(b) => b.route_socket_opener(),
+        }
+    }
+}
+
+/// Opens a production netlink [`rk_proxy::ProxyController`] backed by
+/// [`NodeNftBackend::Netlink`] (attaching the hybrid eBPF fast path when
+/// [`rk_proxy::ProxyMode::Hybrid`] is configured).
+///
+/// # Errors
+/// [`rk_proxy::ProxyError`] if netlink or applier initialization fails.
+#[cfg(target_os = "linux")]
+pub fn open_node_netlink_proxy(
+    config: rk_proxy::ProxyControllerConfig,
+) -> core::result::Result<rk_proxy::ProxyController<NodeNftBackend>, rk_proxy::ProxyError> {
+    let backend = NodeNftBackend::Netlink(rk_proxy::rk_proxy_nft::NetlinkNftBackend::open()?);
+    let hybrid = (config.mode == rk_proxy::ProxyMode::Hybrid).then(|| config.ebpf.clone());
+    let controller = rk_proxy::ProxyController::new(config, backend)?;
+    Ok(match hybrid {
+        Some(ebpf) => controller.with_fast_path(rk_proxy::rk_proxy_ebpf::open_hybrid(ebpf)),
+        None => controller,
+    })
+}

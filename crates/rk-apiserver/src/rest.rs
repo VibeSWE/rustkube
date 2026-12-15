@@ -37,13 +37,14 @@ use rk_wire::{
 use crate::aggregated::{self, Root, RootChoice};
 use crate::auth::{AuthzAttributes, check};
 use crate::discovery::{self, Health};
+use crate::erased::{DynApiObj, ErasedObj, ErasedVec, KindOps, kind_ops};
 use crate::error::{ApiError, ApiResult};
 use crate::kind::ApiKind;
 use crate::patch::{self, PatchKind};
 use crate::pipeline::{
     ApiPipeline, Clock, DeleteOutcome, ListParams, MAX_RETRIES, UpdateMode, WriteOpts,
-    clear_type_meta, qr, rv_string, scope_ns, unconditional_update_invalid,
-    validate_delete_options, validate_list_params,
+    check_cluster_scope_def, qr, rv_string, scope_ns, scope_ns_def,
+    unconditional_update_invalid_def, validate_delete_options, validate_list_params,
 };
 use crate::registry::{self, ResourceDef, ResourceId};
 use crate::ssa::{
@@ -295,6 +296,20 @@ pub(crate) fn encode_msg<M: Message>(
     format: WireFormat,
     pretty: bool,
 ) -> ApiResult<Vec<u8>> {
+    encode_msg_with(|staged, tmp| rk_wire::encode(m, format, pretty, staged, tmp))
+}
+
+pub(crate) fn encode_erased_msg(
+    m: &dyn DynApiObj,
+    format: WireFormat,
+    pretty: bool,
+) -> ApiResult<Vec<u8>> {
+    encode_msg_with(|staged, tmp| m.encode_wire(format, pretty, staged, tmp))
+}
+
+fn encode_msg_with(
+    f: impl FnOnce(&mut Vec<u8>, &mut ScratchBuf) -> Result<(), WireError>,
+) -> ApiResult<Vec<u8>> {
     // Re-entrant use (never expected) finds the slot empty and stages into
     // a fresh buffer.
     let mut staged = STAGE.with(core::cell::Cell::take);
@@ -305,7 +320,7 @@ pub(crate) fn encode_msg<M: Message>(
         // Re-entrant use (never expected) falls back to a fresh buffer.
         let mut guard = cell.try_borrow_mut();
         let tmp = guard.as_deref_mut().unwrap_or(&mut fresh);
-        let r = rk_wire::encode(m, format, pretty, &mut staged, tmp);
+        let r = f(&mut staged, tmp);
         tmp.reset();
         r
     });
@@ -467,34 +482,38 @@ pub(crate) fn decode_body<M: Message>(
 
 /// Decodes a kind body and applies scheme defaulting (upstream defaults on
 /// decode).
-fn decode_object<K: ApiKind>(
+fn decode_object_erased(
+    ops: &KindOps,
     req: &RestRequest<'_>,
     q: &QueryOptions<'_>,
-) -> ApiResult<(K, Vec<String>)> {
-    let (mut obj, w) = decode_body::<K>(req, q)?;
+) -> ApiResult<(ErasedObj, Vec<String>)> {
+    if req.body.is_empty() {
+        return Err(ApiError::bad_request("the request body must not be empty"));
+    }
+    let format =
+        rk_wire::negotiate_input(req.content_type, SERVED).map_err(|e| ApiError::wire(&e))?;
+    let mut warnings = Vec::new();
+    let opts = DecodeOptions::with_validation(q.field_validation);
+    let mut obj = (ops.decode_wire)(req.body, format, &opts, &mut warnings)
+        .map_err(|e| ApiError::wire(&e))?;
     obj.check_incoming().map_err(|e| {
-        let (kind, version) = (K::DEF.kind, K::DEF.version);
+        let (kind, version) = (ops.def.kind, ops.def.version);
         ApiError::bad_request(format!(
             "{kind} in version \"{version}\" cannot be handled as a {kind}: {e}"
         ))
     })?;
     obj.apply_defaults();
-    mark_managed_fields_reset(&mut obj, req.body);
-    Ok((obj, w))
+    mark_managed_fields_reset_erased(&mut *obj, req.body);
+    Ok((obj, warnings))
 }
 
-/// An explicit `metadata.managedFields: []` in a JSON body resets field
-/// ownership like `[{}]` (`isResetManagedFields`: a non-nil empty slice),
-/// but decodes to the same empty list as an omitted field: substitute the
-/// `[{}]` marker the field manager recognizes. (A protobuf body cannot
-/// express an empty-but-present repeated field.)
-fn mark_managed_fields_reset<K: ApiKind>(obj: &mut K, json: &[u8]) {
+fn mark_managed_fields_reset_erased(obj: &mut dyn DynApiObj, json: &[u8]) {
     if obj.meta().managed_fields.is_empty() && rk_ssa::smd::explicit_empty_managed_fields(json) {
         obj.meta_mut().managed_fields = rk_ssa::smd::reset_marker();
     }
 }
 
-fn mark_managed_fields_reset_doc<K: ApiKind>(obj: &mut K, doc: &rk_dyndoc::DynDoc) {
+fn mark_managed_fields_reset_doc_erased(obj: &mut dyn DynApiObj, doc: &rk_dyndoc::DynDoc) {
     if obj.meta().managed_fields.is_empty()
         && doc
             .root_ref()
@@ -640,22 +659,23 @@ pub(crate) fn decode_patched_typed<M: Message>(
 /// cohabiting cross-version conversions (such as `events.k8s.io/v1` `Event`
 /// at the core `v1` Events endpoint) before falling back to
 /// [`decode_patched_typed`].
-fn decode_patched_kind<K: ApiKind>(
+fn decode_patched_kind_erased(
+    ops: &KindOps,
     patch_kind: PatchKind,
     patched: &[u8],
     submitted_patch: &[u8],
     opts: &DecodeOptions,
     warnings: &mut Vec<String>,
-) -> ApiResult<K> {
-    if patch_kind != PatchKind::Strategic && K::SUPPORTS_ALTERNATE_JSON {
+) -> ApiResult<ErasedObj> {
+    if patch_kind != PatchKind::Strategic && ops.supports_alternate_json {
         let peek_opts = DecodeOptions {
             validation: rk_wire::FieldValidation::Ignore,
             ..*opts
         };
         let mut ignored = Vec::new();
         if let Ok(peek_tm) = rk_wire::decode_json::<TypeMeta>(patched, &peek_opts, &mut ignored) {
-            if !peek_tm.api_version.is_empty() && peek_tm.api_version != K::DEF.api_version() {
-                if let Some(res) = K::decode_alternate_json(
+            if !peek_tm.api_version.is_empty() && peek_tm.api_version != ops.def.api_version() {
+                if let Some(res) = (ops.decode_alternate_json)(
                     &peek_tm.api_version,
                     &peek_tm.kind,
                     patched,
@@ -669,16 +689,44 @@ fn decode_patched_kind<K: ApiKind>(
             }
         }
     }
-    decode_patched_typed(
-        patch_kind,
-        patched,
-        submitted_patch,
-        opts,
-        warnings,
-        K::type_meta_mut,
-        (K::DEF.api_version(), K::DEF.kind),
-        MissingApiVersionPolicy::Reject,
-    )
+    let (expected_api_version, expected_kind) = (ops.def.api_version(), ops.def.kind);
+    let mut obj = (ops.decode_json)(patched, opts, warnings)
+        .map_err(|e| map_wire_patch_err(submitted_patch, &e))?;
+    let tm = obj.type_meta_mut();
+    if patch_kind != PatchKind::Strategic {
+        if !tm.api_version.is_empty() && tm.api_version != expected_api_version {
+            return Err(patch_decode_invalid(
+                submitted_patch,
+                format!(
+                    "patched object apiVersion does not match expected \"{expected_api_version}\""
+                ),
+            ));
+        }
+        if !tm.kind.is_empty() && tm.kind != expected_kind {
+            return Err(patch_decode_invalid(
+                submitted_patch,
+                format!("patched object kind does not match expected \"{expected_kind}\""),
+            ));
+        }
+        if tm.api_version.is_empty() {
+            if opts.validation == rk_wire::FieldValidation::Strict {
+                return Err(patch_decode_invalid(
+                    submitted_patch,
+                    "Object 'apiVersion' is missing in patch",
+                ));
+            }
+            return Err(ApiError::bad_request(
+                "Object 'apiVersion' is missing in patch",
+            ));
+        }
+    }
+    if tm.api_version != expected_api_version {
+        expected_api_version.clone_into(&mut tm.api_version);
+    }
+    if tm.kind != expected_kind {
+        expected_kind.clone_into(&mut tm.kind);
+    }
+    Ok(obj)
 }
 
 pub(crate) fn list_params(q: &QueryOptions<'_>) -> ListParams {
@@ -949,15 +997,15 @@ pub(crate) fn observed_dry_run(
     info.query.dry_run()
 }
 
-fn deleted_status<K: ApiKind>(obj: &K) -> Status {
+fn deleted_status_erased(def: &ResourceDef, obj: &dyn DynApiObj) -> Status {
     let m = obj.meta();
     Status {
         type_meta: TypeMeta::new("v1", "Status"),
         status: "Success".to_owned(),
         details: Some(Box::new(StatusDetails {
             name: m.name.clone(),
-            group: K::DEF.group.to_owned(),
-            kind: K::DEF.resource.to_owned(),
+            group: def.group.to_owned(),
+            kind: def.resource.to_owned(),
             uid: m.uid.clone(),
             ..StatusDetails::default()
         })),
@@ -1028,6 +1076,24 @@ pub(crate) fn with_stage_json<M: Message, R>(
     res
 }
 
+/// Encodes `m` as compact JSON into the thread-local staging buffer and passes
+/// the bytes to `f`, avoiding an intermediate heap `Vec<u8>`.
+pub(crate) fn with_stage_json_erased<R>(
+    m: &dyn DynApiObj,
+    f: impl FnOnce(&[u8]) -> ApiResult<R>,
+) -> ApiResult<R> {
+    let mut staged = STAGE.with(core::cell::Cell::take);
+    staged.clear();
+    staged.reserve(256);
+    if let Err(e) = m.encode_json(&mut staged) {
+        restage(staged);
+        return Err(ApiError::wire(&e));
+    }
+    let res = f(&staged);
+    restage(staged);
+    res
+}
+
 /// Runs `f` with the thread-local staging buffer and copies out an exact-sized
 /// `Vec<u8>` (or returns the staging buffer directly if `> STAGE_KEEP_BYTES`).
 pub(crate) fn with_stage_vec_infallible(f: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
@@ -1061,22 +1127,22 @@ fn with_stage_vec<E>(f: impl FnOnce(&mut Vec<u8>) -> Result<(), E>) -> Result<Ve
     Ok(out)
 }
 
-fn encode_partial_object<M: Message>(
-    m: &M,
+fn encode_partial_object_erased(
+    m: &dyn DynApiObj,
     format: WireFormat,
     meta_version: rk_wire::MetaVersion,
 ) -> ApiResult<Vec<u8>> {
     with_stage_vec(|out| {
         if format == WireFormat::Protobuf {
-            rk_wire::encode_partial_protobuf(m, meta_version, out)
+            m.encode_partial_protobuf(meta_version, out)
         } else {
-            rk_wire::encode_partial_json(m, meta_version, out)
+            m.encode_partial_json(meta_version, out)
         }
     })
     .map_err(|e| ApiError::wire(&e))
 }
 
-fn encode_partial_list<M: Message>(
+pub(crate) fn encode_partial_list<M: Message>(
     m: &M,
     format: WireFormat,
     meta_version: rk_wire::MetaVersion,
@@ -3065,11 +3131,10 @@ where
         .await
     }
 
-    /// Static per-kind dispatch, awaited inline (no future box per request;
-    /// see [`Self::resource_kind`]). Subresources that belong to a small fixed
-    /// subset of kinds (`/scale`, pod `binding`/`eviction`, ServiceAccount
-    /// `token`) dispatch before `with_kind!` so they are not monomorphized
-    /// across all 64 built-in kinds.
+    /// Type-erased per-kind dispatch, awaited inline (no future box per request;
+    /// see [`Self::resource_kind_erased`]). Subresources that belong to a small
+    /// fixed subset of kinds (`/scale`, pod `binding`/`eviction`, ServiceAccount
+    /// `token`) dispatch before erasing so they stay tightly scoped.
     #[allow(clippy::cognitive_complexity)]
     async fn dispatch_kind(&self, id: ResourceId, call: &Call<'_, '_>) -> ApiResult<RestReply> {
         match (call.verb, call.info.subresource) {
@@ -3086,7 +3151,7 @@ where
             (Verb::Create, "token") if id == ResourceId::ServiceAccounts => {
                 Box::pin(self.sa_token_reply(call, call.ns)).await
             }
-            _ => crate::with_kind!(id, |K| self.resource_kind::<K>(call).await),
+            _ => self.resource_kind_erased(kind_ops(id), call).await,
         }
     }
 
@@ -3100,41 +3165,46 @@ where
         }
     }
 
-    /// One built-in request, awaited inline from [`Self::handle`]: reads
-    /// (`get` / `list` / `watch`, a few hundred bytes of state) and PATCH
-    /// (which boxes its own large merge / apply step) allocate no future
-    /// box; only the write handlers holding whole decoded objects across
-    /// store awaits (kilobytes each) are boxed, so the request future stays
-    /// small (`clippy::large_futures`).
-    async fn resource_kind<K: ApiKind>(&self, c: &Call<'_, '_>) -> ApiResult<RestReply> {
-        let ns = scope_ns::<K>(c.ns);
+    async fn resource_kind_erased(
+        &self,
+        ops: &'static KindOps,
+        c: &Call<'_, '_>,
+    ) -> ApiResult<RestReply> {
+        let ns = scope_ns_def(ops.def, c.ns);
         match (c.verb, c.info.subresource) {
             (Verb::Get, "" | "status" | "approval" | "ephemeralcontainers" | "resize") => {
-                self.get_reply::<K>(c, ns).await
+                self.get_reply_erased(ops, c, ns).await
             }
-            (Verb::List, "") => self.list_reply::<K>(c, ns).await,
-            (Verb::Watch, "") => self.watch_reply::<K>(c, ns).await,
-            (Verb::Create, "") => Box::pin(self.create_reply::<K>(c, ns)).await,
+            (Verb::List, "") => self.list_reply_erased(ops, c, ns).await,
+            (Verb::Watch, "") => self.watch_reply_erased(ops, c, ns).await,
+            (Verb::Create, "") => Box::pin(self.create_reply_erased(ops, c, ns)).await,
             (
                 Verb::Update,
                 "" | "status" | "finalize" | "approval" | "ephemeralcontainers" | "resize",
-            ) => Box::pin(self.update_reply::<K>(c, ns)).await,
+            ) => Box::pin(self.update_reply_erased(ops, c, ns)).await,
             (Verb::Patch, "" | "status" | "approval" | "ephemeralcontainers" | "resize") => {
-                self.patch_reply::<K>(c, ns).await
+                self.patch_reply_erased(ops, c, ns).await
             }
-            (Verb::Delete, "") => Box::pin(self.delete_reply::<K>(c, ns)).await,
+            (Verb::Delete, "") => Box::pin(self.delete_reply_erased(ops, c, ns)).await,
             (Verb::DeleteCollection, "") => {
-                Box::pin(self.delete_collection_reply::<K>(c, ns)).await
+                Box::pin(self.delete_collection_reply_erased(ops, c, ns)).await
             }
             (_, _) => Err(ApiError::method_not_allowed()),
         }
     }
 
-    async fn get_reply<K: ApiKind>(&self, c: &Call<'_, '_>, ns: &str) -> ApiResult<RestReply> {
+    async fn get_reply_erased(
+        &self,
+        ops: &'static KindOps,
+        c: &Call<'_, '_>,
+        ns: &str,
+    ) -> ApiResult<RestReply> {
         let n = negotiate(c.req.accept, EndpointKind::Get)?;
         Self::validate_table_opts(c, n)?;
-        let o = self.get::<K>(ns, c.name(), c.q().resource_version).await?;
-        self.object_reply(c, n, 200, &o, Vec::new())
+        let o = self
+            .get_erased(ops, ns, c.name(), c.q().resource_version)
+            .await?;
+        self.object_reply_erased(ops, c, n, 200, &*o, Vec::new())
     }
 
     async fn get_scale_reply<K: ApiKind>(
@@ -3269,30 +3339,31 @@ where
         })
     }
 
-    fn object_reply<K: ApiKind>(
+    fn object_reply_erased(
         &self,
+        ops: &KindOps,
         c: &Call<'_, '_>,
         n: Negotiated,
         code: u16,
-        obj: &K,
+        obj: &dyn DynApiObj,
         warnings: Vec<String>,
     ) -> ApiResult<RestReply> {
         let pretty = c.pretty(n);
         let body = match n.target {
-            Target::Object => encode_msg(obj, n.format, pretty)?,
+            Target::Object => encode_erased_msg(obj, n.format, pretty)?,
             Target::Table => {
                 let opts = self.table_opts(c, n)?;
-                let t = K::table(core::slice::from_ref(obj), None, &opts)
-                    .map_err(|e| ApiError::wire(&e))?;
+                let t = obj.table_one(&opts).map_err(|e| ApiError::wire(&e))?;
                 encode_msg(&t, n.format, pretty)?
             }
-            Target::PartialObjectMetadata => encode_partial_object(obj, n.format, n.meta_version)?,
-            // Upstream `endpoints/handlers/response.go:438`.
+            Target::PartialObjectMetadata => {
+                encode_partial_object_erased(obj, n.format, n.meta_version)?
+            }
             Target::PartialObjectMetadataList => {
                 return Err(ApiError::not_acceptable(format!(
                     "you requested PartialObjectMetadataList, but the requested object is not a list (*{}.{})",
-                    K::DEF.go_pkg(),
-                    K::DEF.kind,
+                    ops.def.go_pkg(),
+                    ops.def.kind,
                 )));
             }
         };
@@ -3308,23 +3379,16 @@ where
         }))
     }
 
-    fn items_reply<K: ApiKind>(
+    fn items_reply_erased(
         &self,
+        ops: &KindOps,
         c: &Call<'_, '_>,
         n: Negotiated,
         meta: ListMeta,
-        mut items: Vec<K>,
+        items: ErasedVec,
     ) -> ApiResult<RestReply> {
         if c.req.raw_items {
-            let mut raw = Vec::with_capacity(items.len());
-            for mut it in items {
-                it.stamp_type_meta();
-                raw.push(RawItem {
-                    body: encode_msg(&it, n.format, false)?,
-                    // Encoded: the owned item's String moves (no clone).
-                    resource_version: core::mem::take(&mut it.meta_mut().resource_version),
-                });
-            }
+            let raw = items.encode_raw_items(n.format)?;
             return Ok(RestReply::List(RawList {
                 format: n.format,
                 meta,
@@ -3353,9 +3417,16 @@ where
                 crate::httpcache::encoding_qualities(c.req.accept_encoding).identity > 0.0;
             let target_enc = large_enc.unwrap_or(crate::httpcache::ContentEncoding::Gzip);
             let streamed = if n.format == WireFormat::Json {
-                stream_json_list_compressed(&meta, &items, n, target_enc, can_identity)?
+                stream_json_list_compressed_erased(ops, &meta, &items, n, target_enc, can_identity)?
             } else {
-                stream_protobuf_list_compressed(&meta, &items, n, target_enc, can_identity)?
+                stream_protobuf_list_compressed_erased(
+                    ops,
+                    &meta,
+                    &items,
+                    n,
+                    target_enc,
+                    can_identity,
+                )?
             };
             if let Some((body, encoded)) = streamed {
                 let mut headers = Vec::with_capacity(3);
@@ -3374,24 +3445,23 @@ where
             }
         }
         let body = match n.target {
-            Target::Object => encode_msg(&K::new_list(meta, items), n.format, pretty)?,
+            Target::Object => items.encode_list(meta, n.format, pretty)?,
             Target::Table => {
                 let opts = self.table_opts(c, n)?;
-                items.iter_mut().for_each(ApiKind::stamp_type_meta);
-                let t = K::table(&items, Some(&meta), &opts).map_err(|e| ApiError::wire(&e))?;
+                let t = items
+                    .encode_table(&meta, &opts)
+                    .map_err(|e| ApiError::wire(&e))?;
                 encode_msg(&t, n.format, pretty)?
             }
-            // Upstream `endpoints/handlers/response.go:418`.
             Target::PartialObjectMetadata => {
                 return Err(ApiError::not_acceptable(format!(
                     "you requested PartialObjectMetadata, but the requested object is a list (*{}.{})",
-                    K::DEF.go_pkg(),
-                    K::DEF.list_kind,
+                    ops.def.go_pkg(),
+                    ops.def.list_kind,
                 )));
             }
             Target::PartialObjectMetadataList => {
-                let list = K::new_list(meta, items);
-                encode_partial_list(&list, n.format, n.meta_version)?
+                items.encode_partial_list(meta, n.format, n.meta_version)?
             }
         };
         Ok(RestReply::Response(RestResponse {
@@ -3488,19 +3558,29 @@ where
         }))
     }
 
-    async fn list_reply<K: ApiKind>(&self, c: &Call<'_, '_>, ns: &str) -> ApiResult<RestReply> {
+    async fn list_reply_erased(
+        &self,
+        ops: &'static KindOps,
+        c: &Call<'_, '_>,
+        ns: &str,
+    ) -> ApiResult<RestReply> {
         let n = negotiate(c.req.accept, EndpointKind::List)?;
         Self::validate_table_opts(c, n)?;
         let lp = list_params(c.q());
         if n.target == Target::PartialObjectMetadataList && !c.req.raw_items {
-            let (meta, metas) = self.list_metadata::<K>(ns, &lp).await?;
+            let (meta, metas) = self.list_metadata_erased(ops, ns, &lp).await?;
             return self.partial_metas_reply(c, n, meta, metas);
         }
-        let (meta, items) = self.list::<K>(ns, &lp).await?;
-        self.items_reply(c, n, meta, items)
+        let (meta, items) = self.list_erased(ops, ns, &lp).await?;
+        self.items_reply_erased(ops, c, n, meta, items)
     }
 
-    async fn watch_reply<K: ApiKind>(&self, c: &Call<'_, '_>, ns: &str) -> ApiResult<RestReply> {
+    async fn watch_reply_erased(
+        &self,
+        ops: &'static KindOps,
+        c: &Call<'_, '_>,
+        ns: &str,
+    ) -> ApiResult<RestReply> {
         let n = negotiate(c.req.accept, EndpointKind::Watch)?;
         let q = c.q();
         validate_watch(q)?;
@@ -3513,36 +3593,58 @@ where
             allow_bookmarks: q.allow_watch_bookmarks(),
         };
         let table = self.table_opts(c, n)?;
-        let inner = self.watch::<K>(ns, &p).await?;
-        let jitter = u64::from_le_bytes(self.random_bytes());
-        let timeout = Some(watch_timeout(q.timeout_seconds(), jitter));
-        Ok(RestReply::Watch(WatchResponse {
-            content_type: n.content_type(),
-            format: n.format,
-            stream: Box::new(ErasedWatch {
+        check_cluster_scope_def(ops.def, ns)?;
+        if ApiError::has_dot_segment(ns) {
+            ApiError::validate_storage_key(&ops.def.collection_prefix(ns))?;
+        }
+        let linear_rev = if crate::watch::watch_needs_read_index(&p) {
+            Some(
+                self.store
+                    .read_index()
+                    .await
+                    .map_err(|e| ApiError::store(ops.qr(), "", &e))?,
+            )
+        } else {
+            None
+        };
+        let stream: Box<dyn RestWatch> = crate::with_kind!(ops.def.id, |K| {
+            let inner = self.watch_with_min_rev::<K>(ns, &p, linear_rev)?;
+            Box::new(ErasedWatch {
                 inner,
                 format: n.format,
                 target: n.target,
                 table,
                 clock: Arc::clone(&self.clock),
                 cache: Arc::clone(&self.watch_cache),
-            }),
+            }) as Box<dyn RestWatch>
+        });
+        let jitter = u64::from_le_bytes(self.random_bytes());
+        let timeout = Some(watch_timeout(q.timeout_seconds(), jitter));
+        Ok(RestReply::Watch(WatchResponse {
+            content_type: n.content_type(),
+            format: n.format,
+            stream,
             timeout,
             warnings: Vec::new(),
         }))
     }
 
-    async fn create_reply<K: ApiKind>(&self, c: &Call<'_, '_>, ns: &str) -> ApiResult<RestReply> {
+    async fn create_reply_erased(
+        &self,
+        ops: &'static KindOps,
+        c: &Call<'_, '_>,
+        ns: &str,
+    ) -> ApiResult<RestReply> {
         let n = negotiate(c.req.accept, EndpointKind::Other)?;
         Self::validate_table_opts(c, n)?;
         check_write_options("CreateOptions", c.q().field_manager)?;
-        let (mut obj, mut warnings) = decode_object::<K>(c.req, c.q())?;
-        check_type_meta(obj_type_meta(&mut obj), K::DEF)?;
+        let (mut obj, mut warnings) = decode_object_erased(ops, c.req, c.q())?;
+        check_type_meta(obj.type_meta_mut(), ops.def)?;
         let (out, strategy_warnings) = self
-            .create_with_warnings::<K>(ns, obj, &c.write_opts())
+            .create_with_warnings_erased(ops, ns, obj, &c.write_opts())
             .await?;
         warnings.extend(strategy_warnings);
-        self.object_reply(c, n, 201, &out, warnings)
+        self.object_reply_erased(ops, c, n, 201, &*out, warnings)
     }
 
     async fn pod_subresource(&self, c: &Call<'_, '_>, ns: &str) -> ApiResult<RestReply> {
@@ -3575,12 +3677,17 @@ where
         with_warnings(message_reply(n, c.pretty(n), 201, &out), warnings)
     }
 
-    async fn update_reply<K: ApiKind>(&self, c: &Call<'_, '_>, ns: &str) -> ApiResult<RestReply> {
+    async fn update_reply_erased(
+        &self,
+        ops: &'static KindOps,
+        c: &Call<'_, '_>,
+        ns: &str,
+    ) -> ApiResult<RestReply> {
         let n = negotiate(c.req.accept, EndpointKind::Other)?;
         Self::validate_table_opts(c, n)?;
         check_write_options("UpdateOptions", c.q().field_manager)?;
-        let (mut obj, mut warnings) = decode_object::<K>(c.req, c.q())?;
-        check_type_meta(obj_type_meta(&mut obj), K::DEF)?;
+        let (mut obj, mut warnings) = decode_object_erased(ops, c.req, c.q())?;
+        check_type_meta(obj.type_meta_mut(), ops.def)?;
         let mode = match c.info.subresource {
             "status" => UpdateMode::Status,
             "finalize" => UpdateMode::Finalize,
@@ -3590,13 +3697,18 @@ where
             _ => UpdateMode::Main,
         };
         let (out, created, strategy_warnings) = self
-            .update_put_with_warnings::<K>(ns, c.name(), obj, mode, &c.write_opts())
+            .update_put_with_warnings_erased(ops, ns, c.name(), obj, mode, &c.write_opts())
             .await?;
         warnings.extend(strategy_warnings);
-        self.object_reply(c, n, if created { 201 } else { 200 }, &out, warnings)
+        self.object_reply_erased(ops, c, n, if created { 201 } else { 200 }, &*out, warnings)
     }
 
-    async fn patch_reply<K: ApiKind>(&self, c: &Call<'_, '_>, ns: &str) -> ApiResult<RestReply> {
+    async fn patch_reply_erased(
+        &self,
+        ops: &'static KindOps,
+        c: &Call<'_, '_>,
+        ns: &str,
+    ) -> ApiResult<RestReply> {
         let n = negotiate(c.req.accept, EndpointKind::Other)?;
         Self::validate_table_opts(c, n)?;
         let kind = patch_kind(c.req.content_type)?;
@@ -3609,15 +3721,14 @@ where
             _ => UpdateMode::Main,
         };
         match kind {
-            Some(kind) => Box::pin(self.merge_patch_reply::<K>(c, ns, n, kind, mode)).await,
-            None => Box::pin(self.apply_reply::<K>(c, ns, n, mode)).await,
+            Some(kind) => Box::pin(self.merge_patch_reply_erased(ops, c, ns, n, kind, mode)).await,
+            None => Box::pin(self.apply_reply_erased(ops, c, ns, n, mode)).await,
         }
     }
 
-    /// JSON / merge / strategic merge PATCH (`GuaranteedUpdate` retry
-    /// against the latest object unless the patch pins a resourceVersion).
-    async fn merge_patch_reply<K: ApiKind>(
+    async fn merge_patch_reply_erased(
         &self,
+        ops: &'static KindOps,
         c: &Call<'_, '_>,
         ns: &str,
         n: Negotiated,
@@ -3627,45 +3738,35 @@ where
         let fv = c.q().field_validation;
         let opts = DecodeOptions::with_validation(fv);
         for _ in 0..MAX_RETRIES {
-            let (entry, mut cur) = self.fetch_obj::<K>(ns, c.name()).await?;
+            let (entry, mut cur) = self.fetch_obj_erased(ops, ns, c.name()).await?;
             cur.stamp_type_meta();
             let read_rev = entry.mod_rev;
-            let cur_doc = with_stage_json(&cur, |cur_json| {
+            let cur_doc = with_stage_json_erased(&*cur, |cur_json| {
                 rk_dyndoc::DynDoc::parse(cur_json).map_err(|e| {
                     ApiError::internal(format!("failed to decode current object: {e}"))
                 })
             })?;
             let (patched_doc, raw, mut warnings) =
-                patch::apply_doc::<K>(kind, &cur_doc, c.req.body, fv)?;
-            let mut new: K = decode_patched_kind(kind, &raw, c.req.body, &opts, &mut warnings)?;
+                patch::apply_doc_by_id(ops.msg_id, kind, &cur_doc, c.req.body, fv)?;
+            let mut new =
+                decode_patched_kind_erased(ops, kind, &raw, c.req.body, &opts, &mut warnings)?;
             new.apply_defaults();
             if let Err(e) = new.check_incoming() {
                 return Err(match kind {
-                    // `jsonPatcher.applyPatchToCurrentObject`
-                    // (`apiserver/pkg/endpoints/handlers/patch.go:349-358`):
-                    // `runtime.DecodeInto` runs `versioning.codec.Decode` ->
-                    // `Convert_v1_*_To_*` and wraps any non-strict error in
-                    // `422 Invalid` on field `"patch"`.
                     PatchKind::Json | PatchKind::Merge => patch_decode_invalid(c.req.body, e),
-                    // `smpPatcher.applyPatchToCurrentObject`
-                    // (`apiserver/pkg/endpoints/handlers/patch.go:472-475`):
-                    // `unsafeConvertor.ConvertToVersion` returns the raw
-                    // conversion error (`ErrorToAPIStatus` -> 500, `reason: ""`).
                     PatchKind::Strategic => ApiError::unknown_internal(e),
                 });
             }
-            mark_managed_fields_reset_doc(&mut new, &patched_doc);
+            mark_managed_fields_reset_doc_erased(&mut *new, &patched_doc);
             let patched_rv = new.meta().resource_version.as_str();
-            let pinned = check_apply_rv(qr::<K>(), c.name(), Some(patched_rv), read_rev)?;
-            if !pinned && !K::DEF.unconditional_update {
-                return Err(unconditional_update_invalid::<K>(c.name()));
+            let pinned = check_apply_rv(ops.qr(), c.name(), Some(patched_rv), read_rev)?;
+            if !pinned && !ops.def.unconditional_update {
+                return Err(unconditional_update_invalid_def(ops.def, c.name()));
             }
-            // Always pin the store CAS write to the exact revision the patch
-            // read, so a non-apply PATCH can never fall through to
-            // create-on-update if the object is concurrently deleted.
             new.meta_mut().resource_version = rv_string(read_rev);
             match self
-                .update_with_warnings_live::<K>(
+                .update_with_warnings_live_erased(
+                    ops,
                     ns,
                     c.name(),
                     new,
@@ -3679,19 +3780,16 @@ where
                 Err(e) => return Err(e),
                 Ok((out, _, strategy_warnings)) => {
                     warnings.extend(strategy_warnings);
-                    return self.object_reply(c, n, 200, &out, warnings);
+                    return self.object_reply_erased(ops, c, n, 200, &*out, warnings);
                 }
             }
         }
-        Err(ApiError::conflict_modified(qr::<K>(), c.name()))
+        Err(ApiError::conflict_modified(ops.qr(), c.name()))
     }
 
-    /// Server-side apply (`application/apply-patch+yaml`): applied onto
-    /// the latest object (retrying lost races unless the configuration
-    /// pins a resourceVersion), or onto the empty object — a create
-    /// authorized as verb `create` too — when it does not exist (`201`).
-    async fn apply_reply<K: ApiKind>(
+    async fn apply_reply_erased(
         &self,
+        ops: &'static KindOps,
         c: &Call<'_, '_>,
         ns: &str,
         n: Negotiated,
@@ -3710,31 +3808,24 @@ where
         for _ in 0..MAX_RETRIES {
             req.now = self.now();
             if let ApplyRound::Done(out, warnings, code) =
-                Box::pin(self.apply_once::<K>(c, ns, mode, &req, &w)).await?
+                Box::pin(self.apply_once_erased(ops, c, ns, mode, &req, &w)).await?
             {
-                return self.object_reply(c, n, code, &out, warnings);
+                return self.object_reply_erased(ops, c, n, code, &*out, warnings);
             }
         }
-        Err(ApiError::conflict_modified(qr::<K>(), c.name()))
+        Err(ApiError::conflict_modified(ops.qr(), c.name()))
     }
 
-    /// One apply round against the latest stored state. A configuration's
-    /// own non-empty `metadata.resourceVersion` must equal the revision
-    /// the merge input was read at (else a final `409`), and the write is
-    /// always pinned to exactly that read revision — never to the
-    /// configuration's version, which could otherwise authorize writing a
-    /// merge of an older read over a newer concurrent update. A lost race
-    /// (the typed storage-race marker only) re-applies from scratch unless
-    /// the configuration pinned a version.
-    async fn apply_once<K: ApiKind>(
+    async fn apply_once_erased(
         &self,
+        ops: &'static KindOps,
         c: &Call<'_, '_>,
         ns: &str,
         mode: UpdateMode,
         req: &ApplyRequest<'_>,
         w: &WriteOpts<'_>,
-    ) -> ApiResult<ApplyRound<K>> {
-        let live = match self.fetch_obj::<K>(ns, c.name()).await {
+    ) -> ApiResult<ApplyRound<ErasedObj>> {
+        let live = match self.fetch_obj_erased(ops, ns, c.name()).await {
             Ok((entry, mut cur)) => {
                 cur.stamp_type_meta();
                 Some((entry, cur))
@@ -3742,14 +3833,10 @@ where
             Err(e) if e.code() == 404 && mode == UpdateMode::Main => None,
             Err(e) => return Err(e),
         };
-        let out = crate::ssa::apply::<K>(live.as_ref().map(|(_, cur)| cur), req)?;
+        let out = crate::ssa::apply_erased(ops, live.as_ref().map(|(_, cur)| &**cur), req)?;
         let (mut new, mut warnings) = (out.obj, out.warnings);
         if let Err(e) = new.check_incoming() {
-            // `structuredMergeManager.Apply`
-            // (`apimachinery/pkg/util/managedfields/internal/structuredmerge.go:177-180`):
-            // `toUnversioned` fails with `failed to convert to unversioned (...)`
-            // (`ErrorToAPIStatus` -> 500, `reason: ""`).
-            let gvk = format!("{}, Kind={}", K::DEF.api_version(), K::DEF.kind);
+            let gvk = format!("{}, Kind={}", ops.def.api_version(), ops.def.kind);
             let scope = if new.meta().namespace.is_empty() {
                 ""
             } else {
@@ -3761,10 +3848,12 @@ where
             )));
         }
         let Some((entry, _)) = live else {
-            check_create_uid(qr::<K>(), c.name(), &new.meta().uid)?;
-            let new = self.apply_create_prepare::<K>(ns, c.name(), new, w).await?;
+            check_create_uid(ops.qr(), c.name(), &new.meta().uid)?;
+            let new = self
+                .apply_create_prepare_erased(ops, ns, c.name(), new, w)
+                .await?;
             return match self
-                .create_named_with_warnings::<K>(ns, c.name(), new, w)
+                .create_named_with_warnings_erased(ops, ns, c.name(), new, w)
                 .await
             {
                 Ok((o, strategy_warnings)) => {
@@ -3776,13 +3865,13 @@ where
             };
         };
         let read_rv = rv_string(entry.mod_rev);
-        let pinned = check_apply_rv(qr::<K>(), c.name(), out.pinned.as_deref(), entry.mod_rev)?;
-        if out.pinned.is_some() && !pinned && !K::DEF.unconditional_update {
-            return Err(unconditional_update_invalid::<K>(c.name()));
+        let pinned = check_apply_rv(ops.qr(), c.name(), out.pinned.as_deref(), entry.mod_rev)?;
+        if out.pinned.is_some() && !pinned && !ops.def.unconditional_update {
+            return Err(unconditional_update_invalid_def(ops.def, c.name()));
         }
         new.meta_mut().resource_version = read_rv;
         match self
-            .update_with_warnings::<K>(ns, c.name(), new, mode, w)
+            .update_with_warnings_erased(ops, ns, c.name(), new, mode, w)
             .await
         {
             Ok((o, _, strategy_warnings)) => {
@@ -3794,66 +3883,72 @@ where
         }
     }
 
-    /// The create half of an apply: the name must match the URL, a
-    /// configured resourceVersion is dropped and the caller must also be
-    /// allowed to `create`.
-    async fn apply_create_prepare<K: ApiKind>(
+    async fn apply_create_prepare_erased(
         &self,
+        ops: &'static KindOps,
         ns: &str,
         name: &str,
-        mut new: K,
+        mut new: ErasedObj,
         w: &WriteOpts<'_>,
-    ) -> ApiResult<K> {
+    ) -> ApiResult<ErasedObj> {
         if new.meta().name != name {
             return Err(ApiError::bad_request(format!(
                 "the name of the object ({}) does not match the name on the URL ({name})",
                 new.meta().name
             )));
         }
-        self.authorize_create_on_update::<K>(ns, name, "", w.identity)
+        self.authorize_create_on_update_def(ops.def, ns, name, "", w.identity)
             .await?;
         new.meta_mut().resource_version.clear();
         Ok(new)
     }
 
-    async fn delete_reply<K: ApiKind>(&self, c: &Call<'_, '_>, ns: &str) -> ApiResult<RestReply> {
+    async fn delete_reply_erased(
+        &self,
+        ops: &'static KindOps,
+        c: &Call<'_, '_>,
+        ns: &str,
+    ) -> ApiResult<RestReply> {
         let n = negotiate(c.req.accept, EndpointKind::Other)?;
         Self::validate_table_opts(c, n)?;
         let opts = delete_options(c.req, c.q())?;
         let w = WriteOpts::new(c.req.identity, !opts.dry_run.is_empty());
-        match self.delete::<K>(ns, c.name(), &opts, &w).await? {
-            DeleteOutcome::Deleted(o) if !K::DEF.return_deleted => {
-                status_reply(n, c.pretty(n), 200, &deleted_status(&o))
+        match self
+            .delete_with_erased(ops, ns, c.name(), &opts, &w, true)
+            .await?
+        {
+            DeleteOutcome::Deleted(o) if !ops.def.return_deleted => {
+                status_reply(n, c.pretty(n), 200, &deleted_status_erased(ops.def, &*o))
             }
-            DeleteOutcome::Deleted(o) => self.object_reply(c, n, 200, &o, Vec::new()),
+            DeleteOutcome::Deleted(o) => self.object_reply_erased(ops, c, n, 200, &*o, Vec::new()),
             DeleteOutcome::Pending(o) => {
                 let code = if opts.orphan_dependents == Some(false) {
                     202
                 } else {
                     200
                 };
-                self.object_reply(c, n, code, &o, Vec::new())
+                self.object_reply_erased(ops, c, n, code, &*o, Vec::new())
             }
         }
     }
 
-    async fn delete_collection_reply<K: ApiKind>(
+    async fn delete_collection_reply_erased(
         &self,
+        ops: &'static KindOps,
         c: &Call<'_, '_>,
         ns: &str,
     ) -> ApiResult<RestReply> {
         let n = negotiate(c.req.accept, EndpointKind::List)?;
         Self::validate_table_opts(c, n)?;
-        // Upstream `endpoints/handlers/delete.go:242-247` validates
-        // `ListOptions` (including `sendInitialEvents`) before decoding
-        // `DeleteOptions` and before listing.
         let list = list_params(c.q());
         validate_list_params(&list)?;
         let opts = delete_options(c.req, c.q())?;
         let w = WriteOpts::new(c.req.identity, !opts.dry_run.is_empty());
-        let (meta, mut items) = self.delete_collection::<K>(ns, &list, &opts, &w).await?;
-        items.iter_mut().for_each(clear_type_meta);
-        self.items_reply(c, n, meta, items)
+        let (meta, mut items) = self
+            .delete_collection_erased(ops, ns, &list, &opts, &w)
+            .await?;
+        items.clear_type_meta_all();
+        self.items_reply_erased(ops, c, n, meta, items)
     }
 }
 
@@ -4039,8 +4134,7 @@ impl ListCompressSink {
     }
 }
 
-/// Streams a large JSON `<Kind>List` or `PartialObjectMetadataList` directly
-/// into [`ListCompressSink`] one item at a time using thread-local `STAGE`.
+#[cfg(test)]
 fn stream_json_list_compressed<K: ApiKind>(
     meta: &ListMeta,
     items: &[K],
@@ -4048,10 +4142,28 @@ fn stream_json_list_compressed<K: ApiKind>(
     target_enc: crate::httpcache::ContentEncoding,
     can_identity: bool,
 ) -> ApiResult<Option<(Vec<u8>, crate::httpcache::ContentEncoding)>> {
-    let empty_list = K::new_list(meta.clone(), Vec::new());
+    let erased = ErasedVec::from_typed(items.to_vec());
+    stream_json_list_compressed_erased(
+        crate::erased::kind_ops_of::<K>(),
+        meta,
+        &erased,
+        n,
+        target_enc,
+        can_identity,
+    )
+}
+
+fn stream_json_list_compressed_erased(
+    ops: &KindOps,
+    meta: &ListMeta,
+    items: &ErasedVec,
+    n: Negotiated,
+    target_enc: crate::httpcache::ContentEncoding,
+    can_identity: bool,
+) -> ApiResult<Option<(Vec<u8>, crate::httpcache::ContentEncoding)>> {
     let (prefix_bytes, suffix_bytes): (Vec<u8>, &[u8]) = match n.target {
         Target::Object => {
-            let hdr = encode_msg(&empty_list, WireFormat::Json, false)?;
+            let hdr = (ops.encode_empty_list)(meta.clone(), WireFormat::Json)?;
             if let Some(p) = hdr.strip_suffix(b"]}\n") {
                 (p.to_vec(), b"]}\n")
             } else if let Some(p) = hdr.strip_suffix(b"]}") {
@@ -4061,7 +4173,8 @@ fn stream_json_list_compressed<K: ApiKind>(
             }
         }
         Target::PartialObjectMetadataList => {
-            let hdr = encode_partial_list(&empty_list, WireFormat::Json, n.meta_version)?;
+            let hdr =
+                (ops.encode_empty_partial_list)(meta.clone(), WireFormat::Json, n.meta_version)?;
             if let Some(p) = hdr.strip_suffix(b"null}\n") {
                 let mut out = Vec::with_capacity(p.len() + 1);
                 out.extend_from_slice(p);
@@ -4082,26 +4195,23 @@ fn stream_json_list_compressed<K: ApiKind>(
     let mut sink = ListCompressSink::new(target_enc, can_identity)?;
     sink.write(&prefix_bytes)?;
     let mut staged = STAGE.with(core::cell::Cell::take);
-    for (i, item) in items.iter().enumerate() {
+    let res = items.for_each_item(&mut |i, item| {
         staged.clear();
         if i > 0 {
             staged.push(b',');
         }
         let enc = if is_partial {
-            rk_wire::encode_partial_json(item, n.meta_version, &mut staged)
+            item.encode_partial_json(n.meta_version, &mut staged)
         } else {
-            rk_wire::encode_json(item, &mut staged)
+            item.encode_json(&mut staged)
         };
         if let Err(e) = enc {
-            restage(staged);
             return Err(ApiError::wire(&e));
         }
-        if let Err(e) = sink.write(&staged) {
-            restage(staged);
-            return Err(e);
-        }
-    }
+        sink.write(&staged)
+    });
     restage(staged);
+    res?;
     sink.write(suffix_bytes)?;
     sink.finish().map(Some)
 }
@@ -4109,9 +4219,29 @@ fn stream_json_list_compressed<K: ApiKind>(
 /// Streams a large Protobuf `<Kind>List` or `PartialObjectMetadataList`
 /// directly into [`ListCompressSink`] one item at a time using thread-local
 /// `STAGE`, avoiding materializing the full uncompressed protobuf buffer.
+#[cfg(test)]
 fn stream_protobuf_list_compressed<K: ApiKind>(
     meta: &ListMeta,
     items: &[K],
+    n: Negotiated,
+    target_enc: crate::httpcache::ContentEncoding,
+    can_identity: bool,
+) -> ApiResult<Option<(Vec<u8>, crate::httpcache::ContentEncoding)>> {
+    let erased = ErasedVec::from_typed(items.to_vec());
+    stream_protobuf_list_compressed_erased(
+        crate::erased::kind_ops_of::<K>(),
+        meta,
+        &erased,
+        n,
+        target_enc,
+        can_identity,
+    )
+}
+
+fn stream_protobuf_list_compressed_erased(
+    ops: &KindOps,
+    meta: &ListMeta,
+    items: &ErasedVec,
     n: Negotiated,
     target_enc: crate::httpcache::ContentEncoding,
     can_identity: bool,
@@ -4121,19 +4251,21 @@ fn stream_protobuf_list_compressed<K: ApiKind>(
         Target::Object => {
             let mut item_lens = Vec::with_capacity(items.len());
             let mut body_len = rk_wire::protobuf_len_field_size(1, meta_len);
-            for item in items {
-                let ilen =
-                    rk_wire::encode_protobuf_body_len(item).map_err(|e| ApiError::wire(&e))?;
+            items.for_each_item(&mut |_, item| {
+                let ilen = item
+                    .encode_protobuf_body_len()
+                    .map_err(|e| ApiError::wire(&e))?;
                 body_len = body_len.saturating_add(rk_wire::protobuf_len_field_size(2, ilen));
                 item_lens.push(ilen);
-            }
+                Ok(())
+            })?;
             let mut sink = ListCompressSink::new(target_enc, can_identity)?;
             let mut staged = STAGE.with(core::cell::Cell::take);
             staged.clear();
             rk_wire::write_protobuf_envelope_header(
                 &mut staged,
-                K::DEF.api_version(),
-                K::DEF.list_kind,
+                ops.def.api_version(),
+                ops.def.list_kind,
                 body_len,
             );
             rk_wire::write_protobuf_len_field_prefix(&mut staged, 1, meta_len);
@@ -4145,17 +4277,19 @@ fn stream_protobuf_list_compressed<K: ApiKind>(
                 restage(staged);
                 return Err(e);
             }
-            for (item, ilen) in items.iter().zip(item_lens) {
+            let res = items.for_each_item(&mut |i, item| {
+                let Some(&ilen) = item_lens.get(i) else {
+                    return Ok(());
+                };
                 staged.clear();
                 rk_wire::write_protobuf_len_field_prefix(&mut staged, 2, ilen);
-                if let Err(e) = rk_wire::encode_protobuf_body(item, &mut staged) {
-                    restage(staged);
-                    return Err(ApiError::wire(&e));
-                }
-                if let Err(e) = sink.write(&staged) {
-                    restage(staged);
-                    return Err(e);
-                }
+                item.encode_protobuf_body(&mut staged)
+                    .map_err(|e| ApiError::wire(&e))?;
+                sink.write(&staged)
+            });
+            if let Err(e) = res {
+                restage(staged);
+                return Err(e);
             }
             staged.clear();
             rk_wire::write_protobuf_envelope_trailer(&mut staged);
@@ -4169,7 +4303,7 @@ fn stream_protobuf_list_compressed<K: ApiKind>(
         Target::PartialObjectMetadataList => stream_protobuf_partial_with_meta_iter(
             meta,
             items.len(),
-            items.iter().map(ApiKind::meta),
+            (0..items.len()).filter_map(|i| items.meta_at(i)),
             n.meta_version,
             target_enc,
             can_identity,
@@ -4493,13 +4627,6 @@ pub(crate) fn named_watch_selector(name: &str, q: &QueryOptions<'_>) -> ApiResul
         ));
     }
     Ok(q.field_selector.to_owned())
-}
-
-/// The decoded body's `apiVersion` / `kind`, read in place: `type_meta_mut`
-/// is a plain field accessor (the only way the trait exposes it), so the
-/// object is neither cloned nor changed.
-fn obj_type_meta<K: ApiKind>(obj: &mut K) -> &TypeMeta {
-    obj.type_meta_mut()
 }
 
 #[cfg(test)]
@@ -4941,7 +5068,7 @@ mod tests {
                 },
                 ..rk_api_core::Pod::default()
             };
-            pod.apply_defaults();
+            ApiKind::apply_defaults(&mut pod);
             pipe.create::<rk_api_core::Pod>(ns, pod, &w).await.unwrap();
         }
         // spec.nodeName push-down (cold seed + incremental warm lookup)

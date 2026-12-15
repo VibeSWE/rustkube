@@ -622,7 +622,7 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
     // webhooks / aggregated APIs / port-forwards reach worker pods.
     if crate::node_network::route_only_peer(&config) {
         tasks.spawn(Box::pin(crate::node_network::run(
-            loopback.clone(),
+            NodeClient::Loopback(loopback.clone()),
             crate::node_network::route_only_config(&config),
             bg_signal.clone(),
         )));
@@ -859,15 +859,20 @@ async fn run_controller_manager_term(term: LeaseTerm, args: Arc<ControllerTermAr
         });
     }
 
+    let fenced_runtime = NodeClient::Loopback(fenced.clone());
+
     // Default ServiceAccount controller.
     term_tasks.spawn(run_default_sa_controller(
-        fenced.clone(),
+        fenced_runtime.clone(),
         args.config.automount_default_sa_token,
         term_sig.clone(),
     ));
 
     // DRA ResourceClaim + device taint eviction controllers on one shared informer factory.
-    term_tasks.spawn(run_dra_controllers(fenced.clone(), term_sig.clone()));
+    term_tasks.spawn(run_dra_controllers(
+        fenced_runtime.clone(),
+        term_sig.clone(),
+    ));
 
     // Node lifecycle controller (only when managing a local node or joined agents;
     // skipped in `--disable-agent` control-plane-only mode without agent join so
@@ -884,7 +889,7 @@ async fn run_controller_manager_term(term: LeaseTerm, args: Arc<ControllerTermAr
             NodeHealthOwner::Server
         };
         term_tasks.spawn(run_node_controller_with_join(
-            fenced.clone(),
+            fenced_runtime.clone(),
             local_name,
             crate::node_ipam::SharedIpam::for_config(&args.config),
             args.config.agent_join.as_ref().map(|j| j.node_lease_grace),
@@ -896,7 +901,7 @@ async fn run_controller_manager_term(term: LeaseTerm, args: Arc<ControllerTermAr
 
     if let (Some(ca), Some(csr_cfg)) = (args.csr_ca.clone(), args.config.csr_controller_config()) {
         term_tasks.spawn(run_csr_controller(
-            fenced.clone(),
+            fenced_runtime.clone(),
             ca,
             csr_cfg,
             None,
@@ -907,7 +912,7 @@ async fn run_controller_manager_term(term: LeaseTerm, args: Arc<ControllerTermAr
     // F-113: the term's core manager then runs no EndpointSlice controller.
     if runs_standalone_endpointslice(&args.config) {
         term_tasks.spawn(run_endpointslice_controller(
-            fenced.clone(),
+            fenced_runtime.clone(),
             RequestContext::new(endpointslice_controller_identity())
                 .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER),
             ENDPOINTSLICE_WORKERS,
@@ -916,7 +921,7 @@ async fn run_controller_manager_term(term: LeaseTerm, args: Arc<ControllerTermAr
         ));
     }
 
-    let controllers = TermControllers::start(&args, &fenced, &term).await;
+    let controllers = TermControllers::start(&args, &fenced_runtime, &term).await;
 
     // Wait until this Lease term is revoked, expires, or server shutdown fires.
     term.wait_until_lost().await;
@@ -925,7 +930,7 @@ async fn run_controller_manager_term(term: LeaseTerm, args: Arc<ControllerTermAr
     while term_tasks.join_next().await.is_some() {}
 }
 
-type HaFencedClient = AuditingLoopback<ServerStore>;
+type HaFencedClient = NodeClient;
 
 #[derive(Default)]
 struct TermControllers {

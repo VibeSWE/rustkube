@@ -21,7 +21,8 @@ use tokio::task::JoinSet;
 use crate::clock::{ShutdownController, ShutdownSignal};
 use crate::error::InformerError;
 use crate::informer::{
-    InformerConfig, InformerTransform, SharedIndexInformer, TombstoneFn, default_tombstone,
+    InformerConfig, InformerRuntime, InformerTransform, SharedIndexInformer, TombstoneFn,
+    default_tombstone,
 };
 
 /// Order-independent canonical representation of an [`Identity`] for registry
@@ -97,39 +98,31 @@ type StarterFn<C> = Arc<
         + Send
         + Sync,
 >;
-type SyncWaiterFn =
-    Arc<dyn Fn(u64, ShutdownSignal, Option<ShutdownSignal>) -> RunnerFuture + Send + Sync>;
-type HasSyncedFn = Arc<dyn Fn() -> bool + Send + Sync>;
-type MarkAbortedFn = Arc<dyn Fn(u64, u64) + Send + Sync>;
 
 struct SyncWaiterEntry {
-    waiter: SyncWaiterFn,
+    runtime: Arc<InformerRuntime>,
     min_run_gen: u64,
     epoch_retired: Option<ShutdownSignal>,
 }
 
 struct RegisteredInformer<C> {
     any: Arc<dyn Any + Send + Sync>,
+    runtime: Arc<InformerRuntime>,
     starter: StarterFn<C>,
-    sync_waiter: SyncWaiterFn,
-    has_synced: HasSyncedFn,
-    mark_aborted: MarkAbortedFn,
     start_state: Arc<Mutex<EntryStartState>>,
 }
 
 struct EntrySnapshot<C> {
+    runtime: Arc<InformerRuntime>,
     starter: StarterFn<C>,
-    sync_waiter: SyncWaiterFn,
-    mark_aborted: MarkAbortedFn,
     start_state: Arc<Mutex<EntryStartState>>,
 }
 
 impl<C> RegisteredInformer<C> {
     fn snapshot(&self) -> EntrySnapshot<C> {
         EntrySnapshot {
+            runtime: Arc::clone(&self.runtime),
             starter: Arc::clone(&self.starter),
-            sync_waiter: Arc::clone(&self.sync_waiter),
-            mark_aborted: Arc::clone(&self.mark_aborted),
             start_state: Arc::clone(&self.start_state),
         }
     }
@@ -139,7 +132,7 @@ struct OwnedEntry {
     start_state: Arc<Mutex<EntryStartState>>,
     factory_id: u64,
     epoch: u64,
-    mark_aborted: MarkAbortedFn,
+    runtime: Arc<InformerRuntime>,
 }
 
 impl Drop for OwnedEntry {
@@ -155,7 +148,8 @@ impl Drop for OwnedEntry {
                 // entry can never observe the retiring owner as non-aborted active.
                 // Never mutate `SyncPhase` directly — the informer's own `RunGuard`
                 // handles that atomically under `run_state`, and only if it owned the run.
-                (self.mark_aborted)(self.factory_id, self.epoch);
+                self.runtime
+                    .mark_factory_epoch_aborted(self.factory_id, self.epoch);
                 st.epoch = 0;
                 st.min_run_gen = 0;
                 st.epoch_retired.take()
@@ -200,11 +194,11 @@ impl<C> SharedInformerFactory<C> {
     /// `true` if every registered informer has completed initial cache sync.
     #[must_use]
     pub fn all_synced(&self) -> bool {
-        let checks: Vec<HasSyncedFn> = {
+        let runtimes: Vec<Arc<InformerRuntime>> = {
             let guard = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.values().map(|e| Arc::clone(&e.has_synced)).collect()
+            guard.values().map(|e| Arc::clone(&e.runtime)).collect()
         };
-        checks.iter().all(|f| f())
+        runtimes.iter().all(|rt| rt.has_synced())
     }
 
     /// Signals all informers started by this factory to shut down cleanly.
@@ -384,7 +378,7 @@ impl<C: RkClient + Clone + 'static> SharedInformerFactory<C> {
             };
             if let Some((min_run_gen, epoch_retired)) = already_started {
                 sync_waiters.push(SyncWaiterEntry {
-                    waiter: entry.sync_waiter,
+                    runtime: entry.runtime,
                     min_run_gen,
                     epoch_retired,
                 });
@@ -434,7 +428,7 @@ impl<C: RkClient + Clone + 'static> SharedInformerFactory<C> {
                 Ok((fut, min_run_gen, epoch_retired)) => {
                     to_start.push(fut);
                     sync_waiters.push(SyncWaiterEntry {
-                        waiter: entry.sync_waiter,
+                        runtime: Arc::clone(&entry.runtime),
                         min_run_gen,
                         epoch_retired,
                     });
@@ -442,14 +436,14 @@ impl<C: RkClient + Clone + 'static> SharedInformerFactory<C> {
                         start_state: entry.start_state,
                         factory_id: self.factory_id,
                         epoch,
-                        mark_aborted: entry.mark_aborted,
+                        runtime: entry.runtime,
                     });
                 }
                 Err((unused_client, min_run_gen, epoch_retired)) => {
                     // Drop `unused_client` outside every lock.
                     drop(unused_client);
                     sync_waiters.push(SyncWaiterEntry {
-                        waiter: entry.sync_waiter,
+                        runtime: entry.runtime,
                         min_run_gen,
                         epoch_retired,
                     });
@@ -478,13 +472,9 @@ where
     C: RkClient + Clone + 'static,
     T: ResourceObject,
 {
-    let aborted_handle = informer.clone();
-    let mark_aborted: MarkAbortedFn = Arc::new(move |factory_id, epoch| {
-        aborted_handle.mark_factory_epoch_aborted(factory_id, epoch);
-    });
-
+    let runtime = Arc::clone(informer.runtime());
     let run_handle = informer.clone();
-    let run_mark_aborted = Arc::clone(&mark_aborted);
+    let run_runtime = Arc::clone(&runtime);
     let starter: StarterFn<C> = Arc::new(
         move |client: C,
               signal: ShutdownSignal,
@@ -492,7 +482,7 @@ where
               factory_id: u64,
               epoch: u64| {
             let inf = run_handle.clone();
-            let prepared = inf.prepare_factory_run(factory_id, epoch);
+            let prepared = run_runtime.prepare_factory_run(factory_id, epoch);
             let min_run_gen = match &prepared {
                 crate::informer::PreparedFactoryRun::Acquired { min_run_gen, .. }
                 | crate::informer::PreparedFactoryRun::WaitForAborted { min_run_gen } => {
@@ -504,7 +494,7 @@ where
                 start_state,
                 factory_id,
                 epoch,
-                mark_aborted: Arc::clone(&run_mark_aborted),
+                runtime: Arc::clone(&run_runtime),
             };
             let fut: RunnerFuture = Box::pin(async move {
                 let _entry_guard = entry_guard;
@@ -515,26 +505,10 @@ where
         },
     );
 
-    let wait_handle = informer.clone();
-    let sync_waiter: SyncWaiterFn = Arc::new(
-        move |min_run_gen: u64, cancel: ShutdownSignal, epoch_retired: Option<ShutdownSignal>| {
-            let inf = wait_handle.clone();
-            Box::pin(async move {
-                inf.wait_for_sync_from_run(min_run_gen, cancel, epoch_retired)
-                    .await
-            })
-        },
-    );
-
-    let synced_handle = informer.clone();
-    let has_synced: HasSyncedFn = Arc::new(move || synced_handle.has_synced());
-
     RegisteredInformer {
         any: Arc::new(informer),
+        runtime,
         starter,
-        sync_waiter,
-        has_synced,
-        mark_aborted,
         start_state: Arc::new(Mutex::new(EntryStartState::default())),
     }
 }
@@ -584,12 +558,14 @@ impl FactoryHandle {
     /// initial cache sync (or returns the first cancellation error).
     pub async fn wait_for_cache_sync(&self) -> Result<(), InformerError> {
         for entry in &self.sync_waiters {
-            (entry.waiter)(
-                entry.min_run_gen,
-                self.sync_cancel.clone(),
-                entry.epoch_retired.clone(),
-            )
-            .await?;
+            entry
+                .runtime
+                .wait_for_sync_from_run(
+                    entry.min_run_gen,
+                    self.sync_cancel.clone(),
+                    entry.epoch_retired.clone(),
+                )
+                .await?;
         }
         Ok(())
     }

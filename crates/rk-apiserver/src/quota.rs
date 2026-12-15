@@ -190,19 +190,22 @@ pub(crate) struct ChargeReq<'a> {
     pub(crate) bump_gen: bool,
 }
 
-/// Whether usage of `K` can change on an update (everything else only
+/// Whether usage of `def` can change on an update (everything else only
 /// charges object counts, which updates never change).
-fn usage_on_update<K: ApiKind>() -> bool {
+const fn usage_on_update_def(def: &registry::ResourceDef) -> bool {
     matches!(
-        K::DEF.id,
+        def.id,
         ResourceId::Pods | ResourceId::Services | ResourceId::PersistentVolumeClaims
     )
 }
 
 /// The admission view of `obj` that quota evaluation needs (counted kinds
 /// only need their identity).
-fn quota_view<K: ApiKind>(obj: &K) -> AdmissionObject {
-    if usage_on_update::<K>() {
+fn quota_view_erased(
+    def: &registry::ResourceDef,
+    obj: &dyn crate::erased::DynApiObj,
+) -> AdmissionObject {
+    if usage_on_update_def(def) {
         obj.to_admission()
     } else {
         AdmissionObject::other(ObjectMeta::default())
@@ -303,28 +306,29 @@ impl<S: KvStore> ApiPipeline<S> {
     }
 
     /// Evaluates the write of `new` over `old` (`None` = created /
-    /// removed) of a built-in `K` against the quotas of `r.ns`: the
+    /// removed) of a built-in kind against the quotas of `r.ns`: the
     /// conditional quota `Put`s and generation fence to commit atomically
     /// with the object, or the `403`.
-    pub(crate) async fn quota_charge<K: ApiKind>(
+    pub(crate) async fn quota_charge_erased(
         &self,
+        def: &'static registry::ResourceDef,
         r: &ChargeReq<'_>,
-        new: Option<&K>,
-        old: Option<&K>,
+        new: Option<&dyn crate::erased::DynApiObj>,
+        old: Option<&dyn crate::erased::DynApiObj>,
     ) -> ApiResult<QuotaCharge<'_>> {
-        if !self.quota_enabled() || r.ns.is_empty() || !K::DEF.namespaced {
+        if !self.quota_enabled() || r.ns.is_empty() || !def.namespaced {
             return Ok(QuotaCharge::none());
         }
         let update = new.is_some() && old.is_some();
-        if update && !usage_on_update::<K>() && !r.bump_gen {
+        if update && !usage_on_update_def(def) && !r.bump_gen {
             return Ok(QuotaCharge::none());
         }
-        let new_view = new.map(quota_view);
-        let old_view = old.map(quota_view);
+        let new_view = new.map(|o| quota_view_erased(def, o));
+        let old_view = old.map(|o| quota_view_erased(def, o));
         self.quota_charge_raw(
             r,
-            K::DEF.group,
-            K::DEF.resource,
+            def.group,
+            def.resource,
             new_view.as_ref(),
             old_view.as_ref(),
         )

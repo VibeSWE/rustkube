@@ -348,10 +348,131 @@ fn foreign_well_known(kind: Kind) -> WireError {
     )
 }
 
+/// Object-safe bridge letting the `opt-level = 3` JSON encoder/decoder run as
+/// one shared non-generic implementation instead of monomorphizing ~500 copies
+/// across generated `rk-api-*` message types. Zero heap allocation: callers
+/// pass `&dyn DynJsonMsg` / `&mut dyn DynJsonMsg` on the stack.
+trait DynJsonMsg {
+    fn msg_id(&self) -> MsgId;
+    fn msg_schema(&self) -> Option<Schema>;
+    fn field_count(&self) -> u8;
+    fn visit_read(&self, idx: u8, op: &mut JsonReadOp<'_, '_>);
+    fn visit_write(&mut self, idx: u8, op: &mut JsonWriteOp<'_, '_, '_>);
+    fn decode_union_top(
+        &mut self,
+        r: Reader<'_>,
+        union: u8,
+        warnings: &mut Vec<String>,
+    ) -> Result<(), WireError>;
+    fn decode_union_nested(&mut self, r: &mut Reader<'_>, union: u8);
+}
+
+enum JsonReadOp<'w, 'o> {
+    Field(FieldWriter<'w, 'o>),
+    Direct(&'w mut JsonWriter<'o>),
+    UnionPresent(&'w mut bool),
+    Zero(&'w mut bool),
+}
+
+impl FieldVisitor for JsonReadOp<'_, '_> {
+    fn field<T: Value>(&mut self, idx: u8, value: &T) {
+        match self {
+            Self::Field(fw) => fw.field(idx, value),
+            Self::Direct(w) => value.accept(*w),
+            Self::UnionPresent(present) => {
+                let mut probe = UnionFieldPresent(**present);
+                value.accept(&mut probe);
+                **present = probe.0;
+            }
+            Self::Zero(zero) => {
+                if **zero {
+                    let mut z = ZeroCheck { zero: true };
+                    value.accept(&mut z);
+                    **zero = z.zero;
+                }
+            }
+        }
+    }
+}
+
+enum JsonWriteOp<'op, 'p, 'a> {
+    Read(&'op mut Reader<'a>),
+    Probe(&'op mut InlineProbe<'p, 'a>),
+    SetBoolTrue,
+}
+
+impl FieldVisitorMut for JsonWriteOp<'_, '_, '_> {
+    fn field<T: Value + Default>(&mut self, idx: u8, value: &mut T) {
+        match self {
+            Self::Read(r) => value.accept_mut(*r),
+            Self::Probe(p) => {
+                let _ = idx;
+                value.accept_mut(*p);
+            }
+            Self::SetBoolTrue => value.accept_mut(&mut SetBoolTrue),
+        }
+    }
+}
+
+impl<M: Message> DynJsonMsg for M {
+    #[inline]
+    fn msg_id(&self) -> MsgId {
+        M::MSG
+    }
+
+    #[inline]
+    fn msg_schema(&self) -> Option<Schema> {
+        M::schema()
+    }
+
+    #[inline]
+    fn field_count(&self) -> u8 {
+        M::FIELD_COUNT
+    }
+
+    fn visit_read(&self, idx: u8, op: &mut JsonReadOp<'_, '_>) {
+        self.visit_field(idx, op);
+    }
+
+    fn visit_write(&mut self, idx: u8, op: &mut JsonWriteOp<'_, '_, '_>) {
+        self.visit_field_mut(idx, op);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decode_union_top(
+        &mut self,
+        mut r: Reader<'_>,
+        union: u8,
+        warnings: &mut Vec<String>,
+    ) -> Result<(), WireError> {
+        let mut tmp = M::default();
+        let ok = read_json_union_into_dyn(&mut r, &mut tmp, union);
+        r.finish(warnings)?;
+        if ok {
+            *self = tmp;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decode_union_nested(&mut self, r: &mut Reader<'_>, union: u8) {
+        let mut tmp = M::default();
+        if read_json_union_into_dyn(r, &mut tmp, union) && r.expect_enclosing_delimiter() {
+            *self = tmp;
+        }
+    }
+}
+
 /// `json.Marshal(m)` (no trailing newline) appended to `out`.
 pub fn encode_json<M: Message>(m: &M, out: &mut Vec<u8>) -> Result<(), WireError> {
+    encode_json_dyn(m, out)
+}
+
+fn encode_json_dyn(m: &dyn DynJsonMsg, out: &mut Vec<u8>) -> Result<(), WireError> {
     let mut w = JsonWriter::new(out);
-    write_message(&mut w, m);
+    write_message_dyn(&mut w, m);
     w.finish()
 }
 
@@ -362,48 +483,45 @@ pub fn encode_json_pretty<M: Message>(
     out: &mut Vec<u8>,
     tmp: &mut ScratchBuf,
 ) -> Result<(), WireError> {
+    encode_json_pretty_dyn(m, out, tmp)
+}
+
+fn encode_json_pretty_dyn(
+    m: &dyn DynJsonMsg,
+    out: &mut Vec<u8>,
+    tmp: &mut ScratchBuf,
+) -> Result<(), WireError> {
     tmp.reset();
-    encode_json(m, tmp.as_mut_vec())?;
+    encode_json_dyn(m, tmp.as_mut_vec())?;
     indent_json(tmp.as_slice(), out);
     Ok(())
 }
 
-pub(crate) fn write_message<M: Message>(w: &mut JsonWriter<'_>, m: &M) {
-    let Some(schema) = M::schema() else {
-        w.fail(no_schema(M::MSG));
+fn write_message_dyn(w: &mut JsonWriter<'_>, m: &dyn DynJsonMsg) {
+    let Some(schema) = m.msg_schema() else {
+        w.fail(no_schema(m.msg_id()));
         return;
     };
     let union = schema.flags & MSG_JSON_UNION_MASK;
     if union != 0 {
-        write_json_union(w, m, union);
+        write_json_union_dyn(w, m, union);
         return;
     }
     w.out.push(b'{');
     let mut first = true;
-    let mut fw = FieldWriter {
+    let mut op = JsonReadOp::Field(FieldWriter {
         w,
         schema,
         first: &mut first,
-    };
-    m.visit_fields(&mut fw);
+    });
+    let count = m.field_count();
+    for idx in 0..count {
+        m.visit_read(idx, &mut op);
+    }
     w.out.push(b'}');
 }
 
-struct DirectWriter<'w, 'o>(&'w mut JsonWriter<'o>);
-
-impl FieldVisitor for DirectWriter<'_, '_> {
-    fn field<T: Value>(&mut self, _idx: u8, value: &T) {
-        value.accept(self.0);
-    }
-}
-
 struct UnionFieldPresent(bool);
-
-impl FieldVisitor for UnionFieldPresent {
-    fn field<T: Value>(&mut self, _idx: u8, value: &T) {
-        value.accept(self);
-    }
-}
 
 impl ValueVisitor for UnionFieldPresent {
     fn bool(&mut self, v: bool) {
@@ -429,29 +547,34 @@ impl ValueVisitor for UnionFieldPresent {
     }
 }
 
-fn write_json_union<M: Message>(w: &mut JsonWriter<'_>, m: &M, union: u8) {
-    let mut second_present = UnionFieldPresent(false);
-    m.visit_field(1, &mut second_present);
-    let mut dw = DirectWriter(w);
+#[cold]
+#[inline(never)]
+fn write_json_union_dyn(w: &mut JsonWriter<'_>, m: &dyn DynJsonMsg, union: u8) {
+    let mut second_present = false;
+    m.visit_read(1, &mut JsonReadOp::UnionPresent(&mut second_present));
+    let mut op = JsonReadOp::Direct(w);
     match union {
         MSG_JSON_SCHEMA_OR_BOOL | MSG_JSON_SCHEMA_OR_ARRAY | MSG_JSON_SCHEMA_OR_STRING_ARRAY => {
-            if second_present.0 {
-                m.visit_field(1, &mut dw);
+            if second_present {
+                m.visit_read(1, &mut op);
             } else {
-                m.visit_field(0, &mut dw);
+                m.visit_read(0, &mut op);
             }
         }
         _ => {}
     }
 }
 
-fn write_fields<M: Message>(w: &mut JsonWriter<'_>, m: &M, first: &mut bool) {
-    let Some(schema) = M::schema() else {
-        w.fail(no_schema(M::MSG));
+fn write_fields_dyn(w: &mut JsonWriter<'_>, m: &dyn DynJsonMsg, first: &mut bool) {
+    let Some(schema) = m.msg_schema() else {
+        w.fail(no_schema(m.msg_id()));
         return;
     };
-    let mut fw = FieldWriter { w, schema, first };
-    m.visit_fields(&mut fw);
+    let mut op = JsonReadOp::Field(FieldWriter { w, schema, first });
+    let count = m.field_count();
+    for idx in 0..count {
+        m.visit_read(idx, &mut op);
+    }
 }
 
 /// Writes `,"name":` (comma unless first).
@@ -512,7 +635,7 @@ impl ValueVisitor for InlineWriter<'_, '_> {
     fn bytes(&mut self, _: &[u8]) {}
     fn well_known<W: WellKnown>(&mut self, _: &W) {}
     fn message<M: Message>(&mut self, v: &M) {
-        write_fields(self.w, v, self.first);
+        write_fields_dyn(self.w, v, self.first);
     }
     fn option<T: Value + Default>(&mut self, v: Option<&T>) {
         if let Some(v) = v {
@@ -582,7 +705,7 @@ impl ValueVisitor for Emptiness {
             self.mode & E_ZERO != 0 && WellKnownRef::of(v).is_some_and(|r| r.codec().is_zero());
     }
     fn message<M: Message>(&mut self, v: &M) {
-        self.empty = self.mode & E_ZERO != 0 && is_zero(v);
+        self.empty = self.mode & E_ZERO != 0 && is_zero_dyn(v);
     }
     fn option<T: Value + Default>(&mut self, v: Option<&T>) {
         match v {
@@ -600,22 +723,20 @@ impl ValueVisitor for Emptiness {
 }
 
 /// Go `reflect.Value.IsZero` over a message.
-fn is_zero<M: Message>(m: &M) -> bool {
-    let mut z = ZeroCheck { zero: true };
-    m.visit_fields(&mut z);
-    z.zero
+fn is_zero_dyn(m: &dyn DynJsonMsg) -> bool {
+    let mut zero = true;
+    let count = m.field_count();
+    for idx in 0..count {
+        m.visit_read(idx, &mut JsonReadOp::Zero(&mut zero));
+        if !zero {
+            break;
+        }
+    }
+    zero
 }
 
 struct ZeroCheck {
     zero: bool,
-}
-
-impl FieldVisitor for ZeroCheck {
-    fn field<T: Value>(&mut self, _idx: u8, value: &T) {
-        if self.zero {
-            value.accept(self);
-        }
-    }
 }
 
 impl ValueVisitor for ZeroCheck {
@@ -647,7 +768,9 @@ impl ValueVisitor for ZeroCheck {
         self.zero &= WellKnownRef::of(v).is_some_and(|r| r.codec().is_zero());
     }
     fn message<M: Message>(&mut self, v: &M) {
-        v.visit_fields(self);
+        if self.zero {
+            self.zero = is_zero_dyn(v);
+        }
     }
     fn option<T: Value + Default>(&mut self, v: Option<&T>) {
         self.zero &= v.is_none();
@@ -706,7 +829,7 @@ impl ValueVisitor for JsonWriter<'_> {
         }
     }
     fn message<M: Message>(&mut self, v: &M) {
-        write_message(self, v);
+        write_message_dyn(self, v);
     }
     fn option<T: Value + Default>(&mut self, v: Option<&T>) {
         match v {
@@ -1286,17 +1409,21 @@ pub fn decode_json_into<M: Message>(
     m: &mut M,
     warnings: &mut Vec<String>,
 ) -> Result<(), WireError> {
+    decode_json_into_dyn(raw, opts, m, warnings)
+}
+
+fn decode_json_into_dyn(
+    raw: &[u8],
+    opts: &DecodeOptions,
+    m: &mut dyn DynJsonMsg,
+    warnings: &mut Vec<String>,
+) -> Result<(), WireError> {
     let mut r = Reader::new(raw, opts)?;
-    let union = M::schema().map_or(0, |s| s.flags & MSG_JSON_UNION_MASK);
+    let union = m.msg_schema().map_or(0, |s| s.flags & MSG_JSON_UNION_MASK);
     if union != 0 {
-        let tmp = read_json_union_value(&mut r, union);
-        r.finish(warnings)?;
-        if let Some(tmp) = tmp {
-            *m = tmp;
-        }
-        return Ok(());
+        return m.decode_union_top(r, union, warnings);
     }
-    read_message(&mut r, m);
+    read_message_dyn(&mut r, m);
     r.finish(warnings)
 }
 
@@ -1875,18 +2002,14 @@ fn inline_fields(schema: &Schema) -> impl Iterator<Item = usize> + '_ {
         .map(|(i, _)| i)
 }
 
-pub(crate) fn read_message<M: Message>(r: &mut Reader<'_>, m: &mut M) {
-    let Some(schema) = M::schema() else {
-        r.fail(no_schema(M::MSG));
+fn read_message_dyn(r: &mut Reader<'_>, m: &mut dyn DynJsonMsg) {
+    let Some(schema) = m.msg_schema() else {
+        r.fail(no_schema(m.msg_id()));
         return;
     };
     let union = schema.flags & MSG_JSON_UNION_MASK;
     if union != 0 {
-        if let Some(tmp) = read_json_union_value(r, union) {
-            if r.expect_enclosing_delimiter() {
-                *m = tmp;
-            }
-        }
+        m.decode_union_nested(r, union);
         return;
     }
     if r.take_null() {
@@ -1905,7 +2028,7 @@ pub(crate) fn read_message<M: Message>(r: &mut Reader<'_>, m: &mut M) {
     let mut first = true;
     let mut hint = 0_usize;
     while let Some(tok) = r.next_member(&mut first) {
-        read_member(r, m, &schema, tok, &mut seen, &mut hint);
+        read_member_dyn(r, m, &schema, tok, &mut seen, &mut hint);
         if !r.ok() {
             break;
         }
@@ -1913,9 +2036,9 @@ pub(crate) fn read_message<M: Message>(r: &mut Reader<'_>, m: &mut M) {
     r.seen_overflow.truncate(seen.overflow_base);
 }
 
-fn read_member<M: Message>(
+fn read_member_dyn(
     r: &mut Reader<'_>,
-    m: &mut M,
+    m: &mut dyn DynJsonMsg,
     schema: &Schema,
     tok: (usize, usize),
     seen: &mut Seen,
@@ -1927,7 +2050,7 @@ fn read_member<M: Message>(
         if seen.direct(idx) {
             r.issue("duplicate", tok);
         }
-        decode_field(r, m, idx, schema.json_name(idx).unwrap_or(""));
+        decode_field_dyn(r, m, idx, schema.json_name(idx).unwrap_or(""));
         return;
     }
     for idx in inline_fields(schema) {
@@ -1939,7 +2062,10 @@ fn read_member<M: Message>(
             found: false,
             case_insensitive: false,
         };
-        m.visit_field_mut(u8::try_from(idx).unwrap_or(u8::MAX), &mut probe);
+        m.visit_write(
+            u8::try_from(idx).unwrap_or(u8::MAX),
+            &mut JsonWriteOp::Probe(&mut probe),
+        );
         if probe.found || !r.ok() {
             return;
         }
@@ -1949,7 +2075,7 @@ fn read_member<M: Message>(
             if seen.direct(idx) {
                 r.issue("duplicate", tok);
             }
-            decode_field(r, m, idx, schema.json_name(idx).unwrap_or(""));
+            decode_field_dyn(r, m, idx, schema.json_name(idx).unwrap_or(""));
             return;
         }
         for idx in inline_fields(schema) {
@@ -1961,7 +2087,10 @@ fn read_member<M: Message>(
                 found: false,
                 case_insensitive: true,
             };
-            m.visit_field_mut(u8::try_from(idx).unwrap_or(u8::MAX), &mut probe);
+            m.visit_write(
+                u8::try_from(idx).unwrap_or(u8::MAX),
+                &mut JsonWriteOp::Probe(&mut probe),
+            );
             if probe.found || !r.ok() {
                 return;
             }
@@ -1970,9 +2099,12 @@ fn read_member<M: Message>(
     r.unknown_field(tok);
 }
 
-fn decode_field<M: Message>(r: &mut Reader<'_>, m: &mut M, idx: usize, name: &'static str) {
+fn decode_field_dyn(r: &mut Reader<'_>, m: &mut dyn DynJsonMsg, idx: usize, name: &'static str) {
     r.path.push(Seg::Name(name));
-    m.visit_field_mut(u8::try_from(idx).unwrap_or(u8::MAX), r);
+    m.visit_write(
+        u8::try_from(idx).unwrap_or(u8::MAX),
+        &mut JsonWriteOp::Read(r),
+    );
     if r.ok() {
         let _ = r.expect_enclosing_delimiter();
     }
@@ -1991,9 +2123,38 @@ struct InlineProbe<'p, 'a> {
     case_insensitive: bool,
 }
 
-impl FieldVisitorMut for InlineProbe<'_, '_> {
-    fn field<T: Value + Default>(&mut self, _idx: u8, value: &mut T) {
-        value.accept_mut(self);
+impl InlineProbe<'_, '_> {
+    fn probe_msg_dyn(&mut self, v: &mut dyn DynJsonMsg) {
+        let Some(schema) = v.msg_schema() else {
+            return;
+        };
+        let hit = if self.case_insensitive {
+            find_field_case_insensitive(&schema, self.r.key_bytes(self.tok))
+        } else {
+            find_field(&schema, self.r.key_bytes(self.tok))
+        };
+        if let Some(idx) = hit {
+            self.found = true;
+            if self.seen.inline(&mut self.r.seen_overflow, v.msg_id(), idx) {
+                self.r.issue("duplicate", self.tok);
+            }
+            decode_field_dyn(self.r, v, idx, schema.json_name(idx).unwrap_or(""));
+            return;
+        }
+        if self.depth >= MAX_INLINE_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        for idx in inline_fields(&schema) {
+            v.visit_write(
+                u8::try_from(idx).unwrap_or(u8::MAX),
+                &mut JsonWriteOp::Probe(self),
+            );
+            if self.found || !self.r.ok() {
+                break;
+            }
+        }
+        self.depth -= 1;
     }
 }
 
@@ -2008,33 +2169,7 @@ impl ValueVisitorMut for InlineProbe<'_, '_> {
     fn bytes(&mut self, _: &mut Vec<u8>) {}
     fn well_known<W: WellKnown>(&mut self, _: &mut W) {}
     fn message<M: Message>(&mut self, v: &mut M) {
-        let Some(schema) = M::schema() else {
-            return;
-        };
-        let hit = if self.case_insensitive {
-            find_field_case_insensitive(&schema, self.r.key_bytes(self.tok))
-        } else {
-            find_field(&schema, self.r.key_bytes(self.tok))
-        };
-        if let Some(idx) = hit {
-            self.found = true;
-            if self.seen.inline(&mut self.r.seen_overflow, M::MSG, idx) {
-                self.r.issue("duplicate", self.tok);
-            }
-            decode_field(self.r, v, idx, schema.json_name(idx).unwrap_or(""));
-            return;
-        }
-        if self.depth >= MAX_INLINE_DEPTH {
-            return;
-        }
-        self.depth += 1;
-        for idx in inline_fields(&schema) {
-            v.visit_field_mut(u8::try_from(idx).unwrap_or(u8::MAX), self);
-            if self.found || !self.r.ok() {
-                break;
-            }
-        }
-        self.depth -= 1;
+        self.probe_msg_dyn(v);
     }
     fn option<T: Value + Default>(&mut self, v: &mut Option<T>) {
         if let Some(inner) = v.as_mut() {
@@ -2052,12 +2187,6 @@ impl ValueVisitorMut for InlineProbe<'_, '_> {
     }
     fn list<T: Value + Default>(&mut self, _: &mut Vec<T>) {}
     fn map<T: Value + Default>(&mut self, _: &mut BTreeMap<String, T>) {}
-}
-
-impl FieldVisitorMut for Reader<'_> {
-    fn field<T: Value + Default>(&mut self, _idx: u8, value: &mut T) {
-        value.accept_mut(self);
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -2103,13 +2232,11 @@ impl ValueVisitor for SimpleElemProbe {
     fn map<T: Value + Default>(&mut self, _: &BTreeMap<String, T>) {}
 }
 
+/// Resets a warmed simple scalar or `String` list slot in place for zero-alloc
+/// reuse. Only ever invoked after [`SimpleElemProbe`] confirms `T` is a scalar
+/// or `String`, so non-scalar arms are unreachable no-ops (avoiding recursive
+/// monomorphization across generated message types).
 struct ResetForReuse;
-
-impl FieldVisitorMut for ResetForReuse {
-    fn field<T: Value + Default>(&mut self, _idx: u8, value: &mut T) {
-        value.accept_mut(self);
-    }
-}
 
 impl ValueVisitorMut for ResetForReuse {
     fn bool(&mut self, v: &mut bool) {
@@ -2133,35 +2260,15 @@ impl ValueVisitorMut for ResetForReuse {
     fn string(&mut self, v: &mut String) {
         v.clear();
     }
-    fn bytes(&mut self, v: &mut Vec<u8>) {
-        v.clear();
-    }
-    fn well_known<W: WellKnown>(&mut self, v: &mut W) {
-        *v = W::default();
-    }
-    fn message<M: Message>(&mut self, v: &mut M) {
-        for idx in 0..M::FIELD_COUNT {
-            v.visit_field_mut(idx, self);
-        }
-    }
-    fn option<T: Value + Default>(&mut self, v: &mut Option<T>) {
-        *v = None;
-    }
-    fn list<T: Value + Default>(&mut self, v: &mut Vec<T>) {
-        v.clear();
-    }
-    fn map<T: Value + Default>(&mut self, v: &mut BTreeMap<String, T>) {
-        v.clear();
-    }
+    fn bytes(&mut self, _: &mut Vec<u8>) {}
+    fn well_known<W: WellKnown>(&mut self, _: &mut W) {}
+    fn message<M: Message>(&mut self, _: &mut M) {}
+    fn option<T: Value + Default>(&mut self, _: &mut Option<T>) {}
+    fn list<T: Value + Default>(&mut self, _: &mut Vec<T>) {}
+    fn map<T: Value + Default>(&mut self, _: &mut BTreeMap<String, T>) {}
 }
 
 struct SetBoolTrue;
-
-impl FieldVisitorMut for SetBoolTrue {
-    fn field<T: Value + Default>(&mut self, _idx: u8, value: &mut T) {
-        value.accept_mut(self);
-    }
-}
 
 impl ValueVisitorMut for SetBoolTrue {
     fn bool(&mut self, v: &mut bool) {
@@ -2181,26 +2288,27 @@ impl ValueVisitorMut for SetBoolTrue {
     fn map<T: Value + Default>(&mut self, _: &mut BTreeMap<String, T>) {}
 }
 
-fn read_json_union_value<M: Message>(r: &mut Reader<'_>, union: u8) -> Option<M> {
+#[cold]
+#[inline(never)]
+fn read_json_union_into_dyn(r: &mut Reader<'_>, tmp: &mut dyn DynJsonMsg, union: u8) -> bool {
     // Match upstream `apiextensions/v1/marshal.go`:
-    // 1. Decode into a fresh temporary and return it ONLY on success so callers
+    // 1. Decode into a fresh temporary and return true ONLY on success so callers
     //    (including top-level `decode_json_into`, which defers `*m = tmp` until
     //    `r.finish()` succeeds) preserve `*m` on any error or trailing token.
     // 2. Inner schema/array branches use ordinary case-sensitive `json.Unmarshal`
     //    (accepting unknown/duplicate keys silently without triggering enclosing
     //    `Strict`/`Warn` field diagnostics), while still sharing the enclosing
     //    depth and decoded-element/memory `Budget`.
-    let mut tmp = M::default();
     let saved_validation = r.validation;
     r.validation = FieldValidation::Ignore;
     match union {
         MSG_JSON_SCHEMA_OR_BOOL => match r.peek() {
             Some(b'{') => {
-                tmp.visit_field_mut(0, &mut SetBoolTrue);
-                tmp.visit_field_mut(1, r);
+                tmp.visit_write(0, &mut JsonWriteOp::SetBoolTrue);
+                tmp.visit_write(1, &mut JsonWriteOp::Read(r));
             }
             Some(b't' | b'f') => {
-                tmp.visit_field_mut(0, r);
+                tmp.visit_write(0, &mut JsonWriteOp::Read(r));
             }
             _ => r.fail(err_at(
                 WireErrorKind::Json,
@@ -2210,10 +2318,10 @@ fn read_json_union_value<M: Message>(r: &mut Reader<'_>, union: u8) -> Option<M>
         },
         MSG_JSON_SCHEMA_OR_ARRAY | MSG_JSON_SCHEMA_OR_STRING_ARRAY => match r.peek() {
             Some(b'{') => {
-                tmp.visit_field_mut(0, r);
+                tmp.visit_write(0, &mut JsonWriteOp::Read(r));
             }
             Some(b'[') => {
-                tmp.visit_field_mut(1, r);
+                tmp.visit_write(1, &mut JsonWriteOp::Read(r));
             }
             _ => {
                 let _ = r.value_span();
@@ -2222,7 +2330,27 @@ fn read_json_union_value<M: Message>(r: &mut Reader<'_>, union: u8) -> Option<M>
         _ => {}
     }
     r.validation = saved_validation;
-    r.ok().then_some(tmp)
+    r.ok()
+}
+
+impl Reader<'_> {
+    fn prevalidate_simple_list(&mut self, kind: SimpleElemKind, elem_size: usize) -> bool {
+        let mut pre_idx = 0usize;
+        let mut pre_first = true;
+        while self.next_elem(&mut pre_first) {
+            if !self.charge(elem_size) {
+                return false;
+            }
+            self.path.push(Seg::Index(pre_idx));
+            self.validate_simple_elem(kind);
+            self.path.pop();
+            if !self.ok() {
+                return false;
+            }
+            pre_idx += 1;
+        }
+        self.ok() && self.expect_enclosing_delimiter()
+    }
 }
 
 impl ValueVisitorMut for Reader<'_> {
@@ -2377,7 +2505,7 @@ impl ValueVisitorMut for Reader<'_> {
         }
     }
     fn message<M: Message>(&mut self, v: &mut M) {
-        read_message(self, v);
+        read_message_dyn(self, v);
     }
     fn option<T: Value + Default>(&mut self, v: &mut Option<T>) {
         if self.take_null() {
@@ -2416,21 +2544,7 @@ impl ValueVisitorMut for Reader<'_> {
                 // slot in `v`. Any error leaves `v` completely untouched.
                 let saved_i = self.i;
                 let saved_depth = self.depth;
-                let mut pre_idx = 0usize;
-                let mut pre_first = true;
-                while self.next_elem(&mut pre_first) {
-                    if !self.charge(core::mem::size_of::<T>()) {
-                        return;
-                    }
-                    self.path.push(Seg::Index(pre_idx));
-                    self.validate_simple_elem(kind);
-                    self.path.pop();
-                    if !self.ok() {
-                        return;
-                    }
-                    pre_idx += 1;
-                }
-                if !self.ok() || !self.expect_enclosing_delimiter() {
+                if !self.prevalidate_simple_list(kind, core::mem::size_of::<T>()) {
                     return;
                 }
                 // Replay into `v` reusing warmed element storage with 0 allocs;

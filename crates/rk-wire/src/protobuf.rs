@@ -25,8 +25,8 @@ use std::any::Any;
 use std::collections::BTreeMap;
 
 use rk_api_meta::schema::{
-    FieldDesc, FieldVisitor, FieldVisitorMut, INLINE, Kind, MSG_JSON_ONLY, Message, PROTO_WRAPPED,
-    Schema, Value, ValueVisitor, ValueVisitorMut, WellKnown,
+    FieldDesc, FieldVisitor, FieldVisitorMut, INLINE, Kind, MSG_JSON_ONLY, Message, MsgId,
+    PROTO_WRAPPED, Schema, Value, ValueVisitor, ValueVisitorMut, WellKnown,
 };
 use rk_api_meta::{PartialObjectMetadataList, TypeMeta};
 use rk_api_meta::{WellKnownMut, WellKnownRef};
@@ -251,12 +251,71 @@ fn json_only(name: &str) -> WireError {
     )
 }
 
-fn proto_schema<M: Message>() -> Result<Schema, WireError> {
-    let schema = M::schema().ok_or_else(|| no_schema(M::MSG))?;
+fn proto_schema_by(msg_id: MsgId, schema: Option<Schema>) -> Result<Schema, WireError> {
+    let schema = schema.ok_or_else(|| no_schema(msg_id))?;
     if schema.flags & MSG_JSON_ONLY != 0 {
         return Err(json_only(schema.name));
     }
     Ok(schema)
+}
+
+fn proto_schema<M: Message>() -> Result<Schema, WireError> {
+    proto_schema_by(M::MSG, M::schema())
+}
+
+enum PbWriteOp<'w, 'o> {
+    Sizer(&'w mut PbSizer),
+    Back(&'w mut PbBackWriter<'o>),
+    TypeMetaLen(&'w mut TypeMetaLen),
+    TypeMetaOut(&'w mut TypeMetaOut<'o>),
+}
+
+enum PbReadOp<'r, 'a> {
+    Body(&'r mut PbReader<'a>),
+    TypeMetaIn(&'r mut TypeMetaIn<'a>),
+}
+
+/// Type-erased [`Message`] facade sharing top-level sizing, backward encoding,
+/// and decoding loops across all generated Kubernetes message types.
+trait DynPbMsg {
+    fn msg_id(&self) -> MsgId;
+    fn msg_schema(&self) -> Option<Schema>;
+    fn msg_gvk(&self) -> Option<Gvk>;
+    fn visit_pb_read(&self, idx: u8, op: &mut PbWriteOp<'_, '_>);
+    fn visit_pb_write(&mut self, idx: u8, op: &mut PbReadOp<'_, '_>);
+}
+
+impl<M: Message> DynPbMsg for M {
+    #[inline]
+    fn msg_id(&self) -> MsgId {
+        M::MSG
+    }
+
+    #[inline]
+    fn msg_schema(&self) -> Option<Schema> {
+        M::schema()
+    }
+
+    #[inline]
+    fn msg_gvk(&self) -> Option<Gvk> {
+        M::GVK
+    }
+
+    fn visit_pb_read(&self, idx: u8, op: &mut PbWriteOp<'_, '_>) {
+        match op {
+            PbWriteOp::Sizer(s) => self.visit_field(idx, *s),
+            PbWriteOp::Back(w) => self.visit_field(idx, *w),
+            PbWriteOp::TypeMetaLen(tm) => self.visit_field(idx, *tm),
+            PbWriteOp::TypeMetaOut(tm) => self.visit_field(idx, *tm),
+        };
+    }
+
+    fn visit_pb_write(&mut self, idx: u8, op: &mut PbReadOp<'_, '_>) {
+        match op {
+            PbReadOp::Body(r) => self.visit_field_mut(idx, *r),
+            PbReadOp::TypeMetaIn(tm) => self.visit_field_mut(idx, *tm),
+        };
+    }
 }
 
 /// Wire field numbers of a top-level (enveloped) body.
@@ -278,10 +337,10 @@ pub(crate) enum BodyTags {
 }
 
 impl BodyTags {
-    /// The numbering of a top-level `M` body under envelope `api_version`.
+    /// The numbering of a top-level body with `msg_id` under envelope `api_version`.
     #[inline]
-    pub(crate) fn of<M: Message>(api_version: &str) -> Self {
-        if M::MSG == PartialObjectMetadataList::MSG
+    pub(crate) fn of_msg(msg_id: MsgId, api_version: &str) -> Self {
+        if msg_id == PartialObjectMetadataList::MSG
             && api_version == MetaVersion::V1Beta1.api_version()
         {
             Self::PartialListV1Beta1
@@ -368,8 +427,8 @@ impl PbSizer {
     }
 }
 
-pub(crate) fn size_body_tagged<M: Message>(s: &mut PbSizer, m: &M, tags: BodyTags) {
-    let schema = match proto_schema::<M>() {
+fn size_body_tagged_dyn(s: &mut PbSizer, m: &dyn DynPbMsg, tags: BodyTags) {
+    let schema = match proto_schema_by(m.msg_id(), m.msg_schema()) {
         Ok(sc) => sc,
         Err(e) => return s.fail(e),
     };
@@ -385,7 +444,8 @@ pub(crate) fn size_body_tagged<M: Message>(s: &mut PbSizer, m: &M, tags: BodyTag
                 tags.map(u32::from(desc.tag))
             };
             (s.tag, s.desc) = (wire, desc);
-            m.visit_field(idx, s);
+            let mut op = PbWriteOp::Sizer(s);
+            m.visit_pb_read(idx, &mut op);
         }
     }
     (s.tag, s.desc) = saved;
@@ -432,7 +492,7 @@ impl ValueVisitor for PbSizer {
     fn message<M: Message>(&mut self, v: &M) {
         let outer = self.len;
         self.len = 0;
-        size_body_tagged(self, v, BodyTags::Schema);
+        size_body_tagged_dyn(self, v, BodyTags::Schema);
         let inner = self.len;
         self.len = outer + bytes_field_len(self.tag, inner);
     }
@@ -569,8 +629,8 @@ impl<'o> PbBackWriter<'o> {
     }
 }
 
-pub(crate) fn write_body_back_tagged<M: Message>(w: &mut PbBackWriter<'_>, m: &M, tags: BodyTags) {
-    let schema = match proto_schema::<M>() {
+fn write_body_back_tagged_dyn(w: &mut PbBackWriter<'_>, m: &dyn DynPbMsg, tags: BodyTags) {
+    let schema = match proto_schema_by(m.msg_id(), m.msg_schema()) {
         Ok(s) => s,
         Err(e) => return w.fail(e),
     };
@@ -582,7 +642,8 @@ pub(crate) fn write_body_back_tagged<M: Message>(w: &mut PbBackWriter<'_>, m: &M
             };
             if desc.tag != 0 {
                 (w.tag, w.desc) = (u32::from(desc.tag), desc);
-                m.visit_field(idx, w);
+                let mut op = PbWriteOp::Back(w);
+                m.visit_pb_read(idx, &mut op);
             }
         }
     } else {
@@ -599,7 +660,8 @@ pub(crate) fn write_body_back_tagged<M: Message>(w: &mut PbBackWriter<'_>, m: &M
                 .max_by_key(|&(wire, ..)| wire);
             let Some((wire, idx, desc)) = next else { break };
             (w.tag, w.desc) = (wire, desc);
-            m.visit_field(idx, w);
+            let mut op = PbWriteOp::Back(w);
+            m.visit_pb_read(idx, &mut op);
             limit = wire;
         }
     }
@@ -659,7 +721,7 @@ impl ValueVisitor for PbBackWriter<'_> {
     }
     fn message<M: Message>(&mut self, v: &M) {
         let msg_end = self.pos;
-        write_body_back_tagged(self, v, BodyTags::Schema);
+        write_body_back_tagged_dyn(self, v, BodyTags::Schema);
         let msg_len = msg_end.saturating_sub(self.pos);
         self.put_varint_back(usize_u64(msg_len));
         self.put_key_back(self.tag, WT_LEN);
@@ -693,59 +755,73 @@ impl ValueVisitor for PbBackWriter<'_> {
 /// Exact encoded byte length of `m`'s gogo protobuf body (no envelope),
 /// as written by [`encode_protobuf_body`].
 pub fn encode_protobuf_body_len<M: Message>(m: &M) -> Result<usize, WireError> {
+    encode_protobuf_body_len_dyn(m)
+}
+
+fn encode_protobuf_body_len_dyn(m: &dyn DynPbMsg) -> Result<usize, WireError> {
     let mut s = PbSizer::new();
-    size_body_tagged(&mut s, m, BodyTags::Schema);
+    size_body_tagged_dyn(&mut s, m, BodyTags::Schema);
     s.finish()
 }
 
 /// Exact encoded byte length of `m`'s `k8s\0` protobuf envelope (as written by
 /// [`encode_protobuf`]).
 pub fn encode_protobuf_len<M: Message>(m: &M) -> Result<usize, WireError> {
-    let schema = proto_schema::<M>()?;
-    let mut tm = TypeMetaLen::<M> {
+    encode_protobuf_len_dyn(m)
+}
+
+fn encode_protobuf_len_dyn(m: &dyn DynPbMsg) -> Result<usize, WireError> {
+    let msg_id = m.msg_id();
+    let schema = proto_schema_by(msg_id, m.msg_schema())?;
+    let mut tm = TypeMetaLen {
+        msg_id,
         tm_len: 0,
         found: false,
         tags: BodyTags::Schema,
-        _m: core::marker::PhantomData,
     };
     if let Some(idx) = type_meta_field(&schema) {
-        m.visit_field(idx, &mut tm);
+        let mut op = PbWriteOp::TypeMetaLen(&mut tm);
+        m.visit_pb_read(idx, &mut op);
     }
     let tm_inner = if tm.found { tm.tm_len } else { 4 };
     let mut s = PbSizer::new();
-    size_body_tagged(&mut s, m, tm.tags);
+    size_body_tagged_dyn(&mut s, m, tm.tags);
     let body_len = s.finish()?;
     Ok(MAGIC.len() + bytes_field_len(1, tm_inner) + bytes_field_len(2, body_len) + 4)
 }
 
-struct TypeMetaLen<M> {
+struct TypeMetaLen {
+    msg_id: MsgId,
     tm_len: usize,
     found: bool,
     tags: BodyTags,
-    _m: core::marker::PhantomData<fn(&M)>,
 }
 
-impl<M: Message> FieldVisitor for TypeMetaLen<M> {
+impl FieldVisitor for TypeMetaLen {
     fn field<T: Value>(&mut self, _idx: u8, value: &T) {
         if let Some(tm) = (value as &dyn Any).downcast_ref::<TypeMeta>() {
             self.tm_len =
                 bytes_field_len(1, tm.api_version.len()) + bytes_field_len(2, tm.kind.len());
             self.found = true;
-            self.tags = BodyTags::of::<M>(&tm.api_version);
+            self.tags = BodyTags::of_msg(self.msg_id, &tm.api_version);
         }
     }
 }
 
 /// gogo `Marshal()` of `m` (no envelope) appended to `out`.
 pub fn encode_protobuf_body<M: Message>(m: &M, out: &mut Vec<u8>) -> Result<(), WireError> {
+    encode_protobuf_body_dyn(m, out)
+}
+
+fn encode_protobuf_body_dyn(m: &dyn DynPbMsg, out: &mut Vec<u8>) -> Result<(), WireError> {
     let mut s = PbSizer::new();
-    size_body_tagged(&mut s, m, BodyTags::Schema);
+    size_body_tagged_dyn(&mut s, m, BodyTags::Schema);
     let body_len = s.finish()?;
     let start = out.len();
     let end = start + body_len;
     out.resize(end, 0);
     let mut w = PbBackWriter::new(out, end);
-    write_body_back_tagged(&mut w, m, BodyTags::Schema);
+    write_body_back_tagged_dyn(&mut w, m, BodyTags::Schema);
     w.finish()
 }
 
@@ -769,19 +845,19 @@ pub(crate) fn type_meta_field(schema: &Schema) -> Option<u8> {
 }
 
 /// Writes the inline `TypeMeta` of an object as field 1 (`runtime.TypeMeta`).
-struct TypeMetaOut<'o, M> {
+struct TypeMetaOut<'o> {
+    msg_id: MsgId,
     out: &'o mut Vec<u8>,
     found: bool,
     tags: BodyTags,
-    _m: core::marker::PhantomData<fn(&M)>,
 }
 
-impl<M: Message> FieldVisitor for TypeMetaOut<'_, M> {
+impl FieldVisitor for TypeMetaOut<'_> {
     fn field<T: Value>(&mut self, _idx: u8, value: &T) {
         if let Some(tm) = (value as &dyn Any).downcast_ref::<TypeMeta>() {
             write_runtime_type_meta_field(self.out, &tm.api_version, &tm.kind);
             self.found = true;
-            self.tags = BodyTags::of::<M>(&tm.api_version);
+            self.tags = BodyTags::of_msg(self.msg_id, &tm.api_version);
         }
     }
 }
@@ -793,37 +869,44 @@ impl<M: Message> FieldVisitor for TypeMetaOut<'_, M> {
 /// labelled `meta.k8s.io/v1beta1` gets the v1beta1 tags (`items = 1,
 /// metadata = 2`, see [`crate::partial::partial_list_tags`]).
 pub fn encode_protobuf<M: Message>(m: &M, out: &mut Vec<u8>) -> Result<(), WireError> {
-    let schema = proto_schema::<M>()?;
-    let mut tm_probe = TypeMetaLen::<M> {
+    encode_protobuf_dyn(m, out)
+}
+
+fn encode_protobuf_dyn(m: &dyn DynPbMsg, out: &mut Vec<u8>) -> Result<(), WireError> {
+    let msg_id = m.msg_id();
+    let schema = proto_schema_by(msg_id, m.msg_schema())?;
+    let mut tm_probe = TypeMetaLen {
+        msg_id,
         tm_len: 0,
         found: false,
         tags: BodyTags::Schema,
-        _m: core::marker::PhantomData,
     };
     if let Some(idx) = type_meta_field(&schema) {
-        m.visit_field(idx, &mut tm_probe);
+        let mut op = PbWriteOp::TypeMetaLen(&mut tm_probe);
+        m.visit_pb_read(idx, &mut op);
     }
     let tm_inner = if tm_probe.found { tm_probe.tm_len } else { 4 };
     let tags = tm_probe.tags;
     let mut s = PbSizer::new();
-    size_body_tagged(&mut s, m, tags);
+    size_body_tagged_dyn(&mut s, m, tags);
     let body_len = s.finish()?;
     let total = MAGIC.len() + bytes_field_len(1, tm_inner) + bytes_field_len(2, body_len) + 4;
     out.reserve(total);
     out.extend_from_slice(&MAGIC);
-    let mut tm = TypeMetaOut::<M> {
+    let mut tm = TypeMetaOut {
+        msg_id,
         out: &mut *out,
         found: false,
         tags,
-        _m: core::marker::PhantomData,
     };
     if let Some(idx) = type_meta_field(&schema) {
-        m.visit_field(idx, &mut tm);
+        let mut op = PbWriteOp::TypeMetaOut(&mut tm);
+        m.visit_pb_read(idx, &mut op);
     }
     if !tm.found {
         write_runtime_type_meta_field(out, "", "");
     }
-    write_envelope_raw_sized(m, out, tags, body_len)
+    write_envelope_raw_sized_dyn(m, out, tags, body_len)
 }
 
 /// Like [`encode_protobuf`] with an explicit `apiVersion` / `kind` (the
@@ -835,16 +918,26 @@ pub fn encode_protobuf_as<M: Message>(
     kind: &str,
     out: &mut Vec<u8>,
 ) -> Result<(), WireError> {
-    proto_schema::<M>()?;
-    let tags = BodyTags::of::<M>(api_version);
+    encode_protobuf_as_dyn(m, api_version, kind, out)
+}
+
+fn encode_protobuf_as_dyn(
+    m: &dyn DynPbMsg,
+    api_version: &str,
+    kind: &str,
+    out: &mut Vec<u8>,
+) -> Result<(), WireError> {
+    let msg_id = m.msg_id();
+    proto_schema_by(msg_id, m.msg_schema())?;
+    let tags = BodyTags::of_msg(msg_id, api_version);
     let mut s = PbSizer::new();
-    size_body_tagged(&mut s, m, tags);
+    size_body_tagged_dyn(&mut s, m, tags);
     let body_len = s.finish()?;
     let tm_inner = bytes_field_len(1, api_version.len()) + bytes_field_len(2, kind.len());
     let total = MAGIC.len() + bytes_field_len(1, tm_inner) + bytes_field_len(2, body_len) + 4;
     out.reserve(total);
     write_envelope_header(out, api_version, kind, body_len);
-    write_body_and_trailer(m, out, tags, body_len)
+    write_body_and_trailer_dyn(m, out, tags, body_len)
 }
 
 /// Writes [`MAGIC`] + `typeMeta` + field-2 (`raw`) tag and exact length prefix.
@@ -896,19 +989,19 @@ pub(crate) fn write_envelope_trailer(out: &mut Vec<u8>) {
     out.extend_from_slice(&[0x1a, 0x00, 0x22, 0x00]);
 }
 
-fn write_envelope_raw_sized<M: Message>(
-    m: &M,
+fn write_envelope_raw_sized_dyn(
+    m: &dyn DynPbMsg,
     out: &mut Vec<u8>,
     tags: BodyTags,
     body_len: usize,
 ) -> Result<(), WireError> {
     put_key(out, 2, WT_LEN);
     put_varint(out, usize_u64(body_len));
-    write_body_and_trailer(m, out, tags, body_len)
+    write_body_and_trailer_dyn(m, out, tags, body_len)
 }
 
-fn write_body_and_trailer<M: Message>(
-    m: &M,
+fn write_body_and_trailer_dyn(
+    m: &dyn DynPbMsg,
     out: &mut Vec<u8>,
     tags: BodyTags,
     body_len: usize,
@@ -917,7 +1010,7 @@ fn write_body_and_trailer<M: Message>(
     let end = start + body_len;
     out.resize(end, 0);
     let mut w = PbBackWriter::new(out, end);
-    write_body_back_tagged(&mut w, m, tags);
+    write_body_back_tagged_dyn(&mut w, m, tags);
     w.finish()?;
     write_envelope_trailer(out);
     Ok(())
@@ -1100,13 +1193,19 @@ impl<'a> PbReader<'a> {
 }
 
 /// Merges the gogo body `b` into `m`.
+#[inline]
 pub(crate) fn read_body<'a, M: Message>(r: &mut PbReader<'a>, b: &'a [u8], m: &mut M) {
-    read_body_tagged(r, b, m, BodyTags::Schema);
+    read_body_tagged_dyn(r, b, m, BodyTags::Schema);
 }
 
 /// [`read_body`] of a body numbered by `tags`.
-fn read_body_tagged<'a, M: Message>(r: &mut PbReader<'a>, b: &'a [u8], m: &mut M, tags: BodyTags) {
-    let schema = match proto_schema::<M>() {
+fn read_body_tagged_dyn<'a>(
+    r: &mut PbReader<'a>,
+    b: &'a [u8],
+    m: &mut dyn DynPbMsg,
+    tags: BodyTags,
+) {
+    let schema = match proto_schema_by(m.msg_id(), m.msg_schema()) {
         Ok(s) => s,
         Err(e) => return r.fail(e),
     };
@@ -1118,7 +1217,7 @@ fn read_body_tagged<'a, M: Message>(r: &mut PbReader<'a>, b: &'a [u8], m: &mut M
     let mut i = 0;
     while i < b.len() && r.ok() {
         match next_field(b, &mut i) {
-            Ok((tag, val)) => read_field(r, &schema, m, tags.map(tag), val),
+            Ok((tag, val)) => read_field_dyn(r, &schema, m, tags.map(tag), val),
             Err(what) => r.fail(pb_err(what)),
         }
     }
@@ -1126,10 +1225,10 @@ fn read_body_tagged<'a, M: Message>(r: &mut PbReader<'a>, b: &'a [u8], m: &mut M
     r.depth -= 1;
 }
 
-fn read_field<'a, M: Message>(
+fn read_field_dyn<'a>(
     r: &mut PbReader<'a>,
     schema: &Schema,
-    m: &mut M,
+    m: &mut dyn DynPbMsg,
     tag: u32,
     val: WireVal<'a>,
 ) {
@@ -1140,7 +1239,8 @@ fn read_field<'a, M: Message>(
         return;
     };
     (r.val, r.desc) = (val, desc);
-    m.visit_field_mut(idx, r);
+    let mut op = PbReadOp::Body(r);
+    m.visit_pb_write(idx, &mut op);
 }
 
 impl FieldVisitorMut for PbReader<'_> {
@@ -1409,14 +1509,17 @@ fn well_known_err(msg: &str, desc: FieldDesc, e: &rk_api_meta::Error) -> WireErr
 /// gogo `Unmarshal()` of a body (no envelope) into a default `M` (schema
 /// numbering: `meta/v1` for `PartialObjectMetadataList`).
 pub fn decode_protobuf_body<M: Message>(body: &[u8], opts: &DecodeOptions) -> Result<M, WireError> {
-    decode_body_tagged(body, opts, BodyTags::Schema)
+    let mut m = M::default();
+    decode_body_tagged_dyn(body, opts, BodyTags::Schema, &mut m)?;
+    Ok(m)
 }
 
-fn decode_body_tagged<M: Message>(
+fn decode_body_tagged_dyn(
     body: &[u8],
     opts: &DecodeOptions,
     tags: BodyTags,
-) -> Result<M, WireError> {
+    m: &mut dyn DynPbMsg,
+) -> Result<(), WireError> {
     if body.len() > opts.max_len {
         return Err(err_limit(
             WireErrorKind::TooLarge,
@@ -1425,11 +1528,9 @@ fn decode_body_tagged<M: Message>(
             body.len(),
         ));
     }
-    let mut m = M::default();
     let mut r = PbReader::new(opts);
-    read_body_tagged(&mut r, body, &mut m, tags);
-    r.finish()?;
-    Ok(m)
+    read_body_tagged_dyn(&mut r, body, m, tags);
+    r.finish()
 }
 
 /// Sets the inline `TypeMeta` of a decoded object: `apiVersion` is
@@ -1481,6 +1582,16 @@ fn missing(what: &str) -> WireError {
 /// `PartialObjectMetadata`, ...) the expected kind is its Go type name and
 /// any `apiVersion` is accepted.
 pub fn decode_protobuf<M: Message>(data: &[u8], opts: &DecodeOptions) -> Result<M, WireError> {
+    let mut m = M::default();
+    decode_protobuf_dyn(data, opts, &mut m)?;
+    Ok(m)
+}
+
+fn decode_protobuf_dyn(
+    data: &[u8],
+    opts: &DecodeOptions,
+    m: &mut dyn DynPbMsg,
+) -> Result<(), WireError> {
     if data.len() > opts.max_len {
         return Err(err_limit(
             WireErrorKind::TooLarge,
@@ -1490,15 +1601,17 @@ pub fn decode_protobuf<M: Message>(data: &[u8], opts: &DecodeOptions) -> Result<
         ));
     }
     let u = parse_unknown(data)?;
-    let schema = proto_schema::<M>()?;
-    let mut stamp = resolve_envelope_gvk(&u, M::GVK, schema.name)?;
+    let msg_id = m.msg_id();
+    let schema = proto_schema_by(msg_id, m.msg_schema())?;
+    let mut stamp = resolve_envelope_gvk(&u, m.msg_gvk(), schema.name)?;
     // The envelope apiVersion selects the body numbering (v1beta1
     // `PartialObjectMetadataList` swaps `items` / `metadata`).
-    let mut m: M = decode_body_tagged(u.raw, opts, BodyTags::of::<M>(u.api_version))?;
+    decode_body_tagged_dyn(u.raw, opts, BodyTags::of_msg(msg_id, u.api_version), m)?;
     if let Some(idx) = type_meta_field(&schema) {
-        m.visit_field_mut(idx, &mut stamp);
+        let mut op = PbReadOp::TypeMetaIn(&mut stamp);
+        m.visit_pb_write(idx, &mut op);
     }
-    Ok(m)
+    Ok(())
 }
 
 /// Decodes only the `ObjectMeta` field (protobuf tag `meta_tag`, typically `1`)

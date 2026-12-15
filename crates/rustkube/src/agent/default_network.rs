@@ -98,7 +98,7 @@ pub(super) fn spawn(
         return None;
     }
     Some(tokio::spawn(Box::pin(node_network::run(
-        client.clone(),
+        rustkube_server_single::NodeClient::Remote(client.clone()),
         NodeNetworkConfig {
             node_name: cfg.node_name.clone(),
             data_dir: cfg.data_dir.clone(),

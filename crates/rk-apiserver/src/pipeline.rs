@@ -50,10 +50,11 @@ use rk_wire::{DecodeOptions, FieldValidation, ResourceVersionMatch};
 use crate::admission::{Admit, NamespacePin};
 use crate::alloc::{ALLOC_ATTEMPTS, Reserve, SvcPlan, alloc_exhausted};
 use crate::auth::{AlwaysAllow, Authorizer, AuthzAttributes, check};
+use crate::erased::{DynApiObj, ErasedObj, ErasedVec, KindOps, kind_ops_of};
 use crate::error::{ApiError, ApiResult, gr};
 use crate::kind::{AdmissionParamObject, ApiKind, GarbageCollectionPolicy, LifecycleDelete};
 use crate::quota::ChargeReq;
-use crate::registry::ResourceId;
+use crate::registry::{ResourceDef, ResourceId};
 use crate::selector::Selectors;
 use crate::ssa::Tracking;
 
@@ -302,9 +303,9 @@ enum CreateRetry {
 /// `409` after [`NS_FENCE_ATTEMPTS`] namespace changes during one create.
 #[cold]
 #[inline(never)]
-fn namespace_kept_changing<K: ApiKind>(ns: &str) -> ApiError {
+fn namespace_kept_changing_def(def: &ResourceDef, ns: &str) -> ApiError {
     ApiError::conflict(
-        qr::<K>(),
+        gr(def.group, def.resource),
         ns,
         "the namespace kept changing while the object was being created; retry",
     )
@@ -379,8 +380,8 @@ impl UpdateMode {
 /// ([`ApiPipeline::update_locked`]): either the resource itself (main /
 /// `/status` / `/finalize` / `/approval`) or an `autoscaling/v1.Scale` payload
 /// transformed against the stored parent on every attempt.
-enum UpdateInput<'a, K> {
-    Object(&'a mut K, Option<(&'a rk_dyndoc::DynDoc, Revision)>),
+enum UpdateInput<'a> {
+    Object(Option<ErasedObj>, Option<(&'a rk_dyndoc::DynDoc, Revision)>),
     Scale(&'a rk_api_autoscaling::Scale),
 }
 
@@ -398,6 +399,15 @@ impl<K> DeleteOutcome<K> {
     pub fn into_inner(self) -> K {
         match self {
             Self::Deleted(k) | Self::Pending(k) => k,
+        }
+    }
+}
+
+impl DeleteOutcome<ErasedObj> {
+    pub(crate) fn into_typed<K: ApiKind>(self) -> DeleteOutcome<K> {
+        match self {
+            Self::Deleted(o) => DeleteOutcome::Deleted(o.into_typed::<K>()),
+            Self::Pending(o) => DeleteOutcome::Pending(o.into_typed::<K>()),
         }
     }
 }
@@ -1026,17 +1036,18 @@ fn parse_object_rv(raw: &str) -> ApiResult<Option<Revision>> {
 /// Validates the incoming `metadata.resourceVersion` against `mod_rev` and
 /// adopts `mod_rev` when `AllowUnconditionalUpdate` permits an empty RV
 /// (`registry/generic/registry/store.go:730-735, 789-809`).
-fn check_update_rv<K: ApiKind>(
-    attempt: &mut K,
+fn check_update_rv_erased(
+    def: &ResourceDef,
+    attempt: &mut dyn DynApiObj,
     name: &str,
     mod_rev: Revision,
 ) -> ApiResult<Option<Revision>> {
     let want = parse_object_rv(&attempt.meta().resource_version)?;
-    if want.is_none() && !K::DEF.unconditional_update {
-        return Err(unconditional_update_invalid::<K>(name));
+    if want.is_none() && !def.unconditional_update {
+        return Err(unconditional_update_invalid_def(def, name));
     }
     if want.is_some_and(|r| r != mod_rev) {
-        return Err(ApiError::conflict_modified(qr::<K>(), name).storage_race());
+        return Err(ApiError::conflict_modified(gr(def.group, def.resource), name).storage_race());
     }
     if want.is_none() {
         // Unconditional update (`AllowUnconditionalUpdate`): adopt the latest
@@ -1046,21 +1057,12 @@ fn check_update_rv<K: ApiKind>(
     Ok(want)
 }
 
-/// Upstream `UpdateStrategy.AllowCreateOnUpdate(ctx)` for `(K, mode)`.
-///
-/// Main resources follow `K::DEF.create_on_update`. Among subresources,
-/// upstream's `Service` `/status` store is copied from the main store with
-/// `serviceStatusStrategy` embedding `svcStrategy`
-/// (`pkg/registry/core/service/storage/storage.go:106`,
-/// `pkg/registry/core/service/strategy.go:129-134` at v1.37.3), so it also
-/// allows create-on-update (using the Service create strategy without
-/// `BeginCreate` ClusterIP/NodePort allocation).
-const fn allows_create_on_update<K: ApiKind>(mode: UpdateMode) -> bool {
-    if !K::DEF.create_on_update {
+const fn allows_create_on_update_def(def: &ResourceDef, mode: UpdateMode) -> bool {
+    if !def.create_on_update {
         return false;
     }
     matches!(mode, UpdateMode::Main)
-        || (matches!(K::DEF.id, ResourceId::Services) && matches!(mode, UpdateMode::Status))
+        || (matches!(def.id, ResourceId::Services) && matches!(mode, UpdateMode::Status))
 }
 
 pub(crate) fn storage_decode_options() -> DecodeOptions {
@@ -1081,6 +1083,10 @@ thread_local! {
 /// thread-local scratch buffer and allocates an exact-sized [`Bytes`] so MVCC
 /// stored entries never retain geometric `Vec` doubling slack.
 pub(crate) fn encode_stored<K: ApiKind>(obj: &mut K) -> ApiResult<Bytes> {
+    encode_stored_erased(K::DEF, obj)
+}
+
+pub(crate) fn encode_stored_erased(def: &ResourceDef, obj: &mut dyn DynApiObj) -> ApiResult<Bytes> {
     let rv = core::mem::take(&mut obj.meta_mut().resource_version);
     obj.stamp_type_meta();
     let mut out = STORE_SCRATCH.with(core::cell::Cell::take);
@@ -1095,10 +1101,7 @@ pub(crate) fn encode_stored<K: ApiKind>(obj: &mut K) -> ApiResult<Bytes> {
             out.clear();
             STORE_SCRATCH.with(|s| s.set(out));
         }
-        return Err(ApiError::internal(format!(
-            "encode {}: {e}",
-            K::DEF.resource
-        )));
+        return Err(ApiError::internal(format!("encode {}: {e}", def.resource)));
     }
     let bytes = Bytes::copy_from_slice(&out);
     if out.capacity() <= 64 * 1024 {
@@ -1113,6 +1116,15 @@ pub(crate) fn encode_stored<K: ApiKind>(obj: &mut K) -> ApiResult<Bytes> {
 pub(crate) fn decode_stored<K: ApiKind>(entry: &KvEntry) -> ApiResult<K> {
     let mut obj = K::decode_from_storage(&entry.value, &storage_decode_options())
         .map_err(|e| ApiError::internal(format!("decode {}: {e}", K::DEF.resource)))?;
+    obj.apply_defaults();
+    obj.normalize_stored();
+    obj.meta_mut().resource_version = rv_string(entry.mod_rev);
+    Ok(obj)
+}
+
+pub(crate) fn decode_stored_erased(ops: &KindOps, entry: &KvEntry) -> ApiResult<ErasedObj> {
+    let mut obj = (ops.decode_from_storage)(&entry.value, &storage_decode_options())
+        .map_err(|e| ApiError::internal(format!("decode {}: {e}", ops.def.resource)))?;
     obj.apply_defaults();
     obj.normalize_stored();
     obj.meta_mut().resource_version = rv_string(entry.mod_rev);
@@ -1263,8 +1275,13 @@ impl<S: KvStore> ApiPipeline<S> {
         Duration::from_secs(self.event_ttl_secs as u64)
     }
 
+    #[cfg(test)]
     fn put_op<K: ApiKind>(&self, value: Bytes) -> WriteOp {
-        let ttl_secs = if K::DEF.ttl_secs > 0 {
+        self.put_op_def(K::DEF, value)
+    }
+
+    fn put_op_def(&self, def: &ResourceDef, value: Bytes) -> WriteOp {
+        let ttl_secs = if def.ttl_secs > 0 {
             (self.event_ttl_secs > 0).then_some(self.event_ttl_secs)
         } else {
             None
@@ -1298,6 +1315,18 @@ impl<S: KvStore> ApiPipeline<S> {
     /// `defaultOnRead` / `storage.go:378` `beginUpdate`).
     pub(crate) fn decode_stored_for_read<K: ApiKind>(&self, entry: &KvEntry) -> ApiResult<K> {
         let mut obj = decode_stored::<K>(entry)?;
+        if let Some(svc) = obj.service_mut() {
+            crate::alloc::default_on_read_service(svc, self.service_alloc.ip_families());
+        }
+        Ok(obj)
+    }
+
+    pub(crate) fn decode_stored_for_read_erased(
+        &self,
+        ops: &KindOps,
+        entry: &KvEntry,
+    ) -> ApiResult<ErasedObj> {
+        let mut obj = decode_stored_erased(ops, entry)?;
         if let Some(svc) = obj.service_mut() {
             crate::alloc::default_on_read_service(svc, self.service_alloc.ip_families());
         }
@@ -1689,8 +1718,17 @@ impl<S: KvStore> ApiPipeline<S> {
         ns: &str,
         name: &str,
     ) -> Result<Option<(String, KvEntry)>, StoreError> {
-        let key = K::DEF.key(ns, name);
-        let legacy = K::DEF.legacy_key(ns, name);
+        self.fetch_entry_def(K::DEF, ns, name).await
+    }
+
+    pub(crate) async fn fetch_entry_def(
+        &self,
+        def: &'static ResourceDef,
+        ns: &str,
+        name: &str,
+    ) -> Result<Option<(String, KvEntry)>, StoreError> {
+        let key = def.key(ns, name);
+        let legacy = def.legacy_key(ns, name);
         for attempt in 0..MAX_RETRIES {
             let (entry, at_rev) = self.store.get(key.as_bytes(), None).await?;
             if let Some(entry) = entry {
@@ -1715,30 +1753,52 @@ impl<S: KvStore> ApiPipeline<S> {
         ns: &str,
         name: &str,
     ) -> ApiResult<(KvEntry, K)> {
+        let (entry, obj) = self.fetch_obj_erased(kind_ops_of::<K>(), ns, name).await?;
+        Ok((entry, obj.into_typed::<K>()))
+    }
+
+    pub(crate) async fn fetch_obj_erased(
+        &self,
+        ops: &'static KindOps,
+        ns: &str,
+        name: &str,
+    ) -> ApiResult<(KvEntry, ErasedObj)> {
         if let Some(err) = ApiError::invalid_name_param(name) {
             return Err(err);
         }
         if ApiError::has_dot_segment(ns) || ApiError::has_dot_segment(name) {
-            ApiError::validate_storage_key(&K::DEF.key(ns, name))?;
+            ApiError::validate_storage_key(&ops.def.key(ns, name))?;
         }
         let (_, entry) = self
-            .fetch_entry::<K>(ns, name)
+            .fetch_entry_def(ops.def, ns, name)
             .await
-            .map_err(|e| ApiError::store(qr::<K>(), name, &e))?
-            .ok_or_else(|| ApiError::not_found(qr::<K>(), name))?;
-        let obj = self.decode_stored_for_read::<K>(&entry)?;
+            .map_err(|e| ApiError::store(ops.qr(), name, &e))?
+            .ok_or_else(|| ApiError::not_found(ops.qr(), name))?;
+        let obj = self.decode_stored_for_read_erased(ops, &entry)?;
         Ok((entry, obj))
     }
 
     /// The stored object, `None` when absent (other storage errors propagate).
     pub async fn lookup<K: ApiKind>(&self, ns: &str, name: &str) -> ApiResult<Option<K>> {
-        check_item_scope::<K>(ns)?;
+        Ok(self
+            .lookup_erased(kind_ops_of::<K>(), ns, name)
+            .await?
+            .map(ErasedObj::into_typed::<K>))
+    }
+
+    pub(crate) async fn lookup_erased(
+        &self,
+        ops: &'static KindOps,
+        ns: &str,
+        name: &str,
+    ) -> ApiResult<Option<ErasedObj>> {
+        check_item_scope_def(ops.def, ns)?;
         match self
-            .fetch_entry::<K>(ns, name)
+            .fetch_entry_def(ops.def, ns, name)
             .await
-            .map_err(|e| ApiError::store(qr::<K>(), name, &e))?
+            .map_err(|e| ApiError::store(ops.qr(), name, &e))?
         {
-            Some((_, e)) => self.decode_stored_for_read::<K>(&e).map(Some),
+            Some((_, e)) => self.decode_stored_for_read_erased(ops, &e).map(Some),
             None => Ok(None),
         }
     }
@@ -1819,17 +1879,27 @@ impl<S: KvStore> ApiPipeline<S> {
 
     /// GET.
     pub async fn get<K: ApiKind>(&self, ns: &str, name: &str, rv: &str) -> ApiResult<K> {
-        check_item_scope::<K>(ns)?;
+        Ok(self
+            .get_erased(kind_ops_of::<K>(), ns, name, rv)
+            .await?
+            .into_typed::<K>())
+    }
+
+    pub(crate) async fn get_erased(
+        &self,
+        ops: &'static KindOps,
+        ns: &str,
+        name: &str,
+        rv: &str,
+    ) -> ApiResult<ErasedObj> {
+        check_item_scope_def(ops.def, ns)?;
         self.read_barrier(rv).await?;
-        let (_, mut obj) = self.fetch_obj::<K>(ns, name).await?;
+        let (_, mut obj) = self.fetch_obj_erased(ops, ns, name).await?;
         obj.stamp_type_meta();
         Ok(obj)
     }
 
     /// `txn` with uniform error mapping; `Ok(None)` on a CAS conflict.
-    ///
-    /// Under an active [`crate::fence::StorageFence`] the write is committed
-    /// as a fenced atomic batch instead (see [`Self::write_with`]).
     pub(crate) async fn write<K: ApiKind>(
         &self,
         name: &str,
@@ -1837,21 +1907,33 @@ impl<S: KvStore> ApiPipeline<S> {
         expect: ExpectRev,
         op: WriteOp,
     ) -> ApiResult<Option<Revision>> {
+        self.write_def(K::DEF, name, key, expect, op).await
+    }
+
+    pub(crate) async fn write_def(
+        &self,
+        def: &'static ResourceDef,
+        name: &str,
+        key: &str,
+        expect: ExpectRev,
+        op: WriteOp,
+    ) -> ApiResult<Option<Revision>> {
         if let Some(fence) = crate::fence::current_storage_fence() {
             return self
-                .write_batch::<K>(name, key, expect, op, &[], Some(fence))
+                .write_batch_def(def, name, key, expect, op, &[], Some(fence))
                 .await;
         }
         let kind = StorageCommit::of_txn(expect, &op);
+        let gr_k = gr(def.group, def.resource);
         let req = TxnRequest {
             key: Bytes::copy_from_slice(key.as_bytes()),
             expect,
             op,
             return_flags: NO_RETURN,
         };
-        check_txn_object_size(&req).map_err(|e| ApiError::store(qr::<K>(), name, &e))?;
+        check_txn_object_size(&req).map_err(|e| ApiError::store(gr_k, name, &e))?;
         let started = self.commit_clock();
-        if let Some(rbac_guard) = self.begin_rbac_write::<K>() {
+        if let Some(rbac_guard) = self.begin_rbac_write_def(def) {
             let store = Arc::clone(&self.store);
             let res = tokio::spawn(async move {
                 let res = store.txn(req).await;
@@ -1868,41 +1950,31 @@ impl<S: KvStore> ApiPipeline<S> {
             .map_err(|e| ApiError::internal(format!("RBAC write task failed: {e}")))?;
             return match res {
                 Ok(TxnOutcome::Committed { rev, .. }) => {
-                    self.observe_commit(kind, qr::<K>(), started);
+                    self.observe_commit(kind, gr_k, started);
                     self.refresh_rbac_snapshot().await?;
                     Ok(Some(rev))
                 }
                 Ok(TxnOutcome::Conflict { .. }) | Err(StoreError::Conflict { .. }) => Ok(None),
-                Err(e) => Err(ApiError::store(qr::<K>(), name, &e)),
+                Err(e) => Err(ApiError::store(gr_k, name, &e)),
             };
         }
-        // An `APIService` write reports its outcome to the aggregation
-        // routes even when this request is dropped while it is queued.
-        let res = match self.begin_api_service_write::<K>() {
+        let res = match self.begin_api_service_write_def(def) {
             Some(fence) => Box::pin(self.fenced_txn(req, fence)).await?,
             None => self.store.txn(req).await,
         };
         match res {
             Ok(TxnOutcome::Committed { rev, .. }) => {
-                self.observe_commit(kind, qr::<K>(), started);
+                self.observe_commit(kind, gr_k, started);
                 Ok(Some(rev))
             }
             Ok(TxnOutcome::Conflict { .. }) | Err(StoreError::Conflict { .. }) => Ok(None),
-            Err(e) => Err(ApiError::store(qr::<K>(), name, &e)),
+            Err(e) => Err(ApiError::store(gr_k, name, &e)),
         }
     }
 
-    /// [`Self::write`] of the object together with `side` (the Service
-    /// reservation ops) in ONE atomic conditional `batch_txn`: either every
-    /// op applies at one revision or none does. `Ok(None)` when any
-    /// precondition (the object's `expect` or a side op's) failed.
-    ///
-    /// Under an active [`crate::fence::StorageFence`] (Lease-fenced
-    /// controller writes) the batch also carries the fence's compare-only
-    /// Lease `mod_rev` check, evaluated atomically in the SAME store commit;
-    /// a lost fence fails with `409 Conflict` and zero mutations.
-    pub(crate) async fn write_with<K: ApiKind>(
+    pub(crate) async fn write_with_def(
         &self,
+        def: &'static ResourceDef,
         name: &str,
         key: &str,
         expect: ExpectRev,
@@ -1911,9 +1983,9 @@ impl<S: KvStore> ApiPipeline<S> {
     ) -> ApiResult<Option<Revision>> {
         let fence = crate::fence::current_storage_fence();
         if side.is_empty() && fence.is_none() {
-            return self.write::<K>(name, key, expect, op).await;
+            return self.write_def(def, name, key, expect, op).await;
         }
-        self.write_batch::<K>(name, key, expect, op, side, fence)
+        self.write_batch_def(def, name, key, expect, op, side, fence)
             .await
     }
 
@@ -1928,9 +2000,11 @@ impl<S: KvStore> ApiPipeline<S> {
         Ok(live.is_none_or(|e| e.mod_rev != fence.mod_rev))
     }
 
-    /// The batch body of [`Self::write_with`] (optionally fenced).
-    async fn write_batch<K: ApiKind>(
+    /// The batch body of [`Self::write_with_def`] (optionally fenced).
+    #[allow(clippy::too_many_arguments)]
+    async fn write_batch_def(
         &self,
+        def: &'static ResourceDef,
         name: &str,
         key: &str,
         expect: ExpectRev,
@@ -1938,10 +2012,8 @@ impl<S: KvStore> ApiPipeline<S> {
         side: &[BatchOp],
         fence: Option<crate::fence::StorageFence>,
     ) -> ApiResult<Option<Revision>> {
-        // Labelled by its PRIMARY object write (upstream etcd3 records a
-        // guarded create/update as `create`/`update`, not `txn`): companion
-        // quota-charge / fence / side keys do not change the operation.
         let kind = StorageCommit::of_txn(expect, &op);
+        let gr_k = gr(def.group, def.resource);
         let mut ops = Vec::with_capacity(side.len() + 2);
         ops.push(BatchOp {
             key: Bytes::copy_from_slice(key.as_bytes()),
@@ -1951,16 +2023,14 @@ impl<S: KvStore> ApiPipeline<S> {
         ops.extend_from_slice(side);
         if let Some(f) = &fence {
             ops.push(f.check_op());
-            // Expiry with an UNCHANGED Lease revision: re-check the term right
-            // before this (and every retried) batch is proposed.
-            f.ensure_live(qr::<K>(), name)?;
+            f.ensure_live(gr_k, name)?;
         }
-        let res = self.commit_batch::<K>(name, kind, ops).await?;
+        let res = self.commit_batch_def(def, name, kind, ops).await?;
         if res.is_none() {
             if let Some(f) = &fence {
-                f.ensure_live(qr::<K>(), name)?;
+                f.ensure_live(gr_k, name)?;
                 if self.fence_lost(f).await? {
-                    return Err(crate::fence::fence_conflict(qr::<K>(), name));
+                    return Err(crate::fence::fence_conflict(gr_k, name));
                 }
             }
         }
@@ -1969,16 +2039,18 @@ impl<S: KvStore> ApiPipeline<S> {
 
     /// One atomic batch with RBAC-snapshot bookkeeping; `Ok(None)` on any
     /// failed precondition.
-    async fn commit_batch<K: ApiKind>(
+    async fn commit_batch_def(
         &self,
+        def: &'static ResourceDef,
         name: &str,
         kind: StorageCommit,
         ops: Vec<BatchOp>,
     ) -> ApiResult<Option<Revision>> {
+        let gr_k = gr(def.group, def.resource);
         let req = BatchTxnRequest::new(ops).with_return_flags(NO_RETURN);
-        check_batch_object_size(&req).map_err(|e| ApiError::store(qr::<K>(), name, &e))?;
+        check_batch_object_size(&req).map_err(|e| ApiError::store(gr_k, name, &e))?;
         let started = self.commit_clock();
-        if let Some(rbac_guard) = self.begin_rbac_write::<K>() {
+        if let Some(rbac_guard) = self.begin_rbac_write_def(def) {
             let store = Arc::clone(&self.store);
             let res = tokio::spawn(async move {
                 let res = store.batch_txn(req).await;
@@ -1993,34 +2065,31 @@ impl<S: KvStore> ApiPipeline<S> {
             .map_err(|e| ApiError::internal(format!("RBAC batch write task failed: {e}")))?;
             return match res {
                 Ok(r) => {
-                    self.observe_commit(kind, qr::<K>(), started);
+                    self.observe_commit(kind, gr_k, started);
                     self.refresh_rbac_snapshot().await?;
                     Ok(Some(r.rev))
                 }
                 Err(StoreError::Conflict { .. }) => Ok(None),
-                Err(e) => Err(ApiError::store(qr::<K>(), name, &e)),
+                Err(e) => Err(ApiError::store(gr_k, name, &e)),
             };
         }
-        let res = match self.begin_api_service_write::<K>() {
+        let res = match self.begin_api_service_write_def(def) {
             Some(fence) => Box::pin(self.fenced_batch_txn(req, fence)).await?,
             None => self.store.batch_txn(req).await,
         };
         match res {
             Ok(r) => {
-                self.observe_commit(kind, qr::<K>(), started);
+                self.observe_commit(kind, gr_k, started);
                 Ok(Some(r.rev))
             }
             Err(StoreError::Conflict { .. }) => Ok(None),
-            Err(e) => Err(ApiError::store(qr::<K>(), name, &e)),
+            Err(e) => Err(ApiError::store(gr_k, name, &e)),
         }
     }
 
-    /// The store revision at which the object under `key` still matches
-    /// `expect` (after a conflicting [`Self::write_with`]), or `None` when
-    /// it changed. Conflict diagnosis reads everything else at that same
-    /// pinned revision.
-    async fn unchanged_at<K: ApiKind>(
+    async fn unchanged_at_def(
         &self,
+        def: &ResourceDef,
         name: &str,
         key: &str,
         expect: ExpectRev,
@@ -2029,7 +2098,7 @@ impl<S: KvStore> ApiPipeline<S> {
             .store
             .get(key.as_bytes(), None)
             .await
-            .map_err(|e| ApiError::store(qr::<K>(), name, &e))?;
+            .map_err(|e| ApiError::store(gr(def.group, def.resource), name, &e))?;
         let cur = cur.map(|e| e.mod_rev);
         let unchanged = match expect {
             ExpectRev::Any => true,
@@ -2039,23 +2108,20 @@ impl<S: KvStore> ApiPipeline<S> {
         Ok(unchanged.then_some(at))
     }
 
-    /// The store revision at which BOTH `key` and any `legacy_key` are absent
-    /// (after a conflicting [`Self::write_with`] on create), or `None` when
-    /// either key exists (i.e. the object already exists). Both keys are read
-    /// at the same pinned revision so a concurrent atomic migration from
-    /// `legacy_key` to `key` never causes a false "absent" diagnosis.
-    async fn absent_at<K: ApiKind>(
+    async fn absent_at_def(
         &self,
+        def: &ResourceDef,
         name: &str,
         key: &str,
         legacy_key: Option<&str>,
     ) -> ApiResult<Option<Revision>> {
+        let gr_k = gr(def.group, def.resource);
         for attempt in 0..MAX_RETRIES {
             let (cur, at_rev) = self
                 .store
                 .get(key.as_bytes(), None)
                 .await
-                .map_err(|e| ApiError::store(qr::<K>(), name, &e))?;
+                .map_err(|e| ApiError::store(gr_k, name, &e))?;
             if cur.is_some() {
                 return Ok(None);
             }
@@ -2067,7 +2133,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 Ok((Some(_), _)) => return Ok(None),
                 Ok((None, _)) => return Ok(Some(at_rev)),
                 Err(StoreError::Compacted { .. }) if attempt + 1 < MAX_RETRIES => continue,
-                Err(e) => return Err(ApiError::store(qr::<K>(), name, &e)),
+                Err(e) => return Err(ApiError::store(gr_k, name, &e)),
             }
         }
         Err(ApiError::internal(
@@ -2081,67 +2147,46 @@ impl<S: KvStore> ApiPipeline<S> {
 
     /// POST (create).
     pub async fn create<K: ApiKind>(&self, ns: &str, obj: K, w: &WriteOpts<'_>) -> ApiResult<K> {
-        let (out, _warnings) = Box::pin(self.create_named_with_warnings(ns, "", obj, w)).await?;
-        Ok(out)
+        let (out, _warnings) = self
+            .create_named_with_warnings_erased(kind_ops_of::<K>(), ns, "", ErasedObj::new(obj), w)
+            .await?;
+        Ok(out.into_typed::<K>())
     }
 
-    /// POST (create), also returning strategy `WarningsOnCreate`.
-    ///
-    /// A namespaced create (with admission configured) reads its namespace
-    /// ONCE; admission (`NamespaceLifecycle`) evaluates that very read, and
-    /// the create commits only while the namespace is still at that exact
-    /// storage revision (or still absent, which admission then saw too and
-    /// rejected): the namespace revision is carried into the create
-    /// transaction as a compare-only check. If the namespace
-    /// changed in between — e.g. it started terminating, or the namespace
-    /// controller verified it empty, finalized and deleted it — the commit
-    /// fails atomically and the whole create (RBAC, admission against the
-    /// fresh namespace, validation) is re-evaluated, so `NamespaceLifecycle`
-    /// rejects it (`403` terminating / `404` gone) instead of an orphan
-    /// object surviving under the namespace name. Benign namespace updates
-    /// merely retry (a bounded number of times, then `409`).
-    pub(crate) async fn create_with_warnings<K: ApiKind>(
+    pub(crate) async fn create_with_warnings_erased(
         &self,
+        ops: &'static KindOps,
         ns: &str,
-        obj: K,
+        obj: ErasedObj,
         w: &WriteOpts<'_>,
-    ) -> ApiResult<(K, Vec<String>)> {
-        // Boxed: callers' futures stay under `clippy::large_futures`.
-        Box::pin(self.create_via(ns, "", obj, w, CreateVia::Post)).await
+    ) -> ApiResult<(ErasedObj, Vec<String>)> {
+        Box::pin(self.create_via_erased(ops, ns, "", obj, w, CreateVia::Post)).await
     }
 
-    /// Create triggered either by collection `POST` (`url_name = ""`) or by a
-    /// named `PATCH` server-side apply (`url_name = <URL object name>`, used
-    /// for RBAC `escalate` checks per upstream
-    /// `pkg/registry/rbac/escalation_check.go:79`), returning the created
-    /// object and any strategy `WarningsOnCreate`.
-    pub(crate) async fn create_named_with_warnings<K: ApiKind>(
+    pub(crate) async fn create_named_with_warnings_erased(
         &self,
+        ops: &'static KindOps,
         ns: &str,
         url_name: &str,
-        obj: K,
+        obj: ErasedObj,
         w: &WriteOpts<'_>,
-    ) -> ApiResult<(K, Vec<String>)> {
-        Box::pin(self.create_via(ns, url_name, obj, w, CreateVia::Post)).await
+    ) -> ApiResult<(ErasedObj, Vec<String>)> {
+        Box::pin(self.create_via_erased(ops, ns, url_name, obj, w, CreateVia::Post)).await
     }
 
     /// The create path shared by `POST`, SSA create, and create-on-update
     /// `PUT` (`via`).
-    async fn create_via<K: ApiKind>(
+    async fn create_via_erased(
         &self,
+        ops: &'static KindOps,
         ns: &str,
         url_name: &str,
-        mut obj: K,
+        mut obj: ErasedObj,
         w: &WriteOpts<'_>,
         via: CreateVia<'_>,
-    ) -> ApiResult<(K, Vec<String>)> {
-        check_item_scope::<K>(ns)?;
-        ensure_namespace::<K>(ns, &mut obj)?;
-        // Only collection POST rejects/clears a client `resourceVersion`
-        // (`Store.Create`). Create-via-PUT preserves a supplied numeric
-        // `resourceVersion` (`rest/meta.go:30`) so dry-run echoes it
-        // (`registry/generic/registry/dryrun.go:101`), while a real commit
-        // strips it in `encode_stored` and stamps the new revision.
+    ) -> ApiResult<(ErasedObj, Vec<String>)> {
+        check_item_scope_def(ops.def, ns)?;
+        ensure_namespace_erased(ops.def, ns, &mut *obj)?;
         if via == CreateVia::Post && !obj.meta().resource_version.is_empty() {
             if crate::rest::parse_rv_u64(&obj.meta().resource_version).is_some_and(|v| v != 0) {
                 return Err(ApiError::internal(
@@ -2151,37 +2196,42 @@ impl<S: KvStore> ApiPipeline<S> {
             obj.meta_mut().resource_version.clear();
         }
         for _ in 1..NS_FENCE_ATTEMPTS {
-            let Some(fence) = self.namespace_fence::<K>(ns, w).await? else {
-                return Box::pin(self.create_admitted(ns, url_name, obj, w, None, via))
+            let Some(fence) = self.namespace_fence_def(ops.def, ns, w).await? else {
+                return Box::pin(self.create_admitted_erased(ops, ns, url_name, obj, w, None, via))
                     .await?
-                    .ok_or_else(|| namespace_kept_changing::<K>(ns));
+                    .ok_or_else(|| namespace_kept_changing_def(ops.def, ns));
             };
-            if let Some(out) =
-                Box::pin(self.create_admitted(ns, url_name, obj.clone(), w, Some(&fence), via))
-                    .await?
+            if let Some(out) = Box::pin(self.create_admitted_erased(
+                ops,
+                ns,
+                url_name,
+                obj.clone(),
+                w,
+                Some(&fence),
+                via,
+            ))
+            .await?
             {
                 return Ok(out);
             }
         }
-        let fence = self.namespace_fence::<K>(ns, w).await?;
-        Box::pin(self.create_admitted(ns, url_name, obj, w, fence.as_ref(), via))
+        let fence = self.namespace_fence_def(ops.def, ns, w).await?;
+        Box::pin(self.create_admitted_erased(ops, ns, url_name, obj, w, fence.as_ref(), via))
             .await?
-            .ok_or_else(|| namespace_kept_changing::<K>(ns))
+            .ok_or_else(|| namespace_kept_changing_def(ops.def, ns))
     }
 
-    /// The namespace-revision fence of a create of `K` in `ns` (see
-    /// [`Self::create`]); `None` for cluster-scoped kinds, dry runs and
-    /// pipelines without built-in admission (nothing consults the
-    /// namespace then).
-    async fn namespace_fence<K: ApiKind>(
+    async fn namespace_fence_def(
         &self,
+        def: &'static ResourceDef,
         ns: &str,
         w: &WriteOpts<'_>,
     ) -> ApiResult<Option<NamespaceFence>> {
-        if !K::DEF.namespaced || w.dry_run {
+        if !def.namespaced || w.dry_run {
             return Ok(None);
         }
-        self.namespace_fence_in(qr::<K>(), ns).await
+        self.namespace_fence_in(gr(def.group, def.resource), ns)
+            .await
     }
 
     /// The single pinned read behind every namespace fence (see
@@ -2225,36 +2275,37 @@ impl<S: KvStore> ApiPipeline<S> {
         }))
     }
 
-    /// One attempt of [`Self::create`] (after the namespace and
-    /// `resourceVersion` checks): RBAC, mutating admission, then
-    /// [`Self::create_allocated`]. `Ok(None)` when the namespace moved off
-    /// `ns_fence` before the commit (nothing was written; re-admit).
-    async fn create_admitted<K: ApiKind>(
+    #[allow(clippy::too_many_arguments)]
+    async fn create_admitted_erased(
         &self,
+        ops: &'static KindOps,
         ns: &str,
         url_name: &str,
-        mut obj: K,
+        mut obj: ErasedObj,
         w: &WriteOpts<'_>,
         ns_fence: Option<&NamespaceFence>,
         via: CreateVia<'_>,
-    ) -> ApiResult<Option<(K, Vec<String>)>> {
+    ) -> ApiResult<Option<(ErasedObj, Vec<String>)>> {
         let sub = match via {
             CreateVia::Post => "",
             CreateVia::Update { sub } => sub,
         };
-        // The versioned -> internal conversion (Secret `stringData` folded
-        // into `data`) precedes field tracking, so ownership is recorded on
-        // the stored fields.
         obj.convert_incoming();
         obj.default_incoming(self.now());
-        // `apiserver/pkg/endpoints/handlers/create.go:193`: dedup owner
-        // references before updating managed fields.
         let mut dedup_warnings = Vec::new();
         if let Some(w_msg) = dedup_owner_references(&mut obj.meta_mut().owner_references, false) {
             dedup_warnings.push(w_msg);
         }
         if let Tracking::Update(manager) = w.tracking {
-            crate::ssa::track::<K>(None, &mut obj, manager, sub, self.now());
+            crate::ssa::track_with_live_doc_erased(
+                ops,
+                None,
+                None,
+                &mut *obj,
+                manager,
+                sub,
+                self.now(),
+            );
         }
         let name = obj.meta().name.clone();
         let a = Admit {
@@ -2271,23 +2322,24 @@ impl<S: KvStore> ApiPipeline<S> {
         // check, so a mutating webhook may rewrite `roleRef` before escalation
         // is checked on the resulting object while preserving the URL request
         // name on SSA creates and create-via-PUT.
-        let mutate_snap = Box::pin(self.admit_mutate::<K>(&a, &mut obj, None, w)).await?;
+        let mutate_snap = Box::pin(self.admit_mutate_erased(ops, &a, &mut obj, None, w)).await?;
         // `create.go:208`: dedup again after mutating admission.
         if let Some(w_msg) = dedup_owner_references(&mut obj.meta_mut().owner_references, true) {
             dedup_warnings.push(w_msg);
         }
         if sub.is_empty() {
-            self.check_rbac_write::<K>(ns, url_name, None, &obj, w.identity)
+            self.check_rbac_write_erased(ops.def, ns, url_name, None, &*obj, w.identity)
                 .await?;
-            Box::pin(self.check_admission_param_write::<K>(None, &obj, w.identity)).await?;
+            Box::pin(self.check_admission_param_write_erased(None, &*obj, w.identity)).await?;
         }
-        let _alloc = if K::DEF.id == ResourceId::Services && sub.is_empty() {
+        let _alloc = if ops.def.id == ResourceId::Services && sub.is_empty() {
             Some(self.svc_alloc.lock().await)
         } else {
             None
         };
         let Some((out, strategy_warnings)) =
-            Box::pin(self.create_allocated(&a, obj, w, ns_fence, via, mutate_snap)).await?
+            Box::pin(self.create_allocated_erased(ops, &a, obj, w, ns_fence, via, mutate_snap))
+                .await?
         else {
             return Ok(None);
         };
@@ -2295,42 +2347,33 @@ impl<S: KvStore> ApiPipeline<S> {
         Ok(Some((out, dedup_warnings)))
     }
 
-    /// CREATE after mutating admission: `BeforeCreate` identity (`uid`,
-    /// generated name), Service allocation, `BeforeCreate` validation,
-    /// validating admission and the `RetryGenerateName` store write (the
-    /// Service and its reservations in one atomic batch; a lost
-    /// auto-allocated value re-allocates). `Ok(None)`: the namespace moved
-    /// off `ns_fence` (see [`Self::create`]).
-    async fn create_allocated<K: ApiKind>(
+    #[allow(clippy::too_many_arguments)]
+    async fn create_allocated_erased(
         &self,
+        ops: &'static KindOps,
         a: &Admit<'_>,
-        mut obj: K,
+        mut obj: ErasedObj,
         w: &WriteOpts<'_>,
         ns_fence: Option<&NamespaceFence>,
         via: CreateVia<'_>,
         mutate_snap: Option<Box<crate::admission::Snapshot>>,
-    ) -> ApiResult<Option<(K, Vec<String>)>> {
-        let generated = !K::NOOP_NAME_GENERATOR
+    ) -> ApiResult<Option<(ErasedObj, Vec<String>)>> {
+        let generated = !ops.noop_name_generator
             && obj.meta().name.is_empty()
             && !obj.meta().generate_name.is_empty();
-        self.prepare_create(&mut obj, w.tracking.is_on());
+        self.prepare_create_erased(ops, &mut *obj, w.tracking.is_on());
         obj.stamp_requester(w.identity);
         if let Some((verb, signer)) = obj.create_signer_permission() {
             self.authorize_signer(verb, signer, w.identity)?;
         }
         let requested = (a.sub.is_empty() && obj.service().is_some()).then(|| obj.clone());
         let mut plan = self
-            .allocate_and_validate(a, &mut obj, w, via, mutate_snap)
+            .allocate_and_validate_erased(ops, a, &mut obj, w, via, mutate_snap)
             .await?;
         let (mut renames, mut reallocs) = (0, 0);
         loop {
-            // `ResourceQuota` (upstream's last admission step): a new quota
-            // commits uninitialized while bumping the namespace's quota
-            // generation key (fencing any concurrent writer that saw an
-            // earlier quota set), then immediately recounts and initializes
-            // `status.hard`/`status.used` before returning.
             let name = obj.meta().name.clone();
-            let key = K::DEF.key(a.ns, &name);
+            let key = ops.def.key(a.ns, &name);
             let stage = if self.quota_enabled() {
                 if let Some(q) = obj.resource_quota_mut() {
                     Box::pin(self.stage_quota_write(a.ns, &key, q, None, w.dry_run)).await?
@@ -2348,16 +2391,18 @@ impl<S: KvStore> ApiPipeline<S> {
                 dry_run: w.dry_run,
                 bump_gen: stage.bump_gen,
             };
-            let charge = Box::pin(self.quota_charge::<K>(&req, Some(&obj), None)).await?;
+            let charge =
+                Box::pin(self.quota_charge_erased(ops.def, &req, Some(&*obj), None)).await?;
             let base = plan.ops.len();
             plan.ops.extend(charge.ops.iter().cloned());
             let res = self
-                .store_create(&mut obj, w.dry_run, &plan, ns_fence)
+                .store_create_erased(ops, &mut obj, w.dry_run, &plan, ns_fence)
                 .await;
             plan.ops.truncate(base);
             drop(charge);
             match res {
-                Ok(Ok(mut out)) => {
+                Ok(Ok(())) => {
+                    let mut out = obj;
                     if stage.needs_reconcile {
                         if let Some(reconciled) =
                             Box::pin(self.reconcile_quota_by_key(a.ns, &key)).await?
@@ -2390,29 +2435,22 @@ impl<S: KvStore> ApiPipeline<S> {
                 }
                 Err(e) => return Err(e),
             }
-            // A Service re-allocates from the requested values under its
-            // current name (a new name may change legacy ownership).
             if let Some(req) = &requested {
                 let name = core::mem::take(&mut obj.meta_mut().name);
                 obj = req.clone();
                 obj.meta_mut().name = name;
                 plan = self
-                    .allocate_and_validate(a, &mut obj, w, via, None)
+                    .allocate_and_validate_erased(ops, a, &mut obj, w, via, None)
                     .await?;
             }
         }
     }
 
-    /// Service allocation (planning the reservation ops), `BeforeCreate`
-    /// validation and validating admission of a create. The planned
-    /// reservations commit only with the object, so a later failure leaks
-    /// nothing. A create-on-update also checks the `create` permission
-    /// between validation and validating admission (see [`CreateVia::Update`]).
-    /// `Service/status` skips allocation (`service/storage/storage.go:106`).
-    async fn allocate_and_validate<K: ApiKind>(
+    async fn allocate_and_validate_erased(
         &self,
+        ops: &'static KindOps,
         a: &Admit<'_>,
-        obj: &mut K,
+        obj: &mut ErasedObj,
         w: &WriteOpts<'_>,
         via: CreateVia<'_>,
         mutate_snap: Option<Box<crate::admission::Snapshot>>,
@@ -2428,22 +2466,28 @@ impl<S: KvStore> ApiPipeline<S> {
             }
             None => SvcPlan::default(),
         };
-        let strategy_errs = self.dra_create_errors(obj).await;
-        validate_create_with(obj, &self.service_validation_options(), strategy_errs)?;
+        let strategy_errs = self.dra_create_errors(&**obj).await;
+        validate_create_with_erased(
+            ops,
+            &**obj,
+            &self.service_validation_options(),
+            strategy_errs,
+        )?;
         if matches!(via, CreateVia::Update { .. }) {
-            self.authorize_create_on_update::<K>(a.ns, a.name, a.sub, w.identity)
+            self.authorize_create_on_update_def(ops.def, a.ns, a.name, a.sub, w.identity)
                 .await?;
         }
-        self.admit_validate_with_snap::<K>(a, obj, None, w, mutate_snap)
+        self.admit_validate_erased(ops, a, obj, None, w, mutate_snap)
             .await?;
         Ok(plan)
     }
 
-    /// `rest.BeforeCreate` up to validation: `PrepareForCreate`, system
-    /// fields and the `generateName` name (see [`validate_create_with`]). The
-    /// managed fields the field manager computed survive (`tracked`); an
-    /// untracked internal create stores none.
-    pub(crate) fn prepare_create<K: ApiKind>(&self, obj: &mut K, tracked: bool) {
+    pub(crate) fn prepare_create_erased(
+        &self,
+        ops: &KindOps,
+        obj: &mut dyn DynApiObj,
+        tracked: bool,
+    ) {
         {
             let m = obj.meta_mut();
             m.deletion_timestamp = None;
@@ -2460,12 +2504,12 @@ impl<S: KvStore> ApiPipeline<S> {
         let m = obj.meta_mut();
         m.creation_timestamp = now;
         m.uid = uid;
-        if K::DEF.tracks_generation {
+        if ops.def.tracks_generation {
             m.generation = 1;
         }
         if m.name.is_empty() && !m.generate_name.is_empty() {
             let base = m.generate_name.clone();
-            obj.meta_mut().name = if K::NOOP_NAME_GENERATOR {
+            obj.meta_mut().name = if ops.noop_name_generator {
                 base
             } else {
                 self.generate_name(&base)
@@ -2474,39 +2518,34 @@ impl<S: KvStore> ApiPipeline<S> {
         obj.prepare_named(None);
     }
 
-    /// The create write; `Ok(Err(CreateRetry::Realloc))` when an
-    /// auto-allocated Service value lost a race (re-allocate),
-    /// `Ok(Err(CreateRetry::NamespaceChanged))` when the namespace moved
-    /// off `ns_fence` (re-admit; nothing was written).
-    async fn store_create<K: ApiKind>(
+    async fn store_create_erased(
         &self,
-        obj: &mut K,
+        ops: &'static KindOps,
+        obj: &mut ErasedObj,
         dry_run: bool,
         plan: &SvcPlan,
         ns_fence: Option<&NamespaceFence>,
-    ) -> ApiResult<Result<K, CreateRetry>> {
+    ) -> ApiResult<Result<(), CreateRetry>> {
         let ns = obj.meta().namespace.clone();
-        let key = K::DEF.key(&ns, &obj.meta().name);
+        let key = ops.def.key(&ns, &obj.meta().name);
         ApiError::validate_storage_key(&key)?;
         let name = obj.meta().name.clone();
-        let legacy = K::DEF.legacy_key(&ns, &name);
+        let legacy = ops.def.legacy_key(&ns, &name);
         if dry_run {
             if self
-                .fetch_entry::<K>(&ns, &name)
+                .fetch_entry_def(ops.def, &ns, &name)
                 .await
-                .map_err(|e| ApiError::store(qr::<K>(), &name, &e))?
+                .map_err(|e| ApiError::store(ops.qr(), &name, &e))?
                 .is_some()
             {
-                return Err(ApiError::already_exists(qr::<K>(), &name).storage_race());
+                return Err(ApiError::already_exists(ops.qr(), &name).storage_race());
             }
-            let mut out = core::mem::take(obj);
-            out.stamp_type_meta();
-            return Ok(Ok(out));
+            obj.stamp_type_meta();
+            return Ok(Ok(()));
         }
-        let value = encode_stored(obj)?;
+        let value = encode_stored_erased(ops.def, &mut **obj)?;
         let expect = ExpectRev::Absent;
         let mut side = plan.ops.clone();
-        // Caller-scoped compare-only fence (see `CreatePreconditions`).
         let fence = scoped_create_checks(&key);
         let fenced = fence.as_ref().is_some_and(|c| !c.is_empty());
         if let Some(checks) = fence {
@@ -2519,8 +2558,6 @@ impl<S: KvStore> ApiPipeline<S> {
             ));
         }
         if let Some(legacy_key) = legacy.as_deref() {
-            // Atomically fence the legacy key as absent (deleting an absent key
-            // is a store no-op, while an existing legacy key triggers Conflict).
             side.push(BatchOp {
                 key: Bytes::copy_from_slice(legacy_key.as_bytes()),
                 op: WriteOp::Delete,
@@ -2528,22 +2565,28 @@ impl<S: KvStore> ApiPipeline<S> {
             });
         }
         match self
-            .write_with::<K>(&name, &key, expect, self.put_op::<K>(value), &side)
+            .write_with_def(
+                ops.def,
+                &name,
+                &key,
+                expect,
+                self.put_op_def(ops.def, value),
+                &side,
+            )
             .await?
         {
             Some(rev) => {
                 if !plan.ops.is_empty() {
                     self.record_service_plan_committed(plan, rev);
                 }
-                let mut out = core::mem::take(obj);
-                out.meta_mut().resource_version = rv_string(rev);
-                out.stamp_type_meta();
-                Ok(Ok(out))
+                obj.meta_mut().resource_version = rv_string(rev);
+                obj.stamp_type_meta();
+                Ok(Ok(()))
             }
             None => {
                 if let Some(f) = ns_fence {
                     if self
-                        .unchanged_at::<K>(&name, &f.key, f.expect)
+                        .unchanged_at_def(ops.def, &name, &f.key, f.expect)
                         .await?
                         .is_none()
                     {
@@ -2553,16 +2596,15 @@ impl<S: KvStore> ApiPipeline<S> {
                 let at = if plan.ops.is_empty() && !fenced {
                     None
                 } else {
-                    self.absent_at::<K>(&name, &key, legacy.as_deref()).await?
+                    self.absent_at_def(ops.def, &name, &key, legacy.as_deref())
+                        .await?
                 };
                 let Some(at) = at else {
-                    return Err(ApiError::already_exists(qr::<K>(), &name).storage_race());
+                    return Err(ApiError::already_exists(ops.qr(), &name).storage_race());
                 };
                 if fenced {
-                    // The object is still absent: a caller-scoped fence
-                    // check failed (never re-allocated or retried here).
                     return Err(ApiError::conflict(
-                        qr::<K>(),
+                        ops.qr(),
                         &name,
                         "a create precondition failed: a fenced object was modified; \
                          re-read and verify it before retrying",
@@ -2599,49 +2641,42 @@ impl<S: KvStore> ApiPipeline<S> {
         mode: UpdateMode,
         w: &WriteOpts<'_>,
     ) -> ApiResult<(K, bool)> {
-        let (out, created, _warnings) = self.update_with_warnings(ns, name, obj, mode, w).await?;
-        Ok((out, created))
+        let (out, created, _warnings) = self
+            .update_with_warnings_erased(kind_ops_of::<K>(), ns, name, ErasedObj::new(obj), mode, w)
+            .await?;
+        Ok((out.into_typed::<K>(), created))
     }
 
-    /// Update on the main resource, `/status` or `/finalize` (PATCH, apply and
-    /// internal writers: no UID precondition), also returning strategy
-    /// `WarningsOnUpdate` (or `WarningsOnCreate` on create-on-update).
-    pub(crate) async fn update_with_warnings<K: ApiKind>(
+    pub(crate) async fn update_with_warnings_erased(
         &self,
+        ops: &'static KindOps,
         ns: &str,
         name: &str,
-        obj: K,
+        obj: ErasedObj,
         mode: UpdateMode,
         w: &WriteOpts<'_>,
-    ) -> ApiResult<(K, bool, Vec<String>)> {
-        self.update_with(ns, name, obj, mode, w, false, None).await
-    }
-
-    /// Like [`Self::update_with_warnings`], passing a pre-parsed `live_doc`
-    /// for `read_rev` so SSA tracking skips re-encoding `old` to JSON when the
-    /// stored entry is still at `read_rev`.
-    pub(crate) async fn update_with_warnings_live<K: ApiKind>(
-        &self,
-        ns: &str,
-        name: &str,
-        obj: K,
-        mode: UpdateMode,
-        w: &WriteOpts<'_>,
-        live_doc: Option<(&rk_dyndoc::DynDoc, Revision)>,
-    ) -> ApiResult<(K, bool, Vec<String>)> {
-        self.update_with(ns, name, obj, mode, w, false, live_doc)
+    ) -> ApiResult<(ErasedObj, bool, Vec<String>)> {
+        self.update_with_erased(ops, ns, name, obj, mode, w, false, None)
             .await
     }
 
-    /// A client `PUT` (`is_put = true`): [`Self::update`] with upstream's
-    /// `rest.DefaultUpdatedObjectInfo` + `Store.Update` client-PUT semantics:
-    /// * a non-empty `metadata.uid` is enforced as a storage UID precondition
-    ///   (`409 Conflict`) before RV parsing, admission, or creation
-    ///   (`registry/rest/update.go:202`, `storage/etcd3/store.go:510`);
-    /// * on a missing object of an `AllowCreateOnUpdate` kind (including
-    ///   `Service/status`) with an empty `metadata.uid`, creation proceeds even
-    ///   when the body carries a numeric `resourceVersion`
-    ///   (`registry/generic/registry/store.go:714-746`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn update_with_warnings_live_erased(
+        &self,
+        ops: &'static KindOps,
+        ns: &str,
+        name: &str,
+        obj: ErasedObj,
+        mode: UpdateMode,
+        w: &WriteOpts<'_>,
+        live_doc: Option<(&rk_dyndoc::DynDoc, Revision)>,
+    ) -> ApiResult<(ErasedObj, bool, Vec<String>)> {
+        self.update_with_erased(ops, ns, name, obj, mode, w, false, live_doc)
+            .await
+    }
+
+    /// Client `PUT` update with upstream UID precondition and create-on-update
+    /// semantics.
     pub async fn update_put<K: ApiKind>(
         &self,
         ns: &str,
@@ -2651,39 +2686,44 @@ impl<S: KvStore> ApiPipeline<S> {
         w: &WriteOpts<'_>,
     ) -> ApiResult<(K, bool)> {
         let (out, created, _warnings) = self
-            .update_put_with_warnings(ns, name, obj, mode, w)
+            .update_put_with_warnings_erased(
+                kind_ops_of::<K>(),
+                ns,
+                name,
+                ErasedObj::new(obj),
+                mode,
+                w,
+            )
             .await?;
-        Ok((out, created))
+        Ok((out.into_typed::<K>(), created))
     }
 
-    /// A client `PUT`, also returning strategy `WarningsOnUpdate` (or
-    /// `WarningsOnCreate` on create-on-update).
-    pub(crate) async fn update_put_with_warnings<K: ApiKind>(
+    pub(crate) async fn update_put_with_warnings_erased(
         &self,
+        ops: &'static KindOps,
         ns: &str,
         name: &str,
-        obj: K,
+        obj: ErasedObj,
         mode: UpdateMode,
         w: &WriteOpts<'_>,
-    ) -> ApiResult<(K, bool, Vec<String>)> {
-        self.update_with(ns, name, obj, mode, w, true, None).await
+    ) -> ApiResult<(ErasedObj, bool, Vec<String>)> {
+        self.update_with_erased(ops, ns, name, obj, mode, w, true, None)
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn update_with<K: ApiKind>(
+    async fn update_with_erased(
         &self,
+        ops: &'static KindOps,
         ns: &str,
         name: &str,
-        mut obj: K,
+        mut obj: ErasedObj,
         mode: UpdateMode,
         w: &WriteOpts<'_>,
         is_put: bool,
         live_doc: Option<(&rk_dyndoc::DynDoc, Revision)>,
-    ) -> ApiResult<(K, bool, Vec<String>)> {
-        check_item_scope::<K>(ns)?;
-        // Upstream `endpoints/handlers/namer.go:69-85` + `handlers/rest.go:273`:
-        // an empty `metadata.name` (including `generateName`-only bodies) fails
-        // with "was undeterminable: name must be provided".
+    ) -> ApiResult<(ErasedObj, bool, Vec<String>)> {
+        check_item_scope_def(ops.def, ns)?;
         if obj.meta().name.is_empty() {
             return Err(ApiError::bad_request(format!(
                 "the name of the object ({name} based on URL) was undeterminable: name must be provided"
@@ -2695,16 +2735,17 @@ impl<S: KvStore> ApiPipeline<S> {
                 obj.meta().name
             )));
         }
-        ensure_namespace::<K>(ns, &mut obj)?;
-        let alloc = if K::DEF.id == ResourceId::Services && mode == UpdateMode::Main {
+        ensure_namespace_erased(ops.def, ns, &mut *obj)?;
+        let alloc = if ops.def.id == ResourceId::Services && mode == UpdateMode::Main {
             Some(self.svc_alloc.lock().await)
         } else {
             None
         };
-        Box::pin(self.update_locked(
+        Box::pin(self.update_locked_erased(
+            ops,
             ns,
             name,
-            UpdateInput::Object(&mut obj, live_doc),
+            UpdateInput::Object(Some(obj), live_doc),
             mode,
             w,
             is_put,
@@ -2713,12 +2754,12 @@ impl<S: KvStore> ApiPipeline<S> {
         .await
     }
 
-    async fn stage_update_quota<K: ApiKind>(
+    async fn stage_update_quota_erased(
         &self,
         ns: &str,
         entry_key: &str,
-        new: &mut K,
-        old: &K,
+        new: &mut dyn DynApiObj,
+        old: &dyn DynApiObj,
         dry_run: bool,
     ) -> ApiResult<crate::quota::QuotaStage> {
         if self.quota_enabled() {
@@ -2736,17 +2777,13 @@ impl<S: KvStore> ApiPipeline<S> {
         Ok(crate::quota::QuotaStage::default())
     }
 
-    /// Post-commit quota work of an update: the authoritative recount a
-    /// write of a deadline-released Pod owes (`recount_after`, see
-    /// [`crate::quota::QuotaCharge::finish`]), then the immediate recount of
-    /// a staged `ResourceQuota` (adopted into `out`).
-    async fn after_update_quota<K: ApiKind>(
+    async fn after_update_quota_erased(
         &self,
         ns: &str,
         entry_key: &str,
         stage: crate::quota::QuotaStage,
         recount_after: bool,
-        out: &mut K,
+        out: &mut dyn DynApiObj,
     ) -> ApiResult<()> {
         Box::pin(self.recount_quota_usage(ns, recount_after)).await;
         if stage.needs_reconcile {
@@ -2759,10 +2796,6 @@ impl<S: KvStore> ApiPipeline<S> {
         Ok(())
     }
 
-    /// Runs a `/scale` write through the shared `GuaranteedUpdate` loop
-    /// ([`Self::update_locked`]), matching upstream `ScaleREST.Update`
-    /// (`apps/deployment/storage/storage.go:321-482`,
-    /// `registry/generic/registry/store.go:721-809`, `etcd3/store.go:617`).
     pub(crate) async fn update_scale_locked<K: ApiKind>(
         &self,
         ns: &str,
@@ -2771,7 +2804,8 @@ impl<S: KvStore> ApiPipeline<S> {
         w: &WriteOpts<'_>,
         is_put: bool,
     ) -> ApiResult<K> {
-        let (out, _, _) = Box::pin(self.update_locked(
+        let (out, _, _) = Box::pin(self.update_locked_erased(
+            kind_ops_of::<K>(),
             ns,
             name,
             UpdateInput::Scale(scale),
@@ -2781,72 +2815,47 @@ impl<S: KvStore> ApiPipeline<S> {
             None,
         ))
         .await?;
-        Ok(out)
+        Ok(out.into_typed::<K>())
     }
 
-    /// The shared `GuaranteedUpdate` loop of [`Self::update`],
-    /// [`Self::update_put`], and [`Self::update_scale_locked`] (holding the
-    /// Service allocation lock `alloc`, if any).
-    ///
-    /// Upstream `k8s.io/apiserver@v0.37.3` (`registry/generic/registry/store.go:709-860`,
-    /// `storage/etcd3/store.go:510, 617`, `endpoints/handlers/update.go:162-190`,
-    /// `apps/deployment/storage/storage.go:321-482`,
-    /// `rbac/role/policybased/storage.go:85-98`):
-    /// * When `is_put` is `true` (main resource, `/status`, and `/scale` PUT):
-    ///   each storage attempt (1) reads the current object, (2) enforces a
-    ///   non-empty `metadata.uid` precondition (`409`) before admission or RV
-    ///   parsing, (3) builds the candidate from the original client input and
-    ///   runs mutating UPDATE admission once against `old`, (4) runs the RBAC
-    ///   escalation/bind check inside `UpdatedObject` on the admitted object,
-    ///   (5) compares `metadata.resourceVersion` (`409` / unconditional adopt),
-    ///   (6) runs validation and validating admission, and (7) commits via CAS,
-    ///   retrying from the original client input on any CAS conflict (`Commit::Changed`).
-    /// * When `is_put` is `false` (PATCH / SSA / internal writers): the pinned
-    ///   revision fence is checked first so a stale patch surfaces `409`
-    ///   `storage_race` to its outer retry loop without re-running admission.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    async fn update_locked<K: ApiKind>(
+    async fn update_locked_erased(
         &self,
+        ops: &'static KindOps,
         ns: &str,
         name: &str,
-        mut input: UpdateInput<'_, K>,
+        mut input: UpdateInput<'_>,
         mode: UpdateMode,
         w: &WriteOpts<'_>,
         is_put: bool,
         mut alloc: Option<tokio::sync::MutexGuard<'_, ()>>,
-    ) -> ApiResult<(K, bool, Vec<String>)> {
-        if !K::DEF.has(crate::registry::SUB_SCALE) && mode == UpdateMode::Scale {
+    ) -> ApiResult<(ErasedObj, bool, Vec<String>)> {
+        if !ops.def.has(crate::registry::SUB_SCALE) && mode == UpdateMode::Scale {
             return Err(ApiError::route_not_found());
         }
         if let Some(err) = ApiError::invalid_name_param(name) {
             return Err(err);
         }
-        let key = K::DEF.key(ns, name);
+        let key = ops.def.key(ns, name);
         ApiError::validate_storage_key(&key)?;
-        let allows_create =
-            matches!(input, UpdateInput::Object(_, _)) && allows_create_on_update::<K>(mode);
+        let allows_create = matches!(input, UpdateInput::Object(_, _))
+            && allows_create_on_update_def(ops.def, mode);
         let mut reallocs = 0;
         for _ in 0..MAX_RETRIES {
             let found = self
-                .fetch_entry::<K>(ns, name)
+                .fetch_entry_def(ops.def, ns, name)
                 .await
-                .map_err(|e| ApiError::store(qr::<K>(), name, &e))?;
+                .map_err(|e| ApiError::store(ops.qr(), name, &e))?;
             let Some((entry_key, entry)) = found else {
-                let UpdateInput::Object(ref obj, _) = input else {
-                    return Err(ApiError::not_found(qr::<K>(), name).storage_race());
+                let UpdateInput::Object(Some(ref obj), _) = input else {
+                    return Err(ApiError::not_found(ops.qr(), name).storage_race());
                 };
                 if !allows_create {
-                    // Upstream `store.go:705-706` + `etcd3/store.go:1195`:
-                    // `ignoreNotFound` is false, so missing objects return 404
-                    // before UID precondition or RV parsing.
-                    return Err(ApiError::not_found(qr::<K>(), name).storage_race());
+                    return Err(ApiError::not_found(ops.qr(), name).storage_race());
                 }
                 if is_put && !obj.meta().uid.is_empty() {
-                    // `GuaranteedUpdate(ignoreNotFound)` checks the UID
-                    // precondition against the empty object before RV parsing,
-                    // admission, or create-on-update (`etcd3/store.go:510`).
                     return Err(ApiError::update_precondition_uid(
-                        qr::<K>(),
+                        ops.qr(),
                         name,
                         &key,
                         &obj.meta().uid,
@@ -2855,21 +2864,16 @@ impl<S: KvStore> ApiPipeline<S> {
                 }
                 let want = parse_object_rv(&obj.meta().resource_version)?;
                 if !(is_put || want.is_none()) {
-                    return Err(ApiError::not_found(qr::<K>(), name).storage_race());
+                    return Err(ApiError::not_found(ops.qr(), name).storage_race());
                 }
-                // `rest.Update` create-on-update: full create path (Service
-                // `/status` skips allocation and carries `"status"` through
-                // authz, admission, and field management). On a concurrent
-                // create collision, retry the `GuaranteedUpdate` loop from the
-                // original pristine `obj` against the winner (`etcd3/store.go:617`).
                 drop(alloc.take());
                 let via = CreateVia::Update {
                     sub: mode.subresource(),
                 };
-                match Box::pin(self.create_via(ns, name, (**obj).clone(), w, via)).await {
+                match Box::pin(self.create_via_erased(ops, ns, name, obj.clone(), w, via)).await {
                     Ok((out, warnings)) => return Ok((out, true, warnings)),
                     Err(e) if e.reason() == "AlreadyExists" && e.is_storage_race() => {
-                        if K::DEF.id == ResourceId::Services && mode == UpdateMode::Main {
+                        if ops.def.id == ResourceId::Services && mode == UpdateMode::Main {
                             alloc = Some(self.svc_alloc.lock().await);
                         }
                         continue;
@@ -2877,9 +2881,10 @@ impl<S: KvStore> ApiPipeline<S> {
                     Err(e) => return Err(e),
                 }
             };
-            let old = self.decode_stored_for_read::<K>(&entry)?;
+            let old = self.decode_stored_for_read_erased(ops, &entry)?;
             let (attempt, want, mut dedup_warnings, attempt_w, mutate_snap) = self
-                .build_update_candidate(
+                .build_update_candidate_erased(
+                    ops,
                     ns,
                     name,
                     &entry_key,
@@ -2891,10 +2896,9 @@ impl<S: KvStore> ApiPipeline<S> {
                     is_put,
                 )
                 .await?;
-            // When `is_put` is true (or `mode == UpdateMode::Scale`), mutating
-            // admission already ran once above before the RV check.
             let (mut new, mut plan, post_dedup_warning) = match self
-                .prepare_update(
+                .prepare_update_erased(
+                    ops,
                     ns,
                     name,
                     &old,
@@ -2907,18 +2911,13 @@ impl<S: KvStore> ApiPipeline<S> {
                 .await
             {
                 Ok(v) => v,
-                // A Service allocation `422` (e.g. a requested NodePort
-                // "taken" by a replacement of this very Service, re-created
-                // since our read) is only reported against an unchanged
-                // object: on a client PUT, retry against the fresh object so
-                // UID/admission/RV run on the winner; for non-PUT, report
-                // `409` (versioned) / `404` (deleted) or retry unconditional.
                 Err(e)
-                    if K::DEF.id == ResourceId::Services
+                    if ops.def.id == ResourceId::Services
                         && mode == UpdateMode::Main
                         && e.code() == 422 =>
                 {
-                    self.classify_service_alloc_422::<K>(
+                    self.classify_service_alloc_422_def(
+                        ops.def,
                         &key,
                         name,
                         entry.mod_rev,
@@ -2934,14 +2933,9 @@ impl<S: KvStore> ApiPipeline<S> {
             if let Some(w_msg) = post_dedup_warning {
                 dedup_warnings.push(w_msg);
             }
-            // `ResourceQuota`: a quota's `spec` update stages a recount and
-            // bumps the namespace's quota generation key; any usage or scope
-            // change is charged (or released) in the update's batch, enforcing
-            // positive deltas (except on Pod `/status`, see
-            // [`enforce_quota_on_update`]).
-            let removing = should_delete_during_update(&new, &old);
+            let removing = should_delete_during_update_erased(&*new, &*old);
             let stage = if mode == UpdateMode::Main && !removing {
-                self.stage_update_quota(ns, &entry_key, &mut new, &old, w.dry_run)
+                self.stage_update_quota_erased(ns, &entry_key, &mut *new, &*old, w.dry_run)
                     .await?
             } else {
                 crate::quota::QuotaStage::default()
@@ -2950,45 +2944,51 @@ impl<S: KvStore> ApiPipeline<S> {
                 ns,
                 name,
                 key: &entry_key,
-                enforce: enforce_quota_on_update::<K>(removing, mode),
+                enforce: enforce_quota_on_update_def(ops.def, removing, mode),
                 dry_run: w.dry_run,
                 bump_gen: stage.bump_gen,
             };
-            let charge =
-                Box::pin(self.quota_charge::<K>(&req, (!removing).then_some(&new), Some(&old)))
-                    .await?;
+            let charge = Box::pin(self.quota_charge_erased(
+                ops.def,
+                &req,
+                (!removing).then_some(&*new),
+                Some(&*old),
+            ))
+            .await?;
             plan.ops.extend(charge.ops.iter().cloned());
             let committed = self
-                .commit_update(ns, name, &key, &entry_key, &entry, &old, &mut new, w, &plan)
+                .commit_update_erased(ops, ns, name, &key, &entry_key, &entry, &old, new, w, &plan)
                 .await;
             let recount_after = charge.finish();
             match committed? {
                 Commit::Done(mut out) => {
-                    let after =
-                        self.after_update_quota(ns, &entry_key, stage, recount_after, &mut out);
+                    let after = self.after_update_quota_erased(
+                        ns,
+                        &entry_key,
+                        stage,
+                        recount_after,
+                        &mut *out,
+                    );
                     Box::pin(after).await?;
                     if mode == UpdateMode::Main {
-                        dedup_warnings.extend(out.warnings_on_update(&old));
+                        dedup_warnings.extend((ops.warnings_on_update)(&out, &old));
                     }
                     return Ok((out, false, dedup_warnings));
                 }
-                // Upstream `etcd3/store.go:617`: on a client PUT, any CAS
-                // conflict retries `GuaranteedUpdate` from the original client
-                // input against the winning object (re-running UID, mutating
-                // admission, RBAC, and RV check). Non-PUT callers (PATCH/SSA)
-                // return `storage_race` to their outer re-patch loop when pinned.
                 Commit::Changed if is_put => {}
                 Commit::Changed if want.is_some() => {
-                    return Err(ApiError::conflict_modified(qr::<K>(), name).storage_race());
+                    return Err(ApiError::conflict_modified(ops.qr(), name).storage_race());
                 }
                 Commit::Changed => {}
                 // The object is unchanged but a side operation (quota gen/usage
-                // or reservation) raced. When `build_update_candidate` moved a
-                // versioned non-Service PATCH/SSA input out of `*obj`, return a
-                // `storage_race` conflict to the outer re-patch loop rather
-                // than retrying internally with a cleared input.
-                Commit::Raced if !is_put && want.is_some() && K::DEF.id != ResourceId::Services => {
-                    return Err(ApiError::conflict_modified(qr::<K>(), name).storage_race());
+                // or reservation) raced. When `build_update_candidate_erased`
+                // moved a versioned non-Service PATCH/SSA input out of `*obj`,
+                // return a `storage_race` conflict to the outer re-patch loop
+                // rather than retrying internally with a cleared input.
+                Commit::Raced
+                    if !is_put && want.is_some() && ops.def.id != ResourceId::Services =>
+                {
+                    return Err(ApiError::conflict_modified(ops.qr(), name).storage_race());
                 }
                 // The object is unchanged but an auto-allocated value or an
                 // old reservation raced: re-allocate (bounded).
@@ -3000,11 +3000,13 @@ impl<S: KvStore> ApiPipeline<S> {
                 }
             }
         }
-        Err(ApiError::conflict_modified(qr::<K>(), name))
+        Err(ApiError::conflict_modified(ops.qr(), name))
     }
 
-    async fn classify_service_alloc_422<K: ApiKind>(
+    #[allow(clippy::too_many_arguments)]
+    async fn classify_service_alloc_422_def(
         &self,
+        def: &ResourceDef,
         key: &str,
         name: &str,
         mod_rev: Revision,
@@ -3012,39 +3014,37 @@ impl<S: KvStore> ApiPipeline<S> {
         is_put: bool,
         err: ApiError,
     ) -> ApiResult<()> {
+        let gr_k = gr(def.group, def.resource);
         let cur = self
             .fetch(key)
             .await
-            .map_err(|e| ApiError::store(qr::<K>(), name, &e))?;
+            .map_err(|e| ApiError::store(gr_k, name, &e))?;
         match cur {
             Some(c) if c.mod_rev == mod_rev => Err(err),
             _ if is_put => Ok(()),
-            None if want.is_some() => Err(ApiError::not_found(qr::<K>(), name).storage_race()),
+            None if want.is_some() => Err(ApiError::not_found(gr_k, name).storage_race()),
             Some(_) if want.is_some() => {
-                Err(ApiError::conflict_modified(qr::<K>(), name).storage_race())
+                Err(ApiError::conflict_modified(gr_k, name).storage_race())
             }
             _ => Ok(()),
         }
     }
 
-    /// Builds one `GuaranteedUpdate` attempt candidate against `old`:
-    /// enforces UID precondition (`etcd3/store.go:510`), runs `UpdatedObject`
-    /// (field tracking, mutating UPDATE admission, RBAC escalation/bind checks),
-    /// and validates `metadata.resourceVersion` (`store.go:721-809`).
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    async fn build_update_candidate<'w, K: ApiKind>(
+    async fn build_update_candidate_erased<'w>(
         &self,
+        ops: &'static KindOps,
         ns: &str,
         name: &str,
         entry_key: &str,
         mod_rev: Revision,
-        old: &K,
-        input: &mut UpdateInput<'_, K>,
+        old: &ErasedObj,
+        input: &mut UpdateInput<'_>,
         mode: UpdateMode,
         w: &WriteOpts<'w>,
         is_put: bool,
     ) -> ApiResult<(
-        K,
+        ErasedObj,
         Option<Revision>,
         Vec<String>,
         WriteOpts<'w>,
@@ -3052,39 +3052,45 @@ impl<S: KvStore> ApiPipeline<S> {
     )> {
         let mut dedup_warnings = Vec::new();
         match input {
-            UpdateInput::Object(obj, live_doc) => {
+            UpdateInput::Object(obj_slot, live_doc) => {
+                let Some(obj_ref) = obj_slot.as_ref() else {
+                    return Err(ApiError::conflict_modified(ops.qr(), name).storage_race());
+                };
                 let reused_doc = (*live_doc).and_then(|(doc, rev)| (rev == mod_rev).then_some(doc));
-                if is_put && !obj.meta().uid.is_empty() && obj.meta().uid != old.meta().uid {
+                if is_put && !obj_ref.meta().uid.is_empty() && obj_ref.meta().uid != old.meta().uid
+                {
                     return Err(ApiError::update_precondition_uid(
-                        qr::<K>(),
+                        ops.qr(),
                         name,
                         entry_key,
-                        &obj.meta().uid,
+                        &obj_ref.meta().uid,
                         &old.meta().uid,
                     ));
                 }
-                let has_versioned_rv =
-                    matches!(parse_object_rv(&obj.meta().resource_version), Ok(Some(_)));
-                let can_move =
-                    w.dry_run || (!is_put && has_versioned_rv && K::DEF.id != ResourceId::Services);
+                let has_versioned_rv = matches!(
+                    parse_object_rv(&obj_ref.meta().resource_version),
+                    Ok(Some(_))
+                );
+                let can_move = w.dry_run
+                    || (!is_put && has_versioned_rv && ops.def.id != ResourceId::Services);
                 let mut attempt = if can_move {
-                    core::mem::take(*obj)
+                    match obj_slot.take() {
+                        Some(o) => o,
+                        None => {
+                            return Err(ApiError::conflict_modified(ops.qr(), name).storage_race());
+                        }
+                    }
                 } else {
-                    obj.clone()
+                    obj_ref.clone()
                 };
                 let mut mutate_snap = None;
                 let want = if is_put {
-                    // Upstream `store.go:721-809` + `update.go:162-190` +
-                    // `rbac/*/policybased/storage.go:85-98`:
-                    // `UpdatedObject` runs field tracking, mutating UPDATE
-                    // admission, and RBAC escalation/bind checks on the
-                    // admitted object BEFORE `ObjectResourceVersion` and the
-                    // RV conflict check (`409`).
-                    self.track_incoming_update(
+                    self.track_incoming_update_erased(
+                        ops,
                         name,
-                        old,
+                        &**old,
                         reused_doc,
-                        &mut attempt,
+                        &mut *attempt,
                         mode,
                         w,
                         true,
@@ -3099,7 +3105,7 @@ impl<S: KvStore> ApiPipeline<S> {
                             ns_pin: None,
                         };
                         mutate_snap = self
-                            .admit_mutate::<K>(&a, &mut attempt, Some(old), w)
+                            .admit_mutate_erased(ops, &a, &mut attempt, Some(old), w)
                             .await?;
                         if let Some(w_msg) =
                             dedup_owner_references(&mut attempt.meta_mut().owner_references, true)
@@ -3108,32 +3114,40 @@ impl<S: KvStore> ApiPipeline<S> {
                         }
                     }
                     if mode == UpdateMode::Main {
-                        self.check_rbac_write::<K>(ns, name, Some(old), &attempt, w.identity)
-                            .await?;
-                        Box::pin(self.check_admission_param_write::<K>(
-                            Some(old),
-                            &attempt,
+                        self.check_rbac_write_erased(
+                            ops.def,
+                            ns,
+                            name,
+                            Some(&**old),
+                            &*attempt,
+                            w.identity,
+                        )
+                        .await?;
+                        Box::pin(self.check_admission_param_write_erased(
+                            Some(&**old),
+                            &*attempt,
                             w.identity,
                         ))
                         .await?;
                     }
-                    check_update_rv(&mut attempt, name, mod_rev)?
+                    check_update_rv_erased(ops.def, &mut *attempt, name, mod_rev)?
                 } else {
-                    let want = check_update_rv(&mut attempt, name, mod_rev)?;
-                    self.track_incoming_update(
+                    let want = check_update_rv_erased(ops.def, &mut *attempt, name, mod_rev)?;
+                    self.track_incoming_update_erased(
+                        ops,
                         name,
-                        old,
+                        &**old,
                         reused_doc,
-                        &mut attempt,
+                        &mut *attempt,
                         mode,
                         w,
                         false,
                         &mut dedup_warnings,
                     )?;
                     if mode == UpdateMode::Main {
-                        Box::pin(self.check_admission_param_write::<K>(
-                            Some(old),
-                            &attempt,
+                        Box::pin(self.check_admission_param_write_erased(
+                            Some(&**old),
+                            &*attempt,
                             w.identity,
                         ))
                         .await?;
@@ -3143,13 +3157,13 @@ impl<S: KvStore> ApiPipeline<S> {
                 Ok((attempt, want, dedup_warnings, *w, mutate_snap))
             }
             UpdateInput::Scale(scale) => {
-                if !K::DEF.has(crate::registry::SUB_SCALE) {
+                if !ops.def.has(crate::registry::SUB_SCALE) {
                     return Err(ApiError::route_not_found());
                 }
                 if is_put {
                     if !scale.metadata.uid.is_empty() && scale.metadata.uid != old.meta().uid {
                         return Err(ApiError::update_precondition_uid(
-                            qr::<K>(),
+                            ops.qr(),
                             name,
                             entry_key,
                             &scale.metadata.uid,
@@ -3157,34 +3171,35 @@ impl<S: KvStore> ApiPipeline<S> {
                         ));
                     }
                 } else {
-                    // Non-PUT scale patch (`merge_scale_patch`): validate
-                    // replicas/UID and check the pinned revision fence before
-                    // mutating admission.
                     crate::subresource::check_scale_replicas(name, scale)?;
-                    crate::subresource::check_scale_uid(old, scale, name)?;
+                    crate::subresource::check_scale_uid_erased(ops.def, &**old, scale, name)?;
                     let mut probe = old.clone();
                     probe
                         .meta_mut()
                         .resource_version
                         .clone_from(&scale.metadata.resource_version);
-                    check_update_rv(&mut probe, name, mod_rev)?;
+                    check_update_rv_erased(ops.def, &mut *probe, name, mod_rev)?;
                 }
-                // Upstream `apps/deployment/storage/storage.go:445-474`:
-                // `scaleUpdatedObjectInfo.UpdatedObject` runs `Scale` mutating
-                // admission, validates the mutated `Scale`, tracks managed
-                // fields in `Scale` space, and transfers `spec.replicas` +
-                // `resourceVersion` onto a copy of `old` BEFORE
-                // `store.go:730-809` checks RV.
-                let old_scale = crate::subresource::scale_of(old)?;
-                let admitted = self.admit_scale_mutate(old, scale, ns, name, w).await?;
-                crate::subresource::validate_scale_update(ns, name, old, &admitted)?;
+                let old_scale = crate::subresource::scale_of_erased(&**old)?;
+                let admitted = self
+                    .admit_scale_mutate_erased(ops.def, &**old, scale, ns, name, w)
+                    .await?;
+                crate::subresource::validate_scale_update_erased(
+                    ops.def, ns, name, &**old, &admitted,
+                )?;
                 let mut attempt = old.clone();
                 let mut attempt_w = *w;
                 if let Tracking::Update(manager) = w.tracking {
                     let mut new_scale = old_scale.clone();
                     new_scale.spec.replicas = admitted.spec.replicas;
-                    match crate::ssa::track_scale(old, &old_scale, &new_scale, manager, self.now())
-                    {
+                    match crate::ssa::track_scale_erased(
+                        ops.def,
+                        &**old,
+                        &old_scale,
+                        &new_scale,
+                        manager,
+                        self.now(),
+                    ) {
                         Some(m) => {
                             attempt.meta_mut().managed_fields = m;
                             attempt_w.tracking = Tracking::Applied;
@@ -3199,19 +3214,20 @@ impl<S: KvStore> ApiPipeline<S> {
                     .meta_mut()
                     .resource_version
                     .clone_from(&admitted.metadata.resource_version);
-                let want = check_update_rv(&mut attempt, name, mod_rev)?;
+                let want = check_update_rv_erased(ops.def, &mut *attempt, name, mod_rev)?;
                 Ok((attempt, want, dedup_warnings, attempt_w, None))
             }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn track_incoming_update<K: ApiKind>(
+    fn track_incoming_update_erased(
         &self,
+        ops: &KindOps,
         name: &str,
-        old: &K,
+        old: &dyn DynApiObj,
         live_doc: Option<&rk_dyndoc::DynDoc>,
-        attempt: &mut K,
+        attempt: &mut dyn DynApiObj,
         mode: UpdateMode,
         w: &WriteOpts<'_>,
         is_put: bool,
@@ -3219,9 +3235,6 @@ impl<S: KvStore> ApiPipeline<S> {
     ) -> ApiResult<()> {
         attempt.convert_incoming();
         attempt.default_incoming(self.now());
-        // `apiserver/pkg/endpoints/handlers/update.go:226`: PUT dedups owner
-        // references before updating managed fields (PATCH dedups only after
-        // mutating admission, `patch.go:702-708`).
         if is_put {
             if let Some(w_msg) =
                 dedup_owner_references(&mut attempt.meta_mut().owner_references, false)
@@ -3230,12 +3243,11 @@ impl<S: KvStore> ApiPipeline<S> {
             }
         }
         if mode == UpdateMode::Main {
-            // Before tracking rewrites them: caller-directed `managedFields`
-            // changes by a GC-only RBAC writer are `403`.
-            self.check_gc_only_rbac_managed_fields::<K>(name, old, attempt, w.identity)?;
+            self.check_gc_only_rbac_managed_fields_erased(ops.def, name, old, attempt, w.identity)?;
         }
         if let Tracking::Update(manager) = w.tracking {
-            crate::ssa::track_with_live_doc(
+            crate::ssa::track_with_live_doc_erased(
+                ops,
                 Some(old),
                 live_doc,
                 attempt,
@@ -3248,17 +3260,18 @@ impl<S: KvStore> ApiPipeline<S> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn prepare_update<K: ApiKind>(
+    async fn prepare_update_erased(
         &self,
+        ops: &'static KindOps,
         ns: &str,
         name: &str,
-        old: &K,
-        new: K,
+        old: &ErasedObj,
+        new: ErasedObj,
         mode: UpdateMode,
         w: &WriteOpts<'_>,
         already_mutated: bool,
         mut mutate_snap: Option<Box<crate::admission::Snapshot>>,
-    ) -> ApiResult<(K, SvcPlan, Option<String>)> {
+    ) -> ApiResult<(ErasedObj, SvcPlan, Option<String>)> {
         let sub = mode.subresource();
         let mut new = new;
         let a = Admit {
@@ -3270,28 +3283,22 @@ impl<S: KvStore> ApiPipeline<S> {
         };
         let mut post_dedup_warning = None;
         if !already_mutated && mode != UpdateMode::Scale {
-            mutate_snap = self.admit_mutate::<K>(&a, &mut new, Some(old), w).await?;
+            mutate_snap = self
+                .admit_mutate_erased(ops, &a, &mut new, Some(old), w)
+                .await?;
             // `update.go:187`, `patch.go:702-708`: dedup owner references
             // after mutating admission and before validation.
             post_dedup_warning = dedup_owner_references(&mut new.meta_mut().owner_references, true);
         }
-        // Upstream `handlers/update.go:180-211` + `policybased/storage.go:107-143`:
-        // mutating admission transformers run BEFORE the policybased RBAC
-        // escalation/bind check on the resulting object. For `is_put`
-        // (`already_mutated`), `build_update_candidate` already ran both
-        // before the RV check.
         if !already_mutated && mode == UpdateMode::Main {
-            self.check_rbac_write::<K>(ns, name, Some(old), &new, w.identity)
+            self.check_rbac_write_erased(ops.def, ns, name, Some(&**old), &*new, w.identity)
                 .await?;
         }
         let mut plan = SvcPlan::default();
         if matches!(mode, UpdateMode::Main | UpdateMode::Scale) {
-            // An update that removes the last finalizer of a deleting
-            // Service deletes it: values are still verified, nothing new is
-            // reserved and every owned old value is released atomically.
             let reserve = if w.dry_run {
                 Reserve::No
-            } else if should_delete_during_update(&new, old) {
+            } else if should_delete_during_update_erased(&*new, &**old) {
                 Reserve::Release
             } else {
                 Reserve::Hold
@@ -3300,21 +3307,18 @@ impl<S: KvStore> ApiPipeline<S> {
                 plan = self.allocate_service(svc, old.service(), reserve).await?;
             }
         }
-        // The tracked managed fields survive `BeforeUpdate` (which
-        // otherwise keeps the live object's, like an untracked write).
         let managed = w
             .tracking
             .is_on()
             .then(|| core::mem::take(&mut new.meta_mut().managed_fields));
-        let mut new = prepare_for_update(old, new, mode, self.now());
-        // Strategy checks that need the namespace or the authorizer run on
-        // the prepared object and report before the field validation.
+        let mut new = prepare_for_update_erased(ops, old, new, mode, self.now());
         let strategy_errs = if mode == UpdateMode::Status {
-            self.dra_status_errors(&new, old, w).await?
+            self.dra_status_errors(&*new, &**old, w).await?
         } else {
             ErrorList::new()
         };
-        validate_update_with(
+        validate_update_with_erased(
+            ops,
             old,
             &new,
             mode,
@@ -3323,42 +3327,32 @@ impl<S: KvStore> ApiPipeline<S> {
         )?;
         if let Some(m) = managed {
             new.meta_mut().managed_fields = m;
-            keep_managed_timestamps(&mut new, old);
+            keep_managed_timestamps_erased(ops, &mut new, old);
         }
-        if let Some((verb, signer)) = new.signer_permission(old, mode) {
+        if let Some((verb, signer)) = (ops.signer_permission)(&new, old, mode) {
             self.authorize_signer(verb, signer, w.identity)?;
         }
-        // A `/status` (or `/finalize`) write that removes the last
-        // finalizer of a deleting Service deletes it too: its spec is the
-        // stored one (reset by the strategy), so every reservation it still
-        // owns is released in the same atomic batch as the delete — exactly
-        // the plan of an immediate DELETE.
         let finalizing = matches!(mode, UpdateMode::Status | UpdateMode::Finalize)
             && !w.dry_run
-            && should_delete_during_update(&new, old);
+            && should_delete_during_update_erased(&*new, &**old);
         if let Some(svc) = old.service().filter(|_| finalizing) {
             plan = self.release_plan(svc).await?;
         }
-        if K::DEF.has(crate::registry::SUB_SCALE) && mode == UpdateMode::Scale {
-            // Upstream `apps/deployment/storage/storage.go:356` (and RS/STS/RC)
-            // + `registry/generic/registry/store.go:849`: `toScaleUpdateValidation`
-            // projects `Scale` from the updated parent AFTER parent validation,
-            // so validating webhooks see the parent's live `status.selector`
-            // and `status.replicas` even when the client omitted `status`.
-            let new_scale = crate::subresource::scale_of(&new)?;
-            self.admit_scale_validate(old, &new_scale, ns, name, w)
+        if ops.def.has(crate::registry::SUB_SCALE) && mode == UpdateMode::Scale {
+            let new_scale = crate::subresource::scale_of_erased(&*new)?;
+            self.admit_scale_validate_erased(ops.def, &**old, &new_scale, ns, name, w)
                 .await?;
         } else {
-            self.admit_validate_with_snap::<K>(&a, &new, Some(old), w, mutate_snap)
+            self.admit_validate_erased(ops, &a, &new, Some(old), w, mutate_snap)
                 .await?;
         }
-        if K::DEF.has(crate::registry::SUB_RESIZE)
+        if ops.def.has(crate::registry::SUB_RESIZE)
             && mode == UpdateMode::Resize
             && self.static_admits()
         {
             if let (Some(pod), Some(old_pod)) = (
-                (&new as &dyn core::any::Any).downcast_ref::<rk_api_core::Pod>(),
-                (old as &dyn core::any::Any).downcast_ref::<rk_api_core::Pod>(),
+                new.as_any().downcast_ref::<rk_api_core::Pod>(),
+                old.as_any().downcast_ref::<rk_api_core::Pod>(),
             ) {
                 let node = if pod.spec.node_name.is_empty() {
                     None
@@ -3407,10 +3401,9 @@ impl<S: KvStore> ApiPipeline<S> {
         Err(signer_forbidden(verb, signer))
     }
 
-    /// Create-on-update authorization (verb `create` on the target, preserving
-    /// `subresource` per upstream `endpoints/handlers/update.go:192-203`).
-    pub(crate) async fn authorize_create_on_update<K: ApiKind>(
+    pub(crate) async fn authorize_create_on_update_def(
         &self,
+        def: &ResourceDef,
         ns: &str,
         name: &str,
         subresource: &str,
@@ -3423,9 +3416,9 @@ impl<S: KvStore> ApiPipeline<S> {
                 identity,
                 verb: "create",
                 resource_request: true,
-                api_group: K::DEF.group,
-                api_version: K::DEF.version,
-                resource: K::DEF.resource,
+                api_group: def.group,
+                api_version: def.version,
+                resource: def.resource,
                 subresource,
                 namespace: ns,
                 name,
@@ -3436,30 +3429,21 @@ impl<S: KvStore> ApiPipeline<S> {
         )
     }
 
-    /// Upstream `validatingadmissionpolicy/authz.go`,
-    /// `validatingadmissionpolicybinding/authz.go`,
-    /// `mutatingadmissionpolicy/authz.go`,
-    /// `mutatingadmissionpolicybinding/authz.go`:
-    ///
-    /// * Writing a policy with `spec.paramKind` (on CREATE, or on
-    ///   UPDATE/PATCH/Apply whenever `paramKind` changes) requires `get`
-    ///   authorization on the referenced parameter kind.
-    /// * Writing a binding with `spec.paramRef` (on CREATE, or on
-    ///   UPDATE/PATCH/Apply whenever `paramRef` or `policyName` changes)
-    ///   requires `get` (when `name` is set) or `list` (when `selector` is
-    ///   set) authorization on the referenced policy's `paramKind` at the
-    ///   referenced scope.
-    pub(crate) async fn check_admission_param_write<K: ApiKind>(
+    pub(crate) async fn check_admission_param_write_erased(
         &self,
-        old: Option<&K>,
-        new: &K,
+        old: Option<&dyn DynApiObj>,
+        new: &dyn DynApiObj,
         identity: &Identity,
     ) -> ApiResult<()> {
         let Some(obj) = new.admission_param() else {
             return Ok(());
         };
-        self.check_admission_param_write_obj(old.and_then(ApiKind::admission_param), obj, identity)
-            .await
+        self.check_admission_param_write_obj(
+            old.and_then(DynApiObj::admission_param),
+            obj,
+            identity,
+        )
+        .await
     }
 
     async fn check_admission_param_write_obj(
@@ -3665,42 +3649,41 @@ impl<S: KvStore> ApiPipeline<S> {
         Ok(())
     }
 
-    /// Writes `new` over `entry` (or deletes it when the last finalizer of a
-    /// deleting object went away), together with the Service reservation
-    /// ops of `plan` in one atomic batch.
     #[allow(clippy::too_many_arguments)]
-    async fn commit_update<K: ApiKind>(
+    async fn commit_update_erased(
         &self,
+        ops: &'static KindOps,
         ns: &str,
         name: &str,
         key: &str,
         entry_key: &str,
         entry: &KvEntry,
-        old: &K,
-        new: &mut K,
+        old: &ErasedObj,
+        mut new: ErasedObj,
         w: &WriteOpts<'_>,
         plan: &SvcPlan,
-    ) -> ApiResult<Commit<K>> {
+    ) -> ApiResult<Commit<ErasedObj>> {
         let expect = ExpectRev::Exact(entry.mod_rev);
-        if should_delete_during_update(new, old) {
+        if should_delete_during_update_erased(&*new, &**old) {
             if !w.dry_run {
-                let side = delete_side_ops::<K>(ns, name, entry_key, &plan.ops);
+                let side = delete_side_ops_def(ops.def, ns, name, entry_key, &plan.ops);
                 let Some(rev) = self
-                    .write_with::<K>(name, entry_key, expect, WriteOp::Delete, &side)
+                    .write_with_def(ops.def, name, entry_key, expect, WriteOp::Delete, &side)
                     .await?
                 else {
-                    return self.diagnose::<K>(name, entry_key, expect, new, plan).await;
+                    return self
+                        .diagnose_erased(ops.def, name, entry_key, expect, &*new, plan)
+                        .await;
                 };
                 if !plan.ops.is_empty() {
                     self.record_service_plan_committed(plan, rev);
                 }
             }
-            let mut out = core::mem::take(new);
-            out.meta_mut().resource_version = rv_string(entry.mod_rev);
-            out.stamp_type_meta();
-            return Ok(Commit::Done(out));
+            new.meta_mut().resource_version = rv_string(entry.mod_rev);
+            new.stamp_type_meta();
+            return Ok(Commit::Done(new));
         }
-        let value = encode_stored(new)?;
+        let value = encode_stored_erased(ops.def, &mut *new)?;
         let migrating = entry_key != key;
         let noop = !migrating
             && self.cfg.elide_noop_updates
@@ -3708,18 +3691,12 @@ impl<S: KvStore> ApiPipeline<S> {
             && value == entry.value
             && plan.ops.iter().all(|o| o.op.is_check());
         if w.dry_run || noop {
-            let mut out = if w.dry_run {
-                core::mem::take(new)
-            } else {
-                old.clone()
-            };
+            let mut out = if w.dry_run { new } else { old.clone() };
             out.meta_mut().resource_version = rv_string(entry.mod_rev);
             out.stamp_type_meta();
             return Ok(Commit::Done(out));
         }
         let rev = if migrating {
-            // Atomically write to the unified primary key and delete the
-            // pre-upgrade legacy key in one conditional batch.
             let mut side = Vec::with_capacity(plan.ops.len() + 1);
             side.push(BatchOp {
                 key: Bytes::copy_from_slice(entry_key.as_bytes()),
@@ -3728,7 +3705,14 @@ impl<S: KvStore> ApiPipeline<S> {
             });
             side.extend_from_slice(&plan.ops);
             match self
-                .write_with::<K>(name, key, ExpectRev::Absent, self.put_op::<K>(value), &side)
+                .write_with_def(
+                    ops.def,
+                    name,
+                    key,
+                    ExpectRev::Absent,
+                    self.put_op_def(ops.def, value),
+                    &side,
+                )
                 .await?
             {
                 Some(rev) => rev,
@@ -3736,41 +3720,43 @@ impl<S: KvStore> ApiPipeline<S> {
             }
         } else {
             let Some(rev) = self
-                .write_with::<K>(name, key, expect, self.put_op::<K>(value), &plan.ops)
+                .write_with_def(
+                    ops.def,
+                    name,
+                    key,
+                    expect,
+                    self.put_op_def(ops.def, value),
+                    &plan.ops,
+                )
                 .await?
             else {
-                return self.diagnose::<K>(name, key, expect, new, plan).await;
+                return self
+                    .diagnose_erased(ops.def, name, key, expect, &*new, plan)
+                    .await;
             };
             rev
         };
         if !plan.ops.is_empty() {
             self.record_service_plan_committed(plan, rev);
         }
-        let mut out = core::mem::take(new);
-        out.meta_mut().resource_version = rv_string(rev);
-        out.stamp_type_meta();
-        Ok(Commit::Done(out))
+        new.meta_mut().resource_version = rv_string(rev);
+        new.stamp_type_meta();
+        Ok(Commit::Done(new))
     }
 
-    /// Classifies a conflicting [`Self::write_with`]: the object changed,
-    /// an explicitly requested Service value was lost (`422`), or an
-    /// auto-allocated value / old reservation raced. The object and the
-    /// reservations are read at ONE pinned revision, so a delete +
-    /// re-create of the object onto a requested value after the object
-    /// read is never a spurious `422`: it is not in the snapshot, and the
-    /// caller's next round sees the changed object (`409` / retry).
-    async fn diagnose<K: ApiKind>(
+    async fn diagnose_erased(
         &self,
+        def: &ResourceDef,
         name: &str,
         key: &str,
         expect: ExpectRev,
-        obj: &K,
+        obj: &dyn DynApiObj,
         plan: &SvcPlan,
-    ) -> ApiResult<Commit<K>> {
+    ) -> ApiResult<Commit<ErasedObj>> {
         if plan.ops.is_empty() {
             return Ok(Commit::Changed);
         }
-        let Some(at) = self.unchanged_at::<K>(name, key, expect).await? else {
+        let Some(at) = self.unchanged_at_def(def, name, key, expect).await? else {
             return Ok(Commit::Changed);
         };
         if let Some(svc) = obj.service() {
@@ -3796,8 +3782,6 @@ impl<S: KvStore> ApiPipeline<S> {
         self.delete_with::<K>(ns, name, opts, w, true).await
     }
 
-    /// DELETE; `admit = false` skips DELETE admission (callers that already
-    /// ran their own, e.g. `pods/eviction`).
     pub(crate) async fn delete_with<K: ApiKind>(
         &self,
         ns: &str,
@@ -3806,24 +3790,33 @@ impl<S: KvStore> ApiPipeline<S> {
         w: &WriteOpts<'_>,
         admit: bool,
     ) -> ApiResult<DeleteOutcome<K>> {
-        check_item_scope::<K>(ns)?;
+        Ok(self
+            .delete_with_erased(kind_ops_of::<K>(), ns, name, opts, w, admit)
+            .await?
+            .into_typed::<K>())
+    }
+
+    pub(crate) async fn delete_with_erased(
+        &self,
+        ops: &'static KindOps,
+        ns: &str,
+        name: &str,
+        opts: &DeleteOptions,
+        w: &WriteOpts<'_>,
+        admit: bool,
+    ) -> ApiResult<DeleteOutcome<ErasedObj>> {
+        check_item_scope_def(ops.def, ns)?;
         validate_delete_options(opts)?;
         if let Some(err) = ApiError::invalid_name_param(name) {
             return Err(err);
         }
         if ApiError::has_dot_segment(ns) || ApiError::has_dot_segment(name) {
-            ApiError::validate_storage_key(&K::DEF.key(ns, name))?;
+            ApiError::validate_storage_key(&ops.def.key(ns, name))?;
         }
         let unsafe_ignore_read_errors =
             opts.ignore_store_read_error_with_cluster_breaking_potential == Some(true);
-        // Upstream `staging/src/k8s.io/apiserver/pkg/endpoints/handlers/delete.go:147-160`:
-        // verify the resource's REST storage provides `CorruptObjectDeleterProvider`
-        // (returning 500 InternalError before authz/storage if not), then authorize
-        // the extra `unsafe-delete-ignore-read-errors` verb up front before
-        // touching storage, regardless of whether the object is corrupt, healthy,
-        // or missing.
         if unsafe_ignore_read_errors {
-            if !K::DEF.allows_unsafe_delete() {
+            if !ops.def.allows_unsafe_delete() {
                 return Err(ApiError::internal(
                     "no unsafe deleter provided, can not honor ignoreStoreReadErrorWithClusterBreakingPotential",
                 ));
@@ -3835,9 +3828,9 @@ impl<S: KvStore> ApiPipeline<S> {
                     identity: w.identity,
                     verb: "unsafe-delete-ignore-read-errors",
                     resource_request: true,
-                    api_group: K::DEF.group,
-                    api_version: K::DEF.version,
-                    resource: K::DEF.resource,
+                    api_group: ops.def.group,
+                    api_version: ops.def.version,
+                    resource: ops.def.resource,
                     subresource: "",
                     namespace: ns,
                     name,
@@ -3847,13 +3840,8 @@ impl<S: KvStore> ApiPipeline<S> {
                 },
             )?;
         }
-        // Upstream `pkg/registry/core/namespace/storage/storage.go:153-162` and
-        // `staging/src/k8s.io/apiextensions-apiserver/pkg/registry/customresourcedefinition/etcd.go:99-108`
-        // pin the UID from the first read when the caller supplied no explicit
-        // UID precondition, so a CAS retry cannot terminate a replacement object
-        // recreated under the same name.
         let pin_first_uid = matches!(
-            K::DEF.id,
+            ops.def.id,
             ResourceId::Namespaces | ResourceId::CustomResourceDefinitions
         ) && opts
             .preconditions
@@ -3863,18 +3851,14 @@ impl<S: KvStore> ApiPipeline<S> {
         let mut pinned_uid: Option<String> = None;
         for _ in 0..MAX_RETRIES {
             let (key, entry) = self
-                .fetch_entry::<K>(ns, name)
+                .fetch_entry_def(ops.def, ns, name)
                 .await
-                .map_err(|e| ApiError::store(qr::<K>(), name, &e))?
-                .ok_or_else(|| ApiError::not_found(qr::<K>(), name))?;
-            let obj = match self.decode_stored_for_read::<K>(&entry) {
-                // Upstream `staging/src/k8s.io/apiserver/pkg/storage/etcd3/store.go:1233-1235`
-                // + `corrupt_obj_deleter.go:135` -> `storeerr.InterpretDeleteError`:
-                // refusing unsafe delete on a decodable (healthy) object returns
-                // 409 Conflict even for a fully authorized caller.
+                .map_err(|e| ApiError::store(ops.qr(), name, &e))?
+                .ok_or_else(|| ApiError::not_found(ops.qr(), name))?;
+            let obj = match self.decode_stored_for_read_erased(ops, &entry) {
                 Ok(_) if unsafe_ignore_read_errors => {
                     return Err(ApiError::storage_invalid_obj_conflict(
-                        qr::<K>(),
+                        ops.qr(),
                         name,
                         &key,
                         "unsafe deletion is not allowed because the object is decodable from storage",
@@ -3883,7 +3867,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 Ok(obj) => obj,
                 Err(_) if unsafe_ignore_read_errors => {
                     match self
-                        .unsafe_delete_corrupt::<K>(ns, name, &key, &entry, opts, w)
+                        .unsafe_delete_corrupt_erased(ops, ns, name, &key, &entry, opts, w)
                         .await?
                     {
                         Some(out) => return Ok(out),
@@ -3892,10 +3876,11 @@ impl<S: KvStore> ApiPipeline<S> {
                 }
                 Err(e) => return Err(e),
             };
-            check_preconditions(&obj, opts)?;
+            check_preconditions_erased(ops.def, &*obj, opts)?;
             if let Some(uid) = pinned_uid.as_deref() {
                 if uid != obj.meta().uid {
-                    return Err(precondition_uid_conflict::<K>(
+                    return Err(precondition_uid_conflict_def(
+                        ops.def,
                         &obj.meta().name,
                         uid,
                         &obj.meta().uid,
@@ -3905,14 +3890,14 @@ impl<S: KvStore> ApiPipeline<S> {
                 pinned_uid = Some(obj.meta().uid.clone());
             }
             if let Some(why) = obj.delete_forbidden() {
-                return Err(ApiError::forbidden(qr::<K>(), name, &why));
+                return Err(ApiError::forbidden(ops.qr(), name, &why));
             }
             if admit {
-                self.admit_delete::<K>(ns, name, &obj, w).await?;
+                self.admit_delete_erased(ops, ns, name, &obj, w).await?;
             }
             let out = match obj.lifecycle_delete() {
                 LifecycleDelete::Generic => {
-                    self.delete_once(ns, name, &key, &entry, obj, opts, w)
+                    self.delete_once_erased(ops, ns, name, &key, &entry, obj, opts, w)
                         .await?
                 }
                 LifecycleDelete::Finalizing => {
@@ -3921,7 +3906,7 @@ impl<S: KvStore> ApiPipeline<S> {
                     Some(DeleteOutcome::Pending(obj))
                 }
                 LifecycleDelete::StartTerminating => {
-                    self.start_terminating(name, &key, &entry, obj, opts, w)
+                    self.start_terminating_erased(ops, name, &key, &entry, obj, opts, w)
                         .await?
                 }
             };
@@ -3929,18 +3914,10 @@ impl<S: KvStore> ApiPipeline<S> {
                 return Ok(out);
             }
         }
-        Err(ApiError::conflict_modified(qr::<K>(), name))
+        Err(ApiError::conflict_modified(ops.qr(), name))
     }
 
-    /// Upstream `ignoreStoreReadErrorWithClusterBreakingPotential`: removes a
-    /// stored object that can no longer be decoded (corrupt / undecodable
-    /// bytes), skipping admission, finalizers and graceful deletion. Requires
-    /// the extra verb `unsafe-delete-ignore-read-errors` on the target in
-    /// addition to `delete` (so only explicitly privileged callers, e.g.
-    /// `system:masters`, can break-glass delete). A pinned
-    /// `preconditions.resourceVersion` must name exactly this (re-fetched on every
-    /// retry) corrupt entry's revision, else `409 Conflict` and the entry stays (an
-    /// undecodable entry has no uid to check). `Ok(None)` = CAS race.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     async fn unsafe_delete_corrupt<K: ApiKind>(
         &self,
@@ -3951,6 +3928,23 @@ impl<S: KvStore> ApiPipeline<S> {
         opts: &DeleteOptions,
         w: &WriteOpts<'_>,
     ) -> ApiResult<Option<DeleteOutcome<K>>> {
+        Ok(self
+            .unsafe_delete_corrupt_erased(kind_ops_of::<K>(), ns, name, key, entry, opts, w)
+            .await?
+            .map(DeleteOutcome::into_typed::<K>))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn unsafe_delete_corrupt_erased(
+        &self,
+        ops: &'static KindOps,
+        ns: &str,
+        name: &str,
+        key: &str,
+        entry: &KvEntry,
+        opts: &DeleteOptions,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<Option<DeleteOutcome<ErasedObj>>> {
         self.ensure_rbac_fresh_for(w.identity).await?;
         check(
             &*self.authz,
@@ -3958,9 +3952,9 @@ impl<S: KvStore> ApiPipeline<S> {
                 identity: w.identity,
                 verb: "unsafe-delete-ignore-read-errors",
                 resource_request: true,
-                api_group: K::DEF.group,
-                api_version: K::DEF.version,
-                resource: K::DEF.resource,
+                api_group: ops.def.group,
+                api_version: ops.def.version,
+                resource: ops.def.resource,
                 subresource: "",
                 namespace: ns,
                 name,
@@ -3976,13 +3970,14 @@ impl<S: KvStore> ApiPipeline<S> {
         {
             let have = rv_string(entry.mod_rev);
             if want != have {
-                return Err(precondition_rv_conflict::<K>(name, want, &have));
+                return Err(precondition_rv_conflict_def(ops.def, name, want, &have));
             }
         }
         if !w.dry_run {
-            let side = delete_side_ops::<K>(ns, name, key, &[]);
+            let side = delete_side_ops_def(ops.def, ns, name, key, &[]);
             if self
-                .write_with::<K>(
+                .write_with_def(
+                    ops.def,
                     name,
                     key,
                     ExpectRev::Exact(entry.mod_rev),
@@ -3995,7 +3990,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 return Ok(None);
             }
         }
-        let mut obj = K::default();
+        let mut obj = (ops.default_obj)();
         let meta = obj.meta_mut();
         name.clone_into(&mut meta.name);
         ns.clone_into(&mut meta.namespace);
@@ -4004,27 +3999,28 @@ impl<S: KvStore> ApiPipeline<S> {
         Ok(Some(DeleteOutcome::Deleted(obj)))
     }
 
-    /// First DELETE of a namespace: `deletionTimestamp` + `Terminating`,
-    /// never removed from storage here. `Ok(None)` = CAS race.
-    async fn start_terminating<K: ApiKind>(
+    #[allow(clippy::too_many_arguments)]
+    async fn start_terminating_erased(
         &self,
+        ops: &'static KindOps,
         name: &str,
         key: &str,
         entry: &KvEntry,
-        mut obj: K,
+        mut obj: ErasedObj,
         opts: &DeleteOptions,
         w: &WriteOpts<'_>,
-    ) -> ApiResult<Option<DeleteOutcome<K>>> {
+    ) -> ApiResult<Option<DeleteOutcome<ErasedObj>>> {
         obj.start_terminating(self.now());
-        apply_gc_finalizers(obj.meta_mut(), opts, K::GC_POLICY);
+        apply_gc_finalizers(obj.meta_mut(), opts, ops.gc_policy);
         if !w.dry_run {
-            let value = encode_stored(&mut obj)?;
+            let value = encode_stored_erased(ops.def, &mut *obj)?;
             let Some(rev) = self
-                .write::<K>(
+                .write_def(
+                    ops.def,
                     name,
                     key,
                     ExpectRev::Exact(entry.mod_rev),
-                    self.put_op::<K>(value),
+                    self.put_op_def(ops.def, value),
                 )
                 .await?
             else {
@@ -4037,28 +4033,25 @@ impl<S: KvStore> ApiPipeline<S> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn delete_once<K: ApiKind>(
+    async fn delete_once_erased(
         &self,
+        ops: &'static KindOps,
         ns: &str,
         name: &str,
         key: &str,
         entry: &KvEntry,
-        mut obj: K,
+        mut obj: ErasedObj,
         opts: &DeleteOptions,
         w: &WriteOpts<'_>,
-    ) -> ApiResult<Option<DeleteOutcome<K>>> {
+    ) -> ApiResult<Option<DeleteOutcome<ErasedObj>>> {
         let now = self.now();
-        // The stored Pod, before its deletion metadata is rewritten: its
-        // compute usage depends on `deletionTimestamp +
-        // deletionGracePeriodSeconds`, so the rewrite is a quota transition
-        // charged against exactly this object (Astra R3 P1-2).
-        let stored = (K::DEF.id == ResourceId::Pods && !w.dry_run).then(|| obj.clone());
-        let plan = before_delete(&mut obj, opts, now);
+        let stored = (ops.def.id == ResourceId::Pods && !w.dry_run).then(|| obj.clone());
+        let plan = before_delete_erased(&mut *obj, opts, now);
         if plan.pending {
             obj.stamp_type_meta();
             return Ok(Some(DeleteOutcome::Pending(obj)));
         }
-        let gc_changed = apply_gc_finalizers(obj.meta_mut(), opts, K::GC_POLICY);
+        let gc_changed = apply_gc_finalizers(obj.meta_mut(), opts, ops.gc_policy);
         let mut expect = entry.mod_rev;
         let mut recount_after = false;
         if plan.graceful || gc_changed || !obj.meta().finalizers.is_empty() {
@@ -4072,7 +4065,8 @@ impl<S: KvStore> ApiPipeline<S> {
                 let rev = if w.dry_run {
                     entry.mod_rev
                 } else {
-                    let rewrite = self.write_deletion_rewrite(
+                    let rewrite = self.write_deletion_rewrite_erased(
+                        ops,
                         ns,
                         name,
                         key,
@@ -4096,14 +4090,10 @@ impl<S: KvStore> ApiPipeline<S> {
             }
         }
         if !w.dry_run {
-            // A removed Service releases every value it still owns in the
-            // same atomic batch as its own (fenced) delete.
             let mut plan = match obj.service() {
                 Some(svc) => self.release_plan(svc).await?,
                 None => SvcPlan::default(),
             };
-            // A removed object releases its `ResourceQuota` usage in the
-            // same batch.
             let req = ChargeReq {
                 ns,
                 name,
@@ -4112,29 +4102,31 @@ impl<S: KvStore> ApiPipeline<S> {
                 dry_run: false,
                 bump_gen: false,
             };
-            let charge = Box::pin(self.quota_charge::<K>(&req, None, Some(&obj))).await?;
+            let charge =
+                Box::pin(self.quota_charge_erased(ops.def, &req, None, Some(&*obj))).await?;
             plan.ops.extend(charge.ops.iter().cloned());
-            let side = delete_side_ops::<K>(ns, name, key, &plan.ops);
+            let side = delete_side_ops_def(ops.def, ns, name, key, &plan.ops);
             let out = self
-                .write_with::<K>(name, key, ExpectRev::Exact(expect), WriteOp::Delete, &side)
+                .write_with_def(
+                    ops.def,
+                    name,
+                    key,
+                    ExpectRev::Exact(expect),
+                    WriteOp::Delete,
+                    &side,
+                )
                 .await;
             recount_after |= charge.finish();
-            // Also after a lost race: a committed deletion-metadata rewrite
-            // still owes its recount (recounting is valid at any time).
             Box::pin(self.recount_quota_usage(ns, recount_after)).await;
             match out {
                 Ok(Some(rev)) => {
                     if !plan.ops.is_empty() {
                         self.record_service_plan_committed(&plan, rev);
                     }
-                    // Upstream `etcd3/store.go:462`: stamp the returned deleted
-                    // object with the delete transaction's revision.
                     obj.meta_mut().resource_version = rv_string(rev);
                 }
-                // CAS race (the object or a reservation moved): re-read;
-                // caller preconditions are re-checked on the fresh object.
                 Ok(None) => return Ok(None),
-                Err(e) if e.code() == 404 => return Err(ApiError::not_found(qr::<K>(), name)),
+                Err(e) if e.code() == 404 => return Err(ApiError::not_found(ops.qr(), name)),
                 Err(e) => return Err(e),
             }
         }
@@ -4142,27 +4134,18 @@ impl<S: KvStore> ApiPipeline<S> {
         Ok(Some(DeleteOutcome::Deleted(obj)))
     }
 
-    /// Persists the deletion-metadata rewrite of `obj` (graceful deletion,
-    /// pending finalizers) over `entry`: `Some((revision, recount_after))`,
-    /// or `None` when the object moved (CAS race; nothing written).
-    ///
-    /// A Pod's rewrite is charged against the `stored` Pod in the same
-    /// batch, never enforced (a delete is never refused): its compute usage
-    /// depends on `deletionTimestamp + deletionGracePeriodSeconds`, e.g. a
-    /// `gracePeriodSeconds=0` delete of a Pod already past its deadline
-    /// moves `deletionTimestamp` to `now` and makes it consume quota again
-    /// for that second. The release when it leaves storage is then exactly
-    /// what was charged — never a replacement Pod's charge (Astra R3 P1-2).
-    async fn write_deletion_rewrite<K: ApiKind>(
+    #[allow(clippy::too_many_arguments)]
+    async fn write_deletion_rewrite_erased(
         &self,
+        ops: &'static KindOps,
         ns: &str,
         name: &str,
         key: &str,
         entry: &KvEntry,
-        obj: &mut K,
-        stored: Option<&K>,
+        obj: &mut ErasedObj,
+        stored: Option<&ErasedObj>,
     ) -> ApiResult<Option<(Revision, bool)>> {
-        let value = encode_stored(obj)?;
+        let value = encode_stored_erased(ops.def, &mut **obj)?;
         if value == entry.value {
             return Ok(Some((entry.mod_rev, false)));
         }
@@ -4176,30 +4159,28 @@ impl<S: KvStore> ApiPipeline<S> {
                     dry_run: false,
                     bump_gen: false,
                 };
-                Box::pin(self.quota_charge::<K>(&req, Some(&*obj), Some(stored))).await?
+                Box::pin(self.quota_charge_erased(ops.def, &req, Some(&**obj), Some(&**stored)))
+                    .await?
             }
             None => crate::quota::QuotaCharge::none(),
         };
         let expect = ExpectRev::Exact(entry.mod_rev);
         let written = self
-            .write_with::<K>(name, key, expect, self.put_op::<K>(value), &charge.ops)
+            .write_with_def(
+                ops.def,
+                name,
+                key,
+                expect,
+                self.put_op_def(ops.def, value),
+                &charge.ops,
+            )
             .await;
         let recount_after = charge.finish();
         Ok(written?.map(|rev| (rev, recount_after)))
     }
 
-    /// DELETE on a collection: deletes every selected object (missing ones
-    /// are skipped) and returns the original list snapshot
-    /// (`staging/src/k8s.io/apiserver/pkg/registry/generic/registry/store.go:1353,1452`).
-    ///
-    /// Refuses before any list:
-    /// - resources without a `CollectionDeleter` (`namespaces`, upstream
-    ///   `pkg/registry/core/namespace/storage/storage.go:44-308`) with `405`
-    /// - cluster-scoped calls (`ns == ""`) for namespaced resources (upstream
-    ///   `staging/src/k8s.io/apiserver/pkg/endpoints/installer.go:590`) with `405`
-    /// - `ignoreStoreReadErrorWithClusterBreakingPotential: true` (upstream
-    ///   `staging/src/k8s.io/apiserver/pkg/endpoints/handlers/delete.go:313-321`)
-    ///   with `422 Invalid`
+    /// DELETE on a collection: deletes every selected object and returns the
+    /// original list snapshot.
     pub async fn delete_collection<K: ApiKind>(
         &self,
         ns: &str,
@@ -4207,26 +4188,38 @@ impl<S: KvStore> ApiPipeline<S> {
         opts: &DeleteOptions,
         w: &WriteOpts<'_>,
     ) -> ApiResult<(ListMeta, Vec<K>)> {
-        check_cluster_scope::<K>(ns)?;
-        if !K::DEF.allows_delete_collection() || (K::DEF.namespaced && ns.is_empty()) {
+        let (meta, items) = self
+            .delete_collection_erased(kind_ops_of::<K>(), ns, list, opts, w)
+            .await?;
+        Ok((meta, items.into_typed::<K>()))
+    }
+
+    pub(crate) async fn delete_collection_erased(
+        &self,
+        ops: &'static KindOps,
+        ns: &str,
+        list: &ListParams,
+        opts: &DeleteOptions,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<(ListMeta, ErasedVec)> {
+        check_cluster_scope_def(ops.def, ns)?;
+        if !ops.def.allows_delete_collection() || (ops.def.namespaced && ns.is_empty()) {
             return Err(ApiError::method_not_allowed());
         }
         validate_list_params(list)?;
         check_delete_collection_options(opts)?;
-        let (meta, mut items) = self.list::<K>(ns, list).await?;
-        for item in &items {
-            let (ins, name) = (item.meta().namespace.as_str(), item.meta().name.as_str());
-            match Box::pin(self.delete::<K>(ins, name, opts, w)).await {
-                // Upstream `registry/generic/registry/store.go:1353,1431`
-                // (`DeleteCollection`): ignore per-item `NotFound` (concurrent
-                // delete) and return every originally listed item (snapshot RV
-                // <= list RV), keeping delete-revision stamping for named DELETE.
+        let (meta, mut items) = self.list_erased(ops, ns, list).await?;
+        for idx in 0..items.len() {
+            let Some((ins, name)) = items.ns_name_at(idx) else {
+                continue;
+            };
+            match Box::pin(self.delete_with_erased(ops, ins, name, opts, w, true)).await {
                 Ok(_) => {}
                 Err(e) if e.code() == 404 => {}
                 Err(e) => return Err(e),
             }
         }
-        items.iter_mut().for_each(clear_type_meta);
+        items.clear_type_meta_all();
         Ok((meta, items))
     }
 
@@ -4241,21 +4234,29 @@ impl<S: KvStore> ApiPipeline<S> {
         ns: &str,
         p: &ListParams,
     ) -> ApiResult<(ListMeta, Vec<K>)> {
-        check_cluster_scope::<K>(ns)?;
+        let (meta, items) = self.list_erased(kind_ops_of::<K>(), ns, p).await?;
+        Ok((meta, items.into_typed::<K>()))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn list_erased(
+        &self,
+        ops: &'static KindOps,
+        ns: &str,
+        p: &ListParams,
+    ) -> ApiResult<(ListMeta, ErasedVec)> {
+        check_cluster_scope_def(ops.def, ns)?;
         validate_list_params(p)?;
-        let sel = Selectors::parse::<K>(&p.label_selector, &p.field_selector)?;
-        let prefix = K::DEF.collection_prefix(ns);
+        let sel = Selectors::parse_ops(ops, &p.label_selector, &p.field_selector)?;
+        let prefix = ops.def.collection_prefix(ns);
         ApiError::validate_storage_key(&prefix)?;
         let (at, start_from) = self.list_start(p, &prefix).await?;
         let limit = usize::try_from(p.limit).unwrap_or(0);
         let is_continuation = start_from.is_some();
-        // Upstream requires an active snapshot/lease only for positive-RV
-        // continuations (`continueRV > 0`). Negative-RV (`rv < 0`) inconsistent
-        // continuations and fresh lists never require a lease
-        // (`staging/src/k8s.io/apiserver/pkg/storage/cacher/watch_cache.go:428-438`).
         let mut require_lease = at.is_some() && is_continuation;
-        let legacy_prefix = K::DEF.legacy_collection_prefix(ns);
-        let scan_prefix = match resolve_list_pushdown::<K>(
+        let legacy_prefix = ops.def.legacy_collection_prefix(ns);
+        let scan_prefix = match resolve_list_pushdown_def(
+            ops.def,
             ns,
             &prefix,
             &sel,
@@ -4265,21 +4266,21 @@ impl<S: KvStore> ApiPipeline<S> {
             ListPushdown::Impossible if at.is_none() && !is_continuation => {
                 let meta =
                     self.finish_list_meta(Some(self.store.current_revision()), None, None, false);
-                return Ok((meta, Vec::new()));
+                return Ok((meta, ErasedVec::new(ops)));
             }
             ListPushdown::PointKey(key) => {
                 let (entry, rev) = self
                     .store
                     .get(key.as_bytes(), at)
                     .await
-                    .map_err(|e| list_store_error::<K>(&e, None))?;
-                let mut items = Vec::new();
+                    .map_err(|e| list_store_error_def(ops.def, &e, None))?;
+                let mut items = ErasedVec::new(ops);
                 if let Some(e) = entry {
-                    let mut obj = self.decode_stored_for_read::<K>(&e)?;
-                    if sel.matches(&obj) {
-                        clear_type_meta(&mut obj);
-                        items.push(obj);
-                    }
+                    let _ = items.decode_and_push_if_matches(
+                        &e,
+                        self.service_alloc.ip_families(),
+                        &sel,
+                    )?;
                 }
                 let meta = self.finish_list_meta(Some(rev), None, None, false);
                 return Ok((meta, items));
@@ -4287,7 +4288,7 @@ impl<S: KvStore> ApiPipeline<S> {
             ListPushdown::ScanPrefix(p) => p,
             ListPushdown::Impossible => std::borrow::Cow::Borrowed(prefix.as_str()),
         };
-        if K::DEF.id == ResourceId::Pods
+        if ops.def.id == ResourceId::Pods
             && legacy_prefix.is_none()
             && !is_continuation
             && at.is_none()
@@ -4299,23 +4300,21 @@ impl<S: KvStore> ApiPipeline<S> {
                     .await
                 {
                     if limit == 0 || keys.len() <= limit {
-                        let mut items = Vec::with_capacity(keys.len());
+                        let mut items = ErasedVec::new(ops);
+                        let ip_families = self.service_alloc.ip_families();
                         let mut compacted = false;
                         for key in keys {
                             match self.store.get(&key, Some(pin_rev)).await {
                                 Ok((Some(e), _)) => {
-                                    let mut obj = self.decode_stored_for_read::<K>(&e)?;
-                                    if sel.matches(&obj) {
-                                        clear_type_meta(&mut obj);
-                                        items.push(obj);
-                                    }
+                                    let _ =
+                                        items.decode_and_push_if_matches(&e, ip_families, &sel)?;
                                 }
                                 Ok((None, _)) => {}
                                 Err(StoreError::Compacted { .. }) => {
                                     compacted = true;
                                     break;
                                 }
-                                Err(e) => return Err(list_store_error::<K>(&e, None)),
+                                Err(e) => return Err(list_store_error_def(ops.def, &e, None)),
                             }
                         }
                         if !compacted {
@@ -4329,12 +4328,6 @@ impl<S: KvStore> ApiPipeline<S> {
         let mut fresh_retries = 0u8;
         let (pinned, cont, remaining, items) = 'fresh: loop {
             let mut cursor = start_from.clone();
-            // The revision every read of this LIST is pinned at. A fresh
-            // (`at = None`) LIST over a kind with a legacy prefix pins the
-            // primary read at the legacy probe's snapshot revision even when
-            // the probe is empty, so a legacy-only object committed between
-            // the two reads is either in the snapshot or strictly after the
-            // returned `resourceVersion` (a watch resumed from it sees it).
             let mut snapshot = at;
             if let Some(legacy_prefix) = legacy_prefix.as_deref() {
                 let start_rel = cursor.as_deref().map(|b| rel_key(b, &prefix));
@@ -4350,11 +4343,12 @@ impl<S: KvStore> ApiPipeline<S> {
                         &mut require_lease,
                     )
                     .await
-                    .map_err(|e| list_store_error::<K>(&e, continue_rel))?;
+                    .map_err(|e| list_store_error_def(ops.def, &e, continue_rel))?;
                 if !probe.entries.is_empty() {
                     let rev = at.unwrap_or(probe.rev);
                     let merged = self
-                        .list_merged_with_legacy::<K>(
+                        .list_merged_with_legacy_erased(
+                            ops,
                             &prefix,
                             legacy_prefix,
                             rev,
@@ -4367,18 +4361,15 @@ impl<S: KvStore> ApiPipeline<S> {
                         .await;
                     match merged {
                         Err(e) if e.reprobes(at, &mut fresh_retries) => continue 'fresh,
-                        other => return other.map_err(|e| e.into_api::<K>(continue_rel)),
+                        other => return other.map_err(|e| e.into_api_def(ops.def, continue_rel)),
                     }
                 }
                 snapshot = Some(at.unwrap_or(probe.rev));
             }
-            let mut items: Vec<K> = Vec::new();
+            let mut items = ErasedVec::new(ops);
             let mut pinned = snapshot;
             let mut cont: Option<String> = None;
             let mut remaining: Option<u64> = None;
-            // Start at the caller's requested `limit` (`0` = unbounded) and double
-            // on selector-miss refills up to `LIST_REFILL_MAX_LIMIT`
-            // (`staging/src/k8s.io/apiserver/pkg/storage/etcd3/store.go:909-916`).
             let mut fetch_limit = limit;
             loop {
                 let opts = list_opts(cursor.as_deref(), fetch_limit, pinned, require_lease);
@@ -4387,8 +4378,6 @@ impl<S: KvStore> ApiPipeline<S> {
                     .await
                 {
                     Ok(page) => page,
-                    // The probe/page revision of a fresh or rv<0 LIST was
-                    // compacted concurrently: re-probe at a newer head.
                     Err(StoreError::Compacted { .. })
                         if at.is_none() && fresh_retries < FRESH_LIST_RETRIES =>
                     {
@@ -4396,12 +4385,8 @@ impl<S: KvStore> ApiPipeline<S> {
                         continue 'fresh;
                     }
                     Err(e) => {
-                        // Encode the incoming continuation cursor (`start_from`,
-                        // strictly after the last RETURNED item) — never the
-                        // advanced internal refill cursor, because buffered
-                        // matches in `items` are discarded on 410
-                        // (`etcd3/store.go:880-906`, `errors.go:66-89`).
-                        return Err(list_page_error::<K>(
+                        return Err(list_page_error_def(
+                            ops.def,
                             &e,
                             is_continuation,
                             start_from.as_deref(),
@@ -4410,7 +4395,7 @@ impl<S: KvStore> ApiPipeline<S> {
                     }
                 };
                 pinned = Some(page.rev);
-                let (continue_after, last_key) = self.collect_list_page(
+                let (continue_after, last_key) = self.collect_list_page_erased(
                     page,
                     &prefix,
                     &sel,
@@ -4442,58 +4427,72 @@ impl<S: KvStore> ApiPipeline<S> {
     /// only `metadata.name`/`metadata.namespace`, and there is no legacy
     /// storage prefix, decodes only protobuf field 1 (`metadata: ObjectMeta`)
     /// per entry — skipping `spec`, `status`, and `data` allocations completely.
-    #[allow(clippy::too_many_lines)]
     pub async fn list_metadata<K: ApiKind>(
         &self,
         ns: &str,
         p: &ListParams,
     ) -> ApiResult<(ListMeta, Vec<rk_api_meta::ObjectMeta>)> {
-        check_cluster_scope::<K>(ns)?;
+        self.list_metadata_erased(kind_ops_of::<K>(), ns, p).await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn list_metadata_erased(
+        &self,
+        ops: &'static KindOps,
+        ns: &str,
+        p: &ListParams,
+    ) -> ApiResult<(ListMeta, Vec<rk_api_meta::ObjectMeta>)> {
+        check_cluster_scope_def(ops.def, ns)?;
         validate_list_params(p)?;
-        let sel = Selectors::parse::<K>(&p.label_selector, &p.field_selector)?;
-        if !K::METADATA_ONLY_PROTO_DECODE
+        let sel = Selectors::parse_ops(ops, &p.label_selector, &p.field_selector)?;
+        if !ops.metadata_only_proto_decode
             || !sel.fields.is_metadata_only()
-            || K::DEF.legacy_collection_prefix(ns).is_some()
+            || ops.def.legacy_collection_prefix(ns).is_some()
         {
-            let (meta, items) = self.list::<K>(ns, p).await?;
-            return Ok((meta, items.into_iter().map(|o| o.meta().clone()).collect()));
+            let (meta, items) = self.list_erased(ops, ns, p).await?;
+            let metas = (0..items.len())
+                .filter_map(|i| items.meta_at(i).cloned())
+                .collect();
+            return Ok((meta, metas));
         }
-        let prefix = K::DEF.collection_prefix(ns);
+        let prefix = ops.def.collection_prefix(ns);
         ApiError::validate_storage_key(&prefix)?;
         let (at, start_from) = self.list_start(p, &prefix).await?;
         let limit = usize::try_from(p.limit).unwrap_or(0);
         let is_continuation = start_from.is_some();
         let mut require_lease = at.is_some() && is_continuation;
-        let scan_prefix =
-            match resolve_list_pushdown::<K>(ns, &prefix, &sel, false, start_from.as_deref()) {
-                ListPushdown::Impossible if at.is_none() && !is_continuation => {
-                    let meta = self.finish_list_meta(
-                        Some(self.store.current_revision()),
-                        None,
-                        None,
-                        false,
-                    );
-                    return Ok((meta, Vec::new()));
-                }
-                ListPushdown::PointKey(key) => {
-                    let (entry, rev) = self
-                        .store
-                        .get(key.as_bytes(), at)
-                        .await
-                        .map_err(|e| list_store_error::<K>(&e, None))?;
-                    let mut items = Vec::new();
-                    if let Some(e) = entry {
-                        let meta = decode_stored_metadata::<K>(&e)?;
-                        if sel.matches_meta(&meta) {
-                            items.push(meta);
-                        }
+        let scan_prefix = match resolve_list_pushdown_def(
+            ops.def,
+            ns,
+            &prefix,
+            &sel,
+            false,
+            start_from.as_deref(),
+        ) {
+            ListPushdown::Impossible if at.is_none() && !is_continuation => {
+                let meta =
+                    self.finish_list_meta(Some(self.store.current_revision()), None, None, false);
+                return Ok((meta, Vec::new()));
+            }
+            ListPushdown::PointKey(key) => {
+                let (entry, rev) = self
+                    .store
+                    .get(key.as_bytes(), at)
+                    .await
+                    .map_err(|e| list_store_error_def(ops.def, &e, None))?;
+                let mut items = Vec::new();
+                if let Some(e) = entry {
+                    let meta = decode_stored_metadata_def(ops.def, &e)?;
+                    if sel.matches_meta(&meta) {
+                        items.push(meta);
                     }
-                    let list_meta = self.finish_list_meta(Some(rev), None, None, false);
-                    return Ok((list_meta, items));
                 }
-                ListPushdown::ScanPrefix(p) => p,
-                ListPushdown::Impossible => std::borrow::Cow::Borrowed(prefix.as_str()),
-            };
+                let list_meta = self.finish_list_meta(Some(rev), None, None, false);
+                return Ok((list_meta, items));
+            }
+            ListPushdown::ScanPrefix(p) => p,
+            ListPushdown::Impossible => std::borrow::Cow::Borrowed(prefix.as_str()),
+        };
         let mut fresh_retries = 0u8;
         let (pinned, cont, remaining, items) = 'fresh: loop {
             let mut cursor = start_from.clone();
@@ -4516,7 +4515,8 @@ impl<S: KvStore> ApiPipeline<S> {
                         continue 'fresh;
                     }
                     Err(e) => {
-                        return Err(list_page_error::<K>(
+                        return Err(list_page_error_def(
+                            ops.def,
                             &e,
                             is_continuation,
                             start_from.as_deref(),
@@ -4525,7 +4525,8 @@ impl<S: KvStore> ApiPipeline<S> {
                     }
                 };
                 pinned = Some(page.rev);
-                let (continue_after, last_key) = collect_list_metadata_page::<K>(
+                let (continue_after, last_key) = collect_list_metadata_page_def(
+                    ops.def,
                     page,
                     &prefix,
                     &sel,
@@ -4574,13 +4575,13 @@ impl<S: KvStore> ApiPipeline<S> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn collect_list_page<K: ApiKind>(
+    fn collect_list_page_erased(
         &self,
         page: ListPage,
         prefix: &str,
         sel: &Selectors,
         limit: usize,
-        items: &mut Vec<K>,
+        items: &mut ErasedVec,
         cont: &mut Option<String>,
         remaining: &mut Option<u64>,
     ) -> ApiResult<(Option<Bytes>, Option<Bytes>)> {
@@ -4592,44 +4593,28 @@ impl<S: KvStore> ApiPipeline<S> {
         } = page;
         let mut last_key: Option<Bytes> = None;
         let n = entries.len();
-        // Decode and filter one row at a time in key order, releasing each raw
-        // entry after decode and dropping the rest of the fetched rows once the
-        // page is full (`staging/src/k8s.io/apiserver/pkg/storage/etcd3/store.go:1065-1079`).
+        let ip_families = self.service_alloc.ip_families();
         for (i, e) in entries.into_iter().enumerate() {
-            let mut obj = self.decode_stored_for_read::<K>(&e)?;
+            let matched = items.decode_and_push_if_matches(&e, ip_families, sel)?;
             let key = e.key;
             drop(e.value);
             last_key = Some(key.clone());
-            if sel.matches(&obj) {
-                clear_type_meta(&mut obj);
-                items.push(obj);
-                if limit > 0 && items.len() >= limit {
-                    if i + 1 < n || continue_after.is_some() {
-                        *cont = Some(rel_key(&key, prefix));
-                        // Computed from the same snapshot read — no second leased read
-                        // (`staging/src/k8s.io/apiserver/pkg/storage/etcd3/store.go:843`).
-                        *remaining = remaining_item_count
-                            .map(|rem| rem.saturating_add(n.saturating_sub(i + 1) as u64));
-                    }
-                    break;
+            if matched && limit > 0 && items.len() >= limit {
+                if i + 1 < n || continue_after.is_some() {
+                    *cont = Some(rel_key(&key, prefix));
+                    *remaining = remaining_item_count
+                        .map(|rem| rem.saturating_add(n.saturating_sub(i + 1) as u64));
                 }
+                break;
             }
         }
         Ok((continue_after, last_key))
     }
 
-    /// Upgrade-safe bounded two-way sorted merge `LIST` across the unified
-    /// primary prefix and unexpired pre-upgrade entries under `legacy_prefix`
-    /// at a single pinned revision `rev` (primary keys always win over
-    /// shadowed legacy keys).
-    ///
-    /// Both prefixes seek directly from `start_rel` and fetch bounded
-    /// chunks (`limit` at a time, refilling only as shadowed duplicates or
-    /// selector misses consume entries), avoiding `O(N^2)` full-prefix rescans
-    /// under paginated traversal.
     #[allow(clippy::too_many_arguments)]
-    async fn list_merged_with_legacy<K: ApiKind>(
+    async fn list_merged_with_legacy_erased(
         &self,
+        ops: &'static KindOps,
         prefix: &str,
         legacy_prefix: &str,
         rev: Revision,
@@ -4638,12 +4623,13 @@ impl<S: KvStore> ApiPipeline<S> {
         sel: &Selectors,
         limit: usize,
         require_lease: bool,
-    ) -> Result<(ListMeta, Vec<K>), MergedListError> {
+    ) -> Result<(ListMeta, ErasedVec), MergedListError> {
         let mut primary_cur = PrefixCursor::new(prefix, rev, start_rel, limit, require_lease);
         let mut legacy_cur =
             PrefixCursor::from_page(legacy_prefix, rev, legacy_probe, limit, require_lease);
-        let mut items = Vec::new();
+        let mut items = ErasedVec::new(ops);
         let mut cont: Option<String> = None;
+        let ip_families = self.service_alloc.ip_families();
 
         loop {
             primary_cur.ensure_buf::<S>(&self.store).await?;
@@ -4654,7 +4640,6 @@ impl<S: KvStore> ApiPipeline<S> {
                     core::cmp::Ordering::Less => primary_cur.buf.pop_front(),
                     core::cmp::Ordering::Greater => legacy_cur.buf.pop_front(),
                     core::cmp::Ordering::Equal => {
-                        // Primary key always shadows duplicate legacy key.
                         let _ = legacy_cur.buf.pop_front();
                         primary_cur.buf.pop_front()
                     }
@@ -4667,30 +4652,21 @@ impl<S: KvStore> ApiPipeline<S> {
             let Some((rel, entry)) = next_entry else {
                 break;
             };
-            let mut obj = self
-                .decode_stored_for_read::<K>(&entry)
+            let matched = items
+                .decode_and_push_if_matches(&entry, ip_families, sel)
                 .map_err(MergedListError::Api)?;
-            if sel.matches(&obj) {
-                clear_type_meta(&mut obj);
-                items.push(obj);
-                if limit > 0 && items.len() >= limit {
-                    let has_more = !primary_cur.buf.is_empty()
-                        || !primary_cur.exhausted
-                        || !legacy_cur.buf.is_empty()
-                        || !legacy_cur.exhausted;
-                    if has_more {
-                        cont = Some(rel);
-                    }
-                    break;
+            if matched && limit > 0 && items.len() >= limit {
+                let has_more = !primary_cur.buf.is_empty()
+                    || !primary_cur.exhausted
+                    || !legacy_cur.buf.is_empty()
+                    || !legacy_cur.exhausted;
+                if has_more {
+                    cont = Some(rel);
                 }
+                break;
             }
         }
 
-        // If we are issuing a fresh continue token (page 1 or rv<0 recovery)
-        // and neither prefix individually exceeded `limit` (e.g. 1 primary +
-        // 1 legacy with `limit=1`), pin `rev` via a limit-1 read on their
-        // common prefix so store-side snapshot leases are created before the
-        // next positive-RV page resumes.
         if !require_lease && cont.is_some() && !primary_cur.saw_more && !legacy_cur.saw_more {
             let common = common_prefix(prefix, legacy_prefix);
             self.store
@@ -4802,7 +4778,8 @@ enum ListPushdown<'a> {
     ScanPrefix(std::borrow::Cow<'a, str>),
 }
 
-fn resolve_list_pushdown<'a, K: ApiKind>(
+fn resolve_list_pushdown_def<'a>(
+    def: &ResourceDef,
     ns: &'a str,
     prefix: &'a str,
     sel: &'a Selectors,
@@ -4816,11 +4793,11 @@ fn resolve_list_pushdown<'a, K: ApiKind>(
     if name_eq == ExactField::Impossible || ns_eq == ExactField::Impossible {
         return ListPushdown::Impossible;
     }
-    if K::DEF.id == ResourceId::Pods && sel.fields.exact_node_name() == ExactField::Impossible {
+    if def.id == ResourceId::Pods && sel.fields.exact_node_name() == ExactField::Impossible {
         return ListPushdown::Impossible;
     }
 
-    let eff_ns: Option<&str> = if !K::DEF.namespaced {
+    let eff_ns: Option<&str> = if !def.namespaced {
         if matches!(ns_eq, ExactField::Exact(s) if !s.is_empty()) {
             return ListPushdown::Impossible;
         }
@@ -4848,7 +4825,7 @@ fn resolve_list_pushdown<'a, K: ApiKind>(
             {
                 return ListPushdown::Impossible;
             }
-            let key = K::DEF.key(ens, name);
+            let key = def.key(ens, name);
             if ApiError::validate_storage_key(&key).is_ok() {
                 return ListPushdown::PointKey(key);
             }
@@ -4856,10 +4833,10 @@ fn resolve_list_pushdown<'a, K: ApiKind>(
         }
     }
 
-    if !has_legacy && K::DEF.namespaced && ns.is_empty() {
+    if !has_legacy && def.namespaced && ns.is_empty() {
         if let Some(ens) = eff_ns {
             if !ens.contains('/') && !ApiError::has_dot_segment(ens) {
-                let narrow = K::DEF.collection_prefix(ens);
+                let narrow = def.collection_prefix(ens);
                 if ApiError::validate_storage_key(&narrow).is_ok()
                     && start_from.is_none_or(|s| s.starts_with(narrow.as_bytes()))
                 {
@@ -4872,16 +4849,20 @@ fn resolve_list_pushdown<'a, K: ApiKind>(
     ListPushdown::ScanPrefix(std::borrow::Cow::Borrowed(prefix))
 }
 
-fn decode_stored_metadata<K: ApiKind>(entry: &KvEntry) -> ApiResult<rk_api_meta::ObjectMeta> {
+fn decode_stored_metadata_def(
+    def: &ResourceDef,
+    entry: &KvEntry,
+) -> ApiResult<rk_api_meta::ObjectMeta> {
     let mut meta =
         rk_wire::decode_protobuf_metadata_tag(&entry.value, 1, &storage_decode_options())
-            .map_err(|e| ApiError::internal(format!("decode {}: {e}", K::DEF.resource)))?;
+            .map_err(|e| ApiError::internal(format!("decode {}: {e}", def.resource)))?;
     meta.resource_version = rv_string(entry.mod_rev);
     Ok(meta)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn collect_list_metadata_page<K: ApiKind>(
+fn collect_list_metadata_page_def(
+    def: &ResourceDef,
     page: ListPage,
     prefix: &str,
     sel: &Selectors,
@@ -4899,7 +4880,7 @@ fn collect_list_metadata_page<K: ApiKind>(
     let mut last_key: Option<Bytes> = None;
     let n = entries.len();
     for (i, e) in entries.into_iter().enumerate() {
-        let meta = decode_stored_metadata::<K>(&e)?;
+        let meta = decode_stored_metadata_def(def, &e)?;
         let key = e.key;
         drop(e.value);
         last_key = Some(key.clone());
@@ -5015,35 +4996,33 @@ pub fn validate_list_params(p: &ListParams) -> ApiResult<()> {
 /// matching upstream route installation (`endpoints/installer.go:529`), so
 /// typed callers never silently widen a namespaced call to cluster scope.
 pub(crate) fn check_cluster_scope<K: ApiKind>(ns: &str) -> ApiResult<()> {
-    if !K::DEF.namespaced && !ns.is_empty() {
+    check_cluster_scope_def(K::DEF, ns)
+}
+
+pub(crate) fn check_cluster_scope_def(def: &ResourceDef, ns: &str) -> ApiResult<()> {
+    if !def.namespaced && !ns.is_empty() {
         return Err(ApiError::route_not_found());
     }
     Ok(())
 }
 
-/// Rejects scope mismatches on single-object typed calls (`404 NotFound`):
-/// non-empty namespace for a cluster-scoped kind, or empty namespace for a
-/// namespaced kind.
-pub(crate) fn check_item_scope<K: ApiKind>(ns: &str) -> ApiResult<()> {
-    if K::DEF.namespaced == ns.is_empty() {
+pub(crate) fn check_item_scope_def(def: &ResourceDef, ns: &str) -> ApiResult<()> {
+    if def.namespaced == ns.is_empty() {
         return Err(ApiError::route_not_found());
     }
     Ok(())
 }
 
-/// `422` for an update without `metadata.resourceVersion` on a kind that
-/// disallows unconditional updates (upstream reports the plural resource
-/// as the kind).
 #[cold]
 #[inline(never)]
-pub(crate) fn unconditional_update_invalid<K: ApiKind>(name: &str) -> ApiError {
+pub(crate) fn unconditional_update_invalid_def(def: &ResourceDef, name: &str) -> ApiError {
     let mut errs = ErrorList::new();
     errs.push(rk_api_meta::validation::FieldError::invalid(
         &FieldPath::new("metadata").child("resourceVersion"),
         0_i64,
         "must be specified for an update",
     ));
-    ApiError::invalid(K::DEF.group, K::DEF.resource, name, &errs)
+    ApiError::invalid(def.group, def.resource, name, &errs)
 }
 
 /// Upstream `410 Expired` message for a compacted `continue` token.
@@ -5095,7 +5074,8 @@ fn advance_cursor(key: &[u8]) -> Vec<u8> {
     next
 }
 
-fn list_page_error<K: ApiKind>(
+fn list_page_error_def(
+    def: &ResourceDef,
     e: &StoreError,
     is_continuation: bool,
     start_after: Option<&[u8]>,
@@ -5104,13 +5084,10 @@ fn list_page_error<K: ApiKind>(
     let rel = is_continuation
         .then(|| start_after.map(|b| rel_key(b, prefix)))
         .flatten();
-    list_store_error::<K>(e, rel.as_deref())
+    list_store_error_def(def, e, rel.as_deref())
 }
 
-/// Maps a storage error from a LIST page read, attaching a resumable
-/// inconsistent continue token (`rv = -1`) when a paginated continuation is
-/// compacted (`staging/src/k8s.io/apiserver/pkg/storage/etcd3/errors.go:66-89`).
-fn list_store_error<K: ApiKind>(e: &StoreError, continue_rel: Option<&str>) -> ApiError {
+fn list_store_error_def(def: &ResourceDef, e: &StoreError, continue_rel: Option<&str>) -> ApiError {
     match e {
         StoreError::Compacted {
             requested,
@@ -5126,7 +5103,7 @@ fn list_store_error<K: ApiKind>(e: &StoreError, continue_rel: Option<&str>) -> A
                 ))
             }
         }
-        other => ApiError::store(qr::<K>(), "", other),
+        other => ApiError::store(gr(def.group, def.resource), "", other),
     }
 }
 
@@ -5135,18 +5112,16 @@ pub(crate) fn rel_key(key: &[u8], prefix: &str) -> String {
     String::from_utf8_lossy(rel).into_owned()
 }
 
-/// Companion batch ops for deleting a key on a resource that may also have a
-/// pre-upgrade legacy prefix:
-/// - Deleting the primary key atomically deletes any shadowed legacy key in
-///   the same revision-checked batch (`ExpectRev::Any`, a store no-op when
-///   absent).
-/// - Deleting a legacy key fences the primary key as `ExpectRev::Absent` so a
-///   concurrently migrated/created primary key forces a CAS retry instead of
-///   deleting only the shadowed legacy entry.
-fn delete_side_ops<K: ApiKind>(ns: &str, name: &str, key: &str, extra: &[BatchOp]) -> Vec<BatchOp> {
-    let companion = K::DEF.legacy_key(ns, name).map(|legacy| {
+fn delete_side_ops_def(
+    def: &ResourceDef,
+    ns: &str,
+    name: &str,
+    key: &str,
+    extra: &[BatchOp],
+) -> Vec<BatchOp> {
+    let companion = def.legacy_key(ns, name).map(|legacy| {
         if key == legacy {
-            let primary = K::DEF.key(ns, name);
+            let primary = def.key(ns, name);
             BatchOp {
                 key: Bytes::copy_from_slice(primary.as_bytes()),
                 op: WriteOp::Delete,
@@ -5187,9 +5162,9 @@ impl MergedListError {
         retry
     }
 
-    fn into_api<K: ApiKind>(self, continue_rel: Option<&str>) -> ApiError {
+    fn into_api_def(self, def: &ResourceDef, continue_rel: Option<&str>) -> ApiError {
         match self {
-            MergedListError::Store(e) => list_store_error::<K>(&e, continue_rel),
+            MergedListError::Store(e) => list_store_error_def(def, &e, continue_rel),
             MergedListError::Api(e) => e,
         }
     }
@@ -5466,9 +5441,18 @@ pub fn decode_continue(token: &str) -> ApiResult<(Option<Revision>, String)> {
 }
 
 /// `rest.EnsureObjectNamespaceMatchesRequestNamespace`.
+#[cfg(test)]
 pub(crate) fn ensure_namespace<K: ApiKind>(ns: &str, obj: &mut K) -> ApiResult<()> {
+    ensure_namespace_erased(K::DEF, ns, obj)
+}
+
+pub(crate) fn ensure_namespace_erased(
+    def: &ResourceDef,
+    ns: &str,
+    obj: &mut dyn DynApiObj,
+) -> ApiResult<()> {
     let m = obj.meta_mut();
-    if !K::DEF.namespaced {
+    if !def.namespaced {
         m.namespace.clear();
         return Ok(());
     }
@@ -5482,8 +5466,8 @@ pub(crate) fn ensure_namespace<K: ApiKind>(ns: &str, obj: &mut K) -> ApiResult<(
     Ok(())
 }
 
-pub(crate) fn invalid<K: ApiKind>(name: &str, errs: &ErrorList) -> ApiError {
-    ApiError::invalid(K::DEF.group, K::DEF.kind, name, errs)
+pub(crate) fn invalid_def(def: &ResourceDef, name: &str, errs: &ErrorList) -> ApiError {
+    ApiError::invalid(def.group, def.kind, name, errs)
 }
 
 /// Clears `apiVersion` / `kind` (list items carry none).
@@ -5493,32 +5477,23 @@ pub(crate) fn clear_type_meta<K: ApiKind>(obj: &mut K) {
     tm.kind.clear();
 }
 
-/// The handwritten errors as `rest.BeforeCreate` / `rest.BeforeUpdate`
-/// report them: de-duplicated by message for declarative-validation
-/// strategies ([`ApiKind::DECLARATIVE_VALIDATION`]).
-fn strategy_errors<K: ApiKind>(errs: ErrorList) -> ErrorList {
-    if K::DECLARATIVE_VALIDATION {
+fn strategy_errors_ops(ops: &KindOps, errs: ErrorList) -> ErrorList {
+    if ops.declarative_validation {
         errs.dedup_by_message()
     } else {
         errs
     }
 }
 
-/// `rest.validateCommonFields` (`registry/rest/update.go:92-108`), which
-/// `rest.ValidateUpdate` runs **before** the strategy's `ValidateUpdate`:
-/// the apimachinery `ValidateObjectMetaAccessor` (path-segment name rule) and
-/// `ValidateObjectMetaAccessorUpdate`. Its errors usually repeat the
-/// strategy's own and are then folded by [`strategy_errors`], but they fix
-/// the cause order (e.g. a bad finalizer's `metadata.finalizers` before
-/// `metadata.finalizers[0]`).
-fn validate_common_fields<K: ApiKind>(
+fn validate_common_fields_def(
+    def: &ResourceDef,
     new: &rk_api_meta::ObjectMeta,
     old: &rk_api_meta::ObjectMeta,
 ) -> ErrorList {
     let path = FieldPath::new("metadata");
     let mut errs = rk_api_meta::validation::validate_generic_object_meta(
         new,
-        K::DEF.namespaced,
+        def.namespaced,
         rk_api_meta::validation::validate_path_segment_name,
         &path,
     );
@@ -5526,10 +5501,9 @@ fn validate_common_fields<K: ApiKind>(
     errs
 }
 
-/// `rest.BeforeCreate` validation (after [`ApiPipeline::prepare_create`]):
-/// the kind's `Validate` after the strategy errors found before it (`pre`).
-pub(crate) fn validate_create_with<K: ApiKind>(
-    obj: &K,
+pub(crate) fn validate_create_with_erased(
+    ops: &KindOps,
+    obj: &dyn DynApiObj,
     svc_opts: &rk_api_core::validation::ServiceValidationOptions,
     pre: ErrorList,
 ) -> ApiResult<()> {
@@ -5538,57 +5512,63 @@ pub(crate) fn validate_create_with<K: ApiKind>(
         Some(svc) => rk_api_core::validation::validate_service_with_options(svc, svc_opts),
         None => obj.validate(),
     });
-    let errs = strategy_errors::<K>(errs);
+    let errs = strategy_errors_ops(ops, errs);
     if errs.is_empty() {
         Ok(())
     } else {
-        Err(invalid::<K>(&obj.meta().name, &errs))
+        Err(invalid_def(ops.def, &obj.meta().name, &errs))
     }
 }
 
 #[cfg(test)]
 pub(crate) fn before_update<K: ApiKind>(old: &K, new: K, mode: UpdateMode) -> ApiResult<K> {
-    let prepared = prepare_for_update(old, new, mode, rk_api_meta::Time::default());
-    validate_update_with(
-        old,
+    let ops = kind_ops_of::<K>();
+    let old_e = ErasedObj::new(old.clone());
+    let prepared = prepare_for_update_erased(
+        ops,
+        &old_e,
+        ErasedObj::new(new),
+        mode,
+        rk_api_meta::Time::default(),
+    );
+    validate_update_with_erased(
+        ops,
+        &old_e,
         &prepared,
         mode,
         &rk_api_core::validation::ServiceValidationOptions::default(),
         ErrorList::new(),
     )?;
-    Ok(prepared)
+    Ok(prepared.into_typed::<K>())
 }
 
-/// `rest.BeforeUpdate` up to validation: the mode's `PrepareForUpdate` and
-/// the identity fields of the stored object.
-pub(crate) fn prepare_for_update<K: ApiKind>(
-    old: &K,
-    new: K,
+pub(crate) fn prepare_for_update_erased(
+    ops: &KindOps,
+    old: &ErasedObj,
+    new: ErasedObj,
     mode: UpdateMode,
     now: rk_api_meta::Time,
-) -> K {
+) -> ErasedObj {
     let mut new = match mode {
         UpdateMode::Main | UpdateMode::Scale => {
             let mut n = new;
             let generation = old.meta().generation;
             n.meta_mut().generation = generation;
-            n.prepare_for_update(old);
-            n.stamp_update_time(old, now);
-            if K::DEF.tracks_generation && !n.spec_eq(old) {
+            (ops.prepare_for_update)(&mut n, old);
+            (ops.stamp_update_time)(&mut n, old, now);
+            if ops.def.tracks_generation && !(ops.spec_eq)(&n, old) {
                 n.meta_mut().generation = generation + 1;
             }
             n
         }
-        UpdateMode::Status => status_base(old, new, now),
-        UpdateMode::Approval => approval_base(old, new, now),
-        UpdateMode::EphemeralContainers => ephemeral_containers_base(old, new),
+        UpdateMode::Status => status_base_erased(ops, old, new, now),
+        UpdateMode::Approval => approval_base_erased(ops, old, new, now),
+        UpdateMode::EphemeralContainers => ephemeral_containers_base_erased(ops, old, new),
         UpdateMode::Resize => {
-            // `podResizeStrategy` `PrepareForUpdate`: drop every other change,
-            // then `updatePodGeneration`.
             let mut n = new;
-            n.prepare_spec_subresource(old, mode);
+            (ops.prepare_spec_subresource)(&mut n, old, mode);
             let generation = old.meta().generation;
-            n.meta_mut().generation = if K::DEF.tracks_generation && !n.spec_eq(old) {
+            n.meta_mut().generation = if ops.def.tracks_generation && !(ops.spec_eq)(&n, old) {
                 generation + 1
             } else {
                 generation
@@ -5598,7 +5578,7 @@ pub(crate) fn prepare_for_update<K: ApiKind>(
         UpdateMode::Finalize => {
             let mut n = new;
             n.meta_mut().generation = old.meta().generation;
-            n.adopt_status(old);
+            (ops.adopt_status)(&mut n, old);
             n
         }
     };
@@ -5606,12 +5586,10 @@ pub(crate) fn prepare_for_update<K: ApiKind>(
     new
 }
 
-/// `rest.BeforeUpdate` validation of the prepared object: the mode's
-/// `ValidateUpdate` after the strategy errors found before it (`pre`) and
-/// `rest.validateCommonFields`.
-pub(crate) fn validate_update_with<K: ApiKind>(
-    old: &K,
-    new: &K,
+pub(crate) fn validate_update_with_erased(
+    ops: &KindOps,
+    old: &ErasedObj,
+    new: &ErasedObj,
     mode: UpdateMode,
     svc_opts: &rk_api_core::validation::ServiceValidationOptions,
     pre: ErrorList,
@@ -5619,26 +5597,26 @@ pub(crate) fn validate_update_with<K: ApiKind>(
     let mut errs = pre;
     let new_meta = new.meta_for_validation();
     let old_meta = old.meta_for_validation();
-    errs.append(validate_common_fields::<K>(&new_meta, &old_meta));
+    errs.append(validate_common_fields_def(ops.def, &new_meta, &old_meta));
     drop((new_meta, old_meta));
     errs.append(match mode {
         UpdateMode::Main | UpdateMode::Scale => match (new.service(), old.service()) {
             (Some(ns), Some(os)) => {
                 rk_api_core::validation::validate_service_update_with_options(ns, os, svc_opts)
             }
-            _ => new.validate_update(old),
+            _ => (ops.validate_update)(new, old),
         },
-        UpdateMode::Status => new.validate_status_update(old),
-        UpdateMode::Resize => new.validate_spec_subresource(old, mode),
-        UpdateMode::Finalize => new.validate_finalize_update(old),
-        UpdateMode::Approval => new.validate_approval_update(old),
-        UpdateMode::EphemeralContainers => new.validate_ephemeral_containers_update(old),
+        UpdateMode::Status => (ops.validate_status_update)(new, old),
+        UpdateMode::Resize => (ops.validate_spec_subresource)(new, old, mode),
+        UpdateMode::Finalize => (ops.validate_finalize_update)(new, old),
+        UpdateMode::Approval => (ops.validate_approval_update)(new, old),
+        UpdateMode::EphemeralContainers => (ops.validate_ephemeral_containers_update)(new, old),
     });
-    let errs = strategy_errors::<K>(errs);
+    let errs = strategy_errors_ops(ops, errs);
     if errs.is_empty() {
         Ok(())
     } else {
-        Err(invalid::<K>(&new.meta().name, &errs))
+        Err(invalid_def(ops.def, &new.meta().name, &errs))
     }
 }
 
@@ -5666,23 +5644,27 @@ fn signer_forbidden(verb: &str, signer: &str) -> ApiError {
 /// the request's metadata minus any reset paths (upstream
 /// `csrApprovalStrategy.PrepareForUpdate`,
 /// `pkg/registry/certificates/certificates/strategy.go:282-293`).
-fn approval_base<K: ApiKind>(old: &K, mut new: K, now: rk_api_meta::Time) -> K {
+fn approval_base_erased(
+    ops: &KindOps,
+    old: &ErasedObj,
+    mut new: ErasedObj,
+    now: rk_api_meta::Time,
+) -> ErasedObj {
     let rv = core::mem::take(&mut new.meta_mut().resource_version);
     let mut base = old.clone();
-    base.adopt_approval_at(&new, now);
-    if let Some(reset) = K::APPROVAL_RESET {
+    (ops.adopt_approval_at)(&mut base, &new, now);
+    if let Some(reset) = ops.approval_reset {
         *base.meta_mut() = status_reset_meta(core::mem::take(new.meta_mut()), old.meta(), reset);
     }
     base.meta_mut().resource_version = rv;
     base
 }
 
-/// The object an `/ephemeralcontainers` write stores: `old` with only the
-/// request's `spec.ephemeralContainers`, metadata reset via
-/// `ResetObjectMetaForStatus`, and `generation` bumped on spec change
-/// (upstream `podEphemeralContainersStrategy.PrepareForUpdate`,
-/// `pkg/registry/core/pod/strategy.go:326-342`).
-fn ephemeral_containers_base<K: ApiKind>(old: &K, mut new: K) -> K {
+fn ephemeral_containers_base_erased(
+    ops: &KindOps,
+    old: &ErasedObj,
+    mut new: ErasedObj,
+) -> ErasedObj {
     const RESET_META: &[&[&str]] = &[
         &["metadata", "deletionTimestamp"],
         &["metadata", "labels"],
@@ -5693,28 +5675,41 @@ fn ephemeral_containers_base<K: ApiKind>(old: &K, mut new: K) -> K {
     let rv = core::mem::take(&mut new.meta_mut().resource_version);
     let meta = status_reset_meta(core::mem::take(new.meta_mut()), old.meta(), RESET_META);
     let mut base = old.clone();
-    base.adopt_ephemeral_containers(&new, old);
+    (ops.adopt_ephemeral_containers)(&mut base, &new, old);
     *base.meta_mut() = meta;
     base.meta_mut().self_link.clone_from(&old.meta().self_link);
     base.meta_mut().resource_version = rv;
-    if K::DEF.tracks_generation && !base.spec_eq(old) {
+    if ops.def.tracks_generation && !(ops.spec_eq)(&base, old) {
         base.meta_mut().generation = old.meta().generation + 1;
     }
     base
 }
 
-/// The object a `/status` write stores: `old` with the request's status
-/// (and, under a [`ApiKind::STATUS_RESET`] strategy, the request's metadata
-/// minus the reset paths).
-fn status_base<K: ApiKind>(old: &K, mut new: K, now: rk_api_meta::Time) -> K {
+#[cfg(test)]
+fn status_base<K: ApiKind>(old: &K, new: K, now: rk_api_meta::Time) -> K {
+    status_base_erased(
+        kind_ops_of::<K>(),
+        &ErasedObj::new(old.clone()),
+        ErasedObj::new(new),
+        now,
+    )
+    .into_typed::<K>()
+}
+
+fn status_base_erased(
+    ops: &KindOps,
+    old: &ErasedObj,
+    mut new: ErasedObj,
+    now: rk_api_meta::Time,
+) -> ErasedObj {
     let rv = core::mem::take(&mut new.meta_mut().resource_version);
     let mut base = old.clone();
-    base.adopt_status_at(&new, now);
-    base.stamp_status_update_time(old, now);
-    if let Some(reset) = K::STATUS_RESET {
+    (ops.adopt_status_at)(&mut base, &new, now);
+    (ops.stamp_status_update_time)(&mut base, old, now);
+    if let Some(reset) = ops.status_reset {
         *base.meta_mut() = status_reset_meta(core::mem::take(new.meta_mut()), old.meta(), reset);
     }
-    base.finish_status_update(old);
+    (ops.finish_status_update)(&mut base, old);
     base.meta_mut().resource_version = rv;
     base
 }
@@ -5793,7 +5788,7 @@ fn keep_meta_field(meta: &mut rk_api_meta::ObjectMeta, old: &rk_api_meta::Object
 /// stored `2Gi`) and its managed fields differ from the stored ones only in
 /// `time`, the stored managed fields are kept, so the write is a true no-op
 /// (no new `resourceVersion` once the bytes match).
-fn keep_managed_timestamps<K: ApiKind>(new: &mut K, old: &K) {
+fn keep_managed_timestamps_erased(ops: &KindOps, new: &mut ErasedObj, old: &ErasedObj) {
     let (nm, om) = (&new.meta().managed_fields, &old.meta().managed_fields);
     let same_but_time = nm.len() == om.len()
         && nm != om
@@ -5808,8 +5803,6 @@ fn keep_managed_timestamps<K: ApiKind>(new: &mut K, old: &K) {
     if !same_but_time {
         return;
     }
-    // Compare everything but the type meta, resourceVersion and managed
-    // fields (rare path: only reached when just the timestamps differ).
     let mut probe = old.clone();
     probe.type_meta_mut().clone_from(new.type_meta_mut());
     probe
@@ -5820,7 +5813,7 @@ fn keep_managed_timestamps<K: ApiKind>(new: &mut K, old: &K) {
         .meta_mut()
         .managed_fields
         .clone_from(&new.meta().managed_fields);
-    if probe == *new {
+    if (ops.eq)(&probe, new) {
         new.meta_mut()
             .managed_fields
             .clone_from(&old.meta().managed_fields);
@@ -5844,8 +5837,7 @@ fn fill_identity(new: &mut rk_api_meta::ObjectMeta, old: &rk_api_meta::ObjectMet
     new.self_link.clear();
 }
 
-/// `genericregistry.ShouldDeleteDuringUpdate` (+ the namespace variant).
-pub(crate) fn should_delete_during_update<K: ApiKind>(new: &K, old: &K) -> bool {
+pub(crate) fn should_delete_during_update_erased(new: &dyn DynApiObj, old: &dyn DynApiObj) -> bool {
     new.meta().finalizers.is_empty()
         && old.meta().deletion_timestamp.is_some()
         && old
@@ -5855,13 +5847,8 @@ pub(crate) fn should_delete_during_update<K: ApiKind>(new: &K, old: &K) -> bool 
         && new.deletable_on_update()
 }
 
-/// Whether an update's quota charge is enforced against `hard`: removals
-/// only release, and a Pod `/status` write is never rejected — upstream's
-/// Pod evaluator does not handle that subresource (the kubelet reports
-/// resources already in use) — while its observed usage is still accounted
-/// (Astra R3 P1-4).
-fn enforce_quota_on_update<K: ApiKind>(removing: bool, mode: UpdateMode) -> bool {
-    !(removing || (K::DEF.id == ResourceId::Pods && mode == UpdateMode::Status))
+const fn enforce_quota_on_update_def(def: &ResourceDef, removing: bool, mode: UpdateMode) -> bool {
+    !(removing || (matches!(def.id, ResourceId::Pods) && matches!(mode, UpdateMode::Status)))
 }
 
 /// `ValidateDeleteOptions` + `ValidateIgnoreStoreReadError` matching upstream
@@ -5952,68 +5939,73 @@ pub(crate) fn check_delete_collection_options(opts: &DeleteOptions) -> ApiResult
 /// - `namespaces`: `pkg/registry/core/namespace/storage/storage.go:155-162`
 /// - `customresourcedefinitions`: `staging/src/k8s.io/apiextensions-apiserver/pkg/registry/customresourcedefinition/etcd.go:101-108`
 /// - all other kinds: `staging/src/k8s.io/apiserver/pkg/registry/rest/delete.go:86`
-fn precondition_uid_conflict<K: ApiKind>(name: &str, want: &str, have: &str) -> ApiError {
-    match K::DEF.id {
+fn precondition_uid_conflict_def(
+    def: &ResourceDef,
+    name: &str,
+    want: &str,
+    have: &str,
+) -> ApiError {
+    match def.id {
         ResourceId::Namespaces => ApiError::conflict(
-            qr::<K>(),
+            gr(def.group, def.resource),
             name,
             &format!(
                 "Precondition failed: UID in precondition: {want}, UID in object meta: {have}"
             ),
         ),
         ResourceId::CustomResourceDefinitions => ApiError::conflict(
-            qr::<K>(),
+            gr(def.group, def.resource),
             name,
             &format!(
                 "precondition failed: UID in precondition: {want}, UID in object meta: {have}"
             ),
         ),
-        _ => ApiError::delete_precondition_uid(K::DEF.group, K::DEF.kind, name, want, have),
+        _ => ApiError::delete_precondition_uid(def.group, def.kind, name, want, have),
     }
 }
 
-/// Formats a DELETE resourceVersion precondition conflict for kind `K`:
-/// - `namespaces`: `pkg/registry/core/namespace/storage/storage.go:163-170`
-/// - `customresourcedefinitions`: `staging/src/k8s.io/apiextensions-apiserver/pkg/registry/customresourcedefinition/etcd.go:109-116`
-/// - all other kinds: `staging/src/k8s.io/apiserver/pkg/registry/rest/delete.go:88`
-fn precondition_rv_conflict<K: ApiKind>(name: &str, want: &str, have: &str) -> ApiError {
-    match K::DEF.id {
+fn precondition_rv_conflict_def(def: &ResourceDef, name: &str, want: &str, have: &str) -> ApiError {
+    match def.id {
         ResourceId::Namespaces => ApiError::conflict(
-            qr::<K>(),
+            gr(def.group, def.resource),
             name,
             &format!(
                 "Precondition failed: ResourceVersion in precondition: {want}, ResourceVersion in object meta: {have}"
             ),
         ),
         ResourceId::CustomResourceDefinitions => ApiError::conflict(
-            qr::<K>(),
+            gr(def.group, def.resource),
             name,
             &format!(
                 "precondition failed: ResourceVersion in precondition: {want}, ResourceVersion in object meta: {have}"
             ),
         ),
-        _ => ApiError::precondition_rv(K::DEF.group, K::DEF.kind, name, want, have),
+        _ => ApiError::precondition_rv(def.group, def.kind, name, want, have),
     }
 }
 
-/// DELETE preconditions (`rest.BeforeDelete` at
-/// `staging/src/k8s.io/apiserver/pkg/registry/rest/delete.go:84-91`;
-/// `namespaces` at `pkg/registry/core/namespace/storage/storage.go:154-170`;
-/// `customresourcedefinitions` at
-/// `staging/src/k8s.io/apiextensions-apiserver/pkg/registry/customresourcedefinition/etcd.go:99-116`).
 pub(crate) fn check_preconditions<K: ApiKind>(obj: &K, opts: &DeleteOptions) -> ApiResult<()> {
+    check_preconditions_erased(K::DEF, obj, opts)
+}
+
+pub(crate) fn check_preconditions_erased(
+    def: &ResourceDef,
+    obj: &dyn DynApiObj,
+    opts: &DeleteOptions,
+) -> ApiResult<()> {
     let Some(p) = opts.preconditions.as_deref() else {
         return Ok(());
     };
     let m = obj.meta();
     if let Some(uid) = p.uid.as_deref() {
         if uid != m.uid {
-            return Err(precondition_uid_conflict::<K>(&m.name, uid, &m.uid));
+            return Err(precondition_uid_conflict_def(def, &m.name, uid, &m.uid));
         }
     }
     if let Some(rv) = p.resource_version.as_deref() {
         if rv != m.resource_version {
-            return Err(precondition_rv_conflict::<K>(
+            return Err(precondition_rv_conflict_def(
+                def,
                 &m.name,
                 rv,
                 &m.resource_version,
@@ -6031,15 +6023,8 @@ pub(crate) struct DeletePlan {
     pub(crate) grace: i64,
 }
 
-/// `rest.BeforeDelete` (graceful deletion bookkeeping).
-///
-/// A negative `gracePeriodSeconds` is normalized to `1` first (upstream:
-/// "Negative values will be treated as the value `1s` on the delete path"),
-/// so it can only shorten a pending grace period to one second. A shortened
-/// `deletionTimestamp` is never moved into the past (clamped to `now`) and
-/// all timestamp arithmetic saturates.
-pub(crate) fn before_delete<K: ApiKind>(
-    obj: &mut K,
+pub(crate) fn before_delete_erased(
+    obj: &mut dyn DynApiObj,
     opts: &DeleteOptions,
     now: Time,
 ) -> DeletePlan {
@@ -6212,7 +6197,11 @@ pub(crate) fn dedup_owner_references(
 /// Shared helper for subresource handlers: the namespace of `K` in a
 /// request (`""` for cluster-scoped kinds).
 pub(crate) fn scope_ns<K: ApiKind>(ns: &str) -> &str {
-    if K::DEF.namespaced { ns } else { "" }
+    scope_ns_def(K::DEF, ns)
+}
+
+pub(crate) fn scope_ns_def<'a>(def: &ResourceDef, ns: &'a str) -> &'a str {
+    if def.namespaced { ns } else { "" }
 }
 
 #[cfg(test)]

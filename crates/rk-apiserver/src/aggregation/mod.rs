@@ -1043,11 +1043,20 @@ impl Check {
 impl<S: KvStore> ApiPipeline<S> {
     /// Arms an [`ApiServiceWriteGuard`] for a store write of kind `K`
     /// (`None` unless `K` is `APIService` and aggregation is enabled).
+    #[cfg(test)]
     #[inline]
     pub(crate) fn begin_api_service_write<K: crate::kind::ApiKind>(
         &self,
     ) -> Option<ApiServiceWriteGuard> {
-        if K::DEF.id != registry::ResourceId::ApiServices {
+        self.begin_api_service_write_def(K::DEF)
+    }
+
+    #[inline]
+    pub(crate) fn begin_api_service_write_def(
+        &self,
+        def: &registry::ResourceDef,
+    ) -> Option<ApiServiceWriteGuard> {
+        if def.id != registry::ResourceId::ApiServices {
             return None;
         }
         self.aggregation

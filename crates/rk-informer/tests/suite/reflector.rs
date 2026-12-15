@@ -4458,7 +4458,6 @@ async fn storeless_reflector_delivers_exact_events_and_relist_tombstones_without
     run_task.await.unwrap().expect("clean shutdown");
     drop(w2_tx);
 }
-
 #[tokio::test]
 async fn namespace_len_and_relist_skips_index_extraction_for_retained_items() {
     let mock = MockClient::new();
@@ -4537,4 +4536,154 @@ async fn namespace_len_and_relist_skips_index_extraction_for_retained_items() {
 
     shut.shutdown();
     run_task.await.unwrap().expect("clean shutdown");
+}
+
+/// LIST page `resourceVersion` validation must run before ingest transforms or
+/// capacity enforcement so invalid/inconsistent pages fail with a protocol error
+/// without invoking user callbacks or tripping `CapacityExceeded`.
+#[tokio::test]
+async fn list_page_rv_validated_before_ingest_transform_and_capacity() {
+    use std::sync::atomic::AtomicUsize;
+
+    let mock = ScriptedListWatchClient::default();
+    // Invalid RV "0" with 2 items while max_objects == 1.
+    mock.enqueue_list_page(Ok(ListResult::new(
+        ListMeta {
+            resource_version: "0".to_owned(),
+            ..ListMeta::default()
+        },
+        vec![
+            TestPod::new("default", "p1", "1").to_raw(),
+            TestPod::new("default", "p2", "2").to_raw(),
+        ],
+    )));
+    // Valid page 1 (RV "10") followed by mismatched continuation page 2 (RV "11")
+    // that would also exceed max_objects == 1 if staged before RV validation.
+    mock.enqueue_list_page(Ok(ListResult::new(
+        ListMeta {
+            resource_version: "10".to_owned(),
+            continue_: "tok-2".to_owned(),
+            ..ListMeta::default()
+        },
+        vec![TestPod::new("default", "p1", "10").to_raw()],
+    )));
+    mock.enqueue_list_page(Ok(ListResult::new(
+        ListMeta {
+            resource_version: "11".to_owned(),
+            ..ListMeta::default()
+        },
+        vec![TestPod::new("default", "p2", "11").to_raw()],
+    )));
+    // Valid third attempt to unblock sync and terminate cleanly.
+    mock.enqueue_list_page(Ok(ListResult::new(
+        ListMeta {
+            resource_version: "12".to_owned(),
+            ..ListMeta::default()
+        },
+        vec![TestPod::new("default", "ok-pod", "12").to_raw()],
+    )));
+    let (w_tx, w_rx) = MockWatchStream::pair();
+    mock.enqueue_watch(w_rx);
+
+    let transform_calls = Arc::new(AtomicUsize::new(0));
+    let transform_calls_cb = Arc::clone(&transform_calls);
+    let cfg = InformerConfig::new()
+        .with_sync_mode(SyncMode::ListWatch)
+        .with_max_objects(1)
+        .with_clock(InformerClock::Manual(ManualClock::instant()))
+        .with_backoff(BackoffConfig {
+            initial: Duration::from_millis(1),
+            max: Duration::from_millis(4),
+            multiplier_x100: 200,
+            jitter_percent: 0,
+            seed: 1,
+        });
+    let informer = SharedIndexInformer::<TestPod>::with_transform(
+        cfg,
+        Arc::new(move |_pod: &mut TestPod| {
+            transform_calls_cb.fetch_add(1, Ordering::SeqCst);
+        }),
+    )
+    .unwrap();
+
+    let shut = ShutdownController::new();
+    let run_inf = informer.clone();
+    let run_client = mock.clone();
+    let run_sig = shut.signal();
+    let runner = tokio::spawn(async move { run_inf.run(&run_client, run_sig).await });
+
+    informer.wait_for_sync().await.unwrap();
+    let stats = informer.stats();
+    assert_eq!(
+        stats.capacity_rejections, 0,
+        "invalid/mismatched list RVs must fail protocol validation before capacity checks"
+    );
+    assert_eq!(
+        transform_calls.load(Ordering::SeqCst),
+        2,
+        "ingest transform should run only on valid page 1 (p1) and final valid page (ok-pod)"
+    );
+    assert!(informer.lister().get("default", "ok-pod").is_some());
+
+    shut.shutdown();
+    runner.await.unwrap().expect("clean shutdown");
+    drop(w_tx);
+}
+
+/// When an inline sync callback triggers shutdown during a live event, an
+/// `OverflowPolicy::Wait` subscriber (even with spare buffer capacity) must
+/// observe biased shutdown cancellation and be flagged `needs_resync`.
+#[tokio::test]
+async fn sync_callback_triggering_shutdown_preempts_wait_channel_delivery() {
+    let mock = MockClient::new();
+    TestPod::new("default", "seed", "1").seed_into(&mock);
+    let (w_tx, w_rx) = MockWatchStream::pair();
+    mock.enqueue_watch(w_rx);
+
+    let cfg = InformerConfig::new()
+        .with_sync_mode(SyncMode::ListWatch)
+        .with_clock(InformerClock::Manual(ManualClock::instant()));
+    let informer = SharedIndexInformer::<TestPod>::new(cfg).unwrap();
+    let mut sub = informer
+        .subscribe(SubscriptionConfig::new(16).with_overflow_policy(OverflowPolicy::Wait))
+        .unwrap();
+
+    let shut = ShutdownController::new();
+    let shut_cb = shut.clone();
+    let _guard = informer.add_sync_handler(move |ev| {
+        if ev.object().meta.name == "trigger-stop" {
+            shut_cb.shutdown();
+        }
+    });
+
+    let run_inf = informer.clone();
+    let run_client = mock.clone();
+    let run_sig = shut.signal();
+    let runner = tokio::spawn(async move { run_inf.run(&run_client, run_sig).await });
+
+    informer.wait_for_sync().await.unwrap();
+    let seed = sub.recv().await.expect("initial seed event");
+    assert_eq!(seed.object().meta.name, "seed");
+    assert!(!sub.needs_resync());
+
+    w_tx.push_event(ClientWatchEvent::Added(
+        TestPod::new("default", "trigger-stop", "2").to_raw(),
+    ));
+    tokio::time::timeout(Duration::from_secs(5), runner)
+        .await
+        .expect("runner stops promptly on shutdown")
+        .unwrap()
+        .expect("clean shutdown");
+
+    assert!(informer.lister().get("default", "trigger-stop").is_some());
+    assert!(
+        sub.try_recv().is_err(),
+        "biased shutdown triggered by sync callback must preempt Wait channel delivery"
+    );
+    assert!(
+        sub.needs_resync(),
+        "preempted Wait subscriber must be marked needs_resync"
+    );
+    assert_eq!(sub.dropped_events(), 1);
+    drop(w_tx);
 }

@@ -307,6 +307,7 @@ enum Failure {
 }
 
 async fn execute(client: RemoteClient, a: &ShadowArgs) -> Result<ShadowReport, Failure> {
+    let client = rustkube_server_single::NodeClient::Remote(client);
     let preflight = if a.preflight == Preflight::Off {
         None
     } else {

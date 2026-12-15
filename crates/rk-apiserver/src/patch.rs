@@ -19,7 +19,7 @@
 //! [`crate::ssa`] (structured merge diff with field ownership);
 //! `application/apply-patch+cbor` is `415`.
 
-use rk_api_meta::schema::Message;
+use rk_api_meta::schema::{Message, MsgId};
 use rk_ssa::{
     DynDoc, GroupTables, MessageDescriptor, PatchLimits, PatchOptions, Registry, group_tables,
 };
@@ -87,7 +87,13 @@ pub static SERVED: Registry = Registry::new(&SERVED_GROUPS);
 /// Strategic-merge descriptor of message `M`.
 #[must_use]
 pub fn descriptor<M: Message>() -> Option<MessageDescriptor> {
-    MessageDescriptor::new(&SERVED, M::MSG)
+    descriptor_by_id(M::MSG)
+}
+
+/// Strategic-merge descriptor by message ID (non-generic).
+#[must_use]
+pub(crate) fn descriptor_by_id(msg_id: MsgId) -> Option<MessageDescriptor> {
+    MessageDescriptor::new(&SERVED, msg_id)
 }
 
 const fn ssa_validation(v: rk_wire::FieldValidation) -> rk_ssa::FieldValidation {
@@ -106,12 +112,24 @@ pub fn apply_doc<M: Message>(
     patch: &[u8],
     validation: rk_wire::FieldValidation,
 ) -> ApiResult<(DynDoc, Vec<u8>, Vec<String>)> {
+    apply_doc_by_id(M::MSG, kind, doc, patch, validation)
+}
+
+/// Non-generic core of [`apply_doc`].
+pub(crate) fn apply_doc_by_id(
+    msg_id: MsgId,
+    kind: PatchKind,
+    doc: &DynDoc,
+    patch: &[u8],
+    validation: rk_wire::FieldValidation,
+) -> ApiResult<(DynDoc, Vec<u8>, Vec<String>)> {
     let opts = PatchOptions {
         limits: PatchLimits::default(),
         field_validation: ssa_validation(validation),
     };
-    let out = rk_ssa::apply_patch_with_options(kind.ssa(), doc, patch, descriptor::<M>(), &opts)
-        .map_err(|e| ApiError::from_status(e.to_status()))?;
+    let out =
+        rk_ssa::apply_patch_with_options(kind.ssa(), doc, patch, descriptor_by_id(msg_id), &opts)
+            .map_err(|e| ApiError::from_status(e.to_status()))?;
     let json = crate::rest::with_stage_vec_infallible(|buf| {
         buf.reserve(patch.len().saturating_add(256));
         out.doc.encode_canonical(buf);
@@ -129,9 +147,20 @@ pub fn apply_with_cur_doc<M: Message>(
     patch: &[u8],
     validation: rk_wire::FieldValidation,
 ) -> ApiResult<(DynDoc, Vec<u8>, Vec<String>)> {
+    apply_with_cur_doc_by_id(M::MSG, kind, current, patch, validation)
+}
+
+/// Non-generic core of [`apply_with_cur_doc`].
+pub(crate) fn apply_with_cur_doc_by_id(
+    msg_id: MsgId,
+    kind: PatchKind,
+    current: &[u8],
+    patch: &[u8],
+    validation: rk_wire::FieldValidation,
+) -> ApiResult<(DynDoc, Vec<u8>, Vec<String>)> {
     let doc = DynDoc::parse(current)
         .map_err(|e| ApiError::internal(format!("failed to decode current object: {e}")))?;
-    let (_patched_doc, json, warnings) = apply_doc::<M>(kind, &doc, patch, validation)?;
+    let (_patched_doc, json, warnings) = apply_doc_by_id(msg_id, kind, &doc, patch, validation)?;
     Ok((doc, json, warnings))
 }
 

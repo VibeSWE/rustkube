@@ -1079,55 +1079,59 @@ impl<S: KvStore> ApiPipeline<S> {
         Ok(())
     }
 
-    /// Mutating admission (before the REST strategy).
-    pub(crate) async fn admit_mutate<K: ApiKind>(
+    /// Mutating admission (before the REST strategy), non-generic over kind.
+    pub(crate) async fn admit_mutate_erased(
         &self,
+        ops: &'static crate::erased::KindOps,
         a: &Admit<'_>,
-        obj: &mut K,
-        old: Option<&K>,
+        obj: &mut crate::erased::ErasedObj,
+        old: Option<&crate::erased::ErasedObj>,
         w: &WriteOpts<'_>,
     ) -> ApiResult<Option<Box<Snapshot>>> {
         let mut snap = None;
         if self.static_admits() {
             let mut ao = obj.to_admission();
-            let old = old.map(ApiKind::to_admission);
-            snap = Box::pin(self.admit_mutate_raw(K::DEF, a, &mut ao, old.as_ref(), w)).await?;
+            let old = old.map(|o| o.to_admission());
+            snap = Box::pin(self.admit_mutate_raw(ops.def, a, &mut ao, old.as_ref(), w)).await?;
             obj.adopt_admission(ao);
         }
         if self.hooks.active() {
-            Box::pin(self.hooks_mutate_typed(a, obj, old, w)).await?;
+            Box::pin(self.hooks_mutate_erased(ops, a, obj, old, w)).await?;
         }
         Ok(snap)
     }
 
-    /// Validating admission (after the REST strategy), reusing any [`Snapshot`]
-    /// captured during [`Self::admit_mutate`].
-    pub(crate) async fn admit_validate_with_snap<K: ApiKind>(
+    /// Validating admission (after the REST strategy), non-generic over kind,
+    /// reusing any [`Snapshot`] captured during [`Self::admit_mutate_erased`].
+    pub(crate) async fn admit_validate_erased(
         &self,
+        ops: &'static crate::erased::KindOps,
         a: &Admit<'_>,
-        obj: &K,
-        old: Option<&K>,
+        obj: &crate::erased::ErasedObj,
+        old: Option<&crate::erased::ErasedObj>,
         w: &WriteOpts<'_>,
         reuse: Option<Box<Snapshot>>,
     ) -> ApiResult<()> {
         if self.static_admits() {
             let ao = obj.to_admission();
-            let old = old.map(ApiKind::to_admission);
-            Box::pin(self.admit_validate_raw_with_snap(K::DEF, a, &ao, old.as_ref(), w, reuse))
+            let old = old.map(|o| o.to_admission());
+            Box::pin(self.admit_validate_raw_with_snap(ops.def, a, &ao, old.as_ref(), w, reuse))
                 .await?;
         }
         if self.hooks.active() {
-            Box::pin(self.hooks_validate_typed(a, obj, old, w)).await?;
+            Box::pin(self.hooks_validate_erased(ops, a, obj, old, w)).await?;
         }
         Ok(())
     }
 
-    /// DELETE admission (mutate + validate) for the stored object `obj`.
-    pub(crate) async fn admit_delete<K: ApiKind>(
+    /// DELETE admission (mutate + validate) for the stored object `obj`,
+    /// non-generic over kind.
+    pub(crate) async fn admit_delete_erased(
         &self,
+        ops: &'static crate::erased::KindOps,
         ns: &str,
         name: &str,
-        obj: &K,
+        obj: &crate::erased::ErasedObj,
         w: &WriteOpts<'_>,
     ) -> ApiResult<()> {
         if !self.admits() {
@@ -1144,13 +1148,13 @@ impl<S: KvStore> ApiPipeline<S> {
             let old = obj.to_admission();
             let mut cur = old.clone();
             let snap = self
-                .admit_mutate_raw(K::DEF, &a, &mut cur, Some(&old), w)
+                .admit_mutate_raw(ops.def, &a, &mut cur, Some(&old), w)
                 .await?;
-            self.admit_validate_raw_with_snap(K::DEF, &a, &old, Some(&old), w, snap)
+            self.admit_validate_raw_with_snap(ops.def, &a, &old, Some(&old), w, snap)
                 .await?;
         }
         if self.hooks.active() {
-            Box::pin(self.hooks_delete_typed::<K>(&a, obj, w)).await?;
+            Box::pin(self.hooks_delete_erased(ops, &a, obj, w)).await?;
         }
         Ok(())
     }

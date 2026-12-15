@@ -2,9 +2,10 @@
 
 use rk_meta_soa::LabelSelector;
 
+use crate::erased::{KindOps, kind_ops_of};
 use crate::error::{ApiError, ApiResult};
 use crate::kind::{ApiKind, field_value, label_lookup};
-use crate::registry::FieldLabelConversion;
+use crate::registry::{FieldLabelConversion, ResourceDef};
 
 /// One `fields.Selector` term.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,9 +75,13 @@ impl FieldSelector {
 
     /// Rejects labels `K` cannot select on (upstream `is not a known field selector`).
     pub fn check_supported<K: ApiKind>(&self) -> ApiResult<()> {
+        self.check_supported_def(K::DEF)
+    }
+
+    pub(crate) fn check_supported_def(&self, def: &ResourceDef) -> ApiResult<()> {
         for t in &self.terms {
-            if !K::DEF.supports_field(&t.field) {
-                return Err(unknown_field_selector::<K>(&t.field));
+            if !def.supports_field(&t.field) {
+                return Err(unknown_field_selector_def(def, &t.field));
             }
         }
         Ok(())
@@ -86,11 +91,15 @@ impl FieldSelector {
     /// conversions (`scheme.AddFieldLabelConversionFunc`, e.g. Pod `spec.host`
     /// -> `spec.nodeName`, `pkg/apis/core/v1/conversion.go:34-55`).
     pub fn convert_and_check<K: ApiKind>(&mut self) -> ApiResult<()> {
+        self.convert_and_check_ops(kind_ops_of::<K>())
+    }
+
+    pub(crate) fn convert_and_check_ops(&mut self, ops: &KindOps) -> ApiResult<()> {
         for t in &mut self.terms {
-            if !K::DEF.supports_field(&t.field) {
-                return Err(unknown_field_selector::<K>(&t.field));
+            if !ops.def.supports_field(&t.field) {
+                return Err(unknown_field_selector_def(ops.def, &t.field));
             }
-            if let Some(converted) = K::convert_field_label(&t.field) {
+            if let Some(converted) = (ops.convert_field_label)(&t.field) {
                 t.field.clear();
                 t.field.push_str(converted);
             }
@@ -182,8 +191,8 @@ impl FieldSelector {
 /// (`staging/src/k8s.io/apimachinery/pkg/runtime/conversion.go:30-39`).
 #[cold]
 #[inline(never)]
-fn unknown_field_selector<K: ApiKind>(field: &str) -> ApiError {
-    ApiError::bad_request(match K::DEF.field_label_conversion() {
+fn unknown_field_selector_def(def: &ResourceDef, field: &str) -> ApiError {
+    ApiError::bad_request(match def.field_label_conversion() {
         FieldLabelConversion::Custom { .. } => format!("field label not supported: {field}"),
         FieldLabelConversion::Default => format!(
             "{} is not a known field selector: only \"metadata.name\", \"metadata.namespace\"",
@@ -309,9 +318,13 @@ fn label_parse_err_cold(label: &str, err: &rk_meta_soa::SelectorParseError) -> A
 impl Selectors {
     /// Parses both selectors for kind `K`.
     pub fn parse<K: ApiKind>(label: &str, field: &str) -> ApiResult<Self> {
+        Self::parse_ops(kind_ops_of::<K>(), label, field)
+    }
+
+    pub(crate) fn parse_ops(ops: &KindOps, label: &str, field: &str) -> ApiResult<Self> {
         let labels = parse_label_selector(label)?;
         let mut fields = FieldSelector::parse(field)?;
-        fields.convert_and_check::<K>()?;
+        fields.convert_and_check_ops(ops)?;
         Ok(Self { labels, fields })
     }
 

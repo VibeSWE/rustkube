@@ -3,41 +3,83 @@
 //!
 //! * Objects are stored once as `Arc<T>` — zero `DeepCopy` across [`Lister<T>`]
 //!   reads and event handler notifications (`Arc::ptr_eq` preserved).
-//! * Namespace buckets (`Arc<ChunkedBucket<T>>`: `Arc`'d sorted chunks of at
+//! * Namespace buckets (`Arc<ChunkedBucket>`: `Arc`'d sorted chunks of at
 //!   most 64 entries) and reverse secondary indexes (`Arc<SnapshotReverseIndex>`)
 //!   use copy-on-write structural sharing, so a watch event copies one chunk of
 //!   its namespace rather than the whole namespace, and readers clone an
-//!   immutable `Arc<CacheSnapshot<T>>` under a brief shared
+//!   immutable `Arc<CacheSnapshot>` under a brief shared
 //!   [`tokio::sync::watch`] read lock and execute all traversals completely
 //!   outside the writer mutex.
 //! * Label selector queries (`list_by_selector` / `list_namespace_by_selector`)
 //!   take a shared [`std::sync::RwLock`] read lock over the `rk-meta-soa` index
-//!   paired with its matching `Arc<CacheSnapshot<T>>`, then release the lock
+//!   paired with its matching `Arc<CacheSnapshot>`, then release the lock
 //!   before sorting and materializing object handles.
 //! * Enforces `max_objects` without silent eviction so runaway API responses
 //!   return [`InformerErrorKind::CapacityExceeded`](crate::InformerErrorKind::CapacityExceeded).
+//! * All B-tree, chunked-bucket, index, and writer state machines live on
+//!   non-generic erased types (`ErasedObj = Arc<dyn Any + Send + Sync>`) so
+//!   every `ResourceObject` shares one copy of the store machine code with
+//!   zero extra steady-state heap allocations.
 
+use core::any::Any;
 use core::fmt;
+use core::marker::PhantomData;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use rk_client_api::ResourceObject;
 use rk_meta_soa::LabelSelector;
 use tokio::sync::watch;
 
-use crate::bucket::ChunkedBucket;
+use crate::bucket::{ChunkedBucket, ErasedObj};
 use crate::error::InformerError;
 use crate::events::{
     DispatchTargets, EventHub, EventSubscription, InformerEvent, SubscriptionConfig,
 };
-use crate::index::{IndexDef, RegisteredIndex, SnapshotReverseIndex, SoaMetaIndex};
+use crate::index::{ErasedIndexDef, IndexDef, RegisteredIndex, SnapshotReverseIndex, SoaMetaIndex};
 use crate::informer::TombstoneFn;
 use crate::key::{ObjectKey, validate_meta_key};
 
-type NamespaceBucket<T> = ChunkedBucket<T>;
+type NamespaceBucket = ChunkedBucket<dyn Any + Send + Sync>;
 type RelistKeySet = BTreeMap<Arc<str>, Box<[Arc<str>]>>;
 type RelistExtracted = BTreeMap<Arc<str>, BTreeMap<ObjectKey, Vec<String>>>;
 type SharedTargets<T> = Arc<DispatchTargets<T>>;
+type ErasedTombstoneFn = Arc<dyn Fn(rk_api_meta::ObjectMeta) -> ErasedObj + Send + Sync>;
+
+#[cold]
+#[inline(never)]
+fn empty_object_meta() -> &'static rk_api_meta::ObjectMeta {
+    static EMPTY: OnceLock<rk_api_meta::ObjectMeta> = OnceLock::new();
+    EMPTY.get_or_init(rk_api_meta::ObjectMeta::default)
+}
+
+fn object_metadata_erased<T: ResourceObject>(raw: &dyn Any) -> &rk_api_meta::ObjectMeta {
+    match raw.downcast_ref::<T>() {
+        Some(t) => t.metadata(),
+        None => empty_object_meta(),
+    }
+}
+
+#[derive(Copy, Clone)]
+pub(crate) struct StoreTypeOps {
+    pub(crate) is_namespaced: bool,
+    pub(crate) meta_of: fn(&dyn Any) -> &rk_api_meta::ObjectMeta,
+}
+
+impl StoreTypeOps {
+    #[inline]
+    pub(crate) fn for_type<T: ResourceObject>() -> Self {
+        Self {
+            is_namespaced: T::is_namespaced(),
+            meta_of: object_metadata_erased::<T>,
+        }
+    }
+
+    #[inline]
+    fn meta<'a>(&self, obj: &'a ErasedObj) -> &'a rk_api_meta::ObjectMeta {
+        (self.meta_of)(obj.as_ref())
+    }
+}
 
 #[inline]
 fn relist_keys_contain(keys: &RelistKeySet, namespace: &str, name: &str) -> bool {
@@ -48,21 +90,13 @@ fn relist_keys_contain(keys: &RelistKeySet, namespace: &str, name: &str) -> bool
 /// Last observed `resourceVersion`: an owned string, or a cached object whose
 /// own `metadata.resourceVersion` it is. Watch upserts use the latter, so the
 /// hot path shares the object instead of allocating an `Arc<str>` per event.
-enum LastRv<T> {
+#[derive(Clone)]
+enum LastRv {
     Owned(Arc<str>),
-    Object(Arc<T>, fn(&T) -> &str),
+    Object(ErasedObj, fn(&dyn Any) -> &rk_api_meta::ObjectMeta),
 }
 
-impl<T> Clone for LastRv<T> {
-    fn clone(&self) -> Self {
-        match self {
-            Self::Owned(rv) => Self::Owned(Arc::clone(rv)),
-            Self::Object(obj, rv_of) => Self::Object(Arc::clone(obj), *rv_of),
-        }
-    }
-}
-
-impl<T> LastRv<T> {
+impl LastRv {
     fn owned(rv: &str) -> Self {
         Self::Owned(Arc::from(rv))
     }
@@ -70,7 +104,7 @@ impl<T> LastRv<T> {
     fn as_str(&self) -> &str {
         match self {
             Self::Owned(rv) => rv,
-            Self::Object(obj, rv_of) => rv_of(obj),
+            Self::Object(obj, meta_of) => meta_of(obj.as_ref()).resource_version(),
         }
     }
 
@@ -78,25 +112,38 @@ impl<T> LastRv<T> {
     fn to_arc(&self) -> Arc<str> {
         match self {
             Self::Owned(rv) => Arc::clone(rv),
-            Self::Object(obj, rv_of) => Arc::from(rv_of(obj)),
+            Self::Object(obj, meta_of) => Arc::from(meta_of(obj.as_ref()).resource_version()),
         }
     }
 }
 
-fn object_resource_version<T: ResourceObject>(obj: &T) -> &str {
-    obj.metadata().resource_version()
+trait ObjCollector {
+    fn reserve(&mut self, len: usize);
+    fn push(&mut self, raw: &ErasedObj);
 }
 
-fn object_metadata<T: ResourceObject>(obj: &T) -> &rk_api_meta::ObjectMeta {
-    obj.metadata()
+struct TypedVecCollector<T>(Vec<Arc<T>>);
+
+impl<T: Send + Sync + 'static> ObjCollector for TypedVecCollector<T> {
+    #[inline]
+    fn reserve(&mut self, len: usize) {
+        self.0.reserve(len);
+    }
+
+    #[inline]
+    fn push(&mut self, raw: &ErasedObj) {
+        if let Ok(typed) = Arc::clone(raw).downcast::<T>() {
+            self.0.push(typed);
+        }
+    }
 }
 
 /// Immutable point-in-time snapshot shared across all [`Lister<T>`] clones.
-pub(crate) struct CacheSnapshot<T> {
-    by_ns: BTreeMap<Arc<str>, Arc<NamespaceBucket<T>>>,
+pub(crate) struct CacheSnapshot {
+    by_ns: BTreeMap<Arc<str>, Arc<NamespaceBucket>>,
     indexes: BTreeMap<Arc<str>, Arc<SnapshotReverseIndex>>,
     len: usize,
-    last_rv: LastRv<T>,
+    last_rv: LastRv,
     generation: u64,
     relist_generation: u64,
     last_relist_rv: Arc<str>,
@@ -104,7 +151,7 @@ pub(crate) struct CacheSnapshot<T> {
     last_write_was_relist: bool,
 }
 
-impl<T> Default for CacheSnapshot<T> {
+impl Default for CacheSnapshot {
     fn default() -> Self {
         Self {
             by_ns: BTreeMap::new(),
@@ -120,8 +167,8 @@ impl<T> Default for CacheSnapshot<T> {
     }
 }
 
-impl<T> CacheSnapshot<T> {
-    fn get_object(&self, namespace: &str, name: &str) -> Option<Arc<T>> {
+impl CacheSnapshot {
+    fn get_object(&self, namespace: &str, name: &str) -> Option<ErasedObj> {
         self.by_ns
             .get(namespace)
             .and_then(|bucket| bucket.get(name))
@@ -129,31 +176,29 @@ impl<T> CacheSnapshot<T> {
     }
 
     /// Borrowed `(namespace, name, object)` entry for a key, if cached.
-    fn get_entry(&self, namespace: &str, name: &str) -> Option<(&str, &str, &Arc<T>)> {
+    fn get_entry(&self, namespace: &str, name: &str) -> Option<(&str, &str, &ErasedObj)> {
         let (ns_arc, bucket) = self.by_ns.get_key_value(namespace)?;
         let (name_arc, obj) = bucket.get_key_value(name)?;
         Some((ns_arc.as_ref(), name_arc.as_ref(), obj))
     }
 
-    fn list_all(&self) -> Vec<Arc<T>> {
-        let mut out = Vec::with_capacity(self.len);
+    fn collect_all(&self, out: &mut dyn ObjCollector) {
+        out.reserve(self.len);
         for bucket in self.by_ns.values() {
             for obj in bucket.values() {
-                out.push(Arc::clone(obj));
+                out.push(obj);
             }
         }
-        out
     }
 
-    fn list_namespace(&self, namespace: &str) -> Vec<Arc<T>> {
+    fn collect_namespace(&self, namespace: &str, out: &mut dyn ObjCollector) {
         let Some(bucket) = self.by_ns.get(namespace) else {
-            return Vec::new();
+            return;
         };
-        let mut out = Vec::with_capacity(bucket.len());
+        out.reserve(bucket.len());
         for obj in bucket.values() {
-            out.push(Arc::clone(obj));
+            out.push(obj);
         }
-        out
     }
 
     #[inline]
@@ -161,20 +206,27 @@ impl<T> CacheSnapshot<T> {
         self.by_ns.get(namespace).map_or(0, |bucket| bucket.len())
     }
 
-    fn by_index(&self, index_name: &str, value: &str) -> Result<Vec<Arc<T>>, InformerError> {
+    fn collect_by_index(
+        &self,
+        index_name: &str,
+        value: &str,
+        out: &mut dyn ObjCollector,
+    ) -> Result<(), InformerError> {
         let Some(rev) = self.indexes.get(index_name) else {
             return Err(InformerError::index_not_found(index_name));
         };
         let Some(keys) = rev.get(value) else {
-            return Ok(Vec::new());
+            return Ok(());
         };
-        let mut out = Vec::with_capacity(keys.len());
+        out.reserve(keys.len());
         for key in keys.iter() {
-            if let Some(obj) = self.get_object(key.namespace(), key.name()) {
-                out.push(obj);
+            if let Some(bucket) = self.by_ns.get(key.namespace()) {
+                if let Some(obj) = bucket.get(key.name()) {
+                    out.push(obj);
+                }
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     fn index_keys(&self, index_name: &str) -> Result<Vec<String>, InformerError> {
@@ -191,13 +243,15 @@ impl<T> CacheSnapshot<T> {
 /// and `resourceVersion` even while the reflector concurrently applies watch
 /// events or relists.
 pub struct StoreSnapshot<T> {
-    inner: Arc<CacheSnapshot<T>>,
+    inner: Arc<CacheSnapshot>,
+    _marker: PhantomData<fn() -> T>,
 }
 
 impl<T> Clone for StoreSnapshot<T> {
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
+            _marker: PhantomData,
         }
     }
 }
@@ -215,50 +269,60 @@ impl<T> fmt::Debug for StoreSnapshot<T> {
     }
 }
 
-impl<T> StoreSnapshot<T> {
+impl<T: Send + Sync + 'static> StoreSnapshot<T> {
     /// Zero-allocation point lookup by `(namespace, name)`.
     #[inline]
     #[must_use]
     pub fn get(&self, namespace: &str, name: &str) -> Option<Arc<T>> {
-        self.inner.get_object(namespace, name)
+        self.inner
+            .get_object(namespace, name)
+            .and_then(|raw| raw.downcast::<T>().ok())
     }
 
     /// Zero-allocation point lookup for a cluster-scoped object (`namespace == ""`).
     #[inline]
     #[must_use]
     pub fn get_cluster(&self, name: &str) -> Option<Arc<T>> {
-        self.inner.get_object("", name)
+        self.get("", name)
     }
 
     /// Zero-allocation point lookup by [`ObjectKey`].
     #[inline]
     #[must_use]
     pub fn get_by_key(&self, key: &ObjectKey) -> Option<Arc<T>> {
-        self.inner.get_object(key.namespace(), key.name())
+        self.get(key.namespace(), key.name())
     }
 
     /// Lists all objects in ascending UTF-8 `(namespace, name)` lexical order.
     #[must_use]
     pub fn list_all(&self) -> Vec<Arc<T>> {
-        self.inner.list_all()
+        let mut out = TypedVecCollector(Vec::new());
+        self.inner.collect_all(&mut out);
+        out.0
     }
 
     /// Lists all objects in `namespace` in ascending UTF-8 `name` order.
     #[must_use]
     pub fn list_namespace(&self, namespace: &str) -> Vec<Arc<T>> {
-        self.inner.list_namespace(namespace)
+        let mut out = TypedVecCollector(Vec::new());
+        self.inner.collect_namespace(namespace, &mut out);
+        out.0
     }
 
+    /// Looks up all objects matching `value` in secondary index `index_name`.
+    pub fn by_index(&self, index_name: &str, value: &str) -> Result<Vec<Arc<T>>, InformerError> {
+        let mut out = TypedVecCollector(Vec::new());
+        self.inner.collect_by_index(index_name, value, &mut out)?;
+        Ok(out.0)
+    }
+}
+
+impl<T> StoreSnapshot<T> {
     /// Number of objects in `namespace` without allocating or cloning handles.
     #[inline]
     #[must_use]
     pub fn namespace_len(&self, namespace: &str) -> usize {
         self.inner.namespace_len(namespace)
-    }
-
-    /// Looks up all objects matching `value` in secondary index `index_name`.
-    pub fn by_index(&self, index_name: &str, value: &str) -> Result<Vec<Arc<T>>, InformerError> {
-        self.inner.by_index(index_name, value)
     }
 
     /// Returns all currently populated distinct keys in secondary index `index_name`.
@@ -342,10 +406,74 @@ impl<T> StoreSnapshot<T> {
 
 /// Pair of lazily-initialized `rk-meta-soa` index + matching snapshot kept in
 /// lockstep so Bloom-accelerated label selector queries never observe torn snapshots.
-struct MetaSnapshot<T> {
+struct MetaSnapshot {
     soa: Option<SoaMetaIndex>,
-    meta_of: fn(&T) -> &rk_api_meta::ObjectMeta,
-    snapshot: Arc<CacheSnapshot<T>>,
+    meta_of: fn(&dyn Any) -> &rk_api_meta::ObjectMeta,
+    snapshot: Arc<CacheSnapshot>,
+}
+
+#[derive(Clone)]
+struct ListerCore {
+    snap_rx: watch::Receiver<Arc<CacheSnapshot>>,
+    meta: Arc<RwLock<MetaSnapshot>>,
+}
+
+impl ListerCore {
+    #[inline]
+    fn current_snapshot(&self) -> Arc<CacheSnapshot> {
+        Arc::clone(&*self.snap_rx.borrow())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ensure_soa_initialized(&self) {
+        let mut guard = self.meta.write().unwrap_or_else(PoisonError::into_inner);
+        if guard.soa.is_none() {
+            let mut soa = SoaMetaIndex::new();
+            let meta_of = guard.meta_of;
+            soa.rebuild_from_meta(guard.snapshot.by_ns.iter().flat_map(|(ns, bucket)| {
+                bucket
+                    .iter()
+                    .map(move |(name, obj)| (ns.as_ref(), name.as_ref(), meta_of(obj.as_ref())))
+            }));
+            guard.soa = Some(soa);
+        }
+    }
+
+    fn select_with_soa(
+        &self,
+        namespace: Option<&str>,
+        selector: &LabelSelector,
+        out: &mut dyn ObjCollector,
+    ) {
+        let guard = {
+            let read = self.meta.read().unwrap_or_else(PoisonError::into_inner);
+            if read.soa.is_some() {
+                read
+            } else {
+                drop(read);
+                self.ensure_soa_initialized();
+                self.meta.read().unwrap_or_else(PoisonError::into_inner)
+            }
+        };
+        let snap = Arc::clone(&guard.snapshot);
+        // Borrowed from `snap` (not from the SoA table), so the entries
+        // outlive the read lock; keys missing from the snapshot are skipped.
+        let mut hits: Vec<(&str, &str, &ErasedObj)> = Vec::new();
+        if let Some(soa) = guard.soa.as_ref() {
+            soa.for_each_match(namespace, selector, |ns, name| {
+                if let Some(hit) = snap.get_entry(ns, name) {
+                    hits.push(hit);
+                }
+            });
+        }
+        drop(guard);
+        hits.sort_unstable_by_key(|&(ns, name, _)| (ns, name));
+        out.reserve(hits.len());
+        for (_, _, obj) in hits {
+            out.push(obj);
+        }
+    }
 }
 
 /// Concurrent snapshot reader for a [`crate::SharedIndexInformer`].
@@ -358,7 +486,7 @@ struct MetaSnapshot<T> {
 /// * Snapshot reads ([`Self::snapshot`], [`Self::get`], [`Self::list_all`],
 ///   [`Self::by_index`], etc.) acquire [`tokio::sync::watch::Receiver`]'s
 ///   internal shared read lock only long enough to clone an
-///   `Arc<CacheSnapshot<T>>` (or read a scalar field), and never touch the
+///   `Arc<CacheSnapshot>` (or read a scalar field), and never touch the
 ///   store's writer mutex. All B-tree lookups and traversals run lock-free on
 ///   the cloned immutable snapshot.
 /// * Label selector queries ([`Self::list_by_selector`],
@@ -367,15 +495,15 @@ struct MetaSnapshot<T> {
 ///   duration of the SoA key scan, then drop the read lock before sorting and
 ///   materializing `Arc<T>` results.
 pub struct Lister<T> {
-    snap_rx: watch::Receiver<Arc<CacheSnapshot<T>>>,
-    meta: Arc<RwLock<MetaSnapshot<T>>>,
+    core: ListerCore,
+    _marker: PhantomData<fn() -> T>,
 }
 
 impl<T> Clone for Lister<T> {
     fn clone(&self) -> Self {
         Self {
-            snap_rx: self.snap_rx.clone(),
-            meta: Arc::clone(&self.meta),
+            core: self.core.clone(),
+            _marker: PhantomData,
         }
     }
 }
@@ -391,73 +519,56 @@ impl<T> fmt::Debug for Lister<T> {
     }
 }
 
-impl<T> Lister<T> {
-    #[inline]
-    fn current_snapshot(&self) -> Arc<CacheSnapshot<T>> {
-        Arc::clone(&*self.snap_rx.borrow())
-    }
-
-    /// Captures a frozen, consistent [`StoreSnapshot<T>`] via a brief shared
-    /// [`tokio::sync::watch`] read lock (releasing it immediately after
-    /// cloning the snapshot `Arc`).
-    #[inline]
-    #[must_use]
-    pub fn snapshot(&self) -> StoreSnapshot<T> {
-        StoreSnapshot {
-            inner: self.current_snapshot(),
-        }
-    }
-
+impl<T: Send + Sync + 'static> Lister<T> {
     /// Zero-allocation point lookup by `(namespace, name)`.
     #[inline]
     #[must_use]
     pub fn get(&self, namespace: &str, name: &str) -> Option<Arc<T>> {
-        self.current_snapshot().get_object(namespace, name)
+        self.core
+            .current_snapshot()
+            .get_object(namespace, name)
+            .and_then(|raw| raw.downcast::<T>().ok())
     }
 
     /// Zero-allocation point lookup for a cluster-scoped object (`namespace == ""`).
     #[inline]
     #[must_use]
     pub fn get_cluster(&self, name: &str) -> Option<Arc<T>> {
-        self.current_snapshot().get_object("", name)
+        self.get("", name)
     }
 
     /// Zero-allocation point lookup by [`ObjectKey`].
     #[inline]
     #[must_use]
     pub fn get_by_key(&self, key: &ObjectKey) -> Option<Arc<T>> {
-        self.current_snapshot()
-            .get_object(key.namespace(), key.name())
+        self.get(key.namespace(), key.name())
     }
 
     /// Lists all cached objects in ascending UTF-8 `(namespace, name)` order.
     #[must_use]
     pub fn list_all(&self) -> Vec<Arc<T>> {
-        self.current_snapshot().list_all()
+        let mut out = TypedVecCollector(Vec::new());
+        self.core.current_snapshot().collect_all(&mut out);
+        out.0
     }
 
     /// Lists all cached objects in `namespace` in ascending UTF-8 `name` order.
     #[must_use]
     pub fn list_namespace(&self, namespace: &str) -> Vec<Arc<T>> {
-        self.current_snapshot().list_namespace(namespace)
-    }
-
-    /// Number of cached objects in `namespace` without allocating a `Vec` or
-    /// cloning `Arc<T>` handles.
-    #[inline]
-    #[must_use]
-    pub fn namespace_len(&self, namespace: &str) -> usize {
-        self.snap_rx.borrow().namespace_len(namespace)
+        let mut out = TypedVecCollector(Vec::new());
+        self.core
+            .current_snapshot()
+            .collect_namespace(namespace, &mut out);
+        out.0
     }
 
     /// Looks up all cached objects matching `value` in secondary index `index_name`.
     pub fn by_index(&self, index_name: &str, value: &str) -> Result<Vec<Arc<T>>, InformerError> {
-        self.current_snapshot().by_index(index_name, value)
-    }
-
-    /// Returns all currently populated distinct keys in secondary index `index_name`.
-    pub fn index_keys(&self, index_name: &str) -> Result<Vec<String>, InformerError> {
-        self.current_snapshot().index_keys(index_name)
+        let mut out = TypedVecCollector(Vec::new());
+        self.core
+            .current_snapshot()
+            .collect_by_index(index_name, value, &mut out)?;
+        Ok(out.0)
     }
 
     /// Bloom-accelerated Kubernetes label selector query across all namespaces
@@ -469,7 +580,9 @@ impl<T> Lister<T> {
     /// before sorting and materializing the `Arc<T>` handles.
     #[must_use]
     pub fn list_by_selector(&self, selector: &LabelSelector) -> Vec<Arc<T>> {
-        self.select_with_soa(None, selector)
+        let mut out = TypedVecCollector(Vec::new());
+        self.core.select_with_soa(None, selector, &mut out);
+        out.0
     }
 
     /// Bloom-accelerated Kubernetes label selector query scoped to `namespace`
@@ -485,27 +598,57 @@ impl<T> Lister<T> {
         namespace: &str,
         selector: &LabelSelector,
     ) -> Vec<Arc<T>> {
-        self.select_with_soa(Some(namespace), selector)
+        let mut out = TypedVecCollector(Vec::new());
+        self.core
+            .select_with_soa(Some(namespace), selector, &mut out);
+        out.0
+    }
+}
+
+impl<T> Lister<T> {
+    /// Captures a frozen, consistent [`StoreSnapshot<T>`] via a brief shared
+    /// [`tokio::sync::watch`] read lock (releasing it immediately after
+    /// cloning the snapshot `Arc`).
+    #[inline]
+    #[must_use]
+    pub fn snapshot(&self) -> StoreSnapshot<T> {
+        StoreSnapshot {
+            inner: self.core.current_snapshot(),
+            _marker: PhantomData,
+        }
+    }
+
+    /// Returns all currently populated distinct keys in secondary index `index_name`.
+    pub fn index_keys(&self, index_name: &str) -> Result<Vec<String>, InformerError> {
+        self.core.current_snapshot().index_keys(index_name)
     }
 
     /// Number of objects currently in the cache.
     #[inline]
     #[must_use]
     pub fn len(&self) -> usize {
-        self.snap_rx.borrow().len
+        self.core.snap_rx.borrow().len
+    }
+
+    /// Number of cached objects in `namespace` without allocating a `Vec` or
+    /// cloning `Arc<T>` handles.
+    #[inline]
+    #[must_use]
+    pub fn namespace_len(&self, namespace: &str) -> usize {
+        self.core.snap_rx.borrow().namespace_len(namespace)
     }
 
     /// `true` when the cache contains zero objects.
     #[inline]
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.snap_rx.borrow().len == 0
+        self.core.snap_rx.borrow().len == 0
     }
 
     /// Last observed Kubernetes `resourceVersion`.
     #[must_use]
     pub fn last_resource_version(&self) -> String {
-        self.current_snapshot().last_rv.as_str().to_owned()
+        self.core.current_snapshot().last_rv.as_str().to_owned()
     }
 
     /// Last observed Kubernetes `resourceVersion` as a shared `Arc<str>`.
@@ -517,14 +660,14 @@ impl<T> Lister<T> {
     #[inline]
     #[must_use]
     pub fn last_resource_version_arc(&self) -> Arc<str> {
-        self.current_snapshot().last_rv.to_arc()
+        self.core.current_snapshot().last_rv.to_arc()
     }
 
     /// Monotonic local snapshot generation counter.
     #[inline]
     #[must_use]
     pub fn generation(&self) -> u64 {
-        self.snap_rx.borrow().generation
+        self.core.snap_rx.borrow().generation
     }
 
     /// Monotonic full-relist generation counter, incremented ONLY on atomic
@@ -533,7 +676,7 @@ impl<T> Lister<T> {
     #[inline]
     #[must_use]
     pub fn relist_generation(&self) -> u64 {
-        self.snap_rx.borrow().relist_generation
+        self.core.snap_rx.borrow().relist_generation
     }
 
     /// `resourceVersion` reported by the most recent full store replacement
@@ -549,7 +692,7 @@ impl<T> Lister<T> {
     #[inline]
     #[must_use]
     pub fn last_relist_resource_version_arc(&self) -> Arc<str> {
-        Arc::clone(&self.snap_rx.borrow().last_relist_rv)
+        Arc::clone(&self.core.snap_rx.borrow().last_relist_rv)
     }
 
     /// `true` if `(namespace, name)` was present in the most recent full store
@@ -559,7 +702,11 @@ impl<T> Lister<T> {
     #[inline]
     #[must_use]
     pub fn last_relist_contains(&self, namespace: &str, name: &str) -> bool {
-        relist_keys_contain(&self.snap_rx.borrow().last_relist_keys, namespace, name)
+        relist_keys_contain(
+            &self.core.snap_rx.borrow().last_relist_keys,
+            namespace,
+            name,
+        )
     }
 
     /// `true` when the most recent object mutation committed to the store was
@@ -567,75 +714,34 @@ impl<T> Lister<T> {
     #[inline]
     #[must_use]
     pub fn last_write_was_relist(&self) -> bool {
-        self.snap_rx.borrow().last_write_was_relist
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn ensure_soa_initialized(&self) {
-        let mut guard = self.meta.write().unwrap_or_else(PoisonError::into_inner);
-        if guard.soa.is_none() {
-            let mut soa = SoaMetaIndex::new();
-            let meta_of = guard.meta_of;
-            soa.rebuild_from_meta(guard.snapshot.by_ns.iter().flat_map(|(ns, bucket)| {
-                bucket
-                    .iter()
-                    .map(move |(name, obj)| (ns.as_ref(), name.as_ref(), meta_of(obj)))
-            }));
-            guard.soa = Some(soa);
-        }
-    }
-
-    fn select_with_soa(&self, namespace: Option<&str>, selector: &LabelSelector) -> Vec<Arc<T>> {
-        let guard = {
-            let read = self.meta.read().unwrap_or_else(PoisonError::into_inner);
-            if read.soa.is_some() {
-                read
-            } else {
-                drop(read);
-                self.ensure_soa_initialized();
-                self.meta.read().unwrap_or_else(PoisonError::into_inner)
-            }
-        };
-        let snap = Arc::clone(&guard.snapshot);
-        // Borrowed from `snap` (not from the SoA table), so the entries
-        // outlive the read lock; keys missing from the snapshot are skipped.
-        let mut hits: Vec<(&str, &str, &Arc<T>)> = Vec::new();
-        if let Some(soa) = guard.soa.as_ref() {
-            soa.for_each_match(namespace, selector, |ns, name| {
-                if let Some(hit) = snap.get_entry(ns, name) {
-                    hits.push(hit);
-                }
-            });
-        }
-        drop(guard);
-        hits.sort_unstable_by_key(|&(ns, name, _)| (ns, name));
-        let mut out = Vec::with_capacity(hits.len());
-        for (_, _, obj) in hits {
-            out.push(Arc::clone(obj));
-        }
-        out
+        self.core.snap_rx.borrow().last_write_was_relist
     }
 }
 
 /// Staged full-list / WatchList snapshot built directly into namespace-interned
 /// [`ChunkedBucket`]s, avoiding an intermediate flat `BTreeMap<ObjectKey, Arc<T>>`
 /// and duplicate namespace `Arc<str>` allocations during list/relist.
-pub(crate) struct StagedSnapshot<T> {
-    by_ns: BTreeMap<Arc<str>, NamespaceBucket<T>>,
+pub(crate) struct StagedSnapshot {
+    by_ns: BTreeMap<Arc<str>, NamespaceBucket>,
     len: usize,
+    ops: StoreTypeOps,
 }
 
-impl<T: ResourceObject> StagedSnapshot<T> {
-    pub(crate) fn new() -> Self {
+impl StagedSnapshot {
+    pub(crate) fn new(ops: StoreTypeOps) -> Self {
         Self {
             by_ns: BTreeMap::new(),
             len: 0,
+            ops,
         }
     }
 
-    pub(crate) fn upsert(&mut self, obj: T, max_objects: usize) -> Result<(), InformerError> {
-        let (ns_str, name_str) = validate_meta_key(obj.metadata(), T::is_namespaced())?;
+    pub(crate) fn upsert_erased(
+        &mut self,
+        obj: ErasedObj,
+        max_objects: usize,
+    ) -> Result<(), InformerError> {
+        let (ns_str, name_str) = validate_meta_key(self.ops.meta(&obj), self.ops.is_namespaced)?;
         if let Some(bucket) = self.by_ns.get_mut(ns_str) {
             if self.len >= max_objects && !bucket.contains_key(name_str) {
                 return Err(InformerError::capacity_exceeded(
@@ -643,7 +749,8 @@ impl<T: ResourceObject> StagedSnapshot<T> {
                     max_objects,
                 ));
             }
-            if bucket.insert(Arc::from(name_str), Arc::new(obj)).is_none() {
+            let name_arc: Arc<str> = Arc::from(name_str);
+            if bucket.insert(name_arc, obj).is_none() {
                 self.len = self.len.saturating_add(1);
             }
         } else {
@@ -656,11 +763,20 @@ impl<T: ResourceObject> StagedSnapshot<T> {
             let ns_arc: Arc<str> = Arc::from(ns_str);
             let name_arc: Arc<str> = Arc::from(name_str);
             let mut bucket = ChunkedBucket::default();
-            bucket.insert(name_arc, Arc::new(obj));
+            bucket.insert(name_arc, obj);
             self.by_ns.insert(ns_arc, bucket);
             self.len = self.len.saturating_add(1);
         }
         Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn upsert<T: ResourceObject>(
+        &mut self,
+        obj: T,
+        max_objects: usize,
+    ) -> Result<(), InformerError> {
+        self.upsert_erased(Arc::new(obj), max_objects)
     }
 
     pub(crate) fn remove(&mut self, ns: &str, name: &str) {
@@ -687,39 +803,110 @@ struct StorelessMeta {
 
 const _: () = assert!(core::mem::size_of::<StorelessMeta>() <= 32);
 
+/// Zero-intermediate-allocation typed event sink passed into non-generic
+/// relist replacement routines.
+trait RelistEventSink {
+    fn push_install_added(&mut self, obj: ErasedObj);
+    fn push_install_modified(&mut self, old: ErasedObj, new: ErasedObj);
+    fn push_replacement_deleted(&mut self, obj: ErasedObj);
+    fn push_replacement_added(&mut self, obj: ErasedObj);
+    fn flush_replacements(&mut self);
+    fn push_deleted(&mut self, obj: ErasedObj);
+    fn is_empty(&self) -> bool;
+}
+
+struct TypedRelistSink<T> {
+    installs: Vec<InformerEvent<T>>,
+    replacements: Vec<InformerEvent<T>>,
+}
+
+impl<T> TypedRelistSink<T> {
+    fn new() -> Self {
+        Self {
+            installs: Vec::new(),
+            replacements: Vec::new(),
+        }
+    }
+
+    fn into_vec(self) -> Vec<InformerEvent<T>> {
+        self.installs
+    }
+}
+
+impl<T: Send + Sync + 'static> RelistEventSink for TypedRelistSink<T> {
+    fn push_install_added(&mut self, obj: ErasedObj) {
+        if let Ok(typed) = obj.downcast::<T>() {
+            self.installs.push(InformerEvent::Added(typed));
+        }
+    }
+
+    fn push_install_modified(&mut self, old: ErasedObj, new: ErasedObj) {
+        if let (Ok(old), Ok(new)) = (old.downcast::<T>(), new.downcast::<T>()) {
+            self.installs.push(InformerEvent::Modified { old, new });
+        }
+    }
+
+    fn push_replacement_deleted(&mut self, obj: ErasedObj) {
+        if let Ok(typed) = obj.downcast::<T>() {
+            self.replacements.push(InformerEvent::Deleted(typed));
+        }
+    }
+
+    fn push_replacement_added(&mut self, obj: ErasedObj) {
+        if let Ok(typed) = obj.downcast::<T>() {
+            self.replacements.push(InformerEvent::Added(typed));
+        }
+    }
+
+    fn flush_replacements(&mut self) {
+        self.installs.append(&mut self.replacements);
+    }
+
+    fn push_deleted(&mut self, obj: ErasedObj) {
+        if let Ok(typed) = obj.downcast::<T>() {
+            self.installs.push(InformerEvent::Deleted(typed));
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.installs.is_empty() && self.replacements.is_empty()
+    }
+}
+
+enum ErasedUpsertEvent {
+    Added,
+    Modified { old: ErasedObj },
+    ModifiedSelf,
+}
+
 /// Outcome of a single-object upsert on [`WriterState`].
-struct UpsertOutcome<T> {
-    event: InformerEvent<T>,
+struct UpsertOutcome {
+    event: ErasedUpsertEvent,
     key: Option<ObjectKey>,
-    snapshot: Arc<CacheSnapshot<T>>,
+    snapshot: Arc<CacheSnapshot>,
 }
 
 /// Outcome of a single-object delete on [`WriterState`].
-struct DeleteOutcome<T> {
-    event: Option<InformerEvent<T>>,
+struct DeleteOutcome {
+    event: Option<ErasedObj>,
     key: Option<ObjectKey>,
-    snapshot: Arc<CacheSnapshot<T>>,
-}
-
-/// Outcome of an atomic store replacement on [`WriterState`].
-struct ReplaceOutcome<T> {
-    deltas: Vec<InformerEvent<T>>,
-    snapshot: Arc<CacheSnapshot<T>>,
+    snapshot: Arc<CacheSnapshot>,
 }
 
 /// Single-writer mutable store state held behind `IndexerStore`'s writer mutex.
-struct WriterState<T> {
-    by_ns: BTreeMap<Arc<str>, Arc<NamespaceBucket<T>>>,
-    indexes: BTreeMap<Arc<str>, RegisteredIndex<T>>,
+struct WriterState {
+    ops: StoreTypeOps,
+    by_ns: BTreeMap<Arc<str>, Arc<NamespaceBucket>>,
+    indexes: BTreeMap<Arc<str>, RegisteredIndex>,
     len: usize,
     max_objects: usize,
     retain_store: bool,
     track_relist_keys: bool,
     storeless_meta: BTreeMap<Arc<str>, BTreeMap<Arc<str>, StorelessMeta>>,
     storeless_len: usize,
-    tombstone: Option<TombstoneFn<T>>,
+    tombstone: Option<ErasedTombstoneFn>,
     empty_relist_keys: Arc<RelistKeySet>,
-    last_rv: LastRv<T>,
+    last_rv: LastRv,
     generation: u64,
     relist_generation: u64,
     last_relist_rv: Arc<str>,
@@ -729,15 +916,17 @@ struct WriterState<T> {
     data_gen: u64,
 }
 
-impl<T: ResourceObject> WriterState<T> {
+impl WriterState {
     fn new(
+        ops: StoreTypeOps,
         max_objects: usize,
         retain_store: bool,
         track_relist_keys: bool,
-        tombstone: Option<TombstoneFn<T>>,
+        tombstone: Option<ErasedTombstoneFn>,
     ) -> Self {
         let empty_relist_keys = Arc::new(BTreeMap::new());
         Self {
+            ops,
             by_ns: BTreeMap::new(),
             indexes: BTreeMap::new(),
             len: 0,
@@ -759,7 +948,7 @@ impl<T: ResourceObject> WriterState<T> {
         }
     }
 
-    fn snapshot_pairs(&self) -> Vec<(ObjectKey, Arc<T>)> {
+    fn snapshot_pairs(&self) -> Vec<(ObjectKey, ErasedObj)> {
         let mut pairs = Vec::with_capacity(self.len);
         for (ns_arc, bucket) in &self.by_ns {
             for (name_arc, obj) in bucket.iter() {
@@ -780,7 +969,7 @@ impl<T: ResourceObject> WriterState<T> {
         }
     }
 
-    fn lookup_arc(&self, ns: &str, name: &str) -> Option<(ObjectKey, Arc<T>)> {
+    fn lookup_arc(&self, ns: &str, name: &str) -> Option<(ObjectKey, ErasedObj)> {
         let (ns_arc, bucket) = self.by_ns.get_key_value(ns)?;
         let (name_arc, obj) = bucket.get_key_value(name)?;
         Some((
@@ -789,7 +978,7 @@ impl<T: ResourceObject> WriterState<T> {
         ))
     }
 
-    fn build_snapshot(&self) -> Arc<CacheSnapshot<T>> {
+    fn build_snapshot(&self) -> Arc<CacheSnapshot> {
         let mut idx_snaps = BTreeMap::new();
         for (name, idx) in &self.indexes {
             idx_snaps.insert(Arc::clone(name), idx.snapshot_reverse());
@@ -807,7 +996,7 @@ impl<T: ResourceObject> WriterState<T> {
         })
     }
 
-    fn build_tombstone(&self, ns: &str, name: &str, old: &StorelessMeta) -> Option<Arc<T>> {
+    fn build_tombstone(&self, ns: &str, name: &str, old: &StorelessMeta) -> Option<ErasedObj> {
         let make = self.tombstone.as_ref()?;
         let mut meta = rk_api_meta::ObjectMeta::default();
         if !ns.is_empty() {
@@ -816,14 +1005,14 @@ impl<T: ResourceObject> WriterState<T> {
         meta.name = name.to_owned();
         meta.uid = old.uid.to_string();
         meta.resource_version = old.rv.to_string();
-        Some(Arc::new(make(meta)))
+        Some(make(meta))
     }
 
     fn install_index(
         &mut self,
-        def: IndexDef<T>,
-        extracted: &BTreeMap<ObjectKey, (Arc<T>, Vec<String>)>,
-    ) -> Result<Arc<CacheSnapshot<T>>, InformerError> {
+        def: ErasedIndexDef,
+        extracted: &BTreeMap<ObjectKey, (ErasedObj, Vec<String>)>,
+    ) -> Result<Arc<CacheSnapshot>, InformerError> {
         if self.indexes.contains_key(def.name()) {
             return Err(InformerError::duplicate_index(def.name()));
         }
@@ -849,14 +1038,14 @@ impl<T: ResourceObject> WriterState<T> {
 
     fn apply_upsert(
         &mut self,
-        obj: &Arc<T>,
+        obj: &ErasedObj,
         rv_override: Option<&str>,
         extracted: Option<&BTreeMap<Arc<str>, Vec<String>>>,
-    ) -> Result<UpsertOutcome<T>, InformerError> {
+    ) -> Result<UpsertOutcome, InformerError> {
         if !self.retain_store {
             return self.apply_upsert_storeless(obj, rv_override);
         }
-        let (ns_str, name_str) = validate_meta_key(obj.metadata(), T::is_namespaced())?;
+        let (ns_str, name_str) = validate_meta_key(self.ops.meta(obj), self.ops.is_namespaced)?;
         let existing = self.lookup_arc(ns_str, name_str);
 
         if existing.is_none() && self.len >= self.max_objects {
@@ -896,11 +1085,8 @@ impl<T: ResourceObject> WriterState<T> {
         self.data_gen = self.data_gen.saturating_add(1);
 
         let event = match existing {
-            Some((_, old)) => InformerEvent::Modified {
-                old,
-                new: Arc::clone(obj),
-            },
-            None => InformerEvent::Added(Arc::clone(obj)),
+            Some((_, old)) => ErasedUpsertEvent::Modified { old },
+            None => ErasedUpsertEvent::Added,
         };
         Ok(UpsertOutcome {
             event,
@@ -911,11 +1097,11 @@ impl<T: ResourceObject> WriterState<T> {
 
     fn apply_upsert_storeless(
         &mut self,
-        obj: &Arc<T>,
+        obj: &ErasedObj,
         rv_override: Option<&str>,
-    ) -> Result<UpsertOutcome<T>, InformerError> {
-        let meta = obj.metadata();
-        let (ns_str, name_str) = validate_meta_key(meta, T::is_namespaced())?;
+    ) -> Result<UpsertOutcome, InformerError> {
+        let meta = self.ops.meta(obj);
+        let (ns_str, name_str) = validate_meta_key(meta, self.ops.is_namespaced)?;
         let next_meta = StorelessMeta {
             rv: meta.resource_version.as_str().into(),
             uid: meta.uid.as_str().into(),
@@ -956,12 +1142,9 @@ impl<T: ResourceObject> WriterState<T> {
         self.generation = self.generation.saturating_add(1);
 
         let event = if was_present {
-            InformerEvent::Modified {
-                old: Arc::clone(obj),
-                new: Arc::clone(obj),
-            }
+            ErasedUpsertEvent::ModifiedSelf
         } else {
-            InformerEvent::Added(Arc::clone(obj))
+            ErasedUpsertEvent::Added
         };
         Ok(UpsertOutcome {
             event,
@@ -972,13 +1155,13 @@ impl<T: ResourceObject> WriterState<T> {
 
     fn apply_delete(
         &mut self,
-        obj: Arc<T>,
+        obj: ErasedObj,
         rv_override: Option<&str>,
-    ) -> Result<DeleteOutcome<T>, InformerError> {
+    ) -> Result<DeleteOutcome, InformerError> {
         if !self.retain_store {
             return self.apply_delete_storeless(obj, rv_override);
         }
-        let (ns_str, name_str) = validate_meta_key(obj.metadata(), T::is_namespaced())?;
+        let (ns_str, name_str) = validate_meta_key(self.ops.meta(&obj), self.ops.is_namespaced)?;
         let existing = self.lookup_arc(ns_str, name_str);
         self.maybe_advance_rv(&obj, rv_override, false);
 
@@ -1012,7 +1195,7 @@ impl<T: ResourceObject> WriterState<T> {
         self.generation = self.generation.saturating_add(1);
         self.data_gen = self.data_gen.saturating_add(1);
         Ok(DeleteOutcome {
-            event: Some(InformerEvent::Deleted(obj)),
+            event: Some(obj),
             key: Some(key),
             snapshot: self.build_snapshot(),
         })
@@ -1020,10 +1203,10 @@ impl<T: ResourceObject> WriterState<T> {
 
     fn apply_delete_storeless(
         &mut self,
-        obj: Arc<T>,
+        obj: ErasedObj,
         rv_override: Option<&str>,
-    ) -> Result<DeleteOutcome<T>, InformerError> {
-        let (ns_str, name_str) = validate_meta_key(obj.metadata(), T::is_namespaced())?;
+    ) -> Result<DeleteOutcome, InformerError> {
+        let (ns_str, name_str) = validate_meta_key(self.ops.meta(&obj), self.ops.is_namespaced)?;
         self.maybe_advance_rv(&obj, rv_override, false);
 
         let mut removed = false;
@@ -1042,13 +1225,13 @@ impl<T: ResourceObject> WriterState<T> {
         self.last_write_was_relist = false;
         self.generation = self.generation.saturating_add(1);
         Ok(DeleteOutcome {
-            event: removed.then_some(InformerEvent::Deleted(obj)),
+            event: removed.then_some(obj),
             key: None,
             snapshot: self.build_snapshot(),
         })
     }
 
-    fn update_rv(&mut self, rv: &str) -> Arc<CacheSnapshot<T>> {
+    fn update_rv(&mut self, rv: &str) -> Arc<CacheSnapshot> {
         if !rv.is_empty() && rv != "0" {
             self.last_rv = LastRv::owned(rv);
         }
@@ -1062,10 +1245,11 @@ impl<T: ResourceObject> WriterState<T> {
     /// outside `store.writer`.
     fn replace_staged_retained(
         &mut self,
-        staged: StagedSnapshot<T>,
+        staged: StagedSnapshot,
         list_rv: &str,
         extracted: Option<&RelistExtracted>,
-    ) -> Result<ReplaceOutcome<T>, InformerError> {
+        sink: &mut dyn RelistEventSink,
+    ) -> Result<Arc<CacheSnapshot>, InformerError> {
         if staged.len > self.max_objects {
             return Err(InformerError::capacity_exceeded(
                 staged.len,
@@ -1073,7 +1257,7 @@ impl<T: ResourceObject> WriterState<T> {
             ));
         }
 
-        let mut next_by_ns: BTreeMap<Arc<str>, Arc<NamespaceBucket<T>>> = BTreeMap::new();
+        let mut next_by_ns: BTreeMap<Arc<str>, Arc<NamespaceBucket>> = BTreeMap::new();
         let next_len = staged.len;
         let track_index_keys = !self.indexes.is_empty();
         let mut index_keys: Vec<(ObjectKey, bool)> = if track_index_keys {
@@ -1089,8 +1273,7 @@ impl<T: ResourceObject> WriterState<T> {
         // 2. same-key UID replacements as `Deleted(old)` immediately followed
         //    by `Added(new)`;
         // 3. `Deleted` for keys absent from the relist, LAST.
-        let mut installs: Vec<InformerEvent<T>> = Vec::new();
-        let mut replacements: Vec<InformerEvent<T>> = Vec::new();
+        let meta_of = self.ops.meta_of;
         for (staged_ns, mut next_bucket) in staged.by_ns {
             let (ns_arc, old_bucket) = match self.by_ns.get_key_value(staged_ns.as_ref()) {
                 Some((existing_ns, existing_bucket)) => {
@@ -1101,15 +1284,12 @@ impl<T: ResourceObject> WriterState<T> {
             next_bucket.for_each_mut(|name_arc, slot_obj| {
                 let retained_old = match old_bucket.and_then(|b| b.get(name_arc.as_ref())) {
                     None => {
-                        installs.push(InformerEvent::Added(Arc::clone(slot_obj)));
+                        sink.push_install_added(Arc::clone(slot_obj));
                         false
                     }
-                    Some(old_obj) => classify_relist_update_in_place(
-                        old_obj,
-                        slot_obj,
-                        &mut installs,
-                        &mut replacements,
-                    ),
+                    Some(old_obj) => {
+                        classify_relist_update_in_place(meta_of, old_obj, slot_obj, sink)
+                    }
                 };
                 if track_index_keys {
                     let key = ObjectKey::from_arcs(Arc::clone(&ns_arc), Arc::clone(name_arc));
@@ -1119,13 +1299,12 @@ impl<T: ResourceObject> WriterState<T> {
             next_by_ns.insert(ns_arc, Arc::new(next_bucket));
         }
 
-        let mut deltas = installs;
-        deltas.append(&mut replacements);
+        sink.flush_replacements();
         for (ns_arc, bucket) in &self.by_ns {
             let next_bucket = next_by_ns.get(ns_arc.as_ref());
             for (name_arc, old_obj) in bucket.iter() {
                 if !next_bucket.is_some_and(|b| b.contains_key(name_arc.as_ref())) {
-                    deltas.push(InformerEvent::Deleted(Arc::clone(old_obj)));
+                    sink.push_deleted(Arc::clone(old_obj));
                 }
             }
         }
@@ -1150,8 +1329,7 @@ impl<T: ResourceObject> WriterState<T> {
         self.by_ns = next_by_ns;
         self.len = next_len;
         self.commit_relist_metadata(list_rv, relist_keys);
-        let snapshot = self.build_snapshot();
-        Ok(ReplaceOutcome { deltas, snapshot })
+        Ok(self.build_snapshot())
     }
 
     /// Storeless reflector full replacement: computes exact relist deltas using
@@ -1159,9 +1337,10 @@ impl<T: ResourceObject> WriterState<T> {
     /// UID-replaced keys without pinning any `Arc<T>` in the store.
     fn replace_staged_storeless(
         &mut self,
-        staged: StagedSnapshot<T>,
+        staged: StagedSnapshot,
         list_rv: &str,
-    ) -> Result<ReplaceOutcome<T>, InformerError> {
+        sink: &mut dyn RelistEventSink,
+    ) -> Result<Arc<CacheSnapshot>, InformerError> {
         if staged.len > self.max_objects {
             return Err(InformerError::capacity_exceeded(
                 staged.len,
@@ -1171,8 +1350,6 @@ impl<T: ResourceObject> WriterState<T> {
 
         let mut next_meta: BTreeMap<Arc<str>, BTreeMap<Arc<str>, StorelessMeta>> = BTreeMap::new();
         let next_len = staged.len;
-        let mut installs: Vec<InformerEvent<T>> = Vec::new();
-        let mut replacements: Vec<InformerEvent<T>> = Vec::new();
 
         for (staged_ns, next_bucket) in staged.by_ns {
             let (ns_arc, old_ns_map) = match self.storeless_meta.get_key_value(staged_ns.as_ref()) {
@@ -1181,14 +1358,14 @@ impl<T: ResourceObject> WriterState<T> {
             };
             let mut next_ns_map: BTreeMap<Arc<str>, StorelessMeta> = BTreeMap::new();
             for (name_arc, new_obj) in next_bucket.into_entries() {
-                let new_meta = new_obj.metadata();
+                let new_meta = self.ops.meta(&new_obj);
                 let next_entry = StorelessMeta {
                     rv: new_meta.resource_version.as_str().into(),
                     uid: new_meta.uid.as_str().into(),
                 };
                 match old_ns_map.and_then(|m| m.get(name_arc.as_ref())) {
                     None => {
-                        installs.push(InformerEvent::Added(new_obj));
+                        sink.push_install_added(new_obj);
                     }
                     Some(old_entry) => {
                         let uid_replaced = !old_entry.uid.is_empty()
@@ -1198,18 +1375,15 @@ impl<T: ResourceObject> WriterState<T> {
                             if let Some(tombstone) =
                                 self.build_tombstone(ns_arc.as_ref(), name_arc.as_ref(), old_entry)
                             {
-                                replacements.push(InformerEvent::Deleted(tombstone));
+                                sink.push_replacement_deleted(tombstone);
                             }
-                            replacements.push(InformerEvent::Added(new_obj));
+                            sink.push_replacement_added(new_obj);
                         } else {
                             let same_rv = !old_entry.rv.is_empty()
                                 && old_entry.rv.as_ref() == new_meta.resource_version.as_str();
                             let same_uid = old_entry.uid.as_ref() == new_meta.uid.as_str();
                             if !(same_rv && same_uid) {
-                                installs.push(InformerEvent::Modified {
-                                    old: Arc::clone(&new_obj),
-                                    new: new_obj,
-                                });
+                                sink.push_install_modified(Arc::clone(&new_obj), new_obj);
                             }
                         }
                     }
@@ -1219,8 +1393,7 @@ impl<T: ResourceObject> WriterState<T> {
             next_meta.insert(ns_arc, next_ns_map);
         }
 
-        let mut deltas = installs;
-        deltas.append(&mut replacements);
+        sink.flush_replacements();
         for (ns_arc, old_ns_map) in &self.storeless_meta {
             let next_ns_map = next_meta.get(ns_arc.as_ref());
             for (name_arc, old_entry) in old_ns_map {
@@ -1228,7 +1401,7 @@ impl<T: ResourceObject> WriterState<T> {
                     if let Some(tombstone) =
                         self.build_tombstone(ns_arc.as_ref(), name_arc.as_ref(), old_entry)
                     {
-                        deltas.push(InformerEvent::Deleted(tombstone));
+                        sink.push_deleted(tombstone);
                     }
                 }
             }
@@ -1243,8 +1416,7 @@ impl<T: ResourceObject> WriterState<T> {
         self.storeless_meta = next_meta;
         self.storeless_len = next_len;
         self.commit_relist_metadata(list_rv, relist_keys);
-        let snapshot = self.build_snapshot();
-        Ok(ReplaceOutcome { deltas, snapshot })
+        Ok(self.build_snapshot())
     }
 
     fn commit_relist_metadata(&mut self, list_rv: &str, relist_keys: Arc<RelistKeySet>) {
@@ -1268,17 +1440,17 @@ impl<T: ResourceObject> WriterState<T> {
     /// snapshot borrows the object's `resourceVersion` instead of allocating
     /// an `Arc<str>` copy per event; a deleted object is not retained just
     /// for its version string.
-    fn maybe_advance_rv(&mut self, obj: &Arc<T>, rv_override: Option<&str>, share_obj: bool) {
+    fn maybe_advance_rv(&mut self, obj: &ErasedObj, rv_override: Option<&str>, share_obj: bool) {
         if let Some(rv) = rv_override {
             if !rv.is_empty() && rv != "0" {
                 self.last_rv = LastRv::owned(rv);
                 return;
             }
         }
-        let obj_rv = obj.metadata().resource_version();
+        let obj_rv = self.ops.meta(obj).resource_version();
         if !obj_rv.is_empty() && obj_rv != "0" {
             self.last_rv = if share_obj {
-                LastRv::Object(Arc::clone(obj), object_resource_version::<T>)
+                LastRv::Object(Arc::clone(obj), self.ops.meta_of)
             } else {
                 LastRv::owned(obj_rv)
             };
@@ -1286,8 +1458,8 @@ impl<T: ResourceObject> WriterState<T> {
     }
 }
 
-fn build_relist_keys_from_buckets<T>(
-    by_ns: &BTreeMap<Arc<str>, Arc<NamespaceBucket<T>>>,
+fn build_relist_keys_from_buckets(
+    by_ns: &BTreeMap<Arc<str>, Arc<NamespaceBucket>>,
 ) -> RelistKeySet {
     let mut relist_keys: RelistKeySet = BTreeMap::new();
     for (ns_arc, bucket) in by_ns {
@@ -1318,9 +1490,13 @@ fn build_relist_keys_from_storeless(
 /// `resourceVersion` and identical `uid`, matching the `retained_old == true`
 /// branch of [`classify_relist_update_in_place`].
 #[inline]
-fn is_same_rv_and_uid<T: ResourceObject>(old_obj: &T, new_obj: &T) -> bool {
-    let old_meta = old_obj.metadata();
-    let new_meta = new_obj.metadata();
+fn is_same_rv_and_uid(
+    meta_of: fn(&dyn Any) -> &rk_api_meta::ObjectMeta,
+    old_obj: &ErasedObj,
+    new_obj: &ErasedObj,
+) -> bool {
+    let old_meta = meta_of(old_obj.as_ref());
+    let new_meta = meta_of(new_obj.as_ref());
     !old_meta.resource_version.is_empty()
         && old_meta.resource_version == new_meta.resource_version
         && old_meta.uid == new_meta.uid
@@ -1330,21 +1506,21 @@ fn is_same_rv_and_uid<T: ResourceObject>(old_obj: &T, new_obj: &T) -> bool {
 /// and exists after relist, updating `*slot_obj` in place to retain `old_obj`
 /// when `(resourceVersion, uid)` is unchanged. Returns `true` if `old_obj` was
 /// retained.
-fn classify_relist_update_in_place<T: ResourceObject>(
-    old_obj: &Arc<T>,
-    slot_obj: &mut Arc<T>,
-    installs: &mut Vec<InformerEvent<T>>,
-    replacements: &mut Vec<InformerEvent<T>>,
+fn classify_relist_update_in_place(
+    meta_of: fn(&dyn Any) -> &rk_api_meta::ObjectMeta,
+    old_obj: &ErasedObj,
+    slot_obj: &mut ErasedObj,
+    sink: &mut dyn RelistEventSink,
 ) -> bool {
-    let old_meta = old_obj.metadata();
-    let new_meta = slot_obj.metadata();
+    let old_meta = meta_of(old_obj.as_ref());
+    let new_meta = meta_of(slot_obj.as_ref());
 
     let uid_replaced =
         !old_meta.uid.is_empty() && !new_meta.uid.is_empty() && old_meta.uid != new_meta.uid;
     if uid_replaced {
         // Object was deleted and recreated with the same `(ns, name)` between relists.
-        replacements.push(InformerEvent::Deleted(Arc::clone(old_obj)));
-        replacements.push(InformerEvent::Added(Arc::clone(slot_obj)));
+        sink.push_replacement_deleted(Arc::clone(old_obj));
+        sink.push_replacement_added(Arc::clone(slot_obj));
         return false;
     }
 
@@ -1358,42 +1534,42 @@ fn classify_relist_update_in_place<T: ResourceObject>(
         return true;
     }
 
-    installs.push(InformerEvent::Modified {
-        old: Arc::clone(old_obj),
-        new: Arc::clone(slot_obj),
-    });
+    sink.push_install_modified(Arc::clone(old_obj), Arc::clone(slot_obj));
     false
 }
 
-/// Thread-safe, single-writer, snapshot-read zero-copy cache with secondary
-/// indexes and lazily-initialized `rk-meta-soa` Bloom label indexing.
+/// Non-generic core backing [`IndexerStore<T>`].
 ///
 /// Lock ordering across the crate is strictly `writer -> meta` and
 /// `writer -> hub.inner`. Holding `writer` across state mutation, `meta` SoA
 /// update, `snap_tx.send_replace`, and `EventHub` target capture guarantees
 /// strict generation monotonicity and an atomic seed-and-subscribe boundary.
-pub(crate) struct IndexerStore<T> {
-    writer: Mutex<WriterState<T>>,
-    snap_tx: watch::Sender<Arc<CacheSnapshot<T>>>,
-    meta: Arc<RwLock<MetaSnapshot<T>>>,
+struct IndexerStoreCore {
+    ops: StoreTypeOps,
+    writer: Mutex<WriterState>,
+    snap_tx: watch::Sender<Arc<CacheSnapshot>>,
+    meta: Arc<RwLock<MetaSnapshot>>,
 }
 
-impl<T: ResourceObject> IndexerStore<T> {
-    pub(crate) fn new(
+impl IndexerStoreCore {
+    fn new(
+        ops: StoreTypeOps,
         max_objects: usize,
         retain_store: bool,
         track_relist_keys: bool,
-        tombstone: Option<TombstoneFn<T>>,
+        tombstone: Option<ErasedTombstoneFn>,
     ) -> Self {
         let initial_snap = Arc::new(CacheSnapshot::default());
         let (snap_tx, _rx) = watch::channel(Arc::clone(&initial_snap));
         let meta = Arc::new(RwLock::new(MetaSnapshot {
             soa: None,
-            meta_of: object_metadata::<T>,
+            meta_of: ops.meta_of,
             snapshot: initial_snap,
         }));
         Self {
+            ops,
             writer: Mutex::new(WriterState::new(
+                ops,
                 max_objects,
                 retain_store,
                 track_relist_keys,
@@ -1404,47 +1580,36 @@ impl<T: ResourceObject> IndexerStore<T> {
         }
     }
 
-    pub(crate) fn lister(&self) -> Lister<T> {
-        Lister {
+    fn lister_core(&self) -> ListerCore {
+        ListerCore {
             snap_rx: self.snap_tx.subscribe(),
             meta: Arc::clone(&self.meta),
         }
     }
 
-    /// Captures all current cached objects as [`InformerEvent::Resync`] events
-    /// together with the current `EventHub` subscriber list atomically under
-    /// `writer` (used for local periodic resync).
-    ///
-    /// Builds the event vector directly (one `Vec`, not an intermediate
-    /// `Vec<Arc<T>>`), and captures the subscriber list first so a resync pass
-    /// with no subscribers clones no objects at all.
-    pub(crate) fn snapshot_resync_and_capture(
+    fn snapshot_resync_and_capture(
         &self,
-        hub: &EventHub<T>,
-    ) -> (Vec<InformerEvent<T>>, SharedTargets<T>) {
+        capture_has_targets: &mut dyn FnMut() -> bool,
+        out: &mut dyn ObjCollector,
+    ) {
         let guard = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
-        let targets = hub.snapshot_targets();
-        if targets.is_empty() {
-            return (Vec::new(), targets);
+        if !capture_has_targets() {
+            return;
         }
-        let mut out = Vec::with_capacity(guard.len);
+        out.reserve(guard.len);
         for bucket in guard.by_ns.values() {
             for obj in bucket.values() {
-                out.push(InformerEvent::Resync(Arc::clone(obj)));
+                out.push(obj);
             }
         }
-        (out, targets)
     }
 
-    /// Atomically seeds a new subscription with the exact current cache
-    /// snapshot and registers it in `hub` under `writer` so no event can be
-    /// missed, duplicated, or ordered before the initial seed.
-    pub(crate) fn subscribe_seeded(
+    fn subscribe_seeded_locked(
         &self,
-        hub: &Arc<EventHub<T>>,
-        config: SubscriptionConfig,
-    ) -> Result<EventSubscription<T>, InformerError> {
-        let prepared = EventHub::prepare_channel(config)?;
+        try_send: &mut dyn FnMut(&ErasedObj) -> bool,
+        record_drops: &mut dyn FnMut(u64),
+        register: &mut dyn FnMut(),
+    ) -> Result<(), InformerError> {
         let guard = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
         if !guard.retain_store {
             return Err(InformerError::invalid_config(
@@ -1454,28 +1619,24 @@ impl<T: ResourceObject> IndexerStore<T> {
         let mut seeded: usize = 0;
         'seed: for bucket in guard.by_ns.values() {
             for obj in bucket.values() {
-                if prepared
-                    .tx
-                    .try_send(InformerEvent::Added(Arc::clone(obj)))
-                    .is_err()
-                {
+                if !try_send(obj) {
                     let dropped = guard.len.saturating_sub(seeded);
-                    prepared
-                        .lag
-                        .record_drops(u64::try_from(dropped).unwrap_or(u64::MAX));
+                    record_drops(u64::try_from(dropped).unwrap_or(u64::MAX));
                     break 'seed;
                 }
                 seeded = seeded.saturating_add(1);
             }
         }
-        Ok(hub.register_prepared(config.overflow_policy, prepared))
+        register();
+        drop(guard);
+        Ok(())
     }
 
-    pub(crate) fn len(&self) -> usize {
+    fn len(&self) -> usize {
         self.snap_tx.borrow().len
     }
 
-    pub(crate) fn soa_diagnostics(&self) -> (usize, usize) {
+    fn soa_diagnostics(&self) -> (usize, usize) {
         let guard = self.meta.read().unwrap_or_else(PoisonError::into_inner);
         match guard.soa.as_ref() {
             Some(soa) => (soa.memory_bytes(), soa.live_symbols()),
@@ -1483,7 +1644,7 @@ impl<T: ResourceObject> IndexerStore<T> {
         }
     }
 
-    pub(crate) fn add_index(&self, def: IndexDef<T>) -> Result<(), InformerError> {
+    fn add_index(&self, def: ErasedIndexDef) -> Result<(), InformerError> {
         // Snapshot existing objects briefly so user-supplied index extractors
         // run completely outside `store.writer` (preventing re-entrant deadlocks).
         let (mut snap_gen, mut to_extract) = {
@@ -1499,11 +1660,11 @@ impl<T: ResourceObject> IndexerStore<T> {
             (guard.generation, guard.snapshot_pairs())
         };
 
-        let mut extracted: BTreeMap<ObjectKey, (Arc<T>, Vec<String>)> = BTreeMap::new();
+        let mut extracted: BTreeMap<ObjectKey, (ErasedObj, Vec<String>)> = BTreeMap::new();
         let mut scratch = Vec::new();
         loop {
             for (key, obj) in to_extract.drain(..) {
-                def.extract(&obj, &mut scratch);
+                def.extract(obj.as_ref(), &mut scratch);
                 extracted.insert(key, (obj, scratch.clone()));
             }
 
@@ -1535,25 +1696,25 @@ impl<T: ResourceObject> IndexerStore<T> {
         }
     }
 
-    pub(crate) fn apply_upsert_and_capture(
+    fn apply_upsert_and_capture(
         &self,
-        obj: &Arc<T>,
+        obj: &ErasedObj,
         rv_override: Option<&str>,
-        hub: &EventHub<T>,
-    ) -> Result<(InformerEvent<T>, SharedTargets<T>), InformerError> {
-        let _ = validate_meta_key(obj.metadata(), T::is_namespaced())?;
+        capture_targets: &mut dyn FnMut(),
+    ) -> Result<ErasedUpsertEvent, InformerError> {
+        let _ = validate_meta_key(self.ops.meta(obj), self.ops.is_namespaced)?;
 
         // Fast-path inside the first writer lock when storeless or when no
         // secondary indexes are registered, avoiding a second mutex round-trip
         // per watch event.
-        let (mut idx_gen, mut pending_defs): (u64, Vec<IndexDef<T>>) = {
+        let (mut idx_gen, mut pending_defs): (u64, Vec<ErasedIndexDef>) = {
             let mut guard = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
             if !guard.retain_store {
                 let outcome = guard.apply_upsert_storeless(obj, rv_override)?;
                 self.publish_snapshot_only_locked(outcome.snapshot);
-                let targets = hub.snapshot_targets();
+                capture_targets();
                 drop(guard);
-                return Ok((outcome.event, targets));
+                return Ok(outcome.event);
             }
             if guard.indexes.is_empty() {
                 let outcome = guard.apply_upsert(obj, rv_override, None)?;
@@ -1561,15 +1722,15 @@ impl<T: ResourceObject> IndexerStore<T> {
                     let mut meta_guard = self.meta.write().unwrap_or_else(PoisonError::into_inner);
                     if let Some(soa) = meta_guard.soa.as_mut() {
                         if let Some(key) = outcome.key.as_ref() {
-                            soa.upsert_meta(key.namespace(), key.name(), obj.metadata());
+                            soa.upsert_meta(key.namespace(), key.name(), self.ops.meta(obj));
                         }
                     }
                     meta_guard.snapshot = Arc::clone(&outcome.snapshot);
                 }
                 self.snap_tx.send_replace(outcome.snapshot);
-                let targets = hub.snapshot_targets();
+                capture_targets();
                 drop(guard);
-                return Ok((outcome.event, targets));
+                return Ok(outcome.event);
             }
             let defs = guard.indexes.values().map(|r| r.def().clone()).collect();
             (guard.index_gen, defs)
@@ -1582,7 +1743,7 @@ impl<T: ResourceObject> IndexerStore<T> {
         let mut scratch = Vec::new();
         loop {
             for def in pending_defs.drain(..) {
-                def.extract(obj, &mut scratch);
+                def.extract(obj.as_ref(), &mut scratch);
                 extracted.insert(Arc::clone(def.name_arc()), scratch.clone());
             }
 
@@ -1604,24 +1765,24 @@ impl<T: ResourceObject> IndexerStore<T> {
                 let mut meta_guard = self.meta.write().unwrap_or_else(PoisonError::into_inner);
                 if let Some(soa) = meta_guard.soa.as_mut() {
                     if let Some(key) = outcome.key.as_ref() {
-                        soa.upsert_meta(key.namespace(), key.name(), obj.metadata());
+                        soa.upsert_meta(key.namespace(), key.name(), self.ops.meta(obj));
                     }
                 }
                 meta_guard.snapshot = Arc::clone(&outcome.snapshot);
             }
             self.snap_tx.send_replace(outcome.snapshot);
-            let targets = hub.snapshot_targets();
+            capture_targets();
             drop(guard);
-            return Ok((outcome.event, targets));
+            return Ok(outcome.event);
         }
     }
 
-    pub(crate) fn apply_delete_and_capture(
+    fn apply_delete_and_capture(
         &self,
-        obj: Arc<T>,
+        obj: ErasedObj,
         rv_override: Option<&str>,
-        hub: &EventHub<T>,
-    ) -> Result<(Option<InformerEvent<T>>, SharedTargets<T>), InformerError> {
+        capture_targets: &mut dyn FnMut(),
+    ) -> Result<Option<ErasedObj>, InformerError> {
         let mut guard = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
         let outcome = guard.apply_delete(obj, rv_override)?;
         {
@@ -1634,33 +1795,32 @@ impl<T: ResourceObject> IndexerStore<T> {
             meta_guard.snapshot = Arc::clone(&outcome.snapshot);
         }
         self.snap_tx.send_replace(outcome.snapshot);
-        let targets = if outcome.event.is_some() {
-            hub.snapshot_targets()
-        } else {
-            hub.empty_targets()
-        };
+        if outcome.event.is_some() {
+            capture_targets();
+        }
         drop(guard);
-        Ok((outcome.event, targets))
+        Ok(outcome.event)
     }
 
-    pub(crate) fn update_resource_version(&self, rv: &str) {
+    fn update_resource_version(&self, rv: &str) {
         let mut guard = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
         let snap = guard.update_rv(rv);
         self.publish_snapshot_only_locked(snap);
         drop(guard);
     }
 
-    pub(crate) fn replace_staged_and_capture(
+    fn replace_staged_and_capture(
         &self,
-        staged: StagedSnapshot<T>,
+        staged: StagedSnapshot,
         list_rv: &str,
-        hub: &EventHub<T>,
-    ) -> Result<(Vec<InformerEvent<T>>, SharedTargets<T>), InformerError> {
+        sink: &mut dyn RelistEventSink,
+        capture_targets: &mut dyn FnMut(),
+    ) -> Result<(), InformerError> {
         let (mut idx_gen, mut base_data_gen, mut base_snap, mut pending_defs): (
             u64,
             u64,
-            Arc<CacheSnapshot<T>>,
-            Vec<IndexDef<T>>,
+            Arc<CacheSnapshot>,
+            Vec<ErasedIndexDef>,
         ) = {
             let mut guard = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
             if staged.len > guard.max_objects {
@@ -1670,44 +1830,41 @@ impl<T: ResourceObject> IndexerStore<T> {
                 ));
             }
             if !guard.retain_store {
-                let outcome = guard.replace_staged_storeless(staged, list_rv)?;
-                self.publish_snapshot_only_locked(outcome.snapshot);
-                let targets = if outcome.deltas.is_empty() {
-                    hub.empty_targets()
-                } else {
-                    hub.snapshot_targets()
-                };
+                let snapshot = guard.replace_staged_storeless(staged, list_rv, sink)?;
+                self.publish_snapshot_only_locked(snapshot);
+                if !sink.is_empty() {
+                    capture_targets();
+                }
                 drop(guard);
-                return Ok((outcome.deltas, targets));
+                return Ok(());
             }
             if guard.indexes.is_empty() {
-                let outcome = guard.replace_staged_retained(staged, list_rv, None)?;
+                let snapshot = guard.replace_staged_retained(staged, list_rv, None, sink)?;
                 {
                     let mut meta_guard = self.meta.write().unwrap_or_else(PoisonError::into_inner);
                     if let Some(soa) = meta_guard.soa.as_mut() {
-                        soa.rebuild_from(outcome.snapshot.by_ns.iter().flat_map(|(ns, bucket)| {
-                            bucket
-                                .iter()
-                                .map(move |(name, obj)| (ns.as_ref(), name.as_ref(), obj))
+                        let meta_of = self.ops.meta_of;
+                        soa.rebuild_from_meta(snapshot.by_ns.iter().flat_map(|(ns, bucket)| {
+                            bucket.iter().map(move |(name, obj)| {
+                                (ns.as_ref(), name.as_ref(), meta_of(obj.as_ref()))
+                            })
                         }));
                     }
-                    meta_guard.snapshot = Arc::clone(&outcome.snapshot);
+                    meta_guard.snapshot = Arc::clone(&snapshot);
                 }
-                self.snap_tx.send_replace(outcome.snapshot);
-                let targets = if outcome.deltas.is_empty() {
-                    hub.empty_targets()
-                } else {
-                    hub.snapshot_targets()
-                };
+                self.snap_tx.send_replace(snapshot);
+                if !sink.is_empty() {
+                    capture_targets();
+                }
                 drop(guard);
-                return Ok((outcome.deltas, targets));
+                return Ok(());
             }
             let defs = guard.indexes.values().map(|r| r.def().clone()).collect();
             let snap = Arc::clone(&*self.snap_tx.borrow());
             (guard.index_gen, guard.data_gen, snap, defs)
         };
 
-        let mut extracted: BTreeMap<Arc<str>, BTreeMap<ObjectKey, Vec<String>>> = BTreeMap::new();
+        let mut extracted: RelistExtracted = BTreeMap::new();
         let mut scratch = Vec::new();
         loop {
             for def in pending_defs.drain(..) {
@@ -1720,12 +1877,12 @@ impl<T: ResourceObject> IndexerStore<T> {
                         if old_bucket
                             .and_then(|b| b.get(name_arc.as_ref()))
                             .is_some_and(|old_obj| {
-                                is_same_rv_and_uid(old_obj.as_ref(), obj.as_ref())
+                                is_same_rv_and_uid(self.ops.meta_of, old_obj, obj)
                             })
                         {
                             continue;
                         }
-                        def.extract(obj, &mut scratch);
+                        def.extract(obj.as_ref(), &mut scratch);
                         if !scratch.is_empty() {
                             let key =
                                 ObjectKey::from_arcs(Arc::clone(ns_arc), Arc::clone(name_arc));
@@ -1758,34 +1915,213 @@ impl<T: ResourceObject> IndexerStore<T> {
                 continue;
             }
 
-            let outcome = guard.replace_staged_retained(staged, list_rv, Some(&extracted))?;
+            let snapshot =
+                guard.replace_staged_retained(staged, list_rv, Some(&extracted), sink)?;
             {
                 let mut meta_guard = self.meta.write().unwrap_or_else(PoisonError::into_inner);
                 if let Some(soa) = meta_guard.soa.as_mut() {
-                    soa.rebuild_from(outcome.snapshot.by_ns.iter().flat_map(|(ns, bucket)| {
-                        bucket
-                            .iter()
-                            .map(move |(name, obj)| (ns.as_ref(), name.as_ref(), obj))
+                    let meta_of = self.ops.meta_of;
+                    soa.rebuild_from_meta(snapshot.by_ns.iter().flat_map(|(ns, bucket)| {
+                        bucket.iter().map(move |(name, obj)| {
+                            (ns.as_ref(), name.as_ref(), meta_of(obj.as_ref()))
+                        })
                     }));
                 }
-                meta_guard.snapshot = Arc::clone(&outcome.snapshot);
+                meta_guard.snapshot = Arc::clone(&snapshot);
             }
-            self.snap_tx.send_replace(outcome.snapshot);
-            let targets = if outcome.deltas.is_empty() {
-                hub.empty_targets()
-            } else {
-                hub.snapshot_targets()
-            };
+            self.snap_tx.send_replace(snapshot);
+            if !sink.is_empty() {
+                capture_targets();
+            }
             drop(guard);
-            return Ok((outcome.deltas, targets));
+            return Ok(());
         }
     }
 
-    fn publish_snapshot_only_locked(&self, snap: Arc<CacheSnapshot<T>>) {
+    fn publish_snapshot_only_locked(&self, snap: Arc<CacheSnapshot>) {
         {
             let mut meta_guard = self.meta.write().unwrap_or_else(PoisonError::into_inner);
             meta_guard.snapshot = Arc::clone(&snap);
         }
         self.snap_tx.send_replace(snap);
+    }
+}
+
+struct ResyncCollector<T>(Vec<InformerEvent<T>>);
+
+impl<T: Send + Sync + 'static> ObjCollector for ResyncCollector<T> {
+    #[inline]
+    fn reserve(&mut self, len: usize) {
+        self.0.reserve(len);
+    }
+
+    #[inline]
+    fn push(&mut self, raw: &ErasedObj) {
+        if let Ok(typed) = Arc::clone(raw).downcast::<T>() {
+            self.0.push(InformerEvent::Resync(typed));
+        }
+    }
+}
+
+/// Thread-safe, single-writer, snapshot-read zero-copy cache with secondary
+/// indexes and lazily-initialized `rk-meta-soa` Bloom label indexing.
+pub(crate) struct IndexerStore<T> {
+    core: IndexerStoreCore,
+    _marker: PhantomData<fn() -> T>,
+}
+
+impl<T: ResourceObject> IndexerStore<T> {
+    pub(crate) fn new(
+        max_objects: usize,
+        retain_store: bool,
+        track_relist_keys: bool,
+        tombstone: Option<TombstoneFn<T>>,
+    ) -> Self {
+        let erased_tombstone: Option<ErasedTombstoneFn> =
+            tombstone.map(|make| Arc::new(move |meta| Arc::new(make(meta)) as ErasedObj) as _);
+        Self {
+            core: IndexerStoreCore::new(
+                StoreTypeOps::for_type::<T>(),
+                max_objects,
+                retain_store,
+                track_relist_keys,
+                erased_tombstone,
+            ),
+            _marker: PhantomData,
+        }
+    }
+
+    pub(crate) fn lister(&self) -> Lister<T> {
+        Lister {
+            core: self.core.lister_core(),
+            _marker: PhantomData,
+        }
+    }
+
+    pub(crate) fn snapshot_resync_and_capture(
+        &self,
+        hub: &EventHub<T>,
+    ) -> (Vec<InformerEvent<T>>, SharedTargets<T>) {
+        let mut targets = hub.empty_targets();
+        let mut out = ResyncCollector(Vec::new());
+        self.core.snapshot_resync_and_capture(
+            &mut || {
+                targets = hub.snapshot_targets();
+                !targets.is_empty()
+            },
+            &mut out,
+        );
+        (out.0, targets)
+    }
+
+    pub(crate) fn subscribe_seeded(
+        &self,
+        hub: &Arc<EventHub<T>>,
+        config: SubscriptionConfig,
+    ) -> Result<EventSubscription<T>, InformerError> {
+        let prepared = EventHub::prepare_channel(config)?;
+        let tx = prepared.tx.clone();
+        let lag = Arc::clone(&prepared.lag);
+        let mut prepared = Some(prepared);
+        let mut subscription: Option<EventSubscription<T>> = None;
+        self.core.subscribe_seeded_locked(
+            &mut |raw| match Arc::clone(raw).downcast::<T>() {
+                Ok(typed) => tx.try_send(InformerEvent::Added(typed)).is_ok(),
+                Err(_) => true,
+            },
+            &mut |dropped| lag.record_drops(dropped),
+            &mut || {
+                if let Some(p) = prepared.take() {
+                    subscription = Some(hub.register_prepared(config.overflow_policy, p));
+                }
+            },
+        )?;
+        subscription.ok_or_else(|| {
+            InformerError::invalid_config("seeded subscription registration did not complete")
+        })
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.core.len()
+    }
+
+    #[inline]
+    pub(crate) fn soa_diagnostics(&self) -> (usize, usize) {
+        self.core.soa_diagnostics()
+    }
+
+    #[inline]
+    pub(crate) fn add_index(&self, def: IndexDef<T>) -> Result<(), InformerError> {
+        self.core.add_index(def.into_erased())
+    }
+
+    pub(crate) fn apply_upsert_and_capture(
+        &self,
+        obj: &Arc<T>,
+        rv_override: Option<&str>,
+        hub: &EventHub<T>,
+    ) -> Result<(InformerEvent<T>, SharedTargets<T>), InformerError> {
+        let erased: ErasedObj = Arc::clone(obj) as ErasedObj;
+        let mut targets = hub.empty_targets();
+        let ev = self
+            .core
+            .apply_upsert_and_capture(&erased, rv_override, &mut || {
+                targets = hub.snapshot_targets();
+            })?;
+        let typed = match ev {
+            ErasedUpsertEvent::Added => InformerEvent::Added(Arc::clone(obj)),
+            ErasedUpsertEvent::Modified { old } => {
+                let old = old.downcast::<T>().unwrap_or_else(|_| Arc::clone(obj));
+                InformerEvent::Modified {
+                    old,
+                    new: Arc::clone(obj),
+                }
+            }
+            ErasedUpsertEvent::ModifiedSelf => InformerEvent::Modified {
+                old: Arc::clone(obj),
+                new: Arc::clone(obj),
+            },
+        };
+        Ok((typed, targets))
+    }
+
+    pub(crate) fn apply_delete_and_capture(
+        &self,
+        obj: Arc<T>,
+        rv_override: Option<&str>,
+        hub: &EventHub<T>,
+    ) -> Result<(Option<InformerEvent<T>>, SharedTargets<T>), InformerError> {
+        let erased: ErasedObj = obj;
+        let mut targets = hub.empty_targets();
+        let out = self
+            .core
+            .apply_delete_and_capture(erased, rv_override, &mut || {
+                targets = hub.snapshot_targets();
+            })?;
+        let typed = out
+            .and_then(|raw| raw.downcast::<T>().ok())
+            .map(InformerEvent::Deleted);
+        Ok((typed, targets))
+    }
+
+    #[inline]
+    pub(crate) fn update_resource_version(&self, rv: &str) {
+        self.core.update_resource_version(rv);
+    }
+
+    pub(crate) fn replace_staged_and_capture(
+        &self,
+        staged: StagedSnapshot,
+        list_rv: &str,
+        hub: &EventHub<T>,
+    ) -> Result<(Vec<InformerEvent<T>>, SharedTargets<T>), InformerError> {
+        let mut sink = TypedRelistSink::<T>::new();
+        let mut targets = hub.empty_targets();
+        self.core
+            .replace_staged_and_capture(staged, list_rv, &mut sink, &mut || {
+                targets = hub.snapshot_targets();
+            })?;
+        Ok((sink.into_vec(), targets))
     }
 }

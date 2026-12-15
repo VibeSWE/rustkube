@@ -59,7 +59,6 @@ use crate::auth::{Authorizer, AuthzAttributes};
 use crate::crd::convert_ctx::with_conversions;
 use crate::crd::object::CrRetype;
 use crate::error::{ApiError, ApiResult};
-use crate::kind::ApiKind;
 use crate::pipeline::{ApiPipeline, WriteOpts};
 
 tokio::task_local! {
@@ -1112,60 +1111,49 @@ impl<S: KvStore> ApiPipeline<S> {
         Box::pin(self.hooks_validate(req, None, Some(old), versions)).await
     }
 
-    /// Mutating hooks over a typed object; a changed RBAC object is
-    /// re-checked for `escalate` / `bind` (a webhook never escalates on the
-    /// requester's behalf).
-    pub(crate) async fn hooks_mutate_typed<K: ApiKind>(
+    /// Mutating hooks over a type-erased built-in object.
+    pub(crate) async fn hooks_mutate_erased(
         &self,
+        ops: &'static crate::erased::KindOps,
         a: &Admit<'_>,
-        obj: &mut K,
-        old: Option<&K>,
+        obj: &mut crate::erased::ErasedObj,
+        old: Option<&crate::erased::ErasedObj>,
         w: &WriteOpts<'_>,
     ) -> ApiResult<()> {
         if !self.hooks.load().has_mutating() {
             return Ok(());
         }
-        let d = K::DEF;
+        let d = ops.def;
         let req = self.hook_request((d.group, d.version, d.resource), d.kind, a, w);
-        let mut cur = typed_value(obj)?;
-        let old_v = old.map(typed_value).transpose()?;
-        let retype: &dyn Retype = &TypedRetype::<K> {
-            default: <K as ApiKind>::apply_defaults,
-            encode: typed_value::<K>,
-        };
+        let mut cur = erased_value(obj)?;
+        let old_v = old.map(erased_value).transpose()?;
+        let retype: &dyn Retype = &ErasedRetype { ops };
         if Box::pin(self.hooks_mutate_retyped(&req, &mut cur, old_v.as_ref(), None, Some(retype)))
             .await?
         {
-            // Already defaulted after the last change (`TypedRetype`).
-            let mut next: K = from_value(&cur).map_err(|e| mutated_invalid(&e))?;
+            let mut next = from_value_erased(ops, &cur).map_err(|e| mutated_invalid(&e))?;
             next.stamp_type_meta();
-            // RBAC escalation/bind and GC-only `APIService` confinement checks
-            // run immediately after mutating admission returns in
-            // `ApiPipeline::create_admitted`, `ApiPipeline::build_update_candidate`
-            // (PUT), and `ApiPipeline::prepare_update` (PATCH / SSA) (upstream
-            // `create.go:202-209`, `update.go:180-211`), preserving the URL
-            // object name on create-via-PUT and SSA creates and avoiding
-            // duplicate checks.
             *obj = next;
         }
         Ok(())
     }
 
-    /// Validating hooks over a typed object.
-    pub(crate) async fn hooks_validate_typed<K: ApiKind>(
+    /// Validating hooks over a type-erased built-in object.
+    pub(crate) async fn hooks_validate_erased(
         &self,
+        ops: &'static crate::erased::KindOps,
         a: &Admit<'_>,
-        obj: &K,
-        old: Option<&K>,
+        obj: &crate::erased::ErasedObj,
+        old: Option<&crate::erased::ErasedObj>,
         w: &WriteOpts<'_>,
     ) -> ApiResult<()> {
         if !self.hooks.load().has_validating() {
             return Ok(());
         }
-        let d = K::DEF;
+        let d = ops.def;
         let req = self.hook_request((d.group, d.version, d.resource), d.kind, a, w);
-        let cur = typed_value(obj)?;
-        let old = old.map(typed_value).transpose()?;
+        let cur = erased_value(obj)?;
+        let old = old.map(erased_value).transpose()?;
         let old = if a.op == AdmissionOperation::Create {
             None
         } else {
@@ -1175,20 +1163,21 @@ impl<S: KvStore> ApiPipeline<S> {
             .await
     }
 
-    /// `DELETE` hooks over a stored typed object.
-    pub(crate) async fn hooks_delete_typed<K: ApiKind>(
+    /// `DELETE` hooks over a stored type-erased built-in object.
+    pub(crate) async fn hooks_delete_erased(
         &self,
+        ops: &'static crate::erased::KindOps,
         a: &Admit<'_>,
-        stored: &K,
+        stored: &crate::erased::ErasedObj,
         w: &WriteOpts<'_>,
     ) -> ApiResult<()> {
         let set = self.hooks.load();
         if !set.has_mutating() && !set.has_validating() {
             return Ok(());
         }
-        let d = K::DEF;
+        let d = ops.def;
         let req = self.hook_request((d.group, d.version, d.resource), d.kind, a, w);
-        let old = typed_value(stored)?;
+        let old = erased_value(stored)?;
         self.hooks_delete(&req, &old, None).await
     }
 }
@@ -1275,10 +1264,47 @@ fn mutated_invalid(e: &str) -> ApiError {
     ))
 }
 
-fn typed_value<K: ApiKind>(obj: &K) -> ApiResult<Value> {
+struct ErasedRetype {
+    ops: &'static crate::erased::KindOps,
+}
+
+impl Retype for ErasedRetype {
+    fn canonical_and_defaulted(&self, v: &Value) -> Result<(Value, Value), String> {
+        let mut m = from_value_erased(self.ops, v)?;
+        let canonical = erased_value(&m).map_err(|e| e.message().to_owned())?;
+        m.apply_defaults();
+        let defaulted = erased_value(&m).map_err(|e| e.message().to_owned())?;
+        Ok((canonical, defaulted))
+    }
+
+    fn defaulted(&self, v: &mut Value) -> Result<(), String> {
+        let mut m = from_value_erased(self.ops, v)?;
+        m.apply_defaults();
+        *v = erased_value(&m).map_err(|e| e.message().to_owned())?;
+        Ok(())
+    }
+}
+
+fn from_value_erased(
+    ops: &'static crate::erased::KindOps,
+    v: &Value,
+) -> Result<crate::erased::ErasedObj, String> {
+    let raw = serde_json::to_vec(v).map_err(|e| e.to_string())?;
+    let opts = rk_wire::DecodeOptions {
+        validation: rk_wire::FieldValidation::Ignore,
+        ..rk_wire::DecodeOptions::default()
+    };
+    let mut ignored = Vec::new();
+    (ops.decode_json)(&raw, &opts, &mut ignored).map_err(|e| e.to_string())
+}
+
+fn erased_value(obj: &crate::erased::ErasedObj) -> ApiResult<Value> {
     let mut o = obj.clone();
     o.stamp_type_meta();
-    to_value(&o).map_err(ApiError::internal)
+    let mut buf = Vec::new();
+    o.encode_json(&mut buf)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    serde_json::from_slice(&buf).map_err(|e| ApiError::internal(e.to_string()))
 }
 
 #[cfg(test)]
@@ -1339,6 +1365,29 @@ mod tests {
         assert!(r.defaulted(&mut garbage.clone()).is_err());
         let dyn_r: &dyn Retype = &r;
         assert!(retyped(Some(dyn_r), garbage, &Value::Null).is_err());
+    }
+
+    #[test]
+    fn erased_retype_enforces_default_decode_max_len() {
+        let r = ErasedRetype {
+            ops: crate::erased::kind_ops_of::<rk_api_core::ConfigMap>(),
+        };
+        let oversized = "x".repeat(rk_wire::DecodeOptions::default().max_len + 1024);
+        let v = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": { "name": "big", "namespace": "default" },
+            "data": { "blob": oversized }
+        });
+        assert!(
+            r.canonical_and_defaulted(&v).is_err(),
+            "ErasedRetype::canonical_and_defaulted must enforce default wire max_len"
+        );
+        let mut w = v;
+        assert!(
+            r.defaulted(&mut w).is_err(),
+            "ErasedRetype::defaulted must enforce default wire max_len"
+        );
     }
 
     #[test]
