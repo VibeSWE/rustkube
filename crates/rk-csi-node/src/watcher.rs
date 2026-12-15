@@ -174,6 +174,20 @@ struct Tracked {
     next_retry: Instant,
 }
 
+/// Why a handshake did not produce a candidate ([`PluginWatcher::add`]).
+enum Refusal {
+    /// `GetInfo` failed or announced an unusable plugin: nothing named.
+    Unidentified(Status),
+    /// F-321 r10 (R9-3): upstream `ValidatePlugin` refused the plugin
+    /// before registration started: no cleanup, any incumbent of the name
+    /// stays; retried while the socket exists (eligible once the incumbent
+    /// left).
+    Invalid(Status),
+    /// A CSI call of upstream `RegisterPlugin` failed: the name is
+    /// unregistered (`unregisterDriver(name)`).
+    Failed(Status, String),
+}
+
 /// Capped exponential backoff after `failures` consecutive failures.
 fn retry_delay(config: &PluginWatcherConfig, failures: u32) -> Duration {
     let shift = failures.saturating_sub(1).min(20);
@@ -627,17 +641,28 @@ impl PluginWatcher {
     /// through a previous socket at `path`: replaced when the new socket
     /// registers the same driver, deregistered otherwise (F-321 r9: a
     /// predecessor is never kept, as upstream, whose reconciler
-    /// deregisters a replaced socket's plugin). A failure once the plugin
-    /// was identified unregisters its name (upstream `RegisterPlugin`
-    /// calls `unregisterDriver(name)` on a `NodeGetInfo` error).
+    /// deregisters a replaced socket's plugin). A failure once registration
+    /// started (the plugin identified and validated) unregisters its name
+    /// (upstream `RegisterPlugin` calls `unregisterDriver(name)` on a
+    /// `NodeGetInfo` error); a refused validation (R9-3) leaves the
+    /// registry as it is.
     async fn add(&mut self, path: PathBuf, ino: u64, prior: Option<String>) {
         let reg = RegistrationClient::new(path.clone(), self.config.rpc_timeout);
         let (driver, retryable) = match self.handshake(&reg, &path).await {
             Ok(driver) => Box::pin(self.publish(&reg, &path, driver)).await,
-            Err((status, identified)) => {
-                if let Some(name) = identified {
-                    let _removed = self.registry.deregister(&name, None);
-                }
+            Err(refusal) => {
+                let (status, retryable) = match refusal {
+                    Refusal::Unidentified(status) => {
+                        let transient = status.is_transient();
+                        (status, transient)
+                    }
+                    Refusal::Invalid(status) => (status, true),
+                    Refusal::Failed(status, name) => {
+                        let _removed = self.registry.deregister(&name, None);
+                        let transient = status.is_transient();
+                        (status, transient)
+                    }
+                };
                 let error = status.message().to_owned();
                 // Best effort: the plugin may already be gone.
                 let _notified = reg.notify_registration_status(false, &error).await;
@@ -645,7 +670,7 @@ impl PluginWatcher {
                     socket: path.clone(),
                     error,
                 });
-                (None, status.is_transient())
+                (None, retryable)
             }
         };
         if let Some(prior) = prior.filter(|p| driver.as_ref() != Some(p)) {
@@ -749,19 +774,58 @@ impl PluginWatcher {
         }
     }
 
-    /// `GetInfo` and validation (upstream `ValidatePlugin`), then the CSI
-    /// calls of upstream `RegisterPlugin`; a failure of the latter names
-    /// the identified driver (its name is unregistered, [`Self::add`]).
+    /// `GetInfo` and validation (upstream `ValidatePlugin`: the plugin's
+    /// type and versions, then [`Self::validate`] against an incumbent of
+    /// its name), then the CSI calls of upstream `RegisterPlugin`; a failure
+    /// of the latter names the identified driver (its name is unregistered,
+    /// [`Self::add`]); a refused validation has no cleanup.
     async fn handshake(
         &self,
         reg: &RegistrationClient,
         socket: &Path,
-    ) -> Result<RegisteredCsiDriver, (Status, Option<String>)> {
-        let info = self.identify(reg).await.map_err(|s| (s, None))?;
+    ) -> Result<RegisteredCsiDriver, Refusal> {
+        let info = self.identify(reg).await.map_err(Refusal::Unidentified)?;
+        self.validate(&info, socket).map_err(Refusal::Invalid)?;
         let name = info.name.clone();
         self.connect(info, socket)
             .await
-            .map_err(|s| (s, Some(name)))
+            .map_err(|s| Refusal::Failed(s, name))
+    }
+
+    /// F-321 r10 (R9-3): upstream `ValidatePlugin` (v1.37.3
+    /// `csi_plugin.go` `validateVersions`, before `RegisterPlugin`, see
+    /// `operation_generator.go`): a driver of the same name registered
+    /// through another socket stays unless this plugin's highest supported
+    /// CSI version is strictly newer than the incumbent's. A plugin at the
+    /// incumbent's own socket is its replacement (upstream's reconciler
+    /// deregisters a replaced socket's plugin before registering the new
+    /// one), validated by version alone.
+    fn validate(
+        &self,
+        info: &crate::registration::PluginInfo,
+        socket: &Path,
+    ) -> Result<(), Status> {
+        let Some(incumbent) = self.registry.get(&info.name) else {
+            return Ok(());
+        };
+        if incumbent.registration_socket == socket {
+            return Ok(());
+        }
+        let new = highest_supported_csi_version(&info.supported_versions);
+        let old = highest_supported_csi_version(&incumbent.supported_versions);
+        if new > old {
+            return Ok(());
+        }
+        Err(Status::new(
+            Code::AlreadyExists,
+            format!(
+                "validation failed for CSI driver {} at socket {}: another driver with the same \
+                 name is already registered with a higher or equal supported version {:?}",
+                info.name,
+                socket.display(),
+                incumbent.supported_versions
+            ),
+        ))
     }
 
     async fn identify(
