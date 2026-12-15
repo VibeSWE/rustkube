@@ -170,6 +170,7 @@ mod r4;
 mod r5;
 mod r6;
 mod r7;
+mod request_deadline_r10;
 mod semantics;
 mod served_r2;
 mod smp_restore_errors;
