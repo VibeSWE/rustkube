@@ -2314,12 +2314,7 @@ impl<E: KubeletEnv> Worker<E> {
         self.st.pod_ips.clear();
         self.st.initialized = false;
         self.st.init_progress = 0;
-        let rt = Arc::clone(&self.sh.deps.runtime);
-        if let Ok(list) = rt.list_containers(Some(&self.uid)).await {
-            for c in &list {
-                self.sh.probes.stop(&c.id);
-            }
-        }
+        self.stop_listed_probes().await;
         self.st.post_started.clear();
         if Box::pin(self.release_stale_sandbox(mode, sandbox_host_network)).await {
             true
@@ -2371,7 +2366,7 @@ impl<E: KubeletEnv> Worker<E> {
         // is merged after the stop, the obligation kept. Without both writes
         // nothing is removed (retried).
         let captured = match Box::pin(self.ensure_journal()).await {
-            Ok(()) => match rt.list_containers(Some(&self.uid)).await {
+            Ok(()) => match self.observe_list().await {
                 Ok(pre) => self.journal_before_stop(&pre),
                 Err(e) => Err(e),
             },
@@ -2393,15 +2388,10 @@ impl<E: KubeletEnv> Worker<E> {
             .await;
             return false;
         }
-        match rt.list_containers(Some(&self.uid)).await {
+        // The real exits after the stop: merged and durable before any
+        // record is removed ([`Self::observe_list`]).
+        match self.observe_list().await {
             Ok(list) => {
-                self.journal_merge(&list);
-                if let Err(e) = self.persist_journal() {
-                    let msg = format!("failed to record container history: {}", e.detail());
-                    self.record("", EventType::Warning, reason::FAILED_KILL_POD, &msg)
-                        .await;
-                    return false;
-                }
                 for c in &list {
                     self.sh.probes.stop(&c.id);
                     self.st.started_image.remove(&c.id);
@@ -2414,7 +2404,7 @@ impl<E: KubeletEnv> Worker<E> {
                 }
             }
             Err(e) => {
-                let msg = format!("failed to list containers: {}", e.detail());
+                let msg = format!("failed to list or record containers: {}", e.detail());
                 self.record("", EventType::Warning, reason::FAILED_KILL_POD, &msg)
                     .await;
                 return false;
@@ -3511,12 +3501,7 @@ impl<E: KubeletEnv> Worker<E> {
         self.record("", EventType::Normal, reason::SANDBOX_CHANGED, msg)
             .await;
         self.st.sandbox_attempted = true;
-        let rt = Arc::clone(&self.sh.deps.runtime);
-        if let Ok(list) = rt.list_containers(Some(&self.uid)).await {
-            for c in &list {
-                self.sh.probes.stop(&c.id);
-            }
-        }
+        self.stop_listed_probes().await;
         self.st.post_started.clear();
         if !Box::pin(self.release_stale_sandbox(KillMode::Forced, s.host_network)).await {
             self.retry_sandbox();
@@ -3546,12 +3531,7 @@ impl<E: KubeletEnv> Worker<E> {
             }
             // Containers are listed (and reported terminated) from now on.
             self.st.sandbox_attempted = true;
-            let rt = Arc::clone(&self.sh.deps.runtime);
-            if let Ok(list) = rt.list_containers(Some(&self.uid)).await {
-                for c in &list {
-                    self.sh.probes.stop(&c.id);
-                }
-            }
+            self.stop_listed_probes().await;
             self.st.post_started.clear();
             // A failed teardown (`FailedKillPod`) is retried with the
             // back-off below; the sandbox is still never adopted.
@@ -3677,25 +3657,49 @@ impl<E: KubeletEnv> Worker<E> {
     /// [`Self::wait_logs_drained`], teardown), after which the pod never
     /// starts anything again.
     async fn observe(&mut self, collect: bool) -> Result<HashMap<String, Incarnations>> {
-        let rt = Arc::clone(&self.sh.deps.runtime);
-        let list = rt.list_containers(Some(&self.uid)).await?;
+        let list = self.observe_list().await?;
         if collect {
             self.st.kill_marks.retain(&list);
         }
-        if self.st.journal_ready {
-            self.journal_merge(&list);
-        }
         let (groups, garbage) = group_containers(list);
-        if self.st.journal_ready {
-            self.reconcile_entries(&groups);
-            self.persist_journal()?;
-        }
         if collect {
+            let rt = Arc::clone(&self.sh.deps.runtime);
             for id in garbage {
                 let _gc = rt.remove_container(&id).await.is_err();
             }
         }
         Ok(groups)
+    }
+
+    /// [`Self::observe`] for a caller that needs every record (a teardown
+    /// removes them all): the whole listing, merged and durable, nothing
+    /// collected.
+    async fn observe_list(&mut self) -> Result<Vec<ContainerInfo>> {
+        let list = self
+            .sh
+            .deps
+            .runtime
+            .list_containers(Some(&self.uid))
+            .await?;
+        if self.st.journal_ready {
+            self.journal_merge(&list);
+            let (groups, _garbage) = group_containers(list.clone());
+            self.reconcile_entries(&groups);
+            self.persist_journal()?;
+        }
+        Ok(list)
+    }
+
+    /// Stops the probes of every container the runtime lists, from a
+    /// funnelled listing ([`Self::observe`]; F340-R5-4: a probe cleanup's
+    /// listing is evidence too). Nothing on a failed one (the teardown
+    /// that follows stops them from its own listing).
+    async fn stop_listed_probes(&mut self) {
+        if let Ok(list) = self.observe_list().await {
+            for c in &list {
+                self.sh.probes.stop(&c.id);
+            }
+        }
     }
 
     /// First sync (also after a kubelet restart): running containers are
@@ -5214,7 +5218,7 @@ impl<E: KubeletEnv> Worker<E> {
             // Only over a runtime that holds none of the pod's containers:
             // a listed one is reported once adopted (readiness seeded,
             // its state reconciled), never from this pre-adoption status.
-            if self.list_groups().await.is_ok_and(|g| g.is_empty()) {
+            if self.observe(false).await.is_ok_and(|g| g.is_empty()) {
                 Box::pin(self.write_status(false)).await.ok();
             }
             return Ok(None);
@@ -5693,6 +5697,9 @@ impl<E: KubeletEnv> Worker<E> {
     }
 
     /// The pod's runtime records, grouped; read-only (nothing is collected).
+    /// Only the journal loader's listing ([`Self::ensure_journal`], which
+    /// reconciles and writes it itself); every other listing goes through
+    /// [`Self::observe`].
     async fn list_groups(&self) -> Result<HashMap<String, Incarnations>> {
         let list = self
             .sh
@@ -6727,14 +6734,13 @@ impl<E: KubeletEnv> Worker<E> {
     /// F-340 (R2-8): what the runtime reports for container `id` after its
     /// `StartContainer` failed.
     async fn observe_start(&mut self, id: &str) -> StartSeen {
-        let Ok(list) = self.sh.deps.runtime.list_containers(Some(&self.uid)).await else {
+        // F340-R4-5 / R5-4: the whole successful listing is evidence (a
+        // sibling's exit included): merged and durable before it is
+        // filtered ([`Self::observe_list`]); one that is not durable
+        // decides nothing (the intent stays).
+        let Ok(list) = self.observe_list().await else {
             return StartSeen::Inconclusive;
         };
-        // F340-R4-5: the whole successful listing is evidence (a sibling's
-        // exit included): merged and written before it is filtered; a
-        // failed write stays pending and blocks any publication.
-        self.journal_merge(&list);
-        let _pending = self.persist_journal().is_err();
         match list.into_iter().find(|x| x.id == id) {
             Some(x) if x.is_running() => StartSeen::Running,
             Some(x) if x.state == ContainerRunState::Created => StartSeen::Created,
