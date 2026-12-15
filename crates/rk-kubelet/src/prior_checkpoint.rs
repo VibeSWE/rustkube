@@ -78,6 +78,11 @@
 //!
 //! # Rollback contract (F340-R3-14)
 //!
+//! An r10 reader rejects r11's optional `@2` flag `c`. Validation covers
+//! every history section in the file. A single such entry can therefore
+//! make the checkpoint unreadable by r10 for all pods on this node.
+//! No mixed downgrade with nonterminal pods is supported.
+//!
 //! Downgrading the kubelet below rc17 (for example to rc16) is **not
 //! supported** while this file holds a pod's history: an older kubelet
 //! ignores [`PRIOR_FILE`], and the history can be the only record that a

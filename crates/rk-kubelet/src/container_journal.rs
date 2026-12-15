@@ -52,7 +52,8 @@
 //!
 //! `kind`: `i` init, `a` app, `e` ephemeral. `flags`: any of `r` (replace),
 //! `f` (forced replace), `h` (held), `u` (definitely unstarted intent,
-//! F340-R4-8), `d` (a final decision on the current attempt, F340-R5-6),
+//! F340-R4-8), `c` (continuity of an ephemeral container's unissued first
+//! preparations, F340-R10-2), `d` (a final decision on the current attempt, F340-R5-6),
 //! `p` (the current attempt is a published-status hint, F340-R5-7); an `s`
 //! written by an unreleased r4 build is read and dropped. A flag a line
 //! does not carry is unset: a journal of an earlier build (r5, or rc16's
@@ -186,6 +187,9 @@ pub struct Entry {
     /// definitely unstarted Created retry. The proof survives local
     /// preparation until spent before Start, or superseded by observation.
     pub unstarted: bool,
+    /// Every earlier debugger preparation was also definitely unissued.
+    /// Absent on attempt zero and on higher attempts without this history.
+    pub first_chain: bool,
     /// F340-R5-6: the kubelet decided the current attempt's outcome
     /// itself (a CRI-unknown regular init container failed under an
     /// effective `Never`): final over any later runtime exit of the same
@@ -222,6 +226,7 @@ impl Entry {
             forced: false,
             held: false,
             unstarted: false,
+            first_chain: false,
             decided: false,
             hint: false,
         }
@@ -233,7 +238,8 @@ impl Entry {
     /// (intent → running → exited; a real exit replaces the recovery guess,
     /// a running observation revives it). The runtime's record of a
     /// [`Self::held`] seed replaces the seed whole and ends the hold.
-    /// Anything older, or another id, changes nothing.
+    /// Older records and conflicting ids cannot replace the attempt,
+    /// but conflicting evidence invalidates a first-launch chain.
     pub fn observe(&mut self, o: &Observed) -> bool {
         let cur = &self.current;
         if o.attempt > cur.attempt {
@@ -253,6 +259,7 @@ impl Entry {
             // replacement's intent until launch (consume_start) or evidence
             // that the replacement already ran.
             self.unstarted = false;
+            self.first_chain = false;
             let carry = o.phase == Phase::Intent && self.replace;
             self.replace = carry;
             self.forced &= carry;
@@ -262,12 +269,25 @@ impl Entry {
             return true;
         }
         if o.attempt < cur.attempt || o.id != cur.id {
+            // Older records never lower the attempt. Evidence of an
+            // earlier execution does contradict a first-launch chain.
+            if self.first_chain
+                && (o.phase != Phase::Intent || o.started_ns != 0 || o.attempt == cur.attempt)
+            {
+                self.first_chain = false;
+                return true;
+            }
             return false;
         }
         if cur.phase == Phase::Intent && o.phase > Phase::Intent {
             self.replace = false;
             self.forced = false;
             self.unstarted = false;
+            self.first_chain = false;
+        }
+        if self.first_chain && o.started_ns != 0 {
+            self.first_chain = false;
+            return true;
         }
         let seed = core::mem::take(&mut self.held);
         let advance = seed
@@ -306,7 +326,7 @@ impl Entry {
     pub(crate) fn unissued_first(&self) -> bool {
         self.unstarted
             && self.current.phase == Phase::Intent
-            && self.current.attempt == 0
+            && (self.current.attempt == 0 || (self.kind == Kind::Ephemeral && self.first_chain))
             && self.current.started_ns == 0
             && !self.current.synthetic
             && self.last.is_none()
@@ -315,6 +335,14 @@ impl Entry {
             && !self.decided
             && !self.replace
             && !self.forced
+    }
+
+    /// Only a local, consecutive reservation can carry forward proof.
+    /// A higher external attempt or a jump to a count floor cannot.
+    pub(crate) fn continues_first(&self, attempt: u32) -> bool {
+        self.kind == Kind::Ephemeral
+            && self.current.attempt.checked_add(1) == Some(attempt)
+            && self.unissued_first()
     }
 
     /// Recovery: the runtime holds no record of the current attempt (nor a
@@ -358,9 +386,11 @@ impl Entry {
         // Only this local transition proves that StartContainer has
         // not been issued for the successor. A higher external observation
         // still clears the proof. consume_start spends it before launch.
+        let first_chain = self.continues_first(attempt);
         let advanced = self.observe(&o);
         if advanced {
             self.unstarted = true;
+            self.first_chain = first_chain;
         }
         advanced
     }
@@ -376,6 +406,7 @@ impl Entry {
         }
         let before = self.clone();
         self.unstarted = false;
+        self.first_chain = false;
         self.replace = false;
         self.forced = false;
         Some(before)
@@ -487,6 +518,7 @@ pub fn encode(e: &Entry) -> String {
         (e.forced, 'f'),
         (e.held, 'h'),
         (e.unstarted, 'u'),
+        (e.first_chain, 'c'),
         (e.decided, 'd'),
         (e.hint, 'p'),
     ] {
@@ -582,6 +614,7 @@ fn decode_legacy(line: &str) -> Option<Entry> {
         forced: false,
         held,
         unstarted: false,
+        first_chain: false,
         decided: false,
         hint: false,
     })
@@ -604,7 +637,7 @@ pub fn decode(line: &str) -> Option<Entry> {
     let flags = p.next()?;
     if !flags
         .chars()
-        .all(|c| matches!(c, 'r' | 'f' | 'h' | 's' | 'u' | 'd' | 'p'))
+        .all(|c| matches!(c, 'r' | 'f' | 'h' | 's' | 'u' | 'c' | 'd' | 'p'))
     {
         return None;
     }
@@ -624,9 +657,18 @@ pub fn decode(line: &str) -> Option<Entry> {
         forced: flags.contains('f'),
         held: flags.contains('h'),
         unstarted: flags.contains('u'),
+        first_chain: flags.contains('c'),
         decided: flags.contains('d'),
         hint: flags.contains('p'),
     };
+    if entry.first_chain
+        && (!matches!(flags, "uc" | "cu")
+            || entry.current.attempt == 0
+            || entry.current.id.is_empty()
+            || !entry.unissued_first())
+    {
+        return None;
+    }
     (!entry.name.is_empty()).then_some(entry)
 }
 
@@ -714,6 +756,88 @@ mod tests {
             !started.replace && !started.forced,
             "discharged once observed"
         );
+    }
+
+    fn first_debugger() -> Entry {
+        let mut e = Entry::first(
+            "debug",
+            Kind::Ephemeral,
+            &Observed {
+                id: "debug-0".to_owned(),
+                ..Observed::default()
+            },
+        );
+        e.unstarted = true;
+        e
+    }
+
+    #[test]
+    fn f340_r10_2_chain_round_trip_and_spend() {
+        let mut e = first_debugger();
+        assert!(e.unissued_first() && !e.first_chain);
+        for attempt in 1..=3 {
+            assert!(e.intend(attempt, &format!("debug-{attempt}")));
+            let line = encode(&e);
+            assert!(line.contains("\tuc\t"));
+            assert_eq!(decode(&line), Some(e.clone()));
+            let mut old = decode(&line.replace("\tuc\t", "\tu\t")).expect("r10");
+            assert!(old.unstarted && !old.unissued_first());
+            assert!(old.intend(attempt + 1, "higher") && !old.first_chain);
+            for flags in ["c", "ucc", "uch", "ucr", "ucp", "ucd", "uz"] {
+                assert!(decode(&line.replace("\tuc\t", &format!("\t{flags}\t"))).is_none());
+            }
+            for mutate in [
+                (|x: &mut Entry| x.kind = Kind::App) as fn(&mut Entry),
+                |x| x.current.attempt = 0,
+                |x| x.current.started_ns = 1,
+                |x| x.current.id.clear(),
+                |x| x.last = Some(attempt_of(&obs(0, Phase::Exited, Some(1)))),
+            ] {
+                let mut invalid = e.clone();
+                mutate(&mut invalid);
+                assert!(decode(&encode(&invalid)).is_none());
+            }
+            e = decode(&line).expect("reopen");
+            assert!(e.unissued_first() && !e.recover_lost(23));
+        }
+        let before = e.consume_start("debug-3").expect("spend");
+        assert!(before.first_chain && before.unissued_first());
+        let mut spent = decode(&encode(&e)).expect("after Start");
+        assert!(!spent.first_chain && !spent.unstarted && spent.recover_lost(24));
+    }
+
+    #[test]
+    fn f340_r10_2_higher_or_contradictory_evidence_never_proves_a_chain() {
+        let mut floor = first_debugger();
+        assert!(floor.intend(5, "debug-5") && !floor.unissued_first());
+        let mut external = first_debugger();
+        assert!(external.observe(&obs(1, Phase::Intent, None)));
+        assert!(!external.first_chain && !external.unstarted);
+        for mutate in [
+            (|e: &mut Entry| e.held = true) as fn(&mut Entry),
+            |e| e.hint = true,
+            |e| e.replace = true,
+            |e| e.last = Some(attempt_of(&obs(0, Phase::Exited, Some(0)))),
+            |e| e.unstarted = false,
+        ] {
+            let mut e = first_debugger();
+            mutate(&mut e);
+            assert!(e.intend(1, "debug-1") && !e.first_chain);
+        }
+        let mut e = first_debugger();
+        assert!(e.intend(1, "k1-a-1") && e.first_chain);
+        for o in [
+            obs(1, Phase::Intent, None),
+            obs(1, Phase::Running, None),
+            obs(1, Phase::Exited, Some(0)),
+            obs(1, Phase::Unknown, None),
+            obs(2, Phase::Intent, None),
+            obs(0, Phase::Exited, Some(0)),
+        ] {
+            let mut changed = e.clone();
+            assert!(changed.observe(&o) && !changed.first_chain);
+            assert!(!changed.unissued_first());
+        }
     }
 
     #[test]

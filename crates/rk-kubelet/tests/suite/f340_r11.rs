@@ -219,8 +219,32 @@ async fn f340_r10_1_current_replacement_owed() {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Debugger {
     Local,
+    Refused,
     Issued,
     Higher,
+}
+
+async fn refused_debugger(h: &mut Harness, store: &Arc<CheckpointDir>, uid: &str) -> Entry {
+    let id = container_id(uid, "debugger", 1);
+    h.rt.fail_starts("debugger", 1);
+    h.rt.fail_removals(&id, 1);
+    h.rt.outage_on_failed_removal();
+    start_kubelet(h).await;
+    wait_until("failed debugger removal", LIMIT, || {
+        h.op_index("remove_failed ").is_some()
+    })
+    .await;
+    h.kubelet.shutdown().await;
+    assert_eq!(h.rt.start_requests(), [id]);
+    assert!(starts(h, "debugger").is_empty());
+    let entry = durable_entry(store, uid, "debugger");
+    assert_eq!(entry.current.phase, Phase::Intent);
+    entry
+}
+
+#[tokio::test(start_paused = true)]
+async fn f340_r10_2_confirmed_refusal_preserves_chain_before_removal() {
+    renumber(Debugger::Refused).await;
 }
 
 async fn renumber(mode: Debugger) {
@@ -250,13 +274,19 @@ async fn renumber(mode: Debugger) {
     let first = cut(&mut h, &store, &uid, "debugger", 0, false).await;
     assert!(first.unstarted && first.last.is_none() && h.rt.start_requests().is_empty());
     let issued = mode == Debugger::Issued;
-    arm_cut(&h, "debugger", issued);
-    start_kubelet(&mut h).await;
-    let second = cut(&mut h, &store, &uid, "debugger", 1, issued).await;
+    let second = if mode == Debugger::Refused {
+        refused_debugger(&mut h, &store, &uid).await
+    } else {
+        arm_cut(&h, "debugger", issued);
+        start_kubelet(&mut h).await;
+        let entry = cut(&mut h, &store, &uid, "debugger", 1, issued).await;
+        assert_eq!(h.rt.start_requests().len(), usize::from(issued));
+        assert!(h.rt.containers().is_empty());
+        entry
+    };
     assert!(second.last.is_none() && second.current.attempt == 1);
     assert_eq!(second.unstarted, !issued);
-    assert_eq!(h.rt.start_requests().len(), usize::from(issued));
-    assert!(h.rt.containers().is_empty());
+    assert_eq!(second.first_chain, !issued);
     assert_eq!(
         PriorCheckpoint::new(Arc::clone(&store)).journal(&uid),
         [second]
@@ -283,7 +313,7 @@ async fn renumber(mode: Debugger) {
     tokio::time::sleep(LIMIT).await;
     assert!(!h.has_event("ContainerHistoryLost", ""));
     let current = h.pod("job").expect("job");
-    if mode == Debugger::Local {
+    if matches!(mode, Debugger::Local | Debugger::Refused) {
         assert_eq!(
             h.rt.sandbox_ready(&uid),
             Some(true),

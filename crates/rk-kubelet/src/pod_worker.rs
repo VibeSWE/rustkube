@@ -5554,6 +5554,11 @@ impl<E: KubeletEnv> Worker<E> {
         // A full wipe whose generated phase is terminal seeds nothing: the
         // no-start gate publishes that phase before any sandbox or
         // container work (F340-R4-2, `Self::no_start_gate`).
+        if uncertain {
+            for entry in journal.values_mut() {
+                entry.first_chain = false;
+            }
+        }
         self.st.journal = journal;
         self.reconcile_entries(&groups);
         self.st.journal_ready = true;
@@ -5988,7 +5993,13 @@ impl<E: KubeletEnv> Worker<E> {
         let before = self.st.journal.get(name).cloned();
         let kind = container_kind(&self.pod, name).unwrap_or_default();
         let newer = match self.st.journal.get_mut(name) {
-            Some(e) => e.intend(attempt, id),
+            Some(e) => {
+                let advanced = e.intend(attempt, id);
+                if e.first_chain && self.sh.prior_ckpt.uncertain(&self.uid) {
+                    e.first_chain = false;
+                }
+                advanced
+            }
             None => {
                 let o = Observed {
                     attempt,
@@ -6990,7 +7001,7 @@ impl<E: KubeletEnv> Worker<E> {
         let Err(e) = rt.start_container(&cfg.id).await else {
             return Some(true);
         };
-        let seen = self.observe_start(&cfg.id).await;
+        let seen = self.observe_start(&cfg.id, before.as_ref()).await;
         if seen == StartSeen::Running {
             return Some(false);
         }
@@ -7051,7 +7062,7 @@ impl<E: KubeletEnv> Worker<E> {
 
     /// F-340 (R2-8): what the runtime reports for container `id` after its
     /// `StartContainer` failed.
-    async fn observe_start(&mut self, id: &str) -> StartSeen {
+    async fn observe_start(&mut self, id: &str, before: Option<&Entry>) -> StartSeen {
         // F340-R4-5 / R5-4: the whole successful listing is evidence (a
         // sibling's exit included): merged and durable before it is
         // filtered ([`Self::observe_list`]); one that is not durable
@@ -7059,6 +7070,33 @@ impl<E: KubeletEnv> Worker<E> {
         let Ok(list) = self.observe_list().await else {
             return StartSeen::Inconclusive;
         };
+        // Restore a spent first-launch chain only for a confirmed refusal
+        // of that local successor. A conflicting listing cannot authorize
+        // either that repair or rollback to the earlier preparation.
+        if let Some(x) = list.iter().find(|x| {
+            x.id == id
+                && x.state == ContainerRunState::Created
+                && before.is_some_and(|e| e.name == x.name && e.continues_first(x.attempt))
+        }) {
+            if self.sh.prior_ckpt.uncertain(&self.uid)
+                || list.iter().any(|other| {
+                    other.name == x.name
+                        && (other.state != ContainerRunState::Created
+                            || other.started_ns != 0
+                            || (other.id != id && other.attempt >= x.attempt))
+                })
+            {
+                return StartSeen::Inconclusive;
+            }
+            if let Some(e) = self.st.journal.get_mut(&x.name).filter(|e| {
+                e.current.id == id
+                    && e.current.attempt == x.attempt
+                    && e.current.phase == Phase::Intent
+            }) {
+                e.unstarted = true;
+                e.first_chain = true;
+            }
+        }
         match list.into_iter().find(|x| x.id == id) {
             Some(x) if x.is_running() => StartSeen::Running,
             Some(x) if x.state == ContainerRunState::Created => StartSeen::Created(Box::new(x)),
