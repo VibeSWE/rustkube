@@ -80,7 +80,7 @@ use crate::ha_server::{
     HaBringupArgs, RbacFreshness, admit_encryption_marker, build_ha_electors, run_ha_bringup,
 };
 use crate::ha_voter::open_ha_replica_store;
-use crate::https::{HttpsHandle, bind_tcp_listener, serve_https};
+use crate::https::{HttpsHandle, ListenerKind, bind_tcp_listener, serve_https};
 use crate::kubelet_env::{
     NodeImageService, NodeKubeletEnv, NodePodNetwork, NodePodRuntime, NodeVolumeManager,
 };
@@ -1165,7 +1165,7 @@ where
         store.ha_store().cloned(),
         None,
         Arc::clone(&admission_syncer_healthy),
-        false,
+        ListenerKind::api(&config),
         Some(node_proxy),
         Some(Arc::clone(&apf)),
     ) {
@@ -1198,7 +1198,7 @@ where
             store.ha_store().cloned(),
             None,
             Arc::clone(&admission_syncer_healthy),
-            true,
+            ListenerKind::Metrics,
             None,
             None,
         ) {
@@ -2786,7 +2786,7 @@ async fn start_ha_control_plane(
         Some(Arc::clone(&ha_store)),
         Some(Arc::clone(&rbac_fresh)),
         Arc::clone(&admission_syncer_healthy),
-        false,
+        ListenerKind::api(&config),
         Some(node_proxy),
         Some(Arc::clone(&apf)),
     ) {
@@ -2813,7 +2813,7 @@ async fn start_ha_control_plane(
             // stay open), so a lagging voter never serves it on a revoked grant.
             Some(rbac_fresh),
             Arc::clone(&admission_syncer_healthy),
-            true,
+            ListenerKind::Metrics,
             None,
             None,
         ) {

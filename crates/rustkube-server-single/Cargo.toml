@@ -25,6 +25,8 @@ path = "src/main.rs"
 # the default `rustkube-server-single` build does not contain it.
 [features]
 default = []
+# Embed the prebuilt web console. Serving it also requires --enable-console.
+console = []
 cri = [
     "dep:rustkube-cri-client",
     "rustkube-server-base/cri",

@@ -355,6 +355,14 @@ HA control-plane & voter options (`--ha-cluster` / `--node-id` + `--initial-clus
   -V, --version                Show version
 ";
 
+/// Extra usage of a `--features console` build.
+#[cfg(feature = "console")]
+pub const CONSOLE_USAGE: &str = "\
+Web console (opt-in `console` build)
+  --enable-console             Serve the public web console at /console/ on the API listener
+                               (default off). API access still requires normal permissions.
+";
+
 /// Extra usage of a `--features cri` build ([`RuntimeMode::Cri`]).
 #[cfg(feature = "cri")]
 pub const CRI_USAGE: &str = "\
@@ -402,10 +410,15 @@ fn known_flags() -> Vec<&'static str> {
     out
 }
 
-/// Every `--flag` named in [`USAGE`] (plus [`CRI_USAGE`] in a `cri` build and
-/// [`FAULT_USAGE`] in an `ha-fault-hooks` build), in order of first appearance.
+/// Every `--flag` named in this build's help, in order of first appearance.
 fn documented_flags() -> Vec<&'static str> {
-    let texts = [USAGE, CRI_TEXT, FAULT_TEXT];
+    let texts = [
+        USAGE,
+        #[cfg(feature = "console")]
+        CONSOLE_USAGE,
+        CRI_TEXT,
+        FAULT_TEXT,
+    ];
     let mut out: Vec<&'static str> = Vec::new();
     for text in texts {
         for (start, _) in text.match_indices("--") {
@@ -473,9 +486,10 @@ pub fn suggest_flag(flag: &str) -> Option<&'static str> {
         .map(|(_, k)| k)
 }
 
-/// `true` when `flag` is documented in the usage text.
+/// Recognize the console switch even in a default build so a YAML setting
+/// receives the same actionable build error as the command line.
 pub(crate) fn is_known_flag(flag: &str) -> bool {
-    known_flags().contains(&flag)
+    flag == "--enable-console" || known_flags().contains(&flag)
 }
 
 /// An unknown-flag usage error for `flag`, with a "did you mean" hint.
@@ -1116,6 +1130,8 @@ fn cfg_switch(flag: &str) -> Option<fn(&mut ServerConfig, bool)> {
         "--no-controllers" => |c, on| c.enable_controllers = !on,
         "--no-proxy" => |c, on| c.enable_proxy = !on,
         "--no-coredns" => |c, on| c.coredns = !on,
+        #[cfg(feature = "console")]
+        "--enable-console" => |c, on| c.enable_console = on,
         "--enable-metrics-api" => |c, on| c.enable_metrics_api = on,
         "--no-metrics-api" => |c, on| c.enable_metrics_api = !on,
         "--no-aggregation" => |c, on| c.enable_aggregation = !on,
@@ -1485,6 +1501,12 @@ where
             "-h" | "--help" => return Ok(Command::Help),
             "-V" | "--version" => return Ok(Command::Version),
             "--single-node" => state.single_node = switch()?,
+            #[cfg(not(feature = "console"))]
+            "--enable-console" => {
+                return Err(err_config(
+                    "--enable-console requires the opt-in `console` feature (rebuild with `cargo build --features console`)",
+                ));
+            }
             "--reseal-encryption-marker" => reseal = switch()?,
             "--ha-cluster" => {
                 let on = switch()?;
@@ -2708,6 +2730,44 @@ mod tests {
         assert!(parse(&[]), "aggregation is on by default");
         assert!(!parse(&["--no-aggregation"]));
         assert!(parse(&["--no-aggregation", "--no-aggregation=false"]));
+    }
+
+    #[test]
+    #[cfg(not(feature = "console"))]
+    fn console_requires_an_opt_in_build() {
+        assert!(!documented_flags().contains(&"--enable-console"));
+        for flag in ["--enable-console", "--enable-console=true"] {
+            let err = parse_args(["server", "--single-node", flag]).unwrap_err();
+            assert!(err.message().contains("--features console"));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "enable-console: true\n").unwrap();
+        let err = parse_args(["server", "--config", path.to_str().unwrap()]).unwrap_err();
+        assert!(err.message().contains("--features console"));
+    }
+
+    #[test]
+    #[cfg(feature = "console")]
+    fn console_is_opt_in_and_cli_overrides_yaml() {
+        assert!(documented_flags().contains(&"--enable-console"));
+        let parse = |extra: &[&str]| {
+            let mut args = vec!["server", "--single-node", "--fake-runtime"];
+            args.extend_from_slice(extra);
+            let Command::RunSingleNode(cfg) = parse_args(args).unwrap() else {
+                panic!("expected RunSingleNode");
+            };
+            cfg.enable_console
+        };
+        assert!(!parse(&[]));
+        assert!(parse(&["--enable-console"]));
+        assert!(parse_args(["server", "--enable-console=invalid"]).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "enable-console: true\n").unwrap();
+        let path = path.to_str().unwrap();
+        assert!(parse(&["--config", path]));
+        assert!(!parse(&["--config", path, "--enable-console=false"]));
     }
 
     #[test]

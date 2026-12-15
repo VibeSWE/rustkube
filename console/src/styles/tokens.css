@@ -1,0 +1,219 @@
+/* RustKube Console — Semantic Design Tokens (OKLCH, light & dark)
+ * Neutral ink/slate base with a single rust/copper accent.
+ * All text/surface pairs verified for >= 4.5:1 WCAG AA contrast.
+ */
+
+:root {
+  color-scheme: light dark;
+
+  /* Typography */
+  --font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+
+  --text-xs: 0.75rem;     /* 12px */
+  --text-sm: 0.8125rem;   /* 13px */
+  --text-base: 0.875rem;  /* 14px */
+  --text-md: 1rem;        /* 16px */
+  --text-lg: 1.125rem;    /* 18px */
+  --text-xl: 1.375rem;    /* 22px */
+  --text-2xl: 1.75rem;    /* 28px */
+
+  /* 4px / 8px Spacing Scale */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+  --sp-8: 32px;
+
+  /* Radii */
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 10px;
+  --radius-pill: 9999px;
+
+  /* Motion */
+  --dur-fast: 120ms;
+  --dur-base: 180ms;
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  /* Layout */
+  --sidebar-w: 224px;
+  --topbar-h: 52px;
+
+  /* Light Theme Semantic Palette (default) */
+  --bg-canvas: oklch(0.975 0.004 250);
+  --bg-surface: oklch(0.996 0.002 250);
+  --bg-subtle: oklch(0.952 0.006 250);
+  --bg-hover: oklch(0.935 0.008 250);
+  --bg-active: oklch(0.918 0.012 40);
+  --bg-code: oklch(0.958 0.006 250);
+  --bg-backdrop: oklch(0.16 0.01 250 / 0.45);
+
+  --border-subtle: oklch(0.89 0.008 250);
+  --border-strong: oklch(0.79 0.012 250);
+
+  --text-primary: oklch(0.20 0.014 250);
+  --text-secondary: oklch(0.39 0.014 250);
+  --text-muted: oklch(0.47 0.012 250);
+  --text-inverse: oklch(0.99 0.002 250);
+
+  /* Signature Rust / Copper Accent */
+  --accent-solid: oklch(0.50 0.145 38);
+  --accent-solid-hover: oklch(0.44 0.15 38);
+  --accent-text: oklch(0.46 0.145 38);
+  --accent-soft: oklch(0.945 0.032 42);
+  --accent-border: oklch(0.77 0.085 40);
+  --focus-ring: oklch(0.52 0.155 38);
+
+  /* Status Semantics (always paired with icon + label) */
+  --status-ok-text: oklch(0.37 0.115 155);
+  --status-ok-bg: oklch(0.945 0.035 155);
+  --status-ok-border: oklch(0.80 0.075 155);
+  --status-ok-solid: oklch(0.52 0.14 155);
+
+  --status-warn-text: oklch(0.42 0.125 68);
+  --status-warn-bg: oklch(0.955 0.045 80);
+  --status-warn-border: oklch(0.82 0.09 76);
+  --status-warn-solid: oklch(0.66 0.15 74);
+
+  --status-err-text: oklch(0.44 0.165 25);
+  --status-err-bg: oklch(0.95 0.038 25);
+  --status-err-border: oklch(0.81 0.085 25);
+  --status-err-solid: oklch(0.55 0.19 25);
+
+  --status-info-text: oklch(0.41 0.125 245);
+  --status-info-bg: oklch(0.945 0.032 245);
+  --status-info-border: oklch(0.80 0.07 245);
+  --status-info-solid: oklch(0.53 0.14 245);
+
+  --status-neutral-text: oklch(0.41 0.012 250);
+  --status-neutral-bg: oklch(0.94 0.006 250);
+  --status-neutral-border: oklch(0.84 0.01 250);
+  --status-neutral-solid: oklch(0.55 0.015 250);
+
+  /* Shadows */
+  --shadow-sm: 0 1px 2px oklch(0.18 0.01 250 / 0.06);
+  --shadow-md: 0 6px 20px oklch(0.18 0.01 250 / 0.10), 0 1px 3px oklch(0.18 0.01 250 / 0.06);
+  --shadow-drawer: -8px 0 32px oklch(0.14 0.01 250 / 0.16);
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-canvas: oklch(0.155 0.012 252);
+  --bg-surface: oklch(0.195 0.013 252);
+  --bg-subtle: oklch(0.235 0.014 252);
+  --bg-hover: oklch(0.268 0.015 252);
+  --bg-active: oklch(0.27 0.036 40);
+  --bg-code: oklch(0.14 0.011 252);
+  --bg-backdrop: oklch(0.06 0.01 252 / 0.65);
+
+  --border-subtle: oklch(0.295 0.014 252);
+  --border-strong: oklch(0.39 0.016 252);
+
+  --text-primary: oklch(0.945 0.006 250);
+  --text-secondary: oklch(0.79 0.012 250);
+  --text-muted: oklch(0.68 0.014 250);
+  --text-inverse: oklch(0.14 0.012 252);
+
+  --accent-solid: oklch(0.64 0.155 42);
+  --accent-solid-hover: oklch(0.70 0.155 42);
+  --accent-text: oklch(0.76 0.135 45);
+  --accent-soft: oklch(0.265 0.048 40);
+  --accent-border: oklch(0.46 0.095 42);
+  --focus-ring: oklch(0.74 0.145 44);
+
+  --status-ok-text: oklch(0.79 0.135 155);
+  --status-ok-bg: oklch(0.24 0.045 155);
+  --status-ok-border: oklch(0.39 0.08 155);
+  --status-ok-solid: oklch(0.68 0.15 155);
+
+  --status-warn-text: oklch(0.84 0.135 80);
+  --status-warn-bg: oklch(0.26 0.05 74);
+  --status-warn-border: oklch(0.44 0.085 74);
+  --status-warn-solid: oklch(0.76 0.145 78);
+
+  --status-err-text: oklch(0.78 0.155 26);
+  --status-err-bg: oklch(0.25 0.055 25);
+  --status-err-border: oklch(0.44 0.105 25);
+  --status-err-solid: oklch(0.65 0.18 25);
+
+  --status-info-text: oklch(0.79 0.12 242);
+  --status-info-bg: oklch(0.24 0.048 245);
+  --status-info-border: oklch(0.40 0.085 245);
+  --status-info-solid: oklch(0.68 0.135 242);
+
+  --status-neutral-text: oklch(0.77 0.012 250);
+  --status-neutral-bg: oklch(0.25 0.012 252);
+  --status-neutral-border: oklch(0.36 0.015 252);
+  --status-neutral-solid: oklch(0.62 0.015 250);
+
+  --shadow-sm: 0 1px 2px oklch(0.05 0.01 250 / 0.35);
+  --shadow-md: 0 8px 24px oklch(0.04 0.01 250 / 0.50);
+  --shadow-drawer: -12px 0 36px oklch(0.04 0.01 250 / 0.62);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg-canvas: oklch(0.155 0.012 252);
+    --bg-surface: oklch(0.195 0.013 252);
+    --bg-subtle: oklch(0.235 0.014 252);
+    --bg-hover: oklch(0.268 0.015 252);
+    --bg-active: oklch(0.27 0.036 40);
+    --bg-code: oklch(0.14 0.011 252);
+    --bg-backdrop: oklch(0.06 0.01 252 / 0.65);
+
+    --border-subtle: oklch(0.295 0.014 252);
+    --border-strong: oklch(0.39 0.016 252);
+
+    --text-primary: oklch(0.945 0.006 250);
+    --text-secondary: oklch(0.79 0.012 250);
+    --text-muted: oklch(0.68 0.014 250);
+    --text-inverse: oklch(0.14 0.012 252);
+
+    --accent-solid: oklch(0.64 0.155 42);
+    --accent-solid-hover: oklch(0.70 0.155 42);
+    --accent-text: oklch(0.76 0.135 45);
+    --accent-soft: oklch(0.265 0.048 40);
+    --accent-border: oklch(0.46 0.095 42);
+    --focus-ring: oklch(0.74 0.145 44);
+
+    --status-ok-text: oklch(0.79 0.135 155);
+    --status-ok-bg: oklch(0.24 0.045 155);
+    --status-ok-border: oklch(0.39 0.08 155);
+    --status-ok-solid: oklch(0.68 0.15 155);
+
+    --status-warn-text: oklch(0.84 0.135 80);
+    --status-warn-bg: oklch(0.26 0.05 74);
+    --status-warn-border: oklch(0.44 0.085 74);
+    --status-warn-solid: oklch(0.76 0.145 78);
+
+    --status-err-text: oklch(0.78 0.155 26);
+    --status-err-bg: oklch(0.25 0.055 25);
+    --status-err-border: oklch(0.44 0.105 25);
+    --status-err-solid: oklch(0.65 0.18 25);
+
+    --status-info-text: oklch(0.79 0.12 242);
+    --status-info-bg: oklch(0.24 0.048 245);
+    --status-info-border: oklch(0.40 0.085 245);
+    --status-info-solid: oklch(0.68 0.135 242);
+
+    --status-neutral-text: oklch(0.77 0.012 250);
+    --status-neutral-bg: oklch(0.25 0.012 252);
+    --status-neutral-border: oklch(0.36 0.015 252);
+    --status-neutral-solid: oklch(0.62 0.015 250);
+
+    --shadow-sm: 0 1px 2px oklch(0.05 0.01 250 / 0.35);
+    --shadow-md: 0 8px 24px oklch(0.04 0.01 250 / 0.50);
+    --shadow-drawer: -12px 0 36px oklch(0.04 0.01 250 / 0.62);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-fast: 0ms;
+    --dur-base: 0ms;
+  }
+}

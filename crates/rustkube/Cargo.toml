@@ -79,6 +79,7 @@ tracing = { version = "0.1", default-features = false, features = ["release_max_
 zeroize = "1"
 
 [features]
+console = ["rustkube-server-single/console"]
 # F-115: honor the `RK_TEST_EXPORT_PUBLISH_FAULT` publication fault hook of
 # `migrate export-snapshot`. Test builds only (enabled through the self
 # dev-dependency below); a shipped binary never reads the variable.
