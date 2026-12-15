@@ -1526,15 +1526,15 @@ async fn f340_ephemeral_container_is_not_rerun_after_a_power_cut() {
     drop(std::fs::remove_dir_all(&h.config.log_root));
 }
 
-/// F340-3 (audit2), F-340 r4 rule 1: after a power cut over the default
-/// layout the logs give only the attempt count and the published status is
-/// only a hint. A completed init container runs again in the new sandbox
-/// (attempt 1, nothing older in the runtime, so no `lastState`) and is
-/// never reported as a failure; a real prior failure keeps its published
-/// exit 1; a silent long-runner (last log line long ago) is reported as
-/// upstream reports a vanished running container (137 /
-/// `ContainerStatusUnknown` / [`MESSAGE_MISSING_WAS_RUNNING`], no times),
-/// never with an exit or a time taken from its log.
+/// F340-3 (audit2), F-340 r5 published-state matrix: after a power cut over
+/// the default layout (no durable container history: an uninitialized
+/// journal) the logs give only the attempt count. A published completed
+/// init container is held (never run again, never reported as a failure);
+/// a real prior failure keeps its published exit 1 and restarts; a silent
+/// long-runner (last log line long ago) is reported as upstream reports a
+/// vanished running container (137 / `ContainerStatusUnknown` /
+/// [`MESSAGE_MISSING_WAS_RUNNING`], no times) before it restarts, never
+/// with an exit or a time taken from its log.
 #[tokio::test(start_paused = true)]
 async fn f340_power_cut_history_comes_from_the_published_status_not_logs() {
     let mut cfg = config();
@@ -1631,11 +1631,16 @@ async fn f340_power_cut_history_comes_from_the_published_status_not_logs() {
     assert!(!init_failed, "completed init reported as a failure");
     let p = h.pod("web").expect("pod");
     let init = status_of(&p, "init").expect("init");
-    assert_eq!(init.restart_count, 1, "init ran again in the new sandbox");
+    assert!(
+        f340_starts(&h, "init").is_empty(),
+        "a published completed init ran again: {:?}",
+        h.rt.op_names()
+    );
+    assert_eq!(init.restart_count, 0, "the held init keeps its status");
     assert_eq!(
         init.state.terminated.as_ref().map(|t| t.exit_code),
         Some(0),
-        "init completed again"
+        "init stays completed"
     );
     // The crashing container runs again as a new attempt (never an old
     // one) and reports that attempt's exit.
