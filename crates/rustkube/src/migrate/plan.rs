@@ -70,6 +70,7 @@ use rk_wire::{DecodeOptions, FieldValidation};
 use serde_json::Value;
 
 use super::adopted_pv::{ADOPTED_PV_PREFIX, AdoptedPvRecord, is_adopted_local_path};
+use super::import_baseline::{self, BASELINE_COMPLETE_KEY, BASELINE_FORMAT, BASELINE_PREFIX};
 use super::source::{Source, SourceKv};
 
 /// `rustkube_server_single::authz::KEY_BOOTSTRAP_MARKER` (pinned by a test).
@@ -242,6 +243,9 @@ pub struct Report {
     /// RC16FA-11: adopted local-path PVs whose adoption record this import
     /// writes ([`super::adopted_pv`]; sorted).
     pub adopted_pv_records: Vec<String>,
+    /// ROLLBACK-RBAC-RESIDUE: import baseline records this import writes
+    /// ([`super::import_baseline`]).
+    pub import_baseline_records: u64,
 }
 
 /// The planned keyspace.
@@ -888,6 +892,10 @@ struct Planner {
     /// adoption records): its adopted PVs keep the records it carries, and
     /// none is minted from a PV it may have changed since its own import.
     rustkube_source: bool,
+    /// ROLLBACK-RBAC-RESIDUE: the source's own import baseline records by
+    /// record key, and its complete marker (a RustKube source carries them).
+    source_baseline: BTreeMap<Vec<u8>, SourceKv>,
+    source_baseline_complete: Option<SourceKv>,
 }
 
 impl Planner {
@@ -1086,6 +1094,9 @@ impl Planner {
                 });
         }
         self.note_value(d.transcoded);
+        if import_baseline::is_baselined(def.id, key) {
+            self.record_baseline(key, &d.value, (c, m, v));
+        }
         self.entries.push(entry(kv.key.clone(), d.value, c, m, v));
         self.report.builtin_objects += 1;
         let res = if def.group.is_empty() {
@@ -1122,6 +1133,28 @@ impl Planner {
         };
         self.entries.push(entry(key, value, c, m, v));
         self.report.adopted_pv_records.push(name.clone());
+    }
+
+    /// ROLLBACK-RBAC-RESIDUE: writes the import baseline record of the
+    /// object stored at `key` (as `value`, at `revs`) next to it. A RustKube
+    /// source carries the record it holds (its own import's original) and
+    /// mints none: an object it created or changed since is window state.
+    fn record_baseline(&mut self, key: &str, value: &[u8], revs: (Revision, Revision, u64)) {
+        let Some(rec) = import_baseline::record_key(key) else {
+            return;
+        };
+        let e = if self.rustkube_source {
+            let Some(kv) = self.source_baseline.get(rec.as_bytes()) else {
+                return;
+            };
+            let (c, m, v) = map_revs(kv, self.offset).unwrap_or(revs);
+            entry(kv.key.clone(), kv.value.clone(), c, m, v)
+        } else {
+            let (c, m, v) = revs;
+            entry(rec.into_bytes(), value.to_vec(), c, m, v)
+        };
+        self.entries.push(e);
+        self.report.import_baseline_records += 1;
     }
 
     /// Records the ClusterIP / NodePort reservations of an imported Service.
@@ -1461,6 +1494,8 @@ pub fn plan_with(src: &Source, local_node: Option<&str>, reissue_legacy_sa_token
         reissue_legacy_sa_tokens,
         source_adopted: BTreeMap::new(),
         rustkube_source: false,
+        source_baseline: BTreeMap::new(),
+        source_baseline_complete: None,
         report: Report {
             source_keys: u64::try_from(src.kvs.len()).unwrap_or(u64::MAX),
             revision_offset: offset,
@@ -1521,6 +1556,10 @@ pub fn plan_with(src: &Source, local_node: Option<&str>, reissue_legacy_sa_token
             p.markers.insert(kv.key.clone(), kv.clone());
         } else if let Some(name) = key.strip_prefix(ADOPTED_PV_PREFIX) {
             p.source_adopted.insert(name.to_owned(), kv.clone());
+        } else if key == BASELINE_COMPLETE_KEY {
+            p.source_baseline_complete = Some(kv.clone());
+        } else if key.starts_with(BASELINE_PREFIX) {
+            p.source_baseline.insert(kv.key.clone(), kv.clone());
         } else if let Some(reason) = static_skip(key) {
             p.skip(key, reason);
         } else if kv.lease != 0 {
@@ -1533,7 +1572,9 @@ pub fn plan_with(src: &Source, local_node: Option<&str>, reissue_legacy_sa_token
             rest.push((kv, key));
         }
     }
-    p.rustkube_source = !p.markers.is_empty() || !p.source_adopted.is_empty();
+    p.rustkube_source = !p.markers.is_empty()
+        || !p.source_adopted.is_empty()
+        || p.source_baseline_complete.is_some();
     for (kv, key) in rest {
         p.other(kv, key);
     }
@@ -1587,6 +1628,28 @@ fn seed_markers(p: &mut Planner, head: u64) {
     }
 }
 
+/// ROLLBACK-RBAC-RESIDUE: marks the import baseline complete. A RustKube
+/// source carries its own marker (none if it has none: its export refuses).
+fn seed_baseline_complete(p: &mut Planner, head: u64) {
+    let kv = if p.rustkube_source {
+        let Some(kv) = p.source_baseline_complete.take() else {
+            return;
+        };
+        let (c, m, v) =
+            map_revs(&kv, p.offset).unwrap_or((Revision(head), Revision(head), kv.version.max(1)));
+        entry(kv.key, kv.value, c, m, v)
+    } else {
+        entry(
+            BASELINE_COMPLETE_KEY.as_bytes().to_vec(),
+            BASELINE_FORMAT.to_vec(),
+            Revision(head),
+            Revision(head),
+            1,
+        )
+    };
+    p.entries.push(kv);
+}
+
 fn finish(mut p: Planner, src: &Source) -> Plan {
     let max_mod = p.entries.iter().map(|e| e.mod_rev.get()).max().unwrap_or(0);
     let head = src
@@ -1600,6 +1663,7 @@ fn finish(mut p: Planner, src: &Source) -> Plan {
         p.report.reservations += 1;
     }
     seed_markers(&mut p, head);
+    seed_baseline_complete(&mut p, head);
     p.entries.sort_by(|a, b| a.key.cmp(&b.key));
     p.entries.dedup_by(|a, b| a.key == b.key);
     p.report

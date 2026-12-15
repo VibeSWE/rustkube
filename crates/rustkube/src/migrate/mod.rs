@@ -44,6 +44,7 @@ pub mod export_convert;
 pub mod export_manifest;
 pub mod export_secrets;
 pub mod hpa;
+pub mod import_baseline;
 pub mod import_kms;
 pub mod plan;
 pub mod source;
@@ -733,6 +734,10 @@ fn outcome_json(file: &Path, data_dir: &Path, o: &Outcome, failed: Option<&Error
         .raw(
             "adopted_pv_records",
             &json::array(r.adopted_pv_records.iter().map(|n| json::string(n))),
+        )
+        .int(
+            "import_baseline_records",
+            i64::try_from(r.import_baseline_records).unwrap_or(i64::MAX),
         )
         .raw(
             "reissued_legacy_sa_tokens",
