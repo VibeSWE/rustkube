@@ -708,6 +708,15 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         drop(writeln!(err, "rustkube: {msg}"));
         return EXIT_REFUSED;
     }
+    // F-324 R9-2: one install-service or uninstall at a time, from the
+    // first read of the host to the last write.
+    let _lock = match crate::quiesce::lock() {
+        Ok(l) => l,
+        Err(msg) => {
+            drop(writeln!(err, "rustkube: {msg}"));
+            return EXIT_REFUSED;
+        }
+    };
     let unit_dir = a
         .unit_dir
         .clone()
