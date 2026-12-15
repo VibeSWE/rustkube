@@ -1765,16 +1765,29 @@ where
     // requests fail closed immediately and public probes (/healthz, /livez,
     // /readyz, /version and subpaths, including percent-encoded forms) skip
     // body collection completely.
-    let body = match shared
+    let pre_auth = match shared
         .pipeline
-        .authorize_request_with_method(raw_method, target, &identity)
+        .authorize_request_token(raw_method, target, &identity)
         .await
     {
-        Ok(PreBodyDecision::SkipBody) => {
+        Ok(tok) => tok,
+        Err(e) => {
+            let code = e.code();
+            let reason = e.status().message.clone();
+            return HandleOutcome {
+                response: full(error_response(accept.as_ref(), &e)),
+                identity: Some(identity),
+                status_code: code,
+                reason,
+            };
+        }
+    };
+    let body = match pre_auth.decision() {
+        PreBodyDecision::SkipBody => {
             drop(body);
             Bytes::new()
         }
-        Ok(PreBodyDecision::Allow) => {
+        PreBodyDecision::Allow => {
             match read_body(&parts.headers, body, shared.body_read_timeout).await {
                 Ok(b) => b,
                 Err(e) => {
@@ -1788,16 +1801,6 @@ where
                     };
                 }
             }
-        }
-        Err(e) => {
-            let code = e.code();
-            let reason = e.status().message.clone();
-            return HandleOutcome {
-                response: full(error_response(accept.as_ref(), &e)),
-                identity: Some(identity),
-                status_code: code,
-                reason,
-            };
         }
     };
     if repair_only {
@@ -1826,7 +1829,7 @@ where
     };
     match shared
         .pipeline
-        .handle_preauthorized_with_method_shared(raw_method, &rest)
+        .handle_with_preauth_shared(raw_method, &rest, &pre_auth)
         .await
     {
         RestReply::Response(r) => {
