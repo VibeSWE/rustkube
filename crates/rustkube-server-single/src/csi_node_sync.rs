@@ -310,7 +310,8 @@ fn node_write(
 /// registered driver claims, one two of them claim with different values,
 /// and an absent label (an admin may remove labels, F-321-A2-2; upstream
 /// never re-adds them) are left alone. Empty for a registration
-/// ([`Desired::labels_for`]): its patch carries its own keys only.
+/// ([`Desired::labels_for`]): its patch carries its own keys only. Planned
+/// again from every `Node` revision a restore is about to patch (R9-2).
 #[must_use]
 pub fn plan_label_restores(
     meta: &ObjectMeta,
