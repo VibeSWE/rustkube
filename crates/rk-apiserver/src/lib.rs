@@ -83,11 +83,17 @@ pub mod registry;
 pub mod rest;
 pub mod selector;
 pub mod server;
+pub(crate) mod server_trust;
 pub mod ssa;
 pub mod subresource;
 pub(crate) mod table;
 pub mod watch;
 pub mod webhook;
+
+#[cfg(test)]
+mod ca_leaf_tests;
+#[cfg(test)]
+mod test_cert;
 
 pub use admission::AdmissionPlugin;
 pub use aggregation::{

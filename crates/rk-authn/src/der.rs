@@ -94,6 +94,8 @@ pub(crate) const OID_EXT_KEY_USAGE: &[u8] = &[0x55, 0x1D, 0x25];
 pub(crate) const OID_EKU_SERVER_AUTH: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
 /// OID `1.3.6.1.5.5.7.3.2` (`id-kp-clientAuth`).
 pub(crate) const OID_EKU_CLIENT_AUTH: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02];
+/// OID `2.5.29.37.0` (`anyExtendedKeyUsage`).
+pub(crate) const OID_EKU_ANY: &[u8] = &[0x55, 0x1D, 0x25, 0x00];
 
 /// Maximum accepted DER input size (64 KiB) to bound parsing work.
 const MAX_DER_BYTES: usize = 64 * 1024;
@@ -671,16 +673,20 @@ fn skip_high_tag_number(bytes: &[u8]) -> AuthResult<&[u8]> {
 
 /// Compact bitflags extracted from X.509 v3 certificate extensions.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct CertFlags(u8);
+pub(crate) struct CertFlags(u16);
 
 impl CertFlags {
-    const IS_CA: u8 = 1 << 0;
-    const HAS_KEY_CERT_SIGN: u8 = 1 << 1;
-    const HAS_EKU_EXTENSION: u8 = 1 << 2;
-    const HAS_CLIENT_AUTH_EKU: u8 = 1 << 3;
-    const HAS_SERVER_AUTH_EKU: u8 = 1 << 4;
-    const HAS_KEY_USAGE_EXTENSION: u8 = 1 << 5;
-    const SAN_CRITICAL: u8 = 1 << 6;
+    const IS_CA: u16 = 1 << 0;
+    const HAS_KEY_CERT_SIGN: u16 = 1 << 1;
+    const HAS_EKU_EXTENSION: u16 = 1 << 2;
+    const HAS_CLIENT_AUTH_EKU: u16 = 1 << 3;
+    const HAS_SERVER_AUTH_EKU: u16 = 1 << 4;
+    const HAS_KEY_USAGE_EXTENSION: u16 = 1 << 5;
+    const SAN_CRITICAL: u16 = 1 << 6;
+    const HAS_ANY_EKU: u16 = 1 << 7;
+    /// An `ExtendedKeyUsage` purpose other than `clientAuth`, `serverAuth`
+    /// and `anyExtendedKeyUsage`.
+    const HAS_OTHER_EKU: u16 = 1 << 8;
 
     pub(crate) const fn is_ca(self) -> bool {
         (self.0 & Self::IS_CA) != 0
@@ -702,6 +708,12 @@ impl CertFlags {
     }
     pub(crate) const fn san_is_critical(self) -> bool {
         (self.0 & Self::SAN_CRITICAL) != 0
+    }
+    pub(crate) const fn has_any_eku(self) -> bool {
+        (self.0 & Self::HAS_ANY_EKU) != 0
+    }
+    pub(crate) const fn has_other_eku(self) -> bool {
+        (self.0 & Self::HAS_OTHER_EKU) != 0
     }
 }
 
@@ -798,6 +810,21 @@ impl ParsedCertificate {
     #[must_use]
     pub const fn has_server_auth_eku(&self) -> bool {
         self.flags.has_server_auth_eku()
+    }
+
+    /// Go `checkChainForKeyUsage` for one certificate and
+    /// `x509.ExtKeyUsageServerAuth`: `true` when the certificate lists no
+    /// extended key usage (no extension, or no purpose in it),
+    /// `anyExtendedKeyUsage`, or `id-kp-serverAuth`.
+    #[inline]
+    #[must_use]
+    pub const fn allows_server_auth(&self) -> bool {
+        let f = self.flags;
+        let listed = f.has_client_auth_eku()
+            || f.has_server_auth_eku()
+            || f.has_any_eku()
+            || f.has_other_eku();
+        !listed || f.has_any_eku() || f.has_server_auth_eku()
     }
 
     /// `true` when the `subjectAltName` extension is marked critical (Go
@@ -1277,6 +1304,10 @@ fn parse_eku(val: &[u8], flags: &mut CertFlags) -> AuthResult<()> {
             flags.0 |= CertFlags::HAS_CLIENT_AUTH_EKU;
         } else if oid == OID_EKU_SERVER_AUTH {
             flags.0 |= CertFlags::HAS_SERVER_AUTH_EKU;
+        } else if oid == OID_EKU_ANY {
+            flags.0 |= CertFlags::HAS_ANY_EKU;
+        } else {
+            flags.0 |= CertFlags::HAS_OTHER_EKU;
         }
     }
     Ok(())
