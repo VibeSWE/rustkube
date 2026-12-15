@@ -1679,3 +1679,22 @@ pub(crate) fn format_child_path(parent: &str, key: &str) -> String {
         format!("{parent}.{key}")
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schema_pattern_supports_unicode_age_and_segment_properties() {
+        let schema = CompiledSchema::from_json_str(
+            r#"{
+                "type": "object",
+                "properties": {
+                    "age": { "type": "string", "pattern": "^\\p{Age=6.0}+$" },
+                    "seg": { "type": "string", "pattern": "^\\p{Grapheme_Cluster_Break=Regional_Indicator}+$" }
+                }
+            }"#,
+        )
+        .expect("unicode-age and unicode-segment properties must compile for persisted CRD compatibility");
+        assert_eq!(schema.regexes.len(), 2);
+    }
+}

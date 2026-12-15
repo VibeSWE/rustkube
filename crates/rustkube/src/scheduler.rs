@@ -904,7 +904,10 @@ async fn run_async(cfg: &SchedulerCliConfig, out: &mut dyn Write, err: &mut dyn 
     };
     let (ev_tx, mut ev_rx) = mpsc::channel(EVENT_CAPACITY);
     let (live_tx, mut live_rx) = watch::channel(RunStats::default());
-    let sched = match Scheduler::new(client, cfg.scheduler_options()) {
+    let sched = match Scheduler::new(
+        rustkube_server_single::NodeClient::Remote(client),
+        cfg.scheduler_options(),
+    ) {
         Ok(s) => s.with_observer(ev_tx).with_live_stats(live_tx),
         Err(e) => return finish(cfg, &mut st, out, err, started, Some(e.to_string())),
     };

@@ -72,6 +72,9 @@ tokio = { workspace = true, features = ["io-util", "rt", "rt-multi-thread", "mac
 # `rustkube agent`'s API server balancer (F-153) probes every endpoint with a
 # TLS handshake verified against the pinned cluster CA.
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+# Compile out dead `tracing` call sites in `h2` / `hyper-util` in release builds
+# (no tracing subscriber is installed in `rustkube`).
+tracing = { version = "0.1", default-features = false, features = ["release_max_level_off"] }
 zeroize = "1"
 
 [features]
