@@ -311,8 +311,8 @@ fn import(
 
 /// F-320 audit2 R7-3: a `type: number` enum member and a stored value both
 /// spelled `9223372036854775809` (rc16 compared them as equal `u64`s; the
-/// enum now compiles as the float64 upstream decodes) move unchanged, listed
-/// as a finding. F-320 audit2 R7-1: an rc16 object whose
+/// enum and report now see the same float64 upstream decodes) move unchanged
+/// with no finding. F-320 audit2 R7-1: an rc16 object whose
 /// `additionalProperties: true` map holds nested data (which upstream request
 /// pruning would empty) moves unchanged too, with no finding.
 #[test]
@@ -344,7 +344,7 @@ fn f320_r7_stored_values_move_unchanged_in_both_modes() {
         },
     ];
     let findings = round_trip("persisted-f320-r7", &crds, &crs);
-    assert!(findings <= 1, "{findings}");
+    assert_eq!(findings, 0);
 }
 
 /// F-333-A2-R3-1: a `host: [1]` stored while `host` was
@@ -365,4 +365,75 @@ fn f333_r3_1_array_stored_under_a_removed_format_moves_unchanged() {
         spec: r#"{"host":[1]}"#,
     }];
     assert_eq!(round_trip("persisted-f333-r3-1", &crds, &crs), 1);
+}
+
+/// F-347 audit2 A2-1: Go writes the float64s ±1e20 in fixed point
+/// (`100000000000000000000`); sigs.k8s.io/json reads such a literal back as a
+/// float64 (`decode.go:928-941`). Stored under `type: number` they move
+/// unchanged in both modes, with zero skips, identical bytes and no finding.
+#[test]
+fn f347_a2_1_go_fixed_point_floats_move_unchanged() {
+    let crds = [StoredCrd {
+        plural: "floats",
+        kind: "Float",
+        spec_props: json!({"n": {"type": "number"}}),
+    }];
+    let crs = [
+        StoredCr {
+            plural: "floats",
+            kind: "Float",
+            name: "p1e20",
+            spec: r#"{"n":100000000000000000000}"#,
+        },
+        StoredCr {
+            plural: "floats",
+            kind: "Float",
+            name: "m1e20",
+            spec: r#"{"n":-100000000000000000000}"#,
+        },
+    ];
+    assert_eq!(round_trip("persisted-f347-1e20", &crds, &crs), 0);
+}
+
+/// F-347 audit2 A2-1: a `type: number` field whose default and enum are
+/// spelled `9223372036854775808` (2^63, a float64 to Go) and a stored value
+/// Go wrote as `9223372036854776000` (the same float64) move unchanged in
+/// both modes; to Go the value is the enum member, so there is no finding.
+#[test]
+fn f347_a2_1_two_pow_63_default_enum_and_go_spelling_move_unchanged() {
+    let crds = [StoredCrd {
+        plural: "pows",
+        kind: "Pow",
+        spec_props: json!({"q": {"type": "number",
+            "default": 9_223_372_036_854_775_808_u64,
+            "enum": [9_223_372_036_854_775_808_u64]}}),
+    }];
+    let crs = [StoredCr {
+        plural: "pows",
+        kind: "Pow",
+        name: "go",
+        spec: r#"{"q":9223372036854776000}"#,
+    }];
+    assert_eq!(round_trip("persisted-f347-2p63", &crds, &crs), 0);
+}
+
+/// A different float64 at the same magnitude is still a finding. A second
+/// enum checks that signed 64-bit integers do not get rounded via float64.
+#[test]
+fn f347_a2_1_distinct_enum_values_are_still_reported() {
+    let crds = [StoredCrd {
+        plural: "pows",
+        kind: "Pow",
+        spec_props: json!({
+            "q": {"type": "number", "enum": [9_223_372_036_854_775_808_u64]},
+            "i": {"type": "number", "enum": [9_007_199_254_740_993_i64]}
+        }),
+    }];
+    let crs = [StoredCr {
+        plural: "pows",
+        kind: "Pow",
+        name: "different",
+        spec: r#"{"q":9223372036854778000,"i":9007199254740992}"#,
+    }];
+    assert_eq!(round_trip("persisted-f347-different", &crds, &crs), 2);
 }
