@@ -65,6 +65,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use rk_api_coordination::Lease;
+use rk_api_coordination::heartbeat::RenewProgress;
 use rk_api_core::{Node, Pod, PodCondition, Taint, Toleration};
 use rk_api_meta::{MicroTime, Time};
 use rk_client_api::{GetOptions, NamespaceScope, RkClient, UpdateOptions};
@@ -484,8 +485,9 @@ struct Health {
     carried: Duration,
     heartbeat: Time,
     status: String,
-    /// Last observed Lease `spec.renewTime`.
-    renew: Option<MicroTime>,
+    /// Lease `spec.renewTime` progress (F-326 D37: the rule shared with the
+    /// scheduler's renewal gate and the server's fallback monitor).
+    renew: RenewProgress,
 }
 
 /// Age (capped at `grace`) of a pre-existing node's newest persisted
@@ -950,7 +952,7 @@ where
                 carried: self.seed_age(node, heartbeat, renew, grace),
                 heartbeat,
                 status: status.clone(),
-                renew,
+                renew: RenewProgress::new(renew),
             });
         if entry.heartbeat != heartbeat || entry.status != status {
             entry.probe = now;
@@ -958,14 +960,13 @@ where
             entry.heartbeat = heartbeat;
             entry.status = status;
         }
-        // Upstream: `savedLease == nil || savedLease.RenewTime.Before(
-        // observedLease.RenewTime)` refreshes the probe.
-        if let Some(r) = renew {
-            if entry.renew.is_none_or(|old| old < r) {
-                entry.probe = now;
-                entry.carried = Duration::ZERO;
-                entry.renew = Some(r);
-            }
+        // Upstream: `savedLease.RenewTime.Before(observedLease.RenewTime)`
+        // refreshes the probe. F-326 D37: [`RenewProgress`] also rejects
+        // invalid times and needs a second advancing sample without a
+        // baseline or after a backward clock step.
+        if entry.renew.observe(renew, true) {
+            entry.probe = now;
+            entry.carried = Duration::ZERO;
         }
         (
             now.saturating_duration_since(entry.probe)
@@ -1022,7 +1023,7 @@ where
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(node)
-            .and_then(|e| e.renew);
+            .and_then(|e| e.renew.high());
         let live: Kube<Lease> = match self
             .ctx
             .client

@@ -49,6 +49,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use rk_api_coordination::heartbeat::RenewProgress;
 use rk_api_core::{Node, Pod, Taint};
 use rk_api_meta::MicroTime;
 use rk_api_resource::{DeviceTaintRule, ResourceClaim, ResourceClaimTemplate, ResourceSlice};
@@ -796,16 +797,13 @@ struct HeartbeatObservation {
     ready_heartbeat: Option<rk_api_meta::Time>,
     /// `Ready.status`.
     ready_status: Option<String>,
-    /// Active `kube-node-lease` `spec.renewTime`: the newest renewal accepted
-    /// as a heartbeat, or the baseline of an inherited Lease (see
-    /// [`lease_renew_for`]) recorded on first sight WITHOUT crediting it, so
-    /// the replacement kubelet's next advancing renewal is recognized.
-    renew: Option<MicroTime>,
-    /// Pending backward-step candidate: a `renewTime` OLDER than `renew`
-    /// (the worker's clock stepped back, e.g. after running fast). It is not
-    /// a heartbeat by itself (an unchanged or single stale value must still
-    /// expire); a later renewal newer than it is promoted to `renew`.
-    backward: Option<MicroTime>,
+    /// `kube-node-lease` `spec.renewTime` progress (F-326 D37: the rule
+    /// shared with NodeLifecycle and the scheduler's renewal gate). The
+    /// value at first sight, possibly an inherited Lease's (the dead
+    /// predecessor's last renewal, see [`lease_renew_for`]), is the baseline
+    /// and never a renewal; a backward clock step needs a second advancing
+    /// renewal.
+    renew: RenewProgress,
     /// Monotonic time the current heartbeat was first observed.
     probe: Instant,
     /// Age carried into `probe` (the clamped persisted age on first sight).
@@ -831,8 +829,7 @@ impl HeartbeatObservation {
             uid: node.metadata.uid.clone(),
             ready_heartbeat: ready.map(|c| c.last_heartbeat_time),
             ready_status: ready.map(|c| c.status.clone()),
-            renew,
-            backward: None,
+            renew: RenewProgress::new(renew),
             probe: now,
             carried: persisted_heartbeat_age(node, credited, now_unix),
         }
@@ -843,48 +840,6 @@ impl HeartbeatObservation {
         self.probe = now;
         self.carried = Duration::ZERO;
     }
-
-    /// Observes Lease `renewTime` `r`; returns `true` when it is a renewal.
-    ///
-    /// - The first `r` seen of an `inherited` Lease is only recorded as the
-    ///   `renew` baseline, never a renewal (it may be the dead predecessor's
-    ///   last renewal); later advances past it are the replacement's.
-    /// - `r` newer than the active `renew` (or the first one seen of a Lease
-    ///   that is not inherited) is a normal forward renewal and clears any
-    ///   backward candidate.
-    /// - `r` equal to the active `renew` or to the candidate is a re-read of
-    ///   an unchanged Lease, never a renewal.
-    /// - `r` newer than a pending backward candidate is the second advancing
-    ///   renewal after a backward clock step: promoted to the active `renew`.
-    /// - Any other older `r` only (re)records the backward candidate, so an
-    ///   unchanged future `renewTime`, or a single backward value followed by
-    ///   no further renewal, still expires after `grace`.
-    fn observe_renew(&mut self, r: MicroTime, inherited: bool) -> bool {
-        match self.renew {
-            None if inherited => {
-                self.renew = Some(r);
-                false
-            }
-            // Not newer than the active renewal: only a value newer than a
-            // pending backward candidate is an advancing renewal.
-            Some(active) if r <= active => {
-                let promoted = r < active && self.backward.is_some_and(|c| r > c);
-                if promoted {
-                    self.renew = Some(r);
-                    self.backward = None;
-                } else if r < active {
-                    self.backward = Some(r);
-                }
-                promoted
-            }
-            // First renewal seen, or a normal forward renewal.
-            _ => {
-                self.renew = Some(r);
-                self.backward = None;
-                true
-            }
-        }
-    }
 }
 
 /// Monotonic per-Node heartbeat age for the `--no-controllers` fallback
@@ -893,7 +848,7 @@ impl HeartbeatObservation {
 /// Node incarnation (name + `metadata.uid`) seen for the first time is seeded
 /// with its persisted wall-clock heartbeat age clamped to `>= 0`; while its
 /// heartbeat (`Ready.lastHeartbeatTime` + `Ready.status`, or an advancing
-/// Lease `renewTime`, see [`HeartbeatObservation::observe_renew`]) is
+/// Lease `renewTime`, see [`RenewProgress`]) is
 /// unchanged the age then advances on the monotonic clock. A future-dated
 /// heartbeat therefore expires `grace` after it was first observed, not
 /// `grace` after its (possibly far-future) wall-clock timestamp, while a
@@ -945,7 +900,7 @@ impl HeartbeatTracker {
             entry.ready_status = ready_status.map(str::to_owned);
             entry.heartbeat(now);
         }
-        if renew.is_some_and(|r| entry.observe_renew(r, inherited)) {
+        if entry.renew.observe(renew, true) {
             entry.heartbeat(now);
         }
         now.saturating_duration_since(entry.probe)

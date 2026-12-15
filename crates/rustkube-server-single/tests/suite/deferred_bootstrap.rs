@@ -1894,26 +1894,32 @@ async fn d30_a_fresh_lease_read_at_startup_is_no_renewal() {
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        // A renewal: the Lease's renewTime changes (any change counts).
-        for _ in 0..20 {
-            let mut lease = remote
-                .get_typed::<LeaseObj>(
-                    &admin,
-                    NamespaceScope::namespaced("kube-node-lease"),
-                    "d30-w",
-                    &GetOptions::default(),
-                )
-                .await
-                .unwrap();
-            lease.0.spec.renew_time =
-                Some(rk_api_meta::MicroTime::from_unix(unix_now(), 500_000_000));
-            match remote
-                .update_typed(&admin, &lease, &UpdateOptions::default())
-                .await
-            {
-                Ok(_) => break,
-                Err(e) if e.is_conflict() => {}
-                Err(e) => panic!("{case}: renew the Lease: {e:?}"),
+        // Two advancing renewals, as a live kubelet writes them: after the
+        // backward step from a future renewTime the first is only a
+        // candidate (F-326 D37), the second is progress.
+        for step in 0..2 {
+            for _ in 0..20 {
+                let mut lease = remote
+                    .get_typed::<LeaseObj>(
+                        &admin,
+                        NamespaceScope::namespaced("kube-node-lease"),
+                        "d30-w",
+                        &GetOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+                lease.0.spec.renew_time = Some(rk_api_meta::MicroTime::from_unix(
+                    unix_now() + step,
+                    500_000_000,
+                ));
+                match remote
+                    .update_typed(&admin, &lease, &UpdateOptions::default())
+                    .await
+                {
+                    Ok(_) => break,
+                    Err(e) if e.is_conflict() => {}
+                    Err(e) => panic!("{case}: renew the Lease: {e:?}"),
+                }
             }
         }
         let deadline = Instant::now() + Duration::from_secs(20);

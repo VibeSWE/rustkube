@@ -52,6 +52,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
+use rk_api_coordination::heartbeat::RenewProgress;
 use rk_api_core::core_v1::Pod;
 use rk_api_meta::{Preconditions, Status};
 use rk_client_api::{
@@ -179,7 +180,7 @@ impl NodeGate {
 /// The namespace of the node Leases ([`SchedulerOptions::renewal_gate`]).
 const NODE_LEASE_NAMESPACE: &str = "kube-node-lease";
 
-/// F-326 r11/r12 (D29-D35): the scheduler-local renewal gate
+/// F-326 r11-r13 (D29-D37): the scheduler-local renewal gate
 /// ([`SchedulerOptions::renewal_gate`]).
 ///
 /// Each scheduler run (a standalone boot, every HA term) builds its own
@@ -191,17 +192,19 @@ const NODE_LEASE_NAMESPACE: &str = "kube-node-lease";
 /// already covers (a buffered initial `Added`, a superseded value) is
 /// dropped before anything else, also for names absent from it (D33).
 ///
-/// A held Node is released only when this scheduler observes a RENEWAL of
-/// its Lease: an event of a Lease owned by that Node's UID (or by no Node)
-/// carrying a present `renewTime` that differs from the baseline (D34). A
-/// cleared `renewTime`, a re-created Lease or a new Lease UID with the same
-/// time, an owner repair and a resourceVersion-only edit never qualify;
-/// the present time of a Lease owned by another Node becomes the baseline.
-/// Times are never compared with the clock: an imported or future
-/// timestamp releases nothing, and any change (also backward) counts, as
-/// the node-lifecycle controller treats any `renewTime` change as an
-/// observation. A Node status heartbeat releases nothing, and nothing
-/// outside this scheduler does.
+/// A held Node is released only when this scheduler observes heartbeat
+/// PROGRESS of its Lease, by the one rule NodeLifecycle and the server's
+/// fallback monitor also apply ([`RenewProgress`], D37): a valid
+/// `renewTime` of a Lease owned by that Node's UID (or by no Node) strictly
+/// beyond every value seen so far. Without a baseline (no Lease in the
+/// LIST) or after a backward jump, a value is only a candidate, and the
+/// next advancing sample releases. An epoch or cleared time, an older or
+/// restored value, a re-created Lease with a seen time, any sample of a
+/// Lease owned by another Node (the baseline is kept) and a
+/// resourceVersion-only edit never qualify (D34). Times are never compared
+/// with the clock: an imported or future timestamp releases nothing. A Node
+/// status heartbeat releases nothing, and nothing outside this scheduler
+/// does.
 ///
 /// A held Node stays in the scheduling snapshot (its labels and Pods count
 /// for every cluster-wide plugin: inter-Pod affinity, topology spread) but
@@ -235,8 +238,8 @@ struct RenewalGate {
     held: BTreeMap<String, RenewalHeld>,
     /// The held UID of each held Node name.
     uid_of: BTreeMap<String, String>,
-    /// D34: per Lease name, the `renewTime` a renewal must differ from.
-    baseline: BTreeMap<String, rk_api_meta::MicroTime>,
+    /// D37: per Lease name, its heartbeat progress since the LIST.
+    progress: BTreeMap<String, RenewProgress>,
     /// D33: node Lease revisions, sealed at the Lease LIST.
     revs: RvTracker,
 }
@@ -264,17 +267,16 @@ impl RenewalGate {
         held.last
     }
 
-    /// The UID this (revision-admitted) Lease version renews, if any. The
-    /// present time of a Lease owned by another Node becomes the baseline.
+    /// The UID this (revision-admitted) Lease version shows heartbeat
+    /// progress of ([`RenewProgress`]), if any.
     fn renewed(&mut self, lease: &LeaseObject) -> Option<String> {
         let name = &lease.0.metadata.name;
         let uid = self.uid_of.get(name)?;
-        let time = lease.0.spec.renew_time?;
-        if !lease_of_node(lease, uid) {
-            self.baseline.insert(name.clone(), time);
-            return None;
-        }
-        (self.baseline.get(name) != Some(&time)).then(|| uid.clone())
+        let eligible = lease_of_node(lease, uid);
+        let progress = self.progress.entry(name.clone()).or_default();
+        progress
+            .observe(lease.0.spec.renew_time, eligible)
+            .then(|| uid.clone())
     }
 }
 
@@ -2522,9 +2524,8 @@ impl<K: Clock> SchedulerCore<K> {
                 continue;
             }
             let _seeded = gate.revs.admit_upsert(&m.name, &m.uid, &m.resource_version);
-            if let Some(t) = l.0.spec.renew_time {
-                gate.baseline.insert(m.name.clone(), t);
-            }
+            gate.progress
+                .insert(m.name.clone(), RenewProgress::new(l.0.spec.renew_time));
         }
         gate.revs.seal(lease_list_rv);
         let mut admitted = Vec::new();

@@ -7,6 +7,7 @@
 //!   carries `API_VERSION` / `KIND` / `PLURAL` / `NAMESPACED` and `type_meta()`.
 //! * [`defaults`]: upstream `SetDefaults_*` ports for Lease
 //!   (idempotent; each rule mirrors a row of the generated `DEFAULTS` table).
+//! * [`heartbeat`]: the node-Lease heartbeat-progress rule (F-326 D37).
 //! * [`validation`]: upstream `Validate*` / `Validate*Update` ports for Lease,
 //!   returning `rk_api_meta::validation::ErrorList`.
 //!
@@ -25,6 +26,7 @@
 )]
 
 pub mod defaults;
+pub mod heartbeat;
 pub mod validation;
 #[rustfmt::skip]
 #[allow(
