@@ -452,7 +452,9 @@ impl Handles {
         let (root, rel) = self.locate(&pin.path)?;
         self.current(root)?;
         let Some(name) = rel.file_name() else {
-            return act_root(root, &pin.path, kind, op, || self.current(root));
+            return act_root(root, &pin.path, kind, op, || {
+                self.parent_current(root).map(drop)
+            });
         };
         let Kind::Dir(rfd, _) = &root.kind else {
             return Err(changed(&pin.path, "has no root directory"));
@@ -462,22 +464,24 @@ impl Handles {
         let name = Path::new(name);
         verify_entry(pin, pfd.as_fd(), name)?;
         match (kind, op) {
+            // R9-6: staged in its parent, then removed; the parent must
+            // still be where the root's handle reaches it.
             (EntryKind::Dir, Op::RemoveTree) => {
-                let child =
-                    open_dir(pfd.as_fd(), name, strict()).map_err(|e| below(&pin.path, e))?;
-                if ident(child.as_fd()).is_none_or(|now| !same_inode(&now, id)) {
-                    return Err(changed(&pin.path, "was replaced"));
-                }
-                let mut skipped = Vec::new();
-                super::remove_contents(child.as_fd(), &pin.path, &mut skipped)?;
-                if !skipped.is_empty() {
-                    return Err(kept(&pin.path, &skipped));
-                }
-                verify_entry(pin, pfd.as_fd(), name)?;
-                super::rmdir(pfd.as_fd(), name.as_os_str(), &pin.path)
+                let still_here = || {
+                    self.current(root)?;
+                    let again =
+                        open_dir(rfd.as_fd(), rel.parent().unwrap_or(Path::new("")), strict())
+                            .map_err(|e| below(&pin.path, e))?;
+                    if ident(again.as_fd()) == ident(pfd.as_fd()) {
+                        Ok(())
+                    } else {
+                        Err(changed(&pin.path, "has another parent directory"))
+                    }
+                };
+                super::remove_staged(pfd.as_fd(), name.as_os_str(), &pin.path, id, still_here)
             }
             (EntryKind::Dir, Op::Rmdir(within)) => {
-                rmdir_retry(pfd.as_fd(), name, &pin.path, within)
+                rmdir_retry(pfd.as_fd(), name, &pin.path, id, within)
             }
             (EntryKind::Dir, Op::InDir(f)) => {
                 let child =
@@ -685,23 +689,18 @@ fn act_root(
     path: &Path,
     kind: &EntryKind,
     op: Op<'_>,
-    current: impl Fn() -> Result<(), String>,
+    parent_current: impl Fn() -> Result<(), String>,
 ) -> Result<(), String> {
     let Some(parent) = &root.parent else {
         return Ok(());
     };
     match (&root.kind, kind, op) {
-        (Kind::Dir(fd, _), EntryKind::Dir, Op::RemoveTree) => {
-            let mut skipped = Vec::new();
-            super::remove_contents(fd.as_fd(), path, &mut skipped)?;
-            if !skipped.is_empty() {
-                return Err(kept(path, &skipped));
-            }
-            current()?;
-            super::rmdir(parent.as_fd(), &root.name, path)
+        // R9-6: staged in its held parent, then removed.
+        (Kind::Dir(_, id), EntryKind::Dir, Op::RemoveTree) => {
+            super::remove_staged(parent.as_fd(), &root.name, path, id, parent_current)
         }
-        (Kind::Dir(_, _), EntryKind::Dir, Op::Rmdir(within)) => {
-            rmdir_retry(parent.as_fd(), Path::new(&root.name), path, within)
+        (Kind::Dir(_, id), EntryKind::Dir, Op::Rmdir(within)) => {
+            rmdir_retry(parent.as_fd(), Path::new(&root.name), path, id, within)
         }
         (Kind::Dir(fd, _), EntryKind::Dir, Op::InDir(f)) => f(fd.as_fd()),
         (Kind::File(..), EntryKind::File, Op::RemoveTree | Op::Unlink) => {
@@ -711,23 +710,23 @@ fn act_root(
     }
 }
 
-fn kept(path: &Path, skipped: &[PathBuf]) -> String {
-    let names: Vec<String> = skipped.iter().map(|p| p.display().to_string()).collect();
-    format!(
-        "kept (a mount point below {}, never emptied): {}",
-        path.display(),
-        names.join(", ")
-    )
-}
-
+/// `rmdir` of `name` in `dir` (a cgroup), retrying `EBUSY` for `within`,
+/// and (R9-6) only while `name` is still the pinned directory `id`.
 fn rmdir_retry(
     dir: BorrowedFd<'_>,
     name: &Path,
     at: &Path,
+    id: &Ident,
     within: Duration,
 ) -> Result<(), String> {
     let deadline = Instant::now() + within;
     loop {
+        match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) if st.st_dev == id.dev && st.st_ino == id.ino => {}
+            Ok(_) => return Err(changed(at, "was replaced")),
+            Err(Errno::NOENT) => return Ok(()),
+            Err(e) => return Err(format!("stat {}: {e}", at.display())),
+        }
         match rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR) {
             Ok(()) | Err(Errno::NOENT) => return Ok(()),
             Err(Errno::BUSY) if Instant::now() < deadline => {

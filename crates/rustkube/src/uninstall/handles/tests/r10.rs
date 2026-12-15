@@ -192,3 +192,47 @@ fn r9_5_an_alias_replaced_after_the_pin_is_kept_an_unchanged_one_removed() {
     assert!(alias.symlink_metadata().is_err());
     assert!(layout.bin.is_file());
 }
+
+/// F-324 R9-6 proof hint: the parent rename and replacement of
+/// `r8_5_a_replaced_root_parent_keeps_both_trees`, at a barrier after the
+/// root's path check and right before its removal starts (test point
+/// `u6-stage`): the saved tree keeps its marker, the new tree stays, and
+/// the step reports the replacement; for a root and for a tree below one.
+/// On the r9 head (with only that test point added, DO-NOT-LAND) the
+/// saved tree is emptied through the old descriptor before the second
+/// check notices the move.
+#[test]
+fn r9_6_a_root_whose_parent_moves_before_its_removal_keeps_both_trees() {
+    for below_root in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("parent");
+        let root = parent.join("data");
+        let target = if below_root {
+            root.join("sub")
+        } else {
+            root.clone()
+        };
+        touch(&target.join("planned"));
+        let h = open(&[&root]);
+        let (p, saved) = (parent.clone(), tmp.path().join("saved"));
+        let hook = crate::testhook::set(move |at| {
+            if at == "u6-stage" && !saved.exists() {
+                std::fs::rename(&p, &saved).unwrap();
+                touch(&p.join("data/new"));
+            }
+        });
+        let r = act(&h, &[Step::RemoveTree(target.clone())]);
+        drop(hook);
+        let rel = target.strip_prefix(&parent).unwrap();
+        let old = tmp.path().join("saved").join(rel).join("planned").exists();
+        let new = root.join("new").exists();
+        assert!(
+            old && new,
+            "R9-6 DEFECT ({}): a tree whose parent was moved after its path check was emptied \
+             (saved tree kept: {old}, new tree kept: {new}, result {r:?})",
+            if below_root { "below a root" } else { "a root" }
+        );
+        let e = r.into_iter().next().unwrap().unwrap_err();
+        assert!(e.starts_with("skipped:"), "{e}");
+    }
+}
