@@ -126,8 +126,14 @@ const RETRY: Duration = Duration::from_secs(5);
 pub struct PeerNode {
     /// Node name.
     pub name: String,
-    /// `spec.podCIDR` (empty: not assigned yet).
+    /// Primary pod CIDR ([`crate::node_ipam::node_primary_pod_cidr`]; empty:
+    /// not assigned yet, or inconsistent fields).
     pub pod_cidr: String,
+    /// F-326 D6: every IPv4 range the Node names
+    /// ([`crate::node_ipam::node_ipv4_claims`]: each `spec.podCIDRs` entry
+    /// and `spec.podCIDR`, agreeing or not, masked). Collision checks only:
+    /// [`Self::pod_cidr`] stays the one routed range.
+    pub claims: Vec<Ipv4Cidr>,
     /// First IPv4 `InternalIP`.
     pub internal_ip: Option<Ipv4Addr>,
     /// [`ANNOTATION_VTEP_MAC`] as published.
@@ -151,7 +157,16 @@ impl PeerNode {
         let annotation = |k: &str| n.metadata.annotations.as_ref()?.get(k).cloned();
         Self {
             name: n.metadata.name.clone(),
-            pod_cidr: n.spec.pod_cidr.clone(),
+            // F-326 D2: the one primary rule (`spec.podCIDRs[0]`, else
+            // `spec.podCIDR`: an imported Node may carry the list alone);
+            // disagreeing fields give no range (the node controller
+            // reports them).
+            pod_cidr: crate::node_ipam::node_primary_pod_cidr(n)
+                .ok()
+                .flatten()
+                .unwrap_or_default()
+                .to_owned(),
+            claims: crate::node_ipam::node_ipv4_claims(n),
             internal_ip,
             vtep_mac: annotation(ANNOTATION_VTEP_MAC),
             backend: annotation(ANNOTATION_BACKEND),
@@ -172,7 +187,7 @@ pub struct Onlink {
 /// A peer's IPv4 pod CIDR and InternalIP, or a problem.
 fn peer_target(
     p: &PeerNode,
-    own_cidr: Option<Ipv4Cidr>,
+    own: &[Ipv4Cidr],
     policy: Option<NodeCidrPolicy>,
     claimed: &[(&str, Ipv4Cidr)],
     problems: &mut Vec<(String, String)>,
@@ -195,21 +210,24 @@ fn peer_target(
         ));
         return None;
     }
-    if let Some((other, _)) = claimed
+    if let Some((other, range)) = claimed
         .iter()
         .find(|(n, o)| *n != p.name && (o.contains_cidr(cidr) || cidr.contains_cidr(*o)))
     {
         problems.push((
             p.name.clone(),
             format!(
-                "peer node {} spec.podCIDR {cidr} overlaps peer node {other}'s: ambiguous \
-                 owner, not routed",
+                "peer node {} spec.podCIDR {cidr} overlaps peer node {other}'s range {range}: \
+                 ambiguous owner, not routed",
                 p.name
             ),
         ));
         return None;
     }
-    if own_cidr.is_some_and(|o| o.contains_cidr(cidr) || cidr.contains_cidr(o)) {
+    if own
+        .iter()
+        .any(|o| o.contains_cidr(cidr) || cidr.contains_cidr(*o))
+    {
         problems.push((
             p.name.clone(),
             format!(
@@ -291,14 +309,17 @@ pub fn pinned_block_problem(
     overlap_problem(node, own, peers)
 }
 
-/// Other Nodes whose podCIDR (valid or not) overlaps `own`.
+/// Other Nodes naming any IPv4 range (F-326 D6: [`PeerNode::claims`], a
+/// secondary entry, a disagreeing scalar or one with host bits included)
+/// that overlaps `own`.
 fn overlap_problem(node: &str, own: Ipv4Cidr, peers: &[PeerNode]) -> Option<String> {
     let others: Vec<&str> = peers
         .iter()
         .filter(|p| p.name != node)
         .filter(|p| {
-            parse_pod_cidr(&p.pod_cidr)
-                .is_some_and(|c| c.contains_cidr(own) || own.contains_cidr(c))
+            p.claims
+                .iter()
+                .any(|c| c.contains_cidr(own) || own.contains_cidr(*c))
         })
         .map(|p| p.name.as_str())
         .collect();

@@ -44,7 +44,7 @@
 //!   exponential backoff.
 
 use core::future::Future;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -90,7 +90,8 @@ pub use crate::authz::{
 use crate::bootstrap::{NamespaceObj, ServiceAccountObj, default_service_account};
 use crate::error::ServerError;
 use crate::log;
-use crate::node_ipam::SharedIpam;
+use crate::node_ipam::{Assignment, SharedIpam};
+use crate::node_queue::{NodeQueue, SelfWrites};
 use crate::store::{HaStoreHandle, ServerStore};
 
 /// Upstream node-lifecycle `TaintNodesByCondition`: pressure condition →
@@ -650,6 +651,103 @@ pub async fn clear_ready_node_not_ready_taint<C: RkClient>(
     false
 }
 
+/// `Ready` condition reason while the server withholds its own kubelet
+/// (F-326 D10).
+pub const REASON_KUBELET_WITHHELD: &str = "KubeletWithheld";
+
+/// F-326 D10: makes the server's own Node unschedulable the way upstream
+/// treats a Node whose kubelet stopped reporting: `Ready=Unknown` (reason
+/// [`REASON_KUBELET_WITHHELD`], message `why`) and the standard
+/// `node.kubernetes.io/unreachable:NoSchedule` taint, written before the
+/// scheduler starts. `spec.unschedulable` (an admin cordon) is never
+/// touched. From then on both health owners keep the taints consistent with
+/// `Ready=Unknown` as for any non-reporting kubelet (NodeLifecycle also
+/// adds `unreachable:NoExecute`; its evictions are graceful deletes that
+/// stay `Terminating` until a kubelet confirms them), and the kubelet's own
+/// `Ready=True`, once it runs, clears both.
+///
+/// `Ok(false)`: no such Node (a Node only appears through its kubelet).
+///
+/// # Errors
+/// A read or write failed (or kept conflicting).
+pub async fn mark_node_kubelet_withheld<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    node_name: &str,
+    why: &str,
+) -> Result<bool, rk_client_api::ClientError> {
+    let opts = GetOptions::default();
+    let get = || client.get_typed::<NodeObj>(ctx, NamespaceScope::Cluster, node_name, &opts);
+    let mut status_done = false;
+    for _ in 0..5 {
+        let mut node = match get().await {
+            Ok(n) => n,
+            Err(e) if e.is_not_found() => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if !status_done {
+            let now = rk_api_meta::Time::from_unix_seconds(unix_now());
+            if set_ready_withheld(&mut node.0, why, now) {
+                match client
+                    .update_status(ctx, &Typed(node.0), &UpdateOptions::default())
+                    .await
+                {
+                    Err(e) if e.is_conflict() => continue,
+                    Err(e) => return Err(e),
+                    Ok(_) => {}
+                }
+                status_done = true;
+                continue;
+            }
+            status_done = true;
+        }
+        if !add_no_schedule(&mut node.0, TAINT_UNREACHABLE) {
+            return Ok(true);
+        }
+        match client
+            .update_typed(ctx, &Typed(node.0), &UpdateOptions::default())
+            .await
+        {
+            Err(e) if e.is_conflict() => {}
+            Err(e) => return Err(e),
+            Ok(_) => return Ok(true),
+        }
+    }
+    Err(rk_client_api::ClientError::from_status(
+        rk_api_meta::Status::failure(
+            409,
+            rk_api_meta::status::reason::CONFLICT,
+            format!("node {node_name}: kept conflicting while marking its kubelet withheld"),
+        ),
+    ))
+}
+
+/// Sets `Ready=Unknown` / [`REASON_KUBELET_WITHHELD`]; `true` on change.
+fn set_ready_withheld(node: &mut Node, why: &str, now: rk_api_meta::Time) -> bool {
+    let conds = &mut node.status.conditions;
+    if let Some(c) = conds.iter_mut().find(|c| c.type_ == "Ready") {
+        if c.status == "Unknown" && c.reason == REASON_KUBELET_WITHHELD && c.message == why {
+            return false;
+        }
+        if c.status != "Unknown" {
+            c.last_transition_time = now;
+        }
+        c.status = "Unknown".to_owned();
+        c.reason = REASON_KUBELET_WITHHELD.to_owned();
+        c.message = why.to_owned();
+        return true;
+    }
+    conds.push(rk_api_core::NodeCondition {
+        type_: "Ready".to_owned(),
+        status: "Unknown".to_owned(),
+        reason: REASON_KUBELET_WITHHELD.to_owned(),
+        message: why.to_owned(),
+        last_transition_time: now,
+        ..rk_api_core::NodeCondition::default()
+    });
+    true
+}
+
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -975,8 +1073,9 @@ enum TaintPass {
     Server { reachable: bool },
 }
 
-/// `initial`: the startup pass that runs before `rk-scheduler` and the
-/// controller manager start.
+/// `initial`: the worker is still behind its startup health barrier
+/// ([`TaintPass::Barrier`]).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn reconcile_node<C: RkClient>(
     client: &C,
@@ -989,12 +1088,85 @@ async fn reconcile_node<C: RkClient>(
     health: NodeHealthOwner,
     initial: bool,
 ) -> bool {
+    Box::pin(reconcile_node_outcome(
+        client,
+        ctx,
+        tracker,
+        node_name,
+        local_node_name,
+        ipam,
+        lease_grace,
+        health,
+        initial,
+        &mut Vec::new(),
+    ))
+    .await
+    .0 != Reconciled::Retry
+}
+
+/// What one reconcile of a Node left to do ([`NodeQueue`] keys on it).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Reconciled {
+    /// Nothing for now.
+    Done,
+    /// It needs a block and none is free: requeued when one may be.
+    Waiting,
+    /// Failed: retried after the Node's own backoff.
+    Retry,
+    /// The Node is gone: its retry state is dropped (a pin is untouched).
+    Gone,
+}
+
+/// F-326 D26: what one pass established about a joined worker's health
+/// barrier, judged on the Node version it read or its write returned.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Safety {
+    /// No health pass ran (NodeLifecycle owns the worker's taints).
+    Unchecked,
+    /// Neither tainted nor proven live (a failed or reverted write).
+    Unsafe,
+    /// It carries an `unreachable` or `not-ready` `NoSchedule` taint.
+    Tainted,
+    /// A fresh heartbeat and `Ready=True`: a live kubelet.
+    Live,
+}
+
+/// [`Safety`] of `node` after a pass of `pass`.
+fn barrier_safety(node: &Node, pass: TaintPass) -> Safety {
+    let (TaintPass::Barrier { reachable } | TaintPass::Server { reachable }) = pass else {
+        return Safety::Unchecked;
+    };
+    if has_no_schedule(node, TAINT_UNREACHABLE) || has_no_schedule(node, TAINT_NOT_READY) {
+        Safety::Tainted
+    } else if barrier_taint(node, reachable).is_none() {
+        Safety::Live
+    } else {
+        Safety::Unsafe
+    }
+}
+
+/// [`reconcile_node`] reporting what is left to do, and what the pass
+/// established about the worker's health barrier.
+#[allow(clippy::too_many_arguments)]
+async fn reconcile_node_outcome<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    tracker: &HeartbeatTracker,
+    node_name: &str,
+    local_node_name: &str,
+    ipam: &SharedIpam,
+    lease_grace: LeaseGrace,
+    health: NodeHealthOwner,
+    barrier: bool,
+    wrote: &mut Vec<String>,
+) -> (Reconciled, Safety) {
     // A joined worker whose newest valid Lease AND Ready heartbeat expired
     // (powered off, partitioned) is `unreachable`. With NodeLifecycle owning
-    // node health only the startup barrier checks it here: a worker that died
-    // while the control plane was down must not be schedulable for a fresh
-    // grace period after a restart.
-    let check_grace = if health == NodeHealthOwner::Server || initial {
+    // node health only the startup barrier checks it here (D26: on every
+    // pass until the worker is safe): a worker that died while the control
+    // plane was down must not be schedulable for a fresh grace period after
+    // a restart.
+    let check_grace = if health == NodeHealthOwner::Server || barrier {
         lease_grace.filter(|_| node_name != local_node_name)
     } else {
         None
@@ -1015,7 +1187,7 @@ async fn reconcile_node<C: RkClient>(
     // freshness and the CURRENT `Ready` condition (the startup barrier never
     // trusts a fresh heartbeat alone: a Lease renewed after this pass marked
     // the worker `Ready=Unknown` keeps it tainted until `Ready=True`).
-    let spec_ok = Box::pin(reconcile_node_spec(
+    let (spec, safety) = Box::pin(reconcile_node_spec_outcome(
         client,
         ctx,
         tracker,
@@ -1025,9 +1197,15 @@ async fn reconcile_node<C: RkClient>(
         lease_grace.is_some(),
         health,
         check_grace,
+        wrote,
     ))
     .await;
-    status_ok && spec_ok
+    let outcome = match spec {
+        Reconciled::Gone => Reconciled::Gone,
+        _ if !status_ok => Reconciled::Retry,
+        other => other,
+    };
+    (outcome, safety)
 }
 
 /// Upstream `NodeLifecycleController.tryUpdateNodeHealth`: once a worker's
@@ -1079,9 +1257,10 @@ async fn mark_node_status_unknown_if_stale<C: RkClient>(
     StaleStatusResult::Failed
 }
 
-/// Applies one spec reconciliation pass (`podCIDR` = `assign` when unset,
-/// abandoned-node cordon, and condition taints for `pass`) to `node`;
-/// returns `true` on change.
+/// Applies one spec reconciliation pass (`podCIDR` / `podCIDRs` = `assign`
+/// when BOTH are unset, abandoned-node cordon, and condition taints for
+/// `pass`) to `node`; returns `true` on change. F-326 D2: an existing
+/// `spec.podCIDRs` list (immutable once set) is never rewritten.
 fn apply_node_spec_pass(
     node: &mut Node,
     assign: Option<&str>,
@@ -1089,7 +1268,9 @@ fn apply_node_spec_pass(
     pass: TaintPass,
 ) -> bool {
     let mut changed = false;
-    if let Some(cidr) = assign.filter(|_| node.spec.pod_cidr.is_empty()) {
+    if let Some(cidr) =
+        assign.filter(|_| node.spec.pod_cidr.is_empty() && node.spec.pod_cidrs.is_empty())
+    {
         node.spec.pod_cidr = cidr.to_owned();
         node.spec.pod_cidrs = vec![cidr.to_owned()];
         changed = true;
@@ -1167,6 +1348,7 @@ fn barrier_taint(node: &Node, reachable: bool) -> Option<&'static str> {
 /// the current `Ready` condition on every `409 Conflict` retry whenever
 /// `check_grace` is `Some` (with [`NodeHealthOwner::NodeLifecycle`]: the
 /// startup barrier, [`TaintPass::Barrier`]).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn reconcile_node_spec<C: RkClient>(
     client: &C,
@@ -1179,12 +1361,46 @@ async fn reconcile_node_spec<C: RkClient>(
     health: NodeHealthOwner,
     check_grace: Option<Duration>,
 ) -> bool {
+    Box::pin(reconcile_node_spec_outcome(
+        client,
+        ctx,
+        tracker,
+        node_name,
+        local_node_name,
+        ipam,
+        agent_join,
+        health,
+        check_grace,
+        &mut Vec::new(),
+    ))
+    .await
+    .0 != Reconciled::Retry
+}
+
+/// [`reconcile_node_spec`] reporting what is left to do, and the
+/// [`Safety`] of the Node version its health pass read or wrote (D26: the
+/// returned taint state, not the write's success). D32: the
+/// `resourceVersion` each of its successful Node writes (fence, assignment,
+/// spec pass) returned is pushed to `wrote`.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn reconcile_node_spec_outcome<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    tracker: &HeartbeatTracker,
+    node_name: &str,
+    local_node_name: &str,
+    ipam: &SharedIpam,
+    agent_join: bool,
+    health: NodeHealthOwner,
+    check_grace: Option<Duration>,
+    wrote: &mut Vec<String>,
+) -> (Reconciled, Safety) {
     let is_local = node_name == local_node_name;
     // Agent-join mode: every Node is a live cluster member (a joined
     // `rustkube agent` reports its own Ready condition and podCIDR).
     let is_member = is_local || agent_join;
     for _ in 0..5 {
-        let Ok(mut node) = client
+        let mut node = match client
             .get_typed::<NodeObj>(
                 ctx,
                 NamespaceScope::Cluster,
@@ -1192,14 +1408,43 @@ async fn reconcile_node_spec<C: RkClient>(
                 &GetOptions::default(),
             )
             .await
-        else {
-            return false;
+        {
+            Ok(node) => node,
+            // D23: a confirmed deletion ends this key (a pin is untouched).
+            Err(e) if e.is_not_found() => return (Reconciled::Gone, Safety::Unsafe),
+            Err(_) => return (Reconciled::Retry, Safety::Unsafe),
         };
+        // F-326 D3/D4/D8: a member Node naming no range gets a block
+        // computed, under the allocator's exclusive turn, from ONE fresh
+        // snapshot of every Node (plus the outstanding writes and the
+        // pinned block of the server's own kubelet), and is written from
+        // that same snapshot under its resourceVersion; the turn is held
+        // until the write's outcome is recorded. A conflict frees the block
+        // and recomputes from a new snapshot. D9/D13/D14: an ambiguous
+        // outcome keeps the block and the Node is never written again
+        // until the old write is settled: by a snapshot, or by a fence
+        // (an update naming no range, preconditioned on the old write's
+        // resourceVersion), after which it is recomputed afresh.
+        let needs_block =
+            |n: &Node| is_member && n.spec.pod_cidr.is_empty() && n.spec.pod_cidrs.is_empty();
+        let mut turn = None;
+        if needs_block(&node.0) {
+            let mut guard = ipam.begin_allocation().await;
+            let Ok(snapshot) = guard.refresh(client, ctx).await else {
+                return (Reconciled::Retry, Safety::Unsafe);
+            };
+            let Some(current) = snapshot.into_iter().find(|n| n.metadata.name == node_name) else {
+                // Deleted since the GET.
+                return (Reconciled::Gone, Safety::Unsafe);
+            };
+            node.0 = current;
+            turn = Some(guard);
+        }
 
         let reachable = match check_grace {
             Some(grace) => match heartbeat_fresh(client, ctx, tracker, &node.0, grace).await {
                 Some(fresh) => fresh,
-                None => return false,
+                None => return (Reconciled::Retry, Safety::Unsafe),
             },
             None => true,
         };
@@ -1209,31 +1454,111 @@ async fn reconcile_node_spec<C: RkClient>(
             (NodeHealthOwner::NodeLifecycle, None) => TaintPass::None,
         };
 
-        // Node IPAM: a member Node keeps a `spec.podCIDR` it already has
-        // (recorded so the block is never handed out again) or gets the
-        // lowest free block.
-        let assign = if !is_member {
-            None
-        } else if node.0.spec.pod_cidr.is_empty() {
-            ipam.allocate(node_name)
-        } else {
-            let _seen = ipam.with(|a| a.observe(node_name, &node.0.spec.pod_cidr));
-            None
+        // A Node that names any range keeps it (never rewritten, even when
+        // its fields disagree: the snapshot reports that); its other spec
+        // passes still apply.
+        let target_rv = node.0.metadata.resource_version.clone();
+        let decision = match turn.as_mut() {
+            Some(guard) if needs_block(&node.0) => Some(guard.allocate(node_name, &target_rv)),
+            _ => None,
         };
-        if !apply_node_spec_pass(&mut node.0, assign.as_deref(), is_member, pass) {
-            return true;
+        if let (Some(Assignment::Fence(fenced_rv)), Some(guard)) = (&decision, turn.as_mut()) {
+            let current = node
+                .0
+                .metadata
+                .annotations
+                .as_ref()
+                .and_then(|m| m.get(crate::node_ipam::FENCE_ANNOTATION))
+                .map(String::as_str);
+            let value = guard.fence_value(fenced_rv, current);
+            let fence = crate::node_ipam::fence_node(node.0.clone(), fenced_rv, value);
+            let fenced = client
+                .update_typed(ctx, &Typed(fence), &UpdateOptions::default())
+                .await;
+            match fenced {
+                // D19: settled only on evidence (a newer resourceVersion);
+                // an elided or reverted update keeps the write pending (a
+                // snapshot settles it) and the Node backs off.
+                Ok(n) => {
+                    wrote.push(n.0.metadata.resource_version.clone());
+                    if guard.fenced(node_name, fenced_rv, &n.0.metadata.resource_version) {
+                        continue;
+                    }
+                    return (Reconciled::Retry, Safety::Unsafe);
+                }
+                // Changed since: the old write committed (the Node names a
+                // range) or never will; the next snapshot settles it.
+                Err(e) if e.is_conflict() => continue,
+                // Refused or ambiguous: the block stays held for this Node.
+                Err(_) => return (Reconciled::Retry, Safety::Unsafe),
+            }
         }
-        match client
+        let assign = match &decision {
+            Some(Assignment::Write(cidr)) => Some(cidr.as_str()),
+            _ => None,
+        };
+        // D23: a Node with no free block waits for one (requeued when a
+        // block may have been freed); its other spec passes still apply.
+        let done = if matches!(decision, Some(Assignment::Unavailable)) {
+            Reconciled::Waiting
+        } else {
+            Reconciled::Done
+        };
+        if !apply_node_spec_pass(&mut node.0, assign, is_member, pass) {
+            return (done, barrier_safety(&node.0, pass));
+        }
+        let written = client
             .update_typed(ctx, &Typed(node.0), &UpdateOptions::default())
-            .await
-        {
+            .await;
+        // D27: an assignment settles only on evidence (a newer Node naming
+        // the block); an elided one applied nothing and is retried with
+        // backoff, one that committed something else is recomputed from a
+        // fresh snapshot. Either way its block is freed now.
+        let outcome = assign.map(|cidr| {
+            crate::node_ipam::WriteOutcome::of_assignment(
+                written.as_ref().map(|n| &n.0),
+                &target_rv,
+                cidr,
+            )
+        });
+        if let (Some(guard), Some(outcome)) = (turn.as_mut(), outcome) {
+            guard.record_outcome(node_name, outcome);
+        }
+        let unapplied = outcome == Some(crate::node_ipam::WriteOutcome::Rejected);
+        drop(turn);
+        if let Ok(n) = &written {
+            wrote.push(n.0.metadata.resource_version.clone());
+        }
+        match written {
             Err(e) if e.is_conflict() => {}
-            Ok(_) => return true,
-            Err(_) => return false,
+            Ok(n) if unapplied => {
+                // D27: an elided assignment applied nothing; D32: one that
+                // advanced but left the Node naming no range is a failure
+                // too (backoff). One that committed something else is
+                // recomputed from a fresh snapshot.
+                let empty = n.0.spec.pod_cidr.is_empty() && n.0.spec.pod_cidrs.is_empty();
+                if empty
+                    || !crate::node_ipam::fence_committed(
+                        &target_rv,
+                        &n.0.metadata.resource_version,
+                    )
+                {
+                    return (Reconciled::Retry, barrier_safety(&n.0, pass));
+                }
+            }
+            Ok(n) => return (done, barrier_safety(&n.0, pass)),
+            Err(e) if e.is_not_found() => return (Reconciled::Gone, Safety::Unsafe),
+            Err(_) => return (Reconciled::Retry, Safety::Unsafe),
         }
     }
-    false
+    (Reconciled::Retry, Safety::Unsafe)
 }
+
+/// The node controller's periodic pass: every Node naming no range is
+/// queued again ([`NodeQueue::wake_waiters`]; one in backoff keeps its
+/// deadline), and so is every Node whose retry deadline passed untaken
+/// ([`NodeQueue::requeue_overdue`]).
+const NODE_RESYNC_PERIOD: Duration = Duration::from_secs(30);
 
 /// Node names one Node informer event queues for reconciliation. A deletion
 /// queues nothing and forgets ONLY the deleted incarnation's
@@ -1250,12 +1575,57 @@ fn node_event_names(tracker: &HeartbeatTracker, ev: &InformerEvent<NodeObj>) -> 
     }
 }
 
-/// Frees a deleted Node's pod CIDR block unless a Node of that name
-/// (a re-registration) is already back in `nodes`.
-fn release_deleted_node(nodes: &[Arc<NodeObj>], ipam: &SharedIpam, name: &str) {
-    if !nodes.iter().any(|n| n.0.metadata.name == name) {
-        ipam.with(|a| a.release(name));
+impl SelfWrites {
+    /// D32: `true` when `ev` carries a revision this controller wrote
+    /// ([`SelfWrites::is_own`]); a deletion forgets the Node's revisions.
+    fn is_own_event(&mut self, ev: &InformerEvent<NodeObj>) -> bool {
+        match ev {
+            InformerEvent::Added(n)
+            | InformerEvent::Resync(n)
+            | InformerEvent::Modified { new: n, .. } => {
+                self.is_own(&n.0.metadata.name, &n.0.metadata.resource_version)
+            }
+            InformerEvent::Deleted(n) => {
+                self.forget(&n.0.metadata.name);
+                false
+            }
+        }
     }
+}
+
+/// One spec reconcile of `node_name` as the node controller runs it (agent
+/// join on, no local Node): for the HA fencing tests in
+/// `lease_fence`.
+#[cfg(test)]
+pub(crate) async fn reconcile_spec_for_test<C: RkClient>(
+    client: &C,
+    node_name: &str,
+    ipam: &SharedIpam,
+) -> bool {
+    let ctx = RequestContext::new(node_controller_identity());
+    Box::pin(reconcile_node_spec(
+        client,
+        &ctx,
+        &HeartbeatTracker::default(),
+        node_name,
+        "",
+        ipam,
+        true,
+        NodeHealthOwner::NodeLifecycle,
+        None,
+    ))
+    .await
+}
+
+/// F-326 (d) + D8 + B2: REPORTS the overlap and inconsistency problems of
+/// the synced informer store after a batch, so a range a third party wrote
+/// after an allocation's snapshot is reported on the Nodes involved.
+/// Informer delivery never changes the allocator (no occupancy, no
+/// release): every allocation LISTs afresh under its exclusive turn
+/// ([`crate::node_ipam::AllocationGuard::refresh`]).
+fn report_ipam(ipam: &SharedIpam, nodes: &[Arc<NodeObj>]) {
+    let nodes: Vec<&Node> = nodes.iter().map(|n| &n.0).collect();
+    ipam.with(|a| a.report_snapshot(&nodes));
 }
 
 /// Logs and posts (best effort) the queued Node IPAM problems as Warning
@@ -1368,6 +1738,18 @@ pub async fn run_node_controller_with_ready<C>(
 /// With [`NodeHealthOwner::Server`] a worker's heartbeat age advances on the
 /// monotonic clock while its heartbeat is unchanged (`HeartbeatTracker`),
 /// so a future-dated heartbeat cannot keep a dead worker schedulable.
+///
+/// F-326 D26: with `lease_grace` (agent join), every worker found at
+/// startup (every Node but `local_node_name`) stays behind its health
+/// barrier until a pass establishes it is safe on the version it read or
+/// wrote back ([`Safety`]): tainted `unreachable` / `not-ready`
+/// `NoSchedule`, or a fresh heartbeat with `Ready=True`, or gone. Until then
+/// each pass applies [`TaintPass::Barrier`] (or the server's own taint
+/// pass) and an unsafe outcome is retried through the work queue, whatever
+/// the IPAM outcome; other Nodes and the allocation queue proceed. This
+/// gates no scheduling: each scheduler run holds the Nodes it listed until
+/// it observes their Lease renewals itself (F-326 r11,
+/// `rk_scheduler::RenewalGateOptions`).
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 pub async fn run_node_controller_with_join<C>(
     client: C,
@@ -1456,57 +1838,52 @@ pub async fn run_node_controller_with_join<C>(
     }
 
     let tracker = HeartbeatTracker::default();
-    let mut init_ok = true;
-    // Node IPAM: record every member Node's existing `spec.podCIDR` (oldest
-    // first) before assigning any block.
-    let mut members = node_inf.lister().snapshot().list_all();
-    members.retain(|n| lease_grace.is_some() || n.0.metadata.name == local_node_name);
-    members.sort_by(|a, b| {
-        a.0.metadata
-            .creation_timestamp
-            .cmp(&b.0.metadata.creation_timestamp)
-            .then_with(|| a.0.metadata.name.cmp(&b.0.metadata.name))
-    });
-    ipam.with(|a| {
-        for n in &members {
-            if !n.0.spec.pod_cidr.is_empty() {
-                let _seen = a.observe(&n.0.metadata.name, &n.0.spec.pod_cidr);
-            }
-        }
-    });
-    for node in node_inf.lister().snapshot().list_all() {
-        if !reconcile_node(
-            &client,
-            &ctx,
-            &tracker,
-            &node.0.metadata.name,
-            &local_node_name,
-            &ipam,
-            lease_grace,
-            health,
-            true,
-        )
-        .await
-        {
+    // F-326 D3/D4: the first pass starts from ONE fresh snapshot of every
+    // Node (members or not: every named range is occupied).
+    let listed = {
+        let mut turn = ipam.begin_allocation().await;
+        turn.refresh(&client, &ctx).await
+    };
+    let names: Vec<String> = match listed {
+        Ok(nodes) => nodes.into_iter().map(|n| n.metadata.name).collect(),
+        Err(e) => {
             log::error(
                 "node-controller",
-                "reconcile_failed",
-                format!(
-                    "phase=initial node={}",
-                    log::quote_value(&node.0.metadata.name)
-                ),
+                "start_failed",
+                format!("error={}", log::quote_value(&format!("list nodes: {e}"))),
             );
-            init_ok = false;
+            if let Some(tx) = initial_reconcile_tx.take() {
+                let _sent = tx.send(false);
+            }
+            handle.shutdown_and_join().await;
+            return;
+        }
+    };
+    // F-326 D21-D24: every Node is reconciled through ONE per-Node queue
+    // ([`NodeQueue`]), the first pass included: a failure is retried after
+    // that Node's own backoff and never stops the controller. The startup
+    // signal (`initial_reconcile_tx`) is sent once the first pass processed
+    // every listed Node (done, waiting for a block, or queued for a
+    // retry). D26: a worker whose barrier is not yet safe is retried until
+    // it is safe or gone.
+    let mut held: BTreeSet<String> = match lease_grace {
+        Some(_) => names
+            .iter()
+            .filter(|n| **n != local_node_name)
+            .cloned()
+            .collect(),
+        None => BTreeSet::new(),
+    };
+    let mut queue = NodeQueue::new();
+    // D32: this controller's own Node writes coming back as events.
+    let mut own_writes = SelfWrites::default();
+    let mut first_pass: BTreeSet<String> = names.iter().cloned().collect();
+    queue.enqueue_all(names);
+    if first_pass.is_empty() {
+        if let Some(tx) = initial_reconcile_tx.take() {
+            let _sent = tx.send(true);
         }
     }
-    if let Some(tx) = initial_reconcile_tx.take() {
-        let _sent = tx.send(init_ok);
-    }
-    if !init_ok {
-        handle.shutdown_and_join().await;
-        return;
-    }
-    post_ipam_reports(&client, &ctx, &ipam).await;
     log::info(
         "node-controller",
         "started",
@@ -1518,48 +1895,118 @@ pub async fn run_node_controller_with_join<C>(
     });
     let mut monitor = tokio::time::interval(monitor_period);
     monitor.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut resync = tokio::time::interval(NODE_RESYNC_PERIOD);
+    resync.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let lacking = |inf: &rk_informer::SharedIndexInformer<NodeObj>| -> Vec<String> {
+        inf.lister()
+            .snapshot()
+            .list_all()
+            .into_iter()
+            .filter(|n| n.0.spec.pod_cidr.is_empty() && n.0.spec.pod_cidrs.is_empty())
+            .map(|n| n.0.metadata.name.clone())
+            .collect()
+    };
     loop {
-        let names = tokio::select! {
+        tokio::select! {
             () = shutdown.cancelled() => break,
             Some(ev) = node_sub.recv() => {
-                if let InformerEvent::Deleted(n) = &ev {
-                    release_deleted_node(&node_inf.lister().snapshot().list_all(), &ipam, &n.0.metadata.name);
+                let deleted = matches!(ev, InformerEvent::Deleted(_));
+                // D32: an event carrying exactly a revision this controller
+                // wrote neither runs the Node now nor clears its backoff;
+                // every other event queues it (upstream `Add`).
+                if !own_writes.is_own_event(&ev) {
+                    queue.enqueue_all(node_event_names(&tracker, &ev));
                 }
-                node_event_names(&tracker, &ev)
+                if deleted {
+                    // D23: a deletion may free a block.
+                    queue.wake_waiters(lacking(&node_inf));
+                }
+                continue;
             }
-            _ = monitor.tick(), if lease_grace.is_some() && health == NodeHealthOwner::Server => node_inf
-                .lister()
-                .snapshot()
-                .list_all()
-                .into_iter()
-                .map(|n| n.0.metadata.name.clone())
-                .filter(|n| *n != local_node_name)
-                .collect(),
-            else => break,
-        };
-        for name in names {
-            if !reconcile_node(
-                &client,
-                &ctx,
-                &tracker,
-                &name,
-                &local_node_name,
-                &ipam,
-                lease_grace,
-                health,
-                false,
-            )
-            .await
-            {
-                log::warn(
-                    "node-controller",
-                    "reconcile_failed",
-                    format!("node={}", log::quote_value(&name)),
+            _ = monitor.tick(), if lease_grace.is_some() && health == NodeHealthOwner::Server => {
+                queue.enqueue_all(
+                    node_inf
+                        .lister()
+                        .snapshot()
+                        .list_all()
+                        .into_iter()
+                        .map(|n| n.0.metadata.name.clone())
+                        .filter(|n| *n != local_node_name),
                 );
+                continue;
             }
+            _ = resync.tick() => {
+                queue.wake_waiters(lacking(&node_inf));
+                queue.requeue_overdue();
+                continue;
+            }
+            // A block freed outside a Node event (a refused or fenced
+            // write, a released pin, a settled snapshot).
+            () = ipam.released() => {
+                queue.wake_waiters(lacking(&node_inf));
+                continue;
+            }
+            Some(item) = queue.next() => {
+                let name: String = item.clone();
+                let first = first_pass.remove(&name);
+                let behind = held.contains(&name);
+                let mut wrote = Vec::new();
+                let (outcome, safety) = Box::pin(reconcile_node_outcome(
+                    &client,
+                    &ctx,
+                    &tracker,
+                    &name,
+                    &local_node_name,
+                    &ipam,
+                    lease_grace,
+                    health,
+                    behind,
+                    &mut wrote,
+                ))
+                .await;
+                own_writes.record(&name, wrote);
+                // D26: a held worker leaves the barrier only once safe or
+                // gone; until then it is retried, whatever the IPAM outcome.
+                let outcome = match (behind, outcome, safety) {
+                    (false, o, _) => o,
+                    (true, Reconciled::Gone, _) => {
+                        held.remove(&name);
+                        Reconciled::Gone
+                    }
+                    (true, o, Safety::Tainted | Safety::Live) => {
+                        held.remove(&name);
+                        o
+                    }
+                    (true, _, Safety::Unsafe | Safety::Unchecked) => Reconciled::Retry,
+                };
+                match outcome {
+                    Reconciled::Done | Reconciled::Gone => queue.forget(&name),
+                    Reconciled::Waiting => queue.wait_for_block(&name),
+                    Reconciled::Retry => {
+                        log::warn(
+                            "node-controller",
+                            "reconcile_failed",
+                            format!(
+                                "node={} first_pass={first}",
+                                log::quote_value(&name)
+                            ),
+                        );
+                        queue.add_rate_limited(name);
+                    }
+                }
+                drop(item);
+                if first && first_pass.is_empty() {
+                    if let Some(tx) = initial_reconcile_tx.take() {
+                        let _sent = tx.send(true);
+                    }
+                }
+            }
+            else => break,
         }
+        report_ipam(&ipam, &node_inf.lister().snapshot().list_all());
         post_ipam_reports(&client, &ctx, &ipam).await;
     }
+    queue.shut_down();
     handle.shutdown_and_join().await;
     log::info("node-controller", "stopped", "");
 }
@@ -2410,6 +2857,63 @@ mod tests {
         node_condition(node, "Ready").map(|c| c.status.as_str())
     }
 
+    /// F-326 (c): a third-party Node that claims the block this controller
+    /// computed, written between the snapshot and the assignment, plus a
+    /// concurrent write to the target, makes the RV-preconditioned update
+    /// conflict; the retry recomputes from a new snapshot and never hands
+    /// out the claimed block.
+    #[tokio::test]
+    async fn a_conflict_recomputes_occupancy_from_a_new_snapshot() {
+        let ctx = RequestContext::new(node_controller_identity());
+        let api = FakeApiServer::new(Arc::new(SystemClock));
+        let mut fresh = Node::default();
+        fresh.metadata.name = "a-new".to_owned();
+        api.create(&fresh).unwrap();
+        let race = RaceClient::new(
+            api.clone(),
+            Some(Arc::new(|srv| {
+                let mut z = Node::default();
+                z.metadata.name = "z-explicit".to_owned();
+                z.spec.pod_cidrs = vec!["10.244.0.0/24".to_owned()];
+                srv.create(&z).unwrap();
+                let mut a = srv.get::<Node>("", "a-new").unwrap();
+                a.metadata
+                    .labels
+                    .get_or_insert_with(Default::default)
+                    .insert("race".to_owned(), "1".to_owned());
+                srv.force_update(&a).unwrap();
+            })),
+            None,
+        );
+        let ipam = SharedIpam::new(
+            crate::node_ipam::NodeCidrPolicy::new("10.244.0.0/16".parse().unwrap(), 24).unwrap(),
+        );
+        assert!(
+            Box::pin(reconcile_node_spec(
+                &race,
+                &ctx,
+                &HeartbeatTracker::default(),
+                "a-new",
+                "cp",
+                &ipam,
+                true,
+                NodeHealthOwner::NodeLifecycle,
+                None,
+            ))
+            .await
+        );
+        assert!(race.fired_update.load(Ordering::SeqCst), "race injected");
+        let a = api.get::<Node>("", "a-new").unwrap();
+        assert_eq!(a.spec.pod_cidrs, vec!["10.244.1.0/24".to_owned()]);
+        assert_eq!(a.spec.pod_cidr, "10.244.1.0/24");
+        let z = api.get::<Node>("", "z-explicit").unwrap();
+        assert_eq!(z.spec.pod_cidrs, vec!["10.244.0.0/24".to_owned()]);
+        assert_eq!(
+            ipam.with(|al| al.assigned("a-new").map(str::to_owned)),
+            Some("10.244.1.0/24".to_owned())
+        );
+    }
+
     #[tokio::test]
     async fn conflict_retry_rechecks_lease_freshness_on_spec_update() {
         let cidr = &test_ipam();
@@ -2466,6 +2970,9 @@ mod tests {
 
         // The kubelet renews its Lease AND posts `Ready=True` before the spec
         // update: the 409 retry rechecks BOTH and leaves the worker untainted.
+        // A new store gets its own allocator (F-326 D8: snapshot RVs only
+        // move forward within one store).
+        let cidr = &test_ipam();
         let api = FakeApiServer::new(Arc::new(SystemClock));
         seed_stale_worker(&api, "w-spec-ready", unknown()).await;
         let race = RaceClient::new(
@@ -3653,5 +4160,500 @@ mod publisher_certify_tests {
         // A snapshot that is newer than the basis but older than the proof: refused.
         assert!(!p.certify_current(Revision(12), Revision(20)));
         assert_eq!(p.published_revision(), Some(Revision(15)));
+    }
+}
+
+#[cfg(test)]
+#[path = "node_queue_tests.rs"]
+mod node_queue_tests;
+
+#[cfg(test)]
+mod imported_pod_cidr_tests {
+    //! F-326: every allocation computes occupancy from one fresh snapshot of
+    //! ALL Nodes (every named IPv4 range, masked), never rewrites a list,
+    //! and refuses disagreeing fields for that Node alone.
+    use rk_api_meta::Status;
+    use rk_api_meta::status::reason;
+    use rk_client_api::ClientError;
+    use rk_informer::ShutdownController;
+    use rk_kubelet::clock::SystemClock;
+    use rk_kubelet::fake::{FakeApiServer, FakeVerb};
+
+    use super::*;
+    use crate::node_ipam::{NodeCidrPolicy, REASON_POD_CIDR_INCONSISTENT};
+
+    pub(super) fn node(name: &str, created: i64, scalar: &str, list: &[&str]) -> Node {
+        let mut n = Node::default();
+        n.metadata.name = name.to_owned();
+        n.metadata.creation_timestamp = rk_api_meta::Time::from_unix_seconds(created);
+        n.spec.pod_cidr = scalar.to_owned();
+        n.spec.pod_cidrs = list.iter().map(|c| (*c).to_owned()).collect();
+        n
+    }
+
+    pub(super) fn policy() -> NodeCidrPolicy {
+        NodeCidrPolicy::new("10.244.0.0/16".parse().unwrap(), 24).unwrap()
+    }
+
+    pub(super) fn spec_of(api: &FakeApiServer, name: &str) -> (String, Vec<String>) {
+        let n = api.get::<Node>("", name).unwrap();
+        (n.spec.pod_cidr.clone(), n.spec.pod_cidrs.clone())
+    }
+
+    pub(super) fn block(c: &str) -> (String, Vec<String>) {
+        (c.to_owned(), vec![c.to_owned()])
+    }
+
+    /// The informer's report pass over the fake's current Nodes.
+    pub(super) fn report(
+        api: &FakeApiServer,
+        ipam: &SharedIpam,
+    ) -> Vec<crate::node_ipam::IpamReport> {
+        let nodes = api.list::<Node>();
+        ipam.with(|a| {
+            a.report_snapshot(&nodes.iter().collect::<Vec<_>>());
+            a.take_reports()
+        })
+    }
+
+    pub(super) async fn reconcile<C: RkClient>(
+        api: &C,
+        ipam: &SharedIpam,
+        name: &str,
+        join: bool,
+    ) -> bool {
+        let ctx = RequestContext::new(node_controller_identity());
+        Box::pin(reconcile_node_spec(
+            api,
+            &ctx,
+            &HeartbeatTracker::default(),
+            name,
+            "cp",
+            ipam,
+            join,
+            NodeHealthOwner::NodeLifecycle,
+            None,
+        ))
+        .await
+    }
+
+    #[tokio::test]
+    async fn list_only_nodes_keep_their_lists_and_new_nodes_never_overlap() {
+        let api = FakeApiServer::new(Arc::new(SystemClock));
+        let imported = [
+            node("a-single", 1, "", &["10.244.0.0/24"]),
+            node("b-dual", 2, "", &["10.244.1.0/24", "fd00:1::/64"]),
+            node("c-k3s", 3, "10.244.2.0/24", &["10.244.2.0/24"]),
+            node("d-v6first", 4, "", &["fd00:3::/64", "10.244.3.0/24"]),
+            node("e-bad", 5, "10.244.4.0/24", &["10.244.5.0/24"]),
+        ];
+        for n in imported
+            .iter()
+            .chain(&[node("f-new", 6, "", &[]), node("g-new", 7, "", &[])])
+        {
+            api.create(n).unwrap();
+        }
+        // A fresh allocator: nothing is seeded; each allocation LISTs.
+        let ipam = SharedIpam::new(policy());
+        for name in [
+            "g-new",
+            "e-bad",
+            "a-single",
+            "f-new",
+            "b-dual",
+            "d-v6first",
+            "c-k3s",
+        ] {
+            assert!(reconcile(&api, &ipam, name, true).await, "{name}");
+        }
+        for n in &imported {
+            let want = (n.spec.pod_cidr.clone(), n.spec.pod_cidrs.clone());
+            assert_eq!(spec_of(&api, &n.metadata.name), want, "{}", n.metadata.name);
+        }
+        assert_eq!(spec_of(&api, "g-new"), block("10.244.6.0/24"));
+        assert_eq!(spec_of(&api, "f-new"), block("10.244.7.0/24"));
+        let reports = report(&api, &ipam);
+        let bad: Vec<_> = reports
+            .iter()
+            .filter(|r| r.reason == REASON_POD_CIDR_INCONSISTENT)
+            .collect();
+        assert_eq!(bad.len(), 1, "{reports:?}");
+        assert_eq!(bad[0].node, "e-bad");
+        assert!(
+            bad[0].message.contains("10.244.4.0/24") && bad[0].message.contains("10.244.5.0/24"),
+            "{}",
+            bad[0].message
+        );
+        // A re-run is stable: nothing new is assigned or reported.
+        for name in ["e-bad", "f-new", "b-dual", "h-new"] {
+            if name == "h-new" {
+                api.create(&node(name, 8, "", &[])).unwrap();
+            }
+            assert!(reconcile(&api, &ipam, name, true).await);
+        }
+        assert_eq!(spec_of(&api, "f-new"), block("10.244.7.0/24"));
+        assert_eq!(spec_of(&api, "h-new"), block("10.244.8.0/24"));
+        assert!(report(&api, &ipam).is_empty());
+    }
+
+    /// F-326 D4: without agent join only the local Node is a member, but
+    /// every persisted Node's ranges are occupied (a renamed or imported
+    /// one included), so the local Node gets a disjoint block.
+    #[tokio::test]
+    async fn non_member_nodes_still_occupy_their_ranges() {
+        let api = FakeApiServer::new(Arc::new(SystemClock));
+        api.create(&node("old-cp", 1, "10.244.0.0/24", &["10.244.0.0/24"]))
+            .unwrap();
+        api.create(&node("imported", 2, "", &["10.244.1.3/24"]))
+            .unwrap();
+        api.create(&node("cp", 3, "", &[])).unwrap();
+        let ipam = SharedIpam::new(policy());
+        for name in ["imported", "old-cp", "cp"] {
+            assert!(reconcile(&api, &ipam, name, false).await, "{name}");
+        }
+        assert_eq!(spec_of(&api, "cp"), block("10.244.2.0/24"));
+        assert_eq!(
+            spec_of(&api, "imported").1,
+            vec!["10.244.1.3/24".to_owned()]
+        );
+        assert_eq!(ipam.with(|a| a.claim_problem("cp")), None);
+    }
+
+    pub(super) fn start(
+        api: &FakeApiServer,
+    ) -> (
+        ShutdownController,
+        tokio::task::JoinHandle<()>,
+        oneshot::Receiver<bool>,
+    ) {
+        let ctl = ShutdownController::new();
+        let (tx, rx) = oneshot::channel();
+        let task = tokio::spawn(run_node_controller_with_join(
+            api.clone(),
+            String::new(),
+            SharedIpam::new(policy()),
+            Some(Duration::from_secs(40)),
+            NodeHealthOwner::NodeLifecycle,
+            Some(tx),
+            ctl.signal(),
+        ));
+        (ctl, task, rx)
+    }
+
+    pub(super) async fn within<F: core::future::Future>(what: &str, fut: F) -> F::Output {
+        tokio::time::timeout(Duration::from_secs(30), fut)
+            .await
+            .unwrap_or_else(|_elapsed| panic!("{what}: timed out after 30 s"))
+    }
+
+    pub(super) async fn assigned(api: &FakeApiServer, name: &str) -> (String, Vec<String>) {
+        for _ in 0..1000 {
+            let got = spec_of(api, name);
+            if !got.0.is_empty() {
+                return got;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{name}: no pod CIDR assigned");
+    }
+
+    /// F-326 D3: a watch-expiry relist that delivers `a-new` BEFORE the
+    /// Node already holding the lowest block (`z-imported`, created first)
+    /// never hands that block out again; both lists survive a controller
+    /// restart, and the next allocation is disjoint too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_relist_delivering_a_new_node_before_its_holder_never_reuses_the_block() {
+        let api = FakeApiServer::new(Arc::new(SystemClock));
+        // An unrelated object first: an empty fake lists at resourceVersion
+        // "0", which no informer accepts as a sync point.
+        let mut cm = rk_api_core::ConfigMap::default();
+        cm.metadata.name = "rv-seed".to_owned();
+        cm.metadata.namespace = "default".to_owned();
+        api.create(&cm).unwrap();
+        let (ctl, task, rx) = start(&api);
+        assert_eq!(within("initial pass", rx).await.ok(), Some(true));
+        for _ in 0..1000 {
+            if api.open_watches() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(api.open_watches() > 0, "the node informer watches");
+        // The re-watch fails `410 Gone` -> a relist that finds BOTH Nodes
+        // and dispatches them in key order (a-new first). The old stream
+        // ends before either create, and the informer backs off (>= 80 ms)
+        // before it relists, so the controller cannot observe z-imported
+        // first.
+        api.inject_fault(
+            FakeVerb::Watch,
+            "nodes",
+            ClientError::from(Status::failure(
+                410,
+                reason::EXPIRED,
+                "too old resource version",
+            )),
+        );
+        api.close_watches();
+        api.create(&node("z-imported", 1, "", &["10.244.0.0/24"]))
+            .unwrap();
+        api.create(&node("a-new", 2, "", &[])).unwrap();
+        assert_eq!(assigned(&api, "a-new").await, block("10.244.1.0/24"));
+        assert_eq!(
+            spec_of(&api, "z-imported"),
+            (String::new(), vec!["10.244.0.0/24".to_owned()])
+        );
+        ctl.shutdown();
+        within("controller stop", task).await.unwrap();
+
+        let (ctl, task, rx) = start(&api);
+        assert_eq!(
+            within("initial pass after restart", rx).await.ok(),
+            Some(true)
+        );
+        api.create(&node("b-new", 3, "", &[])).unwrap();
+        assert_eq!(assigned(&api, "b-new").await, block("10.244.2.0/24"));
+        assert_eq!(spec_of(&api, "a-new"), block("10.244.1.0/24"));
+        assert_eq!(
+            spec_of(&api, "z-imported"),
+            (String::new(), vec!["10.244.0.0/24".to_owned()])
+        );
+        ctl.shutdown();
+        within("controller stop after restart", task).await.unwrap();
+    }
+
+    /// F-326 D9: a write answered `504` may still commit, so its block
+    /// stays held through a snapshot that does not show it yet; when it
+    /// commits late (same Lease, same allocator) no other Node holds that
+    /// block. A definite refusal frees capacity at once.
+    #[tokio::test]
+    async fn an_ambiguous_write_keeps_its_block_until_it_is_settled() {
+        use crate::node_ipam::gate_client::GateClient;
+        let api = FakeApiServer::new(Arc::new(SystemClock));
+        api.create(&node("a", 1, "", &[])).unwrap();
+        api.create(&node("b", 2, "", &[])).unwrap();
+        let client = GateClient::new(api.clone());
+        let ipam = SharedIpam::new(policy());
+        client.lose_next_update();
+        assert!(!reconcile(&client, &ipam, "a", true).await, "504");
+        assert_eq!(
+            spec_of(&api, "a"),
+            (String::new(), Vec::new()),
+            "not applied yet"
+        );
+        // b's allocation LISTs a without a range: a's block stays held.
+        assert!(reconcile(&client, &ipam, "b", true).await);
+        assert_eq!(spec_of(&api, "b"), block("10.244.1.0/24"));
+        // a's write commits late (its resourceVersion is unchanged).
+        let late = client.apply_lost().await;
+        assert!(late.iter().all(Result::is_ok), "{late:?}");
+        assert_eq!(spec_of(&api, "a"), block("10.244.0.0/24"));
+        assert!(report(&api, &ipam).is_empty(), "disjoint");
+        // A retry of a after the late commit changes nothing.
+        assert!(reconcile(&client, &ipam, "a", true).await);
+        assert_eq!(spec_of(&api, "a"), block("10.244.0.0/24"));
+
+        // A definite refusal (422) on a one-block pool frees it for b.
+        let api = FakeApiServer::new(Arc::new(SystemClock));
+        api.create(&node("a", 1, "", &[])).unwrap();
+        api.create(&node("b", 2, "", &[])).unwrap();
+        let one =
+            SharedIpam::new(NodeCidrPolicy::new("10.244.0.0/24".parse().unwrap(), 24).unwrap());
+        api.inject_fault(
+            FakeVerb::Update,
+            "nodes",
+            ClientError::from(Status::failure(422, reason::INVALID, "refused")),
+        );
+        assert!(!reconcile(&api, &one, "a", true).await, "422");
+        assert!(reconcile(&api, &one, "b", true).await);
+        assert_eq!(spec_of(&api, "b"), block("10.244.0.0/24"));
+        assert_eq!(spec_of(&api, "a"), (String::new(), Vec::new()));
+    }
+
+    /// F-326 D13: once a's write was answered `504` (it may still
+    /// commit), a later definite refusal on a retry of a frees nothing: a
+    /// is never written again while the old write is unsettled, b gets a
+    /// disjoint block, and the late commit leaves both lists disjoint.
+    #[tokio::test]
+    async fn d13_a_refused_retry_never_frees_an_earlier_ambiguous_write() {
+        use crate::node_ipam::gate_client::GateClient;
+        let api = FakeApiServer::new(Arc::new(SystemClock));
+        api.create(&node("a", 1, "", &[])).unwrap();
+        api.create(&node("b", 2, "", &[])).unwrap();
+        let client = GateClient::new(api.clone());
+        let ipam = SharedIpam::new(policy());
+        client.lose_next_update();
+        assert!(!reconcile(&client, &ipam, "a", true).await, "504");
+        api.inject_fault(
+            FakeVerb::Update,
+            "nodes",
+            ClientError::from(Status::failure(422, reason::INVALID, "refused")),
+        );
+        assert!(!reconcile(&client, &ipam, "a", true).await, "422");
+        assert!(reconcile(&client, &ipam, "b", true).await);
+        let late = client.apply_lost().await;
+        assert!(late.iter().all(Result::is_ok), "{late:?}");
+        assert_eq!(spec_of(&api, "a"), block("10.244.0.0/24"));
+        assert_eq!(spec_of(&api, "b"), block("10.244.1.0/24"));
+        assert!(report(&api, &ipam).is_empty(), "disjoint");
+    }
+
+    /// F-326 D14: a write answered `503` that never applied is not
+    /// retried with its old block once a fresh LIST shows that block held
+    /// by another Node: a is fenced (an update preconditioned on the old
+    /// write's resourceVersion), then recomputed afresh to a disjoint
+    /// block. A's spec never names b's block.
+    #[tokio::test]
+    async fn d14_a_retry_never_writes_a_block_a_fresh_list_shows_held_elsewhere() {
+        let api = FakeApiServer::new(Arc::new(SystemClock));
+        api.create(&node("a", 1, "", &[])).unwrap();
+        let ipam = SharedIpam::new(policy());
+        api.inject_fault(
+            FakeVerb::Update,
+            "nodes",
+            ClientError::from(Status::failure(503, "ServiceUnavailable", "unavailable")),
+        );
+        assert!(!reconcile(&api, &ipam, "a", true).await, "503");
+        let rv = api.get::<Node>("", "a").unwrap().metadata.resource_version;
+        assert_eq!(spec_of(&api, "a"), (String::new(), Vec::new()));
+        api.create(&node("b", 2, "", &["10.244.0.0/24"])).unwrap();
+        assert!(reconcile(&api, &ipam, "a", true).await);
+        assert_eq!(spec_of(&api, "a"), block("10.244.1.0/24"));
+        let a = api.get::<Node>("", "a").unwrap();
+        assert_ne!(a.metadata.resource_version, rv, "fenced");
+        assert_eq!(
+            a.metadata
+                .annotations
+                .as_ref()
+                .and_then(|m| m.get(crate::node_ipam::FENCE_ANNOTATION))
+                .map(String::as_str),
+            Some(format!("{rv}:1").as_str()),
+            "the fence names the write it settles, uniquely (D19)"
+        );
+        assert_eq!(
+            spec_of(&api, "b"),
+            (String::new(), vec!["10.244.0.0/24".to_owned()])
+        );
+        assert!(report(&api, &ipam).is_empty(), "disjoint");
+    }
+
+    /// F-326 D10: a withheld local kubelet leaves its Node as upstream
+    /// leaves a non-reporting kubelet's: `Ready=Unknown` (`KubeletWithheld`)
+    /// plus `unreachable:NoSchedule`; an admin cordon and other taints are
+    /// kept; a repeat writes nothing; both health owners agree with it, and
+    /// the kubelet's `Ready=True` clears it.
+    #[tokio::test]
+    async fn a_withheld_kubelet_marks_its_node_like_a_non_reporting_one() {
+        let api = FakeApiServer::new(Arc::new(SystemClock));
+        let mut cp = node("cp", 1, "10.244.0.0/24", &["10.244.0.0/24"]);
+        cp.spec.unschedulable = true;
+        cp.spec.taints = vec![Taint {
+            key: "example.com/team".to_owned(),
+            value: "red".to_owned(),
+            effect: NO_SCHEDULE.to_owned(),
+            time_added: None,
+        }];
+        cp.status.conditions = vec![rk_api_core::NodeCondition {
+            type_: "Ready".to_owned(),
+            status: "True".to_owned(),
+            ..rk_api_core::NodeCondition::default()
+        }];
+        api.create(&cp).unwrap();
+        let ctx = RequestContext::new(node_controller_identity());
+        assert!(
+            mark_node_kubelet_withheld(&api, &ctx, "cp", "inconsistent pod CIDRs")
+                .await
+                .unwrap()
+        );
+        let got = api.get::<Node>("", "cp").unwrap();
+        let ready = got
+            .status
+            .conditions
+            .iter()
+            .find(|c| c.type_ == "Ready")
+            .unwrap();
+        assert_eq!(
+            (
+                ready.status.as_str(),
+                ready.reason.as_str(),
+                ready.message.as_str()
+            ),
+            ("Unknown", REASON_KUBELET_WITHHELD, "inconsistent pod CIDRs")
+        );
+        assert!(got.spec.unschedulable, "the admin cordon is kept");
+        let taints: Vec<(&str, &str)> = got
+            .spec
+            .taints
+            .iter()
+            .map(|t| (t.key.as_str(), t.effect.as_str()))
+            .collect();
+        assert_eq!(
+            taints,
+            [
+                ("example.com/team", NO_SCHEDULE),
+                (TAINT_UNREACHABLE, NO_SCHEDULE)
+            ]
+        );
+        let writes = |api: &FakeApiServer| {
+            api.count(FakeVerb::Update, "nodes") + api.count(FakeVerb::UpdateStatus, "nodes")
+        };
+        let before = writes(&api);
+        assert!(
+            mark_node_kubelet_withheld(&api, &ctx, "cp", "inconsistent pod CIDRs")
+                .await
+                .unwrap()
+        );
+        assert_eq!(writes(&api), before, "idempotent");
+        assert!(
+            !mark_node_kubelet_withheld(&api, &ctx, "absent", "x")
+                .await
+                .unwrap()
+        );
+        // Both health owners keep the unreachable taints of Ready=Unknown.
+        let mut server_view = got.clone();
+        let _changed = sync_server_condition_taints(&mut server_view, true, true);
+        assert!(has_no_schedule(&server_view, TAINT_UNREACHABLE));
+        assert_eq!(
+            desired_no_schedule(&got),
+            vec![TAINT_UNREACHABLE, TAINT_UNSCHEDULABLE]
+        );
+        assert_eq!(desired_no_execute(&got), Some(TAINT_UNREACHABLE));
+        // The kubelet runs again and reports Ready=True: the owners clear it.
+        let mut back = got;
+        if let Some(c) = back
+            .status
+            .conditions
+            .iter_mut()
+            .find(|c| c.type_ == "Ready")
+        {
+            c.status = "True".to_owned();
+            c.reason = "KubeletReady".to_owned();
+        }
+        assert!(sync_server_condition_taints(&mut back, true, true));
+        assert!(!has_no_schedule(&back, TAINT_UNREACHABLE));
+        assert!(back.spec.unschedulable, "the cordon outlives the repair");
+    }
+
+    #[test]
+    fn assignment_never_rewrites_an_existing_list() {
+        for list in [vec!["10.244.1.0/24"], vec!["10.244.1.0/24", "fd00:1::/64"]] {
+            let mut n = node("w", 1, "", &list);
+            let before = n.clone();
+            assert!(!apply_node_spec_pass(
+                &mut n,
+                Some("10.244.9.0/24"),
+                true,
+                TaintPass::None
+            ));
+            assert_eq!(n, before);
+        }
+        let mut fresh = node("w", 1, "", &[]);
+        assert!(apply_node_spec_pass(
+            &mut fresh,
+            Some("10.244.9.0/24"),
+            true,
+            TaintPass::None
+        ));
+        assert_eq!(fresh.spec.pod_cidr, "10.244.9.0/24");
+        assert_eq!(fresh.spec.pod_cidrs, vec!["10.244.9.0/24".to_owned()]);
     }
 }

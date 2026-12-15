@@ -62,6 +62,7 @@ rk-client-api.workspace = true
 rk-cni.workspace = true
 rk-controller-manager.workspace = true
 rk-controller-runtime.workspace = true
+rk-workqueue.workspace = true
 rk-crypto-kms.workspace = true
 rk-csi-local.workspace = true
 rk-csi-node.workspace = true

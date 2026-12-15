@@ -268,6 +268,10 @@ pub(crate) struct Shared<E: KubeletEnv> {
     /// [`crate::node::HealthSnapshot::pod_network_holds`] before a CNI `ADD`.
     pub(crate) health: Arc<crate::node::NodeHealth>,
     pub(crate) config: KubeletConfig,
+    /// The pod CIDR set after the kubelet was built without one
+    /// ([`crate::Kubelet::configure_pod_cidr`]): registration uses it as
+    /// [`KubeletConfig::pod_cidr`].
+    pub(crate) late_pod_cidr: std::sync::OnceLock<String>,
     pub(crate) ctx: RequestContext,
     pub(crate) recorder: EventRecorder<E::Client>,
     pub(crate) status: StatusManager<E::Client>,

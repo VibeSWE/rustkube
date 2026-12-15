@@ -238,6 +238,11 @@ pub struct NodeInput {
     pub unschedulable: bool,
     /// `status.allocatable` (milli-units).
     pub allocatable: ResourceList,
+    /// F-326: no candidate for any Pod (an unconditional Filter rejection
+    /// no toleration bypasses, unresolvable by preemption) while the
+    /// scheduler awaits this Node's Lease renewal; the Node, its labels and
+    /// its Pods still count for every cluster-wide plugin. Not a Node field.
+    pub held: bool,
 }
 
 impl NodeInput {
@@ -250,6 +255,7 @@ impl NodeInput {
             labels: vec![("kubernetes.io/hostname".to_owned(), name.to_owned())],
             taints: Vec::new(),
             unschedulable: false,
+            held: false,
             allocatable: vec![
                 ("cpu".to_owned(), i128::from(cpu_milli)),
                 ("memory".to_owned(), units(memory_bytes)),
@@ -282,6 +288,13 @@ impl NodeInput {
     pub fn allocatable(mut self, name: &str, milli: i128) -> Self {
         self.allocatable.retain(|(k, _)| k != name);
         self.allocatable.push((name.to_owned(), milli));
+        self
+    }
+
+    /// Sets [`Self::held`].
+    #[must_use]
+    pub fn held(mut self, v: bool) -> Self {
+        self.held = v;
         self
     }
 

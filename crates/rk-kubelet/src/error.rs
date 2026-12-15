@@ -40,6 +40,11 @@ pub enum ErrorKind {
     /// program could not be attached (F-301):
     /// [`crate::events::reason::DEVICE_CGROUP_UNAVAILABLE`].
     DeviceCgroupUnavailable,
+    /// Node registration refused to adopt the stored Node: its pod CIDR
+    /// fields disagree, or the configured pod CIDR differs from its stored
+    /// primary (F-326 D11: the embedding server withholds its local kubelet
+    /// instead of failing startup).
+    PodCidrRefused,
 }
 
 impl ErrorKind {
@@ -61,6 +66,7 @@ impl ErrorKind {
             Self::Timeout => "timeout",
             Self::Shutdown => "shutdown",
             Self::DeviceCgroupUnavailable => "device-cgroup-unavailable",
+            Self::PodCidrRefused => "pod-cidr-refused",
         }
     }
 }
