@@ -1,0 +1,50 @@
+# DO NOT LAND: F-340 r12 negative control (r11 head ec8fe2cbf + r12 tests).
+name: F-340 r12 NC
+
+on:
+  push:
+    branches:
+      - t3/rc17-f340-r12-nc*
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  nc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -3
+      - name: r12 controls on r11
+        run: |
+          rc=0
+          cargo nextest run --locked --no-fail-fast -p rk-kubelet -E 'test(/f340_r11_1_|f340_r10_2_issued_debugger_stays_spent|f340_r10_2_higher_unstarted_is_not_proof|f340_r9_3_never_spent_without_sandbox|f340_r8_2_previous_exit_cannot_restart_lost_app|f340_r7_4_cut_during_app_create_after_log_floor/)' > nc.log 2>&1 || rc=$?
+          grep -E "^\s+(PASS|FAIL|TIMEOUT|SKIP) |Summary|error(\[|:)" nc.log | head -80 || true
+          grep -E -B1 -A7 "panicked at|error\[" nc.log | cut -c1-1800 | head -160 || true
+          test "$rc" -ne 0
+          for failure in 'lost Create erased debugger#1 proof' 'lost Create erased app#0 proof' \
+              'lost Create withheld debugger#1 Visible' 'lost Create withheld app#0 Visible' \
+              'lost Create withheld debugger#1 Late' 'lost Create withheld app#0 Late' \
+              'lost Create withheld debugger#1 Outage'; do
+            grep -Fq "$failure" nc.log || { echo "missing $failure"; exit 1; }
+          done
+          for t in pre_call_refusal_rolls_back runtime_refusal_delays_retry forced_init_keeps_prior_exit_and_duty \
+              issued_debugger_stays_spent higher_unstarted_is_not_proof never_spent_without_sandbox \
+              previous_exit_cannot_restart_lost_app cut_during_app_create_after_log_floor; do
+            grep -E "PASS .*_$t$" nc.log
+          done
+          grep -E '15 tests run: 8 passed, 7 failed' nc.log
