@@ -1025,12 +1025,7 @@ async fn duplicate_without_a_newer_version_is_refused_before_registration() {
     let _good = mock_driver("v.csi").serve(&good_sock).unwrap();
     let bad_sock = e.plugin_dir.join("bad.sock");
     let bad_driver = mock_driver("v.csi");
-    bad_driver.fail_next(
-        NODE_GET_INFO,
-        Code::FailedPrecondition,
-        "no node info",
-        usize::MAX,
-    );
+    bad_driver.fail_next(NODE_GET_INFO, Code::FailedPrecondition, "no node info", 64);
     let _bad = bad_driver.serve(&bad_sock).unwrap();
     let registry = CsiPluginRegistry::new();
     let handle = PluginWatcher::new(watcher_config(&e.reg_dir), registry.clone()).spawn();
