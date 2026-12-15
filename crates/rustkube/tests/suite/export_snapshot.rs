@@ -1405,7 +1405,7 @@ fn storage_class(name: &str, uid: &str, edit: impl FnOnce(&mut StorageClass)) ->
 /// StorageClass as stored, the built-in `local-csi` included, so the object
 /// K3s restores equals the source object field for field: a user-created
 /// `local.csi.rustkube.io` class (UID, annotation, parameters, Retain,
-/// expansion), an administrator-edited built-in, the pristine built-in, and
+/// expansion), an administrator-edited built-in, an older built-in, and
 /// the built-in customized only by a finalizer and an owner reference (the
 /// rc3 repro). `verify-export` passes on each result and nothing is skipped.
 #[test]
@@ -1529,8 +1529,10 @@ fn cli_export_keeps_every_storage_class_as_stored() {
         Some("rc2-user-retain")
     );
 
-    // 2. The pristine built-in is exported too (bootstrap only re-creates it
-    //    when absent, so nothing is lost either way).
+    // 2. The built-in without bootstrap's description and expansion (an
+    //    older or edited copy) is exported too. Only the class exactly as
+    //    bootstrap creates it is RustKube's residue
+    //    (ROLLBACK-RESIDUE-STORAGECLASS, export_live).
     let pristine = storage_class("local-csi", "uid-sc-builtin", |_| {});
     let store = open(&dir);
     put(&store, &format!("{p}local-csi"), pb(pristine.clone()));
