@@ -2096,6 +2096,17 @@ impl<E: KubeletEnv> Worker<E> {
             return true;
         }
         status.container_statuses.iter().any(|s| {
+            // Missing statuses can carry an unknown lastState even while
+            // an unstarted successor or a full-wipe replay is pending.
+            if s.state.waiting.is_some()
+                && self
+                    .st
+                    .journal
+                    .get(&s.name)
+                    .is_none_or(|e| e.current.phase == Phase::Intent)
+            {
+                return true;
+            }
             let one_shot =
                 find_spec(&self.pod, &s.name).is_none_or(|(c, _)| !restarts_on_failure(c, policy));
             s.container_id

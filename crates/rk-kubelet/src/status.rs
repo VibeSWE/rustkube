@@ -267,6 +267,7 @@ pub fn compute_phase(pod: &v1::Pod, input: &PodStatusInput) -> &'static str {
         &app,
         input.terminating,
         any_regular_container_started(input),
+        PhaseSource::Reconciled,
     );
     if input.terminating && !is_terminal_phase(phase) {
         // Upstream `statusManager.TerminatePod`.
@@ -275,10 +276,21 @@ pub fn compute_phase(pod: &v1::Pod, input: &PodStatusInput) -> &'static str {
     phase
 }
 
-/// F340-R3-11: upstream `podutil.ContainerShouldRestart` for the spec
-/// container named `name` (init or app) after exit `code`; the pod's policy
-/// for a name the spec does not hold.
-fn restartable(pod: &v1::Pod, name: &str, code: i32) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PhaseSource {
+    Reconciled,
+    /// Before full-wipe replay, upstream evaluates the folded API codes.
+    EmptyRuntime,
+}
+
+/// Match the worker's exit decision. A status synthesized for an unknown
+/// attempt carries no payload exit code for a restart rule to match.
+fn restartable(
+    pod: &v1::Pod,
+    name: &str,
+    exit: &v1::ContainerStateTerminated,
+    source: PhaseSource,
+) -> bool {
     let policy = restart_policy(pod);
     pod.spec
         .init_containers
@@ -286,24 +298,34 @@ fn restartable(pod: &v1::Pod, name: &str, code: i32) -> bool {
         .chain(pod.spec.containers.iter().flatten())
         .find(|c| c.name == name)
         .map_or_else(
-            || crate::lifecycle::should_restart(policy, code),
-            |c| crate::lifecycle::container_should_restart(c, policy, code),
+            || crate::lifecycle::should_restart(policy, exit.exit_code),
+            |c| {
+                if source == PhaseSource::Reconciled && exit.reason == REASON_STATUS_UNKNOWN {
+                    crate::lifecycle::restarts_on_failure(c, policy)
+                } else {
+                    crate::lifecycle::container_should_restart(c, policy, exit.exit_code)
+                }
+            },
         )
 }
 
 /// The regular init container half of [`get_phase`] (upstream
 /// `pendingRegularInitContainers`, `failedInitializationNotRestartable`).
-fn regular_init_counts(pod: &v1::Pod, init: &[(bool, v1::ContainerStatus)]) -> (u32, u32) {
+fn regular_init_counts(
+    pod: &v1::Pod,
+    init: &[(bool, v1::ContainerStatus)],
+    source: PhaseSource,
+) -> (u32, u32) {
     let (mut pending, mut failed_not_restartable) = (0u32, 0u32);
     for (_, s) in init.iter().filter(|(sidecar, _)| !*sidecar) {
         let failed = if s.state.running.is_some() {
             pending += 1;
             None
         } else if let Some(t) = &s.state.terminated {
-            (t.exit_code != 0).then_some(t.exit_code)
+            (t.exit_code != 0).then_some(t.as_ref())
         } else if s.state.waiting.is_some() {
             match &s.last_state.terminated {
-                Some(t) => (t.exit_code != 0).then_some(t.exit_code),
+                Some(t) => (t.exit_code != 0).then_some(t.as_ref()),
                 None => {
                     pending += 1;
                     None
@@ -313,7 +335,7 @@ fn regular_init_counts(pod: &v1::Pod, init: &[(bool, v1::ContainerStatus)]) -> (
             pending += 1;
             None
         };
-        if failed.is_some_and(|code| !restartable(pod, &s.name, code)) {
+        if failed.is_some_and(|exit| !restartable(pod, &s.name, exit, source)) {
             failed_not_restartable += 1;
         }
     }
@@ -329,8 +351,10 @@ fn get_phase(
     app: &[v1::ContainerStatus],
     pod_is_terminal: bool,
     regular_started: bool,
+    source: PhaseSource,
 ) -> &'static str {
-    let (mut pending_initialization, failed_not_restartable) = regular_init_counts(pod, init);
+    let (mut pending_initialization, failed_not_restartable) =
+        regular_init_counts(pod, init, source);
     let (mut unknown, mut running, mut waiting, mut stopped, mut succeeded) =
         (0u32, 0u32, 0u32, 0u32, 0u32);
     for (_, s) in init.iter().filter(|(sidecar, _)| *sidecar) {
@@ -357,7 +381,7 @@ fn get_phase(
             running += 1;
         } else if let Some(t) = &s.state.terminated {
             stopped += 1;
-            if !restartable(pod, &s.name, t.exit_code) {
+            if !restartable(pod, &s.name, t, source) {
                 stopped_not_restartable += 1;
             }
             if t.exit_code == 0 {
@@ -366,7 +390,7 @@ fn get_phase(
         } else if s.state.waiting.is_some() {
             if let Some(t) = &s.last_state.terminated {
                 stopped += 1;
-                if !restartable(pod, &s.name, t.exit_code) {
+                if !restartable(pod, &s.name, t, source) {
                     stopped_not_restartable += 1;
                 }
             } else {
@@ -456,7 +480,7 @@ pub fn phase_over_empty_runtime(pod: &v1::Pod) -> &'static str {
         .flatten()
         .map(|c| fold(&c.name, &pod.status.container_statuses))
         .collect();
-    get_phase(pod, &init, &app, false, false)
+    get_phase(pod, &init, &app, false, false, PhaseSource::EmptyRuntime)
 }
 
 /// Upstream `computePodActions` (`keepCount == 0`): every regular container
@@ -469,10 +493,18 @@ pub fn regular_containers_done(pod: &v1::Pod, status: &v1::PodStatus) -> bool {
     spec_len > 0
         && status.container_statuses.len() == spec_len
         && status.container_statuses.iter().all(|s| {
+            let missing = || {
+                s.last_state.terminated.as_deref().filter(|t| {
+                    s.state.waiting.is_some()
+                        && s.container_id.is_empty()
+                        && t.reason == REASON_STATUS_UNKNOWN
+                })
+            };
             s.state
                 .terminated
-                .as_ref()
-                .is_some_and(|t| !restartable(pod, &s.name, t.exit_code))
+                .as_deref()
+                .or_else(missing)
+                .is_some_and(|t| !restartable(pod, &s.name, t, PhaseSource::Reconciled))
         })
 }
 

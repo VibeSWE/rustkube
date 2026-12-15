@@ -201,6 +201,7 @@ fn f340_r7_2_completion_distinguishes_real_137() {
             ..v1::ContainerStateTerminated::default()
         }));
         p.status.container_statuses = vec![s];
+        assert_eq!(rk_kubelet::status::phase_over_empty_runtime(&p), "Running");
         assert_eq!(
             regular_containers_done(&p, &p.status),
             reason == REASON_STATUS_UNKNOWN,
