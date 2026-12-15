@@ -1069,6 +1069,54 @@ async fn duplicate_without_a_newer_version_is_refused_before_registration() {
     handle.shutdown().await;
 }
 
+/// F-321-A2-4-R9-3-R10: duplicate ordering uses Kubernetes
+/// `HighestSupportedVersion` over `ParseGeneric` (apimachinery v0.37.3). An
+/// incumbent advertising `["1.0.0", "1.2.0+vendor.1"]` is at `1.2.0` (the
+/// build metadata is uninterpreted), so a second socket announcing `1.1.0`
+/// is refused at validation before any CSI call, even with a permanently
+/// failing `NodeGetInfo`, and the incumbent stays registered. Before, the
+/// three-integer parser dropped `1.2.0+vendor.1`, compared against `1.0.0`,
+/// admitted the duplicate and its `NodeGetInfo` failure unregistered the
+/// healthy driver.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mixed_version_list_orders_a_duplicate_by_its_generic_highest_version() {
+    let e = env();
+    let good_sock = e.plugin_dir.join("good.sock");
+    let _good = mock_driver("m.csi").serve(&good_sock).unwrap();
+    let bad_sock = e.plugin_dir.join("bad.sock");
+    let bad_driver = mock_driver("m.csi");
+    bad_driver.fail_next(NODE_GET_INFO, Code::FailedPrecondition, "no node info", 64);
+    let _bad = bad_driver.serve(&bad_sock).unwrap();
+    let registry = CsiPluginRegistry::new();
+    let handle = PluginWatcher::new(watcher_config(&e.reg_dir), registry.clone()).spawn();
+    let good = MockRegistrar::new(PluginInfo {
+        r#type: CSI_PLUGIN_TYPE.to_owned(),
+        name: "m.csi".to_owned(),
+        endpoint: good_sock.to_string_lossy().into_owned(),
+        supported_versions: vec!["1.0.0".to_owned(), "1.2.0+vendor.1".to_owned()],
+    });
+    let good_reg = e.reg_dir.join("m-good.sock");
+    let _good_srv = good.serve(&good_reg).unwrap();
+    assert!(good.wait_for_status(T).await.unwrap().plugin_registered);
+    let dup = registrar_v("m.csi", &bad_sock, "1.1.0");
+    let _dup_srv = dup.serve(&e.reg_dir.join("m-dup.sock")).unwrap();
+    let st = dup.wait_for_status(T).await.unwrap();
+    assert!(!st.plugin_registered, "{st:?}");
+    assert!(
+        st.error.contains("validation failed"),
+        "[F-321-A2-4-R9-3-R10] 1.1.0 is refused below 1.2.0+vendor.1: {}",
+        st.error
+    );
+    assert_eq!(
+        bad_driver.call_count(NODE_GET_INFO),
+        0,
+        "[F-321-A2-4-R9-3-R10] refused before any call to the second endpoint"
+    );
+    let kept = registry.get("m.csi").expect("the incumbent stays");
+    assert_eq!(kept.registration_socket, good_reg);
+    handle.shutdown().await;
+}
+
 /// Astra R1 P2-4: a stalled hook is cut off by `hook_timeout` (transient,
 /// retried) and other plugins still register meanwhile (the slow second
 /// socket announces a newer CSI version: it passes validation, R9-3). The
