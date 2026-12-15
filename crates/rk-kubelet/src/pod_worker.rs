@@ -2110,8 +2110,18 @@ impl<E: KubeletEnv> Worker<E> {
             }
             let one_shot =
                 find_spec(&self.pod, &s.name).is_none_or(|(c, _)| !restarts_on_failure(c, policy));
-            s.container_id
-                .strip_prefix(crate::status::CONTAINER_ID_PREFIX)
+            // A spent successor can be missing while the API still
+            // renders its predecessor. A transient marker belongs only
+            // to the attempt it stopped, just like a durable obligation.
+            self.st
+                .journal
+                .get(&s.name)
+                .filter(|e| !e.hint && !e.held)
+                .map(|e| e.current.id.as_str())
+                .or_else(|| {
+                    s.container_id
+                        .strip_prefix(crate::status::CONTAINER_ID_PREFIX)
+                })
                 .is_some_and(|id| {
                     self.st.spec_changed.contains(id)
                         || (!one_shot
@@ -3803,6 +3813,13 @@ impl<E: KubeletEnv> Worker<E> {
             let Some((spec, init)) = find_spec(&pod, &cur.name) else {
                 continue;
             };
+            // A still-listed predecessor may also be the last published
+            // running image. Do not reconstruct its spent restart marker.
+            let superseded = self
+                .st
+                .journal
+                .get(&cur.name)
+                .is_some_and(|e| !e.held && !e.hint && e.current.attempt > cur.attempt);
             // Unknown actuation (missing checkpoint or invalidated after a
             // partial write) is NEVER seeded from the desired spec: it stays
             // `None` until `sync_resize` reconciles it against the runtime.
@@ -3814,7 +3831,9 @@ impl<E: KubeletEnv> Worker<E> {
             // stop before a kubelet restart), restore the restart obligation.
             if let Some(old_id) = self.sh.alloc.resize_restart_id(&self.uid, &cur.name) {
                 if old_id == cur.id {
-                    self.st.spec_changed.insert(cur.id.clone());
+                    if !superseded {
+                        self.st.spec_changed.insert(cur.id.clone());
+                    }
                 } else if cur.started_ns > 0 {
                     self.sh
                         .alloc
@@ -3837,6 +3856,7 @@ impl<E: KubeletEnv> Worker<E> {
                 // image the spec no longer has: a spec-change restart is owed.
                 if cur.state == ContainerRunState::Exited
                     && !init
+                    && !superseded
                     && s.state.terminated.is_none()
                     && s.image != spec.image
                 {
