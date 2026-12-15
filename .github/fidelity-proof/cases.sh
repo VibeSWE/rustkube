@@ -40,6 +40,9 @@
 #   replacement with another hostPath source -> exit 6; control: an unrelated unrecorded hostPath PV exports (exit 0, not
 #   converted) and comes back unchanged from a K3s restore. [RC16FA-11-R11-02] local CSI PV, origin unset, handle pvc-a,
 #   path .../pvc-b -> exit 6; control: origin provisioned with the canonical path exports (converted, path kept).
+#   [ROLLBACK-PV-LOCAL-SPEC] (coordinator 2026-12-15): a rancher.io/local-path PV stored with spec.local.path (synthetic
+#   path) is imported, exported and restored into K3s: spec.local unchanged, no hostPath; control: the hostPath
+#   DirectoryOrCreate PV exports as Directory with a converted_local_pvs report entry.
 # ASSUMPTIONS (r11 is not pushed; flags and semantics are read from r10b 01859da5f and wave5 1105fe6be):
 #   A1 export-snapshot flags: <RKSNAP> --fence-rev R --out FILE [--force] --target-provider identity
 #      --k3s-bootstrap-from SNAP -o json (both r10b and wave5 accept them); r11 keeps them.
@@ -59,7 +62,8 @@ declare -A TAG=([fid_same_name_recreated_pv_refused]="[RC16FA-11-B]" [fid_refuse
   [fid_r12_annotation_removed_refused_default]="[RC16FA-11-R11-01]" [fid_r12_annotation_removed_refused_force_pair_kept]="[RC16FA-11-R11-01]"
   [fid_r12_annotation_removed_refused_force_skip_rejects_pair_kept]="[RC16FA-11-R11-01]" [fid_r12_same_name_replacement_other_source_refused]="[RC16FA-11-R11-01]"
   [fid_r12_unrecorded_hostpath_exports]="[RC16FA-11-R11-01]" [fid_r12_unrecorded_hostpath_restored_unchanged]="[RC16FA-11-R11-01]"
-  [fid_r12_local_csi_no_origin_path_mismatch_refused]="[RC16FA-11-R11-02]" [fid_r12_local_csi_provisioned_canonical_exports]="[RC16FA-11-R11-02]")
+  [fid_r12_local_csi_no_origin_path_mismatch_refused]="[RC16FA-11-R11-02]" [fid_r12_local_csi_provisioned_canonical_exports]="[RC16FA-11-R11-02]"
+  [fid_r12_local_path_spec_local_restored_unchanged]="[ROLLBACK-PV-LOCAL-SPEC]" [fid_r12_hostpath_dirorcreate_exports_directory_reported]="[ROLLBACK-PV-LOCAL-SPEC]")
 mkdir -p "$O"; : >"$O/cases.txt"
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/fid.log"; }
 case_line() { local t=""; [ "$2" = INFO ] || [ "${1%_info}" != "$1" ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
@@ -71,10 +75,12 @@ LPROOT=/var/lib/rancher/k3s/storage   # K3s's default local-path root; K3s here 
 PVA=pvc-f1d0a000-0000-4000-8000-00000000000a; PVCA=data-a; DIRA=$LPROOT/${PVA}_default_$PVCA
 PVB=pvc-f1d0b000-0000-4000-8000-00000000000b; PVCB=data-b; DIRB=$LPROOT/${PVB}_default_$PVCB
 PVC_=pvc-f1d0c000-0000-4000-8000-00000000000c; PVCC=data-c; DIRC=$LPROOT/${PVC_}_default_$PVCC   # r12: custom class fast-local
+PVD=pvc-f1d0d000-0000-4000-8000-00000000000d; PVCD=data-d; DIRD=$LPROOT/${PVD}_default_$PVCD   # r12: spec.local form (synthetic)
 R12_CASES=(fid_r12_annotation_removed_refused_default fid_r12_annotation_removed_refused_force_pair_kept
   fid_r12_annotation_removed_refused_force_skip_rejects_pair_kept fid_r12_same_name_replacement_other_source_refused
   fid_r12_local_csi_no_origin_path_mismatch_refused fid_r12_local_csi_provisioned_canonical_exports
-  fid_r12_unrecorded_hostpath_exports fid_r12_unrecorded_hostpath_restored_unchanged)
+  fid_r12_unrecorded_hostpath_exports fid_r12_unrecorded_hostpath_restored_unchanged
+  fid_r12_local_path_spec_local_restored_unchanged fid_r12_hostpath_dirorcreate_exports_directory_reported)
 CASES=(fid_same_name_recreated_pv_refused fid_unchanged_adopted_pv_exports_directory
   fid_refused_export_keeps_previous_restore_pair fid_k3s_restore_missing_dir_fails_mount "${R12_CASES[@]}")
 fail_all() { local c; for c in "${CASES[@]}"; do case_line "$c" FAIL "$*"; done; }
@@ -167,8 +173,25 @@ src_ok=1
 mkpair "$PVA" "$PVCA" "$DIRA" || src_ok=0
 mkpair "$PVB" "$PVCB" "$DIRB" || src_ok=0
 mkpair "$PVC_" "$PVCC" "$DIRC" fast-local || src_ok=0
+# [ROLLBACK-PV-LOCAL-SPEC]: a rancher.io/local-path PV in the provisioner's "local" volume form (spec.local.path)
+mkpair_local() { # <pv> <pvc> <dir>
+  kk create -f - >>"$O/k3s-source-setup.txt" 2>&1 <<EOF || return 1
+{"apiVersion":"v1","kind":"PersistentVolumeClaim","metadata":{"name":"$2","namespace":"default"},
+ "spec":{"accessModes":["ReadWriteOnce"],"storageClassName":"local-path","volumeName":"$1","resources":{"requests":{"storage":"1Gi"}}}}
+EOF
+  local uid; uid=$(kk get pvc "$2" -n default -o 'jsonpath={.metadata.uid}') || return 1
+  kk create -f - >>"$O/k3s-source-setup.txt" 2>&1 <<EOF
+{"apiVersion":"v1","kind":"PersistentVolume","metadata":{"name":"$1",
+  "annotations":{"pv.kubernetes.io/provisioned-by":"rancher.io/local-path","local.path.provisioner/selected-node":"$NODE"}},
+ "spec":{"capacity":{"storage":"1Gi"},"accessModes":["ReadWriteOnce"],"persistentVolumeReclaimPolicy":"Retain",
+  "storageClassName":"local-path","volumeMode":"Filesystem","local":{"path":"$3"},
+  "claimRef":{"apiVersion":"v1","kind":"PersistentVolumeClaim","namespace":"default","name":"$2","uid":"$uid"},
+  "nodeAffinity":{"required":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"kubernetes.io/hostname","operator":"In","values":["$NODE"]}]}]}}}}
+EOF
+}
+mkpair_local "$PVD" "$PVCD" "$DIRD" || src_ok=0
 for _ in $(seq 1 60); do
-  [ "$(kk get pv "$PVA" "$PVB" "$PVC_" -o 'jsonpath={.items[*].status.phase}' 2>/dev/null)" = "Bound Bound Bound" ] && break; sleep 1
+  [ "$(kk get pv "$PVA" "$PVB" "$PVC_" "$PVD" -o 'jsonpath={.items[*].status.phase}' 2>/dev/null)" = "Bound Bound Bound Bound" ] && break; sleep 1
 done
 kk get pv,pvc -A -o json >"$O/k3s-source-pv.json" 2>&1
 SRC_UID_A=$(kk get pv "$PVA" -o 'jsonpath={.metadata.uid}' 2>/dev/null)
@@ -394,6 +417,22 @@ if [ $k3s_up = 1 ]; then
 else
   case_line "$id" FAIL "no restored K3s to read: export exit $x2, cluster-reset exit ${rr:-n/a} (c2-export.err, k3s-reset.log, k3s-restored.log)"
 fi
+# [ROLLBACK-PV-LOCAL-SPEC]: the spec.local local-path PV comes back with spec.local unchanged and no hostPath
+id=fid_r12_local_path_spec_local_restored_unchanged
+if [ $k3s_up = 1 ]; then
+  kk get pv "$PVD" -o json >"$O/k3s-pvd.json" 2>&1
+  src=$(jq -c --arg n "$PVD" '.items[] | select(.metadata.name == $n) | .spec.local' "$O/k3s-source-pv.json" 2>/dev/null)
+  got=$(jq -c '.spec.local // "absent"' "$O/k3s-pvd.json" 2>/dev/null); hp=$(jq -c '.spec.hostPath // "absent"' "$O/k3s-pvd.json" 2>/dev/null)
+  why="K3s source spec.local=$src; restored K3s: spec.local=$got spec.hostPath=$hp; export report: $(jq -c --arg n "$PVD" '[.converted_local_pvs[]? | select(.name == $n)]' "$O/c2-export.json" 2>/dev/null | cut -c1-200) $(head -c 160 "$O/k3s-pvd.json" | oneline 160)"
+  if [ -n "$src" ] && [ "$got" = "$src" ] && [ "$hp" = '"absent"' ]; then case_line "$id" PASS "$why"
+  else case_line "$id" FAIL "$why (want spec.local identical to the source and no hostPath)"; fi
+else case_line "$id" FAIL "no restored K3s to read (export exit $x2, cluster-reset exit ${rr:-n/a})"; fi
+# control: the hostPath DirectoryOrCreate adopted PV exports as Directory with a report entry
+id=fid_r12_hostpath_dirorcreate_exports_directory_reported
+rep_a=$(jq -c --arg n "$PVA" '[.converted_local_pvs[]? | select(.name == $n)]' "$O/c2-export.json" 2>/dev/null)
+why="good export exit $x2; report entry for $PVA: $(cut -c1-240 <<<"$rep_a"); restored hostPath.type ${t:-n/a}"
+if [ "$x2" = 0 ] && [ "$(jq 'length' <<<"$rep_a" 2>/dev/null)" = 1 ] && [ "${t:-}" = Directory ]; then case_line "$id" PASS "$why"
+else case_line "$id" FAIL "$why (want one report entry and type Directory after the restore)"; fi
 
 # ---------------------------------------------------------------- case 4: missing host dir fails the mount on K3s
 id=fid_k3s_restore_missing_dir_fails_mount
