@@ -170,26 +170,22 @@ fn r8_7_a_live_role_after_the_stop_keeps_its_state() {
         e.contains("stop-unit rk-r87-no-such.service: failed") && e.contains("nothing was removed"),
         "{e}"
     );
-    let live = Scan {
-        active_units: vec![crate::service::SERVER_UNIT.to_owned()],
-        existing: vec![data.clone()],
-        ..Scan::default()
+    // R9-2: the gate reads the checked manager answer, not the scan.
+    let unit = |active: bool, load: &str| crate::hostroles::UnitState {
+        name: crate::service::SERVER_UNIT.to_owned(),
+        active,
+        load_state: load.to_owned(),
+        active_state: if active { "active" } else { "inactive" }.to_owned(),
+        ..crate::hostroles::UnitState::default()
     };
-    let e = quiescent(&[], &[], &live).unwrap_err();
-    assert!(
-        e.contains("still active after the stop: rustkube.service"),
-        "{e}"
+    let units = [crate::service::SERVER_UNIT.to_owned()];
+    let e = quiescent(&[], &[], &units, &Ok(vec![unit(true, "masked")]), &[]).unwrap_err();
+    assert!(e.contains("rustkube.service is still active"), "{e}");
+    assert!(quiescent(&[], &[], &[], &Ok(Vec::new()), &[4242]).is_err());
+    assert_eq!(
+        quiescent(&[], &[], &units, &Ok(vec![unit(false, "masked")]), &[]),
+        Ok(())
     );
-    let strays = Scan {
-        stray_pids: vec![4242],
-        ..Scan::default()
-    };
-    assert!(quiescent(&[], &[], &strays).is_err());
-    let residual = Scan {
-        unit_files: vec![crate::service::SERVER_UNIT.to_owned()],
-        ..Scan::default()
-    };
-    assert_eq!(quiescent(&[], &[], &residual), Ok(()));
 }
 
 /// F-324 R8-10: the execution pass's own scan reports what it refused: a
