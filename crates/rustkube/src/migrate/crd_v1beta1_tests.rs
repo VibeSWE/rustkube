@@ -1206,3 +1206,142 @@ fn export_refuses_a_json_crd_with_a_repeated_typed_member() {
     );
     assert_export_mandatory_reject("scope", json, "duplicate key `scope`");
 }
+
+/// `json` as RustKube's stored v1 protobuf, decoded without field validation
+/// (raw JSON it carries is kept verbatim, repeated members included).
+fn lenient_pb(json: &[u8]) -> Vec<u8> {
+    let opts = rk_wire::DecodeOptions {
+        validation: rk_wire::FieldValidation::Ignore,
+        max_len: usize::MAX,
+        ..rk_wire::DecodeOptions::default()
+    };
+    let mut crd: CustomResourceDefinition =
+        rk_wire::decode_json(json, &opts, &mut Vec::new()).unwrap();
+    crd.stamp_type_meta();
+    let mut pb = Vec::new();
+    crd.encode_for_storage(&mut pb).unwrap();
+    pb
+}
+
+/// `native.input.json` as stored protobuf with one managedFields entry whose
+/// `fieldsV1` is the raw JSON `fields`.
+fn native_pb_with_fields_v1(fields: &str) -> Vec<u8> {
+    lenient_pb(&native_with(
+        r#""metadata":{"#,
+        &format!(
+            r#""metadata":{{"managedFields":[{{"manager":"kubectl","operation":"Update","apiVersion":"apiextensions.k8s.io/v1","time":"2026-01-02T03:04:05Z","fieldsType":"FieldsV1","fieldsV1":{fields}}}],"#
+        ),
+    ))
+}
+
+/// The import planner's only reject for the CRD value `value` (stored under
+/// `natives.example.com`): mandatory, its reason holding `want`, nothing planned
+/// for the definition.
+fn assert_import_mandatory_reject(label: &str, value: &[u8], want: &str) {
+    let p = plan::plan(&k3s_source(&[("natives.example.com", value)], false));
+    let r = &p.report.rejects;
+    assert!(
+        r.len() == 1 && r[0].mandatory && r[0].reason.contains(want) && p.report.crds.is_empty(),
+        "{label}: {r:#?} (imported {:?})",
+        p.report.crds
+    );
+}
+
+/// A2-R8-2: the exact native protobuf CRD the export test refuses (a repeated
+/// `f:spec` in `managedFields[0].fieldsV1`) is a mandatory import reject.
+#[test]
+fn import_refuses_a_protobuf_crd_with_a_repeated_fields_v1_member() {
+    let pb = native_pb_with_fields_v1(r#"{"f:spec":{"f:group":{}},"f:spec":{"f:names":{}}}"#);
+    assert_eq!(pb.windows(8).filter(|w| *w == b"\"f:spec\"").count(), 2);
+    assert_import_mandatory_reject("fieldsV1", &pb, "duplicate key `f:spec`");
+}
+
+/// A2-R8-2: a native protobuf CRD whose schema `example` (raw JSON, carried
+/// verbatim) repeats a member is a mandatory import reject too.
+#[test]
+fn import_refuses_a_protobuf_crd_with_a_repeated_schema_json_member() {
+    let pb = lenient_pb(&native_with(
+        r#""example":{"spec": {"b": 1, "a": 2.50}}"#,
+        r#""example":{"spec": {"b": 1, "b": 2}}"#,
+    ));
+    assert!(
+        contains(&pb, br#""b": 1, "b": 2"#),
+        "the raw example is kept"
+    );
+    assert_import_mandatory_reject("schema", &pb, "duplicate key `b`");
+}
+
+/// A2-R8-2 control: one `f:spec` holding both children imports (stored bytes
+/// unchanged) and exports.
+#[test]
+fn protobuf_crd_with_one_fields_v1_spec_imports_and_exports() {
+    let pb = native_pb_with_fields_v1(r#"{"f:spec":{"f:group":{},"f:names":{}}}"#);
+    let p = plan::plan(&k3s_source(&[("natives.example.com", &pb)], false));
+    assert!(p.report.rejects.is_empty(), "{:#?}", p.report.rejects);
+    assert_eq!(
+        entry_value(&p, &format!("{CRD_PREFIX}natives.example.com")),
+        pb.as_slice(),
+        "the stored protobuf is kept as is"
+    );
+    use crate::migrate::export::{SecretPolicy, plan_export, read_rksnap_bytes};
+    let r0 = rk_store_api::INITIAL_REVISION + 1;
+    let entry = rk_store_api::KvEntry {
+        key: format!("{CRD_PREFIX}natives.example.com")
+            .into_bytes()
+            .into(),
+        value: pb.into(),
+        create_rev: rk_store_api::Revision(r0),
+        mod_rev: rk_store_api::Revision(r0),
+        version: 1,
+    };
+    let snap = read_rksnap_bytes(&rksnap(&[entry], r0)).unwrap();
+    let plan = plan_export(&snap, &[], &mut SecretPolicy::identity());
+    assert!(plan.report.rejects.is_empty(), "{:#?}", plan.report.rejects);
+}
+
+/// A2-R8-5 (bundle reader): a literal `\u0000rk-migrate:repeated-members` key,
+/// once, in a schema `example` is ordinary JSON: one source entry, no reject,
+/// the key kept.
+#[test]
+fn bundle_keeps_a_literal_marker_like_example_key() {
+    let json = native_with(
+        r#""example":{"spec": {"b": 1, "a": 2.50}}"#,
+        r#""example":{"\u0000rk-migrate:repeated-members":1}"#,
+    );
+    let src = crate::migrate::bundle::read_bundle(&json).unwrap();
+    assert!(src.rejects.is_empty(), "{:#?}", src.rejects);
+    assert_eq!(src.kvs.len(), 1);
+    assert!(contains(
+        &src.kvs[0].value,
+        br"\u0000rk-migrate:repeated-members"
+    ));
+}
+
+/// F-329 r13 (A): a repeated member anywhere in a bundle document is corrupt
+/// input, the error naming the document, the path and the key, whatever order
+/// the two values come in.
+#[test]
+fn bundle_duplicate_anywhere_is_corrupt_in_either_order() {
+    for (label, from, to) in [
+        (
+            "first",
+            r#""scope":"Namespaced""#,
+            r#""scope":"Namespaced","scope":"Cluster""#,
+        ),
+        (
+            "second",
+            r#""scope":"Namespaced""#,
+            r#""scope":"Cluster","scope":"Namespaced""#,
+        ),
+    ] {
+        let mut json = b"{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{\"name\":\"a\",\"namespace\":\"default\"}}\n".to_vec();
+        json.extend(native_with(from, to));
+        let e = crate::migrate::bundle::read_bundle(&json)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("JSON bundle document 2: duplicate key `scope` in one object at spec "),
+            "{label}: {e}"
+        );
+    }
+}

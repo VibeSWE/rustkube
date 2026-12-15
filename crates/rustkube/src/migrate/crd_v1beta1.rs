@@ -201,6 +201,21 @@ pub(crate) fn no_repeated_members(raw: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("{KIND} value cannot be exported faithfully: {e}"))
 }
 
+/// F-329-A2-R8-2: the import side of [`reparse`]: the decoded CRD's encoded `v1`
+/// JSON, from any stored form (protobuf included), has no repeated member in the
+/// raw JSON it carries verbatim (`managedFields[].fieldsV1`, schema JSON), so no
+/// definition is installed that export would refuse. Only checks: the stored bytes
+/// are kept as they are.
+pub(crate) fn encoded_v1_has_no_repeated_members(
+    crd: &CustomResourceDefinition,
+) -> Result<(), String> {
+    let mut json = Vec::new();
+    rk_wire::encode_json(crd, &mut json).map_err(|e| format!("{KIND} JSON encode: {e}"))?;
+    serde_json::from_slice::<super::bundle::Strict>(&json)
+        .map(|_| ())
+        .map_err(|e| format!("its encoded v1 JSON repeats a member: {e}"))
+}
+
 /// F-329-A2-R7-3: the encoded `v1` JSON of a decoded CRD, parsed duplicate-aware:
 /// raw JSON it carries verbatim (`managedFields[].fieldsV1`, schema `default`,
 /// `example` and `enum` members, also out of a protobuf value) can repeat a member,
@@ -214,8 +229,8 @@ fn reparse(json: &[u8]) -> Result<Value, String> {
 /// `raw` with every integer-spelled `-0` token (outside strings, with no fraction
 /// or exponent) respelled ` 0`, when it has one: Go's `ParseInt("-0")` is 0, while
 /// the float parse of the duplicate-aware reader makes it `-0.0`, which an integer
-/// field refuses. Only the typed probe reads it; free-form JSON keeps `-0`.
-fn int_spelled_negative_zero(raw: &[u8]) -> Option<Vec<u8>> {
+/// field refuses. The beta typed probe and the bundle reader use it.
+pub(super) fn int_spelled_negative_zero(raw: &[u8]) -> Option<Vec<u8>> {
     let mut out: Option<Vec<u8>> = None;
     let (mut in_str, mut esc) = (false, false);
     let mut prev_digit = false;
