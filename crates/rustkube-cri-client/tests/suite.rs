@@ -117,8 +117,12 @@ fn now_ns() -> i64 {
 // Mock CRI runtime state
 // ============================================================================
 
+#[path = "suite/f340_r8.rs"]
+mod f340_r8;
+
 #[derive(Default)]
 struct MockState {
+    recovery: Option<f340_r8::Recovery>,
     seq: u64,
     sandboxes: BTreeMap<String, PodSandbox>,
     sandbox_ips: HashMap<String, String>,
@@ -506,6 +510,9 @@ impl Mock {
             log_path: cfg.log_path.clone(),
             ..ContainerStatus::default()
         };
+        if let Some(recovery) = &mut st.recovery {
+            recovery.created(&c, &s);
+        }
         st.containers.insert(id.clone(), (c, s));
         st.create_requests.push(r);
         Ok(CreateContainerResponse { container_id: id })
@@ -523,6 +530,11 @@ impl Mock {
         c.state = ContainerState::ContainerRunning as i32;
         s.state = c.state;
         s.started_at = now_ns();
+        let debugger = c.metadata.as_ref().is_some_and(|m| m.name == "debugger");
+        if debugger && st.recovery.as_mut().is_some_and(f340_r8::Recovery::started) {
+            st.containers.remove(&r.container_id);
+            return Err(Status::unavailable("reply lost after debugger ran"));
+        }
         Ok(StartContainerResponse {})
     }
 
@@ -547,6 +559,9 @@ impl Mock {
         r: RemoveContainerRequest,
     ) -> Result<RemoveContainerResponse, Status> {
         let mut st = self.st();
+        if let Some(recovery) = &mut st.recovery {
+            recovery.removing(&r.container_id);
+        }
         st.containers
             .remove(&r.container_id)
             .ok_or_else(|| not_found("container", &r.container_id))?;
