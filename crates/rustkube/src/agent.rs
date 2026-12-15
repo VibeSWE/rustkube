@@ -127,8 +127,8 @@ use rustkube_kubelet_rt::{RtPodRuntime, RtRuntimeConfig};
 use rustkube_oci::RegistryConfig;
 use rustkube_server_single::node_metrics::UsageMode;
 use rustkube_server_single::{
-    NodeClient, NodeImageService, NodePodNetwork, NodePodRuntime, NodeRuntime, NodeVolumeManager,
-    UnifiedKubeletEnv,
+    NodeClient, NodeImageService, NodeNftBackend, NodePodNetwork, NodePodRuntime, NodeRuntime,
+    NodeVolumeManager, UnifiedKubeletEnv, open_node_netlink_proxy,
 };
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
@@ -2749,10 +2749,10 @@ async fn wait_failure(mut rx: watch::Receiver<Option<String>>) -> String {
 /// workers) before the task resolves. `ownership` lives inside the task, so
 /// aborting it ([`AgentHandle::abort`]) releases the lock with no teardown,
 /// exactly as a crash would.
-fn spawn_proxy<B: NftBackend + 'static>(
-    controller: ProxyController<B>,
+fn spawn_proxy(
+    controller: ProxyController<NodeNftBackend>,
     ownership: TableOwnership,
-    client: RemoteClient,
+    client: NodeClient,
     shutdown: ShutdownSignal,
 ) -> ProxyTask {
     let handle = controller.handle();
@@ -2811,8 +2811,8 @@ fn finish_proxy_run<B: NftBackend>(
 /// start: [`rustkube_server_single::proxy_owner`]) — under the held
 /// `ownership` and before the first sync can create the table — then
 /// spawns the proxy ([`spawn_proxy`]).
-async fn launch_proxy<B: NftBackend + 'static>(
-    ctl: ProxyController<B>,
+async fn launch_proxy(
+    ctl: ProxyController<NodeNftBackend>,
     ownership: TableOwnership,
     data_dir: &Path,
     client: &RemoteClient,
@@ -2831,7 +2831,12 @@ async fn launch_proxy<B: NftBackend + 'static>(
     let ctl = ctl
         .with_owner_marker(marker)
         .map_err(|e| agent_err(format!("adopt proxy owner marker: {e}")))?;
-    Ok(spawn_proxy(ctl, ownership, client.clone(), shutdown))
+    Ok(spawn_proxy(
+        ctl,
+        ownership,
+        NodeClient::Remote(client.clone()),
+        shutdown,
+    ))
 }
 
 /// Starts `rk-proxy` over the agent's mTLS client (`None` when disabled):
@@ -2851,7 +2856,7 @@ async fn start_proxy(
         AgentProxy::Nftables => {
             let ownership = TableOwnership::acquire(&table)
                 .map_err(|e| agent_err(format!("proxy table ownership: {e}")))?;
-            let ctl = ProxyController::open_netlink(pcfg, None)
+            let ctl = open_node_netlink_proxy(pcfg)
                 .map_err(|e| agent_err(format!("start proxy (nftables): {e}")))?;
             Box::pin(launch_proxy(ctl, ownership, data_dir, client, shutdown)).await?
         }
@@ -2872,16 +2877,22 @@ async fn start_proxy(
                     netns.display()
                 ))
             })?;
-            let ctl = ProxyController::new(pcfg.without_health_check_server(), backend)
-                .map_err(|e| agent_err(format!("start proxy: {e}")))?;
+            let ctl = ProxyController::new(
+                pcfg.without_health_check_server(),
+                NodeNftBackend::Netlink(backend),
+            )
+            .map_err(|e| agent_err(format!("start proxy: {e}")))?;
             Box::pin(launch_proxy(ctl, ownership, data_dir, client, shutdown)).await?
         }
         AgentProxy::Fake(backend) => {
             let ownership = backend
                 .acquire_table_ownership(&table)
                 .map_err(|e| agent_err(format!("proxy table ownership: {e}")))?;
-            let ctl = ProxyController::new(pcfg.without_health_check_server(), Arc::clone(backend))
-                .map_err(|e| agent_err(format!("start proxy: {e}")))?;
+            let ctl = ProxyController::new(
+                pcfg.without_health_check_server(),
+                NodeNftBackend::Fake(Arc::clone(backend)),
+            )
+            .map_err(|e| agent_err(format!("start proxy: {e}")))?;
             Box::pin(launch_proxy(ctl, ownership, data_dir, client, shutdown)).await?
         }
     };

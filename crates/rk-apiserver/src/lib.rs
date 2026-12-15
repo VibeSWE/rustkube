@@ -61,6 +61,7 @@ pub mod compaction;
 pub(crate) mod crd;
 pub mod discovery;
 pub mod dra;
+pub(crate) mod erased;
 pub mod error;
 pub mod fence;
 pub mod flowcontrol;

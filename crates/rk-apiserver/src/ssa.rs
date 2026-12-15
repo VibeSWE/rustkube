@@ -3,12 +3,13 @@
 //! (`k8s.io/apiserver/pkg/endpoints/handlers` + `managedfields`):
 //!
 //! * every POST / PUT / PATCH (main resource, `status`, `scale`,
-//!   `finalize`) runs [`track`] with the request's field manager
-//!   (`fieldManager`, else the `User-Agent` prefix — `managerOrUserAgent`)
-//!   before admission, exactly where upstream runs `UpdateNoErrors`;
-//! * `PATCH` with `application/apply-patch+yaml` runs [`apply`] (bounded,
-//!   fail-closed YAML via [`rk_ssa::yaml`]) and the write keeps the managed
-//!   fields the apply computed ([`Tracking::Applied`]);
+//!   `finalize`) runs [`track_with_live_doc_erased`] with the request's field
+//!   manager (`fieldManager`, else the `User-Agent` prefix —
+//!   `managerOrUserAgent`) before admission, exactly where upstream runs
+//!   `UpdateNoErrors`;
+//! * `PATCH` with `application/apply-patch+yaml` runs [`apply_erased`]
+//!   (bounded, fail-closed YAML via [`rk_ssa::yaml`]) and the write keeps the
+//!   managed fields the apply computed ([`Tracking::Applied`]);
 //! * `fieldManager` / `force` option validation is the upstream
 //!   `ValidateCreateOptions` / `ValidateUpdateOptions` /
 //!   `ValidatePatchOptions` (`422 Invalid`, group `meta.k8s.io`).
@@ -53,7 +54,7 @@ pub enum Tracking<'a> {
     /// A tracked non-apply write by this field manager.
     Update(&'a str),
     /// A server-side apply result: the object already carries the managed
-    /// fields [`apply`] computed.
+    /// fields [`apply_erased`] computed.
     Applied,
 }
 
@@ -162,7 +163,7 @@ pub(crate) fn check_patch_options(
 /// therefore passes a `nil` reset-fields filter to `NewDefaultFieldManager`, so live
 /// v1.37.3 applies no ephemeral reset filter and `"ephemeralcontainers"` falls
 /// through to [`FieldScope::All`].
-fn scope<K: ApiKind>(sub: &str) -> FieldScope {
+fn scope_ops(ops: &crate::erased::KindOps, sub: &str) -> FieldScope {
     use rk_ssa::smd::PathMatcherStep::{Any, Field};
     const STATUS: &[&str] = &["status"];
     // `podResizeStrategy.GetResetFieldsFilter` (+ pod-level `spec.resources`
@@ -190,13 +191,17 @@ fn scope<K: ApiKind>(sub: &str) -> FieldScope {
         &[Field("spec"), Field("resources")],
     ];
     match sub {
-        "status" => K::STATUS_RESET.map_or(FieldScope::Only(STATUS), FieldScope::Reset),
-        "approval" => K::APPROVAL_RESET.map_or(FieldScope::Only(STATUS), FieldScope::Reset),
+        "status" => ops
+            .status_reset
+            .map_or(FieldScope::Only(STATUS), FieldScope::Reset),
+        "approval" => ops
+            .approval_reset
+            .map_or(FieldScope::Only(STATUS), FieldScope::Reset),
         "resize" => FieldScope::Include(RESIZE_PATHS),
         "" | "finalize" => {
-            if let Some(reset) = K::MAIN_RESET {
+            if let Some(reset) = ops.main_reset {
                 FieldScope::Reset(reset)
-            } else if K::DEF.sub & SUB_STATUS != 0 {
+            } else if ops.def.sub & SUB_STATUS != 0 {
                 FieldScope::Exclude(STATUS)
             } else {
                 FieldScope::All
@@ -212,11 +217,12 @@ pub(crate) fn to_value<M: Message>(m: &M) -> ApiResult<Value> {
     crate::rest::with_stage_json(m, value_of)
 }
 
-/// `to_value(&M::default())`, computed once per message type: the create-path
-/// "live" side of every tracked write and apply. One process-wide map keyed by
-/// [`TypeId`] (a `static` in a generic fn is shared by every instantiation, so
-/// the key is what keeps distinct types apart); a failed conversion is not
-/// cached and surfaces exactly like the uncached call.
+/// Non-generic [`to_value`] over a type-erased built-in object.
+pub(crate) fn to_value_erased(m: &dyn crate::erased::DynApiObj) -> ApiResult<Value> {
+    crate::rest::with_stage_json_erased(m, value_of)
+}
+
+/// `to_value(&M::default())`, computed once per message type.
 fn empty_value<M: Message + Default + 'static>() -> ApiResult<Arc<Value>> {
     static CACHE: OnceLock<RwLock<HashMap<TypeId, Arc<Value>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(RwLock::default);
@@ -238,6 +244,23 @@ thread_local! {
         core::cell::RefCell::new(rk_dyndoc::ParseScratch::new());
 }
 
+/// Non-generic `empty_value` keyed by `(ops.type_id)()`.
+fn empty_value_ops(ops: &crate::erased::KindOps) -> ApiResult<Arc<Value>> {
+    static CACHE: OnceLock<RwLock<HashMap<TypeId, Arc<Value>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(RwLock::default);
+    let key = (ops.type_id)();
+    if let Some(v) = cache
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+    {
+        return Ok(Arc::clone(v));
+    }
+    let def_obj = (ops.default_obj)();
+    let v = Arc::new(to_value_erased(&*def_obj)?);
+    let mut map = cache.write().unwrap_or_else(PoisonError::into_inner);
+    Ok(Arc::clone(map.entry(key).or_insert(v)))
+}
 fn value_of(json: &[u8]) -> ApiResult<Value> {
     let limits = rk_ssa::ParseLimits {
         max_bytes: usize::MAX,
@@ -254,22 +277,23 @@ fn value_of(json: &[u8]) -> ApiResult<Value> {
         .map_err(|e| ApiError::internal(format!("failed to convert object to unstructured: {e}")))
 }
 
-/// The static apply / tracking context of kind `K`.
-fn target<'a, K: ApiKind>(
+/// The static apply / tracking context of `ops`.
+fn target_ops<'a>(
+    ops: &crate::erased::KindOps,
     descriptor: rk_ssa::MessageDescriptor,
     manager: &'a str,
     sub: &'a str,
     now: Time,
     empty: Option<&'a Value>,
 ) -> Target<'a> {
-    let def: &'static ResourceDef = K::DEF;
+    let def: &'static ResourceDef = ops.def;
     Target {
         descriptor,
         api_version: def.api_version(),
         kind: def.kind,
         manager,
         subresource: sub,
-        scope: scope::<K>(sub),
+        scope: scope_ops(ops, sub),
         now,
         empty,
         registry: None,
@@ -336,58 +360,50 @@ pub(crate) fn from_dyndoc(doc: &rk_dyndoc::DynDoc) -> Value {
     value_ref_to_smd(doc.root_ref())
 }
 
-/// `FieldManager.UpdateNoErrors` of a non-apply write of `new` over `live`
-/// (`None` on create) by `manager` on subresource `sub`; failures leave
-/// `new` untouched like upstream.
-pub(crate) fn track<K: ApiKind>(
-    live: Option<&K>,
-    new: &mut K,
-    manager: &str,
-    sub: &str,
-    now: Time,
-) {
-    track_with_live_doc(live, None, new, manager, sub, now);
-}
-
-/// Like [`track`], reusing an already-parsed `live_doc` (e.g. from PATCH) to
-/// avoid re-encoding `live` to JSON and re-parsing a second time.
-pub(crate) fn track_with_live_doc<K: ApiKind>(
-    live: Option<&K>,
+/// Tracks SSA managed fields for a create/update/patch over a type-erased
+/// built-in object, reusing a pre-parsed live `DynDoc` when available.
+pub(crate) fn track_with_live_doc_erased(
+    ops: &crate::erased::KindOps,
+    live: Option<&dyn crate::erased::DynApiObj>,
     live_doc: Option<&rk_dyndoc::DynDoc>,
-    new: &mut K,
+    new: &mut dyn crate::erased::DynApiObj,
     manager: &str,
     sub: &str,
     now: Time,
 ) {
-    let Some(descriptor) = crate::patch::descriptor::<K>() else {
+    let Some(descriptor) = crate::patch::descriptor_by_id(ops.msg_id) else {
         return;
     };
-    let empty = K::default();
     let cached;
-    let (live, lv) = match live {
+    let empty_managed: &[ManagedFieldsEntry] = &[];
+    let (lv, live_managed, live_uid): (Cow<'_, Value>, &[ManagedFieldsEntry], &str) = match live {
         Some(l) => match live_doc {
-            Some(doc) => (l, Cow::Owned(from_dyndoc(doc))),
-            None => match to_value(l) {
-                Ok(v) => (l, Cow::Owned(v)),
+            Some(doc) => (
+                Cow::Owned(from_dyndoc(doc)),
+                &l.meta().managed_fields,
+                &l.meta().uid,
+            ),
+            None => match to_value_erased(l) {
+                Ok(v) => (Cow::Owned(v), &l.meta().managed_fields, &l.meta().uid),
                 Err(_) => return,
             },
         },
-        None => match empty_value::<K>() {
+        None => match empty_value_ops(ops) {
             Ok(v) => {
                 cached = v;
-                (&empty, Cow::Borrowed(&*cached))
+                (Cow::Borrowed(&*cached), empty_managed, "")
             }
             Err(_) => return,
         },
     };
-    let Ok(nv) = to_value(&*new) else {
+    let Ok(nv) = to_value_erased(new) else {
         return;
     };
-    let t = target::<K>(descriptor, manager, sub, now, None);
+    let t = target_ops(ops, descriptor, manager, sub, now, None);
     let l = Side {
         value: lv,
-        managed: &live.meta().managed_fields,
-        uid: &live.meta().uid,
+        managed: live_managed,
+        uid: live_uid,
     };
     if let Some(m) = tracked(&t, &l, &nv, &new.meta().managed_fields) {
         new.meta_mut().managed_fields = m;
@@ -546,35 +562,47 @@ pub(crate) struct ApplyOutcome<T> {
     pub pinned: Option<String>,
 }
 
-/// Server-side apply of `req` onto `live` (`None`: the object does not
-/// exist yet), returning the object to write (with its new managed fields)
-/// and the strict-decoding warnings.
-pub(crate) fn apply<K: ApiKind>(
-    live: Option<&K>,
+/// Non-generic server-side apply of `req` onto `live` (`None`: the object
+/// does not exist yet).
+pub(crate) fn apply_erased(
+    ops: &crate::erased::KindOps,
+    live: Option<&dyn crate::erased::DynApiObj>,
     req: &ApplyRequest<'_>,
-) -> ApiResult<ApplyOutcome<K>> {
-    let descriptor = crate::patch::descriptor::<K>()
+) -> ApiResult<ApplyOutcome<crate::erased::ErasedObj>> {
+    let descriptor = crate::patch::descriptor_by_id(ops.msg_id)
         .ok_or_else(|| ApiError::internal("no schema for server-side apply"))?;
-    let empty = K::default();
-    let empty_value = empty_value::<K>()?;
-    let t = target::<K>(
+    let empty_value = empty_value_ops(ops)?;
+    let t = target_ops(
+        ops,
         descriptor,
         req.manager,
         req.sub,
         req.now,
         Some(&*empty_value),
     );
-    let (live, value) = match live {
-        Some(l) => (l, Cow::Owned(to_value(l)?)),
-        None => (&empty, Cow::Borrowed(&*empty_value)),
+    let empty_managed: &[ManagedFieldsEntry] = &[];
+    let (value, managed, uid): (Cow<'_, Value>, &[ManagedFieldsEntry], &str) = match live {
+        Some(l) => (
+            Cow::Owned(to_value_erased(l)?),
+            &l.meta().managed_fields,
+            &l.meta().uid,
+        ),
+        None => (Cow::Borrowed(&*empty_value), empty_managed, ""),
     };
     let side = Side {
         value,
-        managed: &live.meta().managed_fields,
-        uid: &live.meta().uid,
+        managed,
+        uid,
     };
     let out = apply_values(&t, &side, req)?;
-    let mut obj: K = decode_applied(&out.json)?;
+    let opts = DecodeOptions {
+        validation: FieldValidation::Ignore,
+        max_len: usize::MAX,
+        ..DecodeOptions::default()
+    };
+    let mut ignored = Vec::new();
+    let mut obj =
+        (ops.decode_json)(&out.json, &opts, &mut ignored).map_err(|e| ApiError::wire(&e))?;
     obj.apply_defaults();
     obj.meta_mut().managed_fields = out.managed;
     Ok(ApplyOutcome {
@@ -728,14 +756,15 @@ pub(crate) struct ScaleApplied {
 ///   the parent with `time = None` for a newly recorded `Update` entry and
 ///   sorts via `encodeManagedFields` (`managedfields.go:202`), placing timeless
 ///   entries ahead of timestamped entries of the same operation.
-pub(crate) fn track_scale<K: ApiKind>(
-    parent: &K,
+pub(crate) fn track_scale_erased(
+    def: &ResourceDef,
+    parent: &dyn crate::erased::DynApiObj,
     old_scale: &Scale,
     new_scale: &Scale,
     manager: &str,
     now: Time,
 ) -> Option<Vec<ManagedFieldsEntry>> {
-    let ver = K::DEF.api_version();
+    let ver = def.api_version();
     track_scale_at(
         ver,
         &parent.meta().managed_fields,
@@ -748,7 +777,7 @@ pub(crate) fn track_scale<K: ApiKind>(
     )
 }
 
-/// [`track_scale`] for any parent (including multi-version custom resources
+/// [`track_scale_erased`] for any parent (including multi-version custom resources
 /// whose declared versions are listed in `parent_paths` with `Some(path)` when
 /// `/scale` is enabled and `None` when disabled, per
 /// `customresource_handler.go:708-725` and `scalehandler.go:62-162`).

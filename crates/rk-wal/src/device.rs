@@ -533,9 +533,9 @@ pub fn preallocate_new(f: &File, len: u64, want_nocow: bool) -> Result<(Option<b
 /// metadata-only [`preallocate_new`].
 pub fn zero_fill_new(f: &mut File, len: u64, want_nocow: bool) -> Result<Option<bool>> {
     let nocow = apply_nocow_empty(f, want_nocow);
-    // One shared read-only zero chunk (in .bss): the old `vec![0u8; 1 << 20]` heap-allocated
-    // and zeroed a fresh MiB for every created probe file.
-    static ZEROS: [u8; 1 << 20] = [0u8; 1 << 20];
+    // One shared read-only zero chunk (16 KiB keeps `.rodata` compact; an immutable
+    // `static` goes into `.rodata`, not `.bss`, and the startup probe file is small).
+    static ZEROS: [u8; 16 * 1024] = [0u8; 16 * 1024];
     let chunk = &ZEROS;
     let mut left = len;
     while left > 0 {

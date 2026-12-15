@@ -165,6 +165,11 @@ pub(crate) fn scale_of_admission(ao: &AdmissionObject) -> ApiResult<Scale> {
 
 /// `autoscaling/v1.Scale` view of `obj`.
 pub fn scale_of<K: ApiKind>(obj: &K) -> ApiResult<Scale> {
+    scale_of_erased(obj)
+}
+
+/// Non-generic [`scale_of`].
+pub(crate) fn scale_of_erased(obj: &dyn crate::erased::DynApiObj) -> ApiResult<Scale> {
     let view = obj.scale().ok_or_else(ApiError::route_not_found)?;
     let m = obj.meta();
     Ok(Scale {
@@ -245,8 +250,16 @@ fn ensure_scale_namespace<K: ApiKind>(ns: &str, scale: &mut Scale) -> ApiResult<
 /// Read-only namespace match check on a `/scale` object (post-mutation / SSA):
 /// a non-empty namespace other than the URL's is a `400`.
 pub(crate) fn check_scale_namespace<K: ApiKind>(ns: &str, scale: &Scale) -> ApiResult<()> {
+    check_scale_namespace_def(K::DEF, ns, scale)
+}
+
+pub(crate) fn check_scale_namespace_def(
+    def: &registry::ResourceDef,
+    ns: &str,
+    scale: &Scale,
+) -> ApiResult<()> {
     let got = &scale.metadata.namespace;
-    let want = if K::DEF.namespaced { ns } else { "" };
+    let want = if def.namespaced { ns } else { "" };
     if got.is_empty() || got == want || want.is_empty() {
         return Ok(());
     }
@@ -257,14 +270,19 @@ pub(crate) fn check_scale_namespace<K: ApiKind>(ns: &str, scale: &Scale) -> ApiR
 
 /// The `Scale`'s `metadata.uid` precondition against the parent
 /// (`apps/deployment/storage/storage.go:463`).
-pub(crate) fn check_scale_uid<K: ApiKind>(obj: &K, scale: &Scale, name: &str) -> ApiResult<()> {
+pub(crate) fn check_scale_uid_erased(
+    def: &registry::ResourceDef,
+    obj: &dyn crate::erased::DynApiObj,
+    scale: &Scale,
+    name: &str,
+) -> ApiResult<()> {
     let uid = &scale.metadata.uid;
     if uid.is_empty() || *uid == obj.meta().uid {
         return Ok(());
     }
-    let scale_gr = format!("{}/scale", K::DEF.resource);
+    let scale_gr = format!("{}/scale", def.resource);
     Err(ApiError::conflict(
-        gr(K::DEF.group, &scale_gr),
+        gr(def.group, &scale_gr),
         name,
         &format!(
             "Precondition failed: UID in precondition: {uid}, UID in object meta: {}",
@@ -275,15 +293,16 @@ pub(crate) fn check_scale_uid<K: ApiKind>(obj: &K, scale: &Scale, name: &str) ->
 
 /// Post-mutation `Scale` validation and UID check
 /// (`apps/deployment/storage/storage.go:458-469`).
-pub(crate) fn validate_scale_update<K: ApiKind>(
+pub(crate) fn validate_scale_update_erased(
+    def: &registry::ResourceDef,
     ns: &str,
     name: &str,
-    obj: &K,
+    obj: &dyn crate::erased::DynApiObj,
     scale: &Scale,
 ) -> ApiResult<()> {
-    check_scale_namespace::<K>(ns, scale)?;
+    check_scale_namespace_def(def, ns, scale)?;
     check_scale(name, scale)?;
-    check_scale_uid(obj, scale, name)
+    check_scale_uid_erased(def, obj, scale, name)
 }
 
 fn bind_conflict(name: &str, why: &str) -> ApiError {
@@ -437,7 +456,7 @@ fn can_ignore_pdb(pod: &Pod) -> bool {
 impl<S: KvStore> ApiPipeline<S> {
     /// GET `/scale`.
     pub async fn get_scale<K: ApiKind>(&self, ns: &str, name: &str) -> ApiResult<Scale> {
-        crate::pipeline::check_item_scope::<K>(ns)?;
+        crate::pipeline::check_item_scope_def(K::DEF, ns)?;
         let obj = self.get::<K>(ns, name, "").await?;
         scale_of(&obj)
     }
@@ -481,7 +500,7 @@ impl<S: KvStore> ApiPipeline<S> {
         w: &WriteOpts<'_>,
         is_put: bool,
     ) -> ApiResult<Scale> {
-        crate::pipeline::check_item_scope::<K>(ns)?;
+        crate::pipeline::check_item_scope_def(K::DEF, ns)?;
         let mut scale = scale.clone();
         ensure_scale_namespace::<K>(ns, &mut scale)?;
         check_scale_name(name, &scale)?;
@@ -519,7 +538,7 @@ impl<S: KvStore> ApiPipeline<S> {
         req: &crate::ssa::ApplyRequest<'_>,
         w: &WriteOpts<'_>,
     ) -> ApiResult<(Scale, Vec<String>)> {
-        crate::pipeline::check_item_scope::<K>(ns)?;
+        crate::pipeline::check_item_scope_def(K::DEF, ns)?;
         for _ in 0..MAX_RETRIES {
             let (entry, mut obj) = self.fetch_obj::<K>(ns, name).await?;
             obj.stamp_type_meta();
@@ -528,14 +547,19 @@ impl<S: KvStore> ApiPipeline<S> {
             let scale = &out.obj.scale;
             check_scale_namespace::<K>(ns, scale)?;
             check_scale(name, scale)?;
-            check_scale_uid(&obj, scale, name)?;
+            check_scale_uid_erased(K::DEF, &obj, scale, name)?;
             let read_rv = rv_string(entry.mod_rev);
             let pinned =
                 crate::rest::check_apply_rv(qr::<K>(), name, out.pinned.as_deref(), entry.mod_rev)?;
             if out.pinned.is_some() && !pinned && !K::DEF.unconditional_update {
-                return Err(crate::pipeline::unconditional_update_invalid::<K>(name));
+                return Err(crate::pipeline::unconditional_update_invalid_def(
+                    K::DEF,
+                    name,
+                ));
             }
-            let admitted = self.admit_scale_mutate(&obj, scale, ns, name, w).await?;
+            let admitted = self
+                .admit_scale_mutate_erased(K::DEF, &obj, scale, ns, name, w)
+                .await?;
             if !obj.set_replicas(admitted.spec.replicas) {
                 return Err(ApiError::route_not_found());
             }
@@ -554,15 +578,16 @@ impl<S: KvStore> ApiPipeline<S> {
     /// sub-resource `scale`), matching upstream `scaleUpdatedObjectInfo.UpdatedObject`
     /// (`apps/deployment/storage/storage.go:445`): built-in mutating chain, then
     /// dynamic mutating hooks. Runs BEFORE the RV comparison on client PUT.
-    pub(crate) async fn admit_scale_mutate<K: ApiKind>(
+    pub(crate) async fn admit_scale_mutate_erased(
         &self,
-        obj: &K,
+        def: &'static registry::ResourceDef,
+        obj: &dyn crate::erased::DynApiObj,
         scale: &Scale,
         ns: &str,
         name: &str,
         w: &WriteOpts<'_>,
     ) -> ApiResult<Scale> {
-        let old_scale = scale_of(obj)?;
+        let old_scale = scale_of_erased(obj)?;
         let a = Admit {
             op: AdmissionOperation::Update,
             ns,
@@ -575,13 +600,12 @@ impl<S: KvStore> ApiPipeline<S> {
         if self.static_admits() {
             let mut ao = AdmissionObject::scale(out);
             let _ = self
-                .admit_mutate_raw(K::DEF, &a, &mut ao, Some(&old_ao), w)
+                .admit_mutate_raw(def, &a, &mut ao, Some(&old_ao), w)
                 .await?;
             out = scale_of_admission(&ao)?;
         }
         if self.hooks.active() {
-            let d = K::DEF;
-            let mut req = self.hook_request((d.group, d.version, d.resource), "Scale", &a, w);
+            let mut req = self.hook_request((def.group, def.version, def.resource), "Scale", &a, w);
             req.kind_gv = Some(("autoscaling".to_owned(), "v1".to_owned()));
             let old = scale_value(&old_scale)?;
             let mut v = scale_value(&out)?;
@@ -593,19 +617,16 @@ impl<S: KvStore> ApiPipeline<S> {
         Ok(out)
     }
 
-    /// Validating admission phase of a `/scale` write (`autoscaling/v1 Scale`,
-    /// sub-resource `scale`), matching upstream `toScaleUpdateValidation`
-    /// (`apps/deployment/storage/storage.go:356`): static validation plugins,
-    /// then dynamic validating hooks. Runs AFTER the RV check.
-    pub(crate) async fn admit_scale_validate<K: ApiKind>(
+    pub(crate) async fn admit_scale_validate_erased(
         &self,
-        obj: &K,
+        def: &'static registry::ResourceDef,
+        obj: &dyn crate::erased::DynApiObj,
         scale: &Scale,
         ns: &str,
         name: &str,
         w: &WriteOpts<'_>,
     ) -> ApiResult<()> {
-        let old_scale = scale_of(obj)?;
+        let old_scale = scale_of_erased(obj)?;
         let a = Admit {
             op: AdmissionOperation::Update,
             ns,
@@ -616,12 +637,11 @@ impl<S: KvStore> ApiPipeline<S> {
         let old_ao = AdmissionObject::scale(old_scale.clone());
         if self.static_admits() {
             let ao = AdmissionObject::scale(scale.clone());
-            self.admit_validate_raw(K::DEF, &a, &ao, Some(&old_ao), w)
+            self.admit_validate_raw(def, &a, &ao, Some(&old_ao), w)
                 .await?;
         }
         if self.hooks.active() {
-            let d = K::DEF;
-            let mut req = self.hook_request((d.group, d.version, d.resource), "Scale", &a, w);
+            let mut req = self.hook_request((def.group, def.version, def.resource), "Scale", &a, w);
             req.kind_gv = Some(("autoscaling".to_owned(), "v1".to_owned()));
             let old = scale_value(&old_scale)?;
             let v = scale_value(scale)?;

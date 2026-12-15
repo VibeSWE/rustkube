@@ -28,7 +28,7 @@ if [[ "$RUSTKUBE_USE_LLD" == "1" ]] && ! command -v ld.lld >/dev/null 2>&1; then
     exit 2
 fi
 export RELEASE_PROFILE=release CARGO_INCREMENTAL=0
-unset RUSTKUBE_PGO_USE RUSTKUBE_PGO_GENERATE CARGO_PROFILE_RELEASE_LTO CARGO_PROFILE_RELEASE_CODEGEN_UNITS
+unset RUSTKUBE_PGO_USE RUSTKUBE_PGO_GENERATE RUSTKUBE_BUILD_STD RUSTKUBE_UNWIND_TABLES CARGO_PROFILE_RELEASE_LTO CARGO_PROFILE_RELEASE_CODEGEN_UNITS
 version=$(python3 -I -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
 if [[ "$ref" == refs/tags/* ]]; then
     tag=${ref#refs/tags/}

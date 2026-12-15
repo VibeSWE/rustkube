@@ -12,7 +12,11 @@
 //! never observe the write. Iteration yields entries in ascending UTF-8 name
 //! order, exactly like the `BTreeMap<Arc<str>, Arc<T>>` it replaces.
 
+use core::any::Any;
 use std::sync::Arc;
+
+/// Type-erased cached object handle shared across snapshots and buckets.
+pub(crate) type ErasedObj = Arc<dyn Any + Send + Sync>;
 
 /// Maximum number of entries per chunk. A full chunk is split in two halves
 /// (or, for an append past the last key, a fresh chunk is opened), so the
@@ -36,14 +40,14 @@ type Chunk<T> = Vec<Entry<T>>;
 /// Invariants: every chunk is non-empty and holds at most [`CHUNK_MAX`]
 /// entries, names are strictly ascending across the concatenation of all
 /// chunks, and `len` equals the total number of entries.
-pub(crate) struct ChunkedBucket<T> {
+pub(crate) struct ChunkedBucket<T: ?Sized> {
     chunks: Vec<Arc<Chunk<T>>>,
     len: usize,
 }
 
 const _: () = assert!(core::mem::size_of::<ChunkedBucket<()>>() <= 32);
 
-impl<T> Default for ChunkedBucket<T> {
+impl<T: ?Sized> Default for ChunkedBucket<T> {
     fn default() -> Self {
         Self {
             chunks: Vec::new(),
@@ -52,7 +56,7 @@ impl<T> Default for ChunkedBucket<T> {
     }
 }
 
-impl<T> Clone for ChunkedBucket<T> {
+impl<T: ?Sized> Clone for ChunkedBucket<T> {
     /// Clones the chunk spine only; every chunk stays shared.
     fn clone(&self) -> Self {
         Self {
@@ -64,14 +68,14 @@ impl<T> Clone for ChunkedBucket<T> {
 
 /// Binary search for `name` inside one sorted chunk.
 #[inline]
-fn search<T>(chunk: &[Entry<T>], name: &str) -> Result<usize, usize> {
+fn search<T: ?Sized>(chunk: &[Entry<T>], name: &str) -> Result<usize, usize> {
     chunk.binary_search_by(|entry| (*entry.0).cmp(name))
 }
 
 /// Uniquely owned access to the chunk in `slot`. When an older snapshot
 /// still shares the chunk it is copied first (with `extra` spare capacity),
 /// so the shared original is never mutated.
-fn chunk_mut<T>(slot: &mut Arc<Chunk<T>>, extra: usize) -> &mut Chunk<T> {
+fn chunk_mut<T: ?Sized>(slot: &mut Arc<Chunk<T>>, extra: usize) -> &mut Chunk<T> {
     if Arc::get_mut(slot).is_none() {
         let mut owned = Vec::with_capacity(slot.len().saturating_add(extra));
         owned.extend_from_slice(slot.as_slice());
@@ -80,7 +84,7 @@ fn chunk_mut<T>(slot: &mut Arc<Chunk<T>>, extra: usize) -> &mut Chunk<T> {
     Arc::make_mut(slot)
 }
 
-impl<T> ChunkedBucket<T> {
+impl<T: ?Sized> ChunkedBucket<T> {
     /// Index of the first chunk whose last name is `>= name`
     /// (`chunks.len()` when `name` sorts after every stored name).
     #[inline]

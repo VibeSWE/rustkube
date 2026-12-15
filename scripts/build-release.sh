@@ -80,10 +80,25 @@ elif [[ -n "$pgo_use" ]]; then
     fi
 fi
 
+# Opt-in nightly `-Z build-std=std,panic_abort` rebuilds libstd under the
+# release profile (`opt-level = "z"`, fat LTO) without `panic_immediate_abort`
+# (so panic messages stay intact) and drops DWARF `.eh_frame` unwind tables by
+# default (`RUSTKUBE_UNWIND_TABLES=1` retains them). Disabled by default; CI,
+# MSRV, conformance, and official releases stay on stable Cargo.
+build_std_args=()
+if [[ "${RUSTKUBE_BUILD_STD:-0}" == "1" ]]; then
+    build_std_args=(-Z build-std=std,panic_abort)
+    if [[ "${RUSTKUBE_UNWIND_TABLES:-0}" != "1" ]]; then
+        append_rustflag "-Cforce-unwind-tables=no"
+    fi
+elif [[ "${RUSTKUBE_UNWIND_TABLES:-}" == "0" ]]; then
+    append_rustflag "-Cforce-unwind-tables=no"
+fi
+
 # Phase-0 spike crates (`rk-*-spike`) are evidence-only and never shipped: keep their
 # binaries (e.g. rk-runtime-spike's rustkube-anchor/rt/launch, rk-wal-spike's
 # rk-wal-spike-bench) out of release artifacts.
 exec cargo build --locked --workspace \
     --exclude rk-apigen-spike --exclude rk-proxy-spike --exclude rk-raft-spike \
     --exclude rk-runtime-spike --exclude rk-wal-spike \
-    --target "$target" --profile "$profile" "$@"
+    --target "$target" --profile "$profile" "${build_std_args[@]}" "$@"

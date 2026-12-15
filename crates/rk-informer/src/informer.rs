@@ -2,7 +2,9 @@
 //! KEP-3157 `WatchList`, `410 Gone` relist recovery, bookmarks, and periodic resync).
 
 use core::fmt;
-use core::future::Future;
+use core::future::{Future, poll_fn};
+use core::pin::Pin;
+use core::task::{Context, Poll};
 use core::time::Duration;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -17,11 +19,12 @@ use tokio::sync::{Notify, watch};
 use crate::clock::{BackoffConfig, BackoffState, ClockInstant, InformerClock, ShutdownSignal};
 use crate::error::InformerError;
 use crate::events::{
-    EventHub, EventSubscription, InformerEvent, SubscriptionConfig, SyncHandlerGuard,
+    EventHub, EventSubscription, InformerEvent, PendingSingleDispatch, SubscriptionConfig,
+    SyncHandlerGuard,
 };
 use crate::index::IndexDef;
 use crate::key::validate_meta_key;
-use crate::store::{IndexerStore, Lister, StagedSnapshot};
+use crate::store::{IndexerStore, Lister, StagedSnapshot, StoreTypeOps};
 
 /// Default page size passed in `ListOptions.limit` during initial list and relist.
 pub const DEFAULT_LIST_PAGE_LIMIT: i64 = 500;
@@ -450,11 +453,9 @@ impl RunState {
     }
 }
 
-struct InformerInner<T> {
+/// Non-generic runtime coordination state shared across all informer types.
+pub(crate) struct InformerRuntime {
     config: InformerConfig,
-    transform: Option<InformerTransform<T>>,
-    store: IndexerStore<T>,
-    hub: Arc<EventHub<T>>,
     run_state: Mutex<RunState>,
     sync_tx: watch::Sender<SyncSnapshot>,
     run_exited: Notify,
@@ -462,22 +463,20 @@ struct InformerInner<T> {
     stats: AtomicStats,
 }
 
-impl<T: ResourceObject> InformerInner<T> {
-    #[inline]
-    fn apply_ingest_transform(&self, obj: &mut T) {
-        if self.config.strip_managed_fields {
-            let mf = &mut obj.metadata_mut().managed_fields;
-            if !mf.is_empty() || mf.capacity() > 0 {
-                *mf = Vec::new();
-            }
-        }
-        if let Some(transform) = self.transform.as_ref() {
-            transform(obj);
-        }
+impl InformerRuntime {
+    fn new(config: InformerConfig) -> Arc<Self> {
+        let run_state = RunState::new();
+        let (sync_tx, _rx) = watch::channel(run_state.snapshot);
+        Arc::new(Self {
+            config,
+            run_state: Mutex::new(run_state),
+            sync_tx,
+            run_exited: Notify::new(),
+            initial_dispatch_rv: OnceLock::new(),
+            stats: AtomicStats::default(),
+        })
     }
-}
 
-impl<T> InformerInner<T> {
     fn mark_synced(&self, run_gen: u64) {
         let mut state = self
             .run_state
@@ -490,174 +489,14 @@ impl<T> InformerInner<T> {
             self.sync_tx.send_replace(state.snapshot);
         }
     }
-}
 
-/// RAII ownership guard ensuring single-runner exclusivity and atomic
-/// `Pending -> Stopped` + ownership release + exit notification under `run_state`.
-pub(crate) struct RunGuard<T> {
-    inner: Arc<InformerInner<T>>,
-    run_gen: u64,
-}
-
-impl<T> Drop for RunGuard<T> {
-    fn drop(&mut self) {
-        let mut state = self
-            .inner
-            .run_state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if state.active.is_some_and(|(g, _)| g == self.run_gen) {
-            state.active = None;
-            if state.snapshot.phase == SyncPhase::Pending {
-                state.snapshot.phase = SyncPhase::Stopped;
-                state.snapshot.last_stopped_gen = self.run_gen;
-                self.inner.sync_tx.send_replace(state.snapshot);
-            }
-            self.inner.run_exited.notify_waiters();
-        }
-    }
-}
-
-/// Result of attempting to prepare a factory-owned reflector run.
-pub(crate) enum PreparedFactoryRun<T> {
-    /// Ownership acquired immediately before task spawn.
-    Acquired {
-        guard: RunGuard<T>,
-        min_run_gen: u64,
-    },
-    /// Previous run owned by the same factory is aborting; task awaits its exit.
-    WaitForAborted { min_run_gen: u64 },
-    /// A non-aborted runner (such as a direct `informer.run()` caller) is active.
-    AlreadyRunning,
-}
-
-/// Zero-copy, single-reflector shared informer hub for resource type `T`.
-///
-/// Cloning [`SharedIndexInformer<T>`] returns a handle to the same underlying
-/// cache, indexes, event hub, and sync state.
-pub struct SharedIndexInformer<T> {
-    inner: Arc<InformerInner<T>>,
-}
-
-impl<T> Clone for SharedIndexInformer<T> {
-    fn clone(&self) -> Self {
-        Self {
-            inner: Arc::clone(&self.inner),
-        }
-    }
-}
-
-impl<T: ResourceObject> fmt::Debug for SharedIndexInformer<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SharedIndexInformer")
-            .field("gvr", &T::gvr())
-            .field("scope", &self.inner.config.scope)
-            .field("has_synced", &self.has_synced())
-            .field("objects_cached", &self.inner.store.len())
-            .finish()
-    }
-}
-
-impl<T: ResourceObject> SharedIndexInformer<T> {
-    /// Creates a new [`SharedIndexInformer`] validated against `T::is_namespaced()`.
-    pub fn new(config: InformerConfig) -> Result<Self, InformerError> {
-        Self::with_options(config, None, None)
-    }
-
-    /// Creates a new [`SharedIndexInformer`] with an ingest [`InformerTransform<T>`]
-    /// executed on every decoded object before wrapping it in `Arc<T>`.
-    pub fn with_transform(
-        config: InformerConfig,
-        transform: InformerTransform<T>,
-    ) -> Result<Self, InformerError> {
-        Self::with_options(config, Some(transform), None)
-    }
-
-    /// Creates a new [`SharedIndexInformer`] with optional ingest `transform`
-    /// and storeless `tombstone` constructor.
-    ///
-    /// When `config.retain_store` is `false`, `tombstone` must be `Some` so
-    /// relist disappearances and same-key UID replacements still synthesize
-    /// semantically complete [`InformerEvent::Deleted`] events.
-    pub fn with_options(
-        config: InformerConfig,
-        transform: Option<InformerTransform<T>>,
-        tombstone: Option<TombstoneFn<T>>,
-    ) -> Result<Self, InformerError> {
-        config.validate(T::is_namespaced())?;
-        if !config.retain_store && tombstone.is_none() {
-            return Err(InformerError::invalid_config(
-                "retain_store=false requires a tombstone constructor; use SharedIndexInformer::new_storeless, SharedIndexInformer::with_options, or SharedInformerFactory::storeless_informer",
-            ));
-        }
-        let store = IndexerStore::new(
-            config.max_objects,
-            config.retain_store,
-            config.track_relist_keys,
-            tombstone,
-        );
-        let run_state = RunState::new();
-        let (sync_tx, _rx) = watch::channel(run_state.snapshot);
-        Ok(Self {
-            inner: Arc::new(InformerInner {
-                config,
-                transform,
-                store,
-                hub: Arc::new(EventHub::new()),
-                run_state: Mutex::new(run_state),
-                sync_tx,
-                run_exited: Notify::new(),
-                initial_dispatch_rv: OnceLock::new(),
-                stats: AtomicStats::default(),
-            }),
-        })
-    }
-
-    /// Registers a named secondary index on this informer's cache.
-    ///
-    /// Safe to call both before [`Self::run`] and while running (existing cached
-    /// objects are backfilled atomically).
-    pub fn add_index(&self, def: IndexDef<T>) -> Result<(), InformerError> {
-        self.inner.store.add_index(def)
-    }
-
-    /// Returns a concurrent [`Lister<T>`] reading from this informer's cache.
-    ///
-    /// Snapshot reads acquire a brief shared [`tokio::sync::watch`] read lock to
-    /// clone an immutable snapshot `Arc` and never touch the writer mutex;
-    /// label-selector queries acquire a brief shared [`std::sync::RwLock`] read
-    /// lock over the `rk-meta-soa` table and its paired snapshot.
-    #[must_use]
-    pub fn lister(&self) -> Lister<T> {
-        self.inner.store.lister()
-    }
-
-    /// `true` once the initial `List` or `WatchList` (`initial-events-end`
-    /// bookmark) has populated the cache. Remains `true` across reconnects and
-    /// `410 Gone` relists.
     #[inline]
-    #[must_use]
-    pub fn has_synced(&self) -> bool {
-        self.inner.sync_tx.borrow().phase == SyncPhase::Synced
+    pub(crate) fn has_synced(&self) -> bool {
+        self.sync_tx.borrow().phase == SyncPhase::Synced
     }
 
-    /// Immutable `resourceVersion` of the initial `List` or `WatchList`
-    /// snapshot, recorded only after every initial `Added` delta has finished
-    /// dispatching to all subscribers.
-    ///
-    /// Returns `None` until initial batch dispatch completes (and remains
-    /// pinned to that first snapshot's `resourceVersion` across subsequent
-    /// reconnects and `410 Gone` relists).
-    #[inline]
-    #[must_use]
-    pub fn initial_dispatch_rv(&self) -> Option<&str> {
-        self.inner.initial_dispatch_rv.get().map(String::as_str)
-    }
-
-    /// Resolves `Ok(())` once [`Self::has_synced`] becomes `true`, or
-    /// `Err(InformerErrorKind::Cancelled)` if the reflector stops before syncing.
-    pub async fn wait_for_sync(&self) -> Result<(), InformerError> {
-        let mut rx = self.inner.sync_tx.subscribe();
+    async fn wait_for_sync(&self) -> Result<(), InformerError> {
+        let mut rx = self.sync_tx.subscribe();
         let initial = *rx.borrow_and_update();
         match initial.phase {
             SyncPhase::Synced => return Ok(()),
@@ -694,83 +533,28 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
         }
     }
 
-    /// Subscribes a bounded event handler with `capacity` and default
-    /// [`OverflowPolicy::DropAndFlagResync`](crate::OverflowPolicy::DropAndFlagResync).
-    pub fn add_event_handler(
-        &self,
-        capacity: usize,
-    ) -> Result<EventSubscription<T>, InformerError> {
-        self.subscribe(SubscriptionConfig::new(capacity))
-    }
-
-    /// Subscribes a bounded event handler with explicit [`SubscriptionConfig`].
-    ///
-    /// When `config.seed_initial_snapshot` is `true`, snapshot capture, initial
-    /// seeding, and hub registration execute atomically under the store writer
-    /// boundary so no event can be missed, duplicated, or delivered ahead of
-    /// the seeded snapshot.
-    pub fn subscribe(
-        &self,
-        config: SubscriptionConfig,
-    ) -> Result<EventSubscription<T>, InformerError> {
-        if config.seed_initial_snapshot {
-            self.inner.store.subscribe_seeded(&self.inner.hub, config)
-        } else {
-            self.inner.hub.subscribe_unseeded(config)
-        }
-    }
-
-    /// Registers an inline synchronous event handler (zero intermediate channel,
-    /// ideal for fast key-enqueuing into a controller workqueue).
-    pub fn add_sync_handler(
-        &self,
-        handler: impl Fn(&InformerEvent<T>) + Send + Sync + 'static,
-    ) -> SyncHandlerGuard<T> {
-        self.inner.hub.add_sync_handler(Arc::new(handler))
-    }
-
-    /// Active subscriber count (bounded channels + inline sync handlers).
-    #[must_use]
-    pub fn subscriber_count(&self) -> usize {
-        self.inner.hub.subscriber_count()
-    }
-
-    /// Active configuration.
-    #[inline]
-    #[must_use]
-    pub fn config(&self) -> &InformerConfig {
-        &self.inner.config
-    }
-
-    /// Snapshot of current operational statistics.
-    #[must_use]
-    pub fn stats(&self) -> InformerStats {
-        let (soa_memory_bytes, soa_live_symbols) = self.inner.store.soa_diagnostics();
-        InformerStats {
-            lists: self.inner.stats.lists.load(Ordering::Relaxed),
-            watches: self.inner.stats.watches.load(Ordering::Relaxed),
-            relists: self.inner.stats.relists.load(Ordering::Relaxed),
-            events_processed: self.inner.stats.events_processed.load(Ordering::Relaxed),
-            bookmarks_received: self.inner.stats.bookmarks_received.load(Ordering::Relaxed),
-            resyncs: self.inner.stats.resyncs.load(Ordering::Relaxed),
-            errors: self.inner.stats.errors.load(Ordering::Relaxed),
-            capacity_rejections: self.inner.stats.capacity_rejections.load(Ordering::Relaxed),
-            watch_list_fallbacks: self
-                .inner
-                .stats
-                .watch_list_fallbacks
-                .load(Ordering::Relaxed),
-            objects_cached: self.inner.store.len(),
-            soa_memory_bytes,
-            soa_live_symbols,
-        }
-    }
-
-    /// Prepares a factory-owned run synchronously inside
-    /// [`crate::SharedInformerFactory::start`].
-    pub(crate) fn prepare_factory_run(&self, factory_id: u64, epoch: u64) -> PreparedFactoryRun<T> {
+    fn acquire_direct(self: &Arc<Self>) -> Option<RunGuard> {
         let mut state = self
-            .inner
+            .run_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if state.active.is_none() {
+            let run_gen = state.acquire_locked(RunOwner::Direct, &self.sync_tx);
+            Some(RunGuard {
+                runtime: Arc::clone(self),
+                run_gen,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn prepare_factory_run(
+        self: &Arc<Self>,
+        factory_id: u64,
+        epoch: u64,
+    ) -> PreparedFactoryRun {
+        let mut state = self
             .run_state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -782,11 +566,11 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
                         epoch,
                         aborted: false,
                     }),
-                    &self.inner.sync_tx,
+                    &self.sync_tx,
                 );
                 PreparedFactoryRun::Acquired {
                     guard: RunGuard {
-                        inner: Arc::clone(&self.inner),
+                        runtime: Arc::clone(self),
                         run_gen,
                     },
                     min_run_gen: run_gen,
@@ -803,13 +587,8 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
         }
     }
 
-    /// Marks the currently active factory run as aborted when its
-    /// [`crate::FactoryHandle`] is dropped so an immediate restart awaits its
-    /// `RunGuard` cleanup instead of failing with `AlreadyRunning`. Never
-    /// mutates a direct runner or a different factory epoch.
     pub(crate) fn mark_factory_epoch_aborted(&self, factory_id: u64, epoch: u64) {
         let mut state = self
-            .inner
             .run_state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -820,53 +599,20 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
         }
     }
 
-    /// Drives a factory-owned reflector run prepared by [`Self::prepare_factory_run`].
-    pub(crate) async fn run_prepared_factory<C: RkClient>(
-        &self,
-        client: &C,
-        mut shutdown: ShutdownSignal,
-        prepared: PreparedFactoryRun<T>,
-        factory_id: u64,
-        epoch: u64,
-    ) -> Result<(), InformerError> {
-        let guard = match prepared {
-            PreparedFactoryRun::Acquired { guard, .. } => guard,
-            PreparedFactoryRun::AlreadyRunning => {
-                return Err(InformerError::already_running(
-                    "informer reflector is already running",
-                ));
-            }
-            PreparedFactoryRun::WaitForAborted { .. } => {
-                let Some(acquired) = self
-                    .wait_and_acquire_factory_run(factory_id, epoch, &mut shutdown)
-                    .await?
-                else {
-                    return Ok(());
-                };
-                acquired
-            }
-        };
-        let run_gen = guard.run_gen;
-        let result = self.run_loop(client, run_gen, &mut shutdown).await;
-        drop(guard);
-        result
-    }
-
     async fn wait_and_acquire_factory_run(
-        &self,
+        self: &Arc<Self>,
         factory_id: u64,
         epoch: u64,
         shutdown: &mut ShutdownSignal,
-    ) -> Result<Option<RunGuard<T>>, InformerError> {
+    ) -> Result<Option<RunGuard>, InformerError> {
         loop {
             if shutdown.is_triggered() {
                 return Ok(None);
             }
-            let notified = self.inner.run_exited.notified();
+            let notified = self.run_exited.notified();
             tokio::pin!(notified);
             {
                 let mut state = self
-                    .inner
                     .run_state
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
@@ -882,10 +628,10 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
                                 epoch,
                                 aborted: false,
                             }),
-                            &self.inner.sync_tx,
+                            &self.sync_tx,
                         );
                         return Ok(Some(RunGuard {
-                            inner: Arc::clone(&self.inner),
+                            runtime: Arc::clone(self),
                             run_gen,
                         }));
                     }
@@ -948,26 +694,18 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
         }
     }
 
-    /// Waits for initial cache sync starting from `min_run_gen`, ignoring the
-    /// `Stopped` transition from an aborted earlier factory run (`< min_run_gen`),
-    /// and racing against both `cancel` and (when `min_run_gen > 0`) the joined
-    /// factory epoch's `epoch_retired` signal so waiters never hang if that epoch
-    /// retires before acquiring `min_run_gen`.
     pub(crate) async fn wait_for_sync_from_run(
         &self,
         min_run_gen: u64,
         mut cancel: ShutdownSignal,
         mut epoch_retired: Option<ShutdownSignal>,
     ) -> Result<(), InformerError> {
-        let mut rx = self.inner.sync_tx.subscribe();
+        let mut rx = self.sync_tx.subscribe();
         let mut snap = *rx.borrow_and_update();
         if snap.phase == SyncPhase::Synced {
             return Ok(());
         }
         if min_run_gen == 0 {
-            // `min_run_gen == 0` means the factory did not claim ownership (e.g. a
-            // direct `informer.run()` is active), so do not cancel on factory epoch
-            // retirement — only on the active runner stopping or `cancel`.
             let mut no_epoch_retired = None;
             if snap.phase == SyncPhase::Stopped {
                 return Err(InformerError::cancelled(
@@ -1012,6 +750,348 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
         }
     }
 
+    async fn sleep_cancellable(&self, delay: Duration, shutdown: &mut ShutdownSignal) {
+        if shutdown.is_triggered() {
+            return;
+        }
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => {}
+            () = self.config.clock.sleep(delay) => {}
+        }
+    }
+
+    async fn handle_sync_error(
+        &self,
+        err: &InformerError,
+        backoff: &mut BackoffState,
+        shutdown: &mut ShutdownSignal,
+    ) {
+        self.stats.errors.fetch_add(1, Ordering::Relaxed);
+        if err.kind() == crate::error::InformerErrorKind::CapacityExceeded {
+            self.stats
+                .capacity_rejections
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        let retry_after = err
+            .client_error()
+            .and_then(ClientError::retry_after_seconds);
+        let delay = backoff.next_delay(retry_after);
+        self.sleep_cancellable(delay, shutdown).await;
+    }
+
+    async fn classify_watch_error(
+        &self,
+        err: &ClientError,
+        rv: String,
+        backoff: &mut BackoffState,
+        shutdown: &mut ShutdownSignal,
+    ) -> ReflectorPhase<'static> {
+        self.stats.errors.fetch_add(1, Ordering::Relaxed);
+        let delay = backoff.next_delay(err.retry_after_seconds());
+        self.sleep_cancellable(delay, shutdown).await;
+
+        if is_relist_trigger(err) {
+            self.stats.relists.fetch_add(1, Ordering::Relaxed);
+            ReflectorPhase::NeedSync
+        } else {
+            ReflectorPhase::OpenWatch { rv }
+        }
+    }
+
+    async fn handle_watch_eof(
+        &self,
+        rv: String,
+        watch_opened_at: ClockInstant,
+        made_progress: bool,
+        backoff: &mut BackoffState,
+        shutdown: &mut ShutdownSignal,
+    ) -> ReflectorPhase<'static> {
+        let elapsed = self.config.clock.elapsed_since(watch_opened_at);
+        if made_progress || elapsed >= MIN_HEALTHY_WATCH_DURATION {
+            backoff.reset();
+        } else {
+            let delay = backoff.next_delay(None);
+            self.sleep_cancellable(delay, shutdown).await;
+        }
+        ReflectorPhase::OpenWatch { rv }
+    }
+}
+
+struct InformerInner<T> {
+    runtime: Arc<InformerRuntime>,
+    transform: Option<InformerTransform<T>>,
+    store: IndexerStore<T>,
+    hub: Arc<EventHub<T>>,
+}
+
+impl<T: ResourceObject> InformerInner<T> {
+    #[inline]
+    fn apply_ingest_transform(&self, obj: &mut T) {
+        if self.runtime.config.strip_managed_fields {
+            let mf = &mut obj.metadata_mut().managed_fields;
+            if !mf.is_empty() || mf.capacity() > 0 {
+                *mf = Vec::new();
+            }
+        }
+        if let Some(transform) = self.transform.as_ref() {
+            transform(obj);
+        }
+    }
+}
+
+/// RAII ownership guard ensuring single-runner exclusivity and atomic
+/// `Pending -> Stopped` + ownership release + exit notification under `run_state`.
+pub(crate) struct RunGuard {
+    runtime: Arc<InformerRuntime>,
+    run_gen: u64,
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        let mut state = self
+            .runtime
+            .run_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if state.active.is_some_and(|(g, _)| g == self.run_gen) {
+            state.active = None;
+            if state.snapshot.phase == SyncPhase::Pending {
+                state.snapshot.phase = SyncPhase::Stopped;
+                state.snapshot.last_stopped_gen = self.run_gen;
+                self.runtime.sync_tx.send_replace(state.snapshot);
+            }
+            self.runtime.run_exited.notify_waiters();
+        }
+    }
+}
+
+/// Result of attempting to prepare a factory-owned reflector run.
+pub(crate) enum PreparedFactoryRun {
+    /// Ownership acquired immediately before task spawn.
+    Acquired { guard: RunGuard, min_run_gen: u64 },
+    /// Previous run owned by the same factory is aborting; task awaits its exit.
+    WaitForAborted { min_run_gen: u64 },
+    /// A non-aborted runner (such as a direct `informer.run()` caller) is active.
+    AlreadyRunning,
+}
+
+/// Zero-copy, single-reflector shared informer hub for resource type `T`.
+///
+/// Cloning [`SharedIndexInformer<T>`] returns a handle to the same underlying
+/// cache, indexes, event hub, and sync state.
+pub struct SharedIndexInformer<T> {
+    inner: Arc<InformerInner<T>>,
+}
+
+impl<T> Clone for SharedIndexInformer<T> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<T: ResourceObject> fmt::Debug for SharedIndexInformer<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedIndexInformer")
+            .field("gvr", &T::gvr())
+            .field("scope", &self.inner.runtime.config.scope)
+            .field("has_synced", &self.has_synced())
+            .field("objects_cached", &self.inner.store.len())
+            .finish()
+    }
+}
+
+impl<T: ResourceObject> SharedIndexInformer<T> {
+    /// Creates a new [`SharedIndexInformer`] validated against `T::is_namespaced()`.
+    pub fn new(config: InformerConfig) -> Result<Self, InformerError> {
+        Self::with_options(config, None, None)
+    }
+
+    /// Creates a new [`SharedIndexInformer`] with an ingest [`InformerTransform<T>`]
+    /// executed on every decoded object before wrapping it in `Arc<T>`.
+    pub fn with_transform(
+        config: InformerConfig,
+        transform: InformerTransform<T>,
+    ) -> Result<Self, InformerError> {
+        Self::with_options(config, Some(transform), None)
+    }
+
+    /// Creates a new [`SharedIndexInformer`] with optional ingest `transform`
+    /// and storeless `tombstone` constructor.
+    ///
+    /// When `config.retain_store` is `false`, `tombstone` must be `Some` so
+    /// relist disappearances and same-key UID replacements still synthesize
+    /// semantically complete [`InformerEvent::Deleted`] events.
+    pub fn with_options(
+        config: InformerConfig,
+        transform: Option<InformerTransform<T>>,
+        tombstone: Option<TombstoneFn<T>>,
+    ) -> Result<Self, InformerError> {
+        config.validate(T::is_namespaced())?;
+        if !config.retain_store && tombstone.is_none() {
+            return Err(InformerError::invalid_config(
+                "retain_store=false requires a tombstone constructor; use SharedIndexInformer::new_storeless, SharedIndexInformer::with_options, or SharedInformerFactory::storeless_informer",
+            ));
+        }
+        let store = IndexerStore::new(
+            config.max_objects,
+            config.retain_store,
+            config.track_relist_keys,
+            tombstone,
+        );
+        let runtime = InformerRuntime::new(config);
+        Ok(Self {
+            inner: Arc::new(InformerInner {
+                runtime,
+                transform,
+                store,
+                hub: Arc::new(EventHub::new()),
+            }),
+        })
+    }
+
+    pub(crate) fn runtime(&self) -> &Arc<InformerRuntime> {
+        &self.inner.runtime
+    }
+
+    /// Registers a named secondary index on this informer's cache.
+    ///
+    /// Safe to call both before [`Self::run`] and while running (existing cached
+    /// objects are backfilled atomically).
+    pub fn add_index(&self, def: IndexDef<T>) -> Result<(), InformerError> {
+        self.inner.store.add_index(def)
+    }
+
+    /// Returns a concurrent [`Lister<T>`] reading from this informer's cache.
+    ///
+    /// Snapshot reads acquire a brief shared [`tokio::sync::watch`] read lock to
+    /// clone an immutable snapshot `Arc` and never touch the writer mutex;
+    /// label-selector queries acquire a brief shared [`std::sync::RwLock`] read
+    /// lock over the `rk-meta-soa` table and its paired snapshot.
+    #[must_use]
+    pub fn lister(&self) -> Lister<T> {
+        self.inner.store.lister()
+    }
+
+    /// `true` once the initial `List` or `WatchList` (`initial-events-end`
+    /// bookmark) has populated the cache. Remains `true` across reconnects and
+    /// `410 Gone` relists.
+    #[inline]
+    #[must_use]
+    pub fn has_synced(&self) -> bool {
+        self.inner.runtime.has_synced()
+    }
+
+    /// Immutable `resourceVersion` of the initial `List` or `WatchList`
+    /// snapshot, recorded only after every initial `Added` delta has finished
+    /// dispatching to all subscribers.
+    ///
+    /// Returns `None` until initial batch dispatch completes (and remains
+    /// pinned to that first snapshot's `resourceVersion` across subsequent
+    /// reconnects and `410 Gone` relists).
+    #[inline]
+    #[must_use]
+    pub fn initial_dispatch_rv(&self) -> Option<&str> {
+        self.inner
+            .runtime
+            .initial_dispatch_rv
+            .get()
+            .map(String::as_str)
+    }
+
+    /// Resolves `Ok(())` once [`Self::has_synced`] becomes `true`, or
+    /// `Err(InformerErrorKind::Cancelled)` if the reflector stops before syncing.
+    pub async fn wait_for_sync(&self) -> Result<(), InformerError> {
+        self.inner.runtime.wait_for_sync().await
+    }
+
+    /// Subscribes a bounded event handler with `capacity` and default
+    /// [`OverflowPolicy::DropAndFlagResync`](crate::OverflowPolicy::DropAndFlagResync).
+    pub fn add_event_handler(
+        &self,
+        capacity: usize,
+    ) -> Result<EventSubscription<T>, InformerError> {
+        self.subscribe(SubscriptionConfig::new(capacity))
+    }
+
+    /// Subscribes a bounded event handler with explicit [`SubscriptionConfig`].
+    ///
+    /// When `config.seed_initial_snapshot` is `true`, snapshot capture, initial
+    /// seeding, and hub registration execute atomically under the store writer
+    /// boundary so no event can be missed, duplicated, or delivered ahead of
+    /// the seeded snapshot.
+    pub fn subscribe(
+        &self,
+        config: SubscriptionConfig,
+    ) -> Result<EventSubscription<T>, InformerError> {
+        if config.seed_initial_snapshot {
+            self.inner.store.subscribe_seeded(&self.inner.hub, config)
+        } else {
+            self.inner.hub.subscribe_unseeded(config)
+        }
+    }
+
+    /// Registers an inline synchronous event handler (zero intermediate channel,
+    /// ideal for fast key-enqueuing into a controller workqueue).
+    pub fn add_sync_handler(
+        &self,
+        handler: impl Fn(&InformerEvent<T>) + Send + Sync + 'static,
+    ) -> SyncHandlerGuard<T> {
+        self.inner.hub.add_sync_handler(Arc::new(handler))
+    }
+
+    /// Active subscriber count (bounded channels + inline sync handlers).
+    #[must_use]
+    pub fn subscriber_count(&self) -> usize {
+        self.inner.hub.subscriber_count()
+    }
+
+    /// Active configuration.
+    #[inline]
+    #[must_use]
+    pub fn config(&self) -> &InformerConfig {
+        &self.inner.runtime.config
+    }
+
+    /// Snapshot of current operational statistics.
+    #[must_use]
+    pub fn stats(&self) -> InformerStats {
+        let (soa_memory_bytes, soa_live_symbols) = self.inner.store.soa_diagnostics();
+        let stats = &self.inner.runtime.stats;
+        InformerStats {
+            lists: stats.lists.load(Ordering::Relaxed),
+            watches: stats.watches.load(Ordering::Relaxed),
+            relists: stats.relists.load(Ordering::Relaxed),
+            events_processed: stats.events_processed.load(Ordering::Relaxed),
+            bookmarks_received: stats.bookmarks_received.load(Ordering::Relaxed),
+            resyncs: stats.resyncs.load(Ordering::Relaxed),
+            errors: stats.errors.load(Ordering::Relaxed),
+            capacity_rejections: stats.capacity_rejections.load(Ordering::Relaxed),
+            watch_list_fallbacks: stats.watch_list_fallbacks.load(Ordering::Relaxed),
+            objects_cached: self.inner.store.len(),
+            soa_memory_bytes,
+            soa_live_symbols,
+        }
+    }
+
+    /// Drives a factory-owned reflector run prepared by `InformerRuntime::prepare_factory_run`.
+    pub(crate) async fn run_prepared_factory<C: RkClient>(
+        &self,
+        client: &C,
+        shutdown: ShutdownSignal,
+        prepared: PreparedFactoryRun,
+        factory_id: u64,
+        epoch: u64,
+    ) -> Result<(), InformerError> {
+        let ops = TypedReflectorOps {
+            inner: &self.inner,
+            client,
+        };
+        run_prepared_factory_erased(&ops, shutdown, prepared, factory_id, epoch).await
+    }
+
     /// Runs the reflector state machine (`List`/`Watch` or `WatchList` + `410`
     /// relist recovery + optional local periodic resync) until `shutdown` triggers.
     ///
@@ -1024,22 +1104,7 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
         client: &'a C,
         mut shutdown: ShutdownSignal,
     ) -> impl Future<Output = Result<(), InformerError>> + Send + 'a {
-        let guard = {
-            let mut state = self
-                .inner
-                .run_state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if state.active.is_none() {
-                let run_gen = state.acquire_locked(RunOwner::Direct, &self.inner.sync_tx);
-                Some(RunGuard {
-                    inner: Arc::clone(&self.inner),
-                    run_gen,
-                })
-            } else {
-                None
-            }
-        };
+        let guard = self.inner.runtime.acquire_direct();
 
         async move {
             let Some(guard) = guard else {
@@ -1048,484 +1113,134 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
                 ));
             };
             let run_gen = guard.run_gen;
-            let result = self.run_loop(client, run_gen, &mut shutdown).await;
+            let ops = TypedReflectorOps {
+                inner: &self.inner,
+                client,
+            };
+            let result = run_loop_erased(&ops, run_gen, &mut shutdown).await;
             drop(guard);
             result
         }
     }
+}
 
-    async fn run_loop<C: RkClient>(
-        &self,
-        client: &C,
-        run_gen: u64,
-        shutdown: &mut ShutdownSignal,
-    ) -> Result<(), InformerError> {
-        let mut backoff = self.inner.config.backoff.state();
-        let mut next_resync_at: Option<ClockInstant> = None;
-        let mut watch_list_fallback = false;
-        let mut phase: ReflectorPhase<C::TypedWatch<T>> = ReflectorPhase::NeedSync;
+trait DeferredDispatch: Send {
+    fn finish<'a>(
+        self: Box<Self>,
+        shutdown: &'a mut ShutdownSignal,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+}
 
-        while !shutdown.is_triggered() {
-            phase = match phase {
-                ReflectorPhase::NeedSync => {
-                    self.sync_once(
-                        client,
-                        run_gen,
-                        &mut watch_list_fallback,
-                        &mut backoff,
-                        shutdown,
-                    )
-                    .await
-                }
-                ReflectorPhase::OpenWatch { rv } => {
-                    self.open_watch_step(client, rv, &mut backoff, shutdown)
-                        .await
-                }
-                ReflectorPhase::LiveWatch { stream, rv } => {
-                    self.drive_live_watch(stream, rv, &mut next_resync_at, &mut backoff, shutdown)
-                        .await
-                }
-            };
-        }
-        Ok(())
+impl<T: Send + Sync + 'static> DeferredDispatch for PendingSingleDispatch<T> {
+    fn finish<'a>(
+        self: Box<Self>,
+        shutdown: &'a mut ShutdownSignal,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin((*self).finish(shutdown))
     }
+}
 
-    async fn sync_once<C: RkClient>(
-        &self,
-        client: &C,
-        run_gen: u64,
-        watch_list_fallback: &mut bool,
-        backoff: &mut BackoffState,
-        shutdown: &mut ShutdownSignal,
-    ) -> ReflectorPhase<C::TypedWatch<T>> {
-        let use_watch_list = match self.inner.config.sync_mode {
-            SyncMode::ListWatch => false,
-            SyncMode::WatchList => !*watch_list_fallback,
-            SyncMode::WatchListWithFallback => {
-                !*watch_list_fallback && client.supports_watch_list()
-            }
+enum LivePollOutcome {
+    Continue { progress: bool },
+    Deferred(Box<dyn DeferredDispatch>),
+    WatchError(ClientError),
+    ApplyError(InformerError),
+}
+
+trait ErasedWatchDriver: Send {
+    fn poll_watch_list(
+        &mut self,
+        cx: &mut Context<'_>,
+        pending: &mut StagedSnapshot,
+    ) -> Poll<Option<Result<Option<String>, InformerError>>>;
+
+    fn poll_live(
+        &mut self,
+        cx: &mut Context<'_>,
+        rv: &mut String,
+        shutdown: &ShutdownSignal,
+    ) -> Poll<Option<LivePollOutcome>>;
+}
+
+struct TypedWatchDriver<S, T> {
+    stream: S,
+    inner: Arc<InformerInner<T>>,
+}
+
+impl<S, T> ErasedWatchDriver for TypedWatchDriver<S, T>
+where
+    S: WatchStream<Item = T> + Unpin,
+    T: ResourceObject,
+{
+    fn poll_watch_list(
+        &mut self,
+        cx: &mut Context<'_>,
+        staged: &mut StagedSnapshot,
+    ) -> Poll<Option<Result<Option<String>, InformerError>>> {
+        let ev = match Pin::new(&mut self.stream).poll_next_event(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(None) => return Poll::Ready(None),
+            Poll::Ready(Some(Err(err))) => return Poll::Ready(Some(Err(InformerError::from(err)))),
+            Poll::Ready(Some(Ok(ev))) => ev,
         };
-        if use_watch_list {
-            self.watch_list_sync_step(client, run_gen, watch_list_fallback, backoff, shutdown)
-                .await
-        } else {
-            self.list_sync_step(client, run_gen, backoff, shutdown)
-                .await
-        }
-    }
-
-    async fn list_sync_step<C: RkClient>(
-        &self,
-        client: &C,
-        run_gen: u64,
-        backoff: &mut BackoffState,
-        shutdown: &mut ShutdownSignal,
-    ) -> ReflectorPhase<C::TypedWatch<T>> {
-        match self.fetch_full_list(client, shutdown).await {
-            Ok(Some((items, list_rv))) => {
-                self.commit_snapshot(items, &list_rv, run_gen, backoff, shutdown)
-                    .await
-            }
-            Ok(None) => ReflectorPhase::NeedSync,
-            Err(err) => {
-                self.handle_sync_error(&err, backoff, shutdown).await;
-                ReflectorPhase::NeedSync
-            }
-        }
-    }
-
-    async fn fetch_full_list<C: RkClient>(
-        &self,
-        client: &C,
-        shutdown: &mut ShutdownSignal,
-    ) -> Result<Option<(StagedSnapshot<T>, String)>, InformerError> {
-        let max_objects = self.inner.config.max_objects;
-        let mut collected = StagedSnapshot::new();
-        let mut continue_token = String::new();
-        let mut list_rv = String::new();
-
-        loop {
-            if shutdown.is_triggered() {
-                return Ok(None);
-            }
-            let opts = self.inner.config.list_options(&continue_token);
-            self.inner.stats.lists.fetch_add(1, Ordering::Relaxed);
-            let page = tokio::select! {
-                biased;
-                () = shutdown.cancelled() => return Ok(None),
-                res = client.list_typed::<T>(&self.inner.config.request_context, self.inner.config.scope.clone(), &opts) => res?,
-            };
-            if !is_valid_sync_rv(&page.metadata.resource_version) {
-                return Err(InformerError::watch_list_protocol(format!(
-                    "list response returned invalid resourceVersion {:?}",
-                    page.metadata.resource_version
-                )));
-            }
-            if continue_token.is_empty() {
-                list_rv = page.metadata.resource_version;
-            } else if page.metadata.resource_version != list_rv {
-                return Err(InformerError::watch_list_protocol(format!(
-                    "list continuation page resourceVersion {:?} does not match initial page resourceVersion {list_rv:?}",
-                    page.metadata.resource_version
-                )));
-            }
-            for mut obj in page.items {
-                self.inner.apply_ingest_transform(&mut obj);
-                collected.upsert(obj, max_objects)?;
-            }
-            if page.metadata.continue_.is_empty() {
-                break;
-            }
-            continue_token = page.metadata.continue_;
-        }
-        if !is_valid_sync_rv(&list_rv) {
-            return Err(InformerError::watch_list_protocol(
-                "list completed without a valid non-zero resourceVersion",
-            ));
-        }
-        Ok(Some((collected, list_rv)))
-    }
-
-    async fn watch_list_sync_step<C: RkClient>(
-        &self,
-        client: &C,
-        run_gen: u64,
-        watch_list_fallback: &mut bool,
-        backoff: &mut BackoffState,
-        shutdown: &mut ShutdownSignal,
-    ) -> ReflectorPhase<C::TypedWatch<T>> {
-        let opts = self.inner.config.watch_list_options();
-        self.inner.stats.watches.fetch_add(1, Ordering::Relaxed);
-        let stream_res = tokio::select! {
-            biased;
-            () = shutdown.cancelled() => return ReflectorPhase::NeedSync,
-            res = client.watch_typed::<T>(&self.inner.config.request_context, self.inner.config.scope.clone(), &opts) => res,
-        };
-        let stream = match stream_res {
-            Ok(s) => s,
-            Err(err) => {
-                if is_watch_list_unsupported_error(&err) {
-                    *watch_list_fallback = true;
-                    self.inner
-                        .stats
-                        .watch_list_fallbacks
-                        .fetch_add(1, Ordering::Relaxed);
-                    return ReflectorPhase::NeedSync;
-                }
-                self.handle_sync_error(&InformerError::from(err), backoff, shutdown)
-                    .await;
-                return ReflectorPhase::NeedSync;
-            }
-        };
-        self.finish_watch_list_initial(stream, run_gen, watch_list_fallback, backoff, shutdown)
-            .await
-    }
-
-    async fn finish_watch_list_initial<S>(
-        &self,
-        mut stream: S,
-        run_gen: u64,
-        watch_list_fallback: &mut bool,
-        backoff: &mut BackoffState,
-        shutdown: &mut ShutdownSignal,
-    ) -> ReflectorPhase<S>
-    where
-        S: WatchStream<Item = T> + Unpin,
-    {
-        let mut pending = StagedSnapshot::new();
-        match self
-            .collect_watch_list_initial(&mut stream, &mut pending, shutdown)
-            .await
-        {
-            Ok(Some(end_rv)) => {
-                match self
-                    .commit_snapshot(pending, &end_rv, run_gen, backoff, shutdown)
-                    .await
-                {
-                    ReflectorPhase::OpenWatch { rv } => ReflectorPhase::LiveWatch { stream, rv },
-                    other => other,
-                }
-            }
-            Ok(None) => ReflectorPhase::NeedSync,
-            Err(err) => {
-                if err
-                    .client_error()
-                    .is_some_and(is_watch_list_unsupported_error)
-                {
-                    *watch_list_fallback = true;
-                    self.inner
-                        .stats
-                        .watch_list_fallbacks
-                        .fetch_add(1, Ordering::Relaxed);
-                    return ReflectorPhase::NeedSync;
-                }
-                self.handle_sync_error(&err, backoff, shutdown).await;
-                ReflectorPhase::NeedSync
-            }
-        }
-    }
-
-    async fn collect_watch_list_initial<S>(
-        &self,
-        stream: &mut S,
-        pending: &mut StagedSnapshot<T>,
-        shutdown: &mut ShutdownSignal,
-    ) -> Result<Option<String>, InformerError>
-    where
-        S: WatchStream<Item = T> + Unpin,
-    {
-        loop {
-            let next = tokio::select! {
-                biased;
-                () = shutdown.cancelled() => return Ok(None),
-                ev = stream.next_event() => ev,
-            };
-            let Some(item) = next else {
-                return Err(InformerError::watch_list_protocol(
-                    "watch-list stream ended before initial-events-end bookmark",
-                ));
-            };
-            if let Some(end_rv) = self.apply_watch_list_event(item?, pending)? {
-                return Ok(Some(end_rv));
-            }
-        }
-    }
-
-    fn apply_watch_list_event(
-        &self,
-        ev: ClientWatchEvent<T>,
-        pending: &mut StagedSnapshot<T>,
-    ) -> Result<Option<String>, InformerError> {
-        let max_objects = self.inner.config.max_objects;
-        match ev {
+        let max_objects = self.inner.runtime.config.max_objects;
+        let res = match ev {
             ClientWatchEvent::Added(mut obj) | ClientWatchEvent::Modified(mut obj) => {
                 self.inner.apply_ingest_transform(&mut obj);
-                pending.upsert(obj, max_objects)?;
-                Ok(None)
+                staged.upsert(obj, max_objects).map(|()| None)
             }
             ClientWatchEvent::Deleted(obj) => {
-                let (ns, name) = validate_meta_key(obj.metadata(), T::is_namespaced())?;
-                pending.remove(ns, name);
-                Ok(None)
+                match validate_meta_key(obj.metadata(), T::is_namespaced()) {
+                    Ok((ns, name)) => {
+                        staged.remove(ns, name);
+                        Ok(None)
+                    }
+                    Err(e) => Err(e),
+                }
             }
             ClientWatchEvent::Bookmark {
                 resource_version,
                 initial_events_end,
             } => {
                 self.inner
+                    .runtime
                     .stats
                     .bookmarks_received
                     .fetch_add(1, Ordering::Relaxed);
                 if initial_events_end {
                     if !is_valid_sync_rv(&resource_version) {
-                        return Err(InformerError::watch_list_protocol(format!(
+                        Err(InformerError::watch_list_protocol(format!(
                             "watch-list initial-events-end bookmark returned invalid resourceVersion {resource_version:?}"
-                        )));
+                        )))
+                    } else {
+                        Ok(Some(resource_version))
                     }
-                    return Ok(Some(resource_version));
+                } else {
+                    Ok(None)
                 }
-                Ok(None)
             }
             ClientWatchEvent::Error(status) => {
                 Err(InformerError::from(ClientError::from_status(*status)))
             }
-        }
-    }
-
-    async fn open_watch_step<C: RkClient>(
-        &self,
-        client: &C,
-        rv: String,
-        backoff: &mut BackoffState,
-        shutdown: &mut ShutdownSignal,
-    ) -> ReflectorPhase<C::TypedWatch<T>> {
-        let opts = self.inner.config.watch_options_from_rv(&rv);
-        self.inner.stats.watches.fetch_add(1, Ordering::Relaxed);
-        let res = tokio::select! {
-            biased;
-            () = shutdown.cancelled() => return ReflectorPhase::OpenWatch { rv },
-            r = client.watch_typed::<T>(&self.inner.config.request_context, self.inner.config.scope.clone(), &opts) => r,
         };
-        match res {
-            Ok(stream) => ReflectorPhase::LiveWatch { stream, rv },
-            Err(err) => self.classify_watch_error(&err, rv, backoff, shutdown).await,
-        }
+        Poll::Ready(Some(res))
     }
 
-    async fn drive_live_watch<S>(
-        &self,
-        stream: S,
-        rv: String,
-        next_resync_at: &mut Option<ClockInstant>,
-        backoff: &mut BackoffState,
-        shutdown: &mut ShutdownSignal,
-    ) -> ReflectorPhase<S>
-    where
-        S: WatchStream<Item = T> + Unpin,
-    {
-        match self.inner.config.resync_period {
-            Some(period) => {
-                self.drive_live_watch_with_resync(
-                    stream,
-                    rv,
-                    period,
-                    next_resync_at,
-                    backoff,
-                    shutdown,
-                )
-                .await
-            }
-            None => {
-                self.drive_live_watch_plain(stream, rv, backoff, shutdown)
-                    .await
-            }
-        }
-    }
-
-    async fn drive_live_watch_plain<S>(
-        &self,
-        mut stream: S,
-        mut rv: String,
-        backoff: &mut BackoffState,
-        shutdown: &mut ShutdownSignal,
-    ) -> ReflectorPhase<S>
-    where
-        S: WatchStream<Item = T> + Unpin,
-    {
-        let watch_opened_at = self.inner.config.clock.now();
-        let mut made_progress = false;
-        loop {
-            let next = tokio::select! {
-                biased;
-                () = shutdown.cancelled() => return ReflectorPhase::OpenWatch { rv },
-                ev = stream.next_event() => ev,
-            };
-            let Some(item) = next else {
-                return self
-                    .handle_watch_eof(rv, watch_opened_at, made_progress, backoff, shutdown)
-                    .await;
-            };
-            match self.handle_live_item(item, &mut rv, shutdown).await {
-                LiveEventOutcome::Continue { progress } => {
-                    if progress {
-                        made_progress = true;
-                        backoff.reset();
-                    }
-                }
-                LiveEventOutcome::WatchError(err) => {
-                    return self.classify_watch_error(&err, rv, backoff, shutdown).await;
-                }
-                LiveEventOutcome::ApplyError(err) => {
-                    self.handle_sync_error(&err, backoff, shutdown).await;
-                    self.inner.stats.relists.fetch_add(1, Ordering::Relaxed);
-                    return ReflectorPhase::NeedSync;
-                }
-            }
-        }
-    }
-
-    async fn drive_live_watch_with_resync<S>(
-        &self,
-        mut stream: S,
-        mut rv: String,
-        period: Duration,
-        next_resync_at: &mut Option<ClockInstant>,
-        backoff: &mut BackoffState,
-        shutdown: &mut ShutdownSignal,
-    ) -> ReflectorPhase<S>
-    where
-        S: WatchStream<Item = T> + Unpin,
-    {
-        let watch_opened_at = self.inner.config.clock.now();
-        let mut made_progress = false;
-
-        let mut deadline =
-            *next_resync_at.get_or_insert_with(|| self.inner.config.clock.add_now(period));
-        if self.inner.config.clock.remaining_until(deadline).is_zero() {
-            self.deliver_resync(shutdown).await;
-            if shutdown.is_triggered() {
-                return ReflectorPhase::OpenWatch { rv };
-            }
-            deadline = self.inner.config.clock.add_now(period);
-            *next_resync_at = Some(deadline);
-        }
-
-        let resync_fut = self.inner.config.clock.sleep_until(deadline);
-        tokio::pin!(resync_fut);
-        loop {
-            tokio::select! {
-                biased;
-                () = shutdown.cancelled() => return ReflectorPhase::OpenWatch { rv },
-                () = &mut resync_fut => {
-                    self.deliver_resync(shutdown).await;
-                    let next_dl = self.inner.config.clock.add_now(period);
-                    *next_resync_at = Some(next_dl);
-                    resync_fut.set(self.inner.config.clock.sleep_until(next_dl));
-                }
-                ev = stream.next_event() => {
-                    let Some(item) = ev else {
-                        return self
-                            .handle_watch_eof(rv, watch_opened_at, made_progress, backoff, shutdown)
-                            .await;
-                    };
-                    match self.handle_live_item(item, &mut rv, shutdown).await {
-                        LiveEventOutcome::Continue { progress } => {
-                            if progress {
-                                made_progress = true;
-                                backoff.reset();
-                            }
-                        }
-                        LiveEventOutcome::WatchError(err) => {
-                            return self.classify_watch_error(&err, rv, backoff, shutdown).await;
-                        }
-                        LiveEventOutcome::ApplyError(err) => {
-                            self.handle_sync_error(&err, backoff, shutdown).await;
-                            self.inner.stats.relists.fetch_add(1, Ordering::Relaxed);
-                            return ReflectorPhase::NeedSync;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    async fn handle_watch_eof<S>(
-        &self,
-        rv: String,
-        watch_opened_at: ClockInstant,
-        made_progress: bool,
-        backoff: &mut BackoffState,
-        shutdown: &mut ShutdownSignal,
-    ) -> ReflectorPhase<S> {
-        let elapsed = self.inner.config.clock.elapsed_since(watch_opened_at);
-        if made_progress || elapsed >= MIN_HEALTHY_WATCH_DURATION {
-            backoff.reset();
-        } else {
-            let delay = backoff.next_delay(None);
-            self.sleep_cancellable(delay, shutdown).await;
-        }
-        ReflectorPhase::OpenWatch { rv }
-    }
-
-    async fn handle_live_item(
-        &self,
-        item: Result<ClientWatchEvent<T>, ClientError>,
+    fn poll_live(
+        &mut self,
+        cx: &mut Context<'_>,
         rv: &mut String,
-        shutdown: &mut ShutdownSignal,
-    ) -> LiveEventOutcome {
-        match item {
-            Ok(ev) => self.apply_live_event(ev, rv, shutdown).await,
-            Err(err) => LiveEventOutcome::WatchError(err),
-        }
-    }
-
-    async fn apply_live_event(
-        &self,
-        ev: ClientWatchEvent<T>,
-        rv: &mut String,
-        shutdown: &mut ShutdownSignal,
-    ) -> LiveEventOutcome {
-        match ev {
+        shutdown: &ShutdownSignal,
+    ) -> Poll<Option<LivePollOutcome>> {
+        let ev = match Pin::new(&mut self.stream).poll_next_event(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(None) => return Poll::Ready(None),
+            Poll::Ready(Some(Err(err))) => {
+                return Poll::Ready(Some(LivePollOutcome::WatchError(err)));
+            }
+            Poll::Ready(Some(Ok(ev))) => ev,
+        };
+        let out = match ev {
             ClientWatchEvent::Added(mut obj) | ClientWatchEvent::Modified(mut obj) => {
                 self.inner.apply_ingest_transform(&mut obj);
                 let arc = Arc::new(obj);
@@ -1534,16 +1249,19 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
                     .store
                     .apply_upsert_and_capture(&arc, None, &self.inner.hub)
                 {
-                    Ok((out, targets)) => {
+                    Ok((event, targets)) => {
                         self.inner
+                            .runtime
                             .stats
                             .events_processed
                             .fetch_add(1, Ordering::Relaxed);
                         advance_rv_from_meta(rv, arc.metadata().resource_version());
-                        self.inner.hub.dispatch_to(targets, out, shutdown).await;
-                        LiveEventOutcome::Continue { progress: true }
+                        match self.inner.hub.try_dispatch_to(targets, event, shutdown) {
+                            None => LivePollOutcome::Continue { progress: true },
+                            Some(pending) => LivePollOutcome::Deferred(Box::new(pending)),
+                        }
                     }
-                    Err(err) => LiveEventOutcome::ApplyError(err),
+                    Err(err) => LivePollOutcome::ApplyError(err),
                 }
             }
             ClientWatchEvent::Deleted(mut obj) => {
@@ -1556,142 +1274,606 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
                 ) {
                     Ok((maybe_out, targets)) => {
                         self.inner
+                            .runtime
                             .stats
                             .events_processed
                             .fetch_add(1, Ordering::Relaxed);
                         advance_rv_from_meta(rv, arc.metadata().resource_version());
-                        if let Some(out) = maybe_out {
-                            self.inner.hub.dispatch_to(targets, out, shutdown).await;
+                        if let Some(event) = maybe_out {
+                            match self.inner.hub.try_dispatch_to(targets, event, shutdown) {
+                                None => LivePollOutcome::Continue { progress: true },
+                                Some(pending) => LivePollOutcome::Deferred(Box::new(pending)),
+                            }
+                        } else {
+                            LivePollOutcome::Continue { progress: true }
                         }
-                        LiveEventOutcome::Continue { progress: true }
                     }
-                    Err(err) => LiveEventOutcome::ApplyError(err),
+                    Err(err) => LivePollOutcome::ApplyError(err),
                 }
             }
             ClientWatchEvent::Bookmark {
                 resource_version, ..
             } => {
                 self.inner
+                    .runtime
                     .stats
                     .bookmarks_received
                     .fetch_add(1, Ordering::Relaxed);
                 if is_valid_sync_rv(&resource_version) {
                     advance_rv_from_meta(rv, &resource_version);
                     self.inner.store.update_resource_version(&resource_version);
-                    LiveEventOutcome::Continue { progress: true }
+                    LivePollOutcome::Continue { progress: true }
                 } else {
-                    LiveEventOutcome::Continue { progress: false }
+                    LivePollOutcome::Continue { progress: false }
                 }
             }
             ClientWatchEvent::Error(status) => {
-                LiveEventOutcome::WatchError(ClientError::from_status(*status))
+                LivePollOutcome::WatchError(ClientError::from_status(*status))
             }
-        }
+        };
+        Poll::Ready(Some(out))
+    }
+}
+
+type BoxFut<'a, Out> = Pin<Box<dyn Future<Output = Out> + Send + 'a>>;
+
+trait ReflectorOps: Send + Sync {
+    fn runtime(&self) -> &Arc<InformerRuntime>;
+    fn supports_watch_list(&self) -> bool;
+    fn new_staged(&self) -> StagedSnapshot;
+    fn fetch_list_page<'a>(
+        &'a self,
+        opts: ListOptions,
+        expected_rv: Option<&'a str>,
+        staged: &'a mut StagedSnapshot,
+    ) -> BoxFut<'a, Result<(String, String), InformerError>>;
+    fn open_watch<'a>(
+        &'a self,
+        opts: WatchOptions,
+    ) -> BoxFut<'a, Result<Box<dyn ErasedWatchDriver + 'a>, ClientError>>;
+    fn commit_snapshot<'a>(
+        &'a self,
+        staged: StagedSnapshot,
+        rv: &'a str,
+        run_gen: u64,
+        shutdown: &'a mut ShutdownSignal,
+    ) -> BoxFut<'a, Result<(), InformerError>>;
+    fn deliver_resync<'a>(&'a self, shutdown: &'a mut ShutdownSignal) -> BoxFut<'a, ()>;
+}
+
+struct TypedReflectorOps<'a, C, T> {
+    inner: &'a Arc<InformerInner<T>>,
+    client: &'a C,
+}
+
+impl<C: RkClient, T: ResourceObject> ReflectorOps for TypedReflectorOps<'_, C, T> {
+    fn runtime(&self) -> &Arc<InformerRuntime> {
+        &self.inner.runtime
     }
 
-    async fn commit_snapshot<S>(
-        &self,
-        items: StagedSnapshot<T>,
-        rv: &str,
+    fn supports_watch_list(&self) -> bool {
+        self.client.supports_watch_list()
+    }
+
+    fn new_staged(&self) -> StagedSnapshot {
+        StagedSnapshot::new(StoreTypeOps::for_type::<T>())
+    }
+
+    fn fetch_list_page<'a>(
+        &'a self,
+        opts: ListOptions,
+        expected_rv: Option<&'a str>,
+        collected: &'a mut StagedSnapshot,
+    ) -> BoxFut<'a, Result<(String, String), InformerError>> {
+        Box::pin(async move {
+            let page = self
+                .client
+                .list_typed::<T>(
+                    &self.inner.runtime.config.request_context,
+                    self.inner.runtime.config.scope.clone(),
+                    &opts,
+                )
+                .await?;
+            let page_rv = page.metadata.resource_version;
+            if !is_valid_sync_rv(&page_rv) {
+                return Err(InformerError::watch_list_protocol(format!(
+                    "list response returned invalid resourceVersion {page_rv:?}"
+                )));
+            }
+            if let Some(list_rv) = expected_rv {
+                if page_rv != list_rv {
+                    return Err(InformerError::watch_list_protocol(format!(
+                        "list continuation page resourceVersion {page_rv:?} does not match initial page resourceVersion {list_rv:?}"
+                    )));
+                }
+            }
+            let max_objects = self.inner.runtime.config.max_objects;
+            for mut obj in page.items {
+                self.inner.apply_ingest_transform(&mut obj);
+                collected.upsert(obj, max_objects)?;
+            }
+            Ok((page_rv, page.metadata.continue_))
+        })
+    }
+
+    fn open_watch<'a>(
+        &'a self,
+        opts: WatchOptions,
+    ) -> BoxFut<'a, Result<Box<dyn ErasedWatchDriver + 'a>, ClientError>> {
+        Box::pin(async move {
+            let stream = self
+                .client
+                .watch_typed::<T>(
+                    &self.inner.runtime.config.request_context,
+                    self.inner.runtime.config.scope.clone(),
+                    &opts,
+                )
+                .await?;
+            Ok(Box::new(TypedWatchDriver {
+                stream,
+                inner: Arc::clone(self.inner),
+            }) as Box<dyn ErasedWatchDriver + 'a>)
+        })
+    }
+
+    fn commit_snapshot<'a>(
+        &'a self,
+        items: StagedSnapshot,
+        rv: &'a str,
         run_gen: u64,
-        backoff: &mut BackoffState,
-        shutdown: &mut ShutdownSignal,
-    ) -> ReflectorPhase<S> {
-        if !is_valid_sync_rv(rv) {
-            let err = InformerError::watch_list_protocol(format!(
-                "refusing to commit snapshot with invalid resourceVersion {rv:?}"
+        shutdown: &'a mut ShutdownSignal,
+    ) -> BoxFut<'a, Result<(), InformerError>> {
+        Box::pin(async move {
+            let (deltas, targets) =
+                self.inner
+                    .store
+                    .replace_staged_and_capture(items, rv, &self.inner.hub)?;
+            self.inner.runtime.mark_synced(run_gen);
+            self.inner
+                .hub
+                .dispatch_batch_to(targets, deltas, shutdown)
+                .await;
+            Ok(())
+        })
+    }
+
+    fn deliver_resync<'a>(&'a self, shutdown: &'a mut ShutdownSignal) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            let (events, targets) = self
+                .inner
+                .store
+                .snapshot_resync_and_capture(&self.inner.hub);
+            self.inner
+                .hub
+                .dispatch_batch_to(targets, events, shutdown)
+                .await;
+        })
+    }
+}
+
+async fn run_prepared_factory_erased(
+    ops: &dyn ReflectorOps,
+    mut shutdown: ShutdownSignal,
+    prepared: PreparedFactoryRun,
+    factory_id: u64,
+    epoch: u64,
+) -> Result<(), InformerError> {
+    let guard = match prepared {
+        PreparedFactoryRun::Acquired { guard, .. } => guard,
+        PreparedFactoryRun::AlreadyRunning => {
+            return Err(InformerError::already_running(
+                "informer reflector is already running",
             ));
-            self.handle_sync_error(&err, backoff, shutdown).await;
+        }
+        PreparedFactoryRun::WaitForAborted { .. } => {
+            let Some(acquired) = ops
+                .runtime()
+                .wait_and_acquire_factory_run(factory_id, epoch, &mut shutdown)
+                .await?
+            else {
+                return Ok(());
+            };
+            acquired
+        }
+    };
+    let run_gen = guard.run_gen;
+    let result = run_loop_erased(ops, run_gen, &mut shutdown).await;
+    drop(guard);
+    result
+}
+
+async fn run_loop_erased(
+    ops: &dyn ReflectorOps,
+    run_gen: u64,
+    shutdown: &mut ShutdownSignal,
+) -> Result<(), InformerError> {
+    let mut backoff = ops.runtime().config.backoff.state();
+    let mut next_resync_at: Option<ClockInstant> = None;
+    let mut watch_list_fallback = false;
+    let mut phase = ReflectorPhase::NeedSync;
+
+    while !shutdown.is_triggered() {
+        phase = match phase {
+            ReflectorPhase::NeedSync => {
+                sync_once_erased(
+                    ops,
+                    run_gen,
+                    &mut watch_list_fallback,
+                    &mut backoff,
+                    shutdown,
+                )
+                .await
+            }
+            ReflectorPhase::OpenWatch { rv } => {
+                open_watch_step_erased(ops, rv, &mut backoff, shutdown).await
+            }
+            ReflectorPhase::LiveWatch { stream, rv } => {
+                drive_live_watch_erased(
+                    ops,
+                    stream,
+                    rv,
+                    &mut next_resync_at,
+                    &mut backoff,
+                    shutdown,
+                )
+                .await
+            }
+        };
+    }
+    Ok(())
+}
+
+async fn sync_once_erased<'a>(
+    ops: &'a dyn ReflectorOps,
+    run_gen: u64,
+    watch_list_fallback: &mut bool,
+    backoff: &mut BackoffState,
+    shutdown: &mut ShutdownSignal,
+) -> ReflectorPhase<'a> {
+    let use_watch_list = match ops.runtime().config.sync_mode {
+        SyncMode::ListWatch => false,
+        SyncMode::WatchList => !*watch_list_fallback,
+        SyncMode::WatchListWithFallback => !*watch_list_fallback && ops.supports_watch_list(),
+    };
+    if use_watch_list {
+        watch_list_sync_step_erased(ops, run_gen, watch_list_fallback, backoff, shutdown).await
+    } else {
+        list_sync_step_erased(ops, run_gen, backoff, shutdown).await
+    }
+}
+
+async fn list_sync_step_erased<'a>(
+    ops: &'a dyn ReflectorOps,
+    run_gen: u64,
+    backoff: &mut BackoffState,
+    shutdown: &mut ShutdownSignal,
+) -> ReflectorPhase<'a> {
+    match fetch_full_list_erased(ops, shutdown).await {
+        Ok(Some((items, list_rv))) => {
+            commit_snapshot_erased(ops, items, &list_rv, run_gen, backoff, shutdown).await
+        }
+        Ok(None) => ReflectorPhase::NeedSync,
+        Err(err) => {
+            ops.runtime()
+                .handle_sync_error(&err, backoff, shutdown)
+                .await;
+            ReflectorPhase::NeedSync
+        }
+    }
+}
+
+async fn fetch_full_list_erased(
+    ops: &dyn ReflectorOps,
+    shutdown: &mut ShutdownSignal,
+) -> Result<Option<(StagedSnapshot, String)>, InformerError> {
+    let rt = ops.runtime();
+    let mut collected = ops.new_staged();
+    let mut continue_token = String::new();
+    let mut list_rv = String::new();
+
+    loop {
+        if shutdown.is_triggered() {
+            return Ok(None);
+        }
+        let opts = rt.config.list_options(&continue_token);
+        rt.stats.lists.fetch_add(1, Ordering::Relaxed);
+        let expected_rv = (!continue_token.is_empty()).then_some(list_rv.as_str());
+        let (page_rv, next_continue) = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return Ok(None),
+            res = ops.fetch_list_page(opts, expected_rv, &mut collected) => res?,
+        };
+        if continue_token.is_empty() {
+            list_rv = page_rv;
+        }
+        if next_continue.is_empty() {
+            break;
+        }
+        continue_token = next_continue;
+    }
+    if !is_valid_sync_rv(&list_rv) {
+        return Err(InformerError::watch_list_protocol(
+            "list completed without a valid non-zero resourceVersion",
+        ));
+    }
+    Ok(Some((collected, list_rv)))
+}
+
+async fn watch_list_sync_step_erased<'a>(
+    ops: &'a dyn ReflectorOps,
+    run_gen: u64,
+    watch_list_fallback: &mut bool,
+    backoff: &mut BackoffState,
+    shutdown: &mut ShutdownSignal,
+) -> ReflectorPhase<'a> {
+    let rt = ops.runtime();
+    let opts = rt.config.watch_list_options();
+    rt.stats.watches.fetch_add(1, Ordering::Relaxed);
+    let stream_res = tokio::select! {
+        biased;
+        () = shutdown.cancelled() => return ReflectorPhase::NeedSync,
+        res = ops.open_watch(opts) => res,
+    };
+    let mut stream = match stream_res {
+        Ok(s) => s,
+        Err(err) => {
+            if is_watch_list_unsupported_error(&err) {
+                *watch_list_fallback = true;
+                rt.stats
+                    .watch_list_fallbacks
+                    .fetch_add(1, Ordering::Relaxed);
+                return ReflectorPhase::NeedSync;
+            }
+            rt.handle_sync_error(&InformerError::from(err), backoff, shutdown)
+                .await;
             return ReflectorPhase::NeedSync;
         }
-        match self
-            .inner
-            .store
-            .replace_staged_and_capture(items, rv, &self.inner.hub)
-        {
-            Ok((deltas, targets)) => {
-                self.inner.mark_synced(run_gen);
-                self.inner
-                    .hub
-                    .dispatch_batch_to(targets, deltas, shutdown)
-                    .await;
-                if !shutdown.is_triggered() {
-                    let _ = self.inner.initial_dispatch_rv.get_or_init(|| rv.to_owned());
-                }
-                backoff.reset();
-                ReflectorPhase::OpenWatch { rv: rv.to_owned() }
-            }
-            Err(err) => {
-                self.handle_sync_error(&err, backoff, shutdown).await;
-                ReflectorPhase::NeedSync
+    };
+    let mut pending = ops.new_staged();
+    match collect_watch_list_initial_erased(&mut *stream, &mut pending, shutdown).await {
+        Ok(Some(end_rv)) => {
+            match commit_snapshot_erased(ops, pending, &end_rv, run_gen, backoff, shutdown).await {
+                ReflectorPhase::OpenWatch { rv } => ReflectorPhase::LiveWatch { stream, rv },
+                other => other,
             }
         }
-    }
-
-    async fn classify_watch_error<S>(
-        &self,
-        err: &ClientError,
-        rv: String,
-        backoff: &mut BackoffState,
-        shutdown: &mut ShutdownSignal,
-    ) -> ReflectorPhase<S> {
-        self.inner.stats.errors.fetch_add(1, Ordering::Relaxed);
-        let delay = backoff.next_delay(err.retry_after_seconds());
-        self.sleep_cancellable(delay, shutdown).await;
-
-        if is_relist_trigger(err) {
-            self.inner.stats.relists.fetch_add(1, Ordering::Relaxed);
+        Ok(None) => ReflectorPhase::NeedSync,
+        Err(err) => {
+            if err
+                .client_error()
+                .is_some_and(is_watch_list_unsupported_error)
+            {
+                *watch_list_fallback = true;
+                rt.stats
+                    .watch_list_fallbacks
+                    .fetch_add(1, Ordering::Relaxed);
+                return ReflectorPhase::NeedSync;
+            }
+            rt.handle_sync_error(&err, backoff, shutdown).await;
             ReflectorPhase::NeedSync
-        } else {
-            ReflectorPhase::OpenWatch { rv }
         }
     }
+}
 
-    async fn handle_sync_error(
-        &self,
-        err: &InformerError,
-        backoff: &mut BackoffState,
-        shutdown: &mut ShutdownSignal,
-    ) {
-        self.inner.stats.errors.fetch_add(1, Ordering::Relaxed);
-        if err.kind() == crate::error::InformerErrorKind::CapacityExceeded {
-            self.inner
-                .stats
-                .capacity_rejections
-                .fetch_add(1, Ordering::Relaxed);
+async fn collect_watch_list_initial_erased(
+    stream: &mut (dyn ErasedWatchDriver + '_),
+    pending: &mut StagedSnapshot,
+    shutdown: &mut ShutdownSignal,
+) -> Result<Option<String>, InformerError> {
+    loop {
+        let next = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return Ok(None),
+            ev = poll_fn(|cx| stream.poll_watch_list(cx, pending)) => ev,
+        };
+        let Some(item) = next else {
+            return Err(InformerError::watch_list_protocol(
+                "watch-list stream ended before initial-events-end bookmark",
+            ));
+        };
+        if let Some(end_rv) = item? {
+            return Ok(Some(end_rv));
         }
-        let retry_after = err
-            .client_error()
-            .and_then(ClientError::retry_after_seconds);
-        let delay = backoff.next_delay(retry_after);
-        self.sleep_cancellable(delay, shutdown).await;
     }
+}
 
-    async fn deliver_resync(&self, shutdown: &mut ShutdownSignal) {
-        if !self.has_synced() || shutdown.is_triggered() {
-            return;
+async fn open_watch_step_erased<'a>(
+    ops: &'a dyn ReflectorOps,
+    rv: String,
+    backoff: &mut BackoffState,
+    shutdown: &mut ShutdownSignal,
+) -> ReflectorPhase<'a> {
+    let rt = ops.runtime();
+    let opts = rt.config.watch_options_from_rv(&rv);
+    rt.stats.watches.fetch_add(1, Ordering::Relaxed);
+    let res = tokio::select! {
+        biased;
+        () = shutdown.cancelled() => return ReflectorPhase::OpenWatch { rv },
+        r = ops.open_watch(opts) => r,
+    };
+    match res {
+        Ok(stream) => ReflectorPhase::LiveWatch { stream, rv },
+        Err(err) => rt.classify_watch_error(&err, rv, backoff, shutdown).await,
+    }
+}
+
+async fn drive_live_watch_erased<'a>(
+    ops: &'a dyn ReflectorOps,
+    stream: Box<dyn ErasedWatchDriver + 'a>,
+    rv: String,
+    next_resync_at: &mut Option<ClockInstant>,
+    backoff: &mut BackoffState,
+    shutdown: &mut ShutdownSignal,
+) -> ReflectorPhase<'a> {
+    match ops.runtime().config.resync_period {
+        Some(period) => {
+            drive_live_watch_with_resync_erased(
+                ops,
+                stream,
+                rv,
+                period,
+                next_resync_at,
+                backoff,
+                shutdown,
+            )
+            .await
         }
-        self.inner.stats.resyncs.fetch_add(1, Ordering::Relaxed);
-        let (events, targets) = self
-            .inner
-            .store
-            .snapshot_resync_and_capture(&self.inner.hub);
-        self.inner
-            .hub
-            .dispatch_batch_to(targets, events, shutdown)
-            .await;
+        None => drive_live_watch_plain_erased(ops, stream, rv, backoff, shutdown).await,
     }
+}
 
-    async fn sleep_cancellable(&self, delay: Duration, shutdown: &mut ShutdownSignal) {
+async fn drive_live_watch_plain_erased<'a>(
+    ops: &'a dyn ReflectorOps,
+    mut stream: Box<dyn ErasedWatchDriver + 'a>,
+    mut rv: String,
+    backoff: &mut BackoffState,
+    shutdown: &mut ShutdownSignal,
+) -> ReflectorPhase<'a> {
+    let rt = ops.runtime();
+    let watch_opened_at = rt.config.clock.now();
+    let mut made_progress = false;
+    let shutdown_probe = shutdown.clone();
+    loop {
+        let next = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return ReflectorPhase::OpenWatch { rv },
+            ev = poll_fn(|cx| stream.poll_live(cx, &mut rv, &shutdown_probe)) => ev,
+        };
+        let Some(outcome) = next else {
+            return rt
+                .handle_watch_eof(rv, watch_opened_at, made_progress, backoff, shutdown)
+                .await;
+        };
+        match outcome {
+            LivePollOutcome::Continue { progress } => {
+                if progress {
+                    made_progress = true;
+                    backoff.reset();
+                }
+            }
+            LivePollOutcome::Deferred(pending) => {
+                pending.finish(shutdown).await;
+                made_progress = true;
+                backoff.reset();
+            }
+            LivePollOutcome::WatchError(err) => {
+                return rt.classify_watch_error(&err, rv, backoff, shutdown).await;
+            }
+            LivePollOutcome::ApplyError(err) => {
+                rt.handle_sync_error(&err, backoff, shutdown).await;
+                rt.stats.relists.fetch_add(1, Ordering::Relaxed);
+                return ReflectorPhase::NeedSync;
+            }
+        }
+    }
+}
+
+async fn drive_live_watch_with_resync_erased<'a>(
+    ops: &'a dyn ReflectorOps,
+    mut stream: Box<dyn ErasedWatchDriver + 'a>,
+    mut rv: String,
+    period: Duration,
+    next_resync_at: &mut Option<ClockInstant>,
+    backoff: &mut BackoffState,
+    shutdown: &mut ShutdownSignal,
+) -> ReflectorPhase<'a> {
+    let rt = ops.runtime();
+    let watch_opened_at = rt.config.clock.now();
+    let mut made_progress = false;
+
+    let mut deadline = *next_resync_at.get_or_insert_with(|| rt.config.clock.add_now(period));
+    if rt.config.clock.remaining_until(deadline).is_zero() {
+        deliver_resync_erased(ops, shutdown).await;
         if shutdown.is_triggered() {
-            return;
+            return ReflectorPhase::OpenWatch { rv };
         }
+        deadline = rt.config.clock.add_now(period);
+        *next_resync_at = Some(deadline);
+    }
+
+    let shutdown_probe = shutdown.clone();
+    let resync_fut = rt.config.clock.sleep_until(deadline);
+    tokio::pin!(resync_fut);
+    loop {
         tokio::select! {
             biased;
-            () = shutdown.cancelled() => {}
-            () = self.inner.config.clock.sleep(delay) => {}
+            () = shutdown.cancelled() => return ReflectorPhase::OpenWatch { rv },
+            () = &mut resync_fut => {
+                deliver_resync_erased(ops, shutdown).await;
+                let next_dl = rt.config.clock.add_now(period);
+                *next_resync_at = Some(next_dl);
+                resync_fut.set(rt.config.clock.sleep_until(next_dl));
+            }
+            ev = poll_fn(|cx| stream.poll_live(cx, &mut rv, &shutdown_probe)) => {
+                let Some(outcome) = ev else {
+                    return rt
+                        .handle_watch_eof(rv, watch_opened_at, made_progress, backoff, shutdown)
+                        .await;
+                };
+                match outcome {
+                    LivePollOutcome::Continue { progress } => {
+                        if progress {
+                            made_progress = true;
+                            backoff.reset();
+                        }
+                    }
+                    LivePollOutcome::Deferred(pending) => {
+                        pending.finish(shutdown).await;
+                        made_progress = true;
+                        backoff.reset();
+                    }
+                    LivePollOutcome::WatchError(err) => {
+                        return rt.classify_watch_error(&err, rv, backoff, shutdown).await;
+                    }
+                    LivePollOutcome::ApplyError(err) => {
+                        rt.handle_sync_error(&err, backoff, shutdown).await;
+                        rt.stats.relists.fetch_add(1, Ordering::Relaxed);
+                        return ReflectorPhase::NeedSync;
+                    }
+                }
+            }
         }
     }
+}
+
+async fn commit_snapshot_erased<'a>(
+    ops: &'a dyn ReflectorOps,
+    items: StagedSnapshot,
+    rv: &str,
+    run_gen: u64,
+    backoff: &mut BackoffState,
+    shutdown: &mut ShutdownSignal,
+) -> ReflectorPhase<'a> {
+    let rt = ops.runtime();
+    if !is_valid_sync_rv(rv) {
+        let err = InformerError::watch_list_protocol(format!(
+            "refusing to commit snapshot with invalid resourceVersion {rv:?}"
+        ));
+        rt.handle_sync_error(&err, backoff, shutdown).await;
+        return ReflectorPhase::NeedSync;
+    }
+    match ops.commit_snapshot(items, rv, run_gen, shutdown).await {
+        Ok(()) => {
+            if !shutdown.is_triggered() {
+                let _ = rt.initial_dispatch_rv.get_or_init(|| rv.to_owned());
+            }
+            backoff.reset();
+            ReflectorPhase::OpenWatch { rv: rv.to_owned() }
+        }
+        Err(err) => {
+            rt.handle_sync_error(&err, backoff, shutdown).await;
+            ReflectorPhase::NeedSync
+        }
+    }
+}
+
+async fn deliver_resync_erased(ops: &dyn ReflectorOps, shutdown: &mut ShutdownSignal) {
+    let rt = ops.runtime();
+    if !rt.has_synced() || shutdown.is_triggered() {
+        return;
+    }
+    rt.stats.resyncs.fetch_add(1, Ordering::Relaxed);
+    ops.deliver_resync(shutdown).await;
 }
 
 impl<T: ResourceObject + Default> SharedIndexInformer<T> {
@@ -1719,16 +1901,15 @@ impl<T: ResourceObject + Default> SharedIndexInformer<T> {
     }
 }
 
-enum LiveEventOutcome {
-    Continue { progress: bool },
-    WatchError(ClientError),
-    ApplyError(InformerError),
-}
-
-enum ReflectorPhase<S> {
+enum ReflectorPhase<'a> {
     NeedSync,
-    OpenWatch { rv: String },
-    LiveWatch { stream: S, rv: String },
+    OpenWatch {
+        rv: String,
+    },
+    LiveWatch {
+        stream: Box<dyn ErasedWatchDriver + 'a>,
+        rv: String,
+    },
 }
 
 #[inline]

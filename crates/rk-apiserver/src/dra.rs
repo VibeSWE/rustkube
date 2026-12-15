@@ -572,7 +572,7 @@ where
     /// The strategy checks that precede `Validate` on CREATE
     /// (`resourceclaimStrategy.Validate`,
     /// `resourceClaimTemplateStrategy.Validate`): `AuthorizedForAdmin`.
-    pub(crate) async fn dra_create_errors<K: ApiKind>(&self, obj: &K) -> ErrorList {
+    pub(crate) async fn dra_create_errors(&self, obj: &dyn crate::erased::DynApiObj) -> ErrorList {
         let (requests, namespace) = match obj.dra() {
             Some(DraObject::Claim(claim)) => (
                 claim.spec.devices.requests.as_deref(),
@@ -610,10 +610,10 @@ where
     ///    `arbitrary-node:<verb>` on `resourceclaims/driver` named after the
     ///    driver in the claim's namespace, or `associated-node:<verb>` for a
     ///    service account bound to the node the claim is allocated on.
-    pub(crate) async fn dra_status_errors<K: ApiKind>(
+    pub(crate) async fn dra_status_errors(
         &self,
-        new: &K,
-        old: &K,
+        new: &dyn crate::erased::DynApiObj,
+        old: &dyn crate::erased::DynApiObj,
         w: &WriteOpts<'_>,
     ) -> ApiResult<ErrorList> {
         match (new.dra(), old.dra()) {

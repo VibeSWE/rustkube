@@ -4,6 +4,7 @@
 //! `owner_uid`, or `pvc_by_volume`) alongside an epoch-swept [`rk_meta_soa::HotMetaTable`]
 //! for Bloom-filtered Kubernetes label-selector queries with bounded memory.
 
+use core::any::Any;
 use core::fmt;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -90,13 +91,42 @@ impl<T: 'static> IndexDef<T> {
         &self.name
     }
 
+    pub(crate) fn into_erased(self) -> ErasedIndexDef {
+        let func = self.func;
+        ErasedIndexDef {
+            name: self.name,
+            func: Arc::new(move |obj: &dyn Any, out: &mut Vec<String>| {
+                if let Some(typed) = obj.downcast_ref::<T>() {
+                    func(typed, out);
+                }
+            }),
+        }
+    }
+}
+
+type ErasedIndexFunc = Arc<dyn Fn(&dyn Any, &mut Vec<String>) + Send + Sync>;
+
+/// Type-erased secondary index definition stored inside non-generic
+/// [`RegisteredIndex`] and writer state.
+#[derive(Clone)]
+pub(crate) struct ErasedIndexDef {
+    name: Arc<str>,
+    func: ErasedIndexFunc,
+}
+
+impl ErasedIndexDef {
+    #[inline]
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
     #[inline]
     pub(crate) fn name_arc(&self) -> &Arc<str> {
         &self.name
     }
 
     #[inline]
-    pub(crate) fn extract(&self, obj: &T, out: &mut Vec<String>) {
+    pub(crate) fn extract(&self, obj: &dyn Any, out: &mut Vec<String>) {
         out.clear();
         (self.func)(obj, out);
         if out.len() > 1 {
@@ -132,16 +162,16 @@ impl<T: ResourceObject> IndexDef<T> {
 pub(crate) type SnapshotReverseIndex = ChunkedBucket<ChunkedSet<ObjectKey>>;
 
 /// Mutable writer-side state for one registered secondary index.
-pub(crate) struct RegisteredIndex<T> {
-    def: IndexDef<T>,
+pub(crate) struct RegisteredIndex {
+    def: ErasedIndexDef,
     /// ObjectKey -> current interned index values (enables O(k log M) update/delete).
     forward: BTreeMap<ObjectKey, Vec<Arc<str>>>,
     /// Index value -> CoW chunked set of ObjectKeys (shared directly with read snapshots).
     reverse: Arc<SnapshotReverseIndex>,
 }
 
-impl<T: 'static> RegisteredIndex<T> {
-    pub(crate) fn new(def: IndexDef<T>) -> Self {
+impl RegisteredIndex {
+    pub(crate) fn new(def: ErasedIndexDef) -> Self {
         Self {
             def,
             forward: BTreeMap::new(),
@@ -150,7 +180,7 @@ impl<T: 'static> RegisteredIndex<T> {
     }
 
     #[inline]
-    pub(crate) fn def(&self) -> &IndexDef<T> {
+    pub(crate) fn def(&self) -> &ErasedIndexDef {
         &self.def
     }
 
@@ -385,13 +415,6 @@ impl SoaMetaIndex {
             self.removals_since_sweep = self.removals_since_sweep.saturating_add(1);
             self.maybe_sweep();
         }
-    }
-
-    pub(crate) fn rebuild_from<'a, T: ResourceObject + 'a>(
-        &mut self,
-        items: impl Iterator<Item = (&'a str, &'a str, &'a Arc<T>)>,
-    ) {
-        self.rebuild_from_meta(items.map(|(ns, name, obj)| (ns, name, obj.metadata())));
     }
 
     pub(crate) fn rebuild_from_meta<'a>(

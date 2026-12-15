@@ -462,31 +462,31 @@ impl<T> EventHub<T> {
         Arc::clone(&guard.cached_targets)
     }
 
-    /// Dispatches one event to pre-captured `targets` without holding any lock
-    /// during user callbacks or `.await`.
+    /// Fast-path synchronous delivery of one committed event: executes all
+    /// inline sync callbacks and non-blocking `try_send`s with zero async
+    /// boxing. Returns `Some(PendingSingleDispatch)` only when an
+    /// [`OverflowPolicy::Wait`] channel is currently full so the caller can
+    /// await backpressure without losing cancellation or unwind safety.
     ///
-    /// Cancellation- and unwind-safe: if this future is aborted/dropped,
-    /// interrupted by `shutdown`, or unwound by a panicking inline sync
-    /// callback before all surviving channel subscribers receive the already-
-    /// committed event, every undelivered subscriber is marked `needs_resync`
-    /// with its missed event count incremented so it never silently misses
-    /// committed state.
-    pub(crate) async fn dispatch_to(
-        &self,
+    /// Preserves the biased shutdown precedence of [`deliver_to_channel`]:
+    /// if `shutdown` is already triggered (for example, by an inline sync
+    /// callback), any subsequent [`OverflowPolicy::Wait`] channel is cancelled
+    /// instead of delivered and all surviving undelivered channels are marked
+    /// `needs_resync`.
+    pub(crate) fn try_dispatch_to(
+        self: &Arc<Self>,
         targets: Arc<DispatchTargets<T>>,
         event: InformerEvent<T>,
-        shutdown: &mut ShutdownSignal,
-    ) {
+        shutdown: &ShutdownSignal,
+    ) -> Option<PendingSingleDispatch<T>> {
         if targets.is_empty() {
-            return;
+            return None;
         }
         let mut pending = PendingDeliveryGuard::new(targets, 1);
         for cb in &pending.targets.sync_cbs {
             cb(&event);
         }
 
-        // The final channel consumes the event by move: with a single
-        // subscriber this removes every `Arc` clone from the dispatch path.
         let mut event = Some(event);
         let channel_count = pending.targets.channels.len();
         for ch_idx in 0..channel_count {
@@ -495,6 +495,14 @@ impl<T> EventHub<T> {
                 break;
             };
             let ch_id = ch.id;
+            if ch.policy == OverflowPolicy::Wait && shutdown.is_triggered() {
+                if !pending.closed_ids.is_empty() {
+                    self.prune_closed_channels(&pending.closed_ids);
+                }
+                // Drop `pending` incomplete so this channel and all remaining
+                // channels record the missed committed event.
+                return None;
+            }
             let next = if ch_idx.saturating_add(1) == channel_count {
                 event.take()
             } else {
@@ -503,22 +511,28 @@ impl<T> EventHub<T> {
             let Some(next) = next else {
                 break;
             };
-            match deliver_to_channel(ch, next, shutdown).await {
-                DeliveryOutcome::Delivered => {
+            match ch.tx.try_send(next) {
+                Ok(()) => {
                     pending.channel_idx = ch_idx.saturating_add(1);
                 }
-                DeliveryOutcome::Closed => {
+                Err(TrySendError::Closed(_)) => {
                     pending.closed_ids.push(ch_id);
                     pending.channel_idx = ch_idx.saturating_add(1);
                 }
-                DeliveryOutcome::ShutdownCancelled => {
-                    if !pending.closed_ids.is_empty() {
-                        self.prune_closed_channels(&pending.closed_ids);
+                Err(TrySendError::Full(returned)) => match ch.policy {
+                    OverflowPolicy::DropAndFlagResync => {
+                        ch.lag.record_drop();
+                        pending.channel_idx = ch_idx.saturating_add(1);
                     }
-                    // Drop `pending` incomplete so this channel and all
-                    // remaining channels record the missed committed event.
-                    return;
-                }
+                    OverflowPolicy::Wait => {
+                        return Some(PendingSingleDispatch {
+                            hub: Arc::clone(self),
+                            pending,
+                            blocked_event: Some(returned),
+                            remaining_event: event,
+                        });
+                    }
+                },
             }
         }
 
@@ -527,6 +541,7 @@ impl<T> EventHub<T> {
         if !closed_ids.is_empty() {
             self.prune_closed_channels(&closed_ids);
         }
+        None
     }
 
     /// Dispatches a batch of events in order to pre-captured `targets` without
@@ -631,6 +646,59 @@ impl<T> EventHub<T> {
         };
         drop(prev_targets);
         drop(removed);
+    }
+}
+
+/// Deferred backpressure state returned by [`EventHub::try_dispatch_to`] when
+/// an [`OverflowPolicy::Wait`] channel is full.
+pub(crate) struct PendingSingleDispatch<T> {
+    hub: Arc<EventHub<T>>,
+    pending: PendingDeliveryGuard<T>,
+    blocked_event: Option<InformerEvent<T>>,
+    remaining_event: Option<InformerEvent<T>>,
+}
+
+impl<T> PendingSingleDispatch<T> {
+    pub(crate) async fn finish(mut self, shutdown: &mut ShutdownSignal) {
+        let start = self.pending.channel_idx;
+        let total = self.pending.targets.channels.len();
+        for ch_idx in start..total {
+            self.pending.channel_idx = ch_idx;
+            let Some(ch) = self.pending.targets.channels.get(ch_idx) else {
+                break;
+            };
+            let ch_id = ch.id;
+            let next = if ch_idx == start {
+                self.blocked_event.take()
+            } else if ch_idx.saturating_add(1) == total {
+                self.remaining_event.take()
+            } else {
+                self.remaining_event.clone()
+            };
+            let Some(next) = next else {
+                break;
+            };
+            match deliver_to_channel(ch, next, shutdown).await {
+                DeliveryOutcome::Delivered => {
+                    self.pending.channel_idx = ch_idx.saturating_add(1);
+                }
+                DeliveryOutcome::Closed => {
+                    self.pending.closed_ids.push(ch_id);
+                    self.pending.channel_idx = ch_idx.saturating_add(1);
+                }
+                DeliveryOutcome::ShutdownCancelled => {
+                    if !self.pending.closed_ids.is_empty() {
+                        self.hub.prune_closed_channels(&self.pending.closed_ids);
+                    }
+                    return;
+                }
+            }
+        }
+        self.pending.event_idx = 1;
+        let closed_ids = self.pending.finish();
+        if !closed_ids.is_empty() {
+            self.hub.prune_closed_channels(&closed_ids);
+        }
     }
 }
 

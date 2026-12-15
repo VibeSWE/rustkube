@@ -35,13 +35,13 @@ use rk_proxy::rk_proxy_nft::{
 };
 
 use rk_raft_store::RaftStore;
-use rk_store_api::KvStore;
 
 use crate::audit::AuditingLoopback;
 use crate::config::ServerConfig;
 use crate::error::ServerError;
 use crate::log;
 use crate::storage_protection::{StorageProtectionHandle, start_storage_protection_controllers};
+use crate::store::ControlPlaneStore;
 use crate::volume_controllers::{VolumeControllersHandle, start_volume_controllers};
 
 #[cfg(target_os = "linux")]
@@ -49,29 +49,27 @@ use crate::config::RuntimeMode;
 #[cfg(target_os = "linux")]
 use crate::error::{ErrorCode, err_cancelled, err_server};
 #[cfg(target_os = "linux")]
+use crate::kubelet_env::{NodeNftBackend, open_node_netlink_proxy};
+#[cfg(target_os = "linux")]
 use rk_informer::{InformerConfig, SharedInformerFactory, ShutdownController};
 #[cfg(target_os = "linux")]
-use rk_proxy::rk_proxy_nft::NetlinkNftBackend;
-#[cfg(target_os = "linux")]
-use rk_proxy::{
-    ProxyController, ProxyControllerConfig, ProxyErrorKind, ProxyHandle, ProxyRunOutcome,
-};
+use rk_proxy::{ProxyControllerConfig, ProxyErrorKind, ProxyHandle, ProxyRunOutcome};
 #[cfg(target_os = "linux")]
 use tokio::task::JoinHandle;
 
 /// Running add-ons; [`Addons::none`] when nothing is enabled or started.
-pub(crate) struct Addons<S: KvStore + 'static = RaftStore>
+pub(crate) struct Addons<S: ControlPlaneStore = RaftStore>
 where
     S::Watch: 'static,
 {
     controller_mgr: Option<Box<ManagerHandle>>,
-    storage_protection: Option<Box<StorageProtectionHandle<AuditingLoopback<S>>>>,
-    volume_controllers: Option<Box<VolumeControllersHandle<AuditingLoopback<S>>>>,
+    storage_protection: Option<Box<StorageProtectionHandle<S::RuntimeClient>>>,
+    volume_controllers: Option<Box<VolumeControllersHandle<S::RuntimeClient>>>,
     #[cfg(target_os = "linux")]
     proxy: Option<Box<ProxyRuntime>>,
 }
 
-impl<S: KvStore + 'static> Default for Addons<S>
+impl<S: ControlPlaneStore> Default for Addons<S>
 where
     S::Watch: 'static,
 {
@@ -86,13 +84,13 @@ where
 struct ProxyRuntime {
     handle: ProxyHandle,
     stop: ShutdownController,
-    task: JoinHandle<ProxyRunOutcome<NetlinkNftBackend>>,
+    task: JoinHandle<ProxyRunOutcome<NodeNftBackend>>,
     /// Exclusive `(netns, table)` ownership, held from before the table can
     /// exist until teardown finished.
     ownership: TableOwnership,
 }
 
-impl<S: KvStore + 'static> Addons<S>
+impl<S: ControlPlaneStore> Addons<S>
 where
     S::Watch: 'static,
 {
@@ -143,10 +141,11 @@ where
         deadline: tokio::time::Instant,
     ) -> Result<Self, ServerError> {
         let mut addons = Self::none();
+        let runtime_client = S::wrap_runtime_client(loopback.clone());
         if config.enable_controllers {
             match crate::server::start_core_controllers(
                 config,
-                loopback,
+                &runtime_client,
                 loopback.inner().pipeline(),
                 root_ca_pem,
                 hpa_metrics,
@@ -172,14 +171,14 @@ where
                     return Err(e);
                 }
             }
-            match start_storage_protection_controllers(loopback) {
+            match start_storage_protection_controllers(&runtime_client) {
                 Ok(h) => addons.storage_protection = Some(Box::new(h)),
                 Err(e) => {
                     let _teardown = Box::pin(addons.stop()).await;
                     return Err(e);
                 }
             }
-            match start_volume_controllers(loopback) {
+            match start_volume_controllers(&runtime_client) {
                 Ok(h) => addons.volume_controllers = Some(Box::new(h)),
                 Err(e) => {
                     let _teardown = Box::pin(addons.stop()).await;
@@ -230,7 +229,7 @@ where
         // share or later delete a table it did not create.
         let ownership = TableOwnership::acquire(&proxy_cfg.table_name)
             .map_err(|e| err_server(format!("rk-proxy table ownership: {e}")))?;
-        let proxy = ProxyController::open_netlink(proxy_cfg, None)
+        let proxy = open_node_netlink_proxy(proxy_cfg)
             .map_err(|e| err_server(format!("start rk-proxy netlink backend: {e}")))?;
         // R6 P1-2: under the ownership lock and before the first sync can
         // create the table, adopt (or durably persist) the node's marker.
@@ -238,7 +237,7 @@ where
         let handle = proxy.handle();
         let stop = ShutdownController::new();
         let sig = stop.signal();
-        let client = loopback.clone();
+        let client = S::wrap_runtime_client(loopback.clone());
         let task = tokio::spawn(async move {
             let factory = SharedInformerFactory::with_default_config(
                 client,

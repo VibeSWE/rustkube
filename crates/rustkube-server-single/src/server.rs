@@ -305,13 +305,13 @@ fn spawn_local_csi_provisioner<S>(
     bg_signal: &ShutdownSignal,
 ) -> Option<JoinHandle<()>>
 where
-    S: KvStore + 'static,
+    S: ControlPlaneStore,
     S::Watch: 'static,
 {
     let driver = local.driver()?.clone();
     Some(tokio::spawn(
         crate::csi_provisioner::run_local_csi_provisioner(
-            loopback.clone(),
+            S::wrap_runtime_client(loopback.clone()),
             driver,
             config.node_name.clone(),
             bg_signal.clone(),
@@ -388,9 +388,8 @@ where
 }
 
 /// What a degraded-boot bringup hands back to [`ServerHandle::shutdown`].
-struct BringupOutput<S>
+struct BringupOutput<S: ControlPlaneStore>
 where
-    S: KvStore + 'static,
     S::Watch: 'static,
 {
     tasks: Vec<JoinHandle<()>>,
@@ -400,9 +399,8 @@ where
     in_process_dns: Option<crate::dns::InProcessDnsHandle>,
 }
 
-impl<S> BringupOutput<S>
+impl<S: ControlPlaneStore> BringupOutput<S>
 where
-    S: KvStore + 'static,
     S::Watch: 'static,
 {
     fn empty(tasks: Vec<JoinHandle<()>>, addons: Addons<S>) -> Self {
@@ -1211,7 +1209,7 @@ where
     // config from its very first reconcile, so a bootstrap CSR for it is
     // Denied even if it was created before the local Node registers.
     if let (Some(ca), Some(csr_cfg)) = (csr_ca, config.csr_controller_config()) {
-        let csr_loopback = loopback.clone();
+        let csr_loopback = St::wrap_runtime_client(loopback.clone());
         let csr_sig = bg_shutdown.signal();
         bg_tasks.push(tokio::spawn(async move {
             log::info("csr-controller", "started", "");
@@ -1225,7 +1223,7 @@ where
     // (`system:controller:endpointslice-controller`, see
     // `AgentJoinAuthorizer`); the core manager then runs none (F-113).
     if runs_standalone_endpointslice(&config) {
-        let es_loopback = loopback.clone();
+        let es_loopback = St::wrap_runtime_client(loopback.clone());
         let es_sig = bg_shutdown.signal();
         bg_tasks.push(tokio::spawn(async move {
             log::info("endpointslice-controller", "started", "");
@@ -1436,7 +1434,7 @@ where
     // `--disable-agent` with joined workers: route their pod CIDRs.
     if crate::node_network::route_only_peer(&config) {
         bg_tasks.push(tokio::spawn(Box::pin(crate::node_network::run(
-            loopback.clone(),
+            St::wrap_runtime_client(loopback.clone()),
             crate::node_network::route_only_config(&config),
             bg_shutdown.signal(),
         ))));
@@ -1690,7 +1688,7 @@ where
                 crate::default_cni::Plan::Write(_)
             ) {
                 bg_tasks.push(tokio::spawn(Box::pin(crate::node_network::run(
-                    loopback.clone(),
+                    St::wrap_runtime_client(loopback.clone()),
                     crate::node_network::NodeNetworkConfig {
                         node_name: config.node_name.clone(),
                         data_dir: config.data_dir.clone(),
@@ -3043,7 +3041,7 @@ fn spawn_node_controller<S>(
     bg_signal: &ShutdownSignal,
 ) -> JoinHandle<()>
 where
-    S: KvStore + 'static,
+    S: ControlPlaneStore,
     S::Watch: 'static,
 {
     // With the controller manager running, node health is the NodeLifecycle
@@ -3059,7 +3057,7 @@ where
         config.node_name.clone()
     };
     tokio::spawn(run_node_controller_with_join(
-        loopback.clone(),
+        S::wrap_runtime_client(loopback.clone()),
         local_name,
         ipam,
         config.agent_join.as_ref().map(|j| j.node_lease_grace),
@@ -3076,11 +3074,11 @@ fn spawn_sa_controller<S>(
     bg_signal: &ShutdownSignal,
 ) -> JoinHandle<()>
 where
-    S: KvStore + 'static,
+    S: ControlPlaneStore,
     S::Watch: 'static,
 {
     tokio::spawn(run_default_sa_controller(
-        loopback.clone(),
+        S::wrap_runtime_client(loopback.clone()),
         config.automount_default_sa_token,
         bg_signal.clone(),
     ))
@@ -3148,10 +3146,13 @@ fn spawn_dra_controllers<S>(
     bg_signal: &ShutdownSignal,
 ) -> JoinHandle<()>
 where
-    S: KvStore + 'static,
+    S: ControlPlaneStore,
     S::Watch: 'static,
 {
-    tokio::spawn(run_dra_controllers(loopback.clone(), bg_signal.clone()))
+    tokio::spawn(run_dra_controllers(
+        S::wrap_runtime_client(loopback.clone()),
+        bg_signal.clone(),
+    ))
 }
 
 /// Initial backoff between failed degraded-bringup attempts.
@@ -3291,7 +3292,7 @@ async fn reconcile_nodes_with_retry<S>(
     tasks: &mut Vec<JoinHandle<()>>,
 ) -> bool
 where
-    S: KvStore + 'static,
+    S: ControlPlaneStore + 'static,
     S::Watch: 'static,
 {
     let mut backoff = DEGRADED_RETRY_INITIAL;
