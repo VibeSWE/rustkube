@@ -819,4 +819,34 @@ mod tests {
         let errs = validate_crd_update(&replacement, &structural);
         assert!(errs.is_empty(), "{errs:?}");
     }
+
+    /// F-320 audit2 R7-2: an embedded resource without properties (and
+    /// without preserve-unknown-fields) fails upstream `ValidateStructural`
+    /// (`validation.go:190-192`), so its unpruned default lifts nothing;
+    /// nor does an embedded `kind` that is not a string (`:177-181`).
+    #[test]
+    fn f320_r7_2_nonstructural_embedded_resources_lift_no_pruning() {
+        let replacement = crd(&serde_json::json!({"p": {"type": "object",
+            "properties": {"kept": {"type": "string"}}, "default": {"kept": "yes", "extra": "x"}}}));
+        let default = serde_json::json!({"apiVersion": "v1", "kind": "K",
+            "metadata": {"name": "n", "bogus": 1}});
+        let bare = crd(&serde_json::json!({"e": {"type": "object",
+            "x-kubernetes-embedded-resource": true, "default": default}}));
+        assert!(crate::compile_crd(&bare).is_ok(), "the old CRD serves");
+        assert!(!crate::old_has_unpruned_defaults(&bare));
+        assert_eq!(
+            causes(&validate_crd_update(&replacement, &bare)),
+            vec![("FieldValueInvalid", format!("{SPEC}.properties[p].default"))]
+        );
+        let int_kind = crd(&serde_json::json!({"e": {"type": "object",
+            "x-kubernetes-embedded-resource": true,
+            "properties": {"kind": {"type": "integer"}, "s": {"type": "string"}},
+            "default": default}}));
+        assert!(!crate::old_has_unpruned_defaults(&int_kind));
+        // Preserving unknown fields, no properties are needed.
+        let preserving = crd(&serde_json::json!({"e": {"type": "object",
+            "x-kubernetes-embedded-resource": true, "x-kubernetes-preserve-unknown-fields": true,
+            "default": default}}));
+        assert!(crate::old_has_unpruned_defaults(&preserving));
+    }
 }
