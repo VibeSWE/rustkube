@@ -812,6 +812,9 @@ struct PodState {
     journal: BTreeMap<String, Entry>,
     /// F-340: [`Self::journal`] is loaded, seeded and durably written.
     journal_ready: bool,
+    /// F340-R4-6: the journal was loaded (and seeded) but not yet durably
+    /// written: a retry keeps it.
+    journal_loaded: bool,
     /// F-340: held containers already reported (`ContainerHistoryUnknown`).
     held_reported: HashSet<String>,
     /// F-340 full wipe ([`Worker::total_loss`]): one-shot containers whose
@@ -1876,6 +1879,9 @@ impl<E: KubeletEnv> Worker<E> {
             return;
         }
         if let Ok(after) = self.containers().await {
+            // F340-R4-5: merged whole before it decides anything.
+            self.reconcile_entries(&after);
+            let _pending = self.persist_journal().is_err();
             if self.all_actuated(&after) {
                 self.st.resize_in_progress = None;
                 let msg = resize_message("Pod resize completed", &self.pod, "");
@@ -4978,17 +4984,30 @@ impl<E: KubeletEnv> Worker<E> {
                 "container history checkpoint is not readable yet (recovery pending)",
             ));
         }
-        let mut journal: BTreeMap<String, Entry> = self
-            .sh
-            .prior_ckpt
-            .journal(&self.uid)
-            .into_iter()
-            .map(|e| (e.name.clone(), e))
-            .collect();
+        // F340-R4-6: a retry after a failed write keeps the evidence it
+        // merged (never reloaded over from disk).
+        let mut journal: BTreeMap<String, Entry> = if self.st.journal_loaded {
+            core::mem::take(&mut self.st.journal)
+        } else {
+            self.sh
+                .prior_ckpt
+                .journal(&self.uid)
+                .into_iter()
+                .map(|e| (e.name.clone(), e))
+                .collect()
+        };
         // Rule 1 (a): the journal is reconciled against the runtime before
         // any status is published; a failed listing publishes nothing and
         // decides nothing (retried).
-        let groups = self.list_groups().await?;
+        let groups = match self.list_groups().await {
+            Ok(g) => g,
+            Err(e) => {
+                if self.st.journal_loaded {
+                    self.st.journal = journal;
+                }
+                return Err(e);
+            }
+        };
         let pod = Arc::clone(&self.pod);
         // Upstream `SyncPod` starts nothing for a pod whose API phase, or
         // whose phase generated over the empty runtime, is terminal
@@ -5026,6 +5045,7 @@ impl<E: KubeletEnv> Worker<E> {
         self.st.journal_ready = true;
         if let Err(e) = self.persist_journal() {
             self.st.journal_ready = false;
+            self.st.journal_loaded = true;
             return Err(e);
         }
         if uncertain {
@@ -6379,10 +6399,15 @@ impl<E: KubeletEnv> Worker<E> {
 
     /// F-340 (R2-8): what the runtime reports for container `id` after its
     /// `StartContainer` failed.
-    async fn observe_start(&self, id: &str) -> StartSeen {
+    async fn observe_start(&mut self, id: &str) -> StartSeen {
         let Ok(list) = self.sh.deps.runtime.list_containers(Some(&self.uid)).await else {
             return StartSeen::Inconclusive;
         };
+        // F340-R4-5: the whole successful listing is evidence (a sibling's
+        // exit included): merged and written before it is filtered; a
+        // failed write stays pending and blocks any publication.
+        self.journal_merge(&list);
+        let _pending = self.persist_journal().is_err();
         match list.into_iter().find(|x| x.id == id) {
             Some(x) if x.is_running() => StartSeen::Running,
             Some(x) if x.state == ContainerRunState::Created => StartSeen::Created,
@@ -6846,8 +6871,15 @@ impl<E: KubeletEnv> Worker<E> {
         } else {
             self.list_groups().await.ok()
         };
-        if let Some(l) = listing.as_ref().filter(|_| self.st.journal_ready) {
-            let _pending = self.reconcile_journal(l).is_err();
+        if self.st.journal_ready {
+            if let Some(l) = listing.as_ref() {
+                self.reconcile_entries(l);
+            }
+            // F340-R4-6: nothing is published from evidence that is not
+            // durable: the journal (this listing, and anything an earlier
+            // failed write left pending in memory) is written first, and a
+            // failed write publishes nothing (retried).
+            self.persist_journal()?;
         }
         let unobserved =
             |name: &str| !observed && listing.as_ref().is_none_or(|l| l.contains_key(name));
