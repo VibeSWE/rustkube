@@ -450,20 +450,6 @@ fn published_last_state(
         .and_then(|ps| ps.last_state.terminated.as_deref().cloned())
 }
 
-/// F340-R4-12: exited attempt `x` of `c` restarts. An unknown exit (the
-/// failed decision on a CRI-unknown container,
-/// [`PodWorker::fail_unknown_init`], or the runtime's own
-/// `ContainerStatusUnknown`) carries no real exit code: the effective
-/// policy alone decides, no rule is matched against it.
-fn exit_restarts(c: &v1::Container, policy: &str, x: &ContainerInfo) -> bool {
-    match x.exit.as_ref() {
-        Some(e) if e.reason == crate::status::REASON_STATUS_UNKNOWN => {
-            crate::lifecycle::policy_restarts(c, policy)
-        }
-        e => container_should_restart(c, policy, e.map_or(0, |e| e.code)),
-    }
-}
-
 /// F-340: whether a journal attempt's termination has no message to read
 /// back (rebuilt from the published status, or lost with its record).
 fn quiet_attempt(a: &crate::container_journal::Attempt) -> bool {
@@ -4675,15 +4661,28 @@ impl<E: KubeletEnv> Worker<E> {
         Some(next.max(self.first_attempt(name).await))
     }
 
-    /// `true` if an exited container must be restarted: `restartPolicy`, or
-    /// a kubelet-initiated kill (probe failure unless `Never`; spec change always).
-    /// Exited attempt `x` of `c` is run again: its effective restart policy
-    /// (F340-R3-11, [`container_should_restart`]) wants it, or the kubelet
-    /// stopped it for a change or a probe and `c` is not one-shot.
+    /// A CRI unknown result and a journal's recovery guess carry no
+    /// observed code. In particular a lost attempt's synthetic 255 must
+    /// not trigger an exit rule. A real exit 255 remains eligible.
+    fn exit_restarts(&self, c: &v1::Container, policy: &str, x: &ContainerInfo) -> bool {
+        let lost = self
+            .st
+            .journal
+            .get(&c.name)
+            .is_some_and(|e| e.current.id == x.id && e.current.synthetic && !e.hint && !e.held);
+        match &x.exit {
+            Some(exit) if !lost && exit.reason != crate::status::REASON_STATUS_UNKNOWN => {
+                container_should_restart(c, policy, exit.code)
+            }
+            _ => restarts_on_failure(c, policy),
+        }
+    }
+
+    /// Real exits can match restart rules independently of a probe stop.
+    /// The stop itself only obliges a restart under a restartable policy.
     fn wants_restart(&self, c: &v1::Container, x: &ContainerInfo) -> bool {
-        let code = x.exit.as_ref().map_or(0, |e| e.code);
         let policy = restart_policy(&self.pod);
-        container_should_restart(c, policy, code)
+        self.exit_restarts(c, policy, x)
             || self.replace_forced(&x.id)
             || (restarts_on_failure(c, policy)
                 && (self.st.probe_killed.contains(&x.id) || self.journal_replace(&x.id)))
@@ -4738,7 +4737,7 @@ impl<E: KubeletEnv> Worker<E> {
             if let Some(x) = eff.current {
                 if x.state == ContainerRunState::Exited
                     && !x.succeeded()
-                    && !exit_restarts(c, policy, &x)
+                    && !self.exit_restarts(c, policy, &x)
                     && !self.st.spec_changed.contains(&x.id)
                     && self
                         .st
@@ -4814,13 +4813,7 @@ impl<E: KubeletEnv> Worker<E> {
             Some(p) if p.state == ContainerRunState::Created => {
                 Box::pin(self.start(c, p.attempt, true, None)).await?;
             }
-            Some(p)
-                if !p.succeeded()
-                    && !container_should_restart(
-                        c,
-                        policy,
-                        p.exit.as_ref().map_or(0, |e| e.code),
-                    ) => {}
+            Some(p) if !p.succeeded() && !self.exit_restarts(c, policy, &p) => {}
             Some(p) => {
                 if self.held(&c.name).await {
                     // A held completed one is done.
@@ -4923,7 +4916,7 @@ impl<E: KubeletEnv> Worker<E> {
                     return Ok(false);
                 }
                 Some(x) if x.state == ContainerRunState::Exited => {
-                    if exit_restarts(c, &policy, x) || self.replace_forced(&x.id) {
+                    if self.exit_restarts(c, &policy, x) || self.replace_forced(&x.id) {
                         Box::pin(self.restart(c, x, true)).await?;
                     }
                     return Ok(false);
@@ -5294,7 +5287,12 @@ impl<E: KubeletEnv> Worker<E> {
     fn always_restarts(&self, name: &str) -> bool {
         match find_spec(&self.pod, name) {
             Some((c, true)) => is_sidecar(c),
-            Some((c, false)) => container_should_restart(c, restart_policy(&self.pod), 0),
+            Some((c, false)) => {
+                c.restart_policy
+                    .as_deref()
+                    .unwrap_or_else(|| restart_policy(&self.pod))
+                    == "Always"
+            }
             None => false,
         }
     }
