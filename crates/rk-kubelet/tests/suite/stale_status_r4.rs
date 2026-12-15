@@ -496,6 +496,11 @@ async fn successful_drain_survives_an_immediate_restart() {
 /// attempt 3 is counted once (kubelet_pods.go:2660-2676, the F-340 r4
 /// journal rule), so the replacement is attempt 4 — attempt, container id,
 /// log path and `restartCount` agree, also after another kubelet restart.
+/// The state says the same: `lastState` is attempt 3's loss (137
+/// `ContainerStatusUnknown` under attempt 3's container ID, upstream
+/// `convertContainerStatus` carrying the previous termination,
+/// `kubelet_pods.go:2337-2351`), and the surviving `0.log` is left as it
+/// was — no earlier attempt's log is reused.
 #[tokio::test(start_paused = true)]
 async fn replacement_continues_from_the_local_count_not_the_log_fallback() {
     let (mut cfg, _store) = durable_config();
@@ -563,6 +568,21 @@ async fn replacement_continues_from_the_local_count_not_the_log_fallback() {
         );
     };
     check(&h, "replacement");
+    let lost = |h: &Harness, when: &str| {
+        let s = app_status(h, "app").expect("status");
+        let t = s.last_state.terminated.as_deref();
+        assert!(
+            t.is_some_and(|t| t.exit_code == 137
+                && t.reason == "ContainerStatusUnknown"
+                && t.container_id.ends_with(&last)),
+            "{when}: lastState is not attempt 3's loss: {s:?}"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("0.log")).expect("0.log"),
+            b"old\n",
+            "{when}: 0.log reused"
+        );
+    };
     assert!(
         h.ops_matching("create app#1").len() == 1,
         "attempt 1 reused: {:?}",
@@ -575,11 +595,13 @@ async fn replacement_continues_from_the_local_count_not_the_log_fallback() {
         })
     })
     .await;
+    lost(&h, "published");
     restart(&mut h).await;
     tokio::time::sleep(Duration::from_secs(30)).await;
     check(&h, "after another restart");
     let s = app_status(&h, "app").expect("status");
     assert_eq!(s.restart_count, 4, "{s:?}");
+    lost(&h, "after another restart");
     h.kubelet.shutdown().await;
     std::fs::remove_dir_all(&logs).ok();
 }
