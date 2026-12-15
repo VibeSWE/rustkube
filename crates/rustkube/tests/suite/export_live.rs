@@ -14,6 +14,8 @@
 //! * F-101: a ConfigMap-only target configuration stays authoritative:
 //!   ConfigMaps are encrypted, unmatched Secrets keep the upstream default
 //!   identity transformer, and no override can drop the config.
+//! * MIGRATE-METRICS-APISERVICE ([`source_trust`]): K3s's own trust is not
+//!   imported, an imported insecure APIService keeps its import record.
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -33,6 +35,8 @@ use rustkube_server_single::{ServerConfig, SingleNodeServer};
 use serde_json::Value;
 
 use super::{SAVE_FLAGS, cli, s, test_dir};
+
+mod source_trust;
 
 const APISERVICES: &str = "/registry/apiregistration.k8s.io/apiservices/";
 /// `base64(CA)`, the `caBundle` of the F-044 `APIService`.

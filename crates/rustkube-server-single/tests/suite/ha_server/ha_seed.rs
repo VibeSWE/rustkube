@@ -69,7 +69,7 @@ async fn kms_archive(root: &Path, kms_key: &Path) -> PathBuf {
     snap
 }
 
-fn seed(cluster: &HaCluster, snap: &Path, token: &str, ids: &[u64]) {
+pub(super) fn seed(cluster: &HaCluster, snap: &Path, token: &str, ids: &[u64]) {
     let targets: Vec<HaSeedTarget> = ids
         .iter()
         .map(|&voter| HaSeedTarget {

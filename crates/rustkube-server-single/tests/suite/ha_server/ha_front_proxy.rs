@@ -22,6 +22,8 @@ use crate::aggregation::{
     APISERVICE, Extension, GROUP, NS, SVC, VERSION, base64, routable_local_ip, start_extension,
 };
 
+mod imported;
+
 const AUTH_CM: &str =
     "/api/v1/namespaces/kube-system/configmaps/extension-apiserver-authentication";
 
