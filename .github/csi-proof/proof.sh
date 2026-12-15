@@ -49,13 +49,16 @@
 #                        failed (r9c: K3s storage root present, --adopt-k3s-local-path dropped) a topology PVC binds and a pod mounts it via the external driver
 #   r8/r9 (coordinator 2026-12-14; fake plugins = fake_plugin.py over grpcio):
 #   topo_r8_r6_5_late_node_write_repaired  [F-321-A2-4-R6-5] after a restart a late nodeid write (an unregistered driver's
-#                        entry) is removed within the 30 s resync; topo_r8_changed_label_value_restored [F-321-R8-LABEL] an
+#                        entry) is removed within the 30 s resync; topo_r8_changed_label_value_restored [parity] (r10, uncounted) an
 #                        admin-overwritten value of the registered driver's topology label is restored within 30 s
 #   topo_r8_r7_4_refused_before_scan_unpublished  [F-321-A2-4-R7-4] a fake driver whose NotifyRegistrationStatus(true)
 #                        fails while 12 hold sockets keep the initial scan open: absent from the CSINode and nodeid annotation
 #   topo_r8_r7_5_stale_nodeid_pruned_near_full_budget  [F-321-A2-4-R7-5] a fake driver's nodeID left by the previous process
 #                        (plugin gone) is pruned after a restart with the annotations at 262128 B; padding kept, no 422
 #   topo_conflict_restart is INFO from r8 on (a changed value is restored before the restart can see it)
+#   r10 (coordinator 2026-12-15, audit2 r9 CHANGES REQUIRED on 524cd2263): topo_r10_* legs in .github/csi-proof/topo-r10.sh
+#   ([F-321-A2-4-R9-1] x2, [F-321-A2-2-R9-2], [F-321-A2-4-R9-3] x2, [F-321-A2-4-R9-4]; regression [F-321-A2-4-R8-4],
+#   [F-321-A2-4-R8-5]); every earlier leg is kept as a regression leg (NEG = r9 passes them too)
 #   topo_joined_*        the same on a joined agent node: .github/csi-proof/topo-joined.sh (nspawn two-node job)
 # Exit 0 after the cases are written (the pair verdict is computed by the workflow), 4 on a setup failure.
 set -euo pipefail
@@ -66,7 +69,8 @@ log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/proof.log"; }
 declare -A TAG=([topo_r6_a2_2_admin_removed_periodic_then_reregistered]="[F-321-A2-2]" [topo_r6_a2_1_no_local_csi_external_labels]="[F-321-A2-1]"
   [topo_r6_fc01a_no_local_csi_external_host_kept]="[RC16FC-01-A]" [topo_r6_fc01a_failed_local_csi_external_host_kept]="[RC16FC-01-A]"
   [topo_r8_r6_5_late_node_write_repaired]="[F-321-A2-4-R6-5]" [topo_r8_r7_4_refused_before_scan_unpublished]="[F-321-A2-4-R7-4]"
-  [topo_r8_r7_5_stale_nodeid_pruned_near_full_budget]="[F-321-A2-4-R7-5]" [topo_r8_changed_label_value_restored]="[F-321-R8-LABEL]")
+  [topo_r8_r7_5_stale_nodeid_pruned_near_full_budget]="[F-321-A2-4-R7-5]")
+# r10: topo_r8_changed_label_value_restored is [parity] (no audit2 id proves an own-label restore; coordinator 2026-12-15)
 case_line() { local t=""; [ "$2" = INFO ] || [ "${1%_info}" != "$1" ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
 val() { echo "VAL $1 $2" | tee -a "$O/values.txt"; }
 die() { log "SETUP FAILED: $*"; exit 4; }
@@ -335,6 +339,11 @@ print(json.dumps(d))' >"$R/plugin-sts.json" || true
   if [ "$GRPC_OK" != yes ]; then
     case_line topo_r8_r7_4_refused_before_scan_unpublished FAIL "setup: grpcio could not be installed ($(tail -c 200 "$O/pip-grpcio.log" | tr '\n' ' '))"
     case_line topo_r8_r7_5_stale_nodeid_pruned_near_full_budget FAIL "setup: grpcio could not be installed"
+    for c in topo_r10_r9_1_deregistered_withdrawn_under_bad_annotation topo_r10_r9_1_failed_restart_withdrawn_under_bad_annotation \
+      topo_r10_r9_2_label_conflict_never_recreates_removed topo_r10_r9_3_lower_version_duplicate_refused_incumbent_kept \
+      topo_r10_r9_3_equal_version_duplicate_refused_incumbent_kept topo_r10_r9_4_same_path_replacement_entry_kept_until_node_write \
+      topo_r10_r8_4_fresh_drift_repaired_after_label_contention topo_r10_r8_5_prescan_nodegetinfo_failure_withdrawn; do
+      case_line "$c" FAIL "setup: grpcio could not be installed"; done
   else
     log "[3r8b] R7-4: a registration refused (NotifyRegistrationStatus(true) fails) while the initial scan is still open"
     F=rkf-f.csi.example.com
@@ -393,6 +402,9 @@ print(sum(len(k.encode())+len(v.encode()) for k,v in a.items()), len(a.get(sys.a
     else case_line topo_r8_r7_5_stale_nodeid_pruned_near_full_budget FAIL "$why (want the stale nodeID pruned, padding kept, no 422)"; fi
     kc patch node "$NODE" --type=merge -p "{\"metadata\":{\"annotations\":{\"$PADK\":null}}}" >/dev/null 2>&1 || log "pad not removed"
     [ -n "$(nid_for "$G")" ] && log "stale $G nodeID still present after the R7-5 leg"
+    # r10 (coordinator 2026-12-15): R9-1..R9-4 + R8-4/R8-5 regression legs, INFO lines (.github/csi-proof/topo-r10.sh)
+    # shellcheck source=topo-r10.sh
+    . "$(cd "$(dirname "$0")" && pwd)/topo-r10.sh"
   fi
   builtin() { kc get csinode "$NODE" -o jsonpath='{.spec.drivers[*].name}' 2>/dev/null | grep -cw local.csi.rustkube.io || true; }
   log "[3c] F-321-A2-1 + RC16FC-01-A (disabled): label removed, restart with --no-local-csi; the registration must label again"

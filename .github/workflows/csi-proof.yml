@@ -5,7 +5,7 @@
 name: csi-proof
 on:
   push:
-    branches: ["t3/csi-proof-gha", "t3/csi-topo-proof-gha", "t3/csi-topo-proof-gha-r6", "t3/csi-topo-proof-gha-r9"]
+    branches: ["t3/csi-proof-gha", "t3/csi-topo-proof-gha", "t3/csi-topo-proof-gha-r6", "t3/csi-topo-proof-gha-r9", "t3/csi-topo-proof-gha-r10"]
 permissions:
   contents: read
 concurrency:
@@ -211,7 +211,7 @@ jobs:
           def load(p, kw="CASE"):
               d = {}
               try:
-                  for l in open(p):
+                  for l in open(p, encoding="utf-8", errors="replace"):
                       f = l.split(None, 4)
                       if kw == "CASE" and len(f) >= 3 and f[0] == "CASE":
                           d[f[1]] = (f[2], f[3] if len(f) > 3 and f[3].startswith("[") else "")
@@ -232,14 +232,18 @@ jobs:
               elif c.endswith("_posonly"):
                   v = "POSITIVE-ONLY (non-discriminating)" if p == "PASS" else "POS FAIL"
               else:
-                  v = "PROVEN" if (p == "PASS" and n == "FAIL") else ("NOT DISCRIMINATING" if p == "PASS" else "POS FAIL")
+                  r10 = c.startswith(("topo_r10_r9_", "topo_joined_r10_r9_"))
+                  if p == "PASS" and n == "PASS" and not r10:
+                      v = "REGRESSION OK (fixed before r10; NEG r9 passes too)"
+                  else:
+                      v = "PROVEN" if (p == "PASS" and n == "FAIL") else ("NOT DISCRIMINATING" if p == "PASS" else "POS FAIL")
                   bad += p != "PASS"
               print(f"| {c} | {t} | {n} | {p} | {v} |")
           vn, vp, vk = load(f"{r}/csi-proof-neg/values.txt", "VAL"), load(f"{r}/csi-proof-pos/values.txt", "VAL"), load(f"{r}/csi-kind/values.txt", "VAL")
           if vk:
               print("\n| value | ledger id | neg | pos | kind (upstream v1.37.3) | pos == kind |\n|---|---|---|---|---|---|")
               for k in sorted(vk):
-                  t = "[F-321-A2-2]" if k.startswith("a2_2_") else {"r8_late_nodeid_after_30s": "[F-321-A2-4-R6-5]", "r8_changed_label_after_30s": "[F-321-R8-LABEL]"}.get(k, "[parity]")
+                  t = "[F-321-A2-2]" if k.startswith("a2_2_") else {"r8_late_nodeid_after_30s": "[F-321-A2-4-R6-5]", "r8_changed_label_after_30s": "[parity]"}.get(k, "[parity]")
                   ok = vp.get(k) == vk[k]
                   if k.startswith("r8_"):   # RustKube repairs these by design (upstream does not): reported, not gated
                       print(f"| {k} | {t} | {vn.get(k, '-')} | {vp.get(k, '<missing>')} | {vk[k]} | {'same' if ok else 'intended deviation'} |"); continue
