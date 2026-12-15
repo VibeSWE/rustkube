@@ -10,7 +10,7 @@ use super::super::super::{Layout, Step, UNINSTALL_SCRIPT, UNINSTALL_SCRIPT_MARKE
 use super::{Handles, act, as_root, bind, mountinfo, open, touch, unbind};
 
 /// The mount ID visible at `p` (`statx` on an `O_PATH` open).
-fn mnt_at(p: &Path) -> u64 {
+pub(super) fn mnt_at(p: &Path) -> u64 {
     let fd = rustix::fs::open(
         p,
         rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
@@ -21,7 +21,7 @@ fn mnt_at(p: &Path) -> u64 {
 }
 
 /// `true` when `p` is a mount point now.
-fn mounted(p: &Path) -> bool {
+pub(super) fn mounted(p: &Path) -> bool {
     super::super::mount_ids(&mountinfo())
         .iter()
         .any(|(_, m)| m == p)
