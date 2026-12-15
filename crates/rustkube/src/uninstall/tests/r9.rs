@@ -9,7 +9,7 @@ use super::{as_root, commit_record, mountinfo};
 
 /// The CNI attachments `cni_sources` finds under data dir `data`, with its
 /// warnings, through fresh handles.
-fn scan_cni(data: &Path) -> (handles::Handles, Vec<CniAttachment>, Vec<String>) {
+pub(super) fn scan_cni(data: &Path) -> (handles::Handles, Vec<CniAttachment>, Vec<String>) {
     let h = handles::Handles::open(&[data.to_path_buf()], &mountinfo()).unwrap();
     let (mut found, mut warnings) = (Vec::new(), Vec::new());
     scan::cni_sources(

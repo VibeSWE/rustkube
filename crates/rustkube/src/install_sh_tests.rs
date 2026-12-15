@@ -58,7 +58,9 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
             todo.extend(fs::read_dir(&p).unwrap().map(|e| e.unwrap().path()));
             Vec::new()
         } else if m.is_file() {
-            fs::read(&p).unwrap()
+            // A file this unprivileged test made unreadable (R9-7): its
+            // mode is still compared.
+            fs::read(&p).unwrap_or_default()
         } else {
             // A FIFO or other special file: never opened.
             Vec::new()
@@ -335,5 +337,46 @@ fn install_sh_refuses_a_special_config_before_any_change() {
             r.stderr,
             r.calls
         );
+    }
+}
+
+/// DO-NOT-LAND (r10 NC).
+/// F-324 R9-7: install.sh never opens the server configuration: it passes
+/// its path (and `--enable-agent-join`) to the staged binary's `--check`
+/// and to the install run, which read, edit, check and write it. A
+/// configuration this shell cannot read (mode 0000, unprivileged test)
+/// installs, unchanged by the shell.
+#[test]
+fn nc_r9_7_install_sh_never_reads_or_writes_the_config() {
+    let unreadable = |root: &Path| {
+        let c = root.join("etc/rustkube/config.yaml");
+        fs::set_permissions(&c, fs::Permissions::from_mode(0o000)).unwrap();
+    };
+    let args = "--binary @/src/rustkube --bin-dir @/bin --no-start --enable-agent-join";
+    let r = run_sh(&[], args, STUB_OK, &unreadable);
+    let passed = |check: bool| {
+        r.calls.lines().any(|l| {
+            l.starts_with("stub install-service")
+                && l.contains("/etc/rustkube/config.yaml --enable-agent-join")
+                && l.ends_with(" --check") == check
+        })
+    };
+    let config_changed = r.changed.iter().any(|p| p.ends_with("config.yaml"));
+    assert!(
+        r.success && !r.blocked && passed(true) && passed(false) && !config_changed,
+        "R9-7 DEFECT: install.sh read or edited the configuration itself instead of passing \
+         --config to the staged check and the install (success: {}, config changed: \
+         {config_changed})\n{}\n{}",
+        r.success,
+        r.stderr,
+        r.calls
+    );
+    for gone in [
+        "default_config",
+        "enable_join",
+        "cat \"$CONFIG\"",
+        ">\"$CONFIG\"",
+    ] {
+        assert!(!INSTALL_SH.contains(gone), "install.sh still has {gone}");
     }
 }

@@ -418,6 +418,8 @@ impl Handles {
                 if ident(child.as_fd()).is_none_or(|now| !same_inode(&now, id)) {
                     return Err(changed(&pin.path, "was replaced"));
                 }
+                // DO-NOT-LAND (r10 NC): the R9-6 test point.
+                crate::testhook::point("u6-stage");
                 let mut skipped = Vec::new();
                 super::remove_contents(child.as_fd(), &pin.path, &mut skipped)?;
                 if !skipped.is_empty() {
@@ -584,6 +586,8 @@ fn act_root(
     };
     match (&root.kind, kind, op) {
         (Kind::Dir(fd, _), EntryKind::Dir, Op::RemoveTree) => {
+            // DO-NOT-LAND (r10 NC): the R9-6 test point.
+            crate::testhook::point("u6-stage");
             let mut skipped = Vec::new();
             super::remove_contents(fd.as_fd(), path, &mut skipped)?;
             if !skipped.is_empty() {
