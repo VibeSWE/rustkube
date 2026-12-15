@@ -587,7 +587,7 @@ impl ExportPlanner<'_> {
             if s("uid").is_empty() {
                 return Err("missing metadata.uid".to_owned());
             }
-            let doc = version
+            let mut doc = version
                 .schema
                 .decode_and_prune_stored(&kv.value, rk_schema::FieldValidation::Ignore)
                 .map_err(|e| format!("fails `{ver}` schema decode: {e}"))?;
@@ -601,6 +601,9 @@ impl ExportPlanner<'_> {
                     detail.join("; ")
                 ));
             }
+            // Compare with schema enums in Go's number domain. Only this
+            // temporary view changes, never the transferred kv.value.
+            doc.doc.normalize_go_numbers();
             let errs = version.schema.persisted_value_findings(&doc.doc);
             self.report
                 .value_findings
