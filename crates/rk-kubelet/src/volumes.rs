@@ -360,6 +360,16 @@ pub trait CsiVolumeHost: Send + Sync + 'static {
     /// `MarkVolumesAsReportedInUse`): an attachable volume is staged only
     /// once listed (rc17 audit2 r10 (A)).
     fn mark_volumes_reported_in_use(&self, _names: &[String]) {}
+    /// UIDs of pods with CSI state left on this node (rc17 audit2
+    /// PR52-A2-07-R2-02): orphan candidates of [`VolumeManager::list_pods`]
+    /// even once the kubelet's own pod directory is gone, until the host's
+    /// teardown removed that state.
+    ///
+    /// # Errors
+    /// The inventory could not be read (the orphan sweep stays pending).
+    fn pod_uids_with_state(&self) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
     /// CSI `NodeExpandVolume` of the published volume `volume_name` of
     /// `pod_uid` to `required_bytes` with the resolved `nodeExpandSecretRef`
     /// `secrets` (see [`crate::volume_expansion`]); hosts that cannot expand
@@ -3803,6 +3813,38 @@ impl HostVolumeManager {
         self.csi.is_some()
     }
 
+    /// Pod UIDs with a kubelet pod directory ([`VolumeManager::list_pods`]
+    /// adds those with CSI state only).
+    fn list_pod_dirs(&self) -> Result<Vec<String>> {
+        let rd = match std::fs::read_dir(&self.pods_dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => {
+                return Err(err(
+                    ErrorKind::Volume,
+                    format!("list pod volume dirs {}: {e}", self.pods_dir.display()),
+                ));
+            }
+        };
+        let mut out = Vec::new();
+        for entry in rd {
+            let entry = entry.map_err(|e| {
+                err(
+                    ErrorKind::Volume,
+                    format!("list pod volume dirs {}: {e}", self.pods_dir.display()),
+                )
+            })?;
+            // `.image-volumes-root` (and any other dot entry) is never a
+            // pod UID: never an orphan candidate.
+            if let Ok(name) = entry.file_name().into_string() {
+                if !name.starts_with('.') {
+                    out.push(name);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Setup of a pod with CSI volumes: the local kinds first, then the
     /// CSI host publishes the rest and every published root is pinned.
     fn setup_with_csi(&self, pod_uid: &str, plans: &[VolumePlan]) -> Result<PodVolumes> {
@@ -4855,7 +4897,7 @@ impl VolumeManager for HostVolumeManager {
 
     fn image_volume_gc_roots(&self) -> Result<Vec<String>> {
         let mut out = Vec::new();
-        for uid in self.list_pods()? {
+        for uid in self.list_pod_dirs()? {
             // Only kubelet-created pod directories can carry records.
             if rk_projected::validate_volume_name(&uid).is_err() {
                 continue;
@@ -4875,29 +4917,13 @@ impl VolumeManager for HostVolumeManager {
     /// orphan sweep stays pending and retries instead of concluding that no
     /// volume directory leaked.
     fn list_pods(&self) -> Result<Vec<String>> {
-        let rd = match std::fs::read_dir(&self.pods_dir) {
-            Ok(rd) => rd,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => {
-                return Err(err(
-                    ErrorKind::Volume,
-                    format!("list pod volume dirs {}: {e}", self.pods_dir.display()),
-                ));
-            }
-        };
-        let mut out = Vec::new();
-        for entry in rd {
-            let entry = entry.map_err(|e| {
-                err(
-                    ErrorKind::Volume,
-                    format!("list pod volume dirs {}: {e}", self.pods_dir.display()),
-                )
-            })?;
-            // `.image-volumes-root` (and any other dot entry) is never a
-            // pod UID: never an orphan candidate.
-            if let Ok(name) = entry.file_name().into_string() {
-                if !name.starts_with('.') {
-                    out.push(name);
+        let mut out = self.list_pod_dirs()?;
+        // rc17 audit2 PR52-A2-07-R2-02: a pod known only from its CSI state
+        // stays an orphan candidate until the CSI host tore it down.
+        if let Some(CsiHost(host)) = &self.csi {
+            for uid in host.pod_uids_with_state()? {
+                if !out.contains(&uid) {
+                    out.push(uid);
                 }
             }
         }
