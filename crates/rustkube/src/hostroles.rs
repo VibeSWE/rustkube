@@ -679,12 +679,22 @@ pub fn server_input(
     settings: &UnitSettings,
     env: &BTreeMap<String, String>,
 ) -> Result<ServerInput, String> {
+    server_input_with(settings, env, &read_file)
+}
+
+/// Same checked configuration reader as the rest of role discovery.
+/// Synthetic fixtures can supply their complete filesystem here.
+pub(crate) fn server_input_with(
+    settings: &UnitSettings,
+    env: &BTreeMap<String, String>,
+    read: &dyn Fn(&Path) -> std::io::Result<String>,
+) -> Result<ServerInput, String> {
     let exec = settings
         .exec_start
         .as_deref()
         .ok_or_else(|| format!("{SERVER_UNIT} has no ExecStart="))?;
     let args = exec_args(exec, "server", env).map_err(|e| format!("{SERVER_UNIT}: {e}"))?;
-    let config = read_config(&args, env.get("RUSTKUBE_CONFIG").map(String::as_str))
+    let config = read_config_with(&args, env.get("RUSTKUBE_CONFIG").map(String::as_str), read)
         .map_err(|e| format!("{SERVER_UNIT}: its configuration {e}"))?;
     Ok(ServerInput { args, config })
 }

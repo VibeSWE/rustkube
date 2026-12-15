@@ -1,5 +1,5 @@
 //! `rustkube uninstall [--role server|agent|all] [--dry-run] [--keep-data]
-//! [--bin PATH] [-o json]`: removes everything a RustKube install put on
+//! [--bin PATH]... [-o json]`: removes everything a RustKube install put on
 //! this Linux host, or one role of it.
 //!
 //! The same command on every platform (the thin `rustkube-uninstall.sh`
@@ -119,7 +119,7 @@ pub use planner::*;
 /// Usage of `rustkube uninstall`.
 pub const USAGE: &str = "\
 usage: rustkube uninstall [--role server|agent|all] [--dry-run] [--keep-data]
-                          [--bin PATH] [-o json]
+                          [--bin PATH]... [-o json]
 
 Stops and removes RustKube from this host (run as root): the systemd units,
 every pod and container (cgroups, mounts, CNI interfaces and IPAM leases),
@@ -134,7 +134,11 @@ options:
                   to keep
   --dry-run       print what would be removed, change nothing
   --keep-data     keep the data dirs and /etc/rustkube (reinstall resumes the cluster)
-  --bin PATH      the installed binary (default: /usr/local/bin/rustkube)
+  --bin PATH      first path: installed binary to remove (default:
+                  /usr/local/bin/rustkube). Repeat for other dedicated binaries
+                  with custom names in generated units. Those additional paths
+                  confirm process ownership only, never extra file removals.
+                  Example: --bin /opt/voter/rk-v --bin /opt/worker/rk-w
   -o json         one JSON object on stdout
 
 An interrupted tree removal blocks retries, including --keep-data. Inspect
@@ -192,7 +196,31 @@ struct Args {
     dry_run: bool,
     keep_data: bool,
     bin: Option<PathBuf>,
+    confirmed_bins: Vec<PathBuf>,
     role: Option<Role>,
+}
+
+impl Args {
+    fn binary(&mut self, value: &str) -> Result<(), String> {
+        if !crate::service::is_normal_abs_path(value) || !crate::service::unit_safe(value) {
+            return Err("--bin must be a normalized absolute path".to_owned());
+        }
+        if self.bin.is_some() {
+            self.confirmed_bins.push(PathBuf::from(value));
+        } else {
+            self.bin = Some(PathBuf::from(value));
+        }
+        Ok(())
+    }
+
+    fn layout(&self) -> Layout {
+        let mut layout = Layout::defaults();
+        if let Some(b) = &self.bin {
+            layout.bin.clone_from(b);
+        }
+        layout.confirmed_bins.clone_from(&self.confirmed_bins);
+        layout
+    }
 }
 
 fn parse(args: &[String]) -> Result<Option<Args>, String> {
@@ -212,7 +240,7 @@ fn parse(args: &[String]) -> Result<Option<Args>, String> {
                     .next()
                     .filter(|v| !v.starts_with('-'))
                     .ok_or("--bin needs a path")?;
-                a.bin = Some(PathBuf::from(v));
+                a.binary(v)?;
             }
             "-o" | "--output" => {
                 if it.next().is_none_or(|v| v != "json" && v != "text") {
@@ -221,15 +249,10 @@ fn parse(args: &[String]) -> Result<Option<Args>, String> {
             }
             "-o=json" | "--output=json" | "-o=text" | "--output=text" => {}
             other => match (other.strip_prefix("--bin="), other.strip_prefix("--role=")) {
-                (Some(v), _) => a.bin = Some(PathBuf::from(v)),
+                (Some(v), _) => a.binary(v)?,
                 (_, Some(v)) => a.role = Some(Role::parse(v)?),
                 _ => return Err(format!("unexpected argument {other:?}")),
             },
-        }
-    }
-    if let Some(b) = &a.bin {
-        if !is_normalized_absolute(b) {
-            return Err("--bin must be a normalized absolute path".to_owned());
         }
     }
     Ok(Some(a))
@@ -266,10 +289,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     if let Err(msg) = pending::check() {
         return refuse(out, err, as_json, &msg);
     }
-    let mut layout = Layout::defaults();
-    if let Some(b) = a.bin {
-        layout.bin = b;
-    }
+    let mut layout = a.layout();
     let mut warnings: Vec<String> = Vec::new();
     let role = choose_role(a.role);
     if let Err(msg) = resolve_host(&mut layout, role, a.keep_data, &mut warnings) {
@@ -776,7 +796,7 @@ pub fn resolve_roles(
     // The server: its unit's config, else (no unit) the default config file.
     let server_cmd = match &roles.server {
         Some(settings) => crate::hostroles::unit_env(settings, read)
-            .and_then(|env| crate::hostroles::server_command(settings, &env)),
+            .and_then(|env| crate::hostroles::server_input_with(settings, &env, read)?.command()),
         // R8-3: the default configuration through the checked reader (a
         // symlink, FIFO or mount there is refused, never parsed).
         None => crate::hostroles::default_server_command(None, read),
@@ -842,21 +862,27 @@ fn unit_exes(layout: &Layout, roles: &crate::hostroles::Roles) -> Result<Vec<Pat
             continue;
         }
         let Some(settings) = settings else { continue };
-        let mut words = settings
-            .exec_start
-            .as_deref()
-            .unwrap_or_default()
-            .split_whitespace();
+        let exec = settings.exec_start.as_deref().unwrap_or_default();
+        let mut words = exec.split_whitespace();
         let word = words.next().unwrap_or_default();
         let path = Path::new(word);
+        let standard = path.file_name().is_some_and(|n| n == "rustkube");
+        let confirmed = path == layout.bin || layout.confirmed_bins.iter().any(|p| p == path);
+        let generated = roles.fragments.get(name).is_some_and(|text| {
+            text.starts_with(&format!(
+                "# {name}\n# Generated by `rustkube install-service` "
+            )) && text
+                .lines()
+                .any(|l| l.strip_prefix("ExecStart=") == Some(exec))
+        });
         if words.next() != Some(command)
             || !crate::service::unit_safe(word)
             || !crate::service::is_normal_abs_path(word)
-            || (path != layout.bin && path.file_name().is_none_or(|n| n != "rustkube"))
+            || !(standard || (confirmed && generated))
         {
             return Err(format!(
                 "{name}: cannot identify a dedicated RustKube executable for `{command}`: \
-                 restore the generated unit or identify its RustKube binary with --bin. \
+                 restore the generated unit and identify each custom RustKube binary with a separate --bin PATH. \
                  No processes were signalled and nothing was changed"
             ));
         }
@@ -1115,10 +1141,9 @@ pub fn colocated_layout(
     let (Some(server), Some(agent)) = (&roles.server, &roles.agent) else {
         return Ok(());
     };
-    check_server(
-        &ServerLayout::of_unit(server, &unit_env(server, read)?, None)?,
-        false,
-    )?;
+    let env = unit_env(server, read)?;
+    let input = crate::hostroles::server_input_with(server, &env, read)?;
+    check_server(&ServerLayout::of_input(server, &env, &input, None)?, false)?;
     let (cfg, args) = agent_config(agent, &unit_env(agent, read)?)?;
     check_agent(&AgentLayout::of(&cfg, args), false)?;
     check_units(&roles.units, probe)?;

@@ -98,3 +98,123 @@ fn r11_5_retry_reports_surviving_masks_without_empty_removal_commands() {
     let guidance = service::remove_worker_units(&crate::hostroles::Roles::default());
     assert!(!guidance.contains("disable --now") && !guidance.contains("rm -f"));
 }
+
+fn generated_pair(voter: &Path, worker: &Path) -> Units {
+    let join = service::AgentJoin {
+        server: "https://10.0.0.5:6443".to_owned(),
+        ca_cert: pb("/fixture/ca.crt"),
+        token_file: None,
+        node_name: "worker-1".to_owned(),
+        data_dir: pb(service::AGENT_DATA_DIR),
+    };
+    let mut rendered = service::render(&service::Mode::Server, voter, true).unwrap();
+    rendered.extend(service::render(&service::Mode::Agent(join), worker, true).unwrap());
+    let (units, mut files) = dual_units(VOTER_WORDS);
+    for (name, text) in rendered {
+        files.insert(Path::new(service::DEFAULT_UNIT_DIR).join(name), text);
+    }
+    files.insert(
+        pb(service::AGENT_ENV_FILE),
+        "RUSTKUBE_AGENT_ARGS=--pod-network-backend host-gw\n".to_owned(),
+    );
+    files.insert(
+        pb(service::CONFIG_FILE),
+        "disable-agent: true\npod-network-backend: host-gw\n".to_owned(),
+    );
+    (units, files)
+}
+
+#[test]
+fn r11_2_generated_custom_binaries_have_one_rollback() {
+    let voter = pb("/opt/voter/rk-v");
+    let worker = pb("/opt/worker/rk-w");
+    let (units, files) = generated_pair(&voter, &worker);
+    let read = |p: &Path| {
+        files
+            .get(p)
+            .cloned()
+            .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+    };
+    for (first, second) in [(&voter, &worker), (&worker, &voter)] {
+        for keep_data in [false, true] {
+            let args = parse(&[
+                "--bin".to_owned(),
+                first.display().to_string(),
+                format!("--bin={}", second.display()),
+            ])
+            .unwrap()
+            .unwrap();
+            let mut l = args.layout();
+            let resolved = resolve_roles(
+                &mut l,
+                Role::All,
+                keep_data,
+                Ok(units.clone()),
+                &read,
+                &NoHost,
+                &mut Vec::new(),
+            );
+            assert!(
+                resolved.is_ok(),
+                "R11-2 DEFECT: generated two-name rollback refused: {resolved:?}"
+            );
+            assert_eq!(&l.bin, first);
+            assert!(l.all_exes().contains(first) && l.all_exes().contains(second));
+            let mut existing = l.data_dirs.clone();
+            existing.extend([first.clone(), second.clone()]);
+            let steps = plan(
+                &l,
+                &Scan {
+                    existing,
+                    ..Scan::default()
+                },
+                Options { keep_data },
+            )
+            .steps;
+            assert!(steps.contains(&Step::RemoveFile(first.clone())));
+            assert!(!steps.contains(&Step::RemoveFile(second.clone())));
+            for d in &l.data_dirs {
+                assert_eq!(steps.contains(&Step::RemoveTree(d.clone())), !keep_data);
+            }
+        }
+    }
+}
+
+#[test]
+fn additional_binary_must_match_a_generated_role_before_selection() {
+    let (units, mut files) = generated_pair(
+        Path::new(service::DEFAULT_BIN),
+        Path::new(service::DEFAULT_BIN),
+    );
+    let args = parse(&[
+        "--bin".to_owned(),
+        service::DEFAULT_BIN.to_owned(),
+        "--bin=/bin/sh".to_owned(),
+    ])
+    .unwrap()
+    .unwrap();
+    let resolve = |f: &std::collections::BTreeMap<PathBuf, String>| {
+        let mut l = args.layout();
+        let read = |p: &Path| {
+            f.get(p)
+                .cloned()
+                .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+        };
+        resolve_roles(
+            &mut l,
+            Role::All,
+            false,
+            Ok(units.clone()),
+            &read,
+            &NoHost,
+            &mut Vec::new(),
+        )
+        .map(|()| l)
+    };
+    assert!(!resolve(&files).unwrap().all_exes().contains(&pb("/bin/sh")));
+    files.insert(
+        Path::new(service::DEFAULT_UNIT_DIR).join(service::SERVER_UNIT),
+        "[Service]\nExecStart=/bin/sh server\n".to_owned(),
+    );
+    assert!(resolve(&files).is_err());
+}

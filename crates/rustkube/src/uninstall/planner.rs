@@ -223,6 +223,9 @@ pub const SYSTEM_DIRS: [&str; 22] = [
 pub struct Layout {
     /// The installed `rustkube` binary.
     pub bin: PathBuf,
+    /// Further --bin values can confirm a nonstandard generated role
+    /// program. Never used as file targets or added to all_exes directly.
+    pub confirmed_bins: Vec<PathBuf>,
     /// systemd system unit directory.
     pub unit_dir: PathBuf,
     /// `/etc/rustkube` (config.yaml, join token, env file).
@@ -363,6 +366,7 @@ impl Layout {
     pub fn defaults() -> Self {
         Self {
             bin: PathBuf::from(service::DEFAULT_BIN),
+            confirmed_bins: Vec::new(),
             unit_dir: PathBuf::from(service::DEFAULT_UNIT_DIR),
             etc_dir: PathBuf::from(service::ETC_DIR),
             data_dirs: vec![
