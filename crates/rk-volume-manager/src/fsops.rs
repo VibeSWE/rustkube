@@ -243,9 +243,9 @@ pub(crate) fn cleanup_stage(
 /// audit2 r8 S2): a journal already at the directory that is `complete` or
 /// [`VolData::ever_completed`] makes this setup walk-free whatever the
 /// caller believed (`rkEverCompleted` set, nothing owed). An existing
-/// journal that cannot be read counts as completed: the conservative
-/// answer never changes ownership. So does a target that already shows a
-/// publication (`target_live`: a mount point or a symlink there) with no
+/// journal that cannot be read holds the setup until a retry can prove
+/// whether ownership is owed. A target already showing a publication
+/// (`target_live`: a mount point or a symlink there) counts as completed with no
 /// journal at all (rc17 audit2 r9 R9-6, RC16FC-05-I-complete): a live
 /// unattributed target may have been handed off before its journal was
 /// lost, so it is never taken for a first-ever completion and never walked.
@@ -266,19 +266,14 @@ pub(crate) fn prepare_publish(
     );
     ensure_dir(root, &rel)?;
     let dir = paths.root().join(rel);
-    let before = match VolData::load_classified(&dir) {
-        // rc17 audit2 r10 (D)/(E): a journal of another pod or volume, or a
-        // foreign one, is never overwritten (held).
-        Ok(Ok(Some(j))) if !j.is_current() => {
-            return Err(crate::journal::foreign_record(&dir, j.format));
-        }
-        Ok(Ok(Some(j))) => {
+    // RC16FC-05-R10-11. A failed read cannot prove an earlier
+    // completion. Preserve a pending journal and its ownership debt.
+    let before = match VolData::load(&dir)? {
+        Some(j) => {
             check_record_identity(&dir, &j, &journal)?;
             j.completed_once()
         }
-        Ok(Ok(None)) => target_live,
-        // Unreadable or corrupt: the conservative answer (completed).
-        Ok(Err(_)) | Err(_) => true,
+        None => target_live,
     };
     if before {
         journal.ever_completed = true;
