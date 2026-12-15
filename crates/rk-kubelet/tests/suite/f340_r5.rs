@@ -643,3 +643,56 @@ async fn f340_r4_6_a_failed_flush_publishes_nothing() {
     );
     h.kubelet.shutdown().await;
 }
+
+/// F340-R4-8: a `Never` app's record is left `Created` (never started)
+/// while the kubelet is down; on recovery its image pull fails once. The
+/// record (and its retry) survives the failed setup: once the image is
+/// back the app runs, exactly once.
+#[tokio::test(start_paused = true)]
+async fn f340_r4_8_an_unstarted_orphan_keeps_its_retry() {
+    use rk_kubelet::runtime::{ContainerConfig, ContainerRunState, PodRuntime, container_id};
+    let store = Arc::new(CheckpointDir::in_memory_fresh());
+    let mut cfg = config();
+    cfg.checkpoints = Some(Arc::clone(&store));
+    let mut h = Harness::start_with(cfg).await;
+    h.images.fail_pulls("registry.local/once:1.0", u32::MAX);
+    let mut p = pod("job", vec![container("keep"), container("once")]);
+    p.spec.restart_policy = "Never".to_owned();
+    let uid = h.create_pod(&p).metadata.uid;
+    wait_until("keep running", Duration::from_secs(60), || {
+        running(&h, "job", "keep")
+    })
+    .await;
+    h.kubelet.shutdown().await;
+    let id = container_id(&uid, "once", 0);
+    h.rt.create_container(&ContainerConfig {
+        pod_uid: uid.clone(),
+        pod_name: "job".to_owned(),
+        pod_namespace: crate::harness::NS.to_owned(),
+        name: "once".to_owned(),
+        attempt: 0,
+        id: id.clone(),
+        ..ContainerConfig::default()
+    })
+    .await
+    .expect("created");
+    assert!(
+        h.containers_named(&uid, "once")
+            .iter()
+            .any(|x| x.state == ContainerRunState::Created)
+    );
+    h.images.fail_pulls("registry.local/once:1.0", 1);
+    h.kubelet = Kubelet::new(h.deps(), h.config.clone()).expect("kubelet");
+    h.kubelet.start().await.expect("start");
+    wait_until("once runs", Duration::from_secs(300), || {
+        running(&h, "job", "once")
+    })
+    .await;
+    assert_eq!(
+        starts(&h, "once"),
+        ["start once#0"],
+        "{:?}",
+        h.rt.op_names()
+    );
+    h.kubelet.shutdown().await;
+}
