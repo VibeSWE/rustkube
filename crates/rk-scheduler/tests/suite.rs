@@ -3351,10 +3351,16 @@ async fn e2e_r3_report_tasks_never_exceed_max_in_flight_reports() {
     };
     assert_eq!(
         peak(),
+        0,
+        "FailedScheduling events wait until Pod/status patch resolves (no obsolete events)"
+    );
+    patches.add_permits(16);
+    settle().await;
+    assert_eq!(
+        peak(),
         1,
         "decoupled Event recorder issues one Event write at a time"
     );
-    patches.add_permits(16);
     binds.add_permits(16);
     events.add_permits(16);
     // Retries after backoff all bind cleanly.
