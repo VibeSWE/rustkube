@@ -28,8 +28,8 @@ log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/proof.log"; }
 case_line() { local t=""; [ "$2" = INFO ] || [ "${1%_info}" != "$1" ] || t="[parity] "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
 die() { log "SETUP FAILED: $*"; exit 4; }
 R=/var/lib/rkadm; KC=$R/admin.kubeconfig; WL=$O/webhook.jsonl; NS=rk-adm; PORT=18443
-RK_PID=; WH_PID=
-cleanup() { rc=$?; [ -n "$RK_PID" ] && kill "$RK_PID" 2>/dev/null; [ -n "$WH_PID" ] && kill "$WH_PID" 2>/dev/null; wait 2>/dev/null
+RK_PID=; WH_PID=; AGG_PID=
+cleanup() { rc=$?; [ -n "$RK_PID" ] && kill "$RK_PID" 2>/dev/null; [ -n "$WH_PID" ] && kill "$WH_PID" 2>/dev/null; [ -n "$AGG_PID" ] && kill "$AGG_PID" 2>/dev/null; wait 2>/dev/null
   [ "$SIDE" = kind ] && kind delete cluster --name rkadm >/dev/null 2>&1; exit $rc; }
 trap cleanup EXIT
 trap 'echo "$(date -u +%FT%TZ) ERR rc=$? line $LINENO: $BASH_COMMAND" | tee -a "$O/proof.log" >&2' ERR
@@ -957,6 +957,123 @@ echo "CASE r9_r8_04_clock_step_info INFO [RC16FB-02-A2-R8-04] NOT_COVERED: a wal
 sleep 4; sed -i -E '/^rk-r9-(slow|ev|dc[0-9])~[0-9]+$/d' "$R/slow.txt"
 k delete widget rk-r9-slow rk-r9-get rk-r9-dc1 rk-r9-dc2 rk-r9-dc3 rk-r9-dc4 rk-r9-dc5 -n "$NS" --wait=false >/dev/null 2>&1 || true
 k delete pod rk-r9-ev -n "$NS" --grace-period=0 --force --wait=false >/dev/null 2>&1 || true
+# ---- r10 (coordinator 2026-12-15: audit2 on r9 6e9dba87f = CHANGES REQUIRED; r10 takes upstream's contract: 504 at the
+#   deadline, measured from HTTP receipt (APF queue + body read included), and aggregated APIService resource verbs get the
+#   same deadline). Values compared POS == kind (HTTP code + normalized body + elapsed class vs the deadline + what is left):
+#   r10_body_trickle_control           POST ConfigMap ?timeout=3s, body trickled over ~0.75 s, nothing held -> 201
+#   r10_body_trickle_past_deadline     POST ConfigMap ?timeout=2s, body trickled over ~3.75 s -> 504 at ~2 s, nothing created
+#   r10_body_then_webhook_past_deadline  POST ConfigMap ?timeout=2s, body trickled over ~1.25 s, then its validating CREATE
+#                                      review held 6 s -> 504 at ~2 s from receipt (a deadline started after the body would
+#                                      answer at ~3.25 s), nothing created once the hold ends
+#   r10_agg_get_fast_control           GET an aggregated Thing (no backend delay) ?timeout=1s -> 200
+#   r10_agg_get_timeout_1s             GET aggregated things/slow3000 (3 s backend) ?timeout=1s -> 504 at ~1 s
+#   r10_agg_list_timeout_1s            LIST aggregated things?labelSelector=slow3000&timeout=1s -> 504 at ~1 s
+#   r10_quota_after_deletecollection_timeout  ResourceQuota pods in rk-adm-q; DELETE collection ?timeout=1s (grace 0) over 3 Pods
+#                                      whose DELETE reviews are held 700 ms each (the first deletion commits, the deadline lands
+#                                      mid-collection) -> 504, then status.used.pods == the live Pod count within 60 s
+#   r10_quota_after_raced_delete_timeout  DELETE Pod ?timeout=2s held 6 s in its first review while a 2nd DELETE (grace 0)
+#                                      commits -> A 504; then status.used.pods == the live Pod count within 60 s (a sentinel Pod
+#                                      stays, so a double release shows as used < live)
+log "[r10] deadline from HTTP receipt: trickled bodies, aggregated APIService ?timeout=1s, quota after timed-out Pod deletes"
+eld() { python3 -I -c 'import sys
+e, d = float(sys.argv[1]), float(sys.argv[2]); print("early" if e < d - 0.5 else ("at_deadline" if e <= d + 0.9 else "late"))' "$1" "$2"; }
+afterst() { getm "$1" | cut -d' ' -f1-2 | sed -E 's/rv=[0-9]*/present/; s/dt=[^ -][^ ]*/dt=set/'; }
+cmbody() { printf '{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"%s","namespace":"%s"},"data":{"k":"v","pad":"%s"}}' "$1" "$NS" "rk-adm-r10-trickled-body-padding-0123456789"; }
+tr10() { # <value-name> <configmap> <deadline-s> <chunks> <gap-s> <settle-s>
+  local vn=$1 cmn=$2 d=$3 out code el
+  k config view --raw --minify -o json >"$R/kc.json" 2>/dev/null || true
+  out=$(python3 -I "$HERE/trickle.py" "$R/kc.json" POST "/api/v1/namespaces/$NS/configmaps?timeout=${d}s" "$(cmbody "$cmn")" "$O/r10-$vn.json" "$R" "$4" "$5" 2>>"$O/ops.err") || out="000 0"
+  code=${out% *}; el=${out#* }; sleep "$6"
+  echo "VAL ${vn}_info elapsed ${el}s; $(tr '\n' ' ' <"$O/r10-$vn.json.log" 2>/dev/null | cut -c1-260)" >>"$O/r10-detail.txt"
+  val "$vn" "$(normst "$code" "$O/r10-$vn.json") elapsed=$(eld "$el" "$d") after=$(afterst "/api/v1/namespaces/$NS/configmaps/$cmn")"; }
+tr10 r10_body_trickle_control rk-r10-tbc 3 4 0.25 1
+tr10 r10_body_trickle_past_deadline rk-r10-tb1 2 16 0.25 3
+echo rk-r10-tb2 >>"$R/slow.txt"
+tr10 r10_body_then_webhook_past_deadline rk-r10-tb2 2 6 0.25 6
+sed -i '/^rk-r10-tb2$/d' "$R/slow.txt"
+k delete configmap rk-r10-tbc rk-r10-tb1 rk-r10-tb2 -n "$NS" --wait=false >/dev/null 2>&1 || true
+
+# aggregated APIService: a selector-less Service + a hand-made EndpointSlice on the runner address (kind: ClusterIP via
+# kube-proxy; rustkube: endpoint resolution), serving cert for rk-agg.<ns>.svc signed by the webhook CA
+AGG_PORT=18444
+openssl req -newkey rsa:2048 -nodes -subj /CN=rk-agg -keyout "$R/agg.key" -out "$R/agg.csr" >/dev/null 2>&1 || log "agg CSR failed"
+printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:rk-agg.%s.svc,IP:%s\nauthorityKeyIdentifier=keyid\n' "$NS" "$WH_IP" >"$R/agg.ext"
+openssl x509 -req -in "$R/agg.csr" -CA "$R/ca.crt" -CAkey "$R/ca.key" -CAcreateserial -days 1 -extfile "$R/agg.ext" -out "$R/agg.crt" >/dev/null 2>&1 || log "agg leaf failed"
+: >"$O/agg.jsonl"; python3 -I "$HERE/agg_backend.py" "$WH_IP" "$AGG_PORT" "$R/agg.crt" "$R/agg.key" "$O/agg.jsonl" >"$O/agg.out" 2>&1 & AGG_PID=$!
+k apply -f - >/dev/null 2>>"$O/ops.err" <<EOF || log "aggregated APIService objects apply failed"
+apiVersion: v1
+kind: Service
+metadata: {name: rk-agg, namespace: $NS}
+spec: {ports: [{name: https, port: 443, targetPort: $AGG_PORT, protocol: TCP}]}
+---
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata: {name: rk-agg-1, namespace: $NS, labels: {kubernetes.io/service-name: rk-agg, endpointslice.kubernetes.io/managed-by: rk-adm-proof}}
+addressType: IPv4
+ports: [{name: https, port: $AGG_PORT, protocol: TCP}]
+endpoints: [{addresses: ["$WH_IP"], conditions: {ready: true}}]
+---
+apiVersion: apiregistration.k8s.io/v1
+kind: APIService
+metadata: {name: v1.rkagg.example.com}
+spec: {group: rkagg.example.com, version: v1, groupPriorityMinimum: 1000, versionPriority: 15, caBundle: "$CA", service: {name: rk-agg, namespace: $NS, port: 443}}
+EOF
+av=
+for _ in $(seq 1 90); do av=$(k get apiservice v1.rkagg.example.com -o 'jsonpath={.status.conditions[?(@.type=="Available")].status}' 2>/dev/null || true); [ "$av" = True ] && break; sleep 1; done
+echo "VAL r10_agg_info Available=${av:-none} $(k get apiservice v1.rkagg.example.com -o 'jsonpath={.status.conditions[?(@.type=="Available")].reason} {.status.conditions[?(@.type=="Available")].message}' 2>&1 | cut -c1-200)" >>"$O/r10-detail.txt"
+log "r10 aggregated APIService Available=${av:-none}"
+AGP=/apis/rkagg.example.com/v1/namespaces/$NS/things
+aggreq() { # <value-name> <path> <deadline-s>
+  local vn=$1 t0 t1 code el
+  t0=$(date +%s.%N); code=$(rawreq GET "$2" '' "$O/r10-$vn.json"); t1=$(date +%s.%N)
+  el=$(python3 -I -c 'import sys; print(f"{float(sys.argv[2]) - float(sys.argv[1]):.2f}")' "$t0" "$t1")
+  echo "VAL ${vn}_info elapsed ${el}s (client-side, incl. ~0.2 s client start-up)" >>"$O/r10-detail.txt"
+  val "$vn" "$(normst "$code" "$O/r10-$vn.json") elapsed=$(eld "$el" "$3")"; }
+aggreq r10_agg_get_fast_control "$AGP/fast?timeout=1s" 1
+aggreq r10_agg_get_timeout_1s "$AGP/slow3000?timeout=1s" 1
+aggreq r10_agg_list_timeout_1s "$AGP?labelSelector=slow3000&timeout=1s" 1
+echo "VAL r10_agg_backend_info $(python3 -I -c 'import json,sys; print(" ".join("%s?%s held=%s" % (r["path"].rsplit("/", 1)[-1], r["query"], r["held_ms"]) for r in map(json.loads, open(sys.argv[1])) if "things" in r["path"]))' "$O/agg.jsonl" 2>&1 | cut -c1-300)" >>"$O/r10-detail.txt"
+k delete apiservice v1.rkagg.example.com --wait=false >/dev/null 2>&1 || true
+
+# ResourceQuota after deadlines that cross committed Pod deletions (own namespace: the quota counts only these Pods)
+QNS=rk-adm-q
+k create namespace "$QNS" >/dev/null 2>>"$O/ops.err" || log "$QNS create failed"; k label namespace "$QNS" rk-adm=1 >/dev/null 2>&1 || true
+printf 'apiVersion: v1\nkind: ResourceQuota\nmetadata: {name: rk-q, namespace: %s}\nspec: {hard: {pods: "20"}}\n' "$QNS" | k apply -f - >/dev/null 2>>"$O/ops.err" || log "quota apply failed"
+for _ in $(seq 1 60); do [ "$(k get resourcequota rk-q -n "$QNS" -o 'jsonpath={.status.hard.pods}' 2>/dev/null)" = 20 ] && break; sleep 1; done
+mkpod() { # <name> <label-key>: retried while the namespace's default ServiceAccount appears
+  for _ in $(seq 1 30); do printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: %s, namespace: %s, labels: {%s: "1"}}\nspec: {terminationGracePeriodSeconds: 30, containers: [{name: c, image: registry.k8s.io/pause:3.10}]}\n' "$1" "$QNS" "$2" | k apply -f - >/dev/null 2>>"$O/ops.err" && return 0; sleep 1; done
+  log "$1 create failed"; }
+qok() { # -> match | mismatch(used=U,live=L): status.used.pods vs the live (non-terminal) Pod count, polled up to 60 s
+  local u='' l=''
+  for _ in $(seq 1 60); do
+    u=$(k get resourcequota rk-q -n "$QNS" -o 'jsonpath={.status.used.pods}' 2>/dev/null || true)
+    l=$(k get pods -n "$QNS" -o json 2>/dev/null | python3 -I -c 'import json,sys; print(sum(1 for p in json.load(sys.stdin)["items"] if (p.get("status") or {}).get("phase") not in ("Succeeded", "Failed")))' 2>/dev/null || true)
+    [ -n "$u" ] && [ "$u" = "$l" ] && { echo match; return 0; }
+    sleep 1
+  done
+  echo "mismatch(used=${u:-none},live=${l:-?})"; }
+mkpod rk-r10-qs rk-r10s
+for i in 1 2 3; do mkpod "rk-r10-q$i" rk-r10q; done
+mkpod rk-r10-qa rk-r10a
+echo "VAL r10_quota_pre_info $(qok) used=$(k get resourcequota rk-q -n "$QNS" -o 'jsonpath={.status.used.pods}' 2>/dev/null)" >>"$O/r10-detail.txt"
+QP=/api/v1/namespaces/$QNS/pods
+for i in 1 2 3; do echo "rk-r10-q$i~700" >>"$R/slow.txt"; done
+t0=$(date +%s.%N); c=$(rawreq DELETE "$QP?labelSelector=rk-r10q%3D1&timeout=1s" '{"kind":"DeleteOptions","apiVersion":"v1","gracePeriodSeconds":0}' "$O/r10-qdc.json"); t1=$(date +%s.%N)
+el=$(python3 -I -c 'import sys; print(f"{float(sys.argv[2]) - float(sys.argv[1]):.2f}")' "$t0" "$t1")
+sleep 3; sed -i -E '/^rk-r10-q[123]~700$/d' "$R/slow.txt"
+echo "VAL r10_quota_dc_info elapsed ${el}s; labelled Pods left after 3 s: $(k get pods -n "$QNS" -l rk-r10q=1 -o name 2>/dev/null | tr '\n' ' ')" >>"$O/r10-detail.txt"
+val r10_quota_after_deletecollection_timeout "$(normst "$c" "$O/r10-qdc.json") elapsed=$(eld "$el" 1) quota=$(qok)"
+echo rk-r10-qa@1 >>"$R/slow.txt"
+( t0=$(date +%s.%N); rawreq DELETE "$QP/rk-r10-qa?timeout=2s" '{"kind":"DeleteOptions","apiVersion":"v1","gracePeriodSeconds":0}' "$O/r10-qa-A.json" >"$R/r10-qa-A.code"
+  python3 -I -c 'import sys,time; print(f"{time.time() - float(sys.argv[1]):.2f}")' "$t0" >"$R/r10-qa-A.el" ) &
+apid=$!; sleep 0.7
+cb=$(rawreq DELETE "$QP/rk-r10-qa" '{"kind":"DeleteOptions","apiVersion":"v1","gracePeriodSeconds":0}' "$O/r10-qa-B.json")
+wait "$apid" || true; sleep 6; sed -i '/^rk-r10-qa@1$/d' "$R/slow.txt"
+ael=$(cat "$R/r10-qa-A.el" 2>/dev/null || echo 0)
+echo "VAL r10_quota_race_info A elapsed ${ael}s; B $(sbody "$O/r10-qa-B.json" | cut -c1-120)" >>"$O/r10-detail.txt"
+val r10_quota_after_raced_delete_timeout "A=$(normst "$(cat "$R/r10-qa-A.code" 2>/dev/null || echo '?')" "$O/r10-qa-A.json") A-elapsed=$(eld "$ael" 2) B=$cb after=$(afterst "$QP/rk-r10-qa") quota=$(qok)"
+echo "CASE r10_detail_info INFO $(tr '\n' ' ' <"$O/r10-detail.txt" 2>/dev/null | cut -c1-900)" | tee -a "$O/cases.txt"
+k delete namespace "$QNS" --wait=false >/dev/null 2>&1 || true
 echo "CASE r7_03_detail_info INFO $(tr '\n' ' ' <"$O/r8b-detail.txt" 2>/dev/null | cut -c1-400)" | tee -a "$O/cases.txt"
 
 echo "CASE r7p_values_info INFO $(tr '\n' ' ' <"$O/values.txt" | cut -c1-900)" | tee -a "$O/cases.txt"

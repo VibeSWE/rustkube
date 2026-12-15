@@ -5,7 +5,7 @@
 name: adm-proof
 on:
   push:
-    branches: ["t3/adm-proof-gha", "t3/adm-proof-gha-r3", "t3/adm-proof-gha-r4", "t3/adm-proof-gha-r5", "t3/adm-proof-gha-r6", "t3/admission-proof-gha-r7", "t3/admission-proof-gha-r7p", "t3/admission-proof-gha-r8", "t3/admission-proof-gha-r9b"]
+    branches: ["t3/adm-proof-gha", "t3/adm-proof-gha-r3", "t3/adm-proof-gha-r4", "t3/adm-proof-gha-r5", "t3/adm-proof-gha-r6", "t3/admission-proof-gha-r7", "t3/admission-proof-gha-r7p", "t3/admission-proof-gha-r8", "t3/admission-proof-gha-r9b", "t3/admission-proof-gha-r10"]
 permissions:
   contents: read
 concurrency:
@@ -177,7 +177,12 @@ jobs:
                  ("r7_03_timeout_1s", "[RC16FB-02-A2-R7-03]"), ("r7_03_named_default", "[RC16FB-02-A2-R7-03]"),
                  ("r9_webhook_sleeps_past_timeout_delete", "[RC16FB-02-A2-R8-01]"), ("r9_deletecollection_budget", "[RC16FB-02-A2-R8-01]"),
                  ("r9_cr_deletecollection_conversion_slow", "[RC16FB-02-A2-R8-02]"),
-                 ("r9_eviction_timeout_1s", "[RC16FB-02-A2-R8-03]"), ("r9_bad_timeout_get", "[RC16FB-02-A2-R8-05]"), ("r9_bad_timeout_delete", "[RC16FB-02-A2-R8-05]")]
+                 ("r9_eviction_timeout_1s", "[RC16FB-02-A2-R8-03]"), ("r9_bad_timeout_get", "[RC16FB-02-A2-R8-05]"), ("r9_bad_timeout_delete", "[RC16FB-02-A2-R8-05]"),
+                 # r10 (HELD): ids are placeholders until r10 READY names the audit2 blockers
+                 ("r10_body_trickle_control", "[R10-BODY]"), ("r10_body_trickle_past_deadline", "[R10-BODY]"),
+                 ("r10_body_then_webhook_past_deadline", "[R10-BODY]"), ("r10_agg_get_fast_control", "[R10-AGG]"),
+                 ("r10_agg_get_timeout_1s", "[R10-AGG]"), ("r10_agg_list_timeout_1s", "[R10-AGG]"),
+                 ("r10_quota_after_deletecollection_timeout", "[R10-QUOTA]"), ("r10_quota_after_raced_delete_timeout", "[R10-QUOTA]")]
           print("\n| value (counted) | ledger id | pos == kind | neg == kind |\n|---|---|---|---|")
           per = {}
           for k, t in R7P:
