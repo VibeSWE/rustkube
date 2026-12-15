@@ -935,6 +935,81 @@ struct RequestMeta<'a> {
     accept_encoding: &'a str,
 }
 
+/// [`RequestMeta`] owned by a request that may outlive its response
+/// ([`serve_received`]).
+struct OwnedMeta {
+    raw_method: String,
+    method: Method,
+    head: bool,
+    target: String,
+    accept: String,
+    content_type: String,
+    user_agent: String,
+    if_none_match: String,
+    accept_encoding: String,
+}
+
+impl OwnedMeta {
+    fn of(m: &RequestMeta<'_>) -> Self {
+        Self {
+            raw_method: m.raw_method.to_owned(),
+            method: m.method,
+            head: m.head,
+            target: m.target.to_owned(),
+            accept: m.accept.to_owned(),
+            content_type: m.content_type.to_owned(),
+            user_agent: m.user_agent.to_owned(),
+            if_none_match: m.if_none_match.to_owned(),
+            accept_encoding: m.accept_encoding.to_owned(),
+        }
+    }
+
+    fn meta(&self) -> RequestMeta<'_> {
+        RequestMeta {
+            raw_method: &self.raw_method,
+            method: self.method,
+            head: self.head,
+            target: &self.target,
+            accept: &self.accept,
+            content_type: &self.content_type,
+            user_agent: &self.user_agent,
+            if_none_match: &self.if_none_match,
+            accept_encoding: &self.accept_encoding,
+        }
+    }
+}
+
+/// [`handle_request`] under the deadline started at receipt: `504` at the
+/// deadline. A mutating request owns its state, so one still committing
+/// at its deadline settles detached from the response
+/// ([`crate::request_deadline::Received::serve_detached`]).
+async fn serve_received<S>(
+    shared: &Arc<Shared<S>>,
+    peer: &Arc<ConnPeer>,
+    req: Request<Incoming>,
+    meta: &RequestMeta<'_>,
+    received: crate::request_deadline::Received,
+) -> (Response<ResBody>, bool)
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    let (accept, head) = (meta.accept, meta.head);
+    let timed_out = |e: ApiError| (build(error_response(accept, &e), head), false);
+    if received.is_bounded() && !matches!(meta.method, Method::Get | Method::Head) {
+        let owned = OwnedMeta::of(meta);
+        let (shared, peer) = (Arc::clone(shared), Arc::clone(peer));
+        let handler = async move {
+            let meta = owned.meta();
+            handle_request(&shared, &peer, req, &meta).await
+        };
+        return received.serve_detached(handler, timed_out).await;
+    }
+    received
+        .serve(handle_request(shared, peer, req, meta), timed_out)
+        .await
+}
+
 async fn handle<S>(
     shared: Arc<Shared<S>>,
     peer: Arc<ConnPeer>,
@@ -1000,8 +1075,20 @@ where
         if_none_match: &if_none_match,
         accept_encoding: &accept_encoding,
     };
+    // The request deadline starts at receipt (`filters/request_deadline.go:
+    // 64-99`): authentication, queueing, the body read and the handler all
+    // spend it.
     let ((mut resp, dry_run), authn_warnings) =
-        crate::webhook::scope_request_warnings(handle_request(&shared, &peer, req, &meta)).await;
+        match crate::request_deadline::Received::at(method, &target) {
+            Ok(received) => {
+                let served = serve_received(&shared, &peer, req, &meta, received);
+                crate::webhook::scope_request_warnings(served).await
+            }
+            Err(e) => (
+                (build(error_response(&accept, &e), head), false),
+                Vec::new(),
+            ),
+        };
     append_request_warnings(resp.headers_mut(), &authn_warnings);
     if is_head_verb {
         resp = strip_head_body(resp, head);
