@@ -101,6 +101,7 @@
 //!   from storage before the next routing decision), never stale.
 
 pub(crate) mod client;
+pub mod imported_trust;
 pub mod proxy;
 pub(crate) mod remote;
 pub mod resolver;
