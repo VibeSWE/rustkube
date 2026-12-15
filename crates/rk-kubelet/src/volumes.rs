@@ -360,6 +360,8 @@ pub trait CsiVolumeHost: Send + Sync + 'static {
     /// `MarkVolumesAsReportedInUse`): an attachable volume is staged only
     /// once listed (rc17 audit2 r10 (A)).
     fn mark_volumes_reported_in_use(&self, _names: &[String]) {}
+    /// Append stored names still backed by unidentified CSI stages.
+    fn retain_unrecorded(&self, _stored: &[String], _out: &mut Vec<String>) {}
     /// UIDs of pods with CSI state left on this node (rc17 audit2
     /// PR52-A2-07-R2-02): orphan candidates of [`VolumeManager::list_pods`]
     /// even once the kubelet's own pod directory is gone, until the host's
@@ -639,6 +641,8 @@ pub trait VolumeManager: Send + Sync + 'static {
     }
     /// See [`CsiVolumeHost::mark_volumes_reported_in_use`].
     fn mark_volumes_reported_in_use(&self, _names: &[String]) {}
+    /// Append stored names still backed by unidentified CSI stages.
+    fn retain_unrecorded(&self, _stored: &[String], _out: &mut Vec<String>) {}
     /// The `image` volumes (KEP-4639) of `pod_uid` the node still records
     /// as mounted, by volume name: a restarted kubelet adopts exactly these
     /// generations instead of re-pulling (and replacing) them under the
@@ -4829,6 +4833,12 @@ impl VolumeManager for HostVolumeManager {
         self.csi
             .as_ref()
             .map_or(Ok(()), |CsiHost(host)| host.volumes_in_use_synced())
+    }
+
+    fn retain_unrecorded(&self, stored: &[String], out: &mut Vec<String>) {
+        if let Some(CsiHost(host)) = &self.csi {
+            host.retain_unrecorded(stored, out);
+        }
     }
 
     fn mark_volumes_reported_in_use(&self, names: &[String]) {

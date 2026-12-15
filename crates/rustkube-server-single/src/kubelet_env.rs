@@ -413,6 +413,10 @@ impl VolumeManager for NodeVolumeManager {
         dispatch_vol!(self, v => v.volumes_in_use_synced())
     }
 
+    fn retain_unrecorded(&self, stored: &[String], out: &mut Vec<String>) {
+        dispatch_vol!(self, v => v.retain_unrecorded(stored,out));
+    }
+
     fn mark_volumes_reported_in_use(&self, names: &[String]) {
         dispatch_vol!(self, v => v.mark_volumes_reported_in_use(names));
     }
@@ -523,6 +527,9 @@ mod tests {
         fn volumes_in_use_synced(&self) -> core::result::Result<(), String> {
             Err("reconstruction incomplete".into())
         }
+        fn retain_unrecorded(&self, stored: &[String], out: &mut Vec<String>) {
+            out.extend_from_slice(stored);
+        }
         fn mark_volumes_reported_in_use(&self, names: &[String]) {
             self.0.lock().unwrap().extend(names.iter().cloned());
         }
@@ -546,6 +553,9 @@ mod tests {
             vm.volumes_in_use_synced(),
             Err("reconstruction incomplete".to_owned())
         );
+        let mut retained = Vec::new();
+        vm.retain_unrecorded(&["held".to_owned()], &mut retained);
+        assert_eq!(retained, ["held"]);
         vm.mark_volumes_reported_in_use(&["kubernetes.io/csi/d^h".to_owned()]);
         assert_eq!(*host.0.lock().unwrap(), ["kubernetes.io/csi/d^h"]);
         assert!(vm.csi_published("p", "data", &CsiVolume::default()));

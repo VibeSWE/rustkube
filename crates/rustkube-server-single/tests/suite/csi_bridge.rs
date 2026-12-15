@@ -4330,3 +4330,56 @@ async fn csi_bridge_r12_10_malformed_external_journal_survives_teardown() {
     h.shutdown();
     b.stop().await;
 }
+
+/// RC16FC-05-R10-04. Only the driver/hash and the live stage survive.
+/// Retain the matching stored name, release the unrelated stale name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_r12_04_unrecorded_stage_keeps_its_stored_name() {
+    let b = Box::pin(Bridge::start()).await;
+    b.bind("hash", "pv-hash", REC, "h-hash", |_| {}).await;
+    let p = b.create_pod(pod("hash-a", NODE, "hash", false)).await;
+    let c = b.planned_csi(&p).await;
+    let target = Bridge::publish_direct(&b.node_csi, &p.metadata.uid, &c)
+        .await
+        .unwrap();
+    b.node_csi.shutdown();
+    lose_target_mount(&b.rec.mock, "h-hash", &target).await;
+    std::fs::remove_dir_all(target.parent().unwrap()).unwrap();
+    let root = b.data.join("kubelet");
+    let dir = rk_volume_manager::KubeletPaths::new(csi_root(&root)).csi_global_dir(REC, "h-hash");
+    std::fs::remove_file(dir.join("vol_data.json")).unwrap();
+    let name = format!("kubernetes.io/csi/{REC}^h-hash");
+    Box::pin(seed_status_node(
+        &b,
+        &[name.clone(), format!("kubernetes.io/csi/{REC}^stale")],
+    ))
+    .await;
+    let h = Arc::new(start_node_csi(
+        &b.handle,
+        &b.data,
+        b.node_csi.driver().clone(),
+        &b.mounts,
+    ));
+    let vm =
+        HostVolumeManager::new(&root, false).with_csi(Arc::clone(&h) as Arc<dyn CsiVolumeHost>);
+    let host = &h;
+    eventually("stage scan", move || async move {
+        host.volumes_in_use_synced().ok()
+    })
+    .await;
+    Box::pin(status_sync(&b, &vm)).await;
+    assert_eq!(
+        stored_in_use(&b).await,
+        [name],
+        "lost the unrecorded stage from node status"
+    );
+    assert_eq!(called(&b.rec.mock, "NodeUnstageVolume", "h-hash"), 0);
+    b.mounts.apply(&MountEvent::Unstaged {
+        volume_id: "h-hash".into(),
+        path: dir.join("globalmount").to_string_lossy().into_owned(),
+    });
+    Box::pin(status_sync(&b, &vm)).await;
+    assert!(stored_in_use(&b).await.is_empty());
+    h.shutdown();
+    b.stop().await;
+}

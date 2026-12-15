@@ -4991,6 +4991,34 @@ impl<B: VolumeBackend> VolumeManager<B> {
         out.into_iter().collect()
     }
 
+    /// RC16FC-05-R10-04. Retain stored CSI names that identify a
+    /// journal-less global mount. A failed mount read cannot prove loss.
+    pub fn retain_unrecorded(&self, stored: &[String], out: &mut Vec<String>) {
+        let unknown = self.shared.lock().unrecorded.clone();
+        if unknown.is_empty() {
+            return;
+        }
+        let mounts = self.shared.snapshot_mounts().ok();
+        for name in stored {
+            let Some((driver, handle)) = name
+                .strip_prefix("kubernetes.io/csi/")
+                .and_then(|s| s.split_once('^'))
+            else {
+                continue;
+            };
+            let key = (
+                driver.to_owned(),
+                crate::paths::sha256_hex(handle.as_bytes()),
+            );
+            if let Some(dir) = unknown.get(&key) {
+                let path = dir.join(crate::paths::CSI_GLOBAL_MOUNT_DIR);
+                if mounts.as_ref().is_none_or(|m| m.is_mount_point(&path)) {
+                    out.push(name.clone());
+                }
+            }
+        }
+    }
+
     /// Whether the in-use report is complete (rc17 audit2 r10 (A),
     /// RC16FC-05-R9-01): a reconstruction pass ran and found every journal
     /// and directory readable. Until then (`Err`, an operator hint naming

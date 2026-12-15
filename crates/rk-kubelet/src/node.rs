@@ -951,6 +951,33 @@ impl NodeStatusReporter {
         volumes_in_use: &[String],
         keep_stored: bool,
     ) -> Result<(NodeStatusOutcome, Vec<String>)> {
+        self.sync_filtered(
+            client,
+            ctx,
+            cfg,
+            health,
+            now,
+            volumes_in_use,
+            |stored, out| {
+                if keep_stored {
+                    out.extend_from_slice(stored);
+                }
+            },
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn sync_filtered<C: RkClient>(
+        &mut self,
+        client: &C,
+        ctx: &RequestContext,
+        cfg: &KubeletConfig,
+        health: HealthSnapshot,
+        now: SystemTime,
+        volumes_in_use: &[String],
+        retain: impl Fn(&[String], &mut Vec<String>),
+    ) -> Result<(NodeStatusOutcome, Vec<String>)> {
         let mut last_err = None;
         for _ in 0..5 {
             let mut node: NodeObj = client
@@ -964,9 +991,7 @@ impl NodeStatusReporter {
                 .map_err(|e| Error::api("get node", e))?;
             let prior_rv = node.0.metadata.resource_version.clone();
             let mut in_use = volumes_in_use.to_vec();
-            if keep_stored {
-                in_use.extend(node.0.status.volumes_in_use.iter().cloned());
-            }
+            retain(&node.0.status.volumes_in_use, &mut in_use);
             in_use.sort();
             in_use.dedup();
             let (cap, alloc) = self.resources(cfg);
@@ -1053,7 +1078,13 @@ pub async fn sync_node_status_volumes<C: RkClient, V: crate::volumes::VolumeMana
     let synced = volumes.volumes_in_use_synced();
     let in_use = volumes.volumes_in_use();
     let out = reporter
-        .sync_volumes_in_use(client, ctx, cfg, health, now, &in_use, synced.is_err())
+        .sync_filtered(client, ctx, cfg, health, now, &in_use, |stored, out| {
+            if synced.is_err() {
+                out.extend_from_slice(stored);
+            } else {
+                volumes.retain_unrecorded(stored, out);
+            }
+        })
         .await
         .map(|(outcome, reported)| {
             volumes.mark_volumes_reported_in_use(&reported);

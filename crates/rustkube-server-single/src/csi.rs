@@ -1539,6 +1539,10 @@ impl CsiVolumeHost for NodeCsi {
         self.manager.reconstruction_synced()
     }
 
+    fn retain_unrecorded(&self, stored: &[String], out: &mut Vec<String>) {
+        self.manager.retain_unrecorded(stored, out);
+    }
+
     fn mark_volumes_reported_in_use(&self, names: &[String]) {
         self.manager.mark_volumes_reported_in_use(names);
     }
