@@ -106,8 +106,10 @@ struct Out {
 /// an in-process import re-taking a lock it just released could find it busy. In-process
 /// commands ([`cli`]) run under the read side of this gate and children are spawned
 /// under the write side; `Command::spawn` returns only once the child has exec'd, so
-/// no in-process command holds or takes a lock inside a fork window. (The fake
-/// runtime's own spawns, which an in-process `ctl exec` waits on, stay outside it.)
+/// no in-process command holds or takes a lock inside a fork window. The fake
+/// runtime's spawns, which an in-process `ctl exec` waits on, take the write side
+/// too; its `ctl` callers ([`cli_ungated`]) take no lock and hold no read side, so
+/// they never wait on a writer that waits on them (F-329-A2-R8-7).
 static FORK_GATE: RwLock<()> = RwLock::new(());
 
 /// The write side of [`FORK_GATE`], for a spawn [`Gated`] cannot wrap.
@@ -143,6 +145,13 @@ impl Gated for Command {
 
 fn cli(args: &[&str]) -> Out {
     let _gate = FORK_GATE.read().unwrap_or_else(PoisonError::into_inner);
+    cli_ungated(args)
+}
+
+/// [`cli`] without the read side of [`FORK_GATE`]: only for in-process commands
+/// that take no file lock (`ctl` against a runtime socket) and may wait on a gated
+/// spawn, which a held read side would deadlock.
+fn cli_ungated(args: &[&str]) -> Out {
     let mut argv: Vec<OsString> = vec!["rustkube".into()];
     argv.extend(args.iter().map(OsString::from));
     let (mut o, mut e) = (Vec::new(), Vec::new());
