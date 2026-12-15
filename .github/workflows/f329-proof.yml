@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        side: [neg, neg10, pos]
+        side: [neg, pos]   # r12 pair: NEG wave5 75adf0c20, POS r12 8d601fb99 (no NEG10)
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -69,7 +69,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        side: [neg, neg10, pos]
+        side: [neg, pos]   # r12 pair: NEG wave5 75adf0c20, POS r12 8d601fb99 (no NEG10)
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -108,6 +108,7 @@ jobs:
           path: out
           retention-days: 14
   fidelity:
+    if: ${{ false }}   # r12 pair (coordinator 2026-12-15): fidelity legs wait for fidelity's own READY (batch B)
     # batch B (coordinator 2026-12-15): fidelity r11 [FIDELITY-SECRETS] = the fidelity worker's K3s Secrets-mode roundtrip
     # (tools/k3s-rollback-roundtrip/run.sh from the POS tree: encrypted K3s datastore -> import -> every Secret checked
     # against K3s) on the SAME release bytes as the F-329 legs (POS = top of stack, NEG = integrity r16).
@@ -172,6 +173,7 @@ jobs:
           path: out
           retention-days: 14
   negctl13b:
+    if: ${{ false }}   # batch B control, with the fidelity legs
     # the fidelity worker's DO-NOT-LAND negative control (cargo nextest, expected to FAIL on its head): control, not counted
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -237,13 +239,13 @@ jobs:
           n, p, n10 = load(sys.argv[1]), load(sys.argv[2]), load(sys.argv[3])
           def rd(c, a, b):
               return "info" if "INFO" in (a, b) or c.endswith("_info") else ("disc" if (a != "PASS" and b == "PASS") else ("NON-DISC" if a == b == "PASS" else ("POS FAIL" if b != "PASS" else "?")))
-          print("| case | NEG (integrity r16) | NEG10 (r10) | POS | vs NEG | vs NEG10 |\n|---|---|---|---|---|---|")
+          print("| case | NEG (wave5 75adf0c20) | NEG10 (unused in r12) | POS | vs NEG | vs NEG10 |\n|---|---|---|---|---|---|")
           for c in sorted(set(n) | set(p) | set(n10)):
               a, a10, b = n.get(c, "-"), n10.get(c, "-"), p.get(c, "-")
               print(f"| {c} | {a} | {a10} | {b} | {rd(c, a, b)} | {rd(c, a10, b)} |")
           PY
       - name: fidelity [FIDELITY-SECRETS] NEG vs POS
-        if: always()
+        if: ${{ false }}
         run: |
           set -uo pipefail
           python3 -I - res <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"

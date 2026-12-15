@@ -73,6 +73,17 @@
 #   r15_03b_checkpointed_copy_control_imported  (r11, [F-329], carried) a real K3s kine/SQLite state.db (stock v1beta1 CRDs)
 #                                         after PRAGMA wal_checkpoint(TRUNCATE) imports (rc 0); the rollback-tail exit-4 leg is INFO
 #   f329_rejects_reported_info            INFO: every reject the strict import reported (NEG: the rc16 CRD rejects)
+# r12 (coordinator 2026-12-15 READY, audit2 r11 ids; NEG = wave5 75adf0c20, POS = r12 8d601fb99):
+#   f329_r12_crd_empty_plural_name_exit6 / f329_r12_crd_254_byte_name_exit6  ([F-329-A2-R7-1]) a K3s snapshot holding a CRD whose
+#        full name is invalid (".f329.example.com" with an empty plural; a 254-byte name): plain import and --skip-rejects both
+#        exit 6, nothing written
+#   f329_r12_bundle_list_item_duplicate_member_exit6[_skip_rejects]  ([F-329-A2-R7-2]) a CustomResourceDefinitionList item that
+#        repeats a member (spec.scope): exit 6, nothing written
+#   f329_r12_bundle_list_envelope_duplicate_member_exit3[_skip_rejects]  ([F-329-A2-R7-2]) the List envelope repeats a member
+#        (metadata twice): exit 3, nothing written
+#   f329_r12_export_crd_repeated_member_exit6  ([F-329-A2-R7-3]) on a copy of the strict import, a CRD created through the API
+#        whose schema default object repeats a member (raw JSON the server carries verbatim): export --skip-rejects exits 6 and
+#        writes nothing; INFO NOT_COVERED when the served CRD shows no repeated member (the API normalized it: unreachable)
 # Exit 0 once cases are written (FAIL lines are the verdict), 4 on a setup failure.
 set -euo pipefail
 B=$1; O=$2
@@ -99,7 +110,11 @@ declare -A TAG=([f329_bigint_exact_import_export]="[F-329-A2-1]" [f329_r9_decima
   [f329_r11_bundle_crd_duplicate_json_member_exit6_skip_rejects]="[F-329-A2-R7-2]"
   [f329_r11_crd_value_v1beta1_webhook_port_float_exit6]="[F-329-A2-R6-3]" [f329_r11_bundle_crd_undotted_group_name_exit6]="[F-329-A2-R6-1]"
   [f329_r11_bundle_crd_undotted_group_name_exit6_skip_rejects]="[F-329-A2-R6-1]"
-  [r15_k3s_established_crd_imports_and_serves]="[F-329]" [r15_03b_checkpointed_copy_control_imported]="[F-329]")
+  [r15_k3s_established_crd_imports_and_serves]="[F-329]" [r15_03b_checkpointed_copy_control_imported]="[F-329]"
+  [f329_r12_crd_empty_plural_name_exit6]="[F-329-A2-R7-1]" [f329_r12_crd_254_byte_name_exit6]="[F-329-A2-R7-1]"
+  [f329_r12_bundle_list_item_duplicate_member_exit6]="[F-329-A2-R7-2]" [f329_r12_bundle_list_item_duplicate_member_exit6_skip_rejects]="[F-329-A2-R7-2]"
+  [f329_r12_bundle_list_envelope_duplicate_member_exit3]="[F-329-A2-R7-2]" [f329_r12_bundle_list_envelope_duplicate_member_exit3_skip_rejects]="[F-329-A2-R7-2]"
+  [f329_r12_export_crd_repeated_member_exit6]="[F-329-A2-R7-3]")
 case_line() { local t=""; [ "$2" = INFO ] || [ "${1%_info}" != "$1" ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
 note() { echo "NOTE $*" | tee -a "$O/cases.txt"; }
 die() { log "SETUP FAILED: $*"; exit 4; }
@@ -252,8 +267,17 @@ tcr = {"apiVersion": "example/v1", "kind": "Thing", "metadata": {"name": "t1", "
        "resourceVersion": "42", "creationTimestamp": "2026-01-02T03:04:05Z", "generation": 1}, "spec": {"size": 1}}
 with open(os.path.join(d, "undotted-group.json"), "w") as f:
     f.write("\n".join(json.dumps(x) for x in [ns, tcrd, tcr, cm]))
+# r12 (A2-R7-2): a List item repeating spec.scope; a List envelope repeating metadata (raw text)
+item = json.dumps(v1crd("gadgets.f329b.example.com", False, "27"))
+assert item.count('"scope": "Namespaced"') == 1
+lst = '{"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinitionList", "metadata": {"resourceVersion": "37"}, "items": [%s]}'
+with open(os.path.join(d, "list-itemdup.json"), "w") as f:
+    f.write("\n".join([json.dumps(ns), lst % item.replace('"scope": "Namespaced"', '"scope": "Namespaced", "scope": "Cluster"'), json.dumps(cr), json.dumps(cm)]))
+env = lst.replace('"metadata": {"resourceVersion": "37"}', '"metadata": {"resourceVersion": "37"}, "metadata": {"resourceVersion": "38"}')
+with open(os.path.join(d, "list-envdup.json"), "w") as f:
+    f.write("\n".join([json.dumps(ns), env % item, json.dumps(cr), json.dumps(cm)]))
 PY
-for v in malformed beta-item duplicate list-untyped dup-member undotted-group; do
+for v in malformed beta-item duplicate list-untyped dup-member undotted-group list-itemdup list-envdup; do
   for m in plain skip-rejects; do
     extra=(); sfx=; [ "$m" = skip-rejects ] && { extra=(--skip-rejects); sfx=_skip_rejects; }
     src=$W/r5/$v.json; dd=$W/r5-dd-$v-$m; before=$(sha256sum "$src" | cut -c1-64)
@@ -278,6 +302,10 @@ print("rejects: " + ("; ".join("{}[{}]".format(x.get("key", "?"), "mandatory" if
                  what="one v1 CRD object carrying a duplicate JSON member (spec.scope twice) + its CR + unrelated ConfigMap ($m): want exit 6 (r11: any duplicate member inside a CRD object is a mandatory reject)" ;;
       undotted-group) cn=f329_r11_bundle_crd_undotted_group_name_exit6$sfx; ok=no; [ "$brc" = 6 ] && ok=yes
                  what="v1 CRD metadata.name things.example (spec.group example: not a dotted DNS-1123 group) + its Thing CR + unrelated ConfigMap ($m): want exit 6 (r11 A2-R6-1: rk-crd identity rules are mandatory)" ;;
+      list-itemdup) cn=f329_r12_bundle_list_item_duplicate_member_exit6$sfx; ok=no; [ "$brc" = 6 ] && ok=yes
+                 what="v1 CustomResourceDefinitionList whose (pruning) CRD item repeats spec.scope + its CR + unrelated ConfigMap ($m): want exit 6 (r12 A2-R7-2)" ;;
+      list-envdup) cn=f329_r12_bundle_list_envelope_duplicate_member_exit3$sfx; ok=no; [ "$brc" = 3 ] && ok=yes
+                 what="v1 CustomResourceDefinitionList whose ENVELOPE repeats metadata (valid item) + a CR + unrelated ConfigMap ($m): want exit 3 (r12 A2-R7-2: corrupt input)" ;;
       list-untyped) cn=f329_r6_bundle_untyped_list_nonpruning_crd_exit6$sfx; ok=no; [ "$brc" = 6 ] && ok=yes
                  what="apiextensions.k8s.io/v1 CustomResourceDefinitionList whose item omits apiVersion/kind, holding a preserveUnknownFields=true CRD + its CR + unrelated ConfigMap ($m): want exit 6" ;;
     esac
@@ -558,6 +586,37 @@ PY
   [ -z "$(ec get "$ck" --keys-only 2>/dev/null)" ] && [ -z "$(ec get "$rk" --keys-only 2>/dev/null)" ] || die "bad $kind keys could not be removed from the clean source"
 }
 for kind in undec empty noopen badutf leased dupmem fport iport; do bad_inject "$kind"; done
+# r12 (A2-R7-1): CRDs whose full name is invalid, each in its own snapshot (key = /registry/.../customresourcedefinitions/<name>)
+declare -A R71_SNAP=() R71_WHY=() R71_NAME=()
+r71_inject() { # emptypl | longname
+  local k=$1 ck
+  python3 -I - "$k" "$W/r71-$k.crd" "$W/r71-$k.name" <<'PY' || { R71_WHY[$k]="value generation failed"; return; }
+import json, sys
+k, crdf, namef = sys.argv[1:4]
+if k == "emptypl":
+    plural, group = "", "f329.example.com"
+else:   # a 254-byte name: every label <= 63 bytes, the whole name one byte over the 253-byte DNS-1123 subdomain limit
+    plural = "longs"
+    group = ".".join(["a" * 63, "b" * 63, "c" * 63, "d" * 44]) + ".example.com"
+name = plural + "." + group
+assert k == "emptypl" or len(name) == 254, len(name)
+crd = {"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+       "metadata": {"name": name, "uid": "f329-r71-" + k, "generation": 1, "creationTimestamp": "2026-12-15T00:00:00Z"},
+       "spec": {"group": group, "scope": "Namespaced",
+                "names": {"plural": plural, "singular": "x" + k, "kind": "X" + k, "listKind": "X" + k + "List"},
+                "versions": [{"name": "v1", "served": True, "storage": True,
+                              "schema": {"openAPIV3Schema": {"type": "object", "x-kubernetes-preserve-unknown-fields": True}}}]}}
+open(crdf, "w").write(json.dumps(crd, separators=(",", ":"))); open(namef, "w").write(name)
+PY
+  R71_NAME[$k]=$(cat "$W/r71-$k.name"); ck=/registry/apiextensions.k8s.io/customresourcedefinitions/${R71_NAME[$k]}
+  ec put "$ck" <"$W/r71-$k.crd" >>"$O/etcdctl.err" 2>&1 || { R71_WHY[$k]="etcdctl put failed"; return; }
+  note "r12 invalid CRD name $k (${#R71_NAME[$k]} bytes) planted at $ck"
+  "$K3S" etcd-snapshot save --data-dir "$K3S_DATA" --name "r71-$k" --etcd-snapshot-compress=false >>"$O/k3s.log" 2>&1 || R71_WHY[$k]="snapshot failed"
+  R71_SNAP[$k]=$(ls -1 "$K3S_DATA"/server/db/snapshots/r71-"$k"* 2>/dev/null | head -n 1 || true)
+  ec del "$ck" >>"$O/etcdctl.err" 2>&1 || true
+  [ -z "$(ec get "$ck" --keys-only 2>/dev/null)" ] || die "r71 $k key could not be removed from the clean source"
+}
+for k in emptypl longname; do r71_inject "$k"; done
 BIG_SRC=$(bigvals "$K3S_KC"); note "bigints source (K3s API): $BIG_SRC"
 DEC_SRC=$(decvals "$K3S_KC"); note "decimals source (K3s API, raw): $DEC_SRC"
 STORED_SRC=$(stored bigints.f329big.example.com); note "K3s stores its own CRD (bigints) as: $STORED_SRC"
@@ -643,6 +702,24 @@ print(len(c), "; ".join(c) or "none")' "$IPJ" 2>/dev/null || echo "? unreadable"
   why="v1beta1 webhook-conversion CRD, service port 9443 (integer): --precheck rc=$irc, rejects naming iports: $ipr"
   if [ "${ipr%% *}" = 0 ]; then case_line f329_r11_crd_value_v1beta1_webhook_port_integer_control PASS "$why"; else case_line f329_r11_crd_value_v1beta1_webhook_port_integer_control FAIL "$why"; fi
 else case_line f329_r11_crd_value_v1beta1_webhook_port_integer_control FAIL "setup: ${BAD_WHY[iport]:-no snapshot}"; fi
+# r12 A2-R7-1: invalid full CRD names -> plain import and --skip-rejects both exit 6, nothing written
+for k in emptypl longname; do
+  [ "$k" = emptypl ] && cn=f329_r12_crd_empty_plural_name_exit6 || cn=f329_r12_crd_254_byte_name_exit6
+  snap=${R71_SNAP[$k]:-}
+  if [ -z "$snap" ]; then case_line "$cn" FAIL "setup: ${R71_WHY[$k]:-no snapshot}"; continue; fi
+  prc=0; "$B/rustkube" migrate import-snapshot "$snap" --precheck -o json >"$O/r71-$k-precheck.json" 2>"$O/r71-$k-precheck.err" || prc=$?
+  PJ=$(lastjson "$O/r71-$k-precheck.json"); [ "$PJ" != "{}" ] || PJ=$(lastjson "$O/r71-$k-precheck.err")
+  rj=$(python3 -I -c 'import json, sys
+r = json.loads(sys.argv[1]).get("rejects") or []
+print("; ".join(x.get("key", "?")[-60:] + " mandatory=" + str(x.get("mandatory")) + ": " + x.get("reason", "")[:120] for x in r)[:500] or "none")' "$PJ" 2>/dev/null || echo "?")
+  plr=0; "$B/rustkube" migrate import-snapshot "$snap" --data-dir "$W/r71-$k-plain" -o json >"$O/r71-$k-plain.json" 2>&1 || plr=$?
+  skr=0; "$B/rustkube" migrate import-snapshot "$snap" --data-dir "$W/r71-$k-skip" --skip-rejects -o json >"$O/r71-$k-skip.json" 2>&1 || skr=$?
+  wr=$(find "$W/r71-$k-plain" "$W/r71-$k-skip" -mindepth 1 2>/dev/null | head -n 3 | tr '\n' ' ' || true)
+  pl=longs; [ "$k" = emptypl ] && pl=""
+  why="CRD named '$(cut -c1-40 <<<"${R71_NAME[$k]}")...' (${#R71_NAME[$k]} bytes; plural '$pl'): plain import rc=$plr, --skip-rejects rc=$skr, written: ${wr:-nothing}; --precheck rc=$prc rejects: $rj"
+  if [ "$plr" = 6 ] && [ "$skr" = 6 ] && [ -z "$wr" ]; then case_line "$cn" PASS "$why"
+  else case_line "$cn" FAIL "$why (want exit 6 with and without --skip-rejects, nothing published)"; fi
+done
 
 log "[6] serve on RustKube (server, no agent) and kubectl get"
 # K3s defaults: the imported Service ClusterIPs live in 10.43.0.0/16 (RustKube refuses to serve them outside --service-cidr)
@@ -771,6 +848,35 @@ if [ -z "$xawhy" ]; then
   else case_line f329_export_invalid_crd_refused_no_output FAIL "setup: ctl snapshot save of the copy failed: $(tail -c 200 "$O/xa-save.json" | tr '
 ' ' ')"; fi
 else case_line f329_export_invalid_crd_refused_no_output FAIL "setup: $xawhy"; fi
+log "[8b] r12 A2-R7-3: export of a CRD whose stored JSON repeats a member (schema default object, created through the API)"
+XB=$W/xb; XBO=$W/xb-out; xbwhy=""; rm -rf "${XB:?}" "${XBO:?}"; mkdir -p "$XBO"
+if [ -n "$FALLBACK" ] || [ ! -d "$RK_DATA" ]; then xbwhy="no strict import to start from"; else cp -a "$RK_DATA" "$XB"; fi
+DUPSEEN=no
+if [ -z "$xbwhy" ]; then
+  printf 'data-dir: %s\nbind-addr: 127.0.0.1:16443\ndisable-agent: true\nservice-cidr: 10.43.0.0/16\n' "$XB" >"$W/rk-xb.yaml"
+  "$B/rustkube" server --config "$W/rk-xb.yaml" >"$O/rk-xb.log" 2>&1 & RK_PID=$!
+  if wait_api "$RK_KC" "RustKube (repeated-member export copy)" "$RK_PID"; then
+    printf '%s' '{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition","metadata":{"name":"dupdefs.f329x.example.com"},"spec":{"group":"f329x.example.com","scope":"Namespaced","names":{"plural":"dupdefs","singular":"dupdef","kind":"Dupdef","listKind":"DupdefList"},"versions":[{"name":"v1","served":true,"storage":true,"schema":{"openAPIV3Schema":{"type":"object","properties":{"spec":{"type":"object","properties":{"cfg":{"type":"object","x-kubernetes-preserve-unknown-fields":true,"default":{"rkdup":1,"rkdup":2}}}}}}}}]}}' >"$W/xb-crd.json"
+    xbr=0; xbo=$(kc "$RK_KC" create --raw '/apis/apiextensions.k8s.io/v1/customresourcedefinitions?fieldValidation=Ignore' -f "$W/xb-crd.json" 2>&1) || xbr=$?
+    served=$(kc "$RK_KC" get --raw /apis/apiextensions.k8s.io/v1/customresourcedefinitions/dupdefs.f329x.example.com 2>&1 || true)
+    nd=$(grep -o '"rkdup"' <<<"$served" | wc -l)
+    [ "$nd" -ge 2 ] && DUPSEEN=yes
+    note "r12 R7-3 copy: raw POST (fieldValidation=Ignore) rc=$xbr ($(tr '\n' ' ' <<<"$xbo" | cut -c1-140)); served CRD carries rkdup $nd time(s)"
+    [ "$xbr" = 0 ] || xbwhy="the API refused the CRD with a repeated default member (rc=$xbr: $(tr '\n' ' ' <<<"$xbo" | cut -c1-160))"
+  else xbwhy="RustKube did not serve the copy: $(tail -c 200 "$O/rk-xb.log" | tr '\n' ' ')"; fi
+  kill "$RK_PID" 2>/dev/null || true; wait "$RK_PID" 2>/dev/null || true; RK_PID=
+fi
+if [ -z "$xbwhy" ]; then
+  if "$B/rustkube" ctl snapshot save "$W/xb.rksnap" --data-dir "$XB" -o json >"$O/xb-save.json" 2>&1; then
+    XBREV=$(python3 -I -c 'import json,sys; print(json.loads(sys.argv[1])["header"]["head_rev"])' "$(lastjson "$O/xb-save.json")" 2>/dev/null || echo "")
+    xbrc=0; "$B/rustkube" migrate export-snapshot "$W/xb.rksnap" --fence-rev "$XBREV" --out "$XBO/k3s-rollback.db" --target-provider identity --k3s-bootstrap-from "$PRE_SNAP" --skip-rejects -o json >"$O/xb-export.json" 2>"$O/xb-export.err" || xbrc=$?
+    xbleft=$(find "$XBO" -mindepth 1 2>/dev/null | head -n 5 | tr '\n' ' ' || true)
+    why="CRD dupdefs.f329x.example.com with schema default {rkdup:1, rkdup:2}, repeated member visible when served: $DUPSEEN; export --skip-rejects rc=$xbrc (want 6), left in the output dir: ${xbleft:-nothing}; stderr: $(tail -c 200 "$O/xb-export.err" | tr '\n' ' ')"
+    if [ "$xbrc" = 6 ] && [ -z "$xbleft" ]; then case_line f329_r12_export_crd_repeated_member_exit6 PASS "$why"
+    elif [ "$DUPSEEN" = no ]; then case_line f329_r12_export_crd_repeated_member_info INFO "[F-329-A2-R7-3] NOT_COVERED: the API normalized the repeated member before storing (unreachable through the binary): $why"
+    else case_line f329_r12_export_crd_repeated_member_exit6 FAIL "$why (want exit 6, no snapshot or manifest written)"; fi
+  else case_line f329_r12_export_crd_repeated_member_exit6 FAIL "setup: ctl snapshot save of the copy failed: $(tail -c 200 "$O/xb-save.json" | tr '\n' ' ')"; fi
+else case_line f329_r12_export_crd_repeated_member_info INFO "[F-329-A2-R7-3] NOT_COVERED: $xbwhy"; fi
 log "[9] r15 CRD-availability legs carried from the integrity pair (coordinator 2026-12-14: COUNTED here, POS = F-329 r11)"
 # imp15 <case> <src> [import args...] -> R15RC, R15J, R15SAME, R15CREATED, R15REJ ("<key>=<mandatory>;...")
 imp15() { local c=$1 src=$2 dd=$W/dd-$1; shift 2
