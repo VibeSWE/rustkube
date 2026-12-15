@@ -676,7 +676,7 @@ impl Gate {
                     known => {
                         return Err(format!(
                             "volume {}/{} of persistentvolume {} is still in use on this node \
-                             since before the restart (pods {}) through {}",
+                             (pods {}) through {}",
                             v.driver,
                             v.volume_handle,
                             v.pv_name,
