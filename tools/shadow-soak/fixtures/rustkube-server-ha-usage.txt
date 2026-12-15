@@ -223,8 +223,9 @@ HA control-plane & voter options (`--ha-cluster` / `--node-id` + `--initial-clus
                                never run an in-process kubelet; worker nodes join via
                                `rustkube agent` (--bootstrap-token / --enable-agent-join).
                                REQUIRES the provisioned shared cluster PKI (`ha-pki --out <DIR>`:
-                               ca.crt/ca.key, apiserver.crt/.key, admin.crt/.key, sa.key) in
-                               --pki-dir on every voter; a voter never generates its own CA/sa.key.
+                               ca.crt/ca.key, apiserver.crt/.key, admin.crt/.key, sa.key,
+                               front-proxy/ca.crt/.key) in --pki-dir on every voter; a voter never
+                               generates its own CA/sa.key/front-proxy CA.
                                Leader-election timings must be whole seconds (multiples of 1000 ms)
                                with lease > renew deadline > 1.2 x retry period.
   --node-id <ID>               This voter's id (a member of --initial-cluster)

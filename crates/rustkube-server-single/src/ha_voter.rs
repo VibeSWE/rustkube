@@ -441,7 +441,9 @@ fn write_file_exclusive_atomic(
 /// Mints a fresh Raft peer CA plus one `clientAuth + serverAuth` leaf per voter
 /// (`ca.der` `0644`, `node-<id>.cert.der` `0644`, `node-<id>.key.der` `0600`) **and**
 /// the shared Kubernetes cluster PKI (`ca.crt`/`ca.key`, `apiserver.crt`/`apiserver.key`,
-/// `admin.crt`/`admin.key`, `sa.key`) into `out`. The Raft peer CA private key is never
+/// `admin.crt`/`admin.key`, `sa.key`, and the one front-proxy CA
+/// `front-proxy/ca.crt`/`front-proxy/ca.key` every voter's aggregator chains to)
+/// into `out`. The Raft peer CA private key is never
 /// written: adding a voter later means re-running this command for the whole cluster.
 /// Serialized under `<out>/.init.lock` and published with no-overwrite semantics so an
 /// existing CA or voter leaf is never silently replaced.

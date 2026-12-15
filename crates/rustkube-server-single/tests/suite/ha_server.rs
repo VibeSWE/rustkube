@@ -33,6 +33,8 @@ use tempfile::TempDir;
 use tokio::net::TcpStream;
 
 mod ha_coredns;
+// MIGRATE-METRICS-APISERVICE: one front-proxy CA across voter hosts.
+mod ha_front_proxy;
 // RC16FB-01 / RC16FB-03 in the elected controller term.
 mod ha_csr_vap;
 mod ha_seed;
