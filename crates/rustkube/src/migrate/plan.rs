@@ -1141,6 +1141,7 @@ impl Planner {
         let original = if def.id == ResourceId::ConfigMaps
             && key == import_baseline::EXTENSION_AUTH_KEY
             && !self.rustkube_source
+            && false
         {
             let (value, dropped) = drop_source_trust(&d.value)?;
             self.report.dropped_source_trust_keys = dropped;
