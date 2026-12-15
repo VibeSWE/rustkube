@@ -4870,7 +4870,12 @@ impl<E: KubeletEnv> Worker<E> {
                 Some(x) if x.state == ContainerRunState::Unknown => self.stop_unknown(&x).await,
                 Some(x) if x.state == ContainerRunState::Exited => {
                     if self.wants_restart(c, &x) && !self.held(&c.name).await {
-                        Box::pin(self.restart(c, &x, false)).await?;
+                        if groups.get(&c.name).and_then(|g| g.current.as_ref()).is_none() {
+                            let n = self.first_attempt(&c.name).await;
+                            Box::pin(self.start(c, n, false)).await?;
+                        } else {
+                            Box::pin(self.restart(c, &x, false)).await?;
+                        }
                     }
                 }
                 // F340-R4-7 (coordinator ruling r5, upstream parity): a
