@@ -767,6 +767,8 @@ pub struct ApiPipeline<S: KvStore> {
     /// Audit sink of the server's own writes
     /// ([`Self::with_internal_write_audit`]).
     pub(crate) internal_write_audit: Option<Arc<dyn crate::auth::InternalWriteAudit>>,
+    /// This pipeline, for work on tasks it owns ([`Self::bind_self`]).
+    me: std::sync::OnceLock<Weak<Self>>,
 }
 
 impl<S: KvStore> core::fmt::Debug for ApiPipeline<S> {
@@ -970,7 +972,21 @@ impl<S: KvStore> ApiPipeline<S> {
             commit_observer: None,
             legacy_stamp_backoff: crate::auth::LegacyStampBackoff::default(),
             internal_write_audit: None,
+            me: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Lets the pipeline run work on tasks it owns, independent of the
+    /// request that needs it: the single-flight CRD refresh
+    /// ([`Self::crd_refresh`]), which a timed-out request then never
+    /// cancels. The servers and the loopback client bind it; idempotent.
+    pub fn bind_self(self: &Arc<Self>) {
+        let _bound = self.me.set(Arc::downgrade(self));
+    }
+
+    /// This pipeline when bound ([`Self::bind_self`]).
+    pub(crate) fn me(&self) -> Option<Arc<Self>> {
+        self.me.get().and_then(Weak::upgrade)
     }
 
     /// Reports the writes this server makes on its own behalf (the

@@ -1725,8 +1725,7 @@ where
     }
 
     /// A parsed request, served under its request deadline (`bound`,
-    /// [`crate::request_deadline`]); persisted CRD changes are followed
-    /// first, outside it (CRD reconciliation is not the request's work).
+    /// [`crate::request_deadline`]).
     async fn serve_routed(
         &self,
         info: &RequestInfo<'_>,
@@ -1736,23 +1735,13 @@ where
         pre_authorized: bool,
         bound: crate::request_deadline::Started,
     ) -> ApiResult<RestReply> {
-        if let Some(st) = &self.crds {
-            // Two atomic loads on the hot path; the (boxed) reload
-            // only runs until the first load succeeded or after a
-            // failed reconcile — and a `dryRun` or failing request
-            // only loads (it never runs the writing controllers).
-            if st.needs_reconcile() {
-                let dry_run = query_err.is_some() || request_dry_run(info, req);
-                Box::pin(self.ensure_crds_loaded_slow(dry_run)).await;
-            }
-        }
         // A write admitted by the built-in chain may warn too
         // (`PodSecurity` `warn`), even when `enforce` denies, so it
         // also gets a warning sink.
         let writes = !matches!(req.method, Method::Get | Method::Head);
         if self.hooks.active() || (writes && self.cfg.admission.is_some()) {
-            let routed =
-                bound.run(|| self.dispatch(info, query_err, raw_method, req, pre_authorized));
+            let routed = bound
+                .run(|| self.dispatch_refreshed(info, query_err, raw_method, req, pre_authorized));
             let (r, warnings) = Box::pin(crate::webhook::collect_warnings(routed)).await;
             match r {
                 Ok(reply) => with_warnings(Ok(reply), warnings),
@@ -1766,9 +1755,35 @@ where
             // Inline, as before the deadline: a warm read boxes no
             // dispatch future (`tests/alloc.rs`).
             bound
-                .run(|| self.dispatch(info, query_err, raw_method, req, pre_authorized))
+                .run(|| self.dispatch_refreshed(info, query_err, raw_method, req, pre_authorized))
                 .await
         }
+    }
+
+    /// [`Self::dispatch`] after following persisted CRD changes when the
+    /// state is cold or has pending work, under the request deadline: the
+    /// refresh runs on the pipeline's own task ([`Self::crd_refresh`]), so
+    /// a request timing out while it waits never cancels it.
+    async fn dispatch_refreshed(
+        &self,
+        info: &RequestInfo<'_>,
+        query_err: Option<WireError>,
+        raw_method: &str,
+        req: &RestRequest<'_>,
+        pre_authorized: bool,
+    ) -> ApiResult<RestReply> {
+        if let Some(st) = &self.crds {
+            // Three atomic loads on the hot path; the (boxed) reload
+            // only runs until the first load succeeded or while work is
+            // pending — and a `dryRun` or failing request only loads (it
+            // never runs the writing controllers).
+            if st.needs_reconcile() {
+                let dry_run = query_err.is_some() || request_dry_run(info, req);
+                Box::pin(self.ensure_crds_loaded_slow(dry_run)).await;
+            }
+        }
+        self.dispatch(info, query_err, raw_method, req, pre_authorized)
+            .await
     }
 
     /// The served catalog exactly as a discovery request answered now would
@@ -2292,7 +2307,10 @@ where
     /// A failed reconcile is recorded ([`Self::crd_reconcile_error`]) and
     /// retried by the next request; the CRD write itself already committed.
     async fn after_crd_write(&self, out: ApiResult<RestReply>) -> ApiResult<RestReply> {
-        let _recorded = self.reconcile_crds().await;
+        // On the pipeline's own task: a request timing out meanwhile never
+        // cancels it ([`Self::crd_refresh`]).
+        self.request_crd_reconcile();
+        let _recorded = self.crd_refresh(false).await;
         // CRD group-versions get (or lose) their automanaged APIService.
         self.kick_aggregation();
         out
