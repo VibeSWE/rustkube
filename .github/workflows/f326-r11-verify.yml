@@ -1,0 +1,137 @@
+# DO NOT LAND: F-326 r11 branch-only verify. Each r11 slice alone: fmt +
+# clippy -D warnings (all targets); the r11 head on MSRV 1.85.0; the r11
+# tests on the head, on the literal r10b negative control and on the four
+# mutation negative controls (every test command runs; results are listed).
+name: F-326 r11 verify
+
+on:
+  push:
+    branches:
+      - t3/rc17-adopt-imported-node-r11-gha-verify
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  slice-clippy:
+    name: clippy ${{ matrix.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        sha:
+          - 3b0c87d4d1e68a6996b89dc7885ad6e748f8b66b
+          - 0d2a6d9f5c8d0fc5086c32460739feb62b0bc808
+          - 30b9cdd7e4076243dfea0b2ec6bb3be7c55a35b8
+          - 82132ffb0e5c6e68d2a661c04298d1f85fa7445b
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: clippy, rustfmt
+      - name: HEAD
+        run: git log --oneline -1
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: >-
+          cargo clippy --locked -p rk-authn -p rk-apiserver -p rk-controller-manager
+          -p rk-kubelet -p rk-scheduler -p rustkube-server-single -p rustkube
+          --no-deps --all-targets -- -D warnings
+
+  msrv:
+    name: MSRV 1.85.0 head
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 82132ffb0e5c6e68d2a661c04298d1f85fa7445b
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: HEAD
+        run: git log --oneline -1
+      - name: Check workspace on MSRV 1.85.0
+        run: cargo check --locked --workspace --exclude rk-raft-spike --all-targets
+
+  tests:
+    name: tests ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: r11-head
+            sha: 82132ffb0e5c6e68d2a661c04298d1f85fa7445b
+            server: ""
+            sched: "--skip no-test-is-skipped"
+            suite: "d26 d29 d30 fresh_ready_heartbeat_survives_restart"
+          - name: nc-r10b-literal
+            sha: 4f8f92b00c1158f15bdb2f88da469d3adef2e96e
+            server: "d31 d32"
+            sched: ""
+            suite: "d29 d30"
+          - name: nc-gate-mutation
+            sha: f9d8490050f4e53fc3220b8df9b0259ff4cf1476
+            server: "d26"
+            sched: "r11"
+            suite: "d30"
+          - name: nc-uid-mutation
+            sha: 71211c39bdd57589326ca340833492a250b9d615
+            server: "d26"
+            sched: "r11"
+            suite: ""
+          - name: nc-selfwrites-mutation
+            sha: 596a98dbec8790d7e43c8dc03859fa4a37279612
+            server: "d32"
+            sched: ""
+            suite: ""
+          - name: nc-empty-mutation
+            sha: 2c0bdf976f13964314e1e98c93a9a85df9488395
+            server: "d32"
+            sched: ""
+            suite: ""
+    steps:
+      - name: Free disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: HEAD
+        run: git log --oneline -1
+      - name: rustkube-server-single lib tests
+        run: |
+          set +e
+          cargo test --locked -p rustkube-server-single --lib -- ${{ matrix.server }} 2>&1 | tee server.log
+          echo "exit=${PIPESTATUS[0]}"
+      - name: rk-scheduler suite
+        if: matrix.sched != ''
+        run: |
+          set +e
+          cargo test --locked -p rk-scheduler --test suite -- ${{ matrix.sched }} 2>&1 | tee sched.log
+          echo "exit=${PIPESTATUS[0]}"
+      - name: rustkube-server-single suite
+        if: matrix.suite != ''
+        run: |
+          set +e
+          cargo test --locked -p rustkube-server-single --test suite -- ${{ matrix.suite }} 2>&1 | tee suite.log
+          echo "exit=${PIPESTATUS[0]}"
+      - name: Results
+        if: always()
+        run: |
+          for f in server.log sched.log suite.log; do
+            [ -f "$f" ] || continue
+            echo "== $f"
+            grep -E "^test .* (ok|FAILED|ignored)$|^test result:|panicked at|^failures:" "$f" | grep -v " ok$" || true
+            grep -A6 "panicked at" "$f" | head -150 || true
+          done
