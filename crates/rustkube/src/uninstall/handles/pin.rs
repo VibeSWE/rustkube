@@ -46,8 +46,10 @@ enum Target {
     /// A mount layer at a mount point below a root.
     Mount {
         /// The top layer's `O_PATH` descriptor (`None`: a lower layer,
-        /// hidden at plan; verified once it is the visible top).
-        fd: Option<OwnedFd>,
+        /// hidden at plan; verified once it is the visible top). Released
+        /// right before the unmount (R9-3: a held descriptor keeps the
+        /// mount busy).
+        fd: std::cell::RefCell<Option<OwnedFd>>,
         /// Its mount ID.
         mnt: u64,
         /// Its parent mount ID.
@@ -94,7 +96,7 @@ pub enum Op<'a> {
     Rmdir(Duration),
     /// Run this on the verified directory (a cgroup kill).
     InDir(&'a dyn Fn(BorrowedFd<'_>) -> Result<(), String>),
-    /// Lazy-unmount the pinned mount through `/proc/self/fd/<n>`.
+    /// Unmount the pinned mount (R9-3: a plain `umount2`, never lazy).
     Detach,
     /// Replay the CNI `DEL` through the verified journal dir.
     CniDel(&'a dyn Fn(BorrowedFd<'_>) -> Result<(), String>),
@@ -336,13 +338,13 @@ impl Handles {
         let visible =
             mount_now(rfd.as_fd(), rel, name, &ok).map_err(|e| format!("{}: {e}", m.display()))?;
         let fd = match visible {
-            (fd, now) if now == layer.id => Some(fd),
+            (_, fd, now) if now == layer.id => Some(fd),
             _ => None,
         };
         Ok(Pinned {
             path: m.to_path_buf(),
             target: Target::Mount {
-                fd,
+                fd: std::cell::RefCell::new(fd),
                 mnt: layer.id,
                 parent: layer.parent,
                 allowed: ok,
@@ -483,9 +485,15 @@ fn verify_entry(pin: &Pinned, parent: BorrowedFd<'_>, name: &Path) -> Result<(),
 
 impl Handles {
     /// [`Self::act_pinned`] for a mount: still listed with its parent,
-    /// reached only across the mounts the plan pinned, and the visible top
-    /// layer at its mount point; then `umount2(/proc/self/fd/<n>,
-    /// MNT_DETACH)` on the pinned (or the verified) descriptor.
+    /// reached only across the mounts the plan pinned, the visible top
+    /// layer at its mount point, the pinned layer itself, and (R9-3) no
+    /// mount below it left (the plan's own are unmounted first, deepest
+    /// first: one still there was not planned, or was kept). Then every
+    /// descriptor of this run on it is released and it is unmounted with a
+    /// plain `umount2(<its parent>/<name>, UMOUNT_NOFOLLOW)`, never
+    /// `MNT_DETACH`: a mount placed below it meanwhile, or a process using
+    /// it, fails the call (`EBUSY`) and it stays, reported. Afterwards the
+    /// pinned mount must be gone from the table.
     fn detach(&self, pin: &Pinned) -> Result<(), String> {
         let Target::Mount {
             fd,
@@ -501,16 +509,29 @@ impl Handles {
         let (Kind::Dir(rfd, _), Some(name)) = (&root.kind, rel.file_name()) else {
             return Err(format!("{} is no mount below a root", pin.path.display()));
         };
-        let table = std::fs::read_to_string("/proc/self/mountinfo")
-            .map(|t| rows(&t))
-            .map_err(|e| format!("read /proc/self/mountinfo: {e}"))?;
+        let table = mount_rows()?;
         let Some(row) = table.iter().find(|r| r.id == *mnt) else {
             return Ok(());
         };
         if row.parent != *parent || row.point != pin.path {
             return Err(changed(&pin.path, "moved (another parent mount or point)"));
         }
-        let (now, top) = mount_now(rfd.as_fd(), rel, name, allowed)
+        // A layer stacked on the same point is over it, not below it (the
+        // top-layer check reports that one).
+        if let Some(child) = table
+            .iter()
+            .find(|r| r.parent == *mnt && r.point != pin.path)
+        {
+            return Err(changed(
+                &pin.path,
+                &format!(
+                    "has a mount below it that this plan did not unmount ({}, mount {})",
+                    child.point.display(),
+                    child.id
+                ),
+            ));
+        }
+        let (pfd, now, top) = mount_now(rfd.as_fd(), rel, name, allowed)
             .map_err(|e| format!("skipped: {}: {e}", pin.path.display()))?;
         if top != *mnt {
             return Err(changed(
@@ -518,27 +539,56 @@ impl Handles {
                 "is no longer the visible top layer (another mount was placed over it)",
             ));
         }
-        let held = fd.as_ref().unwrap_or(&now);
-        if fd.is_some() && ident(held.as_fd()) != ident(now.as_fd()) {
-            return Err(changed(&pin.path, "was replaced"));
+        {
+            let held = fd.borrow();
+            if held
+                .as_ref()
+                .is_some_and(|h| ident(h.as_fd()) != ident(now.as_fd()))
+            {
+                return Err(changed(&pin.path, "was replaced"));
+            }
         }
-        let through = super::fd_path(held.as_fd());
-        match rustix::mount::unmount(&through, rustix::mount::UnmountFlags::DETACH) {
-            Ok(()) | Err(Errno::NOENT) => Ok(()),
-            Err(e) => Err(format!("umount {}: {e}", pin.path.display())),
+        // R9-3: no descriptor of ours may keep it busy.
+        drop(now);
+        drop(fd.borrow_mut().take());
+        let through = super::fd_path(pfd.as_fd()).join(name);
+        let r = rustix::mount::unmount(&through, rustix::mount::UnmountFlags::NOFOLLOW);
+        if r == Err(Errno::BUSY) {
+            return Err(format!(
+                "kept: {} is busy (a mount below it, or a process using it): not unmounted",
+                pin.path.display()
+            ));
+        }
+        // The table decides: the pinned mount gone is success.
+        let still = mount_rows()?.iter().any(|row| row.id == *mnt);
+        match (r, still) {
+            (_, false) => Ok(()),
+            (Ok(()), true) => Err(format!(
+                "{}: the planned mount {mnt} is still mounted (a mount placed over it after the \
+                 check was unmounted instead): left as it is",
+                pin.path.display()
+            )),
+            (Err(e), true) => Err(format!("umount {}: {e}", pin.path.display())),
         }
     }
 }
 
+/// The current mount table.
+fn mount_rows() -> Result<Vec<Row>, String> {
+    std::fs::read_to_string("/proc/self/mountinfo")
+        .map(|t| rows(&t))
+        .map_err(|e| format!("read /proc/self/mountinfo: {e}"))
+}
+
 /// The mount visible at `rel` (below `root`, last component `name`): its
 /// parent directory resolved without symlinks across only `allowed`
-/// mounts, then the mount point itself; `(fd, its mount ID)`.
+/// mounts, then the mount point itself; `(parent fd, fd, its mount ID)`.
 fn mount_now(
     root: BorrowedFd<'_>,
     rel: &Path,
     name: &std::ffi::OsStr,
     allowed: &[u64],
-) -> Result<(OwnedFd, u64), String> {
+) -> Result<(OwnedFd, OwnedFd, u64), String> {
     let flags = ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS;
     let pfd = rustix::fs::openat2(
         root,
@@ -566,7 +616,7 @@ fn mount_now(
     )
     .map_err(|e| format!("cannot be opened ({e})"))?;
     let id = mnt_id(fd.as_fd()).ok_or("its mount ID cannot be read")?;
-    Ok((fd, id))
+    Ok((pfd, fd, id))
 }
 
 /// A root's own act (its parent held since it was opened): a directory's

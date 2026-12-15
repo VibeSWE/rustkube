@@ -313,4 +313,5 @@ fn r7_6_a_mount_below_a_cgroup_parent_is_neither_walked_nor_acted_on() {
     assert!(still, "a directory below the mount was removed");
 }
 
+mod r10;
 mod r9;
