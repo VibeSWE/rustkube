@@ -348,55 +348,11 @@ pub fn build_catalog(
                 svc.spec.external_name.as_str(),
             )
         } else if svc.spec.cluster_ip == "None" {
-            let mut endpoints = Vec::new();
-            if let Some(svc_slices) =
-                slices_by_svc.get(&(svc.metadata.namespace.as_str(), svc.metadata.name.as_str()))
-            {
-                for slice in svc_slices {
-                    let ep_ports = map_slice_ports(slice);
-                    for ep in slice.endpoints.iter().flatten() {
-                        let ready = ep.conditions.ready.unwrap_or(true);
-                        let hostname = ep
-                            .hostname
-                            .as_deref()
-                            .filter(|h| is_valid_wire_label(h) && h.len() + 1 + svc_fqdn_len <= 253)
-                            .map(str::to_owned);
-                        for raw_addr in ep.addresses.iter().flatten() {
-                            let Ok(ip) = raw_addr.parse::<IpAddr>() else {
-                                continue;
-                            };
-                            // When `hostname` is absent/rejected, `rk-dns-wire`
-                            // synthesizes a dashed IP label; validate the
-                            // effective FQDN length so one oversized endpoint
-                            // never aborts the entire catalog rebuild.
-                            let eff_label_len = hostname
-                                .as_deref()
-                                .map_or_else(|| ip.to_string().len(), str::len);
-                            if eff_label_len == 0
-                                || eff_label_len > 63
-                                || eff_label_len + 1 + svc_fqdn_len > 253
-                            {
-                                crate::log::warn(
-                                    "in-process-dns",
-                                    "skip_unrepresentable_endpoint",
-                                    format!(
-                                        "namespace={} service={} ip={ip}",
-                                        crate::log::quote_value(&svc.metadata.namespace),
-                                        crate::log::quote_value(&svc.metadata.name),
-                                    ),
-                                );
-                                continue;
-                            }
-                            endpoints.push(EndpointRecord {
-                                ip,
-                                hostname: hostname.clone(),
-                                ports: ep_ports.clone(),
-                                ready,
-                            });
-                        }
-                    }
-                }
-            }
+            let endpoints = slices_by_svc
+                .get(&(svc.metadata.namespace.as_str(), svc.metadata.name.as_str()))
+                .map_or_else(Vec::new, |svc_slices| {
+                    collect_headless_endpoints(svc, svc_slices, svc_fqdn_len)
+                });
             ServiceRecord {
                 namespace: svc.metadata.namespace.clone(),
                 name: svc.metadata.name.clone(),
@@ -425,6 +381,58 @@ pub fn build_catalog(
         .build()
         .map_err(|e| err_server(format!("build rk-dns-wire catalog: {e}")))?;
     Ok(Arc::new(catalog))
+}
+
+fn collect_headless_endpoints(
+    svc: &Service,
+    svc_slices: &[&EndpointSlice],
+    svc_fqdn_len: usize,
+) -> Vec<EndpointRecord> {
+    let mut endpoints = Vec::new();
+    for slice in svc_slices {
+        let ep_ports = map_slice_ports(slice);
+        for ep in slice.endpoints.iter().flatten() {
+            let ready = ep.conditions.ready.unwrap_or(true);
+            let hostname = ep
+                .hostname
+                .as_deref()
+                .filter(|h| is_valid_wire_label(h) && h.len() + 1 + svc_fqdn_len <= 253)
+                .map(str::to_owned);
+            for raw_addr in ep.addresses.iter().flatten() {
+                let Ok(ip) = raw_addr.parse::<IpAddr>() else {
+                    continue;
+                };
+                // When `hostname` is absent/rejected, `rk-dns-wire` synthesizes
+                // a dashed IP label; validate the effective FQDN length so one
+                // oversized endpoint never aborts the entire catalog rebuild.
+                let eff_label_len = hostname
+                    .as_deref()
+                    .map_or_else(|| ip.to_string().len(), str::len);
+                if eff_label_len == 0
+                    || eff_label_len > 63
+                    || eff_label_len + 1 + svc_fqdn_len > 253
+                {
+                    crate::log::warn(
+                        "in-process-dns",
+                        "skip_unrepresentable_endpoint",
+                        format!(
+                            "namespace={} service={} ip={ip}",
+                            crate::log::quote_value(&svc.metadata.namespace),
+                            crate::log::quote_value(&svc.metadata.name),
+                        ),
+                    );
+                    continue;
+                }
+                endpoints.push(EndpointRecord {
+                    ip,
+                    hostname: hostname.clone(),
+                    ports: ep_ports.clone(),
+                    ready,
+                });
+            }
+        }
+    }
+    endpoints
 }
 
 /// Running in-process `rk-dns-wire` server + informer catalog syncer handle.

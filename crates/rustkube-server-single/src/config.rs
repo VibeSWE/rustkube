@@ -1343,29 +1343,7 @@ impl ServerConfig {
                 self.cluster_domain
             )));
         }
-        if self.dns_mode == crate::dns::DnsMode::InProcess {
-            let bind = self.effective_in_process_dns_bind();
-            let consumers_need_port_53 = !self.disable_agent || self.agent_join.is_some();
-            let hermetic_loopback_ephemeral =
-                bind.port() == 0 && bind.ip().is_loopback() && self.agent_join.is_none();
-            if consumers_need_port_53
-                && self.cluster_dns.is_none()
-                && bind.port() != 53
-                && !hermetic_loopback_ephemeral
-            {
-                return Err(err_config(
-                    "--in-process-dns-bind must listen on port 53 (or pass --cluster-dns for an external forwarder) when local or joined kubelets consume cluster DNS",
-                ));
-            }
-            if self.agent_join.is_some()
-                && self.effective_cluster_dns_ip().is_loopback()
-                && self.cluster_dns.is_none()
-            {
-                return Err(err_config(
-                    "--dns-mode=in-process with --agent-join requires a non-loopback --in-process-dns-bind or --node-ip reachable by joined workers",
-                ));
-            }
-        }
+        self.validate_in_process_dns()?;
         if self.pod_cidr.prefix > 30 {
             return Err(err_config("--pod-cidr is too small"));
         }
@@ -1505,6 +1483,34 @@ impl ServerConfig {
         }
         if self.event_ttl > MAX_EVENT_TTL {
             return Err(err_config("--event-ttl exceeds maximum supported duration"));
+        }
+        Ok(())
+    }
+
+    fn validate_in_process_dns(&self) -> Result<(), ServerError> {
+        if self.dns_mode != crate::dns::DnsMode::InProcess {
+            return Ok(());
+        }
+        let bind = self.effective_in_process_dns_bind();
+        let consumers_need_port_53 = !self.disable_agent || self.agent_join.is_some();
+        let hermetic_loopback_ephemeral =
+            bind.port() == 0 && bind.ip().is_loopback() && self.agent_join.is_none();
+        if consumers_need_port_53
+            && self.cluster_dns.is_none()
+            && bind.port() != 53
+            && !hermetic_loopback_ephemeral
+        {
+            return Err(err_config(
+                "--in-process-dns-bind must listen on port 53 (or pass --cluster-dns for an external forwarder) when local or joined kubelets consume cluster DNS",
+            ));
+        }
+        if self.agent_join.is_some()
+            && self.effective_cluster_dns_ip().is_loopback()
+            && self.cluster_dns.is_none()
+        {
+            return Err(err_config(
+                "--dns-mode=in-process with --agent-join requires a non-loopback --in-process-dns-bind or --node-ip reachable by joined workers",
+            ));
         }
         Ok(())
     }
