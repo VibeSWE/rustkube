@@ -23,11 +23,19 @@ use rk_mount::rustix::fs::{self, Mode, OFlags};
 
 use crate::error::{ErrorKind, Result, err};
 
+/// Model the permitted old-body outcome of an interrupted directory sync.
+/// Keep a separate copy only for names whose installation failed late.
+#[derive(Debug, Default)]
+struct MemoryStore {
+    visible: BTreeMap<String, Vec<u8>>,
+    before_sync: BTreeMap<String, Option<Vec<u8>>>,
+}
+
 /// A checkpoint directory (or an in-memory stand-in).
 #[derive(Debug)]
 pub struct CheckpointDir {
     dir: Option<OwnedFd>,
-    memory: Mutex<BTreeMap<String, Vec<u8>>>,
+    memory: Mutex<MemoryStore>,
     /// Fault-injection switch (tests): fail every [`Self::store`] call without
     /// modifying the underlying store.
     fail_writes: AtomicBool,
@@ -128,6 +136,7 @@ impl CheckpointDir {
         s.memory
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .visible
             .insert(
                 INVENTORY_FILE.to_owned(),
                 inventory_marker("fresh").into_bytes(),
@@ -138,7 +147,7 @@ impl CheckpointDir {
     fn memory_store(fresh: bool) -> Self {
         Self {
             dir: None,
-            memory: Mutex::new(BTreeMap::new()),
+            memory: Mutex::default(),
             fail_writes: AtomicBool::new(false),
             fail_reads: AtomicU32::new(0),
             write_budget: AtomicU32::new(u32::MAX),
@@ -187,6 +196,29 @@ impl CheckpointDir {
             .late_failure
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some((name.to_owned(), n));
+    }
+
+    /// In-memory tests only. Read the body guaranteed to survive a cut
+    /// that discards installations with a failed directory sync.
+    #[must_use]
+    pub fn synchronized_body(&self, name: &str) -> Option<Vec<u8>> {
+        let m = self.memory.lock().unwrap_or_else(PoisonError::into_inner);
+        match m.before_sync.get(name) {
+            Some(body) => body.clone(),
+            None => m.visible.get(name).cloned(),
+        }
+    }
+
+    /// Restore the last synchronized bodies in the memory double only.
+    pub fn discard_unsynced_memory(&self) {
+        let mut m = self.memory.lock().unwrap_or_else(PoisonError::into_inner);
+        for (name, before) in core::mem::take(&mut m.before_sync) {
+            if let Some(body) = before {
+                m.visible.insert(name, body);
+            } else {
+                m.visible.remove(&name);
+            }
+        }
     }
 
     /// Fault injection (tests): the next `n` reads are [`Loaded::Unreadable`].
@@ -292,7 +324,7 @@ impl CheckpointDir {
         .map_err(|e| err(ErrorKind::Volume, format!("checkpoint dir: {e}")))?;
         Ok(Self {
             dir: Some(fd),
-            memory: Mutex::new(BTreeMap::new()),
+            memory: Mutex::default(),
             fail_writes: AtomicBool::new(false),
             fail_reads: AtomicU32::new(0),
             write_budget: AtomicU32::new(u32::MAX),
@@ -392,7 +424,7 @@ impl CheckpointDir {
         .map_err(|e| err(ErrorKind::Volume, format!("checkpoint dir: {e}")))?;
         Ok(Self {
             dir: Some(fd),
-            memory: Mutex::new(BTreeMap::new()),
+            memory: Mutex::default(),
             fail_writes: AtomicBool::new(false),
             fail_reads: AtomicU32::new(0),
             write_budget: AtomicU32::new(u32::MAX),
@@ -462,6 +494,7 @@ impl CheckpointDir {
                 .memory
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
+                .visible
                 .get(name)
                 .cloned()
                 .map_or(Loaded::Missing, Loaded::Body);
@@ -515,8 +548,10 @@ impl CheckpointDir {
         }
         let Some(dir) = &self.dir else {
             let mut m = self.memory.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(body) = m.remove(name) {
-                m.insert(aside.to_owned(), body);
+            if let Some(body) = m.visible.remove(name) {
+                m.visible.insert(aside.to_owned(), body);
+                m.before_sync.remove(name);
+                m.before_sync.remove(aside);
             }
             return Ok(());
         };
@@ -562,10 +597,8 @@ impl CheckpointDir {
             ));
         }
         let Some(dir) = &self.dir else {
-            self.memory
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(name.to_owned(), body.to_vec());
+            let mut m = self.memory.lock().unwrap_or_else(PoisonError::into_inner);
+            let before = m.visible.insert(name.to_owned(), body.to_vec());
             if strict {
                 let mut fault = self
                     .late_failure
@@ -574,6 +607,7 @@ impl CheckpointDir {
                 if let Some((_, left)) = fault.as_mut().filter(|(target, _)| target == name) {
                     if *left == 0 {
                         *fault = None;
+                        m.before_sync.entry(name.to_owned()).or_insert(before);
                         return Err(err(
                             ErrorKind::Volume,
                             format!("checkpoint {name}: injected sync failure after install"),
@@ -582,6 +616,7 @@ impl CheckpointDir {
                     *left -= 1;
                 }
             }
+            m.before_sync.remove(name);
             return Ok(());
         };
         let io = |e: std::io::Error| err(ErrorKind::Volume, format!("checkpoint {name}: {e}"));

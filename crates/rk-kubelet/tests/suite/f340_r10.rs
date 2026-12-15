@@ -184,7 +184,7 @@ async fn f340_r9_1_sidecar_waits_for_live_sibling() {
     sidecar(Evidence::LiveSibling).await;
 }
 
-fn arm_cut(h: &Harness, name: &str, issued: bool) {
+pub(super) fn arm_cut(h: &Harness, name: &str, issued: bool) {
     if issued {
         h.rt.exit_before_lost_start_replies(name, 1);
         h.rt.list_outage_after_lost_start(10_000);
@@ -200,7 +200,7 @@ fn arm_cut(h: &Harness, name: &str, issued: bool) {
     }
 }
 
-async fn cut(
+pub(super) async fn cut(
     h: &mut Harness,
     store: &Arc<CheckpointDir>,
     uid: &str,
