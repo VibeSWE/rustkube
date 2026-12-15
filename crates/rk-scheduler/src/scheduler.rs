@@ -179,23 +179,40 @@ impl NodeGate {
 /// The namespace of the node Leases ([`SchedulerOptions::renewal_gate`]).
 const NODE_LEASE_NAMESPACE: &str = "kube-node-lease";
 
-/// F-326 r11 (D29-D31): the scheduler-local renewal gate
+/// F-326 r11/r12 (D29-D35): the scheduler-local renewal gate
 /// ([`SchedulerOptions::renewal_gate`]).
 ///
 /// Each scheduler run (a standalone boot, every HA term) builds its own
 /// gate from its OWN initial LISTs, before its first cycle: every Node that
-/// exists then (keyed by `metadata.uid`) is held out of scheduling, with the
-/// `renewTime` its node Lease (`kube-node-lease`, same name; owned by that
-/// Node's UID, or ownerless) has at that moment as the baseline. A held
-/// Node is admitted only once this scheduler itself observes a renewal of
-/// that Lease: a `renewTime` different from the baseline (never compared
-/// with the clock, so an imported or future timestamp releases nothing),
-/// or a Lease created where none existed. A Node status heartbeat releases
-/// nothing, and nothing outside this scheduler does. A Node first seen after
-/// the LISTs (a new UID) is never held; a deleted UID leaves the gate. The
-/// Node of [`SchedulerOptions::held_node`] is not held here: its
-/// [`NodeGate`] opens only once the in-process kubelet registered. Once
-/// released, a Node is scheduled as usual (taints, cordon, Ready).
+/// exists then (keyed by `metadata.uid`) is held, and the `renewTime` of the
+/// same-name node Lease (`kube-node-lease`) in that LIST is the Node's
+/// baseline, whatever the Lease's UID or owner. The Lease LIST's
+/// `resourceVersion` seals a per-name revision filter: an event the LIST
+/// already covers (a buffered initial `Added`, a superseded value) is
+/// dropped before anything else, also for names absent from it (D33).
+///
+/// A held Node is released only when this scheduler observes a RENEWAL of
+/// its Lease: an event of a Lease owned by that Node's UID (or by no Node)
+/// carrying a present `renewTime` that differs from the baseline (D34). A
+/// cleared `renewTime`, a re-created Lease or a new Lease UID with the same
+/// time, an owner repair and a resourceVersion-only edit never qualify;
+/// the present time of a Lease owned by another Node becomes the baseline.
+/// Times are never compared with the clock: an imported or future
+/// timestamp releases nothing, and any change (also backward) counts, as
+/// the node-lifecycle controller treats any `renewTime` change as an
+/// observation. A Node status heartbeat releases nothing, and nothing
+/// outside this scheduler does.
+///
+/// A held Node stays in the scheduling snapshot (its labels and Pods count
+/// for every cluster-wide plugin: inter-Pod affinity, topology spread) but
+/// is no candidate: an unconditional Filter rejection no toleration
+/// bypasses, unresolvable by preemption (D35). Its release wakes the Pods
+/// that rejection parked, even when the Node object is unchanged. A Node
+/// first seen after the LISTs (a new UID) is never held; a deleted UID
+/// leaves the gate. The Node of [`SchedulerOptions::held_node`] is not held
+/// here: its [`NodeGate`] opens only once the in-process kubelet
+/// registered. Once released, a Node is scheduled as usual (taints,
+/// cordon, Ready).
 #[derive(Clone, Debug, Default)]
 pub struct RenewalGateOptions {
     /// The identity this scheduler watches node Leases as (`None`: its own
@@ -203,29 +220,11 @@ pub struct RenewalGateOptions {
     pub lease_identity: Option<rk_client_api::Identity>,
 }
 
-/// A node Lease as the renewal gate saw it: its UID and `renewTime`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct LeaseMark {
-    uid: String,
-    renew: Option<rk_api_meta::MicroTime>,
-}
-
-impl LeaseMark {
-    fn of(lease: &LeaseObject) -> Self {
-        Self {
-            uid: lease.0.metadata.uid.clone(),
-            renew: lease.0.spec.renew_time,
-        }
-    }
-}
-
 /// One Node the renewal gate holds.
 #[derive(Debug)]
 struct RenewalHeld {
     name: String,
-    /// Its node Lease at the initial LIST (`None`: there was none).
-    baseline: Option<LeaseMark>,
-    /// Its latest ACCEPTED object, admitted on release.
+    /// Its latest ACCEPTED object, re-admitted on release.
     last: Option<Arc<NodeObject>>,
 }
 
@@ -236,6 +235,10 @@ struct RenewalGate {
     held: BTreeMap<String, RenewalHeld>,
     /// The held UID of each held Node name.
     uid_of: BTreeMap<String, String>,
+    /// D34: per Lease name, the `renewTime` a renewal must differ from.
+    baseline: BTreeMap<String, rk_api_meta::MicroTime>,
+    /// D33: node Lease revisions, sealed at the Lease LIST.
+    revs: RvTracker,
 }
 
 /// `true` when `lease` is the node Lease of the Node with UID `node_uid`:
@@ -261,13 +264,17 @@ impl RenewalGate {
         held.last
     }
 
-    /// The UID it releases on this Lease version, if any.
-    fn renewed(&self, lease: &LeaseObject) -> Option<String> {
-        let uid = self.uid_of.get(&lease.0.metadata.name)?;
-        let held = self.held.get(uid)?;
-        let now = LeaseMark::of(lease);
-        let renewed = lease_of_node(lease, uid) && held.baseline.as_ref() != Some(&now);
-        renewed.then(|| uid.clone())
+    /// The UID this (revision-admitted) Lease version renews, if any. The
+    /// present time of a Lease owned by another Node becomes the baseline.
+    fn renewed(&mut self, lease: &LeaseObject) -> Option<String> {
+        let name = &lease.0.metadata.name;
+        let uid = self.uid_of.get(name)?;
+        let time = lease.0.spec.renew_time?;
+        if !lease_of_node(lease, uid) {
+            self.baseline.insert(name.clone(), time);
+            return None;
+        }
+        (self.baseline.get(name) != Some(&time)).then(|| uid.clone())
     }
 }
 
@@ -2463,11 +2470,9 @@ impl<K: Clock> SchedulerCore<K> {
             self.evict_node(&m.name);
             return true;
         }
-        if self.renewal_holds(obj) {
-            // r11: held until this scheduler observes a Lease renewal.
-            self.evict_node(&m.name);
-            return true;
-        }
+        // D35: a held Node is admitted too, as no candidate
+        // ([`Self::admit_node`]).
+        self.renewal_note(obj);
         self.admit_node(obj)
     }
 
@@ -2480,82 +2485,98 @@ impl<K: Clock> SchedulerCore<K> {
         }
     }
 
-    /// `true` when the renewal gate holds this version's UID (then kept as
-    /// its latest accepted object). A version of the same name under a new
-    /// UID ends the old UID's hold (a re-created Node is never held).
-    fn renewal_holds(&mut self, obj: &Arc<NodeObject>) -> bool {
+    /// Keeps this accepted version as the latest object of a held UID. A
+    /// version of the same name under a new UID ends the old UID's hold (a
+    /// re-created Node is never held).
+    fn renewal_note(&mut self, obj: &Arc<NodeObject>) {
         let m = &obj.0.metadata;
         let Some(g) = self.renewal.as_mut() else {
-            return false;
+            return;
         };
         if let Some(old) = g.uid_of.get(&m.name).filter(|u| **u != m.uid).cloned() {
             let _replaced = g.release(&old);
         }
-        match g.held.get_mut(&m.uid) {
-            Some(h) => {
-                h.last = Some(Arc::clone(obj));
-                true
-            }
-            None => false,
+        if let Some(h) = g.held.get_mut(&m.uid) {
+            h.last = Some(Arc::clone(obj));
         }
     }
 
-    /// F-326 r11: begins this run's renewal gate
+    /// F-326 r11/r12: begins this run's renewal gate
     /// ([`RenewalGateOptions`]) from its initial LISTs, before the first
     /// cycle: every listed Node (but the [`SchedulerOptions::held_node`]
-    /// one) is held, with its node Lease's `renewTime` in `leases` as the
-    /// baseline. A Node already admitted is evicted (held as last seen).
-    pub fn begin_renewal_gate(&mut self, nodes: &[Arc<NodeObject>], leases: &[Arc<LeaseObject>]) {
+    /// one) is held; each same-name Lease's `renewTime` in `leases` is its
+    /// baseline, and `lease_list_rv` (the `resourceVersion` of that same
+    /// Lease snapshot) seals the Lease revision filter. A Node already
+    /// admitted is re-admitted as held.
+    pub fn begin_renewal_gate(
+        &mut self,
+        nodes: &[Arc<NodeObject>],
+        leases: &[Arc<LeaseObject>],
+        lease_list_rv: &str,
+    ) {
         let exempt = self.held_node.as_ref().map(|g| g.node().to_owned());
         let mut gate = RenewalGate::default();
+        for l in leases {
+            let m = &l.0.metadata;
+            if m.namespace != NODE_LEASE_NAMESPACE {
+                continue;
+            }
+            let _seeded = gate.revs.admit_upsert(&m.name, &m.uid, &m.resource_version);
+            if let Some(t) = l.0.spec.renew_time {
+                gate.baseline.insert(m.name.clone(), t);
+            }
+        }
+        gate.revs.seal(lease_list_rv);
+        let mut admitted = Vec::new();
         for n in nodes {
             let m = &n.0.metadata;
             if exempt.as_deref() == Some(m.name.as_str()) {
                 continue;
             }
-            let baseline = leases
-                .iter()
-                .find(|l| {
-                    l.0.metadata.namespace == NODE_LEASE_NAMESPACE
-                        && l.0.metadata.name == m.name
-                        && lease_of_node(l, &m.uid)
-                })
-                .map(|l| LeaseMark::of(l));
+            if self.nodes.contains_key(&m.name) {
+                admitted.push(Arc::clone(n));
+            }
             gate.uid_of.insert(m.name.clone(), m.uid.clone());
             gate.held.insert(
                 m.uid.clone(),
                 RenewalHeld {
                     name: m.name.clone(),
-                    baseline,
                     last: Some(Arc::clone(n)),
                 },
             );
         }
-        let names: Vec<String> = gate.uid_of.keys().cloned().collect();
         self.renewal = Some(gate);
-        for name in names {
-            self.evict_node(&name);
+        for n in admitted {
+            let _held = self.admit_node(&n);
         }
     }
 
-    /// F-326 r11: applies a node Lease informer event to the renewal gate,
-    /// in the same serialized sequence as Node events: a renewal (a
-    /// `renewTime` other than the baseline, or a Lease created where none
-    /// was) of a held Node's Lease releases it, and its latest accepted
-    /// object is admitted as usual. `true` when a Node was admitted.
+    /// F-326 r11/r12: applies a node Lease informer event to the renewal
+    /// gate, in the same serialized sequence as Node events. An event the
+    /// Lease LIST covers, or older than one applied, is dropped first (D33);
+    /// a renewal of a held Node's Lease (D34) releases it, and its latest
+    /// accepted object is re-admitted as a candidate. `true` when a Node
+    /// was released.
     pub fn on_lease_event(&mut self, event: &InformerEvent<LeaseObject>) -> bool {
+        let Some(g) = self.renewal.as_mut() else {
+            return false;
+        };
         let lease = match event {
             InformerEvent::Added(l)
             | InformerEvent::Resync(l)
             | InformerEvent::Modified { new: l, .. } => l,
-            InformerEvent::Deleted(_) => return false,
+            InformerEvent::Deleted(l) => {
+                let m = &l.0.metadata;
+                let _gone = g.revs.admit_delete(&m.name, &m.uid, &m.resource_version);
+                return false;
+            }
         };
-        if lease.0.metadata.namespace != NODE_LEASE_NAMESPACE {
+        let m = &lease.0.metadata;
+        if m.namespace != NODE_LEASE_NAMESPACE
+            || !g.revs.admit_upsert(&m.name, &m.uid, &m.resource_version)
+        {
             return false;
         }
-        let Some(g) = self.renewal.as_mut() else {
-            return false;
-        };
         let Some(uid) = g.renewed(lease) else {
             return false;
         };
@@ -2595,7 +2616,13 @@ impl<K: Clock> SchedulerCore<K> {
     /// Admits (or updates) an accepted Node in the scheduling snapshot.
     fn admit_node(&mut self, obj: &Arc<NodeObject>) -> bool {
         let m = &obj.0.metadata;
-        let input = node_to_input(&obj.0);
+        let mut input = node_to_input(&obj.0);
+        // D35: a Node the renewal gate holds counts for every cluster-wide
+        // plugin but is no candidate.
+        input.held = self
+            .renewal
+            .as_ref()
+            .is_some_and(|g| g.held.contains_key(&m.uid));
         if self.nodes.get(&m.name) == Some(&input) {
             // Status heartbeat (conditions, images, ...) that leaves
             // every scheduling input unchanged: the snapshot (and the
@@ -5147,9 +5174,15 @@ fn seed_core<K: Clock>(
     core.seed_namespaces(&ns_snap.list_all(), ns_snap.last_resource_version());
     let node_snap = node_inf.lister().snapshot();
     if let Some(l) = lease_inf {
-        // F-326 r11: this run's renewal gate, from its own initial LISTs,
+        // F-326 r11/r12: this run's renewal gate, from its own initial
+        // LISTs (one Lease snapshot: its objects and its resourceVersion),
         // before the Nodes are seeded and before the first cycle.
-        core.begin_renewal_gate(&node_snap.list_all(), &l.lister().snapshot().list_all());
+        let leases = l.lister().snapshot();
+        core.begin_renewal_gate(
+            &node_snap.list_all(),
+            &leases.list_all(),
+            leases.last_resource_version(),
+        );
     }
     core.seed_nodes(&node_snap.list_all(), node_snap.last_resource_version());
     if let Some(i) = spread_inf {
