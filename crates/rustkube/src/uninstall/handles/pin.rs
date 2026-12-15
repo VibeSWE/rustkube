@@ -258,6 +258,7 @@ impl Handles {
                 Step::RemoveTree(p) | Step::RemoveCgroup(p) | Step::KillCgroup(p) => {
                     Some(self.pin_entry(p, false))
                 }
+                Step::RemoveFile(p) if is_alias(&layout.bin, p) => Some(self.pin_alias(p)),
                 Step::RemoveFile(p) => Some(self.pin_entry(p, *p == script)),
                 Step::Unmount(m) => Some(
                     mounts
@@ -328,6 +329,40 @@ impl Handles {
             kind,
             marker,
         }))
+    }
+
+    /// F-324 R9-5: pins the alias `path` only as the very entry the scan
+    /// found ours ([`Handles::record_alias`]: device, inode and, for a
+    /// symlink, its target); an alias the scan did not find ours, or one
+    /// replaced since (before this pin), is not removed.
+    fn pin_alias(&self, path: &Path) -> Result<Pinned, String> {
+        let Some(found) = self.alias(path) else {
+            return Err(format!(
+                "skipped: {} was not found to be RustKube's by this uninstall's scan: not \
+                 removed",
+                path.display()
+            ));
+        };
+        let pinned = self.pin_entry(path, false)?;
+        let same = match &pinned.target {
+            Target::Entry { id, kind, .. } => {
+                id.dev == found.dev
+                    && id.ino == found.ino
+                    && match kind {
+                        EntryKind::Symlink(t) => found.link.as_ref() == Some(t),
+                        EntryKind::File => found.link.is_none(),
+                        EntryKind::Dir => false,
+                    }
+            }
+            _ => false,
+        };
+        if !same {
+            return Err(changed(
+                path,
+                "was replaced (it is not the alias the scan found)",
+            ));
+        }
+        Ok(pinned)
     }
 
     /// Pins mount layer `layer` at `m`: its parent must be the root's
@@ -453,6 +488,16 @@ impl Handles {
                 f(child.as_fd())
             }
             (EntryKind::File | EntryKind::Symlink(_), Op::RemoveTree | Op::Unlink) => {
+                // R9-5: the entry is checked once more through the pinned
+                // parent right before the unlink. `unlinkat` itself still
+                // looks the name up: an entry swapped in between this check
+                // and that call (a POSIX limit; only root can do it here)
+                // is the residual recorded as disputed with the r10 ruling.
+                let now = rustix::fs::statat(pfd.as_fd(), name, AtFlags::SYMLINK_NOFOLLOW)
+                    .map_err(|e| changed(&pin.path, &format!("cannot be read ({e})")))?;
+                if now.st_dev != id.dev || now.st_ino != id.ino {
+                    return Err(changed(&pin.path, "was replaced"));
+                }
                 super::unlink(pfd.as_fd(), name.as_os_str(), &pin.path)
             }
             (EntryKind::Dir, Op::Unlink) => Err(format!(
@@ -693,6 +738,15 @@ fn rmdir_retry(
     }
 }
 
+/// `path` is one of [`super::super::BIN_ALIASES`] next to `bin`.
+fn is_alias(bin: &Path, path: &Path) -> bool {
+    path.parent() == bin.parent()
+        && path
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|n| super::super::BIN_ALIASES.contains(&n))
+}
+
 /// The record names of attachment `a` (deleting, committed, pending).
 fn record_names(a: &CniAttachment) -> Vec<OsString> {
     let j = rk_cni::ResultJournal::new(Path::new("/"));
@@ -797,7 +851,10 @@ fn verify_records(
             }
             (Some(_), None) => return Err(changed(at, &format!("lost a CNI record ({shown})"))),
             (Some(w), Some(n)) if w.id != n.id => {
-                return Err(changed(at, &format!("holds a replaced CNI record ({shown})")));
+                return Err(changed(
+                    at,
+                    &format!("holds a replaced CNI record ({shown})"),
+                ));
             }
             (Some(w), Some(n)) if w.bytes != n.bytes => {
                 return Err(changed(

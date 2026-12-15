@@ -5,9 +5,9 @@
 
 use std::path::{Path, PathBuf};
 
-use super::super::super::Step;
+use super::super::super::{Layout, Step, exec, scan};
 use super::r9::{mnt_at, mounted};
-use super::{act, as_root, bind, open, touch, unbind};
+use super::{act, as_root, bind, mountinfo, open, touch, unbind};
 
 /// Unmounts whatever is still mounted at `points` (deepest first, every
 /// layer).
@@ -118,4 +118,77 @@ fn r9_3_an_overmounted_planned_child_keeps_its_parent() {
         n.display()
     );
     assert!(r.iter().all(Result::is_err), "{r:?}");
+}
+
+/// An installed binary `<tmp>/bin/rustkube` with its `rustkube-rt` hard
+/// link, found ours by the scan through fresh handles; the layout and the
+/// handles.
+fn hard_linked_alias(tmp: &Path) -> (PathBuf, PathBuf, Layout, super::Handles) {
+    let d = tmp.join("bin");
+    let bin = d.join("rustkube");
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(&bin, b"\x7fELF rustkube").unwrap();
+    let alias = d.join("rustkube-rt");
+    std::fs::hard_link(&bin, &alias).unwrap();
+    let h = open(&[&d]);
+    assert!(scan::our_aliases(&h, &bin).contains(&alias));
+    let layout = Layout {
+        bin,
+        ..Layout::default()
+    };
+    (d, alias, layout, h)
+}
+
+/// The removal of `alias` pinned and run through `h`.
+fn remove_alias(h: &super::Handles, layout: &Layout, alias: &Path) -> Vec<Result<(), String>> {
+    let steps = [Step::RemoveFile(alias.to_path_buf())];
+    let pins = h.pin_plan(layout, &steps, &mountinfo());
+    exec::execute(h, &pins, layout, &steps, &mut Vec::<u8>::new(), true)
+}
+
+/// F-324 R9-5 proof hint: the `rustkube-rt` hard link found ours by the
+/// scan is replaced, BEFORE the pin, by an unrelated regular file renamed
+/// onto it: its removal is skipped and reported, and the file's bytes stay.
+/// On the r9 head the pin takes the unrelated file and removes it.
+#[test]
+fn r9_5_an_alias_replaced_before_the_pin_is_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (d, alias, layout, h) = hard_linked_alias(tmp.path());
+    let other = d.join("unrelated");
+    std::fs::write(&other, b"someone else's file").unwrap();
+    std::fs::rename(&other, &alias).unwrap();
+    let r = remove_alias(&h, &layout, &alias);
+    let kept = std::fs::read(&alias).ok();
+    assert!(
+        kept.as_deref() == Some(&b"someone else's file"[..]),
+        "R9-5 DEFECT: an unrelated file renamed onto the alias after the scan, before the pin, \
+         was removed as the alias (now {kept:?}; result {r:?})"
+    );
+    let e = r.into_iter().next().unwrap().unwrap_err();
+    assert!(e.starts_with("skipped:"), "{e}");
+}
+
+/// F-324 R9-5: the same replacement AFTER the pin is kept too, and an
+/// unchanged alias is removed (the binary stays).
+#[test]
+fn r9_5_an_alias_replaced_after_the_pin_is_kept_an_unchanged_one_removed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (d, alias, layout, h) = hard_linked_alias(tmp.path());
+    let steps = [Step::RemoveFile(alias.clone())];
+    let pins = h.pin_plan(&layout, &steps, &mountinfo());
+    let other = d.join("unrelated");
+    std::fs::write(&other, b"someone else's file").unwrap();
+    std::fs::rename(&other, &alias).unwrap();
+    let r = exec::execute(&h, &pins, &layout, &steps, &mut Vec::<u8>::new(), true);
+    assert_eq!(
+        std::fs::read(&alias).ok().as_deref(),
+        Some(&b"someone else's file"[..]),
+        "{r:?}"
+    );
+    assert!(r.iter().all(Result::is_err), "{r:?}");
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, alias, layout, h) = hard_linked_alias(tmp.path());
+    assert_eq!(remove_alias(&h, &layout, &alias), [Ok(())]);
+    assert!(alias.symlink_metadata().is_err());
+    assert!(layout.bin.is_file());
 }
