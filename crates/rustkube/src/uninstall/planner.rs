@@ -400,13 +400,12 @@ impl Layout {
     }
 
     /// F-324 R9-2: every installed executable path of the removed roles:
-    /// [`Self::bin`], each [`BIN_ALIASES`] name next to it, and
-    /// [`Self::exes`] (deduplicated, in that order).
+    /// [`Self::bin`] and [`Self::exes`]. Real aliases already match by
+    /// executable identity. Never follow candidate alias names here:
+    /// an independent utility or a link to it confers no ownership.
     #[must_use]
     pub fn all_exes(&self) -> Vec<PathBuf> {
-        let dir = self.bin.parent().unwrap_or_else(|| Path::new("/"));
         let mut out = vec![self.bin.clone()];
-        out.extend(BIN_ALIASES.iter().map(|a| dir.join(a)));
         out.extend(self.exes.iter().cloned());
         let mut seen = std::collections::BTreeSet::new();
         out.retain(|p| seen.insert(p.clone()));

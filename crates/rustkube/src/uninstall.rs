@@ -642,7 +642,23 @@ pub fn resolve_host(
         &read_file,
         &crate::colocation::Host,
         warnings,
-    )
+    )?;
+    // A symlink here would select an arbitrary executable by inode,
+    // possibly a shared interpreter. A missing executable still matches
+    // the kernel's deleted path for detached processes.
+    for bin in layout.all_exes() {
+        match bin.symlink_metadata() {
+            Ok(m) if m.is_file() => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => {
+                return Err(format!(
+                    "{}: cannot establish a regular installed executable: nothing was changed",
+                    bin.display()
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// F-324 R10-2: an unreadable voter may force the fixed plan, but
@@ -737,7 +753,7 @@ pub fn resolve_roles(
     }
     if dual {
         fixed_layout(layout, &roles, read, probe, warnings)?;
-        layout.exes = unit_exes(layout, &roles, read);
+        layout.exes = unit_exes(layout, &roles)?;
         return Ok(());
     }
     // The server: its unit's config, else (no unit) the default config file.
@@ -789,52 +805,49 @@ pub fn resolve_roles(
             theirs.display()
         ));
     }
-    layout.exes = unit_exes(layout, &roles, read);
+    layout.exes = unit_exes(layout, &roles)?;
     Ok(())
 }
 
-/// F-324 R9-2: the program each present unit of `layout.units` runs (its
-/// last `ExecStart=`'s first word, without systemd's `@-:+!` prefixes;
-/// absolute paths only): with the binary and its aliases, the executables
-/// whose processes block removal ([`Layout::all_exes`]).
-fn unit_exes(
-    layout: &Layout,
-    roles: &crate::hostroles::Roles,
-    read: &dyn Fn(&Path) -> std::io::Result<String>,
-) -> Vec<PathBuf> {
+/// F-324 R10-1: only direct invocations of the role's command establish
+/// a dedicated executable. An interpreter, wrapper, systemd prefix or
+/// expansion cannot establish ownership of all processes of that program.
+/// A nonstandard filename must be explicitly identified by `--bin`.
+fn unit_exes(layout: &Layout, roles: &crate::hostroles::Roles) -> Result<Vec<PathBuf>, String> {
+    use crate::service::{AGENT_RT_UNIT, AGENT_UNIT, SERVER_UNIT};
     let mut out = Vec::new();
-    for u in roles
-        .units
-        .iter()
-        .filter(|u| u.present() && layout.units.contains(&u.name))
-    {
-        let settings = match u.name.as_str() {
-            crate::service::SERVER_UNIT => roles.server.clone(),
-            crate::service::AGENT_UNIT => roles.agent.clone(),
-            _ => u.fragment.as_ref().and_then(|f| {
-                let texts: std::io::Result<Vec<String>> = core::iter::once(f)
-                    .chain(&u.dropins)
-                    .map(|p| read(p.as_path()))
-                    .collect();
-                texts.ok().map(|t| crate::hostroles::unit_settings(&t))
-            }),
-        };
-        let program = settings
-            .and_then(|s| s.exec_start)
-            .and_then(|e| {
-                e.split_whitespace()
-                    .next()
-                    .map(|w| w.trim_start_matches(['@', '-', ':', '+', '!']).to_owned())
-            })
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute());
-        if let Some(p) = program {
-            if !out.contains(&p) {
-                out.push(p);
-            }
+    for (name, command, settings) in [
+        (SERVER_UNIT, "server", &roles.server),
+        (AGENT_UNIT, "agent", &roles.agent),
+        (AGENT_RT_UNIT, "__anchor", &roles.runtime),
+    ] {
+        if !layout.units.iter().any(|u| u == name) {
+            continue;
+        }
+        let Some(settings) = settings else { continue };
+        let mut words = settings
+            .exec_start
+            .as_deref()
+            .unwrap_or_default()
+            .split_whitespace();
+        let word = words.next().unwrap_or_default();
+        let path = Path::new(word);
+        if words.next() != Some(command)
+            || !crate::service::unit_safe(word)
+            || !crate::service::is_normal_abs_path(word)
+            || (path != layout.bin && path.file_name().is_none_or(|n| n != "rustkube"))
+        {
+            return Err(format!(
+                "{name}: cannot identify a dedicated RustKube executable for `{command}`: \
+                 restore the generated unit or identify its RustKube binary with --bin. \
+                 No processes were signalled and nothing was changed"
+            ));
+        }
+        if !out.iter().any(|p: &PathBuf| p == path) {
+            out.push(path.to_path_buf());
         }
     }
-    out
+    Ok(out)
 }
 
 /// F-324 R6-1: whether each role `(server, agent)` shows any sign of being

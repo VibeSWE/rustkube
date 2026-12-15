@@ -329,7 +329,7 @@ fn r9_2_the_gate_needs_positive_proof_of_inactivity() {
 }
 
 /// F-324 R9-2: every installed executable is matched: the binary, each
-/// alias next to it, and the programs the removed units run, read from
+/// proven alias by identity, and the programs the removed units run, read from
 /// their units (the worker's own binary on a dual-role host).
 #[test]
 fn r9_2_every_installed_executable_is_matched() {
@@ -373,7 +373,7 @@ fn r9_2_every_installed_executable_is_matched() {
     );
     for a in BIN_ALIASES {
         assert!(
-            all.contains(&Path::new(crate::service::DEFAULT_BIN).with_file_name(a)),
+            !all.contains(&Path::new(crate::service::DEFAULT_BIN).with_file_name(a)),
             "{a}"
         );
     }

@@ -82,3 +82,74 @@ fn r10_2_unreadable_worker_or_unknown_manager_refuses_plain_all() {
         );
     }
 }
+
+#[test]
+fn r10_1_aliases_do_not_claim_unrelated_processes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path().join("bin");
+    std::fs::create_dir(&d).unwrap();
+    let other = tmp.path().join("other");
+    let bin = d.join("rustkube");
+    let alias = d.join("rustkube-rt");
+    let unrelated = d.join("rustkube-launch");
+    let independent = d.join("rustkube-anchor");
+    for p in [&bin, &other, &independent] {
+        std::fs::copy("/bin/cat", p).unwrap();
+    }
+    std::os::unix::fs::symlink(&other, &unrelated).unwrap();
+    std::fs::hard_link(&bin, &alias).unwrap();
+    let h = handles::Handles::open(std::slice::from_ref(&d), &mountinfo()).unwrap();
+    assert_eq!(scan::our_aliases(&h, &bin), [alias.clone()]);
+    let layout = Layout {
+        bin,
+        ..Layout::default()
+    };
+    // No signals. Each private child exits by itself on EOF.
+    for (path, ours) in [(other, false), (independent, false), (alias, true)] {
+        let mut child = std::process::Command::new(path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let found = scan::stray_pids(&layout.all_exes(), &[]).contains(&child.id());
+        assert!(child.wait().unwrap().success());
+        assert_eq!(
+            found, ours,
+            "R10-1 DEFECT: wrong process ownership for alias"
+        );
+    }
+}
+
+#[test]
+fn r10_1_wrappers_are_not_dedicated_role_executables() {
+    for cmd in [
+        "/bin/sh -c something",
+        "/usr/bin/env server",
+        "/bin/sh server",
+    ] {
+        let mut units = dual_units(VOTER_WORDS);
+        units.1.insert(
+            Path::new(service::DEFAULT_UNIT_DIR).join(service::SERVER_UNIT),
+            format!("[Service]\nExecStart={cmd}\n"),
+        );
+        let (r, _) = resolved(Role::All, false, Ok(units));
+        assert!(
+            r.is_err(),
+            "R10-1 DEFECT: accepted wrapper {cmd} for process selection"
+        );
+    }
+}
+
+#[test]
+fn deleted_installed_worker_still_matches() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("rustkube");
+    std::fs::copy("/bin/cat", &path).unwrap();
+    let mut child = std::process::Command::new(&path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let found = scan::stray_pids(&[path], &[]).contains(&child.id());
+    assert!(child.wait().unwrap().success());
+    assert!(found);
+}
