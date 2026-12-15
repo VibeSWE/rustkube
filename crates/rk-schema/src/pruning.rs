@@ -31,6 +31,17 @@
 //! `PruneDefaults` when a schema is served ([`CompiledSchema::prune_defaults`])
 //! or compared with the old object (`schemaHasUnprunedDefaults`), and the
 //! `requirePrunedDefaults` check of default admission.
+//!
+//! F-320 audit2 R7-1: these upstream transitions apply to CRD defaults and to
+//! request bodies ([`PruneMode::Request`]). Bytes that are already persisted
+//! are never pruned harder than rc16 pruned them ([`PruneMode::Stored`]): rc16
+//! kept the whole value of an `additionalProperties: true` key, and of an
+//! `additionalProperties: false` key under preserve-unknown-fields, where
+//! upstream prunes it against a nil schema. A write keeps such a stored
+//! value while the request leaves it unchanged
+//! ([`CompiledSchema::ratchet_stored`]). Objects that upstream stored (a K3s
+//! import) were already pruned upstream's way, so they read the same in
+//! both modes.
 
 use rk_dyndoc::{DynDoc, DynNode, NodeId};
 
@@ -39,6 +50,19 @@ use crate::error::{SchemaError, SchemaErrorKind, schema_err};
 
 /// Maximum in-memory pruning nesting depth.
 const MAX_PRUNE_DEPTH: usize = 128;
+
+/// Which pruning a value gets (F-320 audit2 R7-1).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum PruneMode {
+    /// Upstream `pruning.Prune`: CRD defaults and request bodies.
+    #[default]
+    Request,
+    /// Already persisted bytes (reads, conversions, subresource splices):
+    /// the value of a key that upstream prunes against the nil schema of a
+    /// boolean `additionalProperties` is kept whole, as rc16 kept it, when
+    /// that is `true`, or `false` under preserve-unknown-fields.
+    Stored,
+}
 
 /// The arguments of the upstream recursion at one value.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -81,10 +105,13 @@ const fn is_meta_field(key: &str) -> bool {
 
 /// The state of the value under object key `key`, or `None` when the key is
 /// deleted (`algorithm.go:68-95` for `prune`, `:125-139` for `skipPrune`).
+/// [`PruneMode::Stored`] keeps a boolean `additionalProperties` value whole
+/// where [`PruneMode::Request`] prunes it against nil.
 pub(crate) fn field_state(
     schema: &CompiledSchema,
     state: PruneState,
     key: &str,
+    mode: PruneMode,
 ) -> Option<PruneState> {
     let (node, is_root, skip) = match state {
         PruneState::Keep => return Some(PruneState::Keep),
@@ -105,7 +132,11 @@ pub(crate) fn field_state(
     }
     match sn.additional_props {
         AdditionalPropsCompiled::Schema(child) => Some(PruneState::at(child, false)),
+        AdditionalPropsCompiled::AllowedAny if mode == PruneMode::Stored => Some(PruneState::Keep),
         AdditionalPropsCompiled::AllowedAny => Some(PruneState::Nil { quiet: false }),
+        AdditionalPropsCompiled::Forbidden if skip && mode == PruneMode::Stored => {
+            Some(PruneState::Keep)
+        }
         AdditionalPropsCompiled::Forbidden => Some(PruneState::Nil { quiet: true }),
         AdditionalPropsCompiled::None => skip.then_some(PruneState::Keep),
     }
@@ -143,6 +174,27 @@ impl CompiledSchema {
         self.prune_doc_at(self.root(), self.crd_root, src)
     }
 
+    /// [`Self::prune_doc`] for already persisted bytes ([`PruneMode::Stored`],
+    /// F-320 audit2 R7-1): never prunes harder than rc16 did.
+    ///
+    /// # Errors
+    /// Nesting deeper than the safety bound, or an arena failure.
+    pub fn prune_stored(&self, src: &DynDoc) -> Result<DynDoc, SchemaError> {
+        self.prune_doc_in(self.root(), self.crd_root, src, PruneMode::Stored)
+    }
+
+    /// Whether [`PruneMode::Stored`] can keep anything [`PruneMode::Request`]
+    /// removes: some node has a boolean `additionalProperties`.
+    #[must_use]
+    pub fn has_stored_relaxation(&self) -> bool {
+        self.nodes.iter().any(|n| {
+            matches!(
+                n.additional_props,
+                AdditionalPropsCompiled::AllowedAny | AdditionalPropsCompiled::Forbidden
+            )
+        })
+    }
+
     /// Upstream `pruning.Prune(src, s, isResourceRoot)` for the schema node
     /// `schema_id`, on a copy.
     ///
@@ -163,9 +215,20 @@ impl CompiledSchema {
         is_root: bool,
         src: &DynDoc,
     ) -> Result<DynDoc, SchemaError> {
+        self.prune_doc_in(schema_id, is_root, src, PruneMode::Request)
+    }
+
+    fn prune_doc_in(
+        &self,
+        schema_id: SchemaNodeId,
+        is_root: bool,
+        src: &DynDoc,
+        mode: PruneMode,
+    ) -> Result<DynDoc, SchemaError> {
         let mut out = DynDoc::null();
         let state = PruneState::at(schema_id, is_root);
-        let new_root = prune_node_into(self, src, src.root(), state, &mut out, 0)?;
+        let ctx = PruneCtx { schema: self, mode };
+        let new_root = prune_node_into(ctx, src, src.root(), state, &mut out, 0)?;
         out.set_at_path("", new_root).map_err(|e| {
             schema_err(
                 SchemaErrorKind::ArenaOverflow,
@@ -177,8 +240,15 @@ impl CompiledSchema {
     }
 }
 
+/// The schema and mode of one in-memory pruning.
+#[derive(Copy, Clone)]
+struct PruneCtx<'s> {
+    schema: &'s CompiledSchema,
+    mode: PruneMode,
+}
+
 fn prune_node_into(
-    schema: &CompiledSchema,
+    ctx: PruneCtx<'_>,
     src: &DynDoc,
     src_id: NodeId,
     state: PruneState,
@@ -224,11 +294,11 @@ fn prune_node_into(
         DynNode::Float(f) => dst.alloc_float(f).map_err(map_arena),
         DynNode::String(_) => dst.alloc_str(val.as_str().unwrap_or("")).map_err(map_arena),
         DynNode::Array(_) => {
-            let elem_state = item_state(schema, state);
+            let elem_state = item_state(ctx.schema, state);
             let mut elems = Vec::with_capacity(val.len());
             for elem in val.array_iter() {
                 elems.push(prune_node_into(
-                    schema,
+                    ctx,
                     src,
                     elem.node_id(),
                     elem_state,
@@ -241,9 +311,9 @@ fn prune_node_into(
         DynNode::Object(_) => {
             let mut entries: Vec<(&str, NodeId)> = Vec::with_capacity(val.len());
             for (k, child) in val.object_entries() {
-                if let Some(child_state) = field_state(schema, state, k) {
+                if let Some(child_state) = field_state(ctx.schema, state, k, ctx.mode) {
                     let child_id =
-                        prune_node_into(schema, src, child.node_id(), child_state, dst, depth + 1)?;
+                        prune_node_into(ctx, src, child.node_id(), child_state, dst, depth + 1)?;
                     entries.push((k, child_id));
                 }
             }
