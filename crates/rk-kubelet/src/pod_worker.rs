@@ -4805,14 +4805,16 @@ impl<E: KubeletEnv> Worker<E> {
                 .max(observed_init_progress(&pod, groups));
         }
         for (i, c) in pod.spec.init_containers.iter().enumerate() {
-            // The listed incarnation (or the decision on it); a container
-            // the runtime lost is [`Self::start_lost_init`]'s.
+            // The effective attempt of a listed container (F340-R5-7: a
+            // newer durable record outranks an older listed one; the
+            // decision on it); a container the runtime lost is
+            // [`Self::start_lost_init`]'s.
             let eff = self.effective(groups, &c.name);
-            let listed = groups.get(&c.name).and_then(|g| g.current.as_ref());
-            let cur = if eff.decided {
+            let listed = groups.contains_key(&c.name);
+            let cur = if eff.decided || listed {
                 eff.current.as_ref()
             } else {
-                listed
+                None
             };
             let previously_initialized = self.st.initialized || i < self.st.init_progress;
             if is_sidecar(c) {
@@ -5036,11 +5038,22 @@ impl<E: KubeletEnv> Worker<E> {
     }
 
     /// F340-R5-7 (coordinator r6 (B)): the one effective-attempt selector
-    /// for container `name`. The journal's attempt when the runtime holds no
-    /// incarnation of it, or only an older one (the journal never goes back
-    /// to an older attempt: a partial removal, a stale snapshot); the
-    /// journal's decision on the listed attempt ([`Self::decided`]); else
-    /// the runtime's current incarnation.
+    /// for container `name`, used alike for scheduling, rendering and the
+    /// phase: the newest applicable attempt, durable or listed, with the
+    /// attempt before it as `lastState`.
+    ///
+    /// * The journal's decision on the listed attempt ([`Self::decided`]).
+    /// * The journal's attempt when the runtime lists no incarnation of the
+    ///   container, or only a strictly older one (a partial removal, a
+    ///   stale snapshot: the journal never goes back) — unless it is a
+    ///   published hint or a held seed, which never outrank a runtime
+    ///   record. The newer of its real `last` and the older listed exit is
+    ///   the attempt before it.
+    /// * Else the runtime's current incarnation.
+    ///
+    /// Only a runtime record, a durable real exit or a decision renders as
+    /// observed; a recovery guess, a held seed and a hint render from the
+    /// published status (upstream's missing-container fold).
     fn effective(&self, groups: &HashMap<String, Incarnations>, name: &str) -> Effective {
         let inc = groups.get(name).cloned().unwrap_or_default();
         let listed = Effective {
@@ -5061,23 +5074,29 @@ impl<E: KubeletEnv> Worker<E> {
                 renderable: true,
             };
         }
-        if inc
-            .current
-            .as_ref()
-            .is_some_and(|x| x.attempt >= e.current.attempt)
-        {
+        let rt = inc.current.as_ref();
+        if rt.is_some_and(|x| x.attempt >= e.current.attempt || e.hint || e.held) {
             return listed;
+        }
+        let mut previous = e
+            .last
+            .as_ref()
+            .filter(|l| !l.synthetic)
+            .and_then(|_| e.last_info(&self.uid));
+        if let Some(x) = rt.filter(|x| x.state == ContainerRunState::Exited) {
+            if previous.as_ref().is_none_or(|p| x.attempt > p.attempt) {
+                previous = Some(x.clone());
+            }
         }
         Effective {
             current: Some(e.info(&self.uid)),
-            previous: e
-                .last
-                .as_ref()
-                .filter(|l| !l.synthetic)
-                .and_then(|_| e.last_info(&self.uid)),
+            previous,
             from_journal: true,
             decided: false,
-            renderable: e.current.phase == Phase::Exited && !quiet_attempt(&e.current) && !e.held,
+            renderable: e.current.phase == Phase::Exited
+                && !quiet_attempt(&e.current)
+                && !e.held
+                && !e.hint,
         }
     }
 
@@ -5469,6 +5488,8 @@ impl<E: KubeletEnv> Worker<E> {
                 // :2642), and the runtime's own record of the attempt
                 // replaces it.
                 e.current.synthetic = e.current.phase == Phase::Exited;
+                // F340-R5-7: a hint, never outranking a runtime record.
+                e.hint = true;
                 e
             };
             journal.insert(ps.name.clone(), e);
@@ -6922,13 +6943,19 @@ impl<E: KubeletEnv> Worker<E> {
         terminating: bool,
     ) -> ContainerView {
         let mut inc = groups.get(&c.name).cloned().unwrap_or_default();
-        if let Effective {
-            current: Some(d),
-            decided: true,
-            ..
-        } = self.effective(groups, &c.name)
-        {
-            inc.current = Some(d);
+        // F340-R4-4 / R5-7: the effective attempt ([`Self::effective`]) —
+        // the decision on the listed attempt, or a durably observed real
+        // exit newer than anything listed (with the attempt before it as
+        // `lastState`) — renders as observed, so a delayed publication
+        // converges on the result the scheduler acts on. Anything else
+        // renders from the runtime listing, and a container it no longer
+        // lists from its published status (upstream's 137 fold).
+        let eff = self.effective(groups, &c.name);
+        if eff.renderable && (eff.decided || eff.from_journal) {
+            inc.current = eff.current;
+            if !eff.decided {
+                inc.previous = eff.previous;
+            }
         }
         // F-340 rule 1: rendering is keyed on runtime evidence. A container
         // the runtime does not list is reported from its previous API status
@@ -6941,18 +6968,6 @@ impl<E: KubeletEnv> Worker<E> {
         let (current_carried, mut last_state_carried) = (None, None);
         let (quiet_current, mut quiet_previous) = (false, false);
         if let Some(e) = self.st.journal.get(&c.name) {
-            // F340-R4-4: a durably observed real exit (never a recovery
-            // guess, never a held seed) of an attempt the runtime no longer
-            // lists renders as observed, so a delayed publication converges
-            // on the terminal result; a truly unknown loss keeps upstream's
-            // 137 rendering from the published status.
-            if inc.current.is_none()
-                && e.current.phase == Phase::Exited
-                && !quiet_attempt(&e.current)
-                && !e.held
-            {
-                inc.current = Some(e.info(&self.uid));
-            }
             let rt_attempt = inc.current.as_ref().map(|x| x.attempt);
             if inc.previous.is_none()
                 && rt_attempt == Some(e.current.attempt)
@@ -7257,8 +7272,23 @@ impl<E: KubeletEnv> Worker<E> {
             // nothing (retried).
             self.persist_journal()?;
         }
-        let unobserved =
-            |name: &str| !observed && listing.as_ref().is_none_or(|l| l.contains_key(name));
+        // F340-R5-7: a container whose effective attempt is a durable real
+        // exit newer than anything listed is observed (rendered from the
+        // journal), never restored from its pre-adoption API status.
+        let journal_rendered: HashSet<String> = listing.as_ref().map_or_else(HashSet::new, |l| {
+            l.keys()
+                .filter(|n| {
+                    let e = self.effective(l, n);
+                    e.from_journal && e.renderable && !e.decided
+                })
+                .cloned()
+                .collect()
+        });
+        let unobserved = |name: &str| {
+            !observed
+                && listing.as_ref().is_none_or(|l| l.contains_key(name))
+                && !journal_rendered.contains(name)
+        };
         let pod = Arc::clone(&self.pod);
         let mut input = PodStatusInput {
             sandbox_ready: self.st.sandbox_ready_since.is_some() && !terminating,
