@@ -1349,6 +1349,9 @@ struct RtState {
     /// Remaining `start_container` calls per container name that start the
     /// container but then lose the reply (F-119).
     lose_start_replies: HashMap<String, u32>,
+    /// F340-R4-12: an Unknown container (by id) exits with this code on
+    /// its stop, before the stop returns.
+    unknown_stop_exits: HashMap<String, i32>,
     /// F-340: like `lose_start_replies`, and the container already exited
     /// (its script's code) when the reply is lost.
     exit_before_lost_start_replies: HashMap<String, u32>,
@@ -1509,6 +1512,31 @@ fn user_namespace_unsupported() -> crate::error::Error {
 }
 
 impl RtInner {
+    /// [`FakeRuntime::resolve_unknown`].
+    fn resolve_unknown(&self, id: &str, code: i32) {
+        let now = self.now_ns();
+        let mut st = lock(&self.state);
+        let held = st.hold_log_drain.contains(id);
+        let unknown = st.unknown_log_drain.contains(id);
+        let Some(c) = st.containers.get_mut(id) else {
+            return;
+        };
+        if c.info.state != ContainerRunState::Unknown {
+            return;
+        }
+        c.info.state = ContainerRunState::Exited;
+        c.info.logs_drained = if unknown { None } else { Some(!held) };
+        c.info.exit = Some(ContainerExit {
+            code,
+            signal: 0,
+            reason: if code == 0 { "Completed" } else { "Error" }.to_owned(),
+            finished_ns: now,
+        });
+        let (uid, name, attempt) = (c.info.pod_uid.clone(), c.info.name.clone(), c.info.attempt);
+        RtInner::op(&mut st, format!("exited {name}#{attempt} code={code}"));
+        RtInner::emit(&st, &uid, id, RuntimeEventKind::ContainerExited);
+    }
+
     fn now_ns(&self) -> u64 {
         system_time_ns(self.clock.now())
     }
@@ -1598,6 +1626,7 @@ impl FakeRuntime {
                     devcg_refusals: HashMap::new(),
                     device_cgroup: None,
                     lose_start_replies: HashMap::new(),
+                    unknown_stop_exits: HashMap::new(),
                     exit_before_lost_start_replies: HashMap::new(),
                     exit_after_start_replies: HashMap::new(),
                     list_outage_after_lost_start: 0,
@@ -2514,27 +2543,16 @@ impl FakeRuntime {
     /// Resolves an [`ContainerRunState::Unknown`] container `id` to a
     /// definite exit with `code`.
     pub fn resolve_unknown(&self, id: &str, code: i32) {
-        let now = self.inner.now_ns();
-        let mut st = lock(&self.inner.state);
-        let held = st.hold_log_drain.contains(id);
-        let unknown = st.unknown_log_drain.contains(id);
-        let Some(c) = st.containers.get_mut(id) else {
-            return;
-        };
-        if c.info.state != ContainerRunState::Unknown {
-            return;
-        }
-        c.info.state = ContainerRunState::Exited;
-        c.info.logs_drained = if unknown { None } else { Some(!held) };
-        c.info.exit = Some(ContainerExit {
-            code,
-            signal: 0,
-            reason: if code == 0 { "Completed" } else { "Error" }.to_owned(),
-            finished_ns: now,
-        });
-        let (uid, name, attempt) = (c.info.pod_uid.clone(), c.info.name.clone(), c.info.attempt);
-        RtInner::op(&mut st, format!("exited {name}#{attempt} code={code}"));
-        RtInner::emit(&st, &uid, id, RuntimeEventKind::ContainerExited);
+        self.inner.resolve_unknown(id, code);
+    }
+
+    /// F340-R4-12: when the kubelet stops [`ContainerRunState::Unknown`]
+    /// container `id`, it exits with `code` at once (the stop returns after
+    /// the exit is recorded): a clean exit seen right after the stop.
+    pub fn exit_unknown_on_stop(&self, id: &str, code: i32) {
+        lock(&self.inner.state)
+            .unknown_stop_exits
+            .insert(id.to_owned(), code);
     }
     fn arm_exit(&self, id: &str, script: &ContainerScript, attempt: u32) -> Option<JoinHandle<()>> {
         let after = script.exit_after?;
@@ -3114,6 +3132,11 @@ impl PodRuntime for FakeRuntime {
                 if c.info.state == ContainerRunState::Unknown {
                     let op = format!("stop_unknown {}#{}", c.info.name, c.info.attempt);
                     RtInner::op(&mut st, op);
+                    let exit = st.unknown_stop_exits.remove(&id);
+                    drop(st);
+                    if let Some(code) = exit {
+                        inner.resolve_unknown(&id, code);
+                    }
                     return Ok(());
                 }
                 if c.info.state == ContainerRunState::Exited && st.reject_stop_exited {

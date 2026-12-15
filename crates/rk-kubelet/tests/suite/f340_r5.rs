@@ -551,6 +551,11 @@ async fn f340_r4_5_a_lost_start_listing_keeps_a_siblings_exit() {
         },
     )
     .await;
+    // The power cut: nothing written from here on is durable (a graceful
+    // shutdown would let the blocked sync finish and write its status).
+    store.set_fail_writes(true);
+    h.kubelet.shutdown().await;
+    store.set_fail_writes(false);
     h.images.delay_pulls("registry.local/c:1.0", Duration::ZERO);
     reboot(&mut h, None).await;
     wait_until("b restarted", Duration::from_secs(120), || {
@@ -684,7 +689,8 @@ fn rule(action: &str, code: i32) -> v1::ContainerRestartRule {
 }
 
 /// F340-R4-12: an `OnFailure` pod's regular init container overridden to
-/// `Never` turns CRI-unknown; on the stop it exits 0 at once. Upstream
+/// `Never` turns CRI-unknown; on the stop it exits 0 at once (before the
+/// stop returns). Upstream
 /// counts the unknown init as failed (kuberuntime_container.go:1244-1262):
 /// the app never starts and the pod fails — also with a `Restart` rule for
 /// code 1 (no exit code is fabricated for the rule).
@@ -708,12 +714,14 @@ async fn f340_r4_12_an_unknown_never_init_never_authorizes_the_app() {
         })
         .await;
         let id = h.containers_named(&uid, "setup")[0].id.clone();
+        // CRI shows it unknown at the sync, and exited 0 at once on the
+        // stop, before any relist (the audit's proof).
+        h.rt.exit_unknown_on_stop(&id, 0);
         h.rt.set_unknown(&id);
         wait_until("unknown setup stopped", Duration::from_secs(60), || {
             !h.ops_matching("stop_unknown setup#0").is_empty()
         })
         .await;
-        h.rt.resolve_unknown(&id, 0);
         wait_until("pod failed", Duration::from_secs(120), || {
             h.pod("init").is_some_and(|p| p.status.phase == "Failed")
         })
