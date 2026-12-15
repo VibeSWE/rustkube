@@ -1,0 +1,170 @@
+# f326-proof: release-binary NEG/POS pair for F-326 (adopt an imported K3s worker Node) + kind v1.37.3 oracle (D26 values).
+# Cases: .github/f326-proof/f326.sh. Evidence only, never qualifying.
+name: f326-proof
+on:
+  push:
+    branches: ["t3/f326-proof-gha*"]
+permissions:
+  contents: read
+concurrency:
+  group: f326-proof-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [neg, pos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+      - uses: actions/checkout@v4
+        with:
+          path: wf
+      - name: Params
+        id: p
+        run: |
+          set -euo pipefail
+          . wf/.github/f326-proof/params.env; S=${{ matrix.side }}; S=${S^^}; c=${S}_COMMIT; [[ "${!c}" =~ ^[0-9a-f]{40}$ ]] || { echo "${c} not a 40-hex commit"; exit 1; }
+          . wf/.github/f326-proof/params.env
+          S=${{ matrix.side }}; S=${S^^}
+          c=${S}_COMMIT; h=${S}_SHA256
+          { echo "commit=${!c}"; echo "sha=${!h}"; echo "rustc=$RC_RUSTC"; echo "gcc=$RC_GCC"; } >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.p.outputs.commit }}
+          path: src
+      - name: RC toolchain (as root, CARGO_HOME=/root/.cargo, pinned GCC 13 revision)
+        run: |
+          set -euo pipefail
+          G='${{ steps.p.outputs.gcc }}'
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list; sudo apt-get update -qq || true   # a third-party repo 403 must not skip the pin
+          sudo apt-get install -y -qq protobuf-compiler gcc-13=$G gcc-13-x86-64-linux-gnu=$G libgcc-13-dev=$G >/dev/null
+          for p in gcc-13 gcc-13-x86-64-linux-gnu libgcc-13-dev; do got=$(dpkg-query -W -f='${Version}' $p); [ "$got" = "$G" ] || { echo "GCC pin not applied: $p $got"; exit 1; }; done; echo "GCC pin OK $G"
+          curl -sSf https://sh.rustup.rs | sudo -H sh -s -- -y -q --profile minimal --default-toolchain '${{ steps.p.outputs.rustc }}'
+      - name: Release build (rustkube, --locked, clean env)
+        run: |
+          set -euo pipefail
+          cd src; [ "$(git rev-parse HEAD)" = "${{ steps.p.outputs.commit }}" ]
+          sudo -H env -i HOME=/root PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            CARGO_INCREMENTAL=0 cargo build --locked --release -p rustkube --bin rustkube
+          mkdir -p ../kit; cp target/release/rustkube ../kit/rustkube
+          got=$(sha256sum ../kit/rustkube | cut -c1-64); want='${{ steps.p.outputs.sha }}'
+          echo "### ${{ matrix.side }}: ${{ steps.p.outputs.commit }} -> $got" >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$want" ] && [ "$got" != "$want" ]; then echo "NOT REPRODUCIBLE: built $got, want $want"; exit 1; fi
+          echo "$got  rustkube" > ../kit/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rk-f326-${{ matrix.side }}
+          path: kit
+          retention-days: 7
+  proof:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [neg, pos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: wf
+      - uses: actions/download-artifact@v4
+        with:
+          name: rk-f326-${{ matrix.side }}
+          path: dl
+      - name: Stage bytes, docker off
+        run: |
+          set -euo pipefail
+          (cd dl && sha256sum -c SHA256SUMS)
+          sudo install -d -m 0755 /opt/rkf326/bin; sudo install -m 0755 dl/rustkube /opt/rkf326/bin/
+          for a in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do sudo ln -sfn rustkube /opt/rkf326/bin/$a; done
+          sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
+      - name: F-326 cases (root)
+        run: |
+          set +e -uo pipefail
+          sudo bash wf/.github/f326-proof/f326.sh /opt/rkf326/bin ${{ matrix.side }} "$PWD/out"
+          rc=$?; sudo chown -R "$(id -u)" out 2>/dev/null
+          { echo "### ${{ matrix.side }} rc=$rc"; cat out/cases.txt 2>/dev/null; } >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: f326-proof-${{ matrix.side }}
+          path: out
+          retention-days: 14
+  oracle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: wf
+      - name: D26 reference on upstream v1.37.3 (kind)
+        run: |
+          set +e -uo pipefail
+          sudo bash wf/.github/f326-proof/f326.sh /nonexistent kind "$PWD/out"
+          rc=$?; sudo chown -R "$(id -u)" out 2>/dev/null
+          { echo "### kind rc=$rc"; cat out/cases.txt 2>/dev/null; } >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: f326-proof-kind
+          path: out
+          retention-days: 14
+  verdict:
+    needs: [proof, oracle]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: f326-proof-*
+          path: res
+      - name: NEG vs POS per ledger id (+ D26 values vs kind)
+        run: |
+          set -uo pipefail
+          python3 -I - res <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import sys
+          r = sys.argv[1]
+          def cases(side):
+              d = {}
+              try:
+                  for l in open(f"{r}/f326-proof-{side}/cases.txt", errors="replace"):
+                      f = l.split(None, 4)
+                      if len(f) >= 3 and f[0] == "CASE":
+                          d[f[1]] = (f[2], f[3] if len(f) > 3 and f[3].startswith("[") else "")
+              except OSError:
+                  pass
+              return d
+          def vals(side):
+              d = {}
+              try:
+                  for l in open(f"{r}/f326-proof-{side}/values.txt", errors="replace"):
+                      f = l.split(None, 2)
+                      if len(f) == 3 and f[0] == "VAL":
+                          d[f[1]] = f[2].strip()
+              except OSError:
+                  pass
+              return d
+          n, p = cases("neg"), cases("pos")
+          print("| case | ledger id | NEG | POS | pair |\n|---|---|---|---|---|")
+          bad = 0
+          for c in sorted(set(n) | set(p)):
+              a, b = n.get(c, ("-", ""))[0], p.get(c, ("-", ""))[0]
+              tag = p.get(c, n.get(c, ("", "")))[1] or "-"
+              if "INFO" in (a, b):
+                  print(f"| {c} | {tag} | {a} | {b} | INFO |"); continue
+              v = "PROVEN" if b == "PASS" and a != "PASS" else ("NOT DISCRIMINATING" if b == "PASS" else "POS " + b)
+              bad += b != "PASS"
+              print(f"| {c} | {tag} | {a} | {b} | {v} |")
+          pv, kv = vals("pos"), vals("kind")
+          print("\n| D26 value | POS | kind v1.37.3 |\n|---|---|---|")
+          for k in ("d26_taint_unreachable", "d26_pod_bound"):
+              print(f"| {k} | {pv.get(k, '-')} | {kv.get(k, '-')} |")
+          sys.exit(1 if bad or not p else 0)
+          PY
