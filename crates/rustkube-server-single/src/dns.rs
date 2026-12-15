@@ -154,6 +154,7 @@ fn is_valid_wire_label(label: &str) -> bool {
 
 /// Collects local host interface IPv4 and IPv6 addresses on Linux so wildcard
 /// `:53` listeners never forward recursively to secondary local interfaces.
+#[cfg(unix)]
 fn local_host_ips() -> Vec<IpAddr> {
     let mut ips = Vec::new();
     #[cfg(target_os = "linux")]
@@ -197,10 +198,6 @@ fn local_host_ips() -> Vec<IpAddr> {
     ips
 }
 
-/// Parses upstream DNS resolver addresses from `resolv_conf` (or
-/// `/etc/resolv.conf`), excluding unspecified addresses and any local address
-/// that would recurse back onto `bind_addr` (while keeping remote external
-/// resolvers when binding wildcard `0.0.0.0:53` / `[::]:53`).
 #[cfg(unix)]
 fn canonical_ip(ip: IpAddr) -> IpAddr {
     match ip {
@@ -209,6 +206,11 @@ fn canonical_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// Parses upstream DNS resolver addresses from `resolv_conf` (or
+/// `/etc/resolv.conf`), excluding unspecified addresses and any local address
+/// that would recurse back onto `bind_addr` (while keeping remote external
+/// resolvers when binding wildcard `0.0.0.0:53` / `[::]:53`).
+#[cfg(unix)]
 fn load_upstream_resolvers(
     resolv_conf: Option<&std::path::Path>,
     bind_addr: SocketAddr,
