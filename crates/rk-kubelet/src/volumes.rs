@@ -6436,3 +6436,91 @@ mod shutdown_release_tests {
         assert!(stdout.contains("1 passed"), "child ran the test: {stdout}");
     }
 }
+
+#[cfg(test)]
+mod pr52_token_expiry_negctl {
+    use super::*;
+
+    /// PR52-D1-TOKEN-EXPIRY-OVERFLOW (F-332): a CSIDriver tokenRequest with
+    /// `expirationSeconds: i64::MAX` whose token response carries no
+    /// `expirationTimestamp` gets the saturated fallback expiry (`now`, so
+    /// an immediate refresh) instead of panicking on `SystemTime +
+    /// Duration` in `ensure_token`. API validation caps expirationSeconds
+    /// at 2^32 s, which cannot overflow; the unvalidated fake API server
+    /// drives the kubelet path from the CSIDriver directly.
+    #[tokio::test]
+    async fn csi_token_request_huge_expiration_without_server_timestamp() {
+        use rk_api_storage::{CSIDriver, CSIDriverSpec, TokenRequest as CsiTokenRequest};
+        use rk_client_api::Identity;
+
+        use crate::api::Typed;
+        use crate::fake::FakeApiServer;
+
+        let api = FakeApiServer::new(Arc::new(crate::SystemClock));
+        api.omit_token_expiration(true);
+        let ctx = RequestContext::new(Identity::new("system:node:n1"));
+        let mut drv = CSIDriver::default();
+        drv.metadata.name = "huge.csi.example.com".to_owned();
+        drv.spec = CSIDriverSpec {
+            attach_required: Some(false),
+            token_requests: vec![CsiTokenRequest {
+                audience: "vault".to_owned(),
+                expiration_seconds: Some(i64::MAX),
+            }],
+            ..CSIDriverSpec::default()
+        };
+        api.create_typed(&ctx, &Typed(drv), &CreateOptions::default())
+            .await
+            .expect("driver");
+        let mut pvc = v1::PersistentVolumeClaim::default();
+        pvc.metadata.name = "claim-1".to_owned();
+        pvc.metadata.namespace = "default".to_owned();
+        pvc.spec.volume_name = "pv-1".to_owned();
+        pvc.status.phase = "Bound".to_owned();
+        let pvc = api
+            .create_typed(&ctx, &Typed(pvc), &CreateOptions::default())
+            .await
+            .expect("pvc");
+        let mut pv = v1::PersistentVolume::default();
+        pv.metadata.name = "pv-1".to_owned();
+        pv.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+        pv.spec.claim_ref = Some(Box::new(v1::ObjectReference {
+            namespace: "default".to_owned(),
+            name: "claim-1".to_owned(),
+            uid: pvc.0.metadata.uid.clone(),
+            ..v1::ObjectReference::default()
+        }));
+        pv.spec.persistent_volume_source.csi = Some(Box::new(v1::CSIPersistentVolumeSource {
+            driver: "huge.csi.example.com".to_owned(),
+            volume_handle: "handle-1".to_owned(),
+            ..v1::CSIPersistentVolumeSource::default()
+        }));
+        api.create_typed(&ctx, &Typed(pv), &CreateOptions::default())
+            .await
+            .expect("pv");
+        let mut p = v1::Pod::default();
+        p.metadata.name = "csi-pod".to_owned();
+        p.metadata.namespace = "default".to_owned();
+        p.metadata.uid = "pod-uid-1".to_owned();
+        p.spec.service_account_name = "sa".to_owned();
+        p.spec.volumes = vec![v1::Volume {
+            name: "data".to_owned(),
+            volume_source: v1::VolumeSource {
+                persistent_volume_claim: Some(Box::new(v1::PersistentVolumeClaimVolumeSource {
+                    claim_name: "claim-1".to_owned(),
+                    read_only: false,
+                })),
+                ..v1::VolumeSource::default()
+            },
+        }];
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let src = Box::pin(fetch_volume_sources_with(&api, &ctx, &p, None, now, true))
+            .await
+            .expect("volume sources");
+        assert_eq!(
+            src.next_token_refresh(),
+            Some(now),
+            "the i64::MAX fallback expiry saturates at now (refresh at once)"
+        );
+    }
+}
