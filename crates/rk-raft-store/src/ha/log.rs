@@ -56,8 +56,14 @@ const _: () = assert!(core::mem::size_of::<HaEntry>() <= 64);
 
 impl HaEntry {
     /// Encodes a state-machine entry.
+    #[allow(clippy::needless_pass_by_value)]
     pub fn store(term: u64, index: u64, kind: EntryKind) -> Result<Self, CodecError> {
-        let raw = LogEntry { term, index, kind }.encode_to_vec()?;
+        Self::store_ref(term, index, &kind)
+    }
+
+    /// Encodes a state-machine entry by reference without consuming `kind`.
+    pub(crate) fn store_ref(term: u64, index: u64, kind: &EntryKind) -> Result<Self, CodecError> {
+        let raw = LogEntry::encode_parts_to_vec(term, index, kind)?;
         Ok(HaEntry {
             term,
             index,

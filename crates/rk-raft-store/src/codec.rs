@@ -199,18 +199,27 @@ impl LogEntry {
     }
 
     fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), CodecError> {
+        Self::encode_parts_body(self.term, self.index, &self.kind, out)
+    }
+
+    fn encode_parts_body(
+        term: u64,
+        index: u64,
+        kind: &EntryKind,
+        out: &mut Vec<u8>,
+    ) -> Result<(), CodecError> {
         out.extend_from_slice(&ENTRY_MAGIC);
         out.push(ENTRY_VERSION);
-        out.push(match &self.kind {
+        out.push(match kind {
             EntryKind::Noop => TAG_NOOP,
             EntryKind::Put(_) => TAG_PUT,
             EntryKind::Delete { .. } => TAG_DELETE,
             EntryKind::Compact { .. } => TAG_COMPACT,
             EntryKind::Batch { .. } => TAG_BATCH,
         });
-        put_u64(out, self.term);
-        put_u64(out, self.index);
-        match &self.kind {
+        put_u64(out, term);
+        put_u64(out, index);
+        match kind {
             EntryKind::Noop => {}
             EntryKind::Put(p) => put_put(out, p)?,
             EntryKind::Delete { key, mod_rev } => {
@@ -239,10 +248,10 @@ impl LogEntry {
         Ok(())
     }
 
-    /// Encoded length in bytes.
+    /// Encoded length in bytes for `kind`.
     #[must_use]
-    pub fn encoded_len(&self) -> usize {
-        let body = match &self.kind {
+    pub(crate) fn encoded_len_for_kind(kind: &EntryKind) -> usize {
+        let body = match kind {
             EntryKind::Noop => 0,
             EntryKind::Put(p) => put_len(p),
             EntryKind::Delete { key, .. } => 4 + key.len() + 8,
@@ -260,12 +269,31 @@ impl LogEntry {
         ENTRY_HEADER_LEN + body + CRC_LEN
     }
 
+    /// Encoded length in bytes.
+    #[must_use]
+    pub fn encoded_len(&self) -> usize {
+        Self::encoded_len_for_kind(&self.kind)
+    }
+
+    /// Encodes `(term, index, kind)` into a fresh buffer sized exactly to its encoded
+    /// length without taking ownership of `kind`.
+    pub(crate) fn encode_parts_to_vec(
+        term: u64,
+        index: u64,
+        kind: &EntryKind,
+    ) -> Result<Vec<u8>, CodecError> {
+        let mut out = Vec::with_capacity(Self::encoded_len_for_kind(kind));
+        Self::encode_parts_body(term, index, kind, &mut out)?;
+        let crc = crc32c(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        Ok(out)
+    }
+
     /// Encodes into a fresh buffer sized exactly to [`Self::encoded_len`]: one
     /// allocation, no growth copies.
+    #[cfg(test)]
     pub(crate) fn encode_to_vec(&self) -> Result<Vec<u8>, CodecError> {
-        let mut out = Vec::with_capacity(self.encoded_len());
-        self.encode_into(&mut out)?;
-        Ok(out)
+        Self::encode_parts_to_vec(self.term, self.index, &self.kind)
     }
 
     /// Decodes and fully validates one entry. Never panics; values are copied out of

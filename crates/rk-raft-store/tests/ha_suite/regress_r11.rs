@@ -93,8 +93,18 @@ fn p1_1_uncommitted_promote_adopted_on_append_prevents_election_deadlock() {
             force: false,
         },
     ));
-    // Cut 1 -> 2 the instant 2 has durably persisted `promote_index` (its `AppendResp` is
-    // already on the wire or we keep 2 -> 1 open while dropping 1 -> 2!).
+    // Cut 1 -> 2 the instant 2 has received/appended `promote_index` (before 2 persists
+    // and replies to 1, so 1 cannot have sent a commit update to 2 yet), then let both 2
+    // and 3 finish persisting `promote_index`.
+    assert!(
+        c.run_until(1_000, |c| {
+            c.replica(2).unwrap().node().log().last_index() >= promote_index
+        }),
+        "2 never received PromoteLearner(3)\n    {}",
+        c.describe()
+    );
+    // Drop all future messages FROM 1 TO 2 so 2 NEVER learns that `promote_index` committed.
+    c.nodes.get_mut(&2).unwrap().cut_from.insert(1);
     assert!(
         c.run_until(1_000, |c| {
             let p2 = c.replica(2).unwrap().node().persisted();
@@ -104,8 +114,6 @@ fn p1_1_uncommitted_promote_adopted_on_append_prevents_election_deadlock() {
         "2 and 3 never persisted PromoteLearner(3)\n    {}",
         c.describe()
     );
-    // Drop all future messages FROM 1 TO 2 so 2 NEVER learns that `promote_index` committed.
-    c.nodes.get_mut(&2).unwrap().cut_from.insert(1);
     assert!(
         c.replica(2).unwrap().node().commit() < promote_index,
         "2 already received commit before cut: commit={} promote={promote_index}",

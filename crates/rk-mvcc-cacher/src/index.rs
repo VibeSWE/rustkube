@@ -8,6 +8,8 @@
 //! label selectors over the SoA columns and returns entries from the *same*
 //! consistent snapshot revision.
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 use rk_meta_soa::{HotMetaTable, LabelSelector, ObjectMeta, SymbolTable};
 use rk_store_api::KvEntry;
@@ -26,11 +28,6 @@ use crate::btree::Tree;
 /// interned symbol / removed row while dead symbols stay bounded.
 pub(crate) const SWEEP_EVERY: usize = 1024;
 
-/// Labels extracted for one committed mutation, computed by
-/// [`SecondaryIndex::prepare`] *before* any store state is mutated so a panicking
-/// user [`LabelExtractor`] can never leave history, snapshot and index out of step.
-pub(crate) type Prepared = Option<Vec<(String, String)>>;
-
 /// Extracts `(key, value)` labels from an opaque canonical value buffer.
 pub trait LabelExtractor: Send + Sync + 'static {
     /// Append the object's labels to `out` (which is cleared by the caller).
@@ -43,6 +40,47 @@ where
 {
     fn extract(&self, value: &[u8], out: &mut Vec<(String, String)>) {
         self(value, out);
+    }
+}
+
+impl LabelExtractor for Arc<dyn LabelExtractor> {
+    fn extract(&self, value: &[u8], out: &mut Vec<(String, String)>) {
+        (**self).extract(value, out);
+    }
+}
+
+/// Shareable configuration for the optional `rk-meta-soa` secondary label index.
+#[derive(Clone)]
+pub struct SecondaryIndexConfig {
+    /// Resource prefixes to index.
+    pub specs: Vec<IndexSpec>,
+    /// Label extractor applied to values under indexed prefixes.
+    pub extractor: Arc<dyn LabelExtractor>,
+}
+
+impl SecondaryIndexConfig {
+    /// Build a shareable secondary-index configuration.
+    pub fn new(specs: Vec<IndexSpec>, extractor: impl LabelExtractor) -> Self {
+        Self {
+            specs,
+            extractor: Arc::new(extractor),
+        }
+    }
+}
+
+impl PartialEq for SecondaryIndexConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.specs == other.specs && Arc::ptr_eq(&self.extractor, &other.extractor)
+    }
+}
+
+impl Eq for SecondaryIndexConfig {}
+
+impl std::fmt::Debug for SecondaryIndexConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecondaryIndexConfig")
+            .field("specs", &self.specs)
+            .finish_non_exhaustive()
     }
 }
 
@@ -159,24 +197,41 @@ impl SecondaryIndex {
         self.syms.len()
     }
 
-    /// Run the user [`LabelExtractor`] for a pending mutation of `key`. Pure with
-    /// respect to the index; must be called *before* mutating any store state.
-    pub(crate) fn prepare(&self, key: &[u8], cur: Option<&KvEntry>) -> Prepared {
-        let e = cur?;
-        self.locate(key)?;
-        let mut labels = Vec::new();
-        self.extractor.extract(&e.value, &mut labels);
-        Some(labels)
+    /// Run the user [`LabelExtractor`] for a pending mutation of `key` into a
+    /// caller-owned reusable `out` buffer (which is cleared before extraction).
+    /// Returns `true` when `key` is indexed and `cur` is `Some` (so `out` holds the
+    /// extracted labels). Pure with respect to the index; must be called *before*
+    /// mutating any store state.
+    pub(crate) fn prepare_into(
+        &self,
+        key: &[u8],
+        cur: Option<&KvEntry>,
+        out: &mut Vec<(String, String)>,
+    ) -> bool {
+        out.clear();
+        let Some(e) = cur else {
+            return false;
+        };
+        if self.locate(key).is_none() {
+            return false;
+        }
+        self.extractor.extract(&e.value, out);
+        true
     }
 
-    /// Apply one committed mutation of `key` (`cur = None` for deletes) with the
-    /// labels computed by [`Self::prepare`]. Runs no user code and allocates no
-    /// intermediate `Vec<(&str, &str)>` slice.
-    pub(crate) fn apply(&mut self, key: &[u8], cur: Option<&KvEntry>, prepared: Prepared) {
+    /// Apply one committed mutation of `key` (`cur = None` for deletes) using a
+    /// pre-extracted label slice from [`Self::prepare_into`]. Runs no user code and
+    /// allocates no intermediate `Vec`.
+    pub(crate) fn apply_slice(
+        &mut self,
+        key: &[u8],
+        cur: Option<&KvEntry>,
+        labels: Option<&[(String, String)]>,
+    ) {
         let Some((gvk, ns, name)) = self.locate(key) else {
             return;
         };
-        match (cur, prepared) {
+        match (cur, labels) {
             (Some(e), Some(owned)) => {
                 let meta = ObjectMeta {
                     gvk,

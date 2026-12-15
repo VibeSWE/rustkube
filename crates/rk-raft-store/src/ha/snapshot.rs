@@ -1345,6 +1345,93 @@ impl BuiltSnapshot {
             None => RunOutcome::Superseded,
         }))
     }
+
+    /// Stages `.tmp` creation, full file write, and `sync_all()` completely outside
+    /// `ckpts`'s mutex when `stager` is available, acquiring `ckpts` only for the brief
+    /// owner check and final atomic `rename` + `sync_dir` + pruning.
+    pub(crate) fn publish_unlocked<C: CheckpointStore>(
+        self,
+        ckpts: &std::sync::Mutex<C>,
+        stager: Option<&dyn crate::checkpoint::CheckpointStager>,
+    ) -> Result<SnapshotRun> {
+        let Some(stager) = stager else {
+            let mut guard = ckpts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return self.publish(&mut *guard);
+        };
+        if self.transfer_only {
+            let bound = ckpts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .bound_owner();
+            if bound != self.owner {
+                return Err(foreign_store());
+            }
+            return Ok(SnapshotRun(RunOutcome::Encoded {
+                blob: Arc::new(self.blob),
+                owner: self.owner,
+            }));
+        }
+        // Quick preflight before writing `.tmp` (no I/O under the mutex).
+        {
+            let bound = ckpts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .bound_owner();
+            if bound != self.owner {
+                return Err(foreign_store());
+            }
+        }
+        if self.blob.index < self.gate.load(Ordering::Acquire) {
+            return Ok(SnapshotRun(RunOutcome::Superseded));
+        }
+        if raw_flags(&self.blob.bytes).is_ok_and(authoritative_without_lineage) {
+            return Err(lineage_free_authoritative());
+        }
+        // Heavy I/O (`.tmp` create, write, `sync_all`) runs completely lock-free!
+        let staged = stager
+            .stage(self.blob.index, &self.blob.bytes)
+            .map_err(|e| io_err("stage snapshot", e))?;
+        let index = self.blob.index;
+        let info = self.info;
+        // Free the compressed buffer before taking the commit lock.
+        drop(self.blob);
+        let published = {
+            let mut store = ckpts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if store.bound_owner() != self.owner {
+                drop(staged);
+                return Err(foreign_store());
+            }
+            if index < self.gate.load(Ordering::Acquire) {
+                drop(staged);
+                None
+            } else {
+                store
+                    .commit_staged(staged)
+                    .map_err(|e| io_err("publish snapshot", e))?;
+                self.gate.fetch_max(index, Ordering::AcqRel);
+                if let Ok(all) = store.list() {
+                    for old in all {
+                        if old < index && !self.keep.contains(&old) {
+                            drop(store.remove(old));
+                        }
+                    }
+                }
+                Some(())
+            }
+        };
+        Ok(SnapshotRun(match published {
+            Some(()) => RunOutcome::Published {
+                info,
+                floor: self.floor,
+                owner: self.owner,
+            },
+            None => RunOutcome::Superseded,
+        }))
+    }
 }
 
 /// Publishes `blob` (unless superseded) and removes every snapshot strictly older
@@ -1366,6 +1453,69 @@ pub(crate) fn publish_blob(
     }
     store
         .publish(blob.index, &blob.bytes)
+        .map_err(|e| io_err("publish snapshot", e))?;
+    gate.fetch_max(blob.index, Ordering::AcqRel);
+    if let Ok(all) = store.list() {
+        for old in all {
+            if old < blob.index && !keep.contains(&old) {
+                drop(store.remove(old));
+            }
+        }
+    }
+    Ok(Some(()))
+}
+
+/// Lock-free-staging variant of [`publish_blob`]: when `stager` is available, writes and
+/// `sync_all()`s the `.tmp` file completely outside `ckpts`'s mutex, locking `ckpts` only
+/// for the owner check and atomic `commit_staged` + prune.
+pub(crate) fn publish_blob_unlocked<C: CheckpointStore>(
+    ckpts: &std::sync::Mutex<C>,
+    stager: Option<&dyn crate::checkpoint::CheckpointStager>,
+    gate: &AtomicU64,
+    owner: u64,
+    blob: &SnapshotBlob,
+    keep: &[u64],
+) -> Result<Option<()>> {
+    let Some(stager) = stager else {
+        let mut store = ckpts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if store.bound_owner() != owner {
+            return Err(foreign_store());
+        }
+        return publish_blob(&mut *store, gate, blob, keep);
+    };
+    {
+        let bound = ckpts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .bound_owner();
+        if bound != owner {
+            return Err(foreign_store());
+        }
+    }
+    if blob.index < gate.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    if raw_flags(&blob.bytes).is_ok_and(authoritative_without_lineage) {
+        return Err(lineage_free_authoritative());
+    }
+    let staged = stager
+        .stage(blob.index, &blob.bytes)
+        .map_err(|e| io_err("stage snapshot", e))?;
+    let mut store = ckpts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if store.bound_owner() != owner {
+        drop(staged);
+        return Err(foreign_store());
+    }
+    if blob.index < gate.load(Ordering::Acquire) {
+        drop(staged);
+        return Ok(None);
+    }
+    store
+        .commit_staged(staged)
         .map_err(|e| io_err("publish snapshot", e))?;
     gate.fetch_max(blob.index, Ordering::AcqRel);
     if let Ok(all) = store.list() {
