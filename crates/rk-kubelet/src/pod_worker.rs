@@ -2409,18 +2409,24 @@ impl<E: KubeletEnv> Worker<E> {
         // nothing is removed (retried).
         let captured = match Box::pin(self.ensure_journal()).await {
             Ok(()) => match self.observe_list().await {
-                Ok(pre) => self.journal_before_stop(&pre),
+                Ok(pre) => self.journal_before_stop(&pre).map(|()| pre),
                 Err(e) => Err(e),
             },
             Err(e) => Err(e),
         };
-        if let Err(e) = captured {
-            let msg = format!("failed to record container history: {}", e.detail());
-            self.record("", EventType::Warning, reason::FAILED_KILL_POD, &msg)
-                .await;
-            return false;
-        }
-        if !kill_pod(&self.sh, &pod, mode, &host, &self.st.kill_marks).await {
+        let list = match captured {
+            Ok(list) => list,
+            Err(e) => {
+                let msg = format!("failed to record container history: {}", e.detail());
+                self.record("", EventType::Warning, reason::FAILED_KILL_POD, &msg)
+                    .await;
+                return false;
+            }
+        };
+        // F340-R6-4: only dispatch stops from the inventory we just saved.
+        // A second raw listing can reveal an exit and lose it during preStop.
+        self.st.kill_marks.retain(&list);
+        if !kill_listed(&self.sh, &pod, list, mode, &host, Some(&self.st.kill_marks)).await {
             self.record(
                 "",
                 EventType::Warning,
@@ -2432,7 +2438,11 @@ impl<E: KubeletEnv> Worker<E> {
         }
         // The real exits after the stop: merged and durable before any
         // record is removed ([`Self::observe_list`]).
-        match self.observe_list().await {
+        match self.observe_list().await.and_then(|list| {
+            // Include records that first appeared during the stop.
+            self.save_created(&list)?;
+            Ok(list)
+        }) {
             Ok(list) => {
                 for c in &list {
                     self.sh.probes.stop(&c.id);
@@ -4986,8 +4996,15 @@ impl<E: KubeletEnv> Worker<E> {
                     Box::pin(self.restart(c, &x, false)).await?;
                 }
                 Next::Retry(x) => {
-                    self.st.created_retry.insert(c.name.clone(), x.id.clone());
-                    Box::pin(self.start(c, x.attempt, false)).await?;
+                    let attempt = if eff.from_journal {
+                        // No record to remove in the new sandbox. Apply the
+                        // count floor only after selecting the retry.
+                        x.attempt.max(self.first_attempt(&c.name).await)
+                    } else {
+                        self.st.created_retry.insert(c.name.clone(), x.id.clone());
+                        x.attempt
+                    };
+                    Box::pin(self.start(c, attempt, false)).await?;
                 }
                 Next::Start => {
                     let first = self.first_attempt(&c.name).await;
@@ -5876,7 +5893,6 @@ impl<E: KubeletEnv> Worker<E> {
     /// a replacement (unless `Never`); durably written. Err: nothing is
     /// stopped.
     fn journal_before_stop(&mut self, list: &[ContainerInfo]) -> Result<()> {
-        self.journal_merge(list);
         for x in list {
             if !matches!(
                 x.state,
@@ -5891,6 +5907,25 @@ impl<E: KubeletEnv> Worker<E> {
                 .filter(|e| e.current.id == x.id)
             {
                 e.mark_replace(false);
+            }
+        }
+        self.save_created(list)
+    }
+
+    /// F340-R6-2: removing an observed Created record must not turn it
+    /// into a lost run. Only the matching intent qualifies, never an older
+    /// orphan or an attempt already observed running or exited.
+    fn save_created(&mut self, list: &[ContainerInfo]) -> Result<()> {
+        for x in list
+            .iter()
+            .filter(|x| x.state == ContainerRunState::Created)
+        {
+            if let Some(e) = self.st.journal.get_mut(&x.name).filter(|e| {
+                e.current.phase == Phase::Intent
+                    && e.current.id == x.id
+                    && e.current.attempt == x.attempt
+            }) {
+                e.unstarted = true;
             }
         }
         self.persist_journal()
@@ -7893,7 +7928,7 @@ enum EvictOutcome {
     Retry,
 }
 
-/// How [`kill_pod`] stops a Pod's running containers.
+/// How [`kill_listed`] stops a Pod's running containers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KillMode {
     /// `preStop` (if `hooks`) and `SIGTERM` → `SIGKILL`, all bounded by
@@ -8076,23 +8111,8 @@ fn preserve_unobserved_container_statuses(
 /// container and every later sidecar terminated, or when `grace` expired
 /// ([`TerminationOrdering`]). `true` when every running container was
 /// stopped.
-async fn kill_pod<E: KubeletEnv>(
-    sh: &Arc<Shared<E>>,
-    pod: &Arc<PodObj>,
-    mode: KillMode,
-    host: &str,
-    marks: &Arc<KillMarks>,
-) -> bool {
-    let uid = pod.metadata.uid.as_str();
-    let Ok(list) = sh.deps.runtime.list_containers(Some(uid)).await else {
-        return false;
-    };
-    marks.retain(&list);
-    kill_listed(sh, pod, list, mode, host, Some(marks)).await
-}
-
-/// [`kill_pod`] after its inventory `list`, with the termination's
-/// per-container hook / stop state `marks` ([`KillMarks`]).
+/// The caller supplies the inventory and optional per-container hook
+/// and stop state ([`KillMarks`]).
 async fn kill_listed<E: KubeletEnv>(
     sh: &Arc<Shared<E>>,
     pod: &Arc<PodObj>,
