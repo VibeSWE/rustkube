@@ -1,0 +1,137 @@
+# DO NOT LAND: WEBHOOK-CA-LEAF r2 branch-only verify. Each slice: fmt + xtask + clippy -D
+# warnings. HEAD_SHA: rk-apiserver tests. NC_A (r1 head 0b3a580d2 + the r2 tests): the two
+# Go-hostname proofs fail, every other ca_leaf test passes. NC_B (pre-fix e1c17461a + the r2
+# tests + the webpki dependency): each Go-parity refusal fails for its own typed reason, the
+# two unchanged WebPKI refusals and the ordinary leaf pass.
+name: WEBHOOK-CA-LEAF r2 verify
+
+on:
+  push:
+    branches:
+      - t3/rc17-webhook-ca-leaf-r2-gha-verify*
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+  HEAD_SHA: 65620cf44e49dd98507338e6dced9251ec73ed03
+  NC_A: 6f2a2c5f8ba1f38781fcf646f3fbb722c32d1437
+  NC_B: 7ec0a07b056d8730718f3dfd424068ebfff3b338
+
+jobs:
+  lint:
+    name: lint ${{ matrix.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        sha: [52447f0ac9c085af8688f5e77098e9c18b61cacb, 65620cf44e49dd98507338e6dced9251ec73ed03]
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ matrix.sha }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with: { components: "clippy, rustfmt" }
+      - run: git log --oneline -1
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: xtask lints
+        run: cargo xtask ci-fast
+      - name: clippy
+        run: cargo clippy --locked -p rk-apiserver --no-deps --all-targets -- -D warnings
+      - name: clippy (lib + bins, no dev-dep feature unification)
+        run: cargo clippy --locked -p rk-apiserver --no-deps --lib --bins -- -D warnings
+
+  test-crates:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_SHA }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -1
+      - name: ca_leaf tests (named)
+        run: cargo nextest run --locked --no-fail-fast --success-output immediate -p rk-apiserver --lib -E 'test(ca_leaf_tests::)'
+      - name: rk-apiserver lib
+        run: cargo nextest run --locked --no-fail-fast -p rk-apiserver --lib
+      - name: rk-apiserver suite (webhooks, aggregation, conversion)
+        run: >-
+          cargo nextest run --locked --no-fail-fast -p rk-apiserver --test suite
+          -E 'test(admission_policy_webhooks::) | test(aggregation::) | test(crd)'
+
+  nc:
+    name: nc ${{ matrix.nc.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        nc:
+          - name: a
+            sha: 6f2a2c5f8ba1f38781fcf646f3fbb722c32d1437
+            fail: a_whole_leftmost_wildcard_matches_as_in_go a_mapped_ipv4_san_matches_its_ipv4_host
+          - name: b
+            sha: 7ec0a07b056d8730718f3dfd424068ebfff3b338
+            fail: >-
+              a_self_signed_ca_served_as_its_own_bundle_is_trusted a_whole_leftmost_wildcard_matches_as_in_go
+              a_mapped_ipv4_san_matches_its_ipv4_host a_self_signed_ca_for_another_name_is_refused
+              an_expired_or_future_self_signed_ca_is_refused a_self_signed_ca_for_client_auth_only_is_refused
+              names_go_refuses_next_to_its_matches_are_refused
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ matrix.nc.sha }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -3
+      - name: build
+        run: cargo nextest run --locked -p rk-apiserver --lib --no-run
+      - name: ca_leaf tests
+        env:
+          FAIL: ${{ matrix.nc.fail }}
+        run: |
+          set +e
+          cargo nextest run --locked --no-fail-fast --failure-output final -p rk-apiserver --lib -E 'test(ca_leaf_tests::)' > nc.log 2>&1
+          rc=$?
+          set -e
+          echo "nextest rc=$rc"
+          grep -nE "^\s+(PASS|FAIL|TIMEOUT|SIGKILL) |panicked|assertion|webhook: |aggregation: " nc.log | head -300
+          test "$rc" -ne 0
+          nfail=$(grep -cE "^\s+FAIL \[" nc.log || true)
+          for t in $FAIL; do grep -qE "^\s+FAIL \[.*ca_leaf_tests::$t\$" nc.log || { echo "NC: $t did not fail"; exit 1; }; done
+          for t in $(grep -oE "^\s+PASS \[.*ca_leaf_tests::\S+" nc.log | sed 's/.*:://'); do
+            case " $FAIL " in *" $t "*) echo "NC: $t passed"; exit 1;; esac
+          done
+          echo "failed lines: $nfail (each test listed twice: inline + summary)"
+
+  msrv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_SHA }}" }
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: MSRV check
+        run: cargo check --locked -p rk-apiserver --all-targets
