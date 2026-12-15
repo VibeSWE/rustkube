@@ -84,11 +84,9 @@ pub struct ContainerView {
     /// restarted kubelet can tell a container created before a spec change
     /// from its replacement.
     pub started_image: Option<String>,
-    /// The kubelet killed this (now exited) container itself — spec change,
-    /// or a liveness / startup probe failure the policy restarts — and its
-    /// replacement has not been created yet: it is restarting, never a
-    /// final exit, whatever `restartPolicy` says (no premature
-    /// `Succeeded` / `Failed`).
+    /// The worker still owes another launch (restart policy, rule or
+    /// kubelet-initiated replacement). A cached waiting reason alone
+    /// cannot turn a final exit into a pending restart.
     pub restart_pending: bool,
     /// Resources the running container was last actuated with
     /// (`containerStatuses[].resources`); `None` when the runtime cannot
@@ -256,7 +254,12 @@ pub fn compute_phase(pod: &v1::Pod, input: &PodStatusInput) -> &'static str {
     let app: Vec<v1::ContainerStatus> = input
         .app
         .iter()
-        .map(|v| restarting(v, container_status(v, app_default, Previous::app(pod, v))))
+        .map(|v| {
+            restarting(
+                v,
+                container_status(v, app_default, Previous::app(pod, v, input.terminating)),
+            )
+        })
         .collect();
     let phase = get_phase(
         pod,
@@ -551,12 +554,13 @@ pub const MESSAGE_UNKNOWN_WAS_RUNNING: &str =
     "The container could not be located when the pod was terminated";
 
 /// The previous API status of one container (upstream `oldStatuses`, from
-/// `pod.status`) and whether the pod is being deleted, consulted only for a
-/// container the runtime does not list at all.
+/// `pod.status`) for a missing container, and whether deletion precludes
+/// a pending restart.
 #[derive(Clone, Copy)]
 struct Previous<'a> {
     old: Option<&'a v1::ContainerStatus>,
     deleting: bool,
+    terminating: bool,
 }
 
 impl<'a> Previous<'a> {
@@ -564,6 +568,7 @@ impl<'a> Previous<'a> {
         Self {
             old: list.iter().find(|s| s.name == v.spec.name),
             deleting: pod.metadata.deletion_timestamp.is_some(),
+            terminating: false,
         }
     }
 
@@ -571,8 +576,11 @@ impl<'a> Previous<'a> {
         Self::find(pod, &pod.status.init_container_statuses, v)
     }
 
-    fn app(pod: &'a v1::Pod, v: &ContainerView) -> Self {
-        Self::find(pod, &pod.status.container_statuses, v)
+    fn app(pod: &'a v1::Pod, v: &ContainerView, terminating: bool) -> Self {
+        Self {
+            terminating,
+            ..Self::find(pod, &pod.status.container_statuses, v)
+        }
     }
 
     fn ephemeral(pod: &'a v1::Pod, v: &ContainerView) -> Self {
@@ -732,7 +740,13 @@ fn container_status_inner(
                         .current_carried
                         .clone()
                         .unwrap_or_else(|| terminated(c, &v.current_message));
-                    if let Some((r, m)) = &v.waiting {
+                    // F340-R6-6: a cached setup error must not hide a
+                    // final exit. Only an outstanding restart can move an
+                    // app's termination into lastState.
+                    let waiting = v.waiting.as_ref().filter(|_| {
+                        is_init || (v.restart_pending && !prev.deleting && !prev.terminating)
+                    });
+                    if let Some((r, m)) = waiting {
                         // Restart pending (back-off): Waiting + lastState = this exit.
                         st.state = waiting_state(r, m);
                         st.last_state = v1::ContainerState {
@@ -1099,7 +1113,7 @@ fn compute_pod_status_tracked(
     let app_statuses: Vec<v1::ContainerStatus> = input
         .app
         .iter()
-        .map(|v| container_status(v, app_default, Previous::app(pod, v)))
+        .map(|v| container_status(v, app_default, Previous::app(pod, v, input.terminating)))
         .collect();
 
     let ephemeral_statuses: Vec<v1::ContainerStatus> = input
@@ -2447,6 +2461,37 @@ mod tests {
         };
         assert_eq!(text(&s1).as_deref(), Some("1024"));
         assert_eq!(text(&s2).as_deref(), Some("1Ki"));
+    }
+
+    #[test]
+    fn f340_r6_6_only_pending_restarts_overlay_an_exit() {
+        let mut v = ContainerView {
+            spec: ctr("a"),
+            current: Some(info(ContainerRunState::Exited, Some(0))),
+            waiting: Some(("ErrImagePull".to_owned(), String::new())),
+            ..ContainerView::default()
+        };
+        for (pending, deleting, terminating) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            v.restart_pending = pending;
+            let s = container_status(
+                &v,
+                "ContainerCreating",
+                Previous {
+                    old: None,
+                    deleting,
+                    terminating,
+                },
+            );
+            let overlay = pending && !deleting && !terminating;
+            assert_eq!(s.state.waiting.is_some(), overlay);
+            assert_eq!(s.state.terminated.is_some(), !overlay);
+            assert_eq!(s.last_state.terminated.is_some(), overlay);
+        }
     }
 
     #[test]
