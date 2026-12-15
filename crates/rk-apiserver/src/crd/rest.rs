@@ -2767,6 +2767,12 @@ where
                                 STATUS_PATCH_CONVERT_FAILED,
                             )
                         })?;
+                    // Conversion uses stored-mode pruning so unchanged legacy
+                    // fields survive, so finish pruning the request-version
+                    // candidate against `cur` from this same fetch before
+                    // admission. Decode diagnostics and defaults stay tied to
+                    // the submitted version.
+                    obj = ratchet_candidate(obj, &r.ver, Some(&cur))?;
                 } else {
                     stamp_cr_gvk(&mut obj, &r.crd, &r.ver);
                 }
