@@ -54,6 +54,14 @@ pub const MAX_ATTACH: usize = 8;
 pub const START_FAILED_EXIT: i32 = 128;
 
 /// Whether a rolled-back launch may have run its payload (F340-R3-4).
+///
+/// F340-R4-7 / R4-9 (coordinator ruling r5, upstream parity): a container
+/// left `Created` is retried by the kubelet whatever its restart policy
+/// (upstream `ShouldContainerBeRestarted`, container/helpers.go:106-109;
+/// containerd has the same window between create and exec); a definite
+/// pre-exec setup failure after the launcher ran is a consumed attempt,
+/// reported as containerd's `StartError` / exit 128 ([`START_FAILED_EXIT`]),
+/// which upstream does not restart under `Never` either.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Launched {
     /// The launcher process was never spawned: no payload exists.
