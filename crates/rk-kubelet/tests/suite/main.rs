@@ -24,6 +24,7 @@ mod devices;
 mod f340_r10;
 mod f340_r11;
 mod f340_r12;
+mod f340_r13;
 mod f340_r3;
 mod f340_r4;
 mod f340_r5;
