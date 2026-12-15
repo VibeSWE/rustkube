@@ -1,10 +1,11 @@
-//! Lease-term-fenced [`RkClient`] for the HA controller-manager and scheduler.
+//! Lease-term fencing state for the HA controller-manager and scheduler.
 //!
-//! [`LeaseFencedClient`] wraps the HA voter's in-process loopback with the
-//! active `coordination.k8s.io/v1` [`LeaseTerm`] and fences every mutating verb
-//! (`create`, `update`, `patch`, `delete`, `delete_collection`,
-//! `update_subresource`, `patch_subresource`, `create_subresource` — which
-//! covers Pod `binding`, `eviction`, and `token`) TWICE:
+//! [`crate::audit::AuditingLoopback::with_lease_fence`] binds an HA voter's
+//! in-process loopback client to an active `coordination.k8s.io/v1`
+//! [`LeaseTerm`] via [`LeaseFence`] and fences every mutating verb (`create`,
+//! `update`, `patch`, `delete`, `delete_collection`, `update_subresource`,
+//! `patch_subresource`, `create_subresource` — which covers Pod `binding`,
+//! `eviction`, and `token`) TWICE:
 //!
 //! 1. **Dispatch gate.** [`LeaseTerm::check_write_gate`] runs immediately
 //!    before dispatch: once the term is revoked or its monotonic deadline
@@ -35,31 +36,24 @@
 //! and watches pass through unfenced.
 
 use core::fmt;
-use core::future::Future;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use rk_api_meta::Status;
 use rk_api_meta::status::reason;
-use rk_apiserver::{FenceLiveness, StorageFence, with_storage_fence};
-use rk_client_api::{
-    ClientError, CollectionRef, ContentFormat, CreateOptions, DeleteCollectionOptions,
-    DeleteCollectionResult, DeleteOptions, DeleteResult, EncodedBody, GetOptions, ListOptions,
-    ListResult, NamespaceScope, ObjectRef, PatchBody, PatchOptions, RawObject, RequestContext,
-    ResourceObject, RkClient, Subresource, UpdateOptions, WatchOptions,
-};
+use rk_apiserver::{FenceLiveness, StorageFence};
+use rk_client_api::ClientError;
 use rk_controller_runtime::LeaseTerm;
 use rk_store_api::Revision;
 
-/// [`RkClient`] whose every mutation is gated on one active [`LeaseTerm`] and
-/// fenced, at the store commit, on the term's `Lease` `mod_rev`.
+/// Lease-term fencing state attached to
+/// [`crate::audit::AuditingLoopback::with_lease_fence`].
 #[derive(Clone)]
-pub(crate) struct LeaseFencedClient<C> {
-    inner: C,
+pub(crate) struct LeaseFence {
     term: LeaseTerm,
     /// Storage key of the fencing `Lease` object.
     lease_key: Bytes,
-    /// `term`'s liveness probe, shared by every fence this client issues.
+    /// `term`'s liveness probe, shared by every fence issued for this term.
     live: Arc<dyn FenceLiveness>,
 }
 
@@ -76,9 +70,9 @@ impl FenceLiveness for TermLiveness {
     }
 }
 
-impl<C> fmt::Debug for LeaseFencedClient<C> {
+impl fmt::Debug for LeaseFence {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LeaseFencedClient")
+        f.debug_struct("LeaseFence")
             .field("holder_identity", &self.term.holder_identity())
             .field("lease_transitions", &self.term.lease_transitions())
             .field("lease_key", &String::from_utf8_lossy(&self.lease_key))
@@ -87,15 +81,14 @@ impl<C> fmt::Debug for LeaseFencedClient<C> {
     }
 }
 
-impl<C> LeaseFencedClient<C> {
-    /// Fences `inner` with `term`, the leadership term of
+impl LeaseFence {
+    /// Creates fencing state bound to `term`, the leadership term of
     /// `Lease/<lease_namespace>/<lease_name>`.
-    pub(crate) fn new(inner: C, term: LeaseTerm, lease_namespace: &str, lease_name: &str) -> Self {
+    pub(crate) fn new(term: LeaseTerm, lease_namespace: &str, lease_name: &str) -> Self {
         let lease_key =
             Bytes::from(rk_apiserver::registry::LEASES.key(lease_namespace, lease_name));
         let live: Arc<dyn FenceLiveness> = Arc::new(TermLiveness(term.clone()));
         Self {
-            inner,
             term,
             lease_key,
             live,
@@ -105,7 +98,7 @@ impl<C> LeaseFencedClient<C> {
     /// Dispatch gate: fails closed (`409 Conflict`) unless `term` is still the
     /// active, unexpired leadership term; returns the commit-time
     /// [`StorageFence`] on the term's observed Lease `mod_rev`.
-    fn gate(&self, verb: &str) -> Result<StorageFence, ClientError> {
+    pub(crate) fn gate(&self, verb: &str) -> Result<StorageFence, ClientError> {
         let token = self
             .term
             .check_write_gate()
@@ -135,204 +128,31 @@ fn lease_lost_error(verb: &str, holder: &str, cause: &dyn fmt::Display) -> Clien
     ))
 }
 
-impl<C: RkClient> RkClient for LeaseFencedClient<C> {
-    type Watch = C::Watch;
-    type TypedWatch<T: ResourceObject> = C::TypedWatch<T>;
-
-    #[inline]
-    fn preferred_format(&self) -> ContentFormat {
-        self.inner.preferred_format()
-    }
-
-    fn get(
-        &self,
-        ctx: &RequestContext,
-        target: &ObjectRef,
-        opts: &GetOptions,
-    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
-        self.inner.get(ctx, target, opts)
-    }
-
-    fn list(
-        &self,
-        ctx: &RequestContext,
-        collection: &CollectionRef,
-        opts: &ListOptions,
-    ) -> impl Future<Output = Result<ListResult<RawObject>, ClientError>> + Send {
-        self.inner.list(ctx, collection, opts)
-    }
-
-    async fn create(
-        &self,
-        ctx: &RequestContext,
-        collection: &CollectionRef,
-        body: EncodedBody,
-        opts: &CreateOptions,
-    ) -> Result<RawObject, ClientError> {
-        let fence = self.gate("create")?;
-        Box::pin(with_storage_fence(
-            fence,
-            self.inner.create(ctx, collection, body, opts),
-        ))
-        .await
-    }
-
-    async fn update(
-        &self,
-        ctx: &RequestContext,
-        target: &ObjectRef,
-        body: EncodedBody,
-        opts: &UpdateOptions,
-    ) -> Result<RawObject, ClientError> {
-        let fence = self.gate("update")?;
-        Box::pin(with_storage_fence(
-            fence,
-            self.inner.update(ctx, target, body, opts),
-        ))
-        .await
-    }
-
-    async fn patch(
-        &self,
-        ctx: &RequestContext,
-        target: &ObjectRef,
-        patch: PatchBody,
-        opts: &PatchOptions,
-    ) -> Result<RawObject, ClientError> {
-        let fence = self.gate("patch")?;
-        Box::pin(with_storage_fence(
-            fence,
-            self.inner.patch(ctx, target, patch, opts),
-        ))
-        .await
-    }
-
-    async fn delete(
-        &self,
-        ctx: &RequestContext,
-        target: &ObjectRef,
-        opts: &DeleteOptions,
-    ) -> Result<DeleteResult<RawObject>, ClientError> {
-        let fence = self.gate("delete")?;
-        Box::pin(with_storage_fence(
-            fence,
-            self.inner.delete(ctx, target, opts),
-        ))
-        .await
-    }
-
-    async fn delete_collection(
-        &self,
-        ctx: &RequestContext,
-        collection: &CollectionRef,
-        opts: &DeleteCollectionOptions,
-    ) -> Result<DeleteCollectionResult, ClientError> {
-        let fence = self.gate("deletecollection")?;
-        Box::pin(with_storage_fence(
-            fence,
-            self.inner.delete_collection(ctx, collection, opts),
-        ))
-        .await
-    }
-
-    fn watch(
-        &self,
-        ctx: &RequestContext,
-        collection: &CollectionRef,
-        opts: &WatchOptions,
-    ) -> impl Future<Output = Result<Self::Watch, ClientError>> + Send {
-        self.inner.watch(ctx, collection, opts)
-    }
-
-    fn get_subresource(
-        &self,
-        ctx: &RequestContext,
-        target: &ObjectRef,
-        subresource: &Subresource,
-        opts: &GetOptions,
-    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
-        self.inner.get_subresource(ctx, target, subresource, opts)
-    }
-
-    async fn update_subresource(
-        &self,
-        ctx: &RequestContext,
-        target: &ObjectRef,
-        subresource: &Subresource,
-        body: EncodedBody,
-        opts: &UpdateOptions,
-    ) -> Result<RawObject, ClientError> {
-        let fence = self.gate("update")?;
-        Box::pin(with_storage_fence(
-            fence,
-            self.inner
-                .update_subresource(ctx, target, subresource, body, opts),
-        ))
-        .await
-    }
-
-    async fn patch_subresource(
-        &self,
-        ctx: &RequestContext,
-        target: &ObjectRef,
-        subresource: &Subresource,
-        patch: PatchBody,
-        opts: &PatchOptions,
-    ) -> Result<RawObject, ClientError> {
-        let fence = self.gate("patch")?;
-        Box::pin(with_storage_fence(
-            fence,
-            self.inner
-                .patch_subresource(ctx, target, subresource, patch, opts),
-        ))
-        .await
-    }
-
-    async fn create_subresource(
-        &self,
-        ctx: &RequestContext,
-        target: &ObjectRef,
-        subresource: &Subresource,
-        body: EncodedBody,
-        opts: &CreateOptions,
-    ) -> Result<RawObject, ClientError> {
-        let fence = self.gate("create")?;
-        Box::pin(with_storage_fence(
-            fence,
-            self.inner
-                .create_subresource(ctx, target, subresource, body, opts),
-        ))
-        .await
-    }
-
-    fn watch_typed<T: ResourceObject>(
-        &self,
-        ctx: &RequestContext,
-        namespace: NamespaceScope,
-        opts: &WatchOptions,
-    ) -> impl Future<Output = Result<Self::TypedWatch<T>, ClientError>> + Send {
-        self.inner.watch_typed::<T>(ctx, namespace, opts)
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use core::future::Future;
     use std::sync::{Arc, Mutex as StdMutex};
 
+    use bytes::Bytes;
     use rk_api_core::Namespace;
     use rk_api_meta::ObjectMeta;
     use rk_apiserver::{ApiPipeline, LoopbackClient};
-    use rk_client_api::{GroupVersionResource, Identity};
+    use rk_client_api::{
+        CollectionRef, ContentFormat, CreateOptions, DeleteCollectionOptions, DeleteOptions,
+        EncodedBody, GetOptions, GroupVersionResource, Identity, NamespaceScope, ObjectRef,
+        PatchBody, PatchOptions, RequestContext, ResourceObject, RkClient, Subresource,
+        UpdateOptions,
+    };
     use rk_controller_runtime::{ElectionStep, LeaderElectionConfig, LeaseElector};
     use rk_raft_store::{MemCheckpointStore, RaftConfig, RaftStore};
     use rk_store_api::{
-        BatchTxnRequest, BatchTxnResponse, KvEntry, KvStore, ListPage, StoreError, TxnOutcome,
-        TxnRequest,
+        BatchTxnRequest, BatchTxnResponse, KvEntry, KvStore, ListPage, Revision, StoreError,
+        TxnOutcome, TxnRequest,
     };
     use rk_wal::{Geometry, MemStore};
     use tokio::sync::oneshot;
 
-    use super::*;
+    use crate::audit::{AuditSink, AuditingLoopback};
     use crate::bootstrap::NamespaceObj;
 
     fn namespace(name: &str) -> NamespaceObj {
@@ -370,8 +190,8 @@ mod tests {
         let ElectionStep::Acquired(term) = elector.try_acquire_or_renew().await else {
             panic!("expected to acquire the controller-manager Lease");
         };
-        let fenced = LeaseFencedClient::new(
-            client.clone(),
+        let sink = Arc::new(AuditSink::new(64, None).unwrap());
+        let fenced = AuditingLoopback::new(client.clone(), Arc::clone(&sink)).with_lease_fence(
             term.clone(),
             "kube-system",
             "kube-controller-manager",
@@ -504,8 +324,8 @@ mod tests {
 
     /// [`RaftStore`] whose NEXT fenced `batch_txn` (one carrying a
     /// compare-only op) pauses right before the store executes it: the
-    /// mutation has passed `LeaseFencedClient`'s dispatch gate and the whole
-    /// apiserver pipeline, but nothing is committed yet.
+    /// mutation has passed [`AuditingLoopback`]'s lease-fence dispatch gate and
+    /// the whole apiserver pipeline, but nothing is committed yet.
     #[derive(Clone)]
     struct PausingStore {
         inner: RaftStore,
@@ -669,8 +489,8 @@ mod tests {
         let ElectionStep::Acquired(term) = elector.try_acquire_or_renew().await else {
             panic!("expected to acquire the controller-manager Lease");
         };
-        let fenced = LeaseFencedClient::new(
-            client.clone(),
+        let sink = Arc::new(AuditSink::new(64, None).unwrap());
+        let fenced = AuditingLoopback::new(client.clone(), Arc::clone(&sink)).with_lease_fence(
             term.clone(),
             "kube-system",
             "kube-controller-manager",
@@ -724,11 +544,16 @@ mod tests {
             .await
             .unwrap();
 
-        // 3. Resume the delayed write: the store aborts it atomically.
+        // 3. Resume the delayed write: the store aborts it atomically and the
+        //    audit sink records the 409 Conflict outcome.
         release_tx.send(()).unwrap();
         let err = delayed.await.unwrap().unwrap_err();
         assert!(err.is_conflict(), "{err}");
         assert!(err.to_string().contains("fence"), "{err}");
+        assert!(
+            sink.any(|r| r.verb == "create" && r.resource == "pods" && r.status_code == 409),
+            "rejected commit-fenced mutation must record a 409 audit event"
+        );
 
         // 4. ZERO mutation persisted.
         let pod = ObjectRef::new(
@@ -843,7 +668,12 @@ mod tests {
                 let ElectionStep::Acquired(term) = elector.try_acquire_or_renew().await else {
                     panic!("expected to acquire the {lease} Lease");
                 };
-                let fenced = LeaseFencedClient::new(client, term.clone(), "kube-system", lease);
+                let sink = Arc::new(AuditSink::new(64, None).unwrap());
+                let fenced = AuditingLoopback::new(client, sink).with_lease_fence(
+                    term.clone(),
+                    "kube-system",
+                    lease,
+                );
                 (
                     term,
                     fenced,
@@ -943,5 +773,79 @@ mod tests {
             "zero mutation"
         );
         assert_eq!(mod_rev(lease_key.into_bytes()).await, lease_rev);
+    }
+
+    #[tokio::test]
+    async fn auditing_loopback_with_lease_fence_enforces_dispatch_and_format_preservation() {
+        let geo = Geometry {
+            segment_len: 4 << 20,
+            slots: 4,
+        };
+        let (store, _) = RaftStore::open(
+            MemStore::new(geo).unwrap(),
+            MemCheckpointStore::default(),
+            RaftConfig::default(),
+        )
+        .unwrap();
+        let raw = LoopbackClient::new(Arc::new(ApiPipeline::new(store)));
+        let sink = Arc::new(crate::audit::AuditSink::new(16, None).unwrap());
+        let auditing = crate::audit::AuditingLoopback::new(raw.clone(), sink);
+        let ctx = RequestContext::new(Identity::kube_controller_manager());
+
+        let elector = LeaseElector::new(
+            raw.clone(),
+            LeaderElectionConfig::kube_system("kube-controller-manager", "node-audit-fence"),
+        )
+        .unwrap();
+        let ElectionStep::Acquired(term) = elector.try_acquire_or_renew().await else {
+            panic!("expected to acquire Lease");
+        };
+        let fenced = auditing
+            .with_lease_fence(term.clone(), "kube-system", "kube-controller-manager")
+            .with_format(ContentFormat::Json);
+
+        // Live term commits a create.
+        let ns = namespace("audit-fenced-ok");
+        fenced
+            .create_typed(&ctx, &ns, &CreateOptions::default())
+            .await
+            .unwrap();
+        // Reads succeed even after revocation.
+        term.revoke();
+        let got: NamespaceObj = fenced
+            .get_typed(
+                &ctx,
+                NamespaceScope::Cluster,
+                "audit-fenced-ok",
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(got.0.metadata.name, "audit-fenced-ok");
+        // Revoked term fails closed with 409 Conflict on mutating verbs (create, update, delete).
+        let err = fenced
+            .create_typed(
+                &ctx,
+                &namespace("audit-fenced-denied"),
+                &CreateOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.is_conflict(), "create must fail closed: {err}");
+        let err = fenced
+            .update_typed(&ctx, &got, &UpdateOptions::default())
+            .await
+            .unwrap_err();
+        assert!(err.is_conflict(), "update must fail closed: {err}");
+        let err = fenced
+            .delete_typed::<NamespaceObj>(
+                &ctx,
+                NamespaceScope::Cluster,
+                "audit-fenced-ok",
+                &DeleteOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.is_conflict(), "delete must fail closed: {err}");
     }
 }

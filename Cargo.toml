@@ -389,6 +389,7 @@ serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
 # rk-stream: pure-Rust raw inflate for SPDY preset-dictionary header blocks
 # (outbound header blocks are stored-block zlib, so no deflate state at all).
+# Match `flate2`'s `miniz_oxide` major line so only one copy links into the binary.
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 # rk-schema: pre-compiled OpenAPI v3 `pattern` regular expressions (already in Cargo.lock).
 regex = "1.13"
@@ -485,11 +486,11 @@ opt-level = 1
 debug = 0
 
 [profile.release]
-# ADR-016 / ADR-020: compact default for cold crates, opt-level = 3 for hot
-# data-plane crates so LLVM auto-vectorizes SoA/Bloom/wire loops under
-# `#![forbid(unsafe_code)]`. Use `release-pgo` + `scripts/build-release.sh` for
-# production PGO+PGSO artifacts.
-opt-level = "s"
+# ADR-016 / ADR-020: compact `opt-level = "z"` default for cold crates,
+# `opt-level = 3` for hot data-plane crates so LLVM auto-vectorizes
+# SoA/Bloom/wire loops under `#![forbid(unsafe_code)]`. Use `release-pgo` +
+# `scripts/build-release.sh` for production PGO+PGSO artifacts.
+opt-level = "z"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
