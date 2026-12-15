@@ -20,6 +20,8 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::*;
 
+mod token_authn;
+
 type Tls = tokio_rustls::client::TlsStream<TcpStream>;
 
 const NODE: &str = "node-s";
