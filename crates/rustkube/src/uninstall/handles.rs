@@ -308,6 +308,26 @@ impl Handles {
                 *id
             }
         };
+        let parent = self.parent_current(r)?;
+        match open_path(parent.as_fd(), Path::new(&r.name)) {
+            Ok(fd) if ident(fd.as_fd()) == Some(want) => Ok(()),
+            Ok(_) => Err(changed("was replaced")),
+            Err(Errno::XDEV) => Err(changed("became a mount point")),
+            Err(Errno::LOOP) => Err(changed("became a symlink")),
+            Err(e) => Err(changed(&format!("cannot be opened again ({e})"))),
+        }
+    }
+
+    /// R9-6: the parent chain of `r` resolved again from `/` without
+    /// symlinks is still the parent directory held since it was opened
+    /// (that directory, now).
+    fn parent_current(&self, r: &Root) -> Result<OwnedFd, String> {
+        let changed = |what: &str| {
+            format!(
+                "skipped: {} {what} since this uninstall opened it: nothing below it is touched",
+                r.path.display()
+            )
+        };
         let (Some(slash), Some(held)) = (&self.slash, &r.parent) else {
             return Err(changed("cannot be checked again"));
         };
@@ -329,13 +349,7 @@ impl Handles {
                 "has another parent directory (a directory above it was replaced or moved)",
             ));
         }
-        match open_path(parent.as_fd(), Path::new(&r.name)) {
-            Ok(fd) if ident(fd.as_fd()) == Some(want) => Ok(()),
-            Ok(_) => Err(changed("was replaced")),
-            Err(Errno::XDEV) => Err(changed("became a mount point")),
-            Err(Errno::LOOP) => Err(changed("became a symlink")),
-            Err(e) => Err(changed(&format!("cannot be opened again ({e})"))),
-        }
+        Ok(parent)
     }
 
     /// The directory `target` (a root or below one), opened through its
@@ -600,6 +614,93 @@ fn remove_contents(
         remove_entry(dir, &n, &at.join(&n), skipped)?;
     }
     Ok(())
+}
+
+/// F-324 R9-6: removes the directory `name` of `parent` (path `at`, the
+/// pinned identity `id`) by staging it first: it is moved, before any
+/// recursion, to a fresh name in the same directory (`renameat2`
+/// `RENAME_NOREPLACE`: the same filesystem, nothing replaced), then
+/// `still_here` (the parent is still at its full path) and the staged
+/// directory's identity are checked, and only then is the staged tree
+/// emptied and removed through its own descriptor. A move of the parent
+/// after staging cannot redirect the removal to anything but the staged,
+/// verified tree. A failed check, a mount kept below it or an error puts it
+/// back under its name (reported); nothing else is touched.
+///
+/// # Errors
+/// The tree changed (skipped), a mount below it was kept, or the removal
+/// failed.
+pub(super) fn remove_staged(
+    parent: BorrowedFd<'_>,
+    name: &OsStr,
+    at: &Path,
+    id: &Ident,
+    still_here: impl Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    crate::testhook::point("u6-stage");
+    let staged = stage(parent, name, at)?;
+    let back = |why: String| match rustix::fs::renameat_with(
+        parent,
+        &staged,
+        parent,
+        name,
+        rustix::fs::RenameFlags::NOREPLACE,
+    ) {
+        Ok(()) => why,
+        Err(e) => format!(
+            "{why}; it could not be put back ({e}): it is at {}",
+            at.with_file_name(&staged).display()
+        ),
+    };
+    if let Err(e) = still_here() {
+        return Err(back(e));
+    }
+    let fd = match open_dir(parent, Path::new(&staged), strict()) {
+        Ok(f) => f,
+        Err(e) => return Err(back(below(at, e))),
+    };
+    if ident(fd.as_fd()).is_none_or(|now| now.dev != id.dev || now.ino != id.ino) {
+        return Err(back(format!(
+            "skipped: {} was replaced since the plan: left as it is",
+            at.display()
+        )));
+    }
+    let mut skipped = Vec::new();
+    if let Err(e) = remove_contents(fd.as_fd(), at, &mut skipped) {
+        return Err(back(e));
+    }
+    if !skipped.is_empty() {
+        let names: Vec<String> = skipped.iter().map(|p| p.display().to_string()).collect();
+        return Err(back(format!(
+            "kept (a mount point below {}, never emptied): {}",
+            at.display(),
+            names.join(", ")
+        )));
+    }
+    rmdir(parent, &staged, at)
+}
+
+/// Moves entry `name` of `dir` to a fresh staging name in `dir`.
+fn stage(dir: BorrowedFd<'_>, name: &OsStr, at: &Path) -> Result<OsString, String> {
+    for n in 0..64_u32 {
+        let staged = OsString::from(format!(".rk-uninstall-{}-{n}", std::process::id()));
+        match rustix::fs::renameat_with(dir, name, dir, &staged, rustix::fs::RenameFlags::NOREPLACE)
+        {
+            Ok(()) => return Ok(staged),
+            Err(Errno::EXIST) => {}
+            Err(Errno::NOENT) => {
+                return Err(format!(
+                    "skipped: {} is gone since the plan: left as it is",
+                    at.display()
+                ));
+            }
+            Err(e) => return Err(format!("stage {} for removal: {e}", at.display())),
+        }
+    }
+    Err(format!(
+        "stage {} for removal: no free staging name",
+        at.display()
+    ))
 }
 
 /// Removes entry `name` of `dir` (at path `at`, for messages): a directory
