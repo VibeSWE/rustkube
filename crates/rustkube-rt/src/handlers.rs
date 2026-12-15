@@ -615,6 +615,24 @@ impl Rt {
                 );
                 self.reply_raw(i, frames);
             }
+            Request::SandboxStatus(pod_uid) => {
+                let list: Vec<SandboxStatus> = self
+                    .journal
+                    .state()
+                    .sandboxes
+                    .get(&pod_uid)
+                    .map(|s| self.sandbox_status_of(s))
+                    .into_iter()
+                    .collect();
+                let mut frames = Vec::new();
+                chunk_frames(
+                    req_id,
+                    &list,
+                    &|list, last| Response::SandboxesV2 { list, more: !last },
+                    &mut frames,
+                );
+                self.reply_raw(i, frames);
+            }
             Request::CreateContainer(spec) => {
                 let ver = self.conn_proto(i);
                 let r = self
@@ -922,43 +940,44 @@ impl Rt {
             .is_some_and(|dir| launch::verify_pod_pid_ns(&dir, Some(&leaf)).is_ok())
     }
 
+    fn sandbox_status_of(&self, s: &crate::journal::SandboxRec) -> SandboxStatus {
+        let mut spec = s.spec.clone();
+        if self.cfg.isolation == Isolation::Full {
+            if let Some(m) = spec.user_ns {
+                let verified = self
+                    .retained_sandbox_path(&spec.pod_uid)
+                    .is_some_and(|dir| crate::userns::verify_sandbox_userns_pin(&dir, m));
+                if !verified {
+                    spec.user_ns = None;
+                }
+            }
+        }
+        // Astra R6 P1-1: under `full` every sandbox needs its
+        // RETAINED directory (its namespace pins); without it the
+        // sandbox is `NotReady`, shared-PID or not. (`retained_sandbox_path`
+        // is `Some` iff `sandbox_dirs` holds the pod: test the map without
+        // formatting the `/proc/<pid>/fd/<fd>/.` path per sandbox per list.)
+        let retained = self.cfg.isolation != Isolation::Full
+            || self.sandbox_dirs.contains_key(&s.spec.pod_uid);
+        let ready =
+            !s.stopped && retained && (!s.spec.share_pid || self.shared_pid_alive(&s.spec.pod_uid));
+        SandboxStatus {
+            spec,
+            state: if ready {
+                SandboxState::Ready
+            } else {
+                SandboxState::NotReady
+            },
+            created_ns: s.created_ns,
+        }
+    }
+
     fn sandbox_statuses(&self) -> Vec<SandboxStatus> {
         self.journal
             .state()
             .sandboxes
             .values()
-            .map(|s| {
-                let mut spec = s.spec.clone();
-                if self.cfg.isolation == Isolation::Full {
-                    if let Some(m) = spec.user_ns {
-                        let verified = self
-                            .retained_sandbox_path(&spec.pod_uid)
-                            .is_some_and(|dir| crate::userns::verify_sandbox_userns_pin(&dir, m));
-                        if !verified {
-                            spec.user_ns = None;
-                        }
-                    }
-                }
-                // Astra R6 P1-1: under `full` every sandbox needs its
-                // RETAINED directory (its namespace pins); without it the
-                // sandbox is `NotReady`, shared-PID or not. (`retained_sandbox_path`
-                // is `Some` iff `sandbox_dirs` holds the pod: test the map without
-                // formatting the `/proc/<pid>/fd/<fd>/.` path per sandbox per list.)
-                let retained = self.cfg.isolation != Isolation::Full
-                    || self.sandbox_dirs.contains_key(&s.spec.pod_uid);
-                let ready = !s.stopped
-                    && retained
-                    && (!s.spec.share_pid || self.shared_pid_alive(&s.spec.pod_uid));
-                SandboxStatus {
-                    spec,
-                    state: if ready {
-                        SandboxState::Ready
-                    } else {
-                        SandboxState::NotReady
-                    },
-                    created_ns: s.created_ns,
-                }
-            })
+            .map(|s| self.sandbox_status_of(s))
             .collect()
     }
 

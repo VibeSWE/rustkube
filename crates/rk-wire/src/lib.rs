@@ -52,11 +52,14 @@ pub use media::{
 };
 pub use partial::{
     encode_partial_json, encode_partial_list_json, encode_partial_list_protobuf,
-    encode_partial_protobuf, to_partial, to_partial_list,
+    encode_partial_protobuf, partial_list_tags, to_partial, to_partial_list,
 };
 pub use protobuf::{
-    Unknown, decode_protobuf, decode_protobuf_body, encode_protobuf, encode_protobuf_as,
-    encode_protobuf_body, parse_unknown,
+    Unknown, decode_protobuf, decode_protobuf_body, decode_protobuf_metadata,
+    decode_protobuf_metadata_tag, encode_protobuf, encode_protobuf_as, encode_protobuf_body,
+    encode_protobuf_body_len, encode_protobuf_len, extract_protobuf_nested_str, parse_unknown,
+    protobuf_len_field_size, write_protobuf_envelope_header, write_protobuf_envelope_trailer,
+    write_protobuf_len_field_prefix,
 };
 pub use scratch::ScratchBuf;
 pub use table::{
@@ -71,6 +74,7 @@ pub use url::{
     parse_request_with_body_allow_dots_lenient, parse_request_with_body_lenient,
 };
 pub use watch::{
-    EventType, JsonWatchDecoder, ProtoWatchDecoder, WatchFrame, write_json_event,
-    write_json_event_raw, write_proto_event, write_proto_event_raw,
+    EventType, JsonWatchDecoder, ProtoWatchDecoder, WatchFrame, parse_json_frame_slice,
+    parse_proto_frame_slice, write_json_event, write_json_event_raw, write_proto_event,
+    write_proto_event_raw,
 };

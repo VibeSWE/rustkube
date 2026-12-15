@@ -64,7 +64,7 @@ impl NodeClusterConfig {
     pub fn from_server(cfg: &ServerConfig) -> Result<Self, String> {
         let policy = cfg.node_cidr_policy()?;
         Ok(Self {
-            cluster_dns: cfg.cluster_dns_ip(),
+            cluster_dns: cfg.effective_cluster_dns_ip(),
             cluster_domain: cfg.cluster_domain.clone(),
             cluster_cidr: cfg.pod_cidr,
             node_cidr_mask_size: policy.mask,

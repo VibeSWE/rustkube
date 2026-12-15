@@ -36,7 +36,7 @@ use crate::endpointslice::{HEADLESS_LABEL, find_port};
 use crate::resource::Kube;
 use crate::util::{
     ControllerContext, is_conflict, is_namespace_terminating, is_not_found, is_pod_ready,
-    is_pod_terminal, labels_contain, object_ref,
+    is_pod_terminal, labels_contain, map_selector_to_soa, object_ref,
 };
 
 /// Maximum addresses stored in a single `v1/Endpoints` resource before
@@ -573,32 +573,25 @@ impl<C, S> core::fmt::Debug for EndpointsController<C, S> {
     }
 }
 
-fn services_selecting(svc_lister: &Lister<SvcObj>, pod: &Pod) -> Vec<ObjectKey> {
-    let labels = pod.metadata.labels_or_empty();
+fn map_pod_event(svc_lister: &Lister<SvcObj>, event: &InformerEvent<PodObj>) -> Vec<ObjectKey> {
+    let new_pod = event.object();
+    let new_labels = new_pod.metadata.labels_or_empty();
+    let old_labels = event
+        .old_object()
+        .map(|old| old.metadata.labels_or_empty())
+        .filter(|old| *old != new_labels);
     svc_lister
-        .list_namespace(&pod.metadata.namespace)
+        .list_namespace(&new_pod.metadata.namespace)
         .iter()
         .filter(|s| service_wants_endpoints(s))
         .filter(|s| {
-            s.spec
-                .selector
-                .as_ref()
-                .is_some_and(|sel| labels_contain(labels, sel))
+            s.spec.selector.as_ref().is_some_and(|sel| {
+                labels_contain(new_labels, sel)
+                    || old_labels.is_some_and(|old| labels_contain(old, sel))
+            })
         })
         .map(|s| ObjectKey::namespaced(&s.metadata.namespace, &s.metadata.name))
         .collect()
-}
-
-fn map_pod_event(svc_lister: &Lister<SvcObj>, event: &InformerEvent<PodObj>) -> Vec<ObjectKey> {
-    let mut keys = services_selecting(svc_lister, event.object());
-    if let Some(old) = event.old_object() {
-        for k in services_selecting(svc_lister, old) {
-            if !keys.contains(&k) {
-                keys.push(k);
-            }
-        }
-    }
-    keys
 }
 
 /// Matches upstream `endpointsInformer`: ONLY enqueue on `Deleted` events so
@@ -708,7 +701,12 @@ where
             return Ok(ReconcileAction::Done);
         }
 
-        let pods = self.pod_lister.list_namespace(key.namespace());
+        let pods = map_selector_to_soa(svc.spec.selector.as_ref())
+            .map(|sel| {
+                self.pod_lister
+                    .list_namespace_by_selector(key.namespace(), &sel)
+            })
+            .unwrap_or_default();
         let mut subsets = compute_subsets(&svc, &pods);
         let truncated = truncate_subsets(&mut subsets, self.max_capacity);
         let labels = desired_labels(&svc);
@@ -727,8 +725,8 @@ where
             }
         }
 
-        let mut next = match current {
-            Some(cur) => (*cur).clone(),
+        let mut next = match current.as_ref() {
+            Some(cur) => (**cur).clone(),
             None => {
                 let mut ep = Endpoints::default();
                 ep.metadata.name.clone_from(&svc.metadata.name);
@@ -751,6 +749,8 @@ where
             }
         }
 
+        // Upstream controller bootstrap RBAC grants `update` (without `patch`)
+        // on Endpoints, so retain PUT/update for RBAC parity.
         let res = if create {
             self.ctx
                 .sink

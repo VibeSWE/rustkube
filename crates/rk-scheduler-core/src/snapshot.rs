@@ -66,12 +66,32 @@ pub(crate) struct NodeSlot {
     in_use: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct PodSlot {
     pub(crate) info: Option<Arc<PodInfo>>,
     pub(crate) node: u32,
+    node_pos: u32,
+    anti_pos: u32,
+    aff_pos: u32,
+    ns_pos: u32,
     assumed: bool,
 }
+
+impl Default for PodSlot {
+    fn default() -> Self {
+        Self {
+            info: None,
+            node: 0,
+            node_pos: NOT_LIVE,
+            anti_pos: NOT_LIVE,
+            aff_pos: NOT_LIVE,
+            ns_pos: NOT_LIVE,
+            assumed: false,
+        }
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<PodSlot>() <= 64);
 
 /// A pending pod nominated onto `node` (by preemption).
 #[derive(Debug, Default)]
@@ -105,6 +125,7 @@ pub struct ClusterSnapshot {
     free_pods: Vec<u32>,
     pub(crate) anti_affinity_pods: Vec<u32>,
     pub(crate) affinity_pods: Vec<u32>,
+    pub(crate) pods_by_ns: FxHashMap<Sym, Vec<u32>>,
     domains: FxHashMap<(Sym, Sym), u32>,
     namespaces: FxHashMap<Sym, Labels>,
     nominated: Vec<NominatedSlot>,
@@ -143,6 +164,7 @@ impl ClusterSnapshot {
             free_pods: Vec::new(),
             anti_affinity_pods: Vec::new(),
             affinity_pods: Vec::new(),
+            pods_by_ns: FxHashMap::default(),
             domains: FxHashMap::default(),
             namespaces: FxHashMap::default(),
             nominated: Vec::new(),
@@ -231,6 +253,13 @@ impl ClusterSnapshot {
         #[cfg(test)]
         crate::work::bump(crate::work::NS_LABEL_LOOKUPS);
         self.namespaces.get(&ns)
+    }
+
+    /// Pod slots belonging to namespace `ns` (bound + assumed; may include
+    /// pods on phantom nodes, which callers filter via `nodes[slot.node].info`).
+    #[inline]
+    pub(crate) fn pods_in_namespace(&self, ns: Sym) -> &[u32] {
+        self.pods_by_ns.get(&ns).map_or(&[], Vec::as_slice)
     }
 
     // ---------------------------------------------------------------------
@@ -686,12 +715,24 @@ impl ClusterSnapshot {
             self.pods.push(PodSlot::default());
             u32::try_from(self.pods.len().saturating_sub(1)).unwrap_or(u32::MAX)
         };
-        if info.has_required_anti_affinity() {
+        let anti_pos = if info.has_required_anti_affinity() {
+            let pos = u32::try_from(self.anti_affinity_pods.len()).unwrap_or(NOT_LIVE);
             self.anti_affinity_pods.push(slot);
-        }
-        if info.has_affinity() {
+            pos
+        } else {
+            NOT_LIVE
+        };
+        let aff_pos = if info.has_affinity() {
+            let pos = u32::try_from(self.affinity_pods.len()).unwrap_or(NOT_LIVE);
             self.affinity_pods.push(slot);
-        }
+            pos
+        } else {
+            NOT_LIVE
+        };
+        let ns_vec = self.pods_by_ns.entry(info.namespace).or_default();
+        let ns_pos = u32::try_from(ns_vec.len()).unwrap_or(NOT_LIVE);
+        ns_vec.push(slot);
+        let mut node_pos = NOT_LIVE;
         if let Some(n) = self.nodes.get_mut(node as usize) {
             n.requested.accumulate(&info.requests, 1);
             n.non_zero_cpu = n.non_zero_cpu.saturating_add(info.non_zero_cpu);
@@ -703,6 +744,7 @@ impl ClusterSnapshot {
                     n.ports.push((hp, 1));
                 }
             }
+            node_pos = u32::try_from(n.pods.len()).unwrap_or(NOT_LIVE);
             n.pods.push(slot);
             n.generation = generation;
         }
@@ -710,24 +752,72 @@ impl ClusterSnapshot {
         if let Some(p) = self.pods.get_mut(slot as usize) {
             p.info = Some(info);
             p.node = node;
+            p.node_pos = node_pos;
+            p.anti_pos = anti_pos;
+            p.aff_pos = aff_pos;
+            p.ns_pos = ns_pos;
             p.assumed = assumed;
         }
     }
 
     fn release_pod_slot(&mut self, slot: u32) -> Option<Arc<PodInfo>> {
-        let (info, node) = {
+        let (info, node, node_pos, anti_pos, aff_pos, ns_pos) = {
             let p = self.pods.get_mut(slot as usize)?;
             let info = p.info.take()?;
             p.assumed = false;
-            (info, p.node)
+            let node = p.node;
+            let node_pos = core::mem::replace(&mut p.node_pos, NOT_LIVE);
+            let anti_pos = core::mem::replace(&mut p.anti_pos, NOT_LIVE);
+            let aff_pos = core::mem::replace(&mut p.aff_pos, NOT_LIVE);
+            let ns_pos = core::mem::replace(&mut p.ns_pos, NOT_LIVE);
+            (info, node, node_pos, anti_pos, aff_pos, ns_pos)
         };
         self.generation += 1;
         let generation = self.generation;
         self.pod_index.remove(info.key.as_ref());
         self.free_pods.push(slot);
-        remove_value(&mut self.anti_affinity_pods, slot);
-        remove_value(&mut self.affinity_pods, slot);
-        if let Some(n) = self.nodes.get_mut(node as usize) {
+        if info.has_required_anti_affinity() && anti_pos != NOT_LIVE {
+            let pos = anti_pos as usize;
+            if pos < self.anti_affinity_pods.len() {
+                self.anti_affinity_pods.swap_remove(pos);
+                if let Some(&moved) = self.anti_affinity_pods.get(pos) {
+                    if let Some(m) = self.pods.get_mut(moved as usize) {
+                        m.anti_pos = anti_pos;
+                    }
+                }
+            }
+        }
+        if info.has_affinity() && aff_pos != NOT_LIVE {
+            let pos = aff_pos as usize;
+            if pos < self.affinity_pods.len() {
+                self.affinity_pods.swap_remove(pos);
+                if let Some(&moved) = self.affinity_pods.get(pos) {
+                    if let Some(m) = self.pods.get_mut(moved as usize) {
+                        m.aff_pos = aff_pos;
+                    }
+                }
+            }
+        }
+        // Keep empty `Vec` buckets warm across steady-state assume/forget so
+        // `insert_pod_slot` never allocates; `compact_interner_keeping` prunes
+        // empty buckets on cold GC paths.
+        if ns_pos != NOT_LIVE {
+            let pos = ns_pos as usize;
+            let moved = self.pods_by_ns.get_mut(&info.namespace).and_then(|v| {
+                if pos < v.len() {
+                    v.swap_remove(pos);
+                    v.get(pos).copied()
+                } else {
+                    None
+                }
+            });
+            if let Some(moved) = moved {
+                if let Some(m) = self.pods.get_mut(moved as usize) {
+                    m.ns_pos = ns_pos;
+                }
+            }
+        }
+        let moved_node_pod = if let Some(n) = self.nodes.get_mut(node as usize) {
             n.requested.accumulate(&info.requests, -1);
             n.non_zero_cpu = n.non_zero_cpu.saturating_sub(info.non_zero_cpu);
             n.non_zero_mem = n.non_zero_mem.saturating_sub(info.non_zero_mem);
@@ -742,8 +832,26 @@ impl ClusterSnapshot {
                     }
                 }
             }
-            remove_value(&mut n.pods, slot);
+            let moved = if node_pos != NOT_LIVE {
+                let pos = node_pos as usize;
+                if pos < n.pods.len() {
+                    n.pods.swap_remove(pos);
+                    n.pods.get(pos).copied()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             n.generation = generation;
+            moved
+        } else {
+            None
+        };
+        if let Some(moved) = moved_node_pod {
+            if let Some(m) = self.pods.get_mut(moved as usize) {
+                m.node_pos = node_pos;
+            }
         }
         self.maybe_free_node(node);
         Some(info)
@@ -835,6 +943,10 @@ impl ClusterSnapshot {
                 info.mark_syms(&mut marks);
             }
         }
+        self.pods_by_ns.retain(|_, v| !v.is_empty());
+        for &ns in self.pods_by_ns.keys() {
+            marks.mark(ns);
+        }
         for &(k, v) in self.domains.keys() {
             marks.mark(k);
             marks.mark(v);
@@ -902,6 +1014,10 @@ impl ClusterSnapshot {
         shrink_map(&mut self.pod_index);
         shrink_vec(&mut self.anti_affinity_pods);
         shrink_vec(&mut self.affinity_pods);
+        for v in self.pods_by_ns.values_mut() {
+            shrink_vec(v);
+        }
+        shrink_map(&mut self.pods_by_ns);
 
         shrink_map(&mut self.domains);
         shrink_map(&mut self.namespaces);
@@ -961,6 +1077,16 @@ impl ClusterSnapshot {
             .iter()
             .filter_map(|&p| self.pod_key(p))
             .collect();
+        d.pods_by_ns = self
+            .pods_by_ns
+            .iter()
+            .filter(|(_, slots)| !slots.is_empty())
+            .map(|(&ns, slots)| {
+                let mut keys: Vec<String> = slots.iter().filter_map(|&p| self.pod_key(p)).collect();
+                keys.sort();
+                (self.resolve(ns), keys)
+            })
+            .collect();
         d.assumed = self
             .pod_index
             .iter()
@@ -1000,12 +1126,18 @@ impl ClusterSnapshot {
                 by_node.entry(s.name).or_default().has_node = true;
             }
         }
+        let mut by_ns: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
         // PERF-ALLOW(hot-loop-alloc): cold oracle/diagnostic digest path, never on the scheduling hot path.
         for p in &self.pods {
             let Some(info) = &p.info else { continue };
             let Some(node) = self.nodes.get(p.node as usize) else {
                 continue;
             };
+            by_ns
+                .entry(self.resolve(info.namespace))
+                .or_default()
+                .push(info.key.to_string());
             let agg = by_node.entry(node.name).or_default();
             agg.requested.accumulate(&info.requests, 1);
             agg.non_zero_cpu += info.non_zero_cpu;
@@ -1035,6 +1167,13 @@ impl ClusterSnapshot {
                     .or_default() += 1;
             }
         }
+        d.pods_by_ns = by_ns
+            .into_iter()
+            .map(|(ns, mut keys)| {
+                keys.sort();
+                (ns, keys)
+            })
+            .collect();
         d.topology_domains = domains.into_iter().map(|((k, v), c)| (k, v, c)).collect();
         // PERF-ALLOW(hot-loop-alloc): cold oracle/diagnostic digest path, never on the scheduling hot path.
         for (name, mut agg) in by_node {
@@ -1114,6 +1253,68 @@ impl ClusterSnapshot {
                 .is_some_and(|i| i.key == *key);
             if !ok {
                 return Err(err_cold(ErrorKind::IndexDrift, "pod index drift"));
+            }
+        }
+        for (pos, &slot) in self.anti_affinity_pods.iter().enumerate() {
+            let ok = self.pods.get(slot as usize).is_some_and(|p| {
+                p.anti_pos as usize == pos
+                    && p.info
+                        .as_ref()
+                        .is_some_and(|i| i.has_required_anti_affinity())
+            });
+            if !ok {
+                return Err(err_cold(
+                    ErrorKind::IndexDrift,
+                    "anti_affinity_pods position drift",
+                ));
+            }
+        }
+        for (pos, &slot) in self.affinity_pods.iter().enumerate() {
+            let ok = self.pods.get(slot as usize).is_some_and(|p| {
+                p.aff_pos as usize == pos && p.info.as_ref().is_some_and(|i| i.has_affinity())
+            });
+            if !ok {
+                return Err(err_cold(
+                    ErrorKind::IndexDrift,
+                    "affinity_pods position drift",
+                ));
+            }
+        }
+        for (&ns, slots) in &self.pods_by_ns {
+            for (pos, &slot) in slots.iter().enumerate() {
+                let ok = self.pods.get(slot as usize).is_some_and(|p| {
+                    p.ns_pos as usize == pos && p.info.as_ref().is_some_and(|i| i.namespace == ns)
+                });
+                if !ok {
+                    return Err(err_cold(ErrorKind::IndexDrift, "pods_by_ns position drift"));
+                }
+            }
+        }
+        for (node_idx, s) in self.nodes.iter().enumerate() {
+            if !s.in_use {
+                continue;
+            }
+            for (pos, &slot) in s.pods.iter().enumerate() {
+                let ok = self.pods.get(slot as usize).is_some_and(|p| {
+                    p.info.is_some() && p.node as usize == node_idx && p.node_pos as usize == pos
+                });
+                if !ok {
+                    return Err(err_cold(ErrorKind::IndexDrift, "node pods position drift"));
+                }
+            }
+        }
+        for p in &self.pods {
+            let Some(info) = p.info.as_ref() else {
+                continue;
+            };
+            if info.has_required_anti_affinity() != (p.anti_pos != NOT_LIVE) {
+                return Err(err_cold(ErrorKind::IndexDrift, "pod anti_pos flag drift"));
+            }
+            if info.has_affinity() != (p.aff_pos != NOT_LIVE) {
+                return Err(err_cold(ErrorKind::IndexDrift, "pod aff_pos flag drift"));
+            }
+            if p.node_pos == NOT_LIVE || p.ns_pos == NOT_LIVE {
+                return Err(err_cold(ErrorKind::IndexDrift, "pod slot position unset"));
             }
         }
         if self.domains.values().any(|&c| c == 0) {
@@ -1259,6 +1460,8 @@ pub struct IndexDigest {
     pub anti_affinity_pods: Vec<String>,
     /// Pods with any (anti-)affinity, sorted.
     pub affinity_pods: Vec<String>,
+    /// Pods grouped by namespace (`(namespace, sorted pod keys)`), sorted.
+    pub pods_by_ns: Vec<(String, Vec<String>)>,
     /// `(key, value, node count)`, sorted.
     pub topology_domains: Vec<(String, String, u32)>,
     /// Namespaces with labels, sorted.
@@ -1274,6 +1477,7 @@ impl IndexDigest {
         self.assumed.sort();
         self.anti_affinity_pods.sort();
         self.affinity_pods.sort();
+        self.pods_by_ns.sort();
         self.topology_domains.sort();
         self.namespaces.sort();
         self.nominated.sort();
@@ -1486,6 +1690,179 @@ mod tests {
         assert_eq!(snap.interner().len(), baseline_syms);
         assert!(snap.pods.capacity() <= SHRINK_MIN_CAP);
         assert!(snap.pod_index.capacity() <= SHRINK_MIN_CAP);
+        snap.verify_indexes().unwrap();
+    }
+
+    #[test]
+    fn pods_by_ns_scales_spread_and_interpod_to_namespace_pods_and_keeps_cross_ns_existing_affinity()
+     {
+        let mut snap = ClusterSnapshot::new();
+        for i in 0..8 {
+            let name = format!("n-{i}");
+            let n = NodeInput::new(&name, 16_000, 64 * GI, 110)
+                .label(HOST, &name)
+                .label(ZONE, &format!("zone-{}", i % 4))
+                .label("rack", &format!("rack-{}", i % 2));
+            snap.upsert_node(&n).unwrap();
+        }
+        // Populate 500 pods in unrelated namespaces.
+        for i in 0..500 {
+            let ns = format!("noise-{}", i % 25);
+            let p = PodInput::new(&ns, &format!("bg-{i}"))
+                .label("app", "web")
+                .request(50, 32 * 1024 * 1024)
+                .on_node(&format!("n-{}", i % 8));
+            snap.upsert_pod(&p).unwrap();
+        }
+        // One existing pod in an unrelated namespace with cluster-wide
+        // (`namespaceSelector: {}`) preferred affinity targeting our incoming
+        // pod's label: must STILL contribute to InterPodAffinity PreScore!
+        let mut cross_ns = PodInput::new("cross-ns", "watcher")
+            .label("role", "watcher")
+            .request(50, 32 * 1024 * 1024)
+            .on_node("n-7");
+        let mut cross_term =
+            PodAffinityTermInput::new(HOST, LabelSelectorInput::labels(&[("app", "target-web")]));
+        cross_term.namespace_selector = Some(LabelSelectorInput::default());
+        cross_ns.pod_affinity.preferred.push((100, cross_term));
+        snap.upsert_pod(&cross_ns).unwrap();
+
+        // Only 3 pods in the target namespace on n-0..n-2.
+        for i in 0..3 {
+            let p = PodInput::new("target", &format!("t-{i}"))
+                .label("app", "target-web")
+                .request(50, 32 * 1024 * 1024)
+                .on_node(&format!("n-{i}"));
+            snap.upsert_pod(&p).unwrap();
+        }
+        snap.verify_indexes().unwrap();
+
+        // Incoming pod in "target" with 2 hard spread constraints, 2 soft
+        // spread constraints (zone + hostname), required anti-affinity, and
+        // preferred affinity all scoped to "target".
+        let mut pod_in = PodInput::new("target", "incoming")
+            .label("app", "target-web")
+            .request(50, 32 * 1024 * 1024)
+            .spread(
+                1,
+                ZONE,
+                "DoNotSchedule",
+                LabelSelectorInput::labels(&[("app", "target-web")]),
+            )
+            .spread(
+                2,
+                "rack",
+                "DoNotSchedule",
+                LabelSelectorInput::labels(&[("app", "target-web")]),
+            )
+            .spread(
+                1,
+                ZONE,
+                "ScheduleAnyway",
+                LabelSelectorInput::labels(&[("app", "target-web")]),
+            )
+            .spread(
+                1,
+                HOST,
+                "ScheduleAnyway",
+                LabelSelectorInput::labels(&[("app", "target-web")]),
+            );
+        pod_in
+            .pod_anti_affinity
+            .required
+            .push(PodAffinityTermInput::new(
+                HOST,
+                LabelSelectorInput::labels(&[("app", "target-web")]),
+            ));
+        pod_in.pod_affinity.preferred.push((
+            10,
+            PodAffinityTermInput::new(ZONE, LabelSelectorInput::labels(&[("app", "target-web")])),
+        ));
+        let pod = snap.compile_pod(&pod_in).unwrap();
+
+        let mut sched = GenericScheduler::new(SchedulerConfig::default());
+        let mut scratch = ScheduleScratch::new();
+        crate::work::take();
+        let out = sched.schedule_pod(&snap, &pod, &mut scratch);
+        let counts = crate::work::take();
+
+        assert!(
+            matches!(out, ScheduleOutcome::Scheduled(_)),
+            "expected scheduled, got {out:?}"
+        );
+        // Must have evaluated far fewer selectors than the 500 unrelated pods!
+        let sel_evals = counts[crate::work::SELECTOR_EVALS];
+        assert!(
+            sel_evals < 64,
+            "selector evals should scale with O(P_ns=3), not O(P_cluster=504), got {sel_evals}"
+        );
+        // Cross-namespace existing pod on n-7 with weight 100 must give n-7
+        // the maximum InterPodAffinity normalized score (100).
+        let n7 = snap.node_id("n-7").unwrap();
+        assert_eq!(
+            scratch.plugin_score(n7, crate::ScorePlugin::InterPodAffinity),
+            Some(100),
+            "cross-namespace existing pod affinity must still score n-7"
+        );
+    }
+
+    #[test]
+    fn intrusive_o1_pod_slot_removals_preserve_all_indexes() {
+        let mut snap = ClusterSnapshot::new();
+        for i in 0..3 {
+            snap.upsert_node(&NodeInput::new(&format!("n-{i}"), 8_000, 32 * GI, 110))
+                .unwrap();
+        }
+        let mut keys = Vec::new();
+        for i in 0..30 {
+            let ns = format!("ns-{}", i % 3);
+            let name = format!("p-{i}");
+            let mut p = PodInput::new(&ns, &name)
+                .label("app", "x")
+                .request(100, GI / 8)
+                .on_node(&format!("n-{}", i % 3));
+            if i % 2 == 0 {
+                p.pod_anti_affinity.required.push(PodAffinityTermInput::new(
+                    HOST,
+                    LabelSelectorInput::labels(&[("app", "other")]),
+                ));
+            }
+            if i % 3 == 0 {
+                p.pod_affinity.preferred.push((
+                    10,
+                    PodAffinityTermInput::new(ZONE, LabelSelectorInput::labels(&[("app", "x")])),
+                ));
+            }
+            snap.upsert_pod(&p).unwrap();
+            keys.push((ns, name));
+            snap.verify_indexes().unwrap();
+        }
+        // Assume and forget a few pods interleaved with deleting first, middle,
+        // and last entries across every intrusive list.
+        let assumed = snap
+            .compile_pod(&PodInput::new("ns-1", "assumed-a").label("app", "a"))
+            .unwrap();
+        let n0 = snap.node_id("n-0").unwrap();
+        snap.assume_pod(Arc::clone(&assumed), n0).unwrap();
+        snap.verify_indexes().unwrap();
+
+        for idx in [0usize, 15, 29, 1, 14, 28, 7, 22, 3, 19] {
+            let (ns, name) = &keys[idx];
+            assert!(snap.remove_pod(ns, name));
+            snap.verify_indexes().unwrap();
+        }
+        snap.forget_pod(&assumed.key).unwrap();
+        snap.verify_indexes().unwrap();
+
+        for (ns, name) in &keys {
+            snap.remove_pod(ns, name);
+            snap.verify_indexes().unwrap();
+        }
+        assert_eq!(snap.num_pods(), 0);
+        assert!(snap.anti_affinity_pods.is_empty());
+        assert!(snap.affinity_pods.is_empty());
+        snap.compact_interner();
+        assert!(snap.pods_by_ns.is_empty());
         snap.verify_indexes().unwrap();
     }
 }

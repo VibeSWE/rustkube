@@ -46,7 +46,8 @@ use crate::consts::{
     ANN_BOUND_BY_CONTROLLER, ANN_DYNAMICALLY_PROVISIONED, ANN_SELECTED_NODE, CLAIM_BOUND,
     CLAIM_LOST, ERR_REASON_BIND_CONFLICT, ERR_REASON_MAX_VOLUME_COUNT, ERR_REASON_NODE_CONFLICT,
     ERR_REASON_NOT_ENOUGH_SPACE, ERR_REASON_PV_NOT_EXIST, ERR_UNBOUND_IMMEDIATE, LOCAL_CSI_DRIVER,
-    LOCAL_PATH_PROVISIONER, NOT_SUPPORTED_PROVISIONER, RESOURCE_STORAGE, VOLUME_BOUND,
+    LOCAL_PATH_PROVISIONER, NOT_SUPPORTED_PROVISIONER, RESOURCE_STORAGE, VOLUME_AVAILABLE,
+    VOLUME_BOUND,
 };
 use crate::matching::{MatchNode, find_matching_volume};
 use crate::topology::{pv_node_affinity_matches, topology_terms_match};
@@ -346,11 +347,46 @@ pub fn pvc_key(namespace: &str, name: &str) -> String {
     k
 }
 
+/// Secondary-index bucket of one PV for [`VolumeBinder::match_static`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum PvIndexKey {
+    /// Unbound (`claim_ref.is_none()`), `Available`, non-deleting PV grouped by
+    /// `pv_class(pv)`.
+    Available(String),
+    /// Non-deleting PV with `spec.claimRef` grouped by `(namespace, name)`.
+    ClaimRef(String, String),
+}
+
+fn pv_index_key(pv: &PersistentVolume) -> Option<PvIndexKey> {
+    if pv.metadata.deletion_timestamp.is_some() {
+        return None;
+    }
+    if let Some(claim_ref) = pv.spec.claim_ref.as_deref() {
+        return Some(PvIndexKey::ClaimRef(
+            claim_ref.namespace.clone(),
+            claim_ref.name.clone(),
+        ));
+    }
+    if pv.status.phase == VOLUME_AVAILABLE {
+        return Some(PvIndexKey::Available(pv_class(pv).to_owned()));
+    }
+    None
+}
+
 /// Scheduler volume binder state (informer caches + assumptions + per-node
 /// volume usage for CSI limits).
 #[derive(Debug, Default)]
 pub struct VolumeBinder {
     pvs: AssumeCache<PersistentVolume>,
+    /// Current secondary-index bucket of each indexed PV name, kept strictly in
+    /// sync with `pvs` on upsert / remove / assume / restore.
+    pv_index_state: HashMap<String, PvIndexKey>,
+    /// Unbound `Available` (non-deleting) PV names grouped by `storageClassName`.
+    available_pvs_by_class: HashMap<String, BTreeSet<String>>,
+    /// Non-deleting PV names with `spec.claimRef` grouped by `namespace -> name`,
+    /// so pre-bound / reserved PVs are resolved in O(1) without heap allocation
+    /// or scanning all PVs.
+    pvs_by_claim_ref: HashMap<String, HashMap<String, BTreeSet<String>>>,
     pvcs: AssumeCache<PersistentVolumeClaim>,
     classes: HashMap<String, Arc<StorageClass>>,
     csi_nodes: HashMap<String, Arc<CSINode>>,
@@ -386,11 +422,79 @@ impl VolumeBinder {
     pub fn upsert_pv(&mut self, pv: Arc<PersistentVolume>) {
         let key = pv.metadata.name.clone();
         self.pvs.upsert(&key, pv);
+        self.sync_pv_index(&key);
     }
 
     /// Informer delete of a PV.
     pub fn remove_pv(&mut self, name: &str) {
         self.pvs.remove(name);
+        self.sync_pv_index(name);
+    }
+
+    /// Synchronizes `available_pvs_by_class` and `pvs_by_claim_ref` for `name`
+    /// against its current latest (possibly assumed) state in `self.pvs`.
+    fn sync_pv_index(&mut self, name: &str) {
+        let next = self.pvs.get(name).and_then(|pv| pv_index_key(pv));
+        if self.pv_index_state.get(name) == next.as_ref() {
+            return;
+        }
+        if let Some(old) = self.pv_index_state.remove(name) {
+            match &old {
+                PvIndexKey::Available(class) => {
+                    if let Some(names) = self.available_pvs_by_class.get_mut(class.as_str()) {
+                        names.remove(name);
+                        if names.is_empty() {
+                            self.available_pvs_by_class.remove(class.as_str());
+                        }
+                    }
+                }
+                PvIndexKey::ClaimRef(ns, claim_name) => {
+                    if let Some(ns_map) = self.pvs_by_claim_ref.get_mut(ns.as_str()) {
+                        if let Some(names) = ns_map.get_mut(claim_name.as_str()) {
+                            names.remove(name);
+                            if names.is_empty() {
+                                ns_map.remove(claim_name.as_str());
+                            }
+                        }
+                        if ns_map.is_empty() {
+                            self.pvs_by_claim_ref.remove(ns.as_str());
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(new_key) = next {
+            match &new_key {
+                PvIndexKey::Available(class) => {
+                    self.available_pvs_by_class
+                        .entry(class.clone())
+                        .or_default()
+                        .insert(name.to_owned());
+                }
+                PvIndexKey::ClaimRef(ns, claim_name) => {
+                    self.pvs_by_claim_ref
+                        .entry(ns.clone())
+                        .or_default()
+                        .entry(claim_name.clone())
+                        .or_default()
+                        .insert(name.to_owned());
+                }
+            }
+            self.pv_index_state.insert(name.to_owned(), new_key);
+        } else {
+            if self.pv_index_state.capacity() > 256
+                && self.pv_index_state.capacity() > self.pv_index_state.len().saturating_mul(4)
+            {
+                self.pv_index_state
+                    .shrink_to(self.pv_index_state.len().saturating_mul(2));
+            }
+            if self.pvs_by_claim_ref.capacity() > 256
+                && self.pvs_by_claim_ref.capacity() > self.pvs_by_claim_ref.len().saturating_mul(4)
+            {
+                self.pvs_by_claim_ref
+                    .shrink_to(self.pvs_by_claim_ref.len().saturating_mul(2));
+            }
+        }
     }
 
     /// Informer add / update of a PVC.
@@ -725,14 +829,29 @@ impl VolumeBinder {
                 continue;
             }
             let class = claim_class(pvc);
-            // Keep pre-bound PVs in the candidate set so a pre-bound PV whose
-            // CSI driver is absent on `node` blocks scheduling onto `node`
-            // instead of falling through to dynamic provisioning; for general
-            // Available PVs, require the PV's CSI driver to exist on `node`.
-            let candidates = self.pvs.values().map(|a| &**a).filter(|pv| {
-                pv_class(pv) == class
-                    && (is_volume_bound_to_claim(pv, pvc) || self.pv_driver_on_node(pv, node))
-            });
+            // Visit PVs referencing this claim first (pre-bound / reserved),
+            // then unbound `Available` PVs in `class`, avoiding a full scan of
+            // unrelated bound PVs in the cluster. Keep pre-bound PVs in the
+            // candidate set so a pre-bound PV whose CSI driver is absent on
+            // `node` blocks scheduling onto `node` instead of falling through
+            // to dynamic provisioning; for general Available PVs, require the
+            // PV's CSI driver to exist on `node`.
+            let prebound = self
+                .pvs_by_claim_ref
+                .get(pvc.metadata.namespace.as_str())
+                .and_then(|ns| ns.get(pvc.metadata.name.as_str()))
+                .into_iter()
+                .flatten();
+            let available = self.available_pvs_by_class.get(class).into_iter().flatten();
+            let candidates = prebound
+                .chain(available)
+                .filter_map(|name| self.pvs.get(name))
+                .map(|a| &**a)
+                .filter(|pv| {
+                    probe::pv_scanned();
+                    pv_class(pv) == class
+                        && (is_volume_bound_to_claim(pv, pvc) || self.pv_driver_on_node(pv, node))
+                });
             let hit = find_matching_volume(
                 pvc,
                 candidates,
@@ -1244,6 +1363,7 @@ impl VolumeBinder {
                     self.revert(&plan);
                     return Err(e.0);
                 }
+                self.sync_pv_index(&pv.metadata.name);
             }
             plan.static_bindings.push(PlannedBinding {
                 pv,
@@ -1309,7 +1429,10 @@ impl VolumeBinder {
     pub fn revert(&mut self, plan: &BindPlan) -> bool {
         let mut released = false;
         for b in plan.static_bindings.iter().filter(|b| b.owned) {
-            released |= self.pvs.restore(&b.pv.metadata.name, &plan.owner);
+            if self.pvs.restore(&b.pv.metadata.name, &plan.owner) {
+                self.sync_pv_index(&b.pv.metadata.name);
+                released = true;
+            }
         }
         for p in plan.provisions.iter().filter(|p| p.owned) {
             let key = pvc_key(&p.pvc.metadata.namespace, &p.pvc.metadata.name);
@@ -1362,6 +1485,8 @@ mod probe {
     pub(super) const fn csi_node_scanned() {}
     #[inline]
     pub(super) const fn attachment_visited() {}
+    #[inline]
+    pub(super) const fn pv_scanned() {}
 }
 
 /// Test-only work counters for the per-node Filter hot path (thread-local,
@@ -1373,6 +1498,7 @@ mod probe {
     thread_local! {
         static CSI_NODE_SCANS: Cell<usize> = const { Cell::new(0) };
         static ATTACHMENT_VISITS: Cell<usize> = const { Cell::new(0) };
+        static PV_SCANS: Cell<usize> = const { Cell::new(0) };
     }
 
     /// One `CSINode` inspected for the built-in local CSI driver.
@@ -1385,12 +1511,22 @@ mod probe {
         ATTACHMENT_VISITS.with(|c| c.set(c.get().saturating_add(1)));
     }
 
+    /// One PV inspected as a candidate in `match_static`.
+    pub(super) fn pv_scanned() {
+        PV_SCANS.with(|c| c.set(c.get().saturating_add(1)));
+    }
+
     /// `(csi_node_scans, attachment_visits)` since the last call (resets).
     pub(super) fn take() -> (usize, usize) {
         (
             CSI_NODE_SCANS.with(|c| c.replace(0)),
             ATTACHMENT_VISITS.with(|c| c.replace(0)),
         )
+    }
+
+    /// PVs inspected in `match_static` since the last call (resets).
+    pub(super) fn take_pv_scans() -> usize {
+        PV_SCANS.with(|c| c.replace(0))
     }
 }
 
@@ -2201,5 +2337,281 @@ mod tests {
             "node_pods capacity should shrink, got {}",
             b.node_pods.capacity()
         );
+    }
+
+    #[test]
+    fn match_static_uses_secondary_pv_index_and_skips_bound_and_other_class_pvs() {
+        use rk_api_core::ObjectReference;
+
+        let mut b = VolumeBinder::new();
+        for class in ["fast", "slow"] {
+            b.set_class(
+                class,
+                Some(Arc::new(StorageClass {
+                    metadata: meta(class),
+                    provisioner: "kubernetes.io/no-provisioner".to_owned(),
+                    volume_binding_mode: Some("WaitForFirstConsumer".to_owned()),
+                    ..StorageClass::default()
+                })),
+            );
+        }
+
+        // 400 bound PVs in "fast" + 400 available PVs in "slow".
+        for i in 0..400 {
+            let mut bound = PersistentVolume {
+                metadata: meta(&format!("bound-fast-{i}")),
+                ..PersistentVolume::default()
+            };
+            bound.spec.storage_class_name = "fast".to_owned();
+            bound.spec.capacity = Some(storage("10Gi"));
+            bound.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+            bound.spec.claim_ref = Some(Box::new(ObjectReference {
+                namespace: "ns".to_owned(),
+                name: format!("other-claim-{i}"),
+                uid: format!("uid-other-{i}"),
+                ..ObjectReference::default()
+            }));
+            bound.status.phase = "Bound".to_owned();
+            b.upsert_pv(Arc::new(bound));
+
+            let mut slow = PersistentVolume {
+                metadata: meta(&format!("avail-slow-{i}")),
+                ..PersistentVolume::default()
+            };
+            slow.spec.storage_class_name = "slow".to_owned();
+            slow.spec.capacity = Some(storage("10Gi"));
+            slow.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+            slow.status.phase = "Available".to_owned();
+            b.upsert_pv(Arc::new(slow));
+        }
+
+        // Only 3 available PVs in "fast" (1Gi, 5Gi, 10Gi).
+        for (name, size) in [
+            ("avail-fast-1", "1Gi"),
+            ("avail-fast-5", "5Gi"),
+            ("avail-fast-10", "10Gi"),
+        ] {
+            let mut pv = PersistentVolume {
+                metadata: meta(name),
+                ..PersistentVolume::default()
+            };
+            pv.spec.storage_class_name = "fast".to_owned();
+            pv.spec.capacity = Some(storage(size));
+            pv.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+            pv.status.phase = "Available".to_owned();
+            b.upsert_pv(Arc::new(pv));
+        }
+
+        let mut pvc = PersistentVolumeClaim {
+            metadata: ObjectMeta {
+                namespace: "ns".to_owned(),
+                ..meta("want-fast")
+            },
+            ..PersistentVolumeClaim::default()
+        };
+        pvc.spec.storage_class_name = Some("fast".to_owned());
+        pvc.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+        pvc.spec.resources.requests = Some(storage("4Gi"));
+        b.upsert_pvc(Arc::new(pvc));
+
+        let mut pod = Pod {
+            metadata: ObjectMeta {
+                namespace: "ns".to_owned(),
+                ..meta("pod-fast")
+            },
+            ..Pod::default()
+        };
+        let mut vol = Volume {
+            name: "v".to_owned(),
+            ..Volume::default()
+        };
+        vol.volume_source.persistent_volume_claim =
+            Some(Box::new(PersistentVolumeClaimVolumeSource {
+                claim_name: "want-fast".to_owned(),
+                read_only: false,
+            }));
+        pod.spec.volumes = vec![vol];
+
+        let claims = b.pod_claims(&pod).unwrap().unwrap();
+        let labels = BTreeMap::new();
+        let node = NodeView {
+            name: "n1",
+            labels: &labels,
+        };
+        let _ = probe::take_pv_scans();
+        let (reasons, vols) = b.find_pod_volumes(&claims, node);
+        let scanned = probe::take_pv_scans();
+
+        assert!(reasons.is_empty(), "expected match, got {reasons:?}");
+        assert_eq!(vols.static_bindings.len(), 1);
+        assert_eq!(vols.static_bindings[0].pv.metadata.name, "avail-fast-5");
+        assert_eq!(
+            scanned, 3,
+            "match_static must visit only the 3 available PVs in class 'fast', got {scanned}"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn pv_index_stays_synchronized_across_upsert_assume_revert_and_remove() {
+        use crate::assume::AssumeOwner;
+        use rk_api_meta::Time;
+
+        let mut b = VolumeBinder::new();
+        b.set_class(
+            "fast",
+            Some(Arc::new(StorageClass {
+                metadata: meta("fast"),
+                provisioner: "kubernetes.io/no-provisioner".to_owned(),
+                volume_binding_mode: Some("WaitForFirstConsumer".to_owned()),
+                ..StorageClass::default()
+            })),
+        );
+        b.set_class(
+            "archive",
+            Some(Arc::new(StorageClass {
+                metadata: meta("archive"),
+                provisioner: "kubernetes.io/no-provisioner".to_owned(),
+                volume_binding_mode: Some("WaitForFirstConsumer".to_owned()),
+                ..StorageClass::default()
+            })),
+        );
+
+        let mk_pv = |name: &str, rv: &str, class: &str, phase: &str| {
+            let mut pv = PersistentVolume {
+                metadata: ObjectMeta {
+                    resource_version: rv.to_owned(),
+                    ..meta(name)
+                },
+                ..PersistentVolume::default()
+            };
+            pv.spec.storage_class_name = class.to_owned();
+            pv.spec.capacity = Some(storage("5Gi"));
+            pv.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+            pv.status.phase = phase.to_owned();
+            pv
+        };
+        let mk_pvc = |name: &str, class: &str| {
+            let mut pvc = PersistentVolumeClaim {
+                metadata: ObjectMeta {
+                    namespace: "ns".to_owned(),
+                    ..meta(name)
+                },
+                ..PersistentVolumeClaim::default()
+            };
+            pvc.spec.storage_class_name = Some(class.to_owned());
+            pvc.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+            pvc.spec.resources.requests = Some(storage("4Gi"));
+            pvc
+        };
+        let mk_pod = |name: &str, claim: &str| {
+            let mut pod = Pod {
+                metadata: ObjectMeta {
+                    namespace: "ns".to_owned(),
+                    ..meta(name)
+                },
+                ..Pod::default()
+            };
+            let mut vol = Volume {
+                name: "v".to_owned(),
+                ..Volume::default()
+            };
+            vol.volume_source.persistent_volume_claim =
+                Some(Box::new(PersistentVolumeClaimVolumeSource {
+                    claim_name: claim.to_owned(),
+                    read_only: false,
+                }));
+            pod.spec.volumes = vec![vol];
+            pod
+        };
+
+        b.upsert_pv(Arc::new(mk_pv("pv-1", "10", "fast", "Available")));
+        b.upsert_pvc(Arc::new(mk_pvc("c1", "fast")));
+        b.upsert_pvc(Arc::new(mk_pvc("c2", "fast")));
+        let pod1 = mk_pod("pod-1", "c1");
+        let pod1_shared = mk_pod("pod-1-shared", "c1");
+        let pod2 = mk_pod("pod-2", "c2");
+        let labels = BTreeMap::new();
+        let node = NodeView {
+            name: "n1",
+            labels: &labels,
+        };
+
+        // 1. Assume moves pv-1 out of available_pvs_by_class into pvs_by_claim_ref["ns/c1"].
+        let c1 = b.pod_claims(&pod1).unwrap().unwrap();
+        let (reasons, vols) = b.find_pod_volumes(&c1, node);
+        assert!(reasons.is_empty());
+        let owner = AssumeOwner::new("uid-pod-1", 1);
+        let plan = b
+            .assume_pod_volumes(&pod1, node, &vols, &owner)
+            .unwrap()
+            .unwrap();
+        assert!(!b.available_pvs_by_class.contains_key("fast"));
+        assert!(
+            b.pvs_by_claim_ref
+                .get("ns")
+                .and_then(|m| m.get("c1"))
+                .is_some_and(|s| s.contains("pv-1"))
+        );
+
+        // Stale informer replay while assumed must keep pv-1 in pvs_by_claim_ref.
+        b.upsert_pv(Arc::new(mk_pv("pv-1", "10", "fast", "Available")));
+        assert!(!b.available_pvs_by_class.contains_key("fast"));
+
+        // Unrelated claim c2 scans 0 PVs and fails to bind.
+        let c2 = b.pod_claims(&pod2).unwrap().unwrap();
+        let _ = probe::take_pv_scans();
+        let (r2, _) = b.find_pod_volumes(&c2, node);
+        assert!(!r2.is_empty());
+        assert_eq!(probe::take_pv_scans(), 0);
+
+        // Shared pod referencing c1 still finds the assumed PV via pvs_by_claim_ref.
+        let c1_shared = b.pod_claims(&pod1_shared).unwrap().unwrap();
+        let (r_shared, v_shared) = b.find_pod_volumes(&c1_shared, node);
+        assert!(r_shared.is_empty());
+        assert_eq!(v_shared.static_bindings.len(), 1);
+        assert_eq!(v_shared.static_bindings[0].pv.metadata.name, "pv-1");
+
+        // 2. Revert moves pv-1 back into available_pvs_by_class["fast"].
+        assert!(b.revert(&plan));
+        assert!(
+            b.available_pvs_by_class
+                .get("fast")
+                .is_some_and(|s| s.contains("pv-1"))
+        );
+        assert!(
+            b.pvs_by_claim_ref
+                .get("ns")
+                .and_then(|m| m.get("c1"))
+                .is_none()
+        );
+        let (r2_after, v2_after) = b.find_pod_volumes(&c2, node);
+        assert!(r2_after.is_empty());
+        assert_eq!(v2_after.static_bindings[0].pv.metadata.name, "pv-1");
+
+        // 3. Reclassifying pv-1 moves it between class buckets.
+        b.upsert_pv(Arc::new(mk_pv("pv-1", "11", "archive", "Available")));
+        assert!(!b.available_pvs_by_class.contains_key("fast"));
+        assert!(
+            b.available_pvs_by_class
+                .get("archive")
+                .is_some_and(|s| s.contains("pv-1"))
+        );
+
+        // 4. Marking pv-1 terminating removes it from all buckets.
+        let mut deleting = mk_pv("pv-1", "12", "archive", "Available");
+        deleting.metadata.deletion_timestamp = Some(Time::from_unix_seconds(1_700_000_000));
+        b.upsert_pv(Arc::new(deleting));
+        assert!(b.available_pvs_by_class.is_empty());
+        assert!(b.pvs_by_claim_ref.is_empty());
+        assert!(b.pv_index_state.is_empty());
+
+        // 5. Removing pv-1 cleans up cleanly.
+        b.upsert_pv(Arc::new(mk_pv("pv-1", "13", "fast", "Available")));
+        assert_eq!(b.pv_index_state.len(), 1);
+        b.remove_pv("pv-1");
+        assert!(b.available_pvs_by_class.is_empty());
+        assert!(b.pvs_by_claim_ref.is_empty());
+        assert!(b.pv_index_state.is_empty());
     }
 }

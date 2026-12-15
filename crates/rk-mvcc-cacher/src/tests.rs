@@ -3677,3 +3677,153 @@ fn batch_runs_preserve_order_and_admit_by_watcher_id() {
     assert_eq!(first.try_next().unwrap(), None);
     assert_eq!(s.stats().watch_buffer_bytes, 0);
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn apply_committed_batch_matches_single_commits_and_secondary_index() {
+    let idx_cfg = SecondaryIndexConfig::new(
+        vec![IndexSpec::namespaced("/registry/pods/")],
+        |val: &[u8], out: &mut Vec<(String, String)>| {
+            if let Ok(s) = std::str::from_utf8(val) {
+                for pair in s.split(',') {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        out.push((k.to_owned(), v.to_owned()));
+                    }
+                }
+            }
+        },
+    );
+    let s = MvccCacher::builder().index_config(idx_cfg).build();
+    let r0 = s.current_revision();
+    let mut w = s.subscribe(b"/registry/pods/", r0).unwrap();
+
+    let r1 = Revision(r0.get() + 1);
+    let r2 = Revision(r0.get() + 2);
+    let r3 = Revision(r0.get() + 3);
+    let r4 = Revision(r0.get() + 4);
+    let outcomes = s
+        .apply_committed_batch(vec![
+            CommittedEntry::Put {
+                put: CommittedPut {
+                    key: Bytes::from_static(b"/registry/pods/ns1/a"),
+                    value: Bytes::from_static(b"app=web"),
+                    create_rev: r1,
+                    mod_rev: r1,
+                    version: 1,
+                },
+                flags: TxnReturnFlags {
+                    return_prev: false,
+                    return_current: false,
+                },
+            },
+            CommittedEntry::Put {
+                put: CommittedPut {
+                    key: Bytes::from_static(b"/registry/pods/ns1/a"),
+                    value: Bytes::from_static(b"app=api"),
+                    create_rev: r1,
+                    mod_rev: r2,
+                    version: 2,
+                },
+                flags: TxnReturnFlags {
+                    return_prev: true,
+                    return_current: true,
+                },
+            },
+            CommittedEntry::Batch {
+                rev: r3,
+                ops: vec![
+                    CommittedBatchOp::Put(CommittedPut {
+                        key: Bytes::from_static(b"/registry/pods/ns1/b"),
+                        value: Bytes::from_static(b"app=api"),
+                        create_rev: r3,
+                        mod_rev: r3,
+                        version: 1,
+                    }),
+                    CommittedBatchOp::Delete {
+                        key: Bytes::from_static(b"/registry/pods/ns1/missing"),
+                    },
+                ],
+                flags: TxnReturnFlags {
+                    return_prev: false,
+                    return_current: false,
+                },
+            },
+            CommittedEntry::Delete {
+                key: Bytes::from_static(b"/registry/pods/ns1/a"),
+                mod_rev: r4,
+                flags: TxnReturnFlags {
+                    return_prev: true,
+                    return_current: false,
+                },
+            },
+        ])
+        .unwrap();
+
+    assert_eq!(outcomes.len(), 4);
+    assert!(matches!(
+        outcomes.first(),
+        Some(CommittedOutcome::Txn(TxnOutcome::Committed {
+            rev,
+            prev: None,
+            current: None,
+        })) if *rev == r1
+    ));
+    assert!(matches!(
+        outcomes.get(1),
+        Some(CommittedOutcome::Txn(TxnOutcome::Committed {
+            rev,
+            prev: Some(p),
+            current: Some(c),
+        })) if *rev == r2 && p.value.as_ref() == b"app=web" && c.value.as_ref() == b"app=api"
+    ));
+    assert_eq!(s.current_revision(), r4);
+
+    // Secondary index sees only `b` with `app=api`.
+    let sel = rk_meta_soa::LabelSelector::parse("app=api").unwrap();
+    let selected = s.select(b"/registry/pods/", Some("ns1"), &sel).unwrap();
+    assert_eq!(selected.rev, r4);
+    assert_eq!(selected.entries.len(), 1);
+    assert_eq!(
+        selected.entries.first().map(|e| e.key.as_ref()),
+        Some(b"/registry/pods/ns1/b".as_slice())
+    );
+
+    // Watcher receives all 4 revisions in exact order.
+    for expect in [r1, r2, r3, r4] {
+        let ev = w.try_next().unwrap().unwrap();
+        assert_eq!(ev.rev(), expect);
+    }
+    assert_eq!(w.try_next().unwrap(), None);
+
+    // Divergence is all-or-nothing: a bad second entry leaves head at r4.
+    let err = s.apply_committed_batch(vec![
+        CommittedEntry::Put {
+            put: CommittedPut {
+                key: Bytes::from_static(b"/registry/pods/ns1/c"),
+                value: Bytes::from_static(b"app=ok"),
+                create_rev: Revision(r4.get() + 1),
+                mod_rev: Revision(r4.get() + 1),
+                version: 1,
+            },
+            flags: TxnReturnFlags::default(),
+        },
+        CommittedEntry::Put {
+            put: CommittedPut {
+                key: Bytes::from_static(b"/registry/pods/ns1/d"),
+                value: Bytes::from_static(b"app=bad"),
+                create_rev: Revision(r4.get() + 2),
+                mod_rev: Revision(r4.get() + 99), // mismatched revision!
+                version: 1,
+            },
+            flags: TxnReturnFlags::default(),
+        },
+    ]);
+    assert!(err.is_err());
+    assert_eq!(s.current_revision(), r4);
+    assert!(
+        s.get_sync(b"/registry/pods/ns1/c", None)
+            .unwrap()
+            .0
+            .is_none()
+    );
+}

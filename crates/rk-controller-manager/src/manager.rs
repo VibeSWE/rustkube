@@ -898,23 +898,27 @@ impl WorkloadInformers {
         let ep = on(ControllerName::Endpoints) || on(ControllerName::EndpointSliceMirroring);
         let opt = |want: bool| want.then_some(());
         Ok(Self {
-            revisions: opt(ds || sts).map(|()| f.informer()).transpose()?,
-            daemonsets: opt(ds).map(|()| f.informer()).transpose()?,
-            statefulsets: opt(sts || pdb).map(|()| f.informer()).transpose()?,
-            pvcs: opt(sts || quota).map(|()| f.informer()).transpose()?,
+            revisions: opt(ds || sts).map(|()| gc_informer(f, cfg)).transpose()?,
+            daemonsets: opt(ds).map(|()| gc_informer(f, cfg)).transpose()?,
+            statefulsets: opt(sts || pdb).map(|()| gc_informer(f, cfg)).transpose()?,
+            pvcs: opt(sts || quota)
+                .map(|()| gc_informer(f, cfg))
+                .transpose()?,
             jobs: opt(on(ControllerName::Job) || on(ControllerName::CronJob))
-                .map(|()| f.informer())
+                .map(|()| gc_informer(f, cfg))
                 .transpose()?,
             cronjobs: opt(on(ControllerName::CronJob))
-                .map(|()| f.informer())
+                .map(|()| gc_informer(f, cfg))
                 .transpose()?,
             hpas: opt(on(ControllerName::HorizontalPodAutoscaler))
-                .map(|()| f.informer())
+                .map(|()| gc_informer(f, cfg))
                 .transpose()?,
-            quotas: opt(quota).map(|()| f.informer()).transpose()?,
-            pdbs: opt(pdb).map(|()| f.informer()).transpose()?,
-            rcs: opt(pdb || quota || rc).map(|()| f.informer()).transpose()?,
-            endpoints: opt(ep).map(|()| f.informer()).transpose()?,
+            quotas: opt(quota).map(|()| gc_informer(f, cfg)).transpose()?,
+            pdbs: opt(pdb).map(|()| gc_informer(f, cfg)).transpose()?,
+            rcs: opt(pdb || quota || rc)
+                .map(|()| gc_informer(f, cfg))
+                .transpose()?,
+            endpoints: opt(ep).map(|()| gc_informer(f, cfg)).transpose()?,
             node_leases: opt(on(ControllerName::NodeLifecycle))
                 .map(|()| {
                     f.informer_with(
@@ -952,15 +956,15 @@ impl StorageInformers {
         {
             return Ok(Self::default());
         }
-        let pvs: SharedIndexInformer<PvObj> = f.informer()?;
-        let pvcs: SharedIndexInformer<PvcObj> = f.informer()?;
+        let pvs: SharedIndexInformer<PvObj> = gc_informer(f, cfg)?;
+        let pvcs: SharedIndexInformer<PvcObj> = gc_informer(f, cfg)?;
         let classes = if on(ControllerName::PersistentVolumeBinder) {
-            Some(f.informer()?)
+            Some(gc_informer(f, cfg)?)
         } else {
             None
         };
         let vacs = if on(ControllerName::VacProtection) {
-            Some(f.informer()?)
+            Some(gc_informer(f, cfg)?)
         } else {
             None
         };
@@ -970,9 +974,9 @@ impl StorageInformers {
                 pods: pods.clone(),
                 pvcs: pvcs.clone(),
                 pvs: pvs.clone(),
-                drivers: f.informer::<Kube<CSIDriver>>()?,
-                csi_nodes: f.informer::<Kube<CSINode>>()?,
-                attachments: f.informer::<Kube<VolumeAttachment>>()?,
+                drivers: gc_informer::<CSIDriver, _>(f, cfg)?,
+                csi_nodes: gc_informer::<CSINode, _>(f, cfg)?,
+                attachments: gc_informer::<VolumeAttachment, _>(f, cfg)?,
             })
         } else {
             None
@@ -1015,13 +1019,45 @@ where
     }
 }
 
+fn gc_informer_with_transform<T, C>(
+    f: &SharedInformerFactory<C>,
+    cfg: &ControllerManagerConfig,
+    transform: rk_informer::InformerTransform<Kube<T>>,
+) -> Result<SharedIndexInformer<Kube<T>>, rk_informer::InformerError>
+where
+    T: ApiKind,
+    C: RkClient + Clone + 'static,
+{
+    if cfg.is_enabled(ControllerName::GarbageCollector)
+        && !is_ignored_resource(&Kube::<T>::gvr(), &cfg.gc_ignored_resources)
+    {
+        f.informer_with_transform(
+            InformerConfig::default()
+                .with_request_context(cfg.request.clone())
+                .with_strip_managed_fields(true)
+                .with_track_relist_keys(true),
+            transform,
+        )
+    } else {
+        f.for_type_with_transform(transform)
+    }
+}
+
 impl Informers {
     fn new<C: RkClient + Clone + 'static>(
         f: &SharedInformerFactory<C>,
         cfg: &ControllerManagerConfig,
     ) -> Result<Self, ControllerError> {
         let pods = gc_informer(f, cfg)?;
-        let nodes = gc_informer(f, cfg)?;
+        // No controller in `rk-controller-manager` reads `Node.status.images`,
+        // which can carry tens of KiB per node.
+        let nodes = gc_informer_with_transform(
+            f,
+            cfg,
+            Arc::new(|node: &mut Kube<Node>| {
+                node.status.images.clear();
+            }),
+        )?;
         let storage = StorageInformers::new(f, cfg, &pods, &nodes)?;
         let workloads = WorkloadInformers::new(f, cfg)?;
         let resourceclaim = if cfg.is_enabled(ControllerName::ResourceClaim) {
@@ -1046,6 +1082,27 @@ impl Informers {
         } else {
             None
         };
+        // Strip ConfigMap data/binaryData for all ConfigMaps except
+        // `kube-root-ca.crt` (which `RootCaPublisher` inspects and repairs).
+        let cms = gc_informer_with_transform(
+            f,
+            cfg,
+            Arc::new(|cm: &mut Kube<ConfigMap>| {
+                if cm.metadata.name != crate::rootca::ROOT_CA_CONFIGMAP {
+                    cm.data = None;
+                    cm.binary_data = None;
+                }
+            }),
+        )?;
+        // No controller in `rk-controller-manager` reads Secret data/stringData.
+        let secrets = gc_informer_with_transform(
+            f,
+            cfg,
+            Arc::new(|secret: &mut Kube<Secret>| {
+                secret.data = None;
+                secret.string_data = None;
+            }),
+        )?;
         Ok(Self {
             pods,
             rss: gc_informer(f, cfg)?,
@@ -1055,8 +1112,8 @@ impl Informers {
             slices: gc_informer(f, cfg)?,
             nss: gc_informer(f, cfg)?,
             sas: gc_informer(f, cfg)?,
-            cms: gc_informer(f, cfg)?,
-            secrets: gc_informer(f, cfg)?,
+            cms,
+            secrets,
             storage,
             workloads,
             resourceclaim,
@@ -1107,6 +1164,21 @@ fn gc_watch<T, C, S>(
     }
     watch_kind(ctrl, inf);
     typed.push(gvr);
+}
+
+fn gc_watch_opt<T, C, S>(
+    ctrl: &Controller<GcKey, GarbageCollector<C, S>>,
+    inf: Option<&SharedIndexInformer<Kube<T>>>,
+    typed: &mut Vec<GroupVersionResource>,
+    ignored: &[(String, String)],
+) where
+    T: ApiKind,
+    C: RkClient + Clone + 'static,
+    S: rk_controller_runtime::WriteSink + Clone + 'static,
+{
+    if let Some(inf) = inf {
+        gc_watch(ctrl, inf, typed, ignored);
+    }
 }
 
 /// Garbage-collector wiring produced by [`ControllerManager::build_controllers`].
@@ -1243,6 +1315,40 @@ where
                     gc_watch(&ctrl, &inf.sas, &mut typed, ignored);
                     gc_watch(&ctrl, &inf.cms, &mut typed, ignored);
                     gc_watch(&ctrl, &inf.secrets, &mut typed, ignored);
+                    gc_watch_opt(
+                        &ctrl,
+                        inf.workloads.daemonsets.as_ref(),
+                        &mut typed,
+                        ignored,
+                    );
+                    gc_watch_opt(
+                        &ctrl,
+                        inf.workloads.statefulsets.as_ref(),
+                        &mut typed,
+                        ignored,
+                    );
+                    gc_watch_opt(&ctrl, inf.workloads.revisions.as_ref(), &mut typed, ignored);
+                    gc_watch_opt(&ctrl, inf.workloads.jobs.as_ref(), &mut typed, ignored);
+                    gc_watch_opt(&ctrl, inf.workloads.cronjobs.as_ref(), &mut typed, ignored);
+                    gc_watch_opt(&ctrl, inf.workloads.hpas.as_ref(), &mut typed, ignored);
+                    gc_watch_opt(&ctrl, inf.workloads.quotas.as_ref(), &mut typed, ignored);
+                    gc_watch_opt(&ctrl, inf.workloads.pdbs.as_ref(), &mut typed, ignored);
+                    gc_watch_opt(&ctrl, inf.workloads.rcs.as_ref(), &mut typed, ignored);
+                    gc_watch_opt(&ctrl, inf.workloads.endpoints.as_ref(), &mut typed, ignored);
+                    gc_watch_opt(
+                        &ctrl,
+                        inf.storage.pvcs.as_ref().or(inf.workloads.pvcs.as_ref()),
+                        &mut typed,
+                        ignored,
+                    );
+                    gc_watch_opt(&ctrl, inf.storage.pvs.as_ref(), &mut typed, ignored);
+                    gc_watch_opt(&ctrl, inf.storage.classes.as_ref(), &mut typed, ignored);
+                    gc_watch_opt(&ctrl, inf.storage.vacs.as_ref(), &mut typed, ignored);
+                    if let Some(attach) = &inf.storage.attach {
+                        gc_watch(&ctrl, &attach.drivers, &mut typed, ignored);
+                        gc_watch(&ctrl, &attach.csi_nodes, &mut typed, ignored);
+                        gc_watch(&ctrl, &attach.attachments, &mut typed, ignored);
+                    }
                     let reseed = state.clone();
                     let mut e = entry_arc(name, ctrl);
                     e.post_activate = Some(Arc::new(move || {

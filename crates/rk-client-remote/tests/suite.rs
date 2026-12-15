@@ -4571,3 +4571,83 @@ async fn streaming_watch_zstd_and_gzip_incremental_flush_split_chunks_and_bounds
         );
     }
 }
+
+#[tokio::test]
+async fn opt_in_outbound_request_zstd_compression() {
+    let handler: HandlerFn = Arc::new(|req: ObservedRequest| {
+        let ce = req
+            .headers
+            .get(CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let decoded = if ce.as_deref() == Some("zstd") {
+            zstd::stream::decode_all(req.body.as_ref()).expect("valid zstd request body")
+        } else {
+            req.body.to_vec()
+        };
+        let fmt = negotiate_wire_format(&req.headers);
+        let req_fmt = req
+            .headers
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map_or(fmt, |ct| {
+                if ct.contains("protobuf") {
+                    ContentFormat::Protobuf
+                } else {
+                    ContentFormat::Json
+                }
+            });
+        let pod = PodObj::decode(&EncodedBody::new(req_fmt, decoded)).expect("valid pod body");
+        let mut resp = make_pod(
+            "default",
+            &pod.0.metadata.name,
+            ce.as_deref().unwrap_or("identity"),
+            "7",
+        );
+        resp.metadata.annotations = pod.0.metadata.annotations;
+        respond_msg(StatusCode::CREATED, fmt, &resp)
+    });
+    let server = MockK8sServer::start(handler).await;
+    let ctx = RequestContext::new(Identity::kube_controller_manager());
+
+    // Large repetitive payload (> 256 B) compresses well with zstd.
+    let mut big_pod = make_pod("default", "big-zstd", "Pending", "");
+    big_pod.metadata.annotations = Some(BTreeMap::from([(
+        "blob".to_owned(),
+        "compressible-payload-".repeat(40),
+    )]));
+    let big_obj = PodObj(big_pod);
+
+    // Default config disables outbound Content-Encoding: zstd for stock K8s compatibility.
+    let default_cfg = RemoteClientConfig::new(server.url())
+        .unwrap()
+        .with_ca_pem(server.ca.cert_pem().as_bytes());
+    assert!(!default_cfg.request_zstd);
+    let default_client = RemoteClient::from_config(default_cfg).unwrap();
+    let created_default: PodObj = default_client
+        .create_typed(&ctx, &big_obj, &CreateOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(created_default.0.status.phase, "identity");
+
+    // Opt-in request_zstd compresses large outbound payloads and sets Content-Encoding: zstd.
+    let zstd_cfg = RemoteClientConfig::new(server.url())
+        .unwrap()
+        .with_ca_pem(server.ca.cert_pem().as_bytes())
+        .with_request_zstd(true);
+    assert!(zstd_cfg.request_zstd);
+    let zstd_client = RemoteClient::from_config(zstd_cfg).unwrap();
+    let created_zstd: PodObj = zstd_client
+        .create_typed(&ctx, &big_obj, &CreateOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(created_zstd.0.status.phase, "zstd");
+
+    // Small payload (< 256 B) stays uncompressed even with request_zstd enabled.
+    let small_obj = PodObj(make_pod("default", "tiny", "Pending", ""));
+    let created_small: PodObj = zstd_client
+        .create_typed(&ctx, &small_obj, &CreateOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(created_small.0.status.phase, "identity");
+}

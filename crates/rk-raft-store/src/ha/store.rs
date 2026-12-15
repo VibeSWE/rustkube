@@ -27,14 +27,14 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use rk_mvcc_cacher::{MvccCacher, MvccWatch};
+use rk_mvcc_cacher::{LabelSelector, MvccCacher, MvccWatch, Selected};
 use rk_store_api::{
     BatchTxnRequest, BatchTxnResponse, KvEntry, KvStore, ListBound, ListPage, ListPageOpts,
     Revision, StoreError, TxnOutcome, TxnRequest,
 };
 use rk_wal::BlockStore;
 
-use crate::checkpoint::CheckpointStore;
+use crate::checkpoint::{CheckpointStager, CheckpointStore, MarkSlotWriter};
 use crate::error::{ErrorKind, Result, err};
 use crate::ha::conf::{ConfChange, Membership, NodeId};
 use crate::ha::driver::{HaDriver, MonotonicClock, RaftTransport};
@@ -45,7 +45,10 @@ use crate::ha::observe::{
     SLOW_PERSIST_MS, TransitionLog, millis,
 };
 use crate::ha::persist::{PersistDone, PersistFailure, WalWriter, superseded_jobs};
-use crate::ha::replica::{HaConfig, MvccSlot, Replica, ReplicaStats, ReqId, Request, Response};
+use crate::ha::replica::{
+    HaConfig, MvccSlot, Replica, ReplicaStats, ReqId, Request, Response, SnapshotInstallResult,
+    SnapshotInstallTask, SnapshotLoadResult, SnapshotLoadTask,
+};
 use crate::ha::snapshot::{RunOutcome, SnapshotRun, SnapshotTask};
 use crate::ha::tls::Inbound;
 use crate::store::OneShot;
@@ -150,9 +153,17 @@ enum Cmd {
     Msg(Message),
     Persisted(core::result::Result<PersistDone, PersistFailure>),
     SnapDone(Result<SnapshotRun>),
+    SnapLoaded(SnapshotLoadResult),
+    SnapInstalled(SnapshotInstallResult),
     Status(Arc<OneShot<Option<HaStatus>>>),
     Snapshot,
     SetPeer(NodeId, Option<SocketAddr>),
+}
+
+/// Off-loop snapshot wire-loading and follower-install work run on `rk-raft-ha-snap-io`.
+enum SnapIoCmd {
+    Load(SnapshotLoadTask),
+    Install(Box<SnapshotInstallTask>),
 }
 
 /// Bounded dynamic command queue for the HA event loop (starts empty instead of
@@ -585,18 +596,21 @@ fn spawn(name: &str, stack: usize, f: impl FnOnce() + Send + 'static) -> Result<
         .map_err(|_io| err(ErrorKind::Closed, "spawn raft thread"))
 }
 
-/// The WAL and snapshot threads of one store.
+/// The WAL, snapshot-encode and snapshot-I/O threads of one store.
 struct IoThreads {
     wal_tx: SyncSender<WalCmd>,
     snap_tx: SyncSender<SnapshotTask>,
+    snap_io_tx: SyncSender<SnapIoCmd>,
     handles: Vec<JoinHandle<()>>,
 }
 
-/// Starts the `rk-raft-ha-wal` (WAL jobs + hard-state sidecar) and `rk-raft-ha-snap`
-/// (encode + publish) threads.
+/// Starts the `rk-raft-ha-wal` (WAL jobs + hard-state sidecar), `rk-raft-ha-snap`
+/// (encode + publish), and `rk-raft-ha-snap-io` (wire load + follower install) threads.
 fn start_io_threads<S, C>(
     writer: WalWriter<S>,
     ckpts: &Arc<Mutex<C>>,
+    marks: Option<Arc<dyn MarkSlotWriter>>,
+    stager: Option<Arc<dyn CheckpointStager>>,
     done: &Arc<CmdQueue>,
     (stack, watch): (usize, Option<WalWatch>),
 ) -> Result<IoThreads>
@@ -607,17 +621,31 @@ where
     let (wal_tx, wal_rx) = sync_channel::<WalCmd>(WAL_QUEUE);
     let (wal_done, wal_ckpts) = (Arc::clone(done), Arc::clone(ckpts));
     let wal = spawn("rk-raft-ha-wal", stack, move || {
-        wal_loop(writer, &wal_rx, &wal_ckpts, &wal_done, watch.as_ref());
+        wal_loop(
+            writer,
+            &wal_rx,
+            &wal_ckpts,
+            marks.as_deref(),
+            &wal_done,
+            watch.as_ref(),
+        );
     })?;
     let (snap_tx, snap_rx) = sync_channel::<SnapshotTask>(2);
     let (snap_done, snap_ckpts) = (Arc::clone(done), Arc::clone(ckpts));
+    let snap_stager = stager.clone();
     let snap = spawn("rk-raft-ha-snap", stack, move || {
-        snap_loop(&snap_rx, &snap_ckpts, &snap_done);
+        snap_loop(&snap_rx, &snap_ckpts, snap_stager.as_deref(), &snap_done);
+    })?;
+    let (snap_io_tx, snap_io_rx) = sync_channel::<SnapIoCmd>(8);
+    let (io_done, io_ckpts) = (Arc::clone(done), Arc::clone(ckpts));
+    let snap_io = spawn("rk-raft-ha-snap-io", stack, move || {
+        snap_io_loop(&snap_io_rx, &io_ckpts, stager.as_deref(), &io_done);
     })?;
     Ok(IoThreads {
         wal_tx,
         snap_tx,
-        handles: vec![wal, snap],
+        snap_io_tx,
+        handles: vec![wal, snap, snap_io],
     })
 }
 
@@ -642,16 +670,19 @@ impl HaRaftStore {
         F: FnOnce(Inbound) -> Result<T>,
     {
         let (id, stack) = (cfg.ha.node.id, cfg.thread_stack_bytes);
-        let (replica, writer) = Replica::open(cfg.ha, wal_store, &mut ckpts)?;
+        let (mut replica, writer) = Replica::open(cfg.ha, wal_store, &mut ckpts)?;
+        replica.set_async_snapshot_io(true);
         let reads = (cfg.queue_capacity, cfg.read_consistency, cfg.on_poison);
         let (shared, inbound) = Self::channels(reads, &replica);
         let transport = transport(inbound)?;
+        let marks = ckpts.mark_writer();
+        let stager = ckpts.stager();
         let ckpts = Arc::new(Mutex::new(ckpts));
         let watch = cfg.observer.clone().map(|observer| WalWatch {
             observer,
             node_id: id,
         });
-        let io = start_io_threads(writer, &ckpts, &shared.queue, (stack, watch))?;
+        let io = start_io_threads(writer, &ckpts, marks, stager, &shared.queue, (stack, watch))?;
         let clock = MonotonicClock::default();
         let driver = HaDriver::new(replica, transport, clock, tick_ms(cfg.tick));
         let watch = LoopWatch::new(cfg.observer, tick_ms(cfg.tick));
@@ -662,6 +693,7 @@ impl HaRaftStore {
             ckpts,
             wal_tx: io.wal_tx,
             snap_tx: io.snap_tx,
+            snap_io_tx: io.snap_io_tx,
             pending: BTreeMap::new(),
             next_id: 0,
             watch,
@@ -775,6 +807,52 @@ impl HaRaftStore {
     #[must_use]
     pub fn mvcc(&self) -> MvccCacher {
         self.shared.mvcc()
+    }
+
+    /// Queries a configured secondary label index against the local applied state
+    /// (serializable consistency). Returns `Ok(None)` when no index covers
+    /// `resource_prefix` or `sel`.
+    pub fn select_serializable(
+        &self,
+        resource_prefix: &[u8],
+        namespace: Option<&str>,
+        sel: &LabelSelector,
+    ) -> core::result::Result<Option<Selected>, StoreError> {
+        self.shared.fence()?;
+        Ok(self.shared.mvcc().select(resource_prefix, namespace, sel))
+    }
+
+    /// Queries a configured secondary label index with an explicit consistency.
+    /// Returns `Ok(None)` when no index covers `resource_prefix` or `sel`.
+    pub async fn select_with(
+        &self,
+        resource_prefix: &[u8],
+        namespace: Option<&str>,
+        sel: &LabelSelector,
+        c: ReadConsistency,
+    ) -> core::result::Result<Option<Selected>, StoreError> {
+        self.shared.fence()?;
+        if c == ReadConsistency::Linearizable {
+            let _ = self.read_barrier().await?;
+        }
+        Ok(self.shared.mvcc().select(resource_prefix, namespace, sel))
+    }
+
+    /// Queries a configured secondary label index using the store's configured
+    /// [`HaStoreConfig::read_consistency`].
+    pub async fn select(
+        &self,
+        resource_prefix: &[u8],
+        namespace: Option<&str>,
+        sel: &LabelSelector,
+    ) -> core::result::Result<Option<Selected>, StoreError> {
+        self.select_with(
+            resource_prefix,
+            namespace,
+            sel,
+            self.shared.read_consistency,
+        )
+        .await
     }
 
     /// A consistent view of the replica (blocks for one event-loop turn).
@@ -1147,6 +1225,7 @@ struct EventLoop<T: RaftTransport, C> {
     ckpts: Arc<Mutex<C>>,
     wal_tx: SyncSender<WalCmd>,
     snap_tx: SyncSender<SnapshotTask>,
+    snap_io_tx: SyncSender<SnapIoCmd>,
     pending: BTreeMap<ReqId, (Shot, bool)>,
     next_id: ReqId,
     watch: LoopWatch,
@@ -1287,6 +1366,12 @@ impl<T: RaftTransport, C: CheckpointStore> EventLoop<T, C> {
             }
             self.poll();
         }
+        if let Some(job) = self.driver.replica_mut().flush_commit_hint() {
+            drop(self.wal_tx.send(WalCmd {
+                floor: None,
+                jobs: vec![job],
+            }));
+        }
         self.shared.closed.store(true, Ordering::Release);
         for (_, (shot, write)) in core::mem::take(&mut self.pending) {
             shot.set(if write {
@@ -1350,6 +1435,8 @@ impl<T: RaftTransport, C: CheckpointStore> EventLoop<T, C> {
             },
             Cmd::Persisted(r) => self.driver.on_persisted(r),
             Cmd::SnapDone(r) => self.driver.on_snapshot_done(r),
+            Cmd::SnapLoaded(r) => self.driver.on_snapshot_loaded(r),
+            Cmd::SnapInstalled(r) => self.driver.on_snapshot_installed(r),
         }
     }
 
@@ -1392,6 +1479,12 @@ impl<T: RaftTransport, C: CheckpointStore> EventLoop<T, C> {
         }
         if let Some(task) = ready.snapshot {
             drop(self.snap_tx.send(task));
+        }
+        if let Some(load) = ready.snap_load {
+            drop(self.snap_io_tx.send(SnapIoCmd::Load(load)));
+        }
+        if let Some(install) = ready.snap_install {
+            drop(self.snap_io_tx.send(SnapIoCmd::Install(Box::new(install))));
         }
         for (id, resp) in ready.responses {
             if let Some((shot, _)) = self.pending.remove(&id) {
@@ -1505,19 +1598,55 @@ impl<C: CheckpointStore> CheckpointStore for LazyCkpts<'_, C> {
     }
 }
 
-/// Writes one job; a changed `(term, vote)` reaches the sidecar first (rare: the
-/// snapshot store lock is only taken on elections). Its watermark is published by the
-/// [`WalWriter::sync_watermark`] that ends the batch, before the job is reported.
-fn write_job<S: BlockStore, C: CheckpointStore>(
-    w: &mut WalWriter<S>,
-    job: &PersistJob,
-    ckpts: &Mutex<C>,
-) -> core::result::Result<PersistDone, PersistFailure> {
-    if w.needs_hard_state(job) {
-        w.persist_hard_state(job, &mut *lock(ckpts))?;
-    }
-    w.write(job)
+/// View of `ckpts` for `rk-raft-ha-wal`: routes mark-slot writes straight to the
+/// decoupled [`MarkSlotWriter`] without ever locking `ckpts`, taking `ckpts` only for
+/// rare sidecar publishes (term/vote change or one-time `"HL"` → `"HK"` upgrade).
+struct SplitCkpts<'a, C> {
+    ckpts: &'a Mutex<C>,
+    marks: Option<&'a dyn MarkSlotWriter>,
 }
+
+impl<'a, C> SplitCkpts<'a, C> {
+    fn new(ckpts: &'a Mutex<C>, marks: Option<&'a dyn MarkSlotWriter>) -> Self {
+        Self { ckpts, marks }
+    }
+}
+
+impl<C: CheckpointStore> CheckpointStore for SplitCkpts<'_, C> {
+    fn bind(&mut self, owner: u64) {
+        lock(self.ckpts).bind(owner);
+    }
+    fn bound_owner(&self) -> u64 {
+        lock(self.ckpts).bound_owner()
+    }
+    fn list(&mut self) -> io::Result<Vec<u64>> {
+        lock(self.ckpts).list()
+    }
+    fn read(&mut self, index: u64, max_len: u64) -> io::Result<Vec<u8>> {
+        lock(self.ckpts).read(index, max_len)
+    }
+    fn publish(&mut self, index: u64, bytes: &[u8]) -> io::Result<()> {
+        lock(self.ckpts).publish(index, bytes)
+    }
+    fn remove(&mut self, index: u64) -> io::Result<()> {
+        lock(self.ckpts).remove(index)
+    }
+    fn supports_mark_slots(&self) -> bool {
+        self.marks.is_some() || lock(self.ckpts).supports_mark_slots()
+    }
+    fn read_mark_slots(&mut self) -> io::Result<Option<Vec<u8>>> {
+        lock(self.ckpts).read_mark_slots()
+    }
+    fn write_mark_slot(&mut self, slot: u8, bytes: &[u8]) -> io::Result<()> {
+        match self.marks {
+            Some(m) => m.write_mark_slot(slot, bytes),
+            None => lock(self.ckpts).write_mark_slot(slot, bytes),
+        }
+    }
+}
+
+/// Cap on coalesced entry payload bytes in a single [`WalWriter::write_batch`] commit.
+const MAX_COALESCE_BYTES: usize = 512 * 1024;
 
 /// Why [`drain_jobs`] stopped writing.
 enum Blocked {
@@ -1530,31 +1659,100 @@ enum Blocked {
 }
 
 /// Writes queued jobs in order (dropping the ones a queued reset marker supersedes,
-/// [`superseded_jobs`]), publishes the watermark of everything written once
-/// (one watermark write per batch, not per job: an in-place mark-slot write, or a
-/// sidecar publish on a store without mark slots), then reports the batch. A `RingFull`
-/// is reported on **every** attempt that hits it — never suppressed while blocked — so
-/// each floor update or retry tick lets the replica release more (e.g. drop the older
-/// retained snapshot) or take the snapshot that frees the ring.
+/// [`superseded_jobs`]), coalescing consecutive compatible jobs (same `(term, vote,
+/// lineage_id)`, no `reset`) into a single [`WalWriter::write_batch`] durable write,
+/// publishes the watermark of everything written once (via the decoupled mark-slot
+/// writer when available, never contending with snapshot publishing), then reports the
+/// batch. A `RingFull` is reported on **every** attempt that hits it — never suppressed
+/// while blocked — so each floor update or retry tick lets the replica release more
+/// (e.g. drop the older retained snapshot) or take the snapshot that frees the ring.
 fn drain_jobs<S: BlockStore, C: CheckpointStore>(
     w: &mut WalWriter<S>,
     queue: &mut std::collections::VecDeque<PersistJob>,
     ckpts: &Mutex<C>,
+    marks: Option<&dyn MarkSlotWriter>,
     done: &CmdQueue,
 ) -> Blocked {
     let mut written = Vec::new();
+    let mut group: Vec<PersistJob> = Vec::new();
     let mut outcome = Blocked::Idle;
     // A queued snapshot reset marker supersedes every job ahead of it: never write them
     // (a blocked one would otherwise sit ahead of the marker on a full ring forever).
     let superseded = superseded_jobs(queue.iter());
     queue.drain(..superseded);
-    while let Some(job) = queue.front() {
-        match write_job(w, job, ckpts) {
-            Ok(d) => {
-                written.push(d);
-                drop(queue.pop_front());
+    while let Some(first) = queue.front() {
+        if w.needs_hard_state(first) {
+            let mut split = SplitCkpts::new(ckpts, marks);
+            if let Err(fatal) = w.persist_hard_state(first, &mut split) {
+                let _ = done.push_internal(Cmd::Persisted(Err(fatal)));
+                return Blocked::Stop;
+            }
+        }
+        // Coalesce consecutive compatible jobs into a single WAL commit.
+        group.clear();
+        let Some(first) = queue.pop_front() else {
+            break;
+        };
+        let hs0 = first.hard_state;
+        let first_has_records = !first.entries.is_empty() || first.reset.is_some();
+        let mut bytes: usize = first.entries.iter().map(|e| e.raw.len()).sum();
+        group.push(first);
+        // Never coalesce hard-state-only (0-entry, non-reset) jobs into a multi-job
+        // batch: an empty non-final job contributes 0 WAL records, so its reported
+        // `wal_last` would otherwise alias the next job's first entry LSN and could
+        // advance the WAL floor past an uncovered entry.
+        if first_has_records {
+            while let Some(next) = queue.front() {
+                if next.reset.is_some()
+                    || next.entries.is_empty()
+                    || next.hard_state.term != hs0.term
+                    || next.hard_state.vote != hs0.vote
+                    || next.hard_state.lineage_id != hs0.lineage_id
+                {
+                    break;
+                }
+                let next_bytes: usize = next.entries.iter().map(|e| e.raw.len()).sum();
+                if bytes.saturating_add(next_bytes) > MAX_COALESCE_BYTES {
+                    break;
+                }
+                bytes = bytes.saturating_add(next_bytes);
+                if let Some(j) = queue.pop_front() {
+                    group.push(j);
+                }
+            }
+        }
+        match w.write_batch(&group) {
+            Ok(dones) => {
+                written.extend(dones);
+            }
+            Err(PersistFailure::RingFull) if group.len() > 1 => {
+                // Coalesced batch exceeded free ring space (nothing was written): put
+                // trailing jobs back and retry just the head job before reporting RingFull.
+                let mut iter = group.drain(..);
+                let Some(head) = iter.next() else {
+                    break;
+                };
+                // Push remaining jobs back to the front in their original order.
+                for j in iter.rev() {
+                    queue.push_front(j);
+                }
+                match w.write(&head) {
+                    Ok(d) => written.push(d),
+                    Err(PersistFailure::RingFull) => {
+                        queue.push_front(head);
+                        outcome = Blocked::RingFull;
+                        break;
+                    }
+                    Err(fatal) => {
+                        let _ = done.push_internal(Cmd::Persisted(Err(fatal)));
+                        return Blocked::Stop;
+                    }
+                }
             }
             Err(PersistFailure::RingFull) => {
+                for j in group.drain(..).rev() {
+                    queue.push_front(j);
+                }
                 outcome = Blocked::RingFull;
                 break;
             }
@@ -1565,9 +1763,13 @@ fn drain_jobs<S: BlockStore, C: CheckpointStore>(
         }
     }
     if !written.is_empty() {
-        if let Err(fatal) = w.sync_watermark(&mut *lock(ckpts)) {
-            let _ = done.push_internal(Cmd::Persisted(Err(fatal)));
-            return Blocked::Stop;
+        let supports_marks = marks.is_some() || lock(ckpts).supports_mark_slots();
+        if w.needs_watermark_sync(supports_marks) {
+            let mut split = SplitCkpts::new(ckpts, marks);
+            if let Err(fatal) = w.sync_watermark(&mut split) {
+                let _ = done.push_internal(Cmd::Persisted(Err(fatal)));
+                return Blocked::Stop;
+            }
         }
         for d in written {
             if !done.push_internal(Cmd::Persisted(Ok(d))) {
@@ -1605,6 +1807,7 @@ fn wal_loop<S: BlockStore, C: CheckpointStore>(
     mut w: WalWriter<S>,
     rx: &Receiver<WalCmd>,
     ckpts: &Mutex<C>,
+    marks: Option<&dyn MarkSlotWriter>,
     done: &CmdQueue,
     watch: Option<&WalWatch>,
 ) {
@@ -1644,7 +1847,7 @@ fn wal_loop<S: BlockStore, C: CheckpointStore>(
         } else {
             None
         };
-        let outcome = drain_jobs(&mut w, &mut queue, ckpts, done);
+        let outcome = drain_jobs(&mut w, &mut queue, ckpts, marks, done);
         if let (Some(wt), Some((started, jobs, hard_state))) = (watch, timing) {
             let fsync_ms = millis(started.elapsed());
             if fsync_ms >= SLOW_PERSIST_MS {
@@ -1664,15 +1867,40 @@ fn wal_loop<S: BlockStore, C: CheckpointStore>(
     }
 }
 
-fn snap_loop<C: CheckpointStore>(rx: &Receiver<SnapshotTask>, ckpts: &Mutex<C>, done: &CmdQueue) {
+fn snap_loop<C: CheckpointStore>(
+    rx: &Receiver<SnapshotTask>,
+    ckpts: &Mutex<C>,
+    stager: Option<&dyn CheckpointStager>,
+    done: &CmdQueue,
+) {
     while let Ok(task) = rx.recv() {
-        // Encode + compress without the lock; only the durable publish takes it.
+        // Encode + compress, `.tmp` write, and `sync_all()` all run completely outside
+        // `ckpts`'s mutex; only the fast atomic rename + `sync_dir` + prune locks it.
         let r = task.build().and_then(|b| {
             b.map_or(Ok(SnapshotRun(RunOutcome::Superseded)), |b| {
-                b.publish(&mut *lock(ckpts))
+                b.publish_unlocked(ckpts, stager)
             })
         });
         if !done.push_internal(Cmd::SnapDone(r)) {
+            return;
+        }
+    }
+}
+
+fn snap_io_loop<C: CheckpointStore>(
+    rx: &Receiver<SnapIoCmd>,
+    ckpts: &Mutex<C>,
+    stager: Option<&dyn CheckpointStager>,
+    done: &CmdQueue,
+) {
+    while let Ok(cmd) = rx.recv() {
+        let pushed = match cmd {
+            SnapIoCmd::Load(task) => done.push_internal(Cmd::SnapLoaded(task.run(ckpts))),
+            SnapIoCmd::Install(task) => {
+                done.push_internal(Cmd::SnapInstalled(task.run(ckpts, stager)))
+            }
+        };
+        if !pushed {
             return;
         }
     }
@@ -1783,7 +2011,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            drain_jobs(&mut w, &mut queue, &ck, &done),
+            drain_jobs(&mut w, &mut queue, &ck, None, &done),
             Blocked::RingFull
         ));
         // Floor alone, then a drain (the writer woke up between the two sends) ...
@@ -1797,7 +2025,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            drain_jobs(&mut w, &mut queue, &ck, &done),
+            drain_jobs(&mut w, &mut queue, &ck, None, &done),
             Blocked::RingFull
         ));
         // ... and the marker finds the ring full again, behind superseded jobs.
@@ -1812,7 +2040,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            drain_jobs(&mut w, &mut queue, &ck, &done),
+            drain_jobs(&mut w, &mut queue, &ck, None, &done),
             Blocked::RingFull
         ));
     }
@@ -1832,7 +2060,7 @@ mod tests {
         let thread = {
             let ckpts = Arc::clone(&ckpts);
             let done_tx = Arc::clone(&done);
-            std::thread::spawn(move || wal_loop(w, &rx, &ckpts, &done_tx, None))
+            std::thread::spawn(move || wal_loop(w, &rx, &ckpts, None, &done_tx, None))
         };
         let old = old_suffix(seq, last);
         let old_seqs: Vec<u64> = old.iter().map(|j| j.seq).collect();
@@ -1917,6 +2145,51 @@ mod tests {
         assert!(
             lock(&q.state).items.capacity() <= 256,
             "idle queue capacity shrunk"
+        );
+    }
+
+    #[test]
+    fn drain_jobs_coalesces_compatible_jobs_into_single_wal_commit() {
+        let mem = MemStore::new(Geometry {
+            segment_len: 128 << 10,
+            slots: 4,
+        })
+        .unwrap();
+        let ck = Mutex::new(MemCheckpointStore::default());
+        let (mut w, _) =
+            WalWriter::open(mem, 0, ChainBreakPolicy::Refuse, ReplayBase::default()).unwrap();
+        let done = CmdQueue::new(64);
+        let mut queue = VecDeque::new();
+        // Three consecutive compatible jobs (same term, vote, lineage, no reset).
+        queue.push_back(job(1, None, vec![big(1, 1)], 1));
+        queue.push_back(job(2, None, vec![big(1, 2)], 1));
+        queue.push_back(job(3, None, vec![big(1, 3)], 1));
+        // Followed by a higher-term job that must NOT coalesce with term 1.
+        queue.push_back(job(4, None, vec![big(2, 4)], 2));
+
+        let commits_before = w.wal().stats().batches;
+        assert!(matches!(
+            drain_jobs(&mut w, &mut queue, &ck, None, &done),
+            Blocked::Idle
+        ));
+        let commits_after = w.wal().stats().batches;
+        // 3 term-1 jobs coalesced into 1 WAL commit + 1 term-2 job = 2 commits (not 4).
+        assert_eq!(commits_after - commits_before, 2);
+
+        let mut seqs = Vec::new();
+        while let RecvOutcome::Cmd(Cmd::Persisted(Ok(d))) =
+            done.recv_timeout(Duration::from_millis(10))
+        {
+            seqs.push((d.seq, d.last));
+        }
+        assert_eq!(
+            seqs,
+            vec![
+                (1, Some((1, 1))),
+                (2, Some((2, 1))),
+                (3, Some((3, 1))),
+                (4, Some((4, 2))),
+            ]
         );
     }
 }

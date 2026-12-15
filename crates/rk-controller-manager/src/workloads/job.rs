@@ -1284,6 +1284,11 @@ fn classify(
     out
 }
 
+/// Secondary index mapping `namespace/job-name` -> Pods carrying the Job
+/// tracking finalizer with a `batch/Job` controllerRef, so orphan finalizer
+/// sweeps avoid scanning every Pod in the namespace on every Job sync.
+const JOB_TRACKED_POD_OWNER_NAME_INDEX: &str = "rk-job-tracked-owner-name";
+
 impl<C, S> JobController<C, S>
 where
     C: RkClient + Clone + 'static,
@@ -1296,6 +1301,20 @@ where
         inf: &JobInformers,
         expectations: ControllerExpectations<ObjectKey>,
     ) -> Self {
+        crate::util::ensure_owner_uid_index(&inf.pods);
+        if let Ok(def) =
+            rk_informer::IndexDef::new(JOB_TRACKED_POD_OWNER_NAME_INDEX, |pod: &PodObj, out| {
+                if has_tracking_finalizer(pod) {
+                    if let Some(cref) = controller_ref(&pod.metadata) {
+                        if is_batch_job_ref(cref) {
+                            out.push(format!("{}/{}", pod.metadata.namespace, cref.name));
+                        }
+                    }
+                }
+            })
+        {
+            drop(inf.pods.add_index(def));
+        }
         let timer = DeadlineTimer::new(ctx.clock.clone());
         Self {
             ctx,
@@ -1898,32 +1917,39 @@ where
             victims.iter().map(|p| p.metadata.uid.clone()),
         );
         let mut first_err = None;
-        for pod in victims {
-            let opts = DeleteOptions {
-                preconditions: Some(Box::new(Preconditions {
-                    uid: Some(pod.metadata.uid.clone()),
-                    resource_version: None,
-                })),
-                ..DeleteOptions::default()
-            };
-            let res = self
-                .ctx
-                .sink
-                .delete_typed::<PodObj>(
-                    &self.ctx.request,
-                    NamespaceScope::namespaced(pod.metadata.namespace.clone()),
-                    &pod.metadata.name,
-                    &opts,
-                )
-                .await;
-            if let Err(e) = res {
-                self.deletions
-                    .observe(&self.expectations, key, &pod.metadata.uid);
-                if !is_not_found(&e) && first_err.is_none() {
-                    first_err = Some(e);
+        crate::replicaset::run_bounded(
+            victims.iter().map(|pod| async move {
+                let opts = DeleteOptions {
+                    preconditions: Some(Box::new(Preconditions {
+                        uid: Some(pod.metadata.uid.clone()),
+                        resource_version: None,
+                    })),
+                    ..DeleteOptions::default()
+                };
+                let res = self
+                    .ctx
+                    .sink
+                    .delete_typed::<PodObj>(
+                        &self.ctx.request,
+                        NamespaceScope::namespaced(pod.metadata.namespace.clone()),
+                        &pod.metadata.name,
+                        &opts,
+                    )
+                    .await;
+                (pod, res)
+            }),
+            crate::replicaset::MAX_CONCURRENT_BATCH_OPS,
+            |(pod, res)| {
+                if let Err(e) = res {
+                    self.deletions
+                        .observe(&self.expectations, key, &pod.metadata.uid);
+                    if !is_not_found(&e) && first_err.is_none() {
+                        first_err = Some(e);
+                    }
                 }
-            }
-        }
+            },
+        )
+        .await;
         first_err.map_or(Ok(()), Err)
     }
 
@@ -2181,7 +2207,12 @@ where
         budget: &mut FinalizerBudget,
     ) -> Result<Claimed, ControllerError> {
         let selector = effective_selector(job);
-        let pods = self.pod_lister.list_namespace(&job.metadata.namespace);
+        let pods = crate::util::claim_candidates(
+            &self.pod_lister,
+            &job.metadata.namespace,
+            &job.metadata.uid,
+            Some(&selector),
+        );
         let add_fin = |p: &mut Pod| {
             if !has_tracking_finalizer(p) {
                 p.metadata
@@ -2256,7 +2287,11 @@ where
     ) -> Result<Option<Arc<JobObj>>, ControllerError> {
         // In-flight removals BEFORE the snapshot (see `removing` in `sync`).
         let removing = self.finalizers.pending(key);
-        let ns_pods = self.pod_lister.list_namespace(key.namespace());
+        let orphan_key = format!("{}/{}", key.namespace(), key.name());
+        let ns_pods = self
+            .pod_lister
+            .by_index(JOB_TRACKED_POD_OWNER_NAME_INDEX, &orphan_key)
+            .unwrap_or_else(|_| self.pod_lister.list_namespace(key.namespace()));
         let Some(cached) = self.job_lister.get(key.namespace(), key.name()) else {
             self.forget(key);
             self.release_orphans(key, &ns_pods, &removing, None, budget)

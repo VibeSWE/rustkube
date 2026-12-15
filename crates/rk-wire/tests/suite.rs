@@ -7235,3 +7235,71 @@ fn k3s_corpus_roundtrip_from_env() {
         report.format_summary()
     );
 }
+
+#[test]
+fn decode_protobuf_metadata_and_extract_nested_str() {
+    let mut pod = running_pod();
+    pod.spec.node_name = "worker-42".into();
+    let mut encoded = Vec::new();
+    rk_wire::encode_protobuf(&pod, &mut encoded).unwrap();
+
+    let opts = DecodeOptions::default();
+    let meta = rk_wire::decode_protobuf_metadata::<Pod>(&encoded, &opts).unwrap();
+    assert_eq!(meta, pod.metadata);
+    let meta_tag = rk_wire::decode_protobuf_metadata_tag(&encoded, 1, &opts).unwrap();
+    assert_eq!(meta_tag, pod.metadata);
+
+    let node = rk_wire::extract_protobuf_nested_str(&encoded, &[2, 10]).unwrap();
+    assert_eq!(node, Some("worker-42"));
+
+    // Unscheduled Pod has empty spec.nodeName (encoded as empty proto2 string),
+    // and an absent tag path yields Ok(None).
+    let unscheduled = Pod {
+        type_meta: Pod::type_meta(),
+        metadata: ObjectMeta {
+            name: "pending-0".into(),
+            ..ObjectMeta::default()
+        },
+        ..Pod::default()
+    };
+    let mut raw_unsched = Vec::new();
+    rk_wire::encode_protobuf(&unscheduled, &mut raw_unsched).unwrap();
+    assert_eq!(
+        rk_wire::extract_protobuf_nested_str(&raw_unsched, &[2, 10])
+            .unwrap()
+            .unwrap_or(""),
+        ""
+    );
+    assert_eq!(
+        rk_wire::extract_protobuf_nested_str(&raw_unsched, &[2, 999]).unwrap(),
+        None
+    );
+
+    // Streaming envelope primitives match encode_protobuf byte-for-byte.
+    let list = PodList {
+        type_meta: PodList::type_meta(),
+        metadata: ListMeta {
+            resource_version: "77".into(),
+            ..ListMeta::default()
+        },
+        items: Some(vec![pod.clone(), unscheduled.clone()]),
+    };
+    let mut expected = Vec::new();
+    rk_wire::encode_protobuf(&list, &mut expected).unwrap();
+    let meta_len = rk_wire::encode_protobuf_body_len(&list.metadata).unwrap();
+    let p1_len = rk_wire::encode_protobuf_body_len(&pod).unwrap();
+    let p2_len = rk_wire::encode_protobuf_body_len(&unscheduled).unwrap();
+    let body_len = rk_wire::protobuf_len_field_size(1, meta_len)
+        + rk_wire::protobuf_len_field_size(2, p1_len)
+        + rk_wire::protobuf_len_field_size(2, p2_len);
+    let mut streamed = Vec::new();
+    rk_wire::write_protobuf_envelope_header(&mut streamed, "v1", "PodList", body_len);
+    rk_wire::write_protobuf_len_field_prefix(&mut streamed, 1, meta_len);
+    rk_wire::encode_protobuf_body(&list.metadata, &mut streamed).unwrap();
+    rk_wire::write_protobuf_len_field_prefix(&mut streamed, 2, p1_len);
+    rk_wire::encode_protobuf_body(&pod, &mut streamed).unwrap();
+    rk_wire::write_protobuf_len_field_prefix(&mut streamed, 2, p2_len);
+    rk_wire::encode_protobuf_body(&unscheduled, &mut streamed).unwrap();
+    rk_wire::write_protobuf_envelope_trailer(&mut streamed);
+    assert_eq!(streamed, expected);
+}

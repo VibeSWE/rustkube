@@ -96,7 +96,7 @@
 //!   attachment snapshot taken after every attach / detach call of the
 //!   sync: an older snapshot can never re-advertise a deleted attachment.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -111,7 +111,7 @@ use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
     RuntimeClock, RuntimeInstant, WriteSink,
 };
-use rk_informer::{InformerEvent, Lister, ObjectKey, SharedIndexInformer};
+use rk_informer::{IndexDef, InformerEvent, Lister, ObjectKey, SharedIndexInformer};
 use rk_volume_binding::{
     TAINT_OUT_OF_SERVICE, attach_required, claim_is_for_pod, csi_unique_volume_name,
     pod_claim_names, pod_is_terminal, pod_references_claim, volume_attachment_name,
@@ -119,7 +119,14 @@ use rk_volume_binding::{
 
 use super::{CsiNodeObj, DriverObj, NodeObj, PodObj, PvObj, PvcObj, VaObj};
 use crate::resource::Kube;
-use crate::util::{ControllerContext, client_err, is_already_exists, is_conflict, is_not_found};
+use crate::util::{
+    ControllerContext, client_err, ensure_pod_node_name_index, is_already_exists, is_conflict,
+    is_not_found,
+};
+use crate::workloads::nodelifecycle::POD_NODE_NAME_INDEX;
+
+/// Secondary index mapping `VolumeAttachment.spec.nodeName` -> `VolumeAttachment`s.
+pub const VA_NODE_NAME_INDEX: &str = "rk-attachdetach-va-node-name";
 
 /// Upstream `maxWaitForUnmountDuration`.
 pub const DEFAULT_MAX_WAIT_FOR_UNMOUNT: Duration =
@@ -136,6 +143,18 @@ pub const ATTACH_ELSEWHERE_RETRY: Duration = Duration::from_secs(1);
 pub const DEFAULT_AMBIGUOUS_CREATE_FENCE: Duration = Duration::from_secs(65);
 
 const _: () = assert!(DEFAULT_AMBIGUOUS_CREATE_FENCE.as_secs() > 60);
+
+/// Pre-indexed attachments & node volume reports on nodes other than the one
+/// currently syncing, tagged with informer snapshot generations so awaited
+/// operations never consult stale placement data.
+struct ElsewhereIndex {
+    attachments_gen: u64,
+    nodes_gen: u64,
+    va_pvs: HashSet<(String, String)>,
+    va_ids: BTreeSet<VolumeId>,
+    unresolved_by_driver: HashMap<String, Vec<Arc<VaObj>>>,
+    node_volumes: HashSet<String>,
+}
 
 /// CSI identity of a volume.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -523,16 +542,6 @@ fn fully_bound(pvc: &PersistentVolumeClaim, pv: &PersistentVolume) -> bool {
         })
 }
 
-/// Whether `node` lists `unique` in `volumesInUse` or `volumesAttached`.
-fn node_lists(node: &Node, unique: &str) -> bool {
-    node.status.volumes_in_use.iter().any(|u| u == unique)
-        || node
-            .status
-            .volumes_attached
-            .iter()
-            .any(|v| v.name == unique)
-}
-
 /// Merge patch replacing `status.volumesAttached`; with `rv`, the write is
 /// preconditioned on the node's `resourceVersion`.
 fn volumes_attached_patch(rv: Option<&str>, entries: &[AttachedVolume]) -> Vec<u8> {
@@ -572,6 +581,14 @@ where
     /// Creates the controller over the shared caches.
     #[must_use]
     pub fn new(ctx: ControllerContext<C, S>, inf: &AttachDetachInformers) -> Self {
+        ensure_pod_node_name_index(&inf.pods);
+        if let Ok(def) = IndexDef::new(VA_NODE_NAME_INDEX, |va: &VaObj, out| {
+            if !va.spec.node_name.is_empty() {
+                out.push(va.spec.node_name.clone());
+            }
+        }) {
+            drop(inf.attachments.add_index(def));
+        }
         Self {
             ctx,
             nodes: inf.nodes.lister(),
@@ -671,7 +688,11 @@ where
     /// Attachments the pods scheduled to `node` need.
     fn desired(&self, node: &str) -> BTreeMap<String, Desired> {
         let mut out = BTreeMap::new();
-        for pod in self.pods.list_all() {
+        let pods = self
+            .pods
+            .by_index(POD_NODE_NAME_INDEX, node)
+            .unwrap_or_else(|_| self.pods.list_all());
+        for pod in pods {
             if pod.spec.node_name != node || pod_is_terminal(&pod) {
                 continue;
             }
@@ -821,6 +842,9 @@ where
 
     /// The node's attachments in the informer cache now.
     fn node_attachments(&self, node_name: &str) -> Vec<Arc<VaObj>> {
+        if let Ok(indexed) = self.attachments.by_index(VA_NODE_NAME_INDEX, node_name) {
+            return indexed;
+        }
         self.attachments
             .list_all()
             .into_iter()
@@ -1266,27 +1290,77 @@ where
     /// reservation fenced by an unanswered create attempt is never taken
     /// over before its fence elapsed (checked before the `GET` and again
     /// after its `404`): the owner's POST may still commit until then.
+    /// Pre-indexed snapshot of attachments and node volume reports on nodes
+    /// other than `node`, built lazily at most once per `attach_missing` pass
+    /// to avoid O(V * (N_nodes + N_vas)) `list_all()` scans inside the
+    /// per-volume loop.
+    fn build_elsewhere_index(&self, node: &str) -> ElsewhereIndex {
+        let va_snap = self.attachments.snapshot();
+        let node_snap = self.nodes.snapshot();
+        let attachments_gen = va_snap.generation();
+        let nodes_gen = node_snap.generation();
+        let mut va_pvs: HashSet<(String, String)> = HashSet::new();
+        let mut va_ids: BTreeSet<VolumeId> = BTreeSet::new();
+        let mut unresolved_by_driver: HashMap<String, Vec<Arc<VaObj>>> = HashMap::new();
+        for va in va_snap.list_all() {
+            if va.spec.node_name == node {
+                continue;
+            }
+            if let Some(pv) = va.spec.source.persistent_volume_name.as_ref() {
+                va_pvs.insert((va.spec.attacher.clone(), pv.clone()));
+            }
+            if let Some(id) = self.identity(&va, None) {
+                va_ids.insert(id);
+            } else {
+                unresolved_by_driver
+                    .entry(va.spec.attacher.clone())
+                    .or_default()
+                    .push(va);
+            }
+        }
+        let mut node_volumes: HashSet<String> = HashSet::new();
+        for n in node_snap.list_all() {
+            if n.metadata.name == node {
+                continue;
+            }
+            for u in &n.status.volumes_in_use {
+                node_volumes.insert(u.clone());
+            }
+            for v in &n.status.volumes_attached {
+                node_volumes.insert(v.name.clone());
+            }
+        }
+        ElsewhereIndex {
+            attachments_gen,
+            nodes_gen,
+            va_pvs,
+            va_ids,
+            unresolved_by_driver,
+            node_volumes,
+        }
+    }
+
     async fn attached_elsewhere(
         &self,
         node: &str,
         name: &str,
         d: &Desired,
+        elsewhere_idx: &ElsewhereIndex,
     ) -> Result<Placement, ControllerError> {
         let unique = d.id.unique();
-        let elsewhere = self.attachments.list_all().into_iter().any(|va| {
-            va.spec.node_name != node
-                && va.spec.attacher == d.id.driver
-                && (va.spec.source.persistent_volume_name.as_deref() == Some(d.pv.as_str())
-                    || va.metadata.name == d.id.attachment_on(&va.spec.node_name)
-                    || self.identity(&va, None).as_ref() == Some(&d.id))
-        });
-        if elsewhere
-            || self
-                .nodes
-                .list_all()
-                .iter()
-                .any(|n| n.metadata.name != node && node_lists(n, &unique))
-        {
+        let elsewhere = elsewhere_idx.node_volumes.contains(&unique)
+            || elsewhere_idx.va_ids.contains(&d.id)
+            || elsewhere_idx
+                .va_pvs
+                .contains(&(d.id.driver.clone(), d.pv.clone()))
+            || elsewhere_idx
+                .unresolved_by_driver
+                .get(&d.id.driver)
+                .is_some_and(|vas| {
+                    vas.iter()
+                        .any(|va| va.metadata.name == d.id.attachment_on(&va.spec.node_name))
+                });
+        if elsewhere {
             return Ok(Placement::Blocked);
         }
         let held = {
@@ -1359,6 +1433,7 @@ where
         desired: &BTreeMap<String, Desired>,
     ) -> Result<bool, ControllerError> {
         let mut blocked = false;
+        let mut elsewhere_idx: Option<ElsewhereIndex> = None;
         let mut per_driver: BTreeMap<&str, usize> = BTreeMap::new();
         for va in actual {
             *per_driver.entry(va.spec.attacher.as_str()).or_default() += 1;
@@ -1376,7 +1451,16 @@ where
                 continue;
             }
             let attempt_gen = if d.single_node {
-                match Box::pin(self.attached_elsewhere(node, name, d)).await? {
+                let cur_va_gen = self.attachments.snapshot().generation();
+                let cur_node_gen = self.nodes.snapshot().generation();
+                let stale = elsewhere_idx.as_ref().is_none_or(|idx| {
+                    idx.attachments_gen != cur_va_gen || idx.nodes_gen != cur_node_gen
+                });
+                if stale {
+                    elsewhere_idx = Some(self.build_elsewhere_index(node));
+                }
+                let idx = elsewhere_idx.get_or_insert_with(|| self.build_elsewhere_index(node));
+                match Box::pin(self.attached_elsewhere(node, name, d, idx)).await? {
                     Placement::Blocked => {
                         blocked = true;
                         continue;

@@ -37,12 +37,11 @@ use rk_ssa::smd::{
     self, FIELD_MANAGER_MAX_LENGTH, FieldScope, Target, Tracked, UpdateInput, Value,
 };
 use rk_ssa::yaml::{self, YamlLimits};
-use rk_wire::{DecodeOptions, FieldValidation, WireFormat};
+use rk_wire::{DecodeOptions, FieldValidation};
 
 use crate::error::{ApiError, ApiResult};
 use crate::kind::ApiKind;
 use crate::registry::{ResourceDef, SUB_STATUS};
-use crate::rest::encode_msg;
 
 /// How a write maintains `metadata.managedFields`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -207,10 +206,10 @@ fn scope<K: ApiKind>(sub: &str) -> FieldScope {
     }
 }
 
-/// The unstructured form of a message (its canonical JSON).
+/// The unstructured form of a message (its canonical JSON, staged through a
+/// reusable thread-local buffer to avoid per-call intermediate allocations).
 pub(crate) fn to_value<M: Message>(m: &M) -> ApiResult<Value> {
-    let json = encode_msg(m, WireFormat::Json, false)?;
-    value_of(&json)
+    crate::rest::with_stage_json(m, value_of)
 }
 
 /// `to_value(&M::default())`, computed once per message type: the create-path
@@ -234,13 +233,24 @@ fn empty_value<M: Message + Default + 'static>() -> ApiResult<Arc<Value>> {
     Ok(Arc::clone(map.entry(key).or_insert(v)))
 }
 
+thread_local! {
+    static SSA_PARSE_SCRATCH: core::cell::RefCell<rk_dyndoc::ParseScratch> =
+        core::cell::RefCell::new(rk_dyndoc::ParseScratch::new());
+}
+
 fn value_of(json: &[u8]) -> ApiResult<Value> {
     let limits = rk_ssa::ParseLimits {
         max_bytes: usize::MAX,
         max_depth: 512,
         max_nodes: usize::MAX,
     };
-    Value::from_json(json, limits)
+    SSA_PARSE_SCRATCH
+        .with(|cell| {
+            let mut fallback = rk_dyndoc::ParseScratch::new();
+            let mut guard = cell.try_borrow_mut();
+            let scratch = guard.as_deref_mut().unwrap_or(&mut fallback);
+            Value::from_json_with_scratch(json, limits, scratch)
+        })
         .map_err(|e| ApiError::internal(format!("failed to convert object to unstructured: {e}")))
 }
 

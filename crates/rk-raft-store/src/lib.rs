@@ -65,8 +65,11 @@ pub use crate::codec::{BatchMutation, CodecError, EntryKind, LogEntry, PutEntry}
 pub use crate::error::{Error, ErrorKind, Result};
 pub use crate::raft::{
     CheckpointDone, CheckpointJob, CheckpointRun, NEVER_COMPACTED, OpenReport, Proposal,
-    ProposalOutcome, ProposalResult, RaftConfig, RaftCore, ReadOnlyMvcc, Round, Slot,
+    ProposalOutcome, ProposalResult, RaftConfig, RaftCore, RaftOpenOptions, ReadOnlyMvcc, Round,
+    Slot,
 };
 pub use crate::store::{CheckpointFuture, RaftStore, RaftStoreStats, StoreCapture, WriteFuture};
-/// Re-exported so watch consumers can hand a lag probe to other threads.
-pub use rk_mvcc_cacher::WatchProbe;
+/// Re-exported so watch consumers and secondary-index callers use one consistent set of types.
+pub use rk_mvcc_cacher::{
+    IndexSpec, LabelExtractor, LabelSelector, SecondaryIndexConfig, Selected, WatchProbe,
+};

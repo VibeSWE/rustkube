@@ -284,11 +284,30 @@ pub fn open_restored_single_voter(
     rk_raft_store::RaftStore,
     rk_raft_store::OpenReport,
 )> {
+    open_restored_single_voter_with_options(
+        data_dir,
+        wal,
+        rk_raft_store::RaftOpenOptions::from(raft),
+    )
+}
+
+/// Like [`open_restored_single_voter`], forwarding [`rk_raft_store::RaftOpenOptions`]
+/// (such as a secondary label index) while preserving all pinned-fd checkpoint
+/// verification guarantees.
+pub fn open_restored_single_voter_with_options(
+    data_dir: &std::path::Path,
+    wal: rk_wal::LinuxStoreConfig,
+    raft_opts: rk_raft_store::RaftOpenOptions,
+) -> Result<(
+    ClusterManifest,
+    rk_raft_store::RaftStore,
+    rk_raft_store::OpenReport,
+)> {
     use std::os::fd::AsFd;
     let lock = fsx::DataDirLock::acquire(data_dir)?;
     let m = single_voter_manifest_at(lock.fd.as_fd(), data_dir)?;
     lock.ensure_wal_dir(data_dir)?;
-    let (store, report) = open_restored_pinned(&lock, data_dir, &m, wal, raft)?;
+    let (store, report) = open_restored_pinned_with_options(&lock, data_dir, &m, wal, raft_opts)?;
     // The store now holds `store/wal`'s lock, which a forced restore also needs.
     drop(lock);
     Ok((m, store, report))
@@ -326,8 +345,24 @@ pub(crate) fn open_restored_pinned(
     lock: &fsx::DataDirLock,
     data_dir: &std::path::Path,
     m: &ClusterManifest,
-    mut wal: rk_wal::LinuxStoreConfig,
+    wal: rk_wal::LinuxStoreConfig,
     raft: rk_raft_store::RaftConfig,
+) -> Result<(rk_raft_store::RaftStore, rk_raft_store::OpenReport)> {
+    open_restored_pinned_with_options(
+        lock,
+        data_dir,
+        m,
+        wal,
+        rk_raft_store::RaftOpenOptions::from(raft),
+    )
+}
+
+fn open_restored_pinned_with_options(
+    lock: &fsx::DataDirLock,
+    data_dir: &std::path::Path,
+    m: &ClusterManifest,
+    mut wal: rk_wal::LinuxStoreConfig,
+    mut raft_opts: rk_raft_store::RaftOpenOptions,
 ) -> Result<(rk_raft_store::RaftStore, rk_raft_store::OpenReport)> {
     use std::os::fd::AsFd;
     // Astra 6.2 R5 P1-2: every caller (cold save included) is refused a multi-voter
@@ -337,7 +372,7 @@ pub(crate) fn open_restored_pinned(
         lock.fd.as_fd(),
         data_dir,
         m,
-        raft.max_checkpoint_bytes,
+        raft_opts.config.max_checkpoint_bytes,
     )?;
     fsx::fault::hit("open:before-store", data_dir)?;
     let store_path = data_dir.join(STORE_SUBDIR);
@@ -362,14 +397,12 @@ pub(crate) fn open_restored_pinned(
         .map_err(|e| error::store_err("open restored store", &e))?;
     let served = guard::ServedLog::default();
     let guarded = guard::GuardedCheckpoints::new(ckpts, m.clone(), served.clone());
-    let raft = rk_raft_store::RaftConfig {
-        strict_checkpoint_recovery: true,
-        // Astra 6.2 R5 P1-1: exactly the preflighted checkpoint, or nothing is touched.
-        required_checkpoint_index: Some(verified),
-        ..raft
-    };
-    let (store, report) = rk_raft_store::RaftStore::open(wal_store, guarded, raft)
-        .map_err(|e| error::store_err("open restored store", &e))?;
+    raft_opts.config.strict_checkpoint_recovery = true;
+    // Astra 6.2 R5 P1-1: exactly the preflighted checkpoint, or nothing is touched.
+    raft_opts.config.required_checkpoint_index = Some(verified);
+    let (store, report) =
+        rk_raft_store::RaftStore::open_with_options(wal_store, guarded, raft_opts)
+            .map_err(|e| error::store_err("open restored store", &e))?;
     let checked = recheck_manifest(lock, data_dir, m)
         .and_then(|()| check_loaded(&store, &report, m, verified, &served, data_dir));
     if let Err(e) = checked {

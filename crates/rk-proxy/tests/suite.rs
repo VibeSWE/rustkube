@@ -946,18 +946,21 @@ async fn end_to_end_informer_debounce_coalescing_and_desync_recovery() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
         let snap = backend.state_snapshot();
-        if snap
+        let converged = snap
             .tables
             .get(&(NFPROTO_INET, RUSTKUBE_TABLE.to_owned()))
             .and_then(|t| t.sets.get(SET_SVC_DNAT_SINGLE_V4))
             .and_then(|s| s.elements.get(&svc_key))
-            == Some(&want_final)
-        {
+            == Some(&want_final);
+        // Wait for both the blocking dataplane commit and the controller task's
+        // post-commit `stats.record_apply(...)` on the single-threaded runtime.
+        if converged && handle.stats().incremental_syncs >= 1 {
             break;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "timed out waiting for debounced EndpointSlice convergence"
+            "timed out waiting for debounced EndpointSlice convergence (stats={:?})",
+            handle.stats()
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }

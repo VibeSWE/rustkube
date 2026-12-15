@@ -5,7 +5,7 @@ use core::fmt;
 use core::future::Future;
 use core::time::Duration;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use rk_api_meta::ObjectMeta;
 use rk_client_api::{
@@ -458,6 +458,7 @@ struct InformerInner<T> {
     run_state: Mutex<RunState>,
     sync_tx: watch::Sender<SyncSnapshot>,
     run_exited: Notify,
+    initial_dispatch_rv: OnceLock<String>,
     stats: AtomicStats,
 }
 
@@ -606,6 +607,7 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
                 run_state: Mutex::new(run_state),
                 sync_tx,
                 run_exited: Notify::new(),
+                initial_dispatch_rv: OnceLock::new(),
                 stats: AtomicStats::default(),
             }),
         })
@@ -637,6 +639,19 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
     #[must_use]
     pub fn has_synced(&self) -> bool {
         self.inner.sync_tx.borrow().phase == SyncPhase::Synced
+    }
+
+    /// Immutable `resourceVersion` of the initial `List` or `WatchList`
+    /// snapshot, recorded only after every initial `Added` delta has finished
+    /// dispatching to all subscribers.
+    ///
+    /// Returns `None` until initial batch dispatch completes (and remains
+    /// pinned to that first snapshot's `resourceVersion` across subsequent
+    /// reconnects and `410 Gone` relists).
+    #[inline]
+    #[must_use]
+    pub fn initial_dispatch_rv(&self) -> Option<&str> {
+        self.inner.initial_dispatch_rv.get().map(String::as_str)
     }
 
     /// Resolves `Ok(())` once [`Self::has_synced`] becomes `true`, or
@@ -1600,6 +1615,9 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
                     .hub
                     .dispatch_batch_to(targets, deltas, shutdown)
                     .await;
+                if !shutdown.is_triggered() {
+                    let _ = self.inner.initial_dispatch_rv.get_or_init(|| rv.to_owned());
+                }
                 backoff.reset();
                 ReflectorPhase::OpenWatch { rv: rv.to_owned() }
             }

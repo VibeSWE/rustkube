@@ -129,6 +129,10 @@ pub struct NodeConfig {
     pub pre_vote: bool,
     /// Leader steps down without a quorum of recent contact; voters honour a lease.
     pub check_quorum: bool,
+    /// Serve linearizable leader reads in 0 network RTTs while the monotonic-clock
+    /// leader lease (backed by [`Self::check_quorum`]) is valid and `applied >= commit`.
+    /// Falls back to coalesced `ReadIndex` when expired or lagging. Default: `true`.
+    pub lease_read: bool,
     /// ReadIndex requests fail after this many ticks.
     pub read_timeout_ticks: u32,
     /// Seed of the election-timeout jitter.
@@ -158,6 +162,10 @@ impl NodeConfig {
             max_snapshot_bytes: DEFAULT_MAX_SNAPSHOT_BYTES,
             pre_vote: true,
             check_quorum: true,
+            // Disabled by default: Raft LeaseRead requires persistent follower-side
+            // restart fencing and bounded clock-rate skew across members. Coalesced
+            // ReadIndex (`ReadBatch`) is strictly linearizable and enabled by default.
+            lease_read: false,
             read_timeout_ticks: 30,
             seed: 0x5eed,
             boot_nonce: 0,
@@ -360,6 +368,10 @@ pub struct NodeStats {
     pub last_foreign_lineage: (NodeId, u64),
     /// ReadIndex rounds confirmed.
     pub reads_confirmed: u64,
+    /// Linearizable reads served directly from a valid leader lease (0 network RTTs).
+    pub lease_reads: u64,
+    /// Coalesced ReadIndex heartbeat rounds broadcast by this leader.
+    pub read_batches_sent: u64,
     /// Write-forwarding frames dropped before reaching the state machine (sender not a
     /// voter of the active membership, or an answer to another incarnation).
     pub forwards_dropped: u64,
@@ -378,6 +390,10 @@ struct SnapSend {
     acked: u64,
     sent: u64,
     idle: u32,
+    /// Offset already fast-retransmitted on a duplicate ACK, cleared on
+    /// progress, reset, or idle timeout so out-of-order in-flight chunks do
+    /// not trigger repeated full-window replays.
+    dup_retransmitted: Option<u64>,
 }
 
 impl SnapSend {
@@ -388,6 +404,7 @@ impl SnapSend {
             self.blob = Arc::clone(src);
             self.acked = 0;
             self.sent = 0;
+            self.dup_retransmitted = None;
         }
     }
 }
@@ -401,8 +418,12 @@ struct Progress {
     matched: u64,
     next: u64,
     state: PState,
-    inflight: VecDeque<u64>,
+    /// In-flight `Append` entries: `(last_index, sent_at_ms)`.
+    inflight: VecDeque<(u64, u64)>,
     probe_sent: bool,
+    /// Highest leader-clock `sent_ms` of a current-term `Heartbeat` that
+    /// this peer has acknowledged (for opt-in monotonic leader `LeaseRead`).
+    lease_ack_ms: Option<u64>,
     recent_active: bool,
     /// `recent_active` of the previous check-quorum window.
     was_active: bool,
@@ -430,6 +451,7 @@ impl Progress {
             state: PState::Probe,
             inflight: VecDeque::new(),
             probe_sent: false,
+            lease_ack_ms: None,
             recent_active: false,
             was_active: false,
             snap: None,
@@ -453,13 +475,12 @@ impl Progress {
     }
 }
 
+/// Coalesced ReadIndex heartbeat round shared by all reads queued in the same tick.
 #[derive(Debug)]
-struct LeaderRead {
+struct ReadBatch {
     seq: u64,
     index: u64,
-    origin: NodeId,
-    ctx: u64,
-    boot: u64,
+    waiters: Vec<(NodeId, u64, u64)>,
     /// Voter bitmask (bit `i` = `self.membership.voters()[i]`; `MAX_MEMBERS == 64`).
     acks: u64,
     age: u32,
@@ -494,6 +515,8 @@ pub struct RaftNode {
     conf_log: VecDeque<(u64, Membership)>,
     /// Active membership (Raft §4.1): latest entry in `conf_log`, else `base_membership`.
     membership: Membership,
+    /// Monotonic generation bumped on every membership change (for `HaDriver` WAL v3 cache).
+    membership_gen: u64,
     pending_conf_index: u64,
     persisted: u64,
     unwritten: Vec<HaEntry>,
@@ -536,11 +559,28 @@ pub struct RaftNode {
     progress: BTreeMap<NodeId, Progress>,
     term_start: u64,
     need_broadcast: bool,
-    reads: VecDeque<LeaderRead>,
+    reads: VecDeque<ReadBatch>,
+    /// `true` when at least one new `ReadBatch` was queued this tick and needs a single
+    /// coalesced `broadcast_heartbeat` in [`Self::take_ready`].
+    pending_read_broadcast: bool,
     waiting_reads: Vec<(NodeId, u64, u64)>,
     read_seq: u64,
+    /// Monotonic clock milliseconds supplied by [`Self::set_now_ms`].
+    now_ms: u64,
+    /// Tick period in milliseconds supplied by [`Self::set_tick_ms`] (`0` disables LeaseRead).
+    tick_ms: u64,
+    /// Conservative monotonic deadline (`now_ms < until`) during which the leader is
+    /// guaranteed to hold an uncontested quorum lease (`None` when invalid/expired).
+    lease_until_ms: Option<u64>,
+    /// Recent `(heartbeat_ctx, sent_at_ms)` timestamps for mapping `HeartbeatResp` back
+    /// to its send time (bounded to 32 entries).
+    hb_sent: VecDeque<(u64, u64)>,
     follower_reads: BTreeMap<u64, u32>,
     transfer: Option<(NodeId, u32)>,
+    /// Term in which `TimeoutNow` was sent; bans opt-in lease reads for the
+    /// remainder of that leadership term so a delayed `TimeoutNow` cannot
+    /// bypass follower election protection while a reacquired lease is active.
+    transfer_sent_term: u64,
     inbound: Option<Assembly>,
     installing: Option<(NodeId, u64, u64)>,
     /// Lightweight metadata of the newest eligible on-disk snapshot send source.
@@ -624,6 +664,7 @@ impl RaftNode {
             base_membership: membership,
             conf_log,
             membership: active_membership,
+            membership_gen: 1,
             pending_conf_index,
             unwritten: Vec::new(),
             reset_barrier: u64::from(pending_reset.is_some()),
@@ -651,10 +692,16 @@ impl RaftNode {
             term_start: 0,
             need_broadcast: false,
             reads: VecDeque::new(),
+            pending_read_broadcast: false,
             waiting_reads: Vec::new(),
             read_seq: 0,
+            now_ms: 0,
+            tick_ms: 0,
+            lease_until_ms: None,
+            hb_sent: VecDeque::new(),
             follower_reads: BTreeMap::new(),
             transfer: None,
+            transfer_sent_term: 0,
             inbound: None,
             installing: None,
             snap_meta: None,
@@ -683,6 +730,138 @@ impl RaftNode {
     #[must_use]
     pub fn id(&self) -> NodeId {
         self.cfg.id
+    }
+
+    /// Monotonic generation bumped on every membership change.
+    #[must_use]
+    pub fn membership_gen(&self) -> u64 {
+        self.membership_gen
+    }
+
+    /// Updates the monotonic clock timestamp (milliseconds) used for leader [`LeaseRead`].
+    pub fn set_now_ms(&mut self, now_ms: u64) {
+        self.now_ms = self.now_ms.max(now_ms);
+    }
+
+    /// Configures the logical tick period (milliseconds) used to derive the conservative
+    /// leader lease window (`0` disables `LeaseRead`).
+    pub fn set_tick_ms(&mut self, tick_ms: u64) {
+        self.tick_ms = tick_ms;
+        if tick_ms == 0 {
+            self.invalidate_lease();
+        }
+    }
+
+    /// Conservative leader lease duration in milliseconds: accounts for one full tick of
+    /// follower timer quantization plus a 25% clock-drift / scheduling margin so the
+    /// leader's lease always expires before any quorum of followers can time out.
+    #[must_use]
+    pub fn lease_duration_ms(&self) -> u64 {
+        if self.tick_ms == 0
+            || !self.cfg.check_quorum
+            || !self.cfg.lease_read
+            || self.cfg.election_ticks < 2
+        {
+            return 0;
+        }
+        let base =
+            u64::from(self.cfg.election_ticks.saturating_sub(1)).saturating_mul(self.tick_ms);
+        (base / 4).saturating_mul(3)
+    }
+
+    /// `true` when this leader holds a valid monotonic-clock quorum lease and its local
+    /// state machine has applied up to `commit` (linearizable 0-RTT reads are safe).
+    #[must_use]
+    pub fn has_valid_lease(&self) -> bool {
+        self.is_leader()
+            && self.cfg.check_quorum
+            && self.cfg.lease_read
+            && self.tick_ms > 0
+            && self.membership.is_voter(self.cfg.id)
+            && self.commit >= self.term_start
+            && self.applied >= self.commit
+            && self.transfer.is_none()
+            && self.transfer_sent_term != self.term
+            && self.latest_conf_index() <= self.commit
+            && self.lease_until_ms.is_some_and(|until| self.now_ms < until)
+    }
+
+    fn invalidate_lease(&mut self) {
+        self.lease_until_ms = None;
+        self.hb_sent.clear();
+        for p in self.progress.values_mut() {
+            p.lease_ack_ms = None;
+        }
+    }
+
+    fn record_hb_sent(&mut self, ctx: u64) {
+        if self.tick_ms == 0 {
+            return;
+        }
+        if self.hb_sent.back().is_some_and(|&(c, _)| c == ctx) {
+            // Keep the earliest send time for duplicate ctx if any.
+            return;
+        }
+        if self.hb_sent.len() >= 32 {
+            self.hb_sent.pop_front();
+        }
+        self.hb_sent.push_back((ctx, self.now_ms));
+    }
+
+    fn lookup_hb_sent(&self, ctx: u64) -> Option<u64> {
+        self.hb_sent
+            .iter()
+            .rev()
+            .find(|&&(c, _)| c == ctx)
+            .map(|&(_, ms)| ms)
+    }
+
+    fn refresh_lease(&mut self) {
+        if !self.is_leader()
+            || !self.cfg.check_quorum
+            || !self.cfg.lease_read
+            || !self.membership.is_voter(self.cfg.id)
+            || self.transfer.is_some()
+            || self.latest_conf_index() > self.commit
+        {
+            self.lease_until_ms = None;
+            return;
+        }
+        let dur = self.lease_duration_ms();
+        if dur == 0 {
+            self.lease_until_ms = None;
+            return;
+        }
+        let q = self.membership.quorum();
+        if q == 0 {
+            self.lease_until_ms = None;
+            return;
+        }
+        let mut acks = [0u64; MAX_MEMBERS];
+        let mut n = 0usize;
+        for &v in self.membership.voters() {
+            let ms = if v == self.cfg.id {
+                Some(self.now_ms)
+            } else {
+                self.progress.get(&v).and_then(|p| p.lease_ack_ms)
+            };
+            if let (Some(ts), Some(slot)) = (ms, acks.get_mut(n)) {
+                *slot = ts;
+                n += 1;
+            }
+        }
+        if n < q {
+            return;
+        }
+        let slice = acks.get_mut(..n).unwrap_or_default();
+        slice.sort_unstable_by(|a, b| b.cmp(a));
+        if let Some(&q_ms) = slice.get(q - 1) {
+            let candidate = q_ms.saturating_add(dur);
+            self.lease_until_ms = Some(
+                self.lease_until_ms
+                    .map_or(candidate, |cur| cur.max(candidate)),
+            );
+        }
     }
 
     /// Current term.
@@ -806,6 +985,7 @@ impl RaftNode {
             .conf_log
             .back()
             .map_or_else(|| self.base_membership.clone(), |(_, m)| m.clone());
+        self.membership_gen = self.membership_gen.wrapping_add(1);
     }
 
     fn record_conf_entry(&mut self, e: &HaEntry) -> bool {
@@ -816,6 +996,7 @@ impl RaftNode {
             if membership.reflects(change) {
                 self.conf_log.push_back((e.index, membership.clone()));
                 self.membership = membership;
+                self.membership_gen = self.membership_gen.wrapping_add(1);
                 return true;
             }
         }
@@ -1022,6 +1203,7 @@ impl RaftNode {
                         acked: 0,
                         sent: 0,
                         idle: 0,
+                        dup_retransmitted: None,
                     });
                 }
             }
@@ -1156,7 +1338,9 @@ impl RaftNode {
         self.tick_snapshots();
         if self.heartbeat_elapsed >= self.cfg.heartbeat_ticks {
             self.heartbeat_elapsed = 0;
-            self.broadcast_heartbeat(self.read_seq);
+            self.read_seq += 1;
+            let seq = self.read_seq;
+            self.broadcast_heartbeat(seq);
         }
     }
 
@@ -1223,6 +1407,14 @@ impl RaftNode {
                 self.broadcast_append(false);
             }
         }
+        if self.pending_read_broadcast {
+            self.pending_read_broadcast = false;
+            if self.is_leader() && !self.reads.is_empty() {
+                self.stats.read_batches_sent += 1;
+                let seq = self.read_seq;
+                self.broadcast_heartbeat(seq);
+            }
+        }
         let mut jobs = Vec::new();
         while let Some(job) = self.cut_job() {
             jobs.push(job);
@@ -1250,12 +1442,10 @@ impl RaftNode {
     }
 
     fn cut_job(&mut self) -> Option<PersistJob> {
-        let commit_moved = self.commit > self.hs_written.commit && self.issued_seq == self.done_seq;
-        if self.unwritten.is_empty()
-            && self.reset_pending.is_none()
-            && !self.hs_changed()
-            && !commit_moved
-        {
+        // `commit` is a non-safety-critical hint (`ha/durability.rs`); never cut a
+        // standalone 0-entry HardState-only job solely because `commit` moved while idle.
+        // The latest `commit` piggybacks on the next real entry/reset/hard-state job.
+        if self.unwritten.is_empty() && self.reset_pending.is_none() && !self.hs_changed() {
             return None;
         }
         self.issued_seq += 1;
@@ -1297,6 +1487,31 @@ impl RaftNode {
             job.watermark = self.watermark;
         }
         Some(job)
+    }
+
+    /// Cuts a single `HardState`-only job on graceful shutdown if `commit` has advanced
+    /// past the last persisted `HardState::commit` hint, so a clean reopen replays up to
+    /// the last committed index immediately without waiting for a new leader heartbeat.
+    pub fn flush_commit_hint(&mut self) -> Option<PersistJob> {
+        let target = self.commit.min(self.persisted);
+        if target <= self.hs_written.commit {
+            return None;
+        }
+        self.issued_seq += 1;
+        let hard_state = HardState {
+            term: self.term,
+            vote: self.vote,
+            commit: target,
+            lineage_id: self.lineage,
+        };
+        self.hs_written = hard_state;
+        Some(PersistJob {
+            seq: self.issued_seq,
+            reset: None,
+            entries: Vec::new(),
+            hard_state,
+            watermark: self.watermark,
+        })
     }
 
     /// The longest prefix of `unwritten` within [`NodeConfig::max_persist_bytes`]
@@ -1681,9 +1896,15 @@ impl RaftNode {
     /// an `Append` checks it: a heartbeat committing beyond `verified` makes the follower
     /// reject at that index instead, and the leader re-probes from there.
     fn heartbeat_commit(&mut self, from: NodeId, commit: u64) {
+        // Freeze commit advancement while an asynchronous snapshot install is
+        // in flight so the event loop cannot apply a suffix above the snapshot
+        // and then have install completion regress `self.applied` back to `S`.
+        if self.installing.is_some() {
+            return;
+        }
         let bound = self.verified.min(self.log.last_index());
         self.commit_to(commit.min(bound));
-        if commit > self.commit && self.installing.is_none() {
+        if commit > self.commit {
             let body = MsgBody::AppendResp {
                 reject: true,
                 index: commit,
@@ -1887,6 +2108,8 @@ impl RaftNode {
         self.leader = leader;
         self.election_elapsed = 0;
         self.transfer = None;
+        self.invalidate_lease();
+        self.pending_read_broadcast = false;
         self.progress.clear();
         self.snap_load_needed = false;
         self.votes.clear();
@@ -1907,6 +2130,8 @@ impl RaftNode {
         self.heartbeat_elapsed = 0;
         self.election_elapsed = 0;
         self.transfer = None;
+        self.invalidate_lease();
+        self.pending_read_broadcast = false;
         let next = self.log.last_index() + 1;
         self.progress.clear();
         let members: Vec<NodeId> = self.membership.members().collect();
@@ -1985,13 +2210,16 @@ impl RaftNode {
         }
         let commit = self.commit;
         let sent_last = entries.last().map(|e| e.index);
+        let sent_ms = self.now_ms;
         if let Some(pr) = self.progress.get_mut(&to) {
             match (pr.state, sent_last) {
                 (PState::Replicate, Some(l)) => {
                     pr.next = l + 1;
-                    pr.inflight.push_back(l);
+                    pr.inflight.push_back((l, sent_ms));
                 }
-                (PState::Probe, _) => pr.probe_sent = true,
+                (PState::Probe, _) => {
+                    pr.probe_sent = true;
+                }
                 _ => {}
             }
         }
@@ -2198,7 +2426,14 @@ impl RaftNode {
             pr.next = pr.next.max(index + 1);
             progressed = true;
         }
-        pr.inflight.retain(|&i| i > index);
+        while let Some(&(hi, _sent_ms)) = pr.inflight.front() {
+            if hi <= index {
+                pr.inflight.pop_front();
+            } else {
+                break;
+            }
+        }
+        pr.inflight.retain(|&(i, _)| i > index);
         if pr.state == PState::Probe {
             pr.probe_sent = false;
             if progressed {
@@ -2215,6 +2450,8 @@ impl RaftNode {
         }
         if let Some((target, _)) = self.transfer {
             if target == from && caught_up {
+                self.transfer_sent_term = self.term;
+                self.invalidate_lease();
                 self.send(from, self.term, MsgBody::TimeoutNow);
             }
         }
@@ -2254,6 +2491,7 @@ impl RaftNode {
     // ------------------------------------------------------------------ heartbeats / reads
 
     fn broadcast_heartbeat(&mut self, ctx: u64) {
+        self.record_hb_sent(ctx);
         let commit = self.commit;
         let mut peers = [(0u64, 0u64); MAX_MEMBERS];
         let mut n = 0usize;
@@ -2278,10 +2516,14 @@ impl RaftNode {
             return;
         }
         let last = self.log.last_index();
+        let hb_sent_ms = self.lookup_hb_sent(ctx);
         let Some(pr) = self.progress.get_mut(&from) else {
             return;
         };
         pr.recent_active = true;
+        if let Some(ms) = hb_sent_ms {
+            pr.lease_ack_ms = Some(pr.lease_ack_ms.map_or(ms, |a| a.max(ms)));
+        }
         let lagging = pr.matched < last && pr.state != PState::Snapshot;
         if pr.state == PState::Probe {
             pr.probe_sent = false;
@@ -2307,6 +2549,9 @@ impl RaftNode {
                 pr.become_probe(next);
             }
         }
+        if hb_sent_ms.is_some() {
+            self.refresh_lease();
+        }
         if lagging {
             self.send_append(from, false);
         }
@@ -2329,11 +2574,16 @@ impl RaftNode {
             if acks + self_vote < q {
                 break;
             }
-            let Some(r) = self.reads.pop_front() else {
+            let Some(batch) = self.reads.pop_front() else {
                 break;
             };
-            self.stats.reads_confirmed += 1;
-            self.answer_read(r.origin, r.ctx, r.boot, r.index, true);
+            self.stats.reads_confirmed = self
+                .stats
+                .reads_confirmed
+                .saturating_add(batch.waiters.len() as u64);
+            for (origin, ctx, boot) in batch.waiters {
+                self.answer_read(origin, ctx, boot, batch.index, true);
+            }
         }
     }
 
@@ -2379,22 +2629,38 @@ impl RaftNode {
             self.waiting_reads.push((origin, ctx, boot));
             return;
         }
+        // Fast path: serve linearizable reads in 0 network RTTs while the monotonic
+        // leader lease is valid and local apply has caught up to commit.
+        if self.has_valid_lease() {
+            self.stats.lease_reads += 1;
+            self.stats.reads_confirmed += 1;
+            self.answer_read(origin, ctx, boot, self.commit, true);
+            return;
+        }
+        if self.membership.quorum() <= 1 {
+            self.stats.reads_confirmed += 1;
+            self.answer_read(origin, ctx, boot, self.commit, true);
+            return;
+        }
+        // Coalesce concurrent reads queued before `take_ready()` into one `ReadBatch`
+        // and one `broadcast_heartbeat`.
+        if self.pending_read_broadcast {
+            if let Some(back) = self.reads.back_mut() {
+                back.index = back.index.max(self.commit);
+                back.waiters.push((origin, ctx, boot));
+                return;
+            }
+        }
         self.read_seq += 1;
         let seq = self.read_seq;
-        self.reads.push_back(LeaderRead {
+        self.reads.push_back(ReadBatch {
             seq,
             index: self.commit,
-            origin,
-            ctx,
-            boot,
+            waiters: vec![(origin, ctx, boot)],
             acks: 0,
             age: 0,
         });
-        if self.membership.quorum() <= 1 {
-            self.confirm_reads();
-        } else {
-            self.broadcast_heartbeat(seq);
-        }
+        self.pending_read_broadcast = true;
     }
 
     fn process_waiting_reads(&mut self) {
@@ -2404,11 +2670,11 @@ impl RaftNode {
     }
 
     fn fail_reads(&mut self) {
-        let mut failed: Vec<(NodeId, u64, u64)> = self
-            .reads
-            .drain(..)
-            .map(|r| (r.origin, r.ctx, r.boot))
-            .collect();
+        self.pending_read_broadcast = false;
+        let mut failed: Vec<(NodeId, u64, u64)> = Vec::new();
+        for batch in self.reads.drain(..) {
+            failed.extend(batch.waiters);
+        }
         failed.append(&mut self.waiting_reads);
         for (origin, ctx, boot) in failed {
             self.answer_read(origin, ctx, boot, 0, false);
@@ -2424,8 +2690,10 @@ impl RaftNode {
             r.age += 1;
         }
         while self.reads.front().is_some_and(|r| r.age >= limit) {
-            if let Some(r) = self.reads.pop_front() {
-                self.answer_read(r.origin, r.ctx, r.boot, 0, false);
+            if let Some(batch) = self.reads.pop_front() {
+                for (origin, ctx, boot) in batch.waiters {
+                    self.answer_read(origin, ctx, boot, 0, false);
+                }
             }
         }
         let mut expired = Vec::new();
@@ -2472,6 +2740,10 @@ impl RaftNode {
             }
         }
         self.membership = membership;
+        self.membership_gen = self.membership_gen.wrapping_add(1);
+        // Any membership change invalidates the leader lease until a quorum of the new
+        // configuration confirms contact.
+        self.invalidate_lease();
         if !self.is_leader() {
             return;
         }
@@ -2517,7 +2789,11 @@ impl RaftNode {
             return Err("transfer target is not a voter");
         }
         self.transfer = Some((target, 0));
+        // Leadership transfer issues `TimeoutNow` (which bypasses follower leases via a
+        // forced vote): immediately invalidate the leader lease.
+        self.invalidate_lease();
         if self.match_index(target) == Some(self.log.last_index()) {
+            self.transfer_sent_term = self.term;
             self.send(target, self.term, MsgBody::TimeoutNow);
         } else {
             self.send_append(target, true);
@@ -2604,20 +2880,25 @@ impl RaftNode {
             acked: 0,
             sent: 0,
             idle: 0,
+            dup_retransmitted: None,
         });
         self.pump_snapshot(to);
     }
 
     fn pump_snapshot(&mut self, to: NodeId) {
+        /// Number of snapshot chunks allowed in flight per peer (8 × 256 KiB = 2 MiB window).
+        const SNAPSHOT_WINDOW_CHUNKS: usize = 8;
         let chunk = self.cfg.snapshot_chunk_bytes.max(1);
         let chunk_u64 = u64::try_from(chunk).unwrap_or(u64::MAX);
-        let mut out = [None, None];
+        let mut out: [Option<SnapshotChunk>; SNAPSHOT_WINDOW_CHUNKS] =
+            core::array::from_fn(|_| None);
         let mut out_len = 0usize;
         if let Some(s) = self.progress.get_mut(&to).and_then(|p| p.snap.as_mut()) {
             let total = u64::try_from(s.blob.bytes.len()).unwrap_or(u64::MAX);
-            // Window of two chunks in flight.
             while s.sent < total
-                && s.sent < s.acked.saturating_add(2 * chunk_u64)
+                && s.sent
+                    < s.acked
+                        .saturating_add((SNAPSHOT_WINDOW_CHUNKS as u64) * chunk_u64)
                 && out_len < out.len()
             {
                 let lo = usize::try_from(s.sent).unwrap_or(usize::MAX);
@@ -2663,6 +2944,7 @@ impl RaftNode {
                 if s.idle >= limit {
                     s.sent = s.acked;
                     s.idle = 0;
+                    s.dup_retransmitted = None;
                     let newer_on_disk = meta.is_some_and(|m| m.index > s.blob.index)
                         && src.is_none_or(|b| b.index < meta.map_or(0, |m| m.index));
                     if newer_on_disk {
@@ -2698,6 +2980,7 @@ impl RaftNode {
         if reject {
             s.acked = 0;
             s.sent = 0;
+            s.dup_retransmitted = None;
             // Restart from the newest eligible snapshot, never keep re-streaming a stale
             // (e.g. oversized) blob the receiver refuses.
             let newer_on_disk = self.snap_meta.is_some_and(|m| m.index > s.blob.index)
@@ -2721,11 +3004,20 @@ impl RaftNode {
             // its partial buffer): rewind the stream to what it really has.
             s.acked = next;
             s.sent = next;
-        } else {
-            s.acked = next;
-            if next < s.sent && next == s.acked {
+            s.dup_retransmitted = None;
+        } else if next == s.acked && next < s.sent {
+            // Deduplicate fast retransmits at the same acknowledged offset so
+            // subsequent out-of-order chunks in the window do not trigger
+            // repeated full-window replays before progress or idle timeout.
+            if s.dup_retransmitted != Some(next) {
+                s.dup_retransmitted = Some(next);
                 s.sent = next;
             }
+        } else {
+            // Advancing partial acknowledgement: preserve the send high-water mark
+            // so already in-flight chunks are not needlessly retransmitted.
+            s.acked = next;
+            s.dup_retransmitted = None;
         }
         self.pump_snapshot(from);
     }
@@ -2981,5 +3273,256 @@ impl RaftNode {
             commit: self.commit,
         });
         self.state_ticks = 0;
+    }
+}
+
+#[cfg(test)]
+mod lease_and_read_tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+
+    use super::*;
+    use crate::ha::conf::ConfChange;
+
+    fn make_three_node_cluster(tick_ms: u64) -> [RaftNode; 3] {
+        let m = Membership::bootstrap(&[1, 2, 3]).unwrap();
+        [1u64, 2, 3].map(|id| {
+            let mut cfg = NodeConfig::new(7, id);
+            cfg.election_ticks = 10;
+            cfg.heartbeat_ticks = 2;
+            cfg.pre_vote = false;
+            cfg.check_quorum = true;
+            cfg.lease_read = true;
+            let mut n = RaftNode::new(
+                cfg,
+                NodeState {
+                    hard_state: HardState::default(),
+                    log: RaftLog::new(0, 0),
+                    membership: m.clone(),
+                    pending_reset: None,
+                    watermark: LogMark::default(),
+                },
+            );
+            n.set_tick_ms(tick_ms);
+            n
+        })
+    }
+
+    /// Delivers messages, persists all jobs immediately, and advances `applied` to `commit`.
+    fn settle(nodes: &mut [RaftNode; 3], now_ms: u64, apply: bool) {
+        for n in nodes.iter_mut() {
+            n.set_now_ms(now_ms);
+        }
+        for _ in 0..16 {
+            let mut msgs = Vec::new();
+            let mut any = false;
+            for n in nodes.iter_mut() {
+                let (m, jobs) = n.take_ready();
+                if !m.is_empty() || !jobs.is_empty() {
+                    any = true;
+                }
+                for j in jobs {
+                    n.on_persisted(j.seq, j.last());
+                }
+                if apply && n.applied() < n.commit() {
+                    n.set_applied(n.commit());
+                }
+                msgs.extend(m);
+            }
+            for m in msgs {
+                let idx = usize::try_from(m.to - 1).unwrap();
+                if let Some(dst) = nodes.get_mut(idx) {
+                    dst.step(m);
+                }
+            }
+            if !any {
+                break;
+            }
+        }
+    }
+
+    fn elect_leader(nodes: &mut [RaftNode; 3], now_ms: u64) -> usize {
+        for _ in 0..30 {
+            nodes[0].tick();
+            settle(nodes, now_ms, true);
+            if let Some(i) = nodes.iter().position(RaftNode::is_leader) {
+                return i;
+            }
+        }
+        panic!("no leader elected");
+    }
+
+    #[test]
+    fn concurrent_read_index_coalesces_into_one_heartbeat_round() {
+        // tick_ms = 0 disables LeaseRead so all reads go through ReadIndex.
+        let mut nodes = make_three_node_cluster(0);
+        let l = elect_leader(&mut nodes, 0);
+        // Drain any events from election.
+        let _ = nodes[l].take_events();
+
+        // Issue 10 concurrent reads in the same tick before `take_ready()`.
+        for ctx in 1..=10u64 {
+            nodes[l].read_index(ctx);
+        }
+        let (msgs, _) = nodes[l].take_ready();
+        let hbs: Vec<&Message> = msgs
+            .iter()
+            .filter(|m| matches!(m.body, MsgBody::Heartbeat { .. }))
+            .collect();
+        // Exactly ONE heartbeat per peer (2 peers), NOT 10 * 2 = 20!
+        assert_eq!(hbs.len(), 2, "expected 1 coalesced heartbeat per peer");
+        assert_eq!(nodes[l].stats().read_batches_sent, 1);
+
+        // One follower replies -> quorum reached -> all 10 reads confirmed at once.
+        let hb = hbs[0].clone();
+        let peer_idx = usize::try_from(hb.to - 1).unwrap();
+        nodes[peer_idx].step(hb);
+        let (resp, _) = nodes[peer_idx].take_ready();
+        for m in resp {
+            nodes[l].step(m);
+        }
+        let events = nodes[l].take_events();
+        let ready: Vec<u64> = events
+            .iter()
+            .filter_map(|e| match e {
+                NodeEvent::ReadReady { ctx, .. } => Some(*ctx),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ready, (1..=10).collect::<Vec<_>>());
+        assert_eq!(nodes[l].stats().reads_confirmed, 10);
+    }
+
+    #[test]
+    fn leader_lease_read_serves_zero_rtt_and_invalidates_on_lag_expiry_conf_and_stepdown() {
+        let tick_ms = 100u64;
+        let mut nodes = make_three_node_cluster(tick_ms);
+        let l = elect_leader(&mut nodes, 1_000);
+        let _ = nodes[l].take_events();
+
+        // Establish quorum contact via one heartbeat round at t = 1_000.
+        for _ in 0..nodes[l].config().heartbeat_ticks {
+            nodes[l].tick();
+        }
+        settle(&mut nodes, 1_000, true);
+        assert!(
+            nodes[l].has_valid_lease(),
+            "lease must be active after quorum ack"
+        );
+
+        // 1. Valid lease -> 0 network RTTs, immediate ReadReady, zero Heartbeat messages.
+        nodes[l].set_now_ms(1_200);
+        nodes[l].read_index(42);
+        let (msgs, _) = nodes[l].take_ready();
+        assert!(
+            !msgs
+                .iter()
+                .any(|m| matches!(m.body, MsgBody::Heartbeat { .. })),
+            "LeaseRead must not send Heartbeat messages"
+        );
+        let evs = nodes[l].take_events();
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, NodeEvent::ReadReady { ctx: 42, .. }))
+        );
+        assert_eq!(nodes[l].stats().lease_reads, 1);
+
+        // 2. If `applied < commit`, LeaseRead MUST fall back to coalesced ReadIndex.
+        let commit = nodes[l].commit();
+        nodes[l].applied = commit.saturating_sub(1);
+        assert!(!nodes[l].has_valid_lease());
+        nodes[l].read_index(43);
+        let (msgs, _) = nodes[l].take_ready();
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m.body, MsgBody::Heartbeat { .. })),
+            "lagging applied < commit must fall back to ReadIndex"
+        );
+        // Restore applied and settle the pending read.
+        nodes[l].set_applied(commit);
+        for m in msgs {
+            let idx = usize::try_from(m.to - 1).unwrap();
+            nodes[idx].step(m);
+        }
+        settle(&mut nodes, 1_200, true);
+        let _ = nodes[l].take_events();
+
+        // 3. Partition / clock expiry: once `now_ms >= lease_until_ms`, lease expires and
+        // falls back to ReadIndex (which cannot confirm while partitioned).
+        let dur = nodes[l].lease_duration_ms();
+        assert!(dur > 0 && dur < 10 * tick_ms);
+        nodes[l].set_now_ms(1_200 + dur + 1);
+        assert!(
+            !nodes[l].has_valid_lease(),
+            "lease must expire after conservative window"
+        );
+        nodes[l].read_index(44);
+        let (msgs, _) = nodes[l].take_ready();
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m.body, MsgBody::Heartbeat { .. })),
+            "expired lease must fall back to ReadIndex"
+        );
+        // Drop the heartbeats (partitioned) -> no ReadReady!
+        assert!(nodes[l].take_events().is_empty());
+
+        // Re-establish lease at t = 3_000.
+        nodes[l].set_now_ms(3_000);
+        for _ in 0..nodes[l].config().heartbeat_ticks {
+            nodes[l].tick();
+        }
+        settle(&mut nodes, 3_000, true);
+        assert!(nodes[l].has_valid_lease());
+
+        // 4. Membership / config change immediately invalidates lease.
+        let change = ConfChange::AddLearner(4);
+        let next_m = nodes[l].membership().apply(change).unwrap();
+        let (term, idx) = nodes[l].next_entry_pos();
+        let conf_entry = HaEntry::conf(term, idx, change, &next_m);
+        nodes[l].append(conf_entry).unwrap();
+        assert!(
+            !nodes[l].has_valid_lease(),
+            "config change must invalidate leader lease immediately"
+        );
+        settle(&mut nodes, 3_100, true);
+        // Re-establish lease after config change commits.
+        nodes[l].set_now_ms(3_200);
+        for _ in 0..nodes[l].config().heartbeat_ticks {
+            nodes[l].tick();
+        }
+        settle(&mut nodes, 3_200, true);
+        assert!(nodes[l].has_valid_lease());
+
+        // 5. Leadership transfer (`TimeoutNow`) permanently bans lease for the rest of this term
+        // even after transfer expires and heartbeats continue.
+        let peer_id = if nodes[l].id() == 1 { 2 } else { 1 };
+        nodes[l].transfer_leader(peer_id).unwrap();
+        assert!(
+            !nodes[l].has_valid_lease(),
+            "leadership transfer must invalidate leader lease immediately"
+        );
+        let _ = nodes[l].take_ready();
+        nodes[l].transfer = None;
+        nodes[l].set_now_ms(3_300);
+        for _ in 0..nodes[l].config().heartbeat_ticks {
+            nodes[l].tick();
+        }
+        settle(&mut nodes, 3_300, true);
+        assert!(
+            !nodes[l].has_valid_lease(),
+            "after TimeoutNow, leader lease must stay disabled for the remainder of the term"
+        );
+
+        // 6. Step-down (higher term) immediately invalidates lease.
+        let higher_term = nodes[l].term() + 1;
+        nodes[l].step(Message {
+            cluster_id: 7,
+            from: peer_id,
+            to: nodes[l].id(),
+            term: higher_term,
+            lineage_id: 0,
+            body: MsgBody::Heartbeat { commit: 0, ctx: 1 },
+        });
+        assert!(!nodes[l].is_leader());
+        assert!(!nodes[l].has_valid_lease());
     }
 }

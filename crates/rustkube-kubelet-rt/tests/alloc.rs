@@ -414,6 +414,7 @@ fn relist_setup(tag: &str) -> (PathBuf, RtPodRuntime) {
 
 fn current_thread() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
+        .enable_all()
         .build()
         .expect("runtime")
 }

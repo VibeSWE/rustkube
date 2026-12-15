@@ -48,7 +48,7 @@ use std::thread::{JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use rk_mvcc_cacher::{MvccCacher, MvccWatch, Snapshot};
+use rk_mvcc_cacher::{LabelSelector, MvccCacher, MvccWatch, Selected, Snapshot};
 use rk_store_api::{
     BatchTxnRequest, BatchTxnResponse, KvStore, ListPage, ListPageOpts, Revision, StoreError,
     TxnOutcome, TxnRequest,
@@ -60,7 +60,7 @@ use crate::error::{ErrorKind, Result, err, wal_err};
 use crate::ha::{MonotonicClock, RaftClock};
 use crate::raft::{
     CheckpointJob, CheckpointRun, OpenReport, Proposal, ProposalOutcome, ProposalResult,
-    RaftConfig, RaftCore, ReadOnlyMvcc, Slot,
+    RaftConfig, RaftCore, RaftOpenOptions, ReadOnlyMvcc, Slot,
 };
 
 fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -576,13 +576,26 @@ impl RaftStore {
         S: BlockStore + Send + 'static,
         C: CheckpointStore + Send + 'static,
     {
-        Self::open_with_clock(wal_store, ckpts, cfg, MonotonicClock::default())
+        Self::open_with_options(wal_store, ckpts, RaftOpenOptions::from(cfg))
+    }
+
+    /// [`Self::open`] with explicit [`RaftOpenOptions`] (e.g. a secondary label index).
+    pub fn open_with_options<S, C>(
+        wal_store: S,
+        ckpts: C,
+        opts: RaftOpenOptions,
+    ) -> Result<(Self, OpenReport)>
+    where
+        S: BlockStore + Send + 'static,
+        C: CheckpointStore + Send + 'static,
+    {
+        Self::open_with_clock_and_options(wal_store, ckpts, opts, MonotonicClock::default())
     }
 
     /// [`Self::open`] with an injectable monotonic clock for TTL expiry (tests / DST).
     pub fn open_with_clock<S, C, K>(
         wal_store: S,
-        mut ckpts: C,
+        ckpts: C,
         cfg: RaftConfig,
         clock: K,
     ) -> Result<(Self, OpenReport)>
@@ -591,7 +604,22 @@ impl RaftStore {
         C: CheckpointStore + Send + 'static,
         K: RaftClock + 'static,
     {
-        let (mut core, report) = RaftCore::open(wal_store, &mut ckpts, cfg)?;
+        Self::open_with_clock_and_options(wal_store, ckpts, RaftOpenOptions::from(cfg), clock)
+    }
+
+    /// [`Self::open_with_options`] with an injectable monotonic clock.
+    pub fn open_with_clock_and_options<S, C, K>(
+        wal_store: S,
+        mut ckpts: C,
+        opts: RaftOpenOptions,
+        clock: K,
+    ) -> Result<(Self, OpenReport)>
+    where
+        S: BlockStore + Send + 'static,
+        C: CheckpointStore + Send + 'static,
+        K: RaftClock + 'static,
+    {
+        let (mut core, report) = RaftCore::open_with_options(wal_store, &mut ckpts, opts)?;
         core.set_now_ms(clock.now_ms());
         Ok((Self::start_with_clock(core, ckpts, clock)?, report))
     }
@@ -612,12 +640,21 @@ impl RaftStore {
         checkpoint_dir: impl Into<PathBuf>,
         cfg: RaftConfig,
     ) -> Result<(Self, OpenReport)> {
+        Self::open_linux_with_options(wal, checkpoint_dir, RaftOpenOptions::from(cfg))
+    }
+
+    /// [`Self::open_linux`] with explicit [`RaftOpenOptions`] (e.g. a secondary label index).
+    pub fn open_linux_with_options(
+        wal: LinuxStoreConfig,
+        checkpoint_dir: impl Into<PathBuf>,
+        open_opts: RaftOpenOptions,
+    ) -> Result<(Self, OpenReport)> {
         let opts = DirCheckpointOptions {
             allow_volatile: wal.allow_volatile,
         };
         let store = LinuxDirectStore::open(wal).map_err(|e| wal_err("open WAL store", e))?;
         let ckpts = DirCheckpointStore::open_with(checkpoint_dir, opts)?;
-        Self::open_linux_store(store, ckpts, cfg)
+        Self::open_linux_store(store, ckpts, open_opts)
     }
 
     /// [`Self::open_linux`] on **already opened, descriptor-pinned** directories:
@@ -635,13 +672,31 @@ impl RaftStore {
         checkpoint_display: impl Into<PathBuf>,
         cfg: RaftConfig,
     ) -> Result<(Self, OpenReport)> {
+        Self::open_linux_pinned_with_options(
+            wal,
+            wal_dir,
+            checkpoint_dir,
+            checkpoint_display,
+            RaftOpenOptions::from(cfg),
+        )
+    }
+
+    /// [`Self::open_linux_pinned`] with explicit [`RaftOpenOptions`] (e.g. a secondary label
+    /// index).
+    pub fn open_linux_pinned_with_options(
+        wal: LinuxStoreConfig,
+        wal_dir: OwnedFd,
+        checkpoint_dir: OwnedFd,
+        checkpoint_display: impl Into<PathBuf>,
+        open_opts: RaftOpenOptions,
+    ) -> Result<(Self, OpenReport)> {
         let opts = DirCheckpointOptions {
             allow_volatile: wal.allow_volatile,
         };
         let store = LinuxDirectStore::open_pinned(wal_dir, wal)
             .map_err(|e| wal_err("open WAL store", e))?;
         let ckpts = DirCheckpointStore::open_pinned(checkpoint_dir, checkpoint_display, opts)?;
-        Self::open_linux_store(store, ckpts, cfg)
+        Self::open_linux_store(store, ckpts, open_opts)
     }
 
     /// [`Self::open`] for the production block store, additionally recording its
@@ -651,9 +706,9 @@ impl RaftStore {
     fn open_linux_store(
         store: LinuxDirectStore,
         mut ckpts: DirCheckpointStore,
-        cfg: RaftConfig,
+        open_opts: RaftOpenOptions,
     ) -> Result<(Self, OpenReport)> {
-        let (mut core, mut report) = RaftCore::open(store, &mut ckpts, cfg)?;
+        let (mut core, mut report) = RaftCore::open_with_options(store, &mut ckpts, open_opts)?;
         report.wal_store = Some(core.wal().store().report().clone());
         let clock = MonotonicClock::default();
         core.set_now_ms(clock.now_ms());
@@ -869,6 +924,19 @@ impl RaftStore {
                 }),
             },
         }
+    }
+
+    /// Evaluates a label selector over the configured `rk-meta-soa` secondary index for
+    /// `resource_prefix`, optionally restricted to `namespace`. Returns `Ok(None)` when
+    /// no secondary index covers `resource_prefix`; fails closed (`503`) once fenced.
+    pub fn select(
+        &self,
+        resource_prefix: &[u8],
+        namespace: Option<&str>,
+        sel: &LabelSelector,
+    ) -> core::result::Result<Option<Selected>, StoreError> {
+        self.fence()?;
+        Ok(self.shared.mvcc.select(resource_prefix, namespace, sel))
     }
 
     /// Flushes queued writes, stops both threads and joins them (blocking: call from a
@@ -2653,5 +2721,76 @@ mod tests {
             );
             store.shutdown();
         }
+    }
+
+    #[test]
+    fn secondary_index_survives_writes_and_checkpoint_reopen() {
+        struct SimpleExtractor;
+        impl rk_mvcc_cacher::LabelExtractor for SimpleExtractor {
+            fn extract(&self, value: &[u8], out: &mut Vec<(String, String)>) {
+                if let Ok(s) = core::str::from_utf8(value) {
+                    for pair in s.split(',') {
+                        if let Some((k, v)) = pair.split_once('=') {
+                            out.push((k.to_owned(), v.to_owned()));
+                        }
+                    }
+                }
+            }
+        }
+
+        let idx_cfg = crate::SecondaryIndexConfig::new(
+            vec![crate::IndexSpec::namespaced("/registry/pods/")],
+            SimpleExtractor,
+        );
+        let opts = RaftConfig {
+            checkpoint_every_entries: 0,
+            ..RaftConfig::default()
+        }
+        .with_secondary_index(idx_cfg);
+
+        let wal = SharedWal(Arc::new(Mutex::new(
+            MemStore::new(Geometry {
+                segment_len: 128 << 10,
+                slots: 4,
+            })
+            .unwrap(),
+        )));
+        let ck = SharedMemCkpt::default();
+        let sel = crate::LabelSelector::parse("app=web").unwrap();
+
+        {
+            let (store, _) =
+                RaftStore::open_with_options(wal.clone(), ck.clone(), opts.clone()).unwrap();
+            store
+                .txn_blocking(TxnRequest::put(
+                    Bytes::from_static(b"/registry/pods/default/p1"),
+                    b"app=web".as_slice(),
+                ))
+                .unwrap();
+            store
+                .txn_blocking(TxnRequest::put(
+                    Bytes::from_static(b"/registry/pods/default/p2"),
+                    b"app=db".as_slice(),
+                ))
+                .unwrap();
+            let hit = store
+                .select(b"/registry/pods/", Some("default"), &sel)
+                .unwrap()
+                .expect("indexed");
+            assert_eq!(hit.entries.len(), 1);
+            assert_eq!(hit.entries[0].key.as_ref(), b"/registry/pods/default/p1");
+            block(store.checkpoint()).unwrap();
+            store.shutdown();
+        }
+
+        // Reopen from checkpoint and confirm secondary index was restored.
+        let (store, _) = RaftStore::open_with_options(wal, ck, opts).unwrap();
+        let hit = store
+            .select(b"/registry/pods/", Some("default"), &sel)
+            .unwrap()
+            .expect("indexed after reopen");
+        assert_eq!(hit.entries.len(), 1);
+        assert_eq!(hit.entries[0].key.as_ref(), b"/registry/pods/default/p1");
+        store.shutdown();
     }
 }

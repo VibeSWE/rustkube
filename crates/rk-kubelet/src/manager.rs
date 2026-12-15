@@ -19,9 +19,11 @@ use rk_informer::{InformerConfig, InformerEvent, SharedIndexInformer, ShutdownCo
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::api::{NodeObj, PodObj, full_name};
+use crate::api::{NodeObj, PodObj, ServiceObj, full_name};
 use crate::config::{KubeletConfig, defaults};
-use crate::context::{Deps, KubeletEnv, PodRegistry, PodUpdate, Shared, WorkerStage};
+use crate::context::{
+    Deps, KubeletEnv, PodRegistry, PodUpdate, RuntimeClassCache, Shared, WorkerStage,
+};
 use crate::error::{Error, ErrorKind, Result, err};
 use crate::events::{EventRecorder, EventTarget, EventType, reason};
 use crate::lease::LeaseController;
@@ -99,6 +101,10 @@ pub struct Kubelet<E: KubeletEnv> {
     /// Orphan UIDs whose teardown succeeded but whose allocation / user-ID
     /// range release failed to persist and must be retried by the next sweep.
     pending_releases: Arc<Mutex<HashSet<String>>>,
+    /// `true` when an externally managed `v1/Service` informer was installed
+    /// via [`Self::with_service_informer`] / [`Self::set_service_informer`], so
+    /// [`Self::start`] does not spawn a duplicate internal Service informer.
+    external_service_informer: AtomicBool,
 }
 
 impl<E: KubeletEnv> core::fmt::Debug for Kubelet<E> {
@@ -501,7 +507,10 @@ impl<E: KubeletEnv> Kubelet<E> {
             eviction_ckpt: crate::eviction_checkpoint::EvictionCheckpoint::new(checkpoints)?,
             unknown_network_mode_skips: std::sync::atomic::AtomicU64::new(0),
             volume_cache: VolumeSourceCache::with_ttl(config.volume_refresh_interval)
-                .with_shutdown(shutdown_rx),
+                .with_shutdown(shutdown_rx.clone()),
+            service_informer: Mutex::new(None),
+            runtime_class_cache: RuntimeClassCache::new(shutdown_rx),
+            pleg_active: AtomicBool::new(false),
             deps,
             config,
             ctx,
@@ -519,7 +528,34 @@ impl<E: KubeletEnv> Kubelet<E> {
             orphans_pending: Arc::new(AtomicBool::new(false)),
             published_ready: Arc::new(AtomicBool::new(false)),
             pending_releases: Arc::new(Mutex::new(HashSet::new())),
+            external_service_informer: AtomicBool::new(false),
         })
+    }
+
+    /// Attaches an externally managed `v1/Service` informer (for example,
+    /// shared with `rustkube-server-single` or kube-proxy) so container
+    /// `service_env()` reads from the shared cache without running a second
+    /// Service watch. Call before [`Self::start`].
+    #[must_use]
+    pub fn with_service_informer(self, informer: SharedIndexInformer<ServiceObj>) -> Self {
+        self.set_service_informer(informer);
+        self
+    }
+
+    /// Installs an externally managed `v1/Service` informer on an existing
+    /// kubelet instance. Call before [`Self::start`] to prevent starting an
+    /// internal Service informer.
+    pub fn set_service_informer(&self, informer: SharedIndexInformer<ServiceObj>) {
+        *lock(&self.shared.service_informer) = Some(informer);
+        self.external_service_informer
+            .store(true, Ordering::Release);
+    }
+
+    /// Returns the active `v1/Service` informer (external or kubelet-owned),
+    /// if configured.
+    #[must_use]
+    pub fn service_informer(&self) -> Option<SharedIndexInformer<ServiceObj>> {
+        self.shared.service_informer()
     }
 
     /// The node-pressure eviction manager (install a stats source with
@@ -569,6 +605,12 @@ impl<E: KubeletEnv> Kubelet<E> {
     #[must_use]
     pub fn event_counters(&self) -> (u64, u64) {
         self.shared.recorder.counters()
+    }
+
+    /// Waits until all events currently buffered in the async [`EventRecorder`]
+    /// have been written to the API server.
+    pub async fn flush_events(&self) {
+        self.shared.recorder.flush().await;
     }
 
     /// Live pod-worker tasks (registered handles).
@@ -663,6 +705,7 @@ impl<E: KubeletEnv> Kubelet<E> {
             Arc::clone(&self.stats),
         ));
         let target = EventTarget::node(&sh.config.node_name, &node.metadata.uid);
+        sh.recorder.start();
         sh.recorder
             .record(
                 &target,
@@ -692,11 +735,13 @@ impl<E: KubeletEnv> Kubelet<E> {
         self.spawn(eviction_loop(Arc::clone(sh), Arc::clone(&self.health)));
 
         if let Some(events) = sh.deps.runtime.take_events() {
+            sh.pleg_active.store(true, Ordering::Release);
             self.spawn(runtime_pump(Arc::clone(sh), events));
         }
         if let Some(rx) = lock(&self.probe_rx).take() {
             self.spawn(probe_pump(Arc::clone(sh), rx));
         }
+        self.start_service_informer();
         self.start_informer();
         self.informer
             .wait_for_sync()
@@ -715,6 +760,25 @@ impl<E: KubeletEnv> Kubelet<E> {
             Arc::clone(&self.pending_releases),
         ));
         Ok(())
+    }
+
+    fn start_service_informer(&self) {
+        if self.external_service_informer.load(Ordering::Acquire)
+            || self.shared.service_informer().is_some()
+        {
+            return;
+        }
+        let mut scfg = InformerConfig::new().with_strip_managed_fields(true);
+        scfg.request_context = self.shared.ctx.clone();
+        let Ok(svc_informer) = SharedIndexInformer::<ServiceObj>::new(scfg) else {
+            return;
+        };
+        *lock(&self.shared.service_informer) = Some(svc_informer.clone());
+        let client = Arc::clone(&self.shared.deps.client);
+        let signal = self.informer_stop.signal();
+        self.spawn(async move {
+            let _ended = svc_informer.run(&*client, signal).await.is_err();
+        });
     }
 
     fn start_informer(&self) {
@@ -789,11 +853,13 @@ impl<E: KubeletEnv> Kubelet<E> {
         }
         self.shared.probes.stop_all();
         self.shared.volume_cache.shutdown();
+        self.shared.runtime_class_cache.shutdown();
         let tasks: Vec<JoinHandle<()>> = lock(&self.tasks).drain(..).collect();
         for t in tasks {
             t.abort();
             let _joined = t.await.is_err();
         }
+        self.shared.recorder.shutdown().await;
     }
 
     /// Node-owned-runtime shutdown: after [`Self::shutdown`] (every pod worker
@@ -1500,15 +1566,19 @@ async fn runtime_pump<E: KubeletEnv>(sh: Arc<Shared<E>>, mut rx: mpsc::Receiver<
     loop {
         let ev = tokio::select! {
             ev = rx.recv() => ev,
-            _ = stop.changed() => return,
+            _ = stop.changed() => break,
         };
-        let Some(ev) = ev else { return };
+        let Some(ev) = ev else { break };
         if ev.kind == RuntimeEventKind::ResyncAll {
             sh.registry.wake_all();
         } else if let Some(w) = sh.registry.waker(&ev.pod_uid) {
             w.notify_one();
         }
     }
+    // Clear `pleg_active` on stream exit and wake workers so healthy pods fall
+    // back to the shorter `POD_RESYNC` interval immediately.
+    sh.pleg_active.store(false, Ordering::Release);
+    sh.registry.wake_all();
 }
 
 async fn probe_pump<E: KubeletEnv>(sh: Arc<Shared<E>>, mut rx: mpsc::Receiver<ProbeEvent>) {

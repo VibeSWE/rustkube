@@ -1714,15 +1714,140 @@ fn push_name(out: &mut String, n: &str) {
     out.push_str(n);
 }
 
+/// Raw UTF-8 bytes of a direct field's JSON name (avoids per-candidate
+/// `str::from_utf8` checks; `schema.names` is generated static UTF-8).
+#[inline]
+fn field_name_bytes(schema: &Schema, f: FieldDesc) -> Option<&'static [u8]> {
+    let off = usize::from(f.name_off);
+    let end = off.checked_add(usize::from(f.name_len))?;
+    schema.names.get(off..end)
+}
+
+#[inline]
+fn field_matches_exact(schema: &Schema, idx: usize, key: &[u8]) -> bool {
+    schema.fields.get(idx).is_some_and(|&f| {
+        !is_inline(f)
+            && usize::from(f.name_len) == key.len()
+            && field_name_bytes(schema, f) == Some(key)
+    })
+}
+
+/// Direct-mapped per-thread cache of `(name_len, name_off, field_idx)` tables
+/// sorted by `(name_len, name_bytes)` for large schemas (`fields.len() >= 12`),
+/// avoiding locks/atomics and reducing out-of-order lookups from O(F) to O(log F).
+const FIELD_INDEX_SLOTS: usize = 64;
+const FIELD_INDEX_MIN_FIELDS: usize = 12;
+
+struct CachedFieldIndex {
+    ptr: usize,
+    len: usize,
+    entries: Option<Box<[(u8, u16, u8)]>>,
+}
+
+impl CachedFieldIndex {
+    const EMPTY: Self = Self {
+        ptr: 0,
+        len: 0,
+        entries: None,
+    };
+}
+
+thread_local! {
+    static FIELD_INDEX_CACHE: std::cell::RefCell<[CachedFieldIndex; FIELD_INDEX_SLOTS]> =
+        const { std::cell::RefCell::new([CachedFieldIndex::EMPTY; FIELD_INDEX_SLOTS]) };
+}
+
+#[inline]
+fn schema_slot(ptr: usize) -> usize {
+    // Multiplicative hash into 64 slots using u64 arithmetic (32-bit safe).
+    let slot =
+        ((ptr as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) & ((FIELD_INDEX_SLOTS as u64) - 1);
+    usize::try_from(slot).unwrap_or(0)
+}
+
+fn build_sorted_index(schema: &Schema) -> Box<[(u8, u16, u8)]> {
+    let mut entries: Vec<(u8, u16, u8)> = Vec::with_capacity(schema.fields.len());
+    for (i, &f) in schema.fields.iter().enumerate() {
+        if !is_inline(f) {
+            if let Ok(idx) = u8::try_from(i) {
+                entries.push((f.name_len, f.name_off, idx));
+            }
+        }
+    }
+    entries.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0).then_with(|| {
+            let sa = schema
+                .names
+                .get(usize::from(a.1)..usize::from(a.1) + usize::from(a.0))
+                .unwrap_or_default();
+            let sb = schema
+                .names
+                .get(usize::from(b.1)..usize::from(b.1) + usize::from(b.0))
+                .unwrap_or_default();
+            sa.cmp(sb)
+        })
+    });
+    entries.into_boxed_slice()
+}
+
+fn find_field_indexed(schema: &Schema, key: &[u8]) -> Option<usize> {
+    let key_len = u8::try_from(key.len()).ok()?;
+    let ptr = schema.fields.as_ptr() as usize;
+    let len = schema.fields.len();
+    let slot = schema_slot(ptr);
+    FIELD_INDEX_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let entry = cache.get_mut(slot)?;
+        if entry.ptr != ptr || entry.len != len || entry.entries.is_none() {
+            entry.ptr = ptr;
+            entry.len = len;
+            entry.entries = Some(build_sorted_index(schema));
+        }
+        let entries = entry.entries.as_deref()?;
+        entries
+            .binary_search_by(|&(flen, foff, _)| {
+                flen.cmp(&key_len).then_with(|| {
+                    let fname = schema
+                        .names
+                        .get(usize::from(foff)..usize::from(foff) + usize::from(flen))
+                        .unwrap_or_default();
+                    fname.cmp(key)
+                })
+            })
+            .ok()
+            .and_then(|pos| entries.get(pos).map(|&(_, _, idx)| usize::from(idx)))
+    })
+}
+
+/// The direct (non-inline) field whose JSON name is `key`, checking `hint`
+/// first (O(1) when JSON arrives in declaration order) before falling back to
+/// a sorted index for large schemas or linear byte scan for tiny schemas.
+fn find_field_hinted(schema: &Schema, key: &[u8], hint: usize) -> Option<usize> {
+    if field_matches_exact(schema, hint, key) {
+        return Some(hint);
+    }
+    if schema.fields.len() >= FIELD_INDEX_MIN_FIELDS {
+        return find_field_indexed(schema, key);
+    }
+    find_field_linear(schema, key)
+}
+
+#[inline]
+fn find_field_linear(schema: &Schema, key: &[u8]) -> Option<usize> {
+    schema.fields.iter().enumerate().find_map(|(i, &f)| {
+        (!is_inline(f)
+            && usize::from(f.name_len) == key.len()
+            && field_name_bytes(schema, f) == Some(key))
+        .then_some(i)
+    })
+}
+
 /// The direct (non-inline) field whose JSON name is `key`.
 fn find_field(schema: &Schema, key: &[u8]) -> Option<usize> {
-    (0..schema.fields.len()).find(|&i| {
-        schema
-            .fields
-            .get(i)
-            .is_some_and(|f| !is_inline(*f) && usize::from(f.name_len) == key.len())
-            && schema.json_name(i).is_some_and(|n| n.as_bytes() == key)
-    })
+    if schema.fields.len() >= FIELD_INDEX_MIN_FIELDS {
+        return find_field_indexed(schema, key);
+    }
+    find_field_linear(schema, key)
 }
 
 /// ASCII case-insensitive fallback for [`find_field`] (only called when
@@ -1731,14 +1856,11 @@ fn find_field(schema: &Schema, key: &[u8]) -> Option<usize> {
 #[cold]
 #[inline(never)]
 fn find_field_case_insensitive(schema: &Schema, key: &[u8]) -> Option<usize> {
-    (0..schema.fields.len()).find(|&i| {
-        schema
-            .fields
-            .get(i)
-            .is_some_and(|f| !is_inline(*f) && usize::from(f.name_len) == key.len())
-            && schema
-                .json_name(i)
-                .is_some_and(|n| n.as_bytes().eq_ignore_ascii_case(key))
+    schema.fields.iter().enumerate().find_map(|(i, &f)| {
+        (!is_inline(f)
+            && usize::from(f.name_len) == key.len()
+            && field_name_bytes(schema, f).is_some_and(|n| n.eq_ignore_ascii_case(key)))
+        .then_some(i)
     })
 }
 
@@ -1781,8 +1903,9 @@ pub(crate) fn read_message<M: Message>(r: &mut Reader<'_>, m: &mut M) {
     }
     let mut seen = Seen::new(r.seen_overflow.len());
     let mut first = true;
+    let mut hint = 0_usize;
     while let Some(tok) = r.next_member(&mut first) {
-        read_member(r, m, &schema, tok, &mut seen);
+        read_member(r, m, &schema, tok, &mut seen, &mut hint);
         if !r.ok() {
             break;
         }
@@ -1796,9 +1919,11 @@ fn read_member<M: Message>(
     schema: &Schema,
     tok: (usize, usize),
     seen: &mut Seen,
+    hint: &mut usize,
 ) {
-    let hit = find_field(schema, r.key_bytes(tok));
+    let hit = find_field_hinted(schema, r.key_bytes(tok), *hint);
     if let Some(idx) = hit {
+        *hint = idx + 1;
         if seen.direct(idx) {
             r.issue("duplicate", tok);
         }

@@ -69,7 +69,7 @@ use crate::error::{ErrorKind, err_cold};
 use crate::prom::ParseLimits;
 use crate::select::{Labeled, ObjectInfo, Selector, select_nodes, select_pods};
 use crate::source::{Clock, MetricsSource, ScrapePermit, SystemClock};
-use crate::store::{NodeUsage, PodUsage, Store};
+use crate::store::{NodeUsage, PodUsage, PreparedScrape, Store};
 
 /// What the first request does when there is no rate yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -557,11 +557,18 @@ impl Inner {
         drop(flight);
         let t1 = self.clock.now_unix_ns().max(t0);
         let ts = t0 + (t1 - t0) / 2;
+        // Pre-validate pod completeness and timestamp skew outside the global
+        // store write lock so scrape validation never blocks concurrent readers.
+        let prepared = r.map(|sample| PreparedScrape::from_sample(sample, ts));
         let mut store = self.store.write().unwrap_or_else(PoisonError::into_inner);
-        match r {
-            Ok(sample) => {
-                let _ingested =
-                    store.ingest(s.node_name(), ts, &sample, self.cfg.limits.max_containers);
+        match prepared {
+            Ok(prepared) => {
+                let _ingested = store.ingest_prepared(
+                    s.node_name(),
+                    ts,
+                    prepared,
+                    self.cfg.limits.max_containers,
+                );
             }
             Err(e) => store.scrape_failed(s.node_name(), e.message().to_owned()),
         }

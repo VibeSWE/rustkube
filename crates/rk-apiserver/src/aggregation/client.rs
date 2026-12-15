@@ -2,8 +2,9 @@
 //! verified mTLS handshake, then an HTTP/2 or HTTP/1.1 (with upgrades)
 //! connection chosen by the negotiated ALPN protocol.
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::time::{Duration, Instant as StdInstant};
 
 use bytes::Bytes;
 use http::{Request, Response};
@@ -107,10 +108,143 @@ pub(crate) fn endpoint_budget(rem: Duration, left: usize) -> Duration {
     share.max(MIN_ENDPOINT_DIAL).min(rem)
 }
 
+/// Maximum idle lifetime of a pooled HTTP/2 extension API server connection.
+const H2_POOL_IDLE_TTL: Duration = Duration::from_secs(90);
+/// Maximum distinct `(host, port, server_name, tls_cfg)` entries in the shared
+/// HTTP/2 aggregation connection pool.
+const H2_POOL_MAX_ENTRIES: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct H2PoolKey {
+    host: String,
+    port: u16,
+    server_name: String,
+    tls_ptr: usize,
+}
+
+struct PooledH2 {
+    sender: http2::SendRequest<ReqBody>,
+    authority: String,
+    tls_weak: Weak<rustls::ClientConfig>,
+    /// Shares the connection driver lifetime while pooled; pool eviction only
+    /// drops the pool's handle, keeping in-flight streams alive until their own
+    /// `ConnGuard` handles drop.
+    conn_guard: ConnGuard,
+    last_used: StdInstant,
+}
+
+fn h2_pool() -> &'static Mutex<HashMap<H2PoolKey, PooledH2>> {
+    static POOL: OnceLock<Mutex<HashMap<H2PoolKey, PooledH2>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn server_name_key(sn: &ServerName<'_>) -> String {
+    match sn {
+        ServerName::DnsName(d) => d.as_ref().to_owned(),
+        ServerName::IpAddress(ip) => format!("{ip:?}"),
+        _ => String::new(),
+    }
+}
+
+fn take_pooled_h2(
+    target: &Target,
+    server_name: &ServerName<'static>,
+    tls: &Arc<rustls::ClientConfig>,
+) -> Option<(http2::SendRequest<ReqBody>, String, ConnGuard)> {
+    let key = H2PoolKey {
+        host: target.host.clone(),
+        port: target.port,
+        server_name: server_name_key(server_name),
+        tls_ptr: Arc::as_ptr(tls) as usize,
+    };
+    let now = StdInstant::now();
+    let mut pool = h2_pool().lock().unwrap_or_else(PoisonError::into_inner);
+    let entry = pool.get_mut(&key)?;
+    let tls_alive =
+        entry.tls_weak.strong_count() > 0 && entry.tls_weak.as_ptr() == Arc::as_ptr(tls);
+    if !tls_alive
+        || entry.sender.is_closed()
+        || now.saturating_duration_since(entry.last_used) > H2_POOL_IDLE_TTL
+    {
+        pool.remove(&key);
+        return None;
+    }
+    entry.last_used = now;
+    Some((
+        entry.sender.clone(),
+        entry.authority.clone(),
+        entry.conn_guard.share_conn(),
+    ))
+}
+
+fn evict_pooled_h2(
+    target: &Target,
+    server_name: &ServerName<'static>,
+    tls: &Arc<rustls::ClientConfig>,
+) {
+    let key = H2PoolKey {
+        host: target.host.clone(),
+        port: target.port,
+        server_name: server_name_key(server_name),
+        tls_ptr: Arc::as_ptr(tls) as usize,
+    };
+    let mut pool = h2_pool().lock().unwrap_or_else(PoisonError::into_inner);
+    pool.remove(&key);
+}
+
+fn put_pooled_h2(
+    target: &Target,
+    server_name: &ServerName<'static>,
+    tls: &Arc<rustls::ClientConfig>,
+    sender: http2::SendRequest<ReqBody>,
+    authority: String,
+    conn_guard: ConnGuard,
+) {
+    if sender.is_closed() {
+        return;
+    }
+    let key = H2PoolKey {
+        host: target.host.clone(),
+        port: target.port,
+        server_name: server_name_key(server_name),
+        tls_ptr: Arc::as_ptr(tls) as usize,
+    };
+    let now = StdInstant::now();
+    let mut pool = h2_pool().lock().unwrap_or_else(PoisonError::into_inner);
+    pool.retain(|_, v| {
+        v.tls_weak.strong_count() > 0
+            && !v.sender.is_closed()
+            && now.saturating_duration_since(v.last_used) <= H2_POOL_IDLE_TTL
+    });
+    if pool.len() >= H2_POOL_MAX_ENTRIES && !pool.contains_key(&key) {
+        if let Some(oldest) = pool
+            .iter()
+            .min_by_key(|(_, v)| v.last_used)
+            .map(|(k, _)| k.clone())
+        {
+            pool.remove(&oldest);
+        }
+    }
+    pool.insert(
+        key,
+        PooledH2 {
+            sender,
+            authority,
+            tls_weak: Arc::downgrade(tls),
+            conn_guard,
+            last_used: now,
+        },
+    );
+}
+
 /// [`connect`] to the first of `targets` (starting at `start`, rotating)
 /// that accepts, trying at most [`MAX_DIAL_ATTEMPTS`] of them, all within
 /// `timeout` overall: each dial gets its [`endpoint_budget`] of what is
 /// left, so one stalled endpoint never consumes the whole deadline.
+///
+/// Reuses multiplexed HTTP/2 connections from the bounded aggregation pool
+/// when `tls` offers `h2` ALPN and a healthy pooled connection exists for the
+/// target; upgrades (`h1`-only TLS config) bypass the HTTP/2 pool.
 pub(crate) async fn connect_any(
     targets: &[Target],
     start: usize,
@@ -118,8 +252,67 @@ pub(crate) async fn connect_any(
     tls: &Arc<rustls::ClientConfig>,
     timeout: Duration,
 ) -> Result<Upstream, String> {
+    Box::pin(connect_any_inner(
+        targets,
+        start,
+        server_name,
+        tls,
+        timeout,
+        true,
+    ))
+    .await
+}
+
+/// Like [`connect_any`], but always dials a fresh connection (used by
+/// APIService discovery/availability health probes so a stopped listener
+/// cannot appear healthy via a stale pooled HTTP/2 connection) and evicts any
+/// pooled connection to targets that fail to accept.
+pub(crate) async fn connect_any_fresh(
+    targets: &[Target],
+    start: usize,
+    server_name: &ServerName<'static>,
+    tls: &Arc<rustls::ClientConfig>,
+    timeout: Duration,
+) -> Result<Upstream, String> {
+    Box::pin(connect_any_inner(
+        targets,
+        start,
+        server_name,
+        tls,
+        timeout,
+        false,
+    ))
+    .await
+}
+
+async fn connect_any_inner(
+    targets: &[Target],
+    start: usize,
+    server_name: &ServerName<'static>,
+    tls: &Arc<rustls::ClientConfig>,
+    timeout: Duration,
+    use_pool: bool,
+) -> Result<Upstream, String> {
     let n = targets.len();
     let attempts = n.min(MAX_DIAL_ATTEMPTS);
+    let allows_h2 = tls.alpn_protocols.iter().any(|p| p.as_slice() == b"h2");
+    if use_pool && allows_h2 && attempts > 0 {
+        for i in 0..attempts {
+            let Some(t) = targets.get((start + i) % n) else {
+                continue;
+            };
+            if let Some((mut sender, authority, guard)) = take_pooled_h2(t, server_name, tls) {
+                if sender.ready().await.is_ok() {
+                    return Ok(Upstream {
+                        sender: Sender::H2(sender),
+                        guard,
+                        authority,
+                    });
+                }
+                evict_pooled_h2(t, server_name, tls);
+            }
+        }
+    }
     let deadline = Instant::now() + timeout;
     let mut last = "no endpoint addresses".to_owned();
     for i in 0..attempts {
@@ -132,8 +325,25 @@ pub(crate) async fn connect_any(
         };
         let budget = endpoint_budget(rem, attempts - i);
         match Box::pin(connect(t, server_name.clone(), Arc::clone(tls), budget)).await {
-            Ok(up) => return Ok(up),
+            Ok(up) => {
+                if use_pool && allows_h2 {
+                    if let Sender::H2(ref s) = up.sender {
+                        put_pooled_h2(
+                            t,
+                            server_name,
+                            tls,
+                            s.clone(),
+                            up.authority.clone(),
+                            up.guard.share_conn(),
+                        );
+                    }
+                }
+                return Ok(up);
+            }
             Err(e) => {
+                if allows_h2 {
+                    evict_pooled_h2(t, server_name, tls);
+                }
                 let at = t.authority();
                 last = if e.contains(&at) {
                     e

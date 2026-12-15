@@ -2204,6 +2204,14 @@ pub trait PodRuntime: Send + Sync + 'static {
     /// Takes the (single) lifecycle event receiver. `None` once taken or when
     /// the runtime has no event stream (the kubelet then relies on resyncs).
     fn take_events(&self) -> Option<mpsc::Receiver<RuntimeEvent>>;
+    /// `true` while the default (non-`RuntimeClass`) backend's own lifecycle
+    /// event stream is actively running. Routers override this so an alternate
+    /// backend's event stream never keeps the default backend's pods on the
+    /// extended `STEADY_POD_RESYNC` interval when the default backend lacks or
+    /// loses its stream.
+    fn default_events_active(&self) -> bool {
+        true
+    }
     /// Pinned network namespace of a sandbox (handed to CNI). Defaults to the
     /// `rustkube-rt` layout `<run_dir>/sandboxes/<uid>/net`.
     fn sandbox_netns(&self, pod_uid: &str) -> PathBuf {

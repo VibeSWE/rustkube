@@ -904,8 +904,12 @@ mod tests {
         }
         let mut failures = lim.failures.lock().unwrap();
         assert!(failures.is_empty());
-        // Reset SwissTable tombstones in place (no reallocation) so `capacity()`
-        // reflects the underlying bucket allocation on all hashbrown versions.
+        // `HashMap::clear()` is a no-op when `is_empty()`, leaving SwissTable
+        // tombstones from earlier `remove()` calls subtracted from `capacity()`.
+        // Inserting one entry (no reallocation: `growth_left >= 104`) before
+        // `clear()` resets all control bytes in place so `capacity()` reflects
+        // the underlying bucket allocation deterministically across hash seeds.
+        failures.insert(0, 1);
         failures.clear();
         assert_eq!(failures.capacity(), cap_before);
     }

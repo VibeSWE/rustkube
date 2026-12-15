@@ -36,8 +36,8 @@ use rk_api_authorization::{FieldSelectorAttributes, LabelSelectorAttributes};
 use rk_api_core::{Node, Pod, Secret, ServiceAccount};
 use rk_authn::{
     AuthError, AuthOutcome, AuthRequest, AuthResult, AuthenticatorChain, BearerStep,
-    BoundObjectKind, BoundObjectLookup, BoundObjectRecord, KubernetesClaims, SystemClock,
-    X509ConnCache,
+    BoundObjectKind, BoundObjectLookup, BoundObjectRecord, CachedBoundObjectRev, CachedTokenEntry,
+    Clock as _, KubernetesClaims, SystemClock, TokenSuccessCache, X509ConnCache,
 };
 use rk_authz::selectors::{SelectorStatus, field_selector_status, label_selector_status};
 use rk_client_api::Identity;
@@ -241,6 +241,18 @@ impl BoundObjectLookup for BoundObjects {
 /// Boxed bound-object prefetch future.
 pub type BoundFuture<'a> = Pin<Box<dyn Future<Output = ApiResult<BoundObjects>> + Send + 'a>>;
 
+/// Boxed bound-object prefetch + MVCC revision witnesses future.
+pub type BoundWithRevsFuture<'a> = Pin<
+    Box<
+        dyn Future<Output = ApiResult<(BoundObjects, Option<Vec<CachedBoundObjectRev>>)>>
+            + Send
+            + 'a,
+    >,
+>;
+
+/// Boxed bound-object MVCC revision liveness check future.
+pub type BoundRevCheckFuture<'a> = Pin<Box<dyn Future<Output = ApiResult<bool>> + Send + 'a>>;
+
 /// Live source of the objects a ServiceAccount token is bound to.
 pub trait BoundObjectSource: Send + Sync {
     /// Reads the ServiceAccount, Secret, Pod (+ its Node) and Node named by
@@ -248,6 +260,19 @@ pub trait BoundObjectSource: Send + Sync {
     /// objects are simply absent; any other storage error is returned (the
     /// token then fails closed).
     fn prefetch<'a>(&'a self, claims: &'a KubernetesClaims) -> BoundFuture<'a>;
+
+    /// Reads bound objects and, when backed by MVCC storage and no bound object
+    /// is currently marked for deletion, returns their `(kind, ns, name, mod_rev)`
+    /// witnesses for [`TokenSuccessCache`] verification.
+    fn prefetch_with_revs<'a>(&'a self, claims: &'a KubernetesClaims) -> BoundWithRevsFuture<'a> {
+        Box::pin(async move { Ok((self.prefetch(claims).await?, None)) })
+    }
+
+    /// Cheaply verifies (without decoding full objects) that every recorded
+    /// bound object still exists in MVCC storage at the exact recorded `mod_rev`.
+    fn check_revs<'a>(&'a self, _revs: &'a [CachedBoundObjectRev]) -> BoundRevCheckFuture<'a> {
+        Box::pin(async { Ok(false) })
+    }
 }
 
 /// Finishes a lookup-free chain step ([`AuthenticatorChain::authenticate_begin`]
@@ -277,12 +302,14 @@ pub(crate) async fn finish_with_live_bound_objects<B: BoundObjectSource + ?Sized
 pub struct ChainAuthenticator {
     chain: Arc<AuthenticatorChain>,
     source: Arc<dyn BoundObjectSource>,
+    token_cache: TokenSuccessCache,
 }
 
 impl core::fmt::Debug for ChainAuthenticator {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ChainAuthenticator")
             .field("chain", &self.chain)
+            .field("token_cache", &self.token_cache)
             .finish_non_exhaustive()
     }
 }
@@ -295,6 +322,70 @@ impl ChainAuthenticator {
         Self {
             chain: Arc::new(chain),
             source,
+            token_cache: TokenSuccessCache::default(),
+        }
+    }
+
+    /// Authenticates the bearer / anonymous phase with a short-TTL,
+    /// MVCC-revision-verified ServiceAccount JWT success cache.
+    async fn authenticate_bearer_or_anon(&self, req: &AuthRequest<'_>) -> ApiResult<Arc<Identity>> {
+        let mut jwt_hash: Option<[u8; 32]> = None;
+        let now_unix = SystemClock.now_unix_secs();
+        let retire_gen = self.chain.sa_key_retirement_generation();
+        if self.chain.has_service_account() {
+            if let Some(header) = req.authorization_header {
+                if let Ok(token) = rk_authn::parse_bearer_header(header) {
+                    if token.bytes().filter(|&b| b == b'.').count() == 2 {
+                        let hash = TokenSuccessCache::hash_token(token);
+                        if let Some(cached) = self.token_cache.get(&hash, now_unix, retire_gen) {
+                            match self.source.check_revs(&cached.bound_revs).await {
+                                Ok(true) => return Ok(cached.identity),
+                                Ok(false) | Err(_) => {
+                                    self.token_cache.invalidate(&hash);
+                                }
+                            }
+                        }
+                        jwt_hash = Some(hash);
+                    }
+                }
+            }
+        }
+
+        let step = self.chain.authenticate_begin(req, &SystemClock);
+        match step {
+            Ok(BearerStep::Authenticated(outcome)) => {
+                Ok(Arc::new(stamp_client_cert(outcome.identity, None)))
+            }
+            Ok(BearerStep::NeedsBoundObjects(verified)) => {
+                let not_before_unix = verified.not_before_unix();
+                let expires_at_unix = verified.expires_at_unix();
+                let (bound, revs) = self
+                    .source
+                    .prefetch_with_revs(verified.kubernetes_claims())
+                    .await
+                    .map_err(|_store_err| ApiError::unauthorized("Unauthorized"))?;
+                let outcome = self
+                    .chain
+                    .finish_bound(verified, &bound)
+                    .map_err(|_auth_err| ApiError::unauthorized("Unauthorized"))?;
+                let identity = Arc::new(stamp_client_cert(outcome.identity, None));
+                if let (Some(hash), Some(revs)) = (jwt_hash, revs) {
+                    if now_unix >= not_before_unix && now_unix < expires_at_unix {
+                        self.token_cache.insert(
+                            hash,
+                            CachedTokenEntry {
+                                identity: Arc::clone(&identity),
+                                not_before_unix,
+                                expires_at_unix,
+                                key_retire_gen: retire_gen,
+                                bound_revs: revs.into(),
+                            },
+                        );
+                    }
+                }
+                Ok(identity)
+            }
+            Err(_auth_err) => Err(ApiError::unauthorized("Unauthorized")),
         }
     }
 
@@ -351,18 +442,14 @@ impl Authenticator for ChainAuthenticator {
                     return Ok(identity);
                 }
             }
-            // The SA JWT authenticator is next: the live, UID-aware
-            // bound-object lookup is performed only once the token's
-            // signature and standard claims verified.
-            let step = self
-                .chain
-                .authenticate_begin(&req(creds.authorization), &SystemClock);
-            // Upstream `DefaultUnauthorized` never leaks internal JWT/cert/
-            // storage failure details to unauthenticated callers.
-            finish_with_live_bound_objects(&self.chain, &*self.source, step)
+            // The SA JWT authenticator is next: short-TTL MVCC-verified
+            // token-success cache avoids repeated ES256 verification and
+            // bound-object decoding on hot tokens while immediately revoking on
+            // deletion, update, expiry, or key retirement.
+            let bearer_req = req(creds.authorization);
+            self.authenticate_bearer_or_anon(&bearer_req)
                 .await
-                .map(|o| stamp_client_cert(o.identity, None))
-                .map_err(|_auth_err| ApiError::unauthorized("Unauthorized"))
+                .map(|id| (*id).clone())
         })
     }
 
@@ -405,11 +492,7 @@ impl Authenticator for ChainAuthenticator {
                 authorization_header: authorization,
                 required_audiences: &[],
             };
-            let step = self.chain.authenticate_begin(&req, &SystemClock);
-            finish_with_live_bound_objects(&self.chain, &*self.source, step)
-                .await
-                .map(|o| Arc::new(stamp_client_cert(o.identity, None)))
-                .map_err(|_auth_err| ApiError::unauthorized("Unauthorized"))
+            self.authenticate_bearer_or_anon(&req).await
         })
     }
 
@@ -485,53 +568,150 @@ pub(crate) fn bound_record(m: &rk_api_meta::ObjectMeta) -> BoundObjectRecord {
 
 impl<S: KvStore> BoundObjectSource for ApiPipeline<S> {
     fn prefetch<'a>(&'a self, c: &'a KubernetesClaims) -> BoundFuture<'a> {
+        Box::pin(async move { Ok(self.prefetch_with_revs(c).await?.0) })
+    }
+
+    fn prefetch_with_revs<'a>(&'a self, c: &'a KubernetesClaims) -> BoundWithRevsFuture<'a> {
         Box::pin(async move {
             let mut out = BoundObjects::default();
+            let mut revs: Vec<CachedBoundObjectRev> = Vec::with_capacity(4);
+            let mut cacheable = true;
+            let opts = crate::pipeline::storage_decode_options();
             let ns = c.namespace.as_str();
             let sa_name = c.serviceaccount.name.as_str();
-            if let Some(sa) = self.lookup::<ServiceAccount>(ns, sa_name).await? {
+            if let Some((_, entry)) = self
+                .fetch_entry::<ServiceAccount>(ns, sa_name)
+                .await
+                .map_err(|e| ApiError::store(gr("", "serviceaccounts"), sa_name, &e))?
+            {
+                let meta = rk_wire::decode_protobuf_metadata::<ServiceAccount>(&entry.value, &opts)
+                    .map_err(|e| ApiError::internal(format!("decode serviceaccounts: {e}")))?;
+                if meta.deletion_timestamp.is_some() {
+                    cacheable = false;
+                }
+                revs.push(CachedBoundObjectRev {
+                    kind: BoundObjectKind::ServiceAccount,
+                    namespace: ns.to_owned(),
+                    name: sa_name.to_owned(),
+                    mod_rev: entry.mod_rev.get(),
+                });
                 out.insert(
                     BoundObjectKind::ServiceAccount,
                     ns,
                     sa_name,
-                    bound_record(&sa.metadata),
+                    bound_record(&meta),
                 );
             }
             if let Some(s) = &c.secret {
-                if let Some(o) = self.lookup::<Secret>(ns, &s.name).await? {
-                    out.insert(
-                        BoundObjectKind::Secret,
-                        ns,
-                        &s.name,
-                        bound_record(&o.metadata),
-                    );
+                if let Some((_, entry)) = self
+                    .fetch_entry::<Secret>(ns, &s.name)
+                    .await
+                    .map_err(|e| ApiError::store(gr("", "secrets"), &s.name, &e))?
+                {
+                    let meta = rk_wire::decode_protobuf_metadata::<Secret>(&entry.value, &opts)
+                        .map_err(|e| ApiError::internal(format!("decode secrets: {e}")))?;
+                    if meta.deletion_timestamp.is_some() {
+                        cacheable = false;
+                    }
+                    revs.push(CachedBoundObjectRev {
+                        kind: BoundObjectKind::Secret,
+                        namespace: ns.to_owned(),
+                        name: s.name.clone(),
+                        mod_rev: entry.mod_rev.get(),
+                    });
+                    out.insert(BoundObjectKind::Secret, ns, &s.name, bound_record(&meta));
                 }
             }
             if let Some(p) = &c.pod {
-                if let Some(pod) = self.lookup::<Pod>(ns, &p.name).await? {
+                if let Some((_, entry)) = self
+                    .fetch_entry::<Pod>(ns, &p.name)
+                    .await
+                    .map_err(|e| ApiError::store(gr("", "pods"), &p.name, &e))?
+                {
+                    let pod = self.decode_stored_for_read::<Pod>(&entry)?;
+                    if pod.metadata.deletion_timestamp.is_some() {
+                        cacheable = false;
+                    }
+                    revs.push(CachedBoundObjectRev {
+                        kind: BoundObjectKind::Pod,
+                        namespace: ns.to_owned(),
+                        name: p.name.clone(),
+                        mod_rev: entry.mod_rev.get(),
+                    });
                     let mut r = bound_record(&pod.metadata)
                         .with_service_account_name(pod.spec.service_account_name.clone());
                     if !pod.spec.node_name.is_empty() {
-                        let node_uid = self
-                            .lookup::<Node>("", &pod.spec.node_name)
-                            .await?
-                            .map(|n| n.metadata.uid);
+                        let node_uid = match self
+                            .fetch_entry::<Node>("", &pod.spec.node_name)
+                            .await
+                            .map_err(|e| {
+                                ApiError::store(gr("", "nodes"), &pod.spec.node_name, &e)
+                            })? {
+                            Some((_, nentry)) => {
+                                let nmeta =
+                                    rk_wire::decode_protobuf_metadata::<Node>(&nentry.value, &opts)
+                                        .map_err(|e| {
+                                            ApiError::internal(format!("decode nodes: {e}"))
+                                        })?;
+                                Some(nmeta.uid)
+                            }
+                            None => None,
+                        };
                         r = r.with_node(pod.spec.node_name.clone(), node_uid);
                     }
                     out.insert(BoundObjectKind::Pod, ns, &p.name, r);
                 }
             }
             if let Some(n) = &c.node {
-                if let Some(node) = self.lookup::<Node>("", &n.name).await? {
-                    out.insert(
-                        BoundObjectKind::Node,
-                        "",
-                        &n.name,
-                        bound_record(&node.metadata),
-                    );
+                if let Some((_, entry)) = self
+                    .fetch_entry::<Node>("", &n.name)
+                    .await
+                    .map_err(|e| ApiError::store(gr("", "nodes"), &n.name, &e))?
+                {
+                    let meta = rk_wire::decode_protobuf_metadata::<Node>(&entry.value, &opts)
+                        .map_err(|e| ApiError::internal(format!("decode nodes: {e}")))?;
+                    if meta.deletion_timestamp.is_some() {
+                        cacheable = false;
+                    }
+                    revs.push(CachedBoundObjectRev {
+                        kind: BoundObjectKind::Node,
+                        namespace: String::new(),
+                        name: n.name.clone(),
+                        mod_rev: entry.mod_rev.get(),
+                    });
+                    out.insert(BoundObjectKind::Node, "", &n.name, bound_record(&meta));
                 }
             }
-            Ok(out)
+            Ok((out, cacheable.then_some(revs)))
+        })
+    }
+
+    fn check_revs<'a>(&'a self, revs: &'a [CachedBoundObjectRev]) -> BoundRevCheckFuture<'a> {
+        Box::pin(async move {
+            for r in revs {
+                let live = match r.kind {
+                    BoundObjectKind::ServiceAccount => self
+                        .fetch_entry::<ServiceAccount>(&r.namespace, &r.name)
+                        .await
+                        .map_err(|e| ApiError::store(gr("", "serviceaccounts"), &r.name, &e))?,
+                    BoundObjectKind::Secret => self
+                        .fetch_entry::<Secret>(&r.namespace, &r.name)
+                        .await
+                        .map_err(|e| ApiError::store(gr("", "secrets"), &r.name, &e))?,
+                    BoundObjectKind::Pod => self
+                        .fetch_entry::<Pod>(&r.namespace, &r.name)
+                        .await
+                        .map_err(|e| ApiError::store(gr("", "pods"), &r.name, &e))?,
+                    BoundObjectKind::Node => self
+                        .fetch_entry::<Node>("", &r.name)
+                        .await
+                        .map_err(|e| ApiError::store(gr("", "nodes"), &r.name, &e))?,
+                };
+                if !live.is_some_and(|(_, e)| e.mod_rev.get() == r.mod_rev) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         })
     }
 }
@@ -1399,33 +1579,15 @@ pub fn request_target_from_http(method: rk_wire::Method, target: &str) -> Impers
     request_target_from_http_method(method.as_str(), target)
 }
 
-/// Like [`request_target_from_http`], preserving the original HTTP method token
-/// (e.g. `"PROPFIND"` -> `"propfind"` for non-resource requests, `""` for
-/// unsupported resource requests; upstream `requestinfo.go:132,175`).
+/// Builds an [`ImpersonationTarget`] directly from an already-parsed
+/// [`rk_wire::RequestInfo`] without re-parsing the request target URL.
 #[must_use]
-pub fn request_target_from_http_method(raw_method: &str, target: &str) -> ImpersonationTarget {
-    let method = rk_wire::Method::parse(raw_method);
-    let no_frag = target.split_once('#').map_or(target, |(t, _)| t);
-    let mut scratch = rk_wire::UrlScratch::new();
-    let mut path_only_fallback = false;
-    let parsed = match rk_wire::parse_request_allow_dots(method, no_frag, &mut scratch) {
-        Ok(info) => Some(info),
-        Err(_) => {
-            let raw_path = no_frag.split_once('?').map_or(no_frag, |(p, _)| p);
-            scratch.reset();
-            path_only_fallback = true;
-            rk_wire::parse_request_allow_dots(method, raw_path, &mut scratch).ok()
-        }
-    };
-    let Some(info) = parsed else {
-        let raw_path = no_frag.split_once('?').map_or(no_frag, |(p, _)| p);
-        return ImpersonationTarget {
-            verb: rk_wire::non_resource_verb(raw_method).into_owned(),
-            resource_request: false,
-            path: raw_path.to_owned(),
-            ..ImpersonationTarget::default()
-        };
-    };
+pub(crate) fn request_target_from_info(
+    raw_method: &str,
+    no_frag: &str,
+    info: &rk_wire::RequestInfo<'_>,
+    path_only_fallback: bool,
+) -> ImpersonationTarget {
     let mut verb = info.authz_verb(raw_method).into_owned();
     if info.is_resource_request() {
         // Upstream `requestinfo.go:222-243`: ONLY nameless GETs rewrite to
@@ -1462,6 +1624,36 @@ pub fn request_target_from_http_method(raw_method: &str, target: &str) -> Impers
         path: info.path.to_owned(),
         ..ImpersonationTarget::default()
     }
+}
+
+/// Like [`request_target_from_http`], preserving the original HTTP method token
+/// (e.g. `"PROPFIND"` -> `"propfind"` for non-resource requests, `""` for
+/// unsupported resource requests; upstream `requestinfo.go:132,175`).
+#[must_use]
+pub fn request_target_from_http_method(raw_method: &str, target: &str) -> ImpersonationTarget {
+    let method = rk_wire::Method::parse(raw_method);
+    let no_frag = target.split_once('#').map_or(target, |(t, _)| t);
+    let mut scratch = rk_wire::UrlScratch::new();
+    let mut path_only_fallback = false;
+    let parsed = match rk_wire::parse_request_allow_dots(method, no_frag, &mut scratch) {
+        Ok(info) => Some(info),
+        Err(_) => {
+            let raw_path = no_frag.split_once('?').map_or(no_frag, |(p, _)| p);
+            scratch.reset();
+            path_only_fallback = true;
+            rk_wire::parse_request_allow_dots(method, raw_path, &mut scratch).ok()
+        }
+    };
+    let Some(info) = parsed else {
+        let raw_path = no_frag.split_once('?').map_or(no_frag, |(p, _)| p);
+        return ImpersonationTarget {
+            verb: rk_wire::non_resource_verb(raw_method).into_owned(),
+            resource_request: false,
+            path: raw_path.to_owned(),
+            ..ImpersonationTarget::default()
+        };
+    };
+    request_target_from_info(raw_method, no_frag, &info, path_only_fallback)
 }
 
 /// Returns `true` when `path` used the deprecated `/watch/` or `/proxy/` path

@@ -2247,7 +2247,7 @@ async fn https_reconnects_automatically_when_server_closes_idle_connection() {
                         res = conn => { drop(res); }
                         () = drop_trigger.notified() => {}
                     }
-                    dropped.notify_waiters();
+                    dropped.notify_one();
                 } else {
                     drop(conn.await);
                 }
@@ -2268,7 +2268,7 @@ async fn https_reconnects_automatically_when_server_closes_idle_connection() {
     assert_eq!(handshakes.load(Ordering::SeqCst), 2);
 
     // Force server to abruptly drop idle conn #2 without Connection: close.
-    drop_second_conn.notify_waiters();
+    drop_second_conn.notify_one();
     second_conn_dropped.notified().await;
     tokio::time::sleep(Duration::from_millis(25)).await;
 

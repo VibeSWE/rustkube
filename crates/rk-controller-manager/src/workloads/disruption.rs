@@ -35,7 +35,7 @@ use rk_api_autoscaling::Scale;
 use rk_api_core::{Pod, PodCondition, ReplicationController};
 use rk_api_meta::{Condition, OwnerReference, Time};
 use rk_api_policy::{PodDisruptionBudget, PodDisruptionBudgetStatus};
-use rk_client_api::{GetOptions, NamespaceScope, ObjectRef, RkClient, Subresource, UpdateOptions};
+use rk_client_api::{GetOptions, NamespaceScope, ObjectRef, RkClient, Subresource};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
     WriteSink,
@@ -440,12 +440,14 @@ fn map_pod_event<C, S>(
         }
     }
     if let Some(old) = ev.old_object() {
-        pdb_keys_for_labels(
-            lister,
-            &old.metadata.namespace,
-            old.metadata.labels_or_empty(),
-            &mut current,
-        );
+        if old.metadata.labels != obj.metadata.labels {
+            pdb_keys_for_labels(
+                lister,
+                &old.metadata.namespace,
+                old.metadata.labels_or_empty(),
+                &mut current,
+            );
+        }
     }
     current
 }
@@ -789,12 +791,11 @@ where
     }
 
     fn pods_for(&self, pdb: &PodDisruptionBudget) -> Vec<Arc<PodObj>> {
-        let sel = pdb.spec.selector.as_deref();
-        self.pod_lister
-            .list_namespace(&pdb.metadata.namespace)
-            .into_iter()
-            .filter(|p| selector_matches(sel, p.metadata.labels_or_empty()))
-            .collect()
+        crate::util::list_namespace_by_meta_selector(
+            &self.pod_lister,
+            &pdb.metadata.namespace,
+            pdb.spec.selector.as_deref(),
+        )
     }
 
     async fn write(
@@ -807,9 +808,15 @@ where
         }
         let mut updated = pdb.clone();
         updated.status = status;
+        // Upstream disruption-controller RBAC grants `update` (without `patch`)
+        // on `poddisruptionbudgets/status`.
         self.ctx
             .sink
-            .update_status(&self.ctx.request, &updated, &UpdateOptions::default())
+            .update_status(
+                &self.ctx.request,
+                &updated,
+                &rk_client_api::UpdateOptions::default(),
+            )
             .await
             .map(|_| ())
     }
@@ -836,11 +843,20 @@ where
         if !reset_disruption_target(&mut updated.status.conditions, generation, now) {
             return Ok(());
         }
-        match self
-            .ctx
-            .sink
-            .update_status(&self.ctx.request, &updated, &UpdateOptions::default())
-            .await
+        let bytes = crate::patch::status_diff_patch_bytes(
+            &pod.metadata,
+            &pod.status,
+            &updated.status,
+            None,
+        )?;
+        match crate::patch::send_status_patch::<S, Pod>(
+            &self.ctx.sink,
+            &self.ctx.request,
+            &pod.metadata,
+            bytes,
+            || updated,
+        )
+        .await
         {
             Ok(_) => Ok(()),
             Err(e) if is_not_found(&e) => Ok(()),

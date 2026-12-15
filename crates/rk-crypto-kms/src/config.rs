@@ -238,6 +238,52 @@ impl EncryptionConfig {
         Ok(())
     }
 
+    /// Decrypts every entry returned by a `list_page` over `prefix`.
+    ///
+    /// Short-circuits per-entry `chain_for` prefix matching when `prefix` cannot overlap
+    /// any encryption rule (retaining the fail-closed `k8s:enc:` check on every value),
+    /// and resolves the rule once when `prefix` is uniformly covered by a single rule
+    /// with no more-specific nested sub-rules.
+    pub(crate) fn decrypt_page_in_place(
+        &self,
+        prefix: &[u8],
+        entries: &mut [KvEntry],
+    ) -> Result<(), KmsError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        // Rules are sorted longest-prefix first. Check if any rule is strictly deeper
+        // under `prefix` (so keys within `prefix` may route to different rules).
+        let has_nested_rule = self
+            .rules
+            .iter()
+            .any(|r| r.prefix.len() > prefix.len() && r.prefix.starts_with(prefix));
+        if !has_nested_rule {
+            match self.chain_for(prefix) {
+                None => {
+                    for e in entries {
+                        debug_assert!(e.key.starts_with(prefix));
+                        passthrough_check(&e.value)?;
+                    }
+                    return Ok(());
+                }
+                Some(chain) => {
+                    for e in entries {
+                        debug_assert!(e.key.starts_with(prefix));
+                        if let Some(plain) = chain.decrypt_if_encrypted(&e.key, &e.value)? {
+                            e.value = plain;
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        for e in entries {
+            self.decrypt_in_place(e)?;
+        }
+        Ok(())
+    }
+
     /// Polls `Status` on every KMS provider of every rule.
     pub fn refresh_status(&self) -> Result<(), KmsError> {
         self.refresh_status_keys().map(drop)

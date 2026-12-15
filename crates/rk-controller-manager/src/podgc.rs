@@ -39,7 +39,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use rk_api_core::{Node, Pod, PodCondition};
 use rk_api_meta::DeleteOptions;
-use rk_client_api::{GetOptions, NamespaceScope, RkClient, UpdateOptions};
+use rk_client_api::{GetOptions, NamespaceScope, RkClient};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
     RuntimeInstant, WriteSink,
@@ -340,11 +340,24 @@ where
             if orphaned {
                 set_orphan_condition(&mut failed.status.conditions, self.ctx.now());
             }
-            let res = self
-                .ctx
-                .sink
-                .update_status(&self.ctx.request, &failed, &UpdateOptions::default())
-                .await;
+            let res = match crate::patch::status_diff_patch_bytes(
+                &pod.metadata,
+                &pod.status,
+                &failed.status,
+                None,
+            ) {
+                Ok(bytes) => {
+                    crate::patch::send_status_patch::<S, Pod>(
+                        &self.ctx.sink,
+                        &self.ctx.request,
+                        &pod.metadata,
+                        bytes,
+                        || failed,
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            };
             if let Err(e) = res {
                 // Gone already, or a failure the next pass retries.
                 self.count_failure(&e);

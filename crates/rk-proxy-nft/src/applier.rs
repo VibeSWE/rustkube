@@ -1212,6 +1212,107 @@ struct InstalledTracker {
     hairpin_v6: BTreeSet<Ipv6Addr>,
 }
 
+/// Compact `O(Δ)` staged delta against [`InstalledTracker`] constructed during
+/// [`ProxyNftApplier::apply_diff`].
+///
+/// Replaces cloning the entire `InstalledTracker` (`BTreeMap`s of all installed
+/// chains, dispatch entries, affinity maps, and hairpin sets) on every incremental
+/// diff. Committed to `self.tracker` ONLY after the nftables cutover succeeds;
+/// dropped untouched on any pre-commit failure or fallback.
+struct StagedTrackerPatch {
+    gen_counter: u64,
+    dispatch: BTreeMap<DispatchKey, Option<InstalledDispatch>>,
+    affinity_maps: BTreeMap<ServicePortId, Option<InstalledAffinityMap>>,
+}
+
+impl StagedTrackerPatch {
+    const fn new(gen_counter: u64) -> Self {
+        Self {
+            gen_counter,
+            dispatch: BTreeMap::new(),
+            affinity_maps: BTreeMap::new(),
+        }
+    }
+
+    fn affinity_map<'a>(
+        &'a self,
+        base: &'a InstalledTracker,
+        id: &ServicePortId,
+    ) -> Option<&'a InstalledAffinityMap> {
+        match self.affinity_maps.get(id) {
+            Some(opt) => opt.as_ref(),
+            None => base.affinity_maps.get(id),
+        }
+    }
+
+    fn has_affinity_map(&self, base: &InstalledTracker, id: &ServicePortId) -> bool {
+        self.affinity_map(base, id).is_some()
+    }
+
+    fn take_affinity_map(
+        &mut self,
+        base: &InstalledTracker,
+        id: &ServicePortId,
+    ) -> Option<InstalledAffinityMap> {
+        if let Some(slot) = self.affinity_maps.get_mut(id) {
+            slot.take()
+        } else if let Some(existing) = base.affinity_maps.get(id) {
+            self.affinity_maps.insert(id.clone(), None);
+            Some(existing.clone())
+        } else {
+            None
+        }
+    }
+
+    fn insert_affinity_map(&mut self, id: ServicePortId, map: InstalledAffinityMap) {
+        self.affinity_maps.insert(id, Some(map));
+    }
+
+    fn commit(
+        self,
+        tracker: &mut InstalledTracker,
+        diff: &ProxyDiff,
+        next_active_udp_routes: Option<ExposedUdpRouteMap>,
+    ) {
+        tracker.gen_counter = self.gen_counter;
+        for (key, opt) in self.dispatch {
+            match opt {
+                Some(installed) => {
+                    tracker.dispatch.insert(key, installed);
+                }
+                None => {
+                    tracker.dispatch.remove(&key);
+                }
+            }
+        }
+        for (id, opt) in self.affinity_maps {
+            match opt {
+                Some(map) => {
+                    tracker.affinity_maps.insert(id, map);
+                }
+                None => {
+                    tracker.affinity_maps.remove(&id);
+                }
+            }
+        }
+        for &ip in &diff.hairpin_v4_added {
+            tracker.hairpin_v4.insert(ip);
+        }
+        for &ip in &diff.hairpin_v4_removed {
+            tracker.hairpin_v4.remove(&ip);
+        }
+        for &ip in &diff.hairpin_v6_added {
+            tracker.hairpin_v6.insert(ip);
+        }
+        for &ip in &diff.hairpin_v6_removed {
+            tracker.hairpin_v6.remove(&ip);
+        }
+        if let Some(routes) = next_active_udp_routes {
+            tracker.active_udp_routes = routes;
+        }
+    }
+}
+
 /// Stateful incremental `nf_tables` applier over any [`NftBackend`].
 ///
 /// Mutates local tracking state ONLY AFTER `backend.apply_transaction(...)`
@@ -2017,17 +2118,20 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         let retained_exposed = core::mem::take(&mut self.exposed_udp_routes);
         let mut concrete_udp = BTreeMap::new();
         let mut np_intents = BTreeMap::new();
-        collect_stale_udp_route_evictions(
-            &self.tracker.active_udp_routes,
-            &prev_cluster_cidrs,
-            &retained_exposed,
-            &self.tracker.dispatch,
-            &next_tracker.dispatch,
-            &next_tracker.active_udp_routes,
-            &next_cluster_cidrs,
-            &mut concrete_udp,
-            &mut np_intents,
-        );
+        if !self.tracker.active_udp_routes.is_empty() || !retained_exposed.is_empty() {
+            let prev_active_nat_vips = active_nat_udp_vips(&self.tracker.dispatch);
+            collect_stale_udp_route_evictions(
+                &self.tracker.active_udp_routes,
+                &prev_cluster_cidrs,
+                &retained_exposed,
+                &prev_active_nat_vips,
+                &next_active_nat_vips,
+                &next_tracker.active_udp_routes,
+                &next_cluster_cidrs,
+                &mut concrete_udp,
+                &mut np_intents,
+            );
+        }
 
         // IMMEDIATELY adopt the committed new generation/tracker/config right after cutover!
         self.adopt_state_config(&state.config);
@@ -2109,7 +2213,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         };
 
         let mut staged = StagedPlan::default();
-        let mut next_tracker = self.tracker.clone();
+        let mut patch = StagedTrackerPatch::new(self.tracker.gen_counter);
 
         // Collect every DispatchKey impacted either directly by `dispatch_changes`
         // OR indirectly because its backing `ServicePortRule` was updated/deleted!
@@ -2129,7 +2233,8 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             &self.table,
             diff,
             &self.pending_cleanup,
-            &mut next_tracker,
+            &self.tracker,
+            &mut patch,
         );
 
         let active_config = self.current_config();
@@ -2146,8 +2251,8 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             BTreeMap::new();
         for &key in &affected_keys {
             let mut key_cutover_ops: Vec<NftOp> = Vec::new();
-            let prev_installed = next_tracker.dispatch.remove(&key);
-            if let Some(prev) = &prev_installed {
+            let prev_installed = self.tracker.dispatch.get(&key);
+            if let Some(prev) = prev_installed {
                 queue_remove_dispatch_staged(
                     &mut key_cutover_ops,
                     &mut staged,
@@ -2166,10 +2271,14 @@ impl<B: NftBackend> ProxyNftApplier<B> {
 
             let mut new_is_nat = false;
             if let (Some(target), Some(rule)) = (new_target, new_rule) {
-                let aff_name = next_tracker
-                    .affinity_maps
-                    .get(&rule.id)
-                    .map(|m| m.set_name.as_str());
+                let aff_name = match patch.affinity_maps.get(&rule.id) {
+                    Some(opt) => opt.as_ref().map(|m| m.set_name.as_str()),
+                    None => self
+                        .tracker
+                        .affinity_maps
+                        .get(&rule.id)
+                        .map(|m| m.set_name.as_str()),
+                };
                 let insert_start = key_cutover_ops.len();
                 let installed = queue_install_dispatch_for_config(
                     &mut staged.prepare,
@@ -2181,7 +2290,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
                     target,
                     rule,
                     aff_name,
-                    &mut next_tracker.gen_counter,
+                    &mut patch.gen_counter,
                 )?;
                 new_is_nat = matches!(
                     installed,
@@ -2199,7 +2308,9 @@ impl<B: NftBackend> ProxyNftApplier<B> {
                         &mut udp_cutover_added_nat_vips,
                     );
                 }
-                next_tracker.dispatch.insert(key, installed);
+                patch.dispatch.insert(key, Some(installed));
+            } else if prev_installed.is_some() {
+                patch.dispatch.insert(key, None);
             }
 
             // If this cutover removes a UDP NAT VIP without atomically replacing it with another
@@ -2214,7 +2325,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
                         port,
                     },
                     Some(prev),
-                ) = (key, &prev_installed)
+                ) = (key, prev_installed)
                 {
                     let deleted_nat_set = match prev {
                         InstalledDispatch::SingleDnat(_) => {
@@ -2246,37 +2357,56 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         }
 
         let mut hairpin_ops = Vec::new();
-        queue_hairpin_diff(
-            &mut hairpin_ops,
-            &self.table,
-            &active_gen,
-            diff,
-            &mut next_tracker,
-        );
+        queue_hairpin_diff(&mut hairpin_ops, &self.table, &active_gen, diff);
         for op in hairpin_ops {
             staged.cutover_groups.push(CutoverGroup::new(vec![op]));
         }
 
-        // Compute the new active UDP `(frontend, backend)` route set under the active config policy.
-        next_tracker.active_udp_routes = collect_state_udp_routes(target_state, &active_np_scope);
+        // Recompute active UDP `(frontend, backend)` routes ONLY when at least one UDP key or
+        // UDP service changed (steady-state TCP-only updates skip the full UDP scan cleanly).
+        let any_udp_affected = affected_keys.iter().any(|k| k.protocol() == Protocol::Udp)
+            || diff
+                .deleted_services
+                .iter()
+                .any(|id| id.protocol == Protocol::Udp)
+            || diff
+                .updated_services
+                .iter()
+                .any(|u| u.id.protocol == Protocol::Udp)
+            || diff
+                .added_services
+                .iter()
+                .any(|s| s.id.protocol == Protocol::Udp);
+        let next_active_udp_routes =
+            any_udp_affected.then(|| collect_state_udp_routes(target_state, &active_np_scope));
         let prev_cluster_cidrs = canonical_cluster_cidrs(&self.cluster_cidrs);
 
         if staged.is_empty() {
             let retained_exposed = core::mem::take(&mut self.exposed_udp_routes);
             let mut concrete_udp = BTreeMap::new();
             let mut np_intents = BTreeMap::new();
-            collect_stale_udp_route_evictions(
-                &self.tracker.active_udp_routes,
-                &prev_cluster_cidrs,
-                &retained_exposed,
-                &self.tracker.dispatch,
-                &next_tracker.dispatch,
-                &next_tracker.active_udp_routes,
-                &prev_cluster_cidrs,
-                &mut concrete_udp,
-                &mut np_intents,
-            );
-            self.tracker.active_udp_routes = next_tracker.active_udp_routes;
+            if !self.tracker.active_udp_routes.is_empty() || !retained_exposed.is_empty() {
+                let prev_active_nat_vips = active_nat_udp_vips(&self.tracker.dispatch);
+                let next_active_nat_vips =
+                    active_nat_udp_vips_with_patch(&prev_active_nat_vips, &patch.dispatch);
+                let effective_next_udp = next_active_udp_routes
+                    .as_ref()
+                    .unwrap_or(&self.tracker.active_udp_routes);
+                collect_stale_udp_route_evictions(
+                    &self.tracker.active_udp_routes,
+                    &prev_cluster_cidrs,
+                    &retained_exposed,
+                    &prev_active_nat_vips,
+                    &next_active_nat_vips,
+                    effective_next_udp,
+                    &prev_cluster_cidrs,
+                    &mut concrete_udp,
+                    &mut np_intents,
+                );
+            }
+            if let Some(routes) = next_active_udp_routes {
+                self.tracker.active_udp_routes = routes;
+            }
             let mut commit = CommitStats::default();
             self.enqueue_udp_evictions(&concrete_udp, &np_intents);
             if let Err(cleanup_err) = self.flush_pending_cleanup(&mut commit) {
@@ -2304,7 +2434,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         let (mut total, used_merged_single) = match self.commit_incremental_cutover(
             &compiled,
             &active_gen,
-            next_tracker.gen_counter,
+            patch.gen_counter,
             &udp_cutover_routes,
             &udp_cutover_added_nat_vips,
             &udp_cutover_deleted_nat_vips,
@@ -2356,20 +2486,28 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         }
         let mut concrete_udp = BTreeMap::new();
         let mut np_intents = BTreeMap::new();
-        collect_stale_udp_route_evictions(
-            &self.tracker.active_udp_routes,
-            &prev_cluster_cidrs,
-            &retained_exposed,
-            &self.tracker.dispatch,
-            &next_tracker.dispatch,
-            &next_tracker.active_udp_routes,
-            &prev_cluster_cidrs,
-            &mut concrete_udp,
-            &mut np_intents,
-        );
+        if !self.tracker.active_udp_routes.is_empty() || !retained_exposed.is_empty() {
+            let prev_active_nat_vips = active_nat_udp_vips(&self.tracker.dispatch);
+            let next_active_nat_vips =
+                active_nat_udp_vips_with_patch(&prev_active_nat_vips, &patch.dispatch);
+            let effective_next_udp = next_active_udp_routes
+                .as_ref()
+                .unwrap_or(&self.tracker.active_udp_routes);
+            collect_stale_udp_route_evictions(
+                &self.tracker.active_udp_routes,
+                &prev_cluster_cidrs,
+                &retained_exposed,
+                &prev_active_nat_vips,
+                &next_active_nat_vips,
+                effective_next_udp,
+                &prev_cluster_cidrs,
+                &mut concrete_udp,
+                &mut np_intents,
+            );
+        }
 
-        // IMMEDIATELY adopt the committed new tracker right after cutover!
-        self.tracker = next_tracker;
+        // IMMEDIATELY commit the staged O(Δ) tracker patch right after cutover!
+        patch.commit(&mut self.tracker, diff, next_active_udp_routes);
         if !used_merged_single {
             self.pending_cleanup.extend_from(&compiled.cleanup_targets);
         }
@@ -4102,6 +4240,31 @@ fn active_nat_udp_vips(
             _ => None,
         })
         .collect()
+}
+
+fn active_nat_udp_vips_with_patch(
+    base_vips: &BTreeSet<(IpAddr, u16)>,
+    dispatch_patch: &BTreeMap<DispatchKey, Option<InstalledDispatch>>,
+) -> BTreeSet<(IpAddr, u16)> {
+    let mut next = base_vips.clone();
+    for (&key, opt) in dispatch_patch {
+        if let DispatchKey::Vip {
+            ip,
+            protocol: Protocol::Udp,
+            port,
+        } = key
+        {
+            match opt {
+                Some(InstalledDispatch::SingleDnat(_) | InstalledDispatch::Vmap { .. }) => {
+                    next.insert((ip, port));
+                }
+                Some(InstalledDispatch::Reject | InstalledDispatch::Drop) | None => {
+                    next.remove(&(ip, port));
+                }
+            }
+        }
+    }
+    next
 }
 
 fn insert_udp_route(
@@ -5941,14 +6104,6 @@ fn collect_affected_dispatch_keys(
     diff: &ProxyDiff,
     target_state: &ProxyState,
 ) -> BTreeSet<DispatchKey> {
-    let touched_services: BTreeSet<&ServicePortId> = diff
-        .updated_services
-        .iter()
-        .map(|u| &u.id)
-        .chain(diff.deleted_services.iter())
-        .chain(diff.added_services.iter().map(|s| &s.id))
-        .collect();
-
     let mut affected_keys: BTreeSet<DispatchKey> = BTreeSet::new();
     for ch in &diff.dispatch_changes {
         match ch {
@@ -5957,13 +6112,59 @@ fn collect_affected_dispatch_keys(
             }
         }
     }
-    for (key, target) in target_state
-        .dispatch_v4
-        .iter()
-        .chain(target_state.dispatch_v6.iter())
-    {
-        if touched_services.contains(&target.service) {
-            affected_keys.insert(*key);
+    let mut insert_if_owned = |rule: &ServicePortRule| {
+        let dispatch = match rule.id.family {
+            IpFamily::V4 => &target_state.dispatch_v4,
+            IpFamily::V6 => &target_state.dispatch_v6,
+        };
+        let mut check = |key: DispatchKey| {
+            if dispatch.get(&key).is_some_and(|t| t.service == rule.id) {
+                affected_keys.insert(key);
+            }
+        };
+        check(DispatchKey::Vip {
+            ip: rule.cluster_ip,
+            protocol: rule.id.protocol,
+            port: rule.id.port,
+        });
+        for &lb_ip in &rule.load_balancer_ips {
+            check(DispatchKey::Vip {
+                ip: lb_ip,
+                protocol: rule.id.protocol,
+                port: rule.id.port,
+            });
+        }
+        for &ext_ip in &rule.external_ips {
+            check(DispatchKey::Vip {
+                ip: ext_ip,
+                protocol: rule.id.protocol,
+                port: rule.id.port,
+            });
+        }
+        if let Some(node_port) = rule.node_port {
+            check(DispatchKey::NodePort {
+                family: rule.id.family,
+                protocol: rule.id.protocol,
+                port: node_port,
+            });
+        }
+    };
+    for upd in &diff.updated_services {
+        insert_if_owned(&upd.new);
+    }
+    for svc in &diff.added_services {
+        insert_if_owned(svc);
+    }
+    if !diff.deleted_services.is_empty() {
+        let deleted: BTreeSet<&ServicePortId> = diff.deleted_services.iter().collect();
+        for (key, target) in target_state
+            .dispatch_v4
+            .iter()
+            .chain(target_state.dispatch_v6.iter())
+        {
+            if deleted.contains(&target.service) {
+                affected_keys.insert(*key);
+            }
         }
     }
     affected_keys
@@ -5998,11 +6199,12 @@ fn reconcile_affinity_maps(
     table: &Arc<str>,
     diff: &ProxyDiff,
     pending_cleanup: &PendingCleanup,
-    next_tracker: &mut InstalledTracker,
+    base_tracker: &InstalledTracker,
+    patch: &mut StagedTrackerPatch,
 ) -> Vec<NftOp> {
     let mut flushes = Vec::new();
     for id in &diff.deleted_services {
-        if let Some(old_aff) = next_tracker.affinity_maps.remove(id) {
+        if let Some(old_aff) = patch.take_affinity_map(base_tracker, id) {
             // P2.1: push into `cleanup` so `DeleteSet(aff_*)` is ALWAYS emitted
             // strictly AFTER `FlushChain` and `DeleteChain` of all chains referencing it!
             staged.push_cleanup_set(table, old_aff.set_name);
@@ -6010,7 +6212,7 @@ fn reconcile_affinity_maps(
     }
     for upd in &diff.updated_services {
         if upd.affinity_changed {
-            let old_aff = next_tracker.affinity_maps.remove(&upd.id);
+            let old_aff = patch.take_affinity_map(base_tracker, &upd.id);
             let old_name = old_aff.as_ref().map(|a| a.set_name.clone());
             if let Some(old) = old_aff {
                 staged.push_cleanup_set(table, old.set_name);
@@ -6025,7 +6227,7 @@ fn reconcile_affinity_maps(
                     old_name.as_deref(),
                     pending_cleanup,
                     &staged.cleanup,
-                    &mut next_tracker.gen_counter,
+                    &mut patch.gen_counter,
                 );
                 queue_add_affinity_map(
                     &mut staged.prepare,
@@ -6034,7 +6236,7 @@ fn reconcile_affinity_maps(
                     upd.id.family,
                     timeout_seconds,
                 );
-                next_tracker.affinity_maps.insert(
+                patch.insert_affinity_map(
                     upd.id.clone(),
                     InstalledAffinityMap {
                         set_name: aff_name,
@@ -6059,7 +6261,7 @@ fn reconcile_affinity_maps(
                     .iter()
                     .any(|ep| !upd.new.cluster_endpoints.contains(ep));
             if endpoint_removed {
-                if let Some(existing) = next_tracker.affinity_maps.get(&upd.id) {
+                if let Some(existing) = patch.affinity_map(base_tracker, &upd.id) {
                     flushes.push(NftOp::FlushSet {
                         family: NFPROTO_INET,
                         table: Arc::clone(table),
@@ -6071,15 +6273,15 @@ fn reconcile_affinity_maps(
     }
     for svc in &diff.added_services {
         if let SessionAffinity::ClientIp { timeout_seconds } = svc.session_affinity {
-            if !next_tracker.affinity_maps.contains_key(&svc.id) {
-                let sync_gen = next_tracker.active_gen.as_ref().map_or(0, |g| g.sync_gen);
+            if !patch.has_affinity_map(base_tracker, &svc.id) {
+                let sync_gen = base_tracker.active_gen.as_ref().map_or(0, |g| g.sync_gen);
                 let preferred = generation_affinity_map_name(&svc.id, sync_gen);
                 let aff_name = allocate_disjoint_affinity_map_name(
                     preferred,
                     None,
                     pending_cleanup,
                     &staged.cleanup,
-                    &mut next_tracker.gen_counter,
+                    &mut patch.gen_counter,
                 );
                 queue_add_affinity_map(
                     &mut staged.prepare,
@@ -6088,7 +6290,7 @@ fn reconcile_affinity_maps(
                     svc.id.family,
                     timeout_seconds,
                 );
-                next_tracker.affinity_maps.insert(
+                patch.insert_affinity_map(
                     svc.id.clone(),
                     InstalledAffinityMap {
                         set_name: aff_name,
@@ -6457,8 +6659,8 @@ fn collect_stale_udp_route_evictions(
     active_prev_routes: &ExposedUdpRouteMap,
     prev_cluster_cidrs: &[IpCidr],
     retained_exposed: &RetainedExposedUdpRouteMap,
-    prev_dispatch: &BTreeMap<DispatchKey, InstalledDispatch>,
-    next_dispatch: &BTreeMap<DispatchKey, InstalledDispatch>,
+    prev_active_nat_vips: &BTreeSet<(IpAddr, u16)>,
+    next_active_nat_vips: &BTreeSet<(IpAddr, u16)>,
     active_routes: &ExposedUdpRouteMap,
     next_cluster_cidrs: &[IpCidr],
     out: &mut BTreeMap<PendingConcreteUdpEvictionKey, UdpRouteExposure>,
@@ -6479,14 +6681,12 @@ fn collect_stale_udp_route_evictions(
         }
     }
 
-    let prev_active_nat_vips = active_nat_udp_vips(prev_dispatch);
-    let next_active_nat_vips = active_nat_udp_vips(next_dispatch);
     let newly_shadowing_vips: Vec<(IpAddr, u16)> = next_active_nat_vips
         .iter()
         .copied()
         .filter(|vp| !prev_active_nat_vips.contains(vp))
         .collect();
-    let all_next_nat_vips: Vec<(IpAddr, u16)> = next_active_nat_vips.into_iter().collect();
+    let all_next_nat_vips: Vec<(IpAddr, u16)> = next_active_nat_vips.iter().copied().collect();
 
     let prev_cidrs_vec = prev_cluster_cidrs.to_vec();
     let empty_excluded_vips: &[IpAddr] = &[];
@@ -6682,18 +6882,14 @@ fn queue_hairpin_diff(
     table: &Arc<str>,
     gen_names: &GenerationNames,
     diff: &ProxyDiff,
-    next_tracker: &mut InstalledTracker,
 ) {
     if !diff.hairpin_v4_added.is_empty() {
         let elems: Vec<SetElem> = diff
             .hairpin_v4_added
             .iter()
-            .map(|&ip| {
-                next_tracker.hairpin_v4.insert(ip);
-                SetElem {
-                    key: SmallKey::from(encode_hairpin_v4(ip)),
-                    data: SetElemData::None,
-                }
+            .map(|&ip| SetElem {
+                key: SmallKey::from(encode_hairpin_v4(ip)),
+                data: SetElemData::None,
             })
             .collect();
         ops.push(NftOp::AddSetElems {
@@ -6707,10 +6903,7 @@ fn queue_hairpin_diff(
         let keys: Vec<SmallKey> = diff
             .hairpin_v4_removed
             .iter()
-            .map(|&ip| {
-                next_tracker.hairpin_v4.remove(&ip);
-                SmallKey::from(encode_hairpin_v4(ip))
-            })
+            .map(|&ip| SmallKey::from(encode_hairpin_v4(ip)))
             .collect();
         ops.push(NftOp::DeleteSetElems {
             family: NFPROTO_INET,
@@ -6723,12 +6916,9 @@ fn queue_hairpin_diff(
         let elems: Vec<SetElem> = diff
             .hairpin_v6_added
             .iter()
-            .map(|&ip| {
-                next_tracker.hairpin_v6.insert(ip);
-                SetElem {
-                    key: SmallKey::from(encode_hairpin_v6(ip)),
-                    data: SetElemData::None,
-                }
+            .map(|&ip| SetElem {
+                key: SmallKey::from(encode_hairpin_v6(ip)),
+                data: SetElemData::None,
             })
             .collect();
         ops.push(NftOp::AddSetElems {
@@ -6742,10 +6932,7 @@ fn queue_hairpin_diff(
         let keys: Vec<SmallKey> = diff
             .hairpin_v6_removed
             .iter()
-            .map(|&ip| {
-                next_tracker.hairpin_v6.remove(&ip);
-                SmallKey::from(encode_hairpin_v6(ip))
-            })
+            .map(|&ip| SmallKey::from(encode_hairpin_v6(ip)))
             .collect();
         ops.push(NftOp::DeleteSetElems {
             family: NFPROTO_INET,

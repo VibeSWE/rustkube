@@ -12,8 +12,10 @@ use rk_api_core::{Event, EventSource, ObjectReference, Pod, PodTemplateSpec};
 use rk_api_meta::{
     DeleteOptions, IntOrString, LabelSelector, ObjectMeta, OwnerReference, Preconditions, Time,
 };
-use rk_client_api::{ClientError, RequestContext};
+use rk_client_api::{ClientError, RequestContext, ResourceObject};
 use rk_controller_runtime::{ControllerError, RuntimeClock, RuntimeInstant};
+use rk_informer::{INDEX_BY_OWNER_UID, IndexDef, Lister, SharedIndexInformer};
+use rk_meta_soa::{LabelSelector as SoaLabelSelector, Op as SoaOp, Requirement as SoaRequirement};
 use tokio::sync::mpsc;
 
 use crate::resource::{ApiKind, Kube};
@@ -501,6 +503,159 @@ pub fn labels_contain(
     subset: &BTreeMap<String, String>,
 ) -> bool {
     subset.iter().all(|(k, v)| labels.get(k) == Some(v))
+}
+
+/// Converts a Kubernetes [`LabelSelector`] into an `rk-meta-soa` Bloom-accelerated
+/// selector. Returns `None` for `None` or invalid selectors (matching nothing,
+/// identical to [`selector_matches`]).
+#[must_use]
+pub(crate) fn meta_selector_to_soa(sel: Option<&LabelSelector>) -> Option<SoaLabelSelector> {
+    let sel = sel?;
+    // Enforce the same qualified-name & label-value validation as
+    // `LabelSelector::matches` so invalid selectors never match via Bloom scan.
+    sel.validate().ok()?;
+    let mut reqs = Vec::with_capacity(
+        sel.match_labels.as_ref().map_or(0, BTreeMap::len) + sel.match_expressions.len(),
+    );
+    for (k, v) in sel.match_labels.iter().flatten() {
+        reqs.push(SoaRequirement::new(k.clone(), SoaOp::Eq, [v.clone()]));
+    }
+    for e in &sel.match_expressions {
+        let op = match e.operator.as_str() {
+            "In" => SoaOp::In,
+            "NotIn" => SoaOp::NotIn,
+            "Exists" => SoaOp::Exists,
+            "DoesNotExist" => SoaOp::DoesNotExist,
+            _ => return None,
+        };
+        let needs_values = matches!(op, SoaOp::In | SoaOp::NotIn);
+        if needs_values == e.values.is_empty() {
+            return None;
+        }
+        reqs.push(SoaRequirement::new(e.key.clone(), op, e.values.clone()));
+    }
+    Some(SoaLabelSelector::new(reqs))
+}
+
+/// Converts an equality label map (e.g. `Service.spec.selector`) into an
+/// `rk-meta-soa` selector. Returns `None` when empty or absent (selects no pods).
+#[must_use]
+pub(crate) fn map_selector_to_soa(
+    sel: Option<&BTreeMap<String, String>>,
+) -> Option<SoaLabelSelector> {
+    let map = sel.filter(|m| !m.is_empty())?;
+    let reqs = map
+        .iter()
+        .map(|(k, v)| SoaRequirement::new(k.clone(), SoaOp::Eq, [v.clone()]))
+        .collect();
+    Some(SoaLabelSelector::new(reqs))
+}
+
+/// Registers the built-in [`INDEX_BY_OWNER_UID`] secondary index on `informer`
+/// if not already present.
+pub(crate) fn ensure_owner_uid_index<T: ApiKind>(informer: &SharedIndexInformer<Kube<T>>) {
+    drop(informer.add_index(IndexDef::by_owner_uid()));
+}
+
+/// Registers the shared `POD_NODE_NAME_INDEX` (`spec.nodeName`) secondary index
+/// on `pod_informer` if not already present.
+pub(crate) fn ensure_pod_node_name_index(pod_informer: &SharedIndexInformer<Kube<Pod>>) {
+    if let Ok(def) = IndexDef::new(
+        crate::workloads::nodelifecycle::POD_NODE_NAME_INDEX,
+        |p: &Kube<Pod>, out| {
+            if !p.spec.node_name.is_empty() {
+                out.push(p.spec.node_name.clone());
+            }
+        },
+    ) {
+        drop(pod_informer.add_index(def));
+    }
+}
+
+/// Lists objects in `ns` matching `selector` using the `rk-meta-soa` Bloom
+/// index (returns empty for `None` or invalid selectors).
+#[must_use]
+pub(crate) fn list_namespace_by_meta_selector<T: ApiKind>(
+    lister: &Lister<Kube<T>>,
+    ns: &str,
+    selector: Option<&LabelSelector>,
+) -> Vec<Arc<Kube<T>>> {
+    let Some(soa) = meta_selector_to_soa(selector) else {
+        return Vec::new();
+    };
+    lister.list_namespace_by_selector(ns, &soa)
+}
+
+/// Lists objects in `ns` with an `ownerReferences` entry matching `owner_uid`
+/// via [`INDEX_BY_OWNER_UID`], falling back to a namespace scan if the index
+/// is unavailable or `owner_uid` is empty.
+#[must_use]
+pub(crate) fn list_namespace_by_owner_uid<T: ApiKind>(
+    lister: &Lister<Kube<T>>,
+    ns: &str,
+    owner_uid: &str,
+) -> Vec<Arc<Kube<T>>> {
+    if !owner_uid.is_empty() {
+        if let Ok(by_uid) = lister.by_index(INDEX_BY_OWNER_UID, owner_uid) {
+            return by_uid
+                .into_iter()
+                .filter(|obj| obj.metadata().namespace == ns)
+                .collect();
+        }
+    }
+    lister
+        .list_namespace(ns)
+        .into_iter()
+        .filter(|obj| {
+            obj.metadata()
+                .owner_references
+                .iter()
+                .any(|r| r.uid == owner_uid)
+        })
+        .collect()
+}
+
+/// Returns the exact candidate objects in `ns` needed by controller claim
+/// reconciliation (`ClaimObject`): the union of objects already owned by
+/// `owner_uid` (so non-matching owned objects can be released) and objects
+/// matching `selector` (so matching orphans can be adopted), deduplicated and
+/// sorted by `metadata.name`.
+#[must_use]
+pub(crate) fn claim_candidates<T: ApiKind>(
+    lister: &Lister<Kube<T>>,
+    ns: &str,
+    owner_uid: &str,
+    selector: Option<&LabelSelector>,
+) -> Vec<Arc<Kube<T>>> {
+    if owner_uid.is_empty() {
+        return lister.list_namespace(ns);
+    }
+    let snap = lister.snapshot();
+    let snap_gen = snap.generation();
+    let Ok(by_uid) = snap.by_index(INDEX_BY_OWNER_UID, owner_uid) else {
+        return snap.list_namespace(ns);
+    };
+    let mut owned: Vec<Arc<Kube<T>>> = by_uid
+        .into_iter()
+        .filter(|obj| obj.metadata().namespace == ns)
+        .collect();
+    let matching = list_namespace_by_meta_selector(lister, ns, selector);
+    // If the informer updated/relisted between the owner-UID snapshot and the
+    // selector lookup, fall back to the single consistent snapshot so the union
+    // never mixes two incompatible generations (e.g. an atomic pod replacement).
+    if lister.snapshot().generation() != snap_gen {
+        return snap.list_namespace(ns);
+    }
+    if owned.is_empty() {
+        return matching;
+    }
+    if matching.is_empty() {
+        return owned;
+    }
+    owned.extend(matching);
+    owned.sort_unstable_by(|a, b| a.metadata().name.cmp(&b.metadata().name));
+    owned.dedup_by(|a, b| a.metadata().name == b.metadata().name);
+    owned
 }
 
 /// Upstream `BaseControllerRefManager.ClaimObject` decision for one child.

@@ -494,6 +494,20 @@ fn mark_managed_fields_reset<K: ApiKind>(obj: &mut K, json: &[u8]) {
     }
 }
 
+fn mark_managed_fields_reset_doc<K: ApiKind>(obj: &mut K, doc: &rk_dyndoc::DynDoc) {
+    if obj.meta().managed_fields.is_empty()
+        && doc
+            .root_ref()
+            .field("metadata")
+            .and_then(|m| m.field("managedFields"))
+            .is_some_and(|mf| {
+                matches!(mf.raw(), rk_dyndoc::DynNode::Array(_)) && mf.array_iter().next().is_none()
+            })
+    {
+        obj.meta_mut().managed_fields = rk_ssa::smd::reset_marker();
+    }
+}
+
 fn check_type_meta(tm: &TypeMeta, def: &ResourceDef) -> ApiResult<()> {
     if !tm.api_version.is_empty() && tm.api_version != def.api_version() {
         return Err(ApiError::bad_request(format!(
@@ -985,6 +999,35 @@ pub(crate) fn stage_to_bytes(staged: Vec<u8>) -> Bytes {
     out
 }
 
+/// Runs `f` with the thread-local staging buffer and returns `f`'s result
+/// without allocating a separate `Vec<u8>`.
+pub(crate) fn with_stage_buf<R>(f: impl FnOnce(&mut Vec<u8>) -> ApiResult<R>) -> ApiResult<R> {
+    let mut staged = STAGE.with(core::cell::Cell::take);
+    staged.clear();
+    staged.reserve(256);
+    let res = f(&mut staged);
+    restage(staged);
+    res
+}
+
+/// Encodes `m` as compact JSON into the thread-local staging buffer and passes
+/// the bytes to `f`, avoiding an intermediate heap `Vec<u8>`.
+pub(crate) fn with_stage_json<M: Message, R>(
+    m: &M,
+    f: impl FnOnce(&[u8]) -> ApiResult<R>,
+) -> ApiResult<R> {
+    let mut staged = STAGE.with(core::cell::Cell::take);
+    staged.clear();
+    staged.reserve(256);
+    if let Err(e) = rk_wire::encode_json(m, &mut staged) {
+        restage(staged);
+        return Err(ApiError::wire(&e));
+    }
+    let res = f(&staged);
+    restage(staged);
+    res
+}
+
 /// Runs `f` with the thread-local staging buffer and copies out an exact-sized
 /// `Vec<u8>` (or returns the staging buffer directly if `> STAGE_KEEP_BYTES`).
 pub(crate) fn with_stage_vec_infallible(f: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
@@ -1048,8 +1091,11 @@ fn encode_partial_list<M: Message>(
     .map_err(|e| ApiError::wire(&e))
 }
 
-/// Maximum entries in [`WatchFrameCache`].
-const WATCH_FRAME_CACHE_CAPACITY: usize = 512;
+/// Number of independent shards in [`WatchFrameCache`].
+const WATCH_FRAME_CACHE_SHARDS: usize = 16;
+/// Maximum entries per shard in [`WatchFrameCache`] (`16 * 256 = 4,096` total),
+/// sized so a 1,000-pod WatchList does not evict every other resource.
+const WATCH_FRAME_CACHE_SHARD_CAPACITY: usize = 256;
 
 /// One pre-framed watch event cached for O(1) zero-copy fanout across
 /// concurrent watchers.
@@ -1114,13 +1160,24 @@ pub(crate) enum WatchCacheTarget {
 }
 
 /// Resource + object identity discriminator for [`WatchCacheKey`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum WatchCacheSubject {
     Builtin {
         resource: ResourceId,
         uid: [u8; 40],
         uid_len: u8,
         mod_rev: u64,
+    },
+    /// Pre-decode key for built-in objects (`sel.is_everything()`): keyed on
+    /// `(resource, storage_key, entry_mod_rev, event_rev, service_ip_mode)` so
+    /// `(N-1)/N` concurrent watchers hit the cached frame BEFORE calling
+    /// `decode_stored::<K>`.
+    BuiltinRaw {
+        resource: ResourceId,
+        key: Bytes,
+        entry_mod_rev: u64,
+        event_rev: u64,
+        service_ip_mode: u8,
     },
     BuiltinBookmark {
         resource: ResourceId,
@@ -1130,15 +1187,30 @@ pub(crate) enum WatchCacheSubject {
     Crd {
         crd_uid: [u8; 40],
         crd_uid_len: u8,
+        crd_mod_rev: u64,
         ver: [u8; 24],
         ver_len: u8,
         obj_uid: [u8; 40],
         obj_uid_len: u8,
         mod_rev: u64,
     },
+    /// Pre-decode key for custom resources (`sel.is_everything()`): includes
+    /// `crd_mod_rev` so any CRD schema/printer/conversion edit invalidates
+    /// cached frames automatically.
+    CrdRaw {
+        crd_uid: [u8; 40],
+        crd_uid_len: u8,
+        crd_mod_rev: u64,
+        ver: [u8; 24],
+        ver_len: u8,
+        key: Bytes,
+        entry_mod_rev: u64,
+        event_rev: u64,
+    },
     CrdBookmark {
         crd_uid: [u8; 40],
         crd_uid_len: u8,
+        crd_mod_rev: u64,
         ver: [u8; 24],
         ver_len: u8,
         rev: u64,
@@ -1146,9 +1218,8 @@ pub(crate) enum WatchCacheSubject {
     },
 }
 
-/// Exact, collision-free, zero-allocation cache key for a serialized watch
-/// event frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// Exact, collision-free cache key for a serialized watch event frame.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct WatchCacheKey {
     pub(crate) subject: WatchCacheSubject,
     pub(crate) event: EventType,
@@ -1162,22 +1233,107 @@ struct WatchFrameCacheInner {
     order: VecDeque<WatchCacheKey>,
 }
 
-/// Bounded shared serialization cache per `(resource, object/rev, event,
-/// format, target)` so `N` concurrent watchers receiving the same event clone
-/// one shared [`Bytes`] frame in O(1) with zero re-encoding.
-#[derive(Debug, Default)]
+struct Fnv1aHasher(u64);
+
+impl core::hash::Hasher for Fnv1aHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+    }
+}
+
+/// Sharded, bounded shared serialization cache per `(resource, object/rev,
+/// event, format, target)` so `N` concurrent watchers receiving the same event
+/// clone one shared [`Bytes`] frame in O(1) with zero re-encoding and low lock
+/// contention.
+#[derive(Debug)]
 pub(crate) struct WatchFrameCache {
-    inner: Mutex<WatchFrameCacheInner>,
+    shards: [Mutex<WatchFrameCacheInner>; WATCH_FRAME_CACHE_SHARDS],
+}
+
+impl Default for WatchFrameCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl WatchFrameCache {
     #[must_use]
     pub(crate) fn new() -> Self {
-        Self::default()
+        Self {
+            shards: core::array::from_fn(|_| Mutex::new(WatchFrameCacheInner::default())),
+        }
+    }
+
+    #[inline]
+    fn shard_for(&self, key: &WatchCacheKey) -> &Mutex<WatchFrameCacheInner> {
+        use core::hash::{Hash as _, Hasher as _};
+        let mut h = Fnv1aHasher(0xcbf2_9ce4_8422_2325);
+        // Shard by revision-independent object identity so consecutive updates
+        // to the same object reuse one warm shard while 1,000-pod WatchLists
+        // spread uniformly across all 16 shards.
+        match &key.subject {
+            WatchCacheSubject::Builtin {
+                resource,
+                uid,
+                uid_len,
+                ..
+            } => {
+                resource.hash(&mut h);
+                h.write(uid.get(..usize::from(*uid_len)).unwrap_or_default());
+            }
+            WatchCacheSubject::BuiltinRaw {
+                resource,
+                key: storage_key,
+                ..
+            } => {
+                resource.hash(&mut h);
+                h.write(storage_key);
+            }
+            WatchCacheSubject::BuiltinBookmark { resource, .. } => {
+                resource.hash(&mut h);
+            }
+            WatchCacheSubject::Crd {
+                crd_uid,
+                crd_uid_len,
+                obj_uid,
+                obj_uid_len,
+                ..
+            } => {
+                h.write(crd_uid.get(..usize::from(*crd_uid_len)).unwrap_or_default());
+                h.write(obj_uid.get(..usize::from(*obj_uid_len)).unwrap_or_default());
+            }
+            WatchCacheSubject::CrdRaw {
+                crd_uid,
+                crd_uid_len,
+                key: storage_key,
+                ..
+            } => {
+                h.write(crd_uid.get(..usize::from(*crd_uid_len)).unwrap_or_default());
+                h.write(storage_key);
+            }
+            WatchCacheSubject::CrdBookmark {
+                crd_uid,
+                crd_uid_len,
+                ..
+            } => {
+                h.write(crd_uid.get(..usize::from(*crd_uid_len)).unwrap_or_default());
+            }
+        }
+        let idx = usize::try_from(h.finish()).unwrap_or(0) & (WATCH_FRAME_CACHE_SHARDS - 1);
+        let [first, ..] = &self.shards;
+        self.shards.get(idx).unwrap_or(first)
     }
 
     pub(crate) fn get(&self, key: &WatchCacheKey) -> Option<CachedFrame> {
-        self.inner
+        self.shard_for(key)
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .map
@@ -1186,22 +1342,25 @@ impl WatchFrameCache {
     }
 
     pub(crate) fn insert(&self, key: WatchCacheKey, frame: CachedFrame) {
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut inner = self
+            .shard_for(&key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(slot) = inner.map.get_mut(&key) {
             *slot = frame;
             return;
         }
         if inner.order.capacity() == 0 {
-            inner.map.reserve(WATCH_FRAME_CACHE_CAPACITY);
-            inner.order.reserve(WATCH_FRAME_CACHE_CAPACITY);
+            inner.map.reserve(WATCH_FRAME_CACHE_SHARD_CAPACITY);
+            inner.order.reserve(WATCH_FRAME_CACHE_SHARD_CAPACITY);
         }
-        while inner.map.len() >= WATCH_FRAME_CACHE_CAPACITY {
+        while inner.map.len() >= WATCH_FRAME_CACHE_SHARD_CAPACITY {
             let Some(oldest) = inner.order.pop_front() else {
                 break;
             };
             inner.map.remove(&oldest);
         }
-        inner.order.push_back(key);
+        inner.order.push_back(key.clone());
         inner.map.insert(key, frame);
     }
 }
@@ -1490,12 +1649,11 @@ pub(crate) fn error_out(e: &ApiError) -> WatchOut {
 }
 
 impl<K: ApiKind, W: WatchCursor> ErasedWatch<K, W> {
-    /// Encodes `o` in the negotiated target using single-pass `STAGE` framing
-    /// and the shared [`WatchFrameCache`]. `o` is the event's own (owned)
-    /// object: once encoded, its `resourceVersion` String moves into the
-    /// frame instead of being cloned.
-    fn encode_obj(&mut self, event: EventType, o: &mut K, bookmark: bool, end: bool) -> WatchOut {
-        let f = self.format;
+    fn current_cache_target(
+        &mut self,
+        bookmark: bool,
+        end: bool,
+    ) -> (WatchCacheTarget, IncludeObject) {
         let now_unix = if self.target == Target::Table {
             let now = self.clock.now().unix_seconds();
             self.table.now_unix = now;
@@ -1521,6 +1679,38 @@ impl<K: ApiKind, W: WatchCursor> ErasedWatch<K, W> {
                 now_unix,
             },
         };
+        (cache_target, table_include)
+    }
+
+    /// Encodes `o` in the negotiated target using single-pass `STAGE` framing
+    /// and the shared [`WatchFrameCache`]. `o` is the event's own (owned)
+    /// object: once encoded, its `resourceVersion` String moves into the
+    /// frame instead of being cloned.
+    fn encode_obj(
+        &mut self,
+        event: EventType,
+        o: &mut K,
+        bookmark: bool,
+        end: bool,
+        raw_meta: Option<crate::watch::RawWatchMeta>,
+    ) -> WatchOut {
+        let f = self.format;
+        let (cache_target, table_include) = self.current_cache_target(bookmark, end);
+        let raw_cache_key = (!bookmark && event != EventType::Error)
+            .then_some(raw_meta)
+            .flatten()
+            .map(|rm| WatchCacheKey {
+                subject: WatchCacheSubject::BuiltinRaw {
+                    resource: K::DEF.id,
+                    key: rm.key,
+                    entry_mod_rev: rm.entry_mod_rev,
+                    event_rev: rm.event_rev,
+                    service_ip_mode: rm.service_ip_mode,
+                },
+                event,
+                format: f,
+                target: cache_target,
+            });
         let cache_key = if bookmark {
             o.meta()
                 .resource_version
@@ -1558,8 +1748,11 @@ impl<K: ApiKind, W: WatchCursor> ErasedWatch<K, W> {
         } else {
             None
         };
-        if let Some(key) = cache_key {
-            if let Some(hit) = self.cache.get(&key) {
+        if let Some(ref key) = cache_key {
+            if let Some(hit) = self.cache.get(key) {
+                if let Some(rk) = raw_cache_key {
+                    self.cache.insert(rk, hit.clone());
+                }
                 if self.target == Target::Table {
                     self.table.no_headers = true;
                 }
@@ -1602,7 +1795,9 @@ impl<K: ApiKind, W: WatchCursor> ErasedWatch<K, W> {
         };
         match frame {
             Ok(framed) => {
-                if let Some(key) = cache_key {
+                if let Some(rk) = raw_cache_key {
+                    self.cache.insert(rk, framed.clone());
+                } else if let Some(key) = cache_key {
                     self.cache.insert(key, framed.clone());
                 }
                 framed.into_watch_out(
@@ -1615,22 +1810,89 @@ impl<K: ApiKind, W: WatchCursor> ErasedWatch<K, W> {
         }
     }
 
-    fn encode_item(&mut self, item: WatchItem<K>) -> WatchOut {
+    fn encode_item(
+        &mut self,
+        item: WatchItem<K>,
+        raw_meta: Option<crate::watch::RawWatchMeta>,
+    ) -> WatchOut {
         match item {
-            WatchItem::Added(mut o) => self.encode_obj(EventType::Added, &mut o, false, false),
-            WatchItem::Modified(mut o) => {
-                self.encode_obj(EventType::Modified, &mut o, false, false)
+            WatchItem::Added(mut o) => {
+                self.encode_obj(EventType::Added, &mut o, false, false, raw_meta)
             }
-            WatchItem::Deleted(mut o) => self.encode_obj(EventType::Deleted, &mut o, false, false),
+            WatchItem::Modified(mut o) => {
+                self.encode_obj(EventType::Modified, &mut o, false, false, raw_meta)
+            }
+            WatchItem::Deleted(mut o) => {
+                self.encode_obj(EventType::Deleted, &mut o, false, false, raw_meta)
+            }
             WatchItem::Bookmark {
                 rev,
                 initial_events_end,
             } => {
                 let mut b = bookmark_object::<K>(rev, initial_events_end);
-                self.encode_obj(EventType::Bookmark, &mut b, true, initial_events_end)
+                self.encode_obj(EventType::Bookmark, &mut b, true, initial_events_end, None)
             }
             WatchItem::Error(s) => {
                 encode_event(EventType::Error, &*s, String::new(), false, self.format)
+            }
+        }
+    }
+
+    /// Polls `self.inner` with a pre-decode [`WatchFrameCache`] probe so
+    /// `(N-1)/N` concurrent `sel.is_everything()` watchers reuse the cached
+    /// frame without decoding `KvEntry` bytes.
+    fn poll_inner_cached(&mut self, cx: &mut Context<'_>) -> Poll<Option<WatchOut>> {
+        let target = self.target;
+        let format = self.format;
+        let table = self.table;
+        let clock = Arc::clone(&self.clock);
+        let cache = Arc::clone(&self.cache);
+        let mut table_hit = false;
+        let polled = self.inner.poll_item_with_probe(cx, |event, rm| {
+            let now_unix = if target == Target::Table {
+                clock.now().unix_seconds()
+            } else {
+                0
+            };
+            let cache_target = match target {
+                Target::Object => WatchCacheTarget::Object,
+                Target::PartialObjectMetadata | Target::PartialObjectMetadataList => {
+                    WatchCacheTarget::Partial(table.meta_version)
+                }
+                Target::Table => WatchCacheTarget::Table {
+                    meta_version: table.meta_version,
+                    include_object: table.include_object,
+                    no_headers: table.no_headers,
+                    now_unix,
+                },
+            };
+            let key = WatchCacheKey {
+                subject: WatchCacheSubject::BuiltinRaw {
+                    resource: K::DEF.id,
+                    key: rm.key.clone(),
+                    entry_mod_rev: rm.entry_mod_rev,
+                    event_rev: rm.event_rev,
+                    service_ip_mode: rm.service_ip_mode,
+                },
+                event,
+                format,
+                target: cache_target,
+            };
+            let hit = cache.get(&key)?;
+            if target == Target::Table {
+                table_hit = true;
+            }
+            Some(hit.into_watch_out(event, rm.event_rev.to_string(), false))
+        });
+        if table_hit {
+            self.table.no_headers = true;
+        }
+        match polled {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Ready(Some(crate::watch::PolledWatch::Cached(out))) => Poll::Ready(Some(out)),
+            Poll::Ready(Some(crate::watch::PolledWatch::Item(item, raw_meta))) => {
+                Poll::Ready(Some(self.encode_item(item, raw_meta)))
             }
         }
     }
@@ -1638,11 +1900,7 @@ impl<K: ApiKind, W: WatchCursor> ErasedWatch<K, W> {
 
 impl<K: ApiKind, W: WatchCursor> RestWatch for ErasedWatch<K, W> {
     fn poll_out(&mut self, cx: &mut Context<'_>) -> Poll<Option<WatchOut>> {
-        match self.inner.poll_item(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Ready(Some(item)) => Poll::Ready(Some(self.encode_item(item))),
-        }
+        self.poll_inner_cached(cx)
     }
 
     fn progress_bookmark(&mut self) -> Option<WatchOut> {
@@ -1650,10 +1908,13 @@ impl<K: ApiKind, W: WatchCursor> RestWatch for ErasedWatch<K, W> {
             return None;
         }
         let rev = self.inner.last_revision();
-        Some(self.encode_item(WatchItem::Bookmark {
-            rev,
-            initial_events_end: false,
-        }))
+        Some(self.encode_item(
+            WatchItem::Bookmark {
+                rev,
+                initial_events_end: false,
+            },
+            None,
+        ))
     }
     fn progress_bookmark_at(&mut self, progress: Revision) -> Option<WatchOut> {
         if !self.inner.can_observe_progress() {
@@ -1661,8 +1922,8 @@ impl<K: ApiKind, W: WatchCursor> RestWatch for ErasedWatch<K, W> {
         }
         // The pump re-polls with its own waker right after the tick.
         let mut cx = Context::from_waker(core::task::Waker::noop());
-        match self.inner.poll_item(&mut cx) {
-            Poll::Ready(Some(item)) => return Some(self.encode_item(item)),
+        match self.poll_inner_cached(&mut cx) {
+            Poll::Ready(Some(out)) => return Some(out),
             Poll::Ready(None) => return None,
             Poll::Pending => {}
         }
@@ -1910,6 +2171,33 @@ pub enum PreBodyDecision {
     SkipBody,
 }
 
+/// Opaque pre-body authorization witness tying a [`PreBodyDecision`] to the
+/// exact raw HTTP method, request target, effective [`Identity`], and RBAC
+/// policy snapshot generation observed when authorization succeeded.
+///
+/// Passing this witness to [`ApiPipeline::handle_with_preauth`] or
+/// [`ApiPipeline::handle_with_preauth_shared`] avoids redundant dispatch-time
+/// authorization only while the RBAC snapshot generation and request attributes
+/// remain unchanged after `ensure_rbac_fresh()`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreAuthToken {
+    decision: PreBodyDecision,
+    rbac_generation: Option<u64>,
+    raw_method: String,
+    target: String,
+    identity: Identity,
+}
+
+impl PreAuthToken {
+    /// Whether the HTTP listener should collect the request body or skip
+    /// straight to dispatch (public probes).
+    #[inline]
+    #[must_use]
+    pub const fn decision(&self) -> PreBodyDecision {
+        self.decision
+    }
+}
+
 const fn is_public_probe_route(info: &RequestInfo<'_>) -> bool {
     matches!(info.kind, RequestKind::NonResource)
         && matches!(
@@ -1953,15 +2241,32 @@ where
         target: &str,
         identity: &Identity,
     ) -> ApiResult<PreBodyDecision> {
+        self.authorize_request_token(raw_method, target, identity)
+            .await
+            .map(|t| t.decision())
+    }
+
+    /// Pre-authorizes `raw_method` + `target` for `identity` and returns an
+    /// opaque [`PreAuthToken`] bound to the request attributes, effective
+    /// identity, and live RBAC policy generation.
+    pub async fn authorize_request_token(
+        &self,
+        raw_method: &str,
+        target: &str,
+        identity: &Identity,
+    ) -> ApiResult<PreAuthToken> {
         self.ensure_rbac_fresh_for(identity).await?;
+        let gen_before = self.rbac_store.as_ref().map(|s| s.load_with_generation().1);
         let method = Method::parse(raw_method);
         let mut scratch = UrlScratch::new();
         let no_frag = target.split_once('#').map_or(target, |(t, _)| t);
-        let info = match rk_wire::parse_request_allow_dots(method, target, &mut scratch) {
+        let mut path_only_fallback = false;
+        let info = match rk_wire::parse_request_allow_dots(method, no_frag, &mut scratch) {
             Ok(info) => info,
             Err(e) => {
                 let raw_path = no_frag.split_once('?').map_or(no_frag, |(p, _)| p);
                 scratch.reset();
+                path_only_fallback = true;
                 match rk_wire::parse_request_allow_dots(method, raw_path, &mut scratch) {
                     Ok(info) => info,
                     Err(_) => return Err(ApiError::wire(&e)),
@@ -1969,29 +2274,54 @@ where
             }
         };
         // Single source of truth with KEP-5284 constrained impersonation
-        // (`auth::request_target_from_http_method`, upstream `requestinfo.go:127-274`
-        // + `filters/authorization.go:113-149`).
-        let req_target = crate::auth::request_target_from_http_method(raw_method, target);
+        // (`auth::request_target_from_info`, upstream `requestinfo.go:127-274`
+        // + `filters/authorization.go:113-149`), reusing `info` without
+        // re-parsing the URL.
+        let req_target =
+            crate::auth::request_target_from_info(raw_method, no_frag, &info, path_only_fallback);
         check(
             &*self.authz,
             &req_target.as_authz_attrs(identity, &req_target.verb),
         )?;
-        if !info.is_resource_request() && is_public_probe_route(&info) {
-            return Ok(PreBodyDecision::SkipBody);
-        }
-        Ok(PreBodyDecision::Allow)
+        // Node-graph-gated requests (`system:nodes`) depend on mutable
+        // Pod/Node/VolumeAttachment graph state outside the RBAC SnapshotStore,
+        // so never skip dispatch-time reauthorization for node identities.
+        let is_node_identity = identity.username.starts_with("system:node:")
+            || identity.groups.iter().any(|g| g == "system:nodes");
+        let rbac_generation = match (&self.rbac_store, gen_before) {
+            (Some(store), Some(g))
+                if !is_node_identity
+                    && !self.rbac_is_dirty()
+                    && store.load_with_generation().1 == g =>
+            {
+                Some(g)
+            }
+            _ => None,
+        };
+        let decision = if !info.is_resource_request() && is_public_probe_route(&info) {
+            PreBodyDecision::SkipBody
+        } else {
+            PreBodyDecision::Allow
+        };
+        Ok(PreAuthToken {
+            decision,
+            rbac_generation,
+            raw_method: raw_method.to_owned(),
+            target: target.to_owned(),
+            identity: identity.clone(),
+        })
     }
 
     /// Serves one request.
     pub async fn handle(&self, req: &RestRequest<'_>) -> RestReply {
-        self.handle_with_method_inner(req.method.as_str(), req, false, false)
+        self.handle_with_method_inner(req.method.as_str(), req, None, false, false)
             .await
     }
 
     /// Serves one request while preserving the original raw HTTP method token
     /// for non-resource authorization (`requestinfo.go:132`).
     pub async fn handle_with_method(&self, raw_method: &str, req: &RestRequest<'_>) -> RestReply {
-        self.handle_with_method_inner(raw_method, req, false, false)
+        self.handle_with_method_inner(raw_method, req, None, false, false)
             .await
     }
 
@@ -2002,29 +2332,59 @@ where
         raw_method: &str,
         req: &RestRequest<'_>,
     ) -> RestReply {
-        self.handle_with_method_inner(raw_method, req, false, true)
+        self.handle_with_method_inner(raw_method, req, None, false, true)
             .await
     }
 
-    /// Like [`Self::handle_with_method`], for callers (`https.rs`) that have
-    /// already authorized the request once via [`Self::authorize_request_with_method`].
+    /// Serves one request using a [`PreAuthToken`] obtained from
+    /// [`Self::authorize_request_token`], skipping redundant authorization
+    /// only when the RBAC policy generation and request attributes are
+    /// unchanged after `ensure_rbac_fresh()`.
+    pub async fn handle_with_preauth(
+        &self,
+        raw_method: &str,
+        req: &RestRequest<'_>,
+        pre_auth: &PreAuthToken,
+    ) -> RestReply {
+        self.handle_with_method_inner(raw_method, req, Some(pre_auth), false, false)
+            .await
+    }
+
+    /// Zero-copy counterpart of [`Self::handle_with_preauth`], leaving cached
+    /// response bodies in [`RestResponse::shared_body`].
+    pub async fn handle_with_preauth_shared(
+        &self,
+        raw_method: &str,
+        req: &RestRequest<'_>,
+        pre_auth: &PreAuthToken,
+    ) -> RestReply {
+        self.handle_with_method_inner(raw_method, req, Some(pre_auth), false, true)
+            .await
+    }
+
+    /// Legacy compatibility wrapper for callers that did not pass a
+    /// [`PreAuthToken`]. When an RBAC snapshot store is attached, dispatch
+    /// conservatively re-authorizes after `ensure_rbac_fresh()` so a concurrent
+    /// RBAC revocation can never be bypassed; prefer
+    /// [`Self::authorize_request_token`] + [`Self::handle_with_preauth`].
     pub async fn handle_preauthorized_with_method(
         &self,
         raw_method: &str,
         req: &RestRequest<'_>,
     ) -> RestReply {
-        self.handle_with_method_inner(raw_method, req, true, false)
+        let allow_skip = self.rbac_store.is_none();
+        self.handle_with_method_inner(raw_method, req, None, allow_skip, false)
             .await
     }
 
-    /// Zero-copy counterpart of [`Self::handle_preauthorized_with_method`],
-    /// leaving cached response bodies in [`RestResponse::shared_body`].
+    /// Zero-copy counterpart of [`Self::handle_preauthorized_with_method`].
     pub async fn handle_preauthorized_with_method_shared(
         &self,
         raw_method: &str,
         req: &RestRequest<'_>,
     ) -> RestReply {
-        self.handle_with_method_inner(raw_method, req, true, true)
+        let allow_skip = self.rbac_store.is_none();
+        self.handle_with_method_inner(raw_method, req, None, allow_skip, true)
             .await
     }
 
@@ -2032,52 +2392,64 @@ where
         &self,
         raw_method: &str,
         req: &RestRequest<'_>,
-        pre_authorized: bool,
+        pre_auth: Option<&PreAuthToken>,
+        unchecked_pre_auth: bool,
         zero_copy_body: bool,
     ) -> RestReply {
         let mut scratch = UrlScratch::new();
-        let res =
-            match rk_wire::parse_request_with_body_allow_dots_lenient(
-                req.method,
-                req.target,
-                !req.body.is_empty(),
-                &mut scratch,
-            ) {
-                Ok((info, query_err)) => {
-                    if let Some(st) = &self.crds {
-                        // Two atomic loads on the hot path; the (boxed) reload
-                        // only runs until the first load succeeded or after a
-                        // failed reconcile — and a `dryRun` or failing request
-                        // only loads (it never runs the writing controllers).
-                        if st.needs_reconcile() {
-                            let dry_run = query_err.is_some() || request_dry_run(&info, req);
-                            Box::pin(self.ensure_crds_loaded_slow(dry_run)).await;
-                        }
-                    }
-                    // A write admitted by the built-in chain may warn too
-                    // (`PodSecurity` `warn`), even when `enforce` denies, so it
-                    // also gets a warning sink.
-                    let writes = !matches!(req.method, Method::Get | Method::Head);
-                    if self.hooks.active() || (writes && self.cfg.admission.is_some()) {
-                        let (r, warnings) = Box::pin(crate::webhook::collect_warnings(
-                            self.dispatch(&info, query_err, raw_method, req, pre_authorized),
-                        ))
-                        .await;
-                        match r {
-                            Ok(reply) => with_warnings(Ok(reply), warnings),
-                            Err(e) => {
-                                let mut resp = error_response(req.accept, &e);
-                                resp.warnings.extend(warnings);
-                                Ok(RestReply::Response(resp))
-                            }
-                        }
-                    } else {
-                        self.dispatch(&info, query_err, raw_method, req, pre_authorized)
-                            .await
+        let res = match rk_wire::parse_request_with_body_allow_dots_lenient(
+            req.method,
+            req.target,
+            !req.body.is_empty(),
+            &mut scratch,
+        ) {
+            Ok((info, query_err)) => {
+                if let Some(st) = &self.crds {
+                    // Two atomic loads on the hot path; the (boxed) reload
+                    // only runs until the first load succeeded or after a
+                    // failed reconcile — and a `dryRun` or failing request
+                    // only loads (it never runs the writing controllers).
+                    if st.needs_reconcile() {
+                        let dry_run = query_err.is_some() || request_dry_run(&info, req);
+                        Box::pin(self.ensure_crds_loaded_slow(dry_run)).await;
                     }
                 }
-                Err(e) => Err(ApiError::wire(&e)),
-            };
+                // A write admitted by the built-in chain may warn too
+                // (`PodSecurity` `warn`), even when `enforce` denies, so it
+                // also gets a warning sink.
+                let writes = !matches!(req.method, Method::Get | Method::Head);
+                if self.hooks.active() || (writes && self.cfg.admission.is_some()) {
+                    let (r, warnings) = Box::pin(crate::webhook::collect_warnings(self.dispatch(
+                        &info,
+                        query_err,
+                        raw_method,
+                        req,
+                        pre_auth,
+                        unchecked_pre_auth,
+                    )))
+                    .await;
+                    match r {
+                        Ok(reply) => with_warnings(Ok(reply), warnings),
+                        Err(e) => {
+                            let mut resp = error_response(req.accept, &e);
+                            resp.warnings.extend(warnings);
+                            Ok(RestReply::Response(resp))
+                        }
+                    }
+                } else {
+                    self.dispatch(
+                        &info,
+                        query_err,
+                        raw_method,
+                        req,
+                        pre_auth,
+                        unchecked_pre_auth,
+                    )
+                    .await
+                }
+            }
+            Err(e) => Err(ApiError::wire(&e)),
+        };
         let mut reply = res.unwrap_or_else(|e| RestReply::Response(error_response(req.accept, &e)));
         if !req.raw_items {
             if let RestReply::Response(resp) = &mut reply {
@@ -2128,9 +2500,25 @@ where
         query_err: Option<WireError>,
         raw_method: &str,
         req: &RestRequest<'_>,
-        pre_authorized: bool,
+        pre_auth: Option<&PreAuthToken>,
+        unchecked_pre_auth: bool,
     ) -> ApiResult<RestReply> {
         self.ensure_rbac_fresh().await?;
+        let pre_authorized = unchecked_pre_auth
+            || pre_auth.is_some_and(|tok| {
+                tok.raw_method == raw_method
+                    && tok.target == req.target
+                    && &tok.identity == req.identity
+                    && match (&self.rbac_store, tok.rbac_generation) {
+                        (Some(store), Some(g)) => {
+                            !self.rbac_is_dirty() && store.load_with_generation().1 == g
+                        }
+                        // Conservatively reauthorize whenever no authoritative
+                        // RBAC snapshot generation is bound (e.g. HA or node
+                        // graph authorizer).
+                        _ => false,
+                    }
+            });
         match info.kind {
             RequestKind::NonResource => {
                 let openapi = matches!(
@@ -2147,7 +2535,7 @@ where
                 if openapi && self.aggregation_needs_load() {
                     Box::pin(self.aggregation_load()).await?;
                 }
-                Box::pin(self.non_resource(info, query_err, raw_method, req)).await
+                Box::pin(self.non_resource(info, query_err, raw_method, req, pre_authorized)).await
             }
             RequestKind::Discovery => {
                 if self.crds.is_some() {
@@ -2159,7 +2547,7 @@ where
                 if self.aggregation_needs_load() {
                     Box::pin(self.aggregation_load()).await?;
                 }
-                self.discovery(info, query_err, raw_method, req)
+                self.discovery(info, query_err, raw_method, req, pre_authorized)
             }
             RequestKind::Resource => {
                 if self.aggregation.is_some() && !info.api_group.is_empty() {
@@ -2214,8 +2602,11 @@ where
         query_err: Option<WireError>,
         raw_method: &str,
         req: &RestRequest<'_>,
+        pre_authorized: bool,
     ) -> ApiResult<RestReply> {
-        self.authorize_path(info, raw_method, req)?;
+        if !pre_authorized {
+            self.authorize_path(info, raw_method, req)?;
+        }
         let (kind, root) = match info.non_resource {
             NonResourcePath::Version => {
                 if let Some(r) = read_only(info, req) {
@@ -2329,8 +2720,11 @@ where
         query_err: Option<WireError>,
         raw_method: &str,
         req: &RestRequest<'_>,
+        pre_authorized: bool,
     ) -> ApiResult<RestReply> {
-        self.authorize_path(info, raw_method, req)?;
+        if !pre_authorized {
+            self.authorize_path(info, raw_method, req)?;
+        }
         if let Some(r) = read_only(info, req) {
             return Ok(r);
         }
@@ -2520,11 +2914,11 @@ where
             {
                 // Cold: opt-in built-in `metrics.k8s.io/v1beta1` `nodes` /
                 // `pods` (other resources of the group-version are CRDs).
-                return Box::pin(self.metrics_resource(info, query_err, req)).await;
+                return Box::pin(self.metrics_resource(info, query_err, req, pre_authorized)).await;
             }
             if self.crds.is_some() {
                 // Cold: only requests no built-in serves reach the CRD path.
-                return Box::pin(self.cr_route(info, query_err, req)).await;
+                return Box::pin(self.cr_route(info, query_err, req, pre_authorized)).await;
             }
             if let Some(reply) = self.try_empty_crd_list(info, query_err.as_ref(), req)? {
                 return Ok(reply);
@@ -2540,8 +2934,12 @@ where
         let verb = info.verb;
         // Authorization runs before route-level 405 and before query option
         // decoding, matching upstream `server/config.go:1040` (`WithAuthorization`)
-        // and `endpoints/installer.go:529`.
-        self.authorize_resource(def, info, verb, req)?;
+        // and `endpoints/installer.go:529`. Skipped when `pre_authorized` is set
+        // because `authorize_request_with_method` already evaluated the exact
+        // same attributes before body buffering.
+        if !pre_authorized {
+            self.authorize_resource(def, info, verb, req)?;
+        }
         if is_method_not_allowed(def, verb, info) {
             return Err(ApiError::method_not_allowed());
         }
@@ -2645,6 +3043,7 @@ where
         info: &RequestInfo<'_>,
         query_err: Option<WireError>,
         req: &RestRequest<'_>,
+        pre_authorized: bool,
     ) -> ApiResult<RestReply> {
         self.crd_ready(query_err.is_some() || request_dry_run(info, req))
             .await?;
@@ -2656,8 +3055,14 @@ where
         let Some((crd, ver)) = cr else {
             return Err(ApiError::route_not_found());
         };
-        self.cr_resource(info, query_err, req, crate::crd::rest::CrRef { crd, ver })
-            .await
+        self.cr_resource(
+            info,
+            query_err,
+            req,
+            crate::crd::rest::CrRef { crd, ver },
+            pre_authorized,
+        )
+        .await
     }
 
     /// Static per-kind dispatch, awaited inline (no future box per request;
@@ -2934,7 +3339,7 @@ where
         );
         if !pretty
             && items.len() > 64
-            && n.format == WireFormat::Json
+            && matches!(n.format, WireFormat::Json | WireFormat::Protobuf)
             && matches!(n.target, Target::Object | Target::PartialObjectMetadataList)
             && matches!(
                 large_enc,
@@ -2947,9 +3352,12 @@ where
             let can_identity =
                 crate::httpcache::encoding_qualities(c.req.accept_encoding).identity > 0.0;
             let target_enc = large_enc.unwrap_or(crate::httpcache::ContentEncoding::Gzip);
-            if let Some((body, encoded)) =
+            let streamed = if n.format == WireFormat::Json {
                 stream_json_list_compressed(&meta, &items, n, target_enc, can_identity)?
-            {
+            } else {
+                stream_protobuf_list_compressed(&meta, &items, n, target_enc, can_identity)?
+            };
+            if let Some((body, encoded)) = streamed {
                 let mut headers = Vec::with_capacity(3);
                 headers.push(("Cache-Control", "no-cache, private".to_owned()));
                 if let Some(ce) = encoded.header_value() {
@@ -2995,10 +3403,100 @@ where
         }))
     }
 
+    fn partial_metas_reply(
+        &self,
+        c: &Call<'_, '_>,
+        n: Negotiated,
+        meta: ListMeta,
+        metas: Vec<rk_api_meta::ObjectMeta>,
+    ) -> ApiResult<RestReply> {
+        let pretty = c.pretty(n);
+        let large_enc = crate::httpcache::negotiate_encoding(
+            c.req.accept_encoding,
+            crate::httpcache::GZIP_MIN_BYTES,
+            true,
+        );
+        if !pretty
+            && metas.len() > 64
+            && matches!(n.format, WireFormat::Json | WireFormat::Protobuf)
+            && matches!(
+                large_enc,
+                Some(
+                    crate::httpcache::ContentEncoding::Gzip
+                        | crate::httpcache::ContentEncoding::Zstd
+                )
+            )
+        {
+            let can_identity =
+                crate::httpcache::encoding_qualities(c.req.accept_encoding).identity > 0.0;
+            let target_enc = large_enc.unwrap_or(crate::httpcache::ContentEncoding::Gzip);
+            let streamed = if n.format == WireFormat::Json {
+                stream_json_partial_metas_compressed(
+                    &meta,
+                    &metas,
+                    n.meta_version,
+                    target_enc,
+                    can_identity,
+                )?
+            } else {
+                stream_protobuf_partial_metas_compressed(
+                    &meta,
+                    &metas,
+                    n.meta_version,
+                    target_enc,
+                    can_identity,
+                )?
+            };
+            if let Some((body, encoded)) = streamed {
+                let mut headers = Vec::with_capacity(3);
+                headers.push(("Cache-Control", "no-cache, private".to_owned()));
+                if let Some(ce) = encoded.header_value() {
+                    headers.push(("Content-Encoding", ce.to_owned()));
+                    headers.push(("Vary", "Accept-Encoding".to_owned()));
+                }
+                return Ok(RestReply::Response(RestResponse {
+                    code: 200,
+                    content_type: n.content_type(),
+                    body,
+                    headers,
+                    ..RestResponse::default()
+                }));
+            }
+        }
+        let ver = n.meta_version.api_version();
+        let items = (!metas.is_empty()).then(|| {
+            metas
+                .into_iter()
+                .map(|metadata| rk_api_meta::PartialObjectMetadata {
+                    type_meta: TypeMeta::new(ver, "PartialObjectMetadata"),
+                    metadata,
+                })
+                .collect()
+        });
+        let list = rk_api_meta::PartialObjectMetadataList {
+            type_meta: TypeMeta::new(ver, "PartialObjectMetadataList"),
+            metadata: meta,
+            items,
+        };
+        let body = encode_partial_list(&list, n.format, n.meta_version)?;
+        Ok(RestReply::Response(RestResponse {
+            code: 200,
+            content_type: n.content_type(),
+            body,
+            headers: vec![("Cache-Control", "no-cache, private".to_owned())],
+            ..RestResponse::default()
+        }))
+    }
+
     async fn list_reply<K: ApiKind>(&self, c: &Call<'_, '_>, ns: &str) -> ApiResult<RestReply> {
         let n = negotiate(c.req.accept, EndpointKind::List)?;
         Self::validate_table_opts(c, n)?;
-        let (meta, items) = self.list::<K>(ns, &list_params(c.q())).await?;
+        let lp = list_params(c.q());
+        if n.target == Target::PartialObjectMetadataList && !c.req.raw_items {
+            let (meta, metas) = self.list_metadata::<K>(ns, &lp).await?;
+            return self.partial_metas_reply(c, n, meta, metas);
+        }
+        let (meta, items) = self.list::<K>(ns, &lp).await?;
         self.items_reply(c, n, meta, items)
     }
 
@@ -3132,9 +3630,13 @@ where
             let (entry, mut cur) = self.fetch_obj::<K>(ns, c.name()).await?;
             cur.stamp_type_meta();
             let read_rev = entry.mod_rev;
-            let cur_json = encode_msg(&cur, WireFormat::Json, false)?;
-            let (cur_doc, raw, mut warnings) =
-                patch::apply_with_cur_doc::<K>(kind, &cur_json, c.req.body, fv)?;
+            let cur_doc = with_stage_json(&cur, |cur_json| {
+                rk_dyndoc::DynDoc::parse(cur_json).map_err(|e| {
+                    ApiError::internal(format!("failed to decode current object: {e}"))
+                })
+            })?;
+            let (patched_doc, raw, mut warnings) =
+                patch::apply_doc::<K>(kind, &cur_doc, c.req.body, fv)?;
             let mut new: K = decode_patched_kind(kind, &raw, c.req.body, &opts, &mut warnings)?;
             new.apply_defaults();
             if let Err(e) = new.check_incoming() {
@@ -3152,7 +3654,7 @@ where
                     PatchKind::Strategic => ApiError::unknown_internal(e),
                 });
             }
-            mark_managed_fields_reset(&mut new, &raw);
+            mark_managed_fields_reset_doc(&mut new, &patched_doc);
             let patched_rv = new.meta().resource_version.as_str();
             let pinned = check_apply_rv(qr::<K>(), c.name(), Some(patched_rv), read_rev)?;
             if !pinned && !K::DEF.unconditional_update {
@@ -3601,6 +4103,215 @@ fn stream_json_list_compressed<K: ApiKind>(
     }
     restage(staged);
     sink.write(suffix_bytes)?;
+    sink.finish().map(Some)
+}
+
+/// Streams a large Protobuf `<Kind>List` or `PartialObjectMetadataList`
+/// directly into [`ListCompressSink`] one item at a time using thread-local
+/// `STAGE`, avoiding materializing the full uncompressed protobuf buffer.
+fn stream_protobuf_list_compressed<K: ApiKind>(
+    meta: &ListMeta,
+    items: &[K],
+    n: Negotiated,
+    target_enc: crate::httpcache::ContentEncoding,
+    can_identity: bool,
+) -> ApiResult<Option<(Vec<u8>, crate::httpcache::ContentEncoding)>> {
+    let meta_len = rk_wire::encode_protobuf_body_len(meta).map_err(|e| ApiError::wire(&e))?;
+    match n.target {
+        Target::Object => {
+            let mut item_lens = Vec::with_capacity(items.len());
+            let mut body_len = rk_wire::protobuf_len_field_size(1, meta_len);
+            for item in items {
+                let ilen =
+                    rk_wire::encode_protobuf_body_len(item).map_err(|e| ApiError::wire(&e))?;
+                body_len = body_len.saturating_add(rk_wire::protobuf_len_field_size(2, ilen));
+                item_lens.push(ilen);
+            }
+            let mut sink = ListCompressSink::new(target_enc, can_identity)?;
+            let mut staged = STAGE.with(core::cell::Cell::take);
+            staged.clear();
+            rk_wire::write_protobuf_envelope_header(
+                &mut staged,
+                K::DEF.api_version(),
+                K::DEF.list_kind,
+                body_len,
+            );
+            rk_wire::write_protobuf_len_field_prefix(&mut staged, 1, meta_len);
+            if let Err(e) = rk_wire::encode_protobuf_body(meta, &mut staged) {
+                restage(staged);
+                return Err(ApiError::wire(&e));
+            }
+            if let Err(e) = sink.write(&staged) {
+                restage(staged);
+                return Err(e);
+            }
+            for (item, ilen) in items.iter().zip(item_lens) {
+                staged.clear();
+                rk_wire::write_protobuf_len_field_prefix(&mut staged, 2, ilen);
+                if let Err(e) = rk_wire::encode_protobuf_body(item, &mut staged) {
+                    restage(staged);
+                    return Err(ApiError::wire(&e));
+                }
+                if let Err(e) = sink.write(&staged) {
+                    restage(staged);
+                    return Err(e);
+                }
+            }
+            staged.clear();
+            rk_wire::write_protobuf_envelope_trailer(&mut staged);
+            if let Err(e) = sink.write(&staged) {
+                restage(staged);
+                return Err(e);
+            }
+            restage(staged);
+            sink.finish().map(Some)
+        }
+        Target::PartialObjectMetadataList => stream_protobuf_partial_with_meta_iter(
+            meta,
+            items.len(),
+            items.iter().map(ApiKind::meta),
+            n.meta_version,
+            target_enc,
+            can_identity,
+        ),
+        _ => Ok(None),
+    }
+}
+
+/// Streams a large JSON `PartialObjectMetadataList` directly from decoded
+/// [`rk_api_meta::ObjectMeta`] slices into [`ListCompressSink`].
+fn stream_json_partial_metas_compressed(
+    meta: &ListMeta,
+    metas: &[rk_api_meta::ObjectMeta],
+    meta_version: rk_wire::MetaVersion,
+    target_enc: crate::httpcache::ContentEncoding,
+    can_identity: bool,
+) -> ApiResult<Option<(Vec<u8>, crate::httpcache::ContentEncoding)>> {
+    let ver = meta_version.api_version();
+    let empty = rk_api_meta::PartialObjectMetadataList {
+        type_meta: TypeMeta::new(ver, "PartialObjectMetadataList"),
+        metadata: meta.clone(),
+        items: None,
+    };
+    let hdr = encode_partial_list(&empty, WireFormat::Json, meta_version)?;
+    let Some(p) = hdr.strip_suffix(b"null}") else {
+        return Ok(None);
+    };
+    let mut prefix_bytes = Vec::with_capacity(p.len() + 1);
+    prefix_bytes.extend_from_slice(p);
+    prefix_bytes.push(b'[');
+    let suffix_bytes: &[u8] = b"]}";
+    let mut sink = ListCompressSink::new(target_enc, can_identity)?;
+    sink.write(&prefix_bytes)?;
+    let mut staged = STAGE.with(core::cell::Cell::take);
+    for (i, om) in metas.iter().enumerate() {
+        staged.clear();
+        if i > 0 {
+            staged.push(b',');
+        }
+        staged.extend_from_slice(b"{\"kind\":\"PartialObjectMetadata\",\"apiVersion\":\"");
+        staged.extend_from_slice(ver.as_bytes());
+        staged.extend_from_slice(b"\",\"metadata\":");
+        if let Err(e) = rk_wire::encode_json(om, &mut staged) {
+            restage(staged);
+            return Err(ApiError::wire(&e));
+        }
+        staged.push(b'}');
+        if let Err(e) = sink.write(&staged) {
+            restage(staged);
+            return Err(e);
+        }
+    }
+    restage(staged);
+    sink.write(suffix_bytes)?;
+    sink.finish().map(Some)
+}
+
+/// Streams a large Protobuf `PartialObjectMetadataList` directly from decoded
+/// [`rk_api_meta::ObjectMeta`] slices into [`ListCompressSink`].
+fn stream_protobuf_partial_metas_compressed(
+    meta: &ListMeta,
+    metas: &[rk_api_meta::ObjectMeta],
+    meta_version: rk_wire::MetaVersion,
+    target_enc: crate::httpcache::ContentEncoding,
+    can_identity: bool,
+) -> ApiResult<Option<(Vec<u8>, crate::httpcache::ContentEncoding)>> {
+    stream_protobuf_partial_with_meta_iter(
+        meta,
+        metas.len(),
+        metas.iter(),
+        meta_version,
+        target_enc,
+        can_identity,
+    )
+}
+
+fn stream_protobuf_partial_with_meta_iter<'a>(
+    meta: &ListMeta,
+    count: usize,
+    metas: impl Iterator<Item = &'a rk_api_meta::ObjectMeta> + Clone,
+    meta_version: rk_wire::MetaVersion,
+    target_enc: crate::httpcache::ContentEncoding,
+    can_identity: bool,
+) -> ApiResult<Option<(Vec<u8>, crate::httpcache::ContentEncoding)>> {
+    let (meta_tag, items_tag) = rk_wire::partial_list_tags(meta_version);
+    let meta_len = rk_wire::encode_protobuf_body_len(meta).map_err(|e| ApiError::wire(&e))?;
+    let mut item_lens = Vec::with_capacity(count);
+    let mut body_len = rk_wire::protobuf_len_field_size(meta_tag, meta_len);
+    for om in metas.clone() {
+        let om_len = rk_wire::encode_protobuf_body_len(om).map_err(|e| ApiError::wire(&e))?;
+        let partial_body_len = rk_wire::protobuf_len_field_size(1, om_len);
+        body_len = body_len.saturating_add(rk_wire::protobuf_len_field_size(
+            items_tag,
+            partial_body_len,
+        ));
+        item_lens.push((om_len, partial_body_len));
+    }
+    let mut sink = ListCompressSink::new(target_enc, can_identity)?;
+    let mut staged = STAGE.with(core::cell::Cell::take);
+    staged.clear();
+    rk_wire::write_protobuf_envelope_header(
+        &mut staged,
+        meta_version.api_version(),
+        "PartialObjectMetadataList",
+        body_len,
+    );
+    if let Err(e) = sink.write(&staged) {
+        restage(staged);
+        return Err(e);
+    }
+    let write_meta = |staged: &mut Vec<u8>, sink: &mut ListCompressSink| -> ApiResult<()> {
+        staged.clear();
+        rk_wire::write_protobuf_len_field_prefix(staged, meta_tag, meta_len);
+        rk_wire::encode_protobuf_body(meta, staged).map_err(|e| ApiError::wire(&e))?;
+        sink.write(staged)
+    };
+    let write_items = |staged: &mut Vec<u8>, sink: &mut ListCompressSink| -> ApiResult<()> {
+        for (om, (om_len, partial_body_len)) in metas.zip(item_lens) {
+            staged.clear();
+            rk_wire::write_protobuf_len_field_prefix(staged, items_tag, partial_body_len);
+            rk_wire::write_protobuf_len_field_prefix(staged, 1, om_len);
+            rk_wire::encode_protobuf_body(om, staged).map_err(|e| ApiError::wire(&e))?;
+            sink.write(staged)?;
+        }
+        Ok(())
+    };
+    let body_res = if meta_tag < items_tag {
+        write_meta(&mut staged, &mut sink).and_then(|()| write_items(&mut staged, &mut sink))
+    } else {
+        write_items(&mut staged, &mut sink).and_then(|()| write_meta(&mut staged, &mut sink))
+    };
+    if let Err(e) = body_res {
+        restage(staged);
+        return Err(e);
+    }
+    staged.clear();
+    rk_wire::write_protobuf_envelope_trailer(&mut staged);
+    if let Err(e) = sink.write(&staged) {
+        restage(staged);
+        return Err(e);
+    }
+    restage(staged);
     sink.finish().map(Some)
 }
 
@@ -4107,5 +4818,244 @@ mod tests {
         )
         .unwrap();
         assert_eq!(plain_p, expected_p);
+    }
+
+    #[test]
+    fn streaming_protobuf_list_compressed_matches_encode_msg() {
+        let meta = ListMeta {
+            resource_version: "42".to_owned(),
+            ..ListMeta::default()
+        };
+        let mut items = Vec::with_capacity(80);
+        for i in 0..80 {
+            let cm = rk_api_core::ConfigMap {
+                metadata: rk_api_meta::ObjectMeta {
+                    name: format!("cm-{i}"),
+                    namespace: "default".to_owned(),
+                    ..rk_api_meta::ObjectMeta::default()
+                },
+                data: Some(std::collections::BTreeMap::from([(
+                    "payload".to_owned(),
+                    "y".repeat(2500),
+                )])),
+                ..rk_api_core::ConfigMap::default()
+            };
+            items.push(cm);
+        }
+        let expected_pb = encode_msg(
+            &rk_api_core::ConfigMap::new_list(meta.clone(), items.clone()),
+            WireFormat::Protobuf,
+            false,
+        )
+        .unwrap();
+        let n_pb = negotiate("application/vnd.kubernetes.protobuf", EndpointKind::List).unwrap();
+        let (gz, enc) = stream_protobuf_list_compressed(
+            &meta,
+            &items,
+            n_pb,
+            crate::httpcache::ContentEncoding::Gzip,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(enc, crate::httpcache::ContentEncoding::Gzip);
+        assert_eq!(crate::httpcache::gunzip(&gz, 512 * 1024), expected_pb);
+
+        let (zs, enc_zs) = stream_protobuf_list_compressed(
+            &meta,
+            &items,
+            n_pb,
+            crate::httpcache::ContentEncoding::Zstd,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(enc_zs, crate::httpcache::ContentEncoding::Zstd);
+        assert_eq!(
+            zstd::stream::decode_all(zs.as_slice()).unwrap(),
+            expected_pb
+        );
+
+        // PartialObjectMetadataList v1 and v1beta1 protobuf streaming parity.
+        let metas: Vec<rk_api_meta::ObjectMeta> =
+            items.iter().map(|c| c.metadata.clone()).collect();
+        for accept in [
+            "application/vnd.kubernetes.protobuf;as=PartialObjectMetadataList;v=v1;g=meta.k8s.io",
+            "application/vnd.kubernetes.protobuf;as=PartialObjectMetadataList;v=v1beta1;g=meta.k8s.io",
+        ] {
+            let n_p = negotiate(accept, EndpointKind::List).unwrap();
+            let expected_p = encode_partial_list(
+                &rk_api_core::ConfigMap::new_list(meta.clone(), items.clone()),
+                WireFormat::Protobuf,
+                n_p.meta_version,
+            )
+            .unwrap();
+            let (zs_p, enc_p) = stream_protobuf_partial_metas_compressed(
+                &meta,
+                &metas,
+                n_p.meta_version,
+                crate::httpcache::ContentEncoding::Zstd,
+                false,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(enc_p, crate::httpcache::ContentEncoding::Zstd);
+            assert_eq!(
+                zstd::stream::decode_all(zs_p.as_slice()).unwrap(),
+                expected_p,
+                "mismatch for {accept}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn field_selector_pushdown_and_metadata_only_list_parity() {
+        let store = rk_mvcc_cacher::MvccCacher::new();
+        let pipe = crate::ApiPipeline::new(store);
+        let id = rk_client_api::Identity::apiserver();
+        let w = crate::WriteOpts::new(&id, false);
+        for (ns, name, node) in [
+            ("ns-a", "p1", "node-1"),
+            ("ns-a", "p2", "node-2"),
+            ("ns-b", "p3", "node-1"),
+            ("ns-b", "p4", ""),
+        ] {
+            let mut pod = rk_api_core::Pod {
+                metadata: rk_api_meta::ObjectMeta {
+                    name: name.to_owned(),
+                    namespace: ns.to_owned(),
+                    labels: Some(std::collections::BTreeMap::from([(
+                        "node".to_owned(),
+                        if node.is_empty() { "none" } else { node }.to_owned(),
+                    )])),
+                    ..rk_api_meta::ObjectMeta::default()
+                },
+                spec: rk_api_core::PodSpec {
+                    node_name: node.to_owned(),
+                    containers: Some(vec![rk_api_core::Container {
+                        name: "c".to_owned(),
+                        image: "busybox".to_owned(),
+                        ..rk_api_core::Container::default()
+                    }]),
+                    ..rk_api_core::PodSpec::default()
+                },
+                ..rk_api_core::Pod::default()
+            };
+            pod.apply_defaults();
+            pipe.create::<rk_api_core::Pod>(ns, pod, &w).await.unwrap();
+        }
+        // spec.nodeName push-down (cold seed + incremental warm lookup)
+        let lp_node1 = crate::ListParams {
+            field_selector: "spec.nodeName=node-1".to_owned(),
+            ..crate::ListParams::default()
+        };
+        let (_, pods1) = pipe.list::<rk_api_core::Pod>("", &lp_node1).await.unwrap();
+        let names1: Vec<&str> = pods1.iter().map(|p| p.metadata.name.as_str()).collect();
+        assert_eq!(names1, vec!["p1", "p3"]);
+
+        // Bind unscheduled p4 onto node-1 and verify PodNodeIndex stays linearizable.
+        let binding = rk_api_core::Binding {
+            metadata: rk_api_meta::ObjectMeta {
+                name: "p4".to_owned(),
+                namespace: "ns-b".to_owned(),
+                ..rk_api_meta::ObjectMeta::default()
+            },
+            target: rk_api_core::ObjectReference {
+                api_version: "v1".to_owned(),
+                kind: "Node".to_owned(),
+                name: "node-1".to_owned(),
+                ..rk_api_core::ObjectReference::default()
+            },
+            ..rk_api_core::Binding::default()
+        };
+        Box::pin(pipe.bind("ns-b", "p4", &binding, &w))
+            .await
+            .unwrap();
+        let (_, pods2) = pipe.list::<rk_api_core::Pod>("", &lp_node1).await.unwrap();
+        let names2: Vec<&str> = pods2.iter().map(|p| p.metadata.name.as_str()).collect();
+        assert_eq!(names2, vec!["p1", "p3", "p4"]);
+        let lp_unsched = crate::ListParams {
+            field_selector: "spec.nodeName=".to_owned(),
+            ..crate::ListParams::default()
+        };
+        let (_, unsched) = pipe
+            .list::<rk_api_core::Pod>("", &lp_unsched)
+            .await
+            .unwrap();
+        assert!(unsched.is_empty());
+
+        // metadata.name point-GET push-down + metadata.namespace prefix narrowing
+        let lp_pt = crate::ListParams {
+            field_selector: "metadata.namespace=ns-b,metadata.name=p3".to_owned(),
+            ..crate::ListParams::default()
+        };
+        let (_, pt_pods) = pipe.list::<rk_api_core::Pod>("", &lp_pt).await.unwrap();
+        assert_eq!(pt_pods.len(), 1);
+        assert_eq!(pt_pods[0].metadata.name, "p3");
+
+        // Impossible field selector returns empty without error
+        let lp_imp = crate::ListParams {
+            field_selector: "metadata.name=p1,metadata.name=p2".to_owned(),
+            ..crate::ListParams::default()
+        };
+        let (_, imp_pods) = pipe
+            .list::<rk_api_core::Pod>("ns-a", &lp_imp)
+            .await
+            .unwrap();
+        assert!(imp_pods.is_empty());
+
+        // Metadata-only list matches full list metadata field-for-field.
+        let (_, full_pods) = pipe
+            .list::<rk_api_core::Pod>("ns-a", &crate::ListParams::default())
+            .await
+            .unwrap();
+        let (_, metas) = pipe
+            .list_metadata::<rk_api_core::Pod>("ns-a", &crate::ListParams::default())
+            .await
+            .unwrap();
+        let full_metas: Vec<_> = full_pods.into_iter().map(|p| p.metadata).collect();
+        assert_eq!(metas, full_metas);
+    }
+
+    #[test]
+    fn watch_frame_cache_shards_hold_more_than_1000_entries() {
+        let cache = WatchFrameCache::new();
+        for i in 0..1500_u64 {
+            let key = WatchCacheKey {
+                subject: WatchCacheSubject::BuiltinRaw {
+                    resource: ResourceId::Pods,
+                    key: Bytes::from(format!("/registry/pods/default/pod-{i}")),
+                    entry_mod_rev: i + 1,
+                    event_rev: i + 1,
+                    service_ip_mode: 0,
+                },
+                event: rk_wire::EventType::Added,
+                format: WireFormat::Protobuf,
+                target: WatchCacheTarget::Object,
+            };
+            cache.insert(
+                key.clone(),
+                CachedFrame {
+                    framed: Bytes::from_static(b"ok"),
+                    body_start: 0,
+                    body_end: 2,
+                },
+            );
+            assert!(cache.get(&key).is_some());
+        }
+        // First inserted pod must still be present across the 4,096-entry sharded cache.
+        let probe0 = WatchCacheKey {
+            subject: WatchCacheSubject::BuiltinRaw {
+                resource: ResourceId::Pods,
+                key: Bytes::from_static(b"/registry/pods/default/pod-0"),
+                entry_mod_rev: 1,
+                event_rev: 1,
+                service_ip_mode: 0,
+            },
+            event: rk_wire::EventType::Added,
+            format: WireFormat::Protobuf,
+            target: WatchCacheTarget::Object,
+        };
+        assert!(cache.get(&probe0).is_some());
     }
 }

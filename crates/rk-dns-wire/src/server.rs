@@ -12,13 +12,15 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, IoSlice, Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::os::fd::AsRawFd;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
+use crate::cache::{UpstreamCache, UpstreamCacheConfig, query_is_cacheable};
 use crate::catalog::{DnsCatalog, OUTCOME_FLAG_NODATA, OUTCOME_FLAG_TRUNCATED, ResolveOutcome};
 use crate::error::DnsError;
-use crate::mmsg::{UdpBatchSlab, connect_tcp_cancellable, fill_os_random};
+use crate::mmsg::{PollSet, UdpBatchSlab, WakePipe, connect_tcp_cancellable, fill_os_random};
 use crate::scratch::ScratchBuf;
 use crate::wire::{
     DNS_HEADER_LEN, DnsHeader, MAX_EDNS_UDP_PAYLOAD, MAX_EDNS_UDP_PAYLOAD_U16, MAX_TCP_MESSAGE_LEN,
@@ -44,9 +46,9 @@ const SHUTDOWN_POLL_SLICE: Duration = Duration::from_millis(50);
 /// Maximum number of sequential DNS queries served over a single TCP connection.
 const MAX_TCP_QUERIES_PER_CONN: usize = 64;
 
-/// Number of background UDP upstream forwarding worker threads (isolated from
-/// the authoritative `recvmmsg`/`sendmmsg` worker loop).
-const UDP_FORWARD_WORKERS: usize = 4;
+/// Maximum concurrent in-flight upstream UDP queries multiplexed on the single
+/// non-blocking `poll(2)` forwarder thread (`rk-dns-fwd`).
+pub const UDP_FORWARD_MAX_INFLIGHT: usize = 256;
 
 /// Number of pre-allocated fixed-size packet slots (`32 × 1,232 B = 39,424 B`)
 /// in [`UdpForwardPool`] for zero-allocation UDP upstream offloading.
@@ -190,6 +192,8 @@ pub struct ServerStats {
     pub upstream_forwarded: AtomicU64,
     /// Total upstream forwarding failures (`SERVFAIL`).
     pub upstream_errors: AtomicU64,
+    /// Total external queries answered directly from the upstream TTL cache.
+    pub upstream_cache_hits: AtomicU64,
 }
 
 const _: () = assert!(core::mem::size_of::<ServerStats>() <= 80);
@@ -215,6 +219,8 @@ pub struct ServerStatsSnapshot {
     pub upstream_forwarded: u64,
     /// Total upstream forwarding failures.
     pub upstream_errors: u64,
+    /// Total external queries answered directly from the upstream TTL cache.
+    pub upstream_cache_hits: u64,
 }
 
 const _: () = assert!(core::mem::size_of::<ServerStatsSnapshot>() <= 80);
@@ -233,6 +239,7 @@ impl ServerStats {
             malformed: self.malformed.load(Ordering::Relaxed),
             upstream_forwarded: self.upstream_forwarded.load(Ordering::Relaxed),
             upstream_errors: self.upstream_errors.load(Ordering::Relaxed),
+            upstream_cache_hits: self.upstream_cache_hits.load(Ordering::Relaxed),
         }
     }
 
@@ -274,9 +281,11 @@ pub struct DnsServerConfig {
     pub no_upstream_rcode: Rcode,
     /// Socket read/poll timeout for idle wakeup hygiene (default `1s`).
     pub socket_poll_timeout: Duration,
+    /// Bounded TTL-respecting upstream DNS response cache configuration.
+    pub upstream_cache: UpstreamCacheConfig,
 }
 
-const _: () = assert!(core::mem::size_of::<DnsServerConfig>() <= 128);
+const _: () = assert!(core::mem::size_of::<DnsServerConfig>() <= 160);
 
 impl DnsServerConfig {
     /// Creates a loopback UDP-only config bound to `udp_bind`.
@@ -290,6 +299,7 @@ impl DnsServerConfig {
             edns_udp_payload_size: MAX_EDNS_UDP_PAYLOAD_U16,
             no_upstream_rcode: Rcode::REFUSED,
             socket_poll_timeout: DEFAULT_POLL_TIMEOUT,
+            upstream_cache: UpstreamCacheConfig::default(),
         }
     }
 
@@ -316,7 +326,8 @@ const _: () = assert!(core::mem::size_of::<DnsServer>() <= 192);
 struct ServerRuntime {
     udp_thread: Option<JoinHandle<()>>,
     fwd_pool: Option<Arc<UdpForwardPool>>,
-    fwd_threads: Vec<JoinHandle<()>>,
+    fwd_wake: Option<Arc<WakePipe>>,
+    fwd_thread: Option<JoinHandle<()>>,
     tcp_accept_thread: Option<JoinHandle<()>>,
     tcp_queue: Option<Arc<BoundedQueue<TcpStream>>>,
     tcp_workers: Vec<JoinHandle<()>>,
@@ -327,7 +338,8 @@ impl ServerRuntime {
         Self {
             udp_thread: None,
             fwd_pool: None,
-            fwd_threads: Vec::new(),
+            fwd_wake: None,
+            fwd_thread: None,
             tcp_accept_thread: None,
             tcp_queue: None,
             tcp_workers: Vec::new(),
@@ -378,6 +390,7 @@ impl DnsServer {
             upstream_timeout: config.upstream_timeout,
             edns_cap,
             no_upstream_rcode: config.no_upstream_rcode,
+            upstream_cache: UpstreamCache::new(config.upstream_cache),
         });
 
         // Build `server` before spawning any threads so Drop rolls back cleanly
@@ -392,26 +405,34 @@ impl DnsServer {
             runtime: Box::new(ServerRuntime::empty()),
         };
 
-        // 1. Optional isolated UDP upstream forwarding pool (never blocks authoritative loop).
-        let fwd_pool = if ctx.upstreams.is_empty() {
-            None
+        // 1. Optional isolated single-thread non-blocking `poll(2)` UDP upstream
+        //    multiplexer supporting up to `UDP_FORWARD_MAX_INFLIGHT` (256) concurrent
+        //    in-flight external queries without stalling the authoritative loop.
+        let (fwd_pool, fwd_wake) = if ctx.upstreams.is_empty() {
+            (None, None)
         } else {
             let pool = Arc::new(UdpForwardPool::new(UDP_FORWARD_SLOTS));
+            let wake = Arc::new(
+                WakePipe::new().map_err(|e| DnsError::io("create forwarder wake pipe", e))?,
+            );
             server.runtime.fwd_pool = Some(Arc::clone(&pool));
-            for idx in 0..UDP_FORWARD_WORKERS {
-                let reply_sock = udp_socket
-                    .try_clone()
-                    .map_err(|e| DnsError::io("clone udp socket for forwarder", e))?;
-                let worker_pool = Arc::clone(&pool);
-                let worker_ctx = Arc::clone(&ctx);
-                let handle = thread::Builder::new()
-                    .name(format!("rk-dns-fwd-{idx}"))
-                    .stack_size(WORKER_THREAD_STACK_BYTES)
-                    .spawn(move || run_udp_forward_worker(&reply_sock, &worker_pool, &worker_ctx))
-                    .map_err(|e| DnsError::io("spawn rk-dns-fwd thread", e))?;
-                server.runtime.fwd_threads.push(handle);
-            }
-            Some(pool)
+            server.runtime.fwd_wake = Some(Arc::clone(&wake));
+
+            let reply_sock = udp_socket
+                .try_clone()
+                .map_err(|e| DnsError::io("clone udp socket for forwarder", e))?;
+            let worker_pool = Arc::clone(&pool);
+            let worker_wake = Arc::clone(&wake);
+            let worker_ctx = Arc::clone(&ctx);
+            let handle = thread::Builder::new()
+                .name("rk-dns-fwd".to_owned())
+                .stack_size(WORKER_THREAD_STACK_BYTES)
+                .spawn(move || {
+                    run_udp_forward_mux(&reply_sock, &worker_pool, &worker_wake, &worker_ctx);
+                })
+                .map_err(|e| DnsError::io("spawn rk-dns-fwd thread", e))?;
+            server.runtime.fwd_thread = Some(handle);
+            (Some(pool), Some(wake))
         };
 
         // 2. Main authoritative UDP `recvmmsg`/`sendmmsg` worker thread.
@@ -419,7 +440,14 @@ impl DnsServer {
         let udp_thread = thread::Builder::new()
             .name("rk-dns-udp".to_owned())
             .stack_size(WORKER_THREAD_STACK_BYTES)
-            .spawn(move || run_udp_worker(&udp_socket, &udp_ctx, fwd_pool.as_deref()))
+            .spawn(move || {
+                run_udp_worker(
+                    &udp_socket,
+                    &udp_ctx,
+                    fwd_pool.as_deref(),
+                    fwd_wake.as_deref(),
+                );
+            })
             .map_err(|e| DnsError::io("spawn rk-dns-udp thread", e))?;
         server.runtime.udp_thread = Some(udp_thread);
 
@@ -510,6 +538,9 @@ impl DnsServer {
             if let Some(pool) = &self.runtime.fwd_pool {
                 pool.close();
             }
+            if let Some(wake) = &self.runtime.fwd_wake {
+                wake.wake();
+            }
             if let Some(q) = &self.runtime.tcp_queue {
                 q.close();
             }
@@ -524,7 +555,7 @@ impl DnsServer {
         if let Some(handle) = self.runtime.tcp_accept_thread.take() {
             drop(handle.join());
         }
-        for handle in self.runtime.fwd_threads.drain(..) {
+        if let Some(handle) = self.runtime.fwd_thread.take() {
             drop(handle.join());
         }
         for handle in self.runtime.tcp_workers.drain(..) {
@@ -548,6 +579,7 @@ struct WorkerCtx {
     upstream_timeout: Duration,
     edns_cap: u16,
     no_upstream_rcode: Rcode,
+    upstream_cache: UpstreamCache,
 }
 
 /// Leak-proof RAII tracker synchronizing a worker's live retained heap buffer
@@ -983,14 +1015,6 @@ struct UpstreamForwarder {
 }
 
 impl UpstreamForwarder {
-    fn new_udp() -> Self {
-        Self {
-            tx_scratch: ScratchBuf::with_capacity(1280),
-            rx_scratch: ScratchBuf::with_capacity(UPSTREAM_UDP_RX_BUF_LEN),
-            rng: TxidRng::new(),
-        }
-    }
-
     const fn new_tcp() -> Self {
         Self {
             tx_scratch: ScratchBuf::new(),
@@ -1008,72 +1032,6 @@ impl UpstreamForwarder {
     fn reset_capped(&mut self, max_retained: usize) {
         self.tx_scratch.reset_capped(max_retained);
         self.rx_scratch.reset_capped(max_retained);
-    }
-
-    fn forward_udp(&mut self, query: &[u8], ctx: &WorkerCtx, out: &mut [u8]) -> ForwardOutcome {
-        let ParseOutcome::Query(parsed_q) = parse_query(query) else {
-            return ForwardOutcome::Failed;
-        };
-
-        let downstream_budget = if parsed_q.has_edns() {
-            parsed_q.edns.effective_udp_payload(ctx.edns_cap)
-        } else {
-            MAX_UDP_PAYLOAD_LEGACY
-        };
-        let effective_budget = downstream_budget.min(out.len());
-        let clamp_u16 = u16::try_from(effective_budget).unwrap_or(MAX_UDP_PAYLOAD_LEGACY_U16);
-
-        self.tx_scratch.resize_zeroed(query.len());
-        self.tx_scratch.as_mut_slice().copy_from_slice(query);
-        if parsed_q.has_edns() {
-            clamp_query_edns_udp_size(self.tx_scratch.as_mut_slice(), clamp_u16);
-        }
-
-        self.rx_scratch.resize_zeroed(UPSTREAM_UDP_RX_BUF_LEN);
-
-        for &upstream in &ctx.upstreams {
-            if ctx.shutdown.load(Ordering::Acquire) {
-                return ForwardOutcome::Aborted;
-            }
-            let Ok(remapped_id) = self.rng.next_txid(parsed_q.header.id) else {
-                return ForwardOutcome::Failed;
-            };
-            write_u16_be(self.tx_scratch.as_mut_slice(), 0, remapped_id);
-
-            // RFC 5452 §9.2: bind a fresh ephemeral UDP socket per forwarded
-            // query so the kernel's RFC 6056 randomized ephemeral port pool
-            // varies the outgoing source port on every query (closed on drop).
-            let bind_addr = match upstream.ip() {
-                IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-                IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
-            };
-            let Ok(sock) = UdpSocket::bind(bind_addr) else {
-                continue;
-            };
-            let send_slice = ctx.upstream_timeout.min(SHUTDOWN_POLL_SLICE);
-            drop(sock.set_write_timeout(Some(send_slice)));
-            if sock.send_to(self.tx_scratch.as_slice(), upstream).is_err() {
-                continue;
-            }
-
-            let deadline = Instant::now() + ctx.upstream_timeout;
-            match recv_validated_udp_reply(
-                &sock,
-                upstream,
-                remapped_id,
-                &parsed_q,
-                deadline,
-                effective_budget,
-                ctx,
-                self.rx_scratch.as_mut_slice(),
-                out,
-            ) {
-                UdpRecvResult::Reply(n) => return ForwardOutcome::Reply(n),
-                UdpRecvResult::Aborted => return ForwardOutcome::Aborted,
-                UdpRecvResult::NextUpstream => {}
-            }
-        }
-        ForwardOutcome::Failed
     }
 
     fn forward_tcp(
@@ -1153,81 +1111,429 @@ impl UpstreamForwarder {
     }
 }
 
-enum UdpRecvResult {
-    Reply(usize),
-    NextUpstream,
-    Aborted,
+/// Maximum queued queries admitted per mux loop iteration before servicing
+/// ready responses and deadlines (prevents admission starvation under floods).
+const UDP_MUX_MAX_ADMIT_PER_TICK: usize = 32;
+
+/// Maximum datagrams drained from a single ready upstream socket per poll tick
+/// (prevents one noisy socket from monopolizing the mux thread).
+const UDP_MUX_MAX_RECV_PER_SLOT: usize = 16;
+
+/// One active non-blocking upstream UDP query tracked by [`UdpMuxForwarder`].
+struct InflightUdpQuery {
+    sock: UdpSocket,
+    client_peer: SocketAddr,
+    upstream: SocketAddr,
+    parsed_q: ParsedQuery,
+    raw_query: Box<[u8]>,
+    deadline: Instant,
+    effective_budget: u16,
+    remapped_id: u16,
+    upstream_idx: usize,
+    cacheable: u8,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn recv_validated_udp_reply(
-    sock: &UdpSocket,
-    upstream: SocketAddr,
-    remapped_id: u16,
-    parsed_q: &ParsedQuery,
-    deadline: Instant,
-    effective_budget: usize,
-    ctx: &WorkerCtx,
-    rx_buf: &mut [u8],
-    out: &mut [u8],
-) -> UdpRecvResult {
-    loop {
-        if ctx.shutdown.load(Ordering::Acquire) {
-            return UdpRecvResult::Aborted;
+/// Single-threaded non-blocking `poll(2)` multiplexed upstream UDP forwarder
+/// supporting up to [`UDP_FORWARD_MAX_INFLIGHT`] (256) simultaneous external
+/// queries with per-query ephemeral UDP sockets and CSPRNG TXIDs (RFC 5452).
+struct UdpMuxForwarder {
+    inflight: Vec<InflightUdpQuery>,
+    poll_set: PollSet,
+    tx_scratch: ScratchBuf,
+    rx_scratch: ScratchBuf,
+    reply_buf: Box<[u8]>,
+    rng: TxidRng,
+}
+
+impl UdpMuxForwarder {
+    fn new() -> Self {
+        Self::with_rng(TxidRng::new())
+    }
+
+    fn with_rng(rng: TxidRng) -> Self {
+        Self {
+            inflight: Vec::with_capacity(16),
+            poll_set: PollSet::with_capacity(17),
+            tx_scratch: ScratchBuf::with_capacity(1280),
+            rx_scratch: ScratchBuf::with_capacity(UPSTREAM_UDP_RX_BUF_LEN),
+            reply_buf: vec![0u8; MAX_EDNS_UDP_PAYLOAD].into_boxed_slice(),
+            rng,
         }
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return UdpRecvResult::NextUpstream;
+    }
+
+    #[inline]
+    fn retained_bytes(&self) -> usize {
+        let inflight_queries: usize = self.inflight.iter().map(|q| q.raw_query.len()).sum();
+        let inflight_vec = self
+            .inflight
+            .capacity()
+            .saturating_mul(core::mem::size_of::<InflightUdpQuery>());
+        self.reply_buf.len()
+            + self.tx_scratch.capacity()
+            + self.rx_scratch.capacity()
+            + self.poll_set.retained_bytes()
+            + inflight_vec
+            + inflight_queries
+    }
+
+    #[inline]
+    fn shrink_if_idle(&mut self) {
+        if self.inflight.is_empty() {
+            if self.inflight.capacity() > 32 {
+                self.inflight.shrink_to(16);
+            }
+            self.poll_set.shrink_if_idle();
+        }
+    }
+
+    /// Starts sending `query` to the first reachable upstream starting at
+    /// `start_idx`, returning `Some(InflightUdpQuery)` on success or `None` if
+    /// CSPRNG/parse/all upstreams failed.
+    fn dispatch_upstream(
+        &mut self,
+        query: &[u8],
+        parsed_q: &ParsedQuery,
+        effective_budget: u16,
+        start_idx: usize,
+        ctx: &WorkerCtx,
+    ) -> Option<(UdpSocket, SocketAddr, u16, usize, Instant)> {
+        self.tx_scratch.resize_zeroed(query.len());
+        self.tx_scratch.as_mut_slice().copy_from_slice(query);
+        if parsed_q.has_edns() {
+            clamp_query_edns_udp_size(self.tx_scratch.as_mut_slice(), effective_budget);
+        }
+
+        let upstreams_tail = ctx.upstreams.get(start_idx..)?;
+        for (rel_idx, &upstream) in upstreams_tail.iter().enumerate() {
+            if ctx.shutdown.load(Ordering::Acquire) {
+                return None;
+            }
+            let Ok(remapped_id) = self.rng.next_txid(parsed_q.header.id) else {
+                return None;
+            };
+            write_u16_be(self.tx_scratch.as_mut_slice(), 0, remapped_id);
+
+            // RFC 5452 §9.2: bind a fresh ephemeral non-blocking UDP socket per
+            // forwarded query so the kernel randomizes source ports per query.
+            let bind_addr = match upstream.ip() {
+                IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+                IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+            };
+            let Ok(sock) = UdpSocket::bind(bind_addr) else {
+                continue;
+            };
+            if sock.set_nonblocking(true).is_err() {
+                continue;
+            }
+            if sock.send_to(self.tx_scratch.as_slice(), upstream).is_err() {
+                continue;
+            }
+            let deadline = Instant::now() + ctx.upstream_timeout;
+            return Some((sock, upstream, remapped_id, start_idx + rel_idx, deadline));
+        }
+        None
+    }
+
+    /// Admits one queued UDP query into the multiplexed in-flight table (or
+    /// answers directly from the cache / emits immediate `SERVFAIL` on saturation
+    /// or dispatch failure).
+    fn admit_query(
+        &mut self,
+        reply_socket: &UdpSocket,
+        client_peer: SocketAddr,
+        query: &[u8],
+        ctx: &WorkerCtx,
+    ) -> bool {
+        let ParseOutcome::Query(parsed_q) = parse_query(query) else {
+            ctx.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
+            self.send_servfail(reply_socket, client_peer, query, ctx);
+            return false;
+        };
+
+        let downstream_budget = if parsed_q.has_edns() {
+            parsed_q.edns.effective_udp_payload(ctx.edns_cap)
+        } else {
+            MAX_UDP_PAYLOAD_LEGACY
+        };
+        let effective_budget = downstream_budget.min(self.reply_buf.len());
+        let budget_u16 = u16::try_from(effective_budget).unwrap_or(MAX_UDP_PAYLOAD_LEGACY_U16);
+
+        // Coalesce duplicate burst misses if an earlier in-flight query populated the cache.
+        if ctx.upstream_cache.is_enabled() {
+            if let Some(hit) = ctx.upstream_cache.lookup(
+                query,
+                &parsed_q,
+                effective_budget,
+                &mut self.reply_buf,
+                Instant::now(),
+            ) {
+                ctx.stats
+                    .upstream_cache_hits
+                    .fetch_add(1, Ordering::Relaxed);
+                ctx.stats.record_outcome(hit.rcode, hit.outcome_flags);
+                if let Some(payload) = self.reply_buf.get(..hit.len) {
+                    crate::mmsg::send_udp_nonblocking(reply_socket, payload, client_peer);
+                }
+                return true;
+            }
+        }
+
+        if self.inflight.len() >= UDP_FORWARD_MAX_INFLIGHT {
+            ctx.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
+            self.send_servfail(reply_socket, client_peer, query, ctx);
+            return false;
+        }
+
+        ctx.stats.upstream_forwarded.fetch_add(1, Ordering::Relaxed);
+
+        let Some((sock, upstream, remapped_id, used_idx, deadline)) =
+            self.dispatch_upstream(query, &parsed_q, budget_u16, 0, ctx)
+        else {
+            if !ctx.shutdown.load(Ordering::Acquire) {
+                ctx.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
+                self.send_servfail(reply_socket, client_peer, query, ctx);
+            }
+            return false;
+        };
+
+        let cacheable =
+            u8::from(ctx.upstream_cache.is_enabled() && query_is_cacheable(query, &parsed_q));
+        self.inflight.push(InflightUdpQuery {
+            sock,
+            client_peer,
+            upstream,
+            parsed_q,
+            raw_query: Box::from(query),
+            deadline,
+            effective_budget: budget_u16,
+            remapped_id,
+            upstream_idx: used_idx,
+            cacheable,
+        });
+        true
+    }
+
+    fn send_servfail(
+        &mut self,
+        reply_socket: &UdpSocket,
+        client_peer: SocketAddr,
+        query: &[u8],
+        ctx: &WorkerCtx,
+    ) {
+        if let Some(len) = build_fallback_rcode(
+            query,
+            Transport::Udp,
+            ctx.edns_cap,
+            true,
+            Rcode::SERVFAIL,
+            &mut self.reply_buf,
+            &ctx.stats,
+        ) {
+            if let Some(payload) = self.reply_buf.get(..len) {
+                crate::mmsg::send_udp_nonblocking(reply_socket, payload, client_peer);
+            }
+        }
+    }
+
+    /// Retries slot `idx` on the next configured upstream, or emits `SERVFAIL`
+    /// and removes the slot if all upstreams are exhausted.
+    fn fail_or_advance_slot(&mut self, idx: usize, reply_socket: &UdpSocket, ctx: &WorkerCtx) {
+        let Some(slot) = self.inflight.get(idx) else {
+            return;
+        };
+        let next_idx = slot.upstream_idx.saturating_add(1);
+        if next_idx < ctx.upstreams.len() {
+            let parsed_q = slot.parsed_q;
+            let budget_u16 = slot.effective_budget;
+            let raw_copy = slot.raw_query.clone();
+            if let Some((sock, upstream, remapped_id, used_idx, deadline)) =
+                self.dispatch_upstream(&raw_copy, &parsed_q, budget_u16, next_idx, ctx)
+            {
+                if let Some(mut_slot) = self.inflight.get_mut(idx) {
+                    mut_slot.sock = sock;
+                    mut_slot.upstream = upstream;
+                    mut_slot.remapped_id = remapped_id;
+                    mut_slot.upstream_idx = used_idx;
+                    mut_slot.deadline = deadline;
+                    return;
+                }
+            }
+        }
+
+        let removed = self.inflight.swap_remove(idx);
+        if !ctx.shutdown.load(Ordering::Acquire) {
+            ctx.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
+            self.send_servfail(reply_socket, removed.client_peer, &removed.raw_query, ctx);
+        }
+    }
+
+    /// Expires any in-flight queries whose deadline has elapsed at `now`.
+    fn expire_deadlines(&mut self, now: Instant, reply_socket: &UdpSocket, ctx: &WorkerCtx) {
+        let mut idx = self.inflight.len();
+        while idx > 0 {
+            idx -= 1;
+            let expired = self.inflight.get(idx).is_some_and(|s| now >= s.deadline);
+            if expired {
+                self.fail_or_advance_slot(idx, reply_socket, ctx);
+            }
+        }
+    }
+
+    /// Drains up to [`UDP_MUX_MAX_RECV_PER_SLOT`] readable datagrams on
+    /// in-flight slot `idx`, returning `true` if deferred work remains on the
+    /// socket so the caller polls with zero timeout.
+    #[allow(clippy::too_many_lines)]
+    fn handle_ready_slot(&mut self, idx: usize, reply_socket: &UdpSocket, ctx: &WorkerCtx) -> bool {
+        enum SlotAction {
+            Continue {
+                budget_hit: bool,
+            },
+            Done,
+            Completed {
+                reply_len: usize,
+                cache_insert: bool,
+            },
+            FailAdvance,
+        }
+
+        self.rx_scratch.resize_zeroed(UPSTREAM_UDP_RX_BUF_LEN);
+        let action = {
+            let Self {
+                inflight,
+                rx_scratch,
+                reply_buf,
+                ..
+            } = self;
+            let mut processed = 0usize;
+            loop {
+                if ctx.shutdown.load(Ordering::Acquire) {
+                    break SlotAction::Done;
+                }
+                if processed >= UDP_MUX_MAX_RECV_PER_SLOT {
+                    break SlotAction::Continue { budget_hit: true };
+                }
+                let Some(slot) = inflight.get(idx) else {
+                    break SlotAction::Done;
+                };
+                if Instant::now() >= slot.deadline {
+                    break SlotAction::FailAdvance;
+                }
+                processed += 1;
+                match slot.sock.recv_from(rx_scratch.as_mut_slice()) {
+                    Ok((n, peer)) => {
+                        if peer != slot.upstream {
+                            continue;
+                        }
+                        let Some(reply) = rx_scratch.as_slice().get(..n) else {
+                            continue;
+                        };
+                        let Some(resp_hdr) =
+                            validate_upstream_reply(reply, slot.remapped_id, &slot.parsed_q)
+                        else {
+                            continue;
+                        };
+
+                        let effective_budget =
+                            usize::from(slot.effective_budget).min(reply_buf.len());
+                        if n <= effective_budget {
+                            if let Some(dst) = reply_buf.get_mut(..n) {
+                                dst.copy_from_slice(reply);
+                                write_u16_be(dst, 0, slot.parsed_q.header.id);
+                                if resp_hdr.tc() {
+                                    ctx.stats.truncated.fetch_add(1, Ordering::Relaxed);
+                                }
+                                crate::mmsg::send_udp_nonblocking(
+                                    reply_socket,
+                                    dst,
+                                    slot.client_peer,
+                                );
+                                break SlotAction::Completed {
+                                    reply_len: n,
+                                    cache_insert: slot.cacheable != 0 && !resp_hdr.tc(),
+                                };
+                            }
+                            break SlotAction::Completed {
+                                reply_len: 0,
+                                cache_insert: false,
+                            };
+                        }
+
+                        // Upstream answer exceeded downstream UDP budget: emit well-formed TC=1.
+                        if let Some(mut rb) = ResponseBuilder::new(
+                            reply_buf,
+                            &slot.parsed_q,
+                            Transport::Udp,
+                            ctx.edns_cap,
+                            false,
+                            true,
+                        ) {
+                            rb.set_rcode(resp_hdr.rcode_low4());
+                            rb.set_truncated();
+                            let len = rb.finish();
+                            ctx.stats.truncated.fetch_add(1, Ordering::Relaxed);
+                            if let Some(payload) = reply_buf.get(..len) {
+                                crate::mmsg::send_udp_nonblocking(
+                                    reply_socket,
+                                    payload,
+                                    slot.client_peer,
+                                );
+                            }
+                        }
+                        break SlotAction::Completed {
+                            reply_len: 0,
+                            cache_insert: false,
+                        };
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        break SlotAction::Continue { budget_hit: false };
+                    }
+                    Err(_) => break SlotAction::FailAdvance,
+                }
+            }
+        };
+
+        match action {
+            SlotAction::Continue { budget_hit } => budget_hit,
+            SlotAction::Done => false,
+            SlotAction::Completed {
+                reply_len,
+                cache_insert,
+            } => {
+                let removed = self.inflight.swap_remove(idx);
+                if cache_insert {
+                    if let Some(payload) = self.reply_buf.get(..reply_len) {
+                        ctx.upstream_cache.insert(
+                            &removed.raw_query,
+                            &removed.parsed_q,
+                            payload,
+                            Instant::now(),
+                        );
+                    }
+                }
+                false
+            }
+            SlotAction::FailAdvance => {
+                self.fail_or_advance_slot(idx, reply_socket, ctx);
+                false
+            }
+        }
+    }
+
+    /// Computes the `poll(2)` timeout in milliseconds (`-1` when idle so the
+    /// thread sleeps with zero CPU wakeups until `wake_pipe` fires).
+    fn next_poll_timeout_ms(&self, now: Instant) -> i32 {
+        let Some(earliest) = self.inflight.iter().map(|s| s.deadline).min() else {
+            return -1;
+        };
+        let Some(remaining) = earliest.checked_duration_since(now) else {
+            return 0;
         };
         if remaining.is_zero() {
-            return UdpRecvResult::NextUpstream;
+            return 0;
         }
-        drop(sock.set_read_timeout(Some(remaining.min(SHUTDOWN_POLL_SLICE))));
-        match sock.recv_from(rx_buf) {
-            Ok((n, peer)) => {
-                if peer != upstream {
-                    continue;
-                }
-                let Some(reply) = rx_buf.get(..n) else {
-                    continue;
-                };
-                let Some(resp_hdr) = validate_upstream_reply(reply, remapped_id, parsed_q) else {
-                    continue;
-                };
-                if n <= effective_budget {
-                    let Some(dst) = out.get_mut(..n) else {
-                        return UdpRecvResult::NextUpstream;
-                    };
-                    dst.copy_from_slice(reply);
-                    write_u16_be(dst, 0, parsed_q.header.id);
-                    if resp_hdr.tc() {
-                        ctx.stats.truncated.fetch_add(1, Ordering::Relaxed);
-                    }
-                    return UdpRecvResult::Reply(n);
-                }
-
-                // Upstream answer exceeded the downstream UDP budget: emit a
-                // well-formed TC=1 response (ANCOUNT=0, NSCOUNT=0, optional OPT)
-                // rather than clipping mid-record with TC=0!
-                let Some(mut rb) =
-                    ResponseBuilder::new(out, parsed_q, Transport::Udp, ctx.edns_cap, false, true)
-                else {
-                    return UdpRecvResult::NextUpstream;
-                };
-                rb.set_rcode(resp_hdr.rcode_low4());
-                rb.set_truncated();
-                let len = rb.finish();
-                ctx.stats.truncated.fetch_add(1, Ordering::Relaxed);
-                return UdpRecvResult::Reply(len);
-            }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock
-                        | io::ErrorKind::TimedOut
-                        | io::ErrorKind::Interrupted
-                ) => {}
-            Err(_) => return UdpRecvResult::NextUpstream,
-        }
+        let max_i32 = u128::try_from(i32::MAX).unwrap_or(2_147_483_647);
+        i32::try_from(remaining.as_millis().max(1).min(max_i32)).unwrap_or(50)
     }
 }
 
@@ -1259,7 +1565,12 @@ fn validate_upstream_reply(
 // Authoritative UDP `recvmmsg`/`sendmmsg` Worker & Isolated Forwarder Workers
 // ============================================================================
 
-fn run_udp_worker(socket: &UdpSocket, ctx: &WorkerCtx, fwd_pool: Option<&UdpForwardPool>) {
+fn run_udp_worker(
+    socket: &UdpSocket,
+    ctx: &WorkerCtx,
+    fwd_pool: Option<&UdpForwardPool>,
+    fwd_wake: Option<&WakePipe>,
+) {
     let mut slab = UdpBatchSlab::new();
     let _mem_guard = PoolBytesGuard::new(&ctx.retained_pool_bytes, slab.packet_slab_bytes());
     let mut cache = WorkerCatalogCache::new(&ctx.catalog);
@@ -1290,6 +1601,7 @@ fn run_udp_worker(socket: &UdpSocket, ctx: &WorkerCtx, fwd_pool: Option<&UdpForw
         ctx.stats.udp_batches.fetch_add(1, Ordering::Relaxed);
         let catalog = cache.current(&ctx.catalog);
         let mut tx_count: usize = 0;
+        let mut enqueued_upstream = false;
 
         for rx_idx in 0..received {
             // Check Linux `MSG_TRUNC`: never parse a kernel-clipped datagram as a full query.
@@ -1338,17 +1650,27 @@ fn run_udp_worker(socket: &UdpSocket, ctx: &WorkerCtx, fwd_pool: Option<&UdpForw
                     tx_count += 1;
                 }
                 ResolveOutcome::Upstream => {
-                    if let Some(len) =
+                    if let Some(len) = try_serve_cached_udp(&mut slab, rx_idx, tx_count, ctx) {
+                        slab.commit_tx(tx_count, rx_idx, len);
+                        tx_count += 1;
+                    } else if let Some(len) =
                         enqueue_or_fallback_upstream_udp(&mut slab, rx_idx, tx_count, ctx, fwd_pool)
                     {
                         slab.commit_tx(tx_count, rx_idx, len);
                         tx_count += 1;
+                    } else {
+                        enqueued_upstream = true;
                     }
                 }
                 ResolveOutcome::Drop => {}
             }
         }
 
+        if enqueued_upstream {
+            if let Some(wake) = fwd_wake {
+                wake.wake();
+            }
+        }
         if tx_count > 0 {
             drop(slab.send_batch(socket, tx_count));
         }
@@ -1356,6 +1678,34 @@ fn run_udp_worker(socket: &UdpSocket, ctx: &WorkerCtx, fwd_pool: Option<&UdpForw
         // before returning to block in `recv_batch`.
         cache.refresh(&ctx.catalog);
     }
+}
+
+fn try_serve_cached_udp(
+    slab: &mut UdpBatchSlab,
+    rx_idx: usize,
+    tx_idx: usize,
+    ctx: &WorkerCtx,
+) -> Option<usize> {
+    if ctx.upstreams.is_empty() || !ctx.upstream_cache.is_enabled() {
+        return None;
+    }
+    let (rx, tx_buf) = slab.split_rx_tx_mut(rx_idx, tx_idx);
+    let ParseOutcome::Query(parsed_q) = parse_query(rx) else {
+        return None;
+    };
+    let budget = if parsed_q.has_edns() {
+        parsed_q.edns.effective_udp_payload(ctx.edns_cap)
+    } else {
+        MAX_UDP_PAYLOAD_LEGACY
+    };
+    let hit = ctx
+        .upstream_cache
+        .lookup(rx, &parsed_q, budget, tx_buf, Instant::now())?;
+    ctx.stats
+        .upstream_cache_hits
+        .fetch_add(1, Ordering::Relaxed);
+    ctx.stats.record_outcome(hit.rcode, hit.outcome_flags);
+    Some(hit.len)
 }
 
 fn resolve_slab_slot(
@@ -1395,43 +1745,84 @@ fn enqueue_or_fallback_upstream_udp(
     pool.enqueue_or_servfail(peer, rx, ctx.edns_cap, tx_buf, &ctx.stats)
 }
 
-fn run_udp_forward_worker(reply_socket: &UdpSocket, pool: &UdpForwardPool, ctx: &WorkerCtx) {
-    let mut forwarder = UpstreamForwarder::new_udp();
-    let mut reply_buf = vec![0u8; MAX_EDNS_UDP_PAYLOAD].into_boxed_slice();
-    let mut mem_guard = PoolBytesGuard::new(
-        &ctx.retained_pool_bytes,
-        reply_buf.len() + forwarder.retained_bytes(),
-    );
+fn run_udp_forward_mux(
+    reply_socket: &UdpSocket,
+    pool: &UdpForwardPool,
+    wake_pipe: &WakePipe,
+    ctx: &WorkerCtx,
+) {
+    let mut mux = UdpMuxForwarder::new();
+    let mut mem_guard = PoolBytesGuard::new(&ctx.retained_pool_bytes, mux.retained_bytes());
 
-    while let Some(lease) = pool.pop() {
+    let mut deferred_work = false;
+    while !ctx.shutdown.load(Ordering::Acquire) {
+        // 1. Admit a bounded batch of newly queued queries so sustained traffic
+        //    cannot starve ready upstream responses or deadline expiration.
+        let mut admitted = 0usize;
+        let mut admit_budget_hit = false;
+        while let Some(lease) = pool.try_pop() {
+            if ctx.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            mux.admit_query(reply_socket, lease.peer(), lease.query(), ctx);
+            admitted += 1;
+            if admitted >= UDP_MUX_MAX_ADMIT_PER_TICK {
+                admit_budget_hit = true;
+                break;
+            }
+        }
+
+        // 2. Expire any in-flight queries that have hit their per-upstream timeout.
+        let now = Instant::now();
+        mux.expire_deadlines(now, reply_socket, ctx);
+        mux.shrink_if_idle();
+        mem_guard.update(mux.retained_bytes());
+
         if ctx.shutdown.load(Ordering::Acquire) {
             break;
         }
-        ctx.stats.upstream_forwarded.fetch_add(1, Ordering::Relaxed);
-        let query = lease.query();
-        let peer = lease.peer();
-        let resp_len = match forwarder.forward_udp(query, ctx, &mut reply_buf) {
-            ForwardOutcome::Reply(n) => Some(n),
-            ForwardOutcome::Aborted => break,
-            ForwardOutcome::Failed => {
-                ctx.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
-                build_fallback_rcode(
-                    query,
-                    Transport::Udp,
-                    ctx.edns_cap,
-                    true,
-                    Rcode::SERVFAIL,
-                    &mut reply_buf,
-                    &ctx.stats,
-                )
-            }
+
+        // 3. Register wake pipe + all active in-flight UDP sockets in `poll(2)`.
+        mux.poll_set.clear();
+        mux.poll_set.push_read(wake_pipe.read_raw_fd());
+        for entry in &mux.inflight {
+            mux.poll_set.push_read(entry.sock.as_raw_fd());
+        }
+        let timeout_ms = if admit_budget_hit || deferred_work {
+            0
+        } else {
+            mux.next_poll_timeout_ms(Instant::now())
         };
-        if let Some(len) = resp_len {
-            if let Some(payload) = reply_buf.get(..len) {
-                drop(reply_socket.send_to(payload, peer));
+        deferred_work = false;
+        if mux.poll_set.poll(timeout_ms).is_err() {
+            if ctx.shutdown.load(Ordering::Acquire) {
+                break;
+            }
+            continue;
+        }
+
+        if ctx.shutdown.load(Ordering::Acquire) {
+            break;
+        }
+
+        if mux.poll_set.is_readable(0) {
+            wake_pipe.drain();
+        }
+
+        // 4. Process ready in-flight sockets in reverse order so `swap_remove(idx)`
+        //    never invalidates indices `< idx` still pending inspection in `poll_set`.
+        let mut idx = mux.inflight.len();
+        while idx > 0 {
+            idx -= 1;
+            let poll_idx = idx + 1;
+            if (mux.poll_set.is_readable(poll_idx) || mux.poll_set.has_error(poll_idx))
+                && mux.handle_ready_slot(idx, reply_socket, ctx)
+            {
+                deferred_work = true;
             }
         }
-        mem_guard.update(reply_buf.len() + forwarder.retained_bytes());
+        mux.shrink_if_idle();
+        mem_guard.update(mux.retained_bytes());
     }
 }
 
@@ -1815,6 +2206,7 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(false)),
             stats: Arc::new(ServerStats::default()),
             retained_pool_bytes: Arc::new(AtomicUsize::new(0)),
+            upstream_cache: UpstreamCache::new(UpstreamCacheConfig::disabled()),
         }
     }
 
@@ -1849,32 +2241,30 @@ mod tests {
 
         let ctx = test_worker_ctx();
 
-        // UDP forwarder fails closed on CSPRNG failure -> worker emits SERVFAIL.
-        let mut udp_fwd = UpstreamForwarder {
-            tx_scratch: ScratchBuf::with_capacity(256),
-            rx_scratch: ScratchBuf::with_capacity(256),
-            rng: TxidRng::with_filler(failing_csprng),
-        };
+        // Multiplexed UDP forwarder fails closed on CSPRNG failure -> emits SERVFAIL.
+        let client_sock = UdpSocket::bind("127.0.0.1:0").expect("bind client sock");
+        client_sock
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("set timeout");
+        let reply_sock = UdpSocket::bind("127.0.0.1:0").expect("bind reply sock");
+        let mut udp_mux = UdpMuxForwarder::with_rng(TxidRng::with_filler(failing_csprng));
+        assert!(
+            !udp_mux.admit_query(
+                &reply_sock,
+                client_sock.local_addr().expect("client addr"),
+                query_bytes,
+                &ctx
+            ),
+            "CSPRNG failure must not admit in-flight UDP query"
+        );
         let mut udp_out = [0u8; MAX_EDNS_UDP_PAYLOAD];
-        assert!(matches!(
-            udp_fwd.forward_udp(query_bytes, &ctx, &mut udp_out),
-            ForwardOutcome::Failed
-        ));
-        let udp_sf_len = build_fallback_rcode(
-            query_bytes,
-            Transport::Udp,
-            ctx.edns_cap,
-            true,
-            Rcode::SERVFAIL,
-            &mut udp_out,
-            &ctx.stats,
-        )
-        .expect("SERVFAIL fallback builds cleanly");
+        let (udp_sf_len, _) = client_sock.recv_from(&mut udp_out).expect("recv SERVFAIL");
         let udp_hdr = DnsHeader::parse(udp_out.get(..udp_sf_len).expect("udp servfail slice"))
             .expect("valid header");
         assert_eq!(udp_hdr.id, 0x4A4B);
         assert!(udp_hdr.is_response());
         assert_eq!(udp_hdr.rcode_low4(), Rcode::SERVFAIL);
+        assert_eq!(ctx.stats.upstream_errors.load(Ordering::Relaxed), 1);
 
         // TCP upstream handler directly fails closed to SERVFAIL without connecting.
         let mut tcp_fwd = UpstreamForwarder {
@@ -1898,7 +2288,7 @@ mod tests {
         assert_eq!(tcp_hdr.id, 0x4A4B);
         assert!(tcp_hdr.is_response());
         assert_eq!(tcp_hdr.rcode_low4(), Rcode::SERVFAIL);
-        assert_eq!(ctx.stats.upstream_errors.load(Ordering::Relaxed), 1);
+        assert_eq!(ctx.stats.upstream_errors.load(Ordering::Relaxed), 2);
     }
 
     fn build_single_svc_catalog(svc_name: &str, ip: Ipv4Addr) -> Arc<DnsCatalog> {
@@ -2009,5 +2399,322 @@ mod tests {
 
         drop(idle_persistent_tcp);
         server.shutdown();
+    }
+
+    fn udp_query_roundtrip(server_addr: SocketAddr, query: &[u8]) -> Vec<u8> {
+        let client = UdpSocket::bind("127.0.0.1:0").expect("bind udp client");
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("set read timeout");
+        client.send_to(query, server_addr).expect("send udp query");
+        let mut resp = vec![0u8; MAX_EDNS_UDP_PAYLOAD];
+        let (n, _) = client.recv_from(&mut resp).expect("recv udp response");
+        resp.truncate(n);
+        resp
+    }
+
+    fn first_answer_ttl(packet: &[u8]) -> Option<u32> {
+        let hdr = DnsHeader::parse(packet)?;
+        if hdr.ancount == 0 {
+            return None;
+        }
+        let (_qname, after_name) = WireName::decode_from_packet(packet, DNS_HEADER_LEN).ok()?;
+        let rr_start = after_name + 4;
+        let (_rr_name, after_rr_name) = WireName::decode_from_packet(packet, rr_start).ok()?;
+        crate::wire::read_u32_be(packet, after_rr_name + 4)
+    }
+
+    #[test]
+    fn upstream_ttl_cache_hit_txid_rewrite_ttl_decrement_and_cd_bypass() {
+        let upstream_sock = UdpSocket::bind("127.0.0.1:0").expect("bind mock upstream");
+        upstream_sock
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("set upstream timeout");
+        let upstream_addr = upstream_sock.local_addr().expect("upstream addr");
+        let stop_mock = Arc::new(AtomicBool::new(false));
+        let upstream_hits = Arc::new(AtomicUsize::new(0));
+
+        let mock_stop = Arc::clone(&stop_mock);
+        let mock_hits = Arc::clone(&upstream_hits);
+        let mock_thread = thread::Builder::new()
+            .name("mock-cache-upstream".to_owned())
+            .stack_size(WORKER_THREAD_STACK_BYTES)
+            .spawn(move || {
+                let mut b =
+                    crate::catalog::CatalogBuilder::with_config(crate::catalog::CatalogConfig {
+                        cluster_domain: "example".to_owned(),
+                        default_ttl: 60,
+                        negative_ttl: 30,
+                        ..crate::catalog::CatalogConfig::default()
+                    });
+                b.add_service(crate::catalog::ServiceRecord::cluster_ip(
+                    "ext",
+                    "cached",
+                    vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 55))],
+                    vec![],
+                ));
+                let mock_cat = b.build().expect("mock catalog");
+                let mut rx = [0u8; 2048];
+                let mut tx = [0u8; 2048];
+                while !mock_stop.load(Ordering::Acquire) {
+                    if let Ok((n, peer)) = upstream_sock.recv_from(&mut rx) {
+                        if let Some(pkt) = rx.get(..n) {
+                            mock_hits.fetch_add(1, Ordering::Relaxed);
+                            if let ResolveOutcome::Responded { len, .. } =
+                                mock_cat.resolve_packet(pkt, Transport::Udp, 1232, true, &mut tx)
+                            {
+                                if let Some(out) = tx.get(..len) {
+                                    drop(upstream_sock.send_to(out, peer));
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .expect("spawn mock upstream");
+
+        let mut cfg = DnsServerConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
+        cfg.upstreams = vec![upstream_addr];
+        cfg.upstream_timeout = Duration::from_secs(2);
+        let server =
+            DnsServer::start(cfg, Arc::new(DnsCatalog::empty())).expect("start dns server");
+
+        // 1. Cold miss populates the cache.
+        let q1 = encode_a_query(0x1111, "cached.ext.svc.example");
+        let r1 = udp_query_roundtrip(server.udp_local_addr(), &q1);
+        let h1 = DnsHeader::parse(&r1).expect("r1 header");
+        assert_eq!(h1.id, 0x1111);
+        assert_eq!(h1.rcode_low4(), Rcode::NOERROR);
+        assert_eq!(first_answer_ttl(&r1), Some(60));
+        assert_eq!(upstream_hits.load(Ordering::Relaxed), 1);
+
+        // 2. Immediate repeat with different TXID & mixed QNAME case hits cache (0 new upstream hits).
+        let q2 = encode_a_query(0x2222, "CACHED.Ext.Svc.Example");
+        let r2 = udp_query_roundtrip(server.udp_local_addr(), &q2);
+        let h2 = DnsHeader::parse(&r2).expect("r2 header");
+        assert_eq!(h2.id, 0x2222);
+        assert_eq!(h2.rcode_low4(), Rcode::NOERROR);
+        assert_eq!(upstream_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(server.stats().snapshot().upstream_cache_hits, 1);
+
+        // 3. After >1 second, cached answer's TTL decrements cleanly.
+        thread::sleep(Duration::from_millis(1100));
+        let q3 = encode_a_query(0x3333, "cached.ext.svc.example");
+        let r3 = udp_query_roundtrip(server.udp_local_addr(), &q3);
+        let h3 = DnsHeader::parse(&r3).expect("r3 header");
+        assert_eq!(h3.id, 0x3333);
+        let ttl3 = first_answer_ttl(&r3).expect("r3 answer ttl");
+        assert!(
+            (50..60).contains(&ttl3),
+            "cached answer TTL must decrement with elapsed time, got {ttl3}"
+        );
+        assert_eq!(upstream_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(server.stats().snapshot().upstream_cache_hits, 2);
+
+        // 4. Query with CD=1 (Checking Disabled) MUST bypass cache and hit upstream!
+        let mut q_cd = encode_a_query(0x4444, "cached.ext.svc.example");
+        if let Some(flags_lo) = q_cd.get_mut(3) {
+            *flags_lo |= 0x10; // CD bit (0x0010)
+        }
+        let r_cd = udp_query_roundtrip(server.udp_local_addr(), &q_cd);
+        let h_cd = DnsHeader::parse(&r_cd).expect("cd header");
+        assert_eq!(h_cd.id, 0x4444);
+        assert_eq!(h_cd.rcode_low4(), Rcode::NOERROR);
+        assert_eq!(
+            upstream_hits.load(Ordering::Relaxed),
+            2,
+            "CD=1 query must bypass cache and reach upstream"
+        );
+
+        // 5. Negative NXDOMAIN response (with SOA) is cached and served from cache on repeat.
+        let q_nx1 = encode_a_query(0x5555, "missing.ext.svc.example");
+        let r_nx1 = udp_query_roundtrip(server.udp_local_addr(), &q_nx1);
+        assert_eq!(
+            DnsHeader::parse(&r_nx1).expect("nx1 hdr").rcode_low4(),
+            Rcode::NXDOMAIN
+        );
+        assert_eq!(upstream_hits.load(Ordering::Relaxed), 3);
+
+        let q_nx2 = encode_a_query(0x6666, "missing.ext.svc.example");
+        let r_nx2 = udp_query_roundtrip(server.udp_local_addr(), &q_nx2);
+        let h_nx2 = DnsHeader::parse(&r_nx2).expect("nx2 hdr");
+        assert_eq!(h_nx2.id, 0x6666);
+        assert_eq!(h_nx2.rcode_low4(), Rcode::NXDOMAIN);
+        assert_eq!(
+            upstream_hits.load(Ordering::Relaxed),
+            3,
+            "negative NXDOMAIN must be served from cache"
+        );
+        assert_eq!(server.stats().snapshot().upstream_cache_hits, 3);
+
+        server.shutdown();
+        stop_mock.store(true, Ordering::Release);
+        drop(mock_thread.join());
+    }
+
+    #[test]
+    fn multiplexed_forwarder_never_stalls_fast_queries_behind_slow_domains() {
+        // Mock upstream that blackholes `slow-*.ext.svc.example` and immediately
+        // replies to `fast-*.ext.svc.example`. With 12 simultaneous slow queries
+        // in-flight (3x the old 4-worker blocking pool!), all 12 fast queries must
+        // still complete rapidly without waiting for slow timeouts!
+        let upstream_sock = UdpSocket::bind("127.0.0.1:0").expect("bind mock mux upstream");
+        upstream_sock
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("set read timeout");
+        let upstream_addr = upstream_sock.local_addr().expect("upstream addr");
+        let stop_mock = Arc::new(AtomicBool::new(false));
+        let slow_seen = Arc::new(AtomicUsize::new(0));
+
+        let mock_stop = Arc::clone(&stop_mock);
+        let mock_slow = Arc::clone(&slow_seen);
+        let mock_thread = thread::Builder::new()
+            .name("mock-slow-fast-upstream".to_owned())
+            .stack_size(WORKER_THREAD_STACK_BYTES)
+            .spawn(move || {
+                let mut rx = [0u8; 2048];
+                let mut tx = [0u8; 2048];
+                while !mock_stop.load(Ordering::Acquire) {
+                    if let Ok((n, peer)) = upstream_sock.recv_from(&mut rx) {
+                        let Some(pkt) = rx.get(..n) else {
+                            continue;
+                        };
+                        let ParseOutcome::Query(pq) = parse_query(pkt) else {
+                            continue;
+                        };
+                        let first_label = pq.qname.label(0).unwrap_or(&[]);
+                        if first_label.starts_with(b"slow-") {
+                            mock_slow.fetch_add(1, Ordering::Relaxed);
+                            // Intentionally drop (blackhole) to keep this query in-flight!
+                            continue;
+                        }
+                        if let Some(mut rb) =
+                            ResponseBuilder::new(&mut tx, &pq, Transport::Udp, 1232, false, true)
+                        {
+                            let _ = rb.add_answer_a(60, Ipv4Addr::new(198, 51, 100, 88));
+                            let len = rb.finish();
+                            if let Some(out) = tx.get(..len) {
+                                drop(upstream_sock.send_to(out, peer));
+                            }
+                        }
+                    }
+                }
+            })
+            .expect("spawn slow/fast mock");
+
+        let mut cfg = DnsServerConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
+        cfg.upstreams = vec![upstream_addr];
+        cfg.upstream_timeout = Duration::from_secs(3);
+        let server = DnsServer::start(cfg, Arc::new(DnsCatalog::empty())).expect("start server");
+
+        // Fire 12 distinct slow queries (would completely wedge 4 blocking workers for 9s!).
+        let slow_client = UdpSocket::bind("127.0.0.1:0").expect("bind slow client");
+        for i in 0u16..12u16 {
+            let q = encode_a_query(0x7000 + i, &format!("slow-{i}.ext.svc.example"));
+            slow_client
+                .send_to(&q, server.udp_local_addr())
+                .expect("send slow query");
+        }
+
+        // Wait until all 12 slow queries are actively in-flight at the upstream.
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while slow_seen.load(Ordering::Relaxed) < 12 && Instant::now() < wait_deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            slow_seen.load(Ordering::Relaxed),
+            12,
+            "all 12 slow queries must be simultaneously in-flight in the mux forwarder"
+        );
+
+        // Now send 12 distinct fast queries while all 12 slow queries are stuck in-flight!
+        let fast_start = Instant::now();
+        for i in 0u16..12u16 {
+            let cid = 0x7100 + i;
+            let q = encode_a_query(cid, &format!("fast-{i}.ext.svc.example"));
+            let resp = udp_query_roundtrip(server.udp_local_addr(), &q);
+            let hdr = DnsHeader::parse(&resp).expect("fast resp header");
+            assert_eq!(hdr.id, cid);
+            assert_eq!(hdr.rcode_low4(), Rcode::NOERROR);
+            assert_eq!(hdr.ancount, 1);
+        }
+        let fast_elapsed = fast_start.elapsed();
+        assert!(
+            fast_elapsed < Duration::from_secs(1),
+            "12 fast queries stalled behind 12 slow in-flight queries (took {fast_elapsed:?})"
+        );
+
+        // Shutdown must also wake `poll(2)` immediately with 12 slow queries still in-flight!
+        let shut_start = Instant::now();
+        server.shutdown();
+        let shut_elapsed = shut_start.elapsed();
+        assert!(
+            shut_elapsed < Duration::from_millis(500),
+            "shutdown stalled with 12 in-flight mux queries (took {shut_elapsed:?})"
+        );
+
+        stop_mock.store(true, Ordering::Release);
+        drop(mock_thread.join());
+    }
+
+    #[test]
+    fn multiplexed_forwarder_fails_over_from_timed_out_upstream_to_secondary() {
+        let dead_upstream = UdpSocket::bind("127.0.0.1:0").expect("bind dead upstream");
+        let dead_addr = dead_upstream.local_addr().expect("dead addr");
+
+        let live_upstream = UdpSocket::bind("127.0.0.1:0").expect("bind live upstream");
+        live_upstream
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("set live timeout");
+        let live_addr = live_upstream.local_addr().expect("live addr");
+        let stop_mock = Arc::new(AtomicBool::new(false));
+        let mock_stop = Arc::clone(&stop_mock);
+        let mock_thread = thread::Builder::new()
+            .name("mock-failover-upstream".to_owned())
+            .stack_size(WORKER_THREAD_STACK_BYTES)
+            .spawn(move || {
+                let mut rx = [0u8; 2048];
+                let mut tx = [0u8; 2048];
+                while !mock_stop.load(Ordering::Acquire) {
+                    if let Ok((n, peer)) = live_upstream.recv_from(&mut rx) {
+                        if let Some(pkt) = rx.get(..n) {
+                            if let ParseOutcome::Query(pq) = parse_query(pkt) {
+                                if let Some(mut rb) = ResponseBuilder::new(
+                                    &mut tx,
+                                    &pq,
+                                    Transport::Udp,
+                                    1232,
+                                    false,
+                                    true,
+                                ) {
+                                    let _ = rb.add_answer_a(45, Ipv4Addr::new(203, 0, 113, 99));
+                                    let len = rb.finish();
+                                    if let Some(out) = tx.get(..len) {
+                                        drop(live_upstream.send_to(out, peer));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .expect("spawn failover mock");
+
+        let mut cfg = DnsServerConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
+        cfg.upstreams = vec![dead_addr, live_addr];
+        cfg.upstream_timeout = Duration::from_millis(150);
+        let server = DnsServer::start(cfg, Arc::new(DnsCatalog::empty())).expect("start server");
+
+        let q = encode_a_query(0x9999, "failover.ext.svc.example");
+        let resp = udp_query_roundtrip(server.udp_local_addr(), &q);
+        let hdr = DnsHeader::parse(&resp).expect("failover resp header");
+        assert_eq!(hdr.id, 0x9999);
+        assert_eq!(hdr.rcode_low4(), Rcode::NOERROR);
+        assert_eq!(hdr.ancount, 1);
+
+        drop(dead_upstream);
+        server.shutdown();
+        stop_mock.store(true, Ordering::Release);
+        drop(mock_thread.join());
     }
 }

@@ -139,6 +139,10 @@ Options:
   --no-proxy                   Disable in-process rk-proxy nftables service proxy
   --no-coredns                 Do not create the built-in CoreDNS add-on (kube-system/coredns
                                + Service kube-dns at --cluster-dns), e.g. to deploy your own DNS
+  --dns-mode <MODE>            Cluster DNS mode: coredns (default) or in-process (zero-alloc
+                               rk-dns-wire server fed by shared Service/EndpointSlice informers)
+  --in-process-dns-bind <ADDR> UDP/TCP bind address for --dns-mode=in-process (default:
+                               <cluster-dns>:53)
   --proxy-mode <MODE>          rk-proxy dataplane: nftables (default) or hybrid (cgroup
                                socket-LB fast path over nftables; falls back to nftables
                                when BPF is unavailable)
@@ -700,6 +704,13 @@ fn apply_extra_flag(
         "--event-ttl" => Some(parse_duration(flag, value).map(|d| {
             cfg.event_ttl = d;
         })),
+        "--dns-mode" => Some(crate::dns::DnsMode::parse(value).map(|m| cfg.dns_mode = m)),
+        "--in-process-dns-bind" => Some(
+            value
+                .parse::<SocketAddr>()
+                .map(|addr| cfg.in_process_dns_bind = Some(addr))
+                .map_err(|e| err_config(format!("invalid --in-process-dns-bind {value:?}: {e}"))),
+        ),
         "--proxy-mode" => Some(
             rk_proxy::ProxyMode::parse(value)
                 .map(|m| cfg.proxy_mode = m)

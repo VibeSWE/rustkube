@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rk_api_core::{ConfigMap, Namespace};
-use rk_client_api::{CreateOptions, RkClient, UpdateOptions};
+use rk_client_api::{CreateOptions, RkClient};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
     WriteSink,
@@ -140,15 +140,21 @@ where
             Some(cm) => {
                 // Upstream repair: replace `data` with exactly `{ca.crt}` and
                 // leave every other field — including `binaryData` — intact.
-                let mut cm = (*cm).clone().into_inner();
-                cm.data = Some(self.desired_data());
-                cm.metadata
+                // Upstream root-ca-cert-publisher RBAC grants `update` without `patch`.
+                let mut updated = (*cm).clone().into_inner();
+                updated.data = Some(self.desired_data());
+                updated
+                    .metadata
                     .annotations
                     .get_or_insert_with(BTreeMap::new)
                     .insert(DESCRIPTION_ANNOTATION.to_owned(), DESCRIPTION.to_owned());
                 self.ctx
                     .sink
-                    .update_typed(&self.ctx.request, &Kube::new(cm), &UpdateOptions::default())
+                    .update_typed(
+                        &self.ctx.request,
+                        &Kube::new(updated),
+                        &rk_client_api::UpdateOptions::default(),
+                    )
                     .await
                     .map(|_| ())
             }

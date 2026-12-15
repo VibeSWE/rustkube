@@ -161,6 +161,48 @@ impl<T> ChunkedBucket<T> {
             .flat_map(|chunk| Arc::unwrap_or_clone(chunk).into_iter())
     }
 
+    /// Looks up the mutable value slot stored under `name`, cloning only the
+    /// single chunk holding `name` when shared with older snapshots.
+    pub(crate) fn get_mut(&mut self, name: &str) -> Option<&mut Arc<T>> {
+        let idx = self.chunk_for(name);
+        let pos = search(self.chunks.get(idx)?, name).ok()?;
+        let entry = chunk_mut(self.chunks.get_mut(idx)?, 0).get_mut(pos)?;
+        Some(&mut entry.1)
+    }
+
+    /// Looks up `name` or inserts `default()`, returning the interned key
+    /// handle and a mutable reference to its value slot.
+    pub(crate) fn get_or_insert_with(
+        &mut self,
+        name: &str,
+        default: impl FnOnce() -> Arc<T>,
+    ) -> Option<(Arc<str>, &mut Arc<T>)> {
+        let Some(last) = self.chunks.len().checked_sub(1) else {
+            let key: Arc<str> = Arc::from(name);
+            self.chunks
+                .push(Arc::new(vec![(Arc::clone(&key), default())]));
+            self.len = 1;
+            let entry = chunk_mut(self.chunks.get_mut(0)?, 0).get_mut(0)?;
+            return Some((key, &mut entry.1));
+        };
+        let idx = self.chunk_for(name).min(last);
+        let chunk = self.chunks.get(idx)?;
+        match search(chunk, name) {
+            Ok(pos) => {
+                let entry = chunk_mut(self.chunks.get_mut(idx)?, 0).get_mut(pos)?;
+                Some((Arc::clone(&entry.0), &mut entry.1))
+            }
+            Err(pos) => {
+                let at_end = idx == last && pos == chunk.len();
+                let key: Arc<str> = Arc::from(name);
+                let (new_idx, new_pos) =
+                    self.insert_new(idx, pos, at_end, (Arc::clone(&key), default()))?;
+                let entry = chunk_mut(self.chunks.get_mut(new_idx)?, 0).get_mut(new_pos)?;
+                Some((key, &mut entry.1))
+            }
+        }
+    }
+
     /// Inserts or replaces `name -> obj`, returning the replaced object.
     ///
     /// Like `BTreeMap::insert`, replacing an existing entry keeps the stored
@@ -180,37 +222,49 @@ impl<T> ChunkedBucket<T> {
             }
             Err(pos) => {
                 let at_end = idx == last && pos == chunk.len();
-                self.insert_new(idx, pos, at_end, (name, obj));
+                let _ = self.insert_new(idx, pos, at_end, (name, obj));
                 None
             }
         }
     }
 
     /// Places a new entry at `pos` of chunk `idx` (`at_end`: past the last
-    /// stored name), splitting the chunk when it is full.
-    fn insert_new(&mut self, idx: usize, pos: usize, at_end: bool, entry: Entry<T>) {
-        let Some(slot) = self.chunks.get_mut(idx) else {
-            return;
-        };
-        if slot.len() < CHUNK_MAX {
+    /// stored name), splitting the chunk when it is full. Returns the
+    /// `(chunk_idx, entry_pos)` where `entry` was placed.
+    fn insert_new(
+        &mut self,
+        idx: usize,
+        pos: usize,
+        at_end: bool,
+        entry: Entry<T>,
+    ) -> Option<(usize, usize)> {
+        let slot = self.chunks.get_mut(idx)?;
+        let placed = if slot.len() < CHUNK_MAX {
             chunk_mut(slot, 1).insert(pos, entry);
+            (idx, pos)
         } else if at_end {
             // Append past the last name (e.g. a sorted relist build): open a
             // fresh chunk so the full one is neither split nor copied.
             let mut fresh = Vec::with_capacity(CHUNK_MAX);
             fresh.push(entry);
             self.chunks.push(Arc::new(fresh));
+            (self.chunks.len().saturating_sub(1), 0)
         } else {
             let head = chunk_mut(slot, 0);
             let mut tail = head.split_off(SPLIT_AT);
-            if pos <= SPLIT_AT {
+            let placed = if pos <= SPLIT_AT {
                 head.insert(pos, entry);
+                (idx, pos)
             } else {
-                tail.insert(pos.saturating_sub(SPLIT_AT), entry);
-            }
+                let tail_pos = pos.saturating_sub(SPLIT_AT);
+                tail.insert(tail_pos, entry);
+                (idx.saturating_add(1), tail_pos)
+            };
             self.chunks.insert(idx.saturating_add(1), Arc::new(tail));
-        }
+            placed
+        };
         self.len = self.len.saturating_add(1);
+        Some(placed)
     }
 
     /// Removes `name`, returning its object. Only the chunk that held
@@ -261,6 +315,156 @@ impl<T> ChunkedBucket<T> {
         let moved = Arc::unwrap_or_clone(self.chunks.remove(right));
         if let Some(slot) = self.chunks.get_mut(left) {
             chunk_mut(slot, moved.len()).extend(moved);
+        }
+    }
+}
+
+type SetChunk<K> = Vec<K>;
+
+/// Sorted copy-on-write set of `K` stored as `Arc`'d sorted chunks of at most
+/// [`CHUNK_MAX`] items so updates to a shared secondary index bucket copy
+/// O(`CHUNK_MAX`) keys instead of cloning a full `BTreeSet`.
+pub(crate) struct ChunkedSet<K> {
+    chunks: Vec<Arc<SetChunk<K>>>,
+    len: usize,
+}
+
+const _: () = assert!(core::mem::size_of::<ChunkedSet<()>>() <= 32);
+
+impl<K> Default for ChunkedSet<K> {
+    fn default() -> Self {
+        Self {
+            chunks: Vec::new(),
+            len: 0,
+        }
+    }
+}
+
+impl<K> Clone for ChunkedSet<K> {
+    /// Clones the chunk spine only; every chunk stays shared.
+    fn clone(&self) -> Self {
+        Self {
+            chunks: self.chunks.clone(),
+            len: self.len,
+        }
+    }
+}
+
+fn set_chunk_mut<K: Clone>(slot: &mut Arc<SetChunk<K>>, extra: usize) -> &mut SetChunk<K> {
+    if Arc::get_mut(slot).is_none() {
+        let mut owned = Vec::with_capacity(slot.len().saturating_add(extra));
+        owned.extend_from_slice(slot.as_slice());
+        *slot = Arc::new(owned);
+    }
+    Arc::make_mut(slot)
+}
+
+impl<K: Ord + Clone> ChunkedSet<K> {
+    #[inline]
+    fn chunk_for(&self, key: &K) -> usize {
+        self.chunks
+            .partition_point(|chunk| chunk.last().is_some_and(|last| last < key))
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &K> {
+        self.chunks.iter().flat_map(|chunk| chunk.iter())
+    }
+
+    pub(crate) fn insert(&mut self, key: K) -> bool {
+        let Some(last) = self.chunks.len().checked_sub(1) else {
+            self.chunks.push(Arc::new(vec![key]));
+            self.len = 1;
+            return true;
+        };
+        let idx = self.chunk_for(&key).min(last);
+        let Some(chunk) = self.chunks.get(idx) else {
+            return false;
+        };
+        match chunk.binary_search(&key) {
+            Ok(_) => false,
+            Err(pos) => {
+                let at_end = idx == last && pos == chunk.len();
+                let Some(slot) = self.chunks.get_mut(idx) else {
+                    return false;
+                };
+                if slot.len() < CHUNK_MAX {
+                    set_chunk_mut(slot, 1).insert(pos, key);
+                } else if at_end {
+                    let mut fresh = Vec::with_capacity(CHUNK_MAX);
+                    fresh.push(key);
+                    self.chunks.push(Arc::new(fresh));
+                } else {
+                    let head = set_chunk_mut(slot, 0);
+                    let mut tail = head.split_off(SPLIT_AT);
+                    if pos <= SPLIT_AT {
+                        head.insert(pos, key);
+                    } else {
+                        tail.insert(pos.saturating_sub(SPLIT_AT), key);
+                    }
+                    self.chunks.insert(idx.saturating_add(1), Arc::new(tail));
+                }
+                self.len = self.len.saturating_add(1);
+                true
+            }
+        }
+    }
+
+    pub(crate) fn remove(&mut self, key: &K) -> bool {
+        let idx = self.chunk_for(key);
+        let Some(pos) = self.chunks.get(idx).and_then(|c| c.binary_search(key).ok()) else {
+            return false;
+        };
+        let Some(slot) = self.chunks.get_mut(idx) else {
+            return false;
+        };
+        let chunk = set_chunk_mut(slot, 0);
+        let _ = chunk.remove(pos);
+        let remaining = chunk.len();
+        self.len = self.len.saturating_sub(1);
+        if remaining == 0 {
+            drop(self.chunks.remove(idx));
+        } else if remaining < MERGE_BELOW {
+            self.merge_small(idx);
+        }
+        true
+    }
+
+    fn merge_small(&mut self, idx: usize) {
+        let Some(chunk) = self.chunks.get(idx) else {
+            return;
+        };
+        let len = chunk.len();
+        let fits = |chunk: &Arc<Vec<K>>| chunk.len().saturating_add(len) <= CHUNK_MAX;
+        if self.chunks.get(idx.saturating_add(1)).is_some_and(fits) {
+            self.absorb_next(idx);
+            return;
+        }
+        let Some(prev) = idx.checked_sub(1) else {
+            return;
+        };
+        if self.chunks.get(prev).is_some_and(fits) {
+            self.absorb_next(prev);
+        }
+    }
+
+    fn absorb_next(&mut self, left: usize) {
+        let right = left.saturating_add(1);
+        if right >= self.chunks.len() {
+            return;
+        }
+        let moved = Arc::unwrap_or_clone(self.chunks.remove(right));
+        if let Some(slot) = self.chunks.get_mut(left) {
+            set_chunk_mut(slot, moved.len()).extend(moved);
         }
     }
 }
@@ -438,5 +642,68 @@ mod tests {
         assert!(!bucket.contains_key("obj-0100"));
         assert_eq!(snapshot.len(), 4096);
         assert_eq!(bucket.len(), 4095);
+    }
+
+    #[test]
+    fn chunked_set_random_ops_match_btreeset_and_cow_copies_one_chunk() {
+        use std::collections::BTreeSet;
+
+        use super::ChunkedSet;
+
+        let mut rng = Rng(0x5EED_CAFE);
+        let mut set: Arc<ChunkedSet<u64>> = Arc::default();
+        let mut model: BTreeSet<u64> = BTreeSet::new();
+        for n in 0..4000_u32 {
+            let published = Arc::clone(&set);
+            let k = rng.below(600);
+            if rng.below(100) < 35 {
+                let got = Arc::make_mut(&mut set).remove(&k);
+                assert_eq!(got, model.remove(&k));
+            } else {
+                let got = Arc::make_mut(&mut set).insert(k);
+                assert_eq!(got, model.insert(k));
+            }
+            assert_eq!(set.len(), model.len());
+            assert_eq!(set.is_empty(), model.is_empty());
+            assert!(set.iter().copied().eq(model.iter().copied()));
+            drop(published);
+            if n % 500 == 0 {
+                for chunk in &set.chunks {
+                    assert!(!chunk.is_empty());
+                    assert!(chunk.len() <= CHUNK_MAX);
+                }
+            }
+        }
+
+        // Verify CoW copies only 1 chunk on write (even when splitting a full chunk).
+        let mut large: Arc<ChunkedSet<u64>> = Arc::default();
+        for i in 0..2048_u64 {
+            assert!(Arc::make_mut(&mut large).insert(i * 2));
+        }
+        let snap = Arc::clone(&large);
+        assert!(Arc::make_mut(&mut large).insert(1001));
+        assert_eq!(large.chunks.len(), snap.chunks.len() + 1);
+        let shared = snap
+            .chunks
+            .iter()
+            .filter(|sc| large.chunks.iter().any(|lc| Arc::ptr_eq(lc, sc)))
+            .count();
+        assert_eq!(shared, snap.chunks.len() - 1);
+        assert_eq!(snap.len(), 2048);
+        assert_eq!(large.len(), 2049);
+
+        // And a removal in a non-split chunk shares every other chunk at the same index.
+        let snap2 = Arc::clone(&large);
+        assert!(Arc::make_mut(&mut large).remove(&200));
+        assert_eq!(large.chunks.len(), snap2.chunks.len());
+        let shared2 = large
+            .chunks
+            .iter()
+            .zip(&snap2.chunks)
+            .filter(|&(a, b)| Arc::ptr_eq(a, b))
+            .count();
+        assert_eq!(shared2, snap2.chunks.len() - 1);
+        assert_eq!(snap2.len(), 2049);
+        assert_eq!(large.len(), 2048);
     }
 }

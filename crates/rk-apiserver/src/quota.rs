@@ -28,7 +28,8 @@
 //! reconciled both at startup ([`ApiPipeline::reconcile_uninitialized_quotas`])
 //! and on demand before admitting any covered write.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use rk_admission::plugins::resource_quota::{
@@ -42,13 +43,83 @@ use rk_store_api::{BatchOp, ExpectRev, KvEntry, KvStore, Revision, WriteOp};
 use crate::error::{ApiError, ApiResult};
 use crate::kind::ApiKind;
 use crate::pipeline::{
-    ApiPipeline, MAX_RETRIES, decode_stored, encode_stored, put_value, qr, rv_string,
+    ApiPipeline, MAX_RETRIES, WatchedPrefixCache, decode_stored, encode_stored, put_value, qr,
+    rv_string,
 };
 use crate::registry::{self, ResourceId};
 
 /// Per-namespace quota generation fence key prefix (internal range, never
 /// overlaps built-in or CRD prefixes).
 const QUOTA_GEN_PREFIX: &str = "/registry/ranges/resourcequotas/";
+/// All-namespaces `ResourceQuota` storage prefix.
+const QUOTA_ALL_PREFIX: &str = "/registry/resourcequotas/";
+/// Number of independent per-namespace quota lock stripes.
+const QUOTA_LOCK_STRIPES: usize = 64;
+
+/// Striped per-namespace lock table replacing the single global `quota_lock`
+/// so concurrent writes in distinct namespaces do not serialize behind one
+/// another, with zero heap allocation per namespace.
+pub(crate) struct QuotaLocks {
+    stripes: [tokio::sync::Mutex<()>; QUOTA_LOCK_STRIPES],
+}
+
+impl QuotaLocks {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self {
+            stripes: core::array::from_fn(|_| tokio::sync::Mutex::new(())),
+        }
+    }
+
+    pub(crate) fn for_namespace(&self, ns: &str) -> &tokio::sync::Mutex<()> {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in ns.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        let idx = usize::try_from(h).unwrap_or(0) & (QUOTA_LOCK_STRIPES - 1);
+        let [first, ..] = &self.stripes;
+        self.stripes.get(idx).unwrap_or(first)
+    }
+}
+
+/// Watch-backed index of namespaces that currently have at least one
+/// `ResourceQuota` plus the latest `mod_rev` of each namespace's quota
+/// generation fence key.
+#[derive(Debug, Default)]
+pub(crate) struct QuotaNsIndex {
+    has_quota: HashSet<String>,
+    gen_revs: HashMap<String, Revision>,
+}
+
+/// Watch-backed cache of [`QuotaNsIndex`].
+pub(crate) struct QuotaPresenceCache<W> {
+    inner: WatchedPrefixCache<W, QuotaNsIndex>,
+}
+
+impl<W> QuotaPresenceCache<W> {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: WatchedPrefixCache::new(),
+        }
+    }
+}
+
+fn ns_from_quota_key(key: &[u8]) -> Option<&str> {
+    let rest = core::str::from_utf8(key)
+        .ok()?
+        .strip_prefix(QUOTA_ALL_PREFIX)?;
+    let (ns, _) = rest.split_once('/')?;
+    (!ns.is_empty()).then_some(ns)
+}
+
+fn ns_from_gen_key(key: &[u8]) -> Option<&str> {
+    let ns = core::str::from_utf8(key)
+        .ok()?
+        .strip_prefix(QUOTA_GEN_PREFIX)?;
+    (!ns.is_empty()).then_some(ns)
+}
 
 fn quota_gen_key(ns: &str) -> String {
     format!("{QUOTA_GEN_PREFIX}{ns}")
@@ -282,6 +353,41 @@ impl<S: KvStore> ApiPipeline<S> {
         self.quota_charge_raw(r, group, resource, new, old).await
     }
 
+    /// Returns the watch-backed [`QuotaNsIndex`], reloading from storage only
+    /// when a `ResourceQuota` or quota generation key changed since the last
+    /// check. Falls back to `None` if the store refuses prefix subscription.
+    async fn quota_presence_index(&self) -> ApiResult<Option<Arc<QuotaNsIndex>>> {
+        if let Some(hit) = self.quota_cache.inner.get_if_fresh(&*self.store) {
+            return Ok(Some(hit));
+        }
+        let (quota_entries, rev) = self
+            .list_entries(QUOTA_ALL_PREFIX, None)
+            .await
+            .map_err(|e| ApiError::store(qr::<ResourceQuota>(), "", &e))?;
+        let (gen_entries, _) = self
+            .list_entries(QUOTA_GEN_PREFIX, Some(rev))
+            .await
+            .map_err(|e| ApiError::store(qr::<ResourceQuota>(), "", &e))?;
+        let mut idx = QuotaNsIndex::default();
+        for e in &quota_entries {
+            if let Some(ns) = ns_from_quota_key(&e.key) {
+                idx.has_quota.insert(ns.to_owned());
+            }
+        }
+        for e in &gen_entries {
+            if let Some(ns) = ns_from_gen_key(&e.key) {
+                idx.gen_revs.insert(ns.to_owned(), e.mod_rev);
+            }
+        }
+        let arc = Arc::new(idx);
+        let prefixes: [&[u8]; 2] = [QUOTA_ALL_PREFIX.as_bytes(), QUOTA_GEN_PREFIX.as_bytes()];
+        if let Ok(cursor) = self.store.subscribe_prefixes(&prefixes, rev) {
+            self.quota_cache.inner.set(cursor, Arc::clone(&arc));
+        }
+        Ok(Some(arc))
+    }
+
+    #[allow(clippy::too_many_lines)]
     async fn quota_charge_raw(
         &self,
         r: &ChargeReq<'_>,
@@ -317,7 +423,41 @@ impl<S: KvStore> ApiPipeline<S> {
                 return Ok(none);
             }
         }
-        let (quotas, gen_expect) = self.quota_entries_and_gen(r.ns).await?;
+        // Fast path: check watch-backed quota presence cache without scanning
+        // storage. When `r.ns` has 0 active quotas (the common case), skip the
+        // per-namespace lock and return only the linearizable generation-key
+        // fence so a concurrent `ResourceQuota` install still conflicts & retries.
+        if !r.bump_gen {
+            if let Some(idx) = self.quota_presence_index().await? {
+                if !idx.has_quota.contains(r.ns) {
+                    if r.dry_run {
+                        return Ok(QuotaCharge::none());
+                    }
+                    let gen_expect = idx
+                        .gen_revs
+                        .get(r.ns)
+                        .copied()
+                        .map_or(ExpectRev::Absent, ExpectRev::Exact);
+                    return Ok(QuotaCharge {
+                        ops: vec![BatchOp::check(
+                            Bytes::copy_from_slice(quota_gen_key(r.ns).as_bytes()),
+                            gen_expect,
+                        )],
+                        recount_after: false,
+                        _guard: None,
+                    });
+                }
+            }
+        }
+        // Read the namespace's quotas BEFORE acquiring the per-namespace lock
+        // stripe (so an awaited storage list never holds the lock across a
+        // concurrent recount). Once the lock is acquired, reuse the fetched
+        // snapshot with zero second scan whenever no concurrent write advanced
+        // the store revision.
+        let read_rev_before = self.store.current_revision();
+        let (mut quotas, mut gen_expect, mut objs) =
+            Box::pin(self.prepare_quotas_for_charge(r)).await?;
+        let read_rev_after = self.store.current_revision();
         if quotas.is_empty() && !r.bump_gen {
             if r.dry_run {
                 return Ok(QuotaCharge::none());
@@ -331,8 +471,24 @@ impl<S: KvStore> ApiPipeline<S> {
                 _guard: None,
             });
         }
-        let guard = self.quota_lock.lock().await;
-        let (quotas, gen_expect, objs) = Box::pin(self.prepare_quotas_for_charge(r)).await?;
+        let guard = self.quota_locks.for_namespace(r.ns).lock().await;
+        if self.store.current_revision() != read_rev_after || read_rev_after != read_rev_before {
+            (quotas, gen_expect, objs) = Box::pin(self.prepare_quotas_for_charge(r)).await?;
+            if quotas.is_empty() && !r.bump_gen {
+                drop(guard);
+                if r.dry_run {
+                    return Ok(QuotaCharge::none());
+                }
+                return Ok(QuotaCharge {
+                    ops: vec![BatchOp::check(
+                        Bytes::copy_from_slice(quota_gen_key(r.ns).as_bytes()),
+                        gen_expect,
+                    )],
+                    recount_after: false,
+                    _guard: None,
+                });
+            }
+        }
         // Astra R4 P1 (Rule 3): the charge is evaluated at a clock sampled
         // only AFTER the fenced quota state was read. Every recount
         // reflected in that state (a deadline-expired terminating Pod
@@ -464,7 +620,7 @@ impl<S: KvStore> ApiPipeline<S> {
         if !needed || !self.quota_enabled() || ns.is_empty() {
             return;
         }
-        let _guard = self.quota_lock.lock().await;
+        let _guard = self.quota_locks.for_namespace(ns).lock().await;
         for _ in 0..MAX_RETRIES {
             match Box::pin(self.recount_quota_usage_once(ns)).await {
                 Ok(false) => {}
@@ -516,7 +672,7 @@ impl<S: KvStore> ApiPipeline<S> {
         ns: &str,
         key: &str,
     ) -> ApiResult<Option<ResourceQuota>> {
-        let _guard = self.quota_lock.lock().await;
+        let _guard = self.quota_locks.for_namespace(ns).lock().await;
         self.reconcile_quota_by_key_locked(ns, key).await
     }
 

@@ -179,6 +179,19 @@ impl DeletionReport {
             && self.content_errors.is_empty()
             && self.remaining_resources.is_empty()
     }
+
+    fn merge(&mut self, other: Self) {
+        if self.discovery_error.is_none() {
+            self.discovery_error = other.discovery_error;
+        }
+        self.content_errors.extend(other.content_errors);
+        for (k, v) in other.remaining_resources {
+            *self.remaining_resources.entry(k).or_insert(0) += v;
+        }
+        for (k, v) in other.remaining_finalizers {
+            *self.remaining_finalizers.entry(k).or_insert(0) += v;
+        }
+    }
 }
 
 fn is_pods(info: &ResourceInfo) -> bool {
@@ -607,6 +620,7 @@ where
             propagation_policy: Some(self.propagation.clone()),
             ..DeleteOptions::default()
         };
+        let mut to_delete = Vec::new();
         for raw in &items {
             let meta = match decode_object_meta(&raw.body) {
                 Ok(m) => m,
@@ -620,28 +634,43 @@ where
             if meta.deletion_timestamp.is_some() {
                 continue;
             }
-            let mut opts = opts_base.clone();
-            opts.preconditions = Some(Box::new(Preconditions {
-                uid: Some(meta.uid.clone()),
-                resource_version: None,
-            }));
-            let target = ObjectRef::namespaced(info.gvr.clone(), ns, meta.name.clone());
-            match self
-                .ctx
-                .sink
-                .delete(&self.ctx.request, &target, &opts)
-                .await
-            {
-                Ok(_) => {}
-                Err(e) if is_not_found(&e) || is_conflict(&e) => {}
-                Err(e) => report.content_errors.push(format!(
-                    "{} {}/{}: {}",
-                    group_resource(info),
-                    ns,
-                    meta.name,
-                    e.message()
-                )),
-            }
+            to_delete.push(meta);
+        }
+        if !to_delete.is_empty() {
+            const MAX_ITEM_DELETES: usize = 16;
+            let mut errs: Vec<(usize, String)> = Vec::new();
+            let gr = group_resource(info);
+            crate::replicaset::run_bounded(
+                to_delete.into_iter().enumerate().map(|(idx, meta)| {
+                    let mut opts = opts_base.clone();
+                    opts.preconditions = Some(Box::new(Preconditions {
+                        uid: Some(meta.uid),
+                        resource_version: None,
+                    }));
+                    let name = meta.name;
+                    let target = ObjectRef::namespaced(info.gvr.clone(), ns, name.clone());
+                    let gr = gr.clone();
+                    async move {
+                        let res = self
+                            .ctx
+                            .sink
+                            .delete(&self.ctx.request, &target, &opts)
+                            .await;
+                        (idx, name, gr, res)
+                    }
+                }),
+                MAX_ITEM_DELETES,
+                |(idx, name, gr, res)| match res {
+                    Ok(_) => {}
+                    Err(e) if is_not_found(&e) || is_conflict(&e) => {}
+                    Err(e) => errs.push((idx, format!("{gr} {ns}/{name}: {}", e.message()))),
+                },
+            )
+            .await;
+            errs.sort_unstable_by_key(|(idx, _)| *idx);
+            report
+                .content_errors
+                .extend(errs.into_iter().map(|(_, msg)| msg));
         }
         DeletePass::Listed
     }
@@ -722,12 +751,43 @@ where
         if !report.remaining_resources.is_empty() || !report.content_errors.is_empty() {
             return report;
         }
+        const MAX_RESOURCE_PASSES: usize = 8;
+        let mut delete_results: Vec<(usize, DeletePass, DeletionReport)> =
+            Vec::with_capacity(rest.len());
+        crate::replicaset::run_bounded(
+            rest.iter().enumerate().map(|(idx, info)| async move {
+                let mut sub = DeletionReport::default();
+                let pass = self.delete_resource(info, ns, &mut sub).await;
+                (idx, pass, sub)
+            }),
+            MAX_RESOURCE_PASSES,
+            |res| delete_results.push(res),
+        )
+        .await;
+        delete_results.sort_unstable_by_key(|(idx, _, _)| *idx);
         let mut passes = Vec::with_capacity(rest.len());
-        for info in &rest {
-            passes.push(self.delete_resource(info, ns, &mut report).await);
+        for (_, pass, sub) in delete_results {
+            passes.push(pass);
+            report.merge(sub);
         }
-        for (info, pass) in rest.iter().zip(passes) {
-            self.estimate_remaining(info, ns, pass, &mut report).await;
+
+        let mut estimate_results: Vec<(usize, DeletionReport)> = Vec::with_capacity(rest.len());
+        crate::replicaset::run_bounded(
+            rest.iter()
+                .zip(passes)
+                .enumerate()
+                .map(|(idx, (info, pass))| async move {
+                    let mut sub = DeletionReport::default();
+                    self.estimate_remaining(info, ns, pass, &mut sub).await;
+                    (idx, sub)
+                }),
+            MAX_RESOURCE_PASSES,
+            |res| estimate_results.push(res),
+        )
+        .await;
+        estimate_results.sort_unstable_by_key(|(idx, _)| *idx);
+        for (_, sub) in estimate_results {
+            report.merge(sub);
         }
         report
     }
@@ -742,16 +802,14 @@ where
         }
         let mut updated = ns.clone();
         updated.status = status;
-        let obj = Kube::new(updated.clone());
-        match self
+        let obj = Kube::new(updated);
+        // Upstream namespace-controller bootstrap RBAC grants `update` without `patch`.
+        let written = self
             .ctx
             .sink
             .update_status(&self.ctx.request, &obj, &UpdateOptions::default())
-            .await
-        {
-            Ok(_) => Ok(updated),
-            Err(e) => Err(e),
-        }
+            .await?;
+        Ok(written.into_inner())
     }
 
     async fn finalize(&self, ns: &Namespace) -> Result<(), ControllerError> {

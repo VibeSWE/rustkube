@@ -126,7 +126,8 @@ pub use pipeline::{
 };
 pub use registry::{ResourceDef, ResourceId};
 pub use rest::{
-    PreBodyDecision, RawItem, RawList, RestReply, RestRequest, RestResponse, RestWatch, WatchOut,
+    PreAuthToken, PreBodyDecision, RawItem, RawList, RestReply, RestRequest, RestResponse,
+    RestWatch, WatchOut,
 };
 pub use server::{
     ApiServer, ObservedImpersonation, ObservedRequest, ObservedUpgrade, RequestObserver,

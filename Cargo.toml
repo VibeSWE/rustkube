@@ -507,6 +507,37 @@ opt-level = 3
 [profile.release.package.rk-dns-wire]
 opt-level = 3
 
+# CPU-hot third-party compression, hashing, TLS/crypto, and HTTP/2 dependencies.
+[profile.release.package.zstd]
+opt-level = 3
+
+[profile.release.package.zstd-safe]
+opt-level = 3
+
+[profile.release.package.zstd-sys]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.crc32fast]
+opt-level = 3
+
+[profile.release.package.ring]
+opt-level = 3
+
+[profile.release.package.rustls]
+opt-level = 3
+
+[profile.release.package.h2]
+opt-level = 3
+
+[profile.release.package.hyper]
+opt-level = 3
+
 # Fast gate build (`cargo build --profile gate`, binary in target/gate/; `RK_COLAB_PROFILE=gate`
 # in tools/colab-offload/rk-colab-job). For intermediate VM gates ONLY: the binary-size gate,
 # shadow/HA soaks, conformance-70/100, the cutover rehearsal and the cutover require the full

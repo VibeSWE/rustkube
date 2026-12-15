@@ -43,9 +43,9 @@ use crate::patch::{
 };
 use crate::resource::Kube;
 use crate::util::{
-    ClaimDecision, ControllerContext, classify_claim, client_err, compute_hash, controller_ref,
-    is_already_exists, is_conflict, is_not_found, new_controller_ref, object_ref, selector_matches,
-    time_add_secs,
+    ClaimDecision, ControllerContext, claim_candidates, classify_claim, client_err, compute_hash,
+    controller_ref, ensure_owner_uid_index, is_already_exists, is_conflict, is_not_found,
+    list_namespace_by_owner_uid, new_controller_ref, object_ref, selector_matches, time_add_secs,
 };
 
 type DObj = Kube<Deployment>;
@@ -235,6 +235,8 @@ where
         rs_informer: &SharedIndexInformer<RsObj>,
         pod_informer: &SharedIndexInformer<PodObj>,
     ) -> Self {
+        ensure_owner_uid_index(rs_informer);
+        ensure_owner_uid_index(pod_informer);
         Self {
             ctx,
             d_lister: d_informer.lister(),
@@ -349,7 +351,12 @@ where
         let selector = d.spec.selector.as_deref();
         let mut out = Vec::new();
         let mut checked = false;
-        for rs in self.rs_lister.list_namespace(&d.metadata.namespace) {
+        for rs in claim_candidates(
+            &self.rs_lister,
+            &d.metadata.namespace,
+            &d.metadata.uid,
+            selector,
+        ) {
             let matches = selector_matches(selector, rs.metadata.labels_or_empty());
             match classify_claim(&d.metadata, &rs.metadata, matches) {
                 ClaimDecision::Owned => out.push(rs),
@@ -1153,11 +1160,12 @@ where
             .filter(|r| new_rs.is_none_or(|n| !same_rs(r, n) && r.metadata.uid != n.metadata.uid))
             .map(|r| r.metadata.uid.as_str())
             .collect();
-        self.pod_lister
-            .list_namespace(&d.metadata.namespace)
-            .iter()
-            .filter(|p| controller_ref(&p.metadata).is_some_and(|c| uids.contains(&c.uid.as_str())))
-            .any(|p| !crate::util::is_pod_terminal(p))
+        uids.iter().any(|uid| {
+            list_namespace_by_owner_uid(&self.pod_lister, &d.metadata.namespace, uid)
+                .iter()
+                .filter(|p| controller_ref(&p.metadata).is_some_and(|c| c.uid == *uid))
+                .any(|p| !crate::util::is_pod_terminal(p))
+        })
     }
 
     /// Upstream `rolloutRecreate`.

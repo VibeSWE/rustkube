@@ -18,13 +18,17 @@ use rk_apiserver::{
     CompactionStats, LoopbackClient, PeriodicCompactor, PipelineConfig, StorageCommit,
 };
 use rk_client_api::{
-    GetOptions, NamespaceScope, RequestContext, RkClient, USER_AGENT_KUBE_CONTROLLER_MANAGER,
+    GetOptions, Identity, NamespaceScope, RequestContext, RkClient,
+    USER_AGENT_KUBE_CONTROLLER_MANAGER,
 };
 use rk_cni::{CniRuntime, CniRuntimeConfig};
 use rk_controller_manager::{ControllerManager, ControllerManagerConfig, ManagerHandle};
-use rk_informer::{ShutdownController, ShutdownSignal};
+use rk_informer::{
+    FactoryHandle, InformerConfig, SharedIndexInformer, SharedInformerFactory, ShutdownController,
+    ShutdownSignal,
+};
 use rk_kubelet::adapters::{CniNetwork, OciImageService};
-use rk_kubelet::api::NodeObj;
+use rk_kubelet::api::{NodeObj, ServiceObj};
 use rk_kubelet::clock::SystemClock;
 use rk_kubelet::fake::{FakeImages, FakeNetwork, FakeRuntime, FakeVolumes};
 use rk_kubelet::runtime::DEFAULT_RUN_DIR;
@@ -199,6 +203,10 @@ where
         self.fake.as_ref()
     }
 
+    fn service_informer(&self) -> Option<SharedIndexInformer<ServiceObj>> {
+        self.kubelet.service_informer()
+    }
+
     /// Returns `true` only when THIS kubelet process currently observes healthy
     /// runtime & network AND has committed at least one fresh `nodes/status`
     /// update reporting Ready=True (preventing stale persisted `Ready=True` from
@@ -369,12 +377,44 @@ where
     /// Degraded-boot background bringup (cancel + task returning its spawned
     /// tasks and the add-ons it started).
     bringup: Option<(ShutdownController, JoinHandle<BringupOutput<S>>)>,
+    /// Shared `Service` (and optional `EndpointSlice`) informer factory shared
+    /// across the in-process kubelet and optional `rk-dns-wire` server.
+    shared_service_informers: Option<SharedServiceInformerGuard<S>>,
+    /// Optional in-process `rk-dns-wire` cluster DNS server (`--dns-mode=in-process`).
+    #[cfg(unix)]
+    in_process_dns: Option<crate::dns::InProcessDnsHandle>,
     /// Live per-component health tracker (`scheduler`, `controller-manager`, `etcd-0`).
     component_health: Arc<ComponentHealthTracker>,
 }
 
 /// What a degraded-boot bringup hands back to [`ServerHandle::shutdown`].
-type BringupOutput<S> = (Vec<JoinHandle<()>>, Addons<S>);
+struct BringupOutput<S>
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    tasks: Vec<JoinHandle<()>>,
+    addons: Addons<S>,
+    shared_service_informers: Option<SharedServiceInformerGuard<S>>,
+    #[cfg(unix)]
+    in_process_dns: Option<crate::dns::InProcessDnsHandle>,
+}
+
+impl<S> BringupOutput<S>
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    fn empty(tasks: Vec<JoinHandle<()>>, addons: Addons<S>) -> Self {
+        Self {
+            tasks,
+            addons,
+            shared_service_informers: None,
+            #[cfg(unix)]
+            in_process_dns: None,
+        }
+    }
+}
 
 impl<S: ControlPlaneStore> core::fmt::Debug for ServerHandle<S>
 where
@@ -1233,7 +1273,7 @@ where
             // The node controller has not run yet: no podCIDR claim (an
             // existing default CNI config is reused, none is written).
             Some(setup) => {
-                match build_kubelet(&config, loopback.clone(), setup, &local_csi, None) {
+                match build_kubelet(&config, loopback.clone(), setup, &local_csi, None, None) {
                     Ok((k, endpoint)) => (Some(Arc::new(k)), Some(endpoint)),
                     Err(e) => {
                         cleanup_bg_and_listeners(
@@ -1307,6 +1347,9 @@ where
             addons: Addons::none(),
             local_csi,
             bringup: Some((bringup_ctl, bringup)),
+            shared_service_informers: None,
+            #[cfg(unix)]
+            in_process_dns: None,
             component_health,
         });
     }
@@ -1448,6 +1491,83 @@ where
         component_health.attach_controller_manager(addons.controller_liveness());
     }
 
+    // 8c. Start one shared Service (+ optional EndpointSlice) informer factory
+    //     for the in-process kubelet and optional in-process `rk-dns-wire` DNS
+    //     server so `Kubelet` reuses the shared Service cache without spawning
+    //     a duplicate Service watch or issuing per-container Service LISTs.
+    let want_in_process_dns = config.dns_mode == crate::dns::DnsMode::InProcess;
+    let shared_svc = if kubelet_setup.is_some() || want_in_process_dns {
+        match start_shared_service_informers(&config, &loopback, want_in_process_dns) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                let _teardown = Box::pin(addons.stop()).await;
+                cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store)
+                    .await;
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
+    let (shared_svc_for_kubelet, shared_eps_for_dns, shared_service_informers) = match shared_svc {
+        Some(s) => (Some(s.service), s.endpointslices, Some(s.handle)),
+        None => (None, None, None),
+    };
+    #[cfg(not(unix))]
+    let _ = &shared_eps_for_dns;
+    #[cfg(unix)]
+    let in_process_dns = if want_in_process_dns {
+        let bind_addr = config.effective_in_process_dns_bind();
+        let (Some(svc_inf), Some(eps_inf), Some(guard)) = (
+            shared_svc_for_kubelet.clone(),
+            shared_eps_for_dns,
+            shared_service_informers.as_ref(),
+        ) else {
+            if let Some(h) = shared_service_informers {
+                h.shutdown_and_join().await;
+            }
+            let _teardown = Box::pin(addons.stop()).await;
+            cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store).await;
+            return Err(err_server(
+                "shared service/endpointslice informers missing for in-process DNS",
+            ));
+        };
+        match crate::dns::start_in_process_dns(
+            bind_addr,
+            config.node_ip,
+            config.cluster_domain.clone(),
+            Some(config.resolv_conf.as_path()),
+            svc_inf,
+            eps_inf,
+            &guard.handle,
+            config.startup_timeout,
+            &mut shutdown,
+            bg_shutdown.signal(),
+        )
+        .await
+        {
+            Ok(h) => {
+                log::info(
+                    "in-process-dns",
+                    "started",
+                    format!("udp={}", h.udp_local_addr()),
+                );
+                Some(h)
+            }
+            Err(e) => {
+                if let Some(h) = shared_service_informers {
+                    h.shutdown_and_join().await;
+                }
+                let _teardown = Box::pin(addons.stop()).await;
+                cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store)
+                    .await;
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
+
     // 9–10. Start in-process kubelet over authenticated Loopback and wait
     //       for Node Ready=True (skipped when `--disable-agent` is set).
     let (kubelet, kubelet_endpoint) = match kubelet_setup {
@@ -1479,6 +1599,13 @@ where
                     config.pod_cidr,
                     config.node_name
                 ));
+                #[cfg(unix)]
+                if let Some(dns) = in_process_dns {
+                    dns.shutdown().await;
+                }
+                if let Some(h) = shared_service_informers {
+                    h.shutdown_and_join().await;
+                }
                 let _teardown = Box::pin(addons.stop()).await;
                 cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store)
                     .await;
@@ -1490,6 +1617,7 @@ where
                 setup,
                 &local_csi,
                 local_pod_cidr.as_deref(),
+                shared_svc_for_kubelet,
             ) {
                 Ok(v) => v,
                 Err(e) => {
@@ -1502,6 +1630,13 @@ where
                             log::quote_value(&e.to_string())
                         ),
                     );
+                    #[cfg(unix)]
+                    if let Some(dns) = in_process_dns {
+                        dns.shutdown().await;
+                    }
+                    if let Some(h) = shared_service_informers {
+                        h.shutdown_and_join().await;
+                    }
                     let _teardown = Box::pin(addons.stop()).await;
                     cleanup_bg_and_listeners(
                         bg_shutdown,
@@ -1530,6 +1665,13 @@ where
                 );
                 kubelet_endpoint.shutdown().await;
                 let _stopped = kubelet.stop(owns_runtime).await;
+                #[cfg(unix)]
+                if let Some(dns) = in_process_dns {
+                    dns.shutdown().await;
+                }
+                if let Some(h) = shared_service_informers {
+                    h.shutdown_and_join().await;
+                }
                 let _teardown = Box::pin(addons.stop()).await;
                 cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store)
                     .await;
@@ -1582,6 +1724,13 @@ where
                 );
                 kubelet_endpoint.shutdown().await;
                 let _stopped = kubelet.stop(owns_runtime).await;
+                #[cfg(unix)]
+                if let Some(dns) = in_process_dns {
+                    dns.shutdown().await;
+                }
+                if let Some(h) = shared_service_informers {
+                    h.shutdown_and_join().await;
+                }
                 let _teardown = Box::pin(addons.stop()).await;
                 cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store)
                     .await;
@@ -1614,6 +1763,13 @@ where
         }
         if let Some(k) = kubelet {
             let _stopped = k.stop(owns_runtime).await;
+        }
+        #[cfg(unix)]
+        if let Some(dns) = in_process_dns {
+            dns.shutdown().await;
+        }
+        if let Some(h) = shared_service_informers {
+            h.shutdown_and_join().await;
         }
         let _teardown = Box::pin(addons.stop()).await;
         cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store).await;
@@ -1655,6 +1811,9 @@ where
         addons,
         local_csi,
         bringup: None,
+        shared_service_informers,
+        #[cfg(unix)]
+        in_process_dns,
         component_health,
     })
 }
@@ -1848,6 +2007,25 @@ where
             .and_then(KubeletInstance::fake_handles)
     }
 
+    /// Shared `v1/Service` informer injected into the in-process kubelet (when
+    /// the local agent is enabled).
+    #[must_use]
+    pub fn kubelet_service_informer(&self) -> Option<SharedIndexInformer<ServiceObj>> {
+        self.kubelet
+            .as_deref()
+            .and_then(KubeletInstance::service_informer)
+    }
+
+    /// Bound UDP socket address of the in-process `rk-dns-wire` cluster DNS
+    /// server when started with `--dns-mode=in-process`.
+    #[cfg(unix)]
+    #[must_use]
+    pub fn in_process_dns_addr(&self) -> Option<SocketAddr> {
+        self.in_process_dns
+            .as_ref()
+            .map(crate::dns::InProcessDnsHandle::udp_local_addr)
+    }
+
     /// Coordinated graceful shutdown: enters the TERMINAL `SHUTTING_DOWN`
     /// readiness state FIRST (`/readyz` `503` forever: a degraded bringup that
     /// finishes concurrently can no longer flip it back to `200`), hands Raft
@@ -1886,12 +2064,19 @@ where
             step_down_ha_leader(ha).await;
         }
 
-        // 0. Cancel any degraded-boot bringup and adopt the tasks it spawned.
+        // 0. Cancel any degraded-boot bringup and adopt the tasks/handles it spawned.
         if let Some((ctl, task)) = self.bringup.take() {
             ctl.shutdown();
-            if let Ok((spawned, addons)) = task.await {
-                self.bg_tasks.extend(spawned);
-                self.addons = addons;
+            if let Ok(out) = task.await {
+                self.bg_tasks.extend(out.tasks);
+                self.addons = out.addons;
+                if self.shared_service_informers.is_none() {
+                    self.shared_service_informers = out.shared_service_informers;
+                }
+                #[cfg(unix)]
+                if self.in_process_dns.is_none() {
+                    self.in_process_dns = out.in_process_dns;
+                }
             }
         }
 
@@ -1930,8 +2115,17 @@ where
             None => Ok(()),
         };
 
-        // 3. Stop the add-ons (controller manager; rk-proxy + removal of its
-        //    owned nftables table), then scheduler and in-process controllers.
+        // 3. Stop the in-process DNS server (if enabled) and shared Service
+        //    informers, then add-ons (controller manager; rk-proxy + removal of
+        //    its owned nftables table), then scheduler and in-process controllers.
+        #[cfg(unix)]
+        if let Some(dns) = self.in_process_dns.take() {
+            dns.shutdown().await;
+            log::info("in-process-dns", "stopped", "");
+        }
+        if let Some(handle) = self.shared_service_informers.take() {
+            handle.shutdown_and_join().await;
+        }
         let addons_stopped = Box::pin(core::mem::take(&mut self.addons).stop()).await;
         self.bg_shutdown.shutdown();
         for task in self.bg_tasks {
@@ -1958,6 +2152,12 @@ async fn start_ha_control_plane(
     boot_started: Instant,
     mut shutdown: ShutdownSignal,
 ) -> Result<ServerHandle<ServerStore>, ServerError> {
+    // Reject unsupported in-process DNS mode explicitly in HA control-plane-only mode.
+    if config.dns_mode == crate::dns::DnsMode::InProcess {
+        return Err(crate::error::err_config(
+            "--dns-mode=in-process is not supported in HA control-plane mode; use --dns-mode=coredns",
+        ));
+    }
     // F-043: refuse a restored data dir before the init lock or any store is created.
     crate::restore_gate::refuse_restored_for_ha(&config.data_dir)?;
     // F-060: and a seeded one seeded for another cluster ID, voter set or voter (checked
@@ -2410,6 +2610,9 @@ async fn start_ha_control_plane(
         addons: Addons::none(),
         local_csi: LocalCsi::Disabled,
         bringup: None,
+        shared_service_informers: None,
+        #[cfg(unix)]
+        in_process_dns: None,
         component_health,
     })
 }
@@ -2530,10 +2733,10 @@ fn open_restored_retrying(
     let mut backoff = Duration::from_millis(10);
     let mut waiting = false;
     loop {
-        let e = match rk_raft_store_snapshot::open_restored_single_voter(
+        let e = match rk_raft_store_snapshot::open_restored_single_voter_with_options(
             data_dir,
             wal_cfg.clone(),
-            raft_cfg,
+            raft_cfg.with_secondary_index(crate::store::default_secondary_index_config()),
         ) {
             Ok(opened) => return Ok(opened),
             Err(e) => e,
@@ -2652,8 +2855,12 @@ fn open_storage_inner(
                 );
                 (store, report)
             } else {
-                RaftStore::open_linux(wal_cfg, ckpt_dir, raft_cfg)
-                    .map_err(|e| err_storage(format!("open durable RaftStore: {e}")))?
+                RaftStore::open_linux_with_options(
+                    wal_cfg,
+                    ckpt_dir,
+                    raft_cfg.with_secondary_index(crate::store::default_secondary_index_config()),
+                )
+                .map_err(|e| err_storage(format!("open durable RaftStore: {e}")))?
             };
             log::info("storage", "wal_opened", wal_open_detail(&report));
             if existing_sidecar.is_none() {
@@ -2674,9 +2881,12 @@ fn open_storage_inner(
             };
             let mem_wal =
                 MemStore::new(geo).map_err(|e| err_storage(format!("create MemStore: {e}")))?;
-            let (store, _report) =
-                RaftStore::open(mem_wal, MemCheckpointStore::default(), raft_cfg)
-                    .map_err(|e| err_storage(format!("open ephemeral RaftStore: {e}")))?;
+            let (store, _report) = RaftStore::open_with_options(
+                mem_wal,
+                MemCheckpointStore::default(),
+                raft_cfg.with_secondary_index(crate::store::default_secondary_index_config()),
+            )
+            .map_err(|e| err_storage(format!("open ephemeral RaftStore: {e}")))?;
             Ok(store)
         }
     }
@@ -3159,21 +3369,21 @@ where
         res = rbac_ready_rx => matches!(res, Ok(true)),
     };
     if !rbac_ok {
-        return (tasks, Addons::none());
+        return BringupOutput::empty(tasks, Addons::none());
     }
     let admission_ok = tokio::select! {
         () = cancel.cancelled() => false,
         res = admission_ready_rx => matches!(res, Ok(true)),
     };
     if !admission_ok {
-        return (tasks, Addons::none());
+        return BringupOutput::empty(tasks, Addons::none());
     }
 
     // Stage 1: deferred bootstrap (skipped before HTTPS on a corrupt-RBAC boot)
     // + post-bootstrap RBAC publication + `bootstrap_reconciled = true`.
     if let Some(deferred) = deferred {
         let Some(outcome) = Box::pin(deferred.run(&config, &mut cancel)).await else {
-            return (tasks, Addons::none());
+            return BringupOutput::empty(tasks, Addons::none());
         };
         if let Some(pending) = outcome.pending_kubernetes_slice {
             let slice_loopback = kubernetes_slice_reconciler_loopback(&loopback, &deferred.audit);
@@ -3204,7 +3414,7 @@ where
         && !reconcile_nodes_with_retry(&config, &loopback, &bg_signal, &mut cancel, &mut tasks)
             .await
     {
-        return (tasks, Addons::none());
+        return BringupOutput::empty(tasks, Addons::none());
     }
     let sched_sig = bg_signal.clone();
     let sched_alive = component_health.start_scheduler();
@@ -3241,7 +3451,7 @@ where
             Ok(a) => break a,
             Err(_) => {
                 if !backoff_or_cancel(&mut cancel, &mut backoff).await {
-                    return (tasks, Addons::none());
+                    return BringupOutput::empty(tasks, Addons::none());
                 }
             }
         }
@@ -3250,17 +3460,85 @@ where
         component_health.attach_controller_manager(addons.controller_liveness());
     }
 
+    // Stage 3b: start in-process DNS if configured (`--dns-mode=in-process`)
+    // before marking the node ready so degraded recovery never skips DNS.
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut shared_service_informers = None;
+    #[cfg(unix)]
+    let mut in_process_dns = None;
+    #[cfg(unix)]
+    if config.dns_mode == crate::dns::DnsMode::InProcess {
+        let mut dns_backoff = DEGRADED_RETRY_INITIAL;
+        loop {
+            if let Ok(shared) = start_shared_service_informers(&config, &loopback, true) {
+                let bind_addr = config.effective_in_process_dns_bind();
+                if let Some(eps_inf) = shared.endpointslices {
+                    match crate::dns::start_in_process_dns(
+                        bind_addr,
+                        config.node_ip,
+                        config.cluster_domain.clone(),
+                        Some(config.resolv_conf.as_path()),
+                        shared.service,
+                        eps_inf,
+                        &shared.handle.handle,
+                        config.startup_timeout,
+                        &mut cancel,
+                        bg_signal.clone(),
+                    )
+                    .await
+                    {
+                        Ok(dns) => {
+                            log::info(
+                                "in-process-dns",
+                                "started",
+                                format!("udp={}", dns.udp_local_addr()),
+                            );
+                            shared_service_informers = Some(shared.handle);
+                            in_process_dns = Some(dns);
+                            break;
+                        }
+                        Err(_) => {
+                            shared.handle.shutdown_and_join().await;
+                        }
+                    }
+                } else {
+                    shared.handle.shutdown_and_join().await;
+                }
+            }
+            if !backoff_or_cancel(&mut cancel, &mut dns_backoff).await {
+                return BringupOutput {
+                    tasks,
+                    addons,
+                    shared_service_informers,
+                    in_process_dns,
+                };
+            }
+        }
+    }
+
     // Stage 4: kubelet start (Node registration) + Node schedulable (skipped
     // when `--disable-agent` is set).
     let Some(kubelet) = kubelet else {
         pipeline.mark_ready();
-        return (tasks, addons);
+        return BringupOutput {
+            tasks,
+            addons,
+            shared_service_informers,
+            #[cfg(unix)]
+            in_process_dns,
+        };
     };
     let mut backoff = DEGRADED_RETRY_INITIAL;
     let mut logged_kubelet_err = false;
     loop {
         let res = tokio::select! {
-            () = cancel.cancelled() => return (tasks, addons),
+            () = cancel.cancelled() => return BringupOutput {
+                tasks,
+                addons,
+                shared_service_informers,
+                #[cfg(unix)]
+                in_process_dns,
+            },
             res = Box::pin(kubelet.start()) => res,
         };
         match res {
@@ -3288,7 +3566,13 @@ where
             }
         }
         if !backoff_or_cancel(&mut cancel, &mut backoff).await {
-            return (tasks, addons);
+            return BringupOutput {
+                tasks,
+                addons,
+                shared_service_informers,
+                #[cfg(unix)]
+                in_process_dns,
+            };
         }
     }
     while !cancel.is_triggered() {
@@ -3312,7 +3596,13 @@ where
             break;
         }
     }
-    (tasks, addons)
+    BringupOutput {
+        tasks,
+        addons,
+        shared_service_informers,
+        #[cfg(unix)]
+        in_process_dns,
+    }
 }
 
 fn percent_encode_query(input: &str, out: &mut String) {
@@ -4194,7 +4484,7 @@ fn build_kubelet_config(config: &ServerConfig, kubelet_port: Option<u16>) -> Kub
     );
     config.node_resources.apply_to(&mut resources);
     kcfg.resources = resources;
-    kcfg.cluster_dns = vec![config.cluster_dns_ip().to_string()];
+    kcfg.cluster_dns = vec![config.effective_cluster_dns_ip().to_string()];
     kcfg.cluster_domain.clone_from(&config.cluster_domain);
     kcfg.resolv_conf_path.clone_from(&config.resolv_conf);
     kcfg.kubernetes_service_host = Some(config.kubernetes_service_ip().to_string());
@@ -4407,6 +4697,89 @@ where
     ))
 }
 
+struct SharedServiceInformerGuard<S>
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    // Keeping `SharedInformerFactory` alive alongside `FactoryHandle` is
+    // required because `FactoryHandle` subscribes to the factory's parent
+    // `ShutdownController`; dropping the factory cancels all reflector tasks.
+    _factory: SharedInformerFactory<AuditingLoopback<S>>,
+    handle: FactoryHandle,
+}
+
+impl<S> SharedServiceInformerGuard<S>
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    async fn shutdown_and_join(self) {
+        self.handle.shutdown_and_join().await;
+    }
+}
+
+struct SharedServiceInformers<S>
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    service: SharedIndexInformer<ServiceObj>,
+    endpointslices: Option<SharedIndexInformer<crate::dns::EndpointSliceObj>>,
+    handle: SharedServiceInformerGuard<S>,
+}
+
+/// Starts one shared `SharedInformerFactory` owning `v1/Service` (injected
+/// into `Kubelet` via [`Kubelet::set_service_informer`] and shared with the
+/// optional in-process `rk-dns-wire` server) plus `discovery.k8s.io/v1`
+/// `EndpointSlice` when `with_endpointslices` is enabled.
+fn start_shared_service_informers<S>(
+    config: &ServerConfig,
+    loopback: &AuditingLoopback<S>,
+    with_endpointslices: bool,
+) -> Result<SharedServiceInformers<S>, ServerError>
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    let svc_identity = if config.disable_agent {
+        Identity::kube_proxy()
+    } else {
+        Identity::node(&config.node_name)
+            .unwrap_or_else(|_| Identity::new(format!("system:node:{}", config.node_name)))
+    };
+    let svc_cfg = InformerConfig::new()
+        .with_request_context(RequestContext::new(svc_identity))
+        .with_strip_managed_fields(true);
+    let factory = SharedInformerFactory::with_default_config(loopback.clone(), svc_cfg);
+    let service = factory
+        .informer::<ServiceObj>()
+        .map_err(|e| err_server(format!("register shared service informer: {e}")))?;
+    let endpointslices = if with_endpointslices {
+        let eps_cfg = InformerConfig::new()
+            .with_request_context(RequestContext::new(Identity::kube_proxy()))
+            .with_strip_managed_fields(true);
+        Some(
+            factory
+                .informer_with::<crate::dns::EndpointSliceObj>(eps_cfg)
+                .map_err(|e| err_server(format!("register shared endpointslice informer: {e}")))?,
+        )
+    } else {
+        None
+    };
+    let handle = factory
+        .start()
+        .map_err(|e| err_server(format!("start shared service informer factory: {e}")))?;
+    Ok(SharedServiceInformers {
+        service,
+        endpointslices,
+        handle: SharedServiceInformerGuard {
+            _factory: factory,
+            handle,
+        },
+    })
+}
+
 /// Builds the kubelet and starts its HTTPS endpoint (streams reach the same
 /// runtime the kubelet drives).
 /// `pod_cidr`: the local Node's claimed `spec.podCIDR` (registered by the
@@ -4417,6 +4790,7 @@ fn build_kubelet<S>(
     endpoint: KubeletEndpointSetup,
     local_csi: &LocalCsi,
     pod_cidr: Option<&str>,
+    service_informer: Option<SharedIndexInformer<ServiceObj>>,
 ) -> Result<(KubeletInstance<S>, KubeletEndpoint), ServerError>
 where
     S: ControlPlaneStore,
@@ -4443,6 +4817,9 @@ where
             };
             let kubelet = Kubelet::new(deps, kcfg)
                 .map_err(|e| err_kubelet(format!("init fake kubelet: {e}")))?;
+            if let Some(inf) = service_informer {
+                kubelet.set_service_informer(inf);
+            }
             install_eviction_provider(config, kubelet.eviction(), true);
             let pods = kubelet.pod_lookup();
             let endpoint = endpoint.start(
@@ -4466,7 +4843,12 @@ where
             ))
         }
         RuntimeMode::Rt { socket } => {
-            build_rt_kubelet(config, socket, kcfg, loopback, endpoint, local_csi, clock)
+            let (instance, ep) =
+                build_rt_kubelet(config, socket, kcfg, loopback, endpoint, local_csi, clock)?;
+            if let Some(inf) = service_informer {
+                instance.kubelet.set_service_informer(inf);
+            }
+            Ok((instance, ep))
         }
         #[cfg(feature = "cri")]
         RuntimeMode::Cri {
@@ -4501,6 +4883,9 @@ where
             };
             let kubelet = Kubelet::new(deps, kcfg)
                 .map_err(|e| err_kubelet(format!("init cri kubelet: {e}")))?;
+            if let Some(inf) = service_informer {
+                kubelet.set_service_informer(inf);
+            }
             install_eviction_provider(config, kubelet.eviction(), false);
             let pods = kubelet.pod_lookup();
             let endpoint = endpoint.start(config, NodeRuntime::Cri(runtime), pods, log_root)?;
@@ -5013,5 +5398,235 @@ mod wal_open_log_tests {
         assert!(report.wal_store.is_none());
         let line = wal_open_detail(&report);
         assert!(line.starts_with("checkpoint=none replayed=0 "), "{line}");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod wave2_integration_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn wave2_shared_service_informer_secondary_index_and_in_process_dns_smoke() {
+        use std::collections::BTreeMap;
+        use std::net::UdpSocket;
+
+        use rk_api_core::{ConfigMap, Service, ServicePort, ServiceSpec};
+        use rk_api_discovery::{Endpoint, EndpointConditions, EndpointPort, EndpointSlice};
+        use rk_api_meta::ObjectMeta;
+        use rk_client_api::{CreateOptions, GROUP_SYSTEM_MASTERS, Identity, RequestContext};
+        use rk_controller_manager::resource::Kube;
+        use rk_dns_wire::{DnsClass, RecordType, WireName, encode_query};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cfg = ServerConfig::for_tests(dir.path());
+        cfg.storage = StorageMode::Ephemeral;
+        cfg.dns_mode = crate::dns::DnsMode::InProcess;
+        cfg.in_process_dns_bind = Some("127.0.0.1:0".parse().expect("loopback addr"));
+
+        let handle = SingleNodeServer::start(cfg).await.expect("start server");
+
+        // 1. Verify Kubelet received the shared Service informer.
+        let svc_inf = handle
+            .kubelet_service_informer()
+            .expect("kubelet must receive shared Service informer");
+
+        let admin_ctx =
+            RequestContext::new(Identity::new("test-admin").with_group(GROUP_SYSTEM_MASTERS));
+        let loopback = handle.loopback();
+
+        // 2. Create a labeled ConfigMap and verify SecondaryIndexConfig serves
+        //    its `rk-meta-soa` Bloom label index directly from the live store.
+        let mut cm_labels = BTreeMap::new();
+        cm_labels.insert("wave2".to_owned(), "indexed".to_owned());
+        let cm = Kube(ConfigMap {
+            metadata: ObjectMeta {
+                namespace: "default".to_owned(),
+                name: "wave2-cm".to_owned(),
+                labels: Some(cm_labels),
+                ..ObjectMeta::default()
+            },
+            ..ConfigMap::default()
+        });
+        loopback
+            .create_typed(&admin_ctx, &cm, &CreateOptions::default())
+            .await
+            .expect("create labeled configmap");
+
+        let sel = rk_raft_store::LabelSelector::parse("wave2=indexed").expect("parse selector");
+        let selected = handle
+            .store()
+            .select(
+                rk_apiserver::registry::CONFIGMAPS.prefix.as_bytes(),
+                Some("default"),
+                &sel,
+            )
+            .expect("select call")
+            .expect("secondary index must be enabled for configmaps");
+        assert!(
+            selected
+                .entries
+                .iter()
+                .any(|e| e.key.as_ref() == b"/registry/configmaps/default/wave2-cm"),
+            "secondary index should return wave2-cm"
+        );
+
+        // 3. Create a ClusterIP Service + Headless Service + EndpointSlice and
+        //    verify both the shared Kubelet Service informer AND the live
+        //    in-process `rk-dns-wire` UDP server resolve them.
+        let web_svc = Kube(Service {
+            metadata: ObjectMeta {
+                namespace: "default".to_owned(),
+                name: "wave2-web".to_owned(),
+                ..ObjectMeta::default()
+            },
+            spec: ServiceSpec {
+                cluster_ip: "10.96.55.10".to_owned(),
+                ports: vec![ServicePort {
+                    name: "http".to_owned(),
+                    protocol: "TCP".to_owned(),
+                    port: 80,
+                    ..ServicePort::default()
+                }],
+                ..ServiceSpec::default()
+            },
+            ..Service::default()
+        });
+        loopback
+            .create_typed(&admin_ctx, &web_svc, &CreateOptions::default())
+            .await
+            .expect("create ClusterIP service");
+
+        let headless_svc = Kube(Service {
+            metadata: ObjectMeta {
+                namespace: "default".to_owned(),
+                name: "wave2-db".to_owned(),
+                ..ObjectMeta::default()
+            },
+            spec: ServiceSpec {
+                cluster_ip: "None".to_owned(),
+                ports: vec![ServicePort {
+                    name: "pg".to_owned(),
+                    protocol: "TCP".to_owned(),
+                    port: 5432,
+                    ..ServicePort::default()
+                }],
+                ..ServiceSpec::default()
+            },
+            ..Service::default()
+        });
+        loopback
+            .create_typed(&admin_ctx, &headless_svc, &CreateOptions::default())
+            .await
+            .expect("create headless service");
+
+        let mut eps_labels = BTreeMap::new();
+        eps_labels.insert(
+            "kubernetes.io/service-name".to_owned(),
+            "wave2-db".to_owned(),
+        );
+        let slice = Kube(EndpointSlice {
+            metadata: ObjectMeta {
+                namespace: "default".to_owned(),
+                name: "wave2-db-1".to_owned(),
+                labels: Some(eps_labels),
+                ..ObjectMeta::default()
+            },
+            address_type: "IPv4".to_owned(),
+            endpoints: Some(vec![Endpoint {
+                addresses: Some(vec!["10.244.0.42".to_owned()]),
+                conditions: EndpointConditions {
+                    ready: Some(true),
+                    ..EndpointConditions::default()
+                },
+                hostname: Some("db-0".to_owned()),
+                ..Endpoint::default()
+            }]),
+            ports: Some(vec![EndpointPort {
+                name: Some("pg".to_owned()),
+                protocol: Some("TCP".to_owned()),
+                port: Some(5432),
+                ..EndpointPort::default()
+            }]),
+            ..EndpointSlice::default()
+        });
+        loopback
+            .create_typed(&admin_ctx, &slice, &CreateOptions::default())
+            .await
+            .expect("create endpointslice");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while svc_inf
+            .lister()
+            .snapshot()
+            .get("default", "wave2-web")
+            .is_none()
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            svc_inf
+                .lister()
+                .snapshot()
+                .get("default", "wave2-web")
+                .is_some(),
+            "shared kubelet Service informer must observe wave2-web"
+        );
+
+        let dns_addr = handle
+            .in_process_dns_addr()
+            .expect("in-process rk-dns-wire must bind UDP address");
+
+        let query_udp = |name: &str, expected_ip: [u8; 4]| -> bool {
+            let sock = UdpSocket::bind("127.0.0.1:0").expect("bind client udp");
+            sock.set_read_timeout(Some(Duration::from_millis(200)))
+                .expect("timeout");
+            let mut qbuf = [0_u8; 512];
+            let mut rbuf = [0_u8; 1232];
+            let qname = WireName::from_dotted(name).expect("valid qname");
+            let qlen = encode_query(
+                0x2025,
+                &qname,
+                RecordType::A,
+                DnsClass::IN,
+                Some(1232),
+                &mut qbuf,
+            )
+            .expect("encode query");
+            sock.send_to(qbuf.get(..qlen).expect("qslice"), dns_addr)
+                .expect("send udp query");
+            if let Ok((n, _)) = sock.recv_from(&mut rbuf) {
+                rbuf.get(..n)
+                    .is_some_and(|pkt| pkt.windows(4).any(|w| w == expected_ip))
+            } else {
+                false
+            }
+        };
+
+        let mut web_ok = false;
+        let mut db_ok = false;
+        let dns_deadline = Instant::now() + Duration::from_secs(5);
+        while (!web_ok || !db_ok) && Instant::now() < dns_deadline {
+            if !web_ok {
+                web_ok = query_udp("wave2-web.default.svc.cluster.local", [10, 96, 55, 10]);
+            }
+            if !db_ok {
+                db_ok = query_udp("db-0.wave2-db.default.svc.cluster.local", [10, 244, 0, 42]);
+            }
+            if !web_ok || !db_ok {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        assert!(
+            web_ok,
+            "in-process DNS must resolve ClusterIP service wave2-web"
+        );
+        assert!(
+            db_ok,
+            "in-process DNS must resolve headless EndpointSlice db-0.wave2-db"
+        );
+
+        handle.shutdown().await.expect("clean server shutdown");
     }
 }

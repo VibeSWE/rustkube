@@ -528,6 +528,13 @@ pub struct ServerConfig {
     /// (`--no-coredns` clears it; needs the controllers and either the
     /// in-process agent or joining workers: HA voters / agent join).
     pub coredns: bool,
+    /// Cluster DNS serving mode (`--dns-mode`): stock `kube-system/coredns`
+    /// pod add-on (default) or in-process `rk-dns-wire` server fed by shared
+    /// `Service` and `EndpointSlice` informers.
+    pub dns_mode: crate::dns::DnsMode,
+    /// Optional explicit UDP/TCP bind address for [`crate::dns::DnsMode::InProcess`]
+    /// (`--in-process-dns-bind`; defaults to `(<cluster-dns-ip>, 53)`).
+    pub in_process_dns_bind: Option<SocketAddr>,
     /// Transport the in-process HPA controller reads the metrics APIs
     /// through (`None`: authenticated mTLS HTTPS against the server's own
     /// API listener as `system:rk-controller-manager`, so aggregated
@@ -967,6 +974,8 @@ impl ServerConfig {
             resolv_conf: PathBuf::from(DEFAULT_RESOLV_CONF),
             enable_controllers: true,
             coredns: true,
+            dns_mode: crate::dns::DnsMode::CoreDns,
+            in_process_dns_bind: None,
             hpa_metrics: None,
             enable_proxy: true,
             enable_metrics_api: false,
@@ -1216,6 +1225,36 @@ impl ServerConfig {
             .unwrap_or_else(|| IpAddr::V4(self.service_cidr.nth_host(10)))
     }
 
+    /// Effective socket address the in-process `rk-dns-wire` server binds when
+    /// `dns_mode == DnsMode::InProcess`: explicit `--in-process-dns-bind`, or
+    /// `<node_ip>:53` (a host-bindable IP rather than the virtual Service VIP).
+    #[must_use]
+    pub fn effective_in_process_dns_bind(&self) -> SocketAddr {
+        self.in_process_dns_bind
+            .unwrap_or_else(|| SocketAddr::new(self.node_ip, 53))
+    }
+
+    /// Effective DNS server IP injected into `ClusterFirst` pods'
+    /// `/etc/resolv.conf` (and published to joined workers via
+    /// `kube-system/rustkube-node-config`): under `DnsMode::InProcess`
+    /// (without an explicit `--cluster-dns` override), advertises the concrete
+    /// reachable port-53 listener IP (substituting `node_ip` when binding
+    /// wildcard `0.0.0.0:53` / `[::]:53`).
+    #[must_use]
+    pub fn effective_cluster_dns_ip(&self) -> IpAddr {
+        if self.dns_mode == crate::dns::DnsMode::InProcess && self.cluster_dns.is_none() {
+            let bind = self.effective_in_process_dns_bind();
+            if bind.port() == 53 {
+                return if bind.ip().is_unspecified() {
+                    self.node_ip
+                } else {
+                    bind.ip()
+                };
+            }
+        }
+        self.cluster_dns_ip()
+    }
+
     /// Configured Service ClusterIP CIDR(s) for the default `ServiceCIDR/kubernetes`
     /// object, in IP family priority order (upstream
     /// `pkg/controlplane/controller/defaultservicecidr/default_servicecidr_controller.go:65-68`).
@@ -1304,6 +1343,7 @@ impl ServerConfig {
                 self.cluster_domain
             )));
         }
+        self.validate_in_process_dns()?;
         if self.pod_cidr.prefix > 30 {
             return Err(err_config("--pod-cidr is too small"));
         }
@@ -1443,6 +1483,34 @@ impl ServerConfig {
         }
         if self.event_ttl > MAX_EVENT_TTL {
             return Err(err_config("--event-ttl exceeds maximum supported duration"));
+        }
+        Ok(())
+    }
+
+    fn validate_in_process_dns(&self) -> Result<(), ServerError> {
+        if self.dns_mode != crate::dns::DnsMode::InProcess {
+            return Ok(());
+        }
+        let bind = self.effective_in_process_dns_bind();
+        let consumers_need_port_53 = !self.disable_agent || self.agent_join.is_some();
+        let hermetic_loopback_ephemeral =
+            bind.port() == 0 && bind.ip().is_loopback() && self.agent_join.is_none();
+        if consumers_need_port_53
+            && self.cluster_dns.is_none()
+            && bind.port() != 53
+            && !hermetic_loopback_ephemeral
+        {
+            return Err(err_config(
+                "--in-process-dns-bind must listen on port 53 (or pass --cluster-dns for an external forwarder) when local or joined kubelets consume cluster DNS",
+            ));
+        }
+        if self.agent_join.is_some()
+            && self.effective_cluster_dns_ip().is_loopback()
+            && self.cluster_dns.is_none()
+        {
+            return Err(err_config(
+                "--dns-mode=in-process with --agent-join requires a non-loopback --in-process-dns-bind or --node-ip reachable by joined workers",
+            ));
         }
         Ok(())
     }

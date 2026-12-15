@@ -74,7 +74,9 @@ use crate::error::ApiError;
 use crate::httpcache::ContentEncoding;
 use crate::node_proxy::{NodeProxy, ProxyRoute};
 use crate::pipeline::ApiPipeline;
-use crate::rest::{RestReply, RestRequest, RestResponse, WatchOut, WatchResponse, error_response};
+use crate::rest::{
+    RestReply, RestRequest, RestResponse, RestWatch, WatchOut, WatchResponse, error_response,
+};
 
 /// Maximum request body (`3 MiB`, upstream `MaxRequestBodyBytes`).
 pub const MAX_BODY_BYTES: usize = 3 * 1024 * 1024;
@@ -1392,16 +1394,27 @@ fn watch_not_acceptable(accept: &str, head: bool) -> Response<ResBody> {
     build(r, head)
 }
 
+/// Target uncompressed byte batch size for coalescing immediately-ready watch
+/// events before flushing a compressed watch chunk (`24 KiB`).
+pub const WATCH_COALESCE_BYTES: usize = 24 * 1024;
+
 /// Stateful per-watch streaming compressor with bounded sliding window and
-/// immediate per-event flush so watch delivery latency stays sub-millisecond.
-enum WatchCompressor {
+/// coalesced flush support so bursts (e.g. WatchList initial snapshots) compress
+/// across events while idle single events flush with sub-millisecond latency.
+pub enum WatchCompressor {
+    /// Uncompressed pass-through (zero copy when `WatchOut.framed` is populated).
     Identity,
+    /// Streaming zstd compressor with bounded `WATCH_ZSTD_WINDOW_LOG` window.
     Zstd(Box<zstd::stream::write::Encoder<'static, Vec<u8>>>),
+    /// Streaming gzip compressor (`Compression::fast()`).
     Gzip(Box<flate2::write::GzEncoder<Vec<u8>>>),
 }
 
 impl WatchCompressor {
-    fn new(encoding: ContentEncoding) -> (Self, ContentEncoding) {
+    /// Creates a compressor for `encoding`, returning `(compressor, active_encoding)`
+    /// (falling back to `Identity` if zstd encoder initialization fails).
+    #[must_use]
+    pub fn new(encoding: ContentEncoding) -> (Self, ContentEncoding) {
         match encoding {
             ContentEncoding::Identity => (Self::Identity, ContentEncoding::Identity),
             ContentEncoding::Zstd => {
@@ -1424,11 +1437,29 @@ impl WatchCompressor {
         }
     }
 
-    fn compress_and_flush(&mut self, raw: &[u8]) -> Option<Bytes> {
+    /// Returns `true` when this compressor performs no compression (`Identity`).
+    #[inline]
+    #[must_use]
+    pub const fn is_identity(&self) -> bool {
+        matches!(self, Self::Identity)
+    }
+
+    /// Feeds one framed watch event into the streaming compressor without
+    /// flushing yet (for coalescing bursts of immediately-ready events).
+    pub fn write_frame(&mut self, raw: &[u8]) -> bool {
         match self {
-            Self::Identity => Some(Bytes::copy_from_slice(raw)),
+            Self::Identity => false,
+            Self::Zstd(enc) => enc.write_all(raw).is_ok(),
+            Self::Gzip(enc) => enc.write_all(raw).is_ok(),
+        }
+    }
+
+    /// Flushes all buffered compressed bytes and resets the scratch buffer
+    /// (shrinking if it grew past `WATCH_SCRATCH_SHRINK_BYTES`).
+    pub fn flush(&mut self) -> Option<Bytes> {
+        match self {
+            Self::Identity => None,
             Self::Zstd(enc) => {
-                enc.write_all(raw).ok()?;
                 enc.flush().ok()?;
                 let out = enc.get_mut();
                 let chunk = Bytes::copy_from_slice(out);
@@ -1439,7 +1470,6 @@ impl WatchCompressor {
                 Some(chunk)
             }
             Self::Gzip(enc) => {
-                enc.write_all(raw).ok()?;
                 enc.flush().ok()?;
                 let out = enc.get_mut();
                 let chunk = Bytes::copy_from_slice(out);
@@ -1452,7 +1482,21 @@ impl WatchCompressor {
         }
     }
 
-    fn finish_with_final(self, raw: &[u8]) -> Option<Bytes> {
+    /// Compresses `raw` and immediately flushes one wire chunk.
+    pub fn compress_and_flush(&mut self, raw: &[u8]) -> Option<Bytes> {
+        match self {
+            Self::Identity => Some(Bytes::copy_from_slice(raw)),
+            Self::Zstd(_) | Self::Gzip(_) => {
+                if !self.write_frame(raw) {
+                    return None;
+                }
+                self.flush()
+            }
+        }
+    }
+
+    /// Appends `raw` and finalizes the compressed stream with its EOF trailer.
+    pub fn finish_with_final(self, raw: &[u8]) -> Option<Bytes> {
         match self {
             Self::Identity => Some(Bytes::copy_from_slice(raw)),
             Self::Zstd(mut enc) => {
@@ -1468,7 +1512,8 @@ impl WatchCompressor {
         }
     }
 
-    fn finish(self) -> Option<Bytes> {
+    /// Finalizes the compressed stream and returns any remaining EOF trailer bytes.
+    pub fn finish(self) -> Option<Bytes> {
         match self {
             Self::Identity => None,
             Self::Zstd(enc) => enc.finish().ok().filter(|v| !v.is_empty()).map(Bytes::from),
@@ -1484,7 +1529,14 @@ fn stream_watch<S: KvStore>(
     permit: Permit,
 ) -> Response<ResBody> {
     let (compressor, active_encoding) = WatchCompressor::new(encoding);
-    let (tx, rx) = mpsc::channel(WATCH_BUFFER);
+    // Reserve one extra slot for compressed watches so the EOF trailer is
+    // always delivered synchronously without truncation under backpressure.
+    let buf_cap = if compressor.is_identity() {
+        WATCH_BUFFER
+    } else {
+        WATCH_BUFFER + 1
+    };
+    let (tx, rx) = mpsc::channel(buf_cap);
     let mut resp = watch_headers(
         w.content_type,
         active_encoding,
@@ -1530,6 +1582,8 @@ fn watch_headers(
     if let Some(ce) = encoding.header_value() {
         resp.headers_mut()
             .insert(http::header::CONTENT_ENCODING, HeaderValue::from_static(ce));
+        // Match upstream kube-apiserver / rest.rs: only emit `Vary: Accept-Encoding`
+        // when the watch stream is actually compressed (not on identity watches).
         resp.headers_mut().insert(
             http::header::VARY,
             HeaderValue::from_static("Accept-Encoding"),
@@ -1543,13 +1597,32 @@ fn watch_headers(
     resp
 }
 
-/// Frames one encoded event.
-fn frame(format: WireFormat, ev: &WatchOut, out: &mut Vec<u8>) -> bool {
+/// Frames one encoded event into `out` when [`WatchOut::framed`] is empty.
+pub fn frame_watch_event(format: WireFormat, ev: &WatchOut, out: &mut Vec<u8>) -> bool {
     if format == WireFormat::Protobuf {
         rk_wire::write_proto_event_raw(ev.event, &ev.body, out).is_ok()
     } else {
         rk_wire::write_json_event_raw(ev.event, &ev.body, out);
         true
+    }
+}
+
+/// Returns the wire-framed bytes of `ev`, reusing `ev.framed` zero-copy when
+/// populated or framing `ev.body` into `raw_buf` otherwise.
+pub fn watch_event_bytes<'a>(
+    format: WireFormat,
+    ev: &'a WatchOut,
+    raw_buf: &'a mut Vec<u8>,
+) -> Option<&'a [u8]> {
+    if !ev.framed.is_empty() {
+        Some(ev.framed.as_ref())
+    } else {
+        raw_buf.clear();
+        raw_buf.reserve(ev.body.len() + 32);
+        if !frame_watch_event(format, ev, raw_buf) {
+            return None;
+        }
+        Some(raw_buf.as_slice())
     }
 }
 
@@ -1600,54 +1673,139 @@ fn release_init_permit(init_permit: &mut Option<Permit>) {
     }
 }
 
-fn encode_watch_chunk(
+/// One wire-ready watch chunk produced by [`encode_watch_batch`].
+#[derive(Debug)]
+pub struct CoalescedWatchBatch {
+    /// Framed (and possibly compressed) bytes ready to send on the HTTP stream.
+    pub chunk: Bytes,
+    /// `true` if a terminal `ERROR` event was included (stream must end after send).
+    pub terminal: bool,
+    /// `true` if the `k8s.io/initial-events-end` bookmark was included in this batch.
+    pub initial_events_end: bool,
+    /// `true` if the underlying watch stream reached EOF while draining.
+    pub stream_ended: bool,
+}
+
+/// Encodes `first` and, for compressed watches, opportunistically drains
+/// additional immediately-ready events from `stream` (up to [`WATCH_COALESCE_BYTES`])
+/// before flushing `comp` once. Stops immediately at terminal `ERROR` events,
+/// `k8s.io/initial-events-end` bookmark boundaries, or stream EOF.
+///
+/// For uncompressed (`WatchCompressor::Identity`) watches, preserves the
+/// zero-copy `WatchOut::framed` fast path.
+pub fn encode_watch_batch(
     format: WireFormat,
-    ev: WatchOut,
-    terminal: bool,
+    first: WatchOut,
+    stream: &mut dyn RestWatch,
     raw_buf: &mut Vec<u8>,
     comp: &mut Option<WatchCompressor>,
-) -> Option<Bytes> {
+) -> Option<CoalescedWatchBatch> {
+    let terminal = first.event == EventType::Error;
+    let initial_end = first.initial_events_end;
     // Fast path: uncompressed watch with pre-framed single-pass Bytes — zero copy.
-    if matches!(comp.as_ref(), Some(WatchCompressor::Identity)) {
+    if comp.as_ref().is_some_and(WatchCompressor::is_identity) {
         if terminal {
             let _ = comp.take();
         }
-        if !ev.framed.is_empty() {
-            return Some(ev.framed);
-        }
-        raw_buf.clear();
-        raw_buf.reserve(ev.body.len() + 32);
-        if !frame(format, &ev, raw_buf) {
-            return None;
-        }
-        let chunk = Bytes::copy_from_slice(raw_buf);
+        let chunk = if !first.framed.is_empty() {
+            first.framed
+        } else {
+            raw_buf.clear();
+            raw_buf.reserve(first.body.len() + 32);
+            if !frame_watch_event(format, &first, raw_buf) {
+                return None;
+            }
+            let c = Bytes::copy_from_slice(raw_buf);
+            if raw_buf.capacity() > WATCH_SCRATCH_SHRINK_BYTES {
+                *raw_buf = Vec::new();
+            }
+            c
+        };
+        return Some(CoalescedWatchBatch {
+            chunk,
+            terminal,
+            initial_events_end: initial_end,
+            stream_ended: false,
+        });
+    }
+
+    let first_slice = watch_event_bytes(format, &first, raw_buf)?;
+    if terminal {
+        let chunk = comp.take()?.finish_with_final(first_slice)?;
         if raw_buf.capacity() > WATCH_SCRATCH_SHRINK_BYTES {
             *raw_buf = Vec::new();
         }
-        return Some(chunk);
+        return Some(CoalescedWatchBatch {
+            chunk,
+            terminal: true,
+            initial_events_end: initial_end,
+            stream_ended: false,
+        });
     }
-    let slice: &[u8] = if !ev.framed.is_empty() {
-        ev.framed.as_ref()
-    } else {
-        raw_buf.clear();
-        raw_buf.reserve(ev.body.len() + 32);
-        if !frame(format, &ev, raw_buf) {
-            return None;
+
+    let mut raw_bytes = first_slice.len();
+    if !comp.as_mut()?.write_frame(first_slice) {
+        return None;
+    }
+
+    let mut batch_initial_end = initial_end;
+    let mut stream_ended = false;
+    let mut noop_cx = core::task::Context::from_waker(core::task::Waker::noop());
+
+    while !batch_initial_end && raw_bytes < WATCH_COALESCE_BYTES {
+        match stream.poll_out(&mut noop_cx) {
+            Poll::Pending => break,
+            Poll::Ready(None) => {
+                stream_ended = true;
+                break;
+            }
+            Poll::Ready(Some(next_ev)) => {
+                let next_terminal = next_ev.event == EventType::Error;
+                let next_initial_end = next_ev.initial_events_end;
+                let next_slice = watch_event_bytes(format, &next_ev, raw_buf)?;
+                raw_bytes = raw_bytes.saturating_add(next_slice.len());
+                if next_terminal {
+                    batch_initial_end |= next_initial_end;
+                    let chunk = comp.take()?.finish_with_final(next_slice)?;
+                    if raw_buf.capacity() > WATCH_SCRATCH_SHRINK_BYTES {
+                        *raw_buf = Vec::new();
+                    }
+                    return Some(CoalescedWatchBatch {
+                        chunk,
+                        terminal: true,
+                        initial_events_end: batch_initial_end,
+                        stream_ended: false,
+                    });
+                }
+                if !comp.as_mut()?.write_frame(next_slice) {
+                    return None;
+                }
+                if next_initial_end {
+                    batch_initial_end = true;
+                    break;
+                }
+            }
         }
-        raw_buf.as_slice()
-    };
-    let chunk = if terminal {
-        comp.take()?.finish_with_final(slice)
+    }
+
+    let chunk = if stream_ended {
+        comp.take()?.finish()?
     } else {
-        comp.as_mut()?.compress_and_flush(slice)
+        comp.as_mut()?.flush()?
     };
     if raw_buf.capacity() > WATCH_SCRATCH_SHRINK_BYTES {
         *raw_buf = Vec::new();
     }
-    chunk
+    Some(CoalescedWatchBatch {
+        chunk,
+        terminal: false,
+        initial_events_end: batch_initial_end,
+        stream_ended,
+    })
 }
 
-async fn flush_watch_trailer(
+/// Flushes any final compressed EOF trailer on stream termination.
+pub async fn flush_watch_trailer(
     comp: Option<WatchCompressor>,
     tx: &mpsc::Sender<Bytes>,
     stop: &mut watch::Receiver<Option<Instant>>,
@@ -1693,6 +1851,14 @@ async fn pump(
     tokio::pin!(bm_sleep);
     let mut raw_buf = Vec::new();
     let mut comp = Some(compressor);
+    // Hold one dedicated channel permit for compressed streams so the EOF
+    // trailer can always be sent synchronously when the loop exits, even if
+    // the data buffer is full at deadline or shutdown.
+    let mut trailer_permit = comp
+        .as_ref()
+        .is_some_and(|c| !c.is_identity() && tx.capacity() >= 2)
+        .then(|| tx.try_reserve().ok())
+        .flatten();
     loop {
         let step = tokio::select! {
             ev = core::future::poll_fn(|cx| {
@@ -1747,29 +1913,44 @@ async fn pump(
             }
             Step::Event(None) | Step::Stop => break,
         };
-        let terminal = ev.event == EventType::Error;
-        let initial_end = ev.initial_events_end;
-        // R5 P1-2: release the watch-init seat before a stalled live frame send.
-        if !initial_end && w.stream.initial_events_done() {
+        // Snapshot whether the stream was still in initial delivery before
+        // coalescing so a hidden initial-events-end boundary consumed during
+        // batching never releases APF watch-init seats before the batch sends.
+        let had_init_before_batch = !w.stream.initial_events_done();
+        if !had_init_before_batch && !ev.initial_events_end {
             release_init_permit(&mut init_permit);
         }
-        let Some(chunk) = encode_watch_chunk(w.format, ev, terminal, &mut raw_buf, &mut comp)
+        // Reserve channel capacity BEFORE advancing the compressor so a
+        // deadline or shutdown can never discard a compressed chunk.
+        let send_permit = tokio::select! {
+            r = tx.reserve() => match r {
+                Ok(p) => p,
+                Err(_) => break,
+            },
+            () = &mut deadline, if timer_armed && has_deadline => break,
+            _ = stopped(&mut stop) => break,
+        };
+        let Some(batch) = encode_watch_batch(w.format, ev, &mut *w.stream, &mut raw_buf, &mut comp)
         else {
             break;
         };
-        let sent = tokio::select! {
-            r = tx.send(chunk) => r.is_ok(),
-            () = &mut deadline, if timer_armed && has_deadline => false,
-            _ = stopped(&mut stop) => false,
-        };
-        if !sent || terminal {
-            break;
-        }
-        if initial_end {
+        send_permit.send(batch.chunk);
+        if batch.initial_events_end || w.stream.initial_events_done() {
             release_init_permit(&mut init_permit);
         }
+        if batch.terminal || batch.stream_ended {
+            break;
+        }
     }
-    flush_watch_trailer(comp.take(), &tx, &mut stop).await;
+    if let Some(c) = comp.take() {
+        if let Some(tp) = trailer_permit.take() {
+            if let Some(trailer) = c.finish() {
+                tp.send(trailer);
+            }
+        } else {
+            flush_watch_trailer(Some(c), &tx, &mut stop).await;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1809,5 +1990,79 @@ mod bookmark_schedule_tests {
         // Huge positive timeout (> 30y) -> unbounded deadline, periodic 60s ticks.
         assert!(watch_deadline(t0, Duration::from_secs(9_223_372_036)).is_none());
         assert_eq!(next_bookmark_time(t0, None, every), Some(t0 + every));
+    }
+
+    #[test]
+    fn coalesced_watch_compression_batches_frames_and_flushes_trailer() {
+        use super::{WatchCompressor, encode_watch_batch, frame_watch_event};
+        use crate::httpcache::ContentEncoding;
+        use crate::rest::{RestWatch, WatchOut};
+        use bytes::Bytes;
+        use core::task::{Context, Poll};
+        use rk_wire::{EventType, WireFormat};
+        use std::collections::VecDeque;
+
+        struct VecWatch(VecDeque<WatchOut>);
+        impl RestWatch for VecWatch {
+            fn poll_out(&mut self, _cx: &mut Context<'_>) -> Poll<Option<WatchOut>> {
+                Poll::Ready(self.0.pop_front())
+            }
+            fn progress_bookmark(&mut self) -> Option<WatchOut> {
+                None
+            }
+            fn initial_events_done(&self) -> bool {
+                true
+            }
+        }
+
+        let mk = |n: usize, init_end: bool| WatchOut {
+            event: if init_end {
+                EventType::Bookmark
+            } else {
+                EventType::Added
+            },
+            body: Bytes::from(format!(r#"{{"kind":"Pod","metadata":{{"name":"p-{n}"}}}}"#)),
+            framed: Bytes::new(),
+            resource_version: n.to_string(),
+            initial_events_end: init_end,
+        };
+
+        for enc in [ContentEncoding::Gzip, ContentEncoding::Zstd] {
+            let (comp, active) = WatchCompressor::new(enc);
+            assert_eq!(active, enc);
+            assert!(!comp.is_identity());
+            let mut comp_opt = Some(comp);
+            let items = vec![mk(0, false), mk(1, false), mk(2, true)];
+            let mut raw_expected = Vec::new();
+            for ev in &items {
+                assert!(frame_watch_event(WireFormat::Json, ev, &mut raw_expected));
+            }
+            let mut iter = items.into_iter();
+            let first = iter.next().unwrap();
+            let mut stream = VecWatch(iter.collect());
+            let mut scratch = Vec::new();
+            let batch = encode_watch_batch(
+                WireFormat::Json,
+                first,
+                &mut stream,
+                &mut scratch,
+                &mut comp_opt,
+            )
+            .unwrap();
+            assert!(batch.initial_events_end);
+            assert!(!batch.terminal);
+            assert!(!batch.stream_ended);
+            assert!(!batch.chunk.is_empty());
+            let trailer = comp_opt.take().unwrap().finish().unwrap();
+            let mut wire = Vec::with_capacity(batch.chunk.len() + trailer.len());
+            wire.extend_from_slice(&batch.chunk);
+            wire.extend_from_slice(&trailer);
+            let decoded = match enc {
+                ContentEncoding::Gzip => crate::httpcache::gunzip(&wire, 64 * 1024),
+                ContentEncoding::Zstd => zstd::stream::decode_all(wire.as_slice()).unwrap(),
+                ContentEncoding::Identity => wire,
+            };
+            assert_eq!(decoded, raw_expected);
+        }
     }
 }

@@ -24,6 +24,17 @@ pub struct FieldSelector {
     pub terms: Vec<FieldTerm>,
 }
 
+/// Exact-value push-down summary for one field in a [`FieldSelector`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExactField<'a> {
+    /// No positive equality constraint on this field.
+    Any,
+    /// Every matching object must have this exact value for the field.
+    Exact(&'a str),
+    /// Conflicting terms make a match impossible (e.g. `a=x,a=y` or `a=x,a!=x`).
+    Impossible,
+}
+
 impl FieldSelector {
     /// Parses `raw` exactly like upstream `fields.ParseSelector`
     /// (`staging/src/k8s.io/apimachinery/pkg/fields/selector.go:376-457`):
@@ -94,6 +105,71 @@ impl FieldSelector {
             let eq = v.as_deref() == Some(t.value.as_str());
             eq != t.negate
         })
+    }
+
+    /// True when every term selects only on `metadata.name` or
+    /// `metadata.namespace`, so full spec/status decoding is unnecessary.
+    #[must_use]
+    pub(crate) fn is_metadata_only(&self) -> bool {
+        self.terms
+            .iter()
+            .all(|t| matches!(t.field.as_str(), "metadata.name" | "metadata.namespace"))
+    }
+
+    /// Evaluates a metadata-only field selector directly against `ObjectMeta`.
+    #[must_use]
+    pub(crate) fn matches_meta(&self, meta: &rk_api_meta::ObjectMeta) -> bool {
+        self.terms.iter().all(|t| {
+            let v = match t.field.as_str() {
+                "metadata.name" => Some(meta.name.as_str()),
+                "metadata.namespace" => Some(meta.namespace.as_str()),
+                _ => None,
+            };
+            let eq = v == Some(t.value.as_str());
+            eq != t.negate
+        })
+    }
+
+    /// Extracts an exact equality constraint for `field` if present.
+    #[must_use]
+    pub(crate) fn exact_value(&self, field: &str) -> ExactField<'_> {
+        let mut exact: Option<&str> = None;
+        for t in &self.terms {
+            if t.field != field || t.negate {
+                continue;
+            }
+            match exact {
+                None => exact = Some(t.value.as_str()),
+                Some(prev) if prev != t.value.as_str() => return ExactField::Impossible,
+                Some(_) => {}
+            }
+        }
+        let Some(v) = exact else {
+            return ExactField::Any;
+        };
+        if self
+            .terms
+            .iter()
+            .any(|t| t.field == field && t.negate && t.value.as_str() == v)
+        {
+            return ExactField::Impossible;
+        }
+        ExactField::Exact(v)
+    }
+
+    #[must_use]
+    pub(crate) fn exact_name(&self) -> ExactField<'_> {
+        self.exact_value("metadata.name")
+    }
+
+    #[must_use]
+    pub(crate) fn exact_namespace(&self) -> ExactField<'_> {
+        self.exact_value("metadata.namespace")
+    }
+
+    #[must_use]
+    pub(crate) fn exact_node_name(&self) -> ExactField<'_> {
+        self.exact_value("spec.nodeName")
     }
 }
 
@@ -251,6 +327,15 @@ impl Selectors {
             .as_ref()
             .is_none_or(|l| l.matches_with(label_lookup(obj.meta())))
             && self.fields.matches(obj)
+    }
+
+    /// Evaluates label + metadata-only field selectors against `ObjectMeta`.
+    #[must_use]
+    pub(crate) fn matches_meta(&self, meta: &rk_api_meta::ObjectMeta) -> bool {
+        self.labels
+            .as_ref()
+            .is_none_or(|l| l.matches_with(label_lookup(meta)))
+            && self.fields.matches_meta(meta)
     }
 }
 

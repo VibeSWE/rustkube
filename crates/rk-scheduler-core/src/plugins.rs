@@ -102,20 +102,6 @@ impl<'a> Cycle<'a> {
             .filter_map(move |&p| pods.get(p as usize).and_then(|s| s.info.as_deref()))
     }
 
-    /// `countPodsMatchSelector`.
-    fn count_matching(&self, node: &'a NodeSlot, sel: &LabelSelector) -> i64 {
-        if sel.is_empty() {
-            return 0;
-        }
-        let ns = self.pod.namespace;
-        let interner = self.interner;
-        let n = self
-            .pod_infos_on(node)
-            .filter(|p| !p.terminating && p.namespace == ns && sel.matches(&p.labels, interner))
-            .count();
-        i64::try_from(n).unwrap_or(i64::MAX)
-    }
-
     /// `matchNodeInclusionPolicies`.
     fn included(&self, c: &SpreadConstraint, node: &NodeInfo) -> bool {
         #[cfg(test)]
@@ -156,6 +142,15 @@ impl<'a> Cycle<'a> {
             slot.info.as_ref().map(|i| (slot, i))
         })
     }
+
+    fn live_nodes_indexed(&self) -> impl Iterator<Item = (u32, &'a NodeSlot, &'a NodeInfo)> + 'a {
+        let snap: &'a ClusterSnapshot = self.snap;
+        let nodes = &snap.nodes;
+        snap.live.iter().filter_map(move |&s| {
+            let slot = nodes.get(s as usize)?;
+            slot.info.as_ref().map(|i| (s, slot, i))
+        })
+    }
 }
 
 // ============================================================================
@@ -184,6 +179,11 @@ pub(crate) struct HardSpread {
 pub(crate) struct PreFilterState {
     hard: Vec<HardSpread>,
     hard_domains: Vec<((u32, Sym), i64)>,
+    /// Per-node bitmask of included hard spread constraints (bits `0..64`),
+    /// avoiding repeated per-constraint pod scans across all live nodes.
+    hard_node_mask: Vec<u64>,
+    /// Deduplicated explicit target namespaces for `InterPodAffinity` fast path.
+    target_ns: Vec<Sym>,
     ipa_active: bool,
     self_affinity: bool,
     aff_counts: Vec<((Sym, Sym), i64)>,
@@ -195,6 +195,8 @@ impl PreFilterState {
     pub(crate) fn clear(&mut self) {
         self.hard.clear();
         self.hard_domains.clear();
+        self.hard_node_mask.clear();
+        self.target_ns.clear();
         self.ipa_active = false;
         self.self_affinity = false;
         self.aff_counts.clear();
@@ -204,6 +206,8 @@ impl PreFilterState {
 
     pub(crate) fn reserve(&mut self, nodes: usize, pods: usize) {
         reserve_capped(&mut self.hard_domains, nodes);
+        reserve_capped(&mut self.hard_node_mask, nodes);
+        reserve_capped(&mut self.target_ns, 16);
         reserve_capped(&mut self.aff_counts, pods);
         reserve_capped(&mut self.anti_counts, pods);
         reserve_capped(&mut self.existing_anti, pods);
@@ -212,6 +216,8 @@ impl PreFilterState {
     pub(crate) fn trim(&mut self, max_bytes: usize) {
         trim_vec(&mut self.hard, max_bytes);
         trim_vec(&mut self.hard_domains, max_bytes);
+        trim_vec(&mut self.hard_node_mask, max_bytes);
+        trim_vec(&mut self.target_ns, max_bytes);
         trim_vec(&mut self.aff_counts, max_bytes);
         trim_vec(&mut self.anti_counts, max_bytes);
         trim_vec(&mut self.existing_anti, max_bytes);
@@ -239,11 +245,16 @@ impl PreFilterState {
             return;
         }
         let hard_cs = || pod.spread.iter().filter(|c| c.hard);
-        for (slot, info) in cy.live_nodes() {
+        self.hard_node_mask.clear();
+        self.hard_node_mask.resize(cy.snap.nodes.len(), 0);
+        // Pass 1: discover eligible topology domains and record per-node
+        // inclusion bitmasks in O(N * H) without touching any pods.
+        for (node_idx, _, info) in cy.live_nodes_indexed() {
             if !has_all_keys(info, hard_cs()) {
                 continue;
             }
-            for h in &self.hard {
+            let mut mask = 0u64;
+            for (h_pos, h) in self.hard.iter().enumerate() {
                 let Some(c) = pod.spread.get(h.idx as usize) else {
                     continue;
                 };
@@ -253,11 +264,21 @@ impl PreFilterState {
                 let Some(value) = info.labels.get(c.topology_key) else {
                     continue;
                 };
-                let count = cy.count_matching(slot, &c.selector);
-                self.hard_domains.push(((h.idx, value), count));
+                if h_pos < 64 {
+                    mask |= 1u64 << h_pos;
+                }
+                self.hard_domains.push(((h.idx, value), 0));
+            }
+            if mask != 0 {
+                if let Some(m) = self.hard_node_mask.get_mut(node_idx as usize) {
+                    *m = mask;
+                }
             }
         }
         coalesce(&mut self.hard_domains);
+        if !self.hard_domains.is_empty() {
+            self.count_hard_spread_pods(cy);
+        }
         for h in &mut self.hard {
             let mut min = i64::from(i32::MAX);
             let mut min2 = i64::from(i32::MAX);
@@ -279,6 +300,71 @@ impl PreFilterState {
             h.min2 = min2;
             h.min_domain = min_domain;
             h.num_domains = domains;
+        }
+    }
+
+    /// Pass 2 of [`Self::prefilter_spread`]: single scan over pods in
+    /// `pod.namespace` (`O(P_ns * H)`), never scanning unrelated namespaces or
+    /// re-scanning pods per constraint on every node.
+    fn count_hard_spread_pods(&mut self, cy: &Cycle<'_>) {
+        let pod = cy.pod;
+        let hard_cs = || pod.spread.iter().filter(|c| c.hard);
+        let many_hard = self.hard.len() > 64;
+        for &ps in cy.snap.pods_in_namespace(pod.namespace) {
+            let Some(pslot) = cy.snap.pods.get(ps as usize) else {
+                continue;
+            };
+            let Some(p) = pslot.info.as_deref() else {
+                continue;
+            };
+            if p.terminating {
+                continue;
+            }
+            let mask = self
+                .hard_node_mask
+                .get(pslot.node as usize)
+                .copied()
+                .unwrap_or(0);
+            if mask == 0 && !many_hard {
+                continue;
+            }
+            let Some(node_info) = cy
+                .snap
+                .nodes
+                .get(pslot.node as usize)
+                .and_then(|n| n.info.as_ref())
+            else {
+                continue;
+            };
+            if many_hard && !has_all_keys(node_info, hard_cs()) {
+                continue;
+            }
+            for (h_pos, h) in self.hard.iter().enumerate() {
+                let Some(c) = pod.spread.get(h.idx as usize) else {
+                    continue;
+                };
+                if h_pos < 64 {
+                    if (mask & (1u64 << h_pos)) == 0 {
+                        continue;
+                    }
+                } else if !cy.included(c, node_info) {
+                    continue;
+                }
+                if c.selector.is_empty() || !c.selector.matches(&p.labels, cy.interner) {
+                    continue;
+                }
+                let Some(value) = node_info.labels.get(c.topology_key) else {
+                    continue;
+                };
+                if let Ok(i) = self
+                    .hard_domains
+                    .binary_search_by_key(&(h.idx, value), |e| e.0)
+                {
+                    if let Some(e) = self.hard_domains.get_mut(i) {
+                        e.1 = e.1.saturating_add(1);
+                    }
+                }
+            }
         }
     }
 
@@ -312,19 +398,74 @@ impl PreFilterState {
         let aff = &pod.required_affinity;
         let anti = &pod.required_anti_affinity;
         if !aff.is_empty() || !anti.is_empty() {
-            for (slot, info) in cy.live_nodes() {
-                for p in cy.pod_infos_on(slot) {
-                    if !aff.is_empty() && aff.iter().all(|t| cy.incoming_term_matches(t, p)) {
-                        for t in aff {
-                            if let Some(v) = info.labels.get(t.topology_key) {
-                                self.aff_counts.push(((t.topology_key, v), 1));
+            // Fast path: when every anti-affinity term targets only explicit
+            // namespaces (no `namespaceSelector`) and required affinity either
+            // is empty or has at least one explicit-namespace term (all
+            // required affinity terms must match the same pod), scan only
+            // `pods_by_ns` for those namespaces instead of the whole cluster.
+            let aff_narrow = aff
+                .iter()
+                .find(|t| matches!(t.ns_selector, LabelSelector::Nothing));
+            let anti_all_narrow = anti
+                .iter()
+                .all(|t| matches!(t.ns_selector, LabelSelector::Nothing));
+            if (aff.is_empty() || aff_narrow.is_some()) && anti_all_narrow {
+                self.target_ns.clear();
+                if let Some(t) = aff_narrow {
+                    self.target_ns.extend_from_slice(&t.namespaces);
+                }
+                for t in anti {
+                    self.target_ns.extend_from_slice(&t.namespaces);
+                }
+                self.target_ns.sort_unstable();
+                self.target_ns.dedup();
+                for &ns in &self.target_ns {
+                    for &ps in cy.snap.pods_in_namespace(ns) {
+                        let Some(pslot) = cy.snap.pods.get(ps as usize) else {
+                            continue;
+                        };
+                        let Some(p) = pslot.info.as_deref() else {
+                            continue;
+                        };
+                        let Some(info) = cy
+                            .snap
+                            .nodes
+                            .get(pslot.node as usize)
+                            .and_then(|n| n.info.as_ref())
+                        else {
+                            continue;
+                        };
+                        if !aff.is_empty() && aff.iter().all(|t| cy.incoming_term_matches(t, p)) {
+                            for t in aff {
+                                if let Some(v) = info.labels.get(t.topology_key) {
+                                    self.aff_counts.push(((t.topology_key, v), 1));
+                                }
+                            }
+                        }
+                        for t in anti {
+                            if cy.incoming_term_matches(t, p) {
+                                if let Some(v) = info.labels.get(t.topology_key) {
+                                    self.anti_counts.push(((t.topology_key, v), 1));
+                                }
                             }
                         }
                     }
-                    for t in anti {
-                        if cy.incoming_term_matches(t, p) {
-                            if let Some(v) = info.labels.get(t.topology_key) {
-                                self.anti_counts.push(((t.topology_key, v), 1));
+                }
+            } else {
+                for (slot, info) in cy.live_nodes() {
+                    for p in cy.pod_infos_on(slot) {
+                        if !aff.is_empty() && aff.iter().all(|t| cy.incoming_term_matches(t, p)) {
+                            for t in aff {
+                                if let Some(v) = info.labels.get(t.topology_key) {
+                                    self.aff_counts.push(((t.topology_key, v), 1));
+                                }
+                            }
+                        }
+                        for t in anti {
+                            if cy.incoming_term_matches(t, p) {
+                                if let Some(v) = info.labels.get(t.topology_key) {
+                                    self.anti_counts.push(((t.topology_key, v), 1));
+                                }
                             }
                         }
                     }
@@ -1214,6 +1355,15 @@ pub(crate) struct PreScoreState {
     pub(crate) balanced_active: bool,
     soft: Vec<SoftSpread>,
     soft_domains: Vec<((u32, Sym), i64)>,
+    /// Per-(constraint, node_slot) counts for `kubernetes.io/hostname` soft
+    /// spread constraints, computed once over `pods_by_ns` instead of scanning
+    /// every pod on every feasible node during Score.
+    soft_host_counts: Vec<((u32, u32), i64)>,
+    /// Lazy per-node inclusion bitmask for non-hostname soft spread constraints
+    /// (bit 63 = computed, bits `0..63` = constraint included).
+    soft_node_mask: Vec<u64>,
+    /// Deduplicated explicit target namespaces for `InterPodAffinity` PreScore.
+    target_ns: Vec<Sym>,
     /// Per feasible node: `IgnoredNodes` membership for soft spread.
     pub(crate) spread_ignored: Vec<bool>,
     ipa: Vec<((Sym, Sym), i64)>,
@@ -1222,6 +1372,9 @@ pub(crate) struct PreScoreState {
 impl PreScoreState {
     pub(crate) fn reserve(&mut self, nodes: usize, pods: usize) {
         reserve_capped(&mut self.soft_domains, nodes);
+        reserve_capped(&mut self.soft_host_counts, nodes);
+        reserve_capped(&mut self.soft_node_mask, nodes);
+        reserve_capped(&mut self.target_ns, 16);
         reserve_capped(&mut self.spread_ignored, nodes);
         reserve_capped(&mut self.ipa, pods.max(nodes));
     }
@@ -1229,6 +1382,9 @@ impl PreScoreState {
     pub(crate) fn trim(&mut self, max_bytes: usize) {
         trim_vec(&mut self.soft, max_bytes);
         trim_vec(&mut self.soft_domains, max_bytes);
+        trim_vec(&mut self.soft_host_counts, max_bytes);
+        trim_vec(&mut self.soft_node_mask, max_bytes);
+        trim_vec(&mut self.target_ns, max_bytes);
         trim_vec(&mut self.spread_ignored, max_bytes);
         trim_vec(&mut self.ipa, max_bytes);
     }
@@ -1245,6 +1401,7 @@ impl PreScoreState {
         let pod = cy.pod;
         self.soft.clear();
         self.soft_domains.clear();
+        self.soft_host_counts.clear();
         self.spread_ignored.clear();
         self.spread_active = false;
         for (i, c) in pod.spread.iter().enumerate() {
@@ -1277,6 +1434,7 @@ impl PreScoreState {
                     continue;
                 };
                 if c.topology_key == Sym::LABEL_HOSTNAME {
+                    self.soft_host_counts.push(((s.idx, n), 0));
                     continue;
                 }
                 let v = info.labels.get(c.topology_key).unwrap_or(Sym::EMPTY);
@@ -1284,6 +1442,7 @@ impl PreScoreState {
             }
         }
         coalesce(&mut self.soft_domains);
+        coalesce(&mut self.soft_host_counts);
         let host_size = feasible.len().saturating_sub(ignored);
         for s in &mut self.soft {
             let is_host = pod
@@ -1302,29 +1461,161 @@ impl PreScoreState {
 
     fn count_soft_domains(&mut self, cy: &Cycle<'_>) {
         let pod = cy.pod;
+        let ns_pods = cy.snap.pods_in_namespace(pod.namespace);
+        if ns_pods.is_empty() {
+            return;
+        }
+        let has_non_host = !self.soft_domains.is_empty();
+        let has_host = !self.soft_host_counts.is_empty();
+        if !has_non_host && !has_host {
+            return;
+        }
         let require_all = !pod.spread_system_defaulted;
-        for (slot, info) in cy.live_nodes() {
-            if require_all && !has_all_keys(info, pod.spread.iter().filter(|c| !c.hard)) {
+        if has_non_host {
+            self.soft_node_mask.clear();
+            self.soft_node_mask.resize(cy.snap.nodes.len(), 0);
+        }
+        for &ps in ns_pods {
+            let Some(pslot) = cy.snap.pods.get(ps as usize) else {
+                continue;
+            };
+            let Some(p) = pslot.info.as_deref() else {
+                continue;
+            };
+            if p.terminating {
                 continue;
             }
-            for s in &self.soft {
+            let node_idx = pslot.node;
+            let Some(node_info) = cy
+                .snap
+                .nodes
+                .get(node_idx as usize)
+                .and_then(|n| n.info.as_ref())
+            else {
+                continue;
+            };
+            let node_mask = if has_non_host {
+                self.soft_node_inclusion_mask(cy, node_idx, node_info, require_all)
+            } else {
+                0
+            };
+            self.record_soft_spread_pod(
+                cy,
+                p,
+                node_idx,
+                node_info,
+                node_mask,
+                has_non_host,
+                has_host,
+                require_all,
+            );
+        }
+    }
+
+    fn soft_node_inclusion_mask(
+        &mut self,
+        cy: &Cycle<'_>,
+        node_idx: u32,
+        node_info: &NodeInfo,
+        require_all: bool,
+    ) -> u64 {
+        const SEEN_BIT: u64 = 1u64 << 63;
+        let cached = self
+            .soft_node_mask
+            .get(node_idx as usize)
+            .copied()
+            .unwrap_or(0);
+        if (cached & SEEN_BIT) != 0 {
+            return cached;
+        }
+        let pod = cy.pod;
+        let mut mask = SEEN_BIT;
+        if !require_all || has_all_keys(node_info, pod.spread.iter().filter(|c| !c.hard)) {
+            for (s_pos, s) in self.soft.iter().enumerate().take(63) {
                 let Some(c) = pod.spread.get(s.idx as usize) else {
                     continue;
                 };
-                // Domain probe before `matchNodeInclusionPolicies`: both are
-                // pure skip conditions, and the binary search alone rejects
-                // every hostname-keyed constraint (scored per node, never in
-                // `soft_domains`) and every domain without a feasible node.
-                let v = info.labels.get(c.topology_key).unwrap_or(Sym::EMPTY);
-                let Ok(i) = self.soft_domains.binary_search_by_key(&(s.idx, v), |e| e.0) else {
-                    continue;
-                };
-                if !cy.included(c, info) {
+                if c.topology_key == Sym::LABEL_HOSTNAME {
                     continue;
                 }
-                let count = cy.count_matching(slot, &c.selector);
+                let v = node_info.labels.get(c.topology_key).unwrap_or(Sym::EMPTY);
+                if self
+                    .soft_domains
+                    .binary_search_by_key(&(s.idx, v), |e| e.0)
+                    .is_ok()
+                    && cy.included(c, node_info)
+                {
+                    mask |= 1u64 << s_pos;
+                }
+            }
+        }
+        if let Some(slot_mask) = self.soft_node_mask.get_mut(node_idx as usize) {
+            *slot_mask = mask;
+        }
+        mask
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_soft_spread_pod(
+        &mut self,
+        cy: &Cycle<'_>,
+        p: &PodInfo,
+        node_idx: u32,
+        node_info: &NodeInfo,
+        node_mask: u64,
+        has_non_host: bool,
+        has_host: bool,
+        require_all: bool,
+    ) {
+        let pod = cy.pod;
+        for (s_pos, s) in self.soft.iter().enumerate() {
+            let Some(c) = pod.spread.get(s.idx as usize) else {
+                continue;
+            };
+            if c.topology_key == Sym::LABEL_HOSTNAME {
+                if !has_host || c.selector.is_empty() {
+                    continue;
+                }
+                if let Ok(i) = self
+                    .soft_host_counts
+                    .binary_search_by_key(&(s.idx, node_idx), |e| e.0)
+                {
+                    if c.selector.matches(&p.labels, cy.interner) {
+                        if let Some(e) = self.soft_host_counts.get_mut(i) {
+                            e.1 = e.1.saturating_add(1);
+                        }
+                    }
+                }
+                continue;
+            }
+            if !has_non_host {
+                continue;
+            }
+            if s_pos < 63 {
+                if (node_mask & (1u64 << s_pos)) == 0 {
+                    continue;
+                }
+            } else {
+                if require_all && !has_all_keys(node_info, pod.spread.iter().filter(|c| !c.hard)) {
+                    continue;
+                }
+                let v = node_info.labels.get(c.topology_key).unwrap_or(Sym::EMPTY);
+                if self
+                    .soft_domains
+                    .binary_search_by_key(&(s.idx, v), |e| e.0)
+                    .is_err()
+                    || !cy.included(c, node_info)
+                {
+                    continue;
+                }
+            }
+            if c.selector.is_empty() || !c.selector.matches(&p.labels, cy.interner) {
+                continue;
+            }
+            let v = node_info.labels.get(c.topology_key).unwrap_or(Sym::EMPTY);
+            if let Ok(i) = self.soft_domains.binary_search_by_key(&(s.idx, v), |e| e.0) {
                 if let Some(e) = self.soft_domains.get_mut(i) {
-                    e.1 = e.1.saturating_add(count);
+                    e.1 = e.1.saturating_add(1);
                 }
             }
         }
@@ -1333,80 +1624,75 @@ impl PreScoreState {
     fn prescore_interpod(&mut self, cy: &Cycle<'_>) {
         self.ipa.clear();
         let pod = cy.pod;
+        let mut any = false;
+        // Part 1: existing pods' own affinity/anti-affinity rules against the
+        // incoming pod (`O(#affinity_pods)` regardless of cluster size).
+        for &ps in &cy.snap.affinity_pods {
+            let Some(pslot) = cy.snap.pods.get(ps as usize) else {
+                continue;
+            };
+            let Some(p) = pslot.info.as_deref() else {
+                continue;
+            };
+            let Some(info) = cy
+                .snap
+                .nodes
+                .get(pslot.node as usize)
+                .and_then(|n| n.info.as_ref())
+            else {
+                continue;
+            };
+            any |= process_existing_affinity(&mut self.ipa, cy, p, info);
+        }
+        // Part 2: incoming pod's preferred affinity/anti-affinity rules.
         let has_constraints =
             !pod.preferred_affinity.is_empty() || !pod.preferred_anti_affinity.is_empty();
-        let mut any = false;
         if has_constraints {
-            for (slot, info) in cy.live_nodes() {
-                for p in cy.pod_infos_on(slot) {
-                    any |= self.process_existing(cy, p, info);
+            let all_narrow = pod
+                .preferred_affinity
+                .iter()
+                .chain(pod.preferred_anti_affinity.iter())
+                .all(|wt| matches!(wt.term.ns_selector, LabelSelector::Nothing));
+            if all_narrow {
+                self.target_ns.clear();
+                for wt in pod
+                    .preferred_affinity
+                    .iter()
+                    .chain(pod.preferred_anti_affinity.iter())
+                {
+                    self.target_ns.extend_from_slice(&wt.term.namespaces);
                 }
-            }
-        } else {
-            for &ps in &cy.snap.affinity_pods {
-                let Some(pslot) = cy.snap.pods.get(ps as usize) else {
-                    continue;
-                };
-                let Some(p) = pslot.info.as_deref() else {
-                    continue;
-                };
-                let Some(info) = cy
-                    .snap
-                    .nodes
-                    .get(pslot.node as usize)
-                    .and_then(|n| n.info.as_ref())
-                else {
-                    continue;
-                };
-                any |= self.process_existing(cy, p, info);
+                self.target_ns.sort_unstable();
+                self.target_ns.dedup();
+                for &ns in &self.target_ns {
+                    for &ps in cy.snap.pods_in_namespace(ns) {
+                        let Some(pslot) = cy.snap.pods.get(ps as usize) else {
+                            continue;
+                        };
+                        let Some(p) = pslot.info.as_deref() else {
+                            continue;
+                        };
+                        let Some(info) = cy
+                            .snap
+                            .nodes
+                            .get(pslot.node as usize)
+                            .and_then(|n| n.info.as_ref())
+                        else {
+                            continue;
+                        };
+                        any |= process_incoming_preferred(&mut self.ipa, cy, p, info);
+                    }
+                }
+            } else {
+                for (slot, info) in cy.live_nodes() {
+                    for p in cy.pod_infos_on(slot) {
+                        any |= process_incoming_preferred(&mut self.ipa, cy, p, info);
+                    }
+                }
             }
         }
         coalesce(&mut self.ipa);
         self.ipa_active = any;
-    }
-
-    /// `processExistingPod`; returns `true` when any term recorded a score.
-    fn process_existing(&mut self, cy: &Cycle<'_>, p: &PodInfo, node: &NodeInfo) -> bool {
-        if node.labels.is_empty() {
-            return false;
-        }
-        let before = self.ipa.len();
-        let pod = cy.pod;
-        for wt in &pod.preferred_affinity {
-            if cy.incoming_term_matches(&wt.term, p) {
-                self.record(node, wt.term.topology_key, i64::from(wt.weight));
-            }
-        }
-        for wt in &pod.preferred_anti_affinity {
-            if cy.incoming_term_matches(&wt.term, p) {
-                self.record(node, wt.term.topology_key, -i64::from(wt.weight));
-            }
-        }
-        if cy.hard_pod_affinity_weight > 0 {
-            for t in &p.required_affinity {
-                if cy.existing_term_matches(t) {
-                    self.record(node, t.topology_key, i64::from(cy.hard_pod_affinity_weight));
-                }
-            }
-        }
-        for wt in &p.preferred_affinity {
-            if cy.existing_term_matches(&wt.term) {
-                self.record(node, wt.term.topology_key, i64::from(wt.weight));
-            }
-        }
-        for wt in &p.preferred_anti_affinity {
-            if cy.existing_term_matches(&wt.term) {
-                self.record(node, wt.term.topology_key, -i64::from(wt.weight));
-            }
-        }
-        self.ipa.len() > before
-    }
-
-    #[inline]
-    fn record(&mut self, node: &NodeInfo, key: Sym, weight: i64) {
-        if let Some(v) = node.labels.get(key) {
-            self.ipa.push(((key, v), weight));
-        }
     }
 
     /// Raw `[TaintToleration, NodeAffinity, NodeResourcesFit,
@@ -1416,6 +1702,7 @@ impl PreScoreState {
     pub(crate) fn raw_scores(
         &self,
         cy: &Cycle<'_>,
+        slot_idx: u32,
         slot: &NodeSlot,
         node: &NodeInfo,
         feasible_pos: usize,
@@ -1436,7 +1723,7 @@ impl PreScoreState {
             out[3] = if ignored {
                 -1
             } else {
-                self.spread_score(cy, slot, node)
+                self.spread_score(cy, slot_idx, node)
             };
         }
         if self.ipa_active {
@@ -1448,7 +1735,7 @@ impl PreScoreState {
         out
     }
 
-    fn spread_score(&self, cy: &Cycle<'_>, slot: &NodeSlot, node: &NodeInfo) -> i64 {
+    fn spread_score(&self, cy: &Cycle<'_>, slot_idx: u32, node: &NodeInfo) -> i64 {
         let mut score = 0.0f64;
         for s in &self.soft {
             let Some(c) = cy.pod.spread.get(s.idx as usize) else {
@@ -1458,7 +1745,7 @@ impl PreScoreState {
                 continue;
             };
             let cnt = if c.topology_key == Sym::LABEL_HOSTNAME {
-                cy.count_matching(slot, &c.selector)
+                lookup(&self.soft_host_counts, (s.idx, slot_idx)).unwrap_or(0)
             } else {
                 lookup(&self.soft_domains, (s.idx, v)).unwrap_or(0)
             };
@@ -1466,6 +1753,74 @@ impl PreScoreState {
         }
         round_f64(score)
     }
+}
+
+#[inline]
+fn record_ipa(ipa: &mut Vec<((Sym, Sym), i64)>, node: &NodeInfo, key: Sym, weight: i64) {
+    if let Some(v) = node.labels.get(key) {
+        ipa.push(((key, v), weight));
+    }
+}
+
+/// Incoming pod's preferred affinity/anti-affinity terms vs existing pod `p`.
+fn process_incoming_preferred(
+    ipa: &mut Vec<((Sym, Sym), i64)>,
+    cy: &Cycle<'_>,
+    p: &PodInfo,
+    node: &NodeInfo,
+) -> bool {
+    if node.labels.is_empty() {
+        return false;
+    }
+    let before = ipa.len();
+    let pod = cy.pod;
+    for wt in &pod.preferred_affinity {
+        if cy.incoming_term_matches(&wt.term, p) {
+            record_ipa(ipa, node, wt.term.topology_key, i64::from(wt.weight));
+        }
+    }
+    for wt in &pod.preferred_anti_affinity {
+        if cy.incoming_term_matches(&wt.term, p) {
+            record_ipa(ipa, node, wt.term.topology_key, -i64::from(wt.weight));
+        }
+    }
+    ipa.len() > before
+}
+
+/// Existing pod `p`'s own affinity/anti-affinity terms vs the incoming pod.
+fn process_existing_affinity(
+    ipa: &mut Vec<((Sym, Sym), i64)>,
+    cy: &Cycle<'_>,
+    p: &PodInfo,
+    node: &NodeInfo,
+) -> bool {
+    if node.labels.is_empty() {
+        return false;
+    }
+    let before = ipa.len();
+    if cy.hard_pod_affinity_weight > 0 {
+        for t in &p.required_affinity {
+            if cy.existing_term_matches(t) {
+                record_ipa(
+                    ipa,
+                    node,
+                    t.topology_key,
+                    i64::from(cy.hard_pod_affinity_weight),
+                );
+            }
+        }
+    }
+    for wt in &p.preferred_affinity {
+        if cy.existing_term_matches(&wt.term) {
+            record_ipa(ipa, node, wt.term.topology_key, i64::from(wt.weight));
+        }
+    }
+    for wt in &p.preferred_anti_affinity {
+        if cy.existing_term_matches(&wt.term) {
+            record_ipa(ipa, node, wt.term.topology_key, -i64::from(wt.weight));
+        }
+    }
+    ipa.len() > before
 }
 
 /// `InterPodAffinity` Score of one node: saturating sum of the coalesced

@@ -27,10 +27,11 @@ use rk_informer::{InformerEvent, Lister, ObjectKey, SharedIndexInformer};
 use crate::patch::{patch_owner_references, send_status_patch, status_diff_patch_bytes};
 use crate::resource::Kube;
 use crate::util::{
-    ClaimDecision, ControllerContext, classify_claim, client_err, controller_ref,
-    is_already_exists, is_namespace_terminating, is_not_found, is_pod_active, is_pod_available,
-    is_pod_ready, is_pod_terminal, labels_contain, new_controller_ref, object_ref,
-    pod_from_template, pod_ready_time, pods_to_delete, selector_matches, time_add_secs,
+    ClaimDecision, ControllerContext, claim_candidates, classify_claim, client_err, controller_ref,
+    ensure_owner_uid_index, is_already_exists, is_namespace_terminating, is_not_found,
+    is_pod_active, is_pod_available, is_pod_ready, is_pod_terminal, labels_contain,
+    list_namespace_by_owner_uid, new_controller_ref, object_ref, pod_from_template, pod_ready_time,
+    pods_to_delete, selector_matches, time_add_secs,
 };
 
 /// Upstream `BurstReplicas` (`500`): maximum creations/deletions per sync.
@@ -49,8 +50,67 @@ pub fn rs_replicas(rs: &ReplicaSet) -> i32 {
     rs.spec.replicas.unwrap_or(1)
 }
 
+/// Maximum in-flight operations executed concurrently within one slow-start
+/// batch or bounded parallel deletion pass.
+pub(crate) const MAX_CONCURRENT_BATCH_OPS: usize = 32;
+
+/// Polls up to `concurrency` futures concurrently until all items from `iter`
+/// complete, feeding each result to `on_done` as it finishes.
+pub(crate) async fn run_bounded<I, Fut, Out>(
+    mut iter: I,
+    concurrency: usize,
+    mut on_done: impl FnMut(Out),
+) where
+    I: Iterator<Item = Fut>,
+    Fut: core::future::Future<Output = Out>,
+{
+    let cap = concurrency.max(1);
+    let mut in_flight: Vec<core::pin::Pin<Box<Fut>>> = Vec::with_capacity(cap);
+    for _ in 0..cap {
+        let Some(fut) = iter.next() else {
+            break;
+        };
+        in_flight.push(Box::pin(fut));
+    }
+    if in_flight.is_empty() {
+        return;
+    }
+    core::future::poll_fn(|cx| {
+        let mut idx = 0;
+        while idx < in_flight.len() {
+            let polled = if let Some(slot) = in_flight.get_mut(idx) {
+                slot.as_mut().poll(cx)
+            } else {
+                break;
+            };
+            match polled {
+                core::task::Poll::Ready(out) => {
+                    on_done(out);
+                    if let Some(next_fut) = iter.next() {
+                        if let Some(slot) = in_flight.get_mut(idx) {
+                            *slot = Box::pin(next_fut);
+                        }
+                    } else {
+                        in_flight.swap_remove(idx);
+                    }
+                }
+                core::task::Poll::Pending => {
+                    idx += 1;
+                }
+            }
+        }
+        if in_flight.is_empty() {
+            core::task::Poll::Ready(())
+        } else {
+            core::task::Poll::Pending
+        }
+    })
+    .await;
+}
+
 /// Upstream `slowStartBatch`: runs `count` operations in exponentially growing
-/// batches (`initial`, `2*initial`, ...), stopping after the first batch that
+/// batches (`initial`, `2*initial`, ...), executing each batch concurrently up
+/// to [`MAX_CONCURRENT_BATCH_OPS`] and stopping after the first batch that
 /// reports a failure. Returns `(successes, first_error)`.
 pub async fn slow_start_batch<F, Fut>(
     count: usize,
@@ -66,17 +126,17 @@ where
     let mut batch = initial.max(1).min(count);
     while batch > 0 {
         let mut first_err = None;
-        for _ in 0..batch {
-            match op().await {
-                Ok(true) => successes += 1,
-                Ok(false) => {}
-                Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
+        let concurrency = batch.min(MAX_CONCURRENT_BATCH_OPS);
+        run_bounded((0..batch).map(|_| op()), concurrency, |res| match res {
+            Ok(true) => successes += 1,
+            Ok(false) => {}
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
                 }
             }
-        }
+        })
+        .await;
         if first_err.is_some() {
             return (successes, first_err);
         }
@@ -303,6 +363,8 @@ where
         pod_informer: &SharedIndexInformer<PodObj>,
         expectations: ControllerExpectations<ObjectKey>,
     ) -> Self {
+        ensure_owner_uid_index(rs_informer);
+        ensure_owner_uid_index(pod_informer);
         Self {
             ctx,
             rs_lister: rs_informer.lister(),
@@ -440,18 +502,21 @@ where
         let Some(owner) = controller_ref(&rs.metadata) else {
             return claimed.to_vec();
         };
-        let related_rs: Vec<String> = self
-            .rs_lister
-            .list_namespace(&rs.metadata.namespace)
-            .iter()
-            .filter(|r| controller_ref(&r.metadata).is_some_and(|c| c.uid == owner.uid))
-            .map(|r| r.metadata.uid.clone())
-            .collect();
-        self.pod_lister
-            .list_namespace(&rs.metadata.namespace)
-            .into_iter()
-            .filter(|p| controller_ref(&p.metadata).is_some_and(|c| related_rs.contains(&c.uid)))
-            .collect()
+        let related_rs: Vec<String> =
+            list_namespace_by_owner_uid(&self.rs_lister, &rs.metadata.namespace, &owner.uid)
+                .iter()
+                .filter(|r| controller_ref(&r.metadata).is_some_and(|c| c.uid == owner.uid))
+                .map(|r| r.metadata.uid.clone())
+                .collect();
+        let mut out = Vec::new();
+        for rs_uid in &related_rs {
+            for p in list_namespace_by_owner_uid(&self.pod_lister, &rs.metadata.namespace, rs_uid) {
+                if controller_ref(&p.metadata).is_some_and(|c| c.uid == *rs_uid) {
+                    out.push(p);
+                }
+            }
+        }
+        out
     }
 
     async fn create_one(&self, rs: &ReplicaSet) -> Result<bool, ControllerError> {
@@ -516,25 +581,29 @@ where
                 victims.iter().map(|p| p.metadata.uid.clone()),
             );
             let mut first_err = None;
-            for pod in victims {
-                let opts = DeleteOptions {
-                    preconditions: Some(Box::new(Preconditions {
-                        uid: Some(pod.metadata.uid.clone()),
-                        resource_version: None,
-                    })),
-                    ..DeleteOptions::default()
-                };
-                let res = self
-                    .ctx
-                    .sink
-                    .delete_typed::<PodObj>(
-                        &self.ctx.request,
-                        NamespaceScope::namespaced(pod.metadata.namespace.clone()),
-                        &pod.metadata.name,
-                        &opts,
-                    )
-                    .await;
-                match res {
+            run_bounded(
+                victims.into_iter().map(|pod| async move {
+                    let opts = DeleteOptions {
+                        preconditions: Some(Box::new(Preconditions {
+                            uid: Some(pod.metadata.uid.clone()),
+                            resource_version: None,
+                        })),
+                        ..DeleteOptions::default()
+                    };
+                    let res = self
+                        .ctx
+                        .sink
+                        .delete_typed::<PodObj>(
+                            &self.ctx.request,
+                            NamespaceScope::namespaced(pod.metadata.namespace.clone()),
+                            &pod.metadata.name,
+                            &opts,
+                        )
+                        .await;
+                    (pod, res)
+                }),
+                MAX_CONCURRENT_BATCH_OPS,
+                |(pod, res)| match res {
                     Ok(_) => {
                         self.ctx.emit_event(
                             "replicaset-controller",
@@ -551,8 +620,9 @@ where
                             first_err = Some(e);
                         }
                     }
-                }
-            }
+                },
+            )
+            .await;
             return first_err.map_or(Ok(()), Err);
         }
         Ok(())
@@ -588,14 +658,13 @@ where
     /// the selector-matched, controlled Pods — `controller_utils.go`).
     fn terminating_replicas(&self, rs: &ReplicaSet) -> i32 {
         let selector = rs.spec.selector.as_deref();
-        let n = self
-            .pod_lister
-            .list_namespace(&rs.metadata.namespace)
-            .iter()
-            .filter(|p| controller_ref(&p.metadata).is_some_and(|c| c.uid == rs.metadata.uid))
-            .filter(|p| selector_matches(selector, p.metadata.labels_or_empty()))
-            .filter(|p| p.metadata.deletion_timestamp.is_some() && !is_pod_terminal(p))
-            .count();
+        let n =
+            list_namespace_by_owner_uid(&self.pod_lister, &rs.metadata.namespace, &rs.metadata.uid)
+                .iter()
+                .filter(|p| controller_ref(&p.metadata).is_some_and(|c| c.uid == rs.metadata.uid))
+                .filter(|p| selector_matches(selector, p.metadata.labels_or_empty()))
+                .filter(|p| p.metadata.deletion_timestamp.is_some() && !is_pod_terminal(p))
+                .count();
         i32::try_from(n).unwrap_or(i32::MAX)
     }
 
@@ -606,22 +675,43 @@ where
             return Ok(ReconcileAction::Done);
         };
         let needs_sync = self.expectations.satisfied_expectations(key);
-        let active: Vec<Arc<PodObj>> = self
-            .pod_lister
-            .list_namespace(key.namespace())
-            .into_iter()
-            .filter(|p| is_pod_active(p))
-            .collect();
+        let selector = rs.spec.selector.as_deref();
+        let candidates = claim_candidates(
+            &self.pod_lister,
+            key.namespace(),
+            &rs.metadata.uid,
+            selector,
+        );
+        let mut active: Vec<Arc<PodObj>> = Vec::with_capacity(candidates.len());
+        let mut terminating_count = 0usize;
+        for p in candidates {
+            if is_pod_active(&p) {
+                active.push(p);
+            } else if controller_ref(&p.metadata).is_some_and(|c| c.uid == rs.metadata.uid)
+                && selector_matches(selector, p.metadata.labels_or_empty())
+                && p.metadata.deletion_timestamp.is_some()
+                && !is_pod_terminal(&p)
+            {
+                terminating_count += 1;
+            }
+        }
         let claimed = self.claim_pods(&rs, active).await?;
         let mut manage_err = None;
+        let mut scaled_down = false;
         if needs_sync && rs.metadata.deletion_timestamp.is_none() {
+            let desired = usize::try_from(rs_replicas(&rs).max(0)).unwrap_or(0);
+            scaled_down = claimed.len() > desired;
             if let Err(e) = self.manage_replicas(key, &claimed, &rs).await {
                 manage_err = Some(e);
             }
         }
         let now = self.ctx.now();
         let mut status = calculate_status(&rs, &claimed, manage_err.as_ref(), now);
-        status.terminating_replicas = Some(self.terminating_replicas(&rs));
+        status.terminating_replicas = Some(if scaled_down {
+            self.terminating_replicas(&rs)
+        } else {
+            i32::try_from(terminating_count).unwrap_or(i32::MAX)
+        });
         let unchanged = rs.status == status;
         // An unchanged status reads the cached entry in place (no deep clone).
         let written;
@@ -986,5 +1076,56 @@ mod tests {
             assert!(tracker.observe(&exp, &key, &new), "iteration {i}");
             assert!(exp.satisfied_expectations(&key), "iteration {i}");
         }
+    }
+
+    #[tokio::test]
+    async fn slow_start_batch_runs_each_batch_concurrently_and_stops_after_failing_batch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Batches for count=7, initial=1 are sizes 1, 2, 4.
+        // Verify batch of size 4 runs all 4 futures concurrently via a barrier.
+        let started = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(tokio::sync::Barrier::new(4));
+
+        let (ok, err) = slow_start_batch(7, 1, || {
+            let idx = started.fetch_add(1, Ordering::SeqCst);
+            let in_flight = Arc::clone(&in_flight);
+            let max_in_flight = Arc::clone(&max_in_flight);
+            let barrier = Arc::clone(&barrier);
+            async move {
+                let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                if idx >= 3 {
+                    // All 4 ops of the 3rd batch must be active concurrently to pass the barrier.
+                    barrier.wait().await;
+                }
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                Ok(true)
+            }
+        })
+        .await;
+        assert_eq!(ok, 7);
+        assert!(err.is_none());
+        assert_eq!(max_in_flight.load(Ordering::SeqCst), 4);
+
+        // Error in batch 2 (indices 1, 2) must still count successes in batch 2
+        // and stop before batch 3 (indices 3..7).
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (ok, err) = slow_start_batch(7, 1, || {
+            let idx = calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if idx == 2 {
+                    Err(ControllerError::reconcile("boom"))
+                } else {
+                    Ok(true)
+                }
+            }
+        })
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(ok, 2);
+        assert!(err.is_some());
     }
 }

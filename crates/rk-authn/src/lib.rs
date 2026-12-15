@@ -76,12 +76,13 @@ pub use der::{
 pub use error::{AuthError, AuthErrorKind, AuthResult};
 pub use jwt::{
     AllowAllBoundObjects, BoundObjectKind, BoundObjectLookup, BoundObjectRecord,
-    DEFAULT_DELETION_GRACE_PERIOD_SECS, DEFAULT_TOKEN_EXPIRATION_SECS, EXTRA_CREDENTIAL_ID,
+    CachedBoundObjectRev, CachedTokenEntry, DEFAULT_DELETION_GRACE_PERIOD_SECS,
+    DEFAULT_TOKEN_EXPIRATION_SECS, DEFAULT_TOKEN_SUCCESS_CACHE_TTL, EXTRA_CREDENTIAL_ID,
     EXTRA_NODE_NAME, EXTRA_NODE_UID, EXTRA_POD_NAME, EXTRA_POD_UID, InMemoryBoundObjectStore,
     IssueTokenParams, IssuedToken, JwsAlgorithm, KubernetesClaims, MAX_TOKEN_EXPIRATION_SECS,
     MIN_TOKEN_EXPIRATION_SECS, NodeRef, ObjectRef, ServiceAccountClaims,
     ServiceAccountTokenAuthenticator, SignatureVerifiedToken, SigningKey, SigningKeyRing,
-    VerificationKey, VerifiedToken, identity_to_user_info, key_id_from_spki_der,
+    TokenSuccessCache, VerificationKey, VerifiedToken, identity_to_user_info, key_id_from_spki_der,
 };
 pub use kubeconfig::{
     AdminKubeconfig, AdminKubeconfigOptions, DEFAULT_ADMIN_CN, DEFAULT_CLUSTER_NAME,

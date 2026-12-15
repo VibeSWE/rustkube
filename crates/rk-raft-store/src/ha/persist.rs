@@ -1251,6 +1251,19 @@ impl<S: BlockStore> WalWriter<S> {
         self.publish_side(side, ckpts)
     }
 
+    /// `true` when [`Self::sync_watermark`] needs to publish an updated watermark.
+    #[must_use]
+    pub fn needs_watermark_sync(&self, supports_mark_slots: bool) -> bool {
+        let published = self.sidecar.watermark;
+        if self.written_mark == published {
+            return false;
+        }
+        if self.marks_on && supports_mark_slots && self.written_mark < published {
+            return false;
+        }
+        true
+    }
+
     /// Publishes the watermark of the last written job into the sidecar (a no-op when it
     /// already holds it). Must run after [`Self::write`] and before the job is reported
     /// to the replica; one call may cover several consecutive jobs. A failure is fatal.
@@ -1261,10 +1274,7 @@ impl<S: BlockStore> WalWriter<S> {
         // Mark slots: the published mark only ever rises (recovery takes the max of the
         // sidecar and the newest slot). Sidecar-only stores keep their exact pre-mark
         // behavior: republish whenever the written mark differs (regress_r2 p1_4).
-        let published = self.sidecar.watermark;
-        if self.written_mark == published
-            || (self.use_marks(ckpts) && self.written_mark < published)
-        {
+        if !self.needs_watermark_sync(ckpts.supports_mark_slots()) {
             return Ok(());
         }
         self.publish_mark(self.written_mark, ckpts)
@@ -1282,6 +1292,130 @@ impl<S: BlockStore> WalWriter<S> {
         let done = self.write(job)?;
         self.sync_watermark(ckpts)?;
         Ok(done)
+    }
+
+    /// Writes one or more consecutive compatible jobs in **one** WAL group commit.
+    ///
+    /// All jobs must already satisfy `!self.needs_hard_state(job)` (same `(term, vote,
+    /// lineage_id)` as the persisted sidecar) and every job after the first must have
+    /// `reset.is_none()`. Emits all entries in order followed by one trailing `HardState`
+    /// record carrying the last job's `hard_state` (with max `commit`), returning one
+    /// [`PersistDone`] per input job with exact per-job WAL LSN spans.
+    pub fn write_batch(
+        &mut self,
+        jobs: &[PersistJob],
+    ) -> core::result::Result<Vec<PersistDone>, PersistFailure> {
+        let Some(first_job) = jobs.first() else {
+            return Ok(Vec::new());
+        };
+        if jobs.len() == 1 {
+            return self.write(first_job).map(|d| vec![d]);
+        }
+        let hs0 = first_job.hard_state;
+        for (idx, job) in jobs.iter().enumerate() {
+            if self.needs_hard_state(job)
+                || (job.entries.is_empty() && job.reset.is_none())
+                || (idx > 0
+                    && (job.reset.is_some()
+                        || job.hard_state.term != hs0.term
+                        || job.hard_state.vote != hs0.vote
+                        || job.hard_state.lineage_id != hs0.lineage_id))
+            {
+                return Err(PersistFailure::Fatal(err(
+                    ErrorKind::InvalidConfig,
+                    "incompatible jobs passed to WalWriter::write_batch",
+                )));
+            }
+        }
+        self.batch.clear();
+        let too_large =
+            || PersistFailure::Fatal(err(ErrorKind::EntryCorrupt, "HA record over the WAL limit"));
+        let mut offsets: Vec<(u64, u64, u64)> = Vec::with_capacity(jobs.len());
+        let mut rec_offset = 0u64;
+        let mut max_commit = hs0.commit;
+        let mut any_v3 = false;
+        for job in jobs {
+            let start_off = rec_offset;
+            if let Some((i, t)) = job.reset {
+                encode_mark(i, t, &mut self.scratch);
+                if !self.batch.push(WalRecordKind::Checkpoint, &self.scratch) {
+                    return Err(too_large());
+                }
+                rec_offset += 1;
+            }
+            let mut max_raft = job.reset.map_or(0, |r| r.0);
+            for e in &job.entries {
+                max_raft = max_raft.max(e.index);
+                if !self.marks_on && e.raw.len() > LEGACY_WAL_ENTRY_BYTES {
+                    any_v3 = true;
+                }
+                if !self.batch.push(WalRecordKind::Entry, &e.raw) {
+                    return Err(too_large());
+                }
+                rec_offset += 1;
+            }
+            max_commit = max_commit.max(job.hard_state.commit);
+            offsets.push((start_off, rec_offset, max_raft));
+        }
+        let final_hs = HardState {
+            term: hs0.term,
+            vote: hs0.vote,
+            commit: max_commit,
+            lineage_id: hs0.lineage_id,
+        };
+        encode_hs(final_hs, &mut self.scratch);
+        if !self.batch.push(WalRecordKind::HardState, &self.scratch) {
+            return Err(too_large());
+        }
+        let batch_len = self.batch.as_bytes().len();
+        let res = match self.wal.commit(&self.batch) {
+            Ok(info) => {
+                if let Some(last_job) = jobs.last() {
+                    self.written_mark = last_job.watermark;
+                }
+                if any_v3 {
+                    self.marks_on = true;
+                }
+                let mut dones = Vec::with_capacity(jobs.len());
+                for (i, (job, &(start_off, end_off, max_raft))) in
+                    jobs.iter().zip(offsets.iter()).enumerate()
+                {
+                    let wal_first = info.first_index.saturating_add(start_off);
+                    let wal_last = if i + 1 == jobs.len() {
+                        info.last_index
+                    } else if end_off > start_off {
+                        info.first_index.saturating_add(end_off - 1)
+                    } else {
+                        wal_first
+                    };
+                    dones.push(PersistDone {
+                        seq: job.seq,
+                        last: job.last(),
+                        wal_first,
+                        wal_last,
+                        reset: job.reset.map(|r| r.0),
+                        first: job.entries.first().map(|e| e.index),
+                        max_raft,
+                    });
+                }
+                Ok(dones)
+            }
+            Err(e) if e.kind() == WalErrorKind::RingFull && !self.wal.is_poisoned() => {
+                Err(PersistFailure::RingFull)
+            }
+            Err(e) => Err(PersistFailure::Fatal(wal_err("write HA job batch", e))),
+        };
+        if batch_len <= 64 * 1024 {
+            self.idle_rounds = self.idle_rounds.saturating_add(1);
+            if self.idle_rounds >= 64 {
+                self.batch.reset();
+                self.wal.release_scratch();
+                self.idle_rounds = 0;
+            }
+        } else {
+            self.idle_rounds = 0;
+        }
+        res
     }
 
     /// Writes one job in one group commit. Refuses (fatally) a job whose `(term, vote)`

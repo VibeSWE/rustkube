@@ -494,6 +494,8 @@ where
     /// Creates the reconciler over shared informers.
     #[must_use]
     pub fn new(ctx: ControllerContext<C, S>, inf: &StatefulSetInformers) -> Self {
+        crate::util::ensure_owner_uid_index(&inf.pods);
+        crate::util::ensure_owner_uid_index(&inf.revisions);
         let timer = DeadlineTimer::new(ctx.clock.clone());
         Self {
             ctx,
@@ -922,10 +924,20 @@ where
             return Ok(ReconcileAction::Done);
         }
         let selector = set.spec.selector.as_deref();
-        let pods = self.pod_lister.list_namespace(key.namespace());
+        let pods = crate::util::claim_candidates(
+            &self.pod_lister,
+            key.namespace(),
+            &set.metadata.uid,
+            selector,
+        );
         let pods =
             claim_children(&self.ctx, &set.0, selector, pods, |p| is_member_of(&set, p)).await?;
-        let crs = self.cr_lister.list_namespace(key.namespace());
+        let crs = crate::util::claim_candidates(
+            &self.cr_lister,
+            key.namespace(),
+            &set.metadata.uid,
+            selector,
+        );
         let crs = claim_children(&self.ctx, &set.0, selector, crs, |_| true).await?;
         let history = sync_update_revision(
             &self.ctx,

@@ -4,14 +4,21 @@
 //! behind a still-terminating predecessor with the same `namespace/name`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
-use rk_client_api::{RequestContext, RkClient};
+use rk_client_api::{
+    ClientWatchEvent, GetOptions, NamespaceScope, RequestContext, RkClient, WatchOptions,
+    WatchStream,
+};
+use rk_informer::SharedIndexInformer;
 use tokio::sync::{Notify, watch};
 
+use crate::api::{RuntimeClassObj, ServiceObj};
 use crate::clock::SharedClock;
 use crate::config::KubeletConfig;
+use crate::error::{Error, ErrorKind, Result, err};
 use crate::events::EventRecorder;
 use crate::lifecycle::Backoff;
 use crate::probes::ProbeManager;
@@ -257,6 +264,261 @@ impl Clone for PodUpdate {
     }
 }
 
+/// Default TTL for positive `RuntimeClass` cache entries when the watch is not connected.
+const RUNTIME_CLASS_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Default)]
+struct RuntimeClassCacheState {
+    entries: HashMap<String, (String, tokio::time::Instant)>,
+    watched: bool,
+    /// Monotonically incremented on every watch event or watch relist/reset so
+    /// an in-flight `GET` never overwrites newer watch state.
+    generation: u64,
+    watch_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// Watch-backed + short-TTL cache for cluster-scoped `node.k8s.io/v1`
+/// `RuntimeClass` handler lookups. Positive non-empty handlers are cached and
+/// kept current by a single lazy cluster watch; `NotFound`, empty-handler, and
+/// transient API errors are never cached.
+#[derive(Debug)]
+pub(crate) struct RuntimeClassCache {
+    inner: Arc<Mutex<RuntimeClassCacheState>>,
+    ttl: Duration,
+    shutdown: watch::Receiver<bool>,
+}
+
+impl RuntimeClassCache {
+    pub(crate) fn new(shutdown: watch::Receiver<bool>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(RuntimeClassCacheState::default())),
+            ttl: RUNTIME_CLASS_TTL,
+            shutdown,
+        }
+    }
+
+    pub(crate) fn shutdown(&self) {
+        let handle = self
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .watch_task
+            .take();
+        if let Some(h) = handle {
+            h.abort();
+        }
+    }
+
+    pub(crate) async fn lookup<C: RkClient + 'static>(
+        &self,
+        client: &Arc<C>,
+        ctx: &RequestContext,
+        name: &str,
+    ) -> Result<String> {
+        let gen_before = {
+            let st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((handler, fetched_at)) = st.entries.get(name) {
+                if st.watched || fetched_at.elapsed() < self.ttl {
+                    return Ok(handler.clone());
+                }
+            }
+            st.generation
+        };
+        match client
+            .get_typed::<RuntimeClassObj>(
+                ctx,
+                NamespaceScope::Cluster,
+                name,
+                &GetOptions::default(),
+            )
+            .await
+        {
+            Ok(rc) if !rc.0.handler.is_empty() => {
+                let handler = rc.0.handler;
+                let rv = rc.0.metadata.resource_version;
+                let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                if st.generation == gen_before {
+                    st.entries.insert(
+                        name.to_owned(),
+                        (handler.clone(), tokio::time::Instant::now()),
+                    );
+                    st.generation = st.generation.wrapping_add(1);
+                }
+                if st.watch_task.is_none() && !*self.shutdown.borrow() {
+                    st.generation = st.generation.wrapping_add(1);
+                    let inner = Arc::clone(&self.inner);
+                    let client = Arc::clone(client);
+                    let ctx = ctx.clone();
+                    let stop = self.shutdown.clone();
+                    st.watch_task = Some(tokio::spawn(run_runtime_class_watch(
+                        inner, client, ctx, rv, stop,
+                    )));
+                }
+                Ok(handler)
+            }
+            Ok(_) => {
+                let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                if st.generation == gen_before {
+                    st.entries.remove(name);
+                    st.generation = st.generation.wrapping_add(1);
+                }
+                Err(err(
+                    ErrorKind::Config,
+                    format!("RuntimeClass {name:?} has empty handler"),
+                ))
+            }
+            Err(e) if e.is_not_found() => {
+                let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                if st.generation == gen_before {
+                    st.entries.remove(name);
+                    st.generation = st.generation.wrapping_add(1);
+                }
+                Err(err(
+                    ErrorKind::NotFound,
+                    format!("runtimeClass {name:?} not found"),
+                ))
+            }
+            Err(e) => Err(Error::api(&format!("get runtimeClass {name:?}"), e)),
+        }
+    }
+}
+
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
+async fn run_runtime_class_watch<C: RkClient + 'static>(
+    inner: Arc<Mutex<RuntimeClassCacheState>>,
+    client: Arc<C>,
+    ctx: RequestContext,
+    initial_rv: String,
+    mut stop: watch::Receiver<bool>,
+) {
+    let mut rv = initial_rv;
+    let mut needs_relist = rv.is_empty();
+    loop {
+        if *stop.borrow() {
+            break;
+        }
+        if needs_relist {
+            match client
+                .list_typed::<RuntimeClassObj>(
+                    &ctx,
+                    NamespaceScope::Cluster,
+                    &rk_client_api::ListOptions::default(),
+                )
+                .await
+            {
+                Ok(list) => {
+                    let now = tokio::time::Instant::now();
+                    let mut st = inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.entries.clear();
+                    for rc in list.items {
+                        if !rc.0.handler.is_empty() {
+                            st.entries.insert(rc.0.metadata.name, (rc.0.handler, now));
+                        }
+                    }
+                    st.generation = st.generation.wrapping_add(1);
+                    rv = list.metadata.resource_version;
+                    needs_relist = false;
+                }
+                Err(_) => {
+                    {
+                        let mut st = inner.lock().unwrap_or_else(PoisonError::into_inner);
+                        st.watched = false;
+                        st.entries.clear();
+                        st.generation = st.generation.wrapping_add(1);
+                    }
+                    tokio::select! {
+                        () = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                        _ = stop.changed() => break,
+                    }
+                }
+            }
+        }
+        let opts = WatchOptions {
+            resource_version: rv.clone(),
+            allow_watch_bookmarks: true,
+            ..WatchOptions::default()
+        };
+        let Ok(mut stream) = client
+            .watch_typed::<RuntimeClassObj>(&ctx, NamespaceScope::Cluster, &opts)
+            .await
+        else {
+            {
+                let mut st = inner.lock().unwrap_or_else(PoisonError::into_inner);
+                st.watched = false;
+                st.entries.clear();
+                st.generation = st.generation.wrapping_add(1);
+            }
+            needs_relist = true;
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                _ = stop.changed() => break,
+            }
+        };
+        inner.lock().unwrap_or_else(PoisonError::into_inner).watched = true;
+        loop {
+            let ev = tokio::select! {
+                ev = std::future::poll_fn(|cx| core::pin::Pin::new(&mut stream).poll_next_event(cx)) => ev,
+                _ = stop.changed() => {
+                    inner.lock().unwrap_or_else(PoisonError::into_inner).watched = false;
+                    return;
+                }
+            };
+            match ev {
+                Some(Ok(ClientWatchEvent::Added(rc) | ClientWatchEvent::Modified(rc))) => {
+                    if !rc.0.metadata.resource_version.is_empty() {
+                        rv = rc.0.metadata.resource_version;
+                    }
+                    let mut st = inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    if rc.0.handler.is_empty() {
+                        st.entries.remove(&rc.0.metadata.name);
+                    } else {
+                        st.entries.insert(
+                            rc.0.metadata.name,
+                            (rc.0.handler, tokio::time::Instant::now()),
+                        );
+                    }
+                    st.generation = st.generation.wrapping_add(1);
+                }
+                Some(Ok(ClientWatchEvent::Deleted(rc))) => {
+                    if !rc.0.metadata.resource_version.is_empty() {
+                        rv = rc.0.metadata.resource_version;
+                    }
+                    let mut st = inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.entries.remove(&rc.0.metadata.name);
+                    st.generation = st.generation.wrapping_add(1);
+                }
+                Some(Ok(ClientWatchEvent::Bookmark {
+                    resource_version, ..
+                })) => {
+                    if !resource_version.is_empty() {
+                        rv = resource_version;
+                    }
+                }
+                None if !rv.is_empty() => {
+                    // Clean EOF with a valid resume RV: mark not-watched while reconnecting
+                    // and resume from `rv` without discarding current entries.
+                    break;
+                }
+                _ => {
+                    // Error / 410 Expired / empty RV: invalidate cached entries and relist
+                    // before re-enabling `watched = true`.
+                    let mut st = inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.watched = false;
+                    st.entries.clear();
+                    st.generation = st.generation.wrapping_add(1);
+                    rv.clear();
+                    needs_relist = true;
+                    break;
+                }
+            }
+        }
+        inner.lock().unwrap_or_else(PoisonError::into_inner).watched = false;
+    }
+    let mut st = inner.lock().unwrap_or_else(PoisonError::into_inner);
+    st.watched = false;
+    st.watch_task = None;
+}
+
 /// State shared by every worker of one kubelet.
 pub(crate) struct Shared<E: KubeletEnv> {
     pub(crate) senders: Mutex<HashMap<String, watch::Sender<PodUpdate>>>,
@@ -303,6 +565,12 @@ pub(crate) struct Shared<E: KubeletEnv> {
     /// Node-scoped shared ConfigMap / Secret cache (deduplicates across pods
     /// and permanently caches `immutable == Some(true)` objects).
     pub(crate) volume_cache: VolumeSourceCache,
+    /// Shared or kubelet-owned `v1/Service` informer backing `service_env()`.
+    pub(crate) service_informer: Mutex<Option<SharedIndexInformer<ServiceObj>>>,
+    /// Watch-backed + short-TTL cache for `node.k8s.io/v1` `RuntimeClass` lookups.
+    pub(crate) runtime_class_cache: RuntimeClassCache,
+    /// `true` once event-driven PLEG (`PodRuntime::take_events`) is active.
+    pub(crate) pleg_active: AtomicBool,
 }
 
 impl<E: KubeletEnv> Shared<E> {
@@ -312,5 +580,78 @@ impl<E: KubeletEnv> Shared<E> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .contains(uid)
+    }
+
+    /// Clones the attached `v1/Service` informer handle, if configured.
+    pub(crate) fn service_informer(&self) -> Option<SharedIndexInformer<ServiceObj>> {
+        self.service_informer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// `true` when event-driven PLEG is active on this kubelet.
+    pub(crate) fn pleg_active(&self) -> bool {
+        self.pleg_active.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::{SharedClock, SystemClock};
+    use crate::fake::{FakeApiServer, FakeVerb};
+    use rk_client_api::Identity;
+
+    #[tokio::test]
+    async fn runtime_class_cache_caches_hits_and_invalidates_on_delete() {
+        let clock: SharedClock = Arc::new(SystemClock);
+        let server = FakeApiServer::new(clock);
+        let api = Arc::new(server.clone());
+        let ctx = RequestContext::new(Identity::node("n1").expect("id"));
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let cache = RuntimeClassCache::new(stop_rx);
+
+        // Missing RuntimeClass is never cached.
+        assert!(cache.lookup(&api, &ctx, "gvisor").await.is_err());
+        assert_eq!(server.count(FakeVerb::Get, "runtimeclasses"), 1);
+
+        let mut rc = rk_api_node::RuntimeClass::default();
+        rc.metadata.name = "gvisor".to_owned();
+        rc.handler = "runsc".to_owned();
+        server.create(&rc).expect("create rc");
+
+        // First lookup fetches via API; subsequent lookups hit cache with 0 GETs.
+        assert_eq!(
+            cache.lookup(&api, &ctx, "gvisor").await.expect("hit 1"),
+            "runsc"
+        );
+        let gets_after_first = server.count(FakeVerb::Get, "runtimeclasses");
+        for _ in 0..5 {
+            assert_eq!(
+                cache.lookup(&api, &ctx, "gvisor").await.expect("cached"),
+                "runsc"
+            );
+        }
+        assert_eq!(
+            server.count(FakeVerb::Get, "runtimeclasses"),
+            gets_after_first,
+            "cached RuntimeClass must not issue extra GETs"
+        );
+
+        // Deleting the RuntimeClass propagates through the watch and invalidates the cache.
+        server
+            .delete::<rk_api_node::RuntimeClass>("", "gvisor", None)
+            .expect("delete rc");
+        let mut invalidated = false;
+        for _ in 0..32 {
+            if cache.lookup(&api, &ctx, "gvisor").await.is_err() {
+                invalidated = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(invalidated, "deleted RuntimeClass must be invalidated");
+        cache.shutdown();
     }
 }

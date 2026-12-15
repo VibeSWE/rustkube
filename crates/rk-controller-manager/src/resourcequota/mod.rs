@@ -44,7 +44,7 @@ use rk_api_core::{
 };
 use rk_client_api::{
     CollectionRef, GroupVersionResource, ListOptions, NamespaceScope, RequestContext,
-    ResourceObject, RkClient, UpdateOptions,
+    ResourceObject, RkClient,
 };
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
@@ -445,18 +445,14 @@ impl<C: RkClient + Clone + 'static> UsageSource for SyncSource<'_, C> {
         namespace: &str,
     ) -> Result<Option<i64>, String> {
         let cached = match (group, resource) {
-            ("", "configmaps") if self.cached.config_maps.synced_at_least(self.min_rv) => Some(
-                self.cached
-                    .config_maps
-                    .lister
-                    .list_namespace(namespace)
-                    .len(),
-            ),
+            ("", "configmaps") if self.cached.config_maps.synced_at_least(self.min_rv) => {
+                Some(self.cached.config_maps.lister.namespace_len(namespace))
+            }
             ("", "secrets") if self.cached.secrets.synced_at_least(self.min_rv) => {
-                Some(self.cached.secrets.lister.list_namespace(namespace).len())
+                Some(self.cached.secrets.lister.namespace_len(namespace))
             }
             ("", "resourcequotas") if self.cached.quotas.synced_at_least(self.min_rv) => {
-                Some(self.cached.quotas.lister.list_namespace(namespace).len())
+                Some(self.cached.quotas.lister.namespace_len(namespace))
             }
             ("", "replicationcontrollers")
                 if self
@@ -468,8 +464,7 @@ impl<C: RkClient + Clone + 'static> UsageSource for SyncSource<'_, C> {
                     self.cached
                         .replication_controllers
                         .lister
-                        .list_namespace(namespace)
-                        .len(),
+                        .namespace_len(namespace),
                 )
             }
             _ => None,
@@ -716,13 +711,14 @@ where
         let outcome = sync_resource_quota(&source, &quota.0, now).await;
         let mut errors = outcome.errors;
         if let Some(usage) = outcome.update {
+            // Upstream resourcequota-controller RBAC grants `update` without `patch`.
             match self
                 .ctx
                 .sink
                 .update_status(
                     &self.ctx.request,
                     &Kube::new(usage),
-                    &UpdateOptions::default(),
+                    &rk_client_api::UpdateOptions::default(),
                 )
                 .await
             {

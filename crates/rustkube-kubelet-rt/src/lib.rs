@@ -85,12 +85,14 @@ use rk_kubelet::runtime::{
 };
 use rk_kubelet::{Error, ErrorKind, Result};
 use rustkube_rt::api::{
-    ContainerSpec, ContainerState, ContainerStatus, EventKind, ExitInfo, MountSpec, SandboxSpec,
-    SandboxState, SandboxStatus, UserNsMapping as RtUserNsMapping,
+    self, ContainerSpec, ContainerState, ContainerStatus, EventKind, ExitInfo, Frame, MountSpec,
+    Request, Response, SandboxSpec, SandboxState, SandboxStatus, UserNsMapping as RtUserNsMapping,
 };
 pub use rustkube_rt::client::AttachStreams;
-use rustkube_rt::client::Client;
+use rustkube_rt::client::{Client, VersionInfo, api_error};
 use rustkube_rt::ids::{ContainerId, PodUid};
+use rustkube_rt::transport::{self, NonblockingConnect};
+use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
 
 pub mod composefs;
@@ -882,6 +884,7 @@ struct Inner {
     cfg: RtRuntimeConfig,
     rootfs_backend: RootfsBackend,
     pool: Mutex<Vec<Client>>,
+    async_pool: Mutex<Vec<AsyncRtConn>>,
     stops: stops::Stops,
     stop: AtomicBool,
     events_taken: AtomicBool,
@@ -890,6 +893,326 @@ struct Inner {
     resource_update: AtomicBool,
     /// Whether `Request::Version` capability negotiation has completed at least once.
     capabilities_probed: AtomicBool,
+}
+
+/// Non-blocking `AF_UNIX` `SOCK_SEQPACKET` client for hot read RPCs
+/// (`Version`, `SandboxStatus`, `ListSandboxes`, `ListContainers`) driven
+/// directly on the Tokio reactor without occupying `spawn_blocking` threads.
+#[derive(Debug)]
+struct AsyncRtConn {
+    fd: AsyncFd<OwnedFd>,
+    next_id: u32,
+    proto: u8,
+    negotiated: bool,
+    sandbox_v2: Option<bool>,
+    sandbox_status_supported: Option<bool>,
+    buf: Vec<u8>,
+    scratch: Vec<u8>,
+}
+
+fn is_async_fallback_err(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::Unsupported
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+    )
+}
+
+fn is_peer_drop_err(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+    )
+}
+
+fn register_async_fd(fd: OwnedFd) -> io::Result<AsyncFd<OwnedFd>> {
+    // `OwnedFd` exclusively owns the descriptor throughout registration;
+    // Tokio's `AsyncFd::register` requires `unsafe` even for owned fds.
+    #[allow(deprecated)]
+    AsyncFd::new(fd)
+}
+
+impl AsyncRtConn {
+    async fn connect(socket: &Path, timeout: Duration) -> io::Result<Self> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let fd = loop {
+            match transport::try_connect_nonblocking(socket)? {
+                NonblockingConnect::Connected(fd) => break register_async_fd(fd)?,
+                NonblockingConnect::InProgress(fd) => {
+                    let afd = register_async_fd(fd)?;
+                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if left.is_zero() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!("connect {} timed out", socket.display()),
+                        ));
+                    }
+                    let _guard = tokio::time::timeout(left, afd.writable()).await.map_err(
+                        |_elapsed| {
+                            io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                format!("connect {} timed out", socket.display()),
+                            )
+                        },
+                    )??;
+                    let fd = transport::finish_nonblocking_connect(afd.into_inner())?;
+                    break register_async_fd(fd)?;
+                }
+                NonblockingConnect::BacklogFull => {
+                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if left.is_zero() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!("connect {} timed out (backlog full)", socket.display()),
+                        ));
+                    }
+                    tokio::time::sleep(left.min(Duration::from_millis(10))).await;
+                }
+            }
+        };
+        Ok(Self {
+            fd,
+            next_id: 1,
+            proto: api::API_VERSION_V1,
+            negotiated: false,
+            sandbox_v2: None,
+            sandbox_status_supported: None,
+            buf: Vec::new(),
+            scratch: Vec::new(),
+        })
+    }
+
+    async fn send(&mut self, req: Request) -> io::Result<u32> {
+        let version = if matches!(req, Request::Version) {
+            api::API_VERSION_V1
+        } else {
+            self.proto
+        };
+        let req_id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        if !api::encode_frame_version(&mut self.scratch, version, &Frame::Request { req_id, req }) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "request exceeds MAX_FRAME",
+            ));
+        }
+        loop {
+            let mut guard = self.fd.writable().await?;
+            match guard.try_io(|inner| transport::send_frame(inner.get_ref(), &self.scratch, &[])) {
+                Ok(res) => {
+                    res?;
+                    return Ok(req_id);
+                }
+                Err(_would_block) => {}
+            }
+        }
+    }
+
+    async fn recv(&mut self) -> io::Result<Frame> {
+        let n = loop {
+            let mut guard = self.fd.readable().await?;
+            match guard.try_io(|inner| transport::recv_frame(inner.get_ref(), &mut self.buf)) {
+                Ok(Ok(Some((n, _fds)))) => break n,
+                Ok(Ok(None)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "rt closed the connection",
+                    ));
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_would_block) => {}
+            }
+        };
+        let (_, frame) = api::decode_frame_version(self.buf.get(..n).unwrap_or_default())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Ok(frame)
+    }
+
+    async fn response(&mut self, req_id: u32) -> io::Result<Response> {
+        loop {
+            if let Frame::Response { req_id: r, resp } = self.recv().await? {
+                if r == req_id {
+                    return match resp {
+                        Response::Error { code, message } => Err(api_error(code, &message)),
+                        other => Ok(other),
+                    };
+                }
+            }
+        }
+    }
+
+    async fn version(&mut self) -> io::Result<VersionInfo> {
+        let id = self.send(Request::Version).await?;
+        match self.response(id).await? {
+            Response::Version {
+                api,
+                anchor_proto,
+                generation,
+                pid,
+                exit_info,
+                resource_update,
+            } => {
+                self.proto = api.clamp(api::API_VERSION_V1, api::API_VERSION);
+                self.negotiated = true;
+                Ok(VersionInfo {
+                    api,
+                    anchor_proto,
+                    generation,
+                    pid,
+                    exit_info,
+                    resource_update,
+                })
+            }
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected version response {other:?}"),
+            )),
+        }
+    }
+
+    async fn ensure_negotiated(&mut self) -> io::Result<Option<VersionInfo>> {
+        if self.negotiated {
+            Ok(None)
+        } else {
+            self.version().await.map(Some)
+        }
+    }
+
+    async fn list_containers(&mut self, pod: Option<PodUid>) -> io::Result<Vec<ContainerStatus>> {
+        let _ = self.ensure_negotiated().await?;
+        let id = self.send(Request::ListContainers(pod)).await?;
+        let mut all = Vec::new();
+        loop {
+            match self.response(id).await? {
+                Response::Containers { list, more } => {
+                    all.extend(list);
+                    if !more {
+                        return Ok(all);
+                    }
+                }
+                other => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("unexpected containers response {other:?}"),
+                    ));
+                }
+            }
+        }
+    }
+
+    async fn list_sandboxes_v2_inner(&mut self) -> io::Result<Vec<SandboxStatus>> {
+        let id = self.send(Request::ListSandboxesV2).await?;
+        let mut all = Vec::new();
+        loop {
+            match self.response(id).await? {
+                Response::SandboxesV2 { list, more } | Response::Sandboxes { list, more } => {
+                    all.extend(list);
+                    if !more {
+                        return Ok(all);
+                    }
+                }
+                other => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("unexpected sandboxes response {other:?}"),
+                    ));
+                }
+            }
+        }
+    }
+
+    async fn list_sandboxes_v1(&mut self) -> io::Result<Vec<SandboxStatus>> {
+        let id = self.send(Request::ListSandboxes).await?;
+        let mut all = Vec::new();
+        loop {
+            match self.response(id).await? {
+                Response::Sandboxes { list, more } => {
+                    all.extend(list);
+                    if !more {
+                        return Ok(all);
+                    }
+                }
+                other => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("unexpected sandboxes v1 response {other:?}"),
+                    ));
+                }
+            }
+        }
+    }
+
+    async fn list_sandboxes(&mut self, socket: &Path) -> io::Result<Vec<SandboxStatus>> {
+        if self.sandbox_v2 != Some(false) {
+            match self.list_sandboxes_v2_inner().await {
+                Ok(all) => {
+                    self.sandbox_v2 = Some(true);
+                    return Ok(all);
+                }
+                Err(e) if self.sandbox_v2.is_none() && is_async_fallback_err(&e) => {
+                    if e.kind() != io::ErrorKind::Unsupported {
+                        *self = Self::connect(socket, transport::CONNECT_TIMEOUT).await?;
+                    }
+                    self.sandbox_v2 = Some(false);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.list_sandboxes_v1().await
+    }
+
+    async fn sandbox_status_inner(&mut self, uid: &PodUid) -> io::Result<Option<SandboxStatus>> {
+        let id = self.send(Request::SandboxStatus(uid.clone())).await?;
+        let mut found = None;
+        loop {
+            match self.response(id).await? {
+                Response::SandboxesV2 { list, more } | Response::Sandboxes { list, more } => {
+                    if found.is_none() {
+                        found = list.into_iter().find(|s| &s.spec.pod_uid == uid);
+                    }
+                    if !more {
+                        return Ok(found);
+                    }
+                }
+                other => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("unexpected sandbox status response {other:?}"),
+                    ));
+                }
+            }
+        }
+    }
+
+    async fn sandbox_status(
+        &mut self,
+        socket: &Path,
+        uid: &PodUid,
+    ) -> io::Result<Option<SandboxStatus>> {
+        if self.sandbox_status_supported != Some(false) {
+            match self.sandbox_status_inner(uid).await {
+                Ok(found) => {
+                    self.sandbox_status_supported = Some(true);
+                    return Ok(found);
+                }
+                Err(e) if self.sandbox_status_supported.is_none() && is_async_fallback_err(&e) => {
+                    if e.kind() != io::ErrorKind::Unsupported {
+                        *self = Self::connect(socket, transport::CONNECT_TIMEOUT).await?;
+                    }
+                    self.sandbox_status_supported = Some(false);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(self
+            .list_sandboxes(socket)
+            .await?
+            .into_iter()
+            .find(|s| &s.spec.pod_uid == uid))
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -2145,6 +2468,61 @@ fn collect_exec(pidfd: &OwnedFd, mut pipes: [Option<OwnedFd>; 2], timeout: Durat
 }
 
 impl Inner {
+    /// Runs a read-only RPC asynchronously over a pooled non-blocking
+    /// `SOCK_SEQPACKET` connection (`AsyncFd`), avoiding `spawn_blocking`
+    /// thread-pool saturation on hot read paths. Retries once on a fresh
+    /// connection if an idle pooled connection was dropped by a runtime restart.
+    async fn call_async<T, F>(&self, timeout: Duration, mut f: F) -> io::Result<T>
+    where
+        F: FnMut(
+            &mut AsyncRtConn,
+        ) -> std::pin::Pin<
+            Box<dyn core::future::Future<Output = io::Result<T>> + Send + '_>,
+        >,
+    {
+        let pooled = lock(&self.async_pool).pop();
+        let was_pooled = pooled.is_some();
+        let mut conn = match pooled {
+            Some(c) => c,
+            None => AsyncRtConn::connect(&self.cfg.socket, transport::CONNECT_TIMEOUT).await?,
+        };
+        let mut res = match tokio::time::timeout(timeout, f(&mut conn)).await {
+            Ok(r) => r,
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "rustkube-rt async request timed out",
+            )),
+        };
+        if was_pooled && matches!(&res, Err(e) if is_peer_drop_err(e)) {
+            conn = AsyncRtConn::connect(&self.cfg.socket, transport::CONNECT_TIMEOUT).await?;
+            res = match tokio::time::timeout(timeout, f(&mut conn)).await {
+                Ok(r) => r,
+                Err(_) => Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "rustkube-rt async request timed out",
+                )),
+            };
+        }
+        if !matches!(&res, Err(e) if is_transport(e)) {
+            let mut pool = lock(&self.async_pool);
+            if pool.len() < POOL_MAX {
+                pool.push(conn);
+            }
+        }
+        res
+    }
+
+    fn sandbox_info_with_meta(&self, s: SandboxStatus) -> SandboxInfo {
+        let ready = s.state == SandboxState::Ready;
+        let (h, pending) = self.sandbox_relist_meta(&s.spec.pod_uid, ready);
+        let mut info = sandbox_info_owned(s, h);
+        // A sandbox whose pod sysctls are not (yet) all written is never Ready (never adopted).
+        if pending {
+            info.ready = false;
+        }
+        info
+    }
+
     /// Runs `f` on a pooled connection with receive timeout `timeout`.
     fn call<T>(
         &self,
@@ -3303,6 +3681,7 @@ impl RtPodRuntime {
                 cfg,
                 rootfs_backend,
                 pool: Mutex::new(Vec::new()),
+                async_pool: Mutex::new(Vec::new()),
                 stops: stops::Stops::default(),
                 stop: AtomicBool::new(false),
                 events_taken: AtomicBool::new(false),
@@ -3489,12 +3868,12 @@ impl PodRuntime for RtPodRuntime {
                 // namespace modes differ from this request.
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                     let list = i
-                        .call(REQUEST_TIMEOUT, Client::list_sandboxes)
-                        .map_err(|e| rt_err("list sandboxes", &e))?;
+                        .call(REQUEST_TIMEOUT, |c| c.sandbox_status(&uid))
+                        .map_err(|e| rt_err("sandbox status", &e))?;
                     // Astra R3 P2-3: a conflicting sandbox that vanished
                     // before it could be verified is never assumed to be
                     // ours: retryable error, never `Ok(())`.
-                    let Some(found) = list.iter().find(|s| s.spec.pod_uid == uid) else {
+                    let Some(found) = list else {
                         return Err(err(
                             ErrorKind::Runtime,
                             "create sandbox",
@@ -3599,35 +3978,87 @@ impl PodRuntime for RtPodRuntime {
         self.inner.stop_container(id, grace, Some(hold)).await
     }
 
-    async fn list_sandboxes(&self) -> Result<Vec<SandboxInfo>> {
-        self.blocking(|i| {
-            if !i.capabilities_probed.load(Ordering::Acquire) {
-                i.call(REQUEST_TIMEOUT, |c| {
-                    let v = c.version()?;
-                    i.record_version_capabilities(&v);
-                    Ok(())
-                })
-                .ok();
+    async fn runtime_ready(&self) -> bool {
+        let inner = &self.inner;
+        match inner
+            .call_async(REQUEST_TIMEOUT, |c| Box::pin(c.version()))
+            .await
+        {
+            Ok(v) => {
+                inner.record_version_capabilities(&v);
+                true
             }
-            i.call(REQUEST_TIMEOUT, Client::list_sandboxes)
-                .map(|v| {
-                    v.into_iter()
-                        .map(|s| {
-                            let ready = s.state == SandboxState::Ready;
-                            let (h, pending) = i.sandbox_relist_meta(&s.spec.pod_uid, ready);
-                            let mut info = sandbox_info_owned(s, h);
-                            // A sandbox whose pod sysctls are not (yet) all
-                            // written is never Ready (never adopted).
-                            if pending {
-                                info.ready = false;
-                            }
-                            info
-                        })
-                        .collect()
+            Err(_) => false,
+        }
+    }
+
+    async fn pod_sandbox(&self, pod: &str, _runtime_handler: &str) -> Result<Option<SandboxInfo>> {
+        let uid = pod_uid(pod)?;
+        let inner = &self.inner;
+        let need_probe = !inner.capabilities_probed.load(Ordering::Acquire);
+        let socket = inner.cfg.socket.clone();
+        let (maybe_ver, status) = inner
+            .call_async(REQUEST_TIMEOUT, move |c| {
+                let uid = uid.clone();
+                let socket = socket.clone();
+                Box::pin(async move {
+                    let ver = if need_probe {
+                        c.version().await.ok()
+                    } else {
+                        None
+                    };
+                    let s = c.sandbox_status(&socket, &uid).await?;
+                    Ok((ver, s))
                 })
-                .map_err(|e| rt_err("list sandboxes", &e))
+            })
+            .await
+            .map_err(|e| rt_err("pod sandbox", &e))?;
+        if let Some(v) = maybe_ver {
+            inner.record_version_capabilities(&v);
+        }
+        let Some(s) = status else {
+            return Ok(None);
+        };
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || inner.sandbox_info_with_meta(s))
+            .await
+            .map(Some)
+            .map_err(|e| rt_err("pod sandbox meta", &io::Error::other(e)))
+    }
+
+    async fn list_sandboxes(&self) -> Result<Vec<SandboxInfo>> {
+        let inner = &self.inner;
+        let need_probe = !inner.capabilities_probed.load(Ordering::Acquire);
+        let socket = inner.cfg.socket.clone();
+        let (maybe_ver, list) = inner
+            .call_async(REQUEST_TIMEOUT, move |c| {
+                let socket = socket.clone();
+                Box::pin(async move {
+                    let ver = if need_probe {
+                        c.version().await.ok()
+                    } else {
+                        None
+                    };
+                    let list = c.list_sandboxes(&socket).await?;
+                    Ok((ver, list))
+                })
+            })
+            .await
+            .map_err(|e| rt_err("list sandboxes", &e))?;
+        if let Some(v) = maybe_ver {
+            inner.record_version_capabilities(&v);
+        }
+        if list.is_empty() {
+            return Ok(Vec::new());
+        }
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            list.into_iter()
+                .map(|s| inner.sandbox_info_with_meta(s))
+                .collect()
         })
         .await
+        .map_err(|e| rt_err("list sandboxes meta", &io::Error::other(e)))
     }
 
     async fn create_container(&self, cfg: &ContainerConfig) -> Result<()> {
@@ -3736,12 +4167,14 @@ impl PodRuntime for RtPodRuntime {
 
     async fn list_containers(&self, pod: Option<&str>) -> Result<Vec<ContainerInfo>> {
         let pod = pod.map(pod_uid).transpose()?;
-        self.blocking(move |i| {
-            i.call(REQUEST_TIMEOUT, |c| c.list_containers(pod))
-                .map(|v| v.into_iter().map(container_info_owned).collect())
-                .map_err(|e| rt_err("list containers", &e))
-        })
-        .await
+        self.inner
+            .call_async(REQUEST_TIMEOUT, move |c| {
+                let pod = pod.clone();
+                Box::pin(c.list_containers(pod))
+            })
+            .await
+            .map(|v| v.into_iter().map(container_info_owned).collect())
+            .map_err(|e| rt_err("list containers", &e))
     }
 
     async fn exec_sync(&self, id: &str, cmd: &[String], timeout: Duration) -> Result<ExecResult> {
@@ -6978,6 +7411,125 @@ mod tests {
         assert!(!idx.join(id.as_str()).exists(), "entry unlinked on retry");
         drop(rt);
         assert_eq!(server.join().expect("server"), 2);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn runtime_ready_uses_version_and_pod_sandbox_uses_single_uid_lookup() {
+        let dir =
+            std::env::temp_dir().join(format!("rk-kubelet-rt-async-reads-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let sock = dir.join("rt.sock");
+        let listener = rustkube_rt::transport::listen(&sock).expect("listen");
+        let saw_list_sandboxes = Arc::new(AtomicBool::new(false));
+        let saw_sandbox_status = Arc::new(AtomicBool::new(false));
+        let saw_list_srv = Arc::clone(&saw_list_sandboxes);
+        let saw_status_srv = Arc::clone(&saw_sandbox_status);
+
+        let srv = std::thread::spawn(move || {
+            let conn = loop {
+                match rustix::net::accept(&listener) {
+                    Ok(c) => break c,
+                    Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => return,
+                }
+            };
+            let mut buf = Vec::new();
+            let mut out = Vec::new();
+            while let Ok(Some((n, _))) = rustkube_rt::transport::recv_frame(&conn, &mut buf) {
+                let Ok((_, Frame::Request { req_id, req })) =
+                    api::decode_frame_version(buf.get(..n).unwrap_or_default())
+                else {
+                    break;
+                };
+                let resp = match req {
+                    Request::Version => Response::Version {
+                        api: api::API_VERSION,
+                        anchor_proto: 1,
+                        generation: 1,
+                        pid: 42,
+                        exit_info: "pidfd".to_owned(),
+                        resource_update: true,
+                    },
+                    Request::SandboxStatus(uid) => {
+                        saw_status_srv.store(true, Ordering::SeqCst);
+                        let list = if uid.as_str() == "pod-1" {
+                            vec![SandboxStatus {
+                                spec: SandboxSpec {
+                                    pod_uid: uid,
+                                    name: "p1".to_owned(),
+                                    namespace: "default".to_owned(),
+                                    hostname: "p1".to_owned(),
+                                    share_pid: false,
+                                    host_network: false,
+                                    host_pid: false,
+                                    host_ipc: false,
+                                    user_ns: None,
+                                },
+                                state: SandboxState::Ready,
+                                created_ns: 123,
+                            }]
+                        } else {
+                            Vec::new()
+                        };
+                        Response::SandboxesV2 { list, more: false }
+                    }
+                    Request::ListSandboxes | Request::ListSandboxesV2 => {
+                        saw_list_srv.store(true, Ordering::SeqCst);
+                        Response::SandboxesV2 {
+                            list: Vec::new(),
+                            more: false,
+                        }
+                    }
+                    _ => Response::Ok,
+                };
+                assert!(api::encode_frame_version(
+                    &mut out,
+                    api::API_VERSION,
+                    &Frame::Response { req_id, resp },
+                ));
+                if rustkube_rt::transport::send_frame(&conn, &out, &[]).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let rt = RtPodRuntime::new(RtRuntimeConfig {
+            socket: sock,
+            state_dir: dir.join("state"),
+            ..RtRuntimeConfig::default()
+        });
+        assert!(rt.runtime_ready().await, "runtime_ready via Version");
+        assert!(
+            !saw_list_sandboxes.load(Ordering::SeqCst),
+            "runtime_ready must not call ListSandboxes"
+        );
+        let found = rt
+            .pod_sandbox("pod-1", "")
+            .await
+            .expect("pod_sandbox")
+            .expect("found pod-1");
+        assert_eq!(found.pod_uid, "pod-1");
+        assert!(found.ready);
+        assert!(
+            saw_sandbox_status.load(Ordering::SeqCst),
+            "pod_sandbox must use single-UID SandboxStatus"
+        );
+        assert!(
+            !saw_list_sandboxes.load(Ordering::SeqCst),
+            "pod_sandbox must not call ListSandboxes on modern rt"
+        );
+        assert!(
+            rt.pod_sandbox("missing-pod", "")
+                .await
+                .expect("missing")
+                .is_none()
+        );
+        drop(rt);
+        srv.join().ok();
         std::fs::remove_dir_all(&dir).ok();
     }
 }

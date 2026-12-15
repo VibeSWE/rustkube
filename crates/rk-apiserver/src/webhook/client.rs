@@ -36,8 +36,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
-use hyper::client::conn::http1::SendRequest;
-use hyper_util::rt::TokioIo;
+use hyper::client::conn::{http1, http2};
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 
@@ -60,7 +60,40 @@ const SERIAL_MIN_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
 /// unanswered try ([`dial_redial`], F-134).
 const CONNECT_TRY_TIMEOUT: Duration = Duration::from_secs(1);
 
-type Sender = SendRequest<Full<Bytes>>;
+enum Sender {
+    H1(http1::SendRequest<Full<Bytes>>),
+    H2(http2::SendRequest<Full<Bytes>>),
+}
+
+impl Sender {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::H1(s) => s.is_closed(),
+            Self::H2(s) => s.is_closed(),
+        }
+    }
+
+    async fn ready(&mut self) -> Result<(), hyper::Error> {
+        match self {
+            Self::H1(s) => s.ready().await,
+            Self::H2(s) => s.ready().await,
+        }
+    }
+
+    fn is_h2(&self) -> bool {
+        matches!(self, Self::H2(_))
+    }
+
+    async fn send_request(
+        &mut self,
+        req: http::Request<Full<Bytes>>,
+    ) -> Result<http::Response<hyper::body::Incoming>, hyper::Error> {
+        match self {
+            Self::H1(s) => s.send_request(req).await,
+            Self::H2(s) => s.send_request(req).await,
+        }
+    }
+}
 
 /// A failed webhook call. Both kinds are failures of the call (subject to
 /// an admission webhook's `failurePolicy`); neither ever sends a byte to an
@@ -168,12 +201,18 @@ struct IdleSender {
     last_used: std::time::Instant,
 }
 
-/// The pooled webhook client.
+struct IdleH2 {
+    sender: http2::SendRequest<Full<Bytes>>,
+    last_used: std::time::Instant,
+}
+
+/// The pooled webhook client (HTTP/2 multiplexed + HTTP/1.1 keep-alive).
 pub struct WebhookClient {
     identity: Option<ClientIdentity>,
     allow_loopback: bool,
     configs: Mutex<HashMap<[u8; 32], Arc<rustls::ClientConfig>>>,
     idle: Mutex<HashMap<PoolKey, Vec<IdleSender>>>,
+    idle_h2: Mutex<HashMap<PoolKey, IdleH2>>,
 }
 
 impl core::fmt::Debug for WebhookClient {
@@ -569,6 +608,7 @@ impl WebhookClient {
             allow_loopback,
             configs: Mutex::new(HashMap::new()),
             idle: Mutex::new(HashMap::new()),
+            idle_h2: Mutex::new(HashMap::new()),
         }
     }
 
@@ -615,7 +655,7 @@ impl WebhookClient {
                 .with_client_auth_cert(id.chain.clone(), id.key.clone_key())
                 .map_err(|e| trust(format!("webhook client certificate: {e}")))?,
         };
-        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let cfg = Arc::new(cfg);
         let mut map = self.configs.lock().unwrap_or_else(PoisonError::into_inner);
         if map.len() >= MAX_TLS_CONFIGS {
@@ -625,7 +665,54 @@ impl WebhookClient {
         Ok((cfg, digest))
     }
 
+    fn take_idle_h2_any(
+        &self,
+        addrs: &[SocketAddr],
+        key: &mut PoolKey,
+    ) -> Option<http2::SendRequest<Full<Bytes>>> {
+        let now = std::time::Instant::now();
+        let mut h2 = self.idle_h2.lock().unwrap_or_else(PoisonError::into_inner);
+        for &addr in addrs {
+            key.addr = addr;
+            let Some(entry) = h2.get_mut(key) else {
+                continue;
+            };
+            if !entry.sender.is_closed()
+                && now.saturating_duration_since(entry.last_used) <= IDLE_CONN_TTL
+            {
+                entry.last_used = now;
+                return Some(entry.sender.clone());
+            }
+            h2.remove(key);
+        }
+        None
+    }
+
+    fn put_idle_h2(&self, key: PoolKey, s: http2::SendRequest<Full<Bytes>>) {
+        if s.is_closed() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let mut h2 = self.idle_h2.lock().unwrap_or_else(PoisonError::into_inner);
+        h2.retain(|_, e| {
+            !e.sender.is_closed() && now.saturating_duration_since(e.last_used) <= IDLE_CONN_TTL
+        });
+        if h2.len() >= MAX_IDLE_ENDPOINTS && !h2.contains_key(&key) {
+            h2.clear();
+        }
+        h2.insert(
+            key,
+            IdleH2 {
+                sender: s,
+                last_used: now,
+            },
+        );
+    }
+
     fn take_idle_any(&self, addrs: &[SocketAddr], key: &mut PoolKey) -> Option<Sender> {
+        if let Some(h2) = self.take_idle_h2_any(addrs, key) {
+            return Some(Sender::H2(h2));
+        }
         let now = std::time::Instant::now();
         let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
         for &addr in addrs {
@@ -656,6 +743,17 @@ impl WebhookClient {
             server_name: server_name.to_owned(),
             bundle: bundle_digest(ca_bundle),
         };
+        let has_h2 = self
+            .idle_h2
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .is_some_and(|e| {
+                !e.sender.is_closed() && now.saturating_duration_since(e.last_used) <= IDLE_CONN_TTL
+            });
+        if has_h2 {
+            return true;
+        }
         let idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
         idle.get(&key).is_some_and(|list| {
             list.iter().any(|e| {
@@ -666,6 +764,10 @@ impl WebhookClient {
 
     fn put_idle(&self, key: PoolKey, s: Sender) {
         if s.is_closed() {
+            return;
+        }
+        if let Sender::H2(h2) = s {
+            self.put_idle_h2(key, h2);
             return;
         }
         let now = std::time::Instant::now();
@@ -712,19 +814,36 @@ impl WebhookClient {
             .connect(name, tcp)
             .await
             .map_err(|e| call(format!("tls: failed to verify certificate: {e}")))?;
-        let (sender, conn) = hyper::client::conn::http1::Builder::new()
-            .max_buf_size(64 * 1024)
-            .handshake::<_, Full<Bytes>>(TokioIo::new(tls))
+        let negotiated_h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
+        if negotiated_h2 {
+            let (sender, conn) = Box::pin(
+                http2::Builder::new(TokioExecutor::new())
+                    .max_send_buf_size(64 * 1024)
+                    .initial_stream_window_size(256 * 1024)
+                    .initial_connection_window_size(1024 * 1024)
+                    .handshake::<_, Full<Bytes>>(TokioIo::new(tls)),
+            )
             .await
-            .map_err(|e| call(format!("http handshake: {e}")))?;
-        tokio::spawn(async move {
-            let _done = conn.await;
-        });
-        Ok((addr, sender))
+            .map_err(|e| call(format!("http2 handshake: {e}")))?;
+            tokio::spawn(async move {
+                let _done = conn.await;
+            });
+            Ok((addr, Sender::H2(sender)))
+        } else {
+            let (sender, conn) = http1::Builder::new()
+                .max_buf_size(64 * 1024)
+                .handshake::<_, Full<Bytes>>(TokioIo::new(tls))
+                .await
+                .map_err(|e| call(format!("http handshake: {e}")))?;
+            tokio::spawn(async move {
+                let _done = conn.await;
+            });
+            Ok((addr, Sender::H1(sender)))
+        }
     }
 
-    /// Acquires a ready HTTP/1.1 sender from the idle pool or dials a fresh
-    /// connection under `deadline`. If a reused pooled sender fails its
+    /// Acquires a ready HTTP/2 or HTTP/1.1 sender from the pool or dials a
+    /// fresh connection under `deadline`. If a reused pooled sender fails its
     /// pre-send `ready()` check (stale idle connection closed by the peer),
     /// dials a fresh connection once before sending any request bytes.
     async fn acquire_sender(
@@ -739,6 +858,12 @@ impl WebhookClient {
             if pooled.ready().await.is_ok() {
                 return Ok(pooled);
             }
+            if pooled.is_h2() {
+                self.idle_h2
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(key);
+            }
         }
         let (addr, mut fresh) = Self::connect(cfg, addrs, name, deadline).await?;
         key.addr = addr;
@@ -746,6 +871,9 @@ impl WebhookClient {
             .ready()
             .await
             .map_err(|e| call(format!("connection closed: {e}")))?;
+        if let Sender::H2(ref h2) = fresh {
+            self.put_idle_h2(key.clone(), h2.clone());
+        }
         Ok(fresh)
     }
 
@@ -840,12 +968,21 @@ impl WebhookClient {
                 t @ CallError::Trust(_) => t,
             })?;
         let host = host_header(ep.server_name, ep.port);
-        let req = http::Request::post(ep.path)
-            .header(http::header::HOST, host)
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .header(http::header::ACCEPT, "application/json")
-            .body(Full::new(body))
-            .map_err(|e| call(format!("invalid webhook request: {e}")))?;
+        let req = if sender.is_h2() {
+            http::Request::post(format!("https://{host}{}", ep.path))
+                .version(http::Version::HTTP_2)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .header(http::header::ACCEPT, "application/json")
+                .body(Full::new(body))
+                .map_err(|e| call(format!("invalid webhook request: {e}")))?
+        } else {
+            http::Request::post(ep.path)
+                .header(http::header::HOST, host)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .header(http::header::ACCEPT, "application/json")
+                .body(Full::new(body))
+                .map_err(|e| call(format!("invalid webhook request: {e}")))?
+        };
         let resp = sender
             .send_request(req)
             .await
@@ -1410,7 +1547,7 @@ mod tests {
             server_name: "hooks.webhooks.svc".to_owned(),
             bundle: bundle_digest(ca_pem),
         };
-        client.put_idle(stale_key, stale_sender);
+        client.put_idle(stale_key, Sender::H1(stale_sender));
         assert!(client.has_idle(server_addr, "hooks.webhooks.svc", ca_pem));
 
         // Close the stale peer right after `post()` starts awaiting `ready()`.

@@ -54,6 +54,8 @@ const FLAG_AA: u16 = 0x0400;
 const FLAG_TC: u16 = 0x0200;
 const FLAG_RD: u16 = 0x0100;
 const FLAG_RA: u16 = 0x0080;
+const FLAG_AD: u16 = 0x0020;
+const FLAG_CD: u16 = 0x0010;
 const FLAG_RCODE_MASK: u16 = 0x000F;
 
 /// DNS transport framing mode controlling response payload limits.
@@ -298,6 +300,20 @@ impl DnsHeader {
     #[must_use]
     pub const fn ra(self) -> bool {
         (self.flags & FLAG_RA) != 0
+    }
+
+    /// Returns `true` if the `AD` (Authentic Data) bit is set (RFC 4035).
+    #[inline]
+    #[must_use]
+    pub const fn ad(self) -> bool {
+        (self.flags & FLAG_AD) != 0
+    }
+
+    /// Returns `true` if the `CD` (Checking Disabled) bit is set (RFC 4035).
+    #[inline]
+    #[must_use]
+    pub const fn cd(self) -> bool {
+        (self.flags & FLAG_CD) != 0
     }
 
     /// Returns the lower 4-bit header response code.
@@ -2052,6 +2068,13 @@ pub(crate) fn read_u32_be(buf: &[u8], offset: usize) -> Option<u32> {
 #[inline]
 pub(crate) fn write_u16_be(buf: &mut [u8], offset: usize, val: u16) {
     if let Some(dst) = buf.get_mut(offset..offset + 2) {
+        dst.copy_from_slice(&val.to_be_bytes());
+    }
+}
+
+#[inline]
+pub(crate) fn write_u32_be(buf: &mut [u8], offset: usize, val: u32) {
+    if let Some(dst) = buf.get_mut(offset..offset + 4) {
         dst.copy_from_slice(&val.to_be_bytes());
     }
 }

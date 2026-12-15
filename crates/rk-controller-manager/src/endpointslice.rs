@@ -10,23 +10,27 @@
 //! placeholder slices, and cleanup of managed slices when a Service is deleted,
 //! loses its selector, or becomes `ExternalName`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rk_api_core::{Node, ObjectReference, Pod, Service, ServicePort};
 use rk_api_discovery::{Endpoint, EndpointConditions, EndpointPort, EndpointSlice};
-use rk_client_api::{CreateOptions, ListOptions, NamespaceScope, RkClient, UpdateOptions};
+use rk_client_api::{CreateOptions, ListOptions, NamespaceScope, RkClient};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
     WriteSink,
 };
-use rk_informer::{InformerEvent, Lister, ObjectKey, SharedIndexInformer};
+use rk_informer::{IndexDef, InformerEvent, Lister, ObjectKey, SharedIndexInformer};
 
 use crate::resource::Kube;
 use crate::util::{
-    ControllerContext, is_conflict, is_not_found, is_pod_ready, labels_contain, new_controller_ref,
-    observed_delete_options,
+    ControllerContext, ensure_pod_node_name_index, is_conflict, is_not_found, is_pod_ready,
+    labels_contain, map_selector_to_soa, new_controller_ref, observed_delete_options,
 };
+use crate::workloads::nodelifecycle::POD_NODE_NAME_INDEX;
+
+/// Secondary index name mapping `namespace/service-name` -> `EndpointSlice`s.
+pub const ENDPOINT_SLICE_SERVICE_NAME_INDEX: &str = "rk-endpointslice-service-name";
 
 /// `kubernetes.io/service-name`.
 pub const SERVICE_NAME_LABEL: &str = "kubernetes.io/service-name";
@@ -509,32 +513,25 @@ impl<C, S> core::fmt::Debug for EndpointSliceController<C, S> {
     }
 }
 
-fn services_selecting(svc_lister: &Lister<SvcObj>, pod: &Pod) -> Vec<ObjectKey> {
-    let labels = pod.metadata.labels_or_empty();
+fn map_pod_event(svc_lister: &Lister<SvcObj>, event: &InformerEvent<PodObj>) -> Vec<ObjectKey> {
+    let new_pod = event.object();
+    let new_labels = new_pod.metadata.labels_or_empty();
+    let old_labels = event
+        .old_object()
+        .map(|old| old.metadata.labels_or_empty())
+        .filter(|old| *old != new_labels);
     svc_lister
-        .list_namespace(&pod.metadata.namespace)
+        .list_namespace(&new_pod.metadata.namespace)
         .iter()
         .filter(|s| service_wants_slices(s))
         .filter(|s| {
-            s.spec
-                .selector
-                .as_ref()
-                .is_some_and(|sel| labels_contain(labels, sel))
+            s.spec.selector.as_ref().is_some_and(|sel| {
+                labels_contain(new_labels, sel)
+                    || old_labels.is_some_and(|old| labels_contain(old, sel))
+            })
         })
         .map(|s| ObjectKey::namespaced(&s.metadata.namespace, &s.metadata.name))
         .collect()
-}
-
-fn map_pod_event(svc_lister: &Lister<SvcObj>, event: &InformerEvent<PodObj>) -> Vec<ObjectKey> {
-    let mut keys = services_selecting(svc_lister, event.object());
-    if let Some(old) = event.old_object() {
-        for k in services_selecting(svc_lister, old) {
-            if !keys.contains(&k) {
-                keys.push(k);
-            }
-        }
-    }
-    keys
 }
 
 /// Node add / delete (and label changes, which carry the endpoint `zone`)
@@ -554,15 +551,38 @@ fn map_node_event(
         return Vec::new();
     }
     let node = event.object().metadata.name.as_str();
-    let mut keys: Vec<ObjectKey> = Vec::new();
-    for pod in pod_lister
-        .list_all()
-        .iter()
-        .filter(|p| p.spec.node_name == node)
+    let pods: Vec<Arc<PodObj>> = if let Ok(indexed) = pod_lister.by_index(POD_NODE_NAME_INDEX, node)
     {
-        for k in services_selecting(svc_lister, pod) {
-            if !keys.contains(&k) {
-                keys.push(k);
+        indexed
+    } else {
+        pod_lister
+            .list_all()
+            .into_iter()
+            .filter(|p| p.spec.node_name == node)
+            .collect()
+    };
+    if pods.is_empty() {
+        return Vec::new();
+    }
+    let mut svcs_by_ns: HashMap<&str, Vec<Arc<SvcObj>>> = HashMap::new();
+    let mut keys: Vec<ObjectKey> = Vec::new();
+    for pod in &pods {
+        let ns = pod.metadata.namespace.as_str();
+        let svcs = svcs_by_ns
+            .entry(ns)
+            .or_insert_with(|| svc_lister.list_namespace(ns));
+        let labels = pod.metadata.labels_or_empty();
+        for s in svcs {
+            if service_wants_slices(s)
+                && s.spec
+                    .selector
+                    .as_ref()
+                    .is_some_and(|sel| labels_contain(labels, sel))
+            {
+                let k = ObjectKey::namespaced(&s.metadata.namespace, &s.metadata.name);
+                if !keys.contains(&k) {
+                    keys.push(k);
+                }
             }
         }
     }
@@ -615,6 +635,17 @@ where
         slice_informer: &SharedIndexInformer<SliceObj>,
         max_per_slice: usize,
     ) -> Self {
+        ensure_pod_node_name_index(pod_informer);
+        if let Ok(def) = IndexDef::new(
+            ENDPOINT_SLICE_SERVICE_NAME_INDEX,
+            |slice: &SliceObj, out| {
+                if let Some(svc) = slice.metadata.label(SERVICE_NAME_LABEL) {
+                    out.push(format!("{}/{svc}", slice.metadata.namespace));
+                }
+            },
+        ) {
+            drop(slice_informer.add_index(def));
+        }
         Self {
             ctx,
             svc_lister: svc_informer.lister(),
@@ -683,6 +714,20 @@ where
     }
 
     fn existing_slices(&self, ns: &str, svc_name: &str) -> Vec<Arc<SliceObj>> {
+        let idx_key = format!("{ns}/{svc_name}");
+        if let Ok(indexed) = self
+            .slice_lister
+            .by_index(ENDPOINT_SLICE_SERVICE_NAME_INDEX, &idx_key)
+        {
+            return indexed
+                .into_iter()
+                .filter(|s| {
+                    s.metadata.namespace == ns
+                        && is_managed_slice(s)
+                        && s.metadata.label(SERVICE_NAME_LABEL) == Some(svc_name)
+                })
+                .collect();
+        }
         self.slice_lister
             .list_namespace(ns)
             .into_iter()
@@ -765,7 +810,12 @@ where
                 live
             }
         };
-        let pods = self.pod_lister.list_namespace(key.namespace());
+        let pods = map_selector_to_soa(svc.spec.selector.as_ref())
+            .map(|sel| {
+                self.pod_lister
+                    .list_namespace_by_selector(key.namespace(), &sel)
+            })
+            .unwrap_or_default();
         let node_lister = &self.node_lister;
         let node_of = |name: &str| -> Option<Arc<NodeObj>> {
             if name.is_empty() {
@@ -806,10 +856,15 @@ where
                     updated.metadata.owner_references = vec![new_controller_ref(&svc.0)];
                     updated.endpoints = Some(want.endpoints.clone());
                     updated.ports = Some(want.ports.clone());
+                    // Upstream controller bootstrap RBAC grants `update` without `patch`.
                     let written = self
                         .ctx
                         .sink
-                        .update_typed(&self.ctx.request, &updated, &UpdateOptions::default())
+                        .update_typed(
+                            &self.ctx.request,
+                            &updated,
+                            &rk_client_api::UpdateOptions::default(),
+                        )
                         .await?;
                     self.tracker.wrote(key, &written);
                 }

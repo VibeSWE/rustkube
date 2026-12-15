@@ -10,7 +10,7 @@ use core::task::{Context, Poll};
 use core::time::Duration;
 use std::collections::BTreeSet;
 
-use bytes::Bytes;
+use bytes::{Buf as _, Bytes};
 use http_body::Body as _;
 use hyper::body::Incoming;
 use rk_api_meta::ListMeta;
@@ -18,7 +18,10 @@ use rk_client_api::{
     ClientError, ClientWatchEvent, CollectionRef, ContentFormat, EncodedBody, ListOptions,
     ListResult, RawObject, RequestContext, RkClient, WatchOptions, WatchStream,
 };
-use rk_wire::{EventType, JsonWatchDecoder, ProtoWatchDecoder, WatchFrame};
+use rk_wire::{
+    EventType, JsonWatchDecoder, ProtoWatchDecoder, WatchFrame, parse_json_frame_slice,
+    parse_proto_frame_slice,
+};
 use tokio::time::{Instant, Sleep};
 
 use crate::codec::{
@@ -60,6 +63,13 @@ impl WatchDecoder {
         match self {
             Self::Json(d) => d.push(chunk),
             Self::Proto(d) => d.push(chunk),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Json(d) => d.is_empty(),
+            Self::Proto(d) => d.is_empty(),
         }
     }
 
@@ -152,6 +162,11 @@ pub struct RemoteWatch {
     body: Incoming,
     decoder: Box<WatchDecoder>,
     decompressor: Option<Box<WatchDecompressState>>,
+    /// Uncompressed hyper chunk being parsed zero-copy via `Bytes::slice_ref`
+    /// whenever `decoder.is_empty()`, eliminating the `decoder.push` +
+    /// `Bytes::copy_from_slice` double copy on complete frames.
+    pending_raw: Bytes,
+    max_frame_bytes: usize,
     idle_timeout: Option<Duration>,
     idle_sleep: Option<Pin<Box<Sleep>>>,
     stream_eof: bool,
@@ -186,6 +201,8 @@ impl RemoteWatch {
             body,
             decoder: Box::new(decoder),
             decompressor,
+            pending_raw: Bytes::new(),
+            max_frame_bytes,
             idle_timeout,
             idle_sleep,
             stream_eof: false,
@@ -212,7 +229,46 @@ impl RemoteWatch {
             .is_none_or(|d| !d.has_pending_work() && d.eof_checked)
     }
 
+    fn poll_pending_raw(&mut self) -> Option<Result<ClientWatchEvent<RawObject>, ClientError>> {
+        if self.pending_raw.is_empty() {
+            return None;
+        }
+        let format = self.decoder.format();
+        let parsed = match format {
+            ContentFormat::Protobuf => {
+                parse_proto_frame_slice(&self.pending_raw, self.max_frame_bytes)
+            }
+            ContentFormat::Json => parse_json_frame_slice(&self.pending_raw, self.max_frame_bytes),
+            ContentFormat::Cbor => return None,
+        };
+        match parsed {
+            Ok(Some((frame, consumed))) => {
+                let ev = convert_watch_frame_zero_copy(frame, format, &self.pending_raw);
+                self.pending_raw.advance(consumed);
+                Some(ev)
+            }
+            Ok(None) => {
+                // Incomplete tail frame (or trailing whitespace): hand off to
+                // the incremental decoder so future chunks complete it.
+                let tail = core::mem::take(&mut self.pending_raw);
+                self.decoder.push(&tail);
+                None
+            }
+            Err(e) => {
+                self.pending_raw.clear();
+                self.finished = true;
+                Some(Err(ClientError::codec(format!("watch decode error: {e}"))))
+            }
+        }
+    }
+
     fn poll_buffered(&mut self) -> Option<Result<ClientWatchEvent<RawObject>, ClientError>> {
+        if let Some(ev) = self.poll_pending_raw() {
+            return Some(ev);
+        }
+        if self.finished {
+            return None;
+        }
         let format = self.decoder.format();
         if !self.stream_eof || !self.decompressor_drained() {
             return match self.decoder.next_frame() {
@@ -308,6 +364,8 @@ impl WatchStream for RemoteWatch {
                             if let Some(decomp) = this.decompressor.as_mut() {
                                 decomp.pending_in = data;
                                 decomp.pending_pos = 0;
+                            } else if this.decoder.is_empty() {
+                                this.pending_raw = data;
                             } else {
                                 this.decoder.push(&data);
                             }
@@ -339,27 +397,51 @@ impl WatchStream for RemoteWatch {
     }
 }
 
+fn slice_or_copy(backing: &Bytes, slice: &[u8]) -> Bytes {
+    let base = backing.as_ptr() as usize;
+    let end = base.saturating_add(backing.len());
+    let ptr = slice.as_ptr() as usize;
+    if ptr >= base && ptr.saturating_add(slice.len()) <= end {
+        backing.slice_ref(slice)
+    } else {
+        Bytes::copy_from_slice(slice)
+    }
+}
+
+fn convert_watch_frame_zero_copy(
+    frame: WatchFrame<'_>,
+    format: ContentFormat,
+    backing: &Bytes,
+) -> Result<ClientWatchEvent<RawObject>, ClientError> {
+    convert_watch_frame_with(frame, format, |slice| slice_or_copy(backing, slice))
+}
+
 fn convert_watch_frame(
     frame: WatchFrame<'_>,
     format: ContentFormat,
 ) -> Result<ClientWatchEvent<RawObject>, ClientError> {
+    convert_watch_frame_with(frame, format, Bytes::copy_from_slice)
+}
+
+fn convert_watch_frame_with(
+    frame: WatchFrame<'_>,
+    format: ContentFormat,
+    to_bytes: impl FnOnce(&[u8]) -> Bytes,
+) -> Result<ClientWatchEvent<RawObject>, ClientError> {
     match frame.event {
         EventType::Added => {
             let rv = extract_object_rv(format, frame.object);
-            let raw = RawObject::new(format, Bytes::copy_from_slice(frame.object))
-                .with_resource_version(rv);
+            let raw = RawObject::new(format, to_bytes(frame.object)).with_resource_version(rv);
             Ok(ClientWatchEvent::Added(raw))
         }
         EventType::Modified => {
             let rv = extract_object_rv(format, frame.object);
-            let raw = RawObject::new(format, Bytes::copy_from_slice(frame.object))
-                .with_resource_version(rv);
+            let raw = RawObject::new(format, to_bytes(frame.object)).with_resource_version(rv);
             Ok(ClientWatchEvent::Modified(raw))
         }
         EventType::Deleted => {
             let rv = extract_object_rv(format, frame.object);
-            let raw = RawObject::new(format, Bytes::copy_from_slice(frame.object))
-                .with_resource_version(rv);
+            let raw = RawObject::new(format, to_bytes(frame.object)).with_resource_version(rv);
             Ok(ClientWatchEvent::Deleted(raw))
         }
         EventType::Bookmark => {
@@ -371,7 +453,7 @@ fn convert_watch_frame(
             })
         }
         EventType::Error => {
-            let body = EncodedBody::new(format, Bytes::copy_from_slice(frame.object));
+            let body = EncodedBody::new(format, to_bytes(frame.object));
             let status = body.decode_status()?;
             Ok(ClientWatchEvent::error(status))
         }

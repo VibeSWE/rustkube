@@ -21,7 +21,10 @@ use rk_crypto_kms::{
     AeadAlgorithm, DEFAULT_KMS_TIMEOUT, EncryptedKvStore, EncryptedWatch, KEY_LEN,
     KmsEnvelopeOptions, KmsProvider, LocalKms, SecretKey, Transformer, TransformerChain,
 };
-use rk_mvcc_cacher::{MvccStats, MvccWatch, Snapshot};
+use rk_mvcc_cacher::{
+    IndexSpec, LabelExtractor, LabelSelector, MvccStats, MvccWatch, SecondaryIndexConfig, Selected,
+    Snapshot,
+};
 use rk_raft_store::ha::HaRaftStore;
 use rk_raft_store::{RaftStore, WatchProbe};
 use rk_store_api::{
@@ -1169,6 +1172,76 @@ impl WatchCursor for ServerWatch {
     }
 }
 
+/// Extracts `metadata.labels` from `k8s\0` protobuf storage envelopes without
+/// decoding `spec`, `status`, or payload fields (tag 1 is `metadata: ObjectMeta`
+/// across all built-in Kubernetes types).
+///
+/// Only wired onto built-in protobuf collections (never `/registry/secrets/` or
+/// JSON CRD storage); callers that require exact error diagnostics on corrupt
+/// storage values must use the full MVCC LIST path rather than serializable
+/// secondary-index acceleration.
+struct ProtoMetaLabelExtractor;
+
+impl LabelExtractor for ProtoMetaLabelExtractor {
+    fn extract(&self, value: &[u8], out: &mut Vec<(String, String)>) {
+        let opts = rk_wire::DecodeOptions {
+            validation: rk_wire::FieldValidation::Ignore,
+            max_len: usize::MAX,
+            ..rk_wire::DecodeOptions::default()
+        };
+        if let Ok(meta) = rk_wire::decode_protobuf_metadata_tag(value, 1, &opts) {
+            if let Some(labels) = meta.labels {
+                out.reserve(labels.len());
+                for (k, v) in labels {
+                    out.push((k, v));
+                }
+            }
+        }
+    }
+}
+
+/// Default `rk-meta-soa` Bloom-filtered secondary label index configuration for
+/// single-node and HA control-plane stores.
+///
+/// Indexes the hot label-selected built-in Kubernetes collections (never
+/// `/registry/secrets/`, which may be encrypted at rest under `rk-crypto-kms`).
+#[must_use]
+pub fn default_secondary_index_config() -> SecondaryIndexConfig {
+    use rk_apiserver::registry::{
+        CONFIGMAPS, DAEMONSETS, DEPLOYMENTS, ENDPOINTSLICES, EVENTS, JOBS, NAMESPACES, NODES,
+        PERSISTENTVOLUMECLAIMS, PERSISTENTVOLUMES, PODS, REPLICASETS, SERVICEACCOUNTS, SERVICES,
+        STATEFULSETS,
+    };
+    let defs = [
+        &PODS,
+        &SERVICES,
+        &ENDPOINTSLICES,
+        &CONFIGMAPS,
+        &NODES,
+        &NAMESPACES,
+        &PERSISTENTVOLUMES,
+        &PERSISTENTVOLUMECLAIMS,
+        &DEPLOYMENTS,
+        &REPLICASETS,
+        &DAEMONSETS,
+        &STATEFULSETS,
+        &JOBS,
+        &EVENTS,
+        &SERVICEACCOUNTS,
+    ];
+    let specs = defs
+        .into_iter()
+        .map(|d| {
+            if d.namespaced {
+                IndexSpec::namespaced(d.prefix.as_bytes())
+            } else {
+                IndexSpec::cluster(d.prefix.as_bytes())
+            }
+        })
+        .collect();
+    SecondaryIndexConfig::new(specs, ProtoMetaLabelExtractor)
+}
+
 /// Unified storage backend for `rustkube-server-single`: single-node or HA Raft,
 /// plain or `rk-crypto-kms`-encrypted.
 ///
@@ -1242,6 +1315,36 @@ impl ServerStore {
             Self::Ha(h) => Some(h.inner()),
             Self::HaEncrypted(e) => Some(e.inner().inner()),
             Self::Single(_) | Self::SingleEncrypted(_) => None,
+        }
+    }
+
+    /// Queries the `rk-meta-soa` secondary label index on the underlying store
+    /// with **serializable** (local-state) read semantics on HA followers
+    /// (returns `Ok(None)` when `resource_prefix` is not indexed or the
+    /// selector is unsupported by the secondary index).
+    ///
+    /// Callers requiring linearizable quorum reads in HA mode must use the
+    /// linearizable async `KvStore` LIST path instead.
+    ///
+    /// # Errors
+    /// [`StoreError`] if the underlying store is fenced or closed.
+    pub fn select_serializable(
+        &self,
+        resource_prefix: &[u8],
+        namespace: Option<&str>,
+        sel: &LabelSelector,
+    ) -> Result<Option<Selected>, StoreError> {
+        match self {
+            Self::Single(s) => s.select(resource_prefix, namespace, sel),
+            Self::SingleEncrypted(e) => e.inner().select(resource_prefix, namespace, sel),
+            Self::Ha(h) => h
+                .inner()
+                .select_serializable(resource_prefix, namespace, sel),
+            Self::HaEncrypted(e) => {
+                e.inner()
+                    .inner()
+                    .select_serializable(resource_prefix, namespace, sel)
+            }
         }
     }
 

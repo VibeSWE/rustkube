@@ -56,7 +56,7 @@ const TERM_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(5);
 /// later (`--ha-cluster` voters, or `--disable-agent` with agent join).
 #[must_use]
 pub(crate) fn enabled(cfg: &ServerConfig) -> bool {
-    if !cfg.coredns || !cfg.enable_controllers {
+    if !cfg.coredns || !cfg.enable_controllers || cfg.dns_mode == crate::dns::DnsMode::InProcess {
         return false;
     }
     if cfg.disable_agent {
@@ -191,7 +191,7 @@ where
     if crate::node_config::per_leader_term(cfg) {
         crate::node_config::ensure(client, ctx, cfg).await?;
     }
-    if cfg.coredns && cfg.enable_controllers {
+    if enabled(cfg) {
         ensure(client, ctx, cfg).await?;
     }
     Ok(())
@@ -566,7 +566,14 @@ mod tests {
         cfg.ha = Some(crate::config::HaClusterConfig::default());
         cfg.disable_agent = true;
         let ctl = ShutdownController::new();
-        assert!(reconcile_for_term(scoped.clone(), cfg.clone(), ctl.signal()).await);
+        assert!(
+            Box::pin(reconcile_for_term(
+                scoped.clone(),
+                cfg.clone(),
+                ctl.signal()
+            ))
+            .await
+        );
 
         let ks = || NamespaceScope::Namespaced("kube-system".to_owned());
         let opts = GetOptions::default();
@@ -606,7 +613,7 @@ mod tests {
         );
 
         // A later term (failover): every object present, nothing re-created.
-        assert!(reconcile_for_term(scoped, cfg, ctl.signal()).await);
+        assert!(Box::pin(reconcile_for_term(scoped, cfg, ctl.signal())).await);
         let dep2 = admin
             .get_typed::<Kube<Deployment>>(&actx, ks(), "coredns", &opts)
             .await
@@ -649,7 +656,7 @@ mod tests {
         let sig = ctl.signal();
         ctl.shutdown();
         let cfg = ServerConfig::new("/var/lib/rustkube");
-        assert!(!reconcile_for_term(client.clone(), cfg, sig).await);
+        assert!(!Box::pin(reconcile_for_term(client.clone(), cfg, sig)).await);
         let ctx = RequestContext::new(Identity::apiserver());
         let got = client
             .get_typed::<Kube<Deployment>>(

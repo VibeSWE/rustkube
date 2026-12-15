@@ -8,7 +8,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use bytes::Bytes;
-use http::header::{CONTENT_TYPE, ETAG, HeaderValue, IF_NONE_MATCH};
+use http::header::{CONTENT_ENCODING, CONTENT_TYPE, ETAG, HeaderValue, IF_NONE_MATCH};
 use http::{HeaderMap, Method, Request, StatusCode, Uri};
 use http_body_util::Full;
 use hyper::body::Incoming;
@@ -61,6 +61,10 @@ struct ActivePool {
     checked_at: Instant,
 }
 
+/// Minimum request body size in bytes before opt-in outbound `Content-Encoding: zstd`
+/// compression is attempted.
+const REQUEST_ZSTD_MIN_BYTES: usize = 256;
+
 struct RemoteClientInner {
     base_url: String,
     ca_trust: CaTrust,
@@ -69,6 +73,7 @@ struct RemoteClientInner {
     cert_files: Option<CertFileWatch>,
     cert_validator: Option<ClientCertValidator>,
     wire_format: WirePreference,
+    request_zstd: bool,
     default_impersonate: Option<Identity>,
     default_user_agent: DefaultUserAgent,
     timeouts: TimeoutConfig,
@@ -228,6 +233,7 @@ impl RemoteClient {
                 cert_files,
                 cert_validator: config.client_cert_validator,
                 wire_format: config.wire_format,
+                request_zstd: config.request_zstd,
                 default_impersonate: config.default_impersonate,
                 default_user_agent: DefaultUserAgent::new(config.default_user_agent),
                 timeouts: config.timeouts,
@@ -617,6 +623,17 @@ impl RemoteClient {
         if let Some(ct) = content_type {
             headers.insert(CONTENT_TYPE, HeaderValue::from_static(ct));
         }
+        let body = if self.inner.request_zstd && body.len() >= REQUEST_ZSTD_MIN_BYTES {
+            match zstd::bulk::compress(&body, 1) {
+                Ok(compressed) if compressed.len() < body.len() => {
+                    headers.insert(CONTENT_ENCODING, HeaderValue::from_static("zstd"));
+                    Bytes::from(compressed)
+                }
+                _ => body,
+            }
+        } else {
+            body
+        };
         builder.body(Full::new(body)).map_err(|e| {
             ClientError::invalid_argument(format!("failed to build HTTP request: {e}"))
         })

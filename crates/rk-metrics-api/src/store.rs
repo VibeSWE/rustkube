@@ -41,7 +41,8 @@
 //! Nothing here is persisted: the store is plain process memory, rebuilt by
 //! scraping after a restart (zero storage / WAL writes by construction).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::ops::Bound;
 use std::time::Duration;
 
 use crate::prom::{ContainerKey, ResourceSample};
@@ -241,6 +242,102 @@ fn checked_ts(ts: Option<u64>, wall_ns: u64) -> Option<u64> {
     (ts <= wall_ns.saturating_add(MAX_FORWARD_SKEW_NS)).then_some(ts)
 }
 
+/// Pre-validated container reading extracted outside the global store write lock.
+pub(crate) struct PreparedContainer {
+    key: ContainerKey,
+    reading: Option<(u64, u64, u64)>,
+    start_ns: Option<u64>,
+}
+
+/// Contiguous range `[start, end)` in [`PreparedScrape::containers`] belonging
+/// to a single `(namespace, pod)`, with per-pod completeness pre-checked.
+struct PodSpan {
+    start: usize,
+    end: usize,
+    usable: bool,
+}
+
+/// Pre-validated scrape computed outside the global [`Store`] write lock so
+/// ingestion under the lock avoids redundant per-pod set allocations and
+/// `ContainerKey` `String` clones.
+pub(crate) struct PreparedScrape {
+    truncated: bool,
+    scrape_error: bool,
+    node_reading: Option<(u64, u64, u64)>,
+    containers: Vec<PreparedContainer>,
+    pods: Vec<PodSpan>,
+}
+
+impl PreparedScrape {
+    /// Validates pod completeness and timestamp skew outside the store lock,
+    /// taking ownership of `sample` so `ContainerKey` strings can be moved on
+    /// first sight without cloning.
+    pub(crate) fn from_sample(sample: ResourceSample, scrape_ts_ns: u64) -> Self {
+        if sample.truncated {
+            return Self {
+                truncated: true,
+                scrape_error: sample.scrape_error,
+                node_reading: None,
+                containers: Vec::new(),
+                pods: Vec::new(),
+            };
+        }
+
+        let node_reading = match (
+            sample.node.cpu_ns,
+            sample.node.memory_bytes,
+            checked_ts(sample.node.cpu_ts_ns, scrape_ts_ns),
+        ) {
+            (Some(cpu), Some(mem), Some(ts)) => Some((cpu, ts, mem)),
+            _ => None,
+        };
+
+        let mut containers = Vec::with_capacity(sample.containers.len());
+        let mut pods: Vec<PodSpan> = Vec::new();
+        for (key, p) in sample.containers {
+            let reading = match (
+                p.usage.cpu_ns,
+                p.usage.memory_bytes,
+                checked_ts(p.usage.cpu_ts_ns, scrape_ts_ns),
+            ) {
+                (Some(cpu), Some(mem), Some(ts)) => Some((cpu, ts, mem)),
+                _ => None,
+            };
+            let idx = containers.len();
+            let same_pod = containers.last().is_some_and(|prev: &PreparedContainer| {
+                prev.key.namespace == key.namespace && prev.key.pod == key.pod
+            });
+            if same_pod {
+                if let Some(span) = pods.last_mut() {
+                    span.end = idx.saturating_add(1);
+                    if reading.is_none() {
+                        span.usable = false;
+                    }
+                }
+            } else {
+                pods.push(PodSpan {
+                    start: idx,
+                    end: idx.saturating_add(1),
+                    usable: reading.is_some(),
+                });
+            }
+            containers.push(PreparedContainer {
+                key,
+                reading,
+                start_ns: p.start_ns,
+            });
+        }
+
+        Self {
+            truncated: false,
+            scrape_error: sample.scrape_error,
+            node_reading,
+            containers,
+            pods,
+        }
+    }
+}
+
 impl Store {
     /// Drops nodes no source scrapes anymore.
     pub(crate) fn retain_nodes(&mut self, live: impl Fn(&str) -> bool) {
@@ -281,6 +378,7 @@ impl Store {
     /// module's validation rules. Containers absent from the scrape are
     /// pruned; at most `max_containers` are tracked. Returns `false` when
     /// the scrape was rejected whole (truncated).
+    #[cfg(test)]
     pub(crate) fn ingest(
         &mut self,
         node: &str,
@@ -288,7 +386,24 @@ impl Store {
         sample: &ResourceSample,
         max_containers: usize,
     ) -> bool {
-        if sample.truncated {
+        let prepared = PreparedScrape::from_sample(sample.clone(), scrape_ts_ns);
+        self.ingest_prepared(node, scrape_ts_ns, prepared, max_containers)
+    }
+
+    /// Ingests a pre-validated [`PreparedScrape`] under the store write lock.
+    ///
+    /// Pod completeness and timestamp skew were validated outside the lock;
+    /// steady-state scrapes perform zero `String` or `BTreeSet` allocations
+    /// while holding the lock, and newly observed containers move their
+    /// [`ContainerKey`] directly without cloning.
+    pub(crate) fn ingest_prepared(
+        &mut self,
+        node: &str,
+        scrape_ts_ns: u64,
+        prepared: PreparedScrape,
+        max_containers: usize,
+    ) -> bool {
+        if prepared.truncated {
             self.scrape_failed(
                 node,
                 "scrape rejected: the exposition has more container series than the parse limit"
@@ -296,7 +411,7 @@ impl Store {
             );
             return false;
         }
-        // The node name and container keys are copied only on first sight:
+        // The node name and existing container keys are never copied again:
         // a steady-state scrape (every node, every interval, under the
         // store write lock) allocates no keys.
         let st = match self.nodes.get_mut(node) {
@@ -307,76 +422,114 @@ impl Store {
         st.seq += 1;
         st.ok_ns = (st.ok_ns.1, Some(scrape_ts_ns));
         let seq = st.seq;
-        st.last_error = sample
+        st.last_error = prepared
             .scrape_error
             .then(|| "kubelet reported scrape_error 1".to_owned());
-        if let (Some(cpu), Some(mem), Some(ts)) = (
-            sample.node.cpu_ns,
-            sample.node.memory_bytes,
-            checked_ts(sample.node.cpu_ts_ns, scrape_ts_ns),
-        ) {
+        if let Some((cpu, ts, mem)) = prepared.node_reading {
             if st.node.observe(cpu, ts, mem, None, scrape_ts_ns) {
                 st.node.seen = seq;
             }
         }
-        st.containers
-            .retain(|k, _| sample.containers.contains_key(k));
 
-        // Pass 1: pods with any unusable container (missing CPU / memory, a
-        // future timestamp, or no room under the cap) are incomplete.
-        let mut incomplete: BTreeSet<(&str, &str)> = BTreeSet::new();
+        // Both `st.containers` and `prepared.containers` are sorted in
+        // ascending `ContainerKey` order, so pruning runs in O(N + M).
+        let mut cursor = 0usize;
+        st.containers.retain(|k, _| {
+            while prepared.containers.get(cursor).is_some_and(|c| &c.key < k) {
+                cursor = cursor.saturating_add(1);
+            }
+            prepared.containers.get(cursor).is_some_and(|c| &c.key == k)
+        });
+
         let mut tracked = st.containers.len();
-        for (k, p) in &sample.containers {
-            let usable = p.usage.cpu_ns.is_some()
-                && p.usage.memory_bytes.is_some()
-                && checked_ts(p.usage.cpu_ts_ns, scrape_ts_ns).is_some();
-            let room = st.containers.contains_key(k) || {
-                let fits = tracked < max_containers;
-                tracked += usize::from(fits);
-                fits
-            };
-            if !(usable && room) {
-                incomplete.insert((k.namespace.as_str(), k.pod.as_str()));
+        let mut containers_iter = prepared.containers.into_iter();
+        let mut consumed = 0usize;
+
+        for span in prepared.pods {
+            let count = span.end.saturating_sub(span.start);
+            // Collect this pod's owned container entries (small: typically 1-4).
+            let mut pod_items: Vec<PreparedContainer> = Vec::with_capacity(count);
+            for _ in 0..count {
+                if let Some(item) = containers_iter.next() {
+                    pod_items.push(item);
+                }
             }
-        }
-        // Pass 2: record every container of every complete pod; a pod with
-        // a container whose series rejected the reading (out of order or
-        // conflicting) is incomplete for this scrape too.
-        let mut rejected: BTreeSet<(&str, &str)> = BTreeSet::new();
-        for (k, p) in &sample.containers {
-            let pod = (k.namespace.as_str(), k.pod.as_str());
-            if incomplete.contains(&pod) {
+            consumed = consumed.saturating_add(count);
+
+            let mut all_have_room = true;
+            for c in &pod_items {
+                let room = st.containers.contains_key(&c.key) || {
+                    let fits = tracked < max_containers;
+                    tracked += usize::from(fits);
+                    fits
+                };
+                if !room {
+                    all_have_room = false;
+                }
+            }
+            if !span.usable || !all_have_room {
                 continue;
             }
-            let (Some(cpu), Some(mem), Some(ts)) = (
-                p.usage.cpu_ns,
-                p.usage.memory_bytes,
-                checked_ts(p.usage.cpu_ts_ns, scrape_ts_ns),
-            ) else {
+
+            if pod_items.len() == 1 {
+                if let Some(c) = pod_items.into_iter().next() {
+                    if let Some((cpu, ts, mem)) = c.reading {
+                        if let Some(s) = st.containers.get_mut(&c.key) {
+                            if s.observe(cpu, ts, mem, c.start_ns, scrape_ts_ns) {
+                                s.seen = seq;
+                            }
+                        } else {
+                            let mut s = Series::default();
+                            if s.observe(cpu, ts, mem, c.start_ns, scrape_ts_ns) {
+                                s.seen = seq;
+                            }
+                            st.containers.insert(c.key, s);
+                        }
+                    }
+                }
                 continue;
-            };
-            let accepted = match st.containers.get_mut(k) {
-                Some(s) => s.observe(cpu, ts, mem, p.start_ns, scrape_ts_ns),
-                None => st.containers.entry(k.clone()).or_default().observe(
-                    cpu,
-                    ts,
-                    mem,
-                    p.start_ns,
-                    scrape_ts_ns,
-                ),
-            };
-            if !accepted {
-                let _new = rejected.insert(pod);
+            }
+
+            let mut all_accepted = true;
+            // Track keys of containers in this pod so we can mark `seen = seq`
+            // iff every container in the pod was accepted.
+            let mut mark_keys: Vec<Option<ContainerKey>> = Vec::with_capacity(pod_items.len());
+            for c in pod_items {
+                let Some((cpu, ts, mem)) = c.reading else {
+                    all_accepted = false;
+                    continue;
+                };
+                let accepted = if let Some(s) = st.containers.get_mut(&c.key) {
+                    let ok = s.observe(cpu, ts, mem, c.start_ns, scrape_ts_ns);
+                    mark_keys.push(Some(c.key));
+                    ok
+                } else {
+                    let mut s = Series::default();
+                    let ok = s.observe(cpu, ts, mem, c.start_ns, scrape_ts_ns);
+                    // Only clone the key if we'll actually need a second lookup,
+                    // or store it via index; cloning on first sight of multi-container
+                    // pods only happens once per container lifetime.
+                    if ok && all_accepted {
+                        mark_keys.push(Some(c.key.clone()));
+                    } else {
+                        mark_keys.push(None);
+                    }
+                    st.containers.insert(c.key, s);
+                    ok
+                };
+                if !accepted {
+                    all_accepted = false;
+                }
+            }
+            if all_accepted {
+                for key in mark_keys.into_iter().flatten() {
+                    if let Some(s) = st.containers.get_mut(&key) {
+                        s.seen = seq;
+                    }
+                }
             }
         }
-        // Pass 3: only containers of pods whose every reading was accepted
-        // count as read in this scrape (absent ones were pruned above).
-        for (k, s) in &mut st.containers {
-            let pod = (k.namespace.as_str(), k.pod.as_str());
-            if !(incomplete.contains(&pod) || rejected.contains(&pod)) {
-                s.seen = seq;
-            }
-        }
+        let _ = consumed;
         true
     }
 
@@ -458,9 +611,21 @@ impl Store {
         now_ns: u64,
         max_window_ns: u64,
     ) -> Vec<PodUsage> {
+        let start = namespace.map(|ns| ContainerKey {
+            namespace: ns.to_owned(),
+            pod: name.unwrap_or("").to_owned(),
+            container: String::new(),
+        });
         let mut out: BTreeMap<(String, String), PodUsage> = BTreeMap::new();
         for st in self.nodes.values() {
-            st.collect_pods(namespace, name, now_ns, max_window_ns, &mut out);
+            st.collect_pods(
+                namespace,
+                name,
+                start.as_ref(),
+                now_ns,
+                max_window_ns,
+                &mut out,
+            );
         }
         out.into_iter().map(with_key).collect()
     }
@@ -477,10 +642,16 @@ impl Store {
         now_ns: u64,
         max_window_ns: u64,
     ) -> Option<PodUsage> {
+        let start = ContainerKey {
+            namespace: namespace.to_owned(),
+            pod: name.to_owned(),
+            container: String::new(),
+        };
         let mut out: BTreeMap<(String, String), PodUsage> = BTreeMap::new();
         self.nodes.get(node)?.collect_pods(
             Some(namespace),
             Some(name),
+            Some(&start),
             now_ns,
             max_window_ns,
             &mut out,
@@ -508,6 +679,7 @@ impl NodeState {
         &self,
         namespace: Option<&str>,
         name: Option<&str>,
+        start: Option<&ContainerKey>,
         now_ns: u64,
         max_window_ns: u64,
         out: &mut BTreeMap<(String, String), PodUsage>,
@@ -530,10 +702,7 @@ impl NodeState {
                 }
             }
         };
-        for (k, s) in &self.containers {
-            if namespace.is_some_and(|ns| ns != k.namespace) || name.is_some_and(|n| n != k.pod) {
-                continue;
-            }
+        let mut visit = |k: &ContainerKey, s: &Series| {
             let same = cur
                 .as_ref()
                 .is_some_and(|(p, _)| p.namespace == k.namespace && p.name == k.pod);
@@ -551,10 +720,10 @@ impl NodeState {
                 ));
             }
             let Some((pod, complete)) = cur.as_mut() else {
-                continue;
+                return;
             };
             if !*complete {
-                continue;
+                return;
             }
             match s.rate(now_ns, max_window_ns).filter(|_| s.seen == self.seq) {
                 Some(u) => {
@@ -568,6 +737,26 @@ impl NodeState {
                     });
                 }
                 None => *complete = false,
+            }
+        };
+
+        if let Some(start_key) = start {
+            for (k, s) in self
+                .containers
+                .range((Bound::Included(start_key), Bound::Unbounded))
+            {
+                if namespace.is_some_and(|ns| k.namespace != ns) || name.is_some_and(|n| k.pod != n)
+                {
+                    break;
+                }
+                visit(k, s);
+            }
+        } else {
+            for (k, s) in &self.containers {
+                if name.is_some_and(|n| n != k.pod) {
+                    continue;
+                }
+                visit(k, s);
             }
         }
         flush(&mut cur);
@@ -943,5 +1132,78 @@ mod tests {
         assert!(s.rate(100 * S, W).is_none());
         // Within the forward skew it is still served.
         assert!(s.rate(3_600 * S - MAX_FORWARD_SKEW_NS, W).is_some());
+    }
+
+    #[test]
+    fn range_scoped_pod_queries_isolate_namespaces_and_prefixes() {
+        let mut st = Store::default();
+        let make = |cpu| {
+            let mut out = ResourceSample {
+                node: UsagePoint {
+                    cpu_ns: Some(cpu * S),
+                    cpu_ts_ns: None,
+                    memory_bytes: Some(1),
+                },
+                ..ResourceSample::default()
+            };
+            for (ns, pod, c) in [
+                ("alpha", "p1", "c1"),
+                ("alpha", "p2", "c1"),
+                ("alpha", "p2", "c2"),
+                ("alpha-2", "p1", "c1"),
+                ("beta", "p1", "c1"),
+            ] {
+                out.containers.insert(
+                    ContainerKey {
+                        namespace: ns.to_owned(),
+                        pod: pod.to_owned(),
+                        container: c.to_owned(),
+                    },
+                    ContainerPoint {
+                        usage: UsagePoint {
+                            cpu_ns: Some(cpu * S),
+                            cpu_ts_ns: None,
+                            memory_bytes: Some(64),
+                        },
+                        start_ns: Some(1),
+                    },
+                );
+            }
+            out
+        };
+        assert!(st.ingest("n1", 10 * S, &make(1), CAP));
+        assert!(st.ingest("n1", 20 * S, &make(2), CAP));
+
+        let alpha = st.pods(Some("alpha"), None, 20 * S, W);
+        assert_eq!(
+            alpha
+                .iter()
+                .map(|p| (p.namespace.as_str(), p.name.as_str(), p.containers.len()))
+                .collect::<Vec<_>>(),
+            vec![("alpha", "p1", 1), ("alpha", "p2", 2)]
+        );
+        let alpha_p2 = st.pods(Some("alpha"), Some("p2"), 20 * S, W);
+        assert_eq!(alpha_p2.len(), 1);
+        assert_eq!(names(&alpha_p2[0]), ["c1", "c2"]);
+
+        let alpha2 = st.pods(Some("alpha-2"), None, 20 * S, W);
+        assert_eq!(alpha2.len(), 1);
+        assert_eq!(alpha2[0].namespace, "alpha-2");
+
+        let all_p1 = st.pods(None, Some("p1"), 20 * S, W);
+        assert_eq!(all_p1.len(), 3);
+
+        assert!(
+            st.pods(Some("alpha"), Some("missing"), 20 * S, W)
+                .is_empty()
+        );
+        assert!(st.pods(Some("missing"), None, 20 * S, W).is_empty());
+        assert_eq!(
+            st.pod_on_node("n1", "alpha", "p2", 20 * S, W)
+                .unwrap()
+                .containers
+                .len(),
+            2
+        );
     }
 }

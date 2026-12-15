@@ -300,6 +300,10 @@ pub struct RemoteClientConfig {
     /// replacement TLS pool is built (e.g. a node agent pinning its
     /// `system:node:<name>` identity so a rotated admin pair is refused).
     pub client_cert_validator: Option<ClientCertValidator>,
+    /// Opt-in outbound `Content-Encoding: zstd` compression for request bodies
+    /// (disabled by default for stock Kubernetes apiserver compatibility;
+    /// enable for RustKube-to-RustKube connections).
+    pub request_zstd: bool,
 }
 
 impl fmt::Debug for RemoteClientConfig {
@@ -324,6 +328,7 @@ impl fmt::Debug for RemoteClientConfig {
                 "client_cert_validator",
                 &self.client_cert_validator.is_some(),
             )
+            .field("request_zstd", &self.request_zstd)
             .finish()
     }
 }
@@ -346,6 +351,7 @@ impl RemoteClientConfig {
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             max_watch_frame_bytes: DEFAULT_MAX_WATCH_FRAME_BYTES,
             client_cert_validator: None,
+            request_zstd: false,
         })
     }
 
@@ -401,6 +407,15 @@ impl RemoteClientConfig {
         } else if matches!(self.ca_trust, CaTrust::InsecureSkipVerify) {
             self.ca_trust = CaTrust::WebPkiRoots;
         }
+        self
+    }
+
+    /// Enables or disables opt-in outbound `Content-Encoding: zstd` compression
+    /// on request bodies (disabled by default for stock Kubernetes apiserver
+    /// compatibility).
+    #[must_use]
+    pub const fn with_request_zstd(mut self, enabled: bool) -> Self {
+        self.request_zstd = enabled;
         self
     }
 

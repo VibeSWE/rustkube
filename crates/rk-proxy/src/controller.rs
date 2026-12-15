@@ -2,18 +2,21 @@
 //! `discovery.k8s.io/v1/EndpointSlice` via [`SharedInformerFactory`].
 
 use core::any::Any;
+use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rk_client_api::{Identity, RequestContext, RkClient, USER_AGENT_KUBE_PROXY};
 use rk_informer::{
-    EventSubscription, InformerConfig, Lister, OverflowPolicy, SharedInformerFactory,
-    ShutdownController, ShutdownSignal, SubscriptionConfig,
+    EventSubscription, IndexDef, InformerConfig, InformerErrorKind, InformerEvent, Lister,
+    OverflowPolicy, SharedInformerFactory, ShutdownController, ShutdownSignal, SubscriptionConfig,
 };
 use rk_metrics::ProxyMetrics;
 use rk_proxy_ebpf::{EbpfConfig, FastPathStatus, SocketLbSync};
-use rk_proxy_model::{ProxyConfig, ProxyDiff, ProxyState, diff};
+use rk_proxy_model::{
+    DirtyServiceInput, LABEL_SERVICE_NAME, ProxyConfig, ProxyDiff, ProxyState, ProxyStateUndo, diff,
+};
 use rk_proxy_nft::{
     ApplyReport, ConntrackCleaner, NetlinkNftBackend, NftBackend, NftError, ProxyNftApplier,
     RUSTKUBE_TABLE,
@@ -491,6 +494,139 @@ impl<B: NftBackend + 'static> DynApplier for ModeApplier<B> {
     }
 }
 
+/// Secondary informer index mapping `(namespace, kubernetes.io/service-name)` to
+/// all `EndpointSlice`s belonging to that Service so incremental dirty-key compiles
+/// touch only the affected Service's slices in `O(log N + k)` time.
+const INDEX_EPS_BY_SERVICE: &str = "rk_proxy_eps_by_service";
+
+/// Threshold above which dirty-key accumulation falls back to a single full snapshot
+/// rebuild (e.g. during bulk cluster resyncs or large-scale churn).
+const DIRTY_KEY_FULL_REBUILD_THRESHOLD: usize = 256;
+
+fn eps_service_index_key(namespace: &str, service_name: &str) -> String {
+    let mut key = String::with_capacity(namespace.len() + 1 + service_name.len());
+    key.push_str(namespace);
+    key.push('\0');
+    key.push_str(service_name);
+    key
+}
+
+fn extract_eps_service_name(slice: &EndpointSliceResource) -> Option<&str> {
+    slice
+        .0
+        .metadata
+        .labels
+        .as_ref()
+        .and_then(|labels| labels.get(LABEL_SERVICE_NAME))
+        .map(String::as_str)
+        .filter(|name| !name.is_empty())
+}
+
+#[derive(Default)]
+struct DirtyTracker {
+    full_rebuild: bool,
+    keys: BTreeSet<(String, String)>,
+}
+
+enum DirtyBatch {
+    Empty,
+    FullRebuild,
+    Incremental(BTreeSet<(String, String)>),
+}
+
+impl DirtyTracker {
+    fn mark_full_rebuild(&mut self) {
+        self.full_rebuild = true;
+        self.keys.clear();
+    }
+
+    fn insert_key(&mut self, ns: &str, name: &str) {
+        if self.full_rebuild || name.is_empty() {
+            return;
+        }
+        // Avoid allocating if the key is already tracked.
+        let already = self
+            .keys
+            .iter()
+            .any(|(k_ns, k_name)| k_ns == ns && k_name == name);
+        if already {
+            return;
+        }
+        self.keys.insert((ns.to_owned(), name.to_owned()));
+        if self.keys.len() > DIRTY_KEY_FULL_REBUILD_THRESHOLD {
+            self.mark_full_rebuild();
+        }
+    }
+
+    fn record_service_event(&mut self, ev: &InformerEvent<ServiceResource>) {
+        if self.full_rebuild {
+            return;
+        }
+        if ev.is_resync() {
+            self.mark_full_rebuild();
+            return;
+        }
+        let meta = &ev.object().0.metadata;
+        self.insert_key(&meta.namespace, &meta.name);
+        if let Some(old) = ev.old_object() {
+            let old_meta = &old.0.metadata;
+            if old_meta.namespace != meta.namespace || old_meta.name != meta.name {
+                self.insert_key(&old_meta.namespace, &old_meta.name);
+            }
+        }
+    }
+
+    fn record_eps_event(&mut self, ev: &InformerEvent<EndpointSliceResource>) {
+        if self.full_rebuild {
+            return;
+        }
+        if ev.is_resync() {
+            self.mark_full_rebuild();
+            return;
+        }
+        let cur = ev.object();
+        if let Some(svc_name) = extract_eps_service_name(cur) {
+            self.insert_key(&cur.0.metadata.namespace, svc_name);
+        }
+        if let Some(old) = ev.old_object() {
+            if let Some(old_svc_name) = extract_eps_service_name(old) {
+                self.insert_key(&old.0.metadata.namespace, old_svc_name);
+            }
+        }
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.full_rebuild || !self.keys.is_empty()
+    }
+
+    fn take_batch(&mut self) -> DirtyBatch {
+        if self.full_rebuild {
+            self.full_rebuild = false;
+            self.keys.clear();
+            DirtyBatch::FullRebuild
+        } else if self.keys.is_empty() {
+            DirtyBatch::Empty
+        } else {
+            DirtyBatch::Incremental(core::mem::take(&mut self.keys))
+        }
+    }
+
+    fn merge_back(&mut self, batch: DirtyBatch) {
+        match batch {
+            DirtyBatch::Empty => {}
+            DirtyBatch::FullRebuild => self.mark_full_rebuild(),
+            DirtyBatch::Incremental(keys) => {
+                if !self.full_rebuild {
+                    self.keys.extend(keys);
+                    if self.keys.len() > DIRTY_KEY_FULL_REBUILD_THRESHOLD {
+                        self.mark_full_rebuild();
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct SyncLoopContext {
     config: ProxyControllerConfig,
     stats: Arc<ProxyStatsInner>,
@@ -498,9 +634,11 @@ struct SyncLoopContext {
     health_mgr: Option<HealthCheckServerManager>,
     svc_lister: Lister<ServiceResource>,
     eps_lister: Lister<EndpointSliceResource>,
+    eps_index_verified: bool,
     svc_sub: EventSubscription<ServiceResource>,
     eps_sub: EventSubscription<EndpointSliceResource>,
-    current: Box<ProxyState>,
+    current: Option<Box<ProxyState>>,
+    dirty: DirtyTracker,
 }
 
 struct ControllerLaunch {
@@ -531,6 +669,7 @@ pub struct ProxyRunOutcome<B> {
 struct Wiring {
     svc_lister: Lister<ServiceResource>,
     eps_lister: Lister<EndpointSliceResource>,
+    eps_index_verified: bool,
     svc_sub: EventSubscription<ServiceResource>,
     eps_sub: EventSubscription<EndpointSliceResource>,
     factory_handle: rk_informer::FactoryHandle,
@@ -577,6 +716,18 @@ fn wire<C: RkClient + Clone + 'static>(
         config.informer_config.clone(),
         Arc::new(strip_endpoint_slice_metadata),
     )?;
+    let eps_idx = IndexDef::<EndpointSliceResource>::single(INDEX_EPS_BY_SERVICE, |slice| {
+        let svc_name = extract_eps_service_name(slice)?;
+        Some(eps_service_index_key(&slice.0.metadata.namespace, svc_name))
+    })?;
+    let eps_index_verified = match eps_informer.add_index(eps_idx) {
+        Ok(()) => true,
+        // A pre-existing index with the same name may belong to another shared-factory
+        // consumer with a different key extractor; fall back to full compilation rather
+        // than trusting unverified semantics.
+        Err(err) if err.kind() == InformerErrorKind::DuplicateIndex => false,
+        Err(err) => return Err(ProxyError::from(err)),
+    };
     let sub_cfg = SubscriptionConfig::new(config.subscription_capacity)
         .with_overflow_policy(OverflowPolicy::DropAndFlagResync)
         .with_initial_snapshot(false);
@@ -586,6 +737,7 @@ fn wire<C: RkClient + Clone + 'static>(
     Ok(Wiring {
         svc_lister: svc_informer.lister(),
         eps_lister: eps_informer.lister(),
+        eps_index_verified,
         svc_sub,
         eps_sub,
         factory_handle,
@@ -731,9 +883,7 @@ async fn initial_sync(
     loop {
         // Drain pre-snapshot notifications BEFORE reading listers so any event arriving
         // during snapshot compilation or the blocking initial commit stays visible!
-        let _ = drain_pending(svc_sub, eps_sub);
-        let _ = svc_sub.clear_resync_flag();
-        let _ = eps_sub.clear_resync_flag();
+        let _ = discard_pending(svc_sub, eps_sub);
 
         let state = Box::new(compile_from_listers(&config.proxy, svc_lister, eps_lister));
         let start = Instant::now();
@@ -797,6 +947,7 @@ async fn run_started_mono(
     let Wiring {
         svc_lister,
         eps_lister,
+        eps_index_verified,
         mut svc_sub,
         mut eps_sub,
         factory_handle,
@@ -858,9 +1009,8 @@ async fn run_started_mono(
     synced_tx.send_replace(true);
 
     // Preserve any event that arrived while initial snapshot + commit was in flight!
-    let arrived_during_init = drain_pending(&mut svc_sub, &mut eps_sub)
-        || svc_sub.clear_resync_flag()
-        || eps_sub.clear_resync_flag();
+    let mut dirty = DirtyTracker::default();
+    let arrived_during_init = drain_pending(&mut svc_sub, &mut eps_sub, &mut dirty);
 
     let mut loop_ctx = SyncLoopContext {
         config,
@@ -869,9 +1019,11 @@ async fn run_started_mono(
         health_mgr,
         svc_lister,
         eps_lister,
+        eps_index_verified,
         svc_sub,
         eps_sub,
-        current: initial_state,
+        current: Some(initial_state),
+        dirty,
     };
 
     let shutdown_flush_res = Box::pin(run_event_loop(
@@ -1009,16 +1161,18 @@ async fn step_idle(
             LoopStep::Exit(flush_on_shutdown(ctx, false).await)
         }
         ev = ctx.svc_sub.recv() => {
-            if ev.is_none() {
+            let Some(ev) = ev else {
                 return LoopStep::Exit(flush_on_shutdown(ctx, false).await);
-            }
+            };
+            ctx.dirty.record_service_event(&ev);
             state.mark_dirty(&ctx.config);
             LoopStep::Continue
         }
         ev = ctx.eps_sub.recv() => {
-            if ev.is_none() {
+            let Some(ev) = ev else {
                 return LoopStep::Exit(flush_on_shutdown(ctx, false).await);
-            }
+            };
+            ctx.dirty.record_eps_event(&ev);
             state.mark_dirty(&ctx.config);
             LoopStep::Continue
         }
@@ -1043,32 +1197,31 @@ async fn step_dirty(
             LoopStep::Exit(flush_on_shutdown(ctx, true).await)
         }
         () = tokio::time::sleep_until(deadline) => {
-            let _ = drain_pending(&mut ctx.svc_sub, &mut ctx.eps_sub);
-            let _ = ctx.svc_sub.clear_resync_flag();
-            let _ = ctx.eps_sub.clear_resync_flag();
+            let _ = drain_pending(&mut ctx.svc_sub, &mut ctx.eps_sub, &mut ctx.dirty);
             let ok = reconcile_once(ctx).await.is_ok();
             let applier_still_needs_work = ctx.applier.as_deref().is_some_and(|a| {
                 a.needs_full_resync() || a.has_pending_cleanup() || a.has_pending_udp_evictions()
             });
             let arrived_during_apply = ok
-                && (drain_pending(&mut ctx.svc_sub, &mut ctx.eps_sub)
-                    || ctx.svc_sub.clear_resync_flag()
-                    || ctx.eps_sub.clear_resync_flag()
+                && (drain_pending(&mut ctx.svc_sub, &mut ctx.eps_sub, &mut ctx.dirty)
+                    || ctx.dirty.is_dirty()
                     || applier_still_needs_work);
             state.record_reconcile_outcome(&ctx.config, ok, arrived_during_apply);
             LoopStep::Continue
         }
         ev = ctx.svc_sub.recv() => {
-            if ev.is_none() {
+            let Some(ev) = ev else {
                 return LoopStep::Exit(flush_on_shutdown(ctx, true).await);
-            }
+            };
+            ctx.dirty.record_service_event(&ev);
             state.mark_dirty(&ctx.config);
             LoopStep::Continue
         }
         ev = ctx.eps_sub.recv() => {
-            if ev.is_none() {
+            let Some(ev) = ev else {
                 return LoopStep::Exit(flush_on_shutdown(ctx, true).await);
-            }
+            };
+            ctx.dirty.record_eps_event(&ev);
             state.mark_dirty(&ctx.config);
             LoopStep::Continue
         }
@@ -1076,9 +1229,7 @@ async fn step_dirty(
 }
 
 async fn flush_on_shutdown(ctx: &mut SyncLoopContext, was_dirty: bool) -> Result<(), ProxyError> {
-    let pending = drain_pending(&mut ctx.svc_sub, &mut ctx.eps_sub)
-        || ctx.svc_sub.clear_resync_flag()
-        || ctx.eps_sub.clear_resync_flag();
+    let pending = drain_pending(&mut ctx.svc_sub, &mut ctx.eps_sub, &mut ctx.dirty);
     let applier_needs_work = ctx.applier.as_deref().is_some_and(|a| {
         a.needs_full_resync() || a.has_pending_cleanup() || a.has_pending_udp_evictions()
     });
@@ -1086,7 +1237,7 @@ async fn flush_on_shutdown(ctx: &mut SyncLoopContext, was_dirty: bool) -> Result
         .health_mgr
         .as_ref()
         .is_some_and(HealthCheckServerManager::needs_retry);
-    if was_dirty || pending || applier_needs_work || health_needs_retry {
+    if was_dirty || pending || ctx.dirty.is_dirty() || applier_needs_work || health_needs_retry {
         reconcile_once(ctx).await?;
     }
     Ok(())
@@ -1115,10 +1266,130 @@ fn compile_from_listers(
     )
 }
 
+/// Compiles only the dirty `(namespace, service_name)` keys directly against
+/// `current`, returning `Some((delta, undo))` or `None` if the secondary index
+/// is unavailable (signaling fallback to full rebuild).
+fn apply_incremental_from_listers(
+    current: &mut ProxyState,
+    dirty_keys: &BTreeSet<(String, String)>,
+    svc_lister: &Lister<ServiceResource>,
+    eps_lister: &Lister<EndpointSliceResource>,
+) -> Option<(ProxyDiff, ProxyStateUndo)> {
+    struct OwnedDirtyRow {
+        ns: String,
+        name: String,
+        service: Option<Arc<ServiceResource>>,
+        slices: Vec<Arc<EndpointSliceResource>>,
+    }
+
+    // Capture both informer snapshots once so all dirty keys are compiled from
+    // a single consistent generation of Services and EndpointSlices.
+    let svc_snap = svc_lister.snapshot();
+    let eps_snap = eps_lister.snapshot();
+    let mut owned: Vec<OwnedDirtyRow> = Vec::with_capacity(dirty_keys.len());
+    for (ns, name) in dirty_keys {
+        let service = svc_snap.get(ns, name);
+        let idx_key = eps_service_index_key(ns, name);
+        let slices = eps_snap.by_index(INDEX_EPS_BY_SERVICE, &idx_key).ok()?;
+        owned.push(OwnedDirtyRow {
+            ns: ns.clone(),
+            name: name.clone(),
+            service,
+            slices,
+        });
+    }
+
+    let slice_refs: Vec<Vec<&rk_api_discovery::EndpointSlice>> = owned
+        .iter()
+        .map(|row| row.slices.iter().map(|s| &s.0).collect())
+        .collect();
+    let inputs: Vec<DirtyServiceInput<'_>> = owned
+        .iter()
+        .zip(slice_refs.iter())
+        .map(|(row, slices)| DirtyServiceInput {
+            namespace: &row.ns,
+            name: &row.name,
+            service: row.service.as_deref().map(|s| &s.0),
+            slices: slices.as_slice(),
+        })
+        .collect();
+
+    Some(current.apply_dirty_services(&inputs))
+}
+
+enum ReconcilePlan {
+    /// Updated `current` in-place; holds O(Δ) rollback patch and original dirty keys.
+    InPlace {
+        target: Box<ProxyState>,
+        delta: ProxyDiff,
+        undo: ProxyStateUndo,
+        batch: DirtyBatch,
+    },
+    /// Compiled a fresh full snapshot; `ctx.current` still holds the pre-commit baseline.
+    Full {
+        target: Box<ProxyState>,
+        delta: ProxyDiff,
+    },
+}
+
+#[allow(clippy::too_many_lines)]
 async fn reconcile_once(ctx: &mut SyncLoopContext) -> Result<(), ProxyError> {
     let start = Instant::now();
-    let target = compile_from_listers(&ctx.config.proxy, &ctx.svc_lister, &ctx.eps_lister);
-    let delta = diff(&ctx.current, &target);
+    let batch = ctx.dirty.take_batch();
+
+    let Some(mut current) = ctx.current.take() else {
+        ctx.stats.record_error();
+        return Err(ProxyError::new(
+            ProxyErrorKind::Dataplane,
+            "proxy state missing during reconcile",
+        ));
+    };
+
+    let config_changed = current.config != ctx.config.proxy;
+    let plan = match batch {
+        DirtyBatch::Empty if !config_changed => ReconcilePlan::InPlace {
+            target: current,
+            delta: ProxyDiff::default(),
+            undo: ProxyStateUndo::default(),
+            batch: DirtyBatch::Empty,
+        },
+        DirtyBatch::Incremental(keys) if !config_changed && ctx.eps_index_verified => {
+            match apply_incremental_from_listers(
+                &mut current,
+                &keys,
+                &ctx.svc_lister,
+                &ctx.eps_lister,
+            ) {
+                Some((delta, undo)) => ReconcilePlan::InPlace {
+                    target: current,
+                    delta,
+                    undo,
+                    batch: DirtyBatch::Incremental(keys),
+                },
+                None => {
+                    let target = Box::new(compile_from_listers(
+                        &ctx.config.proxy,
+                        &ctx.svc_lister,
+                        &ctx.eps_lister,
+                    ));
+                    let delta = diff(&current, &target);
+                    ctx.current = Some(current);
+                    ReconcilePlan::Full { target, delta }
+                }
+            }
+        }
+        DirtyBatch::FullRebuild | DirtyBatch::Empty | DirtyBatch::Incremental(_) => {
+            let target = Box::new(compile_from_listers(
+                &ctx.config.proxy,
+                &ctx.svc_lister,
+                &ctx.eps_lister,
+            ));
+            let delta = diff(&current, &target);
+            ctx.current = Some(current);
+            ReconcilePlan::Full { target, delta }
+        }
+    };
+
     let applier_needs_work = ctx.applier.as_deref().is_some_and(|a| {
         a.needs_full_resync() || a.has_pending_cleanup() || a.has_pending_udp_evictions()
     });
@@ -1127,25 +1398,61 @@ async fn reconcile_once(ctx: &mut SyncLoopContext) -> Result<(), ProxyError> {
         .as_ref()
         .is_some_and(HealthCheckServerManager::needs_retry);
 
-    if delta.is_empty() && !applier_needs_work {
-        if health_needs_retry {
-            if let Some(mgr) = ctx.health_mgr.as_mut() {
-                if let Err(err) = mgr.sync_from_state(&target).await {
-                    ctx.stats.record_error();
-                    return Err(err);
+    let (delta, target, in_place_rollback) = match plan {
+        ReconcilePlan::InPlace {
+            target,
+            delta,
+            undo,
+            batch,
+        } => {
+            if delta.is_empty() && !applier_needs_work {
+                ctx.current = Some(target);
+                if health_needs_retry {
+                    if let Some(mgr) = ctx.health_mgr.as_mut() {
+                        if let Some(cur) = ctx.current.as_deref() {
+                            if let Err(err) = mgr.sync_from_state(cur).await {
+                                ctx.stats.record_error();
+                                return Err(err);
+                            }
+                        }
+                    }
                 }
+                return Ok(());
             }
+            (delta, target, Some((undo, batch)))
         }
-        return Ok(());
-    }
+        ReconcilePlan::Full { target, delta } => {
+            if delta.is_empty() && !applier_needs_work {
+                if health_needs_retry {
+                    if let Some(mgr) = ctx.health_mgr.as_mut() {
+                        if let Err(err) = mgr.sync_from_state(&target).await {
+                            ctx.stats.record_error();
+                            return Err(err);
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            (delta, target, None)
+        }
+    };
 
     let Some(applier) = ctx.applier.take() else {
+        if let Some((undo, batch)) = in_place_rollback {
+            let mut target = target;
+            undo.rollback(&mut target);
+            ctx.current = Some(target);
+            ctx.dirty.merge_back(batch);
+        } else {
+            ctx.dirty.mark_full_rebuild();
+        }
         ctx.stats.record_error();
         return Err(ProxyError::new(
             ProxyErrorKind::Dataplane,
             "applier missing during reconcile",
         ));
     };
+
     // `target` moves into the blocking task and comes back with the applier:
     // no full `ProxyState` clone per reconcile.
     match run_blocking_apply_diff(applier, delta, target).await {
@@ -1157,18 +1464,20 @@ async fn reconcile_once(ctx: &mut SyncLoopContext) -> Result<(), ProxyError> {
             ctx.applier = Some(returned_applier);
             ctx.stats
                 .record_apply(report, start.elapsed(), target.service_count());
-            *ctx.current = target;
+            ctx.current = Some(target);
             if let Some(mgr) = ctx.health_mgr.as_mut() {
-                if let Err(err) = mgr.sync_from_state(&ctx.current).await {
-                    ctx.stats.record_error();
-                    return Err(err);
+                if let Some(cur) = ctx.current.as_deref() {
+                    if let Err(err) = mgr.sync_from_state(cur).await {
+                        ctx.stats.record_error();
+                        return Err(err);
+                    }
                 }
             }
             Ok(())
         }
         Ok(BlockingOutcome {
             applier: returned_applier,
-            state: target,
+            state: mut target,
             res: Err(err),
         }) => {
             ctx.applier = Some(returned_applier);
@@ -1180,10 +1489,22 @@ async fn reconcile_once(ctx: &mut SyncLoopContext) -> Result<(), ProxyError> {
                 // so `dirty = true` + exponential retry backoff drains pending evictions!
                 ctx.stats
                     .record_apply(report, start.elapsed(), target.service_count());
-                *ctx.current = target;
+                ctx.current = Some(target);
                 if let Some(mgr) = ctx.health_mgr.as_mut() {
-                    let _ = mgr.sync_from_state(&ctx.current).await.ok();
+                    if let Some(cur) = ctx.current.as_deref() {
+                        let _ = mgr.sync_from_state(cur).await.ok();
+                    }
                 }
+            } else if let Some((undo, batch)) = in_place_rollback {
+                // Pre-commit failure: revert `target` in O(Δ) back to the pre-update
+                // baseline and re-queue the dirty keys for the retry!
+                undo.rollback(&mut target);
+                ctx.current = Some(target);
+                ctx.dirty.merge_back(batch);
+            } else {
+                // Full rebuild failed before commit: `ctx.current` still holds the old
+                // baseline; re-mark full rebuild so retry recompiles!
+                ctx.dirty.mark_full_rebuild();
             }
             ctx.stats.record_error();
             Err(ProxyError::from(err))
@@ -1227,8 +1548,8 @@ async fn run_blocking_sync_full(
 async fn run_blocking_apply_diff(
     mut applier: Box<dyn DynApplier>,
     delta: ProxyDiff,
-    target: ProxyState,
-) -> Result<BlockingOutcome<ProxyState>, ProxyError> {
+    target: Box<ProxyState>,
+) -> Result<BlockingOutcome<Box<ProxyState>>, ProxyError> {
     tokio::task::spawn_blocking(move || {
         let res = applier.apply_diff(&delta, &target);
         BlockingOutcome {
@@ -1246,7 +1567,7 @@ async fn run_blocking_apply_diff(
     })
 }
 
-fn drain_pending(
+fn discard_pending(
     svc_sub: &mut EventSubscription<ServiceResource>,
     eps_sub: &mut EventSubscription<EndpointSliceResource>,
 ) -> bool {
@@ -1255,6 +1576,29 @@ fn drain_pending(
         drained = true;
     }
     while eps_sub.try_recv().is_ok() {
+        drained = true;
+    }
+    let _ = svc_sub.clear_resync_flag();
+    let _ = eps_sub.clear_resync_flag();
+    drained
+}
+
+fn drain_pending(
+    svc_sub: &mut EventSubscription<ServiceResource>,
+    eps_sub: &mut EventSubscription<EndpointSliceResource>,
+    dirty: &mut DirtyTracker,
+) -> bool {
+    let mut drained = false;
+    while let Ok(ev) = svc_sub.try_recv() {
+        dirty.record_service_event(&ev);
+        drained = true;
+    }
+    while let Ok(ev) = eps_sub.try_recv() {
+        dirty.record_eps_event(&ev);
+        drained = true;
+    }
+    if svc_sub.clear_resync_flag() || eps_sub.clear_resync_flag() {
+        dirty.mark_full_rebuild();
         drained = true;
     }
     drained

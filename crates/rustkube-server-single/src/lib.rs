@@ -52,6 +52,7 @@ pub mod csi_node_sync;
 pub mod csi_provisioner;
 pub mod default_cni;
 pub mod diagnose;
+pub mod dns;
 pub mod entry;
 pub mod error;
 pub mod forward_accept;
@@ -107,6 +108,9 @@ pub use config::{
     DEFAULT_SERVICE_CIDR, DEFAULT_STARTUP_TIMEOUT, HaClusterConfig, Ipv4Cidr, MAX_EVENT_TTL,
     ManagedRuntime, RuntimeMode, ServerConfig, StorageMode, WalSync, WalTuning,
 };
+pub use dns::{DnsMode, EndpointSliceObj, build_catalog};
+#[cfg(unix)]
+pub use dns::{InProcessDnsHandle, start_in_process_dns};
 pub use error::{ErrorCode, ErrorKind, ServerError};
 pub use ha_server::{CONTROLLER_MANAGER_LEASE_NAME, SCHEDULER_LEASE_NAME};
 pub use ha_voter::{HaVoter, HaVoterConfig};

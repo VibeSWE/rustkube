@@ -98,6 +98,27 @@ const fn ssa_validation(v: rk_wire::FieldValidation) -> rk_ssa::FieldValidation 
     }
 }
 
+/// Applies `patch` of `kind` to an already-parsed current [`DynDoc`], returning
+/// the patched [`DynDoc`], its canonical JSON, and strict-decoding warnings.
+pub fn apply_doc<M: Message>(
+    kind: PatchKind,
+    doc: &DynDoc,
+    patch: &[u8],
+    validation: rk_wire::FieldValidation,
+) -> ApiResult<(DynDoc, Vec<u8>, Vec<String>)> {
+    let opts = PatchOptions {
+        limits: PatchLimits::default(),
+        field_validation: ssa_validation(validation),
+    };
+    let out = rk_ssa::apply_patch_with_options(kind.ssa(), doc, patch, descriptor::<M>(), &opts)
+        .map_err(|e| ApiError::from_status(e.to_status()))?;
+    let json = crate::rest::with_stage_vec_infallible(|buf| {
+        buf.reserve(patch.len().saturating_add(256));
+        out.doc.encode_canonical(buf);
+    });
+    Ok((out.doc, json, out.warnings))
+}
+
 /// Applies `patch` of `kind` to the JSON document `current` (the stored
 /// object of type `M`), returning the parsed current [`DynDoc`], the patched
 /// canonical JSON, and the strict-decoding warnings so callers (e.g. PATCH
@@ -110,17 +131,8 @@ pub fn apply_with_cur_doc<M: Message>(
 ) -> ApiResult<(DynDoc, Vec<u8>, Vec<String>)> {
     let doc = DynDoc::parse(current)
         .map_err(|e| ApiError::internal(format!("failed to decode current object: {e}")))?;
-    let opts = PatchOptions {
-        limits: PatchLimits::default(),
-        field_validation: ssa_validation(validation),
-    };
-    let out = rk_ssa::apply_patch_with_options(kind.ssa(), &doc, patch, descriptor::<M>(), &opts)
-        .map_err(|e| ApiError::from_status(e.to_status()))?;
-    let json = crate::rest::with_stage_vec_infallible(|buf| {
-        buf.reserve(current.len() + patch.len());
-        out.doc.encode_canonical(buf);
-    });
-    Ok((doc, json, out.warnings))
+    let (_patched_doc, json, warnings) = apply_doc::<M>(kind, &doc, patch, validation)?;
+    Ok((doc, json, warnings))
 }
 
 /// Applies `patch` of `kind` to the JSON document `current` (the stored

@@ -43,7 +43,7 @@ use crate::allocation::{
     AdmitError, ContainerAlloc, PodAlloc, REASON_INFEASIBLE, ResizeDecision,
     update_pod_from_allocation_with_pod_level,
 };
-use crate::api::{PodObj, RuntimeClassObj, ServiceObj, system_time_ns, time_to_system, to_time};
+use crate::api::{PodObj, ServiceObj, system_time_ns, time_to_system, to_time};
 use crate::config::defaults;
 use crate::context::{KubeletEnv, PodUpdate, Shared, WorkerStage};
 use crate::dns::{
@@ -76,8 +76,9 @@ use crate::volume_expansion::{
     expand_claim_volume,
 };
 use crate::volumes::{
-    ImageVolume, PodVolumes, VolumeManager, VolumeSources, container_mounts,
-    fetch_volume_sources_cached, forced_read_only, plan_volumes,
+    ImageVolume, PodVolumes, SourceKey, VolumeManager, VolumeSources, container_mounts,
+    fetch_volume_sources_cached, forced_read_only, plan_volumes, pod_has_downward_api_volumes,
+    pod_has_uncached_dynamic_volumes,
 };
 
 /// Finished pod UIDs remembered to ignore late informer events.
@@ -555,6 +556,40 @@ struct UnconfirmedStart {
     alloc: Option<ContainerAlloc>,
 }
 
+/// Snapshot of inputs that affect disk-materialised pod volumes. When unchanged
+/// on a periodic 60s refresh tick (and no SA token refresh is due), the worker
+/// skips payload cloning and `spawn_blocking(|| vols.setup(...))`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct VolumeRefreshStamp {
+    source_revs: Vec<(SourceKey, u64)>,
+    downward_labels: Option<BTreeMap<String, String>>,
+    downward_annotations: Option<BTreeMap<String, String>>,
+    pod_ips: Vec<String>,
+    host_ip: String,
+    pod_generation: i64,
+}
+
+/// Notifies `node_status_loop` only when the active CSI `volumes_in_use` list
+/// actually changed, avoiding spurious node-status wakes on non-CSI pods.
+fn notify_volumes_if_changed<E: KubeletEnv>(sh: &Shared<E>, before: &[String]) {
+    if sh.deps.volumes.volumes_in_use() != before {
+        sh.volumes_changed.notify_one();
+    }
+}
+
+/// RAII guard releasing a pod's `VolumeSourceCache` references when its worker
+/// task exits (whether by normal completion, rejection, or shutdown).
+struct VolumeCachePodGuard<E: KubeletEnv> {
+    sh: Arc<Shared<E>>,
+    uid: String,
+}
+
+impl<E: KubeletEnv> Drop for VolumeCachePodGuard<E> {
+    fn drop(&mut self) {
+        self.sh.volume_cache.release_pod(&self.uid);
+    }
+}
+
 #[derive(Debug, Default)]
 struct PodState {
     /// Last `compute_pod_status` result of [`Worker::write_status`], reused
@@ -678,6 +713,14 @@ struct PodState {
     /// recovered from later runtime containers on adoption (upstream
     /// `computeInitContainerActions`) and reset when the sandbox is invalidated.
     init_progress: usize,
+    /// Fingerprint of the last materialised volume inputs (skip unchanged 60s refreshes).
+    volume_refresh_stamp: Option<VolumeRefreshStamp>,
+    /// Set during `sync_pod` whenever a container is created, started, stopped,
+    /// killed, or removed so `write_status` re-reads container state only when needed.
+    containers_mutated: bool,
+    /// `true` after a clean sync when the pod is healthy, Ready, and Running
+    /// (eligible for steady-state [`defaults::STEADY_POD_RESYNC`] when PLEG is active).
+    steady_running: bool,
 }
 
 impl PodState {
@@ -698,6 +741,7 @@ impl PodState {
     /// (such as `write_terminating_status`) may still read.
     fn clear_for_cleanup(&mut self) {
         self.volumes = None;
+        self.volume_refresh_stamp = None;
         self.resolv_conf = None;
         self.etc_hosts = None;
         self.etc_hosts_ips = None;
@@ -869,6 +913,10 @@ pub(crate) async fn run_worker<E: KubeletEnv>(
         (Arc::clone(&u.pod), u.source)
     };
     let shutdown = sh.shutdown.clone();
+    let _vol_cache_guard = VolumeCachePodGuard {
+        sh: Arc::clone(&sh),
+        uid: uid.clone(),
+    };
     let mut w = Worker {
         sh,
         uid,
@@ -1110,10 +1158,35 @@ impl<E: KubeletEnv> Worker<E> {
             // immediately after each sync pass so steady-state workers do not
             // pin fetched payloads in memory for the pod's lifetime.
             self.st.release_source_payloads();
+            // Re-check termination right before sleeping in case a deletion
+            // notification was consumed via `borrow_and_update()` during sync
+            // (e.g. `aborted()` or `StatusWrite::Gone`).
+            if self.should_terminate() {
+                break;
+            }
+            // Only extend to `STEADY_POD_RESYNC` for default-runtime pods when
+            // PLEG is active (pods selecting a `runtimeClassName` may be routed
+            // to a CRI backend without an event stream).
+            let effective_resync = if self.st.steady_running
+                && self.sh.pleg_active()
+                && self.sh.deps.runtime.default_events_active()
+                && self.pod.spec.runtime_class_name.is_none()
+                && resync >= defaults::POD_RESYNC
+            {
+                resync.max(defaults::STEADY_POD_RESYNC)
+            } else {
+                resync
+            };
             let wait = match sync_result {
                 Ok(Outcome::Terminate) => break,
-                Ok(Outcome::Continue) => self.st.next_wake.take().unwrap_or(resync).min(resync),
+                Ok(Outcome::Continue) => self
+                    .st
+                    .next_wake
+                    .take()
+                    .unwrap_or(effective_resync)
+                    .min(effective_resync),
                 Err(e) => {
+                    self.st.steady_running = false;
                     self.st.next_wake = None;
                     self.record(
                         "",
@@ -1330,15 +1403,12 @@ impl<E: KubeletEnv> Worker<E> {
     // sync
     // ------------------------------------------------------------------
 
-    fn deadline_exceeded(&self, now: SystemTime) -> bool {
-        let Some(ads) = self.pod.spec.active_deadline_seconds else {
-            return false;
-        };
-        let Some(start) = self.st.start_time.as_ref().and_then(time_to_system) else {
-            return false;
-        };
+    fn deadline_remaining(&self, now: SystemTime) -> Option<Duration> {
+        let ads = self.pod.spec.active_deadline_seconds?;
+        let start = self.st.start_time.as_ref().and_then(time_to_system)?;
         let limit = Duration::from_secs(u64::try_from(ads).unwrap_or(0));
-        now.duration_since(start).unwrap_or(Duration::ZERO) >= limit
+        let elapsed = now.duration_since(start).unwrap_or(Duration::ZERO);
+        Some(limit.saturating_sub(elapsed))
     }
 
     /// Retries deferred admission (after a transient checkpoint write failure).
@@ -1360,6 +1430,28 @@ impl<E: KubeletEnv> Worker<E> {
         Ok(None)
     }
 
+    async fn check_active_deadline(&mut self, now: SystemTime) -> bool {
+        let Some(remaining) = self.deadline_remaining(now) else {
+            return false;
+        };
+        if !remaining.is_zero() {
+            self.set_wake(remaining);
+            return false;
+        }
+        self.st.failed = Some((
+            "DeadlineExceeded".to_owned(),
+            "Pod was active on the node longer than the specified deadline".to_owned(),
+        ));
+        self.record(
+            "",
+            EventType::Normal,
+            "DeadlineExceeded",
+            "Pod was active on the node longer than the specified deadline",
+        )
+        .await;
+        true
+    }
+
     async fn sync_pod(&mut self) -> Result<Outcome> {
         let now = self.sh.deps.clock.now();
         if self.st.start_time.is_none() {
@@ -1371,18 +1463,7 @@ impl<E: KubeletEnv> Worker<E> {
                     .unwrap_or_else(|| to_time(now)),
             );
         }
-        if self.deadline_exceeded(now) {
-            self.st.failed = Some((
-                "DeadlineExceeded".to_owned(),
-                "Pod was active on the node longer than the specified deadline".to_owned(),
-            ));
-            self.record(
-                "",
-                EventType::Normal,
-                "DeadlineExceeded",
-                "Pod was active on the node longer than the specified deadline",
-            )
-            .await;
+        if self.check_active_deadline(now).await {
             return Ok(Outcome::Terminate);
         }
         if let Some(outcome) = self.ensure_admitted().await? {
@@ -1397,13 +1478,16 @@ impl<E: KubeletEnv> Worker<E> {
         }
         Box::pin(self.maybe_refresh_volumes()).await;
         let mut groups = self.containers().await?;
+        self.st.containers_mutated = false;
         if !self.st.adopted {
             self.adopt(&groups);
         }
         self.confirm_lost_starts(&groups);
         let resize = Box::pin(self.sync_resize(&groups)).await;
         if let Some(reason) = resize.initial_pod_cgroup_error {
-            Box::pin(self.write_status(false)).await.ok();
+            Box::pin(self.write_status_with_groups(false, Some(&groups)))
+                .await
+                .ok();
             return Err(err(
                 ErrorKind::Runtime,
                 format!("initial pod cgroup setup failed: {reason}"),
@@ -1417,13 +1501,16 @@ impl<E: KubeletEnv> Worker<E> {
             // blocks this worker. Like upstream's asynchronous status
             // manager, a failed write never holds back the container work;
             // the end-of-sync write reports it.
-            Box::pin(self.write_status(false)).await.ok();
+            Box::pin(self.write_status_with_groups(false, Some(&groups)))
+                .await
+                .ok();
             if self.removed {
                 return Ok(Outcome::Continue);
             }
         }
         if Box::pin(self.kill_for_restart(&groups)).await || resize.killed {
             groups = self.containers().await?;
+            self.st.containers_mutated = false;
         }
         if !self.pod_work_done(&groups) {
             // Upstream `SyncPod` step 5: ephemeral containers are started before
@@ -1434,7 +1521,19 @@ impl<E: KubeletEnv> Worker<E> {
             }
         }
         self.finish_completed_resize().await;
-        let status = Box::pin(self.write_status(false)).await?;
+        let observed = (!self.st.containers_mutated).then_some(&groups);
+        let status = Box::pin(self.write_status_with_groups(false, observed)).await?;
+        self.st.steady_running = self.st.sandbox_ready
+            && self.pod.spec.active_deadline_seconds.is_none()
+            && status.phase == "Running"
+            && self.st.waiting.is_empty()
+            && self.st.resize_in_progress.is_none()
+            && self.st.resize_pending.is_none()
+            && !self.st.term_pending
+            && status
+                .conditions
+                .iter()
+                .any(|c| c.type_ == "Ready" && c.status == "True");
         if self.st.term_pending {
             // A termination message still waits for its container log.
             return Ok(Outcome::Continue);
@@ -1505,29 +1604,10 @@ impl<E: KubeletEnv> Worker<E> {
         else {
             return Ok(String::new());
         };
-        match self
-            .sh
-            .deps
-            .client
-            .get_typed::<RuntimeClassObj>(
-                &self.sh.ctx,
-                NamespaceScope::Cluster,
-                name,
-                &GetOptions::default(),
-            )
+        self.sh
+            .runtime_class_cache
+            .lookup(&self.sh.deps.client, &self.sh.ctx, name)
             .await
-        {
-            Ok(rc) if !rc.0.handler.is_empty() => Ok(rc.0.handler),
-            Ok(_) => Err(err(
-                ErrorKind::Config,
-                format!("RuntimeClass {name:?} has empty handler"),
-            )),
-            Err(e) if e.is_not_found() => Err(err(
-                ErrorKind::NotFound,
-                format!("runtimeClass {name:?} not found"),
-            )),
-            Err(e) => Err(Error::api(&format!("get runtimeClass {name:?}"), e)),
-        }
     }
 
     /// The runtime's view of this pod's sandbox: scoped to the owning /
@@ -1805,6 +1885,53 @@ impl<E: KubeletEnv> Worker<E> {
         true
     }
 
+    fn current_volume_refresh_stamp(&self) -> Option<VolumeRefreshStamp> {
+        self.build_volume_refresh_stamp(self.sh.volume_cache.volume_source_revisions(&self.pod)?)
+    }
+
+    fn current_volume_refresh_stamp_if_unchanged(
+        &self,
+        expected_watch_seq: u64,
+    ) -> Option<VolumeRefreshStamp> {
+        let source_revs = self
+            .sh
+            .volume_cache
+            .volume_source_revisions_if_unchanged(&self.pod, expected_watch_seq)?;
+        self.build_volume_refresh_stamp(source_revs)
+    }
+
+    fn build_volume_refresh_stamp(
+        &self,
+        source_revs: Vec<(crate::volumes::SourceKey, u64)>,
+    ) -> Option<VolumeRefreshStamp> {
+        if pod_has_uncached_dynamic_volumes(&self.pod) {
+            return None;
+        }
+        let has_downward = pod_has_downward_api_volumes(&self.pod);
+        Some(VolumeRefreshStamp {
+            source_revs,
+            downward_labels: has_downward
+                .then(|| self.pod.metadata.labels.clone().unwrap_or_default()),
+            downward_annotations: has_downward
+                .then(|| self.pod.metadata.annotations.clone().unwrap_or_default()),
+            pod_ips: if has_downward {
+                self.st.pod_ips.clone()
+            } else {
+                Vec::new()
+            },
+            host_ip: if has_downward {
+                self.sh.config.host_ip().to_owned()
+            } else {
+                String::new()
+            },
+            pod_generation: if has_downward {
+                self.pod.metadata.generation
+            } else {
+                0
+            },
+        })
+    }
+
     /// Periodic rematerialisation of ConfigMap / Secret / downwardAPI /
     /// projected volumes through the atomic `..data` writer, and bound
     /// service-account token refresh at 80 % of their lifetime.
@@ -1824,16 +1951,22 @@ impl<E: KubeletEnv> Worker<E> {
         let retry_ok = self.st.token_retry.is_none_or(|(at, _)| now >= at);
         let token_due = retry_ok && token_at.is_some_and(|t| wall >= t);
         if periodic_due || token_due {
-            match Box::pin(self.refresh_volumes()).await {
-                Ok(()) => self.st.token_retry = None,
-                Err(e) => {
-                    if token_at.is_some_and(|t| wall >= t) {
-                        let d = next_token_retry(self.st.token_retry.map(|(_, d)| d));
-                        self.st.token_retry = Some((now + d, d));
+            let skip_unchanged = !token_due
+                && self
+                    .current_volume_refresh_stamp()
+                    .is_some_and(|cur| self.st.volume_refresh_stamp.as_ref() == Some(&cur));
+            if !skip_unchanged {
+                match Box::pin(self.refresh_volumes()).await {
+                    Ok(()) => self.st.token_retry = None,
+                    Err(e) => {
+                        if token_at.is_some_and(|t| wall >= t) {
+                            let d = next_token_retry(self.st.token_retry.map(|(_, d)| d));
+                            self.st.token_retry = Some((now + d, d));
+                        }
+                        let msg = format!("MountVolume.SetUp failed: {}", e.detail());
+                        self.record("", EventType::Warning, reason::FAILED_MOUNT, &msg)
+                            .await;
                     }
-                    let msg = format!("MountVolume.SetUp failed: {}", e.detail());
-                    self.record("", EventType::Warning, reason::FAILED_MOUNT, &msg)
-                        .await;
                 }
             }
             if periodic_due {
@@ -1883,15 +2016,19 @@ impl<E: KubeletEnv> Worker<E> {
         } else {
             None
         };
+        let watch_seq_before = self.sh.volume_cache.watch_update_seq();
         let mut pending = self.fetch_sources(true).await?;
+        let stamp_before_setup = self.current_volume_refresh_stamp_if_unchanged(watch_seq_before);
         let plans = plan_volumes(&self.pod, &pending, &self.facts())?;
         let vols = Arc::clone(&self.sh.deps.volumes);
+        let before_in_use = vols.volumes_in_use();
         let uid = self.uid.clone();
         let v = tokio::task::spawn_blocking(move || vols.setup(&uid, &plans)).await;
-        self.sh.volumes_changed.notify_one();
+        notify_volumes_if_changed(&self.sh, &before_in_use);
         let v = v.map_err(|e| err(ErrorKind::Volume, format!("volume refresh task: {e}")))??;
         let cleared = Arc::make_mut(&mut pending).clear_payloads();
         self.st.volumes = Some(v);
+        self.st.volume_refresh_stamp = stamp_before_setup;
         self.st.sources = Some(pending);
         self.st.sources_stale = cleared;
         Ok(())
@@ -1951,7 +2088,9 @@ impl<E: KubeletEnv> Worker<E> {
         let Some(images) = Box::pin(self.resolve_image_volumes()).await? else {
             return Ok(false);
         };
+        let watch_seq_before = self.sh.volume_cache.watch_update_seq();
         let pending = self.fetch_sources(true).await?;
+        let stamp_before_setup = self.current_volume_refresh_stamp_if_unchanged(watch_seq_before);
         let pending = if images.is_empty() {
             pending
         } else {
@@ -1980,6 +2119,7 @@ impl<E: KubeletEnv> Worker<E> {
             }
         };
         let vols = Arc::clone(&self.sh.deps.volumes);
+        let before_in_use = vols.volumes_in_use();
         let uid = self.uid.clone();
         let resolv_path = self.sh.config.resolv_conf_path.clone();
         let kubelet_cfg = self.sh.config.clone();
@@ -2005,13 +2145,14 @@ impl<E: KubeletEnv> Worker<E> {
             Ok::<_, Error>((v, resolv_file))
         })
         .await;
-        self.sh.volumes_changed.notify_one();
+        notify_volumes_if_changed(&self.sh, &before_in_use);
         let res = res
             .map_err(|e| err(ErrorKind::Volume, format!("volume setup task: {e}")))
             .and_then(|r| r);
         match res {
             Ok((v, resolv_file)) => {
                 self.st.volumes = Some(v);
+                self.st.volume_refresh_stamp = stamp_before_setup;
                 self.st.resolv_conf = resolv_file;
                 // Materialised: commit the sources (and token deadlines).
                 self.st.sources = Some(pending);
@@ -3146,6 +3287,10 @@ impl<E: KubeletEnv> Worker<E> {
                 self.st.resize_pending = None;
                 self.st.alloc = self.sh.alloc.allocated(&self.uid);
                 self.st.pod_alloc = self.sh.alloc.pod_level_alloc(&self.uid);
+                // Accepted resource allocations changed without necessarily
+                // changing metadata.generation; invalidate volume refresh stamp
+                // so downward API `resourceFieldRef` files re-materialise.
+                self.st.volume_refresh_stamp = None;
                 self.reproject();
                 self.st.resize_in_progress =
                     Some(self.resize_condition("PodResizeInProgress", None, "", ""));
@@ -3581,6 +3726,7 @@ impl<E: KubeletEnv> Worker<E> {
                             && x.attempt == 0
                             && inc.previous.is_none() =>
                     {
+                        self.st.containers_mutated = true;
                         self.sh.deps.runtime.remove_container(&x.id).await?;
                         attempt = x.attempt;
                     }
@@ -3735,6 +3881,7 @@ impl<E: KubeletEnv> Worker<E> {
                         false
                     }
                     Some(x) if x.state == ContainerRunState::Created => {
+                        self.st.containers_mutated = true;
                         let _rm = self.sh.deps.runtime.remove_container(&x.id).await.is_err();
                         Box::pin(self.start(c, x.attempt, true)).await? && c.startup_probe.is_none()
                     }
@@ -3792,6 +3939,7 @@ impl<E: KubeletEnv> Worker<E> {
                     return Ok(false);
                 }
                 Some(x) if x.state == ContainerRunState::Created => {
+                    self.st.containers_mutated = true;
                     let _rm = self.sh.deps.runtime.remove_container(&x.id).await.is_err();
                     Box::pin(self.start(c, x.attempt, true)).await?;
                     return Ok(false);
@@ -3822,6 +3970,7 @@ impl<E: KubeletEnv> Worker<E> {
                     }
                 }
                 Some(x) => {
+                    self.st.containers_mutated = true;
                     let _rm = self.sh.deps.runtime.remove_container(&x.id).await.is_err();
                     Box::pin(self.start(c, x.attempt, false)).await?;
                 }
@@ -3837,6 +3986,7 @@ impl<E: KubeletEnv> Worker<E> {
     /// state (upstream kills it before any restart, so two instances never
     /// run): the next sync acts on the definite state the runtime reports.
     async fn stop_unknown(&mut self, x: &ContainerInfo) {
+        self.st.containers_mutated = true;
         self.sh.probes.stop(&x.id);
         if let Err(e) = self
             .sh
@@ -4060,6 +4210,40 @@ impl<E: KubeletEnv> Worker<E> {
     /// The Service list failed (the container is not created without its
     /// service environment; retried on the next sync).
     async fn service_env(&self) -> Result<Vec<(String, String)>> {
+        if let Some(svc_inf) = self
+            .sh
+            .service_informer()
+            .filter(rk_informer::SharedIndexInformer::has_synced)
+        {
+            let lister = svc_inf.lister();
+            let master = match lister.get("default", "kubernetes") {
+                Some(svc) => Some(crate::lifecycle::service_link_env(&svc.0)),
+                None => match (
+                    self.sh.config.kubernetes_service_host.as_deref(),
+                    self.sh.config.kubernetes_service_port,
+                ) {
+                    (Some(host), Some(port)) => Some(kubernetes_service_env(host, port)),
+                    // Master service absent from cache and no static config:
+                    // fall back to a live GET so reconnect/relist gaps never
+                    // silently emit an empty master service environment.
+                    _ => None,
+                },
+            };
+            if let Some(master) = master {
+                if self.pod.spec.enable_service_links == Some(false) {
+                    return Ok(pod_service_env(&self.pod, &[], &master));
+                }
+                let services: Vec<v1::Service> = lister
+                    .list_namespace(self.pod.metadata.namespace.as_str())
+                    .into_iter()
+                    .map(|s| s.0.clone())
+                    .collect();
+                return Ok(pod_service_env(&self.pod, &services, &master));
+            }
+        }
+
+        // Fallback when no Service informer is synced yet (e.g. startup race or
+        // unit tests with mock clients that disallow Service list/watch).
         // Upstream `getServiceEnvVarMap`: the `default/kubernetes` master
         // Service is always resolved — whatever `enableServiceLinks` and the
         // pod's namespace — with the same formatter as every Service link.
@@ -4453,6 +4637,7 @@ impl<E: KubeletEnv> Worker<E> {
             }
         };
         let rt = Arc::clone(&self.sh.deps.runtime);
+        self.st.containers_mutated = true;
         if let Err(e) = rt.create_container(&cfg).await {
             // A runtime pulling with the pod's credential may echo it in
             // its error (Astra R3 P2-3): scrubbed before any Event / status.
@@ -4940,11 +5125,24 @@ impl<E: KubeletEnv> Worker<E> {
     }
 
     async fn write_status(&mut self, terminating: bool) -> Result<Arc<v1::PodStatus>> {
+        self.write_status_with_groups(terminating, None).await
+    }
+
+    async fn write_status_with_groups(
+        &mut self,
+        terminating: bool,
+        observed: Option<&HashMap<String, Incarnations>>,
+    ) -> Result<Arc<v1::PodStatus>> {
         self.st.term_pending = false;
-        let groups = if self.st.sandbox_attempted || self.st.evicted.is_some() {
-            self.containers().await?
+        let fetched;
+        let groups: &HashMap<String, Incarnations> = if let Some(g) = observed {
+            g
+        } else if self.st.sandbox_attempted || self.st.evicted.is_some() {
+            fetched = self.containers().await?;
+            &fetched
         } else {
-            HashMap::new()
+            fetched = HashMap::new();
+            &fetched
         };
         let pod = Arc::clone(&self.pod);
         let mut input = PodStatusInput {
@@ -4957,16 +5155,16 @@ impl<E: KubeletEnv> Worker<E> {
             ..PodStatusInput::default()
         };
         for c in &pod.spec.init_containers {
-            let v = self.view(c, &groups, terminating).await;
+            let v = self.view(c, groups, terminating).await;
             input.init.push(v);
         }
         for c in app_containers(&pod) {
-            let v = self.view(c, &groups, terminating).await;
+            let v = self.view(c, groups, terminating).await;
             input.app.push(v);
         }
         for ec in &pod.spec.ephemeral_containers {
             let c = rk_api_core::validation::ephemeral_as_container(&ec.ephemeral_container_common);
-            let mut v = self.view(&c, &groups, terminating).await;
+            let mut v = self.view(&c, groups, terminating).await;
             // Ephemeral containers have no probes and are never `ready`.
             v.ready = false;
             v.resources = None;
@@ -5160,10 +5358,12 @@ impl<E: KubeletEnv> Worker<E> {
         // `NodeUnpublishVolume` (`umount`) is never blocked with `EBUSY` by
         // the kubelet process itself, and drop non-essential PodState maps.
         self.st.clear_for_cleanup();
+        self.sh.volume_cache.release_pod(&self.uid);
         let vols = Arc::clone(&self.sh.deps.volumes);
+        let before_in_use = vols.volumes_in_use();
         let uid = self.uid.clone();
         let torn = tokio::task::spawn_blocking(move || vols.teardown(&uid)).await;
-        self.sh.volumes_changed.notify_one();
+        notify_volumes_if_changed(&self.sh, &before_in_use);
         if !matches!(torn, Ok(Ok(()))) {
             ok = false;
             self.record(
@@ -5843,6 +6043,7 @@ pub(crate) async fn cleanup_orphan<E: KubeletEnv, C: Send + Sync + 'static>(
     teardown_pod_runtime(sh, pod_uid, Arc::clone(&claim)).await?;
     let hold = || -> TeardownHold { Arc::clone(&claim) as TeardownHold };
     let vols = Arc::clone(&sh.deps.volumes);
+    let before_in_use = vols.volumes_in_use();
     let log_root = sh.config.log_root.clone();
     let uid = pod_uid.to_owned();
     let held = hold();
@@ -5853,7 +6054,7 @@ pub(crate) async fn cleanup_orphan<E: KubeletEnv, C: Send + Sync + 'static>(
         vol_res.and(log_res)
     })
     .await;
-    sh.volumes_changed.notify_one();
+    notify_volumes_if_changed(sh, &before_in_use);
     res.map_err(|e| Error::new(ErrorKind::Volume, e.to_string()))?
 }
 

@@ -900,3 +900,62 @@ async fn master_service_env_is_resolved_from_the_api() {
     }
     h.kubelet.shutdown().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn service_env_reads_from_service_informer_without_per_container_api_lists() {
+    let h = Harness::start_with(config()).await;
+    h.api
+        .create(&service(
+            "default",
+            "kubernetes",
+            "10.96.0.1",
+            &[("https", 443)],
+        ))
+        .expect("master svc");
+    h.api
+        .create(&service(NS, "backend", "10.96.1.10", &[("http", 80)]))
+        .expect("backend svc");
+
+    // Wait for the kubelet's Service informer to sync and observe both Services.
+    let svc_inf = h.kubelet.service_informer().expect("service informer");
+    wait_until("service informer synced", Duration::from_secs(5), || {
+        svc_inf.has_synced()
+            && svc_inf.lister().get("default", "kubernetes").is_some()
+            && svc_inf.lister().get(NS, "backend").is_some()
+    })
+    .await;
+
+    let gets_before = h.api.count(rk_kubelet::fake::FakeVerb::Get, "services");
+    let lists_before = h.api.count(rk_kubelet::fake::FakeVerb::List, "services");
+
+    // Start two multi-container pods; neither should trigger direct Service GET or LIST.
+    for name in ["p-one", "p-two"] {
+        let created = h.create_pod(&pod(name, vec![container("c1"), container("c2")]));
+        let uid = created.metadata.uid.clone();
+        wait_until("containers created", Duration::from_secs(30), || {
+            h.rt.container_config(&container_id(&uid, "c1", 0))
+                .is_some()
+                && h.rt
+                    .container_config(&container_id(&uid, "c2", 0))
+                    .is_some()
+        })
+        .await;
+        let cfg =
+            h.rt.container_config(&container_id(&uid, "c1", 0))
+                .expect("c1 cfg");
+        assert_eq!(get(&cfg.env, "KUBERNETES_SERVICE_HOST"), Some("10.96.0.1"));
+        assert_eq!(get(&cfg.env, "BACKEND_SERVICE_HOST"), Some("10.96.1.10"));
+    }
+
+    assert_eq!(
+        h.api.count(rk_kubelet::fake::FakeVerb::Get, "services"),
+        gets_before,
+        "service_env must not issue uncached GET default/kubernetes when informer is synced"
+    );
+    assert_eq!(
+        h.api.count(rk_kubelet::fake::FakeVerb::List, "services"),
+        lists_before,
+        "service_env must not issue uncached LIST /services per container when informer is synced"
+    );
+    h.kubelet.shutdown().await;
+}

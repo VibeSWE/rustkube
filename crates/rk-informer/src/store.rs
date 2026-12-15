@@ -36,6 +36,8 @@ use crate::key::{ObjectKey, validate_meta_key};
 
 type NamespaceBucket<T> = ChunkedBucket<T>;
 type RelistKeySet = BTreeMap<Arc<str>, Box<[Arc<str>]>>;
+type RelistExtracted = BTreeMap<Arc<str>, BTreeMap<ObjectKey, Vec<String>>>;
+type SharedTargets<T> = Arc<DispatchTargets<T>>;
 
 #[inline]
 fn relist_keys_contain(keys: &RelistKeySet, namespace: &str, name: &str) -> bool {
@@ -154,6 +156,11 @@ impl<T> CacheSnapshot<T> {
         out
     }
 
+    #[inline]
+    fn namespace_len(&self, namespace: &str) -> usize {
+        self.by_ns.get(namespace).map_or(0, |bucket| bucket.len())
+    }
+
     fn by_index(&self, index_name: &str, value: &str) -> Result<Vec<Arc<T>>, InformerError> {
         let Some(rev) = self.indexes.get(index_name) else {
             return Err(InformerError::index_not_found(index_name));
@@ -240,6 +247,13 @@ impl<T> StoreSnapshot<T> {
     #[must_use]
     pub fn list_namespace(&self, namespace: &str) -> Vec<Arc<T>> {
         self.inner.list_namespace(namespace)
+    }
+
+    /// Number of objects in `namespace` without allocating or cloning handles.
+    #[inline]
+    #[must_use]
+    pub fn namespace_len(&self, namespace: &str) -> usize {
+        self.inner.namespace_len(namespace)
     }
 
     /// Looks up all objects matching `value` in secondary index `index_name`.
@@ -426,6 +440,14 @@ impl<T> Lister<T> {
     #[must_use]
     pub fn list_namespace(&self, namespace: &str) -> Vec<Arc<T>> {
         self.current_snapshot().list_namespace(namespace)
+    }
+
+    /// Number of cached objects in `namespace` without allocating a `Vec` or
+    /// cloning `Arc<T>` handles.
+    #[inline]
+    #[must_use]
+    pub fn namespace_len(&self, namespace: &str) -> usize {
+        self.snap_rx.borrow().namespace_len(namespace)
     }
 
     /// Looks up all cached objects matching `value` in secondary index `index_name`.
@@ -704,6 +726,7 @@ struct WriterState<T> {
     last_relist_keys: Arc<RelistKeySet>,
     last_write_was_relist: bool,
     index_gen: u64,
+    data_gen: u64,
 }
 
 impl<T: ResourceObject> WriterState<T> {
@@ -732,6 +755,7 @@ impl<T: ResourceObject> WriterState<T> {
             last_relist_rv: Arc::from(""),
             last_write_was_relist: false,
             index_gen: 0,
+            data_gen: 0,
         }
     }
 
@@ -827,7 +851,7 @@ impl<T: ResourceObject> WriterState<T> {
         &mut self,
         obj: &Arc<T>,
         rv_override: Option<&str>,
-        extracted: &BTreeMap<Arc<str>, Vec<String>>,
+        extracted: Option<&BTreeMap<Arc<str>, Vec<String>>>,
     ) -> Result<UpsertOutcome<T>, InformerError> {
         if !self.retain_store {
             return self.apply_upsert_storeless(obj, rv_override);
@@ -859,14 +883,17 @@ impl<T: ResourceObject> WriterState<T> {
             self.len = self.len.saturating_add(1);
         }
 
-        for (name, idx) in &mut self.indexes {
-            let vals = extracted.get(name).map_or(&[][..], Vec::as_slice);
-            idx.upsert_extracted(&key, vals);
+        if let Some(extracted) = extracted {
+            for (name, idx) in &mut self.indexes {
+                let vals = extracted.get(name).map_or(&[][..], Vec::as_slice);
+                idx.upsert_extracted(&key, vals);
+            }
         }
 
         self.maybe_advance_rv(obj, rv_override, true);
         self.last_write_was_relist = false;
         self.generation = self.generation.saturating_add(1);
+        self.data_gen = self.data_gen.saturating_add(1);
 
         let event = match existing {
             Some((_, old)) => InformerEvent::Modified {
@@ -983,6 +1010,7 @@ impl<T: ResourceObject> WriterState<T> {
 
         self.last_write_was_relist = false;
         self.generation = self.generation.saturating_add(1);
+        self.data_gen = self.data_gen.saturating_add(1);
         Ok(DeleteOutcome {
             event: Some(InformerEvent::Deleted(obj)),
             key: Some(key),
@@ -1036,7 +1064,7 @@ impl<T: ResourceObject> WriterState<T> {
         &mut self,
         staged: StagedSnapshot<T>,
         list_rv: &str,
-        extracted: &BTreeMap<Arc<str>, BTreeMap<ObjectKey, Vec<String>>>,
+        extracted: Option<&RelistExtracted>,
     ) -> Result<ReplaceOutcome<T>, InformerError> {
         if staged.len > self.max_objects {
             return Err(InformerError::capacity_exceeded(
@@ -1103,10 +1131,14 @@ impl<T: ResourceObject> WriterState<T> {
         }
 
         // Rebuild all secondary indexes atomically without invoking user extractors.
-        let empty_precomputed: BTreeMap<ObjectKey, Vec<String>> = BTreeMap::new();
-        for (name, idx) in &mut self.indexes {
-            let precomputed = extracted.get(name).unwrap_or(&empty_precomputed);
-            idx.rebuild_from_relist(index_keys.iter().map(|(k, r)| (k, *r)), precomputed);
+        if !self.indexes.is_empty() {
+            let empty_precomputed: BTreeMap<ObjectKey, Vec<String>> = BTreeMap::new();
+            for (name, idx) in &mut self.indexes {
+                let precomputed = extracted
+                    .and_then(|map| map.get(name))
+                    .unwrap_or(&empty_precomputed);
+                idx.rebuild_from_relist(index_keys.iter().map(|(k, r)| (k, *r)), precomputed);
+            }
         }
 
         let relist_keys = if self.track_relist_keys {
@@ -1226,6 +1258,7 @@ impl<T: ResourceObject> WriterState<T> {
         self.last_relist_keys = relist_keys;
         self.last_write_was_relist = true;
         self.generation = self.generation.saturating_add(1);
+        self.data_gen = self.data_gen.saturating_add(1);
         self.relist_generation = self.relist_generation.saturating_add(1);
     }
 
@@ -1279,6 +1312,18 @@ fn build_relist_keys_from_storeless(
         relist_keys.insert(Arc::clone(ns_arc), names.into_boxed_slice());
     }
     relist_keys
+}
+
+/// Returns `true` when `old_obj` and `new_obj` have the same non-empty
+/// `resourceVersion` and identical `uid`, matching the `retained_old == true`
+/// branch of [`classify_relist_update_in_place`].
+#[inline]
+fn is_same_rv_and_uid<T: ResourceObject>(old_obj: &T, new_obj: &T) -> bool {
+    let old_meta = old_obj.metadata();
+    let new_meta = new_obj.metadata();
+    !old_meta.resource_version.is_empty()
+        && old_meta.resource_version == new_meta.resource_version
+        && old_meta.uid == new_meta.uid
 }
 
 /// Decides what synthetic delta(s) a relist produces when `key` existed before
@@ -1376,7 +1421,7 @@ impl<T: ResourceObject> IndexerStore<T> {
     pub(crate) fn snapshot_resync_and_capture(
         &self,
         hub: &EventHub<T>,
-    ) -> (Vec<InformerEvent<T>>, DispatchTargets<T>) {
+    ) -> (Vec<InformerEvent<T>>, SharedTargets<T>) {
         let guard = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
         let targets = hub.snapshot_targets();
         if targets.is_empty() {
@@ -1495,12 +1540,12 @@ impl<T: ResourceObject> IndexerStore<T> {
         obj: &Arc<T>,
         rv_override: Option<&str>,
         hub: &EventHub<T>,
-    ) -> Result<(InformerEvent<T>, DispatchTargets<T>), InformerError> {
+    ) -> Result<(InformerEvent<T>, SharedTargets<T>), InformerError> {
         let _ = validate_meta_key(obj.metadata(), T::is_namespaced())?;
 
-        // Snapshot index definitions briefly and evaluate extractors outside
-        // `store.writer` so re-entrant extractors (e.g. seeded `subscribe()`)
-        // can never self-deadlock.
+        // Fast-path inside the first writer lock when storeless or when no
+        // secondary indexes are registered, avoiding a second mutex round-trip
+        // per watch event.
         let (mut idx_gen, mut pending_defs): (u64, Vec<IndexDef<T>>) = {
             let mut guard = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
             if !guard.retain_store {
@@ -1510,10 +1555,29 @@ impl<T: ResourceObject> IndexerStore<T> {
                 drop(guard);
                 return Ok((outcome.event, targets));
             }
+            if guard.indexes.is_empty() {
+                let outcome = guard.apply_upsert(obj, rv_override, None)?;
+                {
+                    let mut meta_guard = self.meta.write().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(soa) = meta_guard.soa.as_mut() {
+                        if let Some(key) = outcome.key.as_ref() {
+                            soa.upsert_meta(key.namespace(), key.name(), obj.metadata());
+                        }
+                    }
+                    meta_guard.snapshot = Arc::clone(&outcome.snapshot);
+                }
+                self.snap_tx.send_replace(outcome.snapshot);
+                let targets = hub.snapshot_targets();
+                drop(guard);
+                return Ok((outcome.event, targets));
+            }
             let defs = guard.indexes.values().map(|r| r.def().clone()).collect();
             (guard.index_gen, defs)
         };
 
+        // Snapshot index definitions briefly and evaluate extractors outside
+        // `store.writer` so re-entrant extractors (e.g. seeded `subscribe()`)
+        // can never self-deadlock.
         let mut extracted: BTreeMap<Arc<str>, Vec<String>> = BTreeMap::new();
         let mut scratch = Vec::new();
         loop {
@@ -1535,7 +1599,7 @@ impl<T: ResourceObject> IndexerStore<T> {
                 continue;
             }
 
-            let outcome = guard.apply_upsert(obj, rv_override, &extracted)?;
+            let outcome = guard.apply_upsert(obj, rv_override, Some(&extracted))?;
             {
                 let mut meta_guard = self.meta.write().unwrap_or_else(PoisonError::into_inner);
                 if let Some(soa) = meta_guard.soa.as_mut() {
@@ -1557,7 +1621,7 @@ impl<T: ResourceObject> IndexerStore<T> {
         obj: Arc<T>,
         rv_override: Option<&str>,
         hub: &EventHub<T>,
-    ) -> Result<(Option<InformerEvent<T>>, DispatchTargets<T>), InformerError> {
+    ) -> Result<(Option<InformerEvent<T>>, SharedTargets<T>), InformerError> {
         let mut guard = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
         let outcome = guard.apply_delete(obj, rv_override)?;
         {
@@ -1573,7 +1637,7 @@ impl<T: ResourceObject> IndexerStore<T> {
         let targets = if outcome.event.is_some() {
             hub.snapshot_targets()
         } else {
-            DispatchTargets::empty()
+            hub.empty_targets()
         };
         drop(guard);
         Ok((outcome.event, targets))
@@ -1591,8 +1655,13 @@ impl<T: ResourceObject> IndexerStore<T> {
         staged: StagedSnapshot<T>,
         list_rv: &str,
         hub: &EventHub<T>,
-    ) -> Result<(Vec<InformerEvent<T>>, DispatchTargets<T>), InformerError> {
-        let (mut idx_gen, mut pending_defs): (u64, Vec<IndexDef<T>>) = {
+    ) -> Result<(Vec<InformerEvent<T>>, SharedTargets<T>), InformerError> {
+        let (mut idx_gen, mut base_data_gen, mut base_snap, mut pending_defs): (
+            u64,
+            u64,
+            Arc<CacheSnapshot<T>>,
+            Vec<IndexDef<T>>,
+        ) = {
             let mut guard = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
             if staged.len > guard.max_objects {
                 return Err(InformerError::capacity_exceeded(
@@ -1604,7 +1673,29 @@ impl<T: ResourceObject> IndexerStore<T> {
                 let outcome = guard.replace_staged_storeless(staged, list_rv)?;
                 self.publish_snapshot_only_locked(outcome.snapshot);
                 let targets = if outcome.deltas.is_empty() {
-                    DispatchTargets::empty()
+                    hub.empty_targets()
+                } else {
+                    hub.snapshot_targets()
+                };
+                drop(guard);
+                return Ok((outcome.deltas, targets));
+            }
+            if guard.indexes.is_empty() {
+                let outcome = guard.replace_staged_retained(staged, list_rv, None)?;
+                {
+                    let mut meta_guard = self.meta.write().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(soa) = meta_guard.soa.as_mut() {
+                        soa.rebuild_from(outcome.snapshot.by_ns.iter().flat_map(|(ns, bucket)| {
+                            bucket
+                                .iter()
+                                .map(move |(name, obj)| (ns.as_ref(), name.as_ref(), obj))
+                        }));
+                    }
+                    meta_guard.snapshot = Arc::clone(&outcome.snapshot);
+                }
+                self.snap_tx.send_replace(outcome.snapshot);
+                let targets = if outcome.deltas.is_empty() {
+                    hub.empty_targets()
                 } else {
                     hub.snapshot_targets()
                 };
@@ -1612,7 +1703,8 @@ impl<T: ResourceObject> IndexerStore<T> {
                 return Ok((outcome.deltas, targets));
             }
             let defs = guard.indexes.values().map(|r| r.def().clone()).collect();
-            (guard.index_gen, defs)
+            let snap = Arc::clone(&*self.snap_tx.borrow());
+            (guard.index_gen, guard.data_gen, snap, defs)
         };
 
         let mut extracted: BTreeMap<Arc<str>, BTreeMap<ObjectKey, Vec<String>>> = BTreeMap::new();
@@ -1621,7 +1713,18 @@ impl<T: ResourceObject> IndexerStore<T> {
             for def in pending_defs.drain(..) {
                 let mut per_obj: BTreeMap<ObjectKey, Vec<String>> = BTreeMap::new();
                 for (ns_arc, bucket) in &staged.by_ns {
+                    let old_bucket = base_snap.by_ns.get(ns_arc.as_ref());
                     for (name_arc, obj) in bucket.iter() {
+                        // Skip redundant index extraction for unchanged items whose
+                        // previous `Arc<T>` and forward index entries will be retained.
+                        if old_bucket
+                            .and_then(|b| b.get(name_arc.as_ref()))
+                            .is_some_and(|old_obj| {
+                                is_same_rv_and_uid(old_obj.as_ref(), obj.as_ref())
+                            })
+                        {
+                            continue;
+                        }
                         def.extract(obj, &mut scratch);
                         if !scratch.is_empty() {
                             let key =
@@ -1634,6 +1737,15 @@ impl<T: ResourceObject> IndexerStore<T> {
             }
 
             let mut guard = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.data_gen != base_data_gen {
+                base_data_gen = guard.data_gen;
+                idx_gen = guard.index_gen;
+                base_snap = Arc::clone(&*self.snap_tx.borrow());
+                extracted.clear();
+                pending_defs = guard.indexes.values().map(|r| r.def().clone()).collect();
+                drop(guard);
+                continue;
+            }
             if guard.index_gen != idx_gen {
                 idx_gen = guard.index_gen;
                 pending_defs = guard
@@ -1646,7 +1758,7 @@ impl<T: ResourceObject> IndexerStore<T> {
                 continue;
             }
 
-            let outcome = guard.replace_staged_retained(staged, list_rv, &extracted)?;
+            let outcome = guard.replace_staged_retained(staged, list_rv, Some(&extracted))?;
             {
                 let mut meta_guard = self.meta.write().unwrap_or_else(PoisonError::into_inner);
                 if let Some(soa) = meta_guard.soa.as_mut() {
@@ -1660,7 +1772,7 @@ impl<T: ResourceObject> IndexerStore<T> {
             }
             self.snap_tx.send_replace(outcome.snapshot);
             let targets = if outcome.deltas.is_empty() {
-                DispatchTargets::empty()
+                hub.empty_targets()
             } else {
                 hub.snapshot_targets()
             };

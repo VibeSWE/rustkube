@@ -2439,26 +2439,113 @@ pub(crate) fn decode_bookmark_metadata(
     format: ContentFormat,
     bytes: &[u8],
 ) -> Result<(String, bool), ClientError> {
-    let opts = permissive_decode_options(bytes.len());
-    let partial: PartialObjectMetadata = match format {
+    match format {
         ContentFormat::Json => {
+            let opts = permissive_decode_options(bytes.len());
             let mut warnings = Vec::new();
-            decode_json(bytes, &opts, &mut warnings)
-                .map_err(|e| ClientError::codec(format!("invalid JSON bookmark: {e}")))?
+            let partial: PartialObjectMetadata = decode_json(bytes, &opts, &mut warnings)
+                .map_err(|e| ClientError::codec(format!("invalid JSON bookmark: {e}")))?;
+            let initial_events_end =
+                partial.metadata.annotation(INITIAL_EVENTS_END_ANNOTATION) == Some("true");
+            Ok((partial.metadata.resource_version, initial_events_end))
         }
         ContentFormat::Protobuf => {
             let unknown = parse_unknown(bytes)
                 .map_err(|e| ClientError::codec(format!("invalid protobuf bookmark: {e}")))?;
-            decode_protobuf_body(unknown.raw, &opts)
-                .map_err(|e| ClientError::codec(format!("invalid protobuf bookmark body: {e}")))?
+            extract_proto_bookmark_meta(unknown.raw)
         }
-        ContentFormat::Cbor => {
-            return Err(ClientError::codec("CBOR watch bookmarks are not supported"));
+        ContentFormat::Cbor => Err(ClientError::codec("CBOR watch bookmarks are not supported")),
+    }
+}
+
+/// Zero-`BTreeMap` protobuf bookmark parser: scans field 1 (`ObjectMeta`) for
+/// tag 6 (`resourceVersion`) and tag 12 (`annotations`) without allocating an
+/// entire `PartialObjectMetadata` or annotation map.
+fn extract_proto_bookmark_meta(body: &[u8]) -> Result<(String, bool), ClientError> {
+    let mut rv = "";
+    let mut initial_events_end = false;
+    let mut i = 0_usize;
+    while i < body.len() {
+        let (tag, val) = next_field(body, &mut i)
+            .map_err(|e| ClientError::codec(format!("invalid protobuf bookmark body: {e}")))?;
+        if tag != 1 {
+            continue;
         }
-    };
-    let initial_events_end =
-        partial.metadata.annotation(INITIAL_EVENTS_END_ANNOTATION) == Some("true");
-    Ok((partial.metadata.resource_version, initial_events_end))
+        let WireVal::Bytes(meta_bytes) = val else {
+            return Err(ClientError::codec(
+                "invalid protobuf bookmark body: metadata is not length-delimited",
+            ));
+        };
+        let mut j = 0_usize;
+        while j < meta_bytes.len() {
+            let (mtag, mval) = next_field(meta_bytes, &mut j).map_err(|e| {
+                ClientError::codec(format!("invalid protobuf bookmark metadata: {e}"))
+            })?;
+            match mtag {
+                6 => {
+                    let WireVal::Bytes(b) = mval else {
+                        return Err(ClientError::codec(
+                            "invalid protobuf bookmark metadata: resourceVersion is not bytes",
+                        ));
+                    };
+                    rv = core::str::from_utf8(b).map_err(|e| {
+                        ClientError::codec(format!(
+                            "invalid UTF-8 in bookmark resourceVersion: {e}"
+                        ))
+                    })?;
+                }
+                12 => {
+                    let WireVal::Bytes(entry) = mval else {
+                        return Err(ClientError::codec(
+                            "invalid protobuf bookmark metadata: annotation entry is not bytes",
+                        ));
+                    };
+                    let mut k = 0_usize;
+                    let mut akey = "";
+                    let mut aval = "";
+                    while k < entry.len() {
+                        let (etag, eval) = next_field(entry, &mut k).map_err(|e| {
+                            ClientError::codec(format!(
+                                "invalid protobuf bookmark annotation entry: {e}"
+                            ))
+                        })?;
+                        match etag {
+                            1 => {
+                                let WireVal::Bytes(b) = eval else {
+                                    return Err(ClientError::codec(
+                                        "invalid protobuf bookmark annotation key: expected bytes",
+                                    ));
+                                };
+                                akey = core::str::from_utf8(b).map_err(|e| {
+                                    ClientError::codec(format!(
+                                        "invalid UTF-8 in bookmark annotation key: {e}"
+                                    ))
+                                })?;
+                            }
+                            2 => {
+                                let WireVal::Bytes(b) = eval else {
+                                    return Err(ClientError::codec(
+                                        "invalid protobuf bookmark annotation value: expected bytes",
+                                    ));
+                                };
+                                aval = core::str::from_utf8(b).map_err(|e| {
+                                    ClientError::codec(format!(
+                                        "invalid UTF-8 in bookmark annotation value: {e}"
+                                    ))
+                                })?;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if akey == INITIAL_EVENTS_END_ANNOTATION {
+                        initial_events_end = aval == "true";
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok((rv.to_owned(), initial_events_end))
 }
 
 fn is_status_payload(format: ContentFormat, body: &[u8]) -> bool {
@@ -2614,5 +2701,48 @@ mod tests {
         };
         let out = read_body_bounded_stream(body, 64).await.expect("ok");
         assert_eq!(out.as_ptr(), single_ptr);
+    }
+
+    #[test]
+    fn extract_proto_bookmark_meta_rejects_malformed_annotation_wire_types() {
+        // ObjectMeta (tag 1, wire 2) containing annotations entry (tag 12, wire 2):
+        //   entry key = tag 1, wire 2 ("k8s.io/initial-events-end")
+        //   entry value = tag 2, wire 0 (varint 1 — invalid, must be bytes)
+        let mut entry = Vec::new();
+        entry.push((1 << 3) | 2);
+        let key = INITIAL_EVENTS_END_ANNOTATION.as_bytes();
+        entry.push(u8::try_from(key.len()).expect("len"));
+        entry.extend_from_slice(key);
+        entry.push(2 << 3); // tag 2, wire type 0 (varint)
+        entry.push(1);
+
+        let mut meta = Vec::new();
+        meta.push((12 << 3) | 2);
+        meta.push(u8::try_from(entry.len()).expect("len"));
+        meta.extend_from_slice(&entry);
+
+        let mut body = Vec::new();
+        body.push((1 << 3) | 2);
+        body.push(u8::try_from(meta.len()).expect("len"));
+        body.extend_from_slice(&meta);
+
+        let err = extract_proto_bookmark_meta(&body)
+            .expect_err("must reject varint wire type for annotation value");
+        assert!(err.to_string().contains("annotation value"));
+
+        // Also reject varint wire type for annotation key (tag 1, wire 0).
+        let bad_key_entry = [1 << 3, 1];
+        let bad_key_meta = [(12 << 3) | 2, 2, bad_key_entry[0], bad_key_entry[1]];
+        let bad_key_body = [
+            (1 << 3) | 2,
+            4,
+            bad_key_meta[0],
+            bad_key_meta[1],
+            bad_key_meta[2],
+            bad_key_meta[3],
+        ];
+        let err = extract_proto_bookmark_meta(&bad_key_body)
+            .expect_err("must reject varint wire type for annotation key");
+        assert!(err.to_string().contains("annotation key"));
     }
 }

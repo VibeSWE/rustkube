@@ -127,14 +127,17 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use bytes::Bytes;
-use rk_mvcc_cacher::{CountedPage, MvccCacher, MvccConfig, MvccWatch, Snapshot};
+use rk_mvcc_cacher::{
+    CommittedEntry, CountedPage, LabelSelector, MvccCacher, MvccConfig, MvccWatch,
+    SecondaryIndexConfig, Selected, Snapshot,
+};
 use rk_store_api::{
     BatchOpResult, BatchTxnRequest, BatchTxnResponse, ExpectRev, KvEntry, KvStore, Revision,
     StoreError, TxnOutcome, TxnRequest, TxnReturnFlags, WriteOp,
 };
 use rk_wal::{BlockStore, ChainBreakPolicy, RecoveryReport};
 
-use crate::checkpoint::{CheckpointStore, is_ambiguous_publish};
+use crate::checkpoint::{CheckpointStager, CheckpointStore, is_ambiguous_publish};
 use crate::codec::{BatchMutation, EntryKind};
 use crate::error::{ErrorKind, Result, codec_err, err, io_err};
 use crate::ha::conf::{ConfChange, Membership, NodeId};
@@ -152,11 +155,13 @@ use crate::ha::persist::{
 use crate::ha::snapshot::{
     HaSnapMeta, RunOutcome, SnapshotBlob, SnapshotInfo, SnapshotLimits, SnapshotRun, SnapshotTask,
     carries_local_membership_flags, decode_snapshot, decode_snapshot_meta,
-    encode_bounded_with_ttls, publish_blob, rewrite_local_meta, rewrite_min_replay_lsn,
-    rewrite_wal_floor, scan_snapshots_streaming, wire_blob, wire_blob_from_vec,
+    encode_bounded_with_ttls, publish_blob, publish_blob_unlocked, rewrite_local_meta,
+    rewrite_min_replay_lsn, rewrite_wal_floor, scan_snapshots_streaming, wire_blob,
+    wire_blob_from_vec,
 };
 use crate::raft::{
-    Applied, Tentative, apply_entry, kv_of, next_instance_id, plan_batch, put_entry,
+    Applied, Tentative, apply_entry, kv_of, next_instance_id, outcome_to_proposal_result,
+    plan_batch, put_entry, to_committed_entry,
 };
 use crate::ttl::{MAX_TTL_EXPIRE_BATCH, TtlIndex};
 use crate::{Proposal, ProposalOutcome, ProposalResult};
@@ -311,12 +316,16 @@ pub struct HaConfig {
     /// always on; this only controls originating them.
     pub forward_writes: bool,
     /// Use design-C mark slots from the first watermark on (the explicit format
-    /// transition of `persist`'s module docs). Default `false`: the replica keeps the
-    /// pre-design-C `"HL"` sidecar until it commits its first WAL format-v3 record, so a
-    /// stopped voter can return in place to the pre-design-C release until then (F-050).
+    /// transition of `persist`'s module docs). Default `true`: mark-capable stores use
+    /// in-place `hard-state.marks` slots (1 `pwrite` + `fdatasync`, 0 directory fsyncs)
+    /// from the first watermark on; slotless stores keep `"HL"` sidecars unchanged and
+    /// existing `"HL"` on-disk clusters upgrade seamlessly on their next watermark write.
     pub mark_slots_from_start: bool,
     /// F-098: set for a seeded data dir (see [`SeedFence`]); `None` otherwise.
     pub seed_fence: Option<SeedFence>,
+    /// Optional `rk-meta-soa` secondary label index maintained in sync with the MVCC
+    /// state machine (`None`: disabled).
+    pub secondary_index: Option<SecondaryIndexConfig>,
 }
 
 impl HaConfig {
@@ -340,8 +349,12 @@ impl HaConfig {
             max_snapshot_raw_bytes: 8 << 30,
             chain_break: ChainBreakPolicy::TruncateToPrefix,
             forward_writes: false,
+            // Preserve the F-050 reversible downgrade boundary for existing "HL"
+            // deployments; mark slots still activate on the first WAL v3 entry or
+            // when explicitly opted in for fresh clusters.
             mark_slots_from_start: false,
             seed_fence: None,
+            secondary_index: None,
         }
     }
 
@@ -409,6 +422,227 @@ pub enum Response {
     Transfer(core::result::Result<NodeId, StoreError>),
 }
 
+/// Off-loop task to load the newest local snapshot and convert it to wire form for
+/// streaming to a lagging peer.
+#[derive(Clone, Debug)]
+pub struct SnapshotLoadTask {
+    index: u64,
+    read_limit: u64,
+    max_wire_bytes: u64,
+    owner: u64,
+}
+
+/// Result of running a [`SnapshotLoadTask`].
+#[derive(Debug)]
+pub struct SnapshotLoadResult {
+    index: u64,
+    blob: Option<Arc<SnapshotBlob>>,
+}
+
+impl SnapshotLoadTask {
+    /// Reads the snapshot under `ckpts`, releases the mutex, and validates + converts it
+    /// to wire form outside the lock.
+    pub(crate) fn run<C: CheckpointStore>(self, ckpts: &std::sync::Mutex<C>) -> SnapshotLoadResult {
+        let raw = {
+            let mut store = ckpts.lock().unwrap_or_else(PoisonError::into_inner);
+            if store.bound_owner() != self.owner {
+                return SnapshotLoadResult {
+                    index: self.index,
+                    blob: None,
+                };
+            }
+            store.read(self.index, self.read_limit).ok()
+        };
+        let blob = raw
+            .and_then(|bytes| wire_blob_from_vec(bytes).ok())
+            .filter(|w| u64::try_from(w.bytes.len()).unwrap_or(u64::MAX) <= self.max_wire_bytes)
+            .map(Arc::new);
+        SnapshotLoadResult {
+            index: self.index,
+            blob,
+        }
+    }
+}
+
+/// Off-loop task to decode, restore into a fresh `MvccCacher`, re-seal and durably
+/// publish a snapshot received from the leader.
+#[derive(Debug)]
+pub struct SnapshotInstallTask {
+    index: u64,
+    term: u64,
+    data: Bytes,
+    cluster_id: u64,
+    own_lineage: u64,
+    may_adopt_lineage: bool,
+    max_snapshot_raw_bytes: u64,
+    max_snapshot_file_bytes: u64,
+    mvcc_cfg: MvccConfig,
+    secondary_index: Option<SecondaryIndexConfig>,
+    now_ms: u64,
+    floor: u64,
+    gate: Arc<AtomicU64>,
+    owner: u64,
+}
+
+pub(crate) enum SnapshotInstallOutcome {
+    Installed {
+        index: u64,
+        term: u64,
+        lineage_id: u64,
+        membership: Membership,
+        mvcc: MvccCacher,
+        ttls: TtlIndex,
+        compacted_rev: Revision,
+        floor: u64,
+        info: SnapshotInfo,
+    },
+    Rejected,
+    AmbiguousPublish,
+}
+
+/// Result of running a [`SnapshotInstallTask`].
+pub struct SnapshotInstallResult(pub(crate) SnapshotInstallOutcome);
+
+impl core::fmt::Debug for SnapshotInstallResult {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match &self.0 {
+            SnapshotInstallOutcome::Installed { index, term, .. } => f
+                .debug_struct("SnapshotInstallResult::Installed")
+                .field("index", index)
+                .field("term", term)
+                .finish(),
+            SnapshotInstallOutcome::Rejected => f.write_str("SnapshotInstallResult::Rejected"),
+            SnapshotInstallOutcome::AmbiguousPublish => {
+                f.write_str("SnapshotInstallResult::AmbiguousPublish")
+            }
+        }
+    }
+}
+
+struct PreparedInstall {
+    lineage_id: u64,
+    membership: Membership,
+    mvcc: MvccCacher,
+    ttls: TtlIndex,
+    compacted_rev: Revision,
+    blob: SnapshotBlob,
+    info: SnapshotInfo,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_snapshot_install(
+    index: u64,
+    term: u64,
+    data: &Bytes,
+    cluster_id: u64,
+    own_lineage: u64,
+    may_adopt_lineage: bool,
+    max_snapshot_raw_bytes: u64,
+    max_snapshot_file_bytes: u64,
+    mvcc_cfg: MvccConfig,
+    secondary_index: Option<SecondaryIndexConfig>,
+    now_ms: u64,
+    floor: u64,
+) -> Option<PreparedInstall> {
+    let (meta, ck) = decode_snapshot(data, max_snapshot_raw_bytes)
+        .ok()
+        .filter(|(m, _)| {
+            // The wire form never carries a local-only membership bit: only this
+            // replica decides what it persists as authoritative. Every wire
+            // snapshot carries its (mandatory) lineage; one of another history never
+            // replaces ours, and only an unassigned joining learner takes one on.
+            m.cluster_id == cluster_id
+                && m.index == index
+                && m.term == term
+                && !m.membership.voters().is_empty()
+                && !carries_local_membership_flags(data)
+                && m.lineage_id != 0
+                && (m.lineage_id == own_lineage || (own_lineage == 0 && may_adopt_lineage))
+        })?;
+    let mut ttls = TtlIndex::new();
+    ttls.restore_from_checkpoint(&ck, now_ms);
+    let builder = MvccCacher::builder().config(mvcc_cfg);
+    let builder = match secondary_index {
+        Some(idx) => builder.index_config(idx),
+        None => builder,
+    };
+    let mvcc = builder.restore(ck.meta.current_rev, ck.entries).ok()?;
+    let lineage_id = meta.lineage_id;
+    let bytes = rewrite_wal_floor(data, floor, true, true, lineage_id).ok()?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_snapshot_file_bytes {
+        return None;
+    }
+    let blob = SnapshotBlob {
+        index,
+        term,
+        crc: rk_wal::crc32c(&bytes),
+        bytes,
+    };
+    let info = SnapshotInfo {
+        index,
+        term,
+        // Installed snapshot has `min_replay_lsn == 0`, so local and wire lengths match.
+        wire_len: u64::try_from(blob.bytes.len()).unwrap_or(u64::MAX),
+        streamable: !meta.membership.voters().is_empty() && lineage_id != 0,
+    };
+    Some(PreparedInstall {
+        lineage_id,
+        membership: meta.membership,
+        mvcc,
+        ttls,
+        compacted_rev: ck.meta.compacted_rev,
+        blob,
+        info,
+    })
+}
+
+impl SnapshotInstallTask {
+    /// Decodes, restores the B+tree and secondary index, re-seals, and durably publishes
+    /// the snapshot completely off the event loop (and `.tmp` write + `sync_all()` outside
+    /// `ckpts`'s mutex when `stager` is available).
+    pub(crate) fn run<C: CheckpointStore>(
+        self,
+        ckpts: &std::sync::Mutex<C>,
+        stager: Option<&dyn CheckpointStager>,
+    ) -> SnapshotInstallResult {
+        let Some(prep) = prepare_snapshot_install(
+            self.index,
+            self.term,
+            &self.data,
+            self.cluster_id,
+            self.own_lineage,
+            self.may_adopt_lineage,
+            self.max_snapshot_raw_bytes,
+            self.max_snapshot_file_bytes,
+            self.mvcc_cfg,
+            self.secondary_index,
+            self.now_ms,
+            self.floor,
+        ) else {
+            return SnapshotInstallResult(SnapshotInstallOutcome::Rejected);
+        };
+        let outcome =
+            match publish_blob_unlocked(ckpts, stager, &self.gate, self.owner, &prep.blob, &[]) {
+                Ok(Some(())) => SnapshotInstallOutcome::Installed {
+                    index: self.index,
+                    term: self.term,
+                    lineage_id: prep.lineage_id,
+                    membership: prep.membership,
+                    mvcc: prep.mvcc,
+                    ttls: prep.ttls,
+                    compacted_rev: prep.compacted_rev,
+                    floor: self.floor,
+                    info: prep.info,
+                },
+                Err(e) if e.io().is_some_and(is_ambiguous_publish) => {
+                    SnapshotInstallOutcome::AmbiguousPublish
+                }
+                _ => SnapshotInstallOutcome::Rejected,
+            };
+        SnapshotInstallResult(outcome)
+    }
+}
+
 /// Everything the driver must act on after [`Replica::advance`].
 #[derive(Debug, Default)]
 pub struct HaReady {
@@ -419,6 +653,12 @@ pub struct HaReady {
     pub persist: Vec<PersistJob>,
     /// Run off the event loop, then report through [`Replica::on_snapshot_done`].
     pub snapshot: Option<SnapshotTask>,
+    /// Off-loop leader snapshot read + wire conversion, reported through
+    /// [`Replica::on_snapshot_loaded`] (populated when async snapshot I/O is enabled).
+    pub snap_load: Option<SnapshotLoadTask>,
+    /// Off-loop follower snapshot decode, restore and publish, reported through
+    /// [`Replica::on_snapshot_installed`] (populated when async snapshot I/O is enabled).
+    pub snap_install: Option<SnapshotInstallTask>,
     /// Let the WAL writer recycle records up to this index.
     pub wal_floor: Option<u64>,
     /// Answers.
@@ -458,7 +698,7 @@ pub struct ReplicaStats {
 
 #[derive(Debug)]
 enum PendingKind {
-    Write(TxnReturnFlags, CheckSlots),
+    Write(TxnReturnFlags, CheckSlots, Option<EntryKind>),
     Conf,
 }
 
@@ -705,6 +945,18 @@ impl MvccView<'_> {
     pub fn snapshot(&self) -> Arc<Snapshot> {
         self.0.snapshot()
     }
+
+    /// Queries a configured secondary label index. Returns `None` when no index is
+    /// configured for `resource_prefix` or `sel` cannot be satisfied by the index.
+    #[must_use]
+    pub fn select(
+        &self,
+        resource_prefix: &[u8],
+        namespace: Option<&str>,
+        sel: &LabelSelector,
+    ) -> Option<Selected> {
+        self.0.select(resource_prefix, namespace, sel)
+    }
 }
 
 /// A fresh per-boot nonce for forwarded ReadIndex requests (OS-seeded `RandomState`
@@ -817,6 +1069,14 @@ pub struct Replica {
     /// Process-unique instance id: the snapshot store is bound to it, every
     /// [`SnapshotTask`] carries it and [`Self::on_snapshot_done`] checks it.
     owner: u64,
+    /// When `true` (production `HaRaftStore`), leader snapshot wire loading and follower
+    /// snapshot decode/restore/publish are emitted in [`HaReady`] to run off the event
+    /// loop so consensus heartbeats/elections never stall on snapshot I/O.
+    async_snapshot_io: bool,
+    snap_load_in_flight: Option<u64>,
+    snap_load_out: Option<SnapshotLoadTask>,
+    install_in_flight: Option<(u64, u64)>,
+    snap_install_out: Option<SnapshotInstallTask>,
 }
 
 /// Provenance of the snapshot state loaded before WAL replay.
@@ -1027,12 +1287,18 @@ impl Replica {
                     owner,
                     origin,
                     membership: Membership::default(),
-                    mvcc: MvccCacher::builder()
-                        .config(cfg.mvcc)
-                        .restore(ck.meta.current_rev, ck.entries)
-                        .map_err(|_bad| {
-                            err(ErrorKind::CheckpointCorrupt, "snapshot refused by restore")
-                        })?,
+                    mvcc: {
+                        let builder = MvccCacher::builder().config(cfg.mvcc);
+                        let builder = match cfg.secondary_index.clone() {
+                            Some(idx) => builder.index_config(idx),
+                            None => builder,
+                        };
+                        builder
+                            .restore(ck.meta.current_rev, ck.entries)
+                            .map_err(|_bad| {
+                                err(ErrorKind::CheckpointCorrupt, "snapshot refused by restore")
+                            })?
+                    },
                     ttls,
                     compacted_rev: ck.meta.compacted_rev,
                     snap,
@@ -1054,7 +1320,14 @@ impl Replica {
                     // before the WAL is opened, so a mismatch mutates nothing.
                     Self::bootstrap_lineage(&cfg, sidecar.lineage_id)?;
                 }
-                let mvcc = MvccCacher::with_config(cfg.mvcc);
+                let mvcc = {
+                    let builder = MvccCacher::builder().config(cfg.mvcc);
+                    let builder = match cfg.secondary_index.clone() {
+                        Some(idx) => builder.index_config(idx),
+                        None => builder,
+                    };
+                    builder.build()
+                };
                 Base {
                     at: (0, 0),
                     requires_reset: false,
@@ -1533,6 +1806,11 @@ impl Replica {
             expiry_in_flight: None,
             stats,
             owner: base.owner,
+            async_snapshot_io: false,
+            snap_load_in_flight: None,
+            snap_load_out: None,
+            install_in_flight: None,
+            snap_install_out: None,
             cfg,
         };
         if let Some(snap) = base.snap {
@@ -1978,13 +2256,101 @@ impl Replica {
         }
     }
 
-    /// Updates the monotonic clock sample used for TTL expiry (driven by [`crate::ha::HaDriver`]).
+    /// Updates the monotonic clock sample used for TTL expiry and leader `LeaseRead`
+    /// (driven by [`crate::ha::HaDriver`]).
     pub(crate) fn set_now_ms(&mut self, now_ms: u64) {
         if !self.clock_initialized {
             self.clock_initialized = true;
             self.ttls.shift_deadlines(now_ms);
         }
         self.now_ms = self.now_ms.max(now_ms);
+        self.node.set_now_ms(self.now_ms);
+    }
+
+    /// Configures the logical tick period (ms) on the consensus core for leader `LeaseRead`.
+    pub(crate) fn set_tick_ms(&mut self, tick_ms: u64) {
+        self.node.set_tick_ms(tick_ms);
+    }
+
+    /// Flushes a final `HardState::commit` hint job on graceful shutdown if `commit`
+    /// moved past the last written hard state (steady-state operation piggybacks
+    /// `commit` on entry/hard-state jobs to avoid idle fsync amplification).
+    pub(crate) fn flush_commit_hint(&mut self) -> Option<PersistJob> {
+        if self.poisoned {
+            return None;
+        }
+        self.node.flush_commit_hint()
+    }
+
+    /// Enables or disables off-loop snapshot wire loading and follower install
+    /// (enabled by [`crate::ha::HaRaftStore`]; defaults to `false` for synchronous
+    /// simulation tests).
+    pub(crate) fn set_async_snapshot_io(&mut self, on: bool) {
+        self.async_snapshot_io = on;
+    }
+
+    /// An off-loop [`SnapshotLoadTask`] finished.
+    pub fn on_snapshot_loaded(&mut self, res: SnapshotLoadResult) {
+        if self.snap_load_in_flight == Some(res.index) {
+            self.snap_load_in_flight = None;
+        }
+        if self.poisoned {
+            return;
+        }
+        if !self.latest.is_some_and(|l| l.index == res.index) || !self.node.needs_snapshot_source()
+        {
+            return;
+        }
+        match res.blob {
+            Some(wire) => self.node.provide_snapshot_source(wire, true),
+            None => {
+                self.node.clear_snapshot_meta();
+                if self.applied > self.snap_failed_at {
+                    self.force_snapshot = true;
+                    self.transfer_wanted = true;
+                }
+            }
+        }
+    }
+
+    /// An off-loop [`SnapshotInstallTask`] finished.
+    pub fn on_snapshot_installed(&mut self, res: SnapshotInstallResult) {
+        self.install_in_flight = None;
+        if self.poisoned {
+            return;
+        }
+        match res.0 {
+            SnapshotInstallOutcome::Installed {
+                index,
+                term,
+                lineage_id,
+                membership,
+                mvcc,
+                ttls,
+                compacted_rev,
+                floor,
+                info,
+            } => {
+                self.apply_installed(
+                    index,
+                    term,
+                    lineage_id,
+                    membership,
+                    mvcc,
+                    ttls,
+                    compacted_rev,
+                    floor,
+                    info,
+                );
+            }
+            SnapshotInstallOutcome::AmbiguousPublish => {
+                self.node.reject_snapshot();
+                self.poison();
+            }
+            SnapshotInstallOutcome::Rejected => {
+                self.node.reject_snapshot();
+            }
+        }
     }
 
     /// Processes everything pending and returns the effects to carry out.
@@ -2028,21 +2394,47 @@ impl Replica {
         if !self.poisoned {
             self.answer_remote();
             if self.node.needs_snapshot_source() {
-                let loaded = self
-                    .load_latest_wire_snapshot(ckpts)
-                    .ok()
-                    .flatten()
-                    .filter(|w| {
-                        u64::try_from(w.bytes.len()).unwrap_or(u64::MAX)
-                            <= self.snapshot_limits().max_file
-                    });
-                match loaded {
-                    Some(wire) => self.node.provide_snapshot_source(wire, true),
-                    None => {
-                        self.node.clear_snapshot_meta();
-                        if self.applied > self.snap_failed_at {
-                            self.force_snapshot = true;
-                            self.transfer_wanted = true;
+                if self.async_snapshot_io {
+                    match self.latest.filter(|l| l.streamable) {
+                        Some(info) => {
+                            if self.snap_load_in_flight != Some(info.index) {
+                                self.snap_load_in_flight = Some(info.index);
+                                self.snap_load_out = Some(SnapshotLoadTask {
+                                    index: info.index,
+                                    read_limit: self
+                                        .cfg
+                                        .max_snapshot_file_bytes
+                                        .max(MAX_RECOVERY_SNAPSHOT_BYTES),
+                                    max_wire_bytes: self.snapshot_limits().max_file,
+                                    owner: self.owner,
+                                });
+                            }
+                        }
+                        None => {
+                            self.node.clear_snapshot_meta();
+                            if self.applied > self.snap_failed_at {
+                                self.force_snapshot = true;
+                                self.transfer_wanted = true;
+                            }
+                        }
+                    }
+                } else {
+                    let loaded = self
+                        .load_latest_wire_snapshot(ckpts)
+                        .ok()
+                        .flatten()
+                        .filter(|w| {
+                            u64::try_from(w.bytes.len()).unwrap_or(u64::MAX)
+                                <= self.snapshot_limits().max_file
+                        });
+                    match loaded {
+                        Some(wire) => self.node.provide_snapshot_source(wire, true),
+                        None => {
+                            self.node.clear_snapshot_meta();
+                            if self.applied > self.snap_failed_at {
+                                self.force_snapshot = true;
+                                self.transfer_wanted = true;
+                            }
                         }
                     }
                 }
@@ -2058,6 +2450,8 @@ impl Replica {
             messages,
             persist,
             snapshot,
+            snap_load: self.snap_load_out.take(),
+            snap_install: self.snap_install_out.take(),
             wal_floor: self.floor_out.take(),
             responses: core::mem::take(&mut self.responses),
         }
@@ -2710,7 +3104,27 @@ impl Replica {
                 }
             }
             NodeEvent::SnapshotReceived { index, term, data } => {
-                self.install(index, term, &data, ckpts);
+                if self.async_snapshot_io {
+                    self.install_in_flight = Some((index, term));
+                    self.snap_install_out = Some(SnapshotInstallTask {
+                        index,
+                        term,
+                        data,
+                        cluster_id: self.cfg.node.cluster_id,
+                        own_lineage: self.node.lineage_id(),
+                        may_adopt_lineage: self.node.may_adopt_lineage(),
+                        max_snapshot_raw_bytes: self.cfg.max_snapshot_raw_bytes,
+                        max_snapshot_file_bytes: self.cfg.max_snapshot_file_bytes,
+                        mvcc_cfg: self.cfg.mvcc,
+                        secondary_index: self.cfg.secondary_index.clone(),
+                        now_ms: self.now_ms,
+                        floor: self.completed_wal_floor(),
+                        gate: Arc::clone(&self.gate),
+                        owner: self.owner,
+                    });
+                } else {
+                    self.install(index, term, &data, ckpts);
+                }
             }
             NodeEvent::Forwarded {
                 from,
@@ -2742,26 +3156,168 @@ impl Replica {
 
     // ------------------------------------------------------------------ apply
 
+    #[allow(clippy::too_many_lines)]
     fn apply_committed(&mut self) {
+        const MAX_APPLY_BATCH: usize = 256;
+        struct BatchItem {
+            index: u64,
+            term: u64,
+            raw_len: usize,
+            kind: EntryKind,
+            pending: Option<Pending>,
+        }
+        struct SingleItem {
+            index: u64,
+            term: u64,
+            raw_len: usize,
+            pending: Option<Pending>,
+            payload: core::result::Result<HaPayload, crate::codec::CodecError>,
+        }
+        let mut batch_entries: Vec<CommittedEntry> = Vec::new();
+        let mut batch_items: Vec<BatchItem> = Vec::new();
+
         while self.applied < self.node.commit() && !self.poisoned {
-            let index = self.applied + 1;
-            let Some(e) = self.node.committed_entry(index).cloned() else {
-                break;
-            };
-            let pending = self.proposals.remove(&index);
-            let mine = pending.as_ref().filter(|p| p.term == e.term);
-            let result = match e.payload() {
-                Ok(HaPayload::Store(kind)) => {
-                    let (flags, checks) = match mine.map(|p| &p.kind) {
-                        Some(PendingKind::Write(f, c)) => (*f, Some(c)),
-                        _ => (
-                            TxnReturnFlags {
-                                return_prev: false,
-                                return_current: false,
-                            },
-                            None,
-                        ),
+            batch_entries.clear();
+            batch_items.clear();
+            let mut cursor = self.applied + 1;
+            let commit = self.node.commit();
+            let mut single: Option<SingleItem> = None;
+
+            while cursor <= commit && batch_entries.len() < MAX_APPLY_BATCH {
+                let Some(e) = self.node.committed_entry(cursor) else {
+                    break;
+                };
+                let term = e.term;
+                let raw_len = e.len();
+                let mut pending = self.proposals.remove(&cursor);
+                let cached_kind =
+                    pending
+                        .as_mut()
+                        .filter(|p| p.term == term)
+                        .and_then(|p| match &mut p.kind {
+                            PendingKind::Write(_, _, cached) => cached.take(),
+                            PendingKind::Conf => None,
+                        });
+                let payload = match cached_kind {
+                    Some(kind) => Ok(HaPayload::Store(kind)),
+                    None => e.payload(),
+                };
+                match payload {
+                    Ok(HaPayload::Store(kind)) => {
+                        let flags =
+                            match pending.as_ref().filter(|p| p.term == term).map(|p| &p.kind) {
+                                Some(PendingKind::Write(f, _, _)) => *f,
+                                _ => TxnReturnFlags {
+                                    return_prev: false,
+                                    return_current: false,
+                                },
+                            };
+                        if let Some(ce) = to_committed_entry(&kind, flags) {
+                            batch_entries.push(ce);
+                            batch_items.push(BatchItem {
+                                index: cursor,
+                                term,
+                                raw_len,
+                                kind,
+                                pending,
+                            });
+                            cursor += 1;
+                            continue;
+                        }
+                        single = Some(SingleItem {
+                            index: cursor,
+                            term,
+                            raw_len,
+                            pending,
+                            payload: Ok(HaPayload::Store(kind)),
+                        });
+                        break;
+                    }
+                    other => {
+                        single = Some(SingleItem {
+                            index: cursor,
+                            term,
+                            raw_len,
+                            pending,
+                            payload: other,
+                        });
+                        break;
+                    }
+                }
+            }
+
+            if !batch_entries.is_empty() {
+                let outcomes = match self
+                    .mvcc
+                    .apply_committed_batch(core::mem::take(&mut batch_entries))
+                {
+                    Ok(o) => o,
+                    Err(_diverged) => {
+                        for item in batch_items.drain(..) {
+                            if let Some(p) = item.pending {
+                                self.proposals.insert(item.index, p);
+                            }
+                        }
+                        if let Some(SingleItem {
+                            index: idx,
+                            pending: Some(p),
+                            ..
+                        }) = single.take()
+                        {
+                            self.proposals.insert(idx, p);
+                        }
+                        self.poison();
+                        return;
+                    }
+                };
+                for (item, outcome) in batch_items.drain(..).zip(outcomes) {
+                    self.ttls.apply_kind(&item.kind, self.now_ms);
+                    let r = outcome_to_proposal_result(outcome);
+                    let aligned = match item
+                        .pending
+                        .as_ref()
+                        .filter(|p| p.term == item.term)
+                        .map(|p| &p.kind)
+                    {
+                        Some(PendingKind::Write(_, c, _)) => c.align(r),
+                        _ => r,
                     };
+                    self.finish_applied_entry(
+                        item.index,
+                        item.term,
+                        item.raw_len,
+                        item.pending,
+                        Some(Response::Proposal(Ok(aligned))),
+                    );
+                }
+            }
+
+            let Some(SingleItem {
+                index,
+                term,
+                raw_len,
+                pending,
+                payload,
+            }) = single
+            else {
+                if cursor == self.applied + 1 {
+                    break;
+                }
+                continue;
+            };
+            let result = match payload {
+                Ok(HaPayload::Store(kind)) => {
+                    let (flags, checks) =
+                        match pending.as_ref().filter(|p| p.term == term).map(|p| &p.kind) {
+                            Some(PendingKind::Write(f, c, _)) => (*f, Some(c)),
+                            _ => (
+                                TxnReturnFlags {
+                                    return_prev: false,
+                                    return_current: false,
+                                },
+                                None,
+                            ),
+                        };
                     match apply_entry(&self.mvcc, &kind, flags) {
                         Ok(Applied::Result(r)) => {
                             self.ttls.apply_kind(&kind, self.now_ms);
@@ -2776,6 +3332,9 @@ impl Replica {
                         }
                         Ok(Applied::Noop) => None,
                         Err(_diverged) => {
+                            if let Some(p) = pending {
+                                self.proposals.insert(index, p);
+                            }
                             self.poison();
                             return;
                         }
@@ -2786,26 +3345,40 @@ impl Replica {
                     Some(Response::Conf(Ok(membership)))
                 }
                 Err(_corrupt) => {
+                    if let Some(p) = pending {
+                        self.proposals.insert(index, p);
+                    }
                     self.poison();
                     return;
                 }
             };
-            self.applied = index;
-            if self
-                .expiry_in_flight
-                .is_some_and(|(idx, term)| index >= idx || e.term != term)
-            {
-                self.expiry_in_flight = None;
-            }
-            self.node.set_applied(index);
-            self.since_snapshot += 1;
-            self.since_snapshot_bytes = self
-                .since_snapshot_bytes
-                .saturating_add(u64::try_from(e.len()).unwrap_or(u64::MAX));
-            self.stats.applied_entries += 1;
-            self.answer_applied(index, e.term, pending, result);
+            self.finish_applied_entry(index, term, raw_len, pending, result);
         }
         self.expire_tent();
+    }
+
+    fn finish_applied_entry(
+        &mut self,
+        index: u64,
+        term: u64,
+        raw_len: usize,
+        pending: Option<Pending>,
+        result: Option<Response>,
+    ) {
+        self.applied = index;
+        if self
+            .expiry_in_flight
+            .is_some_and(|(idx, t)| index >= idx || term != t)
+        {
+            self.expiry_in_flight = None;
+        }
+        self.node.set_applied(index);
+        self.since_snapshot += 1;
+        self.since_snapshot_bytes = self
+            .since_snapshot_bytes
+            .saturating_add(u64::try_from(raw_len).unwrap_or(u64::MAX));
+        self.stats.applied_entries += 1;
+        self.answer_applied(index, term, pending, result);
     }
 
     fn answer_applied(
@@ -3064,7 +3637,7 @@ impl Replica {
         (flags, checks): (TxnReturnFlags, CheckSlots),
     ) {
         let (term, index) = self.node.next_entry_pos();
-        let entry = match HaEntry::store(term, index, kind) {
+        let entry = match HaEntry::store_ref(term, index, &kind) {
             Ok(e) if e.len() <= self.cfg.max_entry_bytes => e,
             _ => {
                 self.responses
@@ -3102,7 +3675,7 @@ impl Replica {
             Pending {
                 id,
                 term,
-                kind: PendingKind::Write(flags, checks),
+                kind: PendingKind::Write(flags, checks, Some(kind)),
                 age: 0,
             },
         );
@@ -3192,7 +3765,7 @@ impl Replica {
     }
 
     fn maybe_snapshot(&mut self, ckpts: &mut dyn CheckpointStore) -> Option<SnapshotTask> {
-        if self.snap_in_flight {
+        if self.snap_in_flight || self.install_in_flight.is_some() {
             return None;
         }
         let every = self.cfg.checkpoint_every_entries;
@@ -3499,81 +4072,32 @@ impl Replica {
     }
 
     fn install(&mut self, index: u64, term: u64, data: &Bytes, ckpts: &mut dyn CheckpointStore) {
-        let own_lineage = self.node.lineage_id();
-        let decoded = decode_snapshot(data, self.cfg.max_snapshot_raw_bytes)
-            .ok()
-            .filter(|(m, _)| {
-                // The wire form never carries a local-only membership bit: only this
-                // replica decides what it persists as authoritative. Every wire
-                // snapshot carries its (mandatory) lineage; one of another history never
-                // replaces ours, and only an unassigned joining learner takes one on.
-                m.cluster_id == self.cfg.node.cluster_id
-                    && m.index == index
-                    && m.term == term
-                    && !m.membership.voters().is_empty()
-                    && !carries_local_membership_flags(data)
-                    && m.lineage_id != 0
-                    && (m.lineage_id == own_lineage
-                        || (own_lineage == 0 && self.node.may_adopt_lineage()))
-            });
-        let Some((meta, ck)) = decoded else {
+        let floor = self.completed_wal_floor();
+        let Some(prep) = prepare_snapshot_install(
+            index,
+            term,
+            data,
+            self.cfg.node.cluster_id,
+            self.node.lineage_id(),
+            self.node.may_adopt_lineage(),
+            self.cfg.max_snapshot_raw_bytes,
+            self.cfg.max_snapshot_file_bytes,
+            self.cfg.mvcc,
+            self.cfg.secondary_index.clone(),
+            self.now_ms,
+            floor,
+        ) else {
             self.node.reject_snapshot();
             return;
         };
-        let mut restored_ttls = TtlIndex::new();
-        restored_ttls.restore_from_checkpoint(&ck, self.now_ms);
-        let Ok(mvcc) = MvccCacher::builder()
-            .config(self.cfg.mvcc)
-            .restore(ck.meta.current_rev, ck.entries)
-        else {
-            self.node.reject_snapshot();
-            return;
-        };
-        // Our own WAL floor for it: the whole completed WAL. The snapshot is published
-        // `requires_reset`, so replay ignores every record before its marker anyway —
-        // including the last completed job (after a restart: the one synthetic span
-        // covering the recovered WAL), which an ordinary snapshot must keep for its hard
-        // state; the sidecar holds `(term, vote)` and the commit hint is clamped to the
-        // snapshot. A full ring always frees enough for the marker.
-        let floor = self
-            .jobs
-            .back()
-            .map_or(0, |j| j.wal_last)
-            .max(self.min_wal_floor);
-        // Always `requires_reset`: even when the in-memory log holds `(index, term)`, the
-        // WAL may still hold an older conflicting suffix (the replacement is not durable
-        // yet), so the pre-install suffix never replays before the reset marker. Always
-        // `authoritative_membership`: a leader transferred the cluster's real state, so
-        // reopening from this file is authoritative even with empty `initial_voters`.
-        // Its lineage is ours (or the one this joining learner is about to adopt).
-        let lineage_id = meta.lineage_id;
-        let Ok(bytes) = rewrite_wal_floor(data, floor, true, true, lineage_id) else {
-            self.node.reject_snapshot();
-            return;
-        };
-        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > self.cfg.max_snapshot_file_bytes
-            || ckpts.bound_owner() != self.owner
-        {
+        if ckpts.bound_owner() != self.owner {
             // Recovery would refuse it: never publish it.
             self.node.reject_snapshot();
             return;
         }
-        let blob = SnapshotBlob {
-            index,
-            term,
-            crc: rk_wal::crc32c(&bytes),
-            bytes,
-        };
-        let installed_info = SnapshotInfo {
-            index,
-            term,
-            // Installed snapshot has `min_replay_lsn == 0`, so local and wire lengths match.
-            wire_len: u64::try_from(blob.bytes.len()).unwrap_or(u64::MAX),
-            streamable: !meta.membership.voters().is_empty() && lineage_id != 0,
-        };
         // Durable before acknowledged. Published before the log reset marker is written:
         // `requires_reset` keeps a crash in between from replaying the old suffix.
-        match publish_blob(ckpts, &self.gate, &blob, &[]) {
+        match publish_blob(ckpts, &self.gate, &prep.blob, &[]) {
             Ok(Some(())) => {}
             Err(e) if e.io().is_some_and(is_ambiguous_publish) => {
                 // The snapshot may be what the next open recovers, and its reset marker
@@ -3588,12 +4112,38 @@ impl Replica {
                 return;
             }
         }
-        drop(blob);
+        drop(prep.blob);
+        self.apply_installed(
+            index,
+            term,
+            prep.lineage_id,
+            prep.membership,
+            prep.mvcc,
+            prep.ttls,
+            prep.compacted_rev,
+            floor,
+            prep.info,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_installed(
+        &mut self,
+        index: u64,
+        term: u64,
+        lineage_id: u64,
+        membership: Membership,
+        mvcc: MvccCacher,
+        ttls: TtlIndex,
+        compacted_rev: Revision,
+        floor: u64,
+        installed_info: SnapshotInfo,
+    ) {
         self.publish_replacement(mvcc);
-        self.ttls = restored_ttls;
+        self.ttls = ttls;
         self.expiry_in_flight = None;
         self.applied = index;
-        self.compacted_rev = ck.meta.compacted_rev;
+        self.compacted_rev = compacted_rev;
         self.tent = None;
         self.since_snapshot = 0;
         self.since_snapshot_bytes = 0;
@@ -3624,7 +4174,7 @@ impl Replica {
         self.release_floor(floor);
         let _ = self.node.adopt_lineage(lineage_id);
         debug_assert_eq!(self.node.lineage_id(), lineage_id);
-        self.node.install_snapshot(index, term, meta.membership);
+        self.node.install_snapshot(index, term, membership);
         self.adopt_send_source(installed_info);
     }
 }

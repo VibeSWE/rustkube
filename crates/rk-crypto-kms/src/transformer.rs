@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -178,6 +178,10 @@ struct ActiveDek {
     /// `KmsState::cache_gen` the seed was generated under: a seed wrapped across a
     /// [`KmsEnvelopeTransformer::clear_dek_cache`] is never used afterwards.
     cache_gen: u64,
+    /// Cache key for eviction tracking against [`DekCache`].
+    cache_key: [u8; 32],
+    /// Insertion timestamp for enforcing [`KmsEnvelopeOptions::dek_cache_ttl`].
+    created_at: Instant,
 }
 
 /// Outcome of matching a candidate seed against the published state.
@@ -294,6 +298,10 @@ impl DekCache {
             self.order
                 .retain(|(k, seq)| map.get(k).is_some_and(|e| e.2 == *seq));
         }
+    }
+
+    fn contains(&self, k: &[u8; 32]) -> bool {
+        self.map.contains_key(k)
     }
 
     fn clear(&mut self) {
@@ -418,6 +426,12 @@ pub struct KmsEnvelopeTransformer {
     provider: Arc<dyn KmsProvider>,
     opts: KmsEnvelopeOptions,
     state: Mutex<KmsState>,
+    /// Concurrent-read snapshot of the active DEK (updated under `state` lock on wrap,
+    /// key switch, invalidation, or eviction): avoids SHA-256 and `Mutex<KmsState>` on
+    /// warm Secret reads matching the live DEK.
+    fast_active: RwLock<Option<Arc<ActiveDek>>>,
+    /// Cache hits served by `fast_active` without locking `state`.
+    fast_cache_hits: AtomicU64,
     /// Write-path `Status` polls: `Some(witness)` = published, `None` = superseded.
     status_flight: Flight<Option<StatusWitness>>,
     wrap_flight: Flight<Arc<ActiveDek>>,
@@ -534,6 +548,8 @@ impl KmsEnvelopeTransformer {
                 publish_gen: 0,
                 stats: KmsTransformerStats::default(),
             }),
+            fast_active: RwLock::new(None),
+            fast_cache_hits: AtomicU64::new(0),
             status_flight: Flight::new(),
             wrap_flight: Flight::new(),
         })
@@ -541,6 +557,15 @@ impl KmsEnvelopeTransformer {
 
     fn lock(&self) -> MutexGuard<'_, KmsState> {
         lock_ignoring_poison(&self.state)
+    }
+
+    /// Publishes or clears the concurrent-read `fast_active` slot. Caller must hold
+    /// `self.state` (strict lock order: `state` -> `fast_active`).
+    fn set_fast_active(&self, dek: Option<Arc<ActiveDek>>) {
+        *self
+            .fast_active
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = dek;
     }
 
     /// The `key_id` new writes use, as of the last successful `Status`.
@@ -559,7 +584,11 @@ impl KmsEnvelopeTransformer {
     /// Counters.
     #[must_use]
     pub fn stats(&self) -> KmsTransformerStats {
-        self.lock().stats
+        let mut stats = self.lock().stats;
+        stats.cache_hits = stats
+            .cache_hits
+            .saturating_add(self.fast_cache_hits.load(Ordering::Relaxed));
+        stats
     }
 
     /// Forces a `Status` poll (health check / before rotation); returns the key id.
@@ -623,6 +652,7 @@ impl KmsEnvelopeTransformer {
         let mut st = self.lock();
         st.cache.clear();
         st.active = None;
+        self.set_fast_active(None);
         st.cache_gen = st.cache_gen.wrapping_add(1);
         st.revoke();
         drop(st);
@@ -640,6 +670,7 @@ impl KmsEnvelopeTransformer {
             st.stats.key_id_mismatches += 1;
         }
         st.active = None;
+        self.set_fast_active(None);
         st.revoke();
         drop(st);
         self.status_flight.discard();
@@ -712,6 +743,7 @@ impl KmsEnvelopeTransformer {
                     Some(k) if *k == *s.key_id => k,
                     _ => {
                         st.key_epoch = st.key_epoch.wrapping_add(1);
+                        self.set_fast_active(None);
                         Arc::from(s.key_id)
                     }
                 };
@@ -838,6 +870,7 @@ impl KmsEnvelopeTransformer {
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_slice())),
         );
+        let now = Instant::now();
         let dek = Arc::new(ActiveDek {
             seed: Arc::clone(&seed),
             key_id: Arc::clone(key_id),
@@ -846,12 +879,17 @@ impl KmsEnvelopeTransformer {
             // Every user (the leader included) counts itself in `match_active`.
             writes: AtomicU64::new(0),
             cache_gen: cache_epoch,
+            cache_key: ck,
+            created_at: now,
         });
         let mut st = self.lock();
         st.stats.dek_generations += 1;
         if st.cache_gen == cache_epoch && st.current_key_id.as_deref() == Some(&*dek.key_id) {
-            st.cache.insert(ck, seed, Instant::now());
+            st.cache.insert(ck, seed, now);
             st.active = Some(Arc::clone(&dek));
+            if self.opts.dek_cache_capacity > 0 && !self.opts.dek_cache_ttl.is_zero() {
+                self.set_fast_active(Some(Arc::clone(&dek)));
+            }
         }
         Ok(dek)
     }
@@ -925,10 +963,47 @@ impl KmsEnvelopeTransformer {
         Ok(Arc::new(seed))
     }
 
+    /// Lock-free / shared-read fast path for envelopes matching the active DEK: avoids
+    /// computing SHA-256 and avoids taking `Mutex<KmsState>` on warm Secret reads.
+    /// Returns `Some(seed)` only when `fast_active` matches byte-for-byte, is within
+    /// `dek_cache_ttl`, and matches the published `current_key_id` (not stale).
+    fn fast_active_seed(&self, o: &EncryptedObject<'_>) -> Option<Arc<SecretKey>> {
+        if o.dek_source_type != DekSourceType::HkdfSha256XNonceAesGcmSeed {
+            return None;
+        }
+        let guard = self
+            .fast_active
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let active = guard.as_ref()?;
+        if o.key_id != &*active.key_id
+            || o.encrypted_dek_source != &*active.wrapped
+            || o.annotations.len() != active.annotations.len()
+        {
+            return None;
+        }
+        if !o
+            .annotations
+            .iter()
+            .zip(active.annotations.iter())
+            .all(|(&(ok, ov), (ak, av))| ok == ak.as_str() && ov == av.as_slice())
+        {
+            return None;
+        }
+        if Instant::now().saturating_duration_since(active.created_at) >= self.opts.dek_cache_ttl {
+            return None;
+        }
+        self.fast_cache_hits.fetch_add(1, Ordering::Relaxed);
+        Some(Arc::clone(&active.seed))
+    }
+
     /// Looks up (or unwraps and caches) the DEK seed for `o`, and in the same state
     /// lock acquisition checks whether `o.key_id` is stale against the live published
     /// `current_key_id` (halving mutex acquisitions per warm Secret read).
     fn seed_for(&self, o: &EncryptedObject<'_>) -> Result<(Arc<SecretKey>, bool), KmsError> {
+        if let Some(seed) = self.fast_active_seed(o) {
+            return Ok((seed, false));
+        }
         let ck = object_cache_key(o);
         let cache_epoch = {
             let mut st = self.lock();
@@ -943,6 +1018,13 @@ impl KmsEnvelopeTransformer {
         let mut st = self.lock();
         if st.cache_gen == cache_epoch {
             st.cache.insert(ck, Arc::clone(&seed), Instant::now());
+            if st
+                .active
+                .as_ref()
+                .is_some_and(|a| !st.cache.contains(&a.cache_key))
+            {
+                self.set_fast_active(None);
+            }
         }
         let key_stale = st.is_key_stale(o.key_id);
         Ok((seed, key_stale))
@@ -1723,5 +1805,62 @@ mod tests {
             .unwrap();
         assert_eq!(pt.as_slice(), b"payload");
         assert!(!stale);
+    }
+
+    #[test]
+    fn fast_active_read_path_hits_and_invalidates_on_key_switch_or_clear() {
+        let kms = Arc::new(
+            LocalKms::new(
+                "key-1",
+                SecretKey::from_bytes([0x11; 32]),
+                AeadAlgorithm::Aes256Gcm,
+            )
+            .unwrap(),
+        );
+        let t = KmsEnvelopeTransformer::new(
+            "kms-fast",
+            Arc::clone(&kms) as Arc<dyn KmsProvider>,
+            KmsEnvelopeOptions::default(),
+        )
+        .unwrap();
+        let storage_key = b"/registry/secrets/default/fast";
+        let mut stored = Vec::new();
+        t.encrypt_into(storage_key, b"hello", &mut stored).unwrap();
+
+        // Warm read must hit `fast_active` without locking `state` or running SHA-256.
+        let (pt, stale) = t
+            .decrypt_inner(storage_key, &stored, false, StaleAgainst::Published)
+            .unwrap();
+        assert_eq!(pt.as_slice(), b"hello");
+        assert!(!stale);
+        assert_eq!(t.fast_cache_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(t.stats().cache_hits, 1);
+
+        // Switching the primary key clears `fast_active` so reads fall through and see `stale = true`.
+        kms.add_key("key-2", SecretKey::from_bytes([0x22; 32]))
+            .unwrap();
+        kms.set_primary("key-2").unwrap();
+        t.refresh_status().unwrap();
+        let (pt, stale) = t
+            .decrypt_inner(storage_key, &stored, false, StaleAgainst::Published)
+            .unwrap();
+        assert_eq!(pt.as_slice(), b"hello");
+        assert!(stale);
+        assert_eq!(t.fast_cache_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(t.stats().cache_hits, 2);
+
+        // A new write under key-2 repopulates `fast_active`.
+        let mut stored2 = Vec::new();
+        t.encrypt_into(storage_key, b"world", &mut stored2).unwrap();
+        let (pt, stale) = t
+            .decrypt_inner(storage_key, &stored2, false, StaleAgainst::Published)
+            .unwrap();
+        assert_eq!(pt.as_slice(), b"world");
+        assert!(!stale);
+        assert_eq!(t.fast_cache_hits.load(Ordering::Relaxed), 2);
+
+        // `clear_dek_cache` clears `fast_active` too.
+        t.clear_dek_cache();
+        assert!(t.fast_active.read().unwrap().is_none());
     }
 }

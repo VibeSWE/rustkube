@@ -46,6 +46,7 @@ use core::time::Duration;
 use std::sync::Arc;
 use std::time::Instant;
 
+use bytes::Bytes;
 use rk_api_apiextensions::CustomResourceDefinition;
 use rk_api_meta::Status;
 use rk_crd::table::{TableListMeta, TableOpts};
@@ -60,8 +61,8 @@ use super::rest::{CrRef, CrSelectors, partial};
 use crate::error::{ApiError, ApiResult};
 use crate::pipeline::{ApiPipeline, Clock, decode_stored, parse_rv, rv_string};
 use crate::rest::{
-    RestWatch, WatchCacheKey, WatchCacheSubject, WatchCacheTarget, WatchFrameCache, WatchOut,
-    copy_short, frame_json_in_stage,
+    CachedFrame, RestWatch, WatchCacheKey, WatchCacheSubject, WatchCacheTarget, WatchFrameCache,
+    WatchOut, copy_short, frame_json_in_stage,
 };
 use crate::watch::{
     FreshOpener, INITIAL_EVENTS_END, ThreadAlarm, WATCH_FRESH_WAIT, WaitFresh, WatchListOpened,
@@ -82,7 +83,8 @@ pub(crate) enum WatchTarget {
 }
 
 enum Item {
-    Obj(EventType, Revision, Value),
+    Obj(EventType, Revision, Value, Option<(Bytes, u64)>),
+    Cached(EventType, Revision, CachedFrame),
     Bookmark { rev: Revision, end: bool },
     Error(Box<Status>),
 }
@@ -472,6 +474,50 @@ impl<W: WatchCursor> CrWatch<W> {
         })
     }
 
+    fn raw_cache_key(
+        &self,
+        event: EventType,
+        entry_key: &Bytes,
+        entry_mod_rev: u64,
+        event_rev: u64,
+        now_unix: i64,
+    ) -> Option<WatchCacheKey> {
+        let meta_ver = |mav: &str| {
+            if mav == "meta.k8s.io/v1beta1" {
+                rk_wire::MetaVersion::V1Beta1
+            } else {
+                rk_wire::MetaVersion::V1
+            }
+        };
+        let cache_target = match self.target {
+            WatchTarget::Object => WatchCacheTarget::Object,
+            WatchTarget::Partial(mav) => WatchCacheTarget::Partial(meta_ver(mav)),
+            WatchTarget::Table(include, mav) => WatchCacheTarget::Table {
+                meta_version: meta_ver(mav),
+                include_object: include,
+                no_headers: self.table_headers_sent,
+                now_unix,
+            },
+        };
+        let (crd_uid, crd_uid_len) = copy_short::<40>(&self.r.crd.uid)?;
+        let (ver, ver_len) = copy_short::<24>(&self.r.ver.name)?;
+        Some(WatchCacheKey {
+            subject: WatchCacheSubject::CrdRaw {
+                crd_uid,
+                crd_uid_len,
+                crd_mod_rev: self.r.crd.mod_rev,
+                ver,
+                ver_len,
+                key: entry_key.clone(),
+                entry_mod_rev,
+                event_rev,
+            },
+            event,
+            format: WireFormat::Json,
+            target: cache_target,
+        })
+    }
+
     fn transition(
         &mut self,
         prev: Option<&KvEntry>,
@@ -479,32 +525,59 @@ impl<W: WatchCursor> CrWatch<W> {
         rev: Revision,
     ) -> Option<Item> {
         let everything = self.sel.is_everything();
+        if everything {
+            let (ev_ty, entry) = match (prev, cur) {
+                (Some(_), Some(c)) => (EventType::Modified, c),
+                (None, Some(c)) => (EventType::Added, c),
+                (Some(p), None) => (EventType::Deleted, p),
+                (None, None) => return None,
+            };
+            let now_unix = match self.target {
+                WatchTarget::Table(_, _) => self.clock.now().unix_seconds(),
+                _ => 0,
+            };
+            if let Some(key) =
+                self.raw_cache_key(ev_ty, &entry.key, entry.mod_rev.get(), rev.get(), now_unix)
+            {
+                if let Some(hit) = self.watch_cache.get(&key) {
+                    if matches!(self.target, WatchTarget::Table(_, _)) {
+                        self.table_headers_sent = true;
+                    }
+                    return Some(Item::Cached(ev_ty, rev, hit));
+                }
+            }
+            return match self.decode_at(entry, rev) {
+                Ok(o) => Some(Item::Obj(
+                    ev_ty,
+                    rev,
+                    o,
+                    Some((entry.key.clone(), entry.mod_rev.get())),
+                )),
+                Err(item) => Some(item),
+            };
+        }
         let cur_obj = match cur.map(|e| self.decode_at(e, rev)) {
             Some(Ok(o)) => Some(o),
             Some(Err(item)) => return Some(item),
             None => None,
         };
-        let cur_match = cur_obj
-            .as_ref()
-            .map(|o| everything || self.sel.matches(&self.r.ver, o));
-        let need_prev = cur.is_none() || (!everything && prev.is_some());
+        let cur_match = cur_obj.as_ref().map(|o| self.sel.matches(&self.r.ver, o));
+        let need_prev = cur.is_none() || prev.is_some();
         let prev_obj = match prev.filter(|_| need_prev).map(|e| self.decode_at(e, rev)) {
             Some(Ok(o)) => Some(o),
             Some(Err(item)) => return Some(item),
             None => None,
         };
-        let prev_match = if everything {
-            prev.map(|_| true)
-        } else {
-            prev_obj.as_ref().map(|o| self.sel.matches(&self.r.ver, o))
-        };
+        let prev_match = prev_obj.as_ref().map(|o| self.sel.matches(&self.r.ver, o));
         match (prev_match, cur_match) {
-            (Some(true), Some(true)) => cur_obj.map(|o| Item::Obj(EventType::Modified, rev, o)),
+            (Some(true), Some(true)) => {
+                cur_obj.map(|o| Item::Obj(EventType::Modified, rev, o, None))
+            }
             (None | Some(false), Some(true)) => {
-                cur_obj.map(|o| Item::Obj(EventType::Added, rev, o))
+                cur_obj.map(|o| Item::Obj(EventType::Added, rev, o, None))
             }
             (Some(true), None | Some(false)) => {
-                prev_obj.map(|o| Item::Obj(EventType::Deleted, rev, o))
+                prev_obj.map(|o| Item::Obj(EventType::Deleted, rev, o, None))
             }
             _ => None,
         }
@@ -612,6 +685,7 @@ impl<W: WatchCursor> CrWatch<W> {
             WatchCacheSubject::CrdBookmark {
                 crd_uid,
                 crd_uid_len,
+                crd_mod_rev: self.r.crd.mod_rev,
                 ver,
                 ver_len,
                 rev: mod_rev,
@@ -626,6 +700,7 @@ impl<W: WatchCursor> CrWatch<W> {
             WatchCacheSubject::Crd {
                 crd_uid,
                 crd_uid_len,
+                crd_mod_rev: self.r.crd.mod_rev,
                 ver,
                 ver_len,
                 obj_uid,
@@ -641,7 +716,14 @@ impl<W: WatchCursor> CrWatch<W> {
         })
     }
 
-    fn encode_obj(&mut self, event: EventType, obj: &Value, bookmark: bool, end: bool) -> WatchOut {
+    fn encode_obj(
+        &mut self,
+        event: EventType,
+        obj: &Value,
+        bookmark: bool,
+        end: bool,
+        raw_meta: Option<(Bytes, u64, u64)>,
+    ) -> WatchOut {
         let rv = obj
             .get("metadata")
             .and_then(|m| m.get("resourceVersion"))
@@ -652,9 +734,19 @@ impl<W: WatchCursor> CrWatch<W> {
             WatchTarget::Table(_, _) => self.clock.now().unix_seconds(),
             _ => 0,
         };
+        let raw_cache_key =
+            (!bookmark)
+                .then_some(raw_meta)
+                .flatten()
+                .and_then(|(k, entry_rev, ev_rev)| {
+                    self.raw_cache_key(event, &k, entry_rev, ev_rev, now_unix)
+                });
         let cache_key = self.cache_key(event, obj, &rv, bookmark, end, now_unix);
-        if let Some(key) = cache_key {
-            if let Some(hit) = self.watch_cache.get(&key) {
+        if let Some(ref key) = cache_key {
+            if let Some(hit) = self.watch_cache.get(key) {
+                if let Some(rk) = raw_cache_key {
+                    self.watch_cache.insert(rk, hit.clone());
+                }
                 if matches!(self.target, WatchTarget::Table(_, _)) {
                     self.table_headers_sent = true;
                 }
@@ -698,6 +790,9 @@ impl<W: WatchCursor> CrWatch<W> {
         };
         match encoded {
             Ok(framed) => {
+                if let Some(rk) = raw_cache_key {
+                    self.watch_cache.insert(rk, framed.clone());
+                }
                 if let Some(key) = cache_key {
                     self.watch_cache.insert(key, framed.clone());
                 }
@@ -709,18 +804,25 @@ impl<W: WatchCursor> CrWatch<W> {
 
     fn encode(&mut self, item: Item) -> WatchOut {
         match item {
-            Item::Obj(ev, rev, o) => {
+            Item::Obj(ev, rev, o, raw) => {
                 if self.initial_done {
                     self.last_emitted_rv = self.last_emitted_rv.max(rev);
                 }
-                self.encode_obj(ev, &o, false, false)
+                let raw_meta = raw.map(|(k, emr)| (k, emr, rev.get()));
+                self.encode_obj(ev, &o, false, false, raw_meta)
+            }
+            Item::Cached(ev, rev, hit) => {
+                if self.initial_done {
+                    self.last_emitted_rv = self.last_emitted_rv.max(rev);
+                }
+                hit.into_watch_out(ev, rv_string(rev), false)
             }
             Item::Bookmark { rev, end } => {
                 if self.initial_done {
                     self.last_emitted_rv = self.last_emitted_rv.max(rev);
                 }
                 let b = self.bookmark_object(rev, end);
-                self.encode_obj(EventType::Bookmark, &b, true, end)
+                self.encode_obj(EventType::Bookmark, &b, true, end, None)
             }
             Item::Error(s) => error_out(&ApiError::from_status(*s)),
         }

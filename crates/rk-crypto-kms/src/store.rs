@@ -5,8 +5,7 @@ use core::fmt;
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::task::Wake;
 
@@ -219,10 +218,26 @@ fn restore_current(
 /// Because the flag is per entry, a concurrent reaper holding other entries can never
 /// consume another entry's wakeup (Astra R4 P1-1), and neither the park-vs-register
 /// race nor one cancelled drain can strand a rotation.
+/// One configuration epoch and its atomic in-flight writer counter.
+///
+/// Writers acquire `active.read()` and increment `inflight` while holding the read
+/// guard; `set_config` and `new_epoch_if_current` swap `active` under `active.write()`,
+/// guaranteeing that no writer can increment a retired slot's counter after it is
+/// retired. Steady-state writes therefore take zero mutexes.
+struct ActiveEpoch {
+    config: Arc<EncryptionConfig>,
+    epoch: u64,
+    inflight: AtomicUsize,
+}
+
 pub(crate) struct ConfigCell {
-    current: RwLock<Arc<EncryptionConfig>>,
-    fence: Mutex<Fence>,
+    active: RwLock<Arc<ActiveEpoch>>,
+    /// Retired epochs that still had in-flight writers when superseded, plus the
+    /// serialization lock for epoch bumps (`set_config` / `new_epoch_if_current`).
+    retired: Mutex<Vec<Arc<ActiveEpoch>>>,
     orphans: Mutex<Vec<Orphan>>,
+    /// Live parked orphans; `0` lets `reap_orphans` skip the `orphans` mutex.
+    orphan_count: AtomicUsize,
     /// Wakers of every waiting drain.
     drains: Arc<DrainWaiters>,
 }
@@ -230,7 +245,7 @@ pub(crate) struct ConfigCell {
 /// The inner store call of a cancelled writer, still holding its epoch registration.
 struct Orphan {
     fut: Pin<Box<dyn Future<Output = ()> + Send>>,
-    epoch: u64,
+    slot: Arc<ActiveEpoch>,
     /// This entry's own wake record (shared with `waker`).
     signal: Arc<OrphanWaker>,
     /// The waker this entry's future is always polled with.
@@ -240,7 +255,7 @@ struct Orphan {
 impl Orphan {
     fn new(
         fut: Pin<Box<dyn Future<Output = ()> + Send>>,
-        epoch: u64,
+        slot: Arc<ActiveEpoch>,
         drains: &Arc<DrainWaiters>,
     ) -> Self {
         let signal = Arc::new(OrphanWaker {
@@ -250,17 +265,11 @@ impl Orphan {
         let waker = Waker::from(Arc::clone(&signal));
         Self {
             fut,
-            epoch,
+            slot,
             signal,
             waker,
         }
     }
-}
-
-#[derive(Default)]
-struct Fence {
-    epoch: u64,
-    inflight: BTreeMap<u64, usize>,
 }
 
 /// The waker of exactly one parked backend future: waking it records the wakeup in
@@ -291,6 +300,8 @@ impl Wake for OrphanWaker {
 #[derive(Default)]
 pub(crate) struct DrainWaiters {
     waiters: Mutex<Vec<(u64, Waker)>>,
+    /// Registered waiter count; `0` lets `wake_all` skip the `waiters` mutex.
+    count: AtomicUsize,
     next_id: AtomicU64,
 }
 
@@ -314,16 +325,29 @@ impl DrainWaiters {
             }
             None => ws.push((id, w.clone())),
         }
+        self.count.store(ws.len(), Ordering::SeqCst);
     }
 
     /// Removes drain `id`'s waker (no-op when it is not registered).
     fn unregister(&self, id: u64) {
-        self.waiters().retain(|(i, _)| *i != id);
+        let mut ws = self.waiters();
+        ws.retain(|(i, _)| *i != id);
+        self.count.store(ws.len(), Ordering::SeqCst);
     }
 
     /// Wakes (and unregisters) every registered drain; they re-register on re-poll.
     fn wake_all(&self) {
-        let ws = core::mem::take(&mut *self.waiters());
+        if self.count.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let ws = {
+            let mut g = self.waiters();
+            if g.is_empty() {
+                return;
+            }
+            self.count.store(0, Ordering::SeqCst);
+            core::mem::take(&mut *g)
+        };
         for (_, w) in ws {
             w.wake();
         }
@@ -338,44 +362,61 @@ impl DrainWaiters {
 impl ConfigCell {
     fn new(config: EncryptionConfig) -> Self {
         Self {
-            current: RwLock::new(Arc::new(config)),
-            fence: Mutex::new(Fence::default()),
+            active: RwLock::new(Arc::new(ActiveEpoch {
+                config: Arc::new(config),
+                epoch: 0,
+                inflight: AtomicUsize::new(0),
+            })),
+            retired: Mutex::new(Vec::new()),
             orphans: Mutex::new(Vec::new()),
+            orphan_count: AtomicUsize::new(0),
             drains: Arc::new(DrainWaiters::default()),
         }
     }
 
     fn load(&self) -> Arc<EncryptionConfig> {
-        Arc::clone(&self.current.read().unwrap_or_else(PoisonError::into_inner))
+        Arc::clone(
+            &self
+                .active
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .config,
+        )
     }
 
-    fn fence(&self) -> MutexGuard<'_, Fence> {
-        self.fence.lock().unwrap_or_else(PoisonError::into_inner)
+    fn retired(&self) -> MutexGuard<'_, Vec<Arc<ActiveEpoch>>> {
+        self.retired.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn orphans(&self) -> MutexGuard<'_, Vec<Orphan>> {
         self.orphans.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Releases one writer of `epoch` and wakes every drain waiting on the fence.
-    fn release(&self, epoch: u64) {
-        {
-            let mut f = self.fence();
-            if let Some(n) = f.inflight.get_mut(&epoch) {
-                *n = n.saturating_sub(1);
-                if *n == 0 {
-                    f.inflight.remove(&epoch);
-                }
-            }
+    /// Registers one writer in the current epoch with zero mutex acquisitions.
+    fn acquire_epoch(&self) -> Arc<ActiveEpoch> {
+        let g = self.active.read().unwrap_or_else(PoisonError::into_inner);
+        g.inflight.fetch_add(1, Ordering::SeqCst);
+        Arc::clone(&g)
+    }
+
+    /// Releases one writer of `slot` and wakes every drain waiting on the fence when
+    /// `slot`'s in-flight count drops to zero.
+    fn release(&self, slot: &ActiveEpoch) {
+        let prev = slot.inflight.fetch_sub(1, Ordering::SeqCst);
+        if prev == 1 {
+            self.drains.wake_all();
         }
-        self.drains.wake_all();
     }
 
     /// Parks a cancelled writer's still-live inner store call, wakes every registered
     /// drain, and polls it once right away (a backend call that already completed is
     /// reaped immediately).
-    fn park(&self, fut: Pin<Box<dyn Future<Output = ()> + Send>>, epoch: u64) {
-        self.orphans().push(Orphan::new(fut, epoch, &self.drains));
+    fn park(&self, fut: Pin<Box<dyn Future<Output = ()> + Send>>, slot: Arc<ActiveEpoch>) {
+        {
+            let mut o = self.orphans();
+            o.push(Orphan::new(fut, slot, &self.drains));
+            self.orphan_count.fetch_add(1, Ordering::SeqCst);
+        }
         self.drains.wake_all();
         self.reap_orphans();
     }
@@ -390,6 +431,9 @@ impl ConfigCell {
     /// stays recorded on *that entry* — no other reaper can consume it — and is
     /// re-delivered to every drain once the entry is back in the list.
     fn reap_orphans(&self) {
+        if self.orphan_count.load(Ordering::SeqCst) == 0 {
+            return;
+        }
         let mut taken = {
             let mut o = self.orphans();
             if o.is_empty() {
@@ -397,13 +441,13 @@ impl ConfigCell {
             }
             core::mem::take(&mut *o)
         };
-        let mut done = Vec::new();
+        let mut done: Vec<Arc<ActiveEpoch>> = Vec::new();
         taken.retain_mut(|o| {
             o.signal.woken.store(false, Ordering::SeqCst);
             let mut cx = Context::from_waker(&o.waker);
             match o.fut.as_mut().poll(&mut cx) {
                 Poll::Ready(()) => {
-                    done.push(o.epoch);
+                    done.push(Arc::clone(&o.slot));
                     false
                 }
                 Poll::Pending => true,
@@ -427,8 +471,11 @@ impl ConfigCell {
             }
         }
         drop(taken);
-        for epoch in done {
-            self.release(epoch);
+        if !done.is_empty() {
+            self.orphan_count.fetch_sub(done.len(), Ordering::SeqCst);
+            for slot in done {
+                self.release(&slot);
+            }
         }
     }
 }
@@ -438,7 +485,7 @@ impl ConfigCell {
 /// wakes rotations waiting to drain.
 pub(crate) struct WriteToken {
     cell: Arc<ConfigCell>,
-    epoch: u64,
+    slot: Arc<ActiveEpoch>,
     armed: bool,
 }
 
@@ -447,14 +494,14 @@ impl WriteToken {
     /// only released once `fut` resolves (driven by drains, `park` and later writes).
     fn orphan(mut self, fut: Pin<Box<dyn Future<Output = ()> + Send>>) {
         self.armed = false;
-        self.cell.park(fut, self.epoch);
+        self.cell.park(fut, Arc::clone(&self.slot));
     }
 }
 
 impl Drop for WriteToken {
     fn drop(&mut self) {
         if self.armed {
-            self.cell.release(self.epoch);
+            self.cell.release(&self.slot);
         }
     }
 }
@@ -470,6 +517,8 @@ pub(crate) struct Fenced<T: Send + 'static> {
     token: Option<WriteToken>,
     submitted: bool,
 }
+
+const _: () = assert!(core::mem::size_of::<Fenced<Result<TxnOutcome, StoreError>>>() <= 64);
 
 impl<T: Send + 'static> Fenced<T> {
     fn new(token: WriteToken, fut: impl Future<Output = T> + Send + 'static) -> Self {
@@ -541,14 +590,12 @@ impl Future for DrainWriters {
         // parks or releases after any of the checks below wakes this task.
         self.cell.drains.register(self.id, cx.waker());
         self.cell.reap_orphans();
-        if self
-            .cell
-            .fence()
-            .inflight
-            .range(..self.target)
-            .next()
-            .is_none()
-        {
+        let drained = {
+            let mut retired = self.cell.retired();
+            retired.retain(|s| s.inflight.load(Ordering::SeqCst) > 0);
+            !retired.iter().any(|s| s.epoch < self.target)
+        };
+        if drained {
             self.cell.drains.unregister(self.id);
             return Poll::Ready(());
         }
@@ -623,52 +670,81 @@ impl<S: KvStore> EncryptedKvStore<S> {
     /// configuration they started with; [`EncryptedKvStore::rotate_prefix`] waits for
     /// them before scanning.
     pub fn set_config(&self, config: EncryptionConfig) {
-        let mut f = self.cell.fence();
-        f.epoch += 1;
-        *self
-            .cell
-            .current
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = Arc::new(config);
+        let mut retired = self.cell.retired();
+        let old = {
+            let mut active = self
+                .cell
+                .active
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            let next_epoch = active.epoch + 1;
+            let next = Arc::new(ActiveEpoch {
+                config: Arc::new(config),
+                epoch: next_epoch,
+                inflight: AtomicUsize::new(0),
+            });
+            core::mem::replace(&mut *active, next)
+        };
+        if old.inflight.load(Ordering::SeqCst) > 0 {
+            retired.push(old);
+        }
+        retired.retain(|s| s.inflight.load(Ordering::SeqCst) > 0);
     }
 
     /// Registers a writer under the current epoch and returns its config snapshot
-    /// (read atomically with the epoch: `set_config` swaps both under the fence lock).
+    /// (read atomically with the epoch: `set_config` swaps both under `active.write()`).
     ///
     /// Also reaps (non-blocking) every parked cancelled write whose backend call has
     /// completed, so they never accumulate while no rotation runs.
     pub(crate) fn begin_write(&self) -> (Arc<EncryptionConfig>, WriteToken) {
         self.cell.reap_orphans();
-        let mut f = self.cell.fence();
-        let epoch = f.epoch;
-        *f.inflight.entry(epoch).or_insert(0) += 1;
-        let cfg = self.cell.load();
+        let slot = self.cell.acquire_epoch();
+        let cfg = Arc::clone(&slot.config);
         (
             cfg,
             WriteToken {
                 cell: Arc::clone(&self.cell),
-                epoch,
+                slot,
                 armed: true,
             },
         )
     }
 
     /// Starts a new epoch **only if** `expected` is still the active configuration and
-    /// `still_valid` holds (both checked atomically with the bump, under the fence
-    /// lock), returning a future that resolves once every
-    /// writer of an older epoch — including caller-cancelled ones whose inner store
-    /// call is still pending — has resolved. `None` when the configuration changed.
+    /// `still_valid` holds (both checked atomically with the bump, under the retired
+    /// and active write locks), returning a future that resolves once every writer of
+    /// an older epoch — including caller-cancelled ones whose inner store call is
+    /// still pending — has resolved. `None` when the configuration changed.
     pub(crate) fn new_epoch_if_current(
         &self,
         expected: &Arc<EncryptionConfig>,
         still_valid: impl FnOnce() -> bool,
     ) -> Option<DrainWriters> {
-        let mut f = self.cell.fence();
-        if !Arc::ptr_eq(&self.cell.load(), expected) || !still_valid() {
-            return None;
+        let mut retired = self.cell.retired();
+        let (old, target) = {
+            let mut active = self
+                .cell
+                .active
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !Arc::ptr_eq(&active.config, expected) || !still_valid() {
+                return None;
+            }
+            let next_epoch = active.epoch + 1;
+            let next = Arc::new(ActiveEpoch {
+                config: Arc::clone(&active.config),
+                epoch: next_epoch,
+                inflight: AtomicUsize::new(0),
+            });
+            let old = core::mem::replace(&mut *active, next);
+            (old, next_epoch)
+        };
+        if old.inflight.load(Ordering::SeqCst) > 0 {
+            retired.push(old);
         }
-        f.epoch += 1;
-        Some(DrainWriters::new(Arc::clone(&self.cell), f.epoch))
+        retired.retain(|s| s.inflight.load(Ordering::SeqCst) > 0);
+        drop(retired);
+        Some(DrainWriters::new(Arc::clone(&self.cell), target))
     }
 
     /// Runs one inner single-key transaction under `token` (cancellation-safe: the
@@ -686,7 +762,18 @@ impl<S: KvStore> EncryptedKvStore<S> {
     /// call, caller-cancelled ones included (diagnostics / tests).
     #[must_use]
     pub fn writes_in_flight(&self) -> usize {
-        self.cell.fence().inflight.values().sum()
+        let retired = self.cell.retired();
+        let active = self
+            .cell
+            .active
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let cur = active.inflight.load(Ordering::SeqCst);
+        let old: usize = retired
+            .iter()
+            .map(|s| s.inflight.load(Ordering::SeqCst))
+            .sum();
+        cur + old
     }
 
     /// Drain tasks (rotations waiting on the writer fence) whose wakers are currently
@@ -700,7 +787,11 @@ impl<S: KvStore> EncryptedKvStore<S> {
     /// that actually opened a fence (diagnostics / tests).
     #[must_use]
     pub fn writer_epoch(&self) -> u64 {
-        self.cell.fence().epoch
+        self.cell
+            .active
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .epoch
     }
 
     /// Point read with typed crypto errors.
@@ -725,9 +816,7 @@ impl<S: KvStore> EncryptedKvStore<S> {
     ) -> Result<ListPage, EncStoreError> {
         let cfg = self.config();
         let mut page = self.inner.list_page(prefix, start_after, limit, at).await?;
-        for e in &mut page.entries {
-            cfg.decrypt_in_place(e)?;
-        }
+        cfg.decrypt_page_in_place(prefix, &mut page.entries)?;
         Ok(page)
     }
 
@@ -739,9 +828,7 @@ impl<S: KvStore> EncryptedKvStore<S> {
     ) -> Result<ListPage, EncStoreError> {
         let cfg = self.config();
         let mut page = self.inner.list_page_opts(prefix, opts).await?;
-        for e in &mut page.entries {
-            cfg.decrypt_in_place(e)?;
-        }
+        cfg.decrypt_page_in_place(prefix, &mut page.entries)?;
         Ok(page)
     }
 
@@ -754,6 +841,10 @@ impl<S: KvStore> EncryptedKvStore<S> {
     pub async fn txn_typed(&self, mut req: TxnRequest) -> Result<TxnOutcome, EncStoreError> {
         let (cfg, token) = self.begin_write();
         let plain = encrypt_op(&cfg, &req.key, &mut req.op)?;
+        // Always route through `Fenced` so cancelling the caller future while
+        // the backend transaction is still pending cannot release `WriteToken`
+        // early and allow a concurrently started encryption rotation to miss a
+        // late-committing plaintext write.
         let outcome = self.fenced_txn(token, req).await?;
         match outcome {
             TxnOutcome::Committed {
@@ -1223,19 +1314,32 @@ mod tests {
         )
     }
 
-    fn register_writers(cell: &ConfigCell, n: usize) -> u64 {
-        let mut f = cell.fence();
-        let epoch = f.epoch;
-        if n > 0 {
-            *f.inflight.entry(epoch).or_insert(0) += n;
+    fn register_writers(cell: &ConfigCell, n: usize) -> (Arc<ActiveEpoch>, u64) {
+        let mut retired = cell.retired();
+        let old = {
+            let mut active = cell.active.write().unwrap();
+            if n > 0 {
+                active.inflight.fetch_add(n, Ordering::SeqCst);
+            }
+            let next_epoch = active.epoch + 1;
+            let next = Arc::new(ActiveEpoch {
+                config: Arc::clone(&active.config),
+                epoch: next_epoch,
+                inflight: AtomicUsize::new(0),
+            });
+            core::mem::replace(&mut *active, next)
+        };
+        let target = old.epoch + 1;
+        if old.inflight.load(Ordering::SeqCst) > 0 {
+            retired.push(Arc::clone(&old));
         }
-        f.epoch += 1;
-        f.epoch
+        (old, target)
     }
 
-    fn push(cell: &ConfigCell, fut: Backend, epoch: u64) {
+    fn push(cell: &ConfigCell, fut: Backend, slot: Arc<ActiveEpoch>) {
         cell.orphans()
-            .push(Orphan::new(Box::pin(fut), epoch, &cell.drains));
+            .push(Orphan::new(Box::pin(fut), slot, &cell.drains));
+        cell.orphan_count.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Astra R4 P1-1: reaper A holds parked write X out of the list while X's backend
@@ -1247,14 +1351,14 @@ mod tests {
     fn overlapping_reapers_never_lose_a_backend_wakeup() {
         for _ in 0..20 {
             let cell = cell();
-            let target = register_writers(&cell, 2);
+            let (slot, target) = register_writers(&cell, 2);
             let (entered_tx, entered_rx) = mpsc::sync_channel(1);
             let (go_tx, go_rx) = mpsc::sync_channel(1);
             let (x, x_handle) = backend(Some((entered_tx, go_rx)));
             let (y, y_handle) = backend(None);
 
             // Reaper A takes [X] and blocks inside X's poll.
-            push(&cell, x, 0);
+            push(&cell, x, Arc::clone(&slot));
             let reaper_a = {
                 let cell = Arc::clone(&cell);
                 thread::spawn(move || cell.reap_orphans())
@@ -1264,7 +1368,7 @@ mod tests {
             x_handle.complete();
 
             // Y is parked; the drain (reaper B) reaps [Y] — X is not in the list.
-            push(&cell, y, 0);
+            push(&cell, y, Arc::clone(&slot));
             let mut drain = DrainTask::new(&cell, target);
             assert!(drain.poll_until_quiet().is_pending(), "X and Y unresolved");
 
@@ -1276,12 +1380,13 @@ mod tests {
                 "lost wakeup: X completed while held by reaper A"
             );
             assert!(drain.poll_until_quiet().is_pending(), "Y still pending");
-            assert_eq!(cell.fence().inflight.get(&0), Some(&1), "X reaped");
+            assert_eq!(slot.inflight.load(Ordering::SeqCst), 1, "X reaped");
 
             y_handle.complete();
             assert!(drain.wait_woken(), "lost wakeup: Y completed");
             assert!(drain.poll_until_quiet().is_ready());
             assert!(cell.orphans().is_empty());
+            assert_eq!(cell.orphan_count.load(Ordering::SeqCst), 0);
             assert_eq!(cell.drains.len(), 0);
         }
     }
@@ -1292,13 +1397,13 @@ mod tests {
     fn completed_and_cancelled_drains_release_their_wakers() {
         let cell = cell();
         for _ in 0..100 {
-            let target = register_writers(&cell, 0);
+            let (_, target) = register_writers(&cell, 0);
             let mut drain = DrainTask::new(&cell, target);
             assert!(drain.poll().is_ready());
             assert_eq!(cell.drains.len(), 0, "resolved drain retained its waker");
         }
         // A pending drain (one live writer) is registered until it is dropped.
-        let target = register_writers(&cell, 1);
+        let (slot, target) = register_writers(&cell, 1);
         let mut pending = DrainTask::new(&cell, target);
         let mut other = DrainTask::new(&cell, target);
         assert!(pending.poll().is_pending());
@@ -1311,7 +1416,7 @@ mod tests {
         drop(pending);
         assert_eq!(cell.drains.len(), 1, "cancelled drain retained its waker");
         // Releasing the writer wakes the survivor, which then resolves.
-        cell.release(target - 1);
+        cell.release(&slot);
         assert!(other.woken());
         assert!(other.poll().is_ready());
         drop(other);
@@ -1557,7 +1662,11 @@ mod tests {
             aead_transformer("k2", 0x33),
         ])
         .unwrap();
-        *cell.current.write().unwrap() = Arc::new(EncryptionConfig::secrets(both));
+        *cell.active.write().unwrap() = Arc::new(ActiveEpoch {
+            config: Arc::new(EncryptionConfig::secrets(both)),
+            epoch: 1,
+            inflight: AtomicUsize::new(0),
+        });
 
         match watch.poll_event_typed(&mut cx) {
             Poll::Ready(Ok(WatchEvent::Modified { entry, prev })) => {

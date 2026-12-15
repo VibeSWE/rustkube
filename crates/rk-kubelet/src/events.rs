@@ -19,6 +19,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use rk_api_core::core_v1 as v1;
 use rk_client_api::{
@@ -26,9 +27,17 @@ use rk_client_api::{
     RkClient,
 };
 use rk_event_record::{CorrelatedEvent, EventCorrelator};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
 
 use crate::api::{Typed, system_time_ns, to_time};
 use crate::clock::SharedClock;
+
+/// Bounded capacity of the async event recording queue.
+pub const EVENT_QUEUE_CAPACITY: usize = 512;
+
+/// Maximum time [`EventRecorder::shutdown`] waits for queued events to flush.
+const SHUTDOWN_FLUSH_GRACE: Duration = Duration::from_secs(2);
 
 /// Event reasons emitted by the kubelet.
 pub mod reason {
@@ -142,42 +151,201 @@ impl EventTarget {
     }
 }
 
-/// Best-effort event recorder over [`RkClient`].
+enum SinkMsg {
+    Event(Box<v1::Event>),
+    Flush(oneshot::Sender<()>),
+    Shutdown,
+}
+
 #[derive(Debug)]
-pub struct EventRecorder<C> {
+struct SinkInner<C> {
     client: Arc<C>,
     ctx: RequestContext,
-    host: String,
-    clock: SharedClock,
-    seq: AtomicU64,
     sent: AtomicU64,
     failed: AtomicU64,
+    dropped: AtomicU64,
     correlator: Mutex<EventCorrelator>,
 }
 
-impl<C: RkClient> EventRecorder<C> {
+impl<C: RkClient> SinkInner<C> {
+    fn correlator(&self) -> MutexGuard<'_, EventCorrelator> {
+        self.correlator
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn send_one(&self, ev: v1::Event) {
+        let CorrelatedEvent {
+            key,
+            mut event,
+            patch,
+        } = self.correlator().correlate(ev);
+        let saved = match patch {
+            None => Box::pin(self.create(event)).await,
+            Some(bytes) => {
+                let ns = NamespaceScope::Namespaced(event.metadata.namespace.clone());
+                let body = PatchBody::new(PatchType::MergePatch, bytes);
+                // Boxed (like the creates): a repeat holds the event for the 404
+                // fallback across this await, which would push the future past the
+                // workspace's `large_futures` budget.
+                match Box::pin(self.client.patch_typed::<Typed<v1::Event>>(
+                    &self.ctx,
+                    ns,
+                    &event.metadata.name,
+                    body,
+                    &PatchOptions::default(),
+                ))
+                .await
+                {
+                    Ok(saved) => Ok(saved.0),
+                    // Deleted (TTL, a user) since it was sent: recreate it, like upstream.
+                    Err(e) if e.is_not_found() => {
+                        event.metadata.resource_version.clear();
+                        Box::pin(self.create(event)).await
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        };
+        match saved {
+            Ok(saved) => {
+                self.correlator().update_state(key, &saved);
+                self.sent.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(_) => {
+                self.failed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    async fn create(&self, ev: v1::Event) -> Result<v1::Event, ClientError> {
+        self.client
+            .create_typed(&self.ctx, &Typed(ev), &CreateOptions::default())
+            .await
+            .map(|saved| saved.0)
+    }
+}
+
+async fn run_sink<C: RkClient>(inner: Arc<SinkInner<C>>, mut rx: mpsc::Receiver<SinkMsg>) {
+    while let Some(msg) = rx.recv().await {
+        match msg {
+            SinkMsg::Event(ev) => inner.send_one(*ev).await,
+            SinkMsg::Flush(ack) => {
+                ack.send(()).ok();
+            }
+            SinkMsg::Shutdown => {
+                // Drain any events already buffered ahead of shutdown.
+                while let Ok(queued) = rx.try_recv() {
+                    match queued {
+                        SinkMsg::Event(ev) => inner.send_one(*ev).await,
+                        SinkMsg::Flush(ack) => {
+                            ack.send(()).ok();
+                        }
+                        SinkMsg::Shutdown => {}
+                    }
+                }
+                break;
+            }
+        }
+    }
+}
+
+/// Best-effort asynchronous, bounded-queue event recorder over [`RkClient`].
+///
+/// [`Self::record`] builds the event (stamping its clock immediately) and
+/// enqueues it non-blockingly onto a bounded channel drained by a single
+/// background sink task (which runs [`EventCorrelator`] coalescing and issues
+/// the API `CREATE`/`PATCH` calls). When the queue is full, new events are
+/// dropped and counted ([`Self::dropped`]) so container startup and the
+/// node-wide `probe_pump` never stall on API server write latency.
+#[derive(Debug)]
+pub struct EventRecorder<C> {
+    inner: Arc<SinkInner<C>>,
+    host: String,
+    clock: SharedClock,
+    seq: AtomicU64,
+    tx: mpsc::Sender<SinkMsg>,
+    lifecycle: Mutex<SinkLifecycle>,
+}
+
+#[derive(Debug)]
+struct SinkLifecycle {
+    rx: Option<mpsc::Receiver<SinkMsg>>,
+    task: Option<JoinHandle<()>>,
+    closed: bool,
+}
+
+impl<C: RkClient + 'static> EventRecorder<C> {
     /// New recorder reporting as `kubelet` on `host`.
     #[must_use]
     pub fn new(client: Arc<C>, ctx: RequestContext, host: &str, clock: SharedClock) -> Self {
+        Self::with_capacity(client, ctx, host, clock, EVENT_QUEUE_CAPACITY)
+    }
+
+    /// New recorder with an explicit bounded channel capacity (exposed for tests).
+    #[must_use]
+    pub fn with_capacity(
+        client: Arc<C>,
+        ctx: RequestContext,
+        host: &str,
+        clock: SharedClock,
+        capacity: usize,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel(capacity.max(1));
         Self {
-            client,
-            ctx,
+            inner: Arc::new(SinkInner {
+                client,
+                ctx,
+                sent: AtomicU64::new(0),
+                failed: AtomicU64::new(0),
+                dropped: AtomicU64::new(0),
+                correlator: Mutex::new(EventCorrelator::new()),
+            }),
             host: host.to_owned(),
             clock,
             seq: AtomicU64::new(0),
-            sent: AtomicU64::new(0),
-            failed: AtomicU64::new(0),
-            correlator: Mutex::new(EventCorrelator::new()),
+            tx,
+            lifecycle: Mutex::new(SinkLifecycle {
+                rx: Some(rx),
+                task: None,
+                closed: false,
+            }),
         }
+    }
+
+    /// Starts the background sink task if it has not been started yet, has not
+    /// been shut down, and a Tokio runtime is active (idempotent).
+    pub fn start(&self) -> bool {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return false;
+        };
+        let mut lc = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if lc.closed {
+            return false;
+        }
+        if let Some(rx) = lc.rx.take() {
+            let inner = Arc::clone(&self.inner);
+            lc.task = Some(handle.spawn(run_sink(inner, rx)));
+        }
+        lc.task.is_some()
     }
 
     /// `(sent, failed)` counters.
     #[must_use]
     pub fn counters(&self) -> (u64, u64) {
         (
-            self.sent.load(Ordering::Relaxed),
-            self.failed.load(Ordering::Relaxed),
+            self.inner.sent.load(Ordering::Relaxed),
+            self.inner.failed.load(Ordering::Relaxed),
         )
+    }
+
+    /// Count of events dropped because the bounded event queue was full.
+    #[must_use]
+    pub fn dropped(&self) -> u64 {
+        self.inner.dropped.load(Ordering::Relaxed)
     }
 
     /// Builds the event object (exposed for tests).
@@ -227,63 +395,64 @@ impl<C: RkClient> EventRecorder<C> {
         ev
     }
 
-    fn correlator(&self) -> MutexGuard<'_, EventCorrelator> {
-        self.correlator
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Records an event (errors are counted, never propagated). A repeat of an
-    /// event already sent updates that event instead (module docs), like upstream's
-    /// `recordToSink` (`client-go/tools/record/event.go`).
+    /// Enqueues an event for asynchronous background delivery (never blocks on
+    /// API writes; errors and full-queue drops are counted, never propagated).
     pub async fn record(&self, target: &EventTarget, ty: EventType, reason: &str, message: &str) {
+        if !self.start() {
+            let closed = self
+                .lifecycle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .closed;
+            if closed {
+                return;
+            }
+        }
         let ev = self.build(target, ty, reason, message);
-        let CorrelatedEvent {
-            key,
-            mut event,
-            patch,
-        } = self.correlator().correlate(ev);
-        let saved = match patch {
-            None => Box::pin(self.create(event)).await,
-            Some(bytes) => {
-                let ns = NamespaceScope::Namespaced(event.metadata.namespace.clone());
-                let body = PatchBody::new(PatchType::MergePatch, bytes);
-                // Boxed (like the creates): a repeat holds the event for the 404
-                // fallback across this await, which would push the future past the
-                // workspace's `large_futures` budget.
-                match Box::pin(self.client.patch_typed::<Typed<v1::Event>>(
-                    &self.ctx,
-                    ns,
-                    &event.metadata.name,
-                    body,
-                    &PatchOptions::default(),
-                ))
-                .await
-                {
-                    Ok(saved) => Ok(saved.0),
-                    // Deleted (TTL, a user) since it was sent: recreate it, like upstream.
-                    Err(e) if e.is_not_found() => {
-                        event.metadata.resource_version.clear();
-                        Box::pin(self.create(event)).await
-                    }
-                    Err(e) => Err(e),
-                }
-            }
-        };
-        match saved {
-            Ok(saved) => {
-                self.correlator().update_state(key, &saved);
-                self.sent.fetch_add(1, Ordering::Relaxed)
-            }
-            Err(_) => self.failed.fetch_add(1, Ordering::Relaxed),
-        };
+        if self.tx.try_send(SinkMsg::Event(Box::new(ev))).is_err() {
+            self.inner.dropped.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
-    async fn create(&self, ev: v1::Event) -> Result<v1::Event, ClientError> {
-        self.client
-            .create_typed(&self.ctx, &Typed(ev), &CreateOptions::default())
+    /// Waits (bounded by [`SHUTDOWN_FLUSH_GRACE`]) until every event enqueued
+    /// before this call has been processed by the background sink task.
+    pub async fn flush(&self) {
+        if !self.start() {
+            return;
+        }
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_FLUSH_GRACE;
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if tokio::time::timeout_at(deadline, self.tx.send(SinkMsg::Flush(ack_tx)))
             .await
-            .map(|saved| saved.0)
+            .is_ok_and(|r| r.is_ok())
+        {
+            drop(tokio::time::timeout_at(deadline, ack_rx).await);
+        }
+    }
+
+    /// Gracefully flushes buffered events (bounded by [`SHUTDOWN_FLUSH_GRACE`])
+    /// and stops the background sink task.
+    pub async fn shutdown(&self) {
+        let task = {
+            let mut lc = self
+                .lifecycle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            lc.closed = true;
+            lc.rx.take();
+            lc.task.take()
+        };
+        let Some(mut task) = task else {
+            return;
+        };
+        let now = tokio::time::Instant::now();
+        let deadline = now + SHUTDOWN_FLUSH_GRACE;
+        let send_deadline = deadline.min(now + Duration::from_millis(200));
+        drop(tokio::time::timeout_at(send_deadline, self.tx.send(SinkMsg::Shutdown)).await);
+        if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
+            task.abort();
+            drop(task.await);
+        }
     }
 }
 
@@ -470,6 +639,7 @@ mod tests {
             r.back_off("spec.containers{app}", BACK_OFF).await;
             r.clock.advance(Duration::from_secs(1));
         }
+        r.rec.flush().await;
         let evs = r.events();
         assert_eq!(evs.len(), 1, "{evs:?}");
         let ev = &evs[0];
@@ -490,6 +660,7 @@ mod tests {
         r.back_off("spec.containers{side}", BACK_OFF).await;
         r.back_off("spec.containers{app}", "another message").await;
         r.back_off("spec.containers{app}", BACK_OFF).await;
+        r.rec.flush().await;
         let mut counts: Vec<i32> = r.events().iter().map(|e| e.count).collect();
         counts.sort_unstable();
         assert_eq!(counts, [1, 1, 2]);
@@ -502,6 +673,7 @@ mod tests {
             r.back_off("spec.containers{app}", &format!("attempt {i}"))
                 .await;
         }
+        r.rec.flush().await;
         let evs = r.events();
         assert_eq!(
             evs.len(),
@@ -523,6 +695,7 @@ mod tests {
         // Outside the 10-minute window the count starts over.
         r.clock.advance(Duration::from_secs(601));
         r.back_off("spec.containers{app}", "attempt 12").await;
+        r.rec.flush().await;
         assert!(
             r.events()
                 .iter()
@@ -535,11 +708,13 @@ mod tests {
         let r = rig();
         r.back_off("spec.containers{app}", BACK_OFF).await;
         r.back_off("spec.containers{app}", BACK_OFF).await;
+        r.rec.flush().await;
         let name = r.events()[0].metadata.name.clone();
         r.api
             .delete::<v1::Event>("team-a", &name, None)
             .expect("delete");
         r.back_off("spec.containers{app}", BACK_OFF).await;
+        r.rec.flush().await;
         let evs = r.events();
         assert_eq!(evs.len(), 1);
         assert_eq!(
@@ -566,5 +741,38 @@ mod tests {
             assert!(ev.action.len() <= MAX_ACTION_LEN, "{why:?}");
         }
         assert_eq!(event_action(&"é".repeat(100)).len(), 128);
+    }
+
+    #[tokio::test]
+    async fn bounded_queue_drops_when_full_and_shutdown_flushes_buffered_events() {
+        let clock = ManualClock::new(UNIX_EPOCH + Duration::from_secs(1_765_000_000));
+        let shared: SharedClock = Arc::new(clock);
+        let api = FakeApiServer::new(Arc::clone(&shared));
+        // Capacity 2: enqueue 4 events before the background task gets polled.
+        let rec = EventRecorder::with_capacity(
+            Arc::new(api.clone()),
+            RequestContext::new(Identity::node("n1").expect("id")),
+            "n1",
+            shared,
+            2,
+        );
+        let target = EventTarget::node("n1", "u1");
+        for i in 0..4 {
+            rec.record(
+                &target,
+                EventType::Normal,
+                reason::STARTING,
+                &format!("msg-{i}"),
+            )
+            .await;
+        }
+        assert_eq!(rec.dropped(), 2, "excess events dropped non-blockingly");
+        rec.shutdown().await;
+        assert_eq!(
+            rec.counters(),
+            (2, 0),
+            "buffered events flushed on shutdown"
+        );
+        assert_eq!(api.list::<v1::Event>().len(), 2);
     }
 }

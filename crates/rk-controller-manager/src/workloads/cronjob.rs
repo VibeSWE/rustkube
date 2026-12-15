@@ -37,7 +37,7 @@ use rk_api_batch::tz::{self, Location};
 use rk_api_batch::validation::{JOB_COMPLETE, JOB_FAILED, is_job_complete, is_job_finished};
 use rk_api_batch::{CronJob, Job};
 use rk_api_meta::{DeleteOptions, Time};
-use rk_client_api::{CreateOptions, GetOptions, NamespaceScope, RkClient, UpdateOptions};
+use rk_client_api::{CreateOptions, GetOptions, NamespaceScope, RkClient};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
     RuntimeClock, WriteSink,
@@ -1108,9 +1108,14 @@ where
                 .emit_event(COMPONENT, involved.clone(), type_, e.reason, e.message);
         }
         if cleanup.update_status || outcome.update_status {
+            // Upstream cronjob-controller RBAC grants `update` without `patch`.
             self.ctx
                 .sink
-                .update_status(&self.ctx.request, &Kube::new(cj), &UpdateOptions::default())
+                .update_status(
+                    &self.ctx.request,
+                    &Kube::new(cj),
+                    &rk_client_api::UpdateOptions::default(),
+                )
                 .await?;
         }
         // A history Job changed between observation and delete: re-evaluate

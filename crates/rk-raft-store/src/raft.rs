@@ -50,8 +50,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::{Bytes, BytesMut};
 use rk_mvcc_cacher::{
-    CountedPage, MAX_KEY_VERSION, MvccCacher, MvccConfig, MvccStats, MvccWatch, Snapshot,
-    WatchOptions,
+    CommittedBatchOp, CommittedEntry, CommittedOutcome, CommittedPut, CountedPage, MAX_KEY_VERSION,
+    MvccCacher, MvccConfig, MvccStats, MvccWatch, SecondaryIndexConfig, Snapshot, WatchOptions,
 };
 use rk_store_api::{
     BatchOp, BatchOpResult, BatchTxnRequest, BatchTxnResponse, ExpectRev, INITIAL_REVISION,
@@ -139,6 +139,16 @@ impl Default for RaftConfig {
 }
 
 impl RaftConfig {
+    /// Pairs this `Copy` [`RaftConfig`] with a shareable [`SecondaryIndexConfig`] for
+    /// [`crate::RaftStore::open_with_options`] / [`crate::RaftStore::open_linux_with_options`].
+    #[must_use]
+    pub fn with_secondary_index(self, secondary_index: SecondaryIndexConfig) -> RaftOpenOptions {
+        RaftOpenOptions {
+            config: self,
+            secondary_index: Some(secondary_index),
+        }
+    }
+
     fn validated(self) -> Result<Self> {
         if self.retain_checkpoints == 0
             || self.max_batch == 0
@@ -345,6 +355,26 @@ impl CheckpointDone {
     #[must_use]
     pub fn pruned(&self) -> u32 {
         self.pruned
+    }
+}
+
+/// Open options pairing a [`RaftConfig`] with an optional `rk-meta-soa` secondary label
+/// index (keeping [`RaftConfig`] `Copy + Eq`).
+#[derive(Clone, Debug, Default)]
+pub struct RaftOpenOptions {
+    /// Core store tuning knobs.
+    pub config: RaftConfig,
+    /// Optional secondary label index maintained atomically with every commit and restored
+    /// from checkpoints on open.
+    pub secondary_index: Option<SecondaryIndexConfig>,
+}
+
+impl From<RaftConfig> for RaftOpenOptions {
+    fn from(config: RaftConfig) -> Self {
+        Self {
+            config,
+            secondary_index: None,
+        }
     }
 }
 
@@ -681,7 +711,18 @@ impl<S: BlockStore> RaftCore<S> {
         ckpts: &mut dyn CheckpointStore,
         cfg: RaftConfig,
     ) -> Result<(Self, OpenReport)> {
-        let cfg = cfg.validated()?;
+        Self::open_with_options(wal_store, ckpts, RaftOpenOptions::from(cfg))
+    }
+
+    /// [`Self::open`] with explicit [`RaftOpenOptions`] (e.g. an `rk-meta-soa` secondary
+    /// label index).
+    pub fn open_with_options(
+        wal_store: S,
+        ckpts: &mut dyn CheckpointStore,
+        open_opts: RaftOpenOptions,
+    ) -> Result<(Self, OpenReport)> {
+        let cfg = open_opts.config.validated()?;
+        let secondary_index = open_opts.secondary_index;
         let instance_id = NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed);
         let loaded =
             load_latest(ckpts, cfg.retain_checkpoints, cfg.max_checkpoint_bytes).map_err(|e| {
@@ -712,7 +753,7 @@ impl<S: BlockStore> RaftCore<S> {
             .chain(&loaded.stale)
             .copied()
             .fold(base_index, u64::min);
-        let base = restore_base(cfg.mvcc, loaded.latest)?;
+        let base = restore_base(cfg.mvcc, secondary_index, loaded.latest)?;
         let opts = EngineOptions {
             chain_break: cfg.chain_break,
             compacted_index: floor,
@@ -1224,33 +1265,100 @@ impl<S: BlockStore> RaftCore<S> {
     fn apply_round(&mut self, slots: &mut [Slot], last_index: u64) {
         let staged = core::mem::take(&mut self.staged);
         let mut count = 0u64;
-        for Staged { slot, plan } in staged {
-            let outcome = match plan {
-                Plan::Deferred(o) => o,
-                Plan::Apply(kind, flags) => {
-                    count += 1;
-                    match apply_entry(&self.mvcc, &kind, flags) {
-                        Ok(Applied::Result(r)) => {
-                            self.ttls.apply_kind(&kind, self.now_ms);
-                            if let EntryKind::Compact { compacted_rev } = kind {
-                                self.set_replicated_compacted(
-                                    self.replicated_compacted_rev.max(compacted_rev),
-                                );
-                            }
-                            Ok(r)
-                        }
-                        Ok(Applied::Noop) => Err(StoreError::UncertainWrite),
-                        Err(_diverged) => {
-                            self.poisoned = true;
-                            Err(StoreError::UncertainWrite)
+        let mut batch_entries: Vec<CommittedEntry> = Vec::new();
+        let mut batch_meta: Vec<(usize, EntryKind)> = Vec::new();
+
+        let flush_batch = |mvcc: &MvccCacher,
+                           ttls: &mut TtlIndex,
+                           now_ms: u64,
+                           poisoned: &mut bool,
+                           slots: &mut [Slot],
+                           batch_entries: &mut Vec<CommittedEntry>,
+                           batch_meta: &mut Vec<(usize, EntryKind)>| {
+            if batch_entries.is_empty() {
+                return;
+            }
+            let entries = core::mem::take(batch_entries);
+            let meta = core::mem::take(batch_meta);
+            match mvcc.apply_committed_batch(entries) {
+                Ok(outcomes) => {
+                    for ((slot, kind), outcome) in meta.into_iter().zip(outcomes) {
+                        ttls.apply_kind(&kind, now_ms);
+                        let res = outcome_to_proposal_result(outcome);
+                        if let Some(s) = slots.get_mut(slot) {
+                            s.outcome = Some(align_check_results(&s.proposal, Ok(res)));
                         }
                     }
                 }
-            };
-            if let Some(s) = slots.get_mut(slot) {
-                s.outcome = Some(align_check_results(&s.proposal, outcome));
+                Err(_diverged) => {
+                    *poisoned = true;
+                    for (slot, _) in meta {
+                        if let Some(s) = slots.get_mut(slot) {
+                            s.outcome = Some(Err(StoreError::UncertainWrite));
+                        }
+                    }
+                }
+            }
+        };
+
+        for Staged { slot, plan } in staged {
+            match plan {
+                Plan::Deferred(o) => {
+                    if let Some(s) = slots.get_mut(slot) {
+                        s.outcome = Some(align_check_results(&s.proposal, o));
+                    }
+                }
+                Plan::Apply(kind, flags) => {
+                    count += 1;
+                    if let Some(ce) = to_committed_entry(&kind, flags) {
+                        batch_entries.push(ce);
+                        batch_meta.push((slot, kind));
+                    } else {
+                        flush_batch(
+                            &self.mvcc,
+                            &mut self.ttls,
+                            self.now_ms,
+                            &mut self.poisoned,
+                            slots,
+                            &mut batch_entries,
+                            &mut batch_meta,
+                        );
+                        let outcome = if self.poisoned {
+                            Err(StoreError::UncertainWrite)
+                        } else {
+                            match apply_entry(&self.mvcc, &kind, flags) {
+                                Ok(Applied::Result(r)) => {
+                                    self.ttls.apply_kind(&kind, self.now_ms);
+                                    if let EntryKind::Compact { compacted_rev } = kind {
+                                        self.set_replicated_compacted(
+                                            self.replicated_compacted_rev.max(compacted_rev),
+                                        );
+                                    }
+                                    Ok(r)
+                                }
+                                Ok(Applied::Noop) => Err(StoreError::UncertainWrite),
+                                Err(_diverged) => {
+                                    self.poisoned = true;
+                                    Err(StoreError::UncertainWrite)
+                                }
+                            }
+                        };
+                        if let Some(s) = slots.get_mut(slot) {
+                            s.outcome = Some(align_check_results(&s.proposal, outcome));
+                        }
+                    }
+                }
             }
         }
+        flush_batch(
+            &self.mvcc,
+            &mut self.ttls,
+            self.now_ms,
+            &mut self.poisoned,
+            slots,
+            &mut batch_entries,
+            &mut batch_meta,
+        );
         self.applied_index = last_index;
         self.since_checkpoint = self.since_checkpoint.saturating_add(count);
         self.clear_round_buffers();
@@ -1569,9 +1677,17 @@ struct Base {
     compacted_rev: Revision,
 }
 
-fn restore_base(cfg: MvccConfig, latest: Option<Checkpoint>) -> Result<Base> {
+fn restore_base(
+    cfg: MvccConfig,
+    secondary_index: Option<SecondaryIndexConfig>,
+    latest: Option<Checkpoint>,
+) -> Result<Base> {
+    let mut builder = MvccCacher::builder().config(cfg);
+    if let Some(ix) = secondary_index {
+        builder = builder.index_config(ix);
+    }
     let Some(c) = latest else {
-        let mvcc = MvccCacher::with_config(cfg);
+        let mvcc = builder.build();
         return Ok(Base {
             compacted_rev: NEVER_COMPACTED,
             mvcc,
@@ -1582,8 +1698,7 @@ fn restore_base(cfg: MvccConfig, latest: Option<Checkpoint>) -> Result<Base> {
     };
     let mut ttls = TtlIndex::new();
     ttls.restore_from_checkpoint(&c, 0);
-    let mvcc = MvccCacher::builder()
-        .config(cfg)
+    let mvcc = builder
         .restore(c.meta.current_rev, c.entries)
         .map_err(|_rejected| {
             err(
@@ -1680,120 +1795,83 @@ pub(crate) enum Applied {
     Result(ProposalResult),
 }
 
+/// Converts a store mutation [`EntryKind`] into a [`CommittedEntry`] for
+/// [`MvccCacher::apply_committed_batch`]. Returns `None` for `Noop` and `Compact`.
+pub(crate) fn to_committed_entry(
+    kind: &EntryKind,
+    flags: TxnReturnFlags,
+) -> Option<CommittedEntry> {
+    match kind {
+        EntryKind::Put(p) => Some(CommittedEntry::Put {
+            put: CommittedPut {
+                key: p.key.clone(),
+                value: p.value.clone(),
+                create_rev: p.create_rev,
+                mod_rev: p.mod_rev,
+                version: p.version,
+            },
+            flags,
+        }),
+        EntryKind::Delete { key, mod_rev } => Some(CommittedEntry::Delete {
+            key: key.clone(),
+            mod_rev: *mod_rev,
+            flags,
+        }),
+        EntryKind::Batch { rev, ops } => Some(CommittedEntry::Batch {
+            rev: *rev,
+            ops: ops
+                .iter()
+                .map(|op| match op {
+                    BatchMutation::Put(p) => CommittedBatchOp::Put(CommittedPut {
+                        key: p.key.clone(),
+                        value: p.value.clone(),
+                        create_rev: p.create_rev,
+                        mod_rev: p.mod_rev,
+                        version: p.version,
+                    }),
+                    BatchMutation::Delete { key } => CommittedBatchOp::Delete { key: key.clone() },
+                })
+                .collect(),
+            flags,
+        }),
+        EntryKind::Noop | EntryKind::Compact { .. } => None,
+    }
+}
+
+pub(crate) fn outcome_to_proposal_result(outcome: CommittedOutcome) -> ProposalResult {
+    match outcome {
+        CommittedOutcome::Txn(t) => ProposalResult::Txn(t),
+        CommittedOutcome::Batch(b) => ProposalResult::Batch(b),
+    }
+}
+
 /// Applies one durable entry to the state machine and verifies the result against the
 /// entry (exact revision, `create_rev`, `version`): a mismatch is [`ErrorKind::Diverged`].
+///
+/// Uses [`MvccCacher::apply_committed_batch`] so metadata verification runs in-place
+/// without cloning `current` when `!flags.return_current`.
 pub(crate) fn apply_entry(
     mvcc: &MvccCacher,
     kind: &EntryKind,
     flags: TxnReturnFlags,
 ) -> Result<Applied> {
-    let verify = TxnReturnFlags {
-        return_prev: flags.return_prev,
-        return_current: true,
-    };
+    if let Some(ce) = to_committed_entry(kind, flags) {
+        let mut out = mvcc
+            .apply_committed_batch(vec![ce])
+            .map_err(|_diverged| diverged())?;
+        let Some(first) = out.pop() else {
+            return Err(diverged());
+        };
+        return Ok(Applied::Result(outcome_to_proposal_result(first)));
+    }
     match kind {
         EntryKind::Noop => Ok(Applied::Noop),
-        EntryKind::Put(p) => {
-            let req = TxnRequest {
-                key: p.key.clone(),
-                expect: ExpectRev::Any,
-                op: WriteOp::Put {
-                    value: p.value.clone(),
-                    ttl_secs: p.lease_ttl_secs,
-                    rv_offset: None,
-                },
-                return_flags: verify,
-            };
-            match mvcc.txn_sync(req) {
-                Ok(TxnOutcome::Committed { rev, prev, current }) if rev == p.mod_rev => {
-                    let ok = current
-                        .as_ref()
-                        .is_some_and(|c| c.create_rev == p.create_rev && c.version == p.version);
-                    if !ok {
-                        return Err(diverged());
-                    }
-                    let current = current.filter(|_| flags.return_current);
-                    Ok(Applied::Result(ProposalResult::Txn(
-                        TxnOutcome::Committed { rev, prev, current },
-                    )))
-                }
-                _ => Err(diverged()),
-            }
-        }
-        EntryKind::Delete { key, mod_rev } => {
-            let req = TxnRequest {
-                key: key.clone(),
-                expect: ExpectRev::Any,
-                op: WriteOp::Delete,
-                return_flags: flags,
-            };
-            match mvcc.txn_sync(req) {
-                Ok(out @ TxnOutcome::Committed { rev, .. }) if rev == *mod_rev => {
-                    Ok(Applied::Result(ProposalResult::Txn(out)))
-                }
-                _ => Err(diverged()),
-            }
-        }
         EntryKind::Compact { compacted_rev } => {
             let floor = mvcc.compact_sync(*compacted_rev);
             Ok(Applied::Result(ProposalResult::Compact(floor)))
         }
-        EntryKind::Batch { rev, ops } => apply_batch(mvcc, *rev, ops, flags),
+        EntryKind::Put(_) | EntryKind::Delete { .. } | EntryKind::Batch { .. } => Err(diverged()),
     }
-}
-
-fn apply_batch(
-    mvcc: &MvccCacher,
-    rev: Revision,
-    ops: &[BatchMutation],
-    flags: TxnReturnFlags,
-) -> Result<Applied> {
-    let req = BatchTxnRequest {
-        ops: ops
-            .iter()
-            .map(|op| match op {
-                BatchMutation::Put(p) => BatchOp {
-                    key: p.key.clone(),
-                    op: WriteOp::Put {
-                        value: p.value.clone(),
-                        ttl_secs: p.lease_ttl_secs,
-                        rv_offset: None,
-                    },
-                    expect: ExpectRev::Any,
-                },
-                BatchMutation::Delete { key } => BatchOp {
-                    key: key.clone(),
-                    op: WriteOp::Delete,
-                    expect: ExpectRev::Any,
-                },
-            })
-            .collect(),
-        return_flags: TxnReturnFlags {
-            return_prev: flags.return_prev,
-            return_current: true,
-        },
-        // The fence was evaluated at staging; the entry applies at exactly `rev`.
-        expect_head: None,
-    };
-    let mut resp = match mvcc.batch_txn_sync(req) {
-        Ok(r) if r.mutated && r.rev == rev && r.results.len() == ops.len() => r,
-        _ => return Err(diverged()),
-    };
-    for (op, res) in ops.iter().zip(&mut resp.results) {
-        if let BatchMutation::Put(p) = op {
-            let ok = res
-                .current
-                .as_ref()
-                .is_some_and(|c| c.create_rev == p.create_rev && c.version == p.version);
-            if !ok {
-                return Err(diverged());
-            }
-        }
-        if !flags.return_current {
-            res.current = None;
-        }
-    }
-    Ok(Applied::Result(ProposalResult::Batch(resp)))
 }
 
 #[cold]

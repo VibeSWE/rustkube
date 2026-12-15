@@ -23,7 +23,9 @@ use crate::error::Result;
 use crate::ha::conf::NodeId;
 use crate::ha::msg::Message;
 use crate::ha::persist::{PersistDone, PersistFailure};
-use crate::ha::replica::{HaReady, Replica, ReqId, Request};
+use crate::ha::replica::{
+    HaReady, Replica, ReqId, Request, SnapshotInstallResult, SnapshotLoadResult,
+};
 use crate::ha::snapshot::SnapshotRun;
 
 /// Fire-and-forget peer message delivery (best effort: Raft tolerates loss,
@@ -51,6 +53,12 @@ pub trait RaftTransport: Send + Sync {
         let _unused = id;
         true
     }
+
+    /// Monotonic generation bumped whenever any peer's WAL v3 capability or peer set
+    /// changes (`0`: unknown / always refresh on every poll, e.g. mock transports).
+    fn wal_v3_generation(&self) -> u64 {
+        0
+    }
 }
 
 impl<T: RaftTransport + ?Sized> RaftTransport for std::sync::Arc<T> {
@@ -68,6 +76,10 @@ impl<T: RaftTransport + ?Sized> RaftTransport for std::sync::Arc<T> {
 
     fn peer_wal_v3(&self, id: NodeId) -> bool {
         (**self).peer_wal_v3(id)
+    }
+
+    fn wal_v3_generation(&self) -> u64 {
+        (**self).wal_v3_generation()
     }
 }
 
@@ -124,14 +136,17 @@ pub struct HaDriver<T: RaftTransport, K: RaftClock> {
     clock: K,
     tick_ms: u64,
     next_tick: u64,
+    last_wal_v3_gen: u64,
+    last_membership_gen: u64,
 }
 
 impl<T: RaftTransport, K: RaftClock> HaDriver<T, K> {
     /// Wraps an opened replica; ticks every `tick_ms` of `clock`.
     pub fn new(mut replica: Replica, transport: T, clock: K, tick_ms: u64) -> Self {
         let now = clock.now_ms();
-        replica.set_now_ms(now);
         let tick_ms = tick_ms.max(1);
+        replica.set_tick_ms(tick_ms);
+        replica.set_now_ms(now);
         let next_tick = now + tick_ms;
         HaDriver {
             replica,
@@ -139,6 +154,8 @@ impl<T: RaftTransport, K: RaftClock> HaDriver<T, K> {
             clock,
             tick_ms,
             next_tick,
+            last_wal_v3_gen: 0,
+            last_membership_gen: 0,
         }
     }
 
@@ -165,20 +182,52 @@ impl<T: RaftTransport, K: RaftClock> HaDriver<T, K> {
         self.next_tick.saturating_sub(self.clock.now_ms())
     }
 
+    /// Refreshes the replica's monotonic clock and fires any overdue election /
+    /// heartbeat ticks BEFORE stepping client requests or inbound peer messages,
+    /// ensuring neither stale clock reads nor post-heartbeat overdue tick bursts
+    /// can violate opt-in leader lease bounds.
+    fn advance_clock_and_due_ticks(&mut self) {
+        let now = self.clock.now_ms();
+        self.replica.set_now_ms(now);
+        if now >= self.next_tick {
+            let behind = (now - self.next_tick) / self.tick_ms + 1;
+            // After a long stall, fire a bounded burst instead of hundreds of ticks.
+            for _ in 0..behind.min(4) {
+                self.replica.tick();
+            }
+            self.next_tick = now + self.tick_ms;
+        }
+    }
+
     /// A client request.
     pub fn submit(&mut self, id: ReqId, req: Request) {
-        self.refresh_wal_v3();
+        self.advance_clock_and_due_ticks();
+        // Reads never need WAL v3 capability; writes check the lock-free transport
+        // generation so `TlsTransport.inner.peers` is never locked on steady-state submits.
+        if !matches!(req, Request::Read) {
+            self.maybe_refresh_wal_v3();
+        }
         self.replica.submit(id, req);
     }
 
-    /// Hands the transport's per-peer WAL v3 advertisements to the replica (F-022).
-    fn refresh_wal_v3(&mut self) {
+    /// Hands the transport's per-peer WAL v3 advertisements to the replica (F-022),
+    /// skipping the scan completely when neither transport capabilities nor membership
+    /// changed since the last refresh.
+    fn maybe_refresh_wal_v3(&mut self) {
+        let t_gen = self.transport.wal_v3_generation();
+        let m_gen = self.replica.node().membership_gen();
+        if t_gen != 0 && t_gen == self.last_wal_v3_gen && m_gen == self.last_membership_gen {
+            return;
+        }
         let t = &self.transport;
         self.replica.set_wal_v3_capable(|id| t.peer_wal_v3(id));
+        self.last_wal_v3_gen = t_gen;
+        self.last_membership_gen = m_gen;
     }
 
     /// One inbound peer message.
     pub fn on_message(&mut self, m: Message) {
+        self.advance_clock_and_due_ticks();
         self.replica.step(m);
     }
 
@@ -198,19 +247,20 @@ impl<T: RaftTransport, K: RaftClock> HaDriver<T, K> {
         self.replica.on_snapshot_done(r);
     }
 
+    /// An off-loop leader snapshot wire load finished.
+    pub fn on_snapshot_loaded(&mut self, r: SnapshotLoadResult) {
+        self.replica.on_snapshot_loaded(r);
+    }
+
+    /// An off-loop follower snapshot install finished.
+    pub fn on_snapshot_installed(&mut self, r: SnapshotInstallResult) {
+        self.replica.on_snapshot_installed(r);
+    }
+
     /// Runs due ticks, advances the replica, sends its messages; returns the rest.
     pub fn poll(&mut self, ckpts: &mut dyn CheckpointStore) -> DriverOutput {
-        let now = self.clock.now_ms();
-        self.replica.set_now_ms(now);
-        self.refresh_wal_v3();
-        if now >= self.next_tick {
-            let behind = (now - self.next_tick) / self.tick_ms + 1;
-            // After a long stall, fire a bounded burst instead of hundreds of ticks.
-            for _ in 0..behind.min(4) {
-                self.replica.tick();
-            }
-            self.next_tick = now + self.tick_ms;
-        }
+        self.advance_clock_and_due_ticks();
+        self.maybe_refresh_wal_v3();
         let mut ready = self.replica.advance(ckpts);
         for m in ready.messages.drain(..) {
             self.transport.send(m);

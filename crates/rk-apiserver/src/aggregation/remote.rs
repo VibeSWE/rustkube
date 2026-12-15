@@ -59,7 +59,7 @@ pub(crate) struct FetchCtx<'a> {
 /// `timeout`.
 pub(crate) async fn fetch(cx: &FetchCtx<'_>, path: &str) -> Result<(u16, Bytes), String> {
     let fut = async {
-        let mut up = Box::pin(client::connect_any(
+        let mut up = Box::pin(client::connect_any_fresh(
             cx.targets,
             cx.start,
             cx.server_name,

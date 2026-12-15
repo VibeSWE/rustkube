@@ -1031,6 +1031,37 @@ async fn pass(gate: Option<Arc<Semaphore>>) {
     }
 }
 
+struct EventInflightGuard {
+    counter: Option<Arc<std::sync::atomic::AtomicUsize>>,
+}
+
+impl EventInflightGuard {
+    fn enter(
+        inflight: &Arc<std::sync::atomic::AtomicUsize>,
+        peak: &Arc<std::sync::atomic::AtomicUsize>,
+        active: bool,
+    ) -> Self {
+        if active {
+            use std::sync::atomic::Ordering;
+            let now = inflight.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            Self {
+                counter: Some(Arc::clone(inflight)),
+            }
+        } else {
+            Self { counter: None }
+        }
+    }
+}
+
+impl Drop for EventInflightGuard {
+    fn drop(&mut self) {
+        if let Some(counter) = self.counter.take() {
+            counter.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
 impl RkClient for Router {
     type Watch = MockWatchStream;
     type TypedWatch<T: ResourceObject> = MappedWatchStream<MockWatchStream, T>;
@@ -1072,7 +1103,6 @@ impl RkClient for Router {
         body: EncodedBody,
         opts: &CreateOptions,
     ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
-        use std::sync::atomic::Ordering;
         let is_event = collection.gvr.resource == "events";
         let gate = if is_event {
             self.event_gate.clone()
@@ -1086,16 +1116,16 @@ impl RkClient for Router {
         let mock = self.route(&collection.gvr).clone();
         let (ctx, collection, opts) = (ctx.clone(), collection.clone(), opts.clone());
         async move {
-            if is_event {
-                let now = inflight.fetch_add(1, Ordering::SeqCst) + 1;
-                peak.fetch_max(now, Ordering::SeqCst);
-            }
+            let _inflight_guard = EventInflightGuard::enter(&inflight, &peak, is_event);
             pass(gate).await;
-            let res = mock.create(&ctx, &collection, body, &opts).await;
             if is_event {
-                inflight.fetch_sub(1, Ordering::SeqCst);
+                if let Ok(ev) = EventObject::decode(&body) {
+                    if !ev.0.metadata.name.is_empty() {
+                        drop(mock.enqueue_create_name(ev.0.metadata.name));
+                    }
+                }
             }
-            res
+            mock.create(&ctx, &collection, body, &opts).await
         }
     }
 
@@ -1124,20 +1154,47 @@ impl RkClient for Router {
         patch: PatchBody,
         opts: &PatchOptions,
     ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
-        let gate = (target.gvr.resource == self.stall_resource)
-            .then(|| self.stall_gate.clone())
-            .flatten();
+        let is_event = target.gvr.resource == "events";
+        let gate = if is_event {
+            self.event_gate.clone()
+        } else if target.gvr.resource == self.stall_resource {
+            self.stall_gate.clone()
+        } else {
+            None
+        };
+        let (inflight, peak) = (
+            Arc::clone(&self.event_inflight),
+            Arc::clone(&self.event_peak),
+        );
         let mock = self.route(&target.gvr).clone();
         let (ctx, target, opts) = (ctx.clone(), target.clone(), opts.clone());
         async move {
+            let _inflight_guard = EventInflightGuard::enter(&inflight, &peak, is_event);
             pass(gate).await;
             if patch.patch_type == rk_client_api::PatchType::MergePatch
                 && (target.gvr.resource == "persistentvolumes"
-                    || target.gvr.resource == "persistentvolumeclaims")
+                    || target.gvr.resource == "persistentvolumeclaims"
+                    || is_event)
             {
                 let cur = mock.get(&ctx, &target, &GetOptions::default()).await?;
                 let mut cur_json = Vec::new();
-                if target.gvr.resource == "persistentvolumes" {
+                if is_event {
+                    let ev = EventObject::decode(&cur.body)?;
+                    rk_wire::encode_json(&ev.0, &mut cur_json)
+                        .map_err(|e| ClientError::codec(e.to_string()))?;
+                    let (merged, _) = rk_apiserver::patch::apply::<rk_api_core::core_v1::Event>(
+                        rk_apiserver::patch::PatchKind::Merge,
+                        &cur_json,
+                        &patch.bytes,
+                        rk_wire::FieldValidation::Ignore,
+                    )
+                    .map_err(|e| ClientError::codec(e.to_string()))?;
+                    let patched =
+                        EventObject::decode(&EncodedBody::new(ContentFormat::Json, merged))?;
+                    let body = patched.encode(mock.preferred_format())?;
+                    mock.update(&ctx, &target, body, &UpdateOptions::default())
+                        .await
+                } else if target.gvr.resource == "persistentvolumes" {
                     let pv = rk_scheduler::PvObject::decode(&cur.body)?;
                     rk_wire::encode_json(&pv.0, &mut cur_json)
                         .map_err(|e| ClientError::codec(e.to_string()))?;
@@ -1153,30 +1210,31 @@ impl RkClient for Router {
                         merged,
                     ))?;
                     let body = patched.encode(mock.preferred_format())?;
-                    return mock
-                        .update(&ctx, &target, body, &UpdateOptions::default())
-                        .await;
+                    mock.update(&ctx, &target, body, &UpdateOptions::default())
+                        .await
+                } else {
+                    let pvc = rk_scheduler::PvcObject::decode(&cur.body)?;
+                    rk_wire::encode_json(&pvc.0, &mut cur_json)
+                        .map_err(|e| ClientError::codec(e.to_string()))?;
+                    let (merged, _) =
+                        rk_apiserver::patch::apply::<rk_api_core::PersistentVolumeClaim>(
+                            rk_apiserver::patch::PatchKind::Merge,
+                            &cur_json,
+                            &patch.bytes,
+                            rk_wire::FieldValidation::Ignore,
+                        )
+                        .map_err(|e| ClientError::codec(e.to_string()))?;
+                    let patched = rk_scheduler::PvcObject::decode(&EncodedBody::new(
+                        ContentFormat::Json,
+                        merged,
+                    ))?;
+                    let body = patched.encode(mock.preferred_format())?;
+                    mock.update(&ctx, &target, body, &UpdateOptions::default())
+                        .await
                 }
-                let pvc = rk_scheduler::PvcObject::decode(&cur.body)?;
-                rk_wire::encode_json(&pvc.0, &mut cur_json)
-                    .map_err(|e| ClientError::codec(e.to_string()))?;
-                let (merged, _) = rk_apiserver::patch::apply::<rk_api_core::PersistentVolumeClaim>(
-                    rk_apiserver::patch::PatchKind::Merge,
-                    &cur_json,
-                    &patch.bytes,
-                    rk_wire::FieldValidation::Ignore,
-                )
-                .map_err(|e| ClientError::codec(e.to_string()))?;
-                let patched = rk_scheduler::PvcObject::decode(&EncodedBody::new(
-                    ContentFormat::Json,
-                    merged,
-                ))?;
-                let body = patched.encode(mock.preferred_format())?;
-                return mock
-                    .update(&ctx, &target, body, &UpdateOptions::default())
-                    .await;
+            } else {
+                mock.patch(&ctx, &target, patch, &opts).await
             }
-            mock.patch(&ctx, &target, patch, &opts).await
         }
     }
 
@@ -1406,10 +1464,9 @@ impl Cluster {
             .count()
     }
 
-    async fn events(&self) -> Vec<(String, String, String)> {
+    async fn event_objects(&self) -> Vec<rk_api_core::core_v1::Event> {
         let ctx = RequestContext::new(Identity::anonymous());
-        let list = self
-            .router
+        self.router
             .rest
             .list_typed::<EventObject>(
                 &ctx,
@@ -1417,10 +1474,18 @@ impl Cluster {
                 &ListOptions::default(),
             )
             .await
-            .unwrap();
-        list.items
+            .unwrap()
+            .items
             .into_iter()
-            .map(|e| (e.0.type_, e.0.reason, e.0.message))
+            .map(|e| e.0)
+            .collect()
+    }
+
+    async fn events(&self) -> Vec<(String, String, String)> {
+        self.event_objects()
+            .await
+            .into_iter()
+            .map(|e| (e.type_, e.reason, e.message))
             .collect()
     }
 }
@@ -2200,12 +2265,45 @@ fn core_admitted_label_selector_consumed_verbatim_on_restart_and_relabel() {
 /// without a status patch.
 #[tokio::test(start_paused = true)]
 async fn e2e_obsolete_unschedulable_report_is_dropped_without_patch() {
-    let big = pod("default", "big", "2", "1Gi");
-    let mut cluster = Cluster::new(&[node("tiny", "500m", "1Gi")], std::slice::from_ref(&big));
-    let gate = Arc::new(Semaphore::new(0));
-    cluster.router.event_gate = Some(Arc::clone(&gate));
-    let (jh, ctl, mut rx) = cluster.start();
-    settle().await;
+    // Hold the single report slot with `blocker` paused on `patch_gate` while
+    // `big`'s bind fails and queues its failure report behind `blocker`; while
+    // `big` waits in `Reports::waiting`, modify `big` via the Pod watch so
+    // `big`'s report is dropped as `ReportObsolete` with 0 `/status` patches.
+    let mut big = pod("default", "big", "100m", "64Mi");
+    big.spec.priority = Some(100);
+    let mut blocker = pod("default", "blocker", "2", "1Gi");
+    blocker.spec.priority = Some(50);
+    let mut cluster = Cluster::new(
+        &[node("tiny", "500m", "1Gi")],
+        &[big.clone(), blocker.clone()],
+    );
+    let bind_gate = Arc::new(Semaphore::new(0));
+    let patch_gate = Arc::new(Semaphore::new(0));
+    let patch_entered = Arc::new(tokio::sync::Notify::new());
+    cluster.router.bind_gate = Some(Arc::clone(&bind_gate));
+    cluster.router.patch_gate = Some(Arc::clone(&patch_gate));
+    cluster.router.patch_entered = Some(Arc::clone(&patch_entered));
+    cluster.router.pods.inject_error(
+        "/api/v1/namespaces/default/pods/big/binding",
+        ClientError::from_status(Status::failure(400, "BadRequest", "rejected")),
+    );
+    let options = SchedulerOptions {
+        max_in_flight_binds: 2,
+        max_in_flight_reports: 1,
+        ..SchedulerOptions::default()
+    };
+    let (jh, ctl, mut rx) = cluster.start_with(options, None);
+    // `big` enters bind (paused on `bind_gate`), then `blocker` fails
+    // scheduling and enters its `/status` patch (paused on `patch_gate`,
+    // occupying the single report slot).
+    patch_entered.notified().await;
+    // Let `big`'s bind fail so its failure report queues in `Reports::waiting`.
+    bind_gate.add_permits(1);
+    assert!(matches!(
+        next(&mut rx).await,
+        SchedulerEvent::BindFailed { ref pod, .. } if pod == "default/big"
+    ));
+    // Modify `big` via watch while its failure report is still queued.
     let mut held = bump(big);
     held.spec.scheduling_gates = vec![PodSchedulingGate {
         name: "hold".to_owned(),
@@ -2216,16 +2314,35 @@ async fn e2e_obsolete_unschedulable_report_is_dropped_without_patch() {
             .push_event(ClientWatchEvent::Modified(raw(&PodObject(held))))
     );
     settle().await;
-    gate.add_permits(16);
-    assert_eq!(
-        next(&mut rx).await,
-        SchedulerEvent::ReportObsolete {
-            pod: "default/big".into()
-        }
+    // Release `patch_gate`: `blocker` completes its patch, then `big`'s queued
+    // report observes the newer Pod in `PendingPodStore` and drops as obsolete
+    // without issuing a `/status` patch for `big`.
+    patch_gate.add_permits(16);
+    let ev1 = next(&mut rx).await;
+    let ev2 = next(&mut rx).await;
+    let events = [ev1, ev2];
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            SchedulerEvent::Unschedulable { pod, .. } if pod == "default/blocker"
+        )),
+        "expected blocker Unschedulable, got {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            SchedulerEvent::ReportObsolete { pod } if pod == "default/big"
+        )),
+        "expected big ReportObsolete, got {events:?}"
     );
     assert_eq!(
-        Cluster::calls(&cluster.router.pods, MockVerb::PatchSubresource, "/status"),
-        0
+        Cluster::calls(
+            &cluster.router.pods,
+            MockVerb::PatchSubresource,
+            "/pods/big/status"
+        ),
+        0,
+        "obsolete report for big must not send a /status patch"
     );
     let stats = stop(jh, &ctl).await;
     assert_eq!(
@@ -2234,7 +2351,17 @@ async fn e2e_obsolete_unschedulable_report_is_dropped_without_patch() {
             stats.obsolete_reports,
             stats.status_patches
         ),
-        (1, 1, 0)
+        (1, 1, 1)
+    );
+    let big_events: Vec<_> = cluster
+        .event_objects()
+        .await
+        .into_iter()
+        .filter(|e| e.involved_object.name == "big")
+        .collect();
+    assert!(
+        big_events.is_empty(),
+        "obsolete failure report for big must not persist any Event, got {big_events:?}"
     );
 }
 
@@ -3179,7 +3306,8 @@ async fn e2e_r3_watch_assignment_before_bind_done_counts_as_bound_once() {
 }
 
 /// R3 P2.3: `max_in_flight_reports` is a strict ceiling even when several
-/// bind completions arrive together: excess reports wait for a free slot.
+/// bind failures arrive together: excess status-patch reports wait for a free
+/// slot, while decoupled `Event` recording stays bounded at concurrency 1.
 #[tokio::test(start_paused = true)]
 async fn e2e_r3_report_tasks_never_exceed_max_in_flight_reports() {
     let pods: Vec<Pod> = (0..3)
@@ -3187,9 +3315,17 @@ async fn e2e_r3_report_tasks_never_exceed_max_in_flight_reports() {
         .collect();
     let mut cluster = Cluster::new(&[node("n1", "4", "8Gi")], &pods);
     let binds = Arc::new(Semaphore::new(0));
+    let patches = Arc::new(Semaphore::new(0));
     let events = Arc::new(Semaphore::new(0));
     cluster.router.bind_gate = Some(Arc::clone(&binds));
+    cluster.router.patch_gate = Some(Arc::clone(&patches));
     cluster.router.event_gate = Some(Arc::clone(&events));
+    for i in 0..3 {
+        cluster.router.pods.inject_error(
+            format!("/api/v1/namespaces/default/pods/p{i}/binding"),
+            ClientError::from_status(Status::failure(400, "BadRequest", "try again")),
+        );
+    }
     let options = SchedulerOptions {
         max_in_flight_binds: 3,
         max_in_flight_reports: 1,
@@ -3197,10 +3333,14 @@ async fn e2e_r3_report_tasks_never_exceed_max_in_flight_reports() {
     };
     let (jh, ctl, mut rx) = cluster.start_with(options, None);
     settle().await;
-    // Three binds in flight; release them together.
+    // Three binds in flight; release them together so all 3 fail and submit
+    // `ReportJob::Failure` concurrently.
     binds.add_permits(3);
     for _ in 0..3 {
-        assert!(matches!(next(&mut rx).await, SchedulerEvent::Bound { .. }));
+        assert!(matches!(
+            next(&mut rx).await,
+            SchedulerEvent::BindFailed { .. }
+        ));
     }
     settle().await;
     let peak = || {
@@ -3209,22 +3349,38 @@ async fn e2e_r3_report_tasks_never_exceed_max_in_flight_reports() {
             .event_peak
             .load(std::sync::atomic::Ordering::SeqCst)
     };
-    assert_eq!(peak(), 1, "one report task while Events are blocked");
+    assert_eq!(
+        peak(),
+        0,
+        "FailedScheduling events wait until Pod/status patch resolves (no obsolete events)"
+    );
+    patches.add_permits(16);
+    settle().await;
+    assert_eq!(
+        peak(),
+        1,
+        "decoupled Event recorder issues one Event write at a time"
+    );
+    binds.add_permits(16);
     events.add_permits(16);
-    for _ in 0..4 {
-        settle().await;
+    // Retries after backoff all bind cleanly.
+    for _ in 0..3 {
+        assert!(matches!(next(&mut rx).await, SchedulerEvent::Bound { .. }));
     }
     let stats = stop(jh, &ctl).await;
     assert_eq!(peak(), 1);
     assert_eq!(stats.peak_in_flight_reports, 1);
-    assert_eq!((stats.cycles, stats.bound), (3, 3));
+    assert_eq!(
+        (stats.bind_failures, stats.status_patches, stats.bound),
+        (3, 3, 3)
+    );
     let scheduled = cluster
         .events()
         .await
         .into_iter()
         .filter(|e| e.1 == "Scheduled")
         .count();
-    assert_eq!(scheduled, 3, "queued reports all ran");
+    assert_eq!(scheduled, 3, "all Scheduled events flushed cleanly");
 }
 
 // ============================================================================
@@ -20369,6 +20525,254 @@ async fn storeless_informers_seed_core_and_handle_relist_deletes() {
     assert!(
         matches!(ev, SchedulerEvent::Bound { ref pod, ref node } if pod == "default/p-plain" && node != "n11"),
         "expected plain pod to bind to a surviving node, got {ev:?}"
+    );
+
+    ctl.shutdown();
+    let _stats = tokio::time::timeout(Duration::from_secs(5), jh)
+        .await
+        .expect("scheduler shutdown")
+        .unwrap();
+}
+
+/// Decoupled `EventCorrelator`-backed Event recording:
+/// 1. Blocked `POST /events` NEVER stalls `PodScheduled=False` status patching
+///    or scheduling of other pods (`can_schedule` / `reports.has_capacity()`).
+/// 2. Repeated `FailedScheduling` retries on the same pod deduplicate via
+///    `EventCorrelator` merge patches (incrementing `count` on a single Event
+///    object rather than creating brand-new `POST /events` objects).
+/// 3. Shutdown gracefully drains queued Events before returning `RunStats`.
+#[tokio::test(start_paused = true)]
+async fn e2e_event_correlator_deduplicates_failed_scheduling_and_never_stalls_scheduling() {
+    let mut big = pod("default", "big", "10", "1Gi");
+    big.spec.priority = Some(100);
+    let small: Vec<Pod> = (0..3)
+        .map(|i| pod("default", &format!("small-{i}"), "100m", "64Mi"))
+        .collect();
+    let mut initial = vec![big.clone()];
+    initial.extend(small);
+    let mut cluster = Cluster::new(&[node("n1", "4", "8Gi")], &initial);
+    let event_gate = Arc::new(Semaphore::new(0));
+    cluster.router.event_gate = Some(Arc::clone(&event_gate));
+    let options = SchedulerOptions {
+        max_in_flight_binds: 2,
+        max_in_flight_reports: 1,
+        ..SchedulerOptions::default()
+    };
+    let (jh, ctl, mut rx) = cluster.start_with(options, None);
+
+    // While `POST /events` is completely blocked (0 permits), `big` MUST still
+    // get its `PodScheduled=False` status patch immediately AND all 3 small
+    // pods MUST still schedule and bind (zero stalling of `can_schedule`).
+    let mut got_unsched = false;
+    let mut bound_count = 0usize;
+    for _ in 0..4 {
+        match next(&mut rx).await {
+            SchedulerEvent::Unschedulable { pod, .. } if pod == "default/big" => {
+                got_unsched = true;
+            }
+            SchedulerEvent::Bound { .. } => bound_count += 1,
+            other => panic!("unexpected event while Event sink blocked: {other:?}"),
+        }
+    }
+    assert!(
+        got_unsched,
+        "big must patch PodScheduled=False while Event sink is blocked"
+    );
+    assert_eq!(
+        bound_count, 3,
+        "all 3 small pods must bind while Event sink is blocked"
+    );
+    assert!(
+        cluster.events().await.is_empty(),
+        "Event writes are still gated"
+    );
+
+    // Unblock Events and trigger 3 more FailedScheduling retries on `big` by
+    // deleting and re-adding a tiny node (keeps the exact same `0/1 nodes are
+    // available: 1 Insufficient cpu.` message on every retry once n1 is alone).
+    event_gate.add_permits(64);
+    for round in 0..3 {
+        let mut p = pod("default", &format!("wake-{round}"), "100m", "64Mi");
+        p.spec.node_name = "n1".to_owned();
+        assert!(
+            cluster
+                .pod_watch
+                .push_event(ClientWatchEvent::Added(raw(&PodObject(p.clone()))))
+        );
+        assert!(
+            cluster
+                .pod_watch
+                .push_event(ClientWatchEvent::Deleted(raw(&PodObject(p))))
+        );
+        // Advance past backoff so `big` retries cleanly.
+        tokio::time::advance(Duration::from_secs(12)).await;
+        match next(&mut rx).await {
+            SchedulerEvent::Unschedulable { pod, .. } if pod == "default/big" => {}
+            other => panic!("expected retry Unschedulable for big, got {other:?}"),
+        }
+    }
+
+    // Shutdown drains every queued Event before returning.
+    let stats = stop(jh, &ctl).await;
+    assert_eq!(stats.unschedulable, 4);
+    assert_eq!(stats.bound, 3);
+    assert_eq!(stats.event_failures, 0);
+
+    let all_events = cluster.event_objects().await;
+    let big_fail_events: Vec<_> = all_events
+        .iter()
+        .filter(|e| e.involved_object.name == "big" && e.reason == "FailedScheduling")
+        .collect();
+    assert_eq!(
+        big_fail_events.len(),
+        1,
+        "repeated FailedScheduling retries must deduplicate into 1 Event object, got {big_fail_events:?}"
+    );
+    assert_eq!(
+        big_fail_events[0].count, 4,
+        "deduplicated FailedScheduling Event count must equal 4, got {:?}",
+        big_fail_events[0]
+    );
+    // 1 POST for `big` + 3 POSTs for `small-0..2` = 4 total POST /events (the
+    // 3 retries of `big` went through merge PATCH instead of POST!).
+    assert_eq!(
+        Cluster::calls(&cluster.router.rest, MockVerb::Create, "/events"),
+        4,
+        "repeated FailedScheduling retries must merge-patch rather than POST new Events"
+    );
+    let scheduled_events = all_events
+        .iter()
+        .filter(|e| e.reason == "Scheduled")
+        .count();
+    assert_eq!(
+        scheduled_events, 3,
+        "all 3 Scheduled events drained on shutdown"
+    );
+}
+
+/// Storeless `pod_inf`:
+/// 1. Seeds more bound + pending pods than `subscription_capacity` without
+///    deadlock, accounting every bound pod BEFORE any pending pod schedules.
+/// 2. Handles a `410 Gone` relist on the storeless Pod reflector cleanly:
+///    vanished bound pods release node capacity via synthesized tombstones,
+///    and vanished pending pods are removed from `PendingPodStore`.
+#[tokio::test]
+async fn e2e_storeless_pod_informer_seeds_bound_before_pending_and_handles_relist_deletes() {
+    let nodes = vec![node("n1", "1000m", "4Gi"), node("n2", "1000m", "4Gi")];
+    // 10 bound pods of 100m each completely fill `n1` (exceeds
+    // `subscription_capacity = 4`), plus 2 pending pods.
+    let mut pods: Vec<Pod> = (0..10)
+        .map(|i| on_node(pod("default", &format!("bound-{i}"), "100m", "64Mi"), "n1"))
+        .collect();
+    let p_pending = pod("default", "pending-fit", "500m", "128Mi");
+    let p_unsched = pod("default", "pending-huge", "5", "1Gi");
+    pods.push(p_pending);
+    pods.push(p_unsched);
+
+    let cluster = Cluster::new(&nodes, &pods);
+    let opts = SchedulerOptions {
+        subscription_capacity: 4,
+        ..SchedulerOptions::default()
+    };
+    let (jh, ctl, mut rx) = cluster.start_with(opts, None);
+
+    // Because all 10 bound pods on `n1` were accounted BEFORE pending pods,
+    // `pending-fit` MUST bind to `n2` (never over-committing `n1`), and
+    // `pending-huge` must be `Unschedulable`.
+    let mut fit_node = None;
+    let mut huge_unsched = false;
+    for _ in 0..2 {
+        let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("initial scheduling outcome")
+            .expect("observer open");
+        match ev {
+            SchedulerEvent::Bound { pod, node } if pod == "default/pending-fit" => {
+                fit_node = Some(node);
+            }
+            SchedulerEvent::Unschedulable { pod, .. } if pod == "default/pending-huge" => {
+                huge_unsched = true;
+            }
+            other => panic!("unexpected initial event: {other:?}"),
+        }
+    }
+    assert_eq!(
+        fit_node.as_deref(),
+        Some("n2"),
+        "bound pods on n1 must be seeded before pending pods"
+    );
+    assert!(huge_unsched, "pending-huge must be Unschedulable");
+
+    // Simulate a `410 Gone` relist on the storeless Pod reflector after
+    // deleting all 10 bound pods on `n1` and `pending-huge` from the API server.
+    let (_w2_handle, w2_stream) = MockWatchStream::pair();
+    cluster.router.pods.enqueue_watch(w2_stream);
+    let ctx = RequestContext::new(Identity::anonymous());
+    for i in 0..10 {
+        cluster
+            .router
+            .pods
+            .delete(
+                &ctx,
+                &ObjectRef::namespaced(PodObject::gvr(), "default", format!("bound-{i}")),
+                &DeleteOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+    cluster
+        .router
+        .pods
+        .delete(
+            &ctx,
+            &ObjectRef::namespaced(PodObject::gvr(), "default", "pending-huge"),
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        cluster
+            .pod_watch
+            .push_event(ClientWatchEvent::error(Status::failure(
+                410,
+                "Expired",
+                "compacted",
+            )))
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while Cluster::calls(&cluster.router.pods, MockVerb::List, "/pods") < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "pod reflector did not relist after 410 Gone"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // A new 900m pod MUST now fit onto `n1` because all 10 bound pods on `n1`
+    // were evicted by storeless relist tombstones (`n2` already has 500m used).
+    let p_after = pod("default", "after-relist", "900m", "128Mi");
+    cluster
+        .router
+        .pods
+        .seed_object(
+            &ObjectRef::namespaced(PodObject::gvr(), "default", "after-relist"),
+            raw(&PodObject(p_after.clone())),
+        )
+        .unwrap();
+    assert!(_w2_handle.push_event(ClientWatchEvent::Added(raw(&PodObject(p_after)))));
+    let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("after-relist outcome")
+        .expect("observer open");
+    assert_eq!(
+        ev,
+        SchedulerEvent::Bound {
+            pod: "default/after-relist".to_owned(),
+            node: "n1".to_owned(),
+        },
+        "n1 capacity must be reclaimed after storeless pod relist"
     );
 
     ctl.shutdown();

@@ -39,18 +39,18 @@ use std::task::Waker;
 use std::time::Instant;
 
 use bytes::Bytes;
-use rk_meta_soa::LabelSelector;
 use rk_store_api::{
     BatchOpResult, BatchTxnRequest, BatchTxnResponse, Clock, ExpectRev, INITIAL_REVISION, KvEntry,
     KvStore, ListBound, ListPage, ListPageOpts, MAX_REVISION, REVISION_DIGITS, Revision,
-    RevisionError, StoreError, TxnOutcome, TxnRequest, WriteOp,
+    RevisionError, StoreError, TxnOutcome, TxnRequest, TxnReturnFlags, WriteOp,
 };
 
 use crate::btree::Tree;
 use crate::index::SecondaryIndex;
-pub use crate::index::{IndexSpec, LabelExtractor};
+pub use crate::index::{IndexSpec, LabelExtractor, SecondaryIndexConfig};
 pub use crate::ring::{DELTA_OVERHEAD_BYTES, Delta, DeltaRing, HistoryRing, RingLimits};
 pub use crate::watch::{MvccWatch, WatchActivity, WatchOptions, WatchProbe, set_watch_observer};
+pub use rk_meta_soa::LabelSelector;
 
 /// Largest `version` a key may ever hold (`1..=MAX_KEY_VERSION`).
 ///
@@ -652,10 +652,47 @@ impl RetainedLedger {
     }
 }
 
+/// Maximum retained capacity of writer-owned label scratch buffers (template 4).
+const LABEL_SCRATCH_KEEP: usize = 256;
+
 /// Scratch owned by the single writer.
 #[derive(Debug, Default)]
 struct WriterState {
     wakers: Vec<Waker>,
+    /// Reusable per-item extraction scratch (always cleared before passing to `LabelExtractor`).
+    label_tmp: Vec<(String, String)>,
+    /// Flat label buffer reused across multi-delta commits (`batch_txn_sync`, `apply_committed_batch`).
+    label_flat: Vec<(String, String)>,
+    /// Per-delta slice ranges into `label_flat` (`None` when unindexed or delete).
+    label_ranges: Vec<Option<(usize, usize)>>,
+}
+
+impl WriterState {
+    fn prepare_batch_delta(&mut self, ix: &SecondaryIndex, key: &[u8], cur: Option<&KvEntry>) {
+        if ix.prepare_into(key, cur, &mut self.label_tmp) {
+            let lo = self.label_flat.len();
+            self.label_flat.append(&mut self.label_tmp);
+            let hi = self.label_flat.len();
+            self.label_ranges.push(Some((lo, hi)));
+        } else {
+            self.label_ranges.push(None);
+        }
+    }
+
+    fn reset_label_scratch(&mut self) {
+        self.label_tmp.clear();
+        if self.label_tmp.capacity() > LABEL_SCRATCH_KEEP {
+            self.label_tmp = Vec::new();
+        }
+        self.label_flat.clear();
+        if self.label_flat.capacity() > LABEL_SCRATCH_KEEP {
+            self.label_flat = Vec::new();
+        }
+        self.label_ranges.clear();
+        if self.label_ranges.capacity() > LABEL_SCRATCH_KEEP {
+            self.label_ranges = Vec::new();
+        }
+    }
 }
 
 /// Shared store state.
@@ -809,6 +846,11 @@ impl MvccCacherBuilder {
         self
     }
 
+    /// Maintain a label index from a shareable [`SecondaryIndexConfig`].
+    pub fn index_config(self, cfg: SecondaryIndexConfig) -> Self {
+        self.index(cfg.specs, cfg.extractor)
+    }
+
     /// Build an empty store at [`INITIAL_REVISION`].
     pub fn build(self) -> MvccCacher {
         self.build_at(INITIAL_REVISION, Tree::default(), None)
@@ -914,6 +956,77 @@ impl MvccCacherBuilder {
             }),
         }
     }
+}
+
+/// One committed put mutation for [`MvccCacher::apply_committed_batch`].
+#[derive(Clone, Debug)]
+pub struct CommittedPut {
+    /// Storage key.
+    pub key: Bytes,
+    /// Canonical value bytes (already RV-patched if applicable).
+    pub value: Bytes,
+    /// Expected `create_rev` of the applied entry.
+    pub create_rev: Revision,
+    /// Expected `mod_rev` of the applied entry.
+    pub mod_rev: Revision,
+    /// Expected `version` of the applied entry.
+    pub version: u64,
+}
+
+/// One mutation inside a [`CommittedEntry::Batch`].
+#[derive(Clone, Debug)]
+pub enum CommittedBatchOp {
+    /// Put mutation with expected metadata.
+    Put(CommittedPut),
+    /// Delete mutation (no-op if the key is absent, matching `BatchTxnRequest`).
+    Delete {
+        /// Storage key.
+        key: Bytes,
+    },
+}
+
+/// One durable committed entry to apply in [`MvccCacher::apply_committed_batch`].
+#[derive(Clone, Debug)]
+pub enum CommittedEntry {
+    /// Single-key put at `put.mod_rev`.
+    Put {
+        /// Put payload and expected metadata.
+        put: CommittedPut,
+        /// Which values to populate in the returned [`CommittedOutcome::Txn`].
+        flags: TxnReturnFlags,
+    },
+    /// Single-key delete at `mod_rev` (key must exist).
+    Delete {
+        /// Storage key.
+        key: Bytes,
+        /// Expected `mod_rev`.
+        mod_rev: Revision,
+        /// Which values to populate in the returned [`CommittedOutcome::Txn`].
+        flags: TxnReturnFlags,
+    },
+    /// Atomic multi-key batch at `rev`.
+    Batch {
+        /// Expected commit revision.
+        rev: Revision,
+        /// Batch mutations.
+        ops: Vec<CommittedBatchOp>,
+        /// Which values to populate in the returned [`CommittedOutcome::Batch`].
+        flags: TxnReturnFlags,
+    },
+}
+
+/// Per-entry result of [`MvccCacher::apply_committed_batch`].
+#[derive(Clone, Debug)]
+pub enum CommittedOutcome {
+    /// Result of a [`CommittedEntry::Put`] or [`CommittedEntry::Delete`].
+    Txn(TxnOutcome),
+    /// Result of a [`CommittedEntry::Batch`].
+    Batch(BatchTxnResponse),
+}
+
+enum StagedRev {
+    Single(Arc<Delta>),
+    Batch(Vec<Arc<Delta>>),
 }
 
 /// The unified in-memory MVCC store and watch cache. Clones share state.
@@ -1085,10 +1198,10 @@ impl MvccCacher {
         };
         // Run the user label extractor *before* mutating any shared state: a panic
         // here leaves ring, snapshot, index and watchers exactly as they were.
-        let prepared = core
+        let has_labels = core
             .index
             .as_ref()
-            .and_then(|ix| read(ix).prepare(&req.key, cur.as_deref()));
+            .is_some_and(|ix| read(ix).prepare_into(&req.key, cur.as_deref(), &mut w.label_tmp));
         let mut tree = snap.tree.clone();
         drop(snap);
         match &cur {
@@ -1114,11 +1227,13 @@ impl MvccCacher {
         match &core.index {
             Some(ix) => {
                 let mut ix = write(ix);
-                ix.apply(delta.key(), delta.cur.as_deref(), prepared);
+                let slice = has_labels.then_some(w.label_tmp.as_slice());
+                ix.apply_slice(delta.key(), delta.cur.as_deref(), slice);
                 *write(&core.current) = next;
             }
             None => *write(&core.current) = next,
         }
+        w.reset_label_scratch();
         #[cfg(test)]
         if let Some(hook) = lock(&core.before_fanout).as_ref() {
             hook();
@@ -1212,16 +1327,14 @@ impl MvccCacher {
         } = stage_batch_ops(&snap.tree, req, rev)?;
 
         // Run label extractors *before* mutating shared state for panic safety.
-        let prepared: Vec<_> = match &core.index {
-            Some(ix) => {
-                let ix = read(ix);
-                deltas
-                    .iter()
-                    .map(|d| ix.prepare(d.key(), d.cur.as_deref()))
-                    .collect()
+        w.label_flat.clear();
+        w.label_ranges.clear();
+        if let Some(ix) = &core.index {
+            let ix = read(ix);
+            for d in &deltas {
+                w.prepare_batch_delta(&ix, d.key(), d.cur.as_deref());
             }
-            None => Vec::new(),
-        };
+        }
 
         drop(snap);
 
@@ -1236,13 +1349,15 @@ impl MvccCacher {
         match &core.index {
             Some(ix) => {
                 let mut ix = write(ix);
-                for (delta, prep) in deltas.iter().zip(prepared) {
-                    ix.apply(delta.key(), delta.cur.as_deref(), prep);
+                for (delta, range) in deltas.iter().zip(w.label_ranges.iter().copied()) {
+                    let slice = range.and_then(|(lo, hi)| w.label_flat.get(lo..hi));
+                    ix.apply_slice(delta.key(), delta.cur.as_deref(), slice);
                 }
                 *write(&core.current) = next;
             }
             None => *write(&core.current) = next,
         }
+        w.reset_label_scratch();
 
         #[cfg(test)]
         if let Some(hook) = lock(&core.before_fanout).as_ref() {
@@ -1263,6 +1378,300 @@ impl MvccCacher {
             mutated: true,
             results,
         })
+    }
+
+    /// Apply a sequence of already-committed entries in one amortized writer round.
+    ///
+    /// Acquires `writer`, `ring`, `index`, `current`, and `hub` locks once across the
+    /// whole batch, path-copies shared B+tree nodes once, verifies each entry's expected
+    /// `(mod_rev, create_rev, version)` without cloning `current` unless requested in
+    /// `flags`, and fans out every delta in revision order before waking watchers once.
+    ///
+    /// All-or-nothing: if any entry diverges from the current tree state (or a
+    /// [`LabelExtractor`] panics), no shared store state is modified and an error is
+    /// returned.
+    #[allow(clippy::too_many_lines)]
+    pub fn apply_committed_batch(
+        &self,
+        entries: Vec<CommittedEntry>,
+    ) -> Result<Vec<CommittedOutcome>, StoreError> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let core = &*self.core;
+        let mut w = lock(&core.writer);
+        let snap = read(&core.current).clone();
+        let mut rev_u64 = snap.rev;
+        let mut tree = snap.tree.clone();
+        let mut staged: Vec<StagedRev> = Vec::with_capacity(entries.len());
+        let mut outcomes: Vec<CommittedOutcome> = Vec::with_capacity(entries.len());
+
+        for entry in entries {
+            if rev_u64 >= MAX_REVISION {
+                return Err(StoreError::Transient("revision space exhausted"));
+            }
+            let next_rev = Revision(rev_u64 + 1);
+            match entry {
+                CommittedEntry::Put { put, flags } => {
+                    if put.mod_rev != next_rev {
+                        return Err(StoreError::Transient("committed put revision diverged"));
+                    }
+                    let prev = tree.get(&put.key).cloned();
+                    let version = next_version(prev.as_deref())?;
+                    let create_rev = prev.as_ref().map_or(next_rev, |p| p.create_rev);
+                    if create_rev != put.create_rev || version != put.version {
+                        return Err(StoreError::Transient("committed put metadata diverged"));
+                    }
+                    let cur = Arc::new(KvEntry {
+                        key: put.key,
+                        value: put.value,
+                        create_rev,
+                        mod_rev: next_rev,
+                        version,
+                    });
+                    tree.upsert(cur.clone());
+                    let prev_ret = flags
+                        .return_prev
+                        .then(|| prev.as_deref().cloned())
+                        .flatten();
+                    let cur_ret = flags.return_current.then(|| KvEntry::clone(&cur));
+                    rev_u64 = next_rev.get();
+                    staged.push(StagedRev::Single(Arc::new(Delta {
+                        rev: rev_u64,
+                        prev,
+                        cur: Some(cur),
+                    })));
+                    outcomes.push(CommittedOutcome::Txn(TxnOutcome::Committed {
+                        rev: next_rev,
+                        prev: prev_ret,
+                        current: cur_ret,
+                    }));
+                }
+                CommittedEntry::Delete {
+                    key,
+                    mod_rev,
+                    flags,
+                } => {
+                    if mod_rev != next_rev {
+                        return Err(StoreError::Transient("committed delete revision diverged"));
+                    }
+                    let Some(prev) = tree.get(&key).cloned() else {
+                        return Err(StoreError::Transient("committed delete key absent"));
+                    };
+                    tree.remove_present(&key);
+                    let prev_ret = flags.return_prev.then(|| KvEntry::clone(&prev));
+                    rev_u64 = next_rev.get();
+                    staged.push(StagedRev::Single(Arc::new(Delta {
+                        rev: rev_u64,
+                        prev: Some(prev),
+                        cur: None,
+                    })));
+                    outcomes.push(CommittedOutcome::Txn(TxnOutcome::Committed {
+                        rev: next_rev,
+                        prev: prev_ret,
+                        current: None,
+                    }));
+                }
+                CommittedEntry::Batch { rev, ops, flags } => {
+                    if rev != next_rev || ops.is_empty() {
+                        return Err(StoreError::Transient("committed batch revision diverged"));
+                    }
+                    let mut deltas = Vec::with_capacity(ops.len());
+                    let mut results = Vec::with_capacity(ops.len());
+                    for op in ops {
+                        match op {
+                            CommittedBatchOp::Put(put) => {
+                                if put.mod_rev != next_rev {
+                                    return Err(StoreError::Transient(
+                                        "committed batch put revision diverged",
+                                    ));
+                                }
+                                let prev = tree.get(&put.key).cloned();
+                                let version = next_version(prev.as_deref())?;
+                                let create_rev = prev.as_ref().map_or(next_rev, |p| p.create_rev);
+                                if create_rev != put.create_rev || version != put.version {
+                                    return Err(StoreError::Transient(
+                                        "committed batch put metadata diverged",
+                                    ));
+                                }
+                                let cur = Arc::new(KvEntry {
+                                    key: put.key,
+                                    value: put.value,
+                                    create_rev,
+                                    mod_rev: next_rev,
+                                    version,
+                                });
+                                tree.upsert(cur.clone());
+                                let prev_ret = flags.return_prev.then(|| prev.clone()).flatten();
+                                let cur_ret = flags.return_current.then(|| KvEntry::clone(&cur));
+                                deltas.push(Arc::new(Delta {
+                                    rev: next_rev.get(),
+                                    prev,
+                                    cur: Some(cur),
+                                }));
+                                results.push(BatchOpResult {
+                                    mutated: true,
+                                    prev: prev_ret,
+                                    current: cur_ret,
+                                });
+                            }
+                            CommittedBatchOp::Delete { key } => {
+                                let prev = tree.get(&key).cloned();
+                                if prev.is_some() {
+                                    tree.remove_present(&key);
+                                    let prev_ret =
+                                        flags.return_prev.then(|| prev.clone()).flatten();
+                                    deltas.push(Arc::new(Delta {
+                                        rev: next_rev.get(),
+                                        prev,
+                                        cur: None,
+                                    }));
+                                    results.push(BatchOpResult {
+                                        mutated: true,
+                                        prev: prev_ret,
+                                        current: None,
+                                    });
+                                } else {
+                                    results.push(BatchOpResult {
+                                        mutated: false,
+                                        prev: None,
+                                        current: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    if deltas.is_empty() {
+                        return Err(StoreError::Transient("committed batch did not mutate"));
+                    }
+                    rev_u64 = next_rev.get();
+                    staged.push(StagedRev::Batch(deltas));
+                    outcomes.push(CommittedOutcome::Batch(BatchTxnResponse {
+                        rev: next_rev,
+                        mutated: true,
+                        results,
+                    }));
+                }
+            }
+        }
+
+        // Extract all secondary-index labels before mutating any shared state (panic safety).
+        w.label_flat.clear();
+        w.label_ranges.clear();
+        if let Some(ix) = &core.index {
+            let ix = read(ix);
+            for rev_stage in &staged {
+                match rev_stage {
+                    StagedRev::Single(d) => {
+                        w.prepare_batch_delta(&ix, d.key(), d.cur.as_deref());
+                    }
+                    StagedRev::Batch(ds) => {
+                        for d in ds {
+                            w.prepare_batch_delta(&ix, d.key(), d.cur.as_deref());
+                        }
+                    }
+                }
+            }
+        }
+
+        drop(snap);
+
+        // 1. History + Snapshot + Floor publication: keep `core.ring` write-locked
+        //    until `core.current` and `core.floor` are both published so no
+        //    concurrent historical reader can observe a ring floor beyond the
+        //    currently visible head snapshot.
+        let now = self.now();
+        let next = Arc::new(Snapshot { rev: rev_u64, tree });
+        let (floor, prev_floor, forced, evicted) = {
+            let mut ring = write(&core.ring);
+            let before = ring.forced_evictions();
+            let mut floor = 0u64;
+            for rev_stage in &staged {
+                floor = match rev_stage {
+                    StagedRev::Single(d) => ring.push_at(d.clone(), now),
+                    StagedRev::Batch(ds) => ring.push_batch_at(ds.clone(), now),
+                };
+            }
+            let forced = ring.forced_evictions().saturating_sub(before);
+            let evicted = ring.evicted_bytes();
+
+            // 2. Publish final snapshot atomically with secondary index while
+            //    `ring` stays write-locked (lock order: ring -> index -> current).
+            match &core.index {
+                Some(ix) => {
+                    let mut ix = write(ix);
+                    let mut range_idx = 0usize;
+                    for rev_stage in &staged {
+                        match rev_stage {
+                            StagedRev::Single(d) => {
+                                let slice = w
+                                    .label_ranges
+                                    .get(range_idx)
+                                    .copied()
+                                    .flatten()
+                                    .and_then(|(lo, hi)| w.label_flat.get(lo..hi));
+                                range_idx += 1;
+                                ix.apply_slice(d.key(), d.cur.as_deref(), slice);
+                            }
+                            StagedRev::Batch(ds) => {
+                                for d in ds {
+                                    let slice = w
+                                        .label_ranges
+                                        .get(range_idx)
+                                        .copied()
+                                        .flatten()
+                                        .and_then(|(lo, hi)| w.label_flat.get(lo..hi));
+                                    range_idx += 1;
+                                    ix.apply_slice(d.key(), d.cur.as_deref(), slice);
+                                }
+                            }
+                        }
+                    }
+                    *write(&core.current) = next;
+                }
+                None => *write(&core.current) = next,
+            }
+            let prev_floor = core.floor.swap(floor, Ordering::AcqRel);
+            (floor, prev_floor, forced, evicted)
+        };
+        w.reset_label_scratch();
+
+        if floor > prev_floor {
+            lock(&core.pins).prune_overlay_below(floor);
+            core.note_history_evicted(floor, evicted);
+        }
+        if forced > 0 {
+            report_overflow(Overflow::RingForced {
+                revisions: forced,
+                floor: Revision(floor),
+            });
+        }
+
+        #[cfg(test)]
+        if let Some(hook) = lock(&core.before_fanout).as_ref() {
+            hook();
+        }
+
+        // 3. Fan out all revisions under a single hub lock, then wake once.
+        let mut wakers = std::mem::take(&mut w.wakers);
+        let overflowed = {
+            let mut hub = lock(&core.hub);
+            let mut ov = 0u64;
+            for rev_stage in &staged {
+                ov += match rev_stage {
+                    StagedRev::Single(d) => hub.fanout(d, &mut wakers),
+                    StagedRev::Batch(ds) => hub.fanout_batch(ds, &mut wakers),
+                };
+            }
+            ov
+        };
+        if overflowed > 0 {
+            core.overflows.fetch_add(overflowed, Ordering::Relaxed);
+        }
+        core.rev.store(rev_u64, Ordering::Release);
+        drop(w);
+        self.wake(wakers);
+        Ok(outcomes)
     }
 
     /// Wake outside the writer lock; recycle the buffer if the lock is free.
@@ -1882,15 +2291,33 @@ fn stage_batch_ops(
 }
 
 /// Collect up to `limit` live entries of `prefix` from `lo`, merging the reverse
-/// overlay when reading a historical revision. Returns `(entries, more)`.
+/// overlay when reading a historical revision. Returns `(entries, more, tree_matching)`
+/// where `tree_matching` is the exact count of matching keys in `tree` from `lo`.
 fn scan_page(
     tree: &Tree,
     overlay: Option<&Overlay>,
     prefix: &[u8],
     lo: Bound<&[u8]>,
     limit: usize,
-) -> (Vec<KvEntry>, bool) {
-    let mut out = Vec::new();
+) -> (Vec<KvEntry>, bool, usize) {
+    let hi = tree.rank_prefix_end(prefix);
+    let lo_rank = match lo {
+        Bound::Included(k) => tree.rank(k.max(prefix), false),
+        Bound::Excluded(k) => {
+            if k < prefix {
+                tree.rank(prefix, false)
+            } else {
+                tree.rank(k, true)
+            }
+        }
+        Bound::Unbounded => tree.rank(prefix, false),
+    };
+    let tree_matching = hi.saturating_sub(lo_rank);
+    let est = tree_matching.saturating_add(overlay.map_or(0, Overlay::len));
+    if est == 0 {
+        return (Vec::new(), false, 0);
+    }
+    let mut out = Vec::with_capacity(limit.min(est));
     let mut t = tree
         .range_from(lo)
         .take_while(|e| e.key.starts_with(prefix))
@@ -1902,7 +2329,7 @@ fn scan_page(
         .peekable();
     loop {
         let take_tree = match (t.peek(), o.peek()) {
-            (None, None) => return (out, false),
+            (None, None) => return (out, false, tree_matching),
             (Some(_), None) => Some(true),
             (None, Some(_)) => Some(false),
             (Some(a), Some((b, _))) => match a.key.as_ref().cmp(b.as_ref()) {
@@ -1921,7 +2348,7 @@ fn scan_page(
         };
         if let Some(e) = next {
             if out.len() == limit {
-                return (out, true);
+                return (out, true, tree_matching);
             }
             out.push(KvEntry::clone(e));
         }
@@ -1937,14 +2364,18 @@ fn counted_page(
     lo: Bound<&[u8]>,
     limit: usize,
 ) -> (Vec<KvEntry>, bool, usize) {
-    let (entries, more) = scan_page(tree, overlay, prefix, lo, limit);
+    let (entries, more, tree_matching) = scan_page(tree, overlay, prefix, lo, limit);
     let remaining = if more {
-        count_after(
-            tree,
-            overlay,
-            prefix,
-            entries.last().map(|e| e.key.as_ref()),
-        )
+        if overlay.is_none() {
+            tree_matching.saturating_sub(entries.len())
+        } else {
+            count_after(
+                tree,
+                overlay,
+                prefix,
+                entries.last().map(|e| e.key.as_ref()),
+            )
+        }
     } else {
         0
     };

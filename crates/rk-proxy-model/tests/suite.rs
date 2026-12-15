@@ -1417,4 +1417,194 @@ proptest! {
             prop_assert_eq!(new.services.get(&upd.id), Some(&upd.new));
         }
     }
+
+    #[test]
+    fn incremental_dirty_services_matches_full_compile_and_rollback(
+        old_svcs in proptest::collection::vec(gen_service_strategy(), 0..8),
+        old_eps in proptest::collection::vec(gen_endpoint_strategy(), 0..12),
+        new_svcs in proptest::collection::vec(gen_service_strategy(), 0..8),
+        new_eps in proptest::collection::vec(gen_endpoint_strategy(), 0..12),
+    ) {
+        use std::collections::{BTreeMap, BTreeSet};
+        use rk_proxy_model::{DirtyServiceInput, LABEL_SERVICE_NAME};
+
+        let cfg = ProxyConfig::for_node("node-a");
+        let (raw_svcs_a, slices_a) = materialize_snapshot(&old_svcs, &old_eps);
+        let (raw_svcs_b, slices_b) = materialize_snapshot(&new_svcs, &new_eps);
+
+        // Deduplicate by `(namespace, name)` to match Kubernetes API / informer cache
+        // uniqueness semantics (at most one Service per `(namespace, name)`).
+        fn dedup_svcs(svcs: Vec<Service>) -> Vec<Service> {
+            let mut m = BTreeMap::new();
+            for s in svcs {
+                m.insert((s.metadata.namespace.clone(), s.metadata.name.clone()), s);
+            }
+            m.into_values().collect()
+        }
+        let svcs_a = dedup_svcs(raw_svcs_a);
+        let svcs_b = dedup_svcs(raw_svcs_b);
+
+        let initial = ProxyState::from_snapshot_refs(&cfg, &svcs_a, &slices_a);
+        let full_target = ProxyState::from_snapshot_refs(&cfg, &svcs_b, &slices_b);
+        let full_diff = diff(&initial, &full_target);
+
+        // Compute the exact set of `(namespace, service_name)` keys that differed
+        // between snapshot A and snapshot B (either Service or EndpointSlice changed).
+        fn map_svcs(svcs: &[Service]) -> BTreeMap<(String, String), &Service> {
+            let mut m = BTreeMap::new();
+            for s in svcs {
+                m.insert((s.metadata.namespace.clone(), s.metadata.name.clone()), s);
+            }
+            m
+        }
+        fn map_slices(slices: &[EndpointSlice]) -> BTreeMap<(String, String), Vec<&EndpointSlice>> {
+            let mut m: BTreeMap<(String, String), Vec<&EndpointSlice>> = BTreeMap::new();
+            for sl in slices {
+                if let Some(svc_name) = sl
+                    .metadata
+                    .labels
+                    .as_ref()
+                    .and_then(|l| l.get(LABEL_SERVICE_NAME))
+                    .filter(|s| !s.is_empty())
+                {
+                    m.entry((sl.metadata.namespace.clone(), svc_name.clone()))
+                        .or_default()
+                        .push(sl);
+                }
+            }
+            m
+        }
+
+        let svcs_a_map = map_svcs(&svcs_a);
+        let svcs_b_map = map_svcs(&svcs_b);
+        let slices_a_map = map_slices(&slices_a);
+        let slices_b_map = map_slices(&slices_b);
+
+        let mut all_keys: BTreeSet<(String, String)> = BTreeSet::new();
+        all_keys.extend(svcs_a_map.keys().cloned());
+        all_keys.extend(svcs_b_map.keys().cloned());
+        all_keys.extend(slices_a_map.keys().cloned());
+        all_keys.extend(slices_b_map.keys().cloned());
+
+        let dirty_keys: Vec<(String, String)> = all_keys
+            .into_iter()
+            .filter(|k| {
+                svcs_a_map.get(k) != svcs_b_map.get(k)
+                    || slices_a_map.get(k) != slices_b_map.get(k)
+            })
+            .collect();
+
+        let empty_slices: Vec<&EndpointSlice> = Vec::new();
+        let inputs: Vec<DirtyServiceInput<'_>> = dirty_keys
+            .iter()
+            .map(|k| DirtyServiceInput {
+                namespace: &k.0,
+                name: &k.1,
+                service: svcs_b_map.get(k).copied(),
+                slices: slices_b_map.get(k).map_or(&empty_slices, |v| v).as_slice(),
+            })
+            .collect();
+
+        let mut incremental = initial.clone();
+        let (inc_diff, undo) = incremental.apply_dirty_services(&inputs);
+
+        // Incremental compiled state and diff MUST be bit-for-bit identical to full rebuild!
+        prop_assert_eq!(&incremental, &full_target);
+        prop_assert_eq!(&inc_diff, &full_diff);
+
+        // O(Δ) rollback MUST restore exact pre-update state!
+        undo.rollback(&mut incremental);
+        prop_assert_eq!(&incremental, &initial);
+    }
+}
+
+#[test]
+fn incremental_dirty_services_handles_vip_conflict_promotion_and_shared_hairpin() {
+    use rk_proxy_model::DirtyServiceInput;
+
+    let cfg = ProxyConfig::for_node("node-a");
+
+    let mk_spec = |cluster_ip: &str| ServiceSpec {
+        type_: "ClusterIP".to_owned(),
+        cluster_ip: cluster_ip.to_owned(),
+        external_ips: vec!["198.51.100.5".to_owned()],
+        ports: vec![ServicePort {
+            name: "http".to_owned(),
+            protocol: "TCP".to_owned(),
+            port: 80,
+            ..ServicePort::default()
+        }],
+        ..ServiceSpec::default()
+    };
+
+    // Two services sharing both an externalIP (conflict!) and a backend pod IP (shared hairpin!).
+    let svc_a = make_service("default", "svc-a", mk_spec("10.96.0.10"));
+    let svc_b = make_service("default", "svc-b", mk_spec("10.96.0.11"));
+
+    let ep_port = vec![EndpointPort {
+        name: Some("http".to_owned()),
+        protocol: Some("TCP".to_owned()),
+        port: Some(8080),
+        ..EndpointPort::default()
+    }];
+    let ep_a = make_slice(
+        "default",
+        "svc-a-1",
+        "svc-a",
+        "IPv4",
+        ep_port.clone(),
+        vec![ep_ready("10.244.0.9", Some("node-a"))],
+    );
+    let ep_b = make_slice(
+        "default",
+        "svc-b-1",
+        "svc-b",
+        "IPv4",
+        ep_port,
+        vec![ep_ready("10.244.0.9", Some("node-a"))],
+    );
+
+    // Initial state: svc-a wins the shared externalIP 198.51.100.5 because "svc-a" < "svc-b".
+    let initial = ProxyState::from_snapshots(
+        &cfg,
+        &[svc_a.clone(), svc_b.clone()],
+        &[ep_a.clone(), ep_b.clone()],
+    );
+
+    // Step 1: Delete svc-a -> svc-b MUST be promoted to own 198.51.100.5, while shared
+    // hairpin IP 10.244.0.9 MUST remain in hairpin_v4 because svc-b still references it!
+    let full_after_del_a = ProxyState::from_snapshots(
+        &cfg,
+        std::slice::from_ref(&svc_b),
+        std::slice::from_ref(&ep_b),
+    );
+    let expected_diff_1 = diff(&initial, &full_after_del_a);
+
+    let mut inc = initial.clone();
+    let (inc_diff_1, undo_1) = inc.apply_dirty_services(&[DirtyServiceInput {
+        namespace: "default",
+        name: "svc-a",
+        service: None,
+        slices: &[],
+    }]);
+    assert_eq!(inc, full_after_del_a);
+    assert_eq!(inc_diff_1, expected_diff_1);
+    assert!(inc.hairpin_v4.contains(&Ipv4Addr::new(10, 244, 0, 9)));
+
+    // Step 2: Re-add svc-a -> svc-a MUST preempt svc-b on 198.51.100.5!
+    let expected_diff_2 = diff(&full_after_del_a, &initial);
+    let (inc_diff_2, undo_2) = inc.apply_dirty_services(&[DirtyServiceInput {
+        namespace: "default",
+        name: "svc-a",
+        service: Some(&svc_a),
+        slices: &[&ep_a],
+    }]);
+    assert_eq!(inc, initial);
+    assert_eq!(inc_diff_2, expected_diff_2);
+
+    // Verify rollback of both steps.
+    undo_2.rollback(&mut inc);
+    assert_eq!(inc, full_after_del_a);
+    undo_1.rollback(&mut inc);
+    assert_eq!(inc, initial);
 }

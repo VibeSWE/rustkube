@@ -143,6 +143,8 @@ pub fn resolve_port(port: &IntOrString, c: &v1::Container) -> Option<u16> {
 pub const MAX_HTTP_REQUESTS: usize = 10;
 /// Maximum response head the probe reads.
 const MAX_HEAD: usize = 8 * 1024;
+/// Maximum HTTP/1.1 response body drained to keep a probe socket reusable.
+const MAX_KEEPALIVE_DRAIN: usize = 64 * 1024;
 
 /// An `http(s)://host:port/path` probe target.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -259,12 +261,18 @@ pub struct HttpResponse {
     pub location: Option<String>,
 }
 
-fn build_request(url: &ProbeUrl, headers: &[v1::HTTPHeader]) -> String {
+fn build_request_with_connection(
+    url: &ProbeUrl,
+    headers: &[v1::HTTPHeader],
+    keep_alive: bool,
+) -> (String, bool) {
     let path = if url.path.is_empty() { "/" } else { &url.path };
     let mut req = format!("GET {path} HTTP/1.1\r\n");
     let mut has_host = false;
     let mut has_ua = false;
     let mut has_accept = false;
+    let mut has_connection = false;
+    let mut allow_keep_alive = keep_alive;
     for h in headers {
         let lname = h.name.to_ascii_lowercase();
         if h.name.contains(['\r', '\n', ':']) || h.value.contains(['\r', '\n']) {
@@ -273,6 +281,15 @@ fn build_request(url: &ProbeUrl, headers: &[v1::HTTPHeader]) -> String {
         has_host |= lname == "host";
         has_ua |= lname == "user-agent";
         has_accept |= lname == "accept";
+        if lname == "connection" {
+            has_connection = true;
+            if h.value
+                .split(',')
+                .any(|t| t.trim().eq_ignore_ascii_case("close"))
+            {
+                allow_keep_alive = false;
+            }
+        }
         req.push_str(&h.name);
         req.push_str(": ");
         req.push_str(&h.value);
@@ -289,8 +306,201 @@ fn build_request(url: &ProbeUrl, headers: &[v1::HTTPHeader]) -> String {
     if !has_accept {
         req.push_str("Accept: */*\r\n");
     }
-    req.push_str("Connection: close\r\n\r\n");
-    req
+    if !has_connection {
+        if keep_alive {
+            req.push_str("Connection: keep-alive\r\n");
+        } else {
+            req.push_str("Connection: close\r\n");
+        }
+    }
+    req.push_str("\r\n");
+    (req, allow_keep_alive)
+}
+
+fn build_request(url: &ProbeUrl, headers: &[v1::HTTPHeader]) -> String {
+    build_request_with_connection(url, headers, false).0
+}
+
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
+async fn exchange_bytes<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    req_bytes: &[u8],
+    allow_keep_alive: bool,
+    buf: &mut Vec<u8>,
+) -> Result<(HttpResponse, bool), String> {
+    s.write_all(req_bytes)
+        .await
+        .map_err(|e| format!("write: {e}"))?;
+    s.flush().await.map_err(|e| format!("write: {e}"))?;
+    buf.clear();
+    let mut chunk = [0u8; 1024];
+    let mut info_responses = 0u8;
+    let (
+        proto,
+        code,
+        head_end,
+        location,
+        conn_close,
+        has_transfer_encoding,
+        content_length,
+        content_length_invalid,
+    ) = loop {
+        let mut head_end = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+        while head_end.is_none() && buf.len() < MAX_HEAD {
+            let want = (MAX_HEAD - buf.len()).min(chunk.len());
+            let Some(slot) = chunk.get_mut(..want) else {
+                break;
+            };
+            let k = s.read(slot).await.map_err(|e| format!("read: {e}"))?;
+            if k == 0 {
+                break;
+            }
+            if let Some(read) = slot.get(..k) {
+                buf.extend_from_slice(read);
+            }
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                head_end = Some(pos + 4);
+                break;
+            }
+        }
+        let head_slice = match head_end {
+            Some(end) => buf.get(..end).unwrap_or(buf.as_slice()),
+            None => buf.as_slice(),
+        };
+        let head = String::from_utf8_lossy(head_slice);
+        let mut lines = head.split("\r\n");
+        let line = lines.next().unwrap_or("");
+        let mut parts = line.split_whitespace();
+        let proto = parts.next().unwrap_or("").to_owned();
+        if !proto.starts_with("HTTP/1.") {
+            return Err(format!("malformed HTTP response {line:?}"));
+        }
+        let code = parts
+            .next()
+            .and_then(|c| c.parse::<u16>().ok())
+            .ok_or_else(|| format!("malformed HTTP status line {line:?}"))?;
+
+        // RFC 9110 §15.2: skip interim 1xx informational responses (e.g. 100
+        // Continue, 102 Processing, 103 Early Hints) and read the final response
+        // so the next keep-alive probe never consumes this request's final response.
+        if (100..200).contains(&code) && code != 101 {
+            if let Some(end) = head_end {
+                if info_responses < 8 {
+                    info_responses += 1;
+                    buf.drain(..end);
+                    continue;
+                }
+            }
+            // Too many or incomplete 1xx headers: do not reuse socket.
+            return Ok((
+                HttpResponse {
+                    code,
+                    location: None,
+                },
+                false,
+            ));
+        }
+
+        let mut location = None;
+        let mut conn_close = false;
+        let mut has_transfer_encoding = false;
+        let mut content_length: Option<usize> = None;
+        let mut content_length_invalid = false;
+        for l in lines.take_while(|l| !l.is_empty()) {
+            let Some((k, v)) = l.split_once(':') else {
+                continue;
+            };
+            let k = k.trim();
+            let v = v.trim();
+            if k.eq_ignore_ascii_case("location") && location.is_none() {
+                location = Some(v.to_owned());
+            } else if k.eq_ignore_ascii_case("connection") {
+                if v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")) {
+                    conn_close = true;
+                }
+            } else if k.eq_ignore_ascii_case("transfer-encoding") {
+                has_transfer_encoding = true;
+            } else if k.eq_ignore_ascii_case("content-length") {
+                // RFC 9112 §6.3: reject invalid or conflicting Content-Length
+                // values for connection reuse.
+                for part in v.split(',') {
+                    match part.trim().parse::<usize>() {
+                        Ok(n) => {
+                            if let Some(prev) = content_length {
+                                if prev != n {
+                                    content_length_invalid = true;
+                                }
+                            } else {
+                                content_length = Some(n);
+                            }
+                        }
+                        Err(_) => {
+                            content_length_invalid = true;
+                        }
+                    }
+                }
+            }
+        }
+        break (
+            proto,
+            code,
+            head_end,
+            location,
+            conn_close,
+            has_transfer_encoding,
+            content_length,
+            content_length_invalid,
+        );
+    };
+
+    if head_end.is_none() {
+        return Err("incomplete HTTP response headers".to_owned());
+    }
+    if content_length_invalid {
+        return Err("conflicting or invalid Content-Length header".to_owned());
+    }
+
+    let mut reusable = false;
+    if allow_keep_alive
+        && proto == "HTTP/1.1"
+        && !conn_close
+        && !has_transfer_encoding
+        && !(100..200).contains(&code)
+    {
+        let body_len = if matches!(code, 204 | 304) {
+            Some(0)
+        } else {
+            content_length.filter(|&n| n <= MAX_KEEPALIVE_DRAIN)
+        };
+        if let (Some(end), Some(expected_body)) = (head_end, body_len) {
+            let already = buf.len().saturating_sub(end);
+            if already == expected_body {
+                reusable = true;
+            } else if already < expected_body {
+                let mut remaining = expected_body - already;
+                let mut drain_ok = true;
+                while remaining > 0 {
+                    let want = remaining.min(chunk.len());
+                    let Some(slot) = chunk.get_mut(..want) else {
+                        drain_ok = false;
+                        break;
+                    };
+                    match s.read(slot).await {
+                        Ok(0) | Err(_) => {
+                            drain_ok = false;
+                            break;
+                        }
+                        Ok(k) => {
+                            remaining = remaining.saturating_sub(k);
+                        }
+                    }
+                }
+                reusable = drain_ok;
+            }
+        }
+    }
+
+    Ok((HttpResponse { code, location }, reusable))
 }
 
 async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
@@ -299,46 +509,10 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     headers: &[v1::HTTPHeader],
     buf: &mut Vec<u8>,
 ) -> Result<HttpResponse, String> {
-    s.write_all(build_request(url, headers).as_bytes())
+    let req = build_request(url, headers);
+    exchange_bytes(s, req.as_bytes(), false, buf)
         .await
-        .map_err(|e| format!("write: {e}"))?;
-    s.flush().await.map_err(|e| format!("write: {e}"))?;
-    buf.clear();
-    let mut chunk = [0u8; 1024];
-    while buf.len() < MAX_HEAD {
-        let want = (MAX_HEAD - buf.len()).min(chunk.len());
-        let Some(slot) = chunk.get_mut(..want) else {
-            break;
-        };
-        let k = s.read(slot).await.map_err(|e| format!("read: {e}"))?;
-        if k == 0 {
-            break;
-        }
-        if let Some(read) = slot.get(..k) {
-            buf.extend_from_slice(read);
-        }
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
-        }
-    }
-    let head = String::from_utf8_lossy(buf);
-    let mut lines = head.split("\r\n");
-    let line = lines.next().unwrap_or("");
-    let mut parts = line.split_whitespace();
-    let proto = parts.next().unwrap_or("");
-    if !proto.starts_with("HTTP/1.") {
-        return Err(format!("malformed HTTP response {line:?}"));
-    }
-    let code = parts
-        .next()
-        .and_then(|c| c.parse::<u16>().ok())
-        .ok_or_else(|| format!("malformed HTTP status line {line:?}"))?;
-    let location = lines
-        .take_while(|l| !l.is_empty())
-        .filter_map(|l| l.split_once(':'))
-        .find(|(k, _)| k.trim().eq_ignore_ascii_case("location"))
-        .map(|(_, v)| v.trim().to_owned());
-    Ok(HttpResponse { code, location })
+        .map(|(r, _)| r)
 }
 
 /// `InsecureSkipVerify`: upstream HTTPS probes never verify the serving
@@ -397,15 +571,51 @@ fn tls_config() -> Result<Arc<ClientConfig>, String> {
         // ADR-020: the single `ring` crypto backend (as in `rustkube-oci`).
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let cfg = ClientConfig::builder_with_provider(Arc::clone(&provider))
+        let mut cfg = ClientConfig::builder_with_provider(Arc::clone(&provider))
             .with_safe_default_protocol_versions()
             .map_err(|e| format!("tls config: {e}"))?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(SkipVerify(provider)))
             .with_no_client_auth();
+        cfg.resumption = rustls::client::Resumption::in_memory_sessions(256);
         Ok(Arc::new(cfg))
     })
     .clone()
+}
+
+enum HttpProbeConn {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl HttpProbeConn {
+    async fn dial(url: &ProbeUrl) -> Result<Self, String> {
+        let tcp = TcpStream::connect((url.host.as_str(), url.port))
+            .await
+            .map_err(|e| format!("dial tcp {}: {e}", url.authority()))?;
+        drop(tcp.set_nodelay(true));
+        if !url.https {
+            return Ok(Self::Plain(tcp));
+        }
+        let name = ServerName::try_from(url.host.clone()).map_err(|e| format!("tls: {e}"))?;
+        let tls = tokio_rustls::TlsConnector::from(tls_config()?)
+            .connect(name, tcp)
+            .await
+            .map_err(|e| format!("tls: {e}"))?;
+        Ok(Self::Tls(Box::new(tls)))
+    }
+
+    async fn exchange(
+        &mut self,
+        req_bytes: &[u8],
+        allow_keep_alive: bool,
+        buf: &mut Vec<u8>,
+    ) -> Result<(HttpResponse, bool), String> {
+        match self {
+            Self::Plain(s) => exchange_bytes(s, req_bytes, allow_keep_alive, buf).await,
+            Self::Tls(s) => exchange_bytes(&mut **s, req_bytes, allow_keep_alive, buf).await,
+        }
+    }
 }
 
 async fn http_get_with_buf(
@@ -499,6 +709,100 @@ fn build_http_url(
         port,
         path,
     })
+}
+
+async fn http_get_cached_following(
+    url: &ProbeUrl,
+    headers: &[v1::HTTPHeader],
+    req_bytes: &[u8],
+    allow_keep_alive: bool,
+    buf: &mut Vec<u8>,
+    cached_conn: &mut Option<HttpProbeConn>,
+) -> Result<u16, String> {
+    // First hop: reuse cached keep-alive connection when available, retrying
+    // cleanly once on a fresh dial if the idle socket was closed by the server.
+    let first = if let Some(mut conn) = cached_conn.take() {
+        match conn.exchange(req_bytes, allow_keep_alive, buf).await {
+            Ok((r, reusable)) => {
+                if reusable {
+                    *cached_conn = Some(conn);
+                }
+                r
+            }
+            Err(_) => {
+                let mut fresh = HttpProbeConn::dial(url).await?;
+                let (r, reusable) = fresh.exchange(req_bytes, allow_keep_alive, buf).await?;
+                if reusable {
+                    *cached_conn = Some(fresh);
+                }
+                r
+            }
+        }
+    } else {
+        let mut fresh = HttpProbeConn::dial(url).await?;
+        let (r, reusable) = fresh.exchange(req_bytes, allow_keep_alive, buf).await?;
+        if reusable {
+            *cached_conn = Some(fresh);
+        }
+        r
+    };
+
+    if !(300..400).contains(&first.code) {
+        return Ok(first.code);
+    }
+    let origin = url.host.as_str();
+    let Some(mut next_url) = first.location.as_deref().and_then(|l| url.join(l)) else {
+        return Ok(first.code);
+    };
+    if !next_url.host.eq_ignore_ascii_case(origin) {
+        return Ok(first.code);
+    }
+    // Follow remaining redirects (up to MAX_HTTP_REQUESTS total requests).
+    let mut requests = 1usize;
+    loop {
+        if requests >= MAX_HTTP_REQUESTS {
+            return Err("stopped after 10 redirects".to_owned());
+        }
+        requests += 1;
+        let r = http_get_with_buf(&next_url, headers, buf).await?;
+        if !(300..400).contains(&r.code) {
+            return Ok(r.code);
+        }
+        let Some(next) = r.location.as_deref().and_then(|l| next_url.join(l)) else {
+            return Ok(r.code);
+        };
+        if !next.host.eq_ignore_ascii_case(origin) {
+            return Ok(r.code);
+        }
+        next_url = next;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_http_cached(
+    url: &ProbeUrl,
+    headers: &[v1::HTTPHeader],
+    req_bytes: &[u8],
+    allow_keep_alive: bool,
+    shown: &str,
+    timeout: Duration,
+    buf: &mut Vec<u8>,
+    cached_conn: &mut Option<HttpProbeConn>,
+) -> HandlerOutcome {
+    match tokio::time::timeout(
+        timeout,
+        http_get_cached_following(url, headers, req_bytes, allow_keep_alive, buf, cached_conn),
+    )
+    .await
+    {
+        Err(_) => {
+            *cached_conn = None;
+            HandlerOutcome::fail(format!("Get \"{shown}\": context deadline exceeded"))
+        }
+        Ok(Err(e)) => HandlerOutcome::fail(format!("Get \"{shown}\": {e}")),
+        Ok(Ok(code)) if (200..400).contains(&code) => HandlerOutcome::ok(),
+        Ok(Ok(code)) => HandlerOutcome::fail(format!("HTTP probe failed with statuscode: {code}")),
+    }
 }
 
 async fn run_http_url(
@@ -649,11 +953,53 @@ fn grpc_status_of(h: &http::HeaderMap) -> Option<(String, String)> {
     Some((code, msg))
 }
 
-async fn grpc_call(
+enum GrpcCallErr {
+    /// Connection / HTTP2 transport failure (stale or reset connection).
+    Transport(String),
+    /// Application / gRPC protocol failure over a healthy HTTP2 connection.
+    Rpc(String),
+}
+
+impl GrpcCallErr {
+    fn into_message(self) -> String {
+        match self {
+            Self::Transport(m) | Self::Rpc(m) => m,
+        }
+    }
+}
+
+struct GrpcProbeConn {
+    client: h2::client::SendRequest<Bytes>,
+    driver: JoinHandle<()>,
+}
+
+impl Drop for GrpcProbeConn {
+    fn drop(&mut self) {
+        self.driver.abort();
+    }
+}
+
+impl GrpcProbeConn {
+    async fn connect(host: &str, port: u16, authority: &str) -> Result<Self, String> {
+        let tcp = TcpStream::connect((host, port))
+            .await
+            .map_err(|e| format!("failed to connect service {authority:?}: {e}"))?;
+        drop(tcp.set_nodelay(true));
+        let (client, conn) = h2::client::handshake(tcp)
+            .await
+            .map_err(|e| format!("failed to connect service {authority:?}: {e}"))?;
+        let driver = tokio::spawn(async move {
+            drop(conn.await);
+        });
+        Ok(Self { client, driver })
+    }
+}
+
+async fn grpc_call_with_body(
     client: h2::client::SendRequest<Bytes>,
     authority: &str,
-    service: &str,
-) -> Result<u64, String> {
+    body_bytes: Bytes,
+) -> Result<u64, GrpcCallErr> {
     let req = http::Request::builder()
         .method("POST")
         .uri(format!("http://{authority}/grpc.health.v1.Health/Check"))
@@ -661,33 +1007,48 @@ async fn grpc_call(
         .header("te", "trailers")
         .header("user-agent", "kube-probe/1.33")
         .body(())
-        .map_err(|e| e.to_string())?;
-    let mut client = client.ready().await.map_err(|e| e.to_string())?;
-    let (resp, mut stream) = client.send_request(req, false).map_err(|e| e.to_string())?;
+        .map_err(|e| GrpcCallErr::Rpc(e.to_string()))?;
+    let mut client = client
+        .ready()
+        .await
+        .map_err(|e| GrpcCallErr::Transport(e.to_string()))?;
+    let (resp, mut stream) = client
+        .send_request(req, false)
+        .map_err(|e| GrpcCallErr::Transport(e.to_string()))?;
     stream
-        .send_data(Bytes::from(grpc_health_request(service)), true)
-        .map_err(|e| e.to_string())?;
-    let resp = resp.await.map_err(|e| e.to_string())?;
+        .send_data(body_bytes, true)
+        .map_err(|e| GrpcCallErr::Transport(e.to_string()))?;
+    let resp = resp
+        .await
+        .map_err(|e| GrpcCallErr::Transport(e.to_string()))?;
     if resp.status() != http::StatusCode::OK {
-        return Err(format!("unexpected HTTP status {}", resp.status()));
+        return Err(GrpcCallErr::Rpc(format!(
+            "unexpected HTTP status {}",
+            resp.status()
+        )));
     }
     let head_status = grpc_status_of(resp.headers());
     if let Some((code, msg)) = head_status.as_ref().filter(|(c, _)| c != "0") {
-        return Err(format!("rpc error: code = {code} desc = {msg}"));
+        return Err(GrpcCallErr::Rpc(format!(
+            "rpc error: code = {code} desc = {msg}"
+        )));
     }
     let mut body = resp.into_body();
     let mut buf = Vec::new();
     let mut data_frames = 0usize;
     while let Some(chunk) = body.data().await {
-        let chunk = chunk.map_err(|e| e.to_string())?;
+        let chunk = chunk.map_err(|e| GrpcCallErr::Transport(e.to_string()))?;
         data_frames = data_frames.saturating_add(1);
         let _released = body.flow_control().release_capacity(chunk.len()).is_err();
         buf.extend_from_slice(&chunk);
         if buf.len() > MAX_HEAD {
-            return Err("health response too large".to_owned());
+            return Err(GrpcCallErr::Rpc("health response too large".to_owned()));
         }
     }
-    let trailers = body.trailers().await.map_err(|e| e.to_string())?;
+    let trailers = body
+        .trailers()
+        .await
+        .map_err(|e| GrpcCallErr::Transport(e.to_string()))?;
     // The RPC only completed if a final `grpc-status` arrived. Per gRPC over
     // HTTP/2, only a *Trailers-Only* response (zero DATA frames) may carry
     // it in the initial HEADERS; once any message was received it MUST come
@@ -700,9 +1061,97 @@ async fn grpc_call(
         trailer_status
     };
     match status {
-        None => Err("rpc error: stream ended without grpc-status".to_owned()),
-        Some((code, msg)) if code != "0" => Err(format!("rpc error: code = {code} desc = {msg}")),
-        Some(_) => grpc_health_decode(&buf),
+        None => Err(GrpcCallErr::Rpc(
+            "rpc error: stream ended without grpc-status".to_owned(),
+        )),
+        Some((code, msg)) if code != "0" => Err(GrpcCallErr::Rpc(format!(
+            "rpc error: code = {code} desc = {msg}"
+        ))),
+        Some(_) => grpc_health_decode(&buf).map_err(GrpcCallErr::Rpc),
+    }
+}
+
+async fn grpc_call(
+    client: h2::client::SendRequest<Bytes>,
+    authority: &str,
+    service: &str,
+) -> Result<u64, String> {
+    grpc_call_with_body(client, authority, Bytes::from(grpc_health_request(service)))
+        .await
+        .map_err(GrpcCallErr::into_message)
+}
+
+async fn grpc_health_check_cached(
+    host: &str,
+    port: u16,
+    authority: &str,
+    body_bytes: &Bytes,
+    cached_conn: &mut Option<GrpcProbeConn>,
+) -> Result<u64, String> {
+    if let Some(conn) = cached_conn.take() {
+        if !conn.driver.is_finished() {
+            match grpc_call_with_body(conn.client.clone(), authority, body_bytes.clone()).await {
+                Ok(status) => {
+                    *cached_conn = Some(conn);
+                    return Ok(status);
+                }
+                Err(GrpcCallErr::Rpc(msg)) => {
+                    if !conn.driver.is_finished() {
+                        *cached_conn = Some(conn);
+                    }
+                    return Err(msg);
+                }
+                Err(GrpcCallErr::Transport(_)) => {
+                    // Stale / GOAWAY / closed h2 connection: drop (aborts driver)
+                    // and reconnect cleanly below.
+                    drop(conn);
+                }
+            }
+        }
+    }
+    let conn = GrpcProbeConn::connect(host, port, authority).await?;
+    match grpc_call_with_body(conn.client.clone(), authority, body_bytes.clone()).await {
+        Ok(status) => {
+            *cached_conn = Some(conn);
+            Ok(status)
+        }
+        Err(GrpcCallErr::Rpc(msg)) => {
+            if !conn.driver.is_finished() {
+                *cached_conn = Some(conn);
+            }
+            Err(msg)
+        }
+        Err(GrpcCallErr::Transport(msg)) => Err(msg),
+    }
+}
+
+async fn run_grpc_cached(
+    host: &str,
+    port: u16,
+    authority: &str,
+    body_bytes: &Bytes,
+    timeout: Duration,
+    cached_conn: &mut Option<GrpcProbeConn>,
+) -> HandlerOutcome {
+    match tokio::time::timeout(
+        timeout,
+        grpc_health_check_cached(host, port, authority, body_bytes, cached_conn),
+    )
+    .await
+    {
+        Err(_) => {
+            *cached_conn = None;
+            HandlerOutcome::fail(format!(
+                "timeout: health rpc did not complete within {}s",
+                timeout.as_secs()
+            ))
+        }
+        Ok(Err(e)) => HandlerOutcome::fail(e),
+        Ok(Ok(1)) => HandlerOutcome::ok(),
+        Ok(Ok(v)) => HandlerOutcome::fail(format!(
+            "service unhealthy (responded with {:?})",
+            serving_status_name(v)
+        )),
     }
 }
 
@@ -897,13 +1346,25 @@ fn slot_mut(slots: &mut ProbeSlots, kind: ProbeKind) -> &mut Option<ProbeState> 
     }
 }
 
-/// Pre-resolved probe action (named container ports resolved once at
-/// [`ProbeManager::start`], so probe workers never retain a full `v1::Container`).
+/// Per-probe-worker reusable connection and buffer state (never shared across pods).
+#[derive(Default)]
+struct ProbeConnState {
+    http_buf: Vec<u8>,
+    http_conn: Option<HttpProbeConn>,
+    grpc_conn: Option<GrpcProbeConn>,
+}
+
+/// Pre-resolved probe action (named container ports and static request bytes
+/// resolved once at [`ProbeManager::start`], so probe workers never retain a
+/// full `v1::Container` or re-format request headers on every tick).
 enum ResolvedHandler {
     Exec(Vec<String>),
     Http {
         url: ProbeUrl,
         headers: Vec<v1::HTTPHeader>,
+        request_bytes: Bytes,
+        allow_keep_alive: bool,
+        shown_url: Arc<str>,
     },
     Tcp {
         host: String,
@@ -912,7 +1373,8 @@ enum ResolvedHandler {
     Grpc {
         host: String,
         port: u16,
-        service: String,
+        authority: Arc<str>,
+        request_body: Bytes,
     },
     Invalid(String),
 }
@@ -923,10 +1385,18 @@ impl ResolvedHandler {
             Self::Exec(e.command.clone())
         } else if let Some(h) = &p.http_get {
             match build_http_url(h, c, default_host) {
-                Ok(url) => Self::Http {
-                    url,
-                    headers: h.http_headers.clone(),
-                },
+                Ok(url) => {
+                    let (req_str, allow_keep_alive) =
+                        build_request_with_connection(&url, &h.http_headers, true);
+                    let shown_url: Arc<str> = Arc::from(url.to_string());
+                    Self::Http {
+                        url,
+                        headers: h.http_headers.clone(),
+                        request_bytes: Bytes::from(req_str),
+                        allow_keep_alive,
+                        shown_url,
+                    }
+                }
                 Err(msg) => Self::Invalid(msg),
             }
         } else if let Some(t) = &p.tcp_socket {
@@ -944,11 +1414,23 @@ impl ResolvedHandler {
             }
         } else if let Some(g) = &p.grpc {
             match u16::try_from(g.port).ok().filter(|p| *p > 0) {
-                Some(port) => Self::Grpc {
-                    host: default_host.to_owned(),
-                    port,
-                    service: g.service.clone().unwrap_or_default(),
-                },
+                Some(port) => {
+                    let url = ProbeUrl {
+                        https: false,
+                        host: default_host.to_owned(),
+                        port,
+                        path: String::new(),
+                    };
+                    let authority: Arc<str> = Arc::from(url.authority());
+                    let service = g.service.as_deref().unwrap_or("");
+                    let request_body = Bytes::from(grpc_health_request(service));
+                    Self::Grpc {
+                        host: default_host.to_owned(),
+                        port,
+                        authority,
+                        request_body,
+                    }
+                }
                 None => Self::Invalid(format!("invalid port {}", g.port)),
             }
         } else {
@@ -961,19 +1443,46 @@ impl ResolvedHandler {
         rt: &R,
         cid: &str,
         timeout: Duration,
-        http_buf: &mut Vec<u8>,
+        state: &mut ProbeConnState,
     ) -> HandlerOutcome {
         match self {
             Self::Exec(cmd) => run_exec(rt, cid, cmd, timeout).await,
-            Self::Http { url, headers } => {
-                run_http_url(url.clone(), headers, timeout, http_buf).await
+            Self::Http {
+                url,
+                headers,
+                request_bytes,
+                allow_keep_alive,
+                shown_url,
+            } => {
+                run_http_cached(
+                    url,
+                    headers,
+                    request_bytes,
+                    *allow_keep_alive,
+                    shown_url,
+                    timeout,
+                    &mut state.http_buf,
+                    &mut state.http_conn,
+                )
+                .await
             }
             Self::Tcp { host, port } => run_tcp_resolved(host, *port, timeout).await,
             Self::Grpc {
                 host,
                 port,
-                service,
-            } => run_grpc_resolved(host, *port, service, timeout).await,
+                authority,
+                request_body,
+            } => {
+                run_grpc_cached(
+                    host,
+                    *port,
+                    authority,
+                    request_body,
+                    timeout,
+                    &mut state.grpc_conn,
+                )
+                .await
+            }
             Self::Invalid(msg) => HandlerOutcome::fail(msg.clone()),
         }
     }
@@ -1276,7 +1785,7 @@ impl<R: PodRuntime> Worker<R> {
             tokio::time::sleep(delay).await;
         }
         let (mut succ, mut fail) = (0u32, 0u32);
-        let mut http_buf: Vec<u8> = Vec::new();
+        let mut conn_state = ProbeConnState::default();
         // Only accelerate initial readiness. Once Ready, even an application
         // that repeatedly loses readiness keeps its configured probe cadence.
         let mut retries = (self.kind == ProbeKind::Readiness && !self.target.seed_ready)
@@ -1305,11 +1814,11 @@ impl<R: PodRuntime> Worker<R> {
                         &*self.rt,
                         &self.target.container_id,
                         timing.timeout,
-                        &mut http_buf,
+                        &mut conn_state,
                     )
                     .await;
-                if http_buf.capacity() > MAX_HEAD {
-                    http_buf = Vec::new();
+                if conn_state.http_buf.capacity() > MAX_HEAD {
+                    conn_state.http_buf = Vec::new();
                 }
                 if out.ok {
                     succ = succ.saturating_add(1);
@@ -1449,5 +1958,175 @@ mod tests {
         assert_eq!(grpc_health_status(&[0, 0, 0]), None);
         assert_eq!(grpc_health_status(&[0, 0, 0, 0, 1, 0x0d]), None);
         assert_eq!(serving_status_name(2), "NOT_SERVING");
+    }
+
+    #[tokio::test]
+    async fn http_probe_reuses_keep_alive_connection_and_retries_stale_socket() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let drop_next = Arc::new(AtomicBool::new(false));
+        let accepts_srv = Arc::clone(&accepts);
+        let drop_srv = Arc::clone(&drop_next);
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let drop_flag = Arc::clone(&drop_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        if drop_flag.swap(false, Ordering::SeqCst) {
+                            // Simulate server closing an idle keep-alive socket on write.
+                            break;
+                        }
+                        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+                        if stream.write_all(resp).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let url = ProbeUrl {
+            https: false,
+            host: "127.0.0.1".to_owned(),
+            port: addr.port(),
+            path: "/healthz".to_owned(),
+        };
+        let (req_str, allow_ka) = build_request_with_connection(&url, &[], true);
+        let req_bytes = Bytes::from(req_str);
+        let shown = url.to_string();
+        let mut buf = Vec::new();
+        let mut cached = None;
+
+        for _ in 0..3 {
+            let out = run_http_cached(
+                &url,
+                &[],
+                &req_bytes,
+                allow_ka,
+                &shown,
+                Duration::from_secs(2),
+                &mut buf,
+                &mut cached,
+            )
+            .await;
+            assert!(out.ok, "{out:?}");
+        }
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "3 probes should reuse 1 keep-alive TCP connection"
+        );
+        assert!(cached.is_some());
+
+        // Next request hits a dropped server socket and must transparently retry once.
+        drop_next.store(true, Ordering::SeqCst);
+        let out = run_http_cached(
+            &url,
+            &[],
+            &req_bytes,
+            allow_ka,
+            &shown,
+            Duration::from_secs(2),
+            &mut buf,
+            &mut cached,
+        )
+        .await;
+        assert!(out.ok, "stale socket retry must succeed: {out:?}");
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn grpc_probe_reuses_persistent_h2_connection_and_reconnects_on_close() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let close_after_next = Arc::new(AtomicBool::new(false));
+        let accepts_srv = Arc::clone(&accepts);
+        let close_srv = Arc::clone(&close_after_next);
+
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let close_flag = Arc::clone(&close_srv);
+                tokio::spawn(async move {
+                    let Ok(mut conn) = h2::server::handshake(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok((_req, mut respond))) = conn.accept().await {
+                        if close_flag.swap(false, Ordering::SeqCst) {
+                            drop(respond);
+                            break;
+                        }
+                        let resp = http::Response::builder()
+                            .status(http::StatusCode::OK)
+                            .header("content-type", "application/grpc")
+                            .body(())
+                            .expect("resp");
+                        let Ok(mut send) = respond.send_response(resp, false) else {
+                            break;
+                        };
+                        let payload = Bytes::from_static(&[0, 0, 0, 0, 2, 0x08, 1]);
+                        if send.send_data(payload, false).is_err() {
+                            break;
+                        }
+                        let mut trailers = http::HeaderMap::new();
+                        trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                        drop(send.send_trailers(trailers));
+                    }
+                });
+            }
+        });
+
+        let authority = format!("127.0.0.1:{}", addr.port());
+        let body = Bytes::from(grpc_health_request(""));
+        let mut cached = None;
+
+        for _ in 0..3 {
+            let out = run_grpc_cached(
+                "127.0.0.1",
+                addr.port(),
+                &authority,
+                &body,
+                Duration::from_secs(2),
+                &mut cached,
+            )
+            .await;
+            assert!(out.ok, "{out:?}");
+        }
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "3 gRPC probes should reuse 1 persistent h2 connection"
+        );
+
+        // Server drops the h2 connection; probe must reconnect cleanly and succeed.
+        close_after_next.store(true, Ordering::SeqCst);
+        let out = run_grpc_cached(
+            "127.0.0.1",
+            addr.port(),
+            &authority,
+            &body,
+            Duration::from_secs(2),
+            &mut cached,
+        )
+        .await;
+        assert!(out.ok, "gRPC reconnect must succeed: {out:?}");
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+        drop(cached);
+        srv.abort();
     }
 }

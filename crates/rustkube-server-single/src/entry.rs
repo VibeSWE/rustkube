@@ -621,10 +621,14 @@ fn install_heap_trim_hook() {
     let _first = rk_apiserver::openapi::set_post_render_hook(crate::heap_trim::trim_heap);
 }
 
+/// Maximum blocking worker threads for synchronous OCI/volume/WAL operations
+/// (matches the standalone agent to avoid `spawn_blocking` starvation).
+const MAX_BLOCKING_THREADS: usize = 32;
+
 fn build_runtime(workers: usize) -> Result<tokio::runtime::Runtime, ExitCode> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
-        .max_blocking_threads(16)
+        .max_blocking_threads(MAX_BLOCKING_THREADS)
         .thread_stack_size(WORKER_THREAD_STACK_SIZE)
         .enable_all()
         .build()
@@ -634,9 +638,9 @@ fn build_runtime(workers: usize) -> Result<tokio::runtime::Runtime, ExitCode> {
         })
 }
 
-/// Tokio worker thread stack size (8 MiB): provides ample headroom for deep
-/// unoptimised debug async chains (kubelet status writes over loopback and
-/// HTTP/1.1 workload writes) as well as release admission/webhook stacks.
+/// Tokio worker thread stack size (8 MiB): Linux demand-pages anonymous stacks
+/// so unused virtual pages consume zero RSS while keeping deep admission,
+/// webhook, and kubelet futures safe against stack overflow.
 const WORKER_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
 
 /// Parses `args` (config file applied) into the command and its output

@@ -4458,3 +4458,83 @@ async fn storeless_reflector_delivers_exact_events_and_relist_tombstones_without
     run_task.await.unwrap().expect("clean shutdown");
     drop(w2_tx);
 }
+
+#[tokio::test]
+async fn namespace_len_and_relist_skips_index_extraction_for_retained_items() {
+    let mock = MockClient::new();
+    let mut p1 = TestPod::new("ns-a", "p1", "10");
+    p1.meta.uid = "uid-1".to_owned();
+    p1.node_name = Some("node-1".to_owned());
+    p1.seed_into(&mock);
+
+    let mut p2 = TestPod::new("ns-a", "p2", "11");
+    p2.meta.uid = "uid-2".to_owned();
+    p2.node_name = Some("node-1".to_owned());
+    p2.seed_into(&mock);
+
+    let mut p3 = TestPod::new("ns-b", "p3", "12");
+    p3.meta.uid = "uid-3".to_owned();
+    p3.node_name = Some("node-2".to_owned());
+    p3.seed_into(&mock);
+
+    let (w1_tx, w1_rx) = MockWatchStream::pair();
+    let (_w2_tx, w2_rx) = MockWatchStream::pair();
+    mock.enqueue_watch(w1_rx);
+    mock.enqueue_watch(w2_rx);
+
+    let extract_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let extract_calls_ref = Arc::clone(&extract_calls);
+    let (cfg, _clock) = fast_config();
+    let informer = SharedIndexInformer::<TestPod>::new(cfg).expect("informer");
+    informer
+        .add_index(
+            IndexDef::single("by_node", move |pod: &TestPod| {
+                extract_calls_ref.fetch_add(1, Ordering::Relaxed);
+                pod.node_name.clone()
+            })
+            .expect("index"),
+        )
+        .expect("add_index");
+    let lister = informer.lister();
+
+    let shut = ShutdownController::new();
+    let run_inf = informer.clone();
+    let run_client = mock.clone();
+    let run_sig = shut.signal();
+    let run_task = tokio::spawn(async move { run_inf.run(&run_client, run_sig).await });
+
+    informer.wait_for_sync().await.expect("initial sync");
+    assert_eq!(lister.namespace_len("ns-a"), 2);
+    assert_eq!(lister.namespace_len("ns-b"), 1);
+    assert_eq!(lister.namespace_len("ns-missing"), 0);
+    assert_eq!(lister.snapshot().namespace_len("ns-a"), 2);
+    assert_eq!(extract_calls.load(Ordering::Relaxed), 3);
+
+    // Modify only p2, keep p1 and p3 unchanged (same RV and UID), then trigger 410 relist.
+    let mut p2_mod = TestPod::new("ns-a", "p2", "20");
+    p2_mod.meta.uid = "uid-2".to_owned();
+    p2_mod.node_name = Some("node-2".to_owned());
+    p2_mod.seed_into(&mock);
+
+    let before_relist = extract_calls.load(Ordering::Relaxed);
+    let prev_relist_gen = lister.relist_generation();
+    w1_tx.push_event(ClientWatchEvent::error(Status::expired("relist")));
+    for _ in 0..200 {
+        if lister.relist_generation() > prev_relist_gen {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(lister.relist_generation() > prev_relist_gen);
+    // Only the 1 modified object (p2) should be extracted; retained p1 and p3 are skipped!
+    assert_eq!(extract_calls.load(Ordering::Relaxed) - before_relist, 1);
+
+    let node1 = lister.by_index("by_node", "node-1").expect("node-1");
+    let node2 = lister.by_index("by_node", "node-2").expect("node-2");
+    assert_eq!(node1.len(), 1);
+    assert_eq!(node1[0].meta.name, "p1");
+    assert_eq!(node2.len(), 2);
+
+    shut.shutdown();
+    run_task.await.unwrap().expect("clean shutdown");
+}

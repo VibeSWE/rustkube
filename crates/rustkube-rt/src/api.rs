@@ -713,6 +713,10 @@ pub enum Request {
     /// [`Response::SnapshotChunkV2`] + [`Response::SnapshotEnd`]; v1
     /// [`Self::Snapshot`] stays wire-identical for mixed-version upgrades).
     SnapshotV2,
+    /// Single-sandbox status query by pod UID (answered with
+    /// [`Response::SandboxesV2`] containing 0 or 1 item): avoids serializing
+    /// every sandbox on the node for per-pod observation.
+    SandboxStatus(PodUid),
 }
 
 /// rt response.
@@ -1700,6 +1704,10 @@ fn enc_request(w: &mut Writer<'_>, r: &Request) {
             w.u16(*rows);
             w.u16(*cols);
         }
+        Request::SandboxStatus(pod_uid) => {
+            w.u8(26);
+            enc_pod(w, pod_uid);
+        }
     }
 }
 
@@ -2439,6 +2447,7 @@ fn dec_request(r: &mut Reader<'_>) -> Result<Request, DecodeError> {
             rows: r.u16()?,
             cols: r.u16()?,
         },
+        26 => Request::SandboxStatus(dec_pod(r)?),
         _ => return Err(DecodeError("request op")),
     })
 }
@@ -2689,6 +2698,7 @@ pub(crate) mod strategies {
             Just(Request::Version),
             Just(Request::ListSandboxes),
             Just(Request::ListSandboxesV2),
+            pod().prop_map(Request::SandboxStatus),
             Just(Request::Snapshot),
             Just(Request::SnapshotV2),
             Just(Request::Reexec),

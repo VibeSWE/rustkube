@@ -250,9 +250,9 @@ where
         let pretty = n.pretty() || info.query.pretty();
         check_write_options("CreateOptions", info.query.field_manager)?;
         let reply = if group == "authentication.k8s.io" {
-            self.handle_authn_review(info, req, n, pretty).await?
+            Box::pin(self.handle_authn_review(info, req, n, pretty)).await?
         } else {
-            self.handle_authz_review(info, req, ns, n, pretty).await?
+            Box::pin(self.handle_authz_review(info, req, ns, n, pretty)).await?
         };
         Ok(Some(reply))
     }

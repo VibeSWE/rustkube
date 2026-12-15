@@ -188,13 +188,14 @@ impl AsyncWrite for Conn {
     }
 }
 
-/// Keeps an upstream connection task alive; dropping it cancels the task
-/// (and closes the upstream socket) — the response body owns one, so a
-/// client disconnect tears the kubelet / backend stream down at once.
+/// Keeps an upstream connection task alive; dropping the last shared handle
+/// cancels the task (and closes the upstream socket) — each response body (and
+/// any HTTP/2 pool entry) owns a handle, while `_permit` remains per-request so
+/// concurrency slots are released as soon as the individual response ends.
 #[derive(Debug)]
 pub(crate) struct ConnGuard {
-    _cancel: oneshot::Sender<()>,
-    /// A concurrency slot held for the connection's lifetime (aggregated
+    _cancel: std::sync::Arc<oneshot::Sender<()>>,
+    /// A concurrency slot held for the request's lifetime (aggregated
     /// requests, [`crate::aggregation::AggregationConfig::max_in_flight`]).
     _permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
@@ -202,14 +203,25 @@ pub(crate) struct ConnGuard {
 impl ConnGuard {
     /// A guard whose drop resolves the receiving half of `cancel` (the
     /// connection task's cancellation signal).
-    pub(crate) const fn new(cancel: oneshot::Sender<()>) -> Self {
+    pub(crate) fn new(cancel: oneshot::Sender<()>) -> Self {
         Self {
-            _cancel: cancel,
+            _cancel: std::sync::Arc::new(cancel),
             _permit: None,
         }
     }
 
-    /// Also releases `permit` when the connection ends.
+    /// Shares the underlying connection lifetime without cloning any
+    /// per-request concurrency permit. Used by multiplexed HTTP/2 pooling so
+    /// pool eviction never cancels in-flight response streams.
+    #[must_use]
+    pub(crate) fn share_conn(&self) -> Self {
+        Self {
+            _cancel: std::sync::Arc::clone(&self._cancel),
+            _permit: None,
+        }
+    }
+
+    /// Also releases `permit` when the request ends.
     #[must_use]
     pub(crate) fn with_permit(mut self, permit: tokio::sync::OwnedSemaphorePermit) -> Self {
         self._permit = Some(permit);

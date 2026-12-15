@@ -402,7 +402,7 @@ impl GenericScheduler {
                 .get(slot_idx as usize)
                 .and_then(|slot| slot.info.as_ref().map(|i| (slot, i)))
                 .map_or([0; NUM_SCORE_PLUGINS], |(slot, info)| {
-                    scratch.prescore.raw_scores(cy, slot, info, pos)
+                    scratch.prescore.raw_scores(cy, slot_idx, slot, info, pos)
                 });
             scratch.scores.push(row);
         }

@@ -380,17 +380,9 @@ impl UpdateMode {
 /// `/status` / `/finalize` / `/approval`) or an `autoscaling/v1.Scale` payload
 /// transformed against the stored parent on every attempt.
 enum UpdateInput<'a, K> {
-    Object(&'a K, Option<(&'a rk_dyndoc::DynDoc, Revision)>),
+    Object(&'a mut K, Option<(&'a rk_dyndoc::DynDoc, Revision)>),
     Scale(&'a rk_api_autoscaling::Scale),
 }
-
-impl<K> Clone for UpdateInput<'_, K> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<K> Copy for UpdateInput<'_, K> {}
 
 /// Result of a DELETE.
 #[derive(Clone, Debug, PartialEq)]
@@ -544,6 +536,324 @@ pub(crate) enum TokenReviewer {
     Dropped,
 }
 
+/// Watch-backed read-through cache for one or more MVCC storage prefixes.
+///
+/// Lazily loads on first read, subscribes a [`rk_store_api::WatchCursor`] at
+/// the exact snapshot revision, and serves subsequent reads in O(1) after a
+/// non-blocking `poll_event` check. Any mutation on the watched prefix (from
+/// this or any other pipeline sharing the store) or cursor error invalidates
+/// the entry immediately so the next read reloads cleanly.
+pub(crate) struct WatchedPrefixCache<W, V: ?Sized> {
+    state: std::sync::Mutex<Option<WatchedPrefixEntry<W, V>>>,
+}
+
+struct WatchedPrefixEntry<W, V: ?Sized> {
+    cursor: W,
+    value: Arc<V>,
+}
+
+impl<W, V: ?Sized> Default for WatchedPrefixCache<W, V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<W, V: ?Sized> WatchedPrefixCache<W, V> {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Returns the cached snapshot if the watched prefix cursor confirms it has
+    /// drained through the current storage head with no non-bookmark event or
+    /// error; otherwise drops any invalidated entry and returns `None`.
+    pub(crate) fn get_if_fresh<S: KvStore<Watch = W>>(&self, store: &S) -> Option<Arc<V>>
+    where
+        W: rk_store_api::WatchCursor,
+    {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard.as_mut()?;
+        let head = store.current_revision();
+        let progress = store.watch_progress_revision();
+        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+        loop {
+            match entry.cursor.poll_event(&mut cx) {
+                core::task::Poll::Pending => {
+                    if entry.cursor.is_closed() {
+                        *guard = None;
+                        return None;
+                    }
+                    if entry
+                        .cursor
+                        .confirmed_progress(progress)
+                        .is_some_and(|c| c >= head)
+                    {
+                        return Some(Arc::clone(&entry.value));
+                    }
+                    return None;
+                }
+                core::task::Poll::Ready(Ok(rk_store_api::WatchEvent::Bookmark { .. })) => {}
+                core::task::Poll::Ready(_) => {
+                    *guard = None;
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// Installs a freshly loaded snapshot paired with a cursor subscribed
+    /// strictly after its snapshot revision.
+    pub(crate) fn set(&self, cursor: W, value: Arc<V>) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(WatchedPrefixEntry { cursor, value });
+    }
+}
+
+/// Zero-allocation extraction of `Pod.spec.nodeName` (protobuf tag 2 -> tag 10)
+/// from a stored `k8s\0` protobuf Pod envelope.
+///
+/// Returns `Some("")` when `spec` or `spec.nodeName` is omitted (valid Pod with
+/// empty `nodeName`), and `None` when `raw` cannot be parsed as a valid
+/// protobuf envelope (callers fall back to full decoding).
+pub(crate) fn extract_pod_node_name(raw: &[u8]) -> Option<&str> {
+    match rk_wire::extract_protobuf_nested_str(raw, &[2, 10]) {
+        Ok(Some(s)) => Some(s),
+        Ok(None) => Some(""),
+        Err(_) => None,
+    }
+}
+
+const PODS_STORAGE_PREFIX: &[u8] = b"/registry/pods/";
+
+struct PodNodeIndexState<W> {
+    cursor: W,
+    rev: Revision,
+    by_node: std::collections::HashMap<String, std::collections::BTreeSet<Bytes>>,
+    key_to_node: std::collections::HashMap<Bytes, String>,
+}
+
+/// Watch-maintained secondary index mapping `Pod.spec.nodeName -> sorted keys`
+/// over `/registry/pods/` so kubelet and scheduler Pod `LIST` requests with
+/// `fieldSelector=spec.nodeName=<node>` read only matching Pods instead of
+/// scanning the whole cluster.
+pub(crate) struct PodNodeIndex<W> {
+    state: std::sync::Mutex<Option<PodNodeIndexState<W>>>,
+}
+
+impl<W> PodNodeIndex<W> {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn apply_event(st: &mut PodNodeIndexState<W>, ev: rk_store_api::WatchEvent) -> bool {
+        match ev {
+            rk_store_api::WatchEvent::Added { entry }
+            | rk_store_api::WatchEvent::Modified { entry, .. } => {
+                let Some(node) = extract_pod_node_name(&entry.value) else {
+                    return false;
+                };
+                st.rev = st.rev.max(entry.mod_rev);
+                if st.key_to_node.get(&entry.key).map(String::as_str) == Some(node) {
+                    return true;
+                }
+                if let Some(old_node) = st.key_to_node.remove(&entry.key) {
+                    if let Some(set) = st.by_node.get_mut(&old_node) {
+                        set.remove(&entry.key);
+                        if set.is_empty() {
+                            st.by_node.remove(&old_node);
+                        }
+                    }
+                }
+                st.by_node
+                    .entry(node.to_owned())
+                    .or_default()
+                    .insert(entry.key.clone());
+                st.key_to_node.insert(entry.key, node.to_owned());
+                true
+            }
+            rk_store_api::WatchEvent::Deleted { prev, rev } => {
+                st.rev = st.rev.max(rev);
+                if let Some(old_node) = st.key_to_node.remove(&prev.key) {
+                    if let Some(set) = st.by_node.get_mut(&old_node) {
+                        set.remove(&prev.key);
+                        if set.is_empty() {
+                            st.by_node.remove(&old_node);
+                        }
+                    }
+                }
+                true
+            }
+            rk_store_api::WatchEvent::Bookmark { rev, .. } => {
+                st.rev = st.rev.max(rev);
+                true
+            }
+        }
+    }
+
+    fn drain_locked(st: &mut PodNodeIndexState<W>) -> Result<bool, ()>
+    where
+        W: rk_store_api::WatchCursor,
+    {
+        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+        let mut changed = false;
+        loop {
+            match st.cursor.poll_event(&mut cx) {
+                core::task::Poll::Pending => return Ok(changed),
+                core::task::Poll::Ready(Ok(ev)) => {
+                    if !Self::apply_event(st, ev) {
+                        return Err(());
+                    }
+                    changed = true;
+                }
+                core::task::Poll::Ready(Err(_)) => return Err(()),
+            }
+        }
+    }
+
+    fn try_lookup_locked<S: KvStore<Watch = W>>(
+        &self,
+        store: &S,
+        prefix: &[u8],
+        node_name: &str,
+    ) -> PodNodeIndexLookup
+    where
+        W: rk_store_api::WatchCursor,
+    {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(st) = guard.as_mut() else {
+            return PodNodeIndexLookup::Cold;
+        };
+        for _ in 0..4 {
+            let head = store.current_revision();
+            let progress = store.watch_progress_revision();
+            match Self::drain_locked(st) {
+                Ok(changed) => {
+                    if st.cursor.is_closed() {
+                        *guard = None;
+                        return PodNodeIndexLookup::Cold;
+                    }
+                    if st.cursor.rev_has_more() {
+                        continue;
+                    }
+                    if let Some(confirmed) = st.cursor.confirmed_progress(progress) {
+                        if confirmed >= head && confirmed >= st.rev {
+                            let keys = st
+                                .by_node
+                                .get(node_name)
+                                .map(|set| {
+                                    set.iter()
+                                        .filter(|k| k.starts_with(prefix))
+                                        .cloned()
+                                        .collect::<Vec<_>>()
+                                })
+                                .unwrap_or_default();
+                            return PodNodeIndexLookup::Hit(confirmed, keys);
+                        }
+                    }
+                    if !changed {
+                        return PodNodeIndexLookup::Unconfirmed;
+                    }
+                }
+                Err(()) => {
+                    *guard = None;
+                    return PodNodeIndexLookup::Cold;
+                }
+            }
+        }
+        PodNodeIndexLookup::Unconfirmed
+    }
+
+    async fn keys_for_node<S: KvStore<Watch = W>>(
+        &self,
+        store: &S,
+        prefix: &[u8],
+        node_name: &str,
+    ) -> Option<(Revision, Vec<Bytes>)>
+    where
+        W: rk_store_api::WatchCursor,
+    {
+        match self.try_lookup_locked(store, prefix, node_name) {
+            PodNodeIndexLookup::Hit(rev, keys) => return Some((rev, keys)),
+            PodNodeIndexLookup::Unconfirmed => return None,
+            PodNodeIndexLookup::Cold => {}
+        }
+        // Cold seed: paginate `/registry/pods/` at one pinned snapshot revision
+        // and open a watch cursor strictly after it.
+        let mut by_node: std::collections::HashMap<String, std::collections::BTreeSet<Bytes>> =
+            std::collections::HashMap::new();
+        let mut key_to_node: std::collections::HashMap<Bytes, String> =
+            std::collections::HashMap::new();
+        let mut cursor_key: Option<Bytes> = None;
+        let mut pinned: Option<Revision> = None;
+        loop {
+            let opts = match cursor_key.as_deref() {
+                Some(after) => ListPageOpts {
+                    bound: ListBound::After(after),
+                    limit: 512,
+                    at: pinned,
+                    require_lease: false,
+                },
+                None => ListPageOpts {
+                    bound: ListBound::Prefix,
+                    limit: 512,
+                    at: pinned,
+                    require_lease: false,
+                },
+            };
+            let page = store.list_page_opts(PODS_STORAGE_PREFIX, opts).await.ok()?;
+            pinned = Some(page.rev);
+            for e in page.entries {
+                let node = extract_pod_node_name(&e.value)?;
+                by_node
+                    .entry(node.to_owned())
+                    .or_default()
+                    .insert(e.key.clone());
+                key_to_node.insert(e.key, node.to_owned());
+            }
+            if page.continue_after.is_none() {
+                break;
+            }
+            cursor_key = page.continue_after;
+        }
+        let snap_rev = pinned?;
+        let cursor = store
+            .subscribe_prefixes(&[PODS_STORAGE_PREFIX], snap_rev)
+            .ok()?;
+        {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.is_none() {
+                *guard = Some(PodNodeIndexState {
+                    cursor,
+                    rev: snap_rev,
+                    by_node,
+                    key_to_node,
+                });
+            }
+        }
+        match self.try_lookup_locked(store, prefix, node_name) {
+            PodNodeIndexLookup::Hit(rev, keys) => Some((rev, keys)),
+            PodNodeIndexLookup::Cold | PodNodeIndexLookup::Unconfirmed => None,
+        }
+    }
+}
+
+enum PodNodeIndexLookup {
+    Hit(Revision, Vec<Bytes>),
+    Cold,
+    Unconfirmed,
+}
+
 /// The typed REST request pipeline over a [`KvStore`].
 pub struct ApiPipeline<S: KvStore> {
     /// Shared so long-lived watches and streams (Event companion lookups,
@@ -570,10 +880,19 @@ pub struct ApiPipeline<S: KvStore> {
     /// Storage TTL in seconds for Events (`core/v1` and `events.k8s.io/v1`);
     /// `0` disables expiry (upstream `pkg/registry/generic/registry/store.go:1555`).
     pub(crate) event_ttl_secs: u32,
-    /// Serializes this pipeline's writes charging a `ResourceQuota`
-    /// (fairness only: the quota `Put`s are fenced in the write's own
-    /// conditional `batch_txn`, see [`crate::quota`]).
-    pub(crate) quota_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Per-namespace striped locks serializing writes charging a
+    /// `ResourceQuota` (fairness only: the quota `Put`s are fenced in the
+    /// write's own conditional `batch_txn`, see [`crate::quota`]).
+    pub(crate) quota_locks: Arc<crate::quota::QuotaLocks>,
+    /// Watch-backed cache tracking which namespaces hold active
+    /// `ResourceQuota`s and their generation key revisions.
+    pub(crate) quota_cache: Arc<crate::quota::QuotaPresenceCache<S::Watch>>,
+    /// Watch-backed cache of cluster-wide / per-namespace admission inputs
+    /// (`PriorityClass`, `StorageClass`, `IngressClass`, `LimitRange`).
+    pub(crate) admission_cache: Arc<crate::admission::AdmissionCache<S::Watch>>,
+    /// Watch-maintained secondary index mapping `Pod.spec.nodeName -> keys`
+    /// for kubelet / scheduler field-selector push-down.
+    pub(crate) pod_node_index: Arc<PodNodeIndex<S::Watch>>,
     /// Served-API catalog behind discovery and OpenAPI.
     pub(crate) catalog: crate::catalog::ApiCatalog,
     /// Out-of-tree admission plugins (after the built-in chain).
@@ -744,7 +1063,7 @@ const fn allows_create_on_update<K: ApiKind>(mode: UpdateMode) -> bool {
         || (matches!(K::DEF.id, ResourceId::Services) && matches!(mode, UpdateMode::Status))
 }
 
-fn storage_decode_options() -> DecodeOptions {
+pub(crate) fn storage_decode_options() -> DecodeOptions {
     DecodeOptions {
         validation: FieldValidation::Ignore,
         max_len: usize::MAX,
@@ -840,7 +1159,10 @@ impl<S: KvStore> ApiPipeline<S> {
                 crate::alloc::ServiceAllocIndex::default(),
             )),
             event_ttl_secs: DEFAULT_EVENT_TTL_SECS,
-            quota_lock: Arc::new(tokio::sync::Mutex::new(())),
+            quota_locks: Arc::new(crate::quota::QuotaLocks::new()),
+            quota_cache: Arc::new(crate::quota::QuotaPresenceCache::new()),
+            admission_cache: Arc::new(crate::admission::AdmissionCache::new()),
+            pod_node_index: Arc::new(PodNodeIndex::new()),
             catalog: crate::catalog::ApiCatalog::builtin(),
             admission_plugins: Vec::new(),
             gc_only_rbac_writers: Vec::new(),
@@ -1065,7 +1387,10 @@ impl<S: KvStore> ApiPipeline<S> {
             service_alloc: self.service_alloc,
             service_alloc_index: Arc::clone(&self.service_alloc_index),
             event_ttl_secs: self.event_ttl_secs,
-            quota_lock: Arc::clone(&self.quota_lock),
+            quota_locks: Arc::clone(&self.quota_locks),
+            quota_cache: Arc::clone(&self.quota_cache),
+            admission_cache: Arc::clone(&self.admission_cache),
+            pod_node_index: Arc::clone(&self.pod_node_index),
             catalog: self.catalog.clone(),
             admission_plugins: self.admission_plugins.clone(),
             gc_only_rbac_writers: self.gc_only_rbac_writers.clone(),
@@ -1946,7 +2271,7 @@ impl<S: KvStore> ApiPipeline<S> {
         // check, so a mutating webhook may rewrite `roleRef` before escalation
         // is checked on the resulting object while preserving the URL request
         // name on SSA creates and create-via-PUT.
-        Box::pin(self.admit_mutate::<K>(&a, &mut obj, None, w)).await?;
+        let mutate_snap = Box::pin(self.admit_mutate::<K>(&a, &mut obj, None, w)).await?;
         // `create.go:208`: dedup again after mutating admission.
         if let Some(w_msg) = dedup_owner_references(&mut obj.meta_mut().owner_references, true) {
             dedup_warnings.push(w_msg);
@@ -1962,7 +2287,7 @@ impl<S: KvStore> ApiPipeline<S> {
             None
         };
         let Some((out, strategy_warnings)) =
-            Box::pin(self.create_allocated(&a, obj, w, ns_fence, via)).await?
+            Box::pin(self.create_allocated(&a, obj, w, ns_fence, via, mutate_snap)).await?
         else {
             return Ok(None);
         };
@@ -1983,6 +2308,7 @@ impl<S: KvStore> ApiPipeline<S> {
         w: &WriteOpts<'_>,
         ns_fence: Option<&NamespaceFence>,
         via: CreateVia<'_>,
+        mutate_snap: Option<Box<crate::admission::Snapshot>>,
     ) -> ApiResult<Option<(K, Vec<String>)>> {
         let generated = !K::NOOP_NAME_GENERATOR
             && obj.meta().name.is_empty()
@@ -1993,7 +2319,9 @@ impl<S: KvStore> ApiPipeline<S> {
             self.authorize_signer(verb, signer, w.identity)?;
         }
         let requested = (a.sub.is_empty() && obj.service().is_some()).then(|| obj.clone());
-        let mut plan = self.allocate_and_validate(a, &mut obj, w, via).await?;
+        let mut plan = self
+            .allocate_and_validate(a, &mut obj, w, via, mutate_snap)
+            .await?;
         let (mut renames, mut reallocs) = (0, 0);
         loop {
             // `ResourceQuota` (upstream's last admission step): a new quota
@@ -2068,7 +2396,9 @@ impl<S: KvStore> ApiPipeline<S> {
                 let name = core::mem::take(&mut obj.meta_mut().name);
                 obj = req.clone();
                 obj.meta_mut().name = name;
-                plan = self.allocate_and_validate(a, &mut obj, w, via).await?;
+                plan = self
+                    .allocate_and_validate(a, &mut obj, w, via, None)
+                    .await?;
             }
         }
     }
@@ -2085,6 +2415,7 @@ impl<S: KvStore> ApiPipeline<S> {
         obj: &mut K,
         w: &WriteOpts<'_>,
         via: CreateVia<'_>,
+        mutate_snap: Option<Box<crate::admission::Snapshot>>,
     ) -> ApiResult<SvcPlan> {
         let plan = match obj.service_mut().filter(|_| a.sub.is_empty()) {
             Some(svc) => {
@@ -2103,7 +2434,8 @@ impl<S: KvStore> ApiPipeline<S> {
             self.authorize_create_on_update::<K>(a.ns, a.name, a.sub, w.identity)
                 .await?;
         }
-        self.admit_validate::<K>(a, obj, None, w).await?;
+        self.admit_validate_with_snap::<K>(a, obj, None, w, mutate_snap)
+            .await?;
         Ok(plan)
     }
 
@@ -2167,7 +2499,7 @@ impl<S: KvStore> ApiPipeline<S> {
             {
                 return Err(ApiError::already_exists(qr::<K>(), &name).storage_race());
             }
-            let mut out = obj.clone();
+            let mut out = core::mem::take(obj);
             out.stamp_type_meta();
             return Ok(Ok(out));
         }
@@ -2203,7 +2535,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 if !plan.ops.is_empty() {
                     self.record_service_plan_committed(plan, rev);
                 }
-                let mut out = obj.clone();
+                let mut out = core::mem::take(obj);
                 out.meta_mut().resource_version = rv_string(rev);
                 out.stamp_type_meta();
                 Ok(Ok(out))
@@ -2372,7 +2704,7 @@ impl<S: KvStore> ApiPipeline<S> {
         Box::pin(self.update_locked(
             ns,
             name,
-            UpdateInput::Object(&obj, live_doc),
+            UpdateInput::Object(&mut obj, live_doc),
             mode,
             w,
             is_put,
@@ -2477,7 +2809,7 @@ impl<S: KvStore> ApiPipeline<S> {
         &self,
         ns: &str,
         name: &str,
-        input: UpdateInput<'_, K>,
+        mut input: UpdateInput<'_, K>,
         mode: UpdateMode,
         w: &WriteOpts<'_>,
         is_put: bool,
@@ -2500,7 +2832,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 .await
                 .map_err(|e| ApiError::store(qr::<K>(), name, &e))?;
             let Some((entry_key, entry)) = found else {
-                let UpdateInput::Object(obj, _) = input else {
+                let UpdateInput::Object(ref obj, _) = input else {
                     return Err(ApiError::not_found(qr::<K>(), name).storage_race());
                 };
                 if !allows_create {
@@ -2534,7 +2866,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 let via = CreateVia::Update {
                     sub: mode.subresource(),
                 };
-                match Box::pin(self.create_via(ns, name, obj.clone(), w, via)).await {
+                match Box::pin(self.create_via(ns, name, (**obj).clone(), w, via)).await {
                     Ok((out, warnings)) => return Ok((out, true, warnings)),
                     Err(e) if e.reason() == "AlreadyExists" && e.is_storage_race() => {
                         if K::DEF.id == ResourceId::Services && mode == UpdateMode::Main {
@@ -2546,14 +2878,14 @@ impl<S: KvStore> ApiPipeline<S> {
                 }
             };
             let old = self.decode_stored_for_read::<K>(&entry)?;
-            let (attempt, want, mut dedup_warnings, attempt_w) = self
+            let (attempt, want, mut dedup_warnings, attempt_w, mutate_snap) = self
                 .build_update_candidate(
                     ns,
                     name,
                     &entry_key,
                     entry.mod_rev,
                     &old,
-                    input,
+                    &mut input,
                     mode,
                     w,
                     is_put,
@@ -2562,7 +2894,16 @@ impl<S: KvStore> ApiPipeline<S> {
             // When `is_put` is true (or `mode == UpdateMode::Scale`), mutating
             // admission already ran once above before the RV check.
             let (mut new, mut plan, post_dedup_warning) = match self
-                .prepare_update(ns, name, &old, attempt, mode, &attempt_w, is_put)
+                .prepare_update(
+                    ns,
+                    name,
+                    &old,
+                    attempt,
+                    mode,
+                    &attempt_w,
+                    is_put,
+                    mutate_snap,
+                )
                 .await
             {
                 Ok(v) => v,
@@ -2641,6 +2982,14 @@ impl<S: KvStore> ApiPipeline<S> {
                     return Err(ApiError::conflict_modified(qr::<K>(), name).storage_race());
                 }
                 Commit::Changed => {}
+                // The object is unchanged but a side operation (quota gen/usage
+                // or reservation) raced. When `build_update_candidate` moved a
+                // versioned non-Service PATCH/SSA input out of `*obj`, return a
+                // `storage_race` conflict to the outer re-patch loop rather
+                // than retrying internally with a cleared input.
+                Commit::Raced if !is_put && want.is_some() && K::DEF.id != ResourceId::Services => {
+                    return Err(ApiError::conflict_modified(qr::<K>(), name).storage_race());
+                }
                 // The object is unchanged but an auto-allocated value or an
                 // old reservation raced: re-allocate (bounded).
                 Commit::Raced => {
@@ -2690,15 +3039,21 @@ impl<S: KvStore> ApiPipeline<S> {
         entry_key: &str,
         mod_rev: Revision,
         old: &K,
-        input: UpdateInput<'_, K>,
+        input: &mut UpdateInput<'_, K>,
         mode: UpdateMode,
         w: &WriteOpts<'w>,
         is_put: bool,
-    ) -> ApiResult<(K, Option<Revision>, Vec<String>, WriteOpts<'w>)> {
+    ) -> ApiResult<(
+        K,
+        Option<Revision>,
+        Vec<String>,
+        WriteOpts<'w>,
+        Option<Box<crate::admission::Snapshot>>,
+    )> {
         let mut dedup_warnings = Vec::new();
         match input {
             UpdateInput::Object(obj, live_doc) => {
-                let reused_doc = live_doc.and_then(|(doc, rev)| (rev == mod_rev).then_some(doc));
+                let reused_doc = (*live_doc).and_then(|(doc, rev)| (rev == mod_rev).then_some(doc));
                 if is_put && !obj.meta().uid.is_empty() && obj.meta().uid != old.meta().uid {
                     return Err(ApiError::update_precondition_uid(
                         qr::<K>(),
@@ -2708,7 +3063,16 @@ impl<S: KvStore> ApiPipeline<S> {
                         &old.meta().uid,
                     ));
                 }
-                let mut attempt = obj.clone();
+                let has_versioned_rv =
+                    matches!(parse_object_rv(&obj.meta().resource_version), Ok(Some(_)));
+                let can_move =
+                    w.dry_run || (!is_put && has_versioned_rv && K::DEF.id != ResourceId::Services);
+                let mut attempt = if can_move {
+                    core::mem::take(*obj)
+                } else {
+                    obj.clone()
+                };
+                let mut mutate_snap = None;
                 let want = if is_put {
                     // Upstream `store.go:721-809` + `update.go:162-190` +
                     // `rbac/*/policybased/storage.go:85-98`:
@@ -2734,7 +3098,8 @@ impl<S: KvStore> ApiPipeline<S> {
                             sub: mode.subresource(),
                             ns_pin: None,
                         };
-                        self.admit_mutate::<K>(&a, &mut attempt, Some(old), w)
+                        mutate_snap = self
+                            .admit_mutate::<K>(&a, &mut attempt, Some(old), w)
                             .await?;
                         if let Some(w_msg) =
                             dedup_owner_references(&mut attempt.meta_mut().owner_references, true)
@@ -2775,7 +3140,7 @@ impl<S: KvStore> ApiPipeline<S> {
                     }
                     want
                 };
-                Ok((attempt, want, dedup_warnings, *w))
+                Ok((attempt, want, dedup_warnings, *w, mutate_snap))
             }
             UpdateInput::Scale(scale) => {
                 if !K::DEF.has(crate::registry::SUB_SCALE) {
@@ -2835,7 +3200,7 @@ impl<S: KvStore> ApiPipeline<S> {
                     .resource_version
                     .clone_from(&admitted.metadata.resource_version);
                 let want = check_update_rv(&mut attempt, name, mod_rev)?;
-                Ok((attempt, want, dedup_warnings, attempt_w))
+                Ok((attempt, want, dedup_warnings, attempt_w, None))
             }
         }
     }
@@ -2892,6 +3257,7 @@ impl<S: KvStore> ApiPipeline<S> {
         mode: UpdateMode,
         w: &WriteOpts<'_>,
         already_mutated: bool,
+        mut mutate_snap: Option<Box<crate::admission::Snapshot>>,
     ) -> ApiResult<(K, SvcPlan, Option<String>)> {
         let sub = mode.subresource();
         let mut new = new;
@@ -2904,7 +3270,7 @@ impl<S: KvStore> ApiPipeline<S> {
         };
         let mut post_dedup_warning = None;
         if !already_mutated && mode != UpdateMode::Scale {
-            self.admit_mutate::<K>(&a, &mut new, Some(old), w).await?;
+            mutate_snap = self.admit_mutate::<K>(&a, &mut new, Some(old), w).await?;
             // `update.go:187`, `patch.go:702-708`: dedup owner references
             // after mutating admission and before validation.
             post_dedup_warning = dedup_owner_references(&mut new.meta_mut().owner_references, true);
@@ -2983,7 +3349,8 @@ impl<S: KvStore> ApiPipeline<S> {
             self.admit_scale_validate(old, &new_scale, ns, name, w)
                 .await?;
         } else {
-            self.admit_validate::<K>(&a, &new, Some(old), w).await?;
+            self.admit_validate_with_snap::<K>(&a, &new, Some(old), w, mutate_snap)
+                .await?;
         }
         if K::DEF.has(crate::registry::SUB_RESIZE)
             && mode == UpdateMode::Resize
@@ -3328,7 +3695,7 @@ impl<S: KvStore> ApiPipeline<S> {
                     self.record_service_plan_committed(plan, rev);
                 }
             }
-            let mut out = new.clone();
+            let mut out = core::mem::take(new);
             out.meta_mut().resource_version = rv_string(entry.mod_rev);
             out.stamp_type_meta();
             return Ok(Commit::Done(out));
@@ -3341,7 +3708,11 @@ impl<S: KvStore> ApiPipeline<S> {
             && value == entry.value
             && plan.ops.iter().all(|o| o.op.is_check());
         if w.dry_run || noop {
-            let mut out = if w.dry_run { new.clone() } else { old.clone() };
+            let mut out = if w.dry_run {
+                core::mem::take(new)
+            } else {
+                old.clone()
+            };
             out.meta_mut().resource_version = rv_string(entry.mod_rev);
             out.stamp_type_meta();
             return Ok(Commit::Done(out));
@@ -3375,7 +3746,7 @@ impl<S: KvStore> ApiPipeline<S> {
         if !plan.ops.is_empty() {
             self.record_service_plan_committed(plan, rev);
         }
-        let mut out = new.clone();
+        let mut out = core::mem::take(new);
         out.meta_mut().resource_version = rv_string(rev);
         out.stamp_type_meta();
         Ok(Commit::Done(out))
@@ -3864,6 +4235,7 @@ impl<S: KvStore> ApiPipeline<S> {
     // -----------------------------------------------------------------------
 
     /// LIST: returns the list metadata and the (type-meta-less) items.
+    #[allow(clippy::too_many_lines)]
     pub async fn list<K: ApiKind>(
         &self,
         ns: &str,
@@ -3883,6 +4255,77 @@ impl<S: KvStore> ApiPipeline<S> {
         // (`staging/src/k8s.io/apiserver/pkg/storage/cacher/watch_cache.go:428-438`).
         let mut require_lease = at.is_some() && is_continuation;
         let legacy_prefix = K::DEF.legacy_collection_prefix(ns);
+        let scan_prefix = match resolve_list_pushdown::<K>(
+            ns,
+            &prefix,
+            &sel,
+            legacy_prefix.is_some(),
+            start_from.as_deref(),
+        ) {
+            ListPushdown::Impossible if at.is_none() && !is_continuation => {
+                let meta =
+                    self.finish_list_meta(Some(self.store.current_revision()), None, None, false);
+                return Ok((meta, Vec::new()));
+            }
+            ListPushdown::PointKey(key) => {
+                let (entry, rev) = self
+                    .store
+                    .get(key.as_bytes(), at)
+                    .await
+                    .map_err(|e| list_store_error::<K>(&e, None))?;
+                let mut items = Vec::new();
+                if let Some(e) = entry {
+                    let mut obj = self.decode_stored_for_read::<K>(&e)?;
+                    if sel.matches(&obj) {
+                        clear_type_meta(&mut obj);
+                        items.push(obj);
+                    }
+                }
+                let meta = self.finish_list_meta(Some(rev), None, None, false);
+                return Ok((meta, items));
+            }
+            ListPushdown::ScanPrefix(p) => p,
+            ListPushdown::Impossible => std::borrow::Cow::Borrowed(prefix.as_str()),
+        };
+        if K::DEF.id == ResourceId::Pods
+            && legacy_prefix.is_none()
+            && !is_continuation
+            && at.is_none()
+        {
+            if let crate::selector::ExactField::Exact(node_name) = sel.fields.exact_node_name() {
+                if let Some((pin_rev, keys)) = self
+                    .pod_node_index
+                    .keys_for_node(&*self.store, scan_prefix.as_bytes(), node_name)
+                    .await
+                {
+                    if limit == 0 || keys.len() <= limit {
+                        let mut items = Vec::with_capacity(keys.len());
+                        let mut compacted = false;
+                        for key in keys {
+                            match self.store.get(&key, Some(pin_rev)).await {
+                                Ok((Some(e), _)) => {
+                                    let mut obj = self.decode_stored_for_read::<K>(&e)?;
+                                    if sel.matches(&obj) {
+                                        clear_type_meta(&mut obj);
+                                        items.push(obj);
+                                    }
+                                }
+                                Ok((None, _)) => {}
+                                Err(StoreError::Compacted { .. }) => {
+                                    compacted = true;
+                                    break;
+                                }
+                                Err(e) => return Err(list_store_error::<K>(&e, None)),
+                            }
+                        }
+                        if !compacted {
+                            let meta = self.finish_list_meta(Some(pin_rev), None, None, false);
+                            return Ok((meta, items));
+                        }
+                    }
+                }
+            }
+        }
         let mut fresh_retries = 0u8;
         let (pinned, cont, remaining, items) = 'fresh: loop {
             let mut cursor = start_from.clone();
@@ -3940,7 +4383,7 @@ impl<S: KvStore> ApiPipeline<S> {
             loop {
                 let opts = list_opts(cursor.as_deref(), fetch_limit, pinned, require_lease);
                 let page = match self
-                    .list_page_with_lease_fallback(prefix.as_bytes(), opts, &mut require_lease)
+                    .list_page_with_lease_fallback(scan_prefix.as_bytes(), opts, &mut require_lease)
                     .await
                 {
                     Ok(page) => page,
@@ -3990,6 +4433,120 @@ impl<S: KvStore> ApiPipeline<S> {
         };
         let count_remaining = sel.is_everything() && !(legacy_prefix.is_some() && is_continuation);
         let meta = self.finish_list_meta(pinned, cont, remaining, count_remaining);
+        Ok((meta, items))
+    }
+
+    /// Metadata-only LIST for `PartialObjectMetadataList` responses.
+    ///
+    /// When `K::METADATA_ONLY_PROTO_DECODE` holds, the `fieldSelector` touches
+    /// only `metadata.name`/`metadata.namespace`, and there is no legacy
+    /// storage prefix, decodes only protobuf field 1 (`metadata: ObjectMeta`)
+    /// per entry — skipping `spec`, `status`, and `data` allocations completely.
+    #[allow(clippy::too_many_lines)]
+    pub async fn list_metadata<K: ApiKind>(
+        &self,
+        ns: &str,
+        p: &ListParams,
+    ) -> ApiResult<(ListMeta, Vec<rk_api_meta::ObjectMeta>)> {
+        check_cluster_scope::<K>(ns)?;
+        validate_list_params(p)?;
+        let sel = Selectors::parse::<K>(&p.label_selector, &p.field_selector)?;
+        if !K::METADATA_ONLY_PROTO_DECODE
+            || !sel.fields.is_metadata_only()
+            || K::DEF.legacy_collection_prefix(ns).is_some()
+        {
+            let (meta, items) = self.list::<K>(ns, p).await?;
+            return Ok((meta, items.into_iter().map(|o| o.meta().clone()).collect()));
+        }
+        let prefix = K::DEF.collection_prefix(ns);
+        ApiError::validate_storage_key(&prefix)?;
+        let (at, start_from) = self.list_start(p, &prefix).await?;
+        let limit = usize::try_from(p.limit).unwrap_or(0);
+        let is_continuation = start_from.is_some();
+        let mut require_lease = at.is_some() && is_continuation;
+        let scan_prefix =
+            match resolve_list_pushdown::<K>(ns, &prefix, &sel, false, start_from.as_deref()) {
+                ListPushdown::Impossible if at.is_none() && !is_continuation => {
+                    let meta = self.finish_list_meta(
+                        Some(self.store.current_revision()),
+                        None,
+                        None,
+                        false,
+                    );
+                    return Ok((meta, Vec::new()));
+                }
+                ListPushdown::PointKey(key) => {
+                    let (entry, rev) = self
+                        .store
+                        .get(key.as_bytes(), at)
+                        .await
+                        .map_err(|e| list_store_error::<K>(&e, None))?;
+                    let mut items = Vec::new();
+                    if let Some(e) = entry {
+                        let meta = decode_stored_metadata::<K>(&e)?;
+                        if sel.matches_meta(&meta) {
+                            items.push(meta);
+                        }
+                    }
+                    let list_meta = self.finish_list_meta(Some(rev), None, None, false);
+                    return Ok((list_meta, items));
+                }
+                ListPushdown::ScanPrefix(p) => p,
+                ListPushdown::Impossible => std::borrow::Cow::Borrowed(prefix.as_str()),
+            };
+        let mut fresh_retries = 0u8;
+        let (pinned, cont, remaining, items) = 'fresh: loop {
+            let mut cursor = start_from.clone();
+            let mut items: Vec<rk_api_meta::ObjectMeta> = Vec::new();
+            let mut pinned = at;
+            let mut cont: Option<String> = None;
+            let mut remaining: Option<u64> = None;
+            let mut fetch_limit = limit;
+            loop {
+                let opts = list_opts(cursor.as_deref(), fetch_limit, pinned, require_lease);
+                let page = match self
+                    .list_page_with_lease_fallback(scan_prefix.as_bytes(), opts, &mut require_lease)
+                    .await
+                {
+                    Ok(page) => page,
+                    Err(StoreError::Compacted { .. })
+                        if at.is_none() && fresh_retries < FRESH_LIST_RETRIES =>
+                    {
+                        fresh_retries += 1;
+                        continue 'fresh;
+                    }
+                    Err(e) => {
+                        return Err(list_page_error::<K>(
+                            &e,
+                            is_continuation,
+                            start_from.as_deref(),
+                            &prefix,
+                        ));
+                    }
+                };
+                pinned = Some(page.rev);
+                let (continue_after, last_key) = collect_list_metadata_page::<K>(
+                    page,
+                    &prefix,
+                    &sel,
+                    limit,
+                    &mut items,
+                    &mut cont,
+                    &mut remaining,
+                )?;
+                if cont.is_some() || continue_after.is_none() || (limit > 0 && items.len() >= limit)
+                {
+                    break;
+                }
+                cursor = continue_after
+                    .as_deref()
+                    .or(last_key.as_deref())
+                    .map(advance_cursor);
+                fetch_limit = grow_list_fetch_limit(fetch_limit);
+            }
+            break 'fresh (pinned, cont, remaining, items);
+        };
+        let meta = self.finish_list_meta(pinned, cont, remaining, sel.is_everything());
         Ok((meta, items))
     }
 
@@ -4237,6 +4794,128 @@ impl<S: KvStore> ApiPipeline<S> {
         };
         Ok((at, None))
     }
+}
+
+enum ListPushdown<'a> {
+    Impossible,
+    PointKey(String),
+    ScanPrefix(std::borrow::Cow<'a, str>),
+}
+
+fn resolve_list_pushdown<'a, K: ApiKind>(
+    ns: &'a str,
+    prefix: &'a str,
+    sel: &'a Selectors,
+    has_legacy: bool,
+    start_from: Option<&[u8]>,
+) -> ListPushdown<'a> {
+    use crate::selector::ExactField;
+
+    let name_eq = sel.fields.exact_name();
+    let ns_eq = sel.fields.exact_namespace();
+    if name_eq == ExactField::Impossible || ns_eq == ExactField::Impossible {
+        return ListPushdown::Impossible;
+    }
+    if K::DEF.id == ResourceId::Pods && sel.fields.exact_node_name() == ExactField::Impossible {
+        return ListPushdown::Impossible;
+    }
+
+    let eff_ns: Option<&str> = if !K::DEF.namespaced {
+        if matches!(ns_eq, ExactField::Exact(s) if !s.is_empty()) {
+            return ListPushdown::Impossible;
+        }
+        Some("")
+    } else if !ns.is_empty() {
+        if matches!(ns_eq, ExactField::Exact(s) if s != ns) {
+            return ListPushdown::Impossible;
+        }
+        Some(ns)
+    } else {
+        match ns_eq {
+            ExactField::Exact("") | ExactField::Impossible => return ListPushdown::Impossible,
+            ExactField::Exact(s) => Some(s),
+            ExactField::Any => None,
+        }
+    };
+
+    if !has_legacy && start_from.is_none() {
+        if let (Some(ens), ExactField::Exact(name)) = (eff_ns, name_eq) {
+            if name.is_empty()
+                || name.contains('/')
+                || ApiError::has_dot_segment(name)
+                || ens.contains('/')
+                || ApiError::has_dot_segment(ens)
+            {
+                return ListPushdown::Impossible;
+            }
+            let key = K::DEF.key(ens, name);
+            if ApiError::validate_storage_key(&key).is_ok() {
+                return ListPushdown::PointKey(key);
+            }
+            return ListPushdown::Impossible;
+        }
+    }
+
+    if !has_legacy && K::DEF.namespaced && ns.is_empty() {
+        if let Some(ens) = eff_ns {
+            if !ens.contains('/') && !ApiError::has_dot_segment(ens) {
+                let narrow = K::DEF.collection_prefix(ens);
+                if ApiError::validate_storage_key(&narrow).is_ok()
+                    && start_from.is_none_or(|s| s.starts_with(narrow.as_bytes()))
+                {
+                    return ListPushdown::ScanPrefix(std::borrow::Cow::Owned(narrow));
+                }
+            }
+        }
+    }
+
+    ListPushdown::ScanPrefix(std::borrow::Cow::Borrowed(prefix))
+}
+
+fn decode_stored_metadata<K: ApiKind>(entry: &KvEntry) -> ApiResult<rk_api_meta::ObjectMeta> {
+    let mut meta =
+        rk_wire::decode_protobuf_metadata_tag(&entry.value, 1, &storage_decode_options())
+            .map_err(|e| ApiError::internal(format!("decode {}: {e}", K::DEF.resource)))?;
+    meta.resource_version = rv_string(entry.mod_rev);
+    Ok(meta)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_list_metadata_page<K: ApiKind>(
+    page: ListPage,
+    prefix: &str,
+    sel: &Selectors,
+    limit: usize,
+    items: &mut Vec<rk_api_meta::ObjectMeta>,
+    cont: &mut Option<String>,
+    remaining: &mut Option<u64>,
+) -> ApiResult<(Option<Bytes>, Option<Bytes>)> {
+    let ListPage {
+        entries,
+        continue_after,
+        remaining_item_count,
+        ..
+    } = page;
+    let mut last_key: Option<Bytes> = None;
+    let n = entries.len();
+    for (i, e) in entries.into_iter().enumerate() {
+        let meta = decode_stored_metadata::<K>(&e)?;
+        let key = e.key;
+        drop(e.value);
+        last_key = Some(key.clone());
+        if sel.matches_meta(&meta) {
+            items.push(meta);
+            if limit > 0 && items.len() >= limit {
+                if i + 1 < n || continue_after.is_some() {
+                    *cont = Some(rel_key(&key, prefix));
+                    *remaining = remaining_item_count
+                        .map(|rem| rem.saturating_add(n.saturating_sub(i + 1) as u64));
+                }
+                break;
+            }
+        }
+    }
+    Ok((continue_after, last_key))
 }
 
 /// `SetListOptionsDefaults` + `ValidateListOptions`: `422 meta.k8s.io ListOptions`.

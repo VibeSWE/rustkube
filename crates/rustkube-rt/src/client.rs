@@ -229,6 +229,7 @@ pub struct Client {
     connect_timeout: Duration,
     recv_timeout: Option<Duration>,
     sandbox_v2: Option<bool>,
+    sandbox_status_supported: Option<bool>,
     next_id: u32,
     buf: Vec<u8>,
     scratch: Vec<u8>,
@@ -294,6 +295,7 @@ impl Client {
             connect_timeout: timeout,
             recv_timeout: None,
             sandbox_v2: None,
+            sandbox_status_supported: None,
             next_id: 1,
             buf: Vec::new(),
             scratch: Vec::new(),
@@ -345,6 +347,7 @@ impl Client {
         // again before an `ExecOwned` or protocol-v2 frame goes out on it.
         self.proto = api::API_VERSION_V1;
         self.negotiated = false;
+        self.sandbox_status_supported = None;
         self.exec_owned_confirmed = false;
         self.legacy_sized_exec = false;
         self.sized_exec_confirmed = false;
@@ -638,6 +641,51 @@ impl Client {
                     all.extend(list);
                     if !more {
                         return Ok(all);
+                    }
+                }
+                other => return Err(unexpected(&other)),
+            }
+        }
+    }
+
+    /// Queries a single sandbox by `pod_uid` using [`Request::SandboxStatus`],
+    /// with automatic fallback to [`Self::list_sandboxes`] against older runtimes.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn sandbox_status(&mut self, pod_uid: &PodUid) -> io::Result<Option<SandboxStatus>> {
+        if self.sandbox_status_supported != Some(false) {
+            match self.sandbox_status_inner(pod_uid) {
+                Ok(found) => {
+                    self.sandbox_status_supported = Some(true);
+                    return Ok(found);
+                }
+                Err(e) if self.sandbox_status_supported.is_none() && is_v2_fallback_err(&e) => {
+                    if e.kind() != io::ErrorKind::Unsupported {
+                        self.reconnect()?;
+                    }
+                    self.sandbox_status_supported = Some(false);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(self
+            .list_sandboxes()?
+            .into_iter()
+            .find(|s| &s.spec.pod_uid == pod_uid))
+    }
+
+    fn sandbox_status_inner(&mut self, pod_uid: &PodUid) -> io::Result<Option<SandboxStatus>> {
+        let id = self.send(Request::SandboxStatus(pod_uid.clone()))?;
+        let mut found = None;
+        loop {
+            match self.response(id)?.0 {
+                Response::SandboxesV2 { list, more } | Response::Sandboxes { list, more } => {
+                    if found.is_none() {
+                        found = list.into_iter().find(|s| &s.spec.pod_uid == pod_uid);
+                    }
+                    if !more {
+                        return Ok(found);
                     }
                 }
                 other => return Err(unexpected(&other)),
@@ -1284,6 +1332,7 @@ mod tests {
             connect_timeout: transport::CONNECT_TIMEOUT,
             recv_timeout: None,
             sandbox_v2: None,
+            sandbox_status_supported: None,
             next_id: 1,
             buf: Vec::new(),
             scratch: Vec::new(),

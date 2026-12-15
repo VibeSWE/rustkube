@@ -78,6 +78,13 @@ pub struct JournalEntry {
     /// Number of plugins in `config_list.plugins` known to have completed `ADD`.
     #[serde(default)]
     pub completed_plugins: usize,
+    /// Indices of plugins in `config_list.plugins` whose `ADD` invocation was
+    /// intentionally short-circuited (for example, `portmap` when no
+    /// `port_mappings` were requested) so `DEL` / `CHECK` / rollback / recovery
+    /// skip them too, while still executing `DEL` whenever `ADD` actually ran
+    /// or no journal record exists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_plugins: Vec<usize>,
     /// Final `CniResult` (when `Committed`) or latest intermediate `prevResult` (when `Pending`/`Deleting`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<CniResult>,
@@ -97,6 +104,7 @@ impl JournalEntry {
             runtime_config: attachment.runtime_config.clone(),
             config_list: config_list.clone(),
             completed_plugins: 0,
+            skipped_plugins: Vec::new(),
             result: None,
         }
     }
@@ -118,8 +126,17 @@ impl JournalEntry {
             runtime_config: attachment.runtime_config.clone(),
             config_list: config_list.clone(),
             completed_plugins: config_list.plugins.len(),
+            skipped_plugins: Vec::new(),
             result,
         }
+    }
+
+    /// Attach plugin indices whose `ADD` was short-circuited so reverse `DEL`
+    /// and recovery replay can skip them safely.
+    #[must_use]
+    pub fn with_skipped_plugins(mut self, skipped_plugins: Vec<usize>) -> Self {
+        self.skipped_plugins = skipped_plugins;
+        self
     }
 
     /// Reconstruct an [`Attachment`] suitable for `DEL` or `CHECK` from this journaled record.

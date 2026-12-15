@@ -3,8 +3,10 @@
 
 use core::fmt;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock, RwLock, RwLockWriteGuard};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockWriteGuard};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
@@ -378,6 +380,7 @@ struct KeyRingSnapshot {
 #[derive(Debug)]
 pub struct SigningKeyRing {
     state: RwLock<Arc<KeyRingSnapshot>>,
+    retire_gen: AtomicU64,
 }
 
 impl SigningKeyRing {
@@ -392,7 +395,17 @@ impl SigningKeyRing {
         };
         Self {
             state: RwLock::new(Arc::new(snap)),
+            retire_gen: AtomicU64::new(0),
         }
+    }
+
+    /// Monotonically incremented whenever a verification key is retired via
+    /// [`Self::retire_verification_key`]; used by [`TokenSuccessCache`] to
+    /// invalidate cached JWT verifications immediately on key retirement.
+    #[inline]
+    #[must_use]
+    pub fn retirement_generation(&self) -> u64 {
+        self.retire_gen.load(Ordering::Acquire)
     }
 
     fn snapshot(&self) -> Arc<KeyRingSnapshot> {
@@ -492,6 +505,7 @@ impl SigningKeyRing {
                 active: Arc::clone(&guard.active),
                 verifiers: next_verifiers,
             });
+            self.retire_gen.fetch_add(1, Ordering::AcqRel);
         }
         Ok(removed)
     }
@@ -1093,6 +1107,7 @@ pub struct SignatureVerifiedToken {
     matched_audiences: Vec<String>,
     kid: String,
     now: i64,
+    not_before_unix: i64,
 }
 
 impl SignatureVerifiedToken {
@@ -1100,6 +1115,210 @@ impl SignatureVerifiedToken {
     #[must_use]
     pub fn kubernetes_claims(&self) -> &KubernetesClaims {
         &self.claims.kubernetes
+    }
+
+    /// The token's JWT `exp` claim (Unix epoch seconds).
+    #[inline]
+    #[must_use]
+    pub fn expires_at_unix(&self) -> i64 {
+        self.claims.exp
+    }
+
+    /// Effective lower validity boundary (`max(nbf, iat) - clock_skew_secs`)
+    /// in Unix epoch seconds; cache hits reject any reading `< not_before_unix`.
+    #[inline]
+    #[must_use]
+    pub const fn not_before_unix(&self) -> i64 {
+        self.not_before_unix
+    }
+}
+
+/// Default TTL for [`TokenSuccessCache`] entries (10 s, matching upstream
+/// Kubernetes `TokenSuccessCacheTTL`).
+pub const DEFAULT_TOKEN_SUCCESS_CACHE_TTL: Duration = Duration::from_secs(10);
+
+const TOKEN_CACHE_SHARDS: usize = 16;
+const TOKEN_CACHE_SHARD_CAP: usize = 256;
+
+/// MVCC revision witness for one bound Kubernetes object (ServiceAccount,
+/// Secret, Pod, or Node) recorded when a ServiceAccount JWT was verified.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CachedBoundObjectRev {
+    /// Kind of the bound object.
+    pub kind: BoundObjectKind,
+    /// Namespace (`""` for cluster-scoped `Node`).
+    pub namespace: String,
+    /// Object name.
+    pub name: String,
+    /// MVCC `mod_rev` observed when the object verified live without deletion.
+    pub mod_rev: u64,
+}
+
+/// Cached verified ServiceAccount JWT identity plus its invalidation witnesses.
+#[derive(Clone, Debug)]
+pub struct CachedTokenEntry {
+    /// Authenticated identity (shared via `Arc` to avoid per-request clones).
+    pub identity: Arc<Identity>,
+    /// Effective lower validity boundary (`max(nbf, iat) - clock_skew_secs`)
+    /// in Unix seconds.
+    pub not_before_unix: i64,
+    /// Token `exp` claim in Unix seconds.
+    pub expires_at_unix: i64,
+    /// `SigningKeyRing::retirement_generation()` observed at verification time.
+    pub key_retire_gen: u64,
+    /// MVCC `mod_rev` witnesses of every bound object checked during verification.
+    pub bound_revs: Arc<[CachedBoundObjectRev]>,
+}
+
+struct StoredTokenEntry {
+    entry: CachedTokenEntry,
+    cached_at: Instant,
+}
+
+#[derive(Default)]
+struct TokenCacheShard {
+    entries: HashMap<[u8; 32], StoredTokenEntry>,
+}
+
+/// Sharded, bounded, short-TTL success cache for verified ServiceAccount JWTs,
+/// keyed by `SHA-256(token)` (never retaining raw bearer token bytes).
+///
+/// Entries are invalidated immediately when:
+/// - the entry exceeds its bounded TTL (`DEFAULT_TOKEN_SUCCESS_CACHE_TTL`, 10 s),
+/// - `now_unix >= entry.expires_at_unix` (JWT expiry),
+/// - the signing key ring's `retirement_generation()` advances (key retirement), or
+/// - the caller detects that any [`CachedBoundObjectRev`] disappeared or changed
+///   `mod_rev` in MVCC storage (instant SA/Pod/Secret/Node deletion/revocation).
+pub struct TokenSuccessCache {
+    ttl: Duration,
+    shards: [Mutex<TokenCacheShard>; TOKEN_CACHE_SHARDS],
+}
+
+impl fmt::Debug for TokenSuccessCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokenSuccessCache")
+            .field("ttl", &self.ttl)
+            .field("shards", &TOKEN_CACHE_SHARDS)
+            .finish()
+    }
+}
+
+impl Default for TokenSuccessCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_TOKEN_SUCCESS_CACHE_TTL)
+    }
+}
+
+impl TokenSuccessCache {
+    /// Creates an empty [`TokenSuccessCache`] with the given entry TTL.
+    #[must_use]
+    pub fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            shards: core::array::from_fn(|_| Mutex::new(TokenCacheShard::default())),
+        }
+    }
+
+    /// Computes the cache key `SHA-256(token)` so raw bearer tokens are never
+    /// retained in memory.
+    #[must_use]
+    pub fn hash_token(token: &str) -> [u8; 32] {
+        let d = digest(&SHA256, token.as_bytes());
+        let mut key = [0_u8; 32];
+        key.copy_from_slice(d.as_ref());
+        key
+    }
+
+    #[inline]
+    fn shard(&self, key: &[u8; 32]) -> &Mutex<TokenCacheShard> {
+        let idx = usize::from(key.first().copied().unwrap_or(0)) & (TOKEN_CACHE_SHARDS - 1);
+        let [first, ..] = &self.shards;
+        self.shards.get(idx).unwrap_or(first)
+    }
+
+    /// Looks up a cached entry, evicting it immediately if expired, past TTL,
+    /// or invalidated by a key retirement.
+    #[must_use]
+    pub fn get(
+        &self,
+        token_hash: &[u8; 32],
+        now_unix: i64,
+        key_retire_gen: u64,
+    ) -> Option<CachedTokenEntry> {
+        if self.ttl.is_zero() {
+            return None;
+        }
+        let mut guard = self
+            .shard(token_hash)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stored = guard.entries.get(token_hash)?;
+        if stored.cached_at.elapsed() >= self.ttl
+            || now_unix < stored.entry.not_before_unix
+            || now_unix >= stored.entry.expires_at_unix
+            || stored.entry.key_retire_gen != key_retire_gen
+        {
+            guard.entries.remove(token_hash);
+            return None;
+        }
+        Some(stored.entry.clone())
+    }
+
+    /// Inserts or refreshes a verified token entry in its shard, evicting
+    /// expired entries or the oldest entry if the shard is at capacity.
+    pub fn insert(&self, token_hash: [u8; 32], entry: CachedTokenEntry) {
+        if self.ttl.is_zero() {
+            return;
+        }
+        let now = Instant::now();
+        let mut guard = self
+            .shard(&token_hash)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.entries.len() >= TOKEN_CACHE_SHARD_CAP && !guard.entries.contains_key(&token_hash)
+        {
+            let ttl = self.ttl;
+            guard
+                .entries
+                .retain(|_, v| now.saturating_duration_since(v.cached_at) < ttl);
+            if guard.entries.len() >= TOKEN_CACHE_SHARD_CAP {
+                if let Some(oldest_key) = guard
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, v)| v.cached_at)
+                    .map(|(k, _)| *k)
+                {
+                    guard.entries.remove(&oldest_key);
+                }
+            }
+        }
+        guard.entries.insert(
+            token_hash,
+            StoredTokenEntry {
+                entry,
+                cached_at: now,
+            },
+        );
+    }
+
+    /// Explicitly removes a single token hash (e.g. when a bound-object MVCC
+    /// revision check fails).
+    pub fn invalidate(&self, token_hash: &[u8; 32]) {
+        let mut guard = self
+            .shard(token_hash)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.entries.remove(token_hash);
+    }
+
+    /// Clears every shard.
+    pub fn clear(&self) {
+        for shard in &self.shards {
+            let mut guard = shard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.entries.clear();
+        }
     }
 }
 
@@ -1184,6 +1403,13 @@ impl ServiceAccountTokenAuthenticator {
         crate::oidc::validate_jwks_uri(&uri)?;
         self.jwks_uri = Some(uri);
         Ok(self)
+    }
+
+    /// Returns the signing key ring's retirement generation counter.
+    #[inline]
+    #[must_use]
+    pub fn key_retirement_generation(&self) -> u64 {
+        self.key_ring.retirement_generation()
     }
 
     /// Returns `true` if an explicit `--service-account-jwks-uri` is configured.
@@ -1597,12 +1823,15 @@ impl ServiceAccountTokenAuthenticator {
 
         let identity = sa_identity_from_claims(&claims)?;
 
+        let not_before_unix = claims.nbf.max(claims.iat).saturating_sub(skew);
+
         Ok(SignatureVerifiedToken {
             identity,
             claims: Box::new(claims),
             matched_audiences,
             kid: verified_kid,
             now,
+            not_before_unix,
         })
     }
 
@@ -1621,6 +1850,7 @@ impl ServiceAccountTokenAuthenticator {
             matched_audiences,
             kid,
             now,
+            not_before_unix: _,
         } = verified;
         let identity = verify_bound_sa_identity(
             identity,
@@ -2402,5 +2632,25 @@ mod tests {
             }
         }
         assert!(stack_ok > 0 && heap_ok > 0 && rejected > 0);
+    }
+
+    #[test]
+    fn token_success_cache_enforces_not_before_unix() {
+        let cache = TokenSuccessCache::new(Duration::from_secs(60));
+        let key = TokenSuccessCache::hash_token("header.payload.sig");
+        cache.insert(
+            key,
+            CachedTokenEntry {
+                identity: Arc::new(Identity::new("system:serviceaccount:default:app")),
+                not_before_unix: 1_000,
+                expires_at_unix: 2_000,
+                key_retire_gen: 7,
+                bound_revs: Arc::from([]),
+            },
+        );
+        assert!(cache.get(&key, 1_000, 7).is_some());
+        // Clock stepping backward below `not_before_unix` must miss and evict.
+        assert!(cache.get(&key, 999, 7).is_none());
+        assert!(cache.get(&key, 1_500, 7).is_none());
     }
 }
