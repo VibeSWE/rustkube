@@ -2394,25 +2394,14 @@ async fn stage<B: VolumeBackend>(
         .asw
         .volume(key)
         .map_or((false, None), |v| (v.mount_proven, v.foreign_root));
-    if let Some(g) = rejected {
-        // rc17 audit2 r10 (E), RC16FC-05-R9-11: never dispatched onto the
-        // very mount that was rejected as not this stage's.
-        let at = staging.clone();
-        blocking(move || {
-            if shows_root(&at, g) {
-                Err(rejected_root_held(&at, false).before_dispatch())
-            } else {
-                Ok(())
-            }
-        })
-        .await?;
-    }
     {
         let s = Arc::clone(shared);
         let mut journal = shared.global_journal(spec);
         journal.stage_mount_required |= proven;
         let dir = dir.clone();
         blocking(move || {
+            check_stage_root(&s, &dir, &journal.driver_name, &journal.volume_handle)
+                .map_err(Error::before_dispatch)?;
             fsops::prepare_stage(&s.root, &s.paths, &s.durable, &journal).map_err(|e| {
                 if matches!(VolData::load(&dir), Ok(None)) {
                     fsops::discard_empty_stage_dirs(&dir);
@@ -2420,7 +2409,8 @@ async fn stage<B: VolumeBackend>(
                 } else {
                     e
                 }
-            })
+            })?;
+            check_stage_root(&s, &dir, &journal.driver_name, &journal.volume_handle)
         })
         .await?;
     }
@@ -2525,13 +2515,43 @@ fn scan_hint(report: &ReconstructionReport) -> Option<String> {
     ))
 }
 
-/// Whether `path` is a mount point opening to the root of generation `g`
-/// (an unreadable path counts as showing it: held, never adopted).
-fn shows_root(path: &Path, g: crate::journal::StageGeneration) -> bool {
-    match observe::capture(path) {
-        Ok(r) => r.generation() == g,
-        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+/// RC16FC-05-R10-07. A change from one rejected root to another
+/// cannot establish identity. Only the recorded generation (including
+/// teardown retries after restart), or an absent mount, clears the hold.
+fn check_stage_root<B: VolumeBackend>(
+    shared: &Shared<B>,
+    dir: &Path,
+    driver: &str,
+    handle: &str,
+) -> Result<()> {
+    let key = UniqueVolumeName::csi(driver, handle);
+    let (trusted, conflict) = shared.lock().asw.volume(&key).map_or((None, false), |v| {
+        (
+            v.stage_root.as_ref().map(Root::generation),
+            v.foreign_root.is_some(),
+        )
+    });
+    let record = VolData::load(dir)?;
+    let stamp = record.as_ref().and_then(|j| j.stage_generation);
+    let mountless =
+        record.is_some_and(|j| j.state == JournalState::Complete && !j.mount_required());
+    if !conflict && trusted.is_none() && stamp.is_none() && !mountless {
+        return Ok(());
     }
+    let at = shared.paths.csi_staging_path(driver, handle);
+    if !shared.snapshot_mounts()?.is_mount_point(&at) {
+        return Ok(());
+    }
+    let current = observe::capture(&at)
+        .map_err(|_| rejected_root_held(&at, false))?
+        .generation();
+    if (stamp.is_none() && trusted.is_none())
+        || stamp.is_some_and(|g| g != current)
+        || trusted.is_some_and(|g| g != current)
+    {
+        return Err(rejected_root_held(&at, false));
+    }
+    Ok(())
 }
 
 /// A staging path that still shows the root rejected as not this stage's
@@ -3152,6 +3172,9 @@ async fn settle_record<B: VolumeBackend>(
         let (s, dir) = (Arc::clone(shared), dir.clone());
         blocking(move || {
             let (root, dirs) = (s.paths.root(), &s.durable);
+            if teardown {
+                check_stage_root(&s, &dir, &want.driver_name, &want.volume_handle)?;
+            }
             match VolData::load(&dir)? {
                 Some(_) if teardown => {
                     VolData::set_unstaging(&dir, &want, root, dirs).map(|()| true)
@@ -3235,6 +3258,18 @@ async fn unstage<B: VolumeBackend>(shared: &Arc<Shared<B>>, csi: &CsiIdentity) -
     // pass or desire that wants the stage supersedes it here too. The
     // written intent stays (no RPC ran); the idempotent re-stage that comes
     // first completes the record again.
+    let s = Arc::clone(shared);
+    let expected = record_identity(csi, &pv);
+    blocking(move || {
+        let dir = s
+            .paths
+            .csi_global_dir(&expected.driver_name, &expected.volume_handle);
+        let have =
+            VolData::load(&dir)?.ok_or_else(|| record_held(&dir, "teardown record disappeared"))?;
+        fsops::check_record_identity(&dir, &have, &expected)?;
+        check_stage_root(&s, &dir, &expected.driver_name, &expected.volume_handle)
+    })
+    .await?;
     unstage_decision(shared, &key)?;
     let req = NodeUnstageVolumeRequest {
         volume_id: csi.volume_handle.clone(),

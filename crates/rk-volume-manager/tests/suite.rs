@@ -8085,3 +8085,83 @@ async fn r12_06_a_refused_journal_is_preserved_on_removal() {
 async fn r12_06_a_replacement_during_unpublish_is_preserved() {
     teardown_replacement(true).await;
 }
+
+/// RC16FC-05-R10-07. The first replacement does not make a second
+/// replacement safe, even after a restart with a durable teardown intent.
+async fn conflicting_stage(replace_again: bool, restart: bool) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    let d = driver("guard.csi", true, &mounts);
+    let spec = |p: &str| pod(p).with_volume("data", pv("guard.csi", "h"));
+    let mgr = manager(&root, in_process(&[&d]), &mounts);
+    mgr.add_pod(&spec("a")).unwrap();
+    mgr.wait_for_pod_volumes_mounted(&uid("a"), T)
+        .await
+        .unwrap();
+    let dir = mgr.paths().csi_global_dir("guard.csi", "h");
+    let at = mgr.paths().csi_staging_path("guard.csi", "h");
+    let key = UniqueVolumeName::csi("guard.csi", "h");
+    let mut record = VolData::load(&dir).unwrap().unwrap();
+    let replace = |name: &str| {
+        std::fs::rename(&at, dir.join(name)).unwrap();
+        std::fs::create_dir(&at).unwrap();
+        std::fs::write(at.join("sentinel"), b"other").unwrap();
+    };
+    replace("original");
+    mgr.add_pod(&spec("b")).unwrap();
+    wait_until("initial root rejected", || {
+        last_error_contains(&mgr, &key, "rejected")
+    })
+    .await;
+    if replace_again {
+        replace("x");
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(
+            d.call_count(NODE_STAGE_VOLUME),
+            1,
+            "restaged onto a second conflicting root"
+        );
+        assert_eq!(
+            VolData::load(&dir).unwrap().unwrap().stage_generation,
+            record.stage_generation
+        );
+    }
+    let mgr = if restart {
+        drop(mgr);
+        record.state = JournalState::TearingDown;
+        record.store(&dir).unwrap();
+        let mgr = manager(&root, in_process(&[&d]), &mounts);
+        mgr.reconstruct().await.unwrap();
+        mgr
+    } else {
+        mgr
+    };
+    mgr.remove_pod(&uid("b"));
+    mgr.remove_pod(&uid("a"));
+    assert!(mgr.wait_for_pod_volumes_torn_down(&uid("a"), T).await);
+    drop(mgr.confirm_unowned_stages(&none()));
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(
+        d.call_count(NODE_UNSTAGE_VOLUME),
+        0,
+        "unstaged a foreign mounted root"
+    );
+    assert_eq!(std::fs::read(at.join("sentinel")).unwrap(), b"other");
+    assert!(last_error_contains(&mgr, &key, "rejected"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r12_07_unstage_never_uses_a_rejected_root() {
+    conflicting_stage(false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r12_07_a_second_replacement_is_still_foreign() {
+    conflicting_stage(true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r12_07_teardown_intent_cannot_bless_a_replacement_on_restart() {
+    conflicting_stage(false, true).await;
+}

@@ -111,6 +111,7 @@ pub(crate) fn prepare_stage(
             } else {
                 let mut j = journal.clone();
                 j.stage_mount_required |= existing.mount_required();
+                j.stage_generation = existing.stage_generation;
                 Some(j)
             }
         }
