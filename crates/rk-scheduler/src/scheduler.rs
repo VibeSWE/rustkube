@@ -2473,6 +2473,16 @@ impl<K: Clock> SchedulerCore<K> {
         // D35: a held Node is admitted too, as no candidate
         // ([`Self::admit_node`]).
         self.renewal_note(obj);
+        // MUTATION (D35): a held Node is evicted (r11).
+        if self
+            .renewal
+            .as_ref()
+            .is_some_and(|g| g.held.contains_key(&obj.0.metadata.uid))
+        {
+            let name = obj.0.metadata.name.clone();
+            self.evict_node(&name);
+            return true;
+        }
         self.admit_node(obj)
     }
 
