@@ -254,24 +254,34 @@ impl<S: BlockStore> Wal<S> {
         last: u64,
     ) -> Result<u64> {
         loop {
-            if st.reject_gen != gen_id {
-                return Self::observe_rejection(&mut st, last);
-            }
-            if st.durable_index >= last {
-                return Ok(last);
-            }
-            if let Some(kind) = st.failed {
-                return Err(err(
-                    kind,
-                    "WAL write failed; the record may or may not be durable",
-                ));
+            if let Some(res) = Self::check_waiter(&mut st, gen_id, last) {
+                return res;
             }
             if st.in_flight {
                 st = self.cv.wait(st).unwrap_or_else(PoisonError::into_inner);
                 continue;
             }
-            st = self.lead(st);
+            match self.lead(st, gen_id, last) {
+                ControlFlow::Break(res) => return res,
+                ControlFlow::Continue(next) => st = next,
+            }
         }
+    }
+
+    fn check_waiter(st: &mut State, gen_id: u64, last: u64) -> Option<Result<u64>> {
+        if st.reject_gen != gen_id {
+            return Some(Self::observe_rejection(st, last));
+        }
+        if st.durable_index >= last {
+            return Some(Ok(last));
+        }
+        if let Some(kind) = st.failed {
+            return Some(Err(err(
+                kind,
+                "WAL write failed; the record may or may not be durable",
+            )));
+        }
+        None
     }
 
     /// The single exit of a waiter whose generation saw a rejection.
@@ -294,7 +304,15 @@ impl<S: BlockStore> Wal<S> {
     }
 
     /// Leader path: take the queue, commit it with the state lock released, publish, wake all.
-    fn lead<'a>(&'a self, mut st: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+    ///
+    /// Evaluates the leader's own completion while already holding `state` so the common case
+    /// (the leader's own record was in this batch) returns without a redundant relock.
+    fn lead<'a>(
+        &'a self,
+        mut st: MutexGuard<'a, State>,
+        gen_id: u64,
+        last: u64,
+    ) -> ControlFlow<Result<u64>, MutexGuard<'a, State>> {
         st.in_flight = true;
         let spare = core::mem::take(&mut st.spare);
         let mut batch = core::mem::replace(&mut st.pending, spare);
@@ -330,6 +348,7 @@ impl<S: BlockStore> Wal<S> {
         }
         st.spare = batch;
         let release = Self::scratch_round(&mut st, big);
+        let done = Self::check_waiter(&mut st, gen_id, last);
         drop(st);
         // Wake with the state lock released: woken waiters do not queue behind this leader.
         self.cv.notify_all();
@@ -337,7 +356,10 @@ impl<S: BlockStore> Wal<S> {
             eng.release_scratch();
         }
         drop(eng);
-        lock(&self.state)
+        match done {
+            Some(outcome) => ControlFlow::Break(outcome),
+            None => ControlFlow::Continue(lock(&self.state)),
+        }
     }
 
     /// Scratch-retention hysteresis (module docs). Returns `true` when the engine's frame

@@ -465,7 +465,12 @@ fn remove(node: &mut Arc<Node>, key: &[u8]) -> Option<Arc<KvEntry>> {
             if child.count == 0 {
                 c.remove(i);
             } else {
-                child.min = child.node.min_key();
+                // Only deleting the subtree's first entry can change `child.min`;
+                // `maybe_merge` appends the right neighbour into the left, preserving
+                // the surviving child's `min`.
+                if removed.key.as_ref() == child.min.as_ref() {
+                    child.min = child.node.min_key();
+                }
                 maybe_merge(c, i);
             }
             Some(removed)
@@ -871,5 +876,22 @@ mod tests {
         }
         assert_eq!(count, 8_000);
         assert_eq!(it.depth, 0);
+    }
+
+    #[test]
+    fn remove_skips_min_key_clone_when_non_min_removed() {
+        let mut t = Tree::default();
+        for i in 0..200u64 {
+            t.upsert(e(&format!("/k/{i:04}"), i));
+        }
+        MIN_KEY_CLONES.with(|c| c.set(0));
+        // Removing a key strictly greater than every child's `min` (e.g. the last key)
+        // never refreshes any child's `min_key`.
+        assert!(t.remove(b"/k/0199").is_some());
+        assert_eq!(MIN_KEY_CLONES.with(std::cell::Cell::get), 0);
+        // Removing the very first key refreshes `min_key` along the left spine.
+        assert!(t.remove(b"/k/0000").is_some());
+        assert!(MIN_KEY_CLONES.with(std::cell::Cell::get) > 0);
+        t.check();
     }
 }

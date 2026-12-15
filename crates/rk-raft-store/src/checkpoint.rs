@@ -51,6 +51,7 @@ use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read as _, Write as _};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::Bytes;
 use rustix::fs::{AtFlags, Dir, Mode, OFlags};
@@ -482,6 +483,47 @@ fn mark_slot_offset(slot: u8, len: usize) -> io::Result<u64> {
     Ok(u64::from(slot) * 4096)
 }
 
+/// Thread-safe handle for in-place `hard-state.marks` slot writes, decoupled from any
+/// lock guarding snapshot file publishing.
+pub trait MarkSlotWriter: Send + Sync {
+    /// Durably writes `bytes` (`<=` [`MARK_SLOT_LEN`]) **in place** at `slot` (`0` or `1`).
+    fn write_mark_slot(&self, slot: u8, bytes: &[u8]) -> io::Result<()>;
+}
+
+/// A `.tmp` checkpoint file already written and `sync_all`'d on disk outside any store
+/// mutex, awaiting atomic `rename` + `fsync(dir)` via [`CheckpointStore::commit_staged`].
+///
+/// Dropping an uncommitted `StagedPublish` best-effort unlinks its `.tmp` file so a
+/// superseded or failed publish never leaves an orphan temporary file behind.
+#[derive(Debug)]
+pub struct StagedPublish {
+    index: u64,
+    tmp_name: String,
+    dir_fd: Option<Arc<OwnedFd>>,
+}
+
+impl Drop for StagedPublish {
+    fn drop(&mut self) {
+        if let Some(dir_fd) = self.dir_fd.take() {
+            let _unused = rustix::fs::unlinkat(&*dir_fd, self.tmp_name.as_str(), AtFlags::empty());
+        }
+    }
+}
+
+/// Thread-safe stager that creates a `.tmp` file, writes its payload, and runs
+/// `sync_all()` completely outside any lock guarding the [`CheckpointStore`].
+pub trait CheckpointStager: Send + Sync {
+    /// Creates, writes, and `sync_all`s `checkpoint-<index>.tmp` with `bytes`.
+    fn stage(&self, index: u64, bytes: &[u8]) -> io::Result<StagedPublish>;
+    /// Creates, streams into (with a 256 KiB buffer), and `sync_all`s
+    /// `checkpoint-<index>.tmp`, returning `(staged, bytes_written)`.
+    fn stage_stream(
+        &self,
+        index: u64,
+        write_fn: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<u64>,
+    ) -> io::Result<(StagedPublish, u64)>;
+}
+
 /// Where checkpoints live. Implementations must make [`Self::publish`] **atomic and
 /// durable**: after `Ok`, a power cut never loses the checkpoint; after an error or a
 /// crash mid-call, [`Self::list`] shows either nothing new or the complete checkpoint.
@@ -572,6 +614,21 @@ pub trait CheckpointStore {
     fn write_mark_slot(&mut self, _slot: u8, _bytes: &[u8]) -> io::Result<()> {
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
+    /// Optional decoupled mark-slot writer whose `write_mark_slot` runs independently of
+    /// any lock protecting snapshot file publishing (`DirCheckpointStore` returns `Some`).
+    fn mark_writer(&self) -> Option<Arc<dyn MarkSlotWriter>> {
+        None
+    }
+    /// Optional decoupled stager for writing + `sync_all`ing `.tmp` checkpoint files
+    /// outside any lock protecting the store (`DirCheckpointStore` returns `Some`).
+    fn stager(&self) -> Option<Arc<dyn CheckpointStager>> {
+        None
+    }
+    /// Atomically commits a `.tmp` file previously staged via [`Self::stager`] (`rename`
+    /// + `fsync(dir)`). Default: `Unsupported`.
+    fn commit_staged(&mut self, _staged: StagedPublish) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
 }
 
 impl<C: CheckpointStore + ?Sized> CheckpointStore for &mut C {
@@ -620,6 +677,15 @@ impl<C: CheckpointStore + ?Sized> CheckpointStore for &mut C {
     }
     fn write_mark_slot(&mut self, slot: u8, bytes: &[u8]) -> io::Result<()> {
         (**self).write_mark_slot(slot, bytes)
+    }
+    fn mark_writer(&self) -> Option<Arc<dyn MarkSlotWriter>> {
+        (**self).mark_writer()
+    }
+    fn stager(&self) -> Option<Arc<dyn CheckpointStager>> {
+        (**self).stager()
+    }
+    fn commit_staged(&mut self, staged: StagedPublish) -> io::Result<()> {
+        (**self).commit_staged(staged)
     }
 }
 
@@ -834,14 +900,149 @@ pub fn parse_checkpoint_file_name(name: &str) -> Option<(u64, bool)> {
 ///
 /// Blocking I/O: only ever called from the store's dedicated checkpoint / writer OS
 /// threads or from synchronous open, never inside an `async fn`.
+/// Decoupled, mutex-protected writer for `hard-state.marks`, holding its own dup'd
+/// directory descriptor so WAL watermark syncs never contend with snapshot publishing.
+#[derive(Debug)]
+struct DirMarkWriter {
+    dir_fd: OwnedFd,
+    file: Mutex<Option<File>>,
+}
+
+impl DirMarkWriter {
+    fn open_or_create_marks(&self) -> io::Result<File> {
+        let rw = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        match rustix::fs::openat(&self.dir_fd, MARK_FILE_NAME, rw, Mode::empty()) {
+            Ok(fd) => return checked_mark_file(File::from(fd)),
+            Err(e) if e == rustix::io::Errno::NOENT => {}
+            Err(e) => return Err(e.into()),
+        }
+        match rustix::fs::unlinkat(&self.dir_fd, MARK_TMP_NAME, AtFlags::empty()) {
+            Ok(()) => {}
+            Err(e) if e == rustix::io::Errno::NOENT => {}
+            Err(e) => return Err(e.into()),
+        }
+        let mut tmp = File::from(rustix::fs::openat(
+            &self.dir_fd,
+            MARK_TMP_NAME,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )?);
+        tmp.write_all(&[0u8; MARK_FILE_LEN])?;
+        tmp.sync_all()?;
+        drop(tmp);
+        rustix::fs::renameat(&self.dir_fd, MARK_TMP_NAME, &self.dir_fd, MARK_FILE_NAME)?;
+        rustix::fs::fsync(&self.dir_fd)?;
+        let fd = rustix::fs::openat(&self.dir_fd, MARK_FILE_NAME, rw, Mode::empty())?;
+        checked_mark_file(File::from(fd))
+    }
+}
+
+impl MarkSlotWriter for DirMarkWriter {
+    fn write_mark_slot(&self, slot: u8, bytes: &[u8]) -> io::Result<()> {
+        use std::os::unix::fs::FileExt as _;
+        let off = mark_slot_offset(slot, bytes.len())?;
+        let mut guard = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.is_none() {
+            *guard = Some(self.open_or_create_marks()?);
+        }
+        let Some(f) = guard.as_ref() else {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        };
+        f.write_all_at(bytes, off)?;
+        // In place inside a preallocated file: no size or name change, so `fdatasync`
+        // makes it durable without a directory `fsync`.
+        f.sync_data()
+    }
+}
+
+/// Decoupled `.tmp` creator / writer / `sync_all` stager for [`DirCheckpointStore`].
+#[derive(Debug)]
+struct DirCheckpointStager {
+    dir_fd: Arc<OwnedFd>,
+}
+
+impl CheckpointStager for DirCheckpointStager {
+    fn stage(&self, index: u64, bytes: &[u8]) -> io::Result<StagedPublish> {
+        let tmp = checkpoint_file_name(index, true);
+        let mut f = File::from(rustix::fs::openat(
+            &*self.dir_fd,
+            tmp.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )?);
+        let res = f.write_all(bytes).and_then(|()| f.sync_all());
+        drop(f);
+        if let Err(e) = res {
+            let _unused = rustix::fs::unlinkat(&*self.dir_fd, tmp.as_str(), AtFlags::empty());
+            return Err(e);
+        }
+        Ok(StagedPublish {
+            index,
+            tmp_name: tmp,
+            dir_fd: Some(Arc::clone(&self.dir_fd)),
+        })
+    }
+
+    fn stage_stream(
+        &self,
+        index: u64,
+        write_fn: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<u64>,
+    ) -> io::Result<(StagedPublish, u64)> {
+        let tmp = checkpoint_file_name(index, true);
+        let f = File::from(rustix::fs::openat(
+            &*self.dir_fd,
+            tmp.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )?);
+        let mut writer = BufWriter::with_capacity(STREAM_BUF_BYTES, f);
+        let res = write_fn(&mut writer)
+            .and_then(|n| writer.flush().map(|()| n))
+            .and_then(|n| {
+                let inner = writer
+                    .into_inner()
+                    .map_err(io::IntoInnerError::into_error)?;
+                inner.sync_all()?;
+                Ok(n)
+            });
+        match res {
+            Ok(n) => Ok((
+                StagedPublish {
+                    index,
+                    tmp_name: tmp,
+                    dir_fd: Some(Arc::clone(&self.dir_fd)),
+                },
+                n,
+            )),
+            Err(e) => {
+                let _unused = rustix::fs::unlinkat(&*self.dir_fd, tmp.as_str(), AtFlags::empty());
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Real-filesystem [`CheckpointStore`]: tmp + `sync_all` + `rename` + `fsync(dir)`.
+///
+/// **Descriptor-pinned** (Astra 6.2 R4 P1-2): the checkpoint directory is opened **once**
+/// into an fd and every later operation — listing, reading, creating the temp file,
+/// `fsync`ing it, the `rename` into place, `unlink`, the directory `fsync` — runs
+/// `*at(2)` relative to that fd (`O_NOFOLLOW` on every name). No path is ever resolved
+/// again for the store's lifetime, so re-pointing an ancestor symlink alias (voter A →
+/// voter B) can never make a live store publish A's checkpoints into B's directory.
+///
+/// Blocking I/O: only ever called from the store's dedicated checkpoint / writer OS
+/// threads or from synchronous open, never inside an `async fn`.
 #[derive(Debug)]
 pub struct DirCheckpointStore {
     /// Diagnostics only (never resolved after open).
     dir: PathBuf,
     fd: OwnedFd,
     owner: u64,
-    /// The mark file, opened read-write on the first [`CheckpointStore::write_mark_slot`].
-    mark: Option<File>,
+    /// Decoupled mark-slot writer (own dup'd directory fd + own mutex).
+    mark: Arc<DirMarkWriter>,
+    /// Decoupled `.tmp` stager (own dup'd directory fd).
+    stager: Arc<DirCheckpointStager>,
 }
 
 /// [`DirCheckpointStore::open_with`] options.
@@ -903,11 +1104,21 @@ impl DirCheckpointStore {
                 "volatile filesystem (tmpfs/ramfs) cannot host durable checkpoints",
             ));
         }
+        let mark_dir_fd = rustix::io::fcntl_dupfd_cloexec(&fd, 0)
+            .map_err(|e| io_err("dup checkpoint dir fd for marks", e.into()))?;
+        let stage_dir_fd = rustix::io::fcntl_dupfd_cloexec(&fd, 0)
+            .map_err(|e| io_err("dup checkpoint dir fd for staging", e.into()))?;
         let store = Self {
             dir: display.into(),
             fd,
             owner: 0,
-            mark: None,
+            mark: Arc::new(DirMarkWriter {
+                dir_fd: mark_dir_fd,
+                file: Mutex::new(None),
+            }),
+            stager: Arc::new(DirCheckpointStager {
+                dir_fd: Arc::new(stage_dir_fd),
+            }),
         };
         store
             .sync_dir()
@@ -953,37 +1164,6 @@ impl DirCheckpointStore {
 
     fn sync_dir(&self) -> io::Result<()> {
         Ok(rustix::fs::fsync(&self.fd)?)
-    }
-
-    /// Opens the existing mark file read-write, or creates it zero-filled and durable
-    /// (tmp + `sync_all` + `rename` + `fsync(dir)`, so it never exists with a partial
-    /// length). An existing file of any other length or type is refused (`InvalidData`).
-    fn open_or_create_marks(&self) -> io::Result<File> {
-        let rw = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        match rustix::fs::openat(&self.fd, MARK_FILE_NAME, rw, Mode::empty()) {
-            Ok(fd) => return checked_mark_file(File::from(fd)),
-            Err(e) if e == rustix::io::Errno::NOENT => {}
-            Err(e) => return Err(e.into()),
-        }
-        // A `.tmp` left by a crashed creation is never read: replace it.
-        match self.unlink(MARK_TMP_NAME) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        let mut tmp = File::from(rustix::fs::openat(
-            &self.fd,
-            MARK_TMP_NAME,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_raw_mode(0o600),
-        )?);
-        tmp.write_all(&[0u8; MARK_FILE_LEN])?;
-        tmp.sync_all()?;
-        drop(tmp);
-        rustix::fs::renameat(&self.fd, MARK_TMP_NAME, &self.fd, MARK_FILE_NAME)?;
-        self.sync_dir()?;
-        let fd = rustix::fs::openat(&self.fd, MARK_FILE_NAME, rw, Mode::empty())?;
-        checked_mark_file(File::from(fd))
     }
 }
 
@@ -1089,11 +1269,10 @@ impl CheckpointStore for DirCheckpointStore {
     }
 
     fn publish(&mut self, index: u64, bytes: &[u8]) -> io::Result<()> {
-        let _ = self.publish_stream(index, &mut |w| {
-            w.write_all(bytes)?;
-            Ok(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
-        })?;
-        Ok(())
+        // Direct write without allocating a 256 KiB `BufWriter` (avoids heap churn on
+        // 46-byte hard-state sidecar writes and already-buffered snapshot blobs).
+        let staged = self.stager.stage(index, bytes)?;
+        self.commit_staged(staged)
     }
 
     fn publish_stream(
@@ -1101,50 +1280,8 @@ impl CheckpointStore for DirCheckpointStore {
         index: u64,
         write_fn: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<u64>,
     ) -> io::Result<u64> {
-        let tmp = checkpoint_file_name(index, true);
-        let target = checkpoint_file_name(index, false);
-        // Astra 6.2 R5 P1-4: exclusive creation, never `O_TRUNC` — a `.tmp` name that is
-        // already occupied (e.g. hard-linked to a durable `.chk` after the startup sweep)
-        // fails with `EEXIST` instead of truncating that inode.
-        let f = File::from(rustix::fs::openat(
-            &self.fd,
-            tmp.as_str(),
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_raw_mode(0o600),
-        )?);
-        let replaced =
-            rustix::fs::statat(&self.fd, target.as_str(), AtFlags::SYMLINK_NOFOLLOW).is_ok();
-        let mut writer = BufWriter::with_capacity(STREAM_BUF_BYTES, f);
-        let written = write_fn(&mut writer)
-            .and_then(|n| writer.flush().map(|()| n))
-            .and_then(|n| {
-                let inner = writer
-                    .into_inner()
-                    .map_err(io::IntoInnerError::into_error)?;
-                inner.sync_all()?;
-                drop(inner);
-                rustix::fs::renameat(&self.fd, tmp.as_str(), &self.fd, target.as_str())
-                    .map_err(io::Error::from)?;
-                Ok(n)
-            });
-        let n = match written {
-            Ok(n) => n,
-            Err(e) => {
-                // The `.tmp` is ours (created `O_EXCL`): unlink it so a retry can recreate it.
-                drop(self.unlink(&tmp));
-                return Err(e);
-            }
-        };
-        self.sync_dir().map_err(|e| {
-            // The file is visible (maybe durably): roll a brand-new one back, best effort.
-            // Even a rollback that seems to succeed cannot prove the rename never reached
-            // the media after a failed directory `fsync`, so the error stays ambiguous.
-            if !replaced {
-                drop(self.unlink(&target));
-                drop(self.sync_dir());
-            }
-            ambiguous_publish(e)
-        })?;
+        let (staged, n) = self.stager.stage_stream(index, write_fn)?;
+        self.commit_staged(staged)?;
         Ok(n)
     }
 
@@ -1192,18 +1329,41 @@ impl CheckpointStore for DirCheckpointStore {
     }
 
     fn write_mark_slot(&mut self, slot: u8, bytes: &[u8]) -> io::Result<()> {
-        use std::os::unix::fs::FileExt as _;
-        let off = mark_slot_offset(slot, bytes.len())?;
-        if self.mark.is_none() {
-            self.mark = Some(self.open_or_create_marks()?);
-        }
-        let Some(f) = self.mark.as_ref() else {
-            return Err(io::Error::from(io::ErrorKind::NotFound));
-        };
-        f.write_all_at(bytes, off)?;
-        // In place inside a preallocated file: no size or name change, so `fdatasync`
-        // makes it durable without a directory `fsync`.
-        f.sync_data()
+        self.mark.write_mark_slot(slot, bytes)
+    }
+
+    fn mark_writer(&self) -> Option<Arc<dyn MarkSlotWriter>> {
+        Some(Arc::clone(&self.mark) as Arc<dyn MarkSlotWriter>)
+    }
+
+    fn stager(&self) -> Option<Arc<dyn CheckpointStager>> {
+        Some(Arc::clone(&self.stager) as Arc<dyn CheckpointStager>)
+    }
+
+    fn commit_staged(&mut self, mut staged: StagedPublish) -> io::Result<()> {
+        let target = checkpoint_file_name(staged.index, false);
+        let replaced =
+            rustix::fs::statat(&self.fd, target.as_str(), AtFlags::SYMLINK_NOFOLLOW).is_ok();
+        rustix::fs::renameat(
+            &self.fd,
+            staged.tmp_name.as_str(),
+            &self.fd,
+            target.as_str(),
+        )
+        .map_err(io::Error::from)?;
+        // Renamed into place: disarm the `.tmp` unlink guard.
+        staged.dir_fd = None;
+        self.sync_dir().map_err(|e| {
+            // The file is visible (maybe durably): roll a brand-new one back, best effort.
+            // Even a rollback that seems to succeed cannot prove the rename never reached
+            // the media after a failed directory `fsync`, so the error stays ambiguous.
+            if !replaced {
+                drop(self.unlink(&target));
+                drop(self.sync_dir());
+            }
+            ambiguous_publish(e)
+        })?;
+        Ok(())
     }
 }
 
