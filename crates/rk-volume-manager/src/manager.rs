@@ -2652,6 +2652,31 @@ fn csi_dir_owner(st: &State, pod: &PodUid, name: &str) -> Option<PodMountState> 
         })
 }
 
+/// RC16FC-05-R10-09. The directory alone cannot identify an inline
+/// publication. Its pod-scoped key, driver and handle all have to match.
+fn published_as(
+    st: &State,
+    pod: &PodUid,
+    driver: &str,
+    handle: &str,
+    dir: &str,
+    ephemeral: bool,
+) -> bool {
+    let key = if ephemeral {
+        UniqueVolumeName::pod_scoped(VolumePlugin::Csi, pod, dir)
+    } else {
+        UniqueVolumeName::csi(driver, handle)
+    };
+    st.asw.volume(&key).is_some_and(|v| {
+        v.foreign.is_none()
+            && v.csi.as_ref().is_some_and(|c| {
+                c.ephemeral == ephemeral && c.driver == driver && c.volume_handle == handle
+            })
+            && v.publications()
+                .any(|(p, m)| p == pod && m.dir_name == dir && confirmed(m))
+    })
+}
+
 /// A driver-confirmed publication: `Published`, or a recovered one (its
 /// `complete` journal was driver-confirmed before the restart) awaiting
 /// its republish. Only these attribute a live mount.
@@ -4276,6 +4301,25 @@ impl<B: VolumeBackend> VolumeManager<B> {
                 "volume manager is shut down",
             ));
         }
+        // A teardown between host filtering and registration cannot
+        // turn this fallback into a new first publication.
+        for v in &pod.volumes {
+            if let Some(c) = v.spec.as_csi() {
+                if !published_as(
+                    &st,
+                    &pod.uid,
+                    &c.driver,
+                    &c.volume_handle,
+                    v.spec.dir_name(&v.name),
+                    c.ephemeral,
+                ) {
+                    return Err(Error::new(
+                        ErrorKind::NotPublished,
+                        "CSI publication changed during refresh",
+                    ));
+                }
+            }
+        }
         let mut merged = pod.clone();
         for key in st.dsw.pod_volumes(&pod.uid) {
             let Some(dm) = st.dsw.volume(key).and_then(|d| d.pods.get(&pod.uid)) else {
@@ -4316,16 +4360,16 @@ impl<B: VolumeBackend> VolumeManager<B> {
         driver: &str,
         volume_handle: &str,
         dir_name: &str,
+        ephemeral: bool,
     ) -> bool {
-        let st = self.shared.lock();
-        let key = UniqueVolumeName::csi(driver, volume_handle);
-        st.asw.volume(&key).is_some_and(|v| {
-            v.publications().any(|(p, m)| {
-                p == pod
-                    && m.dir_name == dir_name
-                    && (m.state == PodMountState::Published || m.recovered)
-            })
-        })
+        published_as(
+            &self.shared.lock(),
+            pod,
+            driver,
+            volume_handle,
+            dir_name,
+            ephemeral,
+        )
     }
 
     /// The server path's synced desired state (rc17 audit2 RC16FC-05-D, r8
