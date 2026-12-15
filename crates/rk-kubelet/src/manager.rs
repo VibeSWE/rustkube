@@ -29,7 +29,7 @@ use crate::node::{NodeHealth, NodeStatusOutcome, NodeStatusReporter, register_no
 use crate::pod_worker::{
     cleanup_orphan, list_pod_log_dirs, run_worker, teardown_pod_offline, teardown_pod_runtime,
 };
-use crate::probes::{ProbeEvent, ProbeManager};
+use crate::probes::{ProbeEvent, ProbeKind, ProbeManager};
 use crate::runtime::{PodNetwork, PodRuntime, RuntimeEvent, RuntimeEventKind};
 use crate::status::StatusManager;
 use crate::volumes::VolumeManager;
@@ -1677,6 +1677,19 @@ async fn probe_pump<E: KubeletEnv>(sh: Arc<Shared<E>>, mut rx: mpsc::Receiver<Pr
             _ = stop.changed() => return,
         };
         let Some(ev) = ev else { return };
+        if ev.transition && ev.kind == ProbeKind::Readiness {
+            // Upstream `syncLoopIteration`: readiness updates go straight to
+            // `statusManager.SetContainerReadiness` (`kubelet.go:2813-2815`),
+            // a local, non-blocking update the status publisher delivers —
+            // also while the pod worker is busy (a terminating pod's kill).
+            // The stored result is applied, never the event's, so an update
+            // queued before the container's probes stopped is dropped.
+            sh.probes.apply_readiness(&ev.container_id, |ready| {
+                let _changed =
+                    sh.status
+                        .set_container_readiness(&ev.pod_uid, &ev.container_id, ready);
+            });
+        }
         if !ev.message.is_empty() {
             let pod = lock(&sh.senders)
                 .get(&ev.pod_uid)

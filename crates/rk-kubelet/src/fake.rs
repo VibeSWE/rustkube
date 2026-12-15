@@ -222,6 +222,9 @@ struct ApiState {
     faults: VecDeque<(FakeVerb, String, ClientError)>,
     /// Writes committed and then failed (the response is lost).
     lost_responses: VecDeque<(FakeVerb, String, ClientError)>,
+    /// Faults armed the moment a lost response fires
+    /// ([`FakeApiServer::fault_after_lost_response`]).
+    after_lost: Vec<(FakeVerb, String, ClientError)>,
     calls: Vec<FakeCall>,
     watch_epoch: u64,
     open_watches: usize,
@@ -689,6 +692,7 @@ impl FakeApiServer {
         let mut st = lock(&self.inner.state);
         st.faults.clear();
         st.lost_responses.clear();
+        st.after_lost.clear();
     }
 
     /// The next `verb` (only [`FakeVerb::UpdateStatus`] honours it) on
@@ -699,6 +703,15 @@ impl FakeApiServer {
         lock(&self.inner.state)
             .lost_responses
             .push_back((verb, resource.to_owned(), error));
+    }
+
+    /// Arms `error` for the next `verb` on `resource` the moment a lost
+    /// response ([`Self::lose_next_response`]) fires, atomically with that
+    /// write: the caller's retry cannot slip in before it.
+    pub fn fault_after_lost_response(&self, verb: FakeVerb, resource: &str, error: ClientError) {
+        lock(&self.inner.state)
+            .after_lost
+            .push((verb, resource.to_owned(), error));
     }
 
     /// Delays every `GET` of `resource` by `d` (tokio time; the call is
@@ -1191,7 +1204,11 @@ impl RkClient for FakeApiServer {
                     .iter()
                     .position(|(v, r, _)| *v == FakeVerb::UpdateStatus && r == res);
                 match lost.and_then(|i| st.lost_responses.remove(i)) {
-                    Some((_, _, e)) => Err(e),
+                    Some((_, _, e)) => {
+                        let armed = std::mem::take(&mut st.after_lost);
+                        st.faults.extend(armed);
+                        Err(e)
+                    }
                     None => Ok(raw),
                 }
             }
@@ -1434,6 +1451,8 @@ struct RtState {
     /// Total number of `list_sandboxes` calls started.
     list_sandboxes_started: u64,
     events: Option<mpsc::Sender<RuntimeEvent>>,
+    /// No event is delivered (a CRI runtime without an event stream).
+    events_muted: bool,
     /// Pods with a leaked container rootfs (no sandbox record).
     leaked: BTreeSet<String>,
     /// Remaining injected `start_container` failures per container name.
@@ -1662,7 +1681,7 @@ impl RtInner {
     }
 
     fn emit(st: &RtState, pod_uid: &str, id: &str, kind: RuntimeEventKind) {
-        if let Some(tx) = &st.events {
+        if let Some(tx) = st.events.as_ref().filter(|_| !st.events_muted) {
             let _full = tx
                 .try_send(RuntimeEvent {
                     pod_uid: pod_uid.to_owned(),
@@ -1732,6 +1751,7 @@ impl FakeRuntime {
                     max_creates_in_flight: 0,
                     list_sandboxes_started: 0,
                     events: None,
+                    events_muted: false,
                     leaked: BTreeSet::new(),
                     fail_starts: HashMap::new(),
                     reject_stop_exited: false,
@@ -2194,6 +2214,13 @@ impl FakeRuntime {
         } else {
             st.fail_listing_of.remove(pod_uid);
         }
+    }
+
+    /// Stops (`true`) or resumes delivering lifecycle events, like a CRI
+    /// runtime without an event stream: the kubelet then only learns of
+    /// container exits from its own listings.
+    pub fn mute_events(&self, muted: bool) {
+        lock(&self.inner.state).events_muted = muted;
     }
 
     /// Fails the next `n` `list_containers` calls (a transient runtime
