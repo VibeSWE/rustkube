@@ -1,0 +1,93 @@
+# DO NOT LAND. Isolated synthetic installer checks only.
+name: rc17 install-service r12 logging fixture
+
+on:
+  push:
+    branches: ["t3/rc17-install-service-agent-flags-r12-verify-b"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [verify]
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: toolchain
+        run: |
+          git log --oneline -12
+          rustup default 1.100.1
+          rustc --version
+          if command -v clang && command -v ld.lld; then
+            echo CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang >> "$GITHUB_ENV"
+            echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+          fi
+      - name: require isolated fixture backend
+        run: |
+          grep -q "injected stop failure" crates/rustkube/src/uninstall/tests/r9.rs
+          grep -q "File::create_new" crates/rustkube/src/uninstall/tests/r10.rs
+          grep -q 'fn fixture_network()' crates/rustkube/src/uninstall/tests.rs
+          grep -q 'keep_node_network: true' crates/rustkube/src/uninstall/tests/r9.rs
+          grep -q 'keep_node_network: true' crates/rustkube/src/uninstall/tests/r10.rs
+      - name: Repeat just the failed case on the exact original slice
+        run: |
+          set -euo pipefail
+          git checkout -q c26d1f6cd60ce922b17da422a3accfdb62e28442
+          git rev-parse HEAD
+          cargo nextest run --locked -p rustkube --lib -E 'test(=install_sh_tests::install_sh_a_refused_install_changes_nothing)'
+      - name: Verify the corrected head
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          git checkout -q "$GITHUB_SHA^"
+          git log -1 --format='%H %T %s'
+          test "$(git diff --name-only HEAD^ HEAD)" = crates/rustkube/src/install_sh_tests.rs
+          sudo mkdir -p /tmp/rk-bind/src /tmp/rk-bind/dst
+          sudo mount --bind /tmp/rk-bind/src /tmp/rk-bind/dst
+          export RK_R4_BIND_FIXTURE=/tmp/rk-bind/dst
+          ./scripts/verify-crate.sh rustkube
+      - name: Repeat concurrent tee and staged refusal for both role orders 32 times
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "$GITHUB_SHA^")"
+          bin=$(cargo test --locked -p rustkube --lib --no-run --message-format=json | jq -r 'select(.reason=="compiler-artifact" and .target.name=="rustkube" and .profile.test and .executable!=null) | .executable')
+          test -x "$bin"
+          for i in {1..32}; do
+            "$bin" --exact install_sh_tests::install_sh_a_refused_install_changes_nothing | tee "$RUNNER_TEMP/focused.log"
+            grep -q 'test result: ok. 1 passed; 0 failed' "$RUNNER_TEMP/focused.log"
+          done
+          echo "Focused 32/32 passed, both orders each"
+      - name: Check the changed test target on Rust 1.85
+        if: ${{ !cancelled() }}
+        run: |
+          rustup toolchain install 1.85.0 --profile minimal
+          cargo +1.85.0 check --locked -p rustkube --tests
