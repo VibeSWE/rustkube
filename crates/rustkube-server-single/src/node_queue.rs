@@ -163,6 +163,61 @@ impl NodeQueue {
     }
 }
 
+/// F-326 D32: the `resourceVersion`s the node controller's own successful
+/// Node writes (fences, assignments, spec passes) returned, per Node. The
+/// informer event carrying exactly one of them is that write coming back:
+/// it neither runs the Node now nor clears its backoff, so a failing Node
+/// whose fence succeeds cannot retrigger itself past its backoff. Every
+/// other event keeps upstream `Add` semantics. An event forgets the Node's
+/// revisions up to its own (a later revision supersedes them); at most
+/// [`SELF_WRITES_PER_NODE`] are kept per Node.
+#[derive(Debug, Default)]
+pub(crate) struct SelfWrites {
+    by_node: BTreeMap<String, BTreeSet<u64>>,
+}
+
+/// Most self-written revisions remembered per Node ([`SelfWrites`]).
+const SELF_WRITES_PER_NODE: usize = 8;
+
+impl SelfWrites {
+    /// Records the revisions `node`'s writes returned (non-numeric ones
+    /// are never matched, so they are not kept).
+    pub(crate) fn record(&mut self, node: &str, rvs: impl IntoIterator<Item = String>) {
+        for rv in rvs {
+            let Ok(rv) = rv.parse::<u64>() else {
+                continue;
+            };
+            let set = self.by_node.entry(node.to_owned()).or_default();
+            set.insert(rv);
+            while set.len() > SELF_WRITES_PER_NODE {
+                set.pop_first();
+            }
+        }
+    }
+
+    /// `true` when revision `rv` of `node` is one of its own writes (then
+    /// forgotten, with every older one).
+    pub(crate) fn is_own(&mut self, node: &str, rv: &str) -> bool {
+        let Ok(rv) = rv.parse::<u64>() else {
+            return false;
+        };
+        let Some(set) = self.by_node.get_mut(node) else {
+            return false;
+        };
+        let own = set.contains(&rv);
+        set.retain(|r| *r > rv);
+        if set.is_empty() {
+            self.by_node.remove(node);
+        }
+        own
+    }
+
+    /// `node` is gone: its revisions are dropped.
+    pub(crate) fn forget(&mut self, node: &str) {
+        self.by_node.remove(node);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use rk_workqueue::DelayingQueueConfig;
@@ -270,5 +325,23 @@ mod tests {
         assert_eq!(take(&mut q).await.as_deref(), Some("b"));
         q.add_rate_limited("b".to_owned());
         assert!(!q.is_waiting("b"));
+    }
+
+    /// D32: only the exact revision a write returned is the controller's
+    /// own; a newer event supersedes older ones, a deletion forgets them.
+    #[test]
+    fn self_writes_match_only_revisions_this_controller_wrote() {
+        let mut w = SelfWrites::default();
+        w.record("a", ["10".to_owned(), "12".to_owned(), "x".to_owned()]);
+        assert!(!w.is_own("a", "11"), "an external revision runs the Node");
+        assert!(!w.is_own("b", "12"), "another Node's");
+        assert!(w.is_own("a", "12"));
+        assert!(!w.is_own("a", "10"), "superseded by revision 12");
+        w.record("a", (20..40).map(|r| r.to_string()));
+        assert!(!w.is_own("a", "20"), "only the newest are kept");
+        assert!(w.is_own("a", "39"));
+        w.record("a", ["50".to_owned()]);
+        w.forget("a");
+        assert!(!w.is_own("a", "50"), "a deletion forgets the Node");
     }
 }
