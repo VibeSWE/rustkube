@@ -18,6 +18,7 @@ mod fake;
 mod podgc;
 mod prop_w5b;
 mod pvexpand;
+mod rc17_gc_absent_owner;
 mod regress;
 mod regress_f113;
 mod regress_r10;
