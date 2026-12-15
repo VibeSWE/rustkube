@@ -450,6 +450,20 @@ fn published_last_state(
         .and_then(|ps| ps.last_state.terminated.as_deref().cloned())
 }
 
+/// F340-R4-12: exited attempt `x` of `c` restarts. An unknown exit (the
+/// failed decision on a CRI-unknown container,
+/// [`PodWorker::fail_unknown_init`], or the runtime's own
+/// `ContainerStatusUnknown`) carries no real exit code: the effective
+/// policy alone decides, no rule is matched against it.
+fn exit_restarts(c: &v1::Container, policy: &str, x: &ContainerInfo) -> bool {
+    match x.exit.as_ref() {
+        Some(e) if e.reason == crate::status::REASON_STATUS_UNKNOWN => {
+            crate::lifecycle::policy_restarts(c, policy)
+        }
+        e => container_should_restart(c, policy, e.map_or(0, |e| e.code)),
+    }
+}
+
 /// F-340: whether a journal attempt's termination has no message to read
 /// back (rebuilt from the published status, or lost with its record).
 fn quiet_attempt(a: &crate::container_journal::Attempt) -> bool {
@@ -4489,7 +4503,7 @@ impl<E: KubeletEnv> Worker<E> {
             if let Some(x) = self.current_or_journal(groups, &c.name) {
                 if x.state == ContainerRunState::Exited
                     && !x.succeeded()
-                    && !container_should_restart(c, policy, x.exit.as_ref().map_or(0, |e| e.code))
+                    && !exit_restarts(c, policy, &x)
                     && !self.st.spec_changed.contains(&x.id)
                     && self
                         .st
@@ -4601,7 +4615,10 @@ impl<E: KubeletEnv> Worker<E> {
                 .max(observed_init_progress(&pod, groups));
         }
         for (i, c) in pod.spec.init_containers.iter().enumerate() {
-            let cur = groups.get(&c.name).and_then(|g| g.current.as_ref());
+            let decided = self.decided(groups, &c.name);
+            let cur = decided
+                .as_ref()
+                .or_else(|| groups.get(&c.name).and_then(|g| g.current.as_ref()));
             let previously_initialized = self.st.initialized || i < self.st.init_progress;
             if is_sidecar(c) {
                 let up = Box::pin(self.sync_sidecar(c, cur, groups)).await?;
@@ -4641,15 +4658,26 @@ impl<E: KubeletEnv> Worker<E> {
                 Some(x) if x.succeeded() => {
                     self.st.init_progress = self.st.init_progress.max(i + 1);
                 }
-                // Indeterminate (CRI `CONTAINER_UNKNOWN`): never a success;
-                // stopped, and the app containers wait for a definite exit.
+                // Indeterminate (CRI `CONTAINER_UNKNOWN`): never a success.
+                // F340-R4-12: upstream `computeInitContainerActions`
+                // (kuberuntime_container.go:1244-1262) counts it as failed:
+                // under an effective `Never` (the policy alone decides; no
+                // exit code exists to match a rule) the pod is killed with
+                // no init container started again — the failed decision is
+                // durable before the stop, so a clean exit on that stop
+                // never authorizes the app. Otherwise it is stopped and
+                // restarted.
                 Some(x) if x.state == ContainerRunState::Unknown => {
-                    self.stop_unknown(x).await;
+                    if crate::lifecycle::policy_restarts(c, &policy) {
+                        self.stop_unknown(x).await;
+                    } else {
+                        let x = x.clone();
+                        self.fail_unknown_init(&x).await;
+                    }
                     return Ok(false);
                 }
                 Some(x) if x.state == ContainerRunState::Exited => {
-                    let code = x.exit.as_ref().map_or(0, |e| e.code);
-                    if container_should_restart(c, &policy, code) || self.replace_forced(&x.id) {
+                    if exit_restarts(c, &policy, x) || self.replace_forced(&x.id) {
                         Box::pin(self.restart(c, x, true)).await?;
                     }
                     return Ok(false);
@@ -4700,6 +4728,14 @@ impl<E: KubeletEnv> Worker<E> {
                         Box::pin(self.restart(c, &x, false)).await?;
                     }
                 }
+                // F340-R4-7 (coordinator ruling r5, upstream parity): a
+                // `Created` record is retried whatever the restart policy —
+                // upstream `ShouldContainerBeRestarted` restarts a created
+                // (and an unknown) container regardless of policy
+                // (container/helpers.go:106-109), and containerd keeps the
+                // same window between its create and a payload's exec. A
+                // native launch the runtime cannot prove unlaunched is not
+                // `Created` (F340-R3-4): it is a run.
                 Some(x) => {
                     self.st.created_retry.insert(c.name.clone(), x.id.clone());
                     Box::pin(self.start(c, x.attempt, false)).await?;
@@ -4814,11 +4850,79 @@ impl<E: KubeletEnv> Worker<E> {
         name: &str,
     ) -> Option<ContainerInfo> {
         let e = self.st.journal.get(name)?;
+        if let Some(d) = self.decided(groups, name) {
+            return Some(d);
+        }
         let rt = groups.get(name).and_then(|g| g.current.as_ref());
         if rt.is_some_and(|x| x.attempt >= e.current.attempt) {
             return None;
         }
         Some(e.info(&self.uid))
+    }
+
+    /// F340-R4-12: the journal's durable decision on the very attempt the
+    /// runtime lists (a failed CRI-unknown regular init container under an
+    /// effective `Never`, [`Self::fail_unknown_init`]) is final over a later
+    /// runtime exit (a clean exit on the stop). Only that decision can make
+    /// the two differ: real exits are final and merged from the runtime.
+    fn decided(&self, groups: &HashMap<String, Incarnations>, name: &str) -> Option<ContainerInfo> {
+        let e = self.st.journal.get(name)?;
+        let x = groups.get(name).and_then(|g| g.current.as_ref())?;
+        let a = &e.current;
+        let code = |z: &Option<crate::runtime::ContainerExit>| z.as_ref().map(|z| z.code);
+        let same = x.state == ContainerRunState::Exited && code(&x.exit) == code(&a.exit);
+        (x.id == a.id && a.phase == Phase::Exited && !a.synthetic && !same)
+            .then(|| e.info(&self.uid))
+    }
+
+    /// F340-R4-12: records (durably, before anything is stopped) that the
+    /// CRI-unknown regular init container `x` failed and is not restarted
+    /// (rendered as upstream renders an unknown container: 137 /
+    /// `ContainerStatusUnknown`), then stops it. A failed write stops
+    /// nothing (retried).
+    async fn fail_unknown_init(&mut self, x: &ContainerInfo) {
+        let now = system_time_ns(self.sh.deps.clock.now());
+        let Some(e) = self
+            .st
+            .journal
+            .get_mut(&x.name)
+            .filter(|e| e.current.id == x.id)
+        else {
+            self.set_wake(UNKNOWN_STATE_RESYNC);
+            return;
+        };
+        let _advanced = e.observe(&Observed::of(x));
+        e.current.phase = Phase::Exited;
+        e.current.exit = Some(crate::runtime::ContainerExit {
+            code: 137,
+            signal: 0,
+            reason: crate::status::REASON_STATUS_UNKNOWN.to_owned(),
+            finished_ns: now,
+        });
+        e.current.synthetic = false;
+        e.replace = false;
+        e.forced = false;
+        if self.persist_journal().is_err() {
+            self.set_wake(UNKNOWN_STATE_RESYNC);
+            return;
+        }
+        self.sh.probes.stop(&x.id);
+        if let Err(e) = self
+            .sh
+            .deps
+            .runtime
+            .stop_container(&x.id, defaults::MIN_SIDECAR_GRACE)
+            .await
+        {
+            let msg = format!(
+                "failed to stop container {} in unknown state: {}",
+                x.name,
+                e.detail()
+            );
+            self.record("", EventType::Warning, reason::FAILED_KILL_POD, &msg)
+                .await;
+        }
+        self.set_wake(UNKNOWN_STATE_RESYNC);
     }
 
     /// The runtime's current incarnation of `name`, unless the journal
@@ -6594,6 +6698,9 @@ impl<E: KubeletEnv> Worker<E> {
         terminating: bool,
     ) -> ContainerView {
         let mut inc = groups.get(&c.name).cloned().unwrap_or_default();
+        if let Some(d) = self.decided(groups, &c.name) {
+            inc.current = Some(d);
+        }
         // F-340 rule 1: rendering is keyed on runtime evidence. A container
         // the runtime does not list is reported from its previous API status
         // (upstream `convertToAPIContainerStatuses`, status.rs
