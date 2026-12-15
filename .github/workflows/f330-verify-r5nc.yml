@@ -1,0 +1,57 @@
+# DO NOT LAND: F-330 r5 negative controls on the F-340 r4 base.
+name: F-330 verify r5 NC
+
+on:
+  push:
+    branches:
+      - t3/rc17-f330-verify-r5nc*
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  nc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: nc1-base-r1-r2-r5
+            sha: d8cf95d830643e23bab2a4582d7e168c7a9a9d78
+            filter: test(/stale_status/)
+          - name: nc2a-no-image-journal
+            sha: dfe94edc9d09033e6f7444706e4e39ee77d79776
+            filter: test(/stale_status_r5/)
+          - name: nc2b-spec-change-not-forced
+            sha: 04a18c948c3f1d79996908a52f090e5644da1233
+            filter: test(/stale_status_r4::owed_replacement/) | test(/stale_status_r3/) | test(/stale_status_r5::image/)
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 1
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -1
+      - name: nextest
+        run: |
+          set -o pipefail
+          cargo nextest run --locked --no-fail-fast -p rk-kubelet -E '${{ matrix.filter }}' 2>&1 | tee nt.log
+      - name: failures
+        if: always()
+        run: |
+          grep -E '^\s+(FAIL|PASS)' nt.log | sort -u || true
+          grep -E 'Summary|^error' nt.log || true
+          grep -A6 'panicked at' nt.log | grep -v '^--$' | cut -c1-500 || true
+          grep -B2 -A14 '^error' nt.log | head -150 || true
