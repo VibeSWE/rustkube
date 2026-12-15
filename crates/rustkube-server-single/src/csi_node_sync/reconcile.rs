@@ -120,18 +120,18 @@ pub(crate) mod test_clock {
     }
 
     tokio::task_local! {
-        static CLOCK: mpsc::UnboundedSender<Nap>;
+        static CLOCK: mpsc::Sender<Nap>;
     }
 
     /// Runs `f` (the loop) with its sleeps announced on `clock`.
-    pub(crate) async fn scope<F: Future>(clock: mpsc::UnboundedSender<Nap>, f: F) -> F::Output {
+    pub(crate) async fn scope<F: Future>(clock: mpsc::Sender<Nap>, f: F) -> F::Output {
         CLOCK.scope(clock, f).await
     }
 
     pub(super) async fn sleep(dur: Duration) {
         if let Ok(clock) = CLOCK.try_with(Clone::clone) {
             let (release, released) = oneshot::channel();
-            if clock.send(Nap { dur, release }).is_ok() {
+            if clock.send(Nap { dur, release }).await.is_ok() {
                 let _released = released.await;
                 return;
             }

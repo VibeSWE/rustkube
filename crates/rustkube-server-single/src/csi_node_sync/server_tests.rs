@@ -1698,7 +1698,7 @@ async fn r5_3_a_stale_removal_is_repaired_by_the_next_pass() {
         .expect("registered again");
     faults.watch_stall.store(true, Ordering::SeqCst);
     let (looping, mut clock) = run_clocked(&sync);
-    observe(async {
+    Box::pin(observe(async {
         let idle = clock.idle(EVIDENCE_RESYNC).await;
         faults.barrier_release.notify_one();
         faults.late_landed.notified().await;
@@ -1715,7 +1715,7 @@ async fn r5_3_a_stale_removal_is_repaired_by_the_next_pass() {
             names(&csi_node(r).await.unwrap()).contains(X),
             "x restored by the periodic pass"
         );
-    })
+    }))
     .await;
     looping.abort();
     let _errors = Box::pin(sync.pass()).await;
@@ -1794,7 +1794,7 @@ async fn r5_5_a_late_write_of_a_previous_process_is_reconciled() {
     let _errors = Box::pin(sync.pass()).await;
     faults.watch_stall.store(true, Ordering::SeqCst);
     let (looping, mut clock) = run_clocked(&sync);
-    observe(async {
+    Box::pin(observe(async {
         let idle = clock.idle(EVIDENCE_RESYNC).await;
         old_faults.barrier_release.notify_one();
         old_faults.late_landed.notified().await;
@@ -1808,7 +1808,7 @@ async fn r5_5_a_late_write_of_a_previous_process_is_reconciled() {
             !names(&csi_node(r).await.unwrap()).contains(X),
             "x removed by the periodic pass"
         );
-    })
+    }))
     .await;
     looping.abort();
     let _errors = Box::pin(sync.pass()).await;
@@ -2415,7 +2415,7 @@ async fn late_topology_patch_is_repaired(watch_up: bool) {
     let sync = sync.with_timing(CALL, resync, BUDGET);
     registry.mark_initial_scan_complete();
     let (looping, mut clock) = run_clocked(&sync);
-    observe(async {
+    Box::pin(observe(async {
         let idle = clock.idle(resync).await;
         while new_faults.watch_opens.load(Ordering::SeqCst) == 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2447,7 +2447,7 @@ async fn late_topology_patch_is_repaired(watch_up: bool) {
                 "x's nodeID removed by the periodic pass"
             );
         }
-    })
+    }))
     .await;
     looping.abort();
     let n = node_named(r, OTHER).await.unwrap();
@@ -2585,7 +2585,7 @@ async fn backoff_conflicts_are_throttled_against_a_competing_node_writer() {
 const EVIDENCE_RESYNC: Duration = Duration::from_secs(2);
 
 /// The loop's sleeps under the controlled clock ([`test_clock`]).
-struct Clock(tokio::sync::mpsc::UnboundedReceiver<Nap>);
+struct Clock(tokio::sync::mpsc::Receiver<Nap>);
 
 impl Clock {
     /// The loop's next sleep (it ends a pass).
@@ -2611,7 +2611,7 @@ impl Clock {
 
 /// The loop of `sync` under the controlled clock.
 fn run_clocked(sync: &TestSync) -> (tokio::task::JoinHandle<()>, Clock) {
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
     let looping = tokio::spawn(test_clock::scope(tx, Box::pin(sync.clone().run())));
     (looping, Clock(rx))
 }
@@ -3037,7 +3037,7 @@ async fn r8_4_a_conflict_backoff_is_capped_at_the_resync() {
     registry.register(registered(X, "x-1", None, &[]));
     faults.compete.store(true, Ordering::SeqCst);
     let (looping, mut clock) = run_clocked(&sync);
-    observe(async {
+    Box::pin(observe(async {
         let mut waits = Vec::new();
         let mut sixth = None;
         for i in 0..6 {
@@ -3071,7 +3071,7 @@ async fn r8_4_a_conflict_backoff_is_capped_at_the_resync() {
             BTreeMap::from([(X.to_owned(), "x-1".to_owned())]),
             "the stale nodeID repaired by that pass"
         );
-    })
+    }))
     .await;
     looping.abort();
 
