@@ -52,7 +52,7 @@ pub(crate) mod watch;
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use rk_api_apiextensions::CustomResourceDefinition;
@@ -77,8 +77,17 @@ pub(crate) struct CrdState<W> {
     sync: tokio::sync::Mutex<()>,
     /// The first load succeeded.
     loaded: AtomicBool,
-    /// The last reconcile failed (or never ran): the next request retries.
-    dirty: AtomicBool,
+    /// Work requested (a CRD change observed, a failed or unfinished
+    /// reconcile, a read-only load): bumped BEFORE the change notification
+    /// is consumed, so dropping whoever consumed it never loses it.
+    pending: AtomicU64,
+    /// The `pending` generation the last successful reconcile covered: the
+    /// state is dirty while `pending > clean` (a refresh never clears work
+    /// requested after it started).
+    clean: AtomicU64,
+    /// The refresh running on a task this pipeline owns (single flight,
+    /// [`ApiPipeline::crd_refresh`]).
+    flight: Mutex<Option<Flight>>,
     /// Store watch on the CRD prefix (`None`: re-subscribe and reload).
     cursor: Mutex<Option<W>>,
     /// The last reconcile error (`None` after a success).
@@ -94,7 +103,9 @@ impl<W> Default for CrdState<W> {
             registry: rk_crd::CrdRegistry::default(),
             sync: tokio::sync::Mutex::new(()),
             loaded: AtomicBool::new(false),
-            dirty: AtomicBool::new(true),
+            pending: AtomicU64::new(1),
+            clean: AtomicU64::new(0),
+            flight: Mutex::new(None),
             cursor: Mutex::new(None),
             last_error: Mutex::new(None),
             installed: Mutex::new(BTreeMap::new()),
@@ -102,12 +113,18 @@ impl<W> Default for CrdState<W> {
     }
 }
 
+/// A refresh in flight: its kind and its outcome once settled.
+struct Flight {
+    read_only: bool,
+    done: tokio::sync::watch::Receiver<Option<ApiResult<()>>>,
+}
+
 impl<W: WatchCursor> CrdState<W> {
-    /// The first load has not succeeded yet, or the last reconcile failed
-    /// (two atomic loads: the only CRD cost of a built-in request).
+    /// The first load has not succeeded yet, or work is pending (three
+    /// atomic loads: the only CRD cost of a built-in request).
     #[inline]
     pub(crate) fn needs_reconcile(&self) -> bool {
-        !self.loaded.load(Ordering::Acquire) || self.dirty.load(Ordering::Acquire)
+        !self.loaded.load(Ordering::Acquire) || self.is_dirty()
     }
 
     /// Whether persisted CRDs were loaded.
@@ -115,9 +132,19 @@ impl<W: WatchCursor> CrdState<W> {
         self.loaded.load(Ordering::Acquire)
     }
 
-    /// Drains the CRD watch (non-blocking): `true` when anything changed
-    /// since the last reconcile (or the watch is gone).
-    fn poll_changed(&self) -> bool {
+    /// Drains the CRD watch (non-blocking) and records pending work when
+    /// anything changed since the last reconcile (or the watch is gone),
+    /// in the same step.
+    fn poll_changed(&self) {
+        if self.drain_changed() {
+            self.mark_dirty();
+        }
+    }
+
+    /// Drains the CRD watch: `true` when anything changed (or the watch is
+    /// gone). The caller records it ([`Self::mark_dirty`]) before it can
+    /// be dropped.
+    fn drain_changed(&self) -> bool {
         let mut g = self.cursor.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(c) = g.as_mut() else {
             return true;
@@ -138,16 +165,19 @@ impl<W: WatchCursor> CrdState<W> {
     /// Forces the next request to reconcile (a write observed that the
     /// snapshot is behind the store).
     pub(crate) fn mark_dirty(&self) {
-        self.dirty.store(true, Ordering::Release);
+        self.pending.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// Whether the last reconcile failed (or a dry run / stale write left
-    /// work for the next real request).
+    /// Whether work is pending: a failed or unfinished reconcile, a change
+    /// observed since, or a dry run / stale write that left work for the
+    /// next real request.
     pub(crate) fn is_dirty(&self) -> bool {
-        self.dirty.load(Ordering::Acquire)
+        self.pending.load(Ordering::Acquire) > self.clean.load(Ordering::Acquire)
     }
 
-    fn record(&self, r: &ApiResult<()>) {
+    /// Records a reconcile that started at the `pending` generation
+    /// `start`: a success covers the work requested up to then.
+    fn record(&self, r: &ApiResult<()>, start: u64) {
         let mut e = self
             .last_error
             .lock()
@@ -156,11 +186,11 @@ impl<W: WatchCursor> CrdState<W> {
             Ok(()) => {
                 *e = None;
                 self.loaded.store(true, Ordering::Release);
-                self.dirty.store(false, Ordering::Release);
+                self.clean.fetch_max(start, Ordering::AcqRel);
             }
             Err(err) => {
                 *e = Some(err.message().to_owned());
-                self.dirty.store(true, Ordering::Release);
+                self.mark_dirty();
             }
         }
     }
@@ -398,27 +428,94 @@ where
     /// resource / discovery serving ([`Self::crd_ready`]). A `dryRun`
     /// request only loads ([`Self::load_crds_read_only`]).
     pub(crate) async fn ensure_crds_loaded_slow(&self, dry_run: bool) {
-        let _recorded = if dry_run {
-            self.load_crds_read_only().await
-        } else {
-            self.reconcile_crds().await
-        };
+        let _recorded = self.crd_refresh(dry_run).await;
     }
 
     /// Follows persisted CRD changes: reconciles when the CRD watch saw an
     /// event, the last reconcile failed or nothing was loaded yet (a dry
     /// run only loads, leaving the reconcile to the next real request).
+    ///
+    /// Single flight on a task the pipeline owns ([`ApiPipeline::bind_self`]):
+    /// requests await its outcome under their own deadline, and dropping
+    /// a request never drops the refresh, so a consumed change notification
+    /// is always followed. Cold initialization is awaited the same way.
+    /// (An unbound pipeline refreshes inline; its pending work is recorded
+    /// before the notification is consumed, so a dropped refresh leaves it
+    /// pending.)
     pub(crate) async fn crd_refresh(&self, dry_run: bool) -> ApiResult<()> {
         let Some(st) = &self.crds else {
             return Ok(());
         };
-        if st.needs_reconcile() || st.poll_changed() {
-            if dry_run {
-                return self.load_crds_read_only().await;
+        if !st.needs_reconcile() {
+            st.poll_changed();
+            if !st.needs_reconcile() {
+                return Ok(());
             }
-            return self.reconcile_crds().await;
         }
-        Ok(())
+        match self.me() {
+            Some(me) if tokio::runtime::Handle::try_current().is_ok() => {
+                // A flight that started before this request recorded its
+                // change does not cover it: then one more.
+                let mut out = Arc::clone(&me).crd_flight(dry_run).await;
+                if out.is_ok() && !dry_run && st.needs_reconcile() {
+                    out = me.crd_flight(false).await;
+                }
+                out
+            }
+            _ if dry_run => self.load_crds_read_only().await,
+            _ => self.reconcile_crds().await,
+        }
+    }
+
+    /// Records reconcile work (a CRD or a finalization-relevant custom
+    /// resource changed): the next [`Self::crd_refresh`] runs it.
+    pub(crate) fn request_crd_reconcile(&self) {
+        if let Some(st) = &self.crds {
+            st.mark_dirty();
+        }
+    }
+
+    /// Joins the refresh in flight that covers a `dry_run` request (a
+    /// reconcile covers every request, a read-only load only dry runs), or
+    /// starts one on a task of its own; then awaits its outcome.
+    async fn crd_flight(self: Arc<Self>, dry_run: bool) -> ApiResult<()>
+    where
+        S: 'static,
+    {
+        let Some(st) = self.crds.clone() else {
+            return Ok(());
+        };
+        let mut done = {
+            let mut slot = st.flight.lock().unwrap_or_else(PoisonError::into_inner);
+            match slot.as_ref() {
+                Some(f) if (dry_run || !f.read_only) && f.done.borrow().is_none() => f.done.clone(),
+                _ => {
+                    let (tx, rx) = tokio::sync::watch::channel(None);
+                    let me = Arc::clone(&self);
+                    drop(tokio::spawn(async move {
+                        let out = if dry_run {
+                            me.load_crds_read_only().await
+                        } else {
+                            me.reconcile_crds().await
+                        };
+                        let _no_waiter = tx.send(Some(out));
+                    }));
+                    *slot = Some(Flight {
+                        read_only: dry_run,
+                        done: rx.clone(),
+                    });
+                    rx
+                }
+            }
+        };
+        let settled = done.wait_for(Option::is_some).await;
+        match settled.as_deref() {
+            Ok(Some(out)) => out.clone(),
+            // The task ended without an outcome (runtime shutdown).
+            Ok(None) | Err(_) => Err(ApiError::unavailable(
+                "the CustomResourceDefinition refresh was cancelled",
+            )),
+        }
     }
 
     /// The read-only load of a `dryRun=All` request that found the state
@@ -476,6 +573,9 @@ where
         };
         let _guard = st.sync.lock().await;
         self.arm_crd_watch(&st);
+        // Everything requested so far: a success covers it (work requested
+        // while this runs stays pending).
+        let start = st.pending.load(Ordering::Acquire);
         let mut out = Ok(());
         let mut converged = false;
         for _ in 0..MAX_RECONCILE_ROUNDS {
@@ -491,7 +591,7 @@ where
                 }
             }
         }
-        st.record(&out);
+        st.record(&out, start);
         if !converged {
             // Unfinished work (a failure is dirty already): the next real
             // request resumes it.
@@ -501,18 +601,27 @@ where
     }
 
     /// (Re)subscribes the CRD watch, or drains it: the list that follows
-    /// observes everything the drained events announced.
+    /// observes everything the drained events announced. Drained events
+    /// are recorded as pending first ([`CrdState::mark_dirty`]): a refresh
+    /// dropped before it finished leaves them pending.
     fn arm_crd_watch(&self, st: &CrdState<S::Watch>) {
         let mut g = st.cursor.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(c) = g.as_mut() {
+            let mut drained = false;
             loop {
                 match c.try_next() {
-                    Ok(Some(_)) => {}
-                    Ok(None) => return,
+                    Ok(Some(_)) => drained = true,
+                    Ok(None) => {
+                        if drained {
+                            st.mark_dirty();
+                        }
+                        return;
+                    }
                     Err(_) => break,
                 }
             }
         }
+        st.mark_dirty();
         *g = self
             .store
             .subscribe(rk_crd::CRD_PREFIX.as_bytes(), self.store.current_revision())
