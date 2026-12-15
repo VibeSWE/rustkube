@@ -13,12 +13,12 @@ use rk_kubelet::status::{REASON_STATUS_UNKNOWN, regular_containers_done};
 
 use super::f340_r6::{leave_created, on_store, rule, running, start_kubelet, starts};
 use super::f340_r7::orphan_debugger;
-use crate::harness::{NS, container, pod, status_of, wait_until};
+use crate::harness::{Harness, NS, container, pod, status_of, wait_until};
 use crate::regressions_r5::set_image;
 
 const LIMIT: Duration = Duration::from_secs(120);
 
-fn read_entry(store: &Arc<CheckpointDir>, uid: &str, name: &str) -> Entry {
+pub(super) fn read_entry(store: &Arc<CheckpointDir>, uid: &str, name: &str) -> Entry {
     PriorCheckpoint::new(Arc::clone(store))
         .journal(uid)
         .into_iter()
@@ -37,7 +37,7 @@ fn debugger_completed(p: &v1::Pod) -> bool {
     })
 }
 
-async fn twice(durable: bool) {
+pub(super) async fn twice(durable: bool, fail_setup: bool) {
     let (mut h, uid) = orphan_debugger().await;
     let store = Arc::new(CheckpointDir::in_memory_fresh());
     if durable {
@@ -59,7 +59,9 @@ async fn twice(durable: bool) {
         .await
         .expect("remove #1");
     let mut still_done = Vec::new();
-    for _ in 0..2 {
+    for round in 0..2 {
+        let blocked = fail_setup && round == 0;
+        h.vols.fail_setups(if blocked { u32::MAX } else { 0 });
         let mut p = h.pod("web").expect("web");
         p.metadata.generation += 1;
         h.api.force_update(&p).expect("resync");
@@ -69,6 +71,15 @@ async fn twice(durable: bool) {
                 .is_some_and(|new| new.status.observed_generation == p.metadata.generation)
         })
         .await;
+        if blocked {
+            wait_until("refused setup", LIMIT, || {
+                h.has_event("FailedMount", "injected volume setup failure")
+            })
+            .await;
+            assert!(h.op_index("start debugger#0").is_none());
+            assert_eq!(h.containers_named(&uid, "debugger").len(), 1);
+            assert!(!h.has_event("ContainerHistoryLost", ""));
+        }
         tokio::time::sleep(LIMIT).await;
         h.kubelet.shutdown().await;
         still_done.push(debugger_completed(&h.pod("web").expect("web")));
@@ -90,11 +101,11 @@ async fn twice(durable: bool) {
 
 #[tokio::test(start_paused = true)]
 async fn f340_r7_1_second_recovery_keeps_debugger_exit() {
-    twice(true).await;
-    twice(false).await;
+    twice(true, false).await;
+    twice(false, false).await;
 }
 
-fn ruled(name: &str) -> v1::Container {
+pub(super) fn ruled(name: &str) -> v1::Container {
     let mut c = container(name);
     c.restart_policy = Some("Never".to_owned());
     c.restart_policy_rules = vec![rule("Restart", 137)];
@@ -299,7 +310,7 @@ fn f340_r7_2_completion_distinguishes_real_137() {
     }
 }
 
-async fn forced_init(lost: bool) {
+pub(super) async fn owed_init() -> (Harness, String, Arc<CheckpointDir>, &'static str) {
     let store = Arc::new(CheckpointDir::in_memory_fresh());
     let mut h = on_store(&store).await;
     let mut setup = container("init");
@@ -322,6 +333,11 @@ async fn forced_init(lost: bool) {
     let old = read_entry(&store, &uid, "init");
     assert!(old.forced && old.replace && old.current.exit.is_some_and(|x| x.code == 143));
     assert_eq!(h.pod("web").expect("pod").status.phase, "Pending");
+    (h, uid, store, image)
+}
+
+async fn forced_init(lost: bool) {
+    let (mut h, uid, store, image) = owed_init().await;
     if lost {
         h.rt = Arc::new(FakeRuntime::new(Arc::clone(&h.clock)));
     }
