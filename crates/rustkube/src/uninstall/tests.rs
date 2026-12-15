@@ -2613,42 +2613,45 @@ impl crate::colocation::Probe for EnvLink {
     }
 }
 
-/// F-324 R7-7 proof hint: plain `--role all` on the dual fixture, the
+/// F-324 R7-7 / R9-1 proof hint: `--role all` on the dual fixture, the
 /// agent environment file a symlink: it is never read (a reader records
-/// every access) and the uninstall warns, keeping the fixed paths.
+/// every access), and under both `--keep-data` values the uninstall
+/// refuses before any plan, naming `agent.env` (its settings are unknown).
 #[test]
 fn an_unsafe_agent_env_is_never_read_in_a_fixed_uninstall() {
     let units = dual_units(&format!("{VOTER_WORDS} --pod-network-backend host-gw"));
     let files = units.1.clone();
-    let reads = std::cell::RefCell::new(Vec::new());
-    let read = |p: &Path| {
-        reads.borrow_mut().push(p.to_path_buf());
-        files
-            .get(p)
-            .cloned()
-            .ok_or_else(|| std::io::ErrorKind::NotFound.into())
-    };
-    let mut layout = Layout::defaults();
-    let mut warnings = Vec::new();
-    resolve_roles(
-        &mut layout,
-        Role::All,
-        false,
-        Ok(units.0),
-        &read,
-        &EnvLink,
-        &mut warnings,
-    )
-    .unwrap();
-    assert!(layout.fixed_layout);
-    let env = pb(service::AGENT_ENV_FILE);
-    assert!(!reads.borrow().contains(&env), "read: {:?}", reads.borrow());
-    assert!(
-        warnings
-            .iter()
-            .any(|w| w.contains("not read, unsafe") && w.contains(service::AGENT_ENV_FILE)),
-        "{warnings:?}"
-    );
+    for keep_data in [false, true] {
+        let reads = std::cell::RefCell::new(Vec::new());
+        let read = |p: &Path| {
+            reads.borrow_mut().push(p.to_path_buf());
+            files
+                .get(p)
+                .cloned()
+                .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+        };
+        let mut layout = Layout::defaults();
+        let mut warnings = Vec::new();
+        let r = resolve_roles(
+            &mut layout,
+            Role::All,
+            keep_data,
+            Ok(units.0.clone()),
+            &read,
+            &EnvLink,
+            &mut warnings,
+        );
+        let env = pb(service::AGENT_ENV_FILE);
+        assert!(!reads.borrow().contains(&env), "read: {:?}", reads.borrow());
+        let refused = r.as_ref().err().is_some_and(|e| {
+            e.contains(service::AGENT_ENV_FILE) && e.contains("nothing was changed")
+        });
+        assert!(
+            refused,
+            "R9-1 DEFECT (keep_data {keep_data}): an unsafe agent environment on a dual host \
+             was not refused before planning: {r:?} (warnings {warnings:?})"
+        );
+    }
 }
 
 /// F-324 R8-3: without a server unit the default configuration goes
