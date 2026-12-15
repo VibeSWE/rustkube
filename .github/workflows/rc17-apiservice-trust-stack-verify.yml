@@ -1,0 +1,130 @@
+# Branch-only. Check out the pinned product head before testing.
+name: rc17 APIService trust combined
+on:
+  push:
+    branches: ["t3/rc17-apiservice-trust-stack-verify2"]
+permissions:
+  contents: read
+env:
+  BASE: 6eb84b8a39c768074928cc5b3fe024aa37d9e0de
+  REV: 9b9914553725c186a11727dcaca1cd1fabb907f9
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [slices, migration, ha, workspace, msrv, tier1, apiserver]
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free disk and add swap on the disposable runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Pin product input
+        run: |
+          test "$(git rev-parse HEAD^)" = "$REV"
+          git checkout -q "$REV"
+          git log -5 --format='%H %T %s'
+          test "$(git rev-parse HEAD~4)" = "$BASE"
+          git diff --check "$BASE" HEAD
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        if: matrix.leg == 'migration' || matrix.leg == 'ha' || matrix.leg == 'apiserver'
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Install protobuf compiler
+        if: matrix.leg == 'workspace' || matrix.leg == 'tier1'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler
+      - name: Per-slice format and verify-crate Clippy on all targets
+        if: matrix.leg == 'slices'
+        run: |
+          rc=0
+          for c in $(git rev-list --reverse "$BASE..$REV"); do
+            git checkout -q "$c"
+            echo "::group::slice $c"
+            ok=1
+            cargo fmt --all -- --check || ok=0
+            cargo clippy --locked -p rk-apiserver -p rustkube-server-single -p rustkube --no-deps --all-targets -- -D warnings || ok=0
+            echo "::endgroup::"
+            echo "SLICE $c ok=$ok"
+            [ "$ok" = 1 ] || rc=1
+          done
+          cargo clippy --locked -p rk-apiserver -p rustkube-server-single -p rustkube --no-deps --lib --bins -- -D warnings
+          (cd tools/shadow-soak && python3 -m unittest test_unit.R7HaVoterCliTests)
+          exit "$rc"
+      - name: Tier 1 lint and ci-fast
+        if: matrix.leg == 'tier1'
+        run: CI_TIER1_PART=lint ./scripts/ci-tier1.sh
+      - name: All workspace test targets, serial to bound peak memory
+        if: matrix.leg == 'workspace'
+        run: |
+          df -h .
+          cargo test --locked --workspace --all-targets --no-run -j 1
+          echo "test targets OK $REV"
+      - name: MSRV
+        if: matrix.leg == 'msrv'
+        run: |
+          rustup toolchain install 1.85.0 --profile minimal
+          cargo +1.85.0 check --locked -p rk-apiserver -p rustkube-server-single -p rustkube --all-targets
+      - name: API server lib and aggregation
+        if: matrix.leg == 'apiserver'
+        run: |
+          cargo nextest run --locked -p rk-apiserver --lib --no-fail-fast
+          cargo nextest run --locked -p rk-apiserver --test suite --no-fail-fast --no-tests=fail -E 'test(/aggregation/)'
+          cargo test --doc --locked -p rk-apiserver
+      - name: Cross-binary import and three voters, then server tests
+        if: matrix.leg == 'ha'
+        run: |
+          rc=0
+          cargo build --locked -p rustkube --bin rustkube
+          RUSTKUBE_IMPORT_BIN="$PWD/target/debug/rustkube" cargo nextest run --locked -p rustkube-server-single --test suite --run-ignored only --no-tests=fail -E 'test(=ha_server::ha_front_proxy::imported::imported_metrics_and_ca_bundle_proxy_on_every_voter)' || rc=1
+          cargo nextest run --locked -p rustkube-server-single --no-fail-fast -E 'not test(stop_unpinned_anchor_confirms_the_whole_group_dead)' || rc=1
+          cargo test --doc --locked -p rustkube-server-single || rc=1
+          exit "$rc"
+      - name: CLI tests including imports, reimport, first boot, restart and rollback
+        if: matrix.leg == 'migration'
+        run: |
+          cargo nextest run --locked -p rustkube --no-fail-fast
+          cargo test --doc --locked -p rustkube
+      - name: Missing B controls only, with the identical tests
+        if: always() && matrix.leg == 'migration'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$REV"
+          check_failure() {
+            git diff --stat
+            git diff | sha256sum
+            git add crates/rustkube/src/migrate
+            echo "NC tree $(git write-tree)"
+            git diff --cached --exit-code -- crates/rustkube/tests
+            rc=0
+            cargo nextest run --locked -p rustkube --test suite --no-tests=fail -E "test($1)" > "$RUNNER_TEMP/control.log" 2>&1 || rc=$?
+            cat "$RUNNER_TEMP/control.log"
+            test "$rc" -eq 100
+            grep -F -- "$2" "$RUNNER_TEMP/control.log"
+            grep -F '1 failed' "$RUNNER_TEMP/control.log"
+          }
+          # Preserve the imported APIService but remove B's production code.
+          git restore --source="$REV~2" --worktree -- crates/rustkube/src/migrate/{mod,plan}.rs
+          check_failure api_services_and_their_list_are_resources_of_the_bundle 'plain: record of v1beta1.metrics.k8s.io with uid c2000000-0000-4000-8000-000000000030: None'
+          git restore --source="$REV" --staged --worktree -- crates/rustkube/src/migrate/{mod,plan}.rs
+          # Preserve B except for the stripping of managed source trust.
+          sed -i 's/let original = self.drop_source_trust(def.id, key, &mut d)?;/let original: Option<Vec<u8>> = None;/' crates/rustkube/src/migrate/plan.rs
+          check_failure source_trust::k3s_trust_is_not_imported_and_an_insecure_apiservice_keeps_its_record "first boot: K3s's request-header CA survives the import"
