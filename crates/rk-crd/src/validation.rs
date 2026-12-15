@@ -820,6 +820,56 @@ mod tests {
         assert!(errs.is_empty(), "{errs:?}");
     }
 
+    /// F-320 audit2 R4-2: the JSON comparator of `semantic.rs` differs from
+    /// Go only for invalid UTF-8 inside a schema value (Go reads each bad
+    /// byte as U+FFFD). Its served callers, the update ratchet
+    /// (`Ratchet::admission`) and the generation check
+    /// (`crd_specs_semantically_equal`, rk-apiserver `kind.rs` `spec_eq`),
+    /// only act on CRDs that compile, and such a value (a JSON-wire body is
+    /// refused earlier; only `set_raw_bytes` on the protobuf wire can store
+    /// it) never compiles under any admission mode. So a create, an update
+    /// whichever mode the comparator picks, a load and a migration all refuse
+    /// it, and no answer of the comparator is ever used for it.
+    #[test]
+    fn f320_r4_2_invalid_utf8_schema_values_never_compile() {
+        let mut bad = crd(&serde_json::json!({"p": {"type": "string", "default": "x"}}));
+        let p = bad
+            .spec
+            .versions
+            .as_mut()
+            .and_then(|v| v.first_mut())
+            .and_then(|v| v.schema.as_mut())
+            .and_then(|s| s.open_api_v3_schema.as_mut())
+            .and_then(|s| s.properties.as_mut())
+            .and_then(|m| m.get_mut("spec"))
+            .and_then(|s| s.properties.as_mut())
+            .and_then(|m| m.get_mut("p"))
+            .unwrap();
+        p.default = Some(rk_api_meta::wellknown::Json::new(b"\"\xff\"".to_vec()));
+        let v = bad.spec.versions.as_ref().and_then(|v| v.first()).unwrap();
+        let path = FieldPath::new("spec").child("versions").index(0);
+        for admission in [
+            SchemaAdmission::Strict,
+            SchemaAdmission::Unchanged,
+            SchemaAdmission::Stored,
+        ] {
+            let mut errs = ErrorList::new();
+            let compiled = crate::compile_version_as(v, &path, &mut errs, admission);
+            assert!(compiled.is_none() && !errs.is_empty(), "{admission:?}");
+        }
+        assert!(
+            crate::compile_crd(&bad).is_err(),
+            "load, refresh, watch, migration"
+        );
+        assert!(!validate_crd(&bad).is_empty(), "create");
+        let good = crd(&serde_json::json!({"p": {"type": "string", "default": "\u{fffd}"}}));
+        assert!(!validate_crd_update(&bad, &good).is_empty(), "update");
+        assert!(
+            !validate_crd_update(&bad, &bad).is_empty(),
+            "unchanged update"
+        );
+    }
+
     /// F-320 audit2 R7-2: an embedded resource without properties (and
     /// without preserve-unknown-fields) fails upstream `ValidateStructural`
     /// (`validation.go:190-192`), so its unpruned default lifts nothing;
