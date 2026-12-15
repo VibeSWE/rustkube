@@ -1171,7 +1171,7 @@ impl RkClient for Router {
         async move {
             let _inflight_guard = EventInflightGuard::enter(&inflight, &peak, is_event);
             pass(gate).await;
-            let res = if patch.patch_type == rk_client_api::PatchType::MergePatch
+            if patch.patch_type == rk_client_api::PatchType::MergePatch
                 && (target.gvr.resource == "persistentvolumes"
                     || target.gvr.resource == "persistentvolumeclaims"
                     || is_event)
@@ -1234,8 +1234,7 @@ impl RkClient for Router {
                 }
             } else {
                 mock.patch(&ctx, &target, patch, &opts).await
-            };
-            res
+            }
         }
     }
 
