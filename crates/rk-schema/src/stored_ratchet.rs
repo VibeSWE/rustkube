@@ -60,6 +60,19 @@ fn arena(e: &rk_dyndoc::Error) -> SchemaError {
     )
 }
 
+/// A legacy float can be served as a signed integer token whose final
+/// digits differ from the exact mathematical integer held in binary64.
+/// Compare that token exactly. Casting the submitted integer to f64
+/// would also admit edits to neighboring integers above 2^53.
+fn same_wire_integer(submitted: i64, stored: f64) -> bool {
+    rk_api_meta::with_json_float(stored, |token| {
+        core::str::from_utf8(token)
+            .ok()
+            .and_then(|s| s.parse::<i64>().ok())
+            == Some(submitted)
+    })
+}
+
 impl Walk<'_> {
     fn note_unknown(&mut self, key: &str) {
         if !self.record || self.unknown.len() >= MAX_DIAGNOSTICS {
@@ -163,8 +176,11 @@ impl Walk<'_> {
             };
             let uk = field_state(self.schema, u, k, PruneMode::Request);
             let oc = old_val.and_then(|o| o.field(k)).map(ValueRef::node_id);
-            let unchanged =
-                || oc.is_some_and(|o| new.subtree_eq_json_numeric(child.node_id(), old_doc, o));
+            let unchanged = || {
+                oc.is_some_and(|o| {
+                    new.subtree_eq_with_int_float(child.node_id(), old_doc, o, same_wire_integer)
+                })
+            };
             let next = match uk {
                 Some(uk) if uk == sk => Some(uk),
                 _ if unchanged() => {
@@ -251,6 +267,43 @@ mod tests {
     /// rc16 bytes: the nested map payload under `additionalProperties`.
     const STORED: &str = r#"{"spec": {"m": {"k": {"count": 7}, "j": {"x": 1}},
         "f": {"k": {"extra": 1}}, "l": [{"k": {"count": 7}}], "s": "a"}}"#;
+
+    #[test]
+    fn f347_a2_2_only_the_served_integer_token_preserves_a_legacy_float() {
+        let s = CompiledSchema::from_json_str(SCHEMA).expect("compile");
+        let map = |n: &str| {
+            doc(&format!(
+                r#"{{"spec":{{"m":{{"k":{{"a":[{{"n":{n}}}]}}}}}}}}"#
+            ))
+        };
+        for sign in ["", "-"] {
+            let old = map(&format!("{sign}1.0000000000000001e+18"));
+            let wire = map(&format!("{sign}1000000000000000100"));
+            let edit = map(&format!("{sign}1000000000000000101"));
+            let exact = map(&format!("{sign}1000000000000000128"));
+            // JSON Schema equality still compares mathematical values.
+            assert!(!wire.subtree_eq_json_numeric(wire.root(), &old, old.root()));
+            assert!(exact.subtree_eq_json_numeric(exact.root(), &old, old.root()));
+            for (before, after, keep) in [
+                (&old, &wire, true),
+                (&old, &old, true),
+                (&old, &edit, false),
+                (&old, &exact, false),
+                (&wire, &edit, false),
+                (&edit, &wire, false),
+            ] {
+                let result = s
+                    .ratchet_stored(after, before, FieldValidation::Warn)
+                    .expect("prune");
+                assert_eq!(result.unknown.is_empty(), keep);
+                if keep {
+                    assert_eq!(&result.doc, after);
+                } else {
+                    assert_eq!(result.doc, doc(r#"{"spec":{"m":{"k":{}}}}"#));
+                }
+            }
+        }
+    }
 
     /// F-320 audit2 R7-1: stored-mode pruning keeps what rc16 kept, while
     /// request pruning stays upstream's.

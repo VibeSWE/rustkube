@@ -293,6 +293,17 @@ pub(crate) fn subtree_eq(
     b: NodeId,
     json_numeric: bool,
 ) -> bool {
+    subtree_eq_by(doc_a, a, doc_b, b, |x, y| numbers_eq(x, y, json_numeric))
+}
+
+/// Share the iterative structural walk with wire-aware comparisons.
+pub(crate) fn subtree_eq_by(
+    doc_a: &DynDoc,
+    a: NodeId,
+    doc_b: &DynDoc,
+    b: NodeId,
+    equal_numbers: impl Fn(DynNode, DynNode) -> bool,
+) -> bool {
     let max_depth = doc_a.nodes.len().min(doc_b.nodes.len());
     // The root pair is compared before touching the work stack, which is allocated
     // (same 16-entry capacity as before) only when a non-empty container pair pushes
@@ -357,7 +368,7 @@ pub(crate) fn subtree_eq(
                 }
             }
             _ => {
-                if !numbers_eq(va, vb, json_numeric) {
+                if !equal_numbers(va, vb) {
                     return false;
                 }
             }
@@ -367,7 +378,7 @@ pub(crate) fn subtree_eq(
     true
 }
 
-fn numbers_eq(a: DynNode, b: DynNode, json_numeric: bool) -> bool {
+pub(crate) fn numbers_eq(a: DynNode, b: DynNode, json_numeric: bool) -> bool {
     match (a, b) {
         (DynNode::Int(x), DynNode::Int(y)) => x == y,
         (DynNode::Uint(x), DynNode::Uint(y)) => x == y,
