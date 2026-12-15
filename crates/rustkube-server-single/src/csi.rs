@@ -708,6 +708,7 @@ pub fn volume_spec(v: &CsiVolume) -> VolumeSpec {
         driver: v.driver.clone(),
         volume_handle: v.volume_handle.clone(),
         pv_name: (!v.pv_name.is_empty()).then(|| v.pv_name.clone()),
+        pv_uid: (!v.pv_uid.is_empty()).then(|| v.pv_uid.clone()),
         read_only: v.read_only,
         fs_type: v.fs_type.clone(),
         mount_flags: v.mount_options.clone(),
@@ -3152,6 +3153,7 @@ mod tests {
         fn names_volume<'a>(
             &'a self,
             _pv_name: &'a str,
+            _pv_uid: &'a str,
             _driver: &'a str,
             _volume_id: &'a str,
         ) -> crate::csi_gate::BoxFuture<'a, bool> {
@@ -3407,6 +3409,7 @@ mod tests {
         }
         fn names_volume<'a>(
             &'a self,
+            _: &'a str,
             _: &'a str,
             _: &'a str,
             _: &'a str,

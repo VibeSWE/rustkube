@@ -215,6 +215,8 @@ pub struct ActualPodMount {
     /// Known CSI PV retained even for a failed setup or after restart.
     /// None for a driver-proven orphan without a pod journal, or built-ins.
     pub journal_pv: Option<String>,
+    /// Known CSI PV UID retained alongside [`Self::journal_pv`] when present.
+    pub journal_pv_uid: Option<String>,
     /// Durable on-disk directory name (PV name for PV-backed CSI volumes).
     pub dir_name: String,
     /// `pod.spec.volumes[].name` (from the journal when reconstructed).
@@ -322,6 +324,9 @@ pub struct ActualVolume {
     /// record; empty when unknown): kept for teardown and for recreating
     /// an absent record (rc17 audit2 r9 R9-4, RC16FC-05-D-identity).
     pub(crate) stage_pv: String,
+    /// The PV UID the stage was verified for (empty when absent in older
+    /// journals; never inferred).
+    pub(crate) stage_pv_uid: String,
     /// The stage was once proven a mount point: a record saying so (the
     /// sticky `rkStageMountRequired`, or an older `rkStageMounted`), a mount
     /// observed at reconstruction or adoption, or a mounted completion
@@ -375,6 +380,7 @@ impl ActualVolume {
             stage_dispatched: false,
             intent_leftover: false,
             stage_pv: String::new(),
+            stage_pv_uid: String::new(),
             mount_proven: false,
             foreign: None,
             foreign_root: None,

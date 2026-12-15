@@ -208,6 +208,8 @@ pub struct CsiVolumeSpec {
     pub volume_handle: String,
     /// Backing PV name (`None` for inline volumes).
     pub pv_name: Option<String>,
+    /// Backing PV UID (`None` when unknown or for inline volumes).
+    pub pv_uid: Option<String>,
     /// Publish read-only.
     pub read_only: bool,
     /// Filesystem type (empty: driver default).
@@ -283,6 +285,7 @@ impl fmt::Debug for CsiVolumeSpec {
             .field("driver", &self.driver)
             .field("volume_handle", &self.volume_handle)
             .field("pv_name", &self.pv_name)
+            .field("pv_uid", &self.pv_uid)
             .field("read_only", &self.read_only)
             .field("fs_type", &self.fs_type)
             .field("mount_flags", &self.mount_flags)

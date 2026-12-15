@@ -130,9 +130,15 @@ pub struct RecoveredVolume {
     pub volume_handle: String,
     /// PV names (`specVolumeName`) recorded by its journals.
     pub pv_names: BTreeSet<String>,
+    /// PV UIDs (`rkPvUID`) recorded by its journals (when present on disk).
+    pub pv_uids: BTreeSet<String>,
     /// Some journal recorded no PV name (written before it was recorded):
     /// the PV behind it is not known from disk.
     pub unnamed: bool,
+    /// Pods whose journal recorded no PV name (unknown-PV holders).
+    pub unnamed_pods: BTreeSet<PodUid>,
+    /// Whether a global stage journal recorded no PV name.
+    pub unnamed_stage: bool,
     /// Pods with a publication of it or a pin on its stage.
     pub pods: BTreeSet<PodUid>,
 }
@@ -209,7 +215,9 @@ fn conflicting_pod_record(j: &VolData, pod: &PodUid, name: &str, ephemeral: bool
             && !j.volume_lifecycle_mode.is_empty()
             && j.volume_lifecycle_mode != "Persistent")
         || (ephemeral
-            && (!j.pv_name.is_empty() || j.volume_handle != crate::types::inline_handle(pod, name)))
+            && (!j.pv_name.is_empty()
+                || !j.pv_uid.is_empty()
+                || j.volume_handle != crate::types::inline_handle(pod, name)))
         || j.driver_name.is_empty()
         || j.volume_handle.is_empty()
 }
@@ -225,7 +233,13 @@ fn capture_root(path: &Path, report: &mut ReconstructionReport) -> Option<crate:
 }
 
 impl Ctx<'_> {
-    fn record_volume(&mut self, j: &VolData, pods: impl IntoIterator<Item = PodUid>) {
+    fn record_volume(
+        &mut self,
+        j: &VolData,
+        pods: impl IntoIterator<Item = PodUid>,
+        is_stage: bool,
+    ) {
+        let pods: Vec<PodUid> = pods.into_iter().collect();
         let v = self
             .volumes
             .entry((j.driver_name.clone(), j.volume_handle.clone()))
@@ -236,8 +250,15 @@ impl Ctx<'_> {
             });
         if j.pv_name.is_empty() {
             v.unnamed = true;
+            if is_stage {
+                v.unnamed_stage = true;
+            }
+            v.unnamed_pods.extend(pods.iter().cloned());
         } else {
             v.pv_names.insert(j.pv_name.clone());
+        }
+        if !j.pv_uid.is_empty() {
+            v.pv_uids.insert(j.pv_uid.clone());
         }
         v.pods.extend(pods);
     }
@@ -334,11 +355,12 @@ impl Ctx<'_> {
                 let key = UniqueVolumeName::csi(&j.driver_name, &j.volume_handle);
                 // Stage owners are never read from the record (rc17 audit2
                 // r8 S1): the pod journals scanned next attribute it.
-                self.record_volume(&j, []);
+                self.record_volume(&j, [], true);
                 // A record that proves a mount, or a mount observed there
                 // now, makes the requirement sticky in actor state.
                 let proven = j.mount_required() || mounted;
                 let pv = j.pv_name.clone();
+                let pv_uid = j.pv_uid.clone();
                 let mut global = global_state(j.state, mounted);
                 if j.state == JournalState::Pending
                     && j.mount_required()
@@ -392,6 +414,7 @@ impl Ctx<'_> {
                 v.stage_dispatched = true;
                 v.mount_proven = proven;
                 v.stage_pv = pv;
+                v.stage_pv_uid = pv_uid;
                 v.foreign_root = foreign_root;
                 if global == GlobalMountState::Staged || root.is_some() {
                     // A `Staged` stage is a live mount point of its recorded
@@ -426,7 +449,7 @@ impl Ctx<'_> {
     /// or removed) with an operator hint, and nothing is promoted from it.
     fn hold_foreign(&mut self, j: &VolData, dir: &Path, mounted: bool) {
         let key = UniqueVolumeName::csi(&j.driver_name, &j.volume_handle);
-        self.record_volume(j, []);
+        self.record_volume(j, [], true);
         self.report.uncertain_stages += 1;
         let v = self.asw.entry(
             &key,
@@ -488,6 +511,7 @@ impl Ctx<'_> {
             pod.clone(),
             ActualPodMount {
                 journal_pv: Some(j.pv_name.clone()),
+                journal_pv_uid: Some(j.pv_uid.clone()),
                 dir_name: name.to_owned(),
                 spec_name: name.to_owned(),
                 state: pod_state(j.state, mounted),
@@ -530,7 +554,7 @@ impl Ctx<'_> {
             Ok(Some(j)) => {
                 let ephemeral = j.volume_lifecycle_mode == "Ephemeral";
                 if !ephemeral {
-                    self.record_volume(&j, [pod.clone()]);
+                    self.record_volume(&j, [pod.clone()], false);
                 }
                 let key = if ephemeral {
                     UniqueVolumeName::pod_scoped(VolumePlugin::Csi, pod, name)
@@ -613,6 +637,7 @@ impl Ctx<'_> {
                         v.stage_dispatched = true;
                         v.mount_proven = true;
                         v.stage_pv.clone_from(&j.pv_name);
+                        v.stage_pv_uid.clone_from(&j.pv_uid);
                     }
                 }
                 // Never overwrites another publication of this pod (e.g. an
@@ -622,6 +647,7 @@ impl Ctx<'_> {
                     pod.clone(),
                     ActualPodMount {
                         journal_pv: Some(j.pv_name.clone()),
+                        journal_pv_uid: Some(j.pv_uid.clone()),
                         dir_name: name.to_owned(),
                         spec_name: alias,
                         state,
@@ -688,6 +714,7 @@ impl Ctx<'_> {
             pod.clone(),
             ActualPodMount {
                 journal_pv: None,
+                journal_pv_uid: None,
                 dir_name: name.to_owned(),
                 spec_name: name.to_owned(),
                 state,

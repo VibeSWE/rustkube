@@ -111,13 +111,23 @@ pub(crate) fn prepare_stage(
                 ));
             }
             if existing.state == JournalState::Complete {
-                let promote = journal.stage_mount_required && !existing.mount_required();
-                promote.then_some(VolData {
-                    stage_mount_required: true,
+                let promote_mount = journal.stage_mount_required && !existing.mount_required();
+                let promote_uid = existing.pv_uid.is_empty() && !journal.pv_uid.is_empty();
+                (promote_mount || promote_uid).then(|| VolData {
+                    stage_mount_required: existing.stage_mount_required || promote_mount,
+                    pv_uid: if promote_uid {
+                        journal.pv_uid.clone()
+                    } else {
+                        existing.pv_uid.clone()
+                    },
                     ..existing
                 })
             } else {
                 let mut j = journal.clone();
+                if j.pv_uid.is_empty() {
+                    j.pv_uid.clone_from(&existing.pv_uid);
+                }
+                j.ever_completed |= existing.completed_once();
                 j.stage_mount_required |= existing.mount_required();
                 j.stage_generation = existing.stage_generation;
                 Some(j)
@@ -139,15 +149,6 @@ pub(crate) fn is_symlink(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
 }
 
-/// Removes the staging path and the global dir `dir` of a stage whose
-/// intent was never recorded, each only if empty (rc17 audit2 r9 R9-1:
-/// only known manager-owned leftovers, never anything someone put there;
-/// best effort, reconstruction removes what is left).
-pub(crate) fn discard_empty_stage_dirs(dir: &Path) {
-    let _not_empty = std::fs::remove_dir(dir.join(crate::paths::CSI_GLOBAL_MOUNT_DIR));
-    let _not_empty = std::fs::remove_dir(dir);
-}
-
 /// Refuses a record whose identity (driver, volume handle, and the PV and
 /// pod when both name one) is not `want`'s (rc17 audit2 r8 S1; r10 (D),
 /// RC16FC-05-R9-08 for pod journals): the stage or publication is held and
@@ -157,10 +158,12 @@ pub(crate) fn check_record_identity(dir: &Path, have: &VolData, want: &VolData) 
     if have.driver_name != want.driver_name
         || have.volume_handle != want.volume_handle
         || differs(&have.pv_name, &want.pv_name)
+        || differs(&have.pv_uid, &want.pv_uid)
         || differs(&have.pod_uid, &want.pod_uid)
         || differs(&have.spec_vol_id, &want.spec_vol_id)
         || differs(&have.volume_lifecycle_mode, &want.volume_lifecycle_mode)
-        || (want.volume_lifecycle_mode == "Ephemeral" && !have.pv_name.is_empty())
+        || (want.volume_lifecycle_mode == "Ephemeral"
+            && (!have.pv_name.is_empty() || !have.pv_uid.is_empty()))
     {
         return Err(identity_conflict(dir, have, want));
     }
@@ -207,7 +210,12 @@ pub(crate) fn check_unpublish(
     };
     check_record_identity(dir, &have, want)?;
     if let Some((paths, dirs)) = intent {
-        if have.state != JournalState::TearingDown {
+        let mut changed = have.state != JournalState::TearingDown;
+        if have.pv_uid.is_empty() && !want.pv_uid.is_empty() {
+            have.pv_uid.clone_from(&want.pv_uid);
+            changed = true;
+        }
+        if changed {
             have.state = JournalState::TearingDown;
             have.store_durable(dir, paths.root(), dirs)?;
         } else {
@@ -285,6 +293,9 @@ pub(crate) fn prepare_publish(
     let before = match VolData::load(&dir)? {
         Some(j) => {
             check_record_identity(&dir, &j, &journal)?;
+            if journal.pv_uid.is_empty() {
+                journal.pv_uid.clone_from(&j.pv_uid);
+            }
             j.completed_once()
         }
         None => target_live,

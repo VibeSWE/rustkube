@@ -84,6 +84,10 @@ pub struct VolData {
         skip_serializing_if = "String::is_empty"
     )]
     pub pv_name: String,
+    /// Backing PV UID (when known), persisted for cold-restart incarnation
+    /// continuity; absent in older `rkFormat = 1` records and never invented.
+    #[serde(rename = "rkPvUID", default, skip_serializing_if = "String::is_empty")]
+    pub pv_uid: String,
     /// RustKube progress marker.
     #[serde(rename = "rkState", default)]
     pub state: JournalState,
@@ -320,7 +324,12 @@ impl VolData {
             return Err(absent_pod_journal(dir));
         };
         crate::fsops::check_record_identity(dir, &d, want)?;
-        let changed = d.state != JournalState::Complete || d.ownership_owed || !d.ever_completed;
+        let mut changed =
+            d.state != JournalState::Complete || d.ownership_owed || !d.ever_completed;
+        if d.pv_uid.is_empty() && !want.pv_uid.is_empty() {
+            d.pv_uid.clone_from(&want.pv_uid);
+            changed = true;
+        }
         d.state = JournalState::Complete;
         d.ownership_owed = false;
         d.ever_completed = true;
@@ -366,6 +375,9 @@ impl VolData {
         };
         crate::fsops::check_record_identity(dir, &d, want)?;
         let mut next = d.clone();
+        if next.pv_uid.is_empty() && !want.pv_uid.is_empty() {
+            next.pv_uid.clone_from(&want.pv_uid);
+        }
         next.state = JournalState::Complete;
         next.stage_mounted = mounted;
         next.stage_mount_required = d.mount_required() || mounted;
@@ -387,7 +399,11 @@ impl VolData {
             return Err(absent_record(dir));
         };
         crate::fsops::check_record_identity(dir, &d, want)?;
-        let changed = d.state != JournalState::TearingDown;
+        let mut changed = d.state != JournalState::TearingDown;
+        if d.pv_uid.is_empty() && !want.pv_uid.is_empty() {
+            d.pv_uid.clone_from(&want.pv_uid);
+            changed = true;
+        }
         // Preserve negative mount evidence across retries and restart.
         d.ever_completed |= d.state == JournalState::Complete;
         d.state = JournalState::TearingDown;

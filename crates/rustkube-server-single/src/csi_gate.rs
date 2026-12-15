@@ -204,10 +204,12 @@ pub(crate) trait OpResolver: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<BTreeSet<(String, String)>, String>>;
 
     /// Whether the PV `pv_name` exists and still names `driver` /
-    /// `volume_id` (`false` also when it cannot be read).
+    /// `volume_id` (and matches `pv_uid` when non-empty; `false` also when
+    /// it cannot be read).
     fn names_volume<'a>(
         &'a self,
         pv_name: &'a str,
+        pv_uid: &'a str,
         driver: &'a str,
         volume_id: &'a str,
     ) -> BoxFuture<'a, bool>;
@@ -597,6 +599,7 @@ impl<C: RkClient + Send + Sync + 'static> OpResolver for ApiResolver<C> {
     fn names_volume<'a>(
         &'a self,
         pv_name: &'a str,
+        pv_uid: &'a str,
         driver: &'a str,
         volume_id: &'a str,
     ) -> BoxFuture<'a, bool> {
@@ -610,7 +613,7 @@ impl<C: RkClient + Send + Sync + 'static> OpResolver for ApiResolver<C> {
             .await;
             let entry = GateEntry {
                 pv_name: pv_name.to_owned(),
-                pv_uid: String::new(),
+                pv_uid: pv_uid.to_owned(),
                 stage_ref: None,
                 publish_ref: None,
             };
@@ -645,42 +648,61 @@ fn used_volume_names(pod: &v1::Pod) -> BTreeSet<&str> {
 /// ([`Gate::reserve`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Reservation {
-    // Only learned from a registered entry. Current disk journals carry
-    // the name and handle, never a claim of PV incarnation continuity.
+    /// Known PV UID (from a registered entry or durable `rkPvUID` journal
+    /// record; empty when absent in an older journal — never invented).
     uid: String,
     conflict: bool,
     /// The journaled PV, verified against the API (`None`: unknown: no
     /// recorded PV name, several, or the PV no longer names this volume).
     pv_name: Option<String>,
     /// The single journaled PV while it is not verified (rc17 audit2 r10
-    /// (B), RC16FC-05-R9-04): re-verified against the driver and handle
-    /// ([`Gate::reverify`]) until it is, then it becomes [`Self::pv_name`];
-    /// any other PV is refused meanwhile.
+    /// (B), RC16FC-05-R9-04): re-verified against the driver, handle and
+    /// known UID ([`Gate::reverify`]) until it is, then it becomes
+    /// [`Self::pv_name`]; any other PV is refused meanwhile.
     candidate: Option<String>,
     /// Pods holding it (publication or stage pin) when recovered, as long
     /// as the volume manager still holds the volume for them
     /// ([`Gate::reconcile`]).
     holders: BTreeSet<String>,
+    /// Pods recovered from journals lacking `pv_name`: non-holder admission
+    /// stays held until these holders depart or are attributed.
+    unnamed_holders: BTreeSet<String>,
+    /// A recovered stage (or unattributed unnamed journal) lacked `pv_name`:
+    /// non-holder admission stays held until the volume leaves the node.
+    unnamed_stage: bool,
 }
 
 impl Reservation {
-    fn remember(&mut self, entry: &GateEntry) {
+    fn has_unknown_holder(&self) -> bool {
+        self.unnamed_stage || !self.unnamed_holders.is_empty()
+    }
+
+    fn known_name(&self) -> Option<&str> {
+        self.pv_name.as_deref().or(self.candidate.as_deref())
+    }
+
+    fn remember(&mut self, pod: &str, entry: &GateEntry) {
         if self
-            .pv_name
-            .as_ref()
-            .or(self.candidate.as_ref())
-            .is_some_and(|n| *n != entry.pv_name)
+            .known_name()
+            .is_some_and(|n| n != entry.pv_name.as_str())
             || self.rejects_uid(entry)
         {
             self.conflict = true;
             return;
         }
-        self.pv_name = Some(entry.pv_name.clone());
-        self.candidate = None;
+        self.unnamed_holders.remove(pod);
+        if self.pv_name.is_none() && self.candidate.is_none() {
+            if self.has_unknown_holder() {
+                self.candidate = Some(entry.pv_name.clone());
+            } else {
+                self.pv_name = Some(entry.pv_name.clone());
+            }
+        }
         if !entry.pv_uid.is_empty() {
             self.uid.clone_from(&entry.pv_uid);
         }
     }
+
     fn rejects_uid(&self, entry: &GateEntry) -> bool {
         !self.uid.is_empty() && self.uid != entry.pv_uid
     }
@@ -775,27 +797,62 @@ impl Gate {
         st.incomplete = incomplete;
         for v in volumes {
             let key = (v.driver.clone(), v.volume_handle.clone());
+            let mut unnamed_holders: BTreeSet<String> = v
+                .unnamed_pods
+                .iter()
+                .map(|p| p.as_str().to_owned())
+                .collect();
+            let mut unnamed_stage = v.unnamed_stage;
+            if v.unnamed && unnamed_holders.is_empty() && !unnamed_stage {
+                if v.pods.is_empty() {
+                    unnamed_stage = true;
+                } else {
+                    unnamed_holders = v.pods.iter().map(|p| p.as_str().to_owned()).collect();
+                }
+            }
             let mut r = Reservation {
-                uid: String::new(),
-                conflict: v.pv_names.len() > 1,
+                uid: if v.pv_uids.len() == 1 {
+                    v.pv_uids.first().cloned().unwrap_or_default()
+                } else {
+                    String::new()
+                },
+                conflict: v.pv_names.len() > 1 || v.pv_uids.len() > 1,
                 pv_name: None,
                 candidate: v.pv_names.first().cloned(),
                 holders: v.pods.iter().map(|p| p.as_str().to_owned()).collect(),
+                unnamed_holders,
+                unnamed_stage,
             };
             if let Some(old) = st.reserved.remove(&key) {
-                r.uid = old.uid;
+                let old_had_uid = !old.uid.is_empty();
                 r.holders.extend(old.holders);
+                r.unnamed_holders.extend(old.unnamed_holders);
+                r.unnamed_stage |= old.unnamed_stage;
+                if old_had_uid && !r.uid.is_empty() && old.uid != r.uid {
+                    r.conflict = true;
+                }
+                if r.uid.is_empty() {
+                    r.uid = old.uid;
+                }
                 let prior = old.pv_name.as_ref().or(old.candidate.as_ref());
                 let current = r.pv_name.as_ref().or(r.candidate.as_ref());
                 r.conflict |= old.conflict || prior.zip(current).is_some_and(|(a, b)| a != b);
                 if current.is_none() || old.pv_name.is_some() {
-                    r.pv_name = old.pv_name;
-                    r.candidate = old.candidate;
+                    if old.pv_name.is_some() && !old_had_uid && !r.uid.is_empty() {
+                        // Newly learned durable UID requires re-verification
+                        // against the API rather than keeping a weaker name-only
+                        // verification.
+                        r.pv_name = None;
+                        r.candidate = old.pv_name;
+                    } else {
+                        r.pv_name = old.pv_name;
+                        r.candidate = old.candidate;
+                    }
                 }
             }
-            for ((_, d, h), entry) in &st.entries {
+            for ((p, d, h), entry) in &st.entries {
                 if *d == key.0 && *h == key.1 {
-                    r.remember(entry);
+                    r.remember(p, entry);
                 }
             }
             st.reserved.insert(key, r);
@@ -813,24 +870,31 @@ impl Gate {
             return;
         };
         let generation = self.lock().generation;
-        let pending: Vec<((String, String), String)> = self
+        let pending: Vec<((String, String), String, String)> = self
             .lock()
             .reserved
             .iter()
             .filter(|(_, res)| !res.conflict && res.pv_name.is_none())
-            .filter_map(|(k, res)| res.candidate.clone().map(|c| (k.clone(), c)))
-            .filter(|((d, h), c)| {
+            .filter_map(|(k, res)| {
+                res.candidate
+                    .clone()
+                    .map(|c| (k.clone(), c, res.uid.clone()))
+            })
+            .filter(|((d, h), c, _)| {
                 only.is_none_or(|o| o.iter().any(|(od, oh, op)| od == d && oh == h && op == c))
             })
             .collect();
-        for ((driver, handle), name) in pending {
-            if r.names_volume(&name, &driver, &handle).await {
+        for ((driver, handle), name, uid) in pending {
+            if r.names_volume(&name, &uid, &driver, &handle).await {
                 let mut st = self.lock();
                 if st.generation != generation {
                     return;
                 }
                 if let Some(res) = st.reserved.get_mut(&(driver, handle)) {
-                    if res.candidate.as_deref() == Some(name.as_str()) {
+                    if !res.conflict
+                        && res.candidate.as_deref() == Some(name.as_str())
+                        && res.uid == uid
+                    {
                         res.pv_name = Some(name);
                         res.candidate = None;
                     }
@@ -878,6 +942,8 @@ impl Gate {
                 return false;
             };
             r.holders.retain(|p| live.iter().any(|l| l.as_str() == p));
+            r.unnamed_holders
+                .retain(|p| live.iter().any(|l| l.as_str() == p));
             true
         });
     }
@@ -939,19 +1005,24 @@ impl Gate {
                 entry.pv_uid.clone_from(&old.pv_uid);
             }
             let reservation = reserved.get(&key);
-            if reservation.is_some_and(|r| {
-                r.conflict || (r.pv_name.as_ref() == Some(&entry.pv_name) && r.rejects_uid(&entry))
-            }) || existing.is_some_and(|e| !e.same_pv(&entry))
+            if reservation.is_some_and(|r| r.conflict || r.rejects_uid(&entry))
+                || existing.is_some_and(|e| !e.same_pv(&entry))
                 || next
                     .get(&(pod.to_owned(), key.0.clone(), key.1.clone()))
                     .is_some_and(|e: &GateEntry| !e.same_pv(&entry))
                 || (*incomplete
                     && !existing.is_some_and(|e| e.same_pv(&entry))
                     && !reservation.is_some_and(|r| {
-                        // A verified stage can serve a successor through
-                        // the same PV even while another journal is held.
-                        r.pv_name.as_ref() == Some(&v.pv_name)
-                            || (r.holders.contains(pod) && r.candidate.as_ref() == Some(&v.pv_name))
+                        // A verified stage with an established UID and no
+                        // unknown holder can serve a successor through the
+                        // same PV even while another journal is held. A
+                        // returning holder matching its known PV constraint
+                        // can also re-register.
+                        (!r.has_unknown_holder()
+                            && r.pv_name.as_ref() == Some(&v.pv_name)
+                            && !r.uid.is_empty())
+                            || (r.holders.contains(pod)
+                                && r.known_name() == Some(v.pv_name.as_str()))
                     }))
             {
                 return Err(format!(
@@ -961,6 +1032,16 @@ impl Gate {
             }
             if let Some(r) = reservation {
                 let holder = r.holders.contains(pod);
+                if r.has_unknown_holder() && !holder {
+                    return Err(format!(
+                        "volume {}/{} of persistentvolume {} is still in use on this node \
+                         (pods {}) through an unverified holder",
+                        v.driver,
+                        v.volume_handle,
+                        v.pv_name,
+                        r.holders.iter().cloned().collect::<Vec<_>>().join(", "),
+                    ));
+                }
                 match &r.pv_name {
                     Some(name) if *name == v.pv_name => {}
                     // A returning holder names the PV of an unknown identity
@@ -1023,7 +1104,7 @@ impl Gate {
         for ((p, d, h), e) in entries.iter() {
             if p == pod {
                 if let Some(r) = reserved.get_mut(&(d.clone(), h.clone())) {
-                    r.remember(e);
+                    r.remember(p, e);
                 }
             }
         }
@@ -1066,8 +1147,10 @@ impl Gate {
                         pv_name: None,
                         candidate: None,
                         holders: BTreeSet::new(),
+                        unnamed_holders: BTreeSet::new(),
+                        unnamed_stage: false,
                     })
-                    .remember(&entry);
+                    .remember(pod, &entry);
             }
         }
     }
@@ -1499,13 +1582,15 @@ mod tests {
         fn names_volume<'a>(
             &'a self,
             pv_name: &'a str,
+            pv_uid: &'a str,
             _driver: &'a str,
             _volume_id: &'a str,
         ) -> BoxFuture<'a, bool> {
             if pv_name == "stall" {
                 return Box::pin(std::future::pending());
             }
-            Box::pin(async { true })
+            let ok = pv_uid.is_empty() || pv_uid == "uid-a";
+            Box::pin(async move { ok })
         }
     }
 
@@ -1571,6 +1656,7 @@ mod tests {
             pv_names: BTreeSet::from([pv.into()]),
             pods: BTreeSet::from([PodUid::new(pod).unwrap()]),
             unnamed: false,
+            ..RecoveredVolume::default()
         };
         gate.reserve(&[evidence("a", "one")], true).await;
         gate.register("one", &[("data", &first)]).unwrap();
@@ -1691,6 +1777,7 @@ mod tests {
             pv_names: BTreeSet::from([pv.into()]),
             pods: BTreeSet::from([PodUid::new(pod).unwrap()]),
             unnamed: false,
+            ..RecoveredVolume::default()
         }
     }
 
@@ -1801,5 +1888,121 @@ mod tests {
             gate.sync_reservations(&BTreeMap::new());
             gate.register("two", &[("v", &b)]).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn r15_01_cold_restart_uid_rejects_candidate_and_weak_incomplete() {
+        // Known durable UID blocks incompatible UIDs even before reverify
+        // (while still in candidate) and fails reverify when live PV UID moved.
+        let gate = Gate::new(Some(Arc::new(SpoofingResolver)));
+        let mut stale_uid = r14_volume("a", "one");
+        stale_uid.pv_uids.insert("uid-old".into());
+        gate.merge(&[stale_uid], false);
+        assert!(
+            gate.register("one", &[("v", &volume("a", "uid-new", "h"))])
+                .is_err(),
+            "candidate accepted incompatible UID"
+        );
+        gate.reverify(None).await;
+        assert!(
+            gate.register("two", &[("v", &volume("a", "uid-new", "h"))])
+                .is_err(),
+            "reverify admitted recreated UID"
+        );
+        gate.sync_reservations(&BTreeMap::new());
+
+        // Matching durable UID verifies and admits same-incarnation successor
+        // even during an unrelated incomplete scan, while still rejecting UID mismatch.
+        let mut good_uid = r14_volume("a", "one");
+        good_uid.pv_uids.insert("uid-a".into());
+        gate.reserve(&[good_uid], true).await;
+        assert!(
+            gate.register("two", &[("v", &volume("a", "uid-b", "h"))])
+                .is_err(),
+            "durable UID admitted recreated successor"
+        );
+        let prev = gate
+            .register("two", &[("v", &volume("a", "uid-a", "h"))])
+            .unwrap();
+        gate.restore("two", prev);
+        gate.sync_reservations(&BTreeMap::new());
+
+        // Older journal with absent UID: name+handle verification works on a
+        // clean scan, but does NOT unlock the incomplete-scan non-holder exception.
+        gate.reserve(&[r14_volume("a", "one")], true).await;
+        assert!(
+            gate.register("two", &[("v", &volume("a", "uid-a", "h"))])
+                .is_err(),
+            "absent UID unlocked incomplete-scan non-holder admission"
+        );
+        gate.reserve(&[r14_volume("a", "one")], false).await;
+        let prev = gate
+            .register("two", &[("v", &volume("a", "uid-a", "h"))])
+            .unwrap();
+        gate.restore("two", prev);
+    }
+
+    #[tokio::test]
+    async fn r15_02_mixed_named_and_unnamed_holds_non_holder_until_departed() {
+        let gate = Gate::new(Some(Arc::new(SpoofingResolver)));
+        let mut recovered = r14_volume("a", "one");
+        recovered.pv_uids.insert("uid-a".into());
+        recovered.pods.insert(PodUid::new("two").unwrap());
+        recovered.unnamed = true;
+        recovered.unnamed_pods.insert(PodUid::new("two").unwrap());
+        gate.reserve(&[recovered], false).await;
+
+        let a = volume("a", "uid-a", "h");
+        let b = volume("b", "uid-b", "h");
+        // Unnamed holder cannot choose another PV, and non-holder cannot share
+        // while the unnamed holder is still live.
+        assert!(gate.register("two", &[("v", &b)]).is_err());
+        assert!(
+            gate.register("three", &[("v", &a)]).is_err(),
+            "non-holder admitted while unnamed holder still live"
+        );
+        // Returning named holder may still refresh/re-register without lifting
+        // the unnamed holder's restriction on non-holders.
+        gate.register("one", &[("v", &a)]).unwrap();
+        gate.accepted("one");
+        assert!(
+            gate.register("three", &[("v", &a)]).is_err(),
+            "named holder accept lifted unnamed holder restriction"
+        );
+        // Once the unnamed holder departs, non-holder on the verified PV succeeds.
+        let held_by_one = BTreeMap::from([(
+            ("d".into(), "h".into()),
+            BTreeSet::from([PodUid::new("one").unwrap()]),
+        )]);
+        gate.sync_reservations(&held_by_one);
+        gate.register("three", &[("v", &a)]).unwrap();
+    }
+
+    #[tokio::test]
+    async fn r15_01_api_resolver_names_volume_checks_pv_uid() {
+        use rk_client_api::{CreateOptions, mock::MockClient};
+        use rk_kubelet::api::Typed;
+        let api = MockClient::new();
+        let resolver = ApiResolver::new(api.clone(), "node").unwrap();
+        let mut pv = csi_pv("uid-recreated", "d", "h");
+        pv.metadata.name = "pv-a".into();
+        api.enqueue_create_name("pv-a").unwrap();
+        api.create_typed(&resolver.ctx, &Typed(pv), &CreateOptions::default())
+            .await
+            .unwrap();
+        // Known old UID is rejected against recreated PV; matching UID or
+        // absent UID (legacy rkFormat=1) matches name+driver+handle.
+        assert!(
+            !resolver
+                .names_volume("pv-a", "uid-original", "d", "h")
+                .await,
+            "ApiResolver::names_volume accepted recreated PV UID"
+        );
+        assert!(
+            resolver
+                .names_volume("pv-a", "uid-recreated", "d", "h")
+                .await
+        );
+        assert!(resolver.names_volume("pv-a", "", "d", "h").await);
     }
 }
