@@ -1384,3 +1384,73 @@ fn transient_uncommitted_delete_failure_is_enumerated_retried_and_resumes_in_pro
         rk_csi_local::state::Phase::Ready
     );
 }
+
+#[test]
+fn staged_writer_requires_native_snapshot_for_online_clone() {
+    for native in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let driver = if native {
+            fake_btrfs(tmp.path()).0
+        } else {
+            portable(tmp.path())
+        };
+        create(&driver, "src", MIB);
+        let stage = tmp.path().join("stage");
+        driver
+            .node_stage_volume(&crate::common::stage_req("src", &stage, &BTreeMap::new()))
+            .unwrap();
+        let mut req = create_req("dst", MIB);
+        req.volume_content_source = Some(VolumeContentSource::volume("src"));
+        let result = driver.create_volume(&req);
+        if native {
+            result.unwrap();
+        } else {
+            let err = result.unwrap_err();
+            assert_eq!(err.code(), Code::Aborted);
+            assert!(err.message().contains("active writable"));
+            assert!(driver.volume("dst").is_none());
+        }
+    }
+}
+
+#[test]
+fn portable_clone_preserves_fifo_and_cross_directory_hard_links() {
+    use rk_mount::rustix::fs::{CWD, Mode, mkfifoat};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let d = portable(tmp.path());
+    create(&d, "src", MIB);
+    let stage = tmp.path().join("stage");
+    d.node_stage_volume(&crate::common::stage_req("src", &stage, &BTreeMap::new()))
+        .unwrap();
+    std::fs::create_dir(stage.join("dir")).unwrap();
+    std::fs::write(stage.join("data"), b"hello").unwrap();
+    std::fs::hard_link(stage.join("data"), stage.join("dir/alias")).unwrap();
+    let fifo = stage.join("pipe");
+    mkfifoat(CWD, &fifo, Mode::RUSR).unwrap();
+    std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(0o622)).unwrap();
+    d.node_unstage_volume(&rk_csi_node::csi::NodeUnstageVolumeRequest {
+        volume_id: "src".into(),
+        staging_target_path: stage.to_string_lossy().into_owned(),
+    })
+    .unwrap();
+    let src = d.volume("src").unwrap().path;
+    let mut req = create_req("dst", MIB);
+    req.volume_content_source = Some(VolumeContentSource::volume("src"));
+    d.create_volume(&req).unwrap();
+    let dst = d.volume("dst").unwrap().path;
+    let data = dst.join("data").metadata().unwrap();
+    assert_ne!(data.ino(), src.join("data").metadata().unwrap().ino());
+    assert_eq!(data.ino(), dst.join("dir/alias").metadata().unwrap().ino());
+    assert_eq!(data.nlink(), 2);
+    let pipe = dst.join("pipe").symlink_metadata().unwrap();
+    assert!(pipe.file_type().is_fifo());
+    assert_eq!(pipe.mode() & 0o777, 0o622);
+    for path in ["data", "dir", "pipe"] {
+        assert_eq!(
+            src.join(path).metadata().unwrap().modified().unwrap(),
+            dst.join(path).metadata().unwrap().modified().unwrap()
+        );
+    }
+}
