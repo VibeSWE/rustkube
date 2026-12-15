@@ -1,0 +1,96 @@
+# DO NOT LAND: F-340 r5 supplementary verify (r5f): head 3527a1ac1 has the SAME tree as
+# cd51d5a5c (verify-r5e), so head-tree jobs are reused from verify-r5e; this run re-checks
+# the slices whose trees changed (s20 import fix, s21) and every later slice, and the lint
+# job with fmt scoped to the files this stack touches (base 9f336568d is not fmt-clean).
+# HEAD: fmt, xtask ci-fast, clippy (all targets; lib+bins), every slice
+# alone (+ the shipping binary), nextest of the touched crates + doctests,
+# the release shipping binary, the CRI gate, MSRV.
+name: F-340 verify r5f
+
+on:
+  push:
+    branches:
+      - t3/rc17-f340-verify-r5f*
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+  HEAD_REV: 3527a1ac17d5aa18290c0654a53fd2c199f32e55
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_REV }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with: { components: "clippy, rustfmt" }
+      - run: git log --oneline -10
+      - name: fmt (red only for files this stack touches; base 9f336568d is not fmt-clean)
+        run: |
+          cargo fmt --all -- --check > fmt.log 2>&1 || true
+          sed -n 's|^Diff in '"$PWD"'/\(.*\):[0-9]*:$|\1|p' fmt.log | sort -u > diffs.txt
+          git diff --name-only 9f336568d HEAD -- '*.rs' | sort -u > touched.txt
+          echo "files with fmt diffs:"; cat diffs.txt
+          ours=$(comm -12 diffs.txt touched.txt)
+          for f in $(cat diffs.txt); do git show "9f336568d:$f" | rustfmt --edition 2024 --check >/dev/null 2>&1 || echo "base-red: $f"; done
+          if [ -n "$ours" ]; then echo "fmt diffs in files this stack touches:"; echo "$ours"; exit 1; fi
+          echo "no fmt diff in any file this stack touches"
+      - name: xtask lints
+        run: cargo xtask ci-fast
+      - name: clippy
+        run: >-
+          cargo clippy --locked -p rustkube-rt -p rk-kubelet -p rustkube-kubelet-rt
+          --no-deps --all-targets -- -D warnings
+      - name: clippy (lib + bins, no dev-dep feature unification)
+        run: >-
+          cargo clippy --locked -p rustkube-rt -p rk-kubelet -p rustkube-kubelet-rt
+          --no-deps --lib --bins -- -D warnings
+      - name: clippy rustkube-server-single (cri)
+        run: >-
+          cargo clippy --locked -p rustkube-server-single --features cri
+          --no-deps --lib --tests -- -D warnings
+
+  slices:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { chunk: 1, revs: "e4f6d3e9775746de80121d08997c47f97f73f34b 883ce1bcf07fd3313b5a6c0deec04f952c8328b7 7b3776bf280120f04721f31c806941a5ce9f98cb" }
+          - { chunk: 2, revs: "c89a8dd64096225e34ca0fae9bceaef80ac0b688 66be2885a3456ee2393d17b79e86e19d741ebfb5 694b0858d8b738417beab198402197b1d3225fde 3527a1ac17d5aa18290c0654a53fd2c199f32e55" }
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_REV }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with: { components: "clippy" }
+      - name: every slice alone (clippy all targets + the shipping binary)
+        run: |
+          set -e
+          for rev in ${{ matrix.revs }}; do
+            git checkout -q "$rev"
+            echo "::group::slice $(git log -1 --format='%h %s' "$rev")"
+            cargo clippy --locked -p rustkube-rt -p rk-kubelet -p rustkube-kubelet-rt --no-deps --all-targets -- -D warnings
+            if git diff --name-only "$rev~1" "$rev" | grep -q '^crates/rustkube-server-single/'; then
+              cargo clippy --locked -p rustkube-server-single --features cri --no-deps --lib --tests -- -D warnings
+            fi
+            cargo check --locked -p rustkube --bin rustkube
+            echo "::endgroup::"
+            echo "OK $rev"
+          done
