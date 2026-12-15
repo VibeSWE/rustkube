@@ -280,6 +280,16 @@ pub enum AggregationNotice {
     },
     /// An import record that does not parse (it grants nothing).
     InvalidImportRecord(String),
+    /// Publication replaced a different `requestheader-client-ca-file`
+    /// (hex SHA-256 of the previous and of this server's value): expected
+    /// once after a migration import; repeatedly, HA voters disagree on the
+    /// front-proxy CA.
+    RequestheaderCaReplaced {
+        /// SHA-256 of the value replaced.
+        previous_sha256: String,
+        /// SHA-256 of this server's value.
+        own_sha256: String,
+    },
 }
 
 impl core::fmt::Debug for AggregationConfig {
@@ -2243,7 +2253,16 @@ where
     /// [`EXTENSION_AUTH_MANAGED_KEYS`] are written (a managed key the
     /// configuration no longer produces is removed); keys other components
     /// added are kept. Writes nothing when current.
-
+    ///
+    /// [parity] P3: upstream's `ClusterAuthenticationTrustController`
+    /// (`pkg/controlplane/controller/clusterauthenticationtrust`) publishes
+    /// the UNION of every apiserver's CAs, allowed names and headers with
+    /// what is stored; this replaces the managed keys instead. HA voters
+    /// therefore share one front-proxy CA (`ha-pki`,
+    /// `rustkube-server-single`'s `HA_REQUIRED_PKI_FILES`) so they publish
+    /// identical values; a replaced, different
+    /// `requestheader-client-ca-file` is reported once per value
+    /// ([`AggregationNotice::RequestheaderCaReplaced`]).
     pub async fn publish_extension_apiserver_authentication(&self) -> ApiResult<()> {
         let Some(st) = &self.aggregation else {
             return Ok(());
@@ -2283,6 +2302,9 @@ where
                     let next = merged_authentication_data(cm.data.as_ref(), data.clone());
                     if cm.data.as_ref() == Some(&next) {
                         return Ok(());
+                    }
+                    if let Some(n) = requestheader_ca_replaced(cm.data.as_ref(), &next) {
+                        st.notify(n);
                     }
                     cm.data = Some(next);
                     Box::pin(self.update::<ConfigMap>(
@@ -2419,6 +2441,21 @@ where
             tokio::time::sleep(WATCH_RETRY_INTERVAL).await;
         }
     }
+}
+
+/// The notice of a publication replacing a different, non-empty stored
+/// `requestheader-client-ca-file` with the one in `next`.
+fn requestheader_ca_replaced(
+    cur: Option<&BTreeMap<String, String>>,
+    next: &BTreeMap<String, String>,
+) -> Option<AggregationNotice> {
+    const KEY: &str = "requestheader-client-ca-file";
+    let prev = cur.and_then(|c| c.get(KEY)).filter(|p| !p.is_empty())?;
+    let own = next.get(KEY)?;
+    (prev != own).then(|| AggregationNotice::RequestheaderCaReplaced {
+        previous_sha256: rk_authn::sha256_hex(prev.as_bytes()),
+        own_sha256: rk_authn::sha256_hex(own.as_bytes()),
+    })
 }
 
 /// `managed` (the aggregation layer's keys) over the foreign keys of the
@@ -2597,6 +2634,27 @@ mod takeover_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MIGRATE-METRICS-APISERVICE (A2): replacing a different stored
+    /// `requestheader-client-ca-file` is reported (HA voters disagreeing
+    /// on the front-proxy CA); a first publication or an unchanged value
+    /// is not.
+    #[test]
+    fn replacing_a_different_requestheader_ca_is_reported() {
+        let key = "requestheader-client-ca-file".to_owned();
+        let data = |ca: &str| BTreeMap::from([(key.clone(), ca.to_owned())]);
+        let next = data("CA-B");
+        assert_eq!(requestheader_ca_replaced(None, &next), None);
+        assert_eq!(requestheader_ca_replaced(Some(&data("")), &next), None);
+        assert_eq!(requestheader_ca_replaced(Some(&data("CA-B")), &next), None);
+        assert_eq!(
+            requestheader_ca_replaced(Some(&data("CA-A")), &next),
+            Some(AggregationNotice::RequestheaderCaReplaced {
+                previous_sha256: rk_authn::sha256_hex(b"CA-A"),
+                own_sha256: rk_authn::sha256_hex(b"CA-B"),
+            })
+        );
+    }
 
     #[test]
     fn authentication_configmap_data() {
