@@ -1,0 +1,168 @@
+# DO NOT LAND: batch D1 delta verify for F-332 r8c3 60857b021 (stacked on F-336 r2c 6073f06c).
+# r8c3 = r8c2 0249dbc9 + R4-4 slice d29672ff: kill_grace folds overrides against the pod's raw
+# seconds (max_grace_pod_gets_*_group_window failed on r8c2: run 49438596571 job 152181930985)
+# and pod_grace_capped arms merged (clippy match_same_arms, job 152181931172). Reused from
+# 49438596571 on identical bytes: lint of bfce2e28 / fbef9d01 / 9f962e87 / 9877ec5d / 9d533714
+# (same SHAs), wired-tests and the top-slice lint (rk-controller-manager / rk-apiserver /
+# rk-api-batch content identical to 0249dbc9). From 49425204029: F-336 r2c and the F-332
+# controller-crate tests and NCs A/B (identical bytes in those crates).
+name: D1c3 verify
+
+on:
+  push:
+    branches:
+      - t3/rc17-d1c3-r8c3-gha-verify*
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+  HEAD_SHA: 60857b0217b4a01c2f4668a044821f8b5b5c8051
+  NC_SHA: 77c64b9c26ea6ceb493295c0c75a044fdb7a182e
+
+jobs:
+  huge-grace-and-kubelet:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_SHA }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -2
+      - name: huge-grace tests (D1 ruling), never run before
+        run: >-
+          cargo nextest run --locked --no-fail-fast --no-capture -p rk-kubelet --lib --test suite
+          -E 'test(huge_kill_grace_saturates_the_deadline) | test(huge_group_grace_drains_without_overflow)'
+      - name: F-332 / F-349 / F-336 kubelet tests by name
+        run: >-
+          cargo nextest run --locked --no-fail-fast --success-output immediate -p rk-kubelet --lib --test suite
+          -E 'test(grace) | test(f332) | test(f336) | test(f349) | test(node_shutdown::)'
+      - name: rk-kubelet (lib + suite)
+        run: cargo nextest run --locked --no-fail-fast -p rk-kubelet --lib --test suite
+      - name: rustkube-kubelet-rt + rustkube-rt + rustkube-server-single + managed-rt lib
+        run: cargo nextest run --locked --no-fail-fast -p rustkube-kubelet-rt -p rustkube-rt -p rustkube-server-single -p rustkube-server-managed-rt --lib
+
+  server-suite:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_SHA }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -2
+      - name: build
+        run: cargo nextest run --locked -p rustkube-server-single --test suite --no-run
+      - name: shipped-server grace_overflow + node_shutdown
+        run: >-
+          cargo nextest run --locked --no-fail-fast --success-output immediate -p rustkube-server-single --test suite
+          -E 'test(grace_overflow::) | test(node_shutdown::)'
+
+  convert-nc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.NC_SHA }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -2
+      - name: build
+        run: cargo nextest run --locked -p rk-kubelet --lib --test suite --no-run
+      - name: huge-grace tests with the three sites unchecked
+        env:
+          RUST_BACKTRACE: "1"
+        run: |
+          set +e
+          cargo nextest run --locked --no-fail-fast -p rk-kubelet --lib --test suite -E 'test(huge_kill_grace_saturates_the_deadline) | test(huge_group_grace_drains_without_overflow)' > nc.log 2>&1
+          rc=$?
+          set -e
+          echo "nextest rc=$rc"
+          grep -nE "^\s+(PASS|FAIL|TIMEOUT|SIGKILL|SIGABRT) |panicked|overflow when adding|timed out waiting|rk_kubelet::(pod_worker|node_shutdown)::" nc.log | head -80
+          test "$rc" -ne 0 || { echo "NEGATIVE CONTROL PASSED: tests do not catch it"; exit 1; }
+          for t in huge_kill_grace_saturates_the_deadline huge_group_grace_drains_without_overflow; do
+            grep -E "^\s+(FAIL|SIGABRT) .*$t" nc.log || { echo "NC: $t did not fail"; exit 1; }
+            grep -A1 -E "thread '[^']*$t' .*panicked at .*/tokio-[0-9.]+/src/time/instant.rs" nc.log | grep -q 'overflow when adding duration to instant' || { echo "NC: $t failed for another reason"; exit 1; }
+          done
+
+  lint:
+    name: lint ${{ matrix.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { sha: d29672ff1dda8956086062c063f49049fbccc56a, crates: "-p rk-kubelet -p rustkube-kubelet-rt -p rustkube-server-single" }
+          - { sha: fc2ebd696be8a737c558ec6d308e25d9816943a3, crates: "-p rk-apiserver -p rustkube-server-single" }
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ matrix.sha }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with: { components: "clippy, rustfmt" }
+      - run: git log --oneline -1
+      - name: clippy
+        run: cargo clippy --locked ${{ matrix.crates }} --no-deps --all-targets -- -D warnings
+      - name: clippy (lib + bins)
+        run: cargo clippy --locked ${{ matrix.crates }} --no-deps --lib --bins -- -D warnings
+
+  slices-fmt-xtask:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_SHA }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with: { components: "clippy, rustfmt" }
+      - name: fmt + xtask ci-fast at every r8c3 slice from the changed one
+        run: |
+          fail=0
+          for s in d29672ff1 2f68c89e3 fc2ebd696 e478f55f3 2dc7b43a9 f5ae48aa7 db4bb5d38 1ab1314f8 60857b021; do
+            git checkout -q "$s"; echo "== $(git log --oneline -1)"
+            cargo fmt --all -- --check >/dev/null || { echo "FMT FAIL $s"; fail=1; }
+            cargo xtask ci-fast > xt.log 2>&1 || { echo "XTASK FAIL $s"; tail -30 xt.log; fail=1; }
+          done
+          exit $fail
+
+  msrv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_SHA }}" }
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: MSRV check
+        run: cargo check --locked -p rk-kubelet -p rustkube-kubelet-rt -p rustkube-rt -p rustkube-server-single -p rustkube-server-managed-rt -p rustkube -p rustkube-cri-client -p rk-apiserver -p rk-controller-manager -p rk-api-batch -p rk-admission -p rk-api-meta --all-targets
