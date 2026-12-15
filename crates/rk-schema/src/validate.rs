@@ -42,17 +42,48 @@ impl CompiledSchema {
     }
 
     /// A **persisted** object (migration import and export of stored custom
-    /// resources, F-333 audit2 A2-02): [`Self::validate`] without the
-    /// admission-time `format` checks. A live update ratchets an unchanged
-    /// value, so a stored object can hold a value a later `format` (or a
-    /// later, stricter checker) rejects; moving the store must keep it, as
-    /// the bytes are copied unchanged. A `not`, `anyOf` or `oneOf` with a
-    /// format in an arm, and an `allOf` arm with a format, is omitted too:
-    /// a skipped format would decide it wrongly (F-333 audit2 R2-01). Types,
-    /// structure, enums, bounds, patterns and format-free combinators are
-    /// still checked.
+    /// resources): only its envelope, never its values (F-333-A2-R3-1,
+    /// F-320-A2-R7-3, F-347-A2-1). Upstream never validates a stored object
+    /// on read and ratchets an unchanged value on update, so it keeps
+    /// serving an object whose values a later schema (a removed or changed
+    /// `format`, a renormalized `enum`, a stricter checker) refuses; moving
+    /// the store copies the bytes and must keep it. The root must be an
+    /// object, and at a custom-resource root a present `metadata` an object
+    /// (kind, version, name, namespace and uid are checked by the caller
+    /// against the key). Value checks are reported, never enforced, through
+    /// [`Self::persisted_value_findings`].
     #[must_use]
     pub fn validate_persisted(&self, doc: &DynDoc) -> ErrorList {
+        let mut errs = ErrorList::new();
+        let root = doc.root_ref();
+        if root.kind() != ValueKind::Object {
+            errs.push_parts(
+                ValidationErrorKind::TypeInvalid,
+                "",
+                format!("Invalid value: {}: expected object", root.kind().as_str()),
+            );
+        } else if let Some(meta) = root
+            .field("metadata")
+            .filter(|m| self.crd_root && m.kind() != ValueKind::Object)
+        {
+            errs.push_parts(
+                ValidationErrorKind::TypeInvalid,
+                "metadata",
+                format!("Invalid value: {}: expected object", meta.kind().as_str()),
+            );
+        }
+        errs
+    }
+
+    /// The report-only value findings of a persisted object (see
+    /// [`Self::validate_persisted`]): [`Self::validate`] without the
+    /// admission-time `format` and numeric range checks (F-333 audit2
+    /// A2-02, R2-01). A `not`, `anyOf` or `oneOf` with a format in an arm,
+    /// and an `allOf` arm with a format, is omitted too: a skipped format
+    /// would decide it wrongly. Types, structure, enums, bounds, patterns
+    /// and format-free combinators are reported.
+    #[must_use]
+    pub fn persisted_value_findings(&self, doc: &DynDoc) -> ErrorList {
         let mut errs = ErrorList::new();
         let mut ctx = ValidateCtx::new(self, doc, None, &mut errs);
         ctx.formats = false;
