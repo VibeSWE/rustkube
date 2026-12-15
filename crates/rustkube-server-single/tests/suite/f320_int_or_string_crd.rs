@@ -1382,6 +1382,11 @@ async fn f320_r6_refusal_reports_carry_no_schema_literals() {
         "/api/v1/namespaces/default/events/{name}.rk-not-served-{}",
         entry.mod_rev.0
     );
+    // A direct store write bypasses after_crd_write. A custom route
+    // polls the CRD watch, while a built-in Event GET does not. Trigger
+    // reconciliation here instead of racing the 10s background resync.
+    let refused_path = format!("/apis/{LEGACY_GROUP}/v1/namespaces/default/sentinels");
+    admin.get(&refused_path).await.expect(404);
     let (a, ev_ref) = (&admin, event_path.as_str());
     wait_until(&format!("{name} not-served event"), move || async move {
         a.get(ev_ref).await.code == 200
@@ -1408,11 +1413,6 @@ async fn f320_r6_refusal_reports_carry_no_schema_literals() {
     for e in &logged {
         assert!(!e.detail.contains(sentinel), "log: {e:?}");
     }
-    admin
-        .get(&format!(
-            "/apis/{LEGACY_GROUP}/v1/namespaces/default/sentinels"
-        ))
-        .await
-        .expect(404);
+    admin.get(&refused_path).await.expect(404);
     handle.shutdown().await.unwrap();
 }
