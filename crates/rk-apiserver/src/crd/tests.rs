@@ -2195,3 +2195,94 @@ fn f320_r7_refusal_diagnostic_names_versions_and_keeps_the_last_segment() {
         )
     );
 }
+
+/// Hold the route across a change to the admission schema, without
+/// relying on a timer or a race with a background reconciliation.
+fn retry_map_write(op: &str) {
+    let api = ApiPipeline::new(MvccCacher::new()).with_crds();
+    let mut v = version("v1", true);
+    v["subresources"] = json!({"status":{}});
+    let props = &mut v["schema"]["openAPIV3Schema"]["properties"];
+    for field in ["spec", "status"] {
+        props[field] = json!({"type":"object","properties":{"m":{
+            "type":"object","x-kubernetes-preserve-unknown-fields":true
+        }}});
+    }
+    let (code, out) = req(&api, Method::Post, CRDS, &crd(&[v]));
+    assert_eq!(code, 201, "{out}");
+    let mut obj = widget("example.com/v1", "race");
+    obj["spec"] = json!({"m":{"keep":{"count":7},"edit":{"count":1}}});
+    let path = format!("{ITEMS}/race");
+    if op != "create" {
+        let (code, created) = req(&api, Method::Post, ITEMS, &obj);
+        assert_eq!(code, 201, "{created}");
+        obj = created;
+        if op == "status" {
+            obj["status"] = obj["spec"].clone();
+            let (code, written) = req(&api, Method::Put, &format!("{path}/status"), &obj);
+            assert_eq!(code, 200, "{written}");
+            obj = written;
+        }
+    }
+    let stale = stale_ref(&api, "v1");
+    let (_, mut live) = req(&api, Method::Get, CRD, &Value::Null);
+    let props = &mut live["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"];
+    for field in ["spec", "status"] {
+        props[field]["properties"]["m"] = json!({"type":"object","additionalProperties":true});
+    }
+    let (code, out) = req(&api, Method::Put, CRD, &live);
+    assert_eq!(code, 200, "{out}");
+    let field = if op == "status" { "status" } else { "spec" };
+    obj[field]["m"]["edit"]["count"] = json!(8);
+    obj[field]["m"]["new"] = json!({"count":9});
+    let meta = stored_meta(&obj).unwrap();
+    let (out, want) = if op == "create" {
+        let mut fresh = obj.clone();
+        fresh["metadata"]["name"] = json!("fresh");
+        let (code, baseline) = req(&api, Method::Post, ITEMS, &fresh);
+        assert_eq!(code, 201, "{baseline}");
+        assert_eq!(baseline["spec"]["m"], json!({"keep":{},"edit":{},"new":{}}));
+        (
+            block_on(api.cr_create(&stale, "default", obj, meta, INTERNAL)).unwrap(),
+            baseline["spec"]["m"].clone(),
+        )
+    } else {
+        let sub = if op == "status" { "status" } else { "" };
+        (
+            block_on(api.cr_update(&stale, "default", "race", obj, meta, sub, INTERNAL)).unwrap(),
+            json!({"keep":{"count":7},"edit":{},"new":{}}),
+        )
+    };
+    let key = format!("{}default/race", stale.crd.prefix());
+    let entry = block_on(api.store.get(key.as_bytes(), None))
+        .unwrap()
+        .0
+        .unwrap();
+    let stored: Value = serde_json::from_slice(&entry.value).unwrap();
+    let (code, got) = req(&api, Method::Get, &path, &Value::Null);
+    assert_eq!(code, 200, "{got}");
+    for v in [out, stored, got] {
+        assert_eq!(v[field]["m"], want, "stale {op} wrote new map data: {v}");
+        if op == "status" {
+            assert_eq!(
+                v["spec"]["m"],
+                json!({"keep":{"count":7},"edit":{"count":1}})
+            );
+        }
+    }
+}
+
+#[test]
+fn f320_r8_2_retry_create_prunes_new_members() {
+    retry_map_write("create");
+}
+
+#[test]
+fn f320_r8_2_retry_update_keeps_only_unchanged_members() {
+    retry_map_write("update");
+}
+
+#[test]
+fn f320_r8_2_retry_status_preserves_spec_and_unchanged_members() {
+    retry_map_write("status");
+}

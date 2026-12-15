@@ -6868,3 +6868,115 @@ async fn a_mutating_webhook_cannot_ride_the_legacy_token_stamp() {
     assert!(r.body["metadata"]["annotations"].is_null(), "{}", r.body);
     assert!(r.body["metadata"]["labels"].is_null(), "{}", r.body);
 }
+
+async fn webhook_map_write(update: bool) {
+    let p = pki();
+    let mock = serve(
+        &p,
+        Arc::new(|_, review| {
+            ok(patch(
+                review,
+                &json!([{"op":"add","path":"/spec/m/k","value":{"count":7}}]),
+            ))
+        }),
+    )
+    .await;
+    let api = pipeline(&p, mock.port, true);
+    let crd = json!({
+        "apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition",
+        "metadata":{"name":"widgets.r8.example.com"},
+        "spec":{"group":"r8.example.com","scope":"Namespaced",
+            "names":{"plural":"widgets","kind":"Widget"},
+            "versions":[{"name":"v1","served":true,"storage":true,
+                "schema":{"openAPIV3Schema":{"type":"object","properties":{
+                    "spec":{"type":"object","properties":{"m":{"type":"object","additionalProperties":true}}}
+                }}}}]}
+    });
+    let created = req(
+        &api,
+        Method::Post,
+        "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+        &crd,
+    )
+    .await;
+    assert_eq!(created.code, 201, "{}", created.body);
+    let base = "/apis/r8.example.com/v1/namespaces/default/widgets";
+    let path = format!("{base}/hook");
+    let key = "/registry/crds/r8.example.com/widgets/default/hook";
+    let mut obj = json!({"apiVersion":"r8.example.com/v1","kind":"Widget",
+        "metadata":{"name":"direct","namespace":"default"},"spec":{"m":{"k":{"count":7}}}});
+    let direct = req(&api, Method::Post, base, &obj).await;
+    assert_eq!(direct.code, 201, "{}", direct.body);
+    assert_eq!(direct.body["spec"]["m"], json!({"k":{}}));
+    obj["metadata"]["name"] = json!("hook");
+    obj["spec"]["m"] = json!({});
+    if update {
+        let c = req(&api, Method::Post, base, &obj).await;
+        assert_eq!(c.code, 201, "{}", c.body);
+        let entry = api
+            .store()
+            .get(key.as_bytes(), None)
+            .await
+            .unwrap()
+            .0
+            .unwrap();
+        let mut stored: Value = serde_json::from_slice(&entry.value).unwrap();
+        stored["spec"]["m"] = json!({"keep":{"count":7},"k":{"count":1}});
+        api.store()
+            .txn(TxnRequest::put(
+                key.to_owned(),
+                serde_json::to_vec(&stored).unwrap(),
+            ))
+            .await
+            .unwrap();
+        obj = req(&api, Method::Get, &path, &Value::Null).await.body;
+        assert_eq!(obj["spec"]["m"], stored["spec"]["m"]);
+    }
+    let rules = json!([{"operations":["CREATE","UPDATE"],"apiGroups":["r8.example.com"],
+        "apiVersions":["v1"],"resources":["widgets"]}]);
+    api.set_mutating_webhook_configurations(&[mutating(
+        "map",
+        vec![webhook(
+            "map.r8.example.com",
+            url_client(&mock, "/map", &ca_b64(&p)),
+            &json!({"rules":rules}),
+        )],
+    )])
+    .unwrap();
+    let reply = if update {
+        req(&api, Method::Put, &path, &obj).await
+    } else {
+        req(&api, Method::Post, base, &obj).await
+    };
+    assert_eq!(reply.code, if update { 200 } else { 201 }, "{}", reply.body);
+    assert_eq!(mock.calls().len(), 1);
+    let entry = api
+        .store()
+        .get(key.as_bytes(), None)
+        .await
+        .unwrap()
+        .0
+        .unwrap();
+    let stored: Value = serde_json::from_slice(&entry.value).unwrap();
+    let got = req(&api, Method::Get, &path, &Value::Null).await;
+    assert_eq!(got.code, 200, "{}", got.body);
+    for v in [reply.body, stored, got.body] {
+        assert_eq!(
+            v["spec"]["m"]["k"], direct.body["spec"]["m"]["k"],
+            "webhook retained count: {v}"
+        );
+        if update {
+            assert_eq!(v["spec"]["m"]["keep"]["count"], 7, "{v}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn f320_r8_2_webhook_create_matches_direct_request() {
+    webhook_map_write(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn f320_r8_2_webhook_update_keeps_only_unchanged_members() {
+    webhook_map_write(true).await;
+}
