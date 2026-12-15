@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 use std::os::fd::OwnedFd;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use rk_mount::rustix::fs::{self, Mode, OFlags};
@@ -31,6 +31,31 @@ pub struct CheckpointDir {
     /// Fault-injection switch (tests): fail every [`Self::store`] call without
     /// modifying the underlying store.
     fail_writes: AtomicBool,
+    /// Fault injection (tests): this many next reads fail as unreadable.
+    fail_reads: AtomicU32,
+    /// Fault injection (tests): this many more writes succeed, every later
+    /// one fails (`u32::MAX`: no limit).
+    write_budget: AtomicU32,
+    /// Fault injection (tests): this many next reads of the named
+    /// checkpoint fail as unreadable.
+    fail_named_reads: Mutex<BTreeMap<String, u32>>,
+    /// The directory existed before this process opened it
+    /// ([`Self::existed`]).
+    existed: bool,
+}
+
+/// How a checkpoint read ([`CheckpointDir::load_classified`]).
+#[derive(Debug)]
+pub enum Loaded {
+    /// No such checkpoint.
+    Missing,
+    /// Its verified body.
+    Body(Vec<u8>),
+    /// Present but torn or foreign (bad or missing checksum trailer).
+    Corrupt,
+    /// It could not be read (I/O error, possibly transient): its content is
+    /// unknown — never to be taken as empty.
+    Unreadable(crate::error::Error),
 }
 
 fn fnv1a(data: &[u8]) -> u64 {
@@ -47,11 +72,51 @@ impl CheckpointDir {
     /// rebuilt over the same `Arc` keeps its state).
     #[must_use]
     pub fn in_memory() -> Self {
+        Self::memory_store(false)
+    }
+
+    /// An in-memory store standing for a checkpoint directory that already
+    /// existed when it was opened ([`Self::existed`]; tests of the F-340
+    /// full-wipe determination).
+    #[must_use]
+    pub fn in_memory_present() -> Self {
+        Self::memory_store(true)
+    }
+
+    fn memory_store(existed: bool) -> Self {
         Self {
             dir: None,
             memory: Mutex::new(BTreeMap::new()),
             fail_writes: AtomicBool::new(false),
+            fail_reads: AtomicU32::new(0),
+            write_budget: AtomicU32::new(u32::MAX),
+            fail_named_reads: Mutex::new(BTreeMap::new()),
+            existed,
         }
+    }
+
+    /// The directory was present before this process opened it: its
+    /// content (possibly nothing) is an inventory of the node's state. A
+    /// directory this process had to create, and [`Self::in_memory`] (the
+    /// non-durable default), are no inventory at all: an empty read from
+    /// them proves nothing was lost.
+    #[must_use]
+    pub fn existed(&self) -> bool {
+        self.existed
+    }
+
+    /// Fault injection (tests): the next `n` reads of checkpoint `name` are
+    /// [`Loaded::Unreadable`].
+    pub fn fail_reads_of(&self, name: &str, n: u32) {
+        self.fail_named_reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(name.to_owned(), n);
+    }
+
+    /// Fault injection (tests): the next `n` reads are [`Loaded::Unreadable`].
+    pub fn fail_next_reads(&self, n: u32) {
+        self.fail_reads.store(n, Ordering::Release);
     }
 
     /// Configures fault injection for [`Self::store`] calls (deterministic
@@ -60,11 +125,43 @@ impl CheckpointDir {
         self.fail_writes.store(fail, Ordering::Release);
     }
 
+    /// Fault injection (tests): the next `n` writes succeed, every later
+    /// one fails (a crash between two writes); `u32::MAX` lifts the limit.
+    pub fn fail_writes_after(&self, n: u32) {
+        self.write_budget.store(n, Ordering::Release);
+    }
+
+    /// Whether this write fails by injection ([`Self::set_fail_writes`],
+    /// [`Self::fail_writes_after`]).
+    fn write_injected(&self) -> bool {
+        if self.fail_writes.load(Ordering::Acquire) {
+            return true;
+        }
+        let mut n = self.write_budget.load(Ordering::Acquire);
+        loop {
+            match n {
+                u32::MAX => return false,
+                0 => return true,
+                _ => {}
+            }
+            match self.write_budget.compare_exchange_weak(
+                n,
+                n - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return false,
+                Err(now) => n = now,
+            }
+        }
+    }
+
     /// Opens (creating it if needed, mode `0700`) the checkpoint directory.
     ///
     /// # Errors
     /// The directory cannot be created or opened.
     pub fn open(dir: &Path) -> Result<Self> {
+        let existed = std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir());
         std::fs::create_dir_all(dir)
             .map_err(|e| err(ErrorKind::Volume, format!("checkpoint dir: {e}")))?;
         let fd = fs::open(
@@ -77,6 +174,10 @@ impl CheckpointDir {
             dir: Some(fd),
             memory: Mutex::new(BTreeMap::new()),
             fail_writes: AtomicBool::new(false),
+            fail_reads: AtomicU32::new(0),
+            write_budget: AtomicU32::new(u32::MAX),
+            fail_named_reads: Mutex::new(BTreeMap::new()),
+            existed,
         })
     }
 
@@ -85,13 +186,63 @@ impl CheckpointDir {
     /// # Errors
     /// I/O failures and corrupt (bad checksum) files.
     pub fn load(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        match self.load_classified(name) {
+            Loaded::Missing => Ok(None),
+            Loaded::Body(b) => Ok(Some(b)),
+            Loaded::Corrupt => Err(err(
+                ErrorKind::Volume,
+                format!("checkpoint {name} is corrupt"),
+            )),
+            Loaded::Unreadable(e) => Err(e),
+        }
+    }
+
+    /// Reads checkpoint `name`, telling a missing, a corrupt and an
+    /// unreadable one apart ([`Loaded`]).
+    #[must_use]
+    pub fn load_classified(&self, name: &str) -> Loaded {
+        let mut n = self.fail_reads.load(Ordering::Acquire);
+        let injected = loop {
+            let Some(left) = n.checked_sub(1) else {
+                break false;
+            };
+            match self.fail_reads.compare_exchange_weak(
+                n,
+                left,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break true,
+                Err(now) => n = now,
+            }
+        };
+        let named = {
+            let mut g = self
+                .fail_named_reads
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            match g.get_mut(name).filter(|n| **n > 0) {
+                Some(n) => {
+                    *n -= 1;
+                    true
+                }
+                None => false,
+            }
+        };
+        if injected || named {
+            return Loaded::Unreadable(err(
+                ErrorKind::Volume,
+                format!("checkpoint {name}: injected read failure"),
+            ));
+        }
         let Some(dir) = &self.dir else {
-            return Ok(self
+            return self
                 .memory
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .get(name)
-                .cloned());
+                .cloned()
+                .map_or(Loaded::Missing, Loaded::Body);
         };
         let fd = match fs::openat(
             dir,
@@ -100,24 +251,65 @@ impl CheckpointDir {
             Mode::empty(),
         ) {
             Ok(fd) => fd,
-            Err(e) if e == rk_mount::rustix::io::Errno::NOENT => return Ok(None),
-            Err(e) => return Err(err(ErrorKind::Volume, format!("checkpoint {name}: {e}"))),
+            Err(e) if e == rk_mount::rustix::io::Errno::NOENT => return Loaded::Missing,
+            Err(e) => {
+                return Loaded::Unreadable(err(
+                    ErrorKind::Volume,
+                    format!("checkpoint {name}: {e}"),
+                ));
+            }
         };
         let mut raw = Vec::new();
-        std::io::Read::read_to_end(&mut std::fs::File::from(fd), &mut raw)
-            .map_err(|e| err(ErrorKind::Volume, format!("checkpoint {name}: {e}")))?;
-        let corrupt = || err(ErrorKind::Volume, format!("checkpoint {name} is corrupt"));
-        let split = raw.len().checked_sub(17).ok_or_else(corrupt)?;
+        if let Err(e) = std::io::Read::read_to_end(&mut std::fs::File::from(fd), &mut raw) {
+            return Loaded::Unreadable(err(ErrorKind::Volume, format!("checkpoint {name}: {e}")));
+        }
+        let Some(split) = raw.len().checked_sub(17) else {
+            return Loaded::Corrupt;
+        };
         let (body, sum) = raw.split_at(split);
         let want = core::str::from_utf8(sum)
             .ok()
             .and_then(|s| s.strip_suffix('\n'))
-            .and_then(|s| u64::from_str_radix(s, 16).ok())
-            .ok_or_else(corrupt)?;
-        if want != fnv1a(body) {
-            return Err(corrupt());
+            .and_then(|s| u64::from_str_radix(s, 16).ok());
+        if want != Some(fnv1a(body)) {
+            return Loaded::Corrupt;
         }
-        Ok(Some(body.to_vec()))
+        Loaded::Body(body.to_vec())
+    }
+
+    /// Durably renames checkpoint `name` to `aside` (kept, never read again
+    /// by the kubelet): `renameat` then a directory `fsync`, which must
+    /// succeed. A missing `name` is not an error.
+    ///
+    /// # Errors
+    /// The rename or the directory `fsync` failed (`name` may then still be
+    /// in place).
+    pub fn set_aside(&self, name: &str, aside: &str) -> Result<()> {
+        if self.write_injected() {
+            return Err(err(
+                ErrorKind::Volume,
+                format!("checkpoint {name}: injected write failure"),
+            ));
+        }
+        let Some(dir) = &self.dir else {
+            let mut m = self.memory.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(body) = m.remove(name) {
+                m.insert(aside.to_owned(), body);
+            }
+            return Ok(());
+        };
+        let io = |e: rk_mount::rustix::io::Errno| {
+            err(
+                ErrorKind::Volume,
+                format!("checkpoint {name} -> {aside}: {e}"),
+            )
+        };
+        match fs::renameat(dir, name, dir, aside) {
+            Ok(()) => {}
+            Err(e) if e == rk_mount::rustix::io::Errno::NOENT => return Ok(()),
+            Err(e) => return Err(io(e)),
+        }
+        fs::fsync(dir).map_err(io)
     }
 
     /// Atomically replaces checkpoint `name` with `body`.
@@ -141,7 +333,7 @@ impl CheckpointDir {
     }
 
     fn store_inner(&self, name: &str, body: &[u8], strict: bool) -> Result<()> {
-        if self.fail_writes.load(Ordering::Acquire) {
+        if self.write_injected() {
             return Err(err(
                 ErrorKind::Volume,
                 format!("checkpoint {name}: injected write failure"),

@@ -63,7 +63,7 @@ use std::time::{Duration, Instant};
 use rustix::event::epoll;
 use rustix::net::{SocketAddrUnix, SocketFlags};
 
-use crate::api::{EventKind, ExitVia, Frame};
+use crate::api::{EventKind, ExitVia, Frame, SandboxSpec};
 use crate::crilog::RotationPolicy;
 use crate::exitinfo::{self, ExitInfoSupport, KernelVersion};
 use crate::ids::{ContainerId, PodUid};
@@ -354,6 +354,12 @@ pub struct Rt {
     /// by the stopped-sandbox teardown ([`Rt::unpin_sandbox_pinned`]).
     /// Dropped once the directory is removed.
     pub(crate) sandbox_dirs: BTreeMap<PodUid, OwnedFd>,
+    /// F-340: journaled sandboxes whose directory could not be opened at
+    /// recovery for a reason other than its absence (`EMFILE`, `EACCES`,
+    /// …), with that reason: their state is unknown (never `NotReady`), no
+    /// container is launched into them, and the open is retried
+    /// ([`Rt::retry_sandbox_dirs`]).
+    pub(crate) sandbox_dirs_pending: BTreeMap<PodUid, String>,
     pub(crate) last_busy_retry: Instant,
     /// Outbound anchor records waiting for `EPOLLOUT` (see module docs).
     pub(crate) anchor_out: VecDeque<(Msg, Option<OwnedFd>)>,
@@ -551,6 +557,22 @@ fn connect_anchor(name: &str) -> io::Result<OwnedFd> {
     }
 }
 
+/// F-340: what a check of a sandbox's namespace pins established
+/// ([`Rt::sandbox_pin_check`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum PinCheck {
+    /// Every pin is a live nsfs pin of its type.
+    Live,
+    /// A pin is missing, not nsfs, or of another namespace type: the
+    /// sandbox is `NotReady` (the kubelet re-creates it) and takes no start.
+    Dead(String),
+    /// The check itself failed (`EMFILE`, `ENOMEM`, `EACCES`, …): nothing
+    /// is known about the pins. A start fails closed; a sandbox list or
+    /// snapshot is a retryable error, never a `NotReady` that would get a
+    /// possibly healthy sandbox torn down.
+    Inconclusive(String),
+}
+
 /// Adoption decision for one replayed anchor entry (pure; see the module table).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Reconcile {
@@ -643,6 +665,7 @@ impl Rt {
             stop_retry_pods: BTreeSet::new(),
             run_dir_fd: None,
             sandbox_dirs: BTreeMap::new(),
+            sandbox_dirs_pending: BTreeMap::new(),
             last_busy_retry: Instant::now(),
             anchor_out: VecDeque::new(),
             anchor_want_out: false,
@@ -745,8 +768,21 @@ impl Rt {
     /// reached through the PINNED `run_dir_fd` (see [`open_run_dir`]), never
     /// by re-walking `cfg.run_dir`: a replacement put at that path after the
     /// pin is never swept.
-    #[allow(clippy::too_many_lines)]
     fn recover(&mut self, run_dir_fd: BorrowedFd<'_>) -> io::Result<()> {
+        let boot = crate::bootmark::current_boot_id().map_err(|e| e.to_string());
+        self.recover_in_boot(run_dir_fd, boot.as_deref().map_err(String::as_str))
+    }
+
+    /// [`Self::recover`] in the boot `boot` (this boot's id, or why it is
+    /// unreadable). F-340: the journal's boot mark ([`crate::bootmark`]) is
+    /// checked against it; once recovery is done the mark names this boot,
+    /// durably, before the API is served (a failed record fails startup).
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn recover_in_boot(
+        &mut self,
+        run_dir_fd: BorrowedFd<'_>,
+        boot: Result<&str, &str>,
+    ) -> io::Result<()> {
         let t0 = Instant::now();
         self.anchor_send_sync(&Msg::bare(Op::Hello), &[], ANCHOR_TIMEOUT)?;
         let mut entries = Vec::new();
@@ -772,6 +808,24 @@ impl Rt {
                 Op::End => break msg.aux2,
                 _ => {}
             }
+        };
+        // F-340: the boot rule applies only when the anchor replayed no
+        // container: a live entry contradicts "recorded in another boot"
+        // (a mark left stale by an older binary), so then only the per-pin
+        // rule decides.
+        let boot_check = crate::bootmark::check(self.journal.dir_fd(), boot);
+        let other_boot = match &boot_check {
+            crate::bootmark::BootCheck::Other { recorded } if entries.is_empty() => {
+                Some(recorded.clone())
+            }
+            crate::bootmark::BootCheck::Other { recorded } => {
+                emit!(
+                    "RK rt boot_mark_contradicted recorded={recorded} entries={} action=per_pin_rule_only",
+                    entries.len()
+                );
+                None
+            }
+            _ => None,
         };
         let mut seen = BTreeSet::new();
         let (mut adopted, mut drained, mut killed, mut uncommitted) = (0u32, 0u32, 0u32, 0u32);
@@ -876,6 +930,11 @@ impl Rt {
         let slotless_leaves = self.reclaim_slotless_leaves(&seen);
         let orphan_sandboxes = self.sweep_orphan_sandboxes(run_dir_fd);
         let unretained_sandboxes = self.retain_sandbox_dirs(run_dir_fd);
+        let boot_retired = match &other_boot {
+            Some(recorded) => self.retire_other_boot_sandboxes(recorded)?,
+            None => 0,
+        };
+        let dead_pins = self.report_dead_pin_sandboxes();
         let orphan_pod_cgroups = self.sweep_orphan_pod_cgroups();
         // Astra R1 P1-3 / R2 P2-2: a `StopPodSandbox` that crashed after
         // journaling `SandboxStopped` may have left its pod PID-namespace
@@ -920,6 +979,19 @@ impl Rt {
             self.journal.head_seq(),
             t0.elapsed().as_micros()
         );
+        let verdict = match &boot_check {
+            crate::bootmark::BootCheck::Same => "same".to_owned(),
+            crate::bootmark::BootCheck::Other { recorded } => format!("other({recorded})"),
+            crate::bootmark::BootCheck::Unrecorded => "unrecorded".to_owned(),
+            crate::bootmark::BootCheck::Unknown(why) => format!("unknown({why})"),
+        };
+        emit!(
+            "RK rt boot_check verdict={verdict} retired_sandboxes={boot_retired} dead_pin_sandboxes={dead_pins}"
+        );
+        if let (Ok(now), false) = (boot, boot_check == crate::bootmark::BootCheck::Same) {
+            crate::bootmark::record(self.journal.dir_fd(), now)
+                .map_err(|e| io::Error::new(e.kind(), format!("record boot mark {now}: {e}")))?;
+        }
         Ok(())
     }
 
@@ -1824,6 +1896,7 @@ impl Rt {
                 }
             }
             self.sandbox_dirs.remove(pod);
+            self.sandbox_dirs_pending.remove(pod);
         }
         Ok(n)
     }
@@ -1846,27 +1919,150 @@ impl Rt {
         )))
     }
 
+    /// F340-R3-9: the RETAINED directory of `pod` for a check made through
+    /// it, or that check's result when there is none: [`PinCheck::Inconclusive`]
+    /// while opening it is still pending ([`Self::sandbox_dirs_pending`],
+    /// retried), [`PinCheck::Dead`] once it is proven not retained.
+    pub(crate) fn retained_dir_for_check(&self, pod: &PodUid) -> Result<PathBuf, PinCheck> {
+        if let Some(dir) = self.retained_sandbox_path(pod) {
+            return Ok(dir);
+        }
+        Err(match self.sandbox_dirs_pending.get(pod) {
+            Some(why) => PinCheck::Inconclusive(format!("sandbox directory not opened yet: {why}")),
+            None => PinCheck::Dead("sandbox directory not retained".to_owned()),
+        })
+    }
+
+    /// F-340: the namespace pins of the `full`-isolation sandbox `spec`
+    /// ([`crate::launch::verify_sandbox_pins_at`] through its RETAINED
+    /// directory). [`PinCheck::Live`] when isolation is not `full` (nothing
+    /// is pinned).
+    pub(crate) fn sandbox_pin_check(&self, spec: &SandboxSpec) -> PinCheck {
+        if self.cfg.isolation != Isolation::Full {
+            return PinCheck::Live;
+        }
+        let Some(dir) = self.sandbox_dirs.get(&spec.pod_uid) else {
+            if let Some(why) = self.sandbox_dirs_pending.get(&spec.pod_uid) {
+                return PinCheck::Inconclusive(format!("sandbox directory not opened yet: {why}"));
+            }
+            return PinCheck::Dead("sandbox directory not retained".to_owned());
+        };
+        match crate::launch::verify_sandbox_pins_at(dir.as_fd(), spec.host_network, spec.host_ipc) {
+            Ok(()) => PinCheck::Live,
+            Err(e) if crate::launch::pin_error_is_dead(&e) => PinCheck::Dead(e.to_string()),
+            Err(e) => PinCheck::Inconclusive(e.to_string()),
+        }
+    }
+
+    /// F-340 boot rule: the journal was recorded in another boot
+    /// ([`crate::bootmark::BootCheck::Other`]) and the anchor replayed no
+    /// live container, so every journaled sandbox is dead: each one not yet
+    /// stopped is journaled `SandboxStopped` (its containers were already
+    /// journaled lost), and the stopped-sandbox teardown that follows in
+    /// [`Self::recover`] releases its stale pins best-effort. Returns how
+    /// many were retired.
+    fn retire_other_boot_sandboxes(&mut self, recorded: &str) -> io::Result<u32> {
+        let live: Vec<PodUid> = self
+            .journal
+            .state()
+            .sandboxes
+            .iter()
+            .filter(|(_, s)| !s.stopped)
+            .map(|(p, _)| p.clone())
+            .collect();
+        for pod in &live {
+            self.append(EventKind::SandboxStopped(pod.clone()))?;
+            emit!(
+                "RK rt sandbox_lost pod={pod} why=\"recorded in another boot ({recorded})\" action=stopped"
+            );
+        }
+        Ok(u32::try_from(live.len()).unwrap_or(u32::MAX))
+    }
+
+    /// F-340 per-pin rule at recovery: reports every not-stopped sandbox
+    /// whose namespace pins are dead ([`Self::sandbox_pin_check`]); it stays
+    /// journaled as is and is reported `NotReady`, so the kubelet stops
+    /// (its containers, if any still run, are killed by that stop) and
+    /// re-creates it. Returns how many.
+    fn report_dead_pin_sandboxes(&self) -> u32 {
+        let mut n = 0u32;
+        for s in self
+            .journal
+            .state()
+            .sandboxes
+            .values()
+            .filter(|s| !s.stopped)
+        {
+            match self.sandbox_pin_check(&s.spec) {
+                PinCheck::Live => {}
+                PinCheck::Dead(why) => {
+                    n = n.saturating_add(1);
+                    emit!(
+                        "RK rt sandbox_pins_dead pod={} why=\"{why}\" action=not_ready",
+                        s.spec.pod_uid
+                    );
+                }
+                PinCheck::Inconclusive(why) => emit!(
+                    "RK rt sandbox_pins_unverified pod={} why=\"{why}\" action=retry",
+                    s.spec.pod_uid
+                ),
+            }
+        }
+        n
+    }
+
     /// Astra R5 P1-3: after a restart, every journaled sandbox's directory is
     /// opened beneath the pinned run dir (`openat(.., O_DIRECTORY |
     /// O_NOFOLLOW)`) and retained in [`Self::sandbox_dirs`]. Returns how many
     /// could not be opened (those report not-ready / refuse launches).
+    ///
+    /// F-340: only a directory proven absent (`ENOENT` / `ENOTDIR`) is
+    /// lost; any other failure leaves the sandbox pending
+    /// ([`Self::sandbox_dirs_pending`]: unknown, retried), never `NotReady`.
     fn retain_sandbox_dirs(&mut self, run_dir_fd: BorrowedFd<'_>) -> u32 {
+        let pods: Vec<PodUid> = self.journal.state().sandboxes.keys().cloned().collect();
+        self.open_sandbox_dirs(run_dir_fd, pods)
+    }
+
+    /// F-340: retries opening the directory of every pending sandbox
+    /// ([`Self::sandbox_dirs_pending`]) still journaled.
+    pub(crate) fn retry_sandbox_dirs(&mut self) {
+        if self.sandbox_dirs_pending.is_empty() {
+            return;
+        }
+        let Some(run_dir_fd) = self.run_dir_fd.as_ref().and_then(|fd| fd.try_clone().ok()) else {
+            return;
+        };
+        let sandboxes = &self.journal.state().sandboxes;
+        self.sandbox_dirs_pending
+            .retain(|pod, _| sandboxes.contains_key(pod));
+        let pods: Vec<PodUid> = self.sandbox_dirs_pending.keys().cloned().collect();
+        let _missing = self.open_sandbox_dirs(run_dir_fd.as_fd(), pods);
+    }
+
+    fn open_sandbox_dirs(&mut self, run_dir_fd: BorrowedFd<'_>, pods: Vec<PodUid>) -> u32 {
         use rustix::fs::{Mode, OFlags};
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let pods: Vec<PodUid> = self.journal.state().sandboxes.keys().cloned().collect();
-        let sandboxes = rustix::fs::openat(run_dir_fd, SANDBOXES_DIR, flags, Mode::empty()).ok();
+        let sandboxes = rustix::fs::openat(run_dir_fd, SANDBOXES_DIR, flags, Mode::empty());
         let mut missing = 0u32;
         for pod in pods {
-            let fd = sandboxes
-                .as_ref()
-                .and_then(|sb| rustix::fs::openat(sb, pod.as_str(), flags, Mode::empty()).ok());
+            let fd = match &sandboxes {
+                Ok(sb) => rustix::fs::openat(sb, pod.as_str(), flags, Mode::empty()),
+                Err(e) => Err(*e),
+            };
             match fd {
-                Some(fd) => {
+                Ok(fd) => {
+                    self.sandbox_dirs_pending.remove(&pod);
                     self.sandbox_dirs.insert(pod, fd);
                 }
-                None => {
+                Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => {
                     missing += 1;
+                    self.sandbox_dirs_pending.remove(&pod);
                     emit!("RK rt sandbox_dir_unretained pod={pod}");
+                }
+                Err(e) => {
+                    emit!("RK rt sandbox_dir_unverified pod={pod} why=\"{e}\" action=retry");
+                    self.sandbox_dirs_pending.insert(pod, e.to_string());
                 }
             }
         }
