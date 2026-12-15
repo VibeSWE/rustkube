@@ -1,0 +1,110 @@
+# DO NOT LAND. Three audited production heads with only regression tests.
+name: rc17-batchA-verify
+on:
+  push:
+    branches: [t3/rc17-batchA-verify-9]
+permissions:
+  contents: read
+env:
+  F320: 79de9a0db405cf432d756189b9843f8f90e53f60
+  F333: 1f038c1d411a059da6ad3c1793c306074a3c02ed
+  F347: 7505276d1a3540845f776b8f33c8c45f7605d2ef
+  NC_F320: b317036deac76de6560d0a3071c94d5c879fc848
+  NC_F333: 3c99291f6b694f96ad17b89f641f66212d7ed2a5
+  NC_F347: ca16a64f76c1b45e2c9810d86492d6c6046fa44e
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [server, api]
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@master
+        if: matrix.leg == 'msrv'
+        with:
+          toolchain: "1.85.0"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+
+      - name: Verify controls
+        run: |
+          set -euo pipefail
+          for i in 320 333 347; do
+            a=F$i
+            b=NC_F$i
+            test "$(git rev-parse "${!b}^")" = "${!a}"
+            git diff --stat "${!a}" "${!b}"
+          done
+          git checkout -q "$NC_F320"
+          if [ "${{ matrix.leg }}" = api ]; then
+            grep -qw memory /sys/fs/cgroup/cgroup.subtree_control || echo +memory | sudo tee /sys/fs/cgroup/cgroup.subtree_control
+            sudo mkdir -p /sys/fs/cgroup/rkbuild
+            echo 12G | sudo tee /sys/fs/cgroup/rkbuild/memory.max
+            echo $$ | sudo tee /sys/fs/cgroup/rkbuild/cgroup.procs
+          fi
+          jobs=2
+          if [ "${{ matrix.leg }}" = api ]; then jobs=1; fi
+          bad=0
+          check() {
+            local t=$1 expected=$2
+            shift 2
+            echo "::group::$(git rev-parse HEAD) $t"
+            set +e
+            cargo nextest run --locked "$@" --build-jobs "$jobs" --no-tests=fail --no-capture -E "test(/(^|::)$t$/)" 2>&1 | tee nc.log
+            r=${PIPESTATUS[0]}
+            set -e
+            echo "::endgroup::"
+            if [ "$expected" = pass ] && [ "$r" = 0 ] && grep -q '1 test run: 1 passed' nc.log; then
+              echo "CONTROL-PASSED $t"
+            elif [ "$expected" != pass ] && [ "$r" = 100 ] && grep -q 'Starting 1 test across' nc.log && grep -Fq "$t" nc.log && grep -q 'panicked at' nc.log && grep -Eq "$expected" nc.log; then
+              echo "NC-FAILED-AS-EXPECTED $t"
+            else
+              echo "CONTROL-UNPROVEN exit=$r $t"
+              bad=1
+            fi
+          }
+          if [ "${{ matrix.leg }}" = api ]; then
+            for t in create_prunes_new_members update_keeps_only_unchanged_members status_preserves_spec_and_unchanged_members; do
+              check "f320_r8_2_retry_$t" 'stale .* wrote new map data' -p rk-apiserver --lib
+            done
+            for t in create_matches_direct_request update_keeps_only_unchanged_members; do
+              check "f320_r8_2_webhook_$t" 'webhook retained count' -p rk-apiserver --test suite
+            done
+          else
+            target=(-p rustkube-server-single --test suite)
+            check f320_r8_1_status_merge_patch_other_version 'left: 422' "${target[@]}"
+            check f320_r8_1_status_json_patch_other_version 'status map lost' "${target[@]}"
+            check f320_r8_1_status_patch_same_version pass "${target[@]}"
+            for h in "$NC_F333" "$NC_F347"; do
+              git checkout -q "$h"
+              expected=pass
+              if [ "$h" = "$NC_F347" ]; then expected='lost wire token'; fi
+              for t in label_merge json_patch raw_put; do
+                check "f347_a2_2_legacy_float_$t" "$expected" "${target[@]}"
+              done
+              check f347_a2_2_legacy_float_one_unit_edit pass "${target[@]}"
+            done
+          fi
+          test "$bad" = 0
