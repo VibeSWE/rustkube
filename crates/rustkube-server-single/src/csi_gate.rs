@@ -164,6 +164,15 @@ impl Fresh {
 
 pub(crate) type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// A `(volume handle, PV name, PV UID)` referenced by a pod assigned to this
+/// node (`pv_uid` is empty when unresolved or unknown).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct WantedHandle {
+    pub(crate) handle: String,
+    pub(crate) pv_name: String,
+    pub(crate) pv_uid: String,
+}
+
 /// Re-validates a PV publication and re-derives one operation's inputs.
 pub(crate) trait OpResolver: Send + Sync + 'static {
     /// The current decision for `op` on `driver` / `volume_id`, or the hold.
@@ -202,6 +211,26 @@ pub(crate) trait OpResolver: Send + Sync + 'static {
         &'a self,
         candidates: &'a [(String, String)],
     ) -> BoxFuture<'a, Result<BTreeSet<(String, String)>, String>>;
+
+    /// Like [`Self::wanted_handles`], returning [`WantedHandle`] entries with
+    /// an empty `pv_uid` when unknown or unresolved.
+    fn wanted_handles_with_uids<'a>(
+        &'a self,
+        candidates: &'a [(String, String)],
+    ) -> BoxFuture<'a, Result<BTreeSet<WantedHandle>, String>> {
+        Box::pin(async move {
+            Ok(self
+                .wanted_handles(candidates)
+                .await?
+                .into_iter()
+                .map(|(handle, pv_name)| WantedHandle {
+                    handle,
+                    pv_name,
+                    pv_uid: String::new(),
+                })
+                .collect())
+        })
+    }
 
     /// Whether the PV `pv_name` exists and still names `driver` /
     /// `volume_id` (and matches `pv_uid` when non-empty; `false` also when
@@ -262,15 +291,11 @@ fn identity_mismatch(
 }
 
 impl<C: RkClient + Send + Sync + 'static> ApiResolver<C> {
-    /// The `(volume handle, PV name)` claim `ns/claim` is bound to (r9
-    /// R9-2): its PV's CSI handle, or the PV name of an adopted `local` /
+    /// The `(volume handle, PV name, PV UID)` claim `ns/claim` is bound to
+    /// (r9 R9-2): its PV's CSI handle, or the PV name of an adopted `local` /
     /// `hostPath` PV. `Ok(None)`: the claim is authoritatively unbound (r10
     /// R9-05).
-    async fn claim_handle(
-        &self,
-        ns: &str,
-        claim: &str,
-    ) -> Result<Option<(String, String)>, String> {
+    async fn claim_handle(&self, ns: &str, claim: &str) -> Result<Option<WantedHandle>, String> {
         let pvc = Box::pin(self.client.get_typed::<PvcObj>(
             &self.ctx,
             NamespaceScope::namespaced(ns),
@@ -297,7 +322,11 @@ impl<C: RkClient + Send + Sync + 'static> ApiResolver<C> {
                 .csi
                 .as_deref()
                 .map_or_else(|| pv_name.clone(), |c| c.volume_handle.clone());
-        Ok(Some((handle, pv_name)))
+        Ok(Some(WantedHandle {
+            handle,
+            pv_name,
+            pv_uid: pv.0.metadata.uid,
+        }))
     }
 
     /// The candidate stages an unresolved claim (`ns/name` in `claims`)
@@ -545,6 +574,20 @@ impl<C: RkClient + Send + Sync + 'static> OpResolver for ApiResolver<C> {
         candidates: &'a [(String, String)],
     ) -> BoxFuture<'a, Result<BTreeSet<(String, String)>, String>> {
         Box::pin(async move {
+            Ok(self
+                .wanted_handles_with_uids(candidates)
+                .await?
+                .into_iter()
+                .map(|w| (w.handle, w.pv_name))
+                .collect())
+        })
+    }
+
+    fn wanted_handles_with_uids<'a>(
+        &'a self,
+        candidates: &'a [(String, String)],
+    ) -> BoxFuture<'a, Result<BTreeSet<WantedHandle>, String>> {
+        Box::pin(async move {
             let opts = ListOptions {
                 field_selector: format!("spec.nodeName={}", self.node),
                 ..ListOptions::default()
@@ -576,8 +619,8 @@ impl<C: RkClient + Send + Sync + 'static> OpResolver for ApiResolver<C> {
                         continue;
                     };
                     match self.claim_handle(ns, &claim).await {
-                        Ok(Some(pair)) => {
-                            wanted.insert(pair);
+                        Ok(Some(entry)) => {
+                            wanted.insert(entry);
                         }
                         Ok(None) => {
                             unresolved.insert((ns.to_owned(), claim));
@@ -590,7 +633,16 @@ impl<C: RkClient + Send + Sync + 'static> OpResolver for ApiResolver<C> {
                 }
             }
             if !unresolved.is_empty() {
-                wanted.extend(self.kept_candidates(candidates, &unresolved).await);
+                wanted.extend(
+                    self.kept_candidates(candidates, &unresolved)
+                        .await
+                        .into_iter()
+                        .map(|(handle, pv_name)| WantedHandle {
+                            handle,
+                            pv_name,
+                            pv_uid: String::new(),
+                        }),
+                );
             }
             Ok(wanted)
         })
@@ -779,6 +831,45 @@ impl Gate {
     /// The resolver, if this gate re-validates through the API.
     pub(crate) fn resolver(&self) -> Option<&Arc<dyn OpResolver>> {
         self.resolver.as_ref()
+    }
+
+    /// Drops a wanted `(handle, pv_name, pv_uid)` entry only when `pv_uid` is
+    /// authoritatively non-empty and every reservation for `handle` holds a
+    /// different non-empty PV UID with no live or unknown holders (so a pod
+    /// assigned to a recreated PV incarnation cannot deadlock unstaging of the
+    /// old held stage it is forbidden from mounting).
+    pub(crate) fn filter_wanted_for_unstage(
+        &self,
+        wanted: BTreeSet<WantedHandle>,
+    ) -> BTreeSet<(String, String)> {
+        let st = self.lock();
+        let mut out = BTreeSet::new();
+        for w in wanted {
+            let mut matched_res = false;
+            let mut keeps = false;
+            if w.pv_uid.is_empty() {
+                keeps = true;
+            } else {
+                for ((_, h), r) in &st.reserved {
+                    if *h != w.handle {
+                        continue;
+                    }
+                    matched_res = true;
+                    if r.uid.is_empty()
+                        || r.uid == w.pv_uid
+                        || !r.holders.is_empty()
+                        || r.has_unknown_holder()
+                    {
+                        keeps = true;
+                        break;
+                    }
+                }
+            }
+            if keeps || !matched_res {
+                out.insert((w.handle, w.pv_name));
+            }
+        }
+        out
     }
 
     /// Reserves every recovered PV-backed volume (live stages and
@@ -1005,7 +1096,11 @@ impl Gate {
                 entry.pv_uid.clone_from(&old.pv_uid);
             }
             let reservation = reserved.get(&key);
-            if reservation.is_some_and(|r| r.conflict || r.rejects_uid(&entry))
+            let uid_conflict = reservation.is_some_and(|r| {
+                r.rejects_uid(&entry) && !r.pv_name.as_deref().is_some_and(|name| name != v.pv_name)
+            });
+            if reservation.is_some_and(|r| r.conflict)
+                || uid_conflict
                 || existing.is_some_and(|e| !e.same_pv(&entry))
                 || next
                     .get(&(pod.to_owned(), key.0.clone(), key.1.clone()))
@@ -2004,5 +2099,122 @@ mod tests {
                 .await
         );
         assert!(resolver.names_volume("pv-a", "", "d", "h").await);
+    }
+
+    #[test]
+    fn r16_04_filter_wanted_unblocks_recreated_uid_conservatively() {
+        let gate = Gate::new(None);
+        gate.merge(
+            &[
+                RecoveredVolume {
+                    driver: "d".into(),
+                    volume_handle: "h-held".into(),
+                    pv_names: BTreeSet::from(["pv-a".into()]),
+                    pv_uids: BTreeSet::from(["uid-1".into()]),
+                    ..RecoveredVolume::default()
+                },
+                RecoveredVolume {
+                    driver: "d".into(),
+                    volume_handle: "h-legacy".into(),
+                    pv_names: BTreeSet::from(["pv-b".into()]),
+                    ..RecoveredVolume::default()
+                },
+                RecoveredVolume {
+                    driver: "d".into(),
+                    volume_handle: "h-live".into(),
+                    pv_names: BTreeSet::from(["pv-c".into()]),
+                    pv_uids: BTreeSet::from(["uid-1".into()]),
+                    pods: BTreeSet::from([PodUid::new("p1").unwrap()]),
+                    ..RecoveredVolume::default()
+                },
+            ],
+            false,
+        );
+        let w = |h: &str, pv: &str, uid: &str| WantedHandle {
+            handle: h.into(),
+            pv_name: pv.into(),
+            pv_uid: uid.into(),
+        };
+        let wanted = BTreeSet::from([
+            w("h-held", "pv-a", "uid-2"),
+            w("h-legacy", "pv-b", "uid-2"),
+            w("h-live", "pv-c", "uid-2"),
+            w("h-held", "pv-a", ""),
+        ]);
+        // Only the authoritatively mismatched non-empty UID on a holderless
+        // known-UID reservation is dropped; empty/unresolved UIDs, legacy
+        // empty-UID reservations, and live-holder reservations are kept.
+        let filtered = gate.filter_wanted_for_unstage(wanted);
+        assert!(filtered.contains(&("h-legacy".into(), "pv-b".into())));
+        assert!(filtered.contains(&("h-live".into(), "pv-c".into())));
+        assert!(filtered.contains(&("h-held".into(), "pv-a".into())));
+
+        let only_recreated = BTreeSet::from([w("h-held", "pv-a", "uid-2")]);
+        assert!(gate.filter_wanted_for_unstage(only_recreated).is_empty());
+
+        let same_uid = BTreeSet::from([w("h-held", "pv-a", "uid-1")]);
+        assert_eq!(
+            gate.filter_wanted_for_unstage(same_uid),
+            BTreeSet::from([("h-held".into(), "pv-a".into())])
+        );
+    }
+
+    #[tokio::test]
+    async fn r16_05_rescanned_conflict_and_unnamed_merge_blocks_admission() {
+        // 1) Rescanned conflicting UID overrides an already-verified reservation
+        // and blocks both incarnations until the volume leaves the node.
+        let gate = Gate::new(Some(Arc::new(SpoofingResolver)));
+        let mut initial = r14_volume("a", "one");
+        initial.pv_uids.insert("uid-a".into());
+        gate.reserve(&[initial], true).await;
+        let prev = gate
+            .register("two", &[("v", &volume("a", "uid-a", "h"))])
+            .unwrap();
+        gate.restore("two", prev);
+
+        let mut rescanned_conflict = r14_volume("a", "other");
+        rescanned_conflict.pv_uids.insert("uid-b".into());
+        gate.merge(&[rescanned_conflict], false);
+        assert!(
+            gate.register("two", &[("v", &volume("a", "uid-a", "h"))])
+                .is_err(),
+            "rescanned conflicting UID failed to block previously verified UID"
+        );
+        assert!(
+            gate.register("two", &[("v", &volume("a", "uid-b", "h"))])
+                .is_err(),
+            "rescanned conflicting UID admitted the new UID"
+        );
+        gate.sync_reservations(&BTreeMap::new());
+        let prev = gate
+            .register("two", &[("v", &volume("a", "uid-b", "h"))])
+            .unwrap();
+        gate.restore("two", prev);
+
+        // 2) Rescanned unnamed holder blocks non-holders until it departs.
+        let mut clean = r14_volume("a", "one");
+        clean.pv_uids.insert("uid-a".into());
+        gate.reserve(&[clean], true).await;
+        let rescanned_unnamed = RecoveredVolume {
+            driver: "d".into(),
+            volume_handle: "h".into(),
+            pods: BTreeSet::from([PodUid::new("hidden").unwrap()]),
+            unnamed: true,
+            unnamed_pods: BTreeSet::from([PodUid::new("hidden").unwrap()]),
+            ..RecoveredVolume::default()
+        };
+        gate.merge(&[rescanned_unnamed], false);
+        assert!(
+            gate.register("three", &[("v", &volume("a", "uid-a", "h"))])
+                .is_err(),
+            "rescanned unnamed holder did not hold non-holder admission"
+        );
+        let held_by_one = BTreeMap::from([(
+            ("d".into(), "h".into()),
+            BTreeSet::from([PodUid::new("one").unwrap()]),
+        )]);
+        gate.sync_reservations(&held_by_one);
+        gate.register("three", &[("v", &volume("a", "uid-a", "h"))])
+            .unwrap();
     }
 }

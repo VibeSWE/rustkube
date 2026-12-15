@@ -813,6 +813,12 @@ async fn recover(
         }
         rec.reconstructed = true;
     }
+    let rescanned = manager.take_rescanned_volumes();
+    if !rescanned.is_empty() {
+        let scan = gate.scanning();
+        gate.merge(&rescanned, manager.reconstruction_synced().is_err());
+        drop(scan);
+    }
     gate.reconcile(None, || manager.csi_holders());
     Ok(())
 }
@@ -839,8 +845,8 @@ async fn reconcile_departed(manager: &VolumeManager<Backend>, gate: &Gate) -> bo
     // verified again on every pass.
     gate.reverify(None).await;
     let candidates = manager.unowned_stage_candidates();
-    let wanted = match resolver.wanted_handles(&candidates).await {
-        Ok(wanted) => wanted,
+    let wanted = match resolver.wanted_handles_with_uids(&candidates).await {
+        Ok(wanted) => gate.filter_wanted_for_unstage(wanted),
         Err(why) => {
             crate::log::warn("csi", "consumer_reconcile_deferred", why);
             return false;

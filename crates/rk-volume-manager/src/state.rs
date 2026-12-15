@@ -327,6 +327,11 @@ pub struct ActualVolume {
     /// The PV UID the stage was verified for (empty when absent in older
     /// journals; never inferred).
     pub(crate) stage_pv_uid: String,
+    /// Whether [`Self::stage_pv_uid`] came from a durable global stage record
+    /// (or a completed stage/promotion), as opposed to being inferred from a
+    /// recovered pod journal. An inferred UID is cleared if later scan/rescan
+    /// evidence introduces a conflict or unnamed holder.
+    pub(crate) stage_pv_uid_durable: bool,
     /// Conflicting or unnamed recovery evidence prevented attributing a single
     /// PV UID to a legacy stage: never promote a surviving pod's UID onto it.
     pub(crate) stage_uid_conflict: bool,
@@ -384,6 +389,7 @@ impl ActualVolume {
             intent_leftover: false,
             stage_pv: String::new(),
             stage_pv_uid: String::new(),
+            stage_pv_uid_durable: false,
             stage_uid_conflict: false,
             mount_proven: false,
             foreign: None,

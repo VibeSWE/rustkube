@@ -416,6 +416,7 @@ impl Ctx<'_> {
                 v.stage_dispatched = true;
                 v.mount_proven = proven;
                 v.stage_pv = pv;
+                v.stage_pv_uid_durable = !pv_uid.is_empty();
                 v.stage_pv_uid = pv_uid;
                 v.foreign_root = foreign_root;
                 if global == GlobalMountState::Staged || root.is_some() {
@@ -620,6 +621,9 @@ impl Ctx<'_> {
                 );
                 if v.stage_required.is_none() {
                     v.stage_required = Some(!j.staging_path.is_empty());
+                }
+                if !ephemeral && conflict {
+                    v.stage_uid_conflict = true;
                 }
                 if !ephemeral && !j.staging_path.is_empty() {
                     self.adopt_unrecorded_stage(&key, &j, conflict);
@@ -831,7 +835,7 @@ impl Ctx<'_> {
                     .contains(&(driver.clone(), handle.clone()));
             if conflicting {
                 v.stage_uid_conflict = true;
-                if v.unrecorded.is_some() {
+                if !v.stage_pv_uid_durable {
                     v.stage_pv_uid.clear();
                 }
                 continue;
@@ -844,6 +848,7 @@ impl Ctx<'_> {
             {
                 if let Some(uid) = rec.pv_uids.first() {
                     v.stage_pv_uid.clone_from(uid);
+                    v.stage_pv_uid_durable = false;
                 }
             }
         }
@@ -941,6 +946,7 @@ pub(crate) fn rescan_pod_tree(
     }
     ctx.report.unreadable_dirs.sort();
     ctx.report.unreadable_dirs.dedup();
+    ctx.report.volumes = ctx.volumes.into_values().collect();
     Rescan {
         asw: ctx.asw,
         report: ctx.report,
