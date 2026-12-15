@@ -43,7 +43,7 @@ use serde_json::{Map, Value};
 use super::convert_ctx::with_conversions;
 use super::object::{
     CrRetype, Splice, check_gvk, convert, cr_gr, decode_body, decode_storage, decode_write,
-    encode_storage, field_of, get_path, meta_of, put_status, ratchet_applied, set_meta, set_path,
+    encode_storage, field_of, get_path, meta_of, put_status, ratchet_candidate, set_meta, set_path,
     set_rv, spec_view, splice_storage, status_replays, stored_meta, validate,
 };
 use super::terminating_error;
@@ -329,8 +329,6 @@ fn revalidate(
     old: Option<&[u8]>,
     expect: ExpectRev,
 ) -> ApiResult<Value> {
-    let fresh = convert(obj.clone(), crd, ver)?;
-    let meta = stored_meta(&fresh)?;
     let old = match old {
         Some(raw) => {
             let rv = match expect {
@@ -343,6 +341,9 @@ fn revalidate(
         }
         None => None,
     };
+    let fresh = convert(obj.clone(), crd, ver)?;
+    let fresh = ratchet_candidate(fresh, ver, old.as_ref().map(|(o, _)| o))?;
+    let meta = stored_meta(&fresh)?;
     validate(crd, ver, &fresh, &meta, old.as_ref().map(|(o, m)| (o, m)))?;
     Ok(fresh)
 }
@@ -388,6 +389,17 @@ fn revalidate_splice(
         ExpectRev::Exact(rev) => rv_string(rev),
         ExpectRev::Any | ExpectRev::Absent => String::new(),
     };
+    let old = decode_storage(raw, crd, ver, &rv)?;
+    // Prune the submitted status before the splice. The merged storage
+    // object includes fields hidden from this request, which must survive.
+    let pruned;
+    let obj = if part == Splice::Status && ver.schema.has_stored_relaxation() {
+        super::convert_ctx::settled()?;
+        pruned = ratchet_candidate(obj.clone(), ver, Some(&old))?;
+        &pruned
+    } else {
+        obj
+    };
     let bytes = splice_storage(raw, obj, part, crd, (&r.ver, ver))?;
     let candidate = decode_storage(&bytes, crd, ver, &rv)?;
     if part == Splice::Scale {
@@ -404,7 +416,6 @@ fn revalidate_splice(
             return Err(ApiError::conflict_modified(r.gr(), name));
         }
     }
-    let old = decode_storage(raw, crd, ver, &rv)?;
     let (meta, ometa) = (stored_meta(&candidate)?, stored_meta(&old)?);
     validate(crd, ver, &candidate, &meta, Some((&old, &ometa)))?;
     Ok(Redone {
@@ -1523,7 +1534,7 @@ where
                 .await?;
             if ao != before {
                 let (o, m) = from_custom_admission(r, &ao)?;
-                *obj = o;
+                *obj = ratchet_candidate(o, &r.ver, old.map(|(v, _)| v))?;
                 *meta = m;
             }
         }
@@ -1547,7 +1558,7 @@ where
                 let m = stored_meta(&full)?;
                 let mut o = with_conversions(|| convert(full.clone(), &r.crd, &r.ver)).await?;
                 set_meta(&mut o, &m)?;
-                *obj = o;
+                *obj = ratchet_candidate(o, &r.ver, old.map(|(v, _)| v))?;
                 *meta = m;
             }
         }
@@ -2845,7 +2856,7 @@ where
             let obj: Value = serde_json::from_slice(&applied.json)
                 .map_err(|e| ApiError::internal(format!("failed to decode applied object: {e}")))?;
             let obj = with_conversions(|| convert(obj.clone(), &r.crd, &r.ver)).await?;
-            let mut obj = ratchet_applied(obj, &r.ver, live.as_ref().map(|(_, v)| v))?;
+            let mut obj = ratchet_candidate(obj, &r.ver, live.as_ref().map(|(_, v)| v))?;
             check_gvk(&obj, &r.crd, &r.ver)?;
             let mut meta = stored_meta(&obj)?;
             meta.managed_fields = applied.managed;

@@ -302,11 +302,12 @@ fn coerce(mut obj: Value, crd: &CompiledCrd, to: &CompiledVersion) -> ApiResult<
     doc_value(&doc)
 }
 
-/// F-320 audit2 R7-1: an applied object `obj` (as version `ver`, converted
-/// from the server-side apply merge of the request onto the stored `old`)
-/// pruned as a request body, keeping each value under a boolean
-/// `additionalProperties` that equals the stored one.
-pub(crate) fn ratchet_applied(
+/// Finish pruning a write candidate after a merge, a mutation or a
+/// change of schema. Conversion preserves stored data, but the candidate
+/// can also contain new fields. Only an unchanged value at the same path
+/// in this attempt's old object is entitled to stored pruning. As with
+/// other post-decode pruning, these are not client decoding diagnostics.
+pub(crate) fn ratchet_candidate(
     obj: Value,
     ver: &CompiledVersion,
     old: Option<&Value>,
