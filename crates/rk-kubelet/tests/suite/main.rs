@@ -12,6 +12,7 @@
 
 mod apparmor_adopt;
 mod harness;
+mod kill_grace;
 
 mod advanced;
 mod burst_start;

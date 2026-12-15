@@ -225,6 +225,11 @@ struct ApiState {
     open_watches: usize,
     /// Per-resource `GET` latency (tokio time).
     get_delays: HashMap<String, Duration>,
+    /// One-shot `events` create latencies: the next create whose body
+    /// contains the needle is answered (and stored) after the delay.
+    event_holds: Vec<(String, Duration)>,
+    /// [`FakeApiServer::hold_event_patch`].
+    event_patch_holds: Vec<(Vec<String>, Duration)>,
     /// Maximum `TokenRequest` lifetime the server grants (seconds).
     token_ttl_cap: Option<i64>,
 }
@@ -660,6 +665,23 @@ impl FakeApiServer {
             .push_back((verb, resource.to_owned(), error));
     }
 
+    /// Holds the next `events` create whose encoded body contains `needle`
+    /// (e.g. an event message) for `d` (tokio time) before it is stored and
+    /// answered; later creates are not held.
+    pub fn hold_event_create(&self, needle: &str, d: Duration) {
+        lock(&self.inner.state)
+            .event_holds
+            .push((needle.to_owned(), d));
+    }
+
+    /// Holds the next `events` merge patch whose body contains every one
+    /// of `needles` (e.g. `"count":2,` and an event message) for `d` (tokio
+    /// time) before it is applied and answered; later patches are not held.
+    pub fn hold_event_patch(&self, needles: &[&str], d: Duration) {
+        let needles = needles.iter().map(|n| (*n).to_owned()).collect();
+        lock(&self.inner.state).event_patch_holds.push((needles, d));
+    }
+
     /// Delays every `GET` of `resource` by `d` (tokio time; the call is
     /// logged and faults are taken when it arrives, the object is read when
     /// the delay elapsed). `Duration::ZERO` removes the delay.
@@ -959,11 +981,28 @@ impl RkClient for FakeApiServer {
         _opts: &CreateOptions,
     ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
         let res = collection.gvr.resource.as_str();
-        let now = self.now();
-        let out = self
-            .begin(FakeVerb::Create, res, &ns_of(&collection.namespace), "")
-            .and_then(|mut st| dispatch!(res, op_create, &mut st, now, collection, &body));
-        ready(out)
+        let held = (res == "events")
+            .then(|| {
+                let mut st = lock(&self.inner.state);
+                let i = st.event_holds.iter().position(|(needle, _)| {
+                    body.bytes
+                        .windows(needle.len().max(1))
+                        .any(|w| w == needle.as_bytes())
+                })?;
+                Some(st.event_holds.remove(i).1)
+            })
+            .flatten();
+        let this = self.clone();
+        let collection = collection.clone();
+        async move {
+            if let Some(d) = held {
+                tokio::time::sleep(d).await;
+            }
+            let res = collection.gvr.resource.as_str();
+            let now = this.now();
+            this.begin(FakeVerb::Create, res, &ns_of(&collection.namespace), "")
+                .and_then(|mut st| dispatch!(res, op_create, &mut st, now, &collection, &body))
+        }
     }
 
     fn update(
@@ -995,9 +1034,28 @@ impl RkClient for FakeApiServer {
         patch: PatchBody,
         _opts: &PatchOptions,
     ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
-        let res = target.gvr.resource.as_str();
-        let out = self
-            .begin(
+        let held = (target.gvr.resource == "events")
+            .then(|| {
+                let mut st = lock(&self.inner.state);
+                let i = st.event_patch_holds.iter().position(|(needles, _)| {
+                    needles.iter().all(|needle| {
+                        patch
+                            .bytes
+                            .windows(needle.len().max(1))
+                            .any(|w| w == needle.as_bytes())
+                    })
+                })?;
+                Some(st.event_patch_holds.remove(i).1)
+            })
+            .flatten();
+        let this = self.clone();
+        let target = target.clone();
+        async move {
+            if let Some(d) = held {
+                tokio::time::sleep(d).await;
+            }
+            let res = target.gvr.resource.as_str();
+            this.begin(
                 FakeVerb::Patch,
                 res,
                 &ns_of(&target.namespace),
@@ -1011,9 +1069,9 @@ impl RkClient for FakeApiServer {
                 if res != "events" || !merge {
                     return Err(unsupported(res, "patch"));
                 }
-                op_patch_event(&mut st, target, &patch)
-            });
-        ready(out)
+                op_patch_event(&mut st, &target, &patch)
+            })
+        }
     }
 
     fn delete(
@@ -1277,6 +1335,19 @@ impl ContainerScript {
     }
 }
 
+/// One scripted `list_containers(Some(pod_uid))` answer
+/// ([`FakeRuntime::script_container_listing`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ListingStep {
+    /// Fails at once.
+    Fail,
+    /// Stays pending this long (tokio time), then fails.
+    Pending(Duration),
+    /// Stays pending this long (tokio time), then answers normally (the
+    /// containers as they were when it was called).
+    Slow(Duration),
+}
+
 /// One runtime operation (for ordering assertions).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RuntimeOp {
@@ -1408,6 +1479,8 @@ struct RtState {
     /// Pods whose `list_containers(Some(uid))` keeps failing (see
     /// [`FakeRuntime::fail_container_listing_of`]).
     fail_listing_of: BTreeSet<String>,
+    /// Scripted answers of `list_containers(Some(pod_uid))`, per pod.
+    listing_script: HashMap<String, VecDeque<ListingStep>>,
     list_containers_failures: u32,
     arm_fail_list_containers_on_stop: HashMap<String, u32>,
     /// Like `RtPodRuntime`: `hostUsers: false` sandboxes are refused by
@@ -1608,6 +1681,7 @@ impl FakeRuntime {
                     fail_list_sandboxes: 0,
                     fail_list_containers: 0,
                     fail_listing_of: BTreeSet::new(),
+                    listing_script: HashMap::new(),
                     list_containers_failures: 0,
                     arm_fail_list_containers_on_stop: HashMap::new(),
                     reject_user_namespaces: false,
@@ -1894,6 +1968,77 @@ impl FakeRuntime {
     /// observation error).
     pub fn fail_list_sandboxes(&self, n: u32) {
         lock(&self.inner.state).fail_list_sandboxes = n;
+    }
+
+    /// `list_containers` decided at call time: an optional reply delay
+    /// ([`ListingStep::Pending`]) and the result.
+    fn list_containers_now(
+        &self,
+        pod_uid: Option<&str>,
+    ) -> (Option<Duration>, Result<Vec<ContainerInfo>>) {
+        let mut st = lock(&self.inner.state);
+        st.list_calls += 1;
+        let step = pod_uid
+            .and_then(|u| st.listing_script.get_mut(u))
+            .and_then(VecDeque::pop_front);
+        let slow = match step {
+            Some(ListingStep::Slow(d)) => Some(d),
+            Some(step) => {
+                st.list_containers_failures += 1;
+                let delay = match step {
+                    ListingStep::Pending(d) => Some(d),
+                    ListingStep::Fail | ListingStep::Slow(_) => None,
+                };
+                return (
+                    delay,
+                    Err(err(ErrorKind::Runtime, "scripted list_containers failure")),
+                );
+            }
+            None => None,
+        };
+        if pod_uid.is_some_and(|u| st.fail_listing_of.contains(u)) {
+            st.list_containers_failures += 1;
+            return (
+                None,
+                Err(err(
+                    ErrorKind::Runtime,
+                    "injected list_containers failure for this pod",
+                )),
+            );
+        }
+        if st.fail_list_containers > 0 {
+            st.fail_list_containers -= 1;
+            st.list_containers_failures += 1;
+            return (
+                None,
+                Err(err(ErrorKind::Runtime, "injected list_containers failure")),
+            );
+        }
+        let out = st
+            .containers
+            .values()
+            .filter(|c| pod_uid.is_none_or(|u| u == c.info.pod_uid))
+            .map(|c| c.info.clone())
+            .collect();
+        (slow, Ok(out))
+    }
+
+    /// Answers the next `list_containers(Some(pod_uid))` calls with `steps`,
+    /// one per call, before any other listing fault applies; afterwards
+    /// listings are normal again.
+    pub fn script_container_listing(&self, pod_uid: &str, steps: &[ListingStep]) {
+        lock(&self.inner.state)
+            .listing_script
+            .insert(pod_uid.to_owned(), steps.iter().copied().collect());
+    }
+
+    /// Scripted listing answers of `pod_uid` not yet given.
+    #[must_use]
+    pub fn listing_steps_left(&self, pod_uid: &str) -> usize {
+        lock(&self.inner.state)
+            .listing_script
+            .get(pod_uid)
+            .map_or(0, VecDeque::len)
     }
 
     /// While `fail` is set, `list_containers(Some(pod_uid))` fails (the
@@ -3274,33 +3419,13 @@ impl PodRuntime for FakeRuntime {
         &self,
         pod_uid: Option<&str>,
     ) -> impl Future<Output = Result<Vec<ContainerInfo>>> + Send {
-        let mut st = lock(&self.inner.state);
-        st.list_calls += 1;
-        if pod_uid.is_some_and(|u| st.fail_listing_of.contains(u)) {
-            st.list_containers_failures += 1;
-            drop(st);
-            return ready(Err(err(
-                ErrorKind::Runtime,
-                "injected list_containers failure for this pod",
-            )));
+        let (delay, out) = self.list_containers_now(pod_uid);
+        async move {
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+            }
+            out
         }
-        if st.fail_list_containers > 0 {
-            st.fail_list_containers -= 1;
-            st.list_containers_failures += 1;
-            drop(st);
-            return ready(Err(err(
-                ErrorKind::Runtime,
-                "injected list_containers failure",
-            )));
-        }
-        let out = st
-            .containers
-            .values()
-            .filter(|c| pod_uid.is_none_or(|u| u == c.info.pod_uid))
-            .map(|c| c.info.clone())
-            .collect();
-        drop(st);
-        ready(Ok(out))
     }
 
     fn exec_sync(

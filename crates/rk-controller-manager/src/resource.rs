@@ -8,6 +8,7 @@
 
 use core::ops::{Deref, DerefMut};
 
+use rk_api_admissionregistration::ValidatingAdmissionPolicy;
 use rk_api_apps::{ControllerRevision, DaemonSet, Deployment, ReplicaSet, StatefulSet};
 use rk_api_authorization::SubjectAccessReview;
 use rk_api_autoscaling::Scale;
@@ -91,6 +92,15 @@ macro_rules! api_kind {
 }
 
 api_kind!(Pod, "", "v1", "v1", "Pod", "pods", true);
+api_kind!(
+    ValidatingAdmissionPolicy,
+    "admissionregistration.k8s.io",
+    "v1",
+    "admissionregistration.k8s.io/v1",
+    "ValidatingAdmissionPolicy",
+    "validatingadmissionpolicies",
+    false
+);
 api_kind!(
     CertificateSigningRequest,
     "certificates.k8s.io",

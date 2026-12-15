@@ -62,6 +62,7 @@ pub mod history;
 pub mod host_shutdown;
 mod https;
 pub mod kubelet_configz;
+pub mod kubelet_env;
 pub mod lb;
 mod lease_fence;
 pub mod log;
@@ -93,11 +94,13 @@ pub mod rbac_migration;
 pub mod redact;
 pub mod reseal;
 mod restore_gate;
+pub use restore_gate::IMPORT_PENDING_FILE;
 pub mod rlimit;
 pub mod server;
 pub mod storage_protection;
 pub mod store;
 pub mod store_repair;
+mod vap_schema;
 pub mod volume_controllers;
 
 #[cfg(target_os = "linux")]
@@ -120,6 +123,10 @@ pub use config::{
 pub use error::{ErrorCode, ErrorKind, ServerError};
 pub use ha_server::{CONTROLLER_MANAGER_LEASE_NAME, SCHEDULER_LEASE_NAME};
 pub use ha_voter::{HaVoter, HaVoterConfig};
+pub use kubelet_env::{
+    NodeClient, NodeImageService, NodeKubeletEnv, NodePodNetwork, NodePodRuntime,
+    NodeVolumeManager, UnifiedKubeletEnv,
+};
 pub use node_proxy::{NodeKubeletSources, node_kubelet_server};
 pub use node_stream::NodeRuntime;
 pub use pki::ClusterPki;

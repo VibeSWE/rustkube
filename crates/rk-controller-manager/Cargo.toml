@@ -10,6 +10,8 @@ publish.workspace = true
 # Tier 2: zero `rk-store-*` (every mutation flows through `RkClient` / `WriteSink`;
 # `cargo xtask dep-lint`), zero HTTP/TLS crates.
 [dependencies]
+# `admissionregistration.k8s.io/v1` ValidatingAdmissionPolicy status.
+rk-api-admissionregistration.workspace = true
 rk-api-apps.workspace = true
 rk-api-autoscaling.workspace = true
 # Shadow-mode RBAC preflight (`SelfSubjectAccessReview`).
@@ -30,6 +32,8 @@ rk-api-storagemigration.workspace = true
 rk-authn.workspace = true
 # `aggregationRule` resolution shared with the authorizer (one implementation).
 rk-authz.workspace = true
+# `ValidatingAdmissionPolicy` type checking (cel-go diagnostics).
+rk-cel.workspace = true
 rk-client-api.workspace = true
 rk-controller-runtime.workspace = true
 rk-event-record.workspace = true
@@ -55,7 +59,7 @@ rk-client-api = { workspace = true, features = ["testutil"] }
 # Track 09 end-to-end: the real scheduler's `VolumeBinding` drives WFFC binding.
 rk-scheduler.workspace = true
 rk-ssa.workspace = true
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time", "test-util"] }
 
 [[test]]
 name = "suite"

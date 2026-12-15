@@ -230,13 +230,28 @@ fn open_life(
         matches!(&first, Err(e) if e.kind() == WalErrorKind::Corrupt),
         "a chain break was refused before any write"
     );
+    // A garbled in-flight write (sectors persisted half-written or bit-flipped, the
+    // `TornWrite` fault and `power_cut`'s flip) breaks the extent rule's assumption that a
+    // cut leaves each sector whole, a byte prefix or absent: a garbled frame header byte
+    // contradicts the expected frame, so it is refused as tail damage
+    // (`rk_wal::InteriorDamage`, "garbled in-flight sectors"): a false alarm on an
+    // unacknowledged write, always refused with nothing written, then truncated by the
+    // `TruncateToPrefix` fallback below without losing an acknowledged record.
+    dst_sometimes!(
+        matches!(&first, Err(e) if e.damaged_frame_location().is_some()),
+        "a garbled in-flight write was refused as tail damage"
+    );
     match first {
         Ok(e) => return Ok(Some(e)),
         Err(e) if e.kind() == WalErrorKind::Corrupt => {
-            trace.count("refused_chain_break");
+            if e.damaged_frame_location().is_some() {
+                trace.count("refused_tail_damage");
+            } else {
+                trace.count("refused_chain_break");
+            }
             dst_always!(
                 dev.digest() == before,
-                "a refused chain break writes nothing"
+                "a refused chain break or tail damage writes nothing"
             );
         }
         Err(e) if e.kind() == WalErrorKind::Io && fired.get() => {
@@ -315,22 +330,18 @@ fn verify_recovery(
         eng.next_index() == durable + 1,
         "appends continue at durable_index + 1"
     );
-    match rep.tail_stop {
-        Some(StopReason::Frame(FrameError::StaleEpoch)) => trace.count("stale_epoch_fence"),
-        Some(StopReason::Frame(
-            FrameError::BadCrc | FrameError::Truncated | FrameError::BadMagic,
-        )) => {
-            trace.count("torn_tail_truncated");
-        }
-        _ => {}
-    }
-    dst_sometimes!(
-        matches!(
-            rep.tail_stop,
-            Some(StopReason::Frame(FrameError::StaleEpoch))
-        ),
-        "stale frames of a recycled segment were fenced by the epoch"
+    // Recycled slots are cleared before reuse (`WalEngine::prepare_step`): no previous life's
+    // frame can follow the newest segment's frames any more.
+    dst_always!(
+        rep.tail_stop != Some(StopReason::Frame(FrameError::StaleEpoch)),
+        "a recycled segment holds no frame of its previous life"
     );
+    if let Some(StopReason::Frame(
+        FrameError::BadCrc | FrameError::Truncated | FrameError::BadMagic,
+    )) = rep.tail_stop
+    {
+        trace.count("torn_tail_truncated");
+    }
     dst_sometimes!(
         matches!(
             rep.tail_stop,
@@ -414,8 +425,17 @@ fn power_cut(dev: &SimBlockDevice, inflight: &InFlight, rng: &mut DstRng) {
     let mut garbled = rep.garbled_sectors > 0;
     if let Some((slot, off, len)) = inflight.take() {
         if rng.chance(1, 3) {
-            // Aim block-0 flips at the 52 meaningful header bytes.
-            let span = if off == 0 { len.min(52) } else { len };
+            // Aim block-0 flips at the 52 meaningful header bytes, and half of the others at
+            // the 48-byte frame header: a flip in a frame's payload or CRC is truncated like
+            // any interrupted append (audit RC16FA-01-R5 ruling), so only a garbled header
+            // byte still exercises the refusal and the `TruncateToPrefix` fallback.
+            let span = if off == 0 {
+                len.min(52)
+            } else if rng.chance(1, 2) {
+                len.min(48)
+            } else {
+                len
+            };
             let at = off as usize + rng.gen_index(span.max(1));
             dev.flip_bit(slot as usize, at, rng.gen_index(8) as u8)
                 .unwrap();
@@ -716,7 +736,7 @@ fn run(seed: u64, trace: &Trace, driver: Driver) -> Result<RunDigest, String> {
 }
 
 const SHARED_SOMETIMES: &[&str] = &[
-    "stale frames of a recycled segment were fenced by the epoch",
+    "a garbled in-flight write was refused as tail damage",
     "a torn frame ended the log",
     "unacknowledged write survived the crash",
     "unacknowledged writes lost in the crash",
@@ -733,7 +753,8 @@ const SHARED_ALWAYS: &[&str] = &[
     "appends continue at durable_index + 1",
     "indexes are never reused once durable",
     "RingFull writes nothing",
-    "a refused chain break writes nothing",
+    "a refused chain break or tail damage writes nothing",
+    "a recycled segment holds no frame of its previous life",
     "same seed reproduces the same run",
 ];
 

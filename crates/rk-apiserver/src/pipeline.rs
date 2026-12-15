@@ -2501,6 +2501,9 @@ impl<S: KvStore> ApiPipeline<S> {
         is_put: bool,
         mut alloc: Option<tokio::sync::MutexGuard<'_, ()>>,
     ) -> ApiResult<(K, bool, Vec<String>)> {
+        if !K::DEF.has(crate::registry::SUB_SCALE) && mode == UpdateMode::Scale {
+            return Err(ApiError::route_not_found());
+        }
         if let Some(err) = ApiError::invalid_name_param(name) {
             return Err(err);
         }
@@ -2793,6 +2796,9 @@ impl<S: KvStore> ApiPipeline<S> {
                 Ok((attempt, want, dedup_warnings, *w))
             }
             UpdateInput::Scale(scale) => {
+                if !K::DEF.has(crate::registry::SUB_SCALE) {
+                    return Err(ApiError::route_not_found());
+                }
                 if is_put {
                     if !scale.metadata.uid.is_empty() && scale.metadata.uid != old.meta().uid {
                         return Err(ApiError::update_precondition_uid(
@@ -2977,7 +2983,7 @@ impl<S: KvStore> ApiPipeline<S> {
         if let Some(svc) = old.service().filter(|_| finalizing) {
             plan = self.release_plan(svc).await?;
         }
-        if mode == UpdateMode::Scale {
+        if K::DEF.has(crate::registry::SUB_SCALE) && mode == UpdateMode::Scale {
             // Upstream `apps/deployment/storage/storage.go:356` (and RS/STS/RC)
             // + `registry/generic/registry/store.go:849`: `toScaleUpdateValidation`
             // projects `Scale` from the updated parent AFTER parent validation,
@@ -2989,7 +2995,10 @@ impl<S: KvStore> ApiPipeline<S> {
         } else {
             self.admit_validate::<K>(&a, &new, Some(old), w).await?;
         }
-        if mode == UpdateMode::Resize && self.static_admits() {
+        if K::DEF.has(crate::registry::SUB_RESIZE)
+            && mode == UpdateMode::Resize
+            && self.static_admits()
+        {
             if let (Some(pod), Some(old_pod)) = (
                 (&new as &dyn core::any::Any).downcast_ref::<rk_api_core::Pod>(),
                 (old as &dyn core::any::Any).downcast_ref::<rk_api_core::Pod>(),
@@ -3092,7 +3101,16 @@ impl<S: KvStore> ApiPipeline<S> {
         let Some(obj) = new.admission_param() else {
             return Ok(());
         };
-        let old_obj = old.and_then(ApiKind::admission_param);
+        self.check_admission_param_write_obj(old.and_then(ApiKind::admission_param), obj, identity)
+            .await
+    }
+
+    async fn check_admission_param_write_obj(
+        &self,
+        old_obj: Option<AdmissionParamObject<'_>>,
+        obj: AdmissionParamObject<'_>,
+        identity: &Identity,
+    ) -> ApiResult<()> {
         match obj {
             AdmissionParamObject::ValidatingPolicy(_) | AdmissionParamObject::MutatingPolicy(_) => {
                 let new_pk = match obj {
@@ -6218,5 +6236,62 @@ mod tests {
         .unwrap();
         assert!(matches!(out, Some(DeleteOutcome::Deleted(_))));
         assert!(p.store.get(key.as_bytes(), None).await.unwrap().0.is_none());
+    }
+
+    #[tokio::test]
+    async fn direct_pipeline_scale_update_rejects_unsupported_kind_without_mutating() {
+        let p = ApiPipeline::new(rk_mvcc_cacher::MvccCacher::new());
+        let admin = Identity::new("admin");
+        let w = WriteOpts::new(&admin, false);
+        let mut ns = rk_api_core::Namespace::default();
+        ns.metadata.name = "ns".to_owned();
+        let _ = Box::pin(p.create("", ns, &w)).await.unwrap();
+
+        let mut cm = ConfigMap::default();
+        cm.metadata.name = "cm-scale-test".to_owned();
+        cm.data
+            .get_or_insert_default()
+            .insert("k".to_owned(), "v1".to_owned());
+        let created = Box::pin(p.create("ns", cm, &w)).await.unwrap();
+        let key = crate::registry::CONFIGMAPS.key("ns", "cm-scale-test");
+        let rev_before = p
+            .store
+            .get(key.as_bytes(), None)
+            .await
+            .unwrap()
+            .0
+            .expect("stored ConfigMap")
+            .mod_rev;
+
+        let mut updated = created.clone();
+        updated
+            .data
+            .get_or_insert_default()
+            .insert("k".to_owned(), "v2".to_owned());
+        for res in [
+            Box::pin(p.update(
+                "ns",
+                "cm-scale-test",
+                updated.clone(),
+                UpdateMode::Scale,
+                &w,
+            ))
+            .await,
+            Box::pin(p.update_put("ns", "cm-scale-test", updated, UpdateMode::Scale, &w)).await,
+        ] {
+            let err = res.expect_err("ConfigMap does not support /scale");
+            assert_eq!(err.code(), 404, "expected 404 NotFound, got {err:?}");
+        }
+        let after = p
+            .store
+            .get(key.as_bytes(), None)
+            .await
+            .unwrap()
+            .0
+            .expect("ConfigMap still present");
+        assert_eq!(
+            after.mod_rev, rev_before,
+            "rejected /scale update must not mutate storage"
+        );
     }
 }

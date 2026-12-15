@@ -37,6 +37,7 @@ mod ast;
 mod authz;
 mod celgo_cost;
 pub mod cost;
+pub mod diag;
 pub mod error;
 pub mod eval;
 mod lexer;
@@ -54,6 +55,7 @@ pub use cost::{
     CostEstimate, DEFAULT_PER_CRD_COST_BUDGET, DEFAULT_PER_RULE_COST_BUDGET,
     DEFAULT_RUNTIME_COST_BUDGET, MAX_K8S_OBJECT_BYTES,
 };
+pub use diag::{CelDiagnostic, CelDiagnostics, check_diagnostics};
 pub use error::{CelError, CelErrorKind};
 pub use eval::{EvalContext, EvalOutcome, EvalScratch, ExtraVar};
 pub use program::{
@@ -64,7 +66,7 @@ pub use program::{
 pub use regex_nfa::{MAX_REGEX_BYTES, MAX_REGEX_STATES, NfaRegex};
 pub use schema::{
     CelListType, CelSchemaView, CelStringFormat, CelType, ListSchema, MapSchema, ObjectSchema,
-    UNBOUNDED, escape_cel_ident, unescape_cel_ident,
+    TYPE_NAME_BYTES_PER_UNIT, UNBOUNDED, escape_cel_ident, unescape_cel_ident,
 };
 pub use semver::SemVer;
 pub use typecheck::CompileEnv;

@@ -3,4 +3,5 @@
 
 mod dst_wal_crash;
 mod linux_store;
+mod prep_bench;
 mod proptest_wal;

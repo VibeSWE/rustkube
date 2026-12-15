@@ -554,6 +554,12 @@ impl<E: KubeletEnv> Kubelet<E> {
         })
     }
 
+    /// The shared state the workers use (unit tests).
+    #[cfg(test)]
+    pub(crate) fn shared(&self) -> &Arc<Shared<E>> {
+        &self.shared
+    }
+
     /// The node-pressure eviction manager (install a stats source with
     /// [`crate::eviction::EvictionManager::set_provider`] to activate it).
     #[must_use]

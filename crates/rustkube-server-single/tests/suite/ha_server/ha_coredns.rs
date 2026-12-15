@@ -13,13 +13,13 @@ use rustkube_server_single::{HaClusterConfig, ServerHandle, ServerStore, Storage
 
 use super::*;
 
-type Voter = ServerHandle<ServerStore>;
+pub(super) type Voter = ServerHandle<ServerStore>;
 
 const DEP: &str = "/apis/apps/v1/namespaces/kube-system/deployments/coredns";
 const SVC: &str = "/api/v1/namespaces/kube-system/services/kube-dns";
 const ROLE: &str = "/apis/rbac.authorization.k8s.io/v1/clusterroles/system:coredns";
 
-async fn boot(root: &Path, coredns: bool) -> Vec<Voter> {
+pub(super) async fn boot(root: &Path, coredns: bool) -> Vec<Voter> {
     let pki_dir = root.join("pki");
     let out = Command::new(BIN)
         .args(["ha-pki", "--out"])
@@ -79,7 +79,7 @@ async fn boot(root: &Path, coredns: bool) -> Vec<Voter> {
 }
 
 /// Index of the voter holding the controller-manager Lease.
-fn leading(hs: &[Voter]) -> Option<usize> {
+pub(super) fn leading(hs: &[Voter]) -> Option<usize> {
     hs.iter().position(Voter::controllers_leading)
 }
 
@@ -183,7 +183,7 @@ async fn until_present(h: &Voter, not: &str, what: &str) -> Value {
 }
 
 /// Moves Raft leadership (and with it the controller-manager Lease) to `to`.
-async fn hand_over(hs: &[Voter], to: usize) {
+pub(super) async fn hand_over(hs: &[Voter], to: usize) {
     let target = u64::try_from(to + 1).unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     while !hs[to].controllers_leading() {

@@ -134,11 +134,14 @@ use rk_proxy::{
 };
 use rustkube_kubelet_rt::{RtPodRuntime, RtRuntimeConfig};
 use rustkube_oci::RegistryConfig;
-use rustkube_server_single::NodeRuntime;
 use rustkube_server_single::netpol_addon::{self, BridgeWatch};
 use rustkube_server_single::netpol_gate::{NodeCidrsWatch, gate_hold, netpol_gate_learner};
 use rustkube_server_single::node_metrics::UsageMode;
 use rustkube_server_single::pod_overlay::{self, PodNetworkSettings};
+use rustkube_server_single::{
+    NodeClient, NodeImageService, NodePodNetwork, NodePodRuntime, NodeRuntime, NodeVolumeManager,
+    UnifiedKubeletEnv,
+};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
@@ -2336,9 +2339,9 @@ impl KubeletEnv for AgentRtEnv {
     type Network = CniNetwork;
 }
 
-enum AgentKubelet {
-    Fake(Kubelet<AgentFakeEnv>),
-    Rt(Kubelet<AgentRtEnv>),
+struct AgentKubelet {
+    kubelet: Kubelet<UnifiedKubeletEnv>,
+    is_fake: bool,
 }
 
 /// Opens the agent's durable kubelet checkpoint directory and constructs the
@@ -2460,25 +2463,34 @@ impl AgentKubelet {
             kcfg.lease_renew_interval = every;
         }
         let clock = Arc::new(SystemClock);
-        let client = Arc::new(client);
+        let client = Arc::new(NodeClient::Remote(client));
         match &cfg.runtime {
             AgentRuntime::Fake => {
                 let runtime = Arc::new(FakeRuntime::new(clock.clone()));
-                let deps = Deps::<AgentFakeEnv> {
+                let deps = Deps::<UnifiedKubeletEnv> {
                     client,
-                    runtime: Arc::clone(&runtime),
-                    images: Arc::new(FakeImages::default()),
-                    volumes: Arc::new(FakeVolumes::default()),
-                    network: Arc::new(match cfg.pod_cidr.as_deref() {
-                        Some(cidr) => FakeNetwork::default().with_pod_cidr(cidr),
-                        None => FakeNetwork::default(),
-                    }),
+                    runtime: Arc::new(NodePodRuntime::Fake(Arc::clone(&runtime))),
+                    images: Arc::new(NodeImageService::Fake(Arc::new(FakeImages::default()))),
+                    volumes: Arc::new(NodeVolumeManager::Fake(Arc::new(FakeVolumes::default()))),
+                    network: Arc::new(NodePodNetwork::Fake(Arc::new(
+                        match cfg.pod_cidr.as_deref() {
+                            Some(cidr) => FakeNetwork::default().with_pod_cidr(cidr),
+                            None => FakeNetwork::default(),
+                        },
+                    ))),
                     clock,
                 };
                 let kubelet = Kubelet::new(deps, kcfg.clone())
                     .map_err(|e| agent_err(format!("init kubelet: {e}")))?;
                 install_agent_eviction_provider(cfg, &kcfg, kubelet.eviction(), true);
-                Ok((Self::Fake(kubelet), NodeRuntime::Fake(runtime), None))
+                Ok((
+                    Self {
+                        kubelet,
+                        is_fake: true,
+                    },
+                    NodeRuntime::Fake(runtime),
+                    None,
+                ))
             }
             AgentRuntime::Rt {
                 socket,
@@ -2514,43 +2526,42 @@ impl AgentKubelet {
                     network = network.with_add_gate(gate.clone());
                 }
                 let network = Arc::new(network);
-                let deps = Deps::<AgentRtEnv> {
+                let deps = Deps::<UnifiedKubeletEnv> {
                     client,
-                    runtime: Arc::clone(&runtime),
-                    images,
-                    volumes,
-                    network,
+                    runtime: Arc::new(NodePodRuntime::Rt(Arc::clone(&runtime))),
+                    images: Arc::new(NodeImageService::Oci(images)),
+                    volumes: Arc::new(NodeVolumeManager::Host(volumes)),
+                    network: Arc::new(NodePodNetwork::Cni(network)),
                     clock,
                 };
                 let kubelet = Kubelet::new(deps, kcfg.clone())
                     .map_err(|e| agent_err(format!("init kubelet: {e}")))?;
                 install_agent_eviction_provider(cfg, &kcfg, kubelet.eviction(), false);
-                Ok((Self::Rt(kubelet), NodeRuntime::Rt(runtime), add_gate))
+                Ok((
+                    Self {
+                        kubelet,
+                        is_fake: false,
+                    },
+                    NodeRuntime::Rt(runtime),
+                    add_gate,
+                ))
             }
         }
     }
 
     /// The kubelet's node health inputs.
     fn health(&self) -> &Arc<rk_kubelet::node::NodeHealth> {
-        match self {
-            Self::Fake(k) => k.health(),
-            Self::Rt(k) => k.health(),
-        }
+        self.kubelet.health()
     }
 
     async fn start(&self) -> Result<(), AgentError> {
-        match self {
-            Self::Fake(k) => Box::pin(k.start()).await,
-            Self::Rt(k) => Box::pin(k.start()).await,
-        }
-        .map_err(|e| agent_err(format!("start kubelet: {e}")))
+        Box::pin(self.kubelet.start())
+            .await
+            .map_err(|e| agent_err(format!("start kubelet: {e}")))
     }
 
     async fn shutdown(&self) {
-        match self {
-            Self::Fake(k) => k.shutdown().await,
-            Self::Rt(k) => k.shutdown().await,
-        }
+        self.kubelet.shutdown().await;
     }
 
     /// Arms graceful node shutdown over systemd-logind (a real runtime only;
@@ -2560,27 +2571,27 @@ impl AgentKubelet {
         &self,
         sleep: bool,
     ) -> Option<rk_kubelet::node_shutdown::NodeShutdownHandle> {
-        match self {
-            Self::Fake(_) => None,
-            #[cfg(target_os = "linux")]
-            Self::Rt(k) => {
-                let mut opts =
-                    rk_kubelet::logind::LogindOptions::for_budget(k.config().node_shutdown.total());
-                if sleep {
-                    opts.sleep = true;
-                    "Terminating pods before the node shuts down or sleeps"
-                        .clone_into(&mut opts.why);
-                }
-                k.start_node_shutdown(
-                    Box::new(rk_kubelet::logind::LogindShutdownSource::new(opts)),
-                    true,
-                )
+        if self.is_fake {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let mut opts = rk_kubelet::logind::LogindOptions::for_budget(
+                self.kubelet.config().node_shutdown.total(),
+            );
+            if sleep {
+                opts.sleep = true;
+                "Terminating pods before the node shuts down or sleeps".clone_into(&mut opts.why);
             }
-            #[cfg(not(target_os = "linux"))]
-            Self::Rt(_) => {
-                let _ = sleep;
-                None
-            }
+            self.kubelet.start_node_shutdown(
+                Box::new(rk_kubelet::logind::LogindShutdownSource::new(opts)),
+                true,
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = sleep;
+            None
         }
     }
 
@@ -2588,41 +2599,26 @@ impl AgentKubelet {
         &self,
         budget: &rk_kubelet::node_shutdown::NodeShutdownConfig,
     ) -> rk_kubelet::Result<rk_kubelet::node_drain::DrainReport> {
-        match self {
-            Self::Fake(k) => Box::pin(k.drain(budget)).await,
-            Self::Rt(k) => Box::pin(k.drain(budget)).await,
-        }
+        Box::pin(self.kubelet.drain(budget)).await
     }
 
     async fn rejoin(&self) -> rk_kubelet::Result<rk_kubelet::node_drain::RejoinReport> {
-        match self {
-            Self::Fake(k) => Box::pin(k.rejoin()).await,
-            Self::Rt(k) => Box::pin(k.rejoin()).await,
-        }
+        Box::pin(self.kubelet.rejoin()).await
     }
 
     fn leave_state(&self) -> (Option<LeaveMode>, Option<(bool, CordonState)>) {
-        match self {
-            Self::Fake(k) => (k.leave_mode(), k.cordon_state()),
-            Self::Rt(k) => (k.leave_mode(), k.cordon_state()),
-        }
+        (self.kubelet.leave_mode(), self.kubelet.cordon_state())
     }
 
     fn published_ready(&self) -> bool {
-        match self {
-            Self::Fake(k) => k.last_published_ready(),
-            Self::Rt(k) => k.last_published_ready(),
-        }
+        self.kubelet.last_published_ready()
     }
 
     /// The `/configz` document of this kubelet served on `address`: the
     /// endpoint authenticates client certificates only (no bearer tokens).
     fn configz(&self, cfg: &AgentConfig, address: std::net::IpAddr) -> Vec<u8> {
         use rustkube_server_single::kubelet_configz::{ConfigzRuntime, ConfigzServing, render};
-        let kcfg = match self {
-            Self::Fake(k) => k.config(),
-            Self::Rt(k) => k.config(),
-        };
+        let kcfg = self.kubelet.config();
         let runtime = match &cfg.runtime {
             AgentRuntime::Fake => ConfigzRuntime::Fake,
             AgentRuntime::Rt { .. } => ConfigzRuntime::Native,
@@ -2638,10 +2634,7 @@ impl AgentKubelet {
     }
 
     fn pod_lookup(&self) -> rk_kubelet::KubeletPodLookup {
-        match self {
-            Self::Fake(k) => k.pod_lookup(),
-            Self::Rt(k) => k.pod_lookup(),
-        }
+        self.kubelet.pod_lookup()
     }
 
     /// Where the endpoint reads pod / container usage: the in-memory
@@ -3938,10 +3931,7 @@ fn spawn_lb_speaker(
     published: Option<rustkube_server_single::lb::PublishedLb>,
     mut shutdown: ShutdownSignal,
 ) {
-    let lease = Arc::clone(match kubelet {
-        AgentKubelet::Rt(k) => k.lease(),
-        AgentKubelet::Fake(k) => k.lease(),
-    });
+    let lease = Arc::clone(kubelet.kubelet.lease());
     let node_name = cfg.node_name.clone();
     let interface = cfg.lb_interface.clone();
     let client = client.clone();

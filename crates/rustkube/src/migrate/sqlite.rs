@@ -1,7 +1,7 @@
 //! Read-only SQLite reader for K3s' kine `state.db`: the database header, table
-//! b-trees (interior / leaf pages, overflow chains), the record format, and the
-//! write-ahead log (`state.db-wal`) overlay of committed frames — so a copy of a
-//! live K3s data dir (WAL not yet checkpointed) imports exactly what K3s committed.
+//! b-trees (interior / leaf pages, overflow chains) and the record format. A
+//! write-ahead log (`state.db-wal`) that holds frames is refused, never applied
+//! ([`check_wal`]): import a cleanly stopped K3s, whose WAL SQLite has checkpointed.
 //!
 //! kine's `kine` table is an append-only event log: one row per write
 //! (`id` = revision, `created` / `deleted` flags, `create_revision`,
@@ -16,8 +16,6 @@ use super::source::{Format, Source, SourceKv};
 use super::{Error, ErrorKind};
 
 const HEADER: &[u8; 16] = b"SQLite format 3\0";
-const WAL_MAGIC_LE: u32 = 0x377f_0682;
-const WAL_MAGIC_BE: u32 = 0x377f_0683;
 const WAL_HEADER: usize = 32;
 const WAL_FRAME_HEADER: usize = 24;
 const MAX_DEPTH: usize = 40;
@@ -148,7 +146,6 @@ fn record(p: &[u8]) -> Option<Vec<Col<'_>>> {
 
 struct Db<'a> {
     base: &'a [u8],
-    overlay: BTreeMap<u32, &'a [u8]>,
     page_size: usize,
     usable: usize,
     pages: u32,
@@ -161,9 +158,6 @@ impl<'a> Db<'a> {
                 "page {n} out of range (1..={})",
                 self.pages
             )));
-        }
-        if let Some(p) = self.overlay.get(&n) {
-            return Ok(p);
         }
         let start = usize::try_from(n - 1)
             .ok()
@@ -251,90 +245,46 @@ impl<'a> Db<'a> {
     }
 }
 
-/// SQLite WAL checksum over `data` (8-byte chunks) continuing from `s`.
-fn wal_cksum(data: &[u8], big_endian: bool, mut s: (u32, u32)) -> (u32, u32) {
-    for c in data.chunks_exact(8) {
-        let w = |o: usize| {
-            let b = [
-                c.get(o).copied().unwrap_or(0),
-                c.get(o + 1).copied().unwrap_or(0),
-                c.get(o + 2).copied().unwrap_or(0),
-                c.get(o + 3).copied().unwrap_or(0),
-            ];
-            if big_endian {
-                u32::from_be_bytes(b)
-            } else {
-                u32::from_le_bytes(b)
-            }
-        };
-        s.0 = s.0.wrapping_add(w(0)).wrapping_add(s.1);
-        s.1 = s.1.wrapping_add(w(4)).wrapping_add(s.0);
-    }
-    s
+/// The smallest sidecar that could hold one complete frame at any page size: the WAL
+/// header, one frame header and a 512-byte page.
+const MIN_WAL_WITH_FRAME: usize = WAL_HEADER + WAL_FRAME_HEADER + 512;
+
+/// [`MIN_WAL_WITH_FRAME`] as a file length: a sidecar this long is refused from its
+/// size alone, before anything is read (RC16FA-03-G).
+pub(crate) const MIN_WAL_LEN: u64 = MIN_WAL_WITH_FRAME as u64;
+
+/// RC16FA-03 (rc17): the `-wal` sidecar is never applied. SQLite checkpoints the WAL
+/// into the database and removes it when its last connection closes cleanly, so a
+/// cleanly stopped K3s leaves no sidecar, an empty one or a header-only one — accepted
+/// (nothing to apply). A sidecar long enough to hold a complete frame (committed or
+/// not, at any page size) is refused before the database is read: telling a lost or
+/// damaged commit from a discarded tail needs SQLite's own recovery, which this
+/// read-only reader does not attempt. A persistent WAL (kine's Litestream driver) can
+/// keep a long, fully checkpointed sidecar after a clean stop, so the refusal says the
+/// sidecar *may* hold frames and asks for a coherent copy of both files (RC16FA-03-E).
+/// The database and the sidecar are only read.
+fn check_wal(wal: &[u8]) -> Result<String, Error> {
+    check_wal_len(u64::try_from(wal.len()).unwrap_or(u64::MAX))
 }
 
-/// Committed WAL frames: the newest image of every page plus the database size
-/// after the last commit (`None` when the WAL holds no valid commit).
-fn wal_overlay(wal: &[u8], page_size: usize) -> (BTreeMap<u32, &[u8]>, Option<u32>) {
-    let mut committed = BTreeMap::new();
-    let none = (BTreeMap::new(), None);
-    let (Some(magic), Some(ps)) = (be32(wal, 0), be32(wal, 8)) else {
-        return none;
-    };
-    let big = match magic {
-        WAL_MAGIC_BE => true,
-        WAL_MAGIC_LE => false,
-        _ => return none,
-    };
-    let wal_ps = if ps == 1 {
-        65536
-    } else {
-        usize::try_from(ps).unwrap_or(0)
-    };
-    let (Some(head), Some(salt1), Some(salt2), Some(c1), Some(c2)) = (
-        wal.get(..24),
-        be32(wal, 16),
-        be32(wal, 20),
-        be32(wal, 24),
-        be32(wal, 28),
-    ) else {
-        return none;
-    };
-    if wal_ps != page_size || wal_cksum(head, big, (0, 0)) != (c1, c2) {
-        return none;
+/// [`check_wal`] of a sidecar of `len` bytes (its `fstat` size, RC16FA-03-G).
+pub(crate) fn check_wal_len(len: u64) -> Result<String, Error> {
+    if len >= MIN_WAL_LEN {
+        return Err(Error::new(
+            ErrorKind::Refused,
+            format!(
+                "state.db-wal may contain frames ({len} bytes; persistent WAL or an unclean \
+                 stop): stop K3s, copy BOTH state.db and state.db-wal together into one \
+                 fresh directory (same basenames), then checkpoint the COPY with `sqlite3 \
+                 COPY/state.db 'PRAGMA wal_checkpoint(TRUNCATE)'` (or take an SQLite backup: \
+                 `sqlite3 state.db '.backup COPY.db'`) and import the copy; nothing was \
+                 written"
+            ),
+        ));
     }
-    let mut s = (c1, c2);
-    let mut pending: Vec<(u32, &[u8])> = Vec::new();
-    let mut size = None;
-    let mut at = WAL_HEADER;
-    while let Some(frame) = wal.get(at..at + WAL_FRAME_HEADER + page_size) {
-        let (fh, data) = frame.split_at(WAL_FRAME_HEADER);
-        let (Some(pgno), Some(commit), Some(fs1), Some(fs2), Some(f1), Some(f2)) = (
-            be32(fh, 0),
-            be32(fh, 4),
-            be32(fh, 8),
-            be32(fh, 12),
-            be32(fh, 16),
-            be32(fh, 20),
-        ) else {
-            break;
-        };
-        s = wal_cksum(
-            data,
-            big,
-            wal_cksum(fh.get(..8).unwrap_or_default(), big, s),
-        );
-        if (fs1, fs2) != (salt1, salt2) || s != (f1, f2) || pgno == 0 {
-            break;
-        }
-        pending.push((pgno, data));
-        if commit != 0 {
-            committed.extend(pending.drain(..));
-            size = Some(commit);
-        }
-        at += WAL_FRAME_HEADER + page_size;
-    }
-    (committed, size)
+    Ok(format!(
+        "SQLite WAL: the sidecar holds no complete frame ({len} bytes); nothing to apply"
+    ))
 }
 
 /// Column names of a `CREATE TABLE` statement, in declaration order.
@@ -372,10 +322,11 @@ fn columns(sql: &str) -> Vec<String> {
         .collect()
 }
 
-fn open<'a>(data: &'a [u8], wal: Option<&'a [u8]>) -> Result<(Db<'a>, Vec<String>), Error> {
+fn open<'a>(data: &'a [u8], wal: Option<&[u8]>) -> Result<(Db<'a>, Vec<String>), Error> {
     if !looks_like(data) {
         return Err(corrupt("missing `SQLite format 3` header"));
     }
+    let notes: Vec<String> = wal.map(check_wal).transpose()?.into_iter().collect();
     let raw_ps = be16(data, 16).ok_or_else(|| corrupt("truncated header"))?;
     let page_size = if raw_ps == 1 {
         65536
@@ -397,21 +348,11 @@ fn open<'a>(data: &'a [u8], wal: Option<&'a [u8]>) -> Result<(Db<'a>, Vec<String
         (Some(n), Some(a), Some(b)) if n > 0 && a == b => n,
         _ => file_pages,
     };
-    let mut notes = Vec::new();
-    let (overlay, wal_size) =
-        wal.map_or_else(|| (BTreeMap::new(), None), |w| wal_overlay(w, page_size));
-    if wal.is_some() {
-        notes.push(format!(
-            "SQLite WAL: {} committed page image(s) applied",
-            overlay.len()
-        ));
-    }
     let db = Db {
         base: data,
-        overlay,
         page_size,
         usable: page_size.saturating_sub(reserved),
-        pages: wal_size.unwrap_or(header_pages),
+        pages: header_pages,
     };
     if db.usable < 480 {
         return Err(corrupt("usable page size below 480 bytes"));
@@ -448,7 +389,7 @@ const KINE_COLS: [&str; 8] = [
     "value",
 ];
 
-/// Reads the live keyspace of a kine `state.db` (with its optional `-wal`).
+/// Reads the live keyspace of a kine `state.db` (its optional `-wal` must hold no frame).
 pub fn read_kine(data: &[u8], wal: Option<&[u8]>) -> Result<Source, Error> {
     let (db, notes) = open(data, wal)?;
     let (root, cols) = table(&db, "kine")?.ok_or_else(|| {

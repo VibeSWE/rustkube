@@ -40,9 +40,11 @@
 //!   before any byte is written (it is never scrubbed as "corrupt", so a rollback can never
 //!   destroy a newer binary's log). Any change an older reader cannot decode (frame layout,
 //!   frame flags, a new [`WalRecordKind`]) MUST bump [`FORMAT_VERSION`].
-//! * **Minor = compatible:** byte 5 ([`FORMAT_MINOR`]) is covered by the header CRC but
-//!   ignored by readers of the same major, so a newer binary may record an additive revision
-//!   there and an older one still opens the ring.
+//! * **Minor = compatible:** byte 5 ([`FORMAT_MINOR`]) is covered by the header CRC and never
+//!   changes how a header or frame decodes, so a newer binary may record an additive revision
+//!   there and an older one still opens the ring. Recovery reads it for one promise only: a
+//!   minor `>=` [`MINOR_ZEROED`] segment was zero before its header was written (every later
+//!   minor must keep that promise), which lets the tail rule treat leftover bytes as damage.
 //! * **Defense in depth:** a CRC-valid frame carrying a record kind this build does not know is
 //!   [`FrameError::UnknownRecordKind`] (a newer writer, never bit rot), which recovery also
 //!   refuses instead of treating it as a torn tail.
@@ -84,7 +86,16 @@ pub const FORMAT_VERSION: u8 = 2;
 pub const FORMAT_VERSION_LARGE: u8 = 3;
 /// Compatible ("minor") format revision written into byte 5 of every segment header. Readers
 /// of the same [`FORMAT_VERSION`] accept any value (module docs: version contract).
-pub const FORMAT_MINOR: u8 = 0;
+///
+/// * `0` (rc16 and earlier): the slot's data region was **not** cleared before activation, so
+///   bytes after the last frame may be leftovers of a previous life.
+/// * `1` ([`MINOR_ZEROED`]): the whole data region (`block 1 ..`) was durably zero before this
+///   header was written, so every non-zero byte after the last frame was written in this
+///   epoch. Recovery applies the stricter tail rule of [`crate::recovery`] (step 3a) only to
+///   such segments.
+pub const FORMAT_MINOR: u8 = MINOR_ZEROED;
+/// [`FORMAT_MINOR`] revision promising a zero-initialised data region.
+pub const MINOR_ZEROED: u8 = 1;
 /// Bytes of frame header before the payload.
 pub const FRAME_HEADER_LEN: usize = 48;
 /// Bytes of block 0 that carry the segment header (the rest of the block is zero).
@@ -624,6 +635,218 @@ pub fn decode_frame(buf: &[u8], expect: Expect) -> Result<(FrameHeader, &[u8]), 
     Ok((h, payload))
 }
 
+/// Fields of a structurally valid v2 frame header at the start of `hdr` (magic, version,
+/// flags, header length and a `frame_len` consistent with `payload_len`, as
+/// [`peek_frame_len`]), **without** any CRC check: the header of a frame whose payload or CRC
+/// field is damaged still parses.
+#[must_use]
+pub fn peek_frame_header(hdr: &[u8]) -> Option<FrameHeader> {
+    peek_frame_len(hdr)?;
+    let hdr = hdr.get(..FRAME_HEADER_LEN)?;
+    Some(FrameHeader {
+        epoch: le_u64(hdr, 8),
+        seq: le_u64(hdr, 16),
+        first_index: le_u64(hdr, 24),
+        payload_len: le_u32(hdr, 32),
+        record_count: le_u32(hdr, 36),
+        frame_len: le_u32(hdr, 40),
+    })
+}
+
+/// Header of the frame at the start of `buf` when it is a **CRC-valid frame of segment epoch
+/// `epoch` with `seq >= min_seq`**, else `None` (structure, length and CRC are checked; record
+/// framing is not).
+///
+/// Recovery probes the blocks after the first invalid frame of the newest segment with this
+/// (`crate::recovery`, interior damage). Frames are appended strictly in order and each write is
+/// durable before the next one starts, and an epoch names exactly one activation of one slot,
+/// so such a frame proves the invalid frame before it was once durable: media damage, not a
+/// torn tail. A leftover frame of the slot's previous life carries another epoch and never
+/// matches.
+#[must_use]
+pub fn decode_successor(buf: &[u8], epoch: u64, min_seq: u64) -> Option<FrameHeader> {
+    let h = peek_frame_header(buf)?;
+    if h.epoch != epoch || h.seq < min_seq {
+        return None;
+    }
+    crc_valid_frame(buf)
+}
+
+/// Header of the frame at the start of `buf` when it is a structurally valid, CRC-valid frame
+/// of **any** epoch (record framing is not checked), else `None`.
+#[must_use]
+pub fn crc_valid_frame(buf: &[u8]) -> Option<FrameHeader> {
+    let h = peek_frame_header(buf)?;
+    let frame = buf.get(..usize::try_from(h.frame_len).ok()?)?;
+    let hdr = frame.get(..FRAME_HEADER_LEN)?;
+    let plen = usize::try_from(h.payload_len).ok()?;
+    let payload = frame.get(FRAME_HEADER_LEN..FRAME_HEADER_LEN.checked_add(plen)?)?;
+    let computed = crc32c_append(crc32c(hdr.get(..44)?), payload);
+    (le_u32(hdr, 44) == computed).then_some(h)
+}
+
+/// Bytes per device sector: the unit a cut write is assumed to persist whole (old or new).
+pub const SECTOR: usize = 512;
+
+/// `true` when `frame` (header `fh`, CRC failed, its first sector intact) is an extent this
+/// writer could have emitted, judged only from record prefixes that lie in sectors holding
+/// data: a positive `record_count`, and every readable prefix names a known kind with a length
+/// that stays inside `payload_len`. When all `record_count` prefixes are readable the records
+/// must add up to exactly `payload_len` (for one record: prefix + record length). A prefix
+/// that touches an all-zero sector ends the walk (that part of a torn write never landed), so
+/// a genuine torn append passes while consistently inflated length fields over intact records
+/// (audit RC16FA-01-R3-2) do not.
+#[must_use]
+pub fn torn_frame_consistent(frame: &[u8], fh: &FrameHeader) -> bool {
+    let Ok(plen) = usize::try_from(fh.payload_len) else {
+        return false;
+    };
+    if fh.record_count == 0 || FRAME_HEADER_LEN.saturating_add(plen) > frame.len() {
+        return false;
+    }
+    let written = |from: usize, to: usize| {
+        (from / SECTOR..=to.saturating_sub(1) / SECTOR).all(|s| {
+            let start = s.saturating_mul(SECTOR);
+            frame
+                .get(start..start.saturating_add(SECTOR).min(frame.len()))
+                .is_some_and(|sector| sector.iter().any(|&b| b != 0))
+        })
+    };
+    let mut pos = 0usize;
+    for _ in 0..fh.record_count {
+        let at = FRAME_HEADER_LEN.saturating_add(pos);
+        let end = at.saturating_add(RECORD_PREFIX_LEN);
+        if pos.saturating_add(RECORD_PREFIX_LEN) > plen {
+            return false;
+        }
+        if !written(at, end) {
+            return true;
+        }
+        let Some(p) = frame.get(at..end) else {
+            return false;
+        };
+        let Some((_, len)) = parse_record_prefix(le_u32(p, 0)) else {
+            return false;
+        };
+        pos = pos.saturating_add(RECORD_PREFIX_LEN).saturating_add(len);
+        if pos > plen {
+            return false;
+        }
+    }
+    pos == plen
+}
+
+/// The extent of the one write that can be outstanding at the stop of a zero-initialised
+/// newest segment ([`inflight_extent`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InflightExtent {
+    /// Its `payload_len` never landed: the write may reach one frame cap.
+    Unknown,
+    /// Its header gives the frame length (bytes from the stop).
+    Frame(u32),
+    /// A byte the writer wrote contradicts the expected frame: no power cut leaves this.
+    Contradicts,
+}
+
+/// Reads the extent of the write outstanding at a zero-initialised segment's stop from
+/// `bytes` (the stop onward: at least its first block, the whole frame once its length is
+/// known). Under a power cut each 512-byte sector of that write lands whole, as a byte
+/// prefix followed by the zeros it never overwrote, or not at all, in any order; so a byte
+/// is **known** (written) when a non-zero byte follows it in its own sector, and a zero byte
+/// with only zeros after it in its sector may never have landed. Only known bytes are
+/// judged, and only to bound the write (audit RC16FA-01-R5-A1 ruling: the stop itself is
+/// never classified as damage by its shape):
+/// * the fixed header fields and exactly the expected epoch, `seq` and first index;
+/// * once `payload_len` is known, a positive length whose frame fits `max_len` and a
+///   `frame_len` that agrees with it;
+/// * once `record_count` is known, the record prefixes that are known (a known kind, inside
+///   the payload, room for the rest, summing to `payload_len` when all are known); the walk
+///   stops at the first prefix with an unknown byte.
+///
+/// Any disagreement is [`InflightExtent::Contradicts`] (for example a zeroed header over a
+/// sector that still holds data, audit R3-1, or lengths a known record prefix contradicts,
+/// audit R3-2).
+#[must_use]
+pub fn inflight_extent(bytes: &[u8], expect: Expect, max_len: usize) -> InflightExtent {
+    let n = bytes.len();
+    let known = |p: usize| {
+        let end = (p / SECTOR).saturating_add(1).saturating_mul(SECTOR).min(n);
+        bytes
+            .get(p..end)
+            .is_some_and(|rest| rest.iter().any(|&b| b != 0))
+    };
+    let agrees = |at: usize, want: &[u8]| {
+        want.iter().enumerate().all(|(i, w)| {
+            let p = at.saturating_add(i);
+            !known(p) || bytes.get(p) == Some(w)
+        })
+    };
+    let mut header = [0u8; 32];
+    let fixed = FRAME_MAGIC
+        .to_le_bytes()
+        .into_iter()
+        .chain([FORMAT_VERSION, 0])
+        .chain(FRAME_HEADER_LEN_U16.to_le_bytes())
+        .chain(expect.epoch.to_le_bytes())
+        .chain(expect.seq.to_le_bytes())
+        .chain(expect.index.to_le_bytes());
+    for (dst, b) in header.iter_mut().zip(fixed) {
+        *dst = b;
+    }
+    if !agrees(0, &header) {
+        return InflightExtent::Contradicts;
+    }
+    let field = |at: usize| {
+        let end = at.saturating_add(4);
+        if (at..end).all(known) {
+            bytes.get(at..end).map(|b| le_u32(b, 0))
+        } else {
+            None
+        }
+    };
+    let Some(plen) = field(32).and_then(|p| usize::try_from(p).ok()) else {
+        return InflightExtent::Unknown;
+    };
+    let Some(flen) = frame_len_for(plen)
+        .filter(|&f| plen > 0 && f <= max_len)
+        .and_then(|f| u32::try_from(f).ok())
+    else {
+        return InflightExtent::Contradicts;
+    };
+    if !agrees(40, &flen.to_le_bytes()) {
+        return InflightExtent::Contradicts;
+    }
+    let Some(count) = field(36) else {
+        return InflightExtent::Frame(flen);
+    };
+    let mut pos = 0usize;
+    let mut walked = 0u32;
+    while walked < count {
+        let need = usize::try_from(count.saturating_sub(walked))
+            .unwrap_or(usize::MAX)
+            .saturating_mul(RECORD_PREFIX_LEN);
+        if plen.saturating_sub(pos) < need {
+            return InflightExtent::Contradicts;
+        }
+        let Some(prefix) = field(FRAME_HEADER_LEN.saturating_add(pos)) else {
+            return InflightExtent::Frame(flen);
+        };
+        let Some((_, len)) = parse_record_prefix(prefix) else {
+            return InflightExtent::Contradicts;
+        };
+        pos = pos.saturating_add(RECORD_PREFIX_LEN).saturating_add(len);
+        if pos > plen {
+            return InflightExtent::Contradicts;
+        }
+        walked = walked.saturating_add(1);
+    }
+    if pos == plen {
+        InflightExtent::Frame(flen)
+    } else {
+        InflightExtent::Contradicts
+    }
+}
+
 /// Classifies a CRC-valid payload whose records do not add up: the first malformed prefix
 /// naming an unknown kind is [`FrameError::UnknownRecordKind`], anything else `BadRecords`.
 #[cold]
@@ -725,6 +948,12 @@ pub fn encode_segment_header(block: &mut [u8], h: &SegmentHeader) {
 /// Like [`encode_segment_header`]; `large` writes a [`FORMAT_VERSION_LARGE`] header (the
 /// segment may hold frames up to [`MAX_FRAME_BYTES`]; pre-v3 binaries refuse it).
 pub fn encode_segment_header_versioned(block: &mut [u8], h: &SegmentHeader, large: bool) {
+    encode_segment_header_minor(block, h, large, FORMAT_MINOR);
+}
+
+/// Like [`encode_segment_header_versioned`] with an explicit [`FORMAT_MINOR`] byte (tests and
+/// tools that build a legacy minor-0 image; the engine always writes [`FORMAT_MINOR`]).
+pub fn encode_segment_header_minor(block: &mut [u8], h: &SegmentHeader, large: bool, minor: u8) {
     let version = if large {
         FORMAT_VERSION_LARGE
     } else {
@@ -736,7 +965,7 @@ pub fn encode_segment_header_versioned(block: &mut [u8], h: &SegmentHeader, larg
     };
     let mut p = Put { buf: hdr, at: 0 };
     p.bytes(&SEGMENT_MAGIC.to_le_bytes());
-    p.bytes(&[version, FORMAT_MINOR]);
+    p.bytes(&[version, minor]);
     p.bytes(&SEGMENT_HEADER_LEN_U16.to_le_bytes());
     p.bytes(&h.epoch.to_le_bytes());
     p.bytes(&h.slot.to_le_bytes());
@@ -780,6 +1009,14 @@ pub fn decode_segment_header(block: &[u8]) -> Option<SegmentHeader> {
         segment_len: le_u64(b, 40),
     };
     (h.epoch >= 1 && h.base_seq >= 1 && h.base_index >= 1).then_some(h)
+}
+
+/// The [`FORMAT_MINOR`] byte of a segment header block (meaningful only for a header that
+/// [`decode_segment_header`] accepts).
+#[must_use]
+#[inline]
+pub fn segment_header_minor(block: &[u8]) -> u8 {
+    block.get(5).copied().unwrap_or(0)
 }
 
 /// What block 0 of a segment holds.
