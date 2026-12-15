@@ -4676,6 +4676,9 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Scheduler<C> {
         else {
             return Ok(RunStats::default());
         };
+        if let Some(i) = &gates.lease_sync {
+            let _ = i.wait_for_sync().await;
+        }
         // Seed the full listed state before the first cycle: every bound pod
         // is accounted before any pending pod is considered.
         if let Some(v) = &volume_inf {
