@@ -307,6 +307,9 @@ struct State {
     /// unstaged or gone from the node.
     expanded: BTreeMap<UniqueVolumeName, i64>,
     population: Population,
+    /// Journal changes overlapping a reconstruction pass. A cancelled
+    /// scan drops its collection without leaving a growing change log.
+    scanning: std::sync::Weak<Mutex<BTreeSet<UniqueVolumeName>>>,
     /// Volumes the last successful node status update reported in use
     /// ([`VolumeManager::mark_volumes_reported_in_use`], upstream
     /// `MarkVolumesAsReportedInUse`): an attachable volume is staged only
@@ -897,6 +900,12 @@ fn may_release(st: &State, pod: &PodUid, reconstructed: bool) -> bool {
 
 /// Marks the transitional ASW state for `op`.
 fn begin(st: &mut State, key: &UniqueVolumeName, op: &Op) {
+    if let Some(changes) = st.scanning.upgrade() {
+        changes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone());
+    }
     match op {
         Op::Capabilities { .. } | Op::Restore { .. } => {}
         Op::Stage { spec, verify, .. } => {
@@ -2447,6 +2456,32 @@ fn not_reported(key: &UniqueVolumeName) -> Error {
     )
 }
 
+fn merge_recovered(v: &mut ActualVolume, vol: &ActualVolume) {
+    // An earlier pass may have read only the pod side.
+    // Keep live target state, and never replace a stage
+    // that a running actor already owns.
+    if vol.foreign.is_some() {
+        v.foreign.clone_from(&vol.foreign);
+        v.last_error.clone_from(&vol.foreign);
+    }
+    if v.global == GlobalMountState::NotStaged && vol.global != GlobalMountState::NotStaged {
+        v.global = vol.global;
+        v.stage_required = vol.stage_required;
+        v.stage_mounted = vol.stage_mounted;
+        v.stage_root.clone_from(&vol.stage_root);
+        v.stage_pv.clone_from(&vol.stage_pv);
+        v.stage_dispatched = vol.stage_dispatched;
+        v.unrecorded.clone_from(&vol.unrecorded);
+        v.foreign_root = vol.foreign_root;
+        v.unowned_confirmed = false;
+    }
+    v.reconstructed |= vol.reconstructed;
+    v.mount_proven |= vol.mount_proven;
+    for (pod, m) in vol.publications() {
+        v.adopt(pod.clone(), m.clone());
+    }
+}
+
 /// The operator hint of an incomplete reconstruction pass (rc17 audit2
 /// r10 (A)): its first failed path.
 fn scan_hint(report: &ReconstructionReport) -> Option<String> {
@@ -3951,12 +3986,33 @@ impl<B: VolumeBackend> VolumeManager<B> {
     /// Mount table read failures.
     pub async fn reconstruct(&self) -> Result<ReconstructionReport> {
         let s = Arc::clone(&self.shared);
-        let (asw, report) = blocking(move || {
+        let changes = {
+            let mut st = self.shared.lock();
+            if st.scanning.upgrade().is_some() {
+                return Err(Error::new(
+                    ErrorKind::Io,
+                    "reconstruction already in progress",
+                ));
+            }
+            let changes = Arc::new(Mutex::new(st.exclusive.clone()));
+            st.scanning = Arc::downgrade(&changes);
+            changes
+        };
+        let (asw, mut report) = blocking(move || {
             let mounts = s.snapshot_mounts()?;
             Ok(reconstruct(&s.root, &s.paths, &mounts))
         })
         .await?;
         let mut st = self.shared.lock();
+        st.scanning = std::sync::Weak::new();
+        let busy = changes.lock().unwrap_or_else(PoisonError::into_inner);
+        // RC16FC-05-R10-03: never revive evidence predating an overlapping
+        // operation. Retry the scan and retain the stored in-use report.
+        if let Some((key, _)) = asw.iter().find(|(k, _)| busy.contains(*k)) {
+            report
+                .errors
+                .push(format!("{} changed during reconstruction", key.as_str()));
+        }
         st.population = Population::Pending;
         st.scanned = true;
         st.scan_hint = scan_hint(&report);
@@ -3990,14 +4046,15 @@ impl<B: VolumeBackend> VolumeManager<B> {
         }
         let keys: Vec<UniqueVolumeName> = asw.iter().map(|(k, _)| k.clone()).collect();
         for (key, vol) in asw.iter() {
+            if busy.contains(key) {
+                continue;
+            }
             match st.asw.volume_mut(key) {
                 None => *st.asw.entry(key, vol.plugin, vol.csi.clone()) = vol.clone(),
                 // A repeated pass (an earlier one was incomplete, rc17 audit2
                 // r10 (A)) adds what it found, never replacing anything.
                 Some(v) => {
-                    for (pod, m) in vol.publications() {
-                        v.adopt(pod.clone(), m.clone());
-                    }
+                    merge_recovered(v, vol);
                 }
             }
         }

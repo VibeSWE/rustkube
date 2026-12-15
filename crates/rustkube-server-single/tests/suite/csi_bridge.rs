@@ -4286,3 +4286,47 @@ async fn csi_bridge_r11_a_stage_without_a_publication_waits_for_a_complete_scan(
     host.shutdown();
     b.stop().await;
 }
+
+/// RC16FC-05-R10-10. A healthy host with an unreadable external record
+/// keeps it through teardown and retries the driver after repair.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_r12_10_malformed_external_journal_survives_teardown() {
+    let b = Box::pin(Bridge::start()).await;
+    let plugin = b.install_with_caps(PUB, Vec::new()).await;
+    b.bind("bad", "pv-bad", PUB, "h-bad", |_| {}).await;
+    let p = b.create_pod(pod("bad-a", NODE, "bad", false)).await;
+    let c = b.planned_csi(&p).await;
+    let uid = p.metadata.uid.clone();
+    let target = Bridge::publish_direct(&b.node_csi, &uid, &c).await.unwrap();
+    b.node_csi.shutdown();
+    delete_pod_now(&b, "bad-a").await;
+    let file = target.parent().unwrap().join("vol_data.json");
+    let bytes = std::fs::read(&file).unwrap();
+    std::fs::write(&file, b"{bad").unwrap();
+    let h = Arc::new(start_node_csi(
+        &b.handle,
+        &b.data,
+        b.node_csi.driver().clone(),
+        &b.mounts,
+    ));
+    let (host, u) = (Arc::clone(&h), uid.clone());
+    let result = tokio::task::spawn_blocking(move || host.unpublish(&u))
+        .await
+        .unwrap();
+    assert!(
+        result.is_err() && std::fs::read(&file).ok().as_deref() == Some(b"{bad".as_slice()),
+        "teardown acknowledged or erased an unreadable journal"
+    );
+    assert_eq!(called(&plugin.mock, "NodeUnpublishVolume", "h-bad"), 0);
+    std::fs::write(&file, bytes).unwrap();
+    let host = &h;
+    eventually("repaired publication recovered", move || async move {
+        host.volumes_in_use_synced().ok()
+    })
+    .await;
+    Bridge::unpublish_direct(&h, &uid).await;
+    assert_eq!(called(&plugin.mock, "NodeUnpublishVolume", "h-bad"), 1);
+    assert!(!file.exists());
+    h.shutdown();
+    b.stop().await;
+}

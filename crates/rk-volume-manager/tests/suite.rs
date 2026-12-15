@@ -7935,3 +7935,46 @@ async fn r10_a_republish_of_an_attachable_volume_never_waits_on_the_report_gate(
     .await;
     assert_eq!(d.call_count(NODE_STAGE_VOLUME), 1);
 }
+
+/// RC16FC-05-R10-03. The same actor first discovers the publication,
+/// then the global journal. The second pass must retain both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r12_03_repaired_global_journal_joins_the_recovered_publication() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    let d = driver("rescan.csi", true, &mounts);
+    let p = uid("a");
+    let first = manager(&root, in_process(&[&d]), &mounts);
+    first
+        .add_pod(&pod("a").with_volume("data", pv("rescan.csi", "h")))
+        .unwrap();
+    first.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    let dir = first.paths().csi_global_dir("rescan.csi", "h");
+    drop(first);
+    let file = dir.join("vol_data.json");
+    let bytes = std::fs::read(&file).unwrap();
+    std::fs::write(&file, b"{bad").unwrap();
+    let mgr = manager(&root, in_process(&[&d]), &mounts);
+    assert_eq!(mgr.reconstruct().await.unwrap().published, 1);
+    assert!(mgr.reconstruction_synced().is_err());
+    std::fs::write(&file, bytes).unwrap();
+    assert_eq!(mgr.reconstruct().await.unwrap().staged, 1);
+    mgr.reconstruction_synced().unwrap();
+    mgr.remove_pod(&p);
+    assert!(mgr.wait_for_pod_volumes_torn_down(&p, T).await);
+    let key = UniqueVolumeName::csi("rescan.csi", "h");
+    assert!(
+        mgr.csi_volumes_in_use().contains(&key.as_str().to_owned()),
+        "clean rescan forgot the stage after unpublish"
+    );
+    assert!(
+        mgr.csi_holders()
+            .contains_key(&("rescan.csi".into(), "h".into()))
+    );
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 0);
+    assert_eq!(mgr.confirm_unowned_stages(&none()).len(), 1);
+    wait_volume_gone(&mgr, &key).await;
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 1);
+    assert!(d.staged().is_empty());
+}
