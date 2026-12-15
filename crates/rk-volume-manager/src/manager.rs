@@ -883,6 +883,17 @@ fn begin(st: &mut State, key: &UniqueVolumeName, op: &Op) {
 
 /// Records the outcome of `op`.
 fn complete(st: &mut State, key: &UniqueVolumeName, op: &Op, result: &Result<Outcome>) {
+    complete_entry(st, key, op, result);
+    let Some(v) = st.asw.volume_mut(key) else {
+        return;
+    };
+    complete_volume(v, op, result);
+    record_result(v, op, result);
+}
+
+/// The parts of an outcome that create or settle an entry before it is
+/// looked up: a capability probe and a settled unrecorded stage.
+fn complete_entry(st: &mut State, key: &UniqueVolumeName, op: &Op, result: &Result<Outcome>) {
     if let Op::Capabilities { driver } = op {
         // Always materialize the entry so a failed probe (e.g. driver not yet
         // registered) is visible through `last_error` / `failures`.
@@ -908,9 +919,10 @@ fn complete(st: &mut State, key: &UniqueVolumeName, op: &Op, result: &Result<Out
             crate::paths::sha256_hex(csi.volume_handle.as_bytes()),
         ));
     }
-    let Some(v) = st.asw.volume_mut(key) else {
-        return;
-    };
+}
+
+/// Applies an outcome to its volume's actual state.
+fn complete_volume(v: &mut ActualVolume, op: &Op, result: &Result<Outcome>) {
     match (op, result) {
         // Confirmed loss: re-staged as a first stage.
         (Op::Stage { verify: true, .. }, Ok(Outcome::StageLost)) => demote_stage(v),
@@ -1014,6 +1026,10 @@ fn complete(st: &mut State, key: &UniqueVolumeName, op: &Op, result: &Result<Out
         }
         _ => {}
     }
+}
+
+/// Records an outcome's error (or clears it) and its failure count.
+fn record_result(v: &mut ActualVolume, op: &Op, result: &Result<Outcome>) {
     match result {
         Ok(_) => {
             v.failures = 0;

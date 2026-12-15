@@ -2125,9 +2125,20 @@ mod tests {
             "volume stays in volumes_in_use while unstage is still in flight"
         );
         teardown.await.expect("join").expect("teardown");
+        // rc17 audit2 r9 R9-1: the pod's removal completes after its own
+        // unpublish; the stage (keyed on itself) leaves volumes_in_use only
+        // once NodeUnstageVolume and its cleanup completed.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !mgr.volumes_in_use().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "volume leaves volumes_in_use once unpublish + unstage complete"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         assert!(
-            mgr.volumes_in_use().is_empty(),
-            "volume leaves volumes_in_use once unpublish + unstage complete"
+            driver.call_count(rk_csi_node::csi::NODE_UNSTAGE_VOLUME) >= 1,
+            "the stage left volumes_in_use only through NodeUnstageVolume"
         );
         csi.shutdown();
     }
