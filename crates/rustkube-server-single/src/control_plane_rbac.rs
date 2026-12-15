@@ -16,7 +16,10 @@
 
 use std::collections::BTreeMap;
 
-use rk_api_rbac::{ClusterRole, ClusterRoleBinding, Role, RoleBinding};
+pub use rk_api_rbac::{
+    AggregationRule, ClusterRole, ClusterRoleBinding, PolicyRule, Role, RoleBinding, RoleRef,
+    Subject,
+};
 use rk_authz::bootstrap as rbac_bootstrap;
 
 use crate::authz;

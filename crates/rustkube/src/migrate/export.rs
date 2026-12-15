@@ -179,6 +179,15 @@ pub struct ExportReport {
     pub converted_hpas: Vec<String>,
     /// Node-local PVs exported as `Retain` `hostPath` of type `Directory` (RC16FA-11).
     pub converted_local_pvs: Vec<ConvertedLocalPv>,
+    /// ROLLBACK-RBAC-RESIDUE: whether the source carries a complete import
+    /// baseline (without one, RBAC is decided against an empty baseline).
+    pub import_baseline: bool,
+    /// RBAC objects (and the trust ConfigMap) exported as their
+    /// import-baseline bytes instead of RustKube's version.
+    pub rbac_restored: Vec<String>,
+    /// Objects named like a RustKube control-plane grant but without its
+    /// bootstrap label: kept as an administrator's object.
+    pub rbac_kept_unlabelled: Vec<String>,
     /// K3s `/bootstrap/...` keys copied from an optional pre-cutover snapshot.
     pub k3s_bootstrap_keys: u64,
     /// Secrets decrypted from RustKube KMS.
@@ -385,6 +394,8 @@ struct ExportPlanner<'p> {
     lease_base: i64,
     /// RC16FA-11: the source's adoption records by PV name.
     adopted: BTreeMap<String, Result<super::adopted_pv::AdoptedPvRecord, String>>,
+    /// ROLLBACK-RBAC-RESIDUE: the import baseline and RustKube's own RBAC.
+    rbac: super::export_rbac::RbacRollback,
     report: ExportReport,
 }
 
@@ -692,6 +703,9 @@ impl ExportPlanner<'_> {
         ns: &str,
         name: &str,
     ) -> Option<Vec<u8>> {
+        if super::import_baseline::is_baselined(def.id, key) {
+            return self.rbac_value(kv, key, def, ns, name);
+        }
         Some(match def.id {
             ResourceId::Secrets => self.process_secret(kv, key, ns, name)?,
             ResourceId::ClusterTrustBundles => match export_ctb(&kv.value) {
@@ -766,20 +780,66 @@ impl ExportPlanner<'_> {
             // out either: bootstrap only creates it when absent, so a restored
             // copy (with its UID, finalizers and owner references) is kept on
             // a later return to RustKube.
-            _ => match decode_builtin(def.id, &kv.value) {
-                Ok(d) => {
-                    if let Err(e) = check_meta(&d.meta, ns, name) {
-                        self.reject(key, e, false);
-                        return None;
-                    }
-                    d.value
-                }
-                Err(e) => {
+            _ => self.as_stored(def.id, &kv.value, key, ns, name)?,
+        })
+    }
+
+    /// A built-in value exported as stored (re-encoded for the target).
+    fn as_stored(
+        &mut self,
+        id: ResourceId,
+        raw: &[u8],
+        key: &str,
+        ns: &str,
+        name: &str,
+    ) -> Option<Vec<u8>> {
+        match decode_builtin(id, raw) {
+            Ok(d) => {
+                if let Err(e) = check_meta(&d.meta, ns, name) {
                     self.reject(key, e, false);
                     return None;
                 }
-            },
-        })
+                Some(d.value)
+            }
+            Err(e) => {
+                self.reject(key, e, false);
+                None
+            }
+        }
+    }
+
+    /// ROLLBACK-RBAC-RESIDUE: an RBAC object or the trust ConfigMap (see
+    /// [`super::export_rbac`]).
+    fn rbac_value(
+        &mut self,
+        kv: &ExportKv,
+        key: &str,
+        def: &ResourceDef,
+        ns: &str,
+        name: &str,
+    ) -> Option<Vec<u8>> {
+        use super::export_rbac::Decision;
+        match self.rbac.decide(def.id, key, ns, name, &kv.value) {
+            Decision::Live => self.as_stored(def.id, &kv.value, key, ns, name),
+            Decision::KeepUnlabelled => {
+                self.report.rbac_kept_unlabelled.push(key.to_owned());
+                self.as_stored(def.id, &kv.value, key, ns, name)
+            }
+            Decision::Baseline => {
+                let base = self.rbac.baseline_value(key).unwrap_or_default().to_vec();
+                let out = self.as_stored(def.id, &base, key, ns, name)?;
+                self.report.rbac_restored.push(key.to_owned());
+                Some(out)
+            }
+            Decision::Drop(reason) => {
+                self.skip(key, reason);
+                None
+            }
+            Decision::Refuse(reason) => {
+                self.reject(key, reason, true);
+                None
+            }
+        }
     }
 
     fn process_builtin(&mut self, kv: &ExportKv, key: &str, def: &ResourceDef) {
@@ -875,6 +935,12 @@ pub fn plan_export(
         .sha256
         .first_chunk::<8>()
         .map_or(0, |b| i64::from_be_bytes(*b));
+    let baseline = super::import_baseline::collect(
+        src.kvs
+            .iter()
+            .map(|kv| (kv.key.as_slice(), kv.value.as_slice())),
+    );
+    let has_baseline = baseline.is_some();
     let mut p = ExportPlanner {
         secret_policy,
         crds: BTreeMap::new(),
@@ -887,6 +953,7 @@ pub fn plan_export(
                 .iter()
                 .map(|kv| (kv.key.as_slice(), kv.value.as_slice())),
         ),
+        rbac: super::export_rbac::RbacRollback::new(baseline.unwrap_or_default()),
         report: ExportReport {
             source_rksnap_sha256: rk_raft_store_snapshot::hex(&src.sha256),
             source_keys: u64::try_from(src.kvs.len()).unwrap_or(u64::MAX),
@@ -894,6 +961,7 @@ pub fn plan_export(
             source_compacted_rev: src.compacted_rev,
             secrets_encryption_mode: mode_name,
             secrets_expected_prefix: expected_prefix,
+            import_baseline: has_baseline,
             ..ExportReport::default()
         },
     };
