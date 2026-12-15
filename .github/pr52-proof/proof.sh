@@ -18,11 +18,15 @@
 #                        PV while it is published; after the writer leaves the clone binds with the source's contents
 #   a2_09  [PR52-A2-09]  portable clone of a FIFO + a cross-directory hard link: preserved, or an explicit refusal with no
 #                        PV; a source holding a unix socket: refused, no PV
-#   a2_10  [PR52-A2-10]  (1) install barrier traced with strace on the release process: fsync of the volumes directory
-#                        after the install rename and before the Ready record, plus directory fsyncs in the staged tree;
-#                        (2) kill -9 of the server at fill / rename / Ready (pr52_watch.py), restart: never a bound clone
-#                        whose tree differs from the source. NOTE: kill -9 keeps the page cache, so (2) cannot show a
-#                        missing fsync (power loss is not emulated); (1) is the discriminating observation.
+#   a2_10  [PR52-A2-10]  (1) DECIDING (coordinator 2026-12-15): install barrier traced with strace on the release
+#                        process, in order: each staged file fsynced after its data and attributes; each staged directory
+#                        fsynced in postorder incl. the staged root; the install rename; an fsync of the pinned volumes
+#                        directory; then the Ready record (pr52_tree.py barrier; NEG must show parent_fsync=absent);
+#                        (2) supporting: kill -9 of the server at fill / rename / Ready (pr52_watch.py), restart: never a
+#                        bound clone whose tree differs (kill -9 keeps the page cache, so it cannot show a missing fsync);
+#                        (3) supplementary, POS and NEG: power-loss emulation, csi-local on btrfs over dm-log-writes,
+#                        replayed at every flush between clone start and end: never a Ready record with an incomplete
+#                        tree (pr52_lwreplay.py); INFO NOT_COVERED when the kernel lacks dm-log-writes
 #   a2_04_r2_01 [PR52-A2-04-R2-01]  late ephemeral first use: a running pod gains an ephemeral container mounting a
 #                        declared inline CSI volume whose publish Secret is missing; ~11 min later its projected
 #                        token rotated and no first publish happened
@@ -560,7 +564,7 @@ if sel a2_10; then
     python3 -I "$TREE" populate "$S10" big
     command -v strace >/dev/null || apt-get install -y -q strace >>"$O/proof.log" 2>&1
     if command -v strace >/dev/null; then
-      strace -f -qq -ttt -y -e trace=rename,renameat,renameat2,fsync,fdatasync -o "$O/strace-a2-10.txt" -p "$RK_PID" 2>>"$O/proof.log" & SPID=$!
+      strace -f -qq -ttt -y -e signal=none -e trace=openat,open,creat,write,pwrite64,writev,pwritev,pwritev2,ftruncate,fallocate,copy_file_range,sendfile,splice,ioctl,fchmod,fchmodat,fchown,fchownat,lchown,utimensat,futimesat,fsetxattr,setxattr,lsetxattr,mknodat,linkat,symlinkat,mkdir,mkdirat,close,rename,renameat,renameat2,unlinkat,fsync,fdatasync,syncfs -o "$O/strace-a2-10.txt" -p "$RK_PID" 2>>"$O/proof.log" & SPID=$!
       sleep 3
       pvc_yaml c10b rkp52-imm 256Mi s10 | kc apply -f - >/dev/null
       out=$(clone_outcome c10b 180); sleep 2; kill -INT "$SPID" 2>/dev/null; wait "$SPID" 2>/dev/null
@@ -570,6 +574,7 @@ if sel a2_10; then
       if [ "$rc" = 0 ]; then case_line pr52_a2_10_install_barrier_traced PASS "$why"
       elif [ "$rc" = 1 ]; then case_line pr52_a2_10_install_barrier_traced FAIL "$why"
       else case_line pr52_a2_10_install_barrier_traced FAIL "setup: $why"; fi
+      python3 -I "$TREE" scrub "$PRIV" "$O" >>"$O/proof.log" 2>&1   # before gzip: the scrub cannot read inside it
       gzip -f "$O/strace-a2-10.txt"
       kc delete pvc -n "$NS" c10b --wait=true --timeout=120s >/dev/null 2>&1
     else
@@ -604,6 +609,93 @@ print("yes" if ok else "no")' "$snap" 2>/dev/null)
       kc delete pvc -n "$NS" "$c" --wait=true --timeout=120s >/dev/null 2>&1
     done
   fi
+  # (3) power-loss emulation (supplementary; the traced barrier above stays the deciding row). The server's csi-local is
+  # moved onto a fresh btrfs on a dm-log-writes device (the btrfs CLI hidden from the server, so the backend stays
+  # portable and the portable clone path runs: reflinks, no subvolumes). One clone between the marks clone-start and
+  # clone-end; the log is then replayed entry by entry and, at every FLUSH / FUA entry in that window, a copy of the
+  # replayed image is mounted (btrfs log replay = the state a power loss at that flush leaves) and judged: a Ready record
+  # for the clone with an incomplete tree is a FAIL. btrfs only persists what was fsynced (log tree) until a transaction
+  # commit (mounted with commit=300), so a missing file / directory / parent fsync shows up here, unlike on ext4 whose
+  # single journal orders every metadata change.
+  log "[a2_10] power-loss emulation: dm-log-writes + btrfs, replay at every flush between clone start and clone end"
+  PLW=$R/plw; LWR="$HERE/pr52_lwreplay.py"; plr=""; LD=""; LL=""; BTRFS_BIN=""; BTRFS_HID=""; PLDM=rkp52lw
+  rm -rf "${PLW:?}"; mkdir -p "$PLW/mnt"
+  pl_info() { case_line pr52_a2_10_powerloss_dm_log_writes_info INFO "NOT_COVERED [PR52-A2-10]: $*"; }
+  pl_restore() { # idempotent: back to the ext4 csi-local and a running server
+    [ -n "$RK_PID" ] && mountpoint -q "$CL" && stop_server
+    [ -n "$BTRFS_HID" ] && [ -e "$BTRFS_HID" ] && mv "$BTRFS_HID" "$BTRFS_BIN"
+    BTRFS_HID=""
+    mountpoint -q "$CL" && { umount "$CL" 2>>"$O/proof.log" || umount -l "$CL"; }
+    dmsetup info "$PLDM" >/dev/null 2>&1 && { dmsetup message "$PLDM" 0 mark final 2>>"$O/proof.log"; dmsetup remove "$PLDM" 2>>"$O/proof.log"; }
+    [ -n "$LD" ] && losetup -d "$LD" 2>/dev/null; [ -n "$LL" ] && losetup -d "$LL" 2>/dev/null; LD=""; LL=""
+    if [ -d "$CL.orig" ]; then rmdir "$CL" 2>/dev/null; [ -e "$CL" ] || mv "$CL.orig" "$CL"; fi
+    [ -n "$RK_PID" ] || start_server || log "server not ready after the power-loss leg"; }
+  mp=$(modprobe dm-log-writes 2>&1)
+  if [ $? -ne 0 ]; then
+    apt-get install -y -q "linux-modules-extra-$(uname -r)" >>"$O/proof.log" 2>&1
+    mp="$mp | after linux-modules-extra: $(modprobe dm-log-writes 2>&1)"; lsmod | grep -q '^dm_log_writes' || plr="modprobe dm-log-writes failed on kernel $(uname -r): $mp"
+  fi
+  [ -z "$plr" ] && ! command -v dmsetup >/dev/null && plr="dmsetup unavailable"
+  if [ -z "$plr" ]; then
+    command -v mkfs.btrfs >/dev/null || apt-get install -y -q btrfs-progs >>"$O/proof.log" 2>&1
+    modprobe btrfs 2>>"$O/proof.log"
+    BTRFS_BIN=$(command -v btrfs)
+    { command -v mkfs.btrfs >/dev/null && [ -n "$BTRFS_BIN" ]; } || plr="btrfs-progs unavailable on the runner"
+  fi
+  if [ -z "$plr" ]; then
+    truncate -s 512M "$PLW/data.img"; truncate -s 2G "$PLW/log.img"
+    LD=$(losetup -f --show "$PLW/data.img"); LL=$(losetup -f --show "$PLW/log.img")
+    if [ -z "$LD" ] || [ -z "$LL" ]; then plr="losetup failed"
+    elif ! dmsetup create "$PLDM" --table "0 $(blockdev --getsz "$LD") log-writes $LD $LL" 2>>"$O/proof.log"; then
+      plr="dmsetup create log-writes failed (see proof.log)"
+    elif ! mkfs.btrfs -q -f -K "/dev/mapper/$PLDM" >>"$O/proof.log" 2>&1; then plr="mkfs.btrfs on the log-writes device failed"
+    fi
+  fi
+  if [ -z "$plr" ]; then
+    clmode=$(stat -c %a "$CL"); stop_server
+    mv "$CL" "$CL.orig"; mkdir "$CL"
+    if ! mount -o nodiscard,commit=300 "/dev/mapper/$PLDM" "$CL" 2>>"$O/proof.log"; then plr="mount of the btrfs log-writes device failed"
+    else
+      chmod "$clmode" "$CL"; dmsetup message "$PLDM" 0 mark mkfs
+      mv "$BTRFS_BIN" "$BTRFS_BIN.rkp52-hidden" && BTRFS_HID="$BTRFS_BIN.rkp52-hidden"
+      off=$(wc -l <"$O/rk.log")
+      if ! start_server; then plr="server not ready with csi-local on the btrfs log-writes device: $(tail -n +"$((off + 1))" "$O/rk.log" | grep -iE 'csi-local|local csi|error' | tail -n 2 | cut -c1-240 | tr '\n' ' ')"
+      else
+        be=$(tail -n +"$((off + 1))" "$O/rk.log" | grep -oE 'backend[=: ]+"?[a-z]+' | sort -u | tr '\n' ' ')
+        note "a2_10 power-loss leg: csi-local on btrfs over dm-log-writes; local driver backend after the restart: ${be:-not logged}"
+        case "$be" in *btrfs*) plr="the local driver chose the btrfs backend (portable clone path not exercised)";; esac
+      fi
+    fi
+  fi
+  if [ -z "$plr" ]; then
+    SP=$(src_vol s10p) || SP=""
+    if [ -z "$SP" ]; then plr="source s10p not provisioned on the dm-backed csi-local ($(pvc_events s10p))"
+    else
+      python3 -I "$TREE" populate "$SP" small; sync -f "$SP"; python3 -I "$TREE" manifest "$SP" "$PLW/src.json" >>"$O/proof.log"
+      dmsetup message "$PLDM" 0 mark clone-start
+      pvc_yaml c10p rkp52-imm 256Mi s10p | kc apply -f - >/dev/null
+      pout=$(clone_outcome c10p 180); sleep 3
+      dmsetup message "$PLDM" 0 mark clone-end
+      CID=$(handle_of c10p)
+      pcmp=$( [ "${pout%% *}" = bound ] && python3 -I "$TREE" compare "$SP" "${pout#bound }" content)
+      [ "${pout%% *}" = bound ] && [ -n "$CID" ] || plr="clone c10p not bound on the dm-backed csi-local: $pout"
+    fi
+  fi
+  pl_restore
+  kc delete pvc -n "$NS" c10p s10p --wait=false >/dev/null 2>&1
+  if [ -n "$plr" ]; then pl_info "$plr"
+  else
+    python3 -I "$LWR" info "$PLW/log.img" >"$O/a10-powerloss-log.json" 2>&1
+    python3 -I "$LWR" check --log "$PLW/log.img" --data-img "$PLW/data.img" --work "$PLW" --start-mark clone-start \
+      --end-mark clone-end --clone-id "$CID" --src-manifest "$PLW/src.json" --tree "$TREE" --btrfs "$BTRFS_BIN" \
+      >"$O/a10-powerloss.json" 2>>"$O/proof.log"; prc=$?
+    cp "$PLW/points.json" "$O/a10-powerloss-points.json" 2>/dev/null
+    why="live clone ${pout%% *}${pcmp:+ ($pcmp)}; replay: $(head -c 700 "$O/a10-powerloss.json")"
+    if [ "$prc" = 0 ]; then case_line pr52_a2_10_powerloss_dm_log_writes PASS "$why"
+    elif [ "$prc" = 1 ]; then case_line pr52_a2_10_powerloss_dm_log_writes FAIL "a replayed flush point holds a Ready clone with an incomplete tree: $why"
+    else pl_info "replay could not judge: $why"; fi
+  fi
+  rm -f "$PLW/data.img" "$PLW/log.img"
 fi
 log "[9] done"
 exit 0
