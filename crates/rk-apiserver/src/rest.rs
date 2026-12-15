@@ -1705,7 +1705,9 @@ where
             Ok((info, query_err)) => {
                 // `filters/request_deadline.go:69-79`: a malformed
                 // `timeout` stops the request before dispatch.
-                match crate::request_deadline::Bound::of(&info).start(info.query.timeout) {
+                match crate::request_deadline::Bound::of(&info)
+                    .and_then(|b| b.start(info.query.timeout))
+                {
                     Err(e) => Err(e),
                     Ok(bound) => {
                         self.serve_routed(&info, query_err, raw_method, req, pre_authorized, bound)

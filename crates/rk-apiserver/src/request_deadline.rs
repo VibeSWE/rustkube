@@ -119,24 +119,23 @@ pub(crate) struct Started {
 }
 
 impl Bound {
-    /// `filters/longrunning.go:28-41` with the kube-apiserver sets.
-    pub(crate) fn of(info: &RequestInfo<'_>) -> Self {
-        let long = matches!(info.verb, Verb::Watch | Verb::Proxy)
-            || (info.is_resource_request()
-                && matches!(
-                    info.subresource,
-                    "attach" | "exec" | "proxy" | "log" | "portforward"
-                ))
-            || (!info.is_resource_request() && info.path.starts_with("/debug/pprof/"));
-        if long {
-            return Self::LongRunning;
+    /// Classify before reading the timeout. A deferred option error
+    /// cannot replace an invalid first timeout with the default budget.
+    pub(crate) fn of(info: &RequestInfo<'_>) -> ApiResult<Self> {
+        if info.is_long_running() {
+            return Ok(Self::LongRunning);
+        }
+        if info.query.timeout_invalid_utf8() {
+            return Err(ApiError::bad_request(
+                "invalid timeout specified in the request URL - query value is not valid UTF-8",
+            ));
         }
         let (finisher, upper) = match info.verb {
             Verb::Create | Verb::Update | Verb::Patch | Verb::Delete => (true, true),
             Verb::DeleteCollection => (true, false),
             _ => (false, false),
         };
-        Self::Deadline { finisher, upper }
+        Ok(Self::Deadline { finisher, upper })
     }
 
     /// The deadline of a request entering its handler now with `timeout`
@@ -209,7 +208,7 @@ impl Received {
             &mut scratch,
         );
         let (bound, timeout) = match parsed {
-            Ok((info, _)) => (Bound::of(&info), info.query.timeout),
+            Ok((info, _)) => (Bound::of(&info)?, info.query.timeout),
             // An unroutable target is refused by the handler: bounded like
             // any ordinary request meanwhile.
             Err(_) => (

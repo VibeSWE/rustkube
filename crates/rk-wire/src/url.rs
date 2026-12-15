@@ -311,6 +311,7 @@ const F_FIELD_VALIDATION_SET: u16 = 1 << 12;
 /// `gracePeriodSeconds` was given: every `i64` is a valid period
 /// (`i64::MIN` included), so presence is not a sentinel value.
 const F_GRACE_SET: u16 = 1 << 13;
+const F_TIMEOUT_INVALID_UTF8: u16 = 1 << 14;
 
 /// Structured query parameters (`metav1.ListOptions` + write/delete/table
 /// options). String values borrow from the query or its decode buffer; an
@@ -327,7 +328,8 @@ pub struct QueryOptions<'a> {
     pub field_selector: &'a str,
     /// `fieldManager`.
     pub field_manager: &'a str,
-    /// `timeout` (Go duration string for non-watch requests).
+    /// Decoded `timeout`. In the lenient view also check
+    /// [`Self::timeout_invalid_utf8`] before interpreting an empty value.
     pub timeout: &'a str,
     /// `uid` (`metav1.DeleteOptions` precondition query parameter, upstream
     /// `staging/src/k8s.io/apimachinery/pkg/apis/meta/v1/conversion.go:325-328`).
@@ -385,6 +387,13 @@ impl Default for QueryOptions<'_> {
 }
 
 impl QueryOptions<'_> {
+    /// The first timeout value had valid URL escaping but contained
+    /// invalid UTF-8. This survives an unrelated option failing first.
+    #[must_use]
+    pub const fn timeout_invalid_utf8(&self) -> bool {
+        self.flag(F_TIMEOUT_INVALID_UTF8)
+    }
+
     const fn flag(&self, f: u16) -> bool {
         self.flags & f != 0
     }
@@ -549,6 +558,19 @@ impl RequestInfo<'_> {
         matches!(self.kind, RequestKind::Resource)
     }
 
+    /// Upstream `filters/longrunning.go` with the kube-apiserver sets.
+    /// These routes bypass the request deadline filter.
+    #[must_use]
+    pub fn is_long_running(&self) -> bool {
+        matches!(self.verb, Verb::Watch | Verb::Proxy)
+            || (self.is_resource_request()
+                && matches!(
+                    self.subresource,
+                    "attach" | "exec" | "proxy" | "log" | "portforward"
+                ))
+            || (!self.is_resource_request() && self.path.starts_with("/debug/pprof/"))
+    }
+
     /// Upstream `RequestInfo.Verb` (`requestinfo.go:132,175`):
     /// * For resource requests: the routed Kubernetes verb (`""` for
     ///   unsupported HTTP methods such as `OPTIONS` or `PROPFIND`).
@@ -708,6 +730,13 @@ fn parse_request_inner<'a>(
         }
     } else {
         scope_for(info.kind, info.verb)
+    };
+    // An exempt handler must still decode its own options (including
+    // timeoutSeconds). A malformed request timeout cannot poison them.
+    let scope = if info.query.timeout_invalid_utf8() && info.is_long_running() {
+        scope & !bit(P_TIMEOUT)
+    } else {
+        scope
     };
     match raw.convert(scope) {
         Ok(q) => {
@@ -1306,8 +1335,10 @@ impl<'a> RawQuery<'a> {
         }
         // The receipt filter reads timeout independently. In particular,
         // DELETE query options can become irrelevant once a body arrives.
-        if let Some(Ok(v)) = self.value(P_TIMEOUT) {
-            q.timeout = v;
+        match self.value(P_TIMEOUT) {
+            Some(Ok(v)) => q.timeout = v,
+            Some(Err(_)) => q.flags |= F_TIMEOUT_INVALID_UTF8,
+            None => {}
         }
         q
     }
@@ -1754,6 +1785,36 @@ mod tests {
         // Leak a scratch per call: tests only.
         let s: &'static mut UrlScratch = Box::leak(Box::default());
         parse_request(m, t, s)
+    }
+
+    #[test]
+    fn first_timeout_decoding_error_is_independent_of_handler_options() {
+        let mut scratch = UrlScratch::new();
+        let (info, err) = parse_request_with_body_lenient(
+            Method::Post,
+            "/api/v1/pods?dryRun=Wrong&time%6fut=%FF&timeout=1s",
+            false,
+            &mut scratch,
+        )
+        .unwrap();
+        assert!(info.query.timeout_invalid_utf8());
+        assert_eq!(err.unwrap().kind(), WireErrorKind::InvalidOptions);
+        let watch = parse_request(
+            Method::Get,
+            "/api/v1/pods?watch=true&timeout=%FF&timeoutSeconds=12",
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(watch.verb, Verb::Watch);
+        assert_eq!(watch.query.timeout_seconds(), Some(12));
+        assert!(
+            parse_request(
+                Method::Get,
+                "/api/v1/pods?watch=true&timeout=%FF&limit=no",
+                &mut scratch
+            )
+            .is_err()
+        );
     }
 
     #[test]
