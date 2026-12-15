@@ -7,8 +7,9 @@
 //!    client cert CN=kube-apiserver-kubelet-client (client CA)
 //!    verifies this endpoint's serving cert against the cluster CA + node IP SAN
 //!    and that its subject is system:node:<this node>
-//!                                 │ authn: X.509 client cert chained to the client CA
-//!                                 │ authz: SubjectAccessReview (nodes/<subresource>, this node)
+//!                                 │ authn: X.509 client cert chained to the client CA,
+//!                                 │        else a bearer token (TokenReview, cached)
+//!                                 │ authz: SubjectAccessReview (nodes/<subresource>, this node, cached)
 //!                                 ▼
 //!  rustkube_server_single::node_kubelet_server (the SAME handlers as the embedded node)
 //! ```
@@ -40,17 +41,19 @@
 //!   static `--kubeconfig` client credential): new handshakes get the new
 //!   pair, established streams keep theirs. Failures retry with backoff; the
 //!   old certificate keeps serving until it expires.
-//! * **Never unauthenticated.** Only an X.509 client certificate chaining to
-//!   the CLIENT CA authenticates (bearer tokens are refused: there is no
-//!   TokenReview here): `--client-ca-file`, else (bootstrap-token mode only)
-//!   `--ca-cert`. A `--bootstrap-kubeconfig` / `--kubeconfig` agent never
+//! * **Never unauthenticated.** An X.509 client certificate chaining to the
+//!   CLIENT CA authenticates: `--client-ca-file`, else (bootstrap-token mode
+//!   only) `--ca-cert`. Otherwise a bearer token does, reviewed by the API
+//!   server (`TokenReview`, upstream `--authentication-token-webhook`,
+//!   KUBELET-TOKEN-AUTHN: [`super::kubelet_webhook`]); a request with neither
+//!   is refused (`401`, upstream's default `anonymous.enabled: false`). A `--bootstrap-kubeconfig` / `--kubeconfig` agent never
 //!   trusts its outbound API-server CA for inbound clients (e.g. K3s signs
 //!   every client with a separate CA): it serves only with BOTH an explicit
 //!   `--kubelet-port` and `--client-ca-file` ([`endpoint_plan`]). Every
 //!   request is then authorized by a `SubjectAccessReview` of the CALLER for
 //!   `nodes/<subresource>` of THIS node (upstream
-//!   `pkg/kubelet/server/auth.go`), created by the node itself. Any SAR
-//!   error or timeout denies.
+//!   `pkg/kubelet/server/auth.go`), created by the node itself and cached
+//!   (allowed 5m, denied 30s). Any review error or timeout refuses.
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -73,7 +76,6 @@ use rk_kubelet::KubeletPodLookup;
 use rk_kubelet_streaming::auth::{
     AuthzAttrs, Credentials, KubeletAuthenticator, KubeletAuthorizer,
 };
-use rk_kubelet_streaming::backend::BoxFuture;
 use rk_kubelet_streaming::{KubeletServer, ReloadableServingCert, ServerHandle, TlsMaterial};
 use rustkube_server_single::node_metrics::UsageMode;
 use rustkube_server_single::{NodeKubeletSources, NodeRuntime, node_kubelet_server};
@@ -83,6 +85,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
+use super::kubelet_webhook::{ApiReviewer, CachedSarAuthorizer, WebhookAuthenticator};
 use super::{
     AgentError, BootstrapSource, CSR_ISSUE_TIMEOUT, CSR_POLL_INTERVAL, CertInfo,
     MAX_CERT_FILE_BYTES, agent_err, blocking, combined_pem, enroll_ctx, hex, open_pki_dir,
@@ -100,8 +103,6 @@ pub const DEFAULT_KUBELET_PORT: u16 = 0;
 pub const SERVING_CERT_FILE: &str = "kubelet-server-current.pem";
 /// A serving certificate reused at startup must stay valid at least this long.
 const SERVING_MIN_REMAINING_SECS: i64 = 60;
-/// Longest one `SubjectAccessReview` may take before the request is denied.
-const SAR_TIMEOUT: Duration = Duration::from_secs(10);
 /// Poll interval once a serving CSR has been pending for
 /// [`CSR_ISSUE_TIMEOUT`] (it is waited on, never re-submitted, until it is
 /// issued, denied, failed or deleted).
@@ -668,28 +669,6 @@ impl KubeletAuthenticator for ClientCertAuthenticator {
     }
 }
 
-/// Authorizes each request by a `SubjectAccessReview` of the caller for
-/// `nodes/<subresource>` of this node, created by the node itself over its
-/// own mTLS client (upstream kubelet `--authorization-mode=Webhook`).
-/// Errors and timeouts deny.
-pub struct SarAuthorizer {
-    client: RemoteClient,
-}
-
-impl core::fmt::Debug for SarAuthorizer {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("SarAuthorizer")
-    }
-}
-
-impl SarAuthorizer {
-    /// Reviews over `client` (the node's own credential).
-    #[must_use]
-    pub const fn new(client: RemoteClient) -> Self {
-        Self { client }
-    }
-}
-
 /// The `SubjectAccessReview` of `identity` performing `attrs`.
 #[must_use]
 pub fn kubelet_sar(identity: &Identity, attrs: &AuthzAttrs<'_>) -> SubjectAccessReview {
@@ -716,32 +695,6 @@ pub fn kubelet_sar(identity: &Identity, attrs: &AuthzAttrs<'_>) -> SubjectAccess
             ..SubjectAccessReviewSpec::default()
         },
         ..SubjectAccessReview::default()
-    }
-}
-
-impl KubeletAuthorizer for SarAuthorizer {
-    fn authorize(&self, _identity: &Identity, _attrs: &AuthzAttrs<'_>) -> bool {
-        // Only the async path can ask the API server; never allow blindly.
-        false
-    }
-
-    fn authorize_async<'a>(
-        &'a self,
-        identity: &'a Identity,
-        attrs: AuthzAttrs<'a>,
-    ) -> BoxFuture<'a, bool> {
-        Box::pin(async move {
-            let (ctx, sar, opts) = (
-                enroll_ctx(),
-                Kube::new(kubelet_sar(identity, &attrs)),
-                CreateOptions::default(),
-            );
-            let review = self.client.create_typed(&ctx, &sar, &opts);
-            match tokio::time::timeout(SAR_TIMEOUT, review).await {
-                Ok(Ok(reply)) => reply.0.status.allowed && !reply.0.status.denied,
-                _ => false,
-            }
-        })
     }
 }
 
@@ -869,7 +822,8 @@ pub(super) fn spawn(
 }
 
 /// The endpoint server presenting `pair` (rotatable), trusting exactly the
-/// client CA for client certificates, authorizing through SAR.
+/// client CA for client certificates, reviewing bearer tokens (TokenReview)
+/// and authorizing (SubjectAccessReview) through the API server, cached.
 fn build_server(
     p: &EndpointParams,
     pair: &ServingPair,
@@ -878,9 +832,12 @@ fn build_server(
         ReloadableServingCert::new(pair.chain.clone(), pair.key())
             .map_err(|e| agent_err(format!("serving certificate: {e}")))?,
     );
-    let authn: Arc<dyn KubeletAuthenticator> =
-        Arc::new(ClientCertAuthenticator::new(&p.client_ca)?);
-    let authz: Arc<dyn KubeletAuthorizer> = Arc::new(SarAuthorizer::new(p.client.clone()));
+    let reviewer = ApiReviewer(p.client.clone());
+    let authn: Arc<dyn KubeletAuthenticator> = Arc::new(WebhookAuthenticator::new(
+        ClientCertAuthenticator::new(&p.client_ca)?,
+        reviewer.clone(),
+    )?);
+    let authz: Arc<dyn KubeletAuthorizer> = Arc::new(CachedSarAuthorizer::new(reviewer));
     let tls = TlsMaterial {
         cert_chain: pair.chain.clone(),
         key: pair.key(),

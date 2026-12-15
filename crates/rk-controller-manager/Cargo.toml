@@ -14,6 +14,8 @@ publish.workspace = true
 rk-api-admissionregistration.workspace = true
 rk-api-apps.workspace = true
 rk-api-autoscaling.workspace = true
+# KUBELET-TOKEN-AUTHN: the agent kubelet's `TokenReview` (webhook authentication).
+rk-api-authentication.workspace = true
 # Shadow-mode RBAC preflight (`SelfSubjectAccessReview`).
 rk-api-authorization.workspace = true
 rk-api-batch.workspace = true
