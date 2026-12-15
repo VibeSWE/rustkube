@@ -207,6 +207,19 @@ struct Plugin {
     _csi: GrpcServerHandle,
 }
 
+/// A registrar announcing `name` at `endpoint` with CSI version `1.1.0`
+/// (newer than [`MockRegistrar::csi`]'s `1.0.0`): a re-registration
+/// through another socket then passes upstream `ValidatePlugin` (F-321
+/// r10, R9-3) and fails, if at all, during registration.
+fn newer_registrar(name: &str, endpoint: &Path) -> MockRegistrar {
+    MockRegistrar::new(rk_csi_node::registration::PluginInfo {
+        r#type: rk_csi_node::registration::CSI_PLUGIN_TYPE.to_owned(),
+        name: name.to_owned(),
+        endpoint: endpoint.to_string_lossy().into_owned(),
+        supported_versions: vec!["1.1.0".to_owned()],
+    })
+}
+
 fn install_plugin(
     plugins: &Path,
     reg_dir: &Path,
@@ -479,9 +492,10 @@ async fn r8b_failed_reregistration_ack_deregisters_the_name_outright() {
     assert_eq!(node_ids(&n).get(X).map(String::as_str), Some("x-1"));
     assert_eq!(label(&n, KEY).as_deref(), Some("z1"));
 
-    // 2. x re-registers through a new registrar socket; the plugin never
-    //    takes the acknowledgement.
-    let again = MockRegistrar::csi(X, &plugins.join(X).join("csi.sock"));
+    // 2. x re-registers through a new registrar socket (a newer CSI version:
+    //    it passes validation, R9-3); the plugin never takes the
+    //    acknowledgement.
+    let again = newer_registrar(X, &plugins.join(X).join("csi.sock"));
     again.fail_notify(usize::MAX);
     let again_srv = again
         .serve(&reg_dir.join(format!("{X}-reg-2.sock")))
@@ -574,7 +588,7 @@ async fn r8_1_refused_re_registration_unregisters_the_driver_everywhere() {
     cfg.node_id = "x-2".to_owned();
     cfg.topology = BTreeMap::from([(ZONE.to_owned(), "z1".to_owned())]);
     let _csi2 = MockCsiDriver::new(cfg).serve(&endpoint).unwrap();
-    let again = MockRegistrar::csi(X, &endpoint);
+    let again = newer_registrar(X, &endpoint);
     let again_srv = again
         .serve(&reg_dir.join(format!("{X}-reg-2.sock")))
         .unwrap();
