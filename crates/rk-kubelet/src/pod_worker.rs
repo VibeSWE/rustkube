@@ -4932,6 +4932,17 @@ impl<E: KubeletEnv> Worker<E> {
             })
     }
 
+    /// F-330 (R3-5): `x` (exited) was stopped owing a replacement whatever
+    /// the restart policy, and that obligation now rides on the intent of a
+    /// newer attempt not yet observed started (a failed start, or a kubelet
+    /// restart before it was observed): the replacement is still pending.
+    fn owed_by_successor(&self, x: &ContainerInfo) -> bool {
+        self.st
+            .journal
+            .get(&x.name)
+            .is_some_and(|e| e.forced && e.current.attempt > x.attempt)
+    }
+
     /// F-340 rule 2 (F340-R3-5, R3-6, R3-12): the one gate before every stop
     /// that replaces a running (or unknown) container: a kill for restart, a
     /// spec change, a `RestartContainer` resize, an unconfined adoption, a
@@ -5475,6 +5486,15 @@ impl<E: KubeletEnv> Worker<E> {
         }
         if let Some(e) = self.st.journal.get_mut(name) {
             image.clone_into(&mut e.image);
+            // F-330 (R3-5): the replacement the previous attempt owed (a
+            // spec change stopped it, whatever the restart policy) stays
+            // owed by this intent until it is observed started: a start
+            // that fails, or a kubelet restart before it is observed, never
+            // turns the old clean exit into completion.
+            if let Some(b) = before.as_ref().filter(|b| b.current.attempt < attempt) {
+                e.replace |= b.replace;
+                e.forced |= b.forced;
+            }
         }
         if let Err(e) = self.persist_journal() {
             self.journal_restore(name, before);
@@ -6635,6 +6655,7 @@ impl<E: KubeletEnv> Worker<E> {
             && inc.current.as_ref().is_some_and(|x| {
                 x.state == ContainerRunState::Exited
                     && (self.st.spec_changed.contains(&x.id)
+                        || self.owed_by_successor(x)
                         || (!never
                             && (self.st.probe_killed.contains(&x.id)
                                 || self.journal_replace(&x.id))))

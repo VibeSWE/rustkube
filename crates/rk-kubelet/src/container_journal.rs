@@ -238,6 +238,13 @@ impl Entry {
         if !advance {
             return unheld;
         }
+        // F-330 (R3-5): a replacement owed by the attempt before is carried
+        // by the intent of its successor ([`Self::intend`] callers) until
+        // that successor is observed past its intent: then it is discharged.
+        if cur.phase == Phase::Intent {
+            self.replace = false;
+            self.forced = false;
+        }
         let mut next = attempt_of(o);
         if next.started_ns == 0 {
             next.started_ns = cur.started_ns;
@@ -671,6 +678,19 @@ mod tests {
         }
         let dup = vec![encode(&bare_entry("x")), encode(&bare_entry("x"))];
         assert_eq!(decode_all(&dup), None);
+    }
+
+    #[test]
+    fn f330_an_obligation_carried_by_an_intent_ends_once_it_is_observed() {
+        let mut e = Entry::first("a", Kind::App, &obs(1, Phase::Intent, None), false);
+        e.replace = true;
+        e.forced = true;
+        // A recovery guess of a never-observed intent keeps it.
+        let mut lost = e.clone();
+        assert!(lost.recover_lost(5));
+        assert!(lost.replace && lost.forced);
+        assert!(e.observe(&obs(1, Phase::Running, None), false));
+        assert!(!e.replace && !e.forced);
     }
 
     #[test]
