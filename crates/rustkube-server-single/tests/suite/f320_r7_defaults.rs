@@ -22,7 +22,7 @@ const GROUP: &str = "f320r7.example.com";
 fn kind_of(plural: &str) -> String {
     let mut c = plural.chars();
     c.next()
-        .map(|f| f.to_ascii_uppercase().to_string() + c.as_str())
+        .map(|f| format!("{}{}", f.to_ascii_uppercase(), c.as_str()))
         .unwrap_or_default()
 }
 
