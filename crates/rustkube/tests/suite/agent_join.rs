@@ -90,6 +90,8 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use zeroize::Zeroizing;
 
+use crate::Gated;
+
 const TOKEN: &str = "abcdef.0123456789abcdef";
 const NS: &str = "default";
 const WAIT: Duration = Duration::from_secs(30);
@@ -1518,7 +1520,7 @@ async fn the_agent_binary_reaches_ready_while_its_workers_log() {
         .stdin(std::process::Stdio::null())
         .stdout(stdout)
         .stderr(stderr)
-        .spawn()
+        .gated_spawn()
         .unwrap();
     let mut agent = KillOnDrop(child);
     let ready = tokio::time::timeout(WAIT * 3, async {
@@ -4505,7 +4507,7 @@ fn sh(args: &[&str]) -> Result<String, String> {
     let (prog, rest) = args.split_first().ok_or("empty command")?;
     let out = std::process::Command::new(prog)
         .args(rest)
-        .output()
+        .gated_output()
         .map_err(|e| format!("{args:?}: {e}"))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -4569,7 +4571,7 @@ impl Netns {
     fn new() -> Self {
         let holder = std::process::Command::new("unshare")
             .args(["-n", "sleep", "3600"])
-            .spawn()
+            .gated_spawn()
             .unwrap();
         let pid = holder.id().to_string();
         let own = std::fs::read_link("/proc/self/ns/net").unwrap();
