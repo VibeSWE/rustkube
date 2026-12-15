@@ -22,7 +22,7 @@ use crate::catalog::{ApiCatalog, CatalogSnapshot, GroupInfo, ResourceInfo};
 use crate::error::{ApiError, ApiResult};
 
 /// Kubernetes version this server implements.
-pub const KUBE_VERSION: &str = "v1.37.3";
+pub use rk_apiserver_openapi::KUBE_VERSION;
 
 /// The built-in catalog snapshot (for the snapshot-less helpers below).
 static BUILTIN: LazyLock<Arc<CatalogSnapshot>> = LazyLock::new(|| ApiCatalog::builtin().snapshot());

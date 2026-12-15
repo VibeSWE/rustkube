@@ -32,27 +32,27 @@ use rk_api_meta::schema::{
 };
 use serde_json::{Map, Value, json};
 
-use super::meta;
-use super::tables::{self, SchemaGroup};
+use crate::meta;
+use crate::tables::{self, SchemaGroup};
 
 /// `metav1.Time`.
-pub(crate) const TIME: &str = "io.k8s.apimachinery.pkg.apis.meta.v1.Time";
+pub const TIME: &str = "io.k8s.apimachinery.pkg.apis.meta.v1.Time";
 /// `metav1.MicroTime`.
-pub(crate) const MICRO_TIME: &str = "io.k8s.apimachinery.pkg.apis.meta.v1.MicroTime";
+pub const MICRO_TIME: &str = "io.k8s.apimachinery.pkg.apis.meta.v1.MicroTime";
 /// `resource.Quantity`.
-pub(crate) const QUANTITY: &str = "io.k8s.apimachinery.pkg.api.resource.Quantity";
+pub const QUANTITY: &str = "io.k8s.apimachinery.pkg.api.resource.Quantity";
 /// `intstr.IntOrString`.
-pub(crate) const INT_OR_STRING: &str = "io.k8s.apimachinery.pkg.util.intstr.IntOrString";
+pub const INT_OR_STRING: &str = "io.k8s.apimachinery.pkg.util.intstr.IntOrString";
 /// `metav1.FieldsV1`.
-pub(crate) const FIELDS_V1: &str = "io.k8s.apimachinery.pkg.apis.meta.v1.FieldsV1";
+pub const FIELDS_V1: &str = "io.k8s.apimachinery.pkg.apis.meta.v1.FieldsV1";
 /// `runtime.RawExtension`.
-pub(crate) const RAW_EXTENSION: &str = "io.k8s.apimachinery.pkg.runtime.RawExtension";
+pub const RAW_EXTENSION: &str = "io.k8s.apimachinery.pkg.runtime.RawExtension";
 /// `metav1.Patch` (PATCH request bodies).
-pub(crate) const PATCH: &str = "io.k8s.apimachinery.pkg.apis.meta.v1.Patch";
+pub const PATCH: &str = "io.k8s.apimachinery.pkg.apis.meta.v1.Patch";
 
 /// Which OpenAPI dialect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Flavor {
+pub enum Flavor {
     /// Swagger 2.0 (`#/definitions/`).
     V2,
     /// OpenAPI 3.0 (`#/components/schemas/`).
@@ -61,7 +61,7 @@ pub(crate) enum Flavor {
 
 impl Flavor {
     /// The local reference prefix.
-    pub(crate) const fn ref_prefix(self) -> &'static str {
+    pub const fn ref_prefix(self) -> &'static str {
         match self {
             Self::V2 => "#/definitions/",
             Self::V3 => "#/components/schemas/",
@@ -69,7 +69,7 @@ impl Flavor {
     }
 
     /// `{"$ref": "<prefix><name>"}`.
-    pub(crate) fn reference(self, name: &str) -> Value {
+    pub fn reference(self, name: &str) -> Value {
         let mut r = String::with_capacity(self.ref_prefix().len() + name.len());
         r.push_str(self.ref_prefix());
         r.push_str(name);
@@ -78,7 +78,7 @@ impl Flavor {
 }
 
 /// A `x-kubernetes-group-version-kind` entry.
-pub(crate) fn gvk_value(group: &str, version: &str, kind: &str) -> Value {
+pub fn gvk_value(group: &str, version: &str, kind: &str) -> Value {
     json!({ "group": group, "kind": kind, "version": version })
 }
 
@@ -130,7 +130,7 @@ fn special(name: &str, flavor: Flavor) -> Option<Value> {
 
 /// Collects reachable definitions (see the module docs).
 #[derive(Debug)]
-pub(crate) struct Definitions<'a> {
+pub struct Definitions<'a> {
     flavor: Flavor,
     meta: &'a meta::MetaMap,
     gvks: BTreeMap<MsgId, Vec<Value>>,
@@ -142,11 +142,7 @@ pub(crate) struct Definitions<'a> {
 impl<'a> Definitions<'a> {
     /// A builder; `gvks` are the served `x-kubernetes-group-version-kind`s
     /// per message.
-    pub(crate) fn new(
-        flavor: Flavor,
-        meta: &'a meta::MetaMap,
-        gvks: BTreeMap<MsgId, Vec<Value>>,
-    ) -> Self {
+    pub fn new(flavor: Flavor, meta: &'a meta::MetaMap, gvks: BTreeMap<MsgId, Vec<Value>>) -> Self {
         Self {
             flavor,
             meta,
@@ -158,12 +154,12 @@ impl<'a> Definitions<'a> {
     }
 
     /// The dialect.
-    pub(crate) const fn flavor(&self) -> Flavor {
+    pub const fn flavor(&self) -> Flavor {
         self.flavor
     }
 
     /// A reference to generated message `id` (queued for emission).
-    pub(crate) fn reference_msg(&mut self, id: MsgId) -> Value {
+    pub fn reference_msg(&mut self, id: MsgId) -> Value {
         let Some(name) = tables::definition_name(id) else {
             return json!({ "type": "object" });
         };
@@ -174,7 +170,7 @@ impl<'a> Definitions<'a> {
     }
 
     /// A reference to a well-known named definition ([`TIME`], ...).
-    pub(crate) fn reference_named(&mut self, name: &str) -> Value {
+    pub fn reference_named(&mut self, name: &str) -> Value {
         if !self.out.contains_key(name) {
             if let Some(v) = special(name, self.flavor) {
                 self.out.insert(name.to_owned(), v);
@@ -184,12 +180,12 @@ impl<'a> Definitions<'a> {
     }
 
     /// Inserts a pre-built definition (CRD-style structural schemas).
-    pub(crate) fn insert(&mut self, name: String, v: Value) {
+    pub fn insert(&mut self, name: String, v: Value) {
         self.out.insert(name, v);
     }
 
     /// Queues every message carrying a served GVK.
-    pub(crate) fn queue_kinds(&mut self) {
+    pub fn queue_kinds(&mut self) {
         let ids: Vec<MsgId> = self.gvks.keys().copied().collect();
         for id in ids {
             drop(self.reference_msg(id));
@@ -197,7 +193,7 @@ impl<'a> Definitions<'a> {
     }
 
     /// Emits every queued message (transitively) and returns the map.
-    pub(crate) fn finish(mut self) -> BTreeMap<String, Value> {
+    pub fn finish(mut self) -> BTreeMap<String, Value> {
         while let Some(id) = self.queue.pop() {
             if let Some(name) = tables::definition_name(id) {
                 let v = self.message_schema(id);

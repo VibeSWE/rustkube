@@ -606,7 +606,7 @@ fn security_definitions(w: &mut W, m: &Map<String, Value>) -> Res {
 
 /// Whether `v` encodes cleanly as a Swagger 2.0 `PathItem` under the
 /// `gnostic` v2 protobuf compiler.
-pub(crate) fn validate_path_item(v: &Value) -> bool {
+pub fn validate_path_item(v: &Value) -> bool {
     let mut w = W { out: Vec::new() };
     path_item(&mut w, v).is_ok()
 }

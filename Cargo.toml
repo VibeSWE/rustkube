@@ -147,6 +147,8 @@ members = [
     "crates/rk-volume-binding",
     "crates/rk-event-record",
     "crates/rk-scheduler",
+    "crates/rk-apiserver-openapi",
+    "crates/rk-apiserver-presentation",
     "crates/rk-apiserver",
     "crates/rk-crypto-kms",
     "crates/rk-controller-manager",
@@ -176,6 +178,7 @@ members = [
     "crates/rustkube-server-base",
     "crates/rustkube-server-managed-rt",
     "crates/rustkube-server-node-stream",
+    "crates/rustkube-server-podnet",
     "crates/rustkube-server-single",
     "crates/rk-csi-node",
     "crates/rk-volume-manager",
@@ -250,6 +253,8 @@ default-members = [
     "crates/rk-volume-binding",
     "crates/rk-event-record",
     "crates/rk-scheduler",
+    "crates/rk-apiserver-openapi",
+    "crates/rk-apiserver-presentation",
     "crates/rk-apiserver",
     "crates/rk-crypto-kms",
     "crates/rk-controller-manager",
@@ -274,6 +279,7 @@ default-members = [
     "crates/rustkube-server-base",
     "crates/rustkube-server-managed-rt",
     "crates/rustkube-server-node-stream",
+    "crates/rustkube-server-podnet",
     "crates/rustkube-server-single",
     "crates/rk-csi-node",
     "crates/rk-volume-manager",
@@ -329,6 +335,8 @@ rk-authz-eval = { path = "crates/rk-authz-eval" }
 rk-authz = { path = "crates/rk-authz" }
 rk-apf = { path = "crates/rk-apf" }
 rk-client-remote = { path = "crates/rk-client-remote" }
+rk-apiserver-openapi = { path = "crates/rk-apiserver-openapi" }
+rk-apiserver-presentation = { path = "crates/rk-apiserver-presentation" }
 rk-apiserver = { path = "crates/rk-apiserver" }
 rk-mvcc-cacher = { path = "crates/rk-mvcc-cacher" }
 rk-wal = { path = "crates/rk-wal" }
@@ -370,6 +378,7 @@ rustkube-kubelet-rt = { path = "crates/rustkube-kubelet-rt" }
 rustkube-server-base = { path = "crates/rustkube-server-base" }
 rustkube-server-managed-rt = { path = "crates/rustkube-server-managed-rt" }
 rustkube-server-node-stream = { path = "crates/rustkube-server-node-stream" }
+rustkube-server-podnet = { path = "crates/rustkube-server-podnet" }
 rustkube-server-single = { path = "crates/rustkube-server-single" }
 rk-csi-node = { path = "crates/rk-csi-node" }
 rk-device-plugin = { path = "crates/rk-device-plugin" }

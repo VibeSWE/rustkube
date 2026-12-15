@@ -19,6 +19,10 @@
     )
 )]
 
+pub mod cidr;
 pub mod error;
 pub mod fs;
+pub mod log;
 pub mod runtime;
+
+pub use cidr::Ipv4Cidr;

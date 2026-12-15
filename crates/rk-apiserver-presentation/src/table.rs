@@ -122,7 +122,7 @@ fn print_csr(csr: &CertificateSigningRequest, now_unix: i64, row: &mut Row) {
 
 /// Server-side `Table` for `certificates.k8s.io/v1` `CertificateSigningRequest`
 /// (upstream `printCertificateSigningRequest` in `printers.go`).
-pub(crate) fn certificate_signing_request(
+pub fn certificate_signing_request(
     items: &[CertificateSigningRequest],
     list: Option<&ListMeta>,
     opts: &TableOptions,
@@ -159,7 +159,7 @@ fn print_scale(s: &Scale, now_unix: i64, row: &mut Row) {
 /// Server-side `Table` for `autoscaling/v1` `Scale` (upstream
 /// `pkg/printers/internalversion/printers.go:666-672`: `Name`, `Desired`,
 /// `Available`, `Age`).
-pub(crate) fn scale(s: &Scale, opts: &TableOptions) -> Result<Table, WireError> {
+pub fn scale(s: &Scale, opts: &TableOptions) -> Result<Table, WireError> {
     table_for_object_with(s, SCALE_COLUMNS, opts, print_scale)
 }
 
@@ -216,7 +216,7 @@ fn print_event_v1(e: &EventV1, now_unix: i64, row: &mut Row) {
 }
 
 /// Server-side `Table` for `events.k8s.io/v1` `Event`.
-pub(crate) fn event_v1(
+pub fn event_v1(
     items: &[EventV1],
     list: Option<&ListMeta>,
     opts: &TableOptions,
@@ -297,7 +297,7 @@ fn format_ingress_address(ing: &Ingress) -> String {
 }
 
 /// Server-side `Table` for `networking.k8s.io/v1` `Ingress`.
-pub(crate) fn ingress(
+pub fn ingress(
     items: &[Ingress],
     list: Option<&ListMeta>,
     opts: &TableOptions,
@@ -329,7 +329,7 @@ const NETWORK_POLICY_COLUMNS: &[Column] = &[
 ];
 
 /// Server-side `Table` for `networking.k8s.io/v1` `NetworkPolicy`.
-pub(crate) fn network_policy(
+pub fn network_policy(
     items: &[NetworkPolicy],
     list: Option<&ListMeta>,
     opts: &TableOptions,
@@ -359,7 +359,7 @@ const INGRESS_CLASS_COLUMNS: &[Column] = &[
 const DEFAULT_INGRESS_CLASS_ANNOTATION: &str = "ingressclass.kubernetes.io/is-default-class";
 
 /// Server-side `Table` for `networking.k8s.io/v1` `IngressClass`.
-pub(crate) fn ingress_class(
+pub fn ingress_class(
     items: &[IngressClass],
     list: Option<&ListMeta>,
     opts: &TableOptions,
@@ -404,7 +404,7 @@ const IP_ADDRESS_COLUMNS: &[Column] = &[
 /// Mirrors upstream Kubernetes v1.37.3 (`printers.go:746,3231`): two column
 /// definitions (`Name`, `ParentRef`) and three row cells (`name`, `parentRef`,
 /// `age`).
-pub(crate) fn ip_address(
+pub fn ip_address(
     items: &[IPAddress],
     list: Option<&ListMeta>,
     opts: &TableOptions,
@@ -446,7 +446,7 @@ const SERVICE_CIDR_COLUMNS: &[Column] = &[
 ];
 
 /// Server-side `Table` for `networking.k8s.io/v1` `ServiceCIDR`.
-pub(crate) fn service_cidr(
+pub fn service_cidr(
     items: &[ServiceCIDR],
     list: Option<&ListMeta>,
     opts: &TableOptions,
@@ -483,7 +483,7 @@ const PDB_COLUMNS: &[Column] = &[
 ];
 
 /// Server-side `Table` for `policy/v1` `PodDisruptionBudget`.
-pub(crate) fn pod_disruption_budget(
+pub fn pod_disruption_budget(
     items: &[PodDisruptionBudget],
     list: Option<&ListMeta>,
     opts: &TableOptions,
@@ -763,7 +763,7 @@ fn format_hpa_targets(hpa: &HorizontalPodAutoscaler) -> String {
 }
 
 /// Server-side `Table` for `autoscaling/v1` `HorizontalPodAutoscaler`.
-pub(crate) fn horizontal_pod_autoscaler(
+pub fn horizontal_pod_autoscaler(
     items: &[HorizontalPodAutoscaler],
     list: Option<&ListMeta>,
     opts: &TableOptions,
@@ -902,7 +902,7 @@ fn format_hpa_v2_targets(
 /// Server-side `Table` for `autoscaling/v2` `HorizontalPodAutoscaler`
 /// (`printHorizontalPodAutoscaler`; the columns are the same for every
 /// served version).
-pub(crate) fn horizontal_pod_autoscaler_v2(
+pub fn horizontal_pod_autoscaler_v2(
     items: &[autoscaling_v2::HorizontalPodAutoscaler],
     list: Option<&ListMeta>,
     opts: &TableOptions,
@@ -1018,7 +1018,7 @@ fn has_job_condition(job: &rk_api_batch::Job, type_: &str) -> bool {
 }
 
 /// Server-side `Table` for `batch/v1` `Job` (`printJob`).
-pub(crate) fn job(
+pub fn job(
     items: &[rk_api_batch::Job],
     list: Option<&ListMeta>,
     opts: &TableOptions,
@@ -1062,7 +1062,7 @@ pub(crate) fn job(
 }
 
 /// Server-side `Table` for `batch/v1` `CronJob` (`printCronJob`).
-pub(crate) fn cron_job(
+pub fn cron_job(
     items: &[rk_api_batch::CronJob],
     list: Option<&ListMeta>,
     opts: &TableOptions,
@@ -1114,7 +1114,7 @@ const PRIORITY_CLASS_COLUMNS: &[Column] = &[
 ];
 
 /// Server-side `Table` for `scheduling.k8s.io/v1` `PriorityClass`.
-pub(crate) fn priority_class(
+pub fn priority_class(
     items: &[PriorityClass],
     list: Option<&ListMeta>,
     opts: &TableOptions,
@@ -1160,7 +1160,7 @@ const FLOW_SCHEMA_COLUMNS: &[Column] = &[
 /// Server-side `Table` for `flowcontrol.apiserver.k8s.io/v1` `FlowSchema`
 /// (upstream `printFlowSchema`: `<none>` without a distinguisher, the
 /// `Dangling` condition status, `?` before the config controller set it).
-pub(crate) fn flow_schema(
+pub fn flow_schema(
     items: &[FlowSchema],
     list: Option<&ListMeta>,
     opts: &TableOptions,
@@ -1219,7 +1219,7 @@ const PRIORITY_LEVEL_COLUMNS: &[Column] = &[
 /// Server-side `Table` for `flowcontrol.apiserver.k8s.io/v1`
 /// `PriorityLevelConfiguration` (upstream `printPriorityLevelConfiguration`:
 /// `<none>` for every limited / queuing cell the spec does not carry).
-pub(crate) fn priority_level_configuration(
+pub fn priority_level_configuration(
     items: &[PriorityLevelConfiguration],
     list: Option<&ListMeta>,
     opts: &TableOptions,
@@ -1263,7 +1263,7 @@ const CLUSTER_TRUST_BUNDLE_COLUMNS: &[Column] = &[
 ];
 
 /// Server-side `Table` for `certificates.k8s.io/v1` `ClusterTrustBundle`.
-pub(crate) fn cluster_trust_bundle(
+pub fn cluster_trust_bundle(
     items: &[ClusterTrustBundle],
     list: Option<&ListMeta>,
     opts: &TableOptions,
@@ -1295,7 +1295,7 @@ const POD_CERTIFICATE_REQUEST_COLUMNS: &[Column] = &[
 ];
 
 /// Server-side `Table` for `certificates.k8s.io/v1` `PodCertificateRequest`.
-pub(crate) fn pod_certificate_request(
+pub fn pod_certificate_request(
     items: &[PodCertificateRequest],
     list: Option<&ListMeta>,
     opts: &TableOptions,
@@ -1334,7 +1334,7 @@ const API_SERVICE_COLUMNS: &[Column] = &[
 /// (upstream `kube-aggregator` `printAPIService`: `Local` or
 /// `<namespace>/<name>`, the `Available` condition with its reason when not
 /// `True`, `Unknown` without one).
-pub(crate) fn api_service(
+pub fn api_service(
     items: &[APIService],
     list: Option<&ListMeta>,
     opts: &TableOptions,
@@ -1419,7 +1419,7 @@ fn effective_default_storage_class(items: &[StorageClass]) -> Option<&str> {
 /// Server-side `Table` for `storage.k8s.io/v1` `StorageClass` (upstream
 /// `printStorageClass` / `printStorageClassList`: only a LIST marks the
 /// effective default class with ` (default)`).
-pub(crate) fn storage_class(
+pub fn storage_class(
     items: &[StorageClass],
     list: Option<&ListMeta>,
     opts: &TableOptions,
@@ -1479,7 +1479,7 @@ const CSI_DRIVER_COLUMNS: &[Column] = &[
 
 /// Server-side `Table` for `storage.k8s.io/v1` `CSIDriver` (upstream
 /// `printCSIDriver`).
-pub(crate) fn csi_driver(
+pub fn csi_driver(
     items: &[CSIDriver],
     list: Option<&ListMeta>,
     opts: &TableOptions,
@@ -1522,7 +1522,7 @@ const CSI_NODE_COLUMNS: &[Column] = &[
 
 /// Server-side `Table` for `storage.k8s.io/v1` `CSINode` (upstream
 /// `printCSINode`).
-pub(crate) fn csi_node(
+pub fn csi_node(
     items: &[CSINode],
     list: Option<&ListMeta>,
     opts: &TableOptions,
@@ -1564,7 +1564,7 @@ const VOLUME_ATTACHMENT_COLUMNS: &[Column] = &[
 
 /// Server-side `Table` for `storage.k8s.io/v1` `VolumeAttachment`
 /// (upstream `printVolumeAttachment`).
-pub(crate) fn volume_attachment(
+pub fn volume_attachment(
     items: &[VolumeAttachment],
     list: Option<&ListMeta>,
     opts: &TableOptions,
@@ -1603,7 +1603,7 @@ const VOLUME_ATTRIBUTES_CLASS_COLUMNS: &[Column] = &[
 
 /// Server-side `Table` for `storage.k8s.io/v1` `VolumeAttributesClass`
 /// (upstream `printVolumeAttributesClass`).
-pub(crate) fn volume_attributes_class(
+pub fn volume_attributes_class(
     items: &[VolumeAttributesClass],
     list: Option<&ListMeta>,
     opts: &TableOptions,
@@ -1629,7 +1629,7 @@ const RUNTIME_CLASS_COLUMNS: &[Column] = &[NAME, col("Handler", "string", ""), A
 
 /// Server-side `Table` for `node.k8s.io/v1` `RuntimeClass` (upstream
 /// `printRuntimeClass`).
-pub(crate) fn runtime_class(
+pub fn runtime_class(
     items: &[RuntimeClass],
     list: Option<&ListMeta>,
     opts: &TableOptions,
@@ -1676,7 +1676,7 @@ fn resource_claim_state(c: &ResourceClaim) -> String {
 
 /// Server-side `Table` for `resource.k8s.io/v1` `ResourceClaim` (upstream
 /// `printResourceClaim`: `Name`, `State`, `Age`).
-pub(crate) fn resource_claim(
+pub fn resource_claim(
     items: &[ResourceClaim],
     list: Option<&ListMeta>,
     opts: &TableOptions,
@@ -1716,7 +1716,7 @@ const DEVICE_TAINT_RULE_COLUMNS: &[Column] = &[
 ];
 
 /// Upstream `printDeviceTaint` / `printDeviceTaintRuleList`.
-pub(crate) fn device_taint_rule(
+pub fn device_taint_rule(
     items: &[DeviceTaintRule],
     list: Option<&ListMeta>,
     opts: &TableOptions,

@@ -94,6 +94,7 @@ rustkube-kubelet-rt.workspace = true
 rustkube-oci.workspace = true
 rustkube-server-base.workspace = true
 rustkube-server-node-stream.workspace = true
+rustkube-server-podnet.workspace = true
 rustkube-rt.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1"

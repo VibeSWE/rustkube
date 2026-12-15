@@ -4409,19 +4409,7 @@ where
     }
 }
 
-/// Whether PATCH accepts server-side apply (`application/apply-patch+yaml`).
-/// The OpenAPI patch contract is derived from [`PATCH_MEDIA_TYPES`], so it can
-/// never advertise more than [`patch_kind`] accepts.
-pub const SERVER_SIDE_APPLY: bool = true;
-
-/// Every PATCH `Content-Type` [`patch_kind`] accepts, in upstream
-/// OpenAPI `consumes` order.
-pub const PATCH_MEDIA_TYPES: [&str; 4] = [
-    "application/json-patch+json",
-    "application/merge-patch+json",
-    "application/strategic-merge-patch+json",
-    "application/apply-patch+yaml",
-];
+pub use rk_apiserver_openapi::{PATCH_MEDIA_TYPES, SERVER_SIDE_APPLY};
 
 fn vary_has_accept_encoding(resp: &RestResponse) -> bool {
     resp.headers.iter().any(|(k, v)| {

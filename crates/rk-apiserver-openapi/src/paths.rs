@@ -9,15 +9,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use rk_api_meta::schema::MsgId;
 use serde_json::{Map, Value, json};
 
-use super::meta::MetaMap;
-use super::schema::{Definitions, Flavor, PATCH, gvk_value};
-use super::tables;
-use crate::catalog::{CatalogSnapshot, GroupInfo, ResourceInfo, VersionInfo};
-use crate::discovery::KUBE_VERSION;
+use crate::catalog::KUBE_VERSION;
+use crate::catalog::{GroupInfo, OpenApiCatalog, ResourceInfo, VersionInfo};
+use crate::meta::MetaMap;
+use crate::schema::{Definitions, Flavor, PATCH, gvk_value};
+use crate::tables;
 
 /// Which paths one document covers.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Scope {
+pub struct Scope {
     /// `/api/`.
     pub api_root: bool,
     /// `/apis/`.
@@ -37,7 +37,7 @@ pub(crate) struct Scope {
 
 impl Scope {
     /// Everything served (the v2 document).
-    pub(crate) fn all(snap: &CatalogSnapshot) -> Self {
+    pub fn all(snap: &dyn OpenApiCatalog) -> Self {
         let mut s = Self::default();
         if snap.oidc_discovery() {
             s.oidc_discovery = true;
@@ -60,7 +60,7 @@ impl Scope {
     /// The v3 document `key` (`api`, `api/v1`, `apis`, `apis/{g}`,
     /// `apis/{g}/{v}`, `.well-known/openid-configuration`, `openid/v1/jwks`);
     /// `None` when not served.
-    pub(crate) fn v3(snap: &CatalogSnapshot, key: &str) -> Option<Self> {
+    pub fn v3(snap: &dyn OpenApiCatalog, key: &str) -> Option<Self> {
         let mut s = Self::default();
         let mut parts = key.split('/');
         match (parts.next(), parts.next(), parts.next(), parts.next()) {
@@ -100,7 +100,7 @@ impl Scope {
 
 /// Every v3 document key of `snap`, in index order (matching upstream
 /// `routes.OpenAPI.InstallV3`, `staging/src/k8s.io/apiserver/pkg/server/routes/openapi.go:67`).
-pub(crate) fn v3_keys(snap: &CatalogSnapshot) -> Vec<String> {
+pub fn v3_keys(snap: &dyn OpenApiCatalog) -> Vec<String> {
     let mut out = Vec::new();
     if snap.oidc_discovery() {
         out.push(".well-known/openid-configuration".to_owned());
@@ -126,7 +126,7 @@ pub(crate) fn v3_keys(snap: &CatalogSnapshot) -> Vec<String> {
 }
 
 /// `x-kubernetes-group-version-kind` per message for the GVs in `scope`.
-fn gvk_map(snap: &CatalogSnapshot, scope: &Scope) -> BTreeMap<MsgId, Vec<Value>> {
+fn gvk_map(snap: &dyn OpenApiCatalog, scope: &Scope) -> BTreeMap<MsgId, Vec<Value>> {
     let mut m: BTreeMap<MsgId, BTreeSet<(String, String, String)>> = BTreeMap::new();
     let mut add = |group: &str, version: &str, kind: &str, id: Option<MsgId>| {
         if let Some(id) = id {
@@ -408,7 +408,7 @@ const MT_LOG: [&str; 4] = [
     "application/vnd.kubernetes.protobuf",
 ];
 /// PATCH bodies of built-in kinds: exactly what the REST handler accepts.
-const MT_PATCH: [&str; 4] = crate::rest::PATCH_MEDIA_TYPES;
+const MT_PATCH: [&str; 4] = crate::catalog::PATCH_MEDIA_TYPES;
 /// PATCH bodies of CRD-style kinds (no strategic merge, like upstream).
 const MT_PATCH_CRD: [&str; 3] = [
     "application/json-patch+json",
@@ -417,7 +417,7 @@ const MT_PATCH_CRD: [&str; 3] = [
 ];
 // Server-side apply is advertised (`application/apply-patch+yaml`) in both
 // lists now that `rk-ssa-apply` is served by the REST handler.
-const _: () = assert!(crate::rest::SERVER_SIDE_APPLY);
+const _: () = assert!(crate::catalog::SERVER_SIDE_APPLY);
 
 /// Request body of an operation.
 #[derive(Debug)]
@@ -733,19 +733,19 @@ fn kind_refs(defs: &mut Definitions<'_>, ctx: &GvCtx<'_>, r: &ResourceInfo) -> (
 }
 
 /// `metav1.TypeMeta` `apiVersion` doc (`openapi-gen` / `SwaggerDoc`).
-pub(crate) const TYPE_META_API_VERSION_DESCRIPTION: &str = "APIVersion defines the versioned schema of this representation of an object. Servers should convert recognized schemas to the latest internal value, and may reject unrecognized values. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources";
+pub const TYPE_META_API_VERSION_DESCRIPTION: &str = "APIVersion defines the versioned schema of this representation of an object. Servers should convert recognized schemas to the latest internal value, and may reject unrecognized values. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources";
 /// `metav1.TypeMeta` `kind` doc.
-pub(crate) const TYPE_META_KIND_DESCRIPTION: &str = "Kind is a string value representing the REST resource this object represents. Servers may infer this from the endpoint the client submits requests to. Cannot be updated. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds";
+pub const TYPE_META_KIND_DESCRIPTION: &str = "Kind is a string value representing the REST resource this object represents. Servers may infer this from the endpoint the client submits requests to. Cannot be updated. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds";
 /// `metav1beta1.PartialObjectMetadata{}.SwaggerDoc()["metadata"]`.
-pub(crate) const OBJECT_META_DESCRIPTION: &str = "Standard object's metadata. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#metadata";
+pub const OBJECT_META_DESCRIPTION: &str = "Standard object's metadata. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#metadata";
 /// `metav1beta1.PartialObjectMetadataList{}.SwaggerDoc()["metadata"]`.
-pub(crate) const LIST_META_DESCRIPTION: &str = "Standard list metadata. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds";
+pub const LIST_META_DESCRIPTION: &str = "Standard list metadata. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds";
 /// Suffix of a custom resource list's `items` doc (`List of <plural>. …`).
 const LIST_ITEMS_MORE_INFO: &str = "More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md";
 /// `addEmbeddedProperties` `apiVersion` doc of an embedded resource.
-pub(crate) const EMBEDDED_API_VERSION_DESCRIPTION: &str = "apiVersion defines the versioned schema of this representation of an object. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources";
+pub const EMBEDDED_API_VERSION_DESCRIPTION: &str = "apiVersion defines the versioned schema of this representation of an object. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources";
 /// `addEmbeddedProperties` `kind` doc of an embedded resource.
-pub(crate) const EMBEDDED_KIND_DESCRIPTION: &str = "kind is a string value representing the type of this object. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds";
+pub const EMBEDDED_KIND_DESCRIPTION: &str = "kind is a string value representing the type of this object. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds";
 
 /// `getDefinition(typeMetaType).Properties["apiVersion"]`.
 fn type_meta_api_version() -> Value {
@@ -884,7 +884,7 @@ fn add_embedded_properties(s: &mut Value, flavor: Flavor, object_meta: &Value) {
 /// fields loses `items` / `properties` (and an `object` type); an `array`
 /// without `items` loses its type; nullable properties (or nullable
 /// `additionalProperties`) are no longer `required`.
-pub(crate) fn structural_to_v2(s: &mut Value) {
+pub fn structural_to_v2(s: &mut Value) {
     let Value::Object(m) = s else {
         return;
     };
@@ -953,7 +953,7 @@ fn reverse_group(group: &str) -> String {
 
 /// The exact definition names [`kind_refs`] generates for a custom
 /// resource of `group/version` (its kind and list kind).
-pub(crate) fn cr_definition_names(group: &str, version: &str, r: &ResourceInfo) -> [String; 2] {
+pub fn cr_definition_names(group: &str, version: &str, r: &ResourceInfo) -> [String; 2] {
     let base = format!("{}.{version}", reverse_group(group));
     [
         format!("{base}.{}", r.kind),
@@ -1612,7 +1612,7 @@ fn gv_paths(
 
 /// Owned definition-name prefix of `group/version` (`io.k8s.api.apps.v1.`,
 /// `com.example.stable.v1.`): the definitions generated for its kinds.
-pub(crate) fn definition_prefix(group: &str, version: &str) -> String {
+pub fn definition_prefix(group: &str, version: &str) -> String {
     match tables::group_version(group, version) {
         Some(g) => format!("{}.", g.package),
         None => format!("{}.{version}.", reverse_group(group)),
@@ -1621,7 +1621,7 @@ pub(crate) fn definition_prefix(group: &str, version: &str) -> String {
 
 /// Builds the paths + definitions of `scope` in `flavor`.
 fn build(
-    snap: &CatalogSnapshot,
+    snap: &dyn OpenApiCatalog,
     flavor: Flavor,
     scope: &Scope,
     meta: &MetaMap,
@@ -1737,7 +1737,7 @@ fn bearer() -> Value {
 }
 
 /// The Swagger 2.0 document of `scope`.
-pub(crate) fn build_v2(snap: &CatalogSnapshot, scope: &Scope, meta: &MetaMap) -> Value {
+pub fn build_v2(snap: &dyn OpenApiCatalog, scope: &Scope, meta: &MetaMap) -> Value {
     let (paths, defs) = build(snap, Flavor::V2, scope, meta);
     json!({
         "definitions": defs,
@@ -1750,7 +1750,7 @@ pub(crate) fn build_v2(snap: &CatalogSnapshot, scope: &Scope, meta: &MetaMap) ->
 }
 
 /// The OpenAPI 3.0 document of `scope`.
-pub(crate) fn build_v3(snap: &CatalogSnapshot, scope: &Scope, meta: &MetaMap) -> Value {
+pub fn build_v3(snap: &dyn OpenApiCatalog, scope: &Scope, meta: &MetaMap) -> Value {
     let (paths, defs) = build(snap, Flavor::V3, scope, meta);
     let mut components = Map::new();
     if !defs.is_empty() {
@@ -1772,7 +1772,6 @@ pub(crate) fn build_v3(snap: &CatalogSnapshot, scope: &Scope, meta: &MetaMap) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::ApiCatalog;
 
     #[test]
     fn names() {
@@ -1786,84 +1785,5 @@ mod tests {
         let gv = GvCtx::new("rbac.authorization.k8s.io", "v1");
         assert_eq!(gv.tag, "rbacAuthorization_v1");
         assert_eq!(gv.prefix, "RbacAuthorizationV1");
-    }
-
-    #[test]
-    fn v2_paths() {
-        let snap = ApiCatalog::builtin().snapshot();
-        let meta = super::super::meta::load();
-        let doc = build_v2(&snap, &Scope::all(&snap), &meta);
-        let paths = &doc["paths"];
-        let pods = &paths["/api/v1/namespaces/{namespace}/pods"];
-        assert_eq!(pods["get"]["operationId"], "listCoreV1NamespacedPod");
-        assert_eq!(pods["post"]["x-kubernetes-action"], "post");
-        assert_eq!(
-            pods["delete"]["operationId"],
-            "deleteCoreV1CollectionNamespacedPod"
-        );
-        assert_eq!(
-            paths["/api/v1/namespaces/{namespace}/pods/{name}/eviction"]["post"]["x-kubernetes-group-version-kind"]
-                ["group"],
-            "policy"
-        );
-        assert_eq!(
-            paths["/apis/apps/v1/namespaces/{namespace}/deployments/{name}/scale"]["put"]["operationId"],
-            "replaceAppsV1NamespacedDeploymentScale"
-        );
-        // Namespaces have no DELETECOLLECTION upstream.
-        assert!(paths["/api/v1/namespaces"].get("delete").is_none());
-        assert_eq!(
-            paths["/api/v1/namespaces/{name}/finalize"]["put"]["operationId"],
-            "replaceCoreV1NamespaceFinalize"
-        );
-        assert!(paths.get("/api/v1/pods").is_some());
-        assert!(paths.get("/apis/rbac.authorization.k8s.io/").is_some());
-        let defs = &doc["definitions"];
-        assert!(defs.get("io.k8s.api.autoscaling.v1.Scale").is_some());
-        assert_eq!(
-            defs["io.k8s.api.policy.v1.Eviction"]["x-kubernetes-group-version-kind"][0]["kind"],
-            "Eviction"
-        );
-        assert!(
-            defs.get("io.k8s.apimachinery.pkg.apis.meta.v1.WatchEvent")
-                .is_some()
-        );
-    }
-
-    #[test]
-    fn v3_scopes() {
-        let snap = ApiCatalog::builtin().snapshot();
-        let keys = v3_keys(&snap);
-        assert!(keys.contains(&"api/v1".to_owned()));
-        assert!(keys.contains(&"apis/apps/v1".to_owned()));
-        // Served GA `storagemigration.k8s.io/v1` has a scope; its unserved
-        // beta does not.
-        assert!(keys.contains(&"apis/storagemigration.k8s.io/v1".to_owned()));
-        assert!(Scope::v3(&snap, "apis/storagemigration.k8s.io/v1").is_some());
-        assert!(Scope::v3(&snap, "apis/storagemigration.k8s.io/v1beta1").is_none());
-        let meta = super::super::meta::load();
-        let doc = build_v3(&snap, &Scope::v3(&snap, "apis/apps/v1").unwrap(), &meta);
-        assert_eq!(doc["openapi"], "3.0.0");
-        assert!(doc["paths"].get("/apis/apps/v1/").is_some());
-        assert!(
-            doc["paths"]
-                .get("/api/v1/namespaces/{namespace}/pods")
-                .is_none()
-        );
-        let post = &doc["paths"]["/apis/apps/v1/namespaces/{namespace}/deployments"]["post"];
-        assert_eq!(
-            post["requestBody"]["content"]["*/*"]["schema"]["$ref"],
-            "#/components/schemas/io.k8s.api.apps.v1.Deployment"
-        );
-        assert!(
-            doc["components"]["schemas"]
-                .get("io.k8s.api.apps.v1.Deployment")
-                .is_some()
-        );
-        assert!(
-            doc["components"]["schemas"]
-                .get("io.k8s.api.core.v1.Pod")
-                .is_none()
-        );
     }
 }
