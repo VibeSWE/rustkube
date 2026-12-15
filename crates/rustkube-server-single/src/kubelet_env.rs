@@ -27,7 +27,8 @@ use rk_kubelet::runtime::{
     SandboxNetworkMode, SeccompProfile, TeardownHold, VolumeHandle,
 };
 use rk_kubelet::volumes::{
-    CsiExpandOutcome, HostVolumeManager, ImageVolume, PodVolumes, VolumeManager, VolumePlan,
+    CsiExpandOutcome, CsiVolume, HostVolumeManager, ImageVolume, PodVolumes, VolumeManager,
+    VolumePlan,
 };
 use rk_kubelet::{KubeletEnv, Result};
 use rustkube_kubelet_rt::RtPodRuntime;
@@ -408,6 +409,22 @@ impl VolumeManager for NodeVolumeManager {
         dispatch_vol!(self, v => v.volumes_in_use())
     }
 
+    fn volumes_in_use_synced(&self) -> core::result::Result<(), String> {
+        dispatch_vol!(self, v => v.volumes_in_use_synced())
+    }
+
+    fn mark_volumes_reported_in_use(&self, names: &[String]) {
+        dispatch_vol!(self, v => v.mark_volumes_reported_in_use(names));
+    }
+
+    fn csi_published(&self, pod_uid: &str, volume_name: &str, volume: &CsiVolume) -> bool {
+        dispatch_vol!(self, v => v.csi_published(pod_uid, volume_name, volume))
+    }
+
+    fn refresh_csi(&self, pod_uid: &str, plans: &[VolumePlan]) -> Result<()> {
+        dispatch_vol!(self, v => v.refresh_csi(pod_uid, plans))
+    }
+
     fn recorded_image_volumes(&self, pod_uid: &str) -> Result<BTreeMap<String, ImageVolume>> {
         dispatch_vol!(self, v => v.recorded_image_volumes(pod_uid))
     }
@@ -477,5 +494,61 @@ impl PodNetwork for NodePodNetwork {
 
     async fn ready(&self) -> bool {
         dispatch_net_async!(self, n => n.ready())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use rk_kubelet::volumes::CsiVolumeHost;
+
+    use super::*;
+
+    /// Records what reaches the CSI host.
+    #[derive(Default)]
+    struct Recording(Mutex<Vec<String>>);
+
+    impl CsiVolumeHost for Recording {
+        fn publish(
+            &self,
+            _pod_uid: &str,
+            _volumes: &[(&str, &CsiVolume)],
+        ) -> Result<BTreeMap<String, PathBuf>> {
+            Ok(BTreeMap::new())
+        }
+        fn unpublish(&self, _pod_uid: &str) -> Result<()> {
+            Ok(())
+        }
+        fn volumes_in_use_synced(&self) -> core::result::Result<(), String> {
+            Err("reconstruction incomplete".into())
+        }
+        fn mark_volumes_reported_in_use(&self, names: &[String]) {
+            self.0.lock().unwrap().extend(names.iter().cloned());
+        }
+        fn has_publication(&self, pod_uid: &str, volume_name: &str, _v: &CsiVolume) -> bool {
+            (pod_uid, volume_name) == ("p", "data")
+        }
+    }
+
+    /// rc17 audit2 r10 (A): the node's enum-dispatched volume manager
+    /// forwards the reportedInUse protocol (and the CSI publication checks)
+    /// to the host, never the trait's permissive defaults.
+    #[test]
+    fn node_volume_manager_forwards_the_csi_status_protocol() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = Arc::new(Recording::default());
+        let shared: Arc<dyn CsiVolumeHost> = host.clone();
+        let vm = NodeVolumeManager::Host(Arc::new(
+            HostVolumeManager::new(tmp.path(), false).with_csi(shared),
+        ));
+        assert_eq!(
+            vm.volumes_in_use_synced(),
+            Err("reconstruction incomplete".to_owned())
+        );
+        vm.mark_volumes_reported_in_use(&["kubernetes.io/csi/d^h".to_owned()]);
+        assert_eq!(*host.0.lock().unwrap(), ["kubernetes.io/csi/d^h"]);
+        assert!(vm.csi_published("p", "data", &CsiVolume::default()));
+        assert!(vm.refresh_csi("p", &[]).is_ok());
     }
 }
