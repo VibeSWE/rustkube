@@ -41,7 +41,8 @@
 #   converted) and comes back unchanged from a K3s restore. [RC16FA-11-R11-02] local CSI PV, origin unset, handle pvc-a,
 #   path .../pvc-b -> exit 6; control: origin provisioned with the canonical path exports (converted, path kept).
 #   [ROLLBACK-PV-LOCAL-SPEC] (coordinator 2026-12-15): a rancher.io/local-path PV stored with spec.local.path (synthetic
-#   path) is imported, exported and restored into K3s: spec.local unchanged, no hostPath; control: the hostPath
+#   path), in its OWN lineage (snapshot pre-local -> import -> export -> K3s restore, after every other case): spec.local
+#   unchanged, no hostPath; a refusal there touches no other row. Control (good lineage): the hostPath
 #   DirectoryOrCreate PV exports as Directory with a converted_local_pvs report entry.
 # ASSUMPTIONS (r11 is not pushed; flags and semantics are read from r10b 01859da5f and wave5 1105fe6be):
 #   A1 export-snapshot flags: <RKSNAP> --fence-rev R --out FILE [--force] --target-provider identity
@@ -189,9 +190,8 @@ EOF
   "nodeAffinity":{"required":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"kubernetes.io/hostname","operator":"In","values":["$NODE"]}]}]}}}}
 EOF
 }
-mkpair_local "$PVD" "$PVCD" "$DIRD" || src_ok=0
 for _ in $(seq 1 60); do
-  [ "$(kk get pv "$PVA" "$PVB" "$PVC_" "$PVD" -o 'jsonpath={.items[*].status.phase}' 2>/dev/null)" = "Bound Bound Bound Bound" ] && break; sleep 1
+  [ "$(kk get pv "$PVA" "$PVB" "$PVC_" -o 'jsonpath={.items[*].status.phase}' 2>/dev/null)" = "Bound Bound Bound" ] && break; sleep 1
 done
 kk get pv,pvc -A -o json >"$O/k3s-source-pv.json" 2>&1
 SRC_UID_A=$(kk get pv "$PVA" -o 'jsonpath={.metadata.uid}' 2>/dev/null)
@@ -201,6 +201,16 @@ sleep 3
 sudo "$K3S" etcd-snapshot save --data-dir "$KD" --etcd-server "https://127.0.0.1:$K3S_PORT" --name pre-cutover \
   --etcd-snapshot-compress=false >"$O/k3s-etcd-snapshot.txt" 2>&1
 PRE=$(sudo sh -c "ls -1 '$KD'/server/db/snapshots/pre-cutover* 2>/dev/null | head -n 1")
+# [ROLLBACK-PV-LOCAL-SPEC] own lineage: the spec.local PV is added AFTER pre-cutover, snapshot pre-local (A, B, C + D),
+# imported / exported / restored on its own so a refusal of it cannot touch the good-export rows
+PRE_LOCAL=""
+if mkpair_local "$PVD" "$PVCD" "$DIRD"; then
+  for _ in $(seq 1 60); do [ "$(kk get pv "$PVD" -o 'jsonpath={.status.phase}' 2>/dev/null)" = Bound ] && break; sleep 1; done
+  kk get pv "$PVD" -o json >"$O/k3s-source-pvd.json" 2>&1
+  sudo "$K3S" etcd-snapshot save --data-dir "$KD" --etcd-server "https://127.0.0.1:$K3S_PORT" --name pre-local \
+    --etcd-snapshot-compress=false >>"$O/k3s-etcd-snapshot.txt" 2>&1
+  PRE_LOCAL=$(sudo sh -c "ls -1 '$KD'/server/db/snapshots/pre-local* 2>/dev/null | head -n 1")
+fi
 stop_k3s
 if [ $src_ok = 0 ] || [ -z "$PRE" ]; then
   fail_all "setup: K3s source objects or etcd snapshot missing (k3s-source-setup.txt, k3s-etcd-snapshot.txt)"; exit 0
@@ -417,16 +427,6 @@ if [ $k3s_up = 1 ]; then
 else
   case_line "$id" FAIL "no restored K3s to read: export exit $x2, cluster-reset exit ${rr:-n/a} (c2-export.err, k3s-reset.log, k3s-restored.log)"
 fi
-# [ROLLBACK-PV-LOCAL-SPEC]: the spec.local local-path PV comes back with spec.local unchanged and no hostPath
-id=fid_r12_local_path_spec_local_restored_unchanged
-if [ $k3s_up = 1 ]; then
-  kk get pv "$PVD" -o json >"$O/k3s-pvd.json" 2>&1
-  src=$(jq -c --arg n "$PVD" '.items[] | select(.metadata.name == $n) | .spec.local' "$O/k3s-source-pv.json" 2>/dev/null)
-  got=$(jq -c '.spec.local // "absent"' "$O/k3s-pvd.json" 2>/dev/null); hp=$(jq -c '.spec.hostPath // "absent"' "$O/k3s-pvd.json" 2>/dev/null)
-  why="K3s source spec.local=$src; restored K3s: spec.local=$got spec.hostPath=$hp; export report: $(jq -c --arg n "$PVD" '[.converted_local_pvs[]? | select(.name == $n)]' "$O/c2-export.json" 2>/dev/null | cut -c1-200) $(head -c 160 "$O/k3s-pvd.json" | oneline 160)"
-  if [ -n "$src" ] && [ "$got" = "$src" ] && [ "$hp" = '"absent"' ]; then case_line "$id" PASS "$why"
-  else case_line "$id" FAIL "$why (want spec.local identical to the source and no hostPath)"; fi
-else case_line "$id" FAIL "no restored K3s to read (export exit $x2, cluster-reset exit ${rr:-n/a})"; fi
 # control: the hostPath DirectoryOrCreate adopted PV exports as Directory with a report entry
 id=fid_r12_hostpath_dirorcreate_exports_directory_reported
 rep_a=$(jq -c --arg n "$PVA" '[.converted_local_pvs[]? | select(.name == $n)]' "$O/c2-export.json" 2>/dev/null)
@@ -494,4 +494,40 @@ if [[ "${FR_PLAIN:-}" =~ ^[0-9]+$ ]] && sudo test -e "$W/x-fid_r12_unrecorded_ho
   else case_line "$id" FAIL "setup: K3s restore of the plain export failed (cluster-reset exit $rp; k3s-reset-plain.log, k3s-restored-plain.log)"; fi
   stop_k3s
 else case_line "$id" FAIL "setup: no plain export to restore (fid_r12_unrecorded_hostpath_exports)"; fi
+# ---------------------------------------------------------------- [ROLLBACK-PV-LOCAL-SPEC] own lineage
+id=fid_r12_local_path_spec_local_restored_unchanged
+lwhy=""; RKL=$W/rk-local; DL=$W/x-local; sudo mkdir -p "$DL"
+[ -n "$PRE_LOCAL" ] || lwhy="setup: no pre-local snapshot (k3s-source-setup.txt, k3s-etcd-snapshot.txt)"
+if [ -z "$lwhy" ]; then
+  sudo "$BIN" migrate import-snapshot "$PRE_LOCAL" --data-dir "$RKL" --skip-rejects -o json >"$O/local-import.json" 2>"$O/local-import.err"; li=$?
+  case_line local_import_info "$([ $li = 0 ] && echo PASS || echo FAIL)" "pre-local import exit $li; rejects naming $PVD: $(jq -c --arg n "$PVD" '[.rejects[]? | select((.key // "") | contains($n)) | {key, reason}]' "$O/local-import.json" 2>/dev/null | cut -c1-240)"
+  [ $li = 0 ] || lwhy="pre-local import exit $li: $(tail -2 "$O/local-import.err" | oneline 160)"
+fi
+if [ -z "$lwhy" ]; then
+  if start_srv "$BIN" "$RKL" rk-local; then k get pv "$PVD" -o json >"$O/rk-pvd.json" 2>&1; stop_srv; else lwhy="the side bytes did not boot the pre-local import"; fi
+fi
+if [ -z "$lwhy" ]; then
+  FRL=$(save_snap "$RKL" "$W/local.rksnap" "$O/save-local.json")
+  [[ "$FRL" =~ ^[0-9]+$ ]] || lwhy="ctl snapshot save (local) failed: $(tail -2 "$O/save-local.err" | oneline 160)"
+fi
+if [ -z "$lwhy" ]; then
+  export_snap "$W/local.rksnap" "$FRL" "$DL/k3s.db" "$O/local-export.json"; xl=$?
+  case_line local_export_info "$([ $xl = 0 ] && echo PASS || echo FAIL)" "export exit $xl: report for $PVD $(jq -c --arg n "$PVD" '[.converted_local_pvs[]? | select(.name == $n)]' "$O/local-export.json" 2>/dev/null | cut -c1-200); $(jq -c '.error // empty' "$O/local-export.json" 2>/dev/null | cut -c1-200) $(tail -2 "$O/local-export.err" | oneline 160)"
+  [ $xl = 0 ] || lwhy="export of the spec.local lineage exit $xl (local-export.json)"
+fi
+if [ -z "$lwhy" ]; then
+  sudo timeout 600 "$K3S" server --data-dir "$KD" --https-listen-port "$K3S_PORT" --cluster-reset \
+    --cluster-reset-restore-path "$DL/k3s.db" --disable-agent \
+    --disable traefik,servicelb,metrics-server,coredns,local-storage >"$O/k3s-reset-local.log" 2>&1; rl=$?
+  if [ $rl = 0 ] && start_k3s k3s-restored-local --disable-agent; then
+    kk get pv "$PVD" -o json >"$O/k3s-pvd.json" 2>&1
+    src=$(jq -c '.spec.local' "$O/k3s-source-pvd.json" 2>/dev/null)
+    got=$(jq -c '.spec.local // "absent"' "$O/k3s-pvd.json" 2>/dev/null); hp=$(jq -c '.spec.hostPath // "absent"' "$O/k3s-pvd.json" 2>/dev/null)
+    why="K3s source spec.local=$src; on RustKube: $(jq -c '{local: .spec.local, hostPath: .spec.hostPath, csi: .spec.csi.driver}' "$O/rk-pvd.json" 2>/dev/null | cut -c1-200); restored K3s: spec.local=$got spec.hostPath=$hp"
+    if [ -n "$src" ] && [ "$src" != null ] && [ "$got" = "$src" ] && [ "$hp" = '"absent"' ]; then case_line "$id" PASS "$why"
+    else case_line "$id" FAIL "$why (want spec.local identical to the source and no hostPath)"; fi
+  else lwhy="K3s restore of the spec.local export failed (cluster-reset exit $rl; k3s-reset-local.log, k3s-restored-local.log)"; fi
+  stop_k3s
+fi
+[ -z "$lwhy" ] || case_line "$id" FAIL "$lwhy"
 exit 0
