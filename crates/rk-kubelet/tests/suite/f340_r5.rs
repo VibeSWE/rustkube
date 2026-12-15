@@ -12,7 +12,7 @@ use rk_client_api::ClientError;
 use rk_kubelet::Kubelet;
 use rk_kubelet::checkpoint::{CheckpointDir, Origin};
 use rk_kubelet::fake::{ContainerScript, FakeRuntime, FakeVerb};
-use rk_kubelet::runtime::ContainerInfo;
+use rk_kubelet::runtime::{ContainerInfo, PodRuntime};
 
 use crate::harness::{Harness, config, container, pod, status_of, wait_until};
 
@@ -514,5 +514,113 @@ async fn f340_r4_4_a_durable_exit_converges_after_a_lost_publication() {
     })
     .await;
     assert!(starts(&h, "done").is_empty(), "{:?}", h.rt.op_names());
+    h.kubelet.shutdown().await;
+}
+
+/// F340-R4-5: `a` exits 0 right after its start reply, `b` loses its start
+/// reply while running; the listing taken for `b`'s lost start shows `a`'s
+/// exit. The node loses power while `c`'s image pull blocks (before any
+/// end-of-sync write): `a` never runs again, `b` restarts.
+#[tokio::test(start_paused = true)]
+async fn f340_r4_5_a_lost_start_listing_keeps_a_siblings_exit() {
+    let store = Arc::new(CheckpointDir::in_memory_fresh());
+    let mut cfg = config();
+    cfg.checkpoints = Some(Arc::clone(&store));
+    let mut h = Harness::start_with(cfg).await;
+    drop(h.rt.take_events());
+    h.rt.script(
+        "a",
+        ContainerScript::exits_after(Duration::from_secs(3_600), 0),
+    );
+    h.rt.exit_after_start_replies("a", 1);
+    h.rt.lose_start_replies("b", 1);
+    h.images
+        .delay_pulls("registry.local/c:1.0", Duration::from_secs(3_600));
+    let mut p = pod("job", vec![container("a"), container("b"), container("c")]);
+    p.spec.restart_policy = "OnFailure".to_owned();
+    let uid = h.create_pod(&p).metadata.uid;
+    wait_until(
+        "a exited, b started, c pulling",
+        Duration::from_secs(60),
+        || {
+            h.containers_named(&uid, "a")
+                .iter()
+                .any(ContainerInfo::succeeded)
+                && !starts(&h, "b").is_empty()
+                && h.images.pulls().iter().any(|i| i == "registry.local/c:1.0")
+        },
+    )
+    .await;
+    // The power cut: nothing written from here on is durable (a graceful
+    // shutdown would let the blocked sync finish and write its status).
+    store.set_fail_writes(true);
+    h.kubelet.shutdown().await;
+    store.set_fail_writes(false);
+    h.images.delay_pulls("registry.local/c:1.0", Duration::ZERO);
+    reboot(&mut h, None).await;
+    wait_until("b restarted", Duration::from_secs(120), || {
+        !starts(&h, "b").is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(
+        starts(&h, "a").is_empty(),
+        "a sibling's listed exit was lost: {:?}",
+        h.rt.op_names()
+    );
+    h.kubelet.shutdown().await;
+}
+
+/// F340-R4-6: `done` exits 0 right after its start reply; its intent was
+/// written, the end-of-sync journal write fails. No status showing that
+/// exit is published before a write succeeds; once storage is back the
+/// exit is published, and after a power cut `done` never runs again.
+#[tokio::test(start_paused = true)]
+async fn f340_r4_6_a_failed_flush_publishes_nothing() {
+    let store = Arc::new(CheckpointDir::in_memory_fresh());
+    let mut cfg = config();
+    cfg.checkpoints = Some(Arc::clone(&store));
+    let mut h = Harness::start_with(cfg).await;
+    h.rt.script(
+        "done",
+        ContainerScript::exits_after(Duration::from_secs(3_600), 0),
+    );
+    h.rt.exit_after_start_replies("done", 1);
+    store.fail_writes_of(rk_kubelet::prior_checkpoint::PRIOR_FILE, 1);
+    let mut p = pod("job", vec![container("done")]);
+    p.spec.restart_policy = "OnFailure".to_owned();
+    h.create_pod(&p);
+    wait_until("done started", Duration::from_secs(60), || {
+        !starts(&h, "done").is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let published = |h: &Harness| {
+        h.api
+            .history::<v1::Pod>(crate::harness::NS, "job")
+            .into_iter()
+            .any(|p| {
+                status_of(&p, "done").is_some_and(|s| {
+                    s.state
+                        .terminated
+                        .as_ref()
+                        .is_some_and(|t| t.exit_code == 0)
+                })
+            })
+    };
+    assert!(
+        !published(&h),
+        "an exit was published before it was durable"
+    );
+    store.fail_writes_of(rk_kubelet::prior_checkpoint::PRIOR_FILE, u32::MAX);
+    wait_until("exit published", Duration::from_secs(300), || published(&h)).await;
+    reboot(&mut h, None).await;
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert_eq!(
+        starts(&h, "done"),
+        Vec::<String>::new(),
+        "{:?}",
+        h.rt.op_names()
+    );
     h.kubelet.shutdown().await;
 }
