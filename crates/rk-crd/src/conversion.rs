@@ -486,6 +486,21 @@ mod tests {
         }
     }
 
+    /// F-347: a conversion webhook (Go) reads the float spelling upstream
+    /// sends: `1` and `1e+21`, never `1.0` / `1e21`.
+    #[test]
+    fn f347_review_objects_use_go_float_spelling() {
+        let objs = [json!({"spec": {"i": 1.0, "e": 1e21, "p": 9_223_372_036_854_775_808_u64}})];
+        let body =
+            String::from_utf8(write_review("apiextensions.k8s.io/v1", "u", "g/v2", &objs).unwrap())
+                .unwrap();
+        assert!(
+            body.contains(r#""spec":{"e":1e+21,"i":1,"p":9223372036854775808}"#)
+                || body.contains(r#""spec":{"i":1,"e":1e+21,"p":9223372036854775808}"#),
+            "{body}"
+        );
+    }
+
     #[derive(Debug)]
     struct Echo(Value);
 
