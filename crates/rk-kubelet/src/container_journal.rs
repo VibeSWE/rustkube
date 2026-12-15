@@ -300,6 +300,23 @@ impl Entry {
         e
     }
 
+    /// Positive proof that neither this preparation nor a predecessor
+    /// could have run. A log floor or an older exit prevents treating an
+    /// unissued successor as a first launch when replacing a Never sandbox.
+    pub(crate) fn unissued_first(&self) -> bool {
+        self.unstarted
+            && self.current.phase == Phase::Intent
+            && self.current.attempt == 0
+            && self.current.started_ns == 0
+            && !self.current.synthetic
+            && self.last.is_none()
+            && !self.held
+            && !self.hint
+            && !self.decided
+            && !self.replace
+            && !self.forced
+    }
+
     /// Recovery: the runtime holds no record of the current attempt (nor a
     /// newer one). An attempt intended, running or unknown is exited `255` /
     /// `Unknown`, finished `now_ns`; `true` if it changed.
@@ -697,6 +714,22 @@ mod tests {
             !started.replace && !started.forced,
             "discharged once observed"
         );
+    }
+
+    #[test]
+    fn f340_r9_3_only_unissued_first_preparations_allow_a_never_sandbox() {
+        let mut first = Entry::first("a", Kind::App, &Observed::default());
+        assert!(!first.unissued_first());
+        first.unstarted = true;
+        assert!(first.unissued_first());
+        let mut held = first.clone();
+        held.held = true;
+        assert!(!held.unissued_first());
+        let mut retry = first.clone();
+        retry.last = Some(attempt_of(&obs(0, Phase::Exited, Some(0))));
+        assert!(!retry.unissued_first());
+        assert!(first.intend(1, "k1-a-1"));
+        assert!(first.unstarted && !first.unissued_first());
     }
 
     #[test]

@@ -5061,8 +5061,9 @@ impl<E: KubeletEnv> Worker<E> {
     /// F-340: upstream `computePodActions` when the sandbox must be
     /// (re-)created: nothing is created — no init container, sidecar, app or
     /// debug container runs again — for a `Never` pod any of whose
-    /// containers was ever started in an earlier sandbox (the journal has an
-    /// entry), nor for a pod whose app containers were all created and none
+    /// containers could have started in an earlier sandbox. A journal of
+    /// exclusively unissued first preparations still needs its first launch.
+    /// Nor for a pod whose app containers were all created and none
     /// is to run again. F340-R5-2 (coordinator r6 (C)): "to run again" is
     /// the one hold/restart decision ([`Self::next_action`]) at each app's
     /// journal attempt — a held container that always restarts, a durable
@@ -5075,7 +5076,7 @@ impl<E: KubeletEnv> Worker<E> {
     fn sandbox_not_recreated(&self) -> bool {
         let j = &self.st.journal;
         if restart_policy(&self.pod) == "Never" {
-            return !j.is_empty();
+            return j.values().any(|e| !e.unissued_first());
         }
         let none = HashMap::new();
         let apps = app_containers(&self.pod);
