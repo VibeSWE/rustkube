@@ -327,6 +327,9 @@ pub struct ActualVolume {
     /// The PV UID the stage was verified for (empty when absent in older
     /// journals; never inferred).
     pub(crate) stage_pv_uid: String,
+    /// Conflicting or unnamed recovery evidence prevented attributing a single
+    /// PV UID to a legacy stage: never promote a surviving pod's UID onto it.
+    pub(crate) stage_uid_conflict: bool,
     /// The stage was once proven a mount point: a record saying so (the
     /// sticky `rkStageMountRequired`, or an older `rkStageMounted`), a mount
     /// observed at reconstruction or adoption, or a mounted completion
@@ -381,6 +384,7 @@ impl ActualVolume {
             intent_leftover: false,
             stage_pv: String::new(),
             stage_pv_uid: String::new(),
+            stage_uid_conflict: false,
             mount_proven: false,
             foreign: None,
             foreign_root: None,

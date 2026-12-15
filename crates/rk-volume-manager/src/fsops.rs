@@ -112,7 +112,7 @@ pub(crate) fn prepare_stage(
             }
             if existing.state == JournalState::Complete {
                 let promote_mount = journal.stage_mount_required && !existing.mount_required();
-                let promote_uid = existing.pv_uid.is_empty() && !journal.pv_uid.is_empty();
+                let promote_uid = crate::journal::can_promote_uid(&existing, journal);
                 (promote_mount || promote_uid).then(|| VolData {
                     stage_mount_required: existing.stage_mount_required || promote_mount,
                     pv_uid: if promote_uid {
@@ -211,7 +211,7 @@ pub(crate) fn check_unpublish(
     check_record_identity(dir, &have, want)?;
     if let Some((paths, dirs)) = intent {
         let mut changed = have.state != JournalState::TearingDown;
-        if have.pv_uid.is_empty() && !want.pv_uid.is_empty() {
+        if crate::journal::can_promote_uid(&have, want) {
             have.pv_uid.clone_from(&want.pv_uid);
             changed = true;
         }

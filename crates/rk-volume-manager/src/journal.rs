@@ -326,7 +326,7 @@ impl VolData {
         crate::fsops::check_record_identity(dir, &d, want)?;
         let mut changed =
             d.state != JournalState::Complete || d.ownership_owed || !d.ever_completed;
-        if d.pv_uid.is_empty() && !want.pv_uid.is_empty() {
+        if can_promote_uid(&d, want) {
             d.pv_uid.clone_from(&want.pv_uid);
             changed = true;
         }
@@ -375,7 +375,7 @@ impl VolData {
         };
         crate::fsops::check_record_identity(dir, &d, want)?;
         let mut next = d.clone();
-        if next.pv_uid.is_empty() && !want.pv_uid.is_empty() {
+        if can_promote_uid(&next, want) {
             next.pv_uid.clone_from(&want.pv_uid);
         }
         next.state = JournalState::Complete;
@@ -400,7 +400,7 @@ impl VolData {
         };
         crate::fsops::check_record_identity(dir, &d, want)?;
         let mut changed = d.state != JournalState::TearingDown;
-        if d.pv_uid.is_empty() && !want.pv_uid.is_empty() {
+        if can_promote_uid(&d, want) {
             d.pv_uid.clone_from(&want.pv_uid);
             changed = true;
         }
@@ -409,6 +409,60 @@ impl VolData {
         d.state = JournalState::TearingDown;
         d.commit(changed, dir, root, dirs)
     }
+
+    /// Checks an existing current-format record against `want`, and when it is
+    /// a legacy `rkFormat = 1` record naming the same PV without `rkPvUID`
+    /// while `want` carries a non-empty UID, durably writes `want.pv_uid`
+    /// while preserving all other journal fields.
+    ///
+    /// Returns `Ok(false)` when no record exists at `dir`, `Ok(true)` when a
+    /// valid record is present (promoted durably if eligible, or synced when
+    /// `sync` is true). Refuses foreign formats, identity conflicts, and (when
+    /// `require_complete`) non-`Complete` records unchanged.
+    ///
+    /// # Errors
+    /// I/O or sync failures, foreign/corrupt records, identity conflicts, or
+    /// an incomplete record when `require_complete` is true.
+    pub fn check_and_promote_uid(
+        dir: &Path,
+        want: &Self,
+        require_complete: bool,
+        sync: bool,
+        root: &Path,
+        dirs: &DurableDirs,
+    ) -> Result<bool> {
+        let Some(mut d) = Self::load(dir)? else {
+            return Ok(false);
+        };
+        crate::fsops::check_record_identity(dir, &d, want)?;
+        if require_complete && d.state != JournalState::Complete {
+            return Err(Error::new(
+                ErrorKind::NotPublished,
+                format!(
+                    "the journal in {} is {:?}, not complete: held",
+                    dir.display(),
+                    d.state
+                ),
+            ));
+        }
+        if can_promote_uid(&d, want) {
+            d.pv_uid.clone_from(&want.pv_uid);
+            d.store_durable(dir, root, dirs)?;
+        } else if sync {
+            dirs.sync_chain(dir, root)?;
+        }
+        Ok(true)
+    }
+}
+
+/// Whether an existing current-format record naming a known PV may durably
+/// learn `want.pv_uid` without promoting an unnamed/unknown holder.
+#[must_use]
+pub(crate) fn can_promote_uid(have: &VolData, want: &VolData) -> bool {
+    have.pv_uid.is_empty()
+        && !want.pv_uid.is_empty()
+        && !have.pv_name.is_empty()
+        && have.pv_name == want.pv_name
 }
 
 /// A record with another format than [`RECORD_FORMAT`] (rc17 audit2 r10
