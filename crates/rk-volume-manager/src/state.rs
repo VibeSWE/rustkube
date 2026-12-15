@@ -417,6 +417,9 @@ impl ActualVolume {
     /// ignored if the pod already has one at the same directory, and is
     /// kept as a duplicate otherwise. Returns whether it was recorded.
     pub fn adopt(&mut self, pod: PodUid, m: ActualPodMount) -> bool {
+        // A recovered publication starts another ownership generation.
+        // Even a previous complete inventory cannot release its stage.
+        self.unowned_confirmed = false;
         match self.pods.get(&pod) {
             None => {
                 self.pods.insert(pod, m);

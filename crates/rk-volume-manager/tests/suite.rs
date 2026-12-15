@@ -7978,3 +7978,43 @@ async fn r12_03_repaired_global_journal_joins_the_recovered_publication() {
     assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 1);
     assert!(d.staged().is_empty());
 }
+
+/// RC16FC-05-R10-05. Suspend the successor's lookup across the last
+/// unpublish. An unresolved claim cannot match a PV omitted from the pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r12_05_a_stage_becoming_ownerless_mid_lookup_waits_for_a_fresh_pass() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    let d = driver("pass.csi", true, &mounts);
+    let p = uid("a");
+    let first = manager(&root, in_process(&[&d]), &mounts);
+    first
+        .add_pod(&pod("a").with_volume("data", pv("pass.csi", "h")))
+        .unwrap();
+    first.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    drop(first);
+    let mgr = manager(&root, in_process(&[&d]), &mounts);
+    assert_eq!(mgr.reconstruct().await.unwrap().published, 1);
+    assert!(mgr.unowned_stage_candidates().is_empty());
+    mgr.remove_pod(&p);
+    assert!(mgr.wait_for_pod_volumes_torn_down(&p, T).await);
+    assert!(
+        mgr.confirm_unowned_stages(&none()).is_empty(),
+        "stale pass authorized a newly ownerless stage"
+    );
+    assert!(mgr.complete_population(&none()).is_err());
+    assert_eq!(
+        mgr.unowned_stage_candidates(),
+        vec![("h".to_owned(), "pv-h".to_owned())]
+    );
+    let wanted = [("pass.csi".to_owned(), "h".to_owned())]
+        .into_iter()
+        .collect();
+    assert!(mgr.confirm_unowned_stages(&wanted).is_empty());
+    assert!(mgr.complete_population(&wanted).is_err());
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 0);
+    assert_eq!(mgr.unowned_stage_candidates().len(), 1);
+    assert_eq!(mgr.confirm_unowned_stages(&none()).len(), 1);
+    wait_volume_gone(&mgr, &UniqueVolumeName::csi("pass.csi", "h")).await;
+}

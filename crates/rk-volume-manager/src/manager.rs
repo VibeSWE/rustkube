@@ -306,6 +306,10 @@ struct State {
     /// shrink a quota-style driver's volume. Dropped once the volume is
     /// unstaged or gone from the node.
     expanded: BTreeMap<UniqueVolumeName, i64>,
+    // RC16FC-05-R10-05. The node runs one serial inventory loop. Only
+    // candidates in its snapshot, still in the same ownership generation,
+    // may gain release permission. None for synchronous, exhaustive callers.
+    inventory: Option<BTreeSet<UniqueVolumeName>>,
     population: Population,
     /// Journal changes overlapping a reconstruction pass. A cancelled
     /// scan drops its collection without leaving a growing change log.
@@ -878,6 +882,13 @@ fn population_ready(
         if !ownerless {
             continue;
         }
+        if st
+            .inventory
+            .as_ref()
+            .is_some_and(|pass| !pass.contains(key))
+        {
+            return Err(format!("{} awaits a fresh stage inventory", key.as_str()));
+        }
         if wants_stage(wanted, v) {
             return Err(format!(
                 "the reconstructed stage of {} is wanted by a pod not added yet",
@@ -900,6 +911,9 @@ fn may_release(st: &State, pod: &PodUid, reconstructed: bool) -> bool {
 
 /// Marks the transitional ASW state for `op`.
 fn begin(st: &mut State, key: &UniqueVolumeName, op: &Op) {
+    if !matches!(op, Op::Unstage { .. } | Op::Capabilities { .. }) {
+        invalidate_inventory(st, key);
+    }
     if let Some(changes) = st.scanning.upgrade() {
         changes
             .lock()
@@ -1825,6 +1839,12 @@ fn unverified_root(spec_name: &str, pod: &PodUid, path: &Path, why: &str) -> Err
     )
 }
 
+fn invalidate_inventory(st: &mut State, key: &UniqueVolumeName) {
+    if let Some(pass) = &mut st.inventory {
+        pass.remove(key);
+    }
+}
+
 /// The desired pods of `keys` changed (added, updated or removed):
 /// level-triggered ownership reconciliation (rc17 audit2
 /// RC16FC-05-D-reconcile, r7 R3). A volume desired again loses an earlier
@@ -1839,6 +1859,7 @@ fn desires_changed<B: VolumeBackend>(
 ) {
     let mut ask = false;
     for key in keys {
+        invalidate_inventory(st, key);
         let desired = st.dsw.volume(key).is_some_and(|d| !d.pods.is_empty());
         if desired {
             adopt_unrecorded(shared, st, key);
@@ -2547,6 +2568,7 @@ fn adopt_rescanned(st: &mut State, found: &ActualStateOfWorld) -> Vec<UniqueVolu
             changed = true;
         }
         if changed {
+            invalidate_inventory(st, key);
             touched.push(key.clone());
         }
     }
@@ -4013,6 +4035,9 @@ impl<B: VolumeBackend> VolumeManager<B> {
                 .errors
                 .push(format!("{} changed during reconstruction", key.as_str()));
         }
+        if let Some(pass) = &mut st.inventory {
+            pass.clear();
+        }
         st.population = Population::Pending;
         st.scanned = true;
         st.scan_hint = scan_hint(&report);
@@ -4249,7 +4274,12 @@ impl<B: VolumeBackend> VolumeManager<B> {
         let mut confirmed = Vec::new();
         let mut keys = Vec::new();
         {
-            let State { asw, dsw, .. } = &mut *st;
+            let State {
+                asw,
+                dsw,
+                inventory,
+                ..
+            } = &mut *st;
             for (key, v) in asw.iter_mut() {
                 let Some(csi) = v.csi.as_ref().filter(|c| !c.ephemeral) else {
                     continue;
@@ -4260,7 +4290,7 @@ impl<B: VolumeBackend> VolumeManager<B> {
                 // decides both ways; a stage this pass wants loses an earlier
                 // pass's permission (and [`unstage`] re-checks it after its
                 // durable intent).
-                if owned {
+                if owned || inventory.as_ref().is_some_and(|pass| !pass.contains(key)) {
                     v.unowned_confirmed = false;
                 } else if v.reconstructed
                     && v.global != GlobalMountState::NotStaged
@@ -4348,8 +4378,10 @@ impl<B: VolumeBackend> VolumeManager<B> {
     /// (B), RC16FC-05-R9-05).
     #[must_use]
     pub fn unowned_stage_candidates(&self) -> Vec<(String, String)> {
-        let st = self.shared.lock();
-        st.asw
+        let mut st = self.shared.lock();
+        let mut pass = BTreeSet::new();
+        let candidates = st
+            .asw
             .iter()
             .filter(|(key, v)| {
                 v.reconstructed
@@ -4357,11 +4389,14 @@ impl<B: VolumeBackend> VolumeManager<B> {
                     && !v.has_publications()
                     && st.dsw.volume(key).is_none()
             })
-            .filter_map(|(_, v)| {
+            .filter_map(|(key, v)| {
                 let csi = v.csi.as_ref().filter(|c| !c.ephemeral)?;
+                pass.insert(key.clone());
                 Some((csi.volume_handle.clone(), v.stage_pv.clone()))
             })
-            .collect()
+            .collect();
+        st.inventory = Some(pass);
+        candidates
     }
 
     /// Every non-ephemeral CSI volume with anything left on this node, by
@@ -4472,6 +4507,7 @@ impl<B: VolumeBackend> VolumeManager<B> {
             volume_handle: volume_handle.to_owned(),
             ephemeral: false,
         };
+        invalidate_inventory(&mut st, &key);
         let v = st.asw.entry(&key, VolumePlugin::Csi, Some(identity));
         if v.foreign.is_some() {
             return false;
