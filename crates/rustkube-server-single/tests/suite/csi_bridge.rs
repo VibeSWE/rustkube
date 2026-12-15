@@ -4161,6 +4161,18 @@ async fn csi_bridge_r10_an_unverified_recovered_pv_is_reverified_for_the_success
     });
     depart(&b, &["rv-a"]).await;
     Bridge::unpublish_direct(&csi2, &p2.metadata.uid).await;
+    // S45 requires a complete scan, even after the stray mount goes.
+    // Check the hold, then retire this fixture's corrupt journal too.
+    let journal = stray.parent().unwrap().join("vol_data.json");
+    assert_eq!(std::fs::read(&journal).unwrap(), b"{corrupt");
+    assert!(csi2.volumes_in_use_synced().is_err());
+    assert_eq!(called(mock, "NodeUnstageVolume", "h-rv1"), 0);
+    std::fs::remove_file(journal).unwrap();
+    eventually(
+        "complete scan after stray journal repair",
+        move || async move { h2.volumes_in_use_synced().ok() },
+    )
+    .await;
     unstaged_eventually(mock, "h-rv1").await;
     csi2.shutdown();
     b.stop().await;
