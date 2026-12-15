@@ -342,6 +342,42 @@ fn additive_delta(
     })
 }
 
+#[derive(Clone, Copy)]
+struct GrantProof {
+    generated: bool,
+    converged: bool,
+    node_binding_proven: bool,
+}
+
+fn is_node_user_prefix(s: &Subject) -> bool {
+    s.kind == "User" && s.name.starts_with("system:node:")
+}
+
+fn is_valid_writer_node_user(s: &Subject) -> bool {
+    s.kind == "User"
+        && s.namespace.is_empty()
+        && s.api_group == "rbac.authorization.k8s.io"
+        && s.name
+            .strip_prefix("system:node:")
+            .is_some_and(|n| !n.is_empty())
+}
+
+/// True when `live` matches `reconcile_system_node_binding`'s exact
+/// filtered-non-node-plus-optional-single-active-node result from `base`,
+/// including reordering an imported node user behind operator subjects.
+fn matches_node_binding_writer_shape(base: &[Subject], live: &[Subject]) -> bool {
+    let non_node: Vec<&Subject> = base.iter().filter(|s| !is_node_user_prefix(s)).collect();
+    if live.len() == non_node.len() {
+        live.iter().zip(non_node).all(|(l, b)| l == b)
+    } else if live.len() == non_node.len() + 1 {
+        live.split_last().is_some_and(|(last, rest)| {
+            is_valid_writer_node_user(last) && rest.iter().zip(non_node).all(|(l, b)| l == b)
+        })
+    } else {
+        false
+    }
+}
+
 /// Match the writer, including what it cannot remove. Namespaced bootstrap
 /// grants and ordinary cluster grants are create-only.
 fn rustkube_delta(
@@ -350,8 +386,7 @@ fn rustkube_delta(
     base: &View<'_>,
     live: &View<'_>,
     exp: &View<'_>,
-    generated: bool,
-    converged: bool,
+    proof: GrantProof,
 ) -> Result<(), String> {
     use rustkube_server_single::authz::{ROLE_BOOTSTRAP, ROLE_RBAC_SYNCER};
     if live.meta.name != exp.meta.name
@@ -359,7 +394,7 @@ fn rustkube_delta(
         || base.meta.name != live.meta.name
         || base.meta.namespace != live.meta.namespace
         || live.meta.uid.is_empty()
-        || (!generated && base.meta.uid != live.meta.uid)
+        || (!proof.generated && base.meta.uid != live.meta.uid)
     {
         return Err("metadata identity or UID".to_owned());
     }
@@ -392,39 +427,42 @@ fn rustkube_delta(
     if base.role_ref != live.role_ref {
         return Err("roleRef".to_owned());
     }
-    let additive = || !generated && additive_delta(id, name, base, live, exp);
+    let additive = || !proof.generated && additive_delta(id, name, base, live, exp);
     if let (Some(b), Some(l), Some(e)) = (base.rules, live.rules, exp.rules) {
         let set = |rules: &[PolicyRule]| rules.iter().map(rule_key).collect::<BTreeSet<_>>();
-        let cluster = id == ResourceId::ClusterRoles && !generated;
+        let cluster = id == ResourceId::ClusterRoles && !proof.generated;
         let rewrite = cluster
             && matches!(name, "system:node" | ROLE_RBAC_SYNCER | ROLE_BOOTSTRAP)
             && set(l) == set(e);
-        let aggregate = id == ResourceId::ClusterRoles && live.agg.is_some() && converged;
-        let unchanged = if generated { set(b) == set(l) } else { b == l };
+        let aggregate = id == ResourceId::ClusterRoles && live.agg.is_some() && proof.converged;
+        let unchanged = if proof.generated {
+            set(b) == set(l)
+        } else {
+            b == l
+        };
         if !unchanged && !rewrite && !aggregate && !additive() {
             return Err("rules".to_owned());
         }
     }
-    if base.subjects != live.subjects {
-        let binding = id == ResourceId::ClusterRoleBindings && live.role_ref == exp.role_ref;
-        // The node writer strips ALL node users, then appends at most one.
-        // An imported removal is ambiguous. Only allow the zero-to-one case
-        // after the entire, unchanged non-node sequence.
-        let node = binding
-            && name == "system:node"
-            && !base
-                .subjects
-                .iter()
-                .any(|s| s.kind == "User" && s.name.starts_with("system:node:"))
-            && live.subjects.split_last().is_some_and(|(s, rest)| {
-                rest == base.subjects
-                    && s.kind == "User"
-                    && s.namespace.is_empty()
-                    && s.api_group == "rbac.authorization.k8s.io"
-                    && s.name
-                        .strip_prefix("system:node:")
-                        .is_some_and(|n| !n.is_empty())
-            });
+    let is_system_node_binding = id == ResourceId::ClusterRoleBindings && name == "system:node";
+    if is_system_node_binding && proof.generated {
+        // Generated system:node bindings require writer publication proof so
+        // an unproven or operator-edited binding is never dropped by guess.
+        if live.role_ref != exp.role_ref
+            || !proof.node_binding_proven
+            || !matches_node_binding_writer_shape(base.subjects, live.subjects)
+        {
+            return Err("subjects".to_owned());
+        }
+    } else if base.subjects != live.subjects {
+        // The node writer strips ALL node users, then appends at most the active
+        // local node user. Require durable writer publication proof bound to
+        // this exact UID and predecessor so operator replacements, disable-agent
+        // additions and unproven old grants fail closed.
+        let node = is_system_node_binding
+            && live.role_ref == exp.role_ref
+            && proof.node_binding_proven
+            && matches_node_binding_writer_shape(base.subjects, live.subjects);
         if !node && !additive() {
             return Err("subjects".to_owned());
         }
@@ -443,11 +481,13 @@ impl RbacRollback {
     }
 
     pub(super) fn index_publications(&mut self, src: &super::export::RkSnapSource) {
-        use rk_apiserver::pipeline::publication::PREFIX;
+        use rk_apiserver::pipeline::publication::is_record_key;
         for kv in &src.kvs {
-            if kv.key.starts_with(PREFIX.as_bytes()) && !src.ttls.contains_key(&kv.key) {
+            if !src.ttls.contains_key(&kv.key) {
                 if let Ok(key) = core::str::from_utf8(&kv.key) {
-                    self.publications.insert(key.to_owned(), kv.value.clone());
+                    if is_record_key(key) {
+                        self.publications.insert(key.to_owned(), kv.value.clone());
+                    }
                 }
             }
         }
@@ -541,6 +581,27 @@ impl RbacRollback {
         }
     }
 
+    fn node_binding_proven(&self, name: &str, base: Option<&Obj>, live: &Obj) -> bool {
+        if name != "system:node" {
+            return false;
+        }
+        let Obj::Crb(live_crb) = live else {
+            return false;
+        };
+        let base_crb = match base {
+            Some(Obj::Crb(b)) => Some(b),
+            Some(_) => return false,
+            None => None,
+        };
+        self.publications
+            .get(rk_apiserver::pipeline::publication::NODE_BINDING_KEY)
+            .is_some_and(|receipt| {
+                rk_apiserver::pipeline::publication::proves_node_binding(
+                    base_crb, live_crb, receipt,
+                )
+            })
+    }
+
     /// [`Self::decide`] for an RBAC object.
     fn decide_grant(
         &self,
@@ -570,15 +631,13 @@ impl RbacRollback {
                     entry.kind
                 ));
             }
-            return match rustkube_delta(
-                id,
-                name,
-                &exp.view(),
-                &live_obj.view(),
-                &exp.view(),
-                true,
-                self.converged.contains(name),
-            ) {
+            let proof = GrantProof {
+                generated: true,
+                converged: self.converged.contains(name),
+                node_binding_proven: self.node_binding_proven(name, None, &live_obj),
+            };
+            return match rustkube_delta(id, name, &exp.view(), &live_obj.view(), &exp.view(), proof)
+            {
                 Ok(()) => Decision::Drop(entry),
                 Err(field) => Decision::Refuse(format!(
                     "{} {name}: {field} differs from the generated grant; reconcile this edit before rollback",
@@ -589,14 +648,18 @@ impl RbacRollback {
         let Some(base_obj) = Obj::decode(id, base) else {
             return Decision::Refuse("its import baseline record does not decode".to_owned());
         };
+        let proof = GrantProof {
+            generated: false,
+            converged: self.converged.contains(name),
+            node_binding_proven: self.node_binding_proven(name, Some(&base_obj), &live_obj),
+        };
         match rustkube_delta(
             id,
             name,
             &base_obj.view(),
             &live_obj.view(),
             &exp.view(),
-            false,
-            self.converged.contains(name),
+            proof,
         ) {
             Ok(()) => Decision::Baseline,
             Err(field) => {
@@ -826,41 +889,148 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn the_node_binding_may_gain_the_local_node_user() {
-        let key = format!("{CRB}system:node");
+    fn owned_node_binding() -> ClusterRoleBinding {
         let mut owned = control_plane_rbac()
             .cluster_role_bindings
             .get("system:node")
             .cloned()
             .expect("RustKube writes a system:node binding");
         owned.metadata.uid = "uid-binding".to_owned();
-        let mut base = owned.clone();
-        base.subjects.clear();
-        let rb = rollback(&[(key.clone(), json(&base))]);
-        let mut live = owned;
-        live.subjects.push(Subject {
+        owned
+    }
+
+    fn node_user_subject(name: &str) -> Subject {
+        Subject {
             kind: "User".to_owned(),
             api_group: "rbac.authorization.k8s.io".to_owned(),
-            name: "system:node:node-a".to_owned(),
+            name: format!("system:node:{name}"),
             namespace: String::new(),
-        });
-        assert_eq!(
-            decide(&rb, ResourceId::ClusterRoleBindings, &key, &json(&live)),
-            Decision::Baseline
-        );
-        live.subjects.push(Subject {
+        }
+    }
+
+    fn group_subject(name: &str) -> Subject {
+        Subject {
             kind: "Group".to_owned(),
             api_group: "rbac.authorization.k8s.io".to_owned(),
-            name: "user-team".to_owned(),
+            name: name.to_owned(),
             namespace: String::new(),
-        });
+        }
+    }
+
+    #[test]
+    fn the_node_binding_may_gain_the_local_node_user() {
+        use rk_apiserver::pipeline::publication::{NODE_BINDING_KEY, record_node_binding};
+
+        let key = format!("{CRB}system:node");
+        let owned = owned_node_binding();
+
+        // Zero-node baseline: unproven append must refuse; proven append restores baseline.
+        let mut base = owned;
+        base.subjects = vec![group_subject("system:nodes")];
+        let mut live_a = base.clone();
+        live_a.subjects.push(node_user_subject("node-a"));
+        let mut rb = rollback(&[(key.clone(), json(&base))]);
+        assert!(matches!(
+            decide(&rb, ResourceId::ClusterRoleBindings, &key, &json(&live_a)),
+            Decision::Refuse(_)
+        ));
+        rb.publications.insert(
+            NODE_BINDING_KEY.to_owned(),
+            record_node_binding(Some(&base), &live_a, None),
+        );
+        assert_eq!(
+            decide(&rb, ResourceId::ClusterRoleBindings, &key, &json(&live_a)),
+            Decision::Baseline
+        );
+
+        // Replacing node-a with node-b against node-a's receipt refuses.
+        let mut live_b = base;
+        live_b.subjects.push(node_user_subject("node-b"));
         let Decision::Refuse(why) =
-            decide(&rb, ResourceId::ClusterRoleBindings, &key, &json(&live))
+            decide(&rb, ResourceId::ClusterRoleBindings, &key, &json(&live_b))
+        else {
+            panic!("operator replacement of sole node user must refuse");
+        };
+        assert!(why.contains("`subjects`"), "{why}");
+
+        // Extra operator subject refuses.
+        let mut extra = live_a;
+        extra.subjects.push(group_subject("user-team"));
+        let Decision::Refuse(why) =
+            decide(&rb, ResourceId::ClusterRoleBindings, &key, &json(&extra))
         else {
             panic!("a user subject must be refused");
         };
         assert!(why.contains("`subjects`"), "{why}");
+    }
+
+    #[test]
+    fn generated_and_reordered_node_bindings_require_writer_proof() {
+        use rk_apiserver::pipeline::publication::{NODE_BINDING_KEY, record_node_binding};
+
+        let key = format!("{CRB}system:node");
+        let owned = owned_node_binding();
+
+        // Proven writer reorder ([node-a, ops] -> [ops, node-a]) restores baseline;
+        // unproven reorder refuses.
+        let mut reorder_base = owned.clone();
+        reorder_base.subjects = vec![node_user_subject("node-a"), group_subject("ops")];
+        let mut reordered = owned.clone();
+        reordered.subjects = vec![group_subject("ops"), node_user_subject("node-a")];
+        let mut rb_reorder = rollback(&[(key.clone(), json(&reorder_base))]);
+        assert!(matches!(
+            decide(
+                &rb_reorder,
+                ResourceId::ClusterRoleBindings,
+                &key,
+                &json(&reordered)
+            ),
+            Decision::Refuse(_)
+        ));
+        rb_reorder.publications.insert(
+            NODE_BINDING_KEY.to_owned(),
+            record_node_binding(Some(&reorder_base), &reordered, None),
+        );
+        assert_eq!(
+            decide(
+                &rb_reorder,
+                ResourceId::ClusterRoleBindings,
+                &key,
+                &json(&reordered)
+            ),
+            Decision::Baseline
+        );
+
+        // Generated system:node binding requires writer proof for both [] and [node-a].
+        let mut gen_a = owned.clone();
+        gen_a.subjects = vec![node_user_subject("node-a")];
+        let mut gen_empty = owned;
+        gen_empty.subjects.clear();
+        for gen_obj in [&gen_a, &gen_empty] {
+            let mut rb_gen = rollback(&[]);
+            assert!(matches!(
+                decide(
+                    &rb_gen,
+                    ResourceId::ClusterRoleBindings,
+                    &key,
+                    &json(gen_obj)
+                ),
+                Decision::Refuse(_)
+            ));
+            rb_gen.publications.insert(
+                NODE_BINDING_KEY.to_owned(),
+                record_node_binding(None, gen_obj, None),
+            );
+            assert!(matches!(
+                decide(
+                    &rb_gen,
+                    ResourceId::ClusterRoleBindings,
+                    &key,
+                    &json(gen_obj)
+                ),
+                Decision::Drop(_)
+            ));
+        }
     }
 
     #[test]

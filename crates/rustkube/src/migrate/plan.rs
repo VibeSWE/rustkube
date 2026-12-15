@@ -1559,7 +1559,7 @@ pub fn plan_with(src: &Source, local_node: Option<&str>, reissue_legacy_sa_token
         } else if key == BASELINE_COMPLETE_KEY {
             p.source_baseline_complete = Some(kv.clone());
         } else if key.starts_with(BASELINE_PREFIX)
-            || key.starts_with(rk_apiserver::pipeline::publication::PREFIX)
+            || rk_apiserver::pipeline::publication::is_record_key(key)
         {
             p.source_baseline.insert(kv.key.clone(), kv.clone());
         } else if let Some(reason) = static_skip(key) {
