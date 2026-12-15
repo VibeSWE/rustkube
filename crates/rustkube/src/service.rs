@@ -718,30 +718,9 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     if a.print {
         return print_units(out, &mode, &units);
     }
-    if !rustix::process::geteuid().is_root() {
-        drop(writeln!(
-            err,
-            "rustkube: install-service must run as root: `sudo {} install-service …` \
-             (`--print` shows the unit without installing it)",
-            bin.display()
-        ));
-        return EXIT_REFUSED;
-    }
-    if !systemd_booted() {
-        return fail(
-            err,
-            "systemd is not running on this host: `rustkube install-service --print` shows \
-             the unit to adapt to your init system",
-        );
-    }
-    if let Err(msg) = type_exec_supported(systemd_version().as_deref()) {
-        return refuse(err, &msg);
-    }
-    // F-324 R9-2: one install-service or uninstall at a time, from the
-    // first read of the host to the last write.
-    let lock = match crate::quiesce::lock() {
-        Ok(l) => l,
-        Err(msg) => return refuse(err, &msg),
+    let lock = match install_lock(&bin, err) {
+        Ok(guard) => guard,
+        Err(code) => return code,
     };
     // F-324 R9-7: the configuration this install leaves, read once through
     // the checked reader and edited here (install.sh never reads it).
@@ -823,6 +802,39 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         drop(writeln!(out, "agent join: {state}"));
     }
     0
+}
+
+/// Validate the host and return the guard held through the final restart.
+fn install_lock(bin: &Path, err: &mut dyn Write) -> Result<crate::quiesce::HostLock, u8> {
+    if !rustix::process::geteuid().is_root() {
+        drop(writeln!(
+            err,
+            "rustkube: install-service must run as root: `sudo {} install-service …` \
+             (`--print` shows the unit without installing it)",
+            bin.display()
+        ));
+        return Err(EXIT_REFUSED);
+    }
+    if !systemd_booted() {
+        return Err(fail(
+            err,
+            "systemd is not running on this host: `rustkube install-service --print` shows \
+             the unit to adapt to your init system",
+        ));
+    }
+    if let Err(msg) = type_exec_supported(systemd_version().as_deref()) {
+        return Err(refuse(err, &msg));
+    }
+    // F-324 R9-2: one install-service or uninstall at a time, from the
+    // first read of the host to the last write.
+    let lock = match crate::quiesce::lock() {
+        Ok(l) => l,
+        Err(msg) => return Err(refuse(err, &msg)),
+    };
+    if let Err(msg) = crate::uninstall::pending::check() {
+        return Err(refuse(err, &msg));
+    }
+    Ok(lock)
 }
 
 /// `--print`: the unit(s), and an agent's bootstrap kubeconfig.

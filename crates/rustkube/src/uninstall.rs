@@ -110,6 +110,7 @@ use crate::json;
 pub mod exec;
 pub mod handles;
 pub mod overlay;
+pub(crate) mod pending;
 pub mod planner;
 pub mod scan;
 
@@ -135,6 +136,11 @@ options:
   --keep-data     keep the data dirs and /etc/rustkube (reinstall resumes the cluster)
   --bin PATH      the installed binary (default: /usr/local/bin/rustkube)
   -o json         one JSON object on stdout
+
+An interrupted tree removal blocks retries, including --keep-data. Inspect
+/var/lib/.rustkube-uninstall.pending for the original and staged paths and
+identity. Resolve that entry before clearing the record. Never remove other
+similarly named paths.
 
 rollback to an older release (or a move to K3s): run this release's
 `rustkube uninstall --keep-data`, then REBOOT the host, then install the
@@ -255,6 +261,9 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
             Err(msg) => return refuse(out, err, as_json, &msg),
         }
     };
+    if let Err(msg) = pending::check() {
+        return refuse(out, err, as_json, &msg);
+    }
     let mut layout = Layout::defaults();
     if let Some(b) = a.bin {
         layout.bin = b;
@@ -398,6 +407,7 @@ fn rescan(
 
 /// U5: opens `layout`'s fixed roots ([`handles::roots`]) once.
 fn open_handles(layout: &Layout) -> Result<handles::Handles, String> {
+    pending::check()?;
     let t = std::fs::read_to_string("/proc/self/mountinfo")
         .map_err(|e| format!("read /proc/self/mountinfo: {e}"))?;
     handles::Handles::open(&handles::roots(layout), &t)

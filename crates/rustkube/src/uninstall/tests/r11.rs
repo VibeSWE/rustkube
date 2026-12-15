@@ -153,3 +153,68 @@ fn deleted_installed_worker_still_matches() {
     assert!(child.wait().unwrap().success());
     assert!(found);
 }
+
+fn remove_data(layout: &Layout, data: PathBuf) -> Result<(), String> {
+    let h = open_handles(layout)?;
+    let pins = h.pin_plan(layout, &[Step::RemoveTree(data)], &mountinfo());
+    let pin = pins.get(0).unwrap().as_ref().unwrap();
+    h.act_pinned(pin, handles::Op::RemoveTree)
+}
+
+#[test]
+fn r10_4_retry_reports_the_interrupted_tree_without_sweeping_siblings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (data, layout) = r10::data_layout(&root, &[]);
+    let sibling = root.join(format!(".rk-uninstall-{}-0", std::process::id()));
+    let staged = root.join(format!(".rk-uninstall-{}-1", std::process::id()));
+    std::fs::create_dir(&sibling).unwrap();
+    std::fs::write(sibling.join("keep"), b"unrelated").unwrap();
+    let hook = crate::testhook::set(|point| {
+        assert_ne!(point, "u11-staged", "simulated interruption after rename");
+    });
+    let interrupted = std::panic::catch_unwind(|| remove_data(&layout, data.clone()));
+    drop(hook);
+    assert!(interrupted.is_err() && !data.exists());
+    assert_eq!(std::fs::read(staged.join("pki/marker")).unwrap(), b"r10");
+    // Fresh handles, no previous plan, no installed commands or host scan.
+    let retry = open_handles(&layout).map(|h| {
+        let (scan, _) = (fixture(&|_| Ok(Vec::new())).scan)(&layout, &h);
+        plan(&layout, &scan, Options::default()).steps
+    });
+    assert_eq!(std::fs::read(sibling.join("keep")).unwrap(), b"unrelated");
+    assert!(
+        retry
+            .as_ref()
+            .is_err_and(|e| e.contains("incomplete uninstall")
+                && e.contains(&*data.to_string_lossy())
+                && e.contains(&*staged.to_string_lossy())
+                && e.contains("device")
+                && e.contains("inode")),
+        "R10-4 DEFECT: retry lost the staged tree: {retry:?}"
+    );
+}
+
+#[test]
+fn r10_4_final_rmdir_failure_restores_the_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (data, layout) = r10::data_layout(&root, &[]);
+    let staged = root.join(format!(".rk-uninstall-{}-0", std::process::id()));
+    let hook = crate::testhook::set(move |point| {
+        if point == "u11-rmdir" {
+            std::fs::write(staged.join("late"), b"keep").unwrap();
+        }
+    });
+    let failed = remove_data(&layout, data.clone());
+    drop(hook);
+    assert!(
+        failed.as_ref().is_err_and(|e| e.contains("rmdir")),
+        "{failed:?}"
+    );
+    assert!(
+        data.join("late").exists() && open_handles(&layout).is_ok(),
+        "R10-4 DEFECT: failed final rmdir stranded a staged tree"
+    );
+    remove_data(&layout, data).unwrap();
+}
