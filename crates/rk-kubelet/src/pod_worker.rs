@@ -5962,9 +5962,12 @@ impl<E: KubeletEnv> Worker<E> {
                     id: id.to_owned(),
                     ..Observed::default()
                 };
-                self.st
-                    .journal
-                    .insert(name.to_owned(), Entry::first(name, kind, &o));
+                // Local preparation precedes both Create and Start. Only
+                // this worker can prove nonissuance here: external and
+                // legacy intents must remain conservative.
+                let mut entry = Entry::first(name, kind, &o);
+                entry.unstarted = true;
+                self.st.journal.insert(name.to_owned(), entry);
                 true
             }
         };
@@ -5997,8 +6000,8 @@ impl<E: KubeletEnv> Worker<E> {
 
     /// F-340: the intended start definitely did not happen (its creation
     /// failed, or the never-started record was removed): back to the entry
-    /// before. Best effort: a failed write keeps the intent, recovered as a
-    /// lost attempt until the next write.
+    /// before. A failed rollback write leaves the last durable intent,
+    /// including any checkpointed proof of nonexecution.
     fn journal_rollback(&mut self, name: &str, before: Option<Entry>) {
         self.journal_restore(name, before);
         let _kept = self.persist_journal().is_err();
