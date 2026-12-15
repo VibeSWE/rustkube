@@ -44,6 +44,7 @@ pub mod bootstrap;
 pub mod cli;
 pub mod config;
 pub mod config_file;
+pub mod control_plane_rbac;
 pub mod controllers;
 mod coredns;
 #[cfg(feature = "cri")]
