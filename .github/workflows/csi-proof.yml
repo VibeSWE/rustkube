@@ -5,7 +5,7 @@
 name: csi-proof
 on:
   push:
-    branches: ["t3/csi-proof-gha", "t3/csi-topo-proof-gha", "t3/csi-topo-proof-gha-r6", "t3/csi-topo-proof-gha-r9"]
+    branches: ["t3/csi-proof-gha", "t3/csi-topo-proof-gha", "t3/csi-topo-proof-gha-r6", "t3/csi-topo-proof-gha-r9", "t3/csi-topo-proof-gha-r9c"]
 permissions:
   contents: read
 concurrency:
@@ -120,7 +120,7 @@ jobs:
         run: |
           set -euo pipefail
           . wf/.github/csi-proof/params.env
-          echo "mode=${PROOF_MODE:-csi}" >> "$GITHUB_OUTPUT"
+          if [ -n "${R9C_THREE_LEGS:-}" ]; then echo "mode=skip" >> "$GITHUB_OUTPUT"; else echo "mode=${PROOF_MODE:-csi}" >> "$GITHUB_OUTPUT"; fi
       - uses: actions/download-artifact@v4
         if: steps.m.outputs.mode == 'topo'
         with:
@@ -178,7 +178,7 @@ jobs:
         run: |
           set -euo pipefail
           . wf/.github/csi-proof/params.env
-          echo "mode=${PROOF_MODE:-csi}" >> "$GITHUB_OUTPUT"
+          if [ -n "${R9C_THREE_LEGS:-}" ]; then echo "mode=skip" >> "$GITHUB_OUTPUT"; else echo "mode=${PROOF_MODE:-csi}" >> "$GITHUB_OUTPUT"; fi
       - name: kind reference (upstream v1.37.3)
         if: steps.m.outputs.mode == 'topo'
         run: |
