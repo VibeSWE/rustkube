@@ -16,6 +16,8 @@
 use core::convert::Infallible;
 use core::pin::Pin;
 use core::task::{Context, Poll};
+use std::borrow::Cow;
+use std::io::Read as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,17 +32,18 @@ use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use rk_apf::{ApfController, ApfError, Permit, WorkEstimate};
+use rk_apiserver::httpcache::{ContentEncoding, negotiate_watch_encoding};
 use rk_apiserver::node_proxy::ProxyRoute;
 use rk_apiserver::rest::{WatchResponse, error_response};
 use rk_apiserver::server::{
     BOOKMARK_INTERVAL, BodyError, DEFAULT_BODY_READ_TIMEOUT, DEFAULT_WATCH_TIMEOUT, DRAIN_TIMEOUT,
-    MAX_BODY_BYTES, ResBody as ProxiedBody, TLS_HANDSHAKE_TIMEOUT, extract_authorization_header,
-    next_bookmark_time, watch_deadline,
+    MAX_BODY_BYTES, ResBody as ProxiedBody, TLS_HANDSHAKE_TIMEOUT, WatchCompressor,
+    encode_watch_batch, flush_watch_trailer, next_bookmark_time, watch_deadline,
 };
 use rk_apiserver::{
-    ApiError, ApiPipeline, Authenticator, Authorizer, AuthzAttributes, ConnPeer, Credentials,
-    Decision, ImpersonationRequest, NodeProxy, PreBodyDecision, RestReply, RestRequest,
-    RestResponse, TlsConfig, WatchOut,
+    ApiError, ApiPipeline, Authenticator, Authorizer, AuthzAttributes, ConnPeer, Decision,
+    ImpersonationRequest, NodeProxy, PreBodyDecision, RestReply, RestRequest, RestResponse,
+    TlsConfig,
 };
 use rk_client_api::Identity;
 use rk_metrics::{Format, PROMETHEUS_CONTENT_TYPE};
@@ -59,6 +62,8 @@ use crate::ha_server::RbacFreshness;
 use crate::store::ControlPlaneStore;
 
 const WATCH_BUFFER: usize = 16;
+/// Maximum zstd window log (`2^23 = 8 MiB`) accepted on incoming request bodies.
+const MAX_REQUEST_ZSTD_WINDOW_LOG: u32 = 23;
 
 /// Response body: complete buffer, streamed watch frames, or a response relayed
 /// from a node/proxied backend (`pods/log`, `*/proxy`, upgrade handshakes) or
@@ -436,12 +441,14 @@ async fn accept_loop<S>(
                     };
                     // Bound per-connection TLS send/receive buffers on stalled watches.
                     tls.get_mut().1.set_buffer_limit(Some(64 * 1024));
-                    let certs: Vec<Vec<u8>> = tls
-                        .get_ref()
-                        .1
-                        .peer_certificates()
-                        .map(|c| c.iter().map(|d| d.as_ref().to_vec()).collect())
-                        .unwrap_or_default();
+                    let certs: Arc<[Box<[u8]>]> = tls.get_ref().1.peer_certificates().map_or_else(
+                        || Arc::from([]),
+                        |c| {
+                            c.iter()
+                                .map(|d| d.as_ref().to_vec().into_boxed_slice())
+                                .collect()
+                        },
+                    );
                     Box::pin(serve_conn(TokioIo::new(tls), peer_addr, certs, shared)).await;
                 }));
             }
@@ -463,7 +470,7 @@ async fn accept_loop<S>(
 async fn serve_conn<S, I>(
     io: TokioIo<I>,
     peer_addr: SocketAddr,
-    certs: Vec<Vec<u8>>,
+    certs: Arc<[Box<[u8]>]>,
     shared: Arc<Shared<S>>,
 ) where
     S: KvStore + 'static,
@@ -471,7 +478,7 @@ async fn serve_conn<S, I>(
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut stop = shared.stop.clone();
-    let peer = Arc::new(ConnPeer::new(certs));
+    let peer = Arc::new(ConnPeer::from_shared(certs));
     let mut builder = AutoBuilder::new(TokioExecutor::new());
     builder
         .http1()
@@ -513,29 +520,77 @@ async fn stopped(stop: &mut watch::Receiver<Option<Instant>>) -> Instant {
     }
 }
 
-/// Every value of a list-valued header joined with `", "` (`""` when absent).
-fn header_list(req: &Request<Incoming>, name: &http::header::HeaderName) -> String {
-    let mut out = String::new();
-    for v in req.headers().get_all(name) {
+/// A list-valued header (`#element` ABNF): every field line joined with `, `
+/// (RFC 9110 §5.3); non-visible-ASCII lines are skipped. Borrows without
+/// allocating for the common single-header-line or absent case.
+fn header_list_cow<'a>(
+    headers: &'a http::HeaderMap,
+    name: &http::header::HeaderName,
+) -> Cow<'a, str> {
+    let mut first: Option<&'a str> = None;
+    let mut out: Option<String> = None;
+    for v in headers.get_all(name) {
         let Ok(v) = v.to_str() else {
             continue;
         };
         if v.trim().is_empty() {
             continue;
         }
-        if !out.is_empty() {
-            out.push_str(", ");
+        if let Some(buf) = &mut out {
+            buf.push_str(", ");
+            buf.push_str(v);
+        } else if let Some(prev) = first {
+            let mut buf = String::with_capacity(prev.len() + 2 + v.len());
+            buf.push_str(prev);
+            buf.push_str(", ");
+            buf.push_str(v);
+            out = Some(buf);
+        } else {
+            first = Some(v);
         }
-        out.push_str(v);
     }
-    out
+    match out {
+        Some(s) => Cow::Owned(s),
+        None => Cow::Borrowed(first.unwrap_or("")),
+    }
 }
 
-fn header(req: &Request<Incoming>, name: http::header::HeaderName) -> &str {
-    req.headers()
+fn header_from(headers: &http::HeaderMap, name: http::header::HeaderName) -> &str {
+    headers
         .get(name)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
+}
+
+/// Borrowed counterpart of `extract_authorization_header` (zero heap
+/// allocations on the request hot path). Returns `Some("\0")` fail-closed on
+/// non-UTF-8 or duplicate `Authorization` headers so malformed credentials
+/// never downgrade to anonymous.
+fn extract_authorization_header_borrowed(headers: &http::HeaderMap) -> Option<&str> {
+    let mut auth_headers = headers.get_all(http::header::AUTHORIZATION).iter();
+    match (auth_headers.next(), auth_headers.next()) {
+        (None, _) => None,
+        (Some(v), None) => match v.to_str() {
+            Ok(s) => Some(s),
+            Err(_) => Some("\0"),
+        },
+        (Some(_), Some(_)) => Some("\0"),
+    }
+}
+
+/// Zero-alloc `Cow<'static, str>` for standard HTTP methods; allocates only for
+/// custom extension methods.
+fn method_cow(m: &http::Method) -> Cow<'static, str> {
+    match *m {
+        http::Method::GET => Cow::Borrowed("GET"),
+        http::Method::POST => Cow::Borrowed("POST"),
+        http::Method::PUT => Cow::Borrowed("PUT"),
+        http::Method::DELETE => Cow::Borrowed("DELETE"),
+        http::Method::PATCH => Cow::Borrowed("PATCH"),
+        http::Method::HEAD => Cow::Borrowed("HEAD"),
+        http::Method::OPTIONS => Cow::Borrowed("OPTIONS"),
+        _ => Cow::Owned(m.as_str().to_owned()),
+    }
 }
 
 fn warning_value(msg: &str) -> Option<HeaderValue> {
@@ -635,33 +690,104 @@ fn strip_head_body(
     resp
 }
 
-async fn read_body(req: Request<Incoming>, timeout: Duration) -> Result<Bytes, ApiError> {
-    let declared = req
-        .headers()
+fn parse_request_content_encoding(raw: &str) -> Result<ContentEncoding, ApiError> {
+    let mut coding: Option<ContentEncoding> = None;
+    for part in raw.split(',') {
+        let tok = part.trim();
+        if tok.is_empty() || tok.eq_ignore_ascii_case("identity") {
+            continue;
+        }
+        if coding.is_some() {
+            return Err(unsupported_content_encoding(raw));
+        }
+        if tok.eq_ignore_ascii_case("zstd") {
+            coding = Some(ContentEncoding::Zstd);
+        } else if tok.eq_ignore_ascii_case("gzip") || tok.eq_ignore_ascii_case("x-gzip") {
+            coding = Some(ContentEncoding::Gzip);
+        } else {
+            return Err(unsupported_content_encoding(tok));
+        }
+    }
+    Ok(coding.unwrap_or(ContentEncoding::Identity))
+}
+
+fn decompress_request_body(
+    raw: Bytes,
+    encoding: ContentEncoding,
+    max_bytes: usize,
+) -> Result<Bytes, ApiError> {
+    if encoding == ContentEncoding::Identity || raw.is_empty() {
+        return Ok(raw);
+    }
+    let cap = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut out = Vec::with_capacity(raw.len().min(max_bytes));
+    match encoding {
+        ContentEncoding::Identity => return Ok(raw),
+        ContentEncoding::Zstd => {
+            let mut dec = zstd::stream::read::Decoder::new(raw.as_ref())
+                .map_err(|e| ApiError::bad_request(format!("invalid zstd request body: {e}")))?;
+            dec.window_log_max(MAX_REQUEST_ZSTD_WINDOW_LOG)
+                .map_err(|e| ApiError::bad_request(format!("invalid zstd request body: {e}")))?;
+            dec.take(cap)
+                .read_to_end(&mut out)
+                .map_err(|e| ApiError::bad_request(format!("invalid zstd request body: {e}")))?;
+        }
+        ContentEncoding::Gzip => {
+            let dec = flate2::read::MultiGzDecoder::new(raw.as_ref());
+            dec.take(cap)
+                .read_to_end(&mut out)
+                .map_err(|e| ApiError::bad_request(format!("invalid gzip request body: {e}")))?;
+        }
+    }
+    if out.len() > max_bytes {
+        return Err(too_large());
+    }
+    Ok(Bytes::from(out))
+}
+
+async fn read_body(
+    headers: &http::HeaderMap,
+    body: Incoming,
+    timeout: Duration,
+) -> Result<Bytes, ApiError> {
+    let content_encoding = header_list_cow(headers, &http::header::CONTENT_ENCODING);
+    let encoding = parse_request_content_encoding(content_encoding.as_ref())?;
+    let declared = headers
         .get(CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<usize>().ok());
     if declared.is_some_and(|n| n > MAX_BODY_BYTES) {
         return Err(too_large());
     }
-    match tokio::time::timeout(
-        timeout,
-        Limited::new(req.into_body(), MAX_BODY_BYTES).collect(),
-    )
-    .await
-    {
-        Ok(Ok(c)) => Ok(c.to_bytes()),
-        Ok(Err(e))
-            if e.downcast_ref::<http_body_util::LengthLimitError>()
-                .is_some() =>
-        {
-            Err(too_large())
-        }
-        Ok(Err(e)) => Err(ApiError::bad_request(format!(
-            "error reading request body: {e}"
-        ))),
-        Err(_elapsed) => Err(body_timeout()),
-    }
+    let raw =
+        match tokio::time::timeout(timeout, Limited::new(body, MAX_BODY_BYTES).collect()).await {
+            Ok(Ok(c)) => c.to_bytes(),
+            Ok(Err(e))
+                if e.downcast_ref::<http_body_util::LengthLimitError>()
+                    .is_some() =>
+            {
+                return Err(too_large());
+            }
+            Ok(Err(e)) => {
+                return Err(ApiError::bad_request(format!(
+                    "error reading request body: {e}"
+                )));
+            }
+            Err(_elapsed) => return Err(body_timeout()),
+        };
+    decompress_request_body(raw, encoding, MAX_BODY_BYTES)
+}
+
+#[cold]
+#[inline(never)]
+fn unsupported_content_encoding(encoding: &str) -> ApiError {
+    ApiError::from_status(rk_api_meta::Status::failure(
+        415,
+        "UnsupportedMediaType",
+        format!("unsupported request Content-Encoding: {encoding}"),
+    ))
 }
 
 #[cold]
@@ -699,7 +825,7 @@ fn is_readyz_path(path: &str) -> bool {
 
 struct HandleOutcome {
     response: Response<ResBody>,
-    identity: Option<Identity>,
+    identity: Option<Arc<Identity>>,
     status_code: u16,
     reason: String,
 }
@@ -958,20 +1084,12 @@ fn handle_readyz_not_ready(
     (resp, 503, reason_detail.to_owned())
 }
 
-/// Negotiation headers of one request.
-struct ReqHeaders {
-    accept: String,
-    content_type: String,
-    user_agent: String,
-    if_none_match: String,
-    accept_encoding: String,
-}
-
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn handle_inner<S>(
     shared: &Arc<Shared<S>>,
     peer: &ConnPeer,
-    req: Request<Incoming>,
+    parts: http::request::Parts,
+    body: Incoming,
     raw_method: &str,
     method: Method,
     target: &str,
@@ -981,20 +1099,12 @@ where
     S: KvStore + 'static,
     S::Watch: 'static,
 {
-    let hdrs = ReqHeaders {
-        accept: header_list(&req, &http::header::ACCEPT),
-        content_type: header(&req, CONTENT_TYPE).to_owned(),
-        user_agent: header(&req, http::header::USER_AGENT).to_owned(),
-        if_none_match: header_list(&req, &http::header::IF_NONE_MATCH),
-        accept_encoding: header_list(&req, &http::header::ACCEPT_ENCODING),
-    };
-    let accept = hdrs.accept.as_str();
-
     // Defense-in-depth: never serve external HTTPS traffic until persisted RBAC is authoritative.
     if !shared.rbac_authoritative.load(Ordering::Acquire) {
+        let accept = header_list_cow(&parts.headers, &http::header::ACCEPT);
         let msg = "server RBAC policy not yet loaded".to_owned();
         let resp = full(error_response(
-            accept,
+            accept.as_ref(),
             &ApiError::from_status(rk_api_meta::Status::failure(
                 503,
                 "ServiceUnavailable",
@@ -1009,25 +1119,20 @@ where
         };
     }
 
-    let authorization = extract_authorization_header(req.headers());
-    let chain: Vec<&[u8]> = peer.certs().iter().map(Vec::as_slice).collect();
-    let (imp, imp_err) = match ImpersonationRequest::from_http_headers(req.headers()) {
+    let authorization = extract_authorization_header_borrowed(&parts.headers);
+    let (imp, imp_err) = match ImpersonationRequest::from_http_headers(&parts.headers) {
         Ok(i) => (i, None),
         Err(e) => (ImpersonationRequest::default(), Some(e)),
     };
-    let creds = Credentials {
-        client_cert_chain: &chain,
-        authorization: authorization.as_deref(),
-        x509_cache: Some(peer.x509_cache()),
-    };
     let mut repair_only = false;
-    let identity: Identity = match shared.authn.authenticate(&creds).await {
+    let identity: Arc<Identity> = match shared.authn.authenticate_arc(peer, authorization).await {
         Ok(caller) => {
             if let Some(e) = imp_err {
+                let accept = header_list_cow(&parts.headers, &http::header::ACCEPT);
                 let code = e.code();
                 let reason = e.status().message.clone();
                 return HandleOutcome {
-                    response: full(error_response(accept, &e)),
+                    response: full(error_response(accept.as_ref(), &e)),
                     identity: Some(caller),
                     status_code: code,
                     reason,
@@ -1039,22 +1144,23 @@ where
             // mutation or a connect / upgrade subresource also waits until this voter
             // installed its persisted admission configuration (`RbacFreshness`).
             if let Some(fresh) = &shared.rbac_fresh {
-                let gated = match policy_gate(method, path, req.headers(), &caller, !imp.is_empty())
-                {
-                    PolicyGate::Open => Ok(()),
-                    PolicyGate::ReadFresh => Box::pin(fresh.ensure_rbac_fresh()).await,
-                    PolicyGate::AdmissionOnly => fresh.admission_ready(),
-                    // Before admission is installed only a break-glass delete of an
-                    // entry that really fails to decode is served (checked once the
-                    // body is read: `break_glass_repair_body`).
-                    PolicyGate::Repair => {
-                        repair_only = fresh.admission_ready().is_err();
-                        Ok(())
-                    }
-                    PolicyGate::Full => Box::pin(fresh.ensure_fresh()).await,
-                };
+                let gated =
+                    match policy_gate(method, path, &parts.headers, &caller, !imp.is_empty()) {
+                        PolicyGate::Open => Ok(()),
+                        PolicyGate::ReadFresh => Box::pin(fresh.ensure_rbac_fresh()).await,
+                        PolicyGate::AdmissionOnly => fresh.admission_ready(),
+                        // Before admission is installed only a break-glass delete of an
+                        // entry that really fails to decode is served (checked once the
+                        // body is read: `break_glass_repair_body`).
+                        PolicyGate::Repair => {
+                            repair_only = fresh.admission_ready().is_err();
+                            Ok(())
+                        }
+                        PolicyGate::Full => Box::pin(fresh.ensure_fresh()).await,
+                    };
                 if let Err(why) = gated {
-                    return rbac_not_fresh(accept, caller, why);
+                    let accept = header_list_cow(&parts.headers, &http::header::ACCEPT);
+                    return rbac_not_fresh(accept.as_ref(), caller, why);
                 }
             } else if shared.pipeline.rbac_is_dirty()
                 && !unimpersonated_master(&caller, !imp.is_empty())
@@ -1068,18 +1174,22 @@ where
                 // is still unpublished. Same exemptions as the HA `policy_gate`: a
                 // `system:masters` caller that impersonates is gated too, so this
                 // is the unconditional refresh, not `ensure_rbac_fresh_for`.
-                return rbac_not_fresh(accept, caller, RBAC_REFRESHING);
+                let accept = header_list_cow(&parts.headers, &http::header::ACCEPT);
+                return rbac_not_fresh(accept.as_ref(), caller, RBAC_REFRESHING);
             }
             if !shared.metrics_only && !repair_only {
                 match admission_mutation_gate(
                     shared.admission_syncer_healthy.load(Ordering::Acquire),
                     method,
                     path,
-                    req.headers(),
+                    &parts.headers,
                 ) {
                     AdmissionGate::Open => {}
                     AdmissionGate::Repair => repair_only = true,
-                    AdmissionGate::Refuse => return rbac_not_fresh(accept, caller, NOT_A_REPAIR),
+                    AdmissionGate::Refuse => {
+                        let accept = header_list_cow(&parts.headers, &http::header::ACCEPT);
+                        return rbac_not_fresh(accept.as_ref(), caller, NOT_A_REPAIR);
+                    }
                 }
             }
             if imp.is_empty() {
@@ -1090,12 +1200,13 @@ where
                     .impersonate_for_request_with_method(&caller, &imp, raw_method, target)
                     .await
                 {
-                    Ok(o) => o.identity,
+                    Ok(o) => Arc::new(o.identity),
                     Err(e) => {
+                        let accept = header_list_cow(&parts.headers, &http::header::ACCEPT);
                         let code = e.code();
                         let reason = e.status().message.clone();
                         return HandleOutcome {
-                            response: full(error_response(accept, &e)),
+                            response: full(error_response(accept.as_ref(), &e)),
                             identity: Some(caller),
                             status_code: code,
                             reason,
@@ -1105,10 +1216,11 @@ where
             }
         }
         Err(e) => {
+            let accept = header_list_cow(&parts.headers, &http::header::ACCEPT);
             let code = e.code();
             let reason = e.status().message.clone();
             return HandleOutcome {
-                response: full(error_response(accept, &e)),
+                response: full(error_response(accept.as_ref(), &e)),
                 identity: None,
                 status_code: code,
                 reason,
@@ -1123,11 +1235,7 @@ where
     let mut permit: Option<Permit> = None;
     if let Some(apf) = shared.apf.as_ref() {
         if let Some(info) = rk_apiserver::flowcontrol::apf_request(
-            req.method().as_str(),
-            method,
-            target,
-            req.uri(),
-            &identity,
+            raw_method, method, target, &parts.uri, &identity,
         ) {
             // Defense-in-depth: never admit tracked traffic under bootstrap
             // placeholder UIDs/policy before persisted APF policy is loaded — except a
@@ -1138,9 +1246,10 @@ where
                 && !shared.pipeline.flowcontrol_loaded();
             let exempt = not_loaded && unimpersonated_master(&identity, !imp.is_empty());
             if not_loaded && !exempt {
+                let accept = header_list_cow(&parts.headers, &http::header::ACCEPT);
                 let msg = "server APF policy not yet loaded".to_owned();
                 let resp = full(error_response(
-                    accept,
+                    accept.as_ref(),
                     &ApiError::from_status(rk_api_meta::Status::failure(
                         503,
                         "ServiceUnavailable",
@@ -1165,12 +1274,12 @@ where
     }
     let mut outcome = Box::pin(handle_admitted(
         shared,
-        req,
+        parts,
+        body,
         raw_method,
         method,
         target,
         path,
-        &hdrs,
         identity,
         &mut permit,
         repair_only,
@@ -1185,7 +1294,7 @@ where
 /// `429 Too Many Requests` (`Retry-After` + both PF UID headers).
 #[cold]
 #[inline(never)]
-fn apf_rejected(err: &ApfError, identity: Identity) -> HandleOutcome {
+fn apf_rejected(err: &ApfError, identity: Arc<Identity>) -> HandleOutcome {
     let (parts, body) = err.to_status_json_response().into_parts();
     let mut response = Response::new(ResBody::Full(Some(Bytes::from(body))));
     *response.status_mut() = parts.status;
@@ -1504,7 +1613,7 @@ fn unimpersonated_master(caller: &Identity, impersonating: bool) -> bool {
 /// ([`RbacFreshness`]).
 #[cold]
 #[inline(never)]
-fn rbac_not_fresh(accept: &str, identity: Identity, why: &'static str) -> HandleOutcome {
+fn rbac_not_fresh(accept: &str, identity: Arc<Identity>, why: &'static str) -> HandleOutcome {
     let err = ApiError::unavailable(why);
     let code = err.code();
     let reason = err.status().message.clone();
@@ -1526,13 +1635,13 @@ fn rbac_not_fresh(accept: &str, identity: Identity, why: &'static str) -> Handle
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn handle_admitted<S>(
     shared: &Arc<Shared<S>>,
-    req: Request<Incoming>,
+    parts: http::request::Parts,
+    body: Incoming,
     raw_method: &str,
     method: Method,
     target: &str,
     path: &str,
-    hdrs: &ReqHeaders,
-    identity: Identity,
+    identity: Arc<Identity>,
     permit: &mut Option<Permit>,
     repair_only: bool,
 ) -> HandleOutcome
@@ -1540,17 +1649,17 @@ where
     S: KvStore + 'static,
     S::Watch: 'static,
 {
-    let accept = hdrs.accept.as_str();
     let mut decoded_path_buf = Vec::new();
     let decoded_path = rk_wire::decode_path_allow_dots(path, &mut decoded_path_buf).unwrap_or(path);
 
     if decoded_path == "/metrics" {
+        let accept = header_list_cow(&parts.headers, &http::header::ACCEPT);
         let (response, status_code, reason) = handle_metrics(
             || (shared.storage_snapshot)(shared.pipeline.store()),
             &*shared.authz,
             &identity,
             raw_method,
-            accept,
+            accept.as_ref(),
         );
         return HandleOutcome {
             response,
@@ -1561,12 +1670,13 @@ where
     }
     if decoded_path == "/raft/status" && !shared.metrics_only {
         if let Some(ha) = &shared.ha_store {
+            let accept = header_list_cow(&parts.headers, &http::header::ACCEPT);
             let (response, status_code, reason) = Box::pin(handle_raft_status(
                 ha,
                 &*shared.authz,
                 &identity,
                 method,
-                accept,
+                accept.as_ref(),
             ))
             .await;
             return HandleOutcome {
@@ -1578,11 +1688,12 @@ where
         }
     }
     if shared.metrics_only && !is_health_path(decoded_path) {
+        let accept = header_list_cow(&parts.headers, &http::header::ACCEPT);
         let err = ApiError::route_not_found();
         let code = err.code();
         let reason = err.status().message.clone();
         return HandleOutcome {
-            response: full(error_response(accept, &err)),
+            response: full(error_response(accept.as_ref(), &err)),
             identity: Some(identity),
             status_code: code,
             reason,
@@ -1590,12 +1701,13 @@ where
     }
     if is_readyz_path(decoded_path) {
         if let Some(detail) = readyz_degraded_reason(shared) {
+            let accept = header_list_cow(&parts.headers, &http::header::ACCEPT);
             let (response, status_code, reason) = handle_readyz_not_ready(
                 &*shared.authz,
                 &identity,
                 raw_method,
                 decoded_path,
-                accept,
+                accept.as_ref(),
                 &detail,
             );
             return HandleOutcome {
@@ -1606,12 +1718,13 @@ where
             };
         }
         if !shared.admission_syncer_healthy.load(Ordering::Acquire) {
+            let accept = header_list_cow(&parts.headers, &http::header::ACCEPT);
             let (response, status_code, reason) = handle_readyz_not_ready(
                 &*shared.authz,
                 &identity,
                 raw_method,
                 decoded_path,
-                accept,
+                accept.as_ref(),
                 "admission-syncer failed: admission configuration snapshot degraded",
             );
             return HandleOutcome {
@@ -1627,19 +1740,25 @@ where
     // `pods/portforward`, `*/proxy`) to the node/backend or proxy a remote
     // `APIService`'s group-version to its extension API server, both before any
     // request body is read and before pre-body `authorize_request`.
-    let (identity, req) = match Box::pin(try_proxy_request(
+    let (identity, parts, body) = match Box::pin(try_proxy_request(
         shared,
         path,
-        accept,
         identity,
-        req,
+        parts,
+        body,
         repair_only,
     ))
     .await
     {
         ProxyDispatch::Handled(outcome) => return outcome,
-        ProxyDispatch::PassThrough(identity, req) => (identity, req),
+        ProxyDispatch::PassThrough(identity, parts, body) => (identity, parts, body),
     };
+
+    let accept = header_list_cow(&parts.headers, &http::header::ACCEPT);
+    let content_type = header_from(&parts.headers, CONTENT_TYPE);
+    let user_agent = header_from(&parts.headers, http::header::USER_AGENT);
+    let if_none_match = header_list_cow(&parts.headers, &http::header::IF_NONE_MATCH);
+    let accept_encoding = header_list_cow(&parts.headers, &http::header::ACCEPT_ENCODING);
 
     // Authorize the route and verb BEFORE reading/buffering the request body
     // using the URL router's percent-decoded classification so unauthorized
@@ -1652,27 +1771,29 @@ where
         .await
     {
         Ok(PreBodyDecision::SkipBody) => {
-            drop(req);
+            drop(body);
             Bytes::new()
         }
-        Ok(PreBodyDecision::Allow) => match read_body(req, shared.body_read_timeout).await {
-            Ok(b) => b,
-            Err(e) => {
-                let code = e.code();
-                let reason = e.status().message.clone();
-                return HandleOutcome {
-                    response: full(error_response(accept, &e)),
-                    identity: Some(identity),
-                    status_code: code,
-                    reason,
-                };
+        Ok(PreBodyDecision::Allow) => {
+            match read_body(&parts.headers, body, shared.body_read_timeout).await {
+                Ok(b) => b,
+                Err(e) => {
+                    let code = e.code();
+                    let reason = e.status().message.clone();
+                    return HandleOutcome {
+                        response: full(error_response(accept.as_ref(), &e)),
+                        identity: Some(identity),
+                        status_code: code,
+                        reason,
+                    };
+                }
             }
-        },
+        }
         Err(e) => {
             let code = e.code();
             let reason = e.status().message.clone();
             return HandleOutcome {
-                response: full(error_response(accept, &e)),
+                response: full(error_response(accept.as_ref(), &e)),
                 identity: Some(identity),
                 status_code: code,
                 reason,
@@ -1683,25 +1804,25 @@ where
         if let Err(why) = Box::pin(break_glass_repair_body(
             shared.pipeline.store(),
             path,
-            &hdrs.content_type,
+            content_type,
             &body,
         ))
         .await
         {
-            return rbac_not_fresh(accept, identity, why);
+            return rbac_not_fresh(accept.as_ref(), identity, why);
         }
     }
     let rest = RestRequest {
         method,
         target,
-        accept,
-        content_type: &hdrs.content_type,
+        accept: accept.as_ref(),
+        content_type,
         body: &body,
         identity: &identity,
-        user_agent: &hdrs.user_agent,
+        user_agent,
         raw_items: false,
-        if_none_match: &hdrs.if_none_match,
-        accept_encoding: &hdrs.accept_encoding,
+        if_none_match: if_none_match.as_ref(),
+        accept_encoding: accept_encoding.as_ref(),
     };
     match shared
         .pipeline
@@ -1727,7 +1848,7 @@ where
             let code = err.code();
             let reason = err.status().message.clone();
             HandleOutcome {
-                response: full(error_response(accept, &err)),
+                response: full(error_response(accept.as_ref(), &err)),
                 identity: Some(identity),
                 status_code: code,
                 reason,
@@ -1737,38 +1858,64 @@ where
         // (cancelling it) and only its headers are sent — no `pump` task, no
         // HTTP/2 DATA frame.
         RestReply::Watch(w) if rk_wire::non_resource_verb(raw_method) == "head" => {
-            let ct = w.content_type;
-            drop(w);
             if let Some(p) = permit.as_ref() {
                 p.finish_watch_init();
             }
+            let (response, status_code, reason) =
+                match negotiate_watch_encoding(accept_encoding.as_ref()) {
+                    Some(enc) => (
+                        watch_headers(w.content_type, enc, &w.warnings, ResBody::Full(None)),
+                        200,
+                        String::new(),
+                    ),
+                    None => (
+                        watch_not_acceptable(accept.as_ref()),
+                        406,
+                        "none of the requested content-codings are supported".to_owned(),
+                    ),
+                };
+            drop(w);
             HandleOutcome {
-                response: watch_headers(ct, ResBody::Full(None)),
+                response,
+                identity: Some(identity),
+                status_code,
+                reason,
+            }
+        }
+        RestReply::Watch(w) => match negotiate_watch_encoding(accept_encoding.as_ref()) {
+            Some(enc) => HandleOutcome {
+                response: stream_watch(w, enc, shared, permit.take()),
                 identity: Some(identity),
                 status_code: 200,
                 reason: String::new(),
+            },
+            None => {
+                if let Some(p) = permit.as_ref() {
+                    p.finish_watch_init();
+                }
+                drop(w);
+                HandleOutcome {
+                    response: watch_not_acceptable(accept.as_ref()),
+                    identity: Some(identity),
+                    status_code: 406,
+                    reason: "none of the requested content-codings are supported".to_owned(),
+                }
             }
-        }
-        RestReply::Watch(w) => HandleOutcome {
-            response: stream_watch(w, shared, permit.take()),
-            identity: Some(identity),
-            status_code: 200,
-            reason: String::new(),
         },
     }
 }
 
 enum ProxyDispatch {
     Handled(HandleOutcome),
-    PassThrough(Identity, Request<Incoming>),
+    PassThrough(Arc<Identity>, http::request::Parts, Incoming),
 }
 
 async fn try_proxy_request<S>(
     shared: &Arc<Shared<S>>,
     path: &str,
-    accept: &str,
-    identity: Identity,
-    req: Request<Incoming>,
+    identity: Arc<Identity>,
+    parts: http::request::Parts,
+    body: Incoming,
     repair_only: bool,
 ) -> ProxyDispatch
 where
@@ -1781,9 +1928,11 @@ where
     // dials anything; the request body, if any, is the proxy's to stream.
     if let Some(node_proxy) = &shared.node_proxy {
         if let Some(route) = ProxyRoute::parse(path) {
+            let accept = header_list_cow(&parts.headers, &http::header::ACCEPT).into_owned();
             if repair_only {
-                return ProxyDispatch::Handled(rbac_not_fresh(accept, identity, NOT_A_REPAIR));
+                return ProxyDispatch::Handled(rbac_not_fresh(&accept, identity, NOT_A_REPAIR));
             }
+            let req = Request::from_parts(parts, body);
             let stop = shared.stop.clone();
             let served =
                 Box::pin(node_proxy.serve(&shared.pipeline, &identity, route, req, stop)).await;
@@ -1794,7 +1943,7 @@ where
                     identity: Some(identity),
                     reason: String::new(),
                 },
-                Err(e) => error_outcome(accept, &e, identity),
+                Err(e) => error_outcome(&accept, &e, identity),
             });
         }
     }
@@ -1809,9 +1958,16 @@ where
             // LOCAL corrupt-entry delete verified by `break_glass_repair_body`;
             // never forwarded to an extension API server.
             Ok(Some(_)) if repair_only => {
-                return ProxyDispatch::Handled(rbac_not_fresh(accept, identity, NOT_A_REPAIR));
+                let accept = header_list_cow(&parts.headers, &http::header::ACCEPT);
+                return ProxyDispatch::Handled(rbac_not_fresh(
+                    accept.as_ref(),
+                    identity,
+                    NOT_A_REPAIR,
+                ));
             }
             Ok(Some(route)) => {
+                let accept = header_list_cow(&parts.headers, &http::header::ACCEPT).into_owned();
+                let req = Request::from_parts(parts, body);
                 let stop = shared.stop.clone();
                 let proxied = shared
                     .pipeline
@@ -1824,19 +1980,22 @@ where
                         identity: Some(identity),
                         reason: String::new(),
                     },
-                    Err(e) => error_outcome(accept, &e, identity),
+                    Err(e) => error_outcome(&accept, &e, identity),
                 });
             }
-            Err(e) => return ProxyDispatch::Handled(error_outcome(accept, &e, identity)),
+            Err(e) => {
+                let accept = header_list_cow(&parts.headers, &http::header::ACCEPT);
+                return ProxyDispatch::Handled(error_outcome(accept.as_ref(), &e, identity));
+            }
         }
     }
 
-    ProxyDispatch::PassThrough(identity, req)
+    ProxyDispatch::PassThrough(identity, parts, body)
 }
 
 #[cold]
 #[inline(never)]
-fn error_outcome(accept: &str, e: &ApiError, identity: Identity) -> HandleOutcome {
+fn error_outcome(accept: &str, e: &ApiError, identity: Arc<Identity>) -> HandleOutcome {
     HandleOutcome {
         response: full(error_response(accept, e)),
         identity: Some(identity),
@@ -1862,12 +2021,31 @@ fn extract_status_message(r: &RestResponse) -> String {
     .unwrap_or_default()
 }
 
+fn unwrap_or_clone_identity(
+    id: Arc<Identity>,
+) -> (
+    String,
+    String,
+    Vec<String>,
+    std::collections::BTreeMap<String, Vec<String>>,
+) {
+    match Arc::try_unwrap(id) {
+        Ok(owned) => (owned.username, owned.uid, owned.groups, owned.extra),
+        Err(shared) => (
+            shared.username.clone(),
+            shared.uid.clone(),
+            shared.groups.clone(),
+            shared.extra.clone(),
+        ),
+    }
+}
+
 fn build_audit_completion(
     captured: crate::audit::AuditCapture,
     outcome: &mut HandleOutcome,
     raw_method: &str,
     target: &str,
-    path: String,
+    path: &str,
     duration: std::time::Duration,
 ) -> AuditCompletion {
     let outcome_identity = outcome.identity.take();
@@ -1894,9 +2072,7 @@ fn build_audit_completion(
             // requests (upstream `pkg/audit/request.go:61-69`).
             let (username, uid, groups, extra) =
                 imp_caller.unwrap_or_else(|| match outcome_identity {
-                    Some(id) if id.username == c.username => {
-                        (id.username, id.uid, id.groups, id.extra)
-                    }
+                    Some(id) if id.username == c.username => unwrap_or_clone_identity(id),
                     _ => (c.username, c.uid, c.groups, c.extra),
                 });
             let reason = if !c.reason.is_empty() {
@@ -1940,7 +2116,7 @@ fn build_audit_completion(
             // impersonation denial in `responseStatus.message`.
             let (username, uid, groups, extra) =
                 imp_caller.unwrap_or_else(|| match outcome_identity {
-                    Some(id) => (id.username, id.uid, id.groups, id.extra),
+                    Some(id) => unwrap_or_clone_identity(id),
                     None => (
                         String::new(),
                         String::new(),
@@ -1959,7 +2135,7 @@ fn build_audit_completion(
                 maybe_imp_authz.map_or_else(String::new, |c| c.reason)
             };
             let recorded_path = if fallback_target.path.is_empty() {
-                path
+                path.to_owned()
             } else {
                 fallback_target.path
             };
@@ -2002,21 +2178,34 @@ where
     S::Watch: 'static,
 {
     let started = StdInstant::now();
-    let raw_method = req.method().as_str().to_owned();
-    let is_canonical_head = req.method() == http::Method::HEAD;
-    let is_head_verb = rk_wire::non_resource_verb(&raw_method) == "head";
-    let method = Method::parse(&raw_method);
-    let target = req
-        .uri()
+    let (parts, body) = req.into_parts();
+    let raw_method = method_cow(&parts.method);
+    let is_canonical_head = parts.method == http::Method::HEAD;
+    let is_head_verb = rk_wire::non_resource_verb(raw_method.as_ref()) == "head";
+    let method = Method::parse(raw_method.as_ref());
+    // `http::Uri` is backed by `Bytes`: cloning is an O(1) refcount bump
+    // (zero heap allocations) and lets us borrow `target` and `path` across
+    // `handle_inner` even when a proxy route consumes `parts`.
+    let uri = parts.uri.clone();
+    let target = uri
         .path_and_query()
-        .map_or_else(|| "/".to_owned(), |p| p.as_str().to_owned());
-    let path = req.uri().path().to_owned();
+        .map_or("/", http::uri::PathAndQuery::as_str);
+    let path = uri.path();
 
-    let dry_run = rk_wire::url::dry_run_label(req.uri().query().unwrap_or_default());
+    let dry_run = rk_wire::url::dry_run_label(uri.query().unwrap_or_default());
     let tracked = scope_audit_capture(
         shared.audit.enabled(),
         started,
-        handle_inner(&shared, &peer, req, &raw_method, method, &target, &path),
+        handle_inner(
+            &shared,
+            &peer,
+            parts,
+            body,
+            raw_method.as_ref(),
+            method,
+            target,
+            path,
+        ),
     );
     let (((mut outcome, captured), webhook), queued) =
         rk_apf::scope_queue_wait(rk_apiserver::webhook::scope_webhook_duration(tracked)).await;
@@ -2045,7 +2234,7 @@ where
             );
         } else {
             let fallback_target =
-                rk_apiserver::auth::request_target_from_http_method(&raw_method, &target);
+                rk_apiserver::auth::request_target_from_http_method(raw_method.as_ref(), target);
             shared.audit.record_disabled_metrics(
                 fallback_target.resource_request,
                 &fallback_target.verb,
@@ -2062,8 +2251,14 @@ where
             );
         }
     } else {
-        let completion =
-            build_audit_completion(captured, &mut outcome, &raw_method, &target, path, duration);
+        let completion = build_audit_completion(
+            captured,
+            &mut outcome,
+            raw_method.as_ref(),
+            target,
+            path,
+            duration,
+        );
         shared
             .audit
             .record_with_metrics(completion, dry_run, excluded);
@@ -2075,20 +2270,41 @@ where
     }
 }
 
+#[cold]
+#[inline(never)]
+fn watch_not_acceptable(accept: &str) -> Response<ResBody> {
+    let mut r = error_response(
+        accept,
+        &ApiError::from_status(rk_api_meta::Status::failure(
+            406,
+            "NotAcceptable",
+            "none of the requested content-codings are supported",
+        )),
+    );
+    r.headers.push(("Vary", "Accept-Encoding".to_owned()));
+    full(r)
+}
+
 /// Streams a watch. An APF `permit` stamps the PF headers and keeps its
 /// watch-init seats until the initial events are sent (released at once
 /// when there are none).
 fn stream_watch<S: KvStore>(
     w: WatchResponse,
+    encoding: ContentEncoding,
     shared: &Shared<S>,
     permit: Option<Permit>,
 ) -> Response<ResBody> {
+    let (compressor, active_encoding) = WatchCompressor::new(encoding);
     let (tx, rx) = mpsc::channel(WATCH_BUFFER);
-    let ct = w.content_type;
+    let mut resp = watch_headers(
+        w.content_type,
+        active_encoding,
+        &w.warnings,
+        ResBody::Stream(rx),
+    );
     let pipeline = Arc::clone(&shared.pipeline);
-    let mut resp_headers = http::HeaderMap::new();
     let init_permit = permit.and_then(|p| {
-        p.write_http_headers(&mut resp_headers);
+        p.write_http_headers(resp.headers_mut());
         if w.stream.initial_events_done() {
             p.finish_watch_init();
             None
@@ -2103,6 +2319,7 @@ fn stream_watch<S: KvStore>(
     };
     tokio::spawn(pump(
         w,
+        compressor,
         tx,
         move || pipeline.store().watch_progress_revision(),
         BOOKMARK_INTERVAL,
@@ -2110,14 +2327,18 @@ fn stream_watch<S: KvStore>(
         init_permit,
         watch_list,
     ));
-    let mut resp = watch_headers(ct, ResBody::Stream(rx));
-    resp.headers_mut().extend(resp_headers);
     resp
 }
 
 /// A `200` watch response carrying `body` (the event stream, or nothing
-/// for `HEAD`).
-fn watch_headers(ct: &'static str, body: ResBody) -> Response<ResBody> {
+/// for `HEAD`), negotiated `Content-Encoding` / `Vary`, and request `Warning`
+/// headers.
+fn watch_headers(
+    ct: &'static str,
+    encoding: ContentEncoding,
+    warnings: &[String],
+    body: ResBody,
+) -> Response<ResBody> {
     let mut resp = Response::new(body);
     resp.headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static(ct));
@@ -2125,32 +2346,39 @@ fn watch_headers(ct: &'static str, body: ResBody) -> Response<ResBody> {
         http::header::CACHE_CONTROL,
         HeaderValue::from_static("no-cache, private"),
     );
+    if let Some(ce) = encoding.header_value() {
+        resp.headers_mut()
+            .insert(http::header::CONTENT_ENCODING, HeaderValue::from_static(ce));
+        resp.headers_mut().insert(
+            http::header::VARY,
+            HeaderValue::from_static("Accept-Encoding"),
+        );
+    }
+    for w in warnings.iter().take(rk_wire::json::MAX_FIELD_DIAGNOSTICS) {
+        if let Some(v) = warning_value(w) {
+            resp.headers_mut().append(http::header::WARNING, v);
+        }
+    }
     resp
 }
 
-fn frame(format: WireFormat, ev: &WatchOut, out: &mut Vec<u8>) -> bool {
-    if format == WireFormat::Protobuf {
-        rk_wire::write_proto_event_raw(ev.event, &ev.body, out).is_ok()
-    } else {
-        rk_wire::write_json_event_raw(ev.event, &ev.body, out);
-        true
-    }
-}
-
 enum Step {
-    Event(Option<WatchOut>),
+    Event(Option<rk_apiserver::WatchOut>),
     FreshReady,
     Tick,
     Stop,
 }
 
-/// Pumps watch frames. `init_permit` (APF watch-init seats) is released as
-/// soon as the initial events are done (handling both hidden and visible
-/// `k8s.io/initial-events-end` bookmarks even when live events are already
-/// buffered), or when the stream ends.
-#[allow(clippy::cognitive_complexity)]
+/// Pumps watch frames with streaming compression, burst coalescing up to
+/// `WATCH_COALESCE_BYTES`, zero-copy reuse of pre-framed `WatchOut.framed`
+/// bytes, and exact EOF trailer flush. `init_permit` (APF watch-init seats)
+/// is released as soon as the initial events are done (handling both hidden
+/// and visible `k8s.io/initial-events-end` bookmarks even when live events are
+/// already buffered), or when the stream ends.
+#[allow(clippy::cognitive_complexity, clippy::too_many_arguments)]
 async fn pump(
     mut w: WatchResponse,
+    compressor: WatchCompressor,
     tx: mpsc::Sender<Bytes>,
     progress: impl Fn() -> Revision + Send + 'static,
     every: Duration,
@@ -2172,6 +2400,8 @@ async fn pump(
     let mut next_bm = next_bookmark_time(start, deadline_at, every);
     let bm_sleep = tokio::time::sleep_until(next_bm.unwrap_or(start));
     tokio::pin!(bm_sleep);
+    let mut raw_buf = Vec::new();
+    let mut comp = Some(compressor);
     loop {
         let step = tokio::select! {
             ev = core::future::poll_fn(|cx| match w.stream.poll_out(cx) {
@@ -2230,32 +2460,30 @@ async fn pump(
             }
             Step::Event(None) | Step::Stop => break,
         };
-        let terminal = ev.event == EventType::Error;
-        let initial_end = ev.initial_events_end;
+        let Some(batch) = encode_watch_batch(w.format, ev, &mut *w.stream, &mut raw_buf, &mut comp)
+        else {
+            break;
+        };
         // A single poll may consume a *hidden* initial-events-end bookmark
         // and return the first live event; the snapshot is then already
         // complete, so release the watch-init seat BEFORE that live frame's
         // (possibly stalled) send. A visible `k8s.io/initial-events-end`
         // bookmark is delivered first and releases the seat right after its
         // send below.
-        if !initial_end && init_permit.is_some() && w.stream.initial_events_done() {
+        if !batch.initial_events_end && init_permit.is_some() && w.stream.initial_events_done() {
             if let Some(permit) = init_permit.take() {
                 permit.finish_watch_init();
             }
         }
-        let mut buf = Vec::with_capacity(ev.body.len() + 32);
-        if !frame(w.format, &ev, &mut buf) {
-            break;
-        }
         let sent = tokio::select! {
-            r = tx.send(Bytes::from(buf)) => r.is_ok(),
+            r = tx.send(batch.chunk) => r.is_ok(),
             () = &mut deadline, if timer_armed && has_deadline => false,
             _ = stopped(&mut stop) => false,
         };
-        if !sent || terminal {
+        if !sent {
             break;
         }
-        if initial_end {
+        if batch.initial_events_end {
             // Include request handling, snapshot delivery and backpressure.
             // A disconnect, hidden bookmark or failed send is not a sample.
             if let Some((received, hist)) = watch_list.take() {
@@ -2268,12 +2496,17 @@ async fn pump(
                 permit.finish_watch_init();
             }
         }
+        if batch.terminal || batch.stream_ended {
+            break;
+        }
     }
+    flush_watch_trailer(comp.take(), &tx, &mut stop).await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rk_apiserver::Credentials;
 
     /// The HA policy barrier covers every mutation and every connect / upgrade
     /// subresource — `GET` exec / attach / portforward included — but no plain read.
@@ -2522,7 +2755,7 @@ mod tests {
 
         let out = rbac_not_fresh(
             "application/json",
-            user,
+            Arc::new(user),
             "initial admission configuration not installed yet",
         );
         assert_eq!(out.status_code, 503);
@@ -2947,6 +3180,7 @@ mod tests {
             let histogram = rk_metrics::Histogram64::new();
             let watch_task = pump(
                 watch,
+                WatchCompressor::Identity,
                 tx,
                 || Revision::INITIAL,
                 BOOKMARK_INTERVAL,
@@ -3009,6 +3243,7 @@ mod tests {
         let p_clone = Arc::clone(&pipeline);
         let pump_task = tokio::spawn(pump(
             w,
+            WatchCompressor::Identity,
             tx,
             move || p_clone.store().watch_progress_revision(),
             Duration::from_millis(20),
@@ -3060,6 +3295,7 @@ mod tests {
         let p_clone = Arc::clone(&pipeline);
         let pump_task = tokio::spawn(pump(
             w,
+            WatchCompressor::Identity,
             tx,
             move || {
                 ticks_cb.fetch_add(1, Ordering::SeqCst);
@@ -3322,7 +3558,13 @@ mod tests {
                         let shared = Arc::clone(&shared);
                         // PERF-ALLOW(spawn-in-loop): test accept loop
                         conns.push(tokio::spawn(async move {
-                            Box::pin(serve_conn(TokioIo::new(stream), peer_addr, Vec::new(), shared)).await;
+                            Box::pin(serve_conn(
+                                TokioIo::new(stream),
+                                peer_addr,
+                                Arc::from([]),
+                                shared,
+                            ))
+                            .await;
                         }));
                     }
                 }
@@ -4175,7 +4417,7 @@ mod tests {
                     Box::pin(serve_conn(
                         TokioIo::new(stream),
                         peer_addr,
-                        Vec::new(),
+                        Arc::from([]),
                         shared,
                     ))
                     .await;
@@ -4330,7 +4572,7 @@ mod tests {
                     Box::pin(serve_conn(
                         TokioIo::new(stream),
                         peer_addr,
-                        Vec::new(),
+                        Arc::from([]),
                         shared,
                     ))
                     .await;
@@ -4508,5 +4750,285 @@ mod tests {
         tokio::task::spawn_blocking(move || raft.shutdown())
             .await
             .expect("shutdown store");
+    }
+
+    #[tokio::test]
+    async fn watch_pump_compresses_and_coalesces_zstd_and_gzip_with_initial_events_end_flush() {
+        use std::io::Read as _;
+
+        let pipeline = ephemeral_pipeline();
+        for i in 0..4 {
+            post_test_cm(
+                &pipeline,
+                "/api/v1/namespaces/default/configmaps",
+                &format!("cm-{i}"),
+            )
+            .await;
+        }
+        let target = "/api/v1/namespaces/default/configmaps?watch=true&allowWatchBookmarks=true&sendInitialEvents=true&resourceVersionMatch=NotOlderThan";
+
+        for enc in [ContentEncoding::Zstd, ContentEncoding::Gzip] {
+            let watch = open_test_watch(&pipeline, target).await;
+            let (compressor, active) = WatchCompressor::new(enc);
+            assert_eq!(active, enc);
+            let (tx, mut rx) = mpsc::channel(WATCH_BUFFER);
+            let (stop_tx, stop_rx) = watch::channel(None);
+            let histogram = rk_metrics::Histogram64::new();
+            let watch_task = pump(
+                watch,
+                compressor,
+                tx,
+                || Revision::INITIAL,
+                BOOKMARK_INTERVAL,
+                stop_rx,
+                None,
+                Some((StdInstant::now(), &histogram)),
+            );
+            let mut wire = Vec::new();
+            let receive = async {
+                // Coalesced initial burst flushes at the `k8s.io/initial-events-end` boundary.
+                let first_chunk = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .expect("coalesced chunk within timeout")
+                    .expect("stream open");
+                wire.extend_from_slice(&first_chunk);
+
+                // Wait briefly for the histogram to observe the delivered initial bookmark,
+                // then signal shutdown so the compressor emits its clean EOF trailer.
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while histogram.snapshot().count == 0 && Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                assert_eq!(
+                    histogram.snapshot().count,
+                    1,
+                    "{enc:?}: initial bookmark observed"
+                );
+
+                stop_tx.send(Some(Instant::now())).expect("signal stop");
+                while let Ok(Some(more)) =
+                    tokio::time::timeout(Duration::from_secs(2), rx.recv()).await
+                {
+                    wire.extend_from_slice(&more);
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(watch_task, receive);
+            })
+            .await
+            .expect("watch should finish cleanly");
+
+            let plain = match enc {
+                ContentEncoding::Zstd => zstd::stream::decode_all(wire.as_slice())
+                    .expect("valid zstd watch stream with EOF trailer"),
+                ContentEncoding::Gzip => {
+                    let mut out = Vec::new();
+                    flate2::read::MultiGzDecoder::new(wire.as_slice())
+                        .read_to_end(&mut out)
+                        .expect("valid gzip watch stream with EOF trailer");
+                    out
+                }
+                ContentEncoding::Identity => wire,
+            };
+            let lines: Vec<serde_json::Value> = std::str::from_utf8(&plain)
+                .expect("utf8 ndjson")
+                .lines()
+                .filter(|l| !l.is_empty())
+                .map(|l| serde_json::from_str(l).expect("valid watch event json"))
+                .collect();
+            assert_eq!(lines.len(), 5, "{enc:?}: 4 ADDED + 1 BOOKMARK");
+            for ev in lines.iter().take(4) {
+                assert_eq!(
+                    ev.get("type").and_then(serde_json::Value::as_str),
+                    Some("ADDED")
+                );
+            }
+            let bm = lines.get(4).expect("end bookmark");
+            assert_eq!(
+                bm.get("type").and_then(serde_json::Value::as_str),
+                Some("BOOKMARK")
+            );
+            assert_eq!(
+                bm.get("object")
+                    .and_then(|o| o.get("metadata"))
+                    .and_then(|m| m.get("annotations"))
+                    .and_then(|a| a.get("k8s.io/initial-events-end"))
+                    .and_then(serde_json::Value::as_str),
+                Some("true")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn watch_pump_reuses_preframed_bytes_zero_copy() {
+        struct SinglePreframedWatch {
+            ev: Option<rk_apiserver::WatchOut>,
+        }
+        impl rk_apiserver::RestWatch for SinglePreframedWatch {
+            fn poll_out(&mut self, _cx: &mut Context<'_>) -> Poll<Option<rk_apiserver::WatchOut>> {
+                Poll::Ready(self.ev.take())
+            }
+            fn progress_bookmark(&mut self) -> Option<rk_apiserver::WatchOut> {
+                None
+            }
+            fn initial_events_done(&self) -> bool {
+                true
+            }
+        }
+
+        let framed =
+            Bytes::from_static(b"{\"type\":\"ADDED\",\"object\":{\"kind\":\"ConfigMap\"}}\n");
+        let expected_ptr = framed.as_ptr();
+        let expected_len = framed.len();
+        let w = WatchResponse {
+            content_type: "application/json",
+            format: WireFormat::Json,
+            timeout: Some(Duration::from_secs(30)),
+            warnings: Vec::new(),
+            stream: Box::new(SinglePreframedWatch {
+                ev: Some(rk_apiserver::WatchOut {
+                    event: EventType::Added,
+                    body: Bytes::new(),
+                    framed,
+                    resource_version: "1".to_owned(),
+                    initial_events_end: false,
+                }),
+            }),
+        };
+        let (tx, mut rx) = mpsc::channel(WATCH_BUFFER);
+        let (_stop_tx, stop_rx) = watch::channel(None);
+        let pump_task = tokio::spawn(pump(
+            w,
+            WatchCompressor::Identity,
+            tx,
+            || Revision::INITIAL,
+            BOOKMARK_INTERVAL,
+            stop_rx,
+            None,
+            None,
+        ));
+        let out = rx.recv().await.expect("pre-framed chunk");
+        assert_eq!(out.len(), expected_len);
+        assert_eq!(
+            out.as_ptr(),
+            expected_ptr,
+            "uncompressed watch must pass through WatchOut.framed zero-copy"
+        );
+        assert!(rx.recv().await.is_none());
+        pump_task.await.expect("pump done");
+    }
+
+    #[test]
+    fn decompress_request_body_handles_zstd_gzip_unsupported_and_zip_bomb_cap() {
+        use std::io::Write as _;
+
+        assert_eq!(
+            parse_request_content_encoding("").expect("empty"),
+            ContentEncoding::Identity
+        );
+        assert_eq!(
+            parse_request_content_encoding("identity").expect("identity"),
+            ContentEncoding::Identity
+        );
+        assert_eq!(
+            parse_request_content_encoding("zstd").expect("zstd"),
+            ContentEncoding::Zstd
+        );
+        assert_eq!(
+            parse_request_content_encoding("gzip").expect("gzip"),
+            ContentEncoding::Gzip
+        );
+        assert_eq!(
+            parse_request_content_encoding("x-gzip").expect("x-gzip"),
+            ContentEncoding::Gzip
+        );
+        assert_eq!(
+            parse_request_content_encoding("br")
+                .expect_err("unsupported br")
+                .code(),
+            415
+        );
+        assert_eq!(
+            parse_request_content_encoding("gzip, zstd")
+                .expect_err("stacked codings")
+                .code(),
+            415
+        );
+
+        let payload = br#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm-comp"}}"#;
+        let zstd_bytes = Bytes::from(zstd::bulk::compress(payload, 3).expect("compress zstd"));
+        let mut gz_enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz_enc.write_all(payload).expect("write gzip");
+        let gzip_bytes = Bytes::from(gz_enc.finish().expect("finish gzip"));
+
+        assert_eq!(
+            decompress_request_body(zstd_bytes, ContentEncoding::Zstd, MAX_BODY_BYTES)
+                .expect("decode zstd")
+                .as_ref(),
+            payload
+        );
+        assert_eq!(
+            decompress_request_body(gzip_bytes, ContentEncoding::Gzip, MAX_BODY_BYTES)
+                .expect("decode gzip")
+                .as_ref(),
+            payload
+        );
+
+        // Zip-bomb DoS guard: tiny compressed buffer expanding past cap must return 413.
+        let bomb = vec![0_u8; 256 * 1024];
+        let zstd_bomb = Bytes::from(zstd::bulk::compress(&bomb, 3).expect("zstd bomb"));
+        assert!(zstd_bomb.len() < 1024);
+        let err = decompress_request_body(zstd_bomb, ContentEncoding::Zstd, 4096)
+            .expect_err("zstd zip bomb rejected");
+        assert_eq!(err.code(), 413);
+
+        let mut gz_bomb_enc =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        gz_bomb_enc.write_all(&bomb).expect("write gzip bomb");
+        let gzip_bomb = Bytes::from(gz_bomb_enc.finish().expect("finish gzip bomb"));
+        assert!(gzip_bomb.len() < 1024);
+        let err = decompress_request_body(gzip_bomb, ContentEncoding::Gzip, 4096)
+            .expect_err("gzip zip bomb rejected");
+        assert_eq!(err.code(), 413);
+    }
+
+    #[test]
+    fn watch_headers_and_406_negotiation_parity() {
+        let warnings = vec!["deprecated API".to_owned()];
+        let z_resp = watch_headers(
+            "application/json",
+            ContentEncoding::Zstd,
+            &warnings,
+            ResBody::Full(None),
+        );
+        assert_eq!(
+            z_resp.headers().get(http::header::CONTENT_ENCODING),
+            Some(&HeaderValue::from_static("zstd"))
+        );
+        assert_eq!(
+            z_resp.headers().get(http::header::VARY),
+            Some(&HeaderValue::from_static("Accept-Encoding"))
+        );
+        assert!(z_resp.headers().contains_key(http::header::WARNING));
+
+        let id_resp = watch_headers(
+            "application/json",
+            ContentEncoding::Identity,
+            &[],
+            ResBody::Full(None),
+        );
+        assert!(
+            !id_resp
+                .headers()
+                .contains_key(http::header::CONTENT_ENCODING)
+        );
+        assert!(!id_resp.headers().contains_key(http::header::VARY));
+
+        let na = watch_not_acceptable("application/json");
+        assert_eq!(na.status(), StatusCode::NOT_ACCEPTABLE);
+        assert_eq!(
+            na.headers().get(http::header::VARY),
+            Some(&HeaderValue::from_static("Accept-Encoding"))
+        );
     }
 }

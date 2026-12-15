@@ -832,6 +832,7 @@ fn open_replica(cfg: &HaVoterConfig, stalls: &Arc<AtomicU64>) -> Result<Opened, 
     apply_raft_timing(&mut ha.node, cfg.election_ticks);
     ha.forward_writes = cfg.forward_writes;
     ha.seed_fence = seeded.map(|g| g.fence);
+    ha.secondary_index = Some(crate::store::default_secondary_index_config());
     let mut store_cfg = HaStoreConfig::new(ha);
     store_cfg.tick = cfg.tick;
     store_cfg.read_consistency = ReadConsistency::Linearizable;

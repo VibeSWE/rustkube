@@ -1790,6 +1790,46 @@ async fn try_ensure_default_sa<C: RkClient>(
     }
 }
 
+/// Strips `Pod` fields unread by the in-process DRA controllers
+/// (`resourceclaim-controller` and `device-taint-eviction-controller`).
+///
+/// Both controllers only read `metadata.{name,namespace,uid,resource_version,
+/// deletion_timestamp,generation}`, `spec.{node_name,resource_claims}`, and
+/// `status.{phase,resource_claim_statuses,extended_resource_claim_status}`
+/// (plus `status.conditions` on `PUT /pods/<name>/status`). Because
+/// `Pod::STATUS_RESET` discards `spec` on `/status` updates, replacing `spec`
+/// with only `node_name` + `resource_claims` is safe for every pod. Pods with
+/// no DRA claim references are never passed to `update_status`, so their
+/// metadata maps and non-phase status blobs are stripped as well; pods with
+/// DRA claims retain metadata (minus `managed_fields`) and full `status` so
+/// `PUT /pods/<name>/status` never clobbers annotations, labels, finalizers,
+/// or container/condition statuses.
+fn strip_unused_dra_pod_fields(pod: &mut Kube<Pod>) {
+    let p = &mut pod.0;
+    p.metadata.managed_fields = Vec::new();
+    let node_name = core::mem::take(&mut p.spec.node_name);
+    let resource_claims = core::mem::take(&mut p.spec.resource_claims);
+    p.spec = rk_api_core::PodSpec {
+        node_name,
+        resource_claims,
+        ..rk_api_core::PodSpec::default()
+    };
+    let has_dra = !p.spec.resource_claims.is_empty()
+        || !p.status.resource_claim_statuses.is_empty()
+        || p.status.extended_resource_claim_status.is_some();
+    if !has_dra {
+        p.metadata.annotations = None;
+        p.metadata.labels = None;
+        p.metadata.owner_references = Vec::new();
+        p.metadata.finalizers = Vec::new();
+        let phase = core::mem::take(&mut p.status.phase);
+        p.status = rk_api_core::PodStatus {
+            phase,
+            ..rk_api_core::PodStatus::default()
+        };
+    }
+}
+
 /// Runs the in-process DRA `ResourceClaim` lifecycle controller
 /// (`system:controller:resource-claim-controller`) watching `Pods`,
 /// `ResourceClaims`, and `ResourceClaimTemplates` until `shutdown`.
@@ -1799,14 +1839,13 @@ where
 {
     let ctx = RequestContext::new(resourceclaim_controller_identity())
         .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER);
-    let factory = SharedInformerFactory::with_default_config(
-        client.clone(),
-        InformerConfig::new()
-            .with_request_context(ctx.clone())
-            .with_strip_managed_fields(true),
-    );
+    let inf_cfg = InformerConfig::new()
+        .with_request_context(ctx.clone())
+        .with_strip_managed_fields(true);
+    let factory = SharedInformerFactory::with_default_config(client.clone(), inf_cfg.clone());
     let (Ok(pods), Ok(claims), Ok(templates)) = (
-        factory.informer::<Kube<Pod>>(),
+        factory
+            .informer_with_transform::<Kube<Pod>>(inf_cfg, Arc::new(strip_unused_dra_pod_fields)),
         factory.informer::<Kube<ResourceClaim>>(),
         factory.informer::<Kube<ResourceClaimTemplate>>(),
     ) else {
@@ -1859,14 +1898,13 @@ where
 {
     let ctx = RequestContext::new(device_taint_eviction_controller_identity())
         .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER);
-    let factory = SharedInformerFactory::with_default_config(
-        client.clone(),
-        InformerConfig::new()
-            .with_request_context(ctx.clone())
-            .with_strip_managed_fields(true),
-    );
+    let inf_cfg = InformerConfig::new()
+        .with_request_context(ctx.clone())
+        .with_strip_managed_fields(true);
+    let factory = SharedInformerFactory::with_default_config(client.clone(), inf_cfg.clone());
     let (Ok(pods), Ok(claims), Ok(slices), Ok(rules)) = (
-        factory.informer::<Kube<Pod>>(),
+        factory
+            .informer_with_transform::<Kube<Pod>>(inf_cfg, Arc::new(strip_unused_dra_pod_fields)),
         factory.informer::<Kube<ResourceClaim>>(),
         factory.informer::<Kube<ResourceSlice>>(),
         factory.informer::<Kube<DeviceTaintRule>>(),
@@ -1925,9 +1963,9 @@ where
     let dte_cfg = InformerConfig::new()
         .with_request_context(dte_ctx.clone())
         .with_strip_managed_fields(true);
-    let factory = SharedInformerFactory::with_default_config(client.clone(), rc_cfg);
+    let factory = SharedInformerFactory::with_default_config(client.clone(), rc_cfg.clone());
     let (Ok(pods), Ok(claims), Ok(templates), Ok(slices), Ok(rules)) = (
-        factory.informer::<Kube<Pod>>(),
+        factory.informer_with_transform::<Kube<Pod>>(rc_cfg, Arc::new(strip_unused_dra_pod_fields)),
         factory.informer::<Kube<ResourceClaim>>(),
         factory.informer::<Kube<ResourceClaimTemplate>>(),
         factory.informer_with::<Kube<ResourceSlice>>(dte_cfg.clone()),
@@ -3760,5 +3798,114 @@ mod publisher_certify_tests {
         // A snapshot that is newer than the basis but older than the proof: refused.
         assert!(!p.certify_current(Revision(12), Revision(20)));
         assert_eq!(p.published_revision(), Some(Revision(15)));
+    }
+
+    #[test]
+    fn strip_unused_dra_pod_fields_preserves_dra_and_strips_non_dra() {
+        use rk_api_core::{
+            Container, PodCondition, PodResourceClaim, PodResourceClaimStatus, PodSpec, PodStatus,
+            Volume,
+        };
+        use rk_api_meta::ObjectMeta;
+
+        let mut annotations = BTreeMap::new();
+        annotations.insert(
+            "kubectl.kubernetes.io/last-applied-configuration".to_owned(),
+            "big".to_owned(),
+        );
+        let mut labels = BTreeMap::new();
+        labels.insert("app".to_owned(), "web".to_owned());
+
+        // Non-DRA pod: strips containers, volumes, annotations, labels, conditions; keeps metadata/node/phase.
+        let mut plain = Kube(Pod {
+            metadata: ObjectMeta {
+                namespace: "default".to_owned(),
+                name: "plain-pod".to_owned(),
+                uid: "uid-plain".to_owned(),
+                annotations: Some(annotations.clone()),
+                labels: Some(labels.clone()),
+                ..ObjectMeta::default()
+            },
+            spec: PodSpec {
+                node_name: "node-a".to_owned(),
+                containers: Some(vec![Container {
+                    name: "app".to_owned(),
+                    ..Container::default()
+                }]),
+                volumes: vec![Volume {
+                    name: "vol".to_owned(),
+                    ..Volume::default()
+                }],
+                ..PodSpec::default()
+            },
+            status: PodStatus {
+                phase: "Running".to_owned(),
+                conditions: vec![PodCondition {
+                    type_: "Ready".to_owned(),
+                    status: "True".to_owned(),
+                    ..PodCondition::default()
+                }],
+                ..PodStatus::default()
+            },
+            ..Pod::default()
+        });
+        strip_unused_dra_pod_fields(&mut plain);
+        assert_eq!(plain.0.metadata.name, "plain-pod");
+        assert_eq!(plain.0.metadata.uid, "uid-plain");
+        assert!(plain.0.metadata.annotations.is_none());
+        assert!(plain.0.metadata.labels.is_none());
+        assert_eq!(plain.0.spec.node_name, "node-a");
+        assert!(plain.0.spec.containers.is_none());
+        assert!(plain.0.spec.volumes.is_empty());
+        assert_eq!(plain.0.status.phase, "Running");
+        assert!(plain.0.status.conditions.is_empty());
+
+        // DRA pod: strips spec.containers/volumes (reset on PUT /status) while
+        // preserving resource_claims, annotations/labels, and full status.
+        let mut dra = Kube(Pod {
+            metadata: ObjectMeta {
+                namespace: "default".to_owned(),
+                name: "dra-pod".to_owned(),
+                uid: "uid-dra".to_owned(),
+                annotations: Some(annotations),
+                labels: Some(labels),
+                ..ObjectMeta::default()
+            },
+            spec: PodSpec {
+                node_name: "node-b".to_owned(),
+                containers: Some(vec![Container {
+                    name: "gpu".to_owned(),
+                    ..Container::default()
+                }]),
+                resource_claims: vec![PodResourceClaim {
+                    name: "gpu".to_owned(),
+                    resource_claim_name: Some("claim-1".to_owned()),
+                    ..PodResourceClaim::default()
+                }],
+                ..PodSpec::default()
+            },
+            status: PodStatus {
+                phase: "Running".to_owned(),
+                conditions: vec![PodCondition {
+                    type_: "Ready".to_owned(),
+                    status: "True".to_owned(),
+                    ..PodCondition::default()
+                }],
+                resource_claim_statuses: vec![PodResourceClaimStatus {
+                    name: "gpu".to_owned(),
+                    resource_claim_name: Some("claim-1".to_owned()),
+                }],
+                ..PodStatus::default()
+            },
+            ..Pod::default()
+        });
+        strip_unused_dra_pod_fields(&mut dra);
+        assert!(dra.0.spec.containers.is_none());
+        assert_eq!(dra.0.spec.node_name, "node-b");
+        assert_eq!(dra.0.spec.resource_claims.len(), 1);
+        assert!(dra.0.metadata.annotations.is_some());
+        assert!(dra.0.metadata.labels.is_some());
+        assert_eq!(dra.0.status.conditions.len(), 1);
+        assert_eq!(dra.0.status.resource_claim_statuses.len(), 1);
     }
 }
