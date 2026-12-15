@@ -172,15 +172,39 @@ fn identity_conflict(dir: &Path, have: &VolData, want: &VolData) -> Error {
     )
 }
 
-/// Records completion (or teardown intent) in a journal directory,
-/// durably ([`VolData::set_state`]).
-pub(crate) fn set_journal_state(
-    paths: &KubeletPaths,
-    dirs: &DurableDirs,
+/// RC16FC-05-R10-06. Only a matching pod journal can authorize
+/// teardown. A driver-confirmed orphan can lack its journal. Even then,
+/// a record appearing at this path must match the proven identity.
+pub(crate) fn check_unpublish(
     dir: &Path,
-    state: JournalState,
+    want: &VolData,
+    orphan: bool,
+    intent: Option<(&KubeletPaths, &DurableDirs)>,
 ) -> Result<()> {
-    VolData::set_state(dir, state, paths.root(), dirs)
+    let Some(mut have) = VolData::load(dir)? else {
+        if orphan {
+            return Ok(());
+        }
+        return Err(Error::new(
+            ErrorKind::NotPublished,
+            format!("missing pod journal in {}: held", dir.display()),
+        ));
+    };
+    check_record_identity(dir, &have, want)?;
+    if let Some((paths, dirs)) = intent {
+        if have.state != JournalState::TearingDown {
+            have.state = JournalState::TearingDown;
+            have.store_durable(dir, paths.root(), dirs)?;
+        } else {
+            dirs.sync_chain(dir, paths.root())?;
+        }
+    } else if have.state != JournalState::TearingDown {
+        return Err(Error::new(
+            ErrorKind::StillMounted,
+            format!("pod journal replaced in {}: held", dir.display()),
+        ));
+    }
+    Ok(())
 }
 
 /// Records a completed publication (no ownership owed any more), durably;

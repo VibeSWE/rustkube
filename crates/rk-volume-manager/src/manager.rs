@@ -418,6 +418,7 @@ enum Op {
         pod: PodUid,
         plugin: VolumePlugin,
         csi: Option<CsiIdentity>,
+        journal_pv: Option<String>,
         dir_name: String,
     },
     /// Recreates the absent global record of a `Staged` stage from the
@@ -684,8 +685,9 @@ fn slot_op(
             .get(&(pod.clone(), dir.to_owned()))
             .or_else(|| a.pods.get(pod).filter(|m| m.dir_name == dir))
             .filter(|m| want.is_none() && may_release(st, pod, m.reconstructed));
-        if stale.is_some() {
+        if let Some(m) = stale {
             return Some(Op::Unpublish {
+                journal_pv: m.journal_pv.clone(),
                 pod: pod.clone(),
                 plugin: a.plugin,
                 csi: a.csi.clone(),
@@ -954,6 +956,7 @@ fn begin(st: &mut State, key: &UniqueVolumeName, op: &Op) {
                 .asw
                 .entry(key, spec.plugin(), spec.as_csi().map(csi_identity));
             let m = v.pods.entry(pod.clone()).or_insert_with(|| ActualPodMount {
+                journal_pv: spec.as_csi().map(|c| c.pv_name.clone().unwrap_or_default()),
                 dir_name: mount.dir_name.clone(),
                 spec_name: mount.spec_name.clone(),
                 state: PodMountState::Publishing,
@@ -969,6 +972,9 @@ fn begin(st: &mut State, key: &UniqueVolumeName, op: &Op) {
             // The planner never retargets an existing publication (its
             // directory is the only record of where it is mounted).
             debug_assert_eq!(m.dir_name, mount.dir_name);
+            if m.journal_pv.as_ref().is_none_or(String::is_empty) {
+                m.journal_pv = spec.as_csi().map(|c| c.pv_name.clone().unwrap_or_default());
+            }
             m.spec_name.clone_from(&mount.spec_name);
             // A `requiresRepublish` republish keeps counting as mounted
             // (its handoff withheld while the root may change under it).
@@ -2215,9 +2221,10 @@ async fn execute<B: VolumeBackend>(
             pod,
             plugin,
             csi,
+            journal_pv,
             dir_name,
         } => match csi {
-            Some(csi) => unpublish_csi(shared, pod, csi, dir_name)
+            Some(csi) => unpublish_csi(shared, pod, csi, dir_name, journal_pv.as_deref())
                 .await
                 .map(|()| Outcome::Done),
             None => {
@@ -3878,6 +3885,7 @@ async fn unpublish_csi<B: VolumeBackend>(
     pod: &PodUid,
     csi: &CsiIdentity,
     dir_name: &str,
+    journal_pv: Option<&str>,
 ) -> Result<()> {
     let dir = shared
         .paths
@@ -3913,8 +3921,13 @@ async fn unpublish_csi<B: VolumeBackend>(
     // runs this while the volume's global record is unsettled
     // ([`Op::Restore`]).
     let s = Arc::clone(shared);
-    blocking(move || {
-        fsops::set_journal_state(&s.paths, &s.durable, &dir, JournalState::TearingDown)
+    let orphan = journal_pv.is_none();
+    let mut want = record_identity(csi, journal_pv.unwrap_or_default());
+    want.pod_uid = pod.as_str().to_owned();
+    let (dir, want) = blocking(move || {
+        fsops::check_unpublish(&dir, &want, orphan, Some((&s.paths, &s.durable)))?;
+        fsops::check_unpublish(&dir, &want, orphan, None)?;
+        Ok((dir, want))
     })
     .await?;
     let req = NodeUnpublishVolumeRequest {
@@ -3938,6 +3951,7 @@ async fn unpublish_csi<B: VolumeBackend>(
     let (pod, name) = (pod.clone(), dir_name.to_owned());
     blocking(move || {
         let mounts = s.snapshot_mounts()?;
+        fsops::check_unpublish(&dir, &want, orphan, None)?;
         fsops::cleanup_pod_volume(&s.root, &s.paths, &mounts, &pod, VolumePlugin::Csi, &name)
     })
     .await
@@ -4515,6 +4529,7 @@ impl<B: VolumeBackend> VolumeManager<B> {
         v.adopt(
             pod.clone(),
             ActualPodMount {
+                journal_pv: None,
                 dir_name: dir_name.to_owned(),
                 spec_name: dir_name.to_owned(),
                 state: PodMountState::Publishing,
@@ -5235,6 +5250,7 @@ mod expansion_tests {
         v.pods.insert(
             pod.clone(),
             ActualPodMount {
+                journal_pv: None,
                 dir_name: "pv".to_owned(),
                 spec_name: "data".to_owned(),
                 state: PodMountState::Published,

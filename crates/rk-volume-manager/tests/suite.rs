@@ -8018,3 +8018,70 @@ async fn r12_05_a_stage_becoming_ownerless_mid_lookup_waits_for_a_fresh_pass() {
     assert_eq!(mgr.confirm_unowned_stages(&none()).len(), 1);
     wait_volume_gone(&mgr, &UniqueVolumeName::csi("pass.csi", "h")).await;
 }
+
+async fn teardown_replacement(during: bool) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    let d = driver("conflict.csi", true, &mounts);
+    let p = uid("a");
+    let mgr = manager(&root, in_process(&[&d]), &mounts);
+    let target = mgr.paths().csi_publish_target(&p, "pv-h");
+    let dir = target.parent().unwrap().to_owned();
+    let mirror = mounts.0.clone();
+    let saved = Arc::new(std::sync::Mutex::new(None));
+    let hold = Arc::clone(&saved);
+    d.set_mount_hook(move |ev| {
+        mirror.apply(ev);
+        if matches!(
+            (during, ev),
+            (false, MountEvent::Published { .. }) | (true, MountEvent::Unpublished { .. })
+        ) {
+            let mut j = VolData::load(&dir).unwrap().unwrap();
+            if during {
+                j.pv_name = "other-pv".into();
+            } else {
+                j.volume_handle = "h-other".into();
+            }
+            j.store(&dir).unwrap();
+            *hold.lock().unwrap() = Some(std::fs::read(dir.join("vol_data.json")).unwrap());
+        }
+    });
+    mgr.add_pod(&pod("a").with_volume("data", pv("conflict.csi", "h")))
+        .unwrap();
+    let key = UniqueVolumeName::csi("conflict.csi", "h");
+    if during {
+        mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    } else {
+        wait_until("completion refused the conflicting handle", || {
+            last_error_contains(&mgr, &key, "h-other")
+        })
+        .await;
+    }
+    mgr.remove_pod(&p);
+    assert!(
+        !mgr.wait_for_pod_volumes_torn_down(&p, Duration::from_millis(1250))
+            .await,
+        "cleanup acknowledged a conflicting journal"
+    );
+    assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), usize::from(during));
+    assert_eq!(
+        std::fs::read(target.parent().unwrap().join("vol_data.json")).unwrap(),
+        saved.lock().unwrap().clone().unwrap()
+    );
+    assert!(last_error_contains(
+        &mgr,
+        &key,
+        if during { "other-pv" } else { "h-other" }
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r12_06_a_refused_journal_is_preserved_on_removal() {
+    teardown_replacement(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r12_06_a_replacement_during_unpublish_is_preserved() {
+    teardown_replacement(true).await;
+}

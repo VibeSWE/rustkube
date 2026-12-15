@@ -212,6 +212,9 @@ pub struct CsiIdentity {
 /// One pod's actual mount of a volume.
 #[derive(Clone, Debug)]
 pub struct ActualPodMount {
+    /// Known CSI PV retained even for a failed setup or after restart.
+    /// None for a driver-proven orphan without a pod journal, or built-ins.
+    pub journal_pv: Option<String>,
     /// Durable on-disk directory name (PV name for PV-backed CSI volumes).
     pub dir_name: String,
     /// `pod.spec.volumes[].name` (from the journal when reconstructed).
