@@ -716,7 +716,15 @@ where
     let audit = match AuditSink::new(
         config.audit_ring_capacity(),
         config.audit_log_path.as_deref(),
-    ) {
+    )
+    .and_then(|sink| {
+        if let Some(policy_path) = config.audit_policy_file.as_deref() {
+            let policy = crate::audit_policy::AuditPolicy::from_file(policy_path)?;
+            Ok(sink.with_policy(Arc::new(policy)))
+        } else {
+            Ok(sink)
+        }
+    }) {
         Ok(a) => Arc::new(a),
         Err(e) => {
             shutdown_store(store).await;
@@ -2565,7 +2573,15 @@ async fn start_ha_control_plane(
     let audit = match AuditSink::new(
         config.audit_ring_capacity(),
         config.audit_log_path.as_deref(),
-    ) {
+    )
+    .and_then(|sink| {
+        if let Some(policy_path) = config.audit_policy_file.as_deref() {
+            let policy = crate::audit_policy::AuditPolicy::from_file(policy_path)?;
+            Ok(sink.with_policy(Arc::new(policy)))
+        } else {
+            Ok(sink)
+        }
+    }) {
         Ok(a) => Arc::new(a),
         Err(e) => {
             shutdown_store(store).await;

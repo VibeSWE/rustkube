@@ -666,6 +666,8 @@ pub struct ServerConfig {
     /// Ordered external authorization modes (`--authorization-mode`; empty
     /// defaults to `[Node, RBAC]`).
     pub authorization_modes: Vec<AuthorizationMode>,
+    /// Optional upstream `audit.k8s.io/v1` `Policy` file (`--audit-policy-file`).
+    pub audit_policy_file: Option<PathBuf>,
 }
 
 /// Upstream `--authorization-mode` choices supported on the external API listener.
@@ -1119,6 +1121,7 @@ impl ServerConfig {
             enable_admission_plugins: Vec::new(),
             disable_admission_plugins: Vec::new(),
             authorization_modes: Vec::new(),
+            audit_policy_file: None,
         }
     }
 

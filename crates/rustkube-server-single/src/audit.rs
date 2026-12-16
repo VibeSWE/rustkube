@@ -831,6 +831,7 @@ pub struct AuditSink {
     write_errors: AtomicU64,
     /// `true` when a ring or a file consumes records (fixed at construction).
     enabled: bool,
+    policy: Option<Arc<crate::audit_policy::AuditPolicy>>,
     inner: Mutex<SinkInner>,
 }
 
@@ -888,6 +889,7 @@ impl AuditSink {
             seq: AtomicU64::new(0),
             write_errors: AtomicU64::new(0),
             enabled: capacity > 0 || file.is_some(),
+            policy: None,
             inner: Mutex::new(SinkInner {
                 ring: VecDeque::with_capacity(capacity.min(1024)),
                 capacity,
@@ -895,6 +897,15 @@ impl AuditSink {
                 last_write_error: None,
             }),
         }
+    }
+
+    /// Attaches an upstream `audit.k8s.io/v1` [`crate::audit_policy::AuditPolicy`];
+    /// when set, file log output is filtered by policy rules and emitted in
+    /// upstream `audit.k8s.io/v1` `Event` JSON format.
+    #[must_use]
+    pub fn with_policy(mut self, policy: Arc<crate::audit_policy::AuditPolicy>) -> Self {
+        self.policy = Some(policy);
+        self
     }
 
     /// `true` when records are consumed (an in-memory ring or an audit log
@@ -977,14 +988,21 @@ impl AuditSink {
             impersonation_constraint: intern_verb(&item.impersonation_constraint),
         };
 
+        let policy_line = if let Some(policy) = &self.policy {
+            policy
+                .evaluate(&rec)
+                .map(|lvl| crate::audit_policy::format_k8s_audit_event(&rec, lvl))
+        } else {
+            Some(rec.to_json_line())
+        };
+
         let mut write_err_msg: Option<String> = None;
         {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(f) = guard.file.as_mut() {
+            if let (Some(f), Some(mut line)) = (guard.file.as_mut(), policy_line) {
                 // One `write(2)` per record: the line and its `\n` go out in a single
                 // `write_all` (`writeln!` on the unbuffered `File` issued one call per
                 // format piece). Same bytes, same `O_APPEND` file, same error.
-                let mut line = rec.to_json_line();
                 line.push('\n');
                 if let Err(e) = f.write_all(line.as_bytes()).and_then(|()| f.flush()) {
                     let count = self.write_errors.fetch_add(1, Ordering::AcqRel) + 1;

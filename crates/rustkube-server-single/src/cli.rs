@@ -1220,6 +1220,7 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
         "--resolv-conf" => state.cfg.resolv_conf = PathBuf::from(value),
         "--kubeconfig" => state.cfg.kubeconfig_out = Some(PathBuf::from(value)),
         "--audit-log" => state.cfg.audit_log_path = Some(PathBuf::from(value)),
+        "--audit-policy-file" => state.cfg.audit_policy_file = Some(PathBuf::from(value)),
         "--audit-capacity" => {
             state.cfg.audit_capacity = value
                 .parse::<usize>()

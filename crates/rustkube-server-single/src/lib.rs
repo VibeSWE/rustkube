@@ -39,6 +39,7 @@ mod addons;
 pub mod admission_sync;
 mod apiserver_leases;
 pub mod audit;
+pub mod audit_policy;
 pub mod authz;
 pub mod bootstrap;
 pub mod cli;
