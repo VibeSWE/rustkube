@@ -460,11 +460,11 @@ fn reconciled(have: Kube<ConfigMap>, want: &NodeClusterConfig) -> Option<Kube<Co
 /// [`FINGERPRINT_IDS`]): voters only compare fingerprints of the same
 /// version, so a rolling upgrade that adds a key never looks like a
 /// disagreement.
-pub const FINGERPRINT_VERSION: u32 = 1;
+pub const FINGERPRINT_VERSION: u32 = 2;
 
 /// F-240: the short id of each fingerprinted key (a key outside the table
 /// is fingerprinted under its own name).
-pub const FINGERPRINT_IDS: [(&str, &str); 8] = [
+pub const FINGERPRINT_IDS: [(&str, &str); 9] = [
     (KEY_CLUSTER_DNS, "dns"),
     (KEY_CLUSTER_DOMAIN, "domain"),
     (KEY_CLUSTER_CIDR, "cidr"),
@@ -473,6 +473,7 @@ pub const FINGERPRINT_IDS: [(&str, &str); 8] = [
     (KEY_POD_NETWORK_BACKEND, "backend"),
     (KEY_VXLAN_VNI, "vni"),
     (KEY_VXLAN_PORT, "port"),
+    (KEY_SERVICE_NODE_PORT_RANGE, "nodeport"),
 ];
 
 /// FNV-1a 32 of `s`, as 8 hex digits.
@@ -590,7 +591,7 @@ mod tests {
         ids.sort_unstable();
         assert_eq!(keys, ids, "to_data changed: bump FINGERPRINT_VERSION");
         let fa = fingerprint(&a);
-        assert!(fa.starts_with("v1:backend="), "{fa}");
+        assert!(fa.starts_with("v2:backend="), "{fa}");
         assert_eq!(fingerprint(&a), fa, "deterministic");
         cfg.pod_overlay.vxlan.vni = 4242;
         cfg.cluster_domain = "rk.test".to_owned();

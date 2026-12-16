@@ -670,7 +670,6 @@ async fn serve_connection(
     }
 }
 
-#[allow(clippy::too_many_lines)]
 async fn handle_request(
     req: Request<Incoming>,
     peer_certs: &[Vec<u8>],
@@ -742,6 +741,25 @@ async fn handle_request(
     };
 
     // 7. Dispatch.
+    Box::pin(dispatch_route(
+        route,
+        req,
+        &query,
+        state,
+        permit,
+        conn_permit,
+    ))
+    .await
+}
+
+async fn dispatch_route(
+    route: Route,
+    req: Request<Incoming>,
+    query: &Query,
+    state: Arc<SharedState>,
+    permit: Option<OwnedSemaphorePermit>,
+    conn_permit: Arc<OwnedSemaphorePermit>,
+) -> Response<ResBody> {
     match route {
         Route::Healthz => body::text(StatusCode::OK, "ok"),
         Route::Configz => match &state.configz {
@@ -792,7 +810,7 @@ async fn handle_request(
             } else {
                 None
             };
-            let opts = SummaryOptions::from_query_and_form(&query, form.as_ref());
+            let opts = SummaryOptions::from_query_and_form(query, form.as_ref());
             handle_stats_summary(state, opts, deadline, negotiation).await
         }
         Route::ContainerLogs(mut target) => {
@@ -822,16 +840,16 @@ async fn handle_request(
                     target.pod.uid = Some(uid.to_owned());
                 }
             }
-            handle_container_logs(target, &query, negotiation, state, permit).await
+            handle_container_logs(target, query, negotiation, state, permit).await
         }
         Route::Exec(target) => {
-            handle_exec_or_attach(req, target, &query, true, state, permit, conn_permit).await
+            handle_exec_or_attach(req, target, query, true, state, permit, conn_permit).await
         }
         Route::Attach(target) => {
-            handle_exec_or_attach(req, target, &query, false, state, permit, conn_permit).await
+            handle_exec_or_attach(req, target, query, false, state, permit, conn_permit).await
         }
         Route::PortForward(pod) => {
-            handle_port_forward(req, pod, &query, state, permit, conn_permit).await
+            handle_port_forward(req, pod, query, state, permit, conn_permit).await
         }
     }
 }

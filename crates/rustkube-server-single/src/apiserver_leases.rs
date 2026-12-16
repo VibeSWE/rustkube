@@ -594,7 +594,8 @@ impl SettingsDisagreement {
              controller manager publishes its own in {}/{} each term, so workers follow \
              whichever voter leads: give every voter the same --cluster-dns, --cluster-domain, \
              --pod-cidr, --node-cidr-mask-size, --network-policy, --pod-network-backend, \
-             --vxlan-vni and --vxlan-port (each logs its own at start: node_config_settings)",
+             --vxlan-vni, --vxlan-port and --service-node-port-range (each logs its own at start: \
+             node_config_settings)",
             self.settings.join(", "),
             node_config::NAMESPACE,
             node_config::NAME
