@@ -2051,6 +2051,7 @@ dependencies = [
  "rk-schema",
  "rk-ssa",
  "rk-wire",
+ "serde",
  "serde_json",
 ]
 
@@ -2743,6 +2744,7 @@ dependencies = [
  "rk-controller-manager",
  "rk-crd",
  "rk-csi-local",
+ "rk-csi-node",
  "rk-informer",
  "rk-kubelet",
  "rk-kubelet-streaming",
@@ -2788,6 +2790,7 @@ dependencies = [
  "http",
  "hyper-util",
  "prost 0.13.5",
+ "rk-api-core",
  "rk-kubelet",
  "rustix 1.1.6",
  "tokio",

@@ -44,11 +44,13 @@ pub mod bootstrap;
 pub mod cli;
 pub mod config;
 pub mod config_file;
+pub mod control_plane_rbac;
 pub mod controllers;
 mod coredns;
 #[cfg(feature = "cri")]
 pub mod cri;
 pub mod csi;
+mod csi_gate;
 pub mod csi_node_sync;
 pub mod csi_provisioner;
 pub mod default_cni;

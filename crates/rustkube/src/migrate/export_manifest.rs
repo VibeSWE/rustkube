@@ -30,7 +30,12 @@ use super::source::SourceKv;
 use super::{Error, ErrorKind, bolt};
 
 /// Sidecar manifest format version.
-pub const MANIFEST_FORMAT_VERSION: u32 = 1;
+///
+/// RC16FA-11 (r11): `2` since node-local PVs are exported only as
+/// `Directory` hostPaths derived from API state, all-or-nothing: an rc16
+/// verifier (version `1`) refuses the new pair instead of approving it under
+/// the old semantics.
+pub const MANIFEST_FORMAT_VERSION: u32 = 2;
 
 /// Integrity sidecar written alongside an exported etcd v3 snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]

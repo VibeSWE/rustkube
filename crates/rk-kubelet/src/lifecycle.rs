@@ -149,31 +149,44 @@ pub fn find_matching_container_restart_rule(
     })
 }
 
-/// Upstream `podutil.ContainerShouldRestart` (`ContainerRestartRules` on):
-/// container rules first, then the container-level restart policy, then the
-/// pod-level restart policy.
+/// F340-R3-11: upstream `podutil.ContainerShouldRestart` (v1.37.3, the
+/// `ContainerRestartRules` gate on by default): whether container `c`
+/// restarts after exiting with `code`. A container-level `restartPolicy`
+/// wins over the pod's `pod_policy` (its first matching
+/// `restartPolicyRules` entry with action `Restart` or
+/// `RestartAllContainers` first); without one the pod's policy decides.
+///
+/// F340-R4-13: a matching `RestartAllContainers` rule is a restart here,
+/// never a final exit. [parity] RustKube does not implement upstream's
+/// whole-pod reset for it (`RestartingAllContainers`: every other
+/// container removed and the pod re-initialized); only the matching
+/// container restarts (filed separately).
 #[must_use]
 pub fn container_should_restart(
     container: &v1::Container,
     pod: &v1::PodSpec,
     exit_code: i32,
 ) -> bool {
-    if let Some(policy) = container.restart_policy.as_deref() {
-        if let Some(rule) = find_matching_container_restart_rule(container, exit_code) {
-            if rule.action == "Restart" {
-                return true;
-            }
-            // `RestartAllContainers` falls back to the container policy when
-            // `RestartAllContainersOnContainerExits` is disabled (the default).
+    restart_after_exit(container, &pod.restart_policy, exit_code)
+}
+
+/// Apply rules only when a real exit code is available.
+#[must_use]
+pub(crate) fn restart_after_exit(c: &v1::Container, pod_policy: &str, code: i32) -> bool {
+    if let Some(policy) = c.restart_policy.as_deref() {
+        if find_matching_container_restart_rule(c, code)
+            .is_some_and(|r| r.action == "Restart" || r.action == "RestartAllContainers")
+        {
+            return true;
         }
         match policy {
             "Always" => return true,
-            "OnFailure" => return exit_code != 0,
+            "OnFailure" => return code != 0,
             "Never" => return false,
             _ => {}
         }
     }
-    should_restart(&pod.restart_policy, exit_code)
+    should_restart(pod_policy, code)
 }
 
 /// [`container_should_restart`] for the named app or init container of `pod`.
@@ -194,15 +207,15 @@ pub fn pod_container_should_restart(pod: &v1::Pod, name: &str, exit_code: i32) -
     }
 }
 
-/// `true` when the container's effective restart policy allows restarts
-/// (used to decide whether a kubelet-initiated probe kill is restarted).
+/// Whether the policy or a rule can allow a restart. A rule still needs
+/// a matching exit code. Use [`policy_restarts`] for an unknown exit.
 #[must_use]
 pub fn container_restartable(container: &v1::Container, pod: &v1::PodSpec) -> bool {
     if let Some(policy) = container.restart_policy.as_deref() {
         if container
             .restart_policy_rules
             .iter()
-            .any(|r| r.action == "Restart")
+            .any(|r| r.action == "Restart" || r.action == "RestartAllContainers")
         {
             return true;
         }
@@ -211,6 +224,29 @@ pub fn container_restartable(container: &v1::Container, pod: &v1::PodSpec) -> bo
     pod.restart_policy != "Never"
 }
 
+/// F340-R6-5: before an exit is observed (a failed probe or uncertain
+/// history), only the policy can authorize a restart. A rule matching
+/// exit 1 says nothing about how a stopped container will actually exit.
+#[must_use]
+pub fn restarts_on_failure(c: &v1::Container, pod_policy: &str) -> bool {
+    policy_restarts(c, pod_policy)
+}
+
+/// F340-R4-12: container `c`'s effective restart policy (its own, else the
+/// pod's) restarts it after some failure — decided from the policy alone,
+/// for an attempt with no exit code (the CRI unknown state), so no rule is
+/// ever matched against a fabricated code.
+#[must_use]
+pub fn policy_restarts(c: &v1::Container, pod_policy: &str) -> bool {
+    c.restart_policy.as_deref().unwrap_or(pod_policy) != "Never"
+}
+
+/// F340-R3-11: container `c` succeeds once and for all: its effective
+/// policy does not restart it after exit `0` (upstream `runOnce`).
+#[must_use]
+pub fn completes_on_success(c: &v1::Container, pod_policy: &str) -> bool {
+    !restart_after_exit(c, pod_policy, 0)
+}
 /// Effective `imagePullPolicy` (`""` → `Always` for `:latest` / untagged, else `IfNotPresent`).
 #[must_use]
 pub fn pull_policy(c: &v1::Container) -> &str {
@@ -1343,10 +1379,101 @@ pub fn log_rel_path(pod: &v1::Pod, container: &str, attempt: u32) -> String {
     )
 }
 
+/// F-340, upstream `calcRestartCountByLogDir` (`kuberuntime_container.go`):
+/// the attempt of a container the runtime has no record of — after a node
+/// reboot with a fresh runtime — is one past the highest attempt with a log
+/// file in `<log_root>/<ns>_<name>_<uid>/<container>/` ([`log_attempt`]:
+/// live `<n>.log` and rotated `<n>.log.<suffix>` alike), so `restartCount`
+/// keeps counting and an old attempt's log (and container id) is never
+/// reused. `0` when the directory is missing or unreadable. A count only:
+/// the logs never supply an exit code or a finish time.
+#[must_use]
+pub fn restart_count_from_log_dir(
+    log_root: &std::path::Path,
+    pod: &v1::Pod,
+    container: &str,
+) -> u32 {
+    let m = &pod.metadata;
+    let dir = log_root
+        .join(format!("{}_{}_{}", m.namespace, m.name, m.uid))
+        .join(container);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut count = 0u32;
+    for e in entries.flatten() {
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        if let Some(n) = e.file_name().to_str().and_then(log_attempt) {
+            count = count.max(n.saturating_add(1));
+        }
+    }
+    count
+}
+
+/// The attempt a log file name counts for, as upstream's unanchored
+/// `^(\d+)\.log(\..*)?` matches it: leading decimal digits followed by
+/// `.log`, whatever comes after (`3.log`, `3.log.<rotation>`, and also
+/// `3.logx`). A number past `u32` is skipped (upstream gives up and counts
+/// `0`; skipping keeps every smaller attempt counted).
+fn log_attempt(name: &str) -> Option<u32> {
+    let digits = name.bytes().take_while(u8::is_ascii_digit).count();
+    let (n, rest) = name.split_at_checked(digits)?;
+    (digits > 0 && rest.starts_with(".log"))
+        .then(|| n.parse().ok())
+        .flatten()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rk_projected::ConfigMapData;
+
+    /// F-340: upstream `calcRestartCountByLogDir` — one past the highest
+    /// `<n>.log` (rotated files count), `0` without logs.
+    #[test]
+    fn restart_count_from_log_dir_matches_upstream() {
+        let root = std::env::temp_dir().join(format!(
+            "rk-f340-logs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let mut pod = v1::Pod::default();
+        pod.metadata.namespace = "ns".into();
+        pod.metadata.name = "p".into();
+        pod.metadata.uid = "u1".into();
+        assert_eq!(restart_count_from_log_dir(&root, &pod, "c"), 0, "no dir");
+        let dir = root.join("ns_p_u1").join("c");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(restart_count_from_log_dir(&root, &pod, "c"), 0, "empty");
+        for f in [
+            "0.log",
+            "2.log.20261214-120000.000000001",
+            "x.log",
+            "7.txt",
+            "-1.log",
+            "99999999999.log",
+        ] {
+            std::fs::write(dir.join(f), b"").unwrap();
+        }
+        std::fs::create_dir(dir.join("9.log")).unwrap();
+        assert_eq!(restart_count_from_log_dir(&root, &pod, "c"), 3);
+        std::fs::write(dir.join("5.log"), b"").unwrap();
+        assert_eq!(restart_count_from_log_dir(&root, &pod, "c"), 6);
+        // Upstream's regex is not anchored at the end: `8.logx` counts 8,
+        // and as the highest attempt it decides the count.
+        std::fs::write(dir.join("8.logx"), b"").unwrap();
+        assert_eq!(restart_count_from_log_dir(&root, &pod, "c"), 9);
+        assert_eq!(log_attempt("8.logx"), Some(8));
+        assert_eq!(log_attempt("12.log.20261214-120000.000000001"), Some(12));
+        assert_eq!(log_attempt("12.lo"), None);
+        assert_eq!(log_attempt(".log"), None);
+        assert_eq!(restart_count_from_log_dir(&root, &pod, "other"), 0);
+        drop(std::fs::remove_dir_all(&root));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn backoff_doubles_caps_and_resets() {

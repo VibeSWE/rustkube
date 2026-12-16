@@ -2969,8 +2969,8 @@ struct R4Store {
     drain_seen: AtomicBool,
     /// Delay of every ConfigMap List once the drain sentinel is written.
     post_drain_list_delay: Duration,
-    /// Cleanup deletes to answer with a CAS conflict although the object is
-    /// unchanged (exhausting the CAS backstop produces HTTP 504).
+    /// Conflicts left before advancing the server clock. MAX expires every
+    /// cleanup attempt. Zero allows the guarded retry to commit.
     conflict_cleanup_deletes: AtomicUsize,
     /// Fail every cleanup delete.
     fail_cleanup_deletes: bool,
@@ -3034,20 +3034,23 @@ impl R4Store {
         *self.foreign_at.lock().unwrap() = Some((key, rev));
     }
 
-    fn take_cleanup_conflict(&self) -> bool {
+    fn take_cleanup_conflict(&self) -> Option<usize> {
         let mut left = self.conflict_cleanup_deletes.load(Ordering::SeqCst);
         while left > 0 {
+            if left == usize::MAX {
+                return Some(left);
+            }
             match self.conflict_cleanup_deletes.compare_exchange(
                 left,
                 left - 1,
                 Ordering::SeqCst,
                 Ordering::SeqCst,
             ) {
-                Ok(_) => return true,
+                Ok(_) => return Some(left),
                 Err(now) => left = now,
             }
         }
-        false
+        None
     }
 }
 
@@ -3133,8 +3136,11 @@ impl KvStore for R4Store {
                 if self.fail_cleanup_deletes {
                     return Err(StoreError::Transient("injected cleanup delete failure"));
                 }
-                if self.take_cleanup_conflict() {
+                if let Some(left) = self.take_cleanup_conflict() {
                     let (current, rev) = self.inner.get(&req.key, None).await?;
+                    if matches!(left, 1 | usize::MAX) {
+                        expire_delete().await;
+                    }
                     return Ok(TxnOutcome::Conflict { rev, current });
                 }
             }
@@ -3498,9 +3504,67 @@ fn r4_p1_8_cleanup_conflict_with_the_same_uid_still_live_is_retried_and_surfaced
     });
 }
 
-// F-308: the real server's round backstop is independent of the model's
-// allowance for legacy retry-only 409 responses.
-const DELETE_CAS_BACKSTOP: usize = 1024;
+// Named DELETE now retries until its 34 s deadline. Drive one more
+// conflict than the former count limit before expiring the request.
+const DELETE_RACE_ROUNDS: usize = 1025;
+
+// Use a separate current-thread runtime so a jump in the server clock
+// cannot trip the HTTP client's 30 s transport timer. The clock runs
+// normally between jumps, including while waiting for real TCP traffic.
+struct RetryServer {
+    addr: SocketAddr,
+    stop: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<Vec<(String, String, u16)>>,
+}
+
+impl RetryServer {
+    async fn start(store: TestStore) -> Self {
+        let (ready, addr) = tokio::sync::oneshot::channel();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let task = tokio::task::spawn_blocking(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    let log = Arc::new(Mutex::new(Vec::new()));
+                    let observed = Arc::clone(&log);
+                    let server = ApiServer::new(Arc::new(ApiPipeline::new(store)))
+                        .with_bookmark_interval(Duration::from_millis(120))
+                        .with_request_observer(move |r| {
+                            let path = r.target.split('?').next().unwrap().to_owned();
+                            observed
+                                .lock()
+                                .unwrap()
+                                .push((r.method.clone(), path, r.status));
+                        })
+                        .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+                        .await
+                        .unwrap();
+                    ready.send(server.local_addr()).unwrap();
+                    drop(stopped.await);
+                    server.shutdown().await;
+                    std::mem::take(&mut *log.lock().unwrap())
+                })
+        });
+        Self {
+            addr: addr.await.unwrap(),
+            stop,
+            task,
+        }
+    }
+
+    async fn shutdown(self) -> Vec<(String, String, u16)> {
+        self.stop.send(()).unwrap();
+        self.task.await.unwrap()
+    }
+}
+
+async fn expire_delete() {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(35)).await;
+    tokio::time::resume();
+}
 
 #[test]
 fn r4_p1_8_cleanup_timeout_with_the_same_uid_still_live_is_retried_and_surfaced() {
@@ -3510,23 +3574,47 @@ fn r4_p1_8_cleanup_timeout_with_the_same_uid_still_live_is_retried_and_surfaced(
                 conflict_cleanup_deletes: AtomicUsize::new(conflicts),
                 ..R4Store::new()
             });
-            let server = bind_apiserver(TestStore::shared(Arc::clone(&store))).await;
-            let mut cfg = DriverConfig::new(TargetConfig::plain_url(format!(
-                "http://{}",
-                server.local_addr()
-            )));
+            let server = RetryServer::start(TestStore::shared(Arc::clone(&store))).await;
+            let mut cfg =
+                DriverConfig::new(TargetConfig::plain_url(format!("http://{}", server.addr)));
             cfg.workers = 0;
             cfg.ops_per_worker = 0;
             cfg.watches = 0;
             cfg.cleanup = true;
             let report = run_http_linearizability(&cfg).await.expect("driver");
             let remaining = stored_configmaps(&store).await.len();
-            server.shutdown().await;
+            let requests = server.shutdown().await;
+            let mut timeouts = 0;
+            for (i, (method, path, status)) in requests.iter().enumerate() {
+                if method != "DELETE" || *status != 504 {
+                    continue;
+                }
+                timeouts += 1;
+                // A real 504 must be followed by a live read of this exact key.
+                assert_eq!(
+                    requests.get(i + 1),
+                    Some(&("GET".to_owned(), path.clone(), 200)),
+                    "{requests:?}"
+                );
+                if conflicts != usize::MAX {
+                    let retry = requests.get(i + 2).expect("guarded retry");
+                    assert_eq!(retry.0, "DELETE");
+                    assert_eq!(retry.1, *path);
+                    assert!((200..300).contains(&retry.2));
+                }
+            }
+            // One failed attempt then success, or five failures for each
+            // of the seed and drain objects.
+            assert_eq!(
+                timeouts,
+                if conflicts == usize::MAX { 10 } else { 1 },
+                "{requests:?}"
+            );
             (report, remaining)
         };
 
         // Force one complete server timeout, then allow a guarded retry.
-        let (report, remaining) = Box::pin(run(DELETE_CAS_BACKSTOP + 1)).await;
+        let (report, remaining) = Box::pin(run(DELETE_RACE_ROUNDS)).await;
         assert_eq!(report.cleanup_error, None);
         assert!(report.passed());
         assert_eq!(remaining, 0, "a 504 must not be treated as success");
@@ -3774,7 +3862,8 @@ impl<W: WatchCursor> WatchCursor for R5Watch<W> {
     }
 }
 
-type DeleteRoundTicket = tokio::sync::oneshot::Sender<()>;
+// The test signals expiry only after the last overlapping update commits.
+type DeleteRoundTicket = tokio::sync::oneshot::Sender<bool>;
 
 /// Programmable store for the R5/R6 driver regressions.
 struct R5Store {
@@ -3986,9 +4075,14 @@ impl KvStore for R5Store {
         async move {
             if let Some(round_tx) = round_tx {
                 let (ticket, returned) = tokio::sync::oneshot::channel();
-                if round_tx.send(ticket).await.is_ok() {
-                    drop(returned.await);
+                round_tx.send(ticket).await.expect("issue delete ticket");
+                let expire = returned.await.expect("competing update acknowledged");
+                let outcome = self.inner.txn(req).await?;
+                assert!(matches!(outcome, TxnOutcome::Conflict { .. }));
+                if expire {
+                    expire_delete().await;
                 }
+                return Ok(outcome);
             }
             if hold {
                 *self.held_create.lock().unwrap() = Some(req);
@@ -4098,8 +4192,8 @@ fn r5_p0_3_real_retry_exhaustion_times_out_and_stale_rv_still_conflicts() {
             delete_rounds: Mutex::new(Some(round_tx)),
             ..R5Store::new()
         });
-        let server = bind_apiserver(TestStore::shared(Arc::clone(&store))).await;
-        let client = TargetConfig::plain_url(format!("http://{}", server.local_addr()))
+        let server = RetryServer::start(TestStore::shared(Arc::clone(&store))).await;
+        let client = TargetConfig::plain_url(format!("http://{}", server.addr))
             .build_client(WirePreference::JsonOnly)
             .unwrap();
         let ctx = RequestContext::default();
@@ -4201,7 +4295,7 @@ fn r5_p0_3_real_retry_exhaustion_times_out_and_stale_rv_still_conflicts() {
                         now(),
                     );
                     rv = new_rv;
-                    ticket.send(()).expect("store waits for its ticket");
+                    ticket.send(rounds == DELETE_RACE_ROUNDS).expect("store waits for its ticket");
                 }
             }
         };
@@ -4210,7 +4304,7 @@ fn r5_p0_3_real_retry_exhaustion_times_out_and_stale_rv_still_conflicts() {
         assert_eq!(err.status_code(), Some(504), "{err}");
         assert_eq!(err.reason(), Some("Timeout"));
         assert!(!err.is_conflict());
-        assert_eq!(rounds, DELETE_CAS_BACKSTOP);
+        assert_eq!(rounds, DELETE_RACE_ROUNDS);
         let delete_id = record(
             KvInput::Delete {
                 key: name.to_owned(),
@@ -4272,7 +4366,13 @@ fn r5_p0_3_real_retry_exhaustion_times_out_and_stale_rv_still_conflicts() {
             },
             now(),
         );
-        server.shutdown().await;
+        let requests = server.shutdown().await;
+        let deletes: Vec<_> = requests
+            .iter()
+            .filter(|r| r.0 == "DELETE")
+            .map(|r| r.2)
+            .collect();
+        assert_eq!(deletes, [504, 409]);
 
         let check = |history: &[Operation<KvInput, KvOutput>]| {
             let model = KvModel::with_initial(rv0 - 1, BTreeMap::new())

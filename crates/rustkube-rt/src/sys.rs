@@ -822,6 +822,58 @@ pub fn ns_get_userns<Fd: AsFd>(ns: Fd) -> io::Result<std::os::fd::OwnedFd> {
     }
 }
 
+/// `NS_GET_NSTYPE = _IO(NSIO, 0x3)` (Linux 4.11+).
+const NS_GET_NSTYPE: rustix::ioctl::Opcode = opcode::none(NSIO, 0x3);
+/// The raw `NS_GET_NSTYPE` request number (pinned by a `const` assert).
+#[allow(clippy::cast_lossless, clippy::unnecessary_cast)]
+pub const NS_GET_NSTYPE_OPCODE: u64 = NS_GET_NSTYPE as u64;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+const _: () = assert!(NS_GET_NSTYPE_OPCODE == 0xb703);
+
+/// `ioctl(ns_fd, NS_GET_NSTYPE)`: no argument, the namespace's `CLONE_NEW*`
+/// type as return value.
+struct NsGetNstype;
+
+// SAFETY: `NS_GET_NSTYPE` (`_IO(0xb7, 3)`) takes no argument (the null
+// pointer is ignored) and touches no userspace memory; on success its return
+// value is a plain integer (a `CLONE_NEW*` constant), never a descriptor.
+unsafe impl rustix::ioctl::Ioctl for NsGetNstype {
+    type Output = rustix::ioctl::IoctlOutput;
+    const IS_MUTATING: bool = false;
+
+    fn opcode(&self) -> rustix::ioctl::Opcode {
+        NS_GET_NSTYPE
+    }
+
+    fn as_ptr(&mut self) -> *mut core::ffi::c_void {
+        core::ptr::null_mut()
+    }
+
+    unsafe fn output_from_ptr(
+        out: rustix::ioctl::IoctlOutput,
+        _: *mut core::ffi::c_void,
+    ) -> rustix::io::Result<Self::Output> {
+        Ok(out)
+    }
+}
+
+/// F-340: the `CLONE_NEW*` type of the namespace `ns` (an nsfs fd such as a
+/// sandbox `net` / `ipc` / `uts` pin): `ioctl(ns, NS_GET_NSTYPE)`.
+///
+/// # Errors
+/// `ENOTTY` / `EINVAL` for a descriptor that is not a namespace.
+pub fn ns_get_nstype<Fd: AsFd>(ns: Fd) -> io::Result<u32> {
+    loop {
+        // SAFETY: see `impl Ioctl for NsGetNstype`; `ns` is a live borrowed fd.
+        match unsafe { ioctl(ns.as_fd(), NsGetNstype) } {
+            // A successful ioctl never returns a negative value.
+            Ok(t) => return Ok(t.unsigned_abs()),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 /// Releases this process's resident pages of its own executable that are clean
 /// file pages (F-096, see `rustkube_anchor::trim`): `MADV_DONTNEED` on every
 /// mapping [`crate::exetrim::clean_exe_ranges`] selects. Returns the bytes advised.

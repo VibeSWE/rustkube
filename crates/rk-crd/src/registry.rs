@@ -286,6 +286,7 @@ mod tests {
             established,
             terminating: false,
             conversion: None,
+            input_digest: None,
         }
     }
 

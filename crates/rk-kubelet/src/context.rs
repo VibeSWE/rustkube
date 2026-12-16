@@ -84,7 +84,16 @@ pub enum WorkerStage {
     Syncing,
     /// Running `preStop` hooks / stopping containers.
     Terminating,
-    /// Containers stopped, sandbox / volumes / network cleaned up.
+    /// F-330 r4 (R3-3): containers stopped and network released, but the
+    /// sandbox, log and volume removal is deferred until the pod's final
+    /// outcome is durable: a same-name successor stays gated and
+    /// [`PodRegistry::wait_cleaned_up`] keeps waiting.
+    Stopped,
+    /// Volumes, network, writable filesystems and allocations released.
+    /// A completed pod still retains its stopped sandbox and logs until
+    /// deletion. It continues to own its name until removal succeeds.
+    Retained,
+    /// Containers stopped, sandbox / logs / volumes / network cleaned up.
     Terminated,
 }
 
@@ -220,7 +229,23 @@ impl PodRegistry {
         matches!(self.stage(uid), None | Some(WorkerStage::Terminated))
     }
 
-    /// Waits until [`Self::is_cleaned_up`] is `true` (upstream `waitForPodsCleanup`).
+    /// Eviction and shutdown can finish reclaiming resources before a
+    /// completed pod is deleted (pod_workers.go:704-725 distinguishes
+    /// runtime teardown from removal of retained content).
+    pub(crate) async fn wait_resources_reclaimed(&self, uid: &str) {
+        loop {
+            let notified = self.changed.notified();
+            if matches!(
+                self.stage(uid),
+                None | Some(WorkerStage::Retained | WorkerStage::Terminated)
+            ) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Waits for full cleanup including retained sandbox records and logs.
     pub async fn wait_cleaned_up(&self, uid: &str) {
         loop {
             let notified = self.changed.notified();
@@ -576,6 +601,9 @@ pub(crate) struct Shared<E: KubeletEnv> {
     pub(crate) drain_cordon: crate::node_drain::CordonSlot,
     /// Persisted eviction decisions (survive kubelet restarts).
     pub(crate) eviction_ckpt: crate::eviction_checkpoint::EvictionCheckpoint,
+    /// F-340: durable container history of re-created sandboxes, and the
+    /// other per-pod record sections ([`crate::prior_checkpoint`]).
+    pub(crate) prior_ckpt: crate::prior_checkpoint::PriorCheckpoint,
     /// Count of API-less teardowns where CNI `DEL` was skipped because neither
     /// the allocation checkpoint nor the runtime's on-host marker recorded a
     /// pod network ([`crate::runtime::SandboxNetworkMode::Unknown`]).

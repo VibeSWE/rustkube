@@ -517,8 +517,9 @@ impl ApiError {
 
     /// `errors.NewTimeoutError("request did not complete within requested
     /// timeout - context deadline exceeded", 0)` (504, upstream
-    /// `endpoints/handlers/finisher/finisher.go:146`): a PATCH, PUT or
-    /// DELETE that kept losing write races until its re-read budget ran out.
+    /// `endpoints/handlers/finisher/finisher.go:146`): a create, update,
+    /// patch or delete past its request deadline (or a PATCH / PUT whose
+    /// re-read backstop ran out).
     #[cold]
     #[inline(never)]
     #[must_use]
@@ -529,6 +530,22 @@ impl ApiError {
             "Timeout: request did not complete within requested timeout - context deadline exceeded",
         );
         // `NewTimeoutError` always sets `Details{RetryAfterSeconds: 0}` (`"details": {}`).
+        s.details = Some(Box::new(StatusDetails::default()));
+        boxed(s)
+    }
+
+    /// `errors.NewTimeoutError("request did not complete within the allotted
+    /// timeout", 0)` (504, upstream `server/filters/timeout.go:59`): a request
+    /// without a finisher (GET, LIST) past its request deadline.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub(crate) fn allotted_timeout() -> Self {
+        let mut s = Status::failure(
+            504,
+            "Timeout",
+            "Timeout: request did not complete within the allotted timeout",
+        );
         s.details = Some(Box::new(StatusDetails::default()));
         boxed(s)
     }

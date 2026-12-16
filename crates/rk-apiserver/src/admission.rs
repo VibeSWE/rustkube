@@ -44,6 +44,7 @@ use rk_api_core::{
 use rk_api_meta::ObjectMeta;
 use rk_api_networking::IngressClass;
 use rk_api_node::RuntimeClass;
+use rk_api_policy::Eviction;
 use rk_api_scheduling::PriorityClass;
 use rk_api_storage::{CSIDriver, StorageClass};
 use rk_client_api::Identity;
@@ -1322,32 +1323,89 @@ impl<S: KvStore> ApiPipeline<S> {
         Ok(())
     }
 
-    /// CREATE admission of a `pods/<sub>` payload (`eviction`).
-    pub(crate) async fn admit_pod_subresource(
+    /// Mutating phase of CREATE admission for `pods/eviction` (upstream
+    /// `endpoints/handlers/create.go` v1.37.3 lines 182-206: the handler
+    /// builds the attributes — resource `pods`, subresource `eviction`, the
+    /// `policy/v1` `Eviction` object, the client's `CreateOptions` and the
+    /// query `dryRun` — and runs mutating admission before the eviction
+    /// storage's `Create`): the built-in chain + plugins, then dynamic
+    /// mutating webhooks / `MutatingAdmissionPolicy`. Returns the admitted
+    /// (potentially mutated) [`Eviction`] the eviction then acts on.
+    pub(crate) async fn admit_eviction_mutate(
         &self,
         ns: &str,
         name: &str,
-        sub: &str,
-        obj: AdmissionObject,
+        mut ev: Eviction,
         w: &WriteOpts<'_>,
-    ) -> ApiResult<AdmissionObject> {
-        if !self.static_admits() {
-            return Ok(obj);
+    ) -> ApiResult<Eviction> {
+        if !self.admits() {
+            return Ok(ev);
         }
-        let a = Admit {
-            op: AdmissionOperation::Create,
-            ns,
-            name,
-            sub,
-            ns_pin: None,
-        };
-        let mut obj = obj;
-        let snap = self
-            .admit_mutate_raw(&registry::PODS, &a, &mut obj, None, w)
-            .await?;
-        self.admit_validate_raw_with_snap(&registry::PODS, &a, &obj, None, w, snap)
-            .await?;
-        Ok(obj)
+        let a = eviction_admit(ns, name);
+        if self.static_admits() {
+            let mut obj = AdmissionObject::eviction(ev);
+            drop(Box::pin(self.admit_mutate_raw(&registry::PODS, &a, &mut obj, None, w)).await?);
+            ev = eviction_of(obj)?;
+        }
+        if self.hooks.active() {
+            let req = self.eviction_hook_request(&a, w);
+            let mut v = eviction_value(&ev)?;
+            // Each mutator and reinvocation sees the typed result of the
+            // preceding change. Eviction has no defaults. In particular,
+            // do not allocate an omitted deleteOptions before propagation.
+            let retype: &dyn Retype = &TypedRetype::<Eviction> {
+                default: |_| {},
+                encode: eviction_value,
+            };
+            Box::pin(self.hooks_mutate_retyped(&req, &mut v, None, None, Some(retype))).await?;
+            ev = from_value(&v).map_err(|e| {
+                ApiError::internal(format!(
+                    "mutating admission produced an invalid Eviction: {e}"
+                ))
+            })?;
+        }
+        Ok(ev)
+    }
+
+    /// Validating phase of CREATE admission for `pods/eviction` (upstream
+    /// `pkg/registry/core/pod/storage/eviction.go` v1.37.3 line 153: the
+    /// storage's `createValidation` over the post-mutation `Eviction`, after
+    /// `propagateDryRun`): the built-in chain + plugins, then dynamic
+    /// validating webhooks / `ValidatingAdmissionPolicy`.
+    pub(crate) async fn admit_eviction_validate(
+        &self,
+        ns: &str,
+        name: &str,
+        ev: &Eviction,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<()> {
+        if !self.admits() {
+            return Ok(());
+        }
+        let a = eviction_admit(ns, name);
+        if self.static_admits() {
+            let obj = AdmissionObject::eviction(ev.clone());
+            Box::pin(self.admit_validate_raw(&registry::PODS, &a, &obj, None, w)).await?;
+        }
+        if self.hooks.active() {
+            let req = self.eviction_hook_request(&a, w);
+            let v = eviction_value(ev)?;
+            Box::pin(self.hooks_validate(&req, Some(&v), None, None)).await?;
+        }
+        Ok(())
+    }
+
+    /// The dynamic-hook view of a `pods/eviction` CREATE: resource `pods`
+    /// (`v1`), kind `policy/v1` `Eviction`.
+    fn eviction_hook_request(
+        &self,
+        a: &Admit<'_>,
+        w: &WriteOpts<'_>,
+    ) -> rk_admission::policy::RequestAttrs {
+        let def = &registry::PODS;
+        let mut req = self.hook_request((def.group, def.version, def.resource), "Eviction", a, w);
+        req.kind_gv = Some(("policy".to_owned(), "v1".to_owned()));
+        req
     }
 
     /// CREATE admission (mutating + validating) of a `serviceaccounts/token`
@@ -1585,6 +1643,37 @@ fn binding_value(b: &Binding) -> ApiResult<Value> {
     if let Some(m) = v.as_object_mut() {
         m.insert("apiVersion".to_owned(), Value::from("v1"));
         m.insert("kind".to_owned(), Value::from("Binding"));
+    }
+    Ok(v)
+}
+
+/// The admission identity of a `pods/eviction` CREATE.
+const fn eviction_admit<'a>(ns: &'a str, name: &'a str) -> Admit<'a> {
+    Admit {
+        op: AdmissionOperation::Create,
+        ns,
+        name,
+        sub: "eviction",
+        ns_pin: None,
+    }
+}
+
+/// The `Eviction` an admission phase left behind.
+fn eviction_of(obj: AdmissionObject) -> ApiResult<Eviction> {
+    match obj {
+        AdmissionObject::Eviction(e) => Ok(*e),
+        _ => Err(ApiError::internal(
+            "eviction admission replaced the Eviction object",
+        )),
+    }
+}
+
+/// An `Eviction` as the admission JSON object (`policy/v1`).
+fn eviction_value(e: &Eviction) -> ApiResult<Value> {
+    let mut v = to_value(e).map_err(ApiError::internal)?;
+    if let Some(m) = v.as_object_mut() {
+        m.insert("apiVersion".to_owned(), Value::from("policy/v1"));
+        m.insert("kind".to_owned(), Value::from("Eviction"));
     }
     Ok(v)
 }
