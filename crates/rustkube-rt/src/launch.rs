@@ -1583,6 +1583,84 @@ struct PayloadStdio {
     in_w: Option<OwnedFd>,
 }
 
+/// Resolves the host `(uid, gid)` that should own the payload's stdio inodes
+/// (`pipefs` pipes or `devpts` slave) so a non-root or user-namespaced
+/// container process without `CAP_DAC_OVERRIDE` can reopen `/dev/stdout`,
+/// `/dev/stderr`, and `/dev/stdin` (`/proc/self/fd/{0,1,2}`), matching
+/// `runc`'s `fixStdioPermissions`.
+///
+/// Returns `Ok(None)` when the launcher is unprivileged or the target host
+/// `(uid, gid)` already matches `(euid, egid)`.
+fn resolve_stdio_owner(
+    uid: Option<u32>,
+    gid: Option<u32>,
+    userns: Option<crate::api::UserNsMapping>,
+    euid: u32,
+    egid: u32,
+) -> io::Result<Option<(rustix::process::Uid, rustix::process::Gid)>> {
+    if euid != 0 {
+        return Ok(None);
+    }
+    let c_uid = uid.unwrap_or(0);
+    let c_gid = gid.unwrap_or(0);
+    let (host_uid, host_gid) = match userns {
+        Some(m) => {
+            if c_uid >= m.length || c_gid >= m.length {
+                return Err(bad("stdio owner uid/gid outside userns mapping"));
+            }
+            let hu = m
+                .host_start
+                .checked_add(c_uid)
+                .ok_or_else(|| bad("stdio owner uid overflow"))?;
+            let hg = m
+                .host_start
+                .checked_add(c_gid)
+                .ok_or_else(|| bad("stdio owner gid overflow"))?;
+            (hu, hg)
+        }
+        None => (c_uid, c_gid),
+    };
+    if host_uid == euid && host_gid == egid {
+        return Ok(None);
+    }
+    Ok(Some((
+        rustix::process::Uid::from_raw(host_uid),
+        rustix::process::Gid::from_raw(host_gid),
+    )))
+}
+
+/// Computes the host `(uid, gid)` for `spec`'s stdio descriptors using the
+/// current process's effective IDs.
+fn stdio_owner(
+    spec: &LaunchSpec,
+) -> io::Result<Option<(rustix::process::Uid, rustix::process::Gid)>> {
+    resolve_stdio_owner(
+        spec.uid,
+        spec.gid,
+        spec.userns,
+        rustix::process::geteuid().as_raw(),
+        rustix::process::getegid().as_raw(),
+    )
+}
+
+/// Transfers ownership of a newly created stdio pipe or pty slave inode to
+/// `owner`. For a pty slave (`keep_gid == true`), only UID is changed so
+/// `grantpt`'s `tty` group stays intact (matching `runc`).
+fn chown_stdio_fd(
+    fd: BorrowedFd<'_>,
+    owner: Option<(rustix::process::Uid, rustix::process::Gid)>,
+    keep_gid: bool,
+) -> io::Result<()> {
+    let Some((uid, gid)) = owner else {
+        return Ok(());
+    };
+    let gid = (!keep_gid).then_some(gid);
+    rustix::fs::fchown(fd, Some(uid), gid).map_err(|e| {
+        let io = io::Error::from(e);
+        io::Error::new(io.kind(), format!("fchown container stdio: {io}"))
+    })
+}
+
 /// R3 P1-5: a `tty` payload runs on a fresh pty. Its stdout AND stderr are
 /// the slave (`init` also makes it stdin + the controlling terminal); rt
 /// reads the master as `stdout` (one terminal stream, logged as stdout like
@@ -1590,6 +1668,7 @@ struct PayloadStdio {
 /// a stdin pipe for `stdin: true`.
 fn payload_stdio(spec: &LaunchSpec) -> io::Result<PayloadStdio> {
     let cloexec = rustix::pipe::PipeFlags::CLOEXEC;
+    let owner = stdio_owner(spec)?;
     let (out_r, err_r, out_w, err_w) = if spec.tty {
         use rustix::pty::OpenptFlags;
         let master =
@@ -1600,6 +1679,7 @@ fn payload_stdio(spec: &LaunchSpec) -> io::Result<PayloadStdio> {
             &master,
             OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC,
         )?;
+        chown_stdio_fd(slave.as_fd(), owner, true)?;
         let (dead_r, dead_w) = rustix::pipe::pipe_with(cloexec)?;
         drop(dead_w); // the payload's stderr is the terminal
         let out_w = Stdio::from(slave.try_clone()?);
@@ -1607,10 +1687,13 @@ fn payload_stdio(spec: &LaunchSpec) -> io::Result<PayloadStdio> {
     } else {
         let (r, w) = rustix::pipe::pipe_with(cloexec)?;
         let (er, ew) = rustix::pipe::pipe_with(cloexec)?;
+        chown_stdio_fd(w.as_fd(), owner, false)?;
+        chown_stdio_fd(ew.as_fd(), owner, false)?;
         (r, er, Stdio::from(w), Stdio::from(ew))
     };
     let (in_r, in_w) = if spec.stdin && !spec.tty {
         let (r, w) = rustix::pipe::pipe_with(cloexec)?;
+        chown_stdio_fd(r.as_fd(), owner, false)?;
         (Some(r), Some(w))
     } else {
         (None, None)
@@ -7550,6 +7633,7 @@ fn exec_session(
         ),
         None => None,
     };
+    let owner = stdio_owner(spec)?;
     if spec.tty {
         use rustix::pty::OpenptFlags;
         let master =
@@ -7560,6 +7644,7 @@ fn exec_session(
             &master,
             OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC,
         )?;
+        chown_stdio_fd(slave.as_fd(), owner, true)?;
         // The client's first size, BEFORE the session is forked: the user
         // command never observes a `0x0` terminal.
         if let Some((rows, cols)) = spec.tty_size {
@@ -7581,6 +7666,9 @@ fn exec_session(
         let (in_r, in_w) = rustix::pipe::pipe_with(cloexec)?;
         let (out_r, out_w) = rustix::pipe::pipe_with(cloexec)?;
         let (err_r, err_w) = rustix::pipe::pipe_with(cloexec)?;
+        chown_stdio_fd(in_r.as_fd(), owner, false)?;
+        chown_stdio_fd(out_w.as_fd(), owner, false)?;
+        chown_stdio_fd(err_w.as_fd(), owner, false)?;
         cmd.stdin(Stdio::from(in_r))
             .stdout(Stdio::from(out_w))
             .stderr(Stdio::from(err_w));
@@ -14462,5 +14550,69 @@ mod tests {
             "stage1 failed ({}):\n{text}",
             out.status
         );
+    }
+
+    #[test]
+    fn resolve_stdio_owner_handles_nonroot_root_and_userns() {
+        use std::os::fd::AsRawFd as _;
+
+        use crate::api::UserNsMapping;
+
+        // Unprivileged launcher never attempts chown.
+        assert_eq!(
+            resolve_stdio_owner(Some(101), Some(101), None, 1000, 1000).unwrap(),
+            None
+        );
+        // Root launcher, root container, no userns -> already 0:0.
+        assert_eq!(resolve_stdio_owner(None, None, None, 0, 0).unwrap(), None);
+        assert_eq!(
+            resolve_stdio_owner(Some(0), Some(0), None, 0, 0).unwrap(),
+            None
+        );
+        // Root launcher, non-root container (Alpine Nginx 101:101).
+        assert_eq!(
+            resolve_stdio_owner(Some(101), Some(101), None, 0, 0).unwrap(),
+            Some((
+                rustix::process::Uid::from_raw(101),
+                rustix::process::Gid::from_raw(101)
+            ))
+        );
+        // Userns: even container root (0:0) maps to host_start:host_start.
+        let m = UserNsMapping {
+            host_start: 100_000,
+            length: 65_536,
+        };
+        assert_eq!(
+            resolve_stdio_owner(None, None, Some(m), 0, 0).unwrap(),
+            Some((
+                rustix::process::Uid::from_raw(100_000),
+                rustix::process::Gid::from_raw(100_000)
+            ))
+        );
+        assert_eq!(
+            resolve_stdio_owner(Some(101), Some(101), Some(m), 0, 0).unwrap(),
+            Some((
+                rustix::process::Uid::from_raw(100_101),
+                rustix::process::Gid::from_raw(100_101)
+            ))
+        );
+        // Out-of-range uid/gid rejected.
+        assert!(resolve_stdio_owner(Some(65_536), Some(0), Some(m), 0, 0).is_err());
+
+        // Pipe fchown to current effective uid:gid succeeds on Linux pipefs and
+        // reopening /proc/self/fd/<w> works.
+        let (r, w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();
+        let cur = Some((rustix::process::geteuid(), rustix::process::getegid()));
+        chown_stdio_fd(w.as_fd(), cur, false).unwrap();
+        let reopened = rustix::fs::open(
+            format!("/proc/self/fd/{}", w.as_raw_fd()),
+            rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+        assert_eq!(rustix::io::write(&reopened, b"ok").unwrap(), 2);
+        let mut buf = [0u8; 4];
+        assert_eq!(rustix::io::read(&r, &mut buf).unwrap(), 2);
+        assert_eq!(&buf[..2], b"ok");
     }
 }
