@@ -117,6 +117,18 @@ fn claim(name: &str, cls: &str) -> PvcObj {
     })
 }
 
+/// Mounts volume `data` into the pod's container (upstream sets up only
+/// volumes some container uses).
+fn mount_data(pod: &mut PodObj) {
+    if let Some(c) = pod.0.spec.containers.as_mut().and_then(|c| c.first_mut()) {
+        c.volume_mounts = vec![rk_api_core::VolumeMount {
+            name: "data".to_owned(),
+            mount_path: "/data".to_owned(),
+            ..rk_api_core::VolumeMount::default()
+        }];
+    }
+}
+
 fn consumer(name: &str, claim: &str) -> PodObj {
     let mut pod = sample_pod(NS, name);
     pod.0.spec.volumes = vec![Volume {
@@ -129,6 +141,7 @@ fn consumer(name: &str, claim: &str) -> PodObj {
             ..VolumeSource::default()
         },
     }];
+    mount_data(&mut pod);
     pod
 }
 
@@ -352,7 +365,12 @@ async fn csi_local_provisions_binds_publishes_and_reclaims_in_the_server() {
         .await
         .unwrap()
         .expect("unpublish + unstage");
-    assert!(driver.publications().is_empty());
+    // rc17 audit2 r9 R9-1: the pod's removal completes after its own
+    // unpublish; the stage follows once NodeUnstageVolume completed.
+    eventually("the stage and publication released", || async {
+        driver.publications().is_empty().then_some(())
+    })
+    .await;
     node_csi.shutdown();
 
     // Delete: PV and backing directory are removed.
@@ -1004,6 +1022,14 @@ async fn existing_bound_rancher_local_path_pv_mounts_without_copy_through_kubele
         .await
         .unwrap()
         .expect("teardown");
+
+    // Pod teardown waits for unpublish. Let the asynchronous unstage and
+    // cleanup finish too, so the restored PV exercises the driver's retained
+    // source check without racing the previous staging symlink.
+    eventually("legacy PV no longer in use", || async {
+        mgr.volumes_in_use().is_empty().then_some(())
+    })
+    .await;
 
     // Astra R2 P1-5: a restored same-name PV pointing to a different directory
     // B under the local-path root MUST NOT mount retained directory A.
@@ -2556,6 +2582,7 @@ fn ephemeral_consumer(name: &str, cls: &str) -> PodObj {
             ..VolumeSource::default()
         },
     }];
+    mount_data(&mut pod);
     pod
 }
 
@@ -2589,7 +2616,15 @@ async fn generic_ephemeral_volume_mounts_through_the_kubelet_and_refuses_a_forei
     // Owned claim: created by the controller, provisioned, mounted.
     create(r, &ephemeral_consumer("eph", "eph-imm")).await;
     let pvc = bound(r, "eph-data").await;
-    let pod = get::<PodObj>(r, "eph").await.expect("pod").0;
+    // The kubelet only ever resolves a scheduled pod: the provisioned PV's
+    // required nodeAffinity is checked against this node at mount time.
+    let pod = eventually("eph scheduled", move || async move {
+        get::<PodObj>(r, "eph")
+            .await
+            .filter(|p| p.0.spec.node_name == NODE)
+    })
+    .await
+    .0;
     assert!(
         pvc.0
             .metadata
@@ -2641,7 +2676,12 @@ async fn generic_ephemeral_volume_mounts_through_the_kubelet_and_refuses_a_forei
         .await
         .unwrap()
         .expect("unpublish + unstage");
-    assert!(driver.publications().is_empty());
+    // rc17 audit2 r9 R9-1: the pod's removal completes after its own
+    // unpublish; the stage follows once NodeUnstageVolume completed.
+    eventually("the stage and publication released", || async {
+        driver.publications().is_empty().then_some(())
+    })
+    .await;
 
     // Foreign claim squatting the derived name: never resolved, never mounted.
     create(r, &claim("squat-data", "eph-imm")).await;

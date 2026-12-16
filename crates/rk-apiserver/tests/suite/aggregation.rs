@@ -445,13 +445,14 @@ impl ExtState {
                     .body(ChanBody(rx).boxed())
                     .unwrap()
             }
-            // A remote that answers an ordinary read after 1.5 s.
-            (Flavor::Wardle, "GET", p) if p.strip_prefix(FLUNDERS) == Some("/slow") => {
+            // Keep this late success separate from the five-second header
+            // stall at /slow. That stall must outlast the 1.5 s header budget.
+            (Flavor::Wardle, "GET", p) if p.strip_prefix(FLUNDERS) == Some("/late-read") => {
                 tokio::time::sleep(Duration::from_millis(1500)).await;
                 json_resp(
                     200,
                     &json!({"apiVersion": "wardle.example.com/v1alpha1", "kind": "Flunder",
-                            "metadata": {"name": "slow", "namespace": "default"}}),
+                            "metadata": {"name": "late-read", "namespace": "default"}}),
                 )
             }
             (Flavor::Wardle, _, p) if p.starts_with(FLUNDERS) => {
@@ -1180,7 +1181,7 @@ async fn an_aggregated_read_answers_504_at_its_request_deadline() {
     rig.reconcile().await;
     let (st, reason, msg) = rig.available("v1alpha1.wardle.example.com").await;
     assert_eq!((st.as_str(), reason.as_str()), ("True", "Passed"), "{msg}");
-    let slow = format!("{FLUNDERS}/slow");
+    let slow = format!("{FLUNDERS}/late-read");
     let started = std::time::Instant::now();
     let (code, v) = rig
         .call("alice", "GET", &format!("{slow}?timeout=1s"), &Value::Null)
@@ -1197,6 +1198,10 @@ async fn an_aggregated_read_answers_504_at_its_request_deadline() {
         "answered at the deadline: {took:?}"
     );
     assert!(!ext.seen_path(&slow).is_empty(), "the read was forwarded");
+    // With a normal request budget the same handler really does return 200.
+    let (code, value) = rig.call("alice", "GET", &slow, &Value::Null).await;
+    assert_eq!(code, StatusCode::OK, "{value}");
+    assert_eq!(value["metadata"]["name"], "late-read");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2415,7 +2420,7 @@ async fn a_partial_aggregated_response_expires_and_releases_its_slot() {
 async fn request_deadline_errors_honor_pretty_at_receipt_and_on_expiry() {
     let mut rig = Rig::start().await;
     let ext = available_wardle(&mut rig).await;
-    let path = format!("{FLUNDERS}/slow");
+    let path = format!("{FLUNDERS}/late-read");
     for (query, expected, pretty) in [
         ("pretty=false&timeout=%FF", StatusCode::BAD_REQUEST, false),
         ("timeout=%FF&pretty=true", StatusCode::BAD_REQUEST, true),
@@ -2442,7 +2447,7 @@ async fn request_deadline_errors_honor_pretty_at_receipt_and_on_expiry() {
 async fn invalid_timeout_bytes_never_reach_the_extension() {
     let mut rig = Rig::start().await;
     let ext = available_wardle(&mut rig).await;
-    let path = format!("{FLUNDERS}/slow");
+    let path = format!("{FLUNDERS}/late-read");
     let (code, status) = rig
         .call(
             "alice",

@@ -2616,7 +2616,12 @@ fn agent_volume_manager(
             rustkube_server_single::log::quote_value(&why)
         ),
     );
-    Ok(volumes.with_csi(Arc::new(rustkube_server_single::csi::UnavailableCsi(why))))
+    Ok(
+        volumes.with_csi(Arc::new(rustkube_server_single::csi::UnavailableCsi::over(
+            why,
+            &rustkube_server_single::csi::csi_root(kubelet_root),
+        ))),
+    )
 }
 
 impl AgentKubelet {

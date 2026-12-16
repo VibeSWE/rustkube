@@ -65,6 +65,9 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 // FakeApiServer
 // ============================================================================
 
+/// Serial of every fake `TokenRequest` issued (process-wide).
+static TOKEN_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Verbs recorded / faultable on a [`FakeApiServer`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum FakeVerb {
@@ -1752,8 +1755,13 @@ impl RkClient for FakeApiServer {
                         .as_deref()
                         .map(|b| b.name.clone())
                         .unwrap_or_default();
-                    req.status.token =
-                        format!("fake-token:{ns}/{}:{aud}:{exp}:{bound}", target.name);
+                    // Every issue is distinct (like a real JWT's `iat` / `jti`),
+                    // so a test can tell a rotated token from a re-delivered one.
+                    let serial = TOKEN_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    req.status.token = format!(
+                        "fake-token:{ns}/{}:{aud}:{exp}:{bound}:#{serial}",
+                        target.name
+                    );
                     req.status.expiration_timestamp =
                         to_time(now + Duration::from_secs(u64::try_from(exp).unwrap_or(0)));
                     Ok(RawObject::from_body(encode_message(
@@ -4740,6 +4748,18 @@ pub struct FakeVolumes {
     /// Number of issued `VolumeHandle`s still alive when
     /// [`VolumeManager::teardown`] ran for each pod UID.
     live_handles_at_teardown: Mutex<BTreeMap<String, usize>>,
+    /// `(pod uid, volume name)` of every CSI volume set up and not torn
+    /// down (like the host's publications: kept across a simulated kubelet
+    /// restart).
+    csi_published: Mutex<BTreeSet<(String, String)>>,
+    /// [`VolumeManager::refresh_csi`] calls per pod UID: the CSI plans of
+    /// each call.
+    csi_refreshes: Mutex<BTreeMap<String, Vec<Vec<VolumePlan>>>>,
+    /// Every setup with a CSI plan fails (a held CSI publication) while set.
+    fail_csi_setups: Mutex<bool>,
+    /// Every setup with a `hostPath` plan fails (its source directory is
+    /// gone) while set.
+    fail_host_path_setups: Mutex<bool>,
 }
 
 impl FakeVolumes {
@@ -4814,6 +4834,19 @@ impl FakeVolumes {
         lock(&self.setup_gate).1
     }
 
+    /// While `fail`, every setup that includes a CSI plan fails (as the CSI
+    /// host holding a publication), other setups succeed.
+    pub fn fail_csi_setups(&self, fail: bool) {
+        *lock(&self.fail_csi_setups) = fail;
+    }
+
+    /// While `fail`, every setup that includes a `hostPath` plan (a
+    /// `local` claim included) fails, as the host manager does when the
+    /// source directory is missing; other setups succeed.
+    pub fn fail_host_path_setups(&self, fail: bool) {
+        *lock(&self.fail_host_path_setups) = fail;
+    }
+
     /// Fails the next `n` teardowns.
     pub fn fail_teardowns(&self, n: u32) {
         *lock(&self.fail_teardowns) = n;
@@ -4844,6 +4877,16 @@ impl FakeVolumes {
     /// Fails the next `n` `list_pods` (an unreadable pods directory).
     pub fn fail_list_pods(&self, n: u32) {
         *lock(&self.fail_list_pods) = n;
+    }
+
+    /// The CSI plans of every [`VolumeManager::refresh_csi`] of `pod_uid`
+    /// so far, in order.
+    #[must_use]
+    pub fn csi_refreshes(&self, pod_uid: &str) -> Vec<Vec<VolumePlan>> {
+        lock(&self.csi_refreshes)
+            .get(pod_uid)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Successful setups (materialisations) of `pod_uid` so far.
@@ -4882,8 +4925,29 @@ impl VolumeManager for FakeVolumes {
                 return Err(err(ErrorKind::Volume, "injected volume setup failure"));
             }
         }
+        if *lock(&self.fail_csi_setups)
+            && plans.iter().any(|p| matches!(p.kind, VolumeKind::Csi(_)))
+        {
+            return Err(err(ErrorKind::Volume, "injected CSI publication hold"));
+        }
+        if *lock(&self.fail_host_path_setups)
+            && plans
+                .iter()
+                .any(|p| matches!(p.kind, VolumeKind::HostPath { .. }))
+        {
+            return Err(err(
+                ErrorKind::Volume,
+                "injected hostPath failure: source directory missing",
+            ));
+        }
         lock(&self.active).insert(pod_uid.to_owned(), plans.to_vec());
         *lock(&self.setups).entry(pod_uid.to_owned()).or_insert(0) += 1;
+        lock(&self.csi_published).extend(
+            plans
+                .iter()
+                .filter(|p| matches!(p.kind, VolumeKind::Csi(_)))
+                .map(|p| (pod_uid.to_owned(), p.name.clone())),
+        );
         for p in plans {
             if let VolumeKind::Image(iv) = &p.kind {
                 lock(&self.image_records)
@@ -4990,12 +5054,30 @@ impl VolumeManager for FakeVolumes {
             .map_or(0, |ws| ws.iter().filter(|w| w.upgrade().is_some()).count());
         lock(&self.live_handles_at_teardown).insert(pod_uid.to_owned(), live);
         lock(&self.active).remove(pod_uid);
+        lock(&self.csi_published).retain(|(p, _)| p != pod_uid);
         lock(&self.image_records).remove(pod_uid);
         // Like `HostVolumeManager`, which removes the whole pod directory:
         // the termination-message files and their recorded sources go too.
         lock(&self.termination_logs).retain(|(uid, _), _| uid != pod_uid);
         lock(&self.termination_sources).retain(|(uid, _), _| uid != pod_uid);
         lock(&self.teardowns).push(pod_uid.to_owned());
+        Ok(())
+    }
+
+    fn csi_published(
+        &self,
+        pod_uid: &str,
+        volume_name: &str,
+        _volume: &crate::volumes::CsiVolume,
+    ) -> bool {
+        lock(&self.csi_published).contains(&(pod_uid.to_owned(), volume_name.to_owned()))
+    }
+
+    fn refresh_csi(&self, pod_uid: &str, plans: &[VolumePlan]) -> Result<()> {
+        lock(&self.csi_refreshes)
+            .entry(pod_uid.to_owned())
+            .or_default()
+            .push(plans.to_vec());
         Ok(())
     }
 

@@ -164,6 +164,12 @@ pub struct MockCsiConfig {
     pub topology: BTreeMap<String, String>,
     /// Node RPC capabilities.
     pub capabilities: Vec<NodeRpcType>,
+    /// Behave like a real driver at the publish target: every successful
+    /// `NodePublishVolume` creates the target directory and (re)mounts it,
+    /// an idempotent one included (its [`MountEvent::Published`] fires
+    /// again, so a mirrored mount table regains a lost mount). Off: an
+    /// idempotent publish fires nothing and no directory is created.
+    pub real_targets: bool,
 }
 
 impl MockCsiConfig {
@@ -181,6 +187,7 @@ impl MockCsiConfig {
                 NodeRpcType::GetVolumeStats,
                 NodeRpcType::ExpandVolume,
             ],
+            real_targets: false,
         }
     }
 }
@@ -618,7 +625,17 @@ impl MockCsiDriver {
                 }
             }
         };
+        let real = self.inner.config.real_targets;
+        if real && matches!(verdict, Verdict::Done | Verdict::Applied) {
+            // A real driver creates its target (CSI spec): best effort for
+            // targets this process cannot create.
+            std::fs::create_dir_all(&req.target_path).ok();
+        }
         match verdict {
+            Verdict::Done if real => Ok(Some(MountEvent::Published {
+                volume_id: req.volume_id.clone(),
+                path: req.target_path.clone(),
+            })),
             Verdict::Done => Ok(None),
             Verdict::NotStaged => Err(Status::new(
                 Code::FailedPrecondition,

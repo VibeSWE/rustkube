@@ -50,6 +50,7 @@ mod coredns;
 #[cfg(feature = "cri")]
 pub mod cri;
 pub mod csi;
+mod csi_gate;
 pub mod csi_node_sync;
 pub mod csi_provisioner;
 pub mod default_cni;

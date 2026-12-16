@@ -78,13 +78,60 @@ use crate::volume_expansion::{
     expand_claim_volume,
 };
 use crate::volumes::{
-    ImageVolume, PodVolumes, SourceKey, VolumeManager, VolumeSources, container_mounts,
-    fetch_volume_sources_cached, forced_read_only, plan_volumes, pod_has_downward_api_volumes,
-    pod_has_uncached_dynamic_volumes,
+    ImageVolume, PodVolumes, RuntimeUse, SourceKey, VolumeKind, VolumeManager, VolumePlan,
+    VolumeSources, container_mounts, fetch_volume_sources_cached, forced_read_only,
+    plan_independent_volumes, plan_resolved_csi_volumes, plan_volumes,
+    pod_has_downward_api_volumes, pod_has_uncached_dynamic_volumes, waiting_claims,
 };
 
 /// Finished pod UIDs remembered to ignore late informer events.
 pub(crate) const FINISHED_TOMBSTONES: usize = 1024;
+
+/// What [`Worker::refresh_independent`] does besides delivering the
+/// independent projections.
+#[derive(Clone, Copy)]
+struct Projections<'a> {
+    /// The pod's claims that wait (`(volume, why)`).
+    waiting: &'a [(String, String)],
+    /// The wait is reported as `FailedMount`.
+    report: bool,
+    /// The pod's healthy existing CSI publications are refreshed too (no
+    /// full setup follows that would republish them).
+    csi: bool,
+}
+
+/// Puts the freshly materialised volumes of `fresh` (independent
+/// projections) over `cur`, keeping every other entry (and its pinned
+/// handle) of `cur` untouched.
+fn overlay_volumes(cur: &mut PodVolumes, fresh: PodVolumes) {
+    let PodVolumes {
+        paths,
+        handles,
+        managed,
+        kubelet_managed,
+        host_paths,
+        images,
+        read_only,
+    } = fresh;
+    cur.paths.extend(paths);
+    cur.handles.extend(handles);
+    cur.managed.extend(managed);
+    cur.kubelet_managed.extend(kubelet_managed);
+    cur.host_paths.extend(host_paths);
+    cur.images.extend(images);
+    cur.read_only.extend(read_only);
+}
+
+/// Stamps the pod's observed runtime use onto every CSI plan (rc17 audit2
+/// RC16FC-05-I: the CSI host decides an ambiguous live publication from
+/// it).
+fn stamp_runtime_use(plans: &mut [VolumePlan], runtime_use: RuntimeUse) {
+    for p in plans {
+        if let VolumeKind::Csi(v) = &mut p.kind {
+            v.runtime_use = runtime_use;
+        }
+    }
+}
 
 /// Event reason of a device-plugin warning (F-300).
 const REASON_DEVICE_PLUGIN: &str = "DevicePluginWarning";
@@ -1065,6 +1112,11 @@ struct PodState {
     next_wake: Option<Duration>,
     /// Next periodic rematerialisation of mutable volumes.
     volumes_refresh_at: Option<Instant>,
+    /// rc17 audit2 RC16FC-02-B: a fresh worker of a running pod whose claim
+    /// waits refreshed its independent projections: they keep their own
+    /// deadlines (token refresh, periodic), independent of the sandbox
+    /// back-off, until a full volume setup succeeds.
+    waiting_projections: bool,
     /// Mount-time CSI node expansion ([`crate::volume_expansion`]) still
     /// owed after the last fresh volume setup: the sandbox (and so every
     /// container) waits for it, like upstream's uncertain mount.
@@ -2786,7 +2838,7 @@ impl<E: KubeletEnv> Worker<E> {
     /// projected volumes through the atomic `..data` writer, and bound
     /// service-account token refresh at 80 % of their lifetime.
     async fn maybe_refresh_volumes(&mut self) {
-        if self.st.volumes.is_none() {
+        if self.st.volumes.is_none() && !self.st.waiting_projections {
             return;
         }
         let now = Instant::now();
@@ -2821,7 +2873,7 @@ impl<E: KubeletEnv> Worker<E> {
             }
             if periodic_due {
                 self.st.volumes_refresh_at = Some(now + self.sh.config.volume_refresh_interval);
-                if !self.st.mount_expansion_pending {
+                if !self.st.mount_expansion_pending && self.st.volumes.is_some() {
                     // Online expansion of the running pod's CSI claims
                     // (errors are recorded per volume, never fatal here).
                     Box::pin(self.expand_claim_volumes(true)).await.ok();
@@ -2854,11 +2906,20 @@ impl<E: KubeletEnv> Worker<E> {
         }
     }
 
-    /// Fetch → plan → materialise; the fetched sources (and any new token
-    /// refresh deadline) are committed **only after** `vols.setup`
-    /// succeeded, so a failed write keeps the old, due deadline and the
-    /// refresh is retried with the short back-off.
+    /// Fetch → projections → plan → materialise. The independent
+    /// projections (tokens, ConfigMaps, Secrets, downwardAPI) are delivered
+    /// and committed first, whatever the claims' planning or setup does
+    /// next (rc17 audit2 RC16FC-02-B: a renamed local source directory or a
+    /// failing claim never lets a delivered token expire); the fetched
+    /// sources are committed only once written, so a failed write keeps
+    /// the old, due deadline and the refresh is retried with the short
+    /// back-off. A failed full setup keeps every pinned root as it is and
+    /// refreshes the pod's healthy existing CSI publications instead.
     async fn refresh_volumes(&mut self) -> Result<()> {
+        // Delivering independent projections can move the next token
+        // deadline forward even when the full setup fails. Only a complete
+        // setup may restore the stamp and suppress a later periodic retry.
+        self.st.volume_refresh_stamp = None;
         // A refresh may (re)publish an image volume: shared image-GC gate.
         let sh = Arc::clone(&self.sh);
         let _publication = if has_image_volumes(&self.pod) {
@@ -2869,19 +2930,167 @@ impl<E: KubeletEnv> Worker<E> {
         let watch_seq_before = self.sh.volume_cache.watch_update_seq();
         let mut pending = self.fetch_sources(true).await?;
         let stamp_before_setup = self.current_volume_refresh_stamp_if_unchanged(watch_seq_before);
-        let plans = plan_volumes(&self.pod, &pending, &self.facts())?;
+        let waiting = waiting_claims(&self.pod, &pending);
+        let held = !waiting.is_empty();
+        if held || self.st.volumes.is_some() {
+            let refresh = Projections {
+                waiting: &waiting,
+                report: false,
+                csi: held,
+            };
+            Box::pin(self.refresh_independent(Arc::clone(&pending), refresh)).await?;
+        }
+        if held {
+            self.st.sources = None;
+            let cleared = Arc::make_mut(&mut pending).clear_payloads();
+            self.st.sources = Some(pending);
+            self.st.sources_stale = cleared;
+            return Ok(());
+        }
+        if self.st.volumes.is_none() {
+            // A fresh worker whose volumes are not set up (its claim no
+            // longer waits, or its setup failed): the full setup is retried
+            // now (the next sync), refreshing the projections even if it
+            // fails again ([`Self::refresh_held_projections`]).
+            self.st.waiting_projections = false;
+            self.st.sandbox_retry_at = None;
+            self.set_wake(Duration::ZERO);
+            return Ok(());
+        }
+        match Box::pin(self.full_refresh(&pending)).await {
+            Ok(v) => {
+                // Drop the copy committed by `refresh_independent` before
+                // releasing the payloads so the buffers are not cloned.
+                self.st.sources = None;
+                let cleared = Arc::make_mut(&mut pending).clear_payloads();
+                self.st.volumes = Some(v);
+                self.st.volume_refresh_stamp = stamp_before_setup;
+                self.st.sources = Some(pending);
+                self.st.sources_stale = cleared;
+                Ok(())
+            }
+            Err(e) => {
+                self.refresh_csi_or_report().await;
+                Err(e)
+            }
+        }
+    }
+
+    /// The full plan and setup of a running pod's volumes from `pending`.
+    async fn full_refresh(&self, pending: &VolumeSources) -> Result<PodVolumes> {
+        let mut plans = plan_volumes(&self.pod, pending, &self.facts())?;
+        stamp_runtime_use(&mut plans, RuntimeUse::InUse);
         let vols = Arc::clone(&self.sh.deps.volumes);
         let before_in_use = vols.volumes_in_use();
         let uid = self.uid.clone();
         let v = tokio::task::spawn_blocking(move || vols.setup(&uid, &plans)).await;
         notify_volumes_if_changed(&self.sh, &before_in_use);
-        let v = v.map_err(|e| err(ErrorKind::Volume, format!("volume refresh task: {e}")))??;
-        let cleared = Arc::make_mut(&mut pending).clear_payloads();
-        self.st.volumes = Some(v);
-        self.st.volume_refresh_stamp = stamp_before_setup;
+        v.map_err(|e| err(ErrorKind::Volume, format!("volume refresh task: {e}")))?
+    }
+
+    /// rc17 audit2 RC16FC-02-B: a claim of this running pod must wait (e.g.
+    /// its PV's node affinity no longer admits the node): its pinned root,
+    /// if this worker set it up, stays exactly as it is (never re-opened or
+    /// created from a path), new mounts of it stay gated (a container that
+    /// needs it cannot start), and only the independent projections
+    /// (tokens, ConfigMaps, Secrets, downwardAPI) are refreshed and
+    /// committed, so a running container never outlives its credentials.
+    /// `report`: the wait is reported as `FailedMount` (a fresh worker,
+    /// whose claim this process never set up; a claim this worker already
+    /// mounted is not re-checked, as upstream never re-runs the mount
+    /// operation of a mounted volume).
+    async fn refresh_independent(
+        &mut self,
+        pending: Arc<VolumeSources>,
+        refresh: Projections<'_>,
+    ) -> Result<()> {
+        let Projections {
+            waiting,
+            report,
+            csi,
+        } = refresh;
+        let plans = plan_independent_volumes(&self.pod, &pending, &self.facts())?;
+        if !plans.is_empty() {
+            let vols = Arc::clone(&self.sh.deps.volumes);
+            let before_in_use = vols.volumes_in_use();
+            let uid = self.uid.clone();
+            let v = tokio::task::spawn_blocking(move || vols.setup(&uid, &plans)).await;
+            notify_volumes_if_changed(&self.sh, &before_in_use);
+            let fresh =
+                v.map_err(|e| err(ErrorKind::Volume, format!("volume refresh task: {e}")))??;
+            if let Some(cur) = self.st.volumes.as_mut() {
+                overlay_volumes(cur, fresh);
+            }
+        }
         self.st.sources = Some(pending);
-        self.st.sources_stale = cleared;
+        self.st.sources_stale = false;
+        // rc17 audit2 RC16FC-06-D: the pod's healthy CSI claims that are
+        // already published refresh too (a recovered publication's
+        // republish, `requiresRepublish`, rotated Secrets); new mounts stay
+        // gated and a failure here never holds the projections above.
+        if csi {
+            self.refresh_csi_or_report().await;
+        }
+        if !report {
+            return Ok(());
+        }
+        let why: Vec<String> = waiting
+            .iter()
+            .map(|(name, why)| format!("volume {name:?}: {why}"))
+            .collect();
+        let msg = mount_failed_message("MountVolume.SetUp failed", &why.join("; "));
+        self.record("", EventType::Warning, reason::FAILED_MOUNT, &msg)
+            .await;
         Ok(())
+    }
+
+    /// rc17 audit2 RC16FC-06-D: refreshes the pod's resolved CSI claims
+    /// that already have a publication (set up by this worker, or found by
+    /// the CSI host, e.g. recovered after a restart) through
+    /// [`VolumeManager::refresh_csi`], which leaves every other volume of
+    /// the pod untouched and publishes nothing new.
+    async fn refresh_existing_csi(&mut self) -> Result<()> {
+        let sources = self.st.sources.clone().unwrap_or_default();
+        let plans = plan_resolved_csi_volumes(&self.pod, &sources, &self.facts())?;
+        if plans.is_empty() {
+            return Ok(());
+        }
+        let known: Option<std::collections::BTreeSet<String>> = self
+            .st
+            .volumes
+            .as_ref()
+            .map(|v| v.paths.keys().cloned().collect());
+        let vols = Arc::clone(&self.sh.deps.volumes);
+        let before_in_use = vols.volumes_in_use();
+        let uid = self.uid.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let mut existing: Vec<VolumePlan> = plans
+                .into_iter()
+                .filter(|p| match (&p.kind, &known) {
+                    (VolumeKind::Csi(_), Some(known)) => known.contains(&p.name),
+                    (VolumeKind::Csi(v), None) => vols.csi_published(&uid, &p.name, v),
+                    _ => false,
+                })
+                .collect();
+            if existing.is_empty() {
+                return Ok(());
+            }
+            stamp_runtime_use(&mut existing, RuntimeUse::InUse);
+            vols.refresh_csi(&uid, &existing)
+        })
+        .await;
+        notify_volumes_if_changed(&self.sh, &before_in_use);
+        res.map_err(|e| err(ErrorKind::Volume, format!("CSI refresh task: {e}")))?
+    }
+
+    /// Whether this pod's sandbox is running on the node (a verified
+    /// running UID, e.g. one that survived a kubelet restart).
+    async fn sandbox_running(&self) -> bool {
+        self.observe_sandbox()
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|s| s.ready && s.pod_uid == self.uid)
     }
 
     /// Delay of the next consecutive "not ready yet" retry
@@ -3020,8 +3229,31 @@ impl<E: KubeletEnv> Worker<E> {
             p.images = images;
             Arc::new(p)
         };
+        let waiting = waiting_claims(&self.pod, &pending);
+        // A fresh worker of a pod still running on the node (e.g. after a
+        // restart): its independent projections are refreshed first, and
+        // from now on on their own deadlines, whatever its claims' reads,
+        // planning or setup do (rc17 audit2 RC16FC-02-B). With a claim
+        // waiting, its healthy CSI publications refresh too and its sandbox
+        // and containers are left alone: nothing new is mounted or started
+        // until the claim resolves.
+        let running = self.sandbox_running().await;
+        if running {
+            let held = !waiting.is_empty();
+            let refresh = Projections {
+                waiting: &waiting,
+                report: held,
+                csi: held,
+            };
+            Box::pin(self.refresh_held_projections(Arc::clone(&pending), refresh)).await;
+        }
+        if running && !waiting.is_empty() {
+            self.retry_sandbox();
+            Box::pin(self.maybe_refresh_volumes()).await;
+            return Ok(false);
+        }
         let planned = plan_volumes(&self.pod, &pending, &self.facts());
-        let plans = match planned {
+        let mut plans = match planned {
             Ok(p) => p,
             Err(e) => {
                 // Preserve any newly created in-flight PodCertificateRequests so
@@ -3033,13 +3265,18 @@ impl<E: KubeletEnv> Worker<E> {
                     }
                     self.st.sources = Some(Arc::new(next));
                 }
-                let msg = mount_failed_message("MountVolume.SetUp failed", e.detail());
-                self.record("", EventType::Warning, reason::FAILED_MOUNT, &msg)
-                    .await;
-                self.retry_sandbox();
+                Box::pin(self.setup_failed(&e, running)).await;
                 return Ok(false);
             }
         };
+        if plans.iter().any(|p| matches!(p.kind, VolumeKind::Csi(_))) {
+            let runtime_use = match self.observe_sandbox().await {
+                Ok(None) => RuntimeUse::NotInUse,
+                Ok(Some(s)) if s.ready && s.pod_uid == self.uid => RuntimeUse::InUse,
+                _ => RuntimeUse::Unknown,
+            };
+            stamp_runtime_use(&mut plans, runtime_use);
+        }
         let vols = Arc::clone(&self.sh.deps.volumes);
         let before_in_use = vols.volumes_in_use();
         let uid = self.uid.clone();
@@ -3075,6 +3312,7 @@ impl<E: KubeletEnv> Worker<E> {
             Ok((v, resolv_file)) => {
                 self.st.volumes = Some(v);
                 self.st.volume_refresh_stamp = stamp_before_setup;
+                self.st.waiting_projections = false;
                 self.st.resolv_conf = resolv_file;
                 // Materialised: commit the sources (and token deadlines).
                 self.st.sources = Some(pending);
@@ -3089,12 +3327,54 @@ impl<E: KubeletEnv> Worker<E> {
                 Ok(Box::pin(self.expand_on_mount()).await)
             }
             Err(e) => {
-                let msg = mount_failed_message("MountVolume.SetUp failed", e.detail());
-                self.record("", EventType::Warning, reason::FAILED_MOUNT, &msg)
-                    .await;
-                self.retry_sandbox();
+                Box::pin(self.setup_failed(&e, running)).await;
                 Ok(false)
             }
+        }
+    }
+
+    /// A fresh worker's volume planning or setup failed: reported, and the
+    /// sandbox retried with back-off. A running pod's projections were
+    /// refreshed before the setup (and keep their own deadlines); its
+    /// healthy existing CSI publications are refreshed here, since the
+    /// failed setup republished none of them (rc17 audit2 RC16FC-02-B).
+    async fn setup_failed(&mut self, e: &Error, running: bool) {
+        let msg = mount_failed_message("MountVolume.SetUp failed", e.detail());
+        self.record("", EventType::Warning, reason::FAILED_MOUNT, &msg)
+            .await;
+        if running {
+            self.refresh_csi_or_report().await;
+        }
+        self.retry_sandbox();
+    }
+
+    /// [`Self::refresh_existing_csi`], a failure reported as `FailedMount`.
+    async fn refresh_csi_or_report(&mut self) {
+        if let Err(e) = Box::pin(self.refresh_existing_csi()).await {
+            let msg = mount_failed_message("MountVolume.SetUp failed", e.detail());
+            self.record("", EventType::Warning, reason::FAILED_MOUNT, &msg)
+                .await;
+        }
+    }
+
+    /// The projections of a fresh worker's running pod whose volume setup
+    /// failed or waits: refreshed now, then on their own deadlines
+    /// ([`Self::maybe_refresh_volumes`]), independent of the sandbox
+    /// back-off.
+    async fn refresh_held_projections(
+        &mut self,
+        pending: Arc<VolumeSources>,
+        refresh: Projections<'_>,
+    ) {
+        if let Err(e) = Box::pin(self.refresh_independent(pending, refresh)).await {
+            let msg = mount_failed_message("MountVolume.SetUp failed", e.detail());
+            self.record("", EventType::Warning, reason::FAILED_MOUNT, &msg)
+                .await;
+        }
+        if !self.st.waiting_projections {
+            self.st.waiting_projections = true;
+            self.st.volumes_refresh_at =
+                Some(Instant::now() + self.sh.config.volume_refresh_interval);
         }
     }
 
@@ -3474,6 +3754,12 @@ impl<E: KubeletEnv> Worker<E> {
     #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     async fn ensure_sandbox(&mut self) -> Result<bool> {
         self.st.sandbox_withheld = false;
+        if self.st.sandbox_retry_at.is_some() && self.st.waiting_projections {
+            // rc17 audit2 RC16FC-02-B: a waiting claim's sandbox back-off
+            // never delays the pod's projection deadlines (it may also find
+            // the claim resolved and end the back-off).
+            Box::pin(self.maybe_refresh_volumes()).await;
+        }
         if let Some(at) = self.st.sandbox_retry_at {
             let now = Instant::now();
             if now < at {

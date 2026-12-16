@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 use std::fs::File;
+use std::os::fd::AsFd;
 use std::path::Path;
 
 use rk_mount::rustix::fs::{Mode, OFlags};
@@ -75,9 +76,13 @@ pub(crate) fn cleanup_dir(
 
 // ------------------------------------------------------------------ CSI
 
-/// Creates the global dir + staging path and records the stage intent and
-/// its consumers (merged with any already journaled) *before*
-/// `NodeStageVolume`. Every path (fresh journal *or* a retry reusing an
+/// Creates the global dir + staging path and records the stage intent
+/// *before* `NodeStageVolume` (stage state only: no owners, rc17 audit2 r8
+/// S1). A `complete` record of the same volume is kept as it is (rewritten
+/// only to record the actor's proven mount requirement, `journal`'s); any
+/// other is replaced by the intent, keeping its sticky mount requirement.
+/// A record naming another volume or PV, or a foreign one, is refused
+/// (held, unchanged). Every path (fresh journal *or* a retry reusing an
 /// existing one, rewritten or not) `fsync`s the global dir and its whole
 /// ancestor chain through `dirs` before returning (zero cache, see
 /// [`DurableDirs`]), so neither a failed `fsync` of an earlier attempt nor
@@ -87,6 +92,9 @@ pub(crate) fn prepare_stage(
     paths: &KubeletPaths,
     dirs: &DurableDirs,
     journal: &VolData,
+    prior: Option<&VolData>,
+    allow_uid_promote: bool,
+    replaced: impl FnOnce(),
 ) -> Result<()> {
     let rel = paths.rel_csi_global_dir(&journal.driver_name, &journal.volume_handle);
     ensure_dir(
@@ -95,39 +103,181 @@ pub(crate) fn prepare_stage(
     )?;
     let dir = paths.root().join(&rel);
     let update = match VolData::load(&dir)? {
-        Some(mut existing) if existing.state == JournalState::Complete => existing
-            .merge_consumers(&journal.consumers)
-            .then_some(existing),
         Some(existing) => {
+            check_record_identity(&dir, &existing, journal)?;
+            if prior.is_some_and(|saved| saved != &existing) {
+                return Err(Error::new(
+                    ErrorKind::StillMounted,
+                    "unstage intent was replaced",
+                ));
+            }
+            if existing.state == JournalState::Complete {
+                let promote_mount = journal.stage_mount_required && !existing.mount_required();
+                let can_uid = crate::journal::can_promote_uid(&existing, journal);
+                let promote_uid = allow_uid_promote && can_uid;
+                let record_pending =
+                    !allow_uid_promote && can_uid && existing.pending_pv_uid != journal.pv_uid;
+                (promote_mount || promote_uid || record_pending).then(|| VolData {
+                    stage_mount_required: existing.stage_mount_required || promote_mount,
+                    pv_uid: if promote_uid {
+                        journal.pv_uid.clone()
+                    } else {
+                        existing.pv_uid.clone()
+                    },
+                    pending_pv_uid: if promote_uid {
+                        String::new()
+                    } else if record_pending {
+                        journal.pv_uid.clone()
+                    } else {
+                        existing.pending_pv_uid.clone()
+                    },
+                    ..existing
+                })
+            } else {
+                let mut j = journal.clone();
+                if existing.pv_name.is_empty() {
+                    j.pv_name.clear();
+                    j.pv_uid.clear();
+                    j.pending_pv_uid.clear();
+                } else if !allow_uid_promote && existing.pv_uid.is_empty() {
+                    j.pv_uid.clear();
+                    if !journal.pv_uid.is_empty() {
+                        j.pending_pv_uid.clone_from(&journal.pv_uid);
+                    } else {
+                        j.pending_pv_uid.clone_from(&existing.pending_pv_uid);
+                    }
+                } else if j.pv_uid.is_empty() {
+                    j.pv_uid.clone_from(&existing.pv_uid);
+                    j.pending_pv_uid.clone_from(&existing.pending_pv_uid);
+                } else {
+                    j.pending_pv_uid.clear();
+                }
+                j.ever_completed |= existing.completed_once();
+                j.stage_mount_required |= existing.mount_required();
+                j.stage_generation = existing.stage_generation;
+                Some(j)
+            }
+        }
+        None => {
             let mut j = journal.clone();
-            j.merge_consumers(&existing.consumers);
+            if !allow_uid_promote && !j.pv_name.is_empty() && !j.pv_uid.is_empty() {
+                j.pending_pv_uid = std::mem::take(&mut j.pv_uid);
+            }
             Some(j)
         }
-        None => Some(journal.clone()),
     };
-    match update {
-        Some(j) => j.store_durable(&dir, paths.root(), dirs),
-        None => dirs.sync_chain(&dir, paths.root()),
+    if let Some(j) = update {
+        j.write_renamed(&dir)?;
+        // The previous intent is no longer the comparison point, even
+        // when the mandatory ancestor sync or the driver fails next.
+        replaced();
     }
+    dirs.sync_chain(&dir, paths.root())
 }
 
-/// Records `pod` as a consumer of the global stage in `global_dir` (before
-/// a staged `NodePublishVolume`, and before an unpublish deletes the pod
-/// journal), durably: the directory chain is `fsync`ed through `dirs` on
-/// every call, even when `pod` is already listed (see
-/// [`VolData::add_consumers`]).
-pub(crate) fn add_stage_consumer(
+/// Whether `path` itself is a symlink (never followed).
+pub(crate) fn is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// Refuses a record whose identity (driver, volume handle, and the PV and
+/// pod when both name one) is not `want`'s (rc17 audit2 r8 S1; r10 (D),
+/// RC16FC-05-R9-08 for pod journals): the stage or publication is held and
+/// reported, never adopted for another volume, PV or pod.
+pub(crate) fn check_record_identity(dir: &Path, have: &VolData, want: &VolData) -> Result<()> {
+    let differs = |a: &str, b: &str| !a.is_empty() && !b.is_empty() && a != b;
+    if have.driver_name != want.driver_name
+        || have.volume_handle != want.volume_handle
+        || differs(&have.pv_name, &want.pv_name)
+        || differs(&have.pv_uid, &want.pv_uid)
+        || differs(&have.pv_uid, &have.pending_pv_uid)
+        || (have.pv_name.is_empty() && !have.pending_pv_uid.is_empty())
+        || differs(&have.pending_pv_uid, &want.pv_uid)
+        || differs(&have.pv_uid, &want.pending_pv_uid)
+        || differs(&have.pending_pv_uid, &want.pending_pv_uid)
+        || differs(&have.pod_uid, &want.pod_uid)
+        || differs(&have.spec_vol_id, &want.spec_vol_id)
+        || differs(&have.volume_lifecycle_mode, &want.volume_lifecycle_mode)
+        || (want.volume_lifecycle_mode == "Ephemeral"
+            && (!have.pv_name.is_empty()
+                || !have.pv_uid.is_empty()
+                || !have.pending_pv_uid.is_empty()))
+    {
+        return Err(identity_conflict(dir, have, want));
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn identity_conflict(dir: &Path, have: &VolData, want: &VolData) -> Error {
+    Error::new(
+        ErrorKind::InvalidSpec,
+        format!(
+            "the record in {} names {}^{} (PV {:?}, pod {:?}), not {}^{} (PV {:?}, pod {:?}): held",
+            dir.display(),
+            have.driver_name,
+            have.volume_handle,
+            have.pv_name,
+            have.pod_uid,
+            want.driver_name,
+            want.volume_handle,
+            want.pv_name,
+            want.pod_uid
+        ),
+    )
+}
+
+/// RC16FC-05-R10-06. Only a matching pod journal can authorize
+/// teardown. A driver-confirmed orphan can lack its journal. Even then,
+/// a record appearing at this path must match the proven identity.
+pub(crate) fn check_unpublish(
+    dir: &Path,
+    want: &VolData,
+    orphan: bool,
+    intent: Option<(&KubeletPaths, &DurableDirs)>,
+) -> Result<()> {
+    let Some(mut have) = VolData::load(dir)? else {
+        if orphan {
+            return Ok(());
+        }
+        return Err(Error::new(
+            ErrorKind::NotPublished,
+            format!("missing pod journal in {}: held", dir.display()),
+        ));
+    };
+    check_record_identity(dir, &have, want)?;
+    if let Some((paths, dirs)) = intent {
+        let mut changed = have.state != JournalState::TearingDown;
+        if crate::journal::can_promote_uid(&have, want) {
+            have.pv_uid.clone_from(&want.pv_uid);
+            changed = true;
+        }
+        if changed {
+            have.state = JournalState::TearingDown;
+            have.store_durable(dir, paths.root(), dirs)?;
+        } else {
+            dirs.sync_chain(dir, paths.root())?;
+        }
+    } else if have.state != JournalState::TearingDown {
+        return Err(Error::new(
+            ErrorKind::StillMounted,
+            format!("pod journal replaced in {}: held", dir.display()),
+        ));
+    }
+    Ok(())
+}
+
+/// Records a completed publication (no ownership owed any more), durably;
+/// the pod journal must exist and name `want`'s pod and volume
+/// ([`VolData::set_complete`]).
+pub(crate) fn set_journal_complete(
     paths: &KubeletPaths,
     dirs: &DurableDirs,
-    global_dir: &Path,
-    pod: &PodUid,
+    dir: &Path,
+    want: &VolData,
 ) -> Result<()> {
-    VolData::add_consumers(global_dir, &[pod.as_str().to_owned()], paths.root(), dirs)
-}
-
-/// Records completion (or teardown intent) in a journal directory.
-pub(crate) fn set_journal_state(dir: &Path, state: JournalState) -> Result<()> {
-    VolData::set_state(dir, state)
+    VolData::set_complete(dir, want, paths.root(), dirs)
 }
 
 /// Removes the global dir after a successful unstage.
@@ -148,44 +298,75 @@ pub(crate) fn cleanup_stage(
     )
 }
 
-/// Creates the pod volume dir (parent of the publish target, named by the
-/// durable `dir_name`) and records the publish intent.
+/// Durably records the `pending` journal of a CSI publish before its
+/// bind, and returns whether the publication completed before (rc17
+/// audit2 r8 S2): a journal already at the directory that is `complete` or
+/// [`VolData::ever_completed`] makes this setup walk-free whatever the
+/// caller believed (`rkEverCompleted` set, nothing owed). An existing
+/// journal that cannot be read holds the setup until a retry can prove
+/// whether ownership is owed. A target already showing a publication
+/// (`target_live`: a mount point or a symlink there) counts as completed with no
+/// journal at all (rc17 audit2 r9 R9-6, RC16FC-05-I-complete): a live
+/// unattributed target may have been handed off before its journal was
+/// lost, so it is never taken for a first-ever completion and never walked.
+/// A journal there naming another pod, volume or PV, or a foreign one, is
+/// refused unchanged (rc17 audit2 r10 (D), RC16FC-05-R9-08).
 pub(crate) fn prepare_publish(
     root: &File,
     paths: &KubeletPaths,
     dirs: &DurableDirs,
     pod: &PodUid,
     dir_name: &str,
-    journal: &VolData,
-) -> Result<()> {
+    mut journal: VolData,
+    target_live: bool,
+) -> Result<bool> {
     let rel = format!(
         "{}/{dir_name}",
         paths.rel_pod_plugin_dir(pod, VolumePlugin::Csi)
     );
     ensure_dir(root, &rel)?;
-    journal.store_durable(&paths.root().join(rel), paths.root(), dirs)
+    let dir = paths.root().join(rel);
+    // RC16FC-05-R10-11. A failed read cannot prove an earlier
+    // completion. Preserve a pending journal and its ownership debt.
+    let before = match VolData::load(&dir)? {
+        Some(j) => {
+            check_record_identity(&dir, &j, &journal)?;
+            if journal.pv_uid.is_empty() {
+                journal.pv_uid.clone_from(&j.pv_uid);
+            }
+            j.completed_once()
+        }
+        None => target_live,
+    };
+    if before {
+        journal.ever_completed = true;
+        journal.ownership_owed = false;
+    }
+    journal.store_durable(&dir, paths.root(), dirs)?;
+    Ok(journal.ever_completed)
 }
 
 /// Applies `fsGroup` to a freshly published CSI target (drivers without
-/// `VOLUME_MOUNT_GROUP`, upstream `ReadWriteOnceWithFSType` policy).
-pub(crate) fn apply_fs_group_to_target(
-    root: &File,
-    paths: &KubeletPaths,
-    target: &Path,
+/// `VOLUME_MOUNT_GROUP`, upstream `ReadWriteOnceWithFSType` policy), on the
+/// root captured right after its `NodePublishVolume` (rc17 audit2
+/// RC16FC-05-J-capture): `fd` is reopened `O_RDONLY | O_DIRECTORY |
+/// O_NOFOLLOW`, never resolved from the path again.
+pub(crate) fn apply_fs_group_to_root(
+    fd: &impl AsFd,
     gid: u32,
     read_only: bool,
+    policy: rk_mount::FsGroupChangePolicy,
 ) -> Result<()> {
-    let Some(rel) = paths.relative(target) else {
-        return Ok(());
-    };
-    let fd = rk_mount::open_in_root(
-        root,
-        &rel.to_string_lossy(),
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-    )?;
-    let mut opts = FsGroupOptions::new(gid);
+    let dir = rk_mount::rustix::fs::openat(
+        fd,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| Error::new(ErrorKind::Io, format!("reopen the captured root: {e}")))?;
+    let mut opts = FsGroupOptions::new(gid).with_policy(policy);
     opts.read_only = read_only;
-    rk_mount::apply_fs_group(&fd, &opts)?;
+    rk_mount::apply_fs_group(&dir, &opts)?;
     Ok(())
 }
 

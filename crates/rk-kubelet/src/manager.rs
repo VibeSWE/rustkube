@@ -1925,6 +1925,38 @@ async fn follow_device_support<E: KubeletEnv>(sh: &Shared<E>) {
 /// Most pods a [`reason::NETWORK_POLICY_NOT_ENFORCED`] node event names.
 const UNFILTERED_PODS_NAMED: usize = 20;
 
+/// How often the same "volume state not synced" hint is repeated on the
+/// Node while it persists (a new hint is recorded at once).
+const VOLUMES_UNSYNCED_WARN_EVERY: Duration = Duration::from_secs(300);
+
+/// A Node Warning event while the volume state has not synced (rc17 audit2
+/// r10 (A)): `volumesInUse` keeps every volume reported before, so a scan
+/// error that never clears pins them; the event carries the hint naming
+/// the failed path, once per [`VOLUMES_UNSYNCED_WARN_EVERY`] window.
+async fn warn_volumes_unsynced<E: KubeletEnv>(
+    sh: &Shared<E>,
+    node_uid: &str,
+    hint: &str,
+    last: &mut Option<(tokio::time::Instant, String)>,
+) {
+    let now = tokio::time::Instant::now();
+    let due = last.as_ref().is_none_or(|(at, prev)| {
+        prev != hint || now.duration_since(*at) >= VOLUMES_UNSYNCED_WARN_EVERY
+    });
+    if !due {
+        return;
+    }
+    *last = Some((now, hint.to_owned()));
+    sh.recorder
+        .record(
+            &EventTarget::node(&sh.config.node_name, node_uid),
+            EventType::Warning,
+            "VolumesInUseKept",
+            hint,
+        )
+        .await;
+}
+
 /// F-208: a [`crate::node::PodNetworkHold::BridgeFilter`] hold stops new pod
 /// networks, but a pod whose network was attached before it (adopted after
 /// a restart, or running when the bridge filter was lost) keeps unfiltered
@@ -2059,6 +2091,7 @@ async fn node_status_loop<E: KubeletEnv>(
     let mut stop = sh.shutdown.clone();
     let mut reporter = NodeStatusReporter::default();
     let mut holds = crate::node::PodNetworkHolds::default();
+    let mut unsynced_warned: Option<(tokio::time::Instant, String)> = None;
     loop {
         if node_deleted.swap(false, Ordering::AcqRel) {
             reporter.invalidate();
@@ -2076,22 +2109,27 @@ async fn node_status_loop<E: KubeletEnv>(
             report_unfiltered_pods(&sh, &node_uid).await;
         }
         holds = snap.pod_network_holds;
-        let in_use = sh.deps.volumes.volumes_in_use();
         reporter.set_runtime_handlers(crate::node::runtime_handlers(&*sh.deps.runtime));
         reporter.set_device_resources(sh.devices.as_ref().map_or_else(
             || sh.former_devices.clone(),
             crate::devices::DeviceManager::node_resources,
         ));
-        let out = reporter
-            .sync_with_volumes(
-                &*sh.deps.client,
-                &sh.ctx,
-                &sh.config,
-                snap,
-                sh.deps.clock.now(),
-                &in_use,
-            )
-            .await;
+        // rc17 audit2 r10 (A), RC16FC-05-R9-01/-02: the stored
+        // `volumesInUse` is kept until the volume state synced, and what the
+        // stored Node then reports in use releases waiting stages.
+        let (out, unsynced) = crate::node::sync_node_status_volumes(
+            &mut reporter,
+            &*sh.deps.volumes,
+            &*sh.deps.client,
+            &sh.ctx,
+            &sh.config,
+            snap,
+            sh.deps.clock.now(),
+        )
+        .await;
+        if let Some(hint) = &unsynced {
+            warn_volumes_unsynced(&sh, &node_uid, hint, &mut unsynced_warned).await;
+        }
         match out {
             Ok(NodeStatusOutcome::Updated) => {
                 lock(&stats).node_status_updates += 1;

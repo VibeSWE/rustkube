@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -137,6 +138,10 @@ pub struct MountTable {
     /// Indices into [`Self::entries`] sorted and deduplicated by `mount_point`,
     /// avoiding a second copy of every `PathBuf`.
     by_point: Vec<usize>,
+    /// Points that are members only ([`Self::with_link_points`]): a node
+    /// driver's symlink publications. They count as mount points for
+    /// membership but never certify a mount identity ([`Self::mount_id_at`]).
+    links: BTreeSet<PathBuf>,
 }
 
 fn build_index(entries: &[MountEntry]) -> Vec<usize> {
@@ -161,6 +166,7 @@ impl Clone for MountTable {
         Self {
             entries: self.entries.clone(),
             by_point: self.by_point.clone(),
+            links: self.links.clone(),
         }
     }
 }
@@ -208,7 +214,11 @@ impl MountTable {
                 .filter_map(parse_line),
         );
         let by_point = build_index(&entries);
-        Self { entries, by_point }
+        Self {
+            entries,
+            by_point,
+            links: BTreeSet::new(),
+        }
     }
 
     /// Entries in file order.
@@ -229,6 +239,24 @@ impl MountTable {
             .is_ok()
     }
 
+    /// The mount ID of the topmost mount at `path` (the last entry there:
+    /// mountinfo lists a mount after the one it covers), `None` when
+    /// `path` is not a mount point, or is one only by membership
+    /// ([`Self::with_link_points`]: rc17 audit2 r9 R9-7,
+    /// RC16FC-05-J-directory: a driver's recorded symlink path never
+    /// certifies whatever directory may be there now).
+    #[must_use]
+    pub fn mount_id_at(&self, path: &Path) -> Option<u64> {
+        if self.links.contains(path) {
+            return None;
+        }
+        self.entries
+            .iter()
+            .rev()
+            .find(|e| e.mount_point == path)
+            .map(|e| e.mount_id)
+    }
+
     /// A copy without the mount at `point` (after unmounting it).
     #[must_use]
     pub fn without(&self, point: &Path) -> Self {
@@ -239,62 +267,88 @@ impl MountTable {
             .cloned()
             .collect();
         let by_point = build_index(&entries);
-        Self { entries, by_point }
+        let mut links = self.links.clone();
+        links.remove(point);
+        Self {
+            entries,
+            by_point,
+            links,
+        }
     }
 
-    /// Synthesises a table from bare mount points (tests, simulations).
+    /// Synthesises a table from bare mount points (tests, simulations, and
+    /// the built-in driver's symlink publications, which are verified by
+    /// their link instead). Each entry carries the mount ID the path itself
+    /// shows now (`statx`, not following a final symlink), so a synthetic
+    /// entry never contradicts the descriptor a capture opens there (rc17
+    /// audit2 RC16FC-05-J-capture); an unreadable path gets a synthetic ID
+    /// no descriptor has.
     #[must_use]
     pub fn from_mount_points<I: IntoIterator<Item = PathBuf>>(points: I) -> Self {
         let entries: Vec<MountEntry> = points
             .into_iter()
-            .zip(100u64..)
-            .map(|(mount_point, mount_id)| MountEntry {
-                mount_id,
-                parent_id: 1,
-                major_minor: "0:0".to_owned(),
-                root: PathBuf::from("/"),
-                mount_point,
-                mount_options: "rw".to_owned(),
-                fs_type: "fake".to_owned(),
-                source: "fake".to_owned(),
-                super_options: "rw".to_owned(),
-            })
+            .zip(u64::MAX / 2..)
+            .map(|(point, fallback)| Self::synthetic_entry(point, fallback))
             .collect();
         let by_point = build_index(&entries);
-        Self { entries, by_point }
+        Self {
+            entries,
+            by_point,
+            links: BTreeSet::new(),
+        }
     }
 
-    /// This table plus the bare mount points `extra` (e.g. a node driver's
-    /// symlink publications, which are not kernel mounts).
+    fn synthetic_entry(mount_point: PathBuf, synthetic: u64) -> MountEntry {
+        MountEntry {
+            mount_id: path_mount_id(&mount_point).unwrap_or(synthetic),
+            parent_id: 1,
+            major_minor: "0:0".to_owned(),
+            root: PathBuf::from("/"),
+            mount_point,
+            mount_options: "rw".to_owned(),
+            fs_type: "fake".to_owned(),
+            source: "fake".to_owned(),
+            super_options: "rw".to_owned(),
+        }
+    }
+
+    /// Adds mirrored mounts using the same descriptor-visible identities as
+    /// [`Self::from_mount_points`]. Existing mounts and link-only membership
+    /// take precedence. Rebuild the lookup index once for the whole batch.
     #[must_use]
     pub fn with_mount_points<I: IntoIterator<Item = PathBuf>>(mut self, extra: I) -> Self {
-        let next_id = self
+        let mut added = BTreeSet::new();
+        let mut synthetic = self
             .entries
             .iter()
             .map(|e| e.mount_id)
             .max()
-            .map_or(100, |m| m.saturating_add(1));
-        let mut added = false;
-        for (mount_point, mount_id) in extra.into_iter().zip(next_id..) {
-            if !self.is_mount_point(&mount_point) {
-                self.entries.push(MountEntry {
-                    mount_id,
-                    parent_id: 1,
-                    major_minor: "0:0".to_owned(),
-                    root: PathBuf::from("/"),
-                    mount_point,
-                    mount_options: "rw".to_owned(),
-                    fs_type: "fake".to_owned(),
-                    source: "fake".to_owned(),
-                    super_options: "rw".to_owned(),
-                });
-                added = true;
+            .unwrap_or(0)
+            .max(u64::MAX / 2);
+        for point in extra {
+            if !self.is_mount_point(&point) && added.insert(point.clone()) {
+                synthetic = synthetic.saturating_add(1);
+                self.entries.push(Self::synthetic_entry(point, synthetic));
             }
         }
-        if added {
+        if !added.is_empty() {
             self.by_point = build_index(&self.entries);
         }
         self
+    }
+
+    /// This table plus a node driver's symlink publications `links`: mount
+    /// points by membership only (observation and teardown see them), never
+    /// a certified mount identity ([`Self::mount_id_at`]). A path the
+    /// kernel table already lists keeps its real entry.
+    #[must_use]
+    pub fn with_link_points<I: IntoIterator<Item = PathBuf>>(mut self, links: I) -> Self {
+        let fresh: Vec<PathBuf> = links
+            .into_iter()
+            .filter(|p| !self.is_mount_point(p))
+            .collect();
+        self.links.extend(fresh.iter().cloned());
+        self.with_mount_points(fresh)
     }
 
     /// Mount points equal to or beneath `dir`.
@@ -308,6 +362,14 @@ impl MountTable {
             .filter(|p| p.starts_with(dir))
             .collect()
     }
+}
+
+/// The mount ID `path` shows now (`statx(STATX_MNT_ID)`, final symlink
+/// not followed).
+fn path_mount_id(path: &Path) -> Option<u64> {
+    use rk_mount::rustix::fs::{AtFlags, CWD, StatxFlags, statx};
+    let x = statx(CWD, path, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::MNT_ID).ok()?;
+    (x.stx_mask & StatxFlags::MNT_ID.bits() != 0).then_some(x.stx_mnt_id)
 }
 
 /// Source of mount table snapshots (real `/proc/self/mountinfo` in
@@ -340,6 +402,49 @@ mod tests {
 37 22 0:50 / /var/lib/kubelet/pods/u1/volumes/kubernetes.io~csi/my\\040vol/mount rw - tmpfs tmpfs rw
 garbage line
 ";
+
+    #[test]
+    fn mirrored_mount_points_preserve_identity_and_membership() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mirror = tmp.path().join("mirror");
+        let link = tmp.path().join("link");
+        std::fs::create_dir(&mirror).unwrap();
+        std::os::unix::fs::symlink(&mirror, &link).unwrap();
+        let id = path_mount_id(&mirror).expect("statx mount id");
+        let table = MountTable::parse("10 1 0:1 / /existing rw - tmpfs tmpfs rw\n")
+            .with_link_points([link.clone()])
+            .with_mount_points([
+                mirror.clone(),
+                link.clone(),
+                "/existing".into(),
+                mirror.clone(),
+            ]);
+        assert_eq!(table.mount_id_at(&mirror), Some(id));
+        assert_eq!(table.mount_id_at(Path::new("/existing")), Some(10));
+        assert!(table.is_mount_point(&link));
+        assert_eq!(table.mount_id_at(&link), None);
+        assert_eq!(table.entries().len(), 3);
+        assert_eq!(
+            table.mounts_under(tmp.path()),
+            [link.as_path(), mirror.as_path()]
+        );
+    }
+
+    #[test]
+    fn link_membership_is_distinct_from_the_indexed_kernel_mount() {
+        let kernel = Path::new("/volumes/kernel");
+        let link = Path::new("/volumes/link");
+        let table = MountTable::parse("10 1 0:1 / /volumes/kernel rw - tmpfs tmpfs rw\n")
+            .with_link_points([kernel.to_owned(), link.to_owned()]);
+        assert_eq!(table.mount_id_at(kernel), Some(10));
+        assert_eq!(table.mount_id_at(link), None);
+        assert!(table.is_mount_point(link));
+        assert_eq!(table.mounts_under(Path::new("/volumes")), [kernel, link]);
+        let copy = table.clone().without(link);
+        assert!(!copy.is_mount_point(link));
+        assert_eq!(copy.mount_id_at(kernel), Some(10));
+        assert!(table.is_mount_point(link));
+    }
 
     #[test]
     fn parses_and_unescapes() {
