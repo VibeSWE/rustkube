@@ -255,7 +255,9 @@ async fn first_launch(debugger: bool, cut: Cut) {
     if debugger {
         wait_until("target", LIMIT, || running(&h, "web", "app")).await;
         if matches!(cut, Cut::Created | Cut::CleanAbort) {
-            h.rt.delay_successful_creates(Duration::from_secs(90));
+            // Stay under `SHUTDOWN_WORKER_GRACE` so `shutdown()` lets the
+            // in-flight create complete and exercise its post-create rollback.
+            h.rt.delay_successful_creates(Duration::from_secs(1));
         }
         add_debugger(&h);
     }

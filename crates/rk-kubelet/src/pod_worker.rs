@@ -1419,6 +1419,29 @@ impl<E: KubeletEnv> Worker<E> {
         *self.shutdown.borrow()
     }
 
+    /// Runs a blocking closure off the async runtime, cancelling the await
+    /// promptly when kubelet shutdown is signalled (`None` on shutdown).
+    ///
+    /// Dropping the `JoinHandle` detaches the blocking thread without
+    /// interrupting any synchronous journal write; when the underlying
+    /// [`VolumeManager`] honours [`VolumeManager::shutdown`], the blocking
+    /// wait itself unblocks immediately too.
+    async fn spawn_blocking_cancellable<T: Send + 'static>(
+        &self,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<std::result::Result<T, tokio::task::JoinError>> {
+        let mut stop = self.shutdown.clone();
+        if *stop.borrow() {
+            return None;
+        }
+        let handle = tokio::task::spawn_blocking(f);
+        tokio::select! {
+            biased;
+            _ = stop.changed() => None,
+            res = handle => Some(res),
+        }
+    }
+
     /// Pulls the latest desired state. A pod the API reports `Succeeded` /
     /// `Failed` (upstream `pod_workers.go`: terminal is terminal, e.g. a Job
     /// finished before a kubelet restart, or a pod marked failed while it
@@ -1750,8 +1773,13 @@ impl<E: KubeletEnv> Worker<E> {
             self.st.kill_requested = false;
             let mut listing = Box::pin(sh.deps.runtime.list_containers(Some(&uid)));
             let list = loop {
+                if self.shutting_down() {
+                    return false;
+                }
                 let notified = wake.notified();
                 tokio::select! {
+                    biased;
+                    _ = self.shutdown.changed() => return false,
                     r = &mut listing => match r {
                         Ok(list) => break list,
                         Err(_) => return false,
@@ -1781,8 +1809,13 @@ impl<E: KubeletEnv> Worker<E> {
             };
             let mut kill = Box::pin(kill_listed(&sh, &pod, list, mode, host, Some(&marks)));
             loop {
+                if self.shutting_down() {
+                    return false;
+                }
                 let notified = wake.notified();
                 tokio::select! {
+                    biased;
+                    _ = self.shutdown.changed() => return false,
                     ok = &mut kill => {
                         if ok {
                             self.st.kill_pending = None;
@@ -1909,6 +1942,9 @@ impl<E: KubeletEnv> Worker<E> {
         self.sh.registry.set_stage(&self.uid, WorkerStage::Syncing);
         let resync = self.sh.config.pod_resync;
         loop {
+            if self.shutting_down() {
+                return;
+            }
             self.refresh();
             self.check_eviction().await;
             if self.should_terminate() {
@@ -1919,6 +1955,9 @@ impl<E: KubeletEnv> Worker<E> {
             // immediately after each sync pass so steady-state workers do not
             // pin fetched payloads in memory for the pod's lifetime.
             self.st.release_source_payloads();
+            if self.shutting_down() {
+                return;
+            }
             // Re-check termination right before sleeping in case a deletion
             // notification was consumed via `borrow_and_update()` during sync
             // (e.g. `aborted()` or `StatusWrite::Gone`).
@@ -2161,19 +2200,21 @@ impl<E: KubeletEnv> Worker<E> {
                 if !missing.is_empty() {
                     let vols = Arc::clone(&self.sh.deps.volumes);
                     let uid = self.uid.clone();
-                    let extra = tokio::task::spawn_blocking(move || {
-                        missing
-                            .into_iter()
-                            .filter_map(|p| match p.kind {
-                                VolumeKind::Csi(v) if vols.csi_published(&uid, &p.name, &v) => {
-                                    Some(p.name)
-                                }
-                                _ => None,
-                            })
-                            .collect::<Vec<String>>()
-                    })
-                    .await
-                    .unwrap_or_default();
+                    let extra = self
+                        .spawn_blocking_cancellable(move || {
+                            missing
+                                .into_iter()
+                                .filter_map(|p| match p.kind {
+                                    VolumeKind::Csi(v) if vols.csi_published(&uid, &p.name, &v) => {
+                                        Some(p.name)
+                                    }
+                                    _ => None,
+                                })
+                                .collect::<Vec<String>>()
+                        })
+                        .await
+                        .and_then(std::result::Result::ok)
+                        .unwrap_or_default();
                     mounted.extend(extra);
                 }
             }
@@ -2195,9 +2236,13 @@ impl<E: KubeletEnv> Worker<E> {
         }
         let vols = Arc::clone(&self.sh.deps.volumes);
         let uid = self.uid.clone();
-        tokio::task::spawn_blocking(move || vols.hold_csi_targets(&uid, &held))
+        let Some(res) = self
+            .spawn_blocking_cancellable(move || vols.hold_csi_targets(&uid, &held))
             .await
-            .map(|()| true)
+        else {
+            return Ok(false);
+        };
+        res.map(|()| true)
             .map_err(|e| err(ErrorKind::Volume, format!("CSI target hold task: {e}")))
     }
 
@@ -2205,6 +2250,9 @@ impl<E: KubeletEnv> Worker<E> {
     /// aggregate setup (`setup_volumes`) without committing unmaterialized
     /// token deadlines (PR52-A2-05-R4-01).
     async fn retain_published_csi_identities(&mut self, pending: &VolumeSources) {
+        if self.shutting_down() {
+            return;
+        }
         let Ok(plans) = plan_resolved_csi_volumes(&self.pod, pending, &self.facts()) else {
             return;
         };
@@ -2213,17 +2261,19 @@ impl<E: KubeletEnv> Worker<E> {
         }
         let vols = Arc::clone(&self.sh.deps.volumes);
         let uid = self.uid.clone();
-        let published: BTreeSet<String> = tokio::task::spawn_blocking(move || {
-            plans
-                .into_iter()
-                .filter_map(|p| match p.kind {
-                    VolumeKind::Csi(v) if vols.csi_published(&uid, &p.name, &v) => Some(p.name),
-                    _ => None,
-                })
-                .collect()
-        })
-        .await
-        .unwrap_or_default();
+        let published: BTreeSet<String> = self
+            .spawn_blocking_cancellable(move || {
+                plans
+                    .into_iter()
+                    .filter_map(|p| match p.kind {
+                        VolumeKind::Csi(v) if vols.csi_published(&uid, &p.name, &v) => Some(p.name),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .await
+            .and_then(std::result::Result::ok)
+            .unwrap_or_default();
         if published.is_empty() {
             return;
         }
@@ -2430,9 +2480,15 @@ impl<E: KubeletEnv> Worker<E> {
             Box::pin(self.reconcile_sandbox(since)).await?;
         }
         if self.st.sandbox_ready_since.is_none() && !Box::pin(self.ensure_sandbox()).await? {
+            if self.shutting_down() {
+                return Ok(Outcome::Continue);
+            }
             return Box::pin(self.finish_without_sandbox()).await;
         }
         Box::pin(self.maybe_refresh_volumes()).await;
+        if self.shutting_down() {
+            return Ok(Outcome::Continue);
+        }
         let mut groups = self.observe(true).await?;
         self.st.containers_mutated = false;
         Box::pin(self.adopt_and_verify(&groups)).await?;
@@ -3054,6 +3110,9 @@ impl<E: KubeletEnv> Worker<E> {
                 // earlier failed attempt should increase its backoff.
                 let previous_csi_delay = self.st.csi_refresh_retry.map(|(_, d)| d);
                 let res = Box::pin(self.refresh_volumes(unchanged)).await;
+                if self.shutting_down() {
+                    return;
+                }
                 let done = Instant::now();
                 match res {
                     Ok(csi_failed) => {
@@ -3210,7 +3269,9 @@ impl<E: KubeletEnv> Worker<E> {
                 Ok(csi_failed)
             }
             Err(e) => {
-                let _ = self.refresh_csi_or_report().await;
+                if !self.shutting_down() {
+                    let _ = self.refresh_csi_or_report().await;
+                }
                 Err(e)
             }
         }
@@ -3230,13 +3291,14 @@ impl<E: KubeletEnv> Worker<E> {
         }
         let vols = Arc::clone(&self.sh.deps.volumes);
         let uid = self.uid.clone();
-        tokio::task::spawn_blocking(move || {
+        self.spawn_blocking_cancellable(move || {
             plans.iter().all(|p| match &p.kind {
                 VolumeKind::Csi(v) => vols.csi_publication_intact(&uid, &p.name, v),
                 _ => false,
             })
         })
         .await
+        .and_then(std::result::Result::ok)
         .unwrap_or(false)
     }
 
@@ -3247,7 +3309,12 @@ impl<E: KubeletEnv> Worker<E> {
         let vols = Arc::clone(&self.sh.deps.volumes);
         let before_in_use = vols.volumes_in_use();
         let uid = self.uid.clone();
-        let v = tokio::task::spawn_blocking(move || vols.setup(&uid, &plans)).await;
+        let Some(v) = self
+            .spawn_blocking_cancellable(move || vols.setup(&uid, &plans))
+            .await
+        else {
+            return Err(err(ErrorKind::Volume, "kubelet shutting down"));
+        };
         notify_volumes_if_changed(&self.sh, &before_in_use);
         v.map_err(|e| err(ErrorKind::Volume, format!("volume refresh task: {e}")))?
     }
@@ -3278,7 +3345,12 @@ impl<E: KubeletEnv> Worker<E> {
             let vols = Arc::clone(&self.sh.deps.volumes);
             let before_in_use = vols.volumes_in_use();
             let uid = self.uid.clone();
-            let v = tokio::task::spawn_blocking(move || vols.setup(&uid, &plans)).await;
+            let Some(v) = self
+                .spawn_blocking_cancellable(move || vols.setup(&uid, &plans))
+                .await
+            else {
+                return Ok(false);
+            };
             notify_volumes_if_changed(&self.sh, &before_in_use);
             let fresh =
                 v.map_err(|e| err(ErrorKind::Volume, format!("volume refresh task: {e}")))??;
@@ -3288,6 +3360,9 @@ impl<E: KubeletEnv> Worker<E> {
         }
         self.st.sources = Some(pending);
         self.st.sources_stale = false;
+        if self.shutting_down() {
+            return Ok(false);
+        }
         // rc17 audit2 RC16FC-06-D: the pod's healthy CSI claims that are
         // already published refresh too (a recovered publication's
         // republish, `requiresRepublish`, rotated Secrets); new mounts stay
@@ -3332,27 +3407,31 @@ impl<E: KubeletEnv> Worker<E> {
         let vols = Arc::clone(&self.sh.deps.volumes);
         let before_in_use = vols.volumes_in_use();
         let uid = self.uid.clone();
-        let res = tokio::task::spawn_blocking(move || {
-            if !held.is_empty() {
-                vols.hold_csi_targets(&uid, &held);
-            }
-            let mut existing: Vec<VolumePlan> = plans
-                .into_iter()
-                .filter(|p| match &p.kind {
-                    VolumeKind::Csi(v) if !v.refresh_held => {
-                        known.as_ref().is_some_and(|k| k.contains(&p.name))
-                            || vols.csi_published(&uid, &p.name, v)
-                    }
-                    _ => false,
-                })
-                .collect();
-            if existing.is_empty() {
-                return Ok(());
-            }
-            stamp_runtime_use(&mut existing, RuntimeUse::InUse);
-            vols.refresh_csi(&uid, &existing)
-        })
-        .await;
+        let Some(res) = self
+            .spawn_blocking_cancellable(move || {
+                if !held.is_empty() {
+                    vols.hold_csi_targets(&uid, &held);
+                }
+                let mut existing: Vec<VolumePlan> = plans
+                    .into_iter()
+                    .filter(|p| match &p.kind {
+                        VolumeKind::Csi(v) if !v.refresh_held => {
+                            known.as_ref().is_some_and(|k| k.contains(&p.name))
+                                || vols.csi_published(&uid, &p.name, v)
+                        }
+                        _ => false,
+                    })
+                    .collect();
+                if existing.is_empty() {
+                    return Ok(());
+                }
+                stamp_runtime_use(&mut existing, RuntimeUse::InUse);
+                vols.refresh_csi(&uid, &existing)
+            })
+            .await
+        else {
+            return Ok(());
+        };
         notify_volumes_if_changed(&self.sh, &before_in_use);
         res.map_err(|e| err(ErrorKind::Volume, format!("CSI refresh task: {e}")))?
     }
@@ -3477,6 +3556,9 @@ impl<E: KubeletEnv> Worker<E> {
     }
 
     async fn setup_volumes(&mut self) -> Result<bool> {
+        if self.shutting_down() {
+            return Ok(false);
+        }
         if self.st.volumes.is_some() {
             return Ok(Box::pin(self.expand_on_mount()).await);
         }
@@ -3551,37 +3633,9 @@ impl<E: KubeletEnv> Worker<E> {
             };
             stamp_runtime_use(&mut plans, runtime_use);
         }
-        let vols = Arc::clone(&self.sh.deps.volumes);
-        let before_in_use = vols.volumes_in_use();
-        let uid = self.uid.clone();
-        let resolv_path = self.sh.config.resolv_conf_path.clone();
-        let kubelet_cfg = self.sh.config.clone();
-        let pod_snapshot = Arc::clone(&self.pod);
-        let res = tokio::task::spawn_blocking(move || {
-            let v = vols.setup(&uid, &plans)?;
-            // `hostNetwork` pods share the host's loopback (a stub resolver
-            // is reachable); everyone else gets the pod-reachable upstream.
-            let host_resolv = if pod_snapshot.spec.host_network {
-                read_host_resolv_conf_raw(&resolv_path)
-            } else {
-                read_host_resolv_conf(&resolv_path)
-            };
-            let rendered =
-                render_pod_resolv_conf(&pod_snapshot, &kubelet_cfg, host_resolv.as_deref())
-                    .map_err(|e| err(ErrorKind::Config, format!("pod DNS config: {e}")))?;
-            let resolv_file = match rendered {
-                Some(content) => {
-                    vols.write_pod_file(&uid, "etc-resolv.conf", content.as_bytes())?
-                }
-                None => None,
-            };
-            Ok::<_, Error>((v, resolv_file))
-        })
-        .await;
-        notify_volumes_if_changed(&self.sh, &before_in_use);
-        let res = res
-            .map_err(|e| err(ErrorKind::Volume, format!("volume setup task: {e}")))
-            .and_then(|r| r);
+        let Some(res) = self.materialize_volumes(plans).await else {
+            return Ok(false);
+        };
         match res {
             Ok((v, resolv_file)) => {
                 self.st.volumes = Some(v);
@@ -3602,14 +3656,61 @@ impl<E: KubeletEnv> Worker<E> {
                 // The ownership records are persisted: release the image-GC
                 // gate before any (minutes-long) expansion RPC / API retry.
                 drop(publication);
+                if self.shutting_down() {
+                    return Ok(false);
+                }
                 Ok(Box::pin(self.expand_on_mount()).await)
             }
             Err(e) => {
+                if self.shutting_down() {
+                    return Ok(false);
+                }
                 self.retain_published_csi_identities(&pending).await;
                 Box::pin(self.setup_failed(&e, running)).await;
                 Ok(false)
             }
         }
+    }
+
+    /// Runs `vols.setup` and renders `etc-resolv.conf` off the async runtime,
+    /// returning `None` if kubelet shutdown cancels the wait.
+    async fn materialize_volumes(
+        &self,
+        plans: Vec<VolumePlan>,
+    ) -> Option<Result<(PodVolumes, Option<(PathBuf, VolumeHandle)>)>> {
+        let vols = Arc::clone(&self.sh.deps.volumes);
+        let before_in_use = vols.volumes_in_use();
+        let uid = self.uid.clone();
+        let resolv_path = self.sh.config.resolv_conf_path.clone();
+        let kubelet_cfg = self.sh.config.clone();
+        let pod_snapshot = Arc::clone(&self.pod);
+        let res = self
+            .spawn_blocking_cancellable(move || {
+                let v = vols.setup(&uid, &plans)?;
+                // `hostNetwork` pods share the host's loopback (a stub resolver
+                // is reachable); everyone else gets the pod-reachable upstream.
+                let host_resolv = if pod_snapshot.spec.host_network {
+                    read_host_resolv_conf_raw(&resolv_path)
+                } else {
+                    read_host_resolv_conf(&resolv_path)
+                };
+                let rendered =
+                    render_pod_resolv_conf(&pod_snapshot, &kubelet_cfg, host_resolv.as_deref())
+                        .map_err(|e| err(ErrorKind::Config, format!("pod DNS config: {e}")))?;
+                let resolv_file = match rendered {
+                    Some(content) => {
+                        vols.write_pod_file(&uid, "etc-resolv.conf", content.as_bytes())?
+                    }
+                    None => None,
+                };
+                Ok::<_, Error>((v, resolv_file))
+            })
+            .await?;
+        notify_volumes_if_changed(&self.sh, &before_in_use);
+        Some(
+            res.map_err(|e| err(ErrorKind::Volume, format!("volume setup task: {e}")))
+                .and_then(|r| r),
+        )
     }
 
     /// A fresh worker's volume planning or setup failed: reported, and the
@@ -3665,15 +3766,24 @@ impl<E: KubeletEnv> Worker<E> {
     /// back-off, `FailedMount` recorded) while it fails, so no container
     /// starts on a volume whose node expansion is still pending.
     async fn expand_on_mount(&mut self) -> bool {
+        if self.shutting_down() {
+            return false;
+        }
         if !self.st.mount_expansion_pending {
             return true;
         }
         match Box::pin(self.expand_claim_volumes(false)).await {
             Ok(()) => {
+                if self.shutting_down() {
+                    return false;
+                }
                 self.st.mount_expansion_pending = false;
                 true
             }
             Err(e) => {
+                if self.shutting_down() {
+                    return false;
+                }
                 let msg = mount_failed_message(
                     "MountVolume.Setup failed while expanding volume",
                     e.detail(),
@@ -3700,6 +3810,10 @@ impl<E: KubeletEnv> Worker<E> {
         let mut first: Option<Error> = None;
         let mut memos = core::mem::take(&mut self.st.expansion);
         for vol in claim_volumes(&self.pod, &sources) {
+            if self.shutting_down() {
+                self.st.expansion.extend(memos);
+                return Ok(());
+            }
             let key = vol.expansion_key();
             let mut memo = memos.remove(&key).unwrap_or_default();
             let (vols, uid, name) = (
@@ -3734,9 +3848,24 @@ impl<E: KubeletEnv> Worker<E> {
             };
             let now = self.sh.deps.clock.now();
             let (client, ctx) = (&*self.sh.deps.client, &self.sh.ctx);
-            let fut = expand_claim_volume(client, ctx, &vol, &mut memo, now, supported, expand);
-            let res = Box::pin(fut).await;
+            let mut stop = self.shutdown.clone();
+            let res = {
+                let fut = expand_claim_volume(client, ctx, &vol, &mut memo, now, supported, expand);
+                tokio::select! {
+                    biased;
+                    _ = stop.changed() => {
+                        self.st.expansion.insert(key, memo);
+                        self.st.expansion.extend(memos);
+                        return Ok(());
+                    }
+                    res = Box::pin(fut) => res,
+                }
+            };
             self.st.expansion.insert(key, memo);
+            if self.shutting_down() {
+                self.st.expansion.extend(memos);
+                return Ok(());
+            }
             match res {
                 Ok(report) => {
                     self.st.expansion_error.remove(&vol.volume);
@@ -9010,8 +9139,14 @@ impl<E: KubeletEnv> Worker<E> {
         let mut delay = defaults::CLEANUP_RETRY_INITIAL;
         let mut cleaned = false;
         loop {
+            if self.shutting_down() {
+                return false;
+            }
             if !cleaned {
                 cleaned = Box::pin(self.cleanup()).await;
+            }
+            if self.shutting_down() {
+                return false;
             }
             if cleaned {
                 // Upstream `RemovePod` / userns `Release`: the pod's containers are
@@ -9103,6 +9238,9 @@ impl<E: KubeletEnv> Worker<E> {
         if !Box::pin(self.kill_attempt(&host)).await {
             return false;
         }
+        if self.shutting_down() {
+            return false;
+        }
         let pod = Arc::clone(&self.pod);
         // Every container is stopped (upstream `IsPodKnownTerminated`): the
         // pod no longer counts against other pods' admission, like the
@@ -9171,6 +9309,9 @@ impl<E: KubeletEnv> Worker<E> {
         if defer {
             return ok;
         }
+        if self.shutting_down() {
+            return false;
+        }
         ok &= Box::pin(self.teardown_volumes()).await;
         ok
     }
@@ -9179,6 +9320,9 @@ impl<E: KubeletEnv> Worker<E> {
     /// for a deleting pod, their records and logs removed). `false` (retried)
     /// on failure.
     async fn teardown_volumes(&mut self) -> bool {
+        if self.shutting_down() {
+            return false;
+        }
         let mut ok = true;
         // Release every cached `O_PATH` `VolumeHandle` this worker holds on
         // the pod's volume / CSI mounts BEFORE `vols.teardown(&uid)`, so CSI
@@ -9189,9 +9333,17 @@ impl<E: KubeletEnv> Worker<E> {
         let vols = Arc::clone(&self.sh.deps.volumes);
         let before_in_use = vols.volumes_in_use();
         let uid = self.uid.clone();
-        let torn = tokio::task::spawn_blocking(move || vols.teardown(&uid)).await;
+        let Some(torn) = self
+            .spawn_blocking_cancellable(move || vols.teardown(&uid))
+            .await
+        else {
+            return false;
+        };
         notify_volumes_if_changed(&self.sh, &before_in_use);
         if !matches!(torn, Ok(Ok(()))) {
+            if self.shutting_down() {
+                return false;
+            }
             ok = false;
             self.record(
                 "",
@@ -9216,6 +9368,9 @@ impl<E: KubeletEnv> Worker<E> {
     async fn write_terminating_status(&mut self) -> bool {
         let deadline = Instant::now() + TERM_LOG_DRAIN_WAIT + TERM_LOG_DRAIN_POLL;
         loop {
+            if self.shutting_down() {
+                return false;
+            }
             if let Err(e) = Box::pin(self.write_status(true)).await {
                 self.record("", EventType::Warning, reason::FAILED_SYNC, &e.to_string())
                     .await;
@@ -9227,7 +9382,11 @@ impl<E: KubeletEnv> Worker<E> {
             if Instant::now() >= deadline {
                 return false;
             }
-            tokio::time::sleep(TERM_LOG_DRAIN_POLL).await;
+            tokio::select! {
+                biased;
+                _ = self.shutdown.changed() => return false,
+                () = tokio::time::sleep(TERM_LOG_DRAIN_POLL) => {}
+            }
         }
     }
 
@@ -9242,8 +9401,12 @@ impl<E: KubeletEnv> Worker<E> {
     /// be listed (the removal then fails and is retried), it proceeds.
     async fn wait_logs_drained(&self) {
         let rt = Arc::clone(&self.sh.deps.runtime);
+        let mut stop = self.shutdown.clone();
         let deadline = Instant::now() + TERM_LOG_DRAIN_WAIT;
         loop {
+            if *stop.borrow() {
+                return;
+            }
             let draining = match rt.list_containers(Some(&self.uid)).await {
                 Ok(list) => list
                     .iter()
@@ -9253,7 +9416,11 @@ impl<E: KubeletEnv> Worker<E> {
             if !draining || Instant::now() >= deadline {
                 return;
             }
-            tokio::time::sleep(TERM_LOG_DRAIN_POLL).await;
+            tokio::select! {
+                biased;
+                _ = stop.changed() => return,
+                () = tokio::time::sleep(TERM_LOG_DRAIN_POLL) => {}
+            }
         }
     }
 
@@ -9288,6 +9455,9 @@ impl<E: KubeletEnv> Worker<E> {
     async fn remove_sandbox_and_logs(&mut self) -> bool {
         if !self.st.sandbox_removed {
             Box::pin(self.wait_logs_drained()).await;
+            if self.shutting_down() {
+                return false;
+            }
         }
         if !self.st.sandbox_removed {
             let rt = Arc::clone(&self.sh.deps.runtime);
@@ -9524,6 +9694,9 @@ impl<E: KubeletEnv> Worker<E> {
         self.st.clear_for_finish();
         let mut cleanup_delay = defaults::CLEANUP_RETRY_INITIAL;
         loop {
+            if self.shutting_down() {
+                return;
+            }
             self.refresh();
             if self.sh.status.is_gone(&self.uid) {
                 self.removed = true;
@@ -9543,6 +9716,9 @@ impl<E: KubeletEnv> Worker<E> {
                     cleanup_delay = (cleanup_delay * 2).min(defaults::CLEANUP_RETRY_MAX);
                     continue;
                 }
+            }
+            if self.shutting_down() {
+                return;
             }
             if self.removed {
                 break;

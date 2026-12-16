@@ -811,3 +811,270 @@ async fn orphan_sweep_never_reaps_a_uid_the_api_still_knows() {
     assert!(h.kubelet.stats().orphans_cleaned >= 1);
     h.kubelet.shutdown().await;
 }
+
+// ---------------------------------------------------------------- Homelab Finding #4
+
+/// [`rk_kubelet::volumes::VolumeManager`] that blocks inside `setup` (or
+/// `teardown`) for up to 60 s to simulate a pod stuck in CSI `MountVolume` /
+/// unmount on an unready volume.
+struct StalledVolumes {
+    inner: rk_kubelet::fake::FakeVolumes,
+    stall_setup: std::sync::atomic::AtomicBool,
+    stall_teardown: std::sync::atomic::AtomicBool,
+    wake_on_shutdown: bool,
+    entered: Arc<tokio::sync::Notify>,
+    exited: Arc<tokio::sync::Notify>,
+    shutdown_called: std::sync::atomic::AtomicBool,
+    gate: (std::sync::Mutex<bool>, std::sync::Condvar),
+}
+
+impl StalledVolumes {
+    fn new(stall_setup: bool, stall_teardown: bool, wake_on_shutdown: bool) -> Arc<Self> {
+        Arc::new(Self {
+            inner: rk_kubelet::fake::FakeVolumes::default(),
+            stall_setup: std::sync::atomic::AtomicBool::new(stall_setup),
+            stall_teardown: std::sync::atomic::AtomicBool::new(stall_teardown),
+            wake_on_shutdown,
+            entered: Arc::new(tokio::sync::Notify::new()),
+            exited: Arc::new(tokio::sync::Notify::new()),
+            shutdown_called: std::sync::atomic::AtomicBool::new(false),
+            gate: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+        })
+    }
+
+    fn release(&self) {
+        let mut released = self.gate.0.lock().expect("gate");
+        *released = true;
+        self.gate.1.notify_all();
+    }
+
+    fn wait_stalled(&self) -> bool {
+        self.entered.notify_one();
+        let guard = self.gate.0.lock().expect("gate");
+        let (guard, _) = self
+            .gate
+            .1
+            .wait_timeout_while(guard, Duration::from_secs(60), |released| !*released)
+            .expect("condvar");
+        let was_released = *guard;
+        drop(guard);
+        self.exited.notify_one();
+        was_released
+    }
+}
+
+impl rk_kubelet::volumes::VolumeManager for StalledVolumes {
+    fn setup(
+        &self,
+        pod_uid: &str,
+        plans: &[rk_kubelet::volumes::VolumePlan],
+    ) -> rk_kubelet::Result<rk_kubelet::volumes::PodVolumes> {
+        if self.stall_setup.load(std::sync::atomic::Ordering::Acquire) {
+            self.wait_stalled();
+            return Err(rk_kubelet::error::Error::new(
+                rk_kubelet::error::ErrorKind::Volume,
+                "stalled mount cancelled",
+            ));
+        }
+        self.inner.setup(pod_uid, plans)
+    }
+
+    fn teardown(&self, pod_uid: &str) -> rk_kubelet::Result<()> {
+        if self
+            .stall_teardown
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.wait_stalled();
+            return Err(rk_kubelet::error::Error::new(
+                rk_kubelet::error::ErrorKind::Volume,
+                "stalled teardown cancelled",
+            ));
+        }
+        self.inner.teardown(pod_uid)
+    }
+
+    fn list_pods(&self) -> rk_kubelet::Result<Vec<String>> {
+        self.inner.list_pods()
+    }
+
+    fn shutdown(&self) {
+        self.shutdown_called
+            .store(true, std::sync::atomic::Ordering::Release);
+        if self.wake_on_shutdown {
+            self.release();
+        }
+    }
+}
+
+struct StalledVolEnv;
+
+impl rk_kubelet::KubeletEnv for StalledVolEnv {
+    type Client = rk_kubelet::fake::FakeApiServer;
+    type Runtime = rk_kubelet::fake::FakeRuntime;
+    type Images = rk_kubelet::fake::FakeImages;
+    type Volumes = StalledVolumes;
+    type Network = rk_kubelet::fake::FakeNetwork;
+}
+
+fn pod_with_empty_dir(name: &str) -> v1::Pod {
+    let mut c = container("app");
+    c.volume_mounts = vec![v1::VolumeMount {
+        name: "data".to_owned(),
+        mount_path: "/data".to_owned(),
+        ..v1::VolumeMount::default()
+    }];
+    let mut p = pod(name, vec![c]);
+    p.spec.volumes = vec![v1::Volume {
+        name: "data".to_owned(),
+        volume_source: v1::VolumeSource {
+            empty_dir: Some(Box::default()),
+            ..v1::VolumeSource::default()
+        },
+    }];
+    p
+}
+
+/// Homelab Finding #4: a pod worker blocked inside a 60 s volume-mount wait
+/// must not stall `Kubelet::shutdown()` on `SIGTERM`. Covers both:
+/// 1. Cooperative `VolumeManager::shutdown()` waking the blocking mount thread
+///    (as `NodeCsi` / `rk-volume-manager` does).
+/// 2. An uninterruptible blocking mount that ignores `VolumeManager::shutdown()`:
+///    the worker's `select!` against `shutdown_rx` still exits promptly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_cancels_stalled_volume_mount_promptly() {
+    for wake_on_shutdown in [true, false] {
+        let clock: rk_kubelet::SharedClock = Arc::new(rk_kubelet::SystemClock);
+        let api = rk_kubelet::fake::FakeApiServer::new(Arc::clone(&clock));
+        let rt = Arc::new(rk_kubelet::fake::FakeRuntime::new(Arc::clone(&clock)));
+        let images = Arc::new(rk_kubelet::fake::FakeImages::default());
+        let vols = StalledVolumes::new(true, false, wake_on_shutdown);
+        let net = Arc::new(rk_kubelet::fake::FakeNetwork::default());
+        let deps = rk_kubelet::Deps::<StalledVolEnv> {
+            client: Arc::new(api.clone()),
+            runtime: Arc::clone(&rt),
+            images,
+            volumes: Arc::clone(&vols),
+            network: net,
+            clock,
+        };
+        let kubelet = rk_kubelet::Kubelet::new(deps, config()).expect("kubelet");
+        kubelet.start().await.expect("start");
+
+        api.create(&pod_with_empty_dir("stuck-mount"))
+            .expect("create pod");
+        tokio::time::timeout(Duration::from_secs(5), vols.entered.notified())
+            .await
+            .expect("worker entered stalled volume setup");
+
+        let started = std::time::Instant::now();
+        kubelet.shutdown().await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "shutdown hung for {elapsed:?} with wake_on_shutdown={wake_on_shutdown}"
+        );
+        assert!(
+            vols.shutdown_called
+                .load(std::sync::atomic::Ordering::Acquire),
+            "Kubelet::shutdown must notify VolumeManager::shutdown"
+        );
+        if wake_on_shutdown {
+            tokio::time::timeout(Duration::from_secs(2), vols.exited.notified())
+                .await
+                .expect("blocking mount thread exited cleanly on VolumeManager::shutdown");
+        } else {
+            // Unblock the detached blocking thread so the test runtime exits cleanly.
+            vols.release();
+            tokio::time::timeout(Duration::from_secs(2), vols.exited.notified())
+                .await
+                .expect("detached thread released");
+        }
+        let events = api.list::<v1::Event>();
+        assert!(
+            !events
+                .iter()
+                .any(|e| e.reason == "FailedMount" || e.reason == "FailedSync"),
+            "unexpected mount/sync warning events during clean shutdown: {events:?}"
+        );
+    }
+}
+
+/// Homelab Finding #4: a pod worker blocked inside a 60 s volume teardown
+/// during pod deletion also exits promptly on `Kubelet::shutdown()` without
+/// emitting a bogus `FailedUnmount` event.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_cancels_stalled_volume_teardown_promptly() {
+    let clock: rk_kubelet::SharedClock = Arc::new(rk_kubelet::SystemClock);
+    let api = rk_kubelet::fake::FakeApiServer::new(Arc::clone(&clock));
+    let rt = Arc::new(rk_kubelet::fake::FakeRuntime::new(Arc::clone(&clock)));
+    let images = Arc::new(rk_kubelet::fake::FakeImages::default());
+    let vols = StalledVolumes::new(false, true, true);
+    let net = Arc::new(rk_kubelet::fake::FakeNetwork::default());
+    let deps = rk_kubelet::Deps::<StalledVolEnv> {
+        client: Arc::new(api.clone()),
+        runtime: Arc::clone(&rt),
+        images,
+        volumes: Arc::clone(&vols),
+        network: net,
+        clock,
+    };
+    let kubelet = rk_kubelet::Kubelet::new(deps, config()).expect("kubelet");
+    kubelet.start().await.expect("start");
+
+    api.create(&pod_with_empty_dir("stuck-unmount"))
+        .expect("create pod");
+    wait_until("running", Duration::from_secs(5), || {
+        api.get::<v1::Pod>(NS, "stuck-unmount")
+            .is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+
+    api.delete::<v1::Pod>(NS, "stuck-unmount", Some(0))
+        .expect("delete pod");
+    tokio::time::timeout(Duration::from_secs(5), vols.entered.notified())
+        .await
+        .expect("worker entered stalled volume teardown");
+
+    let started = std::time::Instant::now();
+    kubelet.shutdown().await;
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "shutdown hung for {elapsed:?} during stalled teardown"
+    );
+    tokio::time::timeout(Duration::from_secs(2), vols.exited.notified())
+        .await
+        .expect("blocking teardown thread exited cleanly on VolumeManager::shutdown");
+    let events = api.list::<v1::Event>();
+    assert!(
+        !events.iter().any(|e| e.reason == "FailedUnmount"),
+        "unexpected FailedUnmount warning event during clean shutdown: {events:?}"
+    );
+}
+
+/// Homelab Finding #4 (fallback): a pod worker wedged inside an uninterruptible
+/// runtime RPC (90 s `create_container`) is cleanly aborted after
+/// `SHUTDOWN_WORKER_GRACE` instead of hanging `Kubelet::shutdown()` until the
+/// RPC timeout.
+#[tokio::test(start_paused = true)]
+async fn shutdown_aborts_worker_wedged_in_uninterruptible_rpc_after_grace() {
+    let h = Harness::start().await;
+    h.rt.delay_successful_creates(Duration::from_secs(90));
+    h.create_pod(&pod("wedged-create", vec![container("app")]));
+    wait_until("create in flight", Duration::from_secs(10), || {
+        h.op_index("create app#0").is_some()
+    })
+    .await;
+
+    let started = tokio::time::Instant::now();
+    h.kubelet.shutdown().await;
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed <= rk_kubelet::manager::SHUTDOWN_WORKER_GRACE + Duration::from_secs(1),
+        "shutdown waited {elapsed:?}, expected bounded abort at {:?}",
+        rk_kubelet::manager::SHUTDOWN_WORKER_GRACE
+    );
+}

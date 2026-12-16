@@ -7490,13 +7490,16 @@ impl<B: VolumeBackend> VolumeManager<B> {
         held
     }
 
-    /// Waits until [`Self::is_pod_unmounted`] (`false` on timeout).
+    /// Waits until [`Self::is_pod_unmounted`] (`false` on timeout or shutdown).
     pub async fn wait_for_pod_volumes_torn_down(&self, pod: &PodUid, timeout: Duration) -> bool {
         let mut rx = self.shared.changed.subscribe();
         let wait = async {
             loop {
                 if self.is_pod_unmounted(pod) {
                     return true;
+                }
+                if self.shared.lock().closed {
+                    return false;
                 }
                 if rx.changed().await.is_err() {
                     return false;
@@ -7556,6 +7559,9 @@ impl<B: VolumeBackend> VolumeManager<B> {
             loop {
                 if self.pod_mounted(pod)? {
                     return Ok(());
+                }
+                if self.shared.lock().closed {
+                    return Err(Error::new(ErrorKind::Runtime, "volume manager shut down"));
                 }
                 if rx.changed().await.is_err() {
                     return Err(Error::new(ErrorKind::Runtime, "volume manager dropped"));
@@ -8165,16 +8171,21 @@ impl<B: VolumeBackend> VolumeManager<B> {
     }
 
     /// Stops every actor immediately (in-flight operations are abandoned
-    /// exactly like a crash; the journals make that safe).
+    /// exactly like a crash; the journals make that safe) and wakes any
+    /// in-flight mount/teardown/expansion waiters so shutdown completes
+    /// promptly.
     pub fn shutdown(&self) {
-        let mut st = self.shared.lock();
-        st.closed = true;
-        for (_, a) in std::mem::take(&mut st.actors) {
-            a.abort.abort();
+        {
+            let mut st = self.shared.lock();
+            st.closed = true;
+            for (_, a) in std::mem::take(&mut st.actors) {
+                a.abort.abort();
+            }
+            if let Some(r) = st.rescanner.take() {
+                r.abort();
+            }
         }
-        if let Some(r) = st.rescanner.take() {
-            r.abort();
-        }
+        self.shared.bump();
     }
 }
 
