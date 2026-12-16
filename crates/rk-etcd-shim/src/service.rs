@@ -298,17 +298,17 @@ impl<S: KvStore> NamedService for LeaseGrpcService<S> {
     const NAME: &'static str = "etcdserverpb.Lease";
 }
 
-unary_svc!(
+unary_svc_forwarded!(
     LeaseGrantSvc,
     LeaseGrantRequest,
     LeaseGrantResponse,
-    lease_grant
+    lease_grant_maybe_forwarded
 );
-unary_svc!(
+unary_svc_forwarded!(
     LeaseRevokeSvc,
     LeaseRevokeRequest,
     LeaseRevokeResponse,
-    lease_revoke
+    lease_revoke_maybe_forwarded
 );
 unary_svc!(
     LeaseTimeToLiveSvc,
@@ -350,7 +350,7 @@ impl<S: KvStore> StreamingService<LeaseKeepAliveRequest> for LeaseKeepAliveSvc<S
                             _ => break,
                         }
                     };
-                    let ttl = backend.leases().keep_alive(req.id).unwrap_or(0);
+                    let ttl = backend.lease_keep_alive_once(req.id).await.unwrap_or(0);
                     let resp = LeaseKeepAliveResponse {
                         header: Some(backend.current_header()),
                         id: req.id,
@@ -679,12 +679,57 @@ async fn handle_http_or_grpc(
                     .unwrap_or_else(|_| HttpResponse::new(tonic::body::empty_body())));
             }
             "/health" => {
+                if let Some(cluster) = metrics {
+                    match cluster.readiness_check().await {
+                        Ok(()) => {
+                            return Ok(json_http_response(
+                                StatusCode::OK,
+                                r#"{"health":"true","reason":""}"#,
+                            ));
+                        }
+                        Err(reason) => {
+                            let body = Full::new(Bytes::from(format!(
+                                r#"{{"health":"false","reason":"{reason}"}}"#
+                            )))
+                            .map_err(|never: Infallible| match never {})
+                            .boxed_unsync();
+                            return Ok(HttpResponse::builder()
+                                .status(StatusCode::SERVICE_UNAVAILABLE)
+                                .header(header::CONTENT_TYPE, "application/json")
+                                .body(body)
+                                .unwrap_or_else(|_| HttpResponse::new(tonic::body::empty_body())));
+                        }
+                    }
+                }
                 return Ok(json_http_response(
                     StatusCode::OK,
                     r#"{"health":"true","reason":""}"#,
                 ));
             }
-            "/livez" | "/readyz" => {
+            "/livez" => {
+                if let Some(cluster) = metrics {
+                    if !cluster.is_healthy() {
+                        return Ok(text_http_response(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "replica closed\n",
+                        ));
+                    }
+                }
+                return Ok(text_http_response(StatusCode::OK, "ok\n"));
+            }
+            "/readyz" => {
+                if let Some(cluster) = metrics {
+                    if let Err(reason) = cluster.readiness_check().await {
+                        let body = Full::new(Bytes::from(format!("{reason}\n")))
+                            .map_err(|never: Infallible| match never {})
+                            .boxed_unsync();
+                        return Ok(HttpResponse::builder()
+                            .status(StatusCode::SERVICE_UNAVAILABLE)
+                            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                            .body(body)
+                            .unwrap_or_else(|_| HttpResponse::new(tonic::body::empty_body())));
+                    }
+                }
                 return Ok(text_http_response(StatusCode::OK, "ok\n"));
             }
             "/version" => {

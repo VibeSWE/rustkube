@@ -10,8 +10,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use prost::Message;
 use rk_store_api::{
-    BatchOp, BatchTxnRequest, ExpectRev, KvEntry, KvStore, Revision, StoreError, TxnReturnFlags,
-    WatchCursor, WatchEvent,
+    BatchOp, BatchTxnRequest, ExpectRev, KvEntry, KvStore, Revision, StoreError, TxnOutcome,
+    TxnRequest, TxnReturnFlags, WatchCursor, WatchEvent,
 };
 use tokio::sync::{RwLock, watch};
 use tokio::time::Instant;
@@ -51,6 +51,11 @@ const FENCED_WRITE_ATTEMPTS: u32 = 5;
 pub const MSG_HA_LEASES_UNSUPPORTED: &str =
     "etcdserver: leases are not replicated by rk-etcd-shim --backend=raft-ha";
 
+/// Internal Raft KV prefix storing replicated HA lease records and key attachments.
+const HA_LEASE_ROOT_PREFIX: &[u8] = b"/__rk_etcd_internal/leases/";
+const HA_LEASE_META_PREFIX: &[u8] = b"/__rk_etcd_internal/leases/meta/";
+const HA_LEASE_KEY_PREFIX: &[u8] = b"/__rk_etcd_internal/leases/keys/";
+
 #[cfg(test)]
 thread_local! {
     /// Test-only probe: per-element temporary ordered-map operations (each an
@@ -84,6 +89,9 @@ pub struct ShimConfig {
     pub max_txn_ops: usize,
     /// Maximum encoded request size in bytes (default 1.5 MiB).
     pub max_request_bytes: usize,
+    /// When `true` in `raft-ha` mode, persist and replicate Leases through Raft
+    /// KV instead of failing closed with [`MSG_HA_LEASES_UNSUPPORTED`].
+    pub replicated_ha_leases: bool,
 }
 
 impl Default for ShimConfig {
@@ -99,6 +107,7 @@ impl Default for ShimConfig {
             watch_progress_interval: Duration::from_secs(10),
             max_txn_ops: DEFAULT_MAX_TXN_OPS,
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
+            replicated_ha_leases: false,
         }
     }
 }
@@ -504,10 +513,14 @@ impl<S: KvStore> EtcdBackend<S> {
     /// rejects them explicitly with `Unimplemented` instead of serving
     /// member-local, inconsistent lease state.
     pub fn reject_leases_in_ha(&self) -> ShimResult<()> {
-        if self.cluster.is_some() {
+        if self.cluster.is_some() && !self.config.replicated_ha_leases {
             return Err(Box::new(Status::unimplemented(MSG_HA_LEASES_UNSUPPORTED)));
         }
         Ok(())
+    }
+
+    fn use_replicated_ha_leases(&self) -> bool {
+        self.cluster.is_some() && self.config.replicated_ha_leases
     }
 
     fn check_request_bytes(&self, msg: &impl Message) -> ShimResult<()> {
@@ -615,13 +628,19 @@ impl<S: KvStore> EtcdBackend<S> {
             None
         };
 
-        let (mut kvs, total_count, read_rev) = if let Some(ov) = active_overlay {
+        let (mut kvs, mut total_count, read_rev) = if let Some(ov) = active_overlay {
             self.fetch_range_with_overlay(&range, at, current_rev, ov, scan_opts)
                 .await?
         } else {
             self.fetch_range_direct(&range, at, current_rev, scan_opts)
                 .await?
         };
+        if self.use_replicated_ha_leases() {
+            let before = kvs.len();
+            kvs.retain(|kv| !kv.key.starts_with(HA_LEASE_ROOT_PREFIX));
+            let removed = i64::try_from(before.saturating_sub(kvs.len())).unwrap_or(0);
+            total_count = total_count.saturating_sub(removed);
+        }
 
         // For historical reads, etcd reports the current store revision in header;
         // for latest reads (`req.revision <= 0`), use the exact read snapshot revision so
@@ -899,8 +918,25 @@ impl<S: KvStore> EtcdBackend<S> {
                 }
                 self.leases.lease_for_key(&req.key)
             } else {
-                if req.lease != 0 && !self.leases.exists(req.lease) {
-                    return Err(LocalWriteErr::Status(error::lease_not_found()));
+                if req.lease != 0 {
+                    if self.use_replicated_ha_leases() {
+                        let meta_key = ha_lease_meta_key(req.lease);
+                        let (lease_entry, _) = self
+                            .store
+                            .get(&meta_key, pinned_at)
+                            .await
+                            .map_err(LocalWriteErr::from_store)?;
+                        let Some(entry) = lease_entry else {
+                            return Err(LocalWriteErr::Status(error::lease_not_found()));
+                        };
+                        if decode_ha_lease_meta(&entry.value)
+                            .is_none_or(|(_, exp)| exp <= now_unix_ms())
+                        {
+                            return Err(LocalWriteErr::Status(error::lease_not_found()));
+                        }
+                    } else if !self.leases.exists(req.lease) {
+                        return Err(LocalWriteErr::Status(error::lease_not_found()));
+                    }
                 }
                 req.lease
             };
@@ -921,9 +957,15 @@ impl<S: KvStore> EtcdBackend<S> {
             }];
             self.leases.stage_batch_history(expected_rev, &staged);
 
-            let op = BatchOp::put(key_bytes, value);
+            let mut ops = vec![BatchOp::put(key_bytes, value)];
+            if self.use_replicated_ha_leases() && lease_id != 0 {
+                ops.push(BatchOp::put(
+                    Bytes::from(ha_lease_attach_key(lease_id, &req.key)),
+                    Bytes::new(),
+                ));
+            }
             let batch_req = BatchTxnRequest {
-                ops: vec![op],
+                ops,
                 return_flags: TxnReturnFlags {
                     return_prev: false,
                     return_current: false,
@@ -1688,10 +1730,59 @@ impl<S: KvStore> EtcdBackend<S> {
 
     /// Handle `/etcdserverpb.Lease/LeaseGrant`.
     pub async fn lease_grant(&self, req: LeaseGrantRequest) -> ShimResult<LeaseGrantResponse> {
+        self.lease_grant_maybe_forwarded(req, false).await
+    }
+
+    /// Handle `/etcdserverpb.Lease/LeaseGrant` with optional single-hop HA forwarding.
+    pub async fn lease_grant_maybe_forwarded(
+        &self,
+        req: LeaseGrantRequest,
+        forwarded: bool,
+    ) -> ShimResult<LeaseGrantResponse> {
         self.reject_leases_in_ha()?;
-        let (id, ttl) = self.leases.grant(req.id, req.ttl)?;
+        if !self.use_replicated_ha_leases() {
+            let (id, ttl) = self.leases.grant(req.id, req.ttl)?;
+            return Ok(LeaseGrantResponse {
+                header: Some(self.current_header()),
+                id,
+                ttl,
+                error: String::new(),
+            });
+        }
+        if let Some(leader) = self.resolve_forward_target(forwarded).await? {
+            if let Some(cluster) = &self.cluster {
+                let mut client = cluster.peer_client(leader).await?;
+                match client.lease_grant_forwarded(req).await {
+                    Ok(mut resp) => {
+                        self.rewrite_member_id(&mut resp.header);
+                        return Ok(resp);
+                    }
+                    Err(e) => {
+                        cluster.evict_peer_client(leader).await;
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        let ttl = req.ttl.max(self.config.min_lease_ttl_secs).max(1);
+        let id = if req.id > 0 {
+            req.id
+        } else {
+            let rev = self.store.current_revision().get().saturating_add(1);
+            let raw = (self.config.member_id << 32) ^ (now_unix_ms() as u64) ^ rev;
+            let positive = (raw & (i64::MAX as u64)).max(1);
+            positive as i64
+        };
+        let expires_ms = now_unix_ms().saturating_add(ttl.saturating_mul(1000));
+        let meta_key = Bytes::from(ha_lease_meta_key(id));
+        let meta_val = encode_ha_lease_meta(ttl, expires_ms);
+        let txn = TxnRequest::put(meta_key, meta_val);
+        let outcome = self.store.txn(txn).await.map_err(error::map_store_error)?;
+        let rev = match outcome {
+            TxnOutcome::Committed { rev, .. } | TxnOutcome::Conflict { rev, .. } => rev.get(),
+        };
         Ok(LeaseGrantResponse {
-            header: Some(self.current_header()),
+            header: Some(self.header(rev)),
             id,
             ttl,
             error: String::new(),
@@ -1704,28 +1795,118 @@ impl<S: KvStore> EtcdBackend<S> {
     /// the write lock, and ONLY removes the lease from [`LeaseManager`] if the
     /// store commit succeeds.
     pub async fn lease_revoke(&self, req: LeaseRevokeRequest) -> ShimResult<LeaseRevokeResponse> {
+        self.lease_revoke_maybe_forwarded(req, false).await
+    }
+
+    /// Handle `/etcdserverpb.Lease/LeaseRevoke` with optional single-hop HA forwarding.
+    pub async fn lease_revoke_maybe_forwarded(
+        &self,
+        req: LeaseRevokeRequest,
+        forwarded: bool,
+    ) -> ShimResult<LeaseRevokeResponse> {
         self.reject_leases_in_ha()?;
-        let _guard = self.rw_lock.write().await;
-        let Some(keys) = self.leases.peek_lease_keys(req.id) else {
-            return Err(error::lease_not_found());
-        };
-        match self.delete_lease_keys_locked(&keys).await {
-            DeleteLeaseKeysOutcome::Committed(del_rev) => {
-                self.leases.remove_lease(req.id, del_rev);
-                Ok(LeaseRevokeResponse {
-                    header: Some(self.current_header()),
-                })
-            }
-            DeleteLeaseKeysOutcome::Failed {
-                err,
-                reconciled_del_rev,
-            } => {
-                if let Some(del_rev) = reconciled_del_rev {
-                    self.leases.remove_lease(req.id, Some(del_rev));
+        if !self.use_replicated_ha_leases() {
+            let _guard = self.rw_lock.write().await;
+            let Some(keys) = self.leases.peek_lease_keys(req.id) else {
+                return Err(error::lease_not_found());
+            };
+            return match self.delete_lease_keys_locked(&keys).await {
+                DeleteLeaseKeysOutcome::Committed(del_rev) => {
+                    self.leases.remove_lease(req.id, del_rev);
+                    Ok(LeaseRevokeResponse {
+                        header: Some(self.current_header()),
+                    })
                 }
-                Err(err)
+                DeleteLeaseKeysOutcome::Failed {
+                    err,
+                    reconciled_del_rev,
+                } => {
+                    if let Some(del_rev) = reconciled_del_rev {
+                        self.leases.remove_lease(req.id, Some(del_rev));
+                    }
+                    Err(err)
+                }
+            };
+        }
+        if let Some(leader) = self.resolve_forward_target(forwarded).await? {
+            if let Some(cluster) = &self.cluster {
+                let mut client = cluster.peer_client(leader).await?;
+                match client.lease_revoke_forwarded(req).await {
+                    Ok(mut resp) => {
+                        self.rewrite_member_id(&mut resp.header);
+                        return Ok(resp);
+                    }
+                    Err(e) => {
+                        cluster.evict_peer_client(leader).await;
+                        return Err(e);
+                    }
+                }
             }
         }
+        let _guard = self.rw_lock.write().await;
+        let ri = self
+            .store
+            .read_index()
+            .await
+            .map_err(error::map_store_error)?;
+        let meta_key = ha_lease_meta_key(req.id);
+        let (meta_entry, _) = self
+            .store
+            .get(&meta_key, Some(ri))
+            .await
+            .map_err(error::map_store_error)?;
+        if meta_entry.is_none() {
+            return Err(error::lease_not_found());
+        }
+        let key_prefix = ha_lease_attach_prefix(req.id);
+        let attached = self.list_all_with_prefix(&key_prefix, Some(ri)).await?;
+        let mut ops = Vec::with_capacity(1 + attached.len() * 2);
+        ops.push(BatchOp::delete(Bytes::from(meta_key)));
+        for entry in attached {
+            if let Some(user_key) = entry.key.strip_prefix(key_prefix.as_slice()) {
+                ops.push(BatchOp::delete(Bytes::copy_from_slice(user_key)));
+            }
+            ops.push(BatchOp::delete(entry.key));
+        }
+        let batch_req = BatchTxnRequest {
+            ops,
+            return_flags: TxnReturnFlags {
+                return_prev: false,
+                return_current: false,
+            },
+            expect_head: None,
+        };
+        let resp = self
+            .store
+            .batch_txn(batch_req)
+            .await
+            .map_err(error::map_store_error)?;
+        Ok(LeaseRevokeResponse {
+            header: Some(self.header(resp.rev.get())),
+        })
+    }
+
+    /// Renews a lease by one tick (local or Raft-KV replicated in HA mode).
+    pub async fn lease_keep_alive_once(&self, id: i64) -> Option<i64> {
+        if !self.use_replicated_ha_leases() {
+            return self.leases.keep_alive(id);
+        }
+        let meta_key = ha_lease_meta_key(id);
+        let (entry, _) = self.store.get(&meta_key, None).await.ok()?;
+        let (granted_ttl, exp) = decode_ha_lease_meta(&entry?.value)?;
+        if exp <= now_unix_ms() {
+            return None;
+        }
+        let next_exp = now_unix_ms().saturating_add(granted_ttl.saturating_mul(1000));
+        let _ = self
+            .store
+            .txn(TxnRequest::put(
+                Bytes::from(meta_key),
+                encode_ha_lease_meta(granted_ttl, next_exp),
+            ))
+            .await
+            .ok()?;
+        Some(granted_ttl)
     }
 
     /// Handle `/etcdserverpb.Lease/LeaseTimeToLive`.
@@ -1734,38 +1915,142 @@ impl<S: KvStore> EtcdBackend<S> {
         req: LeaseTimeToLiveRequest,
     ) -> ShimResult<LeaseTimeToLiveResponse> {
         self.reject_leases_in_ha()?;
-        let header = Some(self.current_header());
-        match self.leases.time_to_live(req.id, req.keys) {
-            Some((ttl, granted_ttl, keys)) => Ok(LeaseTimeToLiveResponse {
-                header,
-                id: req.id,
-                ttl,
-                granted_ttl,
-                keys,
-            }),
-            None => Ok(LeaseTimeToLiveResponse {
+        if !self.use_replicated_ha_leases() {
+            let header = Some(self.current_header());
+            return match self.leases.time_to_live(req.id, req.keys) {
+                Some((ttl, granted_ttl, keys)) => Ok(LeaseTimeToLiveResponse {
+                    header,
+                    id: req.id,
+                    ttl,
+                    granted_ttl,
+                    keys,
+                }),
+                None => Ok(LeaseTimeToLiveResponse {
+                    header,
+                    id: req.id,
+                    ttl: -1,
+                    granted_ttl: 0,
+                    keys: Vec::new(),
+                }),
+            };
+        }
+        let ri = self
+            .store
+            .read_index()
+            .await
+            .map_err(error::map_store_error)?;
+        let header = Some(self.header(ri.get()));
+        let (meta_entry, _) = self
+            .store
+            .get(&ha_lease_meta_key(req.id), Some(ri))
+            .await
+            .map_err(error::map_store_error)?;
+        let Some((granted_ttl, exp_ms)) = meta_entry
+            .as_ref()
+            .and_then(|e| decode_ha_lease_meta(&e.value))
+        else {
+            return Ok(LeaseTimeToLiveResponse {
                 header,
                 id: req.id,
                 ttl: -1,
                 granted_ttl: 0,
                 keys: Vec::new(),
-            }),
+            });
+        };
+        let remaining_ms = exp_ms.saturating_sub(now_unix_ms());
+        if remaining_ms <= 0 {
+            return Ok(LeaseTimeToLiveResponse {
+                header,
+                id: req.id,
+                ttl: -1,
+                granted_ttl: 0,
+                keys: Vec::new(),
+            });
         }
+        let mut keys = Vec::new();
+        if req.keys {
+            let prefix = ha_lease_attach_prefix(req.id);
+            for entry in self.list_all_with_prefix(&prefix, Some(ri)).await? {
+                if let Some(user_key) = entry.key.strip_prefix(prefix.as_slice()) {
+                    keys.push(user_key.to_vec());
+                }
+            }
+        }
+        Ok(LeaseTimeToLiveResponse {
+            header,
+            id: req.id,
+            ttl: (remaining_ms + 999) / 1000,
+            granted_ttl,
+            keys,
+        })
     }
 
     /// Handle `/etcdserverpb.Lease/LeaseLeases`.
     pub async fn lease_leases(&self, _req: LeaseLeasesRequest) -> ShimResult<LeaseLeasesResponse> {
         self.reject_leases_in_ha()?;
-        let leases = self
-            .leases
-            .list_ids()
-            .into_iter()
-            .map(|id| LeaseStatus { id })
-            .collect();
+        if !self.use_replicated_ha_leases() {
+            let leases = self
+                .leases
+                .list_ids()
+                .into_iter()
+                .map(|id| LeaseStatus { id })
+                .collect();
+            return Ok(LeaseLeasesResponse {
+                header: Some(self.current_header()),
+                leases,
+            });
+        }
+        let ri = self
+            .store
+            .read_index()
+            .await
+            .map_err(error::map_store_error)?;
+        let now = now_unix_ms();
+        let entries = self
+            .list_all_with_prefix(HA_LEASE_META_PREFIX, Some(ri))
+            .await?;
+        let mut leases = Vec::new();
+        for entry in entries {
+            if let Some((_, exp)) = decode_ha_lease_meta(&entry.value) {
+                if exp > now {
+                    if let Some(hex) = entry
+                        .key
+                        .strip_prefix(HA_LEASE_META_PREFIX)
+                        .and_then(|b| core::str::from_utf8(b).ok())
+                    {
+                        if let Ok(id) = i64::from_str_radix(hex, 16) {
+                            leases.push(LeaseStatus { id });
+                        }
+                    }
+                }
+            }
+        }
         Ok(LeaseLeasesResponse {
-            header: Some(self.current_header()),
+            header: Some(self.header(ri.get())),
             leases,
         })
+    }
+
+    async fn list_all_with_prefix(
+        &self,
+        prefix: &[u8],
+        at: Option<Revision>,
+    ) -> ShimResult<Vec<KvEntry>> {
+        let mut out = Vec::new();
+        let mut after: Option<Bytes> = None;
+        loop {
+            let page = self
+                .store
+                .list_page(prefix, after.as_deref(), 1000, at)
+                .await
+                .map_err(error::map_store_error)?;
+            out.extend(page.entries);
+            match page.continue_after {
+                Some(k) => after = Some(k),
+                None => break,
+            }
+        }
+        Ok(out)
     }
 
     /// Expire any leases whose deadline `<= now`, atomically deleting each
@@ -2435,6 +2720,47 @@ impl FramedHash {
     pub const fn finish(self) -> u32 {
         self.0
     }
+}
+
+fn now_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+fn ha_lease_meta_key(id: i64) -> Vec<u8> {
+    let mut k = Vec::with_capacity(HA_LEASE_META_PREFIX.len() + 16);
+    k.extend_from_slice(HA_LEASE_META_PREFIX);
+    k.extend_from_slice(format!("{id:016x}").as_bytes());
+    k
+}
+
+fn ha_lease_attach_prefix(id: i64) -> Vec<u8> {
+    let mut k = Vec::with_capacity(HA_LEASE_KEY_PREFIX.len() + 17);
+    k.extend_from_slice(HA_LEASE_KEY_PREFIX);
+    k.extend_from_slice(format!("{id:016x}/").as_bytes());
+    k
+}
+
+fn ha_lease_attach_key(id: i64, user_key: &[u8]) -> Vec<u8> {
+    let mut k = ha_lease_attach_prefix(id);
+    k.extend_from_slice(user_key);
+    k
+}
+
+fn encode_ha_lease_meta(granted_ttl: i64, expires_unix_ms: i64) -> Bytes {
+    let mut buf = [0u8; 16];
+    buf[..8].copy_from_slice(&granted_ttl.to_be_bytes());
+    buf[8..].copy_from_slice(&expires_unix_ms.to_be_bytes());
+    Bytes::copy_from_slice(&buf)
+}
+
+fn decode_ha_lease_meta(raw: &[u8]) -> Option<(i64, i64)> {
+    let first: [u8; 8] = raw.get(..8)?.try_into().ok()?;
+    let second: [u8; 8] = raw.get(8..16)?.try_into().ok()?;
+    Some((i64::from_be_bytes(first), i64::from_be_bytes(second)))
 }
 
 #[cfg(test)]

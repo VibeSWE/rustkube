@@ -5276,3 +5276,229 @@ async fn kv_response_wire_bytes_are_stable() {
         "KV response wire digest {digest:#018x} over {total} bytes"
     );
 }
+
+/// Wave 4B: replicated HA leases (`ShimConfig::replicated_ha_leases = true`)
+/// work across leader and followers, and HTTP `/health`, `/livez`, `/readyz`
+/// reflect real Raft replica readiness.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn raft_ha_replicated_leases_and_real_health_probes() {
+    use rk_raft_store::ha::{HaConfig, HaRaftStore, HaStoreConfig, Role};
+
+    const CLUSTER: u64 = 0x1ea5f;
+    let voters = [1u64, 2, 3];
+    let net = LoopbackRaft::default();
+    let mut listeners = Vec::new();
+    for _ in voters {
+        listeners.push(
+            tokio::net::TcpListener::bind(loopback_ephemeral())
+                .await
+                .unwrap(),
+        );
+    }
+    let members: Vec<rk_etcd_shim::ClusterMemberInfo> = voters
+        .iter()
+        .zip(&listeners)
+        .map(|(&id, l)| rk_etcd_shim::ClusterMemberInfo {
+            member_id: 0xE7C1_0000 + id,
+            node_id: id,
+            name: format!("m{id}"),
+            peer_urls: vec![format!("http://127.0.0.1:{}", 41_000 + id)],
+            client_urls: vec![format!("http://{}", l.local_addr().unwrap())],
+        })
+        .collect();
+
+    let mut stores = Vec::new();
+    for &id in &voters {
+        let mut ha = HaConfig::new(CLUSTER, id, &voters);
+        ha.node.seed = 0xBEEF ^ id;
+        let mut cfg = HaStoreConfig::new(ha);
+        cfg.tick = Duration::from_millis(10);
+        let wal = rk_wal::MemStore::new(rk_wal::Geometry {
+            segment_len: 1 << 20,
+            slots: 8,
+        })
+        .unwrap();
+        let routes = net.clone();
+        let store = HaRaftStore::open(
+            cfg,
+            wal,
+            rk_raft_store::MemCheckpointStore::default(),
+            move |inbound| {
+                routes.0.lock().unwrap().insert(id, inbound);
+                Ok(routes)
+            },
+        )
+        .unwrap();
+        stores.push(Arc::new(store));
+    }
+
+    let mut clients = Vec::new();
+    let mut handles = Vec::new();
+    let mut hooks = Vec::new();
+    for ((store, listener), m) in stores.iter().zip(listeners).zip(&members) {
+        let hook = Arc::new(rk_etcd_shim::HaClusterHook::new(
+            Arc::clone(store),
+            m.member_id,
+            members.clone(),
+        ));
+        let cfg = ShimConfig {
+            member_id: m.member_id,
+            member_name: m.name.clone(),
+            advertise_client_urls: m.client_urls.clone(),
+            replicated_ha_leases: true,
+            ..ShimConfig::default()
+        };
+        let (_backend, handle) = EtcdShim::new(Arc::clone(store), cfg)
+            .serve_on_with_cluster(listener, Arc::clone(&hook))
+            .unwrap();
+        clients.push(EtcdClient::connect(handle.endpoint_url()).await.unwrap());
+        handles.push(handle);
+        hooks.push(hook);
+    }
+
+    let leader = hooks[0]
+        .resolve_leader_node(Duration::from_secs(20))
+        .await
+        .expect("leader elected");
+    let leader_idx = voters.iter().position(|&v| v == leader).unwrap();
+    let follower_idx = (leader_idx + 1) % voters.len();
+    let follower = &stores[follower_idx];
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let st = {
+            let s = Arc::clone(follower);
+            tokio::task::spawn_blocking(move || s.status())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        if st.role == Role::Follower && st.leader == leader {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Real HTTP /health, /livez, /readyz return 200 on healthy leader.
+    async fn http_get_status(addr: std::net::SocketAddr, path: &str) -> (u16, String) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        sock.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        sock.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let code = text
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        (code, text)
+    }
+
+    let leader_addr: std::net::SocketAddr = members[leader_idx].client_urls[0]
+        .strip_prefix("http://")
+        .unwrap()
+        .parse()
+        .unwrap();
+    for path in ["/health", "/livez", "/readyz"] {
+        let (status, _) = http_get_status(leader_addr, path).await;
+        assert_eq!(status, 200, "healthy member {path} should be 200");
+    }
+
+    // Grant lease on follower (forwarded to leader), attach key on follower,
+    // verify TTL + keys on leader, then revoke on follower and confirm deletion.
+    let grant = clients[follower_idx]
+        .lease_grant(LeaseGrantRequest { ttl: 60, id: 0 })
+        .await
+        .unwrap();
+    assert!(grant.id > 0);
+    assert_eq!(grant.ttl, 60);
+
+    clients[follower_idx]
+        .put(PutRequest {
+            key: b"/ha/leased-key".to_vec(),
+            value: b"hello-lease".to_vec(),
+            lease: grant.id,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let ttl = clients[leader_idx]
+        .lease_time_to_live(LeaseTimeToLiveRequest {
+            id: grant.id,
+            keys: true,
+        })
+        .await
+        .unwrap();
+    assert!(ttl.ttl > 0 && ttl.ttl <= 60);
+    assert_eq!(ttl.granted_ttl, 60);
+    assert_eq!(ttl.keys, vec![b"/ha/leased-key".to_vec()]);
+
+    let list = clients[follower_idx]
+        .lease_leases(LeaseLeasesRequest {})
+        .await
+        .unwrap();
+    assert!(list.leases.iter().any(|l| l.id == grant.id));
+
+    // Range must never expose internal lease metadata keys.
+    let all = clients[leader_idx]
+        .range(RangeRequest {
+            key: b"\0".to_vec(),
+            range_end: b"\0".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(all.kvs.len(), 1);
+    assert_eq!(all.kvs[0].key, b"/ha/leased-key".as_slice());
+
+    // Revoke on follower deletes the attached key everywhere.
+    clients[follower_idx]
+        .lease_revoke(LeaseRevokeRequest { id: grant.id })
+        .await
+        .unwrap();
+    assert_eq!(
+        get_value(&mut clients[leader_idx], "/ha/leased-key").await,
+        None
+    );
+    let after_ttl = clients[leader_idx]
+        .lease_time_to_live(LeaseTimeToLiveRequest {
+            id: grant.id,
+            keys: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(after_ttl.ttl, -1);
+
+    // Shutting down one member's underlying Raft store causes its /health, /livez,
+    // and /readyz endpoints to return 503 while its HTTP listener is still up.
+    let closed_store = Arc::clone(&stores[follower_idx]);
+    tokio::task::spawn_blocking(move || closed_store.shutdown())
+        .await
+        .unwrap();
+    let follower_addr: std::net::SocketAddr = members[follower_idx].client_urls[0]
+        .strip_prefix("http://")
+        .unwrap()
+        .parse()
+        .unwrap();
+    for path in ["/health", "/livez", "/readyz"] {
+        let (status, _) = http_get_status(follower_addr, path).await;
+        assert_eq!(status, 503, "closed member {path} should return 503");
+    }
+
+    for h in handles {
+        h.shutdown().await;
+    }
+    drop(clients);
+    drop(hooks);
+    for (idx, s) in stores.into_iter().enumerate() {
+        if idx != follower_idx {
+            tokio::task::spawn_blocking(move || s.shutdown())
+                .await
+                .unwrap();
+        }
+    }
+}

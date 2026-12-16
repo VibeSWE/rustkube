@@ -1211,6 +1211,36 @@ async fn handle(shared: Arc<Shared>, req: Request<Incoming>) -> Response<Full<By
             }
         }
         (Method::GET, "/raft/status") => status(&shared).await,
+        (Method::POST, "/raft/members/add-learner") => {
+            Box::pin(conf_change(
+                &shared,
+                ConfChangeKind::AddLearner,
+                query.as_deref(),
+                req,
+            ))
+            .await
+        }
+        (Method::POST, "/raft/members/promote") => {
+            Box::pin(conf_change(
+                &shared,
+                ConfChangeKind::Promote,
+                query.as_deref(),
+                req,
+            ))
+            .await
+        }
+        (Method::POST, "/raft/members/remove") => {
+            Box::pin(conf_change(
+                &shared,
+                ConfChangeKind::Remove,
+                query.as_deref(),
+                req,
+            ))
+            .await
+        }
+        (Method::POST, "/raft/transfer-leadership") => {
+            Box::pin(transfer_leadership(&shared, query.as_deref(), req)).await
+        }
         (Method::GET, "/kv") => {
             let prefix = query_param(query.as_deref(), "prefix").unwrap_or("");
             if !prefix.is_empty() && !valid_key(prefix) {
@@ -1504,8 +1534,133 @@ async fn status(shared: &Arc<Shared>) -> Response<Full<Bytes>> {
     });
     if let (Some(s), Some(obj)) = (&st, v.as_object_mut()) {
         obj.insert("membership_voters".to_owned(), json!(s.membership.voters()));
+        obj.insert(
+            "membership_learners".to_owned(),
+            json!(s.membership.learners()),
+        );
     }
     reply(StatusCode::OK, &v)
+}
+
+#[derive(Clone, Copy)]
+enum ConfChangeKind {
+    AddLearner,
+    Promote,
+    Remove,
+}
+
+async fn read_small_json_body(
+    req: Request<Incoming>,
+) -> Result<serde_json::Value, Response<Full<Bytes>>> {
+    let bytes = Limited::new(req.into_body(), 4096)
+        .collect()
+        .await
+        .map_err(|_err| bad_request("body too large or unreadable"))?
+        .to_bytes();
+    if bytes.is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_slice(&bytes).map_err(|_err| bad_request("invalid JSON body"))
+}
+
+fn parse_member_id(query: Option<&str>, body: &serde_json::Value) -> Result<NodeId, &'static str> {
+    if let Some(id) = body.get("id").and_then(serde_json::Value::as_u64) {
+        if id > 0 {
+            return Ok(id);
+        }
+        return Err("member id must be > 0");
+    }
+    if let Some(raw) = query_param(query, "id") {
+        let id = raw
+            .parse::<u64>()
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or("member id must be a positive integer")?;
+        return Ok(id);
+    }
+    Err("missing positive `id` in JSON body or query")
+}
+
+async fn conf_change(
+    shared: &Shared,
+    kind: ConfChangeKind,
+    query: Option<&str>,
+    req: Request<Incoming>,
+) -> Response<Full<Bytes>> {
+    let body = match read_small_json_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let id = match parse_member_id(query, &body) {
+        Ok(id) => id,
+        Err(msg) => return bad_request(msg),
+    };
+    let force = body
+        .get("force")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or_else(|| query_param(query, "force") == Some("true"));
+
+    let res = match kind {
+        ConfChangeKind::AddLearner => {
+            tokio::time::timeout(shared.write_timeout, shared.store.add_learner(id)).await
+        }
+        ConfChangeKind::Promote => {
+            tokio::time::timeout(shared.write_timeout, shared.store.promote_to_voter(id)).await
+        }
+        ConfChangeKind::Remove => {
+            tokio::time::timeout(shared.write_timeout, shared.store.remove_member(id, force)).await
+        }
+    };
+    match res {
+        Err(_elapsed) => reply(
+            StatusCode::GATEWAY_TIMEOUT,
+            &json!({
+                "error": "conf change deadline exceeded",
+                "leader": shared.store.leader_hint(),
+            }),
+        ),
+        Ok(Ok(membership)) => reply(
+            StatusCode::OK,
+            &json!({
+                "voters": membership.voters(),
+                "learners": membership.learners(),
+            }),
+        ),
+        Ok(Err(e)) => store_err(shared, &e),
+    }
+}
+
+async fn transfer_leadership(
+    shared: &Shared,
+    query: Option<&str>,
+    req: Request<Incoming>,
+) -> Response<Full<Bytes>> {
+    let body = match read_small_json_body(req).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let target = body
+        .get("to")
+        .and_then(serde_json::Value::as_u64)
+        .or_else(|| query_param(query, "to").and_then(|s| s.parse::<u64>().ok()));
+    let res = match target {
+        Some(to) if to > 0 => {
+            tokio::time::timeout(shared.write_timeout, shared.store.transfer_leadership(to)).await
+        }
+        Some(_) => return bad_request("target `to` must be > 0"),
+        None => tokio::time::timeout(shared.write_timeout, shared.store.step_down()).await,
+    };
+    match res {
+        Err(_elapsed) => reply(
+            StatusCode::GATEWAY_TIMEOUT,
+            &json!({
+                "error": "leadership transfer deadline exceeded",
+                "leader": shared.store.leader_hint(),
+            }),
+        ),
+        Ok(Ok(new_leader)) => reply(StatusCode::OK, &json!({ "leader": new_leader })),
+        Ok(Err(e)) => store_err(shared, &e),
+    }
 }
 
 #[cfg(test)]
@@ -2353,5 +2508,111 @@ mod tests {
             })
             .collect();
         assert!(warns.len() >= 2, "{warns:?}");
+    }
+
+    #[tokio::test]
+    async fn online_raft_conf_change_add_and_remove_learner_over_http() {
+        let dir = tempfile::tempdir().unwrap();
+        let pki_dir = dir.path().join("pki");
+        write_ha_pki(&pki_dir, &[1], DEFAULT_RAFT_DNS_SUFFIX).unwrap();
+
+        let raft_sock = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let raft_addr = raft_sock.local_addr().unwrap();
+        drop(raft_sock);
+
+        let mut cfg = HaVoterConfig {
+            data_dir: dir.path().join("v1"),
+            node_id: 1,
+            cluster_token: "conf-change-test".to_owned(),
+            initial_cluster: BTreeMap::from([(1, raft_addr)]),
+            raft_bind_addr: Some(raft_addr),
+            client_bind_addr: "127.0.0.1:0".parse().unwrap(),
+            tls_dir: Some(pki_dir),
+            wal: WalTuning {
+                segment_bytes: 1 << 20,
+                slots: 4,
+                sync: WalSync::Fdatasync,
+                allow_volatile: true,
+            },
+            tick: Duration::from_millis(20),
+            election_ticks: 5,
+            ..HaVoterConfig::default()
+        };
+        cfg.write_timeout = Duration::from_secs(5);
+        let voter = HaVoter::start(cfg).await.unwrap();
+        let addr = voter.client_addr();
+
+        // Wait for single voter to elect itself leader.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let (code, body) = http_req(addr, Method::GET, "/raft/status", "").await;
+            assert_eq!(code, StatusCode::OK);
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            if v["role"] == "leader" {
+                break;
+            }
+            assert!(Instant::now() < deadline, "voter never elected leader: {v}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        // Add learner 2.
+        let (code, body) = http_req(
+            addr,
+            Method::POST,
+            "/raft/members/add-learner",
+            r#"{"id":2}"#,
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["voters"], json!([1]));
+        assert_eq!(v["learners"], json!([2]));
+
+        // Status reports membership_learners = [2].
+        let (code, body) = http_req(addr, Method::GET, "/raft/status", "").await;
+        assert_eq!(code, StatusCode::OK);
+        let st: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(st["membership_learners"], json!([2]));
+
+        // Remove learner 2.
+        let (code, body) = http_req(
+            addr,
+            Method::POST,
+            "/raft/members/remove",
+            r#"{"id":2,"force":false}"#,
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["voters"], json!([1]));
+        assert_eq!(v["learners"], json!([]));
+
+        voter.shutdown().await;
+    }
+
+    async fn http_req(
+        addr: SocketAddr,
+        method: Method,
+        path: &str,
+        body: &str,
+    ) -> (StatusCode, Bytes) {
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            drop(conn.await);
+        });
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(http::header::HOST, addr.to_string())
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(body.to_owned())))
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, bytes)
     }
 }

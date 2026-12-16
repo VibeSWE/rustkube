@@ -24,6 +24,7 @@ rk-api-coordination.workspace = true
 rk-api-core.workspace = true
 rk-api-discovery.workspace = true
 rk-api-meta.workspace = true
+rk-api-networking.workspace = true
 rk-api-policy.workspace = true
 # `rbac.authorization.k8s.io/v1` ClusterRoles (clusterrole aggregation).
 rk-api-rbac.workspace = true

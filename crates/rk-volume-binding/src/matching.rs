@@ -106,6 +106,13 @@ fn find_matching_in<'v>(
         if node.is_none() && delay_binding {
             continue;
         }
+        // Upstream `pkg/controller/volume/persistentvolume/pv_controller.go`:
+        // a PVC with `spec.dataSource` or `spec.dataSourceRef` never binds to
+        // an unbound static PV (it must be dynamically provisioned/populated,
+        // whose resulting PV carries `spec.claimRef` and matches above).
+        if claim_has_data_source(claim) {
+            continue;
+        }
         if pv.status.phase != VOLUME_AVAILABLE {
             continue;
         }
@@ -122,10 +129,22 @@ fn find_matching_in<'v>(
     best.map(|(pv, _)| pv)
 }
 
+/// Upstream `pkg/controller/volume/persistentvolume/pv_controller.go`:
+/// a PVC with a non-empty `spec.dataSource` or `spec.dataSourceRef` must be
+/// dynamically provisioned / populated rather than statically bound to an
+/// existing unbound `PersistentVolume`.
+#[must_use]
+pub const fn claim_has_data_source(claim: &PersistentVolumeClaim) -> bool {
+    claim.spec.data_source.is_some() || claim.spec.data_source_ref.is_some()
+}
+
 /// PV controller `findBestMatchForClaim`: volumes whose access modes are a
 /// superset of the claim's, tried in groups of ascending mode-set size (the
 /// upstream `persistentVolumeOrderedIndex.allPossibleMatchingAccessModes`),
 /// each group through [`find_matching_volume`] without a node.
+///
+/// Claims carrying `spec.dataSource` or `spec.dataSourceRef` never match a
+/// static unbound PV (`None`), leaving them for dynamic provisioning/population.
 #[must_use]
 pub fn find_best_match_for_claim<'v>(
     claim: &PersistentVolumeClaim,
@@ -157,4 +176,75 @@ fn distinct_modes(pv: &PersistentVolume) -> usize {
         .enumerate()
         .filter(|(i, x)| !m.iter().take(*i).any(|y| y == *x))
         .count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rk_api_core::{TypedLocalObjectReference, TypedObjectReference};
+    use rk_api_meta::wellknown::{Format, Quantity};
+    use std::collections::BTreeMap;
+
+    fn sample_pv(name: &str) -> PersistentVolume {
+        let mut pv = PersistentVolume::default();
+        pv.metadata.name = name.to_owned();
+        pv.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+        pv.spec.capacity = Some(BTreeMap::from([(
+            "storage".to_owned(),
+            Quantity::new(1024, Format::BinarySI),
+        )]));
+        pv.status.phase = "Available".to_owned();
+        pv
+    }
+
+    fn sample_pvc() -> PersistentVolumeClaim {
+        let mut pvc = PersistentVolumeClaim::default();
+        pvc.metadata.name = "c1".to_owned();
+        pvc.metadata.namespace = "default".to_owned();
+        pvc.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+        pvc.spec.resources.requests = Some(BTreeMap::from([(
+            "storage".to_owned(),
+            Quantity::new(512, Format::BinarySI),
+        )]));
+        pvc
+    }
+
+    #[test]
+    fn pvc_with_data_source_or_data_source_ref_never_binds_to_static_pv() {
+        let pv = sample_pv("pv-static");
+        let plain = sample_pvc();
+        assert!(find_best_match_for_claim(&plain, &[&pv], false).is_some());
+
+        let mut with_ds = sample_pvc();
+        with_ds.spec.data_source = Some(Box::new(TypedLocalObjectReference {
+            api_group: Some("snapshot.storage.k8s.io".to_owned()),
+            kind: "VolumeSnapshot".to_owned(),
+            name: "snap-1".to_owned(),
+        }));
+        assert!(claim_has_data_source(&with_ds));
+        assert!(find_best_match_for_claim(&with_ds, &[&pv], false).is_none());
+
+        let mut with_dsr = sample_pvc();
+        with_dsr.spec.data_source_ref = Some(Box::new(TypedObjectReference {
+            api_group: Some("populator.example.com".to_owned()),
+            kind: "DataPopulator".to_owned(),
+            name: "pop-1".to_owned(),
+            namespace: Some("default".to_owned()),
+        }));
+        assert!(claim_has_data_source(&with_dsr));
+        assert!(find_best_match_for_claim(&with_dsr, &[&pv], false).is_none());
+
+        // A dynamically provisioned PV pre-bound to the PVC via claimRef still matches.
+        let mut provisioned = sample_pv("pv-cloned");
+        provisioned.spec.claim_ref = Some(Box::new(rk_api_core::ObjectReference {
+            namespace: with_ds.metadata.namespace.clone(),
+            name: with_ds.metadata.name.clone(),
+            ..rk_api_core::ObjectReference::default()
+        }));
+        assert_eq!(
+            find_best_match_for_claim(&with_ds, &[&pv, &provisioned], false)
+                .map(|v| v.metadata.name.as_str()),
+            Some("pv-cloned")
+        );
+    }
 }

@@ -23,6 +23,7 @@ use rk_api_core::{
 use rk_api_discovery::EndpointSlice;
 use rk_api_meta::schema::Message;
 use rk_api_meta::{ObjectMeta, PartialObjectMetadata, TypeMeta};
+use rk_api_networking::{IPAddress, ServiceCIDR};
 use rk_api_policy::PodDisruptionBudget;
 use rk_api_rbac::ClusterRole;
 use rk_api_resource::{DeviceTaintRule, ResourceClaim, ResourceClaimTemplate, ResourceSlice};
@@ -93,6 +94,24 @@ macro_rules! api_kind {
 }
 
 api_kind!(Pod, "", "v1", "v1", "Pod", "pods", true);
+api_kind!(
+    ServiceCIDR,
+    "networking.k8s.io",
+    "v1",
+    "networking.k8s.io/v1",
+    "ServiceCIDR",
+    "servicecidrs",
+    false
+);
+api_kind!(
+    IPAddress,
+    "networking.k8s.io",
+    "v1",
+    "networking.k8s.io/v1",
+    "IPAddress",
+    "ipaddresses",
+    false
+);
 api_kind!(
     ValidatingAdmissionPolicy,
     "admissionregistration.k8s.io",

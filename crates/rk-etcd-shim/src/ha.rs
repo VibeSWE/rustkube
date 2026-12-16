@@ -232,6 +232,25 @@ impl HaClusterHook {
         !self.store.is_closed()
     }
 
+    /// Live readiness probe for `/health` and `/readyz`: verifies the replica
+    /// is open, unpoisoned, and knows a Raft leader.
+    pub async fn readiness_check(&self) -> Result<(), &'static str> {
+        if self.store.is_closed() {
+            return Err("replica closed");
+        }
+        if !self.has_leader() {
+            return Err("no raft leader");
+        }
+        let store = Arc::clone(&self.store);
+        let sampled = tokio::task::spawn_blocking(move || store.status()).await;
+        match sampled {
+            Ok(Ok(st)) if !st.poisoned && st.leader != 0 => Ok(()),
+            Ok(Ok(st)) if st.poisoned => Err("replica poisoned"),
+            Ok(Ok(_)) => Err("no raft leader"),
+            Ok(Err(_)) | Err(_) => Err("replica status unavailable"),
+        }
+    }
+
     /// A coherent `(commit_index, applied_index)` sample (`applied <= commit`, see
     /// [`HaRaftStore::raft_indices`]).
     #[must_use]
