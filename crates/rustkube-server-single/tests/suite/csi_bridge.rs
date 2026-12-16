@@ -6329,3 +6329,333 @@ async fn csi_bridge_pr52_a2_05_r4_01_partial_late_setup_keeps_published_pvc_pinn
     host.shutdown().await;
     b.stop().await;
 }
+
+mod simultaneous_reads {
+    use super::*;
+    use rk_kubelet::fake::{FakeApiServer, FakeImages, FakeNetwork, FakeRuntime, FakeVerb};
+
+    const POD_NAME: &str = "r5-03-inline-pod";
+    const DRIVER: &str = "r5-03.csi.example.com";
+    const SECRET: &str = "r5-03-inline-sec";
+    const DEBUG_CM: &str = "r5-03-debug-config";
+
+    struct Env;
+    impl rk_kubelet::KubeletEnv for Env {
+        type Client = FakeApiServer;
+        type Runtime = FakeRuntime;
+        type Images = FakeImages;
+        type Volumes = HostVolumeManager;
+        type Network = FakeNetwork;
+    }
+
+    fn put_secret(api: &FakeApiServer, value: &str) {
+        let mut secret = Secret::default();
+        secret.metadata.name = SECRET.to_owned();
+        secret.metadata.namespace = NS.to_owned();
+        secret.string_data = Some(BTreeMap::from([("k".to_owned(), value.to_owned())]));
+        api.create(&secret).expect("create inline Secret");
+    }
+
+    fn seed(api: &FakeApiServer) -> Pod {
+        let mut driver = CSIDriver::default();
+        driver.metadata.name = DRIVER.to_owned();
+        driver.spec = CSIDriverSpec {
+            attach_required: Some(false),
+            fs_group_policy: Some("File".to_owned()),
+            requires_republish: Some(true),
+            volume_lifecycle_modes: vec!["Ephemeral".to_owned()],
+            ..CSIDriverSpec::default()
+        };
+        api.create(&driver).expect("create inline CSIDriver");
+
+        put_secret(api, "v1");
+        let mut config = ConfigMap::default();
+        config.metadata.name = DEBUG_CM.to_owned();
+        config.metadata.namespace = NS.to_owned();
+        config.data = Some(BTreeMap::from([("MODE".to_owned(), "debug".to_owned())]));
+        api.create(&config).expect("create debug ConfigMap");
+
+        let mut pod = sample_pod(NS, POD_NAME).0;
+        pod.spec.node_name = NODE.to_owned();
+        pod.spec.volumes = vec![r4_inline_csi_volume("ephem", DRIVER, SECRET)];
+        if let Some(containers) = pod.spec.containers.as_mut() {
+            if let Some(container) = containers.first_mut() {
+                container.volume_mounts = vec![VolumeMount {
+                    name: "ephem".to_owned(),
+                    mount_path: "/mnt/ephem".to_owned(),
+                    ..VolumeMount::default()
+                }];
+            }
+        }
+        pod
+    }
+
+    async fn queue_republish(b: &Bridge, plugin: &Plugin, api: &FakeApiServer, uid: &str) {
+        let pod_now = api.get::<Pod>(NS, POD_NAME).expect("read synthetic pod");
+        let ctx = admin();
+        let sources = Box::pin(fetch_volume_sources(
+            api,
+            &ctx,
+            &pod_now,
+            None,
+            std::time::SystemTime::now(),
+        ))
+        .await
+        .expect("fetch initial inline sources");
+        let plans = plan_volumes(&pod_now, &sources, &PodRuntimeFacts::default())
+            .expect("plan initial inline");
+        let csi = match plans
+            .into_iter()
+            .find(|plan| plan.name == "ephem")
+            .map(|plan| plan.kind)
+        {
+            Some(rk_kubelet::volumes::VolumeKind::Csi(volume)) => *volume,
+            other => panic!("expected inline CSI plan: {other:?}"),
+        };
+        assert_eq!(csi.publish_secrets.get("k").map(String::as_str), Some("v1"));
+
+        plugin.mock.fail_next(
+            NODE_PUBLISH_VOLUME,
+            Code::Unavailable,
+            "r5-03 republish unavailable",
+            1000,
+        );
+        refresh(&b.node_csi, uid, &[("ephem", &csi)]).await;
+        Box::pin(eventually("queued inline republish failed", || {
+            let mock = &plugin.mock;
+            async move {
+                let requests = mock.publish_requests();
+                (requests.len() >= 2 && mock.published().len() == 1).then_some(())
+            }
+        }))
+        .await;
+    }
+
+    async fn break_both_reads(api: &FakeApiServer) {
+        api.delete::<Secret>(NS, SECRET, None)
+            .expect("delete v1 inline Secret");
+        let faults_taken_before = api.faults_taken(FakeVerb::Get, "configmaps");
+        for _ in 0..256 {
+            api.inject_fault(
+                FakeVerb::Get,
+                "configmaps",
+                ClientError::transport("r5-03 debug config unavailable"),
+            );
+        }
+        let mut debug_pod = api
+            .get::<Pod>(NS, POD_NAME)
+            .expect("read pod for debug append");
+        debug_pod
+            .spec
+            .ephemeral_containers
+            .push(rk_api_core::EphemeralContainer {
+                ephemeral_container_common: rk_api_core::EphemeralContainerCommon {
+                    name: "debug".to_owned(),
+                    image: "registry.local/debug:1".to_owned(),
+                    image_pull_policy: "IfNotPresent".to_owned(),
+                    termination_message_path: "/dev/termination-log".to_owned(),
+                    termination_message_policy: "File".to_owned(),
+                    env_from: vec![EnvFromSource {
+                        config_map_ref: Some(Box::new(rk_api_core::ConfigMapEnvSource {
+                            local_object_reference: LocalObjectReference {
+                                name: DEBUG_CM.to_owned(),
+                            },
+                            ..rk_api_core::ConfigMapEnvSource::default()
+                        })),
+                        ..EnvFromSource::default()
+                    }],
+                    ..rk_api_core::EphemeralContainerCommon::default()
+                },
+                target_container_name: String::new(),
+            });
+        api.force_update(&debug_pod)
+            .expect("append debug container");
+
+        Box::pin(eventually(
+            "unrelated configmap read failed",
+            || async move {
+                (api.faults_taken(FakeVerb::Get, "configmaps") > faults_taken_before).then_some(())
+            },
+        ))
+        .await;
+    }
+
+    async fn check_mount_warning(api: &FakeApiServer) {
+        let has_failed_mount = || {
+            api.list::<rk_api_core::Event>().iter().any(|event| {
+                event.reason == "FailedMount"
+                    && event.involved_object.name == POD_NAME
+                    && event.message.contains("inline/ephem")
+            })
+        };
+        let event_deadline = Instant::now() + Duration::from_secs(3);
+        while !has_failed_mount() {
+            assert!(
+                Instant::now() < event_deadline,
+                "a non-404 ConfigMap read hid the missing inline Secret: {:?}",
+                api.list::<rk_api_core::Event>()
+                    .iter()
+                    .map(|event| format!("{}: {}", event.reason, event.message))
+                    .collect::<Vec<_>>()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn check_paused(plugin: &Plugin, runtime: &FakeRuntime, uid: &str, baseline: usize) {
+        let failed = baseline - 1;
+        let retry_window = match failed {
+            1 => Duration::from_secs(2),
+            2 => Duration::from_secs(3),
+            3 => Duration::from_secs(5),
+            _ => Duration::from_secs(6),
+        };
+        let published_before = plugin.mock.published();
+        plugin.mock.clear_faults();
+
+        let deadline = Instant::now() + retry_window;
+        loop {
+            assert_eq!(
+                plugin.mock.publish_requests().len(),
+                baseline,
+                "paused inline target retried stale v1 after driver recovery: {:?}",
+                plugin
+                    .mock
+                    .publish_requests()
+                    .iter()
+                    .map(|request| request.secrets.get("k").cloned())
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                !runtime
+                    .containers()
+                    .iter()
+                    .any(|container| container.pod_uid == uid && container.name == "debug"),
+                "debug container started while its inline Secret and ConfigMap were unavailable"
+            );
+            if Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(plugin.mock.published(), published_before);
+        assert_eq!(plugin.mock.call_count(NODE_UNPUBLISH_VOLUME), 0);
+    }
+
+    /// [PR52-A2-04-R5-03] Through the real host adapter (`HostVolumeManager` +
+    /// `NodeCsi` + a recording inline driver), a queued `requiresRepublish`
+    /// failure stays paused when the missing inline Secret coincides with a
+    /// non-404 ConfigMap read error from a late debug container, even after the
+    /// driver recovers through its retry window. Restoring Secret v2 and the
+    /// ConfigMap performs one fresh v2 setup and never unpublishes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn csi_bridge_pr52_a2_04_r5_03_config_error_pauses_queued_inline_republish() {
+        let b = Box::pin(Bridge::start()).await;
+        let plugin = Box::pin(b.install_with_caps(DRIVER, Vec::new())).await;
+        let clock: rk_kubelet::SharedClock =
+            Arc::new(rk_kubelet::TokioClock::new(std::time::SystemTime::now()));
+        let api = FakeApiServer::new(Arc::clone(&clock));
+        let runtime = Arc::new(FakeRuntime::new(Arc::clone(&clock)));
+        let images = Arc::new(FakeImages::default());
+        let network = Arc::new(FakeNetwork::default());
+
+        let pod = seed(&api);
+        let mut cfg = rk_kubelet::KubeletConfig::new(NODE);
+        cfg.root_dir = b.data.join("kubelet");
+        cfg.log_root = b.data.join("r5-pod-logs");
+        cfg.pod_resync = Duration::from_millis(200);
+        cfg.volume_refresh_interval = Duration::from_secs(3600);
+        cfg.eviction
+            .thresholds
+            .retain(|t| t.signal.pressure() != rk_kubelet::eviction::Pressure::Disk);
+        let kubelet = rk_kubelet::Kubelet::<Env>::new(
+            rk_kubelet::Deps {
+                client: Arc::new(api.clone()),
+                runtime: Arc::clone(&runtime),
+                images,
+                volumes: Arc::clone(&b.mgr),
+                network,
+                clock,
+            },
+            cfg,
+        )
+        .expect("r5 kubelet");
+        Box::pin(kubelet.start()).await.expect("start r5 kubelet");
+
+        let uid = api.create(&pod).expect("create synthetic pod").metadata.uid;
+        Box::pin(eventually("initial inline v1 delivered", || {
+            let plugin = &plugin;
+            let runtime = &runtime;
+            let uid = &uid;
+            async move {
+                let requests = plugin.mock.publish_requests();
+                let delivered = requests.len() == 1
+                    && requests
+                        .first()
+                        .and_then(|request| request.secrets.get("k"))
+                        .map(String::as_str)
+                        == Some("v1");
+                let app = runtime
+                    .containers()
+                    .iter()
+                    .any(|container| container.pod_uid == uid.as_str() && container.name == "app");
+                (delivered && app).then_some(())
+            }
+        }))
+        .await;
+
+        queue_republish(&b, &plugin, &api, &uid).await;
+        break_both_reads(&api).await;
+        let baseline = plugin.mock.publish_requests().len();
+        assert!(baseline >= 2);
+        let published_before = plugin.mock.published();
+        assert_eq!(published_before.len(), 1);
+        check_paused(&plugin, &runtime, &uid, baseline).await;
+        check_mount_warning(&api).await;
+        put_secret(&api, "v2");
+        api.clear_faults();
+
+        Box::pin(eventually("fresh inline v2 setup", || {
+            let plugin = &plugin;
+            let runtime = &runtime;
+            let uid = &uid;
+            async move {
+                let requests = plugin.mock.publish_requests();
+                let fresh = requests.len() == baseline + 1
+                    && requests
+                        .last()
+                        .and_then(|request| request.secrets.get("k"))
+                        .map(String::as_str)
+                        == Some("v2");
+                let debug = runtime.containers().iter().any(|container| {
+                    container.pod_uid == uid.as_str() && container.name == "debug"
+                });
+                (fresh && debug).then_some(())
+            }
+        }))
+        .await;
+
+        let requests = plugin.mock.publish_requests();
+        assert_eq!(requests.len(), baseline + 1);
+        assert!(
+            requests
+                .iter()
+                .skip(1)
+                .take(baseline - 1)
+                .all(|request| request.secrets.get("k").map(String::as_str) == Some("v1")),
+            "all pre-restore attempts were the failed v1 republishes"
+        );
+        assert_eq!(
+            requests
+                .last()
+                .and_then(|request| request.secrets.get("k"))
+                .map(String::as_str),
+            Some("v2")
+        );
+        assert_eq!(plugin.mock.published(), published_before);
+        assert_eq!(plugin.mock.call_count(NODE_UNPUBLISH_VOLUME), 0);
+
+        Box::pin(kubelet.shutdown()).await;
+        b.stop().await;
+    }
+}
