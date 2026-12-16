@@ -94,14 +94,80 @@ fn cr_bytes(c: &StoredCr<'_>) -> (String, Vec<u8>) {
     (key, obj.into_bytes())
 }
 
-/// A stored value: custom resources compare as bytes, CRDs by decoded object.
-fn decoded(key: &str, value: &[u8]) -> Value {
+/// RustKube keeps CRDs as v1 protobuf. Compare the entire typed document,
+/// including the schema, defaults, identity and status, in both directions.
+/// Custom resources keep their exact bytes in both stores.
+pub(super) fn decoded(key: &str, value: &[u8]) -> Value {
     if key.starts_with(CRD_KEYS) {
-        let c = CustomResourceDefinition::decode_from_storage(value, &storage_opts()).unwrap();
-        json!(format!("{:?}", (c.metadata.name, c.metadata.uid, c.spec)))
+        let crd = CustomResourceDefinition::decode_from_storage(value, &storage_opts()).unwrap();
+        crd_document(crd)
     } else {
-        json!(String::from_utf8(value.to_vec()).unwrap())
+        Value::String(String::from_utf8(value.to_vec()).unwrap())
     }
+}
+
+/// F-329 exports CRDs to the upstream etcd v1beta1 JSON storage version.
+/// Require that format specifically on the export leg. Reading the native
+/// snapshot and the reimported snapshot must still use the protobuf decoder.
+pub(super) fn exported_value(key: &str, value: &[u8]) -> Value {
+    if !key.starts_with(CRD_KEYS) {
+        return decoded(key, value);
+    }
+    let converted = rustkube::migrate::crd_v1beta1::v1beta1_to_v1(value)
+        .unwrap()
+        .expect("exported CRD must be v1beta1 JSON");
+    assert!(!converted.preserve_unknown_fields);
+    let mut warnings = Vec::new();
+    let crd = rk_wire::decode_json(&converted.json, &storage_opts(), &mut warnings).unwrap();
+    assert!(warnings.is_empty());
+    crd_document(crd)
+}
+
+fn crd_document(mut crd: CustomResourceDefinition) -> Value {
+    crd.stamp_type_meta();
+    let mut bytes = Vec::new();
+    rk_wire::encode_json(&crd, &mut bytes).unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+/// K3s keeps signed 64-bit integers exact. An integer outside that range
+/// is a float64 in a CRD schema. Its storage spelling can differ from the
+/// original protobuf's JSON fragment (for example, 2^63 -> 9223372036854776000).
+/// Only build this expectation on the source leg, never on custom resources.
+fn expect_schema_numbers(value: &mut Value) {
+    match value {
+        Value::Number(n) if n.is_u64() && !n.is_i64() => {
+            let f = n.as_u64().unwrap().to_string().parse::<f64>().unwrap();
+            let mut token = Vec::new();
+            rk_api_meta::wellknown::write_json_float(f, &mut token);
+            *value = serde_json::from_slice(&token).unwrap();
+        }
+        Value::Array(items) => items.iter_mut().for_each(expect_schema_numbers),
+        Value::Object(map) => map.values_mut().for_each(expect_schema_numbers),
+        _ => {}
+    }
+}
+
+#[test]
+fn schema_number_expectation_preserves_signed_integers_and_float_neighbors() {
+    let mut values = json!([
+        9_007_199_254_740_993_i64,
+        i64::MAX,
+        9_223_372_036_854_775_808_u64,
+        9_223_372_036_854_775_809_u64,
+        9_223_372_036_854_777_856_u64
+    ]);
+    expect_schema_numbers(&mut values);
+    assert_eq!(
+        values,
+        json!([
+            9_007_199_254_740_993_i64,
+            i64::MAX,
+            9_223_372_036_854_776_000_u64,
+            9_223_372_036_854_776_000_u64,
+            9_223_372_036_854_778_000_u64
+        ])
+    );
 }
 
 type Keyspace = BTreeMap<String, (Value, u64, u64)>;
@@ -132,7 +198,12 @@ pub(super) fn round_trip(label: &str, crds: &[StoredCrd<'_>], crs: &[StoredCr<'_
         snap.iter_prefix(b"/registry/")
             .map(|e| {
                 let k = String::from_utf8(e.key.to_vec()).unwrap();
-                let v = decoded(&k, &e.value);
+                let mut v = decoded(&k, &e.value);
+                if k.starts_with(CRD_KEYS) {
+                    for version in v["spec"]["versions"].as_array_mut().unwrap() {
+                        expect_schema_numbers(&mut version["schema"]["openAPIV3Schema"]);
+                    }
+                }
                 (k, (v, e.create_rev.get(), e.mod_rev.get()))
             })
             .collect()
@@ -176,7 +247,7 @@ pub(super) fn round_trip(label: &str, crds: &[StoredCrd<'_>], crs: &[StoredCr<'_
                     "/registry/crds/",
                     usize::from(!k.starts_with(CRD_KEYS)),
                 );
-                let v = decoded(&rk, &kv.value);
+                let v = exported_value(&rk, &kv.value);
                 (rk, (v, kv.create_rev, kv.mod_rev))
             })
             .collect();

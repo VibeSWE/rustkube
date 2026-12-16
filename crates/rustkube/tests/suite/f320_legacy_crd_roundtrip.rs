@@ -21,6 +21,7 @@ use rustkube::migrate::bolt;
 use serde_json::{Value, json};
 
 use super::import_snapshot::open_imported;
+use super::persisted_roundtrip::{decoded, exported_value};
 use super::{SAVE_FLAGS, cli, open, s, test_dir};
 
 const GROUP: &str = "f320legacy.example.com";
@@ -108,16 +109,6 @@ fn cr(plural: &str, kind: &str, name: &str, spec: &Value) -> (String, Vec<u8>) {
         "metadata": {"name": name, "namespace": "default", "uid": format!("uid-{name}")},
         "spec": spec});
     (key, serde_json::to_vec(&obj).unwrap())
-}
-
-/// A stored value: custom resources compare as JSON, CRDs by decoded object.
-fn decoded(key: &str, value: &[u8]) -> Value {
-    if key.starts_with(CRD_KEYS) {
-        let c = CustomResourceDefinition::decode_from_storage(value, &storage_opts()).unwrap();
-        json!(format!("{:?}", (c.metadata.name, c.metadata.uid, c.spec)))
-    } else {
-        serde_json::from_slice(value).unwrap()
-    }
 }
 
 #[test]
@@ -238,7 +229,7 @@ fn f320_r2_rc16_legacy_crds_and_crs_round_trip_export_and_import_unchanged() {
                 "/registry/crds/",
                 usize::from(!k.starts_with(CRD_KEYS)),
             );
-            let v = decoded(&rk, &kv.value);
+            let v = exported_value(&rk, &kv.value);
             (rk, (v, kv.create_rev, kv.mod_rev))
         })
         .collect();

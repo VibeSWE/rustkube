@@ -21,6 +21,7 @@ use rustkube::migrate::bolt;
 use serde_json::{Value, json};
 
 use super::import_snapshot::open_imported;
+use super::persisted_roundtrip::{decoded, exported_value};
 use super::{SAVE_FLAGS, cli, open, s, test_dir};
 
 const GROUP: &str = "f333fmt.example.com";
@@ -70,16 +71,6 @@ fn cr(plural: &str, kind: &str, name: &str, spec: &Value) -> (String, Vec<u8>) {
         "metadata": {"name": name, "namespace": "default", "uid": format!("uid-{name}")},
         "spec": spec});
     (key, serde_json::to_vec(&obj).unwrap())
-}
-
-/// A stored value: custom resources compare as bytes, CRDs by decoded object.
-fn decoded(key: &str, value: &[u8]) -> Value {
-    if key.starts_with(CRD_KEYS) {
-        let c = CustomResourceDefinition::decode_from_storage(value, &storage_opts()).unwrap();
-        json!(format!("{:?}", (c.metadata.name, c.metadata.uid, c.spec)))
-    } else {
-        json!(String::from_utf8(value.to_vec()).unwrap())
-    }
 }
 
 #[test]
@@ -204,7 +195,7 @@ fn f333_r2_tightened_values_and_rc16_defaults_round_trip_in_both_modes() {
                     "/registry/crds/",
                     usize::from(!k.starts_with(CRD_KEYS)),
                 );
-                let v = decoded(&rk, &kv.value);
+                let v = exported_value(&rk, &kv.value);
                 (rk, (v, kv.create_rev, kv.mod_rev))
             })
             .collect();
