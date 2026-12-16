@@ -376,6 +376,12 @@ struct State {
     /// while existing desired membership, pins, and uncertain publications
     /// stay intact until resumed with fresh inputs or torn down.
     held_targets: BTreeMap<PodUid, BTreeSet<String>>,
+    /// Global monotonic counter for [`Self::target_epoch`].
+    next_epoch: u64,
+    /// Per-target mutation epoch `(pod, spec_name) -> epoch`, bumped on every
+    /// `add_pod_with_holds`, `update_pod_volumes_with_holds`,
+    /// `hold_pod_targets`, and cleared on `remove_pod` (REFRESH-MGR-19FC-01).
+    target_epoch: BTreeMap<(PodUid, String), u64>,
     closed: bool,
 }
 
@@ -385,6 +391,41 @@ impl State {
             .get(pod)
             .is_some_and(|names| names.contains(spec_name))
     }
+
+    fn target_epoch_of(&self, pod: &PodUid, spec_name: &str) -> u64 {
+        self.target_epoch
+            .get(&(pod.clone(), spec_name.to_owned()))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn bump_target_epoch(&mut self, pod: &PodUid, spec_name: &str) {
+        self.next_epoch = self.next_epoch.saturating_add(1);
+        self.target_epoch
+            .insert((pod.clone(), spec_name.to_owned()), self.next_epoch);
+    }
+
+    fn remove_pod_epochs(&mut self, pod: &PodUid) {
+        self.target_epoch.retain(|(p, _), _| p != pod);
+    }
+}
+
+/// Snapshot captured atomically under `st` lock inside [`begin`] and
+/// rechecked synchronously immediately before CSI RPC dispatch (with zero
+/// intervening `.await`) so a concurrent hold, removal, newer spec, or
+/// hold-then-release cancels stale dispatch without marking a driver call,
+/// losing prior pins/obligations, or charging a fresh plan
+/// (REFRESH-MGR-19FC-01).
+#[derive(Clone, Debug, Default)]
+struct BeginGuard {
+    publish_epoch: u64,
+    publish_was_undispatched: bool,
+    publish_prev_state: Option<PodMountState>,
+    stage_source: Option<(PodUid, String, u64)>,
+    stage_consumers: Vec<(PodUid, String, u64)>,
+    stage_was_dispatched: bool,
+    stage_had_pv: bool,
+    stage_mount_group_cap: bool,
 }
 
 struct Shared<B> {
@@ -571,12 +612,12 @@ fn is_slot_held(st: &State, key: &UniqueVolumeName, slot: &Slot) -> bool {
     }
 }
 
-/// Whether `op` is blocked by per-target holds (first setup, republish, or a
-/// first stage whose every desired consumer is held).
+/// Whether `op` is blocked by per-target holds (first setup, republish, stage,
+/// or stage verification whose every desired consumer is held).
 fn is_op_held(st: &State, key: &UniqueVolumeName, op: &Op) -> bool {
     match op {
         Op::Publish { pod, mount, .. } => st.is_target_held(pod, &mount.spec_name),
-        Op::Stage { verify: false, .. } => st.dsw.volume(key).is_some_and(|d| {
+        Op::Stage { .. } => st.dsw.volume(key).is_some_and(|d| {
             !d.pods.is_empty()
                 && d.pods
                     .iter()
@@ -633,6 +674,21 @@ enum Outcome {
     Staged(bool, Option<Root>, bool),
     /// A completed CSI publish and the root its target opens to.
     Published(Root),
+    /// Pre-dispatch cancellation after `begin()` when a hold, removal, newer
+    /// spec, or hold-then-release superseded the planned operation
+    /// (REFRESH-MGR-19FC-01).
+    Cancelled {
+        /// Whether a brand-new undispatched journal was absent or cleanly
+        /// rolled back without touching any prior publication or stage.
+        rolled_back: bool,
+        /// Whether `stage_pv` was already populated before `begin()` (never
+        /// clear an earlier PV identity on rollback).
+        stage_had_pv: bool,
+        /// Previous `ActualPodMount::state` before `begin()` so a cancelled
+        /// non-live republish never leaves an intact `Published` mount stuck
+        /// in `Publishing`.
+        publish_prev_state: Option<PodMountState>,
+    },
 }
 
 fn csi_identity(spec: &CsiVolumeSpec) -> CsiIdentity {
@@ -788,7 +844,10 @@ fn setup_op(
     }
     let mut staged = false;
     let mut mount_group = false;
-    if let VolumeSpec::Csi(c) = &*d.spec {
+    // REFRESH-MGR-19FC-02: derive CSI capabilities and stage spec from this
+    // current unheld mount (`dm.spec`), never from volume-wide `d.spec` which
+    // a held sibling may have overwritten with cached inputs.
+    if let VolumeSpec::Csi(c) = &*dm.spec {
         // Reconstructed volumes know `stage_required` from their journals
         // but always re-probe (`VOLUME_MOUNT_GROUP` may have changed).
         let caps = actual.and_then(|a| Some((a.stage_required?, a.mount_group?)));
@@ -806,7 +865,7 @@ fn setup_op(
             staged = true;
         }
     }
-    let is_csi = d.spec.as_csi().is_some();
+    let is_csi = dm.spec.as_csi().is_some();
     let have = actual.and_then(|a| a.pods.get(pod));
     let needs = match have {
         None => true,
@@ -843,7 +902,8 @@ fn setup_op(
     })
 }
 
-/// The `NodeStageVolume` of `d` (spec `c`) for every desired pod.
+/// The `NodeStageVolume` of `d` (spec `c`, always derived from an unheld mount)
+/// for every current unheld desired pod (REFRESH-MGR-19FC-02).
 fn stage_op(
     st: &State,
     d: &DesiredVolume,
@@ -851,20 +911,20 @@ fn stage_op(
     mount_group: bool,
     verify: bool,
 ) -> Op {
-    let consumers = if verify {
-        d.pods.keys().cloned().collect()
-    } else {
-        d.pods
-            .iter()
-            .filter(|(p, dm)| !st.is_target_held(p, &dm.spec_name))
-            .map(|(p, _)| p.clone())
-            .collect()
-    };
+    let consumers = d
+        .pods
+        .iter()
+        .filter(|(p, dm)| !st.is_target_held(p, &dm.spec_name))
+        .map(|(p, _)| p.clone())
+        .collect();
     Op::Stage {
         spec: c.clone(),
         consumers,
         mount_group: if mount_group {
-            d.pods.values().find_map(|m| m.fs_group)
+            d.pods
+                .iter()
+                .filter(|(p, dm)| !st.is_target_held(p, &dm.spec_name))
+                .find_map(|(_, m)| m.fs_group)
         } else {
             None
         },
@@ -872,11 +932,15 @@ fn stage_op(
     }
 }
 
-/// The stage verify of a staged volume ([`ActualVolume::stage_verify`]).
+/// The stage verify of a staged volume ([`ActualVolume::stage_verify`]),
+/// always derived from a current unheld CSI mount (REFRESH-MGR-19FC-01,
+/// REFRESH-MGR-19FC-02).
 fn verify_op(st: &State, d: &DesiredVolume, a: &ActualVolume) -> Option<Op> {
-    let VolumeSpec::Csi(c) = &*d.spec else {
-        return None;
-    };
+    let c = d.pods.iter().find_map(|(p, dm)| {
+        (!st.is_target_held(p, &dm.spec_name))
+            .then(|| dm.spec.as_csi())
+            .flatten()
+    })?;
     let staged = a.stage_verify
         && a.global == GlobalMountState::Staged
         && a.stage_required == Some(true)
@@ -1011,8 +1075,121 @@ fn may_release(st: &State, pod: &PodUid, reconstructed: bool) -> bool {
         || (st.population != Population::Pending && !st.partial.contains(pod))
 }
 
+fn capture_stage_guard(
+    st: &State,
+    key: &UniqueVolumeName,
+    spec: &CsiVolumeSpec,
+    consumers: &[PodUid],
+    v: &ActualVolume,
+) -> BeginGuard {
+    let mut guard = BeginGuard {
+        stage_was_dispatched: v.stage_dispatched,
+        stage_had_pv: !v.stage_pv.is_empty(),
+        stage_mount_group_cap: v.mount_group == Some(true),
+        ..BeginGuard::default()
+    };
+    if let Some(d) = st.dsw.volume(key) {
+        guard.stage_consumers = consumers
+            .iter()
+            .filter_map(|p| {
+                let dm = d.pods.get(p)?;
+                Some((
+                    p.clone(),
+                    dm.spec_name.clone(),
+                    st.target_epoch_of(p, &dm.spec_name),
+                ))
+            })
+            .collect();
+        guard.stage_source = d.pods.iter().find_map(|(p, dm)| {
+            (consumers.contains(p)
+                && !st.is_target_held(p, &dm.spec_name)
+                && dm.spec.as_csi() == Some(spec))
+            .then(|| {
+                (
+                    p.clone(),
+                    dm.spec_name.clone(),
+                    st.target_epoch_of(p, &dm.spec_name),
+                )
+            })
+        });
+    }
+    guard
+}
+
+fn capture_publish_guard(
+    epoch: u64,
+    spec: &VolumeSpec,
+    existing: Option<&ActualPodMount>,
+) -> BeginGuard {
+    BeginGuard {
+        publish_epoch: epoch,
+        publish_prev_state: existing.map(|m| m.state),
+        publish_was_undispatched: existing.map_or(spec.as_csi().is_some(), |m| {
+            m.undispatched
+                && !m.reconstructed
+                && !m.completed_once
+                && m.root.is_none()
+                && m.applied.is_none()
+                && !m.lost
+        }),
+        ..BeginGuard::default()
+    }
+}
+
+fn begin_stage(
+    st: &mut State,
+    key: &UniqueVolumeName,
+    spec: &CsiVolumeSpec,
+    consumers: &[PodUid],
+    verify: bool,
+) -> BeginGuard {
+    // rc17 audit2 r10 (D), RC16FC-05-R9-09: the requested verified PV is the
+    // stage's before anything is dispatched, an older known one kept; a failed
+    // or refused stage still tears down (or refuses to) as this PV's.
+    let holds_empty = st.holds.is_empty();
+    st.asw
+        .entry(key, VolumePlugin::Csi, Some(csi_identity(spec)));
+    let guard = st.asw.volume(key).map_or_else(BeginGuard::default, |v| {
+        capture_stage_guard(st, key, spec, consumers, v)
+    });
+    let v = st
+        .asw
+        .entry(key, VolumePlugin::Csi, Some(csi_identity(spec)));
+    // A stage verify keeps the stage `Staged`: siblings keep publishing through it.
+    if !verify {
+        v.global = GlobalMountState::Staging;
+    }
+    let had_stage_pv = !v.stage_pv.is_empty();
+    let spec_pv = spec.pv_name.as_deref().unwrap_or("");
+    let spec_uid = spec.pv_uid.as_deref().unwrap_or("");
+    let can_seed = v.foreign.is_none()
+        && !v.stage_uid_conflict
+        && !(v.reconstructed && v.stage_dispatched)
+        && (!v.reconstructed
+            || check_absent_stage_publications_compat(
+                holds_empty,
+                v,
+                Path::new(""),
+                spec_pv,
+                spec_uid,
+            )
+            .is_ok());
+    if can_seed && !had_stage_pv {
+        if let Some(pv) = spec.pv_name.as_ref().filter(|p| !p.is_empty()) {
+            v.stage_pv.clone_from(pv);
+        }
+    }
+    if can_seed && !had_stage_pv && v.stage_pv_uid.is_empty() {
+        if let Some(uid) = spec.pv_uid.as_ref().filter(|u| !u.is_empty()) {
+            v.stage_pv_uid.clone_from(uid);
+        }
+    }
+    guard
+}
+
 /// Marks the transitional ASW state for `op`.
-fn begin(st: &mut State, key: &UniqueVolumeName, op: &Op) {
+fn begin(st: &mut State, key: &UniqueVolumeName, op: &Op) -> BeginGuard {
+    let mut guard = BeginGuard::default();
     if !matches!(op, Op::Unstage { .. } | Op::Capabilities { .. }) {
         invalidate_inventory(st, key);
     }
@@ -1027,45 +1204,13 @@ fn begin(st: &mut State, key: &UniqueVolumeName, op: &Op) {
     }
     match op {
         Op::Capabilities { .. } | Op::Restore { .. } => {}
-        Op::Stage { spec, verify, .. } => {
-            // rc17 audit2 r10 (D), RC16FC-05-R9-09: the requested verified
-            // PV is the stage's before anything is dispatched, an older
-            // known one kept; a failed or refused stage still tears down
-            // (or refuses to) as this PV's.
-            let holds_empty = st.holds.is_empty();
-            let v = st
-                .asw
-                .entry(key, VolumePlugin::Csi, Some(csi_identity(spec)));
-            // A stage verify keeps the stage `Staged`: siblings keep
-            // publishing through it.
-            if !*verify {
-                v.global = GlobalMountState::Staging;
-            }
-            let had_stage_pv = !v.stage_pv.is_empty();
-            let spec_pv = spec.pv_name.as_deref().unwrap_or("");
-            let spec_uid = spec.pv_uid.as_deref().unwrap_or("");
-            let can_seed = v.foreign.is_none()
-                && !v.stage_uid_conflict
-                && !(v.reconstructed && v.stage_dispatched)
-                && (!v.reconstructed
-                    || check_absent_stage_publications_compat(
-                        holds_empty,
-                        v,
-                        Path::new(""),
-                        spec_pv,
-                        spec_uid,
-                    )
-                    .is_ok());
-            if can_seed && !had_stage_pv {
-                if let Some(pv) = spec.pv_name.as_ref().filter(|p| !p.is_empty()) {
-                    v.stage_pv.clone_from(pv);
-                }
-            }
-            if can_seed && !had_stage_pv && v.stage_pv_uid.is_empty() {
-                if let Some(uid) = spec.pv_uid.as_ref().filter(|u| !u.is_empty()) {
-                    v.stage_pv_uid.clone_from(uid);
-                }
-            }
+        Op::Stage {
+            spec,
+            consumers,
+            verify,
+            ..
+        } => {
+            guard = begin_stage(st, key, spec, consumers, *verify);
         }
         Op::Unstage { .. } => {
             if let Some(v) = st.asw.volume_mut(key) {
@@ -1075,10 +1220,12 @@ fn begin(st: &mut State, key: &UniqueVolumeName, op: &Op) {
         Op::Publish {
             pod, mount, live, ..
         } => {
+            let epoch = st.target_epoch_of(pod, &mount.spec_name);
             let spec = &mount.spec;
             let v = st
                 .asw
                 .entry(key, spec.plugin(), spec.as_csi().map(csi_identity));
+            guard = capture_publish_guard(epoch, spec, v.pods.get(pod));
             let m = v.pods.entry(pod.clone()).or_insert_with(|| ActualPodMount {
                 journal_pv: spec.as_csi().map(|c| c.pv_name.clone().unwrap_or_default()),
                 journal_pv_uid: spec.as_csi().map(|c| c.pv_uid.clone().unwrap_or_default()),
@@ -1138,11 +1285,13 @@ fn begin(st: &mut State, key: &UniqueVolumeName, op: &Op) {
             }
         }
     }
+    guard
 }
 
 /// Records the outcome of `op`.
 fn complete(st: &mut State, key: &UniqueVolumeName, op: &Op, result: &Result<Outcome>) {
-    if result.is_ok() && matches!(op, Op::Stage { .. } | Op::Unstage { .. }) {
+    let cancelled = matches!(result, Ok(Outcome::Cancelled { .. }));
+    if !cancelled && result.is_ok() && matches!(op, Op::Stage { .. } | Op::Unstage { .. }) {
         st.unstaging.remove(key);
     }
     let holds_empty = st.holds.is_empty();
@@ -1151,6 +1300,9 @@ fn complete(st: &mut State, key: &UniqueVolumeName, op: &Op, result: &Result<Out
         return;
     };
     complete_volume(v, op, result, holds_empty);
+    if cancelled {
+        return;
+    }
     record_result(v, op, result);
     if let (Op::Publish { pod, mount, .. }, Ok(_)) = (op, result) {
         if let Some(digest) = mount.payload_digest {
@@ -1168,7 +1320,16 @@ fn complete_entry(st: &mut State, key: &UniqueVolumeName, op: &Op, result: &Resu
         let identity = st
             .dsw
             .volume(key)
-            .and_then(|d| d.spec.as_csi().map(csi_identity))
+            .and_then(|d| {
+                d.pods
+                    .iter()
+                    .find_map(|(p, dm)| {
+                        (!st.is_target_held(p, &dm.spec_name))
+                            .then(|| dm.spec.as_csi().map(csi_identity))
+                            .flatten()
+                    })
+                    .or_else(|| d.spec.as_csi().map(csi_identity))
+            })
             .unwrap_or_else(|| CsiIdentity {
                 driver: driver.clone(),
                 volume_handle: String::new(),
@@ -1219,8 +1380,62 @@ fn complete_stage_identity(
     }
 }
 
+/// Applies a pre-dispatch cancellation after `begin()` (REFRESH-MGR-19FC-01)
+/// without marking a driver call, losing prior pins/obligations, or clobbering
+/// newer intents.
+fn complete_cancelled(
+    v: &mut ActualVolume,
+    op: &Op,
+    rolled_back: bool,
+    stage_had_pv: bool,
+    publish_prev_state: Option<PodMountState>,
+) {
+    match op {
+        Op::Stage { verify: false, .. } if rolled_back && !v.stage_dispatched => {
+            v.global = GlobalMountState::NotStaged;
+            v.intent_leftover = true;
+            if !stage_had_pv && !v.has_publications() {
+                v.stage_pv.clear();
+                v.stage_pv_uid.clear();
+                v.stage_pv_uid_durable = false;
+            }
+        }
+        Op::Publish { pod, .. } => {
+            if rolled_back
+                && v.pods.get(pod).is_some_and(|m| {
+                    !m.reconstructed
+                        && !m.completed_once
+                        && m.root.is_none()
+                        && m.applied.is_none()
+                        && !m.lost
+                })
+            {
+                v.pods.remove(pod);
+            } else if let Some(m) = v.pods.get_mut(pod) {
+                m.refreshing = false;
+                if !m.lost
+                    && m.state == PodMountState::Publishing
+                    && publish_prev_state == Some(PodMountState::Published)
+                {
+                    m.state = PodMountState::Published;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Applies an outcome to its volume's actual state.
 fn complete_volume(v: &mut ActualVolume, op: &Op, result: &Result<Outcome>, holds_empty: bool) {
+    if let Ok(Outcome::Cancelled {
+        rolled_back,
+        stage_had_pv,
+        publish_prev_state,
+    }) = result
+    {
+        complete_cancelled(v, op, *rolled_back, *stage_had_pv, *publish_prev_state);
+        return;
+    }
     match (op, result) {
         // Confirmed loss: re-staged as a first stage.
         (Op::Stage { verify: true, .. }, Ok(Outcome::StageLost)) => demote_stage(v),
@@ -1833,15 +2048,15 @@ async fn run_actor<B: VolumeBackend>(
                     (Some(Step::Refresh(op, turn)), None)
                 }
                 Plan::Run(op, turn) => {
-                    begin(&mut st, &key, &op);
+                    let guard = begin(&mut st, &key, &op);
                     if excludes_expansion(&op) {
                         st.exclusive.insert(key.clone());
                     }
-                    (Some(Step::Begun(op, turn, None)), None)
+                    (Some(Step::Begun(op, turn, None, Box::new(guard))), None)
                 }
             }
         };
-        let (op, turn, fresh) = match step {
+        let (op, turn, fresh, guard) = match step {
             None => {
                 match wake {
                     Some(at) => drop(tokio::time::timeout_at(at, notify.notified()).await),
@@ -1849,7 +2064,7 @@ async fn run_actor<B: VolumeBackend>(
                 }
                 continue;
             }
-            Some(Step::Begun(op, turn, fresh)) => (*op, turn, fresh.map(|f| *f)),
+            Some(Step::Begun(op, turn, fresh, guard)) => (*op, turn, fresh.map(|f| *f), *guard),
             Some(Step::Refresh(op, turn)) => match observe_first(&shared, &key, &op, &turn).await {
                 // Local evidence first (rc17 audit2 r7 R1): a loss or an
                 // unreadable root is acted on before any API preflight.
@@ -1858,7 +2073,9 @@ async fn run_actor<B: VolumeBackend>(
                     continue;
                 }
                 Before::Proceed => match preflight(&shared, &key, *op, turn).await {
-                    Preflight::Begun(op, turn, fresh) => (*op, turn, fresh.map(|f| *f)),
+                    Preflight::Begun(op, turn, fresh, guard) => {
+                        (*op, turn, fresh.map(|f| *f), *guard)
+                    }
                     // Held (its own slot backs off) or moved: plan again.
                     Preflight::Replan => {
                         shared.bump();
@@ -1868,7 +2085,7 @@ async fn run_actor<B: VolumeBackend>(
             },
         };
         shared.bump();
-        let result = execute(&shared, &key, &op, fresh.as_ref()).await;
+        let result = execute(&shared, &key, &op, fresh.as_ref(), &guard).await;
         {
             let mut st = shared.lock();
             complete(&mut st, &key, &op, &result);
@@ -1884,24 +2101,30 @@ async fn run_actor<B: VolumeBackend>(
             if result.is_ok() && matches!(op, Op::Unstage { .. }) {
                 st.expanded.remove(&key);
             }
-            let (slot, unpublish) = charge(&op, &turn);
-            shared.record_slot(&mut st, &key, &slot, unpublish, result.is_ok());
-            if result.is_ok() && slot == Slot::Verify {
-                // A verified stage is not re-verified for a while, however
-                // often a target-specific refusal repeats.
-                st.backoff.insert(
-                    (key.clone(), Slot::Verify),
-                    SlotBackoff {
-                        unpublish: false,
-                        failures: 0,
-                        until: Instant::now() + shared.config.max_target_backoff.saturating_mul(6),
-                        granted: false,
-                        waiting_report: false,
-                    },
-                );
-            }
-            if ends_turn(&op) {
-                st.cursor.insert(key.clone(), turn);
+            // Pre-dispatch cancellation never charges backoff, verify cooldown,
+            // or the round-robin cursor so a fresh v2 intent runs immediately
+            // (REFRESH-MGR-19FC-01).
+            if !matches!(result, Ok(Outcome::Cancelled { .. })) {
+                let (slot, unpublish) = charge(&op, &turn);
+                shared.record_slot(&mut st, &key, &slot, unpublish, result.is_ok());
+                if result.is_ok() && slot == Slot::Verify {
+                    // A verified stage is not re-verified for a while, however
+                    // often a target-specific refusal repeats.
+                    st.backoff.insert(
+                        (key.clone(), Slot::Verify),
+                        SlotBackoff {
+                            unpublish: false,
+                            failures: 0,
+                            until: Instant::now()
+                                + shared.config.max_target_backoff.saturating_mul(6),
+                            granted: false,
+                            waiting_report: false,
+                        },
+                    );
+                }
+                if ends_turn(&op) {
+                    st.cursor.insert(key.clone(), turn);
+                }
             }
         }
         shared.bump();
@@ -2417,7 +2640,16 @@ fn adopt_unrecorded<B>(shared: &Shared<B>, st: &mut State, key: &UniqueVolumeNam
     let Some(csi) = st
         .dsw
         .volume(key)
-        .and_then(|d| d.spec.as_csi())
+        .and_then(|d| {
+            d.pods
+                .iter()
+                .find_map(|(p, dm)| {
+                    (!st.is_target_held(p, &dm.spec_name))
+                        .then(|| dm.spec.as_csi())
+                        .flatten()
+                })
+                .or_else(|| d.spec.as_csi())
+        })
         .filter(|c| !c.ephemeral && c.pv_name.is_some())
     else {
         return;
@@ -2518,8 +2750,8 @@ fn drop_stale_backoff(st: &mut State, key: &UniqueVolumeName) {
 /// What the actor's planning step hands on.
 enum Step {
     /// [`begin`] already ran under the planning lock (with the refreshed
-    /// CSI spec, if any), in the turn of the slot.
-    Begun(Box<Op>, Slot, Option<Box<CsiVolumeSpec>>),
+    /// CSI spec, if any, and its [`BeginGuard`]), in the turn of the slot.
+    Begun(Box<Op>, Slot, Option<Box<CsiVolumeSpec>>, Box<BeginGuard>),
     /// A CSI stage / publish whose spec is re-derived first ([`preflight`]).
     Refresh(Box<Op>, Slot),
 }
@@ -2529,10 +2761,37 @@ enum Preflight {
     /// RPCs use instead of the planned one (kept out of the actual state:
     /// `applied` records the desired spec, and a refreshed spec may carry
     /// secrets).
-    Begun(Box<Op>, Slot, Option<Box<CsiVolumeSpec>>),
+    Begun(Box<Op>, Slot, Option<Box<CsiVolumeSpec>>, Box<BeginGuard>),
     /// The backend held the operation (its slot backs off, its turn ends)
     /// or the state moved while the backend was asked: plan again.
     Replan,
+}
+
+/// Target epochs participating in `op`, captured before async `preflight` and
+/// rechecked before `begin()` so a hold-then-release with identical spec forces
+/// a fresh preflight (REFRESH-MGR-19FC-01).
+fn op_epochs(st: &State, key: &UniqueVolumeName, op: &Op) -> Vec<(PodUid, String, u64)> {
+    match op {
+        Op::Publish { pod, mount, .. } => vec![(
+            pod.clone(),
+            mount.spec_name.clone(),
+            st.target_epoch_of(pod, &mount.spec_name),
+        )],
+        Op::Stage { consumers, .. } => st.dsw.volume(key).map_or_else(Vec::new, |d| {
+            consumers
+                .iter()
+                .filter_map(|p| {
+                    let dm = d.pods.get(p)?;
+                    Some((
+                        p.clone(),
+                        dm.spec_name.clone(),
+                        st.target_epoch_of(p, &dm.spec_name),
+                    ))
+                })
+                .collect()
+        }),
+        _ => Vec::new(),
+    }
 }
 
 /// The [`VolumeBackend::refresh_spec`] request of a CSI stage / publish
@@ -2638,9 +2897,13 @@ async fn preflight<B: VolumeBackend>(
             ..
         }
     );
-    let (reported, held) = {
+    let (reported, held, epochs_before) = {
         let st = shared.lock();
-        (st.reported.contains(key), is_op_held(&st, key, &op))
+        (
+            st.reported.contains(key),
+            is_op_held(&st, key, &op),
+            op_epochs(&st, key, &op),
+        )
     };
     if held {
         return Preflight::Replan;
@@ -2700,6 +2963,7 @@ async fn preflight<B: VolumeBackend>(
             Ok(r) => match plan(&st, key, Instant::now(), Some(&turn)) {
                 Plan::Run(again, _)
                     if same_op(&op, &again)
+                        && op_epochs(&st, key, &again) == epochs_before
                         && !st.expanding.contains(key)
                         && !st.conserving.contains(key) =>
                 {
@@ -2719,9 +2983,14 @@ async fn preflight<B: VolumeBackend>(
                         }
                         Some(Preflight::Replan)
                     } else {
-                        begin(&mut st, key, &op);
+                        let guard = begin(&mut st, key, &op);
                         st.exclusive.insert(key.clone());
-                        Some(Preflight::Begun(Box::new(op), turn, r.map(Box::new)))
+                        Some(Preflight::Begun(
+                            Box::new(op),
+                            turn,
+                            r.map(Box::new),
+                            Box::new(guard),
+                        ))
                     }
                 }
                 _ => Some(Preflight::Replan),
@@ -2771,6 +3040,7 @@ async fn execute<B: VolumeBackend>(
     key: &UniqueVolumeName,
     op: &Op,
     fresh: Option<&CsiVolumeSpec>,
+    guard: &BeginGuard,
 ) -> Result<Outcome> {
     match op {
         Op::Capabilities { driver } => shared
@@ -2793,9 +3063,16 @@ async fn execute<B: VolumeBackend>(
             {
                 return Ok(Outcome::StageLost);
             }
-            stage(shared, key, fresh.unwrap_or(spec), *mount_group)
-                .await
-                .map(|(mounted, root, uid_durable)| Outcome::Staged(mounted, root, uid_durable))
+            stage(
+                shared,
+                key,
+                spec,
+                fresh.unwrap_or(spec),
+                *mount_group,
+                *verify,
+                guard,
+            )
+            .await
         }
         Op::Unstage { csi } => unstage(shared, csi).await,
         Op::Publish {
@@ -2813,9 +3090,7 @@ async fn execute<B: VolumeBackend>(
                     live: *live,
                     completed_once: *completed_once,
                 };
-                publish_csi(shared, key, pod, fresh.unwrap_or(c), mount, how)
-                    .await
-                    .map(Outcome::Published)
+                publish_csi(shared, key, pod, fresh.unwrap_or(c), mount, how, guard).await
             }
             _ => {
                 let s = Arc::clone(shared);
@@ -3066,7 +3341,7 @@ async fn prepare_stage_record<B: VolumeBackend>(
     spec: &CsiVolumeSpec,
     dir: &Path,
     proven: bool,
-) -> Result<()> {
+) -> Result<Option<fsops::NewIntent>> {
     let s = Arc::clone(shared);
     let mut journal = shared.global_journal(spec);
     journal.stage_mount_required |= proven;
@@ -3120,7 +3395,7 @@ async fn prepare_stage_record<B: VolumeBackend>(
                 st.holds.is_empty() || !st.asw.volume(&key).is_some_and(|v| v.reconstructed),
             )
         };
-        fsops::prepare_stage(
+        let created = fsops::prepare_stage(
             &s.root,
             &s.paths,
             &s.durable,
@@ -3151,17 +3426,105 @@ async fn prepare_stage_record<B: VolumeBackend>(
             &journal.driver_name,
             &journal.volume_handle,
             false,
-        )
+        )?;
+        Ok(created)
     })
     .await
+}
+
+/// Synchronously rechecks under `st` lock (with zero intervening `.await`
+/// before `NodeStageVolume`) that the stage's selected unheld source mount,
+/// unheld consumer set, and unheld `mount_group` chosen at `begin()` are still
+/// current (REFRESH-MGR-19FC-01, REFRESH-MGR-19FC-02).
+fn stage_dispatch_still_current(
+    st: &State,
+    key: &UniqueVolumeName,
+    planned_spec: &CsiVolumeSpec,
+    planned_mount_group: Option<u32>,
+    guard: &BeginGuard,
+) -> bool {
+    let Some(d) = st.dsw.volume(key) else {
+        return false;
+    };
+    let Some((src_pod, src_name, src_epoch)) = &guard.stage_source else {
+        return false;
+    };
+    let Some(src_dm) = d.pods.get(src_pod) else {
+        return false;
+    };
+    if src_dm.spec_name != *src_name
+        || st.is_target_held(src_pod, &src_dm.spec_name)
+        || st.target_epoch_of(src_pod, &src_dm.spec_name) != *src_epoch
+        || src_dm.spec.as_csi() != Some(planned_spec)
+    {
+        return false;
+    }
+    if guard.stage_consumers.is_empty() {
+        return false;
+    }
+    for (p, name, epoch) in &guard.stage_consumers {
+        let Some(dm) = d.pods.get(p) else {
+            return false;
+        };
+        if dm.spec_name != *name
+            || st.is_target_held(p, &dm.spec_name)
+            || st.target_epoch_of(p, &dm.spec_name) != *epoch
+        {
+            return false;
+        }
+    }
+    let current_mount_group = if guard.stage_mount_group_cap {
+        d.pods
+            .iter()
+            .filter(|(p, dm)| !st.is_target_held(p, &dm.spec_name))
+            .find_map(|(_, m)| m.fs_group)
+    } else {
+        None
+    };
+    current_mount_group == planned_mount_group
+}
+
+/// Rolls back a brand-new undispatched `Pending` stage journal on pre-dispatch
+/// cancellation so no phantom `Staging` state or stale journal remains
+/// (REFRESH-MGR-19FC-01). Never touches a prior dispatched or mounted stage.
+async fn rollback_cancelled_stage<B: VolumeBackend>(
+    shared: &Arc<Shared<B>>,
+    spec: &CsiVolumeSpec,
+    dir: &Path,
+    staging: &Path,
+    created: Option<fsops::NewIntent>,
+) -> bool {
+    let Some(intent) = created else {
+        return false;
+    };
+    let s = Arc::clone(shared);
+    let dir = dir.to_path_buf();
+    let staging = staging.to_path_buf();
+    let driver = spec.driver.clone();
+    let handle = spec.volume_handle.clone();
+    blocking(move || -> Result<bool> {
+        if s.snapshot_mounts()?.is_mount_point(&staging) {
+            return Ok(false);
+        }
+        if !intent.discard(&dir, crate::paths::CSI_GLOBAL_MOUNT_DIR)? {
+            return Ok(false);
+        }
+        rollback_empty_stage_dir(&s, None, &dir, &driver, &handle);
+        Ok(true)
+    })
+    .await
+    .unwrap_or(false)
 }
 
 async fn stage<B: VolumeBackend>(
     shared: &Arc<Shared<B>>,
     key: &UniqueVolumeName,
+    planned_spec: &CsiVolumeSpec,
     spec: &CsiVolumeSpec,
     mount_group: Option<u32>,
-) -> Result<(bool, Option<Root>, bool)> {
+    verify: bool,
+    guard: &BeginGuard,
+) -> Result<Outcome> {
     let staging = shared
         .paths
         .csi_staging_path(&spec.driver, &spec.volume_handle);
@@ -3173,8 +3536,15 @@ async fn stage<B: VolumeBackend>(
     // volume is staged only once a node status update reporting it in use
     // succeeded. Its `VolumeAttachment` was re-checked attached by the
     // backend's refresh right before this (the spec's publish context).
-    {
+    let (proven, rejected, absent_reconstructed) = {
         let mut st = shared.lock();
+        if !stage_dispatch_still_current(&st, key, planned_spec, mount_group, guard) {
+            return Ok(Outcome::Cancelled {
+                rolled_back: !verify && !guard.stage_was_dispatched,
+                stage_had_pv: guard.stage_had_pv,
+                publish_prev_state: None,
+            });
+        }
         if let Some(v) = st.asw.volume_mut(key) {
             if spec.attachable.is_some() {
                 v.attachable = spec.attachable;
@@ -3183,20 +3553,15 @@ async fn stage<B: VolumeBackend>(
         if spec.attachable == Some(true) && !st.reported.contains(key) {
             return Err(not_reported(key).before_dispatch());
         }
-    }
-    let (proven, rejected, absent_reconstructed) =
-        shared
-            .lock()
-            .asw
-            .volume(key)
-            .map_or((false, None, false), |v| {
-                (
-                    v.mount_proven,
-                    v.foreign_root,
-                    v.reconstructed && !v.stage_dispatched,
-                )
-            });
-    prepare_stage_record(shared, spec, &dir, proven).await?;
+        st.asw.volume(key).map_or((false, None, false), |v| {
+            (
+                v.mount_proven,
+                v.foreign_root,
+                v.reconstructed && !v.stage_dispatched,
+            )
+        })
+    };
+    let created = prepare_stage_record(shared, spec, &dir, proven).await?;
     let req = NodeStageVolumeRequest {
         volume_id: spec.volume_handle.clone(),
         publish_context: spec.publish_context.clone(),
@@ -3206,6 +3571,23 @@ async fn stage<B: VolumeBackend>(
         volume_context: spec.volume_attributes.clone(),
     };
     let secret_bearing = !req.secrets.is_empty();
+    // REFRESH-MGR-19FC-01: recheck selected unheld mounts and spec
+    // synchronously immediately before dispatch, with zero intervening `.await`.
+    let current = {
+        let st = shared.lock();
+        stage_dispatch_still_current(&st, key, planned_spec, mount_group, guard)
+    };
+    if !current {
+        let rolled_back = !verify
+            && !proven
+            && !guard.stage_was_dispatched
+            && rollback_cancelled_stage(shared, spec, &dir, &staging, created).await;
+        return Ok(Outcome::Cancelled {
+            rolled_back,
+            stage_had_pv: guard.stage_had_pv,
+            publish_prev_state: None,
+        });
+    }
     shared
         .backend
         .node_stage_volume(&spec.driver, req)
@@ -3220,7 +3602,7 @@ async fn stage<B: VolumeBackend>(
         spec.pv_uid.as_deref().unwrap_or(""),
     );
     let s = Arc::clone(shared);
-    blocking(move || {
+    let (mounted, root, uid_durable) = blocking(move || {
         let mounted = s.snapshot_mounts()?.is_mount_point(&staging);
         let root = if mounted {
             Some(capture_stage(&s, &dir, &staging, &want)?)
@@ -3265,7 +3647,8 @@ async fn stage<B: VolumeBackend>(
         )?;
         Ok((mounted, root, uid_durable))
     })
-    .await
+    .await?;
+    Ok(Outcome::Staged(mounted, root, uid_durable))
 }
 
 fn capture_stage<B: VolumeBackend>(
@@ -4886,7 +5269,7 @@ async fn prepare_publish_journal<B: VolumeBackend>(
     at: &PublishJournalTarget<'_>,
     fresh: VolData,
     live: bool,
-) -> Result<bool> {
+) -> Result<(bool, Option<fsops::NewIntent>)> {
     if live {
         let s = Arc::clone(shared);
         let dir = at.dir.to_path_buf();
@@ -4900,7 +5283,7 @@ async fn prepare_publish_journal<B: VolumeBackend>(
                 at.spec.pv_uid.as_deref().unwrap_or(""),
             );
         }
-        return Ok(false);
+        return Ok((false, None));
     }
     // The `pending` journal of a first setup is durable before its
     // `NodePublishVolume`: it is what attributes the stage to the pod
@@ -5069,6 +5452,61 @@ async fn check_stage_record<B: VolumeBackend>(
     .await
 }
 
+/// Synchronously rechecks under `st` lock (with zero intervening `.await`
+/// before `NodePublishVolume`) that the exact unheld desired mount chosen at
+/// `begin()` is still current (REFRESH-MGR-19FC-01).
+fn publish_dispatch_still_current(
+    st: &State,
+    key: &UniqueVolumeName,
+    pod: &PodUid,
+    mount: &DesiredMount,
+    guard: &BeginGuard,
+) -> bool {
+    let Some(current) = st.dsw.volume(key).and_then(|d| d.pods.get(pod)) else {
+        return false;
+    };
+    !st.is_target_held(pod, &current.spec_name)
+        && current == mount
+        && st.target_epoch_of(pod, &current.spec_name) == guard.publish_epoch
+}
+
+/// Rolls back a brand-new undispatched `Pending` pod journal on pre-dispatch
+/// cancellation without ever touching a prior publication or mounted target
+/// (REFRESH-MGR-19FC-01).
+async fn rollback_cancelled_publish<B: VolumeBackend>(
+    shared: &Arc<Shared<B>>,
+    dir: &Path,
+    target: &Path,
+    created: Option<fsops::NewIntent>,
+) -> bool {
+    let Some(intent) = created else {
+        return false;
+    };
+    let s = Arc::clone(shared);
+    let dir = dir.to_path_buf();
+    let target = target.to_path_buf();
+    blocking(move || -> Result<bool> {
+        if s.snapshot_mounts()?.is_mount_point(&target) || fsops::is_symlink(&target) {
+            return Ok(false);
+        }
+        if !intent.discard(&dir, CSI_MOUNT_DIR)? {
+            return Ok(false);
+        }
+        drop(remove_empty_layout(&dir, CSI_MOUNT_DIR, true));
+        Ok(true)
+    })
+    .await
+    .unwrap_or(false)
+}
+
+fn cancelled_publish(rolled_back: bool, guard: &BeginGuard) -> Outcome {
+    Outcome::Cancelled {
+        rolled_back,
+        stage_had_pv: false,
+        publish_prev_state: guard.publish_prev_state,
+    }
+}
+
 async fn publish_csi<B: VolumeBackend>(
     shared: &Arc<Shared<B>>,
     key: &UniqueVolumeName,
@@ -5076,7 +5514,8 @@ async fn publish_csi<B: VolumeBackend>(
     spec: &CsiVolumeSpec,
     mount: &DesiredMount,
     how: PublishHow,
-) -> Result<Root> {
+    guard: &BeginGuard,
+) -> Result<Outcome> {
     let target = shared.paths.csi_publish_target(pod, &mount.dir_name);
     let dir = shared
         .paths
@@ -5099,6 +5538,14 @@ async fn publish_csi<B: VolumeBackend>(
         // Check stage identity before creating or mutating any pod journal on disk.
         check_stage_record(shared, spec, false, live).await?;
     }
+    // Avoid writing a new journal if the target was already held, removed, or
+    // superseded during `settle_live` / `check_stage_record`.
+    if !publish_dispatch_still_current(&shared.lock(), key, pod, mount, guard) {
+        return Ok(cancelled_publish(
+            !live && guard.publish_was_undispatched,
+            guard,
+        ));
+    }
     let fresh = pending_journal(
         &shared.config.node_name,
         pod,
@@ -5108,7 +5555,7 @@ async fn publish_csi<B: VolumeBackend>(
         owed,
         how.completed_once,
     );
-    let prepared_before = prepare_publish_journal(
+    let (prepared_before, created) = prepare_publish_journal(
         shared,
         &PublishJournalTarget {
             key,
@@ -5150,6 +5597,14 @@ async fn publish_csi<B: VolumeBackend>(
         // every API preflight and the durable setup.
         stage_gate(shared, key, None).await?;
     }
+    // REFRESH-MGR-19FC-01: recheck selected unheld desired mount and spec
+    // synchronously immediately before dispatch, with zero intervening `.await`.
+    let current = publish_dispatch_still_current(&shared.lock(), key, pod, mount, guard);
+    if !current {
+        let rolled_back = guard.publish_was_undispatched
+            && rollback_cancelled_publish(shared, &dir, &target, created).await;
+        return Ok(cancelled_publish(rolled_back, guard));
+    }
     shared
         .backend
         .node_publish_volume(&spec.driver, req)
@@ -5181,7 +5636,7 @@ async fn publish_csi<B: VolumeBackend>(
         );
         blocking(move || promote_live_record(&dir, &want, s.paths.root(), &s.durable)).await?;
         // Content refresh only: never an ownership change of a volume in use.
-        return Ok(root);
+        return Ok(Outcome::Published(root));
     }
     let first = FirstSetup {
         key,
@@ -5192,7 +5647,7 @@ async fn publish_csi<B: VolumeBackend>(
         root: &root,
     };
     finish_first_setup(shared, spec, first, dir, fd).await?;
-    Ok(root)
+    Ok(Outcome::Published(root))
 }
 
 /// The root a target opens to right after its `NodePublishVolume`, and the
@@ -6468,6 +6923,15 @@ impl<B: VolumeBackend> VolumeManager<B> {
         }
         let mut touched = st.dsw.add_pod(pod)?;
         supersede_in_flight_pod(&mut st, &pod.uid);
+        let desired_names: BTreeSet<&str> = pod.volumes.iter().map(|v| v.name.as_str()).collect();
+        st.target_epoch
+            .retain(|(p, name), _| p != &pod.uid || desired_names.contains(name.as_str()));
+        for v in &pod.volumes {
+            st.bump_target_epoch(&pod.uid, &v.name);
+        }
+        for name in held {
+            st.bump_target_epoch(&pod.uid, name);
+        }
         if held.is_empty() {
             st.held_targets.remove(&pod.uid);
         } else {
@@ -6577,6 +7041,12 @@ impl<B: VolumeBackend> VolumeManager<B> {
         let first = !st.dsw.has_pod(&pod.uid);
         let touched = st.dsw.add_merged_pod(&merged, &retained)?;
         supersede_in_flight_pod(&mut st, &pod.uid);
+        for v in &pod.volumes {
+            st.bump_target_epoch(&pod.uid, &v.name);
+        }
+        for name in held {
+            st.bump_target_epoch(&pod.uid, name);
+        }
         {
             let entry = st.held_targets.entry(pod.uid.clone()).or_default();
             for v in &pod.volumes {
@@ -6621,6 +7091,9 @@ impl<B: VolumeBackend> VolumeManager<B> {
         let mut st = self.shared.lock();
         if st.closed {
             return;
+        }
+        for name in held {
+            st.bump_target_epoch(pod, name);
         }
         st.held_targets
             .entry(pod.clone())
@@ -6846,6 +7319,7 @@ impl<B: VolumeBackend> VolumeManager<B> {
         let keys = st.dsw.remove_pod(pod);
         st.partial.remove(pod);
         st.held_targets.remove(pod);
+        st.remove_pod_epochs(pod);
         // Also wake actors of reconstructed volumes the pod never re-added.
         let extra: Vec<UniqueVolumeName> = st
             .asw
@@ -7454,9 +7928,14 @@ impl<B: VolumeBackend> VolumeManager<B> {
             .collect();
         for key in st.dsw.volume_keys() {
             let attachable = st.dsw.volume(key).is_some_and(|d| {
-                d.spec
-                    .as_csi()
-                    .is_some_and(|c| !c.ephemeral && c.attachable != Some(false))
+                d.pods.values().any(|dm| {
+                    dm.spec
+                        .as_csi()
+                        .is_some_and(|c| !c.ephemeral && c.attachable != Some(false))
+                }) || (d.pods.is_empty()
+                    && d.spec
+                        .as_csi()
+                        .is_some_and(|c| !c.ephemeral && c.attachable != Some(false)))
             });
             let unattachable = st
                 .asw
@@ -8807,7 +9286,8 @@ mod recovery_tests {
             false,
             || {},
         )
-        .unwrap();
+        .unwrap()
+        .expect("new intent for absent stage");
         let g3_now = VolData::load(&g3).unwrap().unwrap();
         assert_eq!(g3_now.state, JournalState::Pending);
         assert!(g3_now.pv_uid.is_empty());

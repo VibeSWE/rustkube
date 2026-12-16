@@ -76,6 +76,41 @@ pub(crate) fn cleanup_dir(
 
 // ------------------------------------------------------------------ CSI
 
+/// Proof that this attempt created the intent at an empty location.
+/// An existing record can describe an ambiguous earlier driver call, even
+/// when it is still pending and its fields match the requested publication.
+pub(crate) struct NewIntent(Box<VolData>);
+
+impl NewIntent {
+    fn new(mut journal: VolData) -> Self {
+        journal.format = crate::journal::RECORD_FORMAT;
+        Self(Box::new(journal))
+    }
+
+    /// Called on the blocking pool with the volume actor still exclusive.
+    /// Keep replaced journals and unexpected layouts for reconciliation.
+    pub(crate) fn discard(self, dir: &Path, leaf: &str) -> Result<bool> {
+        use crate::paths::{VOL_DATA_FILE, VOL_DATA_TMP_FILE};
+        if is_symlink(dir)
+            || !has_only_manager_layout(dir, &[leaf], &[VOL_DATA_FILE, VOL_DATA_TMP_FILE])?
+        {
+            return Ok(false);
+        }
+        let Some(current) = VolData::load(dir)? else {
+            return Ok(true);
+        };
+        if current != *self.0
+            || current.state != JournalState::Pending
+            || current.completed_once()
+            || current.mount_required()
+        {
+            return Ok(false);
+        }
+        std::fs::remove_file(dir.join(VOL_DATA_FILE))?;
+        Ok(true)
+    }
+}
+
 /// Creates the global dir + staging path and records the stage intent
 /// *before* `NodeStageVolume` (stage state only: no owners, rc17 audit2 r8
 /// S1). A `complete` record of the same volume is kept as it is (rewritten
@@ -95,14 +130,16 @@ pub(crate) fn prepare_stage(
     prior: Option<&VolData>,
     allow_uid_promote: bool,
     replaced: impl FnOnce(),
-) -> Result<()> {
+) -> Result<Option<NewIntent>> {
     let rel = paths.rel_csi_global_dir(&journal.driver_name, &journal.volume_handle);
     ensure_dir(
         root,
         &format!("{rel}/{}", crate::paths::CSI_GLOBAL_MOUNT_DIR),
     )?;
     let dir = paths.root().join(&rel);
-    let update = match VolData::load(&dir)? {
+    let previous = VolData::load(&dir)?;
+    let first = previous.is_none();
+    let update = match previous {
         Some(existing) => {
             check_record_identity(&dir, &existing, journal)?;
             if prior.is_some_and(|saved| saved != &existing) {
@@ -166,13 +203,14 @@ pub(crate) fn prepare_stage(
             Some(j)
         }
     };
-    if let Some(j) = update {
+    if let Some(j) = &update {
         j.write_renamed(&dir)?;
         // The previous intent is no longer the comparison point, even
         // when the mandatory ancestor sync or the driver fails next.
         replaced();
     }
-    dirs.sync_chain(&dir, paths.root())
+    dirs.sync_chain(&dir, paths.root())?;
+    Ok(update.filter(|_| first).map(NewIntent::new))
 }
 
 /// Whether `path` itself is a symlink (never followed).
@@ -319,7 +357,7 @@ pub(crate) fn prepare_publish(
     dir_name: &str,
     mut journal: VolData,
     target_live: bool,
-) -> Result<bool> {
+) -> Result<(bool, Option<NewIntent>)> {
     let rel = format!(
         "{}/{dir_name}",
         paths.rel_pod_plugin_dir(pod, VolumePlugin::Csi)
@@ -328,7 +366,9 @@ pub(crate) fn prepare_publish(
     let dir = paths.root().join(rel);
     // RC16FC-05-R10-11. A failed read cannot prove an earlier
     // completion. Preserve a pending journal and its ownership debt.
-    let before = match VolData::load(&dir)? {
+    let previous = VolData::load(&dir)?;
+    let first = previous.is_none() && !target_live;
+    let before = match previous {
         Some(j) => {
             check_record_identity(&dir, &j, &journal)?;
             if journal.pv_uid.is_empty() {
@@ -343,7 +383,10 @@ pub(crate) fn prepare_publish(
         journal.ownership_owed = false;
     }
     journal.store_durable(&dir, paths.root(), dirs)?;
-    Ok(journal.ever_completed)
+    Ok((
+        journal.ever_completed,
+        first.then(|| NewIntent::new(journal)),
+    ))
 }
 
 /// Applies `fsGroup` to a freshly published CSI target (drivers without
