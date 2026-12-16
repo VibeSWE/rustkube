@@ -41,7 +41,7 @@ def sample_results(*, cpu_model: str = "AMD EPYC 7763 64-Core Processor") -> dic
             "rustc_version": "rustc 1.100.1 (deadbeef 2026-12-01)",
             "rustc_verbose": "rustc 1.100.1\nhost: x86_64-unknown-linux-gnu",
             "cargo_version": "cargo 1.100.1",
-            "forge_version": "forge v0.2.1",
+            "forge_version": "forge v0.2.2",
             "forge_backend": "/home/runner/.forge/backend/librustc_codegen_forge.so",
             "forge_policy": "z",
             "cargo_release_profile": "release",
@@ -97,12 +97,36 @@ def sample_results(*, cpu_model: str = "AMD EPYC 7763 64-Core Processor") -> dic
                 "forge": {"wall_s": 54.8, "cpu_s": 172.3, "peak_rss_mib": 2380.0, "series": []},
             },
             "incremental_bin": {
-                "cargo": {"wall_s": 7.4, "cpu_s": 9.8, "peak_rss_mib": 1240.0, "series": []},
-                "forge": {"wall_s": 2.1, "cpu_s": 3.4, "peak_rss_mib": 780.0, "series": []},
+                "cargo": {"wall_s": 7.4, "cargo_finished_s": 7.1, "wrapper_overhead_s": 0.3, "cpu_s": 9.8, "peak_rss_mib": 1240.0, "series": []},
+                "forge": {
+                    "wall_s": 2.1, "cargo_finished_s": 1.8, "wrapper_overhead_s": 0.3,
+                    "forge_store": {"hits": 0, "compiled": 1, "added": 1},
+                    "cpu_s": 3.4, "peak_rss_mib": 780.0, "series": [],
+                },
+            },
+            "incremental_bin_warm": {
+                "cargo": {"wall_s": 3.0, "cargo_finished_s": 2.82, "wrapper_overhead_s": 0.18, "cpu_s": 3.6, "peak_rss_mib": 1100.0, "series": []},
+                "forge": {
+                    "wall_s": 1.9, "cargo_finished_s": 1.65, "wrapper_overhead_s": 0.25,
+                    "forge_store": {"hits": 0, "compiled": 1, "added": 0},
+                    "cpu_s": 2.9, "peak_rss_mib": 720.0, "series": [],
+                },
             },
             "incremental_hot_lib": {
-                "cargo": {"wall_s": 3.9, "cpu_s": 4.2, "peak_rss_mib": 620.0, "series": []},
-                "forge": {"wall_s": 1.2, "cpu_s": 1.6, "peak_rss_mib": 390.0, "series": []},
+                "cargo": {"wall_s": 3.9, "cargo_finished_s": 3.7, "wrapper_overhead_s": 0.2, "cpu_s": 4.2, "peak_rss_mib": 620.0, "series": []},
+                "forge": {
+                    "wall_s": 1.6, "cargo_finished_s": 1.28, "wrapper_overhead_s": 0.32,
+                    "forge_store": {"hits": 0, "compiled": 1, "added": 1},
+                    "cpu_s": 1.6, "peak_rss_mib": 390.0, "series": [],
+                },
+            },
+            "incremental_hot_lib_warm": {
+                "cargo": {"wall_s": 1.4, "cargo_finished_s": 1.35, "wrapper_overhead_s": 0.05, "cpu_s": 1.2, "peak_rss_mib": 380.0, "series": []},
+                "forge": {
+                    "wall_s": 1.3, "cargo_finished_s": 1.05, "wrapper_overhead_s": 0.25,
+                    "forge_store": {"hits": 0, "compiled": 1, "added": 0},
+                    "cpu_s": 1.1, "peak_rss_mib": 350.0, "series": [],
+                },
             },
         },
         "binary_size": {
@@ -116,6 +140,7 @@ def sample_results(*, cpu_model: str = "AMD EPYC 7763 64-Core Processor") -> dic
                     "xz_bytes": 4_950_000,
                     "xz_mib": 4.72,
                     "sections_mib": {".text": 11.4, ".rodata": 4.2, ".data": 0.9, ".eh_frame": 1.3, ".bss": 0.2, "other": 0.5},
+                    "sections_exact_bytes": {".text": 11_953_766, ".rodata": 4_404_019, ".eh_frame": 1_363_148, ".data.rel.ro": 943_718},
                     "dynamic_lib_count": 5,
                 },
                 "forge": {
@@ -127,12 +152,39 @@ def sample_results(*, cpu_model: str = "AMD EPYC 7763 64-Core Processor") -> dic
                     "xz_bytes": 4_620_000,
                     "xz_mib": 4.41,
                     "sections_mib": {".text": 10.2, ".rodata": 4.1, ".data": 0.9, ".eh_frame": 1.2, ".bss": 0.2, "other": 0.5},
+                    "sections_exact_bytes": {".text": 10_695_475, ".rodata": 4_299_161, ".eh_frame": 1_258_291, ".data.rel.ro": 943_718},
                     "dynamic_lib_count": 5,
                 },
             },
             "debug": {
-                "cargo": {"mib": 118.4, "sha256": "c" * 64},
-                "forge": {"mib": 84.2, "sha256": "d" * 64},
+                "cargo": {
+                    "mib": 467.8,
+                    "xz_mib": 47.52,
+                    "sha256": "c" * 64,
+                    "sections_mib": {
+                        ".text": 124.6, ".rodata": 3.3, ".data": 6.9, ".eh_frame": 28.5,
+                        ".debug_info": 180.0, ".debug_str": 70.0, ".debug_line": 30.0,
+                        ".debug_other": 12.0, ".symtab_strtab": 10.0, "other": 2.5,
+                    },
+                    "sections_exact_bytes": {
+                        ".debug_info": 188_743_680, ".text": 130_652_569, ".debug_str": 73_400_320,
+                        ".debug_line": 31_457_280, ".eh_frame": 29_884_416,
+                    },
+                },
+                "forge": {
+                    "mib": 615.5,
+                    "xz_mib": 47.65,
+                    "sha256": "d" * 64,
+                    "sections_mib": {
+                        ".text": 111.7, ".rodata": 3.4, ".data": 2.5, ".eh_frame": 31.1,
+                        ".debug_info": 300.0, ".debug_str": 95.0, ".debug_line": 45.0,
+                        ".debug_other": 15.0, ".symtab_strtab": 9.3, "other": 2.5,
+                    },
+                    "sections_exact_bytes": {
+                        ".debug_info": 314_572_800, ".text": 117_125_939, ".debug_str": 99_614_720,
+                        ".debug_line": 47_185_920, ".eh_frame": 32_610_713,
+                    },
+                },
             },
         },
         "runtime": {
@@ -301,6 +353,12 @@ Section Headers:
   [21] .data.rel.ro      PROGBITS        0000000000400000 400000 004000 00  WA  0   0 16
   [24] .bss              NOBITS          0000000000410000 410000 002000 00  WA  0   0 16
   [25] .dynstr           STRTAB          0000000000002000 002000 001000 00   A  0   0  1
+  [26] .debug_info       PROGBITS        0000000000000000 420000 050000 00      0   0  1
+  [27] .debug_str        PROGBITS        0000000000000000 470000 020000 01  MS  0   0  1
+  [28] .debug_line       PROGBITS        0000000000000000 490000 010000 00      0   0  1
+  [29] .debug_abbrev     PROGBITS        0000000000000000 4a0000 005000 00      0   0  1
+  [30] .symtab           SYMTAB          0000000000000000 4a5000 003000 18     31  10  8
+  [31] .strtab           STRTAB          0000000000000000 4a8000 002000 00      0   0  1
 """
         sec = bench.parse_readelf_sections(sample)
         self.assertEqual(sec[".text"], 0x110000)
@@ -308,7 +366,36 @@ Section Headers:
         self.assertEqual(sec[".eh_frame"], 0x008000)
         self.assertEqual(sec[".data"], 0x004000)
         self.assertEqual(sec[".bss"], 0x002000)
+        self.assertEqual(sec[".debug_info"], 0x050000)
+        self.assertEqual(sec[".debug_str"], 0x020000)
+        self.assertEqual(sec[".debug_line"], 0x010000)
+        self.assertEqual(sec[".debug_other"], 0x005000)
+        self.assertEqual(sec[".symtab_strtab"], 0x005000)
         self.assertEqual(sec["other"], 0x001000)
+
+        exact = bench.parse_readelf_all_sections(sample)
+        self.assertEqual(exact[".text"], 0x100000)
+        self.assertEqual(exact[".debug_info"], 0x050000)
+        self.assertEqual(exact[".debug_abbrev"], 0x005000)
+        self.assertEqual(list(exact.keys())[0], ".text")
+
+    def test_parse_build_log_and_attach_metrics(self) -> None:
+        log = (
+            "\x1b[1m\x1b[92m   Compiling\x1b[0m rk-wire v0.0.1\n"
+            "\x1b[1m\x1b[92m    Finished\x1b[0m `dev` profile [unoptimized + debuginfo] target(s) in 1m 02.35s\n"
+            "forge: 4 units from the store, 1 compiled (1 added to the store)\n"
+        )
+        parsed = bench.parse_build_log(log)
+        self.assertEqual(parsed["cargo_finished_s"], 62.35)
+        self.assertEqual(parsed["forge_store"], {"hits": 4, "compiled": 1, "added": 1})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lp = Path(tmp) / "build.log"
+            lp.write_text("    Finished `dev` profile target(s) in 1.28s\nforge: 0 units from the store, 1 compiled\n", encoding="utf-8")
+            res = bench.attach_build_log_metrics({"wall_s": 1.61}, lp)
+            self.assertEqual(res["cargo_finished_s"], 1.28)
+            self.assertEqual(res["wrapper_overhead_s"], 0.33)
+            self.assertEqual(res["forge_store"], {"hits": 0, "compiled": 1, "added": 0})
 
     def test_downsample_preserves_endpoints_and_peak(self) -> None:
         pts = [{"t": float(i), "rss_mib": 10.0 + (500.0 if i == 42 else 0.0), "cpu_pct": 10.0} for i in range(200)]
@@ -323,7 +410,10 @@ Section Headers:
         cleaned = bench.make_clean_env({
             "PATH": "/usr/bin",
             "CI": "true",
+            "GITHUB_ACTIONS": "true",
+            "CONTINUOUS_INTEGRATION": "true",
             "CARGO_TARGET_DIR": "/tmp/x",
+            "FORGE_STORE_INCREMENTAL": "0",
             "FORGE_STORE_S3_BUCKET": "secret",
             "FORGE_PGO_USE": "/tmp/p",
         })
@@ -377,9 +467,15 @@ class ReportRenderTest(unittest.TestCase):
         # Escaped untrusted metadata
         self.assertNotIn('<script>alert("xss")</script>', html_out)
         self.assertIn('&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;', html_out)
-        # Contains multiple inline SVG charts and plain-English descriptions
-        self.assertGreaterEqual(html_out.count("<svg "), 10)
-        self.assertGreaterEqual(html_out.count("<b>What this represents:</b>"), 10)
+        # Contains multiple inline SVG charts, deep-dive drawers, and plain-English descriptions
+        self.assertGreaterEqual(html_out.count("<svg "), 12)
+        self.assertGreaterEqual(html_out.count("<b>What this represents:</b>"), 12)
+        self.assertIn("Incremental Rebuild Split", html_out)
+        self.assertIn("ELF &amp; DWARF Section Composition (Debug Binary)", html_out)
+        self.assertIn("Deep-Dive: Exact ELF Section Diff", html_out)
+        self.assertIn("Deep-Dive: Build Compile/Link Time vs Wrapper", html_out)
+        self.assertIn("Copy-Ready Diagnostics Summary (Markdown)", html_out)
+        self.assertIn(".debug_info", html_out)
         # Covers all 6 sections
         for heading in (
             "1. Build Speed",
@@ -390,6 +486,29 @@ class ReportRenderTest(unittest.TestCase):
             "6. Startup, CLI Cold-Start",
         ):
             self.assertIn(heading, html_out)
+
+    def test_diagnostics_markdown_and_backwards_compat(self) -> None:
+        data = sample_results()
+        diag = report.render_diagnostics_markdown(data)
+        self.assertIn("Build Wall Time vs Compile/Link & Wrapper Overhead", diag)
+        self.assertIn("Debug Binary ELF & DWARF Section Deltas", diag)
+        self.assertIn("`.debug_info`", diag)
+
+        # Backwards compatibility with older JSON lacking warm edits and exact ELF sections
+        legacy = sample_results()
+        legacy["builds"].pop("incremental_bin_warm", None)
+        legacy["builds"].pop("incremental_hot_lib_warm", None)
+        for k in ("incremental_bin", "incremental_hot_lib"):
+            for t in ("cargo", "forge"):
+                legacy["builds"][k][t].pop("cargo_finished_s", None)
+                legacy["builds"][k][t].pop("wrapper_overhead_s", None)
+                legacy["builds"][k][t].pop("forge_store", None)
+        legacy["binary_size"]["debug"] = {"cargo": {"mib": 118.4, "sha256": "c" * 64}, "forge": {"mib": 84.2, "sha256": "d" * 64}}
+        legacy["binary_size"]["release"]["cargo"].pop("sections_exact_bytes", None)
+        legacy["binary_size"]["release"]["forge"].pop("sections_exact_bytes", None)
+        legacy_html = report.render_html(legacy)
+        self.assertTrue(legacy_html.startswith("<!doctype html>"))
+        self.assertNotIn("ELF &amp; DWARF Section Composition (Debug Binary)", legacy_html)
 
     def test_markdown_summary_and_cli_roundtrip(self) -> None:
         data = sample_results()

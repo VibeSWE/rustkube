@@ -155,14 +155,81 @@ _SECTION_RE = re.compile(
 )
 
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_CARGO_FINISHED_RE = re.compile(
+    r"Finished\s+[^\n]*?\btarget\(s\)\s+in\s+(?:(?P<mins>\d+)m\s+)?(?P<secs>\d+(?:\.\d+)?)s"
+)
+_FORGE_STORE_RE = re.compile(
+    r"forge:\s+(?P<hits>\d+)\s+units?\s+from\s+the\s+store,\s+(?P<compiled>\d+)\s+compiled"
+    r"(?:\s+\((?P<added>\d+)\s+added\s+to\s+the\s+store\))?"
+)
+
+
+def parse_build_log(log_text: str) -> dict[str, Any]:
+    """Extract Cargo's reported compile/link duration and Forge store stats from a build log."""
+    clean = _ANSI_RE.sub("", log_text)
+    out: dict[str, Any] = {}
+    fin_matches = list(_CARGO_FINISHED_RE.finditer(clean))
+    if fin_matches:
+        m = fin_matches[-1]
+        mins = int(m.group("mins")) if m.group("mins") else 0
+        secs = float(m.group("secs"))
+        out["cargo_finished_s"] = round(mins * 60.0 + secs, 3)
+    store_matches = list(_FORGE_STORE_RE.finditer(clean))
+    if store_matches:
+        m = store_matches[-1]
+        out["forge_store"] = {
+            "hits": int(m.group("hits")),
+            "compiled": int(m.group("compiled")),
+            "added": int(m.group("added")) if m.group("added") is not None else 0,
+        }
+    return out
+
+
+def attach_build_log_metrics(res: dict[str, Any], log_path: Path | None) -> dict[str, Any]:
+    """Attach parsed Cargo finished time, wrapper overhead, and Forge store stats to a build result."""
+    if log_path is None or not log_path.is_file():
+        return res
+    parsed = parse_build_log(log_path.read_text(errors="replace"))
+    if "cargo_finished_s" in parsed:
+        fin_s = parsed["cargo_finished_s"]
+        res["cargo_finished_s"] = fin_s
+        res["wrapper_overhead_s"] = round(max(0.0, float(res["wall_s"]) - fin_s), 3)
+    if "forge_store" in parsed:
+        res["forge_store"] = parsed["forge_store"]
+    return res
+
+
+def parse_readelf_all_sections(output: str) -> dict[str, int]:
+    """Return exact ELF section byte sizes from `readelf -S -W` (sorted largest first)."""
+    exact: dict[str, int] = {}
+    for line in output.splitlines():
+        m = _SECTION_RE.match(line)
+        if not m:
+            continue
+        name, stype, size_hex = m.group(1), m.group(2), m.group(3)
+        if stype == "NULL" or not name:
+            continue
+        size = int(size_hex, 16)
+        if size <= 0:
+            continue
+        exact[name] = exact.get(name, 0) + size
+    return dict(sorted(exact.items(), key=lambda kv: (-kv[1], kv[0])))
+
+
 def parse_readelf_sections(output: str) -> dict[str, int]:
-    """Aggregate ELF section sizes from `readelf -S -W` into clean buckets."""
+    """Aggregate ELF section sizes from `readelf -S -W` into clean buckets (with DWARF split)."""
     buckets = {
         ".text": 0,
         ".rodata": 0,
         ".data": 0,
         ".bss": 0,
         ".eh_frame": 0,
+        ".debug_info": 0,
+        ".debug_str": 0,
+        ".debug_line": 0,
+        ".debug_other": 0,
+        ".symtab_strtab": 0,
         "other": 0,
     }
     for line in output.splitlines():
@@ -183,6 +250,16 @@ def parse_readelf_sections(output: str) -> dict[str, int]:
             buckets[".bss"] += size
         elif name in (".data", ".data.rel.ro", ".tdata", ".got", ".got.plt") or name.startswith(".data."):
             buckets[".data"] += size
+        elif name in (".debug_info", ".zdebug_info"):
+            buckets[".debug_info"] += size
+        elif name in (".debug_str", ".debug_line_str", ".zdebug_str"):
+            buckets[".debug_str"] += size
+        elif name in (".debug_line", ".zdebug_line"):
+            buckets[".debug_line"] += size
+        elif name.startswith(".debug_") or name.startswith(".zdebug_"):
+            buckets[".debug_other"] += size
+        elif name in (".symtab", ".strtab"):
+            buckets[".symtab_strtab"] += size
         elif stype != "NOBITS":
             buckets["other"] += size
     return buckets
@@ -483,19 +560,26 @@ def collect_environment(
     }
 
 
-def analyze_binary(path: Path) -> dict[str, Any]:
+def analyze_binary(path: Path, *, readelf_log: Path | None = None) -> dict[str, Any]:
     raw_bytes = path.stat().st_size
     data = path.read_bytes()
     gz_bytes = len(gzip.compress(data, compresslevel=6))
     xz_bytes = len(lzma.compress(data, preset=6))
     sections: dict[str, int] = {
-        ".text": 0, ".rodata": 0, ".data": 0, ".bss": 0, ".eh_frame": 0, "other": 0,
+        ".text": 0, ".rodata": 0, ".data": 0, ".bss": 0, ".eh_frame": 0,
+        ".debug_info": 0, ".debug_str": 0, ".debug_line": 0, ".debug_other": 0,
+        ".symtab_strtab": 0, "other": 0,
     }
+    exact_sections: dict[str, int] = {}
     readelf = shutil.which("readelf")
     if readelf:
         proc = subprocess.run([readelf, "-S", "-W", str(path)], capture_output=True, text=True, check=False)
         if proc.returncode == 0:
+            if readelf_log is not None:
+                readelf_log.parent.mkdir(parents=True, exist_ok=True)
+                readelf_log.write_text(proc.stdout, encoding="utf-8")
             sections = parse_readelf_sections(proc.stdout)
+            exact_sections = parse_readelf_all_sections(proc.stdout)
     dyn_libs: list[str] = []
     ldd = shutil.which("ldd")
     if ldd:
@@ -516,6 +600,7 @@ def analyze_binary(path: Path) -> dict[str, Any]:
         "xz_mib": round(xz_bytes / (1024 * 1024), 3),
         "sections_bytes": sections,
         "sections_mib": {k: round(v / (1024 * 1024), 3) for k, v in sections.items()},
+        "sections_exact_bytes": exact_sections,
         "dynamic_lib_count": len(dyn_libs),
         "dynamic_libs": dyn_libs,
     }
@@ -527,8 +612,12 @@ def analyze_binary(path: Path) -> dict[str, Any]:
 
 def make_clean_env(base: dict[str, str]) -> dict[str, str]:
     drop = {
-        "CI", "CARGO_TARGET_DIR", "RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER",
-        "FORGE_STORE", "FORGE_PGO_GEN", "FORGE_PGO_USE", "FORGE_PGO_ATOMIC",
+        "CI", "CONTINUOUS_INTEGRATION", "GITHUB_ACTIONS", "GITLAB_CI",
+        "BUILDKITE", "CIRCLECI", "TRAVIS", "JENKINS_URL", "TF_BUILD",
+        "CODEBUILD_BUILD_ID",
+        "CARGO_TARGET_DIR", "RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER",
+        "FORGE_STORE", "FORGE_STORE_INCREMENTAL",
+        "FORGE_PGO_GEN", "FORGE_PGO_USE", "FORGE_PGO_ATOMIC",
         "FORGE_OPT", "FORGE_LTO", "FORGE_LLVM", "FORGE_TIME", "FORGE_TIMINGS_LOG",
     }
     env = {k: v for k, v in base.items() if k not in drop and not k.startswith("FORGE_STORE_S3_")}
@@ -586,8 +675,10 @@ def run_build_benchmarks(
         "-p", "rustkube", "--bin", "rustkube", f"-j{args.build_jobs}",
         "--target-dir", str(cargo_rel_target),
     ]
-    cargo_rel_res = run_monitored(
-        cargo_rel_cmd, env=cargo_env, cwd=REPO_ROOT, log_path=logs_dir / "build-release-cargo.log"
+    cargo_rel_log = logs_dir / "build-release-cargo.log"
+    cargo_rel_res = attach_build_log_metrics(
+        run_monitored(cargo_rel_cmd, env=cargo_env, cwd=REPO_ROOT, log_path=cargo_rel_log),
+        cargo_rel_log,
     )
     cargo_rel_bin = cargo_rel_target / args.cargo_release_profile / "rustkube"
     if not cargo_rel_bin.is_file():
@@ -665,8 +756,10 @@ def run_build_benchmarks(
             cargo_bin, "build", "--locked", "-p", "rustkube", "--bin", "rustkube",
             f"-j{args.build_jobs}", "--target-dir", str(cargo_dbg_target),
         ]
-        cargo_dbg_cold = run_monitored(
-            cargo_dbg_cmd, env=cargo_dbg_env, cwd=REPO_ROOT, log_path=logs_dir / "build-debug-cold-cargo.log"
+        cargo_dbg_log = logs_dir / "build-debug-cold-cargo.log"
+        cargo_dbg_cold = attach_build_log_metrics(
+            run_monitored(cargo_dbg_cmd, env=cargo_dbg_env, cwd=REPO_ROOT, log_path=cargo_dbg_log),
+            cargo_dbg_log,
         )
 
         print(f"==> [Build] Forge debug cold (-j{args.build_jobs})...", flush=True)
@@ -674,8 +767,10 @@ def run_build_benchmarks(
             str(forge_bin), "build", "--locked", "-p", "rustkube", "--bin", "rustkube",
             f"-j{args.build_jobs}", "--target-dir", str(forge_dbg_target), "--no-llvm-fallback",
         ]
-        forge_dbg_cold = run_monitored(
-            forge_dbg_cmd, env=forge_dbg_env, cwd=REPO_ROOT, log_path=logs_dir / "build-debug-cold-forge.log"
+        forge_dbg_log = logs_dir / "build-debug-cold-forge.log"
+        forge_dbg_cold = attach_build_log_metrics(
+            run_monitored(forge_dbg_cmd, env=forge_dbg_env, cwd=REPO_ROOT, log_path=forge_dbg_log),
+            forge_dbg_log,
         )
         builds["debug_cold"] = {"cargo": cargo_dbg_cold, "forge": forge_dbg_cold}
 
@@ -689,30 +784,42 @@ def run_build_benchmarks(
             forge_dbg_bin = dbg_bin_dir / "rustkube-forge-debug"
             shutil.copy2(forge_dbg_target / "debug" / "rustkube", forge_dbg_bin)
 
-        # 2b. Incremental leaf binary rebuild (crates/rustkube/src/main.rs)
+        # 2b. Incremental leaf binary rebuilds (Edit #1 post-cold + Edit #2 warm steady-state)
         main_rs = REPO_ROOT / "crates" / "rustkube" / "src" / "main.rs"
         orig_main = main_rs.read_bytes()
         try:
-            main_rs.write_bytes(orig_main + b"\n// bench-cargo-vs-forge incremental nonce\n")
+            main_rs.write_bytes(orig_main + b"\n// bench-cargo-vs-forge incremental nonce 1\n")
             time.sleep(0.05)
-            print("==> [Build] Incremental rebuild (leaf binary: rustkube)...", flush=True)
-            cargo_inc_bin = run_monitored(
-                cargo_dbg_cmd, env=cargo_dbg_env, cwd=REPO_ROOT, log_path=logs_dir / "build-inc-bin-cargo.log"
+            print("==> [Build] Incremental rebuild edit #1 (leaf binary: rustkube)...", flush=True)
+            c1_log = logs_dir / "build-inc-bin-cargo.log"
+            f1_log = logs_dir / "build-inc-bin-forge.log"
+            cargo_inc_bin = attach_build_log_metrics(
+                run_monitored(cargo_dbg_cmd, env=cargo_dbg_env, cwd=REPO_ROOT, log_path=c1_log), c1_log
             )
-            forge_inc_bin = run_monitored(
-                forge_dbg_cmd, env=forge_dbg_env, cwd=REPO_ROOT, log_path=logs_dir / "build-inc-bin-forge.log"
+            forge_inc_bin = attach_build_log_metrics(
+                run_monitored(forge_dbg_cmd, env=forge_dbg_env, cwd=REPO_ROOT, log_path=f1_log), f1_log
             )
             builds["incremental_bin"] = {"cargo": cargo_inc_bin, "forge": forge_inc_bin}
+
+            main_rs.write_bytes(orig_main + b"\n// bench-cargo-vs-forge incremental nonce 2\n")
+            time.sleep(0.05)
+            print("==> [Build] Incremental rebuild edit #2 warm (leaf binary: rustkube)...", flush=True)
+            c2_log = logs_dir / "build-inc-bin-warm-cargo.log"
+            f2_log = logs_dir / "build-inc-bin-warm-forge.log"
+            cargo_inc_bin_warm = attach_build_log_metrics(
+                run_monitored(cargo_dbg_cmd, env=cargo_dbg_env, cwd=REPO_ROOT, log_path=c2_log), c2_log
+            )
+            forge_inc_bin_warm = attach_build_log_metrics(
+                run_monitored(forge_dbg_cmd, env=forge_dbg_env, cwd=REPO_ROOT, log_path=f2_log), f2_log
+            )
+            builds["incremental_bin_warm"] = {"cargo": cargo_inc_bin_warm, "forge": forge_inc_bin_warm}
         finally:
             main_rs.write_bytes(orig_main)
 
-        # 2c. Incremental hot kernel crate rebuild (crates/rk-wire/src/lib.rs)
+        # 2c. Incremental hot kernel crate rebuilds (Edit #1 + Edit #2 warm)
         wire_rs = REPO_ROOT / "crates" / "rk-wire" / "src" / "lib.rs"
         orig_wire = wire_rs.read_bytes()
         try:
-            wire_rs.write_bytes(orig_wire + b"\n// bench-cargo-vs-forge incremental nonce\n")
-            time.sleep(0.05)
-            print("==> [Build] Incremental rebuild (hot kernel lib: rk-wire)...", flush=True)
             cargo_wire_cmd = [
                 cargo_bin, "build", "--locked", "-p", "rk-wire", "--lib",
                 f"-j{args.build_jobs}", "--target-dir", str(cargo_dbg_target),
@@ -721,13 +828,31 @@ def run_build_benchmarks(
                 str(forge_bin), "build", "--locked", "-p", "rk-wire", "--lib",
                 f"-j{args.build_jobs}", "--target-dir", str(forge_dbg_target), "--no-llvm-fallback",
             ]
-            cargo_inc_lib = run_monitored(
-                cargo_wire_cmd, env=cargo_dbg_env, cwd=REPO_ROOT, log_path=logs_dir / "build-inc-lib-cargo.log"
+            wire_rs.write_bytes(orig_wire + b"\n// bench-cargo-vs-forge incremental nonce 1\n")
+            time.sleep(0.05)
+            print("==> [Build] Incremental rebuild edit #1 (hot kernel lib: rk-wire)...", flush=True)
+            cl1_log = logs_dir / "build-inc-lib-cargo.log"
+            fl1_log = logs_dir / "build-inc-lib-forge.log"
+            cargo_inc_lib = attach_build_log_metrics(
+                run_monitored(cargo_wire_cmd, env=cargo_dbg_env, cwd=REPO_ROOT, log_path=cl1_log), cl1_log
             )
-            forge_inc_lib = run_monitored(
-                forge_wire_cmd, env=forge_dbg_env, cwd=REPO_ROOT, log_path=logs_dir / "build-inc-lib-forge.log"
+            forge_inc_lib = attach_build_log_metrics(
+                run_monitored(forge_wire_cmd, env=forge_dbg_env, cwd=REPO_ROOT, log_path=fl1_log), fl1_log
             )
             builds["incremental_hot_lib"] = {"cargo": cargo_inc_lib, "forge": forge_inc_lib}
+
+            wire_rs.write_bytes(orig_wire + b"\n// bench-cargo-vs-forge incremental nonce 2\n")
+            time.sleep(0.05)
+            print("==> [Build] Incremental rebuild edit #2 warm (hot kernel lib: rk-wire)...", flush=True)
+            cl2_log = logs_dir / "build-inc-lib-warm-cargo.log"
+            fl2_log = logs_dir / "build-inc-lib-warm-forge.log"
+            cargo_inc_lib_warm = attach_build_log_metrics(
+                run_monitored(cargo_wire_cmd, env=cargo_dbg_env, cwd=REPO_ROOT, log_path=cl2_log), cl2_log
+            )
+            forge_inc_lib_warm = attach_build_log_metrics(
+                run_monitored(forge_wire_cmd, env=forge_dbg_env, cwd=REPO_ROOT, log_path=fl2_log), fl2_log
+            )
+            builds["incremental_hot_lib_warm"] = {"cargo": cargo_inc_lib_warm, "forge": forge_inc_lib_warm}
         finally:
             wire_rs.write_bytes(orig_wire)
 
@@ -1310,14 +1435,14 @@ def main(argv: list[str] | None = None) -> int:
         print("==> [Size] Analyzing release binaries and ELF sections...", flush=True)
         binary_size: dict[str, Any] = {
             "release": {
-                "cargo": analyze_binary(cargo_bin_path),
-                "forge": analyze_binary(forge_bin_path),
+                "cargo": analyze_binary(cargo_bin_path, readelf_log=logs_dir / "readelf-release-cargo.txt"),
+                "forge": analyze_binary(forge_bin_path, readelf_log=logs_dir / "readelf-release-forge.txt"),
             }
         }
         if cargo_dbg_path and forge_dbg_path:
             binary_size["debug"] = {
-                "cargo": analyze_binary(cargo_dbg_path),
-                "forge": analyze_binary(forge_dbg_path),
+                "cargo": analyze_binary(cargo_dbg_path, readelf_log=logs_dir / "readelf-debug-cargo.txt"),
+                "forge": analyze_binary(forge_dbg_path, readelf_log=logs_dir / "readelf-debug-forge.txt"),
             }
 
         binaries = {"cargo": cargo_bin_path, "forge": forge_bin_path}
