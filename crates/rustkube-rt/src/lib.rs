@@ -113,6 +113,8 @@ pub mod isoledger;
 pub mod journal;
 pub mod launch;
 pub mod pleg;
+#[cfg(test)]
+mod rro_tests;
 pub mod rt;
 pub mod seccomp;
 pub mod server;

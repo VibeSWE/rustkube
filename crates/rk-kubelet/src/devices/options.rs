@@ -267,6 +267,7 @@ pub fn with_plugin_mounts(plugin: &[PluginMount], volumes: Vec<Mount>) -> Result
                 sub_path: String::new(),
                 container_path: m.container_path.clone(),
                 read_only: m.read_only,
+                non_recursive_read_only: false,
                 atomic_writer: false,
                 kubelet_managed: false,
                 create_missing_sub_path: false,

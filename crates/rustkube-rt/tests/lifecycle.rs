@@ -1469,6 +1469,7 @@ fn runtime_upgrade_accepts_legacy_allow_host_path_flag_as_noop() {
             propagation: rk_mount::MountPropagation::None,
             devices: false,
             source_fd: false,
+            non_recursive_read_only: false,
         }],
         ..ContainerSpec::default()
     };

@@ -4467,73 +4467,25 @@ pub fn validate_mount_propagation(
     Ok(mode)
 }
 
-/// Upstream `resolveRecursiveReadOnly` (`pkg/kubelet/kubelet_pods.go`;
-/// `RecursiveReadOnlyMounts` is GA in v1.37): whether `vm` gets a
-/// recursively read-only bind on a runtime handler that does
-/// (`supports_rro`) or does not support one. `Enabled` on a handler without
-/// support is an error (`CreateContainerConfigError`, F-287): it is never
-/// weakened to a plain `ro` bind whose submounts stay writable.
-///
-/// # Errors
-/// [`ErrorKind::Config`], with upstream's text.
-pub fn resolve_recursive_read_only(vm: &v1::VolumeMount, supports_rro: bool) -> Result<bool> {
-    let mode = match vm.recursive_read_only.as_deref() {
-        None | Some("Disabled") => return Ok(false),
-        Some(m) => m,
-    };
-    let refuse = |why: String| {
-        Err(err(
-            ErrorKind::Config,
-            format!("failed to resolve recursive read-only mode: {why}"),
-        ))
-    };
-    if !vm.read_only {
-        return refuse(format!(
-            "volume {:?} requested recursive read-only mode, but it is not read-only",
-            vm.name
-        ));
-    }
-    if let Some(p) = vm.mount_propagation.as_deref().filter(|p| *p != "None") {
-        return refuse(format!(
-            "volume {:?} requested recursive read-only mode, but it is not compatible with propagation {p:?}",
-            vm.name
-        ));
-    }
-    match mode {
-        "IfPossible" => Ok(supports_rro),
-        "Enabled" if supports_rro => Ok(true),
-        "Enabled" => refuse(format!(
-            "volume {:?} requested recursive read-only mode, but it is not supported by the runtime",
-            vm.name
-        )),
-        other => refuse(format!("unknown recursive read-only mode {other:?}")),
-    }
-}
-
-/// [`resolve_recursive_read_only`] for every `volumeMounts` entry of `c`.
-///
-/// # Errors
-/// The first mount that cannot get the mode it requested.
-pub fn check_recursive_read_only(c: &v1::Container, supports_rro: bool) -> Result<()> {
-    for vm in &c.volume_mounts {
-        resolve_recursive_read_only(vm, supports_rro)?;
-    }
-    Ok(())
-}
+pub use crate::volumes_rro::{
+    check_recursive_read_only, mount_non_recursive_read_only, resolve_recursive_read_only,
+};
 
 /// Maps a container's `volumeMounts` onto runtime [`Mount`]s. Volumes in
-/// `read_only` ([`forced_read_only`]) are always bound read-only.
-/// `user_namespaced` is the pod's `hostUsers: false`
-/// ([`validate_mount_propagation`]).
+/// `read_only` ([`forced_read_only`]) are always bound read-only (and retain
+/// recursive read-only protection). `user_namespaced` is the pod's
+/// `hostUsers: false` ([`validate_mount_propagation`]); `supports_rro` is
+/// whether the target runtime handler supports recursive read-only mounts.
 ///
 /// # Errors
 /// [`ErrorKind::Config`] for unknown volumes / bad `subPath` / unsupported
-/// or unauthorized `mountPropagation`.
+/// or unauthorized `mountPropagation` / unsatisfiable `recursiveReadOnly`.
 pub fn container_mounts(
     c: &v1::Container,
     vols: &PodVolumes,
     read_only: &BTreeSet<String>,
     user_namespaced: bool,
+    supports_rro: bool,
     expand_env: &dyn Fn(&str) -> String,
 ) -> Result<Vec<Mount>> {
     let privileged = c
@@ -4560,10 +4512,11 @@ pub fn container_mounts(
             // says (fail closed), and never an atomic-writer volume: its
             // `subPath` never follows a symlink (`RESOLVE_NO_SYMLINKS`).
             let image = vols.images.contains(&vm.name);
-            let effective_ro = vm.read_only
-                || image
-                || read_only.contains(&vm.name)
-                || vols.read_only.contains(&vm.name);
+            let forced_ro =
+                image || read_only.contains(&vm.name) || vols.read_only.contains(&vm.name);
+            let effective_ro = vm.read_only || forced_ro;
+            let non_recursive_read_only =
+                mount_non_recursive_read_only(vm, forced_ro, supports_rro)?;
             let propagation =
                 validate_mount_propagation(vm, privileged, effective_ro, user_namespaced)?;
             if !vm.mount_path.starts_with('/') {
@@ -4578,6 +4531,7 @@ pub fn container_mounts(
                 sub_path: sub,
                 container_path: vm.mount_path.clone(),
                 read_only: effective_ro,
+                non_recursive_read_only,
                 atomic_writer: read_only.contains(&vm.name) && !image,
                 kubelet_managed: vols.managed.contains(&vm.name),
                 // Upstream `makeMounts` (`pkg/kubelet/kubelet_pods.go`)
@@ -7628,7 +7582,7 @@ mod managed_tests {
                 ..v1::VolumeMount::default()
             });
         }
-        let mounts = container_mounts(&c, &vols, &BTreeSet::new(), false, &|s| s.to_owned())
+        let mounts = container_mounts(&c, &vols, &BTreeSet::new(), false, true, &|s| s.to_owned())
             .expect("mounts");
         let managed: Vec<(&str, bool)> = mounts
             .iter()

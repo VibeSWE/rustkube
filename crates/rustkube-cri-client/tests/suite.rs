@@ -1028,6 +1028,7 @@ fn container(uid: &str, name: &str, log_root: &Path) -> ContainerConfig {
             sub_path: String::new(),
             container_path: "/data".to_owned(),
             read_only: true,
+            non_recursive_read_only: false,
             atomic_writer: false,
             // A kubelet-materialised volume beneath the private root.
             kubelet_managed: true,

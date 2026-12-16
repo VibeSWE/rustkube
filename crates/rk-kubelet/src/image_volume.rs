@@ -2507,10 +2507,15 @@ mod privileged_tests {
             ],
             ..v1::Container::default()
         };
-        let mounts =
-            container_mounts(&c, &v, &BTreeSet::new(), false, &str::to_owned).expect("mounts");
+        let mounts = container_mounts(&c, &v, &BTreeSet::new(), false, true, &str::to_owned)
+            .expect("mounts");
         for m in &mounts {
-            assert!(m.read_only && !m.atomic_writer && !m.create_missing_sub_path);
+            assert!(
+                m.read_only
+                    && !m.non_recursive_read_only
+                    && !m.atomic_writer
+                    && !m.create_missing_sub_path
+            );
             assert_eq!(m.propagation, rk_mount::MountPropagation::None);
         }
         let opened: Vec<bool> = mounts.iter().map(|m| m.open_source().is_ok()).collect();
@@ -2525,7 +2530,7 @@ mod privileged_tests {
                 ..v1::Container::default()
             };
             assert!(
-                container_mounts(&c, &v, &BTreeSet::new(), false, &str::to_owned).is_err(),
+                container_mounts(&c, &v, &BTreeSet::new(), false, true, &str::to_owned).is_err(),
                 "{prop} on an image volume"
             );
         }

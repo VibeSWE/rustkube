@@ -265,6 +265,11 @@ pub struct MountSpec {
     /// [`API_VERSION_V3`] on the control socket. Pre-v3 journal records have
     /// bit 5 clear (`source_fd: false`).
     pub source_fd: bool,
+    /// Opt into non-recursive read-only enforcement on this bind mount
+    /// (default `false` = recursive read-only across the cloned subtree,
+    /// F-287). Wire: bit 6 ([`MOUNT_FLAG_NON_RECURSIVE_READ_ONLY`]). Only
+    /// valid when [`Self::read_only`] is `true`.
+    pub non_recursive_read_only: bool,
 }
 
 impl MountSpec {
@@ -1542,6 +1547,7 @@ pub fn is_legacy_mount_table(mounts: &[MountSpec]) -> bool {
                 && !m.source_fd
                 && m.propagation == rk_mount::MountPropagation::None
                 && !m.devices
+                && !m.non_recursive_read_only
         })
 }
 
@@ -1783,6 +1789,9 @@ fn enc_mounts_body(w: &mut Writer<'_>, mounts: &[MountSpec]) {
 /// Per-mount flags byte bit 5: [`MountSpec::source_fd`] (pinned bind source
 /// passed over `SCM_RIGHTS` with [`Request::CreateContainer`]).
 pub const MOUNT_FLAG_SOURCE_FD: u8 = 1 << 5;
+/// Per-mount flags byte bit 6: [`MountSpec::non_recursive_read_only`] (only the
+/// mount root gets added `MS_RDONLY`; child mounts retain tree-wide hardening).
+pub const MOUNT_FLAG_NON_RECURSIVE_READ_ONLY: u8 = 1 << 6;
 
 /// Per-mount flags byte of the tagged mount table: bit 0 =
 /// `subpath_symlinks_beneath` (so `0` / `1` stay byte-identical to the
@@ -1794,17 +1803,21 @@ pub const MOUNT_FLAG_SOURCE_FD: u8 = 1 << 5;
 /// [`MountSpec::devices`] (`false` keeps every released byte unchanged; an
 /// older runtime refuses the bit instead of silently binding `nodev`), bit 5 =
 /// [`MountSpec::source_fd`] ([`MOUNT_FLAG_SOURCE_FD`]: an older runtime
-/// refuses it instead of opening any host path).
+/// refuses it instead of opening any host path), bit 6 =
+/// [`MountSpec::non_recursive_read_only`] ([`MOUNT_FLAG_NON_RECURSIVE_READ_ONLY`]:
+/// `false` keeps released bytes unchanged and older records fail closed to
+/// recursive read-only; valid only with `read_only`).
 fn mount_flags(m: &MountSpec) -> u8 {
     u8::from(m.subpath_symlinks_beneath)
         | (u8::from(m.host_path) << 1)
         | (m.propagation.code() << 2)
         | (u8::from(m.devices) << 4)
         | (u8::from(m.source_fd) << 5)
+        | (u8::from(m.non_recursive_read_only) << 6)
 }
 
 /// Mask of every defined [`mount_flags`] bit.
-const MOUNT_FLAGS_MASK: u8 = 0b11_1111;
+const MOUNT_FLAGS_MASK: u8 = 0b111_1111;
 
 /// Encodes exit info (also used by the journal).
 pub fn enc_exit(w: &mut Writer<'_>, e: &ExitInfo) {
@@ -2575,6 +2588,7 @@ pub fn dec_mounts_legacy(r: &mut Reader<'_>) -> Result<Vec<MountSpec>, DecodeErr
             propagation: Default::default(),
             devices: false,
             source_fd: false,
+            non_recursive_read_only: false,
         });
     }
     Ok(mounts)
@@ -2661,6 +2675,10 @@ fn dec_mounts_body(r: &mut Reader<'_>) -> Result<Vec<MountSpec>, DecodeError> {
         }
         let propagation = rk_mount::MountPropagation::from_code((flags >> 2) & 0b11)
             .ok_or(DecodeError("mount propagation"))?;
+        let non_recursive_read_only = (flags & MOUNT_FLAG_NON_RECURSIVE_READ_ONLY) != 0;
+        if non_recursive_read_only && !read_only {
+            return Err(DecodeError("non-recursive read-only requires read_only"));
+        }
         mounts.push(MountSpec {
             source_root,
             sub_path,
@@ -2672,6 +2690,7 @@ fn dec_mounts_body(r: &mut Reader<'_>) -> Result<Vec<MountSpec>, DecodeError> {
             propagation,
             devices: (flags & 0b1_0000) != 0,
             source_fd: (flags & MOUNT_FLAG_SOURCE_FD) != 0,
+            non_recursive_read_only,
         });
     }
     Ok(mounts)
@@ -3413,6 +3432,7 @@ pub(crate) mod pre_mount_fixtures {
             propagation: Default::default(),
             devices: false,
             source_fd: false,
+            non_recursive_read_only: false,
         }
     }
 
@@ -3684,6 +3704,7 @@ mod tests {
                 propagation: Default::default(),
                 devices: false,
                 source_fd: false,
+                non_recursive_read_only: false,
             },
             MountSpec {
                 source_root: "/var/lib/rk/kubelet/pods/u/volumes/kubernetes.io~empty-dir/d".into(),
@@ -4014,6 +4035,7 @@ mod tests {
             propagation: Default::default(),
             devices: false,
             source_fd: false,
+            non_recursive_read_only: false,
         });
         let c_req2 = Frame::Request {
             req_id: 4,
@@ -4095,6 +4117,7 @@ mod tests {
                     propagation: Default::default(),
                     devices: false,
                     source_fd: false,
+                    non_recursive_read_only: false,
                 }];
             }
             let frame = Frame::Request {
@@ -4303,6 +4326,7 @@ mod tests {
                 propagation: Default::default(),
                 devices: false,
                 source_fd: true,
+                non_recursive_read_only: false,
             },
             MountSpec {
                 source_root: "/var/lib/rk/kubelet/pods/p/volumes/v".into(),
@@ -4315,6 +4339,7 @@ mod tests {
                 propagation: Default::default(),
                 devices: false,
                 source_fd: false,
+                non_recursive_read_only: false,
             },
         ];
         let req = Frame::Request {
@@ -4372,6 +4397,7 @@ mod tests {
             propagation: p,
             devices: false,
             source_fd,
+            non_recursive_read_only: false,
         };
         let mut spec = ContainerSpec {
             id: Some(ContainerId::new("c-prop").unwrap()),
@@ -4445,6 +4471,7 @@ mod tests {
             propagation: rk_mount::MountPropagation::None,
             devices,
             source_fd,
+            non_recursive_read_only: false,
         };
         let spec = ContainerSpec {
             id: Some(ContainerId::new("c-dev").unwrap()),

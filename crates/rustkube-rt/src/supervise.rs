@@ -427,6 +427,7 @@ pub fn launch_spec(
                     sub_path: m.sub_path.clone(),
                     container_path: PathBuf::from(&m.container_path),
                     read_only: m.read_only,
+                    non_recursive_read_only: m.non_recursive_read_only,
                     subpath_symlinks_beneath: m.subpath_symlinks_beneath,
                     root_identity: m.root_identity,
                     host_path: m.host_path,
@@ -2906,6 +2907,7 @@ mod tests {
                 propagation: Default::default(),
                 devices: false,
                 source_fd: false,
+                non_recursive_read_only: false,
             },
             crate::api::MountSpec {
                 source_root: "/v/pods/u/volumes/kubernetes.io~empty-dir/d".into(),
@@ -2918,6 +2920,7 @@ mod tests {
                 propagation: Default::default(),
                 devices: false,
                 source_fd: false,
+                non_recursive_read_only: false,
             },
         ];
         let mut ls = launch_spec(&with_mounts, id, Isolation::Full, None, None);
@@ -2962,6 +2965,7 @@ mod tests {
                 propagation: Default::default(),
                 devices: false,
                 source_fd: false,
+                non_recursive_read_only: false,
             }],
             ..ContainerSpec::default()
         };

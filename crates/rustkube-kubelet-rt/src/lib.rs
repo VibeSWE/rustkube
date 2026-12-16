@@ -99,6 +99,8 @@ use tokio::sync::mpsc;
 pub mod composefs;
 #[cfg(test)]
 mod legacy_log_symlink_tests;
+#[cfg(test)]
+mod rro_tests;
 mod stops;
 pub mod sysctl;
 pub use composefs::RootfsBackend;
@@ -1546,6 +1548,13 @@ fn mount_spec_with_fd(m: &Mount) -> Result<(MountSpec, Option<OwnedFd>)> {
 /// `volume_root` ([`prepare_mounts_confined`]), which is passed by fd too
 /// but keeps `host_path: false` (never `devices`).
 fn mount_spec_with_fd_as(m: &Mount, pass_fd: bool) -> Result<(MountSpec, Option<OwnedFd>)> {
+    if m.non_recursive_read_only && !m.read_only {
+        return Err(err(
+            ErrorKind::Config,
+            "non-recursive read-only mount must be read-only",
+            &m.container_path,
+        ));
+    }
     let verified = m.open_source()?;
     let source_root = m.host_path.to_str().ok_or_else(|| {
         err(
@@ -1582,6 +1591,7 @@ fn mount_spec_with_fd_as(m: &Mount, pass_fd: bool) -> Result<(MountSpec, Option<
                 propagation: m.propagation,
                 devices: false,
                 source_fd: true,
+                non_recursive_read_only: m.non_recursive_read_only,
             },
             Some(verified),
         ));
@@ -1613,6 +1623,7 @@ fn mount_spec_with_fd_as(m: &Mount, pass_fd: bool) -> Result<(MountSpec, Option<
             propagation: m.propagation,
             devices: false,
             source_fd: false,
+            non_recursive_read_only: m.non_recursive_read_only,
         },
         None,
     ))
@@ -4650,12 +4661,13 @@ impl PodRuntime for RtPodRuntime {
         is_native_handler(runtime_handler)
     }
 
-    /// F-287: every read-only volume `rustkube-rt` binds is recursively
-    /// read-only. The recursive clone's root and each submount it carries
-    /// are remounted `ro` and verified from the trusted mountinfo (fail
-    /// closed, `launch::harden_volume_tree`), and propagation is refused
-    /// on a read-only mount, so no submount arrives later
-    /// (`launch` test `read_only_volume_makes_the_submounts_it_carries_read_only`).
+    /// F-287: `rustkube-rt` supports recursive read-only mounts (`Enabled`,
+    /// `IfPossible`, forced-RO, and the fail-closed default): the recursive
+    /// clone's root and every submount it carries are remounted `ro` and
+    /// verified from the trusted mountinfo (`launch::harden_volume_tree`).
+    /// Ordinary `readOnly: true` / `Disabled` binds opt into
+    /// `non_recursive_read_only` while keeping full tree-wide `nosuid`/`nodev`
+    /// and kernel pseudo-fs hardening.
     fn supports_recursive_read_only_for_handler(&self, runtime_handler: &str) -> bool {
         is_native_handler(runtime_handler)
     }
@@ -4978,6 +4990,7 @@ mod tests {
             sub_path: String::new(),
             container_path: "/data".to_owned(),
             read_only: false,
+            non_recursive_read_only: false,
             atomic_writer: false,
             kubelet_managed: false,
             create_missing_sub_path: false,
@@ -5543,6 +5556,7 @@ mod tests {
             sub_path: "made/by/kubelet".to_owned(),
             container_path: "/host".to_owned(),
             read_only: false,
+            non_recursive_read_only: false,
             atomic_writer: false,
             kubelet_managed: false,
             create_missing_sub_path: true,
@@ -5600,6 +5614,7 @@ mod tests {
             sub_path: "would-be-created".to_owned(),
             container_path: "/host".to_owned(),
             read_only: false,
+            non_recursive_read_only: false,
             atomic_writer: false,
             kubelet_managed: false,
             create_missing_sub_path: true,
@@ -5612,6 +5627,7 @@ mod tests {
             sub_path: String::new(),
             container_path: "/outside".to_owned(),
             read_only: false,
+            non_recursive_read_only: false,
             atomic_writer: false,
             kubelet_managed: false,
             create_missing_sub_path: false,
@@ -5643,6 +5659,7 @@ mod tests {
             sub_path: String::new(),
             container_path: "/data".to_owned(),
             read_only: false,
+            non_recursive_read_only: false,
             atomic_writer: false,
             kubelet_managed: true,
             create_missing_sub_path: false,
@@ -5676,6 +5693,7 @@ mod tests {
             sub_path: String::new(),
             container_path: "/plugins".to_owned(),
             read_only,
+            non_recursive_read_only: false,
             atomic_writer: false,
             kubelet_managed: true,
             create_missing_sub_path: false,
@@ -5788,6 +5806,7 @@ mod tests {
             sub_path: String::new(),
             container_path: "/data".to_owned(),
             read_only: false,
+            non_recursive_read_only: false,
             atomic_writer: false,
             kubelet_managed: true,
             create_missing_sub_path: false,
@@ -5854,6 +5873,7 @@ mod tests {
             sub_path: String::new(),
             container_path: "/data".to_owned(),
             read_only: true,
+            non_recursive_read_only: false,
             atomic_writer: false,
             kubelet_managed: false,
             create_missing_sub_path: false,
@@ -5899,6 +5919,7 @@ mod tests {
             sub_path: String::new(),
             container_path: "/var/lib/kubelet/pods".to_owned(),
             read_only: false,
+            non_recursive_read_only: false,
             atomic_writer: false,
             kubelet_managed: false,
             create_missing_sub_path: false,
@@ -5965,6 +5986,7 @@ mod tests {
             sub_path: String::new(),
             container_path: "/data".to_owned(),
             read_only: false,
+            non_recursive_read_only: false,
             atomic_writer: false,
             kubelet_managed: false,
             create_missing_sub_path: false,
@@ -6057,6 +6079,7 @@ mod tests {
             sub_path: String::new(),
             container_path: dst.to_owned(),
             read_only: false,
+            non_recursive_read_only: false,
             atomic_writer: false,
             kubelet_managed: !is_host_path,
             create_missing_sub_path: false,
@@ -6132,6 +6155,7 @@ mod tests {
             sub_path: String::new(),
             container_path: dst.to_owned(),
             read_only: false,
+            non_recursive_read_only: false,
             atomic_writer: false,
             kubelet_managed: !is_host_path,
             create_missing_sub_path: false,
@@ -6237,6 +6261,7 @@ mod tests {
                 sub_path: String::new(),
                 container_path: "/node".to_owned(),
                 read_only: false,
+                non_recursive_read_only: false,
                 atomic_writer: false,
                 kubelet_managed: false,
                 create_missing_sub_path: false,
@@ -6249,6 +6274,7 @@ mod tests {
                 sub_path: String::new(),
                 container_path: "/tmp/sonobuoy/results".to_owned(),
                 read_only: false,
+                non_recursive_read_only: false,
                 atomic_writer: false,
                 kubelet_managed: true,
                 create_missing_sub_path: true,
@@ -6261,6 +6287,7 @@ mod tests {
                 sub_path: String::new(),
                 container_path: "/via-sym".to_owned(),
                 read_only: true,
+                non_recursive_read_only: false,
                 atomic_writer: false,
                 kubelet_managed: false,
                 create_missing_sub_path: false,
@@ -6896,6 +6923,7 @@ mod tests {
             sub_path: String::new(),
             container_path: "/data".to_owned(),
             read_only: true,
+            non_recursive_read_only: false,
             atomic_writer: false,
             kubelet_managed: false,
             create_missing_sub_path: false,
@@ -7324,6 +7352,7 @@ mod tests {
             sub_path: String::new(),
             container_path: "/plugins".to_owned(),
             read_only: false,
+            non_recursive_read_only: false,
             atomic_writer: false,
             kubelet_managed: true,
             create_missing_sub_path: false,
