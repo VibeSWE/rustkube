@@ -219,7 +219,9 @@ fn apply_pod_dns_config(out: &mut ParsedResolv, dns_cfg: &v1::PodDNSConfig) -> R
     }
     for search in &dns_cfg.searches {
         let trimmed = search.trim();
-        if !is_valid_dns_domain(trimmed) {
+        // Upstream `validatePodDNSConfig` accepts the root search path `"."`
+        // as-is (and RFC 1123 labels with underscores in the rest).
+        if trimmed != "." && !is_valid_dns_domain(trimmed) {
             return Err(format!("invalid dnsConfig search domain {search:?}"));
         }
         push_unique(&mut out.searches, trimmed.to_owned());
@@ -603,6 +605,19 @@ mod tests {
         assert_eq!(
             rendered,
             "nameserver 10.96.0.10\nsearch default.svc.cluster.local svc.cluster.local cluster.local extra.internal\noptions ndots:3 edns0\n"
+        );
+    }
+
+    #[test]
+    fn dns_config_accepts_root_and_underscore_search_paths() {
+        let mut pod = pod_in("default", "ClusterFirst");
+        pod.spec.dns_config = Some(dns_cfg(&[], &[".", "_sip._tcp.abc_d.example.com"], &[]));
+        let rendered = render_pod_resolv_conf(&pod, &kubelet_cfg(), None)
+            .unwrap()
+            .expect("resolv.conf");
+        assert_eq!(
+            rendered,
+            "nameserver 10.96.0.10\nsearch default.svc.cluster.local svc.cluster.local cluster.local . _sip._tcp.abc_d.example.com\noptions ndots:5\n"
         );
     }
 

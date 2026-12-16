@@ -2265,3 +2265,140 @@ fn udp_slice_digest_follows_upstream_cleanup_trigger() {
     // Input order does not matter.
     assert_eq!(digest(&[svc(53)], &[v6, v4()]), base);
 }
+
+#[test]
+fn service_proxy_name_label_disables_service_proxy_and_updates_restore_it() {
+    let cfg = ProxyConfig::for_node("node-a");
+    let mut svc = make_service(
+        "default",
+        "managed-elsewhere",
+        ServiceSpec {
+            cluster_ip: "10.96.5.10".to_owned(),
+            cluster_ips: vec!["10.96.5.10".to_owned()],
+            ports: vec![ServicePort {
+                name: "http".to_owned(),
+                protocol: "TCP".to_owned(),
+                port: 80,
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+    );
+    let slice = make_slice(
+        "default",
+        "slice",
+        "managed-elsewhere",
+        "IPv4",
+        vec![EndpointPort {
+            name: Some("http".to_owned()),
+            protocol: Some("TCP".to_owned()),
+            port: Some(8080),
+            ..EndpointPort::default()
+        }],
+        vec![ep_ready("10.0.1.5", Some("node-a"))],
+    );
+    let state = ProxyState::from_snapshots(
+        &cfg,
+        std::slice::from_ref(&svc),
+        std::slice::from_ref(&slice),
+    );
+    assert_eq!(state.service_count(), 1);
+    assert_eq!(state.dispatch_count(), 1);
+
+    svc.metadata
+        .labels
+        .get_or_insert_with(BTreeMap::new)
+        .insert(
+            "service.kubernetes.io/service-proxy-name".to_owned(),
+            "foo-bar".to_owned(),
+        );
+    let disabled = ProxyState::from_snapshots(
+        &cfg,
+        std::slice::from_ref(&svc),
+        std::slice::from_ref(&slice),
+    );
+    assert_eq!(disabled.service_count(), 0);
+    assert_eq!(disabled.dispatch_count(), 0);
+
+    svc.metadata.labels = None;
+    let restored = ProxyState::from_snapshots(
+        &cfg,
+        std::slice::from_ref(&svc),
+        std::slice::from_ref(&slice),
+    );
+    assert_eq!(restored.service_count(), 1);
+    assert_eq!(restored.dispatch_count(), 1);
+}
+
+#[test]
+fn headless_labelled_endpoint_slice_is_ignored() {
+    let cfg = ProxyConfig::for_node("node-a");
+    let svc = make_service(
+        "default",
+        "custom-endpoints",
+        ServiceSpec {
+            cluster_ip: "10.96.5.11".to_owned(),
+            cluster_ips: vec!["10.96.5.11".to_owned()],
+            ports: vec![ServicePort {
+                name: "port80".to_owned(),
+                protocol: "TCP".to_owned(),
+                port: 80,
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+    );
+    let mut slice = make_slice(
+        "default",
+        "custom-slice",
+        "custom-endpoints",
+        "IPv4",
+        vec![EndpointPort {
+            name: Some("port80".to_owned()),
+            protocol: Some("TCP".to_owned()),
+            port: Some(8090),
+            ..EndpointPort::default()
+        }],
+        vec![ep_ready("10.0.1.6", None)],
+    );
+    slice
+        .metadata
+        .labels
+        .as_mut()
+        .unwrap()
+        .insert("service.kubernetes.io/headless".to_owned(), String::new());
+
+    let state = ProxyState::from_snapshots(&cfg, std::slice::from_ref(&svc), &[slice]);
+    let no_slices = ProxyState::from_snapshots(&cfg, std::slice::from_ref(&svc), &[]);
+    assert_eq!(state.service_count(), 1);
+    let rule = state
+        .services
+        .values()
+        .next()
+        .expect("service rule still present with no backends");
+    assert_eq!(rule.internal_endpoints.len(), 0);
+    assert_eq!(rule.external_endpoints.len(), 0);
+    assert_eq!(state.dispatch_v4, no_slices.dispatch_v4);
+    assert_eq!(state.dispatch_v6, no_slices.dispatch_v6);
+    assert_eq!(state.services, no_slices.services);
+
+    // Without the label, the same slice produces a backend target.
+    let visible = make_slice(
+        "default",
+        "custom-slice",
+        "custom-endpoints",
+        "IPv4",
+        vec![EndpointPort {
+            name: Some("port80".to_owned()),
+            protocol: Some("TCP".to_owned()),
+            port: Some(8090),
+            ..EndpointPort::default()
+        }],
+        vec![ep_ready("10.0.1.6", None)],
+    );
+    let state = ProxyState::from_snapshots(&cfg, &[svc], &[visible]);
+    assert_eq!(state.service_count(), 1);
+    let rule = state.services.values().next().expect("service rule");
+    assert_eq!(rule.internal_endpoints.len(), 1);
+    assert_eq!(rule.internal_endpoints[0].port, 8090);
+}

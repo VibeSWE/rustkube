@@ -2794,6 +2794,9 @@ pub struct AgentHandle {
     /// F-208: the bridge-prerequisite watch behind the kubelet's pod
     /// network hold; stopped first on shutdown.
     bridge_watch: Option<BridgeWatch>,
+    /// Node-local kube-proxy self-check URLs (`/healthz` :10256, `/proxyMode`
+    /// :10249) while the Service proxy is active.
+    proxy_status_servers: Option<rustkube_server_single::kube_proxy_urls::KubeProxyStatusServers>,
     /// The kubelet endpoint task (`None`: no endpoint).
     endpoint: Option<JoinHandle<()>>,
     endpoint_state: watch::Receiver<EndpointState>,
@@ -2951,7 +2954,7 @@ impl AgentHandle {
     /// `rustkube uninstall` removes it.
     ///
     /// Returns the proxy's terminal error, if any.
-    pub async fn shutdown(self) -> Option<String> {
+    pub async fn shutdown(mut self) -> Option<String> {
         self.bg.shutdown();
         if let Some(w) = self.bridge_watch {
             w.stop().await;
@@ -2964,6 +2967,9 @@ impl AgentHandle {
                 Ok(Err(e)) => Some(e.to_string()),
                 Err(e) => Some(format!("proxy task: {e}")),
             };
+        }
+        if let Some(servers) = self.proxy_status_servers.take() {
+            servers.shutdown().await;
         }
         if let Some((_, task, _)) = self.netpol {
             // Fail-closed: the netpol table is never deleted on shutdown.
@@ -4035,6 +4041,7 @@ fn spawn_lb_speaker(
 ///
 /// # Errors
 /// Invalid configuration, bootstrap/CSR failure, or kubelet start failure.
+#[allow(clippy::too_many_lines)]
 pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError> {
     cfg.validate()?;
     let route = Box::pin(start_api_route(&cfg)).await?;
@@ -4139,6 +4146,13 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
             return Err(e);
         }
     };
+    let proxy_status_servers = if proxy.is_some() && matches!(cfg.proxy, AgentProxy::Nftables) {
+        rustkube_server_single::kube_proxy_urls::KubeProxyStatusServers::start("nftables")
+            .await
+            .ok()
+    } else {
+        None
+    };
     let network = default_network::spawn(&cfg, add_gate, &client, bg.signal());
     spawn_lb_speaker(&kubelet, &cfg, &client, published_lb, bg.signal());
     let node_shutdown = kubelet.arm_node_shutdown(cfg.drain_on_sleep);
@@ -4155,6 +4169,7 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
         bg,
         rotator,
         proxy,
+        proxy_status_servers,
         netpol,
         bridge_watch,
         endpoint,

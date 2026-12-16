@@ -3922,6 +3922,26 @@ api_kind!(ServiceCIDR, rk_api_networking::ServiceCIDRList, SERVICECIDRS {
     fn validate_status_update(&self, old: &Self) -> ErrorList {
         rk_api_networking::validation::validate_service_cidr_status_update(self, old)
     }
+
+    /// Mirrors the `service-cidr-controller`'s immediate Ready publication:
+    /// every newly created non-deleting ServiceCIDR is usable by the Service
+    /// allocator and reported `Ready=True` (upstream
+    /// `pkg/controller/servicecidrs/servicecidrs_controller.go`).
+    fn stamp_create_time(&mut self, now: rk_api_meta::Time) {
+        let message = if self.metadata.name == "kubernetes" {
+            "Kubernetes default Service CIDR is ready"
+        } else {
+            "Kubernetes Service CIDR is ready"
+        };
+        self.status.conditions = vec![rk_api_meta::Condition {
+            type_: "Ready".to_owned(),
+            status: "True".to_owned(),
+            observed_generation: 0,
+            last_transition_time: now,
+            reason: String::new(),
+            message: message.to_owned(),
+        }];
+    }
 });
 
 // ---------------------------------------------------------------------------

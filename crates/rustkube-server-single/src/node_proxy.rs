@@ -149,6 +149,10 @@ pub(crate) fn build_node_proxy(
                 .collect(),
             ..KubeletClientConfig::default()
         },
+        // Upstream parity: `pods/proxy` and `services/proxy` reach
+        // host-network pods (e.g. the upstream DNS probe reads results through
+        // the pod proxy), while loopback/link-local destinations stay refused.
+        allow_host_network_pods: true,
         ..NodeProxyConfig::default()
     })
     .map_err(|e| err_server(format!("build kubelet client: {e}")))?;

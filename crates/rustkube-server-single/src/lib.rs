@@ -63,6 +63,7 @@ pub mod heap_trim;
 pub mod history;
 pub mod host_shutdown;
 mod https;
+pub mod kube_proxy_urls;
 pub mod kubelet_configz;
 pub mod kubelet_env;
 pub mod lb;

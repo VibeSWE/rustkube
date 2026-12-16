@@ -4151,6 +4151,72 @@ fn networking_kinds_validate_create_update_and_status() {
     );
 }
 
+/// `[sig-network] Service CIDRs should create Services and serve on different
+/// Service CIDRs`: a newly created ServiceCIDR reports Ready=True and its
+/// address range is accepted for explicitly requested ClusterIPs.
+#[test]
+fn r5_service_cidr_ready_and_explicit_cluster_ip_in_dynamic_cidr() {
+    let a = api();
+    const CIDRS: &str = "/apis/networking.k8s.io/v1/servicecidrs";
+    let (c, sc) = req(
+        &a,
+        Method::Post,
+        CIDRS,
+        json!({"apiVersion": "networking.k8s.io/v1", "kind": "ServiceCIDR",
+               "metadata": {"name": "test-svc-cidr"},
+               "spec": {"cidrs": ["203.0.113.0/24"]}}),
+    );
+    assert_eq!(c, 201, "{sc}");
+    assert_eq!(sc["status"]["conditions"][0]["type"], "Ready", "{sc}");
+    assert_eq!(sc["status"]["conditions"][0]["status"], "True", "{sc}");
+
+    let (c, svc) = req(
+        &a,
+        Method::Post,
+        "/api/v1/namespaces/default/services",
+        json!({"apiVersion": "v1", "kind": "Service",
+               "metadata": {"name": "cidr1-test"},
+               "spec": {"clusterIP": "203.0.113.10", "type": "NodePort",
+                        "ports": [{"port": 80, "name": "http"}]}}),
+    );
+    assert_eq!(c, 201, "{svc}");
+    assert_eq!(svc["spec"]["clusterIP"], "203.0.113.10", "{svc}");
+    assert_eq!(svc["spec"]["clusterIPs"][0], "203.0.113.10", "{svc}");
+
+    // Out-of-range addresses are still rejected.
+    let (c, err) = req(
+        &a,
+        Method::Post,
+        "/api/v1/namespaces/default/services",
+        json!({"apiVersion": "v1", "kind": "Service",
+               "metadata": {"name": "outside-test"},
+               "spec": {"clusterIP": "198.51.100.10", "types": "ClusterIP",
+                        "ports": [{"port": 80}]}}),
+    );
+    assert_eq!(c, 422, "{err}");
+
+    // A ServiceCIDR marked Ready=False no longer authorizes addresses in it.
+    let mut not_ready = sc.clone();
+    not_ready["status"]["conditions"][0]["status"] = json!("False");
+    let (c, updated) = req(
+        &a,
+        Method::Put,
+        &format!("{CIDRS}/test-svc-cidr/status"),
+        not_ready,
+    );
+    assert_eq!(c, 200, "{updated}");
+    let (c, err) = req(
+        &a,
+        Method::Post,
+        "/api/v1/namespaces/default/services",
+        json!({"apiVersion": "v1", "kind": "Service",
+               "metadata": {"name": "disabled-test"},
+               "spec": {"clusterIP": "203.0.113.11",
+                        "ports": [{"port": 80}]}}),
+    );
+    assert_eq!(c, 422, "{err}");
+}
+
 #[test]
 fn ingress_class_tracks_metadata_generation() {
     let a = api();
