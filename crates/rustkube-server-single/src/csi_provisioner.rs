@@ -1283,18 +1283,12 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
                         }
                     }
                 }
-                ClaimDecision::WrongNode(other) => {
-                    active_keys.insert(key.clone());
-                    if self.retries.ready(&key) {
-                        let msg = format!(
-                            "{DRIVER_NAME} volumes are local to node {}; node {other} was selected",
-                            self.node
-                        );
-                        self.warn(&key, claim_ref(pvc), "ProvisioningFailed", msg)
-                            .await;
-                    }
-                }
-                ClaimDecision::Skip | ClaimDecision::Wait => {}
+                // Another worker node was selected for this claim: silently
+                // skip reconciliation so only the selected node provisions it
+                // (never emit spurious ProvisioningFailed warnings from every
+                // non-selected worker). Placement enforcement stays intact in
+                // `decide_claim` and `live_pvc_eligible`.
+                ClaimDecision::WrongNode(_) | ClaimDecision::Skip | ClaimDecision::Wait => {}
             }
         }
         let pv_by_name: BTreeMap<&str, &PersistentVolume> = pvs
@@ -5554,5 +5548,75 @@ mod tests {
         let rec = p.driver.volume(&vol_name).expect("committed volume");
         assert!(!rec.uncommitted && rec.pv_uid.as_deref() == Some(pv.metadata.uid.as_str()));
         assert!(p.retries.ready(&key));
+    }
+
+    /// Wave 5 multi-node WFFC regression: when a `WaitForFirstConsumer` PVC has
+    /// `volume.kubernetes.io/selected-node` pointing to another worker, a
+    /// non-selected worker's local CSI provisioner must silently skip the claim
+    /// (zero `ProvisioningFailed` warning events, zero backing volume created,
+    /// zero PV published) while preserving placement enforcement.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn non_selected_node_silently_skips_wffc_claim_without_warning_event() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (client, mut p) = hook_provisioner(&tmp, false);
+        // `hook_provisioner` runs as node `"n1"`; claim selects `"n2"`.
+        let sc = class("wffc-retain", DRIVER_NAME, true);
+        let claim = pvc(
+            "wffc-retain",
+            &[
+                (ANN_STORAGE_PROVISIONER, DRIVER_NAME),
+                (ANN_SELECTED_NODE, "n2"),
+            ],
+        );
+        let vol_name = volume_name_for(&claim).expect("vol name");
+        client
+            .create_typed(&p.ctx, &Kube::new(sc.clone()), &CreateOptions::default())
+            .await
+            .expect("seed sc");
+        client
+            .create_typed(&p.ctx, &Kube::new(claim.clone()), &CreateOptions::default())
+            .await
+            .expect("seed pvc");
+
+        Box::pin(p.pass(
+            &[Arc::new(Kube::new(sc))],
+            &[],
+            &[Arc::new(Kube::new(claim))],
+        ))
+        .await;
+
+        assert!(
+            p.driver.volume(&vol_name).is_none(),
+            "non-selected node must not allocate backing storage"
+        );
+        assert!(
+            client
+                .get_typed::<PvObj>(
+                    &p.ctx,
+                    NamespaceScope::Cluster,
+                    &vol_name,
+                    &GetOptions::default(),
+                )
+                .await
+                .is_err(),
+            "non-selected node must not publish a PV"
+        );
+        let events = client
+            .list_typed::<Kube<Event>>(
+                &p.ctx,
+                NamespaceScope::Namespaced("default".to_owned()),
+                &rk_client_api::ListOptions::default(),
+            )
+            .await
+            .expect("list events");
+        assert!(
+            events.items.is_empty(),
+            "non-selected node must not emit ProvisioningFailed events: {:?}",
+            events
+                .items
+                .iter()
+                .map(|e| (&e.0.reason, &e.0.message))
+                .collect::<Vec<_>>()
+        );
     }
 }
