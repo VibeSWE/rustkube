@@ -114,7 +114,7 @@ fn web_service(ns: &str) -> Service {
         ..Service::default()
     };
     svc.spec.selector = Some(labels(&[("app", "web")]));
-    svc.spec.cluster_ip = "10.96.0.10".to_owned();
+    "10.96.0.10".clone_into(&mut svc.spec.cluster_ip);
     svc.spec.cluster_ips = vec!["10.96.0.10".to_owned()];
     svc.spec.ip_families = vec!["IPv4".to_owned()];
     svc.spec.ports = vec![ServicePort {

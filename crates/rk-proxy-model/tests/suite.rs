@@ -2003,10 +2003,7 @@ fn r11_superseded_duplicate_endpoint_neither_routes_nor_serves() {
             port(),
             vec![ep(false, false)],
         );
-        for slices in [
-            [draining.clone(), reused.clone()],
-            [reused.clone(), draining.clone()],
-        ] {
+        for slices in [[draining.clone(), reused.clone()], [reused, draining]] {
             let st = ProxyState::from_snapshots(&cfg, std::slice::from_ref(&svc), &slices);
             let rule = st.services.values().next().expect("rule");
             let what = format!("{protocol} {}", slices[0].metadata.name);
@@ -2086,7 +2083,7 @@ fn r12_r11_1_published_ready_replacement_keeps_its_route() {
             );
             for slices in [
                 [draining.clone(), replacement.clone()],
-                [replacement.clone(), draining.clone()],
+                [replacement, draining],
             ] {
                 let st = ProxyState::from_snapshots(&cfg, std::slice::from_ref(&svc), &slices);
                 let rule = st.services.values().next().expect("rule");

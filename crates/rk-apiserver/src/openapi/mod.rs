@@ -1947,7 +1947,7 @@ mod tests {
             assert!(!dst.contains_key("Foo_v1002"));
         }
         // The extension's own names are never handed out either.
-        let mut own = src.clone();
+        let mut own = src;
         own.insert("Foo_v1002".into(), json!({"type": "boolean"}));
         for budget in [None, Some(0)] {
             let r = renames_in_constant_work(&index, &dst, &own, budget);
@@ -2202,7 +2202,7 @@ mod tests {
         }
         // The extension's own suffixes inside the interval are skipped.
         let (lo, _) = rebuilt.free("Foo");
-        let mut own = src.clone();
+        let mut own = src;
         for n in [lo, lo + 1, lo + 3] {
             own.insert(format!("Foo_v{n}"), json!({"type": "boolean"}));
         }

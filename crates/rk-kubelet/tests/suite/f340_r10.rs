@@ -36,7 +36,7 @@ async fn sidecar(evidence: Evidence) {
         apps.push(sibling);
     }
     let mut p = pod("job", apps);
-    p.spec.restart_policy = "OnFailure".to_owned();
+    "OnFailure".clone_into(&mut p.spec.restart_policy);
     p.spec.init_containers = vec![side];
     let uid = h.create_pod(&p).metadata.uid;
     wait_until("side and app", LIMIT, || {
@@ -253,7 +253,7 @@ async fn rule_successor(init: bool, issued: bool) {
     } else {
         pod("job", vec![ruled("app")])
     };
-    p.spec.restart_policy = "OnFailure".to_owned();
+    "OnFailure".clone_into(&mut p.spec.restart_policy);
     let name = if init { "setup" } else { "app" };
     let uid = h.create_pod(&p).metadata.uid;
     wait_until("first published", LIMIT, || running(&h, "job", name)).await;
@@ -365,7 +365,7 @@ async fn never_first(issued: bool) {
     let store = Arc::new(CheckpointDir::in_memory_fresh());
     let mut h = on_store(&store).await;
     let mut p = pod("job", vec![container("once")]);
-    p.spec.restart_policy = "Never".to_owned();
+    "Never".clone_into(&mut p.spec.restart_policy);
     arm_cut(&h, "once", issued);
     let uid = h.create_pod(&p).metadata.uid;
     let first = cut(&mut h, &store, &uid, "once", 0, issued).await;

@@ -3885,12 +3885,12 @@ fn select_trust_bundles(
     let mut label = String::new();
     let mut bundles = Vec::new();
     if let Some(bundle_name) = ctb.name.as_deref().filter(|s| !s.is_empty()) {
-        label = bundle_name.to_owned();
+        bundle_name.clone_into(&mut label);
         if let Some(Some(pem)) = sources.cluster_trust_bundles_by_name.get(bundle_name) {
             bundles.push(pem.clone());
         }
     } else if let Some(signer) = ctb.signer_name.as_deref().filter(|s| !s.is_empty()) {
-        label = signer.to_owned();
+        signer.clone_into(&mut label);
         // Upstream Kubernetes: a nil `labelSelector` matches NOTHING;
         // an empty `{}` `labelSelector` matches ALL bundles of `signerName`.
         if let Some(sel) = ctb.label_selector.as_deref() {
@@ -7926,8 +7926,8 @@ mod shutdown_plan_tests {
 
         // Pod deletion unmounts everything still mounted and removes the pod
         // directory with its markers.
-        fake.mount(token.clone());
-        fake.mount(secret.clone());
+        fake.mount(token);
+        fake.mount(secret);
         assert_eq!(
             mgr.teardown_counted_with(&fake, uid).expect("teardown"),
             (3, 3)

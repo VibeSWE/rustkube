@@ -28,6 +28,7 @@
 #![forbid(unsafe_code)]
 #![allow(
     clippy::unwrap_used,
+    clippy::expect_used,
     clippy::panic,
     clippy::indexing_slicing,
     clippy::too_many_lines,
@@ -716,10 +717,10 @@ impl AdmissionPlugin for ConnectAdmission {
                 e.command = Some(vec!["upper".to_owned(), "42".to_owned()]);
             }
             Some(ConnectOptions::PodAttach(a)) if a.container == "mutate-to-b" => {
-                a.container = "b".to_owned();
+                "b".clone_into(&mut a.container);
             }
             Some(ConnectOptions::PodProxy(p)) if p.path == "/admission/rewrite" => {
-                p.path = "/admission/rewritten".to_owned();
+                "/admission/rewritten".clone_into(&mut p.path);
             }
             Some(ConnectOptions::PodPortForward(pf)) if attrs.name.starts_with("narrow") => {
                 pf.ports.truncate(1);
@@ -731,7 +732,7 @@ impl AdmissionPlugin for ConnectAdmission {
             ) if path == "/allowed/climb" => {
                 // A mutator re-introducing dot segments after the API
                 // server's normalization.
-                *path = "/allowed/../secret".to_owned();
+                "/allowed/../secret".clone_into(path);
             }
             Some(
                 ConnectOptions::PodProxy(rk_api_core::PodProxyOptions { path, .. })
@@ -739,12 +740,12 @@ impl AdmissionPlugin for ConnectAdmission {
                 | ConnectOptions::NodeProxy(rk_api_core::NodeProxyOptions { path, .. }),
             ) if path == "/allowed/query" || path == "/allowed/fragment" => {
                 // A mutator smuggling a query / fragment into the path.
-                *path = if path == "/allowed/query" {
+                if path == "/allowed/query" {
                     "/allowed/x?y=1"
                 } else {
                     "/allowed/x#frag"
                 }
-                .to_owned();
+                .clone_into(path);
             }
             _ => {}
         }

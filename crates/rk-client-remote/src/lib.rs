@@ -57,7 +57,7 @@ pub use watch::{
 };
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::too_many_lines)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
 mod tests {
     use rk_client_api::{
         ClientErrorKind, CollectionRef, CreateOptions, DeleteCollectionOptions, DeleteOptions,

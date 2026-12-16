@@ -438,7 +438,7 @@ mod tests {
             Request::Rejoin,
             Request::Status,
         ] {
-            assert_eq!(Request::parse(&r.encode()), Ok(r.clone()));
+            assert_eq!(Request::parse(&r.encode()), Ok(r));
         }
         assert_eq!(
             Request::Drain(Some(periods(30, 10))).encode(),

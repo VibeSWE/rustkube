@@ -901,8 +901,8 @@ mod tests {
         d.store_durable(&deeper, tmp.path(), &dirs).unwrap();
         let synced: Vec<PathBuf> = locked(&trace).iter().map(|r| r.dir.clone()).collect();
         let chain = [
-            deeper.clone(),
-            nested.clone(),
+            deeper,
+            nested,
             tmp.path().join("a"),
             tmp.path().to_path_buf(),
         ];

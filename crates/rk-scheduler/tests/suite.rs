@@ -87,7 +87,7 @@ fn bump(mut p: Pod) -> Pod {
 
 fn node(name: &str, cpu: &str, mem: &str) -> Node {
     let mut n = Node::default();
-    n.metadata.name = name.to_owned();
+    name.clone_into(&mut n.metadata.name);
     n.metadata.uid = format!("uid-{name}");
     n.metadata.resource_version = next_rv();
     n.metadata.labels = Some(smap(&[("kubernetes.io/hostname", name)]));
@@ -127,12 +127,12 @@ fn container(name: &str, cpu: &str, mem: &str) -> Container {
 
 fn pod(ns: &str, name: &str, cpu: &str, mem: &str) -> Pod {
     let mut p = Pod::default();
-    p.metadata.namespace = ns.to_owned();
-    p.metadata.name = name.to_owned();
+    ns.clone_into(&mut p.metadata.namespace);
+    name.clone_into(&mut p.metadata.name);
     p.metadata.uid = format!("uid-{ns}-{name}");
     p.metadata.resource_version = next_rv();
     p.spec.containers = Some(vec![container("app", cpu, mem)]);
-    p.status.phase = "Pending".to_owned();
+    "Pending".clone_into(&mut p.status.phase);
     p
 }
 
@@ -146,8 +146,8 @@ fn labeled(mut p: Pod, k: &str, v: &str) -> Pod {
 
 fn on_node(mut p: Pod, n: &str) -> Pod {
     p.metadata.resource_version = next_rv();
-    p.spec.node_name = n.to_owned();
-    p.status.phase = "Running".to_owned();
+    n.clone_into(&mut p.spec.node_name);
+    "Running".clone_into(&mut p.status.phase);
     p
 }
 
@@ -2774,20 +2774,20 @@ fn core_reuses_compiled_pod_until_rv_or_selector_sources_change() {
 
 fn replica_set(name: &str, app: &str, uid: &str, rv: &str) -> ReplicaSet {
     let mut rs = ReplicaSet::default();
-    rs.metadata.namespace = "default".to_owned();
-    rs.metadata.name = name.to_owned();
-    rs.metadata.uid = uid.to_owned();
-    rs.metadata.resource_version = rv.to_owned();
+    "default".clone_into(&mut rs.metadata.namespace);
+    name.clone_into(&mut rs.metadata.name);
+    uid.clone_into(&mut rs.metadata.uid);
+    rv.clone_into(&mut rs.metadata.resource_version);
     rs.spec.selector = selector("app", app);
     rs
 }
 
 fn service(name: &str, app: &str, uid: &str, rv: &str) -> Service {
     let mut svc = Service::default();
-    svc.metadata.namespace = "default".to_owned();
-    svc.metadata.name = name.to_owned();
-    svc.metadata.uid = uid.to_owned();
-    svc.metadata.resource_version = rv.to_owned();
+    "default".clone_into(&mut svc.metadata.namespace);
+    name.clone_into(&mut svc.metadata.name);
+    uid.clone_into(&mut svc.metadata.uid);
+    rv.clone_into(&mut svc.metadata.resource_version);
     svc.spec.selector = Some(smap(&[("app", app)]));
     svc
 }
@@ -3076,7 +3076,7 @@ fn nominee(name: &str, node_name: &str, prio: i32, schedulable: bool) -> Pod {
     if !schedulable {
         p.spec.node_selector = Some(smap(&[("never", "true")]));
     }
-    p.status.nominated_node_name = node_name.to_owned();
+    node_name.clone_into(&mut p.status.nominated_node_name);
     p
 }
 
@@ -3229,7 +3229,7 @@ fn r3_watch_confirmed_bind_is_reported_once_and_completion_deduplicated() {
         ("ns/web", "n1")
     );
     // A further watch update of the bound pod does not re-confirm.
-    add_pod(&mut c, on_node(p.clone(), "n1"));
+    add_pod(&mut c, on_node(p, "n1"));
     assert!(c.take_watch_confirmed().is_empty());
     assert_eq!(
         c.on_bind_completion(&req.key, &req.uid, req.attempt, BindOutcome::Bound, None),
@@ -3926,7 +3926,7 @@ mod volume_binding {
 
     fn pv(name: &str, size: &str, class: &str, zone: &str) -> PersistentVolume {
         let mut pv = PersistentVolume::default();
-        pv.metadata.name = name.to_owned();
+        name.clone_into(&mut pv.metadata.name);
         pv.metadata.uid = format!("uid-pv-{name}");
         pv.metadata.resource_version = next_rv();
         pv.spec.capacity = Some(qmap(&[("storage", size)]));
@@ -3949,20 +3949,20 @@ mod volume_binding {
                 }]),
             })),
         }));
-        pv.status.phase = "Available".to_owned();
+        "Available".clone_into(&mut pv.status.phase);
         pv
     }
 
     fn pvc(name: &str, size: &str, class: &str) -> PersistentVolumeClaim {
         let mut c = PersistentVolumeClaim::default();
-        c.metadata.namespace = "ns".to_owned();
-        c.metadata.name = name.to_owned();
+        "ns".clone_into(&mut c.metadata.namespace);
+        name.clone_into(&mut c.metadata.name);
         c.metadata.uid = format!("uid-pvc-{name}");
         c.metadata.resource_version = next_rv();
         c.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
         c.spec.resources.requests = Some(qmap(&[("storage", size)]));
         c.spec.storage_class_name = Some(class.to_owned());
-        c.status.phase = "Pending".to_owned();
+        "Pending".clone_into(&mut c.status.phase);
         c
     }
 
@@ -3973,14 +3973,14 @@ mod volume_binding {
     ) -> PersistentVolumeClaim {
         claim.spec.volume_name.clone_from(&vol.metadata.name);
         claim.metadata.annotations = Some(smap(&[(ANN_BIND_COMPLETED, "yes")]));
-        claim.status.phase = "Bound".to_owned();
+        "Bound".clone_into(&mut claim.status.phase);
         vol.spec.claim_ref = Some(Box::new(ObjectReference {
             namespace: "ns".to_owned(),
             name: claim.metadata.name.clone(),
             uid: claim.metadata.uid.clone(),
             ..ObjectReference::default()
         }));
-        vol.status.phase = "Bound".to_owned();
+        "Bound".clone_into(&mut vol.status.phase);
         claim
     }
 
@@ -4214,7 +4214,7 @@ mod volume_binding {
             Some(CycleOutcome::Bind(r)) => r,
             other => panic!("expected bind, got {other:?}"),
         };
-        let plan = req.volumes.clone().expect("plan");
+        let plan = req.volumes.expect("plan");
         assert_eq!(plan.provisions.len(), 1);
         assert_eq!(
             annotation(&plan.provisions[0].pvc.metadata, ANN_SELECTED_NODE),
@@ -4369,7 +4369,7 @@ mod volume_binding {
         let p = with_claims(pod("ns", "p1", "100m", "64Mi"), &["c1"]);
         add_pod(&mut c, p.clone());
         let req = expect_bind(&mut c);
-        let rx = req.retired.clone().expect("a PreBind cancellation channel");
+        let rx = req.retired.expect("a PreBind cancellation channel");
         assert!(rx.has_changed().is_ok(), "live while the ticket lives");
         c.on_pod_event(&deleted(PodObject(bump(p))));
         assert!(rx.has_changed().is_err(), "closed once the ticket retired");
@@ -5134,7 +5134,7 @@ mod dogfood_shadow {
     }
 
     fn ours(mut p: Pod) -> Pod {
-        p.spec.scheduler_name = OWN.to_owned();
+        OWN.clone_into(&mut p.spec.scheduler_name);
         p
     }
 
@@ -5311,7 +5311,7 @@ mod dogfood_shadow {
         let err = node_admits(&p, &one_slot, &[&tiny]).unwrap_err();
         assert!(err.contains("Too many pods"), "{err}");
         // Extended resources missing from allocatable filter the node.
-        let mut gpu = p.clone();
+        let mut gpu = p;
         gpu.spec.containers.as_mut().unwrap()[0]
             .resources
             .requests
@@ -10034,7 +10034,7 @@ mod preemption_dra_integration {
         // Trigger a scheduling-relevant update so `pre` re-enters activeQ and
         // starts attempt #2 on the SAME `(pod_uid, "n1")` before attempt #1's
         // late Cancelled completion arrives!
-        let mut pre_v2 = pre.clone();
+        let mut pre_v2 = pre;
         pre_v2.metadata.resource_version = next_rv();
         pre_v2
             .metadata
@@ -12082,7 +12082,7 @@ mod preemption_dra_integration {
         fn fpga_allocation(ts: Time) -> AllocationResult {
             let mut a = node_a_allocation("f0", "n1", 0);
             a.allocation_timestamp = Some(ts);
-            a.devices.results[0].driver = "fpga.example.com".to_owned();
+            "fpga.example.com".clone_into(&mut a.devices.results[0].driver);
             a.devices.results[0].binding_conditions = vec!["Ready".to_owned()];
             a.devices.results[0].binding_failure_conditions = vec!["Failed".to_owned()];
             a
@@ -17030,7 +17030,7 @@ mod preemption_dra_integration {
                 let claim_key = format!("ns/{ext_claim_name}");
 
                 // Claim watch delivers Deleted BEFORE delayed BindDone arrives!
-                let mut del_claim = claim_obj.clone();
+                let mut del_claim = claim_obj;
                 del_claim.metadata.resource_version = (del_claim
                     .metadata
                     .resource_version
@@ -20047,7 +20047,7 @@ mod preemption_dra_integration {
             let mut changed = pre;
             changed.metadata.resource_version = next_rv();
             if nomination_moved {
-                changed.status.nominated_node_name = "n-elsewhere".to_owned();
+                "n-elsewhere".clone_into(&mut changed.status.nominated_node_name);
             } else {
                 changed
                     .metadata

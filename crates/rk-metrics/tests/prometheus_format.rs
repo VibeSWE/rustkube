@@ -1,6 +1,7 @@
 //! Prometheus Text Exposition Format 0.0.4 & OpenMetrics 1.0.0 specification tests,
 //! float formatting edge cases, and upstream Kubernetes v1.37 parity verification.
 
+#![allow(clippy::expect_used)]
 #![forbid(unsafe_code)]
 #![allow(clippy::panic, clippy::too_many_lines, clippy::cognitive_complexity)]
 

@@ -38,7 +38,12 @@
 //! the handler is covered through the shipped-server suite) and the
 //! custom-metrics rows that only differ by the fake REST payload.
 
-#![allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::too_many_lines)]
+#![allow(
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::too_many_lines
+)]
 
 use std::collections::VecDeque;
 
@@ -1931,7 +1936,7 @@ fn test_scale_to_zero_behavior() {
         status_replicas: 0,
         reported_levels: vec![3000],
         initial_conditions: out.status.as_ref().unwrap().status.conditions.clone(),
-        ..base.clone()
+        ..base
     };
     let out = back.run();
     assert_eq!(out.scale_updates, vec![3]);

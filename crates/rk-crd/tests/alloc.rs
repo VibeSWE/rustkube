@@ -3,7 +3,12 @@
 //! allocation probes of the custom resource hot paths (CEL rule walk on
 //! every write, server-side `Table` rendering, webhook conversion).
 
-#![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;

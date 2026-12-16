@@ -457,12 +457,14 @@ struct Guard<'a>(Option<MutexGuard<'a, Inner>>);
 
 impl Deref for Guard<'_> {
     type Target = Inner;
+    #[allow(clippy::expect_used)] // RAII invariant: Option is only taken in Drop
     fn deref(&self) -> &Inner {
         self.0.as_ref().expect("guard is only emptied in Drop")
     }
 }
 
 impl DerefMut for Guard<'_> {
+    #[allow(clippy::expect_used)] // RAII invariant: Option is only taken in Drop
     fn deref_mut(&mut self) -> &mut Inner {
         self.0.as_mut().expect("guard is only emptied in Drop")
     }

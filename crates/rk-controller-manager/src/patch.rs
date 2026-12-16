@@ -324,7 +324,7 @@ pub(crate) async fn send_object_patch<S: WriteSink, T: ApiKind>(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use rk_api_apps::{Deployment, DeploymentStatus, ReplicaSet, ReplicaSetStatus};

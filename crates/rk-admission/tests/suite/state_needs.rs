@@ -122,7 +122,7 @@ fn pod(sa: &str, mirror: bool) -> Pod {
             MIRROR_POD_ANNOTATION_KEY.to_owned(),
             "x".to_owned(),
         )]));
-        p.spec.node_name = "n1".to_owned();
+        "n1".clone_into(&mut p.spec.node_name);
         p.metadata.owner_references.push(OwnerReference {
             api_version: "v1".to_owned(),
             kind: "Node".to_owned(),

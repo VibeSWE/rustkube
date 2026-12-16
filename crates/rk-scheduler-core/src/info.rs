@@ -1155,7 +1155,7 @@ fn compile_host_ports(interner: &mut Interner, pod: &PodInput) -> Box<[HostPort]
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use crate::input::{ContainerInput, units};

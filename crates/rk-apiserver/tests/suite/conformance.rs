@@ -178,7 +178,7 @@ fn sa_authenticator_over(
 
 fn review(a: &ChainAuthenticator, token: &str) -> rk_api_authentication::TokenReview {
     let mut r = rk_api_authentication::TokenReview::default();
-    r.spec.token = token.to_owned();
+    token.clone_into(&mut r.spec.token);
     block_on(a.authenticate_token_with_audiences(&r)).expect("TokenReview never errors")
 }
 
@@ -2351,7 +2351,7 @@ fn secret_string_data_is_merged_and_cleared() {
     assert!(o.get("stringData").is_none(), "{o}");
     let (_, o) = req(&a, Method::Get, &format!("{secrets}/s"), Value::Null);
     assert!(o.get("stringData").is_none());
-    let mut u = o.clone();
+    let mut u = o;
     u["stringData"] = json!({"c": "x"});
     let (c, o) = req(&a, Method::Put, &format!("{secrets}/s"), u);
     assert_eq!(c, 200, "{o}");
@@ -2462,7 +2462,7 @@ fn services_get_deterministic_cluster_ips_and_node_ports() {
     assert_eq!(c, 200, "{o}");
     assert_eq!(o["spec"]["clusterIP"], ip2);
     assert_eq!(o["spec"]["ports"][0]["nodePort"], np2);
-    let mut u = o.clone();
+    let mut u = o;
     u["spec"]["clusterIP"] = json!("10.96.0.9");
     u["spec"]["clusterIPs"] = json!(["10.96.0.9"]);
     assert_eq!(req(&a, Method::Put, &format!("{SVCS}/b"), u).0, 422);
@@ -2519,7 +2519,7 @@ fn sn2_service_type_change_drops_type_dependent_fields_and_releases_allocations(
     // 2. ClusterIP -> ExternalName with a CHANGED clusterIP must fail 422.
     let (c, s) = req(&a, Method::Post, SVCS, svc("sn2-ext-bad", "ClusterIP"));
     assert_eq!(c, 201, "{s}");
-    let mut bad = s.clone();
+    let mut bad = s;
     bad["spec"]["type"] = json!("ExternalName");
     bad["spec"]["externalName"] = json!("a.b");
     bad["spec"]["clusterIP"] = json!("10.96.0.99");
@@ -2534,7 +2534,7 @@ fn sn2_service_type_change_drops_type_dependent_fields_and_releases_allocations(
     np_svc["spec"]["ports"][0]["nodePort"] = json!(31801);
     let (c, s) = req(&a, Method::Post, SVCS, np_svc);
     assert_eq!(c, 201, "{s}");
-    let mut upd = s.clone();
+    let mut upd = s;
     upd["spec"]["type"] = json!("ClusterIP");
     let (c, o) = req(&a, Method::Put, &format!("{SVCS}/sn2-np"), upd);
     assert_eq!(c, 200, "{o}");
@@ -2550,7 +2550,7 @@ fn sn2_service_type_change_drops_type_dependent_fields_and_releases_allocations(
     np_bad["spec"]["ports"][0]["nodePort"] = json!(31802);
     let (c, s) = req(&a, Method::Post, SVCS, np_bad);
     assert_eq!(c, 201, "{s}");
-    let mut upd = s.clone();
+    let mut upd = s;
     upd["spec"]["type"] = json!("ClusterIP");
     upd["spec"]["ports"][0]["nodePort"] = json!(31803);
     assert_eq!(
@@ -2565,7 +2565,7 @@ fn sn2_service_type_change_drops_type_dependent_fields_and_releases_allocations(
     lb["spec"]["healthCheckNodePort"] = json!(31901);
     let (c, s) = req(&a, Method::Post, SVCS, lb);
     assert_eq!(c, 201, "{s}");
-    let mut upd = s.clone();
+    let mut upd = s;
     upd["spec"]["externalTrafficPolicy"] = json!("Cluster");
     let (c, o) = req(&a, Method::Put, &format!("{SVCS}/sn2-lb"), upd);
     assert_eq!(c, 200, "{o}");
@@ -2580,11 +2580,11 @@ fn sn2_service_type_change_drops_type_dependent_fields_and_releases_allocations(
     lb2["spec"]["loadBalancerClass"] = json!("example.com/lb");
     let (c, s) = req(&a, Method::Post, SVCS, lb2);
     assert_eq!(c, 201, "{s}");
-    let mut st = s.clone();
+    let mut st = s;
     st["status"] = json!({"loadBalancer": {"ingress": [{"ip": "203.0.113.10"}]}});
     let (c, s) = req(&a, Method::Put, &format!("{SVCS}/sn2-lb2/status"), st);
     assert_eq!(c, 200, "{s}");
-    let mut upd = s.clone();
+    let mut upd = s;
     upd["spec"]["type"] = json!("ClusterIP");
     let (c, o) = req(&a, Method::Put, &format!("{SVCS}/sn2-lb2"), upd);
     assert_eq!(c, 200, "{o}");
@@ -2776,7 +2776,7 @@ fn p1_1_legacy_service_without_cluster_ips_cannot_change_primary_ip() {
     // PUT attempting to change the immutable primary IP on the legacy stored
     // Service (whose raw storage still lacks `clusterIPs`) must be rejected
     // with 422 (upstream `beginUpdate` normalizes `old` before validation).
-    let mut bad = got.clone();
+    let mut bad = got;
     bad["spec"]["clusterIP"] = json!("192.0.2.7");
     bad["spec"]["clusterIPs"] = json!(["192.0.2.7"]);
     let (c, err) = req(&a, Method::Put, &format!("{SVCS}/legacy-ip"), bad);
@@ -2909,7 +2909,7 @@ fn p1_2_legacy_headless_service_decorated_on_get_list_and_watch() {
     while let Some(item) = watch.try_next() {
         match item {
             WatchItem::Added(s) => {
-                seen.insert(s.metadata.name.clone(), s.spec.ip_families.clone());
+                seen.insert(s.metadata.name.clone(), s.spec.ip_families);
             }
             WatchItem::Bookmark {
                 initial_events_end: true,
@@ -4048,7 +4048,7 @@ fn networking_kinds_validate_create_update_and_status() {
                "spec": {"controller": "example.com/c"}}),
     );
     assert_eq!(c, 201, "{ic}");
-    let mut ic_mut = ic.clone();
+    let mut ic_mut = ic;
     ic_mut["spec"]["controller"] = json!("example.com/d");
     let (c, o) = req(&a, Method::Put, &format!("{ICS}/ic1"), ic_mut);
     assert_eq!(c, 422, "{o}");
@@ -4110,7 +4110,7 @@ fn networking_kinds_validate_create_update_and_status() {
                "spec": {"parentRef": {"resource": "services", "name": "x", "namespace": "ns"}}}),
     );
     assert_eq!(c, 201, "{ipa}");
-    let mut ipa_mut = ipa.clone();
+    let mut ipa_mut = ipa;
     ipa_mut["spec"]["parentRef"]["name"] = json!("y");
     let (c, o) = req(&a, Method::Put, &format!("{IPADDRS}/192.168.7.7"), ipa_mut);
     assert_eq!(c, 422, "{o}");
@@ -4143,7 +4143,7 @@ fn networking_kinds_validate_create_update_and_status() {
         req(&a, Method::Put, &format!("{CIDRS}/sc1"), sc_bad_upd).0,
         422
     );
-    let mut sc_dual = sc.clone();
+    let mut sc_dual = sc;
     sc_dual["spec"]["cidrs"] = json!(["10.96.0.0/16", "fd00:10:96::/112"]);
     assert_eq!(
         req(&a, Method::Put, &format!("{CIDRS}/sc1"), sc_dual).0,
@@ -4196,7 +4196,7 @@ fn r5_service_cidr_ready_and_explicit_cluster_ip_in_dynamic_cidr() {
     assert_eq!(c, 422, "{err}");
 
     // A ServiceCIDR marked Ready=False no longer authorizes addresses in it.
-    let mut not_ready = sc.clone();
+    let mut not_ready = sc;
     not_ready["status"]["conditions"][0]["status"] = json!("False");
     let (c, updated) = req(
         &a,
@@ -4367,7 +4367,7 @@ fn pod_template_defaults_validates_and_tracks_generation() {
     assert_eq!(pt3["metadata"]["generation"], 2, "{pt3}");
 
     // Invalid template update is rejected with 422.
-    let mut bad_put = pt3.clone();
+    let mut bad_put = pt3;
     bad_put["template"]["spec"]["containers"][0]["name"] = json!("Bad");
     let (c, o) = req(&a, Method::Put, &format!("{PTMPLS}/pt-ok"), bad_put);
     assert_eq!(c, 422, "{o}");
@@ -4405,7 +4405,7 @@ fn persistent_volume_defaults_and_tracks_last_phase_transition_time() {
 
     // Advance clock; same-phase status update omitting lastPhaseTransitionTime preserves it.
     tick.store(t0 + 60, Ordering::SeqCst);
-    let mut same_phase = pv.clone();
+    let mut same_phase = pv;
     same_phase["status"] = json!({"phase": "Pending", "message": "still pending"});
     let (c, pv2) = req(&a, Method::Put, &format!("{PVS}/pv-min/status"), same_phase);
     assert_eq!(c, 200, "{pv2}");
@@ -4467,7 +4467,7 @@ fn r2_p1a_pod_template_and_ingress_class_noop_put_generation() {
     assert_eq!(pt["metadata"]["generation"], 1, "{pt}");
 
     // PUT with `nodeSelector: {}` is semantically equal to omitted `nodeSelector` -> generation stays 1.
-    let mut noop_put = pt.clone();
+    let mut noop_put = pt;
     noop_put["template"]["spec"]["nodeSelector"] = json!({});
     let (c, pt2) = req(&a, Method::Put, &format!("{PTMPLS}/pt-p1a"), noop_put);
     assert_eq!(c, 200, "{pt2}");
@@ -4559,7 +4559,7 @@ fn r2_p2b_pod_template_drops_disabled_fields() {
     );
 
     // PUT adding disabled `emptyDir.mode: 420` drops it before generation comparison -> generation stays 1.
-    let mut put = pt.clone();
+    let mut put = pt;
     put["template"]["spec"]["volumes"][0]["emptyDir"]["mode"] = json!(420);
     let (c, pt2) = req(&a, Method::Put, &format!("{PTMPLS}/pt-p2b"), put);
     assert_eq!(c, 200, "{pt2}");
@@ -4617,7 +4617,7 @@ fn r2_p2d_service_cidr_status_reset_object_meta_preserves_generate_name() {
                "spec": {"cidrs": ["10.99.0.0/16"]}}),
     );
     assert_eq!(c, 201, "{sc}");
-    let mut sc_st = sc.clone();
+    let mut sc_st = sc;
     sc_st["metadata"]["generateName"] = json!("sc-gen-");
     sc_st["metadata"]["labels"] = json!({"injected": "yes"});
     sc_st["status"] = json!({"conditions": []});
@@ -5417,7 +5417,7 @@ fn cluster_trust_bundle_and_pod_certificate_request_api_lifecycle() {
     assert_eq!(list["items"].as_array().unwrap().len(), 1);
 
     // SignerName is immutable on update.
-    let mut upd = created.clone();
+    let mut upd = created;
     upd["spec"]["signerName"] = json!("example.com/other");
     assert_eq!(
         req(
@@ -5473,7 +5473,7 @@ fn cluster_trust_bundle_and_pod_certificate_request_api_lifecycle() {
         rk_api_meta::Time::from_unix_seconds(secs).write_rfc3339(&mut out);
         String::from_utf8(out).expect("utf8")
     };
-    let mut status_upd = created_pcr.clone();
+    let mut status_upd = created_pcr;
     status_upd["status"] = json!({
         "certificateChain": leaf.cert_pem,
         "notBefore": ts(leaf.not_before_unix),
@@ -5552,7 +5552,7 @@ fn runtime_class_api_and_pod_admission_e2e() {
     assert_eq!(c, 201, "{created_rc}");
 
     // Handler is immutable on update.
-    let mut bad_upd = created_rc.clone();
+    let mut bad_upd = created_rc;
     bad_upd["handler"] = json!("other-handler");
     assert_eq!(req(&a, Method::Put, &format!("{rcs}/kata"), bad_upd).0, 422);
 
@@ -6374,7 +6374,7 @@ fn p1_namespace_delete_pins_first_read_uid_across_cas_retry() {
 
     // 1. Delete + recreate race: replacement namespace with new UID must NOT be terminated.
     let orig = block_on(a.create::<Namespace>("", make_ns("race-ns"), &w)).unwrap();
-    let uid1 = orig.metadata.uid.clone();
+    let uid1 = orig.metadata.uid;
     let uid2_slot: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let uid2_write = Arc::clone(&uid2_slot);
     let direct_for_hook = direct;

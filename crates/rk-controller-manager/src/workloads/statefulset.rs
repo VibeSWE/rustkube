@@ -1115,7 +1115,7 @@ mod tests {
         // stale set OR pod ref still leaves the claim untouched (the live
         // set ref is never scrubbed down to a lone dead ref).
         let retain = set_with_policy(RETAIN, RETAIN);
-        let before = vec![stale_set.clone(), new_controller_ref(&retain)];
+        let before = vec![stale_set, new_controller_ref(&retain)];
         let mut refs = before.clone();
         assert!(!has_unexpected_controller(&refs, &retain, &fresh));
         assert!(!apply_retention_owner_refs(
@@ -1124,7 +1124,7 @@ mod tests {
         assert_eq!(refs, before);
         let mut live_pod = fresh.clone();
         live_pod.metadata.uid = "new-pod-uid".to_owned();
-        let before = vec![new_controller_ref(&retain), stale_pod_ref.clone()];
+        let before = vec![new_controller_ref(&retain), stale_pod_ref];
         let mut refs = before.clone();
         assert!(!apply_retention_owner_refs(
             &mut refs, &retain, &live_pod, false

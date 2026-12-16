@@ -4,7 +4,7 @@
 //!   dataplane dispatches its original destination to;
 //! * R9-3: a family whose cleanups fail never starves the other one.
 
-#![allow(clippy::panic, clippy::unwrap_used)]
+#![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -57,7 +57,7 @@ pub(super) const V6: Fam = Fam {
 };
 
 pub(super) fn with_lb(mut svc: Service, ip: &str) -> Service {
-    svc.spec.type_ = "LoadBalancer".to_owned();
+    "LoadBalancer".clone_into(&mut svc.spec.type_);
     svc.status = ServiceStatus {
         load_balancer: LoadBalancerStatus {
             ingress: vec![LoadBalancerIngress {

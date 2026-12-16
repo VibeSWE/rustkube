@@ -7,7 +7,13 @@
 //! is a small buffer (decoded strings, the encoded body), far below the
 //! size of any request-dispatch future.
 
-#![allow(clippy::unwrap_used, clippy::panic, missing_docs, unreachable_pub)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    missing_docs,
+    unreachable_pub
+)]
 
 use core::task::{Context, Poll, Waker};
 use std::alloc::{GlobalAlloc, Layout, System};

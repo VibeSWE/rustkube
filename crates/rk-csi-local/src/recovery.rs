@@ -853,7 +853,7 @@ fn quarantine_conflicts(
             continue;
         };
         let why = conflicts.get(&i).cloned().unwrap_or_default();
-        report.abnormal.push((rec.id.clone(), why.clone()));
+        report.abnormal.push((rec.id, why.clone()));
         quarantine(inner, report, &file, why)?;
     }
     Ok(())

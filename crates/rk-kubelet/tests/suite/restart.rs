@@ -314,7 +314,7 @@ fn runtime_class(name: &str, handler: &str) -> RuntimeClass {
         handler: handler.to_owned(),
         ..RuntimeClass::default()
     };
-    rc.metadata.name = name.to_owned();
+    name.clone_into(&mut rc.metadata.name);
     rc
 }
 
@@ -998,7 +998,7 @@ async fn restart_with_unreconciled_finished_job(
         ContainerScript::exits_after(Duration::from_secs(5), 0),
     );
     let mut job = pod("job", vec![container("app")]);
-    job.spec.restart_policy = "Never".to_owned();
+    "Never".clone_into(&mut job.spec.restart_policy);
     let uid = h.create_pod(&job).metadata.uid;
     h.vols.fail_teardowns_of(&uid, true);
     wait_until("job Succeeded", Duration::from_secs(60), || {
@@ -1714,7 +1714,7 @@ async fn f340_mixed_onfailure(h: &Harness) -> String {
         ContainerScript::exits_after(Duration::from_secs(1), 0),
     );
     let mut p = pod("mixed", vec![container("done"), container("work")]);
-    p.spec.restart_policy = "OnFailure".to_owned();
+    "OnFailure".clone_into(&mut p.spec.restart_policy);
     let uid = h.create_pod(&p).metadata.uid;
     wait_until(
         "done exited 0, work running",

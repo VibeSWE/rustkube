@@ -439,7 +439,7 @@ fn bucket_index_by<const N: usize>(
 }
 
 // BCE: `const fn` byte loop with `i < bytes.len()` (iterators are not `const` on MSRV 1.85).
-#[allow(clippy::indexing_slicing)]
+#[allow(clippy::indexing_slicing, clippy::expect_used)]
 const fn parse_le_label_fixed(label: &str, scale: FixedScale) -> u64 {
     let bytes = label.as_bytes();
     assert!(!bytes.is_empty(), "histogram le label must not be empty");

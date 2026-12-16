@@ -223,7 +223,7 @@ fn put_uid_mismatch_is_a_uid_precondition_conflict() {
     let (c, st) = req(&a, Method::Put, &format!("{CMS}/m"), o);
     assert_eq!((c, st["message"].clone()), (409, json!(want("x", &uid))));
     // The matching uid (or none) still updates.
-    let (c, st) = req(&a, Method::Put, &format!("{CMS}/m"), live.clone());
+    let (c, st) = req(&a, Method::Put, &format!("{CMS}/m"), live);
     assert_eq!(c, 200, "{st}");
     // PATCH carries no precondition: the uid change is an immutable field.
     let (c, st) = merge_patch(
@@ -1342,14 +1342,14 @@ fn networkpolicy_generation_uses_reflect_deep_equal_for_pod_selector() {
 
     // `pkg/registry/networking/networkpolicy/strategy.go:61` uses
     // `reflect.DeepEqual`, so `podSelector` absent -> `{}` on a peer bumps generation.
-    let mut upd = created.clone();
+    let mut upd = created;
     upd["spec"]["ingress"][0]["from"][0]["podSelector"] = json!({});
     let (c, after_peer) = req(&a, Method::Put, &format!("{nps}/np-gen"), upd);
     assert_eq!(c, 200, "{after_peer}");
     assert_eq!(after_peer["metadata"]["generation"], 2, "{after_peer}");
 
     // Likewise `podSelector.matchLabels` nil -> `{}` bumps generation.
-    let mut upd2 = after_peer.clone();
+    let mut upd2 = after_peer;
     upd2["spec"]["podSelector"]["matchLabels"] = json!({});
     let (c, after_ml) = req(&a, Method::Put, &format!("{nps}/np-gen"), upd2);
     assert_eq!(c, 200, "{after_ml}");
@@ -1407,7 +1407,7 @@ fn core_v1_event_runs_legacy_validate_event_while_events_v1_stays_strict() {
     );
     assert_eq!(c, 201, "{created}");
 
-    let mut bad_put = created.clone();
+    let mut bad_put = created;
     bad_put["involvedObject"]["namespace"] = json!("other-ns");
     let (c, err) = req(
         &a,
@@ -1724,7 +1724,7 @@ fn duplicate_owner_references_are_deduped_with_warning() {
     assert_eq!(warnings, vec![expected_warn.clone()]);
 
     // PUT with duplicate ownerReferences also dedups and warns.
-    let mut put_body = created.clone();
+    let mut put_body = created;
     put_body["metadata"]["ownerReferences"] = json!([oref, oref]);
     let reply = call(&a, Method::Put, &format!("{CMS}/cm-dup"), &put_body);
     let (c, updated, warnings) = match reply {

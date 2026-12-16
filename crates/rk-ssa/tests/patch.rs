@@ -4,7 +4,7 @@
 //! 422 / 500 `Status` classification.
 
 // Fixture helpers outside `#[test]` fns unwrap / panic on malformed fixtures.
-#![allow(clippy::unwrap_used, clippy::panic)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::fmt::Write as _;
 
@@ -1214,7 +1214,7 @@ fn field_validation_merge_and_strategic_contract() {
         w.doc.to_canonical_json(),
         canon(r#"{"a":1,"m":{"x":2},"b":2}"#)
     );
-    let mut warnings = w.warnings.clone();
+    let mut warnings = w.warnings;
     warnings.sort();
     assert_eq!(
         warnings,

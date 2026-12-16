@@ -2584,7 +2584,7 @@ mod tests {
         let line = applied_line(true, "x", "10.244.0.0/16", 0);
         assert!(line.starts_with("outcome=repaired "), "{line}");
         let restarted = std::sync::atomic::AtomicBool::new(false);
-        let mut wiped = bare.clone();
+        let mut wiped = bare;
         let fresh = ensure_with(&mut wiped, &ranges, &restarted).unwrap();
         assert!(
             matches!(

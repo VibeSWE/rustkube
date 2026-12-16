@@ -2458,7 +2458,7 @@ fn strip_r1_rule_target(
         }
         if !other_resources.is_empty() {
             out.push(PolicyRule {
-                verbs: rule.verbs.clone(),
+                verbs: rule.verbs,
                 api_groups: vec![target_group.to_owned()],
                 resources: other_resources,
                 resource_names: Vec::new(),

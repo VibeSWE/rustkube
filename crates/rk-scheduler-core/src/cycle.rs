@@ -504,7 +504,7 @@ fn select_host(
 /// pre-optimisation kernel, so a perf change that alters a chosen node, a
 /// score or a tie-break fails here.
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::too_many_lines)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
 mod perf_probe {
     use std::sync::Arc;
 

@@ -405,7 +405,7 @@ fn compare_target_item(
             res.gvr.group.clone(),
             res.kind.clone(),
             key.namespace().to_owned(),
-            id.name.clone(),
+            id.name,
         ),
         (
             object_uid(item).to_owned(),

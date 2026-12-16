@@ -1060,8 +1060,8 @@ fn r9_p1_6_remove_virtual_if_stable_aborts_on_gate_raise_and_never_deadlocks() {
     let stress_registry = ResourceRegistry::empty();
     let s1 = stress_state.clone();
     let s2 = stress_state.clone();
-    let s3 = stress_state.clone();
-    let r2 = stress_registry.clone();
+    let s3 = stress_state;
+    let r2 = stress_registry;
 
     let t1 = std::thread::spawn(move || {
         for i in 0..200u32 {

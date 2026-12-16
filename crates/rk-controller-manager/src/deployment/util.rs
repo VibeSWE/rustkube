@@ -903,7 +903,7 @@ mod tests {
         assert!(set_new_rs_annotations(&d2, &mut copy, 5, true, 1));
 
         // Unparsable revision takes slow path (`true`).
-        let mut bad_rs = rs.clone();
+        let mut bad_rs = rs;
         if let Some(ann) = bad_rs.metadata.annotations.as_mut() {
             ann.insert(REVISION_ANNOTATION.to_owned(), "not-a-number".to_owned());
         }

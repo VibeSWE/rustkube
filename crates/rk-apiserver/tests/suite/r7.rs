@@ -367,7 +367,7 @@ fn dra_r3_resource_claim_validators_and_all_four_kinds() {
     assert_eq!(c, 422, ">32 allocation results must fail: {err}");
 
     // 6. Valid status allocation + consumer succeeds.
-    let mut valid_alloc = rc.clone();
+    let mut valid_alloc = rc;
     valid_alloc["status"]["allocation"] = json!({
         "devices": {
             "results": [{
@@ -419,7 +419,7 @@ fn dra_r3_resource_claim_validators_and_all_four_kinds() {
     assert_eq!(c, 422, ">256 reservedFor consumers must fail: {err}");
 
     // 11. Clearing reservedFor AND allocation together (atomic rollback) succeeds.
-    let mut dealloc = allocated.clone();
+    let mut dealloc = allocated;
     dealloc["status"]["reservedFor"] = json!([]);
     dealloc["status"]["allocation"] = json!(null);
     let (c, deallocated) = req(&a, Method::Put, &status_url, dealloc);

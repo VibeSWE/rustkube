@@ -170,7 +170,7 @@ fn non_apply_writes_are_tracked_and_steal_from_appliers() {
     assert_eq!(e["apiVersion"], "v1");
     assert_eq!(e["fieldsV1"], json!({"f:data": {".": {}, "f:k": {}}}));
     // PUT with an explicit fieldManager.
-    let mut upd = r.body.clone();
+    let mut upd = r.body;
     upd["data"]["k2"] = json!("v2");
     upd["metadata"]
         .as_object_mut()
@@ -229,7 +229,7 @@ fn status_and_scale_writes_are_isolated() {
             "f:ports": {"k:{\"containerPort\":80,\"protocol\":\"TCP\"}": {".": {}, "f:containerPort": {}}}}})
     );
     // Status write: owns only status, under the `status` subresource.
-    let mut st = r.body.clone();
+    let mut st = r.body;
     st["status"] = json!({"replicas": 1, "observedGeneration": 1});
     st["spec"]["replicas"] = json!(7);
     let r = send(
@@ -675,7 +675,7 @@ fn deployment_status_revision_keeps_generation_and_names_manager() {
     assert_eq!(created.code, 201, "{}", created.body);
     assert_eq!(created.body["metadata"]["generation"], 1);
 
-    let mut status_update = created.body.clone();
+    let mut status_update = created.body;
     status_update["metadata"]["annotations"] = json!({
         "deployment.kubernetes.io/revision": "1"
     });

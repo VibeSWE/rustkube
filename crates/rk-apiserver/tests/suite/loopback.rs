@@ -70,8 +70,8 @@ fn cm(name: &str, tier: &str) -> Cm {
         type_meta: TypeMeta::new("v1", "ConfigMap"),
         ..ConfigMap::default()
     };
-    c.metadata.name = name.to_owned();
-    c.metadata.namespace = "ns".to_owned();
+    name.clone_into(&mut c.metadata.name);
+    "ns".clone_into(&mut c.metadata.namespace);
     c.metadata
         .labels
         .get_or_insert_with(Default::default)

@@ -5,7 +5,7 @@
 //! add/remove inverse, SMP == RFC 7386 on string maps).
 
 // Generators and renderers unwrap infallible `fmt::Write` / fixture parses.
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 #[path = "proptest_patch/ssa_model.rs"]
 mod ssa_model;

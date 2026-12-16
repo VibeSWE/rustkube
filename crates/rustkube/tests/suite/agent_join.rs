@@ -320,7 +320,7 @@ async fn bound_pvc(admin: &RemoteClient, name: &str, volume: &str) -> String {
         .create_typed(&ctx(), &pvc(name, volume), &CreateOptions::default())
         .await
         .unwrap();
-    c.0.status.phase = "Bound".to_owned();
+    "Bound".clone_into(&mut c.0.status.phase);
     let c = admin
         .update_status(&ctx(), &c, &UpdateOptions::default())
         .await
@@ -356,7 +356,7 @@ fn agent_config(
 
 fn join_config(dir: &Path, tokens: Vec<String>) -> ServerConfig {
     let mut config = ServerConfig::for_tests(dir.join("server"));
-    config.node_name = "cp".to_owned();
+    "cp".clone_into(&mut config.node_name);
     config.agent_join = Some(AgentJoin {
         bootstrap_tokens: tokens,
         kubelet_cert_ttl: Duration::from_secs(3600),
@@ -1862,7 +1862,7 @@ fn unix_now() -> i64 {
 async fn start_claims_server(name: &str) -> (PathBuf, ServerHandle, RemoteClient) {
     let dir = test_dir(name);
     let mut config = ServerConfig::for_tests(dir.join("server"));
-    config.node_name = "cp".to_owned();
+    "cp".clone_into(&mut config.node_name);
     let server = Box::pin(SingleNodeServer::start(config)).await.unwrap();
     let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
     let crb = br#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding",
@@ -1886,9 +1886,9 @@ async fn start_claims_server(name: &str) -> (PathBuf, ServerHandle, RemoteClient
     eventually("bootstrapper may create CSRs", WAIT, || async {
         let g = generate_node_client_csr("probe").ok()?;
         let mut csr = CertificateSigningRequest::default();
-        csr.metadata.generate_name = "probe-".to_owned();
+        "probe-".clone_into(&mut csr.metadata.generate_name);
         csr.spec.request = Some(g.csr_pem.into_bytes());
-        csr.spec.signer_name = SIGNER_KUBE_APISERVER_CLIENT_KUBELET.to_owned();
+        SIGNER_KUBE_APISERVER_CLIENT_KUBELET.clone_into(&mut csr.spec.signer_name);
         csr.spec.usages = vec![usages::CLIENT_AUTH.to_owned()];
         Box::pin(admin.create_typed(
             &as_bootstrapper(),

@@ -1,7 +1,7 @@
 //! `emptyDir` (disk / tmpfs), memory-backed Secret volumes and `hostPath`
 //! type validation.
 
-#![allow(clippy::unwrap_used, clippy::panic)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::os::unix::fs::PermissionsExt;
 

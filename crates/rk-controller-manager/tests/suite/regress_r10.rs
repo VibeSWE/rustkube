@@ -556,7 +556,7 @@ fn r10_p1_3_mixed_reconcile_typed_relist_ingests_clean_blocker_before_returning(
         owner_references: vec![owner_ref("v1", "ConfigMap", "owner", "uid-owner", true)],
         ..ObjectMeta::default()
     };
-    state.reconcile_typed_relist("v1", "ConfigMap", &[owner.clone(), uidless_x20, blocking_y]);
+    state.reconcile_typed_relist("v1", "ConfigMap", &[owner, uidless_x20, blocking_y]);
 
     assert!(
         !state.monitors_synced(),

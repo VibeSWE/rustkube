@@ -720,7 +720,7 @@ fn overlay_device_fdb_rule_and_reply_routes_are_removed_and_foreign_state_kept()
     );
     assert!(!residue.iter().any(|r| r.contains("flannel.1")));
     // Old kernels drop FRA_PROTOCOL: table + priority still prove the rule.
-    let mut old = scan.clone();
+    let mut old = scan;
     if let Some(r) = old.overlay_rules.first_mut() {
         r.protocol = None;
     }

@@ -745,7 +745,7 @@ mod tests {
         // F-060 v1 records still decode, binding no checkpoint.
         let v1 = HaSeedRecord {
             checkpoint: None,
-            ..r.clone()
+            ..r
         };
         let text1 = v1.encode();
         assert!(text1.starts_with("rk-ha-seed v1\n"), "{text1}");

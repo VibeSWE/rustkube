@@ -9,7 +9,7 @@
 //!   reference `K8sModelOracle` and replays them against `MvccCacher`, both bare and
 //!   behind the simulator's seeded latency adapter.
 
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use crate::common::DstMvcc;
 use rk_dst::oracle::{

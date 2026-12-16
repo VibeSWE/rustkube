@@ -176,8 +176,8 @@ fn service() -> SvcObj {
         type_meta: Service::type_meta(),
         ..Service::default()
     };
-    s.metadata.name = SVC.to_owned();
-    s.metadata.namespace = NS.to_owned();
+    SVC.clone_into(&mut s.metadata.name);
+    NS.clone_into(&mut s.metadata.namespace);
     s.spec.selector = Some(BTreeMap::from([("app".to_owned(), "f334".to_owned())]));
     s.spec.ports = vec![ServicePort {
         name: "web".to_owned(),

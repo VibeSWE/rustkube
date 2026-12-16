@@ -84,7 +84,7 @@ fn resize_subresource_changes_only_container_resources() {
     assert_eq!(stored["spec"], resized["spec"]);
 
     // A full PUT of the subresource works the same way.
-    let mut put = stored.clone();
+    let mut put = stored;
     put["spec"]["containers"][0]["resources"]["limits"]["cpu"] = json!("400m");
     put["spec"]["containers"][0]["image"] = json!("busybox:3");
     let (c, o) = req(&a, Method::Put, &at, &put);
@@ -180,7 +180,7 @@ fn ephemeral_containers_subresource_is_append_only_and_defaulted() {
                           "targetContainerName": "c", "stdin": true, "tty": true});
     let patch = json!({"metadata": {"labels": {"sneaky": "yes"}},
                        "spec": {"activeDeadlineSeconds": 5,
-                                "ephemeralContainers": [debugger.clone()]}});
+                                "ephemeralContainers": [debugger]}});
     let (c, o) = req(&a, Method::Patch, &at, &patch);
     assert_eq!(c, 200, "{o}");
     let ec = &o["spec"]["ephemeralContainers"][0];

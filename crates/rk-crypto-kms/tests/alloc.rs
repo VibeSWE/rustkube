@@ -6,7 +6,7 @@
 //! Counting is thread-isolated via `const`-initialised native TLS, so allocations
 //! made by libtest's other threads never pollute the measurement.
 
-#![allow(clippy::unwrap_used, clippy::panic)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;

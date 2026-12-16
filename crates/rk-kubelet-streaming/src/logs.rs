@@ -4051,7 +4051,7 @@ mod tests {
         f.flush().unwrap();
 
         let target = ConfinedLogTarget::cri(
-            root.clone(),
+            root,
             "default_big_3333".into(),
             "app".into(),
             "0.log".into(),
@@ -4233,7 +4233,7 @@ mod tests {
 
         let max_tail_bytes = 64 * 1024usize;
         let target = ConfinedLogTarget::cri(
-            root.clone(),
+            root,
             "default_huge_5555".into(),
             "app".into(),
             "0.log".into(),
@@ -4395,13 +4395,9 @@ mod tests {
         raw.extend_from_slice(b"Z-AFTER-CR\n");
         std::fs::write(&log_path, &raw).unwrap();
 
-        let target = ConfinedLogTarget::cri(
-            root.clone(),
-            "default_cr_7777".into(),
-            "app".into(),
-            "0.log".into(),
-        )
-        .unwrap();
+        let target =
+            ConfinedLogTarget::cri(root, "default_cr_7777".into(), "app".into(), "0.log".into())
+                .unwrap();
         let got =
             read_log_snapshot(target.clone(), LogOptions::default(), Timestamp::now()).unwrap();
         let mut expected = vec![b'x'; fill_len];
@@ -4975,7 +4971,7 @@ mod tests {
                 )
                 .unwrap();
                 let newer = ConfinedLogTarget::cri(
-                    root.clone(),
+                    root,
                     "default_rotterm_1313".into(),
                     "app".into(),
                     "1.log".into(),
@@ -5297,7 +5293,7 @@ mod tests {
         assert!(follower.poll_batch().unwrap().wait_for_more);
         append(&log_path, raw.as_bytes());
 
-        let writer_path = log_path.clone();
+        let writer_path = log_path;
         let mut late = 0usize;
         follower.set_test_hook(move |point| {
             if point == TestPoint::AfterPrefixCheck {
@@ -5381,8 +5377,7 @@ mod tests {
             std::fs::write(&log_path, b"").unwrap();
 
             let fired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let (hook_fired, hook_log, hook_rotated) =
-                (Arc::clone(&fired), log_path.clone(), rotated.clone());
+            let (hook_fired, hook_log, hook_rotated) = (Arc::clone(&fired), log_path, rotated);
             follower.set_test_hook(move |point| {
                 if point == TestPoint::BeforeOpenNext
                     && hook_fired.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
@@ -5435,8 +5430,7 @@ mod tests {
             std::fs::write(&log_path, b"2026-01-01T00:00:02Z stdout F b-0\n").unwrap();
 
             let fired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let (hook_fired, hook_log, hook_rotated) =
-                (Arc::clone(&fired), log_path.clone(), rotated.clone());
+            let (hook_fired, hook_log, hook_rotated) = (Arc::clone(&fired), log_path, rotated);
             follower.set_test_hook(move |point| {
                 let step = hook_fired.load(std::sync::atomic::Ordering::SeqCst);
                 if point == TestPoint::BeforeOpenNext && step == 0 {
@@ -5712,7 +5706,7 @@ mod tests {
             }
 
             let fired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let (hook_fired, hook_log) = (Arc::clone(&fired), log_path.clone());
+            let (hook_fired, hook_log) = (Arc::clone(&fired), log_path);
             let rewritten = format!("{b}{c}");
             follower.set_test_hook(move |point| {
                 if point == TestPoint::AfterPrefixCheck
@@ -5820,7 +5814,7 @@ mod tests {
         let fired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (hook_fired, hook_log, hook_mid, hook_at) = (
             Arc::clone(&fired),
-            log_path.clone(),
+            log_path,
             mid_v2.clone(),
             head.len() as u64,
         );
@@ -5869,7 +5863,7 @@ mod tests {
             );
             let log_path = cdir.join("0.log");
             let target = ConfinedLogTarget::cri(
-                root.clone(),
+                root,
                 "default_budget_3030".into(),
                 "app".into(),
                 "0.log".into(),
@@ -6090,12 +6084,8 @@ mod tests {
             std::fs::write(&log_path, line("b-0")).unwrap();
 
             let fired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let (hook_fired, hook_log, hook_a, hook_dir) = (
-                Arc::clone(&fired),
-                log_path.clone(),
-                a_rotated.clone(),
-                cdir.clone(),
-            );
+            let (hook_fired, hook_log, hook_a, hook_dir) =
+                (Arc::clone(&fired), log_path, a_rotated, cdir);
             follower.set_test_hook(move |point| {
                 if point == TestPoint::BeforeListing
                     && hook_fired.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0

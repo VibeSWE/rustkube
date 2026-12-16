@@ -2184,7 +2184,7 @@ mod tests {
         assert!(sync_server_condition_taints(&mut node, true, true));
         assert_eq!(
             node.spec.taints,
-            vec![custom_ns.clone(), custom_ne.clone(), custom_pref.clone()]
+            vec![custom_ns.clone(), custom_ne, custom_pref]
         );
         assert!(!sync_server_condition_taints(&mut node, true, true));
 
@@ -3217,7 +3217,7 @@ mod tests {
         );
 
         // C: future-dated `Ready=True` -> seeded at 0, then ages past grace.
-        let mut c = b.clone();
+        let mut c = b;
         c.metadata.uid = "uid-c".to_owned();
         c.status.conditions = vec![cond("Ready", "True", now_unix + 3_600)];
         assert_eq!(
@@ -3360,7 +3360,7 @@ mod tests {
         );
         // Replacement Node (new UID): re-seeded from its persisted age; the
         // previous incarnation's candidate (-20) does not promote -10.
-        let mut b = node.clone();
+        let mut b = node;
         b.metadata.uid = "uid-b".to_owned();
         assert_eq!(
             tr.observe(&b, lease(now_unix - 10), now_unix + 40, at(40)),

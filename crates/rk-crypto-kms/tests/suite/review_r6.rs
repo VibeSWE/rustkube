@@ -424,7 +424,7 @@ fn delayed_status_reply_never_overwrites_an_earlier_issued_later_read_publicatio
     assert!(contains(&raw(&store, &wrow), b"key-A"));
     assert_eq!(t.current_key_id().as_deref(), Some("key-A"));
     // Keep the rotation scan to the key-B row alone (a delete never polls Status).
-    committed(block_on(store.txn(TxnRequest::delete(wrow.clone(), None))).unwrap());
+    committed(block_on(store.txn(TxnRequest::delete(wrow, None))).unwrap());
     assert_eq!(kms.status_calls.load(Ordering::SeqCst), calls + 2);
 
     // 4. The delayed key-B reply resumes: superseded, re-polled (call 4, key-A).

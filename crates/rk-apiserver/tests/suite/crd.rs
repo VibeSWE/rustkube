@@ -549,7 +549,7 @@ fn custom_resource_status_scale_and_tables() {
     assert_eq!(code, 201);
     let a = format!("{WIDGETS}/a");
     // /status only changes status.
-    let mut st = w.clone();
+    let mut st = w;
     st["status"] = json!({"replicas": 1, "selector": "app=a", "phase": "Ready"});
     st["spec"]["size"] = json!(99);
     let (code, s) = json_of(call(&api, Method::Put, &format!("{a}/status"), &st));
@@ -558,7 +558,7 @@ fn custom_resource_status_scale_and_tables() {
     assert_eq!(s["spec"]["size"], 4);
     assert_eq!(s["metadata"]["generation"], 1);
     // The main resource ignores status.
-    let mut m = s.clone();
+    let mut m = s;
     m["status"]["phase"] = json!("Ignored");
     let (_, m) = json_of(call(&api, Method::Put, &a, &m));
     assert_eq!(m["status"]["phase"], "Ready");
@@ -571,7 +571,7 @@ fn custom_resource_status_scale_and_tables() {
     assert_eq!(sc["spec"]["replicas"], 1);
     assert_eq!(sc["status"]["replicas"], 1);
     assert_eq!(sc["status"]["selector"], "app=a");
-    let mut sc2 = sc.clone();
+    let mut sc2 = sc;
     sc2["spec"]["replicas"] = json!(5);
     let (code, sc3) = json_of(call(&api, Method::Put, &format!("{a}/scale"), &sc2));
     assert_eq!(code, 200, "{sc3}");

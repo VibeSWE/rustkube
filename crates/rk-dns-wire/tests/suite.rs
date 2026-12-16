@@ -5,6 +5,7 @@
 #![allow(
     clippy::too_many_lines,
     clippy::unwrap_used,
+    clippy::expect_used,
     clippy::indexing_slicing,
     clippy::panic,
     clippy::cognitive_complexity

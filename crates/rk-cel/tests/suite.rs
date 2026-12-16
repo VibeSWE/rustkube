@@ -3,6 +3,7 @@
 
 #![allow(
     clippy::unwrap_used,
+    clippy::expect_used,
     clippy::panic,
     clippy::indexing_slicing,
     clippy::too_many_lines,
@@ -866,7 +867,7 @@ fn real_world_k8s_crd_corpus_gateway_keda_cert_manager() {
 #[test]
 fn extra_vars_and_optional_old_self_work() {
     let ty = CelType::object(ObjectSchema::new().with_field("replicas", CelType::Int));
-    let env = CompileEnv::new(ty.clone())
+    let env = CompileEnv::new(ty)
         .with_optional_old_self(true)
         .with_var("maxAllowed", CelType::Int);
     let prog = CompiledProgram::compile(

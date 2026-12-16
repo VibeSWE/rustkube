@@ -1,5 +1,6 @@
 //! Consolidated `rk-mvcc-cacher` integration, concurrency, DST, and property suite (one test binary).
 
+#![allow(clippy::expect_used)]
 mod alloc;
 mod common;
 mod compat_golden_swapped;

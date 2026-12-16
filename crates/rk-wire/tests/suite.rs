@@ -634,7 +634,7 @@ proptest! {
         round_trip(&l, true)?;
         let ns = Namespace {
             type_meta: Namespace::type_meta(),
-            metadata: n.metadata.clone(),
+            metadata: n.metadata,
             status: NamespaceStatus { phase: "Active".into(), ..NamespaceStatus::default() },
             ..Namespace::default()
         };

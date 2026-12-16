@@ -17,7 +17,7 @@ const NS: &str = "default";
 
 fn bound_pod(name: &str) -> PodObj {
     let mut p = sample_pod(NS, name);
-    p.0.spec.node_name = NODE.to_owned();
+    NODE.clone_into(&mut p.0.spec.node_name);
     p.0.spec.termination_grace_period_seconds = Some(30);
     p
 }

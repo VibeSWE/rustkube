@@ -70,7 +70,7 @@ fn krew_r6_follower_walks_generations_written_by_the_real_rotation_code() {
         write_cri_lines(&mut log, base, &first);
         expected.extend(first);
         let target = ConfinedLogTarget::cri(
-            root.clone(),
+            root,
             "default_web_0a1b2c3d".to_owned(),
             "app".to_owned(),
             "0.log".to_owned(),

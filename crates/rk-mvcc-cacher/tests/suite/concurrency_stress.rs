@@ -9,7 +9,7 @@
 //! * a deliberately slow watcher with a tiny queue must get a deterministic
 //!   `410 Gone` after a gap-free prefix — and writers must never stall on it.
 
-#![allow(clippy::unwrap_used, clippy::too_many_lines)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -188,7 +188,7 @@ fn concurrent_cas_pagination_and_watch() {
                     let expected_total =
                         first.page.entries.len() as u64 + first.remaining_item_count;
                     let mut got: Vec<KvEntry> = first.page.entries.clone();
-                    let mut after = first.page.continue_after.clone();
+                    let mut after = first.page.continue_after;
                     while let Some(a) = after {
                         let p = store
                             .list_page_counted(PREFIX, Some(&a), 3 + r, Some(rev))

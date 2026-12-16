@@ -9,7 +9,12 @@
 //! `a_ops->read_folio` (btrfs/ext4/xfs; `tmpfs` returns `ENOTBLK`).
 
 #![forbid(unsafe_code)]
-#![allow(clippy::unwrap_used, clippy::panic, clippy::print_stdout)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::print_stdout
+)]
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};

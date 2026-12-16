@@ -282,6 +282,7 @@ impl<'a, S: FlushSink> MetricWriter<'a, S> {
     /// Flushes any buffered bytes to the underlying sink.
     pub fn flush(&mut self) -> Result<(), S::Error> {
         if !self.buf.is_empty() {
+            #[allow(clippy::expect_used)]
             let chunk = core::str::from_utf8(self.buf).expect("MetricWriter emits valid UTF-8");
             self.sink.flush_utf8(chunk)?;
             self.buf.clear();
@@ -333,6 +334,7 @@ impl<'a, S: FlushSink> MetricWriter<'a, S> {
             Ok(())
         } else {
             let arr = [b];
+            #[allow(clippy::expect_used)]
             let s = core::str::from_utf8(&arr).expect("ASCII is valid UTF-8");
             self.sink.flush_utf8(s)
         }
@@ -607,6 +609,7 @@ impl<'a, S: FlushSink> MetricWriter<'a, S> {
         let mut digits = [0u8; 20];
         let pos = fmt_u64(v, &mut digits);
         let slice = digits.get(pos..).unwrap_or(&[]);
+        #[allow(clippy::expect_used)]
         let s = core::str::from_utf8(slice).expect("ASCII digits are valid UTF-8");
         self.push_str(s)
     }
@@ -632,6 +635,7 @@ impl<'a, S: FlushSink> MetricWriter<'a, S> {
         let mut digits = [b'0'; 9];
         let len = fmt_frac_nanos(frac, &mut digits);
         let slice = digits.get(..len).unwrap_or(&[]);
+        #[allow(clippy::expect_used)]
         let s = core::str::from_utf8(slice).expect("ASCII digits are valid UTF-8");
         self.push_str(s)
     }
@@ -832,6 +836,7 @@ fn render_f64(v: f64, text: &mut StackFmt) -> &str {
         return text.as_str();
     }
     text.clear();
+    #[allow(clippy::expect_used)]
     fmt::Write::write_fmt(text, format_args!("{v:e}"))
         .expect("scientific notation for finite f64 fits in 64-byte StackFmt");
     text.as_str()

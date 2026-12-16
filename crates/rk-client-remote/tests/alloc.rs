@@ -6,7 +6,7 @@
 //! Allocations are counted per thread (as well as globally) so tests running
 //! concurrently in this binary never pollute each other's measurement windows.
 
-#![allow(clippy::unwrap_used, clippy::panic)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;

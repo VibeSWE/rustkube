@@ -697,7 +697,9 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
         let mut resync_at = None;
         loop {
             inf.drain();
-            config.extra_gate_cidrs = gate.borrow_and_update().clone();
+            config
+                .extra_gate_cidrs
+                .clone_from(&gate.borrow_and_update());
             let (rs, issues) = build_ruleset(
                 &config,
                 &inf.np.0.list_all(),

@@ -1,6 +1,11 @@
 //! Consolidated integration test suite for `rk-workqueue`.
 
-#![allow(clippy::unwrap_used, clippy::panic, clippy::too_many_lines)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::too_many_lines
+)]
 
 use core::time::Duration;
 use std::collections::{HashMap, HashSet};

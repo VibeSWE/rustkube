@@ -2088,7 +2088,7 @@ mod tests {
         // ... and the current encoders re-emit those exact bytes (P1-5).
         for (hex, rec) in [
             (fx::V127_EVENT_ONE, Record::Event(ev.clone())),
-            (fx::V127_SNAPSHOT_ONE, Record::Container(snap.clone())),
+            (fx::V127_SNAPSHOT_ONE, Record::Container(snap)),
         ] {
             let mut buf = Vec::new();
             assert!(encode_record(&mut buf, &rec));
@@ -2173,7 +2173,7 @@ mod tests {
         write_v127_compacted(&dir, &[snap_body.clone(), ev_body.clone()]);
         let (mut j, report) = Journal::open(&dir, JournalLimits::default()).unwrap();
         assert_eq!((report.records, report.events), (4, 1));
-        let want_c1 = snap.clone();
+        let want_c1 = snap;
         assert_eq!(j.state().containers.get(&cid("c1")), Some(&want_c1));
         assert_eq!(
             j.state().containers.get(&cid("c2")).map(|c| &c.spec),

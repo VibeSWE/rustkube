@@ -1,7 +1,7 @@
 //! Real `open_tree`/`move_mount`/`fsmount` publication on Linux (run as root
 //! inside a private mount namespace: `unshare -m --propagation private`).
 
-#![allow(clippy::unwrap_used, clippy::panic)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::os::unix::fs::symlink;
 

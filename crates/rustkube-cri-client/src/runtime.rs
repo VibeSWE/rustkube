@@ -2272,7 +2272,7 @@ impl CriPodRuntime {
         let mut ctr_ns = namespaces;
         if let Some(target_id) = &cfg.pid_target {
             ctr_ns.pid = crate::proto::NamespaceMode::Target as i32;
-            ctr_ns.target_id = target_id.clone();
+            ctr_ns.target_id.clone_from(target_id);
         }
         let devices = cfg
             .devices

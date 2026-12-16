@@ -50,7 +50,7 @@ struct Replay {
 
 fn job() -> v1::Pod {
     let mut p = pod("job", vec![container("a"), container("b")]);
-    p.spec.restart_policy = "Never".to_owned();
+    "Never".clone_into(&mut p.spec.restart_policy);
     p
 }
 

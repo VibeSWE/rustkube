@@ -223,8 +223,7 @@ fn cancelling_one_rotation_never_strands_another() {
     let late = secret_key("ns", "late");
     let (store, gate) = cancelled_writer(&late);
     {
-        let mut writer =
-            Task::new(store.txn(TxnRequest::create(late.clone(), secret_value("l", 1))));
+        let mut writer = Task::new(store.txn(TxnRequest::create(late, secret_value("l", 1))));
         assert!(writer.poll().is_pending());
     } // cancelled: parked
     store.set_config(secrets(vec![
@@ -278,8 +277,7 @@ fn cancelled_writes_are_reaped_without_a_rotation() {
     // Backend completed before the caller was dropped: reaped by `park` itself.
     let (store, gate) = cancelled_writer(&late);
     {
-        let mut writer =
-            Task::new(store.txn(TxnRequest::create(late.clone(), secret_value("l", 1))));
+        let mut writer = Task::new(store.txn(TxnRequest::create(late, secret_value("l", 1))));
         assert!(writer.poll().is_pending());
         gate.release(); // the caller never re-polls
     }
@@ -576,7 +574,7 @@ fn rotation_refuses_unguarded_encrypted_prefixes() {
     };
     let store = mem_store(cfg());
     let ev = Bytes::from_static(b"/registry/events/ns/e");
-    committed(block_on(store.txn(TxnRequest::put(ev.clone(), &b"event"[..]))).unwrap());
+    committed(block_on(store.txn(TxnRequest::put(ev, &b"event"[..]))).unwrap());
     let epoch = store.writer_epoch();
     for prefix in [
         &b"/registry/events/"[..],

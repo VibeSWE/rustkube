@@ -130,8 +130,8 @@ fn get_list_txn_batch_roundtrip_with_ciphertext_at_rest() {
         let resp = block_on(store.batch_txn(BatchTxnRequest::new(vec![
             BatchOp::put(ka.clone(), secret_value("a", 1)),
             BatchOp::put(kb.clone(), secret_value("b", 1)),
-            BatchOp::put(cm_key.clone(), Bytes::from_static(b"cm-2")),
-            BatchOp::delete(k.clone()),
+            BatchOp::put(cm_key, Bytes::from_static(b"cm-2")),
+            BatchOp::delete(k),
         ])))
         .unwrap();
         assert!(resp.mutated);
@@ -175,7 +175,7 @@ fn get_list_txn_batch_roundtrip_with_ciphertext_at_rest() {
             seen,
             vec![
                 (ka.clone(), secret_value("a", 1)),
-                (kb.clone(), secret_value("b", 1))
+                (kb, secret_value("b", 1))
             ]
         );
         let all = block_on(store.list_page(b"/registry/", None, 100, None)).unwrap();
@@ -183,7 +183,7 @@ fn get_list_txn_batch_roundtrip_with_ciphertext_at_rest() {
         assert_eq!(all.entries[0].value, Bytes::from_static(b"cm-2"));
 
         // Delete via txn: prev decrypted.
-        let out = block_on(store.txn(TxnRequest::delete(ka.clone(), None))).unwrap();
+        let out = block_on(store.txn(TxnRequest::delete(ka, None))).unwrap();
         let TxnOutcome::Committed { prev, current, .. } = out else {
             panic!("conflict");
         };
@@ -205,9 +205,7 @@ fn watch_streams_decrypt_entry_and_prev() {
         let r1 = committed(
             block_on(store.txn(TxnRequest::create(k.clone(), secret_value("tls", 1)))).unwrap(),
         );
-        committed(
-            block_on(store.txn(TxnRequest::put(cm.clone(), Bytes::from_static(b"cm")))).unwrap(),
-        );
+        committed(block_on(store.txn(TxnRequest::put(cm, Bytes::from_static(b"cm")))).unwrap());
         committed(
             block_on(store.txn(TxnRequest::update(k.clone(), r1, secret_value("tls", 2)))).unwrap(),
         );
@@ -250,9 +248,7 @@ fn watch_streams_decrypt_entry_and_prev() {
         assert_eq!(raw_events, 3);
 
         // WatchList: synthetic ADDED (decrypted) then the initial-events-end bookmark.
-        committed(
-            block_on(store.txn(TxnRequest::create(k.clone(), secret_value("tls", 3)))).unwrap(),
-        );
+        committed(block_on(store.txn(TxnRequest::create(k, secret_value("tls", 3)))).unwrap());
         let mut wl = store.watch_list(b"/registry/secrets/").unwrap();
         match wl.try_next().unwrap().unwrap() {
             WatchEvent::Added { entry } => assert_eq!(entry.value, secret_value("tls", 3)),

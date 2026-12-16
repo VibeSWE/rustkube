@@ -292,7 +292,7 @@ impl<C, S> ControllerContext<C, S> {
         ev.metadata.name = generate_event_name(&involved.name, unix_nano);
         ev.metadata.namespace = ns;
         ev.involved_object = involved;
-        ev.reason = reason.to_owned();
+        reason.clone_into(&mut ev.reason);
         ev.message = message;
         ev.source = EventSource {
             component: component.to_owned(),
@@ -301,8 +301,8 @@ impl<C, S> ControllerContext<C, S> {
         ev.first_timestamp = now;
         ev.last_timestamp = now;
         ev.count = 1;
-        ev.type_ = event_type.to_owned();
-        ev.reporting_component = component.to_owned();
+        event_type.clone_into(&mut ev.type_);
+        component.clone_into(&mut ev.reporting_component);
         let _ = recorder.try_record_with(self.request.clone(), ev);
     }
 }
@@ -830,7 +830,7 @@ pub fn pod_from_template(
     controller_ref: OwnerReference,
 ) -> Kube<Pod> {
     let mut pod = Pod::default();
-    pod.metadata.namespace = namespace.to_owned();
+    namespace.clone_into(&mut pod.metadata.namespace);
     pod.metadata.generate_name = generate_name;
     pod.metadata.labels.clone_from(&template.metadata.labels);
     pod.metadata

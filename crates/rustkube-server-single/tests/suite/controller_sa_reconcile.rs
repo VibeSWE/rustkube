@@ -159,7 +159,9 @@ async fn put<T: ResourceObject + Clone>(remote: &RemoteClient, name: &str, mut w
         .await
     {
         Ok(have) => {
-            want.metadata_mut().resource_version = have.metadata().resource_version.clone();
+            want.metadata_mut()
+                .resource_version
+                .clone_from(&have.metadata().resource_version);
             remote
                 .update_typed(&ctx, &want, &UpdateOptions::default())
                 .await

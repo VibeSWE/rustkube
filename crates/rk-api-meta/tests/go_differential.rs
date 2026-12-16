@@ -35,6 +35,7 @@
 //! * CBOR time tags 0/1 (re-rendered as RFC 3339 strings upstream) are
 //!   rejected with an `unsupported CBOR` error.
 
+#![allow(clippy::expect_used)]
 // Comparison helpers take owned values for call-site brevity.
 #![allow(clippy::needless_pass_by_value)]
 

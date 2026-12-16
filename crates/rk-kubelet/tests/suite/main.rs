@@ -1,6 +1,7 @@
 //! Single integration-test binary for `rk-kubelet` (all exit criteria of the
 //! `rk-kubelet-core` build-graph node).
 
+#![allow(clippy::expect_used)]
 // Test-only: the harness futures embed a whole kubelet (default 2 MiB test
 // thread stacks), and helper items are `pub` inside private test modules.
 #![allow(

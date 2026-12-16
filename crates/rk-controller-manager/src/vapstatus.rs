@@ -519,9 +519,9 @@ fn too_large_event(policy: &ValidatingAdmissionPolicy, now: rk_api_meta::Time) -
     let meta = &policy.metadata;
     let mut ev = Event::default();
     ev.metadata.name = too_large_event_name(&meta.name, &meta.uid, meta.generation);
-    ev.metadata.namespace = EVENT_NAMESPACE.to_owned();
+    EVENT_NAMESPACE.clone_into(&mut ev.metadata.namespace);
     ev.involved_object = crate::util::object_ref(policy);
-    ev.reason = STATUS_TOO_LARGE_REASON.to_owned();
+    STATUS_TOO_LARGE_REASON.clone_into(&mut ev.reason);
     ev.message = format!(
         "status of generation {} cannot be stored: the policy is too close to the \
          {MAX_OBJECT_BYTES}-byte object limit for observedGeneration to be written",
@@ -534,8 +534,8 @@ fn too_large_event(policy: &ValidatingAdmissionPolicy, now: rk_api_meta::Time) -
     ev.first_timestamp = now;
     ev.last_timestamp = now;
     ev.count = 1;
-    ev.type_ = "Warning".to_owned();
-    ev.reporting_component = CONTROLLER_NAME.to_owned();
+    "Warning".clone_into(&mut ev.type_);
+    CONTROLLER_NAME.clone_into(&mut ev.reporting_component);
     ev
 }
 
@@ -554,7 +554,7 @@ where
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use rk_api_admissionregistration::{
         ExpressionWarning, MatchResources, NamedRuleWithOperations, Rule, RuleWithOperations,
@@ -654,7 +654,7 @@ mod tests {
 
         // A corrective edit replaces the previous generation's warning.
         let mut fixed = checked(2, 1, "object.spec.replicas > 1");
-        fixed.status.type_checking = s.type_checking.clone();
+        fixed.status.type_checking = s.type_checking;
         let s = status_to_write(&fixed, Some(r)).unwrap();
         assert_eq!((s.observed_generation, result(&s)), (2, Some(vec![])));
 

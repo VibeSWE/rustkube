@@ -1,5 +1,6 @@
 //! Consolidated `rk-dst` integration, golden-oracle, DST, and property suite (one test binary).
 
+#![allow(clippy::expect_used)]
 mod compat_golden_oracle;
 mod dst_lease_fencing;
 mod dst_mvcc_cas;

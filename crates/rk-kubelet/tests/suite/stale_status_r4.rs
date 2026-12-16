@@ -152,7 +152,7 @@ async fn undelivered_termination_message_survives_volume_teardown_and_restart() 
     })
     .await;
     let t = app_status(&h, "app")
-        .and_then(|s| s.state.terminated.clone())
+        .and_then(|s| s.state.terminated)
         .expect("terminated");
     assert_eq!(
         (t.exit_code, t.message.as_str()),
@@ -325,7 +325,7 @@ async fn owed_replacement_without_any_delivered_status(fail_pull: bool) {
     );
     fail_status_writes(&h);
     let mut p = pod("web", vec![container("app")]);
-    p.spec.restart_policy = "Never".to_owned();
+    "Never".clone_into(&mut p.spec.restart_policy);
     p.spec.termination_grace_period_seconds = Some(1);
     let uid = h.create_pod(&p).metadata.uid;
     wait_until("started", Duration::from_secs(30), || {

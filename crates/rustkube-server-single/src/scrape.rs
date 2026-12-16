@@ -67,6 +67,7 @@ pub(crate) fn encode_with_apf(
 ) -> Vec<u8> {
     let mut body = Vec::new();
     let mut encoder = MetricsEncoder::new().with_format(format);
+    #[allow(clippy::expect_used)] // writing to Vec<u8> is infallible
     encoder
         .encode_custom_to_io(&mut body, |w| {
             rk_metrics::global().encode(w)?;

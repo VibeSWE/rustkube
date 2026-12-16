@@ -397,7 +397,7 @@ impl CniRuntime {
                 Ok(parsed) => {
                     prev_result = Some(parsed);
                     journal_entry.completed_plugins = idx + 1;
-                    journal_entry.result = prev_result.clone();
+                    journal_entry.result.clone_from(&prev_result);
 
                     if failpoint == FailPoint::AfterPluginAdd(idx) {
                         // Persist partial progress and abort WITHOUT cleanup to simulate SIGKILL!

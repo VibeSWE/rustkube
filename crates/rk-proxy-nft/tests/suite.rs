@@ -1,5 +1,6 @@
 //! Consolidated integration & wire-format verification suite for `rk-proxy-nft`.
 
+#![allow(clippy::expect_used)]
 #![forbid(unsafe_code)]
 #![allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 
@@ -1173,7 +1174,7 @@ fn p1_ambiguous_commit_forces_full_resync_and_p1_udp_conntrack_eviction_and_p2_s
     // P1-8, RC16FC-07-R5-2: externalTrafficPolicy Cluster -> Local keeps the
     // flows of the still-serving remote endpoint (upstream cleanup.go:74-86
     // ignores traffic policy).
-    let mut udp_local = udp_svc.clone();
+    let mut udp_local = udp_svc;
     udp_local.spec.external_traffic_policy = "Local".to_owned();
     let st3 = ProxyState::from_snapshots(
         &cfg,
@@ -1743,7 +1744,7 @@ fn r3_p1_5_failed_node_port_addresses_only_change_retries_cleanly() {
     applier.sync_full(&st1).expect("initial sync");
 
     // Change ONLY `node_port_addresses` (empty service/dispatch diff!).
-    let mut cfg2 = cfg1.clone();
+    let mut cfg2 = cfg1;
     cfg2.node_port_addresses = vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20))];
     let st2 = ProxyState::from_snapshots(&cfg2, &[], &[]);
     let empty_delta = diff(&st1, &st2);
@@ -5613,7 +5614,7 @@ fn r9_p2_3_vip_precedence_prevents_shadowed_node_port_from_suppressing_eviction(
     );
     let st1 = ProxyState::from_snapshots(
         &cfg,
-        &[svc_ext.clone(), svc_np.clone()],
+        &[svc_ext, svc_np.clone()],
         &[
             r6_make_eps("svc-vip-extip", "UDP", 5353, &["10.244.42.2"]),
             r6_make_eps("svc-shadowed-np", "UDP", 5353, &["10.244.42.1"]),
@@ -5778,7 +5779,7 @@ fn r10_p2_1_newly_installed_udp_vip_shadowing_node_port_evicts_stale_node_port_f
 
 /// R4 P1-3: exclusive, owner-marked table creation and marker-verified
 /// ownership.
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod r4_p1_3_table_owner {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -6157,9 +6158,7 @@ mod r4_p1_3_table_owner {
             assert!(a.teardown_owned(&own).unwrap().is_none(), "{tag}");
             assert_eq!(
                 live(&inner, &t),
-                TableOwnerProbe::Present {
-                    userdata: marker.clone()
-                },
+                TableOwnerProbe::Present { userdata: marker },
                 "{tag}: foreign table survives with its marker"
             );
         }
@@ -6186,7 +6185,7 @@ mod r4_p1_3_table_owner {
 /// R5 P1-1..P1-3: generation-pinned, probe-gated `teardown_owned`; startup
 /// probe errors propagate; foreign tables are refused; ambiguous create +
 /// failed probe stays `PendingVerification`.
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod r5_table_owner {
     use std::sync::Arc;
 
@@ -6594,7 +6593,7 @@ mod r5_table_owner {
 /// gated by a fresh owner probe and pinned to the generation read before
 /// it, so a table replaced by a foreign one at any point is refused with
 /// `ForeignTable` and never written into.
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod r6_owned_batches {
     use std::sync::Arc;
 
@@ -6855,7 +6854,7 @@ fn rc16fc07_eps(
 ) -> EndpointSlice {
     let mut slice = r6_make_eps(svc, proto, port, &[]);
     if eps.first().is_some_and(|e| e.0.contains(':')) {
-        slice.address_type = "IPv6".to_owned();
+        "IPv6".clone_into(&mut slice.address_type);
     }
     slice.endpoints = Some(
         eps.iter()

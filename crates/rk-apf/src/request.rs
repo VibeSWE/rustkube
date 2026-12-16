@@ -200,38 +200,38 @@ impl RequestInfo {
                     if let Some(ns) = segments.next() {
                         if let Some(res) = segments.next() {
                             if let Some(obj_name) = segments.next() {
-                                namespace = ns.to_owned();
-                                resource = res.to_owned();
-                                name = obj_name.to_owned();
+                                ns.clone_into(&mut namespace);
+                                res.clone_into(&mut resource);
+                                obj_name.clone_into(&mut name);
                                 if let Some(sub) = segments.next() {
-                                    subresource = sub.to_owned();
+                                    sub.clone_into(&mut subresource);
                                 }
                             } else if api_group.is_empty() && (res == "status" || res == "finalize")
                             {
                                 // `/api/v1/namespaces/<ns>/status` and
                                 // `/api/v1/namespaces/<ns>/finalize` target
                                 // subresources of the `namespaces` resource.
-                                resource = first.to_owned();
-                                name = ns.to_owned();
-                                subresource = res.to_owned();
+                                first.clone_into(&mut resource);
+                                ns.clone_into(&mut name);
+                                res.clone_into(&mut subresource);
                             } else {
-                                namespace = ns.to_owned();
-                                resource = res.to_owned();
+                                ns.clone_into(&mut namespace);
+                                res.clone_into(&mut resource);
                             }
                         } else {
                             // `/api/v1/namespaces/<ns>` targets the `namespaces` resource itself.
-                            resource = first.to_owned();
-                            name = ns.to_owned();
+                            first.clone_into(&mut resource);
+                            ns.clone_into(&mut name);
                         }
                     } else {
-                        resource = first.to_owned();
+                        first.clone_into(&mut resource);
                     }
                 } else {
-                    resource = first.to_owned();
+                    first.clone_into(&mut resource);
                     if let Some(obj_name) = segments.next() {
-                        name = obj_name.to_owned();
+                        obj_name.clone_into(&mut name);
                         if let Some(sub) = segments.next() {
-                            subresource = sub.to_owned();
+                            sub.clone_into(&mut subresource);
                         }
                     }
                 }

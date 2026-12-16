@@ -37,9 +37,9 @@ fn claim(name: &str, volume: &str, req: &str, cap: &str) -> PersistentVolumeClai
         },
         ..PersistentVolumeClaim::default()
     };
-    c.spec.volume_name = volume.to_owned();
+    volume.clone_into(&mut c.spec.volume_name);
     c.spec.resources.requests = size(req);
-    c.status.phase = "Bound".to_owned();
+    "Bound".clone_into(&mut c.status.phase);
     c.status.capacity = size(cap);
     c
 }
@@ -65,7 +65,7 @@ fn volume(
         uid: claim.metadata.uid.clone(),
         ..ObjectReference::default()
     }));
-    pv.status.phase = "Bound".to_owned();
+    "Bound".clone_into(&mut pv.status.phase);
     pv
 }
 

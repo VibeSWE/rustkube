@@ -391,7 +391,7 @@ fn parse_pb_object_meta_name(bytes: &[u8]) -> Result<String, String> {
         let (tag, val) = next_field(bytes, &mut i).map_err(str::to_owned)?;
         if tag == 1 {
             if let WireVal::Bytes(b) = val {
-                name = decode_utf8(b)?.to_owned();
+                decode_utf8(b)?.clone_into(&mut name);
             }
         }
     }
@@ -405,7 +405,7 @@ fn parse_pb_gvk_kind(bytes: &[u8]) -> Result<String, String> {
         let (tag, val) = next_field(bytes, &mut i).map_err(str::to_owned)?;
         if tag == 3 {
             if let WireVal::Bytes(b) = val {
-                kind = decode_utf8(b)?.to_owned();
+                decode_utf8(b)?.clone_into(&mut kind);
             }
         }
     }
@@ -419,7 +419,7 @@ fn parse_pb_subresource_name(bytes: &[u8]) -> Result<String, String> {
         let (tag, val) = next_field(bytes, &mut i).map_err(str::to_owned)?;
         if tag == 1 {
             if let WireVal::Bytes(b) = val {
-                sub = decode_utf8(b)?.to_owned();
+                decode_utf8(b)?.clone_into(&mut sub);
             }
         }
     }
@@ -442,7 +442,7 @@ fn parse_pb_resource(
         let (tag, val) = next_field(bytes, &mut i).map_err(str::to_owned)?;
         if let WireVal::Bytes(b) = val {
             match tag {
-                1 => resource = decode_utf8(b)?.to_owned(),
+                1 => decode_utf8(b)?.clone_into(&mut resource),
                 2 => kind = parse_pb_gvk_kind(b)?,
                 3 => namespaced = decode_utf8(b)? == "Namespaced",
                 5 => verbs.push(decode_utf8(b)?.to_owned()),
@@ -474,9 +474,9 @@ fn parse_pb_version(bytes: &[u8], group: &str, out: &mut ParsedRoot) -> Result<(
         let (tag, val) = next_field(bytes, &mut i).map_err(str::to_owned)?;
         if let WireVal::Bytes(b) = val {
             match tag {
-                1 => version = decode_utf8(b)?.to_owned(),
+                1 => decode_utf8(b)?.clone_into(&mut version),
                 2 => raw_resources.push(b),
-                3 => freshness = decode_utf8(b)?.to_owned(),
+                3 => decode_utf8(b)?.clone_into(&mut freshness),
                 _ => {}
             }
         }

@@ -1073,10 +1073,10 @@ fn scale_of(c: &CrRef, obj: &Value, strict: bool) -> ApiResult<Scale> {
         s.spec.replicas = int(&p.spec_replicas_path);
         s.status.replicas = int(&p.status_replicas_path);
         if let Some(ls) = p.label_selector_path.as_deref() {
-            s.status.selector = get_path(obj, ls)
+            get_path(obj, ls)
                 .and_then(Value::as_str)
                 .unwrap_or("")
-                .to_owned();
+                .clone_into(&mut s.status.selector);
         }
     }
     Ok(s)

@@ -22,8 +22,8 @@ use crate::stale_status::{
 
 fn imported(policy: &str) -> v1::Pod {
     let mut p = pod("web", vec![container("app")]);
-    p.spec.restart_policy = policy.to_owned();
-    p.status.phase = "Running".to_owned();
+    policy.clone_into(&mut p.spec.restart_policy);
+    "Running".clone_into(&mut p.status.phase);
     p.status.container_statuses = vec![imported_running("app", 2)];
     p
 }
@@ -108,8 +108,8 @@ async fn corrected_before_volume_sources(policy: &str, blocked: bool) {
     let mut p = imported(policy);
     if blocked {
         let mut cm = v1::ConfigMap::default();
-        cm.metadata.name = "app-config".to_owned();
-        cm.metadata.namespace = NS.to_owned();
+        "app-config".clone_into(&mut cm.metadata.name);
+        NS.clone_into(&mut cm.metadata.namespace);
         cm.data = Some(BTreeMap::from([("k".to_owned(), "v".to_owned())]));
         h.api.create(&cm).expect("cm");
         h.api
@@ -188,7 +188,7 @@ async fn never_pod_with_vanished_app(h: &mut Harness) -> String {
         ContainerScript::exits_after(Duration::from_millis(200), 0),
     );
     let mut p = pod("web", vec![container("app")]);
-    p.spec.restart_policy = "Never".to_owned();
+    "Never".clone_into(&mut p.spec.restart_policy);
     p.spec.init_containers = vec![container("init")];
     let uid = h.create_pod(&p).metadata.uid;
     wait_until("app running", Duration::from_secs(30), || {
@@ -340,7 +340,7 @@ async fn collected_init_never_stops_the_live_app(mount_failure: bool) {
         ContainerScript::exits_after(Duration::from_millis(200), 0),
     );
     let mut p = pod("web", vec![container("app")]);
-    p.spec.restart_policy = "Never".to_owned();
+    "Never".clone_into(&mut p.spec.restart_policy);
     p.spec.init_containers = vec![container("init")];
     let uid = h.create_pod(&p).metadata.uid;
     wait_until("app running", Duration::from_secs(30), || {

@@ -14,6 +14,7 @@
 //! staging, staged-mount visibility, retried unstaging, scrubbed pull
 //! errors).
 
+#![allow(clippy::expect_used)]
 #![allow(clippy::large_futures, clippy::too_many_lines, unreachable_pub)]
 
 use core::convert::Infallible;
@@ -369,7 +370,7 @@ impl Mock {
                 state: PodSandboxState::SandboxReady as i32,
                 created_at: now_ns(),
                 labels: cfg.labels.clone(),
-                annotations: cfg.annotations.clone(),
+                annotations: cfg.annotations,
                 runtime_handler: r.runtime_handler.clone(),
             },
         );
@@ -507,7 +508,7 @@ impl Mock {
             image: Some(image),
             labels: cfg.labels.clone(),
             mounts: cfg.mounts.clone(),
-            log_path: cfg.log_path.clone(),
+            log_path: cfg.log_path,
             ..ContainerStatus::default()
         };
         if let Some(recovery) = &mut st.recovery {
@@ -548,7 +549,7 @@ impl Mock {
             c.state = ContainerState::ContainerExited as i32;
             s.state = c.state;
             s.exit_code = 0;
-            s.reason = "Completed".to_owned();
+            "Completed".clone_into(&mut s.reason);
             s.finished_at = now_ns();
         }
         Ok(StopContainerResponse {})
@@ -662,7 +663,7 @@ impl Mock {
                 .map(|a| (a.username.clone(), a.password.clone()));
             if st.registry_creds.is_none() || given != st.registry_creds {
                 if st.pull_echoes_auth {
-                    let a = r.auth.clone().unwrap_or_default();
+                    let a = r.auth.unwrap_or_default();
                     return Err(Status::unauthenticated(format!(
                         "pull access denied: registry rejected user {:?} password {:?} identity token {:?} registry token {:?} (Authorization: Basic {}; Bearer {})",
                         a.username,

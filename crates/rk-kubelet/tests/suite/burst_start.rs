@@ -12,8 +12,8 @@ use crate::harness::{Harness, NS, container, pod, wait_until};
 
 fn config_map(name: &str) -> v1::ConfigMap {
     let mut cm = v1::ConfigMap::default();
-    cm.metadata.name = name.to_owned();
-    cm.metadata.namespace = NS.to_owned();
+    name.clone_into(&mut cm.metadata.name);
+    NS.clone_into(&mut cm.metadata.namespace);
     cm.data = Some(std::iter::once(("k".to_owned(), "v".to_owned())).collect());
     cm
 }

@@ -14,6 +14,7 @@
 //! 4. Kubeconfig one-shot `--once` sync, drift injection detection, and healing.
 //! 5. Strictly 0 non-GET requests ever hit the source tripwire proxy.
 
+#![allow(clippy::expect_used)]
 #![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 #![allow(clippy::too_many_lines, clippy::cognitive_complexity, clippy::panic)]
@@ -234,18 +235,18 @@ impl TestCluster {
     ) -> Value {
         {
             let mut pod = rk_api_core::Pod::default();
-            pod.metadata.name = name.to_owned();
-            pod.metadata.namespace = "default".to_owned();
-            pod.metadata.uid = uid.to_owned();
+            name.clone_into(&mut pod.metadata.name);
+            "default".clone_into(&mut pod.metadata.namespace);
+            uid.clone_into(&mut pod.metadata.uid);
             if let Some(src) = source_uid {
                 pod.metadata.annotations = Some(std::collections::BTreeMap::from([(
                     rk_shadow_mirror::SOURCE_UID_ANNOTATION.to_owned(),
                     src.to_owned(),
                 )]));
             }
-            pod.spec.restart_policy = restart_policy.to_owned();
+            restart_policy.clone_into(&mut pod.spec.restart_policy);
             // What the API server computes on every Pod write.
-            pod.status.qos_class = "BestEffort".to_owned();
+            "BestEffort".clone_into(&mut pod.status.qos_class);
             pod.spec.containers = Some(vec![rk_api_core::core_v1::Container {
                 name: "c1".to_owned(),
                 image: "busybox:1.36".to_owned(),
@@ -611,7 +612,7 @@ impl EphFake {
         current.spec.ephemeral_containers = want.clone();
         if self.conflict_persist {
             for c in &mut current.spec.ephemeral_containers {
-                c.ephemeral_container_common.image = "conflict.example/evil:1".to_owned();
+                "conflict.example/evil:1".clone_into(&mut c.ephemeral_container_common.image);
             }
         }
         current.metadata.resource_version.clear();

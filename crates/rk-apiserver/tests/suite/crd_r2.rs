@@ -527,7 +527,7 @@ fn gadget_crd() -> Value {
 fn pipelines_sharing_a_store_follow_each_others_crd_changes() {
     let store = MvccCacher::new();
     let a = ApiPipeline::new(store.clone()).with_crds();
-    let b = ApiPipeline::new(store.clone()).with_crds();
+    let b = ApiPipeline::new(store).with_crds();
     assert_eq!(get_json(&b, WIDGETS, JSON).0, 404);
     create_crd(&a);
     let (code, l) = get_json(&b, WIDGETS, JSON);
@@ -555,7 +555,7 @@ fn failed_crd_load_is_503_and_recovers_once_the_store_works() {
     create_crd(&writer);
     let fail = Arc::new(AtomicBool::new(true));
     let flaky = crate::common::fault_pipeline(FlakyCrdStore {
-        inner: inner.clone(),
+        inner,
         fail: Arc::clone(&fail),
     })
     .with_crds();
@@ -797,7 +797,7 @@ fn status_and_scale_through_an_older_version_keep_storage_only_fields() {
     let (_, beta) = get_json(&api, &ab, JSON);
     assert!(beta["spec"].get("onlyInV1").is_none(), "{beta}");
 
-    let mut st = beta.clone();
+    let mut st = beta;
     st["status"] = json!({"phase": "Ready", "replicas": 1});
     let (code, s) = json_of(call(&api, Method::Put, &format!("{ab}/status"), &st));
     assert_eq!(code, 200, "{s}");
@@ -1077,7 +1077,7 @@ fn unpinned_patches_retry_and_stale_pinned_patches_conflict() {
     );
     let racer = Arc::clone(&b);
     let target = w.clone();
-    store.hook(key.clone(), move || {
+    store.hook(key, move || {
         let (code, out) = json_of(call(
             &racer,
             Method::Patch,

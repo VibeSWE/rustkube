@@ -527,7 +527,7 @@ impl fmt::Display for PoolError {
 impl std::error::Error for PoolError {}
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 

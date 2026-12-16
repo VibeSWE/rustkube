@@ -1009,10 +1009,7 @@ mod tests {
                 metadata: ObjectMeta {
                     namespace: "default".to_owned(),
                     name: format!("{name}-eps"),
-                    labels: Some(BTreeMap::from([(
-                        LABEL_SERVICE_NAME.to_owned(),
-                        name.clone(),
-                    )])),
+                    labels: Some(BTreeMap::from([(LABEL_SERVICE_NAME.to_owned(), name)])),
                     ..ObjectMeta::default()
                 },
                 address_type: "IPv4".to_owned(),
@@ -1237,6 +1234,7 @@ mod socket_lb_cgroup_tests {
 
     use super::socket_lb_cgroup;
 
+    #[allow(clippy::expect_used)]
     fn ino_of(fd: std::os::fd::BorrowedFd<'_>) -> u64 {
         File::from(fd.try_clone_to_owned().expect("dup"))
             .metadata()

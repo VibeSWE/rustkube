@@ -413,7 +413,7 @@ fn delete_collection_and_namespace_lifecycle() {
     assert_eq!(c, 200);
     assert_eq!(o["kind"], "Namespace");
     // namespaces/finalize clears spec.finalizers; the next delete removes it.
-    let mut fin = o.clone();
+    let mut fin = o;
     fin["spec"]["finalizers"] = json!([]);
     // With no finalizers left, the finalize update itself deletes the
     // namespace (`ShouldDeleteDuringUpdate`).
@@ -444,7 +444,7 @@ fn status_scale_and_patch() {
     assert_eq!(s["kind"], "Scale");
     assert_eq!(s["spec"]["replicas"], 2);
     assert_eq!(s["status"]["selector"], "app=d");
-    let mut s2 = s.clone();
+    let mut s2 = s;
     s2["spec"]["replicas"] = json!(5);
     let (c, s3) = req(&a, Method::Put, &format!("{deps}/d/scale"), s2);
     assert_eq!(c, 200, "{s3}");
@@ -454,7 +454,7 @@ fn status_scale_and_patch() {
     assert_eq!(o["metadata"]["generation"], 2);
 
     // Status update ignores spec changes and does not bump generation.
-    let mut st = o.clone();
+    let mut st = o;
     st["spec"]["replicas"] = json!(9);
     st["status"] = json!({"replicas": 5, "observedGeneration": 2});
     let (c, o2) = req(&a, Method::Put, &format!("{deps}/d/status"), st);
@@ -463,7 +463,7 @@ fn status_scale_and_patch() {
     assert_eq!(o2["status"]["replicas"], 5);
     assert_eq!(o2["metadata"]["generation"], 2);
     // Main update ignores status.
-    let mut m = o2.clone();
+    let mut m = o2;
     m["status"] = json!({"replicas": 0});
     let (_, o3) = req(&a, Method::Put, &format!("{deps}/d"), m);
     assert_eq!(o3["status"]["replicas"], 5);
@@ -1812,7 +1812,7 @@ fn events_legacy_prefix_fallback_reads_pre_upgrade_keys() {
     assert_eq!(page2["items"][0]["metadata"]["name"], "legacy-b");
 
     // 3. Updating a legacy Event migrates it cleanly to `/registry/events/` with no duplicate.
-    let mut updated = g2.clone();
+    let mut updated = g2;
     updated["message"] = json!("migrated alpha");
     let (c, after_upd) = req(&a, Method::Put, &format!("{v1_events}/legacy-a"), updated);
     assert_eq!(c, 200, "{after_upd}");
@@ -3778,7 +3778,7 @@ mod events_dual_prefix {
         let mut w = block_on(p.watch::<CoreEvent>(
             "ns",
             &WatchParams {
-                resource_version: meta.resource_version.clone(),
+                resource_version: meta.resource_version,
                 ..WatchParams::default()
             },
         ))
@@ -4113,7 +4113,7 @@ mod r2_audit_batch4 {
                     // `merge_scale_patch` and `update_scale`.
                     if let Ok((Some(entry), _)) = self.inner.get_sync(key, None) {
                         self.inner
-                            .txn_sync(TxnRequest::put(entry.key.clone(), entry.value.clone()))
+                            .txn_sync(TxnRequest::put(entry.key.clone(), entry.value))
                             .unwrap();
                     }
                 }
@@ -5276,7 +5276,7 @@ mod pod_validation_r2 {
 
         // PUT with valid debug container + attempted unrelated changes (dropped
         // by strategy) -> 403 for pod-only, 200 for debugger with generation 2.
-        let mut put_body = got.clone();
+        let mut put_body = got;
         put_body["metadata"]["labels"]["tier"] = json!("tampered");
         put_body["spec"]["containers"][0]["image"] = json!("nginx:tampered");
         put_body["spec"]["ephemeralContainers"] = json!([{
@@ -5348,7 +5348,7 @@ mod pod_validation_r2 {
         );
 
         // Modifying existing ephemeral container -> 422 Forbidden.
-        let mut mutate_old = patched.clone();
+        let mut mutate_old = patched;
         mutate_old["spec"]["ephemeralContainers"][0]["image"] = json!("alpine:3");
         let (code, err) = rest_call(
             &api,

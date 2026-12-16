@@ -38,6 +38,7 @@
 //! - KEP-4008 update ratcheting (`validate_update(invalid, invalid)` passes; modifying
 //!   an unrelated field keeps unchanged invalid field ratcheted)
 
+#![allow(clippy::expect_used)]
 #![allow(clippy::too_many_lines)]
 
 use rk_dyndoc::{DynDoc, ValueRef};

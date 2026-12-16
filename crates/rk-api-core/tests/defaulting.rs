@@ -106,8 +106,8 @@ fn arb_service() -> impl Strategy<Value = Service> {
     )
         .prop_map(|(ty, proto, target, affinity)| {
             let mut svc = Service::default();
-            svc.spec.type_ = ty.to_owned();
-            svc.spec.session_affinity = affinity.to_owned();
+            ty.clone_into(&mut svc.spec.type_);
+            affinity.clone_into(&mut svc.spec.session_affinity);
             svc.spec.ports = vec![ServicePort {
                 port: 80,
                 protocol: proto,

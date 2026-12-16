@@ -8,7 +8,7 @@
 //! Everything here is synchronous (no runtime, no futures): the delay driver
 //! is never spawned because no Tokio runtime is current.
 
-#![allow(clippy::unwrap_used, clippy::panic)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use core::time::Duration;
 use std::alloc::{GlobalAlloc, Layout, System};

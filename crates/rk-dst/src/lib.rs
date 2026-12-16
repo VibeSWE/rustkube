@@ -22,6 +22,7 @@
 //! | [`k8s_driver`] | Live HTTP/Protobuf API server driver (`rk-apiserver` and external `--kubeconfig`/`--url`) |
 //! | [`runner`] | [`run_seeded`] — `DST_SEED`/`DST_ITERS` sweeps, replay commands, `DST_COVERAGE` |
 
+#![allow(clippy::expect_used)]
 #![warn(missing_docs)]
 
 pub mod assertions;

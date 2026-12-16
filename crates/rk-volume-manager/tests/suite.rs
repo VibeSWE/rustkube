@@ -11,7 +11,7 @@
 //! and the "never remove a mounted directory" guard are exercised exactly as
 //! with `/proc/self/mountinfo`.
 
-#![allow(clippy::unwrap_used, clippy::panic)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;

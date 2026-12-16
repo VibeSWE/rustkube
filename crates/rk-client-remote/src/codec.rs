@@ -708,10 +708,10 @@ pub(crate) fn decode_error_response(
         status.code = http_code;
     }
     if status.reason.is_empty() {
-        status.reason = canonical_reason_for_http_code(status_code).to_owned();
+        canonical_reason_for_http_code(status_code).clone_into(&mut status.reason);
     }
     if status.status.is_empty() {
-        status.status = "Failure".to_owned();
+        "Failure".clone_into(&mut status.status);
     }
 
     let err = ClientError::from_status(status);
@@ -2425,10 +2425,10 @@ pub(crate) fn encode_delete_options_body(
     }
     let mut payload = opts.clone();
     if payload.type_meta.api_version.is_empty() {
-        payload.type_meta.api_version = "v1".to_owned();
+        "v1".clone_into(&mut payload.type_meta.api_version);
     }
     if payload.type_meta.kind.is_empty() {
-        payload.type_meta.kind = "DeleteOptions".to_owned();
+        "DeleteOptions".clone_into(&mut payload.type_meta.kind);
     }
     encode_kube_message(&payload, format).map(Some)
 }

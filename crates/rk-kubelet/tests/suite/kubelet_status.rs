@@ -23,7 +23,7 @@ fn term_container(name: &str, path: &str, policy: &str) -> v1::Container {
 
 fn never_pod(name: &str, c: v1::Container) -> v1::Pod {
     let mut p = pod(name, vec![c]);
-    p.spec.restart_policy = "Never".to_owned();
+    "Never".clone_into(&mut p.spec.restart_policy);
     p
 }
 
@@ -219,9 +219,9 @@ async fn file_policy_never_reads_logs_and_restarts_get_fresh_files() {
 
 fn service(ns: &str, name: &str, ip: &str, ports: &[(&str, i32)]) -> v1::Service {
     let mut s = v1::Service::default();
-    s.metadata.namespace = ns.to_owned();
-    s.metadata.name = name.to_owned();
-    s.spec.cluster_ip = ip.to_owned();
+    ns.clone_into(&mut s.metadata.namespace);
+    name.clone_into(&mut s.metadata.name);
+    ip.clone_into(&mut s.spec.cluster_ip);
     s.spec.ports = ports
         .iter()
         .map(|(n, p)| v1::ServicePort {

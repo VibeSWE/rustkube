@@ -1054,7 +1054,7 @@ fn r2_p1_1_recreated_object_with_new_uid_never_inherits_last_transition_time() {
     let mut pl_third = pl_new.clone();
     pl_third.metadata.uid = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff".to_owned();
     let mut pl_old_again = pl_new.clone();
-    pl_old_again.metadata.uid = pl_same.metadata.uid.clone();
+    pl_old_again.metadata.uid = pl_same.metadata.uid;
     pl_old_again.status = PriorityLevelConfigurationStatus {
         conditions: vec![PriorityLevelConfigurationCondition {
             type_: CONDITION_CONCURRENCY_SHARED.to_owned(),

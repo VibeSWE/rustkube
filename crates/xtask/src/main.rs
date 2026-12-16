@@ -37,10 +37,13 @@ Commands:
       Enforce the strict 4-tier Cargo workspace DAG, hot-vs-cold crate
       boundaries, and ADR-020 dependency hygiene.
 
-  perf-lint [--strict] [--asm] [--build] [--llvm-lines] [--type-sizes] [--root <path>]
+  perf-lint [--strict] [--no-ratchet] [--write-baseline] [--asm] [--build]
+            [--llvm-lines] [--type-sizes] [--root <path>]
       Scan workspace crates for hot-path bounds-check, allocation, SipHash,
       layout, monomorphization, and lock-hygiene hazards (ERRORs block CI;
-      WARNs are advisory unless `--strict` is passed).
+      hot-crate WARNs may not exceed the per-crate ratchet baseline in
+      crates/xtask/src/perf_lint_baseline.rs; other WARNs are advisory unless
+      `--strict` is passed). `--write-baseline` regenerates that baseline.
 
   ledger-check [--ledger <path>] [--baseline <path>] [--base-ref <git-ref>]
   conformance-check [--ledger <path>] [--baseline <path>] [--base-ref <git-ref>]
@@ -212,7 +215,7 @@ fn run_ci_fast(args: &[String]) -> Result<(), String> {
         || run_ledger_check(&ledger_args),
         &mut failures,
     );
-    let root = opts.root.clone().unwrap_or_else(|| PathBuf::from("."));
+    let root = opts.root.unwrap_or_else(|| PathBuf::from("."));
     run_ci_fast_gate(
         "regen-surface --check",
         || {
@@ -448,6 +451,7 @@ fn run_dep_lint(args: &[String]) -> Result<(), String> {
 
 fn run_perf_lint_cmd(args: &[String]) -> Result<(), String> {
     let mut opts = PerfLintOptions::default();
+    let mut write_baseline = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -455,6 +459,15 @@ fn run_perf_lint_cmd(args: &[String]) -> Result<(), String> {
         match flag {
             "--strict" => {
                 opts.strict = true;
+                i += 1;
+            }
+            "--no-ratchet" => {
+                opts.ratchet = false;
+                i += 1;
+            }
+            "--write-baseline" => {
+                write_baseline = true;
+                opts.ratchet = false;
                 i += 1;
             }
             "--asm" => {
@@ -485,6 +498,31 @@ fn run_perf_lint_cmd(args: &[String]) -> Result<(), String> {
     }
 
     let report = perf_lint::run_perf_lint(&opts)?;
+    if write_baseline {
+        let counts = perf_lint::hot_warn_counts(&report.findings, &report.hot_crates);
+        let test_bins = perf_lint::integration_test_binary_counts(&report.findings);
+        let file_ceils = perf_lint::source_file_line_ceilings(&report.findings);
+        let path = opts.root.join(perf_lint::HOT_WARN_BASELINE_PATH);
+        let tmp = path.with_extension("rs.tmp");
+        let rendered = perf_lint::render_full_baseline(&counts, &test_bins, &file_ceils);
+        fs::write(&tmp, rendered)
+            .map_err(|e| format!("failed to write `{}`: {e}", tmp.display()))?;
+        // PERF-ALLOW(unfsynced-dir-rename): developer-run checked-in baseline regenerator; git tracks final file
+        fs::rename(&tmp, &path).map_err(|e| {
+            format!(
+                "failed to rename `{}` -> `{}`: {e}",
+                tmp.display(),
+                path.display()
+            )
+        })?;
+        println!(
+            "perf-lint: wrote {} hot-crate, {} test-binary, and {} source-file ratchet entries to {}",
+            counts.len(),
+            test_bins.len(),
+            file_ceils.len(),
+            path.display()
+        );
+    }
     let summary = report.format_summary();
     if report.is_ok(opts.strict) {
         print!("{summary}");
@@ -496,6 +534,11 @@ fn run_perf_lint_cmd(args: &[String]) -> Result<(), String> {
                 "{} perf-lint error(s) ({} warning(s))",
                 report.error_count(),
                 report.warn_count()
+            ))
+        } else if !report.ratchet_violations.is_empty() {
+            Err(format!(
+                "{} hot-crate perf-lint ratchet violation(s)",
+                report.ratchet_violations.len()
             ))
         } else {
             Err(format!(
@@ -707,7 +750,7 @@ fn parse_sync_options(args: &[String]) -> Result<SyncOptions, String> {
                 )?));
             }
             "--focus" => {
-                opts.focus = take_opt_val(args, &mut i, inline_val, "--focus")?.to_owned();
+                take_opt_val(args, &mut i, inline_val, "--focus")?.clone_into(&mut opts.focus);
             }
             "--kubernetes-version" => {
                 opts.k8s_version = Some(
@@ -898,11 +941,11 @@ fn parse_run_config(args: &[String]) -> Result<Option<RunConfig>, String> {
                 )?));
             }
             "--kube-api-content-type" => {
-                config.wire_content_type =
-                    take_opt_val(args, &mut i, inline_val, "--kube-api-content-type")?.to_owned();
+                take_opt_val(args, &mut i, inline_val, "--kube-api-content-type")?
+                    .clone_into(&mut config.wire_content_type);
             }
             "--focus" => {
-                config.focus = take_opt_val(args, &mut i, inline_val, "--focus")?.to_owned();
+                take_opt_val(args, &mut i, inline_val, "--focus")?.clone_into(&mut config.focus);
             }
             "--skip" => {
                 config.skip = Some(take_opt_val(args, &mut i, inline_val, "--skip")?.to_owned());
@@ -1154,7 +1197,7 @@ fn load_verify_reports(
             let p = opts
                 .report_path
                 .as_ref()
-                .expect("checked non-empty input above");
+                .ok_or_else(|| "missing report path".to_owned())?;
             let raw = fs::read_to_string(p)
                 .map_err(|err| format!("failed to read `{}`: {err}", p.display()))?;
             let rep = conformance_ratchet::parse_report_auto(&raw, Some(p))?;
@@ -1222,7 +1265,7 @@ fn run_ratchet_verify(args: &[String]) -> Result<(), String> {
         let (final_run_id, run_dir) =
             conformance_ratchet::create_unique_run_dir(dir, requested_run_id)?;
         let mut run_dir_guard = conformance_ratchet::ArchiveDirGuard::new(run_dir.clone());
-        eval.summary.run_id = final_run_id.clone();
+        eval.summary.run_id.clone_from(&final_run_id);
         eval.diff.run_id = final_run_id;
         let archived = conformance_ratchet::write_archived_run(
             &run_dir,

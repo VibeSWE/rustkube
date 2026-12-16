@@ -10,7 +10,12 @@
 //! 58aa88ae, after the GETGEN-fence `BATCH_END` flag change), not from the code
 //! under test.
 
-#![allow(clippy::unwrap_used, clippy::indexing_slicing, missing_docs)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    missing_docs
+)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;

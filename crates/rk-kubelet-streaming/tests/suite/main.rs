@@ -7,6 +7,7 @@
 
 #![allow(
     clippy::unwrap_used,
+    clippy::expect_used,
     clippy::too_many_lines,
     clippy::let_underscore_must_use
 )]

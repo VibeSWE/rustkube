@@ -1640,7 +1640,7 @@ impl PatchRefRedirector<'_> {
             let Some(next) = val.get("$ref").and_then(Value::as_str) else {
                 break;
             };
-            cur_ref = next.to_owned();
+            next.clone_into(&mut cur_ref);
         }
         append_pointer_suffix(&cur_ref, suffix)
     }

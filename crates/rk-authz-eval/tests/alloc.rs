@@ -11,7 +11,12 @@
 //! made by libtest's other threads never pollute the measurement. Also reports
 //! the per-decision latency against the Track 04 `< 2 µs` budget.
 
-#![allow(clippy::unwrap_used, clippy::panic, clippy::too_many_lines)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::too_many_lines
+)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;

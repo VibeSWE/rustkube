@@ -440,7 +440,7 @@ garbage line
         assert_eq!(table.mount_id_at(link), None);
         assert!(table.is_mount_point(link));
         assert_eq!(table.mounts_under(Path::new("/volumes")), [kernel, link]);
-        let copy = table.clone().without(link);
+        let copy = table.without(link);
         assert!(!copy.is_mount_point(link));
         assert_eq!(copy.mount_id_at(kernel), Some(10));
         assert!(table.is_mount_point(link));

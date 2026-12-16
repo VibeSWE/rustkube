@@ -1178,7 +1178,7 @@ mod tests {
             &[("app", "k1-0", 0, 0), ("log-shipper", "k2-0", 0, 0)],
         )];
         let mut cfg = ServerConfig::new("/var/lib/rk");
-        cfg.external_rt_cgroup_parent = Some(custom.clone());
+        cfg.external_rt_cgroup_parent = Some(custom);
         let text = render_exposition(&root, &usage_mode(&cfg), &pods);
         let s = parse_resource_metrics(text.as_bytes(), &ParseLimits::default()).unwrap();
         let got: BTreeMap<_, _> = s
@@ -1240,13 +1240,7 @@ mod tests {
             "u1",
             &[("app", "k1-0", 0, 0), ("side", "k2-0", 0, 0)],
         )];
-        let text = render_exposition(
-            &root,
-            &UsageMode::Cgroup {
-                pod_parent: parent.clone(),
-            },
-            &pods,
-        );
+        let text = render_exposition(&root, &UsageMode::Cgroup { pod_parent: parent }, &pods);
         let s = parse_resource_metrics(text.as_bytes(), &ParseLimits::default()).unwrap();
         assert!(!s.scrape_error, "{text}");
         assert_eq!(s.node.cpu_ns, Some(9 * NS));

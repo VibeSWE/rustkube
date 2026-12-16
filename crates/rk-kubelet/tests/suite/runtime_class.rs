@@ -27,7 +27,7 @@ fn runtime_class(name: &str, handler: &str) -> RuntimeClass {
         handler: handler.to_owned(),
         ..RuntimeClass::default()
     };
-    rc.metadata.name = name.to_owned();
+    name.clone_into(&mut rc.metadata.name);
     rc
 }
 

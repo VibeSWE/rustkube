@@ -49,8 +49,8 @@ fn ready(h: &Harness) -> bool {
 
 fn config_map(h: &Harness) {
     let mut cm = v1::ConfigMap::default();
-    cm.metadata.name = "app-config".to_owned();
-    cm.metadata.namespace = NS.to_owned();
+    "app-config".clone_into(&mut cm.metadata.name);
+    NS.clone_into(&mut cm.metadata.namespace);
     cm.data = Some(BTreeMap::from([("k".to_owned(), "v".to_owned())]));
     h.api.create(&cm).expect("cm");
 }
@@ -401,7 +401,7 @@ fn term_volume_pod(host: &std::path::Path) -> v1::Pod {
         ..v1::VolumeMount::default()
     }];
     let mut p = pod("web", vec![c]);
-    p.spec.restart_policy = "Never".to_owned();
+    "Never".clone_into(&mut p.spec.restart_policy);
     p.spec.volumes = vec![v1::Volume {
         name: "tv".to_owned(),
         volume_source: v1::VolumeSource {

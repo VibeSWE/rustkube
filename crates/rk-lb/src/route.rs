@@ -130,7 +130,7 @@ pub fn lookup_v6(text: &str, ip: IpAddr) -> Option<String> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 

@@ -286,10 +286,7 @@ impl Snapshot {
         let mut bytes = 0u64;
         for i in 0..samples {
             let span = width + usize::from(i < extra);
-            let len = self
-                .tree
-                .value_len_at_rank(first + span / 2)
-                .expect("sample lies inside the immutable snapshot");
+            let len = self.tree.value_len_at_rank(first + span / 2).unwrap_or(0);
             bytes = bytes.saturating_add((len as u64).saturating_mul(span as u64));
             first += span;
         }

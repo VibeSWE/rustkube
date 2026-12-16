@@ -2,7 +2,12 @@
 //! expectations, `client-go` Lease wire interop, informer-wired `Controller`,
 //! and live vs dry-run `WriteSink`.
 
-#![allow(clippy::unwrap_used, clippy::panic, clippy::too_many_lines)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::too_many_lines
+)]
 
 use core::time::Duration;
 use std::sync::atomic::{AtomicUsize, Ordering};

@@ -5,6 +5,7 @@
 //! (`ndots:5` probes), `FORMERR` (including compression loops), `BADVERS`,
 //! `NOTIMP`, `REFUSED`, and external `ResolveOutcome::Upstream`.
 
+#![allow(clippy::expect_used)]
 #![allow(clippy::too_many_lines, clippy::panic)]
 
 use std::alloc::{GlobalAlloc, Layout, System};

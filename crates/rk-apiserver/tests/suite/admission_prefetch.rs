@@ -209,7 +209,7 @@ fn pod_writes_prefetch_only_what_their_admission_reads() {
     }
 
     // Status update: no plugin reads any of it, so nothing is fetched.
-    let mut status = created.clone();
+    let mut status = created;
     status["status"] = json!({"phase": "Running"});
     let (c, b, reads) = recorded(&a, Method::Put, &format!("{PODS}/p/status"), &status);
     assert_eq!(c, 200, "{b}");

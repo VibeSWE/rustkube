@@ -312,6 +312,8 @@ impl TaskTracker {
     async fn wait(&self) {
         loop {
             let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.active.load(Ordering::SeqCst) == 0 {
                 return;
             }

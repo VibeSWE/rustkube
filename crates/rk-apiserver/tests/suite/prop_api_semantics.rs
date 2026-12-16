@@ -521,10 +521,10 @@ fn pagination_scenario(ctx: &mut DstCtx) -> Result<(), String> {
                 return Err(format!("remainingItemCount {rem} != {left}\n{log}"));
             }
         }
-        cont = l["metadata"]["continue"]
+        l["metadata"]["continue"]
             .as_str()
             .unwrap_or_default()
-            .to_owned();
+            .clone_into(&mut cont);
         if cont.is_empty() {
             break;
         }

@@ -9,7 +9,7 @@ fn settings() -> ConfigMap {
             .unwrap()
             .object()
             .0;
-    object.metadata.uid = UID.to_owned();
+    UID.clone_into(&mut object.metadata.uid);
     object
 }
 

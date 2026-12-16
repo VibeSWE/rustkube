@@ -2576,7 +2576,7 @@ exit 0
         };
         drop(TeardownFence::enter(&cache, "q"));
         assert!(read.finish("p", epoch, Some(&ip)));
-        assert_eq!(ips_of(&cache), Some(ip.clone()));
+        assert_eq!(ips_of(&cache), Some(ip));
         // Bookkeeping never leaks.
         drop(TeardownFence::enter(&cache, "p"));
         let Ok((read, _)) = StatusRead::begin(&cache, "p") else {
@@ -2853,11 +2853,7 @@ exit 0
         let none = AuthStore::new();
         let secret = br#"{"auths":{"registry.local":{"username":"u","password":"p"}}}"#.to_vec();
         let other = br#"{"auths":{"ghcr.io":{"username":"u","password":"p"}}}"#.to_vec();
-        let ids = oci_credential_ids(
-            &none,
-            "registry.local/app:1",
-            &[secret.clone(), other.clone()],
-        );
+        let ids = oci_credential_ids(&none, "registry.local/app:1", &[secret, other.clone()]);
         assert_eq!(ids.len(), 1);
         assert!(ids.iter().all(|i| i.starts_with(POD_CRED_PREFIX)));
         assert!(oci_credential_ids(&none, "registry.local/app:1", &[other]).is_empty());

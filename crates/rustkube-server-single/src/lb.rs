@@ -334,7 +334,7 @@ pub use speaker::{SpeakerConfig, run_speaker};
 mod speaker;
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 

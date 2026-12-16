@@ -524,7 +524,7 @@ async fn seed_sim_node(pipeline: &ApiPipeline<MvccCacher>) -> Result<(), String>
     let opts = WriteOpts::new(&admin, false);
     let now = Time::from_system_time(SystemTime::now()).truncate_to_seconds();
     let mut node = Node::default();
-    node.metadata.name = SIM_NODE_NAME.to_owned();
+    SIM_NODE_NAME.clone_into(&mut node.metadata.name);
     node.metadata.labels = Some(BTreeMap::from([
         (
             "kubernetes.io/hostname".to_owned(),
@@ -614,7 +614,7 @@ async fn emit_sim_pod_event(
     ev.first_timestamp = now;
     ev.last_timestamp = now;
     ev.count = 1;
-    ev.type_ = "Normal".to_owned();
+    "Normal".clone_into(&mut ev.type_);
     ev.reporting_component = component.to_owned();
     ev.reporting_instance = if host.is_empty() {
         component.to_owned()
@@ -697,8 +697,8 @@ async fn mark_sim_pod_ready(pipeline: &ApiPipeline<MvccCacher>, pod: Pod) {
     let octet = (seq % 250) + 2;
     let pod_ip = format!("10.244.0.{octet}");
     let mut updated = pod.clone();
-    updated.status.phase = "Running".to_owned();
-    updated.status.host_ip = "127.0.0.1".to_owned();
+    "Running".clone_into(&mut updated.status.phase);
+    "127.0.0.1".clone_into(&mut updated.status.host_ip);
     updated.status.pod_ip.clone_from(&pod_ip);
     updated.status.pod_ips = vec![PodIP { ip: pod_ip }];
     updated.status.start_time = Some(now);

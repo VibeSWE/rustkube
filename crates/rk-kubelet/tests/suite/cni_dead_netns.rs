@@ -126,7 +126,7 @@ async fn terminal_pod(fx: &CniFixture, code: i32, want: &str) -> String {
         },
     );
     let mut p = pod("web", vec![container("app")]);
-    p.spec.restart_policy = "Never".to_owned();
+    "Never".clone_into(&mut p.spec.restart_policy);
     let uid = fx.api.create(&p).expect("create").metadata.uid;
     wait_until(want, Duration::from_secs(60), || phase(&fx.api) == want).await;
     wait_until("network released", Duration::from_secs(60), || {

@@ -127,7 +127,7 @@ fn rotation_across_keys_and_providers_then_old_keys_are_destroyed() {
     // identity. Fresh transformers (cold DEK caches, as after a restart).
     kms_plugin.remove_key("key-v1").unwrap();
     assert_eq!(kms_plugin.key_ids(), vec!["key-v2".to_owned()]);
-    store.set_config(secrets(vec![kms("kms1", kms_plugin.clone())]));
+    store.set_config(secrets(vec![kms("kms1", kms_plugin)]));
     store.config().self_test().unwrap();
     assert_eq!(
         read_all(&store),

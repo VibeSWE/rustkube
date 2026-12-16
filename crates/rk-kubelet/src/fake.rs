@@ -3279,7 +3279,7 @@ impl FakeRuntime {
             .get_mut(id)
             .and_then(|c| c.info.exit.as_mut())
         {
-            exit.reason = crate::status::REASON_STATUS_UNKNOWN.to_owned();
+            crate::status::REASON_STATUS_UNKNOWN.clone_into(&mut exit.reason);
         }
     }
 

@@ -533,7 +533,7 @@ pub fn health(kind: Health, sub: &str, query: &str, state: &HealthState) -> Heal
         };
     }
     if !verbose {
-        body = "ok".to_owned();
+        "ok".clone_into(&mut body);
     } else {
         body.push_str(" check passed\n");
     }

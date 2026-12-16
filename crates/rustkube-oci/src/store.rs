@@ -479,7 +479,7 @@ impl ImageStore {
         let mut store = Self::open(root)?;
         if durability == LayerDurability::SyncFs && store.durability != LayerDurability::SyncFs {
             return Err(Error::store(
-                Some(store.root.clone()),
+                Some(store.root),
                 "refusing LayerDurability::SyncFs: store filesystem/kernel was classified PerFile",
             ));
         }

@@ -251,7 +251,7 @@ async fn r2_p1_5_csr_approver_evaluates_subject_access_review() {
                 )
                 .await
                 .unwrap();
-            c.0.status.certificate.clone()
+            c.0.status.certificate
         },
     )
     .await;

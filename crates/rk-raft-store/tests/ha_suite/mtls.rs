@@ -97,7 +97,7 @@ fn transport_cfg(
     peers: &BTreeMap<u64, SocketAddr>,
 ) -> TlsTransportConfig {
     let mut t = TlsTransportConfig::new(CLUSTER, id, identity);
-    t.dns_suffix = SUFFIX.to_owned();
+    SUFFIX.clone_into(&mut t.dns_suffix);
     t.peers = peers
         .iter()
         .filter(|(p, _)| **p != id)

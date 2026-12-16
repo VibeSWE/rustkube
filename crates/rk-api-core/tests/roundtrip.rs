@@ -1,6 +1,7 @@
 //! JSON + protobuf round trips of core kinds through the descriptor tables
 //! (`support/wire.rs`), plus exact Go-JSON shape checks.
 
+#![allow(clippy::expect_used)]
 #[path = "support/fixtures.rs"]
 mod fixtures;
 #[path = "support/wire.rs"]

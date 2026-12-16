@@ -966,7 +966,7 @@ mod tests {
         assert_eq!(created["spec"]["manualSelector"], json!(true));
 
         // A selector-less manifest is left for the target to generate.
-        let mut bare = src.clone();
+        let mut bare = src;
         if let Some(spec) = bare["spec"].as_object_mut() {
             spec.remove("selector");
         }
@@ -1010,7 +1010,7 @@ mod tests {
         );
         assert_eq!(diffs, vec!["spec.manualSelector"]);
         // Same for a target whose pin is absent rather than `false`.
-        let mut bare = tgt.clone();
+        let mut bare = tgt;
         if let Some(spec) = bare["spec"].as_object_mut() {
             spec.remove("manualSelector");
         }

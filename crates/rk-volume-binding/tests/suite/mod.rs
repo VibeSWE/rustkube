@@ -1,7 +1,7 @@
 //! `rk-volume-binding` integration suite: upstream matching, topology,
 //! assume-cache, bind-object, PreBind check and scheduler-binder semantics.
 
-#![allow(clippy::unwrap_used, clippy::panic)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -77,7 +77,7 @@ fn pv(name: &str, size: &str, class: &str, modes: &[&str]) -> PersistentVolume {
         volume_handle: format!("h-{name}"),
         ..CSIPersistentVolumeSource::default()
     }));
-    v.status.phase = "Available".to_owned();
+    "Available".clone_into(&mut v.status.phase);
     v
 }
 
@@ -123,9 +123,9 @@ fn class(name: &str, mode: &str, provisioner: &str) -> StorageClass {
 
 fn pod(claims: &[&str]) -> Pod {
     let mut p = Pod::default();
-    p.metadata.namespace = "ns".to_owned();
-    p.metadata.name = "p".to_owned();
-    p.metadata.uid = "uid-p".to_owned();
+    "ns".clone_into(&mut p.metadata.namespace);
+    "p".clone_into(&mut p.metadata.name);
+    "uid-p".clone_into(&mut p.metadata.uid);
     p.spec.volumes = claims
         .iter()
         .map(|c| {
@@ -352,7 +352,7 @@ fn bind_objects_set_claim_ref_uid_and_annotations() {
     let (_, again) = bind_volume_to_claim(&b, &claim);
     assert!(!again, "idempotent");
     // A user pre-binding (claimRef by name) is not `bound-by-controller`.
-    let mut pre = vol.clone();
+    let mut pre = vol;
     pre.spec.claim_ref = claim_ref(&claim, "");
     let (b2, _) = bind_volume_to_claim(&pre, &claim);
     assert_eq!(annotation(&b2.metadata, ANN_BOUND_BY_CONTROLLER), None);
@@ -369,9 +369,9 @@ fn fully_bound(
     claim: &PersistentVolumeClaim,
 ) -> (PersistentVolume, PersistentVolumeClaim) {
     let (mut v, _) = bind_volume_to_claim(pv, claim);
-    v.status.phase = "Bound".to_owned();
+    "Bound".clone_into(&mut v.status.phase);
     let (mut c, _) = bind_claim_to_volume(claim, &v);
-    c.status.phase = "Bound".to_owned();
+    "Bound".clone_into(&mut c.status.phase);
     (v, c)
 }
 
@@ -400,7 +400,7 @@ fn prebind_checks_detect_completion_pending_and_failure() {
         BindingCheck::Failed(m) if m.contains("ClaimRef got reset")
     ));
 
-    let mut prov = claim.clone();
+    let mut prov = claim;
     prov.metadata.annotations = Some(labels(&[(ANN_SELECTED_NODE, "n")]));
     assert_eq!(
         check_provisioned_claim(&prov, Some(&prov), None, node),
@@ -475,7 +475,7 @@ fn prebind_checks_require_exact_bidirectional_binding() {
     let mut half = done_pv.clone();
     half.status.phase = "Available".to_owned();
     assert_eq!(check(&half, &done_claim, on_a), BindingCheck::Pending);
-    let mut claim_pending = done_claim.clone();
+    let mut claim_pending = done_claim;
     claim_pending.status.phase = "Pending".to_owned();
     assert_eq!(check(&done_pv, &claim_pending, on_a), BindingCheck::Pending);
 }
@@ -495,7 +495,7 @@ fn prebind_checks_require_provisioned_volume_bound_back_to_the_claim() {
         labels: &lb,
     };
     let claim = pvc("c", "1Gi", "std");
-    let mut prov = claim.clone();
+    let mut prov = claim;
     prov.metadata.annotations = Some(labels(&[(ANN_SELECTED_NODE, "n")]));
     let made = zoned(pv("pvc-c", "1Gi", "std", &[]), "a");
     let (mut made_pv, mut made_claim) = fully_bound(&made, &prov);
@@ -594,7 +594,7 @@ fn assume_cache_ownership_rejects_conflicts_and_foreign_restores() {
     let mut mine = v.clone();
     mine.spec.claim_ref = claim_ref(&pvc("c1", "1Gi", "std"), "uid-c1");
     cache.assume("v", mine.clone(), &p1).unwrap();
-    let mut theirs = v.clone();
+    let mut theirs = v;
     theirs.spec.claim_ref = claim_ref(&pvc("c2", "1Gi", "std"), "uid-c2");
     let err = cache.assume("v", theirs.clone(), &p2).unwrap_err();
     assert!(err.0.contains("already assumed"), "{err}");
@@ -714,8 +714,8 @@ fn wffc_binder() -> VolumeBinder {
 
 fn named_pod(name: &str, uid: &str, claims: &[&str]) -> Pod {
     let mut p = pod(claims);
-    p.metadata.name = name.to_owned();
-    p.metadata.uid = uid.to_owned();
+    name.clone_into(&mut p.metadata.name);
+    uid.clone_into(&mut p.metadata.uid);
     p
 }
 

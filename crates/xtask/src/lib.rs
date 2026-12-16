@@ -35,4 +35,5 @@ pub mod doc_lint;
 pub mod ledger;
 pub mod migration_ledger;
 pub mod perf_lint;
+pub mod perf_lint_baseline;
 pub mod served_surface;

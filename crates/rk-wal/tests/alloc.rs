@@ -10,7 +10,12 @@
 //! One `#[test]` only: the counter is process-global, so a second concurrently running test
 //! would pollute it.
 
-#![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::ops::ControlFlow;

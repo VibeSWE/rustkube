@@ -3,7 +3,12 @@
 //! assume/forget accounting, phantom nodes, `percentageOfNodesToScore`, and
 //! the incremental-vs-full-scan oracle proptest.
 
-#![allow(clippy::unwrap_used, clippy::panic, clippy::too_many_lines)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::too_many_lines
+)]
 
 use std::collections::BTreeMap;
 
@@ -897,7 +902,7 @@ fn quantity_precision_negative_rejection_and_wide_score_math() {
 
 fn nominated(name: &str, node_name: &str, prio: i32, cpu: i64) -> PodInput {
     let mut p = PodInput::new("ns", name).request(cpu, 0).priority(prio);
-    p.nominated_node_name = node_name.to_owned();
+    node_name.clone_into(&mut p.nominated_node_name);
     p
 }
 

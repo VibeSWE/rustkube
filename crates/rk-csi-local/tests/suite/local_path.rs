@@ -20,13 +20,13 @@ use crate::common::{
 
 pub(crate) fn local_path_pv(name: &str, path: &str, node: &str) -> PersistentVolume {
     let mut pv = PersistentVolume::default();
-    pv.metadata.name = name.to_owned();
+    name.clone_into(&mut pv.metadata.name);
     pv.metadata.annotations = Some(BTreeMap::from([(
         PROVISIONED_BY_ANNOTATION.to_owned(),
         LOCAL_PATH_PROVISIONER.to_owned(),
     )]));
-    pv.spec.storage_class_name = "local-path".to_owned();
-    pv.spec.persistent_volume_reclaim_policy = "Retain".to_owned();
+    "local-path".clone_into(&mut pv.spec.storage_class_name);
+    "Retain".clone_into(&mut pv.spec.persistent_volume_reclaim_policy);
     pv.spec.persistent_volume_source.host_path = Some(Box::new(HostPathVolumeSource {
         path: path.to_owned(),
         type_: Some("DirectoryOrCreate".to_owned()),
@@ -67,7 +67,7 @@ fn migrated_local_path_pv_is_published_in_place_without_copy() {
     // Without the ownership-handoff annotation, migrate_pv must not emit
     // CTX_OWNERSHIP_HANDOFF and staging must be refused.
     let unhanded = migrate_pv(&pv, DRIVER_NAME, false).unwrap();
-    let unhanded_ctx = unhanded.csi.volume_attributes.clone().unwrap();
+    let unhanded_ctx = unhanded.csi.volume_attributes.unwrap();
     assert!(!unhanded_ctx.contains_key(CTX_OWNERSHIP_HANDOFF));
     let kubelet = tmp.path().join("kubelet");
     let staging = kubelet.join("globalmount");
@@ -95,7 +95,7 @@ fn migrated_local_path_pv_is_published_in_place_without_copy() {
     assert_eq!(m.dir.as_ref().unwrap().pvc_name, "data-web-0");
     assert_eq!(m.csi.driver, DRIVER_NAME);
     assert_eq!(m.csi.volume_handle, "pvc-0b1f");
-    let mut ctx = m.csi.volume_attributes.clone().unwrap();
+    let mut ctx = m.csi.volume_attributes.unwrap();
     assert_eq!(ctx.get(CTX_PATH).map(String::as_str), dir.to_str());
     assert_eq!(ctx.get(CTX_ORIGIN).map(String::as_str), Some("local-path"));
     assert!(
@@ -771,7 +771,7 @@ fn adopted_publications_outside_enabled_roots_blocks_startup_until_drained() {
     // Wave5 config with the stand-in K3s root enabled: adopt, stage, and
     // publish a complete writable publication.
     let mut wave5_cfg = portable_config(tmp.path());
-    wave5_cfg.local_path_roots = vec![fake_k3s.clone()];
+    wave5_cfg.local_path_roots = vec![fake_k3s];
     wave5_cfg.adopt_local_path_on_start = true;
     let d = LocalDriver::open(wave5_cfg.clone()).unwrap();
     assert_eq!(d.recovery_report().adopted, ["pvc-wave5-live"]);
@@ -910,7 +910,7 @@ fn fence_refuses_quarantined_and_missing_volume_records_and_rejects_state_symlin
     let pubs_before = std::fs::read(state_dir.join("publications.json")).unwrap();
     let quar_before = std::fs::read(&quar_rec).unwrap();
 
-    let mut upgraded_cfg = wave5_cfg.clone();
+    let mut upgraded_cfg = wave5_cfg;
     upgraded_cfg.local_path_roots.clear();
     upgraded_cfg.adopt_local_path_on_start = false;
 
@@ -1152,7 +1152,7 @@ fn migrate_pv_refuses_non_retain_reclaim_policy_and_source_release_preserves_sen
         assert_eq!(err_force.code(), Code::FailedPrecondition, "{err_force}");
 
         // spec.local form
-        let mut local_pv = hp_pv.clone();
+        let mut local_pv = hp_pv;
         local_pv.spec.persistent_volume_source.host_path = None;
         local_pv.spec.persistent_volume_source.local =
             Some(Box::new(rk_api_core::LocalVolumeSource {

@@ -4,7 +4,7 @@
 //! NodePort never judges a VIP. (R10-1 and R10-2(b) are superseded by R12;
 //! see [`super::udp_r12`].)
 
-#![allow(clippy::panic, clippy::unwrap_used)]
+#![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
 use super::udp_r9::{flow_from, fresh, svc, with_ext};
 use super::udp_r9_shim as shim;
@@ -43,10 +43,7 @@ fn r11_r10_2_ip_reuse_duplicate_never_makes_a_node_port_judge_a_vip() {
         reused.metadata.name = "np-eps-reused".to_owned();
         let via_b = flow_from(f.client, (x, 30_553), (b, 5353));
         let via_gone = flow_from(f.client, (x, 30_553), (gone, 5353));
-        for slices in [
-            [draining.clone(), reused.clone()],
-            [reused.clone(), draining.clone()],
-        ] {
+        for slices in [[draining.clone(), reused.clone()], [reused, draining]] {
             let st = state_with(&svcs, &slices, &[x]);
             let np = st
                 .services

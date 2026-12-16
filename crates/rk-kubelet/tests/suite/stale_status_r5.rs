@@ -217,7 +217,7 @@ async fn completed_on_failure_container_lost_by_the_runtime_alone_is_not_rerun()
 /// condition `True`.
 fn imported_all_true() -> v1::Pod {
     let mut p = pod("web", vec![container("app")]);
-    p.status.phase = "Running".to_owned();
+    "Running".clone_into(&mut p.status.phase);
     p.status.container_statuses = vec![imported_running("app", 2)];
     p.status.conditions = [
         "PodReadyToStartContainers",

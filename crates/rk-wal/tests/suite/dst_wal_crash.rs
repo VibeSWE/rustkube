@@ -36,7 +36,12 @@
 //!
 //! `DST_SEED` / `DST_ITERS` select the sweep (default: 128 seeds from 0, coverage enforced).
 
-#![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
 
 use std::cell::Cell;
 use std::collections::BTreeMap;

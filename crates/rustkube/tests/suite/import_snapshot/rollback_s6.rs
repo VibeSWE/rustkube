@@ -214,9 +214,9 @@ use std::collections::BTreeMap;
 fn cm(key: &str) -> ConfigMap {
     let mut cm = ConfigMap::default();
     let mut parts = key.rsplit('/');
-    cm.metadata.name = parts.next().unwrap().to_owned();
-    cm.metadata.namespace = parts.next().unwrap().to_owned();
-    cm.metadata.uid = UID.to_owned();
+    parts.next().unwrap().clone_into(&mut cm.metadata.name);
+    parts.next().unwrap().clone_into(&mut cm.metadata.namespace);
+    UID.clone_into(&mut cm.metadata.uid);
     cm
 }
 

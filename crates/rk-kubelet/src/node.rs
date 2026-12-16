@@ -489,7 +489,7 @@ fn node_info(cfg: &KubeletConfig) -> v1::NodeSystemInfo {
 pub fn build_node(cfg: &KubeletConfig, health: HealthSnapshot, now: SystemTime) -> v1::Node {
     let (cap, alloc) = node_resources(cfg);
     let mut node = v1::Node::default();
-    node.metadata.name = cfg.node_name.clone();
+    node.metadata.name.clone_from(&cfg.node_name);
     node.metadata.labels = Some(node_labels(cfg));
     node.spec.taints = cfg
         .taints
@@ -1194,11 +1194,9 @@ impl NodeStatusReporter {
         let mut last_err = None;
         for attempt in 0..5 {
             let optimistic = allow_cached && attempt == 0 && self.last.is_some();
-            let (prior_rv, existing_conditions, stored_volumes) = if optimistic {
-                let last = self
-                    .last
-                    .as_ref()
-                    .expect("optimistic attempt has a cached last status");
+            let (prior_rv, existing_conditions, stored_volumes) = if let Some(last) =
+                self.last.as_ref().filter(|_| optimistic)
+            {
                 (
                     last.resource_version.clone(),
                     last.status.conditions.clone(),

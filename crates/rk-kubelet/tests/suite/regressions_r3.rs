@@ -46,9 +46,9 @@ fn ctx() -> RequestContext {
 
 fn pull_secret(h: &Harness, name: &str, payload: &[u8]) {
     let mut s = v1::Secret::default();
-    s.metadata.name = name.to_owned();
-    s.metadata.namespace = NS.to_owned();
-    s.type_ = "kubernetes.io/dockerconfigjson".to_owned();
+    name.clone_into(&mut s.metadata.name);
+    NS.clone_into(&mut s.metadata.namespace);
+    "kubernetes.io/dockerconfigjson".clone_into(&mut s.type_);
     s.data = Some(BTreeMap::from([(
         ".dockerconfigjson".to_owned(),
         Some(payload.to_vec()),
@@ -463,7 +463,7 @@ fn token_pod(expiration: i64) -> v1::Pod {
         ..v1::VolumeMount::default()
     }];
     let mut p = pod("web", vec![c]);
-    p.spec.service_account_name = "default".to_owned();
+    "default".clone_into(&mut p.spec.service_account_name);
     p.spec.volumes = vec![v1::Volume {
         name: "token".to_owned(),
         volume_source: v1::VolumeSource {

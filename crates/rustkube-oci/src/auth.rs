@@ -411,10 +411,10 @@ fn decode_auth_entry(raw_key: &str, entry: DockerAuthEntry) -> Result<Option<Reg
                 )));
             };
             if username.is_empty() {
-                username = u.to_owned();
+                u.clone_into(&mut username);
             }
             if password.is_empty() {
-                password = p.to_owned();
+                p.clone_into(&mut password);
             }
         }
     }

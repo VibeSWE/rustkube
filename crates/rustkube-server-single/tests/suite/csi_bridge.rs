@@ -184,7 +184,7 @@ async fn install_with_caps(
     std::fs::create_dir_all(&dir).unwrap();
     let endpoint = dir.join("csi.sock");
     let mut cfg = MockCsiConfig::new(name);
-    cfg.node_id = NODE.to_owned();
+    NODE.clone_into(&mut cfg.node_id);
     cfg.capabilities = caps;
     cfg.real_targets = true;
     let mock = MockCsiDriver::new(cfg);
@@ -296,7 +296,7 @@ impl Bridge {
             cfg.agent_join = Some(rustkube_server_single::AgentJoin::default());
         }
         cfg.storage = StorageMode::Ephemeral;
-        cfg.node_name = NODE.to_owned();
+        NODE.clone_into(&mut cfg.node_name);
         cfg.enable_controllers = true;
         // These fake pods model assigned consumers. The build machine's
         // image and node filesystems are unrelated to the mounted fixtures.
@@ -709,7 +709,7 @@ impl Bridge {
 /// `volumeDevices` instead of `volumeMounts`).
 fn pod(name: &str, node: &str, claim: &str, device: bool) -> Pod {
     let mut pod = sample_pod(NS, name).0;
-    pod.spec.node_name = node.to_owned();
+    node.clone_into(&mut pod.spec.node_name);
     pod.spec.volumes = vec![Volume {
         name: "data".to_owned(),
         volume_source: VolumeSource {
@@ -1512,7 +1512,7 @@ async fn adopted_local_volume(
             "pv.kubernetes.io/provisioned-by".to_owned(),
             "rancher.io/local-path".to_owned(),
         );
-        pv.spec.storage_class_name = "local-path".to_owned();
+        "local-path".clone_into(&mut pv.spec.storage_class_name);
         pv.spec.persistent_volume_source = PersistentVolumeSource {
             local: Some(Box::new(rk_api_core::LocalVolumeSource {
                 path: lp_path,
@@ -1924,7 +1924,7 @@ fn adopted_with_handoff(dir: &Path) -> impl FnOnce(&mut PersistentVolume) + '_ {
             rk_csi_local::local_path::OWNERSHIP_HANDOFF_ANNOTATION.to_owned(),
             "true".to_owned(),
         );
-        pv.spec.storage_class_name = "local-path".to_owned();
+        "local-path".clone_into(&mut pv.spec.storage_class_name);
         pv.spec.persistent_volume_source = PersistentVolumeSource {
             local: Some(Box::new(rk_api_core::LocalVolumeSource {
                 path: dir.to_string_lossy().into_owned(),
@@ -6350,15 +6350,15 @@ mod simultaneous_reads {
 
     fn put_secret(api: &FakeApiServer, value: &str) {
         let mut secret = Secret::default();
-        secret.metadata.name = SECRET.to_owned();
-        secret.metadata.namespace = NS.to_owned();
+        SECRET.clone_into(&mut secret.metadata.name);
+        NS.clone_into(&mut secret.metadata.namespace);
         secret.string_data = Some(BTreeMap::from([("k".to_owned(), value.to_owned())]));
         api.create(&secret).expect("create inline Secret");
     }
 
     fn seed(api: &FakeApiServer) -> Pod {
         let mut driver = CSIDriver::default();
-        driver.metadata.name = DRIVER.to_owned();
+        DRIVER.clone_into(&mut driver.metadata.name);
         driver.spec = CSIDriverSpec {
             attach_required: Some(false),
             fs_group_policy: Some("File".to_owned()),
@@ -6370,13 +6370,13 @@ mod simultaneous_reads {
 
         put_secret(api, "v1");
         let mut config = ConfigMap::default();
-        config.metadata.name = DEBUG_CM.to_owned();
-        config.metadata.namespace = NS.to_owned();
+        DEBUG_CM.clone_into(&mut config.metadata.name);
+        NS.clone_into(&mut config.metadata.namespace);
         config.data = Some(BTreeMap::from([("MODE".to_owned(), "debug".to_owned())]));
         api.create(&config).expect("create debug ConfigMap");
 
         let mut pod = sample_pod(NS, POD_NAME).0;
-        pod.spec.node_name = NODE.to_owned();
+        NODE.clone_into(&mut pod.spec.node_name);
         pod.spec.volumes = vec![r4_inline_csi_volume("ephem", DRIVER, SECRET)];
         if let Some(containers) = pod.spec.containers.as_mut() {
             if let Some(container) = containers.first_mut() {

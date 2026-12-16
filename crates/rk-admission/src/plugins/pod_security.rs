@@ -1649,7 +1649,7 @@ fn validate_namespace(
         by_summary
             .entry(summary)
             .or_default()
-            .push(pod.metadata.name.clone());
+            .push(pod.metadata.name);
     }
     if by_summary.is_empty() {
         return Ok(out);

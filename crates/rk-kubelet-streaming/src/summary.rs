@@ -2602,7 +2602,7 @@ mod tests {
             cgroup_rel_path: None,
             containers: Vec::new(),
         });
-        let c = SummaryCollector::new(fx.paths.clone());
+        let c = SummaryCollector::new(fx.paths);
         let s = c
             .collect_at("n1", &pods, &ctx(), 1_800_000_000, Instant::now())
             .unwrap();

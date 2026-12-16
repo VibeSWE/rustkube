@@ -2,7 +2,7 @@
 //! between releases, so its scenarios also run (as a negative control)
 //! against an earlier cleanup design with only this file swapped.
 
-#![allow(clippy::panic, clippy::unwrap_used)]
+#![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
 use std::time::Duration;
 

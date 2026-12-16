@@ -1787,7 +1787,7 @@ fn finish(mut p: Planner, src: &Source) -> Plan {
 
 /// F-036: the D-7b precheck and the import restore of RustKube-exported PVs.
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod f036_tests {
     use rk_api_core::{
         LocalVolumeSource, NodeSelector, NodeSelectorRequirement, NodeSelectorTerm,
@@ -1871,7 +1871,7 @@ mod f036_tests {
         assert_eq!(back.metadata.uid, "uid-pv");
         assert_eq!(back.spec.persistent_volume_reclaim_policy, "Retain");
         // RustKube's default class is also named `local-path`: the marker decides.
-        let mut classed = pv.clone();
+        let mut classed = pv;
         classed.spec.storage_class_name = "local-path".to_owned();
         assert!(check_pv_adoption_guard(&classed, Some("node-1")).is_none());
         let (bytes, _) = restore_exported(&classed).unwrap().unwrap();

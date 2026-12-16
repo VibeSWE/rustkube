@@ -352,7 +352,7 @@ fn service(ns: &str, app: &str) -> Service {
         ..Service::default()
     };
     svc.spec.selector = Some(labels(&[("app", app)]));
-    svc.spec.cluster_ip = "10.96.0.20".to_owned();
+    "10.96.0.20".clone_into(&mut svc.spec.cluster_ip);
     svc.spec.cluster_ips = vec!["10.96.0.20".to_owned()];
     svc.spec.ip_families = vec!["IPv4".to_owned()];
     svc.spec.ports = vec![ServicePort {

@@ -6,7 +6,7 @@
 - Express contracts in Rust types, `const` asserts, tests, and `///` doc-comments — never standalone `.md` reports or memos.
 
 ## 2. Hot vs. Cold Crate Boundary (`cargo xtask dep-lint`)
-- Hot `opt-level = 3` kernels (`rk-meta-soa`, `rk-metrics`, `rk-mvcc-cacher`, `rk-wire`, `rk-wal`, `rk-scheduler-core`, `rk-authz-eval`, `rk-dns-wire`, `rk-cel`) MUST declare `[profile.release.package.<name>] opt-level = 3` in root `Cargo.toml`.
+- Hot `opt-level = 3` kernels (`rk-meta-soa`, `rk-metrics`, `rk-mvcc-cacher`, `rk-wire`, `rk-wal`, `rk-scheduler-core`, `rk-authz-eval`, `rk-dns-wire`, `rk-cel`, `rk-dyndoc`, `rk-store-api`) MUST declare `[profile.release.package.<name>] opt-level = 3` in root `Cargo.toml`.
 - Hot `opt-level = 3` Tier-0/1 kernels stay small, zero-async, minimal-dep: **never** pull `tokio`, `serde_json`, `regex`, `hyper`, `tonic`, `prost`, `reqwest`, or `clap` in normal deps; keep `#![deny(clippy::indexing_slicing)]`.
 
 ## 3. Code-First LLVM Performance Templates (`cargo xtask perf-lint`)

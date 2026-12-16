@@ -1680,7 +1680,7 @@ mod tests {
             Err(StoreError::Transient(_))
         ));
         // Idempotent, also from a second handle.
-        store.clone().shutdown();
+        store.shutdown();
     }
 
     /// Drops the last store handle from inside `wake()`, i.e. on the writer thread.
@@ -2213,7 +2213,7 @@ mod tests {
         // The checkpoint job is mid-publish. Shut down concurrently: the writer must
         // keep the WAL (its exclusive lock) until the checkpoint thread is gone.
         let stopper = {
-            let s = store.clone();
+            let s = store;
             std::thread::spawn(move || s.shutdown())
         };
         assert_eq!(

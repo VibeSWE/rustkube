@@ -2135,7 +2135,7 @@ fn supersede_with_terminal(status: &mut v1::PodStatus, api: &v1::PodStatus, now:
     };
     for c in &mut status.conditions {
         if (c.type_ == "Ready" || c.type_ == "ContainersReady") && c.status == "True" {
-            c.status = "False".to_owned();
+            "False".clone_into(&mut c.status);
             why.clone_into(&mut c.reason);
             c.message.clear();
             c.last_transition_time = now;
@@ -4556,7 +4556,7 @@ mod tests {
         }
 
         // Spec update bumps generation -> observedGeneration tracks it and status_differs triggers.
-        let mut pod2 = pod.clone();
+        let mut pod2 = pod;
         pod2.metadata.generation = 2;
         pod2.status = s1.clone();
         let s2 = compute_pod_status(&pod2, &input, t0 + std::time::Duration::from_secs(10));
@@ -5842,7 +5842,7 @@ mod tests {
         let again = st(vec![cs("a", "running", 0)], vec![]);
         assert!(check_container_state_transition(&failed, &again, &on_failure).is_ok());
         assert!(check_container_state_transition(&old, &again, &on_failure).is_err());
-        let mut own = spec.clone();
+        let mut own = spec;
         if let Some(c) = own.containers.as_mut().and_then(|c| c.first_mut()) {
             c.restart_policy = Some("Never".to_owned());
             c.restart_policy_rules = vec![v1::ContainerRestartRule {

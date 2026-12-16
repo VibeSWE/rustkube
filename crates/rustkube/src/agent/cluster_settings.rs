@@ -841,7 +841,7 @@ mod tests {
         let present = NodeClusterConfig::from_data(&data).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(netpol_mode_unknown(&parse(&[]), &present), None);
         // An older leader term rewrote the object without the key.
-        let mut old = data.clone();
+        let mut old = data;
         old.remove(KEY_NETWORK_POLICY);
         let dropped = NodeClusterConfig::from_data(&old).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(dropped.network_policy, None);

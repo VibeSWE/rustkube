@@ -601,7 +601,7 @@ mod tests {
         assert!(tolerates_taint(&tol("k", "Exists", "", ""), &t));
         assert!(tolerates_taint(&tol("", "Exists", "", ""), &t));
         assert!(!tolerates_taint(&tol("k", "Exists", "", NO_EXECUTE), &t));
-        let all = [t.clone(), taint("p", "", PREFER_NO_SCHEDULE)];
+        let all = [t, taint("p", "", PREFER_NO_SCHEDULE)];
         assert!(tolerates_all(&[tol("k", "Exists", "", "")], &all, |e| e
             != PREFER_NO_SCHEDULE));
         assert!(!tolerates_all(&[], &all, |e| e == NO_SCHEDULE));

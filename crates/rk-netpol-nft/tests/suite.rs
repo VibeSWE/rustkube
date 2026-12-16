@@ -3,7 +3,12 @@
 //! agree with [`Ruleset::verdict`] (itself checked against the compiler
 //! oracle in `rk-netpol`) for random policies, across generation swaps.
 
-#![allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::panic)]
+#![allow(
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic
+)]
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;

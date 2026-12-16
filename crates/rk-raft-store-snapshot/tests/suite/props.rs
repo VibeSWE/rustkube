@@ -63,7 +63,7 @@ proptest! {
     #[test]
     fn archives_round_trip_exactly((head, es) in keyspace()) {
         let raw = encode(head, &es);
-        prop_assert_eq!(decode(&raw).unwrap(), es.clone());
+        prop_assert_eq!(&decode(&raw).unwrap(), &es);
         // Deterministic: same input, same bytes.
         prop_assert_eq!(encode(head, &es), raw);
     }

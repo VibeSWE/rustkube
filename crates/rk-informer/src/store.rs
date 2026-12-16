@@ -1005,9 +1005,9 @@ impl WriterState {
         let make = self.tombstone.as_ref()?;
         let mut meta = rk_api_meta::ObjectMeta::default();
         if !ns.is_empty() {
-            meta.namespace = ns.to_owned();
+            ns.clone_into(&mut meta.namespace);
         }
-        meta.name = name.to_owned();
+        name.clone_into(&mut meta.name);
         meta.uid = old.uid.to_string();
         meta.resource_version = old.rv.to_string();
         Some(make(meta))

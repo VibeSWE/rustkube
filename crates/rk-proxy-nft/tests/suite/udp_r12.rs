@@ -7,7 +7,7 @@
 //! the same shim as [`super::udp_r9`], so the R9-1 scenario also runs
 //! against r9 (where it fails).
 
-#![allow(clippy::panic, clippy::unwrap_used)]
+#![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
 use rk_proxy_model::{DispatchKey, IpFamily};
 

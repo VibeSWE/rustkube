@@ -1824,7 +1824,7 @@ mod tests {
             .map(|(n, d)| target(n, d))
             .collect();
         let seen = Rc::new(RefCell::new(0usize));
-        let (seen2, pending) = (Rc::clone(&seen), dirs.clone());
+        let (seen2, pending) = (Rc::clone(&seen), dirs);
         fault::set_hook(move |point| {
             if point != "swap:sync-after-backup" {
                 return;
@@ -1948,7 +1948,7 @@ mod tests {
         restore_all_voters(&s, &voters, &root, &RestoreOptions::default()).unwrap();
         let synced = fault::take_synced();
         for d in [
-            root.clone(),
+            root,
             dir.join("base").join("a"),
             dir.join("base"),
             dir.clone(),
@@ -2071,13 +2071,7 @@ mod tests {
         restore(&s, &one, &[target("o", &other)], &RestoreOptions::default()).unwrap();
         let second: Rc<RefCell<Vec<Result<RestoreReport>>>> = Rc::new(RefCell::new(Vec::new()));
         let opened: Rc<RefCell<Vec<ErrorKind>>> = Rc::new(RefCell::new(Vec::new()));
-        let (s2, v2, a2, b2, o2) = (
-            s.clone(),
-            voters.clone(),
-            a.clone(),
-            b.clone(),
-            other.clone(),
-        );
+        let (s2, v2, a2, b2, o2) = (s.clone(), voters.clone(), a.clone(), b.clone(), other);
         let (sec, op) = (Rc::clone(&second), Rc::clone(&opened));
         fault::set_hook(move |point| {
             if point != "swap:start" || !sec.borrow().is_empty() {
@@ -2385,7 +2379,7 @@ mod tests {
         assert_eq!(wal_entries(&da), 0);
         // After the pre-open check: the store-side guard refuses the very bytes it reads.
         fs::write(&cka, &original).unwrap();
-        let (from, to) = (ckb.clone(), cka.clone());
+        let (from, to) = (ckb, cka.clone());
         fault::set_hook(move |point| {
             if point == "open:before-store" {
                 fs::copy(&from, &to).unwrap();
@@ -2583,7 +2577,7 @@ mod tests {
         }
         let link = dir.join("link");
         std::os::unix::fs::symlink(&pa, &link).unwrap();
-        let (l2, pb2) = (link.clone(), pb.clone());
+        let (l2, pb2) = (link.clone(), pb);
         fault::set_hook(move |point| {
             if point == "save:before-store" {
                 fs::remove_file(&l2).unwrap();

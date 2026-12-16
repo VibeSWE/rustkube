@@ -14,7 +14,7 @@
 //! a remote host another system translates, `10.0.0.5` a backend RustKube
 //! never had.
 
-#![allow(clippy::panic, clippy::unwrap_used)]
+#![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;
 
@@ -61,7 +61,7 @@ fn left(all: &[CtEntry], cleaner: &rk_proxy_nft::FakeConntrackCleaner) -> Vec<Ct
 pub(super) fn svc(name: &str, vip: &str, node_port: i32, lb: Option<(&str, &[&str])>) -> Service {
     let mut svc = r6_make_svc(name, vip, "UDP", 53, 5353, node_port, "None");
     if let Some((ip, ranges)) = lb {
-        svc.spec.type_ = "LoadBalancer".to_owned();
+        "LoadBalancer".clone_into(&mut svc.spec.type_);
         svc.spec.load_balancer_source_ranges = ranges.iter().map(|r| (*r).to_owned()).collect();
         svc.status = ServiceStatus {
             load_balancer: LoadBalancerStatus {

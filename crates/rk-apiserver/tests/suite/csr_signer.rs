@@ -174,7 +174,7 @@ fn issuing_a_certificate_requires_sign_on_the_signer() {
     }
     // A condition-only /status write is a signer action too (upstream
     // `signing/admission.go`): refused without `sign`, accepted with it.
-    let mut queued = csr.clone();
+    let mut queued = csr;
     queued["status"]["conditions"]
         .as_array_mut()
         .unwrap()
@@ -187,7 +187,7 @@ fn issuing_a_certificate_requires_sign_on_the_signer() {
     issued["metadata"]["resourceVersion"] = body["metadata"]["resourceVersion"].clone();
     issued["status"]["conditions"] = body["status"]["conditions"].clone();
     // A /status write that changes nothing the signer owns needs no `sign`.
-    let mut relabelled = body.clone();
+    let mut relabelled = body;
     relabelled["metadata"]["labels"] = json!({"x": "y"});
     let (code, noop) = put_as(&api, "plain-updater", &status, &relabelled);
     assert_eq!(code, 200, "{noop}");
@@ -215,7 +215,7 @@ fn failing_a_request_requires_sign_on_the_signer() {
         &approved(csr),
     );
     assert_eq!(code, 200, "{csr}");
-    let mut failed = csr.clone();
+    let mut failed = csr;
     failed["status"]["conditions"]
         .as_array_mut()
         .unwrap()
@@ -475,7 +475,7 @@ fn csr_conformance_api_operations_and_subresource_metadata_parity() {
         .unwrap();
     assert!(rv1 > rv0, "patch must advance RV: {rv0} -> {rv1}");
 
-    let mut to_update = patched.clone();
+    let mut to_update = patched;
     to_update["metadata"]["annotations"]["updated"] = json!("true");
     to_update["spec"]["signerName"] = json!("example.com/should-be-reset");
     let (code, updated) = json_of(call(
@@ -609,7 +609,7 @@ fn csr_conformance_api_operations_and_subresource_metadata_parity() {
         "true"
     );
 
-    let mut status_put = patched_status.clone();
+    let mut status_put = patched_status;
     status_put["metadata"]["annotations"]["updatedstatus"] = json!("true");
     status_put["status"]["conditions"]
         .as_array_mut()
@@ -660,7 +660,7 @@ fn csr_conformance_api_operations_and_subresource_metadata_parity() {
         .push(json!({"type": "Failed", "status": "True", "reason": "Test"}));
     let (code, failed_csr) = json_of(call(&api, Method::Put, &status_url, &with_failed));
     assert_eq!(code, 200, "{failed_csr}");
-    let mut drop_failed = failed_csr.clone();
+    let mut drop_failed = failed_csr;
     drop_failed["status"]["conditions"]
         .as_array_mut()
         .unwrap()
@@ -776,7 +776,7 @@ fn service_cidr_validation_and_spec_immutability() {
     );
 
     // Single-to-dual-stack upgrade is allowed.
-    let mut dual = created.clone();
+    let mut dual = created;
     dual["spec"]["cidrs"] = json!(["10.96.0.0/12", "fd00:10:96::/112"]);
     let (code, upgraded) = json_of(call(
         &api,
@@ -798,7 +798,7 @@ fn service_cidr_validation_and_spec_immutability() {
     assert_eq!(code, 422, "dual->single shrink must be rejected: {err}");
 
     // /status update sets Ready=True while keeping spec and metadata immutable.
-    let mut status_req = upgraded.clone();
+    let mut status_req = upgraded;
     status_req["metadata"]["annotations"] = json!({"ignored": "true"});
     status_req["status"]["conditions"] = json!([{
         "type": "Ready",
@@ -889,7 +889,7 @@ fn r3a_p1_5_approval_and_status_stamp_missing_last_update_time() {
     }
 
     // 2. PUT /status adding Failed=True with omitted lastUpdateTime & lastTransitionTime.
-    let mut with_failed = fetched.clone();
+    let mut with_failed = fetched;
     with_failed["status"]["conditions"]
         .as_array_mut()
         .unwrap()

@@ -505,7 +505,9 @@ impl HotMetaTable {
             let vs = syms.resolve(v).unwrap_or("");
             bloom |= bloom_key_bit(ks) | bloom_pair_bits(ks, vs);
         }
+        #[allow(clippy::expect_used)]
         let offset = u32::try_from(self.labels.len()).expect("label arena overflow");
+        #[allow(clippy::expect_used)]
         let count = u32::try_from(self.scratch_pairs.len()).expect("too many labels on object");
         self.labels.extend_from_slice(&self.scratch_pairs);
         let labels_ref = pack_ref(offset, count);
@@ -527,6 +529,7 @@ impl HotMetaTable {
             }
             id
         } else {
+            #[allow(clippy::expect_used)]
             let id = u32::try_from(self.label_sets.len()).expect("label_sets overflow");
             assert!(id != LABEL_SET_NONE, "label_sets overflow");
             self.label_sets.push(entry);
@@ -724,6 +727,7 @@ impl HotMetaTable {
             labels_ref,
             owner_ref: 0,
         };
+        #[allow(clippy::expect_used)]
         let idx = u32::try_from(self.rows.len()).expect("row overflow");
         self.rows.push(row);
         self.col_gvk.push(meta.gvk);

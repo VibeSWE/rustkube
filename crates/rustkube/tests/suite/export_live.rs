@@ -83,7 +83,7 @@ fn with_publisher_mode<T>(
         .unwrap();
     let out = rt.block_on(async {
         let mut config = ServerConfig::for_tests(&data_dir);
-        config.node_name = "export-live".to_owned();
+        "export-live".clone_into(&mut config.node_name);
         if matches!(publish, Publishers::Enabled) {
             config.enable_controllers = true;
             config.agent_join = Some(rustkube_server_single::AgentJoin::default());
@@ -726,31 +726,31 @@ fn rbac_residue_fixture(tag: &str, operator: bool) -> (PathBuf, PathBuf, Vec<(St
     // `system:node` as K3s holds it: one of RustKube's rules missing, one
     // rule of its own (a combined rule RustKube's default splits).
     let mut node = role("system:node");
-    node.metadata.uid = "74000000-0000-4000-8000-000000000004".to_owned();
+    "74000000-0000-4000-8000-000000000004".clone_into(&mut node.metadata.uid);
     let rules = node.rules.get_or_insert_with(Vec::new);
     let mut k3s_rule = rules.pop().unwrap();
     k3s_rule.resources.push("k3s-combined".to_owned());
     rules.push(k3s_rule);
     // An aggregated role with K3s's own aggregation result.
     let mut admin = role("admin");
-    admin.metadata.uid = "74000000-0000-4000-8000-000000000005".to_owned();
+    "74000000-0000-4000-8000-000000000005".clone_into(&mut admin.metadata.uid);
     assert!(admin.aggregation_rule.is_some());
     admin.rules.get_or_insert_with(Vec::new).truncate(1);
     // K3s-only objects RustKube does not own.
     let mut helper = ClusterRole::default();
-    helper.metadata.name = "k3s-only-helper".to_owned();
-    helper.metadata.uid = "74000000-0000-4000-8000-000000000001".to_owned();
-    helper.rules = node.rules.clone();
+    "k3s-only-helper".clone_into(&mut helper.metadata.name);
+    "74000000-0000-4000-8000-000000000001".clone_into(&mut helper.metadata.uid);
+    helper.rules.clone_from(&node.rules);
     let mut helper_b = ClusterRoleBinding::default();
-    helper_b.metadata.name = "k3s-only-helper".to_owned();
-    helper_b.metadata.uid = "74000000-0000-4000-8000-000000000002".to_owned();
-    helper_b.role_ref.api_group = "rbac.authorization.k8s.io".to_owned();
-    helper_b.role_ref.kind = "ClusterRole".to_owned();
-    helper_b.role_ref.name = "k3s-only-helper".to_owned();
+    "k3s-only-helper".clone_into(&mut helper_b.metadata.name);
+    "74000000-0000-4000-8000-000000000002".clone_into(&mut helper_b.metadata.uid);
+    "rbac.authorization.k8s.io".clone_into(&mut helper_b.role_ref.api_group);
+    "ClusterRole".clone_into(&mut helper_b.role_ref.kind);
+    "k3s-only-helper".clone_into(&mut helper_b.role_ref.name);
     let mut auth = ConfigMap::default();
-    auth.metadata.name = "extension-apiserver-authentication".to_owned();
-    auth.metadata.namespace = "kube-system".to_owned();
-    auth.metadata.uid = "74000000-0000-4000-8000-000000000003".to_owned();
+    "extension-apiserver-authentication".clone_into(&mut auth.metadata.name);
+    "kube-system".clone_into(&mut auth.metadata.namespace);
+    "74000000-0000-4000-8000-000000000003".clone_into(&mut auth.metadata.uid);
     auth.data = Some(
         [(
             "requestheader-client-ca-file".to_owned(),
@@ -768,10 +768,10 @@ fn rbac_residue_fixture(tag: &str, operator: bool) -> (PathBuf, PathBuf, Vec<(St
     ];
     if operator {
         let mut cm = node_config_map();
-        cm.metadata.uid = "74000000-0000-4000-8000-000000000006".to_owned();
+        "74000000-0000-4000-8000-000000000006".clone_into(&mut cm.metadata.uid);
         baseline.push((NODE_CM.to_owned(), pb(cm)));
         let mut ca = root_ca_map("kube-public", K3S_CA_PEM);
-        ca.metadata.uid = "74000000-0000-4000-8000-000000000007".to_owned();
+        "74000000-0000-4000-8000-000000000007".clone_into(&mut ca.metadata.uid);
         baseline.push((K3S_ROOT_CA.to_owned(), pb(ca)));
     }
     let history: Vec<_> = baseline
@@ -855,8 +855,8 @@ fn root_ca_map(ns: &str, pem: &str) -> ConfigMap {
     use rk_controller_manager::rootca::{DESCRIPTION, DESCRIPTION_ANNOTATION};
     cm.metadata.annotations =
         Some([(DESCRIPTION_ANNOTATION.to_owned(), DESCRIPTION.to_owned())].into());
-    cm.metadata.name = "kube-root-ca.crt".to_owned();
-    cm.metadata.namespace = ns.to_owned();
+    "kube-root-ca.crt".clone_into(&mut cm.metadata.name);
+    ns.clone_into(&mut cm.metadata.namespace);
     cm.data = Some([("ca.crt".to_owned(), pem.to_owned())].into());
     cm.stamp_type_meta();
     cm
@@ -1245,7 +1245,7 @@ fn system_node_binding_baseline(
         .cluster_role_bindings
         .remove("system:node")
         .unwrap();
-    b.metadata.uid = "74000000-0000-4000-8000-000000000011".to_owned();
+    "74000000-0000-4000-8000-000000000011".clone_into(&mut b.metadata.uid);
     b.subjects = subjects;
     b
 }
@@ -1537,18 +1537,18 @@ fn baselined_publishers_fixture(root: &Path) -> BaselinedPublishersFixture {
     let node_binding_key = format!("{CRB}system:node");
 
     let mut node = ConfigMap::default();
-    node.metadata.namespace = "kube-system".to_owned();
-    node.metadata.name = "rustkube-node-config".to_owned();
-    node.metadata.uid = "74000000-0000-4000-8000-000000000021".to_owned();
+    "kube-system".clone_into(&mut node.metadata.namespace);
+    "rustkube-node-config".clone_into(&mut node.metadata.name);
+    "74000000-0000-4000-8000-000000000021".clone_into(&mut node.metadata.uid);
     node.metadata.labels =
         Some([("example.org/baseline".to_owned(), "node-keep".to_owned())].into());
     node.data = Some([("operator-key".to_owned(), "baseline-value".to_owned())].into());
     node.binary_data = Some([("seed.bin".to_owned(), Some(vec![1, 2, 3, 4]))].into());
 
     let mut public_ca = ConfigMap::default();
-    public_ca.metadata.namespace = "kube-public".to_owned();
-    public_ca.metadata.name = "kube-root-ca.crt".to_owned();
-    public_ca.metadata.uid = "74000000-0000-4000-8000-000000000022".to_owned();
+    "kube-public".clone_into(&mut public_ca.metadata.namespace);
+    "kube-root-ca.crt".clone_into(&mut public_ca.metadata.name);
+    "74000000-0000-4000-8000-000000000022".clone_into(&mut public_ca.metadata.uid);
     public_ca.metadata.annotations =
         Some([("example.org/ca-owner".to_owned(), "k3s".to_owned())].into());
     public_ca.data = Some(
@@ -1561,16 +1561,16 @@ fn baselined_publishers_fixture(root: &Path) -> BaselinedPublishersFixture {
     public_ca.binary_data = Some([("base.bin".to_owned(), Some(vec![9, 8]))].into());
 
     let mut default_ca = ConfigMap::default();
-    default_ca.metadata.namespace = "default".to_owned();
-    default_ca.metadata.name = "kube-root-ca.crt".to_owned();
-    default_ca.metadata.uid = "74000000-0000-4000-8000-000000000023".to_owned();
+    "default".clone_into(&mut default_ca.metadata.namespace);
+    "kube-root-ca.crt".clone_into(&mut default_ca.metadata.name);
+    "74000000-0000-4000-8000-000000000023".clone_into(&mut default_ca.metadata.uid);
     default_ca.metadata.labels = Some([("example.org/ns".to_owned(), "default".to_owned())].into());
     default_ca.data = Some([("ca.crt".to_owned(), K3S_CA_PEM.to_owned())].into());
 
     let mut auth = ConfigMap::default();
-    auth.metadata.namespace = "kube-system".to_owned();
-    auth.metadata.name = "extension-apiserver-authentication".to_owned();
-    auth.metadata.uid = "74000000-0000-4000-8000-000000000024".to_owned();
+    "kube-system".clone_into(&mut auth.metadata.namespace);
+    "extension-apiserver-authentication".clone_into(&mut auth.metadata.name);
+    "74000000-0000-4000-8000-000000000024".clone_into(&mut auth.metadata.uid);
     auth.data = Some(
         [
             (
@@ -1622,7 +1622,7 @@ fn run_real_publishers_and_window_edits(data_dir: &Path, fixture: &BaselinedPubl
         .unwrap();
     rt.block_on(async {
         let mut config = ServerConfig::for_tests(data_dir);
-        config.node_name = "export-live".to_owned();
+        "export-live".clone_into(&mut config.node_name);
         config.enable_controllers = true;
         config.agent_join = Some(rustkube_server_single::AgentJoin::default());
         config.startup_timeout = Duration::from_secs(45);

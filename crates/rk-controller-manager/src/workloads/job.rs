@@ -3608,10 +3608,10 @@ mod tests {
         let mut deleting = live.clone();
         deleting.metadata.deletion_timestamp = Some(T0);
         assert!(!live_job_keeps(Some(&deleting), "new"));
-        let mut managed = deleting.clone();
+        let mut managed = deleting;
         managed.spec.managed_by = Some("example.com/other".to_owned());
         assert!(live_job_keeps(Some(&managed), "new"));
-        let mut done = live.clone();
+        let mut done = live;
         set_job_condition(&mut done.status, COMPLETE, "True", "x", "x", T0);
         assert!(!live_job_keeps(Some(&done), "new"));
     }

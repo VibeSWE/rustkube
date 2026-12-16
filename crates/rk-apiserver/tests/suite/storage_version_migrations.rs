@@ -215,7 +215,7 @@ fn update_requires_resource_version_and_keeps_spec_resource_and_status() {
 
     // A label change goes through; a status sent to the main resource is
     // dropped.
-    let mut upd = stored.clone();
+    let mut upd = stored;
     upd["metadata"]["labels"] = json!({"a": "c"});
     upd["status"] = json!({"resourceVersion": "7"});
     let (c, o) = req(&a, Method::Put, &format!("{SVMS}/m"), upd);
@@ -237,7 +237,7 @@ fn update_requires_resource_version_and_keeps_spec_resource_and_status() {
 fn status_subresource_writes_only_status() {
     let a = api();
     let stored = create(&a, svm("m"));
-    let mut upd = stored.clone();
+    let mut upd = stored;
     upd["status"] = json!({
         "resourceVersion": "100",
         "conditions": [condition("Running", "True")]

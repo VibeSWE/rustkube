@@ -5,6 +5,7 @@
 
 #![allow(
     clippy::unwrap_used,
+    clippy::expect_used,
     clippy::panic,
     clippy::indexing_slicing,
     clippy::too_many_lines,
@@ -475,7 +476,7 @@ fn volatile_checkpoint_dir_is_refused_like_a_volatile_wal() {
     let e = RaftStore::open_linux(
         LinuxStoreConfig {
             dir: wal_shm.clone(),
-            ..strict.clone()
+            ..strict
         },
         root.join("ckpt"),
         RaftConfig::default(),

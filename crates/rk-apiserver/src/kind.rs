@@ -8172,7 +8172,7 @@ mod tests {
         assert_eq!(pod_qos(&spec), "BestEffort");
         let q = Quantity::parse("100m").unwrap();
         let mut m = BTreeMap::new();
-        m.insert("cpu".to_owned(), q.clone());
+        m.insert("cpu".to_owned(), q);
         m.insert("memory".to_owned(), Quantity::parse("64Mi").unwrap());
         if let Some(c) = spec.containers.as_mut().and_then(|c| c.first_mut()) {
             c.resources.limits = Some(m.clone());
@@ -8569,7 +8569,7 @@ mod tests {
         let mut retain = base.clone();
         retain.spec.persistent_volume_reclaim_policy = "Retain".to_owned();
         let mut retain_marked = retain.clone();
-        retain_marked.metadata.annotations = on_create.metadata.annotations.clone();
+        retain_marked.metadata.annotations = on_create.metadata.annotations;
         assert!(!validate_pv_update(&retain_marked, &retain).is_empty());
 
         // Allowed: Released Delete PV transitions into reclaim-in-progress.

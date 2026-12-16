@@ -5494,7 +5494,7 @@ mod tests {
         assert!(!spec.unmasked_proc_mount);
         // F-289: a privileged container never gets the default profile.
         assert_eq!(spec.apparmor_profile, None);
-        let mut c = cfg.clone();
+        let mut c = cfg;
         c.security.apparmor_profile =
             rk_kubelet::runtime::AppArmorProfile::Localhost("deny-write".into());
         let spec = container_spec(&c).expect("spec");
@@ -5572,7 +5572,7 @@ mod tests {
         let e = mount_spec_with_fd(&ro).expect_err("read-only hostPath subPath");
         assert_eq!(e.kind(), ErrorKind::Config);
         assert!(!dir.join("ro").exists());
-        let mut hand = m.clone();
+        let mut hand = m;
         hand.sub_path = "other".to_owned();
         hand.create_missing_sub_path = false;
         let e = mount_spec(&hand).expect_err("missing hostPath subPath");
@@ -6254,7 +6254,7 @@ mod tests {
                 propagation: Default::default(),
             },
             Mount {
-                host_path: sym_host.clone(),
+                host_path: sym_host,
                 root: Some(rk_kubelet::runtime::VolumeHandle::new(sym_resolved)),
                 sub_path: String::new(),
                 container_path: "/via-sym".to_owned(),
@@ -6315,7 +6315,7 @@ mod tests {
             "RT must reject fd-less request for source_fd mounts"
         );
         // Clearing source_fd on a hostPath is rejected (no host_path exemption).
-        let mut path_only = spec.clone();
+        let mut path_only = spec;
         path_only.mounts[0].source_fd = false;
         assert!(
             rustkube_rt::handlers::validate_mount_roots(&path_only, Some(&vroot), 1).is_err(),
@@ -7008,7 +7008,7 @@ mod tests {
             // The pre-adoption check never relaxes it either.
             let unmapped = SandboxConfig {
                 user_ns: None,
-                ..sb.clone()
+                ..sb
             };
             let rt = RtPodRuntime::new(RtRuntimeConfig::default());
             assert!(rt.check_sandbox(&unmapped).is_err(), "{field}");

@@ -336,8 +336,8 @@ pub fn rule_condition(effect: &str, generation: i64, counts: &RuleCounts) -> Con
     match effect {
         NO_EXECUTE => {
             if counts.pending_pods > 0 {
-                c.reason = "PodsPendingEviction".to_owned();
-                c.status = "True".to_owned();
+                "PodsPendingEviction".clone_into(&mut c.reason);
+                "True".clone_into(&mut c.status);
                 let pods_word = if counts.pending_pods == 1 {
                     "pod needs"
                 } else {
@@ -355,13 +355,13 @@ pub fn rule_condition(effect: &str, generation: i64, counts: &RuleCounts) -> Con
                     )
                 };
             } else if counts.evicted_pods > 0 {
-                c.reason = "Completed".to_owned();
+                "Completed".clone_into(&mut c.reason);
             } else {
-                c.reason = "NotStarted".to_owned();
+                "NotStarted".clone_into(&mut c.reason);
             }
         }
         EFFECT_NONE => {
-            c.reason = "NoEffect".to_owned();
+            "NoEffect".clone_into(&mut c.reason);
             c.message = format!(
                 "{} selected. {} selected. {} in {} if the effect was NoExecute. This information will not be updated again. Recreate the DeviceTaintRule to trigger an update.",
                 plural(
@@ -387,8 +387,8 @@ pub fn rule_condition(effect: &str, generation: i64, counts: &RuleCounts) -> Con
             );
         }
         _ => {
-            c.reason = "OtherEffect".to_owned();
-            c.message = "Eviction only happens for the NoExecute effect.".to_owned();
+            "OtherEffect".clone_into(&mut c.reason);
+            "Eviction only happens for the NoExecute effect.".clone_into(&mut c.message);
         }
     }
     if counts.evicted_pods > 0 {
@@ -510,7 +510,7 @@ where
         // in-flight eviction records for its UID and refreshes the status of
         // every evicting rule.
         {
-            let rules = rules.clone();
+            let rules = rules;
             let pod_evicted = Arc::clone(&evicted);
             ctrl.watch_informer_many(&inf.pods, move |ev: &InformerEvent<PodObj>| {
                 let pod = ev.object();
@@ -717,7 +717,7 @@ where
         let simulated;
         let target: &DeviceTaintRule = if rule.spec.taint.effect == EFFECT_NONE {
             let mut r = rule.clone();
-            r.spec.taint.effect = NO_EXECUTE.to_owned();
+            NO_EXECUTE.clone_into(&mut r.spec.taint.effect);
             simulated = r;
             &simulated
         } else {

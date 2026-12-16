@@ -180,12 +180,7 @@ fn raw_api_service_keys_are_checked_before_lease_and_utf8_handling() {
         ("leased-remote-json", metrics.clone(), as_json(&remote), 7),
         ("leased-remote-pb", metrics.clone(), as_pb(&remote), 7),
         ("unreadable", metrics.clone(), b"not an object".to_vec(), 0),
-        (
-            "leased-unreadable",
-            metrics.clone(),
-            b"not an object".to_vec(),
-            7,
-        ),
+        ("leased-unreadable", metrics, b"not an object".to_vec(), 7),
         (
             "name-mismatch",
             format!("{PREFIX}v1.apps"),

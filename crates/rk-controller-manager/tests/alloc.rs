@@ -7,6 +7,7 @@
 
 #![allow(
     clippy::unwrap_used,
+    clippy::expect_used,
     clippy::panic,
     clippy::indexing_slicing,
     clippy::print_stderr,
@@ -256,11 +257,11 @@ fn probe_template(image: &str) -> PodTemplateSpec {
 /// equals the Deployment's (it is the new ReplicaSet). Returns its name.
 fn seed_deployment(server: &FakeServer) -> String {
     let mut ns = Namespace::default();
-    ns.metadata.name = PROBE_NS.to_owned();
+    PROBE_NS.clone_into(&mut ns.metadata.name);
     server.create_now(ns);
     let mut d = Deployment::default();
-    d.metadata.namespace = PROBE_NS.to_owned();
-    d.metadata.name = PROBE_DEPLOYMENT.to_owned();
+    PROBE_NS.clone_into(&mut d.metadata.namespace);
+    PROBE_DEPLOYMENT.clone_into(&mut d.metadata.name);
     d.spec.replicas = Some(0);
     // Keep every old revision: history cleanup must not shrink the fixture.
     d.spec.revision_history_limit = Some(100);
@@ -287,7 +288,7 @@ fn seed_deployment(server: &FakeServer) -> String {
             .insert(POD_TEMPLATE_HASH_LABEL.to_owned(), hash.clone());
         let revision = (i + 1).to_string();
         let mut rs = ReplicaSet::default();
-        rs.metadata.namespace = PROBE_NS.to_owned();
+        PROBE_NS.clone_into(&mut rs.metadata.namespace);
         rs.metadata.name = format!("{PROBE_DEPLOYMENT}-{hash}");
         rs.metadata.labels.clone_from(&template.metadata.labels);
         rs.metadata.annotations = Some(string_map(&[(REVISION_ANNOTATION, revision.as_str())]));

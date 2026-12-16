@@ -588,7 +588,7 @@ pub async fn post_node_event<C: RkClient>(
     let at = rk_api_meta::Time::from_unix_seconds(secs);
     let mut ev = Event::default();
     ev.metadata.name = rk_controller_manager::util::generate_event_name(node, nanos);
-    ev.metadata.namespace = "default".to_owned();
+    "default".clone_into(&mut ev.metadata.namespace);
     ev.involved_object = ObjectReference {
         kind: "Node".to_owned(),
         name: node.to_owned(),
@@ -605,7 +605,7 @@ pub async fn post_node_event<C: RkClient>(
     ev.first_timestamp = at;
     ev.last_timestamp = at;
     ev.count = 1;
-    ev.type_ = "Warning".to_owned();
+    "Warning".clone_into(&mut ev.type_);
     ev.reporting_component = component.to_owned();
     let name = ev.metadata.name.clone();
     let ev = Kube::new(ev);

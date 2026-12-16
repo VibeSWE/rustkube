@@ -124,13 +124,13 @@ impl Fixture {
     ) -> Self {
         let api = FakeApiServer::new(Arc::new(SystemClock));
         let mut pvc = v1::PersistentVolumeClaim::default();
-        pvc.metadata.namespace = PVC_NS.to_owned();
-        pvc.metadata.name = "data".to_owned();
-        pvc.spec.volume_name = "pv-1".to_owned();
+        PVC_NS.clone_into(&mut pvc.metadata.namespace);
+        "data".clone_into(&mut pvc.metadata.name);
+        "pv-1".clone_into(&mut pvc.spec.volume_name);
         pvc.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
         pvc.spec.resources.requests = storage(pv_cap);
         let mut pvc = api.create(&pvc).expect("create pvc");
-        pvc.status.phase = "Bound".to_owned();
+        "Bound".clone_into(&mut pvc.status.phase);
         pvc.status.capacity = storage(pvc_cap);
         pvc.status.conditions = vec![cond("FileSystemResizePending"), cond("Custom")];
         edit(&mut pvc);
@@ -142,7 +142,7 @@ impl Fixture {
         let pvc = api.force_update_status(&pvc).expect("pvc status");
 
         let mut pv = v1::PersistentVolume::default();
-        pv.metadata.name = "pv-1".to_owned();
+        "pv-1".clone_into(&mut pv.metadata.name);
         pv.spec.capacity = storage(pv_cap);
         pv.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
         pv.spec.claim_ref = Some(Box::new(v1::ObjectReference {
@@ -168,8 +168,8 @@ impl Fixture {
                 driver: DRIVER.to_owned(),
                 volume_handle: HANDLE.to_owned(),
                 access_modes: vec!["ReadWriteOnce".to_owned()],
-                pvc_uid: pvc.metadata.uid.clone(),
-                pv_uid: pv.metadata.uid.clone(),
+                pvc_uid: pvc.metadata.uid,
+                pv_uid: pv.metadata.uid,
                 ..CsiVolume::default()
             },
         };

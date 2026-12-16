@@ -623,7 +623,7 @@ mod tests {
             }),
             "the defaults are published too"
         );
-        assert_eq!(NodeClusterConfig::from_data(&c.to_data()), Ok(c.clone()));
+        assert_eq!(NodeClusterConfig::from_data(&c.to_data()), Ok(c));
 
         cfg.cluster_dns = Some("10.43.0.53".parse().unwrap_or_else(|e| panic!("{e}")));
         "rk.internal".clone_into(&mut cfg.cluster_domain);
@@ -658,11 +658,7 @@ mod tests {
             }
             let c = NodeClusterConfig::from_server(&cfg).unwrap_or_else(|e| panic!("{e}"));
             assert_eq!(c.lb.mode, mode);
-            assert_eq!(
-                NodeClusterConfig::from_data(&c.to_data()),
-                Ok(c.clone()),
-                "{mode}"
-            );
+            assert_eq!(NodeClusterConfig::from_data(&c.to_data()), Ok(c), "{mode}");
         }
     }
 

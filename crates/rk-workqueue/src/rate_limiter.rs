@@ -813,7 +813,7 @@ fn rollback_all<K: Eq + Hash + Clone>(item: &K, undo: &mut Vec<LimiterUndo<'_, K
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use core::time::Duration;
 

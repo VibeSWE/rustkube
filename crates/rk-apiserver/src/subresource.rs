@@ -1167,7 +1167,7 @@ mod tests {
             ..DeleteOptions::default()
         };
         let mut ev = Eviction {
-            delete_options: Some(Box::new(body.clone())),
+            delete_options: Some(Box::new(body)),
             ..Eviction::default()
         };
         let out = propagate_dry_run(&mut ev, Vec::new()).unwrap_or_default();

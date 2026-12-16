@@ -952,7 +952,7 @@ fn quota_preexisting_uninitialized_enforced_after_upgrade() {
     assert!(b["status"]["hard"].is_null(), "{b}");
 
     // Upgraded pipeline enforces the uninitialized quota immediately (dry-run AND real write).
-    let upgraded = api_on(store.clone(), default_psa_quota_cfg());
+    let upgraded = api_on(store, default_psa_quota_cfg());
     let (c, b) = req(
         &upgraded,
         Method::Post,
@@ -1083,7 +1083,7 @@ fn quota_pod_level_resources_and_status_enforcement() {
     assert_eq!(c, 200, "{p1}");
     assert_eq!(quota_status(&a, "pl", "nbe")["used"]["pods"], "0");
 
-    let mut pod_level2 = pod_level.clone();
+    let mut pod_level2 = pod_level;
     pod_level2["metadata"]["name"] = json!("p2");
     let (c, b) = req(&a, Method::Post, &pods("pl"), &pod_level2);
     assert_eq!(c, 201, "{b}");
@@ -1528,7 +1528,7 @@ fn quota_r2_upstream_validation_rejects_invalid_quotas() {
         json!({"hard": {"pods": "2"}, "scopes": ["NotTerminating"]}),
     );
     assert_eq!(c, 201, "{b}");
-    let mut upd = b.clone();
+    let mut upd = b;
     upd["spec"]["scopes"] = json!(["Terminating"]);
     let (c, b) = req(&a, Method::Put, &format!("{path}/ok"), &upd);
     assert_invalid(c, &b, &["spec.scopes", "field is immutable"]);

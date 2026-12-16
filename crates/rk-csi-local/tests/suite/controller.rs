@@ -875,7 +875,7 @@ fn concurrent_operations_are_safe_and_idempotent() {
                 let id = format!("p{i}");
                 std::fs::write(d.volume(&id).unwrap().path.join("f"), id.as_bytes()).unwrap();
                 d.create_snapshot(&CreateSnapshotRequest {
-                    source_volume_id: id.clone(),
+                    source_volume_id: id,
                     name: format!("s{i}"),
                     ..CreateSnapshotRequest::default()
                 })
@@ -969,7 +969,7 @@ fn clone_from_a_live_volume_is_consistency_checked() {
     }
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let writer = {
-        let (stop, src) = (Arc::clone(&stop), src.clone());
+        let (stop, src) = (Arc::clone(&stop), src);
         std::thread::spawn(move || {
             let mut n = 0u64;
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {

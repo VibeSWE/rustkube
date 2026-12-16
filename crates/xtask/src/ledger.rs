@@ -623,7 +623,7 @@ pub fn parse_ledger(input: &str) -> Result<ConformanceLedger, String> {
         } else {
             let current = raw_tests
                 .last_mut()
-                .expect("in_test_table implies non-empty raw_tests");
+                .ok_or_else(|| "in_test_table implies non-empty raw_tests".to_owned())?;
             parse_test_table_field(current, key, val, line_no)?;
         }
     }
