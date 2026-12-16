@@ -118,7 +118,7 @@ jobs:
       # run 49110952916. Keep the integration binaries and fingerprints
       # together. Cargo invalidates changed inputs within a manifest key.
       - name: Cache Cargo registry and test builds
-        if: startsWith(matrix.part, 'test-')
+        if: matrix.part == 'test'
         id: test-cache
         uses: actions/cache@v4
         with:
@@ -134,7 +134,7 @@ jobs:
             tier1-lld-${{ matrix.part }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-
 
       - name: Restore timestamps of identical Cargo inputs
-        if: startsWith(matrix.part, 'test-')
+        if: matrix.part == 'test'
         run: python3 -IB scripts/ci-cargo-inputs.py "$RUNNER_TEMP/tier1-inputs"
 
       - name: Restore the Forge store

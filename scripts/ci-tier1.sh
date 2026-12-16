@@ -119,7 +119,7 @@ run_step() {
     elapsed=$((step_end - step_start))
     if (( rc != 0 )); then result="failed (exit $rc)"; fi
     echo "    [tier1] $label $result (${elapsed}s)"
-    if [[ -n "${GITHUB_STEP_SUMMARY:-}" && "$tier1_part" == test-* ]]; then
+    if [[ -n "${GITHUB_STEP_SUMMARY:-}" && ( "$tier1_part" == test || "$tier1_part" == test-* ) ]]; then
         echo "- $label $result in ${elapsed}s" >> "$GITHUB_STEP_SUMMARY"
     fi
     return "$rc"
