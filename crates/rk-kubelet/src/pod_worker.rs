@@ -8177,6 +8177,17 @@ impl<E: KubeletEnv> Worker<E> {
     /// yet dispatched.
     async fn cleanup(&mut self) -> bool {
         let mut ok = true;
+        // Upstream `SyncTerminatingPod` → `probeManager.StopLivenessAndStartup`
+        // before `killPod` (`kubelet.go:2374`, regular containers only:
+        // `prober_manager.go:249`), by pod identity, no listing. Readiness
+        // keeps probing; its updates reach the local status straight from the
+        // probe pump (`StatusManager::set_container_readiness`) and are
+        // delivered by the status publisher, so neither this kill nor its
+        // node-shutdown cap ever waits on status I/O.
+        let apps = app_containers(&self.pod);
+        self.sh
+            .probes
+            .stop_liveness_and_startup(&self.uid, |n| apps.iter().any(|c| c.name == n));
         // A container still running after the stop timeout keeps its
         // network and volumes: tearing down the netns / projected files
         // under a live workload is never done. Cleanup is retried (and the
@@ -8196,15 +8207,10 @@ impl<E: KubeletEnv> Worker<E> {
         }
         // Only clear the restart deferral once stopped devices are free.
         self.sh.alloc.deactivate(&self.uid);
-        let rt = Arc::clone(&self.sh.deps.runtime);
-        match rt.list_containers(Some(&self.uid)).await {
-            Ok(list) => {
-                for c in &list {
-                    self.sh.probes.stop(&c.id);
-                }
-            }
-            Err(_) => ok = false,
-        }
+        // Upstream `probeManager.RemovePod` once the containers are stopped
+        // (`kubelet.go:2387`): by pod identity, so a container the runtime
+        // no longer lists never keeps a probe worker.
+        self.sh.probes.remove_pod(&self.uid);
         let net_released = self.stop_sandbox_and_network(&pod).await;
         ok &= net_released;
         // Termination messages final (their log fallback drained, bounded)
@@ -8801,22 +8807,33 @@ async fn kill_container<E: KubeletEnv>(
         d.saturating_duration_since(Instant::now())
             .max(defaults::MIN_SIDECAR_GRACE)
     });
-    let stopped = match rt.stop_container(&info.id, grace).await {
+    match rt.stop_container(&info.id, grace).await {
         Ok(()) => {
             if let Some(o) = ordering {
                 o.container_terminated(&info.name);
             }
+            // F-334: a confirmed stop is an unready observation (upstream
+            // `worker.doProbe`: a non-running container reads `Failure`),
+            // recorded locally at once, also on a runtime without an event
+            // stream while sibling containers are still stopping. Probes
+            // stop first, so no queued readiness update re-applies `true`
+            // (`ProbeManager::apply_readiness`).
+            sh.probes.stop(&info.id);
+            let _changed = sh
+                .status
+                .set_container_readiness(&pod.metadata.uid, &info.id, false);
             true
         }
         Err(e) => {
+            // Possibly still alive: its probes keep running and readiness
+            // keeps being published (the termination's `remove_pod` stops
+            // them once it is gone).
             let msg = format!("error killing container {}: {e}", info.name);
             sh.recorder
                 .enqueue(&target, EventType::Warning, reason::FAILED_KILL_POD, &msg);
             false
         }
-    };
-    sh.probes.stop(&info.id);
-    stopped
+    }
 }
 
 /// Graceful pod kill (upstream `killContainersWithSyncResult`): every
