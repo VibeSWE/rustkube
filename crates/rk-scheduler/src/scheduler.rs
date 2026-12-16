@@ -2538,7 +2538,13 @@ impl<K: Clock> SchedulerCore<K> {
             ScheduleOutcome::Unschedulable => {
                 let diagnosis = self.scratch.diagnosis();
                 let message = diagnosis.message(self.snapshot.interner());
-                let plugins = diagnosis.failed_plugins();
+                let mut plugins = diagnosis.failed_plugins();
+                // ReadWriteOncePod conflicts are cleared when the holding pod
+                // is deleted (`POD_DELETE`), without waking pods parked on
+                // unrelated `VolumeBinding` reservations.
+                if diagnosis.count(rk_scheduler_core::FailReason::VolumeConflict) > 0 {
+                    plugins.insert(Plugin::NodeVolumeLimits);
+                }
                 self.dra_postfilter_cleanup(&obj.0, &run);
                 if self.preemption.is_some() {
                     return Some(self.run_preemption(

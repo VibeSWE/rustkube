@@ -67,8 +67,11 @@ mkdir -p /etc/systemd/nspawn
 # its cgroup: CPUWeight on the nspawn unit makes the host enable cpu down to the container payload, and the
 # system.slice drop-in below makes the container's systemd enable +cpu in the container root's subtree.
 # (2) nspawn mounts /proc/sys read-only; pod sysctls (kernel.shm_rmid_forced, ...) need it writable.
+# (3) Disable nspawn's inherited seccomp filter (SYSTEMD_SECCOMP=0) so node PID 1 and unconfined pods run with
+#     Seccomp: 0 (matching a real Linux node) while allowing bpf(2) for rustkube-rt device cgroups (F-301);
+#     RuntimeDefault/Localhost pods still get Seccomp: 2 from rustkube-rt's own container seccomp filter.
 mkdir -p /etc/systemd/system/systemd-nspawn@.service.d
-printf '[Service]\nDelegate=yes\nCPUWeight=100\nEnvironment=SYSTEMD_NSPAWN_API_VFS_WRITABLE=yes\n' \
+printf '[Service]\nDelegate=yes\nCPUWeight=100\nEnvironment=SYSTEMD_NSPAWN_API_VFS_WRITABLE=yes\nEnvironment=SYSTEMD_SECCOMP=0\n' \
   > /etc/systemd/system/systemd-nspawn@.service.d/10-rk-venue.conf
 # (3) Opt-in loop devices (storage venue): the upstream local-volume e2e driver runs `losetup -f` on the
 # node, so the node needs /dev/loop-control plus device nodes for whatever index the kernel hands out.
@@ -104,16 +107,13 @@ for M in rkA rkB; do
   chroot "$R" chown -R rk:rk "$RKH"
   echo "$IP $(cut -d' ' -f1,2 "$R/etc/ssh/ssh_host_ed25519_key.pub")" >> "$S/known_hosts_rk"
   echo "$M $(cut -d' ' -f1,2 "$R/etc/ssh/ssh_host_ed25519_key.pub")" >> "$S/known_hosts_rk"
-  # SystemCallFilter=bpf: nspawn's default seccomp list blocks bpf(2); rustkube-rt attaches a
-  # BPF_CGROUP_DEVICE program to every non-privileged container leaf (F-301). Without it containers still
-  # run (nodev on every mount, no device program, node condition DeviceCgroupUnavailable) but hostPath
-  # device binds are refused, so the venue would not match a real node.
+  # No SystemCallFilter= here: 10-rk-venue.conf sets SYSTEMD_SECCOMP=0 so bpf(2) works for rustkube-rt
+  # device cgroups (F-301) AND unconfined pods observe Seccomp: 0 (not an inherited nspawn filter).
   cat > "/etc/systemd/nspawn/$M.nspawn" <<EOF
 [Exec]
 Boot=yes
 Capability=all
 PrivateUsers=no
-SystemCallFilter=bpf
 [Network]
 Bridge=br-rk
 EOF
@@ -138,9 +138,9 @@ for M in rkA rkB; do machinectl start "$M"; done
 for M in rkA rkB; do
   for i in $(seq 1 60); do sudo -u "$DRV" ssh -o BatchMode=yes -o ConnectTimeout=3 "$M" true 2>/dev/null && break; sleep 2; done
   # Fail closed: a venue without these turns ~20 conformance specs into venue failures.
-  sudo -u "$DRV" ssh -o BatchMode=yes "$M" 'grep -qw cpu /sys/fs/cgroup/cgroup.subtree_control && sudo -n test -w /proc/sys/kernel/shm_rmid_forced' || {
-    echo "VENUE_BROKEN $M: cpu not in container root subtree_control or /proc/sys read-only"
-    sudo -u "$DRV" ssh -o BatchMode=yes "$M" 'cat /sys/fs/cgroup/cgroup.controllers /sys/fs/cgroup/cgroup.subtree_control; grep " /proc/sys " /proc/self/mounts' || true
+  sudo -u "$DRV" ssh -o BatchMode=yes "$M" 'grep -qw cpu /sys/fs/cgroup/cgroup.subtree_control && sudo -n test -w /proc/sys/kernel/shm_rmid_forced && grep -Eq "^Seccomp:[[:space:]]+0$" /proc/self/status' || {
+    echo "VENUE_BROKEN $M: cpu not in container root subtree_control, /proc/sys read-only, or Seccomp != 0"
+    sudo -u "$DRV" ssh -o BatchMode=yes "$M" 'cat /sys/fs/cgroup/cgroup.controllers /sys/fs/cgroup/cgroup.subtree_control; grep " /proc/sys " /proc/self/mounts; grep "^Seccomp:" /proc/self/status' || true
     cat /sys/fs/cgroup/cgroup.subtree_control /sys/fs/cgroup/machine.slice/cgroup.subtree_control 2>&1 || true
     exit 1; }
   sudo -u "$DRV" ssh -o BatchMode=yes "$M" 'echo "$(hostname) up: $(sudo -n id -u) $(stat -fc %T /sys/fs/cgroup) $(systemctl is-system-running)"; ip -4 -o addr show host0 | awk "{print \$4}"; curl -sS -o /dev/null -w "egress %{http_code}\n" https://dl.k8s.io/'

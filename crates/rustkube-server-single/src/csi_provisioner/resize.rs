@@ -319,6 +319,7 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
         let Some(plan) = decide_resize(&live, &pv, &self.node) else {
             return Ok(());
         };
+        self.reconcile_rebound_pv_owner(&pv).await?;
         let owned = self.driver.volume(&pv.metadata.name).is_some_and(|rec| {
             rec.pv_uid.as_deref() == Some(pv.metadata.uid.as_str())
                 && rec.claim_uid.as_deref() == Some(live.metadata.uid.as_str())

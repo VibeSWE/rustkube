@@ -5731,7 +5731,8 @@ async fn capture_publication<B: VolumeBackend>(
     blocking(move || {
         let mount_id = s.snapshot_mounts()?.mount_id_at(&t);
         let link = s.backend.publication_link(&driver, &volume, &t);
-        observe::capture_publication(&t, mount_id, link.as_deref()).map_err(|why| {
+        let allow_dir = s.backend.allows_directory_publication(&driver);
+        observe::capture_publication(&t, mount_id, link.as_deref(), allow_dir).map_err(|why| {
             Error::new(
                 ErrorKind::NotPublished,
                 format!("{} after NodePublishVolume: {why}", t.display()),

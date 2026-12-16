@@ -1363,7 +1363,67 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
                 })
                 .await,
             );
+            return;
         }
+        drop(self.reconcile_rebound_pv_owner(pv).await);
+    }
+
+    /// Reconciles a committed driver record when the exact same PersistentVolume
+    /// (`rec.pv_uid == pv.metadata.uid`, exclusively owned by this node) has been
+    /// rebound to a new `claimRef.uid` (for example, a volume populator rebinding
+    /// a prime PV to the target PVC). Replacement PVs with a different `pv.uid`
+    /// or legacy records without a committed `pv_uid` are never rebound.
+    pub(super) async fn reconcile_rebound_pv_owner(
+        &self,
+        pv: &PersistentVolume,
+    ) -> Result<(), String> {
+        if pv.metadata.uid.is_empty() {
+            return Ok(());
+        }
+        if pv_node_ownership(pv, &self.node) != NodeOwnership::ExclusiveLocal {
+            return Ok(());
+        }
+        let Some(csi) = pv.spec.persistent_volume_source.csi.as_deref() else {
+            return Ok(());
+        };
+        if csi.driver != DRIVER_NAME || csi.volume_handle != pv.metadata.name {
+            return Ok(());
+        }
+        let Some(new_claim_uid) = pv
+            .spec
+            .claim_ref
+            .as_deref()
+            .map(|r| r.uid.as_str())
+            .filter(|u| !u.is_empty())
+        else {
+            return Ok(());
+        };
+        let Some(old_claim_uid) = self.driver.volume(&pv.metadata.name).and_then(|rec| {
+            let same_pv = rec.pv_uid.as_deref() == Some(pv.metadata.uid.as_str());
+            let old = rec
+                .claim_uid
+                .filter(|c| !c.is_empty() && c != new_claim_uid);
+            (rec.phase == rk_csi_local::Phase::Ready && same_pv).then_some(old)?
+        }) else {
+            return Ok(());
+        };
+        let driver = self.driver.clone();
+        let vol_id = pv.metadata.name.clone();
+        let pv_uid = pv.metadata.uid.clone();
+        let new_uid = new_claim_uid.to_owned();
+        tokio::task::spawn_blocking(move || {
+            driver.rebind_volume_claim_owner(&vol_id, &pv_uid, &old_claim_uid, &new_uid)
+        })
+        .await
+        .map_err(|e| format!("rebind claim owner task failed: {e}"))?
+        .map_err(|s| {
+            format!(
+                "rebind claim owner for {}: {:?}: {}",
+                pv.metadata.name,
+                s.code(),
+                s.message()
+            )
+        })
     }
 
     /// Reconciles volumes left `uncommitted` after a crash, failed PV
@@ -2335,6 +2395,11 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
             .map(|r| r.uid.as_str())
             .filter(|u| !u.is_empty())
             .map(str::to_owned);
+        if let Err(msg) = self.reconcile_rebound_pv_owner(live_pv).await {
+            self.warn(key, pv_ref(live_pv), "VolumeFailedDelete", msg)
+                .await;
+            return;
+        }
         if !self
             .check_driver_ownership(live_pv, &volume_id, claim_uid.as_deref(), key)
             .await
@@ -5617,6 +5682,103 @@ mod tests {
                 .iter()
                 .map(|e| (&e.0.reason, &e.0.message))
                 .collect::<Vec<_>>()
+        );
+    }
+
+    /// External Storage Gap A (`any volume data source`): a volume populator
+    /// creates a prime PVC, RustKube provisions & commits `(pv_uid, prime_uid)`,
+    /// then the populator rebinds the exact same PV (`pv_uid`) to `target_uid`.
+    /// When the target PVC is deleted and the PV becomes `Released`, reclaim
+    /// must reconcile the rebound claim owner, delete the backing volume, and
+    /// remove the PV — while still refusing a replacement PV with a different
+    /// `pv_uid`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reclaim_deletes_populator_rebound_pv_and_refuses_replacement_pv_uid() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (client, mut p) = hook_provisioner(&tmp, false);
+        let mut sc = class("imm-del", DRIVER_NAME, false);
+        sc.reclaim_policy = Some("Delete".to_owned());
+        sc.mount_options.clear();
+        let mut prime = pvc("imm-del", &[(ANN_STORAGE_PROVISIONER, DRIVER_NAME)]);
+        prime.metadata.name = "prime-target".to_owned();
+        let prime_uid = prime.metadata.uid.clone();
+        let vol_name = volume_name_for(&prime).expect("vol name");
+
+        client
+            .create_typed(&p.ctx, &Kube::new(sc.clone()), &CreateOptions::default())
+            .await
+            .expect("seed sc");
+        client
+            .create_typed(&p.ctx, &Kube::new(prime.clone()), &CreateOptions::default())
+            .await
+            .expect("seed prime pvc");
+        Box::pin(p.provision(&prime, &sc, DRIVER_NAME, &vol_name)).await;
+
+        let mut pv = client
+            .get_typed::<PvObj>(
+                &p.ctx,
+                NamespaceScope::Cluster,
+                &vol_name,
+                &GetOptions::default(),
+            )
+            .await
+            .expect("provisioned pv")
+            .0;
+        let orig_pv_uid = pv.metadata.uid.clone();
+        let vol_path = p.driver.volume(&vol_name).expect("driver rec").path;
+        std::fs::write(vol_path.join("hello.txt"), b"populated").expect("write");
+
+        // Negative guard: a replacement PV with a DIFFERENT pv_uid must NOT
+        // rebind or delete the backing volume.
+        let mut replacement = pv.clone();
+        replacement.metadata.uid = "replacement-pv-uid".to_owned();
+        replacement.status.phase = "Released".to_owned();
+        if let Some(cref) = replacement.spec.claim_ref.as_deref_mut() {
+            cref.uid = "target-uid-2".to_owned();
+            cref.name = "target-pvc".to_owned();
+        }
+        p.reconcile_rebound_pv_owner(&replacement)
+            .await
+            .expect("no-op for different pv uid");
+        assert_eq!(
+            p.driver.volume(&vol_name).and_then(|r| r.claim_uid),
+            Some(prime_uid),
+            "different pv_uid must not rebind claim owner"
+        );
+
+        // Populator rebinds the exact same PV (`orig_pv_uid`) to target PVC,
+        // then target PVC is deleted so PV transitions to `Released`.
+        if let Some(cref) = pv.spec.claim_ref.as_deref_mut() {
+            cref.uid = "target-uid-2".to_owned();
+            cref.name = "target-pvc".to_owned();
+        }
+        pv.status.phase = "Released".to_owned();
+        pv.metadata.resource_version.clear();
+        let pv = client
+            .update_typed(&p.ctx, &Kube::new(pv), &UpdateOptions::default())
+            .await
+            .expect("update pv to rebound released")
+            .0;
+        assert_eq!(pv.metadata.uid, orig_pv_uid);
+
+        Box::pin(p.reclaim(&pv)).await;
+
+        assert!(
+            p.driver.volume(&vol_name).is_none(),
+            "driver volume must be deleted after populator rebind"
+        );
+        assert!(!vol_path.exists(), "backing directory must be removed");
+        assert!(
+            client
+                .get_typed::<PvObj>(
+                    &p.ctx,
+                    NamespaceScope::Cluster,
+                    &vol_name,
+                    &GetOptions::default(),
+                )
+                .await
+                .is_err(),
+            "PV must be deleted from API server"
         );
     }
 }

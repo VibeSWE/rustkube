@@ -1704,3 +1704,102 @@ fn rejected_ro_retry_preserves_persisted_publications_and_reopen_recovery() {
     let dst = d2.volume("dst").unwrap().path;
     assert_eq!(std::fs::read(dst.join("data")).unwrap(), b"live-data");
 }
+
+#[test]
+fn rebind_volume_claim_owner_tracks_populator_rebind_and_keeps_pv_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = portable(dir.path());
+    let mut params = BTreeMap::new();
+    params.insert(
+        rk_csi_local::local_path::PARAM_CLAIM_UID.to_owned(),
+        "prime-claim-uid".to_owned(),
+    );
+    params.insert(
+        rk_csi_local::local_path::PARAM_UNCOMMITTED.to_owned(),
+        "true".to_owned(),
+    );
+    d.create_volume(&CreateVolumeRequest {
+        name: "pvc-prime".to_owned(),
+        capacity_range: Some(CapacityRange {
+            required_bytes: 1 << 20,
+            limit_bytes: 0,
+        }),
+        volume_capabilities: vec![VolumeCapability::mount(
+            "",
+            Vec::new(),
+            AccessModeKind::SingleNodeWriter,
+        )],
+        parameters: params,
+        ..CreateVolumeRequest::default()
+    })
+    .unwrap();
+
+    // Uncommitted volume (no pv_uid yet) cannot be rebound.
+    let err = d
+        .rebind_volume_claim_owner(
+            "pvc-prime",
+            "pv-uid-1",
+            "prime-claim-uid",
+            "target-claim-uid",
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), Code::PermissionDenied, "{err}");
+
+    d.commit_volume_owner("pvc-prime", "pv-uid-1", "prime-claim-uid")
+        .unwrap();
+
+    // Wrong PV UID or wrong expected old claim UID is refused.
+    let err = d
+        .rebind_volume_claim_owner(
+            "pvc-prime",
+            "pv-uid-other",
+            "prime-claim-uid",
+            "target-claim-uid",
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), Code::PermissionDenied, "{err}");
+    let err = d
+        .rebind_volume_claim_owner("pvc-prime", "pv-uid-1", "wrong-old-uid", "target-claim-uid")
+        .unwrap_err();
+    assert_eq!(err.code(), Code::PermissionDenied, "{err}");
+
+    // Matching PV UID and expected old claim UID rebinds and is idempotent.
+    d.rebind_volume_claim_owner(
+        "pvc-prime",
+        "pv-uid-1",
+        "prime-claim-uid",
+        "target-claim-uid",
+    )
+    .unwrap();
+    d.rebind_volume_claim_owner(
+        "pvc-prime",
+        "pv-uid-1",
+        "prime-claim-uid",
+        "target-claim-uid",
+    )
+    .unwrap();
+    let rec = d.volume("pvc-prime").unwrap();
+    assert_eq!(rec.pv_uid.as_deref(), Some("pv-uid-1"));
+    assert_eq!(rec.claim_uid.as_deref(), Some("target-claim-uid"));
+
+    // Old claim UID and mismatched PV UID are refused; rebound owner succeeds.
+    let del_req = DeleteVolumeRequest {
+        volume_id: "pvc-prime".to_owned(),
+        ..DeleteVolumeRequest::default()
+    };
+    assert_eq!(
+        d.delete_volume_owned(&del_req, "pv-uid-1", Some("prime-claim-uid"))
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        d.delete_volume_owned(&del_req, "pv-uid-other", Some("target-claim-uid"))
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    d.delete_volume_owned(&del_req, "pv-uid-1", Some("target-claim-uid"))
+        .unwrap();
+    assert!(!rec.path.exists());
+}

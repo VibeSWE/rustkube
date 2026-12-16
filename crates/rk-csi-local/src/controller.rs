@@ -1016,6 +1016,85 @@ impl LocalDriver {
         Ok(())
     }
 
+    /// Rebinds a committed volume record's `claim_uid` when the same
+    /// PersistentVolume (`pv_uid`) is rebound to a different claim — e.g., a
+    /// volume populator (`dataSourceRef`) rebinding a dynamically provisioned
+    /// prime PV from the prime claim UID to the target claim UID.
+    ///
+    /// Idempotent when `rec.claim_uid == Some(new_claim_uid)`. Refuses to
+    /// rebind an uncommitted volume, a non-`Ready` volume, a different `pv_uid`,
+    /// or a volume whose recorded `claim_uid` does not match
+    /// `expected_old_claim_uid`. Never exposed over CSI gRPC.
+    ///
+    /// # Errors
+    /// `INVALID_ARGUMENT`, `NOT_FOUND`, `FAILED_PRECONDITION`,
+    /// `PERMISSION_DENIED`, `ABORTED`, or state persistence errors.
+    pub fn rebind_volume_claim_owner(
+        &self,
+        volume_id: &str,
+        pv_uid: &str,
+        expected_old_claim_uid: &str,
+        new_claim_uid: &str,
+    ) -> Result<(), Status> {
+        if volume_id.is_empty()
+            || pv_uid.is_empty()
+            || expected_old_claim_uid.is_empty()
+            || new_claim_uid.is_empty()
+        {
+            return Err(error::invalid(
+                "volume_id, pv_uid, expected_old_claim_uid and new_claim_uid are required",
+            ));
+        }
+        let _g = self.inner.begin(&[format!("vol:{volume_id}")])?;
+        let Some(mut rec) = self.volume(volume_id) else {
+            return Err(error::not_found(format!(
+                "volume {volume_id} does not exist"
+            )));
+        };
+        if rec.phase != Phase::Ready {
+            return Err(error::status(
+                Code::FailedPrecondition,
+                format!("volume {volume_id} is not Ready"),
+            ));
+        }
+        match rec.pv_uid.as_deref() {
+            Some(existing_pv) if existing_pv == pv_uid => {}
+            Some(existing_pv) => {
+                return Err(error::status(
+                    Code::PermissionDenied,
+                    format!("volume {volume_id} is owned by PV UID {existing_pv}, not {pv_uid}"),
+                ));
+            }
+            None => {
+                return Err(error::status(
+                    Code::PermissionDenied,
+                    format!("volume {volume_id} has no committed PV UID and cannot be rebound"),
+                ));
+            }
+        }
+        match rec.claim_uid.as_deref() {
+            Some(existing_claim) if existing_claim == new_claim_uid => return Ok(()),
+            Some(existing_claim) if existing_claim == expected_old_claim_uid => {}
+            Some(existing_claim) => {
+                return Err(error::status(
+                    Code::PermissionDenied,
+                    format!(
+                        "volume {volume_id} is owned by claim UID {existing_claim}, not expected {expected_old_claim_uid}"
+                    ),
+                ));
+            }
+            None => {
+                return Err(error::status(
+                    Code::PermissionDenied,
+                    format!("volume {volume_id} has no recorded claim UID and cannot be rebound"),
+                ));
+            }
+        }
+        rec.claim_uid = Some(new_claim_uid.to_owned());
+        self.inner.persist_volume(&rec)?;
+        Ok(())
+    }
+
     /// Durably marks an uncommitted provisioned volume as `publish_attempted`
     /// immediately before sending the PersistentVolume `Create` request to the
     /// API server. Returns `Ok(true)` if the volume was already marked

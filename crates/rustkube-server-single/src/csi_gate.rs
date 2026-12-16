@@ -1470,6 +1470,10 @@ impl<B: VolumeBackend> VolumeBackend for GatedBackend<B> {
         self.inner.publication_link(driver, volume_id, target)
     }
 
+    fn allows_directory_publication(&self, driver: &str) -> bool {
+        self.inner.allows_directory_publication(driver)
+    }
+
     async fn refresh_spec(
         &self,
         op: CsiOperation,

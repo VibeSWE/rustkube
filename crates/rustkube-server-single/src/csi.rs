@@ -794,6 +794,13 @@ impl VolumeBackend for NodeBackend {
         }
     }
 
+    fn allows_directory_publication(&self, driver: &str) -> bool {
+        match self {
+            Self::Hybrid(h) => h.allows_directory_publication(driver),
+            Self::External { registry, .. } => registry.allows_directory_publication(driver),
+        }
+    }
+
     async fn node_stage_volume(
         &self,
         driver: &str,
