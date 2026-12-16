@@ -51,7 +51,7 @@ The request SLI excludes dry runs, admission webhook time and API Priority and F
 |---|---|---|
 | Connection refused | Compare the kubeconfig server with `--bind-addr` and the startup log | Use the generated `admin.kubeconfig` for this data directory. Check `--advertise-host` for remote clients. |
 | Startup stops before Ready | Read the reported `code`, `cause` and `fix` | Reproduce with `--error-format json`. Check ports, directory ownership, free disk space and CNI installation. |
-| Liveness succeeds but readiness returns 503 | Read the response body and server logs | On HA inspect `kubectl get --raw=/raft/status` on each voter. Wait for leader election and replication to catch up before restarting another voter. |
+| Liveness succeeds but readiness returns 503 | Read `/readyz?verbose` and server logs | On HA inspect `kubectl get --raw=/raft/status` on each voter. Wait for leader election and replication to catch up before restarting another voter. During a mixed-version upgrade across an RBAC migration bump, `[+]raft-ha ok` with `waiting for leader (node <id>) to apply pending RBAC migrations` is expected until an upgraded voter leads (see [Maintain HA quorum](#maintain-ha-quorum)). |
 | Metrics returns 403 | Run `kubectl auth can-i get /metrics` | Use a client authorized to read the non-resource path. |
 | Pod remains Pending | Run `kubectl describe pod NAME -n NS` | Inspect scheduling events, node capacity and pending volume claims. |
 | A snapshot operation exits 4 | Read the refusal and check the data and destination paths | Stop the correct writer for a full save or use a fresh restore directory. See [Backup and recovery](../recovery/). |
@@ -124,4 +124,31 @@ Normal shutdown leaves the native runtime running for adoption. Avoid `--stop-ru
 
 ## Maintain HA quorum
 
-For three voters, keep two healthy throughout a rolling change. Verify mixed-version operation for the exact builds first. Start with a follower, keep each voter's original identity, peer addresses, data path and PKI, and check readiness and Raft progress after every restart. Stop the rollout if quorum, readiness or workload checks fail. A quorum-based cold backup requires a separate coordinated maintenance window.
+For three voters, keep two healthy throughout a rolling change. Verify mixed-version operation for the exact builds first. Start with a follower, keep each voter's original identity, peer addresses, data path and PKI, and check `/livez`, `/readyz?verbose` and `/raft/status` on each voter directly after every restart. Stop the rollout if Raft quorum, replication (`applied` vs. `commit`), unexpected readiness checks, or workload checks fail. A quorum-based cold backup requires a separate coordinated maintenance window.
+
+### Upgrading across an RBAC migration bump
+
+Only the Raft leader applies new one-time RBAC migrations (`rbac_migration::MIGRATIONS`) and retired-node cleanup so followers never race on bootstrap writes and no voter serves external API traffic or starts controllers against an un-migrated RBAC policy. When upgrading from an older release to a release that appends a new RBAC migration (for example, `v20-resourcequota-controller`), an upgraded follower rejoins Raft and catches up on the log, then deliberately holds `/readyz` at `503` until a Raft leader running the new binary applies the pending migration(s).
+
+Confirm that a follower is in this expected mixed-version wait rather than unhealthy:
+
+* `GET /livez` returns `200 ok`.
+* `GET /raft/status` returns `200` with `"role": "follower"`, `"poisoned": false`, and `"applied"` caught up to `"commit"`.
+* `GET /readyz?verbose` returns `503` showing healthy Raft plus the exact leader and pending migration names:
+
+```text
+[+]raft-ha ok
+[-]startup failed: waiting for leader (node 2) to apply pending RBAC migrations: v20-resourcequota-controller
+readyz check failed
+```
+
+* The server log emits a rate-limited `WARN` (`component=ha-bringup event=rbac_migrations_waiting`) with the leader node ID, Raft indices and pending migration list.
+
+Follow this order when rolling a 3-voter cluster across a migration bump:
+
+1. Inspect `kubectl get --raw=/raft/status` on each voter to identify the current Raft leader and followers.
+2. **Upgrade Follower 1 first.** Confirm `/livez` is `200 ok` and `/raft/status` reports `poisoned: false` with `applied` caught up to `commit`. If `/readyz?verbose` returns `200 ok`, no migration bump is pending; otherwise confirm it reports `[+]raft-ha ok` and `waiting for leader (node <id>) to apply pending RBAC migrations`.
+3. **Upgrade Follower 2 next** while Follower 1 and the old leader maintain 2/3 Raft quorum (the old leader continues serving `/readyz=ok`). Wait until Follower 2 also reports `/livez=ok` and `applied` caught up to `commit` in `/raft/status`.
+4. **Upgrade the old Raft leader last.** On graceful `SIGTERM`, the leader transfers Raft leadership (`step_down`) to one of the two already-upgraded followers. The new leader applies the pending RBAC migrations immediately, and all upgraded voters flip to `/readyz=ok` within a few seconds.
+
+If you instead restart the old leader right after upgrading Follower 1 (Follower 1 -> Old Leader -> Follower 2), leadership may transfer to Follower 1—applying the migrations immediately while the older Follower 2 stays `/readyz=ok` because older binaries tolerate newer migration markers—or to the older Follower 2, in which case upgrading Follower 2 next hands leadership to an upgraded voter and completes the rollout. Never restart the old leader first if you want migrations to apply without another restart: with two older followers, graceful step-down always elects another older voter. Never restart another voter if fewer than two voters are alive and caught up in `/raft/status`, or if `/readyz?verbose` reports `[-]raft-ha failed`.

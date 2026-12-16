@@ -211,6 +211,7 @@ fn listener<S: rk_store_api::KvStore>(
         rbac_syncer_healthy: Arc::new(AtomicBool::new(true)),
         ha_store: None,
         rbac_fresh: None,
+        startup_status: None,
         admission_syncer_healthy: Arc::new(AtomicBool::new(true)),
         kind: super::ListenerKind::Api,
         node_proxy: None,

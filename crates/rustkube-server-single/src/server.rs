@@ -77,7 +77,8 @@ use crate::error::{
     err_server, err_storage,
 };
 use crate::ha_server::{
-    HaBringupArgs, RbacFreshness, admit_encryption_marker, build_ha_electors, run_ha_bringup,
+    HaBringupArgs, RbacFreshness, StartupStatus, admit_encryption_marker, build_ha_electors,
+    run_ha_bringup,
 };
 use crate::ha_voter::open_ha_replica_store;
 use crate::https::{HttpsHandle, ListenerKind, bind_tcp_listener, serve_https};
@@ -1189,6 +1190,7 @@ where
         Arc::clone(&rbac_syncer_healthy),
         store.ha_store().cloned(),
         None,
+        None,
         Arc::clone(&admission_syncer_healthy),
         ListenerKind::api(&config),
         Some(node_proxy),
@@ -1221,6 +1223,7 @@ where
             Arc::clone(&rbac_authoritative),
             Arc::clone(&rbac_syncer_healthy),
             store.ha_store().cloned(),
+            None,
             None,
             Arc::clone(&admission_syncer_healthy),
             ListenerKind::Metrics,
@@ -2825,6 +2828,7 @@ async fn start_ha_control_plane(
     // Followers authorize mutations only against an RBAC snapshot at least as new as
     // a linearizable read (`RbacFreshness`).
     let admission_installed = Arc::new(AtomicBool::new(false));
+    let startup_status = Arc::new(StartupStatus::new());
     let rbac_fresh = Arc::new(RbacFreshness::new(
         Arc::clone(&ha_store),
         Arc::clone(&rbac_publisher),
@@ -2842,6 +2846,7 @@ async fn start_ha_control_plane(
         Arc::clone(&rbac_syncer_healthy),
         Some(Arc::clone(&ha_store)),
         Some(Arc::clone(&rbac_fresh)),
+        Some(Arc::clone(&startup_status)),
         Arc::clone(&admission_syncer_healthy),
         ListenerKind::api(&config),
         Some(node_proxy),
@@ -2869,6 +2874,7 @@ async fn start_ha_control_plane(
             // it passes the same linearizable RBAC freshness barrier (health probes
             // stay open), so a lagging voter never serves it on a revoked grant.
             Some(rbac_fresh),
+            Some(Arc::clone(&startup_status)),
             Arc::clone(&admission_syncer_healthy),
             ListenerKind::Metrics,
             None,
@@ -2943,6 +2949,7 @@ async fn start_ha_control_plane(
             rbac_syncer_healthy: Arc::clone(&rbac_syncer_healthy),
             admission_syncer_healthy: Arc::clone(&admission_syncer_healthy),
             bootstrap_reconciled: Arc::clone(&bootstrap_reconciled),
+            startup_status,
             admission_installed,
             controllers_leading: Arc::clone(&controllers_leading),
             scheduler_leading: Arc::clone(&scheduler_leading),

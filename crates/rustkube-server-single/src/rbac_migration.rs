@@ -756,6 +756,21 @@ pub fn pending(marker: Option<&[u8]>) -> bool {
     matches!(position(marker), Position::Next(n) if n < MIGRATIONS.len())
 }
 
+/// Ordered marker names of the [`MIGRATIONS`] rows still pending on a store at
+/// `marker` (empty when up to date or at an unknown newer marker).
+#[must_use]
+pub fn pending_markers(marker: Option<&[u8]>) -> Vec<&'static str> {
+    match position(marker) {
+        Position::Next(n) if n < MIGRATIONS.len() => MIGRATIONS
+            .get(n..)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|r| std::str::from_utf8(r.marker).ok())
+            .collect(),
+        Position::Next(_) | Position::Unknown => Vec::new(),
+    }
+}
+
 /// Applies every row of [`MIGRATIONS`] after the store's marker (see the
 /// module documentation for the guarantees).
 ///
@@ -1093,6 +1108,24 @@ mod tests {
              from the frozen v8 rules to a new frozen literal"
         );
         assert_eq!(last.len(), 1);
+    }
+
+    #[test]
+    fn pending_markers_lists_remaining_rows_in_order() {
+        assert_eq!(pending_markers(None).len(), MIGRATIONS.len());
+        assert_eq!(
+            pending_markers(Some(b"v19-validatingadmissionpolicy-status-controller")),
+            vec!["v20-resourcequota-controller"]
+        );
+        assert_eq!(
+            pending_markers(Some(b"v18-service-lb-controller")),
+            vec![
+                "v19-validatingadmissionpolicy-status-controller",
+                "v20-resourcequota-controller",
+            ]
+        );
+        assert!(pending_markers(Some(latest_marker())).is_empty());
+        assert!(pending_markers(Some(b"v99-from-the-future")).is_empty());
     }
 
     /// V9 is a pure `Grant` of the volume controllers' OWN role (the V7
