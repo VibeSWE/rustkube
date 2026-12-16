@@ -1821,6 +1821,22 @@ impl ProbeManager {
         );
     }
 
+    fn halt_liveness_and_startup(&self, w: &mut Workers) {
+        // Under the results lock: a worker finishing a probe right now
+        // either stored its result before, or drops it (`Worker::record`).
+        {
+            let _results = self.results.lock().unwrap_or_else(PoisonError::into_inner);
+            w.revoked.halted.store(true, Ordering::Relaxed);
+        }
+        w.handles.retain(|(kind, h)| {
+            let keep = *kind == ProbeKind::Readiness;
+            if !keep {
+                h.abort();
+            }
+            keep
+        });
+    }
+
     /// Upstream `prober_manager.StopLivenessAndStartup`, called by
     /// `SyncTerminatingPod` before `killPod` (`pkg/kubelet/kubelet.go:2374`):
     /// the liveness and startup workers of every container of `pod_uid`
@@ -1839,19 +1855,19 @@ impl ProbeManager {
             .values_mut()
             .filter(|w| w.pod_uid == pod_uid && regular(&w.name))
         {
-            // Under the results lock: a worker finishing a probe right now
-            // either stored its result before, or drops it (`Worker::record`).
-            {
-                let _results = self.results.lock().unwrap_or_else(PoisonError::into_inner);
-                w.revoked.halted.store(true, Ordering::Relaxed);
-            }
-            w.handles.retain(|(kind, h)| {
-                let keep = *kind == ProbeKind::Readiness;
-                if !keep {
-                    h.abort();
-                }
-                keep
-            });
+            self.halt_liveness_and_startup(w);
+        }
+    }
+
+    /// Stops only the liveness and startup workers of the exact container
+    /// incarnation `container_id`, leaving any other attempt of the same
+    /// container name untouched while keeping `container_id`'s readiness
+    /// worker running until [`Self::stop`] after confirmed container stop.
+    /// Stored probe results are preserved. Idempotent.
+    pub fn stop_liveness_and_startup_for_id(&self, container_id: &str) {
+        let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(w) = workers.get_mut(container_id) {
+            self.halt_liveness_and_startup(w);
         }
     }
 

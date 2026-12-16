@@ -5080,10 +5080,7 @@ impl<E: KubeletEnv> Worker<E> {
             &msg,
             &host,
             Kill {
-                stop: Stop::Graceful {
-                    grace: pod_grace(pod),
-                    hooks: false,
-                },
+                stop: Stop::graceful(pod_grace(pod), false),
                 ordering: None,
                 marks: Some(&self.st.kill_marks),
             },
@@ -5160,7 +5157,10 @@ impl<E: KubeletEnv> Worker<E> {
             if !self.persist_replacement(cur, forced) {
                 continue;
             }
-            self.sh.probes.stop(&cur.id);
+            // Stop only liveness/startup for this exact container incarnation so
+            // readiness keeps probing (and updating status) during `preStop`
+            // until `kill_container` confirms `stop_container` and calls `stop`.
+            self.sh.probes.stop_liveness_and_startup_for_id(&cur.id);
             let host = self.probe_host();
             let stopped = kill_container(
                 &self.sh,
@@ -5169,7 +5169,7 @@ impl<E: KubeletEnv> Worker<E> {
                 &msg,
                 &host,
                 Kill {
-                    stop: Stop::Graceful { grace, hooks: true },
+                    stop: Stop::graceful(grace, true),
                     ordering: None,
                     marks: Some(&self.st.kill_marks),
                 },
@@ -5521,10 +5521,7 @@ impl<E: KubeletEnv> Worker<E> {
                 self.sh.probes.stop(&cur.id);
                 let msg = format!("Container {} resize requires restart", c.name);
                 let how = Kill {
-                    stop: Stop::Graceful {
-                        grace: pod_grace(pod),
-                        hooks: true,
-                    },
+                    stop: Stop::graceful(pod_grace(pod), true),
                     ordering: None,
                     marks: Some(&self.st.kill_marks),
                 };
@@ -8904,37 +8901,77 @@ impl<E: KubeletEnv> Worker<E> {
         self.write_status_with_groups(terminating, None).await
     }
 
+    /// `true` when any regular, init, or restartable-init container of this pod
+    /// is still `Running` or `Unknown` (`may_be_running`) in `groups` (not yet
+    /// confirmed terminated). Consulted only before teardown confirms stops
+    /// (`!terminating`) so an unresolvable `Unknown` container cannot wedge
+    /// final terminal phase publication after `kill_attempt`.
+    fn has_unterminated_containers(&self, groups: &HashMap<String, Incarnations>) -> bool {
+        self.pod
+            .spec
+            .init_containers
+            .iter()
+            .chain(app_containers(&self.pod))
+            .any(|c| {
+                groups
+                    .get(&c.name)
+                    .and_then(|g| g.current.as_ref())
+                    .is_some_and(ContainerInfo::may_be_running)
+            })
+    }
+
     /// Like [`Self::write_status`], reusing the container observation
     /// `observed` from the sync when no container was mutated since it, so the
-    /// runtime is not listed a second time.
+    /// runtime is not listed a second time. Returns the internally computed
+    /// status (driving teardown / no-start decisions) while external status
+    /// publication gates terminal phases until all containers confirm exit.
     async fn write_status_with_groups(
         &mut self,
         terminating: bool,
         observed: Option<&HashMap<String, Incarnations>>,
     ) -> Result<Arc<v1::PodStatus>> {
-        let status = if let Some(groups) = observed {
-            Box::pin(self.compute_status(groups, terminating)).await?
-        } else {
-            Box::pin(self.generate_status(terminating)).await?
+        let owned;
+        let groups = match observed {
+            Some(g) => g,
+            None => {
+                owned = self.observe(false).await?;
+                &owned
+            }
         };
-        self.record_status(&status, terminating);
+        let status = Box::pin(self.compute_status(groups, terminating)).await?;
+        let unterminated = !terminating && self.has_unterminated_containers(groups);
+        self.record_status_gated(&status, terminating, unterminated);
         Ok(status)
     }
 
     /// Records `status` locally
     /// ([`StatusManager::set_pod_status`](crate::status::StatusManager::set_pod_status));
-    /// the API delivery is asynchronous. A terminal phase — or the final
+    /// the API delivery is asynchronous.
+    fn record_status(&mut self, status: &v1::PodStatus, terminating: bool) {
+        self.record_status_gated(status, terminating, false);
+    }
+
+    /// Like [`Self::record_status`], passing `containers_unterminated` to the
+    /// status manager's publication boundary. A terminal phase — or the final
     /// status of a terminating pod — whose termination message is not final
     /// yet is not recorded (bounded: see `TERM_LOG_DRAIN_WAIT`; cleanup
     /// waits for it in `write_terminating_status`).
-    fn record_status(&mut self, status: &v1::PodStatus, terminating: bool) {
+    fn record_status_gated(
+        &mut self,
+        status: &v1::PodStatus,
+        terminating: bool,
+        containers_unterminated: bool,
+    ) {
         if self.st.term_pending && (terminating || is_terminal_phase(&status.phase)) {
             return;
         }
         let owns_disruption = self.kubelet_disruption().is_some();
-        self.sh
-            .status
-            .set_pod_status(&self.pod, status, owns_disruption);
+        self.sh.status.set_pod_status_gated(
+            &self.pod,
+            status,
+            owns_disruption,
+            containers_unterminated,
+        );
         if self.sh.status.is_gone(&self.uid) {
             self.removed = true;
         }
@@ -9803,17 +9840,44 @@ impl KillMode {
     }
 }
 
+/// Slack added beyond `wait_budget + MIN_SIDECAR_GRACE` for the spawned
+/// `preStop` hook execution lifetime so the inner runtime exec/HTTP/TCP/sleep
+/// timeout never aborts the hook before `stop_container` finishes its minimum
+/// `SIGTERM` → `SIGKILL` window. The hook task is always aborted when
+/// `stop_container` confirms exit (or when `kill_container` is dropped).
+const PRESTOP_HOOK_SLACK: Duration = Duration::from_secs(5);
+
+/// RAII guard that aborts a spawned `preStop` hook task on drop (confirmed
+/// container stop, stop error, or cancellation of `kill_container`), ensuring
+/// no detached hook task is ever leaked.
+struct HookGuard(tokio::task::JoinHandle<crate::probes::HandlerOutcome>);
+
+impl Drop for HookGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// How [`kill_container`] stops one container.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stop {
-    /// `preStop` (if `hooks`) and the KEP-753 turn wait bounded by `grace`
-    /// from when the container's own kill task runs (upstream passes the
-    /// duration into each container's `killContainer`,
-    /// `kuberuntime_container.go:946-953`), then `SIGTERM` → `SIGKILL`
-    /// after the remaining grace (≥ [`defaults::MIN_SIDECAR_GRACE`]).
-    Graceful { grace: Duration, hooks: bool },
+    /// `preStop` (if `hooks`) wait budget and the KEP-753 turn wait bounded by
+    /// the shared absolute `deadline` (computed once per pod termination in
+    /// [`kill_listed`] so concurrent sidecars expire together), then
+    /// `SIGTERM` → `SIGKILL` after the remaining grace (≥
+    /// [`defaults::MIN_SIDECAR_GRACE`]).
+    Graceful { deadline: Instant, hooks: bool },
     /// [`KillMode::Forced`]: no `preStop`, zero grace (immediate `SIGKILL`).
     Forced,
+}
+
+impl Stop {
+    fn graceful(grace: Duration, hooks: bool) -> Self {
+        Self::Graceful {
+            deadline: Instant::now() + grace.min(MAX_KILL_GRACE),
+            hooks: hooks && !grace.is_zero(),
+        }
+    }
 }
 
 /// Parameters for [`kill_container`].
@@ -9859,30 +9923,94 @@ async fn kill_container<E: KubeletEnv>(
         .enqueue(&target, EventType::Normal, reason::KILLING, message);
     let rt = &sh.deps.runtime;
     let (deadline, hooks) = match stop {
-        Stop::Graceful { grace, hooks } => (Some(Instant::now() + grace), hooks),
+        Stop::Graceful { deadline, hooks } => (Some(deadline), hooks),
         Stop::Forced => (None, false),
     };
     // `preStop` needs a running container (never exec'd into an `Unknown` one).
-    if let (Some((c, _)), Some(deadline)) = (spec.filter(|_| hooks && info.is_running()), deadline)
+    // Three distinct budgets:
+    //   1. wait_budget: `deadline - now`, how long termination waits for
+    //      `preStop` before proceeding to `wait_for_turn` / `stop_container`.
+    //   2. hook_lifetime: `wait_budget + MIN_SIDECAR_GRACE + PRESTOP_HOOK_SLACK`
+    //      passed into `run_hook` so the inner exec/HTTP/TCP/sleep timeout does
+    //      not abort a still-running hook at `deadline`; aborted via `HookGuard`
+    //      once `stop_container` confirms exit (or on cancellation).
+    //   3. stop grace: `(deadline - now).max(MIN_SIDECAR_GRACE)`.
+    let mut hook_guard = if let (Some((c, _)), Some(deadline)) =
+        (spec.filter(|_| hooks && info.is_running()), deadline)
     {
         if let Some(h) = c.lifecycle.as_deref().and_then(|l| l.pre_stop.as_deref()) {
-            let budget = deadline.saturating_duration_since(Instant::now());
-            if !budget.is_zero() && marks.is_none_or(|m| m.claim_hook(&info.id)) {
-                let out =
-                    tokio::time::timeout(budget, run_hook(&**rt, &info.id, h, c, host, budget))
-                        .await;
-                if !matches!(out, Ok(o) if o.ok) {
-                    // Generic message: never leak hook argv / output.
-                    sh.recorder.enqueue(
-                        &target,
-                        EventType::Warning,
-                        reason::FAILED_PRE_STOP_HOOK,
-                        HOOK_FAILED_PRE_STOP,
-                    );
+            if marks.is_none_or(|m| m.claim_hook(&info.id)) {
+                let wait_budget = deadline.saturating_duration_since(Instant::now());
+                let hook_lifetime = wait_budget
+                    .saturating_add(defaults::MIN_SIDECAR_GRACE)
+                    .saturating_add(PRESTOP_HOOK_SLACK);
+                let rt_hook = Arc::clone(rt);
+                let cid = info.id.clone();
+                let handler = h.clone();
+                let container = c.clone();
+                let hook_host = host.to_owned();
+                let started = Arc::new(tokio::sync::Notify::new());
+                let started_tx = Arc::clone(&started);
+                let notified = started.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let mut guard = HookGuard(tokio::spawn(async move {
+                    let mut fut = std::pin::pin!(run_hook(
+                        &*rt_hook,
+                        &cid,
+                        &handler,
+                        &container,
+                        &hook_host,
+                        hook_lifetime,
+                    ));
+                    // Poll once so the hook starts (and immediate hooks finish)
+                    // even if this task's first poll arrived after `deadline`.
+                    let first = std::future::poll_fn(|cx| {
+                        let poll = fut.as_mut().poll(cx);
+                        started_tx.notify_one();
+                        std::task::Poll::Ready(poll)
+                    })
+                    .await;
+                    match first {
+                        std::task::Poll::Ready(out) => out,
+                        std::task::Poll::Pending => fut.await,
+                    }
+                }));
+                notified.await;
+                let finished = tokio::select! {
+                    biased;
+                    res = &mut guard.0 => Some(res),
+                    () = tokio::time::sleep_until(deadline) => None,
+                };
+                match finished {
+                    Some(Ok(out)) => {
+                        if !out.ok {
+                            // Generic message: never leak hook argv / output.
+                            sh.recorder.enqueue(
+                                &target,
+                                EventType::Warning,
+                                reason::FAILED_PRE_STOP_HOOK,
+                                HOOK_FAILED_PRE_STOP,
+                            );
+                        }
+                        None
+                    }
+                    Some(Err(_)) => None,
+                    // Wait budget expired while the hook is still running: keep
+                    // it alive through the container stop window without
+                    // emitting a spurious `FailedPreStopHook` (upstream
+                    // `executePreStopHook` semantics).
+                    None => Some(guard),
                 }
+            } else {
+                None
             }
+        } else {
+            None
         }
-    }
+    } else {
+        None
+    };
     if let (Some(o), Some(deadline)) = (ordering, deadline) {
         o.wait_for_turn(&info.name, deadline).await;
     }
@@ -9892,6 +10020,7 @@ async fn kill_container<E: KubeletEnv>(
     });
     match rt.stop_container(&info.id, grace).await {
         Ok(()) => {
+            drop(hook_guard.take());
             if let Some(o) = ordering {
                 o.container_terminated(&info.name);
             }
@@ -9908,6 +10037,7 @@ async fn kill_container<E: KubeletEnv>(
             true
         }
         Err(e) => {
+            drop(hook_guard.take());
             // Possibly still alive: its probes keep running and readiness
             // keeps being published (the termination's `remove_pod` stops
             // them once it is gone).
@@ -9935,8 +10065,11 @@ async fn kill_listed<E: KubeletEnv>(
     host: &str,
     marks: Option<&Arc<KillMarks>>,
 ) -> bool {
+    // Compute one shared absolute pod termination deadline BEFORE spawning
+    // concurrent container kill tasks so all sidecars in the termination group
+    // expire and receive SIGKILL together.
     let stop = match mode {
-        KillMode::Graceful { grace, hooks } => Stop::Graceful { grace, hooks },
+        KillMode::Graceful { grace, hooks } => Stop::graceful(grace, hooks),
         KillMode::Forced => Stop::Forced,
     };
     // `Unknown` (CRI `CONTAINER_UNKNOWN`) may still run: it is stopped too,
