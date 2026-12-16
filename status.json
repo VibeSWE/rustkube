@@ -1,6 +1,6 @@
 {
  "gates": {
-  "iteration": "conformance-70: not yet (32 full run(s); need the last 2 with regressions=0, pass>=324) | conformance-100: not yet (latest full run 460/462, best 461/462; needs 2 consecutive 462/462 full runs on the same build; 462 needs the 2 multi-node specs, impossible on a single-node venue until a multi-node venue exists)",
+  "iteration": "conformance-70: not yet (33 full run(s); need the last 2 with regressions=0, pass>=324) | conformance-100: not yet (latest full run 460/462, best 461/462; needs 2 consecutive 462/462 full runs on the same build; 462 needs the 2 multi-node specs, impossible on a single-node venue until a multi-node venue exists)",
   "policy": "conformance-70: not yet (0 full run(s); need the last 2 with regressions=0, pass>=324) | conformance-100: not yet (latest full run 0/462, best 0/462; needs 2 consecutive 462/462 full runs on the same build; 462 needs the 2 multi-node specs, impossible on a single-node venue until a multi-node venue exists)"
  },
  "last_complete": {
@@ -18,9 +18,9 @@
    "[sig-api-machinery] ResourceQuota should apply changes to a resourcequota status [Conformance]"
   ],
   "regressions": 1,
-  "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/49715309418",
-  "sha": "1d8fb3ec8f7eb26fea0fea99f938646462c1532f",
-  "sha8": "1d8fb3ec",
+  "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/49727361892",
+  "sha": "007a2771a26f17b230f695f0221afe268b9f7ae1",
+  "sha8": "007a2771",
   "status": "complete",
   "total": 462
  },
@@ -39,13 +39,13 @@
    "[sig-api-machinery] ResourceQuota should apply changes to a resourcequota status [Conformance]"
   ],
   "regressions": 1,
-  "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/49715309418",
-  "sha": "1d8fb3ec8f7eb26fea0fea99f938646462c1532f",
-  "sha8": "1d8fb3ec",
+  "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/49727361892",
+  "sha": "007a2771a26f17b230f695f0221afe268b9f7ae1",
+  "sha8": "007a2771",
   "status": "complete",
   "total": 462
  },
  "note": "GitHub iteration runs (no RC manifest): never qualifying, never update conformance/ledger.toml",
  "schema": 1,
- "updated": "2026-12-16T05:56:59Z"
+ "updated": "2026-12-16T06:57:39Z"
 }
