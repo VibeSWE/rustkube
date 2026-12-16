@@ -570,7 +570,12 @@ pub fn sync_dir(dir: &Path) -> Result<(), Status> {
     rfs::fsync(&fd).map_err(|e| error::io(&format!("fsync {}", dir.display()), &e.into()))
 }
 
-fn sync_dir_fd(dir_fd: BorrowedFd<'_>, dir_path: &Path) -> Result<(), Status> {
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_SYNC_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn sync_dir_fd(dir_fd: BorrowedFd<'_>, dir_path: &Path) -> Result<(), Status> {
     let rd = rfs::openat(
         dir_fd,
         c".",
@@ -578,6 +583,10 @@ fn sync_dir_fd(dir_fd: BorrowedFd<'_>, dir_path: &Path) -> Result<(), Status> {
         Mode::empty(),
     )
     .map_err(|e| error::io(&format!("fsync {}", dir_path.display()), &e.into()))?;
+    #[cfg(test)]
+    if FAIL_SYNC_DIR.with_borrow(|p| p.as_deref() == Some(dir_path)) {
+        return Err(error::io("injected directory fsync", &Errno::IO.into()));
+    }
     rfs::fsync(&rd).map_err(|e| error::io(&format!("fsync {}", dir_path.display()), &e.into()))
 }
 
