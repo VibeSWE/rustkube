@@ -2057,6 +2057,16 @@ fn check_container_state_transition(
     Ok(())
 }
 
+/// The binding writer owns the condition's contents. The kubelet also
+/// reports which generation it has observed, including on a local replay.
+fn scheduled_generation(status: &v1::PodStatus) -> i64 {
+    status
+        .conditions
+        .iter()
+        .find(|c| c.type_ == "PodScheduled")
+        .map_or(0, |c| c.observed_generation)
+}
+
 /// F-330 r4 (R3-1): upstream `isPodStatusByKubeletEqual`
 /// (`status/status_manager.go:236-271`): `api` and `local` agree on every
 /// field the kubelet writes — the kubelet-owned conditions by type, status,
@@ -2083,7 +2093,9 @@ fn status_by_kubelet_equal(api: &v1::PodStatus, local: &v1::PodStatus, owns_dt: 
         v.sort_unstable();
         v
     }
-    if key(api, owns_dt) != key(local, owns_dt) {
+    if scheduled_generation(api) != scheduled_generation(local)
+        || key(api, owns_dt) != key(local, owns_dt)
+    {
         return false;
     }
     let mut a = api.clone();
@@ -2172,6 +2184,7 @@ fn merge_foreign_conditions(
     owns_dt: bool,
     now: Time,
 ) {
+    let generation = scheduled_generation(status);
     let keep_scheduled = !foreign.iter().any(|c| c.type_ == "PodScheduled")
         && !spec
             .readiness_gates
@@ -2191,7 +2204,11 @@ fn merge_foreign_conditions(
         .retain(|c| is_owned_condition(&c.type_, owns_dt));
     for c in foreign {
         if !is_owned_condition(&c.type_, owns_dt) {
-            status.conditions.push(c.clone());
+            let mut next = c.clone();
+            if next.type_ == "PodScheduled" {
+                next.observed_generation = next.observed_generation.max(generation);
+            }
+            status.conditions.push(next);
         }
     }
     if let Some(c) = scheduled {
@@ -2311,12 +2328,34 @@ impl<C: RkClient> StatusManager<C> {
     }
 
     fn write_observed(&self, uid: &str, status: &v1::PodStatus) {
+        self.cache_observation(uid, status, None);
+    }
+
+    /// Both the local worker and direct sync use this transition point.
+    /// Callers hold the local status lock so an older delivery cannot
+    /// replace the worker's newer observation and recount the same exit.
+    fn cache_observation(
+        &self,
+        uid: &str,
+        status: &v1::PodStatus,
+        shared: Option<&Arc<v1::PodStatus>>,
+    ) -> Arc<v1::PodStatus> {
         let mut observed = self.observed.lock().unwrap_or_else(PoisonError::into_inner);
+        let next = || shared.map_or_else(|| Arc::new(status.clone()), Arc::clone);
         match observed.get_mut(uid) {
-            Some(prev) if **prev == *status => {}
-            Some(prev) => *prev = Arc::new(status.clone()),
+            Some(prev) if shared.is_some_and(|s| Arc::ptr_eq(prev, s)) || **prev == *status => {
+                Arc::clone(shared.unwrap_or(prev))
+            }
+            Some(prev) => {
+                record_container_terminations(Some(prev), status);
+                *prev = next();
+                Arc::clone(prev)
+            }
             None => {
-                observed.insert(uid.to_owned(), Arc::new(status.clone()));
+                record_container_terminations(None, status);
+                let entry = next();
+                observed.insert(uid.to_owned(), Arc::clone(&entry));
+                entry
             }
         }
     }
@@ -2394,6 +2433,7 @@ impl<C: RkClient> StatusManager<C> {
                 // status by `isPodStatusByKubeletEqual` is no new version
                 // (foreign conditions come from the API, [`Self::adopt_foreign`]).
                 let same = e.owns_disruption_target == owns_disruption_target
+                    && scheduled_generation(&e.status) == scheduled_generation(&working)
                     && !status_differs_where(&e.status, &working, |c| {
                         is_owned_condition(&c.type_, owns_disruption_target)
                     });
@@ -3136,40 +3176,13 @@ impl<C: RkClient> StatusManager<C> {
         status: &v1::PodStatus,
         shared: Option<&Arc<v1::PodStatus>>,
     ) -> Option<Arc<v1::PodStatus>> {
-        // Publish the exact status (probe times included) without re-allocating
-        // its key or deep-copying it when the cache already holds it — only
-        // when `local` does not already own the authoritative view for `uid`.
-        let mut shared_arc: Option<Arc<v1::PodStatus>> = shared.map(Arc::clone);
-        let local_owns = self
-            .local
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains_key(uid);
-        if !local_owns {
-            let mut observed = self.observed.lock().unwrap_or_else(PoisonError::into_inner);
-            match observed.get_mut(uid) {
-                Some(prev) if shared.is_some_and(|s| Arc::ptr_eq(prev, s)) || **prev == *status => {
-                    if shared_arc.is_none() {
-                        shared_arc = Some(Arc::clone(prev));
-                    }
-                }
-                Some(prev) => {
-                    record_container_terminations(Some(prev), status);
-                    let next = shared_arc
-                        .get_or_insert_with(|| Arc::new(status.clone()))
-                        .clone();
-                    *prev = next;
-                }
-                None => {
-                    record_container_terminations(None, status);
-                    let next = shared_arc
-                        .get_or_insert_with(|| Arc::new(status.clone()))
-                        .clone();
-                    observed.insert(uid.to_owned(), next);
-                }
-            }
+        let local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
+        if local.contains_key(uid) {
+            // The worker already updated the observed view under this lock.
+            shared.map(Arc::clone)
+        } else {
+            Some(self.cache_observation(uid, status, shared))
         }
-        shared_arc
     }
 
     async fn sync_inner(
@@ -3387,16 +3400,15 @@ fn merge_pod_status(
             next.conditions.push(c.clone());
         }
     }
-    // The kubelet's generated `PodScheduled` condition (always `True` for a
-    // bound pod) carries the pod's `observedGeneration`; replace the
-    // scheduler/binding copy in place instead of preserving its stale value.
+    // A newer binding may have changed details or readiness while this
+    // delivery was queued. Advance only the generation on a live copy.
     if let Some(c) = status.conditions.iter().find(|c| c.type_ == "PodScheduled") {
         if let Some(slot) = next
             .conditions
             .iter_mut()
             .find(|x| x.type_ == "PodScheduled")
         {
-            *slot = c.clone();
+            slot.observed_generation = slot.observed_generation.max(c.observed_generation);
         } else {
             next.conditions.push(c.clone());
         }
@@ -5514,6 +5526,115 @@ mod tests {
         sm.publish(uid).await.expect("converged");
         assert!(sm.delivered(uid));
         (sm, api, obj)
+    }
+
+    #[tokio::test]
+    async fn local_status_counts_terminations_once_across_delivery_and_replay() {
+        fn terminated(name: &str) -> v1::ContainerStatus {
+            v1::ContainerStatus {
+                name: name.into(),
+                state: v1::ContainerState {
+                    terminated: Some(Box::new(v1::ContainerStateTerminated {
+                        exit_code: 37,
+                        reason: "LocalDeliveryTest".into(),
+                        ..v1::ContainerStateTerminated::default()
+                    })),
+                    ..v1::ContainerState::default()
+                },
+                ..v1::ContainerStatus::default()
+            }
+        }
+        let counts = || {
+            ["init_container", "container", "ephemeral_container"].map(|kind| {
+                rk_metrics::global()
+                    .kubelet()
+                    .terminated_containers_total
+                    .get_by_labels([kind, "37", "LocalDeliveryTest"])
+                    .map_or(0, rk_metrics::Counter::get)
+            })
+        };
+        let (sm, api, pod) = gated_status().await;
+        let uid = &pod.metadata.uid;
+        let expected = counts().map(|n| n + 1);
+        let mut status = check_observed(&sm, uid);
+        status.init_container_statuses = vec![terminated("init")];
+        status.container_statuses = vec![terminated("app")];
+        status.ephemeral_container_statuses = vec![terminated("debug")];
+        assert!(sm.set_pod_status(&pod, &status, false));
+        assert_eq!(
+            counts(),
+            expected,
+            "count accepted local transitions before delivery"
+        );
+        Box::pin(sm.publish(uid)).await.unwrap();
+        let live = api.get::<v1::Pod>("default", "gated").unwrap();
+        sm.observe_api(&live);
+        assert!(!sm.set_pod_status(&pod, &status, false));
+        status.message = "another observation of the same exits".into();
+        assert!(sm.set_pod_status(&pod, &status, false));
+        Box::pin(sm.publish(uid)).await.unwrap();
+        assert_eq!(
+            counts(),
+            expected,
+            "retries and unrelated updates do not recount exits"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_status_preserves_scheduled_generation_through_foreign_updates() {
+        let api = crate::fake::FakeApiServer::new(Arc::new(crate::clock::SystemClock));
+        let mut p = v1::Pod::default();
+        p.metadata.name = "scheduled".into();
+        p.metadata.namespace = "default".into();
+        p.metadata.generation = 7;
+        p.spec.node_name = "n1".into();
+        p.spec.containers = Some(vec![ctr("app")]);
+        let mut live = api.create(&p).unwrap();
+        let mut scheduled = condition("PodScheduled", true, "Bound", "scheduler detail");
+        scheduled.observed_generation = 1;
+        live.status.conditions = vec![scheduled.clone()];
+        live.status.phase = "Running".into();
+        live.status.observed_generation = 7;
+        let pod = Arc::new(crate::api::Typed(api.force_update_status(&live).unwrap()));
+        let uid = &pod.metadata.uid;
+        let ctx = RequestContext::new(rk_client_api::Identity::node("n1").unwrap());
+        let sm = StatusManager::new(Arc::new(api.clone()), ctx);
+        sm.observe_api(&pod);
+        assert!(sm.set_pod_status(&pod, &pod.status, false));
+        Box::pin(sm.publish(uid)).await.unwrap();
+        let mut computed = pod.status.clone();
+        scheduled.observed_generation = 7;
+        computed.conditions = vec![scheduled.clone()];
+        assert!(
+            sm.set_pod_status(&pod, &computed, false),
+            "condition-only generation change was lost"
+        );
+        assert_eq!(
+            cond(&check_observed(&sm, uid), "PodScheduled"),
+            Some(&scheduled)
+        );
+        Box::pin(sm.publish(uid)).await.unwrap();
+        let mut fresh = api.get::<v1::Pod>("default", "scheduled").unwrap();
+        assert_eq!(cond(&fresh.status, "PodScheduled"), Some(&scheduled));
+
+        // An independent writer refreshes the binding text but copies an
+        // older observed generation. Only that field needs reconciliation.
+        scheduled.message = "updated detail".into();
+        let mut changed = scheduled.clone();
+        changed.observed_generation = 2;
+        fresh.status.conditions = vec![changed];
+        let drift = api.force_update_status(&fresh).unwrap();
+        sm.observe_api(&drift);
+        assert_eq!(
+            cond(&check_observed(&sm, uid), "PodScheduled"),
+            Some(&scheduled)
+        );
+        assert!(!sm.delivered(uid));
+        Box::pin(sm.publish(uid)).await.unwrap();
+        let fixed = api.get::<v1::Pod>("default", "scheduled").unwrap();
+        assert_eq!(cond(&fixed.status, "PodScheduled"), Some(&scheduled));
+        sm.observe_api(&fixed);
+        assert!(sm.delivered(uid));
     }
 
     fn check_observed(sm: &TestManager, uid: &str) -> v1::PodStatus {
