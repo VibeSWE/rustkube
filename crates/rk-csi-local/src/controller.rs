@@ -294,6 +294,15 @@ impl Staged {
             }
             Content::Clone(src) => {
                 let stats = clone_tree_fd(*src, self.entry.as_fd(), inner.storage.allow_copy())?;
+                if stats.skipped != 0 {
+                    return Err(error::status(
+                        Code::FailedPrecondition,
+                        format!(
+                            "incomplete clone of {what}: skipped {} entries",
+                            stats.skipped
+                        ),
+                    ));
+                }
                 if scan_tree_fd(*src)?.fingerprint != stats.fingerprint {
                     return Err(source_changed(what));
                 }
@@ -328,7 +337,9 @@ impl Staged {
             Err(e) => return Err(error::io("move new storage into place", &e.into())),
         }
         unlinkat(&self.dir, stage_name, AtFlags::REMOVEDIR).ok();
-        Ok(())
+        // Keep the Creating intent until the final name is durable. Reopen
+        // the pinned O_PATH parent for fsync, never resolve it by name.
+        crate::state::sync_dir_fd(self.dir.as_fd(), path.parent().unwrap_or(path))
     }
 }
 
@@ -750,6 +761,23 @@ impl LocalDriver {
                     .volume(v)
                     .filter(|r| r.phase == Phase::Ready)
                     .ok_or_else(|| error::not_found(format!("source volume {v} does not exist")))?;
+                // CreateVolume holds vol:<source> through installation. No
+                // stage or publish can appear between this check and the
+                // copy. A paused writer could pass both fingerprint scans.
+                if !inner.storage.snapshots_natively(vol.subvolume)
+                    && inner
+                        .tables()
+                        .publications
+                        .values()
+                        .any(|p| p.volume_id == *v && !p.readonly)
+                {
+                    return Err(error::status(
+                        Code::Aborted,
+                        format!(
+                            "source volume {v} has an active writable publication or stage; deferring non-atomic clone until quiescent"
+                        ),
+                    ));
+                }
                 let fd = inner.open_volume_source(&vol)?;
                 let used = inner.storage.usage(fd.as_fd(), &vol.path, vol.subvolume)?.0;
                 Some(Source {
@@ -1650,6 +1678,48 @@ fn abnormal_snapshot(id: &str, why: &str) -> Status {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portable_clone_install_sync_failure_never_persists_ready() {
+        use crate::state::{FAIL_SYNC_DIR, read_volumes};
+        use crate::{BackendSelection, LocalDriverConfig};
+        use rk_csi_node::csi::AccessModeKind;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = LocalDriverConfig::new("node", tmp.path().join("storage"));
+        cfg.backend = BackendSelection::Portable;
+        let driver = LocalDriver::open(cfg).unwrap();
+        let mut req = CreateVolumeRequest {
+            name: "src".into(),
+            volume_capabilities: vec![VolumeCapability::mount(
+                "",
+                vec![],
+                AccessModeKind::SingleNodeWriter,
+            )],
+            ..CreateVolumeRequest::default()
+        };
+        driver.create_volume(&req).unwrap();
+        let parent = &driver.inner.volumes_dir;
+        let state = driver.config().storage_root.join("state");
+        std::fs::write(parent.join("src/data"), b"contents").unwrap();
+        req.name = "dst".into();
+        req.volume_content_source = Some(VolumeContentSource::volume("src"));
+        FAIL_SYNC_DIR.set(Some(parent.clone()));
+        let err = driver.create_volume(&req).unwrap_err();
+        FAIL_SYNC_DIR.set(None);
+        assert!(err.message().contains("injected directory fsync"), "{err}");
+        assert!(driver.volume("dst").is_none());
+        assert!(!parent.join("dst").exists());
+        assert!(read_volumes(&state).unwrap().iter().all(|v| v.id != "dst"));
+        driver.create_volume(&req).unwrap();
+        assert!(
+            read_volumes(&state)
+                .unwrap()
+                .iter()
+                .any(|v| v.id == "dst" && v.phase == Phase::Ready)
+        );
+        assert_eq!(std::fs::read(parent.join("dst/data")).unwrap(), b"contents");
+    }
 
     #[test]
     fn capacity_ranges() {

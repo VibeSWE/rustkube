@@ -87,6 +87,7 @@ rk-raft-store.workspace = true
 rk-raft-store-snapshot.workspace = true
 rk-scheduler.workspace = true
 rk-store-api.workspace = true
+rk-volume-binding.workspace = true
 rk-volume-manager.workspace = true
 rk-wal.workspace = true
 rk-wire.workspace = true
@@ -123,7 +124,6 @@ rk-api-autoscaling.workspace = true
 rk-api-batch.workspace = true
 rk-client-api = { workspace = true, features = ["testutil"] }
 rk-mvcc-cacher.workspace = true
-rk-volume-binding.workspace = true
 # The runtime's real CRI log writer and wire protocol (tested by log-follower
 # and node-stream tests against real files/rotations and wire frames).
 rustkube-rt.workspace = true

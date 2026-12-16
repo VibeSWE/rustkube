@@ -332,24 +332,23 @@ pub fn request_attrs(method: &str, path: &str, query: Option<&str>) -> RequestAt
 }
 
 /// [`request_attrs`] of a raw request target (`/path?query`), via the
-/// exact [`rk_wire::parse_request_allow_dots`] router +
+/// [`rk_wire::parse_request_with_body_allow_dots_lenient`] router +
 /// [`crate::auth::request_target_from_http_method`] derivation of local
 /// requests (upstream `requestinfo.go:127-274` + `filters/authorization.go:113-149`).
-/// Query options the router cannot convert are the extension's to reject; a
-/// path that does not route is a `400`.
+/// The extension handles its own option errors. The local deadline
+/// filter owns `timeout`, even for callers entering the proxy directly.
 pub fn request_attrs_of(method: &str, target: &str) -> ApiResult<RequestAttrs> {
     let m = rk_wire::Method::parse(method);
     let no_frag = target.split_once('#').map_or(target, |(t, _)| t);
     let mut scratch = UrlScratch::new();
-    let info = match rk_wire::parse_request_allow_dots(m, no_frag, &mut scratch) {
-        Ok(i) => i,
-        Err(_) => {
-            let raw_path = no_frag.split_once('?').map_or(no_frag, |(p, _)| p);
-            scratch.reset();
-            rk_wire::parse_request_allow_dots(m, raw_path, &mut scratch)
-                .map_err(|e| ApiError::wire(&e))?
-        }
-    };
+    let (info, _deferred) =
+        rk_wire::parse_request_with_body_allow_dots_lenient(m, no_frag, false, &mut scratch)
+            .map_err(|e| ApiError::wire(&e))?;
+    // Listeners already checked the raw timeout at receipt. The public
+    // proxy entry point can also be used without a listener.
+    if crate::request_deadline::deadline().is_none() {
+        crate::request_deadline::Bound::of(&info)?.start(info.query.timeout)?;
+    }
     let discovery = info.kind == RequestKind::Discovery && !info.api_version.is_empty();
     let t = crate::auth::request_target_from_http_method(method, target);
     let long_running = matches!(t.verb.as_str(), "watch" | "proxy")
@@ -595,7 +594,11 @@ where
         *out.headers_mut() = rparts.headers;
         return Ok(out);
     }
-    let mut out = Response::new(ResBody::Proxied(ProxyBody::new(rbody, guard)));
+    let body = match crate::request_deadline::deadline() {
+        Some(at) if !attrs.long_running => ProxyBody::bounded(rbody, guard, at),
+        _ => ProxyBody::new(rbody, guard),
+    };
+    let mut out = Response::new(ResBody::Proxied(body));
     *out.status_mut() = rparts.status;
     *out.headers_mut() = rparts.headers;
     Ok(out)
@@ -881,6 +884,34 @@ mod tests {
         let a = request_attrs("GET", "/apis/w.io/v1", None);
         assert!(a.discovery && !a.resource_request && a.api_group.is_empty());
         assert!(request_attrs_of("GET", "/apis/w.io/v1/watch").is_err());
+    }
+
+    #[test]
+    fn direct_proxy_attrs_reject_invalid_timeout_unless_long_running() {
+        let err = request_attrs_of(
+            "GET",
+            "/apis/wardle.example.com/v1alpha1/namespaces/default/flunders/slow?timeout=%FF&timeout=1s",
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), 400);
+        assert!(
+            err.message()
+                .contains("invalid timeout specified in the request URL"),
+            "{err}"
+        );
+        let bad = request_attrs_of(
+            "GET",
+            "/apis/wardle.example.com/v1alpha1/namespaces/default/flunders/slow?timeout=bad",
+        )
+        .unwrap_err();
+        assert_eq!(bad.code(), 400);
+        let watch = request_attrs_of(
+            "GET",
+            "/apis/wardle.example.com/v1alpha1/namespaces/default/flunders?watch=true&timeout=%FF",
+        )
+        .unwrap();
+        assert_eq!(watch.verb, "watch");
+        assert!(watch.long_running);
     }
 
     #[test]

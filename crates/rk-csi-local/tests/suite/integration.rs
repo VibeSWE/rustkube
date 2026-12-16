@@ -3,7 +3,7 @@
 //! (`CsiRegistryBackend` over UDS, and the in-process `HybridBackend`).
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,9 +14,13 @@ use rk_csi_local::proto::{
 use rk_csi_local::{
     ControllerClient, DRIVER_NAME, HybridBackend, LocalDriver, ServedDriver, serve,
 };
-use rk_csi_node::csi::{AccessModeKind, NodeGetVolumeStatsRequest};
+use rk_csi_node::csi::{
+    AccessModeKind, NodeExpandVolumeRequest, NodeGetVolumeStatsRequest, NodePublishVolumeRequest,
+    NodeStageVolumeRequest, NodeUnpublishVolumeRequest, NodeUnstageVolumeRequest,
+};
 use rk_csi_node::{
     Code, CsiNodeClient, CsiPluginRegistry, NodeCapabilities, PluginWatcher, PluginWatcherConfig,
+    Status,
 };
 use rk_volume_manager::{
     CsiRegistryBackend, CsiVolumeSpec, MountInfoSource, MountState, MountTable, PodUid, PodVolumes,
@@ -35,6 +39,83 @@ struct DriverMounts(LocalDriver);
 impl MountInfoSource for DriverMounts {
     fn snapshot(&self) -> io::Result<MountTable> {
         Ok(MountTable::from_mount_points(self.0.publications()))
+    }
+}
+
+/// The driver served over UDS and reached through the registry backend:
+/// every RPC goes over the socket, and its symlink publications are vouched
+/// for by the driver's own record, as [`HybridBackend`] does for the
+/// in-process driver (rc17 audit2 RC16FC-05-J-capture: a symlink target is
+/// captured only as a link the driver declares).
+struct OverUds(CsiRegistryBackend, LocalDriver);
+
+impl VolumeBackend for OverUds {
+    async fn node_capabilities(&self, driver: &str) -> Result<NodeCapabilities, Status> {
+        self.0.node_capabilities(driver).await
+    }
+
+    async fn node_stage_volume(
+        &self,
+        driver: &str,
+        req: NodeStageVolumeRequest,
+    ) -> Result<(), Status> {
+        self.0.node_stage_volume(driver, req).await
+    }
+
+    async fn node_unstage_volume(
+        &self,
+        driver: &str,
+        req: NodeUnstageVolumeRequest,
+    ) -> Result<(), Status> {
+        self.0.node_unstage_volume(driver, req).await
+    }
+
+    async fn node_publish_volume(
+        &self,
+        driver: &str,
+        req: NodePublishVolumeRequest,
+    ) -> Result<(), Status> {
+        self.0.node_publish_volume(driver, req).await
+    }
+
+    async fn node_unpublish_volume(
+        &self,
+        driver: &str,
+        req: NodeUnpublishVolumeRequest,
+    ) -> Result<(), Status> {
+        self.0.node_unpublish_volume(driver, req).await
+    }
+
+    fn publication_link(&self, driver: &str, volume_id: &str, target: &Path) -> Option<PathBuf> {
+        if driver == DRIVER_NAME {
+            self.1.symlink_publication_source(volume_id, target)
+        } else {
+            None
+        }
+    }
+
+    async fn node_expand_volume(
+        &self,
+        driver: &str,
+        req: NodeExpandVolumeRequest,
+    ) -> Result<i64, Status> {
+        self.0.node_expand_volume(driver, req).await
+    }
+}
+
+/// Pod teardown waits for unpublish. The driver forgets the stage before
+/// persisting the removal and releasing the volume operation. Wait for the
+/// manager to observe completion before checking the source or deleting it.
+async fn stage_released(d: &LocalDriver, mgr: &VolumeManager<impl VolumeBackend>) {
+    let deadline = std::time::Instant::now() + T;
+    while !d.publications().is_empty() || !mgr.csi_volumes_in_use().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "stage teardown timed out, driver publications {:?}, manager volumes in use {:?}",
+            d.publications(),
+            mgr.csi_volumes_in_use()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -154,7 +235,7 @@ async fn uds_driver_registers_and_volume_manager_mounts_it() {
     let mounts = Arc::new(DriverMounts(d.clone()));
     let mgr = VolumeManager::new(
         vm_config(&tmp.path().join("kubelet")),
-        CsiRegistryBackend::new(registry.clone()),
+        OverUds(CsiRegistryBackend::new(registry.clone()), d.clone()),
         mounts,
     )
     .unwrap();
@@ -199,7 +280,7 @@ async fn uds_driver_registers_and_volume_manager_mounts_it() {
 
     mgr.remove_pod(&p);
     assert!(mgr.wait_for_pod_volumes_torn_down(&p, T).await);
-    assert!(d.publications().is_empty());
+    stage_released(&d, &mgr).await;
     assert_eq!(std::fs::read(vol_path.join("from-pod")).unwrap(), b"hi");
     ctl.delete_volume(&DeleteVolumeRequest {
         volume_id: "pvc-uds".into(),
@@ -278,7 +359,7 @@ async fn hybrid_backend_mounts_adopted_local_path_pv_in_process_without_copy() {
     assert!(d.volume("pvc-9c2").unwrap().origin.is_adopted());
     mgr.remove_pod(&p);
     assert!(mgr.wait_for_pod_volumes_torn_down(&p, T).await);
+    stage_released(&d, &mgr).await;
     assert_eq!(fingerprint(&dir), before);
-    assert!(d.publications().is_empty());
     mgr.shutdown();
 }

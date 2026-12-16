@@ -620,18 +620,25 @@ impl<S: KvStore> ApiPipeline<S> {
     /// never drop a concurrent charge; a lost race re-reads and recounts.
     ///
     /// No-op unless `needed` (the [`QuotaCharge::finish`] flag).
+    ///
+    /// The recount is owed by the committed write
+    /// ([`crate::request_deadline::owed`]): a request past its deadline
+    /// still runs it, and its quota writes start after the deadline.
     pub(crate) async fn recount_quota_usage(&self, ns: &str, needed: bool) {
         if !needed || !self.quota_enabled() || ns.is_empty() {
             return;
         }
-        let _guard = self.quota_locks.for_namespace(ns).lock().await;
-        for _ in 0..MAX_RETRIES {
-            match Box::pin(self.recount_quota_usage_once(ns)).await {
-                Ok(false) => {}
-                // Done, or failed safe (usage stays over-counted, see above).
-                Ok(true) | Err(_) => return,
+        crate::request_deadline::owed(async {
+            let _guard = self.quota_locks.for_namespace(ns).lock().await;
+            for _ in 0..MAX_RETRIES {
+                match Box::pin(self.recount_quota_usage_once(ns)).await {
+                    Ok(false) => {}
+                    // Done, or failed safe (usage stays over-counted, see above).
+                    Ok(true) | Err(_) => return,
+                }
             }
-        }
+        })
+        .await;
     }
 
     /// One fenced recount pass; `Ok(false)` when a quota moved concurrently.

@@ -16,6 +16,7 @@
 //! pushed as [`ProbeEvent`]s so the pod worker re-syncs immediately.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -1616,11 +1617,44 @@ pub enum ProbeState {
     Failure,
 }
 
+/// One container's probe workers (upstream keys workers by pod UID +
+/// container name, `prober_manager.go` `probeKey`; results stay keyed by
+/// container id, as upstream's `results.Manager`).
+#[derive(Debug)]
+struct Workers {
+    pod_uid: String,
+    name: String,
+    handles: Vec<(ProbeKind, JoinHandle<()>)>,
+    revoked: Arc<Revocation>,
+}
+
+/// Publication rights of one generation of a container's probe workers
+/// (one [`ProbeManager::start`]): flipped under the results lock, and read
+/// by the workers under that lock before they store a result or emit an
+/// event ([`Worker::record`]). `JoinHandle::abort` does not end a poll
+/// already running on another thread, so a probe completing concurrently
+/// with a stop must never re-insert its result or report it afterwards.
+#[derive(Debug, Default)]
+struct Revocation {
+    /// Liveness / startup probing stopped for a terminating pod
+    /// ([`ProbeManager::stop_liveness_and_startup`]).
+    halted: AtomicBool,
+    /// Every kind: the workers were removed ([`ProbeManager::stop`]).
+    removed: AtomicBool,
+}
+
+impl Revocation {
+    fn revoked(&self, kind: ProbeKind) -> bool {
+        self.removed.load(Ordering::Relaxed)
+            || (kind != ProbeKind::Readiness && self.halted.load(Ordering::Relaxed))
+    }
+}
+
 /// Probe results + worker registry.
 #[derive(Debug)]
 pub struct ProbeManager {
     results: Arc<Mutex<HashMap<String, ProbeSlots>>>,
-    workers: Mutex<HashMap<String, Vec<JoinHandle<()>>>>,
+    workers: Mutex<HashMap<String, Workers>>,
     events: mpsc::Sender<ProbeEvent>,
 }
 
@@ -1728,6 +1762,7 @@ impl ProbeManager {
         let startup_ready =
             (has_startup && !target.seed_started && container.readiness_probe.is_some())
                 .then(|| Arc::new(Notify::new()));
+        let revoked = Arc::new(Revocation::default());
         let mut slots: ProbeSlots = [None; 3];
         let mut any_probe = false;
         for (kind, p) in &probes {
@@ -1752,44 +1787,153 @@ impl ProbeManager {
                 .insert(target.container_id.clone(), slots);
         }
         let cid = target.container_id.clone();
-        let target = Arc::new(target);
+        let pod_uid = target.pod_uid.clone();
+        let name = target.container_name.as_ref().to_owned();
+        let worker_target = Arc::new(target);
         let mut handles = Vec::new();
         for (kind, p) in probes {
             let Some(p) = p else { continue };
             let timing = ProbeTiming::of(p, kind);
-            let handler = ResolvedHandler::from_probe(&p.probe_handler, container, &target.host);
+            let handler =
+                ResolvedHandler::from_probe(&p.probe_handler, container, &worker_target.host);
             let w = Worker {
                 rt: Arc::clone(rt),
                 results: Arc::clone(&self.results),
                 events: self.events.clone(),
-                target: Arc::clone(&target),
+                target: Arc::clone(&worker_target),
                 kind,
                 timing,
                 handler,
                 has_startup,
                 startup_ready: startup_ready.clone(),
+                revoked: Arc::clone(&revoked),
             };
-            handles.push(tokio::spawn(w.run()));
+            handles.push((kind, tokio::spawn(w.run())));
         }
-        workers.insert(cid, handles);
+        workers.insert(
+            cid,
+            Workers {
+                pod_uid,
+                name,
+                handles,
+                revoked,
+            },
+        );
     }
 
-    /// Stops a container's workers and forgets its results.
-    pub fn stop(&self, container_id: &str) {
-        if let Some(hs) = self
+    /// Upstream `prober_manager.StopLivenessAndStartup`, called by
+    /// `SyncTerminatingPod` before `killPod` (`pkg/kubelet/kubelet.go:2374`):
+    /// the liveness and startup workers of every container of `pod_uid`
+    /// whose name `regular` accepts (upstream: `pod.Spec.Containers`,
+    /// `prober_manager.go:244-258`) stop (`worker.stop()`, quiet: their
+    /// in-flight results are dropped, no further `Unhealthy` events), by
+    /// pod identity — no runtime listing. Stored results are kept: a
+    /// container that never passed its startup probe stays not started,
+    /// so its readiness probe stays gated (upstream readiness checks the
+    /// reported `Started`, `worker.go:335-345`). Readiness keeps probing
+    /// until the container is stopped (`RemovePod` only after `killPod`,
+    /// `kubelet.go:2387`). Idempotent.
+    pub fn stop_liveness_and_startup(&self, pod_uid: &str, regular: impl Fn(&str) -> bool) {
+        let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
+        for w in workers
+            .values_mut()
+            .filter(|w| w.pod_uid == pod_uid && regular(&w.name))
+        {
+            // Under the results lock: a worker finishing a probe right now
+            // either stored its result before, or drops it (`Worker::record`).
+            {
+                let _results = self.results.lock().unwrap_or_else(PoisonError::into_inner);
+                w.revoked.halted.store(true, Ordering::Relaxed);
+            }
+            w.handles.retain(|(kind, h)| {
+                let keep = *kind == ProbeKind::Readiness;
+                if !keep {
+                    h.abort();
+                }
+                keep
+            });
+        }
+    }
+
+    /// Upstream `prober_manager.RemovePod` after `killPod`
+    /// (`pkg/kubelet/kubelet.go:2387`, `prober_manager.go:260-274`): stops
+    /// every remaining worker of `pod_uid` and forgets their results, by pod
+    /// identity, including containers the runtime no longer lists.
+    pub fn remove_pod(&self, pod_uid: &str) {
+        let ids: Vec<String> = self
             .workers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(container_id)
-        {
-            for h in hs {
+            .iter()
+            .filter(|(_, w)| w.pod_uid == pod_uid)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            self.stop(&id);
+        }
+    }
+
+    /// Number of containers of `pod_uid` with registered workers.
+    #[must_use]
+    pub fn pod_workers(&self, pod_uid: &str) -> usize {
+        self.workers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter(|w| w.pod_uid == pod_uid)
+            .count()
+    }
+
+    /// Kinds of `container_id` whose workers are still running.
+    #[must_use]
+    pub fn running_kinds(&self, container_id: &str) -> Vec<ProbeKind> {
+        self.workers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(container_id)
+            .map(|w| w.handles.iter().map(|(k, _)| *k).collect())
+            .unwrap_or_default()
+    }
+
+    /// Stops a container's workers and forgets its results. Their
+    /// publication is revoked under the results lock first (keeping lock
+    /// order `workers` → `results` so a concurrent `start` cannot interleave
+    /// between removing the registration and clearing results): a probe that
+    /// completes after this returns neither stores its result nor emits an
+    /// event (`Worker::record`).
+    pub fn stop(&self, container_id: &str) {
+        let w = {
+            let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
+            let w = workers.remove(container_id);
+            let mut results = self.results.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(w) = &w {
+                w.revoked.removed.store(true, Ordering::Relaxed);
+            }
+            results.remove(container_id);
+            w
+        };
+        if let Some(w) = w {
+            for (_, h) in w.handles {
                 h.abort();
             }
         }
-        self.results
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(container_id);
+    }
+
+    /// Runs `f` with the stored readiness result of `container_id`
+    /// (`Pending` = `false`) while holding the results lock, so it never
+    /// interleaves with [`Self::stop`]: a container whose workers were
+    /// stopped has no result and `f` is not called. Upstream the kubelet
+    /// sync loop forwards readiness updates to `SetContainerReadiness`
+    /// (`kubelet.go:2813-2815`); applying the stored result instead of a
+    /// queued event's means an update queued before a stop is never
+    /// applied after it.
+    pub fn apply_readiness(&self, container_id: &str, f: impl FnOnce(bool)) {
+        let results = self.results.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(&slots) = results.get(container_id) {
+            if let Some(s) = slot_get(slots, ProbeKind::Readiness) {
+                f(s == ProbeState::Success);
+            }
+        }
     }
 
     /// Stops every worker (kubelet shutdown; containers keep running).
@@ -1819,6 +1963,8 @@ struct Worker<R> {
     /// Signalled by the startup worker when its probe succeeds; the
     /// readiness worker then probes without waiting out its period.
     startup_ready: Option<Arc<Notify>>,
+    /// This generation's publication rights.
+    revoked: Arc<Revocation>,
 }
 
 /// After a failed readiness probe, check for a newly listening server
@@ -1857,24 +2003,61 @@ impl<R: PodRuntime> Worker<R> {
             .map(|s| s == ProbeState::Success)
     }
 
-    fn set(&self, v: bool) -> bool {
-        let state = if v {
-            ProbeState::Success
-        } else {
-            ProbeState::Failure
-        };
+    /// Stores `decided` (if any) and reports the probe — one locked step,
+    /// so neither happens once this generation's publication was revoked.
+    /// `None` when revoked; else the current result.
+    /// During accelerated initial readiness, `early` suppresses repeated
+    /// failure events before the regular probe time.
+    fn record(
+        &self,
+        decided: Option<bool>,
+        ok: bool,
+        warning: bool,
+        early: bool,
+        message: &str,
+    ) -> Option<bool> {
         let mut r = self.results.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(slots) = r.get_mut(&self.target.container_id) {
-            let slot = slot_mut(slots, self.kind);
-            let changed = *slot != Some(state);
-            *slot = Some(state);
-            changed
-        } else {
-            let mut slots = [None; 3];
-            *slot_mut(&mut slots, self.kind) = Some(state);
-            r.insert(self.target.container_id.clone(), slots);
-            true
+        if self.revoked.revoked(self.kind) {
+            return None;
         }
+        let transition = decided.is_some_and(|v| {
+            let state = if v {
+                ProbeState::Success
+            } else {
+                ProbeState::Failure
+            };
+            if let Some(slots) = r.get_mut(&self.target.container_id) {
+                let slot = slot_mut(slots, self.kind);
+                let changed = *slot != Some(state);
+                *slot = Some(state);
+                changed
+            } else {
+                let mut slots = [None; 3];
+                *slot_mut(&mut slots, self.kind) = Some(state);
+                r.insert(self.target.container_id.clone(), slots);
+                true
+            }
+        });
+        let current = decided
+            .or_else(|| {
+                r.get(&self.target.container_id)
+                    .and_then(|&slots| slot_get(slots, self.kind))
+                    .map(|s| s == ProbeState::Success)
+            })
+            .unwrap_or(false);
+        if (!ok && !early) || warning || transition {
+            // Upstream `prober.runProbe`: "<Kind> probe warning: …"
+            // (`ProbeWarning`) / "<Kind> probe failed: …" (`Unhealthy`).
+            let msg = if warning {
+                format!("{} probe warning: {message}", self.kind.label())
+            } else if ok || early {
+                String::new()
+            } else {
+                format!("{} probe failed: {message}", self.kind.label())
+            };
+            self.emit(current, transition, msg, warning);
+        }
+        Some(current)
     }
 
     fn emit(&self, result: bool, transition: bool, message: String, warning: bool) {
@@ -1956,20 +2139,10 @@ impl<R: PodRuntime> Worker<R> {
                 } else {
                     None
                 };
-                let transition = decided.is_some_and(|v| self.set(v));
-                let current = decided.or_else(|| self.get(self.kind)).unwrap_or(false);
-                if (!out.ok && !early) || out.warning || transition {
-                    // Upstream `prober.runProbe`: "<Kind> probe warning: …"
-                    // (`ProbeWarning`) / "<Kind> probe failed: …" (`Unhealthy`).
-                    let msg = if out.warning {
-                        format!("{} probe warning: {}", self.kind.label(), out.message)
-                    } else if out.ok || early {
-                        String::new()
-                    } else {
-                        format!("{} probe failed: {}", self.kind.label(), out.message)
-                    };
-                    self.emit(current, transition, msg, out.warning);
-                }
+                let Some(current) = self.record(decided, out.ok, out.warning, early, &out.message)
+                else {
+                    return;
+                };
                 // A succeeded startup probe never runs again; a failed
                 // liveness / startup probe holds until the container restarts.
                 if self.kind == ProbeKind::Startup && current {
@@ -2254,5 +2427,259 @@ mod tests {
         assert_eq!(accepts.load(Ordering::SeqCst), 2);
         drop(cached);
         srv.abort();
+    }
+
+    fn exec_probe(argv: &str, failure_threshold: i32) -> Option<Box<v1::Probe>> {
+        Some(Box::new(v1::Probe {
+            probe_handler: v1::ProbeHandler {
+                exec: Some(Box::new(v1::ExecAction {
+                    command: vec![argv.to_owned()],
+                })),
+                ..v1::ProbeHandler::default()
+            },
+            period_seconds: 1,
+            failure_threshold,
+            ..v1::Probe::default()
+        }))
+    }
+
+    async fn wait_state(m: &ProbeManager, id: &str, kind: ProbeKind, want: ProbeState) {
+        for _ in 0..200 {
+            if m.state(id, kind) == Some(want) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("{kind:?} never reached {want:?}: {:?}", m.state(id, kind));
+    }
+
+    fn target(id: &str, container: &v1::Container) -> ProbeTarget {
+        ProbeTarget {
+            pod_uid: "uid-1".to_owned(),
+            container_id: id.to_owned(),
+            container_name: Arc::from(container.name.as_str()),
+            host: "127.0.0.1".to_owned(),
+            running_for: Duration::ZERO,
+            seed_started: false,
+            seed_ready: false,
+        }
+    }
+
+    /// Fake runtime whose `app` / `side` execs answer per argv[0]: `ready`
+    /// follows `healthy`, `live` and `startup` always fail.
+    fn runtime(healthy: &Arc<AtomicBool>) -> Arc<crate::fake::FakeRuntime> {
+        use crate::fake::{ContainerScript, FakeRuntime};
+        let clock: crate::clock::SharedClock = Arc::new(crate::clock::SystemClock);
+        let rt = Arc::new(FakeRuntime::new(clock));
+        for name in ["app", "side"] {
+            let h = Arc::clone(healthy);
+            rt.script(
+                name,
+                ContainerScript::default().with_exec(move |argv| {
+                    let code = match argv.first().map(String::as_str) {
+                        Some("ready") => i32::from(!h.load(Ordering::SeqCst)),
+                        _ => 1,
+                    };
+                    (Duration::ZERO, code, String::new())
+                }),
+            );
+        }
+        rt
+    }
+
+    /// F-334 r3 (audit F334-R2-6): a probe of a stopped generation that
+    /// completes after [`ProbeManager::stop`] (an abort does not end a poll
+    /// already running on another thread) neither re-inserts its result nor
+    /// emits an event, and the readiness result is no longer applied
+    /// ([`ProbeManager::apply_readiness`]). A newer generation of the same
+    /// container id is unaffected by the old one's revocation.
+    #[tokio::test(start_paused = true)]
+    async fn a_probe_completing_after_its_removal_publishes_nothing() {
+        let healthy = Arc::new(AtomicBool::new(true));
+        let rt = runtime(&healthy);
+        let id = rt.start_container_out_of_band("uid-1", "p", "ns", "app", "busybox");
+        let (tx, mut rx) = mpsc::channel(256);
+        let m = ProbeManager::new(tx);
+        let container = v1::Container {
+            name: "app".to_owned(),
+            readiness_probe: exec_probe("ready", 1),
+            ..v1::Container::default()
+        };
+        m.start(&rt, &container, target(&id, &container));
+        wait_state(&m, &id, ProbeKind::Readiness, ProbeState::Success).await;
+        // A second handle on this generation, standing in for the worker
+        // task that is past its last await when the stop happens.
+        let late = |revoked: Arc<Revocation>| {
+            let probe = *exec_probe("ready", 1).expect("probe");
+            let timing = ProbeTiming::of(&probe, ProbeKind::Readiness);
+            let handler =
+                ResolvedHandler::from_probe(&probe.probe_handler, &container, "127.0.0.1");
+            Worker {
+                rt: Arc::clone(&rt),
+                results: Arc::clone(&m.results),
+                events: m.events.clone(),
+                target: Arc::new(target(&id, &container)),
+                kind: ProbeKind::Readiness,
+                timing,
+                handler,
+                has_startup: false,
+                startup_ready: None,
+                revoked,
+            }
+        };
+        let gen1 = late(Arc::clone(
+            &m.workers
+                .lock()
+                .expect("workers")
+                .get(&id)
+                .expect("registered")
+                .revoked,
+        ));
+        m.stop(&id);
+        while rx.try_recv().is_ok() {}
+        assert_eq!(gen1.record(Some(false), false, false, false, "late"), None);
+        assert_eq!(gen1.record(Some(true), true, false, false, ""), None);
+        assert_eq!(
+            m.state(&id, ProbeKind::Readiness),
+            None,
+            "result re-inserted"
+        );
+        assert!(rx.try_recv().is_err(), "event emitted after removal");
+        let mut applied = None;
+        m.apply_readiness(&id, |r| applied = Some(r));
+        assert_eq!(applied, None, "a removed container's readiness applied");
+
+        // A new generation (restart with the same id) publishes normally.
+        m.start(&rt, &container, target(&id, &container));
+        wait_state(&m, &id, ProbeKind::Readiness, ProbeState::Success).await;
+        assert_eq!(gen1.record(Some(false), false, false, false, "late"), None);
+        assert_eq!(
+            m.state(&id, ProbeKind::Readiness),
+            Some(ProbeState::Success)
+        );
+        m.apply_readiness(&id, |r| applied = Some(r));
+        assert_eq!(applied, Some(true));
+        m.stop(&id);
+    }
+
+    /// F-334 (audit F334-2), upstream `StopLivenessAndStartup`
+    /// (`prober_manager.go:244-258`, `kubelet.go:2374`): stopping a
+    /// terminating pod's liveness / startup workers never synthesizes a
+    /// startup success. A container whose startup probe is still pending
+    /// stays not started and its readiness probe stays gated (upstream
+    /// `worker.go:335-345`), even with a passing readiness handler.
+    #[tokio::test(start_paused = true)]
+    async fn stopping_startup_never_makes_a_pending_container_ready() {
+        let healthy = Arc::new(AtomicBool::new(true));
+        let rt = runtime(&healthy);
+        let id = rt.start_container_out_of_band("uid-1", "p", "ns", "app", "busybox");
+        let (tx, mut rx) = mpsc::channel(256);
+        let m = ProbeManager::new(tx);
+        let container = v1::Container {
+            name: "app".to_owned(),
+            startup_probe: exec_probe("startup", 1000),
+            liveness_probe: exec_probe("live", 1),
+            readiness_probe: exec_probe("ready", 1),
+            ..v1::Container::default()
+        };
+        m.start(&rt, &container, target(&id, &container));
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(m.state(&id, ProbeKind::Startup), Some(ProbeState::Pending));
+
+        m.stop_liveness_and_startup("uid-1", |n| n == "app");
+        assert_eq!(m.running_kinds(&id), vec![ProbeKind::Readiness]);
+        while rx.try_recv().is_ok() {}
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(m.state(&id, ProbeKind::Startup), Some(ProbeState::Pending));
+        assert_eq!(
+            m.state(&id, ProbeKind::Readiness),
+            Some(ProbeState::Pending)
+        );
+        assert!(!m.started(&id, &container));
+        assert!(!m.ready(&id, &container));
+        // Quiet: the stopped workers never report again; readiness is gated.
+        let mut evs = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            evs.push(ev);
+        }
+        assert!(evs.is_empty(), "{evs:?}");
+        assert_eq!(
+            rt.op_names()
+                .iter()
+                .filter(|o| o.contains(" ready"))
+                .count(),
+            0
+        );
+        m.remove_pod("uid-1");
+        assert_eq!(m.pod_workers("uid-1"), 0);
+    }
+
+    /// F-334, upstream `SyncTerminatingPod` (`kubelet.go:2374,2387`): a
+    /// started container of a terminating pod keeps its readiness probe —
+    /// failure and recovery both register — while its liveness probe is
+    /// stopped quietly (a failing liveness handler records nothing).
+    /// `remove_pod` then stops every worker of the pod by identity,
+    /// including one whose container the runtime no longer lists, and leaves
+    /// other pods alone (audit F334-4).
+    #[tokio::test(start_paused = true)]
+    async fn terminating_pods_keep_probing_readiness_only() {
+        let healthy = Arc::new(AtomicBool::new(true));
+        let rt = runtime(&healthy);
+        let id = rt.start_container_out_of_band("uid-1", "p", "ns", "app", "busybox");
+        let (tx, mut rx) = mpsc::channel(256);
+        let m = ProbeManager::new(tx);
+        let container = v1::Container {
+            name: "app".to_owned(),
+            liveness_probe: exec_probe("live", 1000),
+            readiness_probe: exec_probe("ready", 1),
+            ..v1::Container::default()
+        };
+        m.start(&rt, &container, target(&id, &container));
+        // A container the runtime no longer lists, and another pod's.
+        let side = v1::Container {
+            name: "side".to_owned(),
+            readiness_probe: exec_probe("ready", 1),
+            ..v1::Container::default()
+        };
+        m.start(&rt, &side, target("vanished-0", &side));
+        let mut other = target("other-0", &side);
+        other.pod_uid = "uid-2".to_owned();
+        m.start(&rt, &side, other);
+        wait_state(&m, &id, ProbeKind::Readiness, ProbeState::Success).await;
+        assert_eq!(m.pod_workers("uid-1"), 2);
+
+        m.stop_liveness_and_startup("uid-1", |n| n == "app");
+        assert_eq!(m.running_kinds(&id), vec![ProbeKind::Readiness]);
+        assert_eq!(m.state(&id, ProbeKind::Liveness), Some(ProbeState::Success));
+        while rx.try_recv().is_ok() {}
+
+        healthy.store(false, Ordering::SeqCst);
+        wait_state(&m, &id, ProbeKind::Readiness, ProbeState::Failure).await;
+        assert!(!m.ready(&id, &container));
+        let mut evs = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            evs.push(ev);
+        }
+        assert!(
+            evs.iter()
+                .any(|e| e.kind == ProbeKind::Readiness && e.transition && !e.result),
+            "{evs:?}"
+        );
+        assert!(
+            evs.iter().all(|e| e.kind == ProbeKind::Readiness),
+            "{evs:?}"
+        );
+        assert_eq!(m.state(&id, ProbeKind::Liveness), Some(ProbeState::Success));
+        assert_eq!(m.unhealthy(&id), None);
+        healthy.store(true, Ordering::SeqCst);
+        wait_state(&m, &id, ProbeKind::Readiness, ProbeState::Success).await;
+
+        m.remove_pod("uid-1");
+        assert_eq!(m.pod_workers("uid-1"), 0);
+        assert!(!m.is_probing(&id) && !m.is_probing("vanished-0"));
+        assert_eq!(m.state(&id, ProbeKind::Readiness), None);
+        assert_eq!(m.state("vanished-0", ProbeKind::Readiness), None);
+        assert_eq!(m.pod_workers("uid-2"), 1);
+        m.stop_all();
     }
 }

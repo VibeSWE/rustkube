@@ -973,6 +973,11 @@ impl ApiServiceWriteGuard {
             st.writes_in_flight.fetch_sub(1, Ordering::SeqCst);
         }
     }
+
+    /// The write was never submitted (its request deadline passed first).
+    pub(crate) fn settle_unsubmitted(self) {
+        self.disarm_conflict();
+    }
 }
 
 impl Drop for ApiServiceWriteGuard {
@@ -1100,7 +1105,13 @@ impl<S: KvStore> ApiPipeline<S> {
     ) -> ApiResult<Result<rk_store_api::TxnOutcome, rk_store_api::StoreError>> {
         use rk_store_api::{StoreError, TxnOutcome};
         let store = Arc::clone(&self.store);
+        // The task checks the request deadline again where it submits.
+        let submit_by = crate::request_deadline::submit_deadline();
         tokio::spawn(async move {
+            if crate::request_deadline::passed(submit_by) {
+                fence.settle_unsubmitted();
+                return None;
+            }
             let res = store.txn(req).await;
             match &res {
                 Ok(TxnOutcome::Committed { rev, .. }) => fence.commit(*rev),
@@ -1109,10 +1120,11 @@ impl<S: KvStore> ApiPipeline<S> {
                 }
                 Err(_) => drop(fence),
             }
-            res
+            Some(res)
         })
         .await
-        .map_err(|e| ApiError::internal(format!("APIService write task failed: {e}")))
+        .map_err(|e| ApiError::internal(format!("APIService write task failed: {e}")))?
+        .ok_or_else(ApiError::patch_retry_timeout)
     }
 
     /// [`Self::fenced_txn`] of a `batch_txn`.
@@ -1127,17 +1139,24 @@ impl<S: KvStore> ApiPipeline<S> {
         fence: ApiServiceWriteGuard,
     ) -> ApiResult<Result<rk_store_api::BatchTxnResponse, rk_store_api::StoreError>> {
         let store = Arc::clone(&self.store);
+        // The task checks the request deadline again where it submits.
+        let submit_by = crate::request_deadline::submit_deadline();
         tokio::spawn(async move {
+            if crate::request_deadline::passed(submit_by) {
+                fence.settle_unsubmitted();
+                return None;
+            }
             let res = store.batch_txn(req).await;
             match &res {
                 Ok(r) => fence.commit(r.rev),
                 Err(rk_store_api::StoreError::Conflict { .. }) => fence.disarm_conflict(),
                 Err(_) => drop(fence),
             }
-            res
+            Some(res)
         })
         .await
-        .map_err(|e| ApiError::internal(format!("APIService batch write task failed: {e}")))
+        .map_err(|e| ApiError::internal(format!("APIService batch write task failed: {e}")))?
+        .ok_or_else(ApiError::patch_retry_timeout)
     }
 }
 
@@ -2144,6 +2163,7 @@ where
         let Some(st) = &self.aggregation else {
             return Ok(());
         };
+        use rk_client_api::publication::{Operation, Writer, publish as with_publication};
         let data = st.cfg.authentication_data();
         let id = controller_identity();
         let w = WriteOpts::new(&id, false);
@@ -2171,9 +2191,14 @@ where
                     EXTENSION_AUTH_CONFIGMAP.clone_into(&mut cm.metadata.name);
                     EXTENSION_AUTH_NAMESPACE.clone_into(&mut cm.metadata.namespace);
                     cm.data = Some(data.clone());
-                    Box::pin(self.create::<ConfigMap>(EXTENSION_AUTH_NAMESPACE, cm, &w))
-                        .await
-                        .map(drop)
+                    Box::pin(with_publication(
+                        Writer::ExtensionTrust,
+                        Operation::Create,
+                        &cm,
+                        self.create::<ConfigMap>(EXTENSION_AUTH_NAMESPACE, cm.clone(), &w),
+                    ))
+                    .await
+                    .map(drop)
                 }
                 Some(mut cm) => {
                     let next = merged_authentication_data(cm.data.as_ref(), data.clone());
@@ -2181,12 +2206,17 @@ where
                         return Ok(());
                     }
                     cm.data = Some(next);
-                    Box::pin(self.update::<ConfigMap>(
-                        EXTENSION_AUTH_NAMESPACE,
-                        EXTENSION_AUTH_CONFIGMAP,
-                        cm,
-                        UpdateMode::Main,
-                        &w,
+                    Box::pin(with_publication(
+                        Writer::ExtensionTrust,
+                        Operation::Update,
+                        &cm,
+                        self.update::<ConfigMap>(
+                            EXTENSION_AUTH_NAMESPACE,
+                            EXTENSION_AUTH_CONFIGMAP,
+                            cm.clone(),
+                            UpdateMode::Main,
+                            &w,
+                        ),
                     ))
                     .await
                     .map(drop)
@@ -3490,6 +3520,26 @@ mod tests {
                 "detached proposal dropped",
             )))
         }
+
+        async fn detached_batch(
+            &self,
+            req: rk_store_api::BatchTxnRequest,
+            key: bytes::Bytes,
+        ) -> Result<rk_store_api::BatchTxnResponse, rk_store_api::StoreError> {
+            let inner = self.inner.clone();
+            let gate = Arc::clone(&self.detached_txn);
+            let reply = Arc::clone(&self.detached_reply);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            drop(tokio::spawn(async move {
+                pause_if(&gate, &key).await;
+                let out = inner.batch_txn(req).await;
+                pause_if(&reply, &key).await;
+                let _caller_gone = tx.send(out);
+            }));
+            rx.await.unwrap_or(Err(rk_store_api::StoreError::Transient(
+                "detached proposal dropped",
+            )))
+        }
     }
 
     impl KvStore for HookedStore {
@@ -3560,7 +3610,33 @@ mod tests {
             &self,
             req: rk_store_api::BatchTxnRequest,
         ) -> Result<rk_store_api::BatchTxnResponse, rk_store_api::StoreError> {
-            self.inner.batch_txn(req).await
+            let keys: Vec<bytes::Bytes> = req.ops.iter().map(|op| op.key.clone()).collect();
+            if let Some(key) = keys
+                .iter()
+                .find(|key| Self::armed_for(&self.detached_txn, key))
+                .cloned()
+            {
+                return self.detached_batch(req, key).await;
+            }
+            if let Some(key) = keys
+                .iter()
+                .find(|key| Self::armed_for(&self.before_txn, key))
+            {
+                pause_if(&self.before_txn, key).await;
+            }
+            let out = self.inner.batch_txn(req).await;
+            if matches!(out, Err(rk_store_api::StoreError::Conflict { .. })) {
+                self.conflicts.fetch_add(1, Ordering::AcqRel);
+            }
+            if matches!(out, Ok(ref res) if res.mutated) {
+                if let Some(key) = keys
+                    .iter()
+                    .find(|key| Self::armed_for(&self.after_txn, key))
+                {
+                    pause_if(&self.after_txn, key).await;
+                }
+            }
+            out
         }
 
         async fn compact(
@@ -3984,7 +4060,7 @@ mod tests {
         let target = format!("/apis/{GROUP}/v1/apiservices/{name}");
         tokio::spawn(async move {
             let id = controller_identity();
-            p.handle(&RestRequest {
+            Box::pin(p.handle(&RestRequest {
                 method: rk_wire::Method::Delete,
                 target: &target,
                 accept: "application/json",
@@ -3995,7 +4071,7 @@ mod tests {
                 raw_items: false,
                 if_none_match: "",
                 accept_encoding: "",
-            })
+            }))
             .await
         })
     }

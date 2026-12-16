@@ -49,6 +49,8 @@ struct RegistrarState {
     info: PluginInfo,
     get_info_calls: Mutex<usize>,
     status: watch::Sender<Option<RegistrationStatus>>,
+    /// `NotifyRegistrationStatus` calls still to fail, and calls failed.
+    notify_faults: Mutex<(usize, usize)>,
 }
 
 /// Stand-in for stock `node-driver-registrar`.
@@ -67,6 +69,7 @@ impl MockRegistrar {
                 info,
                 get_info_calls: Mutex::new(0),
                 status,
+                notify_faults: Mutex::new((0, 0)),
             }),
         }
     }
@@ -96,6 +99,26 @@ impl MockRegistrar {
         *self
             .state
             .get_info_calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Fails the next `times` `NotifyRegistrationStatus` calls with
+    /// `UNAVAILABLE` (`0` clears; `usize::MAX` fails every call).
+    pub fn fail_notify(&self, times: usize) {
+        self.notify_faults().0 = times;
+    }
+
+    /// Number of `NotifyRegistrationStatus` calls failed by
+    /// [`Self::fail_notify`].
+    #[must_use]
+    pub fn failed_notifies(&self) -> usize {
+        self.notify_faults().1
+    }
+
+    fn notify_faults(&self) -> std::sync::MutexGuard<'_, (usize, usize)> {
+        self.state
+            .notify_faults
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
@@ -136,6 +159,14 @@ impl GrpcHandler for MockRegistrar {
             }
             REGISTRATION_NOTIFY_STATUS => {
                 let status: RegistrationStatus = decode(&request)?;
+                {
+                    let mut faults = self.notify_faults();
+                    if faults.0 > 0 {
+                        faults.0 -= 1;
+                        faults.1 += 1;
+                        return Err(Status::new(Code::Unavailable, "registrar restarting"));
+                    }
+                }
                 self.state.status.send_replace(Some(status));
                 Ok(RegistrationStatusResponse {}.encode_to_vec())
             }
@@ -164,6 +195,16 @@ pub struct MockCsiConfig {
     pub topology: BTreeMap<String, String>,
     /// Node RPC capabilities.
     pub capabilities: Vec<NodeRpcType>,
+    /// Behave like a real driver at the publish target: every successful
+    /// `NodePublishVolume` creates the target directory and (re)mounts it,
+    /// an idempotent one included (its [`MountEvent::Published`] fires
+    /// again, so a mirrored mount table regains a lost mount). Off: an
+    /// idempotent publish fires nothing and no directory is created.
+    pub real_targets: bool,
+    /// Whether `NodePublishVolume` accepts inline ephemeral publishes without
+    /// a prior `NodeStageVolume` (empty `staging_target_path`), independently
+    /// of `csi.storage.k8s.io/ephemeral` in `volume_context` (PR52-A2-06).
+    pub allow_ephemeral: bool,
 }
 
 impl MockCsiConfig {
@@ -181,6 +222,8 @@ impl MockCsiConfig {
                 NodeRpcType::GetVolumeStats,
                 NodeRpcType::ExpandVolume,
             ],
+            real_targets: false,
+            allow_ephemeral: true,
         }
     }
 }
@@ -597,11 +640,12 @@ impl MockCsiDriver {
             Holds(String),
             Applied,
         }
-        let ephemeral = req
-            .volume_context
-            .get("csi.storage.k8s.io/ephemeral")
-            .is_some_and(|v| v == "true");
-        let needs_stage = self.has_cap(NodeRpcType::StageUnstageVolume) && !ephemeral;
+        // Inline ephemeral publishes carry an empty `staging_target_path`
+        // (and omit `csi.storage.k8s.io/ephemeral` when `podInfoOnMount` is
+        // disabled, PR52-A2-06), so staging bypass depends on the driver's
+        // ephemeral capability and empty staging path rather than that key.
+        let needs_stage = self.has_cap(NodeRpcType::StageUnstageVolume)
+            && !(self.inner.config.allow_ephemeral && req.staging_target_path.is_empty());
         let verdict = {
             let mut st = self.lock();
             if needs_stage && st.staged.get(&req.volume_id) != Some(&req.staging_target_path) {
@@ -618,7 +662,17 @@ impl MockCsiDriver {
                 }
             }
         };
+        let real = self.inner.config.real_targets;
+        if real && matches!(verdict, Verdict::Done | Verdict::Applied) {
+            // A real driver creates its target (CSI spec): best effort for
+            // targets this process cannot create.
+            std::fs::create_dir_all(&req.target_path).ok();
+        }
         match verdict {
+            Verdict::Done if real => Ok(Some(MountEvent::Published {
+                volume_id: req.volume_id.clone(),
+                path: req.target_path.clone(),
+            })),
             Verdict::Done => Ok(None),
             Verdict::NotStaged => Err(Status::new(
                 Code::FailedPrecondition,

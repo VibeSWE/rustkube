@@ -3,6 +3,7 @@
 
 use std::fmt;
 
+use rk_api_meta::validation::BadValue;
 use rk_api_meta::{Status, StatusCause};
 
 /// Categorizes errors returned when compiling an OpenAPI v3 structural schema or JSONPath.
@@ -265,6 +266,11 @@ pub struct ValidationError {
     pub field: String,
     /// Human-readable error detail.
     pub detail: String,
+    /// The rejected value, when the error carries one as upstream's
+    /// `field.Error.BadValue` (the kube-openapi errors of
+    /// [`crate::CompiledSchema::validate_openapi_value`]); otherwise
+    /// [`BadValue::Omitted`] and any value is part of `detail`.
+    pub bad_value: BadValue,
 }
 
 impl ValidationError {
@@ -325,6 +331,11 @@ impl ErrorList {
         self.errors.iter()
     }
 
+    /// Iterates mutably over collected validation errors.
+    pub(crate) fn iter_mut(&mut self) -> std::slice::IterMut<'_, ValidationError> {
+        self.errors.iter_mut()
+    }
+
     /// Appends a validation error.
     pub fn push(&mut self, err: ValidationError) {
         self.errors.push(err);
@@ -341,6 +352,23 @@ impl ErrorList {
             kind,
             field: field.into(),
             detail: detail.into(),
+            bad_value: BadValue::Omitted,
+        });
+    }
+
+    /// Appends a validation error that carries its rejected value.
+    pub fn push_with_value(
+        &mut self,
+        kind: ValidationErrorKind,
+        field: impl Into<String>,
+        bad_value: BadValue,
+        detail: impl Into<String>,
+    ) {
+        self.errors.push(ValidationError {
+            kind,
+            field: field.into(),
+            detail: detail.into(),
+            bad_value,
         });
     }
 

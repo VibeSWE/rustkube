@@ -578,6 +578,33 @@ fn verify_canary_envelope(envelope: &[u8], enc: &EncryptionConfig) -> Result<(),
     Ok(())
 }
 
+/// RC16FA-05: the single-node counterpart of the HA voter admission. When a
+/// standalone store carries the durable [`KEY_SECRETS_ENCRYPTION_MARKER`]
+/// (written by `rustkube migrate import-snapshot`, or carried by a store that
+/// was once an HA voter), this server's Secrets encryption configuration
+/// must match it exactly ([`verify_encryption_marker`]): an imported KMS
+/// store started without KMS, or with another key, and an imported
+/// plaintext store started with KMS, are refused before anything is served
+/// (they would serve undecryptable Secrets or mix formats). A store without
+/// the marker is unchanged.
+///
+/// # Errors
+/// [`crate::ErrorKind::Config`] describing the drift.
+pub fn verify_single_encryption_marker(
+    store: &RaftStore,
+    encryption: Option<&EncryptionConfig>,
+) -> Result<(), ServerError> {
+    let stored = store
+        .mvcc()
+        .snapshot()
+        .get(KEY_SECRETS_ENCRYPTION_MARKER)
+        .map(|e| e.value.clone());
+    match stored {
+        Some(v) => verify_encryption_marker(&v, encryption),
+        None => Ok(()),
+    }
+}
+
 /// Explicit, coordinated KMS key rotation step (see
 /// [`verify_encryption_marker`]): compare-and-swaps the durable
 /// [`KEY_SECRETS_ENCRYPTION_MARKER`] from the current canary (which `enc` must
@@ -776,7 +803,7 @@ where
     }
 }
 
-/// Outcome of one [`check_or_init_encryption_marker`] attempt.
+/// Outcome of one [`check_ha_encryption_marker`] attempt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum EncryptionMarkerCheck {
     /// The durable marker exists and matches this voter's configuration.
@@ -790,6 +817,17 @@ pub(crate) enum EncryptionMarkerCheck {
     Raced,
 }
 
+pub(crate) const BASELINE_KEY: &str = "/registry/rustkube.internal/import-baseline-complete";
+pub(crate) const EMPTY_BASELINE: &str = "rustkube.io/import-baseline/v2/0";
+
+#[cfg(test)]
+async fn check_or_init_encryption_marker(
+    store: &ServerStore,
+    may_create: bool,
+) -> Result<EncryptionMarkerCheck, ServerError> {
+    check_ha_encryption_marker(store, may_create, false).await
+}
+
 /// Reads (linearizably) and verifies [`KEY_SECRETS_ENCRYPTION_MARKER`] on the
 /// RAW replicated store; when absent and `may_create` (this voter is the Raft
 /// leader), creates it from this voter's configuration via compare-and-create
@@ -798,14 +836,16 @@ pub(crate) enum EncryptionMarkerCheck {
 ///
 /// # Errors
 /// [`ServerError`] (fatal, fail closed) when the durable marker does not match.
-pub(crate) async fn check_or_init_encryption_marker(
+pub(crate) async fn check_ha_encryption_marker(
     store: &ServerStore,
     may_create: bool,
+    unseeded: bool,
 ) -> Result<EncryptionMarkerCheck, ServerError> {
     let prefix = rk_crypto_kms::DEFAULT_SECRETS_PREFIX.as_bytes();
     check_or_init_encryption_marker_with(
         store,
         may_create,
+        unseeded,
         MARKER_RPC_TIMEOUT,
         |start, at| async move {
             Box::pin(store.raw_list_page(prefix, start.as_deref(), SECRETS_SCAN_PAGE, at)).await
@@ -814,11 +854,12 @@ pub(crate) async fn check_or_init_encryption_marker(
     .await
 }
 
-/// [`check_or_init_encryption_marker`] with an explicit per-call timeout and
+/// [`check_ha_encryption_marker`] with an explicit per-call timeout and
 /// Secret page source (`list`, see [`audit_secret_pages`]).
 pub(crate) async fn check_or_init_encryption_marker_with<F, Fut>(
     store: &ServerStore,
     may_create: bool,
+    unseeded: bool,
     rpc_timeout: Duration,
     list: F,
 ) -> Result<EncryptionMarkerCheck, ServerError>
@@ -827,7 +868,7 @@ where
     Fut: Future<Output = Result<ListPage, StoreError>>,
 {
     let enc = store.encryption_config();
-    let Ok(Ok(_rev)) = tokio::time::timeout(rpc_timeout, store.read_index()).await else {
+    let Ok(Ok(barrier)) = tokio::time::timeout(rpc_timeout, store.read_index()).await else {
         return Ok(EncryptionMarkerCheck::Pending);
     };
     let Ok(Ok((entry, _))) = tokio::time::timeout(
@@ -869,11 +910,36 @@ where
     // Compare-and-create, head-fenced on the audit snapshot: if ANY write (a
     // Secret from a not-yet-upgraded peer included) landed after the scan, the
     // create aborts with zero mutations and the next attempt re-audits.
-    let req = BatchTxnRequest::new(vec![
+    let mut ops = vec![
         rk_store_api::BatchOp::put(KEY_SECRETS_ENCRYPTION_MARKER, value)
             .with_expect(rk_store_api::ExpectRev::Absent),
-    ])
-    .with_expect_head(scan_rev);
+    ];
+    // A quorum read waits for the current term's committed state to apply.
+    // Every MVCC write (including deleting the last key) advances the head
+    // beyond INITIAL. Never infer first boot from this voter or Secrets alone.
+    if unseeded && barrier == Revision::INITIAL && scan_rev == barrier {
+        let Ok(Ok(all)) = tokio::time::timeout(
+            rpc_timeout,
+            Box::pin(store.raw_list_page(b"", None, 1, None)),
+        )
+        .await
+        else {
+            return Ok(EncryptionMarkerCheck::Pending);
+        };
+        if all.rev != scan_rev {
+            return Ok(EncryptionMarkerCheck::Raced);
+        }
+        if all.entries.is_empty()
+            && all.continue_after.is_none()
+            && all.remaining_item_count.unwrap_or(0) == 0
+        {
+            ops.push(
+                rk_store_api::BatchOp::put(BASELINE_KEY, EMPTY_BASELINE)
+                    .with_expect(rk_store_api::ExpectRev::Absent),
+            );
+        }
+    }
+    let req = BatchTxnRequest::new(ops).with_expect_head(scan_rev);
     match tokio::time::timeout(rpc_timeout, Box::pin(store.raw_batch_txn(req))).await {
         Ok(Ok(_)) => Ok(EncryptionMarkerCheck::Verified),
         // Lost the race (marker created by a peer, or the head moved) or an
@@ -1849,6 +1915,132 @@ pub(crate) mod tests {
         store
     }
 
+    #[tokio::test]
+    async fn first_cluster_history_is_atomic_and_never_inferred_on_upgrade() {
+        let store = ServerStore::single(mem_raft(), None);
+        assert_eq!(
+            check_ha_encryption_marker(&store, false, true)
+                .await
+                .unwrap(),
+            EncryptionMarkerCheck::Pending
+        );
+        assert!(marker_absent(&store).await);
+        for leader in [true, false, true] {
+            assert_eq!(
+                check_ha_encryption_marker(&store, leader, true)
+                    .await
+                    .unwrap(),
+                EncryptionMarkerCheck::Verified
+            );
+            let baseline = store
+                .raw_get(BASELINE_KEY.as_bytes(), None)
+                .await
+                .unwrap()
+                .0
+                .unwrap();
+            let (marker, head) = store
+                .raw_get(KEY_SECRETS_ENCRYPTION_MARKER, None)
+                .await
+                .unwrap();
+            assert_eq!(baseline.value.as_ref(), EMPTY_BASELINE.as_bytes());
+            assert_eq!(baseline.mod_rev, marker.unwrap().mod_rev);
+            assert_eq!(baseline.mod_rev, head);
+            assert_eq!(head.get(), rk_store_api::INITIAL_REVISION + 1);
+        }
+        // A missing old baseline, an empty seed, a v1 seed and a populated v2
+        // seed must survive first admission and a later unseeded voter.
+        for history in [
+            None,
+            Some("rustkube.io/import-baseline/v1"),
+            Some("rustkube.io/import-baseline/v2/1"),
+        ] {
+            let seeded = ServerStore::single(mem_raft(), None);
+            if let Some(value) = history {
+                seeded.txn(TxnRequest::create("/registry/rustkube.internal/import-baseline/configmaps/default/kube-root-ca.crt", "original")).await.unwrap();
+                seeded
+                    .txn(TxnRequest::create(BASELINE_KEY, value))
+                    .await
+                    .unwrap();
+            }
+            let before = seeded
+                .raw_get(BASELINE_KEY.as_bytes(), None)
+                .await
+                .unwrap()
+                .0;
+            for unseeded in [false, true] {
+                assert_eq!(
+                    check_ha_encryption_marker(&seeded, true, unseeded)
+                        .await
+                        .unwrap(),
+                    EncryptionMarkerCheck::Verified
+                );
+                assert_eq!(
+                    seeded
+                        .raw_get(BASELINE_KEY.as_bytes(), None)
+                        .await
+                        .unwrap()
+                        .0,
+                    before
+                );
+            }
+        }
+        let emptied = ServerStore::single(mem_raft(), None);
+        emptied
+            .txn(TxnRequest::create("prior", "data"))
+            .await
+            .unwrap();
+        emptied
+            .txn(TxnRequest::delete("prior", None))
+            .await
+            .unwrap();
+        assert!(emptied.read_index().await.unwrap().get() > rk_store_api::INITIAL_REVISION);
+        assert_eq!(
+            check_ha_encryption_marker(&emptied, true, true)
+                .await
+                .unwrap(),
+            EncryptionMarkerCheck::Verified
+        );
+        assert!(
+            emptied
+                .raw_get(BASELINE_KEY.as_bytes(), None)
+                .await
+                .unwrap()
+                .0
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn first_cluster_lost_head_rechecks_without_backfilling() {
+        let store = ServerStore::single(mem_raft(), None);
+        let race = |_, _| async {
+            let page = store.raw_list_page(b"", None, 1, None).await?;
+            store.txn(TxnRequest::create("winner", "data")).await?;
+            Ok(page)
+        };
+        assert_eq!(
+            check_or_init_encryption_marker_with(&store, true, true, MARKER_RPC_TIMEOUT, race)
+                .await
+                .unwrap(),
+            EncryptionMarkerCheck::Raced
+        );
+        assert!(marker_absent(&store).await);
+        assert_eq!(
+            check_ha_encryption_marker(&store, true, true)
+                .await
+                .unwrap(),
+            EncryptionMarkerCheck::Verified
+        );
+        assert!(
+            store
+                .raw_get(BASELINE_KEY.as_bytes(), None)
+                .await
+                .unwrap()
+                .0
+                .is_none()
+        );
+    }
+
     #[test]
     fn encryption_marker_detects_every_kms_drift() {
         let dir = tempfile::tempdir().unwrap();
@@ -2238,7 +2430,7 @@ pub(crate) mod tests {
         pages.store(0, std::sync::atomic::Ordering::Relaxed);
         let started = std::time::Instant::now();
         assert_eq!(
-            check_or_init_encryption_marker_with(&upgraded, true, RPC_TIMEOUT, &slow)
+            check_or_init_encryption_marker_with(&upgraded, true, true, RPC_TIMEOUT, &slow)
                 .await
                 .unwrap(),
             EncryptionMarkerCheck::Verified

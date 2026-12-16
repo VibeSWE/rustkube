@@ -3,9 +3,10 @@
 //!
 //! | Journal state | Mounted? | Global stage | Pod publication |
 //! | :--- | :--- | :--- | :--- |
-//! | `complete` | yes | `Staged` | `Published` |
+//! | `complete` | yes | `Staged` | `Publishing`, *recovered*: `NodePublishVolume` runs again (idempotent; the driver verifies the target is still its publication of this volume) with current secrets / publish context before `Published`; never an ownership walk, the journal stays `complete`, a failure keeps the mount |
 //! | `complete` | no | `Staging` (reboot: re-stage) | `Publishing` (reboot: re-publish) |
 //! | `pending` | yes | `Staged` (mountinfo proves it) | `Publishing` (local `fsGroup` + journal finalization still due) **and an unresolved hold** until it is `Published` or unmounted |
+//! | foreign format (no current `rkFormat`: an rc16 .. r9 record or an upstream-format file) | any | **held** (reported in use, never staged, unstaged or removed; operator hint) | **held** likewise (its live mount also stays an unresolved hold) |
 //! | `pending` | no | `Staging` | `Publishing` |
 //! | `tearingDown` | any | `Unstaging` | `Unpublishing` (a live mount is **also an unresolved hold**) |
 //! | missing / corrupt | yes (pod: at the target, the volume dir itself, or beneath it) | leaked, untouched | leaked, untouched, **and an unresolved hold** |
@@ -50,7 +51,7 @@
 //! world has been populated (`VolumeManager::mark_desired_state_populated`),
 //! so a restarting kubelet never unmounts volumes of still-running pods.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -76,7 +77,8 @@ pub struct ReconstructionReport {
     pub staged: usize,
     /// Global CSI stages with uncertain outcome (`Staging` / `Unstaging`).
     pub uncertain_stages: usize,
-    /// Pod publications confirmed (`Published`).
+    /// Pod publications whose `complete` journal is backed by a live
+    /// mount (*recovered*: re-published before they count as mounted).
     pub published: usize,
     /// Pod publications with uncertain outcome (including journals whose
     /// mount is gone, and mounts whose local setup is unfinished).
@@ -104,6 +106,44 @@ pub struct ReconstructionReport {
     /// Non-fatal problems (corrupt journals, unreadable dirs, unrecognized
     /// layouts left in place).
     pub errors: Vec<String>,
+    /// Every PV-backed CSI volume found (stages and publications) with the
+    /// PV names its journals record and the pods holding it, so a caller
+    /// can reserve each recovered identity before accepting new work.
+    pub volumes: Vec<RecoveredVolume>,
+    /// Mounted global stage directories (`<driver>/<sha256(handle)>`) with
+    /// no global journal (rc17 audit2 RC16FC-05-D-journal): unresolved.
+    /// `NodeUnstageVolume` needs the volume handle, which only a later
+    /// registration of the same driver and handle hash can prove; until
+    /// then the stage is held and reserved by that hash.
+    pub unrecorded_stages: Vec<PathBuf>,
+    /// Record directories with a foreign format (rc17 audit2 r10 (E)):
+    /// their volumes are held, never published, unstaged or removed.
+    pub foreign_records: Vec<PathBuf>,
+}
+
+/// A recovered, non-ephemeral CSI volume ([`ReconstructionReport::volumes`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecoveredVolume {
+    /// Driver.
+    pub driver: String,
+    /// Volume handle.
+    pub volume_handle: String,
+    /// PV names (`specVolumeName`) recorded by its journals.
+    pub pv_names: BTreeSet<String>,
+    /// PV UIDs (`rkPvUID`) recorded by its journals (when present on disk).
+    pub pv_uids: BTreeSet<String>,
+    /// Provisional PV UIDs (`rkPendingPvUID`) recorded on a legacy global stage
+    /// while an active hold deferred promotion to `rkPvUID`.
+    pub pending_pv_uids: BTreeSet<String>,
+    /// Some journal recorded no PV name (written before it was recorded):
+    /// the PV behind it is not known from disk.
+    pub unnamed: bool,
+    /// Pods whose journal recorded no PV name (unknown-PV holders).
+    pub unnamed_pods: BTreeSet<PodUid>,
+    /// Whether a global stage journal recorded no PV name.
+    pub unnamed_stage: bool,
+    /// Pods with a publication of it or a pin on its stage.
+    pub pods: BTreeSet<PodUid>,
 }
 
 /// Subdirectory names of `dir` (`Ok(empty)` if `dir` does not exist).
@@ -166,9 +206,82 @@ struct Ctx<'a> {
     /// Re-scan only: unmounted, journal-less pod CSI volume directories
     /// (see [`Rescan::orphans`]).
     orphans: Vec<(PodUid, String)>,
+    mounted_gaps: Vec<PathBuf>,
+    globals: Vec<(String, String)>,
+    /// Recovered identities by `(driver, handle)`.
+    volumes: BTreeMap<(String, String), RecoveredVolume>,
+    /// Volumes with at least one conflicting pod journal during this scan.
+    conflicting_volumes: BTreeSet<(String, String)>,
+}
+
+fn conflicting_pod_record(j: &VolData, pod: &PodUid, name: &str, ephemeral: bool) -> bool {
+    !j.pending_pv_uid.is_empty()
+        || (!j.pod_uid.is_empty() && j.pod_uid != pod.as_str())
+        || (!j.spec_vol_id.is_empty() && j.spec_vol_id != name)
+        || (!ephemeral
+            && !j.volume_lifecycle_mode.is_empty()
+            && j.volume_lifecycle_mode != "Persistent")
+        || (ephemeral
+            && (!j.pv_name.is_empty()
+                || !j.pv_uid.is_empty()
+                || j.volume_handle != crate::types::inline_handle(pod, name)))
+        || j.driver_name.is_empty()
+        || j.volume_handle.is_empty()
+}
+
+fn capture_root(path: &Path, report: &mut ReconstructionReport) -> Option<crate::observe::Root> {
+    crate::observe::capture(path)
+        .map_err(|e| {
+            report
+                .errors
+                .push(format!("{}: root capture failed: {e}", path.display()));
+        })
+        .ok()
 }
 
 impl Ctx<'_> {
+    fn record_volume(
+        &mut self,
+        j: &VolData,
+        pods: impl IntoIterator<Item = PodUid>,
+        is_stage: bool,
+    ) {
+        let pods: Vec<PodUid> = pods.into_iter().collect();
+        let v = self
+            .volumes
+            .entry((j.driver_name.clone(), j.volume_handle.clone()))
+            .or_insert_with(|| RecoveredVolume {
+                driver: j.driver_name.clone(),
+                volume_handle: j.volume_handle.clone(),
+                ..RecoveredVolume::default()
+            });
+        if j.pv_name.is_empty() {
+            v.unnamed = true;
+            if is_stage {
+                v.unnamed_stage = true;
+            }
+            v.unnamed_pods.extend(pods.iter().cloned());
+        } else {
+            v.pv_names.insert(j.pv_name.clone());
+        }
+        if !j.pv_uid.is_empty() {
+            v.pv_uids.insert(j.pv_uid.clone());
+        }
+        if !j.pending_pv_uid.is_empty() {
+            if !is_stage
+                || j.pv_name.is_empty()
+                || (!j.pv_uid.is_empty() && j.pv_uid != j.pending_pv_uid)
+            {
+                self.conflicting_volumes
+                    .insert((j.driver_name.clone(), j.volume_handle.clone()));
+            }
+            if j.pv_uid.is_empty() || j.pv_uid != j.pending_pv_uid {
+                v.pending_pv_uids.insert(j.pending_pv_uid.clone());
+            }
+        }
+        v.pods.extend(pods);
+    }
+
     fn remove_stale(&mut self, rel_parent: &str, name: &str, abs: PathBuf) {
         match crate::fsops::cleanup_dir(self.root, self.paths, self.mounts, rel_parent, name) {
             Ok(()) => self.report.removed_stale_dirs.push(abs),
@@ -247,12 +360,62 @@ impl Ctx<'_> {
     fn scan_global(&mut self, driver: &str, hash: &str, dir: PathBuf) {
         let staging = dir.join(CSI_GLOBAL_MOUNT_DIR);
         let mounted = self.mounts.is_mount_point(&staging);
-        match VolData::load(&dir) {
-            Ok(Some(j))
-                if j.driver_name == driver && sha256_hex(j.volume_handle.as_bytes()) == hash =>
-            {
+        let loaded = match VolData::load_classified(&dir) {
+            Ok(Ok(Some(j))) if !j.is_current() => Err(j),
+            Ok(Ok(j)) => Ok(j),
+            Ok(Err(corrupt)) => return self.report.errors.push(corrupt),
+            Err(e) => return self.report.errors.push(format!("{}: {e}", dir.display())),
+        };
+        let matches =
+            |j: &VolData| j.driver_name == driver && sha256_hex(j.volume_handle.as_bytes()) == hash;
+        match loaded {
+            Err(j) if matches(&j) => self.hold_foreign(&j, &dir, mounted),
+            Ok(Some(j)) if matches(&j) => {
                 let key = UniqueVolumeName::csi(&j.driver_name, &j.volume_handle);
-                let global = global_state(j.state, mounted);
+                // Stage owners are never read from the record (rc17 audit2
+                // r8 S1): the pod journals scanned next attribute it.
+                self.record_volume(&j, [], true);
+                // A record that proves a mount, or a mount observed there
+                // now, makes the requirement sticky in actor state.
+                let proven = j.mount_required() || mounted;
+                let pv = j.pv_name.clone();
+                let pv_uid = j.pv_uid.clone();
+                let pending_pv_uid = j.pending_pv_uid.clone();
+                let malformed_pending = !pending_pv_uid.is_empty()
+                    && (pv.is_empty() || (!pv_uid.is_empty() && pv_uid != pending_pv_uid));
+                let mut global = global_state(j.state, mounted);
+                if j.state == JournalState::Pending
+                    && j.mount_required()
+                    && j.stage_generation.is_none()
+                {
+                    global = GlobalMountState::Staging;
+                }
+                let mut root = None;
+                let mut foreign_root = None;
+                if global == GlobalMountState::Staged
+                    || (global == GlobalMountState::Unstaging
+                        && mounted
+                        && j.stage_generation.is_some())
+                {
+                    root = capture_root(&staging, &mut self.report);
+                    // rc17 audit2 r8 S3: another root than the recorded
+                    // generation is a lost stage (staged again first, never
+                    // trusted as the old one). r10 (E), RC16FC-05-R9-11: so
+                    // is a mount where the completed stage recorded none.
+                    // Its root is kept as rejected evidence: a re-stage that
+                    // finds that same mount there is held, never adopted.
+                    let moved = match (&j.stage_generation, &root) {
+                        (Some(g), Some(r)) => r.generation() != *g,
+                        (None, Some(_)) => j.state == JournalState::Complete && !j.mount_required(),
+                        _ => false,
+                    };
+                    if moved {
+                        foreign_root = root.take().map(|r| r.generation());
+                        if global == GlobalMountState::Staged {
+                            global = GlobalMountState::Staging;
+                        }
+                    }
+                }
                 if global == GlobalMountState::Staged {
                     self.report.staged += 1;
                 } else {
@@ -270,21 +433,145 @@ impl Ctx<'_> {
                 v.global = global;
                 v.stage_required = Some(true);
                 v.reconstructed = true;
-                v.consumers
-                    .extend(j.consumers.into_iter().filter_map(|c| PodUid::new(c).ok()));
+                v.stage_dispatched = true;
+                v.mount_proven = proven;
+                v.stage_pv = pv;
+                if malformed_pending {
+                    self.conflicting_volumes.insert((
+                        v.csi
+                            .as_ref()
+                            .map_or_else(String::new, |c| c.driver.clone()),
+                        v.csi
+                            .as_ref()
+                            .map_or_else(String::new, |c| c.volume_handle.clone()),
+                    ));
+                    v.stage_uid_conflict = true;
+                    v.stage_pv_uid_durable = !pv_uid.is_empty();
+                    v.stage_pv_uid = pv_uid;
+                } else if !pv_uid.is_empty() {
+                    v.stage_pv_uid_durable = true;
+                    v.stage_pv_uid = pv_uid;
+                } else if !pending_pv_uid.is_empty() {
+                    v.stage_pv_uid_durable = false;
+                    v.stage_pv_uid = pending_pv_uid;
+                } else {
+                    v.stage_pv_uid_durable = false;
+                    v.stage_pv_uid = String::new();
+                }
+                v.foreign_root = foreign_root;
+                if global == GlobalMountState::Staged || root.is_some() {
+                    // A `Staged` stage is a live mount point of its recorded
+                    // generation: trusted, and its root recorded for every
+                    // later observation.
+                    v.stage_mounted = Some(true);
+                    v.stage_root = root;
+                }
                 self.accounted.insert(staging);
             }
-            Ok(Some(_)) => self.report.errors.push(format!(
+            Ok(Some(_)) | Err(_) => self.report.errors.push(format!(
                 "{}: journal does not match its directory; left untouched",
                 dir.display()
             )),
-            Ok(None) if mounted => {}
+            // Held, reserved and reported once, as unrecorded (never also as
+            // a leaked mount): a pod journal referencing it, or a later
+            // registration, adopts it (rc17 audit2 r8 S1).
+            Ok(None) if mounted => {
+                self.report.unrecorded_stages.push(dir);
+                self.accounted.insert(staging);
+            }
+            Ok(None) if self.rescan => self.globals.push((driver.to_owned(), hash.to_owned())),
             Ok(None) => {
                 let rel = self.paths.rel_csi_driver_dir(driver);
                 self.remove_if_manager_owned(&rel, hash, dir, CSI_GLOBAL_MOUNT_DIR);
             }
-            Err(e) => self.report.errors.push(e.to_string()),
         }
+    }
+
+    /// A global record with a foreign format (rc17 audit2 r10 (E)): its
+    /// volume is held (reported in use; never staged, published, unstaged
+    /// or removed) with an operator hint, and nothing is promoted from it.
+    fn hold_foreign(&mut self, j: &VolData, dir: &Path, mounted: bool) {
+        let key = UniqueVolumeName::csi(&j.driver_name, &j.volume_handle);
+        self.record_volume(j, [], true);
+        self.report.uncertain_stages += 1;
+        let v = self.asw.entry(
+            &key,
+            VolumePlugin::Csi,
+            Some(CsiIdentity {
+                driver: j.driver_name.clone(),
+                volume_handle: j.volume_handle.clone(),
+                ephemeral: false,
+            }),
+        );
+        v.global = if mounted {
+            GlobalMountState::Staged
+        } else {
+            GlobalMountState::Staging
+        };
+        v.stage_required = Some(true);
+        v.reconstructed = true;
+        v.stage_dispatched = true;
+        v.foreign = Some(crate::journal::foreign_record(dir, j.format).to_string());
+        v.last_error.clone_from(&v.foreign);
+        self.report.foreign_records.push(dir.to_path_buf());
+        self.accounted.insert(dir.join(CSI_GLOBAL_MOUNT_DIR));
+    }
+
+    /// A pod journal with a foreign format (rc17 audit2 r10 (E)): its
+    /// volume is held whole; its live mount stays unattributed (an
+    /// unresolved hold).
+    fn hold_foreign_publication(
+        &mut self,
+        j: &VolData,
+        pod: &PodUid,
+        name: &str,
+        dir: PathBuf,
+        mounted: bool,
+    ) {
+        let key = if j.volume_lifecycle_mode == "Ephemeral" {
+            UniqueVolumeName::pod_scoped(VolumePlugin::Csi, pod, name)
+        } else {
+            UniqueVolumeName::csi(&j.driver_name, &j.volume_handle)
+        };
+        let v = self.asw.entry(
+            &key,
+            VolumePlugin::Csi,
+            Some(CsiIdentity {
+                driver: j.driver_name.clone(),
+                volume_handle: j.volume_handle.clone(),
+                ephemeral: j.volume_lifecycle_mode == "Ephemeral",
+            }),
+        );
+        if v.global == GlobalMountState::NotStaged && !j.staging_path.is_empty() {
+            v.global = GlobalMountState::Staging;
+            v.stage_required = Some(true);
+            v.stage_dispatched = true;
+        }
+        v.reconstructed = true;
+        v.foreign = Some(crate::journal::foreign_record(&dir, j.format).to_string());
+        v.last_error.clone_from(&v.foreign);
+        v.adopt(
+            pod.clone(),
+            ActualPodMount {
+                journal_pv: Some(j.pv_name.clone()),
+                journal_pv_uid: Some(j.pv_uid.clone()),
+                dir_name: name.to_owned(),
+                spec_name: name.to_owned(),
+                state: pod_state(j.state, mounted),
+                applied: None,
+                applied_payload_digest: None,
+                reconstructed: true,
+                recovered: false,
+                remount: false,
+                root: None,
+                lost: false,
+                refreshing: false,
+                undispatched: false,
+                completed_once: true,
+            },
+        );
+        self.report.uncertain_publications += 1;
+        self.report.foreign_records.push(dir);
     }
 
     fn scan_pod_csi(&mut self, pod: &PodUid, name: &str) {
@@ -303,19 +590,54 @@ impl Ctx<'_> {
             Err(e) => return self.unreadable_pod_dir(dir, &e),
         };
         match loaded {
+            // rc17 audit2 r10 (E): a foreign pod journal holds its volume;
+            // its live mount stays unattributed (an unresolved hold).
+            Ok(Some(j)) if !j.is_current() => {
+                self.hold_foreign_publication(&j, pod, name, dir, mounted);
+            }
             Ok(Some(j)) => {
                 let ephemeral = j.volume_lifecycle_mode == "Ephemeral";
+                if !ephemeral {
+                    self.record_volume(&j, [pod.clone()], false);
+                }
                 let key = if ephemeral {
                     UniqueVolumeName::pod_scoped(VolumePlugin::Csi, pod, name)
                 } else {
                     UniqueVolumeName::csi(&j.driver_name, &j.volume_handle)
                 };
-                let state = pod_state(j.state, mounted);
-                if state == PodMountState::Published {
+                // Upstream reconstructs every mounted volume as uncertain and
+                // runs `SetUp` again: a live `complete` publication is
+                // re-published (and re-verified by its driver) before it
+                // counts as `Published`, without any ownership change.
+                let conflict = conflicting_pod_record(&j, pod, name, ephemeral);
+                if conflict {
+                    if !ephemeral {
+                        self.conflicting_volumes
+                            .insert((j.driver_name.clone(), j.volume_handle.clone()));
+                    }
+                    self.report.errors.push(format!(
+                        "{}: conflicting pod journal identity",
+                        dir.display()
+                    ));
+                }
+                let recovered =
+                    !conflict && pod_state(j.state, mounted) == PodMountState::Published;
+                // A live target reconstruction trusts: its root is recorded
+                // for the republish's observation and later handoffs.
+                let root = recovered
+                    .then(|| capture_root(&target, &mut self.report))
+                    .flatten();
+                let state = if recovered {
                     self.report.published += 1;
+                    PodMountState::Publishing
                 } else {
                     self.report.uncertain_publications += 1;
-                }
+                    if conflict {
+                        PodMountState::Publishing
+                    } else {
+                        pod_state(j.state, mounted)
+                    }
+                };
                 let alias = if !j.alias.is_empty() {
                     j.alias.clone()
                 } else if !j.spec_vol_id.is_empty() {
@@ -328,47 +650,69 @@ impl Ctx<'_> {
                     VolumePlugin::Csi,
                     Some(CsiIdentity {
                         driver: j.driver_name.clone(),
-                        volume_handle: j.volume_handle.clone(),
+                        // The path determines an inline identity even when
+                        // a deleted pod cannot run setup to repair it.
+                        volume_handle: if ephemeral {
+                            crate::types::inline_handle(pod, name)
+                        } else {
+                            j.volume_handle.clone()
+                        },
                         ephemeral,
                     }),
                 );
                 if v.stage_required.is_none() {
                     v.stage_required = Some(!j.staging_path.is_empty());
                 }
-                // A publication through a global stage pins that stage even
-                // when the global journal predates `rkConsumers` (or lost the
-                // entry): the pod is a consumer until the unstage succeeds.
-                if !ephemeral
-                    && !j.staging_path.is_empty()
-                    && (self.rescan || v.global != GlobalMountState::NotStaged)
-                {
-                    v.consumers.insert(pod.clone());
+                if !ephemeral && conflict {
+                    v.stage_uid_conflict = true;
+                }
+                if !ephemeral && !j.staging_path.is_empty() {
+                    self.adopt_unrecorded_stage(&key, &j, conflict);
                 }
                 // Never overwrites another publication of this pod (e.g. an
                 // alias-named and a PV-named directory of the same volume):
                 // the second one is kept as a duplicate to unpublish.
-                v.adopt(
-                    pod.clone(),
-                    ActualPodMount {
-                        dir_name: name.to_owned(),
-                        spec_name: alias,
-                        state,
-                        applied: None,
-                        applied_payload_digest: None,
-                        reconstructed: true,
-                    },
-                );
+                if let Some(v) = self.asw.volume_mut(&key) {
+                    v.adopt(
+                        pod.clone(),
+                        ActualPodMount {
+                            journal_pv: Some(j.pv_name.clone()),
+                            journal_pv_uid: Some(j.pv_uid.clone()),
+                            dir_name: name.to_owned(),
+                            spec_name: alias,
+                            state,
+                            applied: None,
+                            applied_payload_digest: None,
+                            reconstructed: true,
+                            recovered,
+                            remount: false,
+                            root,
+                            lost: !conflict && !mounted && j.state == JournalState::Complete,
+                            refreshing: false,
+                            undispatched: false,
+                            completed_once: j.completed_once(),
+                        },
+                    );
+                }
                 // Only a driver-confirmed publication attributes the live
                 // mount: a `pending` / `tearingDown` journal may sit on a
                 // mount of a different volume's stage (hold it instead).
-                if state == PodMountState::Published {
+                if recovered {
                     self.accounted.insert(target);
                 }
             }
             // Mounted (at `<dir>`, its target or any path beneath it) without
             // a (readable) journal: left untouched, reported as leaked and
             // held by `find_leaks` (a re-scan's hold sees the same mount).
-            Ok(None) if mounted_any => {}
+            Ok(None) if mounted_any => {
+                self.report.errors.push(format!(
+                    "{}: unattributed live mount without a journal",
+                    dir.display()
+                ));
+                if self.rescan {
+                    self.mounted_gaps.push(dir);
+                }
+            }
             // A runtime re-scan may race a publish that has just created the
             // directory but not yet its journal: the caller decides under
             // the state lock (see [`Rescan::orphans`]).
@@ -406,12 +750,21 @@ impl Ctx<'_> {
         v.adopt(
             pod.clone(),
             ActualPodMount {
+                journal_pv: None,
+                journal_pv_uid: None,
                 dir_name: name.to_owned(),
                 spec_name: name.to_owned(),
                 state,
                 applied: None,
                 applied_payload_digest: None,
                 reconstructed: true,
+                recovered: false,
+                remount: false,
+                root: None,
+                lost: false,
+                refreshing: false,
+                undispatched: false,
+                completed_once: false,
             },
         );
         self.report.builtin += 1;
@@ -477,6 +830,82 @@ impl Ctx<'_> {
             }
         }
     }
+
+    fn adopt_unrecorded_stage(&mut self, key: &UniqueVolumeName, j: &VolData, conflict: bool) {
+        let global = self.paths.csi_global_dir(&j.driver_name, &j.volume_handle);
+        let unrecorded = self.report.unrecorded_stages.contains(&global);
+        let Some(v) = self.asw.volume_mut(key) else {
+            return;
+        };
+        // The pod journal attributes the stage (rc17 audit2 r8 S1): its volume
+        // releases the stage only behind a synced desired state.
+        v.reconstructed = true;
+        // rc17 audit2 RC16FC-05-D-adopt: a mounted stage of this volume without
+        // its global record merges into it; the journal's identity recreates
+        // the record before anything else runs.
+        if v.global == GlobalMountState::NotStaged && unrecorded {
+            let staging = global.join(CSI_GLOBAL_MOUNT_DIR);
+            v.global = GlobalMountState::Staged;
+            v.stage_required = Some(true);
+            v.stage_mounted = Some(true);
+            v.stage_root = capture_root(&staging, &mut self.report);
+            v.unrecorded = Some(j.pv_name.clone());
+            v.stage_dispatched = true;
+            v.mount_proven = true;
+            v.stage_pv.clone_from(&j.pv_name);
+            if !conflict && !j.pv_name.is_empty() {
+                v.stage_pv_uid.clone_from(&j.pv_uid);
+            }
+        }
+    }
+
+    /// Conserves a single consistent, non-empty PV UID observed in recovered
+    /// pod journals onto a legacy `rkFormat = 1` global stage naming the same
+    /// PV, and flags disagreements/unnamed holders conservatively so teardown
+    /// never picks one conflicting UID over another.
+    fn propagate_stage_pv_uids(&mut self) {
+        for ((driver, handle), rec) in &self.volumes {
+            let key = UniqueVolumeName::csi(driver, handle);
+            let Some(v) = self.asw.volume_mut(&key) else {
+                continue;
+            };
+            if v.foreign.is_some()
+                || v.global == GlobalMountState::NotStaged
+                || v.csi.as_ref().is_none_or(|c| c.ephemeral)
+            {
+                continue;
+            }
+            let all_uids: BTreeSet<&String> = rec
+                .pv_uids
+                .iter()
+                .chain(rec.pending_pv_uids.iter())
+                .collect();
+            let conflicting = rec.unnamed
+                || rec.pv_names.len() > 1
+                || all_uids.len() > 1
+                || self
+                    .conflicting_volumes
+                    .contains(&(driver.clone(), handle.clone()));
+            if conflicting {
+                v.stage_uid_conflict = true;
+                if !v.stage_pv_uid_durable {
+                    v.stage_pv_uid.clear();
+                }
+                continue;
+            }
+            if v.stage_pv_uid.is_empty()
+                && !v.stage_pv.is_empty()
+                && rec.pv_names.len() == 1
+                && rec.pv_names.contains(&v.stage_pv)
+                && rec.pv_uids.len() == 1
+            {
+                if let Some(uid) = rec.pv_uids.first() {
+                    v.stage_pv_uid.clone_from(uid);
+                    v.stage_pv_uid_durable = false;
+                }
+            }
+        }
+    }
 }
 
 /// What [`rescan_pod_tree`] found.
@@ -494,6 +923,10 @@ pub(crate) struct Rescan {
     /// state lock, only while no publication of that pod at that directory
     /// is desired or in flight.
     pub(crate) orphans: Vec<(PodUid, String)>,
+    /// A mounted CSI directory with no journal on this pass. A hold
+    /// scanner may be observing a repair between removal and replacement.
+    /// Unlike a corrupt record, absence does not end a prior read retry.
+    pub(crate) mounted_gaps: Vec<PathBuf>,
 }
 
 /// Re-scans the previously unreadable `pods/` side directory `dir` (`pods/`,
@@ -523,6 +956,10 @@ pub(crate) fn rescan_pod_tree(
         accounted: BTreeSet::new(),
         rescan: true,
         orphans: Vec::new(),
+        mounted_gaps: Vec::new(),
+        globals: Vec::new(),
+        volumes: BTreeMap::new(),
+        conflicting_volumes: BTreeSet::new(),
     };
     let pods_dir = paths.pods_dir();
     let rel: Vec<&str> = dir
@@ -567,10 +1004,12 @@ pub(crate) fn rescan_pod_tree(
     }
     ctx.report.unreadable_dirs.sort();
     ctx.report.unreadable_dirs.dedup();
+    ctx.report.volumes = ctx.volumes.into_values().collect();
     Rescan {
         asw: ctx.asw,
         report: ctx.report,
         orphans: ctx.orphans,
+        mounted_gaps: ctx.mounted_gaps,
     }
 }
 
@@ -579,7 +1018,8 @@ pub(crate) fn reconstruct(
     root: &File,
     paths: &KubeletPaths,
     mounts: &MountTable,
-) -> (ActualStateOfWorld, ReconstructionReport) {
+    rescan: bool,
+) -> (Rescan, Vec<(String, String)>) {
     let mut ctx = Ctx {
         root,
         paths,
@@ -587,17 +1027,31 @@ pub(crate) fn reconstruct(
         asw: ActualStateOfWorld::default(),
         report: ReconstructionReport::default(),
         accounted: BTreeSet::new(),
-        rescan: false,
+        rescan,
         orphans: Vec::new(),
+        mounted_gaps: Vec::new(),
+        globals: Vec::new(),
+        volumes: BTreeMap::new(),
+        conflicting_volumes: BTreeSet::new(),
     };
     ctx.scan_globals();
     ctx.scan_pods();
+    ctx.propagate_stage_pv_uids();
     ctx.find_leaks();
     ctx.report.unresolved_mounts.sort();
     ctx.report.unresolved_mounts.dedup();
     ctx.report.unreadable_dirs.sort();
     ctx.report.unreadable_dirs.dedup();
-    (ctx.asw, ctx.report)
+    ctx.report.volumes = ctx.volumes.into_values().collect();
+    (
+        Rescan {
+            asw: ctx.asw,
+            report: ctx.report,
+            orphans: ctx.orphans,
+            mounted_gaps: ctx.mounted_gaps,
+        },
+        ctx.globals,
+    )
 }
 
 #[cfg(test)]

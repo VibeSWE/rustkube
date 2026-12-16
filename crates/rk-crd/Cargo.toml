@@ -18,6 +18,7 @@ rk-schema.workspace = true
 rk-cel.workspace = true
 rk-ssa.workspace = true
 rk-wire.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 
 # Mirror workspace lints with `unsafe_code = "deny"` at package level so `src/lib.rs`

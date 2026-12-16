@@ -347,15 +347,22 @@ async fn publish<C: RkClient>(
                 Err(e) => return Err(config_err(format!("get {NAMESPACE}/{NAME}: {e}"))),
             }
         };
+        use rk_client_api::publication::{Operation, Writer, publish as with_publication};
         let Some(have) = read else {
             if attempt > UPDATE_ATTEMPTS {
                 return Err(config_err(format!(
                     "{NAMESPACE}/{NAME} disappeared after each create"
                 )));
             }
-            create_if_absent(client, ctx, &want.object(), &format!("ConfigMap/{NAME}"))
-                .await
-                .map_err(|e| e.with_code(ErrorCode::CorednsAddonFailed))?;
+            let object = want.object();
+            Box::pin(with_publication(
+                Writer::NodeSettings,
+                Operation::Create,
+                &object.0,
+                create_if_absent(client, ctx, &object, &format!("ConfigMap/{NAME}")),
+            ))
+            .await
+            .map_err(|e| e.with_code(ErrorCode::CorednsAddonFailed))?;
             // F-157: `AlreadyExists` is success above, but the winner of a
             // create race may be another writer's: re-read and reconcile it
             // like any stored object.
@@ -364,9 +371,13 @@ async fn publish<C: RkClient>(
         let Some(update) = reconciled(have, want) else {
             return Ok(());
         };
-        match client
-            .update_typed(ctx, &update, &UpdateOptions::default())
-            .await
+        match Box::pin(with_publication(
+            Writer::NodeSettings,
+            Operation::Update,
+            &update.0,
+            client.update_typed(ctx, &update, &UpdateOptions::default()),
+        ))
+        .await
         {
             Ok(_) => {
                 crate::log::warn(

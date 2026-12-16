@@ -59,6 +59,7 @@ mod auth_review;
 pub mod catalog;
 pub mod compaction;
 pub(crate) mod crd;
+mod delete_flow;
 pub mod discovery;
 pub mod dra;
 pub(crate) mod erased;
@@ -81,6 +82,7 @@ pub mod pod_resize_admission;
 mod quota;
 pub mod rbac;
 pub mod registry;
+mod request_deadline;
 pub mod rest;
 pub mod selector;
 pub mod server;
@@ -118,6 +120,7 @@ pub use compaction::{
     CompactionObserver, CompactionStats, CompactionTracker, DEFAULT_COMPACTION_INTERVAL,
     DEFAULT_COMPACTION_RETENTION, MAX_COMPACTION_DURATION, PeriodicCompactor, run_compaction_loop,
 };
+pub use crd::{REASON_NOT_SERVED, WarnSink, set_warn_sink};
 pub use discovery::KUBE_VERSION;
 pub use error::{ApiError, ApiResult};
 pub use fence::{FenceLiveness, StorageFence, current_storage_fence, with_storage_fence};
@@ -129,12 +132,13 @@ pub use node_proxy::{
 };
 pub use openapi::{BundleError, OpenApiBundle};
 pub use pipeline::{
-    ApiPipeline, Clock, CommitObserver, CreatePreconditions, DEFAULT_EVENT_TTL,
+    ApiPipeline, ClientOptions, Clock, CommitObserver, CreatePreconditions, DEFAULT_EVENT_TTL,
     DEFAULT_EVENT_TTL_SECS, DeleteOutcome, ListParams, PipelineConfig, Readiness,
     STORAGE_VERSION_MIGRATOR_USER, StorageCommit, SystemClock, UpdateMode, WriteOpts,
     with_create_preconditions,
 };
 pub use registry::{ResourceDef, ResourceId};
+pub use request_deadline::Received;
 pub use rest::{
     PreAuthToken, PreBodyDecision, RawItem, RawList, RestReply, RestRequest, RestResponse,
     RestWatch, WatchOut,

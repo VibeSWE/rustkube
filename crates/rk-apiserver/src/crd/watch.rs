@@ -755,13 +755,13 @@ impl<W: WatchCursor> CrWatch<W> {
         }
         let encoded = match self.target {
             WatchTarget::Object => frame_json_in_stage(event, |out| {
-                serde_json::to_writer(out, obj)
+                rk_crd::gojson::to_writer(out, obj)
                     .map_err(|e| ApiError::internal(format!("failed to encode event: {e}")))
             }),
             WatchTarget::Partial(mav) => {
                 let p = partial(obj, mav);
                 frame_json_in_stage(event, |out| {
-                    serde_json::to_writer(out, &p)
+                    rk_crd::gojson::to_writer(out, &p)
                         .map_err(|e| ApiError::internal(format!("failed to encode event: {e}")))
                 })
             }
@@ -783,7 +783,7 @@ impl<W: WatchCursor> CrWatch<W> {
                 };
                 let tbl = rk_crd::table::table(&self.r.ver, core::iter::once(obj), &meta, &opts);
                 frame_json_in_stage(event, |out| {
-                    serde_json::to_writer(out, &tbl)
+                    rk_crd::gojson::to_writer(out, &tbl)
                         .map_err(|e| ApiError::internal(format!("failed to encode event: {e}")))
                 })
             }

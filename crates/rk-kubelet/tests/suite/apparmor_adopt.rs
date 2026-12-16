@@ -6,10 +6,13 @@
 //! `Localhost` exec refused; containers with any other profile are never
 //! checked or stopped.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use rk_api_core::core_v1 as v1;
 use rk_kubelet::apparmor::exec_check;
+use rk_kubelet::checkpoint::CheckpointDir;
+use rk_kubelet::prior_checkpoint::PRIOR_FILE;
 use rk_kubelet::runtime::{
     APPARMOR_CONDITION, AppArmorProfile, ContainerInfo, LocalhostAppArmorSupport,
 };
@@ -22,7 +25,7 @@ fn localhost() -> AppArmorProfile {
     AppArmorProfile::Localhost(PROFILE.to_owned())
 }
 
-fn localhost_ctx() -> Option<Box<v1::SecurityContext>> {
+pub(super) fn localhost_ctx() -> Option<Box<v1::SecurityContext>> {
     Some(Box::new(v1::SecurityContext {
         app_armor_profile: Some(Box::new(v1::AppArmorProfile {
             type_: "Localhost".to_owned(),
@@ -99,6 +102,52 @@ async fn apparmor_harness() -> Harness {
     let mut cfg = config();
     cfg.apparmor_enabled = Some(true);
     Harness::start_with(cfg).await
+}
+
+/// F340-R3-12: the history write that must precede the stop of an
+/// unconfined adopted container fails. Nothing is stopped then, and the
+/// decision is kept: once writes succeed again the selected stop and its
+/// replacement proceed (the original container never keeps running).
+#[tokio::test(start_paused = true)]
+async fn f340_r3_12_a_failed_history_write_keeps_the_mandatory_stop() {
+    let store = Arc::new(CheckpointDir::in_memory());
+    let mut cfg = config();
+    cfg.apparmor_enabled = Some(true);
+    cfg.checkpoints = Some(Arc::clone(&store));
+    let mut h = Harness::start_with(cfg).await;
+    let (web, _rd) = running_pods(&h).await;
+    let app = running(&h, &web, "app").expect("app");
+    h.kubelet.shutdown().await;
+    h.rt.set_localhost_apparmor(Some(LocalhostAppArmorSupport::Missing));
+    h.rt.set_apparmor_label(&app.id, Some("unconfined"));
+    // Allow the first synchronized acknowledgement of the loaded file
+    // (shared by both pods). Fail the replacement write before the stop.
+    store.fail_writes_of(PRIOR_FILE, 1);
+    h.restart_kubelet().await;
+    wait_until("stop decided", Duration::from_secs(60), || {
+        h.has_event("AppArmorNotEnforced", "app")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(
+        running(&h, &web, "app").map(|c| c.id),
+        Some(app.id.clone()),
+        "stopped without a durable replacement"
+    );
+    let saved = crate::f340_r8::read_entry(&store, &web, "app");
+    assert_eq!(saved.current.id, app.id);
+    assert!(!saved.replace && !saved.forced);
+    store.fail_writes_of(PRIOR_FILE, u32::MAX);
+    wait_until(
+        "the selected stop proceeds",
+        Duration::from_secs(120),
+        || {
+            h.has_event("Killing", "AppArmor")
+                && running(&h, &web, "app").map(|c| c.id) != Some(app.id.clone())
+        },
+    )
+    .await;
+    h.kubelet.shutdown().await;
 }
 
 /// Row "rc11 runtime + new server": the adopted runtime cannot apply

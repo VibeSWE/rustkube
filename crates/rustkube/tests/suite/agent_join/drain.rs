@@ -77,7 +77,7 @@ async fn drain_and_rejoin_over_the_control_socket() {
         .create_typed(&ctx(), &bound_pod("p1", node), &CreateOptions::default())
         .await
         .unwrap();
-    eventually("p1 Running", WAIT, || running_on(&admin, "p1")).await;
+    let running = eventually("p1 Running", WAIT, || running_on(&admin, "p1")).await;
 
     // Short path: `sun_path` is 108 bytes; the data dir under the target
     // tree can be longer.
@@ -96,12 +96,33 @@ async fn drain_and_rejoin_over_the_control_socket() {
         (true, true),
         "self-cordon admitted"
     );
-    let p1: Kube<Pod> = get(&admin, Some(NS), "p1").await.unwrap();
+    // The drain acknowledges reclamation once the outcome is durable.
+    // Its independent status publisher may still be delivering the update.
+    let p1 = eventually("drained p1 leaves Running", WAIT, || async {
+        let p: Kube<Pod> = get(&admin, Some(NS), "p1").await.unwrap();
+        assert_eq!(p.0.metadata.uid, running.metadata.uid);
+        (p.0.status.phase != "Running").then_some(p)
+    })
+    .await;
     assert_eq!(
         (p1.0.status.phase.as_str(), p1.0.status.reason.as_str()),
         ("Failed", "Terminated")
     );
     assert_eq!(p1.0.status.message, POD_MESSAGE);
+    let disruption =
+        p1.0.status
+            .conditions
+            .iter()
+            .find(|c| c.type_ == "DisruptionTarget")
+            .expect("drain disruption");
+    assert_eq!(
+        (
+            disruption.status.as_str(),
+            disruption.reason.as_str(),
+            disruption.message.as_str()
+        ),
+        ("True", "TerminationByKubelet", POD_MESSAGE)
+    );
     // Drained, not gone: the heartbeat goes on and the node stays Ready
     // well past the lease grace.
     tokio::time::sleep(LEASE_GRACE * 2).await;

@@ -32,7 +32,7 @@ use crate::node::{NodeHealth, NodeStatusOutcome, NodeStatusReporter, register_no
 use crate::pod_worker::{
     cleanup_orphan, list_pod_log_dirs, run_worker, teardown_pod_offline, teardown_pod_runtime,
 };
-use crate::probes::{ProbeEvent, ProbeManager};
+use crate::probes::{ProbeEvent, ProbeKind, ProbeManager};
 use crate::runtime::{PodNetwork, PodRuntime, RuntimeEvent, RuntimeEventKind};
 use crate::status::StatusManager;
 use crate::volumes::{VolumeManager, VolumeSourceCache};
@@ -170,7 +170,11 @@ pub(crate) fn shutdown_pods<E: KubeletEnv>(sh: &Shared<E>) -> Vec<Arc<PodObj>> {
             match stage {
                 WorkerStage::Terminating => Some(pod),
                 WorkerStage::Gated | WorkerStage::Syncing if !terminal => Some(pod),
-                WorkerStage::Gated | WorkerStage::Syncing | WorkerStage::Terminated => None,
+                WorkerStage::Gated
+                | WorkerStage::Syncing
+                | WorkerStage::Stopped
+                | WorkerStage::Retained
+                | WorkerStage::Terminated => None,
             }
         })
         .collect()
@@ -342,8 +346,8 @@ where
 /// every monitoring interval evaluates thresholds over a fresh stats sample,
 /// runs node-level reclamation (dead containers + unused images) and
 /// re-samples before choosing a victim under disk pressure, and waits
-/// (bounded by [`POD_CLEANUP_TIMEOUT`]) for the victim's cleanup to reach
-/// [`WorkerStage::Terminated`] before sampling again.
+/// (bounded by [`POD_CLEANUP_TIMEOUT`]) for the victim's resources to be reclaimed
+/// before sampling again.
 async fn eviction_loop<E: KubeletEnv>(sh: Arc<Shared<E>>, health: Arc<NodeHealth>) {
     use crate::eviction::{POD_CLEANUP_TIMEOUT, Pressure};
     let mut shutdown = sh.shutdown.clone();
@@ -382,7 +386,7 @@ async fn eviction_loop<E: KubeletEnv>(sh: Arc<Shared<E>>, health: Arc<NodeHealth
                 w.notify_one();
             }
             tokio::select! {
-                () = sh.registry.wait_cleaned_up(&req.uid) => {}
+                () = sh.registry.wait_resources_reclaimed(&req.uid) => {}
                 () = tokio::time::sleep(POD_CLEANUP_TIMEOUT) => {}
                 _ = shutdown.changed() => return,
             }
@@ -436,10 +440,10 @@ async fn eviction_loop<E: KubeletEnv>(sh: Arc<Shared<E>>, health: Arc<NodeHealth
             w.notify_one();
         }
         // Upstream `waitForPodsCleanup`: wait until the victim's worker has
-        // finished teardown (`Terminated` / removed) or the bounded timeout
+        // released its resources (logs may be retained) or the bounded timeout
         // elapses, never stopping early when the worker enters `Terminating`.
         tokio::select! {
-            () = sh.registry.wait_cleaned_up(&req.uid) => {}
+            () = sh.registry.wait_resources_reclaimed(&req.uid) => {}
             () = tokio::time::sleep(POD_CLEANUP_TIMEOUT) => {}
             _ = shutdown.changed() => return,
         }
@@ -450,6 +454,12 @@ fn upsert<E: KubeletEnv>(sh: &Arc<Shared<E>>, pod: &Arc<PodObj>, removed: bool) 
     let uid = pod.metadata.uid.clone();
     if uid.is_empty() {
         return;
+    }
+    if !removed {
+        // F-330 r4 (R3-1, R3-4): every API observation is checked against
+        // the local status (drift, an authoritative terminal phase), even
+        // while the pod's worker is busy.
+        sh.status.observe_api(pod);
     }
     let mut senders = lock(&sh.senders);
     if let Some(tx) = senders.get(&uid) {
@@ -541,7 +551,8 @@ impl<E: KubeletEnv> Kubelet<E> {
                 Arc::clone(&deps.clock),
             ),
             status: StatusManager::new(Arc::clone(&deps.client), ctx.clone())
-                .with_lister(informer.lister()),
+                .with_lister(informer.lister())
+                .with_clock(Arc::clone(&deps.clock)),
             probes: ProbeManager::new(probe_tx),
             backoff: Backoff::new(
                 config.backoff_initial,
@@ -569,6 +580,7 @@ impl<E: KubeletEnv> Kubelet<E> {
                 .unwrap_or_else(crate::apparmor::host_enabled),
             node_shutdown: crate::node_shutdown::ShutdownGate::default(),
             drain_cordon: crate::node_drain::CordonSlot::default(),
+            prior_ckpt: crate::prior_checkpoint::PriorCheckpoint::new(Arc::clone(&checkpoints)),
             eviction_ckpt: crate::eviction_checkpoint::EvictionCheckpoint::new(checkpoints)?,
             unknown_network_mode_skips: std::sync::atomic::AtomicU64::new(0),
             volume_cache: VolumeSourceCache::with_ttl(config.volume_refresh_interval)
@@ -893,11 +905,19 @@ impl<E: KubeletEnv> Kubelet<E> {
             self.spawn(probe_pump(Arc::clone(sh), rx));
         }
         self.start_service_informer();
+        // F-330 r3: pod statuses are set locally by the pod workers and
+        // delivered to the API by this publisher (upstream status manager),
+        // started before any worker can exist.
+        let publisher = Arc::clone(sh);
+        self.spawn(async move { publisher.status.run_publisher().await });
         self.start_informer();
         self.informer
             .wait_for_sync()
             .await
             .map_err(|e| err(ErrorKind::Api, format!("pod informer sync: {e}")))?;
+        if !complete_history_recovery(sh, &self.informer) {
+            self.orphans_pending.store(true, Ordering::Release);
+        }
         // A failed startup sweep (or a single failed orphan teardown) never
         // blocks startup and is never forgotten: it is marked pending and the
         // background sweep retries it with back-off until everything leaked
@@ -1407,6 +1427,7 @@ fn queue_checkpoint_only<E: KubeletEnv>(
             .iter()
             .flat_map(crate::devices::DeviceManager::uids),
     );
+    stale_ckpts.extend(sh.prior_ckpt.uids());
     stale_ckpts.extend(lock(pending_releases).iter().cloned());
     for uid in stale_ckpts {
         if !known.contains(&uid) && !candidates.contains_key(&uid) {
@@ -1514,9 +1535,10 @@ async fn sweep_orphans<E: KubeletEnv>(
                 let alloc_ok = sh.release_devices(uid) && sh.alloc.remove_pod(uid).is_ok();
                 let userns_ok = sh.userns.release(uid).is_ok();
                 let ev_ok = sh.eviction_ckpt.release(uid).is_ok();
+                let prior_ok = sh.prior_ckpt.release(uid).is_ok();
                 drop(claim);
                 released_any = true;
-                if alloc_ok && userns_ok && ev_ok {
+                if alloc_ok && userns_ok && ev_ok && prior_ok {
                     lock(pending_releases).remove(uid);
                     if !checkpoint_only.contains(uid) {
                         cleaned += 1;
@@ -1679,6 +1701,26 @@ async fn claim_orphan<E: KubeletEnv>(
 /// ([`defaults::CLEANUP_RETRY_INITIAL`] → [`defaults::CLEANUP_RETRY_MAX`])
 /// until every leaked pod was released; idle (one cheap flag check per
 /// [`defaults::CLEANUP_RETRY_MAX`]) otherwise.
+/// F-340: once the pod informer synced, recovery from a damaged container
+/// history file ([`crate::prior_checkpoint`]) records every pod bound to the
+/// node now as uncertain; until then no history is written (so no container
+/// starts and no stale sandbox is torn down). `false` while it still fails.
+fn complete_history_recovery<E: KubeletEnv>(
+    sh: &Shared<E>,
+    informer: &SharedIndexInformer<PodObj>,
+) -> bool {
+    if !sh.prior_ckpt.blocked() {
+        return true;
+    }
+    let bound: Vec<String> = informer
+        .lister()
+        .list_all()
+        .iter()
+        .map(|p| p.metadata.uid.clone())
+        .collect();
+    sh.prior_ckpt.complete_recovery(bound).is_ok()
+}
+
 async fn orphan_retry_loop<E: KubeletEnv>(
     sh: Arc<Shared<E>>,
     informer: SharedIndexInformer<PodObj>,
@@ -1697,6 +1739,9 @@ async fn orphan_retry_loop<E: KubeletEnv>(
         tokio::select! {
             () = tokio::time::sleep(wait) => {}
             _ = stop.changed() => return,
+        }
+        if !complete_history_recovery(&sh, &informer) {
+            pending.store(true, Ordering::Release);
         }
         if !pending.load(Ordering::Acquire) {
             delay = defaults::CLEANUP_RETRY_INITIAL;
@@ -1746,6 +1791,19 @@ async fn probe_pump<E: KubeletEnv>(sh: Arc<Shared<E>>, mut rx: mpsc::Receiver<Pr
             _ = stop.changed() => return,
         };
         let Some(ev) = ev else { return };
+        if ev.transition && ev.kind == ProbeKind::Readiness {
+            // Upstream `syncLoopIteration`: readiness updates go straight to
+            // `statusManager.SetContainerReadiness` (`kubelet.go:2813-2815`),
+            // a local, non-blocking update the status publisher delivers —
+            // also while the pod worker is busy (a terminating pod's kill).
+            // The stored result is applied, never the event's, so an update
+            // queued before the container's probes stopped is dropped.
+            sh.probes.apply_readiness(&ev.container_id, |ready| {
+                let _changed =
+                    sh.status
+                        .set_container_readiness(&ev.pod_uid, &ev.container_id, ready);
+            });
+        }
         if !ev.message.is_empty() {
             let pod = lock(&sh.senders)
                 .get(&ev.pod_uid)
@@ -1885,6 +1943,38 @@ async fn follow_device_support<E: KubeletEnv>(sh: &Shared<E>) {
 /// Most pods a [`reason::NETWORK_POLICY_NOT_ENFORCED`] node event names.
 const UNFILTERED_PODS_NAMED: usize = 20;
 
+/// How often the same "volume state not synced" hint is repeated on the
+/// Node while it persists (a new hint is recorded at once).
+const VOLUMES_UNSYNCED_WARN_EVERY: Duration = Duration::from_secs(300);
+
+/// A Node Warning event while the volume state has not synced (rc17 audit2
+/// r10 (A)): `volumesInUse` keeps every volume reported before, so a scan
+/// error that never clears pins them; the event carries the hint naming
+/// the failed path, once per [`VOLUMES_UNSYNCED_WARN_EVERY`] window.
+async fn warn_volumes_unsynced<E: KubeletEnv>(
+    sh: &Shared<E>,
+    node_uid: &str,
+    hint: &str,
+    last: &mut Option<(tokio::time::Instant, String)>,
+) {
+    let now = tokio::time::Instant::now();
+    let due = last.as_ref().is_none_or(|(at, prev)| {
+        prev != hint || now.duration_since(*at) >= VOLUMES_UNSYNCED_WARN_EVERY
+    });
+    if !due {
+        return;
+    }
+    *last = Some((now, hint.to_owned()));
+    sh.recorder
+        .record(
+            &EventTarget::node(&sh.config.node_name, node_uid),
+            EventType::Warning,
+            "VolumesInUseKept",
+            hint,
+        )
+        .await;
+}
+
 /// F-208: a [`crate::node::PodNetworkHold::BridgeFilter`] hold stops new pod
 /// networks, but a pod whose network was attached before it (adopted after
 /// a restart, or running when the bridge filter was lost) keeps unfiltered
@@ -2019,6 +2109,7 @@ async fn node_status_loop<E: KubeletEnv>(
     let mut stop = sh.shutdown.clone();
     let mut reporter = NodeStatusReporter::default();
     let mut holds = crate::node::PodNetworkHolds::default();
+    let mut unsynced_warned: Option<(tokio::time::Instant, String)> = None;
     loop {
         if node_deleted.swap(false, Ordering::AcqRel) {
             reporter.invalidate();
@@ -2036,22 +2127,27 @@ async fn node_status_loop<E: KubeletEnv>(
             report_unfiltered_pods(&sh, &node_uid).await;
         }
         holds = snap.pod_network_holds;
-        let in_use = sh.deps.volumes.volumes_in_use();
         reporter.set_runtime_handlers(crate::node::runtime_handlers(&*sh.deps.runtime));
         reporter.set_device_resources(sh.devices.as_ref().map_or_else(
             || sh.former_devices.clone(),
             crate::devices::DeviceManager::node_resources,
         ));
-        let out = reporter
-            .sync_with_volumes(
-                &*sh.deps.client,
-                &sh.ctx,
-                &sh.config,
-                snap,
-                sh.deps.clock.now(),
-                &in_use,
-            )
-            .await;
+        // rc17 audit2 r10 (A), RC16FC-05-R9-01/-02: the stored
+        // `volumesInUse` is kept until the volume state synced, and what the
+        // stored Node then reports in use releases waiting stages.
+        let (out, unsynced) = crate::node::sync_node_status_volumes(
+            &mut reporter,
+            &*sh.deps.volumes,
+            &*sh.deps.client,
+            &sh.ctx,
+            &sh.config,
+            snap,
+            sh.deps.clock.now(),
+        )
+        .await;
+        if let Some(hint) = &unsynced {
+            warn_volumes_unsynced(&sh, &node_uid, hint, &mut unsynced_warned).await;
+        }
         match out {
             Ok(NodeStatusOutcome::Updated) => {
                 lock(&stats).node_status_updates += 1;
