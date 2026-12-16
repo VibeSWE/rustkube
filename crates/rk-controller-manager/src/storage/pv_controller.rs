@@ -923,7 +923,11 @@ where
 
     /// `Bound` + the volume's access modes; `status.capacity` is
     /// initialised only on the transition to `Bound` (afterwards it belongs
-    /// to volume expansion and is never reset to the PV size).
+    /// to volume expansion and is never reset to the PV size). On the
+    /// Pending → Bound transition the statically-bound volume's
+    /// `volumeAttributesClassName` becomes
+    /// `status.currentVolumeAttributesClassName` (upstream
+    /// `updateClaimStatus`; afterwards only the external resizer updates it).
     async fn set_claim_bound(
         &self,
         pvc: &PersistentVolumeClaim,
@@ -931,7 +935,10 @@ where
     ) -> Result<(), ControllerError> {
         let s = &pvc.status;
         let to_bound = s.phase != CLAIM_BOUND;
-        if !to_bound && s.access_modes == pv.spec.access_modes {
+        let set_current_vac = s.phase == CLAIM_PENDING
+            && to_bound
+            && s.current_volume_attributes_class_name != pv.spec.volume_attributes_class_name;
+        if !to_bound && s.access_modes == pv.spec.access_modes && !set_current_vac {
             return Ok(());
         }
         let mut c = pvc.clone();
@@ -939,6 +946,11 @@ where
         c.status.access_modes.clone_from(&pv.spec.access_modes);
         if to_bound {
             c.status.capacity.clone_from(&pv.spec.capacity);
+        }
+        if set_current_vac {
+            c.status
+                .current_volume_attributes_class_name
+                .clone_from(&pv.spec.volume_attributes_class_name);
         }
         self.ctx
             .sink

@@ -930,6 +930,192 @@ pub fn apply_defaults_pod(pod: &mut Pod) {
     apply_defaults_pod_status(&mut pod.status);
 }
 
+/// `resourcehelper.IsSupportedPodLevelResource`: `cpu`, `memory` and
+/// `hugepages-<size>`.
+fn is_supported_pod_level_resource(name: &str) -> bool {
+    matches!(name, "cpu" | "memory") || name.starts_with("hugepages-")
+}
+
+/// `helper.IsOvercommitAllowed`: native (default-namespace) and not a
+/// hugepage resource.
+fn is_overcommit_allowed(name: &str) -> bool {
+    (!name.contains('/') || name.contains("kubernetes.io/")) && !name.starts_with("hugepages-")
+}
+
+fn add_resource_list(into: &mut BTreeMap<String, Quantity>, add: &BTreeMap<String, Quantity>) {
+    for (k, v) in add {
+        match into.get_mut(k) {
+            Some(cur) => {
+                if let Some(sum) = cur.checked_add(v) {
+                    *cur = sum;
+                }
+            }
+            None => {
+                into.insert(k.clone(), v.clone());
+            }
+        }
+    }
+}
+
+fn max_resource_list(into: &mut BTreeMap<String, Quantity>, other: &BTreeMap<String, Quantity>) {
+    for (k, v) in other {
+        match into.get_mut(k) {
+            Some(cur) if *v > *cur => *cur = v.clone(),
+            Some(_) => {}
+            None => {
+                into.insert(k.clone(), v.clone());
+            }
+        }
+    }
+}
+
+/// `resourcehelper.AggregateContainerRequests` / `AggregateContainerLimits`:
+/// regular containers plus restartable (sidecar) init containers, maxed
+/// against every non-sidecar init container's own value plus sidecars started
+/// before it.
+fn aggregate_container_resources(
+    spec: &PodSpec,
+    pick: fn(&ResourceRequirements) -> Option<&BTreeMap<String, Quantity>>,
+) -> BTreeMap<String, Quantity> {
+    let empty = BTreeMap::new();
+    let mut total = BTreeMap::new();
+    for c in spec.containers.iter().flatten() {
+        add_resource_list(&mut total, pick(&c.resources).unwrap_or(&empty));
+    }
+    let mut sidecars = BTreeMap::new();
+    let mut inits = BTreeMap::new();
+    for c in &spec.init_containers {
+        let own = pick(&c.resources).unwrap_or(&empty);
+        if c.restart_policy.as_deref() == Some("Always") {
+            add_resource_list(&mut total, own);
+            add_resource_list(&mut sidecars, own);
+            max_resource_list(&mut inits, &sidecars);
+        } else {
+            let mut tmp = own.clone();
+            add_resource_list(&mut tmp, &sidecars);
+            max_resource_list(&mut inits, &tmp);
+        }
+    }
+    max_resource_list(&mut total, &inits);
+    total
+}
+
+/// Upstream `podutil.DefaultPodLevelResources`
+/// (`PodLevelResources` + `PodLevelResourcesFixDefaulting`, both beta/on in
+/// v1.37) run from `podStrategy.PrepareForCreate` after admission hooks have
+/// injected every container:
+/// 1. default pod-level hugepage limits from aggregated container limits;
+/// 2. default missing pod-level requests from aggregated container requests
+///    (overcommittable resources) and from pod-level limits;
+/// 3. default missing pod-level limits to
+///    `max(pod request, aggregated container limit)` when every container has
+///    a limit for that resource.
+pub fn default_pod_level_resources(pod: &mut Pod) {
+    let Some(res) = pod.spec.resources.as_deref() else {
+        return;
+    };
+    if res.requests.as_ref().is_none_or(BTreeMap::is_empty)
+        && res.limits.as_ref().is_none_or(BTreeMap::is_empty)
+    {
+        return;
+    }
+    let aggr_reqs = aggregate_container_resources(&pod.spec, |r| r.requests.as_ref());
+    let aggr_lims = aggregate_container_resources(&pod.spec, |r| r.limits.as_ref());
+
+    let Some(res) = pod.spec.resources.as_deref_mut() else {
+        return;
+    };
+    let mut requests = res.requests.clone();
+    let mut limits = res.limits.clone();
+
+    // 1. Hugepage pod-level limits from aggregated container limits, when no
+    //    pod-level request exists for that hugepage resource.
+    for (key, val) in &aggr_lims {
+        if !is_supported_pod_level_resource(key) || !key.starts_with("hugepages-") {
+            continue;
+        }
+        if requests.as_ref().is_some_and(|r| r.contains_key(key)) {
+            continue;
+        }
+        let lims = limits.get_or_insert_with(BTreeMap::new);
+        if !lims.contains_key(key) {
+            lims.insert(key.clone(), val.clone());
+        }
+    }
+
+    // 2a. Pod-level requests from aggregated container requests for
+    //     overcommittable resources.
+    for (key, val) in &aggr_reqs {
+        if is_supported_pod_level_resource(key)
+            && is_overcommit_allowed(key)
+            && !requests.as_ref().is_some_and(|r| r.contains_key(key))
+        {
+            requests
+                .get_or_insert_with(BTreeMap::new)
+                .insert(key.clone(), val.clone());
+        }
+    }
+    // 2b. Missing pod-level requests mirror existing pod-level limits.
+    if let Some(lims) = limits.as_ref() {
+        for (key, val) in lims {
+            if is_supported_pod_level_resource(key)
+                && !requests.as_ref().is_some_and(|r| r.contains_key(key))
+            {
+                requests
+                    .get_or_insert_with(BTreeMap::new)
+                    .insert(key.clone(), val.clone());
+            }
+        }
+    }
+
+    // 3. Missing pod-level limits = max(pod request, aggregated container
+    //    limits) when all regular/init containers specify a limit.
+    if let Some(reqs) = requests.as_ref() {
+        let mut candidates: std::collections::BTreeSet<String> = reqs
+            .keys()
+            .filter(|key| {
+                is_supported_pod_level_resource(key)
+                    && !limits.as_ref().is_some_and(|l| l.contains_key(*key))
+            })
+            .cloned()
+            .collect();
+        if !candidates.is_empty() {
+            for c in pod
+                .spec
+                .containers
+                .iter()
+                .flatten()
+                .chain(&pod.spec.init_containers)
+            {
+                candidates.retain(|key| {
+                    c.resources
+                        .limits
+                        .as_ref()
+                        .is_some_and(|l| l.contains_key(key))
+                });
+                if candidates.is_empty() {
+                    break;
+                }
+            }
+            for key in candidates {
+                let Some(aggr) = aggr_lims.get(&key) else {
+                    continue;
+                };
+                let mut val = aggr.clone();
+                if let Some(req) = reqs.get(&key) {
+                    if *req > val {
+                        val = req.clone();
+                    }
+                }
+                limits.get_or_insert_with(BTreeMap::new).insert(key, val);
+            }
+        }
+    }
+
+    res.requests = requests;
+    res.limits = limits;
+}
+
 /// `service.ExternallyAccessible`.
 #[must_use]
 pub fn service_externally_accessible(svc: &Service) -> bool {

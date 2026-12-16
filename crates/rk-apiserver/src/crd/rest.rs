@@ -2202,14 +2202,6 @@ where
     ) -> ApiResult<Value> {
         Self::check_not_terminating(&r.crd, "create")?;
         ensure_ns(&r.crd, ns, &mut meta)?;
-        if !meta.resource_version.is_empty() {
-            if crate::rest::parse_rv_u64(&meta.resource_version).is_some_and(|v| v != 0) {
-                return Err(ApiError::internal(
-                    "resourceVersion should not be set on objects to be created",
-                ));
-            }
-            meta.resource_version.clear();
-        }
         for _ in 1..NS_FENCE_ATTEMPTS {
             let Some(fence) = self.cr_namespace_fence(r, ns, w).await? else {
                 return Box::pin(self.cr_create_admitted(r, ns, obj, meta, w, None))
@@ -2276,7 +2268,6 @@ where
         let _ = dedup_owner_references(&mut meta.owner_references, true);
         ensure_ns(&r.crd, ns, &mut meta)?;
         let now = self.now();
-        meta.resource_version.clear();
         meta.deletion_timestamp = None;
         meta.deletion_grace_period_seconds = None;
         meta.self_link.clear();
@@ -2327,6 +2318,15 @@ where
         dry_run: bool,
         ns_fence: Option<&NamespaceFence>,
     ) -> ApiResult<Option<Value>> {
+        if !meta.resource_version.is_empty() {
+            if crate::rest::parse_rv_u64(&meta.resource_version).is_some_and(|v| v != 0) {
+                return Err(ApiError::internal(
+                    "resourceVersion should not be set on objects to be created",
+                ));
+            }
+            meta.resource_version.clear();
+            set_meta(&mut obj, &meta)?;
+        }
         let (mut renames, mut quota_races) = (0usize, 0usize);
         loop {
             let key = r.key(&meta.namespace, &meta.name);

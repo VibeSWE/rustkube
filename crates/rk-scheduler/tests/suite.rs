@@ -339,9 +339,7 @@ fn status_patch_is_strategic_merge_json_with_escaped_message() {
     let s = String::from_utf8(body).unwrap();
     assert_eq!(
         s,
-        "{\"metadata\":{\"uid\":\"uid-ns-a\",\"resourceVersion\":\"42\"},\"status\":{\"conditions\":[{\"type\":\"PodScheduled\",\"status\":\"False\",\
-         \"reason\":\"Unschedulable\",\"message\":\"0/1 nodes are available: 1 \\\"quoted\\\".\",\
-         \"lastProbeTime\":null,\"lastTransitionTime\":\"1970-01-02T00:00:00Z\"}]}}"
+        "{\"metadata\":{\"uid\":\"uid-ns-a\",\"resourceVersion\":\"42\"},\"status\":{\"conditions\":[{\"type\":\"PodScheduled\",\"status\":\"False\",\"observedGeneration\":0,\"reason\":\"Unschedulable\",\"message\":\"0/1 nodes are available: 1 \\\"quoted\\\".\",\"lastProbeTime\":null,\"lastTransitionTime\":\"1970-01-02T00:00:00Z\"}]}}"
     );
 }
 

@@ -2288,14 +2288,6 @@ impl<S: KvStore> ApiPipeline<S> {
     ) -> ApiResult<(ErasedObj, Vec<String>)> {
         check_item_scope_def(ops.def, ns)?;
         ensure_namespace_erased(ops.def, ns, &mut *obj)?;
-        if via == CreateVia::Post && !obj.meta().resource_version.is_empty() {
-            if crate::rest::parse_rv_u64(&obj.meta().resource_version).is_some_and(|v| v != 0) {
-                return Err(ApiError::internal(
-                    "resourceVersion should not be set on objects to be created",
-                ));
-            }
-            obj.meta_mut().resource_version.clear();
-        }
         for _ in 1..NS_FENCE_ATTEMPTS {
             let Some(fence) = self.namespace_fence_def(ops.def, ns, w).await? else {
                 return Box::pin(self.create_admitted_erased(ops, ns, url_name, obj, w, None, via))
@@ -2497,7 +2489,7 @@ impl<S: KvStore> ApiPipeline<S> {
             let base = plan.ops.len();
             plan.ops.extend(charge.ops.iter().cloned());
             let res = self
-                .store_create_erased(ops, &mut obj, w.dry_run, &plan, ns_fence)
+                .store_create_erased(ops, &mut obj, w.dry_run, &plan, ns_fence, via)
                 .await;
             plan.ops.truncate(base);
             drop(charge);
@@ -2619,6 +2611,7 @@ impl<S: KvStore> ApiPipeline<S> {
         obj.prepare_named(None);
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn store_create_erased(
         &self,
         ops: &'static KindOps,
@@ -2626,7 +2619,23 @@ impl<S: KvStore> ApiPipeline<S> {
         dry_run: bool,
         plan: &SvcPlan,
         ns_fence: Option<&NamespaceFence>,
+        via: CreateVia<'_>,
     ) -> ApiResult<Result<(), CreateRetry>> {
+        // Upstream `storage/etcd3/store.go` `Create` checks this only after
+        // `PrepareForCreate` and the validating-admission chain have run, so
+        // admission policies see the object first (e.g. VAP by-node tests
+        // reuse an object whose `resourceVersion` was populated by the API).
+        // A create-on-update `PUT` takes upstream `Store.Update`'s
+        // `GuaranteedUpdate` branch instead: it wipes/ignores the supplied RV
+        // (dry-run echoes a numeric one), so the error only applies to `POST`.
+        if matches!(via, CreateVia::Post) && !obj.meta().resource_version.is_empty() {
+            if crate::rest::parse_rv_u64(&obj.meta().resource_version).is_some_and(|v| v != 0) {
+                return Err(ApiError::internal(
+                    "resourceVersion should not be set on objects to be created",
+                ));
+            }
+            obj.meta_mut().resource_version.clear();
+        }
         let ns = obj.meta().namespace.clone();
         let key = ops.def.key(&ns, &obj.meta().name);
         ApiError::validate_storage_key(&key)?;

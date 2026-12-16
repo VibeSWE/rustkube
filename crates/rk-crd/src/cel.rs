@@ -738,9 +738,11 @@ impl CelNode {
     }
 }
 
-/// `rk-cel`'s cost-budget failure (`cost <used> exceeds budget <budget>`).
+/// `rk-cel`'s runtime cost-budget failure (`call cost exceeds limit: cost
+/// <used> exceeds budget <budget>`).
 fn is_budget_failure(f: &RuleFailure) -> bool {
-    f.message.starts_with("cost ") && f.message.contains(" exceeds budget ")
+    f.message.starts_with("call cost exceeds limit")
+        || (f.message.starts_with("cost ") && f.message.contains(" exceeds budget "))
 }
 
 #[cold]

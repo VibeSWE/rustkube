@@ -112,6 +112,16 @@ impl CelError {
 
 impl fmt::Display for CelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.kind == CelErrorKind::SyntaxError {
+            if self.0.offset != NO_OFFSET {
+                return write!(
+                    f,
+                    "Syntax error: {} (at byte {})",
+                    self.0.message, self.0.offset
+                );
+            }
+            return write!(f, "Syntax error: {}", self.0.message);
+        }
         if self.0.offset != NO_OFFSET {
             write!(
                 f,
@@ -191,6 +201,17 @@ pub(crate) fn err_cost_budget(used: u64, budget: u64) -> CelError {
         kind: CelErrorKind::CostBudgetExceeded,
         offset: NO_OFFSET,
         message: format!("cost {used} exceeds budget {budget}"),
+    }))
+}
+
+/// Cold helper for KEP-2876 runtime call-cost exhaustion.
+#[cold]
+#[inline(never)]
+pub(crate) fn err_call_cost_limit(used: u64, budget: u64) -> CelError {
+    CelError(Box::new(CelErrorInner {
+        kind: CelErrorKind::CostBudgetExceeded,
+        offset: NO_OFFSET,
+        message: format!("call cost exceeds limit: cost {used} exceeds budget {budget}"),
     }))
 }
 

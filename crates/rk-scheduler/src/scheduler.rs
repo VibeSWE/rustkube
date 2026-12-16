@@ -752,6 +752,7 @@ async fn establish_bind_inner<C: RkClient>(
     let body = pod_scheduled_false_patch(
         &check.uid,
         &check.resource_version,
+        pod.metadata.generation,
         REASON_SCHEDULER_ERROR,
         &msg,
         SystemTime::now(),
@@ -6427,6 +6428,7 @@ async fn patch_pod_status<C: RkClient>(
     let body = pod_status_patch_with_nomination(
         &p.metadata.uid,
         &p.metadata.resource_version,
+        p.metadata.generation,
         reason,
         message,
         nominated_node,

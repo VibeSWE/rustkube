@@ -540,3 +540,60 @@ fn pod_template_ephemeral_pvc_quantities_normalised() {
         Some("2001m")
     );
 }
+
+/// Upstream `PodLevelResourcesFixDefaulting`: a partial pod-level request
+/// (`cpu: 50m` only) gets missing requests from aggregated container
+/// requests and missing limits from container limits (max with request), and
+/// a second defaulting pass is stable.
+#[test]
+fn pod_level_resources_default_missing_requests_and_limits_idempotent() {
+    use std::collections::BTreeMap;
+
+    let q = |s: &str| rk_api_meta::Quantity::parse(s).expect("qty");
+    let one = |k: &str, v: &str| BTreeMap::from([(k.to_owned(), q(v))]);
+    let mut pod = Pod::default();
+    pod.spec.containers = Some(vec![Container {
+        name: "c1".to_owned(),
+        image: "img".to_owned(),
+        resources: core_v1::ResourceRequirements {
+            requests: Some(BTreeMap::from([
+                ("cpu".to_owned(), q("50m")),
+                ("memory".to_owned(), q("50Mi")),
+            ])),
+            limits: Some(BTreeMap::from([
+                ("cpu".to_owned(), q("50m")),
+                ("memory".to_owned(), q("50Mi")),
+            ])),
+            ..Default::default()
+        },
+        ..Container::default()
+    }]);
+    pod.spec.resources = Some(Box::new(core_v1::ResourceRequirements {
+        requests: Some(one("cpu", "50m")),
+        limits: None,
+        ..Default::default()
+    }));
+    rk_api_core::defaults::default_pod_level_resources(&mut pod);
+    let res = pod.spec.resources.as_deref().expect("pod resources");
+    let reqs = res.requests.as_ref().expect("requests");
+    let lims = res.limits.as_ref().expect("limits");
+    assert_eq!(
+        reqs.get("cpu").map(rk_api_meta::Quantity::as_str),
+        Some("50m")
+    );
+    assert_eq!(
+        reqs.get("memory").map(rk_api_meta::Quantity::as_str),
+        Some("50Mi")
+    );
+    assert_eq!(
+        lims.get("cpu").map(rk_api_meta::Quantity::as_str),
+        Some("50m")
+    );
+    assert_eq!(
+        lims.get("memory").map(rk_api_meta::Quantity::as_str),
+        Some("50Mi")
+    );
+    let once = pod.clone();
+    rk_api_core::defaults::default_pod_level_resources(&mut pod);
+    assert_eq!(pod, once);
+}
