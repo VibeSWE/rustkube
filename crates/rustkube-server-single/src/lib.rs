@@ -69,6 +69,7 @@ mod https;
 pub mod kube_proxy_urls;
 pub mod kubelet_configz;
 pub mod kubelet_env;
+mod kubelet_healthz;
 pub mod lb;
 mod lease_fence;
 pub use rustkube_server_base::log;
@@ -123,10 +124,11 @@ pub use config::{
     APISERVER_SERVICE_RANGE, AgentJoin, CniSettings, DEFAULT_BIND_ADDR, DEFAULT_CNI_BIN_DIR,
     DEFAULT_CNI_CONF_DIR, DEFAULT_COMPACTION_INTERVAL, DEFAULT_COMPACTION_RETENTION,
     DEFAULT_DATA_DIR, DEFAULT_EVENT_TTL, DEFAULT_HA_LEASE_DURATION, DEFAULT_HA_RENEW_DEADLINE,
-    DEFAULT_HA_RETRY_PERIOD, DEFAULT_KUBELET_CERT_TTL, DEFAULT_METRICS_BIND_ADDR,
-    DEFAULT_NODE_NAME, DEFAULT_POD_CIDR, DEFAULT_RT_CGROUP_PARENT, DEFAULT_RUNTIME_SOCKET,
-    DEFAULT_SERVICE_CIDR, DEFAULT_STARTUP_TIMEOUT, HaClusterConfig, Ipv4Cidr, MAX_EVENT_TTL,
-    ManagedRuntime, RuntimeMode, ServerConfig, StorageMode, WalSync, WalTuning,
+    DEFAULT_HA_RETRY_PERIOD, DEFAULT_HEALTHZ_PORT, DEFAULT_KUBELET_CERT_TTL,
+    DEFAULT_METRICS_BIND_ADDR, DEFAULT_NODE_NAME, DEFAULT_POD_CIDR, DEFAULT_RT_CGROUP_PARENT,
+    DEFAULT_RUNTIME_SOCKET, DEFAULT_SERVICE_CIDR, DEFAULT_STARTUP_TIMEOUT, HaClusterConfig,
+    Ipv4Cidr, MAX_EVENT_TTL, ManagedRuntime, RuntimeMode, ServerConfig, StorageMode, WalSync,
+    WalTuning,
 };
 pub use dns::{DnsMode, EndpointSliceObj, build_catalog};
 #[cfg(unix)]

@@ -328,7 +328,7 @@ pub fn build_rt_volume_manager(config: &ServerConfig) -> HostVolumeManager {
 /// stage / publish exactly the volumes it provisioned.
 #[must_use]
 pub fn build_rt_volume_manager_with(config: &ServerConfig, local: &LocalCsi) -> HostVolumeManager {
-    let kcfg = build_kubelet_config(config, None);
+    let kcfg = build_kubelet_config(config, None, 0);
     let volumes = HostVolumeManager::new(&kcfg.root_dir, true);
     if matches!(local, LocalCsi::Disabled) {
         return volumes;
@@ -355,7 +355,7 @@ where
     S: KvStore + 'static,
     S::Watch: 'static,
 {
-    let kcfg = build_kubelet_config(config, None);
+    let kcfg = build_kubelet_config(config, None, 0);
     let volumes = HostVolumeManager::new(&kcfg.root_dir, true);
     // F-321 A2-1: external CSI drivers (watcher, backend, `CSINode` / `Node`
     // publication) run whatever the built-in driver's state, as on the
@@ -977,16 +977,24 @@ where
     };
     // The kubelet endpoint's socket too: its port is published with the Node
     // (skipped when `--disable-agent` is set).
-    let kubelet_listener = if disable_agent {
+    let kubelet_listeners = if disable_agent {
         None
     } else {
-        match crate::node_proxy::reserve(&config).await {
-            Ok(l) => Some(l),
+        let streaming = match crate::node_proxy::reserve(&config).await {
+            Ok(l) => l,
             Err(e) => {
                 shutdown_store(store).await;
                 return Err(e);
             }
-        }
+        };
+        let healthz = match crate::kubelet_healthz::reserve(config.healthz_port).await {
+            Ok(l) => l,
+            Err(e) => {
+                shutdown_store(store).await;
+                return Err(e);
+            }
+        };
+        Some((streaming, healthz))
     };
 
     // 6. Run idempotent cluster bootstrap over the INTERNAL bootstrap Loopback
@@ -1143,11 +1151,12 @@ where
             return Err(e);
         }
     };
-    let kubelet_setup = match kubelet_listener {
-        Some(listener) => match KubeletEndpointSetup::new(
+    let kubelet_setup = match kubelet_listeners {
+        Some((listener, healthz_listener)) => match KubeletEndpointSetup::new(
             &config,
             &pki,
             listener,
+            healthz_listener,
             Arc::clone(&authn),
             Arc::clone(&metrics_authz),
         ) {
@@ -2103,6 +2112,16 @@ where
         self.kubelet_endpoint
             .as_ref()
             .and_then(KubeletEndpoint::local_addr)
+    }
+
+    /// Where the node's loopback-only (`127.0.0.1`) kubelet HTTP `/healthz`
+    /// listener listens (`--healthz-port`); `None` when disabled (`0`) or
+    /// `--disable-agent` is set.
+    #[must_use]
+    pub fn kubelet_healthz_addr(&self) -> Option<SocketAddr> {
+        self.kubelet_endpoint
+            .as_ref()
+            .and_then(KubeletEndpoint::healthz_addr)
     }
 
     /// Bound HTTPS metrics listener address, if enabled.
@@ -5173,13 +5192,18 @@ fn open_kubelet_checkpoints(kcfg: &mut KubeletConfig) -> Result<(), ServerError>
     Ok(())
 }
 
-fn build_kubelet_config(config: &ServerConfig, kubelet_port: Option<u16>) -> KubeletConfig {
+fn build_kubelet_config(
+    config: &ServerConfig,
+    kubelet_port: Option<u16>,
+    healthz_port: u16,
+) -> KubeletConfig {
     let mut kcfg = KubeletConfig::new(&config.node_name);
     kcfg.internal_ips = vec![config.node_ip.to_string()];
     // `daemonEndpoints.kubeletEndpoint.Port`: where the endpoint really listens.
     if let Some(port) = kubelet_port {
         kcfg.kubelet_port = i32::from(port);
     }
+    kcfg.healthz_port = healthz_port;
     kcfg.root_dir = config.data_dir.join("kubelet");
     kcfg.log_root = config.data_dir.join("logs");
     if config.local_csi {
@@ -5730,7 +5754,7 @@ where
     // RC16FA-09-B-R10-SERVER: a kubelet whose built-in driver failed to
     // open never starts over recorded publications it could not unpublish.
     crate::csi::check_failed_local_csi(config, local_csi)?;
-    let mut kcfg = build_kubelet_config(config, endpoint.port());
+    let mut kcfg = build_kubelet_config(config, endpoint.port(), endpoint.healthz_port());
     kcfg.pod_cidr = pod_cidr.map(str::to_owned);
     let endpoint = endpoint.with_configz(crate::kubelet_configz::render(
         &kcfg,
@@ -6031,7 +6055,7 @@ mod node_resource_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut cfg = ServerConfig::new(dir.path());
         let detected = rk_kubelet::allocation::detect_host_resources(dir.path(), None);
-        let kcfg_default = build_kubelet_config(&cfg, None);
+        let kcfg_default = build_kubelet_config(&cfg, None, 0);
         assert_eq!(kcfg_default.resources.cpu_millis, detected.cpu_millis);
         assert_eq!(kcfg_default.resources.memory_bytes, detected.memory_bytes);
         assert_eq!(
@@ -6043,7 +6067,7 @@ mod node_resource_tests {
         cfg.node_resources.memory_bytes = Some(8 * (1 << 30));
         cfg.node_resources.reserved_cpu_millis = Some(500);
         cfg.node_resources.reserved_memory_bytes = Some(1 << 30);
-        let kcfg_over = build_kubelet_config(&cfg, None);
+        let kcfg_over = build_kubelet_config(&cfg, None, 0);
         assert_eq!(kcfg_over.resources.cpu_millis, 4_000);
         assert_eq!(kcfg_over.resources.reserved_cpu_millis, 500);
         assert_eq!(kcfg_over.resources.reserved_memory_bytes, 1 << 30);

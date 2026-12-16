@@ -293,7 +293,7 @@ async fn register(shared: &Arc<Shared>, raw: &[u8]) -> Result<Vec<u8>, Status> {
         Ok(options) => options,
         Err(status) => {
             let error = format!(
-                "failed to dial device plugin {}: {status}",
+                "failed to get device plugin options: {status} ({})",
                 endpoint.display()
             );
             return Err(refuse(resource, error));
@@ -381,19 +381,22 @@ async fn session(
     probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let error = loop {
         // `Streaming::message` only awaits the next body frame, so losing
-        // the race to another branch drops no message.
+        // the race to another branch drops no message. Biased order ensures
+        // shutdown, takeover, or a ended/errored `ListAndWatch` stream always
+        // takes precedence over a periodic liveness probe tick.
         tokio::select! {
-            msg = stream.message() => match msg {
-                Ok(Some(resp)) => shared.registry.update(&resource, generation, &resp),
-                Ok(None) => break "ListAndWatch ended".to_owned(),
-                Err(status) => break format!("ListAndWatch: {status}"),
-            },
+            biased;
+            _ = stop.changed() => return,
             changed = owner.changed() => {
                 if changed.is_err() || *owner.borrow_and_update() != generation {
                     return; // replaced (or removed): the new owner reports.
                 }
             }
-            _ = stop.changed() => return,
+            msg = stream.message() => match msg {
+                Ok(Some(resp)) => shared.registry.update(&resource, generation, &resp),
+                Ok(None) => break "ListAndWatch ended".to_owned(),
+                Err(status) => break format!("ListAndWatch: {status}"),
+            },
             _ = probe.tick() => {
                 let call = Box::pin(channel.unary::<Empty, DevicePluginOptions>(
                     GET_DEVICE_PLUGIN_OPTIONS,

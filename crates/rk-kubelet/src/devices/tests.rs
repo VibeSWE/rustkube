@@ -344,6 +344,31 @@ fn node_resources_report_served_and_formerly_served_devices() {
 }
 
 #[test]
+fn node_resources_distinguish_absent_unhealthy_recovery_and_stopped_retention() {
+    // 1. Never registered (e.g. GetDevicePluginOptions failed): absent, not (0, 0).
+    let empty_plugins = Arc::new(Fake::default());
+    let store = Arc::new(CheckpointDir::in_memory());
+    let m = mgr(&empty_plugins, &store);
+    assert!(m.node_resources().is_empty());
+
+    // 2. Single healthy device -> (1, 1); unhealthy -> (1, 0); healthy again -> (1, 1).
+    let f = Fake::with(&["d0"]);
+    let m = mgr(&f, &store);
+    assert_eq!(m.node_resources(), [(GPU.to_owned(), 1, 1)]);
+    f.edit(|r| r.healthy.clear());
+    assert_eq!(m.node_resources(), [(GPU.to_owned(), 1, 0)]);
+    f.edit(|r| r.healthy = vec!["d0".to_owned()]);
+    assert_eq!(m.node_resources(), [(GPU.to_owned(), 1, 1)]);
+
+    // 3. Plugin stopped: allocatable=0 while capacity stays 1 during grace,
+    //    then retained (0, 0) once removed from the live registry.
+    f.edit(|r| r.usable = false);
+    assert_eq!(m.node_resources(), [(GPU.to_owned(), 1, 0)]);
+    f.resources.lock().unwrap().clear();
+    assert_eq!(m.node_resources(), [(GPU.to_owned(), 0, 0)]);
+}
+
+#[test]
 fn checkpoint_records_round_trip_any_bytes() {
     let mut pods: BTreeMap<String, PodDevices> = BTreeMap::new();
     pods.entry("u\t1".to_owned())

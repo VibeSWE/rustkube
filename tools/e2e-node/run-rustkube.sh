@@ -39,8 +39,8 @@ fetch_suite "$W"
 
 say "starting rustkube server"
 # The suite's helpers reach the kubelet as nodes/<node>:10250/proxy/... (framework.KubeletPort, upstream's
-# fixed port); RustKube binds an ephemeral kubelet port unless told otherwise.
-"$RK" server --kubelet-port 10250 > "$OUT/server.stdout" 2> "$OUT/server.log" &
+# fixed port) and probe loopback http://127.0.0.1:10248/healthz (device plugin specs); pass both explicitly.
+"$RK" server --kubelet-port 10250 --healthz-port 10248 > "$OUT/server.stdout" 2> "$OUT/server.log" &
 SRV=$!
 cleanup() {
   kill -TERM "$SRV" 2>/dev/null || true
@@ -68,11 +68,19 @@ TOKEN=$(k -n kube-system create token node-e2e --duration=6h)
 # What the suite's SynchronizedBeforeSuite needs before any spec: /configz through the node proxy.
 curl -fsSk -H "Authorization: Bearer $TOKEN" "$HOST/api/v1/nodes/$NODE/proxy/configz" > "$OUT/configz.json" \
   || say "warning: /api/v1/nodes/$NODE/proxy/configz failed (every spec will fail at suite setup)"
+CLUSTER_DOMAIN=""
+if [ -s "$OUT/configz.json" ]; then
+  CLUSTER_DOMAIN=$(python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print((d.get("kubeletconfig") or {}).get("clusterDomain") or "")' "$OUT/configz.json" 2>/dev/null || true)
+fi
+EXTRA_SUITE_FLAGS=()
+if [ -n "$CLUSTER_DOMAIN" ]; then
+  EXTRA_SUITE_FLAGS+=(--dns-domain="$CLUSTER_DOMAIN")
+fi
 { "$RK" --version 2>&1 || true; echo; k version; echo; k get nodes -o wide; echo; k get pods -A -o wide; } > "$OUT/cluster.txt" 2>&1
 say "node $NODE Ready at $HOST; running ginkgo (procs=$PROCS, timeout ${NODE_E2E_TIMEOUT_MIN}m)"
 
 rc=0
-run_suite "$OUT" "$PROCS" --start-services=false --host="$HOST" --bearer-token="$TOKEN" --node-name="$NODE" || rc=$?
+run_suite "$OUT" "$PROCS" --start-services=false --host="$HOST" --bearer-token="$TOKEN" --node-name="$NODE" ${EXTRA_SUITE_FLAGS[@]+"${EXTRA_SUITE_FLAGS[@]}"} || rc=$?
 k get events -A --sort-by=.lastTimestamp 2>/dev/null | tail -n 300 > "$OUT/events-tail.txt" || true
 k get pods -A -o wide > "$OUT/pods-after.txt" 2>&1 || true
 [ -s "$OUT/junit_01.xml" ] || { echo "no junit_01.xml (ginkgo exit $rc)"; exit 4; }

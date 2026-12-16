@@ -122,6 +122,9 @@ Options:
   --kubelet-port <PORT>        Kubelet HTTPS endpoint port on the node IP, serving
                                logs, exec, attach, port-forward and nodes/proxy to
                                the API server (default: 0 = ephemeral; upstream uses 10250)
+  --healthz-port <PORT>        Loopback-only (127.0.0.1) kubelet HTTP /healthz port
+                               serving GET/HEAD /healthz (default: 0 = disabled;
+                               upstream uses 10248)
   --proxy-backend-ca <PATH>    PEM CA bundle that https node-port backends of nodes/proxy
                                may chain to, besides the cluster CA (always verified; https
                                pod/service backends are not verified, as upstream)
@@ -1195,6 +1198,11 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
             state.cfg.kubelet_port = value
                 .parse::<u16>()
                 .map_err(|e| err_config(format!("invalid --kubelet-port {value:?}: {e}")))?;
+        }
+        "--healthz-port" => {
+            state.cfg.healthz_port = value
+                .parse::<u16>()
+                .map_err(|e| err_config(format!("invalid --healthz-port {value:?}: {e}")))?;
         }
         "--proxy-backend-ca" => state.cfg.proxy_backend_ca = Some(PathBuf::from(value)),
         "--service-cidr" | "--service-cluster-ip-range" => {
@@ -3054,6 +3062,7 @@ mod tests {
         assert!(cfg.managed_runtime.is_some());
         // Pods must reach the API through the `kubernetes` Service.
         assert_eq!(cfg.bind_addr, QUICKSTART_BIND_ADDR);
+        assert_eq!(cfg.healthz_port, 0);
         // Sandboxes keep the historical node identity and loopback listener.
         let Command::RunSingleNode(cfg) = parse_args(["server", "--fake-runtime"]).unwrap() else {
             panic!("expected RunSingleNode");
@@ -3062,14 +3071,35 @@ mod tests {
         assert_eq!(cfg.bind_addr, crate::config::DEFAULT_BIND_ADDR);
         assert_eq!(cfg.node_name, crate::config::DEFAULT_NODE_NAME);
         assert_eq!(cfg.node_ip, IpAddr::from([127, 0, 0, 1]));
+        assert_eq!(cfg.healthz_port, 0);
         // Explicit flags always win over the defaults.
-        let Command::RunSingleNode(cfg) =
-            parse_args(["server", "--node-name", "n1", "--node-ip", "10.0.0.9"]).unwrap()
-        else {
+        let Command::RunSingleNode(cfg) = parse_args([
+            "server",
+            "--node-name",
+            "n1",
+            "--node-ip",
+            "10.0.0.9",
+            "--healthz-port",
+            "10248",
+        ])
+        .unwrap() else {
             panic!("expected RunSingleNode");
         };
         assert_eq!(cfg.node_name, "n1");
         assert_eq!(cfg.node_ip, IpAddr::from([10, 0, 0, 9]));
+        assert_eq!(cfg.healthz_port, crate::config::DEFAULT_HEALTHZ_PORT);
+        let Command::RunSingleNode(cfg) =
+            parse_args(["server", "--fake-runtime", "--healthz-port=10248"]).unwrap()
+        else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(cfg.healthz_port, 10248);
+        let Command::RunSingleNode(cfg) = parse_args(["server", "--healthz-port=0"]).unwrap()
+        else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(cfg.healthz_port, 0);
+        assert!(parse_args(["server", "--healthz-port", "not-a-port"]).is_err());
         let Command::RunSingleNode(cfg) =
             parse_args(["server", "--bind-addr", "127.0.0.1:7443"]).unwrap()
         else {
