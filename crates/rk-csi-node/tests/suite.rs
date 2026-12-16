@@ -1140,8 +1140,7 @@ async fn mixed_equal_versions_retry_only_after_the_incumbent_leaves() {
     let _new_driver = next.serve(&new_sock).unwrap();
     let registry = CsiPluginRegistry::new();
     let mut cfg = watcher_config(&e.reg_dir);
-    // Every scan processes departures before new sockets. Observing the
-    // second refusal witnesses the unlink of the first refused registrar.
+    // In polling mode each scan processes departures before new sockets.
     cfg.force_polling = true;
     let watcher = PluginWatcher::new(cfg, registry.clone());
     let mut events = watcher.subscribe();
@@ -1159,10 +1158,16 @@ async fn mixed_equal_versions_retry_only_after_the_incumbent_leaves() {
 
     let candidate = || mixed_registrar(name, &new_sock, ["1.2.0+vendor.2", "1.1.0"]);
     let short_lived = candidate();
-    let transient = short_lived.serve(&e.reg_dir.join("short.sock")).unwrap();
+    let short = e.reg_dir.join("short.sock");
+    let transient = short_lived.serve(&short).unwrap();
+    assert!(short.try_exists().unwrap());
     let refused = short_lived.wait_for_status(T).await.unwrap();
     assert!(!refused.plugin_registered && refused.error.contains("validation failed"));
     drop(transient);
+    assert!(
+        !short.try_exists().unwrap(),
+        "the refused socket must be gone"
+    );
     let remaining = candidate();
     let replacement = e.reg_dir.join("remaining.sock");
     let _waiting = remaining.serve(&replacement).unwrap();
@@ -1171,14 +1176,31 @@ async fn mixed_equal_versions_retry_only_after_the_incumbent_leaves() {
     assert_eq!(next.call_count(NODE_GET_INFO), 0);
     assert_eq!(registry.get(name).unwrap().registration_socket, original);
 
+    // Inspect every departure from watcher startup through acceptance.
+    // The only socket whose removal can affect the registry is original.
+    wait_event(&mut events, |event| {
+        assert!(
+            !matches!(event, WatcherEvent::Deregistered { .. }),
+            "{event:?}"
+        );
+        matches!(event, WatcherEvent::Rejected { socket, .. } if socket == &replacement)
+    })
+    .await;
     drop(active);
     wait_event(&mut events, |event| {
-        matches!(event,
-            WatcherEvent::Deregistered { socket, .. } if socket == &original
-        )
+        if let WatcherEvent::Deregistered { socket, driver } = event {
+            assert_eq!(socket, &original);
+            assert_eq!(driver, name);
+            return true;
+        }
+        false
     })
     .await;
     wait_event(&mut events, |event| {
+        assert!(
+            !matches!(event, WatcherEvent::Deregistered { .. }),
+            "{event:?}"
+        );
         matches!(event,
             WatcherEvent::Registered { socket, .. } if socket == &replacement
         )
