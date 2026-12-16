@@ -97,8 +97,12 @@ impl VolumeBackend for LocalDriver {
 /// `fallback` (normally `rk_volume_manager::CsiRegistryBackend`).
 #[derive(Clone, Debug)]
 pub struct HybridBackend<B> {
-    local: LocalDriver,
+    local: Option<LocalDriver>,
     names: BTreeSet<String>,
+    /// Why the built-in driver is not served in-process (when `local` is
+    /// `None`): surfaced on a request naming it instead of falling through
+    /// to the external plugin registry.
+    local_error: Option<String>,
     fallback: B,
 }
 
@@ -108,16 +112,35 @@ impl<B: VolumeBackend> HybridBackend<B> {
     pub fn new(local: LocalDriver, fallback: B) -> Self {
         let names = BTreeSet::from([local.name().to_owned()]);
         Self {
-            local,
+            local: Some(local),
             names,
+            local_error: None,
             fallback,
         }
     }
 
-    /// The built-in driver.
+    /// No built-in driver: `local_name` (when given) is answered with
+    /// `Unavailable` carrying `reason`, and every other driver goes to
+    /// `fallback` (so external CSI drivers work even when the built-in local
+    /// driver is disabled or failed to open).
     #[must_use]
-    pub fn local(&self) -> &LocalDriver {
-        &self.local
+    pub fn without_local(
+        local_name: impl Into<String>,
+        reason: impl Into<String>,
+        fallback: B,
+    ) -> Self {
+        Self {
+            local: None,
+            names: BTreeSet::from([local_name.into()]),
+            local_error: Some(reason.into()),
+            fallback,
+        }
+    }
+
+    /// The built-in driver, when one is served in-process.
+    #[must_use]
+    pub fn local(&self) -> Option<&LocalDriver> {
+        self.local.as_ref()
     }
 
     /// The fallback backend.
@@ -129,12 +152,24 @@ impl<B: VolumeBackend> HybridBackend<B> {
     fn is_local(&self, driver: &str) -> bool {
         self.names.contains(driver)
     }
+
+    fn local_unavailable(&self, driver: &str) -> Status {
+        Status::new(
+            Code::Unavailable,
+            self.local_error.clone().unwrap_or_else(|| {
+                format!("the built-in CSI driver {driver} is not served on this node")
+            }),
+        )
+    }
 }
 
 impl<B: VolumeBackend> VolumeBackend for HybridBackend<B> {
     async fn node_capabilities(&self, driver: &str) -> Result<NodeCapabilities, Status> {
         if self.is_local(driver) {
-            self.local.node_capabilities(driver).await
+            let Some(local) = &self.local else {
+                return Err(self.local_unavailable(driver));
+            };
+            local.node_capabilities(driver).await
         } else {
             self.fallback.node_capabilities(driver).await
         }
@@ -146,7 +181,10 @@ impl<B: VolumeBackend> VolumeBackend for HybridBackend<B> {
         req: NodeStageVolumeRequest,
     ) -> Result<(), Status> {
         if self.is_local(driver) {
-            VolumeBackend::node_stage_volume(&self.local, driver, req).await
+            let Some(local) = &self.local else {
+                return Err(self.local_unavailable(driver));
+            };
+            VolumeBackend::node_stage_volume(local, driver, req).await
         } else {
             self.fallback.node_stage_volume(driver, req).await
         }
@@ -158,7 +196,10 @@ impl<B: VolumeBackend> VolumeBackend for HybridBackend<B> {
         req: NodeUnstageVolumeRequest,
     ) -> Result<(), Status> {
         if self.is_local(driver) {
-            VolumeBackend::node_unstage_volume(&self.local, driver, req).await
+            let Some(local) = &self.local else {
+                return Err(self.local_unavailable(driver));
+            };
+            VolumeBackend::node_unstage_volume(local, driver, req).await
         } else {
             self.fallback.node_unstage_volume(driver, req).await
         }
@@ -170,7 +211,10 @@ impl<B: VolumeBackend> VolumeBackend for HybridBackend<B> {
         req: NodePublishVolumeRequest,
     ) -> Result<(), Status> {
         if self.is_local(driver) {
-            VolumeBackend::node_publish_volume(&self.local, driver, req).await
+            let Some(local) = &self.local else {
+                return Err(self.local_unavailable(driver));
+            };
+            VolumeBackend::node_publish_volume(local, driver, req).await
         } else {
             self.fallback.node_publish_volume(driver, req).await
         }
@@ -182,7 +226,10 @@ impl<B: VolumeBackend> VolumeBackend for HybridBackend<B> {
         req: NodeUnpublishVolumeRequest,
     ) -> Result<(), Status> {
         if self.is_local(driver) {
-            VolumeBackend::node_unpublish_volume(&self.local, driver, req).await
+            let Some(local) = &self.local else {
+                return Err(self.local_unavailable(driver));
+            };
+            VolumeBackend::node_unpublish_volume(local, driver, req).await
         } else {
             self.fallback.node_unpublish_volume(driver, req).await
         }
@@ -194,7 +241,10 @@ impl<B: VolumeBackend> VolumeBackend for HybridBackend<B> {
         req: NodeExpandVolumeRequest,
     ) -> Result<i64, Status> {
         if self.is_local(driver) {
-            VolumeBackend::node_expand_volume(&self.local, driver, req).await
+            let Some(local) = &self.local else {
+                return Err(self.local_unavailable(driver));
+            };
+            VolumeBackend::node_expand_volume(local, driver, req).await
         } else {
             self.fallback.node_expand_volume(driver, req).await
         }

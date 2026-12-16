@@ -1357,6 +1357,42 @@ async fn stale_claim_cache_never_releases_a_bound_volume() {
     stop(h).await;
 }
 
+/// A PV rebound to another claim (generic volume populator flow) makes the
+/// previous claim `Lost` immediately, so the populator can clean up its
+/// prime PVC and release the original claim's finalizer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rebound_volume_marks_previous_claim_lost() {
+    let server = FakeServer::new();
+    make_ns(&server, "rebind").await;
+    server.create_now(class("std", "Immediate", "kubernetes.io/no-provisioner"));
+    server.create_now(pv("vol", "1Gi", "std", None));
+    server.create_now(pvc("rebind", "prime", "1Gi", "std"));
+    let h = start(
+        &server,
+        storage_config(&[ControllerName::PersistentVolumeBinder]),
+    )
+    .await;
+    eventually(&server, "rebind", "prime claim bound", || {
+        pvc_of(&server, "rebind", "prime").is_some_and(|c| c.status.phase == "Bound")
+    })
+    .await;
+    let target = server.create_now(pvc("rebind", "target", "1Gi", "std"));
+    let mut v = pv_of(&server, "vol").unwrap();
+    let claim_ref = v.spec.claim_ref.as_deref_mut().unwrap();
+    "target".clone_into(&mut claim_ref.name);
+    claim_ref.uid.clone_from(&target.metadata.uid);
+    server.update_now(v);
+    eventually(&server, "rebind", "target claim bound", || {
+        pvc_of(&server, "rebind", "target").is_some_and(|c| c.status.phase == "Bound")
+    })
+    .await;
+    eventually(&server, "rebind", "prime claim marked Lost", || {
+        pvc_of(&server, "rebind", "prime").is_some_and(|c| c.status.phase == "Lost")
+    })
+    .await;
+    stop(h).await;
+}
+
 // ---------------------------------------------------------------------------
 // Astra 6.2 R2 regressions
 // ---------------------------------------------------------------------------

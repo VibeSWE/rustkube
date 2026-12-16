@@ -276,6 +276,28 @@ pub enum ClaimDecision {
     Provision(String),
 }
 
+/// Whether `pvc` references a custom (non-PVC, non-snapshot) volume data
+/// source, e.g. `dataSourceRef: {apiGroup: hello.example.com, kind: Hello}`.
+/// Such claims are populated by the generic volume-populator flow: a prime
+/// PVC is provisioned by this driver and its PV is rebound to the claim; the
+/// claim itself must be ignored here (not failed with ProvisioningFailed).
+fn has_custom_data_source(pvc: &PersistentVolumeClaim) -> bool {
+    fn custom(group: Option<&str>, kind: &str) -> bool {
+        let group = group.unwrap_or_default();
+        !(group.is_empty() && kind == "PersistentVolumeClaim")
+            && !(group == "snapshot.storage.k8s.io" && kind == "VolumeSnapshot")
+    }
+    pvc.spec
+        .data_source_ref
+        .as_deref()
+        .is_some_and(|d| custom(d.api_group.as_deref(), &d.kind))
+        || pvc
+            .spec
+            .data_source
+            .as_deref()
+            .is_some_and(|d| custom(d.api_group.as_deref(), &d.kind))
+}
+
 /// Decides what to do with `pvc` given its (cached) class, the existing
 /// PV names and this `node`.
 #[must_use]
@@ -293,6 +315,7 @@ pub fn decide_claim(
     if pvc.metadata.deletion_timestamp.is_some()
         || !pvc.spec.volume_name.is_empty()
         || pvc.status.phase == "Bound"
+        || has_custom_data_source(pvc)
     {
         return ClaimDecision::Skip;
     }
@@ -314,6 +337,51 @@ pub fn decide_claim(
         None if delayed => ClaimDecision::Wait,
         _ => ClaimDecision::Provision(handed.to_owned()),
     }
+}
+
+fn topology_terms_match(
+    terms: &[rk_api_core::TopologySelectorTerm],
+    labels: &BTreeMap<String, String>,
+) -> bool {
+    if terms.is_empty() {
+        return true;
+    }
+    terms
+        .iter()
+        .filter(|t| !t.match_label_expressions.is_empty())
+        .any(|t| {
+            t.match_label_expressions.iter().all(|r| {
+                labels.get(&r.key).is_some_and(|v| {
+                    r.values
+                        .as_deref()
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|x| x == v)
+                })
+            })
+        })
+}
+
+/// Node chosen for an immediate-binding local volume: the lexicographically
+/// smallest Node whose labels satisfy `StorageClass.allowedTopologies`
+/// (`fallback` when no Node list is available). Every per-node provisioner
+/// computes the same choice, so exactly one creates the node-local volume.
+#[must_use]
+pub fn select_provision_node(nodes: &[Node], class: &StorageClass, fallback: &str) -> String {
+    let empty = BTreeMap::new();
+    nodes
+        .iter()
+        .filter(|n| {
+            !n.metadata.name.is_empty()
+                && topology_terms_match(
+                    &class.allowed_topologies,
+                    n.metadata.labels.as_ref().unwrap_or(&empty),
+                )
+        })
+        .map(|n| n.metadata.name.as_str())
+        .min()
+        .unwrap_or(fallback)
+        .to_owned()
 }
 
 fn storage_request_bytes(pvc: &PersistentVolumeClaim) -> Result<i64, String> {
@@ -924,9 +992,9 @@ fn live_class_drift(
         .map(|why| format!("StorageClass {:?}: {why}", live.metadata.name))
 }
 
-/// The node's `CSINode` with the built-in driver listed (no topology keys:
-/// provisioned PVs use `kubernetes.io/hostname` affinity). `None` when it
-/// already lists it with this `node`'s id.
+/// The node's `CSINode` with the built-in driver listed and advertising its
+/// topology key ([`TOPOLOGY_KEY`], value = node name). `None` when it already
+/// lists it with this `node`'s id and topology key.
 #[must_use]
 pub fn csi_node_with_driver(existing: Option<&CSINode>, node: &str) -> Option<CSINode> {
     let mut c = existing.cloned().unwrap_or_else(|| CSINode {
@@ -940,18 +1008,20 @@ pub fn csi_node_with_driver(existing: Option<&CSINode>, node: &str) -> Option<CS
         },
         ..CSINode::default()
     });
+    let want_keys = vec![TOPOLOGY_KEY.to_owned()];
     let drivers = c.spec.drivers.get_or_insert_with(Vec::new);
     if let Some(d) = drivers.iter_mut().find(|d| d.name == DRIVER_NAME) {
-        if d.node_id == node {
+        if d.node_id == node && d.topology_keys.as_deref() == Some(want_keys.as_slice()) {
             return None;
         }
         d.node_id = node.to_owned();
+        d.topology_keys = Some(want_keys);
         return Some(c);
     }
     drivers.push(CSINodeDriver {
         name: DRIVER_NAME.to_owned(),
         node_id: node.to_owned(),
-        topology_keys: None,
+        topology_keys: Some(want_keys),
         allocatable: None,
     });
     Some(c)
@@ -1093,6 +1163,82 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
         }
     }
 
+    /// Whether this per-node provisioner owns provisioning `pvc` now.
+    /// Immediate-binding claims pick the lexicographically smallest Node
+    /// matching `class.allowed_topologies`. If the provisioner role predates
+    /// the `list nodes` grant (upgrade compatibility), fall back to checking
+    /// this node's own labels via `get nodes`, which the role always had.
+    async fn should_provision_here(
+        &mut self,
+        pvc: &PersistentVolumeClaim,
+        class: &StorageClass,
+        key: &str,
+        nodes: &mut Option<Vec<Node>>,
+        nodes_list_denied: &mut bool,
+    ) -> bool {
+        if !*nodes_list_denied && nodes.is_none() {
+            match self
+                .client
+                .list_typed::<Kube<Node>>(
+                    &self.ctx,
+                    NamespaceScope::Cluster,
+                    &ListOptions::default(),
+                )
+                .await
+            {
+                Ok(list) => {
+                    *nodes = Some(list.items.into_iter().map(|n| n.0).collect::<Vec<_>>());
+                }
+                Err(e) if e.is_forbidden() => *nodes_list_denied = true,
+                Err(e) => {
+                    self.warn(
+                        key,
+                        claim_ref(pvc),
+                        "ProvisioningFailed",
+                        format!("list nodes for topology selection: {e}"),
+                    )
+                    .await;
+                    return false;
+                }
+            }
+        }
+        if *nodes_list_denied {
+            return match self
+                .client
+                .get_typed::<Kube<Node>>(
+                    &self.ctx,
+                    NamespaceScope::Cluster,
+                    &self.node,
+                    &GetOptions::default(),
+                )
+                .await
+            {
+                Ok(node) => {
+                    let empty = BTreeMap::new();
+                    topology_terms_match(
+                        &class.allowed_topologies,
+                        node.0.metadata.labels.as_ref().unwrap_or(&empty),
+                    )
+                }
+                Err(e) => {
+                    self.warn(
+                        key,
+                        claim_ref(pvc),
+                        "ProvisioningFailed",
+                        format!("get node for topology selection: {e}"),
+                    )
+                    .await;
+                    false
+                }
+            };
+        }
+        let chosen = nodes.as_deref().map_or_else(
+            || self.node.clone(),
+            |ns| select_provision_node(ns, class, &self.node),
+        );
+        chosen == self.node
+    }
+
     /// One level-triggered pass over the informer caches: provision every
     /// claim handed to us, reconcile uncommitted volumes, reclaim every
     /// volume due for deletion, and prune retry state for deleted /
@@ -1110,12 +1256,33 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
         // same pass without waiting for restart.
         Box::pin(self.reconcile_uncommitted(&mut active_keys)).await;
 
+        // Fetched lazily only when an immediate-binding claim must be assigned
+        // to one node deterministically across per-node local provisioners.
+        let mut nodes: Option<Vec<Node>> = None;
+        let mut nodes_list_denied = false;
         for pvc in pvcs {
             let pvc = &pvc.0;
             let class = resolve_claim_class(pvc, &classes);
             let key = format!("pvc/{}/{}", pvc.metadata.namespace, pvc.metadata.name);
             match decide_claim(pvc, class, &pv_names, &self.node) {
                 ClaimDecision::Provision(prov) => {
+                    if let Some(class) = class {
+                        let delayed =
+                            class.volume_binding_mode.as_deref() == Some("WaitForFirstConsumer");
+                        if !delayed
+                            && annotation(&pvc.metadata, ANN_SELECTED_NODE).is_none()
+                            && !Box::pin(self.should_provision_here(
+                                pvc,
+                                class,
+                                &key,
+                                &mut nodes,
+                                &mut nodes_list_denied,
+                            ))
+                            .await
+                        {
+                            continue;
+                        }
+                    }
                     active_keys.insert(key.clone());
                     if self.retries.ready(&key) {
                         if let (Some(class), Some(name)) = (class, volume_name_for(pvc)) {
@@ -2388,13 +2555,48 @@ pub async fn run_local_csi_provisioner<C>(
     client: C,
     driver: LocalDriver,
     node: String,
+    shutdown: ShutdownSignal,
+) where
+    C: RkClient + Clone + Send + Sync + 'static,
+{
+    run_local_csi_provisioner_inner(client, driver, node, shutdown, false).await;
+}
+
+/// [`run_local_csi_provisioner`] for a joined node (`rustkube agent`) whose
+/// only credential is the node's own client certificate: every request
+/// impersonates [`provisioner_identity`] (the server authorizes a node to
+/// impersonate exactly that user in agent-join mode), so the existing
+/// least-privilege provisioner role applies unchanged.
+pub async fn run_local_csi_provisioner_impersonating<C>(
+    client: C,
+    driver: LocalDriver,
+    node: String,
+    shutdown: ShutdownSignal,
+) where
+    C: RkClient + Clone + Send + Sync + 'static,
+{
+    run_local_csi_provisioner_inner(client, driver, node, shutdown, true).await;
+}
+
+async fn run_local_csi_provisioner_inner<C>(
+    client: C,
+    driver: LocalDriver,
+    node: String,
     mut shutdown: ShutdownSignal,
+    impersonate: bool,
 ) where
     C: RkClient + Clone + Send + Sync + 'static,
 {
     let mut backoff = RETRY_INITIAL;
     while !shutdown.is_triggered() {
-        let ran = Box::pin(run_once(&client, &driver, &node, &mut shutdown)).await;
+        let ran = Box::pin(run_once(
+            &client,
+            &driver,
+            &node,
+            &mut shutdown,
+            impersonate,
+        ))
+        .await;
         if ran {
             return;
         }
@@ -2414,11 +2616,19 @@ async fn run_once<C>(
     driver: &LocalDriver,
     node: &str,
     shutdown: &mut ShutdownSignal,
+    impersonate: bool,
 ) -> bool
 where
     C: RkClient + Clone + Send + Sync + 'static,
 {
-    let ctx = RequestContext::new(provisioner_identity());
+    let ctx = if impersonate {
+        // No groups on the impersonation target: the server defaults
+        // `system:authenticated` after authorizing the username alone.
+        RequestContext::new(provisioner_identity())
+            .with_impersonate(Identity::new(USER_LOCAL_CSI_PROVISIONER))
+    } else {
+        RequestContext::new(provisioner_identity())
+    };
     let factory = SharedInformerFactory::with_default_config(
         client.clone(),
         InformerConfig::new()
@@ -2828,6 +3038,56 @@ mod tests {
     }
 
     #[test]
+    fn custom_volume_data_source_claims_are_left_to_the_populator() {
+        let none = BTreeSet::new();
+        let imm = class("fast", DRIVER_NAME, false);
+        let mut c = pvc("fast", &[(ANN_STORAGE_PROVISIONER, DRIVER_NAME)]);
+        c.spec.data_source_ref = Some(Box::new(rk_api_core::TypedObjectReference {
+            api_group: Some("hello.example.com".to_owned()),
+            kind: "Hello".to_owned(),
+            name: "example-hello".to_owned(),
+            namespace: None,
+        }));
+        assert_eq!(
+            decide_claim(&c, Some(&imm), &none, "n1"),
+            ClaimDecision::Skip
+        );
+        // The prime claim the populator creates has no data source and is
+        // provisioned normally.
+        let prime = pvc("fast", &[(ANN_STORAGE_PROVISIONER, DRIVER_NAME)]);
+        assert_eq!(
+            decide_claim(&prime, Some(&imm), &none, "n1"),
+            ClaimDecision::Provision(DRIVER_NAME.to_owned())
+        );
+    }
+
+    #[test]
+    fn immediate_provisioning_node_honors_allowed_topologies_deterministically() {
+        use rk_api_core::{TopologySelectorLabelRequirement, TopologySelectorTerm};
+        let node = |name: &str, topo: &str| {
+            let mut n = Node::default();
+            n.metadata.name = name.to_owned();
+            n.metadata.labels = Some(BTreeMap::from([(TOPOLOGY_KEY.to_owned(), topo.to_owned())]));
+            n
+        };
+        let nodes = [node("wk", "worker"), node("cp", "control-plane")];
+        let mut sc = class("fast", DRIVER_NAME, false);
+        assert_eq!(select_provision_node(&nodes, &sc, "cp"), "cp");
+        sc.allowed_topologies = vec![TopologySelectorTerm {
+            match_label_expressions: vec![TopologySelectorLabelRequirement {
+                key: TOPOLOGY_KEY.to_owned(),
+                values: Some(vec!["worker".to_owned()]),
+            }],
+        }];
+        assert_eq!(select_provision_node(&nodes, &sc, "cp"), "wk");
+        sc.allowed_topologies[0].match_label_expressions[0].values =
+            Some(vec!["control-plane".to_owned()]);
+        assert_eq!(select_provision_node(&nodes, &sc, "wk"), "cp");
+        sc.allowed_topologies[0].match_label_expressions[0].values = Some(vec!["other".to_owned()]);
+        assert_eq!(select_provision_node(&nodes, &sc, "wk"), "wk");
+    }
+
+    #[test]
     fn csi_node_lists_the_driver_once() {
         let fresh = csi_node_with_driver(None, "n1").expect("created");
         assert_eq!(fresh.metadata.name, "n1");
@@ -2837,6 +3097,10 @@ mod tests {
             drivers
                 .iter()
                 .all(|d| d.name == DRIVER_NAME && d.node_id == "n1")
+        );
+        assert_eq!(
+            drivers[0].topology_keys.as_deref(),
+            Some(&[TOPOLOGY_KEY.to_owned()][..])
         );
         assert!(csi_node_with_driver(Some(&fresh), "n1").is_none());
         let mut other = fresh;

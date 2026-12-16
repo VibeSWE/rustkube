@@ -147,6 +147,7 @@ fn registered(
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect(),
         capabilities: NodeCapabilities::STAGE_UNSTAGE_VOLUME,
+        legacy_kubelet_paths: false,
         client: CsiNodeClient::new("/nonexistent/csi.sock", Duration::from_secs(1)),
     }
 }
