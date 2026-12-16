@@ -45,6 +45,14 @@ on:
         description: "ConfigMaps in offline snapshot import benchmark"
         type: string
         default: "8192"
+      include_instruction_counts:
+        description: "Collect deterministic instruction/cache counts (Valgrind Cachegrind) & hardware PMU when available"
+        type: boolean
+        default: true
+      cachegrind_objects:
+        description: "ConfigMaps in deterministic Cachegrind instruction-count run"
+        type: string
+        default: "512"
 
 permissions:
   contents: read
@@ -90,6 +98,16 @@ jobs:
           FORGE_HOME="$HOME/.forge" ./scripts/install-forge.sh "$FORGE_VERSION" "$host"
           echo "FORGE_HOME=$HOME/.forge" >> "$GITHUB_ENV"
 
+      - name: Install Valgrind (for deterministic instruction & cache counts)
+        if: inputs.include_instruction_counts != false
+        run: |
+          if ! command -v valgrind >/dev/null 2>&1; then
+            sudo rm -f /etc/apt/sources.list.d/*microsoft*
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends valgrind
+          fi
+          valgrind --version
+
       # Cache Cargo's downloaded crate sources ONLY (never target/ or Forge store)
       # so network downloads stay fast while all compile timings remain 100% cold.
       - name: Cache Cargo crate sources
@@ -108,6 +126,8 @@ jobs:
           FORGE_POLICY: ${{ inputs.forge_policy || 'z' }}
           CARGO_RELEASE_PROFILE: ${{ inputs.cargo_release_profile || 'release' }}
           INCLUDE_DEBUG_BUILD: ${{ inputs.include_debug_build }}
+          INCLUDE_INSTRUCTION_COUNTS: ${{ inputs.include_instruction_counts }}
+          CACHEGRIND_OBJECTS: ${{ inputs.cachegrind_objects || '512' }}
           BUILD_JOBS: ${{ inputs.build_jobs || '4' }}
           DURATION: ${{ inputs.duration || '30' }}
           CONCURRENCY: ${{ inputs.concurrency || '8' }}
@@ -118,6 +138,9 @@ jobs:
           extra_args=()
           if [[ "${INCLUDE_DEBUG_BUILD}" == "true" ]]; then
             extra_args+=(--include-debug-build)
+          fi
+          if [[ "${INCLUDE_INSTRUCTION_COUNTS}" != "false" ]]; then
+            extra_args+=(--include-instruction-counts --cachegrind-objects "$CACHEGRIND_OBJECTS")
           fi
           python3 -B tools/bench-cargo-vs-forge/bench.py \
             --out-dir bench-out \
