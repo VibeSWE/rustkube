@@ -1,42 +1,51 @@
 {
  "gates": {
-  "iteration": "conformance-70: READY | conformance-100: not yet (latest full run 461/462, best 461/462; needs 2 consecutive 462/462 full runs on the same build; 462 needs the 2 multi-node specs, impossible on a single-node venue until a multi-node venue exists)",
+  "iteration": "conformance-70: not yet (31 full run(s); need the last 2 with regressions=0, pass>=324) | conformance-100: not yet (latest full run 460/462, best 461/462; needs 2 consecutive 462/462 full runs on the same build; 462 needs the 2 multi-node specs, impossible on a single-node venue until a multi-node venue exists)",
   "policy": "conformance-70: not yet (0 full run(s); need the last 2 with regressions=0, pass>=324) | conformance-100: not yet (latest full run 0/462, best 0/462; needs 2 consecutive 462/462 full runs on the same build; 462 needs the 2 multi-node specs, impossible on a single-node venue until a multi-node venue exists)"
  },
  "last_complete": {
   "counts": {
-   "passed": 461,
+   "failed": 1,
+   "passed": 460,
    "timing-parallel": 1
   },
   "date": "2026-12-16",
   "flaky": [],
   "mode": "full",
   "newly_passing": 0,
-  "pass": 461,
-  "regressed_specs": [],
-  "regressions": 0,
-  "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/49697631250",
-  "sha": "1f5f89010014c261a7594a2a2dceb4310d127637",
-  "sha8": "1f5f8901",
+  "pass": 460,
+  "regressed_specs": [
+   "[sig-api-machinery] ResourceQuota should apply changes to a resourcequota status [Conformance]"
+  ],
+  "regressions": 1,
+  "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/49713102944",
+  "sha": "a14cf07aede830bdf5aa1af2acc4966f3fa6c0f2",
+  "sha8": "a14cf07a",
   "status": "complete",
   "total": 462
  },
  "latest": {
-  "counts": {},
+  "counts": {
+   "failed": 1,
+   "passed": 460,
+   "timing-parallel": 1
+  },
   "date": "2026-12-16",
-  "flaky": null,
+  "flaky": [],
   "mode": "full",
-  "newly_passing": null,
-  "pass": 0,
-  "regressed_specs": null,
-  "regressions": null,
-  "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/49702769244",
-  "sha": "52b9baae200bbff33589bb6de3874aea32017239",
-  "sha8": "52b9baae",
-  "status": "setup-failed",
+  "newly_passing": 0,
+  "pass": 460,
+  "regressed_specs": [
+   "[sig-api-machinery] ResourceQuota should apply changes to a resourcequota status [Conformance]"
+  ],
+  "regressions": 1,
+  "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/49713102944",
+  "sha": "a14cf07aede830bdf5aa1af2acc4966f3fa6c0f2",
+  "sha8": "a14cf07a",
+  "status": "complete",
   "total": 462
  },
  "note": "GitHub iteration runs (no RC manifest): never qualifying, never update conformance/ledger.toml",
  "schema": 1,
- "updated": "2026-12-16T03:11:28Z"
+ "updated": "2026-12-16T04:53:46Z"
 }
