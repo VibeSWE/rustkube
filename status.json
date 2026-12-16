@@ -1,45 +1,51 @@
 {
  "gates": {
-  "iteration": "conformance-70: READY | conformance-100: not yet (latest full run 461/462, best 461/462; needs 2 consecutive 462/462 full runs on the same build; 462 needs the 2 multi-node specs, impossible on a single-node venue until a multi-node venue exists)",
+  "iteration": "conformance-70: READY | conformance-100: not yet (latest full run 460/462, best 461/462; needs 2 consecutive 462/462 full runs on the same build; 462 needs the 2 multi-node specs, impossible on a single-node venue until a multi-node venue exists)",
   "policy": "conformance-70: not yet (0 full run(s); need the last 2 with regressions=0, pass>=324) | conformance-100: not yet (latest full run 0/462, best 0/462; needs 2 consecutive 462/462 full runs on the same build; 462 needs the 2 multi-node specs, impossible on a single-node venue until a multi-node venue exists)"
  },
  "last_complete": {
   "counts": {
-   "passed": 461,
+   "failed": 1,
+   "passed": 460,
    "timing-parallel": 1
   },
   "date": "2026-12-16",
-  "flaky": [],
+  "flaky": [
+   "[sig-node] Pod InPlace Resize Container resize pod via the replace endpoint [MinimumKubeletVersion:1.34] [Conformance]"
+  ],
   "mode": "full",
   "newly_passing": 0,
-  "pass": 461,
+  "pass": 460,
   "regressed_specs": [],
   "regressions": 0,
-  "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/49896078539",
-  "sha": "fdb66168f50437d16c1ac11d2fe1f49118ddc0fe",
-  "sha8": "fdb66168",
+  "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/49899383447",
+  "sha": "62427982ff62194be7285cc9c14312204e962429",
+  "sha8": "62427982",
   "status": "complete",
   "total": 462
  },
  "latest": {
   "counts": {
-   "passed": 461,
+   "failed": 1,
+   "passed": 460,
    "timing-parallel": 1
   },
   "date": "2026-12-16",
-  "flaky": [],
+  "flaky": [
+   "[sig-node] Pod InPlace Resize Container resize pod via the replace endpoint [MinimumKubeletVersion:1.34] [Conformance]"
+  ],
   "mode": "full",
   "newly_passing": 0,
-  "pass": 461,
+  "pass": 460,
   "regressed_specs": [],
   "regressions": 0,
-  "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/49896078539",
-  "sha": "fdb66168f50437d16c1ac11d2fe1f49118ddc0fe",
-  "sha8": "fdb66168",
+  "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/49899383447",
+  "sha": "62427982ff62194be7285cc9c14312204e962429",
+  "sha8": "62427982",
   "status": "complete",
   "total": 462
  },
  "note": "GitHub iteration runs (no RC manifest): never qualifying, never update conformance/ledger.toml",
  "schema": 1,
- "updated": "2026-12-16T21:12:32Z"
+ "updated": "2026-12-16T22:04:31Z"
 }
