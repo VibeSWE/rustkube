@@ -30,7 +30,10 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rk_api_core::{Secret, ServiceAccount};
-use rk_authn::{SECRET_TYPE_SERVICE_ACCOUNT_TOKEN, ServiceAccountTokenAuthenticator};
+use rk_authn::{
+    LEGACY_TOKEN_INVALID_SINCE_LABEL, LEGACY_TOKEN_LAST_USED_LABEL,
+    SECRET_TYPE_SERVICE_ACCOUNT_TOKEN, ServiceAccountTokenAuthenticator,
+};
 use rk_client_api::{GetOptions, NamespaceScope, RkClient, UpdateOptions};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
@@ -555,4 +558,280 @@ mod tests {
             "no root CA: ca.crt optional"
         );
     }
+
+    #[test]
+    fn legacy_token_cleaner_marks_clears_and_deletes_unused_secrets() {
+        let now = 1_750_000_000i64; // 2025-06-15
+        let period = DEFAULT_LEGACY_TOKEN_CLEAN_UP_PERIOD_SECS; // 365 days
+
+        // Recently used -> NoOp.
+        let mut fresh = secret(&[(SA_NAME_ANNOTATION, "app")], &[(DATA_TOKEN, b"tok")]);
+        fresh.metadata.labels = Some(BTreeMap::from([(
+            LEGACY_TOKEN_LAST_USED_LABEL.to_owned(),
+            "2025-06-01".to_owned(),
+        )]));
+        assert_eq!(
+            evaluate_legacy_token_cleanup(&fresh, now, period),
+            LegacyTokenCleanerDecision::NoOp
+        );
+
+        // Unused for > 365 days -> MarkInvalidSince(today).
+        let mut stale = secret(&[(SA_NAME_ANNOTATION, "app")], &[(DATA_TOKEN, b"tok")]);
+        stale.metadata.labels = Some(BTreeMap::from([(
+            LEGACY_TOKEN_LAST_USED_LABEL.to_owned(),
+            "2024-01-01".to_owned(),
+        )]));
+        assert_eq!(
+            evaluate_legacy_token_cleanup(&stale, now, period),
+            LegacyTokenCleanerDecision::MarkInvalidSince("2025-06-15".to_owned())
+        );
+
+        // Marked invalid > 365 days ago -> DeleteSecret.
+        let mut expired = secret(&[(SA_NAME_ANNOTATION, "app")], &[(DATA_TOKEN, b"tok")]);
+        expired.metadata.labels = Some(BTreeMap::from([
+            (
+                LEGACY_TOKEN_LAST_USED_LABEL.to_owned(),
+                "2023-01-01".to_owned(),
+            ),
+            (
+                LEGACY_TOKEN_INVALID_SINCE_LABEL.to_owned(),
+                "2024-06-01".to_owned(),
+            ),
+        ]));
+        assert_eq!(
+            evaluate_legacy_token_cleanup(&expired, now, period),
+            LegacyTokenCleanerDecision::DeleteSecret
+        );
+
+        // Used again after invalid-since was stamped -> ClearInvalidSince.
+        let mut revived = secret(&[(SA_NAME_ANNOTATION, "app")], &[(DATA_TOKEN, b"tok")]);
+        revived.metadata.labels = Some(BTreeMap::from([
+            (
+                LEGACY_TOKEN_LAST_USED_LABEL.to_owned(),
+                "2025-06-10".to_owned(),
+            ),
+            (
+                LEGACY_TOKEN_INVALID_SINCE_LABEL.to_owned(),
+                "2025-06-01".to_owned(),
+            ),
+        ]));
+        assert_eq!(
+            evaluate_legacy_token_cleanup(&revived, now, period),
+            LegacyTokenCleanerDecision::ClearInvalidSince
+        );
+    }
+}
+
+/// Upstream `legacy-serviceaccount-token-cleaner-controller` name.
+pub const LEGACY_TOKEN_CLEANER_CONTROLLER_NAME: &str =
+    "legacy-serviceaccount-token-cleaner-controller";
+/// Default cleanup period (365 days, matching upstream `CleanUpPeriod`).
+pub const DEFAULT_LEGACY_TOKEN_CLEAN_UP_PERIOD_SECS: i64 = 365 * 86_400;
+
+/// Action computed by [`evaluate_legacy_token_cleanup`] for one legacy token Secret.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LegacyTokenCleanerDecision {
+    /// Leave the Secret untouched.
+    NoOp,
+    /// Stamp `kubernetes.io/legacy-token-invalid-since=<YYYY-MM-DD>`.
+    MarkInvalidSince(String),
+    /// Remove `kubernetes.io/legacy-token-invalid-since` (token was used again).
+    ClearInvalidSince,
+    /// Delete the expired, unused legacy token Secret.
+    DeleteSecret,
+}
+
+/// Pure decision function implementing upstream
+/// `pkg/controller/serviceaccount/legacy_serviceaccount_token_cleaner.go`.
+#[must_use]
+pub fn evaluate_legacy_token_cleanup(
+    secret: &Secret,
+    now_unix: i64,
+    clean_up_period_secs: i64,
+) -> LegacyTokenCleanerDecision {
+    if !is_token_secret(secret) || secret.metadata.deletion_timestamp.is_some() {
+        return LegacyTokenCleanerDecision::NoOp;
+    }
+    let labels = secret.metadata.labels.as_ref();
+    let last_used = labels
+        .and_then(|m| m.get(LEGACY_TOKEN_LAST_USED_LABEL))
+        .and_then(|s| parse_yyyy_mm_dd_unix(s));
+    let invalid_since = labels
+        .and_then(|m| m.get(LEGACY_TOKEN_INVALID_SINCE_LABEL))
+        .and_then(|s| parse_yyyy_mm_dd_unix(s));
+
+    if let Some(inv_ts) = invalid_since {
+        if last_used.is_some_and(|lu| lu > inv_ts) {
+            return LegacyTokenCleanerDecision::ClearInvalidSince;
+        }
+        if now_unix.saturating_sub(inv_ts) >= clean_up_period_secs {
+            return LegacyTokenCleanerDecision::DeleteSecret;
+        }
+        return LegacyTokenCleanerDecision::NoOp;
+    }
+
+    let reference_ts = last_used.or_else(|| {
+        let ts = secret.metadata.creation_timestamp;
+        (!ts.is_zero()).then(|| ts.unix_seconds())
+    });
+    if let Some(ref_ts) = reference_ts {
+        if now_unix.saturating_sub(ref_ts) >= clean_up_period_secs {
+            return LegacyTokenCleanerDecision::MarkInvalidSince(format_yyyy_mm_dd(now_unix));
+        }
+    }
+    LegacyTokenCleanerDecision::NoOp
+}
+
+/// Controller marking and cleaning up unused legacy ServiceAccount token Secrets.
+pub struct LegacyTokenCleanerController<C, S> {
+    ctx: ControllerContext<C, S>,
+    secrets: Lister<SecretObj>,
+    clean_up_period_secs: i64,
+}
+
+impl<C, S> core::fmt::Debug for LegacyTokenCleanerController<C, S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("LegacyTokenCleanerController")
+            .field("clean_up_period_secs", &self.clean_up_period_secs)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<C, S> LegacyTokenCleanerController<C, S>
+where
+    C: RkClient + 'static,
+    S: WriteSink + 'static,
+{
+    /// Constructs a [`LegacyTokenCleanerController`] with the given cleanup period (seconds).
+    #[must_use]
+    pub fn new(
+        ctx: ControllerContext<C, S>,
+        secret_informer: &SharedIndexInformer<SecretObj>,
+        clean_up_period_secs: i64,
+    ) -> Self {
+        Self {
+            ctx,
+            secrets: secret_informer.lister(),
+            clean_up_period_secs,
+        }
+    }
+
+    async fn reconcile_impl(&self, key: ObjectKey) -> Result<ReconcileAction, ControllerError> {
+        let ns = key.namespace();
+        let name = key.name();
+        if ns.is_empty() {
+            return Ok(ReconcileAction::Done);
+        }
+        let Some(obj) = self.secrets.get(ns, name) else {
+            return Ok(ReconcileAction::Done);
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        match evaluate_legacy_token_cleanup(&obj.0, now, self.clean_up_period_secs) {
+            LegacyTokenCleanerDecision::NoOp => Ok(ReconcileAction::Done),
+            LegacyTokenCleanerDecision::MarkInvalidSince(date) => {
+                let mut updated = obj.0.clone();
+                updated
+                    .metadata
+                    .labels
+                    .get_or_insert_with(BTreeMap::new)
+                    .insert(LEGACY_TOKEN_INVALID_SINCE_LABEL.to_owned(), date);
+                self.update_secret(updated).await
+            }
+            LegacyTokenCleanerDecision::ClearInvalidSince => {
+                let mut updated = obj.0.clone();
+                if let Some(labels) = updated.metadata.labels.as_mut() {
+                    labels.remove(LEGACY_TOKEN_INVALID_SINCE_LABEL);
+                }
+                self.update_secret(updated).await
+            }
+            LegacyTokenCleanerDecision::DeleteSecret => {
+                match self
+                    .ctx
+                    .sink
+                    .delete_typed::<SecretObj>(
+                        &self.ctx.request,
+                        NamespaceScope::namespaced(ns.to_owned()),
+                        name,
+                        &delete_precondition(&obj.0.metadata, false),
+                    )
+                    .await
+                {
+                    Ok(_) => Ok(ReconcileAction::Done),
+                    Err(e) if is_not_found(&e) || is_conflict(&e) => Ok(ReconcileAction::Done),
+                    Err(e) => Err(ControllerError::reconcile(format!(
+                        "delete legacy token secret {ns}/{name}: {e}"
+                    ))),
+                }
+            }
+        }
+    }
+
+    async fn update_secret(&self, secret: Secret) -> Result<ReconcileAction, ControllerError> {
+        let ns = secret.metadata.namespace.clone();
+        let name = secret.metadata.name.clone();
+        match self
+            .ctx
+            .sink
+            .update_typed(
+                &self.ctx.request,
+                &Kube::new(secret),
+                &UpdateOptions::default(),
+            )
+            .await
+        {
+            Ok(_) => Ok(ReconcileAction::Done),
+            Err(e) if is_not_found(&e) || is_conflict(&e) => Ok(ReconcileAction::Done),
+            Err(e) => Err(ControllerError::reconcile(format!(
+                "update legacy token secret {ns}/{name}: {e}"
+            ))),
+        }
+    }
+}
+
+impl<C, S> Reconciler<ObjectKey> for LegacyTokenCleanerController<C, S>
+where
+    C: RkClient + 'static,
+    S: WriteSink + 'static,
+{
+    fn reconcile(
+        &self,
+        key: ObjectKey,
+        _ctx: &ReconcileContext,
+    ) -> impl core::future::Future<Output = Result<ReconcileAction, ControllerError>> + Send {
+        self.reconcile_impl(key)
+    }
+}
+
+fn parse_yyyy_mm_dd_unix(s: &str) -> Option<i64> {
+    let mut parts = s.split('-');
+    let y: i64 = parts.next()?.parse().ok()?;
+    let m: i64 = parts.next()?.parse().ok()?;
+    let d: i64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400)
+}
+
+fn format_yyyy_mm_dd(unix_secs: i64) -> String {
+    let z = unix_secs.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}")
 }

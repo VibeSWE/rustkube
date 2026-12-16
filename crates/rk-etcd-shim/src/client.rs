@@ -196,12 +196,32 @@ impl EtcdClient {
             .map(Response::into_inner)
     }
 
+    /// Forwarded `/etcdserverpb.Lease/LeaseGrant` (single-hop leader proxy).
+    pub async fn lease_grant_forwarded(
+        &mut self,
+        req: LeaseGrantRequest,
+    ) -> ShimResult<LeaseGrantResponse> {
+        self.unary_forwarded("/etcdserverpb.Lease/LeaseGrant", req)
+            .await
+            .map(Response::into_inner)
+    }
+
     /// `/etcdserverpb.Lease/LeaseRevoke`
     pub async fn lease_revoke(
         &mut self,
         req: LeaseRevokeRequest,
     ) -> ShimResult<LeaseRevokeResponse> {
         self.unary("/etcdserverpb.Lease/LeaseRevoke", req)
+            .await
+            .map(Response::into_inner)
+    }
+
+    /// Forwarded `/etcdserverpb.Lease/LeaseRevoke` (single-hop leader proxy).
+    pub async fn lease_revoke_forwarded(
+        &mut self,
+        req: LeaseRevokeRequest,
+    ) -> ShimResult<LeaseRevokeResponse> {
+        self.unary_forwarded("/etcdserverpb.Lease/LeaseRevoke", req)
             .await
             .map(Response::into_inner)
     }

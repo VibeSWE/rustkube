@@ -63,5 +63,7 @@ pub use claims::{
     pv_capacity_nanos, pv_class, remove_annotation, set_annotation, volume_mode_mismatch,
 };
 pub use consts::*;
-pub use matching::{MatchNode, find_best_match_for_claim, find_matching_volume};
+pub use matching::{
+    MatchNode, claim_has_data_source, find_best_match_for_claim, find_matching_volume,
+};
 pub use topology::{node_selector_matches, pv_node_affinity_matches, topology_terms_match};

@@ -2002,6 +2002,7 @@ dependencies = [
  "rk-api-core",
  "rk-api-discovery",
  "rk-api-meta",
+ "rk-api-networking",
  "rk-api-policy",
  "rk-api-rbac",
  "rk-api-resource",
