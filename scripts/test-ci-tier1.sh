@@ -5,30 +5,41 @@ here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 # The gate changes to its own repository root and prunes stale binaries
-# before test-rest. Fake Cargo cannot rebuild the caller's runtime helpers.
+# before test-rest. Fake Cargo/Forge cannot rebuild the caller's runtime helpers.
 unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
 git init -q "$tmp/checkout"
 bins="$tmp/checkout/target/debug"
-mkdir -p "$tmp/checkout/scripts" "$bins"
+mkdir -p "$tmp/checkout/scripts" "$bins" \
+    "$tmp/checkout/crates/rk-demo/src" "$tmp/checkout/crates/rk-dst/src"
 cp "$here/ci-tier1.sh" "$tmp/checkout/scripts/"
+printf '[package]\nname = "rk-demo"\n' > "$tmp/checkout/crates/rk-demo/Cargo.toml"
+printf '/// ```\n/// ```\n' > "$tmp/checkout/crates/rk-demo/src/lib.rs"
+printf '[package]\nname = "rk-dst"\n' > "$tmp/checkout/crates/rk-dst/Cargo.toml"
+printf '/// ```\n/// ```\n' > "$tmp/checkout/crates/rk-dst/src/lib.rs"
 cat > "$tmp/cargo" <<'CARGO'
 #!/usr/bin/env bash
 echo "$*" >> "$CALLS"
 case "$*" in
-  'test --locked -p rk-dst --no-run') exit "${BUILD_RC:-0}" ;;
-  'test --locked -p rk-dst') exit "${RUN_RC:-0}" ;;
-  'nextest --version') exit "${NEXTEST_RC:-1}" ;;
-  'nextest run --locked -p rk-dst '*) exit "${RUN_RC:-0}" ;;
-  'build --locked --workspace '*--bins) exit "${BUILD_RC:-0}" ;;
-  'nextest run --locked --workspace '*) exit "${RUN_RC:-0}" ;;
-  'test --doc --locked '*) exit "${DOC_RC:-0}" ;;
-  'test --locked --workspace '*) exit "${RUN_RC:-0}" ;;
+  'metadata '*|'--version') exit 0 ;;
   *) exit 99 ;;
 esac
 CARGO
 chmod +x "$tmp/cargo"
+cat > "$tmp/forge" <<'FORGE'
+#!/usr/bin/env bash
+echo "forge $*" >> "$CALLS"
+case "$*" in
+  'test --fast --locked -p rk-dst --no-run') exit "${BUILD_RC:-0}" ;;
+  'test --fast --locked -p rk-dst'|'test --fast --locked -p rk-dst -j '*) exit "${RUN_RC:-0}" ;;
+  'test --doc --locked '*) exit "${DOC_RC:-0}" ;;
+  'build --locked --workspace '*--bins) exit "${BUILD_RC:-0}" ;;
+  'test --fast --locked --workspace '*) exit "${RUN_RC:-0}" ;;
+  *) exit 99 ;;
+esac
+FORGE
+chmod +x "$tmp/forge"
 # Hermetic PATH so a host-installed cargo-nextest does not leak into fallback tests.
-for cmd in bash dirname git date grep sed uname rm mktemp mkdir; do
+for cmd in bash dirname git date grep sed uname rm mktemp mkdir awk; do
     ln -sf "$(command -v "$cmd")" "$tmp/$cmd"
 done
 check_shard() {
@@ -44,17 +55,18 @@ check_shard() {
 }
 check_shard 0
 grep -q 'compile rk-dst tests passed' "$tmp/summary"
-grep -q 'tests and doctests passed' "$tmp/summary"
-check_shard 0 NEXTEST_RC=0 RUST_TEST_THREADS=2
-grep -q -- 'nextest run --locked -p rk-dst -j 2' "$tmp/calls"
-grep -q -- 'test --doc --locked -p rk-dst' "$tmp/calls"
-grep -q 'run rk-dst tests (nextest) passed' "$tmp/summary"
+grep -q 'run rk-dst tests (forge test --fast) passed' "$tmp/summary"
 grep -q 'run rk-dst doctests passed' "$tmp/summary"
+grep -q -- 'forge test --fast --locked -p rk-dst --no-run' "$tmp/calls"
+grep -q -- 'forge test --fast --locked -p rk-dst -j 2' "$tmp/calls"
+grep -q -- 'forge test --doc --locked -p rk-dst' "$tmp/calls"
+check_shard 0 RUST_TEST_THREADS=1
+grep -q -- 'forge test --fast --locked -p rk-dst -j 1' "$tmp/calls"
 check_shard 15 BUILD_RC=15
 [[ $(wc -l < "$tmp/calls") == 1 ]]
 grep -q 'compile rk-dst tests failed (exit 15)' "$tmp/summary"
 check_shard 101 RUN_RC=101
-grep -q 'doctests failed (exit 101)' "$tmp/summary"
+grep -q 'failed (exit 101)' "$tmp/summary"
 check_shard 1 CI_TIER1_MAX_SECS=0
 grep -q 'ERROR: .*checks passed but took' "$tmp/log"
 check_shard 0 CI_TIER1_MAX_SECS=0 CI_ENFORCE_BUDGET=0
@@ -63,21 +75,22 @@ grep -q 'WARNING: .*checks passed but took' "$tmp/log"
 # test-rest must exclude isolated packages from BOTH --bins and test execution,
 # and record step timings in GITHUB_STEP_SUMMARY.
 touch "$bins/rustkube-anchor" "$bins/rustkube-launch"
-check_shard 0 CI_TIER1_PART=test-rest NEXTEST_RC=0
+check_shard 0 CI_TIER1_PART=test-rest
 for bin in rustkube-anchor rustkube-launch; do
     [[ ! -e "$bins/$bin" ]] || { echo "expected stale $bin to be pruned" >&2; exit 1; }
 done
-grep -q -- 'build --locked --workspace .*--exclude rustkube-server-single .*--bins' "$tmp/calls"
-grep -q -- 'build --locked --workspace .*--exclude rk-dst .*--bins' "$tmp/calls"
-grep -q -- 'nextest run --locked --workspace .*--exclude rustkube-server-single' "$tmp/calls"
-grep -q -- 'test --doc --locked --workspace .*--exclude rustkube-server-single' "$tmp/calls"
+grep -q -- 'forge build --locked --workspace .*--exclude rustkube-server-single .*--bins' "$tmp/calls"
+grep -q -- 'forge build --locked --workspace .*--exclude rk-dst .*--bins' "$tmp/calls"
+grep -q -- 'forge test --fast --locked --workspace .*--exclude rustkube-server-single' "$tmp/calls"
+! grep -q -- 'forge test --doc --locked .* -p rk-dst' "$tmp/calls"
 grep -q 'workspace binaries (.*--bins) passed' "$tmp/summary"
-grep -q 'workspace tests (nextest) passed' "$tmp/summary"
-grep -q 'workspace doctests passed' "$tmp/summary"
+grep -q 'workspace tests (forge test --fast) passed' "$tmp/summary"
+grep -q 'workspace doctests (.*crates) passed' "$tmp/summary"
 
 # A new checkout makes every input look newer than the cache. Restore only
 # identical files, including fixtures with spaces, and leave symlinks alone.
-cd "$tmp/checkout"
+git init -q "$tmp/inputs-checkout"
+cd "$tmp/inputs-checkout"
 mkdir crates
 printf 'old\n' > crates/lib.rs
 cp crates/lib.rs "crates/embedded fixture"
