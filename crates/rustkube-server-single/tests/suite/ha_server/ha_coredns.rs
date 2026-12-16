@@ -385,7 +385,10 @@ async fn ha_no_coredns_publishes_and_reconciles_node_config_with_external_guard(
     let hs = vec![r1.unwrap(), r2.unwrap(), r3.unwrap()];
     let deadline = Instant::now() + Duration::from_secs(30);
     while !hs.iter().all(Voter::is_ready) || leading(&hs).is_none() {
-        assert!(Instant::now() < deadline, "HA cluster never ready + leading");
+        assert!(
+            Instant::now() < deadline,
+            "HA cluster never ready + leading"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
@@ -457,7 +460,10 @@ async fn ha_no_coredns_publishes_and_reconciles_node_config_with_external_guard(
     )
     .await
     .unwrap();
-    assert_eq!(code, 403, "impersonated deletecollection must be 403: {body}");
+    assert_eq!(
+        code, 403,
+        "impersonated deletecollection must be 403: {body}"
+    );
 
     // 3. Break-glass (`system:masters`) deletes it; external impersonated
     //    `system:rk-bootstrap` create is blocked (403), AND even a non-
@@ -512,7 +518,10 @@ async fn ha_no_coredns_publishes_and_reconciles_node_config_with_external_guard(
     )
     .await
     .unwrap();
-    assert_eq!(code, 403, "impersonated system:rk-bootstrap create must be 403: {body}");
+    assert_eq!(
+        code, 403,
+        "impersonated system:rk-bootstrap create must be 403: {body}"
+    );
 
     let imp_admin = [("Impersonate-User", "cluster-admin-impostor")];
     let (code, _, body) = https_call_with(
@@ -527,7 +536,10 @@ async fn ha_no_coredns_publishes_and_reconciles_node_config_with_external_guard(
     )
     .await
     .unwrap();
-    assert_eq!(code, 403, "cluster-admin non-masters create must be 403: {body}");
+    assert_eq!(
+        code, 403,
+        "cluster-admin non-masters create must be 403: {body}"
+    );
     assert!(
         body.contains("written only by the RustKube control plane"),
         "{body}"
@@ -542,7 +554,10 @@ async fn ha_no_coredns_publishes_and_reconciles_node_config_with_external_guard(
         if code == 200 && body["metadata"]["uid"] != first_uid.as_str() {
             break body;
         }
-        assert!(Instant::now() < deadline, "new leader never re-created node-config");
+        assert!(
+            Instant::now() < deadline,
+            "new leader never re-created node-config"
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
     check_eight_keys(&recreated);
@@ -571,7 +586,10 @@ async fn ha_no_coredns_publishes_and_reconciles_node_config_with_external_guard(
         if code == 200 && body["data"]["clusterDomain"] == "homelab.local" {
             break body;
         }
-        assert!(Instant::now() < deadline, "third leader never reconciled drifted node-config");
+        assert!(
+            Instant::now() < deadline,
+            "third leader never reconciled drifted node-config"
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
     check_eight_keys(&reconciled);

@@ -1482,8 +1482,7 @@ impl<S: KvStore> ApiPipeline<S> {
     /// external-only guard plugin while sharing all other pipeline state).
     #[must_use]
     pub fn without_admission_plugin(mut self, name: &str) -> Self {
-        self.admission_plugins
-            .retain(|p| p.name() != Some(name));
+        self.admission_plugins.retain(|p| p.name() != Some(name));
         self
     }
 
