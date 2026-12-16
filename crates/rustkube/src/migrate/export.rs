@@ -26,6 +26,9 @@ use std::path::Path;
 use rk_apiserver::aggregation::{AUTOMANAGED_LABEL, AUTOMANAGED_ON_START, AUTOMANAGED_TRUE};
 use rk_apiserver::kind::types::{APIService, CustomResourceDefinition, Secret};
 use rk_apiserver::registry::{APISERVICES, ResourceDef, ResourceId};
+use rk_apiserver::rollback_provenance::{
+    KEY_ROLLBACK_PROVENANCE_PREFIX, ProvenanceRecord, sha256_hex, storage_key_from_provenance,
+};
 use rk_crd::compile::{CompiledCrd, compile_crd};
 use rk_raft_store_snapshot::{ErrorKind as SnapErrKind, SnapshotReader};
 use serde_json::Value;
@@ -185,6 +188,10 @@ pub struct ExportReport {
     pub secrets_decrypted: u64,
     /// Events exported bound to an etcd lease carrying their TTL (F-047).
     pub leased_events: u64,
+    /// Untouched RustKube-created control-plane objects omitted via rollback provenance.
+    pub provenance_skipped: u64,
+    /// Untouched RustKube-modified pre-existing objects restored to their pre-RustKube bytes via rollback provenance.
+    pub provenance_reverted: u64,
     /// Target K3s Secrets encryption mode (`"identity"`, `"aescbc:v1:<name>"`, …).
     pub secrets_encryption_mode: String,
     /// Expected prefix on exported Secrets (`None` for plaintext `identity`).
@@ -815,6 +822,96 @@ impl ExportPlanner<'_> {
         };
         self.count(res);
     }
+
+    fn record_provenance(
+        &mut self,
+        key: &str,
+        value: &[u8],
+        provenance: &mut BTreeMap<String, ProvenanceRecord>,
+    ) {
+        match storage_key_from_provenance(key) {
+            Some(target_key) => match ProvenanceRecord::decode(value) {
+                Ok(rec) => {
+                    provenance.insert(target_key.to_owned(), rec);
+                    self.skip(
+                        key,
+                        "RustKube server-private rollback provenance (not exported to K3s)",
+                    );
+                }
+                Err(e) => {
+                    self.reject(
+                        key,
+                        format!("corrupt rollback provenance record: {e}"),
+                        true,
+                    );
+                }
+            },
+            None => {
+                self.reject(
+                    key,
+                    "corrupt rollback provenance key (empty target storage key)",
+                    true,
+                );
+            }
+        }
+    }
+
+    fn resolve_provenance(
+        &mut self,
+        kv: &ExportKv,
+        key: &str,
+        provenance: &BTreeMap<String, ProvenanceRecord>,
+    ) -> ProvenanceAction {
+        match provenance.get(key) {
+            Some(ProvenanceRecord::Created {
+                writer,
+                written_sha256,
+            }) if sha256_hex(&kv.value) == *written_sha256 => {
+                self.report.provenance_skipped += 1;
+                self.skip(
+                    key,
+                    format!(
+                        "created by RustKube control plane ({writer}) and unmodified (rollback provenance)"
+                    ),
+                );
+                ProvenanceAction::Skip
+            }
+            Some(ProvenanceRecord::Modified {
+                writer,
+                original_value_b64,
+                written_sha256,
+            }) if sha256_hex(&kv.value) == *written_sha256 => {
+                match ProvenanceRecord::decode_original_bytes(original_value_b64) {
+                    Ok(orig) => {
+                        self.report.provenance_reverted += 1;
+                        ProvenanceAction::Revert(ExportKv {
+                            key: kv.key.clone(),
+                            value: orig,
+                            create_rev: kv.create_rev,
+                            mod_rev: kv.mod_rev,
+                            version: kv.version,
+                            lease: kv.lease,
+                        })
+                    }
+                    Err(e) => {
+                        self.reject(
+                            key,
+                            format!("corrupt rollback provenance original value ({writer}): {e}"),
+                            true,
+                        );
+                        ProvenanceAction::Skip
+                    }
+                }
+            }
+            _ => ProvenanceAction::Keep,
+        }
+    }
+}
+
+enum ProvenanceAction {
+    Keep,
+    Skip,
+    Revert(ExportKv),
 }
 
 /// The built-in resource owning an exported key: every always-served
@@ -878,6 +975,7 @@ pub fn plan_export(
         },
     };
 
+    let mut provenance: BTreeMap<String, ProvenanceRecord> = BTreeMap::new();
     let mut rest: Vec<(&ExportKv, &str)> = Vec::with_capacity(src.kvs.len());
     for kv in &src.kvs {
         let Ok(key) = core::str::from_utf8(&kv.key) else {
@@ -886,6 +984,10 @@ pub fn plan_export(
             p.reject(&String::from_utf8_lossy(&kv.key), "key is not UTF-8", crd);
             continue;
         };
+        if key.starts_with(KEY_ROLLBACK_PROVENANCE_PREFIX) {
+            p.record_provenance(key, &kv.value, &mut provenance);
+            continue;
+        }
         if let Some(reason) = export_static_skip(key) {
             p.skip(key, reason);
         } else if let Some(&ttl) = src.ttls.get(&kv.key) {
@@ -900,10 +1002,16 @@ pub fn plan_export(
     }
 
     for (kv, key) in rest {
+        let reverted = match p.resolve_provenance(kv, key, &provenance) {
+            ProvenanceAction::Keep => None,
+            ProvenanceAction::Skip => continue,
+            ProvenanceAction::Revert(orig) => Some(orig),
+        };
+        let effective = reverted.as_ref().unwrap_or(kv);
         if key.starts_with(rk_crd::CR_STORAGE_ROOT) {
-            p.process_cr(kv, key);
+            p.process_cr(effective, key);
         } else if let Some(def) = export_builtin_def(key) {
-            p.process_builtin(kv, key, def);
+            p.process_builtin(effective, key, def);
         } else {
             p.reject(
                 key,

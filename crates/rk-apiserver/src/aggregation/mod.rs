@@ -2160,8 +2160,21 @@ where
                 Err(e) => return Err(e),
             }
         }
+        let storage_key =
+            registry::CONFIGMAPS.key(EXTENSION_AUTH_NAMESPACE, EXTENSION_AUTH_CONFIGMAP);
+        let map_store_err = |e: rk_store_api::StoreError| {
+            ApiError::store(
+                rk_api_meta::GroupResource::new("", "configmaps"),
+                EXTENSION_AUTH_CONFIGMAP,
+                &e,
+            )
+        };
         let mut attempt = 0usize;
         loop {
+            let before =
+                crate::rollback_provenance::read_raw_value(self.store.as_ref(), &storage_key)
+                    .await
+                    .map_err(map_store_err)?;
             let cur = self
                 .lookup::<ConfigMap>(EXTENSION_AUTH_NAMESPACE, EXTENSION_AUTH_CONFIGMAP)
                 .await?;
@@ -2193,7 +2206,28 @@ where
                 }
             };
             match r {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    if let Some(after) = crate::rollback_provenance::read_raw_value(
+                        self.store.as_ref(),
+                        &storage_key,
+                    )
+                    .await
+                    .map_err(map_store_err)?
+                    {
+                        if before.as_deref() != Some(after.as_slice()) {
+                            crate::rollback_provenance::record_mutation(
+                                self.store.as_ref(),
+                                &storage_key,
+                                "extension-apiserver-authentication",
+                                before.as_deref(),
+                                &after,
+                            )
+                            .await
+                            .map_err(map_store_err)?;
+                        }
+                    }
+                    return Ok(());
+                }
                 Err(e)
                     if matches!(e.code(), 404 | 409)
                         && attempt + 1 < EXTENSION_AUTH_CONFLICT_RETRIES =>

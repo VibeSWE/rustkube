@@ -82,6 +82,7 @@ mod quota;
 pub mod rbac;
 pub mod registry;
 pub mod rest;
+pub mod rollback_provenance;
 pub mod selector;
 pub mod server;
 pub(crate) mod server_trust;

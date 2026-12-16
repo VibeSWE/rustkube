@@ -91,6 +91,7 @@ pub mod pki;
 pub mod pod_cidr_migration;
 pub use rustkube_server_podnet::pod_masq;
 pub mod pod_overlay;
+mod provenance;
 #[cfg(unix)]
 pub mod proxy_owner;
 pub mod rbac_migration;
