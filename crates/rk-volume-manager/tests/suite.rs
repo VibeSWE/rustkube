@@ -11989,3 +11989,795 @@ async fn pr52_a2_03_shared_volume_republish_failure_does_not_starve_other_pod() 
     })
     .await;
 }
+
+type HoldPublications = Arc<std::sync::Mutex<Vec<(String, BTreeMap<String, String>)>>>;
+type HoldStages = Arc<std::sync::Mutex<Vec<(String, Option<String>, String)>>>;
+
+#[derive(Clone)]
+struct RecordingHoldBackend {
+    inner: InProcess,
+    publishes: HoldPublications,
+    succeeded: HoldPublications,
+    stages: HoldStages,
+    fail_publish: Arc<std::sync::atomic::AtomicBool>,
+    fail_publish_precondition_once: Arc<std::sync::atomic::AtomicBool>,
+    pause_preflight: Arc<std::sync::atomic::AtomicBool>,
+    pause_preflight_stage: Arc<std::sync::atomic::AtomicBool>,
+    preflight_entered: Arc<tokio::sync::Notify>,
+    preflight_release: Arc<tokio::sync::Notify>,
+    pause_caps: Arc<std::sync::atomic::AtomicBool>,
+    caps_entered: Arc<tokio::sync::Notify>,
+    caps_release: Arc<tokio::sync::Notify>,
+    seen_ops: Arc<std::sync::Mutex<Vec<CsiOperation>>>,
+}
+
+impl RecordingHoldBackend {
+    fn new(inner: InProcess) -> Self {
+        Self {
+            inner,
+            publishes: Arc::new(std::sync::Mutex::new(Vec::new())),
+            succeeded: Arc::new(std::sync::Mutex::new(Vec::new())),
+            stages: Arc::new(std::sync::Mutex::new(Vec::new())),
+            fail_publish: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fail_publish_precondition_once: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pause_preflight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pause_preflight_stage: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            preflight_entered: Arc::new(tokio::sync::Notify::new()),
+            preflight_release: Arc::new(tokio::sync::Notify::new()),
+            pause_caps: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            caps_entered: Arc::new(tokio::sync::Notify::new()),
+            caps_release: Arc::new(tokio::sync::Notify::new()),
+            seen_ops: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }
+    }
+
+    fn secret_history_for(&self, needle: &str) -> Vec<Option<String>> {
+        self.publishes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(target, _)| target.contains(needle))
+            .map(|(_, secrets)| secrets.get("secret").cloned())
+            .collect()
+    }
+
+    fn succeeded_secrets_for(&self, needle: &str) -> Vec<Option<String>> {
+        self.succeeded
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(target, _)| target.contains(needle))
+            .map(|(_, secrets)| secrets.get("secret").cloned())
+            .collect()
+    }
+
+    fn stage_records_for(&self, volume_id: &str) -> Vec<(Option<String>, String)> {
+        self.stages
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(vid, _, _)| vid == volume_id)
+            .map(|(_, secret, group)| (secret.clone(), group.clone()))
+            .collect()
+    }
+}
+
+impl VolumeBackend for RecordingHoldBackend {
+    async fn node_capabilities(&self, driver: &str) -> Result<NodeCapabilities, Status> {
+        use std::sync::atomic::Ordering;
+        if self.pause_caps.swap(false, Ordering::SeqCst) {
+            self.caps_entered.notify_one();
+            self.caps_release.notified().await;
+        }
+        self.inner.node_capabilities(driver).await
+    }
+    async fn node_stage_volume(
+        &self,
+        driver: &str,
+        req: NodeStageVolumeRequest,
+    ) -> Result<(), Status> {
+        let mount_group = req
+            .volume_capability
+            .as_ref()
+            .and_then(rk_csi_node::csi::VolumeCapability::as_mount)
+            .map_or_else(String::new, |m| m.volume_mount_group.clone());
+        self.stages.lock().unwrap().push((
+            req.volume_id.clone(),
+            req.secrets.get("stage").cloned(),
+            mount_group,
+        ));
+        self.inner.node_stage_volume(driver, req).await
+    }
+    async fn node_unstage_volume(
+        &self,
+        driver: &str,
+        req: NodeUnstageVolumeRequest,
+    ) -> Result<(), Status> {
+        self.inner.node_unstage_volume(driver, req).await
+    }
+    async fn node_publish_volume(
+        &self,
+        driver: &str,
+        req: NodePublishVolumeRequest,
+    ) -> Result<(), Status> {
+        use std::sync::atomic::Ordering;
+        let target = req.target_path.clone();
+        let secrets = req.secrets.clone();
+        self.publishes
+            .lock()
+            .unwrap()
+            .push((target.clone(), secrets.clone()));
+        if self
+            .fail_publish_precondition_once
+            .swap(false, Ordering::SeqCst)
+        {
+            return Err(Status::new(
+                Code::FailedPrecondition,
+                "injected stage verify trigger",
+            ));
+        }
+        if self.fail_publish.load(Ordering::SeqCst) {
+            return Err(Status::new(Code::Unavailable, "injected publish failure"));
+        }
+        let res = self.inner.node_publish_volume(driver, req).await;
+        if res.is_ok() {
+            self.succeeded.lock().unwrap().push((target, secrets));
+        }
+        res
+    }
+    async fn node_unpublish_volume(
+        &self,
+        driver: &str,
+        req: NodeUnpublishVolumeRequest,
+    ) -> Result<(), Status> {
+        self.inner.node_unpublish_volume(driver, req).await
+    }
+    async fn refresh_spec(
+        &self,
+        op: CsiOperation,
+        _spec: &CsiVolumeSpec,
+    ) -> Result<Option<CsiVolumeSpec>, Status> {
+        use std::sync::atomic::Ordering;
+        let is_stage = matches!(op, CsiOperation::Stage { .. });
+        self.seen_ops.lock().unwrap().push(op);
+        if (is_stage && self.pause_preflight_stage.swap(false, Ordering::SeqCst))
+            || self.pause_preflight.swap(false, Ordering::SeqCst)
+        {
+            self.preflight_entered.notify_one();
+            self.preflight_release.notified().await;
+        }
+        Ok(None)
+    }
+    async fn node_expand_volume(
+        &self,
+        driver: &str,
+        req: NodeExpandVolumeRequest,
+    ) -> Result<i64, Status> {
+        self.inner.node_expand_volume(driver, req).await
+    }
+}
+
+fn arm_mounts_pause(
+    mounts: &HookedMounts,
+    skip: usize,
+) -> (
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::SyncSender<()>,
+) {
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    mounts.arm(skip, move || {
+        entered_tx.send(()).expect("deliver post-begin pause");
+        release_rx.recv().expect("receive post-begin release");
+    });
+    (entered_rx, release_tx)
+}
+
+fn inline_hold_spec(
+    driver_name: &str,
+    pod_uid: &PodUid,
+    vol_name: &str,
+    secret: &str,
+    requires_republish: bool,
+    generation: u64,
+) -> VolumeSpec {
+    let mut s = CsiVolumeSpec::from_inline(
+        &rk_api_core::CSIVolumeSource {
+            driver: driver_name.to_owned(),
+            ..Default::default()
+        },
+        pod_uid,
+        vol_name,
+    );
+    s.requires_republish = requires_republish;
+    s.republish_generation = generation;
+    s.publish_secrets
+        .insert("secret".to_owned(), secret.to_owned());
+    VolumeSpec::Csi(Box::new(s))
+}
+
+fn staged_hold_pv(
+    driver_name: &str,
+    handle: &str,
+    stage_secret: &str,
+    publish_secret: &str,
+    generation: u64,
+) -> VolumeSpec {
+    let src = CSIPersistentVolumeSource {
+        driver: driver_name.to_owned(),
+        volume_handle: handle.to_owned(),
+        ..CSIPersistentVolumeSource::default()
+    };
+    let mut s = CsiVolumeSpec::from_persistent_volume(
+        &format!("pv-{handle}"),
+        &src,
+        AccessModeKind::MultiNodeMultiWriter,
+        &[],
+        false,
+    );
+    s.requires_republish = true;
+    s.republish_generation = generation;
+    s.stage_secrets
+        .insert("stage".to_owned(), stage_secret.to_owned());
+    s.publish_secrets
+        .insert("secret".to_owned(), publish_secret.to_owned());
+    VolumeSpec::Csi(Box::new(s))
+}
+
+/// [PR52-A2-04-R4-01] Holding an established `requiresRepublish` inline CSI
+/// target suppresses further `NodePublishVolume` calls across both full
+/// (`add_pod_with_holds`) and partial (`hold_pod_targets` +
+/// `update_pod_volumes_with_holds`) refreshes, keeps the mount `Published`
+/// without unpublishing, lets healthy siblings refresh, and resumes only when
+/// fresh inputs clear the hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pr52_a2_04_r4_01_held_published_target_skips_republish_and_resumes_with_fresh_spec() {
+    let dir = tempfile::tempdir().unwrap();
+    let mounts = FakeMounts::default();
+    let drv_name = "inline-hold.csi.example.com";
+    let drv = driver(drv_name, false, &mounts);
+    let backend = RecordingHoldBackend::new(in_process(&[&drv]));
+    let mut cfg = config(dir.path());
+    cfg.initial_backoff = Duration::from_millis(40);
+    cfg.max_backoff = Duration::from_millis(80);
+    let mgr = manager_with(cfg, backend.clone(), &mounts);
+
+    let p = uid("pod-r4-01");
+    mgr.add_pod(
+        &pod("pod-r4-01")
+            .with_volume(
+                "held-vol",
+                inline_hold_spec(drv_name, &p, "held-vol", "v1", true, 0),
+            )
+            .with_volume(
+                "sib-vol",
+                inline_hold_spec(drv_name, &p, "sib-vol", "s1", true, 0),
+            ),
+    )
+    .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    assert_eq!(
+        backend.secret_history_for("/held-vol/"),
+        vec![Some("v1".to_owned())]
+    );
+    assert_eq!(
+        backend.secret_history_for("/sib-vol/"),
+        vec![Some("s1".to_owned())]
+    );
+
+    // Full refresh path: held-vol retains stale v1 and is explicitly held;
+    // sib-vol advances to s2. held-vol must NOT republish v1 and must NOT unpublish.
+    let held: BTreeSet<String> = ["held-vol".to_owned()].into_iter().collect();
+    mgr.add_pod_with_holds(
+        &pod("pod-r4-01")
+            .with_volume(
+                "held-vol",
+                inline_hold_spec(drv_name, &p, "held-vol", "v1", true, 0),
+            )
+            .with_volume(
+                "sib-vol",
+                inline_hold_spec(drv_name, &p, "sib-vol", "s2", true, 1),
+            ),
+        &held,
+    )
+    .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        backend.secret_history_for("/held-vol/"),
+        vec![Some("v1".to_owned())],
+        "held inline target must not republish cached v1 on full refresh"
+    );
+    assert_eq!(
+        backend.secret_history_for("/sib-vol/"),
+        vec![Some("s1".to_owned()), Some("s2".to_owned())]
+    );
+    assert_eq!(drv.call_count(NODE_UNPUBLISH_VOLUME), 0);
+    assert_eq!(mgr.mount_state(&p, "held-vol"), MountState::Published);
+
+    // Partial refresh path: hold_pod_targets + update_pod_volumes_with_holds for
+    // sib-vol (s3) must keep held-vol quiet and pinned.
+    mgr.hold_pod_targets(&p, &held);
+    mgr.update_pod_volumes_with_holds(
+        &pod("pod-r4-01").with_volume(
+            "sib-vol",
+            inline_hold_spec(drv_name, &p, "sib-vol", "s3", true, 2),
+        ),
+        &held,
+    )
+    .unwrap();
+    wait_until("sibling publishes s3", || {
+        backend.secret_history_for("/sib-vol/").len() == 3
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        backend.secret_history_for("/held-vol/"),
+        vec![Some("v1".to_owned())],
+        "held inline target must not republish cached v1 on partial refresh"
+    );
+    assert_eq!(drv.call_count(NODE_UNPUBLISH_VOLUME), 0);
+
+    // Restore fresh v2 with empty holds: held-vol resumes and publishes v2 once.
+    mgr.add_pod_with_holds(
+        &pod("pod-r4-01")
+            .with_volume(
+                "held-vol",
+                inline_hold_spec(drv_name, &p, "held-vol", "v2", true, 1),
+            )
+            .with_volume(
+                "sib-vol",
+                inline_hold_spec(drv_name, &p, "sib-vol", "s3", true, 2),
+            ),
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    assert_eq!(
+        backend.secret_history_for("/held-vol/"),
+        vec![Some("v1".to_owned()), Some("v2".to_owned())]
+    );
+
+    mgr.remove_pod(&p);
+    assert!(mgr.wait_for_pod_volumes_torn_down(&p, T).await);
+}
+
+/// [PR52-A2-04-R4-02] Holding a pending first inline publish after an initial
+/// `Unavailable` failure blocks queued retries AND aborts an in-flight async
+/// `refresh_spec` preflight (`Publish { pod, live: false }`) before
+/// `NodePublishVolume`, preserves uncertain state until teardown or fresh
+/// resolution, and succeeds only once fresh v2 clears the hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pr52_a2_04_r4_02_held_pending_first_publish_blocks_retry_and_in_flight_preflight() {
+    use std::sync::atomic::Ordering;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mounts = FakeMounts::default();
+    let drv_name = "inline-pending.csi.example.com";
+    let drv = driver(drv_name, false, &mounts);
+    let backend = RecordingHoldBackend::new(in_process(&[&drv]));
+    backend.fail_publish.store(true, Ordering::SeqCst);
+    let mut cfg = config(dir.path());
+    cfg.initial_backoff = Duration::from_millis(40);
+    cfg.max_backoff = Duration::from_millis(80);
+    let mgr = manager_with(cfg, backend.clone(), &mounts);
+
+    let p = uid("pod-r4-02");
+    let key = UniqueVolumeName::pod_scoped(VolumePlugin::Csi, &p, "dbg-csi");
+    mgr.add_pod(&pod("pod-r4-02").with_volume(
+        "dbg-csi",
+        inline_hold_spec(drv_name, &p, "dbg-csi", "v1", false, 0),
+    ))
+    .unwrap();
+    wait_until("initial v1 publish failure recorded in backoff", || {
+        mgr.volume_status(&key).is_some_and(|s| s.failures >= 1)
+    })
+    .await;
+
+    // Apply explicit hold (no healthy sibling) while target is parked in
+    // backoff, then unblock the driver and wait well past max_backoff:
+    // queued v1 retry must NOT run or succeed.
+    let held: BTreeSet<String> = ["dbg-csi".to_owned()].into_iter().collect();
+    mgr.hold_pod_targets(&p, &held);
+    backend.fail_publish.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        backend.succeeded_secrets_for("/dbg-csi/").is_empty(),
+        "held pending first publish must not succeed with invalidated v1 after driver recovers"
+    );
+    assert_ne!(mgr.mount_state(&p, "dbg-csi"), MountState::Published);
+    assert!(
+        mgr.pod_has_actual_volumes(&p),
+        "uncertain publication record must remain intact for teardown while held"
+    );
+
+    // Async preflight race: release hold with v1b while pausing inside
+    // refresh_spec(Publish { pod, live: false }), re-apply hold mid-preflight,
+    // then release preflight: must abort before NodePublishVolume.
+    backend.pause_preflight.store(true, Ordering::SeqCst);
+    mgr.add_pod_with_holds(
+        &pod("pod-r4-02").with_volume(
+            "dbg-csi",
+            inline_hold_spec(drv_name, &p, "dbg-csi", "v1b", false, 0),
+        ),
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    tokio::time::timeout(T, backend.preflight_entered.notified())
+        .await
+        .expect("preflight entered");
+    assert!(
+        backend
+            .seen_ops
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|op| matches!(op, CsiOperation::Publish { pod, live: false } if *pod == p)),
+        "expected S53 CsiOperation::Publish {{ pod, live: false }} in preflight"
+    );
+    mgr.hold_pod_targets(&p, &held);
+    backend.preflight_release.notify_one();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !backend
+            .secret_history_for("/dbg-csi/")
+            .contains(&Some("v1b".to_owned())),
+        "hold applied during async preflight must block NodePublishVolume before begin()"
+    );
+    assert!(backend.succeeded_secrets_for("/dbg-csi/").is_empty());
+    assert_ne!(mgr.mount_state(&p, "dbg-csi"), MountState::Published);
+
+    // Fresh v2 clears hold and performs the first successful publish.
+    mgr.add_pod_with_holds(
+        &pod("pod-r4-02").with_volume(
+            "dbg-csi",
+            inline_hold_spec(drv_name, &p, "dbg-csi", "v2", false, 0),
+        ),
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    assert_eq!(
+        backend.succeeded_secrets_for("/dbg-csi/"),
+        vec![Some("v2".to_owned())]
+    );
+    assert_eq!(mgr.mount_state(&p, "dbg-csi"), MountState::Published);
+
+    mgr.remove_pod(&p);
+    assert!(mgr.wait_for_pod_volumes_torn_down(&p, T).await);
+}
+
+/// [REFRESH-MGR-19FC-01] Post-`begin()` pauses inside `prepare_publish_journal`
+/// (`Live::No`) and `settle_live` / `prepare_publish_journal` (`Live::Yes`)
+/// cancel stale dispatch synchronously before `NodePublishVolume` on hold,
+/// hold-then-release with fresh v2, newer spec replacement, and pod removal,
+/// rolling back brand-new undispatched journals while preserving established
+/// pins, newer intents, and zero failure/backoff charge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refresh_mgr_19fc_01_post_begin_publish_hold_replace_and_remove_cancel_before_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let hooked = HookedMounts::default();
+    let drv_name = "postbegin-pub.csi.example.com";
+    let drv = driver(drv_name, false, &hooked.inner);
+    let backend = RecordingHoldBackend::new(in_process(&[&drv]));
+    let mgr = VolumeManager::new(
+        config(dir.path()),
+        backend.clone(),
+        Arc::new(hooked.clone()),
+    )
+    .unwrap();
+
+    let p = uid("pod-19fc-01");
+    let key = UniqueVolumeName::pod_scoped(VolumePlugin::Csi, &p, "vol-a");
+    let vol_dir = mgr.paths().pod_volume_dir(&p, VolumePlugin::Csi, "vol-a");
+    let held: BTreeSet<String> = ["vol-a".to_owned()].into_iter().collect();
+    let pod_vol = |secret: &str, generation: u64| {
+        pod("pod-19fc-01").with_volume(
+            "vol-a",
+            inline_hold_spec(drv_name, &p, "vol-a", secret, true, generation),
+        )
+    };
+
+    // 1. First publish paused post-begin() inside prepare_publish_journal -> hold cancels cleanly.
+    let (entered, release) = arm_mounts_pause(&hooked, 0);
+    mgr.add_pod(&pod_vol("v1", 0)).unwrap();
+    entered
+        .recv_timeout(T)
+        .expect("paused in prepare_publish_journal");
+    mgr.hold_pod_targets(&p, &held);
+    release.send(()).expect("release paused mount inspection");
+    wait_until("undispatched publish rolled back", || {
+        !mgr.pod_has_actual_volumes(&p)
+    })
+    .await;
+    assert!(backend.secret_history_for("/vol-a/").is_empty());
+    assert_eq!(mgr.mount_state(&p, "vol-a"), MountState::Unmounted);
+    assert!(VolData::load(&vol_dir).unwrap().is_none());
+    assert!(mgr.volume_status(&key).is_none_or(|s| s.failures == 0));
+
+    // 2. First publish paused post-begin() -> hold then release with fresh v2 cancels v1b, dispatches v2.
+    let (entered, release) = arm_mounts_pause(&hooked, 0);
+    mgr.add_pod_with_holds(&pod_vol("v1b", 0), &BTreeSet::new())
+        .unwrap();
+    entered
+        .recv_timeout(T)
+        .expect("paused in v1b prepare_publish_journal");
+    mgr.hold_pod_targets(&p, &held);
+    mgr.add_pod_with_holds(&pod_vol("v2", 1), &BTreeSet::new())
+        .unwrap();
+    release.send(()).expect("release paused mount inspection");
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    assert_eq!(
+        backend.secret_history_for("/vol-a/"),
+        vec![Some("v2".to_owned())]
+    );
+
+    // 3. Live republish paused post-begin() in settle_live (skip=1) -> hold preserves pin, zero RPC.
+    let (entered, release) = arm_mounts_pause(&hooked, 1);
+    mgr.add_pod_with_holds(&pod_vol("v3", 2), &BTreeSet::new())
+        .unwrap();
+    entered.recv_timeout(T).expect("paused in live settle_live");
+    mgr.hold_pod_targets(&p, &held);
+    release.send(()).expect("release paused mount inspection");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        backend.secret_history_for("/vol-a/"),
+        vec![Some("v2".to_owned())]
+    );
+    assert_eq!(mgr.mount_state(&p, "vol-a"), MountState::Published);
+    assert_eq!(drv.call_count(NODE_UNPUBLISH_VOLUME), 0);
+
+    // 4. For a live inline target the third snapshot belongs to
+    // capture_publication, *after* dispatch. Stop at the second snapshot and
+    // witness the RPC count before changing the desired version.
+    let (entered, release) = arm_mounts_pause(&hooked, 1);
+    mgr.add_pod_with_holds(&pod_vol("v4", 3), &BTreeSet::new())
+        .unwrap();
+    entered
+        .recv_timeout(T)
+        .expect("paused before live dispatch");
+    assert_eq!(
+        backend.secret_history_for("/vol-a/"),
+        vec![Some("v2".to_owned())]
+    );
+    mgr.add_pod_with_holds(&pod_vol("v5", 4), &BTreeSet::new())
+        .unwrap();
+    release.send(()).expect("release paused mount inspection");
+    wait_until("fresh v5 live republish completes", || {
+        backend.secret_history_for("/vol-a/").len() == 2
+    })
+    .await;
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    assert_eq!(
+        backend.secret_history_for("/vol-a/"),
+        vec![Some("v2".to_owned()), Some("v5".to_owned())]
+    );
+
+    // 5. Live republish paused post-begin() in settle_live (skip=1) -> remove_pod cancels & tears down.
+    let (entered, release) = arm_mounts_pause(&hooked, 1);
+    mgr.add_pod_with_holds(&pod_vol("v6", 5), &BTreeSet::new())
+        .unwrap();
+    entered.recv_timeout(T).expect("paused in v6 settle_live");
+    mgr.remove_pod(&p);
+    release.send(()).expect("release paused mount inspection");
+    assert!(mgr.wait_for_pod_volumes_torn_down(&p, T).await);
+    assert_eq!(
+        backend.secret_history_for("/vol-a/"),
+        vec![Some("v2".to_owned()), Some("v5".to_owned())]
+    );
+    assert_eq!(drv.call_count(NODE_UNPUBLISH_VOLUME), 1);
+}
+
+/// [REFRESH-MGR-19FC-01] A stage verification (`Op::Stage { verify: true }`)
+/// paused after `begin()` inside `observe_stage` cancels synchronously when
+/// held, keeps `Staged` + `stage_verify` without charging the 6x `Slot::Verify`
+/// cooldown, and immediately verifies with fresh `s2` once resumed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refresh_mgr_19fc_01_post_begin_stage_verify_cancel_preserves_obligation_and_resumes_fresh()
+{
+    use std::sync::atomic::Ordering;
+
+    let dir = tempfile::tempdir().unwrap();
+    let hooked = HookedMounts::default();
+    let drv_name = "postbegin-verify.csi.example.com";
+    let drv = driver(drv_name, true, &hooked.inner);
+    let backend = RecordingHoldBackend::new(in_process(&[&drv]));
+    let mut cfg = config(dir.path());
+    // Large `max_target_backoff` proves a cancelled verify does not charge the
+    // 6x `Slot::Verify` cooldown (60s would time out the `T = 15s` wait below).
+    cfg.max_target_backoff = Duration::from_secs(10);
+    let mgr = VolumeManager::new(cfg, backend.clone(), Arc::new(hooked.clone())).unwrap();
+
+    let p = uid("pod-19fc-verify");
+    let key = UniqueVolumeName::csi(drv_name, "vol-verify");
+    mgr.add_pod(&pod("pod-19fc-verify").with_volume(
+        "data",
+        staged_hold_pv(drv_name, "vol-verify", "s1", "p1", 0),
+    ))
+    .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    assert_eq!(drv.call_count(NODE_STAGE_VOLUME), 1);
+
+    // Trigger `stage_verify = true` via `FailedPrecondition` on live publish,
+    // pause inside verify preflight, then arm a post-`begin()` mount-snapshot
+    // pause inside `observe_stage` right before `stage()`.
+    backend
+        .fail_publish_precondition_once
+        .store(true, Ordering::SeqCst);
+    backend.pause_preflight_stage.store(true, Ordering::SeqCst);
+    mgr.add_pod_with_holds(
+        &pod("pod-19fc-verify").with_volume(
+            "data",
+            staged_hold_pv(drv_name, "vol-verify", "s1", "p2", 1),
+        ),
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    tokio::time::timeout(T, backend.preflight_entered.notified())
+        .await
+        .expect("entered verify preflight");
+    let (entered, release) = arm_mounts_pause(&hooked, 0);
+    backend.preflight_release.notify_one();
+    entered
+        .recv_timeout(T)
+        .expect("paused post-begin inside verify observe_stage");
+
+    // Hold target after `begin()` and release: verify RPC must NOT dispatch.
+    let held: BTreeSet<String> = ["data".to_owned()].into_iter().collect();
+    mgr.hold_pod_targets(&p, &held);
+    release.send(()).expect("release paused mount inspection");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(drv.call_count(NODE_STAGE_VOLUME), 1);
+    assert_eq!(
+        mgr.volume_status(&key).unwrap().global,
+        GlobalMountState::Staged
+    );
+    assert_eq!(mgr.mount_state(&p, "data"), MountState::Published);
+
+    // Resume with fresh stage secret `s2`: preserved `stage_verify` runs
+    // immediately without 6x cooldown and dispatches `s2`.
+    mgr.add_pod_with_holds(
+        &pod("pod-19fc-verify").with_volume(
+            "data",
+            staged_hold_pv(drv_name, "vol-verify", "s2", "p3", 2),
+        ),
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    wait_until("fresh s2 stage verify completes", || {
+        drv.call_count(NODE_STAGE_VOLUME) == 2
+    })
+    .await;
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    assert_eq!(
+        backend.stage_records_for("vol-verify"),
+        vec![
+            (Some("s1".to_owned()), String::new()),
+            (Some("s2".to_owned()), String::new()),
+        ]
+    );
+
+    mgr.remove_pod(&p);
+    assert!(mgr.wait_for_pod_volumes_torn_down(&p, T).await);
+    wait_volume_gone(&mgr, &key).await;
+    assert_eq!(drv.call_count(NODE_UNSTAGE_VOLUME), 1);
+}
+
+/// [REFRESH-MGR-19FC-02] When held pod A (stale `v1`, `fsGroup 1000`, sorted
+/// first) is added after unheld pod B (`v2`, `fsGroup 2000`) sharing the same
+/// non-ephemeral volume key and overwrites `DesiredVolume.spec`, both first
+/// `NodeStageVolume` and `verify: true` stage derive their spec and
+/// `volume_mount_group` from unheld pod B, while shared unstage safety holds
+/// until both pods are removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refresh_mgr_19fc_02_shared_key_stage_and_verify_ignore_held_sibling_stale_spec() {
+    use std::sync::atomic::Ordering;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mounts = FakeMounts::default();
+    let drv_name = "shared-19fc02.csi.example.com";
+    let mut dcfg = MockCsiConfig::new(drv_name);
+    dcfg.real_targets = true;
+    dcfg.capabilities = vec![
+        NodeRpcType::StageUnstageVolume,
+        NodeRpcType::VolumeMountGroup,
+    ];
+    let drv = MockCsiDriver::new(dcfg);
+    let mirror = mounts.0.clone();
+    drv.set_mount_hook(move |ev| mirror.apply(ev));
+
+    let backend = RecordingHoldBackend::new(in_process(&[&drv]));
+    backend.pause_caps.store(true, Ordering::SeqCst);
+    let mgr = manager_with(config(dir.path()), backend.clone(), &mounts);
+
+    let p_a = uid("pod-19fc02-a");
+    let p_b = uid("pod-19fc02-b");
+    let key = UniqueVolumeName::csi(drv_name, "vol-shared");
+    let held: BTreeSet<String> = ["data".to_owned()].into_iter().collect();
+
+    let mut pod_b = pod("pod-19fc02-b").with_volume(
+        "data",
+        staged_hold_pv(drv_name, "vol-shared", "v2", "pb", 0),
+    );
+    pod_b.fs_group = Some(2000);
+    mgr.add_pod(&pod_b).unwrap();
+    tokio::time::timeout(T, backend.caps_entered.notified())
+        .await
+        .expect("paused in node_capabilities");
+
+    // Held pod A added AFTER unheld pod B overwrites `d.spec` with stale `v1`
+    // and sorts first in `d.pods` with `fs_group = 1000`.
+    let mut pod_a_held = pod("pod-19fc02-a").with_volume(
+        "data",
+        staged_hold_pv(drv_name, "vol-shared", "v1", "pa", 0),
+    );
+    pod_a_held.fs_group = Some(1000);
+    mgr.add_pod_with_holds(&pod_a_held, &held).unwrap();
+    backend.caps_release.notify_one();
+
+    mgr.wait_for_pod_volumes_mounted(&p_b, T).await.unwrap();
+    assert_eq!(
+        backend.stage_records_for("vol-shared"),
+        vec![(Some("v2".to_owned()), "2000".to_owned())],
+        "first stage must use unheld pod B spec and mount_group, never held pod A"
+    );
+    // Both pods see the shared global stage, but only B owns a publication.
+    assert_eq!(mgr.mount_state(&p_a, "data"), MountState::Staged);
+    assert!(!mgr.pod_has_actual_volumes(&p_a));
+    assert_eq!(drv.call_count(NODE_PUBLISH_VOLUME), 1);
+    assert_eq!(mgr.mount_state(&p_b, "data"), MountState::Published);
+
+    // Trigger `stage_verify = true` while held pod A overwrites `d.spec` back
+    // to stale `v1`: verify must still derive unheld pod B's fresh `v3` and
+    // `mount_group 2000`, never held pod A.
+    backend
+        .fail_publish_precondition_once
+        .store(true, Ordering::SeqCst);
+    backend.pause_preflight.store(true, Ordering::SeqCst);
+    let mut pod_b_v3 = pod("pod-19fc02-b").with_volume(
+        "data",
+        staged_hold_pv(drv_name, "vol-shared", "v3", "pb2", 1),
+    );
+    pod_b_v3.fs_group = Some(2000);
+    mgr.add_pod_with_holds(&pod_b_v3, &BTreeSet::new()).unwrap();
+    tokio::time::timeout(T, backend.preflight_entered.notified())
+        .await
+        .expect("paused in pod B publish preflight");
+    mgr.add_pod_with_holds(&pod_a_held, &held).unwrap();
+    backend.preflight_release.notify_one();
+    wait_until("shared stage verify completes with unheld pod B", || {
+        drv.call_count(NODE_STAGE_VOLUME) == 2
+    })
+    .await;
+    mgr.wait_for_pod_volumes_mounted(&p_b, T).await.unwrap();
+    assert_eq!(
+        backend.stage_records_for("vol-shared"),
+        vec![
+            (Some("v2".to_owned()), "2000".to_owned()),
+            (Some("v3".to_owned()), "2000".to_owned()),
+        ]
+    );
+
+    // Publish pod A, then re-hold pod A and remove pod B: shared stage must
+    // stay staged until held pod A is also removed.
+    let mut pod_a_live = pod("pod-19fc02-a").with_volume(
+        "data",
+        staged_hold_pv(drv_name, "vol-shared", "v3", "pa2", 1),
+    );
+    pod_a_live.fs_group = Some(1000);
+    mgr.add_pod_with_holds(&pod_a_live, &BTreeSet::new())
+        .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p_a, T).await.unwrap();
+    mgr.hold_pod_targets(&p_a, &held);
+
+    mgr.remove_pod(&p_b);
+    assert!(mgr.wait_for_pod_volumes_torn_down(&p_b, T).await);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(drv.call_count(NODE_UNSTAGE_VOLUME), 0);
+    assert_eq!(mgr.mount_state(&p_a, "data"), MountState::Published);
+
+    mgr.remove_pod(&p_a);
+    assert!(mgr.wait_for_pod_volumes_torn_down(&p_a, T).await);
+    wait_volume_gone(&mgr, &key).await;
+    assert_eq!(drv.call_count(NODE_UNSTAGE_VOLUME), 1);
+}
