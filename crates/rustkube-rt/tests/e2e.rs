@@ -5164,5 +5164,98 @@ fn main() -> ExitCode {
             "ephemeral_target_tty_attach_and_logs",
             ephemeral_target_tty_attach_and_logs,
         ),
+        (
+            "nonroot_reopen_dev_stdout_stderr",
+            nonroot_reopen_dev_stdout_stderr,
+        ),
     ])
+}
+
+/// Wave 5 Issue 2: non-root container (UID/GID 101, `readOnlyRootFilesystem`,
+/// `noNewPrivs`, `drop ALL`, `RuntimeDefault` seccomp) explicitly reopening
+/// `/dev/stdout` and `/dev/stderr` (`open(..., O_WRONLY|O_APPEND|O_CREAT)`) as
+/// Alpine Nginx does must succeed without `EACCES`, deliver both streams into
+/// the CRI log, work under `exec` as well, and clean up cleanly.
+fn nonroot_reopen_dev_stdout_stderr() {
+    let mut s = stack("nonroot-stdio", &[]);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let root = make_rootfs(&s.dir);
+    let pod = Stack::sandbox(&mut c, "p-nonroot-stdio", "nonroot-stdio");
+    let id = s.run_sh(
+        &mut c,
+        &pod,
+        "nginx-like",
+        "echo reopen-stdout-ok >> /dev/stdout && echo reopen-stderr-ok >> /dev/stderr && exit 0",
+        |sp| {
+            sp.rootfs = root.to_string_lossy().into_owned();
+            sp.readonly_rootfs = true;
+            sp.uid = 101;
+            sp.gid = 101;
+            sp.no_new_privs = true;
+            sp.capabilities = 0;
+            sp.seccomp_profile = rustkube_rt::api::SeccompProfile::RuntimeDefault;
+            sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+        },
+    );
+    let e = exit_of(&wait_exit(&mut ev, id, Duration::from_secs(10)));
+    let log = c.container_status(id).unwrap().log_path;
+    assert!(wait_until(Duration::from_secs(3), || {
+        std::fs::read_to_string(&log).is_ok_and(|l| {
+            l.contains("reopen-stdout-ok") && l.contains("reopen-stderr-ok")
+        })
+    }));
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(e.code, 0, "expected exit 0, log:\n{text}");
+    assert!(
+        text.contains(" stdout F reopen-stdout-ok\n"),
+        "missing stdout line in CRI log:\n{text}"
+    );
+    assert!(
+        text.contains(" stderr F reopen-stderr-ok\n"),
+        "missing stderr line in CRI log:\n{text}"
+    );
+    c.remove_container(id).unwrap();
+
+    // Also verify `exec` into a running non-root container can reopen /dev/stdout & /dev/stderr.
+    let sleeper = s.run_sh(
+        &mut c,
+        &pod,
+        "sleeper",
+        "trap 'exit 0' TERM; while :; do sleep 1; done",
+        |sp| {
+            sp.rootfs = root.to_string_lossy().into_owned();
+            sp.readonly_rootfs = true;
+            sp.uid = 101;
+            sp.gid = 101;
+            sp.no_new_privs = true;
+            sp.capabilities = 0;
+            sp.seccomp_profile = rustkube_rt::api::SeccompProfile::RuntimeDefault;
+            sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+        },
+    );
+    let mut ex = c
+        .exec(
+            sleeper,
+            vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "echo exec-stdout-ok >> /dev/stdout && echo exec-stderr-ok >> /dev/stderr".into(),
+            ],
+            false,
+        )
+        .unwrap();
+    let err = read_all(ex.stdio.remove(2));
+    let out = read_all(ex.stdio.remove(1));
+    assert_eq!(ex.wait(Duration::from_secs(5)), Some(0));
+    assert_eq!(out.trim(), "exec-stdout-ok", "exec stdout={out:?} stderr={err:?}");
+    assert_eq!(err.trim(), "exec-stderr-ok", "exec stdout={out:?} stderr={err:?}");
+
+    c.stop_container(sleeper, 2000).unwrap();
+    wait_exit(&mut ev, sleeper, Duration::from_secs(10));
+    c.remove_container(sleeper).unwrap();
+    c.stop_sandbox(&pod, 2000).unwrap();
+    c.remove_sandbox(&pod).unwrap();
+    println!("RK e2e nonroot_reopen_dev_stdout_stderr ok");
 }

@@ -1995,7 +1995,13 @@ impl Rt {
             .unwrap_or_default();
         refuse_weaker_isolation(&spec, self.cfg.isolation, "exec into")?;
         self.refuse_isolation_downgrade(&id, "exec into")?;
+        let sb_user_ns = spec
+            .pod_uid
+            .as_ref()
+            .and_then(|pod| self.journal.state().sandboxes.get(pod))
+            .and_then(|s| s.spec.user_ns);
         let mut ls = launch_spec(&spec, id, self.cfg.isolation, leaf, None);
+        ls.userns = sb_user_ns.filter(|_| self.cfg.isolation == Isolation::Full);
         ls.argv = argv.into_iter().map(OsString::from).collect();
         ls.tty = tty;
         ls.tty_size = tty_size.filter(|&(r, c)| tty && r > 0 && c > 0);
