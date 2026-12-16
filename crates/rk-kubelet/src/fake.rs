@@ -4537,6 +4537,7 @@ impl FakeImages {
             ],
             working_dir: "/".to_owned(),
             user: String::new(),
+            stop_signal: None,
             access: ImageAccess::Public,
             // Shaped like a real store layer (`layers/sha256/<diff_id>/rootfs`).
             layers: vec![PathBuf::from(format!(

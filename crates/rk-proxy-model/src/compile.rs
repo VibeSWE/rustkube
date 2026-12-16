@@ -549,6 +549,15 @@ fn parse_session_affinity(svc: &Service) -> SessionAffinity {
     }
 }
 
+fn is_ignored_service(svc: &Service) -> bool {
+    svc.metadata.name.is_empty()
+        || svc
+            .metadata
+            .labels
+            .as_ref()
+            .is_some_and(|labels| labels.contains_key(LABEL_SERVICE_PROXY_NAME))
+}
+
 fn compile_service_into<'a>(
     config: &ProxyConfig,
     svc: &Service,
@@ -556,18 +565,7 @@ fn compile_service_into<'a>(
     scratch: &mut EndpointScratch<'a>,
     out_services: &mut BTreeMap<ServicePortId, ServicePortRule>,
 ) {
-    if svc.metadata.name.is_empty() {
-        return;
-    }
-    // Upstream kube-proxy's Service informer has a label selector
-    // `!service.kubernetes.io/service-proxy-name`: any Service carrying the
-    // label is handled by an alternative proxy and ignored here.
-    if svc
-        .metadata
-        .labels
-        .as_ref()
-        .is_some_and(|labels| labels.contains_key(LABEL_SERVICE_PROXY_NAME))
-    {
+    if is_ignored_service(svc) {
         return;
     }
     let kind = ServiceKind::parse(&svc.spec.type_);
@@ -621,6 +619,7 @@ fn compile_service_into<'a>(
         } else {
             BTreeSet::new()
         };
+        let has_load_balancer_source_ranges = !svc.spec.load_balancer_source_ranges.is_empty();
         let load_balancer_source_ranges = collect_source_ranges(svc, family);
 
         let mut family_rules = Vec::with_capacity(svc.spec.ports.len());
@@ -671,6 +670,7 @@ fn compile_service_into<'a>(
                 external_ips: external_ips.clone(),
                 load_balancer_ips: load_balancer_ips.clone(),
                 load_balancer_source_ranges: load_balancer_source_ranges.clone(),
+                has_load_balancer_source_ranges,
                 internal_traffic_policy: internal_policy,
                 external_traffic_policy: external_policy,
                 session_affinity,
@@ -1104,6 +1104,7 @@ fn for_each_rule_dispatch(
             traffic_class: TrafficClass::Internal,
             masquerade: rule.should_masquerade(TrafficClass::Internal),
             source_ranges: Vec::new(),
+            has_source_ranges: false,
         },
     );
 
@@ -1121,6 +1122,7 @@ fn for_each_rule_dispatch(
                 traffic_class: TrafficClass::External,
                 masquerade: rule.should_masquerade(TrafficClass::External),
                 source_ranges: rule.load_balancer_source_ranges.clone(),
+                has_source_ranges: rule.has_load_balancer_source_ranges,
             },
         );
     }
@@ -1138,6 +1140,7 @@ fn for_each_rule_dispatch(
                 traffic_class: TrafficClass::External,
                 masquerade: rule.should_masquerade(TrafficClass::External),
                 source_ranges: Vec::new(),
+                has_source_ranges: false,
             },
         );
     }
@@ -1155,6 +1158,7 @@ fn for_each_rule_dispatch(
                 traffic_class: TrafficClass::External,
                 masquerade: rule.should_masquerade(TrafficClass::External),
                 source_ranges: Vec::new(),
+                has_source_ranges: false,
             },
         );
     }

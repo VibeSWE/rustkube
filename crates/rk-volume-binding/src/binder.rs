@@ -45,9 +45,9 @@ use crate::claims::{
 use crate::consts::{
     ANN_BOUND_BY_CONTROLLER, ANN_DYNAMICALLY_PROVISIONED, ANN_SELECTED_NODE, CLAIM_BOUND,
     CLAIM_LOST, ERR_REASON_BIND_CONFLICT, ERR_REASON_MAX_VOLUME_COUNT, ERR_REASON_NODE_CONFLICT,
-    ERR_REASON_NOT_ENOUGH_SPACE, ERR_REASON_PV_NOT_EXIST, ERR_UNBOUND_IMMEDIATE, LOCAL_CSI_DRIVER,
-    LOCAL_PATH_PROVISIONER, NOT_SUPPORTED_PROVISIONER, RESOURCE_STORAGE, VOLUME_AVAILABLE,
-    VOLUME_BOUND,
+    ERR_REASON_NOT_ENOUGH_SPACE, ERR_REASON_PV_NOT_EXIST, ERR_REASON_VOLUME_CONFLICT,
+    ERR_UNBOUND_IMMEDIATE, LOCAL_CSI_DRIVER, LOCAL_PATH_PROVISIONER, NOT_SUPPORTED_PROVISIONER,
+    RESOURCE_STORAGE, RWOP, VOLUME_AVAILABLE, VOLUME_BOUND,
 };
 use crate::matching::{MatchNode, find_matching_volume};
 use crate::topology::{pv_node_affinity_matches, topology_terms_match};
@@ -85,13 +85,16 @@ impl ConflictReasons {
     pub const PV_NOT_EXIST: Self = Self(1 << 3);
     /// [`ERR_REASON_MAX_VOLUME_COUNT`] (`NodeVolumeLimits`).
     pub const MAX_VOLUME_COUNT: Self = Self(1 << 4);
+    /// [`ERR_REASON_VOLUME_CONFLICT`] (`VolumeRestrictions` / `ReadWriteOncePod`).
+    pub const VOLUME_CONFLICT: Self = Self(1 << 5);
 
-    const ALL: [(Self, &'static str); 5] = [
+    const ALL: [(Self, &'static str); 6] = [
         (Self::NODE_CONFLICT, ERR_REASON_NODE_CONFLICT),
         (Self::BIND_CONFLICT, ERR_REASON_BIND_CONFLICT),
         (Self::NOT_ENOUGH_SPACE, ERR_REASON_NOT_ENOUGH_SPACE),
         (Self::PV_NOT_EXIST, ERR_REASON_PV_NOT_EXIST),
         (Self::MAX_VOLUME_COUNT, ERR_REASON_MAX_VOLUME_COUNT),
+        (Self::VOLUME_CONFLICT, ERR_REASON_VOLUME_CONFLICT),
     ];
 
     /// `true` when no reason is set (the node passes).
@@ -744,6 +747,44 @@ impl VolumeBinder {
             return Err(PreFilterError::UnboundImmediate);
         }
         Ok(Some(out))
+    }
+
+    /// `true` if any `ReadWriteOncePod` PVC referenced by `pod` (in `claims`)
+    /// is already used by another active scheduled/assumed pod (not in
+    /// `removed_pod_uids`). Enforces upstream `VolumeRestrictions` single-pod
+    /// exclusivity cluster-wide.
+    #[must_use]
+    pub fn has_rwop_conflict(
+        &self,
+        pod: &Pod,
+        claims: &PodClaims,
+        removed_pod_uids: &[&str],
+    ) -> bool {
+        let pod_uid = pod.metadata.uid.as_str();
+        for pvc in claims.bound.iter().chain(&claims.delay) {
+            let pv = (!pvc.spec.volume_name.is_empty())
+                .then(|| self.pvs.get(&pvc.spec.volume_name))
+                .flatten();
+            let is_rwop = pvc.spec.access_modes.iter().any(|m| m == RWOP)
+                || pvc.status.access_modes.iter().any(|m| m == RWOP)
+                || pv.is_some_and(|v| v.spec.access_modes.iter().any(|m| m == RWOP));
+            if !is_rwop {
+                continue;
+            }
+            for pods in self.node_pods.values() {
+                for (other_uid, refs) in pods {
+                    if other_uid == pod_uid || removed_pod_uids.contains(&other_uid.as_str()) {
+                        continue;
+                    }
+                    if refs.namespace == pvc.metadata.namespace
+                        && refs.claims.binary_search(&pvc.metadata.name).is_ok()
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Filter (`FindPodVolumes`): reasons the node is infeasible, plus the
@@ -2612,5 +2653,99 @@ mod tests {
         assert!(b.available_pvs_by_class.is_empty());
         assert!(b.pvs_by_claim_ref.is_empty());
         assert!(b.pv_index_state.is_empty());
+    }
+
+    #[test]
+    fn rwop_exclusivity_and_legacy_volume_zone_labels_are_enforced() {
+        use super::{CLAIM_BOUND, ConflictReasons, RWOP, VOLUME_BOUND};
+        let mut b = VolumeBinder::new();
+        let mut pv = PersistentVolume::default();
+        pv.metadata.name = "pv-rwop".to_owned();
+        pv.metadata.labels = Some(BTreeMap::from([(
+            "topology.kubernetes.io/zone".to_owned(),
+            "us-east-1a__us-east-1b".to_owned(),
+        )]));
+        pv.spec.access_modes = vec![RWOP.to_owned()];
+        pv.status.phase = VOLUME_BOUND.to_owned();
+        b.upsert_pv(Arc::new(pv));
+
+        let mut pvc = PersistentVolumeClaim::default();
+        pvc.metadata.namespace = "ns".to_owned();
+        pvc.metadata.name = "claim-rwop".to_owned();
+        pvc.spec.volume_name = "pv-rwop".to_owned();
+        pvc.spec.access_modes = vec![RWOP.to_owned()];
+        pvc.status.phase = CLAIM_BOUND.to_owned();
+        pvc.metadata.annotations = Some(BTreeMap::from([(
+            crate::consts::ANN_BIND_COMPLETED.to_owned(),
+            "yes".to_owned(),
+        )]));
+        b.upsert_pvc(Arc::new(pvc));
+
+        let mk_pod = |uid: &str, name: &str| {
+            let mut p = Pod::default();
+            p.metadata.namespace = "ns".to_owned();
+            p.metadata.name = name.to_owned();
+            p.metadata.uid = uid.to_owned();
+            p.spec.volumes.push(rk_api_core::Volume {
+                name: "data".to_owned(),
+                volume_source: rk_api_core::VolumeSource {
+                    persistent_volume_claim: Some(Box::new(
+                        rk_api_core::PersistentVolumeClaimVolumeSource {
+                            claim_name: "claim-rwop".to_owned(),
+                            read_only: false,
+                        },
+                    )),
+                    ..Default::default()
+                },
+            });
+            p
+        };
+
+        let pod1 = mk_pod("u1", "p1");
+        let pod2 = mk_pod("u2", "p2");
+        let claims1 = b.pod_claims(&pod1).unwrap().unwrap();
+        let claims2 = b.pod_claims(&pod2).unwrap().unwrap();
+
+        // Legacy VolumeZone: matching zone passes, mismatched zone fails.
+        let zone_a = BTreeMap::from([(
+            "topology.kubernetes.io/zone".to_owned(),
+            "us-east-1a".to_owned(),
+        )]);
+        let zone_c = BTreeMap::from([(
+            "topology.kubernetes.io/zone".to_owned(),
+            "us-east-1c".to_owned(),
+        )]);
+        assert!(
+            b.find_pod_volumes(
+                &claims1,
+                NodeView {
+                    name: "n1",
+                    labels: &zone_a
+                }
+            )
+            .0
+            .is_empty()
+        );
+        assert!(
+            b.find_pod_volumes(
+                &claims1,
+                NodeView {
+                    name: "n2",
+                    labels: &zone_c
+                }
+            )
+            .0
+            .contains(ConflictReasons::NODE_CONFLICT)
+        );
+
+        // RWOP: free before pod1 schedules; blocked for pod2 once pod1 is placed;
+        // unblocked if pod1 is removed or hypothetically preempted.
+        assert!(!b.has_rwop_conflict(&pod1, &claims1, &[]));
+        b.set_pod_node(&pod1, "n1");
+        assert!(!b.has_rwop_conflict(&pod1, &claims1, &[]));
+        assert!(b.has_rwop_conflict(&pod2, &claims2, &[]));
+        assert!(!b.has_rwop_conflict(&pod2, &claims2, &["u1"]));
+        b.remove_pod("u1");
+        assert!(!b.has_rwop_conflict(&pod2, &claims2, &[]));
     }
 }

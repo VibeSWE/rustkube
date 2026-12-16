@@ -324,6 +324,10 @@ pub struct DispatchTarget {
     pub masquerade: bool,
     /// Optional `loadBalancerSourceRanges` allowlist applied to LoadBalancer VIPs.
     pub source_ranges: Vec<IpCidr>,
+    /// `true` whenever `Service.spec.loadBalancerSourceRanges` is non-empty on
+    /// the Service, even if zero CIDRs match this rule's IP family (dual-stack
+    /// fail-closed: an IPv4-only allowlist MUST deny IPv6 instead of failing open).
+    pub has_source_ranges: bool,
 }
 
 /// Compiled desired-state rule for one `(Service, Port, IpFamily)`.
@@ -343,6 +347,9 @@ pub struct ServicePortRule {
     pub load_balancer_ips: BTreeSet<IpAddr>,
     /// Parsed `loadBalancerSourceRanges` matching `id.family`.
     pub load_balancer_source_ranges: Vec<IpCidr>,
+    /// `true` whenever `Service.spec.loadBalancerSourceRanges` is non-empty on
+    /// the Service (so dual-stack families with 0 matching CIDRs fail closed).
+    pub has_load_balancer_source_ranges: bool,
     /// `internalTrafficPolicy` (`Cluster` or `Local`).
     pub internal_traffic_policy: TrafficPolicy,
     /// `externalTrafficPolicy` (`Cluster` or `Local`).

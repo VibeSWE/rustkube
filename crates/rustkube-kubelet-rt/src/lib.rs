@@ -2347,6 +2347,7 @@ fn container_spec_inner(cfg: &ContainerConfig, open_mounts: bool) -> Result<Cont
         unmasked_proc_mount: s.unmasked_proc_mount,
         apparmor_profile,
         devices: device_specs(cfg)?,
+        stop_signal: rustkube_rt::api::canonical_stop_signal(cfg.stop_signal).map(i32::from),
     })
 }
 
@@ -5705,58 +5706,72 @@ mod tests {
                 assert_eq!(spec.privileged, privileged);
             }
         }
-        // B1 (Astra R2 P0): BOTH `HostToContainer` and `Bidirectional` are
-        // privileged-only across every volume type (CSI/kubelet-managed
-        // `is_host_path: false` AND `is_host_path: true`), even with `CAP_ALL`.
-        for p in [P::HostToContainer, P::Bidirectional] {
-            for is_host_path in [false, true] {
-                let mut m = mount(p, false);
-                m.is_host_path = is_host_path;
-                cfg.mounts = vec![m];
-                cfg.security.privileged = false;
-                cfg.security.capabilities = 0;
-                let e = container_spec(&cfg).expect_err("non-privileged propagating mount");
-                assert_eq!(e.kind(), ErrorKind::Config);
-                assert!(e.detail().contains("privileged"), "{}", e.detail());
-                // Every capability without `privileged: true` is still refused.
-                cfg.security.capabilities = CAP_ALL;
-                let e = container_spec(&cfg).expect_err("caps are not privileged");
-                assert_eq!(e.kind(), ErrorKind::Config);
-                assert!(e.detail().contains("privileged"), "{}", e.detail());
+        // Upstream parity: `Bidirectional` is privileged-only and writable;
+        // `HostToContainer` is permitted for both privileged and non-privileged
+        // containers (including read-only mounts) outside `hostUsers: false`.
+        for is_host_path in [false, true] {
+            let mut m = mount(P::Bidirectional, false);
+            m.is_host_path = is_host_path;
+            cfg.mounts = vec![m];
+            cfg.security.privileged = false;
+            cfg.security.capabilities = 0;
+            let e = container_spec(&cfg).expect_err("non-privileged Bidirectional");
+            assert_eq!(e.kind(), ErrorKind::Config);
+            assert!(e.detail().contains("privileged"), "{}", e.detail());
+            // Every capability without `privileged: true` is still refused for Bidirectional.
+            cfg.security.capabilities = CAP_ALL;
+            let e = container_spec(&cfg).expect_err("caps are not privileged");
+            assert_eq!(e.kind(), ErrorKind::Config);
+            assert!(e.detail().contains("privileged"), "{}", e.detail());
 
-                cfg.security.privileged = true;
-                let mut m_ro = mount(p, true);
-                m_ro.is_host_path = is_host_path;
-                cfg.mounts = vec![m_ro];
-                let e = container_spec(&cfg).expect_err("read-only propagating mount");
-                assert_eq!(e.kind(), ErrorKind::Config);
-                assert!(e.detail().contains("read-only"), "{}", e.detail());
+            cfg.security.privileged = true;
+            let mut m_ro = mount(P::Bidirectional, true);
+            m_ro.is_host_path = is_host_path;
+            cfg.mounts = vec![m_ro];
+            let e = container_spec(&cfg).expect_err("read-only Bidirectional");
+            assert_eq!(e.kind(), ErrorKind::Config);
+            assert!(e.detail().contains("read-only"), "{}", e.detail());
 
-                let mut m_rw = mount(p, false);
-                m_rw.is_host_path = is_host_path;
-                cfg.mounts = vec![m_rw];
-                let spec = container_spec(&cfg).expect("privileged propagating mount");
-                assert_eq!(spec.mounts.first().map(|m| m.propagation), Some(p));
-                assert_eq!(spec.capabilities, CAP_ALL);
-                assert!(
-                    spec.privileged,
-                    "explicit privilege authorization reaches rt"
+            let mut m_rw = mount(P::Bidirectional, false);
+            m_rw.is_host_path = is_host_path;
+            cfg.mounts = vec![m_rw];
+            let spec = container_spec(&cfg).expect("privileged Bidirectional");
+            assert_eq!(
+                spec.mounts.first().map(|m| m.propagation),
+                Some(P::Bidirectional)
+            );
+            assert_eq!(spec.capabilities, CAP_ALL);
+            assert!(
+                spec.privileged,
+                "explicit privilege authorization reaches rt"
+            );
+
+            // `HostToContainer` succeeds for unprivileged and read-only mounts.
+            for (priv_, ro) in [(false, false), (false, true), (true, false), (true, true)] {
+                cfg.security.privileged = priv_;
+                cfg.security.capabilities = if priv_ { CAP_ALL } else { 0 };
+                let mut m_h2c = mount(P::HostToContainer, ro);
+                m_h2c.is_host_path = is_host_path;
+                cfg.mounts = vec![m_h2c];
+                let spec = container_spec(&cfg).expect("HostToContainer allowed");
+                assert_eq!(
+                    spec.mounts.first().map(|m| m.propagation),
+                    Some(P::HostToContainer)
                 );
             }
         }
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// B1 (Astra R2 P0): a writable, shared CSI-style host bind published into
-    /// a pod (`kubelet_managed: true, is_host_path: false`) and consumed by a
-    /// non-privileged PVC pod with `HostToContainer` is rejected at create
-    /// before any rootfs is prepared or runtime RPC is sent, even with
-    /// `CAP_ALL`; `None` (`rprivate`) remains accepted.
+    /// Upstream parity: a non-privileged container with `Bidirectional` on a
+    /// CSI-style mount is rejected at create before any rootfs is prepared or
+    /// runtime RPC is sent, while `HostToContainer` and `None` pass spec
+    /// validation.
     #[tokio::test]
-    async fn non_privileged_csi_shared_publish_with_host_to_container_is_rejected_before_payload() {
+    async fn non_privileged_csi_shared_publish_with_bidirectional_is_rejected_before_payload() {
         use rk_mount::MountPropagation as P;
         let dir = std::env::temp_dir().join(format!(
-            "rk-kubelet-rt-csi-h2c-unpriv-{}",
+            "rk-kubelet-rt-csi-bidi-unpriv-{}",
             std::process::id()
         ));
         std::fs::remove_dir_all(&dir).ok();
@@ -5783,12 +5798,12 @@ mod tests {
             kubelet_managed: true,
             create_missing_sub_path: false,
             is_host_path: false,
-            propagation: P::HostToContainer,
+            propagation: P::Bidirectional,
         }];
         let e = rt
             .create_container(&cfg)
             .await
-            .expect_err("non-privileged CSI HostToContainer must fail at create");
+            .expect_err("non-privileged CSI Bidirectional must fail at create");
         assert_eq!(e.kind(), ErrorKind::Config);
         assert!(e.detail().contains("privileged"), "{}", e.detail());
         let id = cid(&cfg.id).expect("id");
@@ -5796,12 +5811,14 @@ mod tests {
             !dir.join("containers").join(id.as_str()).exists(),
             "no rootfs prepared and no payload started"
         );
-        // Switching the same CSI mount to `None` (`rprivate`) passes spec validation.
-        if let Some(m) = cfg.mounts.first_mut() {
-            m.propagation = P::None;
+        // Switching the same CSI mount to `HostToContainer` or `None` passes spec validation.
+        for prop in [P::HostToContainer, P::None] {
+            if let Some(m) = cfg.mounts.first_mut() {
+                m.propagation = prop;
+            }
+            let spec = container_spec(&cfg).expect("non-privileged CSI mount allowed");
+            assert_eq!(spec.mounts.first().map(|m| m.propagation), Some(prop));
         }
-        let spec = container_spec(&cfg).expect("non-privileged CSI None allowed");
-        assert_eq!(spec.mounts.first().map(|m| m.propagation), Some(P::None));
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -741,6 +741,16 @@ pub fn proxy_controller_config(config: &ServerConfig) -> ProxyControllerConfig {
     let mut proxy_cfg =
         ProxyControllerConfig::for_node(&config.node_name).with_mode(config.proxy_mode);
     proxy_cfg.informer_config = proxy_cfg.informer_config.with_strip_managed_fields(true);
+    if let Ok(cidr) =
+        rk_proxy::rk_proxy_model::Ipv4Cidr::new(config.pod_cidr.addr, config.pod_cidr.prefix)
+    {
+        proxy_cfg.proxy.cluster_cidrs = vec![rk_proxy::rk_proxy_model::IpCidr::V4(cidr)];
+    }
+    proxy_cfg.proxy.node_port_range = (
+        config.service_node_port_range.start(),
+        config.service_node_port_range.end(),
+    );
+    proxy_cfg.watch_node_zone = true;
     // NodePorts on the node InternalIP take the socket-LB fast path when admissible.
     proxy_cfg.ebpf.node_addresses = vec![config.node_ip];
     let cgroup = socket_lb_cgroup(

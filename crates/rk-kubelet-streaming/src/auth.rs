@@ -293,7 +293,9 @@ pub fn http_method_to_verb(method: &Method) -> &'static str {
 pub fn route_permission(route: &Route, method: &Method) -> RoutePermission {
     let verb = http_method_to_verb(method);
     let subresource = match route {
-        Route::Metrics | Route::MetricsResource => SUBRESOURCE_METRICS,
+        Route::Metrics | Route::MetricsCadvisor | Route::MetricsProbes | Route::MetricsResource => {
+            SUBRESOURCE_METRICS
+        }
         Route::StatsSummary => SUBRESOURCE_STATS,
         Route::Healthz => SUBRESOURCE_HEALTHZ,
         Route::Configz => SUBRESOURCE_CONFIGZ,

@@ -652,7 +652,7 @@ fn batch_over_a_limit_that_shrank_after_sizing_is_retryable() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let deny = plan_for(0, &default_deny_x());
     let big = with_extra_ips(&deny, 400);
-    let small = 4096;
+    let small = 8192;
     let (pinned, _) = cutover_lens(&big, 2);
     assert!(
         pinned > small,
@@ -1488,5 +1488,60 @@ fn dual_stack_ip_blocks_and_open_ended_port_ranges_match_the_plan() {
     assert_ne!(
         plan.verdict(v4(3), a4, Protocol::Tcp, 1000),
         Verdict::Accept
+    );
+}
+
+#[test]
+fn input_chain_enforces_pod_egress_policy_on_pod_to_own_node_traffic() {
+    let mut ap = NetpolApplier::new(FakeNftBackend::new(), marker()).unwrap();
+    // `types: 2` in `default_deny_x` is Egress-only default-deny for pod x/a (`ip(0, 0)`).
+    let plan = plan_for(0, &default_deny_x());
+    ap.sync(&plan).unwrap();
+
+    let st = ap.backend().state_snapshot();
+    let table = &st.tables[&(NFPROTO_INET, NETPOL_TABLE.to_owned())];
+    assert!(
+        table.chains.contains_key(rk_netpol_nft::CHAIN_INPUT),
+        "input base chain must be installed"
+    );
+
+    let pod_ip = ip(0, 0);
+    let host_ip = IpAddr::from([192, 168, 1, 10]);
+    let ext_ip = IpAddr::from([198, 51, 100, 5]);
+
+    // Isolated pod sending new packet to host node IP is dropped by input chain.
+    let pod_to_host = Pkt {
+        src: pod_ip,
+        dst: host_ip,
+        l4: Protocol::Tcp.number(),
+        dport: 10250,
+        ct_state: NEW,
+    };
+    assert_eq!(
+        eval_chain(table, rk_netpol_nft::CHAIN_INPUT, pod_to_host, 0),
+        Out::Drop
+    );
+
+    // Non-pod external traffic to host node IP is accepted.
+    let ext_to_host = Pkt {
+        src: ext_ip,
+        dst: host_ip,
+        l4: Protocol::Tcp.number(),
+        dport: 6443,
+        ct_state: NEW,
+    };
+    assert_eq!(
+        eval_chain(table, rk_netpol_nft::CHAIN_INPUT, ext_to_host, 0),
+        Out::Accept
+    );
+
+    // Established return traffic to host is accepted (`CT_STATE_ESTABLISHED_RELATED = 0x2 | 0x4`).
+    let est = Pkt {
+        ct_state: 0x2,
+        ..pod_to_host
+    };
+    assert_eq!(
+        eval_chain(table, rk_netpol_nft::CHAIN_INPUT, est, 0),
+        Out::Accept
     );
 }

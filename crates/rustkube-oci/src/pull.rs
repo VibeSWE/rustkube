@@ -362,27 +362,32 @@ impl ImagePuller {
         reference: &ImageReference,
         platform: &Platform,
     ) -> Result<(crate::manifest::ImageManifest, Digest, PullAuthOutcome)> {
+        const MAX_INDEX_DEPTH: usize = 4;
         let top = self.client.fetch_manifest(reference, None).await?;
         let mut auth = top.auth;
-        let (manifest, manifest_digest) = match top.document {
-            ManifestDocument::Manifest(m) => (m, top.digest),
-            ManifestDocument::Index(idx) => {
-                let selected = idx.select_platform(platform)?;
-                let child_digest = selected.digest;
-                let child = self
-                    .client
-                    .fetch_manifest(reference, Some(child_digest))
-                    .await?;
-                auth = auth.strongest(child.auth);
-                match child.document {
-                    ManifestDocument::Manifest(m) => (m, child.digest),
-                    ManifestDocument::Index(_) => {
-                        return Err(Error::invalid_manifest(
-                            "nested OCI Image Index is not supported",
-                        ));
+        let mut current = (top.document, top.digest);
+        let (manifest, manifest_digest) = {
+            let mut resolved = None;
+            for _depth in 0..=MAX_INDEX_DEPTH {
+                match current.0 {
+                    ManifestDocument::Manifest(m) => {
+                        resolved = Some((m, current.1));
+                        break;
+                    }
+                    ManifestDocument::Index(idx) => {
+                        let selected = idx.select_platform(platform)?;
+                        let child = self
+                            .client
+                            .fetch_manifest(reference, Some(selected.digest))
+                            .await?;
+                        auth = auth.strongest(child.auth);
+                        current = (child.document, child.digest);
                     }
                 }
             }
+            resolved.ok_or_else(|| {
+                Error::invalid_manifest("nested OCI Image Index exceeded max depth")
+            })?
         };
 
         if manifest.layers.len() > MAX_MANIFEST_LAYERS {
@@ -402,7 +407,7 @@ impl ImagePuller {
     ) -> Result<(PulledImage, PullAuthOutcome)> {
         // 1. Fetch top-level manifest or multi-arch image index.
         let (manifest, manifest_digest, auth) =
-            self.resolve_target_manifest(&reference, &platform).await?;
+            Box::pin(self.resolve_target_manifest(&reference, &platform)).await?;
 
         // Pin every digest this pull will create or reuse (config, layer blobs,
         // layer diff_ids) under the store GC lock BEFORE touching cached layers

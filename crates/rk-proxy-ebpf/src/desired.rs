@@ -437,7 +437,7 @@ pub fn compile_frontends(state: &ProxyState, cfg: &EbpfConfig) -> (Vec<FrontendS
             let Some(rule) = state.services.get(&target.service) else {
                 continue;
             };
-            if !target.source_ranges.is_empty() {
+            if target.has_source_ranges || !target.source_ranges.is_empty() {
                 skips.source_ranges += 1;
                 continue;
             }

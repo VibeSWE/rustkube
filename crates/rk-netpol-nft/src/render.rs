@@ -11,15 +11,17 @@ use rk_proxy_nft::wire::{
     NFT_REG_1, NFT_REG_VERDICT, NFT_RETURN, NFT_SET_MAP,
 };
 use rk_proxy_nft::{
-    BaseChainHook, MAX_SET_ELEMS_PER_MSG, NF_ACCEPT, NF_DROP, NF_INET_FORWARD, NFPROTO_INET,
-    NFPROTO_IPV4, NFPROTO_IPV6, NftExpr, NftOp, PRIO_FILTER, SetElem, SetElemData, SetSpec,
-    SmallKey,
+    BaseChainHook, MAX_SET_ELEMS_PER_MSG, NF_ACCEPT, NF_DROP, NF_INET_FORWARD, NF_INET_LOCAL_IN,
+    NFPROTO_INET, NFPROTO_IPV4, NFPROTO_IPV6, NftExpr, NftOp, PRIO_FILTER, SetElem, SetElemData,
+    SetSpec, SmallKey,
 };
 
 /// The table this crate owns.
 pub const NETPOL_TABLE: &str = "rustkube_netpol";
 /// The forward-hook base chain.
 pub const CHAIN_FORWARD: &str = "forward";
+/// The input-hook base chain (enforces pod egress policies on pod-to-own-node traffic).
+pub const CHAIN_INPUT: &str = "input";
 /// Programmed local pod IPs (fail-closed gate), per family.
 pub const SET_KNOWN: [&str; 2] = ["known4", "known6"];
 /// Pod IP -> ingress chain verdict maps, per family.
@@ -194,17 +196,30 @@ fn ip_small_key(ip: IpAddr) -> SmallKey {
 /// Objects that persist across generations, in creation order.
 #[must_use]
 pub fn stable_objects() -> Vec<NftOp> {
-    let mut ops = vec![NftOp::AddBaseChain {
-        family: NFPROTO_INET,
-        table: table(),
-        name: CHAIN_FORWARD.to_owned(),
-        hook: BaseChainHook {
-            chain_type: "filter".to_owned(),
-            hooknum: NF_INET_FORWARD,
-            priority: PRIO_FILTER,
-            policy: NF_ACCEPT,
+    let mut ops = vec![
+        NftOp::AddBaseChain {
+            family: NFPROTO_INET,
+            table: table(),
+            name: CHAIN_FORWARD.to_owned(),
+            hook: BaseChainHook {
+                chain_type: "filter".to_owned(),
+                hooknum: NF_INET_FORWARD,
+                priority: PRIO_FILTER,
+                policy: NF_ACCEPT,
+            },
         },
-    }];
+        NftOp::AddBaseChain {
+            family: NFPROTO_INET,
+            table: table(),
+            name: CHAIN_INPUT.to_owned(),
+            hook: BaseChainHook {
+                chain_type: "filter".to_owned(),
+                hooknum: NF_INET_LOCAL_IN,
+                priority: PRIO_FILTER,
+                policy: NF_ACCEPT,
+            },
+        },
+    ];
     for v6 in [false, true] {
         let specs = [
             set_spec(pick(SET_KNOWN, v6).to_owned(), v6, false),
@@ -376,6 +391,66 @@ fn forward_rules(cidrs: &[Cidr]) -> Vec<Vec<NftExpr>> {
     rules
 }
 
+/// Rules for [`CHAIN_INPUT`] (`NF_INET_LOCAL_IN`): enforces pod egress policy
+/// (and the source-IP fail-closed gate) on pod-to-own-node traffic (host node
+/// IP, kubelet, `hostNetwork` pods, or DNAT'd local apiserver) while allowing
+/// established return traffic and non-pod traffic.
+fn input_rules(cidrs: &[Cidr]) -> Vec<Vec<NftExpr>> {
+    let mut rules = vec![vec![
+        NftExpr::CtLoad {
+            key: NFT_CT_STATE,
+            dreg: NFT_REG_1,
+        },
+        NftExpr::BitwiseMaskXor {
+            sreg: NFT_REG_1,
+            dreg: NFT_REG_1,
+            len: 4,
+            mask: CT_STATE_ESTABLISHED_RELATED.to_ne_bytes().to_vec(),
+            xor: vec![0; 4],
+        },
+        NftExpr::Cmp {
+            sreg: NFT_REG_1,
+            op: NFT_CMP_NEQ,
+            data: vec![0; 4],
+        },
+        verdict(NF_ACCEPT, None),
+    ]];
+    // Fail-closed gate for unprogrammed source pod IPs hitting the host node.
+    for c in cidrs {
+        let v6 = c.addr().is_ipv6();
+        let mut e = match_family(v6).to_vec();
+        e.push(load_addr(v6, false));
+        e.extend(mask_reg(v6, c.prefix()));
+        e.push(NftExpr::Cmp {
+            sreg: NFT_REG_1,
+            op: NFT_CMP_EQ,
+            data: ip_key(c.addr()),
+        });
+        e.push(load_addr(v6, false));
+        e.push(NftExpr::Lookup {
+            set: pick(SET_KNOWN, v6).to_owned(),
+            sreg: NFT_REG_1,
+            dreg: None,
+            flags: Some(NFT_LOOKUP_F_INV),
+        });
+        e.extend([NftExpr::Counter, verdict(NF_DROP, None)]);
+        rules.push(e);
+    }
+    // Egress of the source pod destined to the local node.
+    for v6 in [false, true] {
+        let mut e = match_family(v6).to_vec();
+        e.push(load_addr(v6, false));
+        e.push(NftExpr::Lookup {
+            set: pick(MAP_EGRESS, v6).to_owned(),
+            sreg: NFT_REG_1,
+            dreg: Some(NFT_REG_VERDICT),
+            flags: None,
+        });
+        rules.push(e);
+    }
+    rules
+}
+
 /// Renders `rs` as generation `generation`.
 #[must_use]
 pub fn render(rs: &Ruleset, generation: u64) -> Rendered {
@@ -420,6 +495,11 @@ pub fn render(rs: &Ruleset, generation: u64) -> Rendered {
         table: Arc::clone(&tbl),
         chain: CHAIN_FORWARD.to_owned(),
     });
+    out.cutover.push(NftOp::FlushChain {
+        family: NFPROTO_INET,
+        table: Arc::clone(&tbl),
+        chain: CHAIN_INPUT.to_owned(),
+    });
     let sets = [(SET_KNOWN, known), (MAP_INGRESS, ing), (MAP_EGRESS, eg)];
     for (names, elems) in sets {
         for (name, mut elems) in names.into_iter().zip(elems) {
@@ -447,6 +527,16 @@ pub fn render(rs: &Ruleset, generation: u64) -> Rendered {
                 family: NFPROTO_INET,
                 table: table(),
                 chain: CHAIN_FORWARD.to_owned(),
+                exprs,
+            }),
+    );
+    out.cutover.extend(
+        input_rules(&rs.gate_cidrs)
+            .into_iter()
+            .map(|exprs| NftOp::AddRule {
+                family: NFPROTO_INET,
+                table: table(),
+                chain: CHAIN_INPUT.to_owned(),
                 exprs,
             }),
     );

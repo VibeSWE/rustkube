@@ -2402,3 +2402,87 @@ fn headless_labelled_endpoint_slice_is_ignored() {
     assert_eq!(rule.internal_endpoints.len(), 1);
     assert_eq!(rule.internal_endpoints[0].port, 8090);
 }
+
+#[test]
+fn load_balancer_source_ranges_presence_flag_tracks_spec() {
+    let cfg = ProxyConfig::default();
+
+    let mut lb_unrestricted = make_service(
+        "default",
+        "lb-open",
+        ServiceSpec {
+            type_: "LoadBalancer".to_owned(),
+            cluster_ip: "10.96.50.1".to_owned(),
+            ports: vec![ServicePort {
+                name: "http".to_owned(),
+                protocol: "TCP".to_owned(),
+                port: 80,
+                target_port: IntOrString::from_int(8080),
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+    );
+    lb_unrestricted.status = ServiceStatus {
+        load_balancer: LoadBalancerStatus {
+            ingress: vec![LoadBalancerIngress {
+                ip: "198.51.100.20".to_owned(),
+                ..LoadBalancerIngress::default()
+            }],
+        },
+        ..ServiceStatus::default()
+    };
+
+    let open_state = ProxyState::from_snapshots(&cfg, &[lb_unrestricted], &[]);
+    let open_rule = open_state.services.values().next().expect("open LB rule");
+    assert!(!open_rule.has_load_balancer_source_ranges);
+    assert!(open_rule.load_balancer_source_ranges.is_empty());
+
+    let mut lb_restricted = make_service(
+        "default",
+        "lb-restricted",
+        ServiceSpec {
+            type_: "LoadBalancer".to_owned(),
+            cluster_ip: "10.96.50.2".to_owned(),
+            cluster_ips: vec!["10.96.50.2".to_owned(), "fd00:10:96::5002".to_owned()],
+            load_balancer_source_ranges: vec!["198.51.100.0/24".to_owned()],
+            ports: vec![ServicePort {
+                name: "http".to_owned(),
+                protocol: "TCP".to_owned(),
+                port: 80,
+                target_port: IntOrString::from_int(8080),
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+    );
+    lb_restricted.status = ServiceStatus {
+        load_balancer: LoadBalancerStatus {
+            ingress: vec![
+                LoadBalancerIngress {
+                    ip: "198.51.100.21".to_owned(),
+                    ..LoadBalancerIngress::default()
+                },
+                LoadBalancerIngress {
+                    ip: "2001:db8::21".to_owned(),
+                    ..LoadBalancerIngress::default()
+                },
+            ],
+        },
+        ..ServiceStatus::default()
+    };
+
+    let restricted_state = ProxyState::from_snapshots(&cfg, &[lb_restricted], &[]);
+    assert_eq!(restricted_state.services.len(), 2);
+    for rule in restricted_state.services.values() {
+        assert!(
+            rule.has_load_balancer_source_ranges,
+            "both IPv4 and IPv6 rules must record configured loadBalancerSourceRanges for fail-closed dual-stack"
+        );
+        if rule.id.family == IpFamily::V4 {
+            assert_eq!(rule.load_balancer_source_ranges.len(), 1);
+        } else {
+            assert!(rule.load_balancer_source_ranges.is_empty());
+        }
+    }
+}

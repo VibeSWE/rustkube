@@ -159,6 +159,8 @@ pub struct Live {
     /// `oom_kill` count when rt began stopping the container: only OOM kills *after*
     /// that point may turn the stop's `SIGKILL` into `OOMKilled`.
     pub(crate) stop_oom_base: Option<u64>,
+    /// Optional non-default graceful stop signal (`1..=64`, `None` = `SIGTERM`).
+    pub(crate) stop_signal: Option<i32>,
     /// `ContainerLogIncomplete` is durably in the journal (or the record already had
     /// it, or there is no record to mark). While the log is incomplete and this is
     /// `false` — whether the container is still running or already done —
@@ -471,6 +473,10 @@ pub fn launch_spec(
     }
 }
 
+fn raw_stop_signal(sig: i32) -> Option<Signal> {
+    Signal::from_named_raw(sig)
+}
+
 impl Rt {
     /// F-300: dups of the device fds passed at create, each still the node
     /// rt journaled for it. Fails loud, never re-opens a path: the fds are
@@ -612,12 +618,12 @@ impl Rt {
         if let Some(l) = &leaf {
             self.pleg.watch(id, l);
         }
-        let log_incomplete_persisted = self
+        let (log_incomplete_persisted, stop_signal) = self
             .journal
             .state()
             .containers
             .get(&id)
-            .is_none_or(|c| c.log_incomplete);
+            .map_or((true, None), |c| (c.log_incomplete, c.spec.stop_signal));
         if let Some(s) = self.slots.get_mut(i) {
             *s = Some(Live {
                 id,
@@ -640,6 +646,7 @@ impl Rt {
                 anchor_status,
                 oom_kills: 0,
                 stop_oom_base: None,
+                stop_signal,
                 log_incomplete_persisted,
                 log_persist_retry_at: None,
                 exit_append_failed: false,
@@ -993,7 +1000,11 @@ impl Rt {
             l.stop_oom_base = Some(now);
         }
         if grace_ms > 0 {
-            let _ = rustix::process::pidfd_send_signal(&l.pidfd, Signal::TERM);
+            let sig = l
+                .stop_signal
+                .and_then(raw_stop_signal)
+                .unwrap_or(Signal::TERM);
+            let _ = rustix::process::pidfd_send_signal(&l.pidfd, sig);
         }
         let d = Instant::now() + std::time::Duration::from_millis(u64::from(grace_ms));
         l.stop_deadline = Some(l.stop_deadline.map_or(d, |old| old.min(d)));
@@ -3278,6 +3289,7 @@ mod tests {
             stop_deadline: None,
             oom_kills: 0,
             stop_oom_base: None,
+            stop_signal: None,
             log_errors: 0,
             log_error_reported: false,
             prior_log_error: false,

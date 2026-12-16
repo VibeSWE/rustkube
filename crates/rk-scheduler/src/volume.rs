@@ -362,7 +362,7 @@ impl VolumeState {
 /// Maps binder reasons onto kernel [`FailReason`]s.
 #[must_use]
 pub fn verdict_of(reasons: ConflictReasons) -> ExtVerdict {
-    const MAP: [(ConflictReasons, FailReason); 5] = [
+    const MAP: [(ConflictReasons, FailReason); 6] = [
         (
             ConflictReasons::NODE_CONFLICT,
             FailReason::VolumeNodeConflict,
@@ -380,6 +380,7 @@ pub fn verdict_of(reasons: ConflictReasons) -> ExtVerdict {
             ConflictReasons::MAX_VOLUME_COUNT,
             FailReason::MaxVolumeCountExceeded,
         ),
+        (ConflictReasons::VOLUME_CONFLICT, FailReason::VolumeConflict),
     ];
     MAP.iter()
         .filter(|(c, _)| reasons.contains(*c))
@@ -417,6 +418,9 @@ impl<'a> VolumeFilter<'a> {
                 name,
                 labels: &labels,
             };
+            if state.binder.has_rwop_conflict(pod, claims, &[]) {
+                return (ConflictReasons::VOLUME_CONFLICT, PodVolumes::default());
+            }
             // The node's static / dynamic plan first, so `NodeVolumeLimits`
             // charges a statically matched PV's own CSI driver.
             let (reasons, vols) = state.binder.find_pod_volumes(claims, view);
@@ -460,6 +464,12 @@ impl NodeExtension for VolumeFilter<'_> {
             return self.filter(node, name);
         }
         let state = self.state;
+        if state
+            .binder
+            .has_rwop_conflict(self.pod, self.claims, removed_pod_uids)
+        {
+            return verdict_of(ConflictReasons::VOLUME_CONFLICT);
+        }
         let labels = state.node_labels(name);
         let view = NodeView {
             name,

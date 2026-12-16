@@ -59,8 +59,8 @@ use crate::eviction::EvictionRequest;
 use crate::lifecycle::{
     backoff_key, container_argv, has_privileged_container, kubernetes_service_env, log_path,
     log_rel_path, pod_grace, pod_resource_limits, pod_service_env, probe_kill_grace,
-    pull_backoff_key, pull_policy, resolve_env_with_service, resource_limits, restart_after_exit,
-    restarts_on_failure, security_config,
+    pull_backoff_key, pull_policy, resolve_env_with_service, resolve_stop_signal, resource_limits,
+    restart_after_exit, restarts_on_failure, security_config,
 };
 use crate::probes::{ProbeKind, ProbeTarget, run_hook};
 use crate::runtime::{
@@ -7152,7 +7152,11 @@ impl<E: KubeletEnv> Worker<E> {
                 .get_secret(&self.sh.deps.client, &self.sh.ctx, ns, &r.name)
                 .await;
             if let Ok(Some(s)) = got {
-                if let Some(b) = s.data.get(".dockerconfigjson") {
+                if let Some(b) = s
+                    .data
+                    .get(".dockerconfigjson")
+                    .or_else(|| s.data.get(".dockercfg"))
+                {
                     out.push(b.clone());
                 }
             }
@@ -7723,6 +7727,7 @@ impl<E: KubeletEnv> Worker<E> {
             tty: c.tty,
             pid_target: self.st.pid_targets.get(&c.name).cloned(),
             pod_namespaces: Some(pod_namespace_modes(pod)),
+            stop_signal: resolve_stop_signal(c, image),
         })
     }
 

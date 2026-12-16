@@ -392,22 +392,23 @@ async fn ha_no_coredns_publishes_and_reconciles_node_config_with_external_guard(
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    let check_eight_keys = |cm: &Value| {
+    let check_nine_keys = |cm: &Value| {
         let d = cm["data"].as_object().expect("ConfigMap data object");
-        assert_eq!(d.len(), 8, "expected 8 keys, got {d:?}");
+        assert_eq!(d.len(), 9, "expected 9 keys, got {d:?}");
         assert_eq!(d["clusterDNS"], "10.43.0.10");
         assert_eq!(d["clusterDomain"], "homelab.local");
         assert_eq!(d["clusterCIDR"], "10.42.0.0/16");
         assert_eq!(d["nodeCIDRMaskSize"], "24");
         assert_eq!(d["networkPolicy"], "native");
         assert_eq!(d["podNetworkBackend"], "host-gw");
+        assert_eq!(d["serviceNodePortRange"], "30000-32767");
         assert_eq!(d["vxlanVNI"], "1");
         assert_eq!(d["vxlanPort"], "8472");
     };
 
     // 1. First leader publishes kube-system/rustkube-node-config automatically.
     let cm = until_served(&hs[1], NODE_CONFIG).await;
-    check_eight_keys(&cm);
+    check_nine_keys(&cm);
     let first_uid = cm["metadata"]["uid"].as_str().unwrap().to_owned();
 
     // 2. External HTTPS caller impersonating `system:rk-bootstrap` is STILL
@@ -560,7 +561,7 @@ async fn ha_no_coredns_publishes_and_reconciles_node_config_with_external_guard(
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
-    check_eight_keys(&recreated);
+    check_nine_keys(&recreated);
 
     // 4. Break-glass mutates `clusterDomain`; a third leader reconciles it back.
     let mut drifted = recreated.clone();
@@ -592,7 +593,7 @@ async fn ha_no_coredns_publishes_and_reconciles_node_config_with_external_guard(
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
-    check_eight_keys(&reconciled);
+    check_nine_keys(&reconciled);
 
     for h in hs {
         h.shutdown().await.unwrap();

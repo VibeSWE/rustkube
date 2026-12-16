@@ -191,9 +191,11 @@ pub enum FailReason {
     /// not published in `pod.status.resourceClaimStatuses` yet (upstream
     /// `resourceclaim.ErrClaimNotFound`).
     DraClaimNotCreated = 25,
+    /// `volumerestrictions`: `ReadWriteOncePod` PVC already used by another pod.
+    VolumeConflict = 26,
 }
 
-const REASON_COUNT: usize = 26;
+const REASON_COUNT: usize = 27;
 
 impl FailReason {
     /// All reasons.
@@ -224,6 +226,7 @@ impl FailReason {
         Self::DraClaimNotAvailable,
         Self::DraClaimWriteUnsettled,
         Self::DraClaimNotCreated,
+        Self::VolumeConflict,
     ];
 
     /// Upstream status reason string.
@@ -266,6 +269,7 @@ impl FailReason {
                 "resource claim has a status write whose outcome is still being settled"
             }
             Self::DraClaimNotCreated => "ResourceClaim not created yet",
+            Self::VolumeConflict => "node(s) have volume that is already mounted by another pod",
         }
     }
 
@@ -289,7 +293,8 @@ impl FailReason {
             Self::VolumeNodeConflict
             | Self::VolumeBindConflict
             | Self::VolumeNotEnoughSpace
-            | Self::VolumePvNotExist => Plugin::VolumeBinding,
+            | Self::VolumePvNotExist
+            | Self::VolumeConflict => Plugin::VolumeBinding,
             Self::MaxVolumeCountExceeded => Plugin::NodeVolumeLimits,
             Self::DraClaimNotFound
             | Self::DraNodeMismatch

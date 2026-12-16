@@ -2822,13 +2822,15 @@ fn queue_install_dispatch_for_config(
         return Ok(InstalledDispatch::Reject);
     }
 
+    let has_fw = target.has_source_ranges || !target.source_ranges.is_empty();
+
     // Fast-path: single-backend ClusterIP VIP with no affinity and no source ranges ->
     // O(1) entry in `@svc_dnat_single_v{4,6}` (pod-aware masquerade handled by `dnat_single_v{4,6}`).
     if matches!(key, DispatchKey::Vip { .. })
         && target.traffic_class == TrafficClass::Internal
         && endpoints.len() == 1
         && rule.session_affinity == SessionAffinity::None
-        && target.source_ranges.is_empty()
+        && !has_fw
     {
         if let Some(&only) = endpoints.first() {
             let single_set = gen_names.single_dnat_set_for(family);
@@ -2881,7 +2883,7 @@ fn queue_install_dispatch_for_config(
     let mut sets = Vec::new();
     let entry_chain;
 
-    if target.source_ranges.is_empty() {
+    if !has_fw {
         entry_chain = format!("svc_{suffix}");
         queue_dnat_chain_with_sets(
             prepare,
@@ -2895,6 +2897,16 @@ fn queue_install_dispatch_for_config(
             masq_mode,
             &mut sets,
         );
+    } else if target.source_ranges.is_empty() {
+        // Fail-closed dual-stack `loadBalancerSourceRanges`: the Service specified
+        // source ranges, none of which match this IP family, so drop all traffic.
+        entry_chain = format!("fw_{suffix}");
+        prepare.push(NftOp::AddRegularChain {
+            family: NFPROTO_INET,
+            table: Arc::clone(table),
+            name: entry_chain.clone(),
+        });
+        queue_source_range_allowlist_rules(prepare, table, &entry_chain, "", family, &[]);
     } else {
         // Allowlist firewall chain (`fw_<suffix>`) -> DNAT chain (`dnat_<suffix>`):
         // packets matching ANY CIDR in `loadBalancerSourceRanges` goto `dnat_<suffix>`;
@@ -3130,7 +3142,8 @@ fn queue_install_external_local_dispatch(
     // Enforce `loadBalancerSourceRanges` VIP firewall chain (`fw_<suffix>`) FIRST for ALL
     // sources (including cluster pods!), matching upstream `pkg/proxy/nftables/proxier.go:1381`.
     // Only packets passing the allowlist goto `split_chain` (`svc_<suffix>`).
-    let entry_chain = if target.source_ranges.is_empty() {
+    let has_fw = target.has_source_ranges || !target.source_ranges.is_empty();
+    let entry_chain = if !has_fw {
         if let Some(c) = cls_chain {
             extra_chains.push(c);
         }

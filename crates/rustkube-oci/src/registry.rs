@@ -117,9 +117,19 @@ pub struct RegistryConfig {
     /// separate so the client can report **which** store's credential
     /// actually authenticated a pull ([`PullAuthOutcome`]).
     pub pod_auth: AuthStore,
-    /// Exact loopback `host:port` entries allowed to use plaintext HTTP.
-    /// Each HTTP redirect or token endpoint must also be explicitly listed.
+    /// Exact `host:port` entries allowed to use plaintext HTTP. By default only
+    /// loopback entries are accepted unless [`Self::allow_non_loopback_insecure`]
+    /// is explicitly enabled. Each HTTP redirect or token endpoint must also be
+    /// explicitly listed.
     pub insecure_registries: Vec<String>,
+    /// Allow non-loopback `host:port` entries in [`Self::insecure_registries`]
+    /// (for private LAN registries such as `10.0.0.5:5000` or
+    /// `registry.internal:5000`). Defaults to `false` (loopback-only).
+    pub allow_non_loopback_insecure: bool,
+    /// Load host-trusted CA certificates from standard OS PEM bundles (e.g.
+    /// `/etc/ssl/certs/ca-certificates.crt`, `SSL_CERT_FILE`) in addition to
+    /// Mozilla `webpki-roots` and [`Self::extra_root_certs_der`]. Defaults to `true`.
+    pub load_host_root_certs: bool,
     /// Additional explicitly trusted token-server `host[:port]` entries permitted
     /// to receive Basic credentials or OAuth `identitytoken` refresh grants when
     /// challenged by a registry.
@@ -155,6 +165,8 @@ impl Default for RegistryConfig {
             auth: AuthStore::new(),
             pod_auth: AuthStore::new(),
             insecure_registries: Vec::new(),
+            allow_non_loopback_insecure: false,
+            load_host_root_certs: true,
             trusted_auth_realms: Vec::new(),
             extra_root_certs_der: Vec::new(),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
@@ -202,6 +214,99 @@ fn loopback_addresses(authority: &str) -> Result<Vec<SocketAddr>> {
     Ok(vec![(ip, port).into()])
 }
 
+/// Validates an explicit `HOST:PORT` authority for an opt-in non-loopback
+/// insecure HTTP registry without performing DNS resolution.
+fn validate_insecure_authority(authority: &str) -> Result<()> {
+    let invalid = || {
+        Error::http(
+            "registry configuration",
+            "insecure registry requires an explicit HOST:PORT (port 1 to 65535)",
+        )
+    };
+    let (host, port) = authority.rsplit_once(':').ok_or_else(invalid)?;
+    if host.is_empty()
+        || host.contains('/')
+        || host.contains('@')
+        || host.chars().any(char::is_whitespace)
+    {
+        return Err(invalid());
+    }
+    if port.starts_with('0') || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let _port = port.parse::<u16>().map_err(|_err| invalid())?;
+    Ok(())
+}
+
+/// Standard OS CA bundle paths consulted when [`RegistryConfig::load_host_root_certs`]
+/// is enabled (matching Go's `crypto/x509/root_linux.go`).
+const HOST_CA_BUNDLE_PATHS: &[&str] = &[
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/pki/tls/cacert.pem",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+];
+
+/// Parses all `-----BEGIN CERTIFICATE-----` PEM blocks from `pem` into DER blobs.
+pub fn parse_pem_certificates(pem: &str) -> Vec<Vec<u8>> {
+    use base64::Engine as _;
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let mut certs = Vec::new();
+    let mut rest = pem;
+    while let Some(start) = rest.find(BEGIN) {
+        let after_begin = &rest[start + BEGIN.len()..];
+        let Some(end) = after_begin.find(END) else {
+            break;
+        };
+        let b64: String = after_begin[..end]
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        if let Ok(der) = base64::engine::general_purpose::STANDARD.decode(b64) {
+            if !der.is_empty() {
+                certs.push(der);
+            }
+        }
+        rest = &after_begin[end + END.len()..];
+    }
+    certs
+}
+
+/// Loads PEM root CA certificates from `SSL_CERT_FILE` (if set) and the first
+/// readable standard Linux host CA bundle. Best-effort: unreadable/missing
+/// paths are ignored so minimal/containerized hosts still use `webpki-roots`.
+fn load_host_root_certs_into(root_store: &mut RootCertStore) {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    if let Ok(env_path) = std::env::var("SSL_CERT_FILE") {
+        if !env_path.is_empty() {
+            paths.push(PathBuf::from(env_path));
+        }
+    }
+    for &p in HOST_CA_BUNDLE_PATHS {
+        paths.push(PathBuf::from(p));
+    }
+    for path in paths {
+        let Ok(pem) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let ders = parse_pem_certificates(&pem);
+        if ders.is_empty() {
+            continue;
+        }
+        let _ = root_store.add_parsable_certificates(ders.into_iter().map(CertificateDer::from));
+        // Stop after the first populated bundle unless SSL_CERT_FILE was loaded first.
+        if HOST_CA_BUNDLE_PATHS
+            .iter()
+            .any(|&p| std::path::Path::new(p) == path)
+        {
+            break;
+        }
+    }
+}
+
 impl RegistryConfig {
     /// Build a node's HTTPS-default registry configuration. Only exact loopback
     /// authorities with an explicit port may opt into HTTP.
@@ -217,9 +322,35 @@ impl RegistryConfig {
         Ok(config)
     }
 
+    /// Build a registry configuration allowing explicit HTTP `HOST:PORT`
+    /// registries (both loopback and private LAN registries).
+    pub fn for_insecure_http(registries: &[String]) -> Result<Self> {
+        let mut config = Self {
+            allow_non_loopback_insecure: true,
+            ..Self::default()
+        };
+        for registry in registries {
+            validate_insecure_authority(registry)?;
+            let registry = registry.to_ascii_lowercase();
+            if !config.insecure_registries.contains(&registry) {
+                config.insecure_registries.push(registry);
+            }
+        }
+        Ok(config)
+    }
+
     /// Marks a registry host (e.g. `127.0.0.1:5000` or `localhost:5000`) as plaintext HTTP.
     #[must_use]
     pub fn with_insecure_registry(mut self, registry: impl Into<String>) -> Self {
+        self.insecure_registries
+            .push(registry.into().to_ascii_lowercase());
+        self
+    }
+
+    /// Marks a LAN / non-loopback `HOST:PORT` registry as plaintext HTTP.
+    #[must_use]
+    pub fn with_lan_insecure_registry(mut self, registry: impl Into<String>) -> Self {
+        self.allow_non_loopback_insecure = true;
         self.insecure_registries
             .push(registry.into().to_ascii_lowercase());
         self
@@ -509,10 +640,17 @@ impl RegistryClient {
     pub fn new(config: RegistryConfig) -> Result<Self> {
         // Public fields and the builder also allow callers to supply entries directly.
         for registry in &config.insecure_registries {
-            loopback_addresses(registry)?;
+            if config.allow_non_loopback_insecure {
+                validate_insecure_authority(registry)?;
+            } else {
+                loopback_addresses(registry)?;
+            }
         }
         let mut root_store =
             RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        if config.load_host_root_certs {
+            load_host_root_certs_into(&mut root_store);
+        }
         for der in &config.extra_root_certs_der {
             root_store
                 .add(CertificateDer::from(der.clone()))
@@ -1256,7 +1394,16 @@ impl RegistryClient {
                     "HTTP destination is not explicitly allowed by --insecure-registry",
                 )));
             }
-            Some(loopback_addresses(&connect_addr).map_err(SendAttemptErr::Fatal)?)
+            if self.config.allow_non_loopback_insecure {
+                if let Ok(addrs) = loopback_addresses(&connect_addr) {
+                    Some(addrs)
+                } else {
+                    validate_insecure_authority(&connect_addr).map_err(SendAttemptErr::Fatal)?;
+                    None
+                }
+            } else {
+                Some(loopback_addresses(&connect_addr).map_err(SendAttemptErr::Fatal)?)
+            }
         };
 
         // Reuse an idle keep-alive connection for idempotent requests when one is ready.
@@ -1909,5 +2056,24 @@ mod tests {
         let now = Instant::now();
         let dl = safe_deadline(now, Duration::MAX);
         assert!(dl >= now);
+    }
+
+    #[test]
+    fn lan_insecure_registry_opt_in_and_pem_ca_parser() {
+        let cfg = RegistryConfig::for_insecure_http(&["10.0.0.5:5000".to_owned()]).unwrap();
+        assert!(cfg.allow_non_loopback_insecure);
+        assert!(RegistryClient::new(cfg).is_ok());
+
+        let cfg2 = RegistryConfig::default().with_lan_insecure_registry("registry.internal:5000");
+        assert!(RegistryClient::new(cfg2).is_ok());
+
+        assert!(RegistryConfig::for_insecure_http(&["registry.internal".to_owned()]).is_err());
+
+        let pem = "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n\
+                   -----BEGIN CERTIFICATE-----\nBAUG\n-----END CERTIFICATE-----\n";
+        assert_eq!(
+            parse_pem_certificates(pem),
+            vec![vec![1, 2, 3], vec![4, 5, 6]]
+        );
     }
 }

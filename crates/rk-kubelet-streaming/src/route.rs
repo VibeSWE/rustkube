@@ -32,6 +32,10 @@ pub enum Route {
     PortForward(PodRef),
     /// `/metrics` (kubelet Prometheus metrics).
     Metrics,
+    /// `/metrics/cadvisor` (cAdvisor container Prometheus metrics).
+    MetricsCadvisor,
+    /// `/metrics/probes` (kubelet prober Prometheus metrics).
+    MetricsProbes,
     /// `/metrics/resource`.
     MetricsResource,
     /// `/pods` (PodList of pods bound to this kubelet).
@@ -90,6 +94,8 @@ impl Route {
             }
             Self::ContainerLogs(_)
             | Self::Metrics
+            | Self::MetricsCadvisor
+            | Self::MetricsProbes
             | Self::MetricsResource
             | Self::Pods
             | Self::RunningPods
@@ -255,6 +261,8 @@ pub fn parse_route(path: &str) -> Result<Route, RouteError> {
         ["healthz"] => Ok(Route::Healthz),
         ["configz"] => Ok(Route::Configz),
         ["metrics"] => Ok(Route::Metrics),
+        ["metrics", "cadvisor"] => Ok(Route::MetricsCadvisor),
+        ["metrics", "probes"] => Ok(Route::MetricsProbes),
         ["metrics", "resource"] => Ok(Route::MetricsResource),
         ["pods"] => Ok(Route::Pods),
         ["runningpods"] => Ok(Route::RunningPods),
@@ -509,7 +517,18 @@ mod tests {
         assert!(!r.is_streaming());
         assert_eq!(parse_route("/stats"), Err(RouteError::NotFound));
         assert_eq!(parse_route("/stats/container"), Err(RouteError::NotFound));
-        assert_eq!(parse_route("/metrics/cadvisor"), Err(RouteError::NotFound));
+        assert_eq!(parse_route("/metrics").unwrap(), Route::Metrics);
+        assert_eq!(
+            parse_route("/metrics/cadvisor").unwrap(),
+            Route::MetricsCadvisor
+        );
+        assert_eq!(
+            parse_route("/metrics/probes").unwrap(),
+            Route::MetricsProbes
+        );
+        assert_eq!(parse_route("/pods").unwrap(), Route::Pods);
+        assert_eq!(parse_route("/runningpods").unwrap(), Route::RunningPods);
+        assert_eq!(parse_route("/runningpods/").unwrap(), Route::RunningPods);
         assert!(matches!(
             parse_route("/stats/../summary"),
             Err(RouteError::Invalid(_))

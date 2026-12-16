@@ -584,7 +584,8 @@ pub(crate) fn filter_node_code<E: NodeExtension>(
             | FailReason::SpreadConstraintsNotMatch
             | FailReason::AntiAffinityRulesNotMatch
             | FailReason::ExistingAntiAffinityRulesNotMatch
-            | FailReason::MaxVolumeCountExceeded => false,
+            | FailReason::MaxVolumeCountExceeded
+            | FailReason::VolumeConflict => false,
         })
         || req
             .scalars

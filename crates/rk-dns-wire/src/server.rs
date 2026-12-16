@@ -18,14 +18,18 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use crate::cache::{UpstreamCache, UpstreamCacheConfig, query_is_cacheable};
-use crate::catalog::{DnsCatalog, OUTCOME_FLAG_NODATA, OUTCOME_FLAG_TRUNCATED, ResolveOutcome};
+use crate::catalog::{
+    DnsCatalog, OUTCOME_FLAG_CHASE_CNAME, OUTCOME_FLAG_NODATA, OUTCOME_FLAG_TRUNCATED,
+    ResolveOutcome,
+};
 use crate::error::DnsError;
 use crate::mmsg::{PollSet, UdpBatchSlab, WakePipe, connect_tcp_cancellable, fill_os_random};
 use crate::scratch::ScratchBuf;
 use crate::wire::{
-    DNS_HEADER_LEN, DnsHeader, MAX_EDNS_UDP_PAYLOAD, MAX_EDNS_UDP_PAYLOAD_U16, MAX_TCP_MESSAGE_LEN,
-    MAX_UDP_PAYLOAD_LEGACY, MAX_UDP_PAYLOAD_LEGACY_U16, ParseOutcome, ParsedQuery, Rcode,
-    ResponseBuilder, Transport, WireName, clamp_query_edns_udp_size, encode_error_response,
+    AppendOutcome, DNS_HEADER_LEN, DnsClass, DnsHeader, MAX_EDNS_UDP_PAYLOAD,
+    MAX_EDNS_UDP_PAYLOAD_U16, MAX_NAME_WIRE_LEN, MAX_TCP_MESSAGE_LEN, MAX_UDP_PAYLOAD_LEGACY,
+    MAX_UDP_PAYLOAD_LEGACY_U16, ParseOutcome, ParsedQuery, Rcode, RecordType, ResponseBuilder,
+    Transport, WireName, clamp_query_edns_udp_size, encode_error_response, encode_query,
     parse_query, read_u16_be, write_u16_be,
 };
 
@@ -700,6 +704,7 @@ impl<T> BoundedQueue<T> {
 struct UdpForwardSlot {
     peer: SocketAddr,
     len: u16,
+    chase_cname: u8,
     buf: Box<[u8]>,
 }
 
@@ -758,6 +763,13 @@ impl UdpForwardLease<'_> {
         };
         slot.buf.get(..usize::from(slot.len)).unwrap_or(&[])
     }
+
+    /// Returns `true` when this slot is an out-of-zone `ExternalName` CNAME chase.
+    #[inline]
+    #[must_use]
+    pub fn is_cname_chase(&self) -> bool {
+        self.slot.as_ref().is_some_and(|s| s.chase_cname != 0)
+    }
 }
 
 impl Drop for UdpForwardLease<'_> {
@@ -778,6 +790,7 @@ impl UdpForwardPool {
             free.push_back(UdpForwardSlot {
                 peer: placeholder_peer,
                 len: 0,
+                chase_cname: 0,
                 buf: vec![0u8; MAX_EDNS_UDP_PAYLOAD].into_boxed_slice(),
             });
         }
@@ -813,6 +826,14 @@ impl UdpForwardPool {
     /// Returns `false` (without allocating) if the pool is closed, saturated,
     /// or `query.len() > MAX_EDNS_UDP_PAYLOAD`.
     pub fn try_enqueue(&self, peer: SocketAddr, query: &[u8]) -> bool {
+        self.try_enqueue_flagged(peer, query, 0)
+    }
+
+    fn try_enqueue_cname_chase(&self, peer: SocketAddr, query: &[u8]) -> bool {
+        self.try_enqueue_flagged(peer, query, 1)
+    }
+
+    fn try_enqueue_flagged(&self, peer: SocketAddr, query: &[u8], chase_cname: u8) -> bool {
         let Ok(len_u16) = u16::try_from(query.len()) else {
             return false;
         };
@@ -836,6 +857,7 @@ impl UdpForwardPool {
         dst.copy_from_slice(query);
         slot.peer = peer;
         slot.len = len_u16;
+        slot.chase_cname = chase_cname;
         guard.ready.push_back(slot);
         drop(guard);
         self.ready_cv.notify_one();
@@ -1119,6 +1141,13 @@ const UDP_MUX_MAX_ADMIT_PER_TICK: usize = 32;
 /// (prevents one noisy socket from monopolizing the mux thread).
 const UDP_MUX_MAX_RECV_PER_SLOT: usize = 16;
 
+/// Saved original query + catalog CNAME-chain reply for an in-flight out-of-zone
+/// `ExternalName` chase.
+struct CnameChaseCtx {
+    orig_parsed: ParsedQuery,
+    cname_resp: Box<[u8]>,
+}
+
 /// One active non-blocking upstream UDP query tracked by [`UdpMuxForwarder`].
 struct InflightUdpQuery {
     sock: UdpSocket,
@@ -1131,6 +1160,7 @@ struct InflightUdpQuery {
     remapped_id: u16,
     upstream_idx: usize,
     cacheable: u8,
+    cname_chase: Option<Box<CnameChaseCtx>>,
 }
 
 /// Single-threaded non-blocking `poll(2)` multiplexed upstream UDP forwarder
@@ -1237,14 +1267,62 @@ impl UdpMuxForwarder {
     /// Admits one queued UDP query into the multiplexed in-flight table (or
     /// answers directly from the cache / emits immediate `SERVFAIL` on saturation
     /// or dispatch failure).
+    #[allow(clippy::too_many_lines)]
     fn admit_query(
         &mut self,
         reply_socket: &UdpSocket,
         client_peer: SocketAddr,
         query: &[u8],
+        is_cname_chase: bool,
         ctx: &WorkerCtx,
     ) -> bool {
-        let ParseOutcome::Query(parsed_q) = parse_query(query) else {
+        let mut chase_query_buf = [0u8; MAX_EDNS_UDP_PAYLOAD];
+        let mut cname_chase: Option<Box<CnameChaseCtx>> = None;
+        let effective_query: &[u8] = if is_cname_chase {
+            let ParseOutcome::Query(orig_parsed) = parse_query(query) else {
+                return false;
+            };
+            let catalog = ctx.catalog.load();
+            let mut cname_buf = [0u8; MAX_EDNS_UDP_PAYLOAD];
+            let outcome =
+                catalog.resolve_packet(query, Transport::Udp, ctx.edns_cap, true, &mut cname_buf);
+            drop(catalog);
+            let ResolveOutcome::Responded { len, .. } = outcome else {
+                return false;
+            };
+            let Some(cname_slice) = cname_buf.get(..len) else {
+                return false;
+            };
+            let Some(target) = extract_terminal_cname_target(cname_slice) else {
+                crate::mmsg::send_udp_nonblocking(reply_socket, cname_slice, client_peer);
+                return false;
+            };
+            let edns = orig_parsed.has_edns().then_some(ctx.edns_cap);
+            let Ok(chase_len) = encode_query(
+                orig_parsed.header.id,
+                &target,
+                orig_parsed.qtype,
+                orig_parsed.qclass,
+                edns,
+                &mut chase_query_buf,
+            ) else {
+                crate::mmsg::send_udp_nonblocking(reply_socket, cname_slice, client_peer);
+                return false;
+            };
+            let Some(chase_slice) = chase_query_buf.get(..chase_len) else {
+                crate::mmsg::send_udp_nonblocking(reply_socket, cname_slice, client_peer);
+                return false;
+            };
+            cname_chase = Some(Box::new(CnameChaseCtx {
+                orig_parsed,
+                cname_resp: Box::from(cname_slice),
+            }));
+            chase_slice
+        } else {
+            query
+        };
+
+        let ParseOutcome::Query(parsed_q) = parse_query(effective_query) else {
             ctx.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
             self.send_servfail(reply_socket, client_peer, query, ctx);
             return false;
@@ -1260,8 +1338,48 @@ impl UdpMuxForwarder {
 
         // Coalesce duplicate burst misses if an earlier in-flight query populated the cache.
         if ctx.upstream_cache.is_enabled() {
-            if let Some(hit) = ctx.upstream_cache.lookup(
-                query,
+            if let Some(chase) = cname_chase.as_deref() {
+                let mut cached_upstream = [0u8; MAX_EDNS_UDP_PAYLOAD];
+                if let Some(hit) = ctx.upstream_cache.lookup(
+                    effective_query,
+                    &parsed_q,
+                    effective_budget,
+                    &mut cached_upstream,
+                    Instant::now(),
+                ) {
+                    ctx.stats
+                        .upstream_cache_hits
+                        .fetch_add(1, Ordering::Relaxed);
+                    let stitched = cached_upstream.get(..hit.len).and_then(|up| {
+                        stitch_cname_and_upstream(
+                            &chase.orig_parsed,
+                            &chase.cname_resp,
+                            up,
+                            Transport::Udp,
+                            ctx.edns_cap,
+                            &mut self.reply_buf,
+                        )
+                    });
+                    if let Some((out_len, rcode, truncated)) = stitched {
+                        if truncated {
+                            ctx.stats.truncated.fetch_add(1, Ordering::Relaxed);
+                        }
+                        ctx.stats.record_outcome(rcode, 0);
+                        if let Some(payload) = self.reply_buf.get(..out_len) {
+                            crate::mmsg::send_udp_nonblocking(reply_socket, payload, client_peer);
+                        }
+                    } else {
+                        ctx.stats.record_outcome(Rcode::NOERROR, 0);
+                        crate::mmsg::send_udp_nonblocking(
+                            reply_socket,
+                            &chase.cname_resp,
+                            client_peer,
+                        );
+                    }
+                    return true;
+                }
+            } else if let Some(hit) = ctx.upstream_cache.lookup(
+                effective_query,
                 &parsed_q,
                 effective_budget,
                 &mut self.reply_buf,
@@ -1280,35 +1398,45 @@ impl UdpMuxForwarder {
 
         if self.inflight.len() >= UDP_FORWARD_MAX_INFLIGHT {
             ctx.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
-            self.send_servfail(reply_socket, client_peer, query, ctx);
+            if let Some(chase) = cname_chase {
+                crate::mmsg::send_udp_nonblocking(reply_socket, &chase.cname_resp, client_peer);
+            } else {
+                self.send_servfail(reply_socket, client_peer, query, ctx);
+            }
             return false;
         }
 
         ctx.stats.upstream_forwarded.fetch_add(1, Ordering::Relaxed);
 
         let Some((sock, upstream, remapped_id, used_idx, deadline)) =
-            self.dispatch_upstream(query, &parsed_q, budget_u16, 0, ctx)
+            self.dispatch_upstream(effective_query, &parsed_q, budget_u16, 0, ctx)
         else {
             if !ctx.shutdown.load(Ordering::Acquire) {
                 ctx.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
-                self.send_servfail(reply_socket, client_peer, query, ctx);
+                if let Some(chase) = cname_chase {
+                    crate::mmsg::send_udp_nonblocking(reply_socket, &chase.cname_resp, client_peer);
+                } else {
+                    self.send_servfail(reply_socket, client_peer, query, ctx);
+                }
             }
             return false;
         };
 
-        let cacheable =
-            u8::from(ctx.upstream_cache.is_enabled() && query_is_cacheable(query, &parsed_q));
+        let cacheable = u8::from(
+            ctx.upstream_cache.is_enabled() && query_is_cacheable(effective_query, &parsed_q),
+        );
         self.inflight.push(InflightUdpQuery {
             sock,
             client_peer,
             upstream,
             parsed_q,
-            raw_query: Box::from(query),
+            raw_query: Box::from(effective_query),
             deadline,
             effective_budget: budget_u16,
             remapped_id,
             upstream_idx: used_idx,
             cacheable,
+            cname_chase,
         });
         true
     }
@@ -1363,7 +1491,15 @@ impl UdpMuxForwarder {
         let removed = self.inflight.swap_remove(idx);
         if !ctx.shutdown.load(Ordering::Acquire) {
             ctx.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
-            self.send_servfail(reply_socket, removed.client_peer, &removed.raw_query, ctx);
+            if let Some(chase) = removed.cname_chase {
+                crate::mmsg::send_udp_nonblocking(
+                    reply_socket,
+                    &chase.cname_resp,
+                    removed.client_peer,
+                );
+            } else {
+                self.send_servfail(reply_socket, removed.client_peer, &removed.raw_query, ctx);
+            }
         }
     }
 
@@ -1435,6 +1571,42 @@ impl UdpMuxForwarder {
 
                         let effective_budget =
                             usize::from(slot.effective_budget).min(reply_buf.len());
+                        if let Some(chase) = slot.cname_chase.as_deref() {
+                            if let Some((out_len, rcode, truncated)) = stitch_cname_and_upstream(
+                                &chase.orig_parsed,
+                                &chase.cname_resp,
+                                reply,
+                                Transport::Udp,
+                                ctx.edns_cap,
+                                reply_buf,
+                            ) {
+                                if truncated || resp_hdr.tc() {
+                                    ctx.stats.truncated.fetch_add(1, Ordering::Relaxed);
+                                }
+                                ctx.stats.record_outcome(rcode, 0);
+                                if let Some(payload) = reply_buf.get(..out_len) {
+                                    crate::mmsg::send_udp_nonblocking(
+                                        reply_socket,
+                                        payload,
+                                        slot.client_peer,
+                                    );
+                                }
+                                break SlotAction::Completed {
+                                    reply_len: n,
+                                    cache_insert: slot.cacheable != 0 && !resp_hdr.tc(),
+                                };
+                            }
+                            ctx.stats.record_outcome(Rcode::NOERROR, 0);
+                            crate::mmsg::send_udp_nonblocking(
+                                reply_socket,
+                                &chase.cname_resp,
+                                slot.client_peer,
+                            );
+                            break SlotAction::Completed {
+                                reply_len: 0,
+                                cache_insert: false,
+                            };
+                        }
                         if n <= effective_budget {
                             if let Some(dst) = reply_buf.get_mut(..n) {
                                 dst.copy_from_slice(reply);
@@ -1502,7 +1674,12 @@ impl UdpMuxForwarder {
             } => {
                 let removed = self.inflight.swap_remove(idx);
                 if cache_insert {
-                    if let Some(payload) = self.reply_buf.get(..reply_len) {
+                    let cache_src = if removed.cname_chase.is_some() {
+                        self.rx_scratch.as_slice().get(..reply_len)
+                    } else {
+                        self.reply_buf.get(..reply_len)
+                    };
+                    if let Some(payload) = cache_src {
                         ctx.upstream_cache.insert(
                             &removed.raw_query,
                             &removed.parsed_q,
@@ -1645,6 +1822,19 @@ fn run_udp_worker(
             );
             match outcome {
                 ResolveOutcome::Responded { len, rcode, flags } => {
+                    if recursion_available && (flags & OUTCOME_FLAG_CHASE_CNAME) != 0 {
+                        if let Some(stitched_len) =
+                            try_serve_cached_cname_udp(&mut slab, rx_idx, tx_count, len, ctx)
+                        {
+                            slab.commit_tx(tx_count, rx_idx, stitched_len);
+                            tx_count += 1;
+                            continue;
+                        }
+                        if try_enqueue_cname_chase_udp(&mut slab, rx_idx, fwd_pool) {
+                            enqueued_upstream = true;
+                            continue;
+                        }
+                    }
                     ctx.stats.record_outcome(rcode, flags);
                     slab.commit_tx(tx_count, rx_idx, len);
                     tx_count += 1;
@@ -1764,7 +1954,13 @@ fn run_udp_forward_mux(
             if ctx.shutdown.load(Ordering::Acquire) {
                 return;
             }
-            mux.admit_query(reply_socket, lease.peer(), lease.query(), ctx);
+            mux.admit_query(
+                reply_socket,
+                lease.peer(),
+                lease.query(),
+                lease.is_cname_chase(),
+                ctx,
+            );
             admitted += 1;
             if admitted >= UDP_MUX_MAX_ADMIT_PER_TICK {
                 admit_budget_hit = true;
@@ -1981,8 +2177,22 @@ fn serve_tcp_connection(
 
         let resp_len = match outcome {
             ResolveOutcome::Responded { len, rcode, flags } => {
-                ctx.stats.record_outcome(rcode, flags);
-                Some(len)
+                if recursion_available && (flags & OUTCOME_FLAG_CHASE_CNAME) != 0 {
+                    match chase_cname_tcp(rx_buf.as_slice(), len, ctx, forwarder, tx_buf) {
+                        ForwardOutcome::Reply(n) => Some(n),
+                        ForwardOutcome::Aborted => {
+                            reset_tcp_worker_buffers(rx_buf, tx_buf, forwarder, mem_guard);
+                            return;
+                        }
+                        ForwardOutcome::Failed => {
+                            ctx.stats.record_outcome(rcode, flags);
+                            Some(len)
+                        }
+                    }
+                } else {
+                    ctx.stats.record_outcome(rcode, flags);
+                    Some(len)
+                }
             }
             ResolveOutcome::Upstream => {
                 match handle_tcp_upstream(rx_buf.as_slice(), ctx, forwarder, tx_buf) {
@@ -2014,6 +2224,332 @@ fn serve_tcp_connection(
             return;
         }
     }
+}
+
+fn read_u32_be_opt(buf: &[u8], off: usize) -> Option<u32> {
+    let b = buf.get(off..off.checked_add(4)?)?;
+    Some(u32::from_be_bytes([
+        *b.first()?,
+        *b.get(1)?,
+        *b.get(2)?,
+        *b.get(3)?,
+    ]))
+}
+
+/// Walks the Answer section of a catalog-produced `ExternalName` CNAME chain
+/// response and returns the terminal CNAME target `WireName`.
+fn extract_terminal_cname_target(resp: &[u8]) -> Option<WireName> {
+    let hdr = DnsHeader::parse(resp)?;
+    if hdr.qdcount != 1 || hdr.ancount == 0 {
+        return None;
+    }
+    let (_, after_qname) = WireName::decode_from_packet(resp, DNS_HEADER_LEN).ok()?;
+    let mut pos = after_qname.checked_add(4)?;
+    let mut last_target: Option<WireName> = None;
+    for _ in 0..hdr.ancount {
+        let (_, after_owner) = WireName::decode_from_packet(resp, pos).ok()?;
+        let rtype = read_u16_be(resp, after_owner)?;
+        let rclass = read_u16_be(resp, after_owner.checked_add(2)?)?;
+        let rdlen = usize::from(read_u16_be(resp, after_owner.checked_add(8)?)?);
+        let rdata_start = after_owner.checked_add(10)?;
+        let rdata_end = rdata_start.checked_add(rdlen)?;
+        if rdata_end > resp.len() {
+            return None;
+        }
+        if rtype == RecordType::CNAME.code() && rclass == DnsClass::IN.code() {
+            let (target, _) = WireName::decode_from_packet(resp, rdata_start).ok()?;
+            last_target = Some(target);
+        }
+        pos = rdata_end;
+    }
+    last_target
+}
+
+/// Re-encodes `cname_resp`'s CNAME chain followed by `upstream_resp`'s Answer
+/// records into `out` as a single recursive reply (`AA=0, RA=1`) for `orig_q`.
+/// Returns `Some((len, rcode, truncated))`.
+fn stitch_cname_and_upstream(
+    orig_q: &ParsedQuery,
+    cname_resp: &[u8],
+    upstream_resp: &[u8],
+    transport: Transport,
+    edns_cap: u16,
+    out: &mut [u8],
+) -> Option<(usize, Rcode, bool)> {
+    let cname_hdr = DnsHeader::parse(cname_resp)?;
+    let up_hdr = DnsHeader::parse(upstream_resp)?;
+    if cname_hdr.qdcount != 1 || cname_hdr.ancount == 0 || up_hdr.qdcount != 1 {
+        return None;
+    }
+    let mut rb = ResponseBuilder::new(out, orig_q, transport, edns_cap, false, true)?;
+    let rcode = up_hdr.rcode_low4();
+    rb.set_rcode(rcode);
+    let mut truncated = up_hdr.tc();
+    if truncated {
+        rb.set_truncated();
+    }
+
+    // 1. Re-emit the authoritative CNAME chain from `cname_resp`.
+    let (_, after_cq) = WireName::decode_from_packet(cname_resp, DNS_HEADER_LEN).ok()?;
+    let mut cpos = after_cq.checked_add(4)?;
+    for idx in 0..cname_hdr.ancount {
+        let (owner, after_owner) = WireName::decode_from_packet(cname_resp, cpos).ok()?;
+        let rtype = read_u16_be(cname_resp, after_owner)?;
+        let rclass = read_u16_be(cname_resp, after_owner.checked_add(2)?)?;
+        let ttl = read_u32_be_opt(cname_resp, after_owner.checked_add(4)?)?;
+        let rdlen = usize::from(read_u16_be(cname_resp, after_owner.checked_add(8)?)?);
+        let rdata_start = after_owner.checked_add(10)?;
+        let rdata_end = rdata_start.checked_add(rdlen)?;
+        if rdata_end > cname_resp.len() {
+            return None;
+        }
+        if rtype == RecordType::CNAME.code() && rclass == DnsClass::IN.code() {
+            let (target, _) = WireName::decode_from_packet(cname_resp, rdata_start).ok()?;
+            let owner_opt = (idx > 0).then_some(owner.wire_bytes());
+            if rb.add_answer_cname(owner_opt, ttl, target.wire_bytes()) == AppendOutcome::Truncated
+            {
+                truncated = true;
+                break;
+            }
+        }
+        cpos = rdata_end;
+    }
+
+    // 2. Append all Answer RRs from `upstream_resp`, decompressing domain-name
+    //    RDATA fields so no stale pointers from the upstream packet leak.
+    if !truncated && !append_upstream_answer_rrs(upstream_resp, up_hdr.ancount, &mut rb)? {
+        truncated = true;
+    }
+
+    let len = rb.finish();
+    Some((len, rcode, truncated))
+}
+
+/// Copies `ancount` Answer RRs from `upstream_resp` into `rb`, returning
+/// `Some(true)` if all fit or `Some(false)` if truncated.
+fn append_upstream_answer_rrs(
+    upstream_resp: &[u8],
+    ancount: u16,
+    rb: &mut ResponseBuilder<'_>,
+) -> Option<bool> {
+    let (_, after_uq) = WireName::decode_from_packet(upstream_resp, DNS_HEADER_LEN).ok()?;
+    let mut upos = after_uq.checked_add(4)?;
+    for _ in 0..ancount {
+        let (owner, after_owner) = WireName::decode_from_packet(upstream_resp, upos).ok()?;
+        let rtype = RecordType(read_u16_be(upstream_resp, after_owner)?);
+        let rclass = DnsClass(read_u16_be(upstream_resp, after_owner.checked_add(2)?)?);
+        let ttl = read_u32_be_opt(upstream_resp, after_owner.checked_add(4)?)?;
+        let rdlen = usize::from(read_u16_be(upstream_resp, after_owner.checked_add(8)?)?);
+        let rdata_start = after_owner.checked_add(10)?;
+        let rdata_end = rdata_start.checked_add(rdlen)?;
+        let rdata = upstream_resp.get(rdata_start..rdata_end)?;
+
+        let outcome = match rtype {
+            RecordType::CNAME => {
+                let (target, _) = WireName::decode_from_packet(upstream_resp, rdata_start).ok()?;
+                rb.add_answer_cname(Some(owner.wire_bytes()), ttl, target.wire_bytes())
+            }
+            RecordType::NS | RecordType::PTR => {
+                let (target, _) = WireName::decode_from_packet(upstream_resp, rdata_start).ok()?;
+                rb.add_answer_raw_owned(owner.wire_bytes(), rtype, rclass, ttl, target.wire_bytes())
+            }
+            RecordType::SRV => {
+                let prio = read_u16_be(upstream_resp, rdata_start)?;
+                let weight = read_u16_be(upstream_resp, rdata_start.checked_add(2)?)?;
+                let port = read_u16_be(upstream_resp, rdata_start.checked_add(4)?)?;
+                let (target, _) =
+                    WireName::decode_from_packet(upstream_resp, rdata_start.checked_add(6)?)
+                        .ok()?;
+                rb.add_answer_srv_owned(
+                    owner.wire_bytes(),
+                    ttl,
+                    prio,
+                    weight,
+                    port,
+                    target.wire_bytes(),
+                )
+            }
+            // MX (15): 2-byte preference + compressed domain name.
+            RecordType(15) => {
+                let pref = read_u16_be(upstream_resp, rdata_start)?;
+                let (exch, _) =
+                    WireName::decode_from_packet(upstream_resp, rdata_start.checked_add(2)?)
+                        .ok()?;
+                let mut mx_buf = [0u8; 2 + MAX_NAME_WIRE_LEN];
+                let exch_bytes = exch.wire_bytes();
+                let total = 2 + exch_bytes.len();
+                write_u16_be(&mut mx_buf, 0, pref);
+                if let Some(dst) = mx_buf.get_mut(2..total) {
+                    dst.copy_from_slice(exch_bytes);
+                }
+                let mx_slice = mx_buf.get(..total)?;
+                rb.add_answer_raw_owned(owner.wire_bytes(), rtype, rclass, ttl, mx_slice)
+            }
+            _ => rb.add_answer_raw_owned(owner.wire_bytes(), rtype, rclass, ttl, rdata),
+        };
+        if outcome == AppendOutcome::Truncated {
+            return Some(false);
+        }
+        upos = rdata_end;
+    }
+    Some(true)
+}
+
+fn try_serve_cached_cname_udp(
+    slab: &mut UdpBatchSlab,
+    rx_idx: usize,
+    tx_idx: usize,
+    cname_len: usize,
+    ctx: &WorkerCtx,
+) -> Option<usize> {
+    if ctx.upstreams.is_empty() || !ctx.upstream_cache.is_enabled() {
+        return None;
+    }
+    let (rx, tx_buf) = slab.split_rx_tx_mut(rx_idx, tx_idx);
+    let ParseOutcome::Query(orig_q) = parse_query(rx) else {
+        return None;
+    };
+    if !orig_q.header.rd() {
+        return None;
+    }
+    let cname_slice = tx_buf.get(..cname_len)?;
+    let target = extract_terminal_cname_target(cname_slice)?;
+    let mut chase_q_buf = [0u8; MAX_EDNS_UDP_PAYLOAD];
+    let edns = orig_q.has_edns().then_some(ctx.edns_cap);
+    let chase_len = encode_query(
+        orig_q.header.id,
+        &target,
+        orig_q.qtype,
+        orig_q.qclass,
+        edns,
+        &mut chase_q_buf,
+    )
+    .ok()?;
+    let chase_q = chase_q_buf.get(..chase_len)?;
+    let ParseOutcome::Query(parsed_chase) = parse_query(chase_q) else {
+        return None;
+    };
+    let budget = if parsed_chase.has_edns() {
+        parsed_chase.edns.effective_udp_payload(ctx.edns_cap)
+    } else {
+        MAX_UDP_PAYLOAD_LEGACY
+    };
+    let mut up_buf = [0u8; MAX_EDNS_UDP_PAYLOAD];
+    let hit =
+        ctx.upstream_cache
+            .lookup(chase_q, &parsed_chase, budget, &mut up_buf, Instant::now())?;
+    let up_slice = up_buf.get(..hit.len)?;
+    let mut cname_copy = [0u8; MAX_EDNS_UDP_PAYLOAD];
+    cname_copy
+        .get_mut(..cname_len)?
+        .copy_from_slice(cname_slice);
+    let (out_len, rcode, truncated) = stitch_cname_and_upstream(
+        &orig_q,
+        cname_copy.get(..cname_len)?,
+        up_slice,
+        Transport::Udp,
+        ctx.edns_cap,
+        tx_buf,
+    )?;
+    ctx.stats
+        .upstream_cache_hits
+        .fetch_add(1, Ordering::Relaxed);
+    if truncated {
+        ctx.stats.truncated.fetch_add(1, Ordering::Relaxed);
+    }
+    ctx.stats.record_outcome(rcode, 0);
+    Some(out_len)
+}
+
+fn try_enqueue_cname_chase_udp(
+    slab: &mut UdpBatchSlab,
+    rx_idx: usize,
+    fwd_pool: Option<&UdpForwardPool>,
+) -> bool {
+    let Some(pool) = fwd_pool else {
+        return false;
+    };
+    let Some(peer) = slab.rx_peer_addr(rx_idx) else {
+        return false;
+    };
+    let rx = slab.rx_packet(rx_idx);
+    let ParseOutcome::Query(orig_q) = parse_query(rx) else {
+        return false;
+    };
+    if !orig_q.header.rd() {
+        return false;
+    }
+    pool.try_enqueue_cname_chase(peer, rx)
+}
+
+fn chase_cname_tcp(
+    orig_query: &[u8],
+    cname_len: usize,
+    ctx: &WorkerCtx,
+    forwarder: &mut UpstreamForwarder,
+    tx_buf: &mut ScratchBuf,
+) -> ForwardOutcome {
+    let ParseOutcome::Query(orig_q) = parse_query(orig_query) else {
+        return ForwardOutcome::Failed;
+    };
+    if !orig_q.header.rd() {
+        return ForwardOutcome::Failed;
+    }
+    let Some(cname_slice) = tx_buf.as_slice().get(..cname_len) else {
+        return ForwardOutcome::Failed;
+    };
+    let Some(target) = extract_terminal_cname_target(cname_slice) else {
+        return ForwardOutcome::Failed;
+    };
+    let cname_copy: Box<[u8]> = Box::from(cname_slice);
+    let mut chase_q_buf = [0u8; MAX_EDNS_UDP_PAYLOAD];
+    let edns = orig_q.has_edns().then_some(ctx.edns_cap);
+    let Ok(chase_len) = encode_query(
+        orig_q.header.id,
+        &target,
+        orig_q.qtype,
+        orig_q.qclass,
+        edns,
+        &mut chase_q_buf,
+    ) else {
+        return ForwardOutcome::Failed;
+    };
+    let Some(chase_q) = chase_q_buf.get(..chase_len) else {
+        return ForwardOutcome::Failed;
+    };
+
+    ctx.stats.upstream_forwarded.fetch_add(1, Ordering::Relaxed);
+    let up_len = match forwarder.forward_tcp(chase_q, ctx, tx_buf) {
+        ForwardOutcome::Reply(n) => n,
+        ForwardOutcome::Aborted => return ForwardOutcome::Aborted,
+        ForwardOutcome::Failed => {
+            ctx.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
+            // Restore CNAME-only reply in `tx_buf` on upstream failure.
+            tx_buf.resize_zeroed(cname_copy.len());
+            tx_buf.as_mut_slice().copy_from_slice(&cname_copy);
+            return ForwardOutcome::Failed;
+        }
+    };
+    let Some(up_slice) = tx_buf.as_slice().get(..up_len) else {
+        return ForwardOutcome::Failed;
+    };
+    let up_copy: Box<[u8]> = Box::from(up_slice);
+    let stitch_cap = (cname_copy.len() + up_copy.len() + 256).min(MAX_TCP_MESSAGE_LEN);
+    tx_buf.resize_zeroed(stitch_cap.max(TCP_RETAIN_BYTES));
+    let Some((out_len, rcode, _truncated)) = stitch_cname_and_upstream(
+        &orig_q,
+        &cname_copy,
+        &up_copy,
+        Transport::Tcp,
+        ctx.edns_cap,
+        tx_buf.as_mut_slice(),
+    ) else {
+        tx_buf.resize_zeroed(cname_copy.len());
+        tx_buf.as_mut_slice().copy_from_slice(&cname_copy);
+        return ForwardOutcome::Failed;
+    };
+    ctx.stats.record_outcome(rcode, 0);
+    ForwardOutcome::Reply(out_len)
 }
 
 fn handle_tcp_upstream(
@@ -2253,6 +2789,7 @@ mod tests {
                 &reply_sock,
                 client_sock.local_addr().expect("client addr"),
                 query_bytes,
+                false,
                 &ctx
             ),
             "CSPRNG failure must not admit in-flight UDP query"

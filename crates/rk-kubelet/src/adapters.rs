@@ -1108,6 +1108,10 @@ pub fn image_ref_from_pulled(p: &PulledImage) -> ImageRef {
         env: cfg.env.unwrap_or_default(),
         working_dir: cfg.working_dir.unwrap_or_default(),
         user: cfg.user.unwrap_or_default(),
+        stop_signal: cfg
+            .stop_signal
+            .as_deref()
+            .and_then(crate::lifecycle::parse_stop_signal),
         layers: p.overlay_lower_dirs(),
         access: ImageAccess::Unknown,
     }

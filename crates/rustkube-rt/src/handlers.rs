@@ -2405,49 +2405,59 @@ mod tests {
                 }
             }
         }
-        // B1 (Astra R2 P0): BOTH `HostToContainer` and `Bidirectional` need
-        // the explicit `privileged` flag **and** every capability across EVERY
-        // volume type (CSI publish / in-root `!host_path && !source_fd`,
-        // `hostPath`, and passed-fd): neither flag alone authorizes it, and
-        // submounts propagated in later are neither read-only nor idmapped.
-        for p in [P::HostToContainer, P::Bidirectional] {
-            for (host_path, source_fd) in
-                [(false, false), (true, false), (false, true), (true, true)]
-            {
-                let mut m = mount(p, false);
+        // Upstream Kubernetes parity: `Bidirectional` requires the explicit
+        // `privileged` flag **and** every capability and a writable bind, while
+        // `HostToContainer` is permitted for non-privileged and read-only
+        // mounts (both remain refused in `hostUsers: false` user namespaces).
+        for (host_path, source_fd) in [(false, false), (true, false), (false, true), (true, true)] {
+            // HostToContainer: allowed non-privileged and read-only; refused in userns.
+            for ro in [false, true] {
+                let mut m = mount(P::HostToContainer, ro);
                 m.host_path = host_path;
                 m.source_fd = source_fd;
                 s.mounts = vec![m];
-                for (privileged, caps) in [
-                    (false, 0),
-                    (false, crate::launch::PRIVILEGED_CAPS),
-                    (true, crate::launch::PRIVILEGED_CAPS & !(1 << 21)),
-                    (true, 0),
-                ] {
-                    s.privileged = privileged;
-                    s.capabilities = caps;
-                    let (code, msg) = validate_container_spec(&s, Isolation::Full).unwrap_err();
-                    assert_eq!(code, ErrorCode::InvalidArgument);
-                    assert!(
-                        msg.contains("privileged"),
-                        "{p:?} hp={host_path} fd={source_fd} {privileged} {caps:x}: {msg}"
-                    );
-                }
-                s.privileged = true;
-                s.capabilities = crate::launch::PRIVILEGED_CAPS;
+                s.privileged = false;
+                s.capabilities = 0;
                 validate_container_spec(&s, Isolation::Full).unwrap();
                 let (code, msg) = check_userns_propagation(&s).unwrap_err();
                 assert_eq!(code, ErrorCode::InvalidArgument);
                 assert!(msg.contains("hostUsers: false"), "{msg}");
+            }
 
-                let mut m_ro = mount(p, true);
-                m_ro.host_path = host_path;
-                m_ro.source_fd = source_fd;
-                s.mounts = vec![m_ro];
+            // Bidirectional: requires privileged + all caps + writable + host userns.
+            let mut m = mount(P::Bidirectional, false);
+            m.host_path = host_path;
+            m.source_fd = source_fd;
+            s.mounts = vec![m];
+            for (privileged, caps) in [
+                (false, 0),
+                (false, crate::launch::PRIVILEGED_CAPS),
+                (true, crate::launch::PRIVILEGED_CAPS & !(1 << 21)),
+                (true, 0),
+            ] {
+                s.privileged = privileged;
+                s.capabilities = caps;
                 let (code, msg) = validate_container_spec(&s, Isolation::Full).unwrap_err();
                 assert_eq!(code, ErrorCode::InvalidArgument);
-                assert!(msg.contains("read-only"), "{msg}");
+                assert!(
+                    msg.contains("privileged"),
+                    "Bidirectional hp={host_path} fd={source_fd} {privileged} {caps:x}: {msg}"
+                );
             }
+            s.privileged = true;
+            s.capabilities = crate::launch::PRIVILEGED_CAPS;
+            validate_container_spec(&s, Isolation::Full).unwrap();
+            let (code, msg) = check_userns_propagation(&s).unwrap_err();
+            assert_eq!(code, ErrorCode::InvalidArgument);
+            assert!(msg.contains("hostUsers: false"), "{msg}");
+
+            let mut m_ro = mount(P::Bidirectional, true);
+            m_ro.host_path = host_path;
+            m_ro.source_fd = source_fd;
+            s.mounts = vec![m_ro];
+            let (code, msg) = validate_container_spec(&s, Isolation::Full).unwrap_err();
+            assert_eq!(code, ErrorCode::InvalidArgument);
+            assert!(msg.contains("read-only"), "{msg}");
         }
     }
 

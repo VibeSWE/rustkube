@@ -873,6 +873,9 @@ impl ImageAccounts {
     }
 }
 
+/// Maximum bytes read from an image layer's `/etc/passwd` or `/etc/group`.
+const MAX_ETC_IDENTITY_BYTES: u64 = 1024 * 1024;
+
 /// Reads a relative regular file from the topmost image layer containing it,
 /// honoring OCI whiteouts (`.wh.<name>` / `.wh..wh..opq`) in upper layers.
 /// Symlinks are never followed (`symlink_metadata`); missing/unreadable files
@@ -880,15 +883,8 @@ impl ImageAccounts {
 fn read_image_layer_file(layers: &[std::path::PathBuf], rel: &str) -> Option<String> {
     let (dir, base) = rel.rsplit_once('/').unwrap_or(("", rel));
     for layer in layers {
-        let candidate = if dir.is_empty() {
-            layer.join(base)
-        } else {
-            layer.join(dir).join(base)
-        };
-        if let Ok(md) = std::fs::symlink_metadata(&candidate) {
-            if md.file_type().is_file() {
-                return std::fs::read_to_string(&candidate).ok();
-            }
+        if !dir.is_empty() && std::fs::symlink_metadata(layer.join(format!(".wh.{dir}"))).is_ok() {
+            return None;
         }
         let parent = if dir.is_empty() {
             layer.clone()
@@ -896,10 +892,18 @@ fn read_image_layer_file(layers: &[std::path::PathBuf], rel: &str) -> Option<Str
             layer.join(dir)
         };
         let whiteout = parent.join(format!(".wh.{base}"));
+        if std::fs::symlink_metadata(&whiteout).is_ok() {
+            return None;
+        }
+        let candidate = parent.join(base);
+        if let Ok(md) = std::fs::symlink_metadata(&candidate) {
+            if md.file_type().is_file() && md.len() <= MAX_ETC_IDENTITY_BYTES {
+                return std::fs::read_to_string(&candidate).ok();
+            }
+            return None;
+        }
         let opaque = parent.join(".wh..wh..opq");
-        if std::fs::symlink_metadata(&whiteout).is_ok()
-            || std::fs::symlink_metadata(&opaque).is_ok()
-        {
+        if std::fs::symlink_metadata(&opaque).is_ok() {
             return None;
         }
     }
@@ -968,14 +972,85 @@ pub fn verify_run_as_non_root(
     }
 }
 
+/// Parses a Linux signal name (with or without `SIG` prefix, case-insensitive)
+/// or numeric signal (`1..=64`) as used in OCI `StopSignal` and
+/// `container.lifecycle.stopSignal`.
+#[must_use]
+pub fn parse_stop_signal(sig: &str) -> Option<i32> {
+    let trimmed = sig.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(num) = trimmed.parse::<i32>() {
+        return (1..=64).contains(&num).then_some(num);
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    let name = upper.strip_prefix("SIG").unwrap_or(&upper);
+    if let Some(rest) = name.strip_prefix("RTMIN+") {
+        let offset = rest.parse::<i32>().ok()?;
+        let num = 34i32.checked_add(offset)?;
+        return (34..=64).contains(&num).then_some(num);
+    }
+    if let Some(rest) = name.strip_prefix("RTMAX-") {
+        let offset = rest.parse::<i32>().ok()?;
+        let num = 64i32.checked_sub(offset)?;
+        return (34..=64).contains(&num).then_some(num);
+    }
+    match name {
+        "HUP" => Some(1),
+        "INT" => Some(2),
+        "QUIT" => Some(3),
+        "ILL" => Some(4),
+        "TRAP" => Some(5),
+        "ABRT" | "IOT" => Some(6),
+        "BUS" => Some(7),
+        "FPE" => Some(8),
+        "KILL" => Some(9),
+        "USR1" => Some(10),
+        "SEGV" => Some(11),
+        "USR2" => Some(12),
+        "PIPE" => Some(13),
+        "ALRM" => Some(14),
+        "TERM" => Some(15),
+        "STKFLT" => Some(16),
+        "CHLD" | "CLD" => Some(17),
+        "CONT" => Some(18),
+        "STOP" => Some(19),
+        "TSTP" => Some(20),
+        "TTIN" => Some(21),
+        "TTOU" => Some(22),
+        "URG" => Some(23),
+        "XCPU" => Some(24),
+        "XFSZ" => Some(25),
+        "VTALRM" => Some(26),
+        "PROF" => Some(27),
+        "WINCH" => Some(28),
+        "IO" | "POLL" => Some(29),
+        "PWR" => Some(30),
+        "SYS" => Some(31),
+        "RTMIN" => Some(34),
+        "RTMAX" => Some(64),
+        _ => None,
+    }
+}
+
+/// Effective graceful stop signal for `c`: `lifecycle.stopSignal` overrides
+/// OCI image `StopSignal`; `None` means default `SIGTERM`.
+#[must_use]
+pub fn resolve_stop_signal(c: &v1::Container, image: &ImageRef) -> Option<i32> {
+    c.lifecycle
+        .as_deref()
+        .and_then(|l| l.stop_signal.as_deref())
+        .and_then(parse_stop_signal)
+        .or(image.stop_signal)
+}
+
 /// `securityContext` (container over pod) + image `USER` → [`SecurityConfig`].
 ///
-/// Without `runAsUser` the image user applies (numeric `uid[:gid]`, or
-/// `root`); other non-numeric image users cannot be resolved by this kubelet
-/// and fail closed instead of silently running as root. Likewise an image
-/// `USER` group that is named (`1001:app`) or out of range
-/// (`1001:4294967296`) is never silently replaced by GID 0: without an
-/// overriding `runAsGroup` it is refused.
+/// Without `runAsUser` the image user applies (numeric `uid[:gid]`, `root`, or
+/// a user/group name resolved from the unpacked image layers' `/etc/passwd`
+/// and `/etc/group`). Unresolvable non-numeric users or groups fail closed
+/// instead of silently running as root / GID 0.
 ///
 /// # Errors
 /// [`ErrorKind::Config`] (`CreateContainerConfigError`) for a
@@ -1042,7 +1117,7 @@ pub fn security_config(
         Some(g) => g,
         None => {
             let img_gid = match (img.group.as_str(), img.gid) {
-                ("", _) => None,
+                ("", g) => g,
                 (_, Some(g)) => Some(g),
                 // A named group resolves via the image's `/etc/group`; one
                 // that is missing still fails closed (`img_gid.is_none()`
@@ -1976,6 +2051,74 @@ mod tests {
         let resolved = security_config(&np, &c, &named).expect("named user");
         assert_eq!((resolved.uid, resolved.gid), (1000, 1000));
         assert_eq!(resolved.groups, vec![50000]);
+    }
+
+    #[test]
+    fn named_image_user_and_group_resolve_from_image_layers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path().join("base");
+        let top = dir.path().join("top");
+        std::fs::create_dir_all(base.join("etc")).unwrap();
+        std::fs::create_dir_all(top.join("etc")).unwrap();
+        std::fs::write(
+            base.join("etc/passwd"),
+            "root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534:nobody:/:/sbin/nologin\nnginx:x:101:101:nginx:/var/cache/nginx:/sbin/nologin\n",
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("etc/group"),
+            "root:x:0:\nnginx:x:101:\napp:x:2001:nginx\n",
+        )
+        .unwrap();
+
+        let pod = v1::Pod::default();
+        let c = v1::Container {
+            name: "web".to_owned(),
+            ..v1::Container::default()
+        };
+        let mut img = image_with_user("nginx");
+        img.layers = vec![top.clone(), base.clone()];
+        let s = security_config(&pod, &c, &img).expect("nginx resolved");
+        assert_eq!((s.uid, s.gid), (101, 101));
+
+        img.user = "nginx:app".to_owned();
+        let s = security_config(&pod, &c, &img).expect("nginx:app resolved");
+        assert_eq!((s.uid, s.gid), (101, 2001));
+
+        img.user = "101".to_owned();
+        let s = security_config(&pod, &c, &img).expect("primary gid from passwd");
+        assert_eq!((s.uid, s.gid), (101, 101));
+
+        // Whiteout in topmost layer hides base `/etc/passwd`.
+        std::fs::write(top.join("etc/.wh.passwd"), b"").unwrap();
+        img.user = "nginx".to_owned();
+        assert!(security_config(&pod, &c, &img).is_err());
+    }
+
+    #[test]
+    fn parse_and_resolve_stop_signals() {
+        assert_eq!(parse_stop_signal("SIGTERM"), Some(15));
+        assert_eq!(parse_stop_signal("SIGQUIT"), Some(3));
+        assert_eq!(parse_stop_signal("quit"), Some(3));
+        assert_eq!(parse_stop_signal("SIGINT"), Some(2));
+        assert_eq!(parse_stop_signal("SIGWINCH"), Some(28));
+        assert_eq!(parse_stop_signal("SIGRTMIN+3"), Some(37));
+        assert_eq!(parse_stop_signal("9"), Some(9));
+        assert_eq!(parse_stop_signal("0"), None);
+        assert_eq!(parse_stop_signal("99"), None);
+        assert_eq!(parse_stop_signal("NOTASIG"), None);
+
+        let img = ImageRef {
+            stop_signal: Some(3),
+            ..ImageRef::default()
+        };
+        let mut c = v1::Container::default();
+        assert_eq!(resolve_stop_signal(&c, &img), Some(3));
+        c.lifecycle = Some(Box::new(v1::Lifecycle {
+            stop_signal: Some("SIGUSR1".to_owned()),
+            ..v1::Lifecycle::default()
+        }));
+        assert_eq!(resolve_stop_signal(&c, &img), Some(10));
     }
 
     #[test]

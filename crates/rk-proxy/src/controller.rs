@@ -73,6 +73,10 @@ pub struct ProxyControllerConfig {
     pub mode: ProxyMode,
     /// Socket-LB settings used in [`ProxyMode::Hybrid`].
     pub ebpf: EbpfConfig,
+    /// When `true`, watch this node's own `v1/Node` object (`fieldSelector=metadata.name=<node>`)
+    /// to keep `proxy.node_zone` synced dynamically from `topology.kubernetes.io/zone`
+    /// (falling back to `failure-domain.beta.kubernetes.io/zone`).
+    pub watch_node_zone: bool,
 }
 
 impl Default for ProxyControllerConfig {
@@ -95,6 +99,7 @@ impl Default for ProxyControllerConfig {
             informer_config,
             mode: ProxyMode::Nftables,
             ebpf: EbpfConfig::default(),
+            watch_node_zone: false,
         }
     }
 }
@@ -637,6 +642,8 @@ struct SyncLoopContext {
     eps_index_verified: bool,
     svc_sub: EventSubscription<ServiceResource>,
     eps_sub: EventSubscription<EndpointSliceResource>,
+    node_lister: Option<Lister<crate::NodeResource>>,
+    node_sub: Option<EventSubscription<crate::NodeResource>>,
     current: Option<Box<ProxyState>>,
     dirty: DirtyTracker,
 }
@@ -672,7 +679,39 @@ struct Wiring {
     eps_index_verified: bool,
     svc_sub: EventSubscription<ServiceResource>,
     eps_sub: EventSubscription<EndpointSliceResource>,
+    node_lister: Option<Lister<crate::NodeResource>>,
+    node_sub: Option<EventSubscription<crate::NodeResource>>,
     factory_handle: rk_informer::FactoryHandle,
+}
+
+/// Extracts `topology.kubernetes.io/zone` (or legacy `failure-domain.beta.kubernetes.io/zone`)
+/// from a `v1/Node`'s labels.
+fn extract_node_zone(node: &crate::NodeResource) -> Option<String> {
+    let labels = node.0.metadata.labels.as_ref()?;
+    labels
+        .get("topology.kubernetes.io/zone")
+        .or_else(|| labels.get("failure-domain.beta.kubernetes.io/zone"))
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn sync_node_zone_from_lister(
+    proxy_cfg: &mut ProxyConfig,
+    node_lister: Option<&Lister<crate::NodeResource>>,
+) -> bool {
+    let Some(lister) = node_lister else {
+        return false;
+    };
+    let next_zone = lister
+        .get("", &proxy_cfg.node_name)
+        .and_then(|n| extract_node_zone(&n));
+    if next_zone != proxy_cfg.node_zone {
+        proxy_cfg.node_zone = next_zone;
+        true
+    } else {
+        false
+    }
 }
 
 /// Strips metadata fields that `rk-proxy-model` never reads from cached
@@ -733,6 +772,15 @@ fn wire<C: RkClient + Clone + 'static>(
         .with_initial_snapshot(false);
     let svc_sub = svc_informer.subscribe(sub_cfg)?;
     let eps_sub = eps_informer.subscribe(sub_cfg)?;
+    let (node_lister, node_sub) = if config.watch_node_zone && !config.proxy.node_name.is_empty() {
+        let mut node_cfg = config.informer_config.clone();
+        node_cfg.field_selector = format!("metadata.name={}", config.proxy.node_name);
+        let node_informer = factory.informer_with::<crate::NodeResource>(node_cfg)?;
+        let sub = node_informer.subscribe(sub_cfg)?;
+        (Some(node_informer.lister()), Some(sub))
+    } else {
+        (None, None)
+    };
     let factory_handle = factory.start()?;
     Ok(Wiring {
         svc_lister: svc_informer.lister(),
@@ -740,6 +788,8 @@ fn wire<C: RkClient + Clone + 'static>(
         eps_index_verified,
         svc_sub,
         eps_sub,
+        node_lister,
+        node_sub,
         factory_handle,
     })
 }
@@ -837,6 +887,8 @@ struct Subs<'a> {
     eps_lister: &'a Lister<EndpointSliceResource>,
     svc_sub: &'a mut EventSubscription<ServiceResource>,
     eps_sub: &'a mut EventSubscription<EndpointSliceResource>,
+    node_lister: Option<&'a Lister<crate::NodeResource>>,
+    node_sub: Option<&'a mut EventSubscription<crate::NodeResource>>,
 }
 
 /// An early exit: the applier (R3 P1-6: handed back whenever it still
@@ -858,7 +910,7 @@ fn cancelled(applier: Box<dyn DynApplier>, what: &str) -> StartupExit {
 async fn initial_sync(
     applier: Box<dyn DynApplier>,
     factory_handle: &rk_informer::FactoryHandle,
-    config: &ProxyControllerConfig,
+    config: &mut ProxyControllerConfig,
     stats: &ProxyStatsInner,
     subs: Subs<'_>,
     [stop_local, stop_ext]: [&mut ShutdownSignal; 2],
@@ -877,6 +929,8 @@ async fn initial_sync(
         eps_lister,
         svc_sub,
         eps_sub,
+        node_lister,
+        mut node_sub,
     } = subs;
     let mut applier = applier;
     let mut init_attempt: u32 = 0;
@@ -884,6 +938,11 @@ async fn initial_sync(
         // Drain pre-snapshot notifications BEFORE reading listers so any event arriving
         // during snapshot compilation or the blocking initial commit stays visible!
         let _ = discard_pending(svc_sub, eps_sub);
+        if let Some(ns) = node_sub.as_deref_mut() {
+            while ns.try_recv().is_ok() {}
+            let _ = ns.clear_resync_flag();
+        }
+        let _ = sync_node_zone_from_lister(&mut config.proxy, node_lister);
 
         let state = Box::new(compile_from_listers(&config.proxy, svc_lister, eps_lister));
         let start = Instant::now();
@@ -950,10 +1009,12 @@ async fn run_started_mono(
         eps_index_verified,
         mut svc_sub,
         mut eps_sub,
+        node_lister,
+        mut node_sub,
         factory_handle,
     } = wiring;
     let ControllerLaunch {
-        config,
+        mut config,
         applier,
         stats,
         synced_tx,
@@ -965,13 +1026,15 @@ async fn run_started_mono(
     let startup = Box::pin(initial_sync(
         applier,
         &factory_handle,
-        &config,
+        &mut config,
         &stats,
         Subs {
             svc_lister: &svc_lister,
             eps_lister: &eps_lister,
             svc_sub: &mut svc_sub,
             eps_sub: &mut eps_sub,
+            node_lister: node_lister.as_ref(),
+            node_sub: node_sub.as_mut(),
         },
         [&mut stop_local, &mut stop_ext],
     ))
@@ -1010,7 +1073,20 @@ async fn run_started_mono(
 
     // Preserve any event that arrived while initial snapshot + commit was in flight!
     let mut dirty = DirtyTracker::default();
-    let arrived_during_init = drain_pending(&mut svc_sub, &mut eps_sub, &mut dirty);
+    let mut arrived_during_init = drain_pending(&mut svc_sub, &mut eps_sub, &mut dirty);
+    if let Some(ns) = node_sub.as_mut() {
+        let mut node_changed = false;
+        while ns.try_recv().is_ok() {
+            node_changed = true;
+        }
+        if ns.clear_resync_flag() {
+            node_changed = true;
+        }
+        if node_changed && sync_node_zone_from_lister(&mut config.proxy, node_lister.as_ref()) {
+            dirty.mark_full_rebuild();
+            arrived_during_init = true;
+        }
+    }
 
     let mut loop_ctx = SyncLoopContext {
         config,
@@ -1022,6 +1098,8 @@ async fn run_started_mono(
         eps_index_verified,
         svc_sub,
         eps_sub,
+        node_lister,
+        node_sub,
         current: Some(initial_state),
         dirty,
     };
@@ -1176,6 +1254,25 @@ async fn step_idle(
             state.mark_dirty(&ctx.config);
             LoopStep::Continue
         }
+        ev = recv_node_event(&mut ctx.node_sub) => {
+            let Some(_ev) = ev else {
+                return LoopStep::Exit(flush_on_shutdown(ctx, false).await);
+            };
+            if sync_node_zone_from_lister(&mut ctx.config.proxy, ctx.node_lister.as_ref()) {
+                ctx.dirty.mark_full_rebuild();
+                state.mark_dirty(&ctx.config);
+            }
+            LoopStep::Continue
+        }
+    }
+}
+
+async fn recv_node_event(
+    sub: &mut Option<EventSubscription<crate::NodeResource>>,
+) -> Option<InformerEvent<crate::NodeResource>> {
+    match sub.as_mut() {
+        Some(s) => s.recv().await,
+        None => core::future::pending().await,
     }
 }
 
@@ -1223,6 +1320,16 @@ async fn step_dirty(
             };
             ctx.dirty.record_eps_event(&ev);
             state.mark_dirty(&ctx.config);
+            LoopStep::Continue
+        }
+        ev = recv_node_event(&mut ctx.node_sub) => {
+            let Some(_ev) = ev else {
+                return LoopStep::Exit(flush_on_shutdown(ctx, true).await);
+            };
+            if sync_node_zone_from_lister(&mut ctx.config.proxy, ctx.node_lister.as_ref()) {
+                ctx.dirty.mark_full_rebuild();
+                state.mark_dirty(&ctx.config);
+            }
             LoopStep::Continue
         }
     }

@@ -9,7 +9,7 @@ use crate::api::{ExitReason, ExitVia};
 
 /// An extension tag no rt writes (the next free one after F-300's 0xC7
 /// devices tag; an rt from before F-300 treats 0xC7 exactly like this).
-const FUTURE_TAG: u8 = 0xC8;
+const FUTURE_TAG: u8 = 0xC9;
 
 fn tmpdir(tag: &str) -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!(

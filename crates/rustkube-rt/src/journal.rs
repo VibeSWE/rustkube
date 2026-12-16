@@ -1051,6 +1051,7 @@ pub fn dec_container_snapshot_tail(tail: &[u8]) -> Result<(bool, api::SpecTail),
                 unmasked_proc_mount: t.unmasked_proc_mount,
                 apparmor_profile: t.apparmor_profile,
                 devices: t.devices,
+                stop_signal: t.stop_signal,
                 ..api::SpecTail::default()
             }
         };
@@ -1160,6 +1161,7 @@ pub fn decode_record(body: &[u8]) -> Result<Record, DecodeError> {
             spec.unmasked_proc_mount = tail.unmasked_proc_mount;
             spec.apparmor_profile = tail.apparmor_profile;
             spec.devices = tail.devices;
+            spec.stop_signal = tail.stop_signal;
             Record::Container(Box::new(ContainerRec {
                 spec,
                 state,
