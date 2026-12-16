@@ -1265,12 +1265,42 @@ pub fn security_config_with_seccomp_default(
             }
         }
     };
+    let groups = resolve_effective_groups(psc, &accounts, &username, gid);
+    let privileged = csc.and_then(|s| s.privileged).unwrap_or(false);
+    let caps = resolve_capabilities(csc, privileged);
+    let seccomp_profile = resolve_seccomp_profile(&c.name, privileged, psc, csc, seccomp_default)?;
+    let apparmor_profile = crate::apparmor::resolve(pod, &c.name, csc)
+        .map_err(|e| err(ErrorKind::Config, format!("container {:?}: {e}", c.name)))?;
+    Ok(SecurityConfig {
+        uid,
+        gid,
+        groups,
+        readonly_rootfs: csc
+            .and_then(|s| s.read_only_root_filesystem)
+            .unwrap_or(false),
+        no_new_privs: !privileged && csc.and_then(|s| s.allow_privilege_escalation) == Some(false),
+        privileged,
+        capabilities: caps,
+        // `procMount` is container-level only (upstream
+        // `ConvertToRuntimeMaskedPaths`): anything but `Unmasked` is `Default`.
+        unmasked_proc_mount: csc.and_then(|s| s.proc_mount.as_deref()) == Some("Unmasked"),
+        seccomp_profile,
+        apparmor_profile,
+    })
+}
+
+fn resolve_effective_groups(
+    psc: Option<&v1::PodSecurityContext>,
+    accounts: &ImageAccounts,
+    username: &str,
+    gid: u32,
+) -> Vec<u32> {
     let policy_strict = psc.and_then(|s| s.supplemental_groups_policy.as_deref()) == Some("Strict");
     let mut groups: Vec<u32> = if policy_strict || username.is_empty() {
         Vec::new()
     } else {
         accounts
-            .supplemental_groups_for(&username)
+            .supplemental_groups_for(username)
             .into_iter()
             .filter(|g| *g != gid)
             .collect()
@@ -1294,7 +1324,10 @@ pub fn security_config_with_seccomp_default(
             groups.push(fsg);
         }
     }
-    let privileged = csc.and_then(|s| s.privileged).unwrap_or(false);
+    groups
+}
+
+fn resolve_capabilities(csc: Option<&v1::SecurityContext>, privileged: bool) -> u64 {
     let mut caps = if privileged {
         all_caps()
     } else {
@@ -1319,25 +1352,7 @@ pub fn security_config_with_seccomp_default(
             }
         }
     }
-    let seccomp_profile = resolve_seccomp_profile(&c.name, privileged, psc, csc, seccomp_default)?;
-    let apparmor_profile = crate::apparmor::resolve(pod, &c.name, csc)
-        .map_err(|e| err(ErrorKind::Config, format!("container {:?}: {e}", c.name)))?;
-    Ok(SecurityConfig {
-        uid,
-        gid,
-        groups,
-        readonly_rootfs: csc
-            .and_then(|s| s.read_only_root_filesystem)
-            .unwrap_or(false),
-        no_new_privs: !privileged && csc.and_then(|s| s.allow_privilege_escalation) == Some(false),
-        privileged,
-        capabilities: caps,
-        // `procMount` is container-level only (upstream
-        // `ConvertToRuntimeMaskedPaths`): anything but `Unmasked` is `Default`.
-        unmasked_proc_mount: csc.and_then(|s| s.proc_mount.as_deref()) == Some("Unmasked"),
-        seccomp_profile,
-        apparmor_profile,
-    })
+    caps
 }
 
 /// Upstream `kubecontainer.HasPrivilegedContainer`: any regular, init or
