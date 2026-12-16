@@ -946,6 +946,31 @@ mod tests {
         assert_eq!(svc.0.spec.cluster_ip, "10.96.0.53");
         let dep = decode::<Kube<Deployment>>(&items[4]).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(dep.0.metadata.namespace, "kube-system");
+        let anti = dep
+            .0
+            .spec
+            .template
+            .spec
+            .affinity
+            .as_ref()
+            .and_then(|a| a.pod_anti_affinity.as_ref())
+            .expect("bundled CoreDNS Deployment carries podAntiAffinity");
+        assert!(
+            anti.required_during_scheduling_ignored_during_execution
+                .is_empty(),
+            "single-node scheduling requires preferred (not required) anti-affinity"
+        );
+        assert_eq!(
+            anti.preferred_during_scheduling_ignored_during_execution
+                .len(),
+            1
+        );
+        assert_eq!(
+            anti.preferred_during_scheduling_ignored_during_execution
+                .first()
+                .map(|t| t.pod_affinity_term.topology_key.as_str()),
+            Some("kubernetes.io/hostname")
+        );
         let _ = decode::<Kube<ServiceAccount>>(&items[0]).unwrap_or_else(|e| panic!("{e}"));
         let _ = decode::<ClusterRoleObj>(&items[1]).unwrap_or_else(|e| panic!("{e}"));
         let _ = decode::<ClusterRoleBindingObj>(&items[2]).unwrap_or_else(|e| panic!("{e}"));
