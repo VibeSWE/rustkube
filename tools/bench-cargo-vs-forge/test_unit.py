@@ -205,6 +205,23 @@ def sample_results(*, cpu_model: str = "AMD EPYC 7763 64-Core Processor") -> dic
                     "avg_cpu_pct": 170.7,
                     "ops_per_cpu_s": 2414.4,
                     "cpu_ms_per_1k_ops": 414.2,
+                    "os_ops": {
+                        "minflt_per_1k_ops": 12.5,
+                        "ctxt_switches_per_1k_ops": 480.0,
+                        "syscalls_per_1k_ops": 2400.0,
+                        "io_kib_per_1k_ops": 1024.0,
+                        "minflt": 1500,
+                        "majflt": 0,
+                        "ctxt_switches": 57600,
+                        "syscalls": 288000,
+                    },
+                    "pmu": {
+                        "instructions_per_op": 640_000.0,
+                        "cycles_per_op": 320_000.0,
+                        "ipc": 2.0,
+                        "branch_miss_pct": 1.15,
+                        "l1_icache_misses_per_1k_ops": 950.0,
+                    },
                     "per_verb": {
                         "create": {"count": 28000, "errors": 0, "p50": 1.9, "p95": 4.2, "p99": 6.8, "mean": 2.2, "max": 18.0},
                         "get": {"count": 28000, "errors": 0, "p50": 0.8, "p95": 1.9, "p99": 3.2, "mean": 0.9, "max": 9.1},
@@ -228,6 +245,23 @@ def sample_results(*, cpu_model: str = "AMD EPYC 7763 64-Core Processor") -> dic
                     "avg_cpu_pct": 163.3,
                     "ops_per_cpu_s": 2745.9,
                     "cpu_ms_per_1k_ops": 364.2,
+                    "os_ops": {
+                        "minflt_per_1k_ops": 11.0,
+                        "ctxt_switches_per_1k_ops": 445.0,
+                        "syscalls_per_1k_ops": 2350.0,
+                        "io_kib_per_1k_ops": 1010.0,
+                        "minflt": 1400,
+                        "majflt": 0,
+                        "ctxt_switches": 56000,
+                        "syscalls": 295000,
+                    },
+                    "pmu": {
+                        "instructions_per_op": 585_000.0,
+                        "cycles_per_op": 275_000.0,
+                        "ipc": 2.13,
+                        "branch_miss_pct": 0.98,
+                        "l1_icache_misses_per_1k_ops": 880.0,
+                    },
                     "per_verb": {
                         "create": {"count": 30500, "errors": 0, "p50": 1.7, "p95": 3.8, "p99": 6.1, "mean": 1.9, "max": 15.0},
                         "get": {"count": 30500, "errors": 0, "p50": 0.7, "p95": 1.7, "p99": 2.8, "mean": 0.8, "max": 8.0},
@@ -311,6 +345,47 @@ def sample_results(*, cpu_model: str = "AMD EPYC 7763 64-Core Processor") -> dic
                     "forge": {"wall_ms": {"median": 51.8, "mean": 52.4, "min": 50.1, "max": 55.0}, "cpu_s": 0.049, "peak_rss_mib": 13.5},
                 },
             },
+            "instruction_counts": {
+                "cachegrind": {
+                    "available": True,
+                    "version": "valgrind-3.22.0",
+                    "reason": "",
+                    "snapshot_import": {
+                        "objects": 512,
+                        "checkpoint_parity_ok": True,
+                        "cargo": {
+                            "ir": 128_000_000, "i1mr": 256_000, "ilmr": 12_000,
+                            "data_refs": 64_000_000, "d1_misses": 1_280_000,
+                            "branches": 20_000_000, "branch_misses": 240_000,
+                            "l1_i_miss_pct": 0.2, "l1_d_miss_pct": 2.0, "branch_miss_pct": 1.2,
+                            "ir_per_object": 250_000.0, "i1mr_per_1k_objects": 500_000.0,
+                            "data_refs_per_object": 125_000.0, "branch_misses_per_object": 468.75,
+                        },
+                        "forge": {
+                            "ir": 116_000_000, "i1mr": 220_000, "ilmr": 10_500,
+                            "data_refs": 59_000_000, "d1_misses": 1_120_000,
+                            "branches": 18_500_000, "branch_misses": 195_000,
+                            "l1_i_miss_pct": 0.1897, "l1_d_miss_pct": 1.8983, "branch_miss_pct": 1.0541,
+                            "ir_per_object": 226_562.5, "i1mr_per_1k_objects": 429_687.5,
+                            "data_refs_per_object": 115_234.4, "branch_misses_per_object": 380.86,
+                        },
+                    },
+                    "ha_pki_3voter": {
+                        "cargo": {"ir": 45_000_000, "i1mr": 90_000, "l1_i_miss_pct": 0.2, "l1_d_miss_pct": 1.5, "branch_miss_pct": 0.9},
+                        "forge": {"ir": 42_000_000, "i1mr": 84_000, "l1_i_miss_pct": 0.2, "l1_d_miss_pct": 1.4, "branch_miss_pct": 0.85},
+                    },
+                },
+                "perf_stat": {
+                    "available": True,
+                    "events": bench.PERF_STAT_EVENTS,
+                    "reason": "",
+                    "snapshot_import": {
+                        "objects": 8192,
+                        "cargo": {"instructions": 2_000_000_000, "cycles": 1_000_000_000, "ipc": 2.0, "instructions_per_object": 244_140.6, "cycles_per_object": 122_070.3},
+                        "forge": {"instructions": 1_820_000_000, "cycles": 860_000_000, "ipc": 2.116, "instructions_per_object": 222_168.0, "cycles_per_object": 104_980.5},
+                    },
+                },
+            },
         },
     }
 
@@ -328,8 +403,8 @@ class BenchParsersTest(unittest.TestCase):
         self.assertEqual(mem, {"VmRSS": 51200, "VmHWM": 65536, "RssAnon": 32768, "RssFile": 18432})
 
     def test_parse_proc_stat_with_parens_and_spaces_in_comm(self) -> None:
-        # 20 fields after ') ' -> index 1=ppid, 2=pgrp, 11=utime, 12=stime, 19=starttime
-        after = ["S", "100", "200", "200", "0", "-1", "0", "0", "0", "0", "0", "450", "55", "0", "0", "20", "0", "4", "0", "98765"]
+        # 20 fields after ') ' -> index 1=ppid, 2=pgrp, 7=minflt, 9=majflt, 11=utime, 12=stime, 19=starttime
+        after = ["S", "100", "200", "200", "0", "-1", "0", "1234", "0", "7", "0", "450", "55", "0", "0", "20", "0", "4", "0", "98765"]
         line = "4321 (weird (proc) name) " + " ".join(after)
         st = bench.parse_proc_stat(line)
         self.assertIsNotNone(st)
@@ -337,9 +412,68 @@ class BenchParsersTest(unittest.TestCase):
         self.assertEqual(st["pid"], 4321)
         self.assertEqual(st["ppid"], 100)
         self.assertEqual(st["pgrp"], 200)
+        self.assertEqual(st["minflt"], 1234)
+        self.assertEqual(st["majflt"], 7)
         self.assertEqual(st["utime"], 450)
         self.assertEqual(st["stime"], 55)
         self.assertEqual(st["starttime"], 98765)
+
+    def test_parse_proc_op_counters_and_diff(self) -> None:
+        ctxt = bench.parse_proc_status_ctxt("voluntary_ctxt_switches:\t1200\nnonvoluntary_ctxt_switches:\t35\n")
+        self.assertEqual(ctxt, {"voluntary_ctxt_switches": 1200, "nonvoluntary_ctxt_switches": 35})
+        io_c = bench.parse_proc_io("rchar: 40960\nwchar: 20480\nsyscr: 500\nsyscw: 250\nread_bytes: 0\nwrite_bytes: 4096\n")
+        self.assertEqual(io_c["syscr"], 500)
+        self.assertEqual(io_c["wchar"], 20480)
+        pre = {"minflt": 100, "majflt": 0, "voluntary_ctxt_switches": 200, "nonvoluntary_ctxt_switches": 10, "syscr": 100, "syscw": 50, "rchar": 1024, "wchar": 1024, "read_bytes": 0, "write_bytes": 0}
+        post = {"minflt": 350, "majflt": 2, "voluntary_ctxt_switches": 1200, "nonvoluntary_ctxt_switches": 60, "syscr": 2100, "syscw": 1050, "rchar": 1024 + 512 * 1024, "wchar": 1024 + 512 * 1024, "read_bytes": 0, "write_bytes": 8192}
+        diff = bench.diff_proc_op_counters(pre, post, ops=2000)
+        self.assertEqual(diff["minflt"], 250)
+        self.assertEqual(diff["minflt_per_1k_ops"], 125.0)
+        self.assertEqual(diff["ctxt_switches_per_1k_ops"], 525.0)
+        self.assertEqual(diff["syscalls_per_1k_ops"], 1500.0)
+        self.assertEqual(diff["io_kib_per_1k_ops"], 512.0)
+
+    def test_parse_cachegrind_out(self) -> None:
+        sample = (
+            "# callgrind format\n"
+            "events: Ir I1mr ILmr Dr D1mr DLmr Dw D1mw DLmw Bc Bcm Bi Bim\n"
+            "fl=src/main.rs\n"
+            "summary: 1000000 2000 100 400000 5000 200 100000 3000 50 150000 1500 5000 100\n"
+        )
+        cg = bench.parse_cachegrind_out(sample)
+        self.assertEqual(cg["ir"], 1_000_000)
+        self.assertEqual(cg["i1mr"], 2_000)
+        self.assertEqual(cg["data_refs"], 500_000)
+        self.assertEqual(cg["d1_misses"], 8_000)
+        self.assertEqual(cg["branches"], 155_000)
+        self.assertEqual(cg["branch_misses"], 1_600)
+        self.assertAlmostEqual(cg["l1_i_miss_pct"], 0.2, places=4)
+        self.assertAlmostEqual(cg["l1_d_miss_pct"], 1.6, places=4)
+        with self.assertRaises(ValueError):
+            bench.parse_cachegrind_out("events: Ir\n")
+
+    def test_parse_perf_stat_csv_hybrid_and_standard(self) -> None:
+        hybrid = (
+            "<not counted>,,cpu_atom/instructions/u,0,0.00,,\n"
+            "157745,,cpu_core/instructions/u,671545,100.00,,\n"
+            "10000,,cpu_atom/instructions/u,50000,100.00,,\n"
+            "83872,,cpu_core/cycles/u,671545,100.00,,\n"
+            "32482,,cpu_core/branches/u,671545,100.00,,\n"
+            "649,,cpu_core/branch-misses/u,671545,100.00,,\n"
+            "5648,,cpu_core/L1-icache-load-misses/u,671545,100.00,,\n"
+        )
+        p = bench.parse_perf_stat_csv(hybrid)
+        self.assertEqual(p["instructions"], 167745)
+        self.assertEqual(p["cycles"], 83872)
+        self.assertAlmostEqual(p["ipc"], 2.0, places=2)
+        self.assertEqual(p["branches"], 32482)
+        self.assertEqual(p["branch_misses"], 649)
+        self.assertEqual(p["l1_icache_load_misses"], 5648)
+
+        standard = "500000,,instructions:u,1000,100.00,,\n250000,,cycles:u,1000,100.00,,\n"
+        ps = bench.parse_perf_stat_csv(standard)
+        self.assertEqual(ps["instructions"], 500000)
+        self.assertEqual(ps["ipc"], 2.0)
 
     def test_parse_readelf_sections(self) -> None:
         sample = """
@@ -432,9 +566,14 @@ Section Headers:
             self.assertGreater(res["peak_rss_mib"], 0.0)
 
     def test_parse_args_validation(self) -> None:
-        parsed = bench.parse_args(["--out-dir", "/tmp/out", "--forge-policy", "mixed", "--include-debug-build"])
+        parsed = bench.parse_args([
+            "--out-dir", "/tmp/out", "--forge-policy", "mixed",
+            "--include-debug-build", "--include-instruction-counts", "--cachegrind-objects", "256",
+        ])
         self.assertEqual(parsed.forge_policy, "mixed")
         self.assertTrue(parsed.include_debug_build)
+        self.assertTrue(parsed.include_instruction_counts)
+        self.assertEqual(parsed.cachegrind_objects, 256)
         with open(os.devnull, "w") as devnull:
             old_err, sys.stderr = sys.stderr, devnull
             try:
@@ -442,6 +581,7 @@ Section Headers:
                     ["--out-dir", "/tmp/out", "--build-jobs", "0"],
                     ["--out-dir", "/tmp/out", "--duration", "-1"],
                     ["--out-dir", "/tmp/out", "--rounds", "0"],
+                    ["--out-dir", "/tmp/out", "--cachegrind-objects", "0"],
                 ):
                     with self.assertRaises(SystemExit):
                         bench.parse_args(bad)
@@ -468,15 +608,18 @@ class ReportRenderTest(unittest.TestCase):
         self.assertNotIn('<script>alert("xss")</script>', html_out)
         self.assertIn('&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;', html_out)
         # Contains multiple inline SVG charts, deep-dive drawers, and plain-English descriptions
-        self.assertGreaterEqual(html_out.count("<svg "), 12)
-        self.assertGreaterEqual(html_out.count("<b>What this represents:</b>"), 12)
+        self.assertGreaterEqual(html_out.count("<svg "), 15)
+        self.assertGreaterEqual(html_out.count("<b>What this represents:</b>"), 15)
         self.assertIn("Incremental Rebuild Split", html_out)
         self.assertIn("ELF &amp; DWARF Section Composition (Debug Binary)", html_out)
         self.assertIn("Deep-Dive: Exact ELF Section Diff", html_out)
         self.assertIn("Deep-Dive: Build Compile/Link Time vs Wrapper", html_out)
         self.assertIn("Copy-Ready Diagnostics Summary (Markdown)", html_out)
         self.assertIn(".debug_info", html_out)
-        # Covers all 6 sections
+        self.assertIn("Deterministic Instructions, Cache &amp; Branches (Cachegrind)", html_out)
+        self.assertIn("Kernel &amp; OS Operations per 1,000 Requests", html_out)
+        self.assertIn("Hardware PMU Counters", html_out)
+        # Covers all 7 sections
         for heading in (
             "1. Build Speed",
             "2. Binary Size",
@@ -484,6 +627,7 @@ class ReportRenderTest(unittest.TestCase):
             "4. API Tail Latency",
             "5. Runtime Memory",
             "6. Startup, CLI Cold-Start",
+            "7. Instruction Counts",
         ):
             self.assertIn(heading, html_out)
 
@@ -493,8 +637,19 @@ class ReportRenderTest(unittest.TestCase):
         self.assertIn("Build Wall Time vs Compile/Link & Wrapper Overhead", diag)
         self.assertIn("Debug Binary ELF & DWARF Section Deltas", diag)
         self.assertIn("`.debug_info`", diag)
+        self.assertIn("Deterministic Instruction & Cache Counts", diag)
+        self.assertIn("Server Kernel Operations", diag)
 
-        # Backwards compatibility with older JSON lacking warm edits and exact ELF sections
+        # PMU unavailable fallback notice
+        no_pmu = sample_results()
+        no_pmu["runtime"]["instruction_counts"]["perf_stat"] = {"available": False, "reason": "blocked by hypervisor"}
+        no_pmu["runtime"]["api_load"]["cargo"].pop("pmu", None)
+        no_pmu["runtime"]["api_load"]["forge"].pop("pmu", None)
+        no_pmu_html = report.render_html(no_pmu)
+        self.assertIn("Unavailable on Host", no_pmu_html)
+        self.assertIn("blocked by hypervisor", no_pmu_html)
+
+        # Backwards compatibility with older JSON lacking warm edits, exact ELF sections, and Section 7
         legacy = sample_results()
         legacy["builds"].pop("incremental_bin_warm", None)
         legacy["builds"].pop("incremental_hot_lib_warm", None)
@@ -506,9 +661,15 @@ class ReportRenderTest(unittest.TestCase):
         legacy["binary_size"]["debug"] = {"cargo": {"mib": 118.4, "sha256": "c" * 64}, "forge": {"mib": 84.2, "sha256": "d" * 64}}
         legacy["binary_size"]["release"]["cargo"].pop("sections_exact_bytes", None)
         legacy["binary_size"]["release"]["forge"].pop("sections_exact_bytes", None)
+        legacy["runtime"].pop("instruction_counts", None)
+        legacy["runtime"]["api_load"]["cargo"].pop("os_ops", None)
+        legacy["runtime"]["api_load"]["forge"].pop("os_ops", None)
+        legacy["runtime"]["api_load"]["cargo"].pop("pmu", None)
+        legacy["runtime"]["api_load"]["forge"].pop("pmu", None)
         legacy_html = report.render_html(legacy)
         self.assertTrue(legacy_html.startswith("<!doctype html>"))
         self.assertNotIn("ELF &amp; DWARF Section Composition (Debug Binary)", legacy_html)
+        self.assertNotIn("7. Instruction Counts", legacy_html)
 
     def test_markdown_summary_and_cli_roundtrip(self) -> None:
         data = sample_results()

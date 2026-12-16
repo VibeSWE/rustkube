@@ -42,6 +42,7 @@ import platform
 import re
 import resource
 import shutil
+import signal
 import socket
 import ssl
 import statistics
@@ -121,8 +122,34 @@ def parse_proc_status_memory(text: str) -> dict[str, int]:
     return found
 
 
+def parse_proc_status_ctxt(text: str) -> dict[str, int]:
+    """Parse voluntary/nonvoluntary context switches from /proc/<pid>/status."""
+    wanted = ("voluntary_ctxt_switches", "nonvoluntary_ctxt_switches")
+    found: dict[str, int] = {k: 0 for k in wanted}
+    for line in text.splitlines():
+        key, sep, rest = line.partition(":")
+        if sep and key in found:
+            parts = rest.strip().split()
+            if parts and parts[0].isdigit():
+                found[key] = int(parts[0])
+    return found
+
+
+def parse_proc_io(text: str) -> dict[str, int]:
+    """Parse syscall and byte counters from /proc/<pid>/io."""
+    wanted = ("rchar", "wchar", "syscr", "syscw", "read_bytes", "write_bytes")
+    found: dict[str, int] = {k: 0 for k in wanted}
+    for line in text.splitlines():
+        key, sep, rest = line.partition(":")
+        if sep and key in found:
+            val = rest.strip()
+            if val.isdigit():
+                found[key] = int(val)
+    return found
+
+
 def parse_proc_stat(text: str) -> dict[str, int] | None:
-    """Parse pid, ppid, pgrp, utime, stime, starttime from /proc/<pid>/stat."""
+    """Parse pid, ppid, pgrp, minflt, majflt, utime, stime, starttime from /proc/<pid>/stat."""
     rparen = text.rfind(")")
     if rparen < 0:
         return None
@@ -134,7 +161,8 @@ def parse_proc_stat(text: str) -> dict[str, int] | None:
         return None
     fields = text[rparen + 2 :].split()
     # After "(comm) ", fields[0] is state (field 3).
-    # ppid=4 (idx 1), pgrp=5 (idx 2), utime=14 (idx 11), stime=15 (idx 12), starttime=22 (idx 19).
+    # ppid=4 (idx 1), pgrp=5 (idx 2), minflt=10 (idx 7), majflt=12 (idx 9),
+    # utime=14 (idx 11), stime=15 (idx 12), starttime=22 (idx 19).
     if len(fields) < 20:
         return None
     try:
@@ -142,12 +170,232 @@ def parse_proc_stat(text: str) -> dict[str, int] | None:
             "pid": int(pid_str),
             "ppid": int(fields[1]),
             "pgrp": int(fields[2]),
+            "minflt": int(fields[7]),
+            "majflt": int(fields[9]),
             "utime": int(fields[11]),
             "stime": int(fields[12]),
             "starttime": int(fields[19]),
         }
     except ValueError:
         return None
+
+
+def read_proc_op_counters(pid: int) -> dict[str, int]:
+    """Snapshot per-process kernel operation counters from /proc/<pid>/{stat,status,io}."""
+    out: dict[str, int] = {
+        "minflt": 0,
+        "majflt": 0,
+        "voluntary_ctxt_switches": 0,
+        "nonvoluntary_ctxt_switches": 0,
+        "rchar": 0,
+        "wchar": 0,
+        "syscr": 0,
+        "syscw": 0,
+        "read_bytes": 0,
+        "write_bytes": 0,
+    }
+    if not (sys.platform.startswith("linux") and Path("/proc").is_dir()):
+        return out
+    try:
+        st = parse_proc_stat(Path(f"/proc/{pid}/stat").read_text(errors="replace"))
+        if st is not None:
+            out["minflt"] = st["minflt"]
+            out["majflt"] = st["majflt"]
+    except OSError:
+        pass
+    try:
+        out.update(parse_proc_status_ctxt(Path(f"/proc/{pid}/status").read_text(errors="replace")))
+    except OSError:
+        pass
+    try:
+        out.update(parse_proc_io(Path(f"/proc/{pid}/io").read_text(errors="replace")))
+    except OSError:
+        pass
+    return out
+
+
+def diff_proc_op_counters(pre: dict[str, int], post: dict[str, int], ops: int) -> dict[str, Any]:
+    """Compute delta kernel/OS operation counters normalized per 1,000 workload ops."""
+    minflt = max(0, post.get("minflt", 0) - pre.get("minflt", 0))
+    majflt = max(0, post.get("majflt", 0) - pre.get("majflt", 0))
+    vol = max(0, post.get("voluntary_ctxt_switches", 0) - pre.get("voluntary_ctxt_switches", 0))
+    nonvol = max(0, post.get("nonvoluntary_ctxt_switches", 0) - pre.get("nonvoluntary_ctxt_switches", 0))
+    ctxt = vol + nonvol
+    syscr = max(0, post.get("syscr", 0) - pre.get("syscr", 0))
+    syscw = max(0, post.get("syscw", 0) - pre.get("syscw", 0))
+    syscalls = syscr + syscw
+    rchar = max(0, post.get("rchar", 0) - pre.get("rchar", 0))
+    wchar = max(0, post.get("wchar", 0) - pre.get("wchar", 0))
+    read_bytes = max(0, post.get("read_bytes", 0) - pre.get("read_bytes", 0))
+    write_bytes = max(0, post.get("write_bytes", 0) - pre.get("write_bytes", 0))
+    k_ops = ops / 1000.0 if ops > 0 else 0.0
+    return {
+        "minflt": minflt,
+        "majflt": majflt,
+        "voluntary_ctxt_switches": vol,
+        "nonvoluntary_ctxt_switches": nonvol,
+        "ctxt_switches": ctxt,
+        "syscr": syscr,
+        "syscw": syscw,
+        "syscalls": syscalls,
+        "rchar": rchar,
+        "wchar": wchar,
+        "read_bytes": read_bytes,
+        "write_bytes": write_bytes,
+        "minflt_per_1k_ops": round(safe_div(minflt, k_ops), 2),
+        "ctxt_switches_per_1k_ops": round(safe_div(ctxt, k_ops), 2),
+        "syscalls_per_1k_ops": round(safe_div(syscalls, k_ops), 2),
+        "io_kib_per_1k_ops": round(safe_div((rchar + wchar) / 1024.0, k_ops), 2),
+    }
+
+
+def parse_cachegrind_out(text: str) -> dict[str, Any]:
+    """Parse Valgrind cachegrind --cachegrind-out-file `events:` and `summary:` lines."""
+    events: list[str] = []
+    summary_vals: list[int] = []
+    for line in text.splitlines():
+        if line.startswith("events:"):
+            events = line.split(":", 1)[1].strip().split()
+        elif line.startswith("summary:"):
+            raw_vals = line.split(":", 1)[1].strip().split()
+            summary_vals = [int(v) for v in raw_vals if v.isdigit()]
+    if not events or len(events) != len(summary_vals):
+        raise ValueError("cachegrind output missing matching events:/summary: lines")
+    raw = dict(zip(events, summary_vals))
+    ir = raw.get("Ir", 0)
+    i1mr = raw.get("I1mr", 0)
+    ilmr = raw.get("ILmr", 0)
+    dr = raw.get("Dr", 0)
+    d1mr = raw.get("D1mr", 0)
+    dlmr = raw.get("DLmr", 0)
+    dw = raw.get("Dw", 0)
+    d1mw = raw.get("D1mw", 0)
+    dlmw = raw.get("DLmw", 0)
+    bc = raw.get("Bc", 0)
+    bcm = raw.get("Bcm", 0)
+    bi = raw.get("Bi", 0)
+    bim = raw.get("Bim", 0)
+    data_refs = dr + dw
+    d1_misses = d1mr + d1mw
+    branches = bc + bi
+    branch_misses = bcm + bim
+    return {
+        "events": raw,
+        "ir": ir,
+        "i1mr": i1mr,
+        "ilmr": ilmr,
+        "dr": dr,
+        "dw": dw,
+        "data_refs": data_refs,
+        "d1_misses": d1_misses,
+        "dl_misses": dlmr + dlmw,
+        "branches": branches,
+        "branch_misses": branch_misses,
+        "l1_i_miss_pct": round(safe_div(i1mr * 100.0, ir), 4),
+        "l1_d_miss_pct": round(safe_div(d1_misses * 100.0, data_refs), 4),
+        "branch_miss_pct": round(safe_div(branch_misses * 100.0, branches), 4),
+    }
+
+
+def _normalize_perf_event_name(raw_name: str) -> str:
+    """Normalize Linux perf event names across standard and hybrid (cpu_core/cpu_atom) PMUs."""
+    name = raw_name.strip()
+    if "/" in name:
+        parts = [p for p in name.split("/") if p]
+        if len(parts) >= 2 and parts[0].startswith("cpu"):
+            name = parts[1]
+        elif parts:
+            name = parts[0]
+    if ":" in name:
+        name = name.split(":", 1)[0]
+    return name
+
+
+def parse_perf_stat_csv(text: str) -> dict[str, Any]:
+    """Parse `perf stat -x,` stderr output, summing hybrid PMU counters when present."""
+    totals: dict[str, int] = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        cols = stripped.split(",")
+        if len(cols) < 3:
+            continue
+        raw_val = cols[0].strip()
+        ev = _normalize_perf_event_name(cols[2])
+        if not ev or not raw_val or raw_val.startswith("<"):
+            continue
+        try:
+            val = int(round(float(raw_val)))
+        except ValueError:
+            continue
+        totals[ev] = totals.get(ev, 0) + val
+
+    instructions = totals.get("instructions", 0)
+    cycles = totals.get("cycles", 0)
+    branches = totals.get("branches", 0)
+    branch_misses = totals.get("branch-misses", 0)
+    l1_icache_misses = totals.get("L1-icache-load-misses", 0)
+    return {
+        "raw": totals,
+        "instructions": instructions,
+        "cycles": cycles,
+        "ipc": round(safe_div(instructions, cycles), 3),
+        "branches": branches,
+        "branch_misses": branch_misses,
+        "branch_miss_pct": round(safe_div(branch_misses * 100.0, branches), 4),
+        "l1_icache_load_misses": l1_icache_misses,
+        "l1_icache_misses_per_1k_inst": round(safe_div(l1_icache_misses * 1000.0, instructions), 4),
+    }
+
+
+def probe_cachegrind() -> dict[str, Any]:
+    """Detect valgrind cachegrind availability and --cache-sim flag support."""
+    vg = shutil.which("valgrind")
+    if not vg:
+        return {"available": False, "reason": "valgrind not installed on PATH"}
+    try:
+        ver = subprocess.run([vg, "--version"], capture_output=True, text=True, timeout=10, check=False)
+        help_p = subprocess.run(
+            [vg, "--tool=cachegrind", "--help"], capture_output=True, text=True, timeout=10, check=False
+        )
+    except OSError as exc:
+        return {"available": False, "reason": str(exc)}
+    if ver.returncode != 0:
+        return {"available": False, "reason": (ver.stderr or ver.stdout).strip() or "valgrind --version failed"}
+    return {
+        "available": True,
+        "binary": vg,
+        "version": ver.stdout.strip(),
+        "supports_cache_sim": "--cache-sim=" in (help_p.stdout + help_p.stderr),
+    }
+
+
+PERF_STAT_EVENTS = "instructions,cycles,branches,branch-misses,L1-icache-load-misses"
+
+
+def probe_perf_stat() -> dict[str, Any]:
+    """Check whether hardware PMU counters (instructions + cycles) are readable via `perf stat`."""
+    perf_bin = shutil.which("perf")
+    if not perf_bin:
+        return {"available": False, "reason": "perf not installed on PATH"}
+    try:
+        proc = subprocess.run(
+            [perf_bin, "stat", "-x,", "-e", PERF_STAT_EVENTS, "--", "true"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+    except OSError as exc:
+        return {"available": False, "reason": str(exc)}
+    if proc.returncode != 0:
+        msg = (proc.stderr or proc.stdout).strip().splitlines()
+        return {"available": False, "reason": msg[-1] if msg else f"perf exited {proc.returncode}"}
+    parsed = parse_perf_stat_csv(proc.stderr)
+    if parsed["instructions"] <= 0 or parsed["cycles"] <= 0:
+        return {
+            "available": False,
+            "reason": "hardware PMU counters not supported or blocked by host hypervisor",
+        }
+    return {"available": True, "binary": perf_bin, "events": PERF_STAT_EVENTS}
 
 
 _SECTION_RE = re.compile(
@@ -496,6 +744,10 @@ def run_monitored(
         "avg_cpu_pct": round(avg_cpu_pct, 1),
         "peak_rss_mib": mon_stats["peak_rss_mib"],
         "mean_rss_mib": mon_stats["mean_rss_mib"],
+        "minflt": max(0, int(r_after.ru_minflt - r_before.ru_minflt)),
+        "majflt": max(0, int(r_after.ru_majflt - r_before.ru_majflt)),
+        "voluntary_ctxt_switches": max(0, int(r_after.ru_nvcsw - r_before.ru_nvcsw)),
+        "nonvoluntary_ctxt_switches": max(0, int(r_after.ru_nivcsw - r_before.ru_nivcsw)),
         "series": mon_stats["series"],
         "stdout": out_bytes.decode(errors="replace") if log_fp is None else "",
     }
@@ -989,8 +1241,59 @@ def _scrape_process_metrics(port: int, ctx: ssl.SSLContext, lt: Any, ha: Any) ->
     return lt.metrics_evidence(raw)
 
 
+class PerfStatAttach:
+    """Attach `perf stat -p <pid>` during a live server load window when hardware PMUs are available."""
+
+    def __init__(self, pid: int, perf_probe: dict[str, Any] | None) -> None:
+        self._pid = pid
+        self._probe = perf_probe
+        self._proc: subprocess.Popen[str] | None = None
+
+    def start(self) -> None:
+        if not self._probe or not self._probe.get("available"):
+            return
+        try:
+            self._proc = subprocess.Popen(
+                [
+                    str(self._probe["binary"]), "stat", "-x,", "-p", str(self._pid),
+                    "-e", str(self._probe.get("events", PERF_STAT_EVENTS)),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        except OSError:
+            self._proc = None
+
+    def stop(self, ops: int) -> dict[str, Any] | None:
+        if self._proc is None:
+            return None
+        try:
+            self._proc.send_signal(signal.SIGINT)
+            _, stderr_text = self._proc.communicate(timeout=10.0)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                self._proc.kill()
+                self._proc.wait(timeout=5.0)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            return None
+        parsed = parse_perf_stat_csv(stderr_text)
+        if parsed["instructions"] <= 0:
+            return None
+        parsed["instructions_per_op"] = round(safe_div(parsed["instructions"], ops), 1)
+        parsed["cycles_per_op"] = round(safe_div(parsed["cycles"], ops), 1)
+        parsed["l1_icache_misses_per_1k_ops"] = round(safe_div(parsed["l1_icache_load_misses"], ops / 1000.0), 2) if ops else 0.0
+        return parsed
+
+
 def run_api_trained_round(
-    binary: Path, duration: float, concurrency: int, lt: Any, ha: Any
+    binary: Path,
+    duration: float,
+    concurrency: int,
+    lt: Any,
+    ha: Any,
+    perf_probe: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="rk-bench-api-") as tmp:
         root = Path(tmp)
@@ -999,13 +1302,18 @@ def run_api_trained_round(
             idle_rss_mib = read_pid_rss_mib(proc.pid)
             pre_scrape = _scrape_process_metrics(api_port, ctx, lt, ha)
             pre_cpu = float(pre_scrape.get("process_cpu_seconds_total", 0.0))
+            pre_ops = read_proc_op_counters(proc.pid)
 
             mon = ProcMonitor(proc.pid, interval_s=0.25, track_group=False)
+            pmu_att = PerfStatAttach(proc.pid, perf_probe)
             mon.start()
+            pmu_att.start()
             worker_args = argparse.Namespace(concurrency=concurrency, duration=duration, list_every=5)
             snap, failures = lt.run_workers(worker_args, api_port, ctx)
+            pmu_stats = pmu_att.stop(snap["ops"])
             mon_stats = mon.stop()
 
+            post_ops = read_proc_op_counters(proc.pid)
             post_scrape = _scrape_process_metrics(api_port, ctx, lt, ha)
             post_cpu = float(post_scrape.get("process_cpu_seconds_total", 0.0))
             delta_cpu_s = round(max(0.0, post_cpu - pre_cpu), 3)
@@ -1014,6 +1322,7 @@ def run_api_trained_round(
             end_rss_mib = round(float(post_scrape.get("process_resident_memory_bytes", 0.0)) / (1024 * 1024), 2)
             ops = snap["ops"]
             all_p99 = max((v["p99"] for v in snap["per_verb"].values()), default=0.0)
+            os_ops = diff_proc_op_counters(pre_ops, post_ops, ops)
         finally:
             shutdown = ha.terminate_pgroup(proc)
 
@@ -1022,7 +1331,7 @@ def run_api_trained_round(
         if shutdown["exit_code"] != 0 or shutdown["sigkill_escalation"]:
             raise RuntimeError(f"api_load server unclean shutdown: {shutdown}")
 
-        return {
+        result: dict[str, Any] = {
             "startup_ready_ms": ready_ms,
             "idle_rss_mib": idle_rss_mib,
             "end_rss_mib": end_rss_mib,
@@ -1039,16 +1348,25 @@ def run_api_trained_round(
             "errors": snap["errors"],
             "error_rate": snap["error_rate"],
             "worst_p99_ms": all_p99,
+            "os_ops": os_ops,
             "per_verb": snap["per_verb"],
             "series": mon_stats["series"],
         }
+        if pmu_stats is not None:
+            result["pmu"] = pmu_stats
+        return result
 
 
 UNTRAINED_VERBS = ("secret_create", "secret_get", "secret_delete", "cm_patch", "cm_list", "secret_list")
 
 
 def run_api_untrained_round(
-    binary: Path, duration: float, concurrency: int, lt: Any, ha: Any
+    binary: Path,
+    duration: float,
+    concurrency: int,
+    lt: Any,
+    ha: Any,
+    perf_probe: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Untrained workload: encrypted Secrets (rk-crypto-kms), merge-patch (rk-ssa), filtered 4KiB LISTs."""
     with tempfile.TemporaryDirectory(prefix="rk-bench-untrained-") as tmp:
@@ -1096,6 +1414,7 @@ def run_api_untrained_round(
             idle_rss_mib = read_pid_rss_mib(proc.pid)
             pre_scrape = _scrape_process_metrics(api_port, ctx, lt, ha)
             pre_cpu = float(pre_scrape.get("process_cpu_seconds_total", 0.0))
+            pre_ops = read_proc_op_counters(proc.pid)
 
             samples = VerbSamples(UNTRAINED_VERBS, lt)
             stop = threading.Event()
@@ -1150,7 +1469,9 @@ def run_api_untrained_round(
                     client.close()
 
             mon = ProcMonitor(proc.pid, interval_s=0.25, track_group=False)
+            pmu_att = PerfStatAttach(proc.pid, perf_probe)
             mon.start()
+            pmu_att.start()
             threads = [threading.Thread(target=worker_fn, args=(w,), daemon=True) for w in range(concurrency)]
             t_start = time.monotonic()
             for th in threads:
@@ -1160,9 +1481,11 @@ def run_api_untrained_round(
             for th in threads:
                 th.join(timeout=15.0)
             elapsed_s = time.monotonic() - t_start
+            snap = samples.snapshot(elapsed_s)
+            pmu_stats = pmu_att.stop(snap["ops"])
             mon_stats = mon.stop()
 
-            snap = samples.snapshot(elapsed_s)
+            post_ops = read_proc_op_counters(proc.pid)
             post_scrape = _scrape_process_metrics(api_port, ctx, lt, ha)
             post_cpu = float(post_scrape.get("process_cpu_seconds_total", 0.0))
             delta_cpu_s = round(max(0.0, post_cpu - pre_cpu), 3)
@@ -1171,6 +1494,7 @@ def run_api_untrained_round(
             end_rss_mib = round(float(post_scrape.get("process_resident_memory_bytes", 0.0)) / (1024 * 1024), 2)
             ops = snap["ops"]
             worst_p99 = max((v["p99"] for v in snap["per_verb"].values()), default=0.0)
+            os_ops = diff_proc_op_counters(pre_ops, post_ops, ops)
         finally:
             shutdown = ha.terminate_pgroup(proc)
 
@@ -1179,7 +1503,7 @@ def run_api_untrained_round(
         if shutdown["exit_code"] != 0 or shutdown["sigkill_escalation"]:
             raise RuntimeError(f"api_untrained server unclean shutdown: {shutdown}")
 
-        return {
+        result = {
             "startup_ready_ms": ready_ms,
             "idle_rss_mib": idle_rss_mib,
             "end_rss_mib": end_rss_mib,
@@ -1196,9 +1520,13 @@ def run_api_untrained_round(
             "errors": snap["errors"],
             "error_rate": snap["error_rate"],
             "worst_p99_ms": worst_p99,
+            "os_ops": os_ops,
             "per_verb": snap["per_verb"],
             "series": mon_stats["series"],
         }
+        if pmu_stats is not None:
+            result["pmu"] = pmu_stats
+        return result
 
 
 def aggregate_api_rounds(round_list: list[dict[str, Any]], verbs: tuple[str, ...]) -> dict[str, Any]:
@@ -1216,7 +1544,7 @@ def aggregate_api_rounds(round_list: list[dict[str, Any]], verbs: tuple[str, ...
             "mean": round(statistics.median([r["per_verb"][v]["mean"] for r in round_list]), 3),
             "max": round(max(r["per_verb"][v]["max"] for r in round_list), 3),
         }
-    return {
+    out: dict[str, Any] = {
         "rounds": len(round_list),
         "throughput_ops_s": round(med_tp, 2),
         "throughput_mean_ops_s": round(statistics.fmean([r["throughput_ops_s"] for r in round_list]), 2),
@@ -1238,6 +1566,28 @@ def aggregate_api_rounds(round_list: list[dict[str, Any]], verbs: tuple[str, ...
         "per_verb": per_verb,
         "series": rep["series"],
     }
+    os_rounds = [r["os_ops"] for r in round_list if isinstance(r.get("os_ops"), dict)]
+    if os_rounds:
+        out["os_ops"] = {
+            "minflt_per_1k_ops": round(statistics.median([o["minflt_per_1k_ops"] for o in os_rounds]), 2),
+            "ctxt_switches_per_1k_ops": round(statistics.median([o["ctxt_switches_per_1k_ops"] for o in os_rounds]), 2),
+            "syscalls_per_1k_ops": round(statistics.median([o["syscalls_per_1k_ops"] for o in os_rounds]), 2),
+            "io_kib_per_1k_ops": round(statistics.median([o["io_kib_per_1k_ops"] for o in os_rounds]), 2),
+            "minflt": int(round(statistics.median([o["minflt"] for o in os_rounds]))),
+            "majflt": int(round(statistics.median([o["majflt"] for o in os_rounds]))),
+            "ctxt_switches": int(round(statistics.median([o["ctxt_switches"] for o in os_rounds]))),
+            "syscalls": int(round(statistics.median([o["syscalls"] for o in os_rounds]))),
+        }
+    pmu_rounds = [r["pmu"] for r in round_list if isinstance(r.get("pmu"), dict)]
+    if pmu_rounds:
+        out["pmu"] = {
+            "instructions_per_op": round(statistics.median([p["instructions_per_op"] for p in pmu_rounds]), 1),
+            "cycles_per_op": round(statistics.median([p["cycles_per_op"] for p in pmu_rounds]), 1),
+            "ipc": round(statistics.median([p["ipc"] for p in pmu_rounds]), 3),
+            "branch_miss_pct": round(statistics.median([p["branch_miss_pct"] for p in pmu_rounds]), 4),
+            "l1_icache_misses_per_1k_ops": round(statistics.median([p["l1_icache_misses_per_1k_ops"] for p in pmu_rounds]), 2),
+        }
+    return out
 
 
 def generate_snapshot_fixture(path: Path, count: int) -> int:
@@ -1286,6 +1636,8 @@ def run_snapshot_import_bench(
                     "wall_ms": round(res["wall_s"] * 1000.0, 2),
                     "cpu_s": res["cpu_s"],
                     "peak_rss_mib": res["peak_rss_mib"],
+                    "minflt": res.get("minflt", 0),
+                    "ctxt_switches": res.get("voluntary_ctxt_switches", 0) + res.get("nonvoluntary_ctxt_switches", 0),
                     "objects_per_s": round(safe_div(count, res["wall_s"]), 1),
                     "mib_per_s": round(safe_div(fixture_bytes / (1024 * 1024), res["wall_s"]), 2),
                 })
@@ -1298,15 +1650,20 @@ def run_snapshot_import_bench(
         "checkpoint_parity_ok": parity_ok,
         "checkpoint_sha256": next(iter(checkpoints["cargo"])) if parity_ok else "MISMATCH",
     }
+    k_obj = count / 1000.0
     for tool in ("cargo", "forge"):
         runs = raw_runs[tool]
         med_ms = statistics.median([r["wall_ms"] for r in runs])
+        med_minflt = statistics.median([r["minflt"] for r in runs])
+        med_ctxt = statistics.median([r["ctxt_switches"] for r in runs])
         summary[tool] = {
             "wall_ms": aggregate_numeric([r["wall_ms"] for r in runs]),
             "objects_per_s": round(safe_div(count, med_ms / 1000.0), 1),
             "mib_per_s": round(safe_div(fixture_bytes / (1024 * 1024), med_ms / 1000.0), 2),
             "cpu_s": round(statistics.median([r["cpu_s"] for r in runs]), 3),
             "peak_rss_mib": round(max(r["peak_rss_mib"] for r in runs), 2),
+            "minflt_per_1k_objects": round(safe_div(med_minflt, k_obj), 2),
+            "ctxt_switches_per_1k_objects": round(safe_div(med_ctxt, k_obj), 2),
         }
     return summary
 
@@ -1361,6 +1718,133 @@ def run_cli_ops_bench(binaries: dict[str, Path], cold_iters: int = 15, pki_iters
     }
 
 
+def _run_cachegrind_cmd(
+    cmd: list[str], *, cg_probe: dict[str, Any], out_file: Path, env: dict[str, str]
+) -> tuple[dict[str, Any], str]:
+    vg_cmd = [str(cg_probe["binary"]), "--tool=cachegrind", f"--cachegrind-out-file={out_file}"]
+    if cg_probe.get("supports_cache_sim"):
+        vg_cmd.append("--cache-sim=yes")
+    vg_cmd.append("--branch-sim=yes")
+    vg_cmd.extend(cmd)
+    proc = subprocess.run(vg_cmd, cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"valgrind cachegrind failed ({proc.returncode}): {' '.join(vg_cmd)}\n{proc.stderr[-1500:]}")
+    parsed = parse_cachegrind_out(out_file.read_text(errors="replace"))
+    return parsed, proc.stdout
+
+
+def _run_perf_stat_cmd(
+    cmd: list[str], *, perf_probe: dict[str, Any], env: dict[str, str]
+) -> tuple[dict[str, Any], str]:
+    p_cmd = [
+        str(perf_probe["binary"]), "stat", "-x,",
+        "-e", str(perf_probe.get("events", PERF_STAT_EVENTS)),
+        "--", *cmd,
+    ]
+    proc = subprocess.run(p_cmd, cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"perf stat failed ({proc.returncode}): {' '.join(p_cmd)}\n{proc.stderr[-1500:]}")
+    return parse_perf_stat_csv(proc.stderr), proc.stdout
+
+
+def run_instruction_counts_bench(
+    binaries: dict[str, Path],
+    work_dir: Path,
+    logs_dir: Path,
+    *,
+    cachegrind_objects: int,
+    import_objects: int,
+    cg_probe: dict[str, Any],
+    perf_probe: dict[str, Any],
+) -> dict[str, Any]:
+    """Measure deterministic instruction/cache/branch counts (cachegrind) and hardware PMU (perf stat)."""
+    env = make_clean_env(os.environ)
+    out: dict[str, Any] = {
+        "cachegrind": {
+            "available": bool(cg_probe.get("available")),
+            "version": cg_probe.get("version", ""),
+            "reason": cg_probe.get("reason", ""),
+        },
+        "perf_stat": {
+            "available": bool(perf_probe.get("available")),
+            "events": perf_probe.get("events", PERF_STAT_EVENTS),
+            "reason": perf_probe.get("reason", ""),
+        },
+    }
+
+    if cg_probe.get("available"):
+        cg_fixture = work_dir / "cachegrind-snapshot-fixture.json"
+        generate_snapshot_fixture(cg_fixture, cachegrind_objects)
+        cg_snap: dict[str, Any] = {"objects": cachegrind_objects}
+        cg_shas: dict[str, str] = {}
+        for tool in ("cargo", "forge"):
+            with tempfile.TemporaryDirectory(prefix=f"rk-cg-snap-{tool}-") as tmp:
+                cg_out = logs_dir / f"cachegrind-snapshot-{tool}.out"
+                cmd = [
+                    str(binaries[tool]), "migrate", "import-snapshot", str(cg_fixture),
+                    "--format", "bundle", "--data-dir", str(Path(tmp) / "data"),
+                    "--dry-run", "-o", "json",
+                ]
+                print(f"==> [Instructions: Cachegrind] snapshot import ({cachegrind_objects} obj, {tool})...", flush=True)
+                stats, stdout = _run_cachegrind_cmd(cmd, cg_probe=cg_probe, out_file=cg_out, env=env)
+                payload = json.loads(stdout)
+                if not payload.get("ok") or payload.get("transcoded") != cachegrind_objects:
+                    raise RuntimeError(f"cachegrind {tool} snapshot import failed: {payload}")
+                cg_shas[tool] = str(payload.get("checkpoint_sha256", ""))
+                stats["ir_per_object"] = round(safe_div(stats["ir"], cachegrind_objects), 1)
+                stats["i1mr_per_1k_objects"] = round(safe_div(stats["i1mr"], cachegrind_objects / 1000.0), 2)
+                stats["data_refs_per_object"] = round(safe_div(stats["data_refs"], cachegrind_objects), 1)
+                stats["branch_misses_per_object"] = round(safe_div(stats["branch_misses"], cachegrind_objects), 2)
+                cg_snap[tool] = stats
+        cg_snap["checkpoint_parity_ok"] = cg_shas.get("cargo") == cg_shas.get("forge") and bool(cg_shas.get("cargo"))
+
+        cg_pki: dict[str, Any] = {}
+        for tool in ("cargo", "forge"):
+            with tempfile.TemporaryDirectory(prefix=f"rk-cg-pki-{tool}-") as tmp:
+                cg_out = logs_dir / f"cachegrind-ha-pki-{tool}.out"
+                cmd = [str(binaries[tool]), "ha-pki", "--out", str(Path(tmp) / "pki"), "--voters", "1,2,3"]
+                print(f"==> [Instructions: Cachegrind] 3-voter ha-pki ({tool})...", flush=True)
+                stats, _ = _run_cachegrind_cmd(cmd, cg_probe=cg_probe, out_file=cg_out, env=env)
+                cg_pki[tool] = stats
+
+        out["cachegrind"]["snapshot_import"] = cg_snap
+        out["cachegrind"]["ha_pki_3voter"] = cg_pki
+
+    if perf_probe.get("available"):
+        pf_fixture = work_dir / "snapshot-fixture.json"
+        if not pf_fixture.is_file():
+            generate_snapshot_fixture(pf_fixture, import_objects)
+        pf_snap: dict[str, Any] = {"objects": import_objects}
+        for tool in ("cargo", "forge"):
+            with tempfile.TemporaryDirectory(prefix=f"rk-perf-snap-{tool}-") as tmp:
+                cmd = [
+                    str(binaries[tool]), "migrate", "import-snapshot", str(pf_fixture),
+                    "--format", "bundle", "--data-dir", str(Path(tmp) / "data"),
+                    "--dry-run", "-o", "json",
+                ]
+                print(f"==> [Instructions: perf stat] snapshot import ({import_objects} obj, {tool})...", flush=True)
+                stats, stdout = _run_perf_stat_cmd(cmd, perf_probe=perf_probe, env=env)
+                payload = json.loads(stdout)
+                if not payload.get("ok") or payload.get("transcoded") != import_objects:
+                    raise RuntimeError(f"perf stat {tool} snapshot import failed: {payload}")
+                stats["instructions_per_object"] = round(safe_div(stats["instructions"], import_objects), 1)
+                stats["cycles_per_object"] = round(safe_div(stats["cycles"], import_objects), 1)
+                pf_snap[tool] = stats
+
+        pf_pki: dict[str, Any] = {}
+        for tool in ("cargo", "forge"):
+            with tempfile.TemporaryDirectory(prefix=f"rk-perf-pki-{tool}-") as tmp:
+                cmd = [str(binaries[tool]), "ha-pki", "--out", str(Path(tmp) / "pki"), "--voters", "1,2,3"]
+                print(f"==> [Instructions: perf stat] 3-voter ha-pki ({tool})...", flush=True)
+                stats, _ = _run_perf_stat_cmd(cmd, perf_probe=perf_probe, env=env)
+                pf_pki[tool] = stats
+
+        out["perf_stat"]["snapshot_import"] = pf_snap
+        out["perf_stat"]["ha_pki_3voter"] = pf_pki
+
+    return out
+
+
 # ---------------------------------------------------------------------------
 # CLI entry point
 
@@ -1379,6 +1863,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--rounds", type=int, default=2, help="Interleaved ABBA rounds for API workloads")
     p.add_argument("--import-objects", type=int, default=8192, help="ConfigMaps in snapshot import benchmark")
     p.add_argument("--import-iterations", type=int, default=3, help="Interleaved rounds for snapshot import")
+    p.add_argument(
+        "--include-instruction-counts", action="store_true",
+        help="Collect deterministic cachegrind instruction/cache counts & hardware PMU counters when available",
+    )
+    p.add_argument("--cachegrind-objects", type=int, default=512, help="ConfigMaps in cachegrind snapshot import")
     args = p.parse_args(argv)
     if args.build_jobs < 1:
         p.error("--build-jobs must be >= 1")
@@ -1386,8 +1875,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         p.error("--duration must be positive")
     if args.concurrency < 1 or args.rounds < 1:
         p.error("--concurrency and --rounds must be >= 1")
-    if args.import_objects < 1 or args.import_iterations < 1:
-        p.error("--import-objects and --import-iterations must be >= 1")
+    if args.import_objects < 1 or args.import_iterations < 1 or args.cachegrind_objects < 1:
+        p.error("--import-objects, --import-iterations, and --cachegrind-objects must be >= 1")
     return args
 
 
@@ -1423,6 +1912,11 @@ def main(argv: list[str] | None = None) -> int:
         cargo_bin, forge_bin, forge_backend, args.forge_policy, args.cargo_release_profile, args.build_jobs
     )
 
+    cg_probe = probe_cachegrind() if args.include_instruction_counts else {"available": False, "reason": "disabled via CLI"}
+    perf_probe = probe_perf_stat() if args.include_instruction_counts else {"available": False, "reason": "disabled via CLI"}
+    env_meta["cachegrind_available"] = bool(cg_probe.get("available"))
+    env_meta["perf_pmu_available"] = bool(perf_probe.get("available"))
+
     lt = _load_module("rk_load_test", REPO_ROOT / "tools" / "load-test" / "load_test.py")
     ha = sys.modules["server_ha_gate"]
 
@@ -1456,7 +1950,7 @@ def main(argv: list[str] | None = None) -> int:
                     flush=True,
                 )
                 trained_rounds[tool].append(
-                    run_api_trained_round(binaries[tool], args.duration, args.concurrency, lt, ha)
+                    run_api_trained_round(binaries[tool], args.duration, args.concurrency, lt, ha, perf_probe)
                 )
         api_load = {
             "duration_s": args.duration,
@@ -1474,7 +1968,7 @@ def main(argv: list[str] | None = None) -> int:
                     flush=True,
                 )
                 untrained_rounds[tool].append(
-                    run_api_untrained_round(binaries[tool], args.duration, args.concurrency, lt, ha)
+                    run_api_untrained_round(binaries[tool], args.duration, args.concurrency, lt, ha, perf_probe)
                 )
         api_untrained = {
             "duration_s": args.duration,
@@ -1496,6 +1990,28 @@ def main(argv: list[str] | None = None) -> int:
         print("==> [Runtime: CLI & Crypto PKI] Running cold-start and ha-pki benchmarks...", flush=True)
         cli_ops = run_cli_ops_bench(binaries)
 
+        # Runtime Suite E: Deterministic Instruction/Cache Counts & Hardware PMU Counters
+        instruction_counts: dict[str, Any] | None = None
+        if args.include_instruction_counts:
+            instruction_counts = run_instruction_counts_bench(
+                binaries,
+                work_dir,
+                logs_dir,
+                cachegrind_objects=args.cachegrind_objects,
+                import_objects=args.import_objects,
+                cg_probe=cg_probe,
+                perf_probe=perf_probe,
+            )
+
+    runtime_data: dict[str, Any] = {
+        "api_load": api_load,
+        "api_untrained": api_untrained,
+        "snapshot_import": snapshot_import,
+        "cli_ops": cli_ops,
+    }
+    if instruction_counts is not None:
+        runtime_data["instruction_counts"] = instruction_counts
+
     results = {
         "schema_version": 1,
         "environment": env_meta,
@@ -1504,6 +2020,8 @@ def main(argv: list[str] | None = None) -> int:
             "cargo_release_profile": args.cargo_release_profile,
             "build_jobs": args.build_jobs,
             "include_debug_build": args.include_debug_build,
+            "include_instruction_counts": args.include_instruction_counts,
+            "cachegrind_objects": args.cachegrind_objects,
             "duration_s": args.duration,
             "concurrency": args.concurrency,
             "rounds": args.rounds,
@@ -1512,12 +2030,7 @@ def main(argv: list[str] | None = None) -> int:
         },
         "builds": builds,
         "binary_size": binary_size,
-        "runtime": {
-            "api_load": api_load,
-            "api_untrained": api_untrained,
-            "snapshot_import": snapshot_import,
-            "cli_ops": cli_ops,
-        },
+        "runtime": runtime_data,
     }
 
     json_path = out_dir / "benchmark-results.json"

@@ -811,6 +811,44 @@ def render_diagnostics_markdown(data: dict[str, Any]) -> str:
                 f"| `{r['name']}` | {r['cargo_mib']:.3f} | {r['forge_mib']:.3f} | {sign}{r['diff_mib']:.3f} | {pct_s} |"
             )
 
+    rt = data.get("runtime", {})
+    ic = rt.get("instruction_counts") or {}
+    cg = ic.get("cachegrind") or {}
+    if cg.get("available") and "snapshot_import" in cg:
+        cgs = cg["snapshot_import"]
+        cgs_c, cgs_f = cgs["cargo"], cgs["forge"]
+        lines.extend([
+            "",
+            f"#### Deterministic Instruction & Cache Counts (Valgrind Cachegrind, {cgs['objects']} objects)",
+            "",
+            "| Metric | Cargo / LLVM | Forge | Forge vs Cargo |",
+            "| --- | ---: | ---: | ---: |",
+            f"| Snapshot Import Ir / object | {cgs_c['ir_per_object']:,.1f} | {cgs_f['ir_per_object']:,.1f} | {delta_info(cgs_c['ir_per_object'], cgs_f['ir_per_object'], higher_is_better=False)['text']} |",
+            f"| Snapshot Import L1i misses / 1k obj | {cgs_c['i1mr_per_1k_objects']:,.1f} ({cgs_c['l1_i_miss_pct']:.3f}%) | {cgs_f['i1mr_per_1k_objects']:,.1f} ({cgs_f['l1_i_miss_pct']:.3f}%) | {delta_info(cgs_c['i1mr_per_1k_objects'], cgs_f['i1mr_per_1k_objects'], higher_is_better=False)['text']} |",
+            f"| Snapshot Import data refs / object | {cgs_c['data_refs_per_object']:,.1f} | {cgs_f['data_refs_per_object']:,.1f} | {delta_info(cgs_c['data_refs_per_object'], cgs_f['data_refs_per_object'], higher_is_better=False)['text']} |",
+            f"| Snapshot Import branch misses / obj | {cgs_c['branch_misses_per_object']:.2f} ({cgs_c['branch_miss_pct']:.2f}%) | {cgs_f['branch_misses_per_object']:.2f} ({cgs_f['branch_miss_pct']:.2f}%) | {delta_info(cgs_c['branch_misses_per_object'], cgs_f['branch_misses_per_object'], higher_is_better=False)['text']} |",
+        ])
+        if "ha_pki_3voter" in cg:
+            cgp_c, cgp_f = cg["ha_pki_3voter"]["cargo"], cg["ha_pki_3voter"]["forge"]
+            lines.append(
+                f"| 3-voter ha-pki total Ir | {cgp_c['ir']:,} | {cgp_f['ir']:,} | {delta_info(cgp_c['ir'], cgp_f['ir'], higher_is_better=False)['text']} |"
+            )
+
+    api_c_os = (rt.get("api_load", {}).get("cargo") or {}).get("os_ops")
+    api_f_os = (rt.get("api_load", {}).get("forge") or {}).get("os_ops")
+    if isinstance(api_c_os, dict) and isinstance(api_f_os, dict):
+        lines.extend([
+            "",
+            "#### Server Kernel Operations (API CRUD, per 1,000 ops)",
+            "",
+            "| Metric | Cargo / LLVM | Forge | Forge vs Cargo |",
+            "| --- | ---: | ---: | ---: |",
+            f"| Syscalls / 1k ops | {api_c_os['syscalls_per_1k_ops']:,.1f} | {api_f_os['syscalls_per_1k_ops']:,.1f} | {delta_info(api_c_os['syscalls_per_1k_ops'], api_f_os['syscalls_per_1k_ops'], higher_is_better=False)['text']} |",
+            f"| Context switches / 1k ops | {api_c_os['ctxt_switches_per_1k_ops']:,.1f} | {api_f_os['ctxt_switches_per_1k_ops']:,.1f} | {delta_info(api_c_os['ctxt_switches_per_1k_ops'], api_f_os['ctxt_switches_per_1k_ops'], higher_is_better=False)['text']} |",
+            f"| Minor page faults / 1k ops | {api_c_os['minflt_per_1k_ops']:,.2f} | {api_f_os['minflt_per_1k_ops']:,.2f} | {delta_info(api_c_os['minflt_per_1k_ops'], api_f_os['minflt_per_1k_ops'], higher_is_better=False)['text']} |",
+            f"| I/O KiB / 1k ops | {api_c_os['io_kib_per_1k_ops']:,.1f} | {api_f_os['io_kib_per_1k_ops']:,.1f} | {delta_info(api_c_os['io_kib_per_1k_ops'], api_f_os['io_kib_per_1k_ops'], higher_is_better=False)['text']} |",
+        ])
+
     lines.append("")
     return "\n".join(lines)
 
@@ -1157,6 +1195,149 @@ def render_html(data: dict[str, Any]) -> str:
     ]
     chart_cli = svg_grouped_hbar(cli_rows, unit="ms", higher_is_better=False, decimals=1)
 
+    # --- Section 7: Instruction Counts, Cache/Branch Behavior & Kernel Operations ---
+    ic = rt.get("instruction_counts") or {}
+    cg = ic.get("cachegrind") or {}
+    pf = ic.get("perf_stat") or {}
+    sec7_cards: list[str] = []
+
+    if cg.get("available") and "snapshot_import" in cg:
+        cgs = cg["snapshot_import"]
+        cgs_c, cgs_f = cgs["cargo"], cgs["forge"]
+        cg_rows = [
+            {
+                "label": "Import Inst / Obj",
+                "sub": f'{cgs["objects"]} obj (k inst)',
+                "cargo": round(cgs_c["ir_per_object"] / 1000.0, 2),
+                "forge": round(cgs_f["ir_per_object"] / 1000.0, 2),
+            },
+            {
+                "label": "Import Data Refs",
+                "sub": "Dr+Dw per obj (k)",
+                "cargo": round(cgs_c["data_refs_per_object"] / 1000.0, 2),
+                "forge": round(cgs_f["data_refs_per_object"] / 1000.0, 2),
+            },
+        ]
+        if "ha_pki_3voter" in cg:
+            cgp_c, cgp_f = cg["ha_pki_3voter"]["cargo"], cg["ha_pki_3voter"]["forge"]
+            cg_rows.append({
+                "label": "3-Voter PKI Inst",
+                "sub": "total M instructions",
+                "cargo": round(cgp_c["ir"] / 1_000_000.0, 2),
+                "forge": round(cgp_f["ir"] / 1_000_000.0, 2),
+            })
+        chart_cg_inst = svg_grouped_hbar(cg_rows, unit="", higher_is_better=False, decimals=2)
+
+        def _cg_tr(label: str, cs: str, fs: str, cv: float, fv: float) -> str:
+            d = delta_info(cv, fv, higher_is_better=False)
+            cls = "delta-good" if d["winner"] == "forge" else ("delta-bad" if d["winner"] == "cargo" else "delta-tie")
+            return f'<tr><td>{esc(label)}</td><td class="num">{esc(cs)}</td><td class="num">{esc(fs)}</td><td class="num {cls}">{esc(d["text"])}</td></tr>'
+
+        cg_trs = [
+            _cg_tr("Snapshot Import Ir / obj", f'{cgs_c["ir_per_object"]:,.1f}', f'{cgs_f["ir_per_object"]:,.1f}', cgs_c["ir_per_object"], cgs_f["ir_per_object"]),
+            _cg_tr("Import L1i misses / 1k obj", f'{cgs_c["i1mr_per_1k_objects"]:,.1f} ({cgs_c["l1_i_miss_pct"]:.3f}%)', f'{cgs_f["i1mr_per_1k_objects"]:,.1f} ({cgs_f["l1_i_miss_pct"]:.3f}%)', cgs_c["i1mr_per_1k_objects"], cgs_f["i1mr_per_1k_objects"]),
+            _cg_tr("Import L1d miss rate", f'{cgs_c["l1_d_miss_pct"]:.3f}%', f'{cgs_f["l1_d_miss_pct"]:.3f}%', cgs_c["l1_d_miss_pct"], cgs_f["l1_d_miss_pct"]),
+            _cg_tr("Import branch misses / obj", f'{cgs_c["branch_misses_per_object"]:.2f} ({cgs_c["branch_miss_pct"]:.2f}%)', f'{cgs_f["branch_misses_per_object"]:.2f} ({cgs_f["branch_miss_pct"]:.2f}%)', cgs_c["branch_misses_per_object"], cgs_f["branch_misses_per_object"]),
+        ]
+        if "ha_pki_3voter" in cg:
+            cgp_c, cgp_f = cg["ha_pki_3voter"]["cargo"], cg["ha_pki_3voter"]["forge"]
+            cg_trs.append(_cg_tr("ha-pki total Ir", f'{cgp_c["ir"]:,}', f'{cgp_f["ir"]:,}', cgp_c["ir"], cgp_f["ir"]))
+            cg_trs.append(_cg_tr("ha-pki L1i misses", f'{cgp_c["i1mr"]:,} ({cgp_c["l1_i_miss_pct"]:.3f}%)', f'{cgp_f["i1mr"]:,} ({cgp_f["l1_i_miss_pct"]:.3f}%)', cgp_c["i1mr"], cgp_f["i1mr"]))
+        cg_badge = '<span class="badge forge-win">Deterministic · 0% VM Noise</span>'
+        sec7_cards.append(
+            '<article class="card">'
+            f'<div class="card-head"><h3>Deterministic Instructions, Cache &amp; Branches (Cachegrind)</h3>{cg_badge}</div>'
+            f'{chart_cg_inst}'
+            '<div class="table-wrap"><table class="data-table">'
+            '<thead><tr><th>Counter</th><th class="num">Cargo</th><th class="num">Forge</th><th class="num">Delta</th></tr></thead>'
+            f'<tbody>{"".join(cg_trs)}</tbody></table></div>'
+            f'<p class="desc"><b>What this represents:</b> Exact simulated instruction fetches (<code>Ir</code>), L1 instruction-cache misses (<code>I1mr</code>), L1 data-cache misses, and branch mispredictions from <code>valgrind --tool=cachegrind</code> ({esc(cg.get("version", ""))}). Unlike wall-clock timings on shared cloud VMs, these counts are 100% deterministic and directly measure codegen instruction efficiency and i-cache locality.</p>'
+            '</article>'
+        )
+
+    api_os_c, api_os_f = api_c.get("os_ops"), api_f.get("os_ops")
+    unt_os_c, unt_os_f = unt_c.get("os_ops"), unt_f.get("os_ops")
+    if isinstance(api_os_c, dict) and isinstance(api_os_f, dict):
+        os_rows = [
+            {"label": "Syscalls (CRUD)", "sub": "read+write / 1k ops", "cargo": api_os_c["syscalls_per_1k_ops"], "forge": api_os_f["syscalls_per_1k_ops"]},
+            {"label": "Ctxt Switch (CRUD)", "sub": "vol+nonvol / 1k ops", "cargo": api_os_c["ctxt_switches_per_1k_ops"], "forge": api_os_f["ctxt_switches_per_1k_ops"]},
+            {"label": "Minor Faults (CRUD)", "sub": "minflt / 1k ops", "cargo": api_os_c["minflt_per_1k_ops"], "forge": api_os_f["minflt_per_1k_ops"]},
+        ]
+        if isinstance(unt_os_c, dict) and isinstance(unt_os_f, dict):
+            os_rows.append({"label": "Syscalls (Untrained)", "sub": "read+write / 1k ops", "cargo": unt_os_c["syscalls_per_1k_ops"], "forge": unt_os_f["syscalls_per_1k_ops"]})
+            os_rows.append({"label": "Ctxt Switch (Untr.)", "sub": "vol+nonvol / 1k ops", "cargo": unt_os_c["ctxt_switches_per_1k_ops"], "forge": unt_os_f["ctxt_switches_per_1k_ops"]})
+        chart_os_ops = svg_grouped_hbar(os_rows, unit="/1k", higher_is_better=False, decimals=1)
+        os_trs = [
+            f'<tr><td>CRUD I/O KiB / 1k ops</td><td class="num">{api_os_c["io_kib_per_1k_ops"]:,.1f} KiB</td><td class="num">{api_os_f["io_kib_per_1k_ops"]:,.1f} KiB</td><td class="num">{esc(delta_info(api_os_c["io_kib_per_1k_ops"], api_os_f["io_kib_per_1k_ops"], higher_is_better=False)["text"])}</td></tr>',
+        ]
+        if "minflt_per_1k_objects" in snap["cargo"] and "minflt_per_1k_objects" in snap["forge"]:
+            os_trs.append(
+                f'<tr><td>Snapshot Import minflt / 1k obj</td><td class="num">{snap["cargo"]["minflt_per_1k_objects"]:.2f}</td><td class="num">{snap["forge"]["minflt_per_1k_objects"]:.2f}</td><td class="num">{esc(delta_info(snap["cargo"]["minflt_per_1k_objects"], snap["forge"]["minflt_per_1k_objects"], higher_is_better=False)["text"])}</td></tr>'
+            )
+        sec7_cards.append(
+            '<article class="card">'
+            '<div class="card-head"><h3>Kernel &amp; OS Operations per 1,000 Requests</h3></div>'
+            f'{chart_os_ops}'
+            '<div class="table-wrap"><table class="data-table">'
+            '<thead><tr><th>Kernel Counter</th><th class="num">Cargo</th><th class="num">Forge</th><th class="num">Delta</th></tr></thead>'
+            f'<tbody>{"".join(os_trs)}</tbody></table></div>'
+            '<p class="desc"><b>What this represents:</b> Linux kernel counters from <code>/proc/&lt;pid&gt;/{stat,status,io}</code> normalized per 1,000 completed operations (lower is better): read/write syscalls, voluntary + involuntary context switches, minor page faults (allocator churn), and I/O byte volume.</p>'
+            '</article>'
+        )
+
+    if pf.get("available") and ("snapshot_import" in pf or isinstance(api_c.get("pmu"), dict)):
+        pmu_rows: list[dict[str, Any]] = []
+        pmu_trs: list[str] = []
+
+        def _add_pmu_row(title: str, pc: dict[str, Any], pf_m: dict[str, Any], per_key: str, per_label: str) -> None:
+            pmu_rows.append({"label": f"{title} IPC", "sub": "instructions / cycle", "cargo": pc["ipc"], "forge": pf_m["ipc"]})
+            d_i = delta_info(pc[per_key], pf_m[per_key], higher_is_better=False)
+            d_ipc = delta_info(pc["ipc"], pf_m["ipc"], higher_is_better=True)
+            pmu_trs.append(
+                f'<tr><td>{esc(title)} ({esc(per_label)})</td>'
+                f'<td class="num">{pc[per_key]:,.1f} · IPC {pc["ipc"]:.2f}</td>'
+                f'<td class="num">{pf_m[per_key]:,.1f} · IPC {pf_m["ipc"]:.2f}</td>'
+                f'<td class="num">{esc(d_i["text"])} / IPC {esc(d_ipc["text"])}</td></tr>'
+            )
+
+        if isinstance(api_c.get("pmu"), dict) and isinstance(api_f.get("pmu"), dict):
+            _add_pmu_row("API CRUD", api_c["pmu"], api_f["pmu"], "instructions_per_op", "inst/op")
+        if isinstance(unt_c.get("pmu"), dict) and isinstance(unt_f.get("pmu"), dict):
+            _add_pmu_row("API Untrained", unt_c["pmu"], unt_f["pmu"], "instructions_per_op", "inst/op")
+        if "snapshot_import" in pf:
+            _add_pmu_row("Snapshot Import", pf["snapshot_import"]["cargo"], pf["snapshot_import"]["forge"], "instructions_per_object", "inst/obj")
+
+        if pmu_rows:
+            chart_pmu = svg_grouped_hbar(pmu_rows, unit="IPC", higher_is_better=True, decimals=2)
+            sec7_cards.append(
+                '<article class="card" style="grid-column:1 / -1">'
+                '<div class="card-head"><h3>Hardware PMU Counters (<code>perf stat</code>)</h3><span class="badge forge-win">Hardware PMU Active</span></div>'
+                f'{chart_pmu}'
+                '<div class="table-wrap"><table class="data-table">'
+                '<thead><tr><th>Workload</th><th class="num">Cargo</th><th class="num">Forge</th><th class="num">Delta</th></tr></thead>'
+                f'<tbody>{"".join(pmu_trs)}</tbody></table></div>'
+                '<p class="desc"><b>What this represents:</b> Live hardware Performance Monitoring Unit (PMU) counters collected via <code>perf stat</code>: retired instructions per operation (lower is better) and Instructions Per Cycle (IPC, higher is better — reflects pipelining, branch prediction, and cache efficiency on real silicon).</p>'
+                '</article>'
+            )
+    elif ic and not pf.get("available"):
+        sec7_cards.append(
+            '<article class="card" style="grid-column:1 / -1">'
+            '<div class="card-head"><h3>Hardware PMU Counters (<code>perf stat</code>)</h3><span class="badge tie">Unavailable on Host</span></div>'
+            f'<p class="desc"><b>Status:</b> Hardware PMU counters were skipped on this runner (<code>{esc(pf.get("reason", "unavailable"))}</code>). Virtualized cloud runners typically mask hardware PMUs; deterministic instruction, cache, and branch counts are reported via Valgrind Cachegrind above, and <code>perf stat</code> automatically activates on bare-metal or self-hosted Linux hosts.</p>'
+            '</article>'
+        )
+
+    section_7_html = ""
+    if sec7_cards:
+        section_7_html = (
+            '\n  <section class="group">\n'
+            '    <h2>7. Instruction Counts, Cache/Branch Behavior &amp; Kernel Operations</h2>\n'
+            '    <div class="cards-2">\n'
+            f'      {"".join(sec7_cards)}\n'
+            '    </div>\n'
+            '  </section>\n'
+        )
+
     parity_badge = (
         '<span class="badge forge-win">PASS · Identical checkpoint_sha256</span>'
         if snap.get("checkpoint_parity_ok")
@@ -1357,7 +1538,7 @@ def render_html(data: dict[str, Any]) -> str:
       </article>
     </div>
   </section>
-
+  {section_7_html}
   <details class="raw-json">
     <summary>Copy-Ready Diagnostics Summary (Markdown) <button id="copy-diag-md" data-copy-target="diag-md-pre" class="btn" type="button" style="margin-left:10px;padding:3px 9px;font-size:12px">Copy Markdown</button></summary>
     <pre id="diag-md-pre" class="mono">{diag_md}</pre>
@@ -1447,6 +1628,16 @@ def render_markdown_summary(data: dict[str, Any]) -> str:
         row(f"Snapshot import ({snap['objects']:,} obj)", f"{snap['cargo']['objects_per_s']:,.0f} obj/s", f"{snap['forge']['objects_per_s']:,.0f} obj/s", snap["cargo"]["objects_per_s"], snap["forge"]["objects_per_s"], True),
         row("Server boot to /readyz", f"{api_c['startup_ready_ms']:.1f} ms", f"{api_f['startup_ready_ms']:.1f} ms", api_c["startup_ready_ms"], api_f["startup_ready_ms"], False),
         row("3-voter PKI (ha-pki)", f"{cli['ha_pki_3voter']['cargo']['wall_ms']['median']:.1f} ms", f"{cli['ha_pki_3voter']['forge']['wall_ms']['median']:.1f} ms", cli["ha_pki_3voter"]["cargo"]["wall_ms"]["median"], cli["ha_pki_3voter"]["forge"]["wall_ms"]["median"], False),
+    ])
+    cg = (rt.get("instruction_counts") or {}).get("cachegrind") or {}
+    if cg.get("available") and "snapshot_import" in cg:
+        cgs = cg["snapshot_import"]
+        cgs_c, cgs_f = cgs["cargo"], cgs["forge"]
+        lines.append(row(f"Import instructions/obj ({cgs['objects']} obj)", f"{cgs_c['ir_per_object']:,.0f} Ir", f"{cgs_f['ir_per_object']:,.0f} Ir", cgs_c["ir_per_object"], cgs_f["ir_per_object"], False))
+        lines.append(row("Import L1i misses / 1k obj", f"{cgs_c['i1mr_per_1k_objects']:,.0f}", f"{cgs_f['i1mr_per_1k_objects']:,.0f}", cgs_c["i1mr_per_1k_objects"], cgs_f["i1mr_per_1k_objects"], False))
+    if isinstance(api_c.get("os_ops"), dict) and isinstance(api_f.get("os_ops"), dict):
+        lines.append(row("Server syscalls / 1k ops (CRUD)", f"{api_c['os_ops']['syscalls_per_1k_ops']:,.1f}", f"{api_f['os_ops']['syscalls_per_1k_ops']:,.1f}", api_c["os_ops"]["syscalls_per_1k_ops"], api_f["os_ops"]["syscalls_per_1k_ops"], False))
+    lines.extend([
         "",
         f"Checkpoint parity: `{'PASS' if snap.get('checkpoint_parity_ok') else 'MISMATCH'}` (`{str(snap.get('checkpoint_sha256', ''))[:16]}...`).",
         "Download the **`cargo-vs-forge-report`** workflow artifact to open the interactive HTML report (`cargo-vs-forge-report.html`) with full graphs and descriptions.",
