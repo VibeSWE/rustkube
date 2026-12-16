@@ -59,8 +59,8 @@ use crate::eviction::EvictionRequest;
 use crate::lifecycle::{
     backoff_key, container_argv, has_privileged_container, kubernetes_service_env, log_path,
     log_rel_path, pod_grace, pod_resource_limits, pod_service_env, probe_kill_grace,
-    pull_backoff_key, pull_policy, resolve_env_with_service, resolve_stop_signal, resource_limits,
-    restart_after_exit, restarts_on_failure, security_config,
+    pull_backoff_key, pull_policy, resolve_env_with_service_and_volumes, resolve_stop_signal,
+    resource_limits, restart_after_exit, restarts_on_failure, security_config,
 };
 use crate::probes::{ProbeKind, ProbeTarget, run_hook};
 use crate::runtime::{
@@ -1061,6 +1061,8 @@ struct PodState {
     /// [`TERM_LOG_DRAIN_WAIT`]).
     term_pending: bool,
     image_ids: HashMap<String, String>,
+    /// Effective Linux container user reported in `containerStatuses[].user`.
+    container_users: HashMap<String, v1::ContainerUser>,
     post_started: HashSet<String>,
     /// Starts whose reply was lost, by runtime container id (F-119).
     unconfirmed_starts: HashMap<String, UnconfirmedStart>,
@@ -1229,6 +1231,7 @@ impl PodState {
         self.waiting = HashMap::new();
         self.image_volume_waiting = HashSet::new();
         self.term_sources = HashMap::new();
+        self.container_users = HashMap::new();
         self.post_started = HashSet::new();
         self.unconfirmed_starts = HashMap::new();
         self.reported_backoff = HashSet::new();
@@ -7447,6 +7450,21 @@ impl<E: KubeletEnv> Worker<E> {
                     .map_err(|e| err(ErrorKind::Config, e.detail().to_owned()))?;
             }
         }
+        self.st.container_users.insert(
+            c.name.clone(),
+            v1::ContainerUser {
+                linux: Some(Box::new(v1::LinuxContainerUser {
+                    uid: i64::from(cfg.security.uid),
+                    gid: i64::from(cfg.security.gid),
+                    supplemental_groups: cfg
+                        .security
+                        .groups
+                        .iter()
+                        .map(|&g| i64::from(g))
+                        .collect(),
+                })),
+            },
+        );
         // Upstream reads the termination message from the first mount at
         // `terminationMessagePath`: when that is a pod volume (the kubelet's
         // own bind was skipped), record it so status reads where the
@@ -7610,16 +7628,25 @@ impl<E: KubeletEnv> Worker<E> {
         devices: DeviceRunOptions,
     ) -> Result<ContainerConfig> {
         let pod = &self.pod;
+        let empty = PodVolumes::default();
+        let vols = self.st.volumes.as_ref().unwrap_or(&empty);
         // Service env is resolved together with the container env so it is
         // visible to `$(VAR)` expansion while explicit user env wins.
-        let env = resolve_env_with_service(pod, c, image, sources, &self.facts(), service)?;
+        let env = resolve_env_with_service_and_volumes(
+            pod,
+            c,
+            image,
+            sources,
+            &self.facts(),
+            service,
+            Some(vols),
+        )?;
         // Upstream: the device plugins' envs come first and the container's
         // win on a clash; command, args and `subPathExpr` see both.
         let env = crate::devices::with_plugin_env(devices.envs, env);
         let argv = container_argv(c, image, &env)?;
         let lookup = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
-        let empty = PodVolumes::default();
-        let vols = self.st.volumes.as_ref().unwrap_or(&empty);
+        let ro_vols = forced_read_only(pod);
         // F-287: `recursiveReadOnly: Enabled` only on a handler that binds
         // read-only mounts recursively (an unknown handler counts as none).
         let supports_rro = self.st.runtime_handler.as_deref().is_some_and(|h| {
@@ -7632,10 +7659,12 @@ impl<E: KubeletEnv> Worker<E> {
         let volumes = container_mounts(
             c,
             vols,
-            &forced_read_only(pod),
+            &ro_vols,
             pod.spec.host_users == Some(false),
             &|s| expand(s, &lookup),
         )?;
+        let mut all_devices = devices.devices;
+        all_devices.extend(crate::volumes::container_volume_devices(c, vols, &ro_vols)?);
         let mut mounts = crate::devices::with_plugin_mounts(&devices.mounts, volumes)?;
         if let Some((host_path, handle)) = &self.st.resolv_conf {
             if !mounts
@@ -7700,7 +7729,7 @@ impl<E: KubeletEnv> Worker<E> {
             },
             env,
             mounts,
-            devices: devices.devices,
+            devices: all_devices,
             security: {
                 let sec = security_config(pod, c, image)?;
                 self.check_apparmor(c, &sec.apparmor_profile)?;
@@ -8493,6 +8522,7 @@ impl<E: KubeletEnv> Worker<E> {
             decided_failed: (eff.decided
                 && find_spec(&self.pod, &c.name).is_some_and(|(_, init)| init))
                 || (eff.from_journal && !restart_pending && self.final_loss(c)),
+            user: self.st.container_users.get(&c.name).cloned(),
         }
     }
 

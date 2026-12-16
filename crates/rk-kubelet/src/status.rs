@@ -122,6 +122,8 @@ pub struct ContainerView {
     /// init decision or a lost run the worker will not restart. Its API
     /// lastState can still describe a different, earlier attempt.
     pub decided_failed: bool,
+    /// Effective Linux container user (`containerStatuses[].user`, KEP-3619).
+    pub user: Option<v1::ContainerUser>,
 }
 
 /// Inputs to [`compute_pod_status`].
@@ -893,6 +895,7 @@ fn container_status_inner(
         Some(c) => {
             st.restart_count = i32::try_from(c.attempt).unwrap_or(i32::MAX);
             st.container_id = format!("{CONTAINER_ID_PREFIX}{}", c.id);
+            st.user = v.user.clone().map(Box::new);
             match c.state {
                 ContainerRunState::Running => {
                     st.state = v1::ContainerState {
@@ -1667,11 +1670,13 @@ fn same_view(a: &ContainerView, b: &ContainerView) -> bool {
         supports_recursive_read_only,
         volume_mounts,
         decided_failed,
+        user,
     } = a;
     *sidecar == b.sidecar
         && *supports_recursive_read_only == b.supports_recursive_read_only
         && *volume_mounts == b.volume_mounts
         && *decided_failed == b.decided_failed
+        && *user == b.user
         && *started == b.started
         && *ready == b.ready
         && *restart_pending == b.restart_pending

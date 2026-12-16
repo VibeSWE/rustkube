@@ -786,6 +786,8 @@ struct ResolvedEndpoints {
 struct EndpointBuckets {
     primary_all: Vec<BackendEndpoint>,
     primary_local: Vec<BackendEndpoint>,
+    primary_node_hinted: Vec<BackendEndpoint>,
+    all_primary_have_node_hints: bool,
     primary_zone_hinted: Vec<BackendEndpoint>,
     all_primary_have_zone_hints: bool,
     terminating_all: Vec<BackendEndpoint>,
@@ -802,6 +804,8 @@ impl EndpointBuckets {
         Self {
             primary_all: Vec::new(),
             primary_local: Vec::new(),
+            primary_node_hinted: Vec::new(),
+            all_primary_have_node_hints: true,
             primary_zone_hinted: Vec::new(),
             all_primary_have_zone_hints: true,
             terminating_all: Vec::new(),
@@ -885,22 +889,32 @@ fn resolve_endpoints<'a>(
         BTreeSet::new()
     };
 
+    let has_node_name = !config.node_name.is_empty();
     let has_node_zone = config.node_zone.is_some();
-    let cluster: Arc<[BackendEndpoint]> =
-        take_policy_endpoints(TrafficPolicy::Cluster, has_node_zone, &mut buckets).into();
+    let cluster: Arc<[BackendEndpoint]> = take_policy_endpoints(
+        TrafficPolicy::Cluster,
+        has_node_name,
+        has_node_zone,
+        &mut buckets,
+    )
+    .into();
 
-    let local: Option<Arc<[BackendEndpoint]>> = if internal_policy == TrafficPolicy::Local
-        || external_policy == TrafficPolicy::Local
-    {
-        let local_vec = take_policy_endpoints(TrafficPolicy::Local, has_node_zone, &mut buckets);
-        if local_vec.as_slice() == &*cluster {
-            Some(Arc::clone(&cluster))
+    let local: Option<Arc<[BackendEndpoint]>> =
+        if internal_policy == TrafficPolicy::Local || external_policy == TrafficPolicy::Local {
+            let local_vec = take_policy_endpoints(
+                TrafficPolicy::Local,
+                has_node_name,
+                has_node_zone,
+                &mut buckets,
+            );
+            if local_vec.as_slice() == &*cluster {
+                Some(Arc::clone(&cluster))
+            } else {
+                Some(local_vec.into())
+            }
         } else {
-            Some(local_vec.into())
-        }
-    } else {
-        None
-    };
+            None
+        };
 
     let internal = match internal_policy {
         TrafficPolicy::Cluster => Arc::clone(&cluster),
@@ -976,6 +990,18 @@ fn classify_endpoint(
     let is_local =
         !config.node_name.is_empty() && ep.node_name.as_deref() == Some(config.node_name.as_str());
 
+    let (has_node_hints, matches_local_node) = match ep.hints.as_deref() {
+        Some(hints) if !hints.for_nodes.is_empty() => (
+            true,
+            !config.node_name.is_empty()
+                && hints
+                    .for_nodes
+                    .iter()
+                    .any(|fn_| fn_.name == config.node_name),
+        ),
+        _ => (false, false),
+    };
+
     let (has_zone_hints, matches_local_zone) =
         match (config.node_zone.as_deref(), ep.hints.as_deref()) {
             (Some(local_zone), Some(hints)) if !hints.for_zones.is_empty() => {
@@ -988,6 +1014,11 @@ fn classify_endpoint(
         buckets.primary_all.push(target);
         if is_local {
             buckets.primary_local.push(target);
+        }
+        if !has_node_hints {
+            buckets.all_primary_have_node_hints = false;
+        } else if matches_local_node {
+            buckets.primary_node_hinted.push(target);
         }
         if !has_zone_hints {
             buckets.all_primary_have_zone_hints = false;
@@ -1005,11 +1036,13 @@ fn classify_endpoint(
 /// Takes, sorts, and deduplicates the endpoint bucket selected by `policy`.
 ///
 /// `TrafficPolicy::Cluster` and `TrafficPolicy::Local` choose disjoint buckets
-/// (`primary_all`/`primary_zone_hinted`/`terminating_all` vs `primary_local`/`terminating_local`),
-/// so each needed policy moves its bucket out once and shares the resulting
-/// `Arc<[BackendEndpoint]>` across matching traffic classes.
+/// (`primary_all`/`primary_node_hinted`/`primary_zone_hinted`/`terminating_all`
+/// vs `primary_local`/`terminating_local`), so each needed policy moves its
+/// bucket out once and shares the resulting `Arc<[BackendEndpoint]>` across
+/// matching traffic classes.
 fn take_policy_endpoints(
     policy: TrafficPolicy,
+    has_node_name: bool,
     has_node_zone: bool,
     buckets: &mut EndpointBuckets,
 ) -> Vec<BackendEndpoint> {
@@ -1023,9 +1056,16 @@ fn take_policy_endpoints(
         }
         TrafficPolicy::Cluster => {
             if !buckets.primary_all.is_empty() {
-                // KEP-2433 safeguard: only apply Topology Aware Routing when every
-                // ready endpoint carries zone hints and at least one matches this zone.
-                if has_node_zone
+                // KEP-4444 `forNodes` (`PreferSameNode`) takes precedence over
+                // `forZones` (`PreferSameZone` / `PreferClose`), with each
+                // safeguard requiring every ready endpoint to carry hints and
+                // at least one local match.
+                if has_node_name
+                    && buckets.all_primary_have_node_hints
+                    && !buckets.primary_node_hinted.is_empty()
+                {
+                    core::mem::take(&mut buckets.primary_node_hinted)
+                } else if has_node_zone
                     && buckets.all_primary_have_zone_hints
                     && !buckets.primary_zone_hinted.is_empty()
                 {
@@ -1426,5 +1466,105 @@ pub(crate) fn rebuild_derived_tables(state: &mut ProxyState) {
 
         rule.collect_hairpin_v4(&mut state.hairpin_v4);
         rule.collect_hairpin_v6(&mut state.hairpin_v6);
+    }
+}
+
+#[cfg(test)]
+mod for_nodes_tests {
+    use super::*;
+    use rk_api_discovery::{EndpointConditions, EndpointHints, EndpointPort, ForNode, ForZone};
+
+    #[test]
+    fn endpoint_hints_for_nodes_takes_precedence_over_for_zones() {
+        let mut svc = Service::default();
+        svc.metadata.namespace = "ns".to_owned();
+        svc.metadata.name = "web".to_owned();
+        svc.spec.cluster_ip = "10.96.0.10".to_owned();
+        svc.spec.cluster_ips = vec!["10.96.0.10".to_owned()];
+        svc.spec.ports = vec![ServicePort {
+            name: "http".to_owned(),
+            protocol: "TCP".to_owned(),
+            port: 80,
+            ..ServicePort::default()
+        }];
+
+        let mk_ep = |ip: &str, node: &str, zone: &str| Endpoint {
+            addresses: Some(vec![ip.to_owned()]),
+            conditions: EndpointConditions {
+                ready: Some(true),
+                serving: Some(true),
+                terminating: Some(false),
+            },
+            node_name: Some(node.to_owned()),
+            zone: Some(zone.to_owned()),
+            hints: Some(Box::new(EndpointHints {
+                for_nodes: vec![ForNode {
+                    name: node.to_owned(),
+                }],
+                for_zones: vec![ForZone {
+                    name: zone.to_owned(),
+                }],
+            })),
+            ..Endpoint::default()
+        };
+
+        let mut slice = EndpointSlice::default();
+        slice.metadata.namespace = "ns".to_owned();
+        slice.metadata.name = "web-abc".to_owned();
+        slice.metadata.labels = Some(BTreeMap::from([(
+            "kubernetes.io/service-name".to_owned(),
+            "web".to_owned(),
+        )]));
+        slice.address_type = "IPv4".to_owned();
+        slice.ports = Some(vec![EndpointPort {
+            name: Some("http".to_owned()),
+            protocol: Some("TCP".to_owned()),
+            port: Some(8080),
+            app_protocol: None,
+        }]);
+        slice.endpoints = Some(vec![
+            mk_ep("10.0.0.1", "node-a", "zone-1"),
+            mk_ep("10.0.0.2", "node-b", "zone-1"),
+            mk_ep("10.0.0.3", "node-c", "zone-2"),
+        ]);
+
+        // On node-a (zone-1): forNodes selects only 10.0.0.1.
+        let cfg_a = ProxyConfig {
+            node_name: "node-a".to_owned(),
+            node_zone: Some("zone-1".to_owned()),
+            ..ProxyConfig::default()
+        };
+        let st_a = ProxyState::from_snapshot_refs(&cfg_a, [&svc], [&slice]);
+        let eps_a: Vec<IpAddr> = st_a
+            .services
+            .values()
+            .next()
+            .unwrap()
+            .internal_endpoints
+            .iter()
+            .map(|e| e.ip)
+            .collect();
+        assert_eq!(eps_a, vec![IpAddr::from([10, 0, 0, 1])]);
+
+        // On node-x (zone-1, no local node match): falls back to forZones (10.0.0.1, 10.0.0.2).
+        let cfg_x = ProxyConfig {
+            node_name: "node-x".to_owned(),
+            node_zone: Some("zone-1".to_owned()),
+            ..ProxyConfig::default()
+        };
+        let st_x = ProxyState::from_snapshot_refs(&cfg_x, [&svc], [&slice]);
+        let eps_x: Vec<IpAddr> = st_x
+            .services
+            .values()
+            .next()
+            .unwrap()
+            .internal_endpoints
+            .iter()
+            .map(|e| e.ip)
+            .collect();
+        assert_eq!(
+            eps_x,
+            vec![IpAddr::from([10, 0, 0, 1]), IpAddr::from([10, 0, 0, 2])]
+        );
     }
 }

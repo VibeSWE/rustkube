@@ -539,6 +539,109 @@ pub fn resolve_env_with_service(
     facts: &PodRuntimeFacts,
     service: &[(String, String)],
 ) -> Result<Vec<(String, String)>> {
+    resolve_env_with_service_and_volumes(pod, c, image, sources, facts, service, None)
+}
+
+/// Resolves an `env[].valueFrom.fileKeyRef` (KEP-3721 `EnvFiles`) entry from
+/// a mounted pod volume's `KEY=VALUE` file, confining `path` within the volume
+/// root and honoring `optional: true`.
+fn resolve_file_key_ref(
+    fkr: &v1::FileKeySelector,
+    vols: Option<&crate::volumes::PodVolumes>,
+) -> Result<Option<String>> {
+    let opt = fkr.optional.unwrap_or(false);
+    if fkr.path.is_empty()
+        || fkr.path.starts_with('/')
+        || fkr.path.contains('\0')
+        || fkr.path.split('/').any(|s| s == "..")
+    {
+        return Err(err(
+            ErrorKind::Config,
+            format!("fileKeyRef: invalid path {:?}", fkr.path),
+        ));
+    }
+    let Some(root) = vols.and_then(|v| v.paths.get(&fkr.volume_name)) else {
+        if opt {
+            return Ok(None);
+        }
+        return Err(err(
+            ErrorKind::Config,
+            format!("fileKeyRef: volume {:?} not found", fkr.volume_name),
+        ));
+    };
+    let full = root.join(&fkr.path);
+    let meta = match std::fs::symlink_metadata(&full) {
+        Ok(m) => m,
+        Err(_) if opt => return Ok(None),
+        Err(e) => {
+            return Err(err(
+                ErrorKind::Config,
+                format!("fileKeyRef {:?}/{:?}: {e}", fkr.volume_name, fkr.path),
+            ));
+        }
+    };
+    if !meta.file_type().is_file() || meta.len() > MAX_ETC_IDENTITY_BYTES {
+        return Err(err(
+            ErrorKind::Config,
+            format!(
+                "fileKeyRef {:?}/{:?}: not a readable regular file",
+                fkr.volume_name, fkr.path
+            ),
+        ));
+    }
+    let text = std::fs::read_to_string(&full).map_err(|e| {
+        err(
+            ErrorKind::Config,
+            format!("fileKeyRef {:?}/{:?}: {e}", fkr.volume_name, fkr.path),
+        )
+    })?;
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r').trim_start();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        if k.trim() == fkr.key {
+            let trimmed = v.trim();
+            let val = if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+                || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
+            {
+                &trimmed[1..trimmed.len() - 1]
+            } else {
+                trimmed
+            };
+            return Ok(Some(val.to_owned()));
+        }
+    }
+    if opt {
+        Ok(None)
+    } else {
+        Err(err(
+            ErrorKind::Config,
+            format!(
+                "couldn't find key {} in file {:?} of volume {:?}",
+                fkr.key, fkr.path, fkr.volume_name
+            ),
+        ))
+    }
+}
+
+/// [`resolve_env_with_service`] with optional pod volume roots for
+/// `env[].valueFrom.fileKeyRef` (KEP-3721).
+///
+/// # Errors
+/// As [`resolve_env`].
+pub fn resolve_env_with_service_and_volumes(
+    pod: &v1::Pod,
+    c: &v1::Container,
+    image: &ImageRef,
+    sources: &VolumeSources,
+    facts: &PodRuntimeFacts,
+    service: &[(String, String)],
+    vols: Option<&crate::volumes::PodVolumes>,
+) -> Result<Vec<(String, String)>> {
     let ns = pod.metadata.namespace.as_str();
     let mut out: Vec<(String, String)> = Vec::new();
     for kv in &image.env {
@@ -596,6 +699,8 @@ pub fn resolve_env_with_service(
                         return Err(err(ErrorKind::Config, format!("secret {name:?} not found")));
                     }
                 }
+            } else if let Some(fkr) = &vf.file_key_ref {
+                resolve_file_key_ref(fkr, vols)?
             } else {
                 return Err(err(
                     ErrorKind::Config,
@@ -2119,6 +2224,99 @@ mod tests {
             ..v1::Lifecycle::default()
         }));
         assert_eq!(resolve_stop_signal(&c, &img), Some(10));
+    }
+
+    #[test]
+    fn supplemental_groups_policy_merge_vs_strict_and_file_key_ref() {
+        let dir =
+            std::env::temp_dir().join(format!("rk-kubelet-wave3a-test-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        let layer = dir.join("layer");
+        let vol_dir = dir.join("vol");
+        std::fs::create_dir_all(layer.join("etc")).unwrap();
+        std::fs::create_dir_all(&vol_dir).unwrap();
+        std::fs::write(layer.join("etc/passwd"), "app:x:1000:1000::/:/bin/sh\n").unwrap();
+        std::fs::write(
+            layer.join("etc/group"),
+            "app:x:1000:\nextra:x:5000:app\nwheel:x:10:root,app\n",
+        )
+        .unwrap();
+        std::fs::write(
+            vol_dir.join("config.env"),
+            "# comment\nFOO=bar\nQUOTED=\"baz\"\n",
+        )
+        .unwrap();
+
+        let mut img = image_with_user("1000:1000");
+        img.layers = vec![layer];
+
+        let mut pod = v1::Pod::default();
+        pod.spec.security_context = Some(Box::new(v1::PodSecurityContext {
+            supplemental_groups: Some(vec![2000]),
+            ..v1::PodSecurityContext::default()
+        }));
+        let mut c = v1::Container {
+            name: "app".to_owned(),
+            ..v1::Container::default()
+        };
+        // Default / Merge includes /etc/group entries (5000, 10) alongside 2000.
+        let merged = security_config(&pod, &c, &img).unwrap();
+        assert!(merged.groups.contains(&2000));
+        assert!(merged.groups.contains(&5000));
+        assert!(merged.groups.contains(&10));
+
+        // Strict keeps only explicit pod supplementalGroups (2000).
+        pod.spec
+            .security_context
+            .as_deref_mut()
+            .unwrap()
+            .supplemental_groups_policy = Some("Strict".to_owned());
+        let strict = security_config(&pod, &c, &img).unwrap();
+        assert_eq!(strict.groups, vec![2000]);
+
+        // fileKeyRef resolves keys from mounted volume files and respects optional.
+        c.env = vec![
+            v1::EnvVar {
+                name: "FROM_FILE".to_owned(),
+                value_from: Some(Box::new(v1::EnvVarSource {
+                    file_key_ref: Some(Box::new(v1::FileKeySelector {
+                        volume_name: "cfg".to_owned(),
+                        path: "config.env".to_owned(),
+                        key: "QUOTED".to_owned(),
+                        optional: None,
+                    })),
+                    ..v1::EnvVarSource::default()
+                })),
+                ..v1::EnvVar::default()
+            },
+            v1::EnvVar {
+                name: "MISSING_OPT".to_owned(),
+                value_from: Some(Box::new(v1::EnvVarSource {
+                    file_key_ref: Some(Box::new(v1::FileKeySelector {
+                        volume_name: "cfg".to_owned(),
+                        path: "config.env".to_owned(),
+                        key: "NOPE".to_owned(),
+                        optional: Some(true),
+                    })),
+                    ..v1::EnvVarSource::default()
+                })),
+                ..v1::EnvVar::default()
+            },
+        ];
+        let mut vols = crate::volumes::PodVolumes::default();
+        vols.paths.insert("cfg".to_owned(), vol_dir);
+        let env = resolve_env_with_service_and_volumes(
+            &pod,
+            &c,
+            &img,
+            &VolumeSources::default(),
+            &PodRuntimeFacts::default(),
+            &[],
+            Some(&vols),
+        )
+        .unwrap();
+        assert_eq!(env, vec![("FROM_FILE".to_owned(), "baz".to_owned())]);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     #[test]

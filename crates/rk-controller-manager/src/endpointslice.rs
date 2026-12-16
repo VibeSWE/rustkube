@@ -14,7 +14,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rk_api_core::{Node, ObjectReference, Pod, Service, ServicePort};
-use rk_api_discovery::{Endpoint, EndpointConditions, EndpointPort, EndpointSlice};
+use rk_api_discovery::{
+    Endpoint, EndpointConditions, EndpointHints, EndpointPort, EndpointSlice, ForNode, ForZone,
+};
 use rk_client_api::{CreateOptions, ListOptions, NamespaceScope, RkClient};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
@@ -191,6 +193,7 @@ pub fn pod_to_endpoint(
         .filter(|z| !z.is_empty());
     let hostname = (!pod.spec.hostname.is_empty() && pod.spec.subdomain == svc.metadata.name)
         .then(|| pod.spec.hostname.clone());
+    let hints = endpoint_hints(svc, pod, zone);
     Endpoint {
         addresses: Some(pod_addresses(pod, address_type)),
         conditions: EndpointConditions {
@@ -209,7 +212,59 @@ pub fn pod_to_endpoint(
         deprecated_topology: None,
         node_name: (!pod.spec.node_name.is_empty()).then(|| pod.spec.node_name.clone()),
         zone: zone.map(str::to_owned),
-        hints: None,
+        hints,
+    }
+}
+
+/// Computes `EndpointHints` from `Service.spec.trafficDistribution` (KEP-4444 /
+/// KEP-3015: `PreferSameNode`, `PreferSameZone`, `PreferClose`) or the legacy
+/// `service.kubernetes.io/topology-mode: Auto` annotation.
+fn endpoint_hints(svc: &Service, pod: &Pod, zone: Option<&str>) -> Option<Box<EndpointHints>> {
+    let dist = svc.spec.traffic_distribution.as_deref();
+    let legacy_auto = dist.is_none()
+        && svc
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| {
+                a.get("service.kubernetes.io/topology-mode")
+                    .or_else(|| a.get("service.kubernetes.io/topology-aware-hints"))
+            })
+            .is_some_and(|v| v.eq_ignore_ascii_case("Auto"));
+    match dist {
+        Some("PreferSameNode") => {
+            let for_nodes = if pod.spec.node_name.is_empty() {
+                Vec::new()
+            } else {
+                vec![ForNode {
+                    name: pod.spec.node_name.clone(),
+                }]
+            };
+            let for_zones = zone
+                .map(|z| vec![ForZone { name: z.to_owned() }])
+                .unwrap_or_default();
+            if for_nodes.is_empty() && for_zones.is_empty() {
+                None
+            } else {
+                Some(Box::new(EndpointHints {
+                    for_zones,
+                    for_nodes,
+                }))
+            }
+        }
+        Some("PreferSameZone" | "PreferClose") => zone.map(|z| {
+            Box::new(EndpointHints {
+                for_zones: vec![ForZone { name: z.to_owned() }],
+                for_nodes: Vec::new(),
+            })
+        }),
+        _ if legacy_auto => zone.map(|z| {
+            Box::new(EndpointHints {
+                for_zones: vec![ForZone { name: z.to_owned() }],
+                for_nodes: Vec::new(),
+            })
+        }),
+        _ => None,
     }
 }
 
@@ -1339,5 +1394,36 @@ mod tests {
         let out = desired_slices(&s, &[], &none, 100);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].address_type, "IPv4");
+    }
+
+    #[test]
+    fn traffic_distribution_populates_for_nodes_and_for_zones_hints() {
+        let mut s = svc(&[("app", "web")]);
+        s.spec.traffic_distribution = Some("PreferSameNode".to_owned());
+        let mut p = Pod::default();
+        p.metadata.name = "web-0".to_owned();
+        p.metadata.namespace = "ns".to_owned();
+        p.spec.node_name = "node-a".to_owned();
+        p.status.pod_ip = "10.0.0.2".to_owned();
+        let mut n = Node::default();
+        n.metadata.name = "node-a".to_owned();
+        n.metadata.labels = Some(BTreeMap::from([(
+            ZONE_LABEL.to_owned(),
+            "zone-1".to_owned(),
+        )]));
+
+        let ep = pod_to_endpoint(&p, &s, Some(&n), "IPv4");
+        let hints = ep.hints.as_deref().expect("PreferSameNode hints");
+        assert_eq!(hints.for_nodes.len(), 1);
+        assert_eq!(hints.for_nodes[0].name, "node-a");
+        assert_eq!(hints.for_zones.len(), 1);
+        assert_eq!(hints.for_zones[0].name, "zone-1");
+
+        s.spec.traffic_distribution = Some("PreferSameZone".to_owned());
+        let ep_z = pod_to_endpoint(&p, &s, Some(&n), "IPv4");
+        let hints_z = ep_z.hints.as_deref().expect("PreferSameZone hints");
+        assert!(hints_z.for_nodes.is_empty());
+        assert_eq!(hints_z.for_zones.len(), 1);
+        assert_eq!(hints_z.for_zones[0].name, "zone-1");
     }
 }

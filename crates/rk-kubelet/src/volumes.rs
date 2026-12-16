@@ -4587,6 +4587,41 @@ pub fn container_mounts(
         .collect()
 }
 
+/// Resolves `container.volumeDevices` (`volumeMode: Block`) into runtime
+/// [`crate::runtime::DeviceMapping`]s backed by published pod volume paths.
+///
+/// # Errors
+/// [`ErrorKind::Config`] for unknown volumes or non-absolute `devicePath`.
+pub fn container_volume_devices(
+    c: &v1::Container,
+    vols: &PodVolumes,
+    read_only: &BTreeSet<String>,
+) -> Result<Vec<crate::runtime::DeviceMapping>> {
+    c.volume_devices
+        .iter()
+        .map(|vd| {
+            let host = vols.paths.get(&vd.name).ok_or_else(|| {
+                err(
+                    ErrorKind::Config,
+                    format!("volumeDevice {:?}: volume not found", vd.name),
+                )
+            })?;
+            if !vd.device_path.starts_with('/') {
+                return Err(err(
+                    ErrorKind::Config,
+                    format!("devicePath {:?} must be absolute", vd.device_path),
+                ));
+            }
+            let effective_ro = read_only.contains(&vd.name) || vols.read_only.contains(&vd.name);
+            Ok(crate::runtime::DeviceMapping {
+                host_path: host.to_string_lossy().into_owned(),
+                container_path: vd.device_path.clone(),
+                permissions: if effective_ro { "r" } else { "rwm" }.to_owned(),
+            })
+        })
+        .collect()
+}
+
 /// Lock stripes of [`HostVolumeManager`] (setup / teardown of one pod UID
 /// are serialised; different pods almost never contend).
 pub const VOLUME_LOCK_STRIPES: usize = 64;
