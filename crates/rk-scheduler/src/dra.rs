@@ -3534,6 +3534,7 @@ pub(crate) async fn end_expected_node<C: RkClient>(
         Some(m) => pod_status_patch_with_nomination(
             &meta.uid,
             &meta.resource_version,
+            meta.generation,
             REASON_SCHEDULER_ERROR,
             m,
             Some(""),

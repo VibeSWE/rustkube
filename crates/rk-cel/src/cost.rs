@@ -9,7 +9,7 @@ use crate::ast::{
     BinaryOp, CompKind, CompKind2, Expr, ExprArena, ExprId, SELECT_OPTIONAL, SELECT_TEST_ONLY,
     TwoVarComp,
 };
-use crate::error::{CelError, err_cost_budget, err_depth_limit};
+use crate::error::{CelError, err_call_cost_limit, err_cost_budget, err_depth_limit};
 use crate::regex_nfa::{MAX_CAPTURE_GROUPS, MAX_REGEX_BYTES, MAX_REGEX_STATES, NfaRegex};
 use crate::schema::{CelListType, CelType, ListSchema, ObjectSchema, UNBOUNDED};
 use crate::stdlib::MAX_FLATTEN_DEPTH;
@@ -105,7 +105,7 @@ impl CostTracker {
     pub(crate) fn charge(&mut self, units: u64) -> Result<(), CelError> {
         self.used = self.used.saturating_add(units);
         if self.used > self.budget {
-            return Err(err_cost_budget(self.used, self.budget));
+            return Err(err_call_cost_limit(self.used, self.budget));
         }
         Ok(())
     }

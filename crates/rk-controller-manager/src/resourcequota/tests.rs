@@ -21,8 +21,7 @@
 //!
 //! Not ported: `TestAddQuota` (the two-queue prioritisation is not
 //! reproduced), `TestDiscoverySync` / the quota monitor tests (no monitor),
-//! the `Constraints` tests (admission-side validation) and the DRA
-//! `resource_claims_test.go`.
+//! the `Constraints` tests (admission-side validation).
 
 #![allow(clippy::too_many_lines)]
 
@@ -115,6 +114,7 @@ struct Fake {
     pods: Option<Vec<Pod>>,
     services: Option<Vec<Service>>,
     claims: Option<Vec<PersistentVolumeClaim>>,
+    resource_claims: Option<Vec<rk_api_resource::ResourceClaim>>,
     counts: BTreeMap<(&'static str, &'static str), i64>,
 }
 
@@ -135,6 +135,13 @@ impl UsageSource for Fake {
 
     async fn claims(&self, _ns: &str) -> Result<Vec<Arc<Kube<PersistentVolumeClaim>>>, String> {
         wrap(self.claims.as_ref())
+    }
+
+    async fn resource_claims(
+        &self,
+        _ns: &str,
+    ) -> Result<Vec<Arc<Kube<rk_api_resource::ResourceClaim>>>, String> {
+        wrap(self.resource_claims.as_ref())
     }
 
     async fn count(&self, group: &str, resource: &str, _ns: &str) -> Result<Option<i64>, String> {
@@ -429,6 +436,83 @@ async fn object_counts_aliases_unknown_resources_and_scopes() {
         ("pods", "1"),
         ("count/services", "1")
     ])));
+}
+
+/// DRA `ResourceClaim` quota evaluator: object count and per-device-class
+/// device requests (upstream `pkg/quota/v1/evaluator/core/resource_claims.go`).
+#[tokio::test]
+async fn resource_claim_object_count_and_device_class_usage() {
+    use rk_api_resource::{DeviceClaim, DeviceRequest, ExactDeviceRequest, ResourceClaimSpec};
+
+    let mut claim = rk_api_resource::ResourceClaim::default();
+    claim.metadata.name = "claim".to_owned();
+    claim.metadata.namespace = "ns".to_owned();
+    claim.spec = ResourceClaimSpec {
+        devices: DeviceClaim {
+            requests: Some(vec![
+                DeviceRequest {
+                    name: "req-0".to_owned(),
+                    exactly: Some(Box::new(ExactDeviceRequest {
+                        device_class_name: "gold".to_owned(),
+                        allocation_mode: "ExactCount".to_owned(),
+                        count: 2,
+                        ..ExactDeviceRequest::default()
+                    })),
+                    first_available: Vec::new(),
+                },
+                DeviceRequest {
+                    name: "req-1".to_owned(),
+                    exactly: None,
+                    first_available: vec![
+                        rk_api_resource::DeviceSubRequest {
+                            name: "sub-0".to_owned(),
+                            device_class_name: "gold".to_owned(),
+                            allocation_mode: "ExactCount".to_owned(),
+                            count: 1,
+                            ..rk_api_resource::DeviceSubRequest::default()
+                        },
+                        rk_api_resource::DeviceSubRequest {
+                            name: "sub-1".to_owned(),
+                            device_class_name: "gold".to_owned(),
+                            allocation_mode: "All".to_owned(),
+                            ..rk_api_resource::DeviceSubRequest::default()
+                        },
+                    ],
+                },
+            ]),
+            ..DeviceClaim::default()
+        },
+    };
+
+    let source = Fake {
+        resource_claims: Some(vec![claim]),
+        ..Fake::default()
+    };
+    let hard = [
+        ("count/resourceclaims.resource.k8s.io", "5"),
+        ("gold.deviceclass.resource.k8s.io/devices", "10"),
+        ("silver.deviceclass.resource.k8s.io/devices", "10"),
+    ];
+    let out = sync_resource_quota(&source, &quota(&hard), NOW).await;
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(
+        strings(out.update.unwrap().status.used.as_ref().unwrap()),
+        strings(&list(&[
+            ("count/resourceclaims.resource.k8s.io", "1"),
+            // exactly(2) + firstAvailable max(1, All=32) = 34
+            ("gold.deviceclass.resource.k8s.io/devices", "34"),
+            ("silver.deviceclass.resource.k8s.io/devices", "0"),
+        ]))
+    );
+    assert!(
+        evaluator::resource_claim_matching_resources(
+            &hard
+                .iter()
+                .map(|(n, _)| (*n).to_owned())
+                .collect::<Vec<_>>()
+        )
+        .contains(&"count/resourceclaims.resource.k8s.io".to_owned())
+    );
 }
 
 fn service(type_: &str, ports: &[(i32, i32)], allocate: Option<bool>) -> Service {

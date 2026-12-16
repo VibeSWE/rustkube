@@ -965,6 +965,48 @@ fn pod_ephemeral_storage_request(p: &v1::Pod) -> i64 {
     app_sum.saturating_add(sidecar_sum).max(max_init)
 }
 
+/// Pod ephemeral-storage limit: upstream `resourcehelper.PodLimits`
+/// (`AggregateContainerLimits`): app containers plus restartable sidecars,
+/// maxed against each regular init container and its preceding sidecars.
+fn pod_ephemeral_storage_limit(p: &v1::Pod) -> Option<i64> {
+    let get = |r: &v1::ResourceRequirements| {
+        r.limits
+            .as_ref()
+            .and_then(|m| m.get("ephemeral-storage"))
+            .and_then(Quantity::as_bytes_i64)
+    };
+    let add = |dst: &mut Option<i64>, v: Option<i64>| {
+        if let Some(v) = v {
+            *dst = Some(dst.unwrap_or(0).saturating_add(v));
+        }
+    };
+    let max = |dst: &mut Option<i64>, v: Option<i64>| {
+        if let Some(v) = v {
+            *dst = Some(dst.map_or(v, |cur| cur.max(v)));
+        }
+    };
+    let mut total = None;
+    for c in p.spec.containers.iter().flatten() {
+        add(&mut total, get(&c.resources));
+    }
+    let mut sidecars = None;
+    let mut inits = None;
+    for c in &p.spec.init_containers {
+        let own = get(&c.resources);
+        if crate::status::is_sidecar(c) {
+            add(&mut total, own);
+            add(&mut sidecars, own);
+            max(&mut inits, sidecars);
+        } else {
+            let mut tmp = own;
+            add(&mut tmp, sidecars);
+            max(&mut inits, tmp);
+        }
+    }
+    max(&mut total, inits);
+    total
+}
+
 /// Upstream `rankDiskPressureFunc`: `orderedBy(exceedDiskRequests, priority,
 /// disk)`; `inodes` ranks by inode usage (no request to compare with).
 /// Missing disk/inode samples are treated as absent (never substituted with
@@ -1275,6 +1317,55 @@ impl EvictionManager {
     pub fn thresholds_resolved_after_reclaim(&self, fresh: &Summary) -> bool {
         let all: Vec<usize> = (0..self.config.thresholds.len()).collect();
         self.met(&all, fresh, true).is_empty()
+    }
+
+    /// Upstream `localStorageEviction`: checks each active pod's local
+    /// ephemeral-storage limit (sum of container limits) against its observed
+    /// disk usage and returns an immediate-grace eviction request for the
+    /// first non-critical pod exceeding it. EmptyDir `sizeLimit` and
+    /// per-container limits use the same pod usage sample and are covered by
+    /// the pod-total limit for single-container pods; the pod limit check runs
+    /// independently of node-pressure thresholds.
+    #[must_use]
+    pub fn select_local_storage_victim<P>(
+        &self,
+        s: &Summary,
+        active: &[P],
+    ) -> Option<EvictionRequest>
+    where
+        P: AsPod,
+    {
+        for p in active {
+            let pod = p.pod();
+            if is_critical_pod_with_source(pod, p.source()) {
+                continue;
+            }
+            let Some(limit) = pod_ephemeral_storage_limit(pod) else {
+                continue;
+            };
+            let Some(u) = s.pods.get(&pod_key(pod)) else {
+                continue;
+            };
+            let Some(used) = u.disk_bytes else {
+                continue;
+            };
+            let used = i64::try_from(used).unwrap_or(i64::MAX);
+            if used > limit {
+                let message = format!(
+                    "Pod ephemeral local storage usage exceeds the total limit of containers {}. ",
+                    format_quantity(Signal::NodeFsAvailable, limit)
+                );
+                let req = EvictionRequest {
+                    uid: pod.metadata.uid.clone(),
+                    message,
+                    grace: IMMEDIATE_GRACE,
+                    signal: Signal::NodeFsAvailable,
+                };
+                self.lock().requests.insert(req.uid.clone(), req.clone());
+                return Some(req);
+            }
+        }
+        None
     }
 
     /// Phase 3 of [`Self::synchronize`]: ranks `active` pods for `t.signal`,
@@ -1904,6 +1995,45 @@ mod tests {
         assert_eq!(m.synchronize(at(320 + 301), &summary(3 * GI), &pods), None);
         assert!(m.conditions().is_empty());
         assert!(m.admit(&best_effort).is_ok());
+    }
+
+    /// Upstream `localStorageEviction` pod ephemeral-storage limit: exceeding
+    /// the summed container limit evicts immediately even with no node
+    /// pressure threshold met.
+    #[test]
+    fn ephemeral_storage_limit_evicts_without_node_pressure() {
+        let m = manager("memory.available<1Gi", "", "", "");
+        let mut p = (*pod("disk-hog", 0, "", "")).clone();
+        p.spec.containers.as_mut().unwrap()[0].resources = v1::ResourceRequirements {
+            limits: Some(BTreeMap::from([("ephemeral-storage".to_owned(), q("5Mi"))])),
+            ..v1::ResourceRequirements::default()
+        };
+        let p = Arc::new(p);
+        let pods = vec![p.clone()];
+        let mut s = mem_summary(3 * GI);
+        s.pods.insert(
+            pod_key(&p),
+            PodUsage {
+                disk_bytes: Some(6 * 1024 * 1024),
+                ..PodUsage::default()
+            },
+        );
+        assert_eq!(m.synchronize(UNIX_EPOCH, &s, &pods), None, "no pressure");
+        let req = m
+            .select_local_storage_victim(&s, &pods)
+            .expect("ephemeral-storage limit exceeded");
+        assert_eq!(req.uid, "uid-disk-hog");
+        assert_eq!(req.grace, IMMEDIATE_GRACE);
+        assert!(
+            req.message.contains("5Mi") && req.message.contains("ephemeral local storage"),
+            "{}",
+            req.message
+        );
+        assert_eq!(m.take_request(&req.uid), Some(req));
+
+        // Below the limit no request is produced.
+        s.pods.get_mut(&pod_key(&p)).unwrap().disk_bytes = Some(4 * 1024 * 1024);
+        assert!(m.select_local_storage_victim(&s, &pods).is_none());
     }
 
     /// Upstream `TestMinReclaim`: after an eviction the threshold stays

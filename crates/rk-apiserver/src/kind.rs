@@ -913,12 +913,13 @@ api_kind!(Pod, rk_api_core::PodList, PODS {
     }
 
     fn prepare_for_create(&mut self) {
+        rk_api_core::defaults::drop_disabled_pod_spec_fields(&mut self.spec, None);
+        rk_api_core::defaults::default_pod_level_resources(self);
         self.status = rk_api_core::PodStatus {
             phase: "Pending".to_owned(),
             qos_class: pod_qos(&self.spec).to_owned(),
             ..rk_api_core::PodStatus::default()
         };
-        rk_api_core::defaults::drop_disabled_pod_spec_fields(&mut self.spec, None);
         if !self.spec.scheduling_gates.is_empty() {
             self.status.conditions.push(rk_api_core::PodCondition {
                 type_: "PodScheduled".to_owned(),
@@ -956,6 +957,13 @@ api_kind!(Pod, rk_api_core::PodList, PODS {
 
     fn prepare_for_update(&mut self, old: &Self) {
         self.status.clone_from(&old.status);
+        // `PodLevelResourcesFixDefaulting`: keep existing pod-level resources
+        // for clients that completely drop `spec.resources` on update, then
+        // re-run defaulting so any previously unmanaged resource is complete.
+        if self.spec.resources.is_none() && old.spec.resources.is_some() {
+            self.spec.resources.clone_from(&old.spec.resources);
+        }
+        rk_api_core::defaults::default_pod_level_resources(self);
         rk_api_core::defaults::drop_disabled_pod_spec_fields(&mut self.spec, Some(&old.spec));
     }
 
@@ -3921,6 +3929,26 @@ api_kind!(ServiceCIDR, rk_api_networking::ServiceCIDRList, SERVICECIDRS {
 
     fn validate_status_update(&self, old: &Self) -> ErrorList {
         rk_api_networking::validation::validate_service_cidr_status_update(self, old)
+    }
+
+    /// Mirrors the `service-cidr-controller`'s immediate Ready publication:
+    /// every newly created non-deleting ServiceCIDR is usable by the Service
+    /// allocator and reported `Ready=True` (upstream
+    /// `pkg/controller/servicecidrs/servicecidrs_controller.go`).
+    fn stamp_create_time(&mut self, now: rk_api_meta::Time) {
+        let message = if self.metadata.name == "kubernetes" {
+            "Kubernetes default Service CIDR is ready"
+        } else {
+            "Kubernetes Service CIDR is ready"
+        };
+        self.status.conditions = vec![rk_api_meta::Condition {
+            type_: "Ready".to_owned(),
+            status: "True".to_owned(),
+            observed_generation: 0,
+            last_transition_time: now,
+            reason: String::new(),
+            message: message.to_owned(),
+        }];
     }
 });
 

@@ -485,6 +485,9 @@ class Rendering(unittest.TestCase):
         self.assertEqual(iso.node_port_range, "29000-29999")
         _, conf = parse(args("plan", "--cni-profile", "conformance", "--server-ip", "192.0.2.11", "--agent-ip", "192.0.2.12"))
         self.assertEqual(conf.node_port_range, "30000-32767")
+        # Upstream e2e probes the canonical kubelet port 10250 on each node IP.
+        self.assertEqual(conf.kubelet_port, 10250)
+        self.assertEqual(conf.agent_kubelet_port, 10250)
         self.assertEqual(t.plan_violations(conf), [])
         self.assertIn("--service-node-port-range", (sa := t.server_argv(conf)))
         self.assertEqual(sa[sa.index("--service-node-port-range") + 1], "30000-32767")

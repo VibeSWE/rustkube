@@ -29,7 +29,6 @@
 //!   quota tracking one is recalculated every [`UNCACHED_RESYNC_PERIOD`].
 //! * One work queue: upstream's second `missingUsageQueue` only prioritises
 //!   quotas without a status.
-//! * DRA `ResourceClaim` quota (`resource_claims.go`) is not evaluated.
 
 pub mod evaluator;
 
@@ -42,6 +41,7 @@ use rk_api_core::{
     ConfigMap, PersistentVolumeClaim, Pod, ReplicationController, ResourceQuota,
     ResourceQuotaStatus, Secret, Service,
 };
+use rk_api_resource::ResourceClaim;
 use rk_client_api::{
     CollectionRef, GroupVersionResource, ListOptions, NamespaceScope, RequestContext,
     ResourceObject, RkClient,
@@ -54,7 +54,8 @@ use rk_informer::{InformerEvent, Lister, ObjectKey, SharedIndexInformer};
 
 use self::evaluator::{
     ResourceList, claim_matches_scope, claim_matching_resources, claim_usage, count,
-    counted_resource, mask, pod_matches_scope, pod_matching_resources, pod_usage, scope_selectors,
+    counted_resource, mask, pod_matches_scope, pod_matching_resources, pod_usage,
+    resource_claim_matching_resources, resource_claim_usage, scope_selectors,
     service_matching_resources, service_usage, usage_stats,
 };
 use crate::registry::ResourceRegistry;
@@ -111,6 +112,12 @@ pub trait UsageSource: Send + Sync {
         &self,
         namespace: &str,
     ) -> impl Future<Output = Result<Vec<Arc<Kube<PersistentVolumeClaim>>>, String>> + Send;
+
+    /// DRA `ResourceClaim`s of `namespace`.
+    fn resource_claims(
+        &self,
+        namespace: &str,
+    ) -> impl Future<Output = Result<Vec<Arc<Kube<ResourceClaim>>>, String>> + Send;
 
     /// Number of `resource.group` objects in `namespace`; `Ok(None)` when
     /// the resource is not a known namespaced resource (upstream: no
@@ -195,6 +202,22 @@ pub async fn calculate_usage<U: UsageSource>(
                     items.iter().map(|c| &c.0),
                     claim_matches_scope,
                     claim_usage,
+                ));
+                matched.extend(names);
+            }
+            Err(e) => errors.push(list_error(&e)),
+        }
+    }
+    let names = resource_claim_matching_resources(&hard_names);
+    if !names.is_empty() {
+        match source.resource_claims(namespace).await {
+            Ok(items) => {
+                usage.extend(usage_stats(
+                    &names,
+                    &[],
+                    items.iter().map(|c| &c.0),
+                    no_scope,
+                    resource_claim_usage,
                 ));
                 matched.extend(names);
             }
@@ -288,6 +311,8 @@ pub struct QuotaInformers {
     pub services: SharedIndexInformer<Kube<Service>>,
     /// PersistentVolumeClaims.
     pub claims: SharedIndexInformer<Kube<PersistentVolumeClaim>>,
+    /// DRA `ResourceClaim`s.
+    pub resource_claims: SharedIndexInformer<Kube<ResourceClaim>>,
     /// ConfigMaps (shared).
     pub config_maps: SharedIndexInformer<Kube<ConfigMap>>,
     /// Secrets (shared).
@@ -377,6 +402,7 @@ struct CachedSource<C> {
     pods: CachedInformer<Kube<Pod>>,
     services: CachedInformer<Kube<Service>>,
     claims: CachedInformer<Kube<PersistentVolumeClaim>>,
+    resource_claims: CachedInformer<Kube<ResourceClaim>>,
     config_maps: CachedInformer<Kube<ConfigMap>>,
     secrets: CachedInformer<Kube<Secret>>,
     replication_controllers: CachedInformer<Kube<ReplicationController>>,
@@ -430,6 +456,22 @@ impl<C: RkClient + Clone + 'static> UsageSource for SyncSource<'_, C> {
             return Ok(self.cached.claims.lister.list_namespace(namespace));
         }
         live_list_typed::<_, PersistentVolumeClaim>(
+            &self.cached.client,
+            &self.cached.request,
+            namespace,
+            self.min_rv,
+        )
+        .await
+    }
+
+    async fn resource_claims(
+        &self,
+        namespace: &str,
+    ) -> Result<Vec<Arc<Kube<ResourceClaim>>>, String> {
+        if self.cached.resource_claims.synced_at_least(self.min_rv) {
+            return Ok(self.cached.resource_claims.lister.list_namespace(namespace));
+        }
+        live_list_typed::<_, ResourceClaim>(
             &self.cached.client,
             &self.cached.request,
             namespace,
@@ -569,6 +611,7 @@ where
             pods: CachedInformer::new(&inf.pods),
             services: CachedInformer::new(&inf.services),
             claims: CachedInformer::new(&inf.claims),
+            resource_claims: CachedInformer::new(&inf.resource_claims),
             config_maps: CachedInformer::new(&inf.config_maps),
             secrets: CachedInformer::new(&inf.secrets),
             replication_controllers: CachedInformer::new(&inf.replication_controllers),
@@ -683,6 +726,26 @@ where
                 }
                 replenish(&q, &ev.object().metadata.namespace, |names| {
                     !claim_matching_resources(names).is_empty()
+                })
+            },
+        );
+
+        let q = quotas.clone();
+        ctrl.watch_informer_many(
+            &inf.resource_claims,
+            move |ev: &InformerEvent<Kube<ResourceClaim>>| {
+                let changed = match ev {
+                    InformerEvent::Added(_) | InformerEvent::Deleted(_) => true,
+                    InformerEvent::Modified { old, new } => {
+                        resource_claim_usage(&old.0) != resource_claim_usage(&new.0)
+                    }
+                    InformerEvent::Resync(_) => false,
+                };
+                if !changed {
+                    return Vec::new();
+                }
+                replenish(&q, &ev.object().metadata.namespace, |names| {
+                    !resource_claim_matching_resources(names).is_empty()
                 })
             },
         );

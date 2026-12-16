@@ -149,7 +149,6 @@ fn host_path_types() {
         ("/dev/null".to_owned(), HostPathType::BlockDevice),
         (p("dir"), HostPathType::CharDevice),
         (p("missing"), HostPathType::Directory),
-        (p("missing"), HostPathType::Unset),
         ("relative/path".to_owned(), HostPathType::Unset),
         (format!("{}/../etc", p("dir")), HostPathType::Unset),
     ] {
@@ -160,6 +159,16 @@ fn host_path_types() {
     }
 
     let created = prepare_host_path(&p("new/a/b"), HostPathType::DirectoryOrCreate).unwrap();
+    assert!(created.file_type() == rk_mount::rustix::fs::FileType::Directory);
+    // Untyped missing hostPath native runtime parity: containerd's CRI
+    // `WithMounts` creates a missing bind source directory (0755), and the
+    // kubelet hostPath plugin performs no existence check for `Unset`.
+    let untyped = prepare_host_path(&p("untyped/new"), HostPathType::Unset).unwrap();
+    assert_eq!(
+        untyped.file_type(),
+        rk_mount::rustix::fs::FileType::Directory
+    );
+    assert!(std::path::Path::new(&p("untyped/new")).is_dir());
     assert!(created.is_dir());
     assert_eq!(mode(&t.join("new/a/b")) & 0o777, 0o755);
     let f = prepare_host_path(&p("dir/new.sock.conf"), HostPathType::FileOrCreate).unwrap();

@@ -355,6 +355,9 @@ fn set_scheduled(pod: &mut Pod, now: rk_api_meta::Time) {
         c.reason.clear();
         c.message.clear();
     } else {
+        // Upstream `BindingREST.setPodNodeAndMetadata` sets only
+        // `Type`/`Status` (no `observedGeneration`); the kubelet
+        // recomputes it on its next status write.
         conds.push(PodCondition {
             type_: "PodScheduled".to_owned(),
             status: "True".to_owned(),
