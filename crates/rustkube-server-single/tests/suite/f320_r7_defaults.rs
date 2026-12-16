@@ -667,7 +667,7 @@ async fn f320_r8_1_status_patch_same_version() {
 /// Independent rc16 seed where only `v1beta1`'s `status.m` preserves unknown
 /// fields while `v1` (URL and storage) uses `additionalProperties: true`.
 async fn seed_mixed_status_map(dir: &TempDir) -> (ServerHandle, String, String) {
-    let handle = SingleNodeServer::start(durable_cfg(dir.path(), "map-mixed"))
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), "map-seed"))
         .await
         .unwrap();
     let admin = Https::admin(&handle);
@@ -808,6 +808,73 @@ async fn f320_r9_1_mixed_schema_status_json_patch_prunes_new_and_edited_children
 /// would round to the very same float, yet is a genuine edit.
 const LEGACY_FLOAT: &str = "1.0000000000000001e+18";
 const GO_INTEGER: &str = "1000000000000000100";
+
+/// A YAML PUT must use the same previous object as the JSON PUT. Otherwise
+/// strict pruning drops the legacy child even for an unrelated spec edit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f320_yaml_put_preserves_legacy_number_and_obeys_dry_run() {
+    let dir = TempDir::new().unwrap();
+    let (handle, base, key) = Box::pin(seed_map(&dir, LEGACY_FLOAT)).await;
+    let admin = Https::admin(&handle);
+    let path = format!("{base}/a");
+    let strict = format!("{path}?fieldValidation=Strict");
+    let raw = stored_text(&handle, &key).await;
+    assert!(raw.contains(LEGACY_FLOAT));
+    let got = admin.get(&path).await.expect(200);
+    let rv = got.json["metadata"]["resourceVersion"].as_str().unwrap();
+    let body = format!(
+        r#"apiVersion: {GROUP}/v1
+kind: Maps
+metadata:
+  name: a
+  namespace: default
+  resourceVersion: "{rv}"
+spec:
+  s: from-yaml
+  m:
+    k:
+      count: {GO_INTEGER}
+"#
+    );
+    let edited = body.replace(GO_INTEGER, "1000000000000000101");
+    let reject = admin
+        .send_typed("PUT", &strict, "application/yaml", &edited)
+        .await
+        .expect(400);
+    assert!(reject.text.contains("spec.m.k.count"), "{}", reject.text);
+    assert_eq!(stored_text(&handle, &key).await, raw);
+
+    let check = |reply: &Reply| {
+        assert_eq!(reply.json["spec"]["s"], "from-yaml");
+        assert_eq!(
+            reply.json["spec"]["m"]["k"]["count"].as_i64(),
+            Some(1_000_000_000_000_000_100)
+        );
+        assert_eq!(reply.json["status"]["m"]["k"]["count"], 7);
+        assert!(!reply.warnings.iter().any(|w| w.contains("spec.m.k.count")));
+    };
+    let dry = format!("{strict}&dryRun=All");
+    check(
+        &admin
+            .send_typed("PUT", &dry, "application/yaml", &body)
+            .await
+            .expect(200),
+    );
+    assert_eq!(stored_text(&handle, &key).await, raw);
+    check(
+        &admin
+            .send_typed("PUT", &strict, "application/yaml", &body)
+            .await
+            .expect(200),
+    );
+    let stored = stored_text(&handle, &key).await;
+    assert!(stored.contains(GO_INTEGER), "{stored}");
+    assert!(!stored.contains(LEGACY_FLOAT), "{stored}");
+    handle.shutdown().await.unwrap();
+    let handle = reopen_map(&dir, &base).await;
+    check(&Https::admin(&handle).get(&path).await.expect(200));
+    handle.shutdown().await.unwrap();
+}
 
 async fn write_old_float(op: &str) {
     let dir = TempDir::new().unwrap();
