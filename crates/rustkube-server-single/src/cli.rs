@@ -1148,6 +1148,7 @@ fn cfg_switch(flag: &str) -> Option<fn(&mut ServerConfig, bool)> {
     Some(set)
 }
 
+#[allow(clippy::too_many_lines)]
 fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), ServerError> {
     if let Some(res) = apply_extra_flag(&mut state.cfg, flag, &value) {
         return res;
@@ -1225,12 +1226,27 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
         "--resolv-conf" => state.cfg.resolv_conf = PathBuf::from(value),
         "--kubeconfig" => state.cfg.kubeconfig_out = Some(PathBuf::from(value)),
         "--audit-log" => state.cfg.audit_log_path = Some(PathBuf::from(value)),
-        "--audit-policy-file" => state.cfg.audit_policy_file = Some(PathBuf::from(value)),
+        "--audit-policy-file" => {
+            state.cfg.auth_audit_files.audit_policy_file = Some(PathBuf::from(value));
+        }
+        "--audit-webhook-config-file" => {
+            state.cfg.auth_audit_files.audit_webhook_config_file = Some(PathBuf::from(value));
+        }
+        "--authentication-config" => {
+            state.cfg.auth_audit_files.authentication_config = Some(PathBuf::from(value));
+        }
+        "--authentication-token-webhook-config-file" => {
+            state
+                .cfg
+                .auth_audit_files
+                .authentication_token_webhook_config_file = Some(PathBuf::from(value));
+        }
         "--authorization-config" => {
-            state.cfg.authorization_config = Some(PathBuf::from(value));
+            state.cfg.auth_audit_files.authorization_config = Some(PathBuf::from(value));
         }
         "--authorization-webhook-config-file" => {
-            state.cfg.authorization_webhook_config_file = Some(PathBuf::from(value));
+            state.cfg.auth_audit_files.authorization_webhook_config_file =
+                Some(PathBuf::from(value));
         }
         "--audit-capacity" => {
             state.cfg.audit_capacity = value

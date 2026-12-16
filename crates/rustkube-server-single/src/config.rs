@@ -666,8 +666,25 @@ pub struct ServerConfig {
     /// Ordered external authorization modes (`--authorization-mode`; empty
     /// defaults to `[Node, RBAC]`).
     pub authorization_modes: Vec<AuthorizationMode>,
+    /// Boxed optional file paths for upstream audit policy/webhook and external
+    /// authn/authz configuration (`Box` keeps `ServerConfig` & async futures
+    /// under the 4 KiB `large_futures` stack budget).
+    pub auth_audit_files: Box<AuthAuditFilePaths>,
+}
+
+/// Optional external authentication, authorization, and audit file paths.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AuthAuditFilePaths {
     /// Optional upstream `audit.k8s.io/v1` `Policy` file (`--audit-policy-file`).
     pub audit_policy_file: Option<PathBuf>,
+    /// Optional audit webhook kubeconfig file (`--audit-webhook-config-file`).
+    pub audit_webhook_config_file: Option<PathBuf>,
+    /// Optional upstream `apiserver.config.k8s.io/v1` `AuthenticationConfiguration`
+    /// file (`--authentication-config`).
+    pub authentication_config: Option<PathBuf>,
+    /// Optional `TokenReview` webhook kubeconfig file
+    /// (`--authentication-token-webhook-config-file`).
+    pub authentication_token_webhook_config_file: Option<PathBuf>,
     /// Optional upstream `apiserver.config.k8s.io/v1` `AuthorizationConfiguration`
     /// file (`--authorization-config`).
     pub authorization_config: Option<PathBuf>,
@@ -1131,9 +1148,7 @@ impl ServerConfig {
             enable_admission_plugins: Vec::new(),
             disable_admission_plugins: Vec::new(),
             authorization_modes: Vec::new(),
-            audit_policy_file: None,
-            authorization_config: None,
-            authorization_webhook_config_file: None,
+            auth_audit_files: Box::default(),
         }
     }
 

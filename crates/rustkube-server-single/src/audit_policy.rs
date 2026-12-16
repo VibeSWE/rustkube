@@ -217,10 +217,10 @@ fn rule_matches(rule: &AuditPolicyRule, rec: &AuditRecord) -> bool {
     if !rule.verbs.is_empty() && !rule.verbs.iter().any(|v| v == rec.verb.as_ref()) {
         return false;
     }
-    if !rule.namespaces.is_empty() {
-        if !rec.resource_request || !rule.namespaces.iter().any(|ns| ns == &rec.namespace) {
-            return false;
-        }
+    if !rule.namespaces.is_empty()
+        && (!rec.resource_request || !rule.namespaces.iter().any(|ns| ns == &rec.namespace))
+    {
+        return false;
     }
     if !rule.resources.is_empty() || !rule.non_resource_urls.is_empty() {
         if rec.resource_request {
@@ -266,10 +266,7 @@ fn group_resources_matches(gr: &AuditGroupResources, rec: &AuditRecord) -> bool 
             return false;
         }
     }
-    if !gr.resource_names.is_empty() && !gr.resource_names.iter().any(|n| n == &rec.name) {
-        return false;
-    }
-    true
+    gr.resource_names.is_empty() || gr.resource_names.iter().any(|n| n == &rec.name)
 }
 
 fn non_resource_url_matches(pattern: &str, path: &str) -> bool {

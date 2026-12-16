@@ -1,0 +1,1149 @@
+//! External OIDC JWT authentication and upstream `apiserver.config.k8s.io/v1`
+//! `AuthenticationConfiguration` support (zero async, `ring`-backed RS256/384/512
+//! and ES256/384 verification).
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, RwLock};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
+use ring::signature::{
+    ECDSA_P256_SHA256_FIXED, ECDSA_P384_SHA384_FIXED, RSA_PKCS1_2048_8192_SHA256,
+    RSA_PKCS1_2048_8192_SHA384, RSA_PKCS1_2048_8192_SHA512, RsaPublicKeyComponents,
+    UnparsedPublicKey,
+};
+use rk_client_api::{GROUP_SYSTEM_AUTHENTICATED, Identity};
+use serde::{Deserialize, Serialize};
+
+use crate::clock::Clock;
+use crate::error::{AuthError, AuthResult};
+use crate::oidc::validate_oidc_issuer_url;
+
+/// Expected `apiVersion` for upstream `AuthenticationConfiguration`.
+pub const AUTHENTICATION_CONFIG_API_VERSION: &str = "apiserver.config.k8s.io/v1";
+/// Expected `kind` for upstream `AuthenticationConfiguration`.
+pub const AUTHENTICATION_CONFIG_KIND: &str = "AuthenticationConfiguration";
+/// Maximum allowed OIDC JWT size in bytes (16 KiB, matching upstream).
+const MAX_OIDC_JWT_BYTES: usize = 16 * 1024;
+/// Allowed clock skew for `exp`/`nbf` checks (60 seconds).
+const CLOCK_SKEW_SECS: i64 = 60;
+
+/// Upstream `apiserver.config.k8s.io/v1` `AuthenticationConfiguration`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthenticationConfiguration {
+    /// API version (`apiserver.config.k8s.io/v1` or `v1beta1`).
+    #[serde(default)]
+    pub api_version: String,
+    /// Kind (`AuthenticationConfiguration`).
+    #[serde(default)]
+    pub kind: String,
+    /// External OIDC / JWT authenticators.
+    #[serde(default)]
+    pub jwt: Vec<JwtAuthenticatorConfig>,
+    /// Optional anonymous authentication configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anonymous: Option<AnonymousAuthConfig>,
+}
+
+/// Anonymous authentication section of `AuthenticationConfiguration`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnonymousAuthConfig {
+    /// Whether anonymous authentication is enabled.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Path conditions under which anonymous access is allowed (empty = all paths).
+    #[serde(default)]
+    pub conditions: Vec<AnonymousAuthCondition>,
+}
+
+/// Path condition for anonymous authentication.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnonymousAuthCondition {
+    /// Path prefix (e.g. `"/healthz"`, `"/livez"`, `"/readyz"`).
+    pub path: String,
+}
+
+/// One `jwt[]` authenticator entry in `AuthenticationConfiguration`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JwtAuthenticatorConfig {
+    /// Issuer metadata and audiences.
+    pub issuer: OidcIssuerConfig,
+    /// Claim-to-Identity mappings.
+    pub claim_mappings: ClaimMappings,
+    /// Additional claim validation rules (ANDed).
+    #[serde(default)]
+    pub claim_validation_rules: Vec<ClaimValidationRule>,
+    /// User validation rules evaluated after mapping.
+    #[serde(default)]
+    pub user_validation_rules: Vec<UserValidationRule>,
+}
+
+/// OIDC issuer section of a [`JwtAuthenticatorConfig`].
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OidcIssuerConfig {
+    /// Exact `iss` claim value (must be `https://...`).
+    pub url: String,
+    /// Optional discovery URL override (defaults to `url`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery_url: Option<String>,
+    /// Optional PEM CA certificate bundle for fetching discovery / JWKS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate_authority: Option<String>,
+    /// Accepted audiences (must be non-empty).
+    #[serde(default)]
+    pub audiences: Vec<String>,
+    /// Audience matching policy (`MatchAny` or `MatchAll`).
+    #[serde(default)]
+    pub audience_match_policy: AudienceMatchPolicy,
+}
+
+/// Upstream `AudienceMatchPolicyType`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum AudienceMatchPolicy {
+    /// Token `aud` must contain at least one configured audience (default).
+    #[default]
+    MatchAny,
+    /// Token `aud` must contain every configured audience.
+    MatchAll,
+}
+
+/// Claim mappings for username, groups, uid, and extra attributes.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaimMappings {
+    /// Username claim mapping (required).
+    pub username: PrefixedClaimOrExpression,
+    /// Optional groups claim mapping.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups: Option<PrefixedClaimOrExpression>,
+    /// Optional UID claim mapping.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<ClaimOrExpression>,
+    /// Optional extra attribute mappings.
+    #[serde(default)]
+    pub extra: Vec<ExtraMapping>,
+}
+
+/// Claim name with optional prefix, or expression.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrefixedClaimOrExpression {
+    /// JWT claim name (e.g. `"sub"`, `"email"`, `"groups"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<String>,
+    /// Optional prefix prepended to extracted claim value(s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    /// Optional simple expression (e.g. `claims.email` or `'oidc:' + claims.sub`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expression: Option<String>,
+}
+
+/// Claim name or expression without prefix.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaimOrExpression {
+    /// JWT claim name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<String>,
+    /// Optional expression.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expression: Option<String>,
+}
+
+/// Extra user attribute mapping.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtraMapping {
+    /// Extra attribute key (lowercase domain-prefixed in upstream).
+    pub key: String,
+    /// Expression or claim reference producing string or list of strings.
+    pub value_expression: String,
+}
+
+/// Claim validation rule (either `claim` + `requiredValue` or `expression`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaimValidationRule {
+    /// Claim name to match against `required_value`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<String>,
+    /// Required string value for `claim`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_value: Option<String>,
+    /// Optional expression (e.g. `claims.email_verified == true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expression: Option<String>,
+    /// Optional failure message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// User validation rule evaluated after identity mapping.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserValidationRule {
+    /// Expression over the mapped user (`!user.username.startsWith('system:')`).
+    pub expression: String,
+    /// Optional failure message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+impl AuthenticationConfiguration {
+    /// Parses an [`AuthenticationConfiguration`] from JSON and validates it.
+    pub fn from_json(json: &str) -> AuthResult<Self> {
+        let cfg: Self = serde_json::from_str(json).map_err(|e| {
+            AuthError::invalid_argument(format!("invalid AuthenticationConfiguration JSON: {e}"))
+        })?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Validates API version, kind, and every configured JWT authenticator.
+    pub fn validate(&self) -> AuthResult<()> {
+        if !self.api_version.is_empty()
+            && self.api_version != AUTHENTICATION_CONFIG_API_VERSION
+            && self.api_version != "apiserver.config.k8s.io/v1beta1"
+        {
+            return Err(AuthError::invalid_argument(format!(
+                "unsupported AuthenticationConfiguration apiVersion {:?}",
+                self.api_version
+            )));
+        }
+        if !self.kind.is_empty() && self.kind != AUTHENTICATION_CONFIG_KIND {
+            return Err(AuthError::invalid_argument(format!(
+                "unexpected AuthenticationConfiguration kind {:?}",
+                self.kind
+            )));
+        }
+        let mut issuers = Vec::with_capacity(self.jwt.len());
+        for jwt in &self.jwt {
+            jwt.validate()?;
+            if issuers.iter().any(|u| u == &jwt.issuer.url) {
+                return Err(AuthError::invalid_argument(format!(
+                    "duplicate OIDC issuer URL {:?}",
+                    jwt.issuer.url
+                )));
+            }
+            issuers.push(jwt.issuer.url.clone());
+        }
+        Ok(())
+    }
+}
+
+impl JwtAuthenticatorConfig {
+    /// Validates issuer URL, audiences, and claim mappings.
+    pub fn validate(&self) -> AuthResult<()> {
+        let _ = validate_oidc_issuer_url(&self.issuer.url)?;
+        if let Some(disc) = &self.issuer.discovery_url {
+            let _ = validate_oidc_issuer_url(disc)?;
+        }
+        if self.issuer.audiences.is_empty() || self.issuer.audiences.iter().any(String::is_empty) {
+            return Err(AuthError::invalid_argument(
+                "OIDC issuer.audiences must be non-empty with non-empty entries",
+            ));
+        }
+        if self.claim_mappings.username.claim.is_none()
+            && self.claim_mappings.username.expression.is_none()
+        {
+            return Err(AuthError::invalid_argument(
+                "OIDC claimMappings.username must specify claim or expression",
+            ));
+        }
+        Ok(())
+    }
+}
+
+// ============================================================================
+// Generic OIDC JWKS (EC P-256 / P-384 and RSA RS256 / RS384 / RS512)
+// ============================================================================
+
+/// Generic public JSON Web Key (RFC 7517) parsed from external OIDC JWKS endpoints.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OidcJwk {
+    /// Key type (`"EC"` or `"RSA"`).
+    pub kty: String,
+    /// Optional key use (`"sig"`).
+    #[serde(rename = "use", default)]
+    pub key_use: String,
+    /// Optional key ID (`kid`).
+    #[serde(default)]
+    pub kid: String,
+    /// Optional signing algorithm (`"ES256"`, `"ES384"`, `"RS256"`, `"RS384"`, `"RS512"`).
+    #[serde(default)]
+    pub alg: String,
+    /// EC curve (`"P-256"` or `"P-384"`).
+    #[serde(default)]
+    pub crv: String,
+    /// Base64url EC X coordinate.
+    #[serde(default)]
+    pub x: String,
+    /// Base64url EC Y coordinate.
+    #[serde(default)]
+    pub y: String,
+    /// Base64url RSA modulus (`n`).
+    #[serde(default)]
+    pub n: String,
+    /// Base64url RSA public exponent (`e`).
+    #[serde(default)]
+    pub e: String,
+}
+
+/// Generic OIDC JWKS document returned by external OIDC providers.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OidcJwksDocument {
+    /// Public keys in the set.
+    #[serde(default)]
+    pub keys: Vec<OidcJwk>,
+}
+
+impl OidcJwksDocument {
+    /// Parses a JWKS document from JSON.
+    pub fn from_json(json: &str) -> AuthResult<Self> {
+        serde_json::from_str(json)
+            .map_err(|e| AuthError::invalid_argument(format!("invalid OIDC JWKS JSON: {e}")))
+    }
+
+    /// Converts every supported signing key in this JWKS into [`OidcVerificationKey`]s,
+    /// skipping encryption (`use: "enc"`) or unrecognized key types like upstream OIDC clients.
+    #[must_use]
+    pub fn to_verification_keys(&self) -> Vec<OidcVerificationKey> {
+        self.keys
+            .iter()
+            .filter_map(|jwk| OidcVerificationKey::from_jwk(jwk).ok())
+            .collect()
+    }
+}
+
+/// Supported JWS signing algorithms for external OIDC tokens.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OidcJwsAlg {
+    /// ECDSA P-256 + SHA-256.
+    Es256,
+    /// ECDSA P-384 + SHA-384.
+    Es384,
+    /// RSASSA-PKCS1-v1_5 + SHA-256.
+    Rs256,
+    /// RSASSA-PKCS1-v1_5 + SHA-384.
+    Rs384,
+    /// RSASSA-PKCS1-v1_5 + SHA-512.
+    Rs512,
+}
+
+impl OidcJwsAlg {
+    fn parse(s: &str) -> AuthResult<Self> {
+        match s {
+            "ES256" => Ok(Self::Es256),
+            "ES384" => Ok(Self::Es384),
+            "RS256" => Ok(Self::Rs256),
+            "RS384" => Ok(Self::Rs384),
+            "RS512" => Ok(Self::Rs512),
+            other => Err(AuthError::invalid_algorithm(format!(
+                "unsupported OIDC JWT alg {other:?}"
+            ))),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum KeyMaterial {
+    EcP256(Vec<u8>),
+    EcP384(Vec<u8>),
+    Rsa { n: Vec<u8>, e: Vec<u8> },
+}
+
+/// Parsed public verification key for external OIDC JWTs.
+#[derive(Clone, Debug)]
+pub struct OidcVerificationKey {
+    /// Key ID (`kid`), may be empty for legacy single-key providers.
+    pub kid: String,
+    /// Optional restricted algorithm from JWK `alg`.
+    pub alg: Option<OidcJwsAlg>,
+    material: KeyMaterial,
+}
+
+impl OidcVerificationKey {
+    /// Parses a supported EC or RSA signing key from an [`OidcJwk`].
+    pub fn from_jwk(jwk: &OidcJwk) -> AuthResult<Self> {
+        if !jwk.key_use.is_empty() && jwk.key_use != "sig" {
+            return Err(AuthError::invalid_argument(format!(
+                "JWK use {:?} is not \"sig\"",
+                jwk.key_use
+            )));
+        }
+        let alg = if jwk.alg.is_empty() {
+            None
+        } else {
+            Some(OidcJwsAlg::parse(&jwk.alg)?)
+        };
+        let material = match jwk.kty.as_str() {
+            "EC" => {
+                let x = B64URL
+                    .decode(jwk.x.as_bytes())
+                    .map_err(|_err| AuthError::invalid_argument("invalid base64url in JWK x"))?;
+                let y = B64URL
+                    .decode(jwk.y.as_bytes())
+                    .map_err(|_err| AuthError::invalid_argument("invalid base64url in JWK y"))?;
+                match jwk.crv.as_str() {
+                    "P-256" if x.len() == 32 && y.len() == 32 => {
+                        let mut pt = Vec::with_capacity(65);
+                        pt.push(0x04);
+                        pt.extend_from_slice(&x);
+                        pt.extend_from_slice(&y);
+                        KeyMaterial::EcP256(pt)
+                    }
+                    "P-384" if x.len() == 48 && y.len() == 48 => {
+                        let mut pt = Vec::with_capacity(97);
+                        pt.push(0x04);
+                        pt.extend_from_slice(&x);
+                        pt.extend_from_slice(&y);
+                        KeyMaterial::EcP384(pt)
+                    }
+                    other => {
+                        return Err(AuthError::invalid_algorithm(format!(
+                            "unsupported EC JWK curve {other:?} or coordinate length"
+                        )));
+                    }
+                }
+            }
+            "RSA" => {
+                let n = B64URL
+                    .decode(jwk.n.as_bytes())
+                    .map_err(|_err| AuthError::invalid_argument("invalid base64url in JWK n"))?;
+                let e = B64URL
+                    .decode(jwk.e.as_bytes())
+                    .map_err(|_err| AuthError::invalid_argument("invalid base64url in JWK e"))?;
+                if n.len() < 256 || e.is_empty() {
+                    return Err(AuthError::invalid_argument(
+                        "RSA JWK modulus must be >= 2048 bits with non-empty exponent",
+                    ));
+                }
+                KeyMaterial::Rsa { n, e }
+            }
+            other => {
+                return Err(AuthError::invalid_algorithm(format!(
+                    "unsupported JWK kty {other:?}"
+                )));
+            }
+        };
+        Ok(Self {
+            kid: jwk.kid.clone(),
+            alg,
+            material,
+        })
+    }
+
+    fn matches_alg(&self, alg: OidcJwsAlg) -> bool {
+        if let Some(pinned) = self.alg {
+            if pinned != alg {
+                return false;
+            }
+        }
+        matches!(
+            (&self.material, alg),
+            (KeyMaterial::EcP256(_), OidcJwsAlg::Es256)
+                | (KeyMaterial::EcP384(_), OidcJwsAlg::Es384)
+                | (
+                    KeyMaterial::Rsa { .. },
+                    OidcJwsAlg::Rs256 | OidcJwsAlg::Rs384 | OidcJwsAlg::Rs512,
+                )
+        )
+    }
+
+    fn verify(&self, alg: OidcJwsAlg, signing_input: &[u8], sig: &[u8]) -> bool {
+        if !self.matches_alg(alg) {
+            return false;
+        }
+        match (&self.material, alg) {
+            (KeyMaterial::EcP256(pt), OidcJwsAlg::Es256) => {
+                UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, pt)
+                    .verify(signing_input, sig)
+                    .is_ok()
+            }
+            (KeyMaterial::EcP384(pt), OidcJwsAlg::Es384) => {
+                UnparsedPublicKey::new(&ECDSA_P384_SHA384_FIXED, pt)
+                    .verify(signing_input, sig)
+                    .is_ok()
+            }
+            (KeyMaterial::Rsa { n, e }, OidcJwsAlg::Rs256) => RsaPublicKeyComponents { n, e }
+                .verify(&RSA_PKCS1_2048_8192_SHA256, signing_input, sig)
+                .is_ok(),
+            (KeyMaterial::Rsa { n, e }, OidcJwsAlg::Rs384) => RsaPublicKeyComponents { n, e }
+                .verify(&RSA_PKCS1_2048_8192_SHA384, signing_input, sig)
+                .is_ok(),
+            (KeyMaterial::Rsa { n, e }, OidcJwsAlg::Rs512) => RsaPublicKeyComponents { n, e }
+                .verify(&RSA_PKCS1_2048_8192_SHA512, signing_input, sig)
+                .is_ok(),
+            _ => false,
+        }
+    }
+}
+
+// ============================================================================
+// OidcJwtAuthenticator & OidcAuthenticatorChain
+// ============================================================================
+
+#[derive(Deserialize)]
+struct JwtHeader {
+    alg: String,
+    #[serde(default)]
+    kid: String,
+    #[serde(default)]
+    crit: Option<Vec<String>>,
+}
+
+/// Verified external OIDC token outcome.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VerifiedOidcToken {
+    /// Mapped Kubernetes [`Identity`].
+    pub identity: Identity,
+    /// Matched audiences from the token.
+    pub matched_audiences: Vec<String>,
+}
+
+/// External OIDC JWT authenticator backed by hot-swappable JWKS verification keys.
+#[derive(Debug)]
+pub struct OidcJwtAuthenticator {
+    config: JwtAuthenticatorConfig,
+    keys: RwLock<Vec<OidcVerificationKey>>,
+}
+
+impl OidcJwtAuthenticator {
+    /// Creates an authenticator from a validated [`JwtAuthenticatorConfig`] and initial keys.
+    pub fn new(
+        config: JwtAuthenticatorConfig,
+        initial_keys: Vec<OidcVerificationKey>,
+    ) -> AuthResult<Self> {
+        config.validate()?;
+        Ok(Self {
+            config,
+            keys: RwLock::new(initial_keys),
+        })
+    }
+
+    /// Returns the authenticator configuration.
+    #[must_use]
+    pub fn config(&self) -> &JwtAuthenticatorConfig {
+        &self.config
+    }
+
+    /// Replaces the active JWKS verification key set atomically.
+    pub fn set_keys(&self, keys: Vec<OidcVerificationKey>) {
+        let mut guard = self
+            .keys
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = keys;
+    }
+
+    /// Parses a JWKS document and replaces the active key set.
+    pub fn update_jwks(&self, doc: &OidcJwksDocument) {
+        self.set_keys(doc.to_verification_keys());
+    }
+
+    /// Verifies an external OIDC JWT and maps its claims into a Kubernetes [`Identity`].
+    pub fn verify_token(
+        &self,
+        token: &str,
+        required_audiences: &[&str],
+        clock: &dyn Clock,
+    ) -> AuthResult<VerifiedOidcToken> {
+        if token.len() > MAX_OIDC_JWT_BYTES {
+            return Err(AuthError::invalid_token("OIDC JWT exceeds maximum size"));
+        }
+        let mut parts = token.split('.');
+        let (Some(hdr_b64), Some(pay_b64), Some(sig_b64), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(AuthError::invalid_token(
+                "OIDC JWT must have exactly 3 dot-separated segments",
+            ));
+        };
+        let hdr_bytes = B64URL
+            .decode(hdr_b64.as_bytes())
+            .map_err(|_err| AuthError::invalid_token("invalid base64url in JWT header"))?;
+        let header: JwtHeader = serde_json::from_slice(&hdr_bytes)
+            .map_err(|e| AuthError::invalid_token(format!("invalid JWT header JSON: {e}")))?;
+        if header.crit.as_ref().is_some_and(|c| !c.is_empty()) {
+            return Err(AuthError::invalid_token(
+                "unsupported critical JWS header extensions",
+            ));
+        }
+        let alg = OidcJwsAlg::parse(&header.alg)?;
+        let sig_bytes = B64URL
+            .decode(sig_b64.as_bytes())
+            .map_err(|_err| AuthError::invalid_token("invalid base64url in JWT signature"))?;
+        let signing_input_len = hdr_b64.len() + 1 + pay_b64.len();
+        let signing_input = token
+            .as_bytes()
+            .get(..signing_input_len)
+            .ok_or_else(|| AuthError::invalid_token("invalid JWT framing"))?;
+
+        // Verify signature against matching key(s).
+        let verified_sig = {
+            let guard = self
+                .keys
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if header.kid.is_empty() {
+                guard
+                    .iter()
+                    .any(|k| k.verify(alg, signing_input, &sig_bytes))
+            } else {
+                guard
+                    .iter()
+                    .filter(|k| k.kid == header.kid)
+                    .any(|k| k.verify(alg, signing_input, &sig_bytes))
+            }
+        };
+        if !verified_sig {
+            return Err(AuthError::invalid_token(
+                "OIDC JWT signature verification failed",
+            ));
+        }
+
+        let pay_bytes = B64URL
+            .decode(pay_b64.as_bytes())
+            .map_err(|_err| AuthError::invalid_token("invalid base64url in JWT payload"))?;
+        let claims: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&pay_bytes)
+            .map_err(|e| AuthError::invalid_token(format!("invalid JWT payload JSON: {e}")))?;
+
+        self.validate_standard_claims(&claims, clock)?;
+        let matched_audiences = self.validate_audiences(&claims, required_audiences)?;
+        self.validate_claim_rules(&claims)?;
+        let identity = self.map_identity(&claims)?;
+        self.validate_user_rules(&identity)?;
+
+        Ok(VerifiedOidcToken {
+            identity,
+            matched_audiences,
+        })
+    }
+
+    fn validate_standard_claims(
+        &self,
+        claims: &serde_json::Map<String, serde_json::Value>,
+        clock: &dyn Clock,
+    ) -> AuthResult<()> {
+        let iss = claims
+            .get("iss")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| AuthError::invalid_token("OIDC token missing string iss claim"))?;
+        if iss != self.config.issuer.url {
+            return Err(AuthError::invalid_token(format!(
+                "OIDC token issuer {iss:?} does not match {:?}",
+                self.config.issuer.url
+            )));
+        }
+        let now = clock.now_unix_secs();
+        let exp = claims
+            .get("exp")
+            .and_then(serde_json::Value::as_i64)
+            .ok_or_else(|| AuthError::invalid_token("OIDC token missing numeric exp claim"))?;
+        if now >= exp.saturating_add(CLOCK_SKEW_SECS) {
+            return Err(AuthError::expired_token("OIDC token has expired"));
+        }
+        if let Some(nbf) = claims.get("nbf").and_then(serde_json::Value::as_i64) {
+            if now.saturating_add(CLOCK_SKEW_SECS) < nbf {
+                return Err(AuthError::not_yet_valid(
+                    "OIDC token is not yet valid (nbf)",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_audiences(
+        &self,
+        claims: &serde_json::Map<String, serde_json::Value>,
+        required_audiences: &[&str],
+    ) -> AuthResult<Vec<String>> {
+        let token_auds = extract_string_list(claims.get("aud"));
+        if token_auds.is_empty() {
+            return Err(AuthError::invalid_audience("OIDC token missing aud claim"));
+        }
+        let configured = &self.config.issuer.audiences;
+        let matched: Vec<String> = match self.config.issuer.audience_match_policy {
+            AudienceMatchPolicy::MatchAny => configured
+                .iter()
+                .filter(|c| token_auds.iter().any(|t| t == *c))
+                .cloned()
+                .collect(),
+            AudienceMatchPolicy::MatchAll => {
+                if configured.iter().all(|c| token_auds.iter().any(|t| t == c)) {
+                    configured.clone()
+                } else {
+                    Vec::new()
+                }
+            }
+        };
+        if matched.is_empty() {
+            return Err(AuthError::invalid_audience(
+                "OIDC token aud claim does not satisfy issuer audience policy",
+            ));
+        }
+        if required_audiences.is_empty() {
+            return Ok(matched);
+        }
+        let narrowed: Vec<String> = matched
+            .into_iter()
+            .filter(|a| required_audiences.iter().any(|r| r == a))
+            .collect();
+        if narrowed.is_empty() {
+            return Err(AuthError::invalid_audience(
+                "OIDC token aud claim does not match required audiences",
+            ));
+        }
+        Ok(narrowed)
+    }
+
+    fn validate_claim_rules(
+        &self,
+        claims: &serde_json::Map<String, serde_json::Value>,
+    ) -> AuthResult<()> {
+        for rule in &self.config.claim_validation_rules {
+            if let Some(claim_name) = &rule.claim {
+                let expected = rule.required_value.as_deref().unwrap_or("");
+                let actual = claims
+                    .get(claim_name)
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                if actual != expected {
+                    let msg = rule.message.clone().unwrap_or_else(|| {
+                        format!("OIDC claim {claim_name:?} did not match required value")
+                    });
+                    return Err(AuthError::invalid_token(msg));
+                }
+            }
+            if let Some(expr) = &rule.expression {
+                if !eval_simple_claim_predicate(expr, claims) {
+                    let msg = rule
+                        .message
+                        .clone()
+                        .unwrap_or_else(|| format!("OIDC claimValidationRule failed: {expr}"));
+                    return Err(AuthError::invalid_token(msg));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn map_identity(
+        &self,
+        claims: &serde_json::Map<String, serde_json::Value>,
+    ) -> AuthResult<Identity> {
+        let u_map = &self.config.claim_mappings.username;
+        let raw_username =
+            eval_claim_string(u_map.claim.as_deref(), u_map.expression.as_deref(), claims)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AuthError::invalid_token("OIDC username claim missing or empty"))?;
+        let username = match u_map.prefix.as_deref() {
+            Some(prefix) => format!("{prefix}{raw_username}"),
+            None => {
+                // Upstream default: if claim is not "email" and expression is not used,
+                // prepend `<issuer>#` when prefix is omitted.
+                if u_map.expression.is_none() && u_map.claim.as_deref() != Some("email") {
+                    format!("{}#{raw_username}", self.config.issuer.url)
+                } else {
+                    raw_username
+                }
+            }
+        };
+
+        let mut groups = Vec::new();
+        if let Some(g_map) = &self.config.claim_mappings.groups {
+            let raw_groups =
+                eval_claim_list(g_map.claim.as_deref(), g_map.expression.as_deref(), claims);
+            let prefix = g_map.prefix.as_deref().unwrap_or("");
+            for g in raw_groups {
+                if !g.is_empty() {
+                    groups.push(format!("{prefix}{g}"));
+                }
+            }
+        }
+        if !groups.iter().any(|g| g == GROUP_SYSTEM_AUTHENTICATED) {
+            groups.push(GROUP_SYSTEM_AUTHENTICATED.to_owned());
+        }
+
+        let uid = self
+            .config
+            .claim_mappings
+            .uid
+            .as_ref()
+            .and_then(|u| eval_claim_string(u.claim.as_deref(), u.expression.as_deref(), claims))
+            .unwrap_or_default();
+
+        let mut extra: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for ex in self.config.extra_mappings() {
+            let vals = eval_claim_list(None, Some(&ex.value_expression), claims);
+            if !vals.is_empty() {
+                extra.insert(ex.key.clone(), vals);
+            }
+        }
+
+        Ok(Identity {
+            username,
+            uid,
+            groups,
+            extra,
+        })
+    }
+
+    fn validate_user_rules(&self, identity: &Identity) -> AuthResult<()> {
+        for rule in &self.config.user_validation_rules {
+            if !eval_simple_user_predicate(&rule.expression, identity) {
+                let msg = rule.message.clone().unwrap_or_else(|| {
+                    format!("OIDC userValidationRule failed: {}", rule.expression)
+                });
+                return Err(AuthError::invalid_token(msg));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl JwtAuthenticatorConfig {
+    fn extra_mappings(&self) -> &[ExtraMapping] {
+        &self.claim_mappings.extra
+    }
+}
+
+/// Multi-issuer external OIDC authenticator chain built from [`AuthenticationConfiguration`].
+#[derive(Debug, Default)]
+pub struct OidcAuthenticatorChain {
+    authenticators: Vec<Arc<OidcJwtAuthenticator>>,
+}
+
+impl OidcAuthenticatorChain {
+    /// Creates a chain from individual [`OidcJwtAuthenticator`]s.
+    #[must_use]
+    pub fn new(authenticators: Vec<Arc<OidcJwtAuthenticator>>) -> Self {
+        Self { authenticators }
+    }
+
+    /// Returns all configured authenticators (for background JWKS refreshers).
+    #[must_use]
+    pub fn authenticators(&self) -> &[Arc<OidcJwtAuthenticator>] {
+        &self.authenticators
+    }
+
+    /// Authenticates `token` against the issuer-matching OIDC authenticator.
+    pub fn authenticate(
+        &self,
+        token: &str,
+        required_audiences: &[&str],
+        clock: &dyn Clock,
+    ) -> AuthResult<VerifiedOidcToken> {
+        if self.authenticators.is_empty() {
+            return Err(AuthError::invalid_token(
+                "no OIDC authenticators configured",
+            ));
+        }
+        let unverified_iss = peek_jwt_issuer(token);
+        if let Some(iss) = unverified_iss.as_deref() {
+            if let Some(auth) = self
+                .authenticators
+                .iter()
+                .find(|a| a.config.issuer.url == iss)
+            {
+                return auth.verify_token(token, required_audiences, clock);
+            }
+        }
+        Err(AuthError::invalid_token(
+            "OIDC token issuer does not match any configured authenticator",
+        ))
+    }
+}
+
+fn peek_jwt_issuer(token: &str) -> Option<String> {
+    let mut parts = token.split('.');
+    let _hdr = parts.next()?;
+    let pay = parts.next()?;
+    let _sig = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let bytes = B64URL.decode(pay.as_bytes()).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    v.get("iss")?.as_str().map(str::to_owned)
+}
+
+fn extract_string_list(val: Option<&serde_json::Value>) -> Vec<String> {
+    match val {
+        Some(serde_json::Value::String(s)) => vec![s.clone()],
+        Some(serde_json::Value::Array(arr)) => arr
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn eval_claim_string(
+    claim: Option<&str>,
+    expr: Option<&str>,
+    claims: &serde_json::Map<String, serde_json::Value>,
+) -> Option<String> {
+    if let Some(c) = claim {
+        return claims.get(c).and_then(|v| match v {
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Number(n) => Some(n.to_string()),
+            serde_json::Value::Bool(b) => Some(b.to_string()),
+            _ => None,
+        });
+    }
+    let expr = expr?.trim();
+    if let Some((lhs, rhs)) = expr.split_once('+') {
+        let l = eval_expr_atom(lhs.trim(), claims)?;
+        let r = eval_expr_atom(rhs.trim(), claims)?;
+        return Some(format!("{l}{r}"));
+    }
+    eval_expr_atom(expr, claims)
+}
+
+fn eval_expr_atom(
+    atom: &str,
+    claims: &serde_json::Map<String, serde_json::Value>,
+) -> Option<String> {
+    if let Some(lit) = strip_quotes(atom) {
+        return Some(lit.to_owned());
+    }
+    if let Some(key) = atom.strip_prefix("claims.") {
+        return eval_claim_string(Some(key), None, claims);
+    }
+    None
+}
+
+fn eval_claim_list(
+    claim: Option<&str>,
+    expr: Option<&str>,
+    claims: &serde_json::Map<String, serde_json::Value>,
+) -> Vec<String> {
+    if let Some(c) = claim {
+        return extract_string_list(claims.get(c));
+    }
+    let Some(expr) = expr.map(str::trim) else {
+        return Vec::new();
+    };
+    if let Some(key) = expr.strip_prefix("claims.") {
+        return extract_string_list(claims.get(key));
+    }
+    eval_claim_string(None, Some(expr), claims)
+        .into_iter()
+        .collect()
+}
+
+fn eval_simple_claim_predicate(
+    expr: &str,
+    claims: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    let e = expr.trim();
+    if let Some((lhs, rhs)) = e.split_once("==") {
+        let l = lhs.trim();
+        let r = rhs.trim();
+        if let Some(key) = l.strip_prefix("claims.") {
+            return match (claims.get(key), r) {
+                (Some(serde_json::Value::Bool(b)), "true") => *b,
+                (Some(serde_json::Value::Bool(b)), "false") => !*b,
+                (Some(serde_json::Value::String(s)), rhs_lit) => {
+                    strip_quotes(rhs_lit).is_some_and(|want| s == want)
+                }
+                _ => false,
+            };
+        }
+    }
+    if let Some((lhs, rhs)) = e.split_once("!=") {
+        let l = lhs.trim();
+        let r = rhs.trim();
+        if let Some(key) = l.strip_prefix("claims.") {
+            return match (claims.get(key), r) {
+                (Some(serde_json::Value::String(s)), rhs_lit) => {
+                    strip_quotes(rhs_lit).is_some_and(|bad| s != bad)
+                }
+                (None, _) => true,
+                _ => false,
+            };
+        }
+    }
+    false
+}
+
+fn eval_simple_user_predicate(expr: &str, identity: &Identity) -> bool {
+    let e = expr.trim();
+    let (negated, inner) = match e.strip_prefix('!') {
+        Some(rest) => (true, rest.trim()),
+        None => (false, e),
+    };
+    let result = if let Some(arg) = inner
+        .strip_prefix("user.username.startsWith(")
+        .and_then(|s| s.strip_suffix(')'))
+        .and_then(|s| strip_quotes(s.trim()))
+    {
+        identity.username.starts_with(arg)
+    } else if let Some(arg) = inner
+        .strip_prefix("user.groups.exists(g, g == ")
+        .and_then(|s| s.strip_suffix(')'))
+        .and_then(|s| strip_quotes(s.trim()))
+    {
+        identity.groups.iter().any(|g| g == arg)
+    } else {
+        false
+    };
+    if negated { !result } else { result }
+}
+
+fn strip_quotes(s: &str) -> Option<&str> {
+    s.strip_prefix('\'')
+        .and_then(|r| r.strip_suffix('\''))
+        .or_else(|| s.strip_prefix('"').and_then(|r| r.strip_suffix('"')))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use crate::clock::FixedClock;
+    use ring::rand::SystemRandom;
+    use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _};
+
+    fn make_es256_key() -> (EcdsaKeyPair, OidcJwk) {
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
+            .unwrap();
+        let pub_bytes = kp.public_key().as_ref();
+        assert_eq!(pub_bytes.len(), 65);
+        let jwk = OidcJwk {
+            kty: "EC".to_owned(),
+            key_use: "sig".to_owned(),
+            kid: "k-es256-1".to_owned(),
+            alg: "ES256".to_owned(),
+            crv: "P-256".to_owned(),
+            x: B64URL.encode(&pub_bytes[1..33]),
+            y: B64URL.encode(&pub_bytes[33..65]),
+            n: String::new(),
+            e: String::new(),
+        };
+        (kp, jwk)
+    }
+
+    fn sign_es256_jwt(kp: &EcdsaKeyPair, header_json: &str, payload_json: &str) -> String {
+        let rng = SystemRandom::new();
+        let h = B64URL.encode(header_json.as_bytes());
+        let p = B64URL.encode(payload_json.as_bytes());
+        let signing_input = format!("{h}.{p}");
+        let sig = kp.sign(&rng, signing_input.as_bytes()).unwrap();
+        let s = B64URL.encode(sig.as_ref());
+        format!("{signing_input}.{s}")
+    }
+
+    #[test]
+    fn authentication_configuration_json_parses_and_verifies_oidc_jwt() {
+        let (kp, jwk) = make_es256_key();
+        let jwks = OidcJwksDocument { keys: vec![jwk] };
+        let cfg_json = r#"{
+            "apiVersion": "apiserver.config.k8s.io/v1",
+            "kind": "AuthenticationConfiguration",
+            "jwt": [{
+                "issuer": {
+                    "url": "https://dex.example.com",
+                    "audiences": ["rustkube-api"],
+                    "audienceMatchPolicy": "MatchAny"
+                },
+                "claimMappings": {
+                    "username": { "claim": "email", "prefix": "oidc:" },
+                    "groups": { "claim": "groups", "prefix": "oidc:" },
+                    "uid": { "claim": "sub" },
+                    "extra": [{ "key": "example.com/tenant", "valueExpression": "claims.tenant" }]
+                },
+                "claimValidationRules": [
+                    { "expression": "claims.email_verified == true", "message": "email must be verified" }
+                ],
+                "userValidationRules": [
+                    { "expression": "!user.username.startsWith('system:')", "message": "reserved prefix" }
+                ]
+            }]
+        }"#;
+        let cfg = AuthenticationConfiguration::from_json(cfg_json).unwrap();
+        let auth = Arc::new(
+            OidcJwtAuthenticator::new(cfg.jwt[0].clone(), jwks.to_verification_keys()).unwrap(),
+        );
+        let chain = OidcAuthenticatorChain::new(vec![auth]);
+
+        let now = 1_750_000_000;
+        let clock = FixedClock::new(now);
+        let hdr = r#"{"alg":"ES256","kid":"k-es256-1"}"#;
+        let pay = format!(
+            r#"{{"iss":"https://dex.example.com","sub":"u-42","email":"alice@example.com","email_verified":true,"groups":["dev","sre"],"tenant":"acme","aud":["rustkube-api"],"exp":{},"nbf":{}}}"#,
+            now + 300,
+            now - 10
+        );
+        let tok = sign_es256_jwt(&kp, hdr, &pay);
+        let verified = chain.authenticate(&tok, &[], &clock).unwrap();
+        assert_eq!(verified.identity.username, "oidc:alice@example.com");
+        assert_eq!(verified.identity.uid, "u-42");
+        assert_eq!(
+            verified.identity.groups,
+            vec!["oidc:dev", "oidc:sre", GROUP_SYSTEM_AUTHENTICATED]
+        );
+        assert_eq!(
+            verified.identity.extra.get("example.com/tenant"),
+            Some(&vec!["acme".to_owned()])
+        );
+        assert_eq!(verified.matched_audiences, vec!["rustkube-api"]);
+
+        // Also works through AuthenticatorChain::with_oidc.
+        let full_chain = crate::chain::AuthenticatorChain::new().with_oidc(Arc::new(chain));
+        let auth_hdr = format!("Bearer {tok}");
+        let req = crate::chain::AuthRequest {
+            authorization_header: Some(&auth_hdr),
+            ..crate::chain::AuthRequest::default()
+        };
+        let out = full_chain
+            .authenticate(&req, &crate::jwt::AllowAllBoundObjects, &clock)
+            .unwrap();
+        assert_eq!(out.method, crate::chain::AuthMethod::OidcJwt);
+        assert_eq!(out.identity.username, "oidc:alice@example.com");
+
+        // Unverified email fails claimValidationRules.
+        let bad_pay = format!(
+            r#"{{"iss":"https://dex.example.com","sub":"u-42","email":"alice@example.com","email_verified":false,"aud":["rustkube-api"],"exp":{}}}"#,
+            now + 300
+        );
+        let bad_tok = sign_es256_jwt(&kp, hdr, &bad_pay);
+        let bad_hdr = format!("Bearer {bad_tok}");
+        let bad_req = crate::chain::AuthRequest {
+            authorization_header: Some(&bad_hdr),
+            ..crate::chain::AuthRequest::default()
+        };
+        assert!(
+            full_chain
+                .authenticate(&bad_req, &crate::jwt::AllowAllBoundObjects, &clock)
+                .is_err()
+        );
+
+        // Expired token fails.
+        let exp_pay = format!(
+            r#"{{"iss":"https://dex.example.com","sub":"u-42","email":"alice@example.com","email_verified":true,"aud":["rustkube-api"],"exp":{}}}"#,
+            now - 120
+        );
+        let exp_tok = sign_es256_jwt(&kp, hdr, &exp_pay);
+        let exp_hdr = format!("Bearer {exp_tok}");
+        let exp_req = crate::chain::AuthRequest {
+            authorization_header: Some(&exp_hdr),
+            ..crate::chain::AuthRequest::default()
+        };
+        assert!(
+            full_chain
+                .authenticate(&exp_req, &crate::jwt::AllowAllBoundObjects, &clock)
+                .is_err()
+        );
+    }
+}

@@ -46,6 +46,7 @@ pub mod jwt;
 pub mod kubeconfig;
 pub mod legacy;
 pub mod oidc;
+pub mod oidc_auth;
 pub mod x509;
 
 pub use ca::{
@@ -98,5 +99,13 @@ pub use legacy::{
 pub use oidc::{
     Jwk, JwksDocument, OIDC_DISCOVERY_PATH, OIDC_JWKS_PATH, OidcDiscoveryDocument,
     validate_jwks_uri, validate_service_account_issuer,
+};
+pub use oidc_auth::{
+    AUTHENTICATION_CONFIG_API_VERSION, AUTHENTICATION_CONFIG_KIND, AnonymousAuthCondition,
+    AnonymousAuthConfig, AudienceMatchPolicy, AuthenticationConfiguration, ClaimMappings,
+    ClaimOrExpression, ClaimValidationRule, ExtraMapping, JwtAuthenticatorConfig,
+    OidcAuthenticatorChain, OidcIssuerConfig, OidcJwk, OidcJwksDocument, OidcJwsAlg,
+    OidcJwtAuthenticator, OidcVerificationKey, PrefixedClaimOrExpression, UserValidationRule,
+    VerifiedOidcToken,
 };
 pub use x509::{CaBundle, MemoLookup, X509Authenticator, X509ConnCache};

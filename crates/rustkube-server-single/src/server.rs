@@ -706,8 +706,11 @@ where
         agent_join,
         config.csr_controller_config().is_some(),
         config.effective_authorization_modes(),
-        config.authorization_config.as_deref(),
-        config.authorization_webhook_config_file.as_deref(),
+        config.auth_audit_files.authorization_config.as_deref(),
+        config
+            .auth_audit_files
+            .authorization_webhook_config_file
+            .as_deref(),
     ) {
         Ok(v) => v,
         Err(e) => {
@@ -720,7 +723,7 @@ where
         config.audit_log_path.as_deref(),
     )
     .and_then(|sink| {
-        if let Some(policy_path) = config.audit_policy_file.as_deref() {
+        if let Some(policy_path) = config.auth_audit_files.audit_policy_file.as_deref() {
             let policy = crate::audit_policy::AuditPolicy::from_file(policy_path)?;
             Ok(sink.with_policy(Arc::new(policy)))
         } else {
@@ -2565,8 +2568,11 @@ async fn start_ha_control_plane(
         agent_join,
         config.csr_controller_config().is_some(),
         config.effective_authorization_modes(),
-        config.authorization_config.as_deref(),
-        config.authorization_webhook_config_file.as_deref(),
+        config.auth_audit_files.authorization_config.as_deref(),
+        config
+            .auth_audit_files
+            .authorization_webhook_config_file
+            .as_deref(),
     ) {
         Ok(v) => v,
         Err(e) => {
@@ -2579,7 +2585,7 @@ async fn start_ha_control_plane(
         config.audit_log_path.as_deref(),
     )
     .and_then(|sink| {
-        if let Some(policy_path) = config.audit_policy_file.as_deref() {
+        if let Some(policy_path) = config.auth_audit_files.audit_policy_file.as_deref() {
             let policy = crate::audit_policy::AuditPolicy::from_file(policy_path)?;
             Ok(sink.with_policy(Arc::new(policy)))
         } else {
