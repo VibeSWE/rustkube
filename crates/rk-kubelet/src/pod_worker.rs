@@ -26,7 +26,7 @@
 //! recreates a sandbox or reruns containers; it only cleans up and keeps the
 //! recorded terminal status (upstream `pod_workers.go`).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -78,9 +78,9 @@ use crate::volume_expansion::{
     expand_claim_volume,
 };
 use crate::volumes::{
-    ImageVolume, PodVolumes, RuntimeUse, SourceKey, VolumeKind, VolumeManager, VolumePlan,
-    VolumeSources, container_mounts, fetch_volume_sources_cached, forced_read_only,
-    plan_independent_volumes, plan_resolved_csi_volumes, plan_volumes,
+    CsiFetchCtx, CsiMaterialization, ImageVolume, PodVolumes, RuntimeUse, SourceKey, VolumeKind,
+    VolumeManager, VolumePlan, VolumeSources, container_mounts, fetch_cached_for_pod,
+    forced_read_only, plan_independent_volumes, plan_resolved_csi_volumes, plan_volumes,
     pod_has_downward_api_volumes, pod_has_uncached_dynamic_volumes, waiting_claims,
 };
 
@@ -1131,6 +1131,10 @@ struct PodState {
     expansion_error: HashMap<String, String>,
     /// Back-off after a failed bound-token refresh (`None` = no failure).
     token_retry: Option<(Instant, Duration)>,
+    /// Back-off after an isolated CSI refresh error (`None` = no failure).
+    /// Always advanced with post-await completion time on every failed attempt
+    /// and cleared once healthy (PR52-A2-04-R2-02).
+    csi_refresh_retry: Option<(Instant, Duration)>,
     /// Containers killed by a failed liveness / startup probe (restarted
     /// unless `restartPolicy: Never`, whatever their exit code).
     probe_killed: HashSet<String>,
@@ -2116,19 +2120,60 @@ impl<E: KubeletEnv> Worker<E> {
         Ok(s)
     }
 
+    /// Which CSI volumes are already established on disk for this pod: only
+    /// established publications may retain their prior resolved spec across a
+    /// refresh failure (PR52-A2-04-R2-01).
+    async fn csi_materialization(&self) -> CsiMaterialization {
+        if let Some(v) = &self.st.volumes {
+            return CsiMaterialization::Mounted(v.paths.keys().cloned().collect());
+        }
+        let Some(prev) = &self.st.sources else {
+            return CsiMaterialization::Unmounted;
+        };
+        let Ok(plans) = plan_resolved_csi_volumes(&self.pod, prev, &self.facts()) else {
+            return CsiMaterialization::Unmounted;
+        };
+        if plans.is_empty() {
+            return CsiMaterialization::Unmounted;
+        }
+        let vols = Arc::clone(&self.sh.deps.volumes);
+        let uid = self.uid.clone();
+        let mounted = tokio::task::spawn_blocking(move || {
+            plans
+                .into_iter()
+                .filter_map(|p| match p.kind {
+                    VolumeKind::Csi(v) if vols.csi_published(&uid, &p.name, &v) => Some(p.name),
+                    _ => None,
+                })
+                .collect::<BTreeSet<String>>()
+        })
+        .await
+        .unwrap_or_default();
+        if mounted.is_empty() {
+            CsiMaterialization::Unmounted
+        } else {
+            CsiMaterialization::Mounted(mounted)
+        }
+    }
+
     /// Re-reads ConfigMaps / Secrets and returns the **pending** sources
     /// without committing them: with `refresh_tokens`, bound tokens whose
     /// refresh deadline passed are re-requested, and the caller commits the
     /// new deadline only after `vols.setup` materialised the token.
     async fn fetch_sources(&self, refresh_tokens: bool) -> Result<Arc<VolumeSources>> {
         let now = self.sh.deps.clock.now();
-        fetch_volume_sources_cached(
-            &self.sh.deps.client,
-            &self.sh.ctx,
+        let established = self.csi_materialization().await;
+        let fetch = CsiFetchCtx::new(
             &self.pod,
             self.st.sources.as_deref(),
             now,
             refresh_tokens,
+            Some(&established),
+        );
+        fetch_cached_for_pod(
+            &self.sh.deps.client,
+            &self.sh.ctx,
+            &fetch,
             &self.sh.volume_cache,
         )
         .await
@@ -2852,18 +2897,42 @@ impl<E: KubeletEnv> Worker<E> {
         // A failed refresh is retried with back-off, never in a tight loop.
         let retry_ok = self.st.token_retry.is_none_or(|(at, _)| now >= at);
         let token_due = retry_ok && token_at.is_some_and(|t| wall >= t);
-        if periodic_due || token_due {
-            let skip_unchanged = !token_due
+        let csi_retry_due = self.st.csi_refresh_retry.is_some_and(|(at, _)| now >= at);
+        if periodic_due || token_due || csi_retry_due {
+            let unchanged = !token_due
+                && !csi_retry_due
                 && self
                     .current_volume_refresh_stamp()
                     .is_some_and(|cur| self.st.volume_refresh_stamp.as_ref() == Some(&cur));
-            if !skip_unchanged {
-                match Box::pin(self.refresh_volumes()).await {
-                    Ok(()) => self.st.token_retry = None,
+            // Projection revisions do not cover CSIDriver.spec.requiresRepublish.
+            let check_drivers = self
+                .st
+                .sources
+                .as_ref()
+                .is_some_and(|prev| !prev.claims.is_empty() || !prev.inline_csi.is_empty());
+            if !unchanged || check_drivers {
+                let res = Box::pin(self.refresh_volumes(unchanged)).await;
+                let done = Instant::now();
+                match res {
+                    Ok(csi_failed) => {
+                        self.st.token_retry = None;
+                        if csi_failed {
+                            let d = next_token_retry(self.st.csi_refresh_retry.map(|(_, d)| d));
+                            self.st.csi_refresh_retry = Some((done + d, d));
+                        } else {
+                            self.st.csi_refresh_retry = None;
+                        }
+                    }
                     Err(e) => {
                         if token_at.is_some_and(|t| wall >= t) {
                             let d = next_token_retry(self.st.token_retry.map(|(_, d)| d));
-                            self.st.token_retry = Some((now + d, d));
+                            self.st.token_retry = Some((done + d, d));
+                        }
+                        // PR52-A2-04-R2-02: never leave an expired CSI retry
+                        // deadline armed after a failed refresh attempt.
+                        if self.st.csi_refresh_retry.is_some() {
+                            let d = next_token_retry(self.st.csi_refresh_retry.map(|(_, d)| d));
+                            self.st.csi_refresh_retry = Some((done + d, d));
                         }
                         let msg = mount_failed_message("MountVolume.SetUp failed", e.detail());
                         self.record("", EventType::Warning, reason::FAILED_MOUNT, &msg)
@@ -2872,7 +2941,8 @@ impl<E: KubeletEnv> Worker<E> {
                 }
             }
             if periodic_due {
-                self.st.volumes_refresh_at = Some(now + self.sh.config.volume_refresh_interval);
+                self.st.volumes_refresh_at =
+                    Some(Instant::now() + self.sh.config.volume_refresh_interval);
                 if !self.st.mount_expansion_pending && self.st.volumes.is_some() {
                     // Online expansion of the running pod's CSI claims
                     // (errors are recorded per volume, never fatal here).
@@ -2880,8 +2950,12 @@ impl<E: KubeletEnv> Worker<E> {
                 }
             }
         }
+        let now_after = Instant::now();
         if let Some(at) = self.st.volumes_refresh_at {
-            self.set_wake(at.saturating_duration_since(now));
+            self.set_wake(at.saturating_duration_since(now_after));
+        }
+        if let Some((at, _)) = self.st.csi_refresh_retry {
+            self.set_wake(at.saturating_duration_since(now_after));
         }
         let wall = self.sh.deps.clock.now();
         if let Some(t) = self
@@ -2915,11 +2989,15 @@ impl<E: KubeletEnv> Worker<E> {
     /// the old, due deadline and the refresh is retried with the short
     /// back-off. A failed full setup keeps every pinned root as it is and
     /// refreshes the pod's healthy existing CSI publications instead.
-    async fn refresh_volumes(&mut self) -> Result<()> {
-        // Delivering independent projections can move the next token
-        // deadline forward even when the full setup fails. Only a complete
-        // setup may restore the stamp and suppress a later periodic retry.
-        self.st.volume_refresh_stamp = None;
+    ///
+    /// Returns `Ok(true)` when independent projections succeeded but one or
+    /// more isolated CSI refreshes failed (arming `csi_refresh_retry`), or
+    /// `Ok(false)` when every refresh succeeded cleanly.
+    async fn refresh_volumes(&mut self, unchanged: bool) -> Result<bool> {
+        // A partial refresh may advance the token deadline while setup
+        // still needs retrying. Restore the stamp only on complete success
+        // or after confirming the stored bindings are unchanged.
+        let previous_stamp = self.st.volume_refresh_stamp.take();
         // A refresh may (re)publish an image volume: shared image-GC gate.
         let sh = Arc::clone(&self.sh);
         let _publication = if has_image_volumes(&self.pod) {
@@ -2930,6 +3008,33 @@ impl<E: KubeletEnv> Worker<E> {
         let watch_seq_before = self.sh.volume_cache.watch_update_seq();
         let mut pending = self.fetch_sources(true).await?;
         let stamp_before_setup = self.current_volume_refresh_stamp_if_unchanged(watch_seq_before);
+        if unchanged
+            && previous_stamp.is_some()
+            && previous_stamp == stamp_before_setup
+            && pending.csi_refresh_errors.is_empty()
+            && self.st.sources.as_ref().is_some_and(|prev| {
+                prev.claims == pending.claims
+                    && prev.inline_csi == pending.inline_csi
+                    && prev.token_lifetimes == pending.token_lifetimes
+                    && prev.tokens == pending.tokens
+            })
+        {
+            // The live driver policy still permits reuse. Keep the published
+            // sources and avoid setting up all the pod's volumes again.
+            self.st.volume_refresh_stamp = previous_stamp;
+            return Ok(false);
+        }
+        let mut csi_failed = !pending.csi_refresh_errors.is_empty();
+        if csi_failed {
+            let why: Vec<String> = pending
+                .csi_refresh_errors
+                .iter()
+                .map(|(name, err)| format!("volume {name:?}: {err}"))
+                .collect();
+            let msg = mount_failed_message("MountVolume.SetUp failed", &why.join("; "));
+            self.record("", EventType::Warning, reason::FAILED_MOUNT, &msg)
+                .await;
+        }
         let waiting = waiting_claims(&self.pod, &pending);
         let held = !waiting.is_empty();
         if held || self.st.volumes.is_some() {
@@ -2938,14 +3043,14 @@ impl<E: KubeletEnv> Worker<E> {
                 report: false,
                 csi: held,
             };
-            Box::pin(self.refresh_independent(Arc::clone(&pending), refresh)).await?;
+            csi_failed |= Box::pin(self.refresh_independent(Arc::clone(&pending), refresh)).await?;
         }
         if held {
             self.st.sources = None;
             let cleared = Arc::make_mut(&mut pending).clear_payloads();
             self.st.sources = Some(pending);
             self.st.sources_stale = cleared;
-            return Ok(());
+            return Ok(csi_failed);
         }
         if self.st.volumes.is_none() {
             // A fresh worker whose volumes are not set up (its claim no
@@ -2955,7 +3060,7 @@ impl<E: KubeletEnv> Worker<E> {
             self.st.waiting_projections = false;
             self.st.sandbox_retry_at = None;
             self.set_wake(Duration::ZERO);
-            return Ok(());
+            return Ok(csi_failed);
         }
         match Box::pin(self.full_refresh(&pending)).await {
             Ok(v) => {
@@ -2964,13 +3069,15 @@ impl<E: KubeletEnv> Worker<E> {
                 self.st.sources = None;
                 let cleared = Arc::make_mut(&mut pending).clear_payloads();
                 self.st.volumes = Some(v);
-                self.st.volume_refresh_stamp = stamp_before_setup;
+                if !csi_failed {
+                    self.st.volume_refresh_stamp = stamp_before_setup;
+                }
                 self.st.sources = Some(pending);
                 self.st.sources_stale = cleared;
-                Ok(())
+                Ok(csi_failed)
             }
             Err(e) => {
-                self.refresh_csi_or_report().await;
+                let _ = self.refresh_csi_or_report().await;
                 Err(e)
             }
         }
@@ -3003,7 +3110,7 @@ impl<E: KubeletEnv> Worker<E> {
         &mut self,
         pending: Arc<VolumeSources>,
         refresh: Projections<'_>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let Projections {
             waiting,
             report,
@@ -3028,11 +3135,13 @@ impl<E: KubeletEnv> Worker<E> {
         // already published refresh too (a recovered publication's
         // republish, `requiresRepublish`, rotated Secrets); new mounts stay
         // gated and a failure here never holds the projections above.
-        if csi {
-            self.refresh_csi_or_report().await;
-        }
+        let csi_failed = if csi {
+            self.refresh_csi_or_report().await
+        } else {
+            false
+        };
         if !report {
-            return Ok(());
+            return Ok(csi_failed);
         }
         let why: Vec<String> = waiting
             .iter()
@@ -3041,7 +3150,7 @@ impl<E: KubeletEnv> Worker<E> {
         let msg = mount_failed_message("MountVolume.SetUp failed", &why.join("; "));
         self.record("", EventType::Warning, reason::FAILED_MOUNT, &msg)
             .await;
-        Ok(())
+        Ok(csi_failed)
     }
 
     /// rc17 audit2 RC16FC-06-D: refreshes the pod's resolved CSI claims
@@ -3343,18 +3452,21 @@ impl<E: KubeletEnv> Worker<E> {
         self.record("", EventType::Warning, reason::FAILED_MOUNT, &msg)
             .await;
         if running {
-            self.refresh_csi_or_report().await;
+            let _ = self.refresh_csi_or_report().await;
         }
         self.retry_sandbox();
     }
 
     /// [`Self::refresh_existing_csi`], a failure reported as `FailedMount`.
-    async fn refresh_csi_or_report(&mut self) {
+    /// Returns `true` if `refresh_existing_csi` errored.
+    async fn refresh_csi_or_report(&mut self) -> bool {
         if let Err(e) = Box::pin(self.refresh_existing_csi()).await {
             let msg = mount_failed_message("MountVolume.SetUp failed", e.detail());
             self.record("", EventType::Warning, reason::FAILED_MOUNT, &msg)
                 .await;
+            return true;
         }
+        false
     }
 
     /// The projections of a fresh worker's running pod whose volume setup

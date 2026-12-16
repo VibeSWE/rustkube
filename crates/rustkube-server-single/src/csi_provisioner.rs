@@ -1638,6 +1638,12 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
         let created = tokio::task::spawn_blocking(move || driver.create_volume(&req)).await;
         let volume = match created {
             Ok(Ok(resp)) => resp.volume,
+            // A writable source or a concurrent source operation can defer
+            // a clone. Retry with backoff even if no API object changes.
+            Ok(Err(status)) if source.is_some() && status.code() == rk_csi_node::Code::Aborted => {
+                self.retries.failed(&key);
+                return;
+            }
             Ok(Err(status)) => {
                 let msg = format!(
                     "failed to provision volume with StorageClass {:?}: {:?}: {}",
@@ -3199,12 +3205,269 @@ mod tests {
         assert_eq!(std::fs::read(copy).expect("read"), b"old");
     }
 
-    fn test_driver(tmp: &tempfile::TempDir) -> LocalDriver {
+    const COPY_KEY: &str = "pvc/ns1/copy";
+
+    struct PortableClone {
+        p: Provisioner<HookClient>,
+        class: StorageClass,
+        target: PersistentVolumeClaim,
+        id: String,
+        source: rk_csi_local::VolumeRecord,
+    }
+
+    impl PortableClone {
+        async fn new(tmp: &tempfile::TempDir) -> Self {
+            let mut cfg = test_driver_config(tmp);
+            cfg.backend = rk_csi_local::BackendSelection::Portable;
+            cfg.stage_unstage = false;
+            cfg.publish_mode = rk_csi_local::PublishMode::Symlink;
+            let (client, p) =
+                provisioner_with_driver(LocalDriver::open(cfg).expect("portable"), false);
+            let mut class = class("imm", DRIVER_NAME, false);
+            class.mount_options.clear();
+            let target = clone_claim();
+            let id = volume_name_for(&target).expect("id");
+            let (claim, pv) = clone_fixture(&p.driver, &class);
+            let source = p.driver.volume(&pv.metadata.name).expect("source");
+            let opts = CreateOptions::default();
+            client
+                .create_typed(&p.ctx, &Kube::new(class.clone()), &opts)
+                .await
+                .expect("class");
+            client
+                .create_typed(&p.ctx, &Kube::new(target.clone()), &opts)
+                .await
+                .expect("target");
+            client
+                .create_typed(&p.ctx, &Kube::new(claim), &opts)
+                .await
+                .expect("source");
+            client
+                .create_typed(&p.ctx, &Kube::new(pv), &opts)
+                .await
+                .expect("source PV");
+            Self {
+                p,
+                class,
+                target,
+                id,
+                source,
+            }
+        }
+
+        async fn reconcile(&mut self) {
+            let classes = [Arc::new(Kube::new(self.class.clone()))];
+            let claims = [Arc::new(Kube::new(self.target.clone()))];
+            Box::pin(self.p.pass(&classes, &[], &claims)).await;
+        }
+
+        async fn assert_pending(&self) {
+            assert!(self.p.retries.due.contains_key(COPY_KEY));
+            assert!(self.p.driver.volume(&self.id).is_none());
+            let volumes = self.source.path.parent().expect("volumes");
+            assert_eq!(std::fs::read_dir(volumes).expect("volumes").count(), 1);
+            assert!(
+                self.p
+                    .client
+                    .get_typed::<PvObj>(
+                        &self.p.ctx,
+                        NamespaceScope::Cluster,
+                        &self.id,
+                        &GetOptions::default(),
+                    )
+                    .await
+                    .is_err_and(|e| e.is_not_found())
+            );
+        }
+
+        async fn retry(&mut self) -> std::path::PathBuf {
+            tokio::time::advance(RETRY_INITIAL).await;
+            self.reconcile().await;
+            assert!(
+                !self.p.retries.due.contains_key(COPY_KEY),
+                "{:?}",
+                self.p.retries.reported
+            );
+            let rec = self.p.driver.volume(&self.id).expect("clone");
+            assert_eq!(rec.phase, Phase::Ready);
+            assert!(!rec.uncommitted);
+            let pv = self
+                .p
+                .client
+                .get_typed::<PvObj>(
+                    &self.p.ctx,
+                    NamespaceScope::Cluster,
+                    &self.id,
+                    &GetOptions::default(),
+                )
+                .await
+                .expect("clone PV");
+            assert!(self.p.pv_matches_local_claim(&pv.0, &self.target, &self.id));
+            rec.path
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn portable_clone_waits_for_writer_to_unpublish() {
+        use rk_csi_node::csi::{NodePublishVolumeRequest, NodeUnpublishVolumeRequest};
+        use std::io::Write;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut c = Box::pin(PortableClone::new(&tmp)).await;
+        std::fs::create_dir_all(tmp.path().join("kubelet/csi")).expect("target root");
+        let mount = tmp.path().join("kubelet/csi/pod");
+        let target_path = mount.to_string_lossy().into_owned();
+        c.p.driver
+            .node_publish_volume(&NodePublishVolumeRequest {
+                volume_id: c.source.id.clone(),
+                target_path: target_path.clone(),
+                volume_capability: Some(volume_capability(&c.target, &c.class)),
+                ..NodePublishVolumeRequest::default()
+            })
+            .expect("publish read-write");
+        let mut writer = std::fs::File::create(mount.join("data")).expect("open");
+        writer.write_all(b"first").expect("partial update");
+        c.reconcile().await;
+        c.assert_pending().await;
+        assert!(!c.p.retries.reported.contains_key(COPY_KEY));
+        writer.write_all(b" second").expect("complete update");
+        drop(writer);
+        c.p.driver
+            .node_unpublish_volume(&NodeUnpublishVolumeRequest {
+                volume_id: c.source.id.clone(),
+                target_path,
+            })
+            .expect("unpublish");
+        let cloned = c.retry().await;
+        assert_eq!(
+            std::fs::read(cloned.join("data")).expect("read"),
+            b"first second"
+        );
+    }
+
+    /// [PR52-A2-08-R4-01] In a stage-disabled driver configuration, repeating
+    /// `NodePublishVolume` at an already-writable target with `readonly=true`
+    /// fails in symlink mode and must NOT overwrite the persisted writable
+    /// publication record: cloning must remain deferred until unpublish.
+    #[tokio::test(start_paused = true)]
+    async fn portable_clone_conflicting_ro_retry_keeps_writer_deferred() {
+        use rk_csi_node::csi::{NodePublishVolumeRequest, NodeUnpublishVolumeRequest};
+        use std::io::Write;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut c = Box::pin(PortableClone::new(&tmp)).await;
+        std::fs::create_dir_all(tmp.path().join("kubelet/csi")).expect("target root");
+        let mount = tmp.path().join("kubelet/csi/pod");
+        let target_path = mount.to_string_lossy().into_owned();
+        c.p.driver
+            .node_publish_volume(&NodePublishVolumeRequest {
+                volume_id: c.source.id.clone(),
+                target_path: target_path.clone(),
+                volume_capability: Some(volume_capability(&c.target, &c.class)),
+                ..NodePublishVolumeRequest::default()
+            })
+            .expect("publish read-write");
+        let mut writer = std::fs::File::create(mount.join("data")).expect("open");
+        writer.write_all(b"first").expect("partial update");
+
+        // Conflicting read-only retry on the same writable target is refused
+        // in symlink mode and must leave the writable record intact.
+        let err =
+            c.p.driver
+                .node_publish_volume(&NodePublishVolumeRequest {
+                    volume_id: c.source.id.clone(),
+                    target_path: target_path.clone(),
+                    readonly: true,
+                    volume_capability: Some(volume_capability(&c.target, &c.class)),
+                    ..NodePublishVolumeRequest::default()
+                })
+                .expect_err("symlink mode must refuse readonly=true");
+        assert_eq!(err.code(), rk_csi_node::Code::FailedPrecondition);
+
+        c.reconcile().await;
+        c.assert_pending().await;
+        writer.write_all(b" second").expect("complete update");
+        drop(writer);
+        c.p.driver
+            .node_unpublish_volume(&NodeUnpublishVolumeRequest {
+                volume_id: c.source.id.clone(),
+                target_path,
+            })
+            .expect("unpublish");
+        let cloned = c.retry().await;
+        assert_eq!(
+            std::fs::read(cloned.join("data")).expect("read"),
+            b"first second"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn portable_clone_rejects_socket_and_rolls_back() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut c = Box::pin(PortableClone::new(&tmp)).await;
+        let socket = c.source.path.join("service.sock");
+        drop(std::os::unix::net::UnixListener::bind(&socket).expect("socket"));
+        c.reconcile().await;
+        c.assert_pending().await;
+        assert!(
+            c.p.retries
+                .reported
+                .get(COPY_KEY)
+                .expect("reported error")
+                .contains("Socket")
+        );
+        std::fs::remove_file(socket).expect("unlink socket");
+        c.retry().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn portable_clone_waits_for_install_directory_sync() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut c = Box::pin(PortableClone::new(&tmp)).await;
+        let volumes = c.source.path.parent().expect("volumes").to_owned();
+        let original = volumes.metadata().expect("metadata").permissions();
+        // O_PATH lookup, mkdir and rename still work. Reopening "." for
+        // fsync fails without read permission when unprivileged; under
+        // privilege (CAP_DAC_OVERRIDE), arm the explicit sync_dir_fd fault
+        // hook so the durability failure branch is ALWAYS exercised.
+        std::fs::set_permissions(&volumes, std::fs::Permissions::from_mode(0o300)).expect("chmod");
+        let bypass = std::fs::File::open(&volumes).is_ok();
+        let _fault = if bypass {
+            std::fs::set_permissions(&volumes, original.clone()).expect("restore");
+            Some(rk_csi_local::state::inject_sync_dir_failure(
+                volumes.clone(),
+            ))
+        } else {
+            None
+        };
+        c.reconcile().await;
+        drop(_fault);
+        if !bypass {
+            std::fs::set_permissions(&volumes, original).expect("restore");
+        }
+        c.assert_pending().await;
+        assert!(
+            c.p.retries
+                .reported
+                .get(COPY_KEY)
+                .expect("reported error")
+                .contains(&format!("fsync {}", volumes.display()))
+        );
+        c.retry().await;
+    }
+
+    fn test_driver_config(tmp: &tempfile::TempDir) -> rk_csi_local::LocalDriverConfig {
         let mut cfg = rk_csi_local::LocalDriverConfig::new("n1", tmp.path().join("csi-local"));
         cfg.storage_base = Some(tmp.path().to_path_buf());
         cfg.allowed_target_roots = vec![tmp.path().join("kubelet/csi")];
         cfg.local_path_roots.clear();
-        LocalDriver::open(cfg).expect("open driver")
+        cfg
+    }
+
+    fn test_driver(tmp: &tempfile::TempDir) -> LocalDriver {
+        LocalDriver::open(test_driver_config(tmp)).expect("open driver")
     }
 
     fn mock_provisioner(
@@ -3581,8 +3844,14 @@ mod tests {
         tmp: &tempfile::TempDir,
         enforce_pv_api: bool,
     ) -> (HookClient, Provisioner<HookClient>) {
+        provisioner_with_driver(test_driver(tmp), enforce_pv_api)
+    }
+
+    fn provisioner_with_driver(
+        driver: LocalDriver,
+        enforce_pv_api: bool,
+    ) -> (HookClient, Provisioner<HookClient>) {
         let client = HookClient::new(enforce_pv_api);
-        let driver = test_driver(tmp);
         let prov = Provisioner {
             client: client.clone(),
             ctx: RequestContext::new(provisioner_identity()),

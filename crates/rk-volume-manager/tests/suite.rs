@@ -11703,3 +11703,289 @@ async fn r16_19_absent_stage_rebuild_honors_concurrent_hold_race() {
     assert_eq!(g_promoted.pv_uid, "uid-1");
     assert!(g_promoted.pending_pv_uid.is_empty());
 }
+
+/// [PR52-A2-01] When a CSI driver echoes an individual bound service-account
+/// token (extracted from the audience JSON map) in its gRPC Status message,
+/// neither `volume_status().last_error` nor `wait_for_pod_volumes_mounted`
+/// timeout errors may leak the token — in either `volume_context` or `secrets`
+/// token delivery mode — while retaining the gRPC status code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pr52_a2_01_driver_error_does_not_leak_individual_pod_token() {
+    #[derive(Clone)]
+    struct EchoBackend {
+        inner: InProcess,
+        echo_msg: Arc<str>,
+    }
+
+    impl VolumeBackend for EchoBackend {
+        async fn node_capabilities(&self, driver: &str) -> Result<NodeCapabilities, Status> {
+            self.inner.node_capabilities(driver).await
+        }
+        async fn node_stage_volume(
+            &self,
+            driver: &str,
+            req: NodeStageVolumeRequest,
+        ) -> Result<(), Status> {
+            self.inner.node_stage_volume(driver, req).await
+        }
+        async fn node_unstage_volume(
+            &self,
+            driver: &str,
+            req: NodeUnstageVolumeRequest,
+        ) -> Result<(), Status> {
+            self.inner.node_unstage_volume(driver, req).await
+        }
+        async fn node_publish_volume(
+            &self,
+            _driver: &str,
+            _req: NodePublishVolumeRequest,
+        ) -> Result<(), Status> {
+            Err(Status::new(Code::Unavailable, (*self.echo_msg).to_owned()))
+        }
+        async fn node_unpublish_volume(
+            &self,
+            driver: &str,
+            req: NodeUnpublishVolumeRequest,
+        ) -> Result<(), Status> {
+            self.inner.node_unpublish_volume(driver, req).await
+        }
+        async fn node_expand_volume(
+            &self,
+            driver: &str,
+            req: NodeExpandVolumeRequest,
+        ) -> Result<i64, Status> {
+            self.inner.node_expand_volume(driver, req).await
+        }
+    }
+
+    const SENTINEL: &str = "rk-a2-01-jwt-sentinel-9f336568";
+    let tokens_json = format!(
+        "{{\"api\":{{\"token\":\"{SENTINEL}\",\"expirationTimestamp\":\"2099-01-01T00:00:00Z\"}}}}"
+    );
+
+    for (mode, use_secrets) in [("context", false), ("secrets", true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mounts = FakeMounts::default();
+        let drv = driver("leak.csi.example.com", false, &mounts);
+        let backend = EchoBackend {
+            inner: in_process(&[&drv]),
+            echo_msg: Arc::from(format!("driver rejected jwt {SENTINEL} for audience api")),
+        };
+        let mgr = manager(dir.path(), backend, &mounts);
+
+        let p = uid(&format!("pod-a2-01-{mode}"));
+        let mut spec = csi_spec("leak.csi.example.com", "vol-tok", "pv-tok");
+        if use_secrets {
+            spec.publish_secrets.insert(
+                "csi.storage.k8s.io/serviceAccount.tokens".to_owned(),
+                tokens_json.clone(),
+            );
+        } else {
+            spec.publish_attributes.insert(
+                "csi.storage.k8s.io/serviceAccount.tokens".to_owned(),
+                tokens_json.clone(),
+            );
+        }
+        mgr.add_pod(
+            &pod(&format!("pod-a2-01-{mode}")).with_volume("data", VolumeSpec::Csi(Box::new(spec))),
+        )
+        .unwrap();
+
+        let key = UniqueVolumeName::csi("leak.csi.example.com", "vol-tok");
+        wait_until("publish error recorded", || {
+            mgr.volume_status(&key).and_then(|s| s.last_error).is_some()
+        })
+        .await;
+
+        let status_err = mgr.volume_status(&key).and_then(|s| s.last_error).unwrap();
+        assert!(
+            !status_err.contains(SENTINEL),
+            "mode={mode}: individual pod token leaked in volume_status.last_error: {status_err}"
+        );
+        assert!(
+            status_err.contains("UNAVAILABLE"),
+            "mode={mode}: gRPC code must be preserved: {status_err}"
+        );
+
+        let timeout_err = mgr
+            .wait_for_pod_volumes_mounted(&p, Duration::from_millis(200))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !timeout_err.contains(SENTINEL),
+            "mode={mode}: individual pod token leaked in timeout error: {timeout_err}"
+        );
+        assert!(
+            timeout_err.contains("UNAVAILABLE"),
+            "mode={mode}: gRPC code must be preserved in timeout error: {timeout_err}"
+        );
+    }
+}
+
+#[derive(Clone)]
+struct SelectiveFailBackend {
+    inner: InProcess,
+    fail_pod_a: Arc<std::sync::atomic::AtomicBool>,
+    pod_a_failures: Arc<std::sync::atomic::AtomicUsize>,
+    pod_b_publishes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl VolumeBackend for SelectiveFailBackend {
+    async fn node_capabilities(&self, driver: &str) -> Result<NodeCapabilities, Status> {
+        self.inner.node_capabilities(driver).await
+    }
+    async fn node_stage_volume(
+        &self,
+        driver: &str,
+        req: NodeStageVolumeRequest,
+    ) -> Result<(), Status> {
+        self.inner.node_stage_volume(driver, req).await
+    }
+    async fn node_unstage_volume(
+        &self,
+        driver: &str,
+        req: NodeUnstageVolumeRequest,
+    ) -> Result<(), Status> {
+        self.inner.node_unstage_volume(driver, req).await
+    }
+    async fn node_publish_volume(
+        &self,
+        driver: &str,
+        req: NodePublishVolumeRequest,
+    ) -> Result<(), Status> {
+        use std::sync::atomic::Ordering;
+        if req.target_path.contains("/pod-a/") && self.fail_pod_a.load(Ordering::SeqCst) {
+            self.pod_a_failures.fetch_add(1, Ordering::SeqCst);
+            return Err(Status::new(Code::Unavailable, "transient pod-a failure"));
+        }
+        let res = self.inner.node_publish_volume(driver, req.clone()).await;
+        if res.is_ok() && req.target_path.contains("/pod-b/") {
+            self.pod_b_publishes.fetch_add(1, Ordering::SeqCst);
+        }
+        res
+    }
+    async fn node_unpublish_volume(
+        &self,
+        driver: &str,
+        req: NodeUnpublishVolumeRequest,
+    ) -> Result<(), Status> {
+        self.inner.node_unpublish_volume(driver, req).await
+    }
+    async fn node_expand_volume(
+        &self,
+        driver: &str,
+        req: NodeExpandVolumeRequest,
+    ) -> Result<i64, Status> {
+        self.inner.node_expand_volume(driver, req).await
+    }
+}
+
+/// [PR52-A2-03] When two pods share an RWX CSI volume handle and the first pod's
+/// `requiresRepublish` refresh fails with `Unavailable`, the second pod's refresh
+/// must still proceed promptly without unstaging, and the failing pod must stay
+/// `Published` while retrying with per-consumer backoff.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pr52_a2_03_shared_volume_republish_failure_does_not_starve_other_pod() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mounts = FakeMounts::default();
+    let drv = driver("shared.csi.example.com", true, &mounts);
+    let fail_pod_a = Arc::new(AtomicBool::new(false));
+    let pod_a_failures = Arc::new(AtomicUsize::new(0));
+    let pod_b_publishes = Arc::new(AtomicUsize::new(0));
+    let backend = SelectiveFailBackend {
+        inner: in_process(&[&drv]),
+        fail_pod_a: Arc::clone(&fail_pod_a),
+        pod_a_failures: Arc::clone(&pod_a_failures),
+        pod_b_publishes: Arc::clone(&pod_b_publishes),
+    };
+    let mut cfg = config(dir.path());
+    cfg.initial_backoff = Duration::from_millis(80);
+    cfg.max_backoff = Duration::from_millis(250);
+    let mgr = manager_with(cfg, backend, &mounts);
+
+    let make_spec = |pod_name: &str, generation: u64| {
+        let mut s = csi_spec("shared.csi.example.com", "vol-rwx", "pv-rwx");
+        s.requires_republish = true;
+        s.republish_generation = generation;
+        s.publish_attributes.insert(
+            "csi.storage.k8s.io/pod.name".to_owned(),
+            pod_name.to_owned(),
+        );
+        s
+    };
+
+    let p_a = uid("pod-a");
+    let p_b = uid("pod-b");
+    mgr.add_pod(
+        &pod("pod-a").with_volume("data", VolumeSpec::Csi(Box::new(make_spec("pod-a", 0)))),
+    )
+    .unwrap();
+    mgr.add_pod(
+        &pod("pod-b").with_volume("data", VolumeSpec::Csi(Box::new(make_spec("pod-b", 0)))),
+    )
+    .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p_a, T).await.unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p_b, T).await.unwrap();
+    assert_eq!(drv.call_count(NODE_STAGE_VOLUME), 1);
+    assert_eq!(pod_b_publishes.load(Ordering::SeqCst), 1);
+
+    // Inject persistent Unavailable errors for pod-a, advance pod-a first,
+    // then advance pod-b: pod-b must complete its refresh promptly while pod-a
+    // stays Published and keeps retrying.
+    fail_pod_a.store(true, Ordering::SeqCst);
+    mgr.add_pod(
+        &pod("pod-a").with_volume("data", VolumeSpec::Csi(Box::new(make_spec("pod-a", 1)))),
+    )
+    .unwrap();
+    wait_until("pod-a failed at least once", || {
+        pod_a_failures.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    assert_eq!(
+        mgr.mount_state(&p_a, "data"),
+        MountState::Published,
+        "failing refresh must not downgrade pod-a's live mount from Published"
+    );
+
+    mgr.add_pod(
+        &pod("pod-b").with_volume("data", VolumeSpec::Csi(Box::new(make_spec("pod-b", 1)))),
+    )
+    .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p_b, Duration::from_secs(3))
+        .await
+        .expect("pod-b refresh must not be starved by pod-a failures");
+    assert_eq!(pod_b_publishes.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        drv.call_count(NODE_UNSTAGE_VOLUME),
+        0,
+        "shared volume must not be unstaged during per-pod refresh failures"
+    );
+    assert_eq!(
+        mgr.mount_state(&p_a, "data"),
+        MountState::Published,
+        "pod-a must still remain Published after pod-b refreshes"
+    );
+
+    // Confirm pod-a continues retrying under per-pod backoff.
+    let seen = pod_a_failures.load(Ordering::SeqCst);
+    wait_until("pod-a retries refresh", || {
+        pod_a_failures.load(Ordering::SeqCst) > seen
+    })
+    .await;
+
+    // Once pod-a's fault clears, its refresh converges cleanly.
+    fail_pod_a.store(false, Ordering::SeqCst);
+    mgr.wait_for_pod_volumes_mounted(&p_a, T).await.unwrap();
+
+    mgr.remove_pod(&p_a);
+    mgr.remove_pod(&p_b);
+    assert!(mgr.wait_for_pod_volumes_torn_down(&p_a, T).await);
+    assert!(mgr.wait_for_pod_volumes_torn_down(&p_b, T).await);
+    wait_until("shared volume unstaged", || {
+        drv.call_count(NODE_UNSTAGE_VOLUME) == 1
+    })
+    .await;
+}
