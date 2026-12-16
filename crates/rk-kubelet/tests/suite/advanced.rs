@@ -699,6 +699,16 @@ impl SummaryProvider for FakeStats {
 }
 
 impl FakeStats {
+    fn set_disk_usage(&self, pod: &str, bytes: u64) {
+        self.0.lock().expect("stats lock").pods.insert(
+            format!("{NS}/{pod}"),
+            PodUsage {
+                disk_bytes: Some(bytes),
+                ..PodUsage::default()
+            },
+        );
+    }
+
     fn set_memory_available(&self, bytes: i64) {
         self.0.lock().expect("stats lock").observations.insert(
             Signal::MemoryAvailable,
@@ -721,6 +731,79 @@ impl FakeStats {
             },
         );
     }
+}
+
+fn local_storage_pod(name: &str, limit: &str) -> v1::Pod {
+    let mut c = container("app");
+    let mut limits = BTreeMap::new();
+    limits.insert("ephemeral-storage".to_owned(), q(limit));
+    c.resources.limits = Some(limits);
+    pod(name, vec![c])
+}
+
+/// Local storage pressure is resolved once a victim's resources are
+/// reclaimed. The API can retain the pod far beyond the next sample.
+#[tokio::test(start_paused = true)]
+async fn local_storage_eviction_continues_after_retained_victim() {
+    let interval = Duration::from_secs(5);
+    let mut cfg = config();
+    cfg.eviction = EvictionConfig {
+        thresholds: Vec::new(),
+        pressure_transition_period: Duration::from_secs(30),
+        max_pod_grace_period: 0,
+        monitoring_interval: interval,
+        ..EvictionConfig::default()
+    };
+    let h = Harness::start_with(cfg).await;
+    let stats = Arc::new(FakeStats::default());
+    h.kubelet
+        .eviction()
+        .set_provider(Arc::clone(&stats) as Arc<dyn SummaryProvider>);
+
+    h.create_pod(&local_storage_pod("ls-a", "1Mi"));
+    h.create_pod(&local_storage_pod("ls-b", "1Mi"));
+    ready(&h, "ls-a").await;
+    ready(&h, "ls-b").await;
+    let uid_a = h.pod("ls-a").expect("ls-a").metadata.uid;
+    let uid_b = h.pod("ls-b").expect("ls-b").metadata.uid;
+
+    let over_limit = u64::try_from(4 * MI).expect("positive usage");
+    stats.set_disk_usage("ls-a", over_limit);
+    wait_until(
+        "first local storage victim retained",
+        Duration::from_secs(20),
+        || h.kubelet.stage(&uid_a) == Some(WorkerStage::Retained),
+    )
+    .await;
+    assert!(
+        h.pod("ls-a")
+            .expect("retained")
+            .metadata
+            .deletion_timestamp
+            .is_none()
+    );
+    assert_ne!(h.kubelet.stage(&uid_b), Some(WorkerStage::Retained));
+    stats.set_disk_usage("ls-b", over_limit);
+    let budget = 3 * interval;
+    assert!(budget < rk_kubelet::eviction::POD_CLEANUP_TIMEOUT);
+    wait_until(
+        "second local storage victim retained before cleanup timeout",
+        budget,
+        || h.kubelet.stage(&uid_b) == Some(WorkerStage::Retained),
+    )
+    .await;
+    for (name, uid) in [("ls-a", &uid_a), ("ls-b", &uid_b)] {
+        wait_until("evicted victim status", Duration::from_secs(15), || {
+            h.pod(name).is_some_and(|p| {
+                p.status.phase == "Failed"
+                    && p.status.reason == "Evicted"
+                    && p.metadata.deletion_timestamp.is_none()
+            })
+        })
+        .await;
+        assert_eq!(h.kubelet.stage(uid), Some(WorkerStage::Retained));
+    }
+    h.kubelet.shutdown().await;
 }
 
 fn eviction_config() -> rk_kubelet::KubeletConfig {

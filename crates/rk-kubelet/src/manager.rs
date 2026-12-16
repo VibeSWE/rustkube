@@ -386,7 +386,7 @@ async fn eviction_loop<E: KubeletEnv>(sh: Arc<Shared<E>>, health: Arc<NodeHealth
                 w.notify_one();
             }
             tokio::select! {
-                () = sh.registry.wait_cleaned_up(&req.uid) => {}
+                () = sh.registry.wait_resources_reclaimed(&req.uid) => {}
                 () = tokio::time::sleep(POD_CLEANUP_TIMEOUT) => {}
                 _ = shutdown.changed() => return,
             }
