@@ -369,7 +369,22 @@ struct State {
     /// volume of the same driver and handle hash adopts one
     /// ([`adopt_unrecorded`]).
     unrecorded: BTreeMap<(String, String), PathBuf>,
+    /// Per-target holds (`pod_uid -> {spec_name}`) applied when kubelet
+    /// resolution fails or waits for a CSI volume (PR52-A2-04-R4-01,
+    /// PR52-A2-04-R4-02). While held, neither first setup nor republish runs
+    /// (including in-flight async preflights) and backoff is not accelerated,
+    /// while existing desired membership, pins, and uncertain publications
+    /// stay intact until resumed with fresh inputs or torn down.
+    held_targets: BTreeMap<PodUid, BTreeSet<String>>,
     closed: bool,
+}
+
+impl State {
+    fn is_target_held(&self, pod: &PodUid, spec_name: &str) -> bool {
+        self.held_targets
+            .get(pod)
+            .is_some_and(|names| names.contains(spec_name))
+    }
 }
 
 struct Shared<B> {
@@ -544,11 +559,40 @@ fn slot_ready(
         .is_some_and(|b| b.unpublish == unpublish && b.until > now)
 }
 
+/// Whether `slot` of `key` is currently a held desired target.
+fn is_slot_held(st: &State, key: &UniqueVolumeName, slot: &Slot) -> bool {
+    match slot {
+        Slot::Target(pod, dir) => st
+            .dsw
+            .volume(key)
+            .and_then(|d| d.pods.get(pod))
+            .is_some_and(|dm| dm.dir_name == *dir && st.is_target_held(pod, &dm.spec_name)),
+        _ => false,
+    }
+}
+
+/// Whether `op` is blocked by per-target holds (first setup, republish, or a
+/// first stage whose every desired consumer is held).
+fn is_op_held(st: &State, key: &UniqueVolumeName, op: &Op) -> bool {
+    match op {
+        Op::Publish { pod, mount, .. } => st.is_target_held(pod, &mount.spec_name),
+        Op::Stage { verify: false, .. } => st.dsw.volume(key).is_some_and(|d| {
+            !d.pods.is_empty()
+                && d.pods
+                    .iter()
+                    .all(|(p, dm)| st.is_target_held(p, &dm.spec_name))
+        }),
+        _ => false,
+    }
+}
+
 /// The earliest end of a back-off of `key` after `now`.
 fn next_retry(st: &State, key: &UniqueVolumeName, now: Instant) -> Option<Instant> {
     st.backoff
         .iter()
-        .filter(|((k, _), b)| k == key && b.until > now)
+        .filter(|((k, slot), b)| {
+            k == key && b.until > now && (b.unpublish || !is_slot_held(st, key, slot))
+        })
         .map(|(_, b)| b.until)
         .min()
 }
@@ -697,7 +741,7 @@ fn slot_op(
     turn: &Slot,
 ) -> Option<Op> {
     let (pod, dir) = match turn {
-        Slot::Verify => return verify_op(desired?, actual?),
+        Slot::Verify => return verify_op(st, desired?, actual?),
         Slot::Target(pod, dir) => (pod, dir.as_str()),
         _ => return None,
     };
@@ -726,18 +770,22 @@ fn slot_op(
             });
         }
     }
-    setup_op(desired?, actual, pod, want?)
+    setup_op(st, desired?, actual, pod, want?)
 }
 
 /// The setup `pod` (desired mount `dm`) needs: the driver's capabilities
 /// and the stage first, then its publish when it is not `Published`
 /// (`requiresRepublish` and changed built-in payloads included).
 fn setup_op(
+    st: &State,
     d: &DesiredVolume,
     actual: Option<&ActualVolume>,
     pod: &PodUid,
     dm: &DesiredMount,
 ) -> Option<Op> {
+    if st.is_target_held(pod, &dm.spec_name) {
+        return None;
+    }
     let mut staged = false;
     let mut mount_group = false;
     if let VolumeSpec::Csi(c) = &*d.spec {
@@ -753,7 +801,7 @@ fn setup_op(
         let global = actual.map_or(GlobalMountState::NotStaged, |a| a.global);
         if stage_required && !c.ephemeral {
             if global != GlobalMountState::Staged {
-                return Some(stage_op(d, c, mg, false));
+                return Some(stage_op(st, d, c, mg, false));
             }
             staged = true;
         }
@@ -796,10 +844,25 @@ fn setup_op(
 }
 
 /// The `NodeStageVolume` of `d` (spec `c`) for every desired pod.
-fn stage_op(d: &DesiredVolume, c: &CsiVolumeSpec, mount_group: bool, verify: bool) -> Op {
+fn stage_op(
+    st: &State,
+    d: &DesiredVolume,
+    c: &CsiVolumeSpec,
+    mount_group: bool,
+    verify: bool,
+) -> Op {
+    let consumers = if verify {
+        d.pods.keys().cloned().collect()
+    } else {
+        d.pods
+            .iter()
+            .filter(|(p, dm)| !st.is_target_held(p, &dm.spec_name))
+            .map(|(p, _)| p.clone())
+            .collect()
+    };
     Op::Stage {
         spec: c.clone(),
-        consumers: d.pods.keys().cloned().collect(),
+        consumers,
         mount_group: if mount_group {
             d.pods.values().find_map(|m| m.fs_group)
         } else {
@@ -810,7 +873,7 @@ fn stage_op(d: &DesiredVolume, c: &CsiVolumeSpec, mount_group: bool, verify: boo
 }
 
 /// The stage verify of a staged volume ([`ActualVolume::stage_verify`]).
-fn verify_op(d: &DesiredVolume, a: &ActualVolume) -> Option<Op> {
+fn verify_op(st: &State, d: &DesiredVolume, a: &ActualVolume) -> Option<Op> {
     let VolumeSpec::Csi(c) = &*d.spec else {
         return None;
     };
@@ -818,7 +881,7 @@ fn verify_op(d: &DesiredVolume, a: &ActualVolume) -> Option<Op> {
         && a.global == GlobalMountState::Staged
         && a.stage_required == Some(true)
         && !c.ephemeral;
-    staged.then(|| stage_op(d, c, a.mount_group == Some(true), true))
+    staged.then(|| stage_op(st, d, c, a.mount_group == Some(true), true))
 }
 
 /// [RC16FC-05-R9-03] Use the same decision at planning and dispatch.
@@ -2575,7 +2638,13 @@ async fn preflight<B: VolumeBackend>(
             ..
         }
     );
-    let reported = shared.lock().reported.contains(key);
+    let (reported, held) = {
+        let st = shared.lock();
+        (st.reported.contains(key), is_op_held(&st, key, &op))
+    };
+    if held {
+        return Preflight::Replan;
+    }
     let refreshed = shared.backend.refresh_spec(request, spec).await;
     let outcome = {
         let mut st = shared.lock();
@@ -2609,7 +2678,9 @@ async fn preflight<B: VolumeBackend>(
                         .dsw
                         .volume(key)
                         .and_then(|d| d.pods.get(pod))
-                        .is_some_and(|m| m.dir_name == *dir),
+                        .is_some_and(|m| {
+                            m.dir_name == *dir && !st.is_target_held(pod, &m.spec_name)
+                        }),
                     _ => true,
                 };
                 if still {
@@ -3644,19 +3715,93 @@ fn confirmed(m: &ActualPodMount) -> bool {
 
 /// `requiresRepublish` (upstream `MarkRemountRequired` when the kubelet
 /// re-processes a pod): every `Published` CSI publication of `pod` whose
-/// desired spec asks for it is published again.
+/// desired spec asks for it is published again, unless its target is
+/// explicitly held (in which case any pending remount is cleared).
 fn mark_remount_required(st: &mut State, pod: &PodUid, keys: &[UniqueVolumeName]) {
-    let State { dsw, asw, .. } = st;
+    let State {
+        dsw,
+        asw,
+        held_targets,
+        ..
+    } = st;
+    let held = held_targets.get(pod);
     for key in keys {
         let Some(want) = dsw.volume(key).and_then(|d| d.pods.get(pod)) else {
             continue;
         };
+        if held.is_some_and(|names| names.contains(&want.spec_name)) {
+            if let Some(m) = asw.volume_mut(key).and_then(|v| v.pods.get_mut(pod)) {
+                if m.dir_name == want.dir_name {
+                    m.remount = false;
+                }
+            }
+            continue;
+        }
         if !want.spec.as_csi().is_some_and(|c| c.requires_republish) {
             continue;
         }
         if let Some(m) = asw.volume_mut(key).and_then(|v| v.pods.get_mut(pod)) {
             if m.state == PodMountState::Published && m.dir_name == want.dir_name {
                 m.remount = true;
+            }
+        }
+    }
+}
+
+/// Clears any pending `remount` bit on every currently held desired target of
+/// `pod` so a newly applied hold suppresses stale queued republishes.
+fn clear_held_remounts(st: &mut State, pod: &PodUid) {
+    let State {
+        dsw,
+        asw,
+        held_targets,
+        ..
+    } = st;
+    let Some(held) = held_targets.get(pod) else {
+        return;
+    };
+    for key in dsw.pod_volumes(pod) {
+        let Some(want) = dsw.volume(key).and_then(|d| d.pods.get(pod)) else {
+            continue;
+        };
+        if !held.contains(&want.spec_name) {
+            continue;
+        }
+        if let Some(m) = asw.volume_mut(key).and_then(|v| v.pods.get_mut(pod)) {
+            if m.dir_name == want.dir_name {
+                m.remount = false;
+            }
+        }
+    }
+}
+
+/// Makes non-held, non-granted publish target retries of `pod` in `keys`
+/// eligible immediately (still paced by the shared retry budget).
+fn wake_pod_targets(st: &mut State, pod: &PodUid, keys: &[UniqueVolumeName]) {
+    let now = Instant::now();
+    let State {
+        dsw,
+        backoff,
+        held_targets,
+        ..
+    } = st;
+    let held = held_targets.get(pod);
+    for ((k, slot), b) in backoff {
+        if matches!(slot, Slot::Target(p, _) if p == pod)
+            && !b.unpublish
+            && !b.granted
+            && keys.contains(k)
+        {
+            let target_held = match slot {
+                Slot::Target(p, dir) => {
+                    dsw.volume(k).and_then(|d| d.pods.get(p)).is_some_and(|dm| {
+                        dm.dir_name == *dir && held.is_some_and(|h| h.contains(&dm.spec_name))
+                    })
+                }
+                _ => false,
+            };
+            if !target_held {
+                b.until = b.until.min(now);
             }
         }
     }
@@ -6269,6 +6414,20 @@ impl<B: VolumeBackend> VolumeManager<B> {
     /// [`ErrorKind::InvalidSpec`] (state unchanged) or [`ErrorKind::Runtime`]
     /// after shutdown.
     pub fn add_pod(&self, pod: &PodVolumes) -> Result<()> {
+        self.add_pod_with_holds(pod, &BTreeSet::new())
+    }
+
+    /// [`Self::add_pod`] with explicit per-target holds (`pod.spec.volumes[].name`)
+    /// applied atomically under the state lock (PR52-A2-04-R4-01,
+    /// PR52-A2-04-R4-02): targets listed in `held` keep their desired entry and
+    /// pinned mount without being marked for remount or having retries
+    /// accelerated, while targets omitted from `held` have any prior hold
+    /// cleared atomically with their fresh desired spec.
+    ///
+    /// # Errors
+    /// [`ErrorKind::InvalidSpec`] (state unchanged) or [`ErrorKind::Runtime`]
+    /// after shutdown.
+    pub fn add_pod_with_holds(&self, pod: &PodVolumes, held: &BTreeSet<String>) -> Result<()> {
         let mut st = self.shared.lock();
         if st.closed {
             return Err(Error::new(
@@ -6309,6 +6468,11 @@ impl<B: VolumeBackend> VolumeManager<B> {
         }
         let mut touched = st.dsw.add_pod(pod)?;
         supersede_in_flight_pod(&mut st, &pod.uid);
+        if held.is_empty() {
+            st.held_targets.remove(&pod.uid);
+        } else {
+            st.held_targets.insert(pod.uid.clone(), held.clone());
+        }
         if st.partial.remove(&pod.uid) {
             touched.extend(
                 st.asw
@@ -6321,21 +6485,12 @@ impl<B: VolumeBackend> VolumeManager<B> {
         desires_changed(&self.shared, &mut st, &touched);
         mark_remount_required(&mut st, &pod.uid, &touched);
         remember_desired_pod_uids(&mut st, &pod.uid, &touched);
-        // A kubelet sync makes the pod's held publish targets eligible at
+        // A kubelet sync makes the pod's non-held publish targets eligible at
         // once (still a retry: the shared retry budget paces it). A retry
         // that already holds a budget reservation keeps its reserved time:
         // spending it early would let a resync jump the queue and overrun
         // the shared rate (rc17 audit2 RC16FC-05-rate-fairness).
-        let now = Instant::now();
-        for ((k, slot), b) in &mut st.backoff {
-            if matches!(slot, Slot::Target(p, _) if *p == pod.uid)
-                && !b.unpublish
-                && !b.granted
-                && touched.contains(k)
-            {
-                b.until = b.until.min(now);
-            }
-        }
+        wake_pod_targets(&mut st, &pod.uid, &touched);
         for key in &touched {
             ensure_actor(&self.shared, &mut st, key);
         }
@@ -6353,6 +6508,23 @@ impl<B: VolumeBackend> VolumeManager<B> {
     /// # Errors
     /// As [`Self::add_pod`] (state unchanged).
     pub fn update_pod_volumes(&self, pod: &PodVolumes) -> Result<()> {
+        self.update_pod_volumes_with_holds(pod, &BTreeSet::new())
+    }
+
+    /// [`Self::update_pod_volumes`] with explicit per-target holds
+    /// (`pod.spec.volumes[].name`) updated atomically under the state lock
+    /// (PR52-A2-04-R4-01, PR52-A2-04-R4-02): clears holds only for targets
+    /// present in `pod.volumes` and not in `held`, inserts every target in
+    /// `held`, and preserves existing holds on any other desired target of
+    /// `pod` omitted from `pod.volumes`.
+    ///
+    /// # Errors
+    /// As [`Self::add_pod`] (state unchanged).
+    pub fn update_pod_volumes_with_holds(
+        &self,
+        pod: &PodVolumes,
+        held: &BTreeSet<String>,
+    ) -> Result<()> {
         let mut st = self.shared.lock();
         if st.closed {
             return Err(Error::new(
@@ -6405,19 +6577,58 @@ impl<B: VolumeBackend> VolumeManager<B> {
         let first = !st.dsw.has_pod(&pod.uid);
         let touched = st.dsw.add_merged_pod(&merged, &retained)?;
         supersede_in_flight_pod(&mut st, &pod.uid);
+        {
+            let entry = st.held_targets.entry(pod.uid.clone()).or_default();
+            for v in &pod.volumes {
+                if !held.contains(&v.name) {
+                    entry.remove(&v.name);
+                }
+            }
+            entry.extend(held.iter().cloned());
+            if entry.is_empty() {
+                st.held_targets.remove(&pod.uid);
+            }
+        }
         if first {
             st.partial.insert(pod.uid.clone());
         }
         st.released.remove(&pod.uid);
         desires_changed(&self.shared, &mut st, &touched);
+        clear_held_remounts(&mut st, &pod.uid);
         mark_remount_required(&mut st, &pod.uid, &given);
         remember_desired_pod_uids(&mut st, &pod.uid, &touched);
+        wake_pod_targets(&mut st, &pod.uid, &given);
         for key in &touched {
             ensure_actor(&self.shared, &mut st, key);
         }
         drop(st);
         self.shared.bump();
         Ok(())
+    }
+
+    /// Records explicit per-target holds (`pod.spec.volumes[].name`) for `pod`
+    /// without removing desired volumes, pins, or uncertain publications
+    /// (PR52-A2-04-R4-01, PR52-A2-04-R4-02).
+    ///
+    /// Holds applied here suppress both first setup and republish (including
+    /// in-flight async preflights) until fresh inputs resume the target via
+    /// [`Self::add_pod_with_holds`] or [`Self::update_pod_volumes_with_holds`],
+    /// or the pod is removed.
+    pub fn hold_pod_targets(&self, pod: &PodUid, held: &BTreeSet<String>) {
+        if held.is_empty() {
+            return;
+        }
+        let mut st = self.shared.lock();
+        if st.closed {
+            return;
+        }
+        st.held_targets
+            .entry(pod.clone())
+            .or_default()
+            .extend(held.iter().cloned());
+        clear_held_remounts(&mut st, pod);
+        drop(st);
+        self.shared.bump();
     }
 
     /// Whether `pod` has an existing publication of CSI volume `driver` /
@@ -6634,6 +6845,7 @@ impl<B: VolumeBackend> VolumeManager<B> {
         supersede_in_flight_pod(&mut st, pod);
         let keys = st.dsw.remove_pod(pod);
         st.partial.remove(pod);
+        st.held_targets.remove(pod);
         // Also wake actors of reconstructed volumes the pod never re-added.
         let extra: Vec<UniqueVolumeName> = st
             .asw
@@ -6776,7 +6988,8 @@ impl<B: VolumeBackend> VolumeManager<B> {
                                 && m.state == PodMountState::Published
                                 && !m.refreshing
                                 && m.dir_name == w.dir_name
-                                && (!w.spec.as_csi().is_some_and(|c| c.requires_republish)
+                                && (st.is_target_held(pod, &w.spec_name)
+                                    || !w.spec.as_csi().is_some_and(|c| c.requires_republish)
                                     || m.applied.as_deref() == Some(w.spec.as_ref()))
                         }),
                         _ => false,
