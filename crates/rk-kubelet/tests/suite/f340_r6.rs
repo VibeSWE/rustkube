@@ -87,7 +87,7 @@ pub(super) async fn leave_created(
     );
 }
 
-fn block_status(h: &Harness) {
+pub(super) fn block_status(h: &Harness) {
     for _ in 0..20_000 {
         h.api.inject_fault(
             FakeVerb::UpdateStatus,
