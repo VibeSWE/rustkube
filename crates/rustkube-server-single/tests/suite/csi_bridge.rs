@@ -287,6 +287,11 @@ impl Bridge {
         cfg.storage = StorageMode::Ephemeral;
         cfg.node_name = NODE.to_owned();
         cfg.enable_controllers = true;
+        // These fake pods model assigned consumers. The build machine's
+        // image and node filesystems are unrelated to the mounted fixtures.
+        cfg.eviction
+            .thresholds
+            .retain(|t| t.signal.pressure() != rk_kubelet::eviction::Pressure::Disk);
         let handle = SingleNodeServer::start(cfg).await.unwrap();
         let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
         let r = &remote;
@@ -3560,6 +3565,28 @@ async fn csi_bridge_keeps_the_stages_of_assigned_pods_not_registered_yet() {
     ));
     // Several recovery passes, no registration yet.
     tokio::time::sleep(Duration::from_secs(5)).await;
+    // Terminal pods correctly release stages. Check that the consumers
+    // whose stages we are asking recovery to retain are still assigned.
+    for expected in [&pb, &pn2] {
+        let actual = Box::pin(b.remote.get_typed::<PodObj>(
+            &admin(),
+            NamespaceScope::namespaced(NS),
+            &expected.metadata.name,
+            &GetOptions::default(),
+        ))
+        .await
+        .expect("assigned consumer")
+        .0;
+        assert_eq!(actual.metadata.uid, expected.metadata.uid);
+        assert_eq!(actual.spec.node_name, NODE);
+        assert!(actual.metadata.deletion_timestamp.is_none());
+        assert!(
+            !matches!(actual.status.phase.as_str(), "Succeeded" | "Failed"),
+            "consumer {} terminated: {}",
+            actual.metadata.name,
+            actual.status.reason
+        );
+    }
     for handle in ["h-s1", "h-s2"] {
         assert_eq!(
             called(mock, "NodeUnstageVolume", handle),
