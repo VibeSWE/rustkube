@@ -378,7 +378,7 @@ fn publications_survive_a_restart_and_block_delete_volume() {
     drop(d);
     std::fs::remove_file(&t).unwrap();
     let d = no_stage(tmp.path());
-    assert_eq!(d.recovery_report().stale_publications, vec![t.clone()]);
+    assert_eq!(d.recovery_report().stale_publications, vec![t]);
     d.delete_volume(&DeleteVolumeRequest {
         volume_id: "w".into(),
         ..DeleteVolumeRequest::default()
@@ -584,7 +584,7 @@ fn replacement_subvolume_with_the_same_inode_is_never_staged_or_published() {
     assert_eq!(e.code(), Code::FailedPrecondition, "{e}");
     assert!(e.message().contains("subvolume UUID"), "{e}");
     // Neither a stage retry nor a fresh stage elsewhere accepts it.
-    for s in [staging.clone(), k.join("v2/globalmount")] {
+    for s in [staging, k.join("v2/globalmount")] {
         std::fs::create_dir_all(&s).unwrap();
         let e = d.node_stage_volume(&stage_req("v", &s, &ctx)).unwrap_err();
         assert_eq!(e.code(), Code::FailedPrecondition, "{e}");
@@ -844,6 +844,7 @@ fn delete_volume_refuses_a_subvolume_with_missing_or_mismatched_uuid() {
         assert!(rec.subvolume && rec.subvol_uuid.is_some(), "{rec:?}");
         std::fs::write(rec.path.join("data"), b"keep").unwrap();
         let d = if missing {
+            #[allow(clippy::redundant_clone)]
             let mut legacy = rec.clone();
             legacy.subvol_uuid = None;
             put(&d, &legacy);
@@ -883,7 +884,7 @@ fn legacy_btrfs_record_without_provable_identity_is_abnormal_and_refused() {
         // Staged while the record still carried its UUID.
         let k = tmp.path().join("kubelet");
         let (staging, target) = staged(&d, &k, "pv-c");
-        let mut legacy = rec.clone();
+        let mut legacy = rec;
         legacy.subvol_uuid = None;
         if ioctl_fails {
             fake.fail_next_subvol_info(1);

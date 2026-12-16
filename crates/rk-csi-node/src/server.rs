@@ -626,7 +626,7 @@ pub fn decode_request<M: Message>(bytes: &[u8]) -> Result<M, Status> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::panic)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     use std::sync::atomic::{AtomicUsize, Ordering};

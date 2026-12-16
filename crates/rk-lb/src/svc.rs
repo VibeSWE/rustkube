@@ -252,7 +252,7 @@ pub fn format_announced_by(map: &BTreeMap<IpAddr, String>) -> String {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use rk_api_core::ServicePort;
 

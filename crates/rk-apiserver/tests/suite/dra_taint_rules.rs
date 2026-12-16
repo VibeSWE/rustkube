@@ -197,7 +197,7 @@ fn update_requires_resource_version_and_tracks_generation_and_effect_time() {
 
     // Key / value change: generation +1, `timeAdded` kept; status changes
     // through the main resource are dropped.
-    let mut upd = stored.clone();
+    let mut upd = stored;
     upd["spec"]["taint"]["value"] = json!("other");
     upd["status"] = json!({"conditions": [condition("EvictionInProgress")]});
     let (c, o) = req(&a, Method::Put, &format!("{RULES}/r"), upd);
@@ -207,7 +207,7 @@ fn update_requires_resource_version_and_tracks_generation_and_effect_time() {
     assert!(o["status"].get("conditions").is_none(), "{o}");
 
     // Effect change with the stored `timeAdded`: bumped to now.
-    let mut upd = o.clone();
+    let mut upd = o;
     upd["spec"]["taint"]["effect"] = json!("NoExecute");
     let (c, o) = req(&a, Method::Put, &format!("{RULES}/r"), upd);
     assert_eq!(c, 200, "{o}");
@@ -219,7 +219,7 @@ fn update_requires_resource_version_and_tracks_generation_and_effect_time() {
     );
 
     // Effect change with a client-chosen new `timeAdded`: kept.
-    let mut upd = o.clone();
+    let mut upd = o;
     upd["spec"]["taint"]["effect"] = json!("None");
     upd["spec"]["taint"]["timeAdded"] = json!("2021-02-03T04:05:06Z");
     let (c, o) = req(&a, Method::Put, &format!("{RULES}/r"), upd);
@@ -228,7 +228,7 @@ fn update_requires_resource_version_and_tracks_generation_and_effect_time() {
     assert_eq!(o["metadata"]["generation"], 4, "{o}");
 
     // A no-op update keeps the generation.
-    let (c, o2) = req(&a, Method::Put, &format!("{RULES}/r"), o.clone());
+    let (c, o2) = req(&a, Method::Put, &format!("{RULES}/r"), o);
     assert_eq!(c, 200, "{o2}");
     assert_eq!(o2["metadata"]["generation"], 4, "{o2}");
 
@@ -248,7 +248,7 @@ fn update_requires_resource_version_and_tracks_generation_and_effect_time() {
 fn status_subresource_writes_only_status() {
     let a = api();
     let stored = create(&a, rule("r"));
-    let mut upd = stored.clone();
+    let mut upd = stored;
     upd["status"] = json!({"conditions": [condition("EvictionInProgress")]});
     upd["spec"]["taint"]["key"] = json!("example.com/ignored");
     upd["metadata"]["labels"] = json!({"a": "changed"});

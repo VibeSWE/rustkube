@@ -326,7 +326,7 @@ pub fn respond(frame: &[u8], mac: Mac, announced: &BTreeSet<IpAddr>) -> Option<V
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 

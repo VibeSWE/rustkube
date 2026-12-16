@@ -123,7 +123,7 @@ fn every_single_byte_flip_is_corrupt() {
     let mut bad = full.clone();
     bad[hl + 4 + 10] ^= 1;
     assert!(verify(&bad).unwrap_err().detail().contains("record CRC32C"));
-    let mut bad = full.clone();
+    let mut bad = full;
     let n = bad.len();
     bad[n - 20] ^= 1;
     assert!(verify(&bad).unwrap_err().detail().contains("SHA-256"));

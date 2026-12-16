@@ -4923,7 +4923,7 @@ mod tests {
             );
 
             // Legal: no intervening observation at all.
-            let res = r4_check(2, &initial, &history(conflicting.clone(), None), &[]);
+            let res = r4_check(2, &initial, &history(conflicting, None), &[]);
             assert!(res.is_linearizable(), "{res:?}");
         }
     }

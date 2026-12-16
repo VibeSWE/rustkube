@@ -303,10 +303,10 @@ impl ClusterManifest {
             let num = || v.parse::<u64>().map_err(|_nan| bad("bad number"));
             match k {
                 "format" => format = Some(num()?),
-                "cluster_id" => m.cluster_id = v.to_owned(),
-                "node_id" => m.node_id = v.to_owned(),
+                "cluster_id" => v.clone_into(&mut m.cluster_id),
+                "node_id" => v.clone_into(&mut m.node_id),
                 "voter" => m.voters.push(Voter::parse(v)?),
-                "restored_from_sha256" => m.restored_from_sha256 = v.to_owned(),
+                "restored_from_sha256" => v.clone_into(&mut m.restored_from_sha256),
                 "restored_head_rev" => m.restored_head_rev = Revision(num()?),
                 "restored_compacted_rev" => m.restored_compacted_rev = Revision(num()?),
                 "restore_term" => m.restore_term = num()?,

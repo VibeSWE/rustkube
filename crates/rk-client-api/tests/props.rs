@@ -1,5 +1,10 @@
 //! Property-based tests for `rk-client-api` contracts.
-#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
 
 use core::future::Future;
 use core::pin::pin;
@@ -50,7 +55,7 @@ proptest! {
     #[test]
     fn subresource_valid_roundtrips(seg in valid_subresource_segment()) {
         let parsed = Subresource::parse(&seg).expect("valid segment must parse");
-        prop_assert_eq!(Subresource::custom(&seg).expect("custom matches parse"), parsed.clone());
+        prop_assert_eq!(&Subresource::custom(&seg).expect("custom matches parse"), &parsed);
         prop_assert_eq!(parsed.as_str(), seg.as_str());
         prop_assert_eq!(parsed.to_string(), seg);
         prop_assert!(parsed.validate().is_ok());
@@ -111,7 +116,7 @@ proptest! {
         name in valid_segment(),
         sub in valid_subresource_segment(),
     ) {
-        let gvr = GroupVersionResource::new(group.clone(), version.clone(), resource.clone());
+        let gvr = GroupVersionResource::new(group.clone(), version, resource);
         let scope = match &namespace {
             None => NamespaceScope::Cluster,
             Some(ns) => NamespaceScope::Namespaced(ns.clone()),

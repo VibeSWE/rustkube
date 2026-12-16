@@ -1045,7 +1045,7 @@ fn open_raft_ha_store(
     store_cfg.read_consistency = ReadConsistency::Serializable;
 
     let mut tcfg = TlsTransportConfig::new(topo.cluster_id, topo.self_node_id, identity);
-    tcfg.dns_suffix = RAFT_TLS_DNS_SUFFIX.to_owned();
+    RAFT_TLS_DNS_SUFFIX.clone_into(&mut tcfg.dns_suffix);
     tcfg.peers = topo
         .peer_addrs
         .into_iter()

@@ -786,7 +786,7 @@ mod tests {
         assert_eq!(no_fs.local_fs_group(Some(7), false), None);
         let file = CsiVolumeSpec {
             fs_group_policy: FsGroupPolicy::File,
-            ..rwx.clone()
+            ..rwx
         };
         assert_eq!(file.local_fs_group(Some(7), false), Some(7));
         let none = CsiVolumeSpec {
@@ -797,7 +797,7 @@ mod tests {
         // [P2-1] read-only targets are never chowned locally (no EROFS loop).
         let ro = CsiVolumeSpec {
             read_only: true,
-            ..file.clone()
+            ..file
         };
         assert_eq!(ro.local_fs_group(Some(7), false), None, "readonly skipped");
         let block = CsiVolumeSpec { block: true, ..rwo };

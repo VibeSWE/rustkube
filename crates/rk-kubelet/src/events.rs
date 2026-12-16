@@ -324,11 +324,11 @@ impl<C: RkClient + 'static> EventRecorder<C> {
             field_path: target.field_path.clone(),
             ..v1::ObjectReference::default()
         };
-        ev.reason = reason.to_owned();
+        reason.clone_into(&mut ev.reason);
         // `action` is always set (bounded to the 128-byte API limit), so the
         // event validates even if a server or client stamps `eventTime`.
-        ev.action = event_action(reason).to_owned();
-        ev.message = message.to_owned();
+        event_action(reason).clone_into(&mut ev.action);
+        message.clone_into(&mut ev.message);
         ev.source = v1::EventSource {
             component: "kubelet".to_owned(),
             host: self.host.clone(),
@@ -338,8 +338,8 @@ impl<C: RkClient + 'static> EventRecorder<C> {
         // Legacy event: `eventTime` stays zero (a set `eventTime` would make
         // the API server require `action` / `reportingController`).
         ev.count = 1;
-        ev.type_ = ty.as_str().to_owned();
-        ev.reporting_component = "kubelet".to_owned();
+        ty.as_str().clone_into(&mut ev.type_);
+        "kubelet".clone_into(&mut ev.reporting_component);
         ev.reporting_instance.clone_from(&self.host);
         ev
     }
@@ -632,14 +632,14 @@ mod tests {
 
         // A new-style event (eventTime set) without `action` is what stock
         // API servers reject; built events always carry one.
-        let mut stamped = pod_ev.clone();
+        let mut stamped = pod_ev;
         stamped.event_time = crate::api::to_micro_time(std::time::SystemTime::now());
         assert_eq!(
             validate_legacy_event(&stamped),
             Ok(()),
             "action is non-empty"
         );
-        let mut bad = stamped.clone();
+        let mut bad = stamped;
         bad.action.clear();
         assert_eq!(
             validate_legacy_event(&bad),

@@ -269,7 +269,7 @@ fn stale_create_racing_an_unreconciled_storage_switch_re_encodes() {
     assert_eq!(stored["apiVersion"], "example.com/v2", "{stored}");
 
     // A stale update re-encodes too.
-    let (rv, mut upd) = (raw.mod_rev, written.clone());
+    let (rv, mut upd) = (raw.mod_rev, written);
     upd["spec"]["size"] = json!(5);
     upd["metadata"]["resourceVersion"] = json!(rv.0.to_string());
     let meta = stored_meta(&upd).unwrap();
@@ -324,7 +324,7 @@ fn a_watch_subscribed_after_its_crd_was_withdrawn_ends() {
     }
     write_crd_unobserved(&api, cur);
     let mut late = api
-        .cr_watch(stale.clone(), "default", &params, WatchTarget::Object)
+        .cr_watch(stale, "default", &params, WatchTarget::Object)
         .unwrap();
     assert_eq!(poll_watch(&mut late), (0, true), "the withdrawal is seen");
     assert!(poll_watch(&mut live).1);
@@ -567,7 +567,7 @@ fn a_retried_write_is_revalidated_against_the_live_crd() {
         &api,
         &json!([{"rule": "self.size <= 7", "message": "too big"}]),
     );
-    let mut upd = written.clone();
+    let mut upd = written;
     upd["spec"]["size"] = json!(8);
     let meta = stored_meta(&upd).unwrap();
     let err =
@@ -793,7 +793,7 @@ fn a_retried_status_write_validates_the_full_stored_candidate() {
         let (code, cur) = req(&api, Method::Get, &format!("{ITEMS}/{name}"), &Value::Null);
         assert_eq!(code, 200, "{cur}");
         assert!(cur["spec"].get("locked").is_none(), "hidden: {cur}");
-        let mut upd = cur.clone();
+        let mut upd = cur;
         upd["status"] = json!({"phase": "Ready"});
         upd
     };
@@ -849,7 +849,7 @@ fn a_retried_scale_write_never_acks_a_moved_replicas_path() {
     // at the `specReplicasPath` the request resolved (`.spec.size`).
     let scale_write = |stale: &CrRef, replicas: i64| {
         let (_, cur) = req(&api, Method::Get, &format!("{ITEMS}/w"), &Value::Null);
-        let mut upd = cur.clone();
+        let mut upd = cur;
         upd["spec"]["size"] = json!(replicas);
         let meta = stored_meta(&upd).unwrap();
         block_on(api.cr_update(stale, "default", "w", upd, meta, "scale", INTERNAL))
@@ -866,7 +866,7 @@ fn a_retried_scale_write_never_acks_a_moved_replicas_path() {
     let (_, got) = req(&api, Method::Get, &format!("{ITEMS}/w"), &Value::Null);
     assert_eq!(got["spec"], json!({"size": 3, "other": 3}), "{got}");
     // A fresh request scales through the live path.
-    let mut sc = s.clone();
+    let mut sc = s;
     sc["spec"]["replicas"] = json!(9);
     let (code, out) = req(&api, Method::Put, &scale_url, &sc);
     assert_eq!((code, &out["spec"]["replicas"]), (200, &json!(9)), "{out}");
@@ -879,7 +879,7 @@ fn a_retried_scale_write_never_acks_a_moved_replicas_path() {
     put_crd_like(&api, &sub_crd(&props, &rule, ".spec.other"));
     let scale_other = |s: &CrRef, replicas: i64| {
         let (_, cur) = req(&api, Method::Get, &format!("{ITEMS}/w"), &Value::Null);
-        let mut upd = cur.clone();
+        let mut upd = cur;
         upd["spec"]["other"] = json!(replicas);
         let meta = stored_meta(&upd).unwrap();
         block_on(api.cr_update(s, "default", "w", upd, meta, "scale", INTERNAL))
@@ -1361,7 +1361,7 @@ fn create_with_status(api: &ApiPipeline<MvccCacher>, status: &Value) {
     w["spec"] = json!({"size": 1, "other": 1});
     let (code, b) = req(api, Method::Post, ITEMS, &w);
     assert_eq!(code, 201, "{b}");
-    let mut cur = b.clone();
+    let mut cur = b;
     cur["status"] = status.clone();
     let (code, b) = req(api, Method::Put, &format!("{ITEMS}/w/status"), &cur);
     assert_eq!(code, 200, "{b}");

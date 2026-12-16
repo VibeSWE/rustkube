@@ -4,7 +4,7 @@
 //! that Service IP (R13b: of the dispatch of that exact address, by its
 //! traffic class); every other entry gets upstream's cleanup.
 
-#![allow(clippy::panic, clippy::unwrap_used)]
+#![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
 use rk_proxy_model::{DispatchKey, IpFamily};
 
@@ -203,7 +203,7 @@ fn overlap_with(f: &Fam, kind: &str, x: &str, itp_local: bool, etp_local: bool) 
         vip.spec.internal_traffic_policy = Some("Local".to_owned());
     }
     if etp_local {
-        vip.spec.external_traffic_policy = "Local".to_owned();
+        "Local".clone_into(&mut vip.spec.external_traffic_policy);
     }
     [np, vip]
 }

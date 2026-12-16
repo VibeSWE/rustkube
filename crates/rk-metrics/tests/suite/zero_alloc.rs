@@ -1,8 +1,6 @@
 //! Zero-allocation streaming buffer, fixed-slice encoding, and compact memory-footprint
 //! verification tests (ADR-018 / ADR-020 / ADR-024).
 
-#![forbid(unsafe_code)]
-
 use core::mem::{align_of, size_of};
 use std::time::Duration;
 

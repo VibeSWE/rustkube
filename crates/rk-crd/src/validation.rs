@@ -31,7 +31,7 @@ pub fn set_defaults(crd: &mut CustomResourceDefinition) {
                 webhook: None,
             }));
         }
-        Some(c) if c.strategy.is_empty() => c.strategy = "None".to_owned(),
+        Some(c) if c.strategy.is_empty() => "None".clone_into(&mut c.strategy),
         Some(_) => {}
     }
 }

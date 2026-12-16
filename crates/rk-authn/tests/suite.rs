@@ -1,5 +1,6 @@
 //! Consolidated integration, security-invariant, and property-test suite for `rk-authn`.
 
+#![allow(clippy::expect_used)]
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
@@ -567,7 +568,7 @@ fn token_request_and_token_review_roundtrip() {
             .kind(),
         AuthErrorKind::InvalidArgument
     );
-    let mut too_long = req.clone();
+    let mut too_long = req;
     too_long.spec.expiration_seconds = Some(MAX_TOKEN_EXPIRATION_SECS + 1);
     assert_eq!(
         authn

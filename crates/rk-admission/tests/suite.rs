@@ -13,6 +13,7 @@
 
 #![allow(
     clippy::unwrap_used,
+    clippy::expect_used,
     clippy::too_many_lines,
     clippy::cognitive_complexity
 )]
@@ -1554,7 +1555,7 @@ fn make_mirror_pod(ns: &str, name: &str, node_name: &str, node_uid: &str) -> Pod
         MIRROR_POD_ANNOTATION_KEY.to_owned(),
         "hash-123".to_owned(),
     )]));
-    pod.spec.node_name = node_name.to_owned();
+    node_name.clone_into(&mut pod.spec.node_name);
     pod.metadata.owner_references.push(OwnerReference {
         api_version: "v1".to_owned(),
         kind: "Node".to_owned(),
@@ -1816,14 +1817,11 @@ fn node_restriction_token_request_lease_pvc_csinode_resourceslice_csr() {
     let mut updated_status_pvc = base_pvc.clone();
     updated_status_pvc.status.capacity = Some(res_map(&[("storage", "20Gi")]));
     let mut pvc_status_obj = AdmissionObject::persistent_volume_claim(updated_status_pvc);
-    let pvc_status_attrs = AdmissionAttributes::new(
-        pvc_gvr.clone(),
-        AdmissionOperation::Update,
-        node1_id.clone(),
-    )
-    .with_namespace("default")
-    .with_name("data-0")
-    .with_subresource(Subresource::Status);
+    let pvc_status_attrs =
+        AdmissionAttributes::new(pvc_gvr, AdmissionOperation::Update, node1_id.clone())
+            .with_namespace("default")
+            .with_name("data-0")
+            .with_subresource(Subresource::Status);
     chain
         .admit(
             &pvc_status_attrs,
@@ -2489,7 +2487,7 @@ fn service_account_mirror_pods_mountable_secrets_ephemeral_and_pull_secrets() {
 
     // Mirror pod with serviceAccountName -> 403 Forbidden.
     mirror.spec.service_account_name = "default".to_owned();
-    let mut mirror_sa = AdmissionObject::pod(mirror.clone());
+    let mut mirror_sa = AdmissionObject::pod(mirror);
     assert!(
         chain
             .admit(&create_attrs, &mut mirror_sa, None, &state)
@@ -3871,7 +3869,7 @@ fn admission_chain_phase_ordering_runs_node_restriction_in_phase1_after_service_
     bad_pod.spec.service_account_name = "missing-sa".to_owned();
     bad_pod.spec.priority_class_name = "missing-priority-class".to_owned();
     let pod_create =
-        AdmissionAttributes::for_pod("default", "p", AdmissionOperation::Create, node1_id.clone());
+        AdmissionAttributes::for_pod("default", "p", AdmissionOperation::Create, node1_id);
     let mut bad_pod_obj = AdmissionObject::pod(bad_pod.clone());
     let sa_err = chain
         .admit_mutate(&pod_create, &mut bad_pod_obj, None, &state)
@@ -4118,7 +4116,7 @@ fn runtime_class_admission_rejects_missing_and_merges_overhead_and_scheduling() 
         AdmissionOperation::Create,
         Identity::apiserver(),
     );
-    let mut obj = AdmissionObject::pod(pod.clone());
+    let mut obj = AdmissionObject::pod(pod);
     let err = chain
         .admit(&attrs, &mut obj, None, &state)
         .expect_err("missing RuntimeClass must be forbidden");
@@ -4261,9 +4259,9 @@ fn pod_certificate_volume() -> Volume {
 /// `default` ServiceAccount.
 fn pcr_pod(name: &str, uid: &str, volumes: Vec<Volume>) -> Pod {
     let mut p = make_pod("default", name, vec![simple_container("app", "busybox")]);
-    p.metadata.uid = uid.to_owned();
-    p.spec.node_name = "node-1".to_owned();
-    p.spec.service_account_name = "default".to_owned();
+    uid.clone_into(&mut p.metadata.uid);
+    "node-1".clone_into(&mut p.spec.node_name);
+    "default".clone_into(&mut p.spec.service_account_name);
     p.spec.volumes = volumes;
     p
 }

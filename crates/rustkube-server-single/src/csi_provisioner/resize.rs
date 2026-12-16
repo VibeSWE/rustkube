@@ -470,7 +470,7 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use rk_api_core::{
@@ -562,7 +562,7 @@ mod tests {
         let mut pending = c.clone();
         pending.status.phase = "Pending".to_owned();
         assert_eq!(target(&pending, &pv), None, "not bound");
-        let mut foreign = c.clone();
+        let mut foreign = c;
         foreign.metadata.annotations = Some(BTreeMap::from([(
             ANN_STORAGE_RESIZER.to_owned(),
             "other.csi".to_owned(),

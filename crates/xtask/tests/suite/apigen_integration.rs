@@ -875,7 +875,7 @@ fn generated_output_paths_are_unique_and_confined() {
         apigen::validate_outputs(&m, &dup),
         Err(apigen::ApigenError::Output(_))
     ));
-    let mut stray = files.clone();
+    let mut stray = files;
     stray.push(GeneratedFile {
         path: "apigen/elsewhere.rs".into(),
         contents: String::new(),

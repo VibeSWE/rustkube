@@ -158,7 +158,7 @@ async fn boot_server(data: &Path, join: bool, local_csi: bool) -> (ServerHandle,
     }
     cfg.local_csi = local_csi;
     cfg.storage = StorageMode::Ephemeral;
-    cfg.node_name = NODE.to_owned();
+    NODE.clone_into(&mut cfg.node_name);
     cfg.enable_controllers = true;
     let handle = SingleNodeServer::start(cfg).await.unwrap();
     let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
@@ -232,7 +232,7 @@ fn install_plugin(
     std::fs::create_dir_all(&dir).unwrap();
     let endpoint = dir.join("csi.sock");
     let mut cfg = MockCsiConfig::new(name);
-    cfg.node_id = node_id.to_owned();
+    node_id.clone_into(&mut cfg.node_id);
     cfg.max_volumes_per_node = max;
     cfg.topology = topology
         .iter()

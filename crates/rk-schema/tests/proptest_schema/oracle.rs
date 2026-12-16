@@ -24,6 +24,7 @@
 //! `apiextensions/{pruning,defaulting}` integration tests and
 //! `TestPruningCreate`/`TestCustomResourceDefaulting`).
 
+#![allow(clippy::expect_used)]
 #![allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 
 use std::collections::BTreeMap;
@@ -607,7 +608,7 @@ fn check(schema: &Node, seed: u64) -> Result<(), TestCaseError> {
     let doc = with_type_meta(doc);
     let raw = json(&doc);
 
-    let mut pruned = doc.clone();
+    let mut pruned = doc;
     prune(&mut pruned, Some(schema), true);
     let got = compiled
         .prune_doc(&DynDoc::parse_str(&raw).map_err(|e| TestCaseError::fail(e.to_string()))?)

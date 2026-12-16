@@ -597,13 +597,13 @@ fn merge_flow_schema_condition(
                 // transition timestamp: keep it so a fresh in-memory bootstrap
                 // snapshot never rewrites stored statuses across a restart.
             } else if let Some(prev_time) = prev_matching_time {
-                cond.status = desired_status.to_owned();
+                desired_status.clone_into(&mut cond.status);
                 cond.last_transition_time = prev_time;
             } else {
-                cond.status = desired_status.to_owned();
+                desired_status.clone_into(&mut cond.status);
                 cond.last_transition_time = now;
             }
-            cond.reason = desired_reason.to_owned();
+            desired_reason.clone_into(&mut cond.reason);
             cond.message = desired_message;
         }
     } else {
@@ -688,13 +688,13 @@ fn merge_priority_level_condition(
                 // transition timestamp: keep it so a fresh in-memory bootstrap
                 // snapshot never rewrites stored statuses across a restart.
             } else if let Some(prev_time) = prev_matching_time {
-                cond.status = desired_status.to_owned();
+                desired_status.clone_into(&mut cond.status);
                 cond.last_transition_time = prev_time;
             } else {
-                cond.status = desired_status.to_owned();
+                desired_status.clone_into(&mut cond.status);
                 cond.last_transition_time = now;
             }
-            cond.reason = desired_reason.to_owned();
+            desired_reason.clone_into(&mut cond.reason);
             cond.message = desired_message;
         }
     } else {

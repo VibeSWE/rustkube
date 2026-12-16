@@ -3102,7 +3102,7 @@ fn crd_copies_in_a_bundle_are_one_or_corrupt() {
         env!("CARGO_MANIFEST_DIR")
     );
     let crd: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    let same = json!({"apiVersion": "v1", "kind": "List", "items": [crd.clone(), crd.clone()]});
+    let same = json!({"apiVersion": "v1", "kind": "List", "items": [crd.clone(), crd]});
     let same = write_fixture(&root, "same.json", &serde_json::to_vec(&same).unwrap());
     for (mode, flags) in [("precheck", &["--precheck"][..]), ("import", &[][..])] {
         let dd = root.join(format!("dd-same-{mode}"));
@@ -3859,10 +3859,9 @@ fn assert_bundle_corrupt(label: &str, text: &str, want: &str) -> String {
             code == 3 && v["error"]["kind"] == "corrupt" && !dd.exists() && m.contains(want),
             "{label}/{mode}: exited {code}: {v} {err}"
         );
-        msg = m
-            .rsplit_once(" at line ")
+        m.rsplit_once(" at line ")
             .map_or(m, |(head, _)| head)
-            .to_owned();
+            .clone_into(&mut msg);
     }
     msg
 }
@@ -4823,10 +4822,10 @@ fn remote_api_services_import_from_a_bundle_as_objects_and_lists() {
 fn binary_secret(name: &str, uid: &str, bytes: &[u8], json: bool) -> Vec<u8> {
     use rk_apiserver::kind::types::Secret;
     let mut sec = Secret::default();
-    sec.metadata.name = name.to_owned();
-    sec.metadata.namespace = "default".to_owned();
-    sec.metadata.uid = uid.to_owned();
-    sec.type_ = "Opaque".to_owned();
+    name.clone_into(&mut sec.metadata.name);
+    "default".clone_into(&mut sec.metadata.namespace);
+    uid.clone_into(&mut sec.metadata.uid);
+    "Opaque".clone_into(&mut sec.type_);
     sec.data = Some(BTreeMap::from([("bin".to_owned(), Some(bytes.to_vec()))]));
     sec.stamp_type_meta();
     let mut out = Vec::new();

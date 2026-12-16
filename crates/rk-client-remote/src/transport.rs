@@ -1139,7 +1139,7 @@ impl RkClient for RemoteClient {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::too_many_lines)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
 mod tests {
     use http_body_util::BodyExt as _;
     use rk_client_api::{GroupVersionResource, PatchType, TraceContext};

@@ -276,7 +276,7 @@ fn existing_watch_follows_live_config_and_never_leaks_ciphertext() {
     // still queued. The event fails closed; raw envelope bytes are never delivered.
     committed(
         block_on(store.txn(TxnRequest::update(
-            k.clone(),
+            k,
             store.current_revision(),
             secret_value("s", 2),
         )))
@@ -310,7 +310,7 @@ fn watch_retries_the_same_event_after_a_transient_kms_failure() {
         .unwrap();
     let (a, b) = (secret_key("ns", "a"), secret_key("ns", "b"));
     committed(block_on(store.txn(TxnRequest::create(a.clone(), secret_value("a", 1)))).unwrap());
-    committed(block_on(store.txn(TxnRequest::create(b.clone(), secret_value("b", 1)))).unwrap());
+    committed(block_on(store.txn(TxnRequest::create(b, secret_value("b", 1)))).unwrap());
 
     store.config().clear_dek_caches();
     plugin.set_available(false);

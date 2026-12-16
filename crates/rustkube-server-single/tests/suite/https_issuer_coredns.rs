@@ -1207,7 +1207,7 @@ async fn coredns_r1_p1_6_single_default_sa_owner_applies_automount_policy() {
             Some(false),
             "{n}: default SA must carry the configured automount opt-out"
         );
-        uids.insert(n.clone(), sa.0.metadata.uid.clone());
+        uids.insert(n.clone(), sa.0.metadata.uid);
     }
     // No second creator: the objects stay exactly as created.
     tokio::time::sleep(Duration::from_millis(800)).await;

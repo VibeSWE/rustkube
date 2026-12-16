@@ -239,7 +239,9 @@ async fn set_object<T: ResourceObject + Clone>(remote: &RemoteClient, name: &str
                 .unwrap();
         }
         (Ok(have), Some(mut want)) => {
-            want.metadata_mut().resource_version = have.metadata().resource_version.clone();
+            want.metadata_mut()
+                .resource_version
+                .clone_from(&have.metadata().resource_version);
             remote
                 .update_typed(&ctx, &want, &UpdateOptions::default())
                 .await

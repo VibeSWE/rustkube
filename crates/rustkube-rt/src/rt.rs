@@ -2459,7 +2459,7 @@ mod tests {
         let decoy_live = pin_entry(&run, "live-pod");
 
         let (mut rt, peer, tdir) = testkit::rt("pinned-recover");
-        rt.cfg.run_dir = run.clone();
+        rt.cfg.run_dir = run;
         // The anchor replays nothing: just `End`.
         wire::send(&peer, &Msg::bare(Op::End), &[]).unwrap();
         rt.recover(run_fd.as_fd()).unwrap();

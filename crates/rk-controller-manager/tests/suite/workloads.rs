@@ -115,7 +115,7 @@ fn ready_condition(ready: bool, at: Time) -> PodCondition {
 /// Kubelet stand-in: `Running` + `Ready` (transition at `at`).
 fn mark_ready_at(server: &FakeServer, ns: &str, name: &str, at: Time) {
     let mut pod = server.get::<Pod>(ns, name).unwrap();
-    pod.status.phase = "Running".to_owned();
+    "Running".clone_into(&mut pod.status.phase);
     pod.status.conditions = vec![ready_condition(true, at)];
     server.update_status_now(pod);
 }
@@ -148,7 +148,7 @@ fn terminate(server: &FakeServer, ns: &str, name: &str, phase: &str, code: i32) 
 /// it (zero: not recorded).
 fn terminate_at(server: &FakeServer, ns: &str, name: &str, phase: &str, code: i32, at: Time) {
     let mut pod = server.get::<Pod>(ns, name).unwrap();
-    pod.status.phase = phase.to_owned();
+    phase.clone_into(&mut pod.status.phase);
     pod.status.conditions = vec![ready_condition(false, at)];
     pod.status.container_statuses = vec![ContainerStatus {
         name: "c".to_owned(),
@@ -366,7 +366,7 @@ async fn daemonset_places_pods_by_selector_affinity_taints_and_tracks_nodes() {
             .cloned()
             .unwrap();
         assert_eq!(field.key, "metadata.name");
-        assert_eq!(field.values, vec![p.spec.node_name.clone()]);
+        assert_eq!(field.values, vec![p.spec.node_name]);
     }
 
     // Required node affinity: only the zone-b node.

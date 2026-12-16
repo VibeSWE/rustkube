@@ -5571,7 +5571,7 @@ mod tests {
         );
         assert_eq!(
             RecordedPinDir::for_loader(Some(pins.clone())),
-            RecordedPinDir::Dir(pins.clone()),
+            RecordedPinDir::Dir(pins),
             "not created YET: the loader may still create and pin it"
         );
         let file = dir.path().join("file");
@@ -5674,7 +5674,7 @@ mod tests {
         };
         // DAC does not apply to root: the EACCES legs need a non-root euid.
         let can_deny = !rustix::process::geteuid().is_root();
-        for locked in [pins.clone(), root.clone()] {
+        for locked in [pins.clone(), root] {
             let cg = OwnedCgroup::create(&parent).unwrap();
             let cg_pins = pin_socket_lb(&pins, &cg);
             write_record(
@@ -5825,7 +5825,7 @@ mod tests {
         // it is `Legacy`, so the configured directory is still checked.
         for (recorded, r5_empty) in [
             (RecordedPinDir::Legacy, false),
-            (RecordedPinDir::Dir(elsewhere.clone()), false),
+            (RecordedPinDir::Dir(elsewhere), false),
             (RecordedPinDir::Legacy, true),
         ] {
             for locked in [root.clone(), pins.clone()] {
@@ -7035,7 +7035,7 @@ mod tests {
     fn anchor_record_round_trips_and_is_strict() {
         let rec = adopt_case().anchor_rec;
         let body = rec.encode();
-        assert_eq!(AnchorRecord::decode(&body), Some(rec.clone()));
+        assert_eq!(AnchorRecord::decode(&body), Some(rec));
         let without = |key: &str| -> String {
             let kept: Vec<&str> = body
                 .lines()

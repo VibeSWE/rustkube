@@ -347,7 +347,7 @@ fn foreign_mount_covering_the_target_parent_keeps_the_record() {
     }
     // Restart: recovery must not take "missing by path" for "unpublished".
     drop(d);
-    let d = LocalDriver::open(c.clone()).unwrap();
+    let d = LocalDriver::open(c).unwrap();
     let r = d.recovery_report();
     assert!(r.stale_publications.is_empty(), "{r:?}");
     assert_eq!(r.inconclusive_publications.len(), 1, "{r:?}");
@@ -504,7 +504,7 @@ fn renamed_target_parent_keeps_the_record() {
     let mut c = portable_config(tmp.path());
     c.publish_mode = PublishMode::BindMount;
     c.stage_unstage = false;
-    c.allowed_target_roots = vec![k.clone()];
+    c.allowed_target_roots = vec![k];
     let d = LocalDriver::open(c.clone()).unwrap();
     create(&d, "a", MIB);
     let vol = d.volume("a").unwrap().path;

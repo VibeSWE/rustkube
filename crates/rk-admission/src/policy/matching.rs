@@ -171,7 +171,7 @@ impl RequestAttrs {
             return out;
         }
         out.original = Some(Box::new(self.request_coords()));
-        out.version = version.to_owned();
+        version.clone_into(&mut out.version);
         out
     }
 }

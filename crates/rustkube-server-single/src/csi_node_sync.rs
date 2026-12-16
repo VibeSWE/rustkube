@@ -1237,7 +1237,7 @@ mod tests {
             [("a.csi".to_owned(), "collision".to_owned())].into();
         assert!(plan_csi_drivers(&existing, &open, &blocked, "n1").is_none());
         // R6-1: before the fence a name known absent is pruned, others stay.
-        let mut known = fenced.clone();
+        let mut known = fenced;
         known.absent.insert("a.csi".to_owned());
         let next = plan_csi_drivers(&existing, &known, &none, "n1").expect("pruned");
         assert_eq!(next, [existing[1].clone(), existing[2].clone()]);
@@ -1340,7 +1340,7 @@ mod tests {
             plan_csi_drivers(&[], &w, &none, "n1"),
             Some(vec![ext.clone(), canonical.clone()])
         );
-        let removed = plan_csi_drivers(&[drift.clone(), ext.clone()], &w, &none, "n1").unwrap();
+        let removed = plan_csi_drivers(&[drift, ext.clone()], &w, &none, "n1").unwrap();
         assert_eq!(removed, std::slice::from_ref(&ext));
         assert_eq!(
             plan_csi_drivers(&removed, &w, &none, "n1"),
@@ -1390,7 +1390,7 @@ mod tests {
             p.change.labels.is_empty(),
             "no label outside a registration"
         );
-        w.labels_for = Some(h.name.clone());
+        w.labels_for = Some(h.name);
         let p = plan_node(&m, &w, false).unwrap();
         assert!(p.blocked.is_empty());
         assert_eq!(p.change.labels, topo(&t));
@@ -1435,7 +1435,7 @@ mod tests {
         assert!(p.change.labels.is_empty(), "labels are never removed");
         let m = meta(&[], Some(&format!(r#"{{"{BUILTIN}":"n1"}}"#)));
         assert!(plan_node(&m, &empty, true).unwrap().change.is_empty());
-        let mut kept = empty.clone();
+        let mut kept = empty;
         kept.keep.insert("a.csi".to_owned());
         let m = meta(&[], Some(r#"{"a.csi":"a"}"#));
         assert!(plan_node(&m, &kept, true).unwrap().change.is_empty());
@@ -1463,7 +1463,7 @@ mod tests {
             BTreeMap::from([("x.csi".to_owned(), topo(&[(zone, "z1")]))]),
             "rack stays absent"
         );
-        let mut registering = w.clone();
+        let mut registering = w;
         registering.labels_for = Some("x.csi".to_owned());
         assert!(plan_label_restores(&m, &registering).is_empty());
         let y = candidate("y.csi", "y", &[(zone, "z3")]);
@@ -1621,7 +1621,7 @@ mod tests {
         let mut recreated = node.clone();
         recreated.metadata.uid = "u2".to_owned();
         assert!(!published(&a, Some(&recreated), Some(&exact)));
-        let mut unowned = exact.clone();
+        let mut unowned = exact;
         unowned.metadata.owner_references.clear();
         assert!(!published(&a, Some(&node), Some(&unowned)));
         assert!(published(

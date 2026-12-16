@@ -6234,7 +6234,7 @@ mod tests {
         assert!(!reusable_cert(&info, info.not_after));
         assert!(!reusable_cert(&info, info.not_before - 1));
         // A comfortably valid certificate waits for its rotation deadline.
-        let mut long = info.clone();
+        let mut long = info;
         long.not_after = now + 3_600;
         assert!(reusable_cert(&long, now) && !renew_immediately(&long, now));
         drop(std::fs::remove_dir_all(&root));
@@ -6542,9 +6542,7 @@ mod tests {
         assert!(
             check_node_kubeconfig(&good.clone().with_insecure_skip_tls_verify(true), "n1").is_err()
         );
-        let as_other = good
-            .clone()
-            .with_default_impersonate(Identity::node("n9").unwrap());
+        let as_other = good.with_default_impersonate(Identity::node("n9").unwrap());
         assert!(check_node_kubeconfig(&as_other, "n1").is_err());
         let http = RemoteClientConfig::new("http://127.0.0.1:6443")
             .unwrap()

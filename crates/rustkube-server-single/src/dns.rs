@@ -596,7 +596,7 @@ pub async fn start_in_process_dns(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use rk_api_core::{ServicePort as K8sServicePort, ServiceSpec};

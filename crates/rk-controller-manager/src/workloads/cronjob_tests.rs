@@ -16,7 +16,13 @@
 //! `rk-controller-runtime`'s) and `TestNextScheduleTime` (its rows are the
 //! `includeSDS` rows of `TestMostRecentScheduleTime`).
 
-#![allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::too_many_lines)] // BCE: test-only module; fixture slices are indexed at literal positions
+// BCE: test-only module; fixture slices are indexed at literal positions
+#![allow(
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::too_many_lines
+)]
 
 use std::sync::Mutex;
 
@@ -967,7 +973,7 @@ fn r2_p1_2_cronjob_replace_does_not_delete_unrelated_job_with_reused_name() {
     // Before reconciliation, an unrelated Job took the exact same name in the
     // CronJob's namespace (different UID, no controller ownerReference to `cj`).
     let mut unrelated = Job::default();
-    unrelated.metadata.name = original.metadata.name.clone();
+    unrelated.metadata.name = original.metadata.name;
     unrelated.metadata.namespace = cj.metadata.namespace.clone();
     unrelated.metadata.uid = "uid-unrelated".to_owned();
 
@@ -1014,7 +1020,7 @@ fn r2_p1_2_cronjob_replace_does_not_delete_unrelated_job_with_reused_name() {
     assert_eq!(
         *deleted,
         vec![(
-            cj_hist.metadata.namespace.clone(),
+            cj_hist.metadata.namespace,
             "owned-old".to_owned(),
             Some("owned-old".to_owned())
         )],
@@ -1044,7 +1050,7 @@ fn r6_p1_4_cronjob_never_deletes_job_orphaned_or_reparented_after_check() {
     let mut control = Fake::new(cj.clone());
     control.changed = vec!["orphaned-old".to_owned()];
     let mut events = Vec::new();
-    let mut copy = cj.clone();
+    let mut copy = cj;
     let cleanup = block_on(cleanup_finished_jobs(
         &control,
         &mut copy,
@@ -1080,7 +1086,7 @@ fn r6_p1_4_cronjob_never_deletes_job_orphaned_or_reparented_after_check() {
     let (got, outcome) = sync_once(&control, &cj, &jobs, JUST_AFTER_THE_HOUR);
     assert_eq!(
         *control.delete_rvs.lock().unwrap(),
-        [(running.metadata.name.clone(), Some("41".to_owned()))],
+        [(running.metadata.name, Some("41".to_owned()))],
         "Replace must pin the delete to the observed resourceVersion"
     );
     assert!(control.deleted.lock().unwrap().is_empty());
@@ -1110,7 +1116,7 @@ fn r6_p1_5_foreign_namespace_job_with_same_owner_uid_not_counted() {
     let foreign = Arc::new(foreign);
     let control = Fake::new(cj.clone());
     let mut events = Vec::new();
-    let mut copy = cj.clone();
+    let mut copy = cj;
     let cleanup = block_on(cleanup_finished_jobs(
         &control,
         &mut copy,

@@ -744,7 +744,7 @@ async fn warn_unchecked<C: RkClient>(client: &C, ctx: &RequestContext, why: &str
     };
     REASON_COREFILE_UNCHECKED.clone_into(&mut ev.reason);
     ev.message = message;
-    ev.source.component = "rustkube-server".to_owned();
+    "rustkube-server".clone_into(&mut ev.source.component);
     ev.first_timestamp = at;
     ev.last_timestamp = at;
     ev.count = 1;

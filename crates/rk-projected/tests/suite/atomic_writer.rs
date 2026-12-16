@@ -3,7 +3,7 @@
 //! orphaned generations are swept, and existing `subPath`-pinned fds /
 //! inodes stay intact.
 
-#![allow(clippy::unwrap_used, clippy::panic)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
@@ -133,7 +133,7 @@ fn token_rotation_swaps_atomically_sweeps_and_keeps_pinned_inodes() {
     let v1 = w
         .write_at(&payload(&[("token", "tok-v1", 0o600)]), at(1_000))
         .unwrap();
-    let gen1 = v1.generation.clone();
+    let gen1 = v1.generation;
 
     // A subPath-style pin: kernel-resolved through `token -> ..data/token -> gen1/token`.
     let pinned = resolve_subpath_beneath(&vol, "token").unwrap();
@@ -179,7 +179,7 @@ fn token_rotation_swaps_atomically_sweeps_and_keeps_pinned_inodes() {
     assert_eq!(v2.sweep.removed, vec![gen1.clone()], "{:?}", v2.sweep);
     assert!(v2.sweep.failed.is_empty(), "{:?}", v2.sweep);
     assert!(!t.join(&gen1).exists());
-    assert_eq!(generations(&t), vec![v2.generation.clone()]);
+    assert_eq!(generations(&t), vec![v2.generation]);
     assert!(!t.join(NEW_DATA_DIR_NAME).exists());
     // Pinned inodes intact.
     let st = rfs::fstat(pinned.fd()).unwrap();
@@ -244,7 +244,7 @@ fn removed_keys_drop_user_visible_links() {
         out.written,
         "removal-only update must write a new generation"
     );
-    let mut removed = out.removed_visible.clone();
+    let mut removed = out.removed_visible;
     removed.sort();
     assert_eq!(removed, vec!["gone".to_owned(), "sub".to_owned()]);
     assert!(std::fs::symlink_metadata(t.join("gone")).is_err());
@@ -339,10 +339,7 @@ fn data_link_to_a_foreign_absolute_path_is_healed_without_touching_it() {
         .unwrap();
     assert!(out.written);
     assert_eq!(out.previous, None, "a foreign target is never a generation");
-    assert_eq!(
-        w.current_generation().unwrap(),
-        Some(out.generation.clone())
-    );
+    assert_eq!(w.current_generation().unwrap(), Some(out.generation));
     assert_eq!(read(&t.join("rk-projected-heal-x")), "1");
     assert!(
         !std::path::Path::new("/etc/rk-projected-heal-x").exists(),
@@ -616,7 +613,7 @@ fn token_rotator_rotates_at_eighty_percent_ttl() {
         .unwrap()
         .expect("due at 80%");
     assert_eq!(second.previous.as_deref(), Some(first.generation.as_str()));
-    assert_eq!(second.sweep.removed, vec![first.generation.clone()]);
+    assert_eq!(second.sweep.removed, vec![first.generation]);
     assert_eq!(read(&t.join("token")), "jwt-2");
     assert_eq!(rot.lifetime(), Some(TokenLifetime::new(3_880, 3600)));
     // The pinned (subPath) inode is the old token and still alive.
@@ -685,7 +682,7 @@ fn non_utf8_dirent_in_generation_does_not_break_write() {
         out.written,
         "foreign file means the generation is not current"
     );
-    assert_eq!(generations(&t), vec![out.generation.clone()]);
+    assert_eq!(generations(&t), vec![out.generation]);
     assert_eq!(read(&t.join("token")), "v1");
     // Now current again: a no-op.
     assert!(!w.write_at(&p, at(3)).unwrap().written);
@@ -734,7 +731,7 @@ fn failed_oversized_write_is_cleaned_up_and_smaller_retry_succeeds() {
         .write_at(&payload(&[("token", &huge, 0o600)]), at(2))
         .unwrap_err();
     assert_eq!(err.errno(), Some(rk_mount::Errno::NOSPC), "{err}");
-    assert_eq!(gens_in(&vol), vec![v1.clone()], "partial generation leaked");
+    assert_eq!(gens_in(&vol), vec![v1], "partial generation leaked");
     assert!(!vol.join(NEW_DATA_DIR_NAME).exists());
     assert_eq!(
         read(&vol.join("token")),
@@ -1082,7 +1079,7 @@ fn r9_generation_alias_symlink_never_lets_the_live_payload_be_pruned() {
             .unwrap();
         assert!(out.written, "{direct}");
         assert_eq!(out.previous, None, "{direct}: the alias is not trusted");
-        assert_eq!(generations(&t), vec![out.generation.clone()], "{direct}");
+        assert_eq!(generations(&t), vec![out.generation], "{direct}");
         assert_eq!(read(&t.join("token")), "v2", "{direct}");
         assert!(
             std::fs::symlink_metadata(t.join("ca.crt")).is_err(),
@@ -1189,7 +1186,7 @@ fn r10_sweep_orphans_never_prunes_the_live_payload_through_an_alias() {
             vec![alias.to_owned(), orphan.to_owned()],
             "{direct}"
         );
-        assert_eq!(generations(&t), vec![real.clone()], "{direct}");
+        assert_eq!(generations(&t), vec![real], "{direct}");
         assert_eq!(read(&t.join("token")), "v1", "{direct}");
     }
 }

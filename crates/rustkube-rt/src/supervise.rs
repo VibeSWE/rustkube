@@ -2893,7 +2893,7 @@ mod tests {
 
         // The mount contract survives the argv round trip exactly (and is
         // dropped entirely without full isolation).
-        let mut with_mounts = spec.clone();
+        let mut with_mounts = spec;
         with_mounts.mounts = vec![
             crate::api::MountSpec {
                 source_root: "/v/pods/u/volumes/kubernetes.io~configmap/cfg".into(),

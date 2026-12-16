@@ -319,7 +319,7 @@ fn completed_and_cancelled_rotations_leave_no_drain_waker() {
             "completed drain retained its waker"
         );
     }
-    let mut writer = Task::new(store.txn(TxnRequest::create(late.clone(), secret_value("l", 1))));
+    let mut writer = Task::new(store.txn(TxnRequest::create(late, secret_value("l", 1))));
     assert!(writer.poll().is_pending(), "held in the backend");
     for _ in 0..10 {
         let mut rotation = Task::new(store.rotate_prefix(b"/registry/secrets/", 10));
@@ -384,7 +384,7 @@ fn stored_envelopes_with_hundreds_of_short_annotation_keys_read_and_rotate() {
     let kms = GateKms::new("key-v1", 1);
     let ann300 = short_keys("a", 300);
     assert!(ann300.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>() <= 32 * 1024);
-    *kms.encrypt_annotations.lock().unwrap() = ann300.clone();
+    *kms.encrypt_annotations.lock().unwrap() = ann300;
     let store = mem_store(secrets(vec![kms_t(
         "kms1",
         &kms,

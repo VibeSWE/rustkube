@@ -49,8 +49,8 @@ fn lbl(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
 
 fn make_pod(name: &str, labels: &[(&str, &str)], ports: &[(&str, i32)]) -> PodKube {
     let mut p = Pod::default();
-    p.metadata.name = name.to_owned();
-    p.metadata.namespace = "default".to_owned();
+    name.clone_into(&mut p.metadata.name);
+    "default".clone_into(&mut p.metadata.namespace);
     p.metadata.labels = Some(lbl(labels));
     p.spec = PodSpec {
         containers: Some(vec![Container {

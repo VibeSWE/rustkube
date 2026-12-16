@@ -216,6 +216,8 @@ impl PodRegistry {
     pub async fn wait_ungated(&self, uid: &str) {
         loop {
             let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if !self.is_gated(uid) {
                 return;
             }
@@ -235,6 +237,8 @@ impl PodRegistry {
     pub(crate) async fn wait_resources_reclaimed(&self, uid: &str) {
         loop {
             let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if matches!(
                 self.stage(uid),
                 None | Some(WorkerStage::Retained | WorkerStage::Terminated)
@@ -249,6 +253,8 @@ impl PodRegistry {
     pub async fn wait_cleaned_up(&self, uid: &str) {
         loop {
             let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.is_cleaned_up(uid) {
                 return;
             }

@@ -10,7 +10,7 @@
 //! pollute the measurement; the tests run on Tokio's current-thread runtime so
 //! the reflector task is polled on the measuring thread.
 
-#![allow(clippy::unwrap_used, clippy::panic)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use core::time::Duration;
 use std::alloc::{GlobalAlloc, Layout, System};

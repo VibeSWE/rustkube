@@ -15,7 +15,12 @@
 //! Fixed RNG seed unless `PROPTEST_RNG_SEED` is set; no regression files; `PROPTEST_CASES`
 //! scales every suite.
 
-#![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
 
 use std::ops::ControlFlow;
 

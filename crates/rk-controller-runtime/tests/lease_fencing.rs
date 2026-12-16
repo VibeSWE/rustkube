@@ -19,7 +19,12 @@
 //!    jumps, ambiguous write resolutions, monotonic gate step-downs, and stale-write
 //!    rejections all occurred.
 
-#![allow(clippy::unwrap_used, clippy::panic, clippy::too_many_lines)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::too_many_lines
+)]
 
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
@@ -294,7 +299,7 @@ impl RkClient for SimLeaseClient {
         guard.next_rv += 1;
         guard.next_uid += 1;
         let rv = guard.next_rv.to_string();
-        lease.0.metadata.resource_version = rv.clone();
+        lease.0.metadata.resource_version.clone_from(&rv);
         lease.0.metadata.uid = format!("lease-uid-{}", guard.next_uid);
         if let CandidateFault::ShortenLeaseDurationTo(short_secs) = fault {
             lease.0.spec.lease_duration_seconds = Some(short_secs);
@@ -409,7 +414,7 @@ impl RkClient for SimLeaseClient {
         let preserved_uid = existing.0.metadata.uid.clone();
         guard.next_rv += 1;
         let rv = guard.next_rv.to_string();
-        incoming.0.metadata.resource_version = rv.clone();
+        incoming.0.metadata.resource_version.clone_from(&rv);
         incoming.0.metadata.uid = preserved_uid;
         if let CandidateFault::ShortenLeaseDurationTo(short_secs) = fault {
             incoming.0.spec.lease_duration_seconds = Some(short_secs);
@@ -424,7 +429,7 @@ impl RkClient for SimLeaseClient {
                 .insert(self.candidate_id.clone(), CandidateFault::Normal);
         }
         if fault == CandidateFault::ReturnMismatchedUidOnWrite {
-            incoming.0.metadata.uid = "lease-uid-mismatched".to_owned();
+            "lease-uid-mismatched".clone_into(&mut incoming.0.metadata.uid);
             guard
                 .faults
                 .insert(self.candidate_id.clone(), CandidateFault::Normal);

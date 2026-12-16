@@ -479,7 +479,7 @@ fn ttl_and_rv_offset_on_encrypted_writes_are_rejected() {
 
     // Unencrypted resources keep TTLs and rv_offset.
     let cm = Bytes::from_static(b"/registry/configmaps/ns/ttl");
-    committed(block_on(store.txn(with_ttl(cm.clone(), Bytes::from_static(b"v")))).unwrap());
+    committed(block_on(store.txn(with_ttl(cm, Bytes::from_static(b"v")))).unwrap());
     let batch = BatchTxnRequest::new(vec![
         BatchOp::put(
             Bytes::from_static(b"/registry/configmaps/ns/rv"),

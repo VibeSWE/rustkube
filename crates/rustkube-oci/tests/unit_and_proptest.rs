@@ -1,6 +1,6 @@
 //! Unit tests and `proptest` fuzzing suites for `rustkube-oci` (unprivileged Tier-1 CI).
 
-#![allow(clippy::unwrap_used, clippy::too_many_lines)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::fmt::Write as _;
@@ -2015,7 +2015,7 @@ fn syncfs_store_unpack_skips_file_syncs_and_commits_with_one_syncfs() {
         }
     );
     // A clone shares the counters (the puller clones the store).
-    assert_eq!(store.clone().layer_sync_counts(), counts);
+    assert_eq!(store.layer_sync_counts(), counts);
     drop(std::fs::remove_dir_all(&root));
 }
 

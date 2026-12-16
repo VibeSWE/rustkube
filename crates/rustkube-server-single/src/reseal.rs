@@ -176,10 +176,10 @@ async fn reseal_ha(
                     }
                 }
                 Ok(Ok((None, _))) => {
-                    last = "this replica has no Secrets encryption marker yet".to_owned();
+                    "this replica has no Secrets encryption marker yet".clone_into(&mut last);
                 }
                 Ok(Err(e)) => last = e.to_string(),
-                Err(_elapsed) => last = "local marker read timed out".to_owned(),
+                Err(_elapsed) => "local marker read timed out".clone_into(&mut last),
             }
         }
         tokio::select! {

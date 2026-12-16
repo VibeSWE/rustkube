@@ -247,7 +247,7 @@ fn sync_from_dry_run_populates_ledger_preserves_pass_and_passes_ledger_check() {
     );
 
     // Promote one test to `pass`, then verify `sync` preserves `pass` and refuses dropping it.
-    let mut promoted = loaded.clone();
+    let mut promoted = loaded;
     promoted.tests[0].status = TestStatus::Pass;
     promoted.tests[0].since = "deadbeef".to_owned();
     ledger::write_ledger(&ledger_path, &promoted, None).expect("write promoted ledger");

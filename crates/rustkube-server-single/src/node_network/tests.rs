@@ -402,7 +402,7 @@ fn host_gw_and_overlay_routes_replace_each_other_in_place() {
         oif: Some(9),
         onlink: true,
         prefsrc: Some(ip("192.0.2.10")),
-        ..host_gw.clone()
+        ..host_gw
     };
     let want_overlay = GatewayRoute {
         dst: ip("10.244.3.0"),
@@ -434,7 +434,7 @@ fn host_gw_and_overlay_routes_replace_each_other_in_place() {
     // The device was recreated (new index) or the node moved: replaced.
     let moved = HostRoute {
         oif: Some(10),
-        ..overlay.clone()
+        ..overlay
     };
     assert_eq!(
         diff_routes(&[want_overlay], &[moved], o).install,
@@ -1144,7 +1144,7 @@ fn only_an_overlay_route_only_server_waits_for_its_vtep_publisher() {
     let gw = route_only_config(&c);
     assert_eq!(gw.backend, PodNetworkBackend::HostGw);
     assert!(gw.advert.is_none() && !waits_for_publisher(&gw));
-    let mut forced = gw.clone();
+    let mut forced = gw;
     forced.advert = Some(VtepAdvert::new());
     assert!(!waits_for_publisher(&forced));
     // vxlan: waits until the publisher published once (its withdrawal).

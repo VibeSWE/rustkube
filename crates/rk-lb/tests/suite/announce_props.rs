@@ -50,9 +50,9 @@ fn shape() -> impl Strategy<Value = Shape> {
 
 fn build(i: usize, s: &Shape) -> Service {
     let mut svc = Service::default();
-    svc.metadata.namespace = "ns".to_owned();
+    "ns".clone_into(&mut svc.metadata.namespace);
     svc.metadata.name = format!("s{i}");
-    svc.spec.type_ = if s.lb { "LoadBalancer" } else { "ClusterIP" }.to_owned();
+    if s.lb { "LoadBalancer" } else { "ClusterIP" }.clone_into(&mut svc.spec.type_);
     svc.spec.load_balancer_class = match s.class {
         0 => None,
         1 => Some(CLASS.to_owned()),

@@ -688,7 +688,7 @@ fn r11_4_reconcile_typed_relist_preserves_newer_blocker_when_replacement_rejecte
         resource_version: "10".to_owned(),
         ..ObjectMeta::default()
     };
-    state.reconcile_typed_relist("v1", "ConfigMap", &[owner.clone(), b_10]);
+    state.reconcile_typed_relist("v1", "ConfigMap", &[owner, b_10]);
 
     let g = state.graph.lock().unwrap();
     let blockers = g.blocking_dependents("uid-owner");

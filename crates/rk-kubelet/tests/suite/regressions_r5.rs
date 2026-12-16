@@ -396,7 +396,7 @@ pub fn set_image(h: &Harness, init: bool, image: &str) {
         p.spec.containers.as_mut().and_then(|c| c.first_mut())
     };
     if let Some(c) = c {
-        c.image = image.to_owned();
+        image.clone_into(&mut c.image);
     }
     h.api.force_update(&p).expect("update");
 }
@@ -493,7 +493,7 @@ fn token_pod(expiration: i64) -> v1::Pod {
         ..v1::VolumeMount::default()
     }];
     let mut p = pod("web", vec![c]);
-    p.spec.service_account_name = "default".to_owned();
+    "default".clone_into(&mut p.spec.service_account_name);
     p.spec.volumes = vec![v1::Volume {
         name: "token".to_owned(),
         volume_source: v1::VolumeSource {

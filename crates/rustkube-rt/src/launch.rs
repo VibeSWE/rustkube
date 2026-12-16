@@ -9743,7 +9743,7 @@ mod tests {
         let id = ContainerId::new("c1").unwrap();
         let spec = LaunchSpec {
             id: Some(id),
-            volume_root: Some(vroot.clone()),
+            volume_root: Some(vroot),
             volume_root_ident: Some(pin.ident()),
             ..LaunchSpec::default()
         };
@@ -9786,7 +9786,7 @@ mod tests {
         let (a, b) = pair();
         drop(a);
         assert!(receive_volume_root(b.as_fd(), &spec, id).is_err());
-        let mut no_ident = spec.clone();
+        let mut no_ident = spec;
         no_ident.volume_root_ident = None;
         assert!(receive_volume_root(b.as_fd(), &no_ident, id).is_err());
         std::fs::remove_dir_all(&base).unwrap();
@@ -10652,7 +10652,7 @@ mod tests {
         };
         assert_eq!(opts(&dev), "rw,devices");
         let spec = LaunchSpec {
-            mounts: vec![dev.clone(), lm(&dir, "")],
+            mounts: vec![dev, lm(&dir, "")],
             ..LaunchSpec::default()
         };
         assert_eq!(LaunchSpec::parse(spec.to_args()).unwrap(), spec);
@@ -11486,7 +11486,7 @@ mod tests {
         assert!(e.to_string().contains("/dev/fake0"), "{e}");
         check_launch_devcg(&LaunchSpec {
             devcg_attached: true,
-            ..spec.clone()
+            ..spec
         })
         .unwrap();
         check_launch_devcg(&privileged).unwrap();
@@ -11518,7 +11518,7 @@ mod tests {
         assert!(check_device_fd(open("/dev/zero").as_fd(), &null).is_err());
         let as_block = LaunchDevice {
             block: true,
-            ..null.clone()
+            ..null
         };
         assert!(check_device_fd(open("/dev/null").as_fd(), &as_block).is_err());
         assert!(stat_device_fd(open("/proc/self/stat").as_fd()).is_err());

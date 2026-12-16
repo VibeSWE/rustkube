@@ -43,7 +43,7 @@ async fn image_marker(mode: Marker) {
         apps.push(once("other"));
     }
     let mut p = pod("web", apps);
-    p.spec.restart_policy = "OnFailure".to_owned();
+    "OnFailure".clone_into(&mut p.spec.restart_policy);
     p.spec.init_containers = vec![side];
     let uid = h.create_pod(&p).metadata.uid;
     wait_until("first image running", LIMIT, || {
@@ -251,7 +251,7 @@ async fn renumber(mode: Debugger) {
     let store = Arc::new(CheckpointDir::in_memory_fresh());
     let mut h = on_store(&store).await;
     let mut p = pod("job", vec![container("app")]);
-    p.spec.restart_policy = "Never".to_owned();
+    "Never".clone_into(&mut p.spec.restart_policy);
     let image = "registry.local/app:1.0";
     h.images.fail_pulls(image, u32::MAX);
     let uid = h.create_pod(&p).metadata.uid;
@@ -470,7 +470,7 @@ async fn visible_exit(blocked: bool) {
     let store = Arc::new(CheckpointDir::in_memory_fresh());
     let mut h = on_store(&store).await;
     let mut p = pod("job", vec![container("done"), container("wait")]);
-    p.spec.restart_policy = "OnFailure".to_owned();
+    "OnFailure".clone_into(&mut p.spec.restart_policy);
     h.images.fail_pulls("registry.local/wait:1.0", u32::MAX);
     h.rt.script(
         "done",

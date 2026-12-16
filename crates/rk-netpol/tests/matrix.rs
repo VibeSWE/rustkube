@@ -3,7 +3,12 @@
 //! with pods a, b, c serving 80/81 on TCP, UDP and SCTP under the upstream
 //! port names `serve-<port>-<proto>`. Every case checks all 81 pod pairs.
 
-#![allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::panic)]
+#![allow(
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic
+)]
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -152,8 +157,8 @@ fn policy(
     eg: Vec<NetworkPolicyEgressRule>,
 ) -> NetworkPolicy {
     let mut np = NetworkPolicy::default();
-    np.metadata.namespace = ns.to_owned();
-    np.metadata.name = "p".to_owned();
+    ns.clone_into(&mut np.metadata.namespace);
+    "p".clone_into(&mut np.metadata.name);
     np.spec.pod_selector = target;
     np.spec.policy_types = types.iter().map(|t| (*t).to_owned()).collect();
     np.spec.ingress = ing;

@@ -270,7 +270,7 @@ async fn run_seed(remote: &RemoteClient, ctx: &RequestContext, seed: u64) {
             .create_typed(ctx, &cm, &CreateOptions::default())
             .await
             .unwrap_or_else(|e| panic!("create {name}: {e}\n{log}"));
-        uids.push(created.0.metadata.uid.clone());
+        uids.push(created.0.metadata.uid);
     }
 
     // Objects whose owners never existed go first.

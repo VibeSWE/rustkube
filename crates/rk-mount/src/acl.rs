@@ -164,7 +164,7 @@ pub(crate) fn inherit(default: &Acl, mode: u32) -> Option<Inherited> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::{Acl, Entry, GROUP, GROUP_OBJ, MASK, OTHER, USER_OBJ, inherit, parse};
 

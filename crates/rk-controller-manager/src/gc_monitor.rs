@@ -317,7 +317,7 @@ impl<C: RkClient> Monitor<C> {
         for (uid, meta) in fresh {
             if let Some(existing) = self.cache.get(&uid) {
                 if is_stale_monitor_item_rv(&meta.resource_version, &existing.resource_version) {
-                    rejected_incoming_coords.insert((meta.namespace.clone(), meta.name.clone()));
+                    rejected_incoming_coords.insert((meta.namespace.clone(), meta.name));
                     continue;
                 }
             }

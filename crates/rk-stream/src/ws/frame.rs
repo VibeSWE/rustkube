@@ -667,7 +667,7 @@ mod tests {
         let mut client = WsCodec::new(Role::Client, 1024);
         let mut wire = BytesMut::new();
         server.encode(
-            &Message::Close(Some((CLOSE_NORMAL, Bytes::from(reason.clone())))),
+            &Message::Close(Some((CLOSE_NORMAL, Bytes::from(reason)))),
             &mut wire,
         );
         let Some(Message::Close(Some((code, got)))) = client.decode(&mut wire).unwrap() else {

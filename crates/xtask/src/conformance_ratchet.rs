@@ -808,7 +808,7 @@ pub fn parse_ginkgo_json(raw: &str) -> Result<ParsedReport, String> {
     }
 
     if suite_name.is_empty() {
-        suite_name = "Kubernetes e2e suite".to_owned();
+        "Kubernetes e2e suite".clone_into(&mut suite_name);
     }
 
     Ok(ParsedReport {
@@ -1006,7 +1006,7 @@ impl JunitXmlState {
                 self.saw_junit_root = true;
                 if self.suite_name.is_empty() {
                     if let Some(name) = attrs.get("name") {
-                        self.suite_name = name.clone();
+                        self.suite_name.clone_from(name);
                     }
                 }
             }
@@ -1180,7 +1180,7 @@ pub fn parse_junit_xml(raw: &str) -> Result<ParsedReport, String> {
     }
 
     if state.suite_name.is_empty() {
-        state.suite_name = "Kubernetes e2e suite".to_owned();
+        "Kubernetes e2e suite".clone_into(&mut state.suite_name);
     }
 
     Ok(ParsedReport {
@@ -1889,7 +1889,7 @@ fn evaluate_ledger_entries(
                     if ctx.promote {
                         next.status = TestStatus::Pass;
                         if next.since.is_empty() {
-                            next.since = ctx.since_stamp.to_owned();
+                            ctx.since_stamp.clone_into(&mut next.since);
                         }
                     } else {
                         unchanged_pending += 1;
@@ -2816,7 +2816,7 @@ pub fn execute_conformance_run(
         ConformanceRunner::Sonobuoy => {
             let args = validated_sonobuoy_args
                 .as_deref()
-                .expect("validated sonobuoy args");
+                .ok_or_else(|| "missing validated sonobuoy args".to_owned())?;
             run_sonobuoy_backend(config, args, &run_dir)?
         }
     };

@@ -37,7 +37,7 @@ async fn lost_successor(init: bool) {
         pod("job", vec![ruled("app")])
     };
     let name = if init { "setup" } else { "app" };
-    p.spec.restart_policy = "OnFailure".to_owned();
+    "OnFailure".clone_into(&mut p.spec.restart_policy);
     let uid = h.create_pod(&p).metadata.uid;
     wait_until("original published", LIMIT, || running(&h, "job", name)).await;
     h.rt.crash(&container_id(&uid, name, 0), 137);
@@ -233,7 +233,7 @@ async fn first_launch(debugger: bool, cut: Cut) {
     let mut app = container("once");
     app.restart_policy = Some("Never".to_owned());
     let mut p = pod("web", vec![if debugger { container("app") } else { app }]);
-    p.spec.restart_policy = "OnFailure".to_owned();
+    "OnFailure".clone_into(&mut p.spec.restart_policy);
     match cut {
         Cut::Creating => {
             h.rt.script(

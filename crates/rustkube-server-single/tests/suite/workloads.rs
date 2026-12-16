@@ -285,7 +285,7 @@ const LEASES: &str = "/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/le
 fn durable(dir: &std::path::Path, node: &str, join: bool) -> ServerConfig {
     let mut cfg = ServerConfig::for_tests(dir);
     cfg.storage = StorageMode::Durable;
-    cfg.node_name = node.to_owned();
+    node.clone_into(&mut cfg.node_name);
     cfg.enable_controllers = true;
     cfg.startup_timeout = Duration::from_secs(30);
     if join {

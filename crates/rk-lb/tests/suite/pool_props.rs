@@ -87,7 +87,7 @@ proptest! {
             .map(|(r, n)| format!("p{n}={r}"))
             .collect();
         let set = PoolSet::parse_flags(&flags, false).unwrap();
-        prop_assert_eq!(PoolSet::parse_flags(&set.to_flags(), false).unwrap(), set.clone());
+        prop_assert_eq!(&PoolSet::parse_flags(&set.to_flags(), false).unwrap(), &set);
         for r in &kept {
             prop_assert!(set.contains(r.start()) && set.contains(r.end()));
             prop_assert_eq!(set.pool_of(r.start()).map(|p| p.name.clone()), set.pool_of(r.end()).map(|p| p.name.clone()));

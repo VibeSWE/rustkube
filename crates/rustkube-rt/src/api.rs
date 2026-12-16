@@ -3913,7 +3913,7 @@ mod tests {
             req_id: 13,
             resp: Response::SnapshotChunk {
                 sandboxes: vec![sandbox.clone()],
-                containers: vec![exited_draining, running.clone()],
+                containers: vec![exited_draining, running],
             },
         };
         let mut snap_v1 = Vec::new();
@@ -4394,7 +4394,7 @@ mod tests {
         spec.stdin = true;
         let req = Frame::Request {
             req_id: 8,
-            req: Request::CreateContainer(Box::new(spec.clone())),
+            req: Request::CreateContainer(Box::new(spec)),
         };
         assert_eq!(rt(&req), req);
 
@@ -4477,7 +4477,7 @@ mod tests {
         let (flag, buf, at) = byte(true, false);
         assert_eq!(flag, Some(0b1_0000));
         assert_eq!(byte(true, true).0, Some(0b11_0010));
-        let mut b = buf.clone();
+        let mut b = buf;
         if let Some(f) = b.get_mut(at) {
             *f = 0b101_0000;
         }
@@ -4558,7 +4558,7 @@ mod tests {
         let mut r = Reader::new(&buf);
         assert!(dec_container_spec_ext_tags(&mut r).unwrap().privileged);
         // ... and a `CreateContainer` request frame carries it.
-        let mut on = base.clone();
+        let mut on = base;
         on.privileged = true;
         let req = Frame::Request {
             req_id: 9,
@@ -4738,7 +4738,7 @@ mod tests {
             Some(name)
         );
         // ... and a `CreateContainer` request frame carries it.
-        let mut on = base.clone();
+        let mut on = base;
         on.apparmor_profile = Some(name.into());
         let req = Frame::Request {
             req_id: 9,

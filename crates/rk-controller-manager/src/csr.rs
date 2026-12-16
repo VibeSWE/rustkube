@@ -2984,7 +2984,7 @@ pub async fn run_csr_controller<C>(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use rk_api_certificates::CertificateSigningRequestSpec;
     use rk_authn::{CaBootstrapConfig, csr::usages};
@@ -3061,7 +3061,7 @@ mod tests {
             Some((ApprovalPath::Bootstrap, "a".to_owned()))
         );
         // An issued CSR for node `a` claims the identity for any OTHER CSR.
-        let mut issued = c.clone();
+        let mut issued = c;
         issued.metadata.name = "first".to_owned();
         issued.status.certificate = Some(b"pem".to_vec());
         b.metadata.name = "second".to_owned();
@@ -3179,7 +3179,7 @@ mod tests {
         let c = claim("u1", 2_000, 100, 3);
         let cm = c.to_config_map(&claim_name("n").unwrap());
         assert_eq!(NodeClaim::from_config_map(&cm), Some(c.clone()));
-        let mut legacy = cm.clone();
+        let mut legacy = cm;
         for k in [
             CLAIM_KEY_CLAIMED_AT,
             CLAIM_KEY_OWNER_GENERATION,
@@ -3262,10 +3262,7 @@ mod tests {
             key_hex: "",
             created: 10,
         };
-        let raised = back
-            .next(Some(c.clone()), "n", 9_000, 5_000)
-            .unwrap()
-            .unwrap();
+        let raised = back.next(Some(c), "n", 9_000, 5_000).unwrap().unwrap();
         assert_eq!((raised.csr_uid.as_str(), raised.expires_at), ("u1", 9_000));
         // R4 P1-5: a malformed claim never covers a backfill either.
         assert!(back.next(None, "n", 9_000, 5_000).is_err());
@@ -4252,7 +4249,7 @@ mod tests {
         assert!(!pinned.legacy_owner_migration_pending);
         assert!(
             renew(FP_OLD, key_a.as_str())
-                .next(Some(pinned.clone()), "n", 9_900, 900)
+                .next(Some(pinned), "n", 9_900, 900)
                 .is_ok()
         );
         // A generation advance (takeover) also ends a pending migration.

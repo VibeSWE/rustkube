@@ -368,7 +368,7 @@ pub fn exclusion_patches(
     generation: i64,
 ) -> Exclusion {
     let expr = exclusion_expr(hostname);
-    let selector = json!({"nodeSelectorTerms": [{"matchExpressions": [expr.clone()]}]});
+    let selector = json!({"nodeSelectorTerms": [{"matchExpressions": [expr]}]});
     let guard =
         (generation > 0).then(|| op("test", "/metadata/generation", Some(json!(generation))));
     let Some(aff) = affinity else {

@@ -2720,7 +2720,7 @@ mod tests {
             },
             UserNamespaceMapping {
                 uids: vec![r(u32::MAX, 0, 2)],
-                ..ok.clone()
+                ..ok
             },
         ] {
             assert!(!bad.is_valid(), "{bad:?}");

@@ -17,6 +17,7 @@
 
 #![allow(
     clippy::unwrap_used,
+    clippy::expect_used,
     clippy::panic,
     clippy::indexing_slicing,
     clippy::too_many_lines,
@@ -1064,7 +1065,7 @@ fn open_raft_voter(
     let mut cfg = HaStoreConfig::new(ha);
     cfg.tick = Duration::from_millis(20);
     let mut tcfg = TlsTransportConfig::new(RAFT_CLUSTER_ID, id, pki.identity(id));
-    tcfg.dns_suffix = RAFT_SUFFIX.to_owned();
+    RAFT_SUFFIX.clone_into(&mut tcfg.dns_suffix);
     tcfg.peers = peers
         .iter()
         .filter(|&(p, _)| *p != id)
@@ -2476,7 +2477,7 @@ impl KvStore for RaceSeedCollisionStore {
                     WriteOp::Delete | WriteOp::Check => b"{}",
                 };
                 let (mut cm, fmt) = decode_stored_cm(raw_bytes);
-                cm.metadata.uid = "winner-uid-9999".to_owned();
+                "winner-uid-9999".clone_into(&mut cm.metadata.uid);
                 let anns = cm.metadata.annotations.get_or_insert_with(BTreeMap::new);
                 anns.insert(
                     "rk-lincheck-attempt".to_owned(),
@@ -3012,7 +3013,7 @@ impl R4Store {
             .unwrap_or_default()
             .to_owned();
         cm.metadata.name = name;
-        cm.metadata.uid = FOREIGN_UID.to_owned();
+        FOREIGN_UID.clone_into(&mut cm.metadata.uid);
         if self.foreign != ForeignObject::ExactCopyReplacesFirstDeletedKey {
             cm.metadata.labels = None;
             cm.metadata
@@ -4105,7 +4106,7 @@ impl KvStore for R5Store {
                         .txn(TxnRequest::delete(key.clone(), None))
                         .await?;
                     let (mut cm, fmt) = decode_stored_cm(&template);
-                    cm.metadata.uid = FOREIGN_UID.to_owned();
+                    FOREIGN_UID.clone_into(&mut cm.metadata.uid);
                     let out_b = self
                         .inner
                         .txn(TxnRequest::create(key.clone(), encode_stored_cm(&cm, fmt)))
@@ -4600,7 +4601,7 @@ fn r5_p1_8_a_fault_elsewhere_in_the_attempt_does_not_excuse_a_failing_step() {
             )
             .is_err()
         );
-        let mut with_cleanup = err.clone();
+        let mut with_cleanup = err;
         with_cleanup.cleanup_error = Some("delete \"k\" (uid=u) failed: forbidden".to_owned());
         assert!(
             classify_driver_failure(&with_cleanup, &empty_nonces, &empty_creates, &[]).is_err()

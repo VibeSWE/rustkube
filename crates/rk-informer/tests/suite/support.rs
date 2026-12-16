@@ -33,7 +33,7 @@ impl TestPod {
     }
 
     pub(crate) fn with_uid(mut self, uid: &str) -> Self {
-        self.meta.uid = uid.to_owned();
+        uid.clone_into(&mut self.meta.uid);
         self
     }
 
@@ -43,7 +43,7 @@ impl TestPod {
     }
 
     pub(crate) fn with_phase(mut self, phase: &str) -> Self {
-        self.phase = phase.to_owned();
+        phase.clone_into(&mut self.phase);
         self
     }
 

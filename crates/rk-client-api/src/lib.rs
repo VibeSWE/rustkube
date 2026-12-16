@@ -237,7 +237,7 @@ mod tests {
             .expect("loopback create");
         assert_eq!(created, pod);
 
-        let mut running = pod.clone();
+        let mut running = pod;
         running.phase = "Running".to_owned();
         let updated_status =
             block_on_ready(lb_client.update_status(&ctx, &running, &UpdateOptions::default()))
@@ -531,7 +531,7 @@ mod tests {
     #[test]
     fn typed_list_update_patch_and_delete_collection() {
         let mock = MockClient::new();
-        let client: TransportClient<MockClient, MockClient> = TransportClient::Remote(mock.clone());
+        let client: TransportClient<MockClient, MockClient> = TransportClient::Remote(mock);
         let ctx = RequestContext::new(Identity::kube_controller_manager());
 
         let p1 = TestPod {

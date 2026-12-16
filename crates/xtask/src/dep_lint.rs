@@ -23,7 +23,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::Deserialize;
@@ -92,6 +92,11 @@ pub enum RuleId {
     /// Crate-local `[lints]` mirror that differs from `[workspace.lints]` (other than
     /// `unsafe_code = "deny"`), so later workspace lint additions would silently skip it.
     LintMirrorDrift,
+    /// Three-way hot-crate list drift across root `Cargo.toml` (`opt-level = 3`),
+    /// [`DESIGNATED_HOT_KERNEL_CRATES`], and root `AGENTS.md` §2.
+    HotCrateParityDrift,
+    /// Non-allowlisted workspace crate enabling `unsafe_code` in production `src/`.
+    UnsafeCodeNotAllowlisted,
 }
 
 impl fmt::Display for RuleId {
@@ -110,6 +115,8 @@ impl fmt::Display for RuleId {
             Self::HotCrateColdDep => "hot-crate-cold-dep",
             Self::OptInBackendLinkedByDefault => "opt-in-backend-linked-by-default",
             Self::LintMirrorDrift => "lint-mirror-drift",
+            Self::HotCrateParityDrift => "hot-crate-parity-drift",
+            Self::UnsafeCodeNotAllowlisted => "unsafe-code-not-allowlisted",
         };
         f.write_str(s)
     }
@@ -336,7 +343,55 @@ pub const DESIGNATED_HOT_KERNEL_CRATES: &[&str] = &[
     "rk-dns-wire",
     "rk-cel",
     "rk-dyndoc",
+    "rk-store-api",
 ];
+
+/// Workspace crates explicitly allowlisted to use `#[allow(unsafe_code)]` /
+/// `#![allow(unsafe_code)]` in production `src/` (FFI / Linux syscalls).
+///
+/// Every other workspace crate inherits `unsafe_code = "deny"` from
+/// `[workspace.lints.rust]` and may only allow `unsafe_code` inside `tests/`
+/// (e.g., `CountingAlloc` `unsafe impl GlobalAlloc`) or `#[cfg(test)]`.
+pub const UNSAFE_CODE_SRC_ALLOWLIST: &[(&str, &str)] = &[
+    (
+        "rk-csi-local",
+        "Linux btrfs ioctl syscalls (src/btrfs_ioctl.rs)",
+    ),
+    (
+        "rk-dns-wire",
+        "Linux recvmmsg/sendmmsg socket batching (src/mmsg.rs)",
+    ),
+    (
+        "rk-kubelet-streaming",
+        "Linux PTY/termios syscalls (src/sys.rs)",
+    ),
+    (
+        "rk-lb",
+        "Linux raw socket / ARP / NDP syscalls (src/sys.rs)",
+    ),
+    ("rk-mount", "Linux openat2 / mount syscalls (src/mkdir.rs)"),
+    ("rk-proxy-ebpf", "Linux bpf(2) syscalls (src/sys.rs)"),
+    (
+        "rk-runtime-spike",
+        "Linux container-runtime spike syscalls (src/sys.rs)",
+    ),
+    (
+        "rustkube-rt",
+        "Linux container/namespace syscalls (src/sys.rs)",
+    ),
+    (
+        "rustkube-server-single",
+        "glibc malloc_trim FFI (src/heap_trim.rs)",
+    ),
+];
+
+/// Returns `true` if `name` is allowlisted for `allow(unsafe_code)` in `src/`.
+#[must_use]
+pub fn is_unsafe_code_src_allowlisted(name: &str) -> bool {
+    UNSAFE_CODE_SRC_ALLOWLIST
+        .iter()
+        .any(|&(krate, _reason)| krate == name)
+}
 
 /// Heavy/cold dependencies forbidden in normal dependencies of hot `opt-level = 3`
 /// Tier-0/1 kernel crates unless explicitly allowlisted below with written justification.
@@ -746,6 +801,9 @@ pub fn check_metadata(metadata: &CargoMetadata) -> Result<LintReport, String> {
         .iter()
         .map(String::as_str)
         .collect();
+
+    check_hot_crate_parity(ws_root, metadata, &members, &hot_crates, &mut report)?;
+
     for pkg in &metadata.packages {
         let Some(path) = pkg.manifest_path.as_deref() else {
             continue;
@@ -753,19 +811,94 @@ pub fn check_metadata(metadata: &CargoMetadata) -> Result<LintReport, String> {
         if !members.contains(pkg.id.as_str()) {
             continue;
         }
-        let crate_raw = fs::read_to_string(path)
-            .map_err(|err| format!("failed to read crate manifest `{path}`: {err}"))?;
-        let crate_lints = parse_lint_tables(&crate_raw, "lints");
-        if crate_lints.is_empty() && !ws_lints.is_empty() && !inherits_workspace_lints(&crate_raw) {
+        check_member_lints_and_unsafe(pkg, path, &ws_lints, &mut report)?;
+    }
+    Ok(report)
+}
+
+fn check_hot_crate_parity(
+    ws_root: &str,
+    metadata: &CargoMetadata,
+    members: &BTreeSet<&str>,
+    hot_crates: &BTreeSet<String>,
+    report: &mut LintReport,
+) -> Result<(), String> {
+    let member_names: BTreeSet<&str> = metadata
+        .packages
+        .iter()
+        .filter(|pkg| members.contains(pkg.id.as_str()))
+        .map(|pkg| pkg.name.as_str())
+        .collect();
+    for hot in hot_crates {
+        if member_names.contains(hot.as_str()) && !is_designated_hot_kernel_crate(hot) {
             report.violations.push(Violation {
-                rule: RuleId::LintMirrorDrift,
-                crate_name: pkg.name.clone(),
-                message: "no `[lints]` table: the crate silently skips `[workspace.lints]`; add `[lints] workspace = true`".to_owned(),
+                rule: RuleId::HotCrateParityDrift,
+                crate_name: hot.clone(),
+                message: format!(
+                    "workspace crate `{hot}` declares `[profile.release.package.{hot}] opt-level = 3` in root `Cargo.toml` but is missing from `dep_lint::DESIGNATED_HOT_KERNEL_CRATES`"
+                ),
                 path: Vec::new(),
             });
-            continue;
         }
-        let drift = lint_mirror_drift(&ws_lints, &crate_lints, lint_mirror_exemptions(&pkg.name));
+    }
+    let agents_md_path = Path::new(ws_root).join("AGENTS.md");
+    if !agents_md_path.is_file() {
+        return Ok(());
+    }
+    let agents_raw = fs::read_to_string(&agents_md_path).map_err(|err| {
+        format!(
+            "failed to read `{}` for hot-crate parity checks: {err}",
+            agents_md_path.display()
+        )
+    })?;
+    let Some(agents_hot) = parse_agents_md_hot_crates(&agents_raw) else {
+        return Ok(());
+    };
+    let designated: BTreeSet<String> = DESIGNATED_HOT_KERNEL_CRATES
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    for missing in designated.difference(&agents_hot) {
+        report.violations.push(Violation {
+            rule: RuleId::HotCrateParityDrift,
+            crate_name: missing.clone(),
+            message: format!(
+                "designated hot kernel `{missing}` is missing from root `AGENTS.md` §2 hot-kernel list"
+            ),
+            path: Vec::new(),
+        });
+    }
+    for extra in agents_hot.difference(&designated) {
+        report.violations.push(Violation {
+            rule: RuleId::HotCrateParityDrift,
+            crate_name: extra.clone(),
+            message: format!(
+                "root `AGENTS.md` §2 lists `{extra}` as a hot kernel, but it is not in `dep_lint::DESIGNATED_HOT_KERNEL_CRATES`"
+            ),
+            path: Vec::new(),
+        });
+    }
+    Ok(())
+}
+
+fn check_member_lints_and_unsafe(
+    pkg: &Package,
+    path: &str,
+    ws_lints: &BTreeMap<String, String>,
+    report: &mut LintReport,
+) -> Result<(), String> {
+    let crate_raw = fs::read_to_string(path)
+        .map_err(|err| format!("failed to read crate manifest `{path}`: {err}"))?;
+    let crate_lints = parse_lint_tables(&crate_raw, "lints");
+    if crate_lints.is_empty() && !ws_lints.is_empty() && !inherits_workspace_lints(&crate_raw) {
+        report.violations.push(Violation {
+            rule: RuleId::LintMirrorDrift,
+            crate_name: pkg.name.clone(),
+            message: "no `[lints]` table: the crate silently skips `[workspace.lints]`; add `[lints] workspace = true`".to_owned(),
+            path: Vec::new(),
+        });
+    } else {
+        let drift = lint_mirror_drift(ws_lints, &crate_lints, lint_mirror_exemptions(&pkg.name));
         if !drift.is_empty() {
             report.violations.push(Violation {
                 rule: RuleId::LintMirrorDrift,
@@ -778,7 +911,101 @@ pub fn check_metadata(metadata: &CargoMetadata) -> Result<LintReport, String> {
             });
         }
     }
-    Ok(report)
+    let Some(crate_dir) = Path::new(path).parent() else {
+        return Ok(());
+    };
+    let src_dir = crate_dir.join("src");
+    if !src_dir.is_dir() {
+        return Ok(());
+    }
+    let unsafe_hits = find_src_unsafe_allows(&src_dir)?;
+    if !unsafe_hits.is_empty() && !is_unsafe_code_src_allowlisted(&pkg.name) {
+        report.violations.push(Violation {
+            rule: RuleId::UnsafeCodeNotAllowlisted,
+            crate_name: pkg.name.clone(),
+            message: format!(
+                "production `src/` enables `unsafe_code` at {} without being listed in `dep_lint::UNSAFE_CODE_SRC_ALLOWLIST`",
+                unsafe_hits.join(", ")
+            ),
+            path: Vec::new(),
+        });
+    } else if unsafe_hits.is_empty() && is_unsafe_code_src_allowlisted(&pkg.name) {
+        report.violations.push(Violation {
+            rule: RuleId::UnsafeCodeNotAllowlisted,
+            crate_name: pkg.name.clone(),
+            message: format!(
+                "crate `{}` is in `dep_lint::UNSAFE_CODE_SRC_ALLOWLIST` but no longer allows `unsafe_code` in `src/`; remove the stale allowlist entry",
+                pkg.name
+            ),
+            path: Vec::new(),
+        });
+    }
+    Ok(())
+}
+
+/// Extracts the backticked crate names on the `Hot \`opt-level = 3\` kernels (...)`
+/// line of root `AGENTS.md` §2.
+#[must_use]
+pub fn parse_agents_md_hot_crates(agents_md: &str) -> Option<BTreeSet<String>> {
+    let line = agents_md
+        .lines()
+        .find(|l| l.contains("Hot `opt-level = 3` kernels ("))?;
+    let after_open = line.split("kernels (").nth(1)?;
+    let inside = after_open.split(')').next()?;
+    let mut out = BTreeSet::new();
+    let mut rest = inside;
+    while let Some(start) = rest.find('`') {
+        let tail = &rest[start + 1..];
+        let Some(end) = tail.find('`') else {
+            break;
+        };
+        let name = tail[..end].trim();
+        if !name.is_empty() {
+            out.insert(name.to_owned());
+        }
+        rest = &tail[end + 1..];
+    }
+    Some(out)
+}
+
+fn find_src_unsafe_allows(src_dir: &Path) -> Result<Vec<String>, String> {
+    let mut files = Vec::new();
+    collect_rs_files_recursive(src_dir, &mut files)?;
+    files.sort();
+    let mut hits = Vec::new();
+    for file in files {
+        let raw = fs::read_to_string(&file)
+            .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
+        for line_no in find_unsafe_allow_lines_in_source(&raw) {
+            let rel = file.strip_prefix(src_dir).unwrap_or(&file);
+            hits.push(format!("src/{}:{line_no}", rel.display()));
+        }
+    }
+    Ok(hits)
+}
+
+fn collect_rs_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|err| format!("failed to read directory `{}`: {err}", dir.display()))?;
+    for entry in entries {
+        let entry =
+            entry.map_err(|err| format!("failed to read entry in `{}`: {err}", dir.display()))?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rs_files_recursive(&path, out)?;
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Returns 1-based line numbers of `#[allow(unsafe_code)]` / `#![allow(unsafe_code)]`
+/// / `#[expect(unsafe_code)]` / `#[cfg_attr(..., allow(unsafe_code))]` in non-test
+/// code (ignoring comments and `#[cfg(test)]` modules/functions).
+#[must_use]
+pub fn find_unsafe_allow_lines_in_source(source: &str) -> Vec<usize> {
+    crate::perf_lint::find_non_test_unsafe_allow_lines(source)
 }
 
 /// Parses the `[<prefix>.<tool>]` lint tables of a `Cargo.toml` into
@@ -1918,5 +2145,26 @@ mod tests {
                 .any(|v| v.rule == RuleId::HotCrateColdDep && v.crate_name == "rk-cold-leaf"),
             "cold crates must not trigger HotCrateColdDep"
         );
+    }
+
+    #[test]
+    fn parses_agents_md_hot_crates_and_detects_non_test_unsafe_allows() {
+        let agents = "## 2. Hot vs. Cold\n- Hot `opt-level = 3` kernels (`rk-wal`, `rk-wire`, `rk-store-api`) MUST declare...\n";
+        let parsed = parse_agents_md_hot_crates(agents).expect("hot kernels line");
+        assert_eq!(
+            parsed,
+            BTreeSet::from([
+                "rk-store-api".to_owned(),
+                "rk-wal".to_owned(),
+                "rk-wire".to_owned(),
+            ])
+        );
+
+        let prod_src = "#[allow(unsafe_code)]\nfn f() {}\n#[cfg(test)]\nmod t { #[allow(unsafe_code)] fn g() {} }\n";
+        assert_eq!(find_unsafe_allow_lines_in_source(prod_src), vec![1]);
+
+        let test_only =
+            "// #[allow(unsafe_code)]\n#[cfg(test)]\nmod t { #[allow(unsafe_code)] fn g() {} }\n";
+        assert!(find_unsafe_allow_lines_in_source(test_only).is_empty());
     }
 }

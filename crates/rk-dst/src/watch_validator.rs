@@ -5060,7 +5060,7 @@ mod tests {
         // Control: a watch prefix that DISAGREES with the Exact(sentinel_rv)
         // snapshot is still a FinalStateMismatch at the sentinel RV. Here the
         // Exact(2) snapshot also holds `x`, which the drained watch never saw.
-        let mut bad_ops = ops.clone();
+        let mut bad_ops = ops;
         bad_ops[3].output = KvOutput::ListOk {
             list_rv: 2,
             items: final_live.clone(),
@@ -6251,7 +6251,7 @@ mod tests {
 
         // Include the final quorum List at RV 7 so Porcupine produces a witness
         // realizing BOTH RV 5 (watch) and RV 7 (final List) (R7 P1-5).
-        let mut ops_with_final = ops.clone();
+        let mut ops_with_final = ops;
         ops_with_final.push(Operation {
             id: 2,
             client_id: 2,

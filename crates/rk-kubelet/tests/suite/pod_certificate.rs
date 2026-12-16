@@ -83,11 +83,11 @@ fn ctb(name: &str, signer: &str, labels: &[(&str, &str)], pem: &str) -> ClusterT
 /// correct `signerName` + `labelSelector` projection must leave out.
 fn seed(api: &FakeApiServer, ca: &ClusterCa) -> ClusterCa {
     let mut sa = v1::ServiceAccount::default();
-    sa.metadata.name = "default".to_owned();
-    sa.metadata.namespace = NS.to_owned();
+    "default".clone_into(&mut sa.metadata.name);
+    NS.clone_into(&mut sa.metadata.namespace);
     api.create(&sa).expect("sa");
     let mut node = v1::Node::default();
-    node.metadata.name = NODE.to_owned();
+    NODE.clone_into(&mut node.metadata.name);
     api.create(&node).expect("node");
     api.create(&ctb(
         "example.com:mtls:ca",
@@ -118,11 +118,11 @@ fn seed(api: &FakeApiServer, ca: &ClusterCa) -> ClusterCa {
 /// separate files and as a combined credential bundle).
 fn mtls_pod(name: &str, uid: &str, spiffe_path: &str) -> v1::Pod {
     let mut p = v1::Pod::default();
-    p.metadata.name = name.to_owned();
-    p.metadata.namespace = NS.to_owned();
-    p.metadata.uid = uid.to_owned();
-    p.spec.node_name = NODE.to_owned();
-    p.spec.service_account_name = "default".to_owned();
+    name.clone_into(&mut p.metadata.name);
+    NS.clone_into(&mut p.metadata.namespace);
+    uid.clone_into(&mut p.metadata.uid);
+    NODE.clone_into(&mut p.spec.node_name);
+    "default".clone_into(&mut p.spec.service_account_name);
     p.spec.volumes = vec![v1::Volume {
         name: "mtls".to_owned(),
         volume_source: v1::VolumeSource {

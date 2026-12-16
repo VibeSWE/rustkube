@@ -2265,7 +2265,7 @@ fn verify_typed_gvr<TList, TItem, FItems, FMeta>(
         if let Some(field) = mismatch_field {
             report.failures.push(CorpusFailure {
                 gvr: entry.gvr.clone(),
-                page: page_name.clone(),
+                page: page_name,
                 stage: "pb-envelope-identity",
                 detail: format!("envelope TypeMeta mismatch on {field}"),
             });
@@ -2343,7 +2343,7 @@ fn verify_typed_gvr<TList, TItem, FItems, FMeta>(
             Err(e) => {
                 report.failures.push(CorpusFailure {
                     gvr: entry.gvr.clone(),
-                    page: page_name.clone(),
+                    page: page_name,
                     stage: "pb-extract-items",
                     detail: e,
                 });

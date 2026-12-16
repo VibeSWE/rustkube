@@ -143,7 +143,7 @@ fn ha_save_never_counts_copies_of_one_voter_as_a_majority() {
     let moved = root.join("moved/n1");
     std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
     std::fs::rename(&copy, &moved).unwrap();
-    refused(&[dirs[0].clone(), moved.clone()], &out, &hopts(0));
+    refused(&[dirs[0].clone(), moved], &out, &hopts(0));
     // Other paths to the same store: a symlink, and `n1/.` (one inode).
     let link = root.join("n1-link");
     std::os::unix::fs::symlink(&dirs[0], &link).unwrap();

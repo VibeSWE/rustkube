@@ -1,6 +1,6 @@
 //! Unprivileged CLI contract checks (always run; no namespaces, no cgroups).
 
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::process::Command;
 

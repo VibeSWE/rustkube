@@ -1,0 +1,11 @@
+//! Consolidated integration test suite for `rk-api-core` (`roundtrip` + `validation`).
+
+#![allow(clippy::expect_used)]
+
+#[path = "../support/fixtures.rs"]
+pub mod fixtures;
+#[path = "../support/wire.rs"]
+pub mod wire;
+
+mod roundtrip;
+mod validation;

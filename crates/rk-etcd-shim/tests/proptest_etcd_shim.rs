@@ -8,6 +8,8 @@
 //! Deterministic (fixed seed unless `PROPTEST_RNG_SEED` is set, no regression files);
 //! `PROPTEST_CASES` scales the suite.
 
+#![allow(clippy::expect_used)]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 

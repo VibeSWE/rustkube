@@ -4554,7 +4554,7 @@ mod tests {
             7,
             98
         ));
-        let mut truncated = done.clone();
+        let mut truncated = done;
         truncated.truncate(NLMSG_HDRLEN - 1);
         assert!(!dump_terminator_seen(&truncated, 7, 98));
     }

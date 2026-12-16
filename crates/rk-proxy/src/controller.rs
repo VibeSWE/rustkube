@@ -1718,7 +1718,12 @@ fn drain_pending(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
 mod hybrid_cutover_tests {
     //! R2 P1-1: the BPF fast path never keeps serving routes nftables may
     //! have retired while the committed nftables state is uncertain.
@@ -2295,7 +2300,7 @@ mod hybrid_cutover_tests {
             Some(&FastPathStatus::Active)
         );
 
-        arm(&probe, old_eps.clone());
+        arm(&probe, old_eps);
         m.sync_full(&new).expect("multi-batch sync");
         probe.armed.store(false, Ordering::SeqCst);
         assert!(

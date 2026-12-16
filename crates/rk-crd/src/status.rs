@@ -87,11 +87,11 @@ pub fn accepted_names<'a>(
         verdict = Some((reason, msg));
     };
     match fresh(&req.plural, &acc.plural, &resources) {
-        Ok(()) => names.plural = req.plural.clone(),
+        Ok(()) => names.plural.clone_from(&req.plural),
         Err(m) => fail("PluralConflict", m),
     }
     match fresh(&req.singular, &acc.singular, &resources) {
-        Ok(()) => names.singular = req.singular.clone(),
+        Ok(()) => names.singular.clone_from(&req.singular),
         Err(m) => fail("SingularConflict", m),
     }
     if req.short_names != acc.short_names {
@@ -105,7 +105,7 @@ pub fn accepted_names<'a>(
             }
         }
         if errs.is_empty() {
-            names.short_names = req.short_names.clone();
+            names.short_names.clone_from(&req.short_names);
         } else if errs.len() == 1 {
             fail("ShortNamesConflict", errs.concat());
         } else {
@@ -113,14 +113,14 @@ pub fn accepted_names<'a>(
         }
     }
     match fresh(&req.kind, &acc.kind, &kinds) {
-        Ok(()) => names.kind = req.kind.clone(),
+        Ok(()) => names.kind.clone_from(&req.kind),
         Err(m) => fail("KindConflict", m),
     }
     match fresh(&req.list_kind, &acc.list_kind, &kinds) {
-        Ok(()) => names.list_kind = req.list_kind.clone(),
+        Ok(()) => names.list_kind.clone_from(&req.list_kind),
         Err(m) => fail("ListKindConflict", m),
     }
-    names.categories = req.categories.clone();
+    names.categories.clone_from(&req.categories);
     match verdict {
         None => NamesOutcome {
             names,
@@ -152,11 +152,11 @@ pub fn set_condition(
     if let Some(c) = conds.iter_mut().find(|c| c.type_ == type_) {
         let changed = c.status != status || c.reason != reason || c.message != message;
         if c.status != status {
-            c.status = status.to_owned();
+            status.clone_into(&mut c.status);
             c.last_transition_time = now;
         }
-        c.reason = reason.to_owned();
-        c.message = message.to_owned();
+        reason.clone_into(&mut c.reason);
+        message.clone_into(&mut c.message);
         return changed;
     }
     conds.push(CustomResourceDefinitionCondition {

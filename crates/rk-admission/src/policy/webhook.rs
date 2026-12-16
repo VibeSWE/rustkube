@@ -789,8 +789,8 @@ pub fn request_json(req: &RequestAttrs, object: Option<&Value>, old: Option<&Val
     };
     let mut r = Map::new();
     r.insert("uid".to_owned(), Value::from(req.uid.as_str()));
-    r.insert("kind".to_owned(), gvk.clone());
-    r.insert("resource".to_owned(), gvr.clone());
+    r.insert("kind".to_owned(), gvk);
+    r.insert("resource".to_owned(), gvr);
     r.insert("requestKind".to_owned(), request_gvk);
     r.insert("requestResource".to_owned(), request_gvr);
     if !req.subresource.is_empty() {

@@ -1003,7 +1003,7 @@ fn comparison_rules_on_a_synthetic_fixture() {
         ["fixture: the `reopen` ledger is gone; list unserved resources in `missing`"]
     );
     // A group whose every resource is missing is not served at all.
-    let mut s = served.clone();
+    let mut s = served;
     s["groups"]
         .as_array_mut()
         .unwrap()

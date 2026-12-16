@@ -4,6 +4,7 @@
 //! 2. Zero heap allocations during steady-state field/path lookups and metadata access.
 //! 3. Zero heap allocations during canonical JSON encoding into a pre-sized buffer.
 
+#![allow(clippy::expect_used)]
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
 use std::sync::atomic::{AtomicUsize, Ordering};

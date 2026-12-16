@@ -8,7 +8,12 @@
 //! 5. Restart durability & idempotency on durable `RaftStore` with unchanged PKI/kubeconfig and preserved `resourceVersion`.
 //! 6. `server --ha-voter`: three real voter processes form a Raft quorum ([`ha_voter`]).
 
-#![allow(clippy::unwrap_used, clippy::too_many_lines, clippy::panic)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::too_many_lines,
+    clippy::panic
+)]
 
 mod admission_n4_w5;
 mod compaction;
@@ -689,7 +694,7 @@ fn durable_cfg(data_dir: &std::path::Path, node: &str) -> ServerConfig {
 fn remote_for_cert(handle: &ServerHandle, cert: &rk_authn::SignedCertificate) -> RemoteClient {
     let mut kc = handle.pki().admin_kubeconfig(handle.server_url());
     kc.client_cert_pem.clone_from(&cert.cert_pem);
-    kc.client_key_pem = cert.key_pem.clone();
+    kc.client_key_pem.clone_from(&cert.key_pem);
     RemoteClient::from_kubeconfig_yaml(&kc.to_yaml().unwrap()).unwrap()
 }
 
@@ -1111,8 +1116,8 @@ fn node_csr_pem(node: &str, with_sans: bool) -> Vec<u8> {
 
 fn csr_object(name: &str, signer: &str, usages: &[&str], request: Vec<u8>) -> CsrObj {
     let mut csr = rk_api_certificates::CertificateSigningRequest::default();
-    csr.metadata.name = name.to_owned();
-    csr.spec.signer_name = signer.to_owned();
+    name.clone_into(&mut csr.metadata.name);
+    signer.clone_into(&mut csr.spec.signer_name);
     csr.spec.usages = usages.iter().map(|u| (*u).to_owned()).collect();
     csr.spec.request = Some(request);
     rk_controller_manager::Kube::new(csr)

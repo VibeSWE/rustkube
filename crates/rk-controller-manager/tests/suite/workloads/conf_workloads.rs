@@ -64,7 +64,7 @@ fn evict_and_kill(server: &FakeServer, ns: &str, name: &str) {
         pod.metadata.deletion_timestamp.is_some(),
         "tracked pod held"
     );
-    pod.status.phase = "Failed".to_owned();
+    "Failed".clone_into(&mut pod.status.phase);
     for c in &mut pod.status.conditions {
         if c.type_ == "Ready" {
             "False".clone_into(&mut c.status);
@@ -240,11 +240,11 @@ async fn conf_job_fails_early_on_exit_code_rule() {
 /// `allocation::REASON_NODE_PORTS`) as written to `pods/status`.
 fn reject_node_ports(server: &FakeServer, ns: &str, name: &str) {
     let mut pod = server.get::<Pod>(ns, name).unwrap();
-    pod.status.phase = "Failed".to_owned();
-    pod.status.reason = "NodePorts".to_owned();
-    pod.status.message = "Pod was rejected: Predicate NodePorts failed: node(s) didn't have \
+    "Failed".clone_into(&mut pod.status.phase);
+    "NodePorts".clone_into(&mut pod.status.reason);
+    "Pod was rejected: Predicate NodePorts failed: node(s) didn't have \
                           free ports for the requested pod ports"
-        .to_owned();
+        .clone_into(&mut pod.status.message);
     server.update_status_now(pod);
 }
 
@@ -266,7 +266,7 @@ async fn conf_statefulset_recreates_a_replica_rejected_by_the_kubelet() {
         })
         .await;
         let p = server.get::<Pod>("cw3", "ss-0").unwrap();
-        seen.push(p.metadata.uid.clone());
+        seen.push(p.metadata.uid);
         reject_node_ports(&server, "cw3", "ss-0");
     }
     // `test-pod` deleted: the next incarnation is admitted and runs.

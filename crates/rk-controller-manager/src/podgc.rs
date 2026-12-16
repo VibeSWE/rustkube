@@ -336,7 +336,7 @@ where
     async fn force_delete(&self, pod: &PodObj, orphaned: bool) {
         if !matches!(pod.status.phase.as_str(), "Succeeded" | "Failed") {
             let mut failed = pod.clone();
-            failed.status.phase = "Failed".to_owned();
+            "Failed".clone_into(&mut failed.status.phase);
             if orphaned {
                 set_orphan_condition(&mut failed.status.conditions, self.ctx.now());
             }
@@ -437,7 +437,7 @@ where
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use rk_api_core::Taint;
     use rk_api_meta::Time;

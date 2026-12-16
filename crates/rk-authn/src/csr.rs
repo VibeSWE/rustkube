@@ -1197,7 +1197,7 @@ pub fn is_exact_dns_name(name: &str) -> bool {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use crate::ca::{CaBootstrapConfig, ClusterCa, LeafCertSpec};
@@ -2508,7 +2508,7 @@ mod tests {
             let pk = verify_pkcs10_der(&stub.csr_der).expect(key_type);
             assert!(!pk.is_empty(), "{key_type}");
             // A flipped signature byte breaks proof of possession.
-            let mut bad = stub.csr_der.clone();
+            let mut bad = stub.csr_der;
             if let Some(last) = bad.last_mut() {
                 *last ^= 0x01;
             }

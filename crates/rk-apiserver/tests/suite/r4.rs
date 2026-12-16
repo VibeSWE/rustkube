@@ -449,7 +449,7 @@ fn uncertain_service_create_is_resolved_by_rereading() {
     );
     assert_eq!(all_reservations(&a), held);
     // The same through an update that changes the NodePort.
-    let mut upd = u1.clone();
+    let mut upd = u1;
     upd["spec"]["ports"][0]["nodePort"] = json!(30500);
     store.inject(svc_prefix(), Fault::UncertainNoCommit);
     assert_eq!(

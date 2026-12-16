@@ -235,7 +235,7 @@ pub fn apply(cfg: &mut AgentConfig, r: Remembered) -> Result<Option<String>, Str
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 

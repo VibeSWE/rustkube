@@ -47,8 +47,8 @@ fn key(k: &str, p: &str, mode: Option<i32>) -> v1::KeyToPath {
 
 fn config_map(name: &str, data: &[(&str, &str)]) -> v1::ConfigMap {
     let mut cm = v1::ConfigMap::default();
-    cm.metadata.name = name.to_owned();
-    cm.metadata.namespace = NS.to_owned();
+    name.clone_into(&mut cm.metadata.name);
+    NS.clone_into(&mut cm.metadata.namespace);
     cm.data = Some(
         data.iter()
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
@@ -65,7 +65,7 @@ fn cm_source(name: &str) -> v1::LocalObjectReference {
 
 fn phase1_pod(host_dir: &str) -> v1::Pod {
     let mut p = pod("vols", vec![container("app")]);
-    p.metadata.uid = "pod-vols-1".to_owned();
+    "pod-vols-1".clone_into(&mut p.metadata.uid);
     p.metadata.labels = Some(BTreeMap::from([("app".to_owned(), "web".to_owned())]));
     p.spec.volumes = vec![
         vol(
@@ -874,7 +874,7 @@ fn local_and_host_path_pvs_are_bound_as_host_paths_honouring_claim_read_only() {
             type_: "Directory".to_owned(),
         }
     );
-    let mut block = pv.clone();
+    let mut block = pv;
     block.spec.volume_mode = Some("Block".to_owned());
     assert!(matches!(
         claim_source("local-pv", &block),
@@ -927,7 +927,7 @@ fn local_and_host_path_pvs_are_bound_as_host_paths_honouring_claim_read_only() {
             (
                 "rw",
                 &VolumeKind::HostPath {
-                    path: disk_s.clone(),
+                    path: disk_s,
                     type_: "Directory".to_owned(),
                     read_only: false,
                 }
@@ -1353,7 +1353,7 @@ fn mount_pin_source_reroots_plain_and_atomic_writer_sub_paths() {
     // 2. Missing writable subPath: created once and pinned to the new dir inode.
     let rw_missing = Mount {
         host_path: data_dir.clone(),
-        root: data_handle.clone(),
+        root: data_handle,
         sub_path: "made/nested".to_owned(),
         container_path: "/work".to_owned(),
         read_only: false,
@@ -1424,7 +1424,7 @@ fn mount_pin_source_reroots_plain_and_atomic_writer_sub_paths() {
         .expect("..data symlink");
     std::os::unix::fs::symlink("..data/app.conf", cfg_dir.join("app.conf")).expect("key symlink");
     let aw = Mount {
-        host_path: cfg_dir.clone(),
+        host_path: cfg_dir,
         root: cfg_handle,
         sub_path: "app.conf".to_owned(),
         container_path: "/etc/app.conf".to_owned(),
@@ -1944,7 +1944,7 @@ fn claim_source_adopts_rancher_local_path_hostpath_and_local_pvs() {
     );
 
     // Explicit ownership-handoff annotation propagates into volume_attributes.
-    let mut handed_hp = hp.clone();
+    let mut handed_hp = hp;
     handed_hp
         .metadata
         .annotations
@@ -2985,7 +2985,7 @@ fn claim_source_refuses_non_retain_local_path_pv_and_migrated_csi_pv() {
 
     // Normal dynamically-provisioned `local.csi.rustkube.io` PV with `Delete`
     // remains accepted.
-    let mut csi_prov_del = csi_adopted_del.clone();
+    let mut csi_prov_del = csi_adopted_del;
     csi_prov_del
         .spec
         .persistent_volume_source
@@ -3299,8 +3299,8 @@ fn bound_csi_claim_with(
 ) {
     let pv_name = format!("pv-{name}");
     let mut pvc = v1::PersistentVolumeClaim::default();
-    pvc.metadata.namespace = NS.to_owned();
-    pvc.metadata.name = name.to_owned();
+    NS.clone_into(&mut pvc.metadata.namespace);
+    name.clone_into(&mut pvc.metadata.name);
     if let Some(uid) = owner_uid {
         pvc.metadata.owner_references = vec![rk_api_meta::OwnerReference {
             api_version: "v1".to_owned(),
@@ -3311,9 +3311,9 @@ fn bound_csi_claim_with(
             block_owner_deletion: Some(true),
         }];
     }
-    pvc.spec.volume_name = pv_name.clone();
+    pvc.spec.volume_name.clone_from(&pv_name);
     let mut pvc = h.api.create(&pvc).expect("create pvc");
-    pvc.status.phase = "Bound".to_owned();
+    "Bound".clone_into(&mut pvc.status.phase);
     let pvc = h.api.force_update_status(&pvc).expect("bind pvc");
     let mut pv = v1::PersistentVolume::default();
     pv.metadata.name = pv_name;
@@ -3321,7 +3321,7 @@ fn bound_csi_claim_with(
     pv.spec.claim_ref = Some(Box::new(v1::ObjectReference {
         namespace: NS.to_owned(),
         name: name.to_owned(),
-        uid: pvc.metadata.uid.clone(),
+        uid: pvc.metadata.uid,
         ..v1::ObjectReference::default()
     }));
     pv.spec.persistent_volume_source.csi = Some(Box::new(v1::CSIPersistentVolumeSource {
@@ -4601,7 +4601,7 @@ async fn pv_node_affinity_drift_never_stalls_a_running_pods_volume_refresh() {
 /// (`token`) and a ConfigMap (`cfg`), all mounted by its one container.
 fn drift_pod_with_projections(name: &str, claim: &str) -> v1::Pod {
     let mut p = claim_pod(name, claim, false);
-    p.spec.service_account_name = "default".to_owned();
+    "default".clone_into(&mut p.spec.service_account_name);
     if let Some(c) = p.spec.containers.as_mut().and_then(|c| c.first_mut()) {
         for (vol, path) in [("token", "/var/run/token"), ("cfg", "/etc/cfg")] {
             c.volume_mounts.push(v1::VolumeMount {
@@ -7056,7 +7056,7 @@ async fn published_inline(cfg: rk_kubelet::KubeletConfig) -> (Harness, String) {
     let driver_name = "inline-holds-kubelet.csi.example.com";
 
     let mut drv = CSIDriver::default();
-    drv.metadata.name = driver_name.to_owned();
+    driver_name.clone_into(&mut drv.metadata.name);
     drv.spec = CSIDriverSpec {
         volume_lifecycle_modes: vec!["Persistent".to_owned(), "Ephemeral".to_owned()],
         requires_republish: Some(true),
@@ -7065,8 +7065,8 @@ async fn published_inline(cfg: rk_kubelet::KubeletConfig) -> (Harness, String) {
     h.api.create(&drv).expect("register inline driver");
 
     let mut sec = v1::Secret::default();
-    sec.metadata.name = "r4-inline-sec".to_owned();
-    sec.metadata.namespace = NS.to_owned();
+    "r4-inline-sec".clone_into(&mut sec.metadata.name);
+    NS.clone_into(&mut sec.metadata.namespace);
     sec.string_data = Some(BTreeMap::from([("k".to_owned(), "v1".to_owned())]));
     h.api
         .create(&sec)
@@ -7086,7 +7086,7 @@ async fn published_inline(cfg: rk_kubelet::KubeletConfig) -> (Harness, String) {
         },
     ];
     let mut p = pod("a2-04-r4-kubelet-pod", vec![c]);
-    p.spec.service_account_name = "default".to_owned();
+    "default".clone_into(&mut p.spec.service_account_name);
     p.spec.volumes = vec![
         vol(
             "ephem",

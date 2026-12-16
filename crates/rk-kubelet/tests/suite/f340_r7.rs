@@ -307,7 +307,7 @@ async fn lost_success(outage: u32) {
     h.rt.exit_before_lost_start_replies("a", 1);
     h.rt.list_outage_after_lost_start(outage);
     let mut p = pod("job", vec![container("a")]);
-    p.spec.restart_policy = "OnFailure".to_owned();
+    "OnFailure".clone_into(&mut p.spec.restart_policy);
     h.create_pod(&p);
     wait_until("terminal", Duration::from_secs(300), || {
         h.pod("job")

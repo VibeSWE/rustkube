@@ -5,7 +5,7 @@
 //! allocations made by libtest's other threads (and the other suite tests
 //! running in parallel) never pollute a measurement.
 
-#![allow(clippy::unwrap_used, clippy::panic)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;

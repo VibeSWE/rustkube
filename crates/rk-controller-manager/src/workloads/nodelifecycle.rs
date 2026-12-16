@@ -316,9 +316,9 @@ pub fn mark_conditions_unknown(node: &mut Node, now: Time) -> bool {
                 changed = true;
             }
             Some(c) if c.status != "Unknown" => {
-                c.status = "Unknown".to_owned();
-                c.reason = "NodeStatusUnknown".to_owned();
-                c.message = "Kubelet stopped posting node status.".to_owned();
+                "Unknown".clone_into(&mut c.status);
+                "NodeStatusUnknown".clone_into(&mut c.reason);
+                "Kubelet stopped posting node status.".clone_into(&mut c.message);
                 c.last_transition_time = now;
                 changed = true;
             }
@@ -1180,7 +1180,7 @@ where
         {
             let mut conditions = pod.status.conditions.clone();
             for c in conditions.iter_mut().filter(|c| c.type_ == "Ready") {
-                c.status = "False".to_owned();
+                "False".clone_into(&mut c.status);
                 c.last_transition_time = now;
             }
             let patch_bytes = match pod_conditions_patch_bytes(&pod.metadata, &conditions) {

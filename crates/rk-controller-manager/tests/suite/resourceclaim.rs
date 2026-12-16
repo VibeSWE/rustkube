@@ -79,7 +79,7 @@ fn pod_with_direct_claim(ns: &str, name: &str, slot: &str, claim_name: &str) -> 
         },
         ..Pod::default()
     };
-    p.spec.node_name = "node-1".to_owned();
+    "node-1".clone_into(&mut p.spec.node_name);
     p.spec.resource_claims = vec![PodResourceClaim {
         name: slot.to_owned(),
         resource_claim_name: Some(claim_name.to_owned()),
@@ -1616,7 +1616,7 @@ fn r12_make_terminating(server: &FakeServer, pod: &Pod, claim: &str, held: bool)
 /// A template Pod `name` (slot `gpu` on `tpl-r12`), bound to `node-1`.
 fn r12_bound_pod(name: &str) -> Pod {
     let mut p = pod_with_template("dra", name, "gpu", "tpl-r12");
-    p.spec.node_name = "node-1".to_owned();
+    "node-1".clone_into(&mut p.spec.node_name);
     p
 }
 

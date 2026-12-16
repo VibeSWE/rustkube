@@ -402,7 +402,7 @@ async fn post_warning_event<C: RkClient>(
     let at = rk_api_meta::Time::from_unix_seconds(i64::try_from(now.as_secs()).unwrap_or(i64::MAX));
     let mut ev = Event::default();
     ev.metadata.name = event;
-    ev.metadata.namespace = "default".to_owned();
+    "default".clone_into(&mut ev.metadata.namespace);
     ev.involved_object = ObjectReference {
         kind: "Service".to_owned(),
         namespace: "default".to_owned(),
@@ -420,8 +420,8 @@ async fn post_warning_event<C: RkClient>(
     ev.first_timestamp = at;
     ev.last_timestamp = at;
     ev.count = 1;
-    ev.type_ = "Warning".to_owned();
-    ev.reporting_component = EVENT_COMPONENT.to_owned();
+    "Warning".clone_into(&mut ev.type_);
+    EVENT_COMPONENT.clone_into(&mut ev.reporting_component);
     let ev = Kube::new(ev);
     let opts = CreateOptions::default();
     match Box::pin(client.create_typed(ctx, &ev, &opts)).await {
@@ -1994,7 +1994,7 @@ mod tests {
             None
         );
         let voters = [
-            (ip(13), b.clone()),
+            (ip(13), b),
             (ip(11), a.clone()),
             (ip(12), a.clone()),
             (ip(14), newer),

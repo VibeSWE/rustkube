@@ -1766,9 +1766,9 @@ fn parse_kubeconfig_yaml(
         .as_deref()
         .ok_or_else(|| ClientError::invalid_argument("kubeconfig cluster missing server URL"))?;
     let mut config = RemoteClientConfig::new(server_url)?;
-    config.default_namespace = ctx.namespace.clone();
+    config.default_namespace.clone_from(&ctx.namespace);
     config.ca_trust = resolve_cluster_ca(cluster, base_dir)?;
-    config.tls_server_name = cluster.tls_server_name.clone();
+    config.tls_server_name.clone_from(&cluster.tls_server_name);
 
     if let Some(user_name) = ctx.user.as_deref().filter(|u| !u.is_empty()) {
         let user = doc
@@ -2423,7 +2423,7 @@ fn unquote_yaml(s: &str) -> Result<String, ClientError> {
 }
 
 #[cfg(test)]
-#[allow(clippy::panic, clippy::unwrap_used)]
+#[allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 mod kubeconfig_flow_tests {
     use rk_client_api::ClientErrorKind;
 

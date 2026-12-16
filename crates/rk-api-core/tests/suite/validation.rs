@@ -2,8 +2,7 @@
 //! exact upstream field path and error type, the 422 `Status` is
 //! upstream-shaped, and no input panics.
 
-#[path = "support/fixtures.rs"]
-mod fixtures;
+use crate::fixtures;
 
 use proptest::prelude::*;
 use rk_api_core::core_v1::{
@@ -644,7 +643,7 @@ fn gated_pod_may_add_node_selector_entries_only() {
         "spec.nodeSelector",
     );
     // Without gates the whole spec stays immutable.
-    let mut ungated_old = old.clone();
+    let mut ungated_old = old;
     ungated_old.spec.scheduling_gates.clear();
     let mut ungated_new = added;
     ungated_new.spec.scheduling_gates.clear();
@@ -1109,7 +1108,6 @@ fn node_provider_id_and_binding_target_name() {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
 
     /// Arbitrary strings and numbers in the validated fields never panic,
     /// and every error names a field.
@@ -1667,7 +1665,7 @@ fn projected_cluster_trust_bundle() {
     // (`ValidateClusterTrustBundleName("")`).
     let errs = with(ClusterTrustBundleProjection {
         name: Some(":bundle".into()),
-        ..by_name.clone()
+        ..by_name
     });
     assert_only(&errs, T::Invalid, &format!("{cp}.name"));
     assert_eq!(
@@ -1833,7 +1831,7 @@ fn projected_pod_certificate_max_expiration_and_user_annotations() {
                 "bad key!".to_owned(),
                 "v".to_owned(),
             )])),
-            ..ok.clone()
+            ..ok
         }),
         T::Invalid,
         &format!("{pp}.userAnnotations"),
@@ -2218,7 +2216,7 @@ fn pod_template_spec_deletion_cost_update_compat() {
 
         // Unrelated template validation (e.g. forbidden ephemeralContainers)
         // still runs.
-        let mut with_ephemeral = old.clone();
+        let mut with_ephemeral = old;
         with_ephemeral
             .spec
             .ephemeral_containers
@@ -3207,7 +3205,7 @@ fn p1_1_host_users_volume_devices_update_compat() {
 
     // Template update also preserves compat when `old` template already used both.
     let mut old_tpl = fixtures::pod_template();
-    old_tpl.spec = old.spec.clone();
+    old_tpl.spec = old.spec;
     let path = FieldPath::new("spec").child("template");
     assert_only(
         &validate_pod_template_spec(&old_tpl, &path),
@@ -3412,7 +3410,7 @@ fn p1_4_ephemeral_containers_validation() {
     );
 
     // Disallowed fields: ports, resources, subPath.
-    let mut bad_fields = old.clone();
+    let mut bad_fields = old;
     bad_fields.spec.volumes.push(Volume {
         name: "v".into(),
         volume_source: VolumeSource {
@@ -3503,7 +3501,7 @@ fn p1_4_ephemeral_containers_immutability_and_static_pod() {
     );
 
     // Static (mirror) pod rejects ephemeral containers.
-    let mut mirror_old = old.clone();
+    let mut mirror_old = old;
     mirror_old.spec.node_name = "node-1".into();
     mirror_old
         .metadata
@@ -3679,7 +3677,7 @@ fn service_status_update_validation() {
     let errs = validate_service_status_update(&new, &old);
     assert_only(&errs, T::Forbidden, "status.loadBalancer.ingress");
 
-    let mut lb_old = old.clone();
+    let mut lb_old = old;
     lb_old.spec.type_ = "LoadBalancer".into();
     let mut lb_bad_ip = lb_old.clone();
     lb_bad_ip.status.load_balancer.ingress = vec![rk_api_core::LoadBalancerIngress {
@@ -4888,7 +4886,7 @@ mod pod_subresources {
         let mut new = sized(&[("cpu", "200m")], &[]);
         new.spec.volumes.clear();
         first_container(&mut new).volume_mounts.clear();
-        let mut old = one.clone();
+        let mut old = one;
         first_container(&mut old).volume_mounts.clear();
         assert_has(
             &validate_pod_resize(&new, &old),
@@ -4926,7 +4924,7 @@ mod pod_subresources {
         // container-only and pod-level cpu/memory resizes are allowed; removing
         // pod-level resources or mutating non-cpu/memory pod-level resources is
         // forbidden.
-        let mut pod_level = old.clone();
+        let mut pod_level = old;
         pod_level.spec.resources = Some(Box::new(res(
             &[("cpu", "1"), ("memory", "1Gi")],
             &[("cpu", "500m"), ("memory", "512Mi")],
@@ -5227,7 +5225,7 @@ mod pod_subresources {
         // "Remove an Ephemeral Container" / "Replace an Ephemeral Container".
         let errs = update(Vec::new(), vec![d1.clone()]);
         assert_has(&errs, T::Forbidden, sp, "may not be removed");
-        let errs = update(vec![d2.clone()], vec![d1.clone()]);
+        let errs = update(vec![d2], vec![d1.clone()]);
         assert_has(&errs, T::Forbidden, sp, "may not be removed");
         // "Change an Ephemeral Containers".
         let mut changed = d1.clone();

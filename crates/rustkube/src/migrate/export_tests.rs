@@ -1,5 +1,10 @@
 // BCE: unit test module only (`#[cfg(test)]`); never compiled into shipped binaries.
-#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::too_many_lines)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::too_many_lines
+)]
 
 use bytes::Bytes;
 use rk_api_certificates::{ClusterTrustBundle, ClusterTrustBundleSpec, certificates_v1beta1};

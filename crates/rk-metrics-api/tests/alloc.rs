@@ -6,7 +6,7 @@
 //! Counted per thread on a current-thread runtime, so libtest's other
 //! threads never pollute a measurement.
 
-#![allow(clippy::unwrap_used, clippy::panic)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use core::fmt::Write as _;
 use std::alloc::{GlobalAlloc, Layout, System};

@@ -130,6 +130,7 @@ impl SymbolTable {
     #[inline]
     fn slot_str(&self, slot: Slot) -> &str {
         // Every slice pushed into `self.arena` came from a valid `&str`.
+        #[allow(clippy::expect_used)]
         std::str::from_utf8(self.slot_bytes(slot)).expect("symbol arena holds valid UTF-8")
     }
 
@@ -239,7 +240,9 @@ impl SymbolTable {
             return id;
         }
         self.maybe_rehash();
+        #[allow(clippy::expect_used)]
         let off = u32::try_from(self.arena.len()).expect("symbol arena overflow");
+        #[allow(clippy::expect_used)]
         let len = u32::try_from(bytes.len()).expect("symbol string too long");
         self.arena.extend_from_slice(bytes);
         let new_slot = Slot {
@@ -253,6 +256,7 @@ impl SymbolTable {
             }
             SymId(idx)
         } else {
+            #[allow(clippy::expect_used)]
             let idx = u32::try_from(self.slots.len()).expect("SymId space exhausted");
             assert!(idx < BUCKET_TOMBSTONE, "SymId space exhausted");
             self.slots.push(new_slot);
@@ -288,7 +292,10 @@ impl SymbolTable {
 
     /// Start a new mark epoch. Returns the new epoch number.
     pub fn advance_epoch(&mut self) -> u64 {
-        self.epoch = self.epoch.checked_add(1).expect("symbol epoch overflow");
+        #[allow(clippy::expect_used)]
+        {
+            self.epoch = self.epoch.checked_add(1).expect("symbol epoch overflow");
+        }
         self.epoch
     }
 

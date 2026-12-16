@@ -749,6 +749,7 @@ impl HttpCode {
             n /= 10;
         }
         let slice = buf.get(pos..).unwrap_or(&[]);
+        #[allow(clippy::expect_used)]
         core::str::from_utf8(slice).expect("ASCII digits are valid UTF-8")
     }
 }

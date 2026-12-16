@@ -1104,7 +1104,7 @@ mod tests {
         let (a, b) = (dir.join("data"), dir.join("other"));
         data_dir(&a, "cluster-a", b"from-a");
         data_dir(&b, "cluster-b", b"from-b");
-        let (a2, b2) = (a.clone(), b.clone());
+        let (a2, b2) = (a.clone(), b);
         fault::set_hook(move |point| {
             if point == "save:after-identity" {
                 crate::fsx::exchange(&a2, &b2).unwrap();

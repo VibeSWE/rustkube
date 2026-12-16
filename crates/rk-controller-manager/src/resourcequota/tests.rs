@@ -744,7 +744,7 @@ fn test_pod_evaluator_usage() {
     );
 
     // "pod deletion timestamp exceeded" / "not exceeded".
-    let mut terminating = p.clone();
+    let mut terminating = p;
     terminating.metadata.deletion_timestamp = Some(Time::from_unix_seconds(NOW - 31));
     terminating.metadata.deletion_grace_period_seconds = Some(30);
     assert!(!quota_v1_pod(&terminating, NOW));
@@ -768,7 +768,7 @@ fn test_pod_evaluator_usage() {
     assert_eq!(usage.get("limits.memory"), None);
 
     // "pod-level CPU": pod-level resources replace the container sum.
-    let mut pod_level = overhead.clone();
+    let mut pod_level = overhead;
     pod_level.spec.overhead = None;
     pod_level.spec.resources = Some(Box::new(resources(&[("cpu", "500m")], &[("cpu", "5")])));
     let usage = pod_usage(&pod_level, NOW);
@@ -826,7 +826,7 @@ fn test_pod_evaluator_matching_scopes() {
     // "NotBestEffort": the persisted class wins when the status has one.
     let burstable = pod("p", "Running", "1", "", "");
     assert!(matches("NotBestEffort", &burstable) && !is_best_effort(&burstable));
-    let mut persisted = burstable.clone();
+    let mut persisted = burstable;
     persisted.status.qos_class = "BestEffort".to_owned();
     assert!(is_best_effort(&persisted));
 

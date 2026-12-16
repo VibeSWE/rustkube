@@ -2,7 +2,12 @@
 //! plugins in `/opt/cni/bin` (`bridge`, `ptp`, `host-local`, `loopback`,
 //! `portmap`) against real `nsfs`-pinned Linux network namespaces.
 
-#![allow(clippy::unwrap_used, clippy::print_stderr, clippy::too_many_lines)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::print_stderr,
+    clippy::too_many_lines
+)]
 
 use std::fs;
 use std::net::IpAddr;
@@ -166,7 +171,7 @@ fn real_cni_1_1_bridge_host_local_portmap_lifecycle() {
     let ws = TempWorkspace::new("bridge-portmap");
     let ipam_dir = ws.subdir("ipam");
     let empty_sysfs = ws.subdir("sysfs");
-    let rt = make_runtime(&ws, MtuPolicy::Disabled, empty_sysfs.clone());
+    let rt = make_runtime(&ws, MtuPolicy::Disabled, empty_sysfs);
 
     // Lexicographical config discovery: 10-test.conflist must beat 20-other.conf.
     let conflist_json = format!(
@@ -498,7 +503,7 @@ exit 0
     rt.gc(
         &cfg,
         &[ValidAttachment {
-            container_id: cid.clone(),
+            container_id: cid,
             ifname: "eth0".to_string(),
         }],
     )
@@ -1379,7 +1384,7 @@ exit 0
 
     let rt2 = std::sync::Arc::clone(&rt);
     let cfg2 = std::sync::Arc::clone(&cfg);
-    let cid2 = cid.clone();
+    let cid2 = cid;
     let t2 = std::thread::spawn(move || {
         let att = Attachment::new(cid2, "/run/netns/fake-lock").with_ifname("net1");
         rt2.add(&cfg2, &att).unwrap();
@@ -2846,7 +2851,7 @@ fn r10_non_utf8_config_file_name_add_status_del() {
     assert_eq!(cfg.source_path.as_deref(), Some(file.as_path()));
     assert_eq!(
         rt.discover_default_network_strict().unwrap().source_path,
-        Some(file.clone())
+        Some(file)
     );
 
     let cid = derive_sandbox_container_id("pod-raw", 0);

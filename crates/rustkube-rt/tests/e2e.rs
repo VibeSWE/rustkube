@@ -36,6 +36,7 @@
 
 #![allow(
     clippy::unwrap_used,
+    clippy::expect_used,
     clippy::panic,
     clippy::print_stdout,
     unreachable_pub
@@ -1583,7 +1584,7 @@ fn journal_rollback_quarantine() {
         }),
     ];
     if aa {
-        let n = name.clone();
+        let n = name;
         gone.push(s.run_sh(&mut c, &pod, "aa", sleeper, move |sp| {
             sp.apparmor_profile = Some(n);
         }));
@@ -2323,7 +2324,7 @@ fn volume_mount_propagation() {
         // before printing `ready`, so the host view is settled here.
         let ctr_on_host = ctr_dir.join("marker").is_file();
         if ctr_on_host {
-            mounts.0.push(ctr_dir.clone());
+            mounts.0.push(ctr_dir);
         }
         // Host -> container: `Bidirectional` and `HostToContainer` (both
         // privileged-only in RustKube; upstream permits raw host late mounts
@@ -4546,7 +4547,7 @@ fn shared_pid_namespace_sandbox() {
         "sp-a",
         "trap 'exit 0' TERM; sleep 91829 & wait",
         |sp| {
-            sp.rootfs = rootfs.clone();
+            sp.rootfs.clone_from(&rootfs);
             sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
         },
     );
@@ -4579,7 +4580,7 @@ fn shared_pid_namespace_sandbox() {
     // (detached from the log pipes) must die with it — on a natural exit
     // and on `StopContainer` alike — while sibling container A runs on.
     let sh_spec = |sp: &mut rustkube_rt::api::ContainerSpec| {
-        sp.rootfs = rootfs.clone();
+        sp.rootfs.clone_from(&rootfs);
         sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
     };
     let w = s.run_sh(
@@ -4807,7 +4808,7 @@ fn host_pid_and_ipc_sandbox() {
         "hp-w",
         "sleep 91837 >/dev/null 2>&1 & exit 0",
         |sp| {
-            sp.rootfs = rootfs.clone();
+            sp.rootfs.clone_from(&rootfs);
             sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
         },
     );
@@ -4943,7 +4944,7 @@ fn userns_shared_pid_namespace() {
         "usp-a",
         "trap 'exit 0' TERM; sleep 91836 & wait",
         |sp| {
-            sp.rootfs = rootfs.clone();
+            sp.rootfs.clone_from(&rootfs);
             sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
         },
     );
@@ -4984,7 +4985,7 @@ fn ephemeral_target_tty_attach_and_logs() {
         "app",
         "trap 'exit 0' TERM; sleep 91830 & wait",
         |sp| {
-            sp.rootfs = rootfs.clone();
+            sp.rootfs.clone_from(&rootfs);
             sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
         },
     );
@@ -4994,7 +4995,7 @@ fn ephemeral_target_tty_attach_and_logs() {
         for p in /proc/[0-9]*/cmdline; do tr '\\0' ' ' < \"$p\" 2>/dev/null; echo; done | \
         grep -q 91830 && echo TARGET_PIDNS_OK; exit 7";
     let dbg = s.run_sh(&mut c, &pod, "dbg1", script, |sp| {
-        sp.rootfs = rootfs.clone();
+        sp.rootfs.clone_from(&rootfs);
         sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
         sp.tty = true;
         sp.stdin = true;

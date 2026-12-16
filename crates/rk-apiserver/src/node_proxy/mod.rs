@@ -1797,7 +1797,7 @@ mod tests {
         );
         assert!(verify_switch(&ws, &h, ProxyKind::PodProxy).is_ok());
         let empty_pf = Upgrade::WebSocket {
-            key: key.clone(),
+            key,
             protocols: Vec::new(),
         };
         assert!(verify_switch(&empty_pf, &h, ProxyKind::PodPortForward).is_ok());

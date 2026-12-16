@@ -6,7 +6,12 @@
 //!   against an independent brute-force port of upstream `RBACAuthorizer`, plus
 //!   soundness of [`escalation::covers`].
 
-#![allow(clippy::unwrap_used, clippy::panic, clippy::too_many_lines)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::too_many_lines
+)]
 
 use proptest::prelude::*;
 use proptest::sample::select;

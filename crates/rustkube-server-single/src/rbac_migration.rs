@@ -800,7 +800,7 @@ async fn apply<C: RkClient, S: KvStore>(
                 if *rules == to {
                     RuleEdit::Unchanged
                 } else if *rules == from {
-                    *rules = to.clone();
+                    rules.clone_from(&to);
                     RuleEdit::Changed
                 } else {
                     RuleEdit::Custom

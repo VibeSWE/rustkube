@@ -201,9 +201,9 @@ pub fn container(name: &str) -> v1::Container {
 
 pub fn pod(name: &str, containers: Vec<v1::Container>) -> v1::Pod {
     let mut p = v1::Pod::default();
-    p.metadata.name = name.to_owned();
-    p.metadata.namespace = NS.to_owned();
-    p.spec.node_name = NODE.to_owned();
+    name.clone_into(&mut p.metadata.name);
+    NS.clone_into(&mut p.metadata.namespace);
+    NODE.clone_into(&mut p.spec.node_name);
     p.spec.containers = Some(containers);
     p
 }

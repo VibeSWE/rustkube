@@ -2083,7 +2083,7 @@ pub(crate) fn request_target_from_info(
                 .split_once('?')
                 .is_some_and(|(_, raw_q)| crate::rest::query_routes_watch(raw_q))
         {
-            verb = rk_wire::Verb::Watch.as_str().to_owned();
+            rk_wire::Verb::Watch.as_str().clone_into(&mut verb);
         }
         let (field_selector, label_selector) =
             extract_request_selectors(info.path, &verb, no_frag.split_once('?').map(|(_, q)| q));

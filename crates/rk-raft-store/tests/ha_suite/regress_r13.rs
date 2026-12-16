@@ -340,7 +340,7 @@ fn p1_3_existing_snapshot_with_stale_zero_floor_raises_floor_and_unwedges_full_r
     c.crash(1);
     {
         let n1 = c.nodes.get_mut(&1).unwrap();
-        n1.disk = disk.clone();
+        n1.disk = disk;
         n1.ckpts = ck;
     }
     c.start(1);

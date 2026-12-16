@@ -503,10 +503,7 @@ mod tests {
         }];
         assert_eq!(
             round_trip(|b| encode_settings(b, 0, &entries)),
-            Frame::Settings {
-                flags: 0,
-                entries: entries.clone()
-            }
+            Frame::Settings { flags: 0, entries }
         );
         assert_eq!(round_trip(|b| encode_ping(b, 9)), Frame::Ping { id: 9 });
         assert_eq!(

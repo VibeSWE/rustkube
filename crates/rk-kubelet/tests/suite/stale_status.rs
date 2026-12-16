@@ -66,10 +66,10 @@ fn missing(name: &str) -> ContainerView {
 
 fn imported_pod(policy: &str) -> v1::Pod {
     let mut p = v1::Pod::default();
-    p.metadata.name = "web".to_owned();
-    p.spec.restart_policy = policy.to_owned();
+    "web".clone_into(&mut p.metadata.name);
+    policy.clone_into(&mut p.spec.restart_policy);
     p.spec.containers = Some(vec![spec("app")]);
-    p.status.phase = "Running".to_owned();
+    "Running".clone_into(&mut p.status.phase);
     p.status.container_statuses = vec![imported_running("app", 2)];
     p
 }

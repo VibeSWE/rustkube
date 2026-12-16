@@ -1407,7 +1407,7 @@ mod tests {
 
         // Shared Arc<[Box<[u8]>]> chain cache shares both chain and Identity Arc.
         let shared_cache = X509ConnCache::new();
-        let chain: Arc<[Box<[u8]>]> = Arc::from(vec![leaf.cert_der.clone().into_boxed_slice()]);
+        let chain: Arc<[Box<[u8]>]> = Arc::from(vec![leaf.cert_der.into_boxed_slice()]);
         let s1 = authn
             .authenticate_chain_cached_arc(&shared_cache, &chain, &clock, |id| id)
             .unwrap();

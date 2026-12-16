@@ -52,6 +52,7 @@ impl Headers {
     /// than [`MAX_HEADER_COUNT`] names). Use [`Headers::insert`] for untrusted input.
     #[must_use]
     #[track_caller]
+    #[allow(clippy::expect_used)] // documented panicking builder convenience; fallible callers use `insert`
     pub fn with(mut self, name: &str, value: &str) -> Self {
         self.insert(name, value).expect("invalid SPDY header");
         self

@@ -230,7 +230,7 @@ pub fn is_extended_resource_name(name: &str) -> bool {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use rk_csi_node::proto::Message as _;
 

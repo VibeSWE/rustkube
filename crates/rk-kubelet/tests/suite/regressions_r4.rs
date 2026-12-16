@@ -203,7 +203,7 @@ fn token_pod() -> v1::Pod {
         ..v1::VolumeMount::default()
     }];
     let mut p = pod("web", vec![c]);
-    p.spec.service_account_name = "default".to_owned();
+    "default".clone_into(&mut p.spec.service_account_name);
     p.spec.volumes = vec![v1::Volume {
         name: "token".to_owned(),
         volume_source: v1::VolumeSource {

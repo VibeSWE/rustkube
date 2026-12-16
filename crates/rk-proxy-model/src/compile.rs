@@ -325,8 +325,7 @@ impl ProxyState {
                             diff.updated_services
                                 .push(service_update(&old_id, &old_rule, &new_rule));
                             dirty_changed_ids.insert(old_id.clone());
-                            undo.prev_services
-                                .push((old_id.clone(), Some(old_rule.clone())));
+                            undo.prev_services.push((old_id, Some(old_rule.clone())));
                             changed_old_rules.push(old_rule);
                             changed_new_rules.push(new_rule.clone());
                             self.services.insert(new_id, new_rule);

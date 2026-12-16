@@ -309,7 +309,7 @@ fn quota_enforcement_is_recorded_accurately_on_restart() {
     let fake = FakeBtrfs::new();
     let mut c = portable_config(tmp.path());
     c.backend = BackendSelection::Btrfs;
-    let d = LocalDriver::open_with_runner(c.clone(), Arc::new(fake.clone())).unwrap();
+    let d = LocalDriver::open_with_runner(c.clone(), Arc::new(fake)).unwrap();
     create(&d, "q", MIB);
     assert!(d.volume("q").unwrap().quota_enforced);
     drop(d);
@@ -506,7 +506,7 @@ fn overlapping_records_are_all_quarantined_and_never_replayed() {
     b.id = "pvc-b".into();
     b.phase = Phase::Deleting;
     store(tmp.path()).put_volume(&b).unwrap();
-    let mut n = a.clone();
+    let mut n = a;
     n.id = "pvc-n".into();
     n.path = dir.join("sub");
     (n.identity.dev, n.identity.ino) = ino(&n.path);
@@ -725,7 +725,7 @@ fn crash_mid_quarantine_never_replays_a_lone_deleting_record() {
         .find(|p| p.to_string_lossy().ends_with("pvc-b.json"))
         .unwrap();
     std::fs::rename(&b, c.storage_root.join("state/volumes/pvc-b.json")).unwrap();
-    let d = LocalDriver::open(c.clone()).unwrap();
+    let d = LocalDriver::open(c).unwrap();
     let r = d.recovery_report();
     assert!(r.completed_volume_deletes.is_empty(), "{r:?}");
     assert!(r.pending_cleanups.is_empty(), "{r:?}");
@@ -1036,7 +1036,7 @@ fn create_volume_of_a_conflicted_id_fails_before_provisioning() {
         })
         .unwrap();
     let before = fingerprint(&dir);
-    let d = LocalDriver::open(c.clone()).unwrap();
+    let d = LocalDriver::open(c).unwrap();
     assert!(d.volumes().is_empty());
     let mut with_pvc = create_req("pvc-a", MIB);
     with_pvc
@@ -1132,7 +1132,7 @@ fn snapshot_restore_delete_and_replay_require_the_recorded_subvol_uuid() {
                 std::fs::rename(&sp, &tomb).unwrap();
                 tomb
             } else {
-                sp.clone()
+                sp
             };
             for _restart in 0..2 {
                 let d = open(&c, Some(&fake));

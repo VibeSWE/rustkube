@@ -575,11 +575,11 @@ mod tests {
         let good = json!({"apiVersion": "example.com/v2", "kind": "Widget",
             "metadata": {"name": "w", "namespace": "ns", "uid": "u1"}});
         let mut cases = Vec::new();
-        let mut uid = ok_response(&json!([good.clone()]));
+        let mut uid = ok_response(&json!([good]));
         uid["response"]["uid"] = json!("someone-else");
         cases.push(uid);
         cases.push(ok_response(&json!([])));
-        cases.push(ok_response(&json!([good.clone(), good.clone()])));
+        cases.push(ok_response(&json!([good.clone(), good])));
         for (field, val) in [("name", "x"), ("namespace", "x"), ("uid", "x")] {
             let mut g = good.clone();
             g["metadata"][field] = json!(val);
@@ -607,7 +607,7 @@ mod tests {
             }
             cases.push(ok_response(&json!([g])));
         }
-        let mut failed = ok_response(&json!([good.clone()]));
+        let mut failed = ok_response(&json!([good]));
         failed["response"]["result"] = json!({"status": "Failure", "message": "nope"});
         cases.push(failed);
         let mut wrong_kind = ok_response(&json!([good]));

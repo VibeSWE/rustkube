@@ -657,7 +657,7 @@ fn check_expression(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use rk_api_admissionregistration::{
         MatchResources, NamedRuleWithOperations, ParamKind, Rule, RuleWithOperations, Validation,

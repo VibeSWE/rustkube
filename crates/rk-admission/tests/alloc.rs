@@ -4,7 +4,13 @@
 //! CEL evaluation — activation build plus a variable-referencing expression
 //! (`CEL_EVAL_BUDGET`).
 
-#![allow(clippy::unwrap_used, clippy::panic, missing_docs, unreachable_pub)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    missing_docs,
+    unreachable_pub
+)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;

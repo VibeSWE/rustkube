@@ -829,7 +829,7 @@ mod tests {
                 b1.wait();
                 let _ = t1.record_mapping("owner-src", "tgt");
             });
-            let (t2, b2, k2) = (Arc::clone(&t), Arc::clone(&barrier), key.clone());
+            let (t2, b2, k2) = (Arc::clone(&t), Arc::clone(&barrier), key);
             let dep = std::thread::spawn(move || {
                 b2.wait();
                 let _ = t2.record_dependent(&cm(), &k2, waiting("owner-src"));

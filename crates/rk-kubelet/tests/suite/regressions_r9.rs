@@ -697,8 +697,8 @@ async fn r5_served_p1_2_idempotent_create_sandbox_enforces_handler_provenance() 
 /// `gvisor` RuntimeClass (`runsc`) with `runsc` / `kata-alt` supported.
 fn gvisor_runtime(h: &Harness) {
     let mut rc = rk_api_node::RuntimeClass::default();
-    rc.metadata.name = "gvisor".to_owned();
-    rc.handler = "runsc".to_owned();
+    "gvisor".clone_into(&mut rc.metadata.name);
+    "runsc".clone_into(&mut rc.handler);
     h.api.create(&rc).expect("create gvisor rc");
     h.rt.allow_runtime_handler("runsc");
     h.rt.allow_runtime_handler("kata-alt");

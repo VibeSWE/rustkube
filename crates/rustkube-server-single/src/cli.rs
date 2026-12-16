@@ -998,7 +998,7 @@ fn apply_ha_cluster_flag(
         }
         "--cluster-id" => {
             state.ha_touched = true;
-            state.ha_cfg.cluster_token = value.to_owned();
+            value.clone_into(&mut state.ha_cfg.cluster_token);
         }
         "--raft-bind-addr" => {
             state.ha_touched = true;
@@ -1010,7 +1010,7 @@ fn apply_ha_cluster_flag(
         }
         "--raft-dns-suffix" => {
             state.ha_touched = true;
-            state.ha_cfg.dns_suffix = value.to_owned();
+            value.clone_into(&mut state.ha_cfg.dns_suffix);
         }
         "--raft-tick-ms" => {
             state.ha_touched = true;
@@ -1055,9 +1055,9 @@ fn apply_eviction_flag(
 ) -> Result<bool, ServerError> {
     match flag {
         "--eviction-hard" => eviction.hard = Some(value.to_owned()),
-        "--eviction-soft" => eviction.soft = value.to_owned(),
-        "--eviction-soft-grace-period" => eviction.soft_grace_period = value.to_owned(),
-        "--eviction-minimum-reclaim" => eviction.minimum_reclaim = value.to_owned(),
+        "--eviction-soft" => value.clone_into(&mut eviction.soft),
+        "--eviction-soft-grace-period" => value.clone_into(&mut eviction.soft_grace_period),
+        "--eviction-minimum-reclaim" => value.clone_into(&mut eviction.minimum_reclaim),
         "--eviction-pressure-transition-period" => {
             eviction.pressure_transition_period = Some(value.to_owned());
         }
@@ -1851,10 +1851,10 @@ fn apply_ha_flag(cfg: &mut HaVoterConfig, flag: &str, value: &str) -> Result<(),
         "--data-dir" => cfg.data_dir = PathBuf::from(value),
         "--node-id" => cfg.node_id = parse_num(flag, value)?,
         "--initial-cluster" => cfg.initial_cluster = parse_initial_cluster(value)?,
-        "--cluster-id" => cfg.cluster_token = value.to_owned(),
+        "--cluster-id" => value.clone_into(&mut cfg.cluster_token),
         "--raft-bind-addr" => cfg.raft_bind_addr = Some(parse_num(flag, value)?),
         "--raft-tls-dir" => cfg.tls_dir = Some(PathBuf::from(value)),
-        "--raft-dns-suffix" => cfg.dns_suffix = value.to_owned(),
+        "--raft-dns-suffix" => value.clone_into(&mut cfg.dns_suffix),
         "--client-bind-addr" => cfg.client_bind_addr = parse_num(flag, value)?,
         "--raft-tick-ms" => {
             cfg.tick = std::time::Duration::from_millis(parse_num(flag, value)?);

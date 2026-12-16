@@ -82,7 +82,7 @@ fn lb_svc(name: &str, port: i32) -> Service {
         },
         ..Service::default()
     };
-    s.spec.type_ = "LoadBalancer".to_owned();
+    "LoadBalancer".clone_into(&mut s.spec.type_);
     s.spec.ip_families = vec!["IPv4".to_owned()];
     s.spec.ports.push(ServicePort {
         port,

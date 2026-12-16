@@ -69,7 +69,7 @@ async fn partly_done_never_pod(h: &Harness) {
     );
     h.images.fail_pulls("registry.local/slow:1.0", u32::MAX);
     let mut p = pod("job", vec![container("done"), container("slow")]);
-    p.spec.restart_policy = "Never".to_owned();
+    "Never".clone_into(&mut p.spec.restart_policy);
     h.create_pod(&p);
     wait_until(
         "done completed, slow waiting on its image",

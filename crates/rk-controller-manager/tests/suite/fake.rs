@@ -2108,7 +2108,7 @@ impl FakeServer {
         }
         if let Some(pod) = obj.as_any_mut().downcast_mut::<Kube<Pod>>() {
             let t = now();
-            pod.status.phase = "Running".to_owned();
+            "Running".clone_into(&mut pod.status.phase);
             let ip = format!(
                 "10.{}.{}.{}",
                 (seq >> 16) & 0xff,
@@ -2246,7 +2246,7 @@ impl FakeServer {
             if n.spec.finalizers.is_empty() {
                 n.spec.finalizers = vec!["kubernetes".to_owned()];
             }
-            n.status.phase = "Active".to_owned();
+            "Active".clone_into(&mut n.status.phase);
             n.status.conditions.clear();
         }
         self.kubelet_run(obj.as_mut(), seq);
@@ -2533,7 +2533,7 @@ impl FakeServer {
             m.deletion_timestamp = Some(now());
         }
         if let Some(n) = obj.as_any_mut().downcast_mut::<Kube<Namespace>>() {
-            n.status.phase = "Terminating".to_owned();
+            "Terminating".clone_into(&mut n.status.phase);
         }
         let out = Self::commit(&mut st, &key, obj, EV_MODIFIED);
         drop(st);

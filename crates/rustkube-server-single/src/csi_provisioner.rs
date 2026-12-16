@@ -1139,7 +1139,7 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
         ev.last_timestamp = t;
         ev.count = 1;
         ev.type_ = event_type.to_owned();
-        ev.reporting_component = DRIVER_NAME.to_owned();
+        DRIVER_NAME.clone_into(&mut ev.reporting_component);
         ev.reporting_instance = self.node.clone();
         // Best effort: an Event that cannot be written is not an error.
         drop(
@@ -1604,7 +1604,7 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
                     api_version: "v1".to_owned(),
                     kind: "Node".to_owned(),
                     name: node.0.metadata.name.clone(),
-                    uid: node.0.metadata.uid.clone(),
+                    uid: node.0.metadata.uid,
                     ..OwnerReference::default()
                 }];
             }
@@ -2848,7 +2848,7 @@ mod tests {
             decide_claim(&lazy, Some(&wffc), &none, "n1"),
             ClaimDecision::Wait
         );
-        let mut picked = lazy.clone();
+        let mut picked = lazy;
         picked
             .metadata
             .annotations
@@ -5097,7 +5097,7 @@ mod tests {
             VolumeDecision::Forged("pvc-1".to_owned()),
             "multi-node PV must never be reclaimed as exclusively local"
         );
-        let mut astra_retain = astra.clone();
+        let mut astra_retain = astra;
         astra_retain.spec.persistent_volume_reclaim_policy = "Retain".to_owned();
         astra_retain.metadata.deletion_timestamp = Some(now());
         astra_retain.metadata.finalizers = vec![PV_DELETION_FINALIZER.to_owned()];

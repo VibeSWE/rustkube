@@ -26,7 +26,12 @@
 //! Runs are deterministic (fixed RNG seed unless `PROPTEST_RNG_SEED` is set, no
 //! regression files); `PROPTEST_CASES` scales every suite.
 
-#![allow(clippy::unwrap_used, clippy::panic, clippy::unreachable)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable
+)]
 
 use bytes::{BufMut, Bytes, BytesMut};
 use proptest::prelude::*;
@@ -1065,7 +1070,7 @@ proptest! {
         let valid = matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999);
         prop_assert_eq!(is_valid_close_code(code), valid);
         let utf8 = std::str::from_utf8(&reason).is_ok();
-        match Message::close(code, reason.clone()) {
+        match Message::close(code, reason) {
             Ok(m) => {
                 prop_assert!(valid && utf8);
                 // Encode → decode keeps the code; the reason is cut on a char boundary.
@@ -1217,7 +1222,7 @@ proptest! {
     fn sha1_handles_every_padding_boundary(len in 0usize..300, fill in any::<u8>()) {
         let data = vec![fill; len];
         let a = sha1(&data);
-        let mut longer = data.clone();
+        let mut longer = data;
         longer.push(fill);
         prop_assert_ne!(a, sha1(&longer));
     }

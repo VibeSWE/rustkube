@@ -854,7 +854,7 @@ fn json_patches_writing_the_resource_version_through_metadata_are_pinned() {
         jp,
     );
     assert_eq!(code, 409, "{b}");
-    let mut doc = stale.clone();
+    let mut doc = stale;
     doc["spec"]["size"] = json!(4);
     let (code, b) = send(
         &api,

@@ -1012,7 +1012,7 @@ mod tests {
         e.current.id = "i\\d\n".to_owned();
         let line = encode(&e);
         assert!(!line.contains('\n'));
-        assert_eq!(decode(&line), Some(e.clone()));
+        assert_eq!(decode(&line), Some(e));
         let mut bare = Entry::first("b", Kind::Ephemeral, &obs(0, Phase::Running, None));
         bare.current.synthetic = true;
         assert_eq!(decode(&encode(&bare)), Some(bare));

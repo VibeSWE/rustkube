@@ -7,6 +7,7 @@
 
 #![allow(
     clippy::unwrap_used,
+    clippy::expect_used,
     clippy::panic,
     clippy::indexing_slicing,
     clippy::print_stdout
@@ -923,5 +924,61 @@ fn check_mode_writes_and_reads_back_with_exactly_that_mode() {
         other => panic!("buffered+fdatasync must pass on a writable fs: {other:?}"),
     }
     assert!(probe_leftovers(&dir).is_empty());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn linux_store_multi_frame_staged_writes_and_sync_slot_contract() {
+    use rk_wal::{BatchBuf, WalEngine};
+
+    // `DurableFile::sync_data` must invoke `fdatasync` (fails with EINVAL on `/dev/null`).
+    let dev_null = DurableFile::open(Path::new("/dev/null"), SyncMode::BufferedFdatasync).unwrap();
+    assert!(
+        dev_null.sync_data().is_err(),
+        "fdatasync on /dev/null must surface EINVAL"
+    );
+
+    // `LinuxDirectStore::{write_staged, sync_slot}` before `prepare_for_writes` must fail.
+    let dir = test_dir("multi-frame-staged");
+    let cfg = LinuxStoreConfig {
+        geometry: Geometry {
+            segment_len: 4 << 20,
+            slots: 3,
+        },
+        ..small_cfg(&dir, 3)
+    };
+    let mut store = LinuxDirectStore::open(cfg.clone()).unwrap();
+    let pre_write = store.write_staged(0, 0, &[0u8; 4096]).unwrap_err();
+    assert_eq!(pre_write.kind(), WalErrorKind::InvalidConfig);
+    let pre_sync = store.sync_slot(0).unwrap_err();
+    assert_eq!(pre_sync.kind(), WalErrorKind::InvalidConfig);
+
+    // A multi-frame commit (3 x 600 KiB > 1 MiB frame cap) through `WalEngine` stages frames via
+    // `LinuxDirectStore::write_staged` -> `DurableFile::write_staged` and flushes via `sync_slot`,
+    // surviving reopen.
+    let payload = vec![0xCD; 600 * 1024];
+    {
+        let mut eng = WalEngine::open(store, EngineOptions::default()).unwrap();
+        let mut batch = BatchBuf::new();
+        for _ in 0..3 {
+            assert!(batch.push(WalRecordKind::Entry, &payload));
+        }
+        let info = eng.commit(&batch).unwrap();
+        assert_eq!(info.frames, 3);
+        assert_eq!(info.activations, 1);
+    }
+
+    let reopen_store = LinuxDirectStore::open(cfg).unwrap();
+    let mut eng = WalEngine::open(reopen_store, EngineOptions::default()).unwrap();
+    let mut replayed = Vec::new();
+    eng.replay(1, u64::MAX, |r| {
+        replayed.push((r.index, r.data.to_vec()));
+        ControlFlow::Continue(())
+    })
+    .unwrap();
+    assert_eq!(replayed.len(), 3);
+    assert_eq!(replayed[0], (1, payload.clone()));
+    assert_eq!(replayed[1], (2, payload.clone()));
+    assert_eq!(replayed[2], (3, payload));
     fs::remove_dir_all(&dir).unwrap();
 }

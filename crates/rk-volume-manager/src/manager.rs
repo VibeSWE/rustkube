@@ -1633,7 +1633,7 @@ fn conserve_published_uid(v: &mut ActualVolume, pod: &PodUid, mount: &DesiredMou
         return;
     }
     if staged && v.stage_pv_uid.is_empty() && !v.stage_uid_conflict && v.stage_pv == spec_pv {
-        v.stage_pv_uid = spec_uid.to_owned();
+        spec_uid.clone_into(&mut v.stage_pv_uid);
         v.stage_pv_uid_durable = true;
     }
     if let Some(m) = v.pods.get_mut(pod) {
@@ -2265,7 +2265,7 @@ fn remember_desired_pod_uids(st: &mut State, pod: &PodUid, keys: &[UniqueVolumeN
             && v.stage_pv == spec_pv
             && v.stage_pv_uid.is_empty()
         {
-            v.stage_pv_uid = spec_uid.to_owned();
+            spec_uid.clone_into(&mut v.stage_pv_uid);
             v.stage_pv_uid_durable = false;
         }
         if updated {
@@ -2405,7 +2405,7 @@ async fn conserve_held_legacy_identities<B: VolumeBackend>(
                     && v.stage_pv == spec_pv
                     && (v.stage_pv_uid.is_empty() || v.stage_pv_uid == spec_uid)
                 {
-                    v.stage_pv_uid = spec_uid.to_owned();
+                    spec_uid.clone_into(&mut v.stage_pv_uid);
                     v.stage_pv_uid_durable |= durable;
                 }
             }
@@ -5079,7 +5079,7 @@ async fn settle_record<B: VolumeBackend>(
                         && !p.pv_name.is_empty()
                         && p.pv_name == pv
                     {
-                        p.pv_uid = pv_uid.to_owned();
+                        pv_uid.clone_into(&mut p.pv_uid);
                     }
                     p
                 }
@@ -6150,8 +6150,8 @@ fn pod_record_identity(
     pv_uid: &str,
 ) -> VolData {
     let mut want = record_identity(csi, pv_name, pv_uid);
-    want.pod_uid = pod.as_str().to_owned();
-    want.spec_vol_id = dir_name.to_owned();
+    pod.as_str().clone_into(&mut want.pod_uid);
+    dir_name.clone_into(&mut want.spec_vol_id);
     want.volume_lifecycle_mode = lifecycle_mode(csi.ephemeral).into();
     want
 }
@@ -8877,7 +8877,7 @@ mod recovery_tests {
         );
         let (k1, g1) = seed_legacy_stage_only(&mgr, "h1", "pv-h1", "");
         let p1 = PodUid::new("p1").unwrap();
-        let (arrived, release) = mgr.durable_dirs().pause_once(g1.clone());
+        let (arrived, release) = mgr.durable_dirs().pause_once(g1);
         let mgr_t = Arc::clone(&mgr);
         let pod1 = PodVolumes::new(p1.clone(), "p1", "default")
             .with_volume("v1", test_csi_spec("h1", "pv-h1", "uid-1"));
@@ -8899,7 +8899,7 @@ mod recovery_tests {
         // Concurrent newer add_pod for same pod must not be overwritten by paused older add_pod.
         let (_, g2) = seed_legacy_stage_only(&mgr, "h2", "pv-h2", "");
         let p2 = PodUid::new("p2").unwrap();
-        let (arrived2, release2) = mgr.durable_dirs().pause_once(g2.clone());
+        let (arrived2, release2) = mgr.durable_dirs().pause_once(g2);
         let mgr_t2 = Arc::clone(&mgr);
         let old_pod2 = PodVolumes::new(p2.clone(), "p2", "default")
             .with_volume("v2", test_csi_spec("h2", "pv-h2", "uid-2"));

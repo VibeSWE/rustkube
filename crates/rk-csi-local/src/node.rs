@@ -1467,7 +1467,7 @@ mod tests {
         assert_eq!(d.publication_records(), vec![publication.clone()]);
         assert_eq!(
             d.inner.store.load_publications().unwrap(),
-            vec![publication.clone()],
+            vec![publication],
             "the durable record survives the exhausted teardown"
         );
         let e = delete(&d, "v").unwrap_err();
@@ -1785,7 +1785,7 @@ mod tests {
         let refreshed = PublicationRecord {
             identity: live,
             subvol_uuid: rec.subvol_uuid.clone(),
-            ..legacy.clone()
+            ..legacy
         };
         assert_eq!(d.publication_records(), vec![refreshed.clone()]);
         assert_eq!(
@@ -2748,7 +2748,7 @@ mod tests {
             .unwrap();
         let backfilled = PublicationRecord {
             requested_target_paths: BTreeSet::from([requested.clone()]),
-            ..legacy.clone()
+            ..legacy
         };
         assert_eq!(d.publication_records(), vec![backfilled.clone()]);
         assert_eq!(
@@ -2874,11 +2874,11 @@ mod tests {
                 target_root_identity: Some(root_of(&b)),
                 target_parent_identity: Some(parent_of(&second)),
                 requested_target_paths: BTreeSet::from([second.clone()]),
-                ..legacy.clone()
+                ..legacy
             };
-            let records = [backfilled.clone(), other];
+            let records = [backfilled, other];
             put_legacy_publications(&base, &records, r10);
-            let d = rooted_driver(&base, roots.clone());
+            let d = rooted_driver(&base, roots);
             assert_eq!(d.publication_records(), records);
 
             retarget(&k, &b);
@@ -2972,7 +2972,7 @@ mod tests {
             target: second.clone(),
             target_parent_identity: Some(parent_of(&second)),
             requested_target_paths: BTreeSet::from([second.clone()]),
-            ..legacy.clone()
+            ..legacy
         };
         // Sorted by target (`new/...` before `old/...`).
         let records = [other, backfilled];
@@ -3219,7 +3219,7 @@ mod tests {
         // R10 single-path `requestedTargetPath`.
         put_mixed_publications(
             &base,
-            &[(modern_rec.clone(), false), (legacy_rec.clone(), true)],
+            &[(modern_rec.clone(), false), (legacy_rec, true)],
             true,
         );
         refused(1, &[&legacy_pub]);
@@ -3317,7 +3317,7 @@ mod tests {
         std::fs::remove_file(&pubs).unwrap();
         std::fs::write(&pubs, &real).unwrap();
         crate::check_upgrade_ready(&state).unwrap();
-        let d = LocalDriver::open(c.clone()).unwrap();
+        let d = LocalDriver::open(c).unwrap();
         assert_eq!(d.publication_records(), live);
         assert_eq!(
             delete(&d, "v").unwrap_err().code(),

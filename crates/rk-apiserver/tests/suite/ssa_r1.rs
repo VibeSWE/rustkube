@@ -311,7 +311,7 @@ fn p1_1_an_explicit_stale_resource_version_is_a_final_conflict() {
         .as_str()
         .unwrap()
         .to_owned();
-    let side = ApiPipeline::new(store.inner.clone());
+    let side = ApiPipeline::new(store.inner);
     let r = send_json(
         &side,
         Method::Patch,

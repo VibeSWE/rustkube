@@ -375,7 +375,7 @@ async fn stopped_job(pending_cleanup: bool) -> (Harness, Arc<Plugin>, String) {
         ContainerScript::exits_after(Duration::from_secs(5), 0),
     );
     let mut job = pod("job", vec![gpu_app()]);
-    job.spec.restart_policy = "Never".to_owned();
+    "Never".clone_into(&mut job.spec.restart_policy);
     let uid = h.create_pod(&job).metadata.uid;
     h.vols.fail_teardowns_of(&uid, pending_cleanup);
     wait_until("job succeeded", Duration::from_secs(60), || {
@@ -410,7 +410,7 @@ async fn replacement_after_restart(pending_cleanup: bool, timeout: bool, split: 
             .expect("remove fit only");
     }
     let mut replacement = gpu_app();
-    replacement.name = "replacement".to_owned();
+    "replacement".clone_into(&mut replacement.name);
     let next_uid = h
         .create_pod(&pod("next", vec![replacement.clone()]))
         .metadata

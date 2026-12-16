@@ -687,6 +687,6 @@ proptest! {
             prop_assert!(a.has(&p.0) || b.has(&p.0), "union invented {}", p);
         }
         prop_assert!(a.difference(&a).is_empty());
-        prop_assert_eq!(a.union(&FieldSet::new()), a.clone());
+        prop_assert_eq!(a.union(&FieldSet::new()), a);
     }
 }

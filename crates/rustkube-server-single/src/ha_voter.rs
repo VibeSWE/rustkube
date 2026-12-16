@@ -2101,7 +2101,7 @@ mod tests {
         s.write_durable(0, 0, &block).unwrap();
         assert_eq!(stalls.load(Ordering::Relaxed), 0);
         std::fs::write(&ctl, b"").unwrap();
-        let ctl2 = ctl.clone();
+        let ctl2 = ctl;
         let remover = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(150));
             std::fs::remove_file(ctl2).unwrap();
@@ -2159,7 +2159,7 @@ mod tests {
             .build()
             .unwrap();
         let mut repair_cfg =
-            crate::store_repair::StoreDeleteKeyConfig::new(data_dir.clone(), "/registry/a");
+            crate::store_repair::StoreDeleteKeyConfig::new(data_dir, "/registry/a");
         repair_cfg.dry_run = true;
         let err = rt
             .block_on(crate::store_repair::delete_key(&repair_cfg))

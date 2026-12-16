@@ -305,8 +305,8 @@ mod tests {
         assert_ne!(nil, empty);
         assert!(semantic_eq(&nil, &empty));
         // Nested: an Option<Box<message>> holding the difference.
-        let a: Option<Box<LabelSelector>> = Some(Box::new(nil.clone()));
-        let b: Option<Box<LabelSelector>> = Some(Box::new(empty.clone()));
+        let a: Option<Box<LabelSelector>> = Some(Box::new(nil));
+        let b: Option<Box<LabelSelector>> = Some(Box::new(empty));
         assert!(semantic_eq(&a, &b));
         // A nil pointer is NOT a pointer to an empty struct.
         assert!(!semantic_eq(&None, &a));

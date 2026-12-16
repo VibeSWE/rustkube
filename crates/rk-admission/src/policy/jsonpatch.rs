@@ -1868,7 +1868,7 @@ mod tests {
             used <= 16 * n,
             "list-map merge used {used} steps for {n} items"
         );
-        let mut merged = doc.clone();
+        let mut merged = doc;
         merge_apply(&mut merged, &cfg).unwrap();
         assert_eq!(merged["spec"]["volumes"].as_array().unwrap().len(), 2 * n);
         // Re-stating every item matches each existing one (no growth).
@@ -2147,9 +2147,9 @@ mod tests {
         };
         let n = 1000;
         let used = |skip: usize| {
-            let doc = json!({"l": Value::Array((0..n).map(|i| item(skip, i)).collect())});
+            let mut doc = json!({"l": Value::Array((0..n).map(|i| item(skip, i)).collect())});
             let (r, left) = merge_budgeted(
-                &mut doc.clone(),
+                &mut doc,
                 &json!({"l": [item(usize::MAX, 0)]}),
                 &s,
                 MAX_MERGE_WORK,
@@ -2168,9 +2168,9 @@ mod tests {
             "last key missing: {last} steps for {n} items"
         );
         // ... and a tiny budget stops within it.
-        let doc = json!({"l": Value::Array((0..n).map(|i| item(7, i)).collect())});
+        let mut doc = json!({"l": Value::Array((0..n).map(|i| item(7, i)).collect())});
         let (r, left) = merge_budgeted(
-            &mut doc.clone(),
+            &mut doc,
             &json!({"l": [item(usize::MAX, 0)]}),
             &s,
             50,
@@ -2214,7 +2214,7 @@ mod tests {
         let cfg = json!({"spec": {"ports": ports(u64::MAX - n)}});
         let used = work_used(&doc, &cfg);
         assert!(used <= 32 * n as usize, "list map: {used} steps");
-        let mut merged = doc.clone();
+        let mut merged = doc;
         merge_apply(&mut merged, &cfg).unwrap();
         assert_eq!(
             merged["spec"]["ports"].as_array().unwrap().len(),

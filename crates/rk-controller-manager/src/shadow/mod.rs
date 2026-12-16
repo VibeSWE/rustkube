@@ -649,7 +649,7 @@ fn build_report(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use rk_client_api::{DeleteOptions, GroupVersionResource, ObjectRef};
     use rk_controller_runtime::DryRunOp;

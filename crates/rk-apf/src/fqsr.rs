@@ -488,7 +488,9 @@ impl LevelQueueState {
         } = &mut self.mode
         {
             let dt = now.saturating_duration_since(*last_update).as_secs_f64();
-            *last_update = now;
+            if now > *last_update {
+                *last_update = now;
+            }
 
             let mut active_queues = 0u32;
             let mut seats_requested = 0u32;
@@ -3048,5 +3050,47 @@ mod tests {
         while vq.entries.pop_front().is_some() {}
         vq.reclaim_if_empty();
         assert_eq!(vq.entries.capacity(), small_cap);
+    }
+
+    #[test]
+    fn advance_virtual_time_never_moves_last_update_backwards() {
+        let t0 = Instant::now();
+        let t1 = t0 + std::time::Duration::from_secs(2);
+        let t2 = t0 + std::time::Duration::from_secs(3);
+        let q = VirtualQueue {
+            executing_count: 1,
+            seats_in_use: 1,
+            ..Default::default()
+        };
+        let mut state = LevelQueueState {
+            mode: LevelQueueMode::Queue {
+                dealer: crate::shuffle::Dealer::new_clamped(1, 1),
+                queue_length_limit: 4,
+                queues: vec![q],
+                virtual_time: 0.0,
+                last_update: t0,
+                enqueues: 0,
+                robin_index: 0,
+            },
+            waiting_seats: 0,
+        };
+        state.advance_virtual_time(t1, 1);
+        // Out-of-order older timestamp must NOT roll `last_update` back to `t0`.
+        state.advance_virtual_time(t0, 1);
+        state.advance_virtual_time(t2, 1);
+        let LevelQueueMode::Queue {
+            virtual_time,
+            last_update,
+            ..
+        } = &state.mode
+        else {
+            panic!("expected Queue mode");
+        };
+        assert_eq!(*last_update, t2);
+        // Total elapsed time charged must be 3.0s (t0->t1 = 2s, t1->t2 = 1s), not 5.0s.
+        assert!(
+            (*virtual_time - 3.0).abs() < 1e-6,
+            "virtual_time={virtual_time}"
+        );
     }
 }

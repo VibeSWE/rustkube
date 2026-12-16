@@ -964,7 +964,7 @@ impl ApiCatalog {
                     "ComponentStatus",
                     false,
                 );
-                cs.list_kind = "ComponentStatusList".to_owned();
+                "ComponentStatusList".clone_into(&mut cs.list_kind);
                 cs.verbs = vec!["get".to_owned(), "list".to_owned()];
                 cs.short_names = vec!["cs".to_owned()];
                 v.resources.push(cs);

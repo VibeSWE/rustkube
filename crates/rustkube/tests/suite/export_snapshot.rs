@@ -10,7 +10,12 @@
 //!    export time (`export-snapshot`) and restore-prep time (`verify-export`).
 
 // BCE: integration test module only; never compiled into shipped binaries.
-#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::too_many_lines)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::too_many_lines
+)]
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -2687,11 +2692,7 @@ fn cli_export_adopted_pv_as_its_recorded_original() {
         .iter()
         .find(|k| k.key == b"/registry/persistentvolumes/pvc-o")
         .unwrap();
-    assert_eq!(
-        kv.value,
-        pb(original.clone()),
-        "the recorded original, verbatim"
-    );
+    assert_eq!(kv.value, pb(original), "the recorded original, verbatim");
     let back = PersistentVolume::decode_from_storage(&kv.value, &storage_opts()).unwrap();
     let hp = back.spec.persistent_volume_source.host_path.unwrap();
     assert_eq!(hp.type_.as_deref(), Some("Directory"));
@@ -2751,12 +2752,7 @@ fn cli_export_refuses_a_recreated_or_changed_adopted_pv() {
             vec![reclaimed_record],
             "spec.persistentVolumeReclaimPolicy",
         ),
-        (
-            "no-record",
-            original.clone(),
-            Vec::new(),
-            "has no adoption record",
-        ),
+        ("no-record", original, Vec::new(), "has no adoption record"),
     ];
     for (tag, live, records, why) in cases {
         for (i, extra) in [&["-o", "json"][..], &["--skip-rejects", "-o", "json"][..]]
@@ -2989,7 +2985,7 @@ fn cli_refused_export_leaves_the_published_pair_byte_identical() {
 
     // RC16FA-11-R11-01: the same PV with its provisioned-by annotation
     // removed (uid unchanged) is refused just the same, under every override.
-    let mut lost = original.clone();
+    let mut lost = original;
     lost.metadata.annotations = None;
     let store = open(&src_dir);
     put(&store, pv_key, pb(lost));

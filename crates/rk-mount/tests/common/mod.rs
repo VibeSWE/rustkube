@@ -1,4 +1,5 @@
 //! Shared test helpers (temp dirs, privilege gating, mountinfo lookups).
+#![allow(clippy::expect_used)]
 #![allow(dead_code, clippy::print_stderr)]
 
 use std::os::unix::fs::MetadataExt;

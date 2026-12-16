@@ -227,7 +227,7 @@ fn vap_deny_warn_audit_message_expression_and_reason() {
     );
 
     // Non-matching resources are untouched.
-    let mut pods = r.clone();
+    let mut pods = r;
     pods.group = String::new();
     pods.resource = "pods".to_owned();
     assert!(
@@ -499,7 +499,7 @@ fn map_failure_policy_and_invalid_specs() {
         .invoke(&obj, &m, &ParamSnapshot::default())
         .unwrap_err();
     assert_eq!(err.status_code(), 500);
-    let mut ignored = bad_patch.clone();
+    let mut ignored = bad_patch;
     ignored.spec.failure_policy = Some("Ignore".to_owned());
     assert!(
         hook(&ignored)
@@ -797,7 +797,7 @@ fn admission_review_codec() {
     let mut dry = r.clone();
     dry.dry_run = true;
     assert!(v.check_dry_run(&dry).is_ok());
-    let mut unknown = v.clone();
+    let mut unknown = v;
     unknown.side_effects = SideEffects::Unknown;
     assert_eq!(unknown.check_dry_run(&dry).unwrap_err().status_code(), 400);
     assert!(unknown.check_dry_run(&r).is_ok());

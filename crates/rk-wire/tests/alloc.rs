@@ -15,6 +15,7 @@
 
 #![allow(
     clippy::unwrap_used,
+    clippy::expect_used,
     clippy::indexing_slicing,
     clippy::too_many_lines,
     missing_docs
@@ -183,7 +184,7 @@ fn pod(i: usize) -> Pod {
     Pod {
         type_meta: Pod::type_meta(),
         metadata: ObjectMeta {
-            name: name.clone(),
+            name,
             namespace: "production".into(),
             uid: "5f0c1c2e-9a1b-4c55-8e0e-6b8a3f8f1d2a".into(),
             resource_version: "123456".into(),

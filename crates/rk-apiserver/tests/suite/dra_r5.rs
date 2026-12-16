@@ -1695,7 +1695,7 @@ fn r5_18_capacity_request_policy_is_validated_on_create_and_update() {
 
     // An update that leaves the capacity alone is not held to the policy
     // rules again, and a valid change is stored.
-    let mut upd = stored.clone();
+    let mut upd = stored;
     upd["spec"]["devices"][0]["attributes"] = json!({"model": {"string": "a100"}});
     let (c, o) = req(&a, Method::Put, &format!("{SLICES}/upd"), upd);
     assert_eq!(c, 200, "{o}");
@@ -1942,7 +1942,7 @@ fn r5_20_claims_and_templates_are_defaulted() {
     assert_defaulted_devices(&o["spec"]["devices"]);
     // A PUT that sends the undefaulted spec again is the same spec (the
     // immutable spec is compared after defaulting).
-    let mut again = o.clone();
+    let mut again = o;
     again["spec"]["devices"] = undefaulted_devices();
     again["metadata"]["labels"] = json!({"app": "x"});
     let (c, o) = req(&a, Method::Put, &format!("{CLAIMS}/c"), again);
@@ -2045,7 +2045,7 @@ fn r5_20_disabled_gate_fields_are_dropped_from_claims_and_templates() {
     assert_eq!(c, 201, "{o}");
     assert_dropped(&o["spec"]["devices"]);
     // On UPDATE the field is dropped before the immutability check.
-    let mut upd = o.clone();
+    let mut upd = o;
     upd["spec"]["devices"] = with_derived(upd["spec"]["devices"].clone());
     upd["metadata"]["labels"] = json!({"app": "x"});
     let (c, o) = req(&a, Method::Put, &format!("{CLAIMS}/c"), upd);
@@ -2057,7 +2057,7 @@ fn r5_20_disabled_gate_fields_are_dropped_from_claims_and_templates() {
     let (c, o) = req(&a, Method::Post, TEMPLATES, t0);
     assert_eq!(c, 201, "{o}");
     assert_dropped(&o["spec"]["spec"]["devices"]);
-    let mut upd = o.clone();
+    let mut upd = o;
     upd["spec"]["spec"]["devices"] = with_derived(upd["spec"]["spec"]["devices"].clone());
     let (c, o) = req(&a, Method::Put, &format!("{TEMPLATES}/t"), upd);
     assert_eq!(c, 200, "{o}");
@@ -2146,7 +2146,7 @@ fn r5_20_resource_slice_defaults_and_disabled_gate_fields() {
     );
     assert_eq!(o3["metadata"]["generation"], 2, "{o3}");
     // An update that changes nothing does not.
-    let (c, o4) = req(&a, Method::Put, &format!("{SLICES}/s"), o3.clone());
+    let (c, o4) = req(&a, Method::Put, &format!("{SLICES}/s"), o3);
     assert_eq!(c, 200, "{o4}");
     assert_eq!(o4["metadata"]["generation"], 2, "{o4}");
 }

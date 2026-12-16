@@ -1221,7 +1221,7 @@ fn r4_p1_10_resource_claim_status_transitions() {
     assert_eq!(c, 201, "{created}");
 
     // Allocate and reserve for one consumer.
-    let mut alloc = created.clone();
+    let mut alloc = created;
     alloc["status"] = status();
     let (c, allocated) = req(&a, Method::Put, &status_url, alloc);
     assert_eq!(c, 200, "{allocated}");
@@ -1233,7 +1233,7 @@ fn r4_p1_10_resource_claim_status_transitions() {
     assert_cause(c, &o, "status.allocation", "field is immutable");
     // An unchanged allocation is not validated again: a second consumer is
     // added without re-checking the stored results.
-    let mut second = allocated.clone();
+    let mut second = allocated;
     second["status"]["reservedFor"]
         .as_array_mut()
         .unwrap()
@@ -1243,7 +1243,7 @@ fn r4_p1_10_resource_claim_status_transitions() {
     assert_eq!(two["status"]["reservedFor"].as_array().unwrap().len(), 2);
 
     // Deallocating while consumers remain is rejected.
-    let mut dealloc_reserved = two.clone();
+    let mut dealloc_reserved = two;
     dealloc_reserved["status"]["allocation"] = json!(null);
     dealloc_reserved["status"]["devices"] = json!([]);
     let (c, o) = req(&a, Method::Put, &status_url, dealloc_reserved);
@@ -1295,7 +1295,7 @@ fn r4_p1_10_resource_claim_status_transitions() {
         c, 200,
         "keeping the consumers of a deleting claim is allowed: {o}"
     );
-    let mut remove = deleting.clone();
+    let mut remove = deleting;
     remove["status"]["reservedFor"]
         .as_array_mut()
         .unwrap()
@@ -1308,7 +1308,7 @@ fn r4_p1_10_resource_claim_status_transitions() {
     assert_eq!(one["status"]["reservedFor"][0]["uid"], "uid-2");
 
     // Clearing consumers and allocation together succeeds.
-    let mut dealloc = one.clone();
+    let mut dealloc = one;
     dealloc["status"] = json!({});
     let (c, o) = req(&a, Method::Put, &status_url, dealloc);
     assert_eq!(c, 200, "{o}");
@@ -1482,13 +1482,13 @@ fn r4_p1_12_device_class_validation_and_generation() {
     let (c, o) = req(&a, Method::Put, &url, bad);
     assert_cause(c, &o, "spec.selectors[0].cel", "Required value");
     // ... a spec change bumps metadata.generation ...
-    let mut changed = created.clone();
+    let mut changed = created;
     changed["spec"]["selectors"][0]["cel"]["expression"] = json!("device.driver == 'x'");
     let (c, second) = req(&a, Method::Put, &url, changed);
     assert_eq!(c, 200, "{second}");
     assert_eq!(second["metadata"]["generation"], 2, "{second}");
     // ... and a metadata-only update does not.
-    let mut labelled = second.clone();
+    let mut labelled = second;
     labelled["metadata"]["labels"] = json!({"team": "a"});
     let (c, third) = req(&a, Method::Put, &url, labelled);
     assert_eq!(c, 200, "{third}");
@@ -2060,7 +2060,7 @@ fn r4_p1_12_resource_slice_update_immutability_and_generation() {
 
     // A spec change (a new pool generation with another device) bumps
     // metadata.generation; a metadata-only update does not.
-    let mut changed = created.clone();
+    let mut changed = created;
     spec(&mut changed)["pool"]["generation"] = json!(2);
     spec(&mut changed)["devices"]
         .as_array_mut()
@@ -2069,7 +2069,7 @@ fn r4_p1_12_resource_slice_update_immutability_and_generation() {
     let (c, second) = req(&a, Method::Put, &url, changed);
     assert_eq!(c, 200, "{second}");
     assert_eq!(second["metadata"]["generation"], 2, "{second}");
-    let mut labelled = second.clone();
+    let mut labelled = second;
     labelled["metadata"]["labels"] = json!({"team": "a"});
     let (c, third) = req(&a, Method::Put, &url, labelled);
     assert_eq!(c, 200, "{third}");

@@ -15,7 +15,10 @@
 //!   * `tokio-builder-uncapped`
 //!   * `blocking-io-in-async`
 //!   * `vec-front-shift`
-//! * **WARN (advisory only — exits `0` unless `--strict` is passed):**
+//!   * `notify-waiters-without-enable`
+//! * **WARN (advisory, ratcheted for hot crates):** a plain run exits `0`
+//!   on WARNs unless a hot `opt-level = 3` crate exceeds its per-rule count in
+//!   [`crate::perf_lint_baseline::HOT_WARN_BASELINE`] (or `--strict` is passed):
 //!   * `inline-cold-error-format`
 //!   * `dyn-in-hot-loop`
 //!   * `large-generic-fn`
@@ -36,6 +39,11 @@
 //!   * `agents-md-line-budget`
 //!   * `fast-polling-timer`
 //!   * `spawn-in-loop`
+//!   * `durable-write-in-loop`
+//!   * `timeout-in-loop`
+//!   * `unfsynced-dir-rename`
+//!   * `integration-test-binary-budget`
+//!   * `source-file-line-budget`
 //!   * `unbounded-os-thread-stack`
 //!   * `bytes-slice-retention`
 //!   * `macro-and-log-bloat`
@@ -48,6 +56,14 @@ use std::process::Command;
 
 /// Maximum permitted line count for root `AGENTS.md` before `agents-md-line-budget` warns.
 pub const AGENTS_MD_MAX_LINES: usize = 80;
+
+/// Maximum permitted top-level integration-test binaries (`tests/*.rs`) per crate
+/// before `integration-test-binary-budget` warns (see `AGENTS.md` §4).
+pub const MAX_INTEGRATION_TEST_BINARIES: usize = 2;
+
+/// Maximum permitted lines for a new non-generated production `.rs` file before
+/// `source-file-line-budget` warns and ratchets.
+pub const SOURCE_FILE_MAX_LINES: usize = 2_000;
 
 /// Diagnostic severity level.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -94,7 +110,8 @@ pub enum PerfRuleId {
     MissedIntNiche,
     /// Struct in a hot crate with `>= 3` separate `bool` fields (pack into bitflags).
     UnpackedBoolFields,
-    /// `pub struct` in a hot crate lacking a compile-time `size_of::<Name>()` guard.
+    /// Non-unit struct (any visibility: `pub`, `pub(crate)`, private) in a hot crate
+    /// lacking a compile-time `size_of::<Name>()` guard in the same file.
     MissingSizeAssert,
     /// An API default allocates an owned string before checking whether the field is set.
     EagerDefaultAlloc,
@@ -110,7 +127,9 @@ pub enum PerfRuleId {
     AllocUnderLock,
     /// `#[inline(always)]` or `#[inline]` on a function `> 30` lines.
     InlineMisuse,
-    /// Hot crate lacking a zero-alloc / allocation-budget test (`GlobalAlloc` / `CountingAlloc` / `alloc_count`).
+    /// Hot crate lacking a zero-alloc / allocation-budget test (`GlobalAlloc` / `CountingAlloc` / `alloc_count`),
+    /// or exposing a bare `pub fn decode*` that no alloc-gated test calls (a warmed
+    /// decode-into gate is required, not just encode).
     HotCrateMissingAllocTest,
     /// Hot crate lacking any compile-time `size_of` assertion across its `src/` files.
     HotCrateMissingSizeGuard,
@@ -126,6 +145,24 @@ pub enum PerfRuleId {
     FastPollingTimer,
     /// `tokio::spawn(` inside a `for`/`while`/`loop` body.
     SpawnInLoop,
+    /// `.sync_all()` / `.sync_data()` / `fsync(` / `fdatasync(` / `.write_durable(` inside a loop body
+    /// (one durable flush per item instead of one per batch).
+    DurableWriteInLoop,
+    /// `.set_read_timeout(` / `.set_write_timeout(` inside a loop body (one
+    /// `setsockopt` syscall per iteration instead of once per socket).
+    TimeoutInLoop,
+    /// `Notify::notified()` bound before a state check and awaited later without
+    /// calling `.enable()` in a file that wakes via `.notify_waiters()` (lost wakeup).
+    NotifyWaitersWithoutEnable,
+    /// `fs::rename(...)` in a storage/durability crate without a parent-directory sync
+    /// call in the enclosing function body.
+    UnfsyncedDirRename,
+    /// Crate declares more than [`MAX_INTEGRATION_TEST_BINARIES`] top-level `tests/*.rs`
+    /// integration test binaries (ratcheted workspace-wide).
+    IntegrationTestBinaryBudget,
+    /// Non-generated production source file exceeds [`SOURCE_FILE_MAX_LINES`] lines
+    /// (ratcheted per file in `perf_lint_baseline.rs` to stop new monoliths).
+    SourceFileLineBudget,
     /// Bare `std::thread::spawn` / `thread::spawn` without explicit `.stack_size(...)` via `thread::Builder`.
     UnboundedOsThreadStack,
     /// `Bytes::slice` / `Bytes::slice_ref` in a storage/cache/index crate without a detach or capacity check.
@@ -173,6 +210,12 @@ impl PerfRuleId {
             Self::VecFrontShift => "vec-front-shift",
             Self::FastPollingTimer => "fast-polling-timer",
             Self::SpawnInLoop => "spawn-in-loop",
+            Self::DurableWriteInLoop => "durable-write-in-loop",
+            Self::TimeoutInLoop => "timeout-in-loop",
+            Self::NotifyWaitersWithoutEnable => "notify-waiters-without-enable",
+            Self::UnfsyncedDirRename => "unfsynced-dir-rename",
+            Self::IntegrationTestBinaryBudget => "integration-test-binary-budget",
+            Self::SourceFileLineBudget => "source-file-line-budget",
             Self::UnboundedOsThreadStack => "unbounded-os-thread-stack",
             Self::BytesSliceRetention => "bytes-slice-retention",
             Self::MacroAndLogBloat => "macro-and-log-bloat",
@@ -193,7 +236,8 @@ impl PerfRuleId {
             | Self::UnboundedTlsScratch
             | Self::TokioBuilderUncapped
             | Self::BlockingIoInAsync
-            | Self::VecFrontShift => Severity::Error,
+            | Self::VecFrontShift
+            | Self::NotifyWaitersWithoutEnable => Severity::Error,
             Self::InlineColdErrorFormat
             | Self::DynInHotLoop
             | Self::LargeGenericFn
@@ -214,6 +258,11 @@ impl PerfRuleId {
             | Self::AgentsMdLineBudget
             | Self::FastPollingTimer
             | Self::SpawnInLoop
+            | Self::DurableWriteInLoop
+            | Self::TimeoutInLoop
+            | Self::UnfsyncedDirRename
+            | Self::IntegrationTestBinaryBudget
+            | Self::SourceFileLineBudget
             | Self::UnboundedOsThreadStack
             | Self::BytesSliceRetention
             | Self::MacroAndLogBloat
@@ -262,6 +311,8 @@ pub struct PerfLintOptions {
     pub llvm_lines: bool,
     /// Run nightly `-Z print-type-sizes` audit when nightly is available.
     pub type_sizes: bool,
+    /// Enforce the hot-crate WARN ratchet against [`crate::perf_lint_baseline::HOT_WARN_BASELINE`].
+    pub ratchet: bool,
 }
 
 impl Default for PerfLintOptions {
@@ -273,6 +324,7 @@ impl Default for PerfLintOptions {
             build_for_asm: false,
             llvm_lines: false,
             type_sizes: false,
+            ratchet: true,
         }
     }
 }
@@ -303,6 +355,8 @@ pub struct PerfLintReport {
     pub findings: Vec<Finding>,
     /// Informational notes from optional `--asm` / `--llvm-lines` / `--type-sizes` passes.
     pub notes: Vec<String>,
+    /// Hot-crate WARN ratchet violations (each one blocks CI).
+    pub ratchet_violations: Vec<String>,
 }
 
 impl PerfLintReport {
@@ -327,7 +381,9 @@ impl PerfLintReport {
     /// Returns `true` if the run should exit `0`.
     #[must_use]
     pub fn is_ok(&self, strict: bool) -> bool {
-        self.error_count() == 0 && (!strict || self.warn_count() == 0)
+        self.error_count() == 0
+            && self.ratchet_violations.is_empty()
+            && (!strict || self.warn_count() == 0)
     }
 
     /// Formats a grouped human-readable summary sorted by severity, rule ID, and crate.
@@ -364,6 +420,17 @@ impl PerfLintReport {
 
             for note in &self.notes {
                 let _ = writeln!(out, "perf-lint note: {note}");
+            }
+
+            if !self.ratchet_violations.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "perf-lint HOT-CRATE RATCHET ({} blocking; fix the new WARNs, or justify them with `// PERF-ALLOW(<rule>): <reason>`):",
+                    self.ratchet_violations.len()
+                );
+                for v in &self.ratchet_violations {
+                    let _ = writeln!(out, "  {v}");
+                }
             }
 
             let hot_list: Vec<&str> = self.hot_crates.iter().map(String::as_str).collect();
@@ -509,6 +576,55 @@ pub(crate) fn strip_toml_comment(line: &str) -> &str {
         }
     }
     line
+}
+
+/// Scans a Rust source file (using the `perf-lint` lexer so comments, strings,
+/// and `#[cfg(test)]` items are skipped) and returns the 1-based line numbers
+/// of any `#[allow(...unsafe_code...)]`, `#![allow(...unsafe_code...)]`,
+/// `#[expect(...unsafe_code...)]`, or `#[cfg_attr(..., allow(...unsafe_code...))]`
+/// attributes in production code.
+pub(crate) fn find_non_test_unsafe_allow_lines(source: &str) -> Vec<usize> {
+    let lexed = lex_rust(source);
+    let tokens = &lexed.tokens;
+    let matching = &lexed.matching;
+    let mut lines = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if lexed.in_test.get(i).copied() == Some(true) {
+            i += 1;
+            continue;
+        }
+        if tokens[i].kind == TokKind::Punct && tokens[i].text == "#" {
+            let mut j = i + 1;
+            if tokens
+                .get(j)
+                .is_some_and(|t| t.kind == TokKind::Punct && t.text == "!")
+            {
+                j += 1;
+            }
+            if tokens
+                .get(j)
+                .is_some_and(|t| t.kind == TokKind::OpenBracket)
+            {
+                if let Some(close) = matching.get(j).copied().flatten() {
+                    let attr = &tokens[j + 1..close];
+                    let has_allow_or_expect = attr.iter().any(|t| {
+                        t.kind == TokKind::Ident && matches!(t.text.as_str(), "allow" | "expect")
+                    });
+                    let has_unsafe_code = attr
+                        .iter()
+                        .any(|t| t.kind == TokKind::Ident && t.text == "unsafe_code");
+                    if has_allow_or_expect && has_unsafe_code {
+                        lines.push(tokens[i].line);
+                    }
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    lines
 }
 
 fn parse_workspace_members(cargo_toml: &str) -> Vec<String> {
@@ -1395,6 +1511,7 @@ pub fn run_perf_lint(opts: &PerfLintOptions) -> Result<PerfLintReport, String> {
         files_scanned: 0,
         findings: Vec::new(),
         notes: Vec::new(),
+        ratchet_violations: Vec::new(),
     };
 
     for krate in &crates {
@@ -1424,6 +1541,7 @@ pub fn run_perf_lint(opts: &PerfLintOptions) -> Result<PerfLintReport, String> {
         }
 
         let mut crate_has_size_guard = false;
+        let mut decoders: Vec<PubDecoder> = Vec::new();
         for (path, lexed) in &lexed_map {
             if skipped_test_files.contains(path) {
                 continue;
@@ -1434,20 +1552,27 @@ pub fn run_perf_lint(opts: &PerfLintOptions) -> Result<PerfLintReport, String> {
             }
             let rel = path.strip_prefix(&opts.root).unwrap_or(path).to_path_buf();
             report.files_scanned += 1;
+            check_source_file_line_budget(lexed, krate, &rel, &mut report.findings);
             if krate.is_hot
                 && !crate_has_size_guard
                 && file_has_compile_time_size_guard(lexed, None)
             {
                 crate_has_size_guard = true;
             }
+            if krate.is_hot {
+                collect_pub_decoders(lexed, &rel, &mut decoders);
+            }
             analyze_lexed_file(lexed, krate, &rel, &mut report.findings);
         }
+
+        check_integration_test_binary_budget(&opts.root, krate, &mut report.findings)?;
 
         if krate.is_hot {
             check_hot_crate_contracts(
                 &opts.root,
                 krate,
                 crate_has_size_guard,
+                &decoders,
                 &mut report.findings,
             )?;
         }
@@ -1475,7 +1600,316 @@ pub fn run_perf_lint(opts: &PerfLintOptions) -> Result<PerfLintReport, String> {
             .then_with(|| a.line.cmp(&b.line))
     });
 
+    if opts.ratchet {
+        let (mut violations, mut notes) = apply_hot_warn_ratchet(
+            &report.findings,
+            &report.hot_crates,
+            crate::perf_lint_baseline::HOT_WARN_BASELINE,
+        );
+        let (tv, tn) = apply_integration_test_binary_ratchet(
+            &report.findings,
+            crate::perf_lint_baseline::INTEGRATION_TEST_BINARY_BASELINE,
+        );
+        violations.extend(tv);
+        notes.extend(tn);
+        let (fv, fn_notes) = apply_source_file_line_ratchet(
+            &report.findings,
+            crate::perf_lint_baseline::SOURCE_FILE_LINE_BASELINE,
+        );
+        violations.extend(fv);
+        notes.extend(fn_notes);
+        report.ratchet_violations = violations;
+        report.notes.extend(notes);
+    }
+
     Ok(report)
+}
+
+// ============================================================================
+// Hot-crate WARN ratchet
+// ============================================================================
+
+/// Counts WARN findings per `(hot crate, rule)` pair.
+#[must_use]
+pub fn hot_warn_counts(
+    findings: &[Finding],
+    hot_crates: &BTreeSet<String>,
+) -> BTreeMap<(String, &'static str), usize> {
+    let mut counts = BTreeMap::new();
+    for f in findings {
+        if f.severity == Severity::Warn && hot_crates.contains(&f.crate_name) {
+            *counts
+                .entry((f.crate_name.clone(), f.rule.as_str()))
+                .or_insert(0usize) += 1;
+        }
+    }
+    counts
+}
+
+/// Compares hot-crate WARN counts against `baseline` (`(crate, rule, max)`;
+/// pairs absent from it allow 0). Returns `(blocking violations, notes)`:
+/// a count above its baseline is a violation, a count below it is a note
+/// asking for the baseline to be tightened with `--write-baseline`.
+#[must_use]
+pub fn apply_hot_warn_ratchet(
+    findings: &[Finding],
+    hot_crates: &BTreeSet<String>,
+    baseline: &[(&str, &str, usize)],
+) -> (Vec<String>, Vec<String>) {
+    let counts = hot_warn_counts(findings, hot_crates);
+    let allowed: BTreeMap<(&str, &str), usize> =
+        baseline.iter().map(|&(c, r, n)| ((c, r), n)).collect();
+    let mut violations = Vec::new();
+    let mut notes = Vec::new();
+    for ((krate, rule), &n) in &counts {
+        let max = allowed.get(&(krate.as_str(), *rule)).copied().unwrap_or(0);
+        if n > max {
+            violations.push(format!(
+                "hot crate `{krate}` [{rule}]: {n} WARN finding(s) > ratchet baseline {max}"
+            ));
+        }
+    }
+    for (&(krate, rule), &max) in &allowed {
+        let n = counts.get(&(krate.to_owned(), rule)).copied().unwrap_or(0);
+        if n < max {
+            notes.push(format!(
+                "ratchet: hot crate `{krate}` [{rule}] is down to {n} (baseline {max}); tighten with `cargo xtask perf-lint --write-baseline`"
+            ));
+        }
+    }
+    (violations, notes)
+}
+
+/// Workspace-relative path of the generated ratchet baseline module.
+pub const HOT_WARN_BASELINE_PATH: &str = "crates/xtask/src/perf_lint_baseline.rs";
+
+/// Renders the `perf_lint_baseline.rs` module for the current hot-crate WARN counts
+/// and structural workspace ratchets.
+#[must_use]
+pub fn render_hot_warn_baseline(counts: &BTreeMap<(String, &'static str), usize>) -> String {
+    render_full_baseline(counts, &BTreeMap::new(), &BTreeMap::new())
+}
+
+/// Counts top-level integration-test binaries per crate exceeding [`MAX_INTEGRATION_TEST_BINARIES`].
+#[must_use]
+pub fn integration_test_binary_counts(findings: &[Finding]) -> BTreeMap<String, usize> {
+    let mut out = BTreeMap::new();
+    for f in findings {
+        if f.rule == PerfRuleId::IntegrationTestBinaryBudget {
+            out.insert(f.crate_name.clone(), f.line);
+        }
+    }
+    out
+}
+
+/// Collects non-generated production `.rs` files exceeding [`SOURCE_FILE_MAX_LINES`]
+/// rounded up to the next 200-line ceiling (so small bugfixes in existing monoliths
+/// never fail CI while new monoliths or major growth are blocked).
+#[must_use]
+pub fn source_file_line_ceilings(findings: &[Finding]) -> BTreeMap<String, usize> {
+    let mut out = BTreeMap::new();
+    for f in findings {
+        if f.rule == PerfRuleId::SourceFileLineBudget {
+            let ceiling = ((f.line / 200) + 1) * 200;
+            out.insert(f.file.to_string_lossy().into_owned(), ceiling);
+        }
+    }
+    out
+}
+
+/// Enforces the per-crate integration-test binary count ratchet.
+#[must_use]
+pub fn apply_integration_test_binary_ratchet(
+    findings: &[Finding],
+    baseline: &[(&str, usize)],
+) -> (Vec<String>, Vec<String>) {
+    let counts = integration_test_binary_counts(findings);
+    let allowed: BTreeMap<&str, usize> = baseline.iter().copied().collect();
+    let mut violations = Vec::new();
+    let mut notes = Vec::new();
+    for (krate, &n) in &counts {
+        let max = allowed
+            .get(krate.as_str())
+            .copied()
+            .unwrap_or(MAX_INTEGRATION_TEST_BINARIES);
+        if n > max {
+            violations.push(format!(
+                "crate `{krate}` [integration-test-binary-budget]: {n} tests/*.rs binaries > ratchet baseline {max} (consolidate into `tests/suite/mod.rs`)"
+            ));
+        }
+    }
+    for (&krate, &max) in &allowed {
+        let n = counts.get(krate).copied().unwrap_or(0);
+        if n < max {
+            notes.push(format!(
+                "ratchet: crate `{krate}` [integration-test-binary-budget] is down to {n} (baseline {max}); tighten with `cargo xtask perf-lint --write-baseline`"
+            ));
+        }
+    }
+    (violations, notes)
+}
+
+/// Enforces the per-file line-budget ratchet for non-generated production `.rs` files.
+#[must_use]
+pub fn apply_source_file_line_ratchet(
+    findings: &[Finding],
+    baseline: &[(&str, usize)],
+) -> (Vec<String>, Vec<String>) {
+    let mut actual: BTreeMap<String, usize> = BTreeMap::new();
+    for f in findings {
+        if f.rule == PerfRuleId::SourceFileLineBudget {
+            actual.insert(f.file.to_string_lossy().into_owned(), f.line);
+        }
+    }
+    let allowed: BTreeMap<&str, usize> = baseline.iter().copied().collect();
+    let mut violations = Vec::new();
+    let mut notes = Vec::new();
+    for (file, &lines) in &actual {
+        let max = allowed
+            .get(file.as_str())
+            .copied()
+            .unwrap_or(SOURCE_FILE_MAX_LINES);
+        if lines > max {
+            violations.push(format!(
+                "`{file}` [source-file-line-budget]: {lines} lines > ratchet ceiling {max} (split into cohesive submodules)"
+            ));
+        }
+    }
+    for (&file, &max) in &allowed {
+        let lines = actual.get(file).copied().unwrap_or(0);
+        if lines + 200 < max {
+            notes.push(format!(
+                "ratchet: `{file}` [source-file-line-budget] is down to {lines} lines (ceiling {max}); tighten with `cargo xtask perf-lint --write-baseline`"
+            ));
+        }
+    }
+    (violations, notes)
+}
+
+/// Renders the full `perf_lint_baseline.rs` module (hot-crate WARNs + structural ratchets).
+#[must_use]
+pub fn render_full_baseline(
+    hot_counts: &BTreeMap<(String, &'static str), usize>,
+    test_binaries: &BTreeMap<String, usize>,
+    file_ceilings: &BTreeMap<String, usize>,
+) -> String {
+    let mut out = String::from(
+        "//! `perf-lint` ratchet baselines (hot-crate WARNs + structural budgets).\n\
+         //!\n\
+         //! GENERATED by `cargo xtask perf-lint --write-baseline`; do not hand-edit\n\
+         //! except to LOWER a count. `perf-lint` fails when a hot `opt-level = 3`\n\
+         //! crate exceeds its WARN count, a crate adds > 2 `tests/*.rs` binaries,\n\
+         //! or a non-generated production file exceeds its line ceiling.\n\
+         \n\
+         /// `(hot crate, perf-lint rule id, max allowed WARN findings)`.\n\
+         #[rustfmt::skip]\n\
+         pub const HOT_WARN_BASELINE: &[(&str, &str, usize)] = &[\n",
+    );
+    // `fmt::Write` on `String` is infallible.
+    #[allow(clippy::let_underscore_must_use)]
+    {
+        for ((krate, rule), n) in hot_counts {
+            let _ = writeln!(out, "    (\"{krate}\", \"{rule}\", {n}),");
+        }
+        out.push_str(
+            "];\n\n\
+             /// `(crate, max allowed top-level tests/*.rs binaries > 2)`.\n\
+             #[rustfmt::skip]\n\
+             pub const INTEGRATION_TEST_BINARY_BASELINE: &[(&str, usize)] = &[\n",
+        );
+        for (krate, n) in test_binaries {
+            let _ = writeln!(out, "    (\"{krate}\", {n}),");
+        }
+        out.push_str(
+            "];\n\n\
+             /// `(workspace-relative src file, max allowed line ceiling > 2000)`.\n\
+             #[rustfmt::skip]\n\
+             pub const SOURCE_FILE_LINE_BASELINE: &[(&str, usize)] = &[\n",
+        );
+        for (file, ceil) in file_ceilings {
+            let _ = writeln!(out, "    (\"{file}\", {ceil}),");
+        }
+        out.push_str("];\n");
+    }
+    out
+}
+
+fn is_generated_source_path(rel: &Path) -> bool {
+    rel.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|s| s == "generated" || s == "generated.rs" || s.starts_with("generated_"))
+    })
+}
+
+fn check_source_file_line_budget(
+    lexed: &LexedFile,
+    krate: &CrateMeta,
+    rel: &Path,
+    findings: &mut Vec<Finding>,
+) {
+    if is_generated_source_path(rel) {
+        return;
+    }
+    let line_count = lexed.lines.len();
+    if line_count > SOURCE_FILE_MAX_LINES {
+        findings.push(Finding {
+            rule: PerfRuleId::SourceFileLineBudget,
+            severity: PerfRuleId::SourceFileLineBudget.severity(),
+            crate_name: krate.name.clone(),
+            file: rel.to_path_buf(),
+            line: line_count,
+            message: format!(
+                "`{}` has {line_count} lines (budget: <= {SOURCE_FILE_MAX_LINES}); split into focused submodules to keep agent edits fast and conflict-free",
+                rel.display()
+            ),
+        });
+    }
+}
+
+fn check_integration_test_binary_budget(
+    root: &Path,
+    krate: &CrateMeta,
+    findings: &mut Vec<Finding>,
+) -> Result<(), String> {
+    let tests_dir = krate.dir.join("tests");
+    if !tests_dir.is_dir() {
+        return Ok(());
+    }
+    let mut binaries = Vec::new();
+    let entries = fs::read_dir(&tests_dir)
+        .map_err(|e| format!("failed to read `{}`: {e}", tests_dir.display()))?;
+    for entry in entries {
+        let entry =
+            entry.map_err(|e| format!("dir entry error in `{}`: {e}", tests_dir.display()))?;
+        let path = entry.path();
+        if path.is_file() && path.extension().is_some_and(|e| e == "rs") {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                binaries.push(name.to_owned());
+            }
+        }
+    }
+    if binaries.len() > MAX_INTEGRATION_TEST_BINARIES {
+        binaries.sort();
+        let rel = tests_dir
+            .strip_prefix(root)
+            .unwrap_or(&tests_dir)
+            .to_path_buf();
+        findings.push(Finding {
+            rule: PerfRuleId::IntegrationTestBinaryBudget,
+            severity: PerfRuleId::IntegrationTestBinaryBudget.severity(),
+            crate_name: krate.name.clone(),
+            file: rel,
+            line: binaries.len(),
+            message: format!(
+                "crate `{}` has {} top-level `tests/*.rs` integration test binaries ({}) > budget {MAX_INTEGRATION_TEST_BINARIES}; consolidate into `tests/suite/mod.rs` (see AGENTS.md §4)",
+                krate.name,
+                binaries.len(),
+                binaries.join(", ")
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Scans a single in-memory Rust source snippet as if it lived in `crate_meta`.
@@ -1535,10 +1969,54 @@ fn collect_rs_files_inner(dir: &Path, skip_aux_dirs: bool) -> Result<Vec<PathBuf
 // Advisory Contract Checks: Hot Crate Alloc Test, Hot Crate Size Guard, AGENTS.md
 // ============================================================================
 
+/// A bare `pub fn decode*` entry point in a hot crate's non-test `src/`.
+struct PubDecoder {
+    name: String,
+    file: PathBuf,
+    line: usize,
+}
+
+/// Collects bare-`pub` (not `pub(crate)`) `fn decode*` items outside test code,
+/// skipping ones carrying `// PERF-ALLOW(hot-crate-missing-alloc-test): <reason>`.
+fn collect_pub_decoders(lexed: &LexedFile, rel: &Path, out: &mut Vec<PubDecoder>) {
+    let tokens = &lexed.tokens;
+    for i in 0..tokens.len() {
+        if lexed.in_test[i] || tokens[i].text != "pub" {
+            continue;
+        }
+        let mut j = i + 1;
+        while tokens
+            .get(j)
+            .is_some_and(|t| matches!(t.text.as_str(), "const" | "async" | "unsafe"))
+        {
+            j += 1;
+        }
+        if tokens.get(j).is_none_or(|t| t.text != "fn") {
+            continue;
+        }
+        let Some(name_tok) = tokens.get(j + 1) else {
+            continue;
+        };
+        if name_tok.kind != TokKind::Ident || !name_tok.text.starts_with("decode") {
+            continue;
+        }
+        let line = tokens[i].line;
+        if lexed.is_suppressed(line, PerfRuleId::HotCrateMissingAllocTest, Some(line)) {
+            continue;
+        }
+        out.push(PubDecoder {
+            name: name_tok.text.clone(),
+            file: rel.to_path_buf(),
+            line,
+        });
+    }
+}
+
 fn check_hot_crate_contracts(
     root: &Path,
     krate: &CrateMeta,
     has_size_guard: bool,
+    decoders: &[PubDecoder],
     findings: &mut Vec<Finding>,
 ) -> Result<(), String> {
     let manifest_abs = krate.dir.join("Cargo.toml");
@@ -1561,7 +2039,7 @@ fn check_hot_crate_contracts(
         });
     }
 
-    if !crate_has_alloc_test(krate)? {
+    let Some(gated_idents) = crate_alloc_gate_idents(krate)? else {
         findings.push(Finding {
             rule: PerfRuleId::HotCrateMissingAllocTest,
             severity: PerfRuleId::HotCrateMissingAllocTest.severity(),
@@ -1573,12 +2051,33 @@ fn check_hot_crate_contracts(
                 krate.name
             ),
         });
+        return Ok(());
+    };
+
+    for d in decoders {
+        if !gated_idents.contains(&d.name) {
+            findings.push(Finding {
+                rule: PerfRuleId::HotCrateMissingAllocTest,
+                severity: PerfRuleId::HotCrateMissingAllocTest.severity(),
+                crate_name: krate.name.clone(),
+                file: d.file.clone(),
+                line: d.line,
+                message: format!(
+                    "public decoder `{}` is never called by an alloc-gated test; add a `CountingAlloc` gate that decodes into a warmed (reused) target and asserts 0 steady-state allocations (encode-only gates do not cover decode)",
+                    d.name
+                ),
+            });
+        }
     }
 
     Ok(())
 }
 
-fn crate_has_alloc_test(krate: &CrateMeta) -> Result<bool, String> {
+/// Identifiers referenced by the crate's alloc-gated test code, or `None` when
+/// the crate has no alloc gate at all.
+fn crate_alloc_gate_idents(krate: &CrateMeta) -> Result<Option<BTreeSet<String>>, String> {
+    let mut found = false;
+    let mut idents = BTreeSet::new();
     for sub in ["tests", "src"] {
         let dir = krate.dir.join(sub);
         if !dir.is_dir() {
@@ -1588,12 +2087,49 @@ fn crate_has_alloc_test(krate: &CrateMeta) -> Result<bool, String> {
             let raw = fs::read_to_string(&path)
                 .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
             let lexed = lex_rust(&raw);
-            if lexed_file_has_alloc_marker(&lexed) {
-                return Ok(true);
+            if !lexed_file_has_alloc_marker(&lexed) {
+                continue;
+            }
+            found = true;
+            let tokens = &lexed.tokens;
+            let in_scope = |i: usize| sub == "tests" || lexed.in_test.get(i).copied() == Some(true);
+            let installs_counter = tokens.iter().any(|t| {
+                t.kind == TokKind::Ident
+                    && matches!(t.text.as_str(), "GlobalAlloc" | "global_allocator")
+            });
+            if installs_counter {
+                for (i, tok) in tokens.iter().enumerate() {
+                    if tok.kind == TokKind::Ident && in_scope(i) {
+                        idents.insert(tok.text.clone());
+                    }
+                }
+                continue;
+            }
+            for i in 0..tokens.len() {
+                if tokens[i].text != "fn" || !in_scope(i) {
+                    continue;
+                }
+                let Some((open, close)) = find_fn_body_braces(tokens, &lexed.matching, i) else {
+                    continue;
+                };
+                let Some(item) = tokens.get(i + 1..=close) else {
+                    continue;
+                };
+                let mentions_alloc = item.iter().any(|t| {
+                    t.kind == TokKind::Ident && t.text.to_ascii_lowercase().contains("alloc")
+                });
+                if mentions_alloc {
+                    idents.extend(
+                        tokens[open..close]
+                            .iter()
+                            .filter(|t| t.kind == TokKind::Ident)
+                            .map(|t| t.text.clone()),
+                    );
+                }
             }
         }
     }
-    Ok(false)
+    Ok(found.then_some(idents))
 }
 
 fn lexed_file_has_alloc_marker(lexed: &LexedFile) -> bool {
@@ -1799,6 +2335,8 @@ fn analyze_lexed_file(
 
     check_clippy_exemptions(&mut ctx);
     check_discarded_sync(&mut ctx);
+    check_notify_waiters_without_enable(&mut ctx);
+    check_unfsynced_dir_rename(&mut ctx);
     if krate.name.starts_with("rk-api-") {
         check_eager_default_alloc(&mut ctx);
     }
@@ -1956,6 +2494,239 @@ fn check_discarded_sync(ctx: &mut FileCtx<'_>) {
                 format!("discarded {} result, handle the error or document why this sync is best effort", method.text),
             );
         }
+    }
+}
+
+/// Flags `let <var> = <notify>.notified();` followed by a state check and later
+/// `<var>.await` without calling `.enable()` in a file that wakes via
+/// `.notify_waiters()` (Tokio lost-wakeup deadlock).
+fn check_notify_waiters_without_enable(ctx: &mut FileCtx<'_>) {
+    let tokens = &ctx.lexed.tokens;
+    let has_notify_waiters = tokens.iter().enumerate().any(|(idx, t)| {
+        !ctx.lexed.in_test[idx]
+            && t.kind == TokKind::Ident
+            && t.text == "notify_waiters"
+            && idx > 0
+            && tokens[idx - 1].text == "."
+            && tokens
+                .get(idx + 1)
+                .is_some_and(|n| n.kind == TokKind::OpenParen)
+    });
+    if !has_notify_waiters {
+        return;
+    }
+
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if ctx.lexed.in_test[i] || tokens[i].text != "let" {
+            i += 1;
+            continue;
+        }
+        let mut cur = i + 1;
+        if tokens.get(cur).is_some_and(|t| t.text == "mut") {
+            cur += 1;
+        }
+        let Some(var_tok) = tokens.get(cur) else {
+            i += 1;
+            continue;
+        };
+        if var_tok.kind != TokKind::Ident || var_tok.text == "_" {
+            i += 1;
+            continue;
+        }
+        let var_name = var_tok.text.as_str();
+        let bind_line = tokens[i].line;
+        cur += 1;
+        if tokens.get(cur).is_some_and(|t| t.text == ":") {
+            // Skip type annotation until `=`.
+            while cur < tokens.len() && tokens[cur].text != "=" && tokens[cur].text != ";" {
+                cur += 1;
+            }
+        }
+        if tokens.get(cur).is_none_or(|t| t.text != "=") {
+            i += 1;
+            continue;
+        }
+        let rhs_start = cur + 1;
+        let stmt_end = find_item_or_stmt_end(tokens, &ctx.lexed.matching, rhs_start);
+        if stmt_end <= rhs_start + 3 || stmt_end >= tokens.len() {
+            i += 1;
+            continue;
+        }
+        let rhs = &tokens[rhs_start..stmt_end];
+        let ends_with_notified = rhs.len() >= 4
+            && rhs[rhs.len() - 4].text == "."
+            && rhs[rhs.len() - 3].text == "notified"
+            && rhs[rhs.len() - 2].kind == TokKind::OpenParen
+            && rhs[rhs.len() - 1].kind == TokKind::CloseParen;
+        if !ends_with_notified {
+            i = stmt_end + 1;
+            continue;
+        }
+
+        // Scan forward within the enclosing block to see if `<var>` is enabled
+        // before a state check + `.await`.
+        if notified_awaited_after_check_without_enable(tokens, stmt_end + 1, var_name) {
+            ctx.emit(
+                PerfRuleId::NotifyWaitersWithoutEnable,
+                bind_line,
+                None,
+                format!(
+                    "`{var_name}` binds `Notify::notified()` before a state check without calling `.enable()` in a file using `.notify_waiters()`; a wakeup fired between the check and `.await` is lost forever (add `tokio::pin!({var_name}); {var_name}.as_mut().enable();` before the check)"
+                ),
+            );
+        }
+        i = stmt_end + 1;
+    }
+}
+
+fn notified_awaited_after_check_without_enable(
+    tokens: &[Token],
+    start: usize,
+    var_name: &str,
+) -> bool {
+    let mut k = start;
+    let mut brace_depth = 0usize;
+    let mut saw_check = false;
+    while k < tokens.len() {
+        if tokens[k].kind == TokKind::OpenBrace {
+            brace_depth += 1;
+            k += 1;
+            continue;
+        }
+        if tokens[k].kind == TokKind::CloseBrace {
+            if brace_depth == 0 {
+                break;
+            }
+            brace_depth -= 1;
+            k += 1;
+            continue;
+        }
+        if brace_depth == 0 && tokens[k].kind == TokKind::Ident {
+            let text = tokens[k].text.as_str();
+            if matches!(text, "if" | "match" | "while") {
+                saw_check = true;
+            }
+            if text == var_name {
+                if is_notified_enable_call(tokens, k) {
+                    return false;
+                }
+                if tokens.get(k + 1).is_some_and(|t| t.text == ".")
+                    && tokens.get(k + 2).is_some_and(|t| t.text == "await")
+                {
+                    return saw_check;
+                }
+            }
+        }
+        k += 1;
+    }
+    false
+}
+
+fn is_notified_enable_call(tokens: &[Token], k: usize) -> bool {
+    let direct_enable = tokens.get(k + 1).is_some_and(|t| t.text == ".")
+        && tokens.get(k + 2).is_some_and(|t| t.text == "enable")
+        && tokens
+            .get(k + 3)
+            .is_some_and(|t| t.kind == TokKind::OpenParen);
+    let pinned_enable = tokens.get(k + 1).is_some_and(|t| t.text == ".")
+        && tokens.get(k + 2).is_some_and(|t| t.text == "as_mut")
+        && tokens
+            .get(k + 3)
+            .is_some_and(|t| t.kind == TokKind::OpenParen)
+        && tokens
+            .get(k + 4)
+            .is_some_and(|t| t.kind == TokKind::CloseParen)
+        && tokens.get(k + 5).is_some_and(|t| t.text == ".")
+        && tokens.get(k + 6).is_some_and(|t| t.text == "enable")
+        && tokens
+            .get(k + 7)
+            .is_some_and(|t| t.kind == TokKind::OpenParen);
+    direct_enable || pinned_enable
+}
+
+fn is_durability_crate(name: &str) -> bool {
+    matches!(
+        name,
+        "rk-wal"
+            | "rk-raft-store"
+            | "rk-raft-store-snapshot"
+            | "rk-volume-manager"
+            | "rk-mvcc-cacher"
+            | "rk-kubelet"
+            | "rk-csi-local"
+            | "rk-csi-node"
+            | "rustkube-oci"
+            | "xtask"
+    )
+}
+
+/// Flags `fs::rename(...)` in storage/durability crates when the enclosing
+/// function body does not also invoke a directory/file sync helper.
+fn check_unfsynced_dir_rename(ctx: &mut FileCtx<'_>) {
+    if !is_durability_crate(&ctx.krate.name) {
+        return;
+    }
+    let tokens = &ctx.lexed.tokens;
+    let matching = &ctx.lexed.matching;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if ctx.lexed.in_test[i] || tokens[i].text != "fn" {
+            i += 1;
+            continue;
+        }
+        let Some((open, close)) = find_fn_body_braces(tokens, matching, i) else {
+            i += 1;
+            continue;
+        };
+        let fn_line = tokens[i].line;
+        let body = &tokens[open + 1..close];
+        let mut rename_lines = Vec::new();
+        for (off, tok) in body.iter().enumerate() {
+            if ctx.lexed.in_test[open + 1 + off] {
+                continue;
+            }
+            if tok.kind == TokKind::Ident
+                && tok.text == "fs"
+                && body.get(off + 1).is_some_and(|t| t.text == "::")
+                && body.get(off + 2).is_some_and(|t| t.text == "rename")
+                && body
+                    .get(off + 3)
+                    .is_some_and(|t| t.kind == TokKind::OpenParen)
+            {
+                rename_lines.push(tok.line);
+            }
+        }
+        if !rename_lines.is_empty() {
+            let has_sync = body.iter().any(|t| {
+                t.kind == TokKind::Ident
+                    && matches!(
+                        t.text.as_str(),
+                        "sync_all"
+                            | "sync_data"
+                            | "sync_dir"
+                            | "sync_parent"
+                            | "sync_chain"
+                            | "sync_directory"
+                            | "fsync"
+                            | "fdatasync"
+                            | "fsync_dir"
+                            | "fsync_parent"
+                            | "DurableDirs"
+                    )
+            });
+            if !has_sync {
+                for line in rename_lines {
+                    ctx.emit(
+                        PerfRuleId::UnfsyncedDirRename,
+                        line,
+                        Some(fn_line),
+                        "`fs::rename(...)` in a durability crate without a parent-directory sync in this function can lose the renamed entry on power loss; fsync the parent directory or justify with `// PERF-ALLOW(unfsynced-dir-rename): <reason>`".to_owned(),
+                    );
+                }
+            }
+        }
+        i = close + 1;
     }
 }
 
@@ -2763,15 +3534,20 @@ fn check_structs(ctx: &mut FileCtx<'_>) {
             }
         }
 
-        // Check `[pub[(...)]] struct <Name>`
-        let mut is_pub = false;
+        // Check `[pub[(...)]] struct <Name>`. Every visibility is hot state:
+        // `pub(crate)` / private kernels (`Reader`, `PathStack`, `Seen`) sit on
+        // the same hot paths as the public API.
+        let mut vis = "";
         let mut s = cur;
         if tokens.get(s).is_some_and(|t| t.text == "pub") {
-            is_pub = true;
+            vis = "pub ";
             s += 1;
             if tokens.get(s).is_some_and(|t| t.kind == TokKind::OpenParen) {
-                // `pub(crate)` / `pub(super)` is not public API
-                is_pub = false;
+                vis = match tokens.get(s + 1).map(|t| t.text.as_str()) {
+                    Some("crate") => "pub(crate) ",
+                    Some("super") => "pub(super) ",
+                    _ => "pub(in ..) ",
+                };
                 if let Some(close) = matching[s] {
                     s = close + 1;
                 }
@@ -2803,13 +3579,13 @@ fn check_structs(ctx: &mut FileCtx<'_>) {
 
             let is_unit = tokens.get(body_idx).is_some_and(|t| t.text == ";");
 
-            if ctx.krate.is_hot && is_pub && !is_unit && !file_has_size_assert(tokens, name) {
+            if ctx.krate.is_hot && !is_unit && !file_has_size_assert(tokens, name) {
                 ctx.emit(
                     PerfRuleId::MissingSizeAssert,
                     struct_line,
                     Some(anchor),
                     format!(
-                        "`pub struct {name}` in hot crate lacks a compile-time `const _: () = assert!(...size_of::<{name}>()...)` layout guard"
+                        "`{vis}struct {name}` in hot crate lacks a compile-time `const _: () = assert!(...size_of::<{name}>()...)` layout guard"
                     ),
                 );
             }
@@ -3182,6 +3958,10 @@ fn check_loops(ctx: &mut FileCtx<'_>) {
 
                 // System Rule 6: `spawn-in-loop` (all crates, advisory WARN)
                 check_spawn_in_loop_body(ctx, loop_line, body_open, body_close);
+                // System Rule 6c: `durable-write-in-loop` (all crates, advisory WARN)
+                check_durable_write_in_loop_body(ctx, loop_line, body_open, body_close);
+                // System Rule 6d: `timeout-in-loop` (all crates, advisory WARN)
+                check_timeout_in_loop_body(ctx, loop_line, body_open, body_close);
 
                 if ctx.krate.is_hot {
                     // Rule 1b: `unhoisted-multi-index-loop` for `for <var> in 0..`
@@ -3242,6 +4022,112 @@ fn check_spawn_in_loop_body(
             );
             i += advance;
             continue;
+        }
+        i += 1;
+    }
+}
+
+/// Flags per-iteration durability barriers. Nested loops are skipped here and
+/// reported by their own outer-pass visit, mirroring [`check_spawn_in_loop_body`].
+fn check_durable_write_in_loop_body(
+    ctx: &mut FileCtx<'_>,
+    loop_line: usize,
+    body_open: usize,
+    body_close: usize,
+) {
+    let tokens = &ctx.lexed.tokens;
+    let matching = &ctx.lexed.matching;
+    let mut i = body_open + 1;
+
+    while i < body_close {
+        if ctx.lexed.in_test[i] {
+            i += 1;
+            continue;
+        }
+        if tokens[i].kind == TokKind::Ident
+            && matches!(tokens[i].text.as_str(), "for" | "while" | "loop")
+            && !(tokens[i].text == "for" && is_impl_or_hrtb_for(tokens, i))
+        {
+            if let Some(nested_open) = find_loop_body_open(tokens, matching, i) {
+                if let Some(nested_close) = matching[nested_open] {
+                    i = nested_close + 1;
+                    continue;
+                }
+            }
+        }
+        if tokens[i].kind == TokKind::Ident
+            && matches!(
+                tokens[i].text.as_str(),
+                "sync_all" | "sync_data" | "fsync" | "fdatasync" | "write_durable"
+            )
+            && i > 0
+            && matches!(tokens[i - 1].text.as_str(), "." | "::")
+            && tokens
+                .get(i + 1)
+                .is_some_and(|t| t.kind == TokKind::OpenParen)
+        {
+            ctx.emit(
+                PerfRuleId::DurableWriteInLoop,
+                tokens[i].line,
+                Some(loop_line),
+                format!(
+                    "`{}` inside a loop issues one durability barrier per item; batch the writes and flush once after the loop, or justify with `// PERF-ALLOW(durable-write-in-loop): <reason>`",
+                    tokens[i].text
+                ),
+            );
+        }
+        i += 1;
+    }
+}
+
+/// Flags per-iteration socket timeout syscalls. Nested loops are skipped here and
+/// reported by their own outer-pass visit, mirroring [`check_spawn_in_loop_body`].
+fn check_timeout_in_loop_body(
+    ctx: &mut FileCtx<'_>,
+    loop_line: usize,
+    body_open: usize,
+    body_close: usize,
+) {
+    let tokens = &ctx.lexed.tokens;
+    let matching = &ctx.lexed.matching;
+    let mut i = body_open + 1;
+
+    while i < body_close {
+        if ctx.lexed.in_test[i] {
+            i += 1;
+            continue;
+        }
+        if tokens[i].kind == TokKind::Ident
+            && matches!(tokens[i].text.as_str(), "for" | "while" | "loop")
+            && !(tokens[i].text == "for" && is_impl_or_hrtb_for(tokens, i))
+        {
+            if let Some(nested_open) = find_loop_body_open(tokens, matching, i) {
+                if let Some(nested_close) = matching[nested_open] {
+                    i = nested_close + 1;
+                    continue;
+                }
+            }
+        }
+        if tokens[i].kind == TokKind::Ident
+            && matches!(
+                tokens[i].text.as_str(),
+                "set_read_timeout" | "set_write_timeout"
+            )
+            && i > 0
+            && tokens[i - 1].text == "."
+            && tokens
+                .get(i + 1)
+                .is_some_and(|t| t.kind == TokKind::OpenParen)
+        {
+            ctx.emit(
+                PerfRuleId::TimeoutInLoop,
+                tokens[i].line,
+                Some(loop_line),
+                format!(
+                    "`.{}(...)` inside a loop issues one `setsockopt` syscall per iteration; set the timeout once per socket before the loop (or only when the deadline changes), or justify with `// PERF-ALLOW(timeout-in-loop): <reason>`",
+                    tokens[i].text
+                ),
+            );
         }
         i += 1;
     }
@@ -3910,6 +4796,58 @@ fn match_lock_scope_alloc(tokens: &[Token], i: usize) -> Option<&'static str> {
             .is_some_and(|t| t.kind == TokKind::OpenParen)
     {
         return Some(".to_string()");
+    }
+    if tokens[i].text == "."
+        && tokens.get(i + 1).is_some_and(|t| t.text == "to_owned")
+        && tokens
+            .get(i + 2)
+            .is_some_and(|t| t.kind == TokKind::OpenParen)
+    {
+        return Some(".to_owned()");
+    }
+    if tokens[i].text == "."
+        && tokens.get(i + 1).is_some_and(|t| t.text == "to_vec")
+        && tokens
+            .get(i + 2)
+            .is_some_and(|t| t.kind == TokKind::OpenParen)
+    {
+        return Some(".to_vec()");
+    }
+    if tokens[i].kind == TokKind::Ident
+        && tokens[i].text == "String"
+        && tokens.get(i + 1).is_some_and(|t| t.text == "::")
+        && tokens
+            .get(i + 2)
+            .is_some_and(|t| matches!(t.text.as_str(), "with_capacity" | "from"))
+        && tokens
+            .get(i + 3)
+            .is_some_and(|t| t.kind == TokKind::OpenParen)
+    {
+        return if tokens[i + 2].text == "from" {
+            Some("String::from(...)")
+        } else {
+            Some("String::with_capacity(...)")
+        };
+    }
+    if tokens[i].kind == TokKind::Ident
+        && tokens[i].text == "Box"
+        && tokens.get(i + 1).is_some_and(|t| t.text == "::")
+        && tokens.get(i + 2).is_some_and(|t| t.text == "new")
+        && tokens
+            .get(i + 3)
+            .is_some_and(|t| t.kind == TokKind::OpenParen)
+    {
+        return Some("Box::new(...)");
+    }
+    if tokens[i].kind == TokKind::Ident
+        && tokens[i].text == "oneshot"
+        && tokens.get(i + 1).is_some_and(|t| t.text == "::")
+        && tokens.get(i + 2).is_some_and(|t| t.text == "channel")
+        && tokens
+            .get(i + 3)
+            .is_some_and(|t| t.kind == TokKind::OpenParen)
+    {
+        return Some("oneshot::channel()");
     }
     if tokens[i].kind == TokKind::Ident
         && tokens[i].text == "Vec"
@@ -5782,6 +6720,135 @@ mod tests {
                 path,
             ),
             PerfRuleId::MacroAndLogBloat
+        ));
+    }
+
+    #[test]
+    fn tier1_and_tier2_new_rules_smoke() {
+        let cold = meta("rk-cold", false);
+        let hot = meta("rk-hot", true);
+        let wal = meta("rk-wal", true);
+        let path = Path::new("src/lib.rs");
+
+        // 1. hot-crate WARN ratchet
+        let f = |krate: &str, rule: PerfRuleId| Finding {
+            rule,
+            severity: rule.severity(),
+            crate_name: krate.to_owned(),
+            file: PathBuf::from("x.rs"),
+            line: 1,
+            message: String::new(),
+        };
+        let hot_set: BTreeSet<String> = ["rk-hot".to_owned()].into_iter().collect();
+        let findings = vec![
+            f("rk-hot", PerfRuleId::MissingSizeAssert),
+            f("rk-hot", PerfRuleId::MissingSizeAssert),
+            f("rk-cold", PerfRuleId::InlineMisuse),
+        ];
+        let (v, n) =
+            apply_hot_warn_ratchet(&findings, &hot_set, &[("rk-hot", "missing-size-assert", 2)]);
+        assert!(v.is_empty(), "{v:?}");
+        assert!(n.is_empty(), "{n:?}");
+        let (v2, _) =
+            apply_hot_warn_ratchet(&findings, &hot_set, &[("rk-hot", "missing-size-assert", 1)]);
+        assert_eq!(v2.len(), 1, "{v2:?}");
+
+        // 2. timeout-in-loop
+        assert!(has(
+            &lint_source_snippet(
+                "fn f(s: &TcpStream) { loop { s.set_read_timeout(None).ok(); } }",
+                &cold,
+                path,
+            ),
+            PerfRuleId::TimeoutInLoop
+        ));
+        assert!(!has(
+            &lint_source_snippet(
+                "fn f(s: &TcpStream) { s.set_read_timeout(None).ok(); loop {} }",
+                &cold,
+                path,
+            ),
+            PerfRuleId::TimeoutInLoop
+        ));
+
+        // 3. durable-write-in-loop
+        assert!(has(
+            &lint_source_snippet(
+                "fn f(fs: &[File]) { for f in fs { f.sync_data().ok(); } }",
+                &cold,
+                path,
+            ),
+            PerfRuleId::DurableWriteInLoop
+        ));
+
+        // 4. notify-waiters-without-enable (ERROR)
+        assert_eq!(
+            PerfRuleId::NotifyWaitersWithoutEnable.severity(),
+            Severity::Error
+        );
+        let buggy_notify = r#"
+            fn wake(n: &Notify) { n.notify_waiters(); }
+            async fn wait(n: &Notify, ready: &AtomicBool) {
+                loop {
+                    let notified = n.notified();
+                    if ready.load(Ordering::SeqCst) { return; }
+                    notified.await;
+                }
+            }
+        "#;
+        assert!(has(
+            &lint_source_snippet(buggy_notify, &cold, path),
+            PerfRuleId::NotifyWaitersWithoutEnable
+        ));
+        let fixed_notify = r#"
+            fn wake(n: &Notify) { n.notify_waiters(); }
+            async fn wait(n: &Notify, ready: &AtomicBool) {
+                loop {
+                    let notified = n.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if ready.load(Ordering::SeqCst) { return; }
+                    notified.await;
+                }
+            }
+        "#;
+        assert!(!has(
+            &lint_source_snippet(fixed_notify, &cold, path),
+            PerfRuleId::NotifyWaitersWithoutEnable
+        ));
+
+        // 5. unfsynced-dir-rename
+        assert!(has(
+            &lint_source_snippet(
+                "fn commit(a: &Path, b: &Path) { let _ = fs::rename(a, b); }",
+                &wal,
+                path,
+            ),
+            PerfRuleId::UnfsyncedDirRename
+        ));
+        assert!(!has(
+            &lint_source_snippet(
+                "fn commit(a: &Path, b: &Path, d: &File) { let _ = fs::rename(a, b); d.sync_all().unwrap(); }",
+                &wal,
+                path,
+            ),
+            PerfRuleId::UnfsyncedDirRename
+        ));
+
+        // 6. expanded alloc-under-lock (.to_owned() / Box::new)
+        assert!(has(
+            &lint_source_snippet(
+                "fn f(m: &Mutex<Vec<String>>, s: &str) { let mut g = m.lock().unwrap(); g.push(s.to_owned()); }",
+                &hot,
+                path,
+            ),
+            PerfRuleId::AllocUnderLock
+        ));
+
+        // 7. missing-size-assert covers private structs in hot crates
+        assert!(has(
+            &lint_source_snippet("struct PrivateHotState { a: u64 }", &hot, path),
+            PerfRuleId::MissingSizeAssert
         ));
     }
 }

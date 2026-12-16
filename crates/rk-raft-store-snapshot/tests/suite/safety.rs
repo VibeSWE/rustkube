@@ -613,7 +613,7 @@ fn data_dir_root_is_created_only_after_the_archive_verified() {
     let rep = restore_all_voters(&good, &voters, &nested, &RestoreOptions::default()).unwrap();
     assert_eq!(rep.restored.len(), 3);
     use std::os::unix::fs::PermissionsExt;
-    for d in [root.join("x"), root.join("x").join("y"), nested.clone()] {
+    for d in [root.join("x"), root.join("x").join("y"), nested] {
         assert!(d.is_dir());
         assert_eq!(
             fs::metadata(&d).unwrap().permissions().mode() & 0o777,

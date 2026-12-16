@@ -1927,7 +1927,7 @@ mod tests {
 
         // A held `<data-dir>/.init.lock` (as `ControlPlaneServer` startup holds it)
         // must be reused, not re-acquired through a second descriptor.
-        let held = cfg.clone();
+        let held = cfg;
         within(60, move || {
             let _guard = acquire_init_lock(&held.data_dir).unwrap();
             ClusterPki::load_or_bootstrap_locked(&held).map(|_| ())
@@ -2023,9 +2023,9 @@ mod tests {
         write_public_file_atomic(&custom_cert, custom.cert_pem.as_bytes()).unwrap();
         write_secret_file_atomic(&custom_key, custom.key_pem.as_bytes()).unwrap();
 
-        let mut cfg_override = cfg.clone();
-        cfg_override.admission_webhook_client_cert = Some(custom_cert.clone());
-        cfg_override.admission_webhook_client_key = Some(custom_key.clone());
+        let mut cfg_override = cfg;
+        cfg_override.admission_webhook_client_cert = Some(custom_cert);
+        cfg_override.admission_webhook_client_key = Some(custom_key);
         let id3 = pki.webhook_client_identity(&cfg_override).unwrap();
         assert_eq!(
             id3.chain.first().unwrap().as_ref(),

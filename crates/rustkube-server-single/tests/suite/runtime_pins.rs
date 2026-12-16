@@ -144,7 +144,7 @@ fn r3_p1_4_hybrid_server_supplies_verified_cgroup_fd_and_encoded_pin_dir() {
     }
     let mut other = ServerConfig::new(dir.path().join("data2"));
     other.node_name = "worker-example-org".to_owned();
-    other.proxy_bpf_pin_root = pin_root.clone();
+    other.proxy_bpf_pin_root = pin_root;
     assert_ne!(
         other.socket_lb_pin_dir(),
         Some(pin_dir),

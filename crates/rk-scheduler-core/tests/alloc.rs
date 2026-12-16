@@ -12,7 +12,12 @@
 //! Counting is thread-isolated via `const`-initialised native TLS so libtest's
 //! other threads never pollute the measurement. Also reports per-cycle latency.
 
-#![allow(clippy::unwrap_used, clippy::panic, clippy::too_many_lines)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::too_many_lines
+)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;

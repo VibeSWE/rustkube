@@ -108,7 +108,7 @@ async fn first(debug: bool, reply: Reply, proof: bool) {
     let store = Arc::new(CheckpointDir::in_memory_fresh());
     let mut h = on_store(&store).await;
     let mut p = pod("job", vec![container("app")]);
-    p.spec.restart_policy = "Never".to_owned();
+    "Never".clone_into(&mut p.spec.restart_policy);
     let (name, attempt) = if debug { ("debugger", 1) } else { ("app", 0) };
     if debug {
         h.images.fail_pulls(IMAGE, u32::MAX);

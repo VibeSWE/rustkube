@@ -2055,9 +2055,9 @@ impl ServiceAccountTokenAuthenticator {
         }
 
         // Populate omitted metadata and default audiences on the returned TokenRequest.
-        resp.metadata.name = service_account_name.to_owned();
-        resp.metadata.namespace = namespace.to_owned();
-        resp.metadata.uid = sa_record.uid.clone();
+        service_account_name.clone_into(&mut resp.metadata.name);
+        namespace.clone_into(&mut resp.metadata.namespace);
+        resp.metadata.uid.clone_from(&sa_record.uid);
 
         let audiences = match resp.spec.audiences.as_ref() {
             Some(auds) if !auds.is_empty() => auds.clone(),
@@ -2258,7 +2258,7 @@ fn resolve_bound_object_ref(
                     bound.name
                 )));
             }
-            bound.uid = rec.uid.clone();
+            bound.uid.clone_from(&rec.uid);
             params.pod = Some(ObjectRef::new(bound.name.clone(), rec.uid));
 
             if let Some(node_name) = rec.node_name.as_deref().filter(|s| !s.is_empty()) {
@@ -2287,7 +2287,7 @@ fn resolve_bound_object_ref(
                 now_unix,
                 deletion_grace_secs,
             )?;
-            bound.uid = rec.uid.clone();
+            bound.uid.clone_from(&rec.uid);
             params.secret = Some(ObjectRef::new(bound.name.clone(), rec.uid));
             Ok(())
         }
@@ -2301,7 +2301,7 @@ fn resolve_bound_object_ref(
                 now_unix,
                 deletion_grace_secs,
             )?;
-            bound.uid = rec.uid.clone();
+            bound.uid.clone_from(&rec.uid);
             params.node = Some(NodeRef::new(bound.name.clone(), Some(rec.uid)));
             Ok(())
         }

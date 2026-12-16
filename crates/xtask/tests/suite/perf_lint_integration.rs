@@ -7,7 +7,7 @@
 //! from `Cargo.toml`, and optional `--asm` / `--llvm-lines` / `--type-sizes` parsers.
 
 #![forbid(unsafe_code)]
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -876,13 +876,19 @@ fn rule_missing_size_assert() {
         PerfRuleId::MissingSizeAssert
     ));
 
-    // Negative: unit struct, private struct, or cold crate
-    assert!(!has_rule(
-        &lint("pub struct Marker;\n", &hot_crate()),
+    // Positive: private and pub(crate) hot-state structs also require guards.
+    assert!(has_rule(
+        &lint("struct Private { x: u64 }\n", &hot_crate()),
         PerfRuleId::MissingSizeAssert
     ));
+    assert!(has_rule(
+        &lint("pub(crate) struct CrateState { x: u64 }\n", &hot_crate()),
+        PerfRuleId::MissingSizeAssert
+    ));
+
+    // Negative: unit struct or cold crate
     assert!(!has_rule(
-        &lint("struct Private { x: u64 }\n", &hot_crate()),
+        &lint("pub struct Marker;\n", &hot_crate()),
         PerfRuleId::MissingSizeAssert
     ));
     assert!(!has_rule(
@@ -1375,19 +1381,31 @@ fn bad_in_ext_test() {
     );
 
     let default_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
-        .args(["perf-lint", "--root"])
+        .args(["perf-lint", "--no-ratchet", "--root"])
         .arg(&ws_warn.root)
         .output()
-        .expect("run perf-lint default");
+        .expect("run perf-lint --no-ratchet");
     assert!(
         default_out.status.success(),
-        "WARN-only workspace must exit 0 by default: {}",
+        "WARN-only workspace must exit 0 with --no-ratchet: {}",
         String::from_utf8_lossy(&default_out.stderr)
     );
     let stdout = String::from_utf8_lossy(&default_out.stdout);
     assert!(stdout.contains("missed-int-niche"));
     assert!(stdout.contains("missing-size-assert"));
     assert!(stdout.contains("0 error(s)"));
+
+    // With default ratchet enabled, hot-crate WARNs above baseline (0) MUST fail.
+    let ratcheted_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["perf-lint", "--root"])
+        .arg(&ws_warn.root)
+        .output()
+        .expect("run perf-lint ratcheted");
+    assert!(
+        !ratcheted_out.status.success(),
+        "hot-crate WARNs above baseline MUST fail under default ratchet"
+    );
+    assert!(String::from_utf8_lossy(&ratcheted_out.stderr).contains("HOT-CRATE RATCHET"));
 
     let strict_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
         .args(["perf-lint", "--strict", "--root"])
@@ -1483,6 +1501,7 @@ opt-level = 3
 
     let rep_missing = perf_lint::run_perf_lint(&PerfLintOptions {
         root: ws_missing.root.clone(),
+        ratchet: false,
         ..Default::default()
     })
     .expect("run perf-lint missing contracts");
@@ -1605,8 +1624,9 @@ fn rule_ban_unbounded_channels() {
     let metrics_cargo = fs::read_to_string(root.join("crates/rk-metrics/Cargo.toml"))
         .expect("read crates/rk-metrics/Cargo.toml");
     assert!(
-        metrics_cargo.contains("disallowed_methods = \"deny\""),
-        "crates/rk-metrics/Cargo.toml must mirror `disallowed_methods = \"deny\"`"
+        metrics_cargo.contains("disallowed_methods = \"deny\"")
+            || xtask::dep_lint::inherits_workspace_lints(&metrics_cargo),
+        "crates/rk-metrics/Cargo.toml must inherit `[workspace.lints]` or mirror `disallowed_methods = \"deny\"`"
     );
 
     // End-to-end check with clippy-driver when available: positive trigger, negative

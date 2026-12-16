@@ -278,7 +278,7 @@ fn a_fifo_named_like_a_checkpoint_never_blocks_a_checkpoint_only_save() {
     .unwrap();
     let out = root.join("out.rksnap");
     let (tx, rx) = mpsc::sync_channel(1);
-    let (s2, o2) = (src.clone(), out.clone());
+    let (s2, o2) = (src, out.clone());
     thread::spawn(move || {
         drop(tx.send(save_checkpoint_only(
             &s2,
@@ -395,7 +395,7 @@ fn an_allocated_empty_wal_segment_never_skips_the_checkpoint_preflight() {
     assert_eq!(fs::read(&seg).unwrap(), allocated, "segment untouched");
     assert_eq!(wal_entries(&d), 1);
 
-    let mut bad = before.clone();
+    let mut bad = before;
     let at = bad.len() - 10;
     bad[at] ^= 0x01;
     fs::write(ckpt(&d), &bad).unwrap();

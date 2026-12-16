@@ -341,7 +341,7 @@ fn p1_2_torn_first_ha_group_commit_is_never_a_legacy_wal() {
     {
         let before_images = disk.store().images().to_vec();
         let before_writes = disk.store().writes();
-        let mut solo = cfg.clone();
+        let mut solo = cfg;
         solo.initial_voters = vec![1];
         let e = Replica::open(solo, disk.clone(), &mut ck).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::InvalidConfig);

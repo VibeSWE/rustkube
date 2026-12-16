@@ -610,7 +610,7 @@ fn unkeyable_and_conflicting_api_services_are_mandatory_rejects() {
     for (name, doc) in [
         ("namespaced", namespaced.clone()),
         ("nameless", nameless.clone()),
-        ("versionless", versionless.clone()),
+        ("versionless", versionless),
         ("list-namespaced", generic(&namespaced)),
         ("list-nameless", generic(&nameless)),
     ] {

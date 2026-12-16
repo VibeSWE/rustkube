@@ -2112,7 +2112,7 @@ async fn pump(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod bookmark_schedule_tests {
     use super::{PRE_DEADLINE_BOOKMARK_LEAD, next_bookmark_time, watch_deadline};
     use std::time::Duration;

@@ -414,7 +414,10 @@ cbc = { version = "=0.1.2", features = ["alloc", "block-padding", "zeroize"] }
 crypto_secretbox = { version = "=0.1.1", default-features = false, features = ["alloc", "salsa20"] }
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
+# Denied workspace-wide; `cargo xtask dep-lint` enforces `UNSAFE_CODE_SRC_ALLOWLIST` so
+# production `src/` cannot add `#[allow(unsafe_code)]` outside allowlisted FFI/syscall crates
+# while `tests/alloc.rs` (`CountingAlloc`) inherits `[lints] workspace = true` cleanly.
+unsafe_code = "deny"
 unused_must_use = "deny"
 rust_2018_idioms = { level = "warn", priority = -1 }
 unreachable_pub = "warn"
@@ -423,6 +426,7 @@ unreachable_pub = "warn"
 # Track 10: futures are polled inline on 2–4 Tokio workers with 512 KiB stacks.
 large_futures = "deny"
 large_stack_arrays = "deny"
+large_stack_frames = "deny"
 result_large_err = "warn"
 dbg_macro = "deny"
 todo = "deny"
@@ -446,12 +450,15 @@ needless_range_loop = "deny"
 manual_memcpy = "deny"
 manual_slice_fill = "deny"
 implicit_clone = "deny"
+redundant_clone = "deny"
+assigning_clones = "warn"
 string_add = "deny"
 vec_init_then_push = "deny"
 
 # Correctness, concurrency & panic-safety (`panic = "abort"`).
 disallowed_methods = "deny"
 unwrap_used = "deny"
+expect_used = "deny"
 panic = "deny"
 unimplemented = "deny"
 unreachable = "warn"

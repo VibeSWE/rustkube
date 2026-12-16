@@ -62,7 +62,7 @@ fn pod_on_node(ns: &str, name: &str, node_name: &str, tol_secs: Option<i64>) -> 
         },
         ..Pod::default()
     };
-    p.spec.node_name = node_name.to_owned();
+    node_name.clone_into(&mut p.spec.node_name);
     if let Some(s) = tol_secs {
         p.spec.tolerations = vec![
             Toleration {

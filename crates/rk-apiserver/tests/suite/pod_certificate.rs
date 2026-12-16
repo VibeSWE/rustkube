@@ -331,7 +331,7 @@ fn pod_certificate_request_status_needs_sign_and_a_matching_leaf() {
         );
     }
     // Denying is a decision too.
-    let mut denied = pcr.clone();
+    let mut denied = pcr;
     denied["status"] = json!({"conditions": [{"type": "Denied", "status": "True",
         "reason": "Nope", "message": "no", "lastTransitionTime": rfc3339(1_800_000_000)}]});
     assert_eq!(
@@ -364,7 +364,7 @@ fn pod_certificate_request_status_needs_sign_and_a_matching_leaf() {
     let (c, err) = req(&a, Method::Put, &status_path("wrong-key"), &wrong);
     assert_eq!(c, 422, "{err}");
     assert!(err.to_string().contains("stubPKCS10Request"), "{err}");
-    let mut ca_as_leaf = pcr.clone();
+    let mut ca_as_leaf = pcr;
     ca_as_leaf["status"]["certificateChain"] = json!(ca.cert_pem());
     assert_eq!(
         req(&a, Method::Put, &status_path("wrong-key"), &ca_as_leaf).0,
@@ -446,7 +446,7 @@ fn pod_certificate_request_status_needs_sign_and_a_matching_leaf() {
 
     // A denied request can never be issued afterwards.
     let (pcr, key) = new_pcr(&a, "denied", Some(7200));
-    let mut deny = pcr.clone();
+    let mut deny = pcr;
     deny["status"] = json!({"conditions": [{"type": "Denied", "status": "True",
         "reason": "Nope", "message": "no", "lastTransitionTime": rfc3339(1_800_000_000)}]});
     let (c, denied) = req(&a, Method::Put, &status_path("denied"), &deny);
@@ -544,7 +544,7 @@ fn cluster_trust_bundle_publication_requires_attest_on_the_signer() {
     // (finalizers, annotations) does not.
     let target = format!("{CTBS}/example.com:mtls:attester");
     let (_, live) = req(&a, Method::Get, &target, &Value::Null);
-    let mut relabel = live.clone();
+    let mut relabel = live;
     relabel["metadata"]["labels"] = json!({"app": "mtls"});
     let (c, err) = req_as(&a, "plain-updater", Method::Put, &target, &relabel);
     assert_eq!(c, 403, "{err}");
@@ -554,11 +554,11 @@ fn cluster_trust_bundle_publication_requires_attest_on_the_signer() {
     );
     let (c, relabelled) = req_as(&a, "attester", Method::Put, &target, &relabel);
     assert_eq!(c, 200, "{relabelled}");
-    let mut annotate = relabelled.clone();
+    let mut annotate = relabelled;
     annotate["metadata"]["annotations"] = json!({"note": "x"});
     let (c, relabelled) = req_as(&a, "plain-updater", Method::Put, &target, &annotate);
     assert_eq!(c, 200, "{relabelled}");
-    let mut swap = relabelled.clone();
+    let mut swap = relabelled;
     swap["spec"]["trustBundle"] = json!(other.cert_pem());
     let (c, err) = req_as(&a, "plain-updater", Method::Put, &target, &swap);
     assert_eq!(c, 403, "{err}");
@@ -605,7 +605,7 @@ fn cluster_trust_bundle_rejects_end_entity_certificates() {
         &ctb_body("ca-only", None, ca.cert_pem()),
     );
     assert_eq!(c, 201, "{created}");
-    let mut swap = created.clone();
+    let mut swap = created;
     swap["spec"]["trustBundle"] = json!(leaf.cert_pem);
     let (c, err) = req(&a, Method::Put, &format!("{CTBS}/ca-only"), &swap);
     assert_eq!(c, 422, "{err}");

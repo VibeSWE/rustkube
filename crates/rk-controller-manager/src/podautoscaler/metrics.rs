@@ -702,7 +702,7 @@ impl MetricsClient for RestMetricsClient {
             };
             // `schema.GroupResource.String()`.
             let resource = if group.is_empty() {
-                info.gvr.resource.clone()
+                info.gvr.resource
             } else {
                 format!("{}.{group}", info.gvr.resource)
             };

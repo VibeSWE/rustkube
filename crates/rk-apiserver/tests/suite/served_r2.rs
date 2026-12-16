@@ -634,7 +634,7 @@ fn f9_job_template_drops_disabled_fields_and_checks_security_and_scheduling() {
 
     // Unrelated update preserving unchanged stored scheduling data succeeds
     // even while WorkloadWithJob is disabled (upstream zz_generated.validations.go:515).
-    let mut unrelated = seeded.clone();
+    let mut unrelated = seeded;
     unrelated["metadata"]["labels"] = json!({"keep-sched": "yes"});
     let preserved = ok(&a2, Method::Put, &format!("{JOBS}/sched-job"), unrelated);
     assert_eq!(

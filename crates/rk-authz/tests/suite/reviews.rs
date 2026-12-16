@@ -366,10 +366,7 @@ fn privileged_group_is_first_in_chain_and_reasons_are_named() {
     // Upstream layout: the privileged group wins before a later Deny.
     let chain = AuthorizerChain::with_privileged_group(vec![
         ("deny".to_owned(), Arc::new(Deny) as Arc<dyn Authorizer>),
-        (
-            "rbac".to_owned(),
-            Arc::new(snap.clone()) as Arc<dyn Authorizer>,
-        ),
+        ("rbac".to_owned(), Arc::new(snap) as Arc<dyn Authorizer>),
     ])
     .unwrap();
     assert_eq!(chain.decide_request(&req), Decision::Allow);

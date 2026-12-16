@@ -9,6 +9,7 @@
 //! 3. Reconcile-path allocation probes, counted per thread by a `CountingAlloc`
 //!    global allocator (the only `unsafe` in this binary).
 
+#![allow(clippy::expect_used)]
 #![deny(unsafe_code)]
 #![allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 
@@ -3667,9 +3668,11 @@ fn golden_mutate(step: usize, services: &mut Vec<Service>, slices: &mut Vec<Endp
         }
         4 => {
             fixture_slice(slices, "dual-lb-v4").endpoints = Some(dual_lb_v4_endpoints(step));
-            fixture_service(services, "np-svc-01")
-                .spec
-                .external_traffic_policy = "Cluster".to_owned();
+            "Cluster".clone_into(
+                &mut fixture_service(services, "np-svc-01")
+                    .spec
+                    .external_traffic_policy,
+            );
             fixture_slice(slices, "kube-dns-v6")
                 .endpoints
                 .get_or_insert_with(Vec::new)
@@ -3787,9 +3790,9 @@ mod netpol_controller {
             metadata: meta("x", name, &[("pod", name)]),
             ..Pod::default()
         };
-        p.spec.node_name = node.to_owned();
-        p.status.phase = "Running".to_owned();
-        p.status.pod_ip = ip.to_owned();
+        node.clone_into(&mut p.spec.node_name);
+        "Running".clone_into(&mut p.status.phase);
+        ip.clone_into(&mut p.status.pod_ip);
         p.status.pod_ips = vec![PodIP { ip: ip.to_owned() }];
         PodResource(p)
     }

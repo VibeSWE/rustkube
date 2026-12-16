@@ -2,7 +2,7 @@
 //! scale) that [`super::udp_r9`]'s scenarios leave out so that they
 //! also compile against an earlier cleanup design.
 
-#![allow(clippy::panic, clippy::unwrap_used)]
+#![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
 use rk_proxy_nft::UdpStaleFilter;
 

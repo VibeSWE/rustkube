@@ -331,8 +331,8 @@ fn push_env(out: &mut Vec<(String, String)>, k: String, v: String) {
 #[must_use]
 pub fn kubernetes_service_env(host: &str, port: u16) -> Vec<(String, String)> {
     let mut svc = v1::Service::default();
-    svc.metadata.name = "kubernetes".to_owned();
-    svc.spec.cluster_ip = host.to_owned();
+    "kubernetes".clone_into(&mut svc.metadata.name);
+    host.clone_into(&mut svc.spec.cluster_ip);
     svc.spec.ports = vec![v1::ServicePort {
         name: "https".to_owned(),
         port: i32::from(port),
@@ -2030,7 +2030,7 @@ mod tests {
         assert!(s.unmasked_proc_mount);
 
         assert!(!has_privileged_container(&pod));
-        pod.spec.containers = Some(vec![c.clone()]);
+        pod.spec.containers = Some(vec![c]);
         assert!(!has_privileged_container(&pod));
         let privileged = Some(Box::new(v1::SecurityContext {
             privileged: Some(true),
@@ -2186,7 +2186,7 @@ mod tests {
         assert_eq!(strict.groups, vec![60000]);
 
         // A named image USER resolves through passwd.
-        let mut named = image.clone();
+        let mut named = image;
         named.user = "user-defined-in-image".to_owned();
         let np = v1::Pod::default();
         let resolved = security_config(&np, &c, &named).expect("named user");
@@ -2218,7 +2218,7 @@ mod tests {
             ..v1::Container::default()
         };
         let mut img = image_with_user("nginx");
-        img.layers = vec![top.clone(), base.clone()];
+        img.layers = vec![top.clone(), base];
         let s = security_config(&pod, &c, &img).expect("nginx resolved");
         assert_eq!((s.uid, s.gid), (101, 101));
 
@@ -2389,7 +2389,7 @@ mod tests {
             e.detail()
         );
         // Explicit runAsUser wins over the image, and 0 is refused.
-        let mut c2 = c.clone();
+        let mut c2 = c;
         c2.security_context = Some(Box::new(v1::SecurityContext {
             run_as_user: Some(0),
             ..v1::SecurityContext::default()
@@ -2663,7 +2663,7 @@ mod tests {
                 .security_context
                 .as_deref_mut()
                 .unwrap()
-                .seccomp_profile = Some(Box::new(pod_profile.clone()));
+                .seccomp_profile = Some(Box::new(pod_profile));
             assert_eq!(
                 security_config(&pod, &explicit, &img)
                     .unwrap()
@@ -2672,7 +2672,7 @@ mod tests {
             );
 
             // Non-privileged sibling still inherits the pod profile.
-            let mut plain = regular.clone();
+            let mut plain = regular;
             plain.security_context = None;
             assert_ne!(
                 security_config(&pod, &plain, &img).unwrap().seccomp_profile,

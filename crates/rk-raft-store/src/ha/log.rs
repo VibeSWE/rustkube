@@ -409,7 +409,7 @@ mod tests {
     #[test]
     fn entry_codecs_roundtrip_and_reject_corruption() {
         let e = put(3, 9);
-        let back = HaEntry::from_raw(e.raw.clone()).unwrap();
+        let back = HaEntry::from_raw(e.raw).unwrap();
         assert_eq!((back.term, back.index), (3, 9));
         assert!(matches!(back.payload().unwrap(), HaPayload::Store(_)));
         let m = Membership::with_voters(&[1, 2, 5]);

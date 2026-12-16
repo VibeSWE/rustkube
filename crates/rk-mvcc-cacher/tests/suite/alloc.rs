@@ -10,7 +10,7 @@
 //! * Values are `'static` so cloning them into events never allocates; keys
 //!   are shared at commit.
 
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;

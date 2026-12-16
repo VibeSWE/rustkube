@@ -1291,8 +1291,8 @@ fn validate_resource_claim_names(
         if !pod_claim_names.contains(name) {
             let mut err = FieldError::not_found(&ip, name);
             if pod_claim_names.is_empty() {
-                err.detail =
-                    "must be one of the names in pod.spec.resourceClaims which is empty".to_owned();
+                "must be one of the names in pod.spec.resourceClaims which is empty"
+                    .clone_into(&mut err.detail);
             } else {
                 let list: Vec<&str> = pod_claim_names.iter().copied().collect();
                 err.detail = format!(

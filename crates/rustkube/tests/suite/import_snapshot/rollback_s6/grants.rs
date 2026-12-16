@@ -7,7 +7,7 @@ const LEAF: &str = "/registry/clusterroles/window-reader";
 fn roles() -> (ClusterRole, ClusterRole) {
     let mut stock = control_plane_rbac();
     let mut view = stock.cluster_roles.remove("view").unwrap();
-    view.metadata.uid = UID.to_owned();
+    UID.clone_into(&mut view.metadata.uid);
     let mut leaf = stock
         .cluster_roles
         .remove("system:aggregate-to-view")

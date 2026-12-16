@@ -126,7 +126,7 @@ async fn missing_or_exited(init: bool, lost: bool, real: bool) {
     } else {
         "app"
     };
-    p.spec.restart_policy = "OnFailure".to_owned();
+    "OnFailure".clone_into(&mut p.spec.restart_policy);
     let uid = h.create_pod(&p).metadata.uid;
     wait_until("original running", LIMIT, || running(&h, "job", name)).await;
     h.kubelet.shutdown().await;
@@ -212,9 +212,9 @@ async fn f340_r7_2_missing_init_finishes() {
 async fn fresh_init(succeeds: bool) {
     let mut h = on_store(&Arc::new(CheckpointDir::in_memory_fresh())).await;
     let mut p = pod("job", vec![container("app")]);
-    p.spec.restart_policy = "OnFailure".to_owned();
+    "OnFailure".clone_into(&mut p.spec.restart_policy);
     let mut setup = ruled("setup");
-    setup.image_pull_policy = "Always".to_owned();
+    "Always".clone_into(&mut setup.image_pull_policy);
     let image = setup.image.clone();
     p.spec.init_containers = vec![setup];
     let uid = h.create_pod(&p).metadata.uid;
@@ -317,7 +317,7 @@ pub(super) async fn owed_init() -> (Harness, String, Arc<CheckpointDir>, &'stati
     setup.restart_policy = Some("Never".to_owned());
     let mut p = pod("web", vec![container("app")]);
     p.spec.init_containers = vec![setup];
-    p.spec.restart_policy = "OnFailure".to_owned();
+    "OnFailure".clone_into(&mut p.spec.restart_policy);
     p.spec.termination_grace_period_seconds = Some(1);
     let uid = h.create_pod(&p).metadata.uid;
     wait_until("init published", LIMIT, || running(&h, "web", "init")).await;

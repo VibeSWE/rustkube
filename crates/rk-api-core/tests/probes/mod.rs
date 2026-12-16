@@ -258,10 +258,10 @@ fn toleration_cases() -> Vec<(Vec<Toleration>, Vec<Toleration>)> {
         let mut changed = d.clone();
         if let Some(t) = changed.first_mut() {
             match field {
-                "key" => t.key = v.to_owned(),
-                "operator" => t.operator = v.to_owned(),
-                "value" => t.value = v.to_owned(),
-                _ => t.effect = v.to_owned(),
+                "key" => v.clone_into(&mut t.key),
+                "operator" => v.clone_into(&mut t.operator),
+                "value" => v.clone_into(&mut t.value),
+                _ => v.clone_into(&mut t.effect),
             }
         }
         cases.push((changed, d.clone()));

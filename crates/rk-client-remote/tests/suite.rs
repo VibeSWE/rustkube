@@ -8,6 +8,7 @@
     clippy::too_many_lines,
     clippy::cognitive_complexity,
     clippy::unwrap_used,
+    clippy::expect_used,
     clippy::panic,
     clippy::unreachable
 )]
@@ -543,7 +544,7 @@ async fn run_crud_and_subresources_suite(wire_pref: WirePreference) {
                 let body_fmt = ContentFormat::from_content_type(ct).unwrap();
                 let mut pod: Pod =
                     decode_kube_message(&EncodedBody::new(body_fmt, req.body)).unwrap();
-                pod.metadata.resource_version = "10".to_owned();
+                "10".clone_into(&mut pod.metadata.resource_version);
                 respond_msg(StatusCode::CREATED, fmt, &pod)
             }
             (Method::GET, "/api/v1/namespaces/default/pods/web-0") => {
@@ -581,7 +582,7 @@ async fn run_crud_and_subresources_suite(wire_pref: WirePreference) {
                 let body_fmt = ContentFormat::from_content_type(ct).unwrap();
                 let mut pod: Pod =
                     decode_kube_message(&EncodedBody::new(body_fmt, req.body)).unwrap();
-                pod.metadata.resource_version = "13".to_owned();
+                "13".clone_into(&mut pod.metadata.resource_version);
                 respond_msg(StatusCode::OK, fmt, &pod)
             }
             (Method::PATCH, "/api/v1/namespaces/default/pods/web-0") => {
@@ -600,13 +601,13 @@ async fn run_crud_and_subresources_suite(wire_pref: WirePreference) {
             (Method::POST, "/api/v1/namespaces/default/pods/web-0/binding") => {
                 let mut status = Status::ok();
                 status.code = 201;
-                status.message = "bound".to_owned();
+                "bound".clone_into(&mut status.message);
                 respond_status(StatusCode::CREATED, fmt, &status, None)
             }
             (Method::POST, "/api/v1/namespaces/default/pods/web-0/eviction") => {
                 let mut status = Status::ok();
                 status.code = 201;
-                status.message = "evicted".to_owned();
+                "evicted".clone_into(&mut status.message);
                 respond_status(StatusCode::CREATED, fmt, &status, None)
             }
             (Method::GET | Method::PUT, "/apis/apps/v1/namespaces/prod/deployments/api/scale") => {
@@ -614,8 +615,8 @@ async fn run_crud_and_subresources_suite(wire_pref: WirePreference) {
                     type_meta: TypeMeta::new("autoscaling/v1", "Scale"),
                     ..Scale::default()
                 };
-                scale.metadata.name = "api".to_owned();
-                scale.metadata.namespace = "prod".to_owned();
+                "api".clone_into(&mut scale.metadata.name);
+                "prod".clone_into(&mut scale.metadata.namespace);
                 scale.spec.replicas = 5;
                 scale.status.replicas = 5;
                 respond_msg(StatusCode::OK, fmt, &scale)
@@ -625,13 +626,13 @@ async fn run_crud_and_subresources_suite(wire_pref: WirePreference) {
                     type_meta: TypeMeta::new("authentication.k8s.io/v1", "TokenRequest"),
                     ..TokenRequest::default()
                 };
-                tr.status.token = "bound-jwt-token".to_owned();
+                "bound-jwt-token".clone_into(&mut tr.status.token);
                 respond_msg(StatusCode::CREATED, fmt, &tr)
             }
             (Method::DELETE, "/api/v1/namespaces/default/pods/web-0") => {
                 let mut status = Status::ok();
                 status.code = 200;
-                status.message = "deleted".to_owned();
+                "deleted".clone_into(&mut status.message);
                 respond_status(StatusCode::OK, fmt, &status, None)
             }
             (Method::DELETE, "/api/v1/namespaces/default/pods/terminating-0") => {
@@ -3952,7 +3953,7 @@ async fn run_metadata_list_and_watch_test(wire_pref: WirePreference) {
             tokio::spawn(async move {
                 let mut stream_bytes = Vec::new();
                 let mut p1 = make_pod("default", "meta-pod-1", "Running", "200");
-                p1.metadata.uid = "uid-meta-1".to_owned();
+                "uid-meta-1".clone_into(&mut p1.metadata.uid);
                 let mut bm_end = Pod {
                     type_meta: Pod::type_meta(),
                     metadata: ObjectMeta {
@@ -3966,7 +3967,7 @@ async fn run_metadata_list_and_watch_test(wire_pref: WirePreference) {
                     ..Pod::default()
                 };
                 let mut p1_mod = p1.clone();
-                p1_mod.metadata.resource_version = "201".to_owned();
+                "201".clone_into(&mut p1_mod.metadata.resource_version);
                 let mut bm_prog = Pod {
                     type_meta: Pod::type_meta(),
                     metadata: ObjectMeta {
@@ -4035,9 +4036,9 @@ async fn run_metadata_list_and_watch_test(wire_pref: WirePreference) {
 
         assert_eq!(accept, expected_list_accept);
         let mut p1 = make_pod("default", "meta-pod-1", "Running", "200");
-        p1.metadata.uid = "uid-meta-1".to_owned();
+        "uid-meta-1".clone_into(&mut p1.metadata.uid);
         let mut p2 = make_pod("default", "meta-pod-2", "Pending", "201");
-        p2.metadata.uid = "uid-meta-2".to_owned();
+        "uid-meta-2".clone_into(&mut p2.metadata.uid);
         let list = PodList {
             type_meta: TypeMeta::new("v1", "PodList"),
             metadata: ListMeta {

@@ -151,7 +151,7 @@ async fn recover(lost: bool) {
     cfg.checkpoints = Some(Arc::clone(&store));
     let images = Arc::new(FakeImages::default());
     let mut image = FakeImages::image_ref(BUSYBOX_TAG);
-    image.image_id = BUSYBOX_ID.to_owned();
+    BUSYBOX_ID.clone_into(&mut image.image_id);
     images.preload_ref(image);
     let dir = logs.path().join("volume");
     let mut runtime_cfg = runtime_config(logs.path());
@@ -171,9 +171,9 @@ async fn recover(lost: bool) {
     let first = Kubelet::new(deps.clone(), cfg.clone()).expect("kubelet");
     first.start().await.expect("start");
     let mut pod = v1::Pod::default();
-    pod.metadata.name = "web".to_owned();
-    pod.metadata.namespace = "default".to_owned();
-    pod.spec.node_name = "node-1".to_owned();
+    "web".clone_into(&mut pod.metadata.name);
+    "default".clone_into(&mut pod.metadata.namespace);
+    "node-1".clone_into(&mut pod.spec.node_name);
     pod.spec.containers = Some(vec![v1::Container {
         name: "app".to_owned(),
         image: BUSYBOX_TAG.to_owned(),

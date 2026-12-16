@@ -2135,7 +2135,7 @@ mod tests {
         // retry loop; its (empty, hence removable) leaf is never touched.
         let live_leaf = cg.join("ctr-new");
         std::fs::create_dir_all(&live_leaf).unwrap();
-        rt.busy_pods.insert(pod.clone(), cg.clone());
+        rt.busy_pods.insert(pod.clone(), cg);
         rt.last_busy_retry = std::time::Instant::now()
             .checked_sub(crate::rt::BUSY_RETRY)
             .unwrap();
@@ -2854,8 +2854,7 @@ mod tests {
         // background retry until the teardown completes; entries for a
         // sandbox that is gone (or not stopped) are dropped untouched.
         let gone = PodUid::new("gone").unwrap();
-        rt.stop_retry_pods
-            .extend([sp.clone(), gone.clone(), plain.clone()]);
+        rt.stop_retry_pods.extend([sp.clone(), gone, plain]);
         rt.retry_stopped_sandboxes();
         assert_eq!(rt.stop_retry_pods.iter().collect::<Vec<_>>(), [&sp]);
         std::fs::remove_file(leaf.join("cgroup.procs")).unwrap();

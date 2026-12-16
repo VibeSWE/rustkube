@@ -111,7 +111,7 @@ fn device_plan_creates_adopts_recreates_and_refuses() {
     // The node's address moved: recreate.
     let moved = vxlan_link("rk.vxlan", 7, 1, 8472, "192.0.2.9", mac);
     assert_eq!(plan_device(&want, &[moved]), DevicePlan::Recreate(7));
-    let mut mtu = ours.clone();
+    let mut mtu = ours;
     mtu.mtu = Some(1500);
     assert_eq!(plan_device(&want, &[mtu]), DevicePlan::Recreate(7));
     // K3s Flannel holds VNI 1 / 8472.

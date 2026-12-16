@@ -1752,7 +1752,7 @@ impl DependencyGraph {
             node.api_version = api_version_arc;
             node.kind = kind_arc;
             node.namespace = namespace_arc;
-            node.name = name.to_owned();
+            name.clone_into(&mut node.name);
         }
         let dependents: Vec<Arc<str>> = node.dependents.iter().cloned().collect();
         let mut verify = Vec::new();
@@ -5454,7 +5454,7 @@ mod tests {
         assert!(!state.monitors_synced());
         let held = state.graph.lock().unwrap_or_else(PoisonError::into_inner);
         let s2 = state.clone();
-        let r2 = repaired.clone();
+        let r2 = repaired;
         let t = std::thread::spawn(move || {
             s2.observe_typed("v1", "ConfigMap", &r2, Some(&blank), false);
         });
@@ -5553,7 +5553,7 @@ mod tests {
         assert!(!identity_verified(&m, "other", "ns"));
         assert!(!identity_verified(&m, "u", "other"));
         assert!(!identity_verified(&m, "u", ""));
-        let mut blank = m.clone();
+        let mut blank = m;
         blank.uid.clear();
         assert!(!identity_verified(&blank, "u", "ns"));
     }

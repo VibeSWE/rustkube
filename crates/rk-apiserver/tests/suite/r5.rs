@@ -139,7 +139,7 @@ fn cancelled_update_with_queued_batch_never_steals_a_reused_port() {
     let a = ApiPipeline::new(store.clone());
     let (c, s) = req(&a, Method::Post, SVCS, node_port("s", 30000));
     assert_eq!(c, 201, "{s}");
-    let mut upd = s.clone();
+    let mut upd = s;
     upd["spec"]["ports"][0]["nodePort"] = json!(30100);
     store.inject(svc_prefix(), Fault::Queue);
     poll_once_then_drop(&a, Method::Put, &format!("{SVCS}/s"), &upd);
@@ -439,7 +439,7 @@ fn unconditional_update_racing_recreate_reserves_under_the_new_uid() {
         let (c, o) = req(&side, Method::Post, SVCS, s);
         assert_eq!(c, 201, "{o}");
     });
-    let mut put = first.clone();
+    let mut put = first;
     let meta = put["metadata"].as_object_mut().unwrap();
     meta.remove("resourceVersion");
     meta.remove("uid");

@@ -2,7 +2,7 @@
 //! production watcher/clients and in-process mock `node-driver-registrar` /
 //! CSI driver servers.
 
-#![allow(clippy::unwrap_used, clippy::panic)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

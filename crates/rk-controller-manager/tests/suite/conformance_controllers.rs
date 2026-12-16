@@ -71,7 +71,7 @@ fn ready_pod_with_ports(
     ports: &[(&str, i32)],
 ) -> Pod {
     let mut p = make_pod(ns, name, lbls);
-    p.spec.node_name = "node-1".to_owned();
+    "node-1".clone_into(&mut p.spec.node_name);
     p.spec.containers = Some(vec![Container {
         name: "c".to_owned(),
         image: "nginx:1.27".to_owned(),
@@ -86,7 +86,7 @@ fn ready_pod_with_ports(
             .collect(),
         ..Container::default()
     }]);
-    p.status.pod_ip = ip.to_owned();
+    ip.clone_into(&mut p.status.pod_ip);
     if ready {
         p.status.conditions = vec![PodCondition {
             type_: "Ready".to_owned(),

@@ -158,7 +158,7 @@ fn validate_node_taints(taints: &[Taint], path: &FieldPath) -> ErrorList {
         errs.append(validate_taint_effect(&t.effect, false, &ip.child("effect")));
         if !seen.insert((t.effect.as_str(), t.key.as_str())) {
             let mut dup = FieldError::duplicate(&ip, taint_go_syntax(t));
-            dup.detail = "taints must be unique by key and effect pair".to_owned();
+            "taints must be unique by key and effect pair".clone_into(&mut dup.detail);
             errs.push(dup);
         }
     }

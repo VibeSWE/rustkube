@@ -24,7 +24,7 @@
 //! deterministic (fixed seed unless `PROPTEST_RNG_SEED` is set, no regression files);
 //! `PROPTEST_CASES` scales every suite.
 
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -1134,7 +1134,7 @@ mod proptest_config {
             let Some(arr) = doc.get("cniVersions").and_then(Value::as_array).cloned() else {
                 return Ok(());
             };
-            let mut shuffled = arr.clone();
+            let mut shuffled = arr;
             // Deterministic permutation driven by `seed`.
             let n = shuffled.len();
             for i in (1..n).rev() {
@@ -1201,7 +1201,7 @@ mod proptest_config {
                     }
                 }
                 let att = valid.as_ref().map(|v| serde_json::to_value(v).unwrap());
-                prop_assert_eq!(out.get("cni.dev/valid-attachments").cloned(), att.clone());
+                prop_assert_eq!(&out.get("cni.dev/valid-attachments").cloned(), &att);
                 prop_assert_eq!(out.get("cni.dev/attachments").cloned(), att);
             }
         }
@@ -1374,7 +1374,7 @@ mod proptest_journal {
             all.push((x.clone(), format!("{y}{z}"), String::new()));
             all.push((x.clone(), y.clone(), z.clone()));
             all.push((format!("{x}-{y}"), z.clone(), String::new()));
-            all.push((x.clone(), format!("{y}-{z}"), String::new()));
+            all.push((x, format!("{y}-{z}"), String::new()));
             let mut seen: BTreeMap<String, (String, String, String)> = BTreeMap::new();
             for t in &all {
                 let (n, c, i) = (t.0.as_str(), t.1.as_str(), t.2.as_str());
@@ -1418,8 +1418,8 @@ mod proptest_journal {
             e.result = result.clone();
             let ser = serde_json::to_vec(&e).unwrap();
             prop_assert_eq!(serde_json::from_slice::<JournalEntry>(&ser).ok(), Some(e.clone()));
-            prop_assert_eq!(e.to_attachment(), att.clone());
-            prop_assert_eq!(e.merge_with_caller(&att), att.clone());
+            prop_assert_eq!(&e.to_attachment(), &att);
+            prop_assert_eq!(&e.merge_with_caller(&att), &att);
             let d = JournalEntry::new_deleting(&cfg, &att, result);
             prop_assert_eq!(d.state, JournalState::Deleting);
             prop_assert_eq!(d.completed_plugins, cfg.plugins.len());

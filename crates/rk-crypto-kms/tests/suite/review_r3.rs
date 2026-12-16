@@ -287,7 +287,7 @@ fn writer_dropped_before_submission_releases_immediately() {
         Hold::PlainWrite,
         secrets(vec![aead("old", AeadAlgorithm::Aes256Gcm, 1)]),
     );
-    drop(store.txn(TxnRequest::create(k.clone(), secret_value("never", 1))));
+    drop(store.txn(TxnRequest::create(k, secret_value("never", 1))));
     assert_eq!(store.writes_in_flight(), 0);
     let report = block_on(store.rotate_prefix(b"/registry/secrets/", 10)).unwrap();
     assert_eq!(report.scanned, 0);
@@ -466,12 +466,12 @@ fn rotation_refreshes_before_opening_an_epoch_and_fails_on_exhaustion() {
         let (store, gate) = gated(&paused, Hold::PlainWrite, cfg_of());
         let store = Arc::new(store);
         let mut cx = noop_cx();
-        let mut writer = pin!(store.txn(TxnRequest::create(paused.clone(), secret_value("p", 1))));
+        let mut writer = pin!(store.txn(TxnRequest::create(paused, secret_value("p", 1))));
         assert!(writer.as_mut().poll(&mut cx).is_pending());
 
         // From now on `churn` Status calls each race a concurrent `set_config`.
         let weak: Weak<EncryptedKvStore<GatedStore>> = Arc::downgrade(&store);
-        let next_cfg = cfg_of.clone();
+        let next_cfg = cfg_of;
         *hook.hook.lock().unwrap() = Some(Box::new(move || {
             if let Some(s) = weak.upgrade() {
                 s.set_config(next_cfg());
@@ -707,7 +707,7 @@ fn concurrent_kms_callers_time_out_within_one_deadline() {
 
     // Stalled Status on the write path (single-flight).
     let t = MockTransport::new();
-    let store = client_store(&t, opts.clone());
+    let store = client_store(&t, opts);
     *t.stall.lock().unwrap() = Some(KmsMethod::Status);
     let s = Arc::clone(&store);
     let rs = three_at_once(move |i| {
@@ -832,7 +832,7 @@ fn encrypt_protocol_or_key_id_failure_invalidates_cached_status() {
 
     // Plugin fixed: the next write re-polls Status before trusting it again.
     *tr.encrypt_override.lock().unwrap() = None;
-    committed(block_on(store.txn(TxnRequest::put(k.clone(), secret_value("s", 1)))).unwrap());
+    committed(block_on(store.txn(TxnRequest::put(k, secret_value("s", 1)))).unwrap());
     assert_eq!(
         t.stats().status_polls,
         2,

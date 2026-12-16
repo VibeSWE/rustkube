@@ -489,7 +489,7 @@ fn node_info(cfg: &KubeletConfig) -> v1::NodeSystemInfo {
 pub fn build_node(cfg: &KubeletConfig, health: HealthSnapshot, now: SystemTime) -> v1::Node {
     let (cap, alloc) = node_resources(cfg);
     let mut node = v1::Node::default();
-    node.metadata.name = cfg.node_name.clone();
+    node.metadata.name.clone_from(&cfg.node_name);
     node.metadata.labels = Some(node_labels(cfg));
     node.spec.taints = cfg
         .taints
@@ -1194,32 +1194,29 @@ impl NodeStatusReporter {
         let mut last_err = None;
         for attempt in 0..5 {
             let optimistic = allow_cached && attempt == 0 && self.last.is_some();
-            let (prior_rv, existing_conditions, stored_volumes) = if optimistic {
-                let last = self
-                    .last
-                    .as_ref()
-                    .expect("optimistic attempt has a cached last status");
-                (
-                    last.resource_version.clone(),
-                    last.status.conditions.clone(),
-                    last.status.volumes_in_use.clone(),
-                )
-            } else {
-                let node: NodeObj = client
-                    .get_typed(
-                        ctx,
-                        NamespaceScope::Cluster,
-                        &cfg.node_name,
-                        &GetOptions::default(),
+            let (prior_rv, existing_conditions, stored_volumes) =
+                if let Some(last) = self.last.as_ref().filter(|_| optimistic) {
+                    (
+                        last.resource_version.clone(),
+                        last.status.conditions.clone(),
+                        last.status.volumes_in_use.clone(),
                     )
-                    .await
-                    .map_err(|e| Error::api("get node", e))?;
-                (
-                    node.0.metadata.resource_version,
-                    node.0.status.conditions,
-                    node.0.status.volumes_in_use,
-                )
-            };
+                } else {
+                    let node: NodeObj = client
+                        .get_typed(
+                            ctx,
+                            NamespaceScope::Cluster,
+                            &cfg.node_name,
+                            &GetOptions::default(),
+                        )
+                        .await
+                        .map_err(|e| Error::api("get node", e))?;
+                    (
+                        node.0.metadata.resource_version,
+                        node.0.status.conditions,
+                        node.0.status.volumes_in_use,
+                    )
+                };
             let in_use = merge_volumes_in_use(volumes_in_use, &stored_volumes, &retain);
             let inputs = LocalNodeInputs::capture(
                 cfg,

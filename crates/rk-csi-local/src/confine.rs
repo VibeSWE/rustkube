@@ -951,7 +951,7 @@ mod tests {
             TargetRootIdentity {
                 boot_id: Some("boot-b".into()),
                 subvol_uuid: None,
-                ..rec.clone()
+                ..rec
             },
         ];
         for live in rejected {

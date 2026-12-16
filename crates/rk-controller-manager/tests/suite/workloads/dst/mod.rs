@@ -245,7 +245,7 @@ impl Chaos {
 
     /// Kubelet: `Running` + `Ready=True` (since long ago, so `Available`).
     pub(super) async fn make_ready(&mut self, mut pod: Pod) -> bool {
-        pod.status.phase = "Running".to_owned();
+        "Running".clone_into(&mut pod.status.phase);
         pod.status.conditions = vec![ready_condition(
             true,
             rk_api_meta::Time::from_unix_seconds(1_000_000),
@@ -258,7 +258,7 @@ impl Chaos {
 
     /// Kubelet: `Running` but `Ready=False`.
     pub(super) async fn make_unready(&mut self, mut pod: Pod) -> bool {
-        pod.status.phase = "Running".to_owned();
+        "Running".clone_into(&mut pod.status.phase);
         pod.status.conditions = vec![ready_condition(false, rk_api_meta::Time::default())];
         let name = pod.metadata.name.clone();
         let ok = self.cas_status(pod).await;
