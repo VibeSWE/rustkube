@@ -292,3 +292,86 @@ fn handshake_inhibit_and_root_only_signals_over_a_fake_bus() {
     drop(bus);
     watcher.join().expect("watcher");
 }
+
+#[test]
+fn detects_vendor_and_admin_inhibit_delay_overrides() {
+    assert_eq!(
+        parse_inhibit_delay_max_sec(
+            "# comment\n[Other]\nInhibitDelayMaxSec=99\n[Login]\n; ignored\nInhibitDelayMaxSec=30\n"
+        ),
+        Some("30".to_owned())
+    );
+    assert_eq!(
+        parse_inhibit_delay_max_sec("[Login]\nInhibitDelayMaxSec=30\nInhibitDelayMaxSec=\n"),
+        None
+    );
+
+    let root = std::env::temp_dir().join(format!(
+        "rk-logind-override-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let etc = root.join("etc");
+    let usr = root.join("usr");
+    std::fs::create_dir_all(&etc).expect("mkdir etc");
+    std::fs::create_dir_all(&usr).expect("mkdir usr");
+
+    // 1. Ubuntu 24.04 vendor drop-in sorting lexically after 99-rustkube.conf.
+    let dropin = etc.join(DROPIN_NAME);
+    std::fs::write(&dropin, dropin_contents(Duration::from_secs(85))).expect("write 99");
+    let vendor = usr.join("unattended-upgrades-logind-maxdelay.conf");
+    std::fs::write(&vendor, "[Login]\nInhibitDelayMaxSec=30\n").expect("write vendor");
+
+    let msg = format_not_applied_warning(
+        Duration::from_secs(85),
+        Duration::from_secs(30),
+        &dropin,
+        &etc,
+        &[usr.as_path()],
+    );
+    assert!(
+        msg.contains("vendor drop-in")
+            && msg.contains("unattended-upgrades-logind-maxdelay.conf")
+            && msg.contains("InhibitDelayMaxSec=30")
+            && msg.contains("sorts lexically after 99-rustkube.conf")
+            && msg.contains("zz-rustkube.conf"),
+        "{msg}"
+    );
+
+    // 2. Shadowing the vendor drop-in with an empty/comment-only same-named
+    //    file in /etc hides the vendor override (systemd same-name precedence).
+    let shadow = etc.join("unattended-upgrades-logind-maxdelay.conf");
+    std::fs::write(&shadow, "# shadowed by admin\n").expect("write shadow");
+    let msg = format_not_applied_warning(
+        Duration::from_secs(85),
+        Duration::from_secs(30),
+        &dropin,
+        &etc,
+        &[usr.as_path()],
+    );
+    assert!(
+        !msg.contains("unattended-upgrades-logind-maxdelay.conf"),
+        "same-named /etc shadow must hide vendor file: {msg}"
+    );
+
+    // 3. Explicit administrator drop-in in /etc sorting after 99-rustkube.conf
+    //    is identified as an administrator override and respected.
+    let admin = etc.join("zz-site-policy.conf");
+    std::fs::write(&admin, "[Login]\nInhibitDelayMaxSec=45\n").expect("write admin");
+    let msg = format_not_applied_warning(
+        Duration::from_secs(85),
+        Duration::from_secs(45),
+        &dropin,
+        &etc,
+        &[usr.as_path()],
+    );
+    assert!(
+        msg.contains("administrator drop-in")
+            && msg.contains("zz-site-policy.conf")
+            && msg.contains("InhibitDelayMaxSec=45")
+            && msg.contains("respected"),
+        "{msg}"
+    );
+
+    std::fs::remove_dir_all(&root).expect("cleanup");
+}

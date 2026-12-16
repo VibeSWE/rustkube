@@ -5347,3 +5347,129 @@ async fn node_ipam_assigns_distinct_pod_cidrs_and_the_worker_writes_its_conflist
     assert!(c.shutdown().await.is_none());
     server.shutdown().await.unwrap();
 }
+
+/// Wave 5 Issue 4: safe migration flow for an imported pre-existing `Node`
+/// preserving both the `NodeIdentityAlreadyClaimed` bootstrap protection AND
+/// live `selfnodeclient` certificate rotation:
+///
+/// 1. A bootstrap-token CSR for the pre-existing node name is still Denied
+///    with `NodeIdentityAlreadyClaimed` (identity protection preserved).
+/// 2. An operator (`system:masters`) submitting and approving a
+///    `kubernetes.io/kube-apiserver-client-kubelet` CSR for that node gets a
+///    signed certificate AND establishes the durable `rk-node-claim-*` record.
+/// 3. Pre-seeding `<data-dir>/pki/kubelet-client-current.pem` with that
+///    operator-approved certificate + key lets `rustkube agent` join with the
+///    preserved `Node` UID AND automatically rotate its certificate via
+///    `selfnodeclient`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn imported_existing_node_operator_csr_preserves_identity_and_rotates() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    const NODE: &str = "imported-worker-1";
+    let dir = test_dir("imported-node-op-csr");
+    let server = Box::pin(SingleNodeServer::start(join_config(
+        &dir,
+        vec![TOKEN.to_owned()],
+    )))
+    .await
+    .unwrap();
+    let ca = dir.join("ca.crt");
+    std::fs::write(&ca, server.pki().ca_cert_pem()).unwrap();
+    let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+    let url = server.server_url().to_owned();
+    let boot = bootstrap_client(&url, &ca, TOKEN);
+
+    // 1. Seed a pre-existing Node (as `migrate import-snapshot` leaves it).
+    let mut pre = Node::default();
+    NODE.clone_into(&mut pre.metadata.name);
+    pre.spec.pod_cidr = "10.244.9.0/24".to_owned();
+    let created = admin
+        .create_typed(&ctx(), &Kube::new(pre), &CreateOptions::default())
+        .await
+        .unwrap();
+    let pre_uid = created.0.metadata.uid.clone();
+    assert!(!pre_uid.is_empty());
+
+    // 2. Bootstrap-token CSR for the existing node name is still Denied with
+    //    `NodeIdentityAlreadyClaimed` (by design).
+    let err = Box::pin(request_node_client_certificate(&boot, NODE, None))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("Denied") && err.contains("NodeIdentityAlreadyClaimed"),
+        "expected NodeIdentityAlreadyClaimed, got: {err}"
+    );
+
+    // 3. Operator (`system:masters`) submits and approves a kubelet-client CSR
+    //    for the existing node; CSR controller signs it and creates its claim.
+    let g = generate_node_client_csr(NODE).unwrap();
+    let mut csr = CertificateSigningRequest::default();
+    "op-migrate-imported-worker-1".clone_into(&mut csr.metadata.name);
+    csr.spec = CertificateSigningRequestSpec {
+        request: Some(g.csr_pem.clone().into_bytes()),
+        signer_name: SIGNER_KUBE_APISERVER_CLIENT_KUBELET.to_owned(),
+        usages: vec![
+            usages::DIGITAL_SIGNATURE.to_owned(),
+            usages::CLIENT_AUTH.to_owned(),
+        ],
+        expiration_seconds: Some(600),
+        ..CertificateSigningRequestSpec::default()
+    };
+    let submitted = admin
+        .create_typed(&ctx(), &Kube::new(csr), &CreateOptions::default())
+        .await
+        .unwrap();
+    approve(&admin, &submitted.0.metadata.name).await;
+    let issued_cert = eventually("operator-approved CSR signed", WAIT, || {
+        issued_pem(&admin, &submitted.0.metadata.name)
+    })
+    .await;
+    let claim = eventually("durable claim created by operator issuance", WAIT, || {
+        claim_of(&admin, NODE)
+    })
+    .await;
+    assert_eq!(claim.csr_uid, submitted.0.metadata.uid);
+
+    // 4. Pre-seed `<data-dir>/pki/kubelet-client-current.pem` and start agent
+    //    with a short rotation fraction (~3s of a 600s cert).
+    let mut cfg = agent_config(&url, &ca, NODE, &dir, "10.244.9.0/24", 0.005);
+    cfg.pod_cidr = None;
+    let cert_path = cfg.client_cert_path();
+    let pki_dir = cert_path.parent().unwrap();
+    std::fs::create_dir_all(pki_dir).unwrap();
+    std::fs::set_permissions(pki_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let combined = format!("{}\n{}", issued_cert.trim(), g.key_pem.trim());
+    std::fs::write(&cert_path, &combined).unwrap();
+    std::fs::set_permissions(&cert_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let agent = Box::pin(start_agent(cfg)).await.unwrap();
+    let serial0 = agent.rotation().current().unwrap().serial_hex;
+    let expected_serial = inspect_client_cert(&issued_cert, NODE).unwrap().serial_hex;
+    assert_eq!(
+        serial0, expected_serial,
+        "agent must reuse the pre-seeded operator-approved cert without bootstrap CSR"
+    );
+
+    eventually("imported-worker-1 Ready", WAIT, || node_ready(&admin, NODE)).await;
+    let live_node = get::<Kube<Node>>(&admin, None, NODE).await.unwrap();
+    assert_eq!(
+        live_node.0.metadata.uid, pre_uid,
+        "existing Node identity (UID) must be preserved"
+    );
+
+    // 5. Verify live `selfnodeclient` certificate rotation succeeds!
+    let serial1 = eventually("selfnodeclient rotation", Duration::from_secs(20), || {
+        let rot = agent.rotation();
+        let s0 = serial0.clone();
+        async move {
+            let cur = rot.current()?.serial_hex;
+            (cur != s0).then_some(cur)
+        }
+    })
+    .await;
+    assert_ne!(serial1, serial0);
+
+    assert!(agent.shutdown().await.is_none());
+    server.shutdown().await.unwrap();
+}

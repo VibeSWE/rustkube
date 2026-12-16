@@ -54,6 +54,15 @@ const WATCH_POLL: Duration = Duration::from_secs(2);
 pub const DROPIN_DIR: &str = "/etc/systemd/logind.conf.d";
 /// The drop-in's file name.
 pub const DROPIN_NAME: &str = "99-rustkube.conf";
+/// Systemd runtime and vendor drop-in directories searched alongside
+/// [`DROPIN_DIR`] (in systemd precedence order: `/etc` > `/run` > `/usr/lib`
+/// > `/lib` for same-named files; lexically later filenames win across all
+/// directories).
+const EXTRA_DROPIN_DIRS: &[&str] = &[
+    "/run/systemd/logind.conf.d",
+    "/usr/lib/systemd/logind.conf.d",
+    "/lib/systemd/logind.conf.d",
+];
 /// Part of [`STOP_RESERVE`]: the drain's own overhead past the groups'
 /// graces, and the lock release.
 pub const DRAIN_SLACK: Duration = Duration::from_secs(5);
@@ -154,6 +163,159 @@ fn reload_logind(c: &mut Conn) -> Result<(), String> {
     .map(drop)
 }
 
+/// One drop-in file that sets `InhibitDelayMaxSec` under `[Login]` and sorts
+/// lexically after [`DROPIN_NAME`], overriding it under systemd's drop-in
+/// merge order.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct OverridingDropin {
+    /// Full path of the winning drop-in file.
+    path: PathBuf,
+    /// File name (used in lexical merge order).
+    name: String,
+    /// Raw value assigned to `InhibitDelayMaxSec=`.
+    value: String,
+    /// `true` when the file lives in the administrator `/etc` drop-in
+    /// directory (`opts.dropin_dir`), `false` for vendor/runtime directories
+    /// (`/run`, `/usr/lib`, `/lib`).
+    is_admin: bool,
+}
+
+/// Extracts the last `InhibitDelayMaxSec=` value set in a `[Login]` section
+/// of a systemd INI config file (`None` when absent or reset to empty).
+fn parse_inhibit_delay_max_sec(contents: &str) -> Option<String> {
+    let mut in_login = false;
+    let mut last: Option<String> = None;
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_login = line == "[Login]";
+            continue;
+        }
+        if !in_login {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            if k.trim() == "InhibitDelayMaxSec" {
+                let v = v.trim();
+                last = if v.is_empty() {
+                    None
+                } else {
+                    Some(v.to_owned())
+                };
+            }
+        }
+    }
+    last
+}
+
+/// Scans `dirs` (in systemd precedence order: index 0 is the administrator
+/// `/etc` directory, later entries are `/run`, `/usr/lib`, `/lib`) for `.conf`
+/// drop-ins that sort lexically after `dropin_name` and set
+/// `InhibitDelayMaxSec` in `[Login]`.
+///
+/// Mirrors systemd's drop-in merge rules:
+/// * Same filename in an earlier directory shadows later directories (so an
+///   empty or overriding `/etc/.../foo.conf` shadows `/usr/lib/.../foo.conf`).
+/// * Across distinct filenames, systemd merges in strict ASCII lexical order
+///   of the filename, so any filename `> dropin_name` overrides `dropin_name`
+///   even if it comes from `/usr/lib` (e.g. Ubuntu 24.04's
+///   `/usr/lib/systemd/logind.conf.d/unattended-upgrades-logind-maxdelay.conf`).
+fn find_overriding_dropins(dirs: &[&Path], dropin_name: &str) -> Vec<OverridingDropin> {
+    use std::collections::BTreeMap;
+
+    // `filename -> (winning_path, is_admin)` keeping the highest-precedence dir.
+    let mut winners: BTreeMap<String, (PathBuf, bool)> = BTreeMap::new();
+    for (idx, dir) in dirs.iter().enumerate() {
+        let is_admin = idx == 0;
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !name.ends_with(".conf") || name.as_str() <= dropin_name {
+                continue;
+            }
+            winners
+                .entry(name)
+                .or_insert_with(|| (entry.path(), is_admin));
+        }
+    }
+    let mut overrides = Vec::new();
+    for (name, (path, is_admin)) in winners {
+        let Ok(contents) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Some(value) = parse_inhibit_delay_max_sec(&contents) {
+            overrides.push(OverridingDropin {
+                path,
+                name,
+                value,
+                is_admin,
+            });
+        }
+    }
+    overrides
+}
+
+/// Formats the warning when logind did not apply `want` from `dropin`,
+/// surfacing any lexically-later drop-in that overrides `InhibitDelayMaxSec`
+/// while distinguishing explicit administrator settings from vendor drop-ins.
+fn format_not_applied_warning(
+    want: Duration,
+    cur: Duration,
+    dropin: &Path,
+    dropin_dir: &Path,
+    extra_dirs: &[&Path],
+) -> String {
+    let mut dirs = Vec::with_capacity(1 + extra_dirs.len());
+    dirs.push(dropin_dir);
+    dirs.extend_from_slice(extra_dirs);
+    let overrides = find_overriding_dropins(&dirs, DROPIN_NAME);
+    let Some(winner) = overrides.last() else {
+        return format!(
+            "WARNING: logind did not apply InhibitDelayMaxSec={}s from {}: shutdowns wait at most {}s",
+            want.as_secs(),
+            dropin.display(),
+            cur.as_secs()
+        );
+    };
+    if winner.is_admin {
+        format!(
+            "WARNING: logind did not apply InhibitDelayMaxSec={}s from {} because administrator \
+             drop-in {} sets InhibitDelayMaxSec={} (respected): shutdowns wait at most {}s; raise \
+             or remove InhibitDelayMaxSec in {} if you want RustKube's full shutdown grace",
+            want.as_secs(),
+            dropin.display(),
+            winner.path.display(),
+            winner.value,
+            cur.as_secs(),
+            winner.path.display(),
+        )
+    } else {
+        let shadow = dropin_dir.join(&winner.name);
+        format!(
+            "WARNING: logind did not apply InhibitDelayMaxSec={}s from {} because vendor drop-in \
+             {} sets InhibitDelayMaxSec={} and sorts lexically after {}: shutdowns wait at most \
+             {}s; override it by adding a lexically later drop-in (e.g. {}/zz-rustkube.conf) or \
+             shadowing {} with [Login]\\nInhibitDelayMaxSec={} and reloading systemd-logind",
+            want.as_secs(),
+            dropin.display(),
+            winner.path.display(),
+            winner.value,
+            DROPIN_NAME,
+            cur.as_secs(),
+            dropin_dir.display(),
+            shadow.display(),
+            want.as_secs(),
+        )
+    }
+}
+
 /// Makes logind's `InhibitDelayMaxSec` at least `opts.delay` when it can;
 /// returns a detail for logs (a shortfall is reported, not fatal: logind
 /// then cuts the delay short, as with upstream's misconfiguration).
@@ -183,23 +345,23 @@ fn ensure_delay(c: &mut Conn, opts: &LogindOptions) -> String {
             cur.as_secs()
         );
     }
+    let mut latest = cur;
     for _ in 0..20 {
         // PERF-ALLOW(fast-polling-timer): one-off wait (≤ 5 s, off any hot path) for logind to apply its reloaded config.
         std::thread::sleep(Duration::from_millis(250));
-        if inhibit_delay_max(c).is_ok_and(|d| d >= want) {
-            return format!(
-                "InhibitDelayMaxSec={}s via {}",
-                want.as_secs(),
-                dropin.display()
-            );
+        if let Ok(d) = inhibit_delay_max(c) {
+            latest = d;
+            if d >= want {
+                return format!(
+                    "InhibitDelayMaxSec={}s via {}",
+                    want.as_secs(),
+                    dropin.display()
+                );
+            }
         }
     }
-    format!(
-        "WARNING: logind did not apply InhibitDelayMaxSec={}s from {}: shutdowns wait at most {}s",
-        want.as_secs(),
-        dropin.display(),
-        cur.as_secs()
-    )
+    let extra: Vec<&Path> = EXTRA_DROPIN_DIRS.iter().map(Path::new).collect();
+    format_not_applied_warning(want, latest, &dropin, &opts.dropin_dir, &extra)
 }
 
 fn take_lock(c: &mut Conn, what: &str, who: &str, why: &str) -> Result<OwnedFd, String> {
