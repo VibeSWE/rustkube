@@ -97,6 +97,8 @@ use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
 
 pub mod composefs;
+#[cfg(test)]
+mod legacy_log_symlink_tests;
 mod stops;
 pub mod sysctl;
 pub use composefs::RootfsBackend;

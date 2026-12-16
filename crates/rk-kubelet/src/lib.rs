@@ -67,6 +67,7 @@ pub mod fake;
 pub mod image_volume;
 pub mod lease;
 pub mod lifecycle;
+pub mod log_layout;
 #[cfg(target_os = "linux")]
 pub mod logind;
 pub mod manager;
@@ -90,6 +91,7 @@ pub use clock::{Clock, ManualClock, SharedClock, SystemClock, TokioClock};
 pub use config::KubeletConfig;
 pub use context::{Deps, KubeletEnv, PodRegistry, WorkerStage};
 pub use error::{Error, ErrorKind, Result};
+pub use log_layout::LogLayout;
 pub use manager::{Kubelet, KubeletStats};
 pub use status::KubeletPodLookup;
 

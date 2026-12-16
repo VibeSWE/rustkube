@@ -200,3 +200,55 @@ pub fn host_path_mount_attrs(resolved: &Resolved, base: MountAttrs) -> MountAttr
     }
     attrs
 }
+
+#[cfg(test)]
+mod tests {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    use super::*;
+
+    #[test]
+    fn prepare_host_path_follows_legacy_container_log_symlink() {
+        let base = std::env::temp_dir().join(format!(
+            "rk-projected-legacy-log-link-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&base).ok();
+        let pod_dir = base.join("pods/default_logger_uid-1/app");
+        let ctr_dir = base.join("containers");
+        std::fs::create_dir_all(&pod_dir).expect("pod log dir");
+        std::fs::create_dir_all(&ctr_dir).expect("containers dir");
+
+        let log_file = pod_dir.join("0.log");
+        let payload = "2026-01-01T00:00:00Z stdout F hello-from-legacy-symlink\n";
+        std::fs::write(&log_file, payload).expect("write log");
+        let target_meta = std::fs::metadata(&log_file).expect("stat log");
+
+        let legacy_link = ctr_dir.join("logger_default_app-k1234-0.log");
+        std::os::unix::fs::symlink("../pods/default_logger_uid-1/app/0.log", &legacy_link)
+            .expect("create legacy symlink");
+
+        for ty in [
+            HostPathType::Unset,
+            HostPathType::File,
+            HostPathType::FileOrCreate,
+        ] {
+            let resolved = prepare_host_path(legacy_link.to_str().expect("utf8"), ty)
+                .expect("prepare_host_path resolves legacy container log symlink");
+            assert_eq!(resolved.file_type(), FileType::RegularFile);
+            let fd = resolved.into_fd();
+            let st = fs::fstat(&fd).expect("fstat pinned");
+            assert_eq!(
+                (st.st_dev, st.st_ino),
+                (target_meta.dev(), target_meta.ino()),
+                "pinned fd must name the underlying regular log file for {ty:?}"
+            );
+            let read_back = std::fs::read_to_string(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+                .expect("read via pinned O_PATH fd");
+            assert_eq!(read_back, payload);
+        }
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+}

@@ -211,7 +211,8 @@ pub struct NodeStreamingBackend {
     /// Kubelet's current Pods and cached `PodStatus`es (`Some` in the live
     /// server; `None` in standalone runtime unit tests).
     pods: Option<KubeletPodLookup>,
-    /// `KubeletConfig::log_root` (`<data-dir>/logs`).
+    /// `KubeletConfig::log_root` (configured `--log-root`, defaulting to
+    /// `<data-dir>/logs`).
     log_root: PathBuf,
 }
 
@@ -226,7 +227,7 @@ impl NodeStreamingBackend {
     }
 
     /// The live server's backend: `runtime` plus the kubelet's Pod lookup
-    /// (exact-UID target resolution) and its log root (`<data-dir>/logs`).
+    /// (exact-UID target resolution) and its configured pod log root.
     pub const fn with_pods(
         runtime: NodeRuntime,
         pods: KubeletPodLookup,

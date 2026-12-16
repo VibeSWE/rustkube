@@ -139,6 +139,10 @@ use rustkube_server_base::runtime::{ManagedRuntime as ManagedRuntimeConfig, Runt
 pub trait RuntimeHost {
     /// `--data-dir`.
     fn data_dir(&self) -> &Path;
+    /// Effective CRI pod-log root (`--log-root`, defaulting to
+    /// `<data-dir>/logs`), propagated to `rustkube-rt --log-root` so runtime
+    /// confinement stays aligned with the kubelet.
+    fn log_root(&self) -> PathBuf;
     /// The configured container runtime.
     fn runtime(&self) -> &RuntimeMode;
     /// The node's socket-LB pin directory under the proxy's BPF pin root
@@ -655,7 +659,7 @@ pub fn anchor_argv_for(
         "--launch".into(),
         disp(&exe.launch_bin()),
         "--log-root".into(),
-        disp(&config.data_dir().join("logs")),
+        disp(&config.log_root()),
         // The kubelet's pod-volumes directory (`<data-dir>/kubelet/pods`, see
         // `kubelet_config`): the only tree `rustkube-rt` opens path-based bind
         // mounts from. Kubelet-authorized `hostPath` volumes arrive as pinned
@@ -4115,6 +4119,7 @@ mod tests {
     #[derive(Clone, Debug)]
     pub(super) struct ServerConfig {
         pub(super) data_dir: PathBuf,
+        pub(super) log_root: Option<PathBuf>,
         pub(super) runtime: RuntimeMode,
         pub(super) node_name: String,
         pub(super) proxy_bpf_pin_root: PathBuf,
@@ -4127,6 +4132,7 @@ mod tests {
         pub(super) fn new(data_dir: impl Into<PathBuf>) -> Self {
             Self {
                 data_dir: data_dir.into(),
+                log_root: None,
                 runtime: RuntimeMode::Rt {
                     socket: PathBuf::from("/run/rustkube/rt.sock"),
                 },
@@ -4142,6 +4148,12 @@ mod tests {
     impl RuntimeHost for ServerConfig {
         fn data_dir(&self) -> &Path {
             &self.data_dir
+        }
+
+        fn log_root(&self) -> PathBuf {
+            self.log_root
+                .clone()
+                .unwrap_or_else(|| self.data_dir.join("logs"))
         }
 
         fn runtime(&self) -> &RuntimeMode {
@@ -4380,6 +4392,35 @@ mod tests {
         assert!(anchor_argv(&cfg, owned, Path::new("/b"), "a1").is_err());
         cfg.runtime = RuntimeMode::Fake;
         assert!(anchor_argv(&cfg, owned, Path::new("/b"), "a1").is_err());
+    }
+
+    #[test]
+    fn anchor_argv_and_adoption_propagate_custom_log_root() {
+        let mut cfg = rt_cfg(Path::new("/run/rk/rt.sock"));
+        cfg.log_root = Some(PathBuf::from("/var/log/pods"));
+        let owned = Path::new("/sys/fs/cgroup/rk/rk-managed-1-00");
+        let argv = anchor_argv(&cfg, owned, Path::new("/opt/rk/bin"), "a1").unwrap();
+        let expected_rt = &argv[3..];
+        let log_root_pos = expected_rt
+            .iter()
+            .position(|a| a == "--log-root")
+            .expect("--log-root flag present");
+        assert_eq!(
+            expected_rt.get(log_root_pos + 1).map(String::as_str),
+            Some("/var/log/pods")
+        );
+        assert!(
+            rt_paths_match(expected_rt, expected_rt),
+            "identical custom --log-root adopts cleanly"
+        );
+        let mut default_cfg = rt_cfg(Path::new("/run/rk/rt.sock"));
+        default_cfg.log_root = None;
+        let default_argv =
+            anchor_argv(&default_cfg, owned, Path::new("/opt/rk/bin"), "a1").unwrap();
+        assert!(
+            !rt_paths_match(&default_argv[3..], expected_rt),
+            "adoption must detect --log-root mismatch between /var/lib/rk/logs and /var/log/pods"
+        );
     }
 
     fn seqpacket_listener(path: &Path, backlog: i32) -> OwnedFd {

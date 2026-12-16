@@ -137,6 +137,11 @@ pub struct KubeletConfig {
     pub root_dir: PathBuf,
     /// CRI log root (`/var/log/pods`).
     pub log_root: PathBuf,
+    /// Legacy container-log symlink directory (`/var/log/containers` or
+    /// `<parent>/containers`). `None` disables legacy symlink creation (the
+    /// default for hermetic unit tests that only set [`Self::log_root`]);
+    /// production servers and agents populate both via [`Self::set_log_layout`].
+    pub container_logs_dir: Option<PathBuf>,
     /// `nodeStatusUpdateFrequency`.
     pub node_status_update_frequency: Duration,
     /// `nodeStatusReportFrequency`.
@@ -225,7 +230,8 @@ impl KubeletConfig {
             kubelet_port: defaults::KUBELET_PORT,
             healthz_port: 0,
             root_dir: PathBuf::from("/var/lib/rustkube/kubelet"),
-            log_root: PathBuf::from("/var/log/pods"),
+            log_root: PathBuf::from(crate::log_layout::DEFAULT_POD_LOGS_DIR),
+            container_logs_dir: None,
             node_status_update_frequency: defaults::NODE_STATUS_UPDATE_FREQUENCY,
             node_status_report_frequency: defaults::NODE_STATUS_REPORT_FREQUENCY,
             node_lease_duration_seconds: defaults::NODE_LEASE_DURATION_SECONDS,
@@ -257,6 +263,21 @@ impl KubeletConfig {
     #[must_use]
     pub fn host_ip(&self) -> &str {
         self.internal_ips.first().map_or("", String::as_str)
+    }
+
+    /// Applies a unified [`crate::log_layout::LogLayout`] to both
+    /// [`Self::log_root`] (`pod_logs_dir`) and [`Self::container_logs_dir`].
+    pub fn set_log_layout(&mut self, layout: &crate::log_layout::LogLayout) {
+        self.log_root.clone_from(&layout.pod_logs_dir);
+        self.container_logs_dir = Some(layout.container_logs_dir.clone());
+    }
+
+    /// Resolved [`crate::log_layout::LogLayout`] when [`Self::container_logs_dir`]
+    /// is configured and both paths form a valid distinct layout.
+    #[must_use]
+    pub fn log_layout(&self) -> Option<crate::log_layout::LogLayout> {
+        let ctr = self.container_logs_dir.as_ref()?;
+        crate::log_layout::LogLayout::new(&self.log_root, ctr)
     }
 }
 

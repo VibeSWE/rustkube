@@ -1610,9 +1610,16 @@ async fn add_log_dir_candidates<E: KubeletEnv>(
     candidates: &mut BTreeMap<String, Option<(String, String)>>,
 ) -> Result<()> {
     let log_root = sh.config.log_root.clone();
-    let dirs = tokio::task::spawn_blocking(move || list_pod_log_dirs(&log_root))
-        .await
-        .map_err(|e| err(ErrorKind::Volume, e.to_string()))??;
+    let log_layout = sh.config.log_layout();
+    let dirs = tokio::task::spawn_blocking(move || -> Result<Vec<(String, String, String)>> {
+        let mut out = list_pod_log_dirs(&log_root)?;
+        if let Some(layout) = &log_layout {
+            out.extend(crate::log_layout::list_container_log_symlink_pods(layout)?);
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| err(ErrorKind::Volume, e.to_string()))??;
     for (ns, name, uid) in dirs {
         let named = candidates.entry(uid).or_insert(None);
         if named.is_none() {
