@@ -23,7 +23,7 @@
 
 use serde_json::{Map, Value};
 
-use super::gnostic::{
+use crate::gnostic::{
     GnosticError, Res, W, any, b, bad, external_docs, int, num, obj, s, security, strings, vendor,
 };
 
@@ -639,7 +639,7 @@ fn components(w: &mut W, v: &Value) -> Res {
 
 /// Whether `v` encodes cleanly as an inline (non-`$ref`) OpenAPI 3.0
 /// `RequestBody` under the `gnostic` v3 protobuf compiler.
-pub(crate) fn validate_request_body(v: &Value) -> bool {
+pub fn validate_request_body(v: &Value) -> bool {
     let Ok(m) = obj(v, "requestBody must be an object") else {
         return false;
     };
@@ -652,7 +652,7 @@ pub(crate) fn validate_request_body(v: &Value) -> bool {
 
 /// Whether `v` encodes cleanly as an OpenAPI 3.0 `PathItem` under the
 /// `gnostic` v3 protobuf compiler.
-pub(crate) fn validate_path_item(v: &Value) -> bool {
+pub fn validate_path_item(v: &Value) -> bool {
     let mut w = W { out: Vec::new() };
     path_item(&mut w, v, 0).is_ok()
 }

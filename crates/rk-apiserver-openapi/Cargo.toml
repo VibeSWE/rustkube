@@ -1,0 +1,44 @@
+[package]
+name = "rk-apiserver-openapi"
+description = "Tier-2 Kubernetes v1.37 OpenAPI v2/v3 schema/path generation, gnostic protobuf encoders, and OpenApiBundle pruning/merging, split out of rk-apiserver for parallel compilation."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Exposes internal bundle helper symbols for rk-apiserver's unit tests only.
+test-support = []
+
+[dependencies]
+bytes.workspace = true
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+rk-api-admissionregistration.workspace = true
+rk-api-apiextensions.workspace = true
+rk-api-apiregistration.workspace = true
+rk-api-apps.workspace = true
+rk-api-authentication.workspace = true
+rk-api-authorization.workspace = true
+rk-api-autoscaling.workspace = true
+rk-api-batch.workspace = true
+rk-api-certificates.workspace = true
+rk-api-coordination.workspace = true
+rk-api-core.workspace = true
+rk-api-discovery.workspace = true
+rk-api-events.workspace = true
+rk-api-flowcontrol.workspace = true
+rk-api-meta.workspace = true
+rk-api-networking.workspace = true
+rk-api-node.workspace = true
+rk-api-policy.workspace = true
+rk-api-rbac.workspace = true
+rk-api-scheduling.workspace = true
+rk-api-storage.workspace = true
+rk-api-storagemigration.workspace = true
+rk-wire.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

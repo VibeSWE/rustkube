@@ -1796,6 +1796,8 @@ dependencies = [
  "rk-api-scheduling",
  "rk-api-storage",
  "rk-api-storagemigration",
+ "rk-apiserver-openapi",
+ "rk-apiserver-presentation",
  "rk-authn",
  "rk-authz",
  "rk-authz-eval",
@@ -1825,6 +1827,59 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "zstd",
+]
+
+[[package]]
+name = "rk-apiserver-openapi"
+version = "0.0.1"
+dependencies = [
+ "bytes",
+ "flate2",
+ "rk-api-admissionregistration",
+ "rk-api-apiextensions",
+ "rk-api-apiregistration",
+ "rk-api-apps",
+ "rk-api-authentication",
+ "rk-api-authorization",
+ "rk-api-autoscaling",
+ "rk-api-batch",
+ "rk-api-certificates",
+ "rk-api-coordination",
+ "rk-api-core",
+ "rk-api-discovery",
+ "rk-api-events",
+ "rk-api-flowcontrol",
+ "rk-api-meta",
+ "rk-api-networking",
+ "rk-api-node",
+ "rk-api-policy",
+ "rk-api-rbac",
+ "rk-api-scheduling",
+ "rk-api-storage",
+ "rk-api-storagemigration",
+ "rk-wire",
+ "serde_json",
+]
+
+[[package]]
+name = "rk-apiserver-presentation"
+version = "0.0.1"
+dependencies = [
+ "rk-api-apiregistration",
+ "rk-api-autoscaling",
+ "rk-api-batch",
+ "rk-api-certificates",
+ "rk-api-events",
+ "rk-api-flowcontrol",
+ "rk-api-meta",
+ "rk-api-networking",
+ "rk-api-node",
+ "rk-api-policy",
+ "rk-api-resource",
+ "rk-api-scheduling",
+ "rk-api-storage",
+ "rk-wire",
+ "serde_json",
 ]
 
 [[package]]
@@ -2821,6 +2876,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustkube-server-podnet"
+version = "0.0.1"
+dependencies = [
+ "rk-proxy-nft",
+ "rustix 1.1.6",
+ "rustkube-server-base",
+ "tempfile",
+]
+
+[[package]]
 name = "rustkube-server-single"
 version = "0.0.1"
 dependencies = [
@@ -2885,6 +2950,7 @@ dependencies = [
  "rustkube-server-base",
  "rustkube-server-managed-rt",
  "rustkube-server-node-stream",
+ "rustkube-server-podnet",
  "rustkube-server-single",
  "rustls",
  "rustls-pki-types",

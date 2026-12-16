@@ -1,0 +1,19 @@
+[package]
+name = "rustkube-server-podnet"
+description = "Tier 3: host pod-network firewall helpers (nftables pod masquerade and host FORWARD chain accept rules), split out of rustkube-server-single for parallel compilation."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rk-proxy-nft.workspace = true
+rustkube-server-base.workspace = true
+
+[dev-dependencies]
+rustix = { workspace = true, features = ["process"] }
+tempfile = "3"
+
+[lints]
+workspace = true

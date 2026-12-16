@@ -2,9 +2,9 @@ name: CI
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, t3/wave5-batch]
   push:
-    branches: [main]
+    branches: [main, t3/wave5-batch]
   workflow_dispatch:
     inputs:
       conformance_report:
@@ -93,13 +93,16 @@ jobs:
       - name: Install fast linker (clang + lld)
         if: matrix.part != 'harness'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang lld
+          if ! command -v clang >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1; then
+            sudo rm -f /etc/apt/sources.list.d/*microsoft*
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang lld
+          fi
 
-      # `scripts/ci-tier1.sh` auto-detects `cargo-nextest` for `test-rest`,
-      # running tests in parallel across crates + scoped doctests only.
+      # `scripts/ci-tier1.sh` auto-detects `cargo-nextest` for all `test-*`
+      # shards, running tests in parallel with bounded concurrency + scoped doctests.
       - name: Install cargo-nextest
-        if: matrix.part == 'test-rest'
+        if: startsWith(matrix.part, 'test-')
         uses: taiki-e/install-action@nextest
 
       - name: Cache lint dependencies
@@ -124,6 +127,8 @@ jobs:
             target/debug
             ${{ runner.temp }}/tier1-inputs
           key: tier1-lld-${{ matrix.part }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock', '.cargo/config.toml') }}
+          restore-keys: |
+            tier1-lld-${{ matrix.part }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-
 
       - name: Restore timestamps of identical Cargo inputs
         if: startsWith(matrix.part, 'test-')
@@ -136,9 +141,9 @@ jobs:
           CI_CONFORMANCE_SCOPED: ${{ inputs.conformance_scoped && '1' || vars.CI_CONFORMANCE_SCOPED || '0' }}
           CI_CHECK_FMT: "1"
           CI_TIER1_PART: ${{ matrix.part }}
-          # Isolated suites compile one large test target at a time; test-rest
-          # uses all 4 runner vCPUs once the memory-heavy suites are excluded.
-          CARGO_BUILD_JOBS: ${{ matrix.isolated && '1' || (matrix.part == 'test-rest' && '4' || '2') }}
+          # Post-#54 de-monomorphization + crate splits + DEBUG=0 keep 2 parallel
+          # rustc jobs within isolated runner RAM+swap; lint and test-rest use all 4 vCPUs.
+          CARGO_BUILD_JOBS: ${{ matrix.isolated && '2' || '4' }}
           # The gate does not need debuginfo: dropping it cuts rustc memory and the
           # target size (the 16 GB runner lost communication at 75 min on 4da7335a).
           CARGO_PROFILE_DEV_DEBUG: "0"

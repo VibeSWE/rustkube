@@ -1,0 +1,28 @@
+[package]
+name = "rk-apiserver-presentation"
+description = "Tier-2 Kubernetes v1.37 presentation & version-conversion helpers (meta.k8s.io/v1 Table printers and autoscaling v1/v2 HPA conversion), split out of rk-apiserver for parallel compilation."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rk-api-apiregistration.workspace = true
+rk-api-autoscaling.workspace = true
+rk-api-batch.workspace = true
+rk-api-certificates.workspace = true
+rk-api-events.workspace = true
+rk-api-flowcontrol.workspace = true
+rk-api-meta.workspace = true
+rk-api-networking.workspace = true
+rk-api-node.workspace = true
+rk-api-policy.workspace = true
+rk-api-resource.workspace = true
+rk-api-scheduling.workspace = true
+rk-api-storage.workspace = true
+rk-wire.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

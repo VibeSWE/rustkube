@@ -11,6 +11,7 @@ case "$*" in
   'test --locked -p rk-dst --no-run') exit "${BUILD_RC:-0}" ;;
   'test --locked -p rk-dst') exit "${RUN_RC:-0}" ;;
   'nextest --version') exit "${NEXTEST_RC:-1}" ;;
+  'nextest run --locked -p rk-dst '*) exit "${RUN_RC:-0}" ;;
   'build --locked --workspace '*--bins) exit "${BUILD_RC:-0}" ;;
   'nextest run --locked --workspace '*) exit "${RUN_RC:-0}" ;;
   'test --doc --locked '*) exit "${DOC_RC:-0}" ;;
@@ -19,12 +20,16 @@ case "$*" in
 esac
 CARGO
 chmod +x "$tmp/cargo"
+# Hermetic PATH so a host-installed cargo-nextest does not leak into fallback tests.
+for cmd in bash dirname git date grep sed uname rm mktemp mkdir; do
+    ln -sf "$(command -v "$cmd")" "$tmp/$cmd"
+done
 check_shard() {
     local expected=$1 rc=0
     shift
     : > "$tmp/calls"
     : > "$tmp/summary"
-    env PATH="$tmp:$PATH" CALLS="$tmp/calls" GITHUB_STEP_SUMMARY="$tmp/summary" \
+    env PATH="$tmp" CALLS="$tmp/calls" GITHUB_STEP_SUMMARY="$tmp/summary" \
         CI_TIER1_PART=test-rk-dst CI_TIER1_MAX_SECS=900 CI_ENFORCE_BUDGET=1 \
         BUILD_RC=0 RUN_RC=0 "$@" bash "$here/ci-tier1.sh" > "$tmp/log" 2>&1 || rc=$?
     if (( rc != expected )); then cat "$tmp/log" >&2; exit 1; fi
@@ -33,6 +38,11 @@ check_shard() {
 check_shard 0
 grep -q 'compile rk-dst tests passed' "$tmp/summary"
 grep -q 'tests and doctests passed' "$tmp/summary"
+check_shard 0 NEXTEST_RC=0 RUST_TEST_THREADS=2
+grep -q -- 'nextest run --locked -p rk-dst -j 2' "$tmp/calls"
+grep -q -- 'test --doc --locked -p rk-dst' "$tmp/calls"
+grep -q 'run rk-dst tests (nextest) passed' "$tmp/summary"
+grep -q 'run rk-dst doctests passed' "$tmp/summary"
 check_shard 15 BUILD_RC=15
 [[ $(wc -l < "$tmp/calls") == 1 ]]
 grep -q 'compile rk-dst tests failed (exit 15)' "$tmp/summary"

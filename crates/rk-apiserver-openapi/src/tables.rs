@@ -9,7 +9,7 @@ use rk_api_meta::schema::{
 
 /// One generated group's tables.
 #[derive(Debug)]
-pub(crate) struct SchemaGroup {
+pub struct SchemaGroup {
     /// API group (`""` = core, `meta.k8s.io` = apimachinery meta/v1).
     pub group: &'static str,
     /// API version.
@@ -47,7 +47,7 @@ macro_rules! schema_group {
 }
 
 /// Every generated group linked into `rk-apiserver`.
-pub(crate) static GROUPS: [SchemaGroup; 23] = [
+pub static GROUPS: [SchemaGroup; 23] = [
     schema_group!(
         "io.k8s.apimachinery.pkg.apis.meta.v1",
         rk_api_meta::generated::meta_v1
@@ -128,7 +128,7 @@ impl SchemaGroup {
     }
 
     /// The [`Schema`] of `id` (a message of this group).
-    pub(crate) fn schema(&self, id: MsgId) -> Option<Schema> {
+    pub fn schema(&self, id: MsgId) -> Option<Schema> {
         Schema::from_tables(
             id,
             self.base,
@@ -141,35 +141,35 @@ impl SchemaGroup {
     }
 
     /// Resolves a name of this group.
-    pub(crate) fn name(&self, r: NameRef) -> Option<&'static str> {
+    pub fn name(&self, r: NameRef) -> Option<&'static str> {
         r.resolve(self.names)
     }
 
     /// SMP / list / map metadata of field `field` of `id`.
-    pub(crate) fn smp(&self, id: MsgId, field: u8) -> Option<&'static SmpMeta> {
+    pub fn smp(&self, id: MsgId, field: u8) -> Option<&'static SmpMeta> {
         smp_lookup(self.smp, id, field)
     }
 
     /// `+listMapKey`s of `m`.
-    pub(crate) fn list_map_keys(&self, m: &SmpMeta) -> impl Iterator<Item = &'static str> {
+    pub fn list_map_keys(&self, m: &SmpMeta) -> impl Iterator<Item = &'static str> {
         name_list(self.name_lists, self.names, m.keys_off, m.n_keys)
     }
 
     /// Every served kind of this group.
     #[cfg(test)]
-    pub(crate) const fn kinds(&self) -> &'static [KindEntry] {
+    pub const fn kinds(&self) -> &'static [KindEntry] {
         self.kinds
     }
 
     /// The served kind whose plural is `plural`.
-    pub(crate) fn kind_by_plural(&self, plural: &str) -> Option<&'static KindEntry> {
+    pub fn kind_by_plural(&self, plural: &str) -> Option<&'static KindEntry> {
         self.kinds
             .iter()
             .find(|k| self.name(k.plural) == Some(plural))
     }
 
     /// Discovery categories of a served kind.
-    pub(crate) fn categories(&self, k: &KindEntry) -> impl Iterator<Item = &'static str> {
+    pub fn categories(&self, k: &KindEntry) -> impl Iterator<Item = &'static str> {
         name_list(
             self.name_lists,
             self.names,
@@ -179,7 +179,7 @@ impl SchemaGroup {
     }
 
     /// The message named `name` (Go type name) in this group.
-    pub(crate) fn message_by_name(&self, name: &str) -> Option<MsgId> {
+    pub fn message_by_name(&self, name: &str) -> Option<MsgId> {
         let n = u16::try_from(self.messages.len()).ok()?;
         (0..n)
             .map(|i| self.base + i)
@@ -187,7 +187,7 @@ impl SchemaGroup {
     }
 
     /// Whether `MSG_*` flag `flag` is set on message `id`.
-    pub(crate) fn message_flag(&self, id: MsgId, flag: u8) -> bool {
+    pub fn message_flag(&self, id: MsgId, flag: u8) -> bool {
         id.checked_sub(self.base)
             .and_then(|l| self.messages.get(usize::from(l)))
             .is_some_and(|m| m.flags & flag != 0)
@@ -195,24 +195,24 @@ impl SchemaGroup {
 }
 
 /// The group owning message `id`.
-pub(crate) fn group_of(id: MsgId) -> Option<&'static SchemaGroup> {
+pub fn group_of(id: MsgId) -> Option<&'static SchemaGroup> {
     GROUPS.iter().find(|g| g.contains(id))
 }
 
 /// The generated group of API `group/version`.
-pub(crate) fn group_version(group: &str, version: &str) -> Option<&'static SchemaGroup> {
+pub fn group_version(group: &str, version: &str) -> Option<&'static SchemaGroup> {
     GROUPS
         .iter()
         .find(|g| g.group == group && g.version == version)
 }
 
 /// The message implementing `group/version` `kind`.
-pub(crate) fn message_for_kind(group: &str, version: &str, kind: &str) -> Option<MsgId> {
+pub fn message_for_kind(group: &str, version: &str, kind: &str) -> Option<MsgId> {
     group_version(group, version)?.message_by_name(kind)
 }
 
 /// The OpenAPI definition name of message `id`.
-pub(crate) fn definition_name(id: MsgId) -> Option<String> {
+pub fn definition_name(id: MsgId) -> Option<String> {
     let g = group_of(id)?;
     let s = g.schema(id)?;
     let mut n = String::with_capacity(g.package.len() + s.name.len() + 1);

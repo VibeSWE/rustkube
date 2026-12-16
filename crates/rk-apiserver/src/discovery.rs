@@ -24,6 +24,20 @@ use crate::error::{ApiError, ApiResult};
 /// Kubernetes version this server implements.
 pub const KUBE_VERSION: &str = "v1.37.3";
 
+const _: () = {
+    let mut a = KUBE_VERSION.as_bytes();
+    let mut b = rk_apiserver_openapi::KUBE_VERSION.as_bytes();
+    assert!(
+        a.len() == b.len(),
+        "KUBE_VERSION drifted from rk-apiserver-openapi"
+    );
+    while let ([ah, at @ ..], [bh, bt @ ..]) = (a, b) {
+        assert!(*ah == *bh, "KUBE_VERSION drifted from rk-apiserver-openapi");
+        a = at;
+        b = bt;
+    }
+};
+
 /// The built-in catalog snapshot (for the snapshot-less helpers below).
 static BUILTIN: LazyLock<Arc<CatalogSnapshot>> = LazyLock::new(|| ApiCatalog::builtin().snapshot());
 

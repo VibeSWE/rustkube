@@ -1,5 +1,5 @@
 //! Node-level pod egress masquerade of the default pod network
-//! ([`crate::default_cni`], whose ptp plugin runs with `ipMasq: false`).
+//! (`default_cni`, whose ptp plugin runs with `ipMasq: false`).
 //!
 //! One nftables table `ip rustkube_podnet` (owner-marked, replaced
 //! atomically) with one `nat` POSTROUTING chain (Flannel-style):
@@ -26,19 +26,19 @@
 //! the underlay and is masqueraded again. NetworkPolicy is unaffected: it
 //! filters in the `forward` hook, before this `nat` POSTROUTING chain.
 //! The server knows the cluster pod CIDR (`--pod-cidr`); a `rustkube agent`
-//! worker uses every Node's `spec.podCIDR` ([`crate::node_network`]).
+//! worker uses every Node's `spec.podCIDR` (`node_network`).
 
 use std::net::Ipv4Addr;
 
-use rk_proxy::rk_proxy_nft::wire::{
+use rk_proxy_nft::wire::{
     NFT_CMP_EQ, NFT_META_OIFNAME, NFT_PAYLOAD_NETWORK_HEADER, NFT_REG_1, encode_ifname16,
 };
-use rk_proxy::rk_proxy_nft::{
+use rk_proxy_nft::{
     BaseChainHook, NF_ACCEPT, NF_INET_POST_ROUTING, NFPROTO_IPV4, NetlinkNftBackend, NftBackend,
     NftError, NftExpr, NftOp, NftTransaction, PRIO_SRCNAT, TableOwnerProbe,
 };
 
-use crate::config::Ipv4Cidr;
+use rustkube_server_base::Ipv4Cidr;
 
 /// Table name (family `ip`).
 pub const TABLE: &str = "rustkube_podnet";

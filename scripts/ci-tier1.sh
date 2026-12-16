@@ -146,10 +146,15 @@ if want lint; then
 fi
 if [[ "$tier1_part" == test-* && "$tier1_part" != test-rest ]]; then
     # Time the build separately. Both phases still count towards the same
-    # budget. The second invocation reuses the binaries and runs doctests.
+    # budget. Use nextest when available (bounded by RUST_TEST_THREADS) + doctests.
     pkg=${tier1_part#test-}
     run_step "compile $pkg tests" cargo test --locked -p "$pkg" --no-run
-    run_step "run $pkg tests and doctests" cargo test --locked -p "$pkg"
+    if command -v cargo-nextest >/dev/null 2>&1 || cargo nextest --version >/dev/null 2>&1; then
+        run_step "run $pkg tests (nextest)" cargo nextest run --locked -p "$pkg" -j "${RUST_TEST_THREADS:-2}"
+        run_step "run $pkg doctests" cargo test --doc --locked -p "$pkg"
+    else
+        run_step "run $pkg tests and doctests" cargo test --locked -p "$pkg"
+    fi
 elif want test || [[ "$tier1_part" == test-rest ]]; then
 if [[ "$tier1_part" == test-rest ]]; then
     # Exclude isolated packages from both --bins and tests: no test-rest suite
