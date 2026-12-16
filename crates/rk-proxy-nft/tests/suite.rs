@@ -7596,6 +7596,162 @@ fn rc16fc07_uninstall_flushes_the_udp_flows_a_kept_table_translated() {
     );
 }
 
+#[test]
+fn dual_stack_load_balancer_source_ranges_fail_closed_for_omitted_family() {
+    use rk_api_core::{LoadBalancerIngress, LoadBalancerStatus, ServiceStatus};
+    use rk_proxy_model::{DispatchKey, Protocol};
+    use rk_proxy_nft::{NF_DROP, NftExpr, SET_SVC_VMAP_V6, SetElemData};
+
+    let mut svc = Service {
+        metadata: ObjectMeta {
+            namespace: "default".to_owned(),
+            name: "lb-ds-fw".to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: ServiceSpec {
+            type_: "LoadBalancer".to_owned(),
+            cluster_ip: "10.96.10.9".to_owned(),
+            cluster_ips: vec!["10.96.10.9".to_owned(), "fd00:96::9".to_owned()],
+            ip_families: vec!["IPv4".to_owned(), "IPv6".to_owned()],
+            load_balancer_source_ranges: vec!["203.0.113.0/24".to_owned()],
+            ports: vec![ServicePort {
+                name: "http".to_owned(),
+                protocol: "TCP".to_owned(),
+                port: 80,
+                target_port: IntOrString::from_int(8080),
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+        ..Service::default()
+    };
+    svc.status = ServiceStatus {
+        load_balancer: LoadBalancerStatus {
+            ingress: vec![
+                LoadBalancerIngress {
+                    ip: "198.51.100.9".to_owned(),
+                    ..LoadBalancerIngress::default()
+                },
+                LoadBalancerIngress {
+                    ip: "2001:db8::9".to_owned(),
+                    ..LoadBalancerIngress::default()
+                },
+            ],
+        },
+        ..ServiceStatus::default()
+    };
+    let mut labels = BTreeMap::new();
+    labels.insert(LABEL_SERVICE_NAME.to_owned(), "lb-ds-fw".to_owned());
+    let eps_v4 = EndpointSlice {
+        metadata: ObjectMeta {
+            namespace: "default".to_owned(),
+            name: "lb-ds-fw-v4".to_owned(),
+            labels: Some(labels.clone()),
+            ..ObjectMeta::default()
+        },
+        address_type: "IPv4".to_owned(),
+        ports: Some(vec![EndpointPort {
+            name: Some("http".to_owned()),
+            protocol: Some("TCP".to_owned()),
+            port: Some(8080),
+            app_protocol: None,
+        }]),
+        endpoints: Some(vec![Endpoint {
+            addresses: Some(vec!["10.244.1.9".to_owned()]),
+            conditions: EndpointConditions {
+                ready: Some(true),
+                serving: Some(true),
+                terminating: Some(false),
+            },
+            node_name: Some("node-a".to_owned()),
+            ..Endpoint::default()
+        }]),
+        ..EndpointSlice::default()
+    };
+    let eps_v6 = EndpointSlice {
+        metadata: ObjectMeta {
+            namespace: "default".to_owned(),
+            name: "lb-ds-fw-v6".to_owned(),
+            labels: Some(labels),
+            ..ObjectMeta::default()
+        },
+        address_type: "IPv6".to_owned(),
+        ports: Some(vec![EndpointPort {
+            name: Some("http".to_owned()),
+            protocol: Some("TCP".to_owned()),
+            port: Some(8080),
+            app_protocol: None,
+        }]),
+        endpoints: Some(vec![Endpoint {
+            addresses: Some(vec!["fd00:244::9".to_owned()]),
+            conditions: EndpointConditions {
+                ready: Some(true),
+                serving: Some(true),
+                terminating: Some(false),
+            },
+            node_name: Some("node-a".to_owned()),
+            ..Endpoint::default()
+        }]),
+        ..EndpointSlice::default()
+    };
+
+    let cfg = ProxyConfig::for_node("node-a");
+    let state = ProxyState::from_snapshots(&cfg, &[svc], &[eps_v4, eps_v6]);
+
+    // IPv6 LB target MUST record `has_source_ranges = true` with empty IPv6 CIDRs.
+    let v6_key = DispatchKey::Vip {
+        ip: "2001:db8::9".parse().unwrap(),
+        protocol: Protocol::Tcp,
+        port: 80,
+    };
+    let v6_target = state.dispatch_v6.get(&v6_key).expect("v6 LB dispatch");
+    assert!(v6_target.has_source_ranges);
+    assert!(v6_target.source_ranges.is_empty());
+
+    let backend = FakeNftBackend::new();
+    let mut applier = ProxyNftApplier::new(backend).expect("applier");
+    applier.sync_full(&state).expect("sync_full");
+
+    let snap = applier.backend().state_snapshot();
+    let tbl = &snap.tables[&(NFPROTO_INET, RUSTKUBE_TABLE.to_owned())];
+    let v6_lb_ip: std::net::Ipv6Addr = "2001:db8::9".parse().unwrap();
+    let mut key_bytes = Vec::with_capacity(24);
+    key_bytes.extend_from_slice(&v6_lb_ip.octets());
+    key_bytes.extend_from_slice(&[6, 0, 0, 0]);
+    key_bytes.extend_from_slice(&80u16.to_be_bytes());
+    key_bytes.extend_from_slice(&[0, 0]);
+    let Some(SetElemData::Verdict {
+        chain: Some(fw_chain),
+        ..
+    }) = tbl.sets[SET_SVC_VMAP_V6].elements.get(&key_bytes)
+    else {
+        panic!(
+            "expected goto verdict for v6 LB VIP in {SET_SVC_VMAP_V6}: {:?}",
+            tbl.sets[SET_SVC_VMAP_V6].elements
+        );
+    };
+    assert!(
+        fw_chain.starts_with("fw_"),
+        "expected fail-closed fw_* chain for omitted IPv6 family, got {fw_chain}"
+    );
+    let rules = &tbl.chains[fw_chain.as_str()].rules;
+    assert_eq!(
+        rules.len(),
+        1,
+        "expected single unconditional drop rule: {rules:?}"
+    );
+    assert!(
+        rules[0].iter().any(|e| matches!(
+            e,
+            NftExpr::ImmediateVerdict {
+                code,
+                chain: None
+            } if *code == NF_DROP
+        )),
+        "expected NF_DROP verdict in {fw_chain}, got {rules:?}"
+    );
+}
+
 #[path = "suite/udp_r10.rs"]
 mod udp_r10;
 #[path = "suite/udp_r11.rs"]

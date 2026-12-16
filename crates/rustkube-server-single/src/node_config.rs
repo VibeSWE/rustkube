@@ -61,6 +61,9 @@ pub const KEY_POD_NETWORK_BACKEND: &str = "podNetworkBackend";
 pub const KEY_VXLAN_VNI: &str = "vxlanVNI";
 /// Key: the VXLAN UDP port (`--vxlan-port`).
 pub const KEY_VXLAN_PORT: &str = "vxlanPort";
+/// Key: the server's `--service-node-port-range` (`start-end`). Optional: an
+/// object published by an older server is read as `None` (default 30000-32767).
+pub const KEY_SERVICE_NODE_PORT_RANGE: &str = "serviceNodePortRange";
 /// Label stamped on the published object.
 pub const LABEL: (&str, &str) = ("rustkube.io/addon", "node-config");
 
@@ -91,6 +94,9 @@ pub struct NodeClusterConfig {
     /// Why the published load-balancer keys were ignored (a worker then
     /// runs no speaker and says so), while every other setting still parses.
     pub lb_invalid: Option<String>,
+    /// The server's `--service-node-port-range` (`None` when absent from an
+    /// older server's ConfigMap).
+    pub service_node_port_range: Option<rk_apiserver::alloc::NodePortRange>,
 }
 
 /// The cluster-wide pod network backend and VXLAN identity: a worker takes
@@ -135,6 +141,7 @@ impl NodeClusterConfig {
                     .then_some(cfg.lb.failover_timeout),
             },
             lb_invalid: None,
+            service_node_port_range: Some(cfg.service_node_port_range),
         })
     }
 
@@ -183,6 +190,9 @@ impl NodeClusterConfig {
                 (KEY_VXLAN_VNI.to_owned(), o.vni.to_string()),
                 (KEY_VXLAN_PORT.to_owned(), o.port.to_string()),
             ]);
+        }
+        if let Some(r) = self.service_node_port_range {
+            data.insert(KEY_SERVICE_NODE_PORT_RANGE.to_owned(), r.to_string());
         }
         data
     }
@@ -234,6 +244,17 @@ impl NodeClusterConfig {
             Ok(lb) => (lb, None),
             Err(e) => (crate::lb::PublishedLb::default(), Some(e)),
         };
+        let service_node_port_range = match data
+            .get(KEY_SERVICE_NODE_PORT_RANGE)
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+        {
+            None => None,
+            Some(v) => Some(
+                v.parse::<rk_apiserver::alloc::NodePortRange>()
+                    .map_err(|e| format!("{}: {e}", bad(KEY_SERVICE_NODE_PORT_RANGE, v)))?,
+            ),
+        };
         Ok(Self {
             cluster_dns,
             cluster_domain: domain,
@@ -244,6 +265,7 @@ impl NodeClusterConfig {
             overlay_invalid,
             lb,
             lb_invalid,
+            service_node_port_range,
         })
     }
 

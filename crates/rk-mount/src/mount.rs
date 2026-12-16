@@ -168,14 +168,16 @@ impl MountPropagation {
     ///   without the bind's `MOUNT_ATTR_RDONLY` or `MOUNT_ATTR_IDMAP`, so
     ///   neither guarantee could be kept for it.
     ///
-    /// **Deliberate security divergence from upstream Kubernetes
-    /// (`pkg/kubelet/kubelet_pods.go:468`):** upstream permits non-privileged
-    /// `HostToContainer` pods (accepting unhardened late submounts). In
-    /// RustKube, non-privileged `HostToContainer` pods — such as
-    /// `node-exporter` mounting host paths with `HostToContainer` — fail
-    /// before payload startup with `CreateContainerConfigError` /
-    /// `CreateContainerError` and must either use `mountPropagation: None` or
-    /// run with `securityContext.privileged: true`.
+    /// Authorizes `self` per upstream Kubernetes (`pkg/kubelet/kubelet_pods.go:468`
+    /// & KEP-127 user namespaces):
+    /// * `None` (`rprivate`): always allowed;
+    /// * `HostToContainer` (`rslave`): allowed for both privileged and
+    ///   non-privileged containers and on read-only mounts (required by
+    ///   `node-exporter`, `fluent-bit`, `promtail`, etc.); disallowed in pods
+    ///   with `hostUsers: false` (submounts propagated in later would not be
+    ///   idmapped);
+    /// * `Bidirectional` (`rshared`): requires `securityContext.privileged: true`,
+    ///   a writable mount, and `hostUsers: true` (host user namespace).
     ///
     /// # Errors
     /// The violated rule.
@@ -186,17 +188,16 @@ impl MountPropagation {
         user_namespaced: bool,
     ) -> Result<(), &'static str> {
         match self {
-            Self::None => Ok(()),
-            Self::HostToContainer | Self::Bidirectional if !privileged => Err(
+            Self::Bidirectional if !privileged => Err(
                 "is available only to privileged containers (late host submounts cannot be hardened with nodev,nosuid/ro,noexec)",
             ),
-            _ if read_only => Err(
+            Self::Bidirectional if read_only => Err(
                 "is not allowed on a read-only mount (submounts propagated in later would not be read-only)",
             ),
-            _ if user_namespaced => Err(
+            Self::HostToContainer | Self::Bidirectional if user_namespaced => Err(
                 "is not allowed in a pod with hostUsers: false (submounts propagated in later would not be idmapped)",
             ),
-            _ => Ok(()),
+            Self::None | Self::HostToContainer | Self::Bidirectional => Ok(()),
         }
     }
 }
@@ -970,11 +971,17 @@ mod tests {
         // `authorize(privileged, read_only, user_namespaced)`.
         for (p, privileged, ro, userns, want) in [
             (M::None, false, true, true, None),
-            (M::HostToContainer, false, false, false, Some("privileged")),
-            (M::HostToContainer, false, true, false, Some("privileged")),
-            (M::HostToContainer, false, false, true, Some("privileged")),
+            (M::HostToContainer, false, false, false, None),
+            (M::HostToContainer, false, true, false, None),
+            (
+                M::HostToContainer,
+                false,
+                false,
+                true,
+                Some("hostUsers: false"),
+            ),
             (M::HostToContainer, true, false, false, None),
-            (M::HostToContainer, true, true, false, Some("read-only")),
+            (M::HostToContainer, true, true, false, None),
             (
                 M::HostToContainer,
                 true,

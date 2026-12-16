@@ -319,6 +319,10 @@ pub const OUTCOME_FLAG_TRUNCATED: u8 = 0x01;
 pub const OUTCOME_FLAG_NODATA: u8 = 0x02;
 /// Set when the catalog answered authoritatively (`AA = 1`).
 pub const OUTCOME_FLAG_AUTHORITATIVE: u8 = 0x04;
+/// Set when an `ExternalName` Service resolved to an out-of-zone target for a
+/// non-`CNAME` query, signalling the recursive server to chase the terminal
+/// CNAME target via upstream resolvers and stitch the answer RRs.
+pub const OUTCOME_FLAG_CHASE_CNAME: u8 = 0x08;
 
 /// Result of resolving a DNS query packet against a [`DnsCatalog`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1717,7 +1721,15 @@ impl DnsCatalog {
         };
         let Some(prefix) = self.strip_cluster_domain(&target_wn) else {
             // Out-of-zone CNAME target: return NOERROR + CNAME chain without SOA.
-            return finish_outcome(rb, Rcode::NOERROR, false, false);
+            // For non-CNAME queries (A/AAAA/SRV/TXT/etc.), flag for recursive
+            // upstream chasing by the server worker.
+            let mut outcome = finish_outcome(rb, Rcode::NOERROR, false, false);
+            if qtype != RecordType::CNAME {
+                if let ResolveOutcome::Responded { flags, .. } = &mut outcome {
+                    *flags |= OUTCOME_FLAG_CHASE_CNAME;
+                }
+            }
+            return outcome;
         };
 
         self.resolve_in_zone_cname_target(&target_wn, terminal_target, prefix, qtype, rb)

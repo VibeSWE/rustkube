@@ -2210,31 +2210,6 @@ fn volume_mount_propagation() {
             with(P::Bidirectional, true),
             "read-only",
         ),
-        // B1 (Astra R2 P0): a writable, shared CSI-style host bind under
-        // `--volume-root` (`host_path: false, source_fd: false`) consumed by a
-        // non-privileged pod with `HostToContainer` is refused at create — even
-        // when all capabilities are set without `privileged: true`.
-        (
-            "csi-h2c-unpriv",
-            false,
-            CAP_SYS_ADMIN,
-            with(P::HostToContainer, false),
-            "privileged",
-        ),
-        (
-            "csi-h2c-caps-only",
-            false,
-            all,
-            with(P::HostToContainer, false),
-            "privileged",
-        ),
-        (
-            "h2c-ro",
-            true,
-            all,
-            with(P::HostToContainer, true),
-            "read-only",
-        ),
         // Path-based hostPath (no passed fd) is rejected, never exempted.
         ("hp-path-only", true, all, path_only_hp, "passed source fd"),
         // source_fd: true without an attached fd is rejected.
@@ -2252,35 +2227,6 @@ fn volume_mount_propagation() {
             .to_string();
         println!("RK e2e propagation refused {id}: {e}");
         assert!(e.contains(why), "{id}: {e}");
-    }
-    // B1 (Astra R1 P0): non-privileged `HostToContainer` on a passed-fd
-    // `hostPath` is refused at create even when all capabilities are set
-    // (late host submounts arriving via `MS_SLAVE` cannot be hardened).
-    let hp_h2c_spec = rustkube_rt::api::MountSpec {
-        propagation: P::HostToContainer,
-        host_path: true,
-        source_fd: true,
-        ..vol_mount(&host_vol, "", "/vol", false)
-    };
-    for (id, caps) in [("hp-h2c-unpriv", CAP_SYS_ADMIN), ("hp-h2c-caps-only", all)] {
-        let hp_fd = rustix::fs::openat2(
-            rustix::fs::CWD,
-            &host_vol,
-            rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::empty(),
-            rustix::fs::ResolveFlags::NO_MAGICLINKS,
-        )
-        .unwrap();
-        let e = c
-            .create_container_with_fds(
-                spec_for(id, false, caps, vec![hp_h2c_spec.clone()]),
-                &[std::os::fd::AsFd::as_fd(&hp_fd)],
-            )
-            .unwrap_err()
-            .to_string();
-        drop(hp_fd);
-        println!("RK e2e propagation refused {id}: {e}");
-        assert!(e.contains("privileged"), "{id}: {e}");
     }
     // Launch-time: a private source can never propagate back.
     let bp = ContainerId::new("bidi-private").unwrap();

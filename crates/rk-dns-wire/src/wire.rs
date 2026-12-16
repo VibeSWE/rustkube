@@ -1682,6 +1682,36 @@ impl<'a> ResponseBuilder<'a> {
         AppendOutcome::Added
     }
 
+    /// Appends an arbitrary Answer RR with a custom owner wire name and raw RDATA.
+    pub fn add_answer_raw_owned(
+        &mut self,
+        owner_wire: &[u8],
+        rtype: RecordType,
+        rclass: DnsClass,
+        ttl: u32,
+        rdata: &[u8],
+    ) -> AppendOutcome {
+        let cp = self.checkpoint();
+        if !self.write_compressed_wire_name(owner_wire) {
+            self.rollback(cp);
+            self.set_truncated();
+            return AppendOutcome::Truncated;
+        }
+        let Some(rdlen_pos) = self.reserve_rr_header(rtype, rclass, ttl) else {
+            self.rollback(cp);
+            self.set_truncated();
+            return AppendOutcome::Truncated;
+        };
+        let rdata_start = self.pos;
+        if !self.write_bytes(rdata) || !self.patch_rdlength(rdlen_pos, rdata_start) {
+            self.rollback(cp);
+            self.set_truncated();
+            return AppendOutcome::Truncated;
+        }
+        self.ancount = self.ancount.saturating_add(1);
+        AppendOutcome::Added
+    }
+
     /// Appends a `SOA` record to the Answer section (when `QTYPE == SOA` at zone apex).
     pub fn add_answer_soa(&mut self, soa: &SoaParams<'_>) -> AppendOutcome {
         self.add_soa_internal(soa, false)

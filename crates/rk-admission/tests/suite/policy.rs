@@ -1297,3 +1297,71 @@ fn request_options_carry_decoded_operation_options() {
         })
     );
 }
+
+#[test]
+fn match_conditions_reject_policy_variables_in_scope() {
+    let mut vap = ValidatingAdmissionPolicy {
+        metadata: meta("vap-mc-no-vars"),
+        spec: ValidatingAdmissionPolicySpec {
+            match_constraints: Some(Box::new(constraints())),
+            variables: vec![Variable {
+                name: "isProd".to_owned(),
+                expression: "object.metadata.name == 'prod'".to_owned(),
+            }],
+            match_conditions: vec![MatchCondition {
+                name: "uses-var".to_owned(),
+                expression: "variables.isProd".to_owned(),
+            }],
+            validations: vec![Validation {
+                expression: "variables.isProd".to_owned(),
+                ..Validation::default()
+            }],
+            ..ValidatingAdmissionPolicySpec::default()
+        },
+        ..ValidatingAdmissionPolicy::default()
+    };
+    let compiled_vap = validating::compile_policy(&vap);
+    assert!(
+        compiled_vap
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("matchConditions")),
+        "VAP matchConditions must reject variables.*: {:?}",
+        compiled_vap.error
+    );
+
+    // Validations CAN still reference variables.* once matchConditions does not.
+    vap.spec.match_conditions[0].expression = "object.metadata.name != 'skip'".to_owned();
+    let ok_vap = validating::compile_policy(&vap);
+    assert!(ok_vap.error.is_none(), "{:?}", ok_vap.error);
+
+    let map = MutatingAdmissionPolicy {
+        metadata: meta("map-mc-no-vars"),
+        spec: MutatingAdmissionPolicySpec {
+            match_constraints: Some(Box::new(constraints())),
+            variables: vec![Variable {
+                name: "isProd".to_owned(),
+                expression: "object.metadata.name == 'prod'".to_owned(),
+            }],
+            match_conditions: vec![MatchCondition {
+                name: "uses-var".to_owned(),
+                expression: "variables.isProd".to_owned(),
+            }],
+            mutations: vec![apply_cfg(
+                "Object{metadata: Object.metadata{labels: {'a': 'b'}}}",
+            )],
+            reinvocation_policy: "Never".to_owned(),
+            ..MutatingAdmissionPolicySpec::default()
+        },
+        ..MutatingAdmissionPolicy::default()
+    };
+    let compiled_map = mutating::compile_policy(&map);
+    assert!(
+        compiled_map
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("matchConditions")),
+        "MAP matchConditions must reject variables.*: {:?}",
+        compiled_map.error
+    );
+}

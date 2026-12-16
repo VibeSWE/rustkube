@@ -2811,6 +2811,7 @@ fn manual_state_at(vip: IpAddr, ports: &[(u16, u16, Protocol)]) -> ProxyState {
                 external_ips: BTreeSet::new(),
                 load_balancer_ips: BTreeSet::new(),
                 load_balancer_source_ranges: Vec::new(),
+                has_load_balancer_source_ranges: false,
                 internal_traffic_policy: TrafficPolicy::Cluster,
                 external_traffic_policy: TrafficPolicy::Cluster,
                 session_affinity: SessionAffinity::None,
@@ -2834,6 +2835,7 @@ fn manual_state_at(vip: IpAddr, ports: &[(u16, u16, Protocol)]) -> ProxyState {
                 traffic_class: TrafficClass::Internal,
                 masquerade: false,
                 source_ranges: Vec::new(),
+                has_source_ranges: false,
             },
         );
     }

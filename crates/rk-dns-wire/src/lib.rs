@@ -53,9 +53,9 @@ pub use cache::{
 pub use catalog::{
     CatalogBuilder, CatalogConfig, DEFAULT_CLUSTER_DOMAIN, DEFAULT_NEGATIVE_TTL_SECONDS,
     DEFAULT_TTL_SECONDS, DnsCatalog, EndpointRecord, K8S_DNS_SPEC_VERSION,
-    OUTCOME_FLAG_AUTHORITATIVE, OUTCOME_FLAG_NODATA, OUTCOME_FLAG_TRUNCATED, PodLookupMode,
-    PodRecord, PortProtocol, ResolveOutcome, ServiceKind, ServicePort, ServiceRecord,
-    parse_dashed_pod_ip, parse_reverse_arpa,
+    OUTCOME_FLAG_AUTHORITATIVE, OUTCOME_FLAG_CHASE_CNAME, OUTCOME_FLAG_NODATA,
+    OUTCOME_FLAG_TRUNCATED, PodLookupMode, PodRecord, PortProtocol, ResolveOutcome, ServiceKind,
+    ServicePort, ServiceRecord, parse_dashed_pod_ip, parse_reverse_arpa,
 };
 pub use error::{DnsError, DnsErrorKind};
 #[cfg(unix)]

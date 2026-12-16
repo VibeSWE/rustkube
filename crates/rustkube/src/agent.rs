@@ -578,6 +578,9 @@ pub struct AgentConfig {
     /// The control plane's pod network policy (published, [`cluster_settings`]):
     /// every Node podCIDR the default pod network routes must fit it (F-126).
     pub pod_network: Option<rustkube_server_single::node_ipam::NodeCidrPolicy>,
+    /// Cluster-wide Service NodePort range published by the control plane
+    /// (`None`: use the Kubernetes default `30000-32767`).
+    pub service_node_port_range: Option<rk_apiserver::alloc::NodePortRange>,
     /// Fill unset cluster settings from the control plane after enrollment
     /// ([`cluster_settings`], F-124): set by the command line for a real
     /// runtime joining a RustKube control plane (not `--kubeconfig`).
@@ -644,6 +647,7 @@ impl AgentConfig {
             cluster_domain: DEFAULT_CLUSTER_DOMAIN.to_owned(),
             cluster_domain_explicit: false,
             pod_network: None,
+            service_node_port_range: None,
             cluster_settings_from_server: false,
             resolv_conf: PathBuf::from(DEFAULT_RESOLV_CONF),
             fallback_servers: Vec::new(),
@@ -3951,7 +3955,29 @@ async fn start_proxy(
     client: &RemoteClient,
     shutdown: ShutdownSignal,
 ) -> Result<Option<ProxyTask>, AgentError> {
-    let pcfg = ProxyControllerConfig::for_node(cfg.node_name.clone());
+    let mut pcfg = ProxyControllerConfig::for_node(cfg.node_name.clone());
+    if let Some(policy) = cfg.pod_network {
+        if let Ok(cidr) =
+            rk_proxy::rk_proxy_model::Ipv4Cidr::new(policy.cluster.addr, policy.cluster.prefix)
+        {
+            pcfg.proxy.cluster_cidrs = vec![rk_proxy::rk_proxy_model::IpCidr::V4(cidr)];
+        }
+    } else if let Some(raw) = cfg.pod_cidr.as_deref() {
+        if let Ok(cidr) = rk_proxy::rk_proxy_model::IpCidr::parse(raw) {
+            pcfg.proxy.cluster_cidrs = vec![cidr];
+        }
+    }
+    if let Some(range) = cfg.service_node_port_range {
+        pcfg.proxy.node_port_range = (range.start(), range.end());
+    }
+    pcfg.proxy.node_zone = cfg
+        .labels
+        .get("topology.kubernetes.io/zone")
+        .or_else(|| cfg.labels.get("failure-domain.beta.kubernetes.io/zone"))
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned);
+    pcfg.watch_node_zone = true;
     let table = pcfg.table_name.clone();
     let data_dir = cfg.data_dir.as_path();
     let task = match &cfg.proxy {
@@ -4033,6 +4059,9 @@ async fn resolve_from_server(
         ))
         .await?;
         cluster_settings::apply(cfg, &s, needs);
+        if s.service_node_port_range.is_some() {
+            cfg.service_node_port_range = s.service_node_port_range;
+        }
         if netpol {
             cluster_settings::apply_netpol(cfg, &s)?;
         }
@@ -4059,6 +4088,9 @@ async fn resolve_from_server(
         };
         match Box::pin(cluster_settings::fetch(client, wait, needs)).await {
             Ok(s) => {
+                if s.service_node_port_range.is_some() {
+                    cfg.service_node_port_range = s.service_node_port_range;
+                }
                 if netpol {
                     cluster_settings::apply_netpol(cfg, &s)?;
                 }

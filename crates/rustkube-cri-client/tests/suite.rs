@@ -3130,9 +3130,7 @@ async fn propagating_host_paths_are_handed_directly_when_authorized() {
     };
     for (name, p, privileged, ro, why) in [
         ("unpriv", P::Bidirectional, false, false, "privileged"),
-        ("h2c-unpriv", P::HostToContainer, false, false, "privileged"),
         ("bidiro", P::Bidirectional, true, true, "read-only"),
-        ("h2cro", P::HostToContainer, true, true, "read-only"),
     ] {
         let e = rt
             .create_container(&mk(name, p, privileged, ro))
@@ -3146,14 +3144,16 @@ async fn propagating_host_paths_are_handed_directly_when_authorized() {
         0,
         "refused before create"
     );
-    for (i, (name, p, privileged)) in [
-        ("bidi", P::Bidirectional, true),
-        ("h2c", P::HostToContainer, true),
+    for (i, (name, p, privileged, ro)) in [
+        ("bidi", P::Bidirectional, true, false),
+        ("h2c", P::HostToContainer, true, false),
+        ("h2c-unpriv", P::HostToContainer, false, false),
+        ("h2c-ro", P::HostToContainer, false, true),
     ]
     .into_iter()
     .enumerate()
     {
-        let c = mk(name, p, privileged, false);
+        let c = mk(name, p, privileged, ro);
         rt.create_container(&c).await.expect(name);
         let m = srv
             .mock

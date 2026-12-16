@@ -150,7 +150,7 @@ fn compile_spec(
     out.variables = cel::compile_variables(&s.variables)?;
     let names = variable_names(&out.variables);
     out.match_conditions =
-        compile_match_conditions(&s.match_conditions, &names).map_err(|e| format!("spec.{e}"))?;
+        compile_match_conditions(&s.match_conditions, &[]).map_err(|e| format!("spec.{e}"))?;
     if s.validations.is_empty() && s.audit_annotations.is_empty() {
         return Err(
             "spec: Required value: validations or auditAnnotations must contain at least one item"
@@ -547,14 +547,17 @@ fn eval_once(
     } else {
         base_act
     };
-    let mut ev = Evaluator::new(act, &p.variables).with_authorizer(authorizer);
+    let mut mc_ev = Evaluator::new(act, &[]).with_authorizer(authorizer);
     let mut out = Evaluated {
         violations: Vec::new(),
         audit_error: None,
     };
-    if !eval_match_conditions(&p.match_conditions, &mut ev)? {
+    if !eval_match_conditions(&p.match_conditions, &mut mc_ev)? {
         return Ok(out);
     }
+    let mut ev = Evaluator::new(act, &p.variables)
+        .with_cost_used(mc_ev.cost_used())
+        .with_authorizer(authorizer);
     for (index, v) in p.validations.iter().enumerate() {
         let message = match ev.eval_bool(&v.expr) {
             Ok(false) => message_of(v, &mut ev),

@@ -79,7 +79,7 @@ fn compile_spec(
     out.variables = cel::compile_variables(&s.variables)?;
     let names: Vec<String> = out.variables.iter().map(|v| v.name.clone()).collect();
     out.match_conditions =
-        compile_match_conditions(&s.match_conditions, &names).map_err(|e| format!("spec.{e}"))?;
+        compile_match_conditions(&s.match_conditions, &[]).map_err(|e| format!("spec.{e}"))?;
     if s.mutations.is_empty() {
         return Err(
             "spec.mutations: Required value: mutations must contain at least one item".to_owned(),
@@ -452,7 +452,7 @@ impl MutatingPolicyHook {
                     }
                 }
             };
-            let mut ev = Evaluator::new(&act, &p.variables)
+            let mut ev = Evaluator::new(&act, &[])
                 .with_cost_used(cost)
                 .with_authorizer(m.authorizer);
             let holds = eval_match_conditions(&p.match_conditions, &mut ev);

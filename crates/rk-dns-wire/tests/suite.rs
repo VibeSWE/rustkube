@@ -3504,3 +3504,136 @@ fn golden_response_bytes_compression_pointer_choices() {
     const GOLDEN: u64 = 0; // owner pins from 87613e85
     assert_eq!(h, GOLDEN, "golden response digest measured {h:#018x}");
 }
+
+#[test]
+fn external_name_out_of_zone_cname_chased_recursively_udp_and_tcp() {
+    let (upstream_udp, upstream_tcp, upstream_addr) = bind_dual_transport_mock();
+    upstream_udp
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    upstream_tcp.set_nonblocking(true).unwrap();
+
+    let stop_mock = Arc::new(AtomicBool::new(false));
+    let mock_stop = Arc::clone(&stop_mock);
+    let mock_thread = thread::Builder::new()
+        .name("mock-ext-cname-up".to_owned())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let mut mock_cat_b = CatalogBuilder::with_config(CatalogConfig {
+                cluster_domain: "example".to_owned(),
+                ..CatalogConfig::default()
+            });
+            mock_cat_b.add_service(ServiceRecord::cluster_ip(
+                "ext",
+                "api",
+                vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42))],
+                vec![],
+            ));
+            let mock_cat = mock_cat_b.build().unwrap();
+            let mut rx = [0u8; 2048];
+            let mut tx = [0u8; 2048];
+            while !mock_stop.load(Ordering::Acquire) {
+                if let Ok((n, peer)) = upstream_udp.recv_from(&mut rx) {
+                    if n >= DNS_HEADER_LEN {
+                        if let ResolveOutcome::Responded { len, .. } =
+                            mock_cat.resolve_packet(&rx[..n], Transport::Udp, 1232, true, &mut tx)
+                        {
+                            drop(upstream_udp.send_to(&tx[..len], peer));
+                        }
+                    }
+                }
+                if let Ok((mut stream, _)) = upstream_tcp.accept() {
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(1)))
+                        .unwrap();
+                    let mut len_hdr = [0u8; 2];
+                    if stream.read_exact(&mut len_hdr).is_ok() {
+                        let req_len = usize::from(u16::from_be_bytes(len_hdr));
+                        if req_len >= DNS_HEADER_LEN
+                            && req_len <= rx.len()
+                            && stream.read_exact(&mut rx[..req_len]).is_ok()
+                        {
+                            if let ResolveOutcome::Responded { len, .. } = mock_cat.resolve_packet(
+                                &rx[..req_len],
+                                Transport::Tcp,
+                                1232,
+                                true,
+                                &mut tx,
+                            ) {
+                                let out_len = u16::try_from(len).unwrap().to_be_bytes();
+                                drop(stream.write_all(&out_len));
+                                drop(stream.write_all(&tx[..len]));
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .unwrap();
+
+    let mut cat_b = CatalogBuilder::new();
+    cat_b.add_service(ServiceRecord::external_name(
+        "default",
+        "ext-api",
+        "api.ext.svc.example",
+    ));
+    let cat = Arc::new(cat_b.build().unwrap());
+    let mut cfg = DnsServerConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
+    cfg.tcp_bind = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+    cfg.upstreams = vec![upstream_addr];
+    cfg.upstream_timeout = Duration::from_secs(2);
+    let server = DnsServer::start(cfg, cat).expect("start dns server");
+
+    let q = build_query(
+        0xCAFE,
+        "ext-api.default.svc.cluster.local",
+        RecordType::A,
+        Some(1232),
+    );
+
+    // 1. UDP chase: must return CNAME + chased A (198.51.100.42), NOERROR, RA=1.
+    let udp_resp = decode_response(&udp_exchange(server.udp_local_addr(), &q));
+    assert_eq!(udp_resp.header.id, 0xCAFE);
+    assert_eq!(udp_resp.full_rcode(), Rcode::NOERROR);
+    assert!(udp_resp.header.ra());
+    assert!(
+        udp_resp.answers.len() >= 2,
+        "expected CNAME + chased A in UDP answer, got {:?}",
+        udp_resp.answers
+    );
+    assert!(
+        udp_resp
+            .answers
+            .iter()
+            .any(|a| matches!(a.rdata, DecodedRdata::Cname(_))),
+        "missing CNAME in UDP reply: {:?}",
+        udp_resp.answers
+    );
+    assert!(
+        udp_resp
+            .answers
+            .iter()
+            .any(|a| a.rdata == DecodedRdata::A(Ipv4Addr::new(198, 51, 100, 42))),
+        "missing chased A=198.51.100.42 in UDP reply: {:?}",
+        udp_resp.answers
+    );
+
+    // 2. TCP chase: same CNAME + A answer over TCP.
+    let tcp_resp = decode_response(&tcp_exchange(server.tcp_local_addr().unwrap(), &q));
+    assert_eq!(tcp_resp.header.id, 0xCAFE);
+    assert_eq!(tcp_resp.full_rcode(), Rcode::NOERROR);
+    assert!(tcp_resp.answers.len() >= 2);
+    assert!(
+        tcp_resp
+            .answers
+            .iter()
+            .any(|a| a.rdata == DecodedRdata::A(Ipv4Addr::new(198, 51, 100, 42))),
+        "missing chased A=198.51.100.42 in TCP reply: {:?}",
+        tcp_resp.answers
+    );
+
+    server.shutdown();
+    stop_mock.store(true, Ordering::Release);
+    drop(mock_thread.join());
+}
