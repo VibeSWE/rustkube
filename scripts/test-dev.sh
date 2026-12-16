@@ -120,7 +120,7 @@ refuse 'is not a Forge v0.2.1 installation' RUSTKUBE_FORGE_HOME="$other" ./dev c
 mkdir -p "$work/.cargo/bin"
 mv "$bin/cargo-nextest" "$work/.cargo/bin/"
 invoke ./scripts/verify-crate.sh rk-wire >"$work/scoped"
-grep -Fxq 'cargo fmt --all -- --check' "$work/scoped"
+grep -Fxq 'cargo fmt -p rk-wire -- --check' "$work/scoped"
 grep -Fxq 'forge run --locked --package xtask -- ci-fast --ledger conformance/ledger.toml' "$work/scoped"
 grep -Fxq 'forge clippy --locked -p rk-wire --no-deps --all-targets -- -D warnings' "$work/scoped"
 grep -Fxq 'forge --color=auto test --no-run --locked -p rk-wire' "$work/scoped"
@@ -159,10 +159,11 @@ scoped_failure 42 PATH="$bin" RUSTKUBE_DEV_TOOL=cargo PROBE_EXIT=0 NEXTEST_EXIT=
 grep -Fxq 'cargo nextest run --locked -p rk-wire' "$work/scoped"
 scoped_failure 2 PATH="$bin" PROBE_EXIT=0 ./scripts/verify-crate.sh rk-wire
 grep -q 'Forge needs a cargo-nextest executable' "$work/stderr"
-for builder in forge cargo; do
-    invoke PATH="$bin" RUSTKUBE_DEV_TOOL="$builder" PROBE_EXIT=1 ./scripts/verify-crate.sh rk-wire >"$work/scoped"
-    grep -Fxq "$builder test --locked -p rk-wire" "$work/scoped"
-done
+invoke PATH="$bin" RUSTKUBE_DEV_TOOL=forge PROBE_EXIT=1 ./scripts/verify-crate.sh rk-wire >"$work/scoped"
+grep -Fxq 'forge test --fast --locked -p rk-wire' "$work/scoped"
+grep -Fxq 'forge test --doc --locked -p rk-wire' "$work/scoped"
+invoke PATH="$bin" RUSTKUBE_DEV_TOOL=cargo PROBE_EXIT=1 ./scripts/verify-crate.sh rk-wire >"$work/scoped"
+grep -Fxq 'cargo test --locked -p rk-wire' "$work/scoped"
 mv "$work/nextest" "$work/.cargo/bin/cargo-nextest"
 
 # Cargo stays the tool for formatting, explicit toolchains, CI and releases.

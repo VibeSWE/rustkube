@@ -56,7 +56,7 @@ pub mod diagnose;
 pub mod dns;
 pub mod entry;
 pub mod error;
-pub mod forward_accept;
+pub use rustkube_server_podnet::forward_accept;
 pub mod ha_server;
 pub mod ha_voter;
 pub mod heap_trim;
@@ -68,7 +68,7 @@ pub mod kubelet_configz;
 pub mod kubelet_env;
 pub mod lb;
 mod lease_fence;
-pub mod log;
+pub use rustkube_server_base::log;
 // Split into its own crate (compiles in parallel with rk-apiserver);
 // `crate::managed_rt::…` paths stay valid.
 #[cfg(unix)]
@@ -89,7 +89,7 @@ pub mod node_role;
 use rustkube_server_node_stream as node_stream;
 pub mod pki;
 pub mod pod_cidr_migration;
-pub mod pod_masq;
+pub use rustkube_server_podnet::pod_masq;
 pub mod pod_overlay;
 #[cfg(unix)]
 pub mod proxy_owner;

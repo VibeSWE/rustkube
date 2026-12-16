@@ -30,14 +30,15 @@ static BLOB: &[u8] = include_bytes!("builtin_meta.json.gz");
 const MAX_JSON: u64 = 8 * 1024 * 1024;
 
 /// The Kubernetes release the metadata was extracted from.
-pub(crate) const KUBERNETES: &str = "v1.37.3";
+pub const KUBERNETES: &str = "v1.37.3";
 
 /// Transiently loaded upstream metadata map (dropped immediately after
 /// OpenAPI rendering completes so ~3.5–5 MiB of parsed JSON DOM is never
 /// pinned for the process lifetime).
-pub(crate) type MetaMap = Map<String, Value>;
+pub type MetaMap = Map<String, Value>;
 
-pub(crate) fn load() -> MetaMap {
+/// Loads and decompresses the built-in upstream OpenAPI metadata table.
+pub fn load() -> MetaMap {
     let mut json = Vec::new();
     if flate2::read::GzDecoder::new(BLOB)
         .take(MAX_JSON)
@@ -64,16 +65,16 @@ pub(crate) fn load() -> MetaMap {
 /// Upstream metadata of definition `name`
 /// (`io.k8s.api.core.v1.ContainerPort`).
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct DefMeta<'a>(&'a Map<String, Value>);
+pub struct DefMeta<'a>(&'a Map<String, Value>);
 
 impl<'a> DefMeta<'a> {
     /// The definition's `description`.
-    pub(crate) fn description(self) -> Option<&'a str> {
+    pub fn description(self) -> Option<&'a str> {
         self.0.get("d").and_then(Value::as_str)
     }
 
     /// The explicit `required` list (empty when upstream has none).
-    pub(crate) fn required(self) -> impl Iterator<Item = &'a str> {
+    pub fn required(self) -> impl Iterator<Item = &'a str> {
         self.0
             .get("r")
             .and_then(Value::as_array)
@@ -91,7 +92,7 @@ impl<'a> DefMeta<'a> {
     }
 
     /// `(description, default)` of property `prop`.
-    pub(crate) fn property(self, prop: &str) -> (Option<&'a str>, Option<&'a Value>) {
+    pub fn property(self, prop: &str) -> (Option<&'a str>, Option<&'a Value>) {
         let p = self.prop(prop);
         (
             p.and_then(|p| p.get("d")).and_then(Value::as_str),
@@ -101,7 +102,7 @@ impl<'a> DefMeta<'a> {
 
     /// Every property upstream describes, defaults or enumerates.
     #[cfg(test)]
-    pub(crate) fn property_names(self) -> impl Iterator<Item = &'a str> {
+    pub fn property_names(self) -> impl Iterator<Item = &'a str> {
         self.0
             .get("p")
             .and_then(Value::as_object)
@@ -112,7 +113,7 @@ impl<'a> DefMeta<'a> {
     /// Upstream's `+enum` values of property `prop`: on the property
     /// itself, on its array `items`, and on its map values
     /// (`additionalProperties`).
-    pub(crate) fn enums(self, prop: &str) -> Enums<'a> {
+    pub fn enums(self, prop: &str) -> Enums<'a> {
         let p = self.prop(prop);
         let get = |k: &str| p.and_then(|p| p.get(k)).filter(|v| v.is_array());
         Enums {
@@ -125,7 +126,7 @@ impl<'a> DefMeta<'a> {
 
 /// The `enum` arrays of one property ([`DefMeta::enums`]).
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Enums<'a> {
+pub struct Enums<'a> {
     /// `enum` of the property's own (scalar) schema.
     pub value: Option<&'a Value>,
     /// `enum` of its `items` schema.
@@ -135,7 +136,7 @@ pub(crate) struct Enums<'a> {
 }
 
 /// The metadata of definition `name`, if upstream defines it.
-pub(crate) fn definition<'a>(defs: &'a MetaMap, name: &str) -> Option<DefMeta<'a>> {
+pub fn definition<'a>(defs: &'a MetaMap, name: &str) -> Option<DefMeta<'a>> {
     defs.get(name).and_then(Value::as_object).map(DefMeta)
 }
 

@@ -48,14 +48,14 @@
 //!   documents are served unchanged: an extension can never break built-in
 //!   OpenAPI.
 
-pub mod bundle;
 pub mod decltype;
-pub mod gnostic;
-pub mod gnostic_v3;
-pub(crate) mod meta;
-pub(crate) mod paths;
-pub(crate) mod schema;
-pub(crate) mod tables;
+pub use rk_apiserver_openapi::{bundle, gnostic, gnostic_v3};
+pub(crate) use rk_apiserver_openapi::{meta, paths, tables};
+
+#[cfg(test)]
+mod bundle_tests;
+#[cfg(test)]
+mod paths_tests;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};

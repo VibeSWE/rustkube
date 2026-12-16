@@ -37,18 +37,17 @@ use rk_api_meta::{Quantity, Time};
 use serde_json::{Map, Value};
 
 /// Other-metrics annotation.
-pub(crate) const METRIC_SPECS_ANNOTATION: &str = "autoscaling.alpha.kubernetes.io/metrics";
+pub const METRIC_SPECS_ANNOTATION: &str = "autoscaling.alpha.kubernetes.io/metrics";
 /// Current-metrics annotation.
-pub(crate) const METRIC_STATUSES_ANNOTATION: &str =
-    "autoscaling.alpha.kubernetes.io/current-metrics";
+pub const METRIC_STATUSES_ANNOTATION: &str = "autoscaling.alpha.kubernetes.io/current-metrics";
 /// Conditions annotation.
-pub(crate) const CONDITIONS_ANNOTATION: &str = "autoscaling.alpha.kubernetes.io/conditions";
+pub const CONDITIONS_ANNOTATION: &str = "autoscaling.alpha.kubernetes.io/conditions";
 /// Behavior annotation.
-pub(crate) const BEHAVIOR_ANNOTATION: &str = "autoscaling.alpha.kubernetes.io/behavior";
+pub const BEHAVIOR_ANNOTATION: &str = "autoscaling.alpha.kubernetes.io/behavior";
 
 /// Every annotation `DropRoundTripHorizontalPodAutoscalerAnnotations`
 /// removes (the two tolerance annotations are reserved but never produced).
-pub(crate) const ROUND_TRIP_ANNOTATIONS: [&str; 6] = [
+pub const ROUND_TRIP_ANNOTATIONS: [&str; 6] = [
     METRIC_SPECS_ANNOTATION,
     BEHAVIOR_ANNOTATION,
     "autoscaling.alpha.kubernetes.io/scale-down-tolerance",
@@ -59,13 +58,12 @@ pub(crate) const ROUND_TRIP_ANNOTATIONS: [&str; 6] = [
 
 /// The status-carrying round-trip annotations (a v1 main-resource update
 /// must not change them: they are status).
-pub(crate) const STATUS_ANNOTATIONS: [&str; 2] =
-    [METRIC_STATUSES_ANNOTATION, CONDITIONS_ANNOTATION];
+pub const STATUS_ANNOTATIONS: [&str; 2] = [METRIC_STATUSES_ANNOTATION, CONDITIONS_ANNOTATION];
 
 /// `DropRoundTripHorizontalPodAutoscalerAnnotations`: the v2 conversions
 /// apply it in both directions, so a v2 object never carries a reserved
 /// annotation in a request, in storage or in a response.
-pub(crate) fn drop_round_trip_annotations(annotations: &mut Option<BTreeMap<String, String>>) {
+pub fn drop_round_trip_annotations(annotations: &mut Option<BTreeMap<String, String>>) {
     if let Some(a) = annotations.as_mut() {
         for key in ROUND_TRIP_ANNOTATIONS {
             a.remove(key);
@@ -354,7 +352,7 @@ fn rules_internal(r: Option<&v2::HPAScalingRules>) -> String {
 }
 
 /// `Convert_autoscaling_HorizontalPodAutoscaler_To_v1_HorizontalPodAutoscaler`.
-pub(crate) fn v2_to_v1(hpa: &v2::HorizontalPodAutoscaler) -> HpaV1 {
+pub fn v2_to_v1(hpa: &v2::HorizontalPodAutoscaler) -> HpaV1 {
     let mut metadata = hpa.metadata.clone();
     // Only the annotations produced below may be set.
     let mut annotations = metadata.annotations.take().unwrap_or_default();
@@ -766,7 +764,7 @@ fn parse_list<T>(
 }
 
 /// `Convert_v1_HorizontalPodAutoscaler_To_autoscaling_HorizontalPodAutoscaler`.
-pub(crate) fn v1_to_v2(hpa: &HpaV1) -> v2::HorizontalPodAutoscaler {
+pub fn v1_to_v2(hpa: &HpaV1) -> v2::HorizontalPodAutoscaler {
     let mut metadata = hpa.metadata.clone();
     let annotations: BTreeMap<String, String> = metadata.annotations.take().unwrap_or_default();
     // The annotation metrics come first and the CPU target last

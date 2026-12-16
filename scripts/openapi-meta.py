@@ -2,7 +2,7 @@
 """Regenerates (or, with --check, verifies) the built-in OpenAPI schema
 metadata embedded by rk-apiserver:
 
-    crates/rk-apiserver/src/openapi/builtin_meta.json.gz
+    crates/rk-apiserver-openapi/src/builtin_meta.json.gz
 
 The upstream Kubernetes OpenAPI v3 documents (api/openapi-spec/v3 of the
 pinned release) are the single source of truth for what the generated
@@ -106,9 +106,8 @@ OUT = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
     "..",
     "crates",
-    "rk-apiserver",
+    "rk-apiserver-openapi",
     "src",
-    "openapi",
     "builtin_meta.json.gz",
 )
 

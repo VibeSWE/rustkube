@@ -415,7 +415,7 @@ record() {
         version = re.search(r'^rust-version = "([^"]+)"', (HERE.parents[1] / "Cargo.toml").read_text(), re.M)[1]
         msrv = version + ".0" if version.count(".") == 1 else version
         commands = [
-            "cargo fmt --all -- --check",
+            "cargo fmt -p rk-wire -- --check",
             "cargo run --locked --package xtask -- ci-fast --ledger conformance/ledger.toml",
             "cargo clippy --locked -p rk-wire --no-deps --all-targets -- -D warnings",
             "cargo nextest run --locked -p rk-wire",

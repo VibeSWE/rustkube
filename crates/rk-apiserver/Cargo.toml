@@ -63,6 +63,8 @@ rk-ssa.workspace = true
 rk-stream.workspace = true
 # Built-in `metrics.k8s.io/v1beta1` engine (`metrics_api`, opt-in).
 rk-metrics-api.workspace = true
+rk-apiserver-openapi.workspace = true
+rk-apiserver-presentation.workspace = true
 bytes.workspace = true
 base64 = "0.22"
 # `openapi.gz` bundles (bounded decompression) + gzip/zstd content-coding.
@@ -86,6 +88,7 @@ rustls-webpki = { version = "0.103", default-features = false, features = ["ring
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 [dev-dependencies]
+rk-apiserver-openapi = { workspace = true, features = ["test-support"] }
 rk-dst.workspace = true
 # Every generated built-in API table, for the CRD name-reservation drift test
 # (`tests/suite/crd_r3.rs`).

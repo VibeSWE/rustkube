@@ -1,6 +1,6 @@
 //! Pod traffic through a host FORWARD chain whose policy is DROP.
 //!
-//! With the default pod network ([`crate::default_cni`], ptp), a pod talking
+//! With the default pod network (`default_cni`, ptp), a pod talking
 //! to another pod on the same node (a busybox pod querying CoreDNS) goes
 //! veth -> host -> veth through the **forward** hook, which neither INPUT
 //! nor OUTPUT rules cover. Docker (and ufw / some firewalld setups) set the
@@ -58,7 +58,7 @@
 //! over availability.
 //!
 //! **IPv4 only.** RustKube's own pod network is IPv4-only (the default
-//! conflist's host-local range and [`crate::node_ipam`] are IPv4), so pods
+//! conflist's host-local range and `node_ipam` are IPv4), so pods
 //! have no IPv6 address that an `ip6tables` FORWARD DROP could drop; with
 //! another CNI (`--cni-conf-dir`) this module is not used at all.
 //!
@@ -69,9 +69,9 @@
 
 use std::process::Command;
 
-use rk_proxy::rk_proxy_nft::{AF_UNSPEC, ChainInfo, NF_INET_FORWARD, NetlinkNftBackend};
+use rk_proxy_nft::{AF_UNSPEC, ChainInfo, NF_INET_FORWARD, NetlinkNftBackend};
 
-use crate::config::Ipv4Cidr;
+use rustkube_server_base::Ipv4Cidr;
 
 /// The child chain (iptables `filter` table) that holds the pod accepts.
 pub const CHILD_CHAIN: &str = "RUSTKUBE-FORWARD";
@@ -955,7 +955,7 @@ pub fn list_chains() -> Result<Vec<ChainInfo>, String> {
     b.list_all_chains(AF_UNSPEC).map_err(|e| e.to_string())
 }
 
-/// What a FORWARD check found, for [`crate::diagnose::preflight`].
+/// What a FORWARD check found, for `diagnose::preflight`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ForwardProbe {
     /// Not checked (no `CAP_NET_ADMIN`, not an agent node, or the error path).
@@ -1057,8 +1057,8 @@ fn applied_line(repaired: bool, reason: &str, shown: &str, repeats: u64) -> Stri
     format!(
         "outcome={outcome} chain={CHILD_CHAIN} ranges={shown} reason={} repeats={repeats} \
          detail={}",
-        crate::log::quote_value(reason),
-        crate::log::quote_value(&format!(
+        rustkube_server_base::log::quote_value(reason),
+        rustkube_server_base::log::quote_value(&format!(
             "{drift}placed `-j {CHILD_CHAIN}` in the iptables FORWARD chain after the host's \
              own filters (DOCKER-USER, ufw, firewalld), accepting the rest of the pod traffic \
              to and from {shown}{again}"
@@ -1092,9 +1092,9 @@ pub fn ensure_logged(ranges: &[Ipv4Cidr]) {
             if let Some(repeats) = admitted {
                 let line = applied_line(*repaired, reason, &shown, repeats);
                 if *repaired {
-                    crate::log::warn("node-network", "forward_accept", line);
+                    rustkube_server_base::log::warn("node-network", "forward_accept", line);
                 } else {
-                    crate::log::info("node-network", "forward_accept", line);
+                    rustkube_server_base::log::info("node-network", "forward_accept", line);
                 }
             }
         }
@@ -1107,13 +1107,13 @@ pub fn ensure_logged(ranges: &[Ipv4Cidr]) {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .admit(detail, std::time::Instant::now(), APPLIED_LOG_EVERY);
             if let Some(repeats) = admitted {
-                crate::log::error(
+                rustkube_server_base::log::error(
                     "node-network",
                     "forward_accept_unverified",
                     format!(
                         "chain={CHILD_CHAIN} ranges={shown} repeats={repeats} error={} detail={}",
-                        crate::log::quote_value(detail),
-                        crate::log::quote_value(
+                        rustkube_server_base::log::quote_value(detail),
+                        rustkube_server_base::log::quote_value(
                             "the iptables filter table could not be read, or its references \
                              to the pod-accept chain could not be verified (one unconditional \
                              FORWARD jump after the host's filters, kernel reference count 1), \
@@ -1128,13 +1128,13 @@ pub fn ensure_logged(ranges: &[Ipv4Cidr]) {
             }
         }
         Ok(_) => {}
-        Err(e) => crate::log::warn(
+        Err(e) => rustkube_server_base::log::warn(
             "node-network",
             "forward_accept_failed",
             format!(
                 "error={} ranges={shown} detail={}",
-                crate::log::quote_value(e),
-                crate::log::quote_value(
+                rustkube_server_base::log::quote_value(e),
+                rustkube_server_base::log::quote_value(
                     "pod-to-pod traffic through this node may be dropped by the host FORWARD chain"
                 ),
             ),
@@ -1150,18 +1150,18 @@ pub fn ensure_logged(ranges: &[Ipv4Cidr]) {
         let normalized = crate::pod_masq::normalize(ranges);
         for chain in unfixable_drops(&chains, iptables_ok) {
             REPORTED.store(true, std::sync::atomic::Ordering::Relaxed);
-            crate::log::warn(
+            rustkube_server_base::log::warn(
                 "node-network",
                 "forward_drop",
                 format!(
                     "chain={} ranges={shown} detail={} fix={}",
-                    crate::log::quote_value(&chain),
-                    crate::log::quote_value(
+                    rustkube_server_base::log::quote_value(&chain),
+                    rustkube_server_base::log::quote_value(
                         "this nftables forward chain drops by policy and is not managed by \
                          iptables, so RustKube does not edit it: pod-to-pod traffic through \
                          this node is dropped"
                     ),
-                    crate::log::quote_value(&manual_fix(&chain, &normalized)),
+                    rustkube_server_base::log::quote_value(&manual_fix(&chain, &normalized)),
                 ),
             );
         }
@@ -1171,7 +1171,7 @@ pub fn ensure_logged(ranges: &[Ipv4Cidr]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rk_proxy::rk_proxy_nft::{NF_ACCEPT, NF_DROP, NFPROTO_INET, NFPROTO_IPV4};
+    use rk_proxy_nft::{NF_ACCEPT, NF_DROP, NFPROTO_INET, NFPROTO_IPV4};
 
     fn cidr(s: &str) -> Ipv4Cidr {
         s.parse().unwrap_or_else(|e| panic!("{s}: {e}"))
