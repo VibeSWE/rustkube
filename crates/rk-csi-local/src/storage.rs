@@ -271,6 +271,34 @@ impl HardLink {
     }
 }
 
+/// Links `name` in `dir` to an earlier destination copy of the same inode if
+/// seen before, returning `true` when linked; otherwise records the first
+/// destination path for any multiply-linked file or FIFO.
+fn link_or_record_hardlink(
+    links: &mut BTreeMap<(u64, u64), HardLink>,
+    root: BorrowedFd<'_>,
+    dir: BorrowedFd<'_>,
+    parent_path: &[u8],
+    name: &CStr,
+    st: &rfs::Stat,
+) -> Result<bool, Status> {
+    if st.st_nlink <= 1 {
+        return Ok(false);
+    }
+    if let Some(first) = links.get(&dev_ino(st)) {
+        first.link(root, dir, name)?;
+        return Ok(true);
+    }
+    links.insert(
+        dev_ino(st),
+        HardLink {
+            parent: parent_path.to_vec(),
+            name: name.to_owned(),
+        },
+    );
+    Ok(false)
+}
+
 /// Walks `src` (and, with `dst`, clones it). Every entry is reached with
 /// `*at` syscalls relative to its already-verified parent directory fd and
 /// opened with `O_NOFOLLOW`: a directory swapped for a symlink (or moved)
@@ -287,9 +315,15 @@ fn walk(
         Some(d) => Some(reopen_dir(d)?),
         None => None,
     };
+    let src_root = reopen_dir(src)?;
+    let root_attrs = if dst_root.is_some() {
+        Some(rfs::fstat(&src_root).map_err(|e| error::io("fstat clone source root", &e.into()))?)
+    } else {
+        None
+    };
     let mut links = BTreeMap::<(u64, u64), HardLink>::new();
     let mut path: Vec<u8> = Vec::new();
-    let mut stack = vec![Frame::open(reopen_dir(src)?, dst_root, 0, None)?];
+    let mut stack = vec![Frame::open(src_root, dst_root, 0, root_attrs)?];
     loop {
         let depth = stack.len();
         let Some(top) = stack.last_mut() else {
@@ -300,8 +334,14 @@ fn walk(
                 if let Some(d) = done.dst {
                     if let Some(st) = done.attrs {
                         copy_attrs_fd(&d, &st)?;
+                        // PR52-A2-09-R2-01: verify cloned root permissions and
+                        // ownership before syncing so an inaccessible clone
+                        // never becomes Ready.
+                        if stack.is_empty() {
+                            verify_root_attrs(&d, &st)?;
+                        }
                     }
-                    // Postorder includes the staged root, which has no attrs.
+                    // Postorder includes the staged root.
                     rfs::fsync(&d).map_err(|e| error::io("fsync clone directory", &e.into()))?;
                 }
             }
@@ -357,26 +397,19 @@ fn walk(
             rfs::FileType::RegularFile => {
                 scan.bytes = scan.bytes.saturating_add(size_of_stat(&st));
                 if let (Some(root), Some(d)) = (dst, ddir) {
-                    if st.st_nlink > 1 {
-                        if let Some(first) = links.get(&dev_ino(&st)) {
-                            first.link(root, d, name)?;
-                            continue;
-                        }
-                        // Fingerprint paths have a leading slash. Keep the
-                        // parent relative to the pinned destination root.
-                        links.insert(
-                            dev_ino(&st),
-                            HardLink {
-                                parent: path.get(1..top.plen).unwrap_or(b".").to_vec(),
-                                name: name.to_owned(),
-                            },
-                        );
+                    let parent = path.get(1..top.plen).unwrap_or(b".");
+                    if link_or_record_hardlink(&mut links, root, d, parent, name, &st)? {
+                        continue;
                     }
                     clone_file_at(sdir, d, name, &st, allow_copy, stats)?;
                 }
             }
             rfs::FileType::Fifo => {
-                if let Some(d) = ddir {
+                if let (Some(root), Some(d)) = (dst, ddir) {
+                    let parent = path.get(1..top.plen).unwrap_or(b".");
+                    if link_or_record_hardlink(&mut links, root, d, parent, name, &st)? {
+                        continue;
+                    }
                     rfs::mkfifoat(d, name, Mode::RUSR)
                         .map_err(|e| error::io("create cloned FIFO", &e.into()))?;
                     let fifo = rfs::openat(
@@ -511,6 +544,24 @@ fn copy_attrs_fd(fd: impl AsFd, st: &rfs::Stat) -> Result<(), Status> {
         },
     };
     rfs::futimens(fd, &times).map_err(|e| error::io("set clone timestamps", &e.into()))
+}
+
+fn verify_root_attrs(fd: impl AsFd, expected: &rfs::Stat) -> Result<(), Status> {
+    let actual = rfs::fstat(fd).map_err(|e| error::io("fstat cloned root", &e.into()))?;
+    let want_mode = expected.st_mode & 0o7777;
+    let got_mode = actual.st_mode & 0o7777;
+    if got_mode != want_mode || actual.st_uid != expected.st_uid || actual.st_gid != expected.st_gid
+    {
+        return Err(error::status(
+            Code::FailedPrecondition,
+            format!(
+                "cloned root attributes mismatch: expected mode={want_mode:04o} uid={} gid={}, \
+                 got mode={got_mode:04o} uid={} gid={}",
+                expected.st_uid, expected.st_gid, actual.st_uid, actual.st_gid
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Clones the directory tree pinned by `src` into the (existing, empty)

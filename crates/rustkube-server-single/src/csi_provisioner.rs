@@ -3371,23 +3371,32 @@ mod tests {
         let volumes = c.source.path.parent().expect("volumes").to_owned();
         let original = volumes.metadata().expect("metadata").permissions();
         // O_PATH lookup, mkdir and rename still work. Reopening "." for
-        // fsync fails without read permission (unless privileged).
+        // fsync fails without read permission when unprivileged; under
+        // privilege (CAP_DAC_OVERRIDE), arm the explicit sync_dir_fd fault
+        // hook so the durability failure branch is ALWAYS exercised.
         std::fs::set_permissions(&volumes, std::fs::Permissions::from_mode(0o300)).expect("chmod");
         let bypass = std::fs::File::open(&volumes).is_ok();
+        let _fault = if bypass {
+            std::fs::set_permissions(&volumes, original.clone()).expect("restore");
+            Some(rk_csi_local::state::inject_sync_dir_failure(
+                volumes.clone(),
+            ))
+        } else {
+            None
+        };
+        c.reconcile().await;
+        drop(_fault);
         if !bypass {
-            c.reconcile().await;
+            std::fs::set_permissions(&volumes, original).expect("restore");
         }
-        std::fs::set_permissions(&volumes, original).expect("restore");
-        if !bypass {
-            c.assert_pending().await;
-            assert!(
-                c.p.retries
-                    .reported
-                    .get(COPY_KEY)
-                    .expect("reported error")
-                    .contains(&format!("fsync {}", volumes.display()))
-            );
-        }
+        c.assert_pending().await;
+        assert!(
+            c.p.retries
+                .reported
+                .get(COPY_KEY)
+                .expect("reported error")
+                .contains(&format!("fsync {}", volumes.display()))
+        );
         c.retry().await;
     }
 

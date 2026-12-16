@@ -575,6 +575,56 @@ thread_local! {
     pub(crate) static FAIL_SYNC_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
+static SYNC_DIR_FAULT_ARMED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static SYNC_DIR_FAULT_PATH: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// RAII fault-injection guard for cross-crate durability tests (including
+/// privileged runs where `chmod 0o300` is bypassed by `CAP_DAC_OVERRIDE`).
+#[doc(hidden)]
+pub struct SyncDirFaultGuard {
+    _private: (),
+}
+
+impl Drop for SyncDirFaultGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = SYNC_DIR_FAULT_PATH.lock() {
+            *slot = None;
+        }
+        SYNC_DIR_FAULT_ARMED.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Arms an injected `EIO` failure for [`sync_dir_fd`] on `path` until the
+/// returned guard is dropped.
+#[doc(hidden)]
+#[must_use]
+pub fn inject_sync_dir_failure(path: PathBuf) -> SyncDirFaultGuard {
+    let mut slot = SYNC_DIR_FAULT_PATH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *slot = Some(path);
+    SYNC_DIR_FAULT_ARMED.store(true, std::sync::atomic::Ordering::Release);
+    SyncDirFaultGuard { _private: () }
+}
+
+#[cold]
+#[inline(never)]
+fn check_sync_dir_fault(dir_path: &Path) -> Result<(), Status> {
+    let hit = SYNC_DIR_FAULT_PATH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_deref()
+        == Some(dir_path);
+    if hit {
+        return Err(error::io(
+            &format!("fsync {} (injected)", dir_path.display()),
+            &Errno::IO.into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn sync_dir_fd(dir_fd: BorrowedFd<'_>, dir_path: &Path) -> Result<(), Status> {
     let rd = rfs::openat(
         dir_fd,
@@ -586,6 +636,9 @@ pub(crate) fn sync_dir_fd(dir_fd: BorrowedFd<'_>, dir_path: &Path) -> Result<(),
     #[cfg(test)]
     if FAIL_SYNC_DIR.with_borrow(|p| p.as_deref() == Some(dir_path)) {
         return Err(error::io("injected directory fsync", &Errno::IO.into()));
+    }
+    if SYNC_DIR_FAULT_ARMED.load(std::sync::atomic::Ordering::Acquire) {
+        check_sync_dir_fault(dir_path)?;
     }
     rfs::fsync(&rd).map_err(|e| error::io(&format!("fsync {}", dir_path.display()), &e.into()))
 }

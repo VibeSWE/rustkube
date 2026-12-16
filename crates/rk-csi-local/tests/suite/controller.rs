@@ -1430,6 +1430,10 @@ fn portable_clone_preserves_fifo_and_cross_directory_hard_links() {
     let fifo = stage.join("pipe");
     mkfifoat(CWD, &fifo, Mode::RUSR).unwrap();
     std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(0o622)).unwrap();
+    std::fs::hard_link(&fifo, stage.join("dir/pipe2")).unwrap();
+    // PR52-A2-09-R2-01: explicit source root mode 0770 (distinct from default
+    // umask 022) must be preserved on the cloned volume root.
+    std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o770)).unwrap();
     d.node_unstage_volume(&rk_csi_node::csi::NodeUnstageVolumeRequest {
         volume_id: "src".into(),
         staging_target_path: stage.to_string_lossy().into_owned(),
@@ -1440,13 +1444,30 @@ fn portable_clone_preserves_fifo_and_cross_directory_hard_links() {
     req.volume_content_source = Some(VolumeContentSource::volume("src"));
     d.create_volume(&req).unwrap();
     let dst = d.volume("dst").unwrap().path;
+    let src_root_meta = src.metadata().unwrap();
+    let dst_root_meta = dst.metadata().unwrap();
+    assert_eq!(
+        dst_root_meta.mode() & 0o7777,
+        0o770,
+        "cloned root must preserve source mode 0770"
+    );
+    assert_eq!(dst_root_meta.uid(), src_root_meta.uid());
+    assert_eq!(dst_root_meta.gid(), src_root_meta.gid());
     let data = dst.join("data").metadata().unwrap();
     assert_ne!(data.ino(), src.join("data").metadata().unwrap().ino());
     assert_eq!(data.ino(), dst.join("dir/alias").metadata().unwrap().ino());
     assert_eq!(data.nlink(), 2);
     let pipe = dst.join("pipe").symlink_metadata().unwrap();
+    let pipe2 = dst.join("dir/pipe2").symlink_metadata().unwrap();
     assert!(pipe.file_type().is_fifo());
+    assert!(pipe2.file_type().is_fifo());
     assert_eq!(pipe.mode() & 0o777, 0o622);
+    assert_eq!(
+        pipe.ino(),
+        pipe2.ino(),
+        "hard-linked FIFO aliases must share one inode in the clone"
+    );
+    assert_eq!(pipe.nlink(), 2);
     for path in ["data", "dir", "pipe"] {
         assert_eq!(
             src.join(path).metadata().unwrap().modified().unwrap(),
