@@ -4994,6 +4994,16 @@ where
     // every CustomResourceDefinition change, and before each namespace
     // deletion pass.
     let registry = rk_controller_manager::ResourceRegistry::builtin();
+    // `resource.k8s.io/v1` is always served by this server; register
+    // `ResourceClaim` up front so `ResourceQuota` builds its shared informer
+    // immediately rather than falling back to uncached polling.
+    registry.register(rk_controller_manager::ResourceInfo::new(
+        "resource.k8s.io",
+        "v1",
+        "resourceclaims",
+        "ResourceClaim",
+        true,
+    ));
     let pipeline = Arc::clone(pipeline);
     let weak_scale = Arc::downgrade(&pipeline);
     registry.set_scale_lookup(Arc::new(move |gvr| {
@@ -5065,6 +5075,12 @@ where
             (
                 ControllerName::ValidatingAdmissionPolicyStatus,
                 RequestContext::new(crate::authz::vap_status_controller_identity())
+                    .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER),
+            ),
+            // Upstream's `resourcequota-controller` identity (V20 grant).
+            (
+                ControllerName::ResourceQuota,
+                RequestContext::new(crate::authz::resourcequota_controller_identity())
                     .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER),
             ),
         ],

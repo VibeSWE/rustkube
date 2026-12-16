@@ -1121,8 +1121,9 @@ async fn rest_hpa_scales_a_deployment_on_resource_and_external_metrics() {
 }
 
 /// rk-controllers-rest: the shipped server runs the ResourceQuota
-/// controller under the controller-manager identity (`update
-/// resourcequotas/status` from the additive role). A new quota gets
+/// controller under its upstream `kube-system/resourcequota-controller`
+/// ServiceAccount identity (V20 `system:controller:resourcequota-controller`
+/// role). A new quota gets
 /// `status.hard` and the namespace's current usage; creating and deleting
 /// counted objects moves `status.used` — pods and their requests, a legacy
 /// object count (`configmaps`), and a `count/<resource>.<group>` of a kind
@@ -1278,5 +1279,158 @@ async fn rest_resourcequota_status_tracks_usage() {
         },
     )
     .await;
+    h.shutdown().await.unwrap();
+}
+
+/// Regression for conformance
+/// `[sig-api-machinery] ResourceQuota should apply changes to a resourcequota status`:
+/// `resourcequota-controller` must start and reconcile `/status` resets even with
+/// DRA `ResourceClaim` quota tracking enabled, and must count `resource.k8s.io/v1`
+/// `ResourceClaim` objects and per-device-class devices through RBAC.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rest_resourcequota_status_reset_and_dra_usage() {
+    use rk_api_resource::{
+        DeviceClaim, DeviceRequest, ExactDeviceRequest, ResourceClaim, ResourceClaimSpec,
+    };
+    use rk_controller_manager::Kube;
+    type QuotaObj = Kube<rk_api_core::ResourceQuota>;
+    type ClaimObj = Kube<ResourceClaim>;
+
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.enable_controllers = true;
+    let h = SingleNodeServer::start(cfg).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+    let ctx = RequestContext::new(Identity::default());
+    let ns = || NamespaceScope::Namespaced("default".to_owned());
+    let q = |s: &str| rk_api_meta::Quantity::parse(s).unwrap();
+
+    // 1. Create a ResourceQuota, overwrite its /status to diverge from spec.hard,
+    //    and verify resourcequota-controller resets status.hard back to spec.hard.
+    let mut quota = rk_api_core::ResourceQuota::default();
+    quota.metadata.name = "status-reset".to_owned();
+    quota.metadata.namespace = "default".to_owned();
+    quota.spec.hard = Some(BTreeMap::from([("cpu".to_owned(), q("500m"))]));
+    remote
+        .create_typed(&ctx, &Kube::new(quota), &CreateOptions::default())
+        .await
+        .unwrap();
+
+    let mut current = eventually(
+        "status-reset quota gets its initial status",
+        Duration::from_secs(10),
+        || async {
+            let rq = remote
+                .get_typed::<QuotaObj>(&ctx, ns(), "status-reset", &GetOptions::default())
+                .await
+                .ok()?;
+            (rq.0.status.hard.as_ref()?.get("cpu")?.as_str() == "500m").then_some(rq)
+        },
+    )
+    .await;
+
+    current.0.status.hard = Some(BTreeMap::from([("cpu".to_owned(), q("1"))]));
+    let updated = remote
+        .update_status(&ctx, &current, &UpdateOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        updated
+            .0
+            .status
+            .hard
+            .as_ref()
+            .and_then(|h| h.get("cpu"))
+            .map(rk_api_meta::Quantity::as_str),
+        Some("1")
+    );
+
+    eventually(
+        "resourcequota-controller resets diverged status.hard back to spec.hard",
+        Duration::from_secs(10),
+        || async {
+            let rq = remote
+                .get_typed::<QuotaObj>(&ctx, ns(), "status-reset", &GetOptions::default())
+                .await
+                .ok()?;
+            (rq.0.status.hard.as_ref()?.get("cpu")?.as_str() == "500m").then_some(())
+        },
+    )
+    .await;
+
+    // 2. DRA ResourceClaim quota tracking (object count + per-device-class devices).
+    let dev_key = "gpu.example.com.deviceclass.resource.k8s.io/devices";
+    let count_key = "count/resourceclaims.resource.k8s.io";
+    let mut dra_quota = rk_api_core::ResourceQuota::default();
+    dra_quota.metadata.name = "dra-quota".to_owned();
+    dra_quota.metadata.namespace = "default".to_owned();
+    dra_quota.spec.hard = Some(BTreeMap::from([
+        (count_key.to_owned(), q("5")),
+        (dev_key.to_owned(), q("8")),
+    ]));
+    remote
+        .create_typed(&ctx, &Kube::new(dra_quota), &CreateOptions::default())
+        .await
+        .unwrap();
+
+    let mut claim = ResourceClaim::default();
+    claim.metadata.name = "gpu-claim".to_owned();
+    claim.metadata.namespace = "default".to_owned();
+    claim.spec = ResourceClaimSpec {
+        devices: DeviceClaim {
+            requests: Some(vec![DeviceRequest {
+                name: "gpu".to_owned(),
+                exactly: Some(Box::new(ExactDeviceRequest {
+                    device_class_name: "gpu.example.com".to_owned(),
+                    allocation_mode: "ExactCount".to_owned(),
+                    count: 2,
+                    ..ExactDeviceRequest::default()
+                })),
+                ..DeviceRequest::default()
+            }]),
+            ..DeviceClaim::default()
+        },
+    };
+    remote
+        .create_typed(&ctx, &Kube::new(claim), &CreateOptions::default())
+        .await
+        .unwrap();
+
+    eventually(
+        "resourcequota-controller counts DRA ResourceClaim and devices",
+        Duration::from_secs(10),
+        || async {
+            let rq = remote
+                .get_typed::<QuotaObj>(&ctx, ns(), "dra-quota", &GetOptions::default())
+                .await
+                .ok()?;
+            let used = rq.0.status.used?;
+            (used.get(count_key)?.as_str() == "1" && used.get(dev_key)?.as_str() == "2")
+                .then_some(())
+        },
+    )
+    .await;
+
+    remote
+        .delete_typed::<ClaimObj>(&ctx, ns(), "gpu-claim", &DeleteOptions::default())
+        .await
+        .unwrap();
+
+    eventually(
+        "deleting DRA ResourceClaim replenishes DRA quota",
+        Duration::from_secs(10),
+        || async {
+            let rq = remote
+                .get_typed::<QuotaObj>(&ctx, ns(), "dra-quota", &GetOptions::default())
+                .await
+                .ok()?;
+            let used = rq.0.status.used?;
+            (used.get(count_key)?.as_str() == "0" && used.get(dev_key)?.as_str() == "0")
+                .then_some(())
+        },
+    )
+    .await;
+
     h.shutdown().await.unwrap();
 }

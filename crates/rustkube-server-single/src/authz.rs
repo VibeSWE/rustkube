@@ -349,7 +349,7 @@ pub const MIGRATION_V17_LOCAL_CSI_RESIZER: &[u8] = b"v17-local-csi-resizer";
 /// [`service_lb_controller_cluster_role`] and its `kube-system`
 /// ServiceAccount binding; every earlier role stays as it was.
 pub const MIGRATION_V18_SERVICE_LB_CONTROLLER: &[u8] = b"v18-service-lb-controller";
-/// Migration marker (current): on top of
+/// Migration marker: on top of
 /// [`MIGRATION_V18_SERVICE_LB_CONTROLLER`], the ValidatingAdmissionPolicy
 /// status controller ([`rk_controller_manager::vapstatus`]) is granted
 /// upstream's `system:controller:validatingadmissionpolicy-status-controller`
@@ -357,6 +357,15 @@ pub const MIGRATION_V18_SERVICE_LB_CONTROLLER: &[u8] = b"v18-service-lb-controll
 /// ([`vap_status_controller_cluster_role`]) via upstream additive
 /// reconciliation; every earlier role stays as it was.
 pub const MIGRATION_V19_VAP_STATUS: &[u8] = b"v19-validatingadmissionpolicy-status-controller";
+/// Migration marker (current): on top of [`MIGRATION_V19_VAP_STATUS`], the
+/// ResourceQuota controller ([`rk_controller_manager::resourcequota`]) is
+/// granted upstream's `system:controller:resourcequota-controller` role and
+/// its `kube-system` ServiceAccount binding
+/// ([`resourcequota_controller_cluster_role`]) via upstream additive
+/// reconciliation so it can list/watch every served resource (including
+/// `resource.k8s.io/v1` `ResourceClaim`s and CRDs) and update
+/// `resourcequotas/status`; every earlier role stays as it was.
+pub const MIGRATION_V20_RESOURCEQUOTA_CONTROLLER: &[u8] = b"v20-resourcequota-controller";
 /// Server-private key recording the one-time kubelet-client RBAC binding
 /// migration (`ClusterRoleBinding/kubeadm:apiserver-kubelet-client` ->
 /// `ClusterRole/system:kubelet-api-admin`, outside all Kubernetes API prefixes).
@@ -683,6 +692,16 @@ pub const USER_SERVICE_LB_CONTROLLER: &str =
 /// controller.
 pub const ROLE_SERVICE_LB_CONTROLLER: &str = "system:controller:service-lb-controller";
 
+/// ServiceAccount name of the in-process ResourceQuota controller
+/// ([`rk_controller_manager::resourcequota`]).
+pub const SA_RESOURCEQUOTA_CONTROLLER: &str = "resourcequota-controller";
+/// Username of the in-process ResourceQuota controller (upstream
+/// `kube-system/resourcequota-controller`).
+pub const USER_RESOURCEQUOTA_CONTROLLER: &str =
+    "system:serviceaccount:kube-system:resourcequota-controller";
+/// ClusterRole / ClusterRoleBinding name for the ResourceQuota controller.
+pub const ROLE_RESOURCEQUOTA_CONTROLLER: &str = "system:controller:resourcequota-controller";
+
 /// Username of the in-process RBAC snapshot syncer.
 pub const USER_RBAC_SYNCER: &str = "system:rk-rbac-syncer";
 /// ClusterRole / ClusterRoleBinding name for the RBAC snapshot syncer.
@@ -836,6 +855,13 @@ pub fn service_lb_controller_identity() -> Identity {
 #[must_use]
 pub fn vap_status_controller_identity() -> Identity {
     controller_sa_identity(USER_VAP_STATUS_CONTROLLER)
+}
+
+/// Upstream identity for the in-process ResourceQuota controller
+/// ([`resourcequota_controller_cluster_role`]).
+#[must_use]
+pub fn resourcequota_controller_identity() -> Identity {
+    controller_sa_identity(USER_RESOURCEQUOTA_CONTROLLER)
 }
 
 /// Least-privilege identity for the in-process ClusterRole aggregation
@@ -1340,7 +1366,8 @@ pub const CORE_CONTROLLERS: [rk_controller_manager::ControllerName; 11] = [
 ///   authenticated mTLS HTTPS against the server's own API listener,
 ///   reaching aggregated `metrics.k8s.io`, `custom.metrics.k8s.io` and
 ///   `external.metrics.k8s.io` `APIService`s);
-/// * `ResourceQuota`: recalculates `ResourceQuota.status`;
+/// * `ResourceQuota`: recalculates `ResourceQuota.status`, as its own
+///   upstream identity ([`resourcequota_controller_identity`], V20 grant);
 /// * `ReplicationController`: reconciles `core/v1` ReplicationControllers;
 /// * `Endpoints`: reconciles selector-backed legacy `core/v1` Endpoints;
 /// * `EndpointSliceMirroring`: mirrors selector-less `core/v1` Endpoints into
@@ -1406,9 +1433,9 @@ pub const REST_CONTROLLERS: [rk_controller_manager::ControllerName; 13] = [
 ///   `horizontalpodautoscalers/status`, reads and writes `*/scale` of any
 ///   group, lists `metrics.k8s.io` `pods` and reads every
 ///   `custom.metrics.k8s.io` / `external.metrics.k8s.io` resource;
-/// * ResourceQuota (upstream `system:controller:resourcequota-controller`)
-///   writes `resourcequotas/status`; listing what it counts is already
-///   granted.
+/// * ResourceQuota historically used `update resourcequotas/status` here
+///   (frozen at V11 for backward compatibility; since V20 it runs under its
+///   own upstream [`resourcequota_controller_cluster_role`]).
 #[must_use]
 pub fn controller_manager_rest_cluster_role() -> ClusterRole {
     let rule = |verbs: &[&str], group: &str, resources: &[&str]| PolicyRule {
@@ -2239,6 +2266,39 @@ pub fn vap_status_controller_cluster_role() -> ClusterRole {
 #[must_use]
 pub fn vap_status_controller_cluster_role_binding() -> ClusterRoleBinding {
     single_sa_binding(ROLE_VAP_STATUS_CONTROLLER, SA_VAP_STATUS_CONTROLLER)
+}
+
+/// Upstream `system:controller:resourcequota-controller`
+/// (`plugin/pkg/auth/authorizer/rbac/bootstrappolicy/controller_policy.go`):
+///
+/// ```text
+/// NewRule("list", "watch").Groups("*").Resources("*")
+/// NewRule("update").Groups(legacyGroup).Resources("resourcequotas/status")
+/// eventsRule()
+/// ```
+#[must_use]
+pub fn resourcequota_controller_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_RESOURCEQUOTA_CONTROLLER),
+        rules: Some(vec![
+            wildcard_rule(&["list", "watch"], &["*"], &["*"]),
+            wildcard_rule(&["update"], &[""], &["resourcequotas/status"]),
+            wildcard_rule(
+                &["create", "patch", "update"],
+                &["", "events.k8s.io"],
+                &["events"],
+            ),
+        ]),
+        aggregation_rule: None,
+    }
+}
+
+/// Binds [`resourcequota_controller_cluster_role`] to
+/// `ServiceAccount("kube-system/resourcequota-controller")`.
+#[must_use]
+pub fn resourcequota_controller_cluster_role_binding() -> ClusterRoleBinding {
+    single_sa_binding(ROLE_RESOURCEQUOTA_CONTROLLER, SA_RESOURCEQUOTA_CONTROLLER)
 }
 
 /// Upstream `system:controller:clusterrole-aggregation-controller`

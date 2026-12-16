@@ -715,6 +715,37 @@ where
             });
     }
 
+    /// Subscribes to `informer` events and enqueues all mapped keys without
+    /// adding `informer` to the controller's startup `wait_for_sync` barrier.
+    ///
+    /// Use this for optional or best-effort secondary informers (such as DRA
+    /// `ResourceClaim`s in `resourcequota-controller`): a missing API group or
+    /// narrowed RBAC grant on the secondary informer must never block core
+    /// reconciliation, while live events still enqueue affected keys once the
+    /// informer syncs.
+    pub fn watch_informer_many_best_effort<T, F, I>(
+        &self,
+        informer: &SharedIndexInformer<T>,
+        mapper: F,
+    ) where
+        T: ResourceObject,
+        F: Fn(&InformerEvent<T>) -> I + Send + Sync + 'static,
+        I: IntoIterator<Item = K>,
+    {
+        let q_slot = Arc::clone(&self.queue);
+        let guard = informer.add_sync_handler(move |event| {
+            let keys = KeyBatch::from_keys(mapper(event));
+            if !keys.is_empty() {
+                let q = q_slot.read().unwrap_or_else(PoisonError::into_inner);
+                keys.for_each(|key| q.add(key));
+            }
+        });
+        self.sync_guards
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Box::new(guard));
+    }
+
     /// Runs the bounded worker pool until `shutdown` triggers, then shuts down
     /// the workqueue (draining if configured) and joins all workers.
     ///

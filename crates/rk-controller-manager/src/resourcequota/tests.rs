@@ -430,12 +430,26 @@ async fn object_counts_aliases_unknown_resources_and_scopes() {
         strings(out.update.unwrap().status.used.as_ref().unwrap()),
         strings(&list(&[("count/configmaps", "0"), ("pods", "2")]))
     );
-    assert!(tracks_uncached(&list(&[("count/replicasets.apps", "1")])));
-    assert!(!tracks_uncached(&list(&[
-        ("count/secrets", "1"),
-        ("pods", "1"),
-        ("count/services", "1")
-    ])));
+    assert!(tracks_uncached(
+        &list(&[("count/replicasets.apps", "1")]),
+        true
+    ));
+    assert!(!tracks_uncached(
+        &list(&[
+            ("count/secrets", "1"),
+            ("pods", "1"),
+            ("count/services", "1")
+        ]),
+        false
+    ));
+    assert!(tracks_uncached(
+        &list(&[("count/resourceclaims.resource.k8s.io", "1")]),
+        false
+    ));
+    assert!(!tracks_uncached(
+        &list(&[("count/resourceclaims.resource.k8s.io", "1")]),
+        true
+    ));
 }
 
 /// DRA `ResourceClaim` quota evaluator: object count and per-device-class
