@@ -903,6 +903,8 @@ pub fn run(args: &[String]) -> ExitCode {
         Command::Help => {
             write_stdout(crate::cli::QUICKSTART);
             write_stdout(USAGE);
+            #[cfg(feature = "console")]
+            write_stdout(crate::cli::CONSOLE_USAGE);
             #[cfg(feature = "cri")]
             write_stdout(crate::cli::CRI_USAGE);
             #[cfg(feature = "ha-fault-hooks")]
