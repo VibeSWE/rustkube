@@ -247,7 +247,7 @@ where
             return Err(ApiError::wire(e));
         }
         let n = negotiate_for_review(req.accept, EndpointKind::Other)?;
-        let pretty = n.pretty() || info.query.pretty();
+        let pretty = crate::rest::wants_pretty(n, &info.query, req.user_agent);
         check_write_options("CreateOptions", info.query.field_manager)?;
         let reply = if group == "authentication.k8s.io" {
             Box::pin(self.handle_authn_review(info, req, n, pretty)).await?

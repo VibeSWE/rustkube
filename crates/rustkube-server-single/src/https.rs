@@ -37,7 +37,7 @@ use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use rk_apf::{ApfController, ApfError, Permit, WorkEstimate};
 use rk_apiserver::httpcache::{ContentEncoding, negotiate_watch_encoding};
 use rk_apiserver::node_proxy::ProxyRoute;
-use rk_apiserver::rest::{WatchResponse, error_response, error_response_for};
+use rk_apiserver::rest::{WatchResponse, error_response, error_response_for_request};
 use rk_apiserver::server::{
     BOOKMARK_INTERVAL, BodyError, DEFAULT_BODY_READ_TIMEOUT, DEFAULT_WATCH_TIMEOUT, DRAIN_TIMEOUT,
     MAX_BODY_BYTES, ResBody as ProxiedBody, TLS_HANDSHAKE_TIMEOUT, WatchCompressor,
@@ -1231,7 +1231,8 @@ where
             crate::audit::capture_caller(&caller);
             if let Err(e) = Received::check_active() {
                 let accept = header_list_cow(&parts.headers, &http::header::ACCEPT);
-                return refused(accept.as_ref(), target, &e);
+                let user_agent = header_from(&parts.headers, http::header::USER_AGENT);
+                return refused(accept.as_ref(), target, user_agent, &e);
             }
             if let Some(e) = imp_err {
                 let accept = header_list_cow(&parts.headers, &http::header::ACCEPT);
@@ -1882,7 +1883,12 @@ where
             let code = e.code();
             let reason = e.status().message.clone();
             return HandleOutcome {
-                response: full(error_response(accept.as_ref(), &e)),
+                response: full(error_response_for_request(
+                    accept.as_ref(),
+                    target,
+                    user_agent,
+                    &e,
+                )),
                 identity: Some(identity),
                 status_code: code,
                 reason,
@@ -1902,7 +1908,12 @@ where
                     let code = e.code();
                     let reason = e.status().message.clone();
                     return HandleOutcome {
-                        response: full(error_response(accept.as_ref(), &e)),
+                        response: full(error_response_for_request(
+                            accept.as_ref(),
+                            target,
+                            user_agent,
+                            &e,
+                        )),
                         identity: Some(identity),
                         status_code: code,
                         reason,
@@ -2292,9 +2303,9 @@ fn build_audit_completion(
 
 /// The answer to a request refused before its handler (a malformed
 /// `timeout`, or its deadline passed).
-fn refused(accept: &str, target: &str, e: &ApiError) -> HandleOutcome {
+fn refused(accept: &str, target: &str, user_agent: &str, e: &ApiError) -> HandleOutcome {
     HandleOutcome {
-        response: full(error_response_for(accept, target, e)),
+        response: full(error_response_for_request(accept, target, user_agent, e)),
         identity: None,
         status_code: e.code(),
         reason: e.status().message.clone(),
@@ -2340,10 +2351,12 @@ where
         Ok(bound) => bound,
         Err(e) => {
             let accept = header_list_cow(&parts.headers, &http::header::ACCEPT);
-            return refused(accept.as_ref(), target, &e);
+            let user_agent = header_from(&parts.headers, http::header::USER_AGENT);
+            return refused(accept.as_ref(), target, user_agent, &e);
         }
     };
     let accept = header_list_cow(&parts.headers, &http::header::ACCEPT).into_owned();
+    let user_agent = header_from(&parts.headers, http::header::USER_AGENT).to_owned();
     let (shared, peer) = (Arc::clone(shared), Arc::clone(peer));
     let raw_method = method_cow(&parts.method);
     let handler = async move {
@@ -2364,7 +2377,7 @@ where
         .await
     };
     received
-        .serve_detached(handler, |e| refused(&accept, target, &e))
+        .serve_detached(handler, |e| refused(&accept, target, &user_agent, &e))
         .await
 }
 

@@ -76,7 +76,7 @@ use crate::node_proxy::{NodeProxy, ProxyRoute};
 use crate::pipeline::ApiPipeline;
 use crate::rest::{
     RestReply, RestRequest, RestResponse, RestWatch, WatchOut, WatchResponse, error_response,
-    error_response_for,
+    error_response_for_request,
 };
 
 /// Maximum request body (`3 MiB`, upstream `MaxRequestBodyBytes`).
@@ -1081,6 +1081,7 @@ where
     }
     let uri = parts.uri.clone();
     let accept = header_list_cow(&parts.headers, &http::header::ACCEPT).into_owned();
+    let user_agent = header_from(&parts.headers, http::header::USER_AGENT).to_owned();
     let (shared, peer) = (Arc::clone(shared), Arc::clone(peer));
     let handler = async move { handle_request(&shared, &peer, parts, body).await };
     received
@@ -1088,7 +1089,13 @@ where
             let target = uri
                 .path_and_query()
                 .map_or("/", http::uri::PathAndQuery::as_str);
-            (build(error_response_for(&accept, target, &e), head), false)
+            (
+                build(
+                    error_response_for_request(&accept, target, &user_agent, &e),
+                    head,
+                ),
+                false,
+            )
         })
         .await
 }
@@ -1185,9 +1192,13 @@ where
         }
         Err(e) => {
             let accept = header_list_cow(&parts.headers, &http::header::ACCEPT);
+            let user_agent = header_from(&parts.headers, http::header::USER_AGENT);
             (
                 (
-                    build(error_response_for(accept.as_ref(), target, &e), head),
+                    build(
+                        error_response_for_request(accept.as_ref(), target, user_agent, &e),
+                        head,
+                    ),
                     false,
                 ),
                 Vec::new(),
@@ -1286,46 +1297,61 @@ where
         Ok(i) => (i, None),
         Err(e) => (ImpersonationRequest::default(), Some(e)),
     };
-    let identity: Arc<rk_client_api::Identity> =
-        match shared.authn.authenticate_arc(peer, authorization).await {
-            Ok(caller) => {
-                if let Err(e) = crate::Received::check_active() {
-                    return (
-                        build(error_response_for(accept.as_ref(), target, &e), head),
-                        false,
-                    );
-                }
-                if let Some(e) = imp_err {
-                    return (
-                        build(error_response_for(accept.as_ref(), target, &e), head),
-                        false,
-                    );
-                }
-                if imp.is_empty() {
-                    caller
-                } else {
-                    match shared
-                        .pipeline
-                        .impersonate_for_request_with_method(&caller, &imp, raw_method, target)
-                        .await
-                    {
-                        Ok(o) => Arc::new(o.identity),
-                        Err(e) => {
-                            return (
-                                build(error_response_for(accept.as_ref(), target, &e), head),
-                                false,
-                            );
-                        }
-                    }
-                }
-            }
-            Err(e) => {
+    let identity: Arc<rk_client_api::Identity> = match shared
+        .authn
+        .authenticate_arc(peer, authorization)
+        .await
+    {
+        Ok(caller) => {
+            if let Err(e) = crate::Received::check_active() {
                 return (
-                    build(error_response_for(accept.as_ref(), target, &e), head),
+                    build(
+                        error_response_for_request(accept.as_ref(), target, user_agent, &e),
+                        head,
+                    ),
                     false,
                 );
             }
-        };
+            if let Some(e) = imp_err {
+                return (
+                    build(
+                        error_response_for_request(accept.as_ref(), target, user_agent, &e),
+                        head,
+                    ),
+                    false,
+                );
+            }
+            if imp.is_empty() {
+                caller
+            } else {
+                match shared
+                    .pipeline
+                    .impersonate_for_request_with_method(&caller, &imp, raw_method, target)
+                    .await
+                {
+                    Ok(o) => Arc::new(o.identity),
+                    Err(e) => {
+                        return (
+                            build(
+                                error_response_for_request(accept.as_ref(), target, user_agent, &e),
+                                head,
+                            ),
+                            false,
+                        );
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            return (
+                build(
+                    error_response_for_request(accept.as_ref(), target, user_agent, &e),
+                    head,
+                ),
+                false,
+            );
+        }
+    };
     // Aggregated group-versions (a remote `APIService`): see `proxy_aggregated`.
     // Routes are (re)loaded before a request is routed — at first and after
     // a failed post-write relist. While that fails, `/apis…` requests are
@@ -1340,7 +1366,10 @@ where
             Ok(r) => r,
             Err(e) if path.starts_with("/apis") => {
                 return (
-                    build(error_response_for(accept.as_ref(), target, &e), head),
+                    build(
+                        error_response_for_request(accept.as_ref(), target, user_agent, &e),
+                        head,
+                    ),
                     false,
                 );
             }
@@ -1384,7 +1413,10 @@ where
     let body = match read_body(&parts.headers, body, shared.body_read_timeout).await {
         Ok(b) => b,
         Err(e) => {
-            let mut resp = build(error_response_for(accept.as_ref(), target, &e), head);
+            let mut resp = build(
+                error_response_for_request(accept.as_ref(), target, user_agent, &e),
+                head,
+            );
             permit.write_http_headers(resp.headers_mut());
             return (resp, false);
         }
