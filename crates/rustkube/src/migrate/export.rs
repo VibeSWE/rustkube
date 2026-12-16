@@ -822,6 +822,92 @@ impl ExportPlanner<'_> {
         };
         self.count(res);
     }
+
+    fn record_provenance(
+        &mut self,
+        key: &str,
+        value: &[u8],
+        provenance: &mut BTreeMap<String, ProvenanceRecord>,
+    ) {
+        match storage_key_from_provenance(key) {
+            Some(target_key) => match ProvenanceRecord::decode(value) {
+                Ok(rec) => {
+                    provenance.insert(target_key.to_owned(), rec);
+                    self.skip(
+                        key,
+                        "RustKube server-private rollback provenance (not exported to K3s)",
+                    );
+                }
+                Err(e) => {
+                    self.reject(key, format!("corrupt rollback provenance record: {e}"), true);
+                }
+            },
+            None => {
+                self.reject(
+                    key,
+                    "corrupt rollback provenance key (empty target storage key)",
+                    true,
+                );
+            }
+        }
+    }
+
+    fn resolve_provenance(
+        &mut self,
+        kv: &ExportKv,
+        key: &str,
+        provenance: &BTreeMap<String, ProvenanceRecord>,
+    ) -> ProvenanceAction {
+        match provenance.get(key) {
+            Some(ProvenanceRecord::Created {
+                writer,
+                written_sha256,
+            }) if sha256_hex(&kv.value) == *written_sha256 => {
+                self.report.provenance_skipped += 1;
+                self.skip(
+                    key,
+                    format!(
+                        "created by RustKube control plane ({writer}) and unmodified (rollback provenance)"
+                    ),
+                );
+                ProvenanceAction::Skip
+            }
+            Some(ProvenanceRecord::Modified {
+                writer,
+                original_value_b64,
+                written_sha256,
+            }) if sha256_hex(&kv.value) == *written_sha256 => {
+                match ProvenanceRecord::decode_original_bytes(original_value_b64) {
+                    Ok(orig) => {
+                        self.report.provenance_reverted += 1;
+                        ProvenanceAction::Revert(ExportKv {
+                            key: kv.key.clone(),
+                            value: orig,
+                            create_rev: kv.create_rev,
+                            mod_rev: kv.mod_rev,
+                            version: kv.version,
+                            lease: kv.lease,
+                        })
+                    }
+                    Err(e) => {
+                        self.reject(
+                            key,
+                            format!("corrupt rollback provenance original value ({writer}): {e}"),
+                            true,
+                        );
+                        ProvenanceAction::Skip
+                    }
+                }
+            }
+            _ => ProvenanceAction::Keep,
+        }
+    }
+}
+
+enum ProvenanceAction {
+    Keep,
+    Skip,
+    Revert(ExportKv),
 }
 
 /// The built-in resource owning an exported key: every always-served
@@ -895,31 +981,7 @@ pub fn plan_export(
             continue;
         };
         if key.starts_with(KEY_ROLLBACK_PROVENANCE_PREFIX) {
-            match storage_key_from_provenance(key) {
-                Some(target_key) => match ProvenanceRecord::decode(&kv.value) {
-                    Ok(rec) => {
-                        provenance.insert(target_key.to_owned(), rec);
-                        p.skip(
-                            key,
-                            "RustKube server-private rollback provenance (not exported to K3s)",
-                        );
-                    }
-                    Err(e) => {
-                        p.reject(
-                            key,
-                            format!("corrupt rollback provenance record: {e}"),
-                            true,
-                        );
-                    }
-                },
-                None => {
-                    p.reject(
-                        key,
-                        "corrupt rollback provenance key (empty target storage key)",
-                        true,
-                    );
-                }
-            }
+            p.record_provenance(key, &kv.value, &mut provenance);
             continue;
         }
         if let Some(reason) = export_static_skip(key) {
@@ -936,48 +998,10 @@ pub fn plan_export(
     }
 
     for (kv, key) in rest {
-        let reverted: Option<ExportKv> = match provenance.get(key) {
-            Some(ProvenanceRecord::Created {
-                writer,
-                written_sha256,
-            }) if sha256_hex(&kv.value) == *written_sha256 => {
-                p.report.provenance_skipped += 1;
-                p.skip(
-                    key,
-                    format!(
-                        "created by RustKube control plane ({writer}) and unmodified (rollback provenance)"
-                    ),
-                );
-                continue;
-            }
-            Some(ProvenanceRecord::Modified {
-                writer,
-                original_value_b64,
-                written_sha256,
-            }) if sha256_hex(&kv.value) == *written_sha256 => {
-                match ProvenanceRecord::decode_original_bytes(original_value_b64) {
-                    Ok(orig) => {
-                        p.report.provenance_reverted += 1;
-                        Some(ExportKv {
-                            key: kv.key.clone(),
-                            value: orig,
-                            create_rev: kv.create_rev,
-                            mod_rev: kv.mod_rev,
-                            version: kv.version,
-                            lease: kv.lease,
-                        })
-                    }
-                    Err(e) => {
-                        p.reject(
-                            key,
-                            format!("corrupt rollback provenance original value ({writer}): {e}"),
-                            true,
-                        );
-                        continue;
-                    }
-                }
-            }
-            _ => None,
+        let reverted = match p.resolve_provenance(kv, key, &provenance) {
+            ProvenanceAction::Keep => None,
+            ProvenanceAction::Skip => continue,
+            ProvenanceAction::Revert(orig) => Some(orig),
         };
         let effective = reverted.as_ref().unwrap_or(kv);
         if key.starts_with(rk_crd::CR_STORAGE_ROOT) {
