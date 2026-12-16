@@ -975,6 +975,11 @@ impl WorkloadInformers {
         let ep = on(ControllerName::Endpoints) || on(ControllerName::EndpointSliceMirroring);
         let opt = |want: bool| want.then_some(());
         let lb_leases = on(ControllerName::ServiceLb) && cfg.service_lb.mode == LbMode::L2;
+        let has_resource_claims = on(ControllerName::ResourceClaim)
+            || cfg
+                .registry
+                .lookup_kind("resource.k8s.io/v1", "ResourceClaim")
+                .is_some();
         Ok(Self {
             revisions: opt(ds || sts).map(|()| gc_informer(f, cfg)).transpose()?,
             daemonsets: opt(ds).map(|()| gc_informer(f, cfg)).transpose()?,
@@ -995,8 +1000,14 @@ impl WorkloadInformers {
                 .map(|()| gc_informer(f, cfg))
                 .transpose()?,
             quotas: opt(quota).map(|()| gc_informer(f, cfg)).transpose()?,
-            resource_claims: opt(quota)
-                .map(|()| gc_informer::<ResourceClaim, _>(f, cfg))
+            resource_claims: opt(quota && has_resource_claims)
+                .map(|()| {
+                    f.informer_with(
+                        InformerConfig::default()
+                            .with_request_context(cfg.request_for(ControllerName::ResourceQuota))
+                            .with_strip_managed_fields(true),
+                    )
+                })
                 .transpose()?,
             pdbs: opt(pdb).map(|()| gc_informer(f, cfg)).transpose()?,
             rcs: opt(pdb || quota || rc)
@@ -1899,7 +1910,7 @@ where
                 pods: inf.pods.clone(),
                 services: inf.svcs.clone(),
                 claims: w.pvcs.clone().ok_or_else(missing)?,
-                resource_claims: w.resource_claims.clone().ok_or_else(missing)?,
+                resource_claims: w.resource_claims.clone(),
                 config_maps: inf.cms.clone(),
                 secrets: inf.secrets.clone(),
                 replication_controllers: w.rcs.clone().ok_or_else(missing)?,

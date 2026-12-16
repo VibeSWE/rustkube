@@ -28,3 +28,4 @@
 17 = "v17-local-csi-resizer"
 18 = "v18-service-lb-controller"
 19 = "v19-validatingadmissionpolicy-status-controller"
+20 = "v20-resourcequota-controller"

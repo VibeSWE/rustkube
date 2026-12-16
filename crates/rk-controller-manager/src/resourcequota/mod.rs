@@ -290,9 +290,15 @@ pub async fn sync_resource_quota<U: UsageSource>(
     QuotaSync { update, errors }
 }
 
-/// Whether `names` include an object count of a resource the controller
+/// Whether `names` include an object count or resource the controller
 /// has no cache for (see [`UNCACHED_RESYNC_PERIOD`]).
-fn tracks_uncached(names: &ResourceList) -> bool {
+fn tracks_uncached(names: &ResourceList, has_resource_claims_cache: bool) -> bool {
+    if !has_resource_claims_cache {
+        let hard_names: Vec<String> = names.keys().cloned().collect();
+        if !resource_claim_matching_resources(&hard_names).is_empty() {
+            return true;
+        }
+    }
     names.keys().any(|name| {
         counted_resource(name).is_some_and(|(group, resource)| {
             !(group.is_empty() && evaluator::LEGACY_COUNT_ALIASES.contains(&resource))
@@ -311,8 +317,9 @@ pub struct QuotaInformers {
     pub services: SharedIndexInformer<Kube<Service>>,
     /// PersistentVolumeClaims.
     pub claims: SharedIndexInformer<Kube<PersistentVolumeClaim>>,
-    /// DRA `ResourceClaim`s.
-    pub resource_claims: SharedIndexInformer<Kube<ResourceClaim>>,
+    /// DRA `ResourceClaim`s (present only when `resource.k8s.io/v1` is served;
+    /// otherwise DRA quotas fall back to live `LIST` on [`UNCACHED_RESYNC_PERIOD`]).
+    pub resource_claims: Option<SharedIndexInformer<Kube<ResourceClaim>>>,
     /// ConfigMaps (shared).
     pub config_maps: SharedIndexInformer<Kube<ConfigMap>>,
     /// Secrets (shared).
@@ -402,7 +409,7 @@ struct CachedSource<C> {
     pods: CachedInformer<Kube<Pod>>,
     services: CachedInformer<Kube<Service>>,
     claims: CachedInformer<Kube<PersistentVolumeClaim>>,
-    resource_claims: CachedInformer<Kube<ResourceClaim>>,
+    resource_claims: Option<CachedInformer<Kube<ResourceClaim>>>,
     config_maps: CachedInformer<Kube<ConfigMap>>,
     secrets: CachedInformer<Kube<Secret>>,
     replication_controllers: CachedInformer<Kube<ReplicationController>>,
@@ -468,8 +475,10 @@ impl<C: RkClient + Clone + 'static> UsageSource for SyncSource<'_, C> {
         &self,
         namespace: &str,
     ) -> Result<Vec<Arc<Kube<ResourceClaim>>>, String> {
-        if self.cached.resource_claims.synced_at_least(self.min_rv) {
-            return Ok(self.cached.resource_claims.lister.list_namespace(namespace));
+        if let Some(cached) = &self.cached.resource_claims {
+            if cached.synced_at_least(self.min_rv) {
+                return Ok(cached.lister.list_namespace(namespace));
+            }
         }
         live_list_typed::<_, ResourceClaim>(
             &self.cached.client,
@@ -611,7 +620,7 @@ where
             pods: CachedInformer::new(&inf.pods),
             services: CachedInformer::new(&inf.services),
             claims: CachedInformer::new(&inf.claims),
-            resource_claims: CachedInformer::new(&inf.resource_claims),
+            resource_claims: inf.resource_claims.as_ref().map(CachedInformer::new),
             config_maps: CachedInformer::new(&inf.config_maps),
             secrets: CachedInformer::new(&inf.secrets),
             replication_controllers: CachedInformer::new(&inf.replication_controllers),
@@ -730,25 +739,31 @@ where
             },
         );
 
-        let q = quotas.clone();
-        ctrl.watch_informer_many(
-            &inf.resource_claims,
-            move |ev: &InformerEvent<Kube<ResourceClaim>>| {
-                let changed = match ev {
-                    InformerEvent::Added(_) | InformerEvent::Deleted(_) => true,
-                    InformerEvent::Modified { old, new } => {
-                        resource_claim_usage(&old.0) != resource_claim_usage(&new.0)
+        if let Some(resource_claims) = &inf.resource_claims {
+            let q = quotas.clone();
+            // Do not gate startup on `resource.k8s.io/v1` sync: an embedder or
+            // cluster with narrowed RBAC on `resourceclaims` must still
+            // reconcile core quotas, while DRA quotas fall back to live LIST
+            // (preserving authorization errors for DRA quotas themselves).
+            ctrl.watch_informer_many_best_effort(
+                resource_claims,
+                move |ev: &InformerEvent<Kube<ResourceClaim>>| {
+                    let changed = match ev {
+                        InformerEvent::Added(_) | InformerEvent::Deleted(_) => true,
+                        InformerEvent::Modified { old, new } => {
+                            resource_claim_usage(&old.0) != resource_claim_usage(&new.0)
+                        }
+                        InformerEvent::Resync(_) => false,
+                    };
+                    if !changed {
+                        return Vec::new();
                     }
-                    InformerEvent::Resync(_) => false,
-                };
-                if !changed {
-                    return Vec::new();
-                }
-                replenish(&q, &ev.object().metadata.namespace, |names| {
-                    !resource_claim_matching_resources(names).is_empty()
-                })
-            },
-        );
+                    replenish(&q, &ev.object().metadata.namespace, |names| {
+                        !resource_claim_matching_resources(names).is_empty()
+                    })
+                },
+            );
+        }
 
         watch_counted(&ctrl, &inf.config_maps, &quotas, "configmaps");
         watch_counted(&ctrl, &inf.secrets, &quotas, "secrets");
@@ -793,7 +808,16 @@ where
         if !errors.is_empty() {
             return Err(ControllerError::reconcile(errors.join("; ")));
         }
-        let uncached = quota.spec.hard.as_ref().is_some_and(tracks_uncached);
+        let has_rc_cache = self
+            .source
+            .resource_claims
+            .as_ref()
+            .is_some_and(|rc| rc.informer.has_synced());
+        let uncached = quota
+            .spec
+            .hard
+            .as_ref()
+            .is_some_and(|hard| tracks_uncached(hard, has_rc_cache));
         Ok(ReconcileAction::RequeueAfter(if uncached {
             self.uncached_resync
         } else {

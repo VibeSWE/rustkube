@@ -1589,3 +1589,241 @@ async fn resourcequota_delayed_configmap_informer_does_not_undo_atomic_charge() 
 
     stop(handle).await;
 }
+
+/// Regression: `ResourceQuota` must not block on a `resource.k8s.io/v1`
+/// `ResourceClaim` informer when the server does not serve `resourceclaims`,
+/// and when `resource.k8s.io/v1` `ResourceClaim` is registered in the
+/// registry, it must immediately track DRA claim object and device counts.
+#[tokio::test]
+async fn resourcequota_works_without_resourceclaims_and_tracks_dra_when_registered() {
+    use rk_api_core::ResourceQuota;
+    use rk_api_meta::wellknown::Quantity;
+    use rk_api_resource::{
+        DeviceClaim, DeviceRequest, ExactDeviceRequest, ResourceClaim, ResourceClaimSpec,
+    };
+
+    // 1. Server does not serve `resource.k8s.io/resourceclaims`:
+    //    ResourceQuota still starts and resets diverged /status.
+    let server = FakeServer::new();
+    server.unserve("resource.k8s.io", "resourceclaims");
+    make_ns(&server, "rq-nodra").await;
+    let handle = tokio::time::timeout(
+        Duration::from_secs(10),
+        start(&server, base_config(&[ControllerName::ResourceQuota])),
+    )
+    .await
+    .expect("ResourceQuota must not block startup when resourceclaims is unserved");
+
+    let mut quota = ResourceQuota {
+        metadata: meta("rq-nodra", "cpu-q"),
+        ..ResourceQuota::default()
+    };
+    quota.spec.hard = Some(BTreeMap::from([(
+        "cpu".to_owned(),
+        Quantity::parse("500m").unwrap(),
+    )]));
+    server.create_obj(quota).await;
+    eventually(&server, "rq-nodra", "initial cpu status populated", || {
+        server
+            .get::<ResourceQuota>("rq-nodra", "cpu-q")
+            .and_then(|q| q.status.hard)
+            .is_some_and(|h| h.get("cpu") == Some(&Quantity::parse("500m").unwrap()))
+    })
+    .await;
+
+    let mut diverged = server.get::<ResourceQuota>("rq-nodra", "cpu-q").unwrap();
+    diverged.status.hard = Some(BTreeMap::from([(
+        "cpu".to_owned(),
+        Quantity::parse("1").unwrap(),
+    )]));
+    server.update_status_now(diverged);
+    eventually(
+        &server,
+        "rq-nodra",
+        "diverged status.hard reset to spec.hard",
+        || {
+            server
+                .get::<ResourceQuota>("rq-nodra", "cpu-q")
+                .and_then(|q| q.status.hard)
+                .is_some_and(|h| h.get("cpu") == Some(&Quantity::parse("500m").unwrap()))
+        },
+    )
+    .await;
+    stop(handle).await;
+
+    // 2. Even when `resource.k8s.io/v1` `ResourceClaim` IS registered in the
+    //    registry, a 403 Forbidden on `resourceclaims` must NOT block core
+    //    quota reconciliation (e.g. an imported cluster with narrowed RBAC).
+    let server = FakeServer::new();
+    server.forbid_list("resource.k8s.io", "resourceclaims", true);
+    make_ns(&server, "rq-403").await;
+    let cfg = base_config(&[ControllerName::ResourceQuota]);
+    cfg.registry
+        .register(rk_controller_manager::ResourceInfo::new(
+            "resource.k8s.io",
+            "v1",
+            "resourceclaims",
+            "ResourceClaim",
+            true,
+        ));
+    // Start without awaiting `factory.wait_for_cache_sync()` (which waits on
+    // every factory informer, including the forbidden secondary informer),
+    // matching how `rustkube-server-single` starts the manager.
+    let handle = rk_controller_manager::ControllerManager::new(server.clone(), cfg)
+        .start()
+        .unwrap();
+
+    let mut quota = ResourceQuota {
+        metadata: meta("rq-403", "cpu-q"),
+        ..ResourceQuota::default()
+    };
+    quota.spec.hard = Some(BTreeMap::from([(
+        "cpu".to_owned(),
+        Quantity::parse("500m").unwrap(),
+    )]));
+    server.create_obj(quota).await;
+    eventually(
+        &server,
+        "rq-403",
+        "core quota synced despite 403 on resourceclaims",
+        || {
+            server
+                .get::<ResourceQuota>("rq-403", "cpu-q")
+                .and_then(|q| q.status.hard)
+                .is_some_and(|h| h.get("cpu") == Some(&Quantity::parse("500m").unwrap()))
+        },
+    )
+    .await;
+    let mut diverged = server.get::<ResourceQuota>("rq-403", "cpu-q").unwrap();
+    diverged.status.hard = Some(BTreeMap::from([(
+        "cpu".to_owned(),
+        Quantity::parse("1").unwrap(),
+    )]));
+    server.update_status_now(diverged);
+    eventually(
+        &server,
+        "rq-403",
+        "diverged status.hard reset despite 403 on resourceclaims",
+        || {
+            server
+                .get::<ResourceQuota>("rq-403", "cpu-q")
+                .and_then(|q| q.status.hard)
+                .is_some_and(|h| h.get("cpu") == Some(&Quantity::parse("500m").unwrap()))
+        },
+    )
+    .await;
+    stop(handle).await;
+
+    // 3. When `resource.k8s.io/v1` `ResourceClaim` is registered in the
+    //    registry and authorized, ResourceQuota watches it and updates DRA
+    //    usage via the watch (well faster than `UNCACHED_RESYNC_PERIOD` = 10s).
+    let server = FakeServer::new();
+    make_ns(&server, "rq-dra").await;
+    let cfg = base_config(&[ControllerName::ResourceQuota]);
+    cfg.registry
+        .register(rk_controller_manager::ResourceInfo::new(
+            "resource.k8s.io",
+            "v1",
+            "resourceclaims",
+            "ResourceClaim",
+            true,
+        ));
+    let handle = tokio::time::timeout(Duration::from_secs(10), start(&server, cfg))
+        .await
+        .expect("ResourceQuota startup with registered resourceclaims timed out");
+    assert!(
+        server.watcher_count("resource.k8s.io", "resourceclaims") > 0,
+        "expected an active watch on resource.k8s.io/resourceclaims"
+    );
+
+    let dev_key = "gpu.example.com.deviceclass.resource.k8s.io/devices";
+    let count_key = "count/resourceclaims.resource.k8s.io";
+    let mut dra_quota = ResourceQuota {
+        metadata: meta("rq-dra", "dra-q"),
+        ..ResourceQuota::default()
+    };
+    dra_quota.spec.hard = Some(BTreeMap::from([
+        (count_key.to_owned(), Quantity::parse("5").unwrap()),
+        (dev_key.to_owned(), Quantity::parse("8").unwrap()),
+    ]));
+    server.create_obj(dra_quota).await;
+    // Wait for initial zero status before creating the claim so the post-create
+    // update must be triggered by the ResourceClaim watch rather than initial add.
+    eventually(&server, "rq-dra", "initial zero DRA quota status", || {
+        server
+            .get::<ResourceQuota>("rq-dra", "dra-q")
+            .and_then(|q| q.status.used)
+            .is_some_and(|u| {
+                u.get(count_key) == Some(&Quantity::parse("0").unwrap())
+                    && u.get(dev_key) == Some(&Quantity::parse("0").unwrap())
+            })
+    })
+    .await;
+
+    let mut claim = ResourceClaim {
+        metadata: meta("rq-dra", "gpu-0"),
+        ..ResourceClaim::default()
+    };
+    claim.spec = ResourceClaimSpec {
+        devices: DeviceClaim {
+            requests: Some(vec![DeviceRequest {
+                name: "gpu".to_owned(),
+                exactly: Some(Box::new(ExactDeviceRequest {
+                    device_class_name: "gpu.example.com".to_owned(),
+                    allocation_mode: "ExactCount".to_owned(),
+                    count: 2,
+                    ..ExactDeviceRequest::default()
+                })),
+                ..DeviceRequest::default()
+            }]),
+            ..DeviceClaim::default()
+        },
+    };
+    server.create_obj(claim).await;
+
+    // Deadline (3s) is strictly shorter than `UNCACHED_RESYNC_PERIOD` (10s),
+    // proving watch-driven replenishment rather than uncached polling.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if server
+            .get::<ResourceQuota>("rq-dra", "dra-q")
+            .and_then(|q| q.status.used)
+            .is_some_and(|u| {
+                u.get(count_key) == Some(&Quantity::parse("1").unwrap())
+                    && u.get(dev_key) == Some(&Quantity::parse("2").unwrap())
+            })
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "DRA claim usage was not updated via watch within 3s"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    server
+        .delete_obj::<ResourceClaim>("rq-dra", "gpu-0", None)
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if server
+            .get::<ResourceQuota>("rq-dra", "dra-q")
+            .and_then(|q| q.status.used)
+            .is_some_and(|u| {
+                u.get(count_key) == Some(&Quantity::parse("0").unwrap())
+                    && u.get(dev_key) == Some(&Quantity::parse("0").unwrap())
+            })
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "DRA claim usage was not replenished via watch within 3s after delete"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    stop(handle).await;
+}
