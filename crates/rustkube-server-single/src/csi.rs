@@ -948,6 +948,10 @@ pub struct NodeCsi {
     /// periodic refresh).
     fs_group_warned: Mutex<BTreeSet<String>>,
     timeout: Duration,
+    /// Flipped to `true` by [`Self::shutdown`] so any in-flight blocking wait
+    /// (`publish`, `unpublish`, `expand`, `ensure_reconstructed`) cancels
+    /// promptly instead of hanging until [`Self::timeout`].
+    shutdown: tokio::sync::watch::Sender<bool>,
 }
 
 impl core::fmt::Debug for NodeCsi {
@@ -1598,6 +1602,7 @@ impl NodeCsi {
             }
             .spawn()
         };
+        let (shutdown, _) = tokio::sync::watch::channel(false);
         Ok(Self {
             root: manager.paths().root().to_path_buf(),
             driver,
@@ -1614,6 +1619,7 @@ impl NodeCsi {
             gate,
             fs_group_warned: Mutex::new(BTreeSet::new()),
             timeout: CSI_OPERATION_TIMEOUT,
+            shutdown,
         })
     }
 
@@ -1660,8 +1666,10 @@ impl NodeCsi {
     }
 
     /// Stops the plugin watcher (no further registrations), the `CSINode`
-    /// sync and the volume manager's actors. Idempotent.
+    /// sync and the volume manager's actors, and cancels any in-flight
+    /// blocking CSI waits. Idempotent.
     pub fn shutdown(&self) {
+        let _sent = self.shutdown.send(true).is_err();
         drop(
             self.csi_node_sync
                 .lock()
@@ -1685,6 +1693,22 @@ impl NodeCsi {
             drop(self.runtime.spawn(w.shutdown()));
         }
         self.manager.shutdown();
+    }
+
+    /// Runs `fut` on the CSI runtime, cancelling promptly when [`Self::shutdown`]
+    /// is signalled (`None` on shutdown).
+    fn block_on_cancellable<T>(&self, fut: impl core::future::Future<Output = T>) -> Option<T> {
+        let mut stop = self.shutdown.subscribe();
+        if *stop.borrow() {
+            return None;
+        }
+        self.runtime.block_on(async move {
+            tokio::select! {
+                biased;
+                _ = stop.changed() => None,
+                out = fut => Some(out),
+            }
+        })
     }
 
     fn known(&self) -> std::sync::MutexGuard<'_, BTreeSet<String>> {
@@ -1725,17 +1749,17 @@ impl NodeCsi {
     /// # Errors
     /// The mount table could not be read (retried by the next call).
     fn ensure_reconstructed(&self) -> Result<(), Error> {
-        let mut rec = self.recovery.blocking_lock();
-        self.runtime.block_on(Box::pin(recover(
-            &self.manager,
-            &self.gate,
-            &mut rec,
-            false,
-        )))
+        self.block_on_cancellable(async {
+            let mut rec = self.recovery.lock().await;
+            Box::pin(recover(&self.manager, &self.gate, &mut rec, false)).await
+        })
+        .ok_or_else(|| vol_err("CSI volume reconstruction", "CSI host shutting down"))?
     }
 
     fn retire(&self, pod_uid: &str) {
-        let _registration = self.recovery.blocking_lock();
+        let Some(_registration) = self.block_on_cancellable(self.recovery.lock()) else {
+            return;
+        };
         self.gate
             .reconcile(Some(pod_uid), || self.manager.csi_holders());
     }
@@ -1804,10 +1828,12 @@ impl NodeCsi {
             }
         }
         if fed {
-            let torn = self.runtime.block_on(
-                self.manager
-                    .wait_for_pod_volumes_torn_down(&uid, self.timeout),
-            );
+            let torn = self
+                .block_on_cancellable(
+                    self.manager
+                        .wait_for_pod_volumes_torn_down(&uid, self.timeout),
+                )
+                .unwrap_or(false);
             if !torn {
                 return Err(vol_err(
                     "CSI teardown",
@@ -1909,11 +1935,13 @@ impl CsiVolumeHost for NodeCsi {
             .filter(|(_, v)| v.refresh_held)
             .map(|(name, _)| (*name).to_owned())
             .collect();
-        self.runtime
-            .block_on(self.gate.reverify(Some(reverify_keys(volumes).as_slice())));
+        self.block_on_cancellable(self.gate.reverify(Some(reverify_keys(volumes).as_slice())))
+            .ok_or_else(|| vol_err("mount CSI volumes", "CSI host shutting down"))?;
         // Serialize the admission and manager update with recovery, never
         // the wait for a driver or the preceding API lookup.
-        let registration = self.recovery.blocking_lock();
+        let registration = self
+            .block_on_cancellable(self.recovery.lock())
+            .ok_or_else(|| vol_err("mount CSI volumes", "CSI host shutting down"))?;
         // Upstream `operation_generator.go`: a `ReadWriteOncePod` volume
         // (the PV's sole access mode) already mounted for another pod on
         // this node is refused before NodePublishVolume, with the exact
@@ -1949,17 +1977,19 @@ impl CsiVolumeHost for NodeCsi {
         self.gate.accepted(pod_uid);
         self.known().insert(pod_uid.to_owned());
         drop(registration);
-        self.runtime
-            .block_on(
-                self.manager
-                    .wait_for_pod_volumes_mounted(&uid, self.timeout),
-            )
-            .map_err(|e| vol_err("mount CSI volumes", e))?;
+        self.block_on_cancellable(
+            self.manager
+                .wait_for_pod_volumes_mounted(&uid, self.timeout),
+        )
+        .ok_or_else(|| vol_err("mount CSI volumes", "CSI host shutting down"))?
+        .map_err(|e| vol_err("mount CSI volumes", e))?;
         // Only verified publication roots are handed out, as the
         // descriptor that was verified (rc17 audit2 RC16FC-05-J, r7 R2): a
         // target whose publication was lost is set up again first, and the
         // kubelet keeps the root it already pinned meanwhile.
-        let _handoff = self.recovery.blocking_lock();
+        let _handoff = self
+            .block_on_cancellable(self.recovery.lock())
+            .ok_or_else(|| vol_err("CSI handoff", "CSI host shutting down"))?;
         for (_, v) in volumes {
             self.gate
                 .check_conflict(
@@ -1993,10 +2023,12 @@ impl CsiVolumeHost for NodeCsi {
         // restart, never re-added): the manager releases it now.
         if self.known().contains(pod_uid) || self.manager.pod_has_actual_volumes(&uid) {
             self.manager.remove_pod(&uid);
-            let torn = self.runtime.block_on(
-                self.manager
-                    .wait_for_pod_volumes_torn_down(&uid, self.timeout),
-            );
+            let torn = self
+                .block_on_cancellable(
+                    self.manager
+                        .wait_for_pod_volumes_torn_down(&uid, self.timeout),
+                )
+                .unwrap_or(false);
             if !torn {
                 return Err(vol_err(
                     "CSI teardown",
@@ -2026,11 +2058,13 @@ impl CsiVolumeHost for NodeCsi {
         let uid = PodUid::new(pod_uid).map_err(|e| vol_err("pod uid", e))?;
         // Upstream `csiTimeout` bounds the RPC (the driver keeps its own
         // per-RPC deadline underneath).
-        let expanded = self.runtime.block_on(tokio::time::timeout(
-            self.timeout,
-            self.manager
-                .expand_pod_volume(&uid, volume_name, required_bytes, secrets.clone()),
-        ));
+        let expanded = self
+            .block_on_cancellable(tokio::time::timeout(
+                self.timeout,
+                self.manager
+                    .expand_pod_volume(&uid, volume_name, required_bytes, secrets.clone()),
+            ))
+            .ok_or_else(|| vol_err("NodeExpandVolume", "CSI host shutting down"))?;
         match expanded {
             Ok(result) => expand_outcome(result),
             Err(_elapsed) => Err(vol_err(
@@ -2045,10 +2079,12 @@ impl CsiVolumeHost for NodeCsi {
 
     fn expand_supported(&self, pod_uid: &str, volume_name: &str) -> Result<bool, Error> {
         let uid = PodUid::new(pod_uid).map_err(|e| vol_err("pod uid", e))?;
-        let supported = self.runtime.block_on(tokio::time::timeout(
-            self.timeout,
-            self.manager.node_expand_supported(&uid, volume_name),
-        ));
+        let supported = self
+            .block_on_cancellable(tokio::time::timeout(
+                self.timeout,
+                self.manager.node_expand_supported(&uid, volume_name),
+            ))
+            .ok_or_else(|| vol_err("NodeGetCapabilities", "CSI host shutting down"))?;
         match supported {
             Ok(result) => result.map_err(|e| vol_err("NodeGetCapabilities", e)),
             Err(_elapsed) => Err(vol_err(
@@ -2106,7 +2142,9 @@ impl CsiVolumeHost for NodeCsi {
             return Ok(());
         }
         let pod = pod_volumes(&uid, pod_uid, &existing);
-        let _registration = self.recovery.blocking_lock();
+        let _registration = self
+            .block_on_cancellable(self.recovery.lock())
+            .ok_or_else(|| vol_err("CSI volumes", "CSI host shutting down"))?;
         let previous = self
             .gate
             .register_more(pod_uid, &existing)
@@ -2157,6 +2195,10 @@ impl CsiVolumeHost for NodeCsi {
 
     fn pod_uids_with_state(&self) -> Result<Vec<String>, Error> {
         csi_pod_uids(&self.root)
+    }
+
+    fn shutdown(&self) {
+        NodeCsi::shutdown(self);
     }
 }
 
@@ -4259,5 +4301,60 @@ mod tests {
                 .exists()
         );
         csi.shutdown();
+    }
+
+    /// Homelab Finding #4: `CsiVolumeHost::shutdown()` immediately cancels an
+    /// in-flight `publish_pinned` blocked in `wait_for_pod_volumes_mounted`
+    /// (60 s `CSI_OPERATION_TIMEOUT`), instead of stalling `Kubelet::shutdown`
+    /// until systemd `SIGKILL`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn shutdown_cancels_in_flight_csi_publish_promptly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let kubelet = tmp.path().join("kubelet");
+        let (host, csi) = node_csi_host(&data, &kubelet, "node-a");
+        let csi = csi.expect("node csi");
+
+        let vol = CsiVolume {
+            driver: "missing.csi.example.com".to_owned(),
+            volume_handle: "vol-stalled".to_owned(),
+            pv_name: "pv-stalled".to_owned(),
+            fs_type: "ext4".to_owned(),
+            read_only: false,
+            volume_attributes: BTreeMap::new(),
+            publish_context: BTreeMap::new(),
+            access_modes: vec!["ReadWriteOnce".to_owned()],
+            ..CsiVolume::default()
+        };
+
+        let host_bg = Arc::clone(&host);
+        let pub_task = tokio::task::spawn_blocking(move || {
+            host_bg.publish_pinned("pod-stalled", &[("data", &vol)])
+        });
+
+        let pod_uid = PodUid::new("pod-stalled").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !csi.manager.pod_volume_paths(&pod_uid).contains_key("data") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("publish registered pod in volume manager");
+
+        let started = std::time::Instant::now();
+        host.shutdown();
+        let res = tokio::time::timeout(Duration::from_secs(2), pub_task)
+            .await
+            .expect("publish_pinned cancelled promptly on shutdown")
+            .expect("blocking task did not panic");
+        assert!(
+            res.is_err(),
+            "cancelled publish must return Err, not a fabricated handle"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "CSI shutdown wait took {:?}",
+            started.elapsed()
+        );
     }
 }

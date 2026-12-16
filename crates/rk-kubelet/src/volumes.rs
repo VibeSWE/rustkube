@@ -443,6 +443,11 @@ pub trait CsiVolumeHost: Send + Sync + 'static {
     /// `pod_uid` without removing desired volumes, pins, or uncertain
     /// publications (PR52-A2-04-R4-01, PR52-A2-04-R4-02). A no-op by default.
     fn hold_targets(&self, _pod_uid: &str, _volumes: &BTreeSet<String>) {}
+    /// Signals kubelet shutdown so any in-flight CSI publish / unpublish /
+    /// expand wait returns promptly instead of blocking for its operation
+    /// timeout. Idempotent; must leave on-disk state inspection
+    /// ([`Self::pod_uids_with_state`]) working for post-shutdown teardown.
+    fn shutdown(&self) {}
 }
 
 /// Non-retryable `NodeExpandVolume` failure classes (upstream
@@ -553,6 +558,12 @@ pub trait VolumeManager: Send + Sync + 'static {
     /// # Errors
     /// [`ErrorKind::Volume`].
     fn list_pods(&self) -> Result<Vec<String>>;
+    /// Signals kubelet shutdown to the volume manager (and its CSI host, if
+    /// any) so in-flight mount / unmount / expansion waits unblock promptly.
+    /// Idempotent; must remain safe to call before
+    /// [`crate::Kubelet::teardown_all_pods_for_shutdown`], which still calls
+    /// [`Self::list_pods`] and [`Self::release_memory_volumes`].
+    fn shutdown(&self) {}
     /// Node-owned-runtime shutdown (`Kubelet::teardown_all_pods_for_shutdown`,
     /// after every pod's containers were stopped): detaches every
     /// tmpfs-backed PAYLOAD volume of `pod_uid` — Secret, ConfigMap,
@@ -6406,6 +6417,12 @@ impl VolumeManager for HostVolumeManager {
     fn hold_csi_targets(&self, pod_uid: &str, volumes: &BTreeSet<String>) {
         if let Some(CsiHost(host)) = &self.csi {
             host.hold_targets(pod_uid, volumes);
+        }
+    }
+
+    fn shutdown(&self) {
+        if let Some(CsiHost(host)) = &self.csi {
+            host.shutdown();
         }
     }
 

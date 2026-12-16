@@ -458,6 +458,10 @@ impl VolumeManager for NodeVolumeManager {
     fn csi_expand_supported(&self, pod_uid: &str, volume_name: &str) -> Result<bool> {
         dispatch_vol!(self, v => v.csi_expand_supported(pod_uid, volume_name))
     }
+
+    fn shutdown(&self) {
+        dispatch_vol!(self, v => v.shutdown());
+    }
 }
 
 /// Static enum dispatch over CNI, in-memory fake, and opt-in CRI pod networks.

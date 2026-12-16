@@ -47,6 +47,11 @@ const PROBE_QUEUE: usize = 1024;
 /// needed, `SIGKILL`) the runtime.
 pub const SHUTDOWN_RUNTIME_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Bounded grace window [`Kubelet::shutdown`] gives in-flight pod workers to
+/// exit cooperatively after `shutdown_tx` and [`VolumeManager::shutdown`] are
+/// signalled before aborting any worker still wedged on an uninterruptible RPC.
+pub const SHUTDOWN_WORKER_GRACE: Duration = Duration::from_secs(5);
+
 /// `list_sandboxes`, bounded by [`SHUTDOWN_RUNTIME_PROBE_TIMEOUT`] (a timeout
 /// is an error, i.e. "runtime unreachable").
 async fn list_sandboxes_bounded<R: PodRuntime>(rt: &R) -> Result<Vec<crate::runtime::SandboxInfo>> {
@@ -1003,13 +1008,17 @@ impl<E: KubeletEnv> Kubelet<E> {
     }
 
     /// Stops every loop and worker **without touching containers** (a
-    /// restarted kubelet adopts them). Workers are joined *before* the probe
-    /// workers are stopped, so an in-flight pod worker can never register a
-    /// new probe after `stop_all`.
+    /// restarted kubelet adopts them). Workers are joined (bounded by
+    /// [`SHUTDOWN_WORKER_GRACE`], then cleanly aborted if wedged on an
+    /// uninterruptible RPC) *before* the probe workers are stopped, so an
+    /// in-flight pod worker can never register a new probe after `stop_all`.
     ///
     /// The shutdown flag is set and the worker handles are drained while
     /// holding the worker-registration lock (`senders`, the lock `upsert`
     /// spawns under), so no worker can be spawned after the drain began.
+    /// [`VolumeManager::shutdown`] is signalled immediately afterwards so any
+    /// worker waiting inside a CSI mount / unmount / expansion unblocks
+    /// promptly instead of waiting for the CSI operation timeout.
     pub async fn shutdown(&self) {
         let workers: Vec<JoinHandle<()>> = {
             let senders = lock(&self.shared.senders);
@@ -1019,8 +1028,17 @@ impl<E: KubeletEnv> Kubelet<E> {
             drained
         };
         self.informer_stop.shutdown();
-        for h in workers {
-            let _joined = h.await.is_err();
+        self.shared.deps.volumes.shutdown();
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_WORKER_GRACE;
+        for mut h in workers {
+            if h.is_finished() {
+                let _joined = h.await.is_err();
+                continue;
+            }
+            if tokio::time::timeout_at(deadline, &mut h).await.is_err() {
+                h.abort();
+                let _joined = h.await.is_err();
+            }
         }
         self.shared.probes.stop_all();
         self.shared.volume_cache.shutdown();
