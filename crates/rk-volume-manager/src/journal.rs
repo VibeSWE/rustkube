@@ -42,13 +42,19 @@ pub enum JournalState {
 /// audit2 r8 S1): the owners of a stage are derived, as upstream does, from
 /// the pod journals that reference it and the synced desired state.
 ///
-/// Format (rc17 audit2 r10 (E)): every write stamps [`RECORD_FORMAT`]
-/// ([`Self::format`]). A record with any other format (an rc16 .. r9
-/// record, or an upstream-format `vol_data.json`) is *foreign*:
-/// [`Self::load`] refuses it, so it is never published, completed,
-/// unstaged, rewritten or removed, and reconstruction holds its volume
-/// with an operator hint. Nothing is upgraded or promoted from it (no
-/// production store has such records: rc16 was never rolled out).
+/// Format (rc17 audit2 r10 (E), Homelab Finding #2): every write stamps
+/// [`RECORD_FORMAT`] ([`Self::format`]). Low-level [`Self::load`] refuses
+/// any record with another format so it is never used, rewritten or removed
+/// unchecked. During startup reconstruction and hold re-scans, a genuine
+/// pre-RC17 RustKube journal (`bfe1f084d`, Wave 4..Wave 5: `rkFormat` absent,
+/// exact pre-RC17 `rk*` field allowlist, `complete` or `tearingDown` state,
+/// matching directory identity and verified mount root when mounted) is
+/// durably upgraded in place to [`RECORD_FORMAT`] before any actor runs.
+/// Everything else — stock/foreign kubelet files (no `rkState`), explicit
+/// `rkFormat != RECORD_FORMAT` (including `0` or unknown future `> 1`),
+/// partial RC17 records carrying RC17-only fields without `rkFormat`, and
+/// pre-RC17 `pending` records (ambiguous `fsGroup` ownership walk debt or
+/// unconfirmed stage) — remains strictly fail-closed (`foreign_record_held`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VolData {
     /// CSI driver.
@@ -192,6 +198,123 @@ const fn is_false(b: &bool) -> bool {
     !*b
 }
 
+/// Provenance of a pre-RC17 (`bfe1f084d`, Wave 4..Wave 5) `vol_data.json`
+/// written before `rkFormat` existed (Homelab Finding #2).
+///
+/// Only records matching the exact pre-RC17 RustKube `rk*` field allowlist
+/// (with `rkFormat` absent, `rkState` explicitly `"complete"` or
+/// `"tearingDown"`, and no RC17-only or unknown `rk*` keys) qualify for
+/// durable in-place upgrade during reconstruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LegacyPreRc17 {
+    /// Global stage journal (`rkState` + non-empty valid `rkConsumers`, no
+    /// pod-only fields).
+    GlobalStage,
+    /// Pod publication journal (`rkState` + non-empty `rkVolumeAlias`,
+    /// optional `rkStagingPath`, no `rkConsumers`).
+    PodPublication,
+}
+
+/// Classification of a readable `vol_data.json` for startup reconstruction
+/// and hold re-scans.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LoadedJournal {
+    /// Current format (`rkFormat == RECORD_FORMAT`).
+    Current(VolData),
+    /// Legitimate pre-RC17 RustKube record eligible for verified durable
+    /// upgrade to [`RECORD_FORMAT`].
+    LegacyPreRc17(VolData, LegacyPreRc17),
+    /// Foreign or unsupported format: held untouched, never published,
+    /// unstaged, rewritten or removed.
+    Foreign(VolData),
+}
+
+/// Classifies a non-current (`format != RECORD_FORMAT`) JSON record as a
+/// legitimate pre-RC17 RustKube journal only if it matches the exact Wave 4..5
+/// (`bfe1f084d`) schema allowlist.
+fn classify_legacy_pre_rc17(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    data: &VolData,
+) -> Option<LegacyPreRc17> {
+    // Explicit `rkFormat` (including `0` or future `> RECORD_FORMAT`) is never
+    // a pre-RC17 record: pre-RC17 RustKube never serialized `rkFormat`.
+    if obj.contains_key("rkFormat") {
+        return None;
+    }
+    // Stock / upstream kubelet records never write `rkState` and may write
+    // `attachmentID` (which RustKube never writes).
+    if !obj.get("rkState").is_some_and(serde_json::Value::is_string)
+        || obj.contains_key("attachmentID")
+    {
+        return None;
+    }
+    // Pre-RC17 `pending` records did not track `rkOwnershipOwed` /
+    // `rkEverCompleted` (pod) or mount confirmation (stage), so their
+    // ownership-walk / mount status is ambiguous: keep them fail-closed.
+    if !matches!(
+        data.state,
+        JournalState::Complete | JournalState::TearingDown
+    ) {
+        return None;
+    }
+    if data.driver_name.is_empty() || data.volume_handle.is_empty() {
+        return None;
+    }
+    let has_consumers = obj.contains_key("rkConsumers");
+    let has_pod_rk = obj.contains_key("rkVolumeAlias") || obj.contains_key("rkStagingPath");
+    if has_consumers && !has_pod_rk {
+        // Every `rk*` key must be in the exact pre-RC17 global stage allowlist:
+        // any RC17-only (`rkStageMounted`, `rkStageGeneration`, ...) or unknown
+        // `rk*` key fails closed as foreign.
+        if !obj
+            .keys()
+            .filter(|k| k.starts_with("rk"))
+            .all(|k| matches!(k.as_str(), "rkState" | "rkConsumers"))
+        {
+            return None;
+        }
+        if obj.contains_key("podUID")
+            || obj.contains_key("specVolID")
+            || data.volume_lifecycle_mode != "Persistent"
+        {
+            return None;
+        }
+        let consumers = obj.get("rkConsumers")?.as_array()?;
+        if consumers.is_empty()
+            || !consumers.iter().all(|v| {
+                v.as_str()
+                    .is_some_and(|u| crate::types::PodUid::new(u.to_owned()).is_ok())
+            })
+        {
+            return None;
+        }
+        return Some(LegacyPreRc17::GlobalStage);
+    }
+    if !has_consumers && !data.alias.is_empty() {
+        // Every `rk*` key must be in the exact pre-RC17 pod publication allowlist:
+        // any RC17-only (`rkOwnershipOwed`, `rkEverCompleted`, `rkPvUID`, ...) or
+        // unknown `rk*` key fails closed as foreign.
+        if !obj
+            .keys()
+            .filter(|k| k.starts_with("rk"))
+            .all(|k| matches!(k.as_str(), "rkState" | "rkStagingPath" | "rkVolumeAlias"))
+        {
+            return None;
+        }
+        if data.pod_uid.is_empty()
+            || data.spec_vol_id.is_empty()
+            || !matches!(
+                data.volume_lifecycle_mode.as_str(),
+                "Persistent" | "Ephemeral"
+            )
+        {
+            return None;
+        }
+        return Some(LegacyPreRc17::PodPublication);
+    }
+    None
+}
+
 /// How [`VolData::set_stage_complete_with`] handles PV UID fields on stage completion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StageUidMode {
@@ -248,6 +371,95 @@ impl VolData {
                 .map_err(|e| format!("corrupt {}: {e}", dir.join(VOL_DATA_FILE).display()))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Ok(None)),
             Err(e) => Err(e),
+        }
+    }
+
+    /// Reads `<dir>/vol_data.json` for reconstruction / hold re-scans,
+    /// distinguishing current-format records, legitimate pre-RC17 RustKube
+    /// records eligible for verified in-place upgrade, and foreign records.
+    ///
+    /// Steady-state current-format records take the single-pass parse fast
+    /// path; only non-current records re-parse raw keys to verify the
+    /// pre-RC17 field allowlist.
+    ///
+    /// # Errors
+    /// I/O failures other than `NotFound`.
+    pub(crate) fn load_for_reconstruct(
+        dir: &Path,
+    ) -> std::io::Result<core::result::Result<Option<LoadedJournal>, String>> {
+        let bytes = match std::fs::read(dir.join(VOL_DATA_FILE)) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Ok(None)),
+            Err(e) => return Err(e),
+        };
+        let corrupt =
+            |e: serde_json::Error| format!("corrupt {}: {e}", dir.join(VOL_DATA_FILE).display());
+        let data: Self = match serde_json::from_slice(&bytes) {
+            Ok(d) => d,
+            Err(e) => return Ok(Err(corrupt(e))),
+        };
+        if data.is_current() {
+            return Ok(Ok(Some(LoadedJournal::Current(data))));
+        }
+        let val: serde_json::Value = match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(e) => return Ok(Err(corrupt(e))),
+        };
+        if let Some(kind) = val
+            .as_object()
+            .and_then(|obj| classify_legacy_pre_rc17(obj, &data))
+        {
+            return Ok(Ok(Some(LoadedJournal::LegacyPreRc17(data, kind))));
+        }
+        Ok(Ok(Some(LoadedJournal::Foreign(data))))
+    }
+
+    /// Durably upgrades a verified pre-RC17 (`bfe1f084d`) journal in `dir`
+    /// to [`RECORD_FORMAT`], serialized through `dirs` so overlapping
+    /// reconstruction / hold re-scans never race on the temp file or
+    /// overwrite a record that was already upgraded to [`RECORD_FORMAT`].
+    ///
+    /// Returns `(record, upgraded)` where `upgraded` is `true` if this call
+    /// wrote the upgraded record and `false` if a concurrent scan already had.
+    ///
+    /// # Errors
+    /// I/O or directory-sync failures, or if the on-disk record disappeared
+    /// or is no longer the expected legacy kind.
+    pub(crate) fn upgrade_legacy_durable(
+        &self,
+        dir: &Path,
+        expected: LegacyPreRc17,
+        root: &Path,
+        dirs: &DurableDirs,
+    ) -> Result<(Self, bool)> {
+        let _guard = dirs.lock_upgrade();
+        match Self::load_for_reconstruct(dir) {
+            Ok(Ok(Some(LoadedJournal::Current(already)))) => {
+                dirs.sync_chain(dir, root)?;
+                Ok((already, false))
+            }
+            Ok(Ok(Some(LoadedJournal::LegacyPreRc17(_, kind)))) if kind == expected => {
+                self.store_durable(dir, root, dirs)?;
+                Ok((
+                    Self {
+                        format: RECORD_FORMAT,
+                        ..self.clone()
+                    },
+                    true,
+                ))
+            }
+            Ok(Ok(Some(LoadedJournal::LegacyPreRc17(j, _) | LoadedJournal::Foreign(j)))) => {
+                Err(foreign_record(dir, j.format))
+            }
+            Ok(Ok(None)) => Err(Error::new(
+                ErrorKind::NotPublished,
+                format!(
+                    "legacy journal in {} disappeared before upgrade",
+                    dir.display()
+                ),
+            )),
+            Ok(Err(corrupt)) => Err(Error::new(ErrorKind::NotPublished, corrupt)),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -684,6 +896,9 @@ type SyncPause = (
 /// trace of every successful `fsync`.
 #[derive(Debug, Default)]
 pub struct DurableDirs {
+    /// Serializes one-time in-place legacy pre-RC17 record upgrades across
+    /// overlapping reconstruction and hold re-scan passes.
+    upgrade: Mutex<()>,
     /// Injected `fsync` failures (`dir -> remaining`), for fault tests.
     faults: Mutex<BTreeMap<PathBuf, u32>>,
     /// Successful `fsync`s, recorded only while a test enabled tracing.
@@ -712,6 +927,10 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl DurableDirs {
+    pub(crate) fn lock_upgrade(&self) -> MutexGuard<'_, ()> {
+        locked(&self.upgrade)
+    }
+
     /// Makes the directory chain of `dir` durable: `fsync`s `dir` itself
     /// and then every ancestor of it up to and including `root`, always.
     ///
@@ -957,5 +1176,110 @@ mod tests {
             VolData::set_state(root.path(), JournalState::Complete, root.path(), &dirs).is_err()
         );
         assert!(dirs.sync_chain(outside.path(), root.path()).is_err());
+    }
+
+    #[test]
+    fn classify_legacy_pre_rc17_accepts_only_exact_bfe1f084d_records() {
+        let write_and_load = |json: &str| {
+            let tmp = tempfile::tempdir().unwrap();
+            std::fs::write(tmp.path().join(VOL_DATA_FILE), json).unwrap();
+            VolData::load_for_reconstruct(tmp.path())
+                .unwrap()
+                .unwrap()
+                .unwrap()
+        };
+
+        // Exact Homelab Finding #2 pre-RC17 (bfe1f084d) pod publication record.
+        let pod_json = r#"{"driverName":"local.csi.rustkube.io","volumeHandle":"pvc-79b10182-b6f4-460e-bf72-d20596332aaa","specVolID":"pvc-79b10182-b6f4-460e-bf72-d20596332aaa","podUID":"a37bf5c4-837a-4cea-b1b7-ca16366f2b66","nodeName":"wave5-2","volumeLifecycleMode":"Persistent","specVolumeName":"pvc-79b10182-b6f4-460e-bf72-d20596332aaa","rkState":"complete","rkStagingPath":"/var/lib/rustkube-agent/kubelet/csi/plugins/kubernetes.io/csi/local.csi.rustkube.io/461eed4af456de0c2bf7e4afe59529eaaf7734c67c19f754bb297487bf334ebb/globalmount","rkVolumeAlias":"site"}"#;
+        assert!(matches!(
+            write_and_load(pod_json),
+            LoadedJournal::LegacyPreRc17(_, LegacyPreRc17::PodPublication)
+        ));
+
+        // Exact pre-RC17 (bfe1f084d) global stage record.
+        let stage_json = r#"{"driverName":"local.csi.rustkube.io","volumeHandle":"pvc-79b10182-b6f4-460e-bf72-d20596332aaa","nodeName":"wave5-2","volumeLifecycleMode":"Persistent","specVolumeName":"pvc-79b10182-b6f4-460e-bf72-d20596332aaa","rkState":"complete","rkConsumers":["a37bf5c4-837a-4cea-b1b7-ca16366f2b66"]}"#;
+        assert!(matches!(
+            write_and_load(stage_json),
+            LoadedJournal::LegacyPreRc17(_, LegacyPreRc17::GlobalStage)
+        ));
+
+        // Pre-RC17 tearingDown stage and pod records are also eligible.
+        assert!(matches!(
+            write_and_load(&stage_json.replace("complete", "tearingDown")),
+            LoadedJournal::LegacyPreRc17(_, LegacyPreRc17::GlobalStage)
+        ));
+        assert!(matches!(
+            write_and_load(&pod_json.replace("complete", "tearingDown")),
+            LoadedJournal::LegacyPreRc17(_, LegacyPreRc17::PodPublication)
+        ));
+
+        // Strictly fail-closed (Foreign) cases:
+        for foreign in [
+            // Stock kubelet (no rkState, has attachmentID)
+            r#"{"attachmentID":"csi-abc","driverName":"stock.csi","nodeName":"n","specVolID":"pv1","volumeHandle":"h1","volumeLifecycleMode":"Persistent","podUID":"p1"}"#,
+            // Explicit rkFormat: 0
+            r#"{"driverName":"d","volumeHandle":"h","specVolID":"pv","podUID":"p","volumeLifecycleMode":"Persistent","specVolumeName":"pv","rkState":"complete","rkVolumeAlias":"data","rkFormat":0}"#,
+            // Unknown future rkFormat: 2
+            r#"{"driverName":"d","volumeHandle":"h","specVolID":"pv","podUID":"p","volumeLifecycleMode":"Persistent","specVolumeName":"pv","rkState":"complete","rkVolumeAlias":"data","rkFormat":2}"#,
+            // Legacy pending pod (ambiguous fsGroup ownership walk debt)
+            r#"{"driverName":"d","volumeHandle":"h","specVolID":"pv","podUID":"p","volumeLifecycleMode":"Persistent","specVolumeName":"pv","rkState":"pending","rkVolumeAlias":"data"}"#,
+            // Legacy pending stage (unconfirmed stage)
+            r#"{"driverName":"d","volumeHandle":"h","nodeName":"n","volumeLifecycleMode":"Persistent","specVolumeName":"pv","rkState":"pending","rkConsumers":["p"]}"#,
+            // Partial RC17-only fields without rkFormat
+            r#"{"driverName":"d","volumeHandle":"h","nodeName":"n","volumeLifecycleMode":"Persistent","specVolumeName":"pv","rkState":"complete","rkConsumers":["p"],"rkStageMounted":true}"#,
+            r#"{"driverName":"d","volumeHandle":"h","specVolID":"pv","podUID":"p","volumeLifecycleMode":"Persistent","specVolumeName":"pv","rkState":"complete","rkVolumeAlias":"data","rkEverCompleted":true}"#,
+            // Unknown future rk* field without rkFormat
+            r#"{"driverName":"d","volumeHandle":"h","specVolID":"pv","podUID":"p","volumeLifecycleMode":"Persistent","specVolumeName":"pv","rkState":"complete","rkVolumeAlias":"data","rkFutureBit":true}"#,
+            // Global stage without rkConsumers or with empty rkConsumers
+            r#"{"driverName":"d","volumeHandle":"h","nodeName":"n","volumeLifecycleMode":"Persistent","specVolumeName":"pv","rkState":"complete"}"#,
+            r#"{"driverName":"d","volumeHandle":"h","nodeName":"n","volumeLifecycleMode":"Persistent","specVolumeName":"pv","rkState":"complete","rkConsumers":[]}"#,
+            // Pod journal without rkVolumeAlias
+            r#"{"driverName":"d","volumeHandle":"h","specVolID":"pv","podUID":"p","volumeLifecycleMode":"Persistent","specVolumeName":"pv","rkState":"complete"}"#,
+        ] {
+            assert!(
+                matches!(write_and_load(foreign), LoadedJournal::Foreign(_)),
+                "expected Foreign for {foreign}"
+            );
+        }
+
+        // Durable upgrade stamps rkFormat=1, drops rkConsumers, and is idempotent.
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join(VOL_DATA_FILE), stage_json).unwrap();
+        let dirs = DurableDirs::default();
+        let LoadedJournal::LegacyPreRc17(legacy, LegacyPreRc17::GlobalStage) =
+            VolData::load_for_reconstruct(tmp.path())
+                .unwrap()
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("expected legacy global stage");
+        };
+        let upgraded_candidate = VolData {
+            format: RECORD_FORMAT,
+            stage_mounted: true,
+            stage_mount_required: true,
+            ..legacy
+        };
+        let (rec1, wrote1) = upgraded_candidate
+            .upgrade_legacy_durable(tmp.path(), LegacyPreRc17::GlobalStage, tmp.path(), &dirs)
+            .unwrap();
+        assert!(wrote1);
+        assert!(rec1.is_current());
+        assert!(rec1.stage_mount_required);
+        let raw = std::fs::read_to_string(tmp.path().join(VOL_DATA_FILE)).unwrap();
+        assert!(raw.contains("\"rkFormat\":1"), "{raw}");
+        assert!(!raw.contains("rkConsumers"), "{raw}");
+
+        // Second call sees an already-current record and never overwrites it.
+        let different_candidate = VolData {
+            pv_uid: "should-not-overwrite".into(),
+            ..upgraded_candidate
+        };
+        let (rec2, wrote2) = different_candidate
+            .upgrade_legacy_durable(tmp.path(), LegacyPreRc17::GlobalStage, tmp.path(), &dirs)
+            .unwrap();
+        assert!(!wrote2);
+        assert!(rec2.pv_uid.is_empty());
+        assert_eq!(VolData::load(tmp.path()).unwrap().unwrap(), rec1);
     }
 }

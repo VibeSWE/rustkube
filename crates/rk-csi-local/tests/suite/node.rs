@@ -1111,7 +1111,9 @@ fn f077_provisioned_context_must_name_the_recorded_directory() {
 fn f084_restored_volume_is_reseeded_only_after_verification_on_its_node() {
     use rk_csi_local::Origin;
     // On the target dir's filesystem (user xattrs), not a possibly old tmpfs.
-    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let tmp_root = env!("CARGO_TARGET_TMPDIR");
+    std::fs::create_dir_all(tmp_root).unwrap();
+    let tmp = tempfile::tempdir_in(tmp_root).unwrap();
     let (d, [vol, old, link, other, outside, half]) = f084_volumes(tmp.path());
     drop(d);
     // Re-cutover on the same data dir: fresh driver state.
