@@ -441,13 +441,18 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
                 }
                 if ha_store.leader_hint() == ha_store.id() {
                     let _active = bootstrap_gate.activate();
+                    let tracked = crate::provenance::ProvenanceTrackingClient::new(
+                        bootstrap_loopback.clone(),
+                        store.clone(),
+                        "bootstrap",
+                    );
                     let _stripped = tokio::select! {
                         () = bg_signal.cancelled() => {
                             drain_join_set(&mut tasks).await;
                             return;
                         }
                         res = Box::pin(reconcile_steady_system_node_binding(
-                            &bootstrap_loopback,
+                            &tracked,
                             &config,
                         )) => res,
                     };
@@ -880,8 +885,11 @@ async fn run_controller_manager_term(term: LeaseTerm, args: Arc<ControllerTermAr
     // The cluster DNS add-on, created when absent by exactly one voter (the
     // Lease holder) and repaired by whichever voter takes over (F-104).
     if let Some(lb) = &args.coredns_loopback {
-        let client =
-            lb.with_lease_fence(term.clone(), LEASE_NAMESPACE, CONTROLLER_MANAGER_LEASE_NAME);
+        let client = crate::provenance::ProvenanceTrackingClient::new(
+            lb.with_lease_fence(term.clone(), LEASE_NAMESPACE, CONTROLLER_MANAGER_LEASE_NAME),
+            args.store.clone(),
+            "coredns-addon",
+        );
         let cfg = args.config.clone();
         let sig = term_sig.clone();
         term_tasks.spawn(async move {

@@ -1328,7 +1328,11 @@ pub fn plan_on_node(src: &Source, local_node: Option<&str>) -> Plan {
             p.reject(&String::from_utf8_lossy(&kv.key), "key is not UTF-8");
             continue;
         };
-        if SERVER_MARKER_KEYS.contains(&kv.key.as_slice()) {
+        if SERVER_MARKER_KEYS.contains(&kv.key.as_slice())
+            || kv
+                .key
+                .starts_with(rk_apiserver::rollback_provenance::KEY_ROLLBACK_PROVENANCE_PREFIX.as_bytes())
+        {
             p.markers.insert(kv.key.clone(), kv.clone());
         } else if let Some(reason) = static_skip(key) {
             p.skip(key, reason);

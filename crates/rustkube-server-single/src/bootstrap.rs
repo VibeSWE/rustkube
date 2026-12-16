@@ -3005,7 +3005,7 @@ pub async fn bootstrap_cluster<C, S>(
 ) -> Result<(), ServerError>
 where
     C: RkClient + Clone + Send + Sync + 'static,
-    S: KvStore,
+    S: KvStore + Clone + Send + Sync + 'static,
 {
     bootstrap_cluster_with_outcome(client, store, config, apiserver_port, plan)
         .await
@@ -3022,8 +3022,14 @@ pub(crate) async fn bootstrap_cluster_with_outcome<C, S>(
 ) -> Result<BootstrapOutcome, ServerError>
 where
     C: RkClient + Clone + Send + Sync + 'static,
-    S: KvStore,
+    S: KvStore + Clone + Send + Sync + 'static,
 {
+    let tracked = crate::provenance::ProvenanceTrackingClient::new(
+        client.clone(),
+        store.clone(),
+        "bootstrap",
+    );
+    let client = &tracked;
     let ctx = RequestContext::new(bootstrap_identity()).with_user_agent(USER_AGENT_KUBE_APISERVER);
     let needs_full_bootstrap = plan == BootstrapPlan::Full;
     let endpoint_ip = config.kubernetes_endpoint_ip();

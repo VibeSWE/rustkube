@@ -353,6 +353,8 @@ fn print_export_ok(
             .num("k3s_bootstrap_keys", r.k3s_bootstrap_keys)
             .num("secrets_decrypted", r.secrets_decrypted)
             .num("leased_events", r.leased_events)
+            .num("provenance_skipped", r.provenance_skipped)
+            .num("provenance_reverted", r.provenance_reverted)
             .str("secrets_encryption_mode", &m.secrets_encryption_mode)
             .str("secrets_target_source", source)
             .num(

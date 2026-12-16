@@ -91,6 +91,7 @@ pub mod pki;
 pub mod pod_cidr_migration;
 pub mod pod_masq;
 pub mod pod_overlay;
+mod provenance;
 #[cfg(unix)]
 pub mod proxy_owner;
 pub mod rbac_migration;
