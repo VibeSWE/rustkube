@@ -1,6 +1,7 @@
 //! The CSI operation seam between the reconciler and real drivers.
 
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rk_csi_node::csi::{
@@ -8,6 +9,27 @@ use rk_csi_node::csi::{
     NodeUnpublishVolumeRequest, NodeUnstageVolumeRequest,
 };
 use rk_csi_node::{Code, CsiPluginRegistry, NodeCapabilities, RegisteredCsiDriver, Status};
+
+use crate::types::{CsiVolumeSpec, PodUid};
+
+/// The CSI operation [`VolumeBackend::refresh_spec`] is asked about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CsiOperation {
+    /// `NodeStageVolume` on behalf of these desired pods (the stage's
+    /// consumers).
+    Stage {
+        /// Pods the stage is for.
+        consumers: Vec<PodUid>,
+    },
+    /// `NodePublishVolume` into this pod.
+    Publish {
+        /// Pod the publication is for.
+        pod: PodUid,
+        /// Refresh of a confirmed live publication, independent of
+        /// the first device use gate.
+        live: bool,
+    },
+}
 
 /// CSI node operations used by the volume manager.
 ///
@@ -49,6 +71,35 @@ pub trait VolumeBackend: Send + Sync + 'static {
         driver: &str,
         req: NodeUnpublishVolumeRequest,
     ) -> impl Future<Output = Result<(), Status>> + Send;
+
+    /// Re-derives `spec` from current state immediately before `op` runs
+    /// (upstream re-reads the PV, its node affinity, the `CSIDriver`
+    /// `fsGroupPolicy` and the node secrets inside every mount operation,
+    /// never from the plan that queued it): `Ok(Some(spec))` replaces the
+    /// planned spec for this attempt only, `Ok(None)` keeps it. An error
+    /// holds the operation before anything is written or sent; it is
+    /// retried with the usual back-off, so it must be `UNAVAILABLE`-like
+    /// and carry no secret. The default keeps every spec.
+    fn refresh_spec(
+        &self,
+        op: CsiOperation,
+        spec: &CsiVolumeSpec,
+    ) -> impl Future<Output = Result<Option<CsiVolumeSpec>, Status>> + Send {
+        let _ = (op, spec);
+        core::future::ready(Ok(None))
+    }
+
+    /// The source of `driver`'s symlink publication of `volume_id` at
+    /// `target`, when the driver itself publishes by symlink and records
+    /// that publication (rc17 audit2 RC16FC-05-J-capture): a target that is
+    /// a symlink is captured as the publication only when its text is
+    /// exactly this source. The default (`None`: no driver publishes by
+    /// symlink) refuses every symlink; mount publications are verified
+    /// against the mount table instead. Called on the blocking pool.
+    fn publication_link(&self, driver: &str, volume_id: &str, target: &Path) -> Option<PathBuf> {
+        let _ = (driver, volume_id, target);
+        None
+    }
 
     /// `NodeExpandVolume`, returning the driver-reported
     /// `capacity_bytes` (`0`: not reported). Only called for drivers that

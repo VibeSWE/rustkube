@@ -522,7 +522,13 @@ impl Inner {
         // Full identity (live pair + persistent fsid / subvolume UUID on the
         // opened fd) and no abnormal flag, before anything is recorded.
         let fd = self.open_volume_for_use(rec)?;
-        let record = self.record_for(rec, t, kind, readonly, previous.as_ref());
+        // PR52-A2-08-R4-01: never weaken a recorded writable publication to
+        // `readonly = true` before `publish` validates and succeeds (nor leave
+        // it weakened if a conflicting retry fails or crashes mid-call).
+        let effective_readonly = previous
+            .as_ref()
+            .map_or(readonly, |prev| prev.readonly && readonly);
+        let record = self.record_for(rec, t, kind, effective_readonly, previous.as_ref());
         if let Err(e) = self.add_publication(record.clone()) {
             let mut tables = self.tables();
             match &previous {
@@ -543,7 +549,14 @@ impl Inner {
         match publish(self.publish_mode, &fd, &rec.path, rec.identity, t, readonly) {
             Ok(_created) => Ok(()),
             Err(e) => {
-                if previous.is_none() && !holds_publication_of(t, &record) {
+                if let Some(prev) = &previous {
+                    // Restore the exact prior record when a conflicting retry
+                    // (e.g. readonly=true over a live writable target) fails.
+                    self.tables()
+                        .publications
+                        .insert(prev.target.clone(), prev.clone());
+                    drop(self.persist_publications());
+                } else if !holds_publication_of(t, &record) {
                     // Best effort: a record left on disk by a failed
                     // persist is dropped as stale by recovery.
                     self.tables().publications.remove(t.path());

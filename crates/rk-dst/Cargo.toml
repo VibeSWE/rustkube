@@ -20,6 +20,8 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net"] }
 
 [dev-dependencies]
+# Advance only the server clock at the chosen DELETE conflict.
+tokio = { workspace = true, features = ["test-util"] }
 proptest.workspace = true
 rk-apiserver.workspace = true
 rk-mvcc-cacher.workspace = true

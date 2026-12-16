@@ -1326,3 +1326,66 @@ async fn v9_volume_controllers_binding_revocation_stops_binding_until_restored()
     );
     handle.shutdown().await.unwrap();
 }
+
+/// ROLLBACK-RBAC-RESIDUE: every RBAC object a fresh server writes is on the
+/// fixed control-plane list (`control_plane_rbac`), so a rollback export
+/// recognises all of RustKube's own RBAC; nothing a server writes escapes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_rbac_object_a_fresh_server_writes_is_on_the_control_plane_list() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Durable;
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let ctx = RequestContext::new(Identity::apiserver());
+    let o = ListOptions::default();
+    let all = NamespaceScope::Cluster;
+    let list = rustkube_server_single::control_plane_rbac::control_plane_rbac();
+    let mut unlisted: Vec<String> = Vec::new();
+    let crs = remote
+        .list_typed::<CrObj>(&ctx, all.clone(), &o)
+        .await
+        .unwrap();
+    for r in crs.items {
+        if !list.cluster_roles.contains_key(&r.0.metadata.name) {
+            unlisted.push(format!("ClusterRole/{}", r.0.metadata.name));
+        }
+    }
+    let crbs = remote
+        .list_typed::<CrbObj>(&ctx, all.clone(), &o)
+        .await
+        .unwrap();
+    for b in crbs.items {
+        if !list.cluster_role_bindings.contains_key(&b.0.metadata.name) {
+            unlisted.push(format!("ClusterRoleBinding/{}", b.0.metadata.name));
+        }
+    }
+    let roles = remote
+        .list_typed::<RoleObj>(&ctx, all.clone(), &o)
+        .await
+        .unwrap();
+    for r in roles.items {
+        let m = &r.0.metadata;
+        if !list
+            .roles
+            .contains_key(&(m.namespace.clone(), m.name.clone()))
+        {
+            unlisted.push(format!("Role/{}/{}", m.namespace, m.name));
+        }
+    }
+    let rbs = remote
+        .list_typed::<RoleBindingObj>(&ctx, all, &o)
+        .await
+        .unwrap();
+    for b in rbs.items {
+        let m = &b.0.metadata;
+        if !list
+            .role_bindings
+            .contains_key(&(m.namespace.clone(), m.name.clone()))
+        {
+            unlisted.push(format!("RoleBinding/{}/{}", m.namespace, m.name));
+        }
+    }
+    handle.shutdown().await.unwrap();
+    assert!(unlisted.is_empty(), "written but not listed: {unlisted:?}");
+}

@@ -251,9 +251,16 @@ impl Body for ResBody {
         match self.get_mut() {
             Self::Full(b) => Poll::Ready(b.take().map(|b| Ok(Frame::data(b)))),
             Self::Stream(rx) => rx.poll_recv(cx).map(|o| o.map(|b| Ok(Frame::data(b)))),
-            Self::Proxied(b) => Pin::new(b)
-                .poll_frame(cx)
-                .map(|o| o.map(|r| r.map_err(BodyError::from))),
+            Self::Proxied(b) => {
+                let frame = Pin::new(&mut *b).poll_frame(cx);
+                if b.delivery_expired(cx) {
+                    return Poll::Ready(Some(Err(std::io::Error::from(
+                        std::io::ErrorKind::TimedOut,
+                    )
+                    .into())));
+                }
+                frame.map(|o| o.map(|r| r.map_err(BodyError::from)))
+            }
             Self::Empty => Poll::Ready(None),
         }
     }
@@ -429,6 +436,7 @@ where
     /// Plain-HTTP server with anonymous authentication and bootstrap APF.
     #[must_use]
     pub fn new(pipeline: Arc<ApiPipeline<S>>) -> Self {
+        pipeline.bind_self();
         Self {
             pipeline,
             authn: Arc::new(AnonymousAuthenticator),
@@ -1053,6 +1061,68 @@ struct RequestMeta<'a> {
     accept: &'a str,
 }
 
+/// Serve under the deadline measured at receipt. A bounded handler owns
+/// its request so a pending write can settle after the timeout response.
+/// The response only needs the URI, the Accept header and the HEAD flag.
+async fn serve_received<S>(
+    shared: &Arc<Shared<S>>,
+    peer: &Arc<ConnPeer>,
+    parts: http::request::Parts,
+    body: Incoming,
+    head: bool,
+    received: crate::request_deadline::Received,
+) -> (Response<ResBody>, bool)
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    if !received.is_bounded() {
+        return handle_request(shared, peer, parts, body).await;
+    }
+    let uri = parts.uri.clone();
+    let accept = header_list_cow(&parts.headers, &http::header::ACCEPT).into_owned();
+    let (shared, peer) = (Arc::clone(shared), Arc::clone(peer));
+    let handler = async move { handle_request(&shared, &peer, parts, body).await };
+    received
+        .serve_detached(handler, |e| {
+            let target = uri
+                .path_and_query()
+                .map_or("/", http::uri::PathAndQuery::as_str);
+            (build(error_response_for(&accept, target, &e), head), false)
+        })
+        .await
+}
+
+fn observed_upgrade(
+    resp: &Response<ResBody>,
+    request_upgrade: String,
+) -> Option<Box<ObservedUpgrade>> {
+    let response_upgrade = resp_header(resp, http::header::UPGRADE);
+    let protocol = {
+        let ws = resp_header(
+            resp,
+            http::header::HeaderName::from_static("sec-websocket-protocol"),
+        );
+        if ws.is_empty() {
+            resp_header(
+                resp,
+                http::header::HeaderName::from_static("x-stream-protocol-version"),
+            )
+        } else {
+            ws
+        }
+    };
+
+    (!request_upgrade.is_empty() || !response_upgrade.is_empty() || !protocol.is_empty()).then(
+        || {
+            Box::new(ObservedUpgrade {
+                request_upgrade,
+                response_upgrade,
+                protocol,
+            })
+        },
+    )
+}
 async fn handle<S>(
     shared: Arc<Shared<S>>,
     peer: Arc<ConnPeer>,
@@ -1064,13 +1134,15 @@ where
 {
     let (parts, body) = req.into_parts();
     let raw_method = parts.method.as_str();
-    let head = Method::parse(raw_method) == Method::Head;
+    let method = Method::parse(raw_method);
+    let head = method == Method::Head;
+    let target = parts
+        .uri
+        .path_and_query()
+        .map_or("/", http::uri::PathAndQuery::as_str);
+    let received = crate::Received::at(method, target);
     let is_head_verb = rk_wire::non_resource_verb(raw_method) == "head";
     let obs_capture = shared.observer.is_some().then(|| {
-        let target = parts
-            .uri
-            .path_and_query()
-            .map_or("/", http::uri::PathAndQuery::as_str);
         let accept = header_list_cow(&parts.headers, &http::header::ACCEPT);
         let content_type = header_from(&parts.headers, CONTENT_TYPE);
         let if_none_match = header_list_cow(&parts.headers, &http::header::IF_NONE_MATCH);
@@ -1106,8 +1178,22 @@ where
             impersonation,
         )
     });
-    let ((mut resp, dry_run), authn_warnings) =
-        crate::webhook::scope_request_warnings(handle_request(&shared, &peer, parts, body)).await;
+    let ((mut resp, dry_run), authn_warnings) = match received {
+        Ok(start) => {
+            let served = serve_received(&shared, &peer, parts, body, head, start);
+            crate::webhook::scope_request_warnings(served).await
+        }
+        Err(e) => {
+            let accept = header_list_cow(&parts.headers, &http::header::ACCEPT);
+            (
+                (
+                    build(error_response_for(accept.as_ref(), target, &e), head),
+                    false,
+                ),
+                Vec::new(),
+            )
+        }
+    };
     append_request_warnings(resp.headers_mut(), &authn_warnings);
     if is_head_verb {
         resp = strip_head_body(resp, head);
@@ -1126,30 +1212,7 @@ where
         )),
     ) = (&shared.observer, obs_capture)
     {
-        let response_upgrade = resp_header(&resp, http::header::UPGRADE);
-        let protocol = {
-            let ws = resp_header(
-                &resp,
-                http::header::HeaderName::from_static("sec-websocket-protocol"),
-            );
-            if ws.is_empty() {
-                resp_header(
-                    &resp,
-                    http::header::HeaderName::from_static("x-stream-protocol-version"),
-                )
-            } else {
-                ws
-            }
-        };
-        let upgrade =
-            (!request_upgrade.is_empty() || !response_upgrade.is_empty() || !protocol.is_empty())
-                .then(|| {
-                    Box::new(ObservedUpgrade {
-                        request_upgrade,
-                        response_upgrade,
-                        protocol,
-                    })
-                });
+        let upgrade = observed_upgrade(&resp, request_upgrade);
         obs(&ObservedRequest {
             method: method_str,
             target: obs_target,
@@ -1226,6 +1289,12 @@ where
     let identity: Arc<rk_client_api::Identity> =
         match shared.authn.authenticate_arc(peer, authorization).await {
             Ok(caller) => {
+                if let Err(e) = crate::Received::check_active() {
+                    return (
+                        build(error_response_for(accept.as_ref(), target, &e), head),
+                        false,
+                    );
+                }
                 if let Some(e) = imp_err {
                     return (
                         build(error_response_for(accept.as_ref(), target, &e), head),
@@ -1311,6 +1380,7 @@ where
         Ok(p) => p,
         Err(err) => return (apf_rejected_response(&err, head), false),
     };
+    crate::Received::enter_local_handler();
     let body = match read_body(&parts.headers, body, shared.body_read_timeout).await {
         Ok(b) => b,
         Err(e) => {

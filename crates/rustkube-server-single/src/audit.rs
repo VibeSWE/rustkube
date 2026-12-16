@@ -538,6 +538,7 @@ pub(crate) struct CapturedAuthz {
 /// attribution captured over one tracked HTTPS or Loopback request.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AuditCapture {
+    pub(crate) caller: Option<Arc<rk_client_api::Identity>>,
     pub(crate) authz: Option<CapturedAuthz>,
     pub(crate) annotations: BTreeMap<String, String>,
     pub(crate) impersonation: Option<rk_apiserver::ImpersonationAudit>,
@@ -613,6 +614,7 @@ impl CapturedAuthz {
 struct CaptureSlot {
     received: Instant,
     full: bool,
+    caller: Mutex<Option<Arc<rk_client_api::Identity>>>,
     authz: Mutex<Option<CapturedAuthz>>,
 }
 
@@ -642,6 +644,15 @@ pub(crate) fn watch_list_timer() -> Option<(Instant, &'static rk_metrics::Histog
         .flatten()
 }
 
+/// APF may time out before the authorizer records any attributes.
+pub(crate) fn capture_caller(caller: &Arc<rk_client_api::Identity>) {
+    let _outside = REQUEST_AUTHZ_CAPTURE.try_with(|slot| {
+        if slot.full {
+            *slot.caller.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(caller));
+        }
+    });
+}
+
 /// Runs `fut` inside a per-request audit capture scope so [`AuditingAuthorizer`]
 /// attaches its authorization decision, admission plugins attach their audit
 /// annotations, and [`rk_apiserver::ApiPipeline::impersonate_for_request`]
@@ -660,6 +671,7 @@ pub(crate) async fn scope_audit_capture<F: Future>(
     let slot = Arc::new(CaptureSlot {
         received,
         full,
+        caller: Mutex::new(None),
         authz: Mutex::new(None),
     });
     if !full {
@@ -695,10 +707,16 @@ async fn scope_audit_capture_full<F: Future>(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .take();
+    let caller = slot
+        .caller
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
     let annotations: BTreeMap<String, String> = raw_annotations.into_iter().collect();
     (
         out,
         AuditCapture {
+            caller,
             authz,
             annotations,
             impersonation,

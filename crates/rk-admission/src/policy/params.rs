@@ -208,6 +208,7 @@ mod tests {
             kind_gv: None,
             served_versions: Vec::new(),
             original: None,
+            options: crate::policy::OperationOptions::Implied,
         }
     }
 

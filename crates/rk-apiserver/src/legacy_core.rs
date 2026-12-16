@@ -32,7 +32,7 @@ use rk_wire::{EndpointKind, RequestInfo, TableOptions, Target, Verb, WireFormat}
 use crate::auth::{AuthzAttributes, check};
 use crate::error::{ApiError, ApiResult, gr};
 use crate::kind::label_lookup;
-use crate::pipeline::{ApiPipeline, WriteOpts};
+use crate::pipeline::{ApiPipeline, ClientOptions, WriteOpts};
 use crate::rest::{
     RestReply, RestRequest, RestResponse, created_status, decode_body, encode_msg, negotiate,
     status_reply, with_warnings,
@@ -241,6 +241,7 @@ where
             tracking: Tracking::Update(&manager),
             patch: false,
             exact: false,
+            options: ClientOptions::write(&info.query),
         };
         self.bind_with_route(
             crate::admission::BindingRoute::LegacyBindings,

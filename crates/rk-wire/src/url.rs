@@ -307,6 +307,11 @@ const F_ORPHAN_SET: u16 = 1 << 8;
 const F_ORPHAN: u16 = 1 << 9;
 const F_IGNORE_READ_ERR_SET: u16 = 1 << 10;
 const F_IGNORE_READ_ERR: u16 = 1 << 11;
+const F_FIELD_VALIDATION_SET: u16 = 1 << 12;
+/// `gracePeriodSeconds` was given: every `i64` is a valid period
+/// (`i64::MIN` included), so presence is not a sentinel value.
+const F_GRACE_SET: u16 = 1 << 13;
+const F_TIMEOUT_INVALID_UTF8: u16 = 1 << 14;
 
 /// Structured query parameters (`metav1.ListOptions` + write/delete/table
 /// options). String values borrow from the query or its decode buffer; an
@@ -323,7 +328,8 @@ pub struct QueryOptions<'a> {
     pub field_selector: &'a str,
     /// `fieldManager`.
     pub field_manager: &'a str,
-    /// `timeout` (Go duration string for non-watch requests).
+    /// Decoded `timeout`. In the lenient view also check
+    /// [`Self::timeout_invalid_utf8`] before interpreting an empty value.
     pub timeout: &'a str,
     /// `uid` (`metav1.DeleteOptions` precondition query parameter, upstream
     /// `staging/src/k8s.io/apimachinery/pkg/apis/meta/v1/conversion.go:325-328`).
@@ -349,6 +355,8 @@ pub struct QueryOptions<'a> {
     pub include_object: IncludeObject,
     /// The malformed `includeObject` value (`""` when valid or absent).
     include_object_raw: &'a str,
+    /// How many (valid, `All`) `dryRun` values the query repeated.
+    dry_run_count: u16,
 }
 
 const _: () = assert!(core::mem::size_of::<QueryOptions<'static>>() <= 176);
@@ -373,11 +381,19 @@ impl Default for QueryOptions<'_> {
             propagation_policy: PropagationPolicy::Unset,
             include_object: IncludeObject::Metadata,
             include_object_raw: "",
+            dry_run_count: 0,
         }
     }
 }
 
 impl QueryOptions<'_> {
+    /// The first timeout value had valid URL escaping but contained
+    /// invalid UTF-8. This survives an unrelated option failing first.
+    #[must_use]
+    pub const fn timeout_invalid_utf8(&self) -> bool {
+        self.flag(F_TIMEOUT_INVALID_UTF8)
+    }
+
     const fn flag(&self, f: u16) -> bool {
         self.flags & f != 0
     }
@@ -412,6 +428,29 @@ impl QueryOptions<'_> {
     #[must_use]
     pub const fn dry_run(&self) -> bool {
         self.flag(F_DRY_RUN_ALL)
+    }
+
+    /// The number of `dryRun=All` values the query carried (`0`: none):
+    /// the decoded options' `dryRun` list keeps every repeated value
+    /// (upstream `Convert_Slice_string_To_..._DryRun` copies the slice),
+    /// while [`Self::dry_run`] is what persistence decisions read.
+    #[must_use]
+    pub const fn dry_run_count(&self) -> u16 {
+        self.dry_run_count
+    }
+
+    /// `fieldValidation` exactly as the client gave it (`None`: absent or
+    /// empty, so the server default [`Self::field_validation`] applies).
+    /// The decoded `CreateOptions` / `UpdateOptions` / `PatchOptions`
+    /// carry only this explicit value (upstream `request.options` in an
+    /// `AdmissionReview`).
+    #[must_use]
+    pub const fn field_validation_explicit(&self) -> Option<FieldValidation> {
+        if self.flag(F_FIELD_VALIDATION_SET) {
+            Some(self.field_validation)
+        } else {
+            None
+        }
     }
 
     /// `sendInitialEvents` (`None` = not specified).
@@ -459,10 +498,10 @@ impl QueryOptions<'_> {
     /// `gracePeriodSeconds` (`None` = not specified).
     #[must_use]
     pub const fn grace_period_seconds(&self) -> Option<i64> {
-        if self.grace_period_seconds == UNSET_I64 {
-            None
-        } else {
+        if self.flag(F_GRACE_SET) {
             Some(self.grace_period_seconds)
+        } else {
+            None
         }
     }
 }
@@ -517,6 +556,19 @@ impl RequestInfo<'_> {
     #[must_use]
     pub const fn is_resource_request(&self) -> bool {
         matches!(self.kind, RequestKind::Resource)
+    }
+
+    /// Upstream `filters/longrunning.go` with the kube-apiserver sets.
+    /// These routes bypass the request deadline filter.
+    #[must_use]
+    pub fn is_long_running(&self) -> bool {
+        matches!(self.verb, Verb::Watch | Verb::Proxy)
+            || (self.is_resource_request()
+                && matches!(
+                    self.subresource,
+                    "attach" | "exec" | "proxy" | "log" | "portforward"
+                ))
+            || (!self.is_resource_request() && self.path.starts_with("/debug/pprof/"))
     }
 
     /// Upstream `RequestInfo.Verb` (`requestinfo.go:132,175`):
@@ -632,8 +684,8 @@ pub fn parse_request_with_body_allow_dots<'a>(
 /// `staging/src/k8s.io/apiserver/pkg/endpoints/installer.go:529`).
 ///
 /// Path-decoding and routing errors still fail immediately. When query option
-/// conversion fails, `info.query` holds the lenient routing view (`watch` and
-/// `fieldSelector`) and the conversion error is returned in the second slot.
+/// conversion fails, `info.query` holds the lenient routing and deadline view
+/// (`watch`, `fieldSelector` and `timeout`) and the conversion error is returned in the second slot.
 pub fn parse_request_with_body_lenient<'a>(
     method: Method,
     target: &'a str,
@@ -679,7 +731,7 @@ fn parse_request_inner<'a>(
     } else {
         scope_for(info.kind, info.verb)
     };
-    match raw.convert(scope, info.verb == Verb::Watch) {
+    match raw.convert(scope, info.is_long_running()) {
         Ok(q) => {
             info.query = q;
             Ok((info, None))
@@ -1157,7 +1209,8 @@ enum Loc<'a> {
 #[derive(Clone, Copy)]
 enum DryRun<'a> {
     Unset,
-    All,
+    /// This many `All` values (saturating).
+    All(u16),
     Bad(&'a str),
 }
 
@@ -1212,7 +1265,10 @@ fn collect_query<'a>(raw: &'a str, buf: &'a mut Vec<u8>) -> RawQuery<'a> {
         if idx == P_DRY_RUN {
             if !matches!(dry_run, DryRun::Bad(_)) {
                 dry_run = if is_dry_run_all(v) {
-                    DryRun::All
+                    match dry_run {
+                        DryRun::All(n) => DryRun::All(n.saturating_add(1)),
+                        _ => DryRun::All(1),
+                    }
                 } else {
                     DryRun::Bad(v)
                 };
@@ -1259,8 +1315,8 @@ impl<'a> RawQuery<'a> {
         }
     }
 
-    /// The lenient view `NewRequestInfo` routes with: only `watch` and
-    /// `fieldSelector`, never failing (upstream falls back to the raw
+    /// The lenient view for routing and the request deadline, never
+    /// failing (upstream falls back to the raw
     /// `watch` value when `ListOptions` do not decode).
     fn routing(&self) -> QueryOptions<'a> {
         let mut q = QueryOptions::default();
@@ -1270,16 +1326,26 @@ impl<'a> RawQuery<'a> {
         if let Some(Ok(v)) = self.value(P_FIELD_SELECTOR) {
             q.field_selector = v;
         }
+        // The receipt filter reads timeout independently. In particular,
+        // DELETE query options can become irrelevant once a body arrives.
+        match self.value(P_TIMEOUT) {
+            Some(Ok(v)) => q.timeout = v,
+            Some(Err(_)) => q.flags |= F_TIMEOUT_INVALID_UTF8,
+            None => {}
+        }
         q
     }
 
     /// Converts the parameters selected by `scope` (a `bit(P_*)` mask).
-    fn convert(&self, scope: u32, is_watch_route: bool) -> Result<QueryOptions<'a>, WireError> {
+    fn convert(&self, scope: u32, long_running: bool) -> Result<QueryOptions<'a>, WireError> {
         let mut opts = QueryOptions::default();
         if scope & bit(P_DRY_RUN) != 0 {
             match self.dry_run {
                 DryRun::Unset => {}
-                DryRun::All => opts.flags |= F_DRY_RUN_ALL,
+                DryRun::All(n) => {
+                    opts.flags |= F_DRY_RUN_ALL;
+                    opts.dry_run_count = n;
+                }
                 DryRun::Bad(v) => {
                     return Err(err(
                         WireErrorKind::InvalidOptions,
@@ -1293,15 +1359,22 @@ impl<'a> RawQuery<'a> {
                 continue;
             }
             if let Some(v) = self.value(idx) {
+                // Exempt requests still decode handler options such as timeoutSeconds.
+                if idx == P_TIMEOUT && long_running && v.is_err() {
+                    continue;
+                }
                 opts.apply(idx, v?)?;
             }
         }
         // Upstream `staging/src/k8s.io/apiserver/pkg/endpoints/filters/request_deadline.go:64-88`:
-        // long-running watch requests (both `?watch=true` and legacy `/watch/`
-        // paths) are exempt from `?timeout=` validation; ordinary requests
-        // validate signed Go `time.ParseDuration` syntax.
-        if !(is_watch_route || opts.watch() || opts.timeout.is_empty()) {
-            validate_go_duration(opts.timeout)?;
+        // All long-running requests are exempt from `?timeout=` validation.
+        // Ordinary requests use the same Go duration parser as the deadline filter.
+        // Only the unscoped query parser infers a watch from its options.
+        // A routed DELETE collection can decode ListOptions without being a watch.
+        if !(long_running || (scope == SCOPE_ALL && opts.watch()) || opts.timeout.is_empty())
+            && rk_api_meta::Duration::parse(opts.timeout).is_err()
+        {
+            return Err(bad_timeout(opts.timeout));
         }
         Ok(opts)
     }
@@ -1324,7 +1397,10 @@ pub fn parse_query_for<'a>(
     buf: &'a mut Vec<u8>,
     verb: Verb,
 ) -> Result<QueryOptions<'a>, WireError> {
-    collect_query(raw, buf).convert(scope_for(RequestKind::Resource, verb), verb == Verb::Watch)
+    collect_query(raw, buf).convert(
+        scope_for(RequestKind::Resource, verb),
+        matches!(verb, Verb::Watch | Verb::Proxy),
+    )
 }
 
 /// Bounded `dry_run` metric label for a raw URL query. Only inspect this
@@ -1479,10 +1555,21 @@ impl<'a> QueryOptions<'a> {
                 self.field_selector = v;
             }
             10 => self.set(0, F_PRETTY, parse_bool(v)),
-            12 => self.field_validation = parse_field_validation(v)?,
+            12 => {
+                self.field_validation = parse_field_validation(v)?;
+                // `""` decodes to the empty `fieldValidation` of the Go
+                // options struct: not given.
+                self.flags &= !F_FIELD_VALIDATION_SET;
+                if !v.is_empty() {
+                    self.flags |= F_FIELD_VALIDATION_SET;
+                }
+            }
             13 => self.field_manager = v,
             14 => self.set(F_FORCE_SET, F_FORCE, parse_bool(v)),
-            15 => self.grace_period_seconds = parse_i64(v)?,
+            15 => {
+                self.grace_period_seconds = parse_i64(v)?;
+                self.flags |= F_GRACE_SET;
+            }
             16 => self.propagation_policy = parse_propagation(v)?,
             17 => self.set(F_ORPHAN_SET, F_ORPHAN, parse_bool(v)),
             18 => match parse_include_object(v) {
@@ -1499,113 +1586,6 @@ impl<'a> QueryOptions<'a> {
         }
         Ok(())
     }
-}
-
-/// Validates a Go `time.ParseDuration` query value (`?timeout=`).
-///
-/// Upstream `staging/src/k8s.io/apiserver/pkg/endpoints/filters/request_deadline.go:64-88`:
-/// accepts optional leading `+`/`-` sign, bare `"0"`, or one or more
-/// `<digits>[.<digits>]<unit>` terms (`ns`, `us`, `µs`, `μs`, `ms`, `s`, `m`,
-/// `h`) fitting in signed 64-bit nanoseconds. Non-positive values are valid
-/// syntax (upstream falls back to the default deadline). Zero heap allocations.
-fn validate_go_duration(s: &str) -> Result<(), WireError> {
-    if s.is_empty() {
-        return Ok(());
-    }
-    let bytes = s.as_bytes();
-    let mut i = 0_usize;
-    let mut neg = false;
-    match bytes.first() {
-        Some(&b'+') => i += 1,
-        Some(&b'-') => {
-            neg = true;
-            i += 1;
-        }
-        _ => {}
-    }
-    if bytes.get(i..) == Some(b"0") {
-        return Ok(());
-    }
-    if i >= bytes.len() {
-        return Err(bad_timeout(s));
-    }
-    let mut total_ns: u128 = 0;
-    let max_ns: u128 = if neg {
-        u128::from(i64::MIN.unsigned_abs())
-    } else {
-        i64::MAX as u128
-    };
-    while i < bytes.len() {
-        let mut int_part: u128 = 0;
-        let mut has_int = false;
-        while let Some(&b) = bytes.get(i) {
-            if !b.is_ascii_digit() {
-                break;
-            }
-            has_int = true;
-            int_part = int_part
-                .checked_mul(10)
-                .and_then(|v| v.checked_add(u128::from(b - b'0')))
-                .ok_or_else(|| bad_timeout(s))?;
-            i += 1;
-        }
-        let mut frac_part: u128 = 0;
-        let mut frac_scale: u128 = 1;
-        let mut has_frac = false;
-        if bytes.get(i) == Some(&b'.') {
-            i += 1;
-            while let Some(&b) = bytes.get(i) {
-                if !b.is_ascii_digit() {
-                    break;
-                }
-                has_frac = true;
-                if frac_scale < 1_000_000_000_000 {
-                    frac_part = frac_part * 10 + u128::from(b - b'0');
-                    frac_scale *= 10;
-                }
-                i += 1;
-            }
-        }
-        if !has_int && !has_frac {
-            return Err(bad_timeout(s));
-        }
-        let rest = s.get(i..).unwrap_or("");
-        let (unit_ns, unit_len): (u128, usize) = if rest.starts_with("ns") {
-            (1, 2)
-        } else if rest.starts_with("us") {
-            (1_000, 2)
-        } else if rest.starts_with("µs") {
-            (1_000, "µs".len())
-        } else if rest.starts_with("μs") {
-            (1_000, "μs".len())
-        } else if rest.starts_with("ms") {
-            (1_000_000, 2)
-        } else if rest.starts_with('s') {
-            (1_000_000_000, 1)
-        } else if rest.starts_with('m') {
-            (60 * 1_000_000_000, 1)
-        } else if rest.starts_with('h') {
-            (3_600 * 1_000_000_000, 1)
-        } else {
-            return Err(bad_timeout(s));
-        };
-        i += unit_len;
-        let whole_ns = int_part
-            .checked_mul(unit_ns)
-            .ok_or_else(|| bad_timeout(s))?;
-        let frac_ns = frac_part
-            .checked_mul(unit_ns)
-            .map(|v| v / frac_scale)
-            .ok_or_else(|| bad_timeout(s))?;
-        total_ns = total_ns
-            .checked_add(whole_ns)
-            .and_then(|v| v.checked_add(frac_ns))
-            .ok_or_else(|| bad_timeout(s))?;
-        if total_ns > max_ns {
-            return Err(bad_timeout(s));
-        }
-    }
-    Ok(())
 }
 
 #[cold]
@@ -1849,6 +1829,116 @@ mod tests {
     }
 
     #[test]
+    fn request_timeout_exemptions_apply_to_all_long_running_routes() {
+        for path in [
+            "/api/v1/namespaces/ns/pods/p/log",
+            "/api/v1/namespaces/ns/pods/p/exec",
+            "/api/v1/namespaces/ns/pods/p/portforward",
+            "/api/v1/namespaces/ns/pods/p/attach",
+            "/api/v1/namespaces/ns/services/s/proxy",
+            "/api/v1/proxy/namespaces/ns/services/s",
+            "/debug/pprof/profile",
+        ] {
+            for timeout in ["bogus", "%FF"] {
+                let target = format!("{path}?timeout={timeout}");
+                let info = parse(Method::Get, &target).unwrap_or_else(|e| panic!("{target}: {e}"));
+                assert!(info.is_long_running(), "{target}");
+            }
+        }
+        for timeout in ["bogus", "%FF"] {
+            let target = format!("/api/v1/namespaces/ns/pods/p?timeout={timeout}");
+            assert_eq!(
+                parse(Method::Get, &target)
+                    .expect_err(&target)
+                    .http_status(),
+                400
+            );
+        }
+    }
+
+    #[test]
+    fn an_unrelated_watch_option_cannot_exempt_delete_collection() {
+        let target = "/api/v1/pods?watch=true&timeout=bogus";
+        let mut scratch = UrlScratch::new();
+        for has_body in [false, true] {
+            let (info, error) =
+                parse_request_with_body_lenient(Method::Delete, target, has_body, &mut scratch)
+                    .unwrap();
+            assert_eq!(info.verb, Verb::DeleteCollection);
+            assert!(!info.is_long_running());
+            assert_eq!(info.query.timeout, "bogus");
+            assert_eq!(error.expect("ordinary request timeout").http_status(), 400);
+        }
+        let watch = parse(Method::Get, target).unwrap();
+        assert_eq!(watch.verb, Verb::Watch);
+        assert_eq!(watch.query.timeout, "bogus");
+    }
+
+    #[test]
+    fn verb_scoped_queries_skip_only_the_exempt_request_timeout() {
+        let mut buf = Vec::new();
+        let raw = "timeout=%FF&timeout=3s&timeoutSeconds=12";
+        let watch = parse_query_for(raw, &mut buf, Verb::Watch).unwrap();
+        assert_eq!(watch.timeout_seconds(), Some(12));
+        assert_eq!(watch.timeout, "");
+        let proxy = parse_query_for(raw, &mut buf, Verb::Proxy).unwrap();
+        assert_eq!(proxy.timeout, "");
+        assert!(parse_query_for(raw, &mut buf, Verb::Get).is_err());
+        assert!(parse_query_for("timeout=%FF&timeoutSeconds=no", &mut buf, Verb::Watch).is_err());
+        assert!(
+            parse_query_for("timeout=bogus&watch=true", &mut buf, Verb::DeleteCollection).is_err()
+        );
+        assert!(
+            parse_query("watch=true&timeout=bogus", &mut buf)
+                .unwrap()
+                .watch()
+        );
+    }
+
+    #[test]
+    fn first_timeout_decoding_error_is_independent_of_handler_options() {
+        let mut scratch = UrlScratch::new();
+        let (info, err) = parse_request_with_body_lenient(
+            Method::Post,
+            "/api/v1/pods?dryRun=Wrong&time%6fut=%FF&timeout=1s",
+            false,
+            &mut scratch,
+        )
+        .unwrap();
+        assert!(info.query.timeout_invalid_utf8());
+        assert_eq!(err.unwrap().kind(), WireErrorKind::InvalidOptions);
+        let watch = parse_request(
+            Method::Get,
+            "/api/v1/pods?watch=true&timeout=%FF&timeoutSeconds=12",
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(watch.verb, Verb::Watch);
+        assert_eq!(watch.query.timeout_seconds(), Some(12));
+        assert!(
+            parse_request(
+                Method::Get,
+                "/api/v1/pods?watch=true&timeout=%FF&limit=no",
+                &mut scratch
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn deferred_delete_options_keep_the_first_decoded_timeout() {
+        let mut scratch = UrlScratch::new();
+        let target = "/api/v1/namespaces/ns/pods/a?propagationPolicy=&time%6fut=1%73&timeout=2s";
+        for has_body in [false, true] {
+            let (info, error) =
+                parse_request_with_body_lenient(Method::Delete, target, has_body, &mut scratch)
+                    .unwrap();
+            assert_eq!(error.is_some(), !has_body);
+            assert_eq!(info.query.timeout, "1s", "body={has_body}");
+        }
+    }
+
+    #[test]
     fn resource_paths() {
         let r = parse(
             Method::Get,
@@ -1980,6 +2070,32 @@ mod tests {
     }
 
     #[test]
+    fn request_timeout_matches_deadline_at_fractional_hour_boundary() {
+        // The thirteenth decimal place in hours can still add a nanosecond.
+        // A valid final nanosecond must survive, and one more must be refused.
+        for (duration, valid) in [
+            ("9223372036854775806ns0.0000000000003h", true),
+            ("9223372036854775807ns0.0000000000003h", false),
+            ("-9223372036854775807ns0.0000000000003h", true),
+            ("-9223372036854775808ns0.0000000000003h", false),
+        ] {
+            assert_eq!(rk_api_meta::Duration::parse(duration).is_ok(), valid);
+            let target = format!("/api/v1/pods?timeout={duration}");
+            let parsed = parse(Method::Get, &target);
+            if valid {
+                assert_eq!(parsed.expect(&target).query.timeout, duration);
+            } else {
+                assert_eq!(parsed.expect_err(&target).http_status(), 400);
+            }
+            let watch = format!("/api/v1/watch/pods?timeout={duration}");
+            assert_eq!(
+                parse(Method::Get, &watch).expect(&watch).query.timeout,
+                duration
+            );
+        }
+    }
+
+    #[test]
     fn timeout_query_validates_go_durations() {
         for (raw, decoded) in [
             ("", ""),
@@ -2101,6 +2217,48 @@ mod tests {
                 .unwrap()
         );
     }
+    /// The decoded options keep what the client gave: an explicit
+    /// `fieldValidation` (never the server default) and every repeated
+    /// `dryRun=All` value.
+    #[test]
+    fn explicit_field_validation_and_dry_run_count() {
+        let mut b = Vec::new();
+        // The full signed range is a valid period (no sentinel collision).
+        for (raw, want) in [
+            ("gracePeriodSeconds=-9223372036854775808", Some(i64::MIN)),
+            ("gracePeriodSeconds=9223372036854775807", Some(i64::MAX)),
+            ("gracePeriodSeconds=0", Some(0)),
+            ("", None),
+        ] {
+            let q = parse_query(raw, &mut b).unwrap();
+            assert_eq!(q.grace_period_seconds(), want, "{raw}");
+        }
+        let q = parse_query("dryRun=All&dryRun=All&fieldValidation=Strict", &mut b).unwrap();
+        assert_eq!(q.field_validation_explicit(), Some(FieldValidation::Strict));
+        assert_eq!(q.dry_run_count(), 2, "every repeated dryRun=All is kept");
+        assert!(q.dry_run());
+        let d = QueryOptions::default();
+        assert_eq!(d.field_validation_explicit(), None);
+        assert_eq!(d.dry_run_count(), 0);
+        assert_eq!(
+            parse_query("dryRun=All", &mut b).unwrap().dry_run_count(),
+            1
+        );
+        // An explicit `Warn` is recorded; an empty value is not given.
+        assert_eq!(
+            parse_query("fieldValidation=Warn", &mut b)
+                .unwrap()
+                .field_validation_explicit(),
+            Some(FieldValidation::Warn)
+        );
+        assert_eq!(
+            parse_query("fieldValidation=", &mut b)
+                .unwrap()
+                .field_validation_explicit(),
+            None
+        );
+    }
+
     /// Each handler decodes only its own options struct.
     #[test]
     fn query_is_scoped_by_verb() {

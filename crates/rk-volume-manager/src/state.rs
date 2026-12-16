@@ -95,10 +95,15 @@ pub struct DesiredMount {
     pub payload_digest: Option<[u8; 32]>,
     /// `fsGroup`.
     pub fs_group: Option<u32>,
+    /// `fsGroupChangePolicy` of a kubelet-applied ownership change.
+    pub fs_group_change_policy: crate::types::FsGroupChangePolicy,
     /// Pod name (CSI `podInfoOnMount`).
     pub pod_name: String,
     /// Pod namespace.
     pub pod_namespace: String,
+    /// Whether the pod's containers may be using the volume
+    /// ([`crate::RuntimeUse`]).
+    pub runtime_use: crate::types::RuntimeUse,
 }
 
 /// A volume some pod wants.
@@ -119,13 +124,13 @@ pub struct DesiredStateOfWorld {
 }
 
 impl DesiredStateOfWorld {
-    /// Adds or replaces `pod`; returns every volume key whose desired state
-    /// changed (old and new).
+    /// Validates `pod` without mutating the DSW and returns its ordered volume
+    /// keys on success.
     ///
     /// # Errors
-    /// [`ErrorKind::InvalidSpec`] for duplicate / invalid volume names or CSI
-    /// driver names (the DSW is left unchanged).
-    pub fn add_pod(&mut self, pod: &PodVolumes) -> Result<Vec<UniqueVolumeName>> {
+    /// [`ErrorKind::InvalidSpec`] on invalid or colliding names, handles, or
+    /// driver names.
+    pub fn validate_pod(&self, pod: &PodVolumes) -> Result<Vec<UniqueVolumeName>> {
         let mut names = BTreeSet::new();
         let mut dirs = BTreeSet::new();
         let mut keys = Vec::with_capacity(pod.volumes.len());
@@ -171,6 +176,28 @@ impl DesiredStateOfWorld {
                 ),
             ));
         }
+        Ok(keys)
+    }
+
+    /// Adds or replaces `pod`'s desired volumes. Returns the affected volume
+    /// keys (added, updated, or removed from this pod).
+    ///
+    /// # Errors
+    /// [`ErrorKind::InvalidSpec`] on invalid or colliding names, handles, or
+    /// driver names (the DSW is left unchanged).
+    pub fn add_pod(&mut self, pod: &PodVolumes) -> Result<Vec<UniqueVolumeName>> {
+        self.add_merged_pod(pod, &BTreeMap::new())
+    }
+
+    /// Register a validated union of incoming and retained volumes. A
+    /// retained payload may have already released its bytes, so reuse its
+    /// original digest. Explicit empty payloads still get a fresh digest.
+    pub(crate) fn add_merged_pod(
+        &mut self,
+        pod: &PodVolumes,
+        retained: &BTreeMap<UniqueVolumeName, [u8; 32]>,
+    ) -> Result<Vec<UniqueVolumeName>> {
+        let keys = self.validate_pod(pod)?;
         let mut touched = self.remove_pod(&pod.uid);
         for (v, key) in pod.volumes.iter().zip(&keys) {
             let entry = self
@@ -187,10 +214,15 @@ impl DesiredStateOfWorld {
                     spec_name: v.name.clone(),
                     dir_name: v.spec.dir_name(&v.name).to_owned(),
                     spec: Arc::clone(&v.spec),
-                    payload_digest: payload_digest(&v.spec),
+                    payload_digest: retained
+                        .get(key)
+                        .copied()
+                        .or_else(|| payload_digest(&v.spec)),
                     fs_group: pod.fs_group,
+                    fs_group_change_policy: pod.fs_group_change_policy,
                     pod_name: pod.name.clone(),
                     pod_namespace: pod.namespace.clone(),
+                    runtime_use: pod.runtime_use,
                 },
             );
             touched.push(key.clone());
@@ -308,6 +340,11 @@ pub struct CsiIdentity {
 /// One pod's actual mount of a volume.
 #[derive(Clone, Debug)]
 pub struct ActualPodMount {
+    /// Known CSI PV retained even for a failed setup or after restart.
+    /// None for a driver-proven orphan without a pod journal, or built-ins.
+    pub journal_pv: Option<String>,
+    /// Known CSI PV UID retained alongside [`Self::journal_pv`] when present.
+    pub journal_pv_uid: Option<String>,
     /// Durable on-disk directory name (PV name for PV-backed CSI volumes).
     pub dir_name: String,
     /// `pod.spec.volumes[].name` (from the journal when reconstructed).
@@ -322,6 +359,34 @@ pub struct ActualPodMount {
     pub applied_payload_digest: Option<[u8; 32]>,
     /// Discovered at startup rather than set up by this process.
     pub reconstructed: bool,
+    /// A `complete`, still-mounted CSI publication found at startup
+    /// (upstream: reconstructed as *uncertain*): `NodePublishVolume` runs
+    /// again (idempotent; the driver verifies the target is its own
+    /// publication of this volume) with the current secrets and publish
+    /// context before it counts as `Published`. Its journal stays
+    /// `complete` and it never gets an ownership walk; a failure keeps the
+    /// mount.
+    pub recovered: bool,
+    /// `requiresRepublish`: a `Published` publication the kubelet
+    /// re-processed is published again while it keeps counting as mounted
+    /// (a failure keeps the mount and is retried).
+    pub remount: bool,
+    /// What the target opened to when its last setup completed (rc17
+    /// audit2 r7 R1 / R2): the only root a verified handle may pin.
+    pub(crate) root: Option<crate::observe::Root>,
+    /// A confirmed loss of the target (rc17 audit2 RC16FC-05-J-repair): it
+    /// is set up again as a first setup (journal `pending` first), whatever
+    /// `requiresRepublish` says, and withheld until that succeeds.
+    pub(crate) lost: bool,
+    /// A live republish of the target is in flight: its root may change
+    /// under it, so a handoff is withheld (never treated as a loss).
+    pub(crate) refreshing: bool,
+    /// The publication completed at least once (rc17 audit2 r8 S2: its pod
+    /// journal is or was `complete`, [`crate::VolData::completed_once`]):
+    /// no later setup of it walks ownership again.
+    pub(crate) completed_once: bool,
+    /// Created here, with no successful intent or possible dispatch yet.
+    pub(crate) undispatched: bool,
 }
 
 /// An actual volume.
@@ -348,14 +413,86 @@ pub struct ActualVolume {
     /// unpublished before the volume may be unstaged, and the pod counts as
     /// mounted ([`ActualStateOfWorld::pod_has_volumes`]) until all are gone.
     pub duplicates: BTreeMap<(PodUid, String), ActualPodMount>,
-    /// Pods associated with the global stage (persisted in the global
-    /// journal, recorded before `NodeStageVolume` / each staged publish).
-    /// A consumer is released only once another pod still holds the stage,
-    /// or when the global unstage and its cleanup succeed; until then
-    /// [`ActualStateOfWorld::pod_has_volumes`] keeps it pinned.
-    pub consumers: BTreeSet<PodUid>,
     /// Global state discovered at startup.
     pub reconstructed: bool,
+    /// A target's `NodePublishVolume` failed with `FAILED_PRECONDITION`: an
+    /// idempotent `NodeStageVolume` re-call verifies the stage on its own
+    /// turn and back-off, while the stage stays `Staged` and every other
+    /// target keeps publishing (rc17 audit2 RC16FC-05-L).
+    pub stage_verify: bool,
+    /// A reconstructed stage nobody publishes or wants that a complete
+    /// list of this node's pods, taken after it lost its last holder,
+    /// confirmed unowned ([`crate::VolumeManager::confirm_unowned_stages`]):
+    /// the server path's synced desired state for this volume (rc17 audit2
+    /// RC16FC-05-D, r8 S1).
+    pub unowned_confirmed: bool,
+    /// Whether the completed stage is a mount point, as recorded when it
+    /// was staged (or reconstructed as `Staged`, which implies one);
+    /// `None` while unknown. Only `Some(false)` lets a stage go unobserved
+    /// (rc17 audit2 r7 R1).
+    pub(crate) stage_mounted: Option<bool>,
+    /// What the staging path opened to when the stage completed.
+    pub(crate) stage_root: Option<crate::observe::Root>,
+    /// A `Staged` stage whose global record is absent (rc17 audit2 r8 S1,
+    /// RC16FC-05-D-adopt / I3): `Some(pv_name)` (empty when unknown) from
+    /// the pod journal or registration that proved its identity. The
+    /// record is recreated from that proof and an intact stage before
+    /// anything else runs on the volume; until then it is never unstaged
+    /// and its publications are never torn down while the stage may
+    /// still be there.
+    pub(crate) unrecorded: Option<String>,
+    /// A stage intent may exist for this volume (rc17 audit2 r9 R9-1,
+    /// RC16FC-05-D-before-intent): its global record was renamed into
+    /// place, a `NodeStageVolume` may have been sent, or it was found or
+    /// staged before. Only a first stage that fails with neither (proven
+    /// before any dispatch) rolls back to `NotStaged`; anything else stays
+    /// staging (uncertain), reported until it is unstaged behind the
+    /// synced desired state, as upstream treats an uncertain device mount.
+    pub(crate) stage_dispatched: bool,
+    /// A first stage rolled back before any dispatch may have left its
+    /// empty directories: removed (only if empty) when the actor exits.
+    pub(crate) intent_leftover: bool,
+    /// The PV the stage was verified for (staged through, or found in its
+    /// record; empty when unknown): kept for teardown and for recreating
+    /// an absent record (rc17 audit2 r9 R9-4, RC16FC-05-D-identity).
+    pub(crate) stage_pv: String,
+    /// The PV UID the stage was verified for (empty when absent in older
+    /// journals; never inferred).
+    pub(crate) stage_pv_uid: String,
+    /// Whether [`Self::stage_pv_uid`] came from a durable global stage record
+    /// (or a completed stage/promotion), as opposed to being inferred from a
+    /// recovered pod journal. An inferred UID is cleared if later scan/rescan
+    /// evidence introduces a conflict or unnamed holder.
+    pub(crate) stage_pv_uid_durable: bool,
+    /// Conflicting or unnamed recovery evidence prevented attributing a single
+    /// PV UID to a legacy stage: never promote a surviving pod's UID onto it.
+    pub(crate) stage_uid_conflict: bool,
+    /// The stage was once proven a mount point: a record saying so (the
+    /// sticky `rkStageMountRequired`, or an older `rkStageMounted`), a mount
+    /// observed at reconstruction or adoption, or a mounted completion
+    /// (rc17 audit2 r9 R9-5, RC16FC-05-L-restage). Kept through demotion
+    /// and every re-preparation (carried into the new intent record), so a
+    /// re-stage completes only once a verifiable mount is observed again;
+    /// it goes only with a successful unstage.
+    pub(crate) mount_proven: bool,
+    /// A foreign-format record of this volume was found (rc17 audit2 r10
+    /// (E)): the volume is held, with this operator hint. Nothing is
+    /// published, staged, unstaged, rewritten or removed for it; it stays
+    /// reported in use.
+    pub(crate) foreign: Option<String>,
+    /// A mounted root that observation rejected as not this stage's (a
+    /// root other than the recorded generation, or a mount where the
+    /// completed stage recorded none; rc17 audit2 r10 (E),
+    /// RC16FC-05-R9-11): kept through demotion, so a re-stage that finds
+    /// that same mount at the staging path is held rather than adopted,
+    /// whatever `NodeStageVolume` returned. Cleared by a completed stage
+    /// of another root or a successful unstage.
+    pub(crate) foreign_root: Option<crate::journal::StageGeneration>,
+    /// Whether the volume is attachable, as last resolved for a stage
+    /// ([`crate::CsiVolumeSpec::attachable`]): a desired volume known not
+    /// to be attachable leaves the in-use report until something of it is
+    /// actually on the node (rc17 audit2 r10 (A)).
+    pub(crate) attachable: Option<bool>,
     /// Last operation error.
     pub last_error: Option<String>,
     /// Consecutive failed operations.
@@ -374,8 +511,22 @@ impl ActualVolume {
             mount_group: None,
             pods: BTreeMap::new(),
             duplicates: BTreeMap::new(),
-            consumers: BTreeSet::new(),
             reconstructed: false,
+            stage_verify: false,
+            unowned_confirmed: false,
+            stage_mounted: None,
+            stage_root: None,
+            unrecorded: None,
+            stage_dispatched: false,
+            intent_leftover: false,
+            stage_pv: String::new(),
+            stage_pv_uid: String::new(),
+            stage_pv_uid_durable: false,
+            stage_uid_conflict: false,
+            mount_proven: false,
+            foreign: None,
+            foreign_root: None,
+            attachable: None,
             last_error: None,
             failures: 0,
         }
@@ -419,6 +570,9 @@ impl ActualVolume {
     /// ignored if the pod already has one at the same directory, and is
     /// kept as a duplicate otherwise. Returns whether it was recorded.
     pub fn adopt(&mut self, pod: PodUid, m: ActualPodMount) -> bool {
+        // A recovered publication starts another ownership generation.
+        // Even a previous complete inventory cannot release its stage.
+        self.unowned_confirmed = false;
         match self.pods.get(&pod) {
             None => {
                 self.pods.insert(pod, m);
@@ -494,14 +648,19 @@ impl ActualStateOfWorld {
         self.volumes.iter()
     }
 
-    /// Whether any actual state still pins `pod` (publication in any state,
-    /// or an association with a global stage that has not been released:
-    /// in-flight stage, or pending / retrying last-consumer unstage).
+    /// Every actual volume, mutably.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&UniqueVolumeName, &mut ActualVolume)> {
+        self.volumes.iter_mut()
+    }
+
+    /// Whether any actual state still holds `pod`: a publication of it in
+    /// any state (each backed by its pod journal, which is what attributes
+    /// a stage to the pod: rc17 audit2 r8 S1). A stage never holds a pod
+    /// (rc17 audit2 r9 R9-1, upstream `podVolumesExist`): it stays
+    /// reported by itself until its unstage and cleanup succeed.
     #[must_use]
     pub fn pod_has_volumes(&self, pod: &PodUid) -> bool {
-        self.volumes
-            .values()
-            .any(|v| v.holds_pod(pod) || v.consumers.contains(pod))
+        self.volumes.values().any(|v| v.holds_pod(pod))
     }
 
     /// Mount state of `pod`'s volume `key`.
@@ -522,12 +681,6 @@ impl ActualStateOfWorld {
             };
         }
         if !desired {
-            if v.consumers.contains(pod) {
-                return match v.global {
-                    GlobalMountState::Staging => MountState::Staging,
-                    _ => MountState::Unstaging,
-                };
-            }
             return MountState::TornDown;
         }
         match v.global {
@@ -565,6 +718,13 @@ pub struct VolumeStatus {
     pub failures: u32,
     /// Global stage path (CSI with staging).
     pub staging_path: Option<PathBuf>,
-    /// Pods associated with the global stage.
+    /// Pods the global stage is attributed to (derived, never journaled:
+    /// rc17 audit2 r8 S1): its desired pods and every pod with a
+    /// publication of it.
     pub consumers: BTreeSet<PodUid>,
+    /// Why a stage nobody uses any more is kept staged without an error: a
+    /// reconstructed stage waits for the synced desired state, or its
+    /// confirmation as unowned, before its unstage (rc17 audit2 r8 item 5:
+    /// no hold without a reported reason).
+    pub held: Option<String>,
 }

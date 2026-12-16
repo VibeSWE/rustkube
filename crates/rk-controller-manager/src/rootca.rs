@@ -110,6 +110,7 @@ where
         if ns.metadata.deletion_timestamp.is_some() {
             return Ok(ReconcileAction::Done);
         }
+        use rk_client_api::publication::{Operation, Writer, publish as with_publication};
         let res = match self.cm_lister.get(ns_name, ROOT_CA_CONFIGMAP) {
             None => {
                 // Upstream: don't retry a create if the namespace doesn't exist
@@ -123,11 +124,18 @@ where
                     DESCRIPTION.to_owned(),
                 )]));
                 cm.data = Some(self.desired_data());
-                match self
-                    .ctx
-                    .sink
-                    .create_typed(&self.ctx.request, &Kube::new(cm), &CreateOptions::default())
-                    .await
+                let object = Kube::new(cm);
+                match with_publication(
+                    Writer::NamespaceCa,
+                    Operation::Create,
+                    &object.0,
+                    self.ctx.sink.create_typed(
+                        &self.ctx.request,
+                        &object,
+                        &CreateOptions::default(),
+                    ),
+                )
+                .await
                 {
                     Ok(_) => Ok(()),
                     Err(e) if is_not_found(&e) || is_namespace_terminating(&e) => {
@@ -148,15 +156,19 @@ where
                     .annotations
                     .get_or_insert_with(BTreeMap::new)
                     .insert(DESCRIPTION_ANNOTATION.to_owned(), DESCRIPTION.to_owned());
-                self.ctx
-                    .sink
-                    .update_typed(
+                let object = Kube::new(updated);
+                with_publication(
+                    Writer::NamespaceCa,
+                    Operation::Update,
+                    &object.0,
+                    self.ctx.sink.update_typed(
                         &self.ctx.request,
-                        &Kube::new(updated),
+                        &object,
                         &rk_client_api::UpdateOptions::default(),
-                    )
-                    .await
-                    .map(|_| ())
+                    ),
+                )
+                .await
+                .map(|_| ())
             }
         };
         match res {

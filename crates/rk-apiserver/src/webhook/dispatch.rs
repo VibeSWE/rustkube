@@ -320,6 +320,7 @@ impl<S: KvStore> ApiPipeline<S> {
             kind_gv: None,
             served_versions: Vec::new(),
             original: None,
+            options: w.options.to_admission(),
         }
     }
 
@@ -728,16 +729,23 @@ impl<S: KvStore> ApiPipeline<S> {
     ) -> ApiResult<Option<ReviewResponse>> {
         // ONE absolute deadline (upstream `context.WithTimeout`), taken
         // BEFORE the TLS setup: TLS setup, lookup, dial, handshake and the
-        // exchange all share the same budget.
+        // exchange all share the same budget, bounded by the request's
+        // (`dispatcher.go:275-297` derives it from the request context).
         let started = tokio::time::Instant::now();
-        let deadline = started.checked_add(w.timeout);
+        let deadline = started
+            .checked_add(w.timeout)
+            .map(crate::request_deadline::bound);
         let uid = self.hooks.next_uid();
         if let Some(o) = request.as_object_mut() {
             o.insert("uid".to_owned(), Value::from(uid.as_str()));
         }
         let r = match self.hooks.client.tls_config(&w.ca_bundle) {
             Err(e) => Err(e),
-            Ok(_cached) => self.post_review(w, w.review_body(&request), deadline).await,
+            // F-347: webhooks decode with Go; send Go's float spelling.
+            Ok(_cached) => {
+                let body = rk_crd::gojson::to_vec(&w.review(&request)).unwrap_or_default();
+                self.post_review(w, body, deadline).await
+            }
         };
         let parsed = r.and_then(|body| w.parse_response(&body, &uid).map_err(CallError::Call));
         let _absent = WEBHOOK_DURATION.try_with(|total| {
@@ -1190,6 +1198,8 @@ impl<S: KvStore> ApiPipeline<S> {
             return Ok(());
         }
         let d = ops.def;
+        // `w.options` already holds what upstream admission reads
+        // (`ApiPipeline::delete_with`).
         let req = self.hook_request((d.group, d.version, d.resource), d.kind, a, w);
         let old = erased_value(stored)?;
         self.hooks_delete(&req, &old, None).await

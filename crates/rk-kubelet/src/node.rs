@@ -837,6 +837,15 @@ struct LastPosted {
     resource_version: String,
 }
 
+impl LastPosted {
+    /// An unchanged desired list alone cannot prove that it was stored.
+    fn still_current(&self, inputs: &LocalNodeInputs, cfg: &KubeletConfig) -> bool {
+        self.inputs == *inputs
+            && self.status.volumes_in_use == inputs.volumes_in_use
+            && self.at.elapsed() < cfg.node_status_report_frequency
+    }
+}
+
 /// Tracks what was last posted so unchanged status is only re-posted every
 /// `nodeStatusReportFrequency` (upstream behaviour with node leases) with
 /// zero network requests on skipped ticks.
@@ -884,11 +893,13 @@ pub enum NodeStatusOutcome {
 /// Builds a minimal Strategic Merge Patch carrying only kubelet-owned
 /// `Node.status` fields (`capacity`, `allocatable`, `conditions`, `addresses`,
 /// `daemonEndpoints`, `nodeInfo`, `volumesInUse`, and when configured
-/// `runtimeHandlers`), never touching `spec`, `metadata`, `status.images`,
-/// unrelated extended resources, or foreign conditions.
+/// `runtimeHandlers`). The resource version is a precondition so a racing
+/// update forces a new read before replacing the volume list. Preserve
+/// spec, labels, status images, extended resources and foreign conditions.
 #[allow(clippy::too_many_arguments)]
 fn build_node_status_patch(
     cfg: &KubeletConfig,
+    prior_rv: &str,
     existing_conditions: &[v1::NodeCondition],
     health: HealthSnapshot,
     effective_now: SystemTime,
@@ -972,11 +983,31 @@ fn build_node_status_patch(
     if runtime_handlers.is_some_and(<[_]>::is_empty) {
         crate::api::append_json_field(&mut status_json, "runtimeHandlers", b"[]");
     }
-    let mut body = Vec::with_capacity(status_json.len() + 12);
-    body.extend_from_slice(b"{\"status\":");
+    let mut body = Vec::with_capacity(status_json.len() + prior_rv.len() + 48);
+    body.push(b'{');
+    if !prior_rv.is_empty() {
+        body.extend_from_slice(br#""metadata":{"resourceVersion":"#);
+        crate::api::write_json_str(prior_rv, &mut body);
+        body.extend_from_slice(b"},");
+    }
+    body.extend_from_slice(br#""status":"#);
     body.extend_from_slice(&status_json);
     body.push(b'}');
     Ok(PatchBody::strategic_merge_patch(body))
+}
+
+/// Applies `retain` to the stored `volumesInUse`, adds the base desired
+/// names, and sorts/deduplicates the result.
+fn merge_volumes_in_use(
+    base: &[String],
+    stored: &[String],
+    retain: impl Fn(&[String], &mut Vec<String>),
+) -> Vec<String> {
+    let mut out = base.to_vec();
+    retain(stored, &mut out);
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Returns a heartbeat timestamp guaranteed strictly newer (at 1-second
@@ -1077,45 +1108,140 @@ impl NodeStatusReporter {
         now: SystemTime,
         volumes_in_use: &[String],
     ) -> Result<NodeStatusOutcome> {
-        let mut in_use = volumes_in_use.to_vec();
-        in_use.sort();
-        in_use.dedup();
-        let inputs = LocalNodeInputs::capture(
+        self.sync_volumes_in_use(client, ctx, cfg, health, now, volumes_in_use, false)
+            .await
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// [`Self::sync_with_volumes`] that also returns the `volumesInUse` the
+    /// stored `Node` now has (upstream `markVolumesFromNode`, rc17 audit2
+    /// r10 (A)): the written list after a successful update, the fetched
+    /// node's list when no update was due, or the last server-returned list
+    /// on a zero-request cache skip. `keep_stored`: the volume manager's
+    /// state has not synced yet (upstream sets `volumesInUse` only once
+    /// `ReconcilerStatesHasBeenSynced`), so every volume the stored `Node`
+    /// already lists is kept beside `volumes_in_use`: the list never shrinks
+    /// before the sync, while a newly desired volume is still reported (and
+    /// may then be staged). Recovery (`keep_stored`) bypasses the cached
+    /// skip and always reads the stored list.
+    ///
+    /// # Errors
+    /// API failures.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn sync_volumes_in_use<C: RkClient>(
+        &mut self,
+        client: &C,
+        ctx: &RequestContext,
+        cfg: &KubeletConfig,
+        health: HealthSnapshot,
+        now: SystemTime,
+        volumes_in_use: &[String],
+        keep_stored: bool,
+    ) -> Result<(NodeStatusOutcome, Vec<String>)> {
+        self.sync_filtered(
+            client,
+            ctx,
             cfg,
             health,
-            in_use,
-            self.runtime_handlers.clone(),
-            self.device_resources.clone(),
-        );
-        if let Some(last) = &self.last {
-            if last.inputs == inputs && last.at.elapsed() < cfg.node_status_report_frequency {
-                return Ok(NodeStatusOutcome::Skipped);
+            now,
+            volumes_in_use,
+            |stored, out| {
+                if keep_stored {
+                    out.extend_from_slice(stored);
+                }
+            },
+            !keep_stored,
+        )
+        .await
+    }
+
+    /// Writes node status with `volumes_in_use` merged by `retain` against
+    /// the stored Node's `volumesInUse`. `allow_cached` enables the
+    /// zero-request skip and the optimistic cached-RV first patch, except
+    /// while volume recovery (`keep_stored` / unsynced) must read the
+    /// stored list and report the actual stored result back.
+    #[allow(clippy::too_many_arguments)]
+    async fn sync_filtered<C: RkClient>(
+        &mut self,
+        client: &C,
+        ctx: &RequestContext,
+        cfg: &KubeletConfig,
+        health: HealthSnapshot,
+        now: SystemTime,
+        volumes_in_use: &[String],
+        retain: impl Fn(&[String], &mut Vec<String>),
+        allow_cached: bool,
+    ) -> Result<(NodeStatusOutcome, Vec<String>)> {
+        if allow_cached {
+            if let Some(last) = &self.last {
+                let in_use =
+                    merge_volumes_in_use(volumes_in_use, &last.status.volumes_in_use, &retain);
+                let inputs = LocalNodeInputs::capture(
+                    cfg,
+                    health,
+                    in_use,
+                    self.runtime_handlers.clone(),
+                    self.device_resources.clone(),
+                );
+                if last.still_current(&inputs, cfg) {
+                    return Ok((
+                        NodeStatusOutcome::Skipped,
+                        last.status.volumes_in_use.clone(),
+                    ));
+                }
             }
         }
         let mut last_err = None;
         for attempt in 0..5 {
-            let (prior_rv, existing_conditions) = match (attempt, self.last.as_ref()) {
-                (0, Some(last)) => (
+            let optimistic = allow_cached && attempt == 0 && self.last.is_some();
+            let (prior_rv, existing_conditions, stored_volumes) = if optimistic {
+                let last = self
+                    .last
+                    .as_ref()
+                    .expect("optimistic attempt has a cached last status");
+                (
                     last.resource_version.clone(),
                     last.status.conditions.clone(),
-                ),
-                _ => {
-                    let node: NodeObj = client
-                        .get_typed(
-                            ctx,
-                            NamespaceScope::Cluster,
-                            &cfg.node_name,
-                            &GetOptions::default(),
-                        )
-                        .await
-                        .map_err(|e| Error::api("get node", e))?;
-                    (node.0.metadata.resource_version, node.0.status.conditions)
-                }
+                    last.status.volumes_in_use.clone(),
+                )
+            } else {
+                let node: NodeObj = client
+                    .get_typed(
+                        ctx,
+                        NamespaceScope::Cluster,
+                        &cfg.node_name,
+                        &GetOptions::default(),
+                    )
+                    .await
+                    .map_err(|e| Error::api("get node", e))?;
+                (
+                    node.0.metadata.resource_version,
+                    node.0.status.conditions,
+                    node.0.status.volumes_in_use,
+                )
             };
+            let in_use = merge_volumes_in_use(volumes_in_use, &stored_volumes, &retain);
+            let inputs = LocalNodeInputs::capture(
+                cfg,
+                health,
+                in_use,
+                self.runtime_handlers.clone(),
+                self.device_resources.clone(),
+            );
+            if !allow_cached
+                && self.last.as_ref().is_some_and(|last| {
+                    last.resource_version == prior_rv
+                        && stored_volumes == inputs.volumes_in_use
+                        && last.still_current(&inputs, cfg)
+                })
+            {
+                return Ok((NodeStatusOutcome::Skipped, stored_volumes));
+            }
             let effective_now = monotonic_heartbeat_time(&existing_conditions, now);
             let (cap, alloc) = self.resources(cfg);
             let patch = build_node_status_patch(
                 cfg,
+                &prior_rv,
                 &existing_conditions,
                 health,
                 effective_now,
@@ -1137,6 +1263,7 @@ impl NodeStatusReporter {
                     let returned_rv = written.0.metadata.resource_version.as_str();
                     let committed =
                         prior_rv.is_empty() || (!returned_rv.is_empty() && returned_rv != prior_rv);
+                    let reported = written.0.status.volumes_in_use.clone();
                     if committed {
                         self.last = Some(LastPosted {
                             at: tokio::time::Instant::now(),
@@ -1144,9 +1271,9 @@ impl NodeStatusReporter {
                             inputs,
                             resource_version: written.0.metadata.resource_version,
                         });
-                        return Ok(NodeStatusOutcome::Updated);
+                        return Ok((NodeStatusOutcome::Updated, reported));
                     }
-                    return Ok(NodeStatusOutcome::Skipped);
+                    return Ok((NodeStatusOutcome::Skipped, reported));
                 }
                 // Retry transient conflicts / admission races with a fresh GET
                 // (persistent 403/409 still fails after the retry budget).
@@ -1164,6 +1291,52 @@ impl NodeStatusReporter {
             |e| Error::api("update node status", e),
         ))
     }
+}
+
+/// One node status sync carrying the volume manager's in-use report (the
+/// kubelet's node status loop; rc17 audit2 r10 (A)): until `volumes` has
+/// synced ([`crate::volumes::VolumeManager::volumes_in_use_synced`]) the
+/// stored `volumesInUse` is kept beside the current list (upstream sets it
+/// only once `ReconcilerStatesHasBeenSynced`), and what the stored Node
+/// then reports in use is handed back to `volumes` (upstream
+/// `markVolumesFromNode`). Returns the outcome and, while `volumes` has not
+/// synced, its operator hint.
+pub async fn sync_node_status_volumes<C: RkClient, V: crate::volumes::VolumeManager + ?Sized>(
+    reporter: &mut NodeStatusReporter,
+    volumes: &V,
+    client: &C,
+    ctx: &RequestContext,
+    cfg: &KubeletConfig,
+    health: HealthSnapshot,
+    now: SystemTime,
+) -> (Result<NodeStatusOutcome>, Option<String>) {
+    let synced = volumes.volumes_in_use_synced();
+    let out = reporter
+        .sync_filtered(
+            client,
+            ctx,
+            cfg,
+            health,
+            now,
+            &[],
+            |stored, out| {
+                if synced.is_err() || volumes.volumes_in_use_synced().is_err() {
+                    out.extend_from_slice(stored);
+                } else {
+                    volumes.retain_unrecorded(stored, out);
+                }
+                // Adoption installs named usage before releasing the hash.
+                // Sample in the reverse order on every GET, including conflicts.
+                out.extend(volumes.volumes_in_use());
+            },
+            synced.is_ok(),
+        )
+        .await
+        .map(|(outcome, reported)| {
+            volumes.mark_volumes_reported_in_use(&reported);
+            outcome
+        });
+    (out, synced.err())
 }
 
 /// Reasons the kubelet itself uses for `NetworkUnavailable`.
@@ -1504,6 +1677,143 @@ mod tests {
         assert_eq!(
             PodNetworkHolds(0b11).added_since(PodNetworkHolds(0b10)),
             PodNetworkHolds(0b01)
+        );
+    }
+
+    fn report_fixture() -> (crate::fake::FakeApiServer, RequestContext, KubeletConfig) {
+        let api = crate::fake::FakeApiServer::new(std::sync::Arc::new(crate::clock::SystemClock));
+        let cfg = KubeletConfig::new("node-recovery");
+        let ctx =
+            RequestContext::new(rk_client_api::Identity::node(&cfg.node_name).expect("identity"));
+        (api, ctx, cfg)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovery_patch_remerges_a_concurrently_reported_volume() {
+        use crate::fake::FakeVerb;
+        let (api, ctx, cfg) = report_fixture();
+        let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_750_000_000);
+        let health = HealthSnapshot::default();
+        let mut node = register_node(&api, &ctx, &cfg, health, now)
+            .await
+            .expect("register");
+        let mut reporter = NodeStatusReporter::default();
+        let first = AtomicBool::new(true);
+        node.status.volumes_in_use = vec!["held".into()];
+        let gets = api.count(FakeVerb::Get, "nodes");
+        // As in unsynced recovery, retain everything seen in the live Node.
+        // Another report lands after the initial GET and before our PATCH.
+        let (outcome, reported) = reporter
+            .sync_filtered(
+                &api,
+                &ctx,
+                &cfg,
+                health,
+                now,
+                &["new".to_owned()],
+                |stored, out| {
+                    if first.swap(false, Ordering::SeqCst) {
+                        assert!(stored.is_empty());
+                        api.force_update_status(&node).expect("concurrent update");
+                    }
+                    out.extend_from_slice(stored);
+                },
+                false,
+            )
+            .await
+            .expect("sync");
+        assert_eq!(outcome, NodeStatusOutcome::Updated);
+        assert_eq!(reported, ["held", "new"]);
+        let saved = api
+            .get::<v1::Node>("", &cfg.node_name)
+            .expect("stored node");
+        assert_eq!(saved.status.volumes_in_use, reported);
+        assert_eq!(api.count(FakeVerb::Get, "nodes") - gets, 2);
+        assert_eq!(api.count(FakeVerb::PatchStatus, "nodes"), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovery_read_repairs_lost_report_even_when_local_inputs_match() {
+        use crate::fake::FakeVerb;
+        let (api, ctx, cfg) = report_fixture();
+        let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_750_000_000);
+        let health = HealthSnapshot::default();
+        register_node(&api, &ctx, &cfg, health, now)
+            .await
+            .expect("register");
+        let mut reporter = NodeStatusReporter::default();
+        let desired = vec!["active".to_owned()];
+        let (outcome, reported) = reporter
+            .sync_volumes_in_use(&api, &ctx, &cfg, health, now, &desired, false)
+            .await
+            .expect("first");
+        assert_eq!(outcome, NodeStatusOutcome::Updated);
+        assert_eq!(reported, desired);
+        let mut live = api
+            .get::<v1::Node>("", &cfg.node_name)
+            .expect("stored node");
+        live.status.volumes_in_use.clear();
+        api.force_update_status(&live).expect("another update");
+        let (outcome, reported) = reporter
+            .sync_volumes_in_use(&api, &ctx, &cfg, health, now, &desired, true)
+            .await
+            .expect("recovery");
+        assert_eq!(reported, desired);
+        assert_eq!(outcome, NodeStatusOutcome::Updated);
+        let gets = api.count(FakeVerb::Get, "nodes");
+        let patches = api.count(FakeVerb::PatchStatus, "nodes");
+        for keep in [true, false] {
+            let (outcome, reported) = reporter
+                .sync_volumes_in_use(&api, &ctx, &cfg, health, now, &desired, keep)
+                .await
+                .expect("unchanged");
+            assert_eq!(outcome, NodeStatusOutcome::Skipped);
+            assert_eq!(reported, desired);
+        }
+        assert_eq!(
+            api.count(FakeVerb::Get, "nodes") - gets,
+            1,
+            "only recovery reads the Node"
+        );
+        assert_eq!(api.count(FakeVerb::PatchStatus, "nodes"), patches);
+    }
+
+    #[test]
+    fn merged_volumes_keep_stored_sorted_and_deduplicated() {
+        let base = vec![
+            "kubernetes.io/csi/driver^b".to_owned(),
+            "kubernetes.io/csi/driver^a".to_owned(),
+        ];
+        let stored = vec![
+            "kubernetes.io/csi/driver^c".to_owned(),
+            "kubernetes.io/csi/driver^a".to_owned(),
+        ];
+        assert_eq!(
+            merge_volumes_in_use(&base, &stored, |stored, out| {
+                out.extend_from_slice(stored);
+            }),
+            vec![
+                "kubernetes.io/csi/driver^a".to_owned(),
+                "kubernetes.io/csi/driver^b".to_owned(),
+                "kubernetes.io/csi/driver^c".to_owned(),
+            ]
+        );
+        assert_eq!(
+            merge_volumes_in_use(&base, &stored, |_, _| {}),
+            vec![
+                "kubernetes.io/csi/driver^a".to_owned(),
+                "kubernetes.io/csi/driver^b".to_owned(),
+            ]
+        );
+        assert_eq!(
+            merge_volumes_in_use(&base, &stored, |stored, out| {
+                out.extend(stored.iter().filter(|name| name.ends_with("^c")).cloned());
+            }),
+            vec![
+                "kubernetes.io/csi/driver^a".to_owned(),
+                "kubernetes.io/csi/driver^b".to_owned(),
+                "kubernetes.io/csi/driver^c".to_owned(),
+            ]
         );
     }
 
