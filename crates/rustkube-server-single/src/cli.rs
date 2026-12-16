@@ -1221,6 +1221,12 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
         "--kubeconfig" => state.cfg.kubeconfig_out = Some(PathBuf::from(value)),
         "--audit-log" => state.cfg.audit_log_path = Some(PathBuf::from(value)),
         "--audit-policy-file" => state.cfg.audit_policy_file = Some(PathBuf::from(value)),
+        "--authorization-config" => {
+            state.cfg.authorization_config = Some(PathBuf::from(value));
+        }
+        "--authorization-webhook-config-file" => {
+            state.cfg.authorization_webhook_config_file = Some(PathBuf::from(value));
+        }
         "--audit-capacity" => {
             state.cfg.audit_capacity = value
                 .parse::<usize>()

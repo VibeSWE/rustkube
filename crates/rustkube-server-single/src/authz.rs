@@ -3761,9 +3761,44 @@ where
     S: ControlPlaneStore,
     S::Watch: 'static,
 {
+    build_authorizer_with_options(
+        store,
+        local_node_name,
+        rbac_healthy,
+        bootstrap_reconciled,
+        agent_join,
+        csr_controller,
+        modes,
+        None,
+        None,
+    )
+}
+
+/// Builds the full authorizer set supporting `--authorization-mode`,
+/// `--authorization-webhook-config-file`, and `--authorization-config`
+/// (`apiserver.config.k8s.io/v1` `AuthorizationConfiguration`).
+///
+/// # Errors
+/// [`ServerError`] on invalid configuration or unreadable webhook kubeconfigs.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn build_authorizer_with_options<S>(
+    store: S,
+    local_node_name: String,
+    rbac_healthy: Arc<AtomicBool>,
+    bootstrap_reconciled: Arc<AtomicBool>,
+    agent_join: bool,
+    csr_controller: bool,
+    modes: &[crate::config::AuthorizationMode],
+    authorization_config: Option<&std::path::Path>,
+    webhook_config_file: Option<&std::path::Path>,
+) -> Result<AuthorizerSet, ServerError>
+where
+    S: ControlPlaneStore,
+    S::Watch: 'static,
+{
     use crate::config::AuthorizationMode;
 
-    if modes.is_empty() {
+    if authorization_config.is_none() && modes.is_empty() {
         return Err(err_auth(
             "--authorization-mode must contain at least one mode",
         ));
@@ -3835,25 +3870,63 @@ where
     controllers.push(("rbac".to_owned(), Arc::clone(&rbac_authz) as _));
     internal.push(("rbac".to_owned(), Arc::clone(&rbac_authz) as _));
 
-    for &mode in modes {
-        match mode {
-            AuthorizationMode::Node => {
-                external.push(("node".to_owned(), Arc::clone(&node_authz) as _));
-                if let Some((name, ref authz)) = extra_node_authorizer {
-                    external.push((name.to_owned(), Arc::clone(authz)));
+    if let Some(cfg_path) = authorization_config {
+        let authz_cfg = crate::webhook_auth::AuthorizationConfiguration::from_file(cfg_path)?;
+        for entry in authz_cfg.authorizers {
+            match entry.kind {
+                crate::webhook_auth::AuthorizerType::Node => {
+                    external.push(("node".to_owned(), Arc::clone(&node_authz) as _));
+                    if let Some((name, ref authz)) = extra_node_authorizer {
+                        external.push((name.to_owned(), Arc::clone(authz)));
+                    }
+                }
+                crate::webhook_auth::AuthorizerType::Rbac => {
+                    external.push(("rbac".to_owned(), Arc::clone(&rbac_authz) as _));
+                }
+                crate::webhook_auth::AuthorizerType::Webhook => {
+                    if let Some(wh) = entry.webhook {
+                        let auth = crate::webhook_auth::WebhookAuthorizer::from_config(&wh)?;
+                        external.push((entry.name, Arc::new(auth) as _));
+                    }
                 }
             }
-            AuthorizationMode::Rbac => {
-                external.push(("rbac".to_owned(), Arc::clone(&rbac_authz) as _));
-            }
-            AuthorizationMode::AlwaysAllow => {
-                external.push((
-                    "AlwaysAllow".to_owned(),
-                    Arc::new(rk_authz::AlwaysAllow) as _,
-                ));
-            }
-            AuthorizationMode::AlwaysDeny => {
-                external.push(("AlwaysDeny".to_owned(), Arc::new(rk_authz::AlwaysDeny) as _));
+        }
+    } else {
+        for &mode in modes {
+            match mode {
+                AuthorizationMode::Node => {
+                    external.push(("node".to_owned(), Arc::clone(&node_authz) as _));
+                    if let Some((name, ref authz)) = extra_node_authorizer {
+                        external.push((name.to_owned(), Arc::clone(authz)));
+                    }
+                }
+                AuthorizationMode::Rbac => {
+                    external.push(("rbac".to_owned(), Arc::clone(&rbac_authz) as _));
+                }
+                AuthorizationMode::Webhook => {
+                    let Some(kc_path) = webhook_config_file else {
+                        return Err(err_auth(
+                            "--authorization-mode=Webhook requires --authorization-webhook-config-file",
+                        ));
+                    };
+                    let ep = crate::webhook_auth::WebhookEndpoint::from_kubeconfig_file(kc_path)?;
+                    let wh = crate::webhook_auth::WebhookAuthorizer::new(
+                        "webhook",
+                        ep,
+                        crate::webhook_auth::DEFAULT_WEBHOOK_TIMEOUT,
+                        crate::webhook_auth::WebhookFailurePolicy::NoOpinion,
+                    );
+                    external.push(("webhook".to_owned(), Arc::new(wh) as _));
+                }
+                AuthorizationMode::AlwaysAllow => {
+                    external.push((
+                        "AlwaysAllow".to_owned(),
+                        Arc::new(rk_authz::AlwaysAllow) as _,
+                    ));
+                }
+                AuthorizationMode::AlwaysDeny => {
+                    external.push(("AlwaysDeny".to_owned(), Arc::new(rk_authz::AlwaysDeny) as _));
+                }
             }
         }
     }

@@ -109,6 +109,7 @@ pub mod store;
 pub mod store_repair;
 mod vap_schema;
 pub mod volume_controllers;
+pub mod webhook_auth;
 
 #[cfg(target_os = "linux")]
 pub use addons::{describe_socket_lb_wiring, proxy_controller_config};

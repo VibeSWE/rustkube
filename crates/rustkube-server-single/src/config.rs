@@ -668,6 +668,12 @@ pub struct ServerConfig {
     pub authorization_modes: Vec<AuthorizationMode>,
     /// Optional upstream `audit.k8s.io/v1` `Policy` file (`--audit-policy-file`).
     pub audit_policy_file: Option<PathBuf>,
+    /// Optional upstream `apiserver.config.k8s.io/v1` `AuthorizationConfiguration`
+    /// file (`--authorization-config`).
+    pub authorization_config: Option<PathBuf>,
+    /// Optional `SubjectAccessReview` webhook kubeconfig file
+    /// (`--authorization-webhook-config-file`).
+    pub authorization_webhook_config_file: Option<PathBuf>,
 }
 
 /// Upstream `--authorization-mode` choices supported on the external API listener.
@@ -679,6 +685,8 @@ pub enum AuthorizationMode {
     Node,
     /// Live RBAC authorizer (`RBAC`).
     Rbac,
+    /// External `SubjectAccessReview` webhook authorizer (`Webhook`).
+    Webhook,
     /// Unconditionally allow requests not previously denied (`AlwaysAllow`).
     AlwaysAllow,
     /// Unconditionally deny requests not previously allowed (`AlwaysDeny`).
@@ -690,12 +698,13 @@ pub const DEFAULT_AUTHORIZATION_MODES: [AuthorizationMode; 2] =
     [AuthorizationMode::Node, AuthorizationMode::Rbac];
 
 impl AuthorizationMode {
-    /// Upstream canonical mode name (`Node`, `RBAC`, `AlwaysAllow`, `AlwaysDeny`).
+    /// Upstream canonical mode name (`Node`, `RBAC`, `Webhook`, `AlwaysAllow`, `AlwaysDeny`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Node => "Node",
             Self::Rbac => "RBAC",
+            Self::Webhook => "Webhook",
             Self::AlwaysAllow => "AlwaysAllow",
             Self::AlwaysDeny => "AlwaysDeny",
         }
@@ -715,10 +724,11 @@ impl FromStr for AuthorizationMode {
         match s {
             "Node" => Ok(Self::Node),
             "RBAC" => Ok(Self::Rbac),
+            "Webhook" => Ok(Self::Webhook),
             "AlwaysAllow" => Ok(Self::AlwaysAllow),
             "AlwaysDeny" => Ok(Self::AlwaysDeny),
             _ => Err(err_config(format!(
-                "invalid --authorization-mode {s:?}: expected Node, RBAC, AlwaysAllow, or AlwaysDeny"
+                "invalid --authorization-mode {s:?}: expected Node, RBAC, Webhook, AlwaysAllow, or AlwaysDeny"
             ))),
         }
     }
@@ -1122,6 +1132,8 @@ impl ServerConfig {
             disable_admission_plugins: Vec::new(),
             authorization_modes: Vec::new(),
             audit_policy_file: None,
+            authorization_config: None,
+            authorization_webhook_config_file: None,
         }
     }
 
