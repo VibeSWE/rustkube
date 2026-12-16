@@ -101,6 +101,21 @@ pub trait VolumeBackend: Send + Sync + 'static {
         None
     }
 
+    /// Whether `driver` is permitted to publish a volume as an ordinary
+    /// directory at `target_path` without creating a kernel mount point (for
+    /// example, the upstream Kubernetes CSI mock driver creates `target_path`
+    /// and returns OK without calling `mount(2)`).
+    ///
+    /// Built-in local drivers keep the default `false` (strict mount or
+    /// declared-symlink enforcement); external gRPC CSI drivers registered
+    /// through [`CsiRegistryBackend`] override this to `true` while still
+    /// verifying mount-ID and inode identity (`RootKind::Mount` vs
+    /// `RootKind::Directory`) and rejecting unreported symlinks.
+    fn allows_directory_publication(&self, driver: &str) -> bool {
+        let _ = driver;
+        false
+    }
+
     /// `NodeExpandVolume`, returning the driver-reported
     /// `capacity_bytes` (`0`: not reported). Only called for drivers that
     /// advertise `EXPAND_VOLUME`. The default answers `UNIMPLEMENTED`
@@ -205,6 +220,10 @@ impl VolumeBackend for CsiRegistryBackend {
     async fn node_capabilities(&self, driver: &str) -> Result<NodeCapabilities, Status> {
         // Registration cached the capabilities; avoid an RPC per volume.
         Ok(self.driver(driver)?.capabilities)
+    }
+
+    fn allows_directory_publication(&self, _driver: &str) -> bool {
+        true
     }
 
     async fn node_stage_volume(

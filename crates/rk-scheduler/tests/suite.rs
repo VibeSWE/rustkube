@@ -5104,6 +5104,92 @@ mod volume_binding {
         let msg = unschedulable_message(&mut c);
         assert!(msg.contains("node(s) exceed max volume count"), "{msg}");
     }
+
+    /// External Storage Gap B (`read-write-once-pod should preempt lower
+    /// priority pods`): a lower-priority pod holding a bound `ReadWriteOncePod`
+    /// PVC on `n1` is preempted by a higher-priority pod requesting the same
+    /// PVC; once the victim is removed the high-priority pod binds, and a
+    /// recreated low-priority pod stays unschedulable without preempting back.
+    #[test]
+    fn rwop_preempts_lower_priority_pod_and_blocks_recreated_victim() {
+        let clock = FakeClock::new();
+        let opts = SchedulerOptions {
+            default_spread: false,
+            volume_binding: Some(VolumeBindingOptions::default()),
+            preemption: Some(rk_scheduler::PreemptionOptions::default()),
+            ..SchedulerOptions::default()
+        };
+        let mut core = SchedulerCore::new(&opts, Arc::clone(&clock));
+        add_node(&mut core, node("n1", "4", "8Gi"));
+        add_node(&mut core, node("n2", "4", "8Gi"));
+
+        let mut volume = pv("pv-rwop", "1Gi", "local-csi", "a");
+        volume.spec.node_affinity = None;
+        volume.spec.access_modes = vec!["ReadWriteOncePod".to_owned()];
+        let mut raw_claim = pvc("rwop-claim", "1Gi", "local-csi");
+        raw_claim.spec.access_modes = vec!["ReadWriteOncePod".to_owned()];
+        let claim = bound(raw_claim, &mut volume);
+        add_pv(&mut core, volume);
+        add_pvc(&mut core, claim);
+
+        // Pod 1 (priority 0) holds the RWOP PVC on n1.
+        let mut pod1 = on_node(
+            with_claims(pod("ns", "pod1", "100m", "64Mi"), &["rwop-claim"]),
+            "n1",
+        );
+        pod1.spec.priority = Some(0);
+        add_pod(&mut core, pod1.clone());
+
+        // Pod 2 (priority 1000) requests the same RWOP PVC -> preempts pod1 on n1.
+        let mut pod2 = with_claims(pod("ns", "pod2", "100m", "64Mi"), &["rwop-claim"]);
+        pod2.spec.priority = Some(1000);
+        add_pod(&mut core, pod2.clone());
+        let CycleOutcome::Preempt(preempt) = core.schedule_one().unwrap() else {
+            panic!("higher-priority RWOP pod must preempt lower-priority RWOP holder");
+        };
+        assert_eq!(preempt.nominated_node, "n1");
+        assert_eq!(preempt.victims.len(), 1);
+        assert_eq!(preempt.victims[0].name, "pod1");
+        core.on_preemption_done(
+            "ns/pod2",
+            &pod2.metadata.uid,
+            preempt.attempt_id,
+            "n1",
+            &rk_scheduler::PreemptionResult::Nominated { ack_rv: None },
+        );
+
+        // Victim deleted -> POD_DELETE wakes pod2 parked on VolumeBinding and
+        // pod2 binds once its 1s backoff elapses.
+        core.on_pod_event(&deleted(PodObject(pod1)));
+        clock.advance(Duration::from_secs(2));
+        let CycleOutcome::Bind(bind) = core.schedule_one().unwrap() else {
+            panic!("pod2 must bind once pod1 is deleted");
+        };
+        assert_eq!(&*bind.key, "ns/pod2");
+        assert_eq!(bind.node, "n1");
+        let pod2_bound = on_node(pod2.clone(), "n1");
+        core.on_pod_event(&InformerEvent::Modified {
+            old: Arc::new(PodObject(pod2)),
+            new: Arc::new(PodObject(pod2_bound.clone())),
+        });
+
+        // Recreated lower-priority pod1 cannot schedule and cannot preempt pod2.
+        let mut pod1_recreated =
+            with_claims(pod("ns", "pod1-recreated", "100m", "64Mi"), &["rwop-claim"]);
+        pod1_recreated.spec.priority = Some(0);
+        add_pod(&mut core, pod1_recreated);
+        let CycleOutcome::Unschedulable(_) = core.schedule_one().unwrap() else {
+            panic!("lower-priority RWOP pod must remain unschedulable while pod2 holds claim");
+        };
+
+        // Deleting pod2 wakes pod1-recreated via POD_DELETE on VolumeBinding.
+        core.on_pod_event(&deleted(PodObject(pod2_bound)));
+        clock.advance(Duration::from_secs(2));
+        let CycleOutcome::Bind(bind2) = core.schedule_one().unwrap() else {
+            panic!("recreated pod1 must wake and bind once pod2 is deleted");
+        };
+        assert_eq!(&*bind2.key, "ns/pod1-recreated");
+    }
 }
 
 // ============================================================================

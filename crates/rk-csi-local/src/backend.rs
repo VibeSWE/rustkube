@@ -193,6 +193,15 @@ impl<B: VolumeBackend> VolumeBackend for HybridBackend<B> {
         }
     }
 
+    fn allows_directory_publication(&self, driver: &str) -> bool {
+        if self.is_local(driver) {
+            self.local()
+                .is_some_and(|l| VolumeBackend::allows_directory_publication(l, driver))
+        } else {
+            self.fallback.allows_directory_publication(driver)
+        }
+    }
+
     async fn node_stage_volume(
         &self,
         driver: &str,

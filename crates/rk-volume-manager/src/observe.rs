@@ -19,15 +19,25 @@ use std::path::{Path, PathBuf};
 use rk_mount::rustix::fs::{self as rfs, AtFlags, CWD, Mode, OFlags, StatxFlags};
 use rk_mount::rustix::io::Errno;
 
+/// How a captured root was published.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RootKind {
+    /// A kernel mount point verified against the mount table.
+    Mount,
+    /// The driver's declared symlink publication; the destination is verified.
+    Link(PathBuf),
+    /// A plain directory created by an external CSI driver whose
+    /// `NodePublishVolume` does not mount a filesystem (e.g. CSI mock driver).
+    Directory,
+}
+
 /// What a target / staging path opened to when its last setup completed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Root {
     dev: (u32, u32),
     ino: u64,
     mnt_id: u64,
-    /// The symlink text when the path is the driver's symlink (built-in
-    /// driver, symlink publish mode): the destination is verified too.
-    link: Option<PathBuf>,
+    kind: RootKind,
 }
 
 /// The result of one local observation.
@@ -100,7 +110,19 @@ pub(crate) fn open_path(path: &Path) -> io::Result<OwnedFd> {
 impl Root {
     /// Whether the root is the driver's symlink (no mount point of its own).
     pub(crate) const fn is_link(&self) -> bool {
-        self.link.is_some()
+        matches!(self.kind, RootKind::Link(_))
+    }
+
+    /// Whether observing this root requires `path` to appear as a mount point.
+    const fn requires_mount(&self) -> bool {
+        matches!(self.kind, RootKind::Mount)
+    }
+
+    fn link(&self) -> Option<&Path> {
+        match &self.kind {
+            RootKind::Link(p) => Some(p.as_path()),
+            RootKind::Mount | RootKind::Directory => None,
+        }
     }
 
     /// The durable form of a stage root ([`crate::journal::StageGeneration`]).
@@ -122,11 +144,15 @@ pub(crate) fn capture(path: &Path) -> io::Result<Root> {
     let link = read_link(path)?;
     let fd = open_dir(path, link.is_some())?;
     let (dev, ino, mnt_id) = identity(fd.as_fd())?;
+    let kind = match link {
+        Some(text) => RootKind::Link(text),
+        None => RootKind::Mount,
+    };
     Ok(Root {
         dev,
         ino,
         mnt_id,
-        link,
+        kind,
     })
 }
 
@@ -138,9 +164,12 @@ pub(crate) fn capture(path: &Path) -> io::Result<Root> {
 ///   publication (`link_source`, [`crate::VolumeBackend::publication_link`])
 ///   and its text is exactly that source; the destination is opened. A
 ///   publication the driver reports as a link must be one (r9 R9-7).
-/// * Anything else must be a mount point (`mount_id`: the mount table's
-///   topmost entry at the path) whose mount ID is the descriptor's own:
+/// * When `mount_id` is present, its mount ID must match the descriptor's own:
 ///   a directory swapped in under or over the driver's mount is refused.
+/// * When neither a mount point nor a declared symlink is present, a plain
+///   directory is accepted only if `allow_directory` is set (external CSI
+///   drivers such as the upstream CSI mock driver that publish by creating
+///   `target_path` without calling `mount(2)`).
 ///
 /// # Errors
 /// Why the path is not (verifiably) the publication.
@@ -148,6 +177,7 @@ pub(crate) fn capture_publication(
     path: &Path,
     mount_id: Option<u64>,
     link_source: Option<&Path>,
+    allow_directory: bool,
 ) -> Result<(Root, OwnedFd), String> {
     let link = read_link(path).map_err(|e| format!("readlink: {e}"))?;
     match (&link, link_source) {
@@ -171,22 +201,25 @@ pub(crate) fn capture_publication(
     }
     let fd = open_dir(path, link.is_some()).map_err(|e| format!("open: {e}"))?;
     let (dev, ino, mnt_id) = identity(fd.as_fd()).map_err(|e| format!("statx: {e}"))?;
-    if link.is_none() {
+    let kind = if let Some(text) = link {
+        RootKind::Link(text)
+    } else {
         match mount_id {
-            None => return Err("neither a mount point nor the driver's symlink".to_owned()),
-            Some(id) if id != mnt_id => {
+            Some(id) if id == mnt_id => RootKind::Mount,
+            Some(id) => {
                 return Err(format!(
                     "the mount there ({id}) is not the mount the path opens to ({mnt_id})"
                 ));
             }
-            Some(_) => {}
+            None if allow_directory => RootKind::Directory,
+            None => return Err("neither a mount point nor the driver's symlink".to_owned()),
         }
-    }
+    };
     let root = Root {
         dev,
         ino,
         mnt_id,
-        link,
+        kind,
     };
     Ok((root, fd))
 }
@@ -213,18 +246,18 @@ pub(crate) fn pin(
     let mounted = mounted.map_err(|e| Observed::Unknown(format!("mount table: {e}")))?;
     let expected =
         expected.ok_or_else(|| Observed::Unknown("no verified root recorded".to_owned()))?;
-    // A symlink publication has no mount point of its own: its
-    // destination is verified instead.
-    if !mounted && expected.link.is_none() {
+    // A symlink or external plain-directory publication has no mount point of
+    // its own; a captured mount point must remain mounted.
+    if !mounted && expected.requires_mount() {
         return Err(Observed::Lost("no longer a mount point".to_owned()));
     }
     let classify = |what: &str, e: Errno| match lost_errno(e) {
         Some(why) => Observed::Lost(format!("{what}: {why}")),
         None => Observed::Unknown(format!("{what}: {e}")),
     };
-    if let Some(want) = &expected.link {
+    if let Some(want) = expected.link() {
         match read_link(path) {
-            Ok(Some(have)) if have == *want => {}
+            Ok(Some(have)) if have == want => {}
             Ok(Some(have)) => {
                 return Err(Observed::Lost(format!(
                     "the symlink now points to {}",
@@ -235,7 +268,7 @@ pub(crate) fn pin(
             Err(e) => return Err(classify("readlink", e)),
         }
     }
-    let fd = open_dir(path, expected.link.is_some()).map_err(|e| classify("open", e))?;
+    let fd = open_dir(path, expected.is_link()).map_err(|e| classify("open", e))?;
     let (dev, ino, mnt_id) =
         identity(fd.as_fd()).map_err(|e| Observed::Unknown(format!("statx: {e}")))?;
     if (dev, ino, mnt_id) == (expected.dev, expected.ino, expected.mnt_id) {
@@ -316,29 +349,69 @@ mod tests {
         let target = tmp.path().join("target");
         std::os::unix::fs::symlink(&other, &target).expect("symlink");
         assert!(
-            capture_publication(&target, None, None).is_err(),
+            capture_publication(&target, None, None, false).is_err(),
             "unreported link"
         );
         assert!(
-            capture_publication(&target, None, Some(&source)).is_err(),
+            capture_publication(&target, None, Some(&source), false).is_err(),
             "a link to another source"
         );
         std::fs::remove_file(&target).expect("rm link");
         std::os::unix::fs::symlink(&source, &target).expect("symlink");
-        let (root, _fd) = capture_publication(&target, None, Some(&source)).expect("driver link");
+        let (root, _fd) =
+            capture_publication(&target, None, Some(&source), false).expect("driver link");
         assert!(root.is_link());
         std::fs::remove_file(&target).expect("rm link");
         std::fs::create_dir(&target).expect("mkdir target");
         assert!(
-            capture_publication(&target, None, None).is_err(),
+            capture_publication(&target, None, None, false).is_err(),
             "not a mount"
         );
         let own = identity(open_dir(&target, false).expect("open").as_fd())
             .expect("identity")
             .2;
-        assert!(capture_publication(&target, Some(own.wrapping_add(1)), None).is_err());
-        let (root, _fd) = capture_publication(&target, Some(own), None).expect("own mount");
+        assert!(capture_publication(&target, Some(own.wrapping_add(1)), None, false).is_err());
+        let (root, _fd) = capture_publication(&target, Some(own), None, false).expect("own mount");
         assert!(!root.is_link());
+    }
+
+    #[test]
+    fn directory_publication_is_captured_only_when_allowed_and_pinned_by_identity() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (source, other) = (tmp.path().join("source"), tmp.path().join("other"));
+        std::fs::create_dir(&source).expect("mkdir source");
+        std::fs::create_dir(&other).expect("mkdir other");
+        let target = tmp.path().join("target");
+        std::fs::create_dir(&target).expect("mkdir target");
+
+        // Disallowed by default (built-in local driver path).
+        assert!(capture_publication(&target, None, None, false).is_err());
+        // Declared link still cannot degrade to a directory even with allow_directory.
+        assert!(capture_publication(&target, None, Some(&source), true).is_err());
+        // Allowed for external drivers returning a plain directory.
+        let (root, _fd) =
+            capture_publication(&target, None, None, true).expect("directory publication");
+        assert!(!root.is_link());
+        assert!(!root.requires_mount());
+        assert_eq!(observe(&target, Some(&root), Ok(false)), Observed::Intact);
+        assert!(matches!(
+            observe(&target, Some(&root), Err(io::Error::other("x"))),
+            Observed::Unknown(_)
+        ));
+        // Replaced by a symlink or another directory is detected as Lost.
+        std::fs::remove_dir(&target).expect("rm target");
+        std::os::unix::fs::symlink(&other, &target).expect("symlink");
+        assert!(capture_publication(&target, None, None, true).is_err());
+        assert!(matches!(
+            observe(&target, Some(&root), Ok(false)),
+            Observed::Lost(_)
+        ));
+        std::fs::remove_file(&target).expect("rm link");
+        std::fs::create_dir(&target).expect("recreate dir");
+        assert!(matches!(
+            observe(&target, Some(&root), Ok(false)),
+            Observed::Lost(_)
+        ));
     }
 
     /// rc17 audit2 r9 R9-7 (RC16FC-05-J-directory): a directory that
@@ -359,7 +432,7 @@ mod tests {
             .expect("identity")
             .2;
         for id in [synthetic, Some(own)] {
-            let err = capture_publication(&target, id, Some(&source)).expect_err("certified");
+            let err = capture_publication(&target, id, Some(&source), true).expect_err("certified");
             assert!(err.contains("not one"), "{err}");
         }
         let linked = crate::mountinfo::MountTable::default().with_link_points([target.clone()]);

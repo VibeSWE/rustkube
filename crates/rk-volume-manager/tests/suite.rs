@@ -13241,3 +13241,108 @@ async fn pre_rc17_upgrade_durability_fault_and_no_fsgroup_rewalk() {
     assert!(g_rec.stage_mount_required);
     assert!(g_rec.stage_generation.is_some());
 }
+
+/// External CSI drivers (such as Kubernetes's upstream CSI mock driver) may
+/// create an ordinary directory at `target_path` in `NodePublishVolume`
+/// without calling `mount(2)`. When `allows_directory_publication` is true,
+/// the publication completes, pins by `(dev, ino, mnt_id)`, and unpublishes
+/// cleanly on pod removal while still rejecting unreported symlinks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_directory_only_driver_publishes_pins_and_unpublishes() {
+    #[derive(Clone)]
+    struct MockDirBackend {
+        publishes: Arc<std::sync::atomic::AtomicUsize>,
+        unpublishes: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl VolumeBackend for MockDirBackend {
+        async fn node_capabilities(&self, _driver: &str) -> Result<NodeCapabilities, Status> {
+            Ok(NodeCapabilities::default())
+        }
+
+        fn allows_directory_publication(&self, _driver: &str) -> bool {
+            true
+        }
+
+        async fn node_stage_volume(
+            &self,
+            _driver: &str,
+            _req: NodeStageVolumeRequest,
+        ) -> Result<(), Status> {
+            Ok(())
+        }
+
+        async fn node_unstage_volume(
+            &self,
+            _driver: &str,
+            _req: NodeUnstageVolumeRequest,
+        ) -> Result<(), Status> {
+            Ok(())
+        }
+
+        async fn node_publish_volume(
+            &self,
+            _driver: &str,
+            req: NodePublishVolumeRequest,
+        ) -> Result<(), Status> {
+            std::fs::create_dir_all(&req.target_path).unwrap();
+            self.publishes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn node_unpublish_volume(
+            &self,
+            _driver: &str,
+            req: NodeUnpublishVolumeRequest,
+        ) -> Result<(), Status> {
+            drop(std::fs::remove_dir_all(&req.target_path));
+            self.unpublishes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    let backend = MockDirBackend {
+        publishes: Arc::default(),
+        unpublishes: Arc::default(),
+    };
+    let mgr = manager(&root, backend.clone(), &mounts);
+    let p = uid("mock-pod");
+    let key = UniqueVolumeName::csi("mock.csi.k8s.io", "vol-mock");
+    mgr.add_pod(&pod("mock-pod").with_volume("data", pv("mock.csi.k8s.io", "vol-mock")))
+        .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    assert_eq!(mgr.mount_state(&p, "data"), MountState::Published);
+    assert_eq!(
+        backend.publishes.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+
+    // Pinning succeeds even though the mount table has no mount entry there.
+    assert!(mounts.0.mount_points().is_empty());
+    let (pinned_path, _fd) = mgr
+        .pin_published(&p, "data")
+        .expect("pin plain-dir publish");
+    assert!(pinned_path.is_dir());
+
+    // Replacing the directory with another inode invalidates the pin.
+    let target = mgr.paths().csi_publish_target(&p, "pv-vol-mock");
+    std::fs::remove_dir(&target).unwrap();
+    std::fs::create_dir(&target).unwrap();
+    assert!(mgr.pin_published(&p, "data").is_err());
+
+    // Pod teardown still invokes NodeUnpublishVolume and removes the volume.
+    mgr.remove_pod(&p);
+    assert!(mgr.wait_for_pod_volumes_torn_down(&p, T).await);
+    wait_volume_gone(&mgr, &key).await;
+    assert_eq!(
+        backend
+            .unpublishes
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+}
