@@ -55,8 +55,8 @@ pub const DROPIN_DIR: &str = "/etc/systemd/logind.conf.d";
 /// The drop-in's file name.
 pub const DROPIN_NAME: &str = "99-rustkube.conf";
 /// Systemd runtime and vendor drop-in directories searched alongside
-/// [`DROPIN_DIR`] (in systemd precedence order: `/etc` > `/run` > `/usr/lib`
-/// > `/lib` for same-named files; lexically later filenames win across all
+/// [`DROPIN_DIR`] (systemd precedence order: `/etc`, `/run`, `/usr/lib`,
+/// `/lib` for same-named files; lexically later filenames win across all
 /// directories).
 const EXTRA_DROPIN_DIRS: &[&str] = &[
     "/run/systemd/logind.conf.d",
