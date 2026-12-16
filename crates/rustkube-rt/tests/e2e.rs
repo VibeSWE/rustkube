@@ -4036,7 +4036,7 @@ fn ephemeral_target_confinement_and_seccomp() {
         "target observed privileged setup process in its PID namespace: {tlog}"
     );
 
-    // Unsupported Localhost seccomp profile must fail container creation explicitly.
+    // Missing Localhost seccomp profile must fail container creation explicitly.
     let bad = ContainerId::new("bad-seccomp").unwrap();
     let err = c
         .create_container(rustkube_rt::api::ContainerSpec {
@@ -4049,7 +4049,7 @@ fn ephemeral_target_confinement_and_seccomp() {
             ..rustkube_rt::api::ContainerSpec::default()
         })
         .unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::Unsupported, "{err}");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
     println!("RK e2e ephemeral_target_confinement_and_seccomp ok");
 }
 

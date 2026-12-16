@@ -191,6 +191,10 @@ pub struct KubeletConfig {
     /// default) detects it once when the kubelet is built
     /// ([`crate::apparmor::host_enabled`]), as upstream does at start.
     pub apparmor_enabled: Option<bool>,
+    /// Upstream `seccompDefault` (GA): when `true`, non-privileged containers
+    /// without an explicit pod/container `seccompProfile` default to
+    /// `RuntimeDefault` instead of `Unconfined`.
+    pub seccomp_default: bool,
 }
 
 impl KubeletConfig {
@@ -240,6 +244,7 @@ impl KubeletConfig {
             node_shutdown: crate::node_shutdown::NodeShutdownConfig::default(),
             allowed_unsafe_sysctls: Vec::new(),
             apparmor_enabled: None,
+            seccomp_default: false,
         }
     }
 

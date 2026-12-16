@@ -365,8 +365,15 @@ const CURRENT_AUDIT_ARCH: u32 = 0xC000_00B7; // AUDIT_ARCH_AARCH64
 /// `execve`, `clone`/`fork`, `pidfd_open`, `sendmsg`/`recvmsg`, `setuid`,
 /// `setgid`, `setgroups`, `capset`, `prctl`, and `ptrace` (subject to caps).
 #[cfg(target_arch = "x86_64")]
-const RUNTIME_DEFAULT_DENIED_SYSCALLS: [u32; 33] = [
+const RUNTIME_DEFAULT_DENIED_SYSCALLS: [u32; 60] = [
+    103, // syslog
+    134, // uselib
+    135, // personality
+    139, // sysfs
+    153, // vhangup
+    154, // modify_ldt
     155, // pivot_root
+    156, // _sysctl
     159, // adjtimex
     163, // acct
     164, // settimeofday
@@ -375,22 +382,42 @@ const RUNTIME_DEFAULT_DENIED_SYSCALLS: [u32; 33] = [
     167, // swapon
     168, // swapoff
     169, // reboot
+    170, // sethostname
+    171, // setdomainname
+    172, // iopl
+    173, // ioperm
+    174, // create_module
     175, // init_module
     176, // delete_module
+    177, // get_kernel_syms
+    178, // query_module
+    179, // quotactl
+    180, // nfsservctl
+    212, // lookup_dcookie
     227, // clock_settime
+    237, // mbind
+    238, // set_mempolicy
     246, // kexec_load
     248, // add_key
     249, // request_key
     250, // keyctl
+    256, // migrate_pages
     272, // unshare
+    279, // move_pages
     298, // perf_event_open
     304, // open_by_handle_at
     305, // clock_adjtime
     308, // setns
+    310, // process_vm_readv
+    311, // process_vm_writev
+    312, // kcmp
     313, // finit_module
     320, // kexec_file_load
     321, // bpf
     323, // userfaultfd
+    425, // io_uring_setup
+    426, // io_uring_enter
+    427, // io_uring_register
     428, // open_tree
     429, // move_mount
     430, // fsopen
@@ -402,17 +429,24 @@ const RUNTIME_DEFAULT_DENIED_SYSCALLS: [u32; 33] = [
 ];
 
 #[cfg(target_arch = "aarch64")]
-const RUNTIME_DEFAULT_DENIED_SYSCALLS: [u32; 33] = [
+const RUNTIME_DEFAULT_DENIED_SYSCALLS: [u32; 50] = [
+    18,  // lookup_dcookie
     39,  // umount2
     40,  // mount
     41,  // pivot_root
+    58,  // vhangup
+    60,  // quotactl
     89,  // acct
+    92,  // personality
     97,  // unshare
     104, // kexec_load
     105, // init_module
     106, // delete_module
     112, // clock_settime
+    116, // syslog
     142, // reboot
+    161, // sethostname
+    162, // setdomainname
     170, // settimeofday
     171, // adjtimex
     217, // add_key
@@ -420,14 +454,24 @@ const RUNTIME_DEFAULT_DENIED_SYSCALLS: [u32; 33] = [
     219, // keyctl
     224, // swapon
     225, // swapoff
+    235, // mbind
+    237, // set_mempolicy
+    238, // migrate_pages
+    239, // move_pages
     241, // perf_event_open
     265, // open_by_handle_at
     266, // clock_adjtime
     268, // setns
+    270, // process_vm_readv
+    271, // process_vm_writev
+    272, // kcmp
     273, // finit_module
     280, // bpf
     282, // userfaultfd
     294, // kexec_file_load
+    425, // io_uring_setup
+    426, // io_uring_enter
+    427, // io_uring_register
     428, // open_tree
     429, // move_mount
     430, // fsopen
@@ -569,15 +613,31 @@ static RUNTIME_DEFAULT_BPF: [SockFilter; RUNTIME_DEFAULT_SECCOMP_PROG_LEN] =
 /// Returns the kernel errno (`EACCES`, `EINVAL`, `ENOSYS`, …).
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub fn install_runtime_default_seccomp() -> rustix::io::Result<()> {
+    install_seccomp_bpf(&RUNTIME_DEFAULT_BPF)
+}
+
+/// Installs an arbitrary compiled classic-BPF seccomp filter `filters` on the
+/// calling thread via `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog)`
+/// (zero heap allocation, async-signal-safe).
+///
+/// # Errors
+/// Returns `EINVAL` if `filters` is empty or exceeds `u16::MAX`, or the kernel
+/// errno from `prctl(2)`.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub fn install_seccomp_bpf(filters: &[SockFilter]) -> rustix::io::Result<()> {
+    let Ok(len) = u16::try_from(filters.len()) else {
+        return Err(rustix::io::Errno::INVAL);
+    };
+    if len == 0 {
+        return Err(rustix::io::Errno::INVAL);
+    }
     let prog = SockFprog {
-        #[allow(clippy::cast_possible_truncation)]
-        len: RUNTIME_DEFAULT_BPF.len() as u16,
-        filter: RUNTIME_DEFAULT_BPF.as_ptr(),
+        len,
+        filter: filters.as_ptr(),
     };
     // SAFETY: `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog, 0, 0)` reads
-    // `prog.len` instructions from the `'static` `RUNTIME_DEFAULT_BPF` array;
-    // `prog` lives for the duration of the syscall and `prctl` never retains
-    // pointers to userspace memory after returning.
+    // `prog.len` instructions from `filters` for the duration of the syscall
+    // and never retains userspace pointers after returning.
     let ret = unsafe {
         prctl(
             PR_SET_SECCOMP,
@@ -598,6 +658,35 @@ pub fn install_runtime_default_seccomp() -> rustix::io::Result<()> {
     }
 }
 
+/// Evaluates a classic-BPF seccomp filter against `(arch, nr)` (for testing).
+#[cfg(test)]
+pub(crate) fn eval_seccomp_bpf(prog: &[SockFilter], arch: u32, nr: u32) -> u32 {
+    let mut a = 0u32;
+    let mut pc = 0usize;
+    while pc < prog.len() {
+        let ins = prog[pc];
+        match ins.code {
+            BPF_LD_W_ABS => {
+                a = match ins.k {
+                    0 => nr,
+                    4 => arch,
+                    k => panic!("unexpected seccomp_data offset {k}"),
+                };
+                pc += 1;
+            }
+            BPF_JMP_JEQ_K => {
+                pc += 1 + usize::from(if a == ins.k { ins.jt } else { ins.jf });
+            }
+            BPF_JMP_JGE_K => {
+                pc += 1 + usize::from(if a >= ins.k { ins.jt } else { ins.jf });
+            }
+            BPF_RET_K => return ins.k,
+            op => panic!("unexpected BPF opcode {op:#x} at pc {pc}"),
+        }
+    }
+    panic!("seccomp BPF program ran off the end without RET");
+}
+
 /// Unsupported target architectures fail closed with `ENOSYS` so seccomp is
 /// never silently skipped.
 ///
@@ -605,6 +694,15 @@ pub fn install_runtime_default_seccomp() -> rustix::io::Result<()> {
 /// Always returns `ENOSYS`.
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub fn install_runtime_default_seccomp() -> rustix::io::Result<()> {
+    Err(rustix::io::Errno::NOSYS)
+}
+
+/// Unsupported target architectures fail closed with `ENOSYS`.
+///
+/// # Errors
+/// Always returns `ENOSYS`.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub fn install_seccomp_bpf(_filters: &[SockFilter]) -> rustix::io::Result<()> {
     Err(rustix::io::Errno::NOSYS)
 }
 

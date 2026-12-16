@@ -2298,11 +2298,7 @@ fn container_spec_inner(cfg: &ContainerConfig, open_mounts: bool) -> Result<Cont
             rustkube_rt::api::SeccompProfile::RuntimeDefault
         }
         rk_kubelet::runtime::SeccompProfile::Localhost(p) => {
-            return Err(err(
-                ErrorKind::Unsupported,
-                "seccompProfile",
-                &format!("Localhost seccomp profile {p:?} is not supported by rustkube-rt"),
-            ));
+            rustkube_rt::api::SeccompProfile::Localhost(p.clone())
         }
     };
     let apparmor_profile = rt_apparmor_profile(
@@ -4698,12 +4694,8 @@ impl PodRuntime for RtPodRuntime {
         self.blocking(move |i| i.apparmor_confinement(id)).await
     }
 
-    fn supports_seccomp_profile(&self, profile: &rk_kubelet::runtime::SeccompProfile) -> bool {
-        matches!(
-            profile,
-            rk_kubelet::runtime::SeccompProfile::Unconfined
-                | rk_kubelet::runtime::SeccompProfile::RuntimeDefault
-        )
+    fn supports_seccomp_profile(&self, _profile: &rk_kubelet::runtime::SeccompProfile) -> bool {
+        true
     }
 
     async fn reclaim_rootfs_cache(&self) -> Result<usize> {
@@ -8483,8 +8475,11 @@ mod tests {
 
         ctr.security.seccomp_profile =
             rk_kubelet::runtime::SeccompProfile::Localhost("profiles/audit.json".to_owned());
-        let err_local = container_spec(&ctr).unwrap_err();
-        assert_eq!(err_local.kind(), ErrorKind::Unsupported, "{err_local}");
+        let mapped_local = container_spec(&ctr).expect("Localhost maps");
+        assert_eq!(
+            mapped_local.seccomp_profile,
+            rustkube_rt::api::SeccompProfile::Localhost("profiles/audit.json".to_owned())
+        );
     }
 
     /// Minimal rustkube-rt bound at `sock`: acknowledges every
