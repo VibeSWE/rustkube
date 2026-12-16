@@ -839,7 +839,11 @@ impl ExportPlanner<'_> {
                     );
                 }
                 Err(e) => {
-                    self.reject(key, format!("corrupt rollback provenance record: {e}"), true);
+                    self.reject(
+                        key,
+                        format!("corrupt rollback provenance record: {e}"),
+                        true,
+                    );
                 }
             },
             None => {
