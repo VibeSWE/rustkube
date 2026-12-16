@@ -154,3 +154,52 @@ fn concurrent_evictions_never_overspend_or_double_charge_a_budget() {
         }
     }
 }
+
+/// Deterministic regression for the concurrent duplicate-eviction race:
+/// when a first eviction has already recorded `p0` in `status.disruptedPods`
+/// and decremented `disruptionsAllowed` but has not yet written
+/// `deletionTimestamp` onto `p0`, a second non-dry-run eviction of `p0` must
+/// not decrement `disruptionsAllowed` a second time.
+#[test]
+fn concurrent_duplicate_eviction_after_pdb_charge_never_double_charges() {
+    let a = ApiPipeline::new(MvccCacher::new());
+    running_pod(&a, "p0", "x");
+    running_pod(&a, "p1", "x");
+    running_pod(&a, "p2", "x");
+    pdb(&a, "b", "x", 2);
+
+    // Simulate request 1 having charged `b` for `p0` (2 -> 1) before
+    // deleting `p0`.
+    let (c, mut b) = req(&a, Method::Get, &format!("{PDBS}/b"), Value::Null);
+    assert_eq!(c, 200, "{b}");
+    b["status"]["disruptionsAllowed"] = serde_json::json!(1);
+    b["status"]["disruptedPods"] = serde_json::json!({"p0": "2026-12-16T00:00:00Z"});
+    let (c, o) = req(&a, Method::Put, &format!("{PDBS}/b/status"), b);
+    assert_eq!(c, 200, "{o}");
+
+    // Request 2 evicting `p0` must reuse the recorded charge, leaving 1
+    // disruption available for `p1`.
+    let (c, o) = evict(&a, "p0");
+    assert_eq!(c, 201, "{o}");
+    let (c, b) = req(&a, Method::Get, &format!("{PDBS}/b"), Value::Null);
+    assert_eq!(c, 200, "{b}");
+    assert_eq!(b["status"]["disruptionsAllowed"], 1, "double-charged: {b}");
+
+    // `p1` consumes the remaining allowance (1 -> 0).
+    let (c, o) = evict(&a, "p1");
+    assert_eq!(c, 201, "{o}");
+    let (c, mut b) = req(&a, Method::Get, &format!("{PDBS}/b"), Value::Null);
+    assert_eq!(c, 200, "{b}");
+    assert_eq!(b["status"]["disruptionsAllowed"], 0, "{b}");
+
+    // Even at `disruptionsAllowed == 0`, a non-dry-run eviction of a pod
+    // already listed in `disruptedPods` succeeds without going negative.
+    b["status"]["disruptedPods"]["p2"] = serde_json::json!("2026-12-16T00:00:00Z");
+    let (c, o) = req(&a, Method::Put, &format!("{PDBS}/b/status"), b);
+    assert_eq!(c, 200, "{o}");
+    let (c, o) = evict(&a, "p2");
+    assert_eq!(c, 201, "{o}");
+    let (c, b) = req(&a, Method::Get, &format!("{PDBS}/b"), Value::Null);
+    assert_eq!(c, 200, "{b}");
+    assert_eq!(b["status"]["disruptionsAllowed"], 0, "{b}");
+}

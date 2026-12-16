@@ -699,6 +699,16 @@ impl SummaryProvider for FakeStats {
 }
 
 impl FakeStats {
+    fn set_disk_usage(&self, pod: &str, bytes: u64) {
+        self.0.lock().expect("stats lock").pods.insert(
+            format!("{NS}/{pod}"),
+            PodUsage {
+                disk_bytes: Some(bytes),
+                ..PodUsage::default()
+            },
+        );
+    }
+
     fn set_memory_available(&self, bytes: i64) {
         self.0.lock().expect("stats lock").observations.insert(
             Signal::MemoryAvailable,
@@ -721,6 +731,79 @@ impl FakeStats {
             },
         );
     }
+}
+
+fn local_storage_pod(name: &str, limit: &str) -> v1::Pod {
+    let mut c = container("app");
+    let mut limits = BTreeMap::new();
+    limits.insert("ephemeral-storage".to_owned(), q(limit));
+    c.resources.limits = Some(limits);
+    pod(name, vec![c])
+}
+
+/// Local storage pressure is resolved once a victim's resources are
+/// reclaimed. The API can retain the pod far beyond the next sample.
+#[tokio::test(start_paused = true)]
+async fn local_storage_eviction_continues_after_retained_victim() {
+    let interval = Duration::from_secs(5);
+    let mut cfg = config();
+    cfg.eviction = EvictionConfig {
+        thresholds: Vec::new(),
+        pressure_transition_period: Duration::from_secs(30),
+        max_pod_grace_period: 0,
+        monitoring_interval: interval,
+        ..EvictionConfig::default()
+    };
+    let h = Harness::start_with(cfg).await;
+    let stats = Arc::new(FakeStats::default());
+    h.kubelet
+        .eviction()
+        .set_provider(Arc::clone(&stats) as Arc<dyn SummaryProvider>);
+
+    h.create_pod(&local_storage_pod("ls-a", "1Mi"));
+    h.create_pod(&local_storage_pod("ls-b", "1Mi"));
+    ready(&h, "ls-a").await;
+    ready(&h, "ls-b").await;
+    let uid_a = h.pod("ls-a").expect("ls-a").metadata.uid;
+    let uid_b = h.pod("ls-b").expect("ls-b").metadata.uid;
+
+    let over_limit = u64::try_from(4 * MI).expect("positive usage");
+    stats.set_disk_usage("ls-a", over_limit);
+    wait_until(
+        "first local storage victim retained",
+        Duration::from_secs(20),
+        || h.kubelet.stage(&uid_a) == Some(WorkerStage::Retained),
+    )
+    .await;
+    assert!(
+        h.pod("ls-a")
+            .expect("retained")
+            .metadata
+            .deletion_timestamp
+            .is_none()
+    );
+    assert_ne!(h.kubelet.stage(&uid_b), Some(WorkerStage::Retained));
+    stats.set_disk_usage("ls-b", over_limit);
+    let budget = 3 * interval;
+    assert!(budget < rk_kubelet::eviction::POD_CLEANUP_TIMEOUT);
+    wait_until(
+        "second local storage victim retained before cleanup timeout",
+        budget,
+        || h.kubelet.stage(&uid_b) == Some(WorkerStage::Retained),
+    )
+    .await;
+    for (name, uid) in [("ls-a", &uid_a), ("ls-b", &uid_b)] {
+        wait_until("evicted victim status", Duration::from_secs(15), || {
+            h.pod(name).is_some_and(|p| {
+                p.status.phase == "Failed"
+                    && p.status.reason == "Evicted"
+                    && p.metadata.deletion_timestamp.is_none()
+            })
+        })
+        .await;
+        assert_eq!(h.kubelet.stage(uid), Some(WorkerStage::Retained));
+    }
+    h.kubelet.shutdown().await;
 }
 
 fn eviction_config() -> rk_kubelet::KubeletConfig {
@@ -1639,6 +1722,66 @@ async fn restart_container_resize_survives_kubelet_restart_on_onfailure_pod() {
     h.kubelet.shutdown().await;
 }
 
+/// F340-R3-5: the same `RestartContainer` resize stop, then the kubelet
+/// restarts over a runtime that lost everything (no sandbox, no container
+/// to adopt). The replacement owed by the resize is durable: the sandbox
+/// is re-created and the container runs again as attempt 1 with the new
+/// limits, never completing the pod on the clean exit of the stop.
+#[tokio::test(start_paused = true)]
+async fn f340_r3_5_a_resize_restart_survives_a_lost_runtime() {
+    let cp = Arc::new(CheckpointDir::in_memory());
+    let mut cfg = config();
+    cfg.checkpoints = Some(Arc::clone(&cp));
+    let mut h = Harness::start_with(cfg).await;
+    let mut c = sized("c1", "100m", "100Mi");
+    c.resize_policy = vec![v1::ContainerResizePolicy {
+        resource_name: "memory".to_owned(),
+        restart_policy: "RestartContainer".to_owned(),
+    }];
+    let mut p = pod("job", vec![c]);
+    p.spec.restart_policy = "OnFailure".to_owned();
+    h.create_pod(&p);
+    ready(&h, "job").await;
+    h.rt.script(
+        "c1",
+        ContainerScript {
+            sigterm_exit_code: 0,
+            fail_create: true,
+            ..ContainerScript::default()
+        },
+    );
+    resize(&h, "job", "c1", "100m", "256Mi");
+    wait_until("stopped cleanly", Duration::from_secs(30), || {
+        h.op_index("stop c1#0").is_some()
+            && !h.rt.containers().is_empty()
+            && h.rt
+                .containers()
+                .iter()
+                .all(rk_kubelet::runtime::ContainerInfo::succeeded)
+    })
+    .await;
+    // The runtime loses everything while the kubelet restarts.
+    h.rt = Arc::new(rk_kubelet::fake::FakeRuntime::new(Arc::clone(&h.clock)));
+    h.restart_kubelet().await;
+    wait_until("replacement running", Duration::from_secs(120), || {
+        h.pod("job").is_some_and(|p| {
+            status_of(&p, "c1").is_some_and(|s| s.restart_count == 1 && s.state.running.is_some())
+                && limits_of(&p, "c1") == Some(("100m".into(), "256Mi".into()))
+        })
+    })
+    .await;
+    assert!(
+        h.op_index("start c1#1").is_some(),
+        "the resize replacement did not run: {:?}",
+        h.rt.op_names()
+    );
+    assert_ne!(
+        h.pod("job").map(|p| p.status.phase),
+        Some("Succeeded".to_owned())
+    );
+    h.kubelet.shutdown().await;
+}
+
 /// Finding 6: resize acceptance (`allocatedResources` + `PodResizeInProgress`)
 /// is published BEFORE runtime RPCs run, and `PodResizeInProgress` clears even
 /// when its prior reason was `"Error"` once the pod converges.
@@ -1998,9 +2141,18 @@ async fn finding_17_kubelet_restart_after_teardown_does_not_resurrect_evicted_po
     ready(&h, "victim").await;
     stats.set_usage("victim", 500 * MI);
 
-    // Block the first write_status(true) attempt (MAX_STATUS_RETRIES = 5) so
-    // containers are torn down while the API pod still says Running.
-    for _ in 0..rk_kubelet::status::MAX_STATUS_RETRIES {
+    // Every `pods/status` write fails, so containers are torn down while the
+    // API pod still says Running (F-330 r3: the status publisher retries
+    // them in the background; the worker never waits for it).
+    let status_writes = |h: &Harness| {
+        h.api
+            .calls()
+            .iter()
+            .filter(|c| c.verb == rk_kubelet::fake::FakeVerb::PatchStatus && c.resource == "pods")
+            .count()
+    };
+    let before = status_writes(&h);
+    for _ in 0..1_000 {
         h.api.inject_fault(
             rk_kubelet::fake::FakeVerb::PatchStatus,
             "pods",
@@ -2013,9 +2165,9 @@ async fn finding_17_kubelet_restart_after_teardown_does_not_resurrect_evicted_po
         h.ops_matching("stop app#0").len() == 1
     })
     .await;
-    // Wait until the 5 UpdateStatus retries have been consumed (API still Running).
-    wait_until("status retries failed", Duration::from_secs(10), || {
-        h.has_event("FailedSync", "boom")
+    // Wait until several status writes failed (API still Running).
+    wait_until("status writes failed", Duration::from_secs(60), || {
+        status_writes(&h) >= before + rk_kubelet::status::MAX_STATUS_RETRIES
     })
     .await;
     assert_eq!(
@@ -2025,6 +2177,7 @@ async fn finding_17_kubelet_restart_after_teardown_does_not_resurrect_evicted_po
     );
 
     // Restart kubelet with healthy memory and no remaining status faults.
+    h.api.clear_faults();
     h.restart_kubelet().await;
     tokio::time::sleep(Duration::from_secs(30)).await;
     assert_eq!(
@@ -3106,7 +3259,9 @@ async fn ephemeral_container_propagates_seccomp_and_fails_unsupported_profile() 
 #[tokio::test(start_paused = true)]
 async fn initial_pod_cgroup_failure_gates_container_startup() {
     let h = Harness::start().await;
-    h.rt.fail_pod_resource_updates(2);
+    // Held until checked (never a count of syncs: how often a pod's own
+    // status echo resyncs it is not what this test is about).
+    h.rt.fail_pod_resource_updates(u32::MAX);
 
     let mut p = pod("pod-cg-gate", vec![sized("app", "500m", "128Mi")]);
     p.spec.resources = Some(Box::new(v1::ResourceRequirements {
@@ -3127,6 +3282,7 @@ async fn initial_pod_cgroup_failure_gates_container_startup() {
         h.rt.op_names()
     );
     assert!(h.rt.pod_resources(&uid).is_none());
+    h.rt.fail_pod_resource_updates(0);
 
     // Once retries clear the injected failures, pod cgroup limits are applied
     // first and only then does the container start.
@@ -3483,5 +3639,126 @@ async fn orphan_range_kept_when_marker_unreadable_at_teardown() {
         "confirmed teardown releases the orphan range"
     );
     assert!(!h.kubelet.orphans_pending());
+    h.kubelet.shutdown().await;
+}
+
+/// F340-R4-10 (and F-330 (1)): the `RestartContainer` resize stop exits
+/// cleanly, its replacement's creation fails (`waiting`, `lastState` 0),
+/// then the runtime loses everything and the first creation on the new one
+/// fails too. The durable replacement obligation keeps the pod from ever
+/// completing on the old clean exit; once creation works, attempt 1 runs
+/// with the new limits.
+#[tokio::test(start_paused = true)]
+async fn f340_r4_10_a_failed_replacement_keeps_the_obligation() {
+    let cp = Arc::new(CheckpointDir::in_memory());
+    let mut cfg = config();
+    cfg.checkpoints = Some(Arc::clone(&cp));
+    let mut h = Harness::start_with(cfg).await;
+    let mut c = sized("c1", "100m", "100Mi");
+    c.resize_policy = vec![v1::ContainerResizePolicy {
+        resource_name: "memory".to_owned(),
+        restart_policy: "RestartContainer".to_owned(),
+    }];
+    let mut p = pod("job", vec![c]);
+    p.spec.restart_policy = "OnFailure".to_owned();
+    h.create_pod(&p);
+    ready(&h, "job").await;
+    let failing = ContainerScript {
+        sigterm_exit_code: 0,
+        fail_create: true,
+        ..ContainerScript::default()
+    };
+    h.rt.script("c1", failing.clone());
+    resize(&h, "job", "c1", "100m", "256Mi");
+    let create_failed = |h: &Harness| {
+        h.pod("job").is_some_and(|p| {
+            status_of(&p, "c1").is_some_and(|s| {
+                s.state
+                    .waiting
+                    .as_ref()
+                    .is_some_and(|w| w.reason == "CreateContainerError")
+            })
+        })
+    };
+    wait_until(
+        "replacement creation failed, lastState 0",
+        Duration::from_secs(60),
+        || {
+            create_failed(&h)
+                && h.pod("job").is_some_and(|p| {
+                    status_of(&p, "c1").is_some_and(|s| {
+                        s.last_state
+                            .terminated
+                            .as_ref()
+                            .is_some_and(|t| t.exit_code == 0)
+                    })
+                })
+        },
+    )
+    .await;
+    h.rt = Arc::new(rk_kubelet::fake::FakeRuntime::new(Arc::clone(&h.clock)));
+    h.rt.script("c1", failing);
+    let before = h.api.history::<v1::Pod>(crate::harness::NS, "job").len();
+    h.restart_kubelet().await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    h.rt.script("c1", ContainerScript::default());
+    wait_until("attempt 1 running", Duration::from_secs(300), || {
+        h.pod("job").is_some_and(|p| {
+            status_of(&p, "c1").is_some_and(|s| s.restart_count >= 1 && s.state.running.is_some())
+                && limits_of(&p, "c1") == Some(("100m".into(), "256Mi".into()))
+        })
+    })
+    .await;
+    let terminal = h
+        .api
+        .history::<v1::Pod>(crate::harness::NS, "job")
+        .into_iter()
+        .skip(before)
+        .any(|p| p.status.phase == "Succeeded" || p.status.phase == "Failed");
+    assert!(!terminal, "the old clean exit completed the pod");
+    h.kubelet.shutdown().await;
+}
+
+/// F340-R4-11: a `RestartContainer` resize stops the container (it exits
+/// at once on `SIGTERM`); no other restart kill acts on the stale snapshot:
+/// the container is stopped once, never again after it exited.
+#[tokio::test(start_paused = true)]
+async fn f340_r4_11_a_resize_stop_is_never_repeated() {
+    let h = Harness::start().await;
+    h.rt.reject_stops_of_exited(true);
+    let mut c = sized("c1", "100m", "100Mi");
+    c.resize_policy = vec![v1::ContainerResizePolicy {
+        resource_name: "memory".to_owned(),
+        restart_policy: "RestartContainer".to_owned(),
+    }];
+    h.create_pod(&pod("web", vec![c]));
+    ready(&h, "web").await;
+    h.rt.script(
+        "c1",
+        ContainerScript {
+            sigterm_exit_code: 0,
+            sigterm_exit_after: Some(Duration::ZERO),
+            ..ContainerScript::default()
+        },
+    );
+    resize(&h, "web", "c1", "100m", "256Mi");
+    wait_until("replacement running", Duration::from_secs(120), || {
+        h.pod("web").is_some_and(|p| {
+            status_of(&p, "c1").is_some_and(|s| s.restart_count == 1 && s.state.running.is_some())
+        })
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(
+        h.ops_matching("stop c1#0").len(),
+        1,
+        "{:?}",
+        h.rt.op_names()
+    );
+    assert!(
+        h.ops_matching("stop_exited").is_empty(),
+        "an exited container was stopped again: {:?}",
+        h.rt.op_names()
+    );
     h.kubelet.shutdown().await;
 }

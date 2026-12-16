@@ -235,16 +235,92 @@ pub struct ProxyBody {
     /// Bytes already read from `inner` (an oversized `text/html` body that
     /// is relayed unmodified), sent first.
     head: Option<Bytes>,
+    source: BodySource,
+}
+
+/// HTTP/2 can keep a stream alive after its connection driver has been
+/// cancelled. Close the receive stream together with its connection permit.
+#[derive(Debug)]
+struct UpstreamBody {
     inner: Incoming,
-    _guard: ConnGuard,
+    _connection: ConnGuard,
+}
+
+#[derive(Debug)]
+enum BodySource {
+    Unbounded(UpstreamBody),
+    Bounded {
+        deadline: Instant,
+        expired: oneshot::Receiver<()>,
+        stream: Arc<std::sync::Mutex<Option<UpstreamBody>>>,
+    },
 }
 
 impl ProxyBody {
     pub(crate) const fn new(inner: Incoming, guard: ConnGuard) -> Self {
         Self {
             head: None,
+            source: BodySource::Unbounded(UpstreamBody {
+                inner,
+                _connection: guard,
+            }),
+        }
+    }
+
+    /// A stalled downstream may never poll the body. The timer can take
+    /// the entire upstream response in that case. Only the body holds a
+    /// strong reference while waiting, so an early drop still closes it.
+    pub(crate) fn bounded(inner: Incoming, guard: ConnGuard, deadline: Instant) -> Self {
+        let stream = Arc::new(std::sync::Mutex::new(Some(UpstreamBody {
             inner,
-            _guard: guard,
+            _connection: guard,
+        })));
+        let weak = Arc::downgrade(&stream);
+        let (mut alarm, expired) = oneshot::channel();
+        tokio::spawn(async move {
+            if tokio::time::timeout_at(deadline, alarm.closed())
+                .await
+                .is_err()
+            {
+                if let Some(stream) = weak.upgrade() {
+                    let held = stream
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    drop(held);
+                }
+                let _closed = alarm.send(());
+            }
+        });
+        Self {
+            head: None,
+            source: BodySource::Bounded {
+                deadline,
+                expired,
+                stream,
+            },
+        }
+    }
+
+    /// Test after polling: if expiry took the stream concurrently, the
+    /// response must report a timeout instead of a clean end of stream.
+    pub(crate) fn delivery_expired(&mut self, cx: &mut Context<'_>) -> bool {
+        match &mut self.source {
+            BodySource::Unbounded(_) => false,
+            BodySource::Bounded {
+                deadline, expired, ..
+            } => Instant::now() >= *deadline || Pin::new(expired).poll(cx).is_ready(),
+        }
+    }
+
+    fn inspect<T>(&self, f: impl FnOnce(&Incoming) -> T) -> Option<T> {
+        match &self.source {
+            BodySource::Unbounded(body) => Some(f(&body.inner)),
+            BodySource::Bounded { stream, .. } => stream
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .map(|body| f(&body.inner)),
         }
     }
 
@@ -252,8 +328,7 @@ impl ProxyBody {
     pub(crate) fn with_head(head: Bytes, inner: Incoming, guard: ConnGuard) -> Self {
         Self {
             head: (!head.is_empty()).then_some(head),
-            inner,
-            _guard: guard,
+            ..Self::new(inner, guard)
         }
     }
 }
@@ -270,15 +345,27 @@ impl Body for ProxyBody {
         if let Some(head) = this.head.take() {
             return Poll::Ready(Some(Ok(Frame::data(head))));
         }
-        Pin::new(&mut this.inner).poll_frame(cx)
+        match &mut this.source {
+            BodySource::Unbounded(body) => Pin::new(&mut body.inner).poll_frame(cx),
+            BodySource::Bounded { stream, .. } => {
+                let mut slot = stream
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match slot.as_mut() {
+                    Some(body) => Pin::new(&mut body.inner).poll_frame(cx),
+                    None => Poll::Ready(None),
+                }
+            }
+        }
     }
 
     fn is_end_stream(&self) -> bool {
-        self.head.is_none() && self.inner.is_end_stream()
+        // A timed-out body still owes its downstream an error frame.
+        self.head.is_none() && self.inspect(Body::is_end_stream).unwrap_or(false)
     }
 
     fn size_hint(&self) -> SizeHint {
-        let inner = self.inner.size_hint();
+        let inner = self.inspect(Body::size_hint).unwrap_or_default();
         let Some(head) = &self.head else {
             return inner;
         };

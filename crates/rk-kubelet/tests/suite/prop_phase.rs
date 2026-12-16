@@ -21,15 +21,15 @@
 use proptest::prelude::*;
 use rk_api_core::core_v1 as v1;
 use rk_kubelet::runtime::{ContainerExit, ContainerInfo, ContainerRunState};
-use rk_kubelet::status::{ContainerView, PodStatusInput, compute_phase};
+use rk_kubelet::status::{ContainerView, PodStatusInput, compute_phase, compute_pod_status};
 
 #[derive(Clone, Copy, Debug)]
 enum C {
     /// Never started: waiting `ContainerCreating`.
     NotStarted,
     Running,
-    /// Exited with `code`; `backoff` = waiting in `CrashLoopBackOff` with
-    /// this exit as `lastState`; `pending` = the kubelet is restarting it.
+    /// Exited with `code`. The cached `backoff` can be stale. Only
+    /// `pending` means the worker has selected a replacement.
     Exited {
         code: i32,
         backoff: bool,
@@ -100,65 +100,37 @@ fn reference(policy: &str, prior: &str, cs: &[C], terminating: bool, failed: boo
         "Failed" => return "Failed",
         _ => {}
     }
-    let restartable = |code: i32| match policy {
-        "Never" => false,
-        "OnFailure" => code != 0,
-        _ => true,
+    let running = |c: &C| match c {
+        C::Running => true,
+        C::Exited { pending, .. } => *pending && !terminating,
+        C::NotStarted => false,
     };
-    let mut waiting = 0u32;
-    let mut running = 0u32;
-    let mut stopped = 0u32;
-    let mut stopped_not_restartable = 0u32;
-    let mut succeeded = 0u32;
-    for c in cs {
-        match c {
-            C::NotStarted => waiting += 1,
-            C::Running => running += 1,
-            C::Exited {
-                code,
-                backoff,
-                pending,
-            } => {
-                if *pending && !terminating {
-                    running += 1;
-                } else if *backoff {
-                    // Waiting (CrashLoopBackOff) with lastState.terminated.
-                    stopped += 1;
-                    if !restartable(*code) {
-                        stopped_not_restartable += 1;
-                    }
-                } else {
-                    stopped += 1;
-                    if *code == 0 {
-                        succeeded += 1;
-                    }
-                    if !restartable(*code) {
-                        stopped_not_restartable += 1;
-                    }
-                }
-            }
-        }
-    }
-    let phase = if waiting > 0 {
+    let waiting = cs.iter().any(|c| matches!(c, C::NotStarted));
+    let any_running = cs.iter().any(running);
+    // With no restart in flight, a cached backoff cannot change the
+    // result of a completed attempt (kubelet_pods.go:2777-2800).
+    let all_zero = cs
+        .iter()
+        .all(|c| matches!(c, C::Exited { code: 0, .. }) && !running(c));
+    let phase = if waiting {
         "Pending"
-    } else if running > 0 {
+    } else if any_running {
         "Running"
-    } else if stopped > 0 {
-        if terminating {
-            if stopped == succeeded {
-                "Succeeded"
-            } else {
-                "Failed"
-            }
-        } else if stopped != stopped_not_restartable {
-            "Running"
-        } else if stopped == succeeded {
-            "Succeeded"
-        } else {
-            "Failed"
-        }
-    } else {
+    } else if cs.is_empty() {
         "Pending"
+    } else if terminating {
+        if all_zero { "Succeeded" } else { "Failed" }
+    } else if cs.iter().any(|c| match c {
+        // `ContainerRestartRules` (Beta, on in v1.37): the pod is Running
+        // while any stopped container is restartable after its exit.
+        C::Exited { code, .. } => policy == "Always" || (policy == "OnFailure" && *code != 0),
+        _ => false,
+    }) {
+        "Running"
+    } else if all_zero {
+        "Succeeded"
+    } else {
+        "Failed"
     };
     if terminating && phase != "Succeeded" && phase != "Failed" {
         return "Failed";
@@ -204,6 +176,16 @@ proptest! {
         let want = reference(effective, prior, &cs, terminating, failed);
         prop_assert_eq!(got, want, "policy={:?} prior={:?} cs={:?} terminating={} failed={}",
             policy, prior, cs, terminating, failed);
+        let published = compute_pod_status(&pod, &input, std::time::UNIX_EPOCH);
+        prop_assert_eq!(published.container_statuses.len(), cs.len());
+        for (c, s) in cs.iter().zip(&published.container_statuses) {
+            if let C::Exited { code, backoff, pending } = *c {
+                let waiting = backoff && pending && !terminating;
+                prop_assert_eq!(s.state.waiting.is_some(), waiting);
+                let exit = if waiting { &s.last_state.terminated } else { &s.state.terminated };
+                prop_assert_eq!(exit.as_ref().map(|t| t.exit_code), Some(code));
+            }
+        }
         if effective == "Always" && !terminating && !failed && prior != "Succeeded" && prior != "Failed" {
             prop_assert!(got != "Succeeded" && got != "Failed");
         }

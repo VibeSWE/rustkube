@@ -4,6 +4,18 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+# The gate changes to its own repository root and prunes stale binaries
+# before test-rest. Fake Cargo/Forge cannot rebuild the caller's runtime helpers.
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
+git init -q "$tmp/checkout"
+bins="$tmp/checkout/target/debug"
+mkdir -p "$tmp/checkout/scripts" "$bins" \
+    "$tmp/checkout/crates/rk-demo/src" "$tmp/checkout/crates/rk-dst/src"
+cp "$here/ci-tier1.sh" "$tmp/checkout/scripts/"
+printf '[package]\nname = "rk-demo"\n' > "$tmp/checkout/crates/rk-demo/Cargo.toml"
+printf '/// ```\n/// ```\n' > "$tmp/checkout/crates/rk-demo/src/lib.rs"
+printf '[package]\nname = "rk-dst"\n' > "$tmp/checkout/crates/rk-dst/Cargo.toml"
+printf '/// ```\n/// ```\n' > "$tmp/checkout/crates/rk-dst/src/lib.rs"
 cat > "$tmp/cargo" <<'CARGO'
 #!/usr/bin/env bash
 echo "$*" >> "$CALLS"
@@ -37,7 +49,7 @@ check_shard() {
     : > "$tmp/summary"
     env PATH="$tmp" CALLS="$tmp/calls" GITHUB_STEP_SUMMARY="$tmp/summary" \
         CI_TIER1_PART=test-rk-dst CI_TIER1_MAX_SECS=900 CI_ENFORCE_BUDGET=1 \
-        BUILD_RC=0 RUN_RC=0 "$@" bash "$here/ci-tier1.sh" > "$tmp/log" 2>&1 || rc=$?
+        BUILD_RC=0 RUN_RC=0 "$@" bash "$tmp/checkout/scripts/ci-tier1.sh" > "$tmp/log" 2>&1 || rc=$?
     if (( rc != expected )); then cat "$tmp/log" >&2; exit 1; fi
     if (( rc != 0 )) && grep -q 'ALL CHECKS PASSED' "$tmp/log"; then exit 1; fi
 }
@@ -62,7 +74,11 @@ grep -q 'WARNING: .*checks passed but took' "$tmp/log"
 
 # test-rest must exclude isolated packages from BOTH --bins and test execution,
 # and record step timings in GITHUB_STEP_SUMMARY.
+touch "$bins/rustkube-anchor" "$bins/rustkube-launch"
 check_shard 0 CI_TIER1_PART=test-rest
+for bin in rustkube-anchor rustkube-launch; do
+    [[ ! -e "$bins/$bin" ]] || { echo "expected stale $bin to be pruned" >&2; exit 1; }
+done
 grep -q -- 'forge build --locked --workspace .*--exclude rustkube-server-single .*--bins' "$tmp/calls"
 grep -q -- 'forge build --locked --workspace .*--exclude rk-dst .*--bins' "$tmp/calls"
 grep -q -- 'forge test --fast --locked --workspace .*--exclude rustkube-server-single' "$tmp/calls"
@@ -73,8 +89,8 @@ grep -q 'workspace doctests (.*crates) passed' "$tmp/summary"
 
 # A new checkout makes every input look newer than the cache. Restore only
 # identical files, including fixtures with spaces, and leave symlinks alone.
-git init -q "$tmp/checkout"
-cd "$tmp/checkout"
+git init -q "$tmp/inputs-checkout"
+cd "$tmp/inputs-checkout"
 mkdir crates
 printf 'old\n' > crates/lib.rs
 cp crates/lib.rs "crates/embedded fixture"

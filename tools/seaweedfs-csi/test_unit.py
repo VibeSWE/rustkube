@@ -29,6 +29,7 @@ import json
 import os
 import pathlib
 import re
+import select
 import signal
 import socket
 import stat
@@ -4542,7 +4543,18 @@ def k_r6_p1_5_zombie_main_thread(m: Any) -> None:
                 time.sleep(0.01)
             expect(pathlib.Path(f"/proc/{member}/stat").read_bytes().split(b") ")[1][:1] == b"Z", "the member's main thread is a zombie")
             expect(m.group_has_live_members(leader.pid, leader.pid) is True, "its worker thread still runs: the group is not empty")
-            os.killpg(leader.pid, signal.SIGKILL)
+            # The main thread is already a zombie, so _proc_gone alone
+            # can return before the worker exits. A process pidfd becomes
+            # readable after the last thread exits, even before reaping.
+            member_fd = os.pidfd_open(member)
+            try:
+                exited = select.poll()
+                exited.register(member_fd, select.POLLIN)
+                expect(not exited.poll(0), "member still has a live worker")
+                os.killpg(leader.pid, signal.SIGKILL)
+                expect(any(events & select.POLLIN for _, events in exited.poll(3000)), "worker did not exit")
+            finally:
+                os.close(member_fd)
             expect(_proc_gone(member), "member killed")
             expect(m.group_has_live_members(leader.pid, leader.pid) is False, "only the zombie leader is left")
         finally:

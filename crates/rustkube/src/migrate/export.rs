@@ -31,13 +31,14 @@ use rk_raft_store_snapshot::{ErrorKind as SnapErrKind, SnapshotReader};
 use serde_json::Value;
 
 use super::export_bolt::{EtcdSnapshotStats, ExportKv, ExportLease, write_etcd_snapshot};
-use super::export_convert::{ConvertedLocalPv, export_ctb, export_hpa, export_pv};
+use super::export_convert::{ConvertedLocalPv, export_csi_node, export_ctb, export_hpa, export_pv};
 use super::export_manifest::{
     ExportManifest, MANIFEST_FORMAT_VERSION, corrupt_export, verify_export_bytes,
 };
 use super::export_secrets::SecretPipeline;
 use super::plan::{
-    HEALTH_PROBE_KEY, Item, builtin_def, check_meta, decode_builtin, decode_typed, split_rest,
+    HEALTH_PROBE_KEY, Item, ValueFindings, builtin_def, check_meta, decode_builtin, decode_typed,
+    split_rest,
 };
 use super::source::SourceKv;
 use super::{Error, ErrorKind, bolt};
@@ -177,8 +178,26 @@ pub struct ExportReport {
     pub converted_ctbs: Vec<String>,
     /// `HorizontalPodAutoscaler`s converted `autoscaling/v1` -> `autoscaling/v2`.
     pub converted_hpas: Vec<String>,
-    /// `local.csi.rustkube.io` PVs converted to `hostPath` or `local` Retain.
+    /// Node-local PVs exported as `Retain` `hostPath` of type `Directory` (RC16FA-11).
     pub converted_local_pvs: Vec<ConvertedLocalPv>,
+    /// ROLLBACK-RBAC-RESIDUE: whether the source carries a complete import
+    /// baseline. Missing history cannot establish ownership of listed grants.
+    pub import_baseline: bool,
+    /// RBAC objects exported as their
+    /// import-baseline bytes instead of RustKube's version.
+    pub rbac_restored: Vec<String>,
+    /// ConfigMaps exported after reversing publisher-owned fields.
+    pub configmaps_rewritten: Vec<String>,
+    /// Objects named like a RustKube control-plane grant but without its
+    /// bootstrap label: kept as an administrator's object.
+    pub rbac_kept_unlabelled: Vec<String>,
+    /// ROLLBACK-RBAC-RESIDUE / ROLLBACK-RESIDUE-STORAGECLASS /
+    /// ROLLBACK-RESIDUE-NODECONFIG: every object left out as RustKube's own
+    /// residue (also in [`Self::skipped`]).
+    pub residue_dropped: Vec<ResidueDrop>,
+    /// ROLLBACK-RESIDUE-CSINODE: each CSINode from which the export removed
+    /// `local.csi.rustkube.io` or its remaining field ownership, once per node.
+    pub csinode_drivers_stripped: Vec<String>,
     /// K3s `/bootstrap/...` keys copied from an optional pre-cutover snapshot.
     pub k3s_bootstrap_keys: u64,
     /// Secrets decrypted from RustKube KMS.
@@ -196,6 +215,20 @@ pub struct ExportReport {
     pub skipped: Vec<Item>,
     /// Rejected keys (fail closed).
     pub rejects: Vec<Item>,
+    /// Custom resources exported unchanged that fail current value checks
+    /// (report-only).
+    pub value_findings: ValueFindings,
+}
+
+/// One object a rollback export left out as RustKube's own residue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResidueDrop {
+    /// Its kind (`ClusterRole`, `StorageClass`, …).
+    pub kind: &'static str,
+    /// `<namespace>/<name>`, or `<name>` when cluster-scoped.
+    pub name: String,
+    /// Why it was left out.
+    pub reason: &'static str,
 }
 
 /// The planned etcd keyspace ready to encode.
@@ -383,6 +416,10 @@ struct ExportPlanner<'p> {
     /// Lease ID base derived from the source archive digest (low 16 bits
     /// zero), so restored IDs never repeat across exports.
     lease_base: i64,
+    /// RC16FA-11: the source's adoption records by PV name.
+    adopted: BTreeMap<String, Result<super::adopted_pv::AdoptedPvRecord, String>>,
+    /// ROLLBACK-RBAC-RESIDUE: the import baseline and RustKube's own RBAC.
+    rbac: super::export_rbac::RbacRollback,
     report: ExportReport,
 }
 
@@ -479,7 +516,8 @@ impl ExportPlanner<'_> {
             let (mut crd, d) = decode_typed::<CustomResourceDefinition>(&kv.value)?;
             check_meta(&d.meta, "", name)?;
             rk_crd::validation::set_defaults(&mut crd);
-            let errs = rk_crd::validation::validate_crd(&crd);
+            // Persisted objects: F-320 ratcheting keeps CRDs an older release admitted.
+            let errs = rk_crd::validation::validate_stored_crd(&crd);
             if !errs.is_empty() {
                 return Err(format!("invalid CustomResourceDefinition: {errs}"));
             }
@@ -591,19 +629,27 @@ impl ExportPlanner<'_> {
             if s("uid").is_empty() {
                 return Err("missing metadata.uid".to_owned());
             }
-            let doc = version
+            let mut doc = version
                 .schema
-                .decode_and_prune(&kv.value, rk_schema::FieldValidation::Ignore)
+                .decode_and_prune_stored(&kv.value, rk_schema::FieldValidation::Ignore)
                 .map_err(|e| format!("fails `{ver}` schema decode: {e}"))?;
-            let errs = version.schema.validate(&doc.doc);
+            // Report-only (F-320 audit2 R7-3): the bytes are exported unchanged.
+            let resource = format!("{}.{}", crd.spec_plural, crd.group);
+            let errs = version.schema.validate_persisted(&doc.doc);
             if !errs.is_empty() {
                 let detail: Vec<String> = errs.iter().map(ToString::to_string).collect();
                 return Err(format!(
-                    "fails `{}/{ver}` schema validation: {}",
-                    crd.name,
+                    "is not a stored custom resource: {}",
                     detail.join("; ")
                 ));
             }
+            // Compare with schema enums in Go's number domain. Only this
+            // temporary view changes, never the transferred kv.value.
+            doc.doc.normalize_go_numbers();
+            let errs = version.schema.persisted_value_findings(&doc.doc);
+            self.report
+                .value_findings
+                .note(&resource, kind, (ns, name), &errs);
             let Some(value) = self.encode(
                 key,
                 (&crd.group, &crd.spec_plural),
@@ -644,7 +690,7 @@ impl ExportPlanner<'_> {
                 return None;
             }
         };
-        let (_, d) = match decode_typed::<Secret>(&plain) {
+        let (secret, d) = match decode_typed::<Secret>(&plain) {
             Ok(v) => v,
             Err(e) => {
                 self.reject(key, e, true);
@@ -653,6 +699,19 @@ impl ExportPlanner<'_> {
         };
         if let Err(e) = check_meta(&d.meta, ns, name) {
             self.reject(key, e, true);
+            return None;
+        }
+        // A restored controller will not replace a populated token signed
+        // by the other cluster. Check both stored forms before encryption.
+        if super::plan::legacy_sa_token(&secret)
+            || (secret.type_ == super::plan::LEGACY_TOKEN_TYPE
+                && secret
+                    .string_data
+                    .as_ref()
+                    .and_then(|data| data.get("token"))
+                    .is_some_and(|value| !value.is_empty()))
+        {
+            self.reject(key, format!("legacy ServiceAccount token Secret {ns}/{name} blocks rollback: replace it with projected credentials, roll out consumers and remove the populated Secret before exporting again"), true);
             return None;
         }
         if was_enc {
@@ -677,6 +736,9 @@ impl ExportPlanner<'_> {
         ns: &str,
         name: &str,
     ) -> Option<Vec<u8>> {
+        if super::import_baseline::residue(def.id, key).is_some() {
+            return self.rbac_value(kv, key, def, ns, name);
+        }
         Some(match def.id {
             ResourceId::Secrets => self.process_secret(kv, key, ns, name)?,
             ResourceId::ClusterTrustBundles => match export_ctb(&kv.value) {
@@ -713,7 +775,7 @@ impl ExportPlanner<'_> {
                     }
                 }
             }
-            ResourceId::PersistentVolumes => match export_pv(&kv.value) {
+            ResourceId::PersistentVolumes => match export_pv(&kv.value, name, &self.adopted) {
                 Ok((val, meta, converted)) => {
                     if let Err(e) = check_meta(&meta, ns, name) {
                         self.reject(key, e, false);
@@ -746,25 +808,107 @@ impl ExportPlanner<'_> {
                     return None;
                 }
             },
-            // F-123: every other built-in, every StorageClass included, is
-            // exported as stored. The built-in `local-csi` class is not left
-            // out either: bootstrap only creates it when absent, so a restored
-            // copy (with its UID, finalizers and owner references) is kept on
-            // a later return to RustKube.
-            _ => match decode_builtin(def.id, &kv.value) {
-                Ok(d) => {
-                    if let Err(e) = check_meta(&d.meta, ns, name) {
-                        self.reject(key, e, false);
+            // ROLLBACK-RESIDUE-CSINODE: RustKube's built-in driver entry
+            // (registered by its agents) is removed; the object stays.
+            ResourceId::CsiNodes => match export_csi_node(&kv.value) {
+                Ok((val, meta, stripped)) => {
+                    if let Err(e) = check_meta(&meta, ns, name) {
+                        self.reject(key, e, true);
                         return None;
                     }
-                    d.value
+                    if stripped {
+                        self.report.csinode_drivers_stripped.push(name.to_owned());
+                    }
+                    val
                 }
                 Err(e) => {
-                    self.reject(key, e, false);
+                    // Skipping the whole CSINode would lose external drivers.
+                    self.reject(key, e, true);
                     return None;
                 }
             },
+            // F-123: every other built-in, every StorageClass included, is
+            // exported as stored. The built-in `local-csi` class is not left
+            // out either once edited or held: bootstrap only creates it when
+            // absent, so a restored copy (with its UID, finalizers and owner
+            // references) is kept on a later return to RustKube. Only the
+            // class exactly as bootstrap made it, absent from the import
+            // baseline, is left out (ROLLBACK-RESIDUE-STORAGECLASS, in
+            // `rbac_value`).
+            _ => self.as_stored(def.id, &kv.value, key, ns, name)?,
         })
+    }
+
+    /// A built-in value exported as stored (re-encoded for the target).
+    fn as_stored(
+        &mut self,
+        id: ResourceId,
+        raw: &[u8],
+        key: &str,
+        ns: &str,
+        name: &str,
+    ) -> Option<Vec<u8>> {
+        match decode_builtin(id, raw) {
+            Ok(d) => {
+                if let Err(e) = check_meta(&d.meta, ns, name) {
+                    self.reject(key, e, false);
+                    return None;
+                }
+                Some(d.value)
+            }
+            Err(e) => {
+                self.reject(key, e, false);
+                None
+            }
+        }
+    }
+
+    /// ROLLBACK-RBAC-RESIDUE: an RBAC object or the trust ConfigMap (see
+    /// [`super::export_rbac`]).
+    fn rbac_value(
+        &mut self,
+        kv: &ExportKv,
+        key: &str,
+        def: &ResourceDef,
+        ns: &str,
+        name: &str,
+    ) -> Option<Vec<u8>> {
+        use super::export_rbac::Decision;
+        match self.rbac.decide(def.id, key, ns, name, &kv.value) {
+            Decision::Live => self.as_stored(def.id, &kv.value, key, ns, name),
+            Decision::KeepUnlabelled => {
+                self.report.rbac_kept_unlabelled.push(key.to_owned());
+                self.as_stored(def.id, &kv.value, key, ns, name)
+            }
+            Decision::Rewrite(bytes) => {
+                let out = self.as_stored(def.id, &bytes, key, ns, name)?;
+                self.report.configmaps_rewritten.push(key.to_owned());
+                Some(out)
+            }
+            Decision::Baseline => {
+                let base = self.rbac.baseline_value(key).unwrap_or_default().to_vec();
+                let out = self.as_stored(def.id, &base, key, ns, name)?;
+                self.report.rbac_restored.push(key.to_owned());
+                Some(out)
+            }
+            Decision::Drop(residue) => {
+                self.skip(key, residue.reason);
+                self.report.residue_dropped.push(ResidueDrop {
+                    kind: residue.kind,
+                    name: if ns.is_empty() {
+                        name.to_owned()
+                    } else {
+                        format!("{ns}/{name}")
+                    },
+                    reason: residue.reason,
+                });
+                None
+            }
+            Decision::Refuse(reason) => {
+                self.reject(key, reason, true);
+                None
+            }
+        }
     }
 
     fn process_builtin(&mut self, kv: &ExportKv, key: &str, def: &ResourceDef) {
@@ -860,6 +1004,12 @@ pub fn plan_export(
         .sha256
         .first_chunk::<8>()
         .map_or(0, |b| i64::from_be_bytes(*b));
+    let baseline = super::import_baseline::collect(
+        src.kvs
+            .iter()
+            .map(|kv| (kv.key.as_slice(), kv.value.as_slice())),
+    );
+    let has_baseline = baseline.is_some();
     let mut p = ExportPlanner {
         secret_policy,
         crds: BTreeMap::new(),
@@ -867,6 +1017,12 @@ pub fn plan_export(
         leases: BTreeMap::new(),
         // Positive, non-zero, low 16 bits free for the per-TTL index.
         lease_base: (digest_hi & 0x3FFF_FFFF_FFFF_0000) | 0x1000_0000_0000_0000,
+        adopted: super::adopted_pv::collect(
+            src.kvs
+                .iter()
+                .map(|kv| (kv.key.as_slice(), kv.value.as_slice())),
+        ),
+        rbac: super::export_rbac::RbacRollback::new(baseline.unwrap_or_default()),
         report: ExportReport {
             source_rksnap_sha256: rk_raft_store_snapshot::hex(&src.sha256),
             source_keys: u64::try_from(src.kvs.len()).unwrap_or(u64::MAX),
@@ -874,10 +1030,13 @@ pub fn plan_export(
             source_compacted_rev: src.compacted_rev,
             secrets_encryption_mode: mode_name,
             secrets_expected_prefix: expected_prefix,
+            import_baseline: has_baseline,
             ..ExportReport::default()
         },
     };
 
+    p.rbac.index_roles(src);
+    p.rbac.index_publications(src);
     let mut rest: Vec<(&ExportKv, &str)> = Vec::with_capacity(src.kvs.len());
     for kv in &src.kvs {
         let Ok(key) = core::str::from_utf8(&kv.key) else {
@@ -935,6 +1094,7 @@ pub fn plan_export(
     p.report.rejects.sort_by(|a, b| a.key.cmp(&b.key));
     p.report.converted_ctbs.sort();
     p.report.converted_hpas.sort();
+    p.report.csinode_drivers_stripped.sort();
     p.report
         .converted_local_pvs
         .sort_by(|a, b| a.name.cmp(&b.name));
@@ -959,6 +1119,32 @@ pub fn plan_export(
     }
 }
 
+/// The first few `key: reason` pairs of a refused export, so the operator
+/// sees which object to fix without a second run.
+fn reject_details<'a>(rejects: impl Iterator<Item = &'a Item>) -> String {
+    const SHOWN: usize = 5;
+    let mut out = String::new();
+    let mut more = 0usize;
+    for (i, r) in rejects.enumerate() {
+        if i >= SHOWN {
+            more += 1;
+            continue;
+        }
+        if i > 0 {
+            out.push_str("; ");
+        }
+        out.push_str(&r.key);
+        out.push_str(": ");
+        out.push_str(&r.reason);
+    }
+    if more > 0 {
+        out.push_str("; (+");
+        out.push_str(&more.to_string());
+        out.push_str(" more)");
+    }
+    out
+}
+
 /// Encodes `plan` into a K3s-restorable etcd v3 snapshot, constructs its
 /// [`ExportManifest`], and runs full export-time self-verification (both the
 /// restore-prep check and a 1:1 key/value/revision check against `plan`).
@@ -968,18 +1154,20 @@ pub fn encode_and_verify(
 ) -> Result<ExportedSnapshot, Error> {
     let mandatory = plan.report.rejects.iter().filter(|r| r.mandatory).count();
     if mandatory > 0 {
+        let why = reject_details(plan.report.rejects.iter().filter(|r| r.mandatory));
         return Err(Error::new(
             ErrorKind::Rejected,
             format!(
-                "{mandatory} mandatory export reject(s) cannot be overridden by --skip-rejects; nothing was exported"
+                "{mandatory} mandatory export reject(s) cannot be overridden by --skip-rejects; nothing was exported: {why}"
             ),
         ));
     }
     if !plan.report.rejects.is_empty() && !skip_rejects {
         let n = plan.report.rejects.len();
+        let why = reject_details(plan.report.rejects.iter());
         return Err(Error::new(
             ErrorKind::Rejected,
-            format!("{n} key(s) rejected during export; nothing was exported"),
+            format!("{n} key(s) rejected during export; nothing was exported: {why}"),
         ));
     }
 

@@ -4,11 +4,14 @@
 use std::sync::Arc;
 
 use rk_api_apiextensions::{
-    CustomResourceDefinition, CustomResourceDefinitionNames, CustomResourceDefinitionVersion,
+    CustomResourceDefinition, CustomResourceDefinitionNames, CustomResourceDefinitionSpec,
+    CustomResourceDefinitionVersion,
 };
 use rk_api_meta::validation::{BadValue, ErrorList, FieldError, FieldErrorType, FieldPath};
+pub use rk_schema::SchemaAdmission;
 use rk_schema::{
-    CompiledJsonPath, CompiledPrinterColumn, CompiledScalePaths, CompiledSchema, JsonSchemaProps,
+    CompileOptions, CompiledJsonPath, CompiledPrinterColumn, CompiledScalePaths, CompiledSchema,
+    JsonSchemaProps,
 };
 use serde_json::Value;
 
@@ -136,6 +139,31 @@ pub struct CompiledCrd {
     /// The `strategy: Webhook` converter (`None` for `strategy: None`, whose
     /// conversion path stays a zero-overhead `apiVersion` rewrite).
     pub conversion: Option<Arc<crate::conversion::WebhookConverter>>,
+    /// [`spec_digest`] of the `spec` this was compiled from (`None` when it
+    /// could not be encoded). A compiled snapshot is reused for a newer
+    /// revision only when this matches too (F-320 audit2 R4-1(b)), so no
+    /// server keeps serving a compilation of other spec bytes than the
+    /// stored ones, even where uid, generation and names did not move.
+    pub input_digest: Option<u128>,
+}
+
+/// A 128-bit digest of a CRD's stored `spec` bytes, the compilation input
+/// beside the uid, generation, served names and conditions that
+/// `refresh_compiled` checks itself. Two keyed SipHash-1-3 runs of the
+/// [`DefaultHasher`](std::hash::DefaultHasher) (fixed keys within one
+/// binary); it is compared in this process only, never stored.
+#[must_use]
+pub fn spec_digest(spec: &CustomResourceDefinitionSpec) -> Option<u128> {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut raw = Vec::with_capacity(1024);
+    rk_wire::encode_json(spec, &mut raw).ok()?;
+    let half = |seed: u8| {
+        let mut h = DefaultHasher::new();
+        h.write_u8(seed);
+        h.write(&raw);
+        h.finish()
+    };
+    Some((u128::from(half(1)) << 64) | u128::from(half(2)))
 }
 
 impl CompiledCrd {
@@ -404,13 +432,40 @@ fn compile_selectable_fields(
     out
 }
 
-/// Validates and compiles one version (errors under `path` =
+/// Validates and compiles one version being admitted (errors under `path` =
 /// `spec.versions[i]`); `None` when it has errors.
-#[allow(clippy::too_many_lines)]
+/// [`compile_version_as`] with [`SchemaAdmission::Strict`].
 pub fn compile_version(
     v: &CustomResourceDefinitionVersion,
     path: &FieldPath,
     errs: &mut ErrorList,
+) -> Option<CompiledVersion> {
+    compile_version_as(v, path, errs, SchemaAdmission::Strict)
+}
+
+/// Validates and compiles one version under `admission`: Strict for a create
+/// or a changed schema, Unchanged for an update leaving it as it was, Stored
+/// for a persisted one (F-320 ratcheting; the upgrade/rollback boundary is
+/// on [`SchemaAdmission`]).
+pub fn compile_version_as(
+    v: &CustomResourceDefinitionVersion,
+    path: &FieldPath,
+    errs: &mut ErrorList,
+    admission: SchemaAdmission,
+) -> Option<CompiledVersion> {
+    compile_version_with(v, path, errs, admission, true)
+}
+
+/// [`compile_version_as`] with upstream's `requirePrunedDefaults` given
+/// (an update lifts it when the old object already has an unpruned
+/// default, [`old_has_unpruned_defaults`]).
+#[allow(clippy::too_many_lines)]
+pub fn compile_version_with(
+    v: &CustomResourceDefinitionVersion,
+    path: &FieldPath,
+    errs: &mut ErrorList,
+    admission: SchemaAdmission,
+    require_pruned_defaults: bool,
 ) -> Option<CompiledVersion> {
     let before = errs.len();
     let schema_path = path.child("schema").child("openAPIV3Schema");
@@ -422,8 +477,12 @@ pub fn compile_version(
         errs.push(FieldError::required(&schema_path, "schemas are required"));
         return None;
     };
+    // Compile the values upstream decodes, not their spelling (F-320 audit2
+    // R4-1): two schemas the update path finds unchanged compile alike.
+    let mut decoded = props.clone();
+    crate::semantic::decode_values_like_go(&mut decoded);
     let mut raw = Vec::with_capacity(1024);
-    if let Err(e) = rk_wire::encode_json(props, &mut raw) {
+    if let Err(e) = rk_wire::encode_json(&decoded, &mut raw) {
         errs.push(FieldError::internal(&schema_path, e.to_string()));
         return None;
     }
@@ -528,11 +587,12 @@ pub fn compile_version(
     let selectable_fields = compile_selectable_fields(v, &openapi, path, errs);
     // Structural schema (reuses the already-compiled scale paths and printer columns).
     let schema = match JsonSchemaProps::from_json(&raw) {
-        Ok(p) => match CompiledSchema::compile_with_precompiled(
+        Ok(p) => match CompiledSchema::compile_with_precompiled_for(
             &p,
             true,
             compiled_scale,
             compiled_columns,
+            admission,
         ) {
             Ok(s) => Some(s),
             Err(e) => {
@@ -563,6 +623,33 @@ pub fn compile_version(
             None
         }
     };
+    // Upstream `ValidateDefaults` on the defaults as written
+    // (`validation.go:965-970`, F-320 audit2 R6-2..R6-5): on a create and on
+    // every version of an API update, never on a stored definition.
+    if admission.validates_defaults() {
+        if let Some(s) = &schema {
+            let mut checks = crate::meta_coerce::CrdDefaultChecks { cel: cel.as_ref() };
+            let budget = i64::try_from(crate::cel::RUNTIME_COST_BUDGET).unwrap_or(i64::MAX);
+            errs.append(s.validate_defaults(
+                &schema_path,
+                require_pruned_defaults,
+                &mut checks,
+                budget,
+            ));
+        }
+    }
+    // Upstream serves a pruned deep copy of every default
+    // (`customresource_handler.go:667-684`, `PruneDefaults`, F-320 audit2
+    // R5-2); the CRD's own bytes are never rewritten.
+    let schema = schema.and_then(|mut s| {
+        match s.prune_defaults(&mut crate::meta_coerce::coerce_object_meta) {
+            Ok(_changed) => Some(s),
+            Err(e) => {
+                errs.push(schema_field_error(&schema_path, &e));
+                None
+            }
+        }
+    });
     let dynschema = match rk_ssa::smd::DynSchema::for_custom_resource(&raw) {
         Ok(d) => Some(d),
         Err(e) => {
@@ -600,12 +687,95 @@ fn condition_true(crd: &CustomResourceDefinition, t: &str) -> bool {
         .any(|c| c.type_ == t && c.status == "True")
 }
 
-/// Compiles a (previously validated) CRD.
+/// Upstream `requirePrunedDefaults(old)` inverted: whether any version of
+/// the stored `old` object has a default [`CompiledSchema::prune_defaults`]
+/// would change (`schemaHasUnprunedDefaults`,
+/// `apis/apiextensions/validation/validation.go:1781-1813`). Only a version
+/// that passes upstream's `ValidateStructural` counts (F-320 audit2 R6-6):
+/// it is compiled with [`SchemaAdmission::Strict`] (structural rules only;
+/// compilation never validates defaults), independently of the Stored-mode
+/// compatibility that keeps a legacy rc16 schema serving. Any other version,
+/// a legacy nonstructural one included, counts as none, as upstream ignores
+/// its error.
+#[must_use]
+pub fn old_has_unpruned_defaults(old: &CustomResourceDefinition) -> bool {
+    old.spec
+        .versions
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .any(|v| {
+            let Some(props) = v
+                .schema
+                .as_ref()
+                .and_then(|s| s.open_api_v3_schema.as_deref())
+            else {
+                return false;
+            };
+            let mut decoded = props.clone();
+            crate::semantic::decode_values_like_go(&mut decoded);
+            let mut raw = Vec::with_capacity(1024);
+            if rk_wire::encode_json(&decoded, &mut raw).is_err() {
+                return false;
+            }
+            let Ok(p) = JsonSchemaProps::from_json(&raw) else {
+                return false;
+            };
+            let opts = CompileOptions {
+                admission: SchemaAdmission::Strict,
+                ..CompileOptions::default()
+            };
+            embedded_invariants_hold(&p, true)
+                && CompiledSchema::compile_with_options(&p, &opts).is_ok_and(|s| {
+                    s.has_unpruned_defaults(&mut crate::meta_coerce::coerce_object_meta)
+                })
+        })
+}
+
+/// The invariants of upstream `validateStructuralInvariants`
+/// (`pkg/apiserver/schema/validation.go:107-195`) that strict compilation
+/// does not check (F-320 audit2 R7-2), over every node outside value
+/// validation: at the root and on an embedded resource (`checkMetadata`,
+/// `:174`), a declared `kind` / `apiVersion` is a string and a declared
+/// `metadata` an object (`:177-188,198-200`); an embedded resource without
+/// preserve-unknown-fields declares properties (`:190-192`).
+fn embedded_invariants_hold(p: &JsonSchemaProps, root: bool) -> bool {
+    let embedded = p.x_kubernetes_embedded_resource;
+    if root || embedded {
+        let typed = |key: &str, want: &str| {
+            p.properties
+                .get(key)
+                .is_none_or(|s| s.schema_type.as_deref() == Some(want))
+        };
+        if !(typed("kind", "string")
+            && typed("apiVersion", "string")
+            && typed("metadata", "object"))
+        {
+            return false;
+        }
+    }
+    if embedded && p.x_kubernetes_preserve_unknown_fields != Some(true) && p.properties.is_empty() {
+        return false;
+    }
+    let extra = match p.additional_properties.as_ref() {
+        Some(rk_schema::AdditionalProperties::Schema(s)) => Some(s.as_ref()),
+        _ => None,
+    };
+    p.properties
+        .values()
+        .chain(p.items.as_deref())
+        .chain(extra)
+        .all(|c| embedded_invariants_hold(c, false))
+}
+
+/// Compiles a (previously validated or persisted) CRD with
+/// [`SchemaAdmission::Stored`], so a CRD an older release admitted keeps
+/// serving after an upgrade (load, refresh, watch, migration).
 ///
 /// # Errors
 ///
-/// The version-level errors of [`compile_version`] (a CRD stored by an older
-/// server that no longer compiles).
+/// The version-level errors of [`compile_version_as`] (a CRD stored by an
+/// older server that no longer compiles).
 pub fn compile_crd(crd: &CustomResourceDefinition) -> Result<CompiledCrd, ErrorList> {
     let mut errs = ErrorList::new();
     let mut versions = Vec::new();
@@ -618,7 +788,7 @@ pub fn compile_crd(crd: &CustomResourceDefinition) -> Result<CompiledCrd, ErrorL
         .iter()
         .enumerate()
     {
-        if let Some(cv) = compile_version(v, &vp.index(i), &mut errs) {
+        if let Some(cv) = compile_version_as(v, &vp.index(i), &mut errs, SchemaAdmission::Stored) {
             versions.push(Arc::new(cv));
         }
     }
@@ -658,6 +828,7 @@ pub fn compile_crd(crd: &CustomResourceDefinition) -> Result<CompiledCrd, ErrorL
             crate::conversion::converter_of(&crd.metadata.name, &c.strategy, c.webhook.as_deref())
                 .map(Arc::new)
         }),
+        input_digest: spec_digest(&crd.spec),
     })
 }
 
@@ -777,5 +948,172 @@ mod tests {
         assert!(v.schema.scale_paths().is_some());
         assert_eq!(v.openapi_json()["type"], "object");
         assert!(!v.openapi_bytes().is_empty());
+    }
+
+    /// F-320 audit2 R5-1: a `number` default above `2^63` reaches the
+    /// compiled defaults and the published OpenAPI as the binary64 Go
+    /// decodes (`strconv.ParseFloat`, round half to even), bit for bit, in
+    /// both admission modes. The oracle is `str::parse::<f64>`, which is
+    /// correctly rounded, never `serde_json`.
+    #[test]
+    fn f320_r6_number_defaults_keep_their_exact_binary64() {
+        for (raw, bits) in [
+            ("9223372036854806528", 0x43e0_0000_0000_000f_u64),
+            ("9223372036854804480", 0x43e0_0000_0000_000e),
+            ("9223372036854808576", 0x43e0_0000_0000_0010),
+            ("9223372036854807552", 0x43e0_0000_0000_0010),
+            ("9223372036854805504", 0x43e0_0000_0000_000e),
+            ("9.223372036854807e18", 0x43e0_0000_0000_000f),
+        ] {
+            assert_eq!(raw.parse::<f64>().unwrap().to_bits(), bits, "oracle {raw}");
+            let json = format!(
+                r#"{{"name":"v1","served":true,"storage":true,"schema":{{"openAPIV3Schema":{{"type":"object","properties":{{"spec":{{"type":"object","properties":{{"p":{{"type":"number","default":{raw}}}}}}}}}}}}}}}"#
+            );
+            let mut w = Vec::new();
+            let v: CustomResourceDefinitionVersion =
+                rk_wire::decode_json(json.as_bytes(), &rk_wire::DecodeOptions::default(), &mut w)
+                    .unwrap();
+            for admission in [SchemaAdmission::Strict, SchemaAdmission::Stored] {
+                let mut errs = ErrorList::new();
+                let cv = compile_version_as(&v, &FieldPath::new("v"), &mut errs, admission)
+                    .unwrap_or_else(|| panic!("{raw}: {errs:?}"));
+                let published = cv
+                    .openapi_json()
+                    .pointer("/properties/spec/properties/p/default")
+                    .and_then(Value::as_f64)
+                    .unwrap();
+                assert_eq!(published.to_bits(), bits, "openapi {raw} {admission:?}");
+                let mut doc = rk_dyndoc::DynDoc::parse_str(r#"{"spec":{}}"#).unwrap();
+                cv.schema.apply_defaults(&mut doc).unwrap();
+                let defaulted = doc
+                    .get_path("spec.p")
+                    .and_then(rk_dyndoc::ValueRef::as_f64)
+                    .unwrap();
+                assert_eq!(defaulted.to_bits(), bits, "default {raw} {admission:?}");
+            }
+        }
+    }
+
+    /// F-320 audit2 R5-2: stored defaults are served pruned in their own
+    /// surrounding object (upstream `PruneDefaults`), embedded-resource
+    /// metadata coerced, without touching the version's own JSON.
+    #[test]
+    fn f320_r6_stored_defaults_are_pruned_like_upstream() {
+        let props = r#"{
+            "p": {"type": "object", "properties": {"kept": {"type": "string"}},
+                  "default": {"kept": "yes", "extra": "unexpected"}},
+            "l": {"type": "array", "items": {"type": "object", "properties": {"a": {"type": "string"}}},
+                  "default": [{"a": "1", "b": "2"}]},
+            "m": {"type": "object", "additionalProperties": {"type": "object",
+                  "properties": {"x": {"type": "integer", "default": 7}}},
+                  "default": {"k": {"y": 1}}},
+            "e": {"type": "object", "x-kubernetes-embedded-resource": true,
+                  "properties": {"s": {"type": "string"}},
+                  "default": {"apiVersion": "v1", "kind": "K", "s": "v", "z": 1,
+                              "metadata": {"name": "n", "bogus": 1, "labels": {"a": 1}}}}
+        }"#;
+        let json = format!(
+            r#"{{"name":"v1","served":true,"storage":true,"schema":{{"openAPIV3Schema":{{"type":"object","properties":{{"spec":{{"type":"object","properties":{props}}}}}}}}}}}"#
+        );
+        let mut w = Vec::new();
+        let v: CustomResourceDefinitionVersion =
+            rk_wire::decode_json(json.as_bytes(), &rk_wire::DecodeOptions::default(), &mut w)
+                .unwrap();
+        let mut errs = ErrorList::new();
+        let cv = compile_version_as(&v, &FieldPath::new("v"), &mut errs, SchemaAdmission::Stored)
+            .unwrap_or_else(|| panic!("{errs:?}"));
+        let mut doc = rk_dyndoc::DynDoc::parse_str(r#"{"spec":{}}"#).unwrap();
+        cv.schema.apply_defaults(&mut doc).unwrap();
+        assert_eq!(
+            doc.get_path("spec").map(|s| {
+                let mut d = rk_dyndoc::DynDoc::null();
+                let id = d.clone_subtree_from(&doc, s.node_id()).unwrap();
+                d.set_at_path("", id).unwrap();
+                d.to_canonical_json()
+            }),
+            Some(
+                r#"{"e":{"apiVersion":"v1","kind":"K","metadata":{"name":"n"},"s":"v"},"l":[{"a":"1"}],"m":{"k":{"x":7}},"p":{"kept":"yes"}}"#
+                    .to_owned()
+            )
+        );
+        // The published schema keeps the stored default as written.
+        assert_eq!(
+            cv.openapi_json()
+                .pointer("/properties/spec/properties/p/default/extra")
+                .and_then(Value::as_str),
+            Some("unexpected")
+        );
+        // Admission still refuses an unpruned default.
+        let mut errs = ErrorList::new();
+        assert!(
+            compile_version_as(&v, &FieldPath::new("v"), &mut errs, SchemaAdmission::Strict)
+                .is_none()
+        );
+    }
+
+    fn spec_version(props: &str) -> CustomResourceDefinitionVersion {
+        let json = format!(
+            r#"{{"name":"v1","served":true,"storage":true,"schema":{{"openAPIV3Schema":{{"type":"object","properties":{{"spec":{{"type":"object","properties":{props}}}}}}}}}}}"#
+        );
+        let mut w = Vec::new();
+        rk_wire::decode_json(json.as_bytes(), &rk_wire::DecodeOptions::default(), &mut w).unwrap()
+    }
+
+    fn defaulted_spec(cv: &CompiledVersion) -> String {
+        let mut doc = rk_dyndoc::DynDoc::parse_str(r#"{"spec":{}}"#).unwrap();
+        cv.schema.apply_defaults(&mut doc).unwrap();
+        let s = doc.get_path("spec").unwrap();
+        let mut d = rk_dyndoc::DynDoc::null();
+        let id = d.clone_subtree_from(&doc, s.node_id()).unwrap();
+        d.set_at_path("", id).unwrap();
+        d.to_canonical_json()
+    }
+
+    /// F-320 audit2 R6-1: stored defaults are pruned by upstream's
+    /// algorithm (`pruning/algorithm.go`): the items of a preserving array
+    /// are visited in skip mode (undeclared keys stay), and a boolean
+    /// `additionalProperties` keeps its keys while their nested objects are
+    /// pruned against a nil schema. A create keeps the preserved array's
+    /// default, which pruning does not change.
+    #[test]
+    fn f320_r7_stored_defaults_prune_preserved_items_and_boolean_maps() {
+        let l = r#""l": {"type": "array", "x-kubernetes-preserve-unknown-fields": true,
+                  "items": {"type": "object", "properties": {"a": {"type": "string"}}},
+                  "default": [{"a": "1", "b": "2"}]}"#;
+        let m = r#""m": {"type": "object", "additionalProperties": true,
+                  "default": {"k": {"extra": 1}}}"#;
+        let v = spec_version(&format!("{{{l}, {m}}}"));
+        let mut errs = ErrorList::new();
+        let cv = compile_version_as(&v, &FieldPath::new("v"), &mut errs, SchemaAdmission::Stored)
+            .unwrap_or_else(|| panic!("{errs:?}"));
+        assert_eq!(
+            defaulted_spec(&cv),
+            r#"{"l":[{"a":"1","b":"2"}],"m":{"k":{}}}"#
+        );
+        let alone = spec_version(&format!("{{{l}}}"));
+        let mut errs = ErrorList::new();
+        let cv = compile_version_as(
+            &alone,
+            &FieldPath::new("v"),
+            &mut errs,
+            SchemaAdmission::Strict,
+        );
+        assert!(errs.is_empty(), "a create admits it: {errs:?}");
+        assert_eq!(
+            cv.map(|cv| defaulted_spec(&cv)).as_deref(),
+            Some(r#"{"l":[{"a":"1","b":"2"}]}"#)
+        );
+        // m's default has a field pruning removes: a create refuses it.
+        let mut errs = ErrorList::new();
+        let refused = spec_version(&format!("{{{m}}}"));
+        assert!(
+            compile_version_as(
+                &refused,
+                &FieldPath::new("v"),
+                &mut errs,
+                SchemaAdmission::Strict
+            )
+            .is_none()
+        );
     }
 }

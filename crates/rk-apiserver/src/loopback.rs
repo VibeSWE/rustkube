@@ -69,6 +69,7 @@ impl<S: KvStore> LoopbackClient<S> {
     /// Protobuf loopback client over `pipeline`.
     #[must_use]
     pub fn new(pipeline: Arc<ApiPipeline<S>>) -> Self {
+        pipeline.bind_self();
         Self {
             pipeline,
             format: ContentFormat::Protobuf,
@@ -116,8 +117,10 @@ impl<S: KvStore> LoopbackClient<S> {
     /// cache, hooks, RBAC sync) with an overridden [`crate::Authorizer`].
     #[must_use]
     pub fn with_authorizer_override(&self, authz: impl crate::auth::Authorizer + 'static) -> Self {
+        let pipeline = Arc::new(self.pipeline.with_authorizer_override(authz));
+        pipeline.bind_self();
         Self {
-            pipeline: Arc::new(self.pipeline.with_authorizer_override(authz)),
+            pipeline,
             format: self.format,
             bookmark_interval_ms: self.bookmark_interval_ms,
         }
