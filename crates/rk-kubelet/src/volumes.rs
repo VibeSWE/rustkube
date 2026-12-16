@@ -6668,8 +6668,10 @@ fn open_existing_volume_root(
     use rk_mount::rustix::fs::{CWD, Mode, OFlags, openat};
     use rk_mount::rustix::io::Errno;
     if let Some(path) = host_path {
-        return match openat(CWD, path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()) {
-            Ok(fd) => Ok(Some((PathBuf::from(path), VolumeHandle::new(fd)))),
+        // Restart recovery must pin the same root as initial setup.
+        let path = mgr.host_path_for(path);
+        return match openat(CWD, &path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()) {
+            Ok(fd) => Ok(Some((path, VolumeHandle::new(fd)))),
             Err(Errno::NOENT) => Ok(None),
             Err(e) => Err(err(
                 ErrorKind::Volume,
@@ -8483,6 +8485,38 @@ mod shutdown_release_tests {
 #[cfg(test)]
 mod legacy_kubelet_path_tests {
     use super::*;
+
+    #[test]
+    fn existing_volume_root_reopens_the_translated_kubelet_directory() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = HostVolumeManager::new(tmp.path(), false);
+        let logical = "/var/lib/kubelet/plugins/volume-restart-test";
+        let actual = tmp.path().join("csi/plugins/volume-restart-test");
+        assert!(
+            mgr.existing_volume_root("uid", "source", Some(logical))
+                .unwrap()
+                .is_none()
+        );
+        assert!(!actual.exists());
+        std::fs::create_dir_all(&actual).unwrap();
+        let original = std::fs::metadata(&actual).unwrap();
+        let (path, handle) = mgr
+            .existing_volume_root("uid", "source", Some(logical))
+            .unwrap()
+            .expect("reopen the mapped volume after a restart");
+        assert_eq!(path, actual);
+        std::fs::rename(&actual, tmp.path().join("old")).unwrap();
+        std::fs::create_dir(&actual).unwrap();
+        let pin = rk_mount::rustix::fs::fstat(&handle).unwrap();
+        assert_eq!(pin.st_ino, original.ino());
+        assert_ne!(pin.st_ino, std::fs::metadata(&actual).unwrap().ino());
+        let (direct, _) = mgr
+            .existing_volume_root("uid", "source", actual.to_str())
+            .unwrap()
+            .expect("already physical paths retain their location");
+        assert_eq!(direct, actual);
+    }
 
     #[test]
     fn legacy_kubelet_host_paths_map_to_the_data_dir_layout() {
