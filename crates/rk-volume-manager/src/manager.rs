@@ -178,7 +178,8 @@ enum HoldKind {
     /// A `pods/` directory that could not be enumerated (or a pod CSI
     /// volume directory whose `vol_data.json` could not be read): held
     /// until a re-scan of it (by the hold re-scanner or before an unstage)
-    /// completes without an I/O error; that re-scan loads and
+    /// completes without an I/O error or a missing journal under an
+    /// unattributed live mount. That re-scan loads and
     /// adopts the journals it was hiding, and only then does the hold
     /// degrade to a [`HoldKind::Mount`] hold. An empty mount table alone
     /// never clears it.
@@ -4371,12 +4372,14 @@ fn apply_hold_rescan<B: VolumeBackend>(
     // Still-unreadable children of a re-scanned hold: the hold narrows down
     // to them (its readable siblings' journals are adopted right away).
     let mut narrowed: Vec<PathBuf> = Vec::new();
+    let mut mounted_gaps = Vec::new();
     let mut touched: Vec<UniqueVolumeName> = Vec::new();
     let mut removed_orphan = false;
     let mut rescanned_any = false;
     for (dir, r) in rescans {
         rescanned_any |= !r.report.volumes.is_empty();
         touched.extend(adopt_rescanned(&mut st, &r.asw, &r.report.volumes));
+        mounted_gaps.extend(r.mounted_gaps);
         let mut resolved = true;
         for bad in &r.report.unreadable_dirs {
             reason.get_or_insert_with(|| {
@@ -4427,6 +4430,15 @@ fn apply_hold_rescan<B: VolumeBackend>(
         epoch,
         &mut reason,
     );
+    // A repair can span several passes. Keep re-reading only the
+    // unaccounted mounted children, even after their parent is readable.
+    // A mount-only hold would never see a restored journal.
+    narrowed.extend(mounted_gaps.into_iter().filter(|dir| {
+        mounts
+            .mounts_under(dir)
+            .into_iter()
+            .any(|m| !attributed.contains(m))
+    }));
     for bad in narrowed {
         st.holds.insert(bad, HoldKind::Unreadable);
     }
@@ -4799,7 +4811,11 @@ fn recheck_pending_orphans<B: VolumeBackend>(
             // held as an unattributed mount (back to a pending orphan once
             // the mount is gone, see `update_holds`).
             reason.get_or_insert_with(|| unattributed_reason(m));
-            st.holds.entry(dir.clone()).or_insert(HoldKind::Mount);
+            if r.mounted_gaps.is_empty() && r.report.unreadable_dirs.is_empty() {
+                st.holds.entry(dir.clone()).or_insert(HoldKind::Mount);
+            } else {
+                st.holds.insert(dir.clone(), HoldKind::Unreadable);
+            }
             false
         } else if let Some(owner) = csi_dir_owner(st, pod, name) {
             // (a) A publication took ownership of the directory: its own
@@ -6773,6 +6789,7 @@ impl<B: VolumeBackend> VolumeManager<B> {
                 asw,
                 mut report,
                 orphans,
+                ..
             },
             globals,
         ) = blocking(move || {

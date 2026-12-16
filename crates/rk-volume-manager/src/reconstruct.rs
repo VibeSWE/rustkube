@@ -206,6 +206,7 @@ struct Ctx<'a> {
     /// Re-scan only: unmounted, journal-less pod CSI volume directories
     /// (see [`Rescan::orphans`]).
     orphans: Vec<(PodUid, String)>,
+    mounted_gaps: Vec<PathBuf>,
     globals: Vec<(String, String)>,
     /// Recovered identities by `(driver, handle)`.
     volumes: BTreeMap<(String, String), RecoveredVolume>,
@@ -703,10 +704,15 @@ impl Ctx<'_> {
             // Mounted (at `<dir>`, its target or any path beneath it) without
             // a (readable) journal: left untouched, reported as leaked and
             // held by `find_leaks` (a re-scan's hold sees the same mount).
-            Ok(None) if mounted_any => self.report.errors.push(format!(
-                "{}: unattributed live mount without a journal",
-                dir.display()
-            )),
+            Ok(None) if mounted_any => {
+                self.report.errors.push(format!(
+                    "{}: unattributed live mount without a journal",
+                    dir.display()
+                ));
+                if self.rescan {
+                    self.mounted_gaps.push(dir);
+                }
+            }
             // A runtime re-scan may race a publish that has just created the
             // directory but not yet its journal: the caller decides under
             // the state lock (see [`Rescan::orphans`]).
@@ -917,6 +923,10 @@ pub(crate) struct Rescan {
     /// state lock, only while no publication of that pod at that directory
     /// is desired or in flight.
     pub(crate) orphans: Vec<(PodUid, String)>,
+    /// A mounted CSI directory with no journal on this pass. A hold
+    /// scanner may be observing a repair between removal and replacement.
+    /// Unlike a corrupt record, absence does not end a prior read retry.
+    pub(crate) mounted_gaps: Vec<PathBuf>,
 }
 
 /// Re-scans the previously unreadable `pods/` side directory `dir` (`pods/`,
@@ -946,6 +956,7 @@ pub(crate) fn rescan_pod_tree(
         accounted: BTreeSet::new(),
         rescan: true,
         orphans: Vec::new(),
+        mounted_gaps: Vec::new(),
         globals: Vec::new(),
         volumes: BTreeMap::new(),
         conflicting_volumes: BTreeSet::new(),
@@ -998,6 +1009,7 @@ pub(crate) fn rescan_pod_tree(
         asw: ctx.asw,
         report: ctx.report,
         orphans: ctx.orphans,
+        mounted_gaps: ctx.mounted_gaps,
     }
 }
 
@@ -1017,6 +1029,7 @@ pub(crate) fn reconstruct(
         accounted: BTreeSet::new(),
         rescan,
         orphans: Vec::new(),
+        mounted_gaps: Vec::new(),
         globals: Vec::new(),
         volumes: BTreeMap::new(),
         conflicting_volumes: BTreeSet::new(),
@@ -1035,6 +1048,7 @@ pub(crate) fn reconstruct(
             asw: ctx.asw,
             report: ctx.report,
             orphans: ctx.orphans,
+            mounted_gaps: ctx.mounted_gaps,
         },
         ctx.globals,
     )

@@ -12781,3 +12781,62 @@ async fn refresh_mgr_19fc_02_shared_key_stage_and_verify_ignore_held_sibling_sta
     wait_volume_gone(&mgr, &key).await;
     assert_eq!(drv.call_count(NODE_UNSTAGE_VOLUME), 1);
 }
+
+/// Repairing an unreadable journal can span several scans. Losing the
+/// filename for a pass must neither authorize teardown nor end re-reading
+/// while the original publication is still mounted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restored_journal_is_adopted_after_a_mounted_gap_between_scans() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let hooked = HookedMounts::default();
+    let d = driver("gap.csi", true, &hooked.inner);
+    let backend = in_process(&[&d]);
+    let o = uid("owner");
+    {
+        let mgr = manager(&root, backend.clone(), &hooked.inner);
+        mgr.add_pod(&pod("owner").with_volume("v", pv(d.name(), "h")))
+            .unwrap();
+        mgr.wait_for_pod_volumes_mounted(&o, T).await.unwrap();
+    }
+
+    let paths = canonical_paths(&root);
+    let dir = paths.pod_volume_dir(&o, VolumePlugin::Csi, "pv-h");
+    let target = paths.csi_publish_target(&o, "pv-h");
+    let stash = tmp.path().join("saved");
+    make_journal_unreadable(&dir, &stash);
+    let mgr = VolumeManager::new(config(&root), backend, Arc::new(hooked.clone())).unwrap();
+    let report = mgr.reconstruct().await.unwrap();
+    assert_eq!(report.unreadable_dirs, vec![dir.clone()]);
+    assert!(report.unresolved_mounts.contains(&target));
+
+    // With population still pending and no desired mounts, the only
+    // mount-table reader is the serialized hold scanner. Wait for a
+    // second snapshot after the gap so the first pass has committed.
+    let journal = dir.join("vol_data.json");
+    std::fs::remove_dir(&journal).unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    hooked.arm(1, move || tx.send(()).unwrap());
+    tokio::time::timeout(T, rx).await.unwrap().unwrap();
+    assert!(mgr.unresolved_mounts().contains(&dir));
+    assert!(!mgr.is_pod_unmounted(&o));
+    assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 0);
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 0);
+    std::fs::rename(stash, journal).unwrap();
+    wait_until("adoption of the restored journal", || {
+        mgr.unresolved_mounts().is_empty()
+    })
+    .await;
+    assert!(
+        mgr.take_rescanned_volumes()
+            .iter()
+            .any(|v| v.volume_handle == "h")
+    );
+    assert_eq!(d.call_count(NODE_PUBLISH_VOLUME), 1);
+    mgr.mark_desired_state_populated();
+    assert!(mgr.wait_for_pod_volumes_torn_down(&o, T).await);
+    wait_volume_gone(&mgr, &UniqueVolumeName::csi(d.name(), "h")).await;
+    assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 1);
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 1);
+    assert!(hooked.inner.0.mount_points().is_empty());
+}
