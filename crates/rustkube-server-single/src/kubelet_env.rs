@@ -425,6 +425,10 @@ impl VolumeManager for NodeVolumeManager {
         dispatch_vol!(self, v => v.csi_published(pod_uid, volume_name, volume))
     }
 
+    fn csi_publication_intact(&self, pod_uid: &str, volume_name: &str, volume: &CsiVolume) -> bool {
+        dispatch_vol!(self, v => v.csi_publication_intact(pod_uid, volume_name, volume))
+    }
+
     fn refresh_csi(&self, pod_uid: &str, plans: &[VolumePlan]) -> Result<()> {
         dispatch_vol!(self, v => v.refresh_csi(pod_uid, plans))
     }

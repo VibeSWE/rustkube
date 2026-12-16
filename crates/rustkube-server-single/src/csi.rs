@@ -2035,6 +2035,14 @@ impl CsiVolumeHost for NodeCsi {
         )
     }
 
+    fn publication_intact(&self, pod_uid: &str, volume_name: &str, volume: &CsiVolume) -> bool {
+        // has_publication includes recovered targets. Only a verified live
+        // root may bypass setup. pin_published also queues repair on loss.
+        self.has_publication(pod_uid, volume_name, volume)
+            && PodUid::new(pod_uid)
+                .is_ok_and(|uid| self.manager.pin_published(&uid, volume_name).is_ok())
+    }
+
     fn refresh(&self, pod_uid: &str, volumes: &[(&str, &CsiVolume)]) -> Result<(), Error> {
         let uid = PodUid::new(pod_uid).map_err(|e| vol_err("pod uid", e))?;
         self.ensure_reconstructed()?;

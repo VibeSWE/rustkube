@@ -407,6 +407,11 @@ pub trait CsiVolumeHost: Send + Sync + 'static {
     fn has_publication(&self, _pod_uid: &str, _volume_name: &str, _volume: &CsiVolume) -> bool {
         false
     }
+    /// Whether setup can be skipped for this specific binding. A host that
+    /// tracks target roots must also verify the current root is still live.
+    fn publication_intact(&self, pod_uid: &str, volume_name: &str, volume: &CsiVolume) -> bool {
+        self.has_publication(pod_uid, volume_name, volume)
+    }
     /// Refreshes the EXISTING publications of `volumes` of `pod_uid` only
     /// (rc17 audit2 RC16FC-06-D): their next operations (a recovered
     /// publication's republish, `requiresRepublish`) run with current
@@ -714,6 +719,11 @@ pub trait VolumeManager: Send + Sync + 'static {
     /// [`CsiVolumeHost::has_publication`]; `false` without a CSI host.
     fn csi_published(&self, _pod_uid: &str, _volume_name: &str, _volume: &CsiVolume) -> bool {
         false
+    }
+    /// [`CsiVolumeHost::publication_intact`] for a possible setup skip.
+    /// A previous publication can still protect its binding when this is false.
+    fn csi_publication_intact(&self, pod_uid: &str, volume_name: &str, volume: &CsiVolume) -> bool {
+        self.csi_published(pod_uid, volume_name, volume)
     }
     /// [`CsiVolumeHost::refresh`] of the CSI plans in `plans` (existing
     /// publications only; nothing else of the pod changes). A no-op without
@@ -6131,6 +6141,12 @@ impl VolumeManager for HostVolumeManager {
         self.csi
             .as_ref()
             .is_some_and(|CsiHost(host)| host.has_publication(pod_uid, volume_name, volume))
+    }
+
+    fn csi_publication_intact(&self, pod_uid: &str, volume_name: &str, volume: &CsiVolume) -> bool {
+        self.csi
+            .as_ref()
+            .is_some_and(|CsiHost(host)| host.publication_intact(pod_uid, volume_name, volume))
     }
 
     fn refresh_csi(&self, pod_uid: &str, plans: &[VolumePlan]) -> Result<()> {

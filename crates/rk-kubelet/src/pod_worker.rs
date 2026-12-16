@@ -1429,6 +1429,8 @@ impl<E: KubeletEnv> Worker<E> {
             self.api_pod = pod;
             self.reproject();
             if ephemeral_appended {
+                // A newly used volume can have no projection revisions yet.
+                self.st.volume_refresh_stamp = None;
                 self.st.sources_stale = true;
             }
         }
@@ -2905,11 +2907,12 @@ impl<E: KubeletEnv> Worker<E> {
                     .current_volume_refresh_stamp()
                     .is_some_and(|cur| self.st.volume_refresh_stamp.as_ref() == Some(&cur));
             // Projection revisions do not cover CSIDriver.spec.requiresRepublish.
-            let check_drivers = self
-                .st
-                .sources
-                .as_ref()
-                .is_some_and(|prev| !prev.claims.is_empty() || !prev.inline_csi.is_empty());
+            let check_drivers = self.st.sources.as_ref().is_some_and(|prev| {
+                prev.claims
+                    .values()
+                    .any(|claim| matches!(claim, crate::volumes::ClaimSource::Csi(_)))
+                    || !prev.inline_csi.is_empty()
+            });
             if !unchanged || check_drivers {
                 let res = Box::pin(self.refresh_volumes(unchanged)).await;
                 let done = Instant::now();
@@ -3018,6 +3021,7 @@ impl<E: KubeletEnv> Worker<E> {
                     && prev.token_lifetimes == pending.token_lifetimes
                     && prev.tokens == pending.tokens
             })
+            && self.csi_targets_intact(&pending).await
         {
             // The live driver policy still permits reuse. Keep the published
             // sources and avoid setting up all the pod's volumes again.
@@ -3081,6 +3085,30 @@ impl<E: KubeletEnv> Worker<E> {
                 Err(e)
             }
         }
+    }
+
+    /// A pinned path still guards the original binding after the driver loses
+    /// its target. Only live, verified publications can skip the next setup.
+    async fn csi_targets_intact(&self, pending: &VolumeSources) -> bool {
+        let Some(mounted) = &self.st.volumes else {
+            return false;
+        };
+        let Ok(plans) = plan_resolved_csi_volumes(&self.pod, pending, &self.facts()) else {
+            return false;
+        };
+        if plans.is_empty() || plans.iter().any(|p| !mounted.paths.contains_key(&p.name)) {
+            return false;
+        }
+        let vols = Arc::clone(&self.sh.deps.volumes);
+        let uid = self.uid.clone();
+        tokio::task::spawn_blocking(move || {
+            plans.iter().all(|p| match &p.kind {
+                VolumeKind::Csi(v) => vols.csi_publication_intact(&uid, &p.name, v),
+                _ => false,
+            })
+        })
+        .await
+        .unwrap_or(false)
     }
 
     /// The full plan and setup of a running pod's volumes from `pending`.

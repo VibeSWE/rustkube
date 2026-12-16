@@ -4879,6 +4879,11 @@ impl FakeVolumes {
         *lock(&self.fail_list_pods) = n;
     }
 
+    /// Simulate the loss of a CSI publication without dropping the worker's handles.
+    pub fn lose_csi_publication(&self, pod_uid: &str, volume_name: &str) {
+        assert!(lock(&self.csi_published).remove(&(pod_uid.to_owned(), volume_name.to_owned())));
+    }
+
     /// The CSI plans of every [`VolumeManager::refresh_csi`] of `pod_uid`
     /// so far, in order.
     #[must_use]

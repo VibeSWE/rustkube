@@ -4350,6 +4350,119 @@ async fn a_running_worker_rechecks_the_driver_despite_an_unchanged_projection_st
     h.kubelet.shutdown().await;
 }
 
+/// A host directory has no CSI policy to recheck. Cached projection ticks
+/// alone must never turn a healthy local binding into a pending one.
+#[tokio::test(start_paused = true)]
+async fn unchanged_worker_skips_local_claim_reads_between_source_changes() {
+    let h = Harness::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    bound_csi_claim_with(&h, "local-data", None, "unused", "local", |pv| {
+        into_local_pv(pv, dir.path());
+        pv.spec.node_affinity = required_hostname(crate::harness::NODE);
+    });
+    let uid = h
+        .create_pod(&claim_pod("local-only", "local-data", false))
+        .metadata
+        .uid;
+    wait_until("local running", Duration::from_secs(60), || {
+        h.pod("local-only")
+            .is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    let reads = || {
+        (
+            h.api.count(FakeVerb::Get, "persistentvolumeclaims"),
+            h.api.count(FakeVerb::Get, "persistentvolumes"),
+        )
+    };
+    let before = reads();
+    assert!(before.0 > 0 && before.1 > 0);
+    let setups = h.vols.setup_count(&uid);
+    h.api.inject_fault(
+        FakeVerb::Get,
+        "persistentvolumeclaims",
+        rk_client_api::ClientError::transport("an unchanged local claim must not be fetched"),
+    );
+    tokio::time::sleep(3 * h.config.volume_refresh_interval).await;
+    assert_eq!(
+        reads(),
+        before,
+        "the local directory needs no driver lookup"
+    );
+    assert_eq!(
+        h.api.faults_taken(FakeVerb::Get, "persistentvolumeclaims"),
+        0
+    );
+    assert_eq!(h.vols.setup_count(&uid), setups);
+    assert!(
+        h.pod("local-only")
+            .is_some_and(|p| p.status.phase == "Running")
+    );
+    h.kubelet.shutdown().await;
+}
+
+/// The worker still owns the original pin when the host loses this target.
+/// A normal periodic tick must repair the publication, then go idle again.
+#[tokio::test(start_paused = true)]
+async fn unchanged_worker_repairs_a_missing_static_publication() {
+    let h = Harness::start().await;
+    let driver = "static.csi.example.com";
+    h.api
+        .create(&rk_api_storage::CSIDriver {
+            metadata: rk_api_meta::ObjectMeta {
+                name: driver.to_owned(),
+                ..rk_api_meta::ObjectMeta::default()
+            },
+            spec: rk_api_storage::CSIDriverSpec {
+                attach_required: Some(false),
+                requires_republish: Some(false),
+                ..rk_api_storage::CSIDriverSpec::default()
+            },
+            ..rk_api_storage::CSIDriver::default()
+        })
+        .unwrap();
+    bound_csi_claim(&h, "stable-data", None, driver, "unchanged");
+    let uid = h
+        .create_pod(&claim_pod("static-csi", "stable-data", false))
+        .metadata
+        .uid;
+    wait_until("static CSI running", Duration::from_secs(60), || {
+        h.pod("static-csi")
+            .is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    let setups = || h.vols.setup_count(&uid);
+    let starts = h.ops_matching("start ").len();
+    let before = setups();
+    let interval = h.config.volume_refresh_interval;
+    tokio::time::sleep(2 * interval).await;
+    assert_eq!(setups(), before);
+    h.vols.lose_csi_publication(&uid, "data");
+    wait_until("host lost a static publication", 3 * interval, || {
+        setups() > before
+    })
+    .await;
+    let plan = h
+        .vols
+        .plans(&uid)
+        .unwrap()
+        .into_iter()
+        .find(|p| p.name == "data")
+        .unwrap();
+    let rk_kubelet::volumes::VolumeKind::Csi(volume) = plan.kind else {
+        panic!("expected the original CSI volume")
+    };
+    assert_eq!(
+        (volume.driver.as_str(), volume.volume_handle.as_str()),
+        (driver, "unchanged")
+    );
+    assert!(h.vols.csi_published(&uid, "data", &volume));
+    tokio::time::sleep(2 * interval).await;
+    assert_eq!(setups(), before + 1, "one repair should suffice");
+    assert_eq!(h.ops_matching("start ").len(), starts);
+    h.kubelet.shutdown().await;
+}
+
 fn required_hostname(host: &str) -> Option<Box<v1::VolumeNodeAffinity>> {
     Some(Box::new(v1::VolumeNodeAffinity {
         required: Some(Box::new(v1::NodeSelector {
