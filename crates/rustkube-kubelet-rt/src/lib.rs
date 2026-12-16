@@ -2347,6 +2347,7 @@ fn container_spec_inner(cfg: &ContainerConfig, open_mounts: bool) -> Result<Cont
         unmasked_proc_mount: s.unmasked_proc_mount,
         apparmor_profile,
         devices: device_specs(cfg)?,
+        stop_signal: rustkube_rt::api::canonical_stop_signal(cfg.stop_signal).map(i32::from),
     })
 }
 

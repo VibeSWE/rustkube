@@ -1058,6 +1058,7 @@ fn container(uid: &str, name: &str, log_root: &Path) -> ContainerConfig {
         tty: false,
         pid_target: None,
         pod_namespaces: Some(PodNamespaceModes::default()),
+        stop_signal: None,
     }
 }
 

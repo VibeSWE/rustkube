@@ -10668,23 +10668,36 @@ mod tests {
                 }
             }
         }
-        for p in [P::HostToContainer, P::Bidirectional] {
-            check_mount_propagation(p, true, all, false, false).unwrap();
-            check_mount_propagation(p, true, Some(u64::MAX), false, false).unwrap();
-            for (privileged, caps, ro, userns, why) in [
-                // Every capability without the explicit flag is not privileged.
-                (false, all, false, false, "privileged"),
-                (false, Some(u64::MAX), false, false, "privileged"),
-                (true, None, false, false, "privileged"),
-                (true, Some(0), false, false, "privileged"),
-                (true, some, false, false, "privileged"),
-                (true, all, true, false, "read-only"),
-                (true, all, false, true, "hostUsers: false"),
-            ] {
-                let e = check_mount_propagation(p, privileged, caps, ro, userns).unwrap_err();
-                assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
-                assert!(e.to_string().contains(why), "{p:?}: {e}");
+        // HostToContainer: permitted non-privileged and read-only, refused in userns.
+        for privileged in [false, true] {
+            for caps in [None, Some(0), some, all] {
+                for ro in [false, true] {
+                    check_mount_propagation(P::HostToContainer, privileged, caps, ro, false)
+                        .unwrap();
+                }
             }
+        }
+        let e = check_mount_propagation(P::HostToContainer, true, all, false, true).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        assert!(e.to_string().contains("hostUsers: false"), "{e}");
+
+        // Bidirectional: requires privileged + all caps + writable + host userns.
+        check_mount_propagation(P::Bidirectional, true, all, false, false).unwrap();
+        check_mount_propagation(P::Bidirectional, true, Some(u64::MAX), false, false).unwrap();
+        for (privileged, caps, ro, userns, why) in [
+            // Every capability without the explicit flag is not privileged.
+            (false, all, false, false, "privileged"),
+            (false, Some(u64::MAX), false, false, "privileged"),
+            (true, None, false, false, "privileged"),
+            (true, Some(0), false, false, "privileged"),
+            (true, some, false, false, "privileged"),
+            (true, all, true, false, "read-only"),
+            (true, all, false, true, "hostUsers: false"),
+        ] {
+            let e = check_mount_propagation(P::Bidirectional, privileged, caps, ro, userns)
+                .unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+            assert!(e.to_string().contains(why), "Bidirectional: {e}");
         }
         let dir = scratch("authz");
         let mut spec = LaunchSpec {
@@ -10726,18 +10739,17 @@ mod tests {
     /// without `privileged: true`. `None` (`rprivate`) stays allowed for every
     /// container.
     #[test]
-    fn launcher_refuses_non_privileged_host_to_container_for_any_volume_type() {
+    fn launcher_allows_non_privileged_host_to_container_for_any_volume_type_outside_userns() {
         use rk_mount::MountPropagation as P;
         let all = Some(PRIVILEGED_CAPS);
-        let some = Some(PRIVILEGED_CAPS & !(1 << 21));
         let dir = scratch("any-vol-h2c-authz");
         // Covers: CSI/emptyDir (!host_path && !source_fd), hostPath, passed-fd.
         for (host_path, source_fd) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut spec = LaunchSpec {
-                caps: all,
+                caps: Some(0),
                 privileged: false,
                 mounts: vec![LaunchMount {
-                    read_only: false,
+                    read_only: true,
                     host_path,
                     source_fd,
                     propagation: P::HostToContainer,
@@ -10745,14 +10757,19 @@ mod tests {
                 }],
                 ..LaunchSpec::default()
             };
+            check_launch_propagation(&spec).unwrap();
+
+            // `hostUsers: false` still refuses `HostToContainer`.
+            spec.userns = Some(crate::api::UserNsMapping {
+                host_start: 1 << 16,
+                length: 1 << 16,
+            });
             let e = check_launch_propagation(&spec).unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
-            assert!(e.to_string().contains("privileged"), "{e}");
+            assert!(e.to_string().contains("hostUsers: false"), "{e}");
 
+            spec.userns = None;
             spec.privileged = true;
-            spec.caps = some;
-            assert!(check_launch_propagation(&spec).is_err());
-
             spec.caps = all;
             check_launch_propagation(&spec).unwrap();
 

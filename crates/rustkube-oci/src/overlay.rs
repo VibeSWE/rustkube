@@ -7,10 +7,12 @@
 //! this crate remains `#![forbid(unsafe_code)]`.
 
 use std::ffi::CString;
+use std::os::fd::AsFd as _;
 use std::path::{Path, PathBuf};
 
+use rustix::io::Errno;
 pub use rustix::mount::MountFlags;
-use rustix::mount::UnmountFlags;
+use rustix::mount::{FsMountFlags, FsOpenFlags, MountAttrFlags, MoveMountFlags, UnmountFlags};
 
 use crate::error::{Error, Result};
 use crate::store::PulledImage;
@@ -202,8 +204,126 @@ pub fn mount_overlayfs(
     )
 }
 
+fn mount_flags_to_attr(flags: MountFlags) -> MountAttrFlags {
+    let mut attr = MountAttrFlags::empty();
+    if flags.contains(MountFlags::RDONLY) {
+        attr |= MountAttrFlags::MOUNT_ATTR_RDONLY;
+    }
+    if flags.contains(MountFlags::NOSUID) {
+        attr |= MountAttrFlags::MOUNT_ATTR_NOSUID;
+    }
+    if flags.contains(MountFlags::NODEV) {
+        attr |= MountAttrFlags::MOUNT_ATTR_NODEV;
+    }
+    if flags.contains(MountFlags::NOEXEC) {
+        attr |= MountAttrFlags::MOUNT_ATTR_NOEXEC;
+    }
+    if flags.contains(MountFlags::NOATIME) {
+        attr |= MountAttrFlags::MOUNT_ATTR_NOATIME;
+    }
+    if flags.contains(MountFlags::RELATIME) {
+        attr |= MountAttrFlags::MOUNT_ATTR_RELATIME;
+    }
+    if flags.contains(MountFlags::STRICTATIME) {
+        attr |= MountAttrFlags::MOUNT_ATTR_STRICTATIME;
+    }
+    if flags.contains(MountFlags::NODIRATIME) {
+        attr |= MountAttrFlags::MOUNT_ATTR_NODIRATIME;
+    }
+    attr
+}
+
+/// Attempts to mount overlayfs via the modern Linux `fsopen`/`fsconfig`
+/// `lowerdir+` mount API (Linux 6.8+), avoiding the 4096-byte page limit of
+/// legacy `mount(2)` data strings for deep multi-layer images.
+///
+/// Returns `Ok(true)` when mounted, `Ok(false)` when the kernel does not
+/// support `fsopen`/`lowerdir+` (`ENOSYS`, `EINVAL`, `EOPNOTSUPP`) so the
+/// caller should fall back to legacy `mount(2)`, or `Err` on a real error.
+fn try_mount_overlayfs_new_api(
+    lower_dirs: &[&str],
+    upper: &str,
+    work: &str,
+    abs_merged: &Path,
+    mount_flags: MountFlags,
+) -> Result<bool> {
+    let fs = match rustix::mount::fsopen("overlay", FsOpenFlags::FSOPEN_CLOEXEC) {
+        Ok(fd) => fd,
+        Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => return Ok(false),
+        Err(errno) => {
+            return Err(Error::overlay(
+                format!("mount overlayfs at `{}`", abs_merged.display()),
+                format!("fsopen(overlay) failed: {errno}"),
+            ));
+        }
+    };
+    for lower in lower_dirs {
+        match rustix::mount::fsconfig_set_string(&fs, "lowerdir+", *lower) {
+            Ok(()) => {}
+            Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => return Ok(false),
+            Err(errno) => {
+                return Err(Error::overlay(
+                    format!("mount overlayfs at `{}`", abs_merged.display()),
+                    format!("fsconfig(lowerdir+) failed: {errno}"),
+                ));
+            }
+        }
+    }
+    for (key, val) in [("upperdir", upper), ("workdir", work)] {
+        match rustix::mount::fsconfig_set_string(&fs, key, val) {
+            Ok(()) => {}
+            Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => return Ok(false),
+            Err(errno) => {
+                return Err(Error::overlay(
+                    format!("mount overlayfs at `{}`", abs_merged.display()),
+                    format!("fsconfig({key}) failed: {errno}"),
+                ));
+            }
+        }
+    }
+    match rustix::mount::fsconfig_create(&fs) {
+        Ok(()) => {}
+        Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => return Ok(false),
+        Err(errno) => {
+            return Err(Error::overlay(
+                format!("mount overlayfs at `{}`", abs_merged.display()),
+                format!("fsconfig_create(overlay) failed: {errno}"),
+            ));
+        }
+    }
+    let mnt = rustix::mount::fsmount(
+        &fs,
+        FsMountFlags::FSMOUNT_CLOEXEC,
+        mount_flags_to_attr(mount_flags),
+    )
+    .map_err(|errno| {
+        Error::overlay(
+            format!("mount overlayfs at `{}`", abs_merged.display()),
+            format!("fsmount(overlay) failed: {errno}"),
+        )
+    })?;
+    rustix::mount::move_mount(
+        mnt.as_fd(),
+        "",
+        rustix::fs::CWD,
+        abs_merged,
+        MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH,
+    )
+    .map_err(|errno| {
+        Error::overlay(
+            format!("mount overlayfs at `{}`", abs_merged.display()),
+            format!("move_mount(overlay) failed: {errno}"),
+        )
+    })?;
+    Ok(true)
+}
+
 /// Mounts a writable Linux `overlayfs` rootfs at `merged_dir` with explicit
 /// [`OverlayMountOptions`] (e.g. `MountFlags::NOSUID | MountFlags::NODEV`).
+///
+/// Prefers the modern Linux `fsopen`/`fsconfig` `lowerdir+` mount API (avoiding
+/// the 4096-byte legacy `mount(2)` option-page limit on deep multi-layer
+/// images) and falls back to legacy `mount(2)` on older kernels.
 ///
 /// Resolves `merged_dir` to its canonical absolute path before mounting and
 /// stores that absolute path in [`MountedRootfs`] so `Drop` / `unmount` works
@@ -215,9 +335,18 @@ pub fn mount_overlayfs_with_options(
     merged_dir: &Path,
     mount_options: OverlayMountOptions,
 ) -> Result<MountedRootfs> {
-    let options = build_overlay_options(lower_dirs, Some(upper_dir), Some(work_dir))?;
-    let options_cstr = CString::new(options)
-        .map_err(|err| Error::overlay("encode overlayfs options", err.to_string()))?;
+    if lower_dirs.is_empty() {
+        return Err(Error::overlay(
+            "build overlay options",
+            "at least one lowerdir is required",
+        ));
+    }
+    let mut validated_lowers = Vec::with_capacity(lower_dirs.len());
+    for dir in lower_dirs {
+        validated_lowers.push(validate_overlay_path(dir)?);
+    }
+    let validated_upper = validate_overlay_path(upper_dir)?;
+    let validated_work = validate_overlay_path(work_dir)?;
 
     for dir in lower_dirs {
         if !dir.is_dir() {
@@ -253,19 +382,30 @@ pub fn mount_overlayfs_with_options(
         )
     })?;
 
-    rustix::mount::mount(
-        "overlay",
+    if !try_mount_overlayfs_new_api(
+        &validated_lowers,
+        validated_upper,
+        validated_work,
         &abs_merged,
-        "overlay",
         mount_options.mount_flags,
-        Some(options_cstr.as_c_str()),
-    )
-    .map_err(|errno| {
-        Error::overlay(
-            format!("mount overlayfs at `{}`", abs_merged.display()),
-            format!("mount(2) failed: {errno}"),
+    )? {
+        let options = build_overlay_options(lower_dirs, Some(upper_dir), Some(work_dir))?;
+        let options_cstr = CString::new(options)
+            .map_err(|err| Error::overlay("encode overlayfs options", err.to_string()))?;
+        rustix::mount::mount(
+            "overlay",
+            &abs_merged,
+            "overlay",
+            mount_options.mount_flags,
+            Some(options_cstr.as_c_str()),
         )
-    })?;
+        .map_err(|errno| {
+            Error::overlay(
+                format!("mount overlayfs at `{}`", abs_merged.display()),
+                format!("mount(2) failed: {errno}"),
+            )
+        })?;
+    }
 
     Ok(MountedRootfs {
         merged_dir: abs_merged,

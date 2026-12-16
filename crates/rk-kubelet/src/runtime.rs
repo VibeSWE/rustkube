@@ -1733,6 +1733,8 @@ pub struct ImageRef {
     pub working_dir: String,
     /// Image config `User` (`uid`, `uid:gid`, `user`, `user:group`; empty = root).
     pub user: String,
+    /// Image config `StopSignal` parsed as a Linux signal number (e.g. `SIGQUIT` = 3).
+    pub stop_signal: Option<i32>,
     /// Read-only lower layers (topmost first) for the rootfs.
     pub layers: Vec<PathBuf>,
     /// Credential provenance (who may reuse the local copy).
@@ -1978,6 +1980,8 @@ pub struct ContainerConfig {
     /// The owning Pod's requested namespace modes. `None` = unknown: a
     /// runtime that must verify the sandbox's modes refuses the container.
     pub pod_namespaces: Option<PodNamespaceModes>,
+    /// Graceful stop signal (`lifecycle.stopSignal` > OCI image `StopSignal` > `SIGTERM`).
+    pub stop_signal: Option<i32>,
 }
 
 /// `ExecSync` result.

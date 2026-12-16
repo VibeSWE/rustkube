@@ -381,6 +381,9 @@ pub struct ContainerSpec {
     /// (after the mount fds, in this order); rt resolves
     /// [`DeviceSpec::kind`] / `major` / `minor` from that fd alone.
     pub devices: Vec<DeviceSpec>,
+    /// Optional non-default graceful stop signal (`1..=64`, excluding default
+    /// `SIGTERM = 15`). Carried via [`STOP_SIGNAL_WIRE_TAG`].
+    pub stop_signal: Option<i32>,
 }
 
 /// F-300: one device node a device plugin allocated to a container
@@ -1192,6 +1195,21 @@ pub const APPARMOR_WIRE_TAG: u8 = 0xC6;
 /// the tag instead of starting the container without its devices. Follows
 /// [`APPARMOR_WIRE_TAG`] and precedes [`PRIVILEGED_WIRE_TAG`].
 pub const DEVICES_WIRE_TAG: u8 = 0xC7;
+/// Optional trailing extension tag for [`ContainerSpec::stop_signal`]
+/// (payload: `u8` Linux signal number `1..=64`, excluding default `15 = SIGTERM`).
+/// Absent = default `SIGTERM`, so every released layout is unchanged.
+/// Follows [`UNMASKED_PROC_MOUNT_WIRE_TAG`].
+pub const STOP_SIGNAL_WIRE_TAG: u8 = 0xC8;
+
+/// Returns the canonical non-default stop signal (`1..=64`, excluding `15 = SIGTERM`).
+#[must_use]
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub const fn canonical_stop_signal(sig: Option<i32>) -> Option<u8> {
+    match sig {
+        Some(s) if s >= 1 && s <= 64 && s != 15 => Some(s as u8),
+        _ => None,
+    }
+}
 
 fn stdio_flags_of(s: &ContainerSpec) -> u8 {
     let mut flags = 0u8;
@@ -1224,6 +1242,7 @@ pub fn has_container_ext_tags(s: &ContainerSpec) -> bool {
         || s.unmasked_proc_mount
         || s.apparmor_profile.is_some()
         || !s.devices.is_empty()
+        || canonical_stop_signal(s.stop_signal).is_some()
 }
 
 /// The optional extension tags of `s` (`cpu_shares`, `seccomp_profile`,
@@ -1292,6 +1311,10 @@ fn enc_ext_tags(
         w.u8(UNMASKED_PROC_MOUNT_WIRE_TAG);
         w.u8(1);
     }
+    if let Some(sig) = canonical_stop_signal(s.stop_signal) {
+        w.u8(STOP_SIGNAL_WIRE_TAG);
+        w.u8(sig);
+    }
 }
 
 fn enc_devices(w: &mut Writer<'_>, devices: &[DeviceSpec]) {
@@ -1348,6 +1371,7 @@ pub fn dec_container_ext_tags(r: &mut Reader<'_>) -> Result<(u64, SeccompProfile
         || t.unmasked_proc_mount
         || t.apparmor_profile.is_some()
         || !t.devices.is_empty()
+        || t.stop_signal.is_some()
     {
         return Err(DecodeError("security ext tag in a legacy tail"));
     }
@@ -1372,6 +1396,8 @@ pub struct ExtTags {
     pub apparmor_profile: Option<String>,
     /// [`DEVICES_WIRE_TAG`].
     pub devices: Vec<DeviceSpec>,
+    /// [`STOP_SIGNAL_WIRE_TAG`].
+    pub stop_signal: Option<i32>,
 }
 
 /// Decodes the optional extension tags of a [`MOUNTS_WIRE_V1`] /
@@ -1392,12 +1418,23 @@ fn dec_ext_tags(r: &mut Reader<'_>, allow_stdio: bool) -> Result<ExtTags, Decode
     let mut unmasked_proc_mount = false;
     let mut apparmor: Option<String> = None;
     let mut devices: Vec<DeviceSpec> = Vec::new();
+    let mut stop_signal: Option<i32> = None;
     let mut saw_shares = false;
     let mut saw_seccomp = false;
     let mut saw_stdio = false;
     while r.remaining() > 0 {
         match r.u8()? {
-            // Always the last tag; payload exactly `1` (canonical).
+            // Always the last tag; payload `1..=64` excluding default `15 = SIGTERM`.
+            STOP_SIGNAL_WIRE_TAG if stop_signal.is_none() => {
+                let sig = i32::from(r.u8()?);
+                if !(1..=64).contains(&sig) || sig == 15 {
+                    return Err(DecodeError("stop_signal ext"));
+                }
+                stop_signal = Some(sig);
+            }
+            _ if stop_signal.is_some() => {
+                return Err(DecodeError("container ext tag after stop_signal"));
+            }
             UNMASKED_PROC_MOUNT_WIRE_TAG if !unmasked_proc_mount => {
                 if r.u8()? != 1 {
                     return Err(DecodeError("unmasked_proc_mount ext"));
@@ -1459,6 +1496,7 @@ fn dec_ext_tags(r: &mut Reader<'_>, allow_stdio: bool) -> Result<ExtTags, Decode
         unmasked_proc_mount,
         apparmor_profile: apparmor,
         devices,
+        stop_signal,
     })
 }
 
@@ -1585,6 +1623,8 @@ pub struct SpecTail {
     pub apparmor_profile: Option<String>,
     /// [`ContainerSpec::devices`] ([`DEVICES_WIRE_TAG`]).
     pub devices: Vec<DeviceSpec>,
+    /// [`ContainerSpec::stop_signal`] ([`STOP_SIGNAL_WIRE_TAG`]).
+    pub stop_signal: Option<i32>,
 }
 
 /// Encodes the trailing mounts + optional `pid_target` + optional `cpu_shares`
@@ -2323,6 +2363,7 @@ pub fn dec_container_spec(r: &mut Reader<'_>) -> Result<ContainerSpec, DecodeErr
     spec.unmasked_proc_mount = tail.unmasked_proc_mount;
     spec.apparmor_profile = tail.apparmor_profile;
     spec.devices = tail.devices;
+    spec.stop_signal = tail.stop_signal;
     Ok(spec)
 }
 
@@ -2358,6 +2399,7 @@ pub fn dec_spec_tail(tail: &[u8]) -> Result<SpecTail, DecodeError> {
                     unmasked_proc_mount: t.unmasked_proc_mount,
                     apparmor_profile: t.apparmor_profile,
                     devices: t.devices,
+                    stop_signal: t.stop_signal,
                     ..SpecTail::default()
                 })
             });
@@ -2408,6 +2450,7 @@ pub fn dec_spec_tail_v2(r: &mut Reader<'_>) -> Result<SpecTail, DecodeError> {
         unmasked_proc_mount: t.unmasked_proc_mount,
         apparmor_profile: t.apparmor_profile,
         devices: t.devices,
+        stop_signal: t.stop_signal,
     })
 }
 
@@ -2438,6 +2481,7 @@ pub fn dec_container_ext_spec(r: &mut Reader<'_>) -> Result<SpecTail, DecodeErro
         unmasked_proc_mount: t.unmasked_proc_mount,
         apparmor_profile: t.apparmor_profile,
         devices: t.devices,
+        stop_signal: t.stop_signal,
     })
 }
 
@@ -2586,6 +2630,7 @@ pub fn dec_container_spec_base(r: &mut Reader<'_>) -> Result<ContainerSpec, Deco
         unmasked_proc_mount: false,
         apparmor_profile: None,
         devices: Vec::new(),
+        stop_signal: None,
     })
 }
 
@@ -3048,6 +3093,7 @@ pub(crate) mod strategies {
                     unmasked_proc_mount: false,
                     apparmor_profile: None,
                     devices: Vec::new(),
+                    stop_signal: None,
                 },
             )
     }
@@ -3413,6 +3459,7 @@ pub(crate) mod pre_mount_fixtures {
             unmasked_proc_mount: false,
             apparmor_profile: None,
             devices: Vec::new(),
+            stop_signal: None,
         }
     }
 }
@@ -4801,7 +4848,7 @@ mod tests {
                 [head, &entry(b"/dev/x", 1, 3, 0)[..], rest].concat(),
                 [head, &entry(b"/dev/x", 1, 0, 7)[..], rest].concat(),
                 // A tag number no rt knows (fail closed, never skipped).
-                [head, &[0xC8, 1][..], rest].concat(),
+                [head, &[0xC9, 1][..], rest].concat(),
             ] {
                 assert!(dec(&bad).is_err(), "{on:?}");
             }
@@ -4855,5 +4902,35 @@ mod tests {
         for bad in ["", " p", "p ", "p\n", "a\0b", "a\rb", "\t", long.as_str()] {
             assert!(!apparmor_profile_name_ok(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn stop_signal_wire_roundtrip_and_default_omission() {
+        let base = ContainerSpec {
+            id: ContainerId::new("ctr-1"),
+            pod_uid: PodUid::new("pod-1"),
+            name: "app".into(),
+            argv: vec!["/bin/true".into()],
+            ..ContainerSpec::default()
+        };
+        let mut base_bytes = Vec::new();
+        enc_container_spec(&mut Writer::new(&mut base_bytes), &base);
+
+        // Default SIGTERM (15) omits STOP_SIGNAL_WIRE_TAG for wire compatibility.
+        let mut term_spec = base.clone();
+        term_spec.stop_signal = Some(15);
+        let mut term_bytes = Vec::new();
+        enc_container_spec(&mut Writer::new(&mut term_bytes), &term_spec);
+        assert_eq!(term_bytes, base_bytes);
+
+        // Non-default stop signal (e.g. SIGQUIT = 3) round-trips cleanly.
+        let mut quit_spec = base;
+        quit_spec.unmasked_proc_mount = true;
+        quit_spec.stop_signal = Some(3);
+        let req = Frame::Request {
+            req_id: 11,
+            req: Request::CreateContainer(Box::new(quit_spec)),
+        };
+        assert_eq!(rt(&req), req);
     }
 }
