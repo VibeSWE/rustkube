@@ -55,7 +55,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  FORGE_VERSION: v0.2.1
+  FORGE_VERSION: v0.2.2
 
 jobs:
   benchmark:
