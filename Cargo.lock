@@ -2166,6 +2166,7 @@ dependencies = [
  "rk-device-plugin",
  "rk-event-record",
  "rk-informer",
+ "rk-metrics",
  "rk-mount",
  "rk-projected",
  "rk-volume-binding",
@@ -2808,10 +2809,12 @@ dependencies = [
 name = "rustkube-server-node-stream"
 version = "0.0.1"
 dependencies = [
+ "bytes",
  "rk-api-core",
  "rk-api-meta",
  "rk-kubelet",
  "rk-kubelet-streaming",
+ "rk-wire",
  "rustix 1.1.6",
  "rustkube-cri-client",
  "rustkube-kubelet-rt",

@@ -89,7 +89,8 @@ fn view(i: usize, c: C) -> ContainerView {
     v
 }
 
-/// Reference phase (see the module docs).
+/// Reference phase (see the module docs), including the always-on
+/// `ContainerRestartRules` semantics (`ContainerShouldRestart`).
 fn reference(policy: &str, prior: &str, cs: &[C], terminating: bool, failed: bool) -> &'static str {
     if failed {
         return "Failed";
@@ -99,41 +100,65 @@ fn reference(policy: &str, prior: &str, cs: &[C], terminating: bool, failed: boo
         "Failed" => return "Failed",
         _ => {}
     }
-    let running = |c: &C| match c {
-        C::Running => true,
-        C::Exited { pending, .. } => *pending && !terminating,
-        C::NotStarted => false,
+    let restartable = |code: i32| match policy {
+        "Never" => false,
+        "OnFailure" => code != 0,
+        _ => true,
     };
-    let waiting = cs.iter().any(|c| matches!(c, C::NotStarted));
-    let any_running = cs.iter().any(running);
-    // Upstream counts only `state.terminated` exit 0 as succeeded: a
-    // container waiting in back-off is stopped, never succeeded.
-    let all_zero = cs.iter().all(|c| {
-        matches!(
-            c,
+    let mut waiting = 0u32;
+    let mut running = 0u32;
+    let mut stopped = 0u32;
+    let mut stopped_not_restartable = 0u32;
+    let mut succeeded = 0u32;
+    for c in cs {
+        match c {
+            C::NotStarted => waiting += 1,
+            C::Running => running += 1,
             C::Exited {
-                code: 0,
-                backoff: false,
-                ..
+                code,
+                backoff,
+                pending,
+            } => {
+                if *pending && !terminating {
+                    running += 1;
+                } else if *backoff {
+                    // Waiting (CrashLoopBackOff) with lastState.terminated.
+                    stopped += 1;
+                    if !restartable(*code) {
+                        stopped_not_restartable += 1;
+                    }
+                } else {
+                    stopped += 1;
+                    if *code == 0 {
+                        succeeded += 1;
+                    }
+                    if !restartable(*code) {
+                        stopped_not_restartable += 1;
+                    }
+                }
             }
-        ) && !running(c)
-    });
-    let phase = if waiting {
+        }
+    }
+    let phase = if waiting > 0 {
         "Pending"
-    } else if any_running {
+    } else if running > 0 {
         "Running"
-    } else if cs.is_empty() {
-        "Pending"
-    } else if terminating {
-        if all_zero { "Succeeded" } else { "Failed" }
-    } else if policy == "Always" {
-        "Running"
-    } else if all_zero {
-        "Succeeded"
-    } else if policy == "Never" {
-        "Failed"
+    } else if stopped > 0 {
+        if terminating {
+            if stopped == succeeded {
+                "Succeeded"
+            } else {
+                "Failed"
+            }
+        } else if stopped != stopped_not_restartable {
+            "Running"
+        } else if stopped == succeeded {
+            "Succeeded"
+        } else {
+            "Failed"
+        }
     } else {
-        "Running"
+        "Pending"
     };
     if terminating && phase != "Succeeded" && phase != "Failed" {
         return "Failed";

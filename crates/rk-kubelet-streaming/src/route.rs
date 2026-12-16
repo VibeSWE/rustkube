@@ -30,8 +30,16 @@ pub enum Route {
     Attach(ContainerRef),
     /// `/portForward/{namespace}/{pod}[/{uid}]`.
     PortForward(PodRef),
+    /// `/metrics` (kubelet Prometheus metrics).
+    Metrics,
     /// `/metrics/resource`.
     MetricsResource,
+    /// `/pods` (PodList of pods bound to this kubelet).
+    Pods,
+    /// `/runningpods/` (running pods on this kubelet).
+    RunningPods,
+    /// `/logs/…` (kubelet host log listing).
+    Logs,
     /// `/stats/summary` (upstream `stats/v1alpha1` `Summary`; `GET` or `POST`).
     StatsSummary,
     /// `/healthz`.
@@ -80,9 +88,14 @@ impl Route {
             Self::Exec(_) | Self::Attach(_) | Self::PortForward(_) | Self::StatsSummary => {
                 AllowedMethods::GetOrPost
             }
-            Self::ContainerLogs(_) | Self::MetricsResource | Self::Healthz | Self::Configz => {
-                AllowedMethods::Get
-            }
+            Self::ContainerLogs(_)
+            | Self::Metrics
+            | Self::MetricsResource
+            | Self::Pods
+            | Self::RunningPods
+            | Self::Logs
+            | Self::Healthz
+            | Self::Configz => AllowedMethods::Get,
         }
     }
 
@@ -229,13 +242,23 @@ pub fn parse_route(path: &str) -> Result<Route, RouteError> {
     if let ["healthz", ""] = segs {
         return Ok(Route::Healthz);
     }
+    if segs == ["logs", ""] {
+        return Ok(Route::Logs);
+    }
+    if segs == ["runningpods", ""] {
+        return Ok(Route::RunningPods);
+    }
     if segs.iter().any(|s| s.is_empty() || *s == "." || *s == "..") {
         return Err(RouteError::invalid("empty or relative path segment"));
     }
     match *segs {
         ["healthz"] => Ok(Route::Healthz),
         ["configz"] => Ok(Route::Configz),
+        ["metrics"] => Ok(Route::Metrics),
         ["metrics", "resource"] => Ok(Route::MetricsResource),
+        ["pods"] => Ok(Route::Pods),
+        ["runningpods"] => Ok(Route::RunningPods),
+        ["logs", ..] => Ok(Route::Logs),
         ["stats", "summary"] => Ok(Route::StatsSummary),
         ["containerLogs", ns, pod, c] => container_ref(ns, pod, None, c).map(Route::ContainerLogs),
         ["exec", ns, pod, c] => container_ref(ns, pod, None, c).map(Route::Exec),
@@ -455,6 +478,10 @@ mod tests {
             parse_route("/metrics/resource").unwrap(),
             Route::MetricsResource
         );
+        assert_eq!(parse_route("/metrics").unwrap(), Route::Metrics);
+        assert_eq!(parse_route("/pods").unwrap(), Route::Pods);
+        assert_eq!(parse_route("/runningpods/").unwrap(), Route::RunningPods);
+        assert_eq!(parse_route("/logs/").unwrap(), Route::Logs);
         assert_eq!(parse_route("/healthz").unwrap(), Route::Healthz);
         assert_eq!(parse_route("/healthz/").unwrap(), Route::Healthz);
         for bad in [

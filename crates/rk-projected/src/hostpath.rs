@@ -131,10 +131,16 @@ fn mkdir_all(path: &str) -> Result<()> {
     Ok(())
 }
 
-/// Checks (and for `*OrCreate`, creates) `path` per `ty`, returning the
+/// Checks (and when missing, creates) `path` per `ty`, returning the
 /// validated inode pinned by an fd (`O_PATH`, or the `O_RDONLY` creation fd
 /// for a freshly created `FileOrCreate` file), ready for
 /// [`rk_mount::clone_tree`].
+///
+/// An untyped (`Unset`) missing source is created as a `0755` directory,
+/// matching the CRI runtime's `WithMounts` behavior (containerd
+/// `pkg/cri/opts/spec_linux_opts.go`: it `MkdirAll`s any missing host path
+/// before binding it) while the kubelet's hostPath plugin accepts `Unset`
+/// without existence checks.
 ///
 /// # Errors
 /// [`Error::HostPath`] on validation / type mismatch, [`Error::Mount`] on
@@ -149,7 +155,7 @@ pub fn prepare_host_path(path: &str, ty: HostPathType) -> Result<Resolved> {
     let pinned = match open_host(path, OFlags::PATH, Mode::empty()) {
         Ok(fd) => fd,
         Err(Errno::NOENT) => match ty {
-            HostPathType::DirectoryOrCreate => {
+            HostPathType::DirectoryOrCreate | HostPathType::Unset => {
                 mkdir_all(path)?;
                 open_host(path, OFlags::PATH, Mode::empty())
                     .map_err(Error::sys("openat2(hostPath)"))?

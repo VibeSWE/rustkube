@@ -1065,6 +1065,41 @@ impl StreamingBackend for NodeStreamingBackend {
                 .await
         })
     }
+
+    fn kubelet_pods(&self) -> BoxFuture<'static, Result<bytes::Bytes, BackendError>> {
+        Box::pin(core::future::ready(encode_pod_list(
+            self.pods.as_ref(),
+            false,
+        )))
+    }
+
+    fn kubelet_running_pods(&self) -> BoxFuture<'static, Result<bytes::Bytes, BackendError>> {
+        Box::pin(core::future::ready(encode_pod_list(
+            self.pods.as_ref(),
+            true,
+        )))
+    }
+}
+
+/// Encode the kubelet's desired pods (or only running pods) as a
+/// `v1.PodList` JSON document for kubelet `/pods` and `/runningpods/`.
+fn encode_pod_list(
+    lookup: Option<&KubeletPodLookup>,
+    running_only: bool,
+) -> Result<bytes::Bytes, BackendError> {
+    let mut items = lookup.map(KubeletPodLookup::pods).unwrap_or_default();
+    if running_only {
+        items.retain(|p| p.status.phase == "Running");
+    }
+    let list = v1::PodList {
+        type_meta: v1::PodList::type_meta(),
+        metadata: rk_api_meta::ListMeta::default(),
+        items: Some(items),
+    };
+    let mut out = Vec::new();
+    rk_wire::encode_json(&list, &mut out)
+        .map_err(|e| BackendError::internal(format!("encode kubelet PodList: {e}")))?;
+    Ok(bytes::Bytes::from(out))
 }
 
 /// Upstream `pkg/kubelet/kubelet_pods.go:1559` (`validateContainerLogStatus`):

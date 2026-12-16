@@ -97,6 +97,8 @@ pub mod names {
     /// Kubelet container runtime operation errors counter (`operation_type`).
     pub const KUBELET_RUNTIME_OPERATIONS_ERRORS_TOTAL: &str =
         "kubelet_runtime_operations_errors_total";
+    /// Cumulative number of container terminations (`container_type`, `exit_code`, `reason`).
+    pub const KUBELET_TERMINATED_CONTAINERS_TOTAL: &str = "kubelet_terminated_containers_total";
 
     /// Service proxy rule sync duration histogram in seconds.
     pub const KUBEPROXY_SYNC_PROXY_RULES_DURATION_SECONDS: &str =
@@ -2233,6 +2235,8 @@ pub struct KubeletMetrics {
     pub runtime_operations_total: LabeledTable<Counter, 1>,
     /// `kubelet_runtime_operations_errors_total{operation_type}`.
     pub runtime_operations_errors_total: LabeledTable<Counter, 1>,
+    /// `kubelet_terminated_containers_total{container_type, exit_code, reason}`.
+    pub terminated_containers_total: LabeledTable<Counter, 3>,
 }
 
 impl Default for KubeletMetrics {
@@ -2257,6 +2261,10 @@ impl KubeletMetrics {
             runtime_operations_errors_total: LabeledTable::new(
                 ["operation_type"],
                 DEFAULT_RUNTIME_OP_SERIES,
+            ),
+            terminated_containers_total: LabeledTable::new(
+                ["container_type", "exit_code", "reason"],
+                256,
             ),
         }
     }
@@ -2297,6 +2305,17 @@ impl KubeletMetrics {
         }
     }
 
+    /// Increments `kubelet_terminated_containers_total{container_type, exit_code, reason}`.
+    #[inline]
+    pub fn inc_terminated_container(&self, container_type: &str, exit_code: &str, reason: &str) {
+        if let Some(c) = self
+            .terminated_containers_total
+            .get_or_register([container_type, exit_code, reason], Counter::new)
+        {
+            c.inc();
+        }
+    }
+
     /// Resets resettable kubelet counters, histograms, and labeled gauges.
     /// Scalar `running_pods` is left untouched (upstream non-vec `metrics.Gauge`
     /// is not a `ResettableCollector`).
@@ -2307,14 +2326,17 @@ impl KubeletMetrics {
         self.runtime_operations_total.reset_with(Counter::reset);
         self.runtime_operations_errors_total
             .reset_with(Counter::reset);
+        self.terminated_containers_total.reset_with(Counter::reset);
     }
 
     fn dropped_count(&self) -> u64 {
         self.runtime_operations_total.dropped_count()
             + self.runtime_operations_errors_total.dropped_count()
+            + self.terminated_containers_total.dropped_count()
     }
 
-    fn encode<S: FlushSink>(&self, w: &mut MetricWriter<'_, S>) -> Result<(), S::Error> {
+    /// Encodes the kubelet metrics family into `w`.
+    pub fn encode<S: FlushSink>(&self, w: &mut MetricWriter<'_, S>) -> Result<(), S::Error> {
         if !self.pleg_relist_duration_seconds.is_empty() {
             w.write_header(
                 names::KUBELET_PLEG_RELIST_DURATION_SECONDS,
@@ -2390,6 +2412,25 @@ impl KubeletMetrics {
                 w.write_counter_sample(
                     names::KUBELET_RUNTIME_OPERATIONS_ERRORS_TOTAL,
                     &[("operation_type", vals[0].as_ref())],
+                    c.get(),
+                )?;
+            }
+        }
+
+        if !self.terminated_containers_total.is_empty() {
+            w.write_header(
+                names::KUBELET_TERMINATED_CONTAINERS_TOTAL,
+                "Cumulative number of container terminations.",
+                MetricType::Counter,
+            )?;
+            for (vals, c) in self.terminated_containers_total.iter() {
+                w.write_counter_sample(
+                    names::KUBELET_TERMINATED_CONTAINERS_TOTAL,
+                    &[
+                        ("container_type", vals[0].as_ref()),
+                        ("exit_code", vals[1].as_ref()),
+                        ("reason", vals[2].as_ref()),
+                    ],
                     c.get(),
                 )?;
             }
@@ -2724,6 +2765,17 @@ impl MetricsRegistry {
     #[must_use]
     pub fn kubelet(&self) -> &KubeletMetrics {
         self.kubelet.get_or_init(|| Box::new(KubeletMetrics::new()))
+    }
+
+    /// Encodes the kubelet metrics group (used by the kubelet `/metrics` endpoint).
+    ///
+    /// # Errors
+    /// Propagates the writer's error.
+    pub fn encode_kubelet<S: FlushSink>(
+        &self,
+        w: &mut MetricWriter<'_, S>,
+    ) -> Result<(), S::Error> {
+        self.kubelet().encode(w)
     }
 
     /// Accesses (lazily initializing) the service proxy metrics group.

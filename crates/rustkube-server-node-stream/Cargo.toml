@@ -13,10 +13,12 @@ default = []
 cri = ["dep:rustkube-cri-client"]
 
 [dependencies]
+bytes.workspace = true
 rk-api-core.workspace = true
 rk-api-meta.workspace = true
 rk-kubelet.workspace = true
 rk-kubelet-streaming.workspace = true
+rk-wire.workspace = true
 rustkube-cri-client = { workspace = true, optional = true }
 rustkube-kubelet-rt.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "net", "sync", "time", "io-util"] }

@@ -119,7 +119,7 @@ pub fn pull_backoff_key(pod_uid: &str, container: &str) -> String {
     format!("pull/{pod_uid}/{container}")
 }
 
-/// Container `restartPolicy` decision after an exit with `code`.
+/// Container `restartPolicy` decision after an exit with `code` (pod-level policy).
 #[must_use]
 pub fn should_restart(policy: &str, code: i32) -> bool {
     match policy {
@@ -127,6 +127,88 @@ pub fn should_restart(policy: &str, code: i32) -> bool {
         "OnFailure" => code != 0,
         _ => true,
     }
+}
+
+/// Upstream `podutil.FindMatchingContainerRestartRule`: the first rule whose
+/// `exitCodes` requirement matches `exit_code` (`In` / `NotIn`).
+#[must_use]
+pub fn find_matching_container_restart_rule(
+    container: &v1::Container,
+    exit_code: i32,
+) -> Option<&v1::ContainerRestartRule> {
+    container.restart_policy_rules.iter().find(|rule| {
+        let Some(exit_codes) = rule.exit_codes.as_deref() else {
+            return false;
+        };
+        let matched = exit_codes.values.contains(&exit_code);
+        match exit_codes.operator.as_str() {
+            "In" => matched,
+            "NotIn" => !matched,
+            _ => false,
+        }
+    })
+}
+
+/// Upstream `podutil.ContainerShouldRestart` (`ContainerRestartRules` on):
+/// container rules first, then the container-level restart policy, then the
+/// pod-level restart policy.
+#[must_use]
+pub fn container_should_restart(
+    container: &v1::Container,
+    pod: &v1::PodSpec,
+    exit_code: i32,
+) -> bool {
+    if let Some(policy) = container.restart_policy.as_deref() {
+        if let Some(rule) = find_matching_container_restart_rule(container, exit_code) {
+            if rule.action == "Restart" {
+                return true;
+            }
+            // `RestartAllContainers` falls back to the container policy when
+            // `RestartAllContainersOnContainerExits` is disabled (the default).
+        }
+        match policy {
+            "Always" => return true,
+            "OnFailure" => return exit_code != 0,
+            "Never" => return false,
+            _ => {}
+        }
+    }
+    should_restart(&pod.restart_policy, exit_code)
+}
+
+/// [`container_should_restart`] for the named app or init container of `pod`.
+#[must_use]
+pub fn pod_container_should_restart(pod: &v1::Pod, name: &str, exit_code: i32) -> bool {
+    match pod
+        .spec
+        .containers
+        .iter()
+        .flatten()
+        .chain(&pod.spec.init_containers)
+        .find(|c| c.name == name)
+    {
+        Some(container) => container_should_restart(container, &pod.spec, exit_code),
+        // Synthetic statuses (and statuses for a container already removed
+        // from the spec) fall back to the pod-level restart policy.
+        None => should_restart(&pod.spec.restart_policy, exit_code),
+    }
+}
+
+/// `true` when the container's effective restart policy allows restarts
+/// (used to decide whether a kubelet-initiated probe kill is restarted).
+#[must_use]
+pub fn container_restartable(container: &v1::Container, pod: &v1::PodSpec) -> bool {
+    if let Some(policy) = container.restart_policy.as_deref() {
+        if container
+            .restart_policy_rules
+            .iter()
+            .any(|r| r.action == "Restart")
+        {
+            return true;
+        }
+        return policy != "Never";
+    }
+    pod.restart_policy != "Never"
 }
 
 /// Effective `imagePullPolicy` (`""` → `Always` for `:latest` / untagged, else `IfNotPresent`).
@@ -672,6 +754,122 @@ pub fn parse_image_user(user: &str) -> ImageUser {
     }
 }
 
+/// Account data from the image's topmost `/etc/passwd` and `/etc/group`
+/// layers (OCI layers ordered topmost first).
+#[derive(Clone, Debug, Default)]
+struct ImageAccounts {
+    /// `(name, uid, gid)` entries of `/etc/passwd`.
+    passwd: Vec<(String, u32, u32)>,
+    /// `(name, gid, members)` entries of `/etc/group`.
+    groups: Vec<(String, u32, Vec<String>)>,
+}
+
+impl ImageAccounts {
+    fn from_layers(layers: &[std::path::PathBuf]) -> Self {
+        let parse_passwd = |text: &str| {
+            text.lines()
+                .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+                .filter_map(|line| {
+                    let mut it = line.split(':');
+                    let name = it.next()?.trim().to_owned();
+                    let _passwd = it.next()?;
+                    let uid: u32 = it.next()?.trim().parse().ok()?;
+                    let gid: u32 = it.next()?.trim().parse().ok()?;
+                    (!name.is_empty()).then_some((name, uid, gid))
+                })
+                .collect::<Vec<_>>()
+        };
+        let parse_group = |text: &str| {
+            text.lines()
+                .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+                .filter_map(|line| {
+                    let mut it = line.split(':');
+                    let name = it.next()?.trim().to_owned();
+                    let _passwd = it.next()?;
+                    let gid: u32 = it.next()?.trim().parse().ok()?;
+                    let members = it
+                        .next()
+                        .unwrap_or("")
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|m| !m.is_empty())
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>();
+                    (!name.is_empty()).then_some((name, gid, members))
+                })
+                .collect::<Vec<_>>()
+        };
+        Self {
+            passwd: read_image_layer_file(layers, "etc/passwd")
+                .as_deref()
+                .map(parse_passwd)
+                .unwrap_or_default(),
+            groups: read_image_layer_file(layers, "etc/group")
+                .as_deref()
+                .map(parse_group)
+                .unwrap_or_default(),
+        }
+    }
+
+    fn user_by_name(&self, name: &str) -> Option<&(String, u32, u32)> {
+        self.passwd.iter().find(|(n, _, _)| n == name)
+    }
+
+    fn user_by_uid(&self, uid: u32) -> Option<&(String, u32, u32)> {
+        self.passwd.iter().find(|(_, u, _)| *u == uid)
+    }
+
+    fn group_gid_by_name(&self, name: &str) -> Option<u32> {
+        self.groups
+            .iter()
+            .find(|(n, _, _)| n == name)
+            .map(|(_, g, _)| *g)
+    }
+
+    fn supplemental_groups_for(&self, username: &str) -> Vec<u32> {
+        let mut out = Vec::new();
+        for (_, gid, members) in &self.groups {
+            if members.iter().any(|m| m == username) && !out.contains(gid) {
+                out.push(*gid);
+            }
+        }
+        out
+    }
+}
+
+/// Reads a relative regular file from the topmost image layer containing it,
+/// honoring OCI whiteouts (`.wh.<name>` / `.wh..wh..opq`) in upper layers.
+/// Symlinks are never followed (`symlink_metadata`); missing/unreadable files
+/// yield `None`.
+fn read_image_layer_file(layers: &[std::path::PathBuf], rel: &str) -> Option<String> {
+    let (dir, base) = rel.rsplit_once('/').unwrap_or(("", rel));
+    for layer in layers {
+        let candidate = if dir.is_empty() {
+            layer.join(base)
+        } else {
+            layer.join(dir).join(base)
+        };
+        if let Ok(md) = std::fs::symlink_metadata(&candidate) {
+            if md.file_type().is_file() {
+                return std::fs::read_to_string(&candidate).ok();
+            }
+        }
+        let parent = if dir.is_empty() {
+            layer.clone()
+        } else {
+            layer.join(dir)
+        };
+        let whiteout = parent.join(format!(".wh.{base}"));
+        let opaque = parent.join(".wh..wh..opq");
+        if std::fs::symlink_metadata(&whiteout).is_ok()
+            || std::fs::symlink_metadata(&opaque).is_ok()
+        {
+            return None;
+        }
+    }
+    None
+}
+
 fn pod_ref(pod: &v1::Pod) -> String {
     let m = &pod.metadata;
     format!("{}_{}({})", m.name, m.namespace, m.uid)
@@ -746,6 +944,7 @@ pub fn verify_run_as_non_root(
 /// # Errors
 /// [`ErrorKind::Config`] (`CreateContainerConfigError`) for a
 /// `runAsNonRoot` violation or an unresolvable image user / group.
+#[allow(clippy::too_many_lines)]
 pub fn security_config(
     pod: &v1::Pod,
     c: &v1::Container,
@@ -757,6 +956,16 @@ pub fn security_config(
         .and_then(|s| s.run_as_user)
         .or_else(|| psc.and_then(|s| s.run_as_user));
     let img = parse_image_user(&image.user);
+    let accounts = ImageAccounts::from_layers(&image.layers);
+    // Resolve the effective numeric/name identity from the image account
+    // files (like container runtimes do): a named image USER resolves via
+    // `/etc/passwd`; an explicit `runAsUser` still maps to its passwd name
+    // for image supplemental-group membership.
+    let image_passwd = if img.name.is_empty() {
+        None
+    } else {
+        accounts.user_by_name(&img.name).cloned()
+    };
     verify_run_as_non_root(pod, c, run_as_user, &img)?;
     let uid = match run_as_user {
         Some(u) => u32::try_from(u).map_err(|_range| {
@@ -768,17 +977,29 @@ pub fn security_config(
         None => match img.uid {
             Some(u) => u,
             None if img.name == "root" => 0,
-            None => {
-                return Err(err(
-                    ErrorKind::Config,
-                    format!(
-                        "container {:?}: image user {:?} is not numeric and cannot be resolved; set securityContext.runAsUser",
-                        c.name, img.name
-                    ),
-                ));
-            }
+            None => match image_passwd.as_ref() {
+                Some((_, u, _)) => *u,
+                None => {
+                    return Err(err(
+                        ErrorKind::Config,
+                        format!(
+                            "container {:?}: image user {:?} is not numeric and cannot be resolved; set securityContext.runAsUser",
+                            c.name, img.name
+                        ),
+                    ));
+                }
+            },
         },
     };
+    let passwd_entry = accounts
+        .user_by_uid(uid)
+        .cloned()
+        .or_else(|| (uid == 0 && img.name == "root").then(|| ("root".to_owned(), 0, 0)));
+    let username = image_passwd
+        .as_ref()
+        .map(|(n, _, _)| n.clone())
+        .or_else(|| passwd_entry.as_ref().map(|(n, _, _)| n.clone()))
+        .unwrap_or_default();
     let run_as_group =
         id32(csc.and_then(|s| s.run_as_group)).or_else(|| id32(psc.and_then(|s| s.run_as_group)));
     let gid = match run_as_group {
@@ -787,35 +1008,55 @@ pub fn security_config(
             let img_gid = match (img.group.as_str(), img.gid) {
                 ("", _) => None,
                 (_, Some(g)) => Some(g),
-                // Every named group — `root` included — fails closed: the
-                // kubelet never resolves names against the image's
-                // `/etc/group` (an image may map `root` to any GID).
-                (group, None) => {
-                    return Err(err(
-                        ErrorKind::Config,
-                        format!(
-                            "container {:?}: image group {group:?} is not a valid numeric GID and cannot be resolved; set securityContext.runAsGroup",
-                            c.name
-                        ),
-                    ));
-                }
+                // A named group resolves via the image's `/etc/group`; one
+                // that is missing still fails closed (`img_gid.is_none()`
+                // below) rather than silently running with GID 0.
+                (group, None) => accounts.group_gid_by_name(group),
             };
+            if !img.group.is_empty() && img_gid.is_none() {
+                return Err(err(
+                    ErrorKind::Config,
+                    format!(
+                        "container {:?}: image group {:?} is not a valid numeric GID and cannot be resolved; set securityContext.runAsGroup",
+                        c.name, img.group
+                    ),
+                ));
+            }
             if run_as_user.is_none() {
-                img_gid.unwrap_or(0)
+                img_gid
+                    .or_else(|| passwd_entry.as_ref().map(|(_, _, gid)| *gid))
+                    .unwrap_or(0)
             } else {
-                0
+                // Explicit runAsUser without an image group: the image's
+                // passwd primary GID applies (e.g. uid 1000 -> gid 1000).
+                passwd_entry.as_ref().map_or(0, |(_, _, gid)| *gid)
             }
         }
     };
-    let mut groups: Vec<u32> = psc
+    let policy_strict = psc.and_then(|s| s.supplemental_groups_policy.as_deref()) == Some("Strict");
+    let mut groups: Vec<u32> = if policy_strict || username.is_empty() {
+        Vec::new()
+    } else {
+        accounts
+            .supplemental_groups_for(&username)
+            .into_iter()
+            .filter(|g| *g != gid)
+            .collect()
+    };
+    for g in psc
         .map(|s| {
             s.supplemental_groups
                 .iter()
                 .flatten()
                 .filter_map(|g| u32::try_from(*g).ok())
-                .collect()
+                .collect::<Vec<_>>()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+    {
+        if !groups.contains(&g) {
+            groups.push(g);
+        }
+    }
     if let Some(fsg) = id32(psc.and_then(|s| s.fs_group)) {
         if !groups.contains(&fsg) {
             groups.push(fsg);
@@ -1513,6 +1754,59 @@ mod tests {
         assert_eq!((s.uid, s.gid), (1001, 3000));
         let s = security_config(&pod, &c, &image_with_user("1001")).expect("ok");
         assert_eq!((s.uid, s.gid), (1001, 0));
+    }
+
+    #[test]
+    fn image_account_files_resolve_primary_gid_and_supplemental_groups() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let etc = dir.path().join("etc");
+        std::fs::create_dir_all(&etc).expect("etc");
+        std::fs::write(
+            etc.join("passwd"),
+            "root:x:0:0:root:/root:/bin/sh\nuser-defined-in-image:x:1000:1000::/home/u:/bin/sh\n",
+        )
+        .expect("passwd");
+        std::fs::write(
+            etc.join("group"),
+            "root:x:0:\ngroup-defined-in-image:x:50000:user-defined-in-image\n",
+        )
+        .expect("group");
+        let image = ImageRef {
+            layers: vec![dir.path().to_path_buf()],
+            ..ImageRef::default()
+        };
+        let mut pod = v1::Pod::default();
+        pod.spec.security_context = Some(Box::new(v1::PodSecurityContext {
+            run_as_user: Some(1000),
+            supplemental_groups: Some(vec![60000]),
+            ..v1::PodSecurityContext::default()
+        }));
+        let c = v1::Container {
+            name: "app".to_owned(),
+            ..v1::Container::default()
+        };
+        let s = security_config(&pod, &c, &image).expect("security config");
+        assert_eq!((s.uid, s.gid), (1000, 1000));
+        assert_eq!(s.groups, vec![50000, 60000]);
+
+        // Strict policy keeps only explicit supplemental groups.
+        pod.spec.security_context = Some(Box::new(v1::PodSecurityContext {
+            run_as_user: Some(1000),
+            supplemental_groups: Some(vec![60000]),
+            supplemental_groups_policy: Some("Strict".to_owned()),
+            ..v1::PodSecurityContext::default()
+        }));
+        let strict = security_config(&pod, &c, &image).expect("strict security config");
+        assert_eq!((strict.uid, strict.gid), (1000, 1000));
+        assert_eq!(strict.groups, vec![60000]);
+
+        // A named image USER resolves through passwd.
+        let mut named = image.clone();
+        named.user = "user-defined-in-image".to_owned();
+        let np = v1::Pod::default();
+        let resolved = security_config(&np, &c, &named).expect("named user");
+        assert_eq!((resolved.uid, resolved.gid), (1000, 1000));
+        assert_eq!(resolved.groups, vec![50000]);
     }
 
     #[test]
