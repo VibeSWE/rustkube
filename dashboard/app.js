@@ -29,7 +29,7 @@ function el(tag, props, ...children) {
     if (key === "class") node.className = value;
     else if (key === "text") node.textContent = value;
     else if (key === "href") {
-      if (typeof value === "string" && /^https?:\/\//.test(value)) node.href = value;
+      if (typeof value === "string" && (/^https?:\/\//.test(value) || /^[a-z0-9_-]+\/$/.test(value))) node.href = value;
     } else if (key in node) node[key] = value;
     else node.setAttribute(key, value);
   }
@@ -99,6 +99,8 @@ function workflowCard(w) {
     meta.append(
       el("a", { href: latest.html_url, text: `#${latest.run_number}` }),
       ` · ${latest.head_branch || "?"} @ ${shortSha(latest.head_sha)} · ${relative(latest.created_at)} · ${duration(latest)}`,
+      w.file === "bench-cargo-vs-forge.yml" ? " · " : null,
+      w.file === "bench-cargo-vs-forge.yml" ? el("a", { href: "bench/", text: "HTML report" }) : null,
     );
   } else if (w.error) {
     meta.textContent = w.error;
