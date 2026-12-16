@@ -27,24 +27,23 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Pinned Forge release (drop-in cargo wrapper for build/test); it is also part
+  # of the build-store cache key. See scripts/install-forge.sh.
+  FORGE_VERSION: v0.2.1
 
 jobs:
   # Tier 1 — PR gate. The budget includes both compilation and test execution.
   tier1-pr-gate:
     # Preserve required status check names, including the historical target.
-    name: Tier-1 PR Gate (< 90s) (${{ matrix.part }})
+    name: Tier-1 PR Gate (< 90s) (${{ matrix.part }}${{ matrix.part == 'test' && format('-{0}', matrix.shard) || '' }})
     runs-on: ubuntu-latest
-    # Keep the three largest suites off the shared test runner. A single
-    # Cargo job still lost the runner in 48932718094. Keep this matrix in
-    # sync with isolated_test_pkgs in scripts/ci-tier1.sh.
+    # PRs shard the test part across 4 runners; main/pushes keep one test job so
+    # the Forge store is saved once (cache-budget and R2 cost control). Harness
+    # runs apart from lint because the offline Python/shell suite is slower.
     strategy:
       fail-fast: false
       matrix:
-        part: [lint, harness, test-rest]
-        include:
-          - { part: test-rk-apiserver, isolated: true }
-          - { part: test-rk-dst, isolated: true }
-          - { part: test-rustkube-server-single, isolated: true }
+        include: ${{ github.event_name == 'pull_request' && fromJSON('[{"part":"lint","shard":"0"},{"part":"harness","shard":"0"},{"part":"test","shard":"0"},{"part":"test","shard":"1"},{"part":"test","shard":"2"},{"part":"test","shard":"3"}]') || fromJSON('[{"part":"lint","shard":"0"},{"part":"harness","shard":"0"},{"part":"test","shard":"0"}]') }}
     # A cold rust-cache build of the 80+ crate workspace takes >10 min on a hosted runner
     # (rustkube-server-single alone ~5 min); the in-script budget below still applies to warm runs.
     # Wave 5 outgrew 30 min, then 60 min: run 48430717416 was cancelled at the 60 min
@@ -59,7 +58,7 @@ jobs:
         if: matrix.part != 'harness'
         env:
           # The API server suite alone can peak above 30 GiB.
-          SWAP_SIZE: ${{ matrix.isolated && '40G' || '16G' }}
+          SWAP_SIZE: ${{ matrix.part == 'test' && '40G' || '16G' }}
         run: |
           # Bound every destructive command: a wedged runner must fail the step, not
           # consume the whole job timeout (PR #16 run 48430717416 sat here for 60 min).
@@ -85,9 +84,18 @@ jobs:
       - name: Install Rust toolchain
         if: matrix.part != 'harness'
         id: rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt, clippy
+
+      - name: Install Forge
+        if: matrix.part != 'harness'
+        run: |
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          FORGE_HOME="$HOME/.forge" ./scripts/install-forge.sh "$FORGE_VERSION" "$host"
+          echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
+          echo "FORGE_HOME=$HOME/.forge" >> "$GITHUB_ENV"
+          echo "FORGE_BACKEND=$HOME/.forge/backend/librustc_codegen_forge.so" >> "$GITHUB_ENV"
 
       # `scripts/ci-tier1.sh` auto-detects `clang` + `lld` via `configure_fast_linker`.
       - name: Install fast linker (clang + lld)
@@ -99,24 +107,18 @@ jobs:
             sudo apt-get install -y --no-install-recommends clang lld
           fi
 
-      # `scripts/ci-tier1.sh` auto-detects `cargo-nextest` for all `test-*`
-      # shards, running tests in parallel with bounded concurrency + scoped doctests.
-      - name: Install cargo-nextest
-        if: startsWith(matrix.part, 'test-')
-        uses: taiki-e/install-action@nextest
-
       - name: Cache lint dependencies
         if: matrix.part == 'lint'
         id: rust-cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: tier1-lld-${{ matrix.part }}
+          key: tier1-lld-${{ matrix.part }}-${{ matrix.shard }}
 
       # Dependency-only hits still rebuilt 54-158 workspace targets in
       # run 49110952916. Keep the integration binaries and fingerprints
       # together. Cargo invalidates changed inputs within a manifest key.
       - name: Cache Cargo registry and test builds
-        if: startsWith(matrix.part, 'test-')
+        if: matrix.part == 'test'
         id: test-cache
         uses: actions/cache@v4
         with:
@@ -126,13 +128,58 @@ jobs:
             ~/.cargo/git/db
             target/debug
             ${{ runner.temp }}/tier1-inputs
-          key: tier1-lld-${{ matrix.part }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock', '.cargo/config.toml') }}
+          key: tier1-lld-${{ matrix.part }}-${{ matrix.shard }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock', '.cargo/config.toml') }}
           restore-keys: |
+            tier1-lld-${{ matrix.part }}-${{ matrix.shard }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-
             tier1-lld-${{ matrix.part }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-
 
       - name: Restore timestamps of identical Cargo inputs
-        if: startsWith(matrix.part, 'test-')
+        if: matrix.part == 'test'
         run: python3 -IB scripts/ci-cargo-inputs.py "$RUNNER_TEMP/tier1-inputs"
+
+      - name: Restore the Forge store
+        if: matrix.part != 'harness'
+        id: forge-store
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.forge/store
+            ~/.forge/native-cache
+          key: forge-store-${{ env.FORGE_VERSION }}-${{ matrix.part }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            forge-store-${{ env.FORGE_VERSION }}-${{ matrix.part }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+            forge-store-${{ env.FORGE_VERSION }}-${{ matrix.part }}-${{ runner.os }}-${{ runner.arch }}-
+            forge-store-${{ env.FORGE_VERSION }}-${{ runner.os }}-${{ runner.arch }}-
+
+      # Optional remote L2 store (Cloudflare R2 or any S3-compatible endpoint),
+      # inactive until the FORGE_S3_BUCKET repository variable is set. Cost
+      # controls: PRs are READ-ONLY (only main writes), the local store is
+      # trimmed before saving, and the bucket should carry a lifecycle expiry.
+      - name: Configure the remote Forge store
+        if: matrix.part != 'harness' && vars.FORGE_S3_BUCKET != ''
+        env:
+          BUCKET: ${{ vars.FORGE_S3_BUCKET }}
+          ENDPOINT: ${{ vars.FORGE_S3_ENDPOINT }}
+          REGION: ${{ vars.FORGE_S3_REGION || 'auto' }}
+          PREFIX: ${{ vars.FORGE_S3_PREFIX || 'rustkube' }}
+          PATH_STYLE: ${{ vars.FORGE_S3_PATH_STYLE || 'true' }}
+          READ_ONLY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '0' || '1' }}
+          ACCESS_KEY_ID: ${{ secrets.FORGE_S3_ACCESS_KEY_ID }}
+          SECRET_ACCESS_KEY: ${{ secrets.FORGE_S3_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          {
+            echo "FORGE_STORE_S3_BUCKET=${BUCKET}"
+            echo "FORGE_STORE_S3_REGION=${REGION}"
+            echo "FORGE_STORE_S3_PREFIX=${PREFIX}"
+            echo "FORGE_STORE_S3_PATH_STYLE=${PATH_STYLE}"
+            echo "FORGE_STORE_S3_READ_ONLY=${READ_ONLY}"
+            echo "FORGE_STORE_S3_ACCESS_KEY_ID=${ACCESS_KEY_ID}"
+            echo "FORGE_STORE_S3_SECRET_ACCESS_KEY=${SECRET_ACCESS_KEY}"
+            if [[ -n "${ENDPOINT}" ]]; then
+              echo "FORGE_STORE_S3_ENDPOINT=${ENDPOINT}"
+            fi
+          } >> "$GITHUB_ENV"
 
       - name: Run Tier-1 PR gate
         env:
@@ -141,9 +188,17 @@ jobs:
           CI_CONFORMANCE_SCOPED: ${{ inputs.conformance_scoped && '1' || vars.CI_CONFORMANCE_SCOPED || '0' }}
           CI_CHECK_FMT: "1"
           CI_TIER1_PART: ${{ matrix.part }}
+          # Test sharding: PRs only (main saves one complete Forge store).
+          CI_TIER1_SHARD: ${{ matrix.part == 'test' && matrix.shard || '' }}
+          CI_TIER1_SHARDS: ${{ github.event_name == 'pull_request' && '4' || '1' }}
           # Post-#54 de-monomorphization + crate splits + DEBUG=0 keep 2 parallel
-          # rustc jobs within isolated runner RAM+swap; lint and test-rest use all 4 vCPUs.
-          CARGO_BUILD_JOBS: ${{ matrix.isolated && '2' || '4' }}
+          # rustc jobs within test shard RAM+swap; lint uses all 4 vCPUs.
+          CARGO_BUILD_JOBS: ${{ matrix.part == 'test' && '2' || '4' }}
+          # 16 GB runner: give Forge's memory-aware scheduler an explicit budget
+          # and cap per-rustc optimizer/codegen threads, so it throttles instead
+          # of spiking into swap while still using the parallel frontend.
+          FORGE_MAX_MEMORY: "12G"
+          FORGE_CODEGEN_THREADS: "2"
           # The gate does not need debuginfo: dropping it cuts rustc memory and the
           # target size (the 16 GB runner lost communication at 75 min on 4da7335a).
           CARGO_PROFILE_DEV_DEBUG: "0"
@@ -158,11 +213,29 @@ jobs:
           CI_ENFORCE_BUDGET: ${{ (matrix.part == 'harness' || steps.rust-cache.outputs.cache-hit == 'true' || steps.test-cache.outputs.cache-hit == 'true') && '1' || '0' }}
         run: ./scripts/ci-tier1.sh
 
+      # Save only from trusted runs: a store written by pull-request code must
+      # never be restored (Forge docs, CI).
+      - name: Trim the Forge store
+        if: matrix.part != 'harness' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: forge store gc --max-size 2G
+
+      - name: Save the Forge store
+        if: matrix.part != 'harness' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.forge/store
+            ~/.forge/native-cache
+          key: ${{ steps.forge-store.outputs.cache-primary-key }}
+
   # MSRV — Minimum Supported Rust Version (1.87.0)
   msrv-1-87:
     name: MSRV 1.87.0
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      # rust-toolchain.toml pins 1.100.1 for Forge; this job must stay on 1.87.0.
+      RUSTUP_TOOLCHAIN: 1.87.0
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -191,7 +264,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
 
@@ -293,7 +366,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
 
       - name: Cache Cargo registry and target
         uses: Swatinem/rust-cache@v2
