@@ -175,25 +175,38 @@ def svg_stacked_hbar(
     decimals: int = 2,
     width: int = 700,
 ) -> str:
-    """Horizontal stacked bar chart (used for Forge PGO build phases & ELF sections)."""
-    totals = [sum(float(r["parts"].get(k, 0.0)) for k, _, _ in segments) for r in rows]
+    """Horizontal stacked bar chart (used for Forge PGO build phases, incremental splits & ELF sections)."""
+    active_segments = [
+        seg for seg in segments
+        if any(float(r["parts"].get(seg[0], 0.0)) > 0.0 for r in rows)
+    ] or segments
+    totals = [sum(float(r["parts"].get(k, 0.0)) for k, _, _ in active_segments) for r in rows]
     max_val = nice_max(max(totals, default=1.0) * 1.15)
     left = 150
     right = 110
-    top = 40
     bottom = 32
     row_h = 46
     bar_h = 24
     plot_w = width - left - right
+
+    # Layout legend with automatic wrapping so 6-10+ segment legends never clip horizontally.
+    legend_items: list[tuple[int, int, str, str]] = []
+    lx = left
+    ly = 8
+    for _, label, color in active_segments:
+        item_w = max(72, len(label) * 7 + 28)
+        if lx > left and lx + item_w > width - 8:
+            lx = left
+            ly += 20
+        legend_items.append((lx, ly, label, color))
+        lx += item_w
+    top = ly + 30
     height = top + len(rows) * row_h + bottom
 
     parts = [f'<svg class="chart-svg" viewBox="0 0 {width} {height}" role="img" aria-label="Stacked breakdown bar chart">']
-    # Legend row
-    lx = left
-    for _, label, color in segments:
-        parts.append(f'<rect x="{lx}" y="8" width="11" height="11" rx="2.5" fill="{color}"/>')
-        parts.append(f'<text x="{lx + 15}" y="18" class="legend-text">{esc(label)}</text>')
-        lx += max(72, len(label) * 7 + 28)
+    for item_x, item_y, label, color in legend_items:
+        parts.append(f'<rect x="{item_x}" y="{item_y}" width="11" height="11" rx="2.5" fill="{color}"/>')
+        parts.append(f'<text x="{item_x + 15}" y="{item_y + 10}" class="legend-text">{esc(label)}</text>')
 
     for i in range(5):
         v = max_val * i / 4
@@ -209,7 +222,7 @@ def svg_stacked_hbar(
         parts.append(f'<text x="{left - 12}" y="{y + 16}" text-anchor="end" class="cat-label">{esc(r["label"])}</text>')
         cx = float(left)
         total = 0.0
-        for key, seg_label, color in segments:
+        for key, seg_label, color in active_segments:
             val = float(r["parts"].get(key, 0.0))
             if val <= 0:
                 continue
@@ -560,6 +573,14 @@ table.data-table td.num, table.data-table th.num { text-align: right; }
 details.raw-json { margin-top: 20px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 16px; }
 details.raw-json summary { cursor: pointer; font-weight: 620; }
 details.raw-json pre { max-height: 420px; overflow: auto; font-size: 12px; line-height: 1.4; background: var(--panel-soft); padding: 12px; border-radius: 8px; }
+details.diag-drawer { margin-top: 14px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; }
+details.diag-drawer summary { cursor: pointer; font-weight: 620; font-size: 13.5px; color: var(--fg); }
+details.diag-drawer .drawer-body { margin-top: 12px; }
+.table-wrap { overflow-x: auto; }
+.delta-good { color: var(--good); font-weight: 620; }
+.delta-bad { color: var(--bad); font-weight: 620; }
+.delta-tie { color: var(--muted); }
+.diag-subhead { margin: 14px 0 6px; font-size: 13px; color: var(--muted); font-weight: 640; }
 #tooltip {
   position: fixed; pointer-events: none; z-index: 999; display: none;
   background: #0f172a; color: #f8fafc; font-size: 12px; padding: 6px 10px;
@@ -593,20 +614,205 @@ JS = """
       root.setAttribute('data-theme', next);
     });
   }
-  const copyBtn = document.getElementById('copy-json');
-  if (copyBtn) {
-    copyBtn.addEventListener('click', async () => {
-      const pre = document.getElementById('raw-json-pre');
+  document.querySelectorAll('[data-copy-target]').forEach((copyBtn) => {
+    const origLabel = copyBtn.textContent;
+    copyBtn.addEventListener('click', async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const targetId = copyBtn.getAttribute('data-copy-target');
+      const pre = targetId ? document.getElementById(targetId) : null;
       if (!pre) return;
       try {
         await navigator.clipboard.writeText(pre.textContent);
         copyBtn.textContent = 'Copied!';
-        setTimeout(() => { copyBtn.textContent = 'Copy JSON'; }, 1500);
+        setTimeout(() => { copyBtn.textContent = origLabel; }, 1500);
       } catch (_) {}
     });
-  }
+  });
 })();
 """
+
+
+def _elf_section_bytes_map(bin_info: dict[str, Any]) -> dict[str, int]:
+    exact = bin_info.get("sections_exact_bytes")
+    if isinstance(exact, dict) and exact:
+        return {str(k): int(v) for k, v in exact.items()}
+    sec_b = bin_info.get("sections_bytes")
+    if isinstance(sec_b, dict) and sec_b:
+        return {str(k): int(v) for k, v in sec_b.items() if int(v) > 0}
+    sec_m = bin_info.get("sections_mib")
+    if isinstance(sec_m, dict) and sec_m:
+        return {str(k): int(round(float(v) * 1024 * 1024)) for k, v in sec_m.items() if float(v) > 0}
+    return {}
+
+
+def _elf_diff_rows(cargo_bin: dict[str, Any], forge_bin: dict[str, Any], *, limit: int = 24) -> list[dict[str, Any]]:
+    cm = _elf_section_bytes_map(cargo_bin)
+    fm = _elf_section_bytes_map(forge_bin)
+    names = set(cm.keys()) | set(fm.keys())
+    rows: list[dict[str, Any]] = []
+    for name in names:
+        cb = cm.get(name, 0)
+        fb = fm.get(name, 0)
+        if cb == 0 and fb == 0:
+            continue
+        diff_b = fb - cb
+        pct = ((diff_b / cb) * 100.0) if cb > 0 else (100.0 if fb > 0 else 0.0)
+        rows.append({
+            "name": name,
+            "cargo_b": cb,
+            "forge_b": fb,
+            "diff_b": diff_b,
+            "cargo_mib": cb / (1024 * 1024),
+            "forge_mib": fb / (1024 * 1024),
+            "diff_mib": diff_b / (1024 * 1024),
+            "pct": pct,
+            "cargo_zero": cb == 0,
+        })
+    rows.sort(key=lambda r: (-abs(r["diff_b"]), -max(r["cargo_b"], r["forge_b"]), r["name"]))
+    return rows[:limit]
+
+
+def _render_elf_diff_table(cargo_bin: dict[str, Any], forge_bin: dict[str, Any], *, title: str) -> str:
+    rows = _elf_diff_rows(cargo_bin, forge_bin)
+    if not rows:
+        return ""
+    trs: list[str] = []
+    for r in rows:
+        diff_mib = r["diff_mib"]
+        sign = "+" if diff_mib > 0 else ""
+        pct_s = "new" if r["cargo_zero"] else f'{sign}{r["pct"]:.1f}%'
+        if abs(r["pct"]) < 1.0 and abs(diff_mib) < 0.02:
+            cls = "delta-tie"
+        elif diff_mib < 0:
+            cls = "delta-good"
+        else:
+            cls = "delta-bad"
+        trs.append(
+            f'<tr><td class="mono">{esc(r["name"])}</td>'
+            f'<td class="num">{r["cargo_mib"]:.3f} MiB</td>'
+            f'<td class="num">{r["forge_mib"]:.3f} MiB</td>'
+            f'<td class="num {cls}">{sign}{diff_mib:.3f} MiB</td>'
+            f'<td class="num {cls}">{esc(pct_s)}</td></tr>'
+        )
+    has_exact = bool(cargo_bin.get("sections_exact_bytes") or forge_bin.get("sections_exact_bytes"))
+    source_note = "exact readelf -S sections" if has_exact else "aggregated section buckets"
+    return (
+        f'<div class="diag-subhead">{esc(title)} ({source_note}, sorted by |Δ|)</div>'
+        '<div class="table-wrap"><table class="data-table">'
+        '<thead><tr><th>ELF Section</th><th class="num">Cargo</th><th class="num">Forge</th>'
+        '<th class="num">Delta (MiB)</th><th class="num">Delta (%)</th></tr></thead>'
+        f'<tbody>{"".join(trs)}</tbody></table></div>'
+    )
+
+
+def _fmt_store_stats(entry: dict[str, Any]) -> str:
+    st = entry.get("forge_store")
+    if not isinstance(st, dict):
+        return "—"
+    return f'{st.get("hits", 0)} hits · {st.get("compiled", 0)} compiled · {st.get("added", 0)} stored'
+
+
+def _render_build_overhead_table(builds: dict[str, Any]) -> str:
+    step_defs = [
+        ("release", "Release (full)"),
+        ("debug_cold", "Debug (cold)"),
+        ("incremental_bin", "Incremental bin (edit #1)"),
+        ("incremental_bin_warm", "Incremental bin (edit #2 warm)"),
+        ("incremental_hot_lib", "Incremental hot lib (edit #1)"),
+        ("incremental_hot_lib_warm", "Incremental hot lib (edit #2 warm)"),
+    ]
+    trs: list[str] = []
+    for key, label in step_defs:
+        if key not in builds:
+            continue
+        c = builds[key]["cargo"]
+        f = builds[key]["forge"]
+        c_fin = f'{c["cargo_finished_s"]:.2f} s' if "cargo_finished_s" in c else "—"
+        c_ov = f'{c["wrapper_overhead_s"]:.2f} s' if "wrapper_overhead_s" in c else "—"
+        f_fin = f'{f["cargo_finished_s"]:.2f} s' if "cargo_finished_s" in f else "—"
+        f_ov = f'{f["wrapper_overhead_s"]:.2f} s' if "wrapper_overhead_s" in f else "—"
+        trs.append(
+            f'<tr><td>{esc(label)}</td>'
+            f'<td class="num">{c["wall_s"]:.2f} s</td>'
+            f'<td class="num">{c_fin}</td>'
+            f'<td class="num">{c_ov}</td>'
+            f'<td class="num">{f["wall_s"]:.2f} s</td>'
+            f'<td class="num">{f_fin}</td>'
+            f'<td class="num">{f_ov}</td>'
+            f'<td class="mono">{esc(_fmt_store_stats(f))}</td></tr>'
+        )
+    if not trs:
+        return ""
+    return (
+        '<div class="table-wrap"><table class="data-table">'
+        '<thead><tr><th>Build Step</th><th class="num">Cargo Wall</th><th class="num">Cargo Compile/Link</th>'
+        '<th class="num">Cargo Overhead</th><th class="num">Forge Wall</th><th class="num">Forge Compile/Link</th>'
+        '<th class="num">Forge Wrapper/Store</th><th>Forge Store Activity</th></tr></thead>'
+        f'<tbody>{"".join(trs)}</tbody></table></div>'
+    )
+
+
+def render_diagnostics_markdown(data: dict[str, Any]) -> str:
+    env = data["environment"]
+    cfg = data["config"]
+    builds = data["builds"]
+    sizes = data["binary_size"]
+
+    lines = [
+        "### Diagnostics Breakdown (Cargo/LLVM vs Forge)",
+        "",
+        f"- **Commit:** `{env.get('git_short_sha', 'unknown')}` (`{env.get('git_branch', '')}`) · "
+        f"`{env.get('rustc_version', '')}` · Forge `{env.get('forge_version', '')}` (policy `{cfg['forge_policy']}`)",
+        f"- **Host:** `{env.get('cpu_model', 'unknown')}` ({env.get('cpu_cores', '')} cores, {env.get('ram_gib', '')} GiB RAM, `-j{cfg['build_jobs']}`)",
+        "",
+        "#### Build Wall Time vs Compile/Link & Wrapper Overhead",
+        "",
+        "| Step | Cargo Wall | Cargo Compile/Link | Forge Wall | Forge Compile/Link | Forge Wrapper/Store | Forge Store |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | --- |",
+    ]
+    step_defs = [
+        ("release", "Release (full)"),
+        ("debug_cold", "Debug (cold)"),
+        ("incremental_bin", "Incremental bin (edit #1)"),
+        ("incremental_bin_warm", "Incremental bin (edit #2 warm)"),
+        ("incremental_hot_lib", "Incremental hot lib (edit #1)"),
+        ("incremental_hot_lib_warm", "Incremental hot lib (edit #2 warm)"),
+    ]
+    for key, label in step_defs:
+        if key not in builds:
+            continue
+        c, f = builds[key]["cargo"], builds[key]["forge"]
+        c_fin = f'{c["cargo_finished_s"]:.2f} s' if "cargo_finished_s" in c else "—"
+        f_fin = f'{f["cargo_finished_s"]:.2f} s' if "cargo_finished_s" in f else "—"
+        f_ov = f'{f["wrapper_overhead_s"]:.2f} s' if "wrapper_overhead_s" in f else "—"
+        lines.append(
+            f"| {label} | {c['wall_s']:.2f} s | {c_fin} | {f['wall_s']:.2f} s | {f_fin} | {f_ov} | {_fmt_store_stats(f)} |"
+        )
+
+    for kind, heading in (("release", "Release Binary ELF Section Deltas"), ("debug", "Debug Binary ELF & DWARF Section Deltas")):
+        if kind not in sizes:
+            continue
+        cb, fb = sizes[kind]["cargo"], sizes[kind]["forge"]
+        rows = _elf_diff_rows(cb, fb, limit=12)
+        if not rows:
+            continue
+        lines.extend([
+            "",
+            f"#### {heading} (`{cb['mib']:.2f}` MiB vs `{fb['mib']:.2f}` MiB)",
+            "",
+            "| ELF Section | Cargo (MiB) | Forge (MiB) | Delta (MiB) | Delta (%) |",
+            "| --- | ---: | ---: | ---: | ---: |",
+        ])
+        for r in rows:
+            sign = "+" if r["diff_mib"] > 0 else ""
+            pct_s = "new" if r["cargo_zero"] else f'{sign}{r["pct"]:.1f}%'
+            lines.append(
+                f"| `{r['name']}` | {r['cargo_mib']:.3f} | {r['forge_mib']:.3f} | {sign}{r['diff_mib']:.3f} | {pct_s} |"
+            )
+
+    lines.append("")
+    return "\n".join(lines)
 
 
 def _kpi_card(title: str, cargo_s: str, forge_s: str, cargo_v: float, forge_v: float, *, higher_is_better: bool, note: str) -> str:
@@ -712,21 +918,73 @@ def render_html(data: dict[str, Any]) -> str:
             "cargo": builds["debug_cold"]["cargo"]["wall_s"],
             "forge": builds["debug_cold"]["forge"]["wall_s"],
         })
+    has_warm_inc = "incremental_bin_warm" in builds or "incremental_hot_lib_warm" in builds
     if "incremental_bin" in builds:
         build_rows.append({
-            "label": "Incremental (binary)",
-            "sub": "edit rustkube/main.rs",
+            "label": "Incremental bin (edit #1)" if has_warm_inc else "Incremental (binary)",
+            "sub": "post-cold rustkube/main.rs" if has_warm_inc else "edit rustkube/main.rs",
             "cargo": builds["incremental_bin"]["cargo"]["wall_s"],
             "forge": builds["incremental_bin"]["forge"]["wall_s"],
         })
+    if "incremental_bin_warm" in builds:
+        build_rows.append({
+            "label": "Incremental bin (edit #2)",
+            "sub": "warm steady-state main.rs",
+            "cargo": builds["incremental_bin_warm"]["cargo"]["wall_s"],
+            "forge": builds["incremental_bin_warm"]["forge"]["wall_s"],
+        })
     if "incremental_hot_lib" in builds:
         build_rows.append({
-            "label": "Incremental (hot lib)",
-            "sub": "edit rk-wire/lib.rs",
+            "label": "Incremental lib (edit #1)" if has_warm_inc else "Incremental (hot lib)",
+            "sub": "post-cold rk-wire/lib.rs" if has_warm_inc else "edit rk-wire/lib.rs",
             "cargo": builds["incremental_hot_lib"]["cargo"]["wall_s"],
             "forge": builds["incremental_hot_lib"]["forge"]["wall_s"],
         })
+    if "incremental_hot_lib_warm" in builds:
+        build_rows.append({
+            "label": "Incremental lib (edit #2)",
+            "sub": "warm steady-state rk-wire",
+            "cargo": builds["incremental_hot_lib_warm"]["cargo"]["wall_s"],
+            "forge": builds["incremental_hot_lib_warm"]["forge"]["wall_s"],
+        })
     chart_build_speed = svg_grouped_hbar(build_rows, unit="s", higher_is_better=False, decimals=1)
+
+    inc_split_rows: list[dict[str, Any]] = []
+    for inc_key, inc_label in (
+        ("incremental_bin", "Bin edit #1"),
+        ("incremental_bin_warm", "Bin edit #2"),
+        ("incremental_hot_lib", "Lib edit #1"),
+        ("incremental_hot_lib_warm", "Lib edit #2"),
+    ):
+        if inc_key not in builds:
+            continue
+        ic_c, ic_f = builds[inc_key]["cargo"], builds[inc_key]["forge"]
+        if "cargo_finished_s" in ic_c or "cargo_finished_s" in ic_f:
+            c_fin = ic_c.get("cargo_finished_s", ic_c["wall_s"])
+            c_ov = max(0.0, ic_c["wall_s"] - c_fin)
+            f_fin = ic_f.get("cargo_finished_s", ic_f["wall_s"])
+            f_ov = max(0.0, ic_f["wall_s"] - f_fin)
+            inc_split_rows.append({"label": f"Cargo · {inc_label}", "parts": {"compile_link": c_fin, "overhead": c_ov}})
+            inc_split_rows.append({"label": f"Forge · {inc_label}", "parts": {"compile_link": f_fin, "overhead": f_ov}})
+    inc_split_card = ""
+    if inc_split_rows:
+        chart_inc_split = svg_stacked_hbar(
+            inc_split_rows,
+            [
+                ("compile_link", "Cargo compile + link", "#2563eb"),
+                ("overhead", "Wrapper / store overhead", "#f97316"),
+            ],
+            unit="s",
+            decimals=2,
+        )
+        inc_split_card = (
+            '<article class="card" style="grid-column:1 / -1">'
+            '<div class="card-head"><h3>Incremental Rebuild Split (Compile/Link vs Wrapper/Store Overhead)</h3></div>'
+            f'{chart_inc_split}'
+            '<p class="desc"><b>What this represents:</b> Splits each incremental rebuild wall time into Cargo\'s reported <code>Finished ... in X.XXs</code> compile/link duration versus process startup, wrapper, and Forge store bookkeeping overhead. Distinguishes actual compiler/linker speed from fixed wrapper latency.</p>'
+            '</article>'
+        )
+    build_overhead_table = _render_build_overhead_table(builds)
 
     phases = rel_f.get("phases", {})
     phase_rows = [
@@ -787,10 +1045,17 @@ def render_html(data: dict[str, Any]) -> str:
     if "debug" in sizes:
         size_rows.append({
             "label": "Debug (raw ELF)",
-            "sub": "line-tables-only",
+            "sub": "unstripped dev binary",
             "cargo": sizes["debug"]["cargo"]["mib"],
             "forge": sizes["debug"]["forge"]["mib"],
         })
+        if "xz_mib" in sizes["debug"]["cargo"] and "xz_mib" in sizes["debug"]["forge"]:
+            size_rows.append({
+                "label": "Debug (xz -6)",
+                "sub": "compressed dev binary",
+                "cargo": sizes["debug"]["cargo"]["xz_mib"],
+                "forge": sizes["debug"]["forge"]["xz_mib"],
+            })
     chart_binary_size = svg_grouped_hbar(size_rows, unit="MiB", higher_is_better=False, decimals=2)
 
     elf_rows = [
@@ -806,6 +1071,39 @@ def render_html(data: dict[str, Any]) -> str:
         ("other", "other", "#94a3b8"),
     ]
     chart_elf_sections = svg_stacked_hbar(elf_rows, elf_segments, unit="MiB", decimals=2)
+
+    debug_elf_card = ""
+    if "debug" in sizes and "sections_mib" in sizes["debug"]["cargo"] and "sections_mib" in sizes["debug"]["forge"]:
+        dbg_c_sec = sizes["debug"]["cargo"]["sections_mib"]
+        dbg_f_sec = sizes["debug"]["forge"]["sections_mib"]
+        dbg_elf_rows = [
+            {"label": "Cargo Debug", "parts": dbg_c_sec},
+            {"label": "Forge Debug", "parts": dbg_f_sec},
+        ]
+        dbg_elf_segments = [
+            (".text", ".text (code)", "#2563eb"),
+            (".rodata", ".rodata", "#0d9488"),
+            (".data", ".data / GOT", "#d97706"),
+            (".eh_frame", ".eh_frame", "#7c3aed"),
+            (".debug_info", ".debug_info", "#ec4899"),
+            (".debug_str", ".debug_str", "#f43f5e"),
+            (".debug_line", ".debug_line", "#e11d48"),
+            (".debug_other", ".debug_* other", "#fb7185"),
+            (".symtab_strtab", ".symtab / .strtab", "#14b8a6"),
+            ("other", "other", "#94a3b8"),
+        ]
+        chart_dbg_elf = svg_stacked_hbar(dbg_elf_rows, dbg_elf_segments, unit="MiB", decimals=2)
+        debug_elf_card = (
+            '<article class="card" style="grid-column:1 / -1">'
+            '<div class="card-head"><h3>ELF &amp; DWARF Section Composition (Debug Binary)</h3></div>'
+            f'{chart_dbg_elf}'
+            '<p class="desc"><b>What this represents:</b> Breaks down the unstripped <code>dev</code> binary into code/data plus individual DWARF debug sections (<code>.debug_info</code>, <code>.debug_str</code>, <code>.debug_line</code>, other <code>.debug_*</code>) and symbol tables (<code>.symtab</code>/<code>.strtab</code>). Exposes whether debug size growth comes from executable code or redundant debug metadata.</p>'
+            '</article>'
+        )
+
+    elf_diff_tables = _render_elf_diff_table(sz_c, sz_f, title="Release Binary")
+    if "debug" in sizes:
+        elf_diff_tables += _render_elf_diff_table(sizes["debug"]["cargo"], sizes["debug"]["forge"], title="Debug Binary")
 
     # --- Section 3: Throughput & CPU Efficiency ---
     tp_rows = [
@@ -870,6 +1168,7 @@ def render_html(data: dict[str, Any]) -> str:
         run_link = f'<a class="btn" href="{esc(run_url)}" target="_blank" rel="noreferrer">View GitHub Run #{esc(env.get("github_run_number", ""))}</a>'
 
     pretty_json = esc(json.dumps(data, indent=2))
+    diag_md = esc(render_diagnostics_markdown(data))
     pgo_detail = (
         f'Forge matched <b>{phases.get("pgo_functions", 0):,}</b> whole-program functions '
         f'(<b>{phases.get("pgo_hot", 0):,}</b> hot, <b>{phases.get("pgo_cold", 0):,}</b> cold) '
@@ -935,7 +1234,12 @@ def render_html(data: dict[str, Any]) -> str:
         {chart_build_rss_ts}
         <p class="desc"><b>What this represents:</b> Aggregate resident memory (MiB) sampled across the entire build process tree from start to finish during the release build. Highlights fat-LTO / whole-program link spikes versus parallel crate compilation.</p>
       </article>
+      {inc_split_card}
     </div>
+    <details class="diag-drawer">
+      <summary>Deep-Dive: Build Compile/Link Time vs Wrapper &amp; Store Overhead</summary>
+      <div class="drawer-body">{build_overhead_table}</div>
+    </details>
   </section>
 
   <section class="group">
@@ -944,14 +1248,19 @@ def render_html(data: dict[str, Any]) -> str:
       <article class="card">
         <div class="card-head"><h3>Executable &amp; Compressed Artifact Size</h3></div>
         {chart_binary_size}
-        <p class="desc"><b>What this represents:</b> Final stripped <code>rustkube</code> multicall binary size on disk alongside <code>gzip -6</code> (container image layer transfer) and <code>xz -6</code> (release archive) sizes. Smaller binaries cut cold image pull times and page-cache footprint.</p>
+        <p class="desc"><b>What this represents:</b> Final stripped <code>rustkube</code> multicall binary size on disk alongside <code>gzip -6</code> (container image layer transfer), <code>xz -6</code> (release archive), and unstripped <code>dev</code> binary sizes. Comparing raw vs <code>xz -6</code> immediately shows whether growth is incompressible code or redundant metadata.</p>
       </article>
       <article class="card">
         <div class="card-head"><h3>ELF Section Composition (Release Binary)</h3></div>
         {chart_elf_sections}
         <p class="desc"><b>What this represents:</b> Internal ELF section sizes from <code>readelf -S</code>. <code>.text</code> is executable machine code (directly affects instruction-cache pressure and <code>RssFile</code>), <code>.rodata</code> holds constants/schemas, and <code>.eh_frame</code> holds unwind metadata.</p>
       </article>
+      {debug_elf_card}
     </div>
+    <details class="diag-drawer">
+      <summary>Deep-Dive: Exact ELF Section Diff (readelf -S, sorted by |Δ|)</summary>
+      <div class="drawer-body">{elf_diff_tables}</div>
+    </details>
   </section>
 
   <section class="group">
@@ -1050,7 +1359,12 @@ def render_html(data: dict[str, Any]) -> str:
   </section>
 
   <details class="raw-json">
-    <summary>Raw Benchmark JSON Data <button id="copy-json" class="btn" type="button" style="margin-left:10px;padding:3px 9px;font-size:12px">Copy JSON</button></summary>
+    <summary>Copy-Ready Diagnostics Summary (Markdown) <button id="copy-diag-md" data-copy-target="diag-md-pre" class="btn" type="button" style="margin-left:10px;padding:3px 9px;font-size:12px">Copy Markdown</button></summary>
+    <pre id="diag-md-pre" class="mono">{diag_md}</pre>
+  </details>
+
+  <details class="raw-json">
+    <summary>Raw Benchmark JSON Data <button id="copy-json" data-copy-target="raw-json-pre" class="btn" type="button" style="margin-left:10px;padding:3px 9px;font-size:12px">Copy JSON</button></summary>
     <pre id="raw-json-pre" class="mono">{pretty_json}</pre>
   </details>
 
@@ -1101,14 +1415,29 @@ def render_markdown_summary(data: dict[str, Any]) -> str:
         lines.append(row("Debug cold build wall time", f"{dc['wall_s']:.1f} s", f"{df['wall_s']:.1f} s", dc["wall_s"], df["wall_s"], False))
     if "incremental_bin" in builds:
         ic, inf = builds["incremental_bin"]["cargo"], builds["incremental_bin"]["forge"]
-        lines.append(row("Incremental binary rebuild", f"{ic['wall_s']:.2f} s", f"{inf['wall_s']:.2f} s", ic["wall_s"], inf["wall_s"], False))
+        lbl = "Incremental binary rebuild (edit #1)" if "incremental_bin_warm" in builds else "Incremental binary rebuild"
+        lines.append(row(lbl, f"{ic['wall_s']:.2f} s", f"{inf['wall_s']:.2f} s", ic["wall_s"], inf["wall_s"], False))
+    if "incremental_bin_warm" in builds:
+        ic2, inf2 = builds["incremental_bin_warm"]["cargo"], builds["incremental_bin_warm"]["forge"]
+        lines.append(row("Incremental binary rebuild (edit #2 warm)", f"{ic2['wall_s']:.2f} s", f"{inf2['wall_s']:.2f} s", ic2["wall_s"], inf2["wall_s"], False))
     if "incremental_hot_lib" in builds:
         hc, hf = builds["incremental_hot_lib"]["cargo"], builds["incremental_hot_lib"]["forge"]
-        lines.append(row("Incremental hot lib rebuild", f"{hc['wall_s']:.2f} s", f"{hf['wall_s']:.2f} s", hc["wall_s"], hf["wall_s"], False))
+        lbl = "Incremental hot lib rebuild (edit #1)" if "incremental_hot_lib_warm" in builds else "Incremental hot lib rebuild"
+        lines.append(row(lbl, f"{hc['wall_s']:.2f} s", f"{hf['wall_s']:.2f} s", hc["wall_s"], hf["wall_s"], False))
+    if "incremental_hot_lib_warm" in builds:
+        hc2, hf2 = builds["incremental_hot_lib_warm"]["cargo"], builds["incremental_hot_lib_warm"]["forge"]
+        lines.append(row("Incremental hot lib rebuild (edit #2 warm)", f"{hc2['wall_s']:.2f} s", f"{hf2['wall_s']:.2f} s", hc2["wall_s"], hf2["wall_s"], False))
 
     lines.extend([
         row("Release binary size (raw)", f"{sz_c['mib']:.2f} MiB", f"{sz_f['mib']:.2f} MiB", sz_c["mib"], sz_f["mib"], False),
         row("Release binary size (xz -6)", f"{sz_c['xz_mib']:.2f} MiB", f"{sz_f['xz_mib']:.2f} MiB", sz_c["xz_mib"], sz_f["xz_mib"], False),
+    ])
+    if "debug" in sizes:
+        dsc, dsf = sizes["debug"]["cargo"], sizes["debug"]["forge"]
+        lines.append(row("Debug binary size (raw)", f"{dsc['mib']:.2f} MiB", f"{dsf['mib']:.2f} MiB", dsc["mib"], dsf["mib"], False))
+        if "xz_mib" in dsc and "xz_mib" in dsf:
+            lines.append(row("Debug binary size (xz -6)", f"{dsc['xz_mib']:.2f} MiB", f"{dsf['xz_mib']:.2f} MiB", dsc["xz_mib"], dsf["xz_mib"], False))
+    lines.extend([
         row("API throughput (CRUD, trained)", f"{api_c['throughput_ops_s']:,.1f} ops/s", f"{api_f['throughput_ops_s']:,.1f} ops/s", api_c["throughput_ops_s"], api_f["throughput_ops_s"], True),
         row("API worst p99 (CRUD, trained)", f"{api_c['worst_p99_ms']:.2f} ms", f"{api_f['worst_p99_ms']:.2f} ms", api_c["worst_p99_ms"], api_f["worst_p99_ms"], False),
         row("API throughput (untrained)", f"{unt_c['throughput_ops_s']:,.1f} ops/s", f"{unt_f['throughput_ops_s']:,.1f} ops/s", unt_c["throughput_ops_s"], unt_f["throughput_ops_s"], True),
