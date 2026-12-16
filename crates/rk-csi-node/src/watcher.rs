@@ -765,10 +765,13 @@ impl PluginWatcher {
                 ),
             ));
         }
-        let endpoint = if info.endpoint.is_empty() {
-            socket.to_owned()
+        let (endpoint, legacy_kubelet_paths) = if info.endpoint.is_empty() {
+            (socket.to_owned(), false)
         } else {
-            PathBuf::from(info.endpoint.trim_start_matches("unix://"))
+            translate_registration_endpoint(
+                &self.config.dir,
+                info.endpoint.trim_start_matches("unix://"),
+            )
         };
         let client = CsiNodeClient::new(endpoint.clone(), self.config.rpc_timeout);
         let node = client.node_get_info().await.map_err(|e| {
@@ -808,9 +811,43 @@ impl PluginWatcher {
                 .map(|t| t.segments)
                 .unwrap_or_default(),
             capabilities: NodeCapabilities::from_response(&caps),
+            legacy_kubelet_paths,
             client: client.with_timeout(self.config.csi_rpc_timeout),
         })
     }
+}
+
+/// Maps a driver's legacy `/var/lib/kubelet/...` endpoint into this node's
+/// actual layout. The watched directory is `<kubelet_root>/plugins_registry`.
+///
+/// External CSI driver manifests bind their hostPaths under the upstream
+/// `/var/lib/kubelet` prefix; the kubelet maps those sources to
+/// `<kubelet_root>/csi/{pods,plugins}` (and `<kubelet_root>/plugins_registry`),
+/// so a registrar reporting `/var/lib/kubelet/plugins/<driver>/csi.sock`
+/// means `<kubelet_root>/csi/plugins/<driver>/csi.sock` on this host. Returns
+/// whether the legacy layout was detected.
+fn translate_registration_endpoint(plugins_dir: &Path, raw: &str) -> (PathBuf, bool) {
+    let path = Path::new(raw);
+    let Some(rest) = path.strip_prefix("/var/lib/kubelet").ok() else {
+        return (path.to_path_buf(), false);
+    };
+    let kubelet_root = plugins_dir
+        .parent()
+        .unwrap_or_else(|| Path::new("/var/lib/kubelet"));
+    if rest.as_os_str().is_empty() {
+        return (kubelet_root.to_path_buf(), true);
+    }
+    let first = rest
+        .components()
+        .next()
+        .map(std::path::Component::as_os_str);
+    let mapped =
+        if first == Some(OsStr::new("plugins_registry")) || first == Some(OsStr::new("csi")) {
+            kubelet_root.join(rest)
+        } else {
+            kubelet_root.join("csi").join(rest)
+        };
+    (mapped, true)
 }
 
 async fn next_batch(notify: Option<&AsyncFd<OwnedFd>>, dir: &Path) -> InotifyBatch {
@@ -862,5 +899,22 @@ mod tests {
         assert!(!is_candidate(OsStr::new(".hidden.sock")));
         assert!(!is_candidate(OsStr::new("README")));
         assert!(!is_candidate(OsStr::new("x.sock.tmp")));
+    }
+
+    #[test]
+    fn legacy_kubelet_endpoints_map_to_the_actual_csi_layout() {
+        let reg = Path::new("/data/kubelet/plugins_registry");
+        let (p, legacy) =
+            translate_registration_endpoint(reg, "/var/lib/kubelet/plugins/csi-mock/csi.sock");
+        assert!(legacy);
+        assert_eq!(p, Path::new("/data/kubelet/csi/plugins/csi-mock/csi.sock"));
+        let (p, legacy) =
+            translate_registration_endpoint(reg, "/var/lib/kubelet/plugins_registry/x.sock");
+        assert!(legacy);
+        assert_eq!(p, Path::new("/data/kubelet/plugins_registry/x.sock"));
+        let actual = "/data/kubelet/plugins/seaweedfs/csi.sock";
+        let (p, legacy) = translate_registration_endpoint(reg, actual);
+        assert!(!legacy);
+        assert_eq!(p, Path::new(actual));
     }
 }

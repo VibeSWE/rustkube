@@ -5086,6 +5086,19 @@ impl<E: KubeletEnv> Worker<E> {
             termination_log,
             devices,
         )?;
+        // Upstream `makeMounts`: resolve every `subPath` while building the
+        // container config, so an escaping symlink, an out-of-volume target
+        // or a missing read-only subPath fails as `CreateContainerConfigError`
+        // (the message names the subPath) before any runtime call. This also
+        // creates a missing writable kubelet-managed subPath beneath the
+        // pinned volume root, confined exactly as `Mount::open_source`.
+        for mount in &cfg.mounts {
+            if !mount.sub_path.is_empty() && mount.root.is_some() {
+                mount
+                    .open_source()
+                    .map_err(|e| err(ErrorKind::Config, e.detail().to_owned()))?;
+            }
+        }
         // Upstream reads the termination message from the first mount at
         // `terminationMessagePath`: when that is a pod volume (the kubelet's
         // own bind was skipped), record it so status reads where the

@@ -289,6 +289,17 @@ fn volume_keys(ev: &InformerEvent<PvObj>) -> Vec<PvKey> {
         _ if !matches!(ev, InformerEvent::Deleted(_)) => keys.push(PvKey::PendingClaims),
         _ => {}
     }
+    // A volume rebind (e.g. by the generic volume populator) steals the PV
+    // from its previous claimant. Sync that claim too so it becomes `Lost`
+    // without waiting for a periodic full resync.
+    if let InformerEvent::Modified { old, .. } = ev {
+        if let Some(r) = old.spec.claim_ref.as_deref().filter(|r| !r.name.is_empty()) {
+            let key = PvKey::Claim(ObjectKey::namespaced(&r.namespace, &r.name));
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+    }
     keys
 }
 

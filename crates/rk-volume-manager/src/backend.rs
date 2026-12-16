@@ -1,6 +1,7 @@
 //! The CSI operation seam between the reconciler and real drivers.
 
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rk_csi_node::csi::{
@@ -73,6 +74,12 @@ pub trait VolumeBackend: Send + Sync + 'static {
 pub struct CsiRegistryBackend {
     registry: CsiPluginRegistry,
     timeout: Option<Duration>,
+    /// The manager's actual CSI root (`<kubelet_root>/csi` in this server):
+    /// when set, requests to a driver registered with the legacy
+    /// `/var/lib/kubelet` layout are rewritten from these actual paths to
+    /// that logical layout, which external driver pods bind in their own
+    /// mount namespace.
+    legacy_kubelet_root: Option<PathBuf>,
 }
 
 impl CsiRegistryBackend {
@@ -82,6 +89,7 @@ impl CsiRegistryBackend {
         Self {
             registry,
             timeout: None,
+            legacy_kubelet_root: None,
         }
     }
 
@@ -90,6 +98,34 @@ impl CsiRegistryBackend {
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self
+    }
+
+    /// Enables translation of the manager's actual CSI root to the upstream
+    /// `/var/lib/kubelet` namespace for drivers registered from a legacy
+    /// `/var/lib/kubelet/...` endpoint.
+    #[must_use]
+    pub fn with_legacy_kubelet_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.legacy_kubelet_root = Some(root.into());
+        self
+    }
+
+    /// Rewrites `path` for `driver` when both the driver uses the legacy
+    /// `/var/lib/kubelet` layout and `path` is under this manager's actual
+    /// CSI root.
+    fn plugin_path(&self, driver: &RegisteredCsiDriver, path: &mut String) {
+        if !driver.legacy_kubelet_paths {
+            return;
+        }
+        let Some(root) = &self.legacy_kubelet_root else {
+            return;
+        };
+        let Ok(rest) = Path::new(path.as_str()).strip_prefix(root) else {
+            return;
+        };
+        *path = Path::new("/var/lib/kubelet")
+            .join(rest)
+            .to_string_lossy()
+            .into_owned();
     }
 
     /// The registry.
@@ -107,12 +143,11 @@ impl CsiRegistryBackend {
         })
     }
 
-    fn client(&self, name: &str) -> Result<rk_csi_node::CsiNodeClient, Status> {
-        let d = self.driver(name)?;
-        Ok(match self.timeout {
+    fn client_for(&self, d: &RegisteredCsiDriver) -> rk_csi_node::CsiNodeClient {
+        match self.timeout {
             Some(t) => d.client.with_timeout(t),
             None => d.client.clone(),
-        })
+        }
     }
 }
 
@@ -125,17 +160,21 @@ impl VolumeBackend for CsiRegistryBackend {
     async fn node_stage_volume(
         &self,
         driver: &str,
-        req: NodeStageVolumeRequest,
+        mut req: NodeStageVolumeRequest,
     ) -> Result<(), Status> {
-        self.client(driver)?.node_stage_volume(&req).await.map(drop)
+        let d = self.driver(driver)?;
+        self.plugin_path(&d, &mut req.staging_target_path);
+        self.client_for(&d).node_stage_volume(&req).await.map(drop)
     }
 
     async fn node_unstage_volume(
         &self,
         driver: &str,
-        req: NodeUnstageVolumeRequest,
+        mut req: NodeUnstageVolumeRequest,
     ) -> Result<(), Status> {
-        self.client(driver)?
+        let d = self.driver(driver)?;
+        self.plugin_path(&d, &mut req.staging_target_path);
+        self.client_for(&d)
             .node_unstage_volume(&req)
             .await
             .map(drop)
@@ -144,9 +183,12 @@ impl VolumeBackend for CsiRegistryBackend {
     async fn node_publish_volume(
         &self,
         driver: &str,
-        req: NodePublishVolumeRequest,
+        mut req: NodePublishVolumeRequest,
     ) -> Result<(), Status> {
-        self.client(driver)?
+        let d = self.driver(driver)?;
+        self.plugin_path(&d, &mut req.staging_target_path);
+        self.plugin_path(&d, &mut req.target_path);
+        self.client_for(&d)
             .node_publish_volume(&req)
             .await
             .map(drop)
@@ -155,9 +197,11 @@ impl VolumeBackend for CsiRegistryBackend {
     async fn node_unpublish_volume(
         &self,
         driver: &str,
-        req: NodeUnpublishVolumeRequest,
+        mut req: NodeUnpublishVolumeRequest,
     ) -> Result<(), Status> {
-        self.client(driver)?
+        let d = self.driver(driver)?;
+        self.plugin_path(&d, &mut req.target_path);
+        self.client_for(&d)
             .node_unpublish_volume(&req)
             .await
             .map(drop)
@@ -166,9 +210,12 @@ impl VolumeBackend for CsiRegistryBackend {
     async fn node_expand_volume(
         &self,
         driver: &str,
-        req: NodeExpandVolumeRequest,
+        mut req: NodeExpandVolumeRequest,
     ) -> Result<i64, Status> {
-        self.client(driver)?
+        let d = self.driver(driver)?;
+        self.plugin_path(&d, &mut req.volume_path);
+        self.plugin_path(&d, &mut req.staging_target_path);
+        self.client_for(&d)
             .node_expand_volume(&req)
             .await
             .map(|r| r.capacity_bytes)

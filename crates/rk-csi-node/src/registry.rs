@@ -98,6 +98,11 @@ pub struct RegisteredCsiDriver {
     pub topology: BTreeMap<String, String>,
     /// `NodeGetCapabilities`.
     pub capabilities: NodeCapabilities,
+    /// The driver's `GetInfo.endpoint` used the upstream `/var/lib/kubelet`
+    /// path layout (external CSI driver pods run with that legacy hostPath
+    /// layout translated to this server's kubelet root). Volume manager node
+    /// requests must present target/staging paths in that same namespace.
+    pub legacy_kubelet_paths: bool,
     /// Connected client.
     pub client: CsiNodeClient,
 }
@@ -391,6 +396,7 @@ mod tests {
             max_volumes_per_node: Some(16),
             topology: BTreeMap::from([("topology.kubernetes.io/zone".into(), "z1".into())]),
             capabilities: NodeCapabilities::STAGE_UNSTAGE_VOLUME,
+            legacy_kubelet_paths: false,
             client: CsiNodeClient::new("/csi.sock", Duration::from_secs(1)),
         }
     }

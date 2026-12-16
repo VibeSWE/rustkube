@@ -763,6 +763,7 @@ async fn stale_registry_entries_are_deregistered_on_startup() {
         max_volumes_per_node: None,
         topology: BTreeMap::new(),
         capabilities: NodeCapabilities::NONE,
+        legacy_kubelet_paths: false,
         client: CsiNodeClient::new(e.plugin_dir.join(format!("{name}.sock")), T),
     };
     // Announced through a socket of the watched dir that no longer exists.
@@ -1077,6 +1078,7 @@ async fn rejected_initial_scan_replacement_keeps_the_working_driver() {
         max_volumes_per_node: None,
         topology: BTreeMap::new(),
         capabilities: NodeCapabilities::NONE,
+        legacy_kubelet_paths: false,
         client: CsiNodeClient::new(&good_sock, T),
     });
     let working = registry.get("i.csi").unwrap();
