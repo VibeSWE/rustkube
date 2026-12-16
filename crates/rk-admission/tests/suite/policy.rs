@@ -1217,6 +1217,36 @@ fn request_options_carry_decoded_operation_options() {
             "fieldValidation": "Strict",
         })
     );
+    r.operation = AdmissionOperation::Create;
+    r.dry_run = false;
+    r.options = OperationOptions::Write {
+        field_manager: String::new(),
+        field_validation: "",
+        dry_run: 2,
+    };
+    assert_eq!(
+        request_json(&r, None, None)["options"],
+        json!({
+            "apiVersion": "meta.k8s.io/v1",
+            "kind": "CreateOptions",
+            "dryRun": ["All", "All"],
+        })
+    );
+    r.operation = AdmissionOperation::Update;
+    r.dry_run = true;
+    r.options = OperationOptions::Write {
+        field_manager: String::new(),
+        field_validation: "",
+        dry_run: 0,
+    };
+    assert_eq!(
+        request_json(&r, None, None)["options"],
+        json!({
+            "apiVersion": "meta.k8s.io/v1",
+            "kind": "UpdateOptions",
+            "dryRun": ["All"],
+        })
+    );
     r.operation = AdmissionOperation::Update;
     r.dry_run = false;
     r.options = OperationOptions::Write {
