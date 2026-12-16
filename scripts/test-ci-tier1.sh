@@ -27,6 +27,7 @@ CARGO
 chmod +x "$tmp/cargo"
 cat > "$tmp/forge" <<'FORGE'
 #!/usr/bin/env bash
+[[ -z ${EXPECT_NO_CARGO_INCREMENTAL:-} || -z ${CARGO_INCREMENTAL+x} ]] || exit 98
 echo "forge $*" >> "$CALLS"
 case "$*" in
   'test --fast --locked -p rk-dst --no-run') exit "${BUILD_RC:-0}" ;;
@@ -62,6 +63,9 @@ grep -q -- 'forge test --fast --locked -p rk-dst -j 2' "$tmp/calls"
 grep -q -- 'forge test --doc --locked -p rk-dst' "$tmp/calls"
 check_shard 0 RUST_TEST_THREADS=1
 grep -q -- 'forge test --fast --locked -p rk-dst -j 1' "$tmp/calls"
+mkdir -p "$tmp/cargo-home"
+printf '[build]\nrustc-wrapper = "sccache"\n' > "$tmp/cargo-home/config.toml"
+(unset CARGO_INCREMENTAL; check_shard 0 CARGO_HOME="$tmp/cargo-home" EXPECT_NO_CARGO_INCREMENTAL=1)
 check_shard 15 BUILD_RC=15
 [[ $(wc -l < "$tmp/calls") == 1 ]]
 grep -q 'compile rk-dst tests failed (exit 15)' "$tmp/summary"

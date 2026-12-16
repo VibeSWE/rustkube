@@ -46,10 +46,13 @@ jobs:
         if: matrix.libc == 'musl'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
+      # Runs on ubuntu-22.04 (glibc 2.35 floor); Forge v0.2.2 Linux binaries
+      # require glibc 2.39, so keep this portability build on Cargo/LLVM.
       - name: Build rustkube (gate)
         uses: ./.github/actions/build-rustkube
         with:
           target: ${{ matrix.target }}
+          use-forge: "false"
           cache-key: portability-${{ matrix.libc }}
 
       - name: Pack binaries (upload-artifact drops symlinks)

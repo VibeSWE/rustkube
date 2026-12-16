@@ -105,12 +105,16 @@ configure_fast_linker() {
 configure_incremental_inner_loop() {
     # Ephemeral single-VM inner loops benefit more from Cargo incremental
     # compilation than a local-only sccache wrapper (which disables incremental).
+    # On Forge, leave CARGO_INCREMENTAL unset so Forge v0.2.2 keeps cold-target
+    # store lookups and bounded solid-zstd incremental session packs active.
     local cargo_cfg="${CARGO_HOME:-${HOME:-}/.cargo}/config.toml"
     if [[ "${RUSTC_WRAPPER:-}" == *sccache* || "${CARGO_BUILD_RUSTC_WRAPPER:-}" == *sccache* ]] \
         || { [[ -r "$cargo_cfg" ]] && grep -Eq '^[^#]*rustc-wrapper[[:space:]]*=.*sccache' "$cargo_cfg" 2>/dev/null; }; then
         export RUSTC_WRAPPER=""
         export CARGO_BUILD_RUSTC_WRAPPER=""
-        export CARGO_INCREMENTAL=1
+        if [[ "$test_tool" != "forge" ]]; then
+            export CARGO_INCREMENTAL=1
+        fi
     fi
 }
 
@@ -121,6 +125,7 @@ if [[ "$check_msrv" == "1" ]] && rustup --version >/dev/null 2>&1 \
     exit 1
 fi
 
+test_tool=$(./dev --print-dev-tool)
 configure_fast_linker
 configure_incremental_inner_loop
 
@@ -138,7 +143,6 @@ run_step() {
     echo "    [verify-crate:${pkg_label}] $label passed (${elapsed}s)"
 }
 
-test_tool=$(./dev --print-dev-tool)
 echo "==> [verify-crate:${pkg_label}] test builder dev_tool=$test_tool"
 run_step "rustfmt check (${pkg_flags[*]})" ./dev fmt "${pkg_flags[@]}" -- --check
 
