@@ -1120,3 +1120,154 @@ async fn lost_sidecar_start_reply_does_not_block_init() {
     assert_eq!(h.ops_matching("start app#").len(), 1);
     h.kubelet.shutdown().await;
 }
+
+/// Legacy `/var/log/containers/<pod>_<ns>_<container>-<containerID>.log`
+/// symlinks are created once the container ID is known, survive container exit
+/// and Pod completion (`Succeeded`), coexist across restarts, and are cleaned
+/// up on Pod deletion and orphan sweeps without touching sibling pods.
+#[tokio::test(start_paused = true)]
+#[allow(clippy::too_many_lines)]
+async fn legacy_container_log_symlinks_survive_completion_restarts_and_clean_on_gc() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let layout =
+        rk_kubelet::LogLayout::from_pod_logs_dir(dir.path().join("pods")).expect("log layout");
+    let mut cfg = crate::harness::config();
+    cfg.set_log_layout(&layout);
+
+    // Pre-seed a stale orphan symlink whose pod log directory is already gone;
+    // the orphan sweep must still discover and clean it up.
+    let orphan_uid = "orphan-sym-uid-1";
+    rk_kubelet::log_layout::create_legacy_container_log_symlink(
+        &layout,
+        "default",
+        "stale-orphan",
+        orphan_uid,
+        "app",
+        "rustkube://kdeadbeef-0",
+        0,
+    )
+    .expect("seed orphan symlink");
+    let orphan_link = layout
+        .container_logs_dir
+        .join("stale-orphan_default_app-kdeadbeef-0.log");
+    assert!(orphan_link.symlink_metadata().is_ok());
+
+    let h = Harness::start_with(cfg).await;
+
+    // 1. Producing pod runs and succeeds (exit 0): legacy symlink must exist
+    // and SURVIVE Pod completion (`Succeeded`) so a second pod can mount it.
+    let mut done_pod = pod("done", vec![container("app")]);
+    done_pod.spec.restart_policy = "Never".to_owned();
+    let done_created = h.create_pod(&done_pod);
+    let done_uid = done_created.metadata.uid.clone();
+    wait_until("done Running", Duration::from_secs(30), || {
+        h.pod("done").is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    let done_cid0 = rk_kubelet::runtime::container_id(&done_uid, "app", 0);
+    let done_pod_log_dir = layout.pod_logs_dir.join(format!("default_done_{done_uid}"));
+    std::fs::create_dir_all(done_pod_log_dir.join("app")).expect("mkdir pod log");
+    std::fs::write(
+        done_pod_log_dir.join("app").join("0.log"),
+        b"2026-01-01T00:00:00Z stdout F done-output\n",
+    )
+    .expect("write log");
+
+    let done_link = layout
+        .container_logs_dir
+        .join(format!("done_default_app-{done_cid0}.log"));
+    assert_eq!(
+        std::fs::read_link(&done_link).expect("legacy symlink created"),
+        std::path::PathBuf::from(format!("../pods/default_done_{done_uid}/app/0.log"))
+    );
+
+    // Exit 0 -> Pod Succeeded; symlink MUST survive!
+    h.rt.crash(&done_cid0, 0);
+    wait_until("done Succeeded", Duration::from_secs(30), || {
+        h.pod("done").is_some_and(|p| p.status.phase == "Succeeded")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        std::fs::read_to_string(&done_link).expect("legacy symlink survives pod completion"),
+        "2026-01-01T00:00:00Z stdout F done-output\n"
+    );
+
+    // Orphan symlink was cleaned up while the completed pod's symlink remained.
+    wait_until("orphan symlink reaped", Duration::from_secs(30), || {
+        orphan_link.symlink_metadata().is_err()
+    })
+    .await;
+    assert!(done_link.symlink_metadata().is_ok());
+
+    // 2. Restarting pod creates symlinks for both attempt 0 and attempt 1.
+    let mut restart_pod = pod("restarter", vec![container("app")]);
+    restart_pod.spec.restart_policy = "Always".to_owned();
+    let restart_uid = h.create_pod(&restart_pod).metadata.uid;
+    wait_until(
+        "restarter attempt 0 running",
+        Duration::from_secs(30),
+        || {
+            h.pod("restarter")
+                .is_some_and(|p| p.status.phase == "Running")
+        },
+    )
+    .await;
+    let r_cid0 = rk_kubelet::runtime::container_id(&restart_uid, "app", 0);
+    let r_cid1 = rk_kubelet::runtime::container_id(&restart_uid, "app", 1);
+    let r_link0 = layout
+        .container_logs_dir
+        .join(format!("restarter_default_app-{r_cid0}.log"));
+    let r_link1 = layout
+        .container_logs_dir
+        .join(format!("restarter_default_app-{r_cid1}.log"));
+    assert!(r_link0.symlink_metadata().is_ok());
+
+    h.rt.crash(&r_cid0, 1);
+    wait_until(
+        "restarter attempt 1 running",
+        Duration::from_secs(60),
+        || {
+            h.pod("restarter").is_some_and(|p| {
+                status_of(&p, "app")
+                    .is_some_and(|s| s.restart_count == 1 && s.state.running.is_some())
+            })
+        },
+    )
+    .await;
+    assert!(
+        r_link0.symlink_metadata().is_ok(),
+        "attempt 0 symlink survives restart"
+    );
+    assert_eq!(
+        std::fs::read_link(&r_link1).expect("attempt 1 symlink"),
+        std::path::PathBuf::from(format!("../pods/default_restarter_{restart_uid}/app/1.log"))
+    );
+
+    // 3. Deleting `done` removes its pod log dir + legacy symlink without
+    // touching `restarter`'s symlinks.
+    h.api
+        .delete::<v1::Pod>("default", "done", None)
+        .expect("delete done");
+    wait_until("done deleted", Duration::from_secs(60), || {
+        h.pod("done").is_none() && h.kubelet.stage(&done_uid).is_none()
+    })
+    .await;
+    assert!(!done_pod_log_dir.exists());
+    assert!(done_link.symlink_metadata().is_err());
+    assert!(r_link0.symlink_metadata().is_ok());
+    assert!(r_link1.symlink_metadata().is_ok());
+
+    // Deleting `restarter` cleans up BOTH attempt 0 and attempt 1 symlinks.
+    h.api
+        .delete::<v1::Pod>("default", "restarter", None)
+        .expect("delete restarter");
+    wait_until("restarter deleted", Duration::from_secs(60), || {
+        h.pod("restarter").is_none() && h.kubelet.stage(&restart_uid).is_none()
+    })
+    .await;
+    assert!(r_link0.symlink_metadata().is_err());
+    assert!(r_link1.symlink_metadata().is_err());
+
+    h.kubelet.shutdown().await;
+}

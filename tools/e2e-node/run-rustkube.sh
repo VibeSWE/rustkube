@@ -40,7 +40,9 @@ fetch_suite "$W"
 say "starting rustkube server"
 # The suite's helpers reach the kubelet as nodes/<node>:10250/proxy/... (framework.KubeletPort, upstream's
 # fixed port) and probe loopback http://127.0.0.1:10248/healthz (device plugin specs); pass both explicitly.
-"$RK" server --kubelet-port 10250 --healthz-port 10248 > "$OUT/server.stdout" 2> "$OUT/server.log" &
+# Use upstream's /var/log/pods (with sibling /var/log/containers legacy symlinks) so ContainerLogPath
+# [NodeConformance] specs find both CRI logs and legacy container log symlinks at their standard paths.
+"$RK" server --kubelet-port 10250 --healthz-port 10248 --log-root /var/log/pods > "$OUT/server.stdout" 2> "$OUT/server.log" &
 SRV=$!
 cleanup() {
   kill -TERM "$SRV" 2>/dev/null || true

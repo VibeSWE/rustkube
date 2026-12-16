@@ -109,6 +109,8 @@ Options:
                                coredns, default-cni
   --data-dir <PATH>            Data root (default: /var/lib/rustkube as root, else
                                ~/.local/share/rustkube)
+  --log-root <PATH>            CRI pod-log root (default: <data-dir>/logs; e.g. /var/log/pods
+                               for upstream layout with sibling /var/log/containers symlinks)
   --pki-dir <PATH>             Shared cluster PKI dir (default: <data-dir>/pki)
   --bind-addr <ADDR:PORT>      HTTPS API listen address (default: 0.0.0.0:6443 on a node with
                                a real runtime so pods reach the API, else 127.0.0.1:6443)
@@ -1232,6 +1234,7 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
                 rk_kubelet::dns::normalize_cluster_domain(&value).unwrap_or(value);
         }
         "--resolv-conf" => state.cfg.resolv_conf = PathBuf::from(value),
+        "--log-root" => state.cfg.log_root = Some(PathBuf::from(value)),
         "--kubeconfig" => state.cfg.kubeconfig_out = Some(PathBuf::from(value)),
         "--audit-log" => state.cfg.audit_log_path = Some(PathBuf::from(value)),
         "--audit-policy-file" => {
@@ -4515,5 +4518,56 @@ mod tests {
         assert!(parse_args(["server", "--no-agent", "--authorization-mode=Bogus"]).is_err());
         assert!(parse_args(["server", "--no-agent", "--authorization-mode=RBAC,RBAC"]).is_err());
         assert!(parse_args(["server", "--no-agent", "--authorization-mode="]).is_err());
+    }
+
+    #[test]
+    fn parses_and_validates_log_root_flag_and_yaml_key() {
+        assert!(is_known_flag("--log-root"));
+
+        let Command::RunSingleNode(default_cfg) =
+            parse_args(["server", "--data-dir", "/tmp/rk-data"]).unwrap()
+        else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(default_cfg.log_root, None);
+        assert_eq!(
+            default_cfg.effective_log_root(),
+            PathBuf::from("/tmp/rk-data/logs")
+        );
+        assert_eq!(
+            default_cfg.log_layout(),
+            rk_kubelet::LogLayout {
+                pod_logs_dir: PathBuf::from("/tmp/rk-data/logs"),
+                container_logs_dir: PathBuf::from("/tmp/rk-data/containers"),
+            }
+        );
+
+        let Command::RunSingleNode(cfg) =
+            parse_args(["server", "--log-root", "/var/log/pods"]).unwrap()
+        else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(cfg.log_root, Some(PathBuf::from("/var/log/pods")));
+        assert_eq!(cfg.effective_log_root(), PathBuf::from("/var/log/pods"));
+        assert_eq!(
+            cfg.log_layout(),
+            rk_kubelet::LogLayout {
+                pod_logs_dir: PathBuf::from("/var/log/pods"),
+                container_logs_dir: PathBuf::from("/var/log/containers"),
+            }
+        );
+        #[cfg(unix)]
+        {
+            use crate::managed_rt::RuntimeHost as _;
+            assert_eq!(cfg.log_root(), PathBuf::from("/var/log/pods"));
+        }
+
+        // Rejects relative, `..`, `/`, and colliding `.../containers`.
+        for bad in ["logs", "/var/log/../pods", "/", "/var/log/containers"] {
+            assert!(
+                parse_args(["server", "--log-root", bad]).is_err(),
+                "--log-root {bad:?} must be rejected"
+            );
+        }
     }
 }

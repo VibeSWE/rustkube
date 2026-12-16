@@ -5212,7 +5212,7 @@ fn build_kubelet_config(
     }
     kcfg.healthz_port = healthz_port;
     kcfg.root_dir = config.data_dir.join("kubelet");
-    kcfg.log_root = config.data_dir.join("logs");
+    kcfg.set_log_layout(&config.log_layout());
     if config.local_csi {
         kcfg.labels.insert(
             rk_csi_local::TOPOLOGY_KEY.to_owned(),
@@ -5315,7 +5315,7 @@ fn install_eviction_provider(
         node_fs_stat.clone()
     };
     let rt_state_dir = config.data_dir.join("kubelet-rt");
-    let log_root = config.data_dir.join("logs");
+    let log_root = config.effective_log_root();
     let root = if fake {
         None
     } else {
@@ -5363,6 +5363,8 @@ where
 {
     let log_root = kcfg.log_root.clone();
     ensure_kubelet_dirs(&kcfg.root_dir)?;
+    rk_kubelet::log_layout::ensure_log_dirs(&config.log_layout())
+        .map_err(|e| err_kubelet(format!("create kubelet log directories: {e}")))?;
     open_kubelet_checkpoints(&mut kcfg)?;
     kcfg.device_plugins = config
         .device_plugin_dir
@@ -5831,6 +5833,8 @@ where
             staging_root,
         } => {
             ensure_kubelet_dirs(&kcfg.root_dir)?;
+            rk_kubelet::log_layout::ensure_log_dirs(&config.log_layout())
+                .map_err(|e| err_kubelet(format!("create kubelet log directories: {e}")))?;
             // F-340 (R2-11): the CRI kubelet keeps its container history
             // durably too; never the in-memory store.
             open_kubelet_checkpoints(&mut kcfg)?;

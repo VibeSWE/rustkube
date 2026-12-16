@@ -610,8 +610,8 @@ impl ResourceStatsSource for KubeletResourceStats {
 pub struct SummaryLayout {
     /// cgroup v2 mount (normally [`CGROUP_V2_ROOT`]).
     pub cgroup_root: PathBuf,
-    /// `KubeletConfig::log_root` (`<data-dir>/logs`): CRI logs at
-    /// `<ns>_<pod>_<uid>/<container>/`.
+    /// `KubeletConfig::log_root` (configured `--log-root`, defaulting to
+    /// `<data-dir>/logs`): CRI logs at `<ns>_<pod>_<uid>/<container>/`.
     pub log_root: PathBuf,
     /// `<kubelet root>/pods`: volumes at `<uid>/volumes/<name>`.
     pub pods_dir: PathBuf,

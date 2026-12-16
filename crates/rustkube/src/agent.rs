@@ -187,6 +187,8 @@ options:
                                   certificate must chain to (default: --ca-cert in
                                   bootstrap-token mode; never the kubeconfig's server CA)
   --data-dir <PATH>               agent state root (default: /var/lib/rustkube-agent)
+  --log-root <PATH>               CRI pod-log root (default: <data-dir>/logs; must match
+                                  rustkube-rt --log-root)
   --pod-cidr <CIDR>               spec.podCIDR registered for this Node
   --register-with-taints <LIST>   registration taints KEY[=VALUE]:EFFECT[,…]
                                   (EFFECT: NoSchedule, PreferNoSchedule, NoExecute)
@@ -530,6 +532,8 @@ pub struct AgentConfig {
     pub client_ca_file: Option<PathBuf>,
     /// State root (`pki/`, `kubelet/`, `logs/`).
     pub data_dir: PathBuf,
+    /// Optional CRI pod-log root override (`--log-root`; default `<data-dir>/logs`).
+    pub log_root: Option<PathBuf>,
     /// `spec.podCIDR`.
     pub pod_cidr: Option<String>,
     /// Registration taints (`--register-with-taints`).
@@ -628,6 +632,7 @@ impl AgentConfig {
             kubelet_port: None,
             client_ca_file: None,
             data_dir: PathBuf::from(DEFAULT_AGENT_DATA_DIR),
+            log_root: None,
             pod_cidr: None,
             taints: Vec::new(),
             labels: BTreeMap::new(),
@@ -667,6 +672,19 @@ impl AgentConfig {
     #[must_use]
     pub fn client_cert_path(&self) -> PathBuf {
         self.data_dir.join("pki").join(CLIENT_CERT_FILE)
+    }
+
+    /// Resolved CRI pod-log root (`--log-root`, defaulting to `<data-dir>/logs`).
+    #[must_use]
+    pub fn effective_log_root(&self) -> PathBuf {
+        self.log_layout().pod_logs_dir
+    }
+
+    /// Unified pod and legacy container log layout propagated to the kubelet
+    /// and kubelet endpoint.
+    #[must_use]
+    pub fn log_layout(&self) -> rk_kubelet::LogLayout {
+        rk_kubelet::LogLayout::resolve(&self.data_dir, self.log_root.as_deref())
     }
 
     fn registry_config(&self) -> Result<RegistryConfig, AgentError> {
@@ -721,6 +739,10 @@ impl AgentConfig {
                 "--kubelet-port with --bootstrap-kubeconfig / --kubeconfig requires \
                  --client-ca-file: the API server's CA is never trusted for kubelet clients",
             ));
+        }
+        if let Some(log_root) = &self.log_root {
+            rk_kubelet::log_layout::LogLayout::validate_pod_logs_dir(log_root)
+                .map_err(|e| agent_err(e.detail().to_owned()))?;
         }
         if let AgentRuntime::Rt { cgroup_parent, .. } = &self.runtime {
             if !cgroup_parent.is_absolute() {
@@ -794,6 +816,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut client_ca_file = None;
     let mut cgroup_parent = None;
     let mut data_dir = None;
+    let mut log_root = None;
     let mut pod_cidr = None;
     let mut fake = false;
     let mut no_default_cni = false;
@@ -922,6 +945,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             "--client-ca-file" => client_ca_file = Some(PathBuf::from(value)),
             "--cgroup-parent" => cgroup_parent = Some(PathBuf::from(value)),
             "--data-dir" => data_dir = Some(PathBuf::from(value)),
+            "--log-root" => log_root = Some(PathBuf::from(value)),
             "--pod-cidr" => pod_cidr = Some(value),
             "--runtime-socket" => socket = Some(PathBuf::from(value)),
             "--cni-conf-dir" => cni_conf = Some(PathBuf::from(value)),
@@ -1048,6 +1072,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
                 client_ca_file,
                 cgroup_parent,
                 data_dir,
+                log_root,
                 pod_cidr,
                 taints,
                 labels,
@@ -1112,6 +1137,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             client_ca_file,
             cgroup_parent,
             data_dir,
+            log_root,
             pod_cidr,
             taints,
             labels,
@@ -1143,6 +1169,7 @@ struct CommonFlags {
     client_ca_file: Option<PathBuf>,
     cgroup_parent: Option<PathBuf>,
     data_dir: Option<PathBuf>,
+    log_root: Option<PathBuf>,
     pod_cidr: Option<String>,
     taints: Vec<TaintSpec>,
     labels: BTreeMap<String, String>,
@@ -1178,6 +1205,7 @@ fn apply_common(cfg: &mut AgentConfig, f: CommonFlags) -> Result<(), String> {
     if let Some(d) = f.data_dir {
         cfg.data_dir = d;
     }
+    cfg.log_root = f.log_root;
     cfg.pod_cidr = f.pod_cidr;
     cfg.pod_overlay = f.pod_overlay;
     cfg.pod_overlay_given = f.overlay_given;
@@ -2688,7 +2716,7 @@ impl AgentKubelet {
         kcfg.internal_ips = vec![cfg.node_ip.clone()];
         kcfg.kubelet_port = i32::from(kubelet_port);
         kcfg.root_dir = cfg.data_dir.join("kubelet");
-        kcfg.log_root = cfg.data_dir.join("logs");
+        kcfg.set_log_layout(&cfg.log_layout());
         kcfg.resources = rk_kubelet::allocation::detect_host_resources(&cfg.data_dir, None);
         kcfg.pod_cidr.clone_from(&cfg.pod_cidr);
         kcfg.taints.clone_from(&cfg.taints);
@@ -2740,6 +2768,8 @@ impl AgentKubelet {
                 cni_bin_dir,
                 ..
             } => {
+                rk_kubelet::log_layout::ensure_log_dirs(&cfg.log_layout())
+                    .map_err(|e| agent_err(format!("create kubelet log directories: {e}")))?;
                 let (checkpoints, runtime) = init_agent_rt(cfg, &kcfg.root_dir, socket)?;
                 kcfg.checkpoints = Some(checkpoints);
                 kcfg.device_plugins = cfg
@@ -4589,7 +4619,7 @@ async fn start_endpoint(
         runtime,
         usage: AgentKubelet::usage_mode(cfg),
         pods: kubelet.pod_lookup(),
-        log_root: cfg.data_dir.join("logs"),
+        log_root: cfg.effective_log_root(),
         configz: kubelet.configz(cfg, node_ip),
     };
     let (task, state) = kubelet_endpoint::spawn(params, listener, bg.signal());
@@ -5919,6 +5949,50 @@ mod tests {
             &["--cluster-domain", "a\nnameserver 1.1.1.1"][..],
         ] {
             assert!(parse(bad).is_err(), "{bad:?} must be refused");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unreachable)]
+    fn parses_log_root_flag_and_validates_layout() {
+        let base = ["--bootstrap-kubeconfig", "k", "--node-name", "w"];
+        let parse = |extra: &[&str]| {
+            let mut a = base.to_vec();
+            a.extend_from_slice(extra);
+            parse_args(&args(&a))
+        };
+        let default_cfg = match parse(&["--data-dir", "/var/lib/rk-agent"]) {
+            Ok(AgentCommand::Run(cfg)) => cfg,
+            other => unreachable!("unexpected parse result: {other:?}"),
+        };
+        assert_eq!(default_cfg.log_root, None);
+        assert_eq!(
+            default_cfg.effective_log_root(),
+            PathBuf::from("/var/lib/rk-agent/logs")
+        );
+        assert_eq!(
+            default_cfg.log_layout().container_logs_dir,
+            PathBuf::from("/var/lib/rk-agent/containers")
+        );
+
+        let custom_cfg = match parse(&["--log-root", "/var/log/pods"]) {
+            Ok(AgentCommand::Run(cfg)) => cfg,
+            other => unreachable!("unexpected parse result: {other:?}"),
+        };
+        assert_eq!(custom_cfg.log_root, Some(PathBuf::from("/var/log/pods")));
+        assert_eq!(
+            custom_cfg.log_layout(),
+            rk_kubelet::LogLayout {
+                pod_logs_dir: PathBuf::from("/var/log/pods"),
+                container_logs_dir: PathBuf::from("/var/log/containers"),
+            }
+        );
+
+        for bad in ["rel/pods", "/var/log/../pods", "/", "/var/log/containers"] {
+            assert!(
+                parse(&["--log-root", bad]).is_err(),
+                "agent --log-root {bad:?} must be refused"
+            );
         }
     }
 

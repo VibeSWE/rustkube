@@ -1364,3 +1364,126 @@ async fn krew_n1_pods_log_anonymous_auth_403_401_pre_body_and_authorized() {
         handle.shutdown().await.unwrap();
     }
 }
+
+/// Custom `--log-root` propagates uniformly to `KubeletConfig`, `/configz`
+/// (`podLogsDir`), legacy `<parent>/containers` symlinks, log streaming, and
+/// pod deletion cleanup.
+#[tokio::test]
+async fn custom_log_root_unifies_configz_streaming_and_legacy_symlinks() {
+    use rustkube_rt::crilog::{CriLog, RotationPolicy};
+    use std::time::SystemTime;
+
+    let dir = tempfile::tempdir().unwrap();
+    let custom_pods_dir = dir.path().join("custom-log-root").join("pods");
+    let custom_containers_dir = dir.path().join("custom-log-root").join("containers");
+
+    let mut cfg = ServerConfig::for_tests(dir.path().join("data"));
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.node_name = "localhost".to_owned();
+    cfg.log_root = Some(custom_pods_dir.clone());
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+
+    let addr = handle.local_addr();
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let ctx = RequestContext::new(Identity::default());
+    let ca = handle.pki().ca_cert_pem().to_owned();
+    let kc = handle.pki().admin_kubeconfig(handle.server_url());
+    let admin = (kc.client_cert_pem.as_str(), kc.client_key_pem.as_str());
+
+    // 1. Kubelet `/configz` reports the configured `podLogsDir`.
+    let kubelet_addr = handle.kubelet_addr().expect("kubelet endpoint");
+    let (cz_code, cz_body) = raw_https_get(kubelet_addr, "/configz", &ca, Some(admin)).await;
+    assert_eq!(cz_code, 200, "{cz_body}");
+    let cz: serde_json::Value = serde_json::from_str(&cz_body).unwrap();
+    assert_eq!(
+        cz["kubeletconfig"]["podLogsDir"],
+        serde_json::json!(custom_pods_dir.to_string_lossy().as_ref())
+    );
+
+    // 2. Pod created on the node gets its CRI log path under `custom_pods_dir`
+    // and its legacy symlink under sibling `custom_containers_dir`.
+    remote
+        .create_typed(
+            &ctx,
+            &sample_pod("default", "custom-log-pod"),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    let pod = wait_for_pod_running(
+        &remote,
+        &ctx,
+        "default",
+        "custom-log-pod",
+        Duration::from_secs(10),
+    )
+    .await;
+    let uid = pod.metadata.uid.clone();
+    let (cid0, path0) = running_app_attempt(&handle, &uid, 0).await;
+    assert!(
+        path0.starts_with(&custom_pods_dir),
+        "container log_path {} must live under custom --log-root {}",
+        path0.display(),
+        custom_pods_dir.display()
+    );
+
+    let policy = RotationPolicy {
+        max_size: 4096,
+        max_files: 4,
+    };
+    let mut log0 = CriLog::open(&custom_pods_dir, &path0, policy).unwrap();
+    write_cri_lines(
+        &mut log0,
+        SystemTime::now(),
+        &["hello-custom-log-root".to_owned()],
+    );
+    drop(log0);
+
+    // Legacy symlink exists and resolves through `../pods/...` to the CRI log.
+    let legacy_link = custom_containers_dir.join(format!("custom-log-pod_default_app-{cid0}.log"));
+    assert_eq!(
+        std::fs::read_link(&legacy_link).expect("legacy symlink in sibling containers dir"),
+        PathBuf::from(format!("../pods/default_custom-log-pod_{uid}/app/0.log"))
+    );
+    assert!(
+        std::fs::read_to_string(&legacy_link)
+            .unwrap()
+            .contains("hello-custom-log-root")
+    );
+
+    // 3. Log streaming reads from `custom_pods_dir`.
+    let (log_code, log_body) = raw_https_get(
+        addr,
+        "/api/v1/namespaces/default/pods/custom-log-pod/log",
+        &ca,
+        Some(admin),
+    )
+    .await;
+    assert_eq!(log_code, 200, "{log_body}");
+    assert_eq!(log_body, "hello-custom-log-root\n");
+
+    // 4. Deleting the pod cleans up both `custom_pods_dir` entry and legacy symlink.
+    remote
+        .delete_typed::<rk_kubelet::api::PodObj>(
+            &ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            "custom-log-pod",
+            &rk_client_api::DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while legacy_link.symlink_metadata().is_ok()
+        || custom_pods_dir
+            .join(format!("default_custom-log-pod_{uid}"))
+            .exists()
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for pod log dir and legacy symlink cleanup"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    handle.shutdown().await.unwrap();
+}
