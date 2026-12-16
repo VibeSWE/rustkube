@@ -6,9 +6,10 @@
 # is listed in tools/kubectl-test-cmd/deviations.json.
 #
 # Free on public-repo GitHub-hosted runners. Gap-finding only: never a qualifying run, never a gate.
-# The same file lives on main and on t3/wave5-batch. Scheduled runs use the default branch's copy:
-# when the triggering ref predates the harness (main before wave5 merges), the run tests
-# t3/wave5-batch instead (or the `ref` input).
+# Runs on every push to main (docs-only pushes skipped), weekly on Sunday, and on demand, so merged
+# kubectl/API changes get a fresh RustKube-vs-upstream comparison without waiting for the schedule.
+# When a triggering ref predates the harness, the run tests t3/wave5-batch instead (or the `ref`
+# input).
 #
 # A third run (admission_variant, on by default) repeats the upstream shards with RustKube's always-on
 # admission plugins (deviations.json D-ADMISSION-VARIANT), so failures caused by that admission set
@@ -19,6 +20,9 @@
 name: kubectl test-cmd (vs upstream)
 
 on:
+  push:
+    branches: [main]
+    paths-ignore: ["**/*.md", "docs/**"]
   workflow_dispatch:
     inputs:
       ref:
@@ -234,7 +238,7 @@ jobs:
   upstream:
     name: Upstream ${{ matrix.shard }}
     needs: resolve
-    if: needs.resolve.outputs.ok == 'true' && (github.event_name == 'schedule' || inputs.upstream)
+    if: needs.resolve.outputs.ok == 'true' && (github.event_name == 'push' || github.event_name == 'schedule' || inputs.upstream)
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
@@ -276,7 +280,7 @@ jobs:
     name: Upstream+RK-admission ${{ matrix.shard }}
     # After the plain upstream shards, to stay within 6 parallel jobs per run.
     needs: [resolve, upstream]
-    if: always() && needs.resolve.outputs.ok == 'true' && (github.event_name == 'schedule' || (inputs.upstream && inputs.admission_variant))
+    if: always() && needs.resolve.outputs.ok == 'true' && (github.event_name == 'push' || github.event_name == 'schedule' || (inputs.upstream && inputs.admission_variant))
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
