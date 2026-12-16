@@ -970,9 +970,7 @@ pub fn plan_export(
                     Err(e) => {
                         p.reject(
                             key,
-                            format!(
-                                "corrupt rollback provenance original value ({writer}): {e}"
-                            ),
+                            format!("corrupt rollback provenance original value ({writer}): {e}"),
                             true,
                         );
                         continue;

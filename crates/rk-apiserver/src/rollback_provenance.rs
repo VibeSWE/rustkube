@@ -306,10 +306,7 @@ mod tests {
 
         // 1. Created by RustKube, then updated again by RustKube -> stays Created.
         let r1 = next_record(None, "bootstrap", None, v1).expect("created");
-        assert_eq!(
-            ProvenanceRecord::decode(&r1.encode()).unwrap(),
-            r1
-        );
+        assert_eq!(ProvenanceRecord::decode(&r1.encode()).unwrap(), r1);
         let r2 = next_record(Some(r1), "node-config", Some(v1), v2).expect("still created");
         assert!(matches!(
             r2,

@@ -183,7 +183,8 @@ where
         let raw = self.inner.create(ctx, collection, body, opts).await?;
         if opts.dry_run.is_empty() {
             if let Some(name) = extract_object_name(&raw.body) {
-                if let Some(key) = tracked_storage_key(&collection.gvr, &collection.namespace, &name)
+                if let Some(key) =
+                    tracked_storage_key(&collection.gvr, &collection.namespace, &name)
                 {
                     let before = self
                         .pre_delete

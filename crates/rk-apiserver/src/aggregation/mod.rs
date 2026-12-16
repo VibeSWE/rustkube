@@ -2171,12 +2171,10 @@ where
         };
         let mut attempt = 0usize;
         loop {
-            let before = crate::rollback_provenance::read_raw_value(
-                self.store.as_ref(),
-                &storage_key,
-            )
-            .await
-            .map_err(map_store_err)?;
+            let before =
+                crate::rollback_provenance::read_raw_value(self.store.as_ref(), &storage_key)
+                    .await
+                    .map_err(map_store_err)?;
             let cur = self
                 .lookup::<ConfigMap>(EXTENSION_AUTH_NAMESPACE, EXTENSION_AUTH_CONFIGMAP)
                 .await?;

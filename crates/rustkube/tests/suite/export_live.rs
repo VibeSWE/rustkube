@@ -750,7 +750,10 @@ fn k3s_rollback_with_provenance_omits_rustkube_artifacts_and_preserves_operator_
             ..ObjectMeta::default()
         },
         data: Some(BTreeMap::from([
-            ("client-ca-file".to_owned(), "K3S-ORIGINAL-CLIENT-CA".to_owned()),
+            (
+                "client-ca-file".to_owned(),
+                "K3S-ORIGINAL-CLIENT-CA".to_owned(),
+            ),
             (
                 "requestheader-client-ca-file".to_owned(),
                 "K3S-ORIGINAL-FRONT-PROXY-CA".to_owned(),
@@ -812,7 +815,10 @@ fn k3s_rollback_with_provenance_omits_rustkube_artifacts_and_preserves_operator_
         }
     };
     let k3s_kvs = vec![
-        kv("/bootstrap/abcdef0123456789", b"k3s-bootstrap-blob".to_vec()),
+        kv(
+            "/bootstrap/abcdef0123456789",
+            b"k3s-bootstrap-blob".to_vec(),
+        ),
         kv(
             "/registry/namespaces/default",
             pb_bytes(mk_ns("default", "uid-ns-default")),
@@ -931,7 +937,10 @@ fn k3s_rollback_with_provenance_omits_rustkube_artifacts_and_preserves_operator_
                 &GetOptions::default(),
             )
             .await;
-        assert!(rk_sc.is_ok(), "local-csi must exist while running on RustKube");
+        assert!(
+            rk_sc.is_ok(),
+            "local-csi must exist while running on RustKube"
+        );
 
         let rk_nc = admin
             .get(
