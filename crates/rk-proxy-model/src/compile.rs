@@ -549,6 +549,15 @@ fn parse_session_affinity(svc: &Service) -> SessionAffinity {
     }
 }
 
+fn is_ignored_service(svc: &Service) -> bool {
+    svc.metadata.name.is_empty()
+        || svc
+            .metadata
+            .labels
+            .as_ref()
+            .is_some_and(|labels| labels.contains_key(LABEL_SERVICE_PROXY_NAME))
+}
+
 fn compile_service_into<'a>(
     config: &ProxyConfig,
     svc: &Service,
@@ -556,18 +565,7 @@ fn compile_service_into<'a>(
     scratch: &mut EndpointScratch<'a>,
     out_services: &mut BTreeMap<ServicePortId, ServicePortRule>,
 ) {
-    if svc.metadata.name.is_empty() {
-        return;
-    }
-    // Upstream kube-proxy's Service informer has a label selector
-    // `!service.kubernetes.io/service-proxy-name`: any Service carrying the
-    // label is handled by an alternative proxy and ignored here.
-    if svc
-        .metadata
-        .labels
-        .as_ref()
-        .is_some_and(|labels| labels.contains_key(LABEL_SERVICE_PROXY_NAME))
-    {
+    if is_ignored_service(svc) {
         return;
     }
     let kind = ServiceKind::parse(&svc.spec.type_);
