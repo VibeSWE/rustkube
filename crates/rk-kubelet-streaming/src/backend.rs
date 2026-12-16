@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::RwLock;
 
+use bytes::Bytes;
 use rk_crilog::RotationStamp;
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags};
 
@@ -886,6 +887,16 @@ pub trait StreamingBackend: Send + Sync + 'static {
         })
     }
 
+    /// JSON `PodList` served on kubelet `/pods`.
+    fn kubelet_pods(&self) -> BoxFuture<'static, Result<Bytes, BackendError>> {
+        Box::pin(core::future::ready(Ok(empty_pod_list())))
+    }
+
+    /// JSON `PodList` served on kubelet `/runningpods/`.
+    fn kubelet_running_pods(&self) -> BoxFuture<'static, Result<Bytes, BackendError>> {
+        Box::pin(core::future::ready(Ok(empty_pod_list())))
+    }
+
     /// Async liveness probe bound to a specific followed attempt (`followed_dirs` +
     /// `followed_file_name`), allowing runtimes to report log-drain completion for that
     /// exact attempt even after a successor attempt has started. Defaults to
@@ -898,6 +909,11 @@ pub trait StreamingBackend: Send + Sync + 'static {
     ) -> BoxFuture<'static, Result<ContainerLogStatus, BackendError>> {
         self.resolve_log_status(target)
     }
+}
+
+/// Empty Kubernetes `v1.PodList` JSON document.
+fn empty_pod_list() -> Bytes {
+    Bytes::from_static(br#"{"apiVersion":"v1","kind":"PodList","metadata":{},"items":[]}"#)
 }
 
 /// Parse a CRI `<attempt>.log` file name into its container restart attempt index.

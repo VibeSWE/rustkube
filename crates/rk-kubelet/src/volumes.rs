@@ -89,6 +89,9 @@ pub enum VolumeKind {
         payload: Payload,
         /// tmpfs-backed (Secret / token bytes never reach disk).
         memory: bool,
+        /// The pod's `securityContext.fsGroup`: payload files get this group
+        /// and the read-only group permission bits.
+        fs_group: Option<u32>,
     },
     /// `persistentVolumeClaim` bound to a CSI PV (published by the
     /// [`CsiVolumeHost`]).
@@ -3447,6 +3450,7 @@ pub fn plan_volumes(
                 plugin: "configMap",
                 payload,
                 memory: false,
+                fs_group: fsg,
             }
         } else if let Some(s) = &src.secret {
             let items = key_to_paths(&s.items);
@@ -3465,6 +3469,7 @@ pub fn plan_volumes(
                 plugin: "secret",
                 payload,
                 memory: true,
+                fs_group: fsg,
             }
         } else if let Some(d) = &src.downward_api {
             let items = downward_items(pod, &d.items, facts)?;
@@ -3479,12 +3484,14 @@ pub fn plan_volumes(
                 plugin: "downwardAPI",
                 payload,
                 memory: false,
+                fs_group: fsg,
             }
         } else if let Some(p) = &src.projected {
             VolumeKind::Payload {
                 plugin: "projected",
                 payload: plan_projected(pod, name, p, sources, facts)?,
                 memory: true,
+                fs_group: fsg,
             }
         } else if let Some((claim_name, read_only)) = volume_claim(pod, vol) {
             match sources.claims.get(&claim_name) {
@@ -4571,12 +4578,19 @@ impl HostVolumeManager {
                 None
             }
             VolumeKind::Payload {
-                payload, memory, ..
+                payload,
+                memory,
+                fs_group,
+                ..
             } => {
                 let validated =
                     rk_projected::validate_payload(payload).map_err(|e| vol_err(name, &e))?;
                 fp.write(b"payload");
                 fp.write(&[u8::from(*memory && self.memory_backed)]);
+                if let Some(gid) = fs_group {
+                    fp.write(b"fsGroup");
+                    fp.write(&gid.to_le_bytes());
+                }
                 for (path, f) in &validated {
                     fp.write_len(path.len());
                     fp.write(path.as_bytes());
@@ -4710,7 +4724,12 @@ impl HostVolumeManager {
                     iv,
                 )
             }
-            (VolumeKind::Payload { memory, .. }, Some(validated)) => {
+            (
+                VolumeKind::Payload {
+                    memory, fs_group, ..
+                },
+                Some(validated),
+            ) => {
                 // Kubelet-owned kind metadata first: a tmpfs is never mounted
                 // without it (the shutdown release relies on it).
                 mark_volume(markers.payload, name)?;
@@ -4727,6 +4746,11 @@ impl HostVolumeManager {
                 .map_err(|e| vol_err(name, &e))?;
                 let mut writer =
                     rk_projected::AtomicWriter::new(vol.dir()).map_err(|e| vol_err(name, &e))?;
+                if let Some(gid) = *fs_group {
+                    let mut opts = rk_mount::FsGroupOptions::new(gid);
+                    opts.read_only = true;
+                    writer = writer.with_fs_group(opts);
+                }
                 writer.write(validated).map_err(|e| vol_err(name, &e))?;
                 self.payload_writes
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -6043,6 +6067,7 @@ mod lock_tests {
                 plugin: "configMap",
                 payload,
                 memory: false,
+                fs_group: None,
             },
         }
     }
@@ -6827,6 +6852,7 @@ mod shutdown_plan_tests {
                 plugin,
                 payload,
                 memory: true,
+                fs_group: None,
             },
         }
     }
@@ -7264,6 +7290,7 @@ mod shutdown_release_tests {
                     plugin: "projected",
                     payload,
                     memory: token_memory,
+                    fs_group: None,
                 },
             },
             VolumePlan {

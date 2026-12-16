@@ -56,10 +56,10 @@ use crate::error::{Error, ErrorKind, Result, err};
 use crate::events::{EventTarget, EventType, reason};
 use crate::eviction::EvictionRequest;
 use crate::lifecycle::{
-    backoff_key, container_argv, has_privileged_container, kubernetes_service_env, log_path,
-    log_rel_path, pod_grace, pod_resource_limits, pod_service_env, probe_kill_grace,
-    pull_backoff_key, pull_policy, resolve_env_with_service, resource_limits, security_config,
-    should_restart,
+    backoff_key, container_argv, container_restartable, container_should_restart,
+    has_privileged_container, kubernetes_service_env, log_path, log_rel_path, pod_grace,
+    pod_resource_limits, pod_service_env, probe_kill_grace, pull_backoff_key, pull_policy,
+    resolve_env_with_service, resource_limits, security_config,
 };
 use crate::probes::{ProbeKind, ProbeTarget, run_hook};
 use crate::runtime::{
@@ -69,7 +69,7 @@ use crate::runtime::{
 };
 use crate::status::{
     ContainerView, PodStatusInput, PodStatusMemo, is_sidecar, is_terminal_phase,
-    regular_containers_done, rejected_pod_status, restart_policy,
+    regular_containers_done, rejected_pod_status,
 };
 use crate::termination_order::TerminationOrdering;
 use crate::volume_expansion::{
@@ -1486,6 +1486,7 @@ impl<E: KubeletEnv> Worker<E> {
         }
     }
 
+    #[allow(clippy::cognitive_complexity)]
     async fn run(&mut self) {
         if self.sh.registry.is_gated(&self.uid) {
             let reg = &self.sh.registry;
@@ -1596,6 +1597,19 @@ impl<E: KubeletEnv> Worker<E> {
         }
         if self.shutting_down() {
             return;
+        }
+        // Graceful deletion: publish the still-running (non-terminal) pod as
+        // not-ready before cleanup starts so Services drop it immediately
+        // unless `publishNotReadyAddresses` is set; the final terminal status
+        // is written by `write_terminating_status` once containers stop.
+        if self.is_deleting()
+            && self.st.failed.is_none()
+            && !is_terminal_phase(&self.pod.status.phase)
+        {
+            if let Err(e) = Box::pin(self.write_deleting_status()).await {
+                self.record("", EventType::Warning, reason::FAILED_SYNC, &e.to_string())
+                    .await;
+            }
         }
         if Box::pin(self.terminate()).await {
             Box::pin(self.finish()).await;
@@ -1969,13 +1983,16 @@ impl<E: KubeletEnv> Worker<E> {
     /// restarts) is still owed to one of the reported containers: the pod is
     /// not done even if every container is currently terminated.
     fn restart_in_flight(&self, status: &v1::PodStatus) -> bool {
-        let never = restart_policy(&self.pod) == "Never";
         status.container_statuses.iter().any(|s| {
+            let Some(c) = app_containers(&self.pod).iter().find(|c| c.name == s.name) else {
+                return false;
+            };
             s.container_id
                 .strip_prefix(crate::status::CONTAINER_ID_PREFIX)
                 .is_some_and(|id| {
                     self.st.spec_changed.contains(id)
-                        || (!never && self.st.probe_killed.contains(id))
+                        || (container_restartable(c, &self.pod.spec)
+                            && self.st.probe_killed.contains(id))
                 })
         })
     }
@@ -4483,13 +4500,14 @@ impl<E: KubeletEnv> Worker<E> {
         Ok(())
     }
 
-    /// `true` if an exited container must be restarted: `restartPolicy`, or
-    /// a kubelet-initiated kill (probe failure unless `Never`; spec change always).
-    fn wants_restart(&self, policy: &str, x: &ContainerInfo) -> bool {
+    /// `true` if an exited container must be restarted: container rules /
+    /// container restartPolicy / pod restartPolicy, or a kubelet-initiated
+    /// kill (probe failure when the container is restartable; spec change always).
+    fn wants_restart(&self, c: &v1::Container, x: &ContainerInfo) -> bool {
         let code = x.exit.as_ref().map_or(0, |e| e.code);
-        should_restart(policy, code)
+        container_should_restart(c, &self.pod.spec, code)
             || self.st.spec_changed.contains(&x.id)
-            || (policy != "Never" && self.st.probe_killed.contains(&x.id))
+            || (container_restartable(c, &self.pod.spec) && self.st.probe_killed.contains(&x.id))
     }
 
     fn started(&self, cur: &ContainerInfo, c: &v1::Container) -> bool {
@@ -4512,22 +4530,16 @@ impl<E: KubeletEnv> Worker<E> {
         if apps.is_empty() {
             return false;
         }
-        let policy = restart_policy(&self.pod);
-        if policy == "Always" {
-            return false;
-        }
         apps.iter().all(|c| {
             groups
                 .get(&c.name)
                 .and_then(|g| g.current.as_ref())
-                .is_some_and(|x| {
-                    x.state == ContainerRunState::Exited && !self.wants_restart(policy, x)
-                })
+                .is_some_and(|x| x.state == ContainerRunState::Exited && !self.wants_restart(c, x))
         })
     }
 
     fn init_failed_terminal(&self, groups: &HashMap<String, Incarnations>) -> bool {
-        if self.st.initialized || restart_policy(&self.pod) != "Never" {
+        if self.st.initialized {
             return false;
         }
         let progress = self
@@ -4539,9 +4551,11 @@ impl<E: KubeletEnv> Worker<E> {
                 continue;
             }
             if let Some(x) = groups.get(&c.name).and_then(|g| g.current.as_ref()) {
+                let code = x.exit.as_ref().map_or(0, |e| e.code);
                 if x.state == ContainerRunState::Exited
                     && !x.succeeded()
                     && !self.st.spec_changed.contains(&x.id)
+                    && !container_should_restart(c, &self.pod.spec, code)
                     && self
                         .st
                         .started_image
@@ -4565,7 +4579,6 @@ impl<E: KubeletEnv> Worker<E> {
     /// containers — even across a kubelet restart.
     async fn sync_init(&mut self, groups: &HashMap<String, Incarnations>) -> Result<bool> {
         let pod = Arc::clone(&self.pod);
-        let never = restart_policy(&pod) == "Never";
         let init_len = pod.spec.init_containers.len();
         if self.st.initialized {
             self.st.init_progress = init_len;
@@ -4638,7 +4651,7 @@ impl<E: KubeletEnv> Worker<E> {
                     return Ok(false);
                 }
                 Some(x) if x.state == ContainerRunState::Exited => {
-                    if !never || self.st.spec_changed.contains(&x.id) {
+                    if self.wants_restart(c, x) {
                         Box::pin(self.restart(c, x, true)).await?;
                     }
                     return Ok(false);
@@ -4664,13 +4677,12 @@ impl<E: KubeletEnv> Worker<E> {
     /// App containers (`restartPolicy`, CrashLoopBackOff).
     async fn sync_app(&mut self, groups: &HashMap<String, Incarnations>) -> Result<()> {
         let pod = Arc::clone(&self.pod);
-        let policy = restart_policy(&pod).to_owned();
         for c in app_containers(&pod) {
             match groups.get(&c.name).and_then(|g| g.current.as_ref()) {
                 Some(x) if x.is_running() => {}
                 Some(x) if x.state == ContainerRunState::Unknown => self.stop_unknown(x).await,
                 Some(x) if x.state == ContainerRunState::Exited => {
-                    if self.wants_restart(&policy, x) {
+                    if self.wants_restart(c, x) {
                         Box::pin(self.restart(c, x, false)).await?;
                     }
                 }
@@ -5723,12 +5735,12 @@ impl<E: KubeletEnv> Worker<E> {
         };
         // A stale waiting reason never masks a running container.
         let waiting = waiting.filter(|_| running.is_none());
-        let never = restart_policy(&self.pod) == "Never";
+        let restartable = container_restartable(c, &self.pod.spec);
         let restart_pending = !terminating
             && inc.current.as_ref().is_some_and(|x| {
                 x.state == ContainerRunState::Exited
                     && (self.st.spec_changed.contains(&x.id)
-                        || (!never && self.st.probe_killed.contains(&x.id)))
+                        || (restartable && self.st.probe_killed.contains(&x.id)))
             });
         let started_image = inc
             .current
@@ -5971,9 +5983,22 @@ impl<E: KubeletEnv> Worker<E> {
         self.write_status_with_groups(terminating, None).await
     }
 
+    async fn write_deleting_status(&mut self) -> Result<Arc<v1::PodStatus>> {
+        self.write_status_inner(false, true, None).await
+    }
+
     async fn write_status_with_groups(
         &mut self,
         terminating: bool,
+        observed: Option<&HashMap<String, Incarnations>>,
+    ) -> Result<Arc<v1::PodStatus>> {
+        self.write_status_inner(terminating, false, observed).await
+    }
+
+    async fn write_status_inner(
+        &mut self,
+        terminating: bool,
+        deleting: bool,
         observed: Option<&HashMap<String, Incarnations>>,
     ) -> Result<Arc<v1::PodStatus>> {
         self.st.term_pending = false;
@@ -5994,6 +6019,7 @@ impl<E: KubeletEnv> Worker<E> {
             pod_ips: self.st.pod_ips.clone(),
             start_time: self.st.start_time,
             terminating,
+            deleting,
             failed: self.st.failed.clone(),
             ..PodStatusInput::default()
         };

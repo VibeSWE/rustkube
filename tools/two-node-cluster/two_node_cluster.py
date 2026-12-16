@@ -471,7 +471,19 @@ def plan_violations(p: Plan) -> list[str]:
         v.append(f"--mvcc-stats-secs {p.mvcc_stats_secs!r} must be an integer 0..3600")
     # ---- ports ----
     ports = {"api": p.api_port, "metrics": p.metrics_port, "kubelet": p.kubelet_port, "agent kubelet": p.agent_kubelet_port}
-    if len(set(ports.values())) != len(ports):
+    # Upstream conformance e2e probes the node IP on the canonical kubelet port
+    # 10250; the conformance profile never coexists with K3s, so both nodes may
+    # share 10250 (they are distinct hosts with distinct IPs).
+    shared_kubelet_10250 = (
+        p.cni_profile == "conformance"
+        and p.server_host != p.agent_host
+        and p.kubelet_port == 10250
+        and p.agent_kubelet_port == 10250
+        and p.api_port != 10250
+        and p.metrics_port != 10250
+        and p.api_port != p.metrics_port
+    )
+    if len(set(ports.values())) != len(ports) and not shared_kubelet_10250:
         v.append(f"ports must be distinct: {ports}")
     try:
         npr = parse_port_range(p.node_port_range)
@@ -484,7 +496,7 @@ def plan_violations(p: Plan) -> list[str]:
     for name, port in ports.items():
         if not 1024 < port < 65536:
             v.append(f"{name} port {port} must be in 1025-65535")
-        if port in K3S_TCP_PORTS:
+        if port in K3S_TCP_PORTS and p.cni_profile != "conformance":
             v.append(f"{name} port {port} collides with a K3s port")
         if port in RUSTKUBE_DEFAULT_TCP_PORTS:
             v.append(f"{name} port {port} collides with a default RustKube port (other instances)")
@@ -2374,12 +2386,17 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--agent-ip", help="node B IPv4 (default: --iface address)")
         sp.add_argument("--api-port", type=int, default=DEFAULT_API_PORT)
         sp.add_argument("--metrics-port", type=int, default=DEFAULT_METRICS_PORT)
-        sp.add_argument("--kubelet-port", type=int, default=DEFAULT_KUBELET_PORT, help="node A kubelet API port")
+        sp.add_argument(
+            "--kubelet-port",
+            type=int,
+            default=None,
+            help=f"node A kubelet API port (default {DEFAULT_KUBELET_PORT}; 10250 with --cni-profile conformance)",
+        )
         sp.add_argument(
             "--agent-kubelet-port",
             type=int,
-            default=DEFAULT_AGENT_KUBELET_PORT,
-            help=f"node B `rustkube agent --kubelet-port` (default {DEFAULT_AGENT_KUBELET_PORT})",
+            default=None,
+            help=f"node B `rustkube agent --kubelet-port` (default {DEFAULT_AGENT_KUBELET_PORT}; 10250 with --cni-profile conformance)",
         )
         sp.add_argument("--cluster-cidr", default=DEFAULT_CLUSTER_CIDR)
         sp.add_argument("--server-pod-cidr", default=DEFAULT_SERVER_POD_CIDR)
@@ -2430,6 +2447,9 @@ def build_parser() -> argparse.ArgumentParser:
 def plan_from_args(a: argparse.Namespace) -> Plan:
     if a.cmd == "teardown":
         return Plan(run_id=a.run_id, server_host=a.server_host, agent_host=a.agent_host, server_bin_dir="/unused", agent_bin_dir="/unused", server_cni_bin_dir="/unused", agent_cni_bin_dir="/unused", remote_base=a.remote_base)
+    profile = getattr(a, "cni_profile", "isolated")
+    default_kubelet_port = 10250 if profile == "conformance" else DEFAULT_KUBELET_PORT
+    default_agent_kubelet_port = 10250 if profile == "conformance" else DEFAULT_AGENT_KUBELET_PORT
     return Plan(
         run_id=a.run_id or new_run_id(),
         server_host=a.server_host,
@@ -2445,15 +2465,15 @@ def plan_from_args(a: argparse.Namespace) -> Plan:
         agent_ip=a.agent_ip,
         api_port=a.api_port,
         metrics_port=a.metrics_port,
-        kubelet_port=a.kubelet_port,
-        agent_kubelet_port=a.agent_kubelet_port,
+        kubelet_port=default_kubelet_port if a.kubelet_port is None else a.kubelet_port,
+        agent_kubelet_port=default_agent_kubelet_port if a.agent_kubelet_port is None else a.agent_kubelet_port,
         cluster_cidr=a.cluster_cidr,
         server_pod_cidr=a.server_pod_cidr,
         agent_pod_cidr=a.agent_pod_cidr,
         service_cidr=a.service_cidr,
         cluster_dns=a.cluster_dns,
         node_port_range=a.node_port_range
-        or (CONFORMANCE_NODE_PORT_RANGE if getattr(a, "cni_profile", "isolated") == "conformance" else DEFAULT_NODE_PORT_RANGE),
+        or (CONFORMANCE_NODE_PORT_RANGE if profile == "conformance" else DEFAULT_NODE_PORT_RANGE),
         k3s_cidrs=[c.strip() for c in a.k3s_cidrs.split(",") if c.strip()],
         k3s_node_port_range=a.k3s_node_port_range,
         agent_proxy=not a.no_agent_proxy,
@@ -2461,7 +2481,7 @@ def plan_from_args(a: argparse.Namespace) -> Plan:
         image=a.image,
         e2e_test=a.e2e_test,
         resolv_conf=a.resolv_conf,
-        cni_profile=getattr(a, "cni_profile", "isolated"),
+        cni_profile=profile,
         mvcc_stats_secs=getattr(a, "mvcc_stats_secs", 0),
     )
 

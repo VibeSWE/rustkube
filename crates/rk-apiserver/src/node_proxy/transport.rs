@@ -330,6 +330,7 @@ pub(crate) struct Dialer {
     pub(crate) max_headers: usize,
     pub(crate) max_head_bytes: usize,
     pub(crate) allow_non_global_unicast: bool,
+    pub(crate) allow_host_network_pods: bool,
 }
 
 impl Dialer {
@@ -1137,6 +1138,7 @@ mod tests {
             max_headers: 100,
             max_head_bytes: 64 * 1024,
             allow_non_global_unicast: true,
+            allow_host_network_pods: false,
         }
     }
 

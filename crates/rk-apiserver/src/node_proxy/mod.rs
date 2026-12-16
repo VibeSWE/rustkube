@@ -563,6 +563,7 @@ impl NodeProxy {
                 max_headers: cfg.max_response_headers,
                 max_head_bytes: cfg.max_response_head_bytes,
                 allow_non_global_unicast: cfg.allow_non_global_unicast,
+                allow_host_network_pods: cfg.allow_host_network_pods,
             },
             preferred_address_types,
             default_kubelet_port,
@@ -1024,6 +1025,7 @@ impl NodeProxy {
         let ns = route.namespace.as_str();
         let snp = route.target()?;
         let allow = self.dialer.allow_non_global_unicast;
+        let allow_host_network = allow || self.dialer.allow_host_network_pods;
         let located = match (route.kind, opts) {
             (ProxyKind::PodLog, Decoded::Log(o)) => {
                 let pod = target::get_pod(p, ns, snp.name).await?;
@@ -1072,7 +1074,7 @@ impl NodeProxy {
             }
             (ProxyKind::PodProxy, Decoded::Proxy { path }) => {
                 let pod = target::get_pod(p, ns, snp.name).await?;
-                target::guard_host_network(&pod, allow)?;
+                target::guard_host_network(&pod, allow_host_network)?;
                 let (ip, port) = target::pod_proxy_target(&pod, snp.scheme, snp.port)?;
                 let up = Upstream {
                     via: Via::Endpoint {
@@ -1092,7 +1094,8 @@ impl NodeProxy {
                 )
             }
             (ProxyKind::ServiceProxy, Decoded::Proxy { path }) => {
-                let (ip, port) = target::service_target(p, ns, snp.name, snp.port, allow).await?;
+                let (ip, port) =
+                    target::service_target(p, ns, snp.name, snp.port, allow_host_network).await?;
                 let up = Upstream {
                     via: Via::Endpoint {
                         https: snp.scheme == "https",

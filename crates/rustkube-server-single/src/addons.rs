@@ -138,6 +138,9 @@ struct ProxyRuntime {
     /// Exclusive `(netns, table)` ownership, held from before the table can
     /// exist until teardown finished.
     ownership: TableOwnership,
+    /// Node-local kube-proxy self-check URLs (`/healthz` :10256, `/proxyMode`
+    /// :10249), when their fixed ports could be bound.
+    status_servers: Option<crate::kube_proxy_urls::KubeProxyStatusServers>,
 }
 
 impl<S: ControlPlaneStore> Addons<S>
@@ -388,11 +391,16 @@ where
             Box::pin(proxy.run_retaining(&factory, sig)).await
         });
         let synced_handle = handle.clone();
+        let status_servers =
+            crate::kube_proxy_urls::KubeProxyStatusServers::start(config.proxy_mode.as_str())
+                .await
+                .ok();
         self.proxy = Some(Box::new(ProxyRuntime {
             handle,
             stop,
             task,
             ownership,
+            status_servers,
         }));
         tokio::select! {
             () = cancel.cancelled() => Err(err_cancelled("startup cancelled during rk-proxy sync")),
@@ -446,6 +454,7 @@ where
                 stop,
                 task,
                 ownership,
+                status_servers,
             } = *p;
             stop.shutdown();
             handle.shutdown();
@@ -456,6 +465,9 @@ where
                     format!("rk-proxy run task failed: {e}"),
                 )),
             });
+            if let Some(servers) = status_servers {
+                servers.shutdown().await;
+            }
             let res = tokio::task::spawn_blocking(move || {
                 let out = finish_proxy_run(outcome, &ownership, on_stop);
                 drop(ownership);

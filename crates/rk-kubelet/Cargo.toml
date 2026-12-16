@@ -29,6 +29,7 @@ rk-csi-node.workspace = true
 rk-device-plugin.workspace = true
 rk-event-record.workspace = true
 rk-informer.workspace = true
+rk-metrics.workspace = true
 rk-mount.workspace = true
 rk-projected.workspace = true
 rk-volume-binding.workspace = true

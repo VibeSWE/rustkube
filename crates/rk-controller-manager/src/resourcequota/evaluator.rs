@@ -12,6 +12,7 @@ use rk_api_core::{
     ScopedResourceSelectorRequirement, Service, WeightedPodAffinityTerm,
 };
 use rk_api_meta::wellknown::{Format, Quantity};
+use rk_api_resource::ResourceClaim;
 
 /// `v1.ResourceList`.
 pub type ResourceList = BTreeMap<String, Quantity>;
@@ -29,6 +30,12 @@ const REQUESTS_PREFIX: &str = "requests.";
 const HUGEPAGES_PREFIX: &str = "hugepages-";
 const REQUESTS_HUGEPAGES_PREFIX: &str = "requests.hugepages-";
 const DEVICE_CLASS_PREFIX: &str = "deviceclass.resource.kubernetes.io/";
+/// Upstream `corev1.ResourceClaimsPerClass`: `<class>.deviceclass.resource.k8s.io/devices`.
+const RESOURCE_CLAIM_DEVICE_SUFFIX: &str = ".deviceclass.resource.k8s.io/devices";
+/// Upstream `claimEvaluator`'s `ClaimObjectCountName`.
+const COUNT_RESOURCE_CLAIMS: &str = "count/resourceclaims.resource.k8s.io";
+/// Upstream `resourceapi.AllocationResultsMaxSize` (worst-case count for `All`).
+const ALLOCATION_RESULTS_MAX_SIZE: i64 = 32;
 const BETA_STORAGE_CLASS_ANNOTATION: &str = "volume.beta.kubernetes.io/storage-class";
 
 /// `podResources`.
@@ -556,6 +563,82 @@ pub fn pod_matches_scope(
 }
 
 // ---------------------------------------------------------------------------
+// ResourceClaims (DRA quota evaluator: `pkg/quota/v1/evaluator/core/resource_claims.go`)
+// ---------------------------------------------------------------------------
+
+/// `claimEvaluator.MatchingResources`: the ResourceClaim object count
+/// (`count/resourceclaims.resource.k8s.io`) and the per-device-class quota
+/// names (`<class>.deviceclass.resource.k8s.io/devices`).
+#[must_use]
+pub fn resource_claim_matching_resources(input: &[String]) -> Vec<String> {
+    input
+        .iter()
+        .filter(|name| {
+            name.as_str() == COUNT_RESOURCE_CLAIMS
+                || name
+                    .strip_suffix(RESOURCE_CLAIM_DEVICE_SUFFIX)
+                    .is_some_and(|class| !class.is_empty())
+        })
+        .cloned()
+        .collect()
+}
+
+fn requested_device_count(mode: &str, count: i64) -> i64 {
+    match mode {
+        "ExactCount" => count.max(0),
+        "All" => ALLOCATION_RESULTS_MAX_SIZE,
+        _ => 0,
+    }
+}
+
+fn add_count(list: &mut ResourceList, name: String, n: i64) {
+    let q = count(n);
+    let next = list
+        .get(&name)
+        .and_then(|cur| cur.checked_add(&q))
+        .unwrap_or(q);
+    list.insert(name, next);
+}
+
+/// `claimEvaluator.Usage`: one claim, plus the worst-case number of
+/// devices requested per device class (`firstAvailable` charges the maximum
+/// of its subrequests per class; `exactly` charges its allocation count).
+#[must_use]
+pub fn resource_claim_usage(claim: &ResourceClaim) -> ResourceList {
+    let mut result = ResourceList::new();
+    result.insert(COUNT_RESOURCE_CLAIMS.to_owned(), count(1));
+    for request in claim.spec.devices.requests.iter().flatten() {
+        if !request.first_available.is_empty() {
+            let mut max_by_class: BTreeMap<String, i64> = BTreeMap::new();
+            for sub in &request.first_available {
+                let n = requested_device_count(&sub.allocation_mode, sub.count);
+                let entry = max_by_class
+                    .entry(sub.device_class_name.clone())
+                    .or_insert(0);
+                if n > *entry {
+                    *entry = n;
+                }
+            }
+            for (class, n) in max_by_class {
+                add_count(
+                    &mut result,
+                    format!("{class}{RESOURCE_CLAIM_DEVICE_SUFFIX}"),
+                    n,
+                );
+            }
+        } else if let Some(exact) = request.exactly.as_deref() {
+            let n = requested_device_count(&exact.allocation_mode, exact.count);
+            add_count(
+                &mut result,
+                format!("{}{RESOURCE_CLAIM_DEVICE_SUFFIX}", exact.device_class_name),
+                n,
+            );
+        }
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
 // Services
 // ---------------------------------------------------------------------------
 
@@ -684,8 +767,11 @@ pub fn counted_resource(name: &str) -> Option<(&str, &str)> {
     }
     let rest = name.strip_prefix("count/")?;
     let (resource, group) = rest.split_once('.').unwrap_or((rest, ""));
-    let special =
-        group.is_empty() && matches!(resource, "pods" | "services" | "persistentvolumeclaims");
+    let special = (group.is_empty()
+        && matches!(resource, "pods" | "services" | "persistentvolumeclaims"))
+        // ResourceClaims are evaluated (including their object count) by the
+        // dedicated DRA evaluator, like upstream's `claimEvaluator`.
+        || (group == "resource.k8s.io" && resource == "resourceclaims");
     (!resource.is_empty() && !special).then_some((group, resource))
 }
 

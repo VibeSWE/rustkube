@@ -41,6 +41,9 @@ pub const SUBRESOURCE_HEALTHZ: &str = "healthz";
 /// Kubelet `nodes/configz` subresource (`/configz`, upstream
 /// `KubeletFineGrainedAuthz`).
 pub const SUBRESOURCE_CONFIGZ: &str = "configz";
+/// Kubelet `nodes/pods` subresource (`/pods`, `/runningpods/`, upstream
+/// `KubeletFineGrainedAuthz`).
+pub const SUBRESOURCE_PODS: &str = "pods";
 
 /// Returns `true` when `identity` represents an anonymous or unauthenticated caller
 /// (`system:anonymous` or member of `system:unauthenticated`).
@@ -290,10 +293,12 @@ pub fn http_method_to_verb(method: &Method) -> &'static str {
 pub fn route_permission(route: &Route, method: &Method) -> RoutePermission {
     let verb = http_method_to_verb(method);
     let subresource = match route {
-        Route::MetricsResource => SUBRESOURCE_METRICS,
+        Route::Metrics | Route::MetricsResource => SUBRESOURCE_METRICS,
         Route::StatsSummary => SUBRESOURCE_STATS,
         Route::Healthz => SUBRESOURCE_HEALTHZ,
         Route::Configz => SUBRESOURCE_CONFIGZ,
+        Route::Pods | Route::RunningPods => SUBRESOURCE_PODS,
+        Route::Logs => SUBRESOURCE_LOG,
         Route::ContainerLogs(_) | Route::Exec(_) | Route::Attach(_) | Route::PortForward(_) => {
             SUBRESOURCE_PROXY
         }
@@ -304,7 +309,10 @@ pub fn route_permission(route: &Route, method: &Method) -> RoutePermission {
 /// Whether `route` is authorized by `nodes/proxy` when its fine-grained
 /// subresource is denied (upstream checks `[healthz|configz, proxy]`).
 const fn has_proxy_fallback(route: &Route) -> bool {
-    matches!(route, Route::Healthz | Route::Configz)
+    matches!(
+        route,
+        Route::Healthz | Route::Configz | Route::Pods | Route::RunningPods
+    )
 }
 
 /// Evaluate whether `identity` may invoke `route` with `method` on `node_name`.
@@ -810,7 +818,15 @@ mod tests {
             );
         }
         let configz_only = allow(SUBRESOURCE_CONFIGZ);
-        for other in [Route::Healthz, Route::StatsSummary, Route::MetricsResource] {
+        for other in [
+            Route::Healthz,
+            Route::StatsSummary,
+            Route::MetricsResource,
+            Route::Metrics,
+            Route::Pods,
+            Route::RunningPods,
+            Route::Logs,
+        ] {
             assert!(
                 !authorize_route(&configz_only, &id, &other, &Method::GET, "node-1"),
                 "{other:?}"

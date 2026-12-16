@@ -973,6 +973,7 @@ fn authorize_non_resource(
 
 fn handle_metrics(
     snapshot: impl FnOnce() -> Arc<rk_mvcc_cacher::Snapshot>,
+    apf: Option<&ApfController>,
     authz: &dyn Authorizer,
     identity: &Identity,
     raw_method: &str,
@@ -1027,7 +1028,7 @@ fn handle_metrics(
     let resp = full(RestResponse {
         code: 200,
         content_type: ct,
-        body: crate::scrape::encode(format, &snapshot()),
+        body: crate::scrape::encode_with_apf(format, &snapshot(), apf),
         ..RestResponse::default()
     });
     (resp, 200, String::new())
@@ -1754,6 +1755,7 @@ where
         let accept = header_list_cow(&parts.headers, &http::header::ACCEPT);
         let (response, status_code, reason) = handle_metrics(
             || (shared.storage_snapshot)(shared.pipeline.store()),
+            shared.apf.as_deref(),
             &*shared.authz,
             &identity,
             raw_method,

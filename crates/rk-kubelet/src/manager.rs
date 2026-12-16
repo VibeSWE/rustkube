@@ -359,8 +359,14 @@ async fn eviction_loop<E: KubeletEnv>(sh: Arc<Shared<E>>, health: Arc<NodeHealth
         let Some(provider) = sh.eviction.provider() else {
             continue;
         };
+        let active = active_pods(&sh);
+        let sampled = active.clone();
         let prov = Arc::clone(&provider);
-        let job = move || prov.summary();
+        let job = move || {
+            let mut summary = prov.summary()?;
+            crate::eviction::populate_pod_usage(&*prov, &mut summary, &sampled);
+            Ok::<_, crate::error::Error>(summary)
+        };
         let Ok(Ok(mut summary)) = tokio::task::spawn_blocking(job).await else {
             continue;
         };
@@ -369,6 +375,19 @@ async fn eviction_loop<E: KubeletEnv>(sh: Arc<Shared<E>>, health: Arc<NodeHealth
         health.set_memory_pressure(conds.contains(&Pressure::Memory));
         health.set_disk_pressure(conds.contains(&Pressure::Disk));
         health.set_pid_pressure(conds.contains(&Pressure::Pid));
+        // Upstream `synchronize`: local ephemeral-storage limit violations
+        // evict immediately (before node-pressure threshold eviction).
+        if let Some(req) = sh.eviction.select_local_storage_victim(&summary, &active) {
+            if let Some(w) = sh.registry.waker(&req.uid) {
+                w.notify_one();
+            }
+            tokio::select! {
+                () = sh.registry.wait_cleaned_up(&req.uid) => {}
+                () = tokio::time::sleep(POD_CLEANUP_TIMEOUT) => {}
+                _ = shutdown.changed() => return,
+            }
+            continue;
+        }
         let Some(threshold) = due else {
             continue;
         };
@@ -383,7 +402,6 @@ async fn eviction_loop<E: KubeletEnv>(sh: Arc<Shared<E>>, health: Arc<NodeHealth
             )
             .await;
 
-        let active = active_pods(&sh);
         // Upstream `reclaimNodeLevelResources`: reclaim dead containers and
         // unused images, then re-sample node stats before choosing any pod to
         // evict. Per-pod disk/cgroup usage is only sampled if reclamation did

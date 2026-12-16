@@ -2260,10 +2260,9 @@ fn resolve_object_field_type(obj: &ObjectSchema, field: &str) -> Result<CelType,
     if let Some(ap) = obj.additional_properties() {
         return Ok(ap.clone());
     }
-    Err(err_msg1(
+    Err(err_cold(
         CelErrorKind::UnknownField,
-        "undefined field on closed object schema",
-        field,
+        &msg_undefined_field(field),
     ))
 }
 

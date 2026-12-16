@@ -146,6 +146,7 @@ pub fn has_pod_scheduled_false(pod: &Pod, reason: &str, message: &str) -> bool {
 pub fn pod_status_patch_with_nomination(
     uid: &str,
     resource_version: &str,
+    generation: i64,
     reason: &str,
     message: &str,
     nominated_node: Option<&str>,
@@ -153,7 +154,7 @@ pub fn pod_status_patch_with_nomination(
 ) -> Vec<u8> {
     let extra = nominated_node.map_or(0, |n| 32 + n.len());
     let mut out =
-        Vec::with_capacity(224 + message.len() + uid.len() + resource_version.len() + extra);
+        Vec::with_capacity(256 + message.len() + uid.len() + resource_version.len() + extra);
     out.extend_from_slice(br#"{"metadata":{"uid":"#);
     write_json_string(uid, &mut out);
     out.extend_from_slice(br#","resourceVersion":"#);
@@ -164,7 +165,11 @@ pub fn pod_status_patch_with_nomination(
         write_json_string(node, &mut out);
         out.push(b',');
     }
-    out.extend_from_slice(br#""conditions":[{"type":"PodScheduled","status":"False","reason":"#);
+    out.extend_from_slice(
+        br#""conditions":[{"type":"PodScheduled","status":"False","observedGeneration":"#,
+    );
+    out.extend_from_slice(generation.to_string().as_bytes());
+    out.extend_from_slice(br#","reason":"#);
     write_json_string(reason, &mut out);
     out.extend_from_slice(br#","message":"#);
     write_json_string(message, &mut out);
@@ -225,11 +230,20 @@ pub fn clear_nominated_node_patch(uid: &str, resource_version: &str) -> Vec<u8> 
 pub fn pod_scheduled_false_patch(
     uid: &str,
     resource_version: &str,
+    generation: i64,
     reason: &str,
     message: &str,
     now: SystemTime,
 ) -> Vec<u8> {
-    pod_status_patch_with_nomination(uid, resource_version, reason, message, None, now)
+    pod_status_patch_with_nomination(
+        uid,
+        resource_version,
+        generation,
+        reason,
+        message,
+        None,
+        now,
+    )
 }
 
 /// [`pod_scheduled_false_patch`] with reason `Unschedulable`.
@@ -238,6 +252,7 @@ pub fn unschedulable_status_patch(pod: &Pod, message: &str, now: SystemTime) -> 
     pod_scheduled_false_patch(
         &pod.metadata.uid,
         &pod.metadata.resource_version,
+        pod.metadata.generation,
         REASON_UNSCHEDULABLE,
         message,
         now,

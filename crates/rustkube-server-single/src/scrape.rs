@@ -53,13 +53,25 @@ fn on_watch_activity(prefixes: &[bytes::Bytes], activity: WatchActivity) {
 
 /// Write directly into the response buffer. A single encoder owns the final
 /// OpenMetrics EOF marker, including when a process sample is unavailable.
+#[cfg(test)]
 pub(crate) fn encode(format: Format, snapshot: &Snapshot) -> Vec<u8> {
+    encode_with_apf(format, snapshot, None)
+}
+
+/// [`Self::encode`] plus live API Priority and Fairness per-priority-level
+/// concurrency gauges.
+pub(crate) fn encode_with_apf(
+    format: Format,
+    snapshot: &Snapshot,
+    apf: Option<&rk_apf::ApfController>,
+) -> Vec<u8> {
     let mut body = Vec::new();
     let mut encoder = MetricsEncoder::new().with_format(format);
     encoder
         .encode_custom_to_io(&mut body, |w| {
             rk_metrics::global().encode(w)?;
             storage_gauges(w, snapshot)?;
+            flowcontrol_gauges(w, apf)?;
             let version = rk_apiserver::KUBE_VERSION;
             let mut parts = version.trim_start_matches('v').split('.');
             w.write_header(
@@ -175,6 +187,49 @@ fn storage_gauges<S: FlushSink>(
     Ok(())
 }
 
+/// Upstream `apiserver/pkg/util/flowcontrol/metrics` per-priority-level
+/// concurrency gauges (`SetPriorityLevelConfiguration`).
+fn flowcontrol_gauges<S: FlushSink>(
+    w: &mut MetricWriter<'_, S>,
+    apf: Option<&rk_apf::ApfController>,
+) -> Result<(), S::Error> {
+    let Some(apf) = apf else {
+        return Ok(());
+    };
+    let snapshot = apf.snapshot();
+    let levels = snapshot.classifier().priority_levels();
+    type GaugeFn = fn(&rk_apf::PriorityLevelStats) -> u32;
+    let gauges: [(&str, &str, GaugeFn); 3] = [
+        (
+            "apiserver_flowcontrol_nominal_limit_seats",
+            "Nominal number of execution seats configured for each priority level",
+            |s| s.nominal_cl,
+        ),
+        (
+            "apiserver_flowcontrol_lower_limit_seats",
+            "Configured lower bound on number of execution seats available to each priority level",
+            |s| s.min_cl,
+        ),
+        (
+            "apiserver_flowcontrol_upper_limit_seats",
+            "Configured upper bound on number of execution seats available to each priority level",
+            |s| s.max_cl,
+        ),
+    ];
+    for (name, help, pick) in gauges {
+        w.write_header(name, help, MetricType::Gauge)?;
+        for pl in levels {
+            let value = apf.level_stats(&pl.name).map_or(0, |s| pick(&s));
+            w.write_gauge_sample(
+                name,
+                &[("priority_level", pl.name.as_ref())],
+                i64::from(value),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn process_sample() -> Option<(f64, i64)> {
     let stat = std::fs::read("/proc/self/stat").ok()?;
@@ -252,6 +307,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn metrics_include_apf_nominal_limit_seats_per_priority_level() {
+        let apf = rk_apf::ApfController::with_bootstrap(rk_apf::ApfConfig::default());
+        let body = String::from_utf8(encode_with_apf(
+            Format::PrometheusText004,
+            &rk_mvcc_cacher::MvccCacher::new().snapshot(),
+            Some(&apf),
+        ))
+        .unwrap();
+        assert!(
+            body.lines().any(|l| {
+                l.starts_with("apiserver_flowcontrol_nominal_limit_seats{priority_level=")
+                    && !l.ends_with(" 0")
+            }),
+            "nominal seats gauge missing: {body}"
+        );
     }
 
     #[test]

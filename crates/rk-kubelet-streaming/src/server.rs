@@ -748,10 +748,24 @@ async fn handle_request(
             Some(doc) => body::bytes_with_type(StatusCode::OK, CONFIGZ_CONTENT_TYPE, doc.clone()),
             None => body::from_route_error(&route::RouteError::NotFound),
         },
+        Route::Metrics => handle_metrics(),
         Route::MetricsResource => {
             let negotiation = compress::negotiate(req.headers());
             handle_metrics_resource(state, negotiation).await
         }
+        Route::Pods => match state.backend.kubelet_pods().await {
+            Ok(bytes) => {
+                body::bytes_with_type(StatusCode::OK, "application/json; charset=utf-8", bytes)
+            }
+            Err(err) => body::from_backend_error(&err),
+        },
+        Route::RunningPods => match state.backend.kubelet_running_pods().await {
+            Ok(bytes) => {
+                body::bytes_with_type(StatusCode::OK, "application/json; charset=utf-8", bytes)
+            }
+            Err(err) => body::from_backend_error(&err),
+        },
+        Route::Logs => body::text(StatusCode::OK, "logs\n"),
         Route::StatsSummary => {
             let negotiation = compress::negotiate(req.headers());
             if negotiation == compress::Negotiation::NotAcceptable {
@@ -814,6 +828,20 @@ async fn handle_request(
         Route::PortForward(pod) => {
             handle_port_forward(req, pod, &query, state, permit, conn_permit).await
         }
+    }
+}
+
+/// Render the process-wide kubelet metrics family for `/metrics`.
+fn handle_metrics() -> Response<ResBody> {
+    let mut body = Vec::new();
+    let mut encoder = rk_metrics::MetricsEncoder::new();
+    let result = encoder.encode_custom_to_io(&mut body, |w| rk_metrics::global().encode_kubelet(w));
+    match result {
+        Ok(_) => body::bytes_with_type(StatusCode::OK, PROMETHEUS_CONTENT_TYPE, body),
+        Err(e) => body::text(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("encoding kubelet metrics failed: {e}\n"),
+        ),
     }
 }
 

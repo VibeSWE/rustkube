@@ -58,7 +58,7 @@ use rk_api_meta::validation::{BadValue, ErrorList, FieldError, FieldPath};
 use rk_store_api::{BatchOp, ExpectRev, KvEntry, KvStore, Revision, StoreError, WriteOp};
 
 use crate::error::{ApiError, ApiResult, gr};
-use crate::pipeline::ApiPipeline;
+use crate::pipeline::{ApiPipeline, decode_stored};
 
 /// Cluster-configured Service IP families (`--service-cluster-ip-range`).
 ///
@@ -2125,6 +2125,7 @@ fn choose(
     old: Option<&Service>,
     primary_ip_path: &FieldPath,
     cfg: &ServiceAllocConfig,
+    extra_cidrs: &[IpCidr],
     dry_run: bool,
     used: &mut InUse<'_>,
     rng: &mut AllocRng,
@@ -2135,6 +2136,7 @@ fn choose(
         old,
         primary_ip_path,
         cfg,
+        extra_cidrs,
         dry_run,
         used,
         rng,
@@ -2176,6 +2178,7 @@ fn choose_cluster_ips(
     old: Option<&Service>,
     primary_ip_path: &FieldPath,
     cfg: &ServiceAllocConfig,
+    extra_cidrs: &[IpCidr],
     dry_run: bool,
     used: &mut InUse<'_>,
     rng: &mut AllocRng,
@@ -2256,7 +2259,11 @@ fn choose_cluster_ips(
                 errs.push(out_of_range_ip(&path, raw, cidr));
                 continue;
             };
-            if !cidr.contains_usable(ip) {
+            let in_configured = cidr.contains_usable(ip);
+            let in_dynamic = extra_cidrs
+                .iter()
+                .any(|extra| extra.family() == family && extra.contains_usable(ip));
+            if !in_configured && !in_dynamic {
                 errs.push(out_of_range_ip(&path, raw, cidr));
             } else if dry_run {
                 // Upstream `ipallocator/ipallocator.go:198-209`: dry-run accepts
@@ -2554,6 +2561,41 @@ impl<S: KvStore> ApiPipeline<S> {
         idx.seeded = false;
     }
 
+    /// `service-cidr-controller` dynamic ranges: every stored ServiceCIDR
+    /// that is not terminating and reports `Ready=True` contributes its
+    /// usable CIDRs to explicit ClusterIP validation (KEP-3070 dynamic
+    /// ServiceCIDRs).
+    async fn dynamic_service_cidrs(&self) -> ApiResult<Vec<IpCidr>> {
+        let entries = self
+            .list_entries("/registry/servicecidrs/", None)
+            .await
+            .map_err(|e| ApiError::store(gr("", "services"), "", &e))?
+            .0;
+        let mut out = Vec::new();
+        for entry in &entries {
+            let Ok(svc_cidr) = decode_stored::<rk_api_networking::ServiceCIDR>(entry) else {
+                continue;
+            };
+            if svc_cidr.metadata.deletion_timestamp.is_some()
+                || !svc_cidr
+                    .status
+                    .conditions
+                    .iter()
+                    .any(|c| c.type_ == "Ready" && c.status == "True")
+            {
+                continue;
+            }
+            for raw in &svc_cidr.spec.cidrs {
+                if let Ok(cidr) = raw.parse::<IpCidr>() {
+                    if !out.contains(&cidr) {
+                        out.push(cidr);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Seeds (or re-seeds) the in-memory IP/NodePort index from live Services
     /// and shared-storage reservations.
     async fn seed_service_alloc_index(&self, svc_name: &str) -> ApiResult<()> {
@@ -2620,6 +2662,7 @@ impl<S: KvStore> ApiPipeline<S> {
         old_ref: Option<&Service>,
         id: &SvcId,
         primary_ip_path: &FieldPath,
+        extra_cidrs: &[IpCidr],
         dry_run: bool,
         explicit: &BTreeMap<String, FieldPath>,
         old_keys: &BTreeSet<String>,
@@ -2657,6 +2700,7 @@ impl<S: KvStore> ApiPipeline<S> {
             old_ref,
             primary_ip_path,
             &self.service_alloc,
+            extra_cidrs,
             dry_run,
             &mut used,
             rng,
@@ -2747,6 +2791,7 @@ impl<S: KvStore> ApiPipeline<S> {
         let pre_choose = svc.clone();
         let mut rng = AllocRng::from_system();
         let mut reseeded = false;
+        let extra_cidrs = self.dynamic_service_cidrs().await?;
         for attempt in 0..ALLOC_ATTEMPTS {
             if attempt > 0 {
                 *svc = pre_choose.clone();
@@ -2756,6 +2801,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 old_ref,
                 &id,
                 &primary_ip_path,
+                &extra_cidrs,
                 dry_run,
                 &explicit,
                 &old_keys,

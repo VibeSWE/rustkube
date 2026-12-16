@@ -64,6 +64,7 @@ use rk_api_core::{
 use rk_api_discovery::EndpointSlice;
 use rk_api_policy::PodDisruptionBudget;
 use rk_api_rbac::ClusterRole;
+use rk_api_resource::ResourceClaim;
 use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment, VolumeAttributesClass};
 use rk_api_storagemigration::StorageVersionMigration;
 use rk_authn::ServiceAccountTokenAuthenticator;
@@ -950,6 +951,7 @@ struct WorkloadInformers {
     cronjobs: Option<SharedIndexInformer<Kube<CronJob>>>,
     hpas: Option<SharedIndexInformer<HpaObj>>,
     quotas: Option<SharedIndexInformer<Kube<ResourceQuota>>>,
+    resource_claims: Option<SharedIndexInformer<Kube<ResourceClaim>>>,
     pdbs: Option<SharedIndexInformer<Kube<PodDisruptionBudget>>>,
     rcs: Option<SharedIndexInformer<Kube<ReplicationController>>>,
     endpoints: Option<SharedIndexInformer<Kube<Endpoints>>>,
@@ -993,6 +995,9 @@ impl WorkloadInformers {
                 .map(|()| gc_informer(f, cfg))
                 .transpose()?,
             quotas: opt(quota).map(|()| gc_informer(f, cfg)).transpose()?,
+            resource_claims: opt(quota)
+                .map(|()| gc_informer::<ResourceClaim, _>(f, cfg))
+                .transpose()?,
             pdbs: opt(pdb).map(|()| gc_informer(f, cfg)).transpose()?,
             rcs: opt(pdb || quota || rc)
                 .map(|()| gc_informer(f, cfg))
@@ -1894,6 +1899,7 @@ where
                 pods: inf.pods.clone(),
                 services: inf.svcs.clone(),
                 claims: w.pvcs.clone().ok_or_else(missing)?,
+                resource_claims: w.resource_claims.clone().ok_or_else(missing)?,
                 config_maps: inf.cms.clone(),
                 secrets: inf.secrets.clone(),
                 replication_controllers: w.rcs.clone().ok_or_else(missing)?,

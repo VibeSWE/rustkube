@@ -20,6 +20,12 @@ use crate::types::{
 
 /// Standard Kubernetes label linking an `EndpointSlice` to its owning `Service`.
 pub const LABEL_SERVICE_NAME: &str = "kubernetes.io/service-name";
+/// `service.kubernetes.io/service-proxy-name`: services carrying this label
+/// are owned by another proxy implementation and ignored by kube-proxy.
+pub const LABEL_SERVICE_PROXY_NAME: &str = "service.kubernetes.io/service-proxy-name";
+/// `service.kubernetes.io/headless`: EndpointSlices carrying this label are
+/// for headless Services (proxied by DNS, never by kube-proxy).
+pub const LABEL_HEADLESS_SERVICE: &str = "service.kubernetes.io/headless";
 
 /// Normalized Kubernetes Service type handled by `rk-proxy-model`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -398,11 +404,17 @@ fn build_slice_index<'a>(slices: impl IntoIterator<Item = &'a EndpointSlice>) ->
             // Skip FQDN or unknown address types.
             continue;
         };
-        let Some(svc_name) = slice
-            .metadata
-            .labels
-            .as_ref()
-            .and_then(|labels| labels.get(LABEL_SERVICE_NAME))
+        let Some(labels) = slice.metadata.labels.as_ref() else {
+            continue;
+        };
+        // Upstream kube-proxy's EndpointSlice informer has a label selector
+        // `!service.kubernetes.io/headless` (`cmd/kube-proxy/app/server.go`):
+        // headless slices are proxied by DNS and never contribute backends.
+        if labels.contains_key(LABEL_HEADLESS_SERVICE) {
+            continue;
+        }
+        let Some(svc_name) = labels
+            .get(LABEL_SERVICE_NAME)
             .map(String::as_str)
             .filter(|name| !name.is_empty())
         else {
@@ -545,6 +557,17 @@ fn compile_service_into<'a>(
     out_services: &mut BTreeMap<ServicePortId, ServicePortRule>,
 ) {
     if svc.metadata.name.is_empty() {
+        return;
+    }
+    // Upstream kube-proxy's Service informer has a label selector
+    // `!service.kubernetes.io/service-proxy-name`: any Service carrying the
+    // label is handled by an alternative proxy and ignored here.
+    if svc
+        .metadata
+        .labels
+        .as_ref()
+        .is_some_and(|labels| labels.contains_key(LABEL_SERVICE_PROXY_NAME))
+    {
         return;
     }
     let kind = ServiceKind::parse(&svc.spec.type_);
