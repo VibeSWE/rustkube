@@ -2229,6 +2229,11 @@ impl<S: KvStore> ApiPipeline<S> {
         self.readiness.is_ready()
     }
 
+    /// `true` once [`Self::begin_shutdown`] entered the terminal `SHUTTING_DOWN` state.
+    pub fn is_shutting_down(&self) -> bool {
+        self.readiness.is_shutting_down()
+    }
+
     /// `NOT_READY -> READY`; `false` (no-op) once shutdown began. See
     /// [`Readiness::mark_ready`].
     pub fn mark_ready(&self) -> bool {

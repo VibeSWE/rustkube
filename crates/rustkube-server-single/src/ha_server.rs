@@ -35,8 +35,8 @@
 //! on this placement: every fenced write is still checked against the Lease
 //! term on the Raft leader.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use rk_apiserver::ApiPipeline;
@@ -88,13 +88,175 @@ use crate::storage_protection::{StorageProtectionHandle, start_storage_protectio
 use crate::store::{EncryptionMarkerCheck, ServerStore, check_ha_encryption_marker};
 use crate::volume_controllers::{VolumeControllersHandle, start_volume_controllers};
 
-/// `true` while the store's RBAC migration marker is behind this binary's
-/// [`crate::rbac_migration::latest_marker`] (an unreadable marker counts as
+/// Shared diagnostic detail reported by `/readyz` while `!pipeline.is_ready()`.
+///
+/// Steady-state ready requests never touch the lock (`readyz_degraded_reason`
+/// checks `pipeline.is_ready()` first).
+#[derive(Debug, Default)]
+pub(crate) struct StartupStatus(RwLock<Option<String>>);
+
+impl StartupStatus {
+    pub(crate) fn new() -> Self {
+        Self(RwLock::new(None))
+    }
+
+    /// Updates the current startup diagnostic detail (no-op when unchanged).
+    pub(crate) fn set(&self, reason: impl Into<String>) {
+        let next = reason.into();
+        if let Ok(guard) = self.0.read() {
+            if guard.as_deref() == Some(next.as_str()) {
+                return;
+            }
+        }
+        if let Ok(mut guard) = self.0.write() {
+            *guard = Some(next);
+        }
+    }
+
+    /// Clears the diagnostic detail once startup completes.
+    pub(crate) fn clear(&self) {
+        if let Ok(guard) = self.0.read() {
+            if guard.is_none() {
+                return;
+            }
+        }
+        if let Ok(mut guard) = self.0.write() {
+            *guard = None;
+        }
+    }
+
+    /// Current startup diagnostic detail, if any.
+    pub(crate) fn get(&self) -> Option<String> {
+        self.0.read().ok().and_then(|g| g.clone())
+    }
+}
+
+/// Result of inspecting the store's persisted RBAC migration marker against
+/// this binary's [`crate::rbac_migration::MIGRATIONS`].
+#[derive(Debug, PartialEq, Eq)]
+enum PendingRbacMigrations {
+    /// Store is already at (or ahead of) this binary's latest migration marker.
+    None,
+    /// Ordered migration markers still to be applied by an upgraded Raft leader.
+    Pending(Vec<&'static str>),
+    /// Reading the migration marker failed (fail closed and retry).
+    ReadError,
+}
+
+impl PendingRbacMigrations {
+    const fn is_pending(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// Inspects the store's RBAC migration marker against this binary's
+/// [`crate::rbac_migration::MIGRATIONS`] (an unreadable marker counts as
 /// pending: the caller re-checks after its backoff).
-async fn rbac_migrations_pending<S: rk_store_api::KvStore>(store: &S) -> bool {
+async fn pending_rbac_migrations<S: rk_store_api::KvStore>(store: &S) -> PendingRbacMigrations {
     match read_rbac_migration_marker(store).await {
-        Ok(marker) => crate::rbac_migration::pending(marker.as_deref()),
-        Err(_) => true,
+        Ok(marker) => {
+            let names = crate::rbac_migration::pending_markers(marker.as_deref());
+            if names.is_empty() {
+                PendingRbacMigrations::None
+            } else {
+                PendingRbacMigrations::Pending(names)
+            }
+        }
+        Err(_) => PendingRbacMigrations::ReadError,
+    }
+}
+
+/// Human-readable `/readyz` diagnostic when HA bringup is waiting on pending
+/// RBAC migrations.
+fn format_pending_migrations_reason(
+    self_id: u64,
+    leader: u64,
+    pending: &PendingRbacMigrations,
+) -> String {
+    match pending {
+        PendingRbacMigrations::Pending(names) => {
+            let list = names.join(", ");
+            if leader == self_id {
+                format!("applying pending RBAC migrations as Raft leader (node {self_id}): {list}")
+            } else if leader == 0 {
+                format!("waiting for Raft leader election to apply pending RBAC migrations: {list}")
+            } else {
+                format!(
+                    "waiting for leader (node {leader}) to apply pending RBAC migrations: {list}"
+                )
+            }
+        }
+        PendingRbacMigrations::ReadError => {
+            if leader == self_id {
+                "reading RBAC migration marker from Raft store".to_owned()
+            } else if leader == 0 {
+                "waiting for Raft leader election (RBAC migration marker unreadable)".to_owned()
+            } else {
+                format!(
+                    "waiting for leader (node {leader}) to reconcile RBAC migration marker (store read failed)"
+                )
+            }
+        }
+        PendingRbacMigrations::None => "server not ready".to_owned(),
+    }
+}
+
+/// Human-readable `/readyz` diagnostic when HA bringup is waiting for retired
+/// `system:node:*` subjects to be stripped under `--disable-agent`.
+fn format_retired_node_reason(self_id: u64, leader: u64, retired: usize) -> String {
+    if leader == self_id {
+        format!(
+            "stripping {retired} retired system:node subject(s) from ClusterRoleBinding/system:node as Raft leader (node {self_id})"
+        )
+    } else if leader == 0 {
+        format!(
+            "waiting for Raft leader election to strip {retired} retired system:node subject(s) from ClusterRoleBinding/system:node"
+        )
+    } else {
+        format!(
+            "waiting for leader (node {leader}) to strip {retired} retired system:node subject(s) from ClusterRoleBinding/system:node"
+        )
+    }
+}
+
+/// Minimum interval between repeated HA bringup wait logs carrying the same
+/// diagnostic message (any state change logs immediately).
+const HA_WAIT_LOG_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Rate-limits repeated HA bringup wait logs: emits immediately on first
+/// observation or whenever the wait reason changes, and at most once per
+/// `interval` while the same wait persists.
+struct WaitLogThrottle {
+    interval: Duration,
+    last_message: Option<String>,
+    last_logged_at: Option<tokio::time::Instant>,
+}
+
+impl WaitLogThrottle {
+    const fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last_message: None,
+            last_logged_at: None,
+        }
+    }
+
+    fn should_log(&mut self, message: &str, now: tokio::time::Instant) -> bool {
+        let same_msg = self.last_message.as_deref() == Some(message);
+        let due = self
+            .last_logged_at
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= self.interval);
+        if !same_msg || due {
+            self.last_message = Some(message.to_owned());
+            self.last_logged_at = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+
+    const fn had_wait(&self) -> bool {
+        self.last_logged_at.is_some()
     }
 }
 
@@ -331,6 +493,8 @@ pub(crate) struct HaBringupArgs {
     pub(crate) rbac_syncer_healthy: Arc<AtomicBool>,
     pub(crate) admission_syncer_healthy: Arc<AtomicBool>,
     pub(crate) bootstrap_reconciled: Arc<AtomicBool>,
+    /// Shared diagnostic detail surfaced on `/readyz` while `!pipeline.is_ready()`.
+    pub(crate) startup_status: Arc<StartupStatus>,
     /// Latched once the initial persisted admission configuration is installed (gates
     /// mutations, [`RbacFreshness`]).
     pub(crate) admission_installed: Arc<AtomicBool>,
@@ -362,6 +526,7 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
         rbac_syncer_healthy,
         admission_syncer_healthy,
         bootstrap_reconciled,
+        startup_status,
         admission_installed,
         controllers_leading,
         scheduler_leading,
@@ -376,10 +541,13 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
     let mut tasks: JoinSet<()> = JoinSet::new();
     let mut rbac_syncer_started = false;
     let mut rbac_ready_rx: Option<oneshot::Receiver<bool>> = None;
+    let mut wait_log = WaitLogThrottle::new(HA_WAIT_LOG_INTERVAL);
+    let self_id = ha_store.id();
 
     // Phase 1: Wait for Raft quorum, reconcile bootstrap (leader writes; followers
     // observe `BootstrapPlan::Steady`), and publish the initial authoritative RBAC
     // snapshot.
+    startup_status.set("waiting for Raft quorum and cluster bootstrap");
     let mut backoff = HA_BOOTSTRAP_POLL;
     loop {
         if bg_signal.is_triggered() {
@@ -393,12 +561,21 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
             }
             res = Box::pin(load_rbac_for_startup(&store)) => res,
         };
-        let migrations_pending = matches!(
+        let pending_migrations = if matches!(
             startup_rbac,
             Ok(StartupRbac::Loaded(_, BootstrapPlan::Steady, _))
-        ) && Box::pin(rbac_migrations_pending(&store)).await;
+        ) {
+            Box::pin(pending_rbac_migrations(&store)).await
+        } else {
+            PendingRbacMigrations::None
+        };
+        let leader = ha_store.leader_hint();
+        let (commit, applied) = ha_store.raft_indices();
+        let now = tokio::time::Instant::now();
         match startup_rbac {
-            Ok(StartupRbac::Loaded(_rbac, BootstrapPlan::Steady, _)) if migrations_pending => {
+            Ok(StartupRbac::Loaded(_rbac, BootstrapPlan::Steady, _))
+                if pending_migrations.is_pending() =>
+            {
                 // An already bootstrapped cluster restarted on a binary with
                 // newer one-time RBAC migrations (`rbac_migration::MIGRATIONS`,
                 // e.g. the grants of controllers this binary runs): ONLY the
@@ -409,9 +586,23 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
                 // publishing its snapshot / readiness, so no controller runs
                 // without its grant. A leader on an older binary leaves the
                 // marker alone; the voters wait for the next leader.
-                if ha_store.leader_hint() == ha_store.id() {
+                let reason = format_pending_migrations_reason(self_id, leader, &pending_migrations);
+                startup_status.set(reason.clone());
+                if leader == self_id {
+                    if let PendingRbacMigrations::Pending(ref names) = pending_migrations {
+                        if wait_log.should_log(&reason, now) {
+                            crate::log::info(
+                                "ha-bringup",
+                                "rbac_migrations_applying",
+                                format!(
+                                    "node={self_id} pending={}",
+                                    crate::log::quote_value(&names.join(","))
+                                ),
+                            );
+                        }
+                    }
                     let _active = bootstrap_gate.activate();
-                    let _outcome = tokio::select! {
+                    let outcome = tokio::select! {
                         () = bg_signal.cancelled() => {
                             drain_join_set(&mut tasks).await;
                             return;
@@ -424,6 +615,35 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
                             BootstrapPlan::Steady,
                         )) => res,
                     };
+                    if let Err(err) = outcome {
+                        let fail_msg = format!("applying pending RBAC migrations failed: {err}");
+                        startup_status.set(fail_msg.clone());
+                        if wait_log.should_log(&fail_msg, tokio::time::Instant::now()) {
+                            crate::log::warn(
+                                "ha-bringup",
+                                "rbac_migrations_failed",
+                                format!(
+                                    "node={self_id} error={}",
+                                    crate::log::quote_value(&err.to_string())
+                                ),
+                            );
+                        }
+                    }
+                } else if leader != 0 && wait_log.should_log(&reason, now) {
+                    let detail = match &pending_migrations {
+                        PendingRbacMigrations::Pending(names) => format!(
+                            "node={self_id} leader={leader} commit={commit} applied={applied} pending={} hint={}",
+                            crate::log::quote_value(&names.join(",")),
+                            crate::log::quote_value(
+                                "upgrade or restart the older Raft leader so an upgraded voter can apply pending migrations"
+                            ),
+                        ),
+                        PendingRbacMigrations::ReadError | PendingRbacMigrations::None => format!(
+                            "node={self_id} leader={leader} commit={commit} applied={applied} reason={}",
+                            crate::log::quote_value(&reason),
+                        ),
+                    };
+                    crate::log::warn("ha-bringup", "rbac_migrations_waiting", detail);
                 }
             }
             Ok(StartupRbac::Loaded(mut rbac, BootstrapPlan::Steady, loaded_rev)) => {
@@ -433,14 +653,24 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
                 // booted WITH the local agent): the Raft leader strips it, and
                 // EVERY voter (leader included) re-loads until the replicated
                 // binding is observed clean before publishing / readiness.
-                if retired_node_subjects(&mut rbac, &config) == 0 {
+                let retired = retired_node_subjects(&mut rbac, &config);
+                if retired == 0 {
                     // Published under the exact revision the loader pinned (never a
                     // later head it did not read).
                     rbac_publisher.publish(&rbac, loaded_rev);
                     bootstrap_reconciled.store(true, Ordering::Release);
+                    if wait_log.had_wait() {
+                        crate::log::info(
+                            "ha-bringup",
+                            "bootstrap_reconciled",
+                            format!("node={self_id} leader={leader} rev={}", loaded_rev.get()),
+                        );
+                    }
                     break;
                 }
-                if ha_store.leader_hint() == ha_store.id() {
+                let reason = format_retired_node_reason(self_id, leader, retired);
+                startup_status.set(reason.clone());
+                if leader == self_id {
                     let _active = bootstrap_gate.activate();
                     let _stripped = tokio::select! {
                         () = bg_signal.cancelled() => {
@@ -452,12 +682,23 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
                             &config,
                         )) => res,
                     };
+                } else if leader != 0 && wait_log.should_log(&reason, now) {
+                    crate::log::warn(
+                        "ha-bringup",
+                        "retired_node_cleanup_waiting",
+                        format!(
+                            "node={self_id} leader={leader} commit={commit} applied={applied} retired_subjects={retired}"
+                        ),
+                    );
                 }
             }
             Ok(StartupRbac::Loaded(_rbac, plan, _)) => {
                 // Cluster needs first-boot / upgrade bootstrap: ONLY the Raft leader
                 // writes so followers never race or error with NotLeader.
-                if ha_store.leader_hint() == ha_store.id() {
+                if leader == self_id {
+                    startup_status.set(format!(
+                        "running cluster bootstrap as Raft leader (node {self_id})"
+                    ));
                     let outcome = {
                         let _active = bootstrap_gate.activate();
                         tokio::select! {
@@ -486,9 +727,24 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
                             break;
                         }
                     }
+                } else if leader == 0 {
+                    startup_status.set("waiting for Raft leader election to run cluster bootstrap");
+                } else {
+                    startup_status.set(format!(
+                        "waiting for leader (node {leader}) to complete cluster bootstrap"
+                    ));
                 }
             }
             Ok(StartupRbac::Corrupt { .. }) => {
+                let reason = "corrupt persisted RBAC; waiting for system:masters repair";
+                startup_status.set(reason);
+                if wait_log.should_log(reason, now) {
+                    crate::log::warn(
+                        "ha-bringup",
+                        "corrupt_rbac_waiting",
+                        format!("node={self_id} leader={leader}"),
+                    );
+                }
                 // Corrupt persisted RBAC: start the live RBAC syncer once so a
                 // `system:masters` admin can repair it over HTTPS, then re-check.
                 if !rbac_syncer_started {
@@ -507,6 +763,13 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
             }
             Err(_) => {
                 // Quorum still forming or leader election in progress.
+                if leader == 0 {
+                    startup_status.set("waiting for Raft quorum and leader election");
+                } else {
+                    startup_status.set(format!(
+                        "waiting for replicated store to catch up with leader (node {leader})"
+                    ));
+                }
             }
         }
         tokio::select! {
@@ -522,6 +785,7 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
 
     // Phase 2: Ensure live RBAC syncer is running and wait for its first healthy
     // consistent snapshot + watch subscription before flipping `/readyz` to `200`.
+    startup_status.set("waiting for initial RBAC snapshot sync");
     if !rbac_syncer_started {
         let (tx, rx) = oneshot::channel();
         rbac_ready_rx = Some(rx);
@@ -545,6 +809,7 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
         }
     }
 
+    startup_status.set("waiting for initial admission configuration sync");
     let (admission_tx, admission_rx) = oneshot::channel();
     let admission_mask = config.resolved_admission_config().map_or_else(
         |_| crate::config::DynamicAdmissionMask::all_enabled(),
@@ -579,6 +844,7 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
     // before flipping `/readyz` to `200 ok`, retrying across transient leader
     // elections until cancelled.
     if config.enable_aggregation {
+        startup_status.set("waiting for local APIService aggregation bootstrap");
         let mut agg_backoff = HA_BOOTSTRAP_POLL;
         loop {
             let agg_res = tokio::select! {
@@ -606,6 +872,7 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
     // them into live APF before flipping `/readyz` to `200 ok`, retrying across
     // transient leader elections until cancelled.
     {
+        startup_status.set("waiting for initial API Priority and Fairness policy load");
         let mut apf_backoff = HA_BOOTSTRAP_POLL;
         loop {
             let apf_res = tokio::select! {
@@ -650,6 +917,7 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
 
     // Flip `/readyz` from `503` -> `200 ok` on this voter (both leader and
     // followers serve linearizable ReadIndex reads and watches).
+    startup_status.clear();
     pipeline.mark_ready();
 
     // Every voter with a reachable address renews its own apiserver lease
@@ -1326,5 +1594,55 @@ mod freshness_tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn startup_status_and_wait_log_throttle_and_reasons() {
+        let status = StartupStatus::new();
+        assert_eq!(status.get(), None);
+        status.set("waiting for leader (node 2)");
+        assert_eq!(status.get().as_deref(), Some("waiting for leader (node 2)"));
+        status.set("waiting for leader (node 2)");
+        assert_eq!(status.get().as_deref(), Some("waiting for leader (node 2)"));
+        status.clear();
+        assert_eq!(status.get(), None);
+
+        let pending = PendingRbacMigrations::Pending(vec![
+            "v19-validatingadmissionpolicy-status-controller",
+            "v20-resourcequota-controller",
+        ]);
+        assert_eq!(
+            format_pending_migrations_reason(1, 2, &pending),
+            "waiting for leader (node 2) to apply pending RBAC migrations: v19-validatingadmissionpolicy-status-controller, v20-resourcequota-controller"
+        );
+        assert_eq!(
+            format_pending_migrations_reason(2, 2, &pending),
+            "applying pending RBAC migrations as Raft leader (node 2): v19-validatingadmissionpolicy-status-controller, v20-resourcequota-controller"
+        );
+        assert_eq!(
+            format_pending_migrations_reason(1, 0, &pending),
+            "waiting for Raft leader election to apply pending RBAC migrations: v19-validatingadmissionpolicy-status-controller, v20-resourcequota-controller"
+        );
+        assert_eq!(
+            format_pending_migrations_reason(1, 2, &PendingRbacMigrations::ReadError),
+            "waiting for leader (node 2) to reconcile RBAC migration marker (store read failed)"
+        );
+        assert_eq!(
+            format_retired_node_reason(1, 2, 1),
+            "waiting for leader (node 2) to strip 1 retired system:node subject(s) from ClusterRoleBinding/system:node"
+        );
+        assert_eq!(
+            format_retired_node_reason(2, 2, 2),
+            "stripping 2 retired system:node subject(s) from ClusterRoleBinding/system:node as Raft leader (node 2)"
+        );
+
+        let mut throttle = WaitLogThrottle::new(Duration::from_secs(30));
+        let t0 = tokio::time::Instant::now();
+        assert!(!throttle.had_wait());
+        assert!(throttle.should_log("wait-a", t0));
+        assert!(throttle.had_wait());
+        assert!(!throttle.should_log("wait-a", t0 + Duration::from_secs(10)));
+        assert!(throttle.should_log("wait-a", t0 + Duration::from_secs(30)));
+        assert!(throttle.should_log("wait-b", t0 + Duration::from_secs(31)));
     }
 }

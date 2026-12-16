@@ -61,7 +61,7 @@ use tokio::time::Instant;
 
 use crate::audit::{AuditCompletion, AuditDecision, AuditSink, scope_audit_capture};
 use crate::error::{ServerError, err_server};
-use crate::ha_server::RbacFreshness;
+use crate::ha_server::{RbacFreshness, StartupStatus};
 use crate::store::ControlPlaneStore;
 
 const WATCH_BUFFER: usize = 16;
@@ -144,6 +144,7 @@ struct Shared<S: KvStore> {
     /// `Some` on an HA voter's API listener: the follower RBAC freshness barrier of
     /// mutating requests ([`RbacFreshness`]).
     rbac_fresh: Option<Arc<RbacFreshness>>,
+    startup_status: Option<Arc<StartupStatus>>,
     admission_syncer_healthy: Arc<AtomicBool>,
     kind: ListenerKind,
     /// `Some` on the API listener: where the connect subresources
@@ -382,6 +383,7 @@ pub(crate) fn serve_https<S>(
     rbac_syncer_healthy: Arc<AtomicBool>,
     ha_store: Option<Arc<HaRaftStore>>,
     rbac_fresh: Option<Arc<RbacFreshness>>,
+    startup_status: Option<Arc<StartupStatus>>,
     admission_syncer_healthy: Arc<AtomicBool>,
     kind: ListenerKind,
     node_proxy: Option<Arc<NodeProxy>>,
@@ -406,6 +408,7 @@ where
         rbac_syncer_healthy,
         ha_store,
         rbac_fresh,
+        startup_status,
         admission_syncer_healthy,
         kind,
         node_proxy,
@@ -1128,23 +1131,39 @@ async fn handle_raft_status(
 fn readyz_degraded_reason<S: KvStore>(
     shared: &Shared<S>,
 ) -> Option<std::borrow::Cow<'static, str>> {
-    if !shared.pipeline.is_ready() {
-        Some("startup failed: server not ready".into())
-    } else if !shared.rbac_syncer_healthy.load(Ordering::Acquire) {
-        Some("rbac-syncer failed: RBAC snapshot refresh degraded".into())
+    if shared.pipeline.is_shutting_down() {
+        Some("shutdown failed: process is shutting down".into())
     } else if let Some(h) = shared.ha_store.as_ref().filter(|h| h.is_closed()) {
         // A stopped replica says why (F-022), e.g. a log entry its WAL cannot persist.
         Some(h.poison_reason().map_or_else(
             || "raft-ha failed: replica closed or poisoned".into(),
             |why| format!("raft-ha failed: replica stopped: {why}").into(),
         ))
+    } else if let Some(why) = shared.ha_store.as_deref().and_then(raft_unready_reason) {
+        Some(why.into())
+    } else if !shared.pipeline.is_ready() {
+        Some(
+            shared
+                .startup_status
+                .as_deref()
+                .and_then(StartupStatus::get)
+                .map_or_else(
+                    || "startup failed: server not ready".into(),
+                    |detail| format!("startup failed: {detail}").into(),
+                ),
+        )
+    } else if !shared.rbac_syncer_healthy.load(Ordering::Acquire) {
+        Some("rbac-syncer failed: RBAC snapshot refresh degraded".into())
     } else {
-        shared
-            .ha_store
-            .as_deref()
-            .and_then(raft_unready_reason)
-            .map(Into::into)
+        None
     }
+}
+
+fn ha_raft_healthy<S: KvStore>(shared: &Shared<S>) -> bool {
+    shared
+        .ha_store
+        .as_deref()
+        .is_some_and(|h| !h.is_closed() && raft_unready_reason(h).is_none())
 }
 
 /// Committed-but-unapplied Raft entries beyond which an HA voter reports
@@ -1164,6 +1183,7 @@ pub(crate) fn raft_unready_reason(ha: &HaRaftStore) -> Option<&'static str> {
         .then_some("raft-ha failed: replica catching up with the raft log")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_readyz_not_ready(
     authz: &dyn Authorizer,
     identity: &Identity,
@@ -1171,11 +1191,16 @@ fn handle_readyz_not_ready(
     path: &str,
     accept: &str,
     reason_detail: &str,
+    raft_ok: bool,
 ) -> (Response<ResBody>, u16, String) {
     if let Some(denied) = authorize_non_resource(authz, identity, raw_method, path, accept) {
         return *denied;
     }
-    let body = format!("[-]{reason_detail}\nreadyz check failed\n");
+    let body = if raft_ok {
+        format!("[+]raft-ha ok\n[-]{reason_detail}\nreadyz check failed\n")
+    } else {
+        format!("[-]{reason_detail}\nreadyz check failed\n")
+    };
     let resp = full(RestResponse {
         code: 503,
         content_type: "text/plain; charset=utf-8",
@@ -1808,6 +1833,7 @@ where
         };
     }
     if is_readyz_path(decoded_path) {
+        let raft_ok = ha_raft_healthy(shared);
         if let Some(detail) = readyz_degraded_reason(shared) {
             let accept = header_list_cow(&parts.headers, &http::header::ACCEPT);
             let (response, status_code, reason) = handle_readyz_not_ready(
@@ -1817,6 +1843,7 @@ where
                 decoded_path,
                 accept.as_ref(),
                 &detail,
+                raft_ok,
             );
             return HandleOutcome {
                 response,
@@ -1834,6 +1861,7 @@ where
                 decoded_path,
                 accept.as_ref(),
                 "admission-syncer failed: admission configuration snapshot degraded",
+                raft_ok,
             );
             return HandleOutcome {
                 response,
@@ -3809,6 +3837,7 @@ mod tests {
             rbac_syncer_healthy: Arc::new(AtomicBool::new(true)),
             ha_store: None,
             rbac_fresh,
+            startup_status: None,
             admission_syncer_healthy,
             kind: ListenerKind::Api,
             node_proxy: None,
@@ -4672,6 +4701,7 @@ mod tests {
             rbac_syncer_healthy: Arc::new(AtomicBool::new(true)),
             ha_store: Some(Arc::clone(&ha)),
             rbac_fresh: Some(fresh),
+            startup_status: None,
             admission_syncer_healthy: Arc::new(AtomicBool::new(true)),
             kind: ListenerKind::Metrics,
             node_proxy: None,
@@ -4911,6 +4941,7 @@ mod tests {
                 rbac_syncer_healthy: Arc::new(AtomicBool::new(true)),
                 ha_store: None,
                 rbac_fresh: None,
+                startup_status: None,
                 admission_syncer_healthy: Arc::new(AtomicBool::new(true)),
                 kind,
                 node_proxy: None,
