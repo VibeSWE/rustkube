@@ -1117,6 +1117,122 @@ async fn mixed_version_list_orders_a_duplicate_by_its_generic_highest_version() 
     handle.shutdown().await;
 }
 
+fn mixed_registrar(name: &str, endpoint: &Path, versions: [&str; 2]) -> MockRegistrar {
+    MockRegistrar::new(PluginInfo {
+        r#type: CSI_PLUGIN_TYPE.to_owned(),
+        name: name.to_owned(),
+        endpoint: endpoint.to_string_lossy().into_owned(),
+        supported_versions: versions.into_iter().map(str::to_owned).collect(),
+    })
+}
+
+/// Different build metadata is not a version increase. Removing a refused
+/// socket leaves the incumbent in place. A refused socket that stays can
+/// register without a new inode once the incumbent goes away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mixed_equal_versions_retry_only_after_the_incumbent_leaves() {
+    let e = env();
+    let name = "equal.csi";
+    let old_sock = e.plugin_dir.join("old.sock");
+    let new_sock = e.plugin_dir.join("new.sock");
+    let _old_driver = mock_driver(name).serve(&old_sock).unwrap();
+    let next = mock_driver(name);
+    let _new_driver = next.serve(&new_sock).unwrap();
+    let registry = CsiPluginRegistry::new();
+    let mut cfg = watcher_config(&e.reg_dir);
+    // Every scan processes departures before new sockets. Observing the
+    // second refusal witnesses the unlink of the first refused registrar.
+    cfg.force_polling = true;
+    let watcher = PluginWatcher::new(cfg, registry.clone());
+    let mut events = watcher.subscribe();
+    let handle = watcher.spawn();
+    let incumbent = mixed_registrar(name, &old_sock, ["1.0.0", "1.2.0+vendor.1"]);
+    let original = e.reg_dir.join("original.sock");
+    let active = incumbent.serve(&original).unwrap();
+    assert!(
+        incumbent
+            .wait_for_status(T)
+            .await
+            .unwrap()
+            .plugin_registered
+    );
+
+    let candidate = || mixed_registrar(name, &new_sock, ["1.2.0+vendor.2", "1.1.0"]);
+    let short_lived = candidate();
+    let transient = short_lived.serve(&e.reg_dir.join("short.sock")).unwrap();
+    let refused = short_lived.wait_for_status(T).await.unwrap();
+    assert!(!refused.plugin_registered && refused.error.contains("validation failed"));
+    drop(transient);
+    let remaining = candidate();
+    let replacement = e.reg_dir.join("remaining.sock");
+    let _waiting = remaining.serve(&replacement).unwrap();
+    let refused = remaining.wait_for_status(T).await.unwrap();
+    assert!(!refused.plugin_registered && refused.error.contains("validation failed"));
+    assert_eq!(next.call_count(NODE_GET_INFO), 0);
+    assert_eq!(registry.get(name).unwrap().registration_socket, original);
+
+    drop(active);
+    wait_event(&mut events, |event| {
+        matches!(event,
+            WatcherEvent::Deregistered { socket, .. } if socket == &original
+        )
+    })
+    .await;
+    wait_event(&mut events, |event| {
+        matches!(event,
+            WatcherEvent::Registered { socket, .. } if socket == &replacement
+        )
+    })
+    .await;
+    let current = registry.get(name).unwrap();
+    assert_eq!(current.registration_socket, replacement);
+    assert_eq!(current.endpoint, new_sock);
+    assert!(remaining.last_status().unwrap().plugin_registered);
+    assert!(next.call_count(NODE_GET_INFO) > 0);
+    handle.shutdown().await;
+}
+
+/// Once the highest version really increases, validation admits the
+/// candidate. Its failed registration then removes the stored driver.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mixed_newer_version_failure_unregisters_the_incumbent() {
+    let e = env();
+    let name = "increase.csi";
+    let old_sock = e.plugin_dir.join("old.sock");
+    let new_sock = e.plugin_dir.join("new.sock");
+    let _old_driver = mock_driver(name).serve(&old_sock).unwrap();
+    let next = mock_driver(name);
+    next.fail_next(
+        NODE_GET_INFO,
+        Code::FailedPrecondition,
+        "new driver unavailable",
+        64,
+    );
+    let _new_driver = next.serve(&new_sock).unwrap();
+    let registry = CsiPluginRegistry::new();
+    let handle = PluginWatcher::new(watcher_config(&e.reg_dir), registry.clone()).spawn();
+    let incumbent = registrar_v(name, &old_sock, "1.2.0");
+    let _active = incumbent.serve(&e.reg_dir.join("old.sock")).unwrap();
+    assert!(
+        incumbent
+            .wait_for_status(T)
+            .await
+            .unwrap()
+            .plugin_registered
+    );
+    let higher = mixed_registrar(name, &new_sock, ["1.0.0", "1.3.0+vendor.1"]);
+    let _higher = higher.serve(&e.reg_dir.join("higher.sock")).unwrap();
+    let failed = higher.wait_for_status(T).await.unwrap();
+    assert!(!failed.plugin_registered);
+    assert!(
+        failed.error.contains("new driver unavailable"),
+        "{failed:?}"
+    );
+    assert!(next.call_count(NODE_GET_INFO) > 0);
+    assert!(registry.get(name).is_none());
+    handle.shutdown().await;
+}
+
 /// Astra R1 P2-4: a stalled hook is cut off by `hook_timeout` (transient,
 /// retried) and other plugins still register meanwhile (the slow second
 /// socket announces a newer CSI version: it passes validation, R9-3). The
