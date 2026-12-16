@@ -1888,4 +1888,24 @@ mod tests {
         assert_eq!(quote("x\"y"), "\"x\\\"y\"");
         assert_eq!(containers_label(&["c".to_owned()]), "container \"c\"");
     }
+
+    #[test]
+    fn validate_namespace_rejects_invalid_psa_label() {
+        let mut ns = rk_api_core::core_v1::Namespace::default();
+        ns.metadata.name = "bad-ns".to_owned();
+        ns.metadata.labels = Some(BTreeMap::from([(
+            "pod-security.kubernetes.io/enforce".to_owned(),
+            "not-a-valid-level".to_owned(),
+        )]));
+        let obj = AdmissionObject::Namespace(Box::new(ns));
+        let attrs = AdmissionAttributes::new(
+            rk_client_api::GroupVersionResource::core_v1("namespaces"),
+            AdmissionOperation::Create,
+            rk_client_api::Identity::default(),
+        );
+        let state = crate::FakeClusterState::default();
+        let err = validate_namespace(&attrs, &obj, None, &state, None)
+            .expect_err("invalid PSA enforce label must be rejected");
+        assert_eq!(err.status_code(), 422);
+    }
 }

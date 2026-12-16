@@ -2467,3 +2467,81 @@ fn record_of_exactly_the_maximum_length_is_accepted() {
     assert_eq!(wal.recovery().durable_index(), 1);
     assert_eq!(wal.recovery().records, 1);
 }
+
+/// Multi-frame commits stage consecutive frames on the same segment and flush once per
+/// touched segment (`sync_slot`), while single-frame commits use `write_durable` directly.
+/// Passing `&mut store` exercises `<impl BlockStore for &mut S>::{write_staged, sync_slot}`.
+#[test]
+fn multi_frame_batch_uses_staged_writes_and_single_sync_per_segment() {
+    struct CountingStore {
+        inner: MemStore,
+        durable: usize,
+        staged: usize,
+        syncs: usize,
+    }
+    impl BlockStore for CountingStore {
+        fn geometry(&self) -> Geometry {
+            self.inner.geometry()
+        }
+        fn read_at(&mut self, slot: u32, offset: u64, buf: &mut [u8]) -> crate::Result<()> {
+            self.inner.read_at(slot, offset, buf)
+        }
+        fn write_durable(&mut self, slot: u32, offset: u64, data: &[u8]) -> crate::Result<()> {
+            self.durable += 1;
+            self.inner.write_durable(slot, offset, data)
+        }
+        fn write_staged(&mut self, slot: u32, offset: u64, data: &[u8]) -> crate::Result<()> {
+            self.staged += 1;
+            self.inner.write_durable(slot, offset, data)
+        }
+        fn sync_slot(&mut self, _slot: u32) -> crate::Result<()> {
+            self.syncs += 1;
+            Ok(())
+        }
+    }
+
+    let mut store = CountingStore {
+        inner: mem(4 << 20, 3),
+        durable: 0,
+        staged: 0,
+        syncs: 0,
+    };
+    let payload_len = 600 * 1024;
+    let payload = vec![0xAB; payload_len];
+    {
+        let mut eng = WalEngine::open(&mut store, EngineOptions::default()).unwrap();
+        // 1) Single-frame commit (after initial activation): uses `write_durable` directly.
+        let mut single = BatchBuf::new();
+        assert!(single.push(WalRecordKind::Entry, b"one"));
+        let info1 = eng.commit(&single).unwrap();
+        assert_eq!(info1.frames, 1);
+        assert_eq!(info1.activations, 1);
+
+        // 2) Multi-frame commit (3 x 600 KiB > 1 MiB frame cap -> 3 frames in one 4 MiB segment):
+        //    stages all 3 frames and flushes with 1 `sync_slot`.
+        let mut multi = BatchBuf::new();
+        for _ in 0..3 {
+            assert!(multi.push(WalRecordKind::Entry, &payload));
+        }
+        let info2 = eng.commit(&multi).unwrap();
+        assert_eq!(info2.frames, 3);
+        assert_eq!(info2.activations, 0);
+    }
+    // 1 activation header + 1 single frame via `write_durable`; 3 staged frames + 1 `sync_slot`.
+    assert_eq!(store.durable, 2);
+    assert_eq!(store.staged, 3);
+    assert_eq!(store.syncs, 1);
+
+    // Reopen and verify all 4 records replay cleanly from the staged writes.
+    let mut eng = WalEngine::open(&mut store, EngineOptions::default()).unwrap();
+    let mut replayed = Vec::new();
+    eng.replay(1, u64::MAX, |r| {
+        replayed.push((r.index, r.data.len()));
+        ControlFlow::Continue(())
+    })
+    .unwrap();
+    assert_eq!(
+        replayed,
+        vec![(1, 3), (2, payload_len), (3, payload_len), (4, payload_len)]
+    );
+}
