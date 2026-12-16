@@ -2911,6 +2911,19 @@ async fn preflight<B: VolumeBackend>(
     let refreshed = shared.backend.refresh_spec(request, spec).await;
     let outcome = {
         let mut st = shared.lock();
+        // Both success and failure belong to the registration we looked
+        // up. A stale refusal must not delay its replacement or overwrite
+        // the error of a newer target, even for shared stage verification.
+        let Plan::Run(again, _) = plan(&st, key, Instant::now(), Some(&turn)) else {
+            return Preflight::Replan;
+        };
+        if !same_op(&op, &again)
+            || op_epochs(&st, key, &again) != epochs_before
+            || st.expanding.contains(key)
+            || st.conserving.contains(key)
+        {
+            return Preflight::Replan;
+        }
         let mut waiting_report = false;
         let refreshed = refreshed.and_then(|fresh| {
             let current = fresh.as_ref().unwrap_or(spec);
@@ -2936,23 +2949,11 @@ async fn preflight<B: VolumeBackend>(
                 let v = st.asw.entry(key, VolumePlugin::Csi, Some(identity));
                 v.failures = v.failures.saturating_add(1);
                 v.last_error = Some(Error::csi(name, status).to_string());
-                let still = match &turn {
-                    Slot::Target(pod, dir) => st
-                        .dsw
-                        .volume(key)
-                        .and_then(|d| d.pods.get(pod))
-                        .is_some_and(|m| {
-                            m.dir_name == *dir && !st.is_target_held(pod, &m.spec_name)
-                        }),
-                    _ => true,
-                };
-                if still {
-                    let (slot, unpublish) = charge(&op, &turn);
-                    shared.record_slot(&mut st, key, &slot, unpublish, false);
-                    if waiting_report {
-                        if let Some(b) = st.backoff.get_mut(&(key.clone(), slot)) {
-                            b.waiting_report = true;
-                        }
+                let (slot, unpublish) = charge(&op, &turn);
+                shared.record_slot(&mut st, key, &slot, unpublish, false);
+                if waiting_report {
+                    if let Some(b) = st.backoff.get_mut(&(key.clone(), slot)) {
+                        b.waiting_report = true;
                     }
                 }
                 if ends_turn(&op) {
@@ -2960,41 +2961,33 @@ async fn preflight<B: VolumeBackend>(
                 }
                 None
             }
-            Ok(r) => match plan(&st, key, Instant::now(), Some(&turn)) {
-                Plan::Run(again, _)
-                    if same_op(&op, &again)
-                        && op_epochs(&st, key, &again) == epochs_before
-                        && !st.expanding.contains(key)
-                        && !st.conserving.contains(key) =>
+            Ok(r) => {
+                let op = *again;
+                if let Err(err) =
+                    check_publish_preflight_stage(&shared.paths, &st, key, &op, r.as_ref())
                 {
-                    let op = *again;
-                    if let Err(err) =
-                        check_publish_preflight_stage(&shared.paths, &st, key, &op, r.as_ref())
-                    {
-                        let v = st
-                            .asw
-                            .entry(key, VolumePlugin::Csi, Some(csi_identity(spec)));
-                        v.failures = v.failures.saturating_add(1);
-                        v.last_error = Some(err.to_string());
-                        let (slot, unpublish) = charge(&op, &turn);
-                        shared.record_slot(&mut st, key, &slot, unpublish, false);
-                        if ends_turn(&op) {
-                            st.cursor.insert(key.clone(), turn);
-                        }
-                        Some(Preflight::Replan)
-                    } else {
-                        let guard = begin(&mut st, key, &op);
-                        st.exclusive.insert(key.clone());
-                        Some(Preflight::Begun(
-                            Box::new(op),
-                            turn,
-                            r.map(Box::new),
-                            Box::new(guard),
-                        ))
+                    let v = st
+                        .asw
+                        .entry(key, VolumePlugin::Csi, Some(csi_identity(spec)));
+                    v.failures = v.failures.saturating_add(1);
+                    v.last_error = Some(err.to_string());
+                    let (slot, unpublish) = charge(&op, &turn);
+                    shared.record_slot(&mut st, key, &slot, unpublish, false);
+                    if ends_turn(&op) {
+                        st.cursor.insert(key.clone(), turn);
                     }
+                    Some(Preflight::Replan)
+                } else {
+                    let guard = begin(&mut st, key, &op);
+                    st.exclusive.insert(key.clone());
+                    Some(Preflight::Begun(
+                        Box::new(op),
+                        turn,
+                        r.map(Box::new),
+                        Box::new(guard),
+                    ))
                 }
-                _ => Some(Preflight::Replan),
-            },
+            }
         }
     };
     match outcome {
@@ -9454,9 +9447,25 @@ mod recovery_tests {
     #[derive(Clone, Default)]
     struct StageRecordBackend {
         staged: Arc<Mutex<Vec<Option<String>>>>,
+        reject_lookup: Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
     }
 
     impl VolumeBackend for StageRecordBackend {
+        async fn refresh_spec(
+            &self,
+            _: CsiOperation,
+            _: &CsiVolumeSpec,
+        ) -> std::result::Result<Option<CsiVolumeSpec>, rk_csi_node::Status> {
+            if let Some(pair) = &self.reject_lookup {
+                pair.0.notify_one();
+                pair.1.notified().await;
+                return Err(rk_csi_node::Status::new(
+                    rk_csi_node::Code::Unavailable,
+                    "lookup failed",
+                ));
+            }
+            Ok(None)
+        }
         async fn node_capabilities(
             &self,
             _: &str,
@@ -9658,5 +9667,125 @@ mod recovery_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cancellation_preserves_replaced_publication_intent() {
         cancel_after_pending_replacement(false).await;
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum LookupChange {
+        None,
+        Held,
+        Replaced,
+        Reissued,
+        Removed,
+    }
+
+    /// Drive just one actor turn. A rejected lookup may charge its own
+    /// inputs, never a revision issued while the backend was suspended.
+    async fn rejected_lookup(verify: bool, change: LookupChange) {
+        let temp = tempfile::tempdir().unwrap();
+        let pause = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+        let backend = StageRecordBackend {
+            reject_lookup: Some(Arc::clone(&pause)),
+            ..StageRecordBackend::default()
+        };
+        let mgr = VolumeManager::new(
+            VolumeManagerConfig::new(temp.path(), "node"),
+            backend,
+            Arc::new(StubMounts),
+        )
+        .unwrap();
+        let key = UniqueVolumeName::csi("d", "h");
+        let p = PodUid::new("waiting").unwrap();
+        let pod_with = |generation| {
+            let mut spec = test_csi_spec("h", "pv", "uid");
+            if let VolumeSpec::Csi(c) = &mut spec {
+                c.republish_generation = generation;
+            }
+            PodVolumes::new(p.clone(), "waiting", "default").with_volume("data", spec)
+        };
+        let (op, turn) = {
+            let mut st = mgr.shared.lock();
+            st.dsw.add_pod(&pod_with(1)).unwrap();
+            st.bump_target_epoch(&p, "data");
+            let v = st.asw.entry(&key, VolumePlugin::Csi, None);
+            v.stage_required = Some(verify);
+            v.mount_group = Some(false);
+            v.stage_verify = verify;
+            if verify {
+                v.global = GlobalMountState::Staged;
+            }
+            let Plan::Run(op, turn) = plan(&st, &key, Instant::now(), None) else {
+                panic!("expected a pending operation")
+            };
+            assert_eq!(matches!(*op, Op::Stage { verify: true, .. }), verify);
+            assert_eq!(matches!(*op, Op::Publish { .. }), !verify);
+            (op, turn)
+        };
+        let change_inputs = async {
+            pause.0.notified().await;
+            let mut st = mgr.shared.lock();
+            match change {
+                LookupChange::None => {}
+                LookupChange::Held => {
+                    st.held_targets
+                        .insert(p.clone(), BTreeSet::from(["data".to_owned()]));
+                    st.bump_target_epoch(&p, "data");
+                }
+                LookupChange::Replaced => {
+                    st.dsw.add_pod(&pod_with(2)).unwrap();
+                    st.bump_target_epoch(&p, "data");
+                }
+                LookupChange::Reissued => {
+                    st.bump_target_epoch(&p, "data");
+                }
+                LookupChange::Removed => {
+                    st.dsw.remove_pod(&p);
+                    st.remove_pod_epochs(&p);
+                }
+            }
+            pause.1.notify_one();
+        };
+        let (outcome, ()) = tokio::join!(
+            preflight(&mgr.shared, &key, *op, turn.clone()),
+            change_inputs
+        );
+        assert!(matches!(outcome, Preflight::Replan));
+        let st = mgr.shared.lock();
+        let v = st.asw.volume(&key).unwrap();
+        let current = matches!(change, LookupChange::None);
+        assert_eq!(v.failures, u32::from(current), "{change:?}");
+        assert_eq!(v.last_error.is_some(), current, "{change:?}");
+        assert_eq!(
+            st.backoff.contains_key(&(key.clone(), turn)),
+            current,
+            "{change:?}"
+        );
+        assert_eq!(st.cursor.contains_key(&key), current, "{change:?}");
+        assert_eq!(v.stage_verify, verify);
+    }
+
+    #[tokio::test]
+    async fn stale_preflight_error_does_not_charge_publish() {
+        for change in [
+            LookupChange::None,
+            LookupChange::Held,
+            LookupChange::Replaced,
+            LookupChange::Reissued,
+            LookupChange::Removed,
+        ] {
+            rejected_lookup(false, change).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_preflight_error_does_not_charge_stage_verification() {
+        for change in [
+            LookupChange::None,
+            LookupChange::Held,
+            LookupChange::Replaced,
+            LookupChange::Reissued,
+            LookupChange::Removed,
+        ] {
+            rejected_lookup(true, change).await;
+        }
     }
 }
