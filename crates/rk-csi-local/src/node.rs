@@ -18,15 +18,16 @@ use rk_csi_node::csi::{
 };
 use rk_csi_node::{Code, Status};
 
-use crate::confine::{ConfinedRoot, InodeId, TargetRootIdentity, overlaps, real_path};
+use crate::confine::{ConfinedRoot, InodeId, TargetRootIdentity};
 use crate::controller::{capability_error, capacity_of};
 use crate::driver::{Inner, LocalDriver};
 use crate::error;
+use crate::mountinfo::TeardownTarget;
 use crate::publish::{AtTarget, Owned, PublishMode, Target, inspect, publish, unpublish};
 use crate::state::{PublicationKind, PublicationRecord, VolumeRecord};
 use crate::storage::fs_capacity;
 
-fn require(what: &str, v: &str) -> Result<(), Status> {
+pub(crate) fn require(what: &str, v: &str) -> Result<(), Status> {
     if v.is_empty() {
         Err(error::invalid(format!("{what} is required")))
     } else {
@@ -80,16 +81,6 @@ fn vol_key(id: &str) -> String {
     format!("vol:{id}")
 }
 
-fn node_key(t: &Target) -> String {
-    format!("node:{}", t.path().display())
-}
-
-/// Lock key of the normalized CSI request path (its own `req:` namespace,
-/// never colliding with a `vol:` / `node:` key).
-fn req_key(t: &Target) -> String {
-    format!("req:{}", t.requested.display())
-}
-
 /// The operation-lock keys of a stage / unstage / publish / unpublish of
 /// `volume_id` at `t`: the volume, the canonical target **and** the
 /// normalized request path, sorted and deduplicated (one deterministic
@@ -97,8 +88,20 @@ fn req_key(t: &Target) -> String {
 /// requests for different volumes at the same request path resolve to
 /// different canonical targets; the request-path key serializes them, so
 /// the second one sees the first one's record (Astra R11 P1-4).
-fn op_keys(volume_id: &str, t: &Target) -> Vec<String> {
-    let mut keys = vec![vol_key(volume_id), node_key(t), req_key(t)];
+pub(crate) fn op_keys(volume_id: &str, t: &Target) -> Vec<String> {
+    op_keys_for_paths(volume_id, t.path(), &t.requested)
+}
+
+pub(crate) fn op_keys_for_paths(
+    volume_id: &str,
+    canonical: &Path,
+    requested: &Path,
+) -> Vec<String> {
+    let mut keys = vec![
+        vol_key(volume_id),
+        format!("node:{}", canonical.display()),
+        format!("req:{}", requested.display()),
+    ];
     keys.sort_unstable();
     keys.dedup();
     keys
@@ -117,10 +120,9 @@ impl Inner {
 
     /// [`Self::target`] for a `NodePublishVolume` target, which may be the
     /// retry of a recorded publication: when a publication is recorded at
-    /// the path, its target root and parent directory are proven exactly
-    /// as for [`Self::recorded_target`] (a missing or replaced parent fails
-    /// `FAILED_PRECONDITION` and keeps the record); otherwise as
-    /// [`Self::target`].
+    /// the path, its target root and parent directory are proven strictly
+    /// (a missing or replaced parent fails `FAILED_PRECONDITION` and keeps
+    /// the record); otherwise as [`Self::target`].
     pub(crate) fn publish_target(
         &self,
         what: &str,
@@ -130,15 +132,15 @@ impl Inner {
         self.resolve_target(what, raw, Resolve::Retry(want))
     }
 
-    /// [`Self::target`] for tearing down (or re-verifying) a **recorded**
-    /// publication: when the parent cannot be reached without crossing a
-    /// mount point — a foreign mount covers the parent or another ancestor
-    /// of the target, so the original publication may still be attached
-    /// underneath, unobservable by path — this fails with
-    /// `FAILED_PRECONDITION` (inconclusive) instead of `PERMISSION_DENIED`:
-    /// the caller keeps the publication record and with it the
-    /// `DeleteVolume` guard. A missing ancestor (`ENOENT` without any
-    /// crossing) stays `NOT_FOUND`.
+    /// [`Self::target`] for tearing down a **recorded** publication
+    /// (`NodeUnpublishVolume` / `NodeUnstageVolume`): when the parent cannot
+    /// be reached without crossing a mount point — a foreign mount covers the
+    /// parent or another ancestor of the target, so the original publication
+    /// may still be attached underneath, unobservable by path — this fails
+    /// with `FAILED_PRECONDITION` (inconclusive) instead of
+    /// `PERMISSION_DENIED`: the caller keeps the publication record and with
+    /// it the `DeleteVolume` guard. A missing ancestor (`ENOENT` without any
+    /// crossing) stays `NOT_FOUND` when no publication is recorded.
     ///
     /// Before anything beneath the reopened target root is trusted, the
     /// root itself must be proven to be the one the publication recorded at
@@ -147,14 +149,14 @@ impl Inner {
     /// start inside the covering mount, so the target looks missing or
     /// empty) fails `FAILED_PRECONDITION` and the record is kept.
     ///
-    /// When a publication is recorded at this path, its target's **parent
-    /// directory** must likewise be proven ([`verify_target_parent`]): a
-    /// parent that was renamed away (and possibly replaced by a fresh
-    /// directory at the same path) still holds the bind mount, while the
-    /// target looks missing at the original path. A missing parent
-    /// (`ENOENT`), a different one, or a record without a parent identity
-    /// fails `FAILED_PRECONDITION` (never `NOT_FOUND`), so the record is
-    /// kept. Without a record, a missing ancestor stays `NOT_FOUND`.
+    /// When a complete bind-mount publication is recorded at this path and its
+    /// parent directory is missing (`ENOENT`) or replaced by a directory with
+    /// a different `(fs_id, ino, subvol_uuid)`, returns
+    /// [`TeardownTarget::UnprovenParent`] so teardown can verify via
+    /// `/proc/self/mountinfo` under the operation lock whether any unaccounted
+    /// mount of the volume remains attached before dropping the stale record.
+    /// Symlink publications, legacy records, and same-directory mount covers
+    /// fail `FAILED_PRECONDITION` immediately and keep the record.
     ///
     /// The record is looked up by the canonical path, the request path,
     /// and its persisted [`PublicationRecord::requested_target_paths`]
@@ -166,17 +168,30 @@ impl Inner {
     /// `FAILED_PRECONDITION` with the record kept, even when a record
     /// (e.g. a second live publication of the volume) sits at the new
     /// canonical target.
-    pub(crate) fn recorded_target(
+    pub(crate) fn teardown_target(
         &self,
         what: &str,
         raw: &str,
         want: Want<'_>,
-    ) -> Result<Target, Status> {
-        self.resolve_target(what, raw, Resolve::Recorded(want))
+    ) -> Result<TeardownTarget, Status> {
+        self.resolve_target_inner(what, raw, Resolve::Recorded(want), true)
     }
 
-    /// [`Self::recorded_target`] for the publication `p` (recovery: the
-    /// persisted records are not in the in-memory table yet).
+    /// [`Self::teardown_target`] for start-up publication recovery, returning
+    /// [`TeardownTarget::UnprovenParent`] when a complete bind-mount record's
+    /// parent is missing or replaced beneath a proven target root.
+    pub(crate) fn teardown_target_of(
+        &self,
+        what: &str,
+        raw: &str,
+        p: &PublicationRecord,
+    ) -> Result<TeardownTarget, Status> {
+        self.resolve_target_inner(what, raw, Resolve::RecordedOf(p), true)
+    }
+
+    /// Strict target resolution for a recorded publication `p` (peer
+    /// verification: requires the original target root and original parent
+    /// directory, with no detached fallback).
     pub(crate) fn recorded_target_of(
         &self,
         what: &str,
@@ -238,7 +253,7 @@ impl Inner {
     /// Teardown (`any_volume == false`) considers `want`'s volume and kind
     /// only; a stage / publish (`true`) considers every record, so one CSI
     /// request path never ends up published for two volumes.
-    fn check_request_conflicts(
+    pub(crate) fn check_request_conflicts(
         &self,
         what: &str,
         canonical: &Path,
@@ -297,129 +312,16 @@ impl Inner {
     }
 
     fn resolve_target(&self, what: &str, raw: &str, mode: Resolve<'_>) -> Result<Target, Status> {
-        require(what, raw)?;
-        let p = Path::new(raw);
-        // Checked on the raw string: `Path::components` silently drops
-        // `.` and repeated separators.
-        let normalized = raw.strip_prefix('/').is_some_and(|rest| {
-            rest.split('/')
-                .all(|c| !c.is_empty() && c != "." && c != "..")
-        });
-        if !normalized {
-            return Err(error::invalid(format!(
-                "{what} {raw:?} must be a normalized absolute path (no '.', '..', '//' or trailing '/')"
-            )));
+        match self.resolve_target_inner(what, raw, mode, false)? {
+            TeardownTarget::Proven(t) => Ok(t),
+            TeardownTarget::UnprovenParent(u) => Err(error::status(
+                Code::FailedPrecondition,
+                format!(
+                    "{what} {raw:?}: unproven parent for {}",
+                    u.canonical.display()
+                ),
+            )),
         }
-        for configured in &self.config.allowed_target_roots {
-            let Ok(root) = ConfinedRoot::open(configured, false) else {
-                continue;
-            };
-            let rel = p
-                .strip_prefix(configured)
-                .ok()
-                .or_else(|| p.strip_prefix(root.path()).ok())
-                .and_then(Path::to_str)
-                .filter(|r| !r.is_empty());
-            let Some(rel) = rel else {
-                continue;
-            };
-            let root_identity = live_root_identity(&root);
-            let lexical = root.path().join(rel);
-            // Publish / stage retries check every volume's records,
-            // teardown `want`'s own ([`Self::check_request_conflicts`]).
-            let scope = match mode {
-                Resolve::Retry(want) => Some((want, true)),
-                Resolve::Recorded(want) => Some((want, false)),
-                Resolve::Fresh | Resolve::RecordedOf(_) => None,
-            };
-            let conflicts = |canonical: &Path| {
-                scope.map_or(Ok(()), |(want, any_volume)| {
-                    self.check_request_conflicts(
-                        what,
-                        canonical,
-                        p,
-                        Path::new(rel),
-                        want,
-                        any_volume,
-                    )
-                })
-            };
-            let (recorded, record) = match mode {
-                Resolve::Fresh => (false, None),
-                Resolve::RecordedOf(record) => (true, Some(record.clone())),
-                Resolve::Retry(want) | Resolve::Recorded(want) => {
-                    let record = self.recorded_at(&[lexical.as_path(), p], p, want);
-                    (
-                        matches!(mode, Resolve::Recorded(_)) || record.is_some(),
-                        record,
-                    )
-                }
-            };
-            if let Some(record) = &record {
-                verify_target_root(what, raw, record, root_identity.as_ref())?;
-            }
-            let root_identity = root_identity?;
-            let (parent, name) = open_target_parent(&root, rel).map_err(|e| {
-                // Unresolvable target: a request path naming a publication
-                // recorded elsewhere still fails closed (never `NOT_FOUND`,
-                // which unstage takes for "already gone").
-                if let Err(conflict) = conflicts(&lexical) {
-                    conflict
-                } else if recorded && e.is_escape() {
-                    covered_ancestor(what, raw, &e)
-                } else if record.is_some() && e.errno() == Some(rk_mount::Errno::NOENT) {
-                    missing_parent(what, raw, &e)
-                } else {
-                    error::mount(
-                        &format!(
-                            "open the parent of {rel} beneath {} without crossing a mount point",
-                            root.path().display()
-                        ),
-                        &e,
-                    )
-                }
-            })?;
-            let parent_identity = TargetRootIdentity::of_fd(parent.as_fd());
-            if let Some(record) = &record {
-                verify_target_parent(what, raw, record, parent_identity.as_ref())?;
-            }
-            let parent_identity = parent_identity?;
-            let path = real_path(parent.as_fd())?.join(name);
-            let foreign = overlaps(&path, self.root.path())
-                || self
-                    .local_path_roots
-                    .iter()
-                    .any(|r| overlaps(&path, r.path()));
-            if foreign || !path.starts_with(root.path()) {
-                return Err(error::status(
-                    Code::PermissionDenied,
-                    format!("{what} {raw:?} overlaps the driver's storage or a local-path root"),
-                ));
-            }
-            // Checked against the canonical path before any record found by
-            // it is accepted.
-            conflicts(&path)?;
-            if let Some(record) = &record {
-                verify_same_target(what, raw, record, &path)?;
-            }
-            return Ok(Target {
-                parent,
-                name: name.to_owned(),
-                path,
-                root_identity,
-                parent_identity,
-                requested: p.to_path_buf(),
-                requested_rel: PathBuf::from(rel),
-                record_key: record.map(|r| r.target),
-            });
-        }
-        Err(error::status(
-            Code::PermissionDenied,
-            format!(
-                "{what} {raw:?} is outside the allowed target roots {:?}",
-                self.config.allowed_target_roots
-            ),
-        ))
     }
 
     /// The record of publishing `rec` at `t`. Every request alias the
@@ -567,9 +469,28 @@ impl Inner {
         }
     }
 
+    /// Tears down `teardown` under the operation lock: normal proven targets
+    /// run [`Self::unpublish_recorded`]; missing/replaced-parent bind
+    /// publications are verified detached via `/proc/self/mountinfo` before
+    /// clearing the stale record.
+    fn unpublish_teardown(
+        &self,
+        what: &str,
+        volume_id: &str,
+        teardown: TeardownTarget,
+        kind: PublicationKind,
+    ) -> Result<(), Status> {
+        match teardown {
+            TeardownTarget::Proven(t) => self.unpublish_recorded(volume_id, &t, kind),
+            TeardownTarget::UnprovenParent(u) => {
+                crate::mountinfo::unpublish_unproven_parent(self, what, volume_id, &u, kind)
+            }
+        }
+    }
+
     /// Tears down the publication recorded at `t` if it belongs to
     /// `volume_id` (`kind`); anything else at `t` is left alone.
-    fn unpublish_recorded(
+    pub(crate) fn unpublish_recorded(
         &self,
         volume_id: &str,
         t: &Target,
@@ -626,7 +547,7 @@ pub(crate) struct Want<'a> {
 
 /// How a target is resolved.
 #[derive(Clone, Copy, Debug)]
-enum Resolve<'a> {
+pub(crate) enum Resolve<'a> {
     /// A new stage / publish target.
     Fresh,
     /// A publish target that may already hold a recorded publication
@@ -644,7 +565,7 @@ enum Resolve<'a> {
 /// canonical target other than the one the request resolves to now
 /// (`live`): the symlinked allowed target root was retargeted, and the
 /// original publication may still be attached at `p.target`.
-fn verify_same_target(
+pub(crate) fn verify_same_target(
     what: &str,
     raw: &str,
     p: &PublicationRecord,
@@ -690,7 +611,7 @@ fn moved_target(what: &str, raw: &str, recorded: &Path, live: &Path) -> Status {
 
 /// [`TargetRootIdentity`] of the reopened target root (unit tests can
 /// script a foreign root, e.g. a mount covering it).
-fn live_root_identity(root: &ConfinedRoot) -> Result<TargetRootIdentity, Status> {
+pub(crate) fn live_root_identity(root: &ConfinedRoot) -> Result<TargetRootIdentity, Status> {
     #[cfg(test)]
     if let Some(scripted) = crate::publish::fault::next_root_identity() {
         return Ok(scripted);
@@ -704,7 +625,7 @@ fn live_root_identity(root: &ConfinedRoot) -> Result<TargetRootIdentity, Status>
 /// read, when `p` predates root identities (legacy record: nothing to
 /// prove against), or when [`TargetRootIdentity::proves`] rejects it (a
 /// foreign mount covers the root).
-fn verify_target_root(
+pub(crate) fn verify_target_root(
     what: &str,
     raw: &str,
     p: &PublicationRecord,
@@ -747,7 +668,7 @@ fn uncovered_root(what: &str, raw: &str, why: &str) -> Status {
 /// [`TargetRootIdentity::proves`] rejects it: the original parent was
 /// renamed away (a fresh directory now sits at its path) with the
 /// publication possibly still attached inside it.
-fn verify_target_parent(
+pub(crate) fn verify_target_parent(
     what: &str,
     raw: &str,
     p: &PublicationRecord,
@@ -784,7 +705,7 @@ fn unproven_parent(what: &str, raw: &str, why: &str) -> Status {
 
 #[cold]
 #[inline(never)]
-fn missing_parent(what: &str, raw: &str, e: &rk_mount::Error) -> Status {
+pub(crate) fn missing_parent(what: &str, raw: &str, e: &rk_mount::Error) -> Status {
     error::status(
         Code::FailedPrecondition,
         format!(
@@ -797,7 +718,7 @@ fn missing_parent(what: &str, raw: &str, e: &rk_mount::Error) -> Status {
 
 /// [`ConfinedRoot::open_parent_no_xdev_raw`] (unit tests can script a
 /// mount crossing on the way to the parent).
-fn open_target_parent<'r>(
+pub(crate) fn open_target_parent<'r>(
     root: &ConfinedRoot,
     rel: &'r str,
 ) -> Result<(std::os::fd::OwnedFd, &'r str), rk_mount::Error> {
@@ -812,7 +733,7 @@ fn open_target_parent<'r>(
 
 #[cold]
 #[inline(never)]
-fn covered_ancestor(what: &str, raw: &str, e: &rk_mount::Error) -> Status {
+pub(crate) fn covered_ancestor(what: &str, raw: &str, e: &rk_mount::Error) -> Status {
     error::status(
         Code::FailedPrecondition,
         format!(
@@ -980,7 +901,7 @@ impl LocalDriver {
         req: &NodeUnstageVolumeRequest,
     ) -> Result<NodeUnstageVolumeResponse, Status> {
         require("volume_id", &req.volume_id)?;
-        let t = self.inner.recorded_target(
+        let t = self.inner.teardown_target(
             "staging_target_path",
             &req.staging_target_path,
             Want {
@@ -988,7 +909,7 @@ impl LocalDriver {
                 kind: PublicationKind::Stage,
             },
         )?;
-        let _g = self.inner.begin(&op_keys(&req.volume_id, &t))?;
+        let _g = self.inner.begin(&t.op_keys(&req.volume_id))?;
         if self
             .inner
             .tables()
@@ -1012,7 +933,12 @@ impl LocalDriver {
             }
         }
         self.inner
-            .unpublish_recorded(&req.volume_id, &t, PublicationKind::Stage)
+            .unpublish_teardown(
+                "staging_target_path",
+                &req.volume_id,
+                t,
+                PublicationKind::Stage,
+            )
             .or_else(|e| {
                 if e.code() == Code::NotFound {
                     Ok(())
@@ -1104,7 +1030,7 @@ impl LocalDriver {
         req: &NodeUnpublishVolumeRequest,
     ) -> Result<NodeUnpublishVolumeResponse, Status> {
         require("volume_id", &req.volume_id)?;
-        let t = self.inner.recorded_target(
+        let t = self.inner.teardown_target(
             "target_path",
             &req.target_path,
             Want {
@@ -1112,9 +1038,13 @@ impl LocalDriver {
                 kind: PublicationKind::Publish,
             },
         )?;
-        let _g = self.inner.begin(&op_keys(&req.volume_id, &t))?;
-        self.inner
-            .unpublish_recorded(&req.volume_id, &t, PublicationKind::Publish)?;
+        let _g = self.inner.begin(&t.op_keys(&req.volume_id))?;
+        self.inner.unpublish_teardown(
+            "target_path",
+            &req.volume_id,
+            t,
+            PublicationKind::Publish,
+        )?;
         Ok(NodeUnpublishVolumeResponse {})
     }
 

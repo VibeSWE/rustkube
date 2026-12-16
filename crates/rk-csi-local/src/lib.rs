@@ -76,6 +76,7 @@ mod controller;
 mod driver;
 mod error;
 pub mod local_path;
+mod mountinfo;
 mod node;
 pub mod proto;
 pub mod publish;
