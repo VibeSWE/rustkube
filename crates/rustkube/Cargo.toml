@@ -92,6 +92,9 @@ rk-api-coordination.workspace = true
 rk-api-discovery.workspace = true
 # `MockClient`: the serving-CSR wait's transient-error / 404 handling.
 rk-client-api = { workspace = true, features = ["testutil"] }
+# `MockCsiDriver` / `MockRegistrar`: the agent's external-driver watcher
+# (F-321 A2-1 x RC16FA-09-B).
+rk-csi-node.workspace = true
 rk-wal.workspace = true
 # `pty`: the fake rt runs `ctl exec -t` commands on a real pseudo-terminal.
 rustix = { workspace = true, features = ["pty"] }

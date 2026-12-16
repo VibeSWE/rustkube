@@ -48,7 +48,7 @@ use rk_api_core::{
     PersistentVolumeSource, PersistentVolumeSpec, VolumeNodeAffinity,
 };
 use rk_api_meta::{Format, ObjectMeta, OwnerReference, Quantity, Time};
-use rk_api_storage::{CSIDriver, CSIDriverSpec, CSINode, CSINodeDriver, StorageClass};
+use rk_api_storage::{CSIDriver, CSIDriverSpec, CSINode, StorageClass};
 use rk_client_api::{
     ClientError, CreateOptions, DeleteOptions, GROUP_SYSTEM_AUTHENTICATED, GetOptions, Identity,
     ListOptions, NamespaceScope, Preconditions, RequestContext, RkClient, UpdateOptions,
@@ -924,9 +924,12 @@ fn live_class_drift(
         .map(|why| format!("StorageClass {:?}: {why}", live.metadata.name))
 }
 
-/// The node's `CSINode` with the built-in driver listed (no topology keys:
-/// provisioned PVs use `kubernetes.io/hostname` affinity). `None` when it
-/// already lists it with this `node`'s id.
+/// The node's `CSINode` after one step converging it to the built-in
+/// driver's canonical entry ([`crate::csi_node_sync::builtin_driver_step`]:
+/// no topology keys, as provisioned PVs use `kubernetes.io/hostname`
+/// affinity, and no `allocatable`; mutable drift is cleared in place, an
+/// entry with another `nodeID` / topology keys is removed first). `None`
+/// when already canonical.
 #[must_use]
 pub fn csi_node_with_driver(existing: Option<&CSINode>, node: &str) -> Option<CSINode> {
     let mut c = existing.cloned().unwrap_or_else(|| CSINode {
@@ -940,20 +943,13 @@ pub fn csi_node_with_driver(existing: Option<&CSINode>, node: &str) -> Option<CS
         },
         ..CSINode::default()
     });
-    let drivers = c.spec.drivers.get_or_insert_with(Vec::new);
-    if let Some(d) = drivers.iter_mut().find(|d| d.name == DRIVER_NAME) {
-        if d.node_id == node {
-            return None;
-        }
-        d.node_id = node.to_owned();
-        return Some(c);
-    }
-    drivers.push(CSINodeDriver {
-        name: DRIVER_NAME.to_owned(),
-        node_id: node.to_owned(),
-        topology_keys: None,
-        allocatable: None,
-    });
+    // One definition of the entry and its convergence, shared with the
+    // node's own sync (RC16FC-01-B).
+    let drivers = crate::csi_node_sync::builtin_driver_step(
+        c.spec.drivers.as_deref().unwrap_or_default(),
+        node,
+    )?;
+    c.spec.drivers = Some(drivers);
     Some(c)
 }
 
@@ -1422,6 +1418,12 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
             self.csi_node_next_check = Some(next);
             return (true, next);
         };
+        let removed_drift = !desired
+            .spec
+            .drivers
+            .iter()
+            .flatten()
+            .any(|d| d.name == DRIVER_NAME);
         let res = if existing.is_some() {
             self.client
                 .update_typed(&self.ctx, &Kube::new(desired), &UpdateOptions::default())
@@ -1454,7 +1456,15 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
                 .map(drop)
         };
         let ok = res.is_ok();
-        let next = now_inst + if ok { CSI_NODE_RESYNC } else { RETRY_MAX };
+        // An entry with immutable drift was removed: append the canonical
+        // one right away, over a fresh read.
+        let next = if !ok {
+            now_inst + RETRY_MAX
+        } else if removed_drift {
+            now_inst
+        } else {
+            now_inst + CSI_NODE_RESYNC
+        };
         self.csi_node_next_check = Some(next);
         (ok, next)
     }
@@ -2505,6 +2515,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rk_api_storage::CSINodeDriver;
 
     fn pvc(class: &str, ann: &[(&str, &str)]) -> PersistentVolumeClaim {
         let mut c = PersistentVolumeClaim::default();

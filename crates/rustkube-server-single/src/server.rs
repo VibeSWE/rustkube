@@ -340,24 +340,35 @@ pub fn build_rt_volume_manager_with(config: &ServerConfig, local: &LocalCsi) -> 
 /// [`build_rt_volume_manager_with`] whose CSI host also publishes external
 /// CSI drivers (registered through `plugins_registry`) into the node's
 /// `CSINode` through the server's `loopback` ([`crate::csi_node_sync`]):
-/// what the production `rt` / `cri` kubelets use.
+/// what the production `rt` / `cri` kubelets use. Unlike it, the CSI host
+/// is installed with `--no-local-csi` too (external drivers only).
+///
+/// # Errors
+/// RC16FA-09-B-R10-SERVER: the CSI host could not start while the built-in
+/// driver's state records a publication or stage (or cannot be read).
 fn build_rt_volume_manager_synced<S>(
     config: &ServerConfig,
     local: &LocalCsi,
     loopback: AuditingLoopback<S>,
-) -> HostVolumeManager
+) -> Result<HostVolumeManager, ServerError>
 where
     S: KvStore + 'static,
     S::Watch: 'static,
 {
     let kcfg = build_kubelet_config(config, None);
     let volumes = HostVolumeManager::new(&kcfg.root_dir, true);
-    if matches!(local, LocalCsi::Disabled) {
-        return volumes;
-    }
-    let (host, _) =
-        crate::csi::node_csi_host_synced(local, &kcfg.root_dir, &config.node_name, loopback);
-    volumes.with_csi(host)
+    // F-321 A2-1: external CSI drivers (watcher, backend, `CSINode` / `Node`
+    // publication) run whatever the built-in driver's state, as on the
+    // upstream kubelet; `--no-local-csi` only turns the built-in one off.
+    let host = crate::csi::node_kubelet_csi_host_synced(
+        local,
+        &kcfg.root_dir,
+        &config.data_dir,
+        &config.node_name,
+        loopback,
+    )
+    .map_err(err_config)?;
+    Ok(volumes.with_csi(host))
 }
 
 /// Spawns the in-process `local.csi.rustkube.io` / `rancher.io/local-path`
@@ -5313,7 +5324,7 @@ where
         config,
         local_csi,
         loopback.clone(),
-    ));
+    )?);
     // `--cni-conf-dir`, or the server-written default (`crate::default_cni`)
     // over the Node's claimed podCIDR.
     let cni = crate::default_cni::effective(config, kcfg.pod_cidr.as_deref())?;
@@ -5664,6 +5675,9 @@ where
     S: ControlPlaneStore,
     S::Watch: 'static,
 {
+    // RC16FA-09-B-R10-SERVER: a kubelet whose built-in driver failed to
+    // open never starts over recorded publications it could not unpublish.
+    crate::csi::check_failed_local_csi(config, local_csi)?;
     let mut kcfg = build_kubelet_config(config, endpoint.port());
     kcfg.pod_cidr = pod_cidr.map(str::to_owned);
     let endpoint = endpoint.with_configz(crate::kubelet_configz::render(
@@ -5750,7 +5764,7 @@ where
                 config,
                 local_csi,
                 loopback.clone(),
-            ));
+            )?);
             let network = Arc::new(crate::cri::CriRuntimeNetwork::new(Arc::clone(&runtime)));
             let deps = Deps::<NodeKubeletEnv<S::RuntimeClient>> {
                 client: Arc::new(S::wrap_runtime_client(loopback)),
