@@ -4023,14 +4023,14 @@ async fn read_candidates<B: VolumeBackend>(
         let rescans: Vec<_> = unreadable
             .into_iter()
             .map(|dir| {
-                let r = rescan_pod_tree(&s.root, &s.paths, &mounts, &dir);
+                let r = rescan_pod_tree(&s.root, &s.paths, &s.durable, &mounts, &dir);
                 (dir, r)
             })
             .collect();
         let pending: Vec<_> = pending
             .into_iter()
             .map(|(pod, name, dir)| {
-                let r = rescan_pod_tree(&s.root, &s.paths, &mounts, &dir);
+                let r = rescan_pod_tree(&s.root, &s.paths, &s.durable, &mounts, &dir);
                 (pod, name, dir, r)
             })
             .collect();
@@ -6794,7 +6794,7 @@ impl<B: VolumeBackend> VolumeManager<B> {
             globals,
         ) = blocking(move || {
             let mounts = s.snapshot_mounts()?;
-            Ok(reconstruct(&s.root, &s.paths, &mounts, rescan))
+            Ok(reconstruct(&s.root, &s.paths, &s.durable, &mounts, rescan))
         })
         .await?;
         let mut st = self.shared.lock();
@@ -8549,9 +8549,10 @@ mod recovery_tests {
         let mounts = MountTable::from_mount_points([target.clone()]);
         let mut st = State::default();
         let scan = track_hold_scan(&mut st);
-        let stale = rescan_pod_tree(&root, &paths, &mounts, dir);
+        let durable = DurableDirs::default();
+        let stale = rescan_pod_tree(&root, &paths, &durable, &mounts, dir);
         let key = UniqueVolumeName::csi("d", "h");
-        let current = rescan_pod_tree(&root, &paths, &mounts, dir);
+        let current = rescan_pod_tree(&root, &paths, &durable, &mounts, dir);
         st.asw = current.asw;
         let op = Op::Unpublish {
             pod,

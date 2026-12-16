@@ -12840,3 +12840,400 @@ async fn restored_journal_is_adopted_after_a_mounted_gap_between_scans() {
     assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 1);
     assert!(hooked.inner.0.mount_points().is_empty());
 }
+
+/// Homelab Finding #2: pre-RC17 (`bfe1f084d`) wrote `local.csi.rustkube.io`
+/// stage (`rkConsumers`, no `rkFormat`, no stage mount bits/generation) and
+/// pod (`rkState: "complete"`, `rkStagingPath`, `rkVolumeAlias`, no `rkFormat`)
+/// journals. Upgrading `rk-agent` to `rkFormat = 1` must durably upgrade both
+/// records in place, verify the live mounts without `no verified root recorded`
+/// or `foreign_record_held`, conserve `rkPvUID`, and allow pod deletion +
+/// replacement pod creation without manual intervention.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pre_rc17_bfe1f084d_stage_and_pod_upgrade_live_teardown_and_recreate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    let d = driver("local.csi.rustkube.io", true, &mounts);
+    let backend = in_process(&[&d]);
+    let pv_name = "pvc-79b10182-b6f4-460e-bf72-d20596332aaa";
+    let pod1_id = "a37bf5c4-837a-4cea-b1b7-ca16366f2b66";
+    let p1 = uid(pod1_id);
+    let make_spec = |pv_uid: Option<&str>| {
+        let mut c = csi_spec("local.csi.rustkube.io", pv_name, pv_name);
+        c.pv_uid = pv_uid.map(str::to_owned);
+        VolumeSpec::Csi(Box::new(c))
+    };
+    {
+        let mgr1 = manager(&root, backend.clone(), &mounts);
+        mgr1.add_pod(&pod(pod1_id).with_volume("site", make_spec(None)))
+            .unwrap();
+        mgr1.wait_for_pod_volumes_mounted(&p1, T).await.unwrap();
+    }
+
+    let paths = canonical_paths(&root);
+    let gdir = paths.csi_global_dir("local.csi.rustkube.io", pv_name);
+    let staging = paths.csi_staging_path("local.csi.rustkube.io", pv_name);
+    let pdir = paths.pod_volume_dir(&p1, VolumePlugin::Csi, pv_name);
+    let target = paths.csi_publish_target(&p1, pv_name);
+    assert!(mounts.0.mount_points().contains(&staging));
+    assert!(mounts.0.mount_points().contains(&target));
+
+    // Overwrite both journals with the exact pre-RC17 (`bfe1f084d`) JSON layout.
+    let legacy_stage = serde_json::json!({
+        "driverName": "local.csi.rustkube.io",
+        "volumeHandle": pv_name,
+        "nodeName": "wave5-2",
+        "volumeLifecycleMode": "Persistent",
+        "specVolumeName": pv_name,
+        "rkState": "complete",
+        "rkConsumers": [pod1_id],
+    });
+    let legacy_pod = serde_json::json!({
+        "driverName": "local.csi.rustkube.io",
+        "volumeHandle": pv_name,
+        "specVolID": pv_name,
+        "podUID": pod1_id,
+        "nodeName": "wave5-2",
+        "volumeLifecycleMode": "Persistent",
+        "specVolumeName": pv_name,
+        "rkState": "complete",
+        "rkStagingPath": staging.to_string_lossy(),
+        "rkVolumeAlias": "site",
+    });
+    std::fs::write(gdir.join("vol_data.json"), legacy_stage.to_string()).unwrap();
+    std::fs::write(pdir.join("vol_data.json"), legacy_pod.to_string()).unwrap();
+
+    // Upgrade restart: reconstruction upgrades both records durably to rkFormat = 1.
+    let mgr2 = manager(&root, backend.clone(), &mounts);
+    let report = mgr2.reconstruct().await.unwrap();
+    assert!(report.foreign_records.is_empty(), "{report:?}");
+    assert!(report.leaked_mounts.is_empty(), "{report:?}");
+    assert!(report.unresolved_mounts.is_empty(), "{report:?}");
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(report.staged, 1, "{report:?}");
+    assert_eq!(report.uncertain_stages, 0, "{report:?}");
+    assert_eq!(report.published, 1, "{report:?}");
+    assert_eq!(report.uncertain_publications, 0, "{report:?}");
+    assert_eq!(report.upgraded_records, vec![gdir.clone(), pdir.clone()]);
+
+    // Verify upgraded journals on disk carry rkFormat=1 and RC17 metadata.
+    let g_after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(gdir.join("vol_data.json")).unwrap())
+            .unwrap();
+    assert_eq!(g_after["rkFormat"], 1, "{g_after}");
+    assert_eq!(g_after["rkState"], "complete", "{g_after}");
+    assert_eq!(g_after["rkStageMounted"], true, "{g_after}");
+    assert_eq!(g_after["rkStageMountRequired"], true, "{g_after}");
+    assert!(g_after.get("rkStageGeneration").is_some(), "{g_after}");
+    assert!(g_after.get("rkConsumers").is_none(), "{g_after}");
+
+    let p_after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(pdir.join("vol_data.json")).unwrap())
+            .unwrap();
+    assert_eq!(p_after["rkFormat"], 1, "{p_after}");
+    assert_eq!(p_after["rkState"], "complete", "{p_after}");
+    assert_eq!(p_after["rkEverCompleted"], true, "{p_after}");
+    assert!(p_after.get("rkOwnershipOwed").is_none(), "{p_after}");
+
+    // Existing pod reconciles cleanly with verified root and conserves PV UID.
+    let mut live_p1 = pod(pod1_id).with_volume("site", make_spec(Some("pv-uid-live")));
+    live_p1.runtime_use = RuntimeUse::InUse;
+    mgr2.add_pod(&live_p1).unwrap();
+    mgr2.mark_desired_state_populated();
+    mgr2.wait_for_pod_volumes_mounted(&p1, T).await.unwrap();
+    assert_eq!(VolData::load(&gdir).unwrap().unwrap().pv_uid, "pv-uid-live");
+    assert_eq!(VolData::load(&pdir).unwrap().unwrap().pv_uid, "pv-uid-live");
+
+    // Deleting the pod tears down and unstages cleanly (no FailedUnmount wedge).
+    let key = UniqueVolumeName::csi("local.csi.rustkube.io", pv_name);
+    mgr2.remove_pod(&p1);
+    assert!(mgr2.wait_for_pod_volumes_torn_down(&p1, T).await);
+    wait_volume_gone(&mgr2, &key).await;
+    assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 1);
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 1);
+    assert!(!pdir.exists());
+    assert!(!gdir.exists());
+
+    // Replacement pod mounts the same PV cleanly with rkFormat = 1.
+    let p2 = uid("replacement-pod");
+    mgr2.add_pod(&pod("replacement-pod").with_volume("site", make_spec(Some("pv-uid-live"))))
+        .unwrap();
+    mgr2.wait_for_pod_volumes_mounted(&p2, T).await.unwrap();
+    let p2_dir = paths.pod_volume_dir(&p2, VolumePlugin::Csi, pv_name);
+    assert!(VolData::load(&p2_dir).unwrap().unwrap().is_current());
+    assert!(VolData::load(&gdir).unwrap().unwrap().is_current());
+}
+
+/// Homelab Finding #2 (reboot + upgrade): pre-RC17 (`bfe1f084d`) stage and
+/// pod journals whose mounts are absent after a reboot upgrade cleanly without
+/// misclassifying the unmounted stage as a mountless driver, re-stage and
+/// re-publish when the pod starts, and tear down cleanly when deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pre_rc17_bfe1f084d_reboot_upgrade_unmounted_recovers_and_tears_down() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    let d = driver("local.csi.rustkube.io", true, &mounts);
+    let backend = in_process(&[&d]);
+    let pv_name = "pvc-reboot-upgrade";
+    let pod_id = "pod-reboot-upgrade";
+    let p = uid(pod_id);
+    let spec = VolumeSpec::Csi(Box::new(csi_spec(
+        "local.csi.rustkube.io",
+        pv_name,
+        pv_name,
+    )));
+
+    let paths = {
+        let mgr0 = manager(&root, backend.clone(), &mounts);
+        mgr0.paths().clone()
+    };
+    let gdir = paths.csi_global_dir("local.csi.rustkube.io", pv_name);
+    let staging = paths.csi_staging_path("local.csi.rustkube.io", pv_name);
+    let pdir = paths.pod_volume_dir(&p, VolumePlugin::Csi, pv_name);
+    let target = paths.csi_publish_target(&p, pv_name);
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::create_dir_all(&target).unwrap();
+
+    // Pre-RC17 journals on disk, empty mount table (simulated reboot during upgrade).
+    std::fs::write(
+        gdir.join("vol_data.json"),
+        serde_json::json!({
+            "driverName": "local.csi.rustkube.io",
+            "volumeHandle": pv_name,
+            "nodeName": "wave5-2",
+            "volumeLifecycleMode": "Persistent",
+            "specVolumeName": pv_name,
+            "rkState": "complete",
+            "rkConsumers": [pod_id],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        pdir.join("vol_data.json"),
+        serde_json::json!({
+            "driverName": "local.csi.rustkube.io",
+            "volumeHandle": pv_name,
+            "specVolID": pv_name,
+            "podUID": pod_id,
+            "nodeName": "wave5-2",
+            "volumeLifecycleMode": "Persistent",
+            "specVolumeName": pv_name,
+            "rkState": "complete",
+            "rkStagingPath": staging.to_string_lossy(),
+            "rkVolumeAlias": "data",
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mgr = manager(&root, backend.clone(), &mounts);
+    let report = mgr.reconstruct().await.unwrap();
+    assert!(report.foreign_records.is_empty(), "{report:?}");
+    assert_eq!(report.upgraded_records, vec![gdir.clone(), pdir.clone()]);
+    // Unmounted legacy stage was demoted to Pending (never marked mountless Complete).
+    let g_rec = VolData::load(&gdir).unwrap().unwrap();
+    assert_eq!(g_rec.state, JournalState::Pending);
+    assert!(!g_rec.stage_mounted);
+    let p_rec = VolData::load(&pdir).unwrap().unwrap();
+    assert_eq!(p_rec.state, JournalState::Complete);
+    assert!(p_rec.ever_completed);
+
+    // Re-adding the pod re-stages (establishing stage_mounted + generation) and re-publishes.
+    mgr.add_pod(&pod(pod_id).with_volume("data", spec)).unwrap();
+    mgr.mark_desired_state_populated();
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    let g_staged = VolData::load(&gdir).unwrap().unwrap();
+    assert_eq!(g_staged.state, JournalState::Complete);
+    assert!(g_staged.stage_mounted && g_staged.stage_mount_required);
+    assert!(g_staged.stage_generation.is_some());
+
+    // Teardown completes cleanly.
+    let key = UniqueVolumeName::csi("local.csi.rustkube.io", pv_name);
+    mgr.remove_pod(&p);
+    assert!(mgr.wait_for_pod_volumes_torn_down(&p, T).await);
+    wait_volume_gone(&mgr, &key).await;
+    assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 1);
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 1);
+}
+
+/// Future `rkFormat > RECORD_FORMAT` records and pre-RC17 pod journals whose
+/// `rkStagingPath` does not match the volume's real staging path stay strictly
+/// fail-closed (`foreign_records`), untouched on disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn future_format_and_mismatched_legacy_staging_path_stay_foreign_held() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    let d = driver("strict.csi", true, &mounts);
+    let mgr = manager(&root, in_process(&[&d]), &mounts);
+    let paths = mgr.paths().clone();
+
+    // 1. Future format (rkFormat = 2) pod journal.
+    let p_future = uid("future-pod");
+    let fdir = paths.pod_volume_dir(&p_future, VolumePlugin::Csi, "pv-future");
+    std::fs::create_dir_all(paths.csi_publish_target(&p_future, "pv-future")).unwrap();
+    let future_bytes = serde_json::json!({
+        "driverName": "strict.csi",
+        "volumeHandle": "h-future",
+        "specVolID": "pv-future",
+        "podUID": "future-pod",
+        "nodeName": "wave5-2",
+        "volumeLifecycleMode": "Persistent",
+        "specVolumeName": "pv-future",
+        "rkState": "complete",
+        "rkVolumeAlias": "data",
+        "rkFormat": 2,
+    })
+    .to_string();
+    std::fs::write(fdir.join("vol_data.json"), &future_bytes).unwrap();
+
+    // 2. Pre-RC17 pod journal with forged/mismatched rkStagingPath.
+    let p_bad = uid("bad-stage-pod");
+    let bdir = paths.pod_volume_dir(&p_bad, VolumePlugin::Csi, "pv-bad");
+    std::fs::create_dir_all(paths.csi_publish_target(&p_bad, "pv-bad")).unwrap();
+    let bad_bytes = serde_json::json!({
+        "driverName": "strict.csi",
+        "volumeHandle": "h-bad",
+        "specVolID": "pv-bad",
+        "podUID": "bad-stage-pod",
+        "nodeName": "wave5-2",
+        "volumeLifecycleMode": "Persistent",
+        "specVolumeName": "pv-bad",
+        "rkState": "complete",
+        "rkStagingPath": "/some/other/path/globalmount",
+        "rkVolumeAlias": "data",
+    })
+    .to_string();
+    std::fs::write(bdir.join("vol_data.json"), &bad_bytes).unwrap();
+
+    let report = mgr.reconstruct().await.unwrap();
+    assert!(report.upgraded_records.is_empty(), "{report:?}");
+    assert!(report.foreign_records.contains(&fdir), "{report:?}");
+    assert!(report.foreign_records.contains(&bdir), "{report:?}");
+    assert_eq!(
+        std::fs::read_to_string(fdir.join("vol_data.json")).unwrap(),
+        future_bytes
+    );
+    assert_eq!(
+        std::fs::read_to_string(bdir.join("vol_data.json")).unwrap(),
+        bad_bytes
+    );
+}
+
+/// Security invariants on pre-RC17 upgrade:
+/// 1. A directory-sync fault during legacy upgrade fails closed (volume held
+///    as foreign, never promoted in memory).
+/// 2. A live `complete` pre-RC17 pod journal upgraded to `rkFormat = 1` sets
+///    `rkEverCompleted = true` and never re-walks `fsGroup` over a running
+///    container's private `0600` files.
+/// 3. Once a mounted pre-RC17 global stage upgrades to `rkFormat = 1`, its
+///    `rkStageMountRequired = true` and `rkStageGeneration` survive a
+///    subsequent mount loss + restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pre_rc17_upgrade_durability_fault_and_no_fsgroup_rewalk() {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let gid = std::fs::metadata(tmp.path()).unwrap().gid();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    let d = owning_driver("own.csi", &mounts);
+    let backend = in_process(&[&d]);
+    let p = uid("live-owner");
+    let pv_name = "pv-h-own";
+    {
+        let mgr1 = manager(&root, backend.clone(), &mounts);
+        mgr1.add_pod(&local_policy_pod_of("live-owner", "h-own", gid))
+            .unwrap();
+        mgr1.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    }
+
+    let paths = canonical_paths(&root);
+    let gdir = paths.csi_global_dir("own.csi", "h-own");
+    let staging = paths.csi_staging_path("own.csi", "h-own");
+    let pdir = paths.pod_volume_dir(&p, VolumePlugin::Csi, pv_name);
+    let target = paths.csi_publish_target(&p, pv_name);
+
+    // Private 0600 file created by the running container must stay 0600.
+    let private = target.join("private");
+    std::fs::write(&private, b"secret").unwrap();
+    set_mode(&private, 0o600);
+
+    // Rewrite both journals to pre-RC17 (bfe1f084d) layout.
+    let legacy_stage = serde_json::json!({
+        "driverName": "own.csi",
+        "volumeHandle": "h-own",
+        "nodeName": "wave5-2",
+        "volumeLifecycleMode": "Persistent",
+        "specVolumeName": pv_name,
+        "rkState": "complete",
+        "rkConsumers": ["live-owner"],
+    });
+    let legacy_pod = serde_json::json!({
+        "driverName": "own.csi",
+        "volumeHandle": "h-own",
+        "specVolID": pv_name,
+        "podUID": "live-owner",
+        "nodeName": "wave5-2",
+        "volumeLifecycleMode": "Persistent",
+        "specVolumeName": pv_name,
+        "rkState": "complete",
+        "rkStagingPath": staging.to_string_lossy(),
+        "rkVolumeAlias": "data",
+    });
+    std::fs::write(gdir.join("vol_data.json"), legacy_stage.to_string()).unwrap();
+    std::fs::write(pdir.join("vol_data.json"), legacy_pod.to_string()).unwrap();
+
+    // 1. Inject a directory fsync fault on gdir: upgrade must fail closed.
+    {
+        let mgr_fault = manager(&root, backend.clone(), &mounts);
+        mgr_fault.durable_dirs().inject_failure(&gdir, 1);
+        let rep = mgr_fault.reconstruct().await.unwrap();
+        assert!(rep.foreign_records.contains(&gdir), "{rep:?}");
+        assert!(
+            rep.foreign_records.contains(&pdir),
+            "pod journal must not upgrade while its global stage is held as foreign: {rep:?}"
+        );
+        assert!(rep.upgraded_records.is_empty(), "{rep:?}");
+        // Pod journal remained untouched on disk while global stage was held.
+        assert_eq!(
+            std::fs::read_to_string(pdir.join("vol_data.json")).unwrap(),
+            legacy_pod.to_string()
+        );
+    }
+
+    // Restore legacy stage bytes for a clean fault-free upgrade pass.
+    std::fs::write(gdir.join("vol_data.json"), legacy_stage.to_string()).unwrap();
+
+    // 2. Clean upgrade: live pod reconciles without re-walking fsGroup.
+    {
+        let mgr2 = manager(&root, backend.clone(), &mounts);
+        let rep = mgr2.reconstruct().await.unwrap();
+        assert!(rep.foreign_records.is_empty(), "{rep:?}");
+        assert_eq!(rep.upgraded_records, vec![gdir.clone(), pdir.clone()]);
+        let mut live = local_policy_pod_of("live-owner", "h-own", gid);
+        live.runtime_use = RuntimeUse::InUse;
+        mgr2.add_pod(&live).unwrap();
+        mgr2.mark_desired_state_populated();
+        mgr2.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+        assert_eq!(
+            mode_of(&private),
+            0o600,
+            "upgraded complete publication must never re-walk fsGroup"
+        );
+    }
+
+    // 3. Stage mount is lost and agent restarts: rkStageMountRequired persists.
+    mounts.0.apply(&MountEvent::Unstaged {
+        volume_id: "h-own".into(),
+        path: staging.to_string_lossy().into_owned(),
+    });
+    let mgr3 = manager(&root, backend.clone(), &mounts);
+    let rep3 = mgr3.reconstruct().await.unwrap();
+    assert!(rep3.foreign_records.is_empty(), "{rep3:?}");
+    assert_eq!(rep3.uncertain_stages, 1, "{rep3:?}");
+    let g_rec = VolData::load(&gdir).unwrap().unwrap();
+    assert!(g_rec.stage_mount_required);
+    assert!(g_rec.stage_generation.is_some());
+}

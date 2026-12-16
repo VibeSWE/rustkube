@@ -1133,7 +1133,8 @@ async fn recover(
             "volumes_reconstructed",
             format!(
                 "staged={} uncertain_stages={} recovered={} uncertain_publications={} \
-                 leaked_mounts={} unresolved_mounts={} reserved={} unrecorded_stages={}",
+                 leaked_mounts={} unresolved_mounts={} reserved={} unrecorded_stages={} \
+                 upgraded_records={}",
                 report.staged,
                 report.uncertain_stages,
                 report.published,
@@ -1142,8 +1143,12 @@ async fn recover(
                 report.unresolved_mounts.len(),
                 report.volumes.len(),
                 report.unrecorded_stages.len(),
+                report.upgraded_records.len(),
             ),
         );
+        for dir in &report.upgraded_records {
+            crate::log::info("csi", "legacy_record_upgraded", dir.display().to_string());
+        }
         for dir in &report.foreign_records {
             // rc17 audit2 r10 (E): held whole (never published, unstaged or
             // removed); the volume's status and every pod waiting on it
