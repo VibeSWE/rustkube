@@ -10211,6 +10211,10 @@ async fn r16_07_stage_only_legacy_global_pre_prepare_hold_and_cancel_conserves_u
         // In cancel_before_worker, remove_pod runs immediately with zero yield.
         mgr.remove_pod(&p);
         mgr.mark_desired_state_populated();
+        // If the worker entered `begin()` for `p` during the disk read above,
+        // wait for the cancelled/removed publication to clear before confirming
+        // the stage unowned.
+        assert!(mgr.wait_for_pod_volumes_torn_down(&p, T).await);
         assert_eq!(mgr.confirm_unowned_stages(&none()).len(), 1);
         wait_until("stage-only unstage attempted", || {
             d.call_count(NODE_UNSTAGE_VOLUME) > unstages_before
