@@ -59,6 +59,7 @@ mod auth_review;
 pub mod catalog;
 pub mod compaction;
 pub(crate) mod crd;
+mod delete_flow;
 pub mod discovery;
 pub mod dra;
 pub mod error;
@@ -80,6 +81,7 @@ pub mod pod_resize_admission;
 mod quota;
 pub mod rbac;
 pub mod registry;
+mod request_deadline;
 pub mod rest;
 pub mod selector;
 pub mod server;
@@ -128,12 +130,13 @@ pub use node_proxy::{
 };
 pub use openapi::{BundleError, OpenApiBundle};
 pub use pipeline::{
-    ApiPipeline, Clock, CommitObserver, CreatePreconditions, DEFAULT_EVENT_TTL,
+    ApiPipeline, ClientOptions, Clock, CommitObserver, CreatePreconditions, DEFAULT_EVENT_TTL,
     DEFAULT_EVENT_TTL_SECS, DeleteOutcome, ListParams, PipelineConfig, Readiness,
     STORAGE_VERSION_MIGRATOR_USER, StorageCommit, SystemClock, UpdateMode, WriteOpts,
     with_create_preconditions,
 };
 pub use registry::{ResourceDef, ResourceId};
+pub use request_deadline::Received;
 pub use rest::{
     PreBodyDecision, RawItem, RawList, RestReply, RestRequest, RestResponse, RestWatch, WatchOut,
 };

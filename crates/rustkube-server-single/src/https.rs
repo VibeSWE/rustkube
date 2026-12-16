@@ -31,7 +31,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use rk_apf::{ApfController, ApfError, Permit, WorkEstimate};
 use rk_apiserver::node_proxy::ProxyRoute;
-use rk_apiserver::rest::{WatchResponse, error_response};
+use rk_apiserver::rest::{WatchResponse, error_response, error_response_for};
 use rk_apiserver::server::{
     BOOKMARK_INTERVAL, BodyError, DEFAULT_BODY_READ_TIMEOUT, DEFAULT_WATCH_TIMEOUT, DRAIN_TIMEOUT,
     MAX_BODY_BYTES, ResBody as ProxiedBody, TLS_HANDSHAKE_TIMEOUT, extract_authorization_header,
@@ -39,7 +39,7 @@ use rk_apiserver::server::{
 };
 use rk_apiserver::{
     ApiError, ApiPipeline, Authenticator, Authorizer, AuthzAttributes, ConnPeer, Credentials,
-    Decision, ImpersonationRequest, NodeProxy, PreBodyDecision, RestReply, RestRequest,
+    Decision, ImpersonationRequest, NodeProxy, PreBodyDecision, Received, RestReply, RestRequest,
     RestResponse, TlsConfig, WatchOut,
 };
 use rk_client_api::Identity;
@@ -362,6 +362,8 @@ where
     S::Watch: 'static,
 {
     let rustls_cfg = build_rustls_server_config(tls)?;
+    // The single-flight CRD refresh runs on the pipeline's own task.
+    pipeline.bind_self();
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let (stop_tx, stop_rx) = watch::channel(None);
     let shared = Arc::new(Shared {
@@ -1037,6 +1039,10 @@ where
     let mut repair_only = false;
     let identity: Identity = match shared.authn.authenticate(&creds).await {
         Ok(caller) => {
+            crate::audit::capture_caller(&caller);
+            if let Err(e) = Received::check_active() {
+                return refused(accept, target, &e);
+            }
             if let Some(e) = imp_err {
                 let code = e.code();
                 let reason = e.status().message.clone();
@@ -1664,19 +1670,22 @@ where
             drop(req);
             Bytes::new()
         }
-        Ok(PreBodyDecision::Allow) => match read_body(req, shared.body_read_timeout).await {
-            Ok(b) => b,
-            Err(e) => {
-                let code = e.code();
-                let reason = e.status().message.clone();
-                return HandleOutcome {
-                    response: full(error_response(accept, &e)),
-                    identity: Some(identity),
-                    status_code: code,
-                    reason,
-                };
+        Ok(PreBodyDecision::Allow) => {
+            Received::enter_local_handler();
+            match read_body(req, shared.body_read_timeout).await {
+                Ok(b) => b,
+                Err(e) => {
+                    let code = e.code();
+                    let reason = e.status().message.clone();
+                    return HandleOutcome {
+                        response: full(error_response(accept, &e)),
+                        identity: Some(identity),
+                        status_code: code,
+                        reason,
+                    };
+                }
             }
-        },
+        }
         Err(e) => {
             let code = e.code();
             let reason = e.status().message.clone();
@@ -1879,7 +1888,7 @@ fn build_audit_completion(
     path: String,
     duration: std::time::Duration,
 ) -> AuditCompletion {
-    let outcome_identity = outcome.identity.take();
+    let outcome_identity = outcome.identity.take().or(captured.caller);
     let outcome_status_code = outcome.status_code;
     let outcome_reason = core::mem::take(&mut outcome.reason);
     let (imp_caller, impersonated_user, impersonation_constraint) = match captured.impersonation {
@@ -2001,6 +2010,48 @@ fn build_audit_completion(
     }
 }
 
+/// The answer to a request refused before its handler (a malformed
+/// `timeout`, or its deadline passed).
+fn refused(accept: &str, target: &str, e: &ApiError) -> HandleOutcome {
+    HandleOutcome {
+        response: full(error_response_for(accept, target, e)),
+        identity: None,
+        status_code: e.code(),
+        reason: e.status().message.clone(),
+    }
+}
+
+/// [`handle_inner`] under the deadline started at receipt: `504` at the
+/// deadline. Even GET and HEAD can submit a last-used stamp during
+/// authentication. A bounded request owns its state so that a pending
+/// write can settle independently of the response
+/// ([`Received::serve_detached`]).
+async fn serve_received<S>(
+    shared: &Arc<Shared<S>>,
+    peer: &Arc<ConnPeer>,
+    req: Request<Incoming>,
+    (raw_method, method, target, path): (&str, Method, &str, &str),
+    received: Received,
+    accept: &str,
+) -> HandleOutcome
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    let timed_out = |e: ApiError| refused(accept, target, &e);
+    if received.is_bounded() {
+        let (shared, peer) = (Arc::clone(shared), Arc::clone(peer));
+        let (raw_method, target, path) =
+            (raw_method.to_owned(), target.to_owned(), path.to_owned());
+        let handler = async move {
+            handle_inner(&shared, &peer, req, &raw_method, method, &target, &path).await
+        };
+        return received.serve_detached(handler, timed_out).await;
+    }
+    let handler = handle_inner(shared, peer, req, raw_method, method, target, path);
+    received.serve(handler, timed_out).await
+}
+
 async fn handle<S>(
     shared: Arc<Shared<S>>,
     peer: Arc<ConnPeer>,
@@ -2021,12 +2072,37 @@ where
         .map_or_else(|| "/".to_owned(), |p| p.as_str().to_owned());
     let path = req.uri().path().to_owned();
 
-    let ((mut outcome, captured), authn_warnings) =
-        rk_apiserver::webhook::scope_request_warnings(scope_audit_capture(
-            shared.audit.enabled(),
-            handle_inner(&shared, &peer, req, &raw_method, method, &target, &path),
-        ))
-        .await;
+    // The request deadline starts at receipt (`filters/request_deadline.go:
+    // 64-99`): authentication, queueing, the body read, a remote
+    // `APIService` and the handler all spend it.
+    let ((mut outcome, captured), authn_warnings) = match Received::at(method, &target) {
+        Ok(received) => {
+            let accept = header_list(&req, &http::header::ACCEPT);
+            let served = serve_received(
+                &shared,
+                &peer,
+                req,
+                (&raw_method, method, &target, &path),
+                received,
+                &accept,
+            );
+            rk_apiserver::webhook::scope_request_warnings(scope_audit_capture(
+                shared.audit.enabled(),
+                served,
+            ))
+            .await
+        }
+        Err(e) => {
+            let accept = header_list(&req, &http::header::ACCEPT);
+            (
+                (
+                    refused(&accept, &target, &e),
+                    crate::audit::AuditCapture::default(),
+                ),
+                Vec::new(),
+            )
+        }
+    };
     append_request_warnings(outcome.response.headers_mut(), &authn_warnings);
     let duration = started.elapsed();
 
@@ -2220,6 +2296,10 @@ async fn pump(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "https_deadline_tests.rs"]
+mod deadline_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3014,7 +3094,7 @@ mod tests {
         pump_task.await.expect("pump task finished");
     }
 
-    struct FixedTokenAuthn;
+    pub(super) struct FixedTokenAuthn;
 
     impl Authenticator for FixedTokenAuthn {
         fn authenticate<'a>(
@@ -3034,7 +3114,7 @@ mod tests {
         }
     }
 
-    fn open_ephemeral_store() -> rk_raft_store::RaftStore {
+    pub(super) fn open_ephemeral_store() -> rk_raft_store::RaftStore {
         let geo = rk_wal::Geometry {
             segment_len: 4 << 20,
             slots: 4,
@@ -3049,7 +3129,7 @@ mod tests {
         store
     }
 
-    fn bob_one_seat_apf(queue: bool, wait_limit: Duration) -> Arc<ApfController> {
+    pub(super) fn bob_one_seat_apf(queue: bool, wait_limit: Duration) -> Arc<ApfController> {
         use rk_apf::rk_api_flowcontrol::{
             FlowSchema, FlowSchemaSpec, LimitResponse, LimitedPriorityLevelConfiguration,
             PolicyRulesWithSubjects, PriorityLevelConfiguration,
@@ -3165,7 +3245,7 @@ mod tests {
         ))
     }
 
-    async fn spawn_test_conn_server(
+    pub(super) async fn spawn_test_conn_server(
         pipeline: Arc<ApiPipeline<rk_raft_store::RaftStore>>,
         apf: Arc<ApfController>,
         body_read_timeout: Duration,
@@ -4127,9 +4207,10 @@ mod tests {
     /// the pipeline's post-commit refresh (and every later one) fails, leaving the
     /// published RBAC snapshot behind a committed revocation (F-105).
     #[derive(Clone)]
-    struct FailListStore {
-        inner: rk_raft_store::RaftStore,
-        fail_lists: Arc<AtomicBool>,
+    pub(super) struct FailListStore {
+        pub(super) inner: rk_raft_store::RaftStore,
+        pub(super) fail_lists: Arc<AtomicBool>,
+        pub(super) delay_commit: Arc<AtomicBool>,
     }
 
     impl KvStore for FailListStore {
@@ -4175,14 +4256,22 @@ mod tests {
             &self,
             req: rk_store_api::TxnRequest,
         ) -> Result<rk_store_api::TxnOutcome, rk_store_api::StoreError> {
-            self.inner.txn(req).await
+            let result = self.inner.txn(req).await;
+            if self.delay_commit.swap(false, Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+            }
+            result
         }
 
         async fn batch_txn(
             &self,
             req: rk_store_api::BatchTxnRequest,
         ) -> Result<rk_store_api::BatchTxnResponse, rk_store_api::StoreError> {
-            self.inner.batch_txn(req).await
+            let result = self.inner.batch_txn(req).await;
+            if self.delay_commit.swap(false, Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+            }
+            result
         }
 
         async fn compact(
@@ -4215,7 +4304,9 @@ mod tests {
     }
 
     /// Serves `shared` on a loopback port (test accept loop).
-    async fn serve_test_listener<S>(shared: Arc<Shared<S>>) -> (SocketAddr, JoinHandle<()>)
+    pub(super) async fn serve_test_listener<S>(
+        shared: Arc<Shared<S>>,
+    ) -> (SocketAddr, JoinHandle<()>)
     where
         S: KvStore + 'static,
         S::Watch: 'static,
@@ -4259,6 +4350,7 @@ mod tests {
         let store = FailListStore {
             inner: raft.clone(),
             fail_lists: Arc::clone(&fail_lists),
+            delay_commit: Arc::default(),
         };
         let snapshots = Arc::new(rk_authz::SnapshotStore::new(
             rk_authz::RbacObjectCache::new().compile(),

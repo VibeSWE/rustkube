@@ -36,10 +36,59 @@ use crate::admission::{Admit, BindingRoute};
 use crate::error::{ApiError, ApiResult, gr};
 use crate::kind::{ApiKind, label_lookup};
 use crate::pipeline::{
-    ApiPipeline, MAX_RETRIES, PatchRetry, UpdateMode, WriteOpts, check_preconditions,
-    encode_stored, qr, rv_string,
+    ApiPipeline, ClientOptions, MAX_RETRIES, PatchRetry, UpdateMode, WriteOpts,
+    check_preconditions, encode_stored, qr, rv_string, validate_delete_options,
 };
 use crate::registry;
+
+/// The `dryRun` values of a CREATE's query (upstream
+/// `CreateOptions.DryRun`; only `All` is accepted).
+fn query_dry_run(w: &WriteOpts<'_>) -> Vec<String> {
+    let n = match w.options {
+        ClientOptions::Write { dry_run, .. } => usize::from(dry_run),
+        _ => usize::from(w.dry_run),
+    };
+    vec!["All".to_owned(); n]
+}
+
+/// Upstream `propagateDryRun` (`eviction.go:111-127`): the query `dryRun`
+/// is pushed into an Eviction whose `deleteOptions` give none (validating
+/// admission sees it there); the options the eviction deletes with are
+/// returned. Non-matching non-empty values are refused like upstream's
+/// plain error (a `500`).
+fn propagate_dry_run(ev: &mut Eviction, query: Vec<String>) -> ApiResult<DeleteOptions> {
+    let Some(d) = ev.delete_options.as_deref_mut() else {
+        return Ok(DeleteOptions {
+            dry_run: query,
+            ..DeleteOptions::default()
+        });
+    };
+    if d.dry_run.is_empty() {
+        d.dry_run = query;
+    } else if !query.is_empty() && query != d.dry_run {
+        return Err(ApiError::internal(format!(
+            "Non-matching dry-run options in request and content: [{}] and [{}]",
+            query.join(" "),
+            d.dry_run.join(" ")
+        )));
+    }
+    Ok(d.clone())
+}
+
+/// Validates the effective [`DeleteOptions`] of an eviction before any Pod or
+/// PDB storage write. Eviction always pins the target Pod's UID and
+/// `resourceVersion` on the inner delete, so options incompatible with
+/// `.preconditions` (such as
+/// `ignoreStoreReadErrorWithClusterBreakingPotential`) are rejected up front
+/// rather than after decrementing a PDB or marking the Pod.
+fn validate_effective_eviction_delete_options(orig: &DeleteOptions) -> ApiResult<()> {
+    if orig.preconditions.is_some() {
+        return validate_delete_options(orig);
+    }
+    let mut effective = orig.clone();
+    effective.preconditions = Some(Box::new(Preconditions::default()));
+    validate_delete_options(&effective)
+}
 
 /// Applies an admitted `Binding` to `old` Pod (preconditions, node assignment,
 /// annotation/label copy with overwriting, `PodScheduled=True`, and post-merge
@@ -230,11 +279,17 @@ fn ensure_scale_namespace<K: ApiKind>(ns: &str, scale: &mut Scale) -> ApiResult<
         scale.metadata.namespace.clear();
         return Ok(());
     }
-    if scale.metadata.namespace.is_empty() {
-        ns.clone_into(&mut scale.metadata.namespace);
+    ensure_request_namespace(ns, &mut scale.metadata.namespace)
+}
+
+/// Namespaced branch of `EnsureObjectNamespaceMatchesRequestNamespace`
+/// (v1.37.3 registry/rest/meta.go). Run before mutating admission.
+fn ensure_request_namespace(ns: &str, namespace: &mut String) -> ApiResult<()> {
+    if namespace.is_empty() {
+        ns.clone_into(namespace);
         return Ok(());
     }
-    if scale.metadata.namespace != ns {
+    if namespace != ns {
         return Err(ApiError::bad_request(
             "the namespace of the provided object does not match the namespace sent on the request",
         ));
@@ -738,22 +793,27 @@ impl<S: KvStore> ApiPipeline<S> {
         ev: &Eviction,
         w: &WriteOpts<'_>,
     ) -> ApiResult<()> {
-        if !ev.metadata.name.is_empty() && ev.metadata.name != name {
+        // Upstream order (`create.go:182-206`, `eviction.go:130-157`):
+        // mutating admission over the Eviction the client sent, under the
+        // client's `CreateOptions` and the query `dryRun`; then the storage's
+        // name check and `propagateDryRun`; then validating admission over
+        // the post-mutation Eviction. The eviction acts on the admitted
+        // Eviction's `deleteOptions`.
+        let mut ev = ev.clone();
+        ensure_request_namespace(ns, &mut ev.metadata.namespace)?;
+        let mut ev = Box::pin(self.admit_eviction_mutate(ns, name, ev, w)).await?;
+        // Storage compares the resulting name, including an empty name.
+        // A mutating hook can supply it first (eviction.go:130-147).
+        if ev.metadata.name != name {
             return Err(ApiError::bad_request(
                 "name in URL does not match name in Eviction object",
             ));
         }
-        let mut orig = ev.delete_options.as_deref().cloned().unwrap_or_default();
-        let dry_run = w.dry_run || !orig.dry_run.is_empty();
+        let mut orig = propagate_dry_run(&mut ev, query_dry_run(w))?;
+        Box::pin(self.admit_eviction_validate(ns, name, &ev, w)).await?;
+        validate_effective_eviction_delete_options(&orig)?;
+        let dry_run = !orig.dry_run.is_empty();
         let wo = WriteOpts::new(w.identity, dry_run);
-        self.admit_pod_subresource(
-            ns,
-            name,
-            "eviction",
-            AdmissionObject::eviction(ev.clone()),
-            &wo,
-        )
-        .await?;
         let user_rv = orig
             .preconditions
             .as_ref()
@@ -891,6 +951,8 @@ impl<S: KvStore> ApiPipeline<S> {
             }
         }
         let opts = bumped.as_ref().unwrap_or(opts);
+        // The eviction's own request deadline bounds this DELETE too
+        // (`eviction.go:167-192,302,318-371`: the same context).
         Box::pin(self.delete_with::<Pod>(ns, name, opts, wo, false)).await
     }
 
@@ -1043,6 +1105,48 @@ mod tests {
         assert_eq!(c.observed_generation, 2);
     }
 
+    /// Upstream `propagateDryRun`: the query `dryRun` fills an Eviction's
+    /// empty `deleteOptions.dryRun` (and only the returned options when the
+    /// Eviction has none); body-only values stand; differing values are
+    /// refused.
+    #[test]
+    fn propagate_dry_run_follows_upstream() {
+        let all = || vec!["All".to_owned()];
+        let mut ev = Eviction::default();
+        let out = propagate_dry_run(&mut ev, all()).unwrap_or_default();
+        assert_eq!((out.dry_run, ev.delete_options), (all(), None));
+
+        let mut ev = Eviction {
+            delete_options: Some(Box::default()),
+            ..Eviction::default()
+        };
+        let out = propagate_dry_run(&mut ev, all()).unwrap_or_default();
+        let seen = ev.delete_options.map(|d| d.dry_run).unwrap_or_default();
+        assert_eq!((out.dry_run, seen), (all(), all()));
+
+        let body = DeleteOptions {
+            dry_run: all(),
+            ..DeleteOptions::default()
+        };
+        let mut ev = Eviction {
+            delete_options: Some(Box::new(body.clone())),
+            ..Eviction::default()
+        };
+        let out = propagate_dry_run(&mut ev, Vec::new()).unwrap_or_default();
+        assert_eq!(out.dry_run, all());
+
+        let twice = vec!["All".to_owned(), "All".to_owned()];
+        let err = propagate_dry_run(&mut ev, twice)
+            .err()
+            .map(|e| e.to_string());
+        assert!(
+            err.as_deref().is_some_and(|e| e.contains(
+                "Non-matching dry-run options in request and content: [All All] and [All]"
+            )),
+            "{err:?}"
+        );
+    }
+
     /// The DRA claim cleanup lease blocks `pods/binding` only while it is
     /// `True` and unexpired; a released, expired or timestamp-less lease
     /// never blocks.
@@ -1056,5 +1160,48 @@ mod tests {
         assert!(!dra_cleanup_lease_active(&leased("True", t0), expired));
         assert!(!dra_cleanup_lease_active(&leased("True", 0), now));
         assert!(!dra_cleanup_lease_active(&Pod::default(), now));
+    }
+
+    #[test]
+    fn eviction_validates_effective_delete_options_with_injected_preconditions() {
+        let valid = DeleteOptions {
+            propagation_policy: Some("Background".to_owned()),
+            dry_run: vec!["All".to_owned()],
+            ..DeleteOptions::default()
+        };
+        assert!(validate_effective_eviction_delete_options(&valid).is_ok());
+
+        let bogus = DeleteOptions {
+            propagation_policy: Some("Bogus".to_owned()),
+            ..DeleteOptions::default()
+        };
+        let err = validate_effective_eviction_delete_options(&bogus).unwrap_err();
+        assert_eq!(err.code(), 422);
+        assert!(err.message().contains("propagationPolicy"), "{err}");
+
+        let conflicting = DeleteOptions {
+            orphan_dependents: Some(true),
+            propagation_policy: Some("Background".to_owned()),
+            ..DeleteOptions::default()
+        };
+        let err = validate_effective_eviction_delete_options(&conflicting).unwrap_err();
+        assert_eq!(err.code(), 422);
+        assert!(err.message().contains("orphanDependents"), "{err}");
+
+        let bad_dry = DeleteOptions {
+            dry_run: vec!["Bogus".to_owned()],
+            ..DeleteOptions::default()
+        };
+        let err = validate_effective_eviction_delete_options(&bad_dry).unwrap_err();
+        assert_eq!(err.code(), 422);
+        assert!(err.message().contains("dryRun"), "{err}");
+
+        let unsafe_read = DeleteOptions {
+            ignore_store_read_error_with_cluster_breaking_potential: Some(true),
+            ..DeleteOptions::default()
+        };
+        let err = validate_effective_eviction_delete_options(&unsafe_read).unwrap_err();
+        assert_eq!(err.code(), 422);
+        assert!(err.message().contains(".preconditions"), "{err}");
     }
 }

@@ -241,9 +241,16 @@ impl Body for ResBody {
         match self.get_mut() {
             Self::Full(b) => Poll::Ready(b.take().map(|b| Ok(Frame::data(b)))),
             Self::Stream(rx) => rx.poll_recv(cx).map(|o| o.map(|b| Ok(Frame::data(b)))),
-            Self::Proxied(b) => Pin::new(b)
-                .poll_frame(cx)
-                .map(|o| o.map(|r| r.map_err(BodyError::from))),
+            Self::Proxied(b) => {
+                let frame = Pin::new(&mut *b).poll_frame(cx);
+                if b.delivery_expired(cx) {
+                    return Poll::Ready(Some(Err(std::io::Error::from(
+                        std::io::ErrorKind::TimedOut,
+                    )
+                    .into())));
+                }
+                frame.map(|o| o.map(|r| r.map_err(BodyError::from)))
+            }
             Self::Empty => Poll::Ready(None),
         }
     }
@@ -419,6 +426,7 @@ where
     /// Plain-HTTP server with anonymous authentication and bootstrap APF.
     #[must_use]
     pub fn new(pipeline: Arc<ApiPipeline<S>>) -> Self {
+        pipeline.bind_self();
         Self {
             pipeline,
             authn: Arc::new(AnonymousAuthenticator),
@@ -951,6 +959,87 @@ struct RequestMeta<'a> {
     accept_encoding: &'a str,
 }
 
+/// [`RequestMeta`] owned by a request that may outlive its response
+/// ([`serve_received`]).
+struct OwnedMeta {
+    raw_method: String,
+    method: Method,
+    head: bool,
+    target: String,
+    accept: String,
+    content_type: String,
+    user_agent: String,
+    if_none_match: String,
+    accept_encoding: String,
+}
+
+impl OwnedMeta {
+    fn of(m: &RequestMeta<'_>) -> Self {
+        Self {
+            raw_method: m.raw_method.to_owned(),
+            method: m.method,
+            head: m.head,
+            target: m.target.to_owned(),
+            accept: m.accept.to_owned(),
+            content_type: m.content_type.to_owned(),
+            user_agent: m.user_agent.to_owned(),
+            if_none_match: m.if_none_match.to_owned(),
+            accept_encoding: m.accept_encoding.to_owned(),
+        }
+    }
+
+    fn meta(&self) -> RequestMeta<'_> {
+        RequestMeta {
+            raw_method: &self.raw_method,
+            method: self.method,
+            head: self.head,
+            target: &self.target,
+            accept: &self.accept,
+            content_type: &self.content_type,
+            user_agent: &self.user_agent,
+            if_none_match: &self.if_none_match,
+            accept_encoding: &self.accept_encoding,
+        }
+    }
+}
+
+/// [`handle_request`] under the deadline started at receipt: `504` at the
+/// deadline. Even GET and HEAD can submit a last-used stamp during
+/// authentication. A bounded request owns its state so that a pending
+/// write can settle independently of the response
+/// ([`crate::request_deadline::Received::serve_detached`]).
+async fn serve_received<S>(
+    shared: &Arc<Shared<S>>,
+    peer: &Arc<ConnPeer>,
+    req: Request<Incoming>,
+    meta: &RequestMeta<'_>,
+    received: crate::request_deadline::Received,
+) -> (Response<ResBody>, bool)
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    let (accept, head) = (meta.accept, meta.head);
+    let timed_out = |e: ApiError| {
+        (
+            build(error_response_for(accept, meta.target, &e), head),
+            false,
+        )
+    };
+    if received.is_bounded() {
+        let owned = OwnedMeta::of(meta);
+        let (shared, peer) = (Arc::clone(shared), Arc::clone(peer));
+        let handler = async move {
+            let meta = owned.meta();
+            handle_request(&shared, &peer, req, &meta).await
+        };
+        return received.serve_detached(handler, timed_out).await;
+    }
+    received
+        .serve(handle_request(shared, peer, req, meta), timed_out)
+        .await
+}
+
 async fn handle<S>(
     shared: Arc<Shared<S>>,
     peer: Arc<ConnPeer>,
@@ -1016,8 +1105,20 @@ where
         if_none_match: &if_none_match,
         accept_encoding: &accept_encoding,
     };
+    // The request deadline starts at receipt (`filters/request_deadline.go:
+    // 64-99`): authentication, queueing, the body read and the handler all
+    // spend it.
     let ((mut resp, dry_run), authn_warnings) =
-        crate::webhook::scope_request_warnings(handle_request(&shared, &peer, req, &meta)).await;
+        match crate::request_deadline::Received::at(method, &target) {
+            Ok(received) => {
+                let served = serve_received(&shared, &peer, req, &meta, received);
+                crate::webhook::scope_request_warnings(served).await
+            }
+            Err(e) => (
+                (build(error_response_for(&accept, &target, &e), head), false),
+                Vec::new(),
+            ),
+        };
     append_request_warnings(resp.headers_mut(), &authn_warnings);
     if is_head_verb {
         resp = strip_head_body(resp, head);
@@ -1110,6 +1211,12 @@ where
     };
     let identity = match shared.authn.authenticate(&creds).await {
         Ok(caller) => {
+            if let Err(e) = crate::Received::check_active() {
+                return (
+                    build(error_response_for(meta.accept, meta.target, &e), meta.head),
+                    false,
+                );
+            }
             if let Some(e) = imp_err {
                 return (
                     build(error_response_for(meta.accept, meta.target, &e), meta.head),
@@ -1196,6 +1303,7 @@ where
         Ok(p) => p,
         Err(err) => return (apf_rejected_response(&err, meta.head), false),
     };
+    crate::Received::enter_local_handler();
     let body = match read_body(req, shared.body_read_timeout).await {
         Ok(b) => b,
         Err(e) => {

@@ -417,7 +417,11 @@ pub trait ApiKind:
         LifecycleDelete::Generic
     }
 
-    /// Applies [`LifecycleDelete::StartTerminating`] (`Namespace` only).
+    /// Applies [`LifecycleDelete::StartTerminating`] (`Namespace` and
+    /// `CustomResourceDefinition`): the first DELETE's update callback, which
+    /// a write conflict re-runs on the fresh object, so an existing
+    /// `deletionTimestamp` is kept (namespace `storage.go:189-192`, CRD
+    /// `etcd.go:137-141`).
     fn start_terminating(&mut self, _now: rk_api_meta::Time) {}
 
     /// The RBAC view of this object (RBAC kinds only).
@@ -1279,8 +1283,10 @@ api_kind!(Namespace, rk_api_core::NamespaceList, NAMESPACES {
     }
 
     fn start_terminating(&mut self, now: rk_api_meta::Time) {
-        self.metadata.deletion_timestamp = Some(now);
-        "Terminating".clone_into(&mut self.status.phase);
+        self.metadata.deletion_timestamp.get_or_insert(now);
+        if self.status.phase != "Terminating" {
+            "Terminating".clone_into(&mut self.status.phase);
+        }
     }
 });
 
@@ -4678,8 +4684,10 @@ api_kind!(
     }
 
     fn start_terminating(&mut self, now: rk_api_meta::Time) {
-        self.metadata.deletion_timestamp = Some(now);
-        self.metadata.deletion_grace_period_seconds = Some(0);
+        if self.metadata.deletion_timestamp.is_none() {
+            self.metadata.deletion_timestamp = Some(now);
+            self.metadata.deletion_grace_period_seconds = Some(0);
+        }
         if !self
             .metadata
             .finalizers

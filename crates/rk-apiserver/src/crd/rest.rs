@@ -51,14 +51,16 @@ use super::watch::WatchTarget;
 use crate::admission::{Admit, Gvr};
 use crate::alloc::{ALLOC_ATTEMPTS, alloc_exhausted};
 use crate::auth::{AuthzAttributes, check};
+use crate::delete_flow::{Begin, DeleteFlow, Next, Phase, Rounds};
 use crate::error::{ApiError, ApiResult};
 use crate::patch::{self, PatchKind};
 use crate::pipeline::{
-    ApiPipeline, CONTINUE_EXPIRED, FRESH_LIST_RETRIES, ListParams, NS_FENCE_ATTEMPTS,
-    NamespaceFence, PatchRetry, REMAINING_COUNT_BUDGET, WriteOpts, apply_gc_finalizers,
-    check_delete_collection_options, dedup_owner_references, encode_continue,
-    encode_inconsistent_continue, grow_list_fetch_limit, mark_as_deleting, parse_rv, rel_key,
-    rv_string, validate_delete_options, validate_list_params,
+    ApiPipeline, CONTINUE_EXPIRED, ClientOptions, DeleteOutcome, FRESH_LIST_RETRIES, ListParams,
+    NS_FENCE_ATTEMPTS, NamespaceFence, PatchRetry, REMAINING_COUNT_BUDGET, WriteOpts,
+    admitted_delete_grace, apply_gc_finalizers, check_delete_collection_options,
+    dedup_owner_references, encode_continue, encode_inconsistent_continue, grow_list_fetch_limit,
+    mark_as_deleting, parse_rv, rel_key, rv_string, storage_precondition_failure,
+    validate_delete_options, validate_list_params,
 };
 use crate::quota::{ChargeReq, QuotaCharge};
 use crate::rest::{
@@ -146,6 +148,22 @@ fn json_op_pins_rv(op: &Value) -> bool {
     }
 }
 
+/// The request-wide arguments of a custom resource DELETE
+/// ([`ApiPipeline::cr_delete`]).
+#[derive(Clone, Copy)]
+struct CrDel<'a> {
+    r: &'a CrRef,
+    ns: &'a str,
+    name: &'a str,
+    /// The internal storage key.
+    key: &'a str,
+    opts: &'a DeleteOptions,
+    w: CrWrite<'a>,
+}
+
+/// A custom resource DELETE's storage state machine (a read: the entry).
+type CrFlow = DeleteFlow<Value, KvEntry>;
+
 /// The custom resource a request addresses.
 #[derive(Clone)]
 pub(crate) struct CrRef {
@@ -176,6 +194,16 @@ impl CrRef {
             Some(rest) => format!("/registry/{rest}"),
             None => key,
         }
+    }
+
+    /// The never filled output of a dry-run `errDeleteNow`: the
+    /// request's GVK and nothing else (the custom resource store's
+    /// `NewFunc`, `customresource/etcd.go:44-74`).
+    fn empty_object(&self) -> Value {
+        serde_json::json!({
+            "apiVersion": format!("{}/{}", self.crd.group, self.ver.name),
+            "kind": self.crd.names.kind,
+        })
     }
 
     fn collection(&self, ns: &str) -> String {
@@ -232,6 +260,8 @@ pub(crate) struct CrWrite<'a> {
     /// The caller, for admission (`None`: the in-process CRD finalization
     /// controller, whose instance deletes are not admitted).
     pub(crate) identity: Option<&'a Identity>,
+    /// The client's decoded operation options (`request.options`).
+    pub(crate) options: ClientOptions<'a>,
 }
 
 impl<'a> CrWrite<'a> {
@@ -242,6 +272,7 @@ impl<'a> CrWrite<'a> {
             tracking: Tracking::Off,
             patch: false,
             exact: false,
+            options: self.options,
         }
     }
 
@@ -264,13 +295,27 @@ enum Encode<'a> {
         obj: &'a Value,
         part: Splice,
     },
+    /// [`Self::Splice`] already encoded against the CRD the write was
+    /// resolved with: `bytes`, the candidate compared with the stored
+    /// bytes, is exactly what the first attempt commits (one encoding, so
+    /// one storage conversion, as upstream's single encoded value,
+    /// `etcd3/store.go:555-562,588,606`); a retry against a changed CRD
+    /// splices again.
+    Encoded {
+        bytes: &'a [u8],
+        raw: &'a [u8],
+        obj: &'a Value,
+        part: Splice,
+    },
 }
 
 impl Encode<'_> {
     fn bytes(self, crd: &CompiledCrd, ver: &CompiledVersion) -> ApiResult<Vec<u8>> {
         match self {
             Self::Full(o) => encode_storage(o, crd),
-            Self::Splice { raw, obj, part } => splice_storage(raw, obj, part, crd, (ver, ver)),
+            Self::Splice { raw, obj, part } | Self::Encoded { raw, obj, part, .. } => {
+                splice_storage(raw, obj, part, crd, (ver, ver))
+            }
         }
     }
 }
@@ -920,6 +965,28 @@ fn check_preconditions(c: &CrRef, meta: &ObjectMeta, opts: &DeleteOptions) -> Ap
     Ok(())
 }
 
+/// `storage.Preconditions.Check` of `uid` then `rv` on the current object:
+/// a storage `409` (`storage/interfaces.go:155-170`) naming the key upstream
+/// reports ([`CrRef::upstream_key`]).
+fn storage_preconditions(
+    r: &CrRef,
+    ns: &str,
+    name: &str,
+    uid: Option<&str>,
+    rv: Option<&str>,
+    meta: &ObjectMeta,
+) -> ApiResult<()> {
+    match storage_precondition_failure(uid, rv, meta) {
+        None => Ok(()),
+        Some(failed) => Err(ApiError::storage_invalid_obj_conflict(
+            r.gr(),
+            name,
+            &r.upstream_key(ns, name),
+            &failed,
+        )),
+    }
+}
+
 /// Split a CRD `specReplicasPath` (e.g. `.spec.replicas`) into field segments.
 fn scale_path_segments(spec_replicas_path: &str) -> Vec<&str> {
     spec_replicas_path
@@ -1199,7 +1266,8 @@ where
         // could be waiting on.
         if mutating && c.crd.terminating && out.is_ok() && !request_dry_run(info, req) {
             // Finalization waits on these objects: re-check now.
-            let _ignored = Box::pin(self.reconcile_crds()).await;
+            self.request_crd_reconcile();
+            let _ignored = Box::pin(self.crd_refresh(false)).await;
         }
         match c.deprecation_warning() {
             Some(w) => with_warnings(out, vec![w]),
@@ -1310,6 +1378,9 @@ where
             // the quota lock (taken just below, released after the commit).
             let op = match (enc, &redone) {
                 (Some(_), Some(d)) => Self::put(with_conversions(|| d.bytes(&crd)).await?),
+                (Some(Encode::Encoded { bytes, .. }), None) if Arc::ptr_eq(&crd, &r.crd) => {
+                    Self::put(bytes.to_vec())
+                }
                 (Some(e), None) => Self::put(with_conversions(|| e.bytes(&crd, &ver)).await?),
                 (None, _) => WriteOp::Delete,
             };
@@ -1351,9 +1422,13 @@ where
             }
             let req = BatchTxnRequest::new(ops).with_return_flags(NO_RETURN);
             check_batch_object_size(&req).map_err(|e| ApiError::store(r.gr(), name, &e))?;
+            // No mutation starts after the request deadline; while it is
+            // in flight the request is not dropped at its deadline.
+            let submitting = crate::request_deadline::begin_write()?;
             let started = self.commit_clock();
             let committed = self.store.batch_txn(req).await;
             drop(charge);
+            drop(submitting);
             match committed {
                 Ok(resp) => {
                     self.observe_commit(kind, r.gr(), started);
@@ -1391,13 +1466,7 @@ where
                         .get(key.as_bytes(), None)
                         .await
                         .map_err(|e| ApiError::store(r.gr(), name, &e))?;
-                    let cur_rev = cur.map(|e| e.mod_rev);
-                    let unchanged = match expect {
-                        ExpectRev::Any => true,
-                        ExpectRev::Absent => cur_rev.is_none(),
-                        ExpectRev::Exact(rev) => cur_rev == Some(rev),
-                    };
-                    if unchanged {
+                    if expect.check(cur.map(|e| e.mod_rev)).is_ok() {
                         return Ok(PutOutcome::SideConflict);
                     }
                 }
@@ -1415,14 +1484,16 @@ where
                     obj: with_conversions(|| revalidate(&crd, &ver, o, old, expect)).await?,
                     bytes: None,
                 }),
-                Some(Encode::Splice { raw, obj, part }) if part != Splice::Metadata => Some(
+                Some(
+                    Encode::Splice { raw, obj, part } | Encode::Encoded { raw, obj, part, .. },
+                ) if part != Splice::Metadata => Some(
                     with_conversions(|| {
                         revalidate_splice(r, name, &crd, &ver, (raw, obj, part), expect)
                     })
                     .await?,
                 ),
                 // Metadata-only bookkeeping is never schema-validated.
-                Some(Encode::Splice { .. }) | None => None,
+                Some(Encode::Splice { .. } | Encode::Encoded { .. }) | None => None,
             };
         }
         Err(ApiError::conflict_modified(r.gr(), name).storage_race())
@@ -1655,7 +1726,14 @@ where
                 .await?;
         }
         if self.hooks.active() {
-            let req = cr_hook_request(self, r, &a, &opts);
+            let mut req = cr_hook_request(self, r, &a, &opts);
+            // Only a named DELETE: a collection's items see its original options.
+            if let (ClientOptions::Delete(_), rk_admission::policy::OperationOptions::Delete(o)) =
+                (w.options, &mut req.options)
+            {
+                o.grace_period_seconds =
+                    admitted_delete_grace(meta, o.grace_period_seconds, |_| None);
+            }
             let old_full = full_object(r, obj, meta)?;
             let versions = Some(CrVersions { crd: &r.crd });
             Box::pin(self.hooks_delete(&req, &old_full, versions)).await?;
@@ -2167,6 +2245,7 @@ where
             dry_run: c.q().dry_run(),
             tracking: Tracking::Update(&c.manager),
             identity: Some(c.req.identity),
+            options: ClientOptions::write(c.q()),
         };
         let out = self.cr_create(r, c.ns, obj, meta, w).await?;
         self.cr_object_reply(c, r, n, 201, &out, warnings)
@@ -2415,6 +2494,7 @@ where
             dry_run: c.q().dry_run(),
             tracking: Tracking::Update(&c.manager),
             identity: Some(c.req.identity),
+            options: ClientOptions::write(c.q()),
         };
         let out = self
             .cr_update_put(r, c.ns, c.name(), obj, meta, c.info.subresource, w)
@@ -2751,6 +2831,7 @@ where
             dry_run: c.q().dry_run(),
             tracking: Tracking::Update(&c.manager),
             identity: Some(c.req.identity),
+            options: ClientOptions::write(c.q()),
         };
         let pinned = patch_pinned_rv(kind, c.req.body);
         let mut budget = PatchRetry::new();
@@ -2833,6 +2914,7 @@ where
             dry_run: c.q().dry_run(),
             tracking: Tracking::Applied,
             identity: Some(c.req.identity),
+            options: ClientOptions::write(c.q()),
         };
         let mut create_ok = false;
         let mut budget = PatchRetry::new();
@@ -3004,6 +3086,7 @@ where
             dry_run: c.q().dry_run(),
             tracking: Tracking::Update(&c.manager),
             identity: Some(c.req.identity),
+            options: ClientOptions::write(c.q()),
         };
         let segs = scale_path_segments(&paths.spec_replicas_path);
         let version_paths_owned = cr_scale_version_paths(r);
@@ -3167,6 +3250,7 @@ where
             dry_run: c.q().dry_run(),
             tracking: Tracking::Applied,
             identity: Some(c.req.identity),
+            options: ClientOptions::write(c.q()),
         };
         let mut budget = PatchRetry::new();
         while budget.next_round().await {
@@ -3364,9 +3448,21 @@ where
         Box::pin(self.quota_charge_cr(&req, &r.crd.group, &r.crd.spec_plural, false)).await
     }
 
-    /// DELETE of one custom resource: `(object, deleted)` (`false` =
-    /// finalizers pending). `identity` is the admitted caller (`None`: the
-    /// finalization controller).
+    /// DELETE of one custom resource, upstream's generic `Store.Delete`
+    /// (`apiextensions-apiserver/pkg/registry/customresource/etcd.go:44-74`,
+    /// `apiserver/pkg/registry/generic/registry/store.go:1203-1301`) for a
+    /// strategy without graceful deletion, driven by the same [`DeleteFlow`]
+    /// as built-in kinds. `identity` is the admitted caller (`None`: the
+    /// finalization controller); `collection`: an item of a DELETE
+    /// collection, whose admission sees the original options.
+    ///
+    /// The first read chooses, once (`store.go:1236-1247`): an object with
+    /// finalizers, or whose GC finalizers the options change, takes the
+    /// finalizer update ([`Self::cr_delete_update`]); any other is removed
+    /// directly ([`Self::cr_delete_remove`]). Storage errors name the key
+    /// upstream reports ([`CrRef::upstream_key`]). Rounds run until the
+    /// request deadline ([`Rounds`]).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn cr_delete(
         &self,
         r: &CrRef,
@@ -3375,7 +3471,8 @@ where
         opts: &DeleteOptions,
         dry_run: bool,
         identity: Option<&Identity>,
-    ) -> ApiResult<(Value, bool)> {
+        collection: bool,
+    ) -> ApiResult<DeleteOutcome<Value>> {
         validate_delete_options(opts)?;
         let unsafe_ignore_read_errors =
             opts.ignore_store_read_error_with_cluster_breaking_potential == Some(true);
@@ -3388,19 +3485,33 @@ where
             dry_run,
             tracking: Tracking::Off,
             identity,
+            options: ClientOptions::delete(opts, collection),
         };
-        // F-308: lost delete races retry until the request deadline.
-        let mut budget = PatchRetry::new();
-        while budget.next_round().await {
-            let entry = self
-                .cr_entry(r, &key, name)
-                .await?
-                .ok_or_else(|| ApiError::not_found(r.gr(), name))?;
+        let d = CrDel {
+            r,
+            ns,
+            name,
+            key: &key,
+            opts,
+            w,
+        };
+        let pinned_rv = opts
+            .preconditions
+            .as_deref()
+            .is_some_and(|p| p.resource_version.is_some());
+        let mut flow = CrFlow::new(pinned_rv, dry_run);
+        // Refreshes, phase changes and lost writes retry until the request
+        // deadline.
+        let mut rounds = Rounds::of_request();
+        while rounds.next().await {
+            let read = match flow.take_read() {
+                Some(read) => read,
+                None => self.cr_entry(r, &key, name).await?,
+            };
+            let entry = read.ok_or_else(|| ApiError::not_found(r.gr(), name))?;
             let rv = rv_string(entry.mod_rev);
-            let mut obj = match with_conversions(|| {
-                decode_storage(&entry.value, &r.crd, &r.ver, &rv)
-            })
-            .await
+            let obj = match with_conversions(|| decode_storage(&entry.value, &r.crd, &r.ver, &rv))
+                .await
             {
                 // Upstream `storage/etcd3/store.go:1233-1235` +
                 // `corrupt_obj_deleter.go:135`: a decodable object returns
@@ -3409,7 +3520,7 @@ where
                     return Err(ApiError::storage_invalid_obj_conflict(
                         r.gr(),
                         name,
-                        &key,
+                        &r.upstream_key(ns, name),
                         "unsafe deletion is not allowed because the object is decodable from storage",
                     ));
                 }
@@ -3419,90 +3530,268 @@ where
                         .cr_unsafe_delete_corrupt(r, ns, name, &key, &entry, opts, w)
                         .await?
                     {
-                        Some(synth) => return Ok((synth, true)),
+                        Some(synth) => return Ok(DeleteOutcome::Deleted(synth)),
                         None => continue,
                     }
                 }
                 Err(e) => return Err(e),
             };
-            let mut meta = stored_meta(&obj)?;
-            check_preconditions(r, &meta, opts)?;
-            self.cr_admit_delete(r, name, &obj, &meta, w).await?;
-            let gc_changed = apply_gc_finalizers(
-                &mut meta,
-                opts,
-                crate::kind::GarbageCollectionPolicy::DeleteDependents,
-            );
-            if !meta.finalizers.is_empty() {
-                let was_deleting = meta.deletion_timestamp.is_some();
-                mark_as_deleting(&mut meta, self.now());
-                set_meta(&mut obj, &meta)?;
-                if (gc_changed || !was_deleting) && !dry_run {
-                    let enc = Encode::Splice {
-                        raw: &entry.value,
-                        obj: &obj,
-                        part: Splice::Metadata,
-                    };
-                    let expect = ExpectRev::Exact(entry.mod_rev);
-                    match self
-                        .cr_put(
-                            r,
-                            name,
-                            &key,
-                            expect,
-                            Some(enc),
-                            Some(&entry.value),
-                            &[],
-                            Fence::Write,
-                            None,
-                            None,
-                        )
-                        .await?
-                    {
-                        PutOutcome::Committed(put) => set_rv(&mut obj, &rv_string(put.rev)),
-                        PutOutcome::ObjectConflict
-                        | PutOutcome::SideConflict
-                        | PutOutcome::NamespaceChanged => continue,
-                    }
-                }
-                return Ok((obj, false));
+            match flow.begin(entry.mod_rev) {
+                Begin::Run => {}
+                Begin::Fail(e) => return Err(e),
+                Begin::AlreadyDeleting(first) => return Ok(DeleteOutcome::Pending(first)),
             }
-            if !dry_run {
-                let charge = self.cr_delete_quota_charge(r, ns, name, &key).await?;
-                let res = self
-                    .cr_put(
-                        r,
-                        name,
-                        &key,
-                        ExpectRev::Exact(entry.mod_rev),
-                        None,
-                        None,
-                        &charge.ops,
-                        Fence::Write,
-                        None,
-                        None,
-                    )
-                    .await?;
-                drop(charge);
-                match res {
-                    // Upstream `etcd3/store.go:462`: stamp the deleted object
-                    // with the delete transaction's revision (for named DELETE;
-                    // `DeleteCollection` returns items as originally listed).
-                    PutOutcome::Committed(put) => set_rv(&mut obj, &rv_string(put.rev)),
-                    PutOutcome::ObjectConflict
-                    | PutOutcome::SideConflict
-                    | PutOutcome::NamespaceChanged => continue,
-                }
+            if let Some(out) = Box::pin(self.cr_delete_round(d, &entry, obj, &mut flow)).await? {
+                return Ok(out);
             }
-            return Ok((obj, true));
         }
         Err(ApiError::patch_retry_timeout())
+    }
+
+    /// One round of [`Self::cr_delete`] on the object read at `entry`: the
+    /// preconditions (the registry's on the first read, storage's on every
+    /// later one), then the chosen step. `Ok(None)` = read again.
+    async fn cr_delete_round(
+        &self,
+        d: CrDel<'_>,
+        entry: &KvEntry,
+        obj: Value,
+        flow: &mut CrFlow,
+    ) -> ApiResult<Option<DeleteOutcome<Value>>> {
+        let meta = stored_meta(&obj)?;
+        if flow.is_first() {
+            // `rest.BeforeDelete` (`rest/delete.go:84-103`).
+            check_preconditions(d.r, &meta, d.opts)?;
+            let mut probe = meta.clone();
+            let gc_changed = apply_gc_finalizers(
+                &mut probe,
+                d.opts,
+                crate::kind::GarbageCollectionPolicy::DeleteDependents,
+            );
+            flow.enter(if meta.finalizers.is_empty() && !gc_changed {
+                Phase::Remove {
+                    last: None,
+                    rv: None,
+                    recount: false,
+                }
+            } else {
+                Phase::Update {
+                    initial: obj.clone(),
+                }
+            });
+        } else {
+            let p = d.opts.preconditions.as_deref();
+            let uid = p.and_then(|p| p.uid.as_deref());
+            let rv = flow.storage_rv(p.and_then(|p| p.resource_version.as_deref()));
+            if let Err(e) = storage_preconditions(d.r, d.ns, d.name, uid, rv, &meta) {
+                flow.failed(entry.mod_rev, e)?;
+                return Ok(None);
+            }
+        }
+        if matches!(flow.phase, Phase::Update { .. }) {
+            self.cr_delete_update(d, entry, obj, meta, flow).await
+        } else {
+            self.cr_delete_remove(d, entry, obj, &meta, flow).await
+        }
+    }
+
+    /// The finalizer update (`store.go:1116-1199`) on `obj` for a strategy
+    /// without graceful deletion: admission, the GC finalizers, then the
+    /// object marked as deleting while finalizers remain
+    /// ([`DeleteOutcome::Pending`]) or `errDeleteNow` when none do. A
+    /// candidate whose storage bytes equal the stored ones is not written
+    /// ([`Self::cr_confirm_unchanged`]); a preview never writes. `Ok(None)`
+    /// = read again.
+    async fn cr_delete_update(
+        &self,
+        d: CrDel<'_>,
+        entry: &KvEntry,
+        mut obj: Value,
+        mut meta: ObjectMeta,
+        flow: &mut CrFlow,
+    ) -> ApiResult<Option<DeleteOutcome<Value>>> {
+        if let Err(e) = self.cr_admit_delete(d.r, d.name, &obj, &meta, d.w).await {
+            flow.failed(entry.mod_rev, e)?;
+            return Ok(None);
+        }
+        apply_gc_finalizers(
+            &mut meta,
+            d.opts,
+            crate::kind::GarbageCollectionPolicy::DeleteDependents,
+        );
+        if meta.finalizers.is_empty() {
+            return Ok(match flow.delete_now(entry.mod_rev) {
+                Next::Done(()) => Some(DeleteOutcome::Unfilled(d.r.empty_object())),
+                Next::Retry => None,
+            });
+        }
+        // `markAsDeleting` (`store.go:1094-1101`): a later (or missing)
+        // `deletionTimestamp` moves to now, the period to 0.
+        mark_as_deleting(&mut meta, self.now());
+        set_meta(&mut obj, &meta)?;
+        if d.w.dry_run {
+            return Ok(Some(DeleteOutcome::Pending(obj)));
+        }
+        let enc = Encode::Splice {
+            raw: &entry.value,
+            obj: &obj,
+            part: Splice::Metadata,
+        };
+        // `etcd3/store.go:555-585`: only a candidate whose storage bytes
+        // equal the stored ones is not written.
+        let candidate = with_conversions(|| enc.bytes(&d.r.crd, &d.r.ver)).await?;
+        // The compared bytes are the ones committed (no second encoding).
+        let enc = Encode::Encoded {
+            bytes: &candidate,
+            raw: &entry.value,
+            obj: &obj,
+            part: Splice::Metadata,
+        };
+        if candidate == entry.value {
+            match self.cr_confirm_unchanged(d, entry, flow).await? {
+                Some(rev) => set_rv(&mut obj, &rv_string(rev)),
+                None => return Ok(None),
+            }
+        } else {
+            let expect = ExpectRev::Exact(entry.mod_rev);
+            match self
+                .cr_put(
+                    d.r,
+                    d.name,
+                    d.key,
+                    expect,
+                    Some(enc),
+                    Some(&entry.value),
+                    &[],
+                    Fence::Write,
+                    None,
+                    None,
+                )
+                .await?
+            {
+                PutOutcome::Committed(put) => set_rv(&mut obj, &rv_string(put.rev)),
+                PutOutcome::ObjectConflict
+                | PutOutcome::SideConflict
+                | PutOutcome::NamespaceChanged => {
+                    flow.write_conflict();
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(DeleteOutcome::Pending(obj)))
+    }
+
+    /// The finalizer update's result equals the stored bytes
+    /// (`etcd3/store.go:562-585`): the revision it stands at, or `None` to
+    /// read again. On a suggested state storage is read again
+    /// ([`DeleteFlow::confirm_unchanged`]): the same bytes, the result
+    /// stands at the revision read; changed or gone, the update runs again
+    /// on that read ([`DeleteFlow::restart_on`]).
+    async fn cr_confirm_unchanged(
+        &self,
+        d: CrDel<'_>,
+        entry: &KvEntry,
+        flow: &mut CrFlow,
+    ) -> ApiResult<Option<Revision>> {
+        if !flow.confirm_unchanged() {
+            return Ok(Some(entry.mod_rev));
+        }
+        match self.cr_entry(d.r, d.key, d.name).await? {
+            Some(fresh) if fresh.value == entry.value => Ok(Some(fresh.mod_rev)),
+            read => {
+                flow.restart_on(read);
+                Ok(None)
+            }
+        }
+    }
+
+    /// `Storage.Delete` (`etcd3/store.go:371-470`) of the stored `obj`:
+    /// removal admission of that object (its original finalizers included)
+    /// and the fenced removal with its quota release. As on built-in kinds,
+    /// an object that gained finalizers meanwhile is never removed: it
+    /// returns to the finalizer update. `Ok(None)` = read again.
+    async fn cr_delete_remove(
+        &self,
+        d: CrDel<'_>,
+        entry: &KvEntry,
+        obj: Value,
+        meta: &ObjectMeta,
+        flow: &mut CrFlow,
+    ) -> ApiResult<Option<DeleteOutcome<Value>>> {
+        let mut probe = meta.clone();
+        apply_gc_finalizers(
+            &mut probe,
+            d.opts,
+            crate::kind::GarbageCollectionPolicy::DeleteDependents,
+        );
+        if !probe.finalizers.is_empty() {
+            flow.back_to_update(obj);
+            return Ok(None);
+        }
+        if let Err(e) = self.cr_admit_delete(d.r, d.name, &obj, meta, d.w).await {
+            flow.failed(entry.mod_rev, e)?;
+            return Ok(None);
+        }
+        let removed = self
+            .cr_remove(d.r, d.ns, d.name, d.key, entry, obj, d.w.dry_run)
+            .await?;
+        if removed.is_none() {
+            flow.write_conflict();
+        }
+        Ok(removed.map(DeleteOutcome::Deleted))
+    }
+
+    /// The fenced removal of the stored `obj` at exactly `entry`'s revision,
+    /// releasing its quota usage in the same batch: the deleted object
+    /// stamped with the delete revision, or `None` on a write conflict.
+    #[allow(clippy::too_many_arguments)]
+    async fn cr_remove(
+        &self,
+        r: &CrRef,
+        ns: &str,
+        name: &str,
+        key: &str,
+        entry: &KvEntry,
+        mut obj: Value,
+        dry_run: bool,
+    ) -> ApiResult<Option<Value>> {
+        if dry_run {
+            return Ok(Some(obj));
+        }
+        let charge = self.cr_delete_quota_charge(r, ns, name, key).await?;
+        let res = self
+            .cr_put(
+                r,
+                name,
+                key,
+                ExpectRev::Exact(entry.mod_rev),
+                None,
+                None,
+                &charge.ops,
+                Fence::Write,
+                None,
+                None,
+            )
+            .await?;
+        drop(charge);
+        Ok(match res {
+            // Upstream `etcd3/store.go:462`: stamp the deleted object with
+            // the delete transaction's revision (for named DELETE;
+            // `DeleteCollection` returns items as originally listed).
+            PutOutcome::Committed(put) => {
+                set_rv(&mut obj, &rv_string(put.rev));
+                Some(obj)
+            }
+            PutOutcome::ObjectConflict
+            | PutOutcome::SideConflict
+            | PutOutcome::NamespaceChanged => None,
+        })
     }
 
     async fn cr_delete_reply(&self, c: &Call<'_, '_>, r: &CrRef) -> ApiResult<RestReply> {
         let n = negotiate(c.req.accept, EndpointKind::Other)?;
         let opts = delete_options(c.req, c.q())?;
-        let (obj, deleted) = self
+        let out = self
             .cr_delete(
                 r,
                 c.ns,
@@ -3510,29 +3799,38 @@ where
                 &opts,
                 !opts.dry_run.is_empty(),
                 Some(c.req.identity),
+                false,
             )
             .await?;
-        if deleted {
-            // DL6: custom resource stores keep `ReturnDeletedObject: false`
-            // (`apiextensions-apiserver/pkg/registry/customresource/etcd.go:46-80`),
-            // so a completed delete returns `Status{Success}` naming the
-            // group and plural resource (`store.go:1458-1483`).
-            let m = stored_meta(&obj)?;
-            let gr = r.gr();
-            let status = rk_api_meta::Status {
-                type_meta: TypeMeta::new("v1", "Status"),
-                status: "Success".to_owned(),
-                details: Some(Box::new(rk_api_meta::StatusDetails {
-                    name: m.name,
-                    group: gr.group.to_owned(),
-                    kind: gr.resource.to_owned(),
-                    uid: m.uid,
-                    ..rk_api_meta::StatusDetails::default()
-                })),
-                ..rk_api_meta::Status::default()
-            };
-            return crate::rest::status_reply(n, c.pretty(n), 200, &status);
-        }
+        let obj = match out {
+            DeleteOutcome::Deleted(obj) => {
+                // DL6: custom resource stores keep `ReturnDeletedObject: false`
+                // (`apiextensions-apiserver/pkg/registry/customresource/etcd.go:46-80`),
+                // so a completed delete returns `Status{Success}` naming the
+                // group and plural resource (`store.go:1458-1483`).
+                let m = stored_meta(&obj)?;
+                let gr = r.gr();
+                let status = rk_api_meta::Status {
+                    type_meta: TypeMeta::new("v1", "Status"),
+                    status: "Success".to_owned(),
+                    details: Some(Box::new(rk_api_meta::StatusDetails {
+                        name: m.name,
+                        group: gr.group.to_owned(),
+                        kind: gr.resource.to_owned(),
+                        uid: m.uid,
+                        ..rk_api_meta::StatusDetails::default()
+                    })),
+                    ..rk_api_meta::Status::default()
+                };
+                return crate::rest::status_reply(n, c.pretty(n), 200, &status);
+            }
+            // A dry-run `errDeleteNow` returns the empty object itself, not
+            // a `Status` (`store.go:1272-1277`).
+            DeleteOutcome::Unfilled(obj) => {
+                return self.cr_object_reply(c, r, n, 200, &obj, Vec::new());
+            }
+            DeleteOutcome::Pending(obj) => obj,
+        };
         let code = if opts.orphan_dependents == Some(false) {
             202
         } else {
@@ -3558,6 +3856,9 @@ where
         let dry_run = !opts.dry_run.is_empty();
         let (meta, items) = self.cr_list(r, c.ns, &list).await?;
         for it in &items {
+            // The collection's request deadline bounds every item: none
+            // starts after it.
+            crate::request_deadline::check()?;
             let m = stored_meta(it)?;
             match self
                 .cr_delete(
@@ -3567,6 +3868,7 @@ where
                     &opts,
                     dry_run,
                     Some(c.req.identity),
+                    true,
                 )
                 .await
             {

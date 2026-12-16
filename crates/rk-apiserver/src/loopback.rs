@@ -69,6 +69,7 @@ impl<S: KvStore> LoopbackClient<S> {
     /// Protobuf loopback client over `pipeline`.
     #[must_use]
     pub fn new(pipeline: Arc<ApiPipeline<S>>) -> Self {
+        pipeline.bind_self();
         Self {
             pipeline,
             format: ContentFormat::Protobuf,

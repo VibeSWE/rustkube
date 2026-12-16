@@ -973,6 +973,11 @@ impl ApiServiceWriteGuard {
             st.writes_in_flight.fetch_sub(1, Ordering::SeqCst);
         }
     }
+
+    /// The write was never submitted (its request deadline passed first).
+    pub(crate) fn settle_unsubmitted(self) {
+        self.disarm_conflict();
+    }
 }
 
 impl Drop for ApiServiceWriteGuard {
@@ -1091,7 +1096,13 @@ impl<S: KvStore> ApiPipeline<S> {
     ) -> ApiResult<Result<rk_store_api::TxnOutcome, rk_store_api::StoreError>> {
         use rk_store_api::{StoreError, TxnOutcome};
         let store = Arc::clone(&self.store);
+        // The task checks the request deadline again where it submits.
+        let submit_by = crate::request_deadline::submit_deadline();
         tokio::spawn(async move {
+            if crate::request_deadline::passed(submit_by) {
+                fence.settle_unsubmitted();
+                return None;
+            }
             let res = store.txn(req).await;
             match &res {
                 Ok(TxnOutcome::Committed { rev, .. }) => fence.commit(*rev),
@@ -1100,10 +1111,11 @@ impl<S: KvStore> ApiPipeline<S> {
                 }
                 Err(_) => drop(fence),
             }
-            res
+            Some(res)
         })
         .await
-        .map_err(|e| ApiError::internal(format!("APIService write task failed: {e}")))
+        .map_err(|e| ApiError::internal(format!("APIService write task failed: {e}")))?
+        .ok_or_else(ApiError::patch_retry_timeout)
     }
 
     /// [`Self::fenced_txn`] of a `batch_txn`.
@@ -1118,17 +1130,24 @@ impl<S: KvStore> ApiPipeline<S> {
         fence: ApiServiceWriteGuard,
     ) -> ApiResult<Result<rk_store_api::BatchTxnResponse, rk_store_api::StoreError>> {
         let store = Arc::clone(&self.store);
+        // The task checks the request deadline again where it submits.
+        let submit_by = crate::request_deadline::submit_deadline();
         tokio::spawn(async move {
+            if crate::request_deadline::passed(submit_by) {
+                fence.settle_unsubmitted();
+                return None;
+            }
             let res = store.batch_txn(req).await;
             match &res {
                 Ok(r) => fence.commit(r.rev),
                 Err(rk_store_api::StoreError::Conflict { .. }) => fence.disarm_conflict(),
                 Err(_) => drop(fence),
             }
-            res
+            Some(res)
         })
         .await
-        .map_err(|e| ApiError::internal(format!("APIService batch write task failed: {e}")))
+        .map_err(|e| ApiError::internal(format!("APIService batch write task failed: {e}")))?
+        .ok_or_else(ApiError::patch_retry_timeout)
     }
 }
 

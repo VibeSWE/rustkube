@@ -309,6 +309,7 @@ impl<S: KvStore> ApiPipeline<S> {
             kind_gv: None,
             served_versions: Vec::new(),
             original: None,
+            options: w.options.to_admission(),
         }
     }
 
@@ -716,8 +717,11 @@ impl<S: KvStore> ApiPipeline<S> {
     ) -> ApiResult<Option<ReviewResponse>> {
         // ONE absolute deadline (upstream `context.WithTimeout`), taken
         // BEFORE the TLS setup: TLS setup, lookup, dial, handshake and the
-        // exchange all share the same budget.
-        let deadline = tokio::time::Instant::now().checked_add(w.timeout);
+        // exchange all share the same budget, bounded by the request's
+        // (`dispatcher.go:275-297` derives it from the request context).
+        let deadline = tokio::time::Instant::now()
+            .checked_add(w.timeout)
+            .map(crate::request_deadline::bound);
         let uid = self.hooks.next_uid();
         if let Some(o) = request.as_object_mut() {
             o.insert("uid".to_owned(), Value::from(uid.as_str()));
@@ -1079,6 +1083,8 @@ impl<S: KvStore> ApiPipeline<S> {
             return Ok(());
         }
         let d = K::DEF;
+        // `w.options` already holds what upstream admission reads
+        // (`ApiPipeline::delete_with`).
         let req = self.hook_request((d.group, d.version, d.resource), d.kind, a, w);
         let old = typed_value(stored)?;
         self.hooks_delete(&req, &old, None).await

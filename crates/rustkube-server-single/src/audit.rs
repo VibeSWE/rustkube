@@ -374,6 +374,7 @@ pub(crate) struct CapturedAuthz {
 /// attribution captured over one tracked HTTPS or Loopback request.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AuditCapture {
+    pub(crate) caller: Option<rk_client_api::Identity>,
     pub(crate) authz: Option<CapturedAuthz>,
     pub(crate) annotations: BTreeMap<String, String>,
     pub(crate) impersonation: Option<rk_apiserver::ImpersonationAudit>,
@@ -432,11 +433,21 @@ impl CapturedAuthz {
 /// then only carries what the request metrics need.
 struct CaptureSlot {
     full: bool,
+    caller: Mutex<Option<rk_client_api::Identity>>,
     authz: Mutex<Option<CapturedAuthz>>,
 }
 
 tokio::task_local! {
     static REQUEST_AUTHZ_CAPTURE: Arc<CaptureSlot>;
+}
+
+/// APF may time out before the authorizer records any attributes.
+pub(crate) fn capture_caller(caller: &rk_client_api::Identity) {
+    let _outside = REQUEST_AUTHZ_CAPTURE.try_with(|slot| {
+        if slot.full {
+            *slot.caller.lock().unwrap_or_else(PoisonError::into_inner) = Some(caller.clone());
+        }
+    });
 }
 
 /// Runs `fut` inside a per-request audit capture scope so [`AuditingAuthorizer`]
@@ -455,6 +466,7 @@ pub(crate) async fn scope_audit_capture<F: Future>(
 ) -> (F::Output, AuditCapture) {
     let slot = Arc::new(CaptureSlot {
         full,
+        caller: Mutex::new(None),
         authz: Mutex::new(None),
     });
     if !full {
@@ -487,10 +499,16 @@ pub(crate) async fn scope_audit_capture<F: Future>(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .take();
+    let caller = slot
+        .caller
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
     let annotations: BTreeMap<String, String> = raw_annotations.into_iter().collect();
     (
         out,
         AuditCapture {
+            caller,
             authz,
             annotations,
             impersonation,
