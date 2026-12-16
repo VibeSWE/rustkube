@@ -1,6 +1,6 @@
 {
  "gates": {
-  "iteration": "conformance-70: not yet (37 full run(s); need the last 2 with regressions=0, pass>=324) | conformance-100: not yet (latest full run 460/462, best 461/462; needs 2 consecutive 462/462 full runs on the same build; 462 needs the 2 multi-node specs, impossible on a single-node venue until a multi-node venue exists)",
+  "iteration": "conformance-70: not yet (38 full run(s); need the last 2 with regressions=0, pass>=324) | conformance-100: not yet (latest full run 460/462, best 461/462; needs 2 consecutive 462/462 full runs on the same build; 462 needs the 2 multi-node specs, impossible on a single-node venue until a multi-node venue exists)",
   "policy": "conformance-70: not yet (0 full run(s); need the last 2 with regressions=0, pass>=324) | conformance-100: not yet (latest full run 0/462, best 0/462; needs 2 consecutive 462/462 full runs on the same build; 462 needs the 2 multi-node specs, impossible on a single-node venue until a multi-node venue exists)"
  },
  "last_complete": {
@@ -10,17 +10,17 @@
    "timing-parallel": 1
   },
   "date": "2026-12-16",
-  "flaky": [],
-  "mode": "full",
-  "newly_passing": 0,
-  "pass": 460,
-  "regressed_specs": [
-   "[sig-api-machinery] ResourceQuota should apply changes to a resourcequota status [Conformance]"
+  "flaky": [
+   "[sig-node] Pods should run through the lifecycle of Pods and PodStatus [Conformance]"
   ],
-  "regressions": 1,
-  "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/49846868829",
-  "sha": "aee04ec6225f1f41c7542b420c961d2e3eddcf4b",
-  "sha8": "aee04ec6",
+  "mode": "full",
+  "newly_passing": 1,
+  "pass": 460,
+  "regressed_specs": [],
+  "regressions": 0,
+  "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/49852317119",
+  "sha": "c3ad13e06c9d965a45956d8542b9216c69013eeb",
+  "sha8": "c3ad13e0",
   "status": "complete",
   "total": 462
  },
@@ -31,21 +31,21 @@
    "timing-parallel": 1
   },
   "date": "2026-12-16",
-  "flaky": [],
-  "mode": "full",
-  "newly_passing": 0,
-  "pass": 460,
-  "regressed_specs": [
-   "[sig-api-machinery] ResourceQuota should apply changes to a resourcequota status [Conformance]"
+  "flaky": [
+   "[sig-node] Pods should run through the lifecycle of Pods and PodStatus [Conformance]"
   ],
-  "regressions": 1,
-  "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/49846868829",
-  "sha": "aee04ec6225f1f41c7542b420c961d2e3eddcf4b",
-  "sha8": "aee04ec6",
+  "mode": "full",
+  "newly_passing": 1,
+  "pass": 460,
+  "regressed_specs": [],
+  "regressions": 0,
+  "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/49852317119",
+  "sha": "c3ad13e06c9d965a45956d8542b9216c69013eeb",
+  "sha8": "c3ad13e0",
   "status": "complete",
   "total": 462
  },
  "note": "GitHub iteration runs (no RC manifest): never qualifying, never update conformance/ledger.toml",
  "schema": 1,
- "updated": "2026-12-16T17:45:01Z"
+ "updated": "2026-12-16T18:36:43Z"
 }
