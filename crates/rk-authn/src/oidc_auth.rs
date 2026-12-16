@@ -1146,4 +1146,493 @@ mod tests {
                 .is_err()
         );
     }
+
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+    fn authentication_configuration_and_jwk_validation_edges() {
+        let base_jwt = |url: &str| JwtAuthenticatorConfig {
+            issuer: OidcIssuerConfig {
+                url: url.to_owned(),
+                audiences: vec!["api".to_owned()],
+                ..OidcIssuerConfig::default()
+            },
+            claim_mappings: ClaimMappings {
+                username: PrefixedClaimOrExpression {
+                    claim: Some("sub".to_owned()),
+                    ..PrefixedClaimOrExpression::default()
+                },
+                ..ClaimMappings::default()
+            },
+            ..JwtAuthenticatorConfig::default()
+        };
+
+        // Empty apiVersion/kind and v1beta1 are accepted; invalid apiVersion/kind rejected.
+        let empty_meta = AuthenticationConfiguration {
+            api_version: String::new(),
+            kind: String::new(),
+            jwt: vec![
+                base_jwt("https://idp-a.example.com"),
+                base_jwt("https://idp-b.example.com"),
+            ],
+            anonymous: None,
+        };
+        assert!(empty_meta.validate().is_ok());
+
+        let v1beta1 = AuthenticationConfiguration {
+            api_version: "apiserver.config.k8s.io/v1beta1".to_owned(),
+            kind: AUTHENTICATION_CONFIG_KIND.to_owned(),
+            jwt: vec![base_jwt("https://idp-a.example.com")],
+            anonymous: None,
+        };
+        assert!(v1beta1.validate().is_ok());
+
+        let bad_ver = AuthenticationConfiguration {
+            api_version: "apiserver.config.k8s.io/v99".to_owned(),
+            ..v1beta1.clone()
+        };
+        assert!(bad_ver.validate().is_err());
+
+        let bad_kind = AuthenticationConfiguration {
+            kind: "OtherKind".to_owned(),
+            ..v1beta1.clone()
+        };
+        assert!(bad_kind.validate().is_err());
+
+        // Duplicate issuer URLs are rejected.
+        let dup_iss = AuthenticationConfiguration {
+            jwt: vec![
+                base_jwt("https://dup.example.com"),
+                base_jwt("https://dup.example.com"),
+            ],
+            ..v1beta1
+        };
+        assert!(dup_iss.validate().is_err());
+
+        // Non-empty audiences containing an empty string are rejected.
+        let mut empty_aud_entry = base_jwt("https://idp.example.com");
+        empty_aud_entry.issuer.audiences = vec!["ok".to_owned(), String::new()];
+        assert!(empty_aud_entry.validate().is_err());
+
+        // JWK key_use: empty accepted, "enc" rejected.
+        let (_, mut jwk_p256) = make_es256_key();
+        jwk_p256.key_use.clear();
+        assert!(OidcVerificationKey::from_jwk(&jwk_p256).is_ok());
+        let mut jwk_enc = jwk_p256.clone();
+        jwk_enc.key_use = "enc".to_owned();
+        assert!(OidcVerificationKey::from_jwk(&jwk_enc).is_err());
+
+        // EC P-256 coordinate length checks (both x and y must be 32 bytes).
+        let mut bad_p256_x = jwk_p256.clone();
+        bad_p256_x.x = B64URL.encode([1u8; 31]);
+        assert!(OidcVerificationKey::from_jwk(&bad_p256_x).is_err());
+        let mut bad_p256_y = jwk_p256.clone();
+        bad_p256_y.y = B64URL.encode([1u8; 31]);
+        assert!(OidcVerificationKey::from_jwk(&bad_p256_y).is_err());
+
+        // EC P-384 valid key + coordinate length checks (both x and y must be 48 bytes).
+        let rng = SystemRandom::new();
+        let p384_pkcs8 =
+            EcdsaKeyPair::generate_pkcs8(&ring::signature::ECDSA_P384_SHA384_FIXED_SIGNING, &rng)
+                .unwrap();
+        let p384_kp = EcdsaKeyPair::from_pkcs8(
+            &ring::signature::ECDSA_P384_SHA384_FIXED_SIGNING,
+            p384_pkcs8.as_ref(),
+            &rng,
+        )
+        .unwrap();
+        let p384_pub = p384_kp.public_key().as_ref();
+        assert_eq!(p384_pub.len(), 97);
+        let jwk_p384 = OidcJwk {
+            kty: "EC".to_owned(),
+            key_use: "sig".to_owned(),
+            kid: "k-es384-1".to_owned(),
+            alg: "ES384".to_owned(),
+            crv: "P-384".to_owned(),
+            x: B64URL.encode(&p384_pub[1..49]),
+            y: B64URL.encode(&p384_pub[49..97]),
+            n: String::new(),
+            e: String::new(),
+        };
+        let p384_key = OidcVerificationKey::from_jwk(&jwk_p384).unwrap();
+        assert!(p384_key.matches_alg(OidcJwsAlg::Es384));
+        assert!(!p384_key.matches_alg(OidcJwsAlg::Es256));
+
+        let msg = b"test-oidc-es384-msg";
+        let sig_p384 = p384_kp.sign(&rng, msg).unwrap();
+        assert!(p384_key.verify(OidcJwsAlg::Es384, msg, sig_p384.as_ref()));
+        let mut tampered = sig_p384.as_ref().to_vec();
+        tampered[0] ^= 0xff;
+        assert!(!p384_key.verify(OidcJwsAlg::Es384, msg, &tampered));
+
+        let mut bad_p384_x = jwk_p384.clone();
+        bad_p384_x.x = B64URL.encode([2u8; 47]);
+        assert!(OidcVerificationKey::from_jwk(&bad_p384_x).is_err());
+        let mut bad_p384_y = jwk_p384;
+        bad_p384_y.y = B64URL.encode([2u8; 47]);
+        assert!(OidcVerificationKey::from_jwk(&bad_p384_y).is_err());
+
+        // RSA modulus length & exponent bounds + RS256/RS384/RS512 verification.
+        const RSA_N: &str = "0G8WM7HL3yQ3Acc2BOekRwdWj-Fhn3-J73l_trl15OAFF13NBrQOFTZQH6kIPkcZRTeRaHDET6nxaEaFLkWXL7p3_1WhNai_L2pthMe8c6ApPUfborYPBE1ERD65CwoSAEBvRQYqLjdSMKCLQbOgZ569BKtRA1XM8BlkgrbmmMJ9Jy4qzwaxM1wPPzEB3DqaCHHDTSlqLJa1NHl7Qq-cygEFGqQQpHM5XLNZNgbhITbxiuDyjI1uWmVswnaR6hFoaezwWdVNgXtaxlGXVIIyeBMb1cqzQStynJO3fdp9_CQk0YIxFXGXj0rqAaCQ91rGn4-s84-uz-SRkWAxITHMXQ";
+        const RSA_E: &str = "AQAB";
+        const RSA_SIG_256: &str = "hnl5dkNhhlYzhMYTA2yklT63KLepeS5teQje3aS7SCXSPqWJfUR7gFZxj1uIozaeIe80Y2lH4zzvB_b5iu7IzNXGiooR3OZK5Xf-BOA-XTzJ8l4QfRz9FNvwzaI_zhjAvJp59Wi3HKp365czlXyV0ONXCaUYpcxnODuoP6sHePWK9lGx9IYgjFkswVv_G3Tr_Z_h83gA_X97xz0-mG2jUxvc4KMFr_TEr6ktyZnYDLlqiRJd5Nn8431x4onCIItrMLojWNVCJxXc4pAcdA8Enaeqbhf4iu2VMm6gdYFtKazoBbF9EhwTmwE3wB71m-q7MrTqqfCnIanv2yreUKiTRA";
+        const RSA_SIG_384: &str = "siRRAU2JhDgMJZlGRIfRuOUOroyZIP5cuXtk2MphHv7woupCXMJ0QqNj7dVLdmWLcXjVBSvz020ULO05PWPWiF-_U-D9UrBcUeWtcQrT8b0umMXZDe-Jfdi9Pk-UJZt1wGvIp5MY2GjJl3tnVF_5XHxYC34FDPxL3s7HtklsBBEr1ius_CPIMahILl44mMCsCKWm45OdCIH-tGAJ4PAFCJOba4ua8kH8_1VDDI5mugskSVfhzwkU-i1FxZfqlp2KA1anBxL7KHo0YP-igm82dqrczIloi_rH6ZaDI_jkMAyog71spvTJoyegbOae912L0Z4dYkWn5Xd4kYhj05pSOw";
+        const RSA_SIG_512: &str = "WJjYCWRfuGk_YYxlniOngTm-fKN0YNnIMPpwL1yw42mbDG5UuqjGTO301k3mSlVi-c9-sr-O8ShXop2q1fG1druKCRklEBsJs1KKzHcfbLNRyIzymllmqJjZNnfIxuxE5T8IM_LmPs7NpK4-fYS94wupvYF4dget7ZvoWuVmMhu0c6Q2vphgO9fGMrlHjfMS07BpG3Efj2ZpNNpVvSW34NKEPv8B8YNo4xbpVDLwqPtQQkDiyvEQQGniiehfuDVEIwq02MGfRGcadd7RtM4W2rMrDwAxk06AGwFFQ6MMudvM6lppevWMkIavMaNGRwrx4OZ7P9TnYMcbamBkLA2wcQ";
+
+        let rsa_jwk = OidcJwk {
+            kty: "RSA".to_owned(),
+            key_use: "sig".to_owned(),
+            kid: "k-rsa-1".to_owned(),
+            alg: String::new(),
+            crv: String::new(),
+            x: String::new(),
+            y: String::new(),
+            n: RSA_N.to_owned(),
+            e: RSA_E.to_owned(),
+        };
+        let rsa_key = OidcVerificationKey::from_jwk(&rsa_jwk).unwrap();
+        assert!(!rsa_key.matches_alg(OidcJwsAlg::Es256));
+        assert!(rsa_key.matches_alg(OidcJwsAlg::Rs256));
+        let rsa_msg = b"test-oidc-rsa-msg";
+        let sig256 = B64URL.decode(RSA_SIG_256.as_bytes()).unwrap();
+        let sig384 = B64URL.decode(RSA_SIG_384.as_bytes()).unwrap();
+        let sig512 = B64URL.decode(RSA_SIG_512.as_bytes()).unwrap();
+        assert!(rsa_key.verify(OidcJwsAlg::Rs256, rsa_msg, &sig256));
+        assert!(rsa_key.verify(OidcJwsAlg::Rs384, rsa_msg, &sig384));
+        assert!(rsa_key.verify(OidcJwsAlg::Rs512, rsa_msg, &sig512));
+        assert!(!rsa_key.verify(OidcJwsAlg::Rs256, b"wrong-msg", &sig256));
+
+        // RSA > 256 bytes accepted; < 256 bytes or empty e rejected.
+        let mut rsa_384 = rsa_jwk.clone();
+        rsa_384.n = B64URL.encode([0x11u8; 384]);
+        assert!(OidcVerificationKey::from_jwk(&rsa_384).is_ok());
+
+        let mut rsa_short = rsa_jwk.clone();
+        rsa_short.n = B64URL.encode([0x11u8; 255]);
+        assert!(OidcVerificationKey::from_jwk(&rsa_short).is_err());
+
+        let mut rsa_empty_e = rsa_jwk;
+        rsa_empty_e.e.clear();
+        assert!(OidcVerificationKey::from_jwk(&rsa_empty_e).is_err());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+    fn oidc_authenticator_claims_boundaries_and_chain_fallback() {
+        let (kp, jwk) = make_es256_key();
+        let jwks = OidcJwksDocument {
+            keys: vec![jwk.clone()],
+        };
+        let keys = jwks.to_verification_keys();
+        let now = 1_750_000_000;
+        let clock = FixedClock::new(now);
+
+        let base_cfg = JwtAuthenticatorConfig {
+            issuer: OidcIssuerConfig {
+                url: "https://dex.example.com".to_owned(),
+                audiences: vec!["api-a".to_owned(), "api-b".to_owned()],
+                audience_match_policy: AudienceMatchPolicy::MatchAll,
+                ..OidcIssuerConfig::default()
+            },
+            claim_mappings: ClaimMappings {
+                username: PrefixedClaimOrExpression {
+                    claim: Some("sub".to_owned()),
+                    prefix: None,
+                    expression: None,
+                },
+                groups: Some(PrefixedClaimOrExpression {
+                    claim: Some("groups".to_owned()),
+                    prefix: Some("oidc:".to_owned()),
+                    expression: None,
+                }),
+                uid: None,
+                extra: Vec::new(),
+            },
+            claim_validation_rules: vec![
+                ClaimValidationRule {
+                    claim: Some("tenant".to_owned()),
+                    required_value: Some("acme".to_owned()),
+                    expression: None,
+                    message: None,
+                },
+                ClaimValidationRule {
+                    claim: None,
+                    required_value: None,
+                    expression: Some("claims.disabled == false".to_owned()),
+                    message: None,
+                },
+                ClaimValidationRule {
+                    claim: None,
+                    required_value: None,
+                    expression: Some("claims.role == 'admin'".to_owned()),
+                    message: None,
+                },
+                ClaimValidationRule {
+                    claim: None,
+                    required_value: None,
+                    expression: Some("claims.ban != 'yes'".to_owned()),
+                    message: None,
+                },
+            ],
+            user_validation_rules: vec![
+                UserValidationRule {
+                    expression: "!user.username.startsWith('system:')".to_owned(),
+                    message: None,
+                },
+                UserValidationRule {
+                    expression: "user.groups.exists(g, g == 'oidc:dev')".to_owned(),
+                    message: None,
+                },
+            ],
+        };
+
+        // Start with empty keys, verify failure, then update via set_keys and update_jwks.
+        let auth = OidcJwtAuthenticator::new(base_cfg.clone(), Vec::new()).unwrap();
+        assert_eq!(auth.config().issuer.url, "https://dex.example.com");
+
+        let hdr_empty_crit = r#"{"alg":"ES256","kid":"k-es256-1","crit":[]}"#;
+        let valid_pay = format!(
+            r#"{{"iss":"https://dex.example.com","sub":"u-1","tenant":"acme","disabled":false,"role":"admin","groups":["dev"],"aud":["api-a","api-b"],"exp":{},"nbf":{}}}"#,
+            now + 300,
+            now + CLOCK_SKEW_SECS
+        );
+        let tok = sign_es256_jwt(&kp, hdr_empty_crit, &valid_pay);
+        assert!(auth.verify_token(&tok, &[], &clock).is_err());
+
+        auth.set_keys(keys);
+        let verified = auth.verify_token(&tok, &["api-a"], &clock).unwrap();
+        assert_eq!(verified.identity.username, "https://dex.example.com#u-1");
+        assert_eq!(verified.matched_audiences, vec!["api-a"]);
+        assert!(auth.verify_token(&tok, &["other"], &clock).is_err());
+
+        // update_jwks restores verification after clearing keys.
+        auth.set_keys(Vec::new());
+        assert!(auth.verify_token(&tok, &[], &clock).is_err());
+        auth.update_jwks(&jwks);
+        assert!(auth.verify_token(&tok, &[], &clock).is_ok());
+
+        // Non-empty crit header rejected.
+        let tok_crit = sign_es256_jwt(
+            &kp,
+            r#"{"alg":"ES256","kid":"k-es256-1","crit":["b64"]}"#,
+            &valid_pay,
+        );
+        assert!(auth.verify_token(&tok_crit, &[], &clock).is_err());
+
+        // nbf 1 second past clock skew is rejected.
+        let nbf_future_pay = format!(
+            r#"{{"iss":"https://dex.example.com","sub":"u-1","tenant":"acme","disabled":false,"role":"admin","groups":["dev"],"aud":["api-a","api-b"],"exp":{},"nbf":{}}}"#,
+            now + 300,
+            now + CLOCK_SKEW_SECS + 1
+        );
+        assert!(
+            auth.verify_token(
+                &sign_es256_jwt(&kp, hdr_empty_crit, &nbf_future_pay),
+                &[],
+                &clock
+            )
+            .is_err()
+        );
+
+        // MatchAll rejects partial audience match and disjoint multi-audience tokens.
+        let partial_aud_pay = format!(
+            r#"{{"iss":"https://dex.example.com","sub":"u-1","tenant":"acme","disabled":false,"role":"admin","groups":["dev"],"aud":["api-a"],"exp":{}}}"#,
+            now + 300
+        );
+        assert!(
+            auth.verify_token(
+                &sign_es256_jwt(&kp, hdr_empty_crit, &partial_aud_pay),
+                &[],
+                &clock
+            )
+            .is_err()
+        );
+        let disjoint_aud_pay = format!(
+            r#"{{"iss":"https://dex.example.com","sub":"u-1","tenant":"acme","disabled":false,"role":"admin","groups":["dev"],"aud":["other-1","other-2"],"exp":{}}}"#,
+            now + 300
+        );
+        assert!(
+            auth.verify_token(
+                &sign_es256_jwt(&kp, hdr_empty_crit, &disjoint_aud_pay),
+                &[],
+                &clock
+            )
+            .is_err()
+        );
+
+        // Claim validation rule mismatches: requiredValue, == false, == 'admin', != 'yes'.
+        let bad_tenant = valid_pay.replace(r#""tenant":"acme""#, r#""tenant":"other""#);
+        assert!(
+            auth.verify_token(
+                &sign_es256_jwt(&kp, hdr_empty_crit, &bad_tenant),
+                &[],
+                &clock
+            )
+            .is_err()
+        );
+        let bad_disabled = valid_pay.replace(r#""disabled":false"#, r#""disabled":true"#);
+        assert!(
+            auth.verify_token(
+                &sign_es256_jwt(&kp, hdr_empty_crit, &bad_disabled),
+                &[],
+                &clock
+            )
+            .is_err()
+        );
+        let bad_role = valid_pay.replace(r#""role":"admin""#, r#""role":"guest""#);
+        assert!(
+            auth.verify_token(&sign_es256_jwt(&kp, hdr_empty_crit, &bad_role), &[], &clock)
+                .is_err()
+        );
+        let banned = valid_pay.replace(r#""role":"admin""#, r#""role":"admin","ban":"yes""#);
+        assert!(
+            auth.verify_token(&sign_es256_jwt(&kp, hdr_empty_crit, &banned), &[], &clock)
+                .is_err()
+        );
+        let not_banned = valid_pay.replace(r#""role":"admin""#, r#""role":"admin","ban":"no""#);
+        assert!(
+            auth.verify_token(
+                &sign_es256_jwt(&kp, hdr_empty_crit, &not_banned),
+                &[],
+                &clock
+            )
+            .is_ok()
+        );
+
+        // User validation rules reject missing required group.
+        let wrong_group = valid_pay.replace(r#""groups":["dev"]"#, r#""groups":["ops"]"#);
+        assert!(
+            auth.verify_token(
+                &sign_es256_jwt(&kp, hdr_empty_crit, &wrong_group),
+                &[],
+                &clock
+            )
+            .is_err()
+        );
+
+        // Exact 16 KiB (MAX_OIDC_JWT_BYTES) token passes; 16 KiB + 1 fails.
+        assert_eq!(MAX_OIDC_JWT_BYTES, 16_384);
+        let hdr_plain = r#"{"alg":"ES256","kid":"k-es256-1"}"#;
+        let hdr_spaced = r#"{"alg": "ES256","kid":"k-es256-1"}"#;
+        let probe_tok = sign_es256_jwt(&kp, hdr_plain, &valid_pay);
+        let pad_len = (MAX_OIDC_JWT_BYTES - probe_tok.len()) * 3 / 4;
+        let mut exact_tok = String::new();
+        'find_exact: for hdr_try in [hdr_plain, hdr_spaced] {
+            for delta in 0..=24 {
+                let p_len = pad_len.saturating_sub(16) + delta;
+                let padded_pay = valid_pay.replace(
+                    r#""role":"admin""#,
+                    &format!(r#""role":"admin","pad":"{}""#, "a".repeat(p_len)),
+                );
+                let candidate = sign_es256_jwt(&kp, hdr_try, &padded_pay);
+                if candidate.len() == MAX_OIDC_JWT_BYTES {
+                    exact_tok = candidate;
+                    break 'find_exact;
+                }
+            }
+        }
+        assert_eq!(exact_tok.len(), MAX_OIDC_JWT_BYTES);
+        assert!(auth.verify_token(&exact_tok, &[], &clock).is_ok());
+
+        let over_tok = format!("{}a", exact_tok);
+        assert_eq!(over_tok.len(), MAX_OIDC_JWT_BYTES + 1);
+        assert!(auth.verify_token(&over_tok, &[], &clock).is_err());
+
+        // Username mapping without prefix: email claim (no issuer prefix) & expression (no issuer prefix).
+        let mut email_cfg = base_cfg.clone();
+        email_cfg.claim_mappings.username = PrefixedClaimOrExpression {
+            claim: Some("email".to_owned()),
+            prefix: None,
+            expression: None,
+        };
+        email_cfg.claim_validation_rules.clear();
+        email_cfg.user_validation_rules = vec![UserValidationRule {
+            expression: "!user.username.startsWith('system:')".to_owned(),
+            message: None,
+        }];
+        let email_auth = OidcJwtAuthenticator::new(email_cfg, jwks.to_verification_keys()).unwrap();
+        let email_pay = format!(
+            r#"{{"iss":"https://dex.example.com","email":"alice@example.com","aud":["api-a","api-b"],"exp":{}}}"#,
+            now + 300
+        );
+        let email_ver = email_auth
+            .verify_token(&sign_es256_jwt(&kp, hdr_plain, &email_pay), &[], &clock)
+            .unwrap();
+        assert_eq!(email_ver.identity.username, "alice@example.com");
+
+        // User validation rule rejects system: username.
+        let sys_pay = format!(
+            r#"{{"iss":"https://dex.example.com","email":"system:evil","aud":["api-a","api-b"],"exp":{}}}"#,
+            now + 300
+        );
+        assert!(
+            email_auth
+                .verify_token(&sign_es256_jwt(&kp, hdr_plain, &sys_pay), &[], &clock)
+                .is_err()
+        );
+
+        // Expression username mapping with concatenation and claim scalar formatting.
+        let mut expr_cfg = base_cfg;
+        expr_cfg.claim_mappings.username = PrefixedClaimOrExpression {
+            claim: None,
+            prefix: None,
+            expression: Some("'usr:' + claims.sub".to_owned()),
+        };
+        expr_cfg.claim_validation_rules.clear();
+        expr_cfg.user_validation_rules.clear();
+        let expr_auth = OidcJwtAuthenticator::new(expr_cfg, jwks.to_verification_keys()).unwrap();
+        let expr_pay = format!(
+            r#"{{"iss":"https://dex.example.com","sub":42,"aud":["api-a","api-b"],"exp":{}}}"#,
+            now + 300
+        );
+        let expr_ver = expr_auth
+            .verify_token(&sign_es256_jwt(&kp, hdr_plain, &expr_pay), &[], &clock)
+            .unwrap();
+        assert_eq!(expr_ver.identity.username, "usr:42");
+
+        // Direct expression / scalar helpers.
+        let mut c = serde_json::Map::new();
+        c.insert("num".to_owned(), serde_json::json!(7));
+        c.insert("flag".to_owned(), serde_json::json!(true));
+        assert_eq!(
+            eval_claim_string(Some("num"), None, &c).as_deref(),
+            Some("7")
+        );
+        assert_eq!(
+            eval_claim_string(Some("flag"), None, &c).as_deref(),
+            Some("true")
+        );
+        assert_eq!(eval_expr_atom("'lit'", &c).as_deref(), Some("lit"));
+        assert_eq!(eval_expr_atom("\"dq\"", &c).as_deref(), Some("dq"));
+        assert_eq!(eval_expr_atom("claims.num", &c).as_deref(), Some("7"));
+        assert_eq!(eval_expr_atom("unknown", &c), None);
+        assert_eq!(strip_quotes("'a'"), Some("a"));
+        assert_eq!(strip_quotes("\"b\""), Some("b"));
+        assert_eq!(strip_quotes("plain"), None);
+
+        // OidcAuthenticatorChain::authenticators + AuthenticatorChain SA -> OIDC fallback (dot_count == 2).
+        let oidc_chain = Arc::new(OidcAuthenticatorChain::new(vec![Arc::new(auth)]));
+        assert_eq!(oidc_chain.authenticators().len(), 1);
+        let sa_key = crate::jwt::SigningKey::generate().unwrap();
+        let sa_ring = Arc::new(crate::jwt::SigningKeyRing::new(sa_key));
+        let sa_auth = Arc::new(
+            crate::jwt::ServiceAccountTokenAuthenticator::new(
+                "https://kubernetes.default.svc",
+                sa_ring,
+            )
+            .unwrap(),
+        );
+        let full_chain = crate::chain::AuthenticatorChain::new()
+            .with_service_account(sa_auth)
+            .with_oidc(oidc_chain);
+        let auth_hdr = format!("Bearer {tok}");
+        let req = crate::chain::AuthRequest {
+            authorization_header: Some(&auth_hdr),
+            ..crate::chain::AuthRequest::default()
+        };
+        let out = full_chain
+            .authenticate(&req, &crate::jwt::AllowAllBoundObjects, &clock)
+            .unwrap();
+        assert_eq!(out.method, crate::chain::AuthMethod::OidcJwt);
+        assert_eq!(out.identity.username, "https://dex.example.com#u-1");
+    }
 }
