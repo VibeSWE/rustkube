@@ -2271,13 +2271,22 @@ async fn start_ha_control_plane(
         let mut voter_cfg =
             ha_open.to_voter_config(&cfg_open.data_dir, &cfg_open.pki_dir(), cfg_open.wal);
         voter_cfg.history = cfg_open.voter_history();
+        // Re-check under the initialization lock. Both pending and consumed
+        // seeds carry existing history, even when the archive is empty.
+        let unseeded = crate::restore_gate::check_ha_seed(
+            &cfg_open.data_dir,
+            voter_cfg.cluster_id(),
+            &voter_cfg.voters(),
+            voter_cfg.node_id,
+        )?
+        .is_none();
         let (ha_store, raft_addr) = open_ha_replica_store(&voter_cfg, &stalls)?;
         let store = ServerStore::ha(ha_store, encryption);
-        Ok::<_, ServerError>((pki, store, raft_addr))
+        Ok::<_, ServerError>((pki, store, raft_addr, unseeded))
     });
-    let (pki, store, raft_addr) = tokio::select! {
+    let (pki, store, raft_addr, unseeded) = tokio::select! {
         () = shutdown.cancelled() => {
-            if let Ok(Ok((_, store, _))) = open_task.await {
+            if let Ok(Ok((_, store, _, _))) = open_task.await {
                 shutdown_store(store).await;
             }
             return Err(err_cancelled("startup cancelled during HA PKI/storage initialization"));
@@ -2306,7 +2315,7 @@ async fn start_ha_control_plane(
     //     before the crash. Per-request staleness after boot (a follower that
     //     falls behind later) is covered by the apiserver's own `read_index()`
     //     for linearizable reads and unset-RV watches.
-    if let Err(e) = admit_encryption_marker(&store, &ha_store, &mut shutdown).await {
+    if let Err(e) = admit_encryption_marker(&store, &ha_store, unseeded, &mut shutdown).await {
         shutdown_store(store).await;
         return Err(e);
     }
@@ -2753,6 +2762,7 @@ async fn prepare_pki_and_server_store(
         let _init_lock = init_lock;
         // F-043: a restored data dir is verified and opened before anything is written.
         let early = open_restored_storage_first(&cfg, &stop)?;
+        let fresh = claim_new_native_store(&cfg, early.is_some())?;
         let init = init_dirs_and_pki(&cfg).and_then(|pki| {
             let encryption = cfg.kms.as_ref().map(build_encryption_config).transpose()?;
             Ok((pki, encryption))
@@ -2762,6 +2772,15 @@ async fn prepare_pki_and_server_store(
             Some(store) => store,
             None => open_storage_blocking(&cfg)?,
         };
+        // RC16FA-05: an imported store's durable encryption marker must match
+        // this server's KMS configuration before anything is served.
+        shutdown_early_on_err(
+            crate::store::verify_single_encryption_marker(&raft, encryption.as_ref()),
+            Some(&raft),
+        )?;
+        if fresh {
+            shutdown_early_on_err(record_empty_native_baseline(&raft), Some(&raft))?;
+        }
         Ok::<_, ServerError>((pki, ServerStore::single(raft, encryption)))
     });
     tokio::select! {
@@ -2792,11 +2811,20 @@ async fn prepare_pki_and_storage(
         let _init_lock = init_lock;
         // F-043: a restored data dir is verified and opened before anything is written.
         let early = open_restored_storage_first(&cfg, &stop)?;
+        let fresh = claim_new_native_store(&cfg, early.is_some())?;
         let pki = shutdown_early_on_err(init_dirs_and_pki(&cfg), early.as_ref())?;
         let store = match early {
             Some(store) => store,
             None => open_storage_blocking(&cfg)?,
         };
+        // RC16FA-05: never serve a KMS-encrypted import without its KMS.
+        shutdown_early_on_err(
+            crate::store::verify_single_encryption_marker(&store, None),
+            Some(&store),
+        )?;
+        if fresh {
+            shutdown_early_on_err(record_empty_native_baseline(&store), Some(&store))?;
+        }
         Ok::<_, ServerError>((pki, store))
     });
 
@@ -2891,6 +2919,41 @@ fn open_restored_retrying(
         std::thread::sleep(backoff.min(deadline - now));
         backoff = (backoff * 2).min(RESTORED_LOCK_MAX_BACKOFF);
     }
+}
+
+/// Under the data-dir init lock, only a successful exclusive mkdir
+/// establishes a new native store. A retry after a crash, even with an
+/// empty directory, has no such proof. Restores are opened separately.
+fn claim_new_native_store(cfg: &ServerConfig, restored: bool) -> Result<bool, ServerError> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    if restored || cfg.storage != StorageMode::Durable {
+        return Ok(false);
+    }
+    match std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(cfg.store_dir())
+    {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(err_storage(format!("create private store directory: {e}"))),
+    }
+}
+
+/// A new native store has a known empty pre-bootstrap baseline. Never
+/// manufacture one for an old archive or a newly joined HA replica.
+fn record_empty_native_baseline(store: &RaftStore) -> Result<(), ServerError> {
+    use rk_store_api::{BatchOp, BatchTxnRequest, ExpectRev, INITIAL_REVISION};
+    let snapshot = store.mvcc().snapshot();
+    let head = snapshot.revision();
+    if head.get() != INITIAL_REVISION || !snapshot.is_empty() {
+        return Err(err_storage("new store was not empty before bootstrap"));
+    }
+    let op = BatchOp::put(crate::store::BASELINE_KEY, crate::store::EMPTY_BASELINE)
+        .with_expect(ExpectRev::Absent);
+    store
+        .batch_txn_blocking(BatchTxnRequest::new(vec![op]).with_expect_head(head))
+        .map_err(|e| err_storage(format!("commit empty native rollback baseline: {e}")))?;
+    Ok(())
 }
 
 /// The private `0700` dirs, then the PKI (loaded, or bootstrapped on first start).

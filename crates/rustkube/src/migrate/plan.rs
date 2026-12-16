@@ -36,8 +36,9 @@
 //! lease-bound keys, allocator state, server-owned `default/kubernetes`, the exact
 //! etcd health probe key, built-in resources this build does not serve, K3s
 //! bootstrap data, server-managed local `APIService`s); anything else that cannot
-//! be imported faithfully is a **reject**. A remote or user-owned `APIService` is a
-//! mandatory reject on this build (RC16FA-06-A), never a silent skip.
+//! be imported faithfully is a **reject**. A remote or user-owned `APIService`
+//! (its `spec.service`, `caBundle` and `uid`) is imported (RC16FA-06), unless it is
+//! bound to an etcd lease: then it is a mandatory reject.
 
 use std::collections::BTreeMap;
 
@@ -68,6 +69,8 @@ use rk_store_api::{INITIAL_REVISION, KvEntry, MAX_REVISION, Revision};
 use rk_wire::{DecodeOptions, FieldValidation};
 use serde_json::Value;
 
+use super::adopted_pv::{ADOPTED_PV_PREFIX, AdoptedPvRecord, is_adopted_local_path};
+use super::import_baseline::{self, BASELINE_COMPLETE_KEY, BASELINE_PREFIX};
 use super::source::{Source, SourceKv};
 
 /// `rustkube_server_single::authz::KEY_BOOTSTRAP_MARKER` (pinned by a test).
@@ -233,6 +236,16 @@ pub struct Report {
     pub bootstrap_marker: String,
     /// Server-private markers carried over verbatim from a RustKube source.
     pub preserved_markers: Vec<String>,
+    /// RC16FA-07: legacy ServiceAccount token Secrets (`<ns>/<name>`) whose
+    /// source-signed `token` was cleared for RustKube to reissue
+    /// (`--reissue-legacy-sa-tokens`; sorted).
+    pub reissued_legacy_sa_tokens: Vec<String>,
+    /// RC16FA-11: adopted local-path PVs whose adoption record this import
+    /// writes ([`super::adopted_pv`]; sorted).
+    pub adopted_pv_records: Vec<String>,
+    /// ROLLBACK-RBAC-RESIDUE: import baseline records this import writes
+    /// ([`super::import_baseline`]).
+    pub import_baseline_records: u64,
 }
 
 /// The planned keyspace.
@@ -666,7 +679,7 @@ fn check_exported_marker(
                 MarkerCheck::Refused(format!(
                     "exported RustKube volume directory {} (spec.{source_form}, node {}) does \
                      not exist as a directory on this node; import where the data lives, \
-                     drop --node-name to leave it to that node's check, or use --skip-rejects",
+                     or drop --node-name to leave it to that node's check",
                     e.path, e.node
                 ))
             }
@@ -869,6 +882,20 @@ struct Planner {
     report: Report,
     /// F-077: the node this import runs on (`--node-name`).
     local_node: Option<String>,
+    /// RC16FA-07: clear source-signed legacy ServiceAccount tokens for
+    /// reissue instead of refusing them.
+    reissue_legacy_sa_tokens: bool,
+    /// RC16FA-11: the source's own adoption records by PV name (a RustKube
+    /// source carries them; see [`super::adopted_pv`]).
+    source_adopted: BTreeMap<String, SourceKv>,
+    /// RC16FA-11: the source is a RustKube store (it has server markers or
+    /// adoption records): its adopted PVs keep the records it carries, and
+    /// none is minted from a PV it may have changed since its own import.
+    rustkube_source: bool,
+    /// ROLLBACK-RBAC-RESIDUE: the source's own import baseline records by
+    /// record key, and its complete marker (a RustKube source carries them).
+    source_baseline: BTreeMap<Vec<u8>, SourceKv>,
+    source_baseline_complete: Option<SourceKv>,
 }
 
 impl Planner {
@@ -1019,6 +1046,33 @@ impl Planner {
                             path: marker.path,
                         });
                 }
+            } else if is_adopted_local_path(&pv) {
+                self.record_adopted(&pv, &d.value, (c, m, v));
+            }
+            d
+        } else if def.id == ResourceId::Secrets {
+            let (mut sec, mut d) = decode_typed::<Secret>(&kv.value)?;
+            check_meta(&d.meta, ns, name)?;
+            // RC16FA-07-A: stored in the API server's canonical form, so no
+            // `stringData` can bring a cleared token back on read.
+            let mut rewrite = normalize_secret(&mut sec);
+            if self.reissue_legacy_sa_tokens && legacy_sa_token(&sec) {
+                if let Some(data) = sec.data.as_mut() {
+                    data.remove(LEGACY_TOKEN_KEY);
+                }
+                rewrite = true;
+                self.report
+                    .reissued_legacy_sa_tokens
+                    .push(format!("{ns}/{name}"));
+            }
+            if rewrite {
+                sec.metadata.resource_version.clear();
+                sec.stamp_type_meta();
+                let mut buf = Vec::with_capacity(d.value.len());
+                sec.encode_for_storage(&mut buf)
+                    .map_err(|e| format!("protobuf encode: {e}"))?;
+                d.value = buf;
+                d.transcoded = true;
             }
             d
         } else {
@@ -1040,6 +1094,9 @@ impl Planner {
                 });
         }
         self.note_value(d.transcoded);
+        if import_baseline::is_baselined(def.id, key) {
+            self.record_baseline(key, &d.value, (c, m, v));
+        }
         self.entries.push(entry(kv.key.clone(), d.value, c, m, v));
         self.report.builtin_objects += 1;
         let res = if def.group.is_empty() {
@@ -1049,6 +1106,55 @@ impl Planner {
         };
         self.count(res);
         Ok(())
+    }
+
+    /// RC16FA-11: writes the adoption record of the adopted local-path PV
+    /// `pv` (stored as `value` at `revs`) in this import, next to the PV. A
+    /// RustKube source's own record is carried verbatim instead (it holds the
+    /// original K3s object); a RustKube source without one leaves the PV
+    /// unrecorded, so its export refuses rather than trust a PV that may have
+    /// changed since its first import.
+    fn record_adopted(
+        &mut self,
+        pv: &PersistentVolume,
+        value: &[u8],
+        revs: (Revision, Revision, u64),
+    ) {
+        let name = &pv.metadata.name;
+        let (key, value, (c, m, v)) = if self.rustkube_source {
+            let Some(kv) = self.source_adopted.get(name) else {
+                return;
+            };
+            let revs = map_revs(kv, self.offset).unwrap_or(revs);
+            (kv.key.clone(), kv.value.clone(), revs)
+        } else {
+            let rec = AdoptedPvRecord::new(pv, value);
+            (rec.key(), rec.to_json(), revs)
+        };
+        self.entries.push(entry(key, value, c, m, v));
+        self.report.adopted_pv_records.push(name.clone());
+    }
+
+    /// ROLLBACK-RBAC-RESIDUE: writes the import baseline record of the
+    /// object stored at `key` (as `value`, at `revs`) next to it. A RustKube
+    /// source carries the record it holds (its own import's original) and
+    /// mints none: an object it created or changed since is window state.
+    fn record_baseline(&mut self, key: &str, value: &[u8], revs: (Revision, Revision, u64)) {
+        let Some(rec) = import_baseline::record_key(key) else {
+            return;
+        };
+        let e = if self.rustkube_source {
+            let Some(kv) = self.source_baseline.remove(rec.as_bytes()) else {
+                return;
+            };
+            let (c, m, v) = map_revs(&kv, self.offset).unwrap_or(revs);
+            entry(kv.key, kv.value, c, m, v)
+        } else {
+            let (c, m, v) = revs;
+            entry(rec.into_bytes(), value.to_vec(), c, m, v)
+        };
+        self.entries.push(e);
+        self.report.import_baseline_records += 1;
     }
 
     /// Records the ClusterIP / NodePort reservations of an imported Service.
@@ -1161,9 +1267,12 @@ impl Planner {
     /// exporter's narrow predicate, inbound: only an automanaged local registration
     /// whose stored name is its key's is skipped (the server re-creates it), whatever
     /// its lease. A malformed key (not UTF-8, not `apiservices/<name>`), a value that
-    /// does not decode, a name that does not match its key and any remote or
-    /// user-owned registration (its `spec.service` backend, `caBundle`) are mandatory
-    /// rejects: this build does not import them, and never drops one.
+    /// does not decode, a name that does not match its key and a name, group or
+    /// version that could never be registered (RC16FA-06-D) are mandatory rejects.
+    /// RC16FA-06: an unleased remote or user-owned registration is imported with its
+    /// uid, `spec.service` backend and `caBundle`; one bound to an etcd lease is a
+    /// mandatory reject (never imported as permanent, never dropped), and so is one
+    /// the API server's codecs refuse.
     fn api_service(&mut self, kv: &SourceKv) {
         let key = String::from_utf8_lossy(&kv.key);
         let name = core::str::from_utf8(&kv.key)
@@ -1204,18 +1313,47 @@ impl Planner {
                 &key,
                 "server-managed local APIService (automanaged; re-registered by the server)",
             );
-        } else {
+        } else if kv.lease != 0 {
             self.reject_mandatory(
                 &key,
-                "remote or user-owned APIService (spec.service backend / caBundle) is not \
-                 imported by this build: drop it from the source and re-register it on the \
-                 target after the import",
+                format!(
+                    "remote or user-owned APIService bound to etcd lease {}: a lease-bound \
+                     registration is neither imported as permanent nor dropped; re-register it \
+                     on the target after the import",
+                    kv.lease
+                ),
             );
+        } else if let Err(e) = self.builtin(kv, &key, &registry::APISERVICES) {
+            self.reject_mandatory(&key, format!("APIService: {e}"));
         }
     }
 
     fn other(&mut self, kv: &SourceKv, key: &str) {
         if let Some(def) = builtin_def(key) {
+            // RC16FA-07-A: classified as the API server would serve it
+            // (`stringData` merged over `data`).
+            let legacy = (def.id == ResourceId::Secrets)
+                .then(|| decode_typed::<Secret>(&kv.value).ok())
+                .flatten()
+                .map(|(mut sec, _)| {
+                    normalize_secret(&mut sec);
+                    sec
+                })
+                .filter(legacy_sa_token)
+                .map(|sec| sec.immutable == Some(true));
+            if let Some(immutable) = legacy {
+                // RC16FA-07: never dropped by --skip-rejects either.
+                if !self.reissue_legacy_sa_tokens {
+                    self.reject_mandatory(key, LEGACY_TOKEN_REASON);
+                    return;
+                }
+                // RC16FA-07-A: the token controller can never refill an
+                // immutable Secret, so clearing it would import an unusable one.
+                if immutable {
+                    self.reject_mandatory(key, IMMUTABLE_LEGACY_TOKEN_REASON);
+                    return;
+                }
+            }
             if let Err(e) = self.builtin(kv, key, def) {
                 self.reject(key, e);
             }
@@ -1236,6 +1374,78 @@ impl Planner {
             },
         }
     }
+}
+
+/// `type` of a legacy ServiceAccount token Secret.
+pub(super) const LEGACY_TOKEN_TYPE: &str = "kubernetes.io/service-account-token";
+/// Its `data` key holding the source-signed JWT.
+const LEGACY_TOKEN_KEY: &str = "token";
+/// RC16FA-07: why a populated legacy token Secret is refused by default.
+const LEGACY_TOKEN_REASON: &str = "legacy ServiceAccount token Secret with a populated `token`: it \
+is signed by the source cluster's ServiceAccount key, which RustKube does not trust, so every \
+consumer of these bytes would get 401 Unauthorized after cutover. Pass \
+--reissue-legacy-sa-tokens to clear the token so RustKube's token controller signs a new one \
+(then roll every consumer: re-read the Secret or restart pods using it as an env var)";
+
+/// RC16FA-07-A: why an immutable populated legacy token Secret is refused
+/// even with `--reissue-legacy-sa-tokens`.
+const IMMUTABLE_LEGACY_TOKEN_REASON: &str = "immutable legacy ServiceAccount token Secret with a \
+populated `token`: --reissue-legacy-sa-tokens cannot clear it, because RustKube's token controller \
+can never write a new token into an immutable Secret. On the source cluster, replace it with a \
+mutable Secret (delete and recreate it without `immutable: true`, or under a new name), roll every \
+consumer to the replacement, then take the snapshot again";
+
+/// RC16FA-07-A: folds `stringData` into `data` with the API server's
+/// precedence (a `stringData` key wins, as on every write and read: upstream
+/// `core/v1` conversion) and drops it. Returns whether `sec` changed.
+fn normalize_secret(sec: &mut Secret) -> bool {
+    let Some(strings) = sec.string_data.take() else {
+        return false;
+    };
+    let data = sec.data.get_or_insert_with(BTreeMap::new);
+    for (k, v) in strings {
+        data.insert(k, Some(v.into_bytes()));
+    }
+    true
+}
+
+/// A `kubernetes.io/service-account-token` Secret carrying a token.
+pub(super) fn legacy_sa_token(sec: &Secret) -> bool {
+    sec.type_ == LEGACY_TOKEN_TYPE
+        && sec
+            .data
+            .as_ref()
+            .and_then(|d| d.get(LEGACY_TOKEN_KEY))
+            .and_then(Option::as_ref)
+            .is_some_and(|t| !t.is_empty())
+}
+
+/// Why an encrypted (`k8s:enc:<provider>:v1:<key>:`) source value is a
+/// mandatory reject, naming its envelope (never its payload).
+fn encrypted_source_reason(value: &[u8]) -> String {
+    let head = value.get(..value.len().min(96)).unwrap_or_default();
+    let label: String = head
+        .split(|&b| b == b':')
+        .take(5)
+        .map(|seg| {
+            seg.iter()
+                .map(|&b| {
+                    if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' {
+                        char::from(b)
+                    } else {
+                        '?'
+                    }
+                })
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join(":");
+    format!(
+        "encrypted at rest (`{label}`): import cannot decrypt the source's envelopes and never \
+         drops them (--skip-rejects does not apply); decrypt the source first (K3s: \
+         `k3s secrets-encrypt disable`, then `k3s secrets-encrypt reencrypt`) and take a new \
+         snapshot. The target's own KMS is set with --kms-key-file / --kms-config / --kms-socket"
+    )
 }
 
 /// The first key segment when it names an upstream built-in resource or group.
@@ -1259,6 +1469,15 @@ pub fn plan(src: &Source) -> Plan {
 /// one pinned elsewhere is restored pending its node's check (F-077).
 #[must_use]
 pub fn plan_on_node(src: &Source, local_node: Option<&str>) -> Plan {
+    plan_with(src, local_node, false)
+}
+
+/// [`plan_on_node`]; with `reissue_legacy_sa_tokens` a populated legacy
+/// ServiceAccount token Secret is imported with its `token` cleared (for
+/// RustKube's token controller to reissue) instead of being a mandatory
+/// reject (RC16FA-07).
+#[must_use]
+pub fn plan_with(src: &Source, local_node: Option<&str>, reissue_legacy_sa_tokens: bool) -> Plan {
     let offset = if !src.kvs.is_empty() && src.kvs.iter().all(|kv| kv.create_rev > INITIAL_REVISION)
     {
         0
@@ -1272,6 +1491,11 @@ pub fn plan_on_node(src: &Source, local_node: Option<&str>) -> Plan {
         markers: BTreeMap::new(),
         entries: Vec::with_capacity(src.kvs.len() + 1),
         local_node: local_node.map(str::to_owned),
+        reissue_legacy_sa_tokens,
+        source_adopted: BTreeMap::new(),
+        rustkube_source: false,
+        source_baseline: BTreeMap::new(),
+        source_baseline_complete: None,
         report: Report {
             source_keys: u64::try_from(src.kvs.len()).unwrap_or(u64::MAX),
             revision_offset: offset,
@@ -1330,14 +1554,30 @@ pub fn plan_on_node(src: &Source, local_node: Option<&str>) -> Plan {
         };
         if SERVER_MARKER_KEYS.contains(&kv.key.as_slice()) {
             p.markers.insert(kv.key.clone(), kv.clone());
+        } else if let Some(name) = key.strip_prefix(ADOPTED_PV_PREFIX) {
+            p.source_adopted.insert(name.to_owned(), kv.clone());
+        } else if key == BASELINE_COMPLETE_KEY {
+            p.source_baseline_complete = Some(kv.clone());
+        } else if key.starts_with(BASELINE_PREFIX)
+            || rk_apiserver::pipeline::publication::is_record_key(key)
+        {
+            p.source_baseline.insert(kv.key.clone(), kv.clone());
         } else if let Some(reason) = static_skip(key) {
             p.skip(key, reason);
         } else if kv.lease != 0 {
             p.skip(key, "bound to an etcd lease (TTL); not migrated");
+        } else if kv.value.starts_with(super::import_kms::ENC_PREFIX) {
+            // RC16FA-05: an encrypted source value is never dropped by
+            // `--skip-rejects` (that would silently lose the object).
+            p.reject_mandatory(key, encrypted_source_reason(&kv.value));
         } else {
             rest.push((kv, key));
         }
     }
+    p.rustkube_source = !p.markers.is_empty()
+        || !p.source_adopted.is_empty()
+        || !p.source_baseline.is_empty()
+        || p.source_baseline_complete.is_some();
     for (kv, key) in rest {
         p.other(kv, key);
     }
@@ -1391,6 +1631,43 @@ fn seed_markers(p: &mut Planner, head: u64) {
     }
 }
 
+/// ROLLBACK-RBAC-RESIDUE: marks the import baseline complete. A RustKube
+/// source carries its own marker (none if it has none: its export refuses).
+fn seed_baseline_complete(p: &mut Planner, head: u64) {
+    let kv = if p.rustkube_source {
+        // Deleted objects have history but no live row. Carry the private
+        // record for the count and for replacement detection, never as an API object.
+        for (_, record) in core::mem::take(&mut p.source_baseline) {
+            let (c, m, v) = map_revs(&record, p.offset).unwrap_or((
+                Revision(head),
+                Revision(head),
+                record.version.max(1),
+            ));
+            // A RustKube reimport also carries private publisher evidence.
+            // It is not a source object and never changes the baseline count.
+            if record.key.starts_with(BASELINE_PREFIX.as_bytes()) {
+                p.report.import_baseline_records += 1;
+            }
+            p.entries.push(entry(record.key, record.value, c, m, v));
+        }
+        let Some(kv) = p.source_baseline_complete.take() else {
+            return;
+        };
+        let (c, m, v) =
+            map_revs(&kv, p.offset).unwrap_or((Revision(head), Revision(head), kv.version.max(1)));
+        entry(kv.key, kv.value, c, m, v)
+    } else {
+        entry(
+            BASELINE_COMPLETE_KEY.as_bytes().to_vec(),
+            import_baseline::complete_marker(p.report.import_baseline_records),
+            Revision(head),
+            Revision(head),
+            1,
+        )
+    };
+    p.entries.push(kv);
+}
+
 fn finish(mut p: Planner, src: &Source) -> Plan {
     let max_mod = p.entries.iter().map(|e| e.mod_rev.get()).max().unwrap_or(0);
     let head = src
@@ -1404,6 +1681,7 @@ fn finish(mut p: Planner, src: &Source) -> Plan {
         p.report.reservations += 1;
     }
     seed_markers(&mut p, head);
+    seed_baseline_complete(&mut p, head);
     p.entries.sort_by(|a, b| a.key.cmp(&b.key));
     p.entries.dedup_by(|a, b| a.key == b.key);
     p.report
@@ -1415,6 +1693,8 @@ fn finish(mut p: Planner, src: &Source) -> Plan {
         .pv_adoption_issues
         .sort_by(|a, b| a.name.cmp(&b.name));
     p.report.restored_exported_pvs.sort();
+    p.report.reissued_legacy_sa_tokens.sort();
+    p.report.adopted_pv_records.sort();
     p.report
         .exported_pvs_pending_node_verification
         .sort_by(|a, b| a.name.cmp(&b.name));

@@ -10,10 +10,13 @@
 //! labels / specs / statuses byte-for-byte and maps revisions deterministically; the
 //! writer ([`write`]) installs the result as the server's checkpoint.
 //!
-//! The import is **deterministic**: the same source always yields the byte-identical
-//! checkpoint (its SHA-256 is reported, also by `--dry-run`), so a re-import is
-//! idempotent and an etcd snapshot and a kine database holding the same history yield
-//! the same store.
+//! The plan is **deterministic**, and so is a **plaintext** import (no `--kms-*`
+//! flags): the same source always yields the byte-identical checkpoint (its SHA-256 is
+//! reported, also by `--dry-run`), so a re-import is idempotent and an etcd snapshot
+//! and a kine database holding the same history yield the same store. A KMS import
+//! seals Secrets and its canary with fresh encryption randomness (RC16FA-05), so its
+//! reported SHA-256 covers that one encoding only: a dry run or a repeat import
+//! reports a different digest (RC16FA-11-R11-03).
 //!
 //! Every write is fail-safe: the checkpoint must fit the server's own
 //! `max_checkpoint_bytes`, a non-forced import never replaces a `store/` (even one
@@ -28,6 +31,7 @@ use crate::json::{self, Obj};
 use crate::snapshot::{Parsed, Spec, parse};
 use crate::{help, usage_or_json, wants_json};
 
+pub mod adopted_pv;
 pub mod bolt;
 pub mod bundle;
 pub mod crd_v1beta1;
@@ -38,8 +42,11 @@ pub mod export_bolt;
 pub mod export_cli;
 pub mod export_convert;
 pub mod export_manifest;
+mod export_rbac;
 pub mod export_secrets;
 pub mod hpa;
+pub mod import_baseline;
+pub mod import_kms;
 pub mod plan;
 pub mod source;
 pub mod sqlite;
@@ -65,8 +72,9 @@ usage: rustkube migrate import-snapshot <SOURCE> [--data-dir DIR] [flags]
   validated (built-ins with the API server's storage codecs, custom resources against
   their CRD's structural schema). uids, labels, specs and statuses are preserved;
   revisions keep their order (resourceVersion = 1000000000000 + source revision).
-  Events, lease-bound keys, allocator state, server-owned default/kubernetes and
-  unserved built-in resources are skipped (listed); DRA (resource.k8s.io) objects
+  Events, lease-bound keys, allocator state, server-owned default/kubernetes,
+  server-managed local APIServices and unserved built-in resources are skipped
+  (listed; unleased remote APIServices are imported); DRA (resource.k8s.io) objects
   are not yet supported by import and fail closed as mandatory rejects (exit 6).
 
       --data-dir DIR            target data dir: absent or empty unless --force
@@ -84,7 +92,9 @@ usage: rustkube migrate import-snapshot <SOURCE> [--data-dir DIR] [flags]
                                 inspect and remove them); never replaces a store or any
                                 other content (move DIR aside or pass a fresh
                                 --data-dir); refused while busy
-      --skip-rejects            import even when some keys are rejected (default: refuse)
+      --skip-rejects            import even when some keys are rejected (default: refuse);
+                                never overrides mandatory rejects or PersistentVolume
+                                adoption failures
       --node-name NODE          the node this import runs on: an exported RustKube volume
                                 (rustkube.io/exported-local-pv) pinned to NODE must exist
                                 here as a directory; one pinned to another node (every
@@ -96,6 +106,24 @@ usage: rustkube migrate import-snapshot <SOURCE> [--data-dir DIR] [flags]
                                 external (an enforcing CNI such as Cilium or Calico) |
                                 off; `off` with NetworkPolicies in the source is
                                 refused (4)
+      --kms-key-file PATH       the target server's Secrets KMS, exactly as it will be
+      --kms-config PATH         started (also --kms-provider-name, --kms-key-id): every
+      --kms-socket PATH         imported Secret is stored KMS-encrypted (verified by a
+                                byte-exact decrypt) and the cluster encryption marker is
+                                bound to that key; without them Secrets are stored in
+                                plaintext and a server started with --kms-* refuses the
+                                data dir. Encrypted source values (k8s:enc:) are always
+                                refused: decrypt the source first. Downgrading the
+                                imported data dir to an older RustKube release: start
+                                it with an identical KMS provider, key(s) and mode,
+                                verify Secret reads before cutover, and take a backup
+                                (ctl snapshot save) first
+      --reissue-legacy-sa-tokens
+                                import populated legacy ServiceAccount token Secrets
+                                with their token cleared, so RustKube signs new ones
+                                (consumers must re-read them); without it they are
+                                refused (6): the source-signed tokens cannot
+                                authenticate against RustKube
       --unsafe-allow-volatile   permit a tmpfs data dir (tests only)
   -o, --output text|json        output format (default text)
 
@@ -121,6 +149,13 @@ const IMPORT: Spec = &[
     ("--node-name", &[], true),
     ("--unsafe-allow-volatile", &[], false),
     (FLAG_NETWORK_POLICY, &[], true),
+    // RC16FA-05: the target server's KMS flags (see [`import_kms`]).
+    ("--kms-key-file", &[], true),
+    ("--kms-config", &[], true),
+    ("--kms-socket", &[], true),
+    ("--kms-provider-name", &[], true),
+    ("--kms-key-id", &[], true),
+    ("--reissue-legacy-sa-tokens", &[], false),
 ];
 
 /// `--network-policy native|external|off`: who will enforce the source's
@@ -269,6 +304,8 @@ pub struct Outcome {
     pub encoded: write::Encoded,
     /// `None` for a dry run.
     pub written: Option<write::Written>,
+    /// RC16FA-05: how the checkpoint stores Secrets.
+    pub sealed: import_kms::Sealed,
 }
 
 /// Import options.
@@ -293,6 +330,12 @@ pub struct Options {
     pub node_name: Option<String>,
     /// Who enforces the imported NetworkPolicies (cutover preflight).
     pub network_policy: NetworkPolicyTarget,
+    /// RC16FA-05: the target server's Secrets KMS configuration; imported
+    /// Secrets are sealed with it (see [`import_kms`]).
+    pub kms: Option<rustkube_server_single::store::KmsConfig>,
+    /// RC16FA-07: clear source-signed legacy ServiceAccount tokens for
+    /// RustKube to reissue (`--reissue-legacy-sa-tokens`).
+    pub reissue_legacy_sa_tokens: bool,
 }
 
 /// Imported NetworkPolicy objects in a report.
@@ -315,7 +358,16 @@ pub fn import(
     opts: &Options,
 ) -> Result<Outcome, (Error, Option<Box<Outcome>>)> {
     let src = source::read(source_path, opts.format).map_err(|e| (e, None))?;
-    let plan = plan::plan_on_node(&src, opts.node_name.as_deref());
+    let mut plan = plan::plan_with(
+        &src,
+        opts.node_name.as_deref(),
+        opts.reissue_legacy_sa_tokens,
+    );
+    // RC16FA-05: Secrets are sealed with the target's KMS (and the durable
+    // encryption marker bound) before the checkpoint is encoded. Sealing is
+    // randomized, so a KMS checkpoint digest covers this one encoding only.
+    let enc = import_kms::build(opts.kms.as_ref()).map_err(|e| (e, None))?;
+    let sealed = import_kms::seal(&mut plan, enc.as_ref()).map_err(|e| (e, None))?;
     let encoded = write::encode(&plan).map_err(|e| (e, None))?;
     let mut outcome = Outcome {
         format: src.format,
@@ -323,6 +375,7 @@ pub fn import(
         plan,
         encoded,
         written: None,
+        sealed,
     };
     let mandatory = outcome
         .plan
@@ -350,13 +403,19 @@ pub fn import(
         );
         return Err((e, Some(Box::new(outcome))));
     }
-    if !outcome.plan.report.pv_adoption_issues.is_empty() && (opts.precheck || !opts.skip_rejects) {
+    // RC16FA-10: never overridable. A PV that failed the guard (a
+    // non-local-path hostPath, a Delete reclaim, a missing or unverifiable
+    // exported directory) would be served as stored: a `DirectoryOrCreate`
+    // source missing on its node becomes an empty directory under a bound
+    // workload. `--skip-rejects` does not apply.
+    if !outcome.plan.report.pv_adoption_issues.is_empty() {
         let n = outcome.plan.report.pv_adoption_issues.len();
         let e = Error::new(
             ErrorKind::Rejected,
             format!(
                 "{n} PersistentVolume(s) failed local-path adoption precheck (must be Retain and \
-                 adoptable before cutover); nothing was written"
+                 adoptable before cutover; --skip-rejects cannot override this: fix or remove \
+                 them in the source); nothing was written"
             ),
         );
         return Err((e, Some(Box::new(outcome))));
@@ -475,6 +534,8 @@ fn options(p: &Parsed) -> Result<(Options, PathBuf), String> {
             .map(NetworkPolicyTarget::parse)
             .transpose()?
             .unwrap_or_default(),
+        kms: import_kms::kms_config(p)?,
+        reissue_legacy_sa_tokens: p.has("--reissue-legacy-sa-tokens"),
     };
     Ok((opts, data_dir))
 }
@@ -624,6 +685,8 @@ fn outcome_json(file: &Path, data_dir: &Path, o: &Outcome, failed: Option<&Error
             u64::try_from(o.encoded.bytes.len()).unwrap_or(u64::MAX),
         )
         .str("bootstrap_marker", &r.bootstrap_marker)
+        .str("secrets_encryption", o.sealed.mode())
+        .num("secrets_encrypted", o.sealed.secrets)
         .raw(
             "preserved_markers",
             &json::array(r.preserved_markers.iter().map(|c| json::string(c))),
@@ -668,6 +731,18 @@ fn outcome_json(file: &Path, data_dir: &Path, o: &Outcome, failed: Option<&Error
         .raw(
             "restored_exported_pvs",
             &json::array(r.restored_exported_pvs.iter().map(|n| json::string(n))),
+        )
+        .raw(
+            "adopted_pv_records",
+            &json::array(r.adopted_pv_records.iter().map(|n| json::string(n))),
+        )
+        .int(
+            "import_baseline_records",
+            i64::try_from(r.import_baseline_records).unwrap_or(i64::MAX),
+        )
+        .raw(
+            "reissued_legacy_sa_tokens",
+            &json::array(r.reissued_legacy_sa_tokens.iter().map(|n| json::string(n))),
         )
         .raw(
             "exported_pvs_pending_node_verification",
@@ -824,6 +899,7 @@ fn print_outcome(
         rk_raft_store_snapshot::hex(&o.encoded.sha256),
         o.encoded.bytes.len()
     )?;
+    write_secrets(out, o)?;
     if let Some(w) = o.written.as_ref() {
         write_kept(out, w)?;
     }
@@ -865,6 +941,25 @@ fn print_outcome(
                 pv.name, pv.storage_class, pv.reclaim_policy, pv.source_form, pv.path, pv.reason
             )?;
         }
+    }
+    Ok(())
+}
+
+/// How this import stored Secrets (RC16FA-05) and which legacy token Secrets
+/// it cleared for reissue (RC16FA-07).
+fn write_secrets(out: &mut dyn Write, o: &Outcome) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "  secrets at rest: {} ({} encrypted by this import)",
+        o.sealed.mode(),
+        o.sealed.secrets
+    )?;
+    for t in &o.plan.report.reissued_legacy_sa_tokens {
+        writeln!(
+            out,
+            "  legacy ServiceAccount token Secret {t}: source token cleared; RustKube reissues it \
+             (roll its consumers)"
+        )?;
     }
     Ok(())
 }
