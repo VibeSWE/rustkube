@@ -389,6 +389,17 @@ pub struct ActualPodMount {
     pub(crate) undispatched: bool,
 }
 
+/// Directory cleanup after a first stage that made no driver call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StageLayout {
+    Clean,
+    /// Setup failed before recording any intent. Sweep on actor exit.
+    Sweep,
+    /// A cancelled stage left a directory. It must remain in use until
+    /// the actor has verified absence of a mount and removed the layout.
+    Retry,
+}
+
 /// An actual volume.
 #[derive(Clone, Debug)]
 pub struct ActualVolume {
@@ -449,9 +460,8 @@ pub struct ActualVolume {
     /// staging (uncertain), reported until it is unstaged behind the
     /// synced desired state, as upstream treats an uncertain device mount.
     pub(crate) stage_dispatched: bool,
-    /// A first stage rolled back before any dispatch may have left its
-    /// empty directories: removed (only if empty) when the actor exits.
-    pub(crate) intent_leftover: bool,
+    /// Cleanup owed for an undispatched stage.
+    pub(crate) stage_layout: StageLayout,
     /// The PV the stage was verified for (staged through, or found in its
     /// record; empty when unknown): kept for teardown and for recreating
     /// an absent record (rc17 audit2 r9 R9-4, RC16FC-05-D-identity).
@@ -518,7 +528,7 @@ impl ActualVolume {
             stage_root: None,
             unrecorded: None,
             stage_dispatched: false,
-            intent_leftover: false,
+            stage_layout: StageLayout::Clean,
             stage_pv: String::new(),
             stage_pv_uid: String::new(),
             stage_pv_uid_durable: false,

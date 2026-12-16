@@ -79,34 +79,47 @@ pub(crate) fn cleanup_dir(
 /// Proof that this attempt created the intent at an empty location.
 /// An existing record can describe an ambiguous earlier driver call, even
 /// when it is still pending and its fields match the requested publication.
-pub(crate) struct NewIntent(Box<VolData>);
+pub(crate) struct NewIntent {
+    record: Box<VolData>,
+    file: File,
+}
 
 impl NewIntent {
-    fn new(mut journal: VolData) -> Self {
+    fn new(mut journal: VolData, file: File) -> Self {
         journal.format = crate::journal::RECORD_FORMAT;
-        Self(Box::new(journal))
+        Self {
+            record: Box::new(journal),
+            file,
+        }
     }
 
     /// Called on the blocking pool with the volume actor still exclusive.
     /// Keep replaced journals and unexpected layouts for reconciliation.
     pub(crate) fn discard(self, dir: &Path, leaf: &str) -> Result<bool> {
-        use crate::paths::{VOL_DATA_FILE, VOL_DATA_TMP_FILE};
-        if is_symlink(dir)
-            || !has_only_manager_layout(dir, &[leaf], &[VOL_DATA_FILE, VOL_DATA_TMP_FILE])?
-        {
+        use crate::paths::VOL_DATA_FILE;
+        use std::os::unix::fs::MetadataExt;
+        // A temporary journal may belong to another writer. Do not
+        // remove either file, even if the live journal is unchanged.
+        if is_symlink(dir) || !has_only_manager_layout(dir, &[leaf], &[VOL_DATA_FILE])? {
             return Ok(false);
         }
         let Some(current) = VolData::load(dir)? else {
             return Ok(true);
         };
-        if current != *self.0
+        if current != *self.record
             || current.state != JournalState::Pending
             || current.completed_once()
             || current.mount_required()
         {
             return Ok(false);
         }
-        std::fs::remove_file(dir.join(VOL_DATA_FILE))?;
+        let original = self.file.metadata()?;
+        let path = dir.join(VOL_DATA_FILE);
+        let now = std::fs::symlink_metadata(&path)?;
+        if !now.is_file() || (now.dev(), now.ino()) != (original.dev(), original.ino()) {
+            return Ok(false);
+        }
+        std::fs::remove_file(path)?;
         Ok(true)
     }
 }
@@ -203,14 +216,17 @@ pub(crate) fn prepare_stage(
             Some(j)
         }
     };
-    if let Some(j) = &update {
-        j.write_renamed(&dir)?;
+    let created = if let Some(j) = update {
+        let file = j.write_renamed_file(&dir)?;
         // The previous intent is no longer the comparison point, even
         // when the mandatory ancestor sync or the driver fails next.
         replaced();
-    }
+        first.then(|| NewIntent::new(j, file))
+    } else {
+        None
+    };
     dirs.sync_chain(&dir, paths.root())?;
-    Ok(update.filter(|_| first).map(NewIntent::new))
+    Ok(created)
 }
 
 /// Whether `path` itself is a symlink (never followed).
@@ -382,10 +398,11 @@ pub(crate) fn prepare_publish(
         journal.ever_completed = true;
         journal.ownership_owed = false;
     }
-    journal.store_durable(&dir, paths.root(), dirs)?;
+    let file = journal.write_renamed_file(&dir)?;
+    dirs.sync_chain(&dir, paths.root())?;
     Ok((
         journal.ever_completed,
-        first.then(|| NewIntent::new(journal)),
+        first.then(|| NewIntent::new(journal, file)),
     ))
 }
 

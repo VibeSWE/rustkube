@@ -267,6 +267,13 @@ impl VolData {
     /// Writes + `fsync`s `vol_data.json.tmp` and renames it over the
     /// journal; the directory `fsync` is the caller's.
     pub(crate) fn write_renamed(&self, dir: &Path) -> Result<()> {
+        self.write_renamed_file(dir).map(drop)
+    }
+
+    /// Retain a handle to the exact inode renamed into place. An operation
+    /// cancelled during the following directory sync must distinguish a
+    /// replacement even when both records serialize to identical bytes.
+    pub(crate) fn write_renamed_file(&self, dir: &Path) -> Result<std::fs::File> {
         let stamped = Self {
             format: RECORD_FORMAT,
             ..self.clone()
@@ -274,13 +281,11 @@ impl VolData {
         let bytes = serde_json::to_vec(&stamped)
             .map_err(|e| crate::error::Error::new(crate::error::ErrorKind::Io, e.to_string()))?;
         let tmp = dir.join(VOL_DATA_TMP_FILE);
-        {
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
-        }
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
         std::fs::rename(&tmp, dir.join(VOL_DATA_FILE))?;
-        Ok(())
+        Ok(f)
     }
 
     /// [`Self::store`] plus a durable directory chain: `dir` itself and

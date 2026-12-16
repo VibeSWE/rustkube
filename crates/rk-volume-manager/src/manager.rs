@@ -95,7 +95,7 @@ use crate::paths::{CSI_MOUNT_DIR, KubeletPaths, VOL_DATA_TMP_FILE};
 use crate::reconstruct::{ReconstructionReport, Rescan, reconstruct, rescan_pod_tree};
 use crate::state::{
     ActualPodMount, ActualStateOfWorld, ActualVolume, CsiIdentity, DesiredMount,
-    DesiredStateOfWorld, DesiredVolume, GlobalMountState, PodMountState, VolumeStatus,
+    DesiredStateOfWorld, DesiredVolume, GlobalMountState, PodMountState, StageLayout, VolumeStatus,
 };
 use crate::types::{
     CsiVolumeSpec, FsGroupPolicy, MountState, NodeExpansion, PodUid, PodVolumes, RuntimeUse,
@@ -663,6 +663,18 @@ fn ends_turn(op: &Op) -> bool {
     )
 }
 
+/// What remains to be reconciled after withdrawing a queued operation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CancelledIntent {
+    /// No earlier intent, and nothing left to remove.
+    Absent,
+    /// The just-created journal is gone. Cleanup must retry without an RPC.
+    Layout,
+    /// An earlier operation, replacement, mount or uncertain read still
+    /// requires the normal identity-checked teardown.
+    Retained,
+}
+
 enum Outcome {
     Done,
     Caps(NodeCapabilities),
@@ -678,9 +690,7 @@ enum Outcome {
     /// spec, or hold-then-release superseded the planned operation
     /// (REFRESH-MGR-19FC-01).
     Cancelled {
-        /// Whether a brand-new undispatched journal was absent or cleanly
-        /// rolled back without touching any prior publication or stage.
-        rolled_back: bool,
+        intent: CancelledIntent,
         /// Whether `stage_pv` was already populated before `begin()` (never
         /// clear an earlier PV identity on rollback).
         stage_had_pv: bool,
@@ -1386,14 +1396,26 @@ fn complete_stage_identity(
 fn complete_cancelled(
     v: &mut ActualVolume,
     op: &Op,
-    rolled_back: bool,
+    intent: CancelledIntent,
     stage_had_pv: bool,
     publish_prev_state: Option<PodMountState>,
 ) {
     match op {
-        Op::Stage { verify: false, .. } if rolled_back && !v.stage_dispatched => {
-            v.global = GlobalMountState::NotStaged;
-            v.intent_leftover = true;
+        Op::Stage { verify: false, .. } => {
+            if intent == CancelledIntent::Retained || v.stage_dispatched {
+                // The global journal itself creates an obligation, even
+                // if this particular attempt made no driver call. A later
+                // pre-dispatch failure must not erase that evidence.
+                v.stage_dispatched = true;
+                v.stage_layout = StageLayout::Clean;
+                return;
+            }
+            if intent == CancelledIntent::Layout {
+                v.stage_layout = StageLayout::Retry;
+            } else {
+                v.global = GlobalMountState::NotStaged;
+                v.stage_layout = StageLayout::Clean;
+            }
             if !stage_had_pv && !v.has_publications() {
                 v.stage_pv.clear();
                 v.stage_pv_uid.clear();
@@ -1401,7 +1423,7 @@ fn complete_cancelled(
             }
         }
         Op::Publish { pod, .. } => {
-            if rolled_back
+            if intent == CancelledIntent::Absent
                 && v.pods.get(pod).is_some_and(|m| {
                     !m.reconstructed
                         && !m.completed_once
@@ -1413,6 +1435,10 @@ fn complete_cancelled(
                 v.pods.remove(pod);
             } else if let Some(m) = v.pods.get_mut(pod) {
                 m.refreshing = false;
+                // A retained journal may precede this attempt. It must
+                // pass normal identity checks before the driver is called.
+                // Only the layout left without a journal is filesystem-only.
+                m.undispatched = intent == CancelledIntent::Layout;
                 if !m.lost
                     && m.state == PodMountState::Publishing
                     && publish_prev_state == Some(PodMountState::Published)
@@ -1428,12 +1454,12 @@ fn complete_cancelled(
 /// Applies an outcome to its volume's actual state.
 fn complete_volume(v: &mut ActualVolume, op: &Op, result: &Result<Outcome>, holds_empty: bool) {
     if let Ok(Outcome::Cancelled {
-        rolled_back,
+        intent,
         stage_had_pv,
         publish_prev_state,
     }) = result
     {
-        complete_cancelled(v, op, *rolled_back, *stage_had_pv, *publish_prev_state);
+        complete_cancelled(v, op, *intent, *stage_had_pv, *publish_prev_state);
         return;
     }
     match (op, result) {
@@ -1444,7 +1470,7 @@ fn complete_volume(v: &mut ActualVolume, op: &Op, result: &Result<Outcome>, hold
             v.global = GlobalMountState::Staged;
             v.stage_verify = false;
             v.stage_dispatched = true;
-            v.intent_leftover = false;
+            v.stage_layout = StageLayout::Clean;
             if let Outcome::Staged(mounted, root, uid_durable) = outcome {
                 complete_stage_identity(v, spec, was_reconstructed_stage, *uid_durable);
                 // A completed stage of another root than the rejected one.
@@ -1463,8 +1489,10 @@ fn complete_volume(v: &mut ActualVolume, op: &Op, result: &Result<Outcome>, hold
         // (uncertain), reported until it is unstaged.
         (Op::Stage { verify: false, .. }, Err(e)) => {
             if e.is_pre_dispatch() && !v.stage_dispatched {
-                v.global = GlobalMountState::NotStaged;
-                v.intent_leftover = true;
+                if v.stage_layout != StageLayout::Retry {
+                    v.global = GlobalMountState::NotStaged;
+                    v.stage_layout = StageLayout::Sweep;
+                }
                 if v.reconstructed {
                     v.stage_pv.clear();
                     v.stage_pv_uid.clear();
@@ -1472,6 +1500,7 @@ fn complete_volume(v: &mut ActualVolume, op: &Op, result: &Result<Outcome>, hold
                 }
             } else {
                 v.stage_dispatched = true;
+                v.stage_layout = StageLayout::Clean;
             }
         }
         // A teardown superseded by a newer desire before its intent was
@@ -1585,6 +1614,7 @@ fn reset_stage_state(v: &mut ActualVolume) {
     v.stage_root = None;
     v.unrecorded = None;
     v.stage_dispatched = false;
+    v.stage_layout = StageLayout::Clean;
     v.mount_proven = false;
     v.stage_pv.clear();
     v.stage_pv_uid.clear();
@@ -2011,7 +2041,10 @@ async fn run_actor<B: VolumeBackend>(
                     if let Some((driver, handle)) = st
                         .asw
                         .volume(&key)
-                        .filter(|v| v.intent_leftover && v.global == GlobalMountState::NotStaged)
+                        .filter(|v| {
+                            v.stage_layout == StageLayout::Sweep
+                                && v.global == GlobalMountState::NotStaged
+                        })
                         .and_then(|v| v.csi.as_ref())
                         .map(|c| (c.driver.clone(), c.volume_handle.clone()))
                     {
@@ -3477,36 +3510,68 @@ fn stage_dispatch_still_current(
     current_mount_group == planned_mount_group
 }
 
-/// Rolls back a brand-new undispatched `Pending` stage journal on pre-dispatch
-/// cancellation so no phantom `Staging` state or stale journal remains
-/// (REFRESH-MGR-19FC-01). Never touches a prior dispatched or mounted stage.
-async fn rollback_cancelled_stage<B: VolumeBackend>(
+/// Before preparation, a first attempt owns nothing. Prove the directory
+/// absent outside the state lock before forgetting it. Any existing entry
+/// must be reconciled by the volume actor.
+async fn before_prepare_cancel(dir: &Path, first: bool) -> CancelledIntent {
+    if !first {
+        return CancelledIntent::Retained;
+    }
+    let dir = dir.to_path_buf();
+    blocking(move || match std::fs::symlink_metadata(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(CancelledIntent::Absent),
+        Ok(meta)
+            if meta.is_dir()
+                && matches!(
+                    std::fs::symlink_metadata(dir.join(crate::paths::VOL_DATA_FILE)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                ) =>
+        {
+            Ok(CancelledIntent::Layout)
+        }
+        _ => Ok(CancelledIntent::Retained),
+    })
+    .await
+    .unwrap_or(CancelledIntent::Retained)
+}
+
+fn cleanup_unlinked(dir: &Path, leaf: &str) -> CancelledIntent {
+    if remove_empty_layout(dir, leaf, false).is_ok() {
+        CancelledIntent::Absent
+    } else {
+        CancelledIntent::Layout
+    }
+}
+
+/// Only this attempt's pending journal can be rolled back. Retain the
+/// actor's cleanup obligation if removing even the empty layout failed.
+async fn cancel_prepared<B: VolumeBackend>(
     shared: &Arc<Shared<B>>,
-    spec: &CsiVolumeSpec,
     dir: &Path,
-    staging: &Path,
+    leaf: &'static str,
     created: Option<fsops::NewIntent>,
-) -> bool {
+) -> CancelledIntent {
     let Some(intent) = created else {
-        return false;
+        return CancelledIntent::Retained;
     };
     let s = Arc::clone(shared);
     let dir = dir.to_path_buf();
-    let staging = staging.to_path_buf();
-    let driver = spec.driver.clone();
-    let handle = spec.volume_handle.clone();
-    blocking(move || -> Result<bool> {
-        if s.snapshot_mounts()?.is_mount_point(&staging) {
-            return Ok(false);
+    blocking(move || {
+        if !s.snapshot_mounts()?.mounts_under(&dir).is_empty() || !intent.discard(&dir, leaf)? {
+            return Ok(CancelledIntent::Retained);
         }
-        if !intent.discard(&dir, crate::paths::CSI_GLOBAL_MOUNT_DIR)? {
-            return Ok(false);
-        }
-        rollback_empty_stage_dir(&s, None, &dir, &driver, &handle);
-        Ok(true)
+        Ok(cleanup_unlinked(&dir, leaf))
     })
     .await
-    .unwrap_or(false)
+    .unwrap_or(CancelledIntent::Retained)
+}
+
+fn cancelled_stage(intent: CancelledIntent, guard: &BeginGuard) -> Outcome {
+    Outcome::Cancelled {
+        intent,
+        stage_had_pv: guard.stage_had_pv,
+        publish_prev_state: None,
+    }
 }
 
 async fn stage<B: VolumeBackend>(
@@ -3529,30 +3594,31 @@ async fn stage<B: VolumeBackend>(
     // volume is staged only once a node status update reporting it in use
     // succeeded. Its `VolumeAttachment` was re-checked attached by the
     // backend's refresh right before this (the spec's publish context).
-    let (proven, rejected, absent_reconstructed) = {
+    let current = {
         let mut st = shared.lock();
-        if !stage_dispatch_still_current(&st, key, planned_spec, mount_group, guard) {
-            return Ok(Outcome::Cancelled {
-                rolled_back: !verify && !guard.stage_was_dispatched,
-                stage_had_pv: guard.stage_had_pv,
-                publish_prev_state: None,
-            });
-        }
-        if let Some(v) = st.asw.volume_mut(key) {
-            if spec.attachable.is_some() {
-                v.attachable = spec.attachable;
+        if stage_dispatch_still_current(&st, key, planned_spec, mount_group, guard) {
+            if let Some(v) = st.asw.volume_mut(key) {
+                if spec.attachable.is_some() {
+                    v.attachable = spec.attachable;
+                }
             }
+            if spec.attachable == Some(true) && !st.reported.contains(key) {
+                return Err(not_reported(key).before_dispatch());
+            }
+            Some(st.asw.volume(key).map_or((false, None, false), |v| {
+                (
+                    v.mount_proven,
+                    v.foreign_root,
+                    v.reconstructed && !v.stage_dispatched,
+                )
+            }))
+        } else {
+            None
         }
-        if spec.attachable == Some(true) && !st.reported.contains(key) {
-            return Err(not_reported(key).before_dispatch());
-        }
-        st.asw.volume(key).map_or((false, None, false), |v| {
-            (
-                v.mount_proven,
-                v.foreign_root,
-                v.reconstructed && !v.stage_dispatched,
-            )
-        })
+    };
+    let Some((proven, rejected, absent_reconstructed)) = current else {
+        let intent = before_prepare_cancel(&dir, !verify && !guard.stage_was_dispatched).await;
+        return Ok(cancelled_stage(intent, guard));
     };
     let created = prepare_stage_record(shared, spec, &dir, proven).await?;
     let req = NodeStageVolumeRequest {
@@ -3571,15 +3637,12 @@ async fn stage<B: VolumeBackend>(
         stage_dispatch_still_current(&st, key, planned_spec, mount_group, guard)
     };
     if !current {
-        let rolled_back = !verify
-            && !proven
-            && !guard.stage_was_dispatched
-            && rollback_cancelled_stage(shared, spec, &dir, &staging, created).await;
-        return Ok(Outcome::Cancelled {
-            rolled_back,
-            stage_had_pv: guard.stage_had_pv,
-            publish_prev_state: None,
-        });
+        let intent = if verify || proven || guard.stage_was_dispatched {
+            CancelledIntent::Retained
+        } else {
+            cancel_prepared(shared, &dir, crate::paths::CSI_GLOBAL_MOUNT_DIR, created).await
+        };
+        return Ok(cancelled_stage(intent, guard));
     }
     shared
         .backend
@@ -5048,7 +5111,17 @@ async fn unstage<B: VolumeBackend>(shared: &Arc<Shared<B>>, csi: &CsiIdentity) -
     // a durable teardown intent in a record of this very volume. A lost
     // stage whose record is absent is cleaned up only, with no RPC.
     let dir = shared.paths.csi_global_dir(&csi.driver, &csi.volume_handle);
-    if !settle_record(shared, &key, csi, &pv, &pv_uid, true).await? {
+    // A cancelled first stage never had a verified root. Only a
+    // positively identified, undispatched layout can skip the ordinary
+    // stage observation. A journal or mount appearing here blocks removal.
+    let layout_only = shared.lock().asw.volume(&key).is_some_and(|v| {
+        v.stage_layout == StageLayout::Retry
+            && !v.stage_dispatched
+            && v.stage_root.is_none()
+            && !v.mount_proven
+            && v.foreign_root.is_none()
+    });
+    if layout_only || !settle_record(shared, &key, csi, &pv, &pv_uid, true).await? {
         let s = Arc::clone(shared);
         let csi = csi.clone();
         blocking(move || {
@@ -5056,6 +5129,9 @@ async fn unstage<B: VolumeBackend>(shared: &Arc<Shared<B>>, csi: &CsiIdentity) -
             let dir = s.paths.csi_global_dir(&csi.driver, &csi.volume_handle);
             if !mounts.mounts_under(&dir).is_empty() {
                 return Err(record_held(&dir, "mount appeared during cleanup"));
+            }
+            if VolData::load(&dir)?.is_some() {
+                return Err(record_held(&dir, "journal appeared during cleanup"));
             }
             remove_empty_layout(&dir, crate::paths::CSI_GLOBAL_MOUNT_DIR, false)
         })
@@ -5463,38 +5539,9 @@ fn publish_dispatch_still_current(
         && st.target_epoch_of(pod, &current.spec_name) == guard.publish_epoch
 }
 
-/// Rolls back a brand-new undispatched `Pending` pod journal on pre-dispatch
-/// cancellation without ever touching a prior publication or mounted target
-/// (REFRESH-MGR-19FC-01).
-async fn rollback_cancelled_publish<B: VolumeBackend>(
-    shared: &Arc<Shared<B>>,
-    dir: &Path,
-    target: &Path,
-    created: Option<fsops::NewIntent>,
-) -> bool {
-    let Some(intent) = created else {
-        return false;
-    };
-    let s = Arc::clone(shared);
-    let dir = dir.to_path_buf();
-    let target = target.to_path_buf();
-    blocking(move || -> Result<bool> {
-        if s.snapshot_mounts()?.is_mount_point(&target) || fsops::is_symlink(&target) {
-            return Ok(false);
-        }
-        if !intent.discard(&dir, CSI_MOUNT_DIR)? {
-            return Ok(false);
-        }
-        drop(remove_empty_layout(&dir, CSI_MOUNT_DIR, true));
-        Ok(true)
-    })
-    .await
-    .unwrap_or(false)
-}
-
-fn cancelled_publish(rolled_back: bool, guard: &BeginGuard) -> Outcome {
+fn cancelled_publish(intent: CancelledIntent, guard: &BeginGuard) -> Outcome {
     Outcome::Cancelled {
-        rolled_back,
+        intent,
         stage_had_pv: false,
         publish_prev_state: guard.publish_prev_state,
     }
@@ -5534,10 +5581,8 @@ async fn publish_csi<B: VolumeBackend>(
     // Avoid writing a new journal if the target was already held, removed, or
     // superseded during `settle_live` / `check_stage_record`.
     if !publish_dispatch_still_current(&shared.lock(), key, pod, mount, guard) {
-        return Ok(cancelled_publish(
-            !live && guard.publish_was_undispatched,
-            guard,
-        ));
+        let intent = before_prepare_cancel(&dir, !live && guard.publish_was_undispatched).await;
+        return Ok(cancelled_publish(intent, guard));
     }
     let fresh = pending_journal(
         &shared.config.node_name,
@@ -5594,9 +5639,12 @@ async fn publish_csi<B: VolumeBackend>(
     // synchronously immediately before dispatch, with zero intervening `.await`.
     let current = publish_dispatch_still_current(&shared.lock(), key, pod, mount, guard);
     if !current {
-        let rolled_back = guard.publish_was_undispatched
-            && rollback_cancelled_publish(shared, &dir, &target, created).await;
-        return Ok(cancelled_publish(rolled_back, guard));
+        let intent = if guard.publish_was_undispatched {
+            cancel_prepared(shared, &dir, CSI_MOUNT_DIR, created).await
+        } else {
+            CancelledIntent::Retained
+        };
+        return Ok(cancelled_publish(intent, guard));
     }
     shared
         .backend
@@ -9446,6 +9494,7 @@ mod recovery_tests {
 
     #[derive(Clone, Default)]
     struct StageRecordBackend {
+        teardown_calls: Arc<std::sync::atomic::AtomicUsize>,
         staged: Arc<Mutex<Vec<Option<String>>>>,
         reject_lookup: Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
     }
@@ -9489,6 +9538,8 @@ mod recovery_tests {
             _: &str,
             _: NodeUnstageVolumeRequest,
         ) -> std::result::Result<(), rk_csi_node::Status> {
+            self.teardown_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(())
         }
         async fn node_publish_volume(
@@ -9504,6 +9555,8 @@ mod recovery_tests {
             _: &str,
             _: NodeUnpublishVolumeRequest,
         ) -> std::result::Result<(), rk_csi_node::Status> {
+            self.teardown_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(())
         }
     }
@@ -9604,10 +9657,17 @@ mod recovery_tests {
         mgr.shutdown();
     }
 
+    #[derive(Clone, Copy)]
+    enum DuringSync {
+        Replaced,
+        Identical,
+        ConcurrentWrite,
+    }
+
     // Pause just after the journal rename, replace the pending identity,
     // then withdraw the operation before the driver call. Cancellation must
     // not delete another intent at the same location.
-    async fn cancel_after_pending_replacement(stage: bool) {
+    async fn cancel_after_pending_replacement(stage: bool, change: DuringSync) {
         let tmp = tempfile::tempdir().expect("tmp");
         let backend = StageRecordBackend::default();
         let mgr = VolumeManager::new(
@@ -9633,13 +9693,21 @@ mod recovery_tests {
         let mut replacement = VolData::load(&dir).unwrap().expect("issued intent");
         assert_eq!(replacement.state, JournalState::Pending);
         assert_eq!(replacement.pv_uid, "uid-original");
-        replacement.pv_uid = "uid-replaced".into();
-        let d = dir.clone();
-        let j = replacement.clone();
-        tokio::task::spawn_blocking(move || j.store(&d))
-            .await
-            .unwrap()
-            .unwrap();
+        let temp = dir.join(crate::paths::VOL_DATA_TMP_FILE);
+        match change {
+            DuringSync::ConcurrentWrite => std::fs::write(&temp, b"in progress").unwrap(),
+            DuringSync::Identical | DuringSync::Replaced => {
+                if matches!(change, DuringSync::Replaced) {
+                    replacement.pv_uid = "uid-replaced".into();
+                }
+                let d = dir.clone();
+                let j = replacement.clone();
+                tokio::task::spawn_blocking(move || j.store(&d))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+        }
         mgr.hold_pod_targets(&p, &BTreeSet::from(["data".to_owned()]));
         assert!(mgr.shared.lock().exclusive.contains(&key));
         release.send(()).unwrap();
@@ -9653,20 +9721,106 @@ mod recovery_tests {
         assert_eq!(backend.staged.lock().unwrap().len(), usize::from(!stage));
         assert_eq!(
             VolData::load(&dir).unwrap(),
-            Some(replacement),
+            Some(replacement.clone()),
             "cancelled operation removed a different pending identity"
         );
+        if matches!(change, DuringSync::ConcurrentWrite) {
+            assert_eq!(std::fs::read(&temp).unwrap(), b"in progress");
+        }
+        if stage && matches!(change, DuringSync::Replaced) {
+            check_replaced_after_retry(&mgr, &p, &key, &dir, &replacement).await;
+        }
+        if stage {
+            let st = mgr.shared.lock();
+            let v = st.asw.volume(&key).expect("retained global journal");
+            assert_ne!(v.global, GlobalMountState::NotStaged);
+            assert!(
+                v.stage_dispatched,
+                "lost an uncertain intent on cancellation"
+            );
+        } else {
+            assert!(mgr.pod_has_actual_volumes(&p));
+            assert!(!mgr.is_pod_unmounted(&p));
+        }
         mgr.shutdown();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cancellation_preserves_replaced_stage_intent() {
-        cancel_after_pending_replacement(true).await;
+        cancel_after_pending_replacement(true, DuringSync::Replaced).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cancellation_preserves_replaced_publication_intent() {
-        cancel_after_pending_replacement(false).await;
+        cancel_after_pending_replacement(false, DuringSync::Replaced).await;
+    }
+
+    // The next stage attempt fails before the RPC because it asks for the
+    // replacement UID. It cannot erase an obligation from a previous turn.
+    async fn check_replaced_after_retry(
+        mgr: &VolumeManager<StageRecordBackend>,
+        p: &PodUid,
+        key: &UniqueVolumeName,
+        dir: &Path,
+        replacement: &VolData,
+    ) {
+        let next = PodVolumes::new(p.clone(), "withdrawn", "default")
+            .with_volume("data", test_csi_spec("h", "pv", "uid-replaced"));
+        mgr.add_pod(&next).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if mgr.volume_status(key).is_some_and(|v| v.failures > 0) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the mismatching stage failed");
+        mgr.remove_pod(p);
+        // Wait for a refused unstage or the erroneous actor exit. Either
+        // is observable, without assuming how long the actor takes.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let settled = {
+                    let st = mgr.shared.lock();
+                    !st.actors.contains_key(key)
+                        || st.backoff.contains_key(&(key.clone(), Slot::Unstage))
+                };
+                if settled {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("settled retry or actor exit");
+        assert_eq!(VolData::load(dir).unwrap().as_ref(), Some(replacement));
+        assert!(
+            mgr.volume_status(key).is_some(),
+            "lost a retained global journal after a pre-dispatch error"
+        );
+        assert!(mgr.csi_volumes_in_use().iter().any(|x| x == key.as_str()));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancellation_preserves_identical_stage_replacement() {
+        cancel_after_pending_replacement(true, DuringSync::Identical).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancellation_preserves_identical_publish_replacement() {
+        cancel_after_pending_replacement(false, DuringSync::Identical).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancellation_preserves_competing_stage_write() {
+        cancel_after_pending_replacement(true, DuringSync::ConcurrentWrite).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancellation_preserves_competing_publish_write() {
+        cancel_after_pending_replacement(false, DuringSync::ConcurrentWrite).await;
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -9787,5 +9941,266 @@ mod recovery_tests {
         ] {
             rejected_lookup(true, change).await;
         }
+    }
+
+    /// Simulate a plan change between begin and the first filesystem
+    /// preparation. There is no actor running during this manual turn.
+    fn pending_turn(
+        mgr: &VolumeManager<StageRecordBackend>,
+        p: &PodUid,
+        key: &UniqueVolumeName,
+        stage: bool,
+    ) -> (Box<Op>, BeginGuard) {
+        let mut st = mgr.shared.lock();
+        let spec = test_csi_spec("h", "pv", "uid-1");
+        let identity = csi_identity(spec.as_csi().unwrap());
+        let pod = PodVolumes::new(p.clone(), "held", "default").with_volume("data", spec);
+        st.dsw.add_pod(&pod).unwrap();
+        st.bump_target_epoch(p, "data");
+        let v = st.asw.entry(key, VolumePlugin::Csi, Some(identity));
+        v.stage_required = Some(stage);
+        v.mount_group = Some(false);
+        let Plan::Run(op, _) = plan(&st, key, Instant::now(), None) else {
+            panic!("no setup turn");
+        };
+        assert_eq!(matches!(*op, Op::Stage { verify: false, .. }), stage);
+        assert_eq!(matches!(*op, Op::Publish { .. }), !stage);
+        let guard = begin(&mut st, key, &op);
+        st.held_targets
+            .insert(p.clone(), BTreeSet::from(["data".to_owned()]));
+        st.bump_target_epoch(p, "data");
+        (op, guard)
+    }
+
+    async fn early_cancel_with_record(stage: bool, rec: VolData, corrupt: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let mgr = VolumeManager::new(
+            VolumeManagerConfig::new(temp.path(), "node"),
+            StageRecordBackend::default(),
+            Arc::new(StubMounts),
+        )
+        .unwrap();
+        let p = PodUid::new("held").unwrap();
+        let key = UniqueVolumeName::csi("d", "h");
+        let (op, guard) = pending_turn(&mgr, &p, &key, stage);
+        let dir = if stage {
+            mgr.paths().csi_global_dir("d", "h")
+        } else {
+            mgr.paths().pod_volume_dir(&p, VolumePlugin::Csi, "pv")
+        };
+        let record = dir.join(crate::paths::VOL_DATA_FILE);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bytes = if corrupt {
+            b"{".to_vec()
+        } else {
+            serde_json::to_vec(&rec).unwrap()
+        };
+        std::fs::write(&record, &bytes).unwrap();
+        let outcome = execute(&mgr.shared, &key, &op, None, &guard).await;
+        assert!(matches!(outcome, Ok(Outcome::Cancelled { .. })));
+        complete(&mut mgr.shared.lock(), &key, &op, &outcome);
+        assert_eq!(std::fs::read(&record).unwrap(), bytes);
+        assert!(mgr.shared.backend.staged.lock().unwrap().is_empty());
+        check_prior_intent(&mgr, &p, &key, stage);
+        mgr.remove_pod(&p);
+        if corrupt || !rec.is_current() || rec.pv_uid != "uid-1" {
+            wait_for_cleanup_failure(&mgr, &key).await;
+            assert_eq!(std::fs::read(&record).unwrap(), bytes);
+            assert_eq!(
+                mgr.shared
+                    .backend
+                    .teardown_calls
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                0
+            );
+            assert!(mgr.csi_volumes_in_use().iter().any(|x| x == key.as_str()));
+        } else {
+            if !stage {
+                assert!(
+                    mgr.wait_for_pod_volumes_torn_down(&p, Duration::from_secs(3))
+                        .await
+                );
+                assert!(mgr.is_pod_unmounted(&p));
+            }
+            wait_for_cleanup(&mgr, &key).await;
+            assert!(!dir.exists());
+            assert_eq!(
+                mgr.shared
+                    .backend
+                    .teardown_calls
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                1
+            );
+        }
+        mgr.shutdown();
+    }
+
+    fn check_prior_intent(
+        mgr: &VolumeManager<StageRecordBackend>,
+        p: &PodUid,
+        key: &UniqueVolumeName,
+        stage: bool,
+    ) {
+        {
+            let st = mgr.shared.lock();
+            let v = st.asw.volume(key).unwrap();
+            if stage {
+                assert_eq!(v.global, GlobalMountState::Staging);
+                assert!(v.stage_dispatched);
+            } else {
+                assert!(
+                    !v.pods.get(p).expect("held publication").undispatched,
+                    "a prior intent requires identity-checked teardown"
+                );
+            }
+        }
+        assert!(mgr.csi_volumes_in_use().iter().any(|x| x == key.as_str()));
+    }
+
+    async fn prior_intents(stage: bool) {
+        use crate::journal::RECORD_FORMAT;
+        let mut data = VolData {
+            format: RECORD_FORMAT,
+            driver_name: "d".into(),
+            volume_handle: "h".into(),
+            pv_name: "pv".into(),
+            pv_uid: "uid-1".into(),
+            state: JournalState::Pending,
+            ..VolData::default()
+        };
+        if !stage {
+            data.pod_uid = "held".into();
+            data.spec_vol_id = "pv".into();
+            data.alias = "data".into();
+        }
+        early_cancel_with_record(stage, data.clone(), false).await;
+        data.ownership_owed = !stage;
+        data.stage_mount_required = stage;
+        early_cancel_with_record(stage, data.clone(), false).await;
+        data.ownership_owed = false;
+        data.ever_completed = true;
+        early_cancel_with_record(stage, data.clone(), false).await;
+        data.state = JournalState::Complete;
+        early_cancel_with_record(stage, data.clone(), false).await;
+        data.pv_uid = "changed".to_owned();
+        early_cancel_with_record(stage, data.clone(), false).await;
+        data.pv_uid = "uid-1".to_owned();
+        data.format += 1;
+        early_cancel_with_record(stage, data.clone(), false).await;
+        early_cancel_with_record(stage, data, true).await;
+    }
+
+    #[tokio::test]
+    async fn early_cancellation_tracks_preexisting_global_journals() {
+        prior_intents(true).await;
+    }
+
+    #[tokio::test]
+    async fn early_cancellation_tracks_and_releases_preexisting_pod_journals() {
+        prior_intents(false).await;
+    }
+
+    async fn wait_for_cleanup_failure(
+        mgr: &VolumeManager<StageRecordBackend>,
+        key: &UniqueVolumeName,
+    ) {
+        let mut rx = mgr.shared.changed.subscribe();
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while !mgr.volume_status(key).is_some_and(|v| v.failures > 0) {
+                rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("cleanup obligation was forgotten");
+    }
+
+    async fn wait_for_cleanup(mgr: &VolumeManager<StageRecordBackend>, key: &UniqueVolumeName) {
+        let mut rx = mgr.shared.changed.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while mgr.volume_status(key).is_some() {
+                rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("cleanup never completed");
+    }
+
+    /// The journal has gone but the target directory cannot yet be removed.
+    /// Keep the volume visible and retry without a driver operation.
+    async fn blocked_layout(stage: bool, early: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let mgr = VolumeManager::new(
+            VolumeManagerConfig::new(temp.path(), "node"),
+            StageRecordBackend::default(),
+            Arc::new(StubMounts),
+        )
+        .unwrap();
+        let p = PodUid::new("held").unwrap();
+        let key = UniqueVolumeName::csi("d", "h");
+        let (op, guard) = pending_turn(&mgr, &p, &key, stage);
+        let (dir, leaf) = if stage {
+            (
+                mgr.paths().csi_global_dir("d", "h"),
+                crate::paths::CSI_GLOBAL_MOUNT_DIR,
+            )
+        } else {
+            (
+                mgr.paths().pod_volume_dir(&p, VolumePlugin::Csi, "pv"),
+                CSI_MOUNT_DIR,
+            )
+        };
+        std::fs::create_dir_all(dir.join(leaf)).unwrap();
+        let marker = dir.join(leaf).join("in-use");
+        std::fs::write(&marker, b"keep").unwrap();
+        let outcome = if early {
+            execute(&mgr.shared, &key, &op, None, &guard).await
+        } else {
+            Ok(Outcome::Cancelled {
+                intent: cleanup_unlinked(&dir, leaf),
+                stage_had_pv: false,
+                publish_prev_state: None,
+            })
+        };
+        assert!(matches!(
+            outcome,
+            Ok(Outcome::Cancelled {
+                intent: CancelledIntent::Layout,
+                ..
+            })
+        ));
+        complete(&mut mgr.shared.lock(), &key, &op, &outcome);
+        mgr.remove_pod(&p);
+        wait_for_cleanup_failure(&mgr, &key).await;
+        assert_eq!(std::fs::read(&marker).unwrap(), b"keep");
+        assert!(mgr.csi_volumes_in_use().iter().any(|x| x == key.as_str()));
+        if !stage {
+            assert!(mgr.pod_has_actual_volumes(&p));
+            assert!(!mgr.is_pod_unmounted(&p));
+        }
+        std::fs::remove_file(&marker).unwrap();
+        wait_for_cleanup(&mgr, &key).await;
+        assert!(!dir.exists());
+        assert!(mgr.is_pod_unmounted(&p));
+        assert!(mgr.csi_volumes_in_use().is_empty());
+        assert_eq!(
+            mgr.shared
+                .backend
+                .teardown_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        mgr.shutdown();
+    }
+
+    #[tokio::test]
+    async fn cancelled_cleanup_retries_stage_layout_without_unstage() {
+        blocked_layout(true, false).await;
+        blocked_layout(true, true).await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_cleanup_retries_target_layout_without_unpublish() {
+        blocked_layout(false, false).await;
+        blocked_layout(false, true).await;
     }
 }
