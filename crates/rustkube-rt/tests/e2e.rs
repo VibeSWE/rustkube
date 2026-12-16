@@ -5202,9 +5202,8 @@ fn nonroot_reopen_dev_stdout_stderr() {
     let e = exit_of(&wait_exit(&mut ev, id, Duration::from_secs(10)));
     let log = c.container_status(id).unwrap().log_path;
     assert!(wait_until(Duration::from_secs(3), || {
-        std::fs::read_to_string(&log).is_ok_and(|l| {
-            l.contains("reopen-stdout-ok") && l.contains("reopen-stderr-ok")
-        })
+        std::fs::read_to_string(&log)
+            .is_ok_and(|l| l.contains("reopen-stdout-ok") && l.contains("reopen-stderr-ok"))
     }));
     let text = std::fs::read_to_string(&log).unwrap();
     assert_eq!(e.code, 0, "expected exit 0, log:\n{text}");
@@ -5249,8 +5248,16 @@ fn nonroot_reopen_dev_stdout_stderr() {
     let err = read_all(ex.stdio.remove(2));
     let out = read_all(ex.stdio.remove(1));
     assert_eq!(ex.wait(Duration::from_secs(5)), Some(0));
-    assert_eq!(out.trim(), "exec-stdout-ok", "exec stdout={out:?} stderr={err:?}");
-    assert_eq!(err.trim(), "exec-stderr-ok", "exec stdout={out:?} stderr={err:?}");
+    assert_eq!(
+        out.trim(),
+        "exec-stdout-ok",
+        "exec stdout={out:?} stderr={err:?}"
+    );
+    assert_eq!(
+        err.trim(),
+        "exec-stderr-ok",
+        "exec stdout={out:?} stderr={err:?}"
+    );
 
     c.stop_container(sleeper, 2000).unwrap();
     wait_exit(&mut ev, sleeper, Duration::from_secs(10));

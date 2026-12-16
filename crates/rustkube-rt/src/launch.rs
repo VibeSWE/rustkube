@@ -1631,7 +1631,9 @@ fn resolve_stdio_owner(
 
 /// Computes the host `(uid, gid)` for `spec`'s stdio descriptors using the
 /// current process's effective IDs.
-fn stdio_owner(spec: &LaunchSpec) -> io::Result<Option<(rustix::process::Uid, rustix::process::Gid)>> {
+fn stdio_owner(
+    spec: &LaunchSpec,
+) -> io::Result<Option<(rustix::process::Uid, rustix::process::Gid)>> {
     resolve_stdio_owner(
         spec.uid,
         spec.gid,
