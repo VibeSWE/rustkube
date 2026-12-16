@@ -824,6 +824,33 @@ impl Client {
         self.list_sandboxes_v1()
     }
 
+    /// F-340: the sandbox list with a per-sandbox [`api::SandboxState::Unknown`]
+    /// ([`Request::ListSandboxesV3`]) from an rt advertising
+    /// [`api::CAP_SANDBOX_UNKNOWN`]; from any other rt
+    /// [`Self::list_sandboxes`] (one sandbox whose state could not be
+    /// established fails the whole list there).
+    ///
+    /// # Errors
+    /// See [`Self::call`]; an undecided capability probe.
+    pub fn list_sandboxes_scoped(&mut self) -> io::Result<Vec<SandboxStatus>> {
+        if !self.supports_capability(api::CAP_SANDBOX_UNKNOWN)? {
+            return self.list_sandboxes();
+        }
+        let id = self.send(Request::ListSandboxesV3)?;
+        let mut all = Vec::new();
+        loop {
+            match self.response(id)?.0 {
+                Response::SandboxesV2 { list, more } => {
+                    all.extend(list);
+                    if !more {
+                        return Ok(all);
+                    }
+                }
+                other => return Err(unexpected(&other)),
+            }
+        }
+    }
+
     fn list_sandboxes_v2_inner(&mut self) -> io::Result<Vec<SandboxStatus>> {
         let id = self.send(Request::ListSandboxesV2)?;
         let mut all = Vec::new();

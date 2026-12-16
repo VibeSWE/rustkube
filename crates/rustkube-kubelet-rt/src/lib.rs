@@ -1948,13 +1948,27 @@ pub fn rt_apparmor_profile_gated(
     }
 }
 
-/// Maps a runtime exit record.
+/// Reason of a start that failed before or around the payload's exec,
+/// as containerd reports it (CRI `StartError`, exit 128).
+pub const REASON_START_ERROR: &str = "StartError";
+
+/// Maps a runtime exit record. F340-R4-9 (coordinator ruling r5, upstream
+/// parity): rt's synthesized start-failure exit (128, `Synthesized`) is a
+/// consumed attempt, rendered as containerd's `StartError` / 128 — which
+/// upstream does not restart under `Never` either.
 #[must_use]
 pub fn container_exit(e: &ExitInfo) -> ContainerExit {
+    let start_error = e.code == rustkube_rt::supervise::START_FAILED_EXIT
+        && e.signal == 0
+        && e.via == rustkube_rt::api::ExitVia::Synthesized;
     ContainerExit {
         code: e.code,
         signal: e.signal,
-        reason: e.reason.as_str().to_owned(),
+        reason: if start_error {
+            REASON_START_ERROR.to_owned()
+        } else {
+            e.reason.as_str().to_owned()
+        },
         finished_ns: e.finished_ns,
     }
 }
@@ -2928,15 +2942,37 @@ impl Inner {
         Ok(())
     }
 
+    /// F340-R3-10: `pod`'s own sandbox from a lookup scoped to it
+    /// ([`Client::list_sandboxes_scoped`]): a sandbox of another pod whose
+    /// state could not be established never fails it; `pod`'s own such
+    /// sandbox is an error (retried), never used. `None`: no sandbox.
+    fn own_sandbox(&self, pod: &PodUid, what: &str) -> Result<Option<SandboxStatus>> {
+        let list = self
+            .call(REQUEST_TIMEOUT, Client::list_sandboxes_scoped)
+            .map_err(|e| rt_err("list sandboxes", &e))?;
+        let Some(s) = list.into_iter().find(|s| s.spec.pod_uid == *pod) else {
+            return Ok(None);
+        };
+        if s.state == SandboxState::Unknown {
+            return Err(err(
+                ErrorKind::Runtime,
+                what,
+                &format!(
+                    "pod {}: the sandbox state could not be verified; retry",
+                    pod.as_str()
+                ),
+            ));
+        }
+        Ok(Some(s))
+    }
+
     /// `true` when `pod`'s sandbox has a user namespace (`hostUsers:
-    /// false`), from rustkube-rt's own sandbox record (never the request).
-    /// A missing or unreadable sandbox fails closed (`what` / `purpose`
+    /// false`), from rustkube-rt's own sandbox record (never the request),
+    /// looked up for `pod` alone ([`Self::own_sandbox`]). A missing,
+    /// unreadable or unverifiable sandbox fails closed (`what` / `purpose`
     /// name the decision in the error).
     fn sandbox_user_namespaced(&self, pod: &PodUid, what: &str, purpose: &str) -> Result<bool> {
-        let sandboxes = self
-            .call(REQUEST_TIMEOUT, Client::list_sandboxes)
-            .map_err(|e| rt_err("list sandboxes", &e))?;
-        let Some(sb) = sandboxes.iter().find(|s| s.spec.pod_uid == *pod) else {
+        let Some(sb) = self.own_sandbox(pod, what)? else {
             return Err(err(
                 ErrorKind::Config,
                 what,
@@ -3572,6 +3608,30 @@ impl Inner {
 }
 
 impl Inner {
+    /// Learns the rt's version capabilities once per process (best effort).
+    fn probe_capabilities_once(&self) {
+        if !self.capabilities_probed.load(Ordering::Acquire) {
+            self.call(REQUEST_TIMEOUT, |c| {
+                let v = c.version()?;
+                self.record_version_capabilities(&v);
+                Ok(())
+            })
+            .ok();
+        }
+    }
+
+    /// A listed sandbox with its relist metadata: one whose pod sysctls are
+    /// not (yet) all written is never Ready (never adopted).
+    fn sandbox_info_relisted(&self, s: SandboxStatus) -> SandboxInfo {
+        let ready = s.state == SandboxState::Ready;
+        let (h, pending) = self.sandbox_relist_meta(&s.spec.pod_uid, ready);
+        let mut info = sandbox_info_owned(s, h);
+        if pending {
+            info.ready = false;
+        }
+        info
+    }
+
     fn record_version_capabilities(&self, v: &rustkube_rt::client::VersionInfo) {
         self.resource_update
             .store(v.resource_update, Ordering::Release);
@@ -3817,13 +3877,13 @@ impl PodRuntime for RtPodRuntime {
                 // Astra R2 P1-1: but never reuse one whose recorded
                 // namespace modes differ from this request.
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    let list = i
-                        .call(REQUEST_TIMEOUT, Client::list_sandboxes)
-                        .map_err(|e| rt_err("list sandboxes", &e))?;
+                    let list = i.own_sandbox(&uid, "create sandbox")?;
                     // Astra R3 P2-3: a conflicting sandbox that vanished
                     // before it could be verified is never assumed to be
-                    // ours: retryable error, never `Ok(())`.
-                    let Some(found) = list.iter().find(|s| s.spec.pod_uid == uid) else {
+                    // ours: retryable error, never `Ok(())`. F340-R3-10:
+                    // looked up for this pod alone (another pod's unknown
+                    // sandbox never blocks it; its own is retried).
+                    let Some(found) = list else {
                         return Err(err(
                             ErrorKind::Runtime,
                             "create sandbox",
@@ -3932,31 +3992,57 @@ impl PodRuntime for RtPodRuntime {
 
     async fn list_sandboxes(&self) -> Result<Vec<SandboxInfo>> {
         self.blocking(|i| {
-            if !i.capabilities_probed.load(Ordering::Acquire) {
-                i.call(REQUEST_TIMEOUT, |c| {
-                    let v = c.version()?;
-                    i.record_version_capabilities(&v);
-                    Ok(())
-                })
-                .ok();
-            }
+            i.probe_capabilities_once();
             i.call(REQUEST_TIMEOUT, Client::list_sandboxes)
-                .map(|v| {
-                    v.into_iter()
-                        .map(|s| {
-                            let ready = s.state == SandboxState::Ready;
-                            let (h, pending) = i.sandbox_relist_meta(&s.spec.pod_uid, ready);
-                            let mut info = sandbox_info_owned(s, h);
-                            // A sandbox whose pod sysctls are not (yet) all
-                            // written is never Ready (never adopted).
-                            if pending {
-                                info.ready = false;
-                            }
-                            info
-                        })
-                        .collect()
-                })
+                .map(|v| v.into_iter().map(|s| i.sandbox_info_relisted(s)).collect())
                 .map_err(|e| rt_err("list sandboxes", &e))
+        })
+        .await
+    }
+
+    /// F340-R3-10: node `RuntimeReady` is the rt's liveness: it answers its
+    /// sandbox inventory, a sandbox whose state could not be established
+    /// listed `Unknown` ([`Client::list_sandboxes_scoped`]), so one such
+    /// sandbox never reports the whole runtime down. (Inventories that need
+    /// completeness keep the fail-closed [`Self::list_sandboxes`].)
+    async fn runtime_ready(&self) -> bool {
+        self.blocking(|i| {
+            i.probe_capabilities_once();
+            i.call(REQUEST_TIMEOUT, Client::list_sandboxes_scoped)
+                .map(drop)
+                .map_err(|e| rt_err("list sandboxes", &e))
+        })
+        .await
+        .is_ok()
+    }
+
+    /// F-340: scoped to `pod_uid` ([`Client::list_sandboxes_scoped`]): a
+    /// sandbox of another pod whose state could not be established never
+    /// fails this pod's observation; this pod's own such sandbox is an error
+    /// (retried: neither adopted nor torn down, nothing launched into it),
+    /// never absent or `NotReady`.
+    async fn pod_sandbox(
+        &self,
+        pod_uid: &str,
+        _runtime_handler: &str,
+    ) -> Result<Option<SandboxInfo>> {
+        let uid = pod_uid.to_owned();
+        self.blocking(move |i| {
+            i.probe_capabilities_once();
+            let list = i
+                .call(REQUEST_TIMEOUT, Client::list_sandboxes_scoped)
+                .map_err(|e| rt_err("list sandboxes", &e))?;
+            let Some(s) = list.into_iter().find(|s| s.spec.pod_uid.as_str() == uid) else {
+                return Ok(None);
+            };
+            if s.state == SandboxState::Unknown {
+                return Err(err(
+                    ErrorKind::Runtime,
+                    "rustkube-rt sandbox",
+                    &format!("pod {uid}: the sandbox state could not be verified; retry"),
+                ));
+            }
+            Ok(Some(i.sandbox_info_relisted(s)))
         })
         .await
     }
@@ -4226,6 +4312,172 @@ mod tests {
     use rustkube_rt::api::{ExitReason, ExitVia};
 
     use super::*;
+
+    /// F340-R3-10: a scripted rt on a unix socket holding two sandboxes:
+    /// `rb-a` whose state could not be established (`Unknown` in the scoped
+    /// list, and every unscoped list fails, as rustkube-rt answers it) and
+    /// a `Ready` `rb-b`.
+    fn f340_scripted_rt(dir: &Path) -> PathBuf {
+        use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+        use rustkube_rt::api::{self as rapi, ErrorCode, Frame, Request, Response};
+        let sock = dir.join("rt.sock");
+        let listener = rustix::net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .expect("socket");
+        rustix::net::bind(&listener, &SocketAddrUnix::new(&sock).expect("addr")).expect("bind");
+        rustix::net::listen(&listener, 8).expect("listen");
+        let sandbox = |pod: &str, state| SandboxStatus {
+            spec: SandboxSpec {
+                pod_uid: PodUid::new(pod).expect("uid"),
+                name: pod.into(),
+                namespace: "ns".into(),
+                hostname: pod.into(),
+                share_pid: false,
+                host_network: false,
+                host_pid: false,
+                host_ipc: false,
+                user_ns: None,
+            },
+            state,
+            created_ns: 1,
+        };
+        let list = vec![
+            sandbox("rb-a", SandboxState::Unknown),
+            sandbox("rb-b", SandboxState::Ready),
+        ];
+        std::thread::spawn(move || {
+            while let Ok(conn) = rustix::net::accept(&listener) {
+                let list = list.clone();
+                std::thread::spawn(move || {
+                    let (mut rbuf, mut wbuf) = (Vec::new(), Vec::new());
+                    while let Ok(Some((n, _))) =
+                        rustkube_rt::transport::recv_frame(&conn, &mut rbuf)
+                    {
+                        let Ok((ver, Frame::Request { req_id, req })) =
+                            rapi::decode_frame_version(rbuf.get(..n).unwrap_or(&[]))
+                        else {
+                            return;
+                        };
+                        let (ver, resp) = match req {
+                            Request::Version => (
+                                rapi::API_VERSION_V1,
+                                Response::Version {
+                                    api: rapi::API_VERSION_V3,
+                                    anchor_proto: 1,
+                                    generation: 1,
+                                    pid: 1,
+                                    exit_info: String::new(),
+                                    resource_update: false,
+                                },
+                            ),
+                            Request::Capabilities => (
+                                ver,
+                                Response::Capabilities {
+                                    bits: rapi::CAP_SANDBOX_UNKNOWN,
+                                },
+                            ),
+                            Request::ListSandboxesV3 => (
+                                ver,
+                                Response::SandboxesV2 {
+                                    list: list.clone(),
+                                    more: false,
+                                },
+                            ),
+                            Request::ListSandboxes | Request::ListSandboxesV2 => (
+                                ver,
+                                Response::Error {
+                                    code: ErrorCode::Unavailable,
+                                    message: "sandbox rb-a state could not be verified: \
+                                              EACCES; retry"
+                                        .into(),
+                                },
+                            ),
+                            _ => (
+                                ver,
+                                Response::Error {
+                                    code: ErrorCode::Unsupported,
+                                    message: "scripted".into(),
+                                },
+                            ),
+                        };
+                        assert!(rapi::encode_frame_version(
+                            &mut wbuf,
+                            ver,
+                            &Frame::Response { req_id, resp }
+                        ));
+                        if rustkube_rt::transport::send_frame(&conn, &wbuf, &[]).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        sock
+    }
+
+    /// F340-R3-10: one sandbox whose state cannot be established (`rb-a`)
+    /// never reports the runtime down and never blocks another pod's mount
+    /// decision: the healthy `rb-b` gets its propagating mount authorized
+    /// from a lookup scoped to it; `rb-a`'s own decision is a retryable
+    /// error, never made from a guess.
+    #[tokio::test]
+    async fn f340_r3_10_one_unknown_sandbox_never_blocks_the_others() {
+        use rk_mount::MountPropagation as P;
+        let dir = std::env::temp_dir().join(format!(
+            "rk-kubelet-rt-f340-r310-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let rt = RtPodRuntime::new(RtRuntimeConfig {
+            socket: f340_scripted_rt(&dir),
+            state_dir: dir.clone(),
+            ..RtRuntimeConfig::default()
+        });
+        assert!(
+            rt.runtime_ready().await,
+            "one unknown sandbox: runtime down"
+        );
+        let mounts = vec![Mount {
+            host_path: dir.clone(),
+            root: Some(pin_dir(&dir)),
+            sub_path: String::new(),
+            container_path: "/data".to_owned(),
+            read_only: false,
+            atomic_writer: false,
+            kubelet_managed: false,
+            create_missing_sub_path: false,
+            is_host_path: true,
+            propagation: P::HostToContainer,
+        }];
+        let inner = Arc::clone(&rt.inner);
+        let (b, a) = tokio::task::spawn_blocking(move || {
+            let b =
+                inner.check_sandbox_mount_policy(&PodUid::new("rb-b").expect("uid"), true, &mounts);
+            let a = inner.sandbox_user_namespaced(
+                &PodUid::new("rb-a").expect("uid"),
+                "mountPropagation",
+                "a propagating mount",
+            );
+            (b, a)
+        })
+        .await
+        .expect("join");
+        assert!(!b.expect("rb-b's mount decision"), "no user namespace");
+        let e = a.expect_err("rb-a's own unknown sandbox is never used");
+        assert!(
+            e.detail().contains("could not be verified; retry"),
+            "{}",
+            e.detail()
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     /// F-301: the rt's device-bind refusal (an API error whose text carries
     /// `DEVCG_REFUSED`) becomes `DeviceCgroupUnavailable`; any other start
@@ -6293,6 +6545,28 @@ mod tests {
         assert!(!rt.runtime_handler_matches("", "kata"));
         drop(rt);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// F340-R4-9: rt's synthesized start failure renders as containerd's
+    /// `StartError` / 128; a real exit 128 stays `Error`.
+    #[test]
+    fn f340_r4_9_a_synthesized_start_failure_is_start_error() {
+        let exit = |via| ExitInfo {
+            code: 128,
+            signal: 0,
+            reason: ExitReason::Error,
+            via,
+            oom_kills: 0,
+            finished_ns: 3,
+        };
+        assert_eq!(
+            container_exit(&exit(ExitVia::Synthesized)).reason,
+            "StartError"
+        );
+        assert_eq!(
+            container_exit(&exit(ExitVia::PidfdInfoExit)).reason,
+            "Error"
+        );
     }
 
     #[test]

@@ -130,8 +130,9 @@
 //!
 //! A mount that can be neither handed over nor (visibly) staged (e.g. no
 //! `CAP_SYS_ADMIN` to stage) is rejected with [`ErrorKind::Volume`] before
-//! `CreateContainer`; a path found replaced before `StartContainer` removes
-//! the container. Staged mounts are detached when the container or its
+//! `CreateContainer`. A path replaced before `StartContainer` leaves a
+//! refused Created record for worker checkpointing and removal.
+//! Staged mounts are detached when the container or its
 //! sandbox is removed (a failed detach is retried by the next removal of
 //! that container).
 //!
@@ -2495,8 +2496,8 @@ impl CriPodRuntime {
     /// Re-proves every handed-over mount of `id` right before the runtime
     /// binds it (`StartContainer`) — a directly handed propagating
     /// `hostPath` also in the runtime's own view
-    /// ([`Self::verify_direct_host_path`]); a replaced path removes the
-    /// container.
+    /// ([`Self::verify_direct_host_path`]). A refused container remains
+    /// Created until the worker checkpoints nonexecution and removes it.
     /// Without a record (kubelet restart between create and start) a
     /// container with mounts is refused: it must be recreated.
     async fn start_container_impl(&self, id: &str) -> Result<()> {
@@ -2519,12 +2520,9 @@ impl CriPodRuntime {
                         .find_map(|(m, _)| self.verify_direct_host_path(m, &visibility).err());
                 }
                 if let Some(e) = failed {
-                    let _gone = self.client.remove_container(&cri).await.is_err();
-                    let pod = lock(&self.ids).remove(id).map(|(_, uid)| uid);
-                    lock(&self.pins).remove(id);
-                    if let Some(uid) = pod {
-                        let _kept = self.unstage_tracked(&uid, id).is_err();
-                    }
+                    // Preserve the runtime evidence and all pins. Even a
+                    // repeated call must re-prove them. remove_container_impl
+                    // owns removal and staged mount cleanup.
                     return Err(e);
                 }
             }

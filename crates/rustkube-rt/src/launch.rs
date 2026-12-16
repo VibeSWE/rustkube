@@ -974,6 +974,13 @@ impl DevicePolicy<'_> {
     }
 }
 
+/// F-340: a named launcher-side cgroup leaf error (kind kept).
+#[cold]
+#[inline(never)]
+fn leaf_err(what: &str, leaf: &Path, e: &io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("{what} {}: {e}", leaf.display()))
+}
+
 struct LeafGuard {
     leaf: PathBuf,
     /// The leaf directory, pinned once right after `mkdir`
@@ -1006,7 +1013,9 @@ impl LeafGuard {
         let original = cgroup::self_cgroup()
             .map(|rel| Path::new(crate::rt::CGROUP_ROOT).join(rel.trim_start_matches('/')));
         match std::fs::create_dir(leaf) {
-            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
+                return Err(leaf_err("create cgroup leaf", leaf, &e));
+            }
             _ => {}
         }
         let mut guard = Self {
@@ -1014,17 +1023,17 @@ impl LeafGuard {
             dir: None,
             original,
         };
-        let joined = cgroup::open_cgroup_dir(leaf).and_then(|dir| {
+        let joined = step("open cgroup leaf", cgroup::open_cgroup_dir(leaf)).and_then(|dir| {
             // Pinned before the first write, so a rollback also goes through it.
             let dir = guard.dir.insert(dir);
-            let mut f = cgroup::apply_limits_at(dir, limits)?;
+            let mut f = step("apply cgroup limits", cgroup::apply_limits_at(dir, limits))?;
             if let DevicePolicy::DefaultDeny(extra) = devices {
                 match crate::devcg::attach_default_deny(dir, extra) {
                     Ok(()) => f |= cgroup::applied::DEVICES,
                     Err(e) => Self::warn_device_cgroup(&e),
                 }
             }
-            cgroup::join_procs(dir)?;
+            step("join cgroup leaf (cgroup.procs)", cgroup::join_procs(dir))?;
             Ok(f)
         });
         match joined {
@@ -1098,15 +1107,27 @@ impl LeafGuard {
 /// pin fails the launch (a non-`hostNetwork` / non-`hostIPC` container never
 /// silently runs in the host network / IPC namespace); a `hostNetwork`
 /// container skips `net`, a `hostIPC` one skips `ipc`.
+///
+/// F-340: every pin is opened `O_NOFOLLOW` and verified a live nsfs pin of
+/// the expected type ([`verify_ns_pin`]) before `setns`: a pin whose bind
+/// mount is gone (the node rebooted with a persistent run dir) fails closed
+/// with a named step instead of a bare `EINVAL` from `setns`.
 fn join_sandbox(dir: &Path, host_network: bool, host_ipc: bool) -> io::Result<u32> {
     let mut f = 0;
     for (name, ty) in pinned_namespaces(host_network, host_ipc) {
         let fd = rustix::fs::open(
             dir.join(name),
-            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
             rustix::fs::Mode::empty(),
-        )?;
-        rustix::thread::move_into_link_name_space(fd.as_fd(), Some(ty))?;
+        )
+        .map_err(|e| ns_pin_err(name, &format!("open: {e}"), io::Error::from(e).kind()))?;
+        verify_ns_pin(fd.as_fd(), name, ty)?;
+        rustix::thread::move_into_link_name_space(fd.as_fd(), Some(ty)).map_err(|e| {
+            io::Error::new(
+                io::Error::from(e).kind(),
+                format!("join sandbox {name} namespace: setns: {e}"),
+            )
+        })?;
         f |= match name {
             "net" => applied::NET,
             "ipc" => applied::IPC,
@@ -1115,6 +1136,99 @@ fn join_sandbox(dir: &Path, host_network: bool, host_ipc: bool) -> io::Result<u3
         };
     }
     Ok(f)
+}
+
+/// F-340: the error of a sandbox namespace pin that cannot be joined.
+#[cold]
+#[inline(never)]
+fn ns_pin_err(name: &str, why: &str, kind: io::ErrorKind) -> io::Error {
+    io::Error::new(
+        kind,
+        format!("join sandbox {name} namespace: <sandbox>/{name} {why}"),
+    )
+}
+
+/// F-340: `fd` (opened from `<sandbox>/<name>`) is a live namespace pin of
+/// type `ty`: nsfs (`NSFS_MAGIC`; a pin file whose bind mount is gone, e.g.
+/// after a reboot with a persistent run dir, is a plain file) and
+/// `NS_GET_NSTYPE` equal to `ty`.
+///
+/// # Errors
+/// `InvalidData` naming the pin and what it is instead.
+pub fn verify_ns_pin(fd: BorrowedFd<'_>, name: &str, ty: LinkNameSpaceType) -> io::Result<()> {
+    #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
+    let f_type = rustix::fs::fstatfs(fd)
+        .map_err(|e| ns_pin_err(name, &format!("statfs: {e}"), io::Error::from(e).kind()))?
+        .f_type as i64;
+    if f_type != NSFS_MAGIC {
+        return Err(ns_pin_err(
+            name,
+            &format!(
+                "is not a live namespace pin (filesystem type {f_type:#x}, not nsfs): its bind \
+                 mount is gone (node rebooted or pin unmounted); the pod sandbox must be re-created"
+            ),
+            io::ErrorKind::InvalidData,
+        ));
+    }
+    let got = crate::sys::ns_get_nstype(fd)
+        .map_err(|e| ns_pin_err(name, &format!("NS_GET_NSTYPE: {e}"), e.kind()))?;
+    if got != ty as u32 {
+        return Err(ns_pin_err(
+            name,
+            &format!("is a namespace of type {got:#x}, not {:#x}", ty as u32),
+            io::ErrorKind::InvalidData,
+        ));
+    }
+    Ok(())
+}
+
+/// F-340: every namespace pin a sandbox joins ([`pinned_namespaces`]) is
+/// present beneath the sandbox directory `dir` (opened `O_NOFOLLOW`) and live
+/// ([`verify_ns_pin`]). rt reports a sandbox failing this `NotReady` and
+/// refuses to start containers in it.
+///
+/// # Errors
+/// The first missing or dead pin.
+pub fn verify_sandbox_pins_at(
+    dir: BorrowedFd<'_>,
+    host_network: bool,
+    host_ipc: bool,
+) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+    for (name, ty) in pinned_namespaces(host_network, host_ipc) {
+        let fd = rustix::fs::openat(
+            dir,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| ns_pin_err(name, &format!("open: {e}"), io::Error::from(e).kind()))?;
+        verify_ns_pin(fd.as_fd(), name, ty)?;
+    }
+    Ok(())
+}
+
+/// F-340: whether a [`verify_sandbox_pins_at`] / [`verify_ns_pin`] error
+/// proves the pin dead — missing (`ENOENT`), not nsfs, or a namespace of
+/// another type (`InvalidData`) — rather than an inconclusive observation
+/// (`EMFILE`, `ENOMEM`, `EACCES`, … any other error), after which the
+/// sandbox may well be healthy. Both fail a launch closed; only a dead pin
+/// may make rt report the sandbox `NotReady` (and so get it torn down).
+#[must_use]
+pub fn pin_error_is_dead(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+    )
+}
+
+/// F-340: whether a failed [`verify_pod_pid_ns`] proves the shared PID
+/// namespace broken (a missing pin or reaper, a proven mismatch) rather
+/// than having failed to look (`EMFILE`, `EACCES`, `ELOOP`, …: retried,
+/// never a `NotReady`).
+#[must_use]
+pub fn pid_ns_error_is_dead(e: &io::Error) -> bool {
+    pin_error_is_dead(e) || e.kind() == io::ErrorKind::InvalidInput
 }
 
 /// Waits up to `ms` for `fd` to become readable (`None`: plain sleep via `poll`).
@@ -1139,19 +1253,20 @@ fn wait_readable(fd: Option<BorrowedFd<'_>>, ms: i64) -> bool {
 }
 
 /// Reads the `init` status socket: `Ok(())` on EOF without data (execve
-/// succeeded), else the one datagram `init` reported.
+/// succeeded), else the one datagram `init` reported (its own step-named
+/// setup error). F-340: the launcher's own failures here name the step.
 fn read_init_status(st_r: &OwnedFd) -> io::Result<()> {
     if !wait_readable(Some(st_r.as_fd()), INIT_STATUS_TIMEOUT_SECS * 1000) {
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            "init setup timed out",
+            "read init status: init setup timed out",
         ));
     }
     let mut buf = vec![0u8; 4096];
     let n = loop {
         match rustix::io::read(st_r, &mut buf[..]) {
             Err(rustix::io::Errno::INTR) => {}
-            r => break r?,
+            r => break step("read init status", r)?,
         }
     };
     match buf.get(..n) {
@@ -1524,17 +1639,26 @@ pub fn run_container(sock: BorrowedFd<'_>, spec: &LaunchSpec) -> io::Result<()> 
     let vroot = if !needs_vroot {
         None
     } else {
-        Some(receive_volume_root(sock, spec, id)?)
+        Some(step(
+            "receive --volume-root",
+            receive_volume_root(sock, spec, id),
+        )?)
     };
     let mount_fds = if full && spec.mounts.iter().any(|m| m.source_fd) {
-        receive_mount_source_fds(sock, spec, id)?
+        step(
+            "receive mount source fds",
+            receive_mount_source_fds(sock, spec, id),
+        )?
     } else {
         Vec::new()
     };
     check_launch_device_spec(spec)?;
-    let device_fds = receive_device_fds(sock, spec, id)?;
+    let device_fds = step("receive device fds", receive_device_fds(sock, spec, id))?;
     let pid_target = if spec.pid_target {
-        Some(receive_pid_target(sock, id)?)
+        Some(step(
+            "receive target container pidfd",
+            receive_pid_target(sock, id),
+        )?)
     } else {
         None
     };
@@ -2261,17 +2385,26 @@ fn handoff_pid_target_payload(
     let (target_pid_ns, proc_tree) = target_fds;
     // Order matches `prepare_init`: PID_TARGET_HANDOFF before STDIN_HANDOFF.
     let handoff = Msg::for_id(PID_TARGET_HANDOFF, id, 0);
-    if let Err(e) = wire::send(&st_r, &handoff, &[target_pid_ns.as_fd(), proc_tree.as_fd()]) {
+    if let Err(e) = step(
+        "hand target pid namespace to init",
+        wire::send(&st_r, &handoff, &[target_pid_ns.as_fd(), proc_tree.as_fd()]),
+    ) {
         return Err(kill_child(child, e));
     }
     drop((target_pid_ns, proc_tree));
     if let Some(in_r) = in_r {
         let handoff = Msg::for_id(STDIN_HANDOFF, id, 0);
-        if let Err(e) = wire::send(&st_r, &handoff, &[in_r.as_fd()]) {
+        if let Err(e) = step(
+            "hand stdin to init",
+            wire::send(&st_r, &handoff, &[in_r.as_fd()]),
+        ) {
             return Err(kill_child(child, e));
         }
     }
-    let (raw_pid, pidfd) = match recv_pid_target_payload_handoff(st_r.as_fd(), id) {
+    let (raw_pid, pidfd) = match step(
+        "receive payload pidfd from init",
+        recv_pid_target_payload_handoff(st_r.as_fd(), id),
+    ) {
         Ok(p) => p,
         Err(e) => return Err(kill_child(child, e)),
     };
@@ -2288,13 +2421,13 @@ fn handoff_pid_target_payload(
     } else {
         wire::send(sock, &msg, &[pidfd.as_fd(), out_r.as_fd(), err_r.as_fd()])
     };
-    if let Err(e) = sent {
+    if let Err(e) = step("send Launched to rt", sent) {
         rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL).ok();
         drop(st_r);
         return Err(kill_child(child, e));
     }
     drop((out_r, err_r, in_w)); // rt owns the pipe ends now
-    if let Err(e) = await_commit(sock, id, raw_pid) {
+    if let Err(e) = step("await rt commit", await_commit(sock, id, raw_pid)) {
         rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL).ok();
         drop(st_r);
         return Err(kill_child(child, e));
@@ -2473,7 +2606,10 @@ fn launch_payload(
             // (and the namespace against the host's) while still in the host
             // PID namespace. `init` forks the confined payload into it exactly
             // like a `--pid-target` ephemeral container.
-            pid_target_handoff = Some(open_pod_pid_ns_and_proc(dir)?);
+            pid_target_handoff = Some(step(
+                "open pod pid namespace",
+                open_pod_pid_ns_and_proc(dir),
+            )?);
             f |= applied::PID | applied::PID_SHARED;
         } else if spec.host_pid {
             // `hostPID`: no `CLONE_NEWPID` — `init`'s fresh `/proc` (below)
@@ -2487,13 +2623,18 @@ fn launch_payload(
             // `init` runs all privileged setup outside `target_pid_ns` and forks
             // the payload into `target_pid_ns` ONLY after full confinement.
             let (target_pid_ns, target_mnt_ns) = open_target_pid_and_mnt_ns(*tpid, tpidfd.as_fd())?;
-            let proc_tree =
-                clone_target_proc_mount(target_mnt_ns.as_fd(), target_pid_ns.as_fd(), id)?;
+            let proc_tree = step(
+                "clone target container procfs",
+                clone_target_proc_mount(target_mnt_ns.as_fd(), target_pid_ns.as_fd(), id),
+            )?;
             drop(target_mnt_ns);
             pid_target_handoff = Some((target_pid_ns, proc_tree));
             f |= applied::PID | applied::PID_TARGET;
         } else {
-            sys::unshare_namespaces(UnshareFlags::NEWPID)?;
+            step(
+                "unshare pid namespace",
+                sys::unshare_namespaces(UnshareFlags::NEWPID),
+            )?;
             f |= applied::PID;
         }
         // Reported only because `init` succeeding proves it ran exactly
@@ -2525,14 +2666,17 @@ fn launch_payload(
         err_w,
         in_r,
         in_w,
-    } = payload_stdio(spec)?;
+    } = step("payload stdio", payload_stdio(spec))?;
     // `init`'s status channel: a `SOCK_SEQPACKET` pair carrying `--volume-root`,
     // optional `pid_target` fds, and optional stdin read end (`SCM_RIGHTS`).
-    let (st_r, st_w) = rustix::net::socketpair(
-        rustix::net::AddressFamily::UNIX,
-        rustix::net::SocketType::SEQPACKET,
-        rustix::net::SocketFlags::CLOEXEC,
-        None,
+    let (st_r, st_w) = step(
+        "init status socketpair",
+        rustix::net::socketpair(
+            rustix::net::AddressFamily::UNIX,
+            rustix::net::SocketType::SEQPACKET,
+            rustix::net::SocketFlags::CLOEXEC,
+            None,
+        ),
     )?;
     let mut cmd = Command::new("/proc/self/exe");
     // argv[0] picks the launch role in the multicall `rustkube` binary.
@@ -2549,21 +2693,30 @@ fn launch_payload(
         .stdin(Stdio::from(st_w))
         .stdout(out_w)
         .stderr(err_w);
-    let mut child = cmd.spawn()?;
+    let mut child = step("spawn init", cmd.spawn())?;
     drop(cmd); // closes our copies of every write end (and of a pty slave)
     if let Some(v) = vroot {
         let handoff = Msg::for_id(VOLUME_ROOT_HANDOFF, id, 0);
-        if let Err(e) = wire::send(&st_r, &handoff, &[v.fd()]) {
+        if let Err(e) = step(
+            "hand --volume-root to init",
+            wire::send(&st_r, &handoff, &[v.fd()]),
+        ) {
             return Err(kill_child(&mut child, e));
         }
     }
-    if let Err(e) = send_mount_source_fds(st_r.as_fd(), id, &mount_fds) {
+    if let Err(e) = step(
+        "hand mount source fds to init",
+        send_mount_source_fds(st_r.as_fd(), id, &mount_fds),
+    ) {
         drop(mount_fds);
         return Err(kill_child(&mut child, e));
     }
     // Close launcher copies immediately after SCM_RIGHTS handoff to `init`.
     drop(mount_fds);
-    if let Err(e) = send_device_fds(st_r.as_fd(), id, &device_fds) {
+    if let Err(e) = step(
+        "hand device fds to init",
+        send_device_fds(st_r.as_fd(), id, &device_fds),
+    ) {
         return Err(kill_child(&mut child, e));
     }
     drop(device_fds);
@@ -2580,14 +2733,20 @@ fn launch_payload(
     }
     if let Some(in_r) = in_r {
         let handoff = Msg::for_id(STDIN_HANDOFF, id, 0);
-        if let Err(e) = wire::send(&st_r, &handoff, &[in_r.as_fd()]) {
+        if let Err(e) = step(
+            "hand stdin to init",
+            wire::send(&st_r, &handoff, &[in_r.as_fd()]),
+        ) {
             return Err(kill_child(&mut child, e));
         }
     }
     let pid = Pid::from_child(&child);
-    let pidfd = match rustix::process::pidfd_open(pid, PidfdFlags::empty()) {
+    let pidfd = match step(
+        "pidfd_open init",
+        rustix::process::pidfd_open(pid, PidfdFlags::empty()),
+    ) {
         Ok(fd) => fd,
-        Err(e) => return Err(kill_child(&mut child, e.into())),
+        Err(e) => return Err(kill_child(&mut child, e)),
     };
     if let Err(e) = read_init_status(&st_r) {
         return Err(kill_child(&mut child, e));
@@ -2606,12 +2765,12 @@ fn launch_payload(
     } else {
         wire::send(sock, &msg, &[pidfd.as_fd(), out_r.as_fd(), err_r.as_fd()])
     };
-    if let Err(e) = sent {
+    if let Err(e) = step("send Launched to rt", sent) {
         return Err(kill_child(&mut child, e));
     }
     drop((out_r, err_r, in_w)); // rt owns the pipe ends now
     // Uncommitted until rt's ACK: rt dying here must not leave an untracked payload.
-    if let Err(e) = await_commit(sock, id, raw_pid) {
+    if let Err(e) = step("await rt commit", await_commit(sock, id, raw_pid)) {
         return Err(kill_child(&mut child, e));
     }
     drop(child); // never waited: the subreaper anchor inherits it when we exit
@@ -9057,6 +9216,102 @@ mod tests {
             assert!(w.starts_with("rustkube-launch: WARN "), "{w}");
             assert!(w.contains("allow bpf(2)"), "{w}");
         }
+    }
+
+    /// F-340 regression (the reboot case): a sandbox directory that survived
+    /// a reboot on a persistent run dir keeps its pin FILES, but their nsfs
+    /// bind mounts are gone. Joining it must fail closed with the step and
+    /// the pin named, never a bare `EINVAL` from `setns` (rc16/rc17:
+    /// "launcher setup failed: Invalid argument (os error 22)"), and never
+    /// fall back to the caller's (host) namespaces.
+    #[test]
+    fn f340_join_sandbox_with_dead_pins_names_the_step() {
+        let dir = std::env::temp_dir().join(format!(
+            "rk-f340-join-{}-{}",
+            std::process::id(),
+            crate::util::now_ns()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (ns, _) in SANDBOX_NAMESPACES {
+            std::fs::write(dir.join(ns), b"").unwrap();
+        }
+        let net_before = std::fs::read_link("/proc/self/ns/net").unwrap();
+        let e = join_sandbox(&dir, false, false).unwrap_err();
+        let msg = e.to_string();
+        assert_ne!(
+            e.raw_os_error(),
+            Some(libc::EINVAL),
+            "bare setns EINVAL: {msg}"
+        );
+        assert!(
+            msg.contains("join sandbox net namespace")
+                && msg.contains("<sandbox>/net")
+                && msg.contains("not a live namespace pin"),
+            "{msg}"
+        );
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{msg}");
+        assert_eq!(
+            std::fs::read_link("/proc/self/ns/net").unwrap(),
+            net_before,
+            "never joined anything"
+        );
+        // `hostNetwork` + `hostIPC`: `uts` is still pinned, still checked.
+        let msg = join_sandbox(&dir, true, true).unwrap_err().to_string();
+        assert!(msg.contains("<sandbox>/uts"), "{msg}");
+        // A missing pin names the step too.
+        std::fs::remove_file(dir.join("net")).unwrap();
+        let msg = join_sandbox(&dir, false, false).unwrap_err().to_string();
+        assert!(
+            msg.contains("join sandbox net namespace: <sandbox>/net open"),
+            "{msg}"
+        );
+        // A symlinked pin is never followed.
+        std::os::unix::fs::symlink("/proc/self/ns/net", dir.join("net")).unwrap();
+        let msg = join_sandbox(&dir, false, false).unwrap_err().to_string();
+        assert!(msg.contains("<sandbox>/net open"), "{msg}");
+        let sb = rustix::fs::open(
+            &dir,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+        assert!(verify_sandbox_pins_at(sb.as_fd(), true, true).is_err());
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// F-340: [`verify_ns_pin`] accepts a live nsfs fd of the right type only.
+    #[test]
+    fn f340_verify_ns_pin_checks_nsfs_and_type() {
+        let open = |p: &str| {
+            rustix::fs::open(
+                p,
+                rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .unwrap()
+        };
+        let net = open("/proc/self/ns/net");
+        verify_ns_pin(net.as_fd(), "net", LinkNameSpaceType::Network).unwrap();
+        let msg = verify_ns_pin(
+            net.as_fd(),
+            "ipc",
+            LinkNameSpaceType::InterProcessCommunication,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(msg.contains("is a namespace of type"), "{msg}");
+        let uts = open("/proc/self/ns/uts");
+        verify_ns_pin(
+            uts.as_fd(),
+            "uts",
+            LinkNameSpaceType::HostNameAndNISDomainName,
+        )
+        .unwrap();
+        let plain = open("/proc/self/status");
+        let msg = verify_ns_pin(plain.as_fd(), "net", LinkNameSpaceType::Network)
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("not a live namespace pin"), "{msg}");
     }
 
     /// The relay's one status send never blocks and never raises `SIGPIPE`:

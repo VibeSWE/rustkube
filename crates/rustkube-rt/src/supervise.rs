@@ -53,6 +53,23 @@ pub const MAX_ATTACH: usize = 8;
 /// Exit code journaled for a container whose start failed (CRI `StartError`).
 pub const START_FAILED_EXIT: i32 = 128;
 
+/// Whether a rolled-back launch may have run its payload (F340-R3-4).
+///
+/// F340-R4-7 / R4-9 (coordinator ruling r5, upstream parity): a container
+/// left `Created` is retried by the kubelet whatever its restart policy
+/// (upstream `ShouldContainerBeRestarted`, container/helpers.go:106-109;
+/// containerd has the same window between create and exec); a definite
+/// pre-exec setup failure after the launcher ran is a consumed attempt,
+/// reported as containerd's `StartError` / exit 128 ([`START_FAILED_EXIT`]),
+/// which upstream does not restart under `Never` either.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Launched {
+    /// The launcher process was never spawned: no payload exists.
+    Never,
+    /// A launcher ran: a payload may have run (ambiguous, kept as a run).
+    Maybe,
+}
+
 /// API error with a message.
 pub type ApiErr = (ErrorCode, String);
 
@@ -1374,6 +1391,12 @@ impl Rt {
     }
 
     /// Kills and cleans up an uncommitted payload so nothing escapes anchor tracking.
+    ///
+    /// F340-R3-4: when no payload can have run ([`Launched::Never`]) the
+    /// container stays `Created` (never started): the definite
+    /// never-launched result a client retries as a start failure, never a
+    /// consumed attempt. Otherwise ([`Launched::Maybe`]) its exit is
+    /// synthesized ([`START_FAILED_EXIT`]) and kept as a run.
     #[cold]
     #[inline(never)]
     fn rollback(
@@ -1382,6 +1405,7 @@ impl Rt {
         leaf: Option<&PathBuf>,
         pidfd: Option<&OwnedFd>,
         why: &str,
+        launched: Launched,
     ) {
         let mut exited = None;
         if let Some(fd) = pidfd {
@@ -1393,9 +1417,12 @@ impl Rt {
             self.remove_leaf(id, p.clone())
         });
         emit!(
-            "RK rt launch_rolled_back id={id} reason={why} payload_exited={exited:?} cgroup_leaf={leaf}"
+            "RK rt launch_rolled_back id={id} reason={why} payload_exited={exited:?} cgroup_leaf={leaf} launched={launched:?}"
         );
         self.drop_pending_fds(&id);
+        if launched == Launched::Never {
+            return;
+        }
         let exit = pleg::classify_exit(
             WaitStatus::Exited(START_FAILED_EXIT),
             ExitVia::Synthesized,
@@ -1691,6 +1718,25 @@ impl Rt {
                 ));
             }
         }
+        // F-340: a sandbox whose namespace pins are dead (the node rebooted
+        // with a persistent run dir, or a pin was unmounted) takes no start,
+        // nor one whose pins could not be checked (retryable); the launcher
+        // verifies each pin again before `setns`.
+        match self.sandbox_pin_check(&sb_spec) {
+            crate::rt::PinCheck::Live => {}
+            crate::rt::PinCheck::Dead(why) => {
+                return Err(api_err(
+                    ErrorCode::FailedPrecondition,
+                    format!("sandbox namespaces lost: {why}; recreate the sandbox"),
+                ));
+            }
+            crate::rt::PinCheck::Inconclusive(why) => {
+                return Err(api_err(
+                    ErrorCode::Unavailable,
+                    format!("sandbox namespace pins could not be verified: {why}; retry"),
+                ));
+            }
+        }
         // Astra R5 P1-3: `--sandbox` resolves through rt's RETAINED sandbox
         // directory descriptor (`/proc/<rt>/fd/<n>/.`), never `cfg.run_dir`.
         let sandbox = self.retained_sandbox_path(&pod);
@@ -1731,7 +1777,8 @@ impl Rt {
         let (ours, mut child) = match self.spawn_launcher("container", &ls) {
             Ok(x) => x,
             Err(e) => {
-                self.rollback(id, leaf.as_ref(), None, "spawn_failed");
+                // The launcher never existed: nothing can have run.
+                self.rollback(id, leaf.as_ref(), None, "spawn_failed", Launched::Never);
                 return Err(api_err(ErrorCode::Internal, format!("launch failed: {e}")));
             }
         };
@@ -1739,7 +1786,13 @@ impl Rt {
             let handoff = Msg::for_id(launch::VOLUME_ROOT_HANDOFF, id, 0);
             if let Err(e) = wire::send(&ours, &handoff, &[fd.as_fd()]) {
                 Self::abort_launcher(ours, child);
-                self.rollback(id, leaf.as_ref(), None, "volume_root_handoff");
+                self.rollback(
+                    id,
+                    leaf.as_ref(),
+                    None,
+                    "volume_root_handoff",
+                    Launched::Maybe,
+                );
                 return Err(api_err(ErrorCode::Internal, format!("launch failed: {e}")));
             }
         }
@@ -1747,7 +1800,13 @@ impl Rt {
         for (idx, fd) in &mount_fds {
             let Ok(aux) = u32::try_from(*idx) else {
                 Self::abort_launcher(ours, child);
-                self.rollback(id, leaf.as_ref(), None, "mount_source_index");
+                self.rollback(
+                    id,
+                    leaf.as_ref(),
+                    None,
+                    "mount_source_index",
+                    Launched::Maybe,
+                );
                 return Err(api_err(ErrorCode::Internal, "mount index overflow"));
             };
             let handoff = Msg {
@@ -1756,14 +1815,20 @@ impl Rt {
             };
             if let Err(e) = wire::send(&ours, &handoff, &[fd.as_fd()]) {
                 Self::abort_launcher(ours, child);
-                self.rollback(id, leaf.as_ref(), None, "mount_source_handoff");
+                self.rollback(
+                    id,
+                    leaf.as_ref(),
+                    None,
+                    "mount_source_handoff",
+                    Launched::Maybe,
+                );
                 return Err(api_err(ErrorCode::Internal, format!("launch failed: {e}")));
             }
         }
         drop(mount_fds);
         if let Err(e) = launch::send_device_fds(ours.as_fd(), id, &device_fds) {
             Self::abort_launcher(ours, child);
-            self.rollback(id, leaf.as_ref(), None, "device_handoff");
+            self.rollback(id, leaf.as_ref(), None, "device_handoff", Launched::Maybe);
             return Err(api_err(ErrorCode::Internal, format!("launch failed: {e}")));
         }
         drop(device_fds);
@@ -1771,7 +1836,13 @@ impl Rt {
             let handoff = Msg::for_id(launch::PID_TARGET_HANDOFF, id, *tpid);
             if let Err(e) = wire::send(&ours, &handoff, &[tpidfd.as_fd()]) {
                 Self::abort_launcher(ours, child);
-                self.rollback(id, leaf.as_ref(), None, "pid_target_handoff");
+                self.rollback(
+                    id,
+                    leaf.as_ref(),
+                    None,
+                    "pid_target_handoff",
+                    Launched::Maybe,
+                );
                 return Err(api_err(ErrorCode::Internal, format!("launch failed: {e}")));
             }
         }
@@ -1780,7 +1851,7 @@ impl Rt {
             Ok(x) => x,
             Err(e) => {
                 Self::abort_launcher(ours, child);
-                self.rollback(id, leaf.as_ref(), None, "no_launched");
+                self.rollback(id, leaf.as_ref(), None, "no_launched", Launched::Maybe);
                 return Err(api_err(ErrorCode::Internal, format!("launch failed: {e}")));
             }
         };
@@ -1789,14 +1860,26 @@ impl Rt {
         let (fds3, stdin_w) = if spec.stdin && !spec.tty {
             let Some([p, o, e, i]) = fds.take4() else {
                 Self::abort_launcher(ours, child);
-                self.rollback(id, leaf.as_ref(), None, "launched_without_stdin_fds");
+                self.rollback(
+                    id,
+                    leaf.as_ref(),
+                    None,
+                    "launched_without_stdin_fds",
+                    Launched::Maybe,
+                );
                 return Err(api_err(ErrorCode::Internal, "launcher sent incomplete fds"));
             };
             ([p, o, e], Some(i))
         } else {
             let Some(fds3) = fds.take3() else {
                 Self::abort_launcher(ours, child);
-                self.rollback(id, leaf.as_ref(), None, "launched_without_fds");
+                self.rollback(
+                    id,
+                    leaf.as_ref(),
+                    None,
+                    "launched_without_fds",
+                    Launched::Maybe,
+                );
                 return Err(api_err(ErrorCode::Internal, "launcher sent no fds"));
             };
             (fds3, None)
@@ -1808,7 +1891,13 @@ impl Rt {
                 // Harmless if the anchor never parked it (it ignores unknown `Remove`s);
                 // releases the slot if a late `StoreAck` was lost to the timeout.
                 self.anchor_send(Msg::for_id(Op::Remove, id, msg.pid), None);
-                self.rollback(id, leaf.as_ref(), Some(&fds3[0]), "store_failed");
+                self.rollback(
+                    id,
+                    leaf.as_ref(),
+                    Some(&fds3[0]),
+                    "store_failed",
+                    Launched::Maybe,
+                );
                 return Err(api_err(
                     ErrorCode::ResourceExhausted,
                     format!("anchor store: {e}"),
@@ -1820,7 +1909,7 @@ impl Rt {
             Err(e) => {
                 Self::abort_launcher(ours, child);
                 self.anchor_send(Msg::for_id(Op::Remove, id, msg.pid), None);
-                self.rollback(id, leaf.as_ref(), None, "adopt_failed");
+                self.rollback(id, leaf.as_ref(), None, "adopt_failed", Launched::Maybe);
                 return Err(api_err(ErrorCode::Internal, format!("adopt: {e}")));
             }
         };
@@ -2943,6 +3032,31 @@ mod tests {
             pod_uid: Some(PodUid::new("p1").unwrap()),
             argv: vec!["/bin/true".into()],
             ..ContainerSpec::default()
+        }
+    }
+
+    /// F340-R3-4: a launcher that cannot even be spawned ran nothing: the
+    /// container stays `Created` with no exit (the definite never-launched
+    /// result), so a later start is accepted (a retryable start failure,
+    /// never a consumed attempt).
+    #[test]
+    fn f340_r3_4_a_launcher_never_spawned_leaves_the_container_created() {
+        let spec = plain_spec();
+        let id = spec.id.unwrap();
+        let (mut rt, dirs) = reopen_under_none("never-spawned", &spec, Some(Isolation::None));
+        rt.cfg.launch_bin = dirs[0].join("no-such-launcher");
+        for round in 0..2 {
+            let (code, msg) = rt.start_container(id).unwrap_err();
+            assert_eq!(code, ErrorCode::Internal, "round {round}: {msg}");
+            assert!(msg.contains("launch failed"), "round {round}: {msg}");
+            let rec = rt.journal.state().containers.get(&id).unwrap();
+            assert_eq!(rec.state, ContainerState::Created, "round {round}");
+            assert!(rec.exit.is_none(), "round {round}: an exit was synthesized");
+            assert!(rt.live(&id).is_none(), "nothing launched");
+        }
+        drop(rt);
+        for d in dirs {
+            drop(std::fs::remove_dir_all(d));
         }
     }
 

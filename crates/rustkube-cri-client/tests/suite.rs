@@ -117,8 +117,12 @@ fn now_ns() -> i64 {
 // Mock CRI runtime state
 // ============================================================================
 
+#[path = "suite/f340_r8.rs"]
+mod f340_r8;
+
 #[derive(Default)]
 struct MockState {
+    recovery: Option<f340_r8::Recovery>,
     seq: u64,
     sandboxes: BTreeMap<String, PodSandbox>,
     sandbox_ips: HashMap<String, String>,
@@ -506,6 +510,9 @@ impl Mock {
             log_path: cfg.log_path.clone(),
             ..ContainerStatus::default()
         };
+        if let Some(recovery) = &mut st.recovery {
+            recovery.created(&c, &s);
+        }
         st.containers.insert(id.clone(), (c, s));
         st.create_requests.push(r);
         Ok(CreateContainerResponse { container_id: id })
@@ -523,6 +530,11 @@ impl Mock {
         c.state = ContainerState::ContainerRunning as i32;
         s.state = c.state;
         s.started_at = now_ns();
+        let debugger = c.metadata.as_ref().is_some_and(|m| m.name == "debugger");
+        if debugger && st.recovery.as_mut().is_some_and(f340_r8::Recovery::started) {
+            st.containers.remove(&r.container_id);
+            return Err(Status::unavailable("reply lost after debugger ran"));
+        }
         Ok(StartContainerResponse {})
     }
 
@@ -547,6 +559,9 @@ impl Mock {
         r: RemoveContainerRequest,
     ) -> Result<RemoveContainerResponse, Status> {
         let mut st = self.st();
+        if let Some(recovery) = &mut st.recovery {
+            recovery.removing(&r.container_id);
+        }
         st.containers
             .remove(&r.container_id)
             .ok_or_else(|| not_found("container", &r.container_id))?;
@@ -2150,14 +2165,17 @@ async fn mounts_keep_the_pinned_volume_identity() {
     expect_volume(rt.create_container(&c).await.expect_err("symlink"));
     assert_eq!(srv.mock.count("CreateContainer"), 0);
 
-    // Replaced between create and start: start refuses and removes it.
+    // Replaced between create and start: refuse until worker cleanup.
     let c = container("u", "late", logs.path());
     rt.create_container(&c).await.expect("create");
     let dir = volume_dir(logs.path(), "u", "late");
     std::fs::rename(&dir, logs.path().join("late-old")).expect("rename");
     std::fs::create_dir(&dir).expect("impostor");
     expect_volume(rt.start_container(&c.id).await.expect_err("replaced"));
+    expect_volume(rt.start_container(&c.id).await.expect_err("still replaced"));
     assert_eq!(srv.mock.count("StartContainer"), 0);
+    assert_eq!(srv.mock.count("RemoveContainer"), 0);
+    rt.remove_container(&c.id).await.expect("worker cleanup");
     assert_eq!(srv.mock.count("RemoveContainer"), 1);
     assert!(
         rt.list_containers(Some("u"))
@@ -2860,7 +2878,7 @@ impl MountNamespaceProbe for SwappableView {
 /// Astra R2: a directly handed propagating `hostPath` is re-proven in the
 /// runtime's own view right before `StartContainer` — a runtime mount swap
 /// between create and start is refused (`Volume`) and the container is
-/// removed, never started.
+/// removed by the worker, never started.
 #[tokio::test]
 async fn direct_host_path_runtime_view_is_reproven_at_start() {
     use rk_kubelet::runtime::MountPropagation as P;
@@ -2892,6 +2910,8 @@ async fn direct_host_path_runtime_view_is_reproven_at_start() {
     assert_eq!(e.kind(), ErrorKind::Volume, "{e}");
     assert!(e.detail().contains("another inode"), "{e}");
     assert_eq!(srv.mock.count("StartContainer"), 0, "never started");
+    assert_eq!(srv.mock.count("RemoveContainer"), 0, "kept for checkpoint");
+    rt.remove_container(&c.id).await.expect("worker cleanup");
     assert_eq!(srv.mock.count("RemoveContainer"), 1, "removed");
     rt.remove_sandbox("u").await.expect("remove sandbox");
     srv.stop().await;

@@ -682,6 +682,11 @@ impl FakeApiServer {
         lock(&self.inner.state).event_patch_holds.push((needles, d));
     }
 
+    /// Drops every injected fault not taken yet ([`Self::inject_fault`]).
+    pub fn clear_faults(&self) {
+        lock(&self.inner.state).faults.clear();
+    }
+
     /// Delays every `GET` of `resource` by `d` (tokio time; the call is
     /// logged and faults are taken when it arrives, the object is read when
     /// the delay elapsed). `Duration::ZERO` removes the delay.
@@ -1405,6 +1410,9 @@ struct RtState {
     leaked: BTreeSet<String>,
     /// Remaining injected `start_container` failures per container name.
     fail_starts: HashMap<String, u32>,
+    /// F340-R4-11: a stop of an exited container fails.
+    reject_stop_exited: bool,
+    rolled_back_starts: HashMap<String, u32>,
     /// F-301: remaining device-cgroup start refusals per container name.
     devcg_refusals: HashMap<String, u32>,
     /// F-301: the reported device cgroup answer (`None` = not reported).
@@ -1412,11 +1420,27 @@ struct RtState {
     /// Remaining `start_container` calls per container name that start the
     /// container but then lose the reply (F-119).
     lose_start_replies: HashMap<String, u32>,
+    /// F340-R4-12: an Unknown container (by id) exits with this code on
+    /// its stop, before the stop returns.
+    unknown_stop_exits: HashMap<String, i32>,
+    /// F-340: like `lose_start_replies`, and the container already exited
+    /// (its script's code) when the reply is lost.
+    exit_before_lost_start_replies: HashMap<String, u32>,
+    exit_after_start_replies: HashMap<String, u32>,
     /// `list_containers` failures armed by every lost start reply (the
     /// runtime is still unreachable right after it).
     list_outage_after_lost_start: u32,
     /// `remove_container` refuses a running container (like `rustkube-rt`).
     refuse_remove_running: bool,
+    fail_removals: HashMap<String, u32>,
+    failed_create_delay: Duration,
+    successful_create_delay: Duration,
+    lose_create_reply: Option<(String, bool)>,
+    pending_create: Option<FakeContainer>,
+    lost_create_id: Option<String>,
+    remove_reply_delay: Duration,
+    start_requests: Vec<String>,
+    outage_on_failed_removal: bool,
     /// F-303: `Some` models a runtime that applies (or definitively lacks,
     /// or cannot yet tell) `Localhost` `AppArmor` and reports each running
     /// container's label; `None` = no `Localhost` support, nothing reported.
@@ -1481,6 +1505,9 @@ struct RtState {
     fail_listing_of: BTreeSet<String>,
     /// Scripted answers of `list_containers(Some(pod_uid))`, per pod.
     listing_script: HashMap<String, VecDeque<ListingStep>>,
+    /// Exits armed by [`FakeRuntime::exit_on_listing`], per pod: listings
+    /// still to pass, container name, exit code.
+    exit_on_listing: HashMap<String, (u32, String, i32)>,
     list_containers_failures: u32,
     arm_fail_list_containers_on_stop: HashMap<String, u32>,
     /// Like `RtPodRuntime`: `hostUsers: false` sandboxes are refused by
@@ -1570,6 +1597,31 @@ fn user_namespace_unsupported() -> crate::error::Error {
 }
 
 impl RtInner {
+    /// [`FakeRuntime::resolve_unknown`].
+    fn resolve_unknown(&self, id: &str, code: i32) {
+        let now = self.now_ns();
+        let mut st = lock(&self.state);
+        let held = st.hold_log_drain.contains(id);
+        let unknown = st.unknown_log_drain.contains(id);
+        let Some(c) = st.containers.get_mut(id) else {
+            return;
+        };
+        if c.info.state != ContainerRunState::Unknown {
+            return;
+        }
+        c.info.state = ContainerRunState::Exited;
+        c.info.logs_drained = if unknown { None } else { Some(!held) };
+        c.info.exit = Some(ContainerExit {
+            code,
+            signal: 0,
+            reason: if code == 0 { "Completed" } else { "Error" }.to_owned(),
+            finished_ns: now,
+        });
+        let (uid, name, attempt) = (c.info.pod_uid.clone(), c.info.name.clone(), c.info.attempt);
+        RtInner::op(&mut st, format!("exited {name}#{attempt} code={code}"));
+        RtInner::emit(&st, &uid, id, RuntimeEventKind::ContainerExited);
+    }
+
     fn now_ns(&self) -> u64 {
         system_time_ns(self.clock.now())
     }
@@ -1654,11 +1706,25 @@ impl FakeRuntime {
                     events: None,
                     leaked: BTreeSet::new(),
                     fail_starts: HashMap::new(),
+                    reject_stop_exited: false,
+                    rolled_back_starts: HashMap::new(),
                     devcg_refusals: HashMap::new(),
                     device_cgroup: None,
                     lose_start_replies: HashMap::new(),
+                    unknown_stop_exits: HashMap::new(),
+                    exit_before_lost_start_replies: HashMap::new(),
+                    exit_after_start_replies: HashMap::new(),
                     list_outage_after_lost_start: 0,
                     refuse_remove_running: false,
+                    fail_removals: HashMap::new(),
+                    failed_create_delay: Duration::ZERO,
+                    successful_create_delay: Duration::ZERO,
+                    lose_create_reply: None,
+                    pending_create: None,
+                    lost_create_id: None,
+                    remove_reply_delay: Duration::ZERO,
+                    start_requests: Vec::new(),
+                    outage_on_failed_removal: false,
                     localhost_apparmor: None,
                     apparmor_labels: HashMap::new(),
                     fail_apparmor_label_reads: 0,
@@ -1682,6 +1748,7 @@ impl FakeRuntime {
                     fail_list_containers: 0,
                     fail_listing_of: BTreeSet::new(),
                     listing_script: HashMap::new(),
+                    exit_on_listing: HashMap::new(),
                     list_containers_failures: 0,
                     arm_fail_list_containers_on_stop: HashMap::new(),
                     reject_user_namespaces: false,
@@ -1976,6 +2043,9 @@ impl FakeRuntime {
         &self,
         pod_uid: Option<&str>,
     ) -> (Option<Duration>, Result<Vec<ContainerInfo>>) {
+        if let Some((id, code)) = pod_uid.and_then(|u| self.exit_due(u)) {
+            self.inner.exit(&id, code, 0);
+        }
         let mut st = lock(&self.inner.state);
         st.list_calls += 1;
         let step = pod_uid
@@ -2014,6 +2084,19 @@ impl FakeRuntime {
                 Err(err(ErrorKind::Runtime, "injected list_containers failure")),
             );
         }
+        if let (Some(uid), Some(id)) = (pod_uid, &st.lost_create_id) {
+            let pending = st.pending_create.as_ref().filter(|c| c.info.pod_uid == uid);
+            let visible = st.containers.get(id).filter(|c| c.info.pod_uid == uid);
+            if let Some(c) = pending.or(visible) {
+                let state = if pending.is_some() {
+                    "pending"
+                } else {
+                    "visible"
+                };
+                let op = format!("relist_{state} {}#{}", c.info.name, c.info.attempt);
+                RtInner::op(&mut st, op);
+            }
+        }
         let out = st
             .containers
             .values()
@@ -2030,6 +2113,38 @@ impl FakeRuntime {
         lock(&self.inner.state)
             .listing_script
             .insert(pod_uid.to_owned(), steps.iter().copied().collect());
+    }
+
+    /// F340-R5-4: the running container `name` of `pod_uid` exits with
+    /// `code` just before the `n`-th `list_containers(Some(pod_uid))` call
+    /// from now (`n` = 1: the next one) is answered, so that listing is the
+    /// first to report the exit.
+    pub fn exit_on_listing(&self, pod_uid: &str, name: &str, n: u32, code: i32) {
+        lock(&self.inner.state)
+            .exit_on_listing
+            .insert(pod_uid.to_owned(), (n, name.to_owned(), code));
+    }
+
+    /// Counts a listing of `pod_uid` against [`Self::exit_on_listing`]: the
+    /// id and code of the running container due to exit now, if any.
+    fn exit_due(&self, pod_uid: &str) -> Option<(String, i32)> {
+        let mut st = lock(&self.inner.state);
+        let (left, _, _) = st.exit_on_listing.get_mut(pod_uid)?;
+        *left = left.saturating_sub(1);
+        if *left > 0 {
+            return None;
+        }
+        let (_, name, code) = st.exit_on_listing.remove(pod_uid)?;
+        let id = st
+            .containers
+            .values()
+            .find(|c| {
+                c.info.pod_uid == pod_uid
+                    && c.info.name == name
+                    && c.info.state == ContainerRunState::Running
+            })
+            .map(|c| c.info.id.clone())?;
+        Some((id, code))
     }
 
     /// Scripted listing answers of `pod_uid` not yet given.
@@ -2204,10 +2319,32 @@ impl FakeRuntime {
         self.race_sandbox_on_next_create(pod_uid, handler);
     }
 
-    /// Fails the next `n` `start_container` calls of containers named `name`.
+    /// F340-R4-11: when `reject`, every stop of an already exited container
+    /// fails and is logged (`stop_exited <name>#<attempt>`): a kubelet acting
+    /// on a stale snapshot (running its `preStop` again) is caught. Opt-in:
+    /// teardown legitimately stops whatever is listed, and a real runtime
+    /// treats that as done.
+    pub fn reject_stops_of_exited(&self, reject: bool) {
+        lock(&self.inner.state).reject_stop_exited = reject;
+    }
+
+    /// Fails the next `n` `start_container` calls of containers named `name`;
+    /// the container stays `Created`: the runtime's definite never-launched
+    /// result (`rustkube-rt`: the launcher was never spawned, F340-R3-4).
     pub fn fail_starts(&self, name: &str, n: u32) {
         lock(&self.inner.state)
             .fail_starts
+            .insert(name.to_owned(), n);
+    }
+
+    /// F340-R3-4: the next `n` `start_container` calls of containers named
+    /// `name` fail like `rustkube-rt`'s launch rollback once a launcher ran
+    /// (a payload may have run): no `ContainerStarted`, the container is
+    /// `Exited` with the synthesized start-failure code 128 and no start
+    /// time, and the call fails.
+    pub fn roll_back_starts(&self, name: &str, n: u32) {
+        lock(&self.inner.state)
+            .rolled_back_starts
             .insert(name.to_owned(), n);
     }
 
@@ -2235,6 +2372,43 @@ impl FakeRuntime {
         lock(&self.inner.state)
             .lose_start_replies
             .insert(name.to_owned(), n);
+    }
+
+    /// F-340: the next `n` `start_container` calls of containers named
+    /// `name` really start the container, which exits at once with its
+    /// script's code; then the reply is lost ([`ErrorKind::Timeout`]): the
+    /// next listing reports it exited.
+    pub fn exit_before_lost_start_replies(&self, name: &str, n: u32) {
+        lock(&self.inner.state)
+            .exit_before_lost_start_replies
+            .insert(name.to_owned(), n);
+    }
+
+    /// F340-R3-1: the next `n` `start_container` calls of containers named
+    /// `name` succeed, and the container has already exited with its
+    /// script's code when the reply arrives: the end-of-sync listing is the
+    /// first to report the exit.
+    pub fn exit_after_start_replies(&self, name: &str, n: u32) {
+        lock(&self.inner.state)
+            .exit_after_start_replies
+            .insert(name.to_owned(), n);
+    }
+
+    /// F-340: the sandbox of `pod_uid` turns not-ready (e.g. its namespace
+    /// pins are gone) while its containers keep running.
+    pub fn fail_sandbox_keeping_containers(&self, pod_uid: &str) {
+        let mut st = lock(&self.inner.state);
+        if let Some(s) = st.sandboxes.get_mut(pod_uid) {
+            s.1 = false;
+        }
+        RtInner::emit(&st, pod_uid, "", RuntimeEventKind::SandboxChanged);
+    }
+
+    /// Fail the next `n` removals of this ID without changing its state.
+    pub fn fail_removals(&self, id: &str, n: u32) {
+        lock(&self.inner.state)
+            .fail_removals
+            .insert(id.to_owned(), n);
     }
 
     /// Every lost start reply ([`Self::lose_start_replies`]) also fails the
@@ -2539,6 +2713,64 @@ impl FakeRuntime {
         self.inner.exit(id, code, 0);
     }
 
+    /// Report the runtime's loss of a container as an unknown exit 137.
+    pub fn lose_container_status(&self, id: &str) {
+        self.inner.exit(id, 137, 0);
+        if let Some(exit) = lock(&self.inner.state)
+            .containers
+            .get_mut(id)
+            .and_then(|c| c.info.exit.as_mut())
+        {
+            exit.reason = crate::status::REASON_STATUS_UNKNOWN.to_owned();
+        }
+    }
+
+    /// Hold successful removal replies after the record disappears.
+    pub fn delay_remove_replies(&self, delay: Duration) {
+        lock(&self.inner.state).remove_reply_delay = delay;
+    }
+
+    /// Requests received, even when the runtime never launched a payload.
+    pub fn start_requests(&self) -> Vec<String> {
+        lock(&self.inner.state).start_requests.clone()
+    }
+
+    /// Lose one successful Create reply. A late Create remains invisible
+    /// until the test completes it after an empty worker inventory.
+    pub fn lose_create_reply(&self, name: &str, late: bool) {
+        lock(&self.inner.state).lose_create_reply = Some((name.to_owned(), late));
+    }
+
+    /// Finish a Create whose caller already received a transport error.
+    pub fn finish_late_create(&self) {
+        let mut st = lock(&self.inner.state);
+        if let Some(c) = st.pending_create.take() {
+            RtInner::emit(
+                &st,
+                &c.info.pod_uid,
+                &c.info.id,
+                RuntimeEventKind::ResyncAll,
+            );
+            st.containers.insert(c.info.id.clone(), c);
+        }
+    }
+
+    /// Delay the create reply after the Created record is visible.
+    pub fn delay_successful_creates(&self, delay: Duration) {
+        lock(&self.inner.state).successful_create_delay = delay;
+    }
+
+    /// Prevent further observations after the next failed removal until
+    /// the test restores listings at the simulated process boundary.
+    pub fn outage_on_failed_removal(&self) {
+        lock(&self.inner.state).outage_on_failed_removal = true;
+    }
+
+    /// Hold failed creates before replying, with no runtime record.
+    pub fn delay_failed_creates(&self, delay: Duration) {
+        lock(&self.inner.state).failed_create_delay = delay;
+    }
+
     /// Causes `id` to report `logs_drained = Some(false)` after exiting until
     /// [`Self::finish_log_drain`] is called (simulates runtime pipe drain after exit).
     pub fn hold_log_drain(&self, id: &str) {
@@ -2591,28 +2823,47 @@ impl FakeRuntime {
     /// Resolves an [`ContainerRunState::Unknown`] container `id` to a
     /// definite exit with `code`.
     pub fn resolve_unknown(&self, id: &str, code: i32) {
-        let now = self.inner.now_ns();
-        let mut st = lock(&self.inner.state);
-        let held = st.hold_log_drain.contains(id);
-        let unknown = st.unknown_log_drain.contains(id);
-        let Some(c) = st.containers.get_mut(id) else {
-            return;
-        };
-        if c.info.state != ContainerRunState::Unknown {
-            return;
-        }
-        c.info.state = ContainerRunState::Exited;
-        c.info.logs_drained = if unknown { None } else { Some(!held) };
-        c.info.exit = Some(ContainerExit {
-            code,
-            signal: 0,
-            reason: if code == 0 { "Completed" } else { "Error" }.to_owned(),
-            finished_ns: now,
-        });
-        let (uid, name, attempt) = (c.info.pod_uid.clone(), c.info.name.clone(), c.info.attempt);
-        RtInner::op(&mut st, format!("exited {name}#{attempt} code={code}"));
-        RtInner::emit(&st, &uid, id, RuntimeEventKind::ContainerExited);
+        self.inner.resolve_unknown(id, code);
     }
+
+    /// F340-R4-12: when the kubelet stops [`ContainerRunState::Unknown`]
+    /// container `id`, it exits with `code` at once (the stop returns after
+    /// the exit is recorded): a clean exit seen right after the stop.
+    pub fn exit_unknown_on_stop(&self, id: &str, code: i32) {
+        lock(&self.inner.state)
+            .unknown_stop_exits
+            .insert(id.to_owned(), code);
+    }
+
+    fn remove_container_now(&self, id: &str) -> Result<Duration> {
+        let mut st = lock(&self.inner.state);
+        if let Some(n) = st.fail_removals.get_mut(id).filter(|n| **n > 0) {
+            *n -= 1;
+            RtInner::op(&mut st, format!("remove_failed {id}"));
+            if core::mem::take(&mut st.outage_on_failed_removal) {
+                st.fail_list_containers = u32::MAX;
+            }
+            drop(st);
+            return Err(rt_err(format!("injected remove failure for {id}")));
+        }
+        if st.refuse_remove_running && st.containers.get(id).is_some_and(|c| c.info.is_running()) {
+            RtInner::op(&mut st, format!("remove_refused {id}"));
+            drop(st);
+            return Err(rt_err(format!("container {id} is running; stop it first")));
+        }
+        if let Some(mut c) = st.containers.remove(id) {
+            if let Some(t) = c.exit_task.take() {
+                t.abort();
+            }
+            RtInner::op(
+                &mut st,
+                format!("remove {}#{}", c.info.name, c.info.attempt),
+            );
+            RtInner::emit(&st, &c.info.pod_uid, id, RuntimeEventKind::ContainerRemoved);
+        }
+        Ok(st.remove_reply_delay)
+    }
+
     fn arm_exit(&self, id: &str, script: &ContainerScript, attempt: u32) -> Option<JoinHandle<()>> {
         let after = script.exit_after?;
         let code = script.code_for(attempt);
@@ -3054,15 +3305,42 @@ impl PodRuntime for FakeRuntime {
                     exit_task: None,
                 },
             );
-            Ok(())
+            if st
+                .lose_create_reply
+                .as_ref()
+                .is_some_and(|(name, _)| *name == cfg.name)
+            {
+                if let Some((_, true)) = st.lose_create_reply.take() {
+                    st.pending_create = st.containers.remove(&cfg.id);
+                }
+                st.lost_create_id = Some(cfg.id.clone());
+                RtInner::op(
+                    &mut st,
+                    format!("create_reply_lost {}#{}", cfg.name, cfg.attempt),
+                );
+                Err(rt_err("injected lost Create reply"))
+            } else {
+                Ok(())
+            }
+        };
+        let delay = if out.is_err() {
+            st.failed_create_delay
+        } else {
+            st.successful_create_delay
         };
         drop(st);
-        ready(out)
+        async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            out
+        }
     }
 
     fn start_container(&self, id: &str) -> impl Future<Output = Result<()>> + Send {
         let now = self.inner.now_ns();
         let mut st = lock(&self.inner.state);
+        st.start_requests.push(id.to_owned());
         let name_of = st.containers.get(id).map(|c| c.info.name.clone());
         if let Some(name) = name_of {
             if let Some(n) = st.fail_starts.get_mut(&name).filter(|n| **n > 0) {
@@ -3070,6 +3348,29 @@ impl PodRuntime for FakeRuntime {
                 RtInner::op(&mut st, format!("start_failed {name}"));
                 drop(st);
                 return ready(Err(rt_err(format!("injected start failure for {name:?}"))));
+            }
+            if let Some(n) = st.rolled_back_starts.get_mut(&name).filter(|n| **n > 0) {
+                *n -= 1;
+                RtInner::op(&mut st, format!("start_rolled_back {name}"));
+                if let Some(c) = st
+                    .containers
+                    .get_mut(id)
+                    .filter(|c| c.info.state == ContainerRunState::Created)
+                {
+                    c.info.state = ContainerRunState::Exited;
+                    c.info.logs_drained = Some(true);
+                    c.info.exit = Some(ContainerExit {
+                        code: 128,
+                        signal: 0,
+                        // As the rt adapter renders it (F340-R4-9).
+                        reason: "StartError".to_owned(),
+                        finished_ns: now,
+                    });
+                    let uid = c.info.pod_uid.clone();
+                    RtInner::emit(&st, &uid, id, RuntimeEventKind::ContainerExited);
+                }
+                drop(st);
+                return ready(Err(rt_err(format!("launch failed for {name:?}"))));
             }
             if let Some(n) = st.devcg_refusals.get_mut(&name).filter(|n| **n > 0) {
                 *n -= 1;
@@ -3115,6 +3416,21 @@ impl PodRuntime for FakeRuntime {
                 if let Some(c) = st.containers.get_mut(id) {
                     c.exit_task = task;
                 }
+                if let Some(n) = st
+                    .exit_before_lost_start_replies
+                    .get_mut(&name)
+                    .filter(|n| **n > 0)
+                {
+                    *n -= 1;
+                    RtInner::op(&mut st, format!("start_reply_lost {name}#{attempt}"));
+                    st.fail_list_containers += st.list_outage_after_lost_start;
+                    drop(st);
+                    self.inner.exit(id, script.code_for(attempt), 0);
+                    return ready(Err(err(
+                        ErrorKind::Timeout,
+                        format!("injected lost start reply for {name:?}"),
+                    )));
+                }
                 if let Some(n) = st.lose_start_replies.get_mut(&name).filter(|n| **n > 0) {
                     *n -= 1;
                     RtInner::op(&mut st, format!("start_reply_lost {name}#{attempt}"));
@@ -3124,6 +3440,15 @@ impl PodRuntime for FakeRuntime {
                         ErrorKind::Timeout,
                         format!("injected lost start reply for {name:?}"),
                     )));
+                }
+                if let Some(n) = st
+                    .exit_after_start_replies
+                    .get_mut(&name)
+                    .filter(|n| **n > 0)
+                {
+                    *n -= 1;
+                    drop(st);
+                    self.inner.exit(id, script.code_for(attempt), 0);
                 }
                 return ready(Ok(()));
             }
@@ -3146,7 +3471,17 @@ impl PodRuntime for FakeRuntime {
                 if c.info.state == ContainerRunState::Unknown {
                     let op = format!("stop_unknown {}#{}", c.info.name, c.info.attempt);
                     RtInner::op(&mut st, op);
+                    let exit = st.unknown_stop_exits.remove(&id);
+                    drop(st);
+                    if let Some(code) = exit {
+                        inner.resolve_unknown(&id, code);
+                    }
                     return Ok(());
+                }
+                if c.info.state == ContainerRunState::Exited && st.reject_stop_exited {
+                    let op = format!("stop_exited {}#{}", c.info.name, c.info.attempt);
+                    RtInner::op(&mut st, op);
+                    return Err(rt_err(format!("container {id} already exited")));
                 }
                 if c.info.state != ContainerRunState::Running {
                     return Ok(());
@@ -3393,26 +3728,14 @@ impl PodRuntime for FakeRuntime {
     }
 
     fn remove_container(&self, id: &str) -> impl Future<Output = Result<()>> + Send {
-        let mut st = lock(&self.inner.state);
-        if st.refuse_remove_running && st.containers.get(id).is_some_and(|c| c.info.is_running()) {
-            RtInner::op(&mut st, format!("remove_refused {id}"));
-            drop(st);
-            return ready(Err(rt_err(format!(
-                "container {id} is running; stop it first"
-            ))));
-        }
-        if let Some(mut c) = st.containers.remove(id) {
-            if let Some(t) = c.exit_task.take() {
-                t.abort();
+        let result = self.remove_container_now(id);
+        async move {
+            let delay = result?;
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
             }
-            RtInner::op(
-                &mut st,
-                format!("remove {}#{}", c.info.name, c.info.attempt),
-            );
-            RtInner::emit(&st, &c.info.pod_uid, id, RuntimeEventKind::ContainerRemoved);
+            Ok(())
         }
-        drop(st);
-        ready(Ok(()))
     }
 
     fn list_containers(
@@ -3828,6 +4151,9 @@ pub struct FakeVolumes {
     active: Mutex<BTreeMap<String, Vec<VolumePlan>>>,
     teardowns: Mutex<Vec<String>>,
     fail_setups: Mutex<u32>,
+    /// [`Self::block_setups`]: whether setups wait, and how many wait now.
+    setup_gate: Mutex<(bool, u32)>,
+    setup_gate_cv: std::sync::Condvar,
     fail_teardowns: Mutex<u32>,
     setups: Mutex<HashMap<String, u32>>,
     teardown_delay: Mutex<Duration>,
@@ -3924,6 +4250,20 @@ impl FakeVolumes {
         *lock(&self.fail_setups) = n;
     }
 
+    /// F340-R5-4: while `block` is set, every setup waits (its
+    /// blocking-pool thread parked) before doing anything; clearing it lets
+    /// the waiting setups go on. Clear it before the test's runtime ends.
+    pub fn block_setups(&self, block: bool) {
+        lock(&self.setup_gate).0 = block;
+        self.setup_gate_cv.notify_all();
+    }
+
+    /// Setups waiting on [`Self::block_setups`] now.
+    #[must_use]
+    pub fn setups_blocked(&self) -> u32 {
+        lock(&self.setup_gate).1
+    }
+
     /// Fails the next `n` teardowns.
     pub fn fail_teardowns(&self, n: u32) {
         *lock(&self.fail_teardowns) = n;
@@ -3972,6 +4312,19 @@ impl FakeVolumes {
 
 impl VolumeManager for FakeVolumes {
     fn setup(&self, pod_uid: &str, plans: &[VolumePlan]) -> Result<PodVolumes> {
+        {
+            let mut g = lock(&self.setup_gate);
+            if g.0 {
+                g.1 += 1;
+                while g.0 {
+                    g = self
+                        .setup_gate_cv
+                        .wait(g)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                g.1 -= 1;
+            }
+        }
         {
             let mut f = lock(&self.fail_setups);
             if *f > 0 {

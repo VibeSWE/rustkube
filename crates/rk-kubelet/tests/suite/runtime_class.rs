@@ -244,12 +244,23 @@ async fn unknown_init_container_state_blocks_app_containers() {
         "the indeterminate container is stopped"
     );
     assert!(!running(&h, "unk"));
-    // A definite exit 0 completes initialisation.
+    // F340-R3-6: upstream selected the restart with the stop: even a
+    // definite exit 0 is replaced (`computeInitContainerActions`), and the
+    // replacement's completion initialises the pod.
+    h.rt.script(
+        "init",
+        ContainerScript::exits_after(Duration::from_secs(1), 0),
+    );
     h.rt.resolve_unknown(&init_id, 0);
     wait_until("app running", Duration::from_secs(30), || {
         running(&h, "unk")
     })
     .await;
+    assert!(
+        !h.ops_matching("start init#1").is_empty(),
+        "the unknown init container was not replaced: {:?}",
+        h.rt.op_names()
+    );
     h.kubelet.shutdown().await;
 }
 

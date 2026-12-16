@@ -2719,6 +2719,7 @@ dependencies = [
  "http",
  "hyper-util",
  "prost 0.13.5",
+ "rk-api-core",
  "rk-kubelet",
  "rustix 1.1.6",
  "tokio",
