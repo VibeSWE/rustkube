@@ -68,6 +68,12 @@ use crate::webhook::dispatch::{Retype, TypedRetype, from_value, to_value};
 /// the decoded connect options, e.g. `PodExecOptions`; a mutating plugin may
 /// rewrite them). Any error rejects the request with the error's `Status`.
 pub trait AdmissionPlugin: Send + Sync + 'static {
+    /// Optional stable plugin identifier (used by internal loopbacks that
+    /// intentionally omit a specific external-only guard plugin).
+    fn name(&self) -> Option<&str> {
+        None
+    }
+
     /// Mutating phase.
     ///
     /// # Errors

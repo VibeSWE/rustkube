@@ -1476,6 +1476,16 @@ impl<S: KvStore> ApiPipeline<S> {
         self.with_shared_authorizer(Arc::new(authz))
     }
 
+    /// Removes every registered [`crate::admission::AdmissionPlugin`] whose
+    /// [`crate::admission::AdmissionPlugin::name`] equals `name` from this
+    /// pipeline view (used by private internal loopbacks that omit an
+    /// external-only guard plugin while sharing all other pipeline state).
+    #[must_use]
+    pub fn without_admission_plugin(mut self, name: &str) -> Self {
+        self.admission_plugins.retain(|p| p.name() != Some(name));
+        self
+    }
+
     /// Like [`Self::with_authorizer_override`], accepting a pre-wrapped
     /// `Arc<dyn Authorizer>`.
     #[must_use]
