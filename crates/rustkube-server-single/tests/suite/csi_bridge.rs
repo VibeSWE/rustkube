@@ -5425,3 +5425,81 @@ async fn csi_bridge_r16_03_pending_stage_retires_while_only_the_recreated_pv_is_
     host.shutdown();
     b.stop().await;
 }
+
+/// F-325. A joined worker starts with no built-in driver after a reboot.
+/// No mock mounts are added to its fresh mount table. The pod disappeared
+/// from the API while it was down and its external driver still has both
+/// operations. Only the journals link this worker to the old publication.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_only_worker_reclaims_a_deleted_pod_without_another_setup() {
+    use rustkube_server_single::csi::LocalCsi;
+
+    const HANDLE: &str = "h-external-reboot";
+    let b = Box::pin(Bridge::start()).await;
+    b.bind("ext", "pv-ext", REC, HANDLE, |_| {}).await;
+    let p = b.create_pod(pod("ext-old", NODE, "ext", false)).await;
+    let uid = &p.metadata.uid;
+    let plan = b.planned_csi(&p).await;
+    let target = Bridge::publish_direct(&b.node_csi, uid, &plan)
+        .await
+        .unwrap();
+    let journal = target.parent().unwrap().join("vol_data.json");
+    let driver = &b.rec.mock;
+    assert_eq!(applied(driver, HANDLE), (1, 1));
+    assert!(journal.is_file());
+    b.node_csi.shutdown();
+    delete_pod_now(&b, "ext-old").await;
+
+    // The loopback applies the caller identity supplied by the node client.
+    let root = csi_root(&b.data.join("kubelet"));
+    let stage = rk_volume_manager::KubeletPaths::new(root.clone())
+        .csi_global_dir(REC, HANDLE)
+        .join("vol_data.json");
+    let host = Arc::new(
+        NodeCsi::start_local_node_client(
+            &LocalCsi::Disabled,
+            &root,
+            &b.reg_dir,
+            NODE,
+            b.handle.loopback(),
+        )
+        .expect("start the external-only worker")
+        .with_timeout(WAIT),
+    );
+    assert!(host.driver().is_none() && host.syncs_csi_node());
+    let registry = host.plugin_registry();
+    assert!(registry.wait_for_driver(REC, WAIT).await.is_some());
+    eventually("completed external recovery", || async {
+        host.volumes_in_use_synced().is_ok().then_some(())
+    })
+    .await;
+    assert!(in_use(&host, REC, HANDLE));
+    assert!(journal.is_file() && stage.is_file());
+    assert_eq!(called(driver, "NodeUnpublishVolume", HANDLE), 0);
+
+    // A refused unstage must not clear recorded usage. The pod can be
+    // released as soon as its own unpublish has completed.
+    driver.fail_next(NODE_UNSTAGE_VOLUME, Code::Internal, "stage retained", 100);
+    Bridge::unpublish_direct(&host, uid).await;
+    eventually("first refused unstage", || async {
+        (called(driver, "NodeUnstageVolume", HANDLE) > 0).then_some(())
+    })
+    .await;
+    assert_eq!(calls_for(driver, "NodeUnpublishVolume", uid), 1);
+    assert_eq!(applied(driver, HANDLE), (1, 0));
+    assert!(!journal.exists());
+    assert!(stage.is_file() && in_use(&host, REC, HANDLE));
+
+    driver.clear_faults();
+    eventually("stage released and no longer reported", || async {
+        (applied(driver, HANDLE) == (0, 0) && !in_use(&host, REC, HANDLE)).then_some(())
+    })
+    .await;
+    assert!(!stage.exists());
+    assert_eq!(called(driver, "NodeStageVolume", HANDLE), 1);
+    assert_eq!(called(driver, "NodePublishVolume", HANDLE), 1);
+    assert_eq!(called(driver, "NodeUnpublishVolume", HANDLE), 1);
+    assert!(called(driver, "NodeUnstageVolume", HANDLE) >= 2);
+    host.shutdown();
+    b.stop().await;
+}
