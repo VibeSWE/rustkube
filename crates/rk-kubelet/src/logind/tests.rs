@@ -307,7 +307,9 @@ fn detects_vendor_and_admin_inhibit_delay_overrides() {
     );
 
     let root = std::env::temp_dir().join(format!("rk-logind-override-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    if root.exists() {
+        std::fs::remove_dir_all(&root).expect("clean stale dir");
+    }
     let etc = root.join("etc");
     let usr = root.join("usr");
     std::fs::create_dir_all(&etc).expect("mkdir etc");
