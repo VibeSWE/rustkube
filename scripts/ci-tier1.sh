@@ -392,6 +392,8 @@ run_step "isolated CI phase and budget tests" bash scripts/test-ci-tier1.sh
 run_step "load-test unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -s tools/load-test -p test_load_test.py
 run_step "forge-pgo syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/forge-pgo/forge_pgo.py tools/forge-pgo/test_unit.py
 run_step "forge-pgo unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -s tools/forge-pgo -p test_unit.py
+run_step "bench-cargo-vs-forge syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/bench-cargo-vs-forge/bench.py tools/bench-cargo-vs-forge/report.py tools/bench-cargo-vs-forge/test_unit.py
+run_step "bench-cargo-vs-forge unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -s tools/bench-cargo-vs-forge -p test_unit.py
 run_step "Colab job routing and result tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -s tools/colab-offload -p test_unit.py
 run_step "ClusterLoader2 unit tests" python3 -IB tools/clusterloader2/test_unit.py
 for script in tools/clusterloader2/*.sh; do
