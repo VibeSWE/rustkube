@@ -92,6 +92,8 @@ struct NodeEdges {
     /// PVCs referenced by non-terminal Pods (`persistentvolumeclaims/status`).
     live_pvcs: NsNames,
     service_accounts: NsNames,
+    /// DRA `resource.k8s.io/resourceclaims` referenced by Pods bound to this node.
+    resource_claims: NsNames,
     pods: u32,
 }
 
@@ -103,6 +105,7 @@ impl NodeEdges {
             && self.pvcs.is_empty()
             && self.live_pvcs.is_empty()
             && self.service_accounts.is_empty()
+            && self.resource_claims.is_empty()
     }
 }
 
@@ -156,6 +159,8 @@ pub struct PodRefs {
     pub configmaps: Vec<String>,
     /// PersistentVolumeClaim names.
     pub pvcs: Vec<String>,
+    /// DRA `resource.k8s.io` ResourceClaim names referenced by this Pod.
+    pub resource_claims: Vec<String>,
     /// ServiceAccount name (empty: no ServiceAccount edge; upstream never
     /// defaults an empty `spec.serviceAccountName` to `default`).
     pub service_account: String,
@@ -171,6 +176,7 @@ struct StoredPodRefs {
     secrets: Box<[Arc<str>]>,
     configmaps: Box<[Arc<str>]>,
     pvcs: Box<[Arc<str>]>,
+    resource_claims: Box<[Arc<str>]>,
     service_account: Option<Arc<str>>,
     terminal: bool,
 }
@@ -180,6 +186,7 @@ enum PodRefKind<'a> {
     ConfigMap(&'a str),
     Pvc(&'a str),
     EphemeralPvc(&'a str, &'a str),
+    ResourceClaim(&'a str),
 }
 
 fn push_unique(v: &mut Vec<String>, s: &str) {
@@ -217,6 +224,29 @@ fn visit_env(
             if !f(PodRefKind::ConfigMap(&r.local_object_reference.name)) {
                 return false;
             }
+        }
+    }
+    true
+}
+
+fn visit_pod_resource_claims(pod: &Pod, f: &mut impl FnMut(PodRefKind<'_>) -> bool) -> bool {
+    for rc in &pod.spec.resource_claims {
+        if let Some(name) = rc.resource_claim_name.as_deref() {
+            if !f(PodRefKind::ResourceClaim(name)) {
+                return false;
+            }
+        }
+    }
+    for rcs in &pod.status.resource_claim_statuses {
+        if let Some(name) = rcs.resource_claim_name.as_deref() {
+            if !f(PodRefKind::ResourceClaim(name)) {
+                return false;
+            }
+        }
+    }
+    if let Some(ext) = &pod.status.extended_resource_claim_status {
+        if !f(PodRefKind::ResourceClaim(&ext.resource_claim_name)) {
+            return false;
         }
     }
     true
@@ -286,7 +316,7 @@ fn visit_pod_sources(pod: &Pod, mut f: impl FnMut(PodRefKind<'_>) -> bool) -> bo
             return false;
         }
     }
-    true
+    visit_pod_resource_claims(pod, &mut f)
 }
 
 /// `true` iff `s == "{a}-{b}"`, without allocating a formatted `String`.
@@ -343,24 +373,31 @@ fn pod_matches_stored(pod: &Pod, stored: &StoredPodRefs) -> bool {
         return stored.service_account.is_none()
             && stored.secrets.is_empty()
             && stored.configmaps.is_empty()
-            && stored.pvcs.is_empty();
+            && stored.pvcs.is_empty()
+            && stored.resource_claims.is_empty();
     }
     if stored.service_account.as_deref().unwrap_or("") != spec.service_account_name.as_str() {
         return false;
     }
-    if stored.secrets.len() > 64 || stored.configmaps.len() > 64 || stored.pvcs.len() > 64 {
+    if stored.secrets.len() > 64
+        || stored.configmaps.len() > 64
+        || stored.pvcs.len() > 64
+        || stored.resource_claims.len() > 64
+    {
         return false;
     }
-    let (mut seen_secrets, mut seen_cms, mut seen_pvcs) = (0u64, 0u64, 0u64);
+    let (mut seen_secrets, mut seen_cms, mut seen_pvcs, mut seen_claims) = (0u64, 0u64, 0u64, 0u64);
     let ok = visit_pod_sources(pod, |kind| match kind {
         PodRefKind::Secret(s) => mark_seen(&stored.secrets, &mut seen_secrets, s),
         PodRefKind::ConfigMap(cm) => mark_seen(&stored.configmaps, &mut seen_cms, cm),
         PodRefKind::Pvc(pvc) => mark_seen(&stored.pvcs, &mut seen_pvcs, pvc),
         PodRefKind::EphemeralPvc(p, v) => mark_seen_hyphen(&stored.pvcs, &mut seen_pvcs, p, v),
+        PodRefKind::ResourceClaim(rc) => mark_seen(&stored.resource_claims, &mut seen_claims, rc),
     });
     ok && all_seen(seen_secrets, stored.secrets.len())
         && all_seen(seen_cms, stored.configmaps.len())
         && all_seen(seen_pvcs, stored.pvcs.len())
+        && all_seen(seen_claims, stored.resource_claims.len())
 }
 
 fn slice_eq_arc(a: &[String], b: &[Arc<str>]) -> bool {
@@ -377,6 +414,7 @@ fn refs_eq_stored(refs: &PodRefs, stored: &StoredPodRefs) -> bool {
         && slice_eq_arc(&refs.secrets, &stored.secrets)
         && slice_eq_arc(&refs.configmaps, &stored.configmaps)
         && slice_eq_arc(&refs.pvcs, &stored.pvcs)
+        && slice_eq_arc(&refs.resource_claims, &stored.resource_claims)
 }
 
 /// `metadata.annotations` key marking a kubelet mirror Pod.
@@ -427,6 +465,7 @@ pub fn pod_refs(pod: &Pod) -> Option<PodRefs> {
                     refs.pvcs.push(format!("{pod_name}-{vol_name}"));
                 }
             }
+            PodRefKind::ResourceClaim(rc) => push_unique(&mut refs.resource_claims, rc),
         }
         true
     });
@@ -533,6 +572,11 @@ impl GraphInner {
             .into_iter()
             .map(|pvc| intern_edge_name(edges.map(|e| &e.pvcs), ns, pvc))
             .collect();
+        let resource_claims = refs
+            .resource_claims
+            .into_iter()
+            .map(|rc| intern_edge_name(edges.map(|e| &e.resource_claims), ns, rc))
+            .collect();
         let service_account = (!refs.service_account.is_empty()).then(|| {
             intern_edge_name(edges.map(|e| &e.service_accounts), ns, refs.service_account)
         });
@@ -541,6 +585,7 @@ impl GraphInner {
             secrets,
             configmaps,
             pvcs,
+            resource_claims,
             service_account,
             terminal: refs.terminal,
         }
@@ -556,6 +601,7 @@ impl GraphInner {
         ns_add(&mut edges.secrets, ns, &refs.secrets);
         ns_add(&mut edges.configmaps, ns, &refs.configmaps);
         ns_add(&mut edges.pvcs, ns, &refs.pvcs);
+        ns_add(&mut edges.resource_claims, ns, &refs.resource_claims);
         if !refs.terminal {
             ns_add(&mut edges.live_pvcs, ns, &refs.pvcs);
         }
@@ -572,6 +618,7 @@ impl GraphInner {
         ns_remove(&mut edges.secrets, ns, &refs.secrets);
         ns_remove(&mut edges.configmaps, ns, &refs.configmaps);
         ns_remove(&mut edges.pvcs, ns, &refs.pvcs);
+        ns_remove(&mut edges.resource_claims, ns, &refs.resource_claims);
         if !refs.terminal {
             ns_remove(&mut edges.live_pvcs, ns, &refs.pvcs);
         }
@@ -677,6 +724,13 @@ pub enum GraphObject<'a> {
     /// Cluster-scoped `storage.k8s.io` VolumeAttachment (reachable from the
     /// node its `spec.nodeName` names, with or without Pods).
     VolumeAttachment {
+        /// Name.
+        name: &'a str,
+    },
+    /// Namespaced `resource.k8s.io` ResourceClaim referenced by a Pod bound to the node.
+    ResourceClaim {
+        /// Namespace.
+        namespace: &'a str,
         /// Name.
         name: &'a str,
     },
@@ -1007,6 +1061,9 @@ impl NodeGraph {
             GraphObject::ServiceAccount { namespace, name } => {
                 ns_contains(&edges.service_accounts, namespace, name)
             }
+            GraphObject::ResourceClaim { namespace, name } => {
+                ns_contains(&edges.resource_claims, namespace, name)
+            }
             // Answered above, independent of the node's Pod edges.
             GraphObject::VolumeAttachment { .. } | GraphObject::PodCertificateRequest { .. } => {
                 false
@@ -1086,6 +1143,11 @@ pub fn node_rules() -> Vec<Rule> {
         Rule::new(READ)
             .groups(["node.k8s.io"])
             .resources(["runtimeclasses"]),
+        Rule::new([
+            "get", "list", "watch", "create", "update", "patch", "delete",
+        ])
+        .groups(["resource.k8s.io"])
+        .resources(["resourceslices"]),
     ]
 }
 
@@ -1185,6 +1247,7 @@ impl NodeAuthorizer {
                     | "serviceaccounts"
             ),
             "storage.k8s.io" => res.resource == "volumeattachments",
+            "resource.k8s.io" => res.resource == "resourceclaims",
             "certificates.k8s.io" => {
                 !self.graph_only
                     && res.resource == "podcertificaterequests"
@@ -1253,7 +1316,13 @@ impl NodeAuthorizer {
             ("", "persistentvolumes", "") => self.get_only(node, verb, res.name, |name| {
                 GraphObject::PersistentVolume { name }
             }),
-            ("", "secrets" | "configmaps" | "persistentvolumeclaims" | "persistentvolumes", _) => {
+            // Upstream DRA NodeAuthorizer: named `get` of `resource.k8s.io`
+            // `resourceclaims` referenced by a Pod bound to this node.
+            ("resource.k8s.io", "resourceclaims", "") => {
+                self.read_resource_claim(node, verb, res.name, ns)
+            }
+            ("", "secrets" | "configmaps" | "persistentvolumeclaims" | "persistentvolumes", _)
+            | ("resource.k8s.io", "resourceclaims", _) => {
                 (NO, "subresource access is not allowed for nodes")
             }
             ("", "serviceaccounts", "token") => {
@@ -1411,6 +1480,16 @@ impl NodeAuthorizer {
             return (NO, "can only get individual resources of this type");
         }
         self.path(node, name, object)
+    }
+
+    fn read_resource_claim(&self, node: &str, verb: &str, name: &str, ns: &str) -> Verdict {
+        if ns.is_empty() {
+            return (NO, "can only read namespaced object of this type");
+        }
+        self.get_only(node, verb, name, |name| GraphObject::ResourceClaim {
+            namespace: ns,
+            name,
+        })
     }
 
     fn read_namespaced(
@@ -2485,5 +2564,346 @@ mod tests {
         assert_eq!(get("secrets", "env-secret"), Decision::Allow);
         assert_eq!(get("configmaps", "env-cm"), Decision::Allow);
         assert_eq!(get("secrets", "env-cm"), NO);
+    }
+
+    #[test]
+    fn dra_resource_claims_graph_gated_and_resourceslices_allowed() {
+        use rk_api_core::{
+            PodExtendedResourceClaimStatus, PodResourceClaim, PodResourceClaimStatus,
+        };
+        let graph = Arc::new(NodeGraph::new());
+        let authz = NodeAuthorizer::new(Arc::clone(&graph));
+        let g = vec![GROUP_SYSTEM_NODES.to_owned()];
+        let mut p = pod("ns", "gpu-pod", "node-a", "", "");
+        p.spec.resource_claims.push(PodResourceClaim {
+            name: "direct".to_owned(),
+            resource_claim_name: Some("claim-direct".to_owned()),
+            resource_claim_template_name: None,
+        });
+        p.status
+            .resource_claim_statuses
+            .push(PodResourceClaimStatus {
+                name: "tmpl".to_owned(),
+                resource_claim_name: Some("claim-from-template".to_owned()),
+            });
+        p.status.extended_resource_claim_status = Some(Box::new(PodExtendedResourceClaimStatus {
+            resource_claim_name: "claim-extended".to_owned(),
+            request_mappings: None,
+        }));
+        graph.upsert_pod(&p);
+
+        let ask = |node: &str, verb: &str, ns: &str, res: ResourceAttrs<'_>| {
+            decide(&authz, node, &g, verb, ns, res)
+        };
+        for claim in ["claim-direct", "claim-from-template", "claim-extended"] {
+            assert_eq!(
+                ask(
+                    "system:node:node-a",
+                    "get",
+                    "ns",
+                    ResourceAttrs::new("resource.k8s.io", "resourceclaims").name(claim)
+                ),
+                Decision::Allow,
+                "bound node may get {claim}"
+            );
+            assert_eq!(
+                ask(
+                    "system:node:node-b",
+                    "get",
+                    "ns",
+                    ResourceAttrs::new("resource.k8s.io", "resourceclaims").name(claim)
+                ),
+                NO,
+                "other node denied {claim}"
+            );
+        }
+        // List / watch / subresource denied for resourceclaims.
+        assert_eq!(
+            ask(
+                "system:node:node-a",
+                "list",
+                "ns",
+                ResourceAttrs::new("resource.k8s.io", "resourceclaims")
+            ),
+            NO
+        );
+        assert_eq!(
+            ask(
+                "system:node:node-a",
+                "get",
+                "ns",
+                ResourceAttrs::new("resource.k8s.io", "resourceclaims")
+                    .name("claim-direct")
+                    .subresource("status")
+            ),
+            NO
+        );
+        // ResourceSlices are allowed by node_rules().
+        assert_eq!(
+            ask(
+                "system:node:node-a",
+                "create",
+                "",
+                ResourceAttrs::new("resource.k8s.io", "resourceslices")
+            ),
+            Decision::Allow
+        );
+        // Deleting the pod removes the claim edges cleanly.
+        graph.delete_pod("ns", "gpu-pod");
+        assert_eq!(
+            ask(
+                "system:node:node-a",
+                "get",
+                "ns",
+                ResourceAttrs::new("resource.k8s.io", "resourceclaims").name("claim-direct")
+            ),
+            NO
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn dra_graph_gating_subresource_reason_and_pod_matches_stored_edges() {
+        use std::collections::BTreeMap;
+
+        use rk_api_core::{
+            ConfigMapVolumeSource, LocalObjectReference, PodExtendedResourceClaimStatus,
+            PodResourceClaim,
+        };
+
+        let graph = Arc::new(NodeGraph::new());
+        let authz = NodeAuthorizer::new(graph);
+        let groups = vec![GROUP_SYSTEM_NODES.to_owned()];
+
+        let make_attrs = |res: ResourceAttrs<'static>| {
+            Attributes::new(AuthzRequest {
+                user: UserInfo::new("system:node:node-a", &groups),
+                verb: "get",
+                namespace: "ns",
+                target: Target::Resource(res),
+            })
+        };
+
+        // is_graph_gated must gate resourceclaims and NOT resourceslices.
+        assert!(authz.is_graph_gated(&make_attrs(
+            ResourceAttrs::new("resource.k8s.io", "resourceclaims").name("c1")
+        )));
+        assert!(!authz.is_graph_gated(&make_attrs(
+            ResourceAttrs::new("resource.k8s.io", "resourceslices").name("s1")
+        )));
+
+        // Subresource denial on resourceclaims must hit the explicit subresource arm.
+        let sub_verdict = authz.evaluate(&make_attrs(
+            ResourceAttrs::new("resource.k8s.io", "resourceclaims")
+                .name("c1")
+                .subresource("status"),
+        ));
+        assert_eq!(
+            sub_verdict,
+            (NO, "subresource access is not allowed for nodes")
+        );
+
+        let arc_box = |prefix: &str, count: usize| -> Box<[Arc<str>]> {
+            (0..count)
+                .map(|i| Arc::from(format!("{prefix}-{i}")))
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        };
+        let empty_box = || -> Box<[Arc<str>]> { Vec::new().into_boxed_slice() };
+        let plain_pod = |name: &str| Pod {
+            metadata: ObjectMeta {
+                namespace: "ns".to_owned(),
+                name: name.to_owned(),
+                ..ObjectMeta::default()
+            },
+            spec: PodSpec {
+                node_name: "node-a".to_owned(),
+                ..PodSpec::default()
+            },
+            ..Pod::default()
+        };
+        let stored_empty = || StoredPodRefs {
+            node: Arc::from("node-a"),
+            terminal: false,
+            service_account: None,
+            secrets: empty_box(),
+            configmaps: empty_box(),
+            pvcs: empty_box(),
+            resource_claims: empty_box(),
+        };
+
+        // Base matching normal pod + StoredPodRefs.
+        let mut p = plain_pod("p");
+        p.spec.resource_claims.push(PodResourceClaim {
+            name: "rc".to_owned(),
+            resource_claim_name: Some("claim-1".to_owned()),
+            resource_claim_template_name: None,
+        });
+        let stored_base = StoredPodRefs {
+            resource_claims: vec![Arc::from("claim-1")].into_boxed_slice(),
+            ..stored_empty()
+        };
+        assert!(pod_matches_stored(&p, &stored_base));
+        let refs = pod_refs(&p).unwrap();
+        assert!(refs_eq_stored(&refs, &stored_base));
+
+        // Stored has an extra resource claim not on pod -> false.
+        let pod_no_claims = plain_pod("p");
+        assert!(!pod_matches_stored(&pod_no_claims, &stored_base));
+
+        // Pod has extended_resource_claim_status not in stored -> false.
+        let mut pod_ext = plain_pod("p-ext");
+        pod_ext.status.extended_resource_claim_status =
+            Some(Box::new(PodExtendedResourceClaimStatus {
+                resource_claim_name: "claim-ext".to_owned(),
+                request_mappings: None,
+            }));
+        assert!(!pod_matches_stored(&pod_ext, &stored_empty()));
+
+        // Mirror pod must match only when all stored reference sets are empty.
+        let mut mirror = plain_pod("mirror");
+        mirror
+            .metadata
+            .annotations
+            .get_or_insert_with(BTreeMap::new)
+            .insert(MIRROR_POD_ANNOTATION.to_owned(), "hash".to_owned());
+        assert!(pod_matches_stored(&mirror, &stored_empty()));
+        for bad in [
+            StoredPodRefs {
+                secrets: vec![Arc::from("s")].into_boxed_slice(),
+                ..stored_empty()
+            },
+            StoredPodRefs {
+                configmaps: vec![Arc::from("cm")].into_boxed_slice(),
+                ..stored_empty()
+            },
+            StoredPodRefs {
+                pvcs: vec![Arc::from("pvc")].into_boxed_slice(),
+                ..stored_empty()
+            },
+            StoredPodRefs {
+                resource_claims: vec![Arc::from("rc")].into_boxed_slice(),
+                ..stored_empty()
+            },
+        ] {
+            assert!(!pod_matches_stored(&mirror, &bad));
+        }
+
+        // Exact 64-entry boundary succeeds for all four slices; 65 entries returns false
+        // for each slice independently.
+        let mut pod_64 = plain_pod("p64");
+        for i in 0..64 {
+            pod_64.spec.image_pull_secrets.push(LocalObjectReference {
+                name: format!("sec-{i}"),
+            });
+            pod_64.spec.volumes.push(Volume {
+                name: format!("cm-v-{i}"),
+                volume_source: VolumeSource {
+                    config_map: Some(Box::new(ConfigMapVolumeSource {
+                        local_object_reference: LocalObjectReference {
+                            name: format!("cm-{i}"),
+                        },
+                        ..ConfigMapVolumeSource::default()
+                    })),
+                    ..VolumeSource::default()
+                },
+            });
+            pod_64.spec.volumes.push(Volume {
+                name: format!("pvc-v-{i}"),
+                volume_source: VolumeSource {
+                    persistent_volume_claim: Some(Box::new(PersistentVolumeClaimVolumeSource {
+                        claim_name: format!("pvc-{i}"),
+                        read_only: false,
+                    })),
+                    ..VolumeSource::default()
+                },
+            });
+            pod_64.spec.resource_claims.push(PodResourceClaim {
+                name: format!("rc-ref-{i}"),
+                resource_claim_name: Some(format!("rc-{i}")),
+                resource_claim_template_name: None,
+            });
+        }
+        let stored_64 = StoredPodRefs {
+            secrets: arc_box("sec", 64),
+            configmaps: arc_box("cm", 64),
+            pvcs: arc_box("pvc", 64),
+            resource_claims: arc_box("rc", 64),
+            ..stored_empty()
+        };
+        assert!(pod_matches_stored(&pod_64, &stored_64));
+
+        // Each slice independently exceeding 64 returns false even when the pod matches all 65 entries.
+        let mut pod_sec65 = plain_pod("p-sec65");
+        let mut pod_cm65 = plain_pod("p-cm65");
+        let mut pod_pvc65 = plain_pod("p-pvc65");
+        let mut pod_rc65 = plain_pod("p-rc65");
+        for i in 0..65 {
+            pod_sec65
+                .spec
+                .image_pull_secrets
+                .push(LocalObjectReference {
+                    name: format!("sec-{i}"),
+                });
+            pod_cm65.spec.volumes.push(Volume {
+                name: format!("cm-v-{i}"),
+                volume_source: VolumeSource {
+                    config_map: Some(Box::new(ConfigMapVolumeSource {
+                        local_object_reference: LocalObjectReference {
+                            name: format!("cm-{i}"),
+                        },
+                        ..ConfigMapVolumeSource::default()
+                    })),
+                    ..VolumeSource::default()
+                },
+            });
+            pod_pvc65.spec.volumes.push(Volume {
+                name: format!("pvc-v-{i}"),
+                volume_source: VolumeSource {
+                    persistent_volume_claim: Some(Box::new(PersistentVolumeClaimVolumeSource {
+                        claim_name: format!("pvc-{i}"),
+                        read_only: false,
+                    })),
+                    ..VolumeSource::default()
+                },
+            });
+            pod_rc65.spec.resource_claims.push(PodResourceClaim {
+                name: format!("rc-ref-{i}"),
+                resource_claim_name: Some(format!("rc-{i}")),
+                resource_claim_template_name: None,
+            });
+        }
+        for (pod_over, over) in [
+            (
+                &pod_sec65,
+                StoredPodRefs {
+                    secrets: arc_box("sec", 65),
+                    ..stored_empty()
+                },
+            ),
+            (
+                &pod_cm65,
+                StoredPodRefs {
+                    configmaps: arc_box("cm", 65),
+                    ..stored_empty()
+                },
+            ),
+            (
+                &pod_pvc65,
+                StoredPodRefs {
+                    pvcs: arc_box("pvc", 65),
+                    ..stored_empty()
+                },
+            ),
+            (
+                &pod_rc65,
+                StoredPodRefs {
+                    resource_claims: arc_box("rc", 65),
+                    ..stored_empty()
+                },
+            ),
+        ] {
+            assert!(!pod_matches_stored(pod_over, &over));
+        }
     }
 }

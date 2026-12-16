@@ -767,14 +767,29 @@ async fn dispatch_route(
             None => body::from_route_error(&route::RouteError::NotFound),
         },
         Route::Metrics => handle_metrics(),
-        Route::MetricsCadvisor | Route::MetricsProbes | Route::MetricsResource => {
-            let endpoint = match route {
-                Route::MetricsCadvisor => MetricsEndpoint::Cadvisor,
-                Route::MetricsProbes => MetricsEndpoint::Probes,
-                _ => MetricsEndpoint::Resource,
-            };
-            let negotiation = compress::negotiate(req.headers());
-            handle_metrics_endpoint(state, negotiation, endpoint).await
+        Route::MetricsCadvisor => {
+            handle_metrics_endpoint(
+                state,
+                compress::negotiate(req.headers()),
+                MetricsEndpoint::Cadvisor,
+            )
+            .await
+        }
+        Route::MetricsProbes => {
+            handle_metrics_endpoint(
+                state,
+                compress::negotiate(req.headers()),
+                MetricsEndpoint::Probes,
+            )
+            .await
+        }
+        Route::MetricsResource => {
+            handle_metrics_endpoint(
+                state,
+                compress::negotiate(req.headers()),
+                MetricsEndpoint::Resource,
+            )
+            .await
         }
         Route::Pods => match state.backend.kubelet_pods().await {
             Ok(bytes) => {

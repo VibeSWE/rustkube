@@ -57,9 +57,9 @@ use crate::authz::{
     AuthorizerSet, BootstrapPhaseGate, BootstrapPlan, CORE_CONTROLLERS, CorednsAddonAuthorizer,
     DefaultServiceCidrReconcilerAuthorizer, KubernetesServiceEndpointsAuthorizer,
     KubernetesSliceReconcilerAuthorizer, MARKER_UPGRADE_PENDING, NodeConfigCreateGuard,
-    StartupRbac, USER_CONTROLLER_MANAGER, USER_GARBAGE_COLLECTOR, build_authorizer_with_modes,
-    controller_manager_identity, load_rbac_for_startup, load_rbac_snapshot_from_store,
-    node_controller_identity, write_bootstrap_marker,
+    StartupRbac, USER_CONTROLLER_MANAGER, USER_GARBAGE_COLLECTOR, controller_manager_identity,
+    load_rbac_for_startup, load_rbac_snapshot_from_store, node_controller_identity,
+    write_bootstrap_marker,
 };
 use crate::bootstrap::{
     BootstrapOutcome, bootstrap_cluster_with_outcome, run_default_service_cidr_reconciler,
@@ -698,7 +698,7 @@ where
         internal_controllers: controller_authz,
         internal_bootstrap: bootstrap_authz,
         node_graph,
-    } = match build_authorizer_with_modes(
+    } = match crate::authz::build_authorizer_with_options(
         store.clone(),
         config.node_name.clone(),
         Arc::clone(&rbac_syncer_healthy),
@@ -706,6 +706,11 @@ where
         agent_join,
         config.csr_controller_config().is_some(),
         config.effective_authorization_modes(),
+        config.auth_audit_files.authorization_config.as_deref(),
+        config
+            .auth_audit_files
+            .authorization_webhook_config_file
+            .as_deref(),
     ) {
         Ok(v) => v,
         Err(e) => {
@@ -716,7 +721,15 @@ where
     let audit = match AuditSink::new(
         config.audit_ring_capacity(),
         config.audit_log_path.as_deref(),
-    ) {
+    )
+    .and_then(|sink| {
+        if let Some(policy_path) = config.auth_audit_files.audit_policy_file.as_deref() {
+            let policy = crate::audit_policy::AuditPolicy::from_file(policy_path)?;
+            Ok(sink.with_policy(Arc::new(policy)))
+        } else {
+            Ok(sink)
+        }
+    }) {
         Ok(a) => Arc::new(a),
         Err(e) => {
             shutdown_store(store).await;
@@ -2547,7 +2560,7 @@ async fn start_ha_control_plane(
         internal_controllers: controller_authz,
         internal_bootstrap: bootstrap_authz,
         node_graph,
-    } = match build_authorizer_with_modes(
+    } = match crate::authz::build_authorizer_with_options(
         store.clone(),
         config.node_name.clone(),
         Arc::clone(&rbac_syncer_healthy),
@@ -2555,6 +2568,11 @@ async fn start_ha_control_plane(
         agent_join,
         config.csr_controller_config().is_some(),
         config.effective_authorization_modes(),
+        config.auth_audit_files.authorization_config.as_deref(),
+        config
+            .auth_audit_files
+            .authorization_webhook_config_file
+            .as_deref(),
     ) {
         Ok(v) => v,
         Err(e) => {
@@ -2565,7 +2583,15 @@ async fn start_ha_control_plane(
     let audit = match AuditSink::new(
         config.audit_ring_capacity(),
         config.audit_log_path.as_deref(),
-    ) {
+    )
+    .and_then(|sink| {
+        if let Some(policy_path) = config.auth_audit_files.audit_policy_file.as_deref() {
+            let policy = crate::audit_policy::AuditPolicy::from_file(policy_path)?;
+            Ok(sink.with_policy(Arc::new(policy)))
+        } else {
+            Ok(sink)
+        }
+    }) {
         Ok(a) => Arc::new(a),
         Err(e) => {
             shutdown_store(store).await;

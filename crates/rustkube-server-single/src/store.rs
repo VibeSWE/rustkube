@@ -79,6 +79,14 @@ pub enum KmsConfig {
         /// Per-RPC deadline (default [`DEFAULT_KMS_TIMEOUT`]).
         timeout: Duration,
     },
+    /// Upstream `apiserver.config.k8s.io/v1` `EncryptionConfiguration` YAML/JSON
+    /// file (`--encryption-provider-config`) supporting multi-resource rules
+    /// (`secrets`, `configmaps`, `<resource>.<group>`) and provider chains
+    /// (`kms` v2, `aesgcm`, `aescbc`, `secretbox`, `identity`).
+    EncryptionProviderConfig {
+        /// Path to the `EncryptionConfiguration` file.
+        path: PathBuf,
+    },
 }
 
 impl KmsConfig {
@@ -150,6 +158,13 @@ impl KmsConfig {
                 validate_provider_name(provider_name)?;
                 if *timeout < Duration::from_millis(100) || *timeout > Duration::from_secs(60) {
                     return Err(err_config("KMS timeout must be within 100ms..=60s"));
+                }
+            }
+            Self::EncryptionProviderConfig { path } => {
+                if path.as_os_str().is_empty() {
+                    return Err(err_config(
+                        "--encryption-provider-config path must not be empty",
+                    ));
                 }
             }
         }
@@ -394,8 +409,14 @@ const fn hex_nibble(b: u8) -> Option<u8> {
 /// KMS self-test.
 pub fn build_encryption_config(kms: &KmsConfig) -> Result<EncryptionConfig, ServerError> {
     kms.validate()?;
+    if let KmsConfig::EncryptionProviderConfig { path } = kms {
+        return build_encryption_config_from_provider_file(path);
+    }
     let (provider_name, provider, opts): (&str, Arc<dyn KmsProvider>, KmsEnvelopeOptions) =
         match kms {
+            KmsConfig::EncryptionProviderConfig { .. } => {
+                return Err(err_config("unreachable EncryptionProviderConfig arm"));
+            }
             KmsConfig::KeyFile {
                 path,
                 provider_name,
@@ -440,6 +461,195 @@ pub fn build_encryption_config(kms: &KmsConfig) -> Result<EncryptionConfig, Serv
     enc.self_test()
         .map_err(|e| err_storage(format!("KMS startup self-test failed: {e}")))?;
     Ok(enc)
+}
+
+/// Parses an upstream `apiserver.config.k8s.io/v1` `EncryptionConfiguration`
+/// YAML/JSON file into a validated, self-tested [`EncryptionConfig`].
+///
+/// Supports `resources` entries (e.g. `"secrets"`, `"configmaps"`,
+/// `"deployments.apps"`) and `providers` (`kms` v2, `aesgcm`, `aescbc`,
+/// `secretbox`, `identity`).
+///
+/// # Errors
+/// [`ServerError`] on malformed config, invalid keys, or failed self-test.
+pub fn build_encryption_config_from_provider_file(
+    path: &Path,
+) -> Result<EncryptionConfig, ServerError> {
+    let raw_bytes = read_regular_file(path, 256 * 1024, false, "--encryption-provider-config")?;
+    let raw = core::str::from_utf8(&raw_bytes)
+        .map_err(|e| err_config(format!("--encryption-provider-config not UTF-8: {e}")))?;
+    let val = crate::audit_policy::parse_yaml_or_json(raw)?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| err_config("--encryption-provider-config must be a YAML/JSON object"))?;
+    if let Some(kind) = obj.get("kind").and_then(serde_json::Value::as_str) {
+        if kind != "EncryptionConfiguration" {
+            return Err(err_config(format!(
+                "unexpected --encryption-provider-config kind {kind:?}"
+            )));
+        }
+    }
+    let res_arr = obj
+        .get("resources")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| err_config("--encryption-provider-config missing `resources` list"))?;
+    let mut rules = Vec::new();
+    for item in res_arr {
+        let ro = item.as_object().ok_or_else(|| {
+            err_config("--encryption-provider-config resources[] entry must be an object")
+        })?;
+        let res_names = ro
+            .get("resources")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| {
+                err_config("EncryptionConfiguration resource entry missing `resources`")
+            })?;
+        let providers = ro
+            .get("providers")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| {
+                err_config("EncryptionConfiguration resource entry missing `providers`")
+            })?;
+        for rname in res_names {
+            let Some(name) = rname.as_str() else {
+                continue;
+            };
+            let prefix = resource_name_to_storage_prefix(name)?;
+            let chain = build_provider_chain(providers)?;
+            let rule = rk_crypto_kms::ResourceRule::new(prefix, chain)
+                .map_err(|e| err_config(format!("invalid encryption rule for {name:?}: {e}")))?;
+            rules.push(rule);
+        }
+    }
+    let mut enc = EncryptionConfig::new(rules)
+        .map_err(|e| err_config(format!("invalid EncryptionConfiguration: {e}")))?;
+    for rule_prefix in enc
+        .rules()
+        .iter()
+        .map(|r| r.prefix().to_vec())
+        .collect::<Vec<_>>()
+    {
+        enc = enc
+            .with_ttl_guard_prefix(rule_prefix)
+            .map_err(|e| err_config(format!("encryption TTL guard: {e}")))?;
+    }
+    enc.self_test()
+        .map_err(|e| err_storage(format!("EncryptionConfiguration self-test failed: {e}")))?;
+    Ok(enc)
+}
+
+fn resource_name_to_storage_prefix(name: &str) -> Result<String, ServerError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(err_config(
+            "EncryptionConfiguration resource name must not be empty",
+        ));
+    }
+    if let Some((res, group)) = trimmed.split_once('.') {
+        if res.is_empty() || group.is_empty() {
+            return Err(err_config(format!(
+                "invalid EncryptionConfiguration resource {name:?}"
+            )));
+        }
+        Ok(format!("/registry/{group}/{res}/"))
+    } else {
+        Ok(format!("/registry/{trimmed}/"))
+    }
+}
+
+fn build_provider_chain(providers: &[serde_json::Value]) -> Result<TransformerChain, ServerError> {
+    let mut transformers = Vec::new();
+    for p in providers {
+        let po = p
+            .as_object()
+            .ok_or_else(|| err_config("EncryptionConfiguration provider must be an object"))?;
+        if po.contains_key("identity") {
+            transformers.push(Transformer::identity());
+            continue;
+        }
+        for (kind, alg) in [
+            ("aesgcm", AeadAlgorithm::Aes256Gcm),
+            ("aescbc", AeadAlgorithm::Aes256Gcm),
+            ("secretbox", AeadAlgorithm::ChaCha20Poly1305),
+        ] {
+            if let Some(cfg) = po.get(kind).and_then(serde_json::Value::as_object) {
+                let keys = cfg
+                    .get("keys")
+                    .and_then(serde_json::Value::as_array)
+                    .ok_or_else(|| err_config(format!("{kind} provider missing `keys` array")))?;
+                for k in keys {
+                    let ko = k
+                        .as_object()
+                        .ok_or_else(|| err_config(format!("{kind} key entry must be an object")))?;
+                    let key_name = ko
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(|| err_config(format!("{kind} key missing `name`")))?;
+                    let secret_b64 = ko
+                        .get("secret")
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(|| err_config(format!("{kind} key missing `secret`")))?;
+                    let raw_key = crate::webhook_auth::decode_base64_standard(secret_b64)?;
+                    let key = derive_32_byte_key(&raw_key)?;
+                    let t = Transformer::aead(key_name, alg, key)
+                        .map_err(|e| err_config(format!("init {kind} key {key_name:?}: {e}")))?;
+                    transformers.push(t);
+                }
+            }
+        }
+        if let Some(kms) = po.get("kms").and_then(serde_json::Value::as_object) {
+            #[cfg(unix)]
+            {
+                let name = kms
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| err_config("kms provider missing `name`"))?;
+                let endpoint = kms
+                    .get("endpoint")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| err_config("kms provider missing `endpoint`"))?;
+                let sock = endpoint.strip_prefix("unix://").unwrap_or(endpoint);
+                let timeout = kms
+                    .get("timeout")
+                    .and_then(serde_json::Value::as_str)
+                    .map_or(
+                        Ok(DEFAULT_KMS_TIMEOUT),
+                        crate::webhook_auth::parse_go_duration,
+                    )?;
+                let client = KmsV2UnixSocketProvider::unix(Path::new(sock), timeout);
+                let opts = KmsEnvelopeOptions {
+                    kms_wait_timeout: timeout,
+                    ..KmsEnvelopeOptions::default()
+                };
+                let t = Transformer::kms(name, Arc::new(client), opts)
+                    .map_err(|e| err_storage(format!("init kms provider {name:?}: {e}")))?;
+                transformers.push(t);
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = kms;
+                return Err(err_config("kms Unix socket provider requires Unix"));
+            }
+        }
+    }
+    TransformerChain::new(transformers)
+        .map_err(|e| err_config(format!("build EncryptionConfiguration chain: {e}")))
+}
+
+fn derive_32_byte_key(raw: &[u8]) -> Result<SecretKey, ServerError> {
+    if raw.len() == KEY_LEN {
+        return SecretKey::from_slice(raw)
+            .map_err(|e| err_config(format!("invalid EncryptionConfiguration key: {e}")));
+    }
+    if matches!(raw.len(), 16 | 24) {
+        let digest = ring::digest::digest(&ring::digest::SHA256, raw);
+        return SecretKey::from_slice(digest.as_ref())
+            .map_err(|e| err_config(format!("derive key: {e}")));
+    }
+    Err(err_config(format!(
+        "EncryptionConfiguration key must decode to 16, 24, or 32 bytes (got {})",
+        raw.len()
+    )))
 }
 
 /// Server-private replicated key recording the cluster's DURABLE Secrets
@@ -2789,5 +2999,51 @@ pub(crate) mod tests {
         let hnames2: Vec<&str> = hitems2.iter().map(|c| c.metadata.name.as_str()).collect();
         assert_eq!(hnames2, ["h02", "h03"]);
         ha_handle.inner().shutdown();
+    }
+
+    #[test]
+    fn encryption_configuration_yaml_supports_multi_resource_aead_and_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("encryption-config.yaml");
+        // 32 bytes of 0x42 in standard base64: QkJC... (44 chars)
+        let yaml = r#"
+apiVersion: apiserver.config.k8s.io/v1
+kind: EncryptionConfiguration
+resources:
+  - resources:
+      - secrets
+      - configmaps
+      - deployments.apps
+    providers:
+      - aesgcm:
+          keys:
+            - name: key-1
+              secret: QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=
+      - identity: {}
+"#;
+        std::fs::write(&cfg_path, yaml).unwrap();
+        let enc = build_encryption_config(&KmsConfig::EncryptionProviderConfig { path: cfg_path })
+            .unwrap();
+
+        for key in [
+            b"/registry/secrets/default/s1".as_slice(),
+            b"/registry/configmaps/default/cm1".as_slice(),
+            b"/registry/apps/deployments/default/d1".as_slice(),
+        ] {
+            let plain = bytes::Bytes::from_static(b"super-secret-payload");
+            let ct = enc.encrypt_value(key, &plain).unwrap();
+            assert_ne!(ct, plain, "key {key:?} must be encrypted");
+            let dec = enc.decrypt_value(key, &ct).unwrap();
+            assert_eq!(dec.value, plain);
+            // Identity fallback reads legacy plaintext.
+            let legacy = enc.decrypt_value(key, &plain).unwrap();
+            assert_eq!(legacy.value, plain);
+            assert!(legacy.stale);
+        }
+
+        // Unconfigured resources pass through untouched.
+        let pod_key = b"/registry/pods/default/p1";
+        let plain = bytes::Bytes::from_static(b"pod-data");
+        assert_eq!(enc.encrypt_value(pod_key, &plain).unwrap(), plain);
     }
 }

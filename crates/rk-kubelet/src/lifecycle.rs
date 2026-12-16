@@ -1160,7 +1160,6 @@ pub fn resolve_stop_signal(c: &v1::Container, image: &ImageRef) -> Option<i32> {
 /// # Errors
 /// [`ErrorKind::Config`] (`CreateContainerConfigError`) for a
 /// `runAsNonRoot` violation or an unresolvable image user / group.
-#[allow(clippy::too_many_lines)]
 pub fn security_config(
     pod: &v1::Pod,
     c: &v1::Container,
@@ -1176,6 +1175,7 @@ pub fn security_config(
 /// # Errors
 /// [`ErrorKind::Config`] (`CreateContainerConfigError`) for a
 /// `runAsNonRoot` violation or an unresolvable image user / group.
+#[allow(clippy::too_many_lines)]
 pub fn security_config_with_seccomp_default(
     pod: &v1::Pod,
     c: &v1::Container,

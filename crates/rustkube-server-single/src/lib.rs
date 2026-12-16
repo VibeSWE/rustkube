@@ -39,6 +39,7 @@ mod addons;
 pub mod admission_sync;
 mod apiserver_leases;
 pub mod audit;
+pub mod audit_policy;
 pub mod authz;
 pub mod bootstrap;
 pub mod cli;
@@ -108,6 +109,7 @@ pub mod store;
 pub mod store_repair;
 mod vap_schema;
 pub mod volume_controllers;
+pub mod webhook_auth;
 
 #[cfg(target_os = "linux")]
 pub use addons::{describe_socket_lb_wiring, proxy_controller_config};

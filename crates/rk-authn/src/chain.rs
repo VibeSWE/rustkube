@@ -18,6 +18,7 @@ use crate::jwt::{
     BoundObjectLookup, ServiceAccountTokenAuthenticator, SignatureVerifiedToken,
     identity_to_user_info,
 };
+use crate::oidc_auth::OidcAuthenticatorChain;
 use crate::x509::X509Authenticator;
 
 /// Built-in group assigned to Kubernetes bootstrap token callers.
@@ -606,6 +607,8 @@ pub enum AuthMethod {
     X509,
     /// Authenticated via bound ServiceAccount JWT bearer token.
     ServiceAccountJwt,
+    /// Authenticated via external OIDC JWT bearer token (`AuthenticationConfiguration`).
+    OidcJwt,
     /// Authenticated via constant-time Kubernetes bootstrap token.
     BootstrapToken,
     /// Authenticated via constant-time static bearer token (`--token-auth-file`).
@@ -673,6 +676,7 @@ pub struct AuthenticatorChain {
     x509: Option<Arc<X509Authenticator>>,
     static_tokens: Option<Arc<StaticTokenAuthenticator>>,
     service_account: Option<Arc<ServiceAccountTokenAuthenticator>>,
+    oidc: Option<Arc<OidcAuthenticatorChain>>,
     bootstrap: Option<Arc<BootstrapTokenAuthenticator>>,
     api_audiences: Vec<String>,
     allow_anonymous: bool,
@@ -712,6 +716,14 @@ impl AuthenticatorChain {
     #[must_use]
     pub fn with_service_account(mut self, sa: Arc<ServiceAccountTokenAuthenticator>) -> Self {
         self.service_account = Some(sa);
+        self
+    }
+
+    /// Registers an [`OidcAuthenticatorChain`] for external OIDC JWTs
+    /// (`--authentication-config`).
+    #[must_use]
+    pub fn with_oidc(mut self, oidc: Arc<OidcAuthenticatorChain>) -> Self {
+        self.oidc = Some(oidc);
         self
     }
 
@@ -969,21 +981,41 @@ impl AuthenticatorChain {
             match sa.verify_signed_claims(token, required_audiences, clock) {
                 Ok(verified) => return Ok(BearerStep::NeedsBoundObjects(verified)),
                 Err(sa_err) => {
-                    if dot_count != 2 {
-                        if let Some(bootstrap) = &self.bootstrap {
-                            if let Ok(identity) = bootstrap.authenticate(token, clock) {
-                                let audiences =
-                                    self.match_bootstrap_audiences(required_audiences)?;
+                    if dot_count == 2 {
+                        if let Some(oidc) = &self.oidc {
+                            if let Ok(verified) =
+                                oidc.authenticate(token, required_audiences, clock)
+                            {
                                 return Ok(BearerStep::Authenticated(AuthOutcome {
-                                    identity,
-                                    method: AuthMethod::BootstrapToken,
-                                    audiences,
+                                    identity: verified.identity,
+                                    method: AuthMethod::OidcJwt,
+                                    audiences: verified.matched_audiences,
                                 }));
                             }
+                        }
+                    } else if let Some(bootstrap) = &self.bootstrap {
+                        if let Ok(identity) = bootstrap.authenticate(token, clock) {
+                            let audiences = self.match_bootstrap_audiences(required_audiences)?;
+                            return Ok(BearerStep::Authenticated(AuthOutcome {
+                                identity,
+                                method: AuthMethod::BootstrapToken,
+                                audiences,
+                            }));
                         }
                     }
                     return Err(sa_err);
                 }
+            }
+        }
+
+        if dot_count == 2 {
+            if let Some(oidc) = &self.oidc {
+                let verified = oidc.authenticate(token, required_audiences, clock)?;
+                return Ok(BearerStep::Authenticated(AuthOutcome {
+                    identity: verified.identity,
+                    method: AuthMethod::OidcJwt,
+                    audiences: verified.matched_audiences,
+                }));
             }
         }
 
