@@ -729,3 +729,116 @@ async fn f347_a2_4_tightened_int32_and_status_legacy_floats_ratchet() {
         .expect(422);
     handle.shutdown().await.unwrap();
 }
+
+/// A legacy float and its served JSON integer can have the same wire spelling
+/// but different exact values. Keep the unchanged status field when updating
+/// its sibling through another served version, including composed schemas.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f347_cross_version_status_preserves_a_legacy_composed_enum() {
+    for op in ["allOf", "anyOf", "oneOf"] {
+        Box::pin(update_composed_status(op)).await;
+    }
+}
+
+async fn serve_composed_status(admin: &Https, path: &str, op: &str) -> String {
+    let definition = format!("{CRDS}/wrappedstats.{GROUP}");
+    let mut schema = admin.get(&definition).await.expect(200).json;
+    let versions = schema["spec"]["versions"].as_array_mut().unwrap();
+    let mut alt = versions[0].clone();
+    alt["name"] = json!("v1beta1");
+    alt["storage"] = json!(false);
+    alt["schema"]["openAPIV3Schema"]["properties"]["status"]["properties"]["n"] =
+        json!({"type":"number", (op):[{"enum":[1_000_000_000_000_000_128_i64]}]});
+    versions.push(alt);
+    admin.put(&definition, &schema).await.expect(200);
+    let beta = path.replace("/v1/", "/v1beta1/");
+    let b = &beta;
+    wait_until("composed status served", move || async move {
+        admin.get(b).await.code == 200
+    })
+    .await;
+    beta
+}
+
+async fn update_composed_status(op: &str) {
+    let dir = TempDir::new().unwrap();
+    let (handle, base, key) = Box::pin(seed_enum_float_cr(
+        &dir,
+        "wrappedstats",
+        "WrappedStat",
+        true,
+        false,
+    ))
+    .await;
+    let admin = Https::admin(&handle);
+    let path = format!("{base}/a");
+    let beta = Box::pin(serve_composed_status(&admin, &path, op)).await;
+    let status = format!("{beta}/status");
+    let observed = admin.get(&beta).await.expect(200);
+    assert_eq!(observed.json["apiVersion"], format!("{GROUP}/v1beta1"));
+    assert_eq!(observed.json["status"]["ready"], false);
+    let n = A2_4_GO_TOKEN.parse::<i64>().unwrap();
+    assert_eq!(observed.json["status"]["n"], n, "{op}");
+    let before = stored_value(handle.store(), key.as_bytes()).await.unwrap();
+    assert!(
+        std::str::from_utf8(&before)
+            .unwrap()
+            .contains(A2_4_RC16_FLOAT)
+    );
+    let changed = format!(r#"{{"status":{{"n":{A2_4_GO_NEIGHBOR}}}}}"#);
+    admin
+        .send_typed("PATCH", &status, "application/merge-patch+json", &changed)
+        .await
+        .expect(422);
+    let raw = observed
+        .text
+        .replacen(r#""ready":false"#, r#""ready":true"#, 1);
+    assert_ne!(observed.text, raw);
+    let preview = admin
+        .send_raw("PUT", &format!("{status}?dryRun=All"), &raw)
+        .await
+        .expect(200);
+    assert_eq!(preview.json["status"]["ready"], true);
+    assert_eq!(preview.json["status"]["n"], n);
+    assert_eq!(
+        stored_value(handle.store(), key.as_bytes()).await.unwrap(),
+        before
+    );
+    Box::pin(save_composed_status(
+        &admin, &path, &status, &raw, &observed, n,
+    ))
+    .await;
+    let committed = stored_value(handle.store(), key.as_bytes()).await.unwrap();
+    admin
+        .send_typed("PATCH", &status, "application/merge-patch+json", &changed)
+        .await
+        .expect(422);
+    assert_eq!(
+        stored_value(handle.store(), key.as_bytes()).await.unwrap(),
+        committed
+    );
+    handle.shutdown().await.unwrap();
+}
+
+async fn save_composed_status(
+    admin: &Https,
+    path: &str,
+    status: &str,
+    raw: &str,
+    observed: &super::served_r2::Reply,
+    n: i64,
+) {
+    let saved = admin.send_raw("PUT", status, raw).await.expect(200);
+    assert_eq!(
+        saved.json["metadata"]["generation"],
+        observed.json["metadata"]["generation"]
+    );
+    assert_ne!(
+        saved.json["metadata"]["resourceVersion"],
+        observed.json["metadata"]["resourceVersion"]
+    );
+    let actual = admin.get(path).await.expect(200);
+    assert_eq!(actual.json["status"]["ready"], true);
+    assert_eq!(actual.json["status"]["n"], n);
+    assert_eq!(actual.json["spec"], observed.json["spec"]);
+}
