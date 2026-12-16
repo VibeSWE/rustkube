@@ -4674,3 +4674,579 @@ async fn a_failing_claim_never_stops_token_or_csi_refresh_in_a_running_worker() 
     h.vols.fail_host_path_setups(false);
     h.kubelet.shutdown().await;
 }
+
+/// [PR52-A2-02] A declared PVC volume that is not mounted by any container
+/// (`containers`, `initContainers`, `ephemeralContainers` via `volumeMounts` or
+/// `volumeDevices`) must not be resolved, must not trigger pod-bound token
+/// delivery, and must not appear in `plan_volumes`; once an `initContainer`
+/// mounts it, resolution, token minting, and planning proceed.
+#[tokio::test]
+async fn pr52_a2_02_unused_pvc_skips_token_delivery_and_planning() {
+    use rk_api_storage::{CSIDriver, CSIDriverSpec, TokenRequest as CsiTokenRequest};
+    use rk_client_api::{CreateOptions, RkClient};
+    use rk_kubelet::api::Typed;
+    use rk_kubelet::fake::FakeVerb;
+    use rk_kubelet::volumes::{
+        CSI_ATTR_SERVICE_ACCOUNT_TOKENS, ClaimSource, VolumeKind, fetch_volume_sources_with,
+    };
+
+    let api = FakeApiServer::new(Arc::new(SystemClock));
+    let ctx = RequestContext::new(Identity::new("system:node:n1"));
+    let driver_name = "unused-pvc.csi.example.com";
+
+    let mut drv = CSIDriver::default();
+    drv.metadata.name = driver_name.to_owned();
+    drv.spec = CSIDriverSpec {
+        attach_required: Some(false),
+        token_requests: vec![CsiTokenRequest {
+            audience: "unused-aud".to_owned(),
+            expiration_seconds: Some(600),
+        }],
+        ..CSIDriverSpec::default()
+    };
+    api.create_typed(&ctx, &Typed(drv), &CreateOptions::default())
+        .await
+        .unwrap();
+
+    let mut pvc = v1::PersistentVolumeClaim::default();
+    pvc.metadata.name = "claim-unused".to_owned();
+    pvc.metadata.namespace = NS.to_owned();
+    pvc.spec.volume_name = "pv-unused".to_owned();
+    pvc.status.phase = "Bound".to_owned();
+    let created_pvc = api
+        .create_typed(&ctx, &Typed(pvc), &CreateOptions::default())
+        .await
+        .unwrap();
+
+    let mut pv = v1::PersistentVolume::default();
+    pv.metadata.name = "pv-unused".to_owned();
+    pv.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+    pv.spec.claim_ref = Some(Box::new(v1::ObjectReference {
+        namespace: NS.to_owned(),
+        name: "claim-unused".to_owned(),
+        uid: created_pvc.0.metadata.uid.clone(),
+        ..v1::ObjectReference::default()
+    }));
+    pv.spec.persistent_volume_source.csi = Some(Box::new(v1::CSIPersistentVolumeSource {
+        driver: driver_name.to_owned(),
+        volume_handle: "handle-unused".to_owned(),
+        ..v1::CSIPersistentVolumeSource::default()
+    }));
+    api.create_typed(&ctx, &Typed(pv), &CreateOptions::default())
+        .await
+        .unwrap();
+
+    let mut p = pod("unused-pvc-pod", vec![container("app")]);
+    p.metadata.uid = "pod-unused-pvc-uid".to_owned();
+    p.spec.service_account_name = "default".to_owned();
+    p.spec.volumes = vec![vol(
+        "unused-data",
+        v1::VolumeSource {
+            persistent_volume_claim: Some(Box::new(v1::PersistentVolumeClaimVolumeSource {
+                claim_name: "claim-unused".to_owned(),
+                read_only: false,
+            })),
+            ..v1::VolumeSource::default()
+        },
+    )];
+
+    let now = std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let src_unused = fetch_volume_sources_with(&api, &ctx, &p, None, now, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        api.count(FakeVerb::CreateSubresource, "serviceaccounts"),
+        0,
+        "unused PVC must not trigger TokenRequest"
+    );
+    assert!(
+        src_unused.claims.is_empty(),
+        "unused PVC must not be resolved: {:?}",
+        src_unused.claims
+    );
+    assert!(src_unused.tokens.is_empty());
+    let plans_unused = plan_volumes(&p, &src_unused, &PodRuntimeFacts::default()).unwrap();
+    assert!(
+        plans_unused.is_empty(),
+        "unused PVC must not be planned: {plans_unused:?}"
+    );
+
+    // Mounting the PVC from an initContainer activates claim resolution,
+    // token issuance, and CSI planning.
+    let mut init_c = container("init-mount");
+    init_c.volume_mounts.push(v1::VolumeMount {
+        name: "unused-data".to_owned(),
+        mount_path: "/mnt/init-data".to_owned(),
+        ..v1::VolumeMount::default()
+    });
+    p.spec.init_containers.push(init_c);
+
+    let src_used = fetch_volume_sources_with(&api, &ctx, &p, None, now, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        api.count(FakeVerb::CreateSubresource, "serviceaccounts"),
+        1,
+        "mounted PVC must mint its requested token"
+    );
+    let Some(ClaimSource::Csi(csi)) = src_used.claims.get("claim-unused") else {
+        panic!(
+            "expected resolved ClaimSource::Csi, got {:?}",
+            src_used.claims
+        );
+    };
+    assert!(
+        csi.publish_attributes
+            .contains_key(CSI_ATTR_SERVICE_ACCOUNT_TOKENS)
+    );
+    let plans_used = plan_volumes(&p, &src_used, &PodRuntimeFacts::default()).unwrap();
+    assert_eq!(plans_used.len(), 1);
+    assert!(matches!(plans_used[0].kind, VolumeKind::Csi(_)));
+}
+
+/// [PR52-A2-04] Deleting the `nodePublishSecretRef` of a running pod's
+/// `requiresRepublish: true` inline CSI volume must not block unrelated
+/// projected service-account token rotation on disk; the established CSI
+/// publication stays intact, a `FailedMount` warning is recorded, and
+/// recreating the Secret restores CSI republishing.
+#[tokio::test(start_paused = true)]
+async fn pr52_a2_04_missing_csi_dependency_does_not_block_projected_token_rotation() {
+    use rk_api_storage::{CSIDriver, CSIDriverSpec};
+    use rk_kubelet::fake::FakeVerb;
+    use rk_kubelet::volumes::VolumeKind;
+
+    let h = Harness::start().await;
+    let driver_name = "repub-inline.csi.example.com";
+
+    let mut drv = CSIDriver::default();
+    drv.metadata.name = driver_name.to_owned();
+    drv.spec = CSIDriverSpec {
+        volume_lifecycle_modes: vec!["Persistent".to_owned(), "Ephemeral".to_owned()],
+        requires_republish: Some(true),
+        ..CSIDriverSpec::default()
+    };
+    h.api.create(&drv).unwrap();
+
+    let mut sec = v1::Secret::default();
+    sec.metadata.name = "csi-inline-sec".to_owned();
+    sec.metadata.namespace = NS.to_owned();
+    sec.string_data = Some(BTreeMap::from([("k".to_owned(), "v1".to_owned())]));
+    h.api.create(&sec).unwrap();
+
+    let mut c = container("app");
+    c.volume_mounts = vec![
+        v1::VolumeMount {
+            name: "ephem".to_owned(),
+            mount_path: "/mnt/ephem".to_owned(),
+            ..v1::VolumeMount::default()
+        },
+        v1::VolumeMount {
+            name: "proj-tok".to_owned(),
+            mount_path: "/var/run/token".to_owned(),
+            ..v1::VolumeMount::default()
+        },
+    ];
+    let mut p = pod("a2-04-pod", vec![c]);
+    p.spec.service_account_name = "default".to_owned();
+    p.spec.volumes = vec![
+        vol(
+            "ephem",
+            v1::VolumeSource {
+                csi: Some(Box::new(v1::CSIVolumeSource {
+                    driver: driver_name.to_owned(),
+                    node_publish_secret_ref: Some(Box::new(v1::LocalObjectReference {
+                        name: "csi-inline-sec".to_owned(),
+                    })),
+                    ..v1::CSIVolumeSource::default()
+                })),
+                ..v1::VolumeSource::default()
+            },
+        ),
+        vol(
+            "proj-tok",
+            v1::VolumeSource {
+                projected: Some(Box::new(v1::ProjectedVolumeSource {
+                    sources: Some(vec![v1::VolumeProjection {
+                        service_account_token: Some(Box::new(v1::ServiceAccountTokenProjection {
+                            audience: "api".to_owned(),
+                            expiration_seconds: Some(600),
+                            path: "token".to_owned(),
+                            user: None,
+                        })),
+                        ..v1::VolumeProjection::default()
+                    }]),
+                    ..v1::ProjectedVolumeSource::default()
+                })),
+                ..v1::VolumeSource::default()
+            },
+        ),
+    ];
+
+    let uid = h.create_pod(&p).metadata.uid;
+    wait_until("running", Duration::from_secs(10), || {
+        h.api
+            .get::<v1::Pod>(NS, "a2-04-pod")
+            .is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+
+    let projected_token_bytes = || -> Option<Vec<u8>> {
+        h.vols.plans(&uid)?.into_iter().find_map(|pl| {
+            if pl.name == "proj-tok" {
+                if let VolumeKind::Payload { payload, .. } = pl.kind {
+                    return payload.get("token").map(|f| f.data.clone());
+                }
+            }
+            None
+        })
+    };
+    let csi_gen_and_secret = || -> Option<(u64, Option<String>)> {
+        h.vols.plans(&uid)?.into_iter().find_map(|pl| {
+            if pl.name == "ephem" {
+                if let VolumeKind::Csi(c) = pl.kind {
+                    return Some((c.republish_generation, c.publish_secrets.get("k").cloned()));
+                }
+            }
+            None
+        })
+    };
+
+    let tok1 = projected_token_bytes().expect("initial projected token");
+    assert_eq!(csi_gen_and_secret(), Some((0, Some("v1".to_owned()))));
+    assert_eq!(
+        h.api.count(FakeVerb::CreateSubresource, "serviceaccounts"),
+        1
+    );
+
+    // Delete the CSI publish Secret, shorten the server's granted TTL so the
+    // rotated token bytes are distinguishable, and advance past 80 % (480 s)
+    // and 100 % (600 s) of the projected token lifetime: the projected token
+    // MUST rotate and materialize while the established CSI mount stays pinned.
+    h.api
+        .delete::<v1::Secret>(NS, "csi-inline-sec", None)
+        .unwrap();
+    h.api.cap_token_ttl(300);
+    tokio::time::sleep(Duration::from_secs(650)).await;
+    wait_until(
+        "projected token rotated despite missing CSI secret",
+        Duration::from_secs(30),
+        || projected_token_bytes().is_some_and(|t| t != tok1),
+    )
+    .await;
+    assert!(
+        h.api.count(FakeVerb::CreateSubresource, "serviceaccounts") >= 2,
+        "projected token must rotate while CSI publish secret is missing"
+    );
+    assert_eq!(
+        csi_gen_and_secret(),
+        Some((0, Some("v1".to_owned()))),
+        "established CSI publication must stay pinned while secret is missing"
+    );
+    assert!(
+        h.has_event("FailedMount", "csi-inline-sec"),
+        "missing CSI dependency should emit a FailedMount warning"
+    );
+
+    // Recreate the Secret with updated content -> CSI republish recovers.
+    let mut sec2 = v1::Secret::default();
+    sec2.metadata.name = "csi-inline-sec".to_owned();
+    sec2.metadata.namespace = NS.to_owned();
+    sec2.string_data = Some(BTreeMap::from([("k".to_owned(), "v2".to_owned())]));
+    h.api.create(&sec2).unwrap();
+    wait_until(
+        "CSI republish recovers after secret recreation",
+        Duration::from_secs(120),
+        || csi_gen_and_secret().is_some_and(|(g, v)| g > 0 && v.as_deref() == Some("v2")),
+    )
+    .await;
+    h.kubelet.shutdown().await;
+}
+
+/// [PR52-A2-05] Updating `CSIDriver.spec.requiresRepublish` from `false` to
+/// `true` (and adding `tokenRequests` / `podInfoOnMount`) on a running pod
+/// must take effect on the next refresh (`Some(&prev)`) for both persistent
+/// PVCs and inline ephemeral CSI volumes.
+#[tokio::test]
+async fn pr52_a2_05_enabling_requires_republish_on_running_driver_takes_effect() {
+    use rk_api_storage::{CSIDriver, CSIDriverSpec, TokenRequest as CsiTokenRequest};
+    use rk_client_api::{CreateOptions, NamespaceScope, RkClient, UpdateOptions};
+    use rk_kubelet::api::{CsiDriverObj, Typed};
+    use rk_kubelet::volumes::{
+        CSI_ATTR_POD_NAME, CSI_ATTR_SERVICE_ACCOUNT_TOKENS, ClaimSource, InlineCsiSource,
+        fetch_volume_sources_with,
+    };
+
+    let api = FakeApiServer::new(Arc::new(SystemClock));
+    let ctx = RequestContext::new(Identity::new("system:node:n1"));
+    let driver_name = "live-update.csi.example.com";
+
+    let mut drv = CSIDriver::default();
+    drv.metadata.name = driver_name.to_owned();
+    drv.spec = CSIDriverSpec {
+        attach_required: Some(false),
+        volume_lifecycle_modes: vec!["Persistent".to_owned(), "Ephemeral".to_owned()],
+        pod_info_on_mount: Some(false),
+        requires_republish: Some(false),
+        ..CSIDriverSpec::default()
+    };
+    api.create_typed(&ctx, &Typed(drv), &CreateOptions::default())
+        .await
+        .unwrap();
+
+    let mut pvc = v1::PersistentVolumeClaim::default();
+    pvc.metadata.name = "claim-live".to_owned();
+    pvc.metadata.namespace = NS.to_owned();
+    pvc.spec.volume_name = "pv-live".to_owned();
+    pvc.status.phase = "Bound".to_owned();
+    let created_pvc = api
+        .create_typed(&ctx, &Typed(pvc), &CreateOptions::default())
+        .await
+        .unwrap();
+
+    let mut pv = v1::PersistentVolume::default();
+    pv.metadata.name = "pv-live".to_owned();
+    pv.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+    pv.spec.claim_ref = Some(Box::new(v1::ObjectReference {
+        namespace: NS.to_owned(),
+        name: "claim-live".to_owned(),
+        uid: created_pvc.0.metadata.uid.clone(),
+        ..v1::ObjectReference::default()
+    }));
+    pv.spec.persistent_volume_source.csi = Some(Box::new(v1::CSIPersistentVolumeSource {
+        driver: driver_name.to_owned(),
+        volume_handle: "handle-live".to_owned(),
+        ..v1::CSIPersistentVolumeSource::default()
+    }));
+    api.create_typed(&ctx, &Typed(pv), &CreateOptions::default())
+        .await
+        .unwrap();
+
+    let mut c = container("app");
+    c.volume_mounts = vec![
+        v1::VolumeMount {
+            name: "pvc-vol".to_owned(),
+            mount_path: "/mnt/pvc".to_owned(),
+            ..v1::VolumeMount::default()
+        },
+        v1::VolumeMount {
+            name: "inline-vol".to_owned(),
+            mount_path: "/mnt/inline".to_owned(),
+            ..v1::VolumeMount::default()
+        },
+    ];
+    let mut p = pod("a2-05-pod", vec![c]);
+    p.metadata.uid = "pod-a2-05-uid".to_owned();
+    p.spec.service_account_name = "default".to_owned();
+    p.spec.volumes = vec![
+        vol(
+            "pvc-vol",
+            v1::VolumeSource {
+                persistent_volume_claim: Some(Box::new(v1::PersistentVolumeClaimVolumeSource {
+                    claim_name: "claim-live".to_owned(),
+                    read_only: false,
+                })),
+                ..v1::VolumeSource::default()
+            },
+        ),
+        vol(
+            "inline-vol",
+            v1::VolumeSource {
+                csi: Some(Box::new(v1::CSIVolumeSource {
+                    driver: driver_name.to_owned(),
+                    ..v1::CSIVolumeSource::default()
+                })),
+                ..v1::VolumeSource::default()
+            },
+        ),
+    ];
+
+    let now = std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let src0 = fetch_volume_sources_with(&api, &ctx, &p, None, now, true)
+        .await
+        .unwrap();
+    let Some(ClaimSource::Csi(pvc0)) = src0.claims.get("claim-live") else {
+        panic!("expected initial PVC Csi, got {:?}", src0.claims);
+    };
+    let Some(InlineCsiSource::Ready(inl0)) = src0.inline_csi.get("inline-vol") else {
+        panic!("expected initial inline Csi, got {:?}", src0.inline_csi);
+    };
+    assert!(!pvc0.requires_republish && pvc0.republish_generation == 0);
+    assert!(!inl0.requires_republish && inl0.republish_generation == 0);
+
+    // Enable requiresRepublish, podInfoOnMount, and tokenRequests on the live driver.
+    let mut updated: CsiDriverObj = api
+        .get_typed(
+            &ctx,
+            NamespaceScope::Cluster,
+            driver_name,
+            &rk_client_api::GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    updated.0.spec.requires_republish = Some(true);
+    updated.0.spec.pod_info_on_mount = Some(true);
+    updated.0.spec.token_requests = vec![CsiTokenRequest {
+        audience: "live-aud".to_owned(),
+        expiration_seconds: Some(1800),
+    }];
+    api.update_typed(&ctx, &updated, &UpdateOptions::default())
+        .await
+        .unwrap();
+
+    // Next refresh passing Some(&src0) must pick up the mutable policy update!
+    let src1 = fetch_volume_sources_with(&api, &ctx, &p, Some(&src0), now, true)
+        .await
+        .unwrap();
+    let Some(ClaimSource::Csi(pvc1)) = src1.claims.get("claim-live") else {
+        panic!("expected refreshed PVC Csi, got {:?}", src1.claims);
+    };
+    let Some(InlineCsiSource::Ready(inl1)) = src1.inline_csi.get("inline-vol") else {
+        panic!("expected refreshed inline Csi, got {:?}", src1.inline_csi);
+    };
+    for (label, csi) in [("pvc", pvc1), ("inline", inl1)] {
+        assert!(
+            csi.requires_republish,
+            "{label}: requiresRepublish=true must take effect on refresh"
+        );
+        assert_eq!(
+            csi.republish_generation, 1,
+            "{label}: refresh must advance republish_generation"
+        );
+        assert_eq!(
+            csi.publish_attributes
+                .get(CSI_ATTR_POD_NAME)
+                .map(String::as_str),
+            Some("a2-05-pod"),
+            "{label}: podInfoOnMount must be applied on refresh"
+        );
+        assert!(
+            csi.publish_attributes
+                .get(CSI_ATTR_SERVICE_ACCOUNT_TOKENS)
+                .is_some_and(|t| t.contains("\"live-aud\"")),
+            "{label}: tokenRequests must be delivered on refresh: {:?}",
+            csi.publish_attributes
+        );
+    }
+}
+
+/// [PR52-A2-06] Inline CSI requests must omit `csi.storage.k8s.io/ephemeral`
+/// (and all other pod-info keys) when `CSIDriver.spec.podInfoOnMount` is
+/// disabled, and inject all five pod-info keys when `podInfoOnMount` is true.
+#[tokio::test]
+async fn pr52_a2_06_inline_csi_omits_ephemeral_attr_when_pod_info_on_mount_disabled() {
+    use rk_api_storage::{CSIDriver, CSIDriverSpec};
+    use rk_client_api::{CreateOptions, NamespaceScope, RkClient, UpdateOptions};
+    use rk_kubelet::api::{CsiDriverObj, Typed};
+    use rk_kubelet::volumes::{
+        CSI_ATTR_EPHEMERAL, CSI_ATTR_POD_NAME, CSI_ATTR_POD_NAMESPACE, CSI_ATTR_POD_UID,
+        CSI_ATTR_SERVICE_ACCOUNT_NAME, VolumeKind, fetch_volume_sources_with,
+    };
+
+    let api = FakeApiServer::new(Arc::new(SystemClock));
+    let ctx = RequestContext::new(Identity::new("system:node:n1"));
+    let driver_name = "no-podinfo-ephem.csi.example.com";
+
+    let mut drv = CSIDriver::default();
+    drv.metadata.name = driver_name.to_owned();
+    drv.spec = CSIDriverSpec {
+        volume_lifecycle_modes: vec!["Ephemeral".to_owned()],
+        pod_info_on_mount: Some(false),
+        ..CSIDriverSpec::default()
+    };
+    api.create_typed(&ctx, &Typed(drv), &CreateOptions::default())
+        .await
+        .unwrap();
+
+    let mut c = container("app");
+    c.volume_mounts.push(v1::VolumeMount {
+        name: "ephem".to_owned(),
+        mount_path: "/mnt/ephem".to_owned(),
+        ..v1::VolumeMount::default()
+    });
+    let mut p = pod("a2-06-pod", vec![c]);
+    p.metadata.uid = "pod-a2-06-uid".to_owned();
+    p.spec.service_account_name = "my-sa".to_owned();
+    p.spec.volumes = vec![vol(
+        "ephem",
+        v1::VolumeSource {
+            csi: Some(Box::new(v1::CSIVolumeSource {
+                driver: driver_name.to_owned(),
+                ..v1::CSIVolumeSource::default()
+            })),
+            ..v1::VolumeSource::default()
+        },
+    )];
+
+    let now = std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let src_off = fetch_volume_sources_with(&api, &ctx, &p, None, now, true)
+        .await
+        .unwrap();
+    let plans_off = plan_volumes(&p, &src_off, &PodRuntimeFacts::default()).unwrap();
+    let VolumeKind::Csi(v_off) = &plans_off[0].kind else {
+        panic!("expected VolumeKind::Csi");
+    };
+    assert!(v_off.ephemeral);
+    assert!(
+        v_off.volume_attributes.is_empty(),
+        "empty inline volumeAttributes must remain empty: {:?}",
+        v_off.volume_attributes
+    );
+    assert!(
+        v_off.publish_attributes.is_empty(),
+        "podInfoOnMount=false must emit empty publish_attributes (no csi.storage.k8s.io/ephemeral): {:?}",
+        v_off.publish_attributes
+    );
+
+    // Enabling podInfoOnMount=true injects all five pod-info keys.
+    let mut updated: CsiDriverObj = api
+        .get_typed(
+            &ctx,
+            NamespaceScope::Cluster,
+            driver_name,
+            &rk_client_api::GetOptions::default(),
+        )
+        .await
+        .unwrap();
+    updated.0.spec.pod_info_on_mount = Some(true);
+    api.update_typed(&ctx, &updated, &UpdateOptions::default())
+        .await
+        .unwrap();
+
+    let src_on = fetch_volume_sources_with(&api, &ctx, &p, None, now, true)
+        .await
+        .unwrap();
+    let plans_on = plan_volumes(&p, &src_on, &PodRuntimeFacts::default()).unwrap();
+    let VolumeKind::Csi(v_on) = &plans_on[0].kind else {
+        panic!("expected VolumeKind::Csi");
+    };
+    assert_eq!(
+        v_on.publish_attributes
+            .get(CSI_ATTR_POD_NAME)
+            .map(String::as_str),
+        Some("a2-06-pod")
+    );
+    assert_eq!(
+        v_on.publish_attributes
+            .get(CSI_ATTR_POD_NAMESPACE)
+            .map(String::as_str),
+        Some(NS)
+    );
+    assert_eq!(
+        v_on.publish_attributes
+            .get(CSI_ATTR_POD_UID)
+            .map(String::as_str),
+        Some("pod-a2-06-uid")
+    );
+    assert_eq!(
+        v_on.publish_attributes
+            .get(CSI_ATTR_SERVICE_ACCOUNT_NAME)
+            .map(String::as_str),
+        Some("my-sa")
+    );
+    assert_eq!(
+        v_on.publish_attributes
+            .get(CSI_ATTR_EPHEMERAL)
+            .map(String::as_str),
+        Some("true")
+    );
+}
