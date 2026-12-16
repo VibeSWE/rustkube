@@ -23,6 +23,9 @@ pub const DEFAULT_BIND_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::L
 /// Default `--metrics-bind-addr` (HTTPS, same PKI and authn/authz as the API).
 pub const DEFAULT_METRICS_BIND_ADDR: SocketAddr =
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 10260);
+/// Default `--healthz-port` on a real node (upstream kubelet `healthzPort`,
+/// loopback `127.0.0.1` only).
+pub const DEFAULT_HEALTHZ_PORT: u16 = rk_kubelet::config::defaults::HEALTHZ_PORT;
 /// Default `--service-cidr` (upstream `--service-cluster-ip-range`).
 pub const DEFAULT_SERVICE_CIDR: &str = "10.96.0.0/12";
 /// Default `--service-node-port-range`.
@@ -562,6 +565,12 @@ pub struct ServerConfig {
     /// published in the Node's `status.daemonEndpoints.kubeletEndpoint`.
     /// Upstream's fixed port is `10250`.
     pub kubelet_port: u16,
+    /// Loopback-only (`127.0.0.1`) HTTP `/healthz` port for the kubelet
+    /// (`--healthz-port`; `0` disables, matching `--kubelet-port 0` so
+    /// co-located and parallel test servers never collide on `:10248`; pass
+    /// [`DEFAULT_HEALTHZ_PORT`] (`10248`) for upstream's fixed port). Serves
+    /// ONLY `GET` and `HEAD /healthz` (`200 ok`).
+    pub healthz_port: u16,
     /// Extra PEM CA bundle (`--proxy-backend-ca`) that `https:` non-kubelet
     /// node-port backends reached through `nodes/proxy` may chain to, in
     /// addition to the cluster CA (always trusted). Those certificates are
@@ -1125,6 +1134,7 @@ impl ServerConfig {
             agent_join: None,
             anonymous_auth: true,
             kubelet_port: 0,
+            healthz_port: 0,
             proxy_backend_ca: None,
             service_account_issuers: Vec::new(),
             service_account_jwks_uri: None,
@@ -1172,6 +1182,7 @@ impl ServerConfig {
             allow_volatile: true,
         };
         c.startup_timeout = Duration::from_secs(5);
+        c.healthz_port = 0;
         c.audit_ring = true;
         c.k3s_storage_root = c.data_dir.join("absent-k3s-storage");
         c

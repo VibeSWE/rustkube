@@ -44,6 +44,8 @@ pub mod defaults {
     pub const LEASE_RETRY_MAX: Duration = Duration::from_secs(7);
     /// Kubelet HTTPS port.
     pub const KUBELET_PORT: i32 = 10250;
+    /// Default kubelet loopback HTTP `/healthz` port (upstream `healthzPort`).
+    pub const HEALTHZ_PORT: u16 = 10248;
     /// Max pods.
     pub const MAX_PODS: u32 = 110;
 }
@@ -129,6 +131,8 @@ pub struct KubeletConfig {
     pub node_info: NodeInfoSpec,
     /// Kubelet HTTPS port (`daemonEndpoints`).
     pub kubelet_port: i32,
+    /// Loopback-only (`127.0.0.1`) HTTP `/healthz` port (`0` disables).
+    pub healthz_port: u16,
     /// Root dir (`/var/lib/rustkube/kubelet`): pod volume dirs live under `pods/<uid>`.
     pub root_dir: PathBuf,
     /// CRI log root (`/var/log/pods`).
@@ -219,6 +223,7 @@ impl KubeletConfig {
                 ..NodeInfoSpec::default()
             },
             kubelet_port: defaults::KUBELET_PORT,
+            healthz_port: 0,
             root_dir: PathBuf::from("/var/lib/rustkube/kubelet"),
             log_root: PathBuf::from("/var/log/pods"),
             node_status_update_frequency: defaults::NODE_STATUS_UPDATE_FREQUENCY,

@@ -18,10 +18,11 @@
 //!   (`readOnlyPort`), no feature gates, no CPU / memory / topology manager,
 //!   no node-allocatable cgroup enforcement (`enforceNodeAllocatable`).
 //! * A few zero values are written explicitly because upstream's own default
-//!   is non-zero and a reader must not assume it: `healthzPort: 0` (no
-//!   `:10248` listener) and `cgroupsPerQOS: false` (pod cgroups sit directly
-//!   under the runtime's parent, with no `kubepods/{burstable,besteffort}`
-//!   tiers).
+//!   is non-zero and a reader must not assume it: `healthzPort: 0` when the
+//!   loopback `/healthz` listener is disabled (or the actual bound loopback
+//!   port + `healthzBindAddress: "127.0.0.1"` when enabled) and
+//!   `cgroupsPerQOS: false` (pod cgroups sit directly under the runtime's
+//!   parent, with no `kubepods/{burstable,besteffort}` tiers).
 
 use std::net::IpAddr;
 use std::path::Path;
@@ -90,7 +91,10 @@ pub fn kubelet_configuration(kubelet: &KubeletConfig, serving: &ConfigzServing<'
     put("registerNode", json!(true));
     put("address", json!(serving.address.to_string()));
     put("port", json!(kubelet.kubelet_port));
-    put("healthzPort", json!(0));
+    put("healthzPort", json!(kubelet.healthz_port));
+    if kubelet.healthz_port != 0 {
+        put("healthzBindAddress", json!("127.0.0.1"));
+    }
     put(
         "authentication",
         json!({
@@ -502,5 +506,12 @@ mod tests {
             json!([{"priority": 100_000, "shutdownGracePeriodSeconds": 20}])
         );
         assert_eq!(c["shutdownGracePeriod"], "0s");
+        assert_eq!(c["healthzPort"], 0);
+        assert!(c.get("healthzBindAddress").is_none());
+
+        k.healthz_port = rk_kubelet::config::defaults::HEALTHZ_PORT;
+        let with_healthz = kubelet_configuration(&k, &serving(ConfigzRuntime::Native));
+        assert_eq!(with_healthz["healthzPort"], 10248);
+        assert_eq!(with_healthz["healthzBindAddress"], "127.0.0.1");
     }
 }

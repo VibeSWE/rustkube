@@ -229,7 +229,10 @@ async fn invalid_registrations_are_refused_like_upstream() {
         .await
         .unwrap_err();
     assert_eq!(e.code(), Code::Unknown, "{e}");
-    assert!(e.message().contains("failed to dial device plugin"), "{e}");
+    assert!(
+        e.message().contains("failed to get device plugin options"),
+        "{e}"
+    );
     assert!(e.message().contains("absent.sock"), "{e}");
     let DevicePluginEvent::Rejected { error, .. } = next_event(&mut ev).await else {
         panic!("expected Rejected");
@@ -383,5 +386,372 @@ async fn a_stale_kubelet_socket_is_replaced_and_a_live_one_is_not() {
     .await;
     let err = DevicePluginManager::start(config(dir.path())).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse, "{err}");
+    m.shutdown().await;
+}
+
+/// Programmable failure-injection plugin mirroring upstream
+/// `test/e2e_node/device_plugin_failures_test.go`: tracks exact RPC counts for
+/// `GetDevicePluginOptions` and `ListAndWatch` and supports failing either call
+/// immediately or after provisioning devices.
+struct FailurePlugin {
+    options_error: Option<String>,
+    fail_list_immediately: Option<String>,
+    devices: watch::Sender<Vec<Device>>,
+    fail_stream: watch::Sender<Option<String>>,
+    options_calls: AtomicUsize,
+    list_and_watch_calls: AtomicUsize,
+}
+
+impl FailurePlugin {
+    fn new(devices: Vec<Device>) -> Arc<Self> {
+        Arc::new(Self {
+            options_error: None,
+            fail_list_immediately: None,
+            devices: watch::channel(devices).0,
+            fail_stream: watch::channel(None).0,
+            options_calls: AtomicUsize::new(0),
+            list_and_watch_calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn total_calls(&self) -> usize {
+        self.options_calls.load(Ordering::SeqCst) + self.list_and_watch_calls.load(Ordering::SeqCst)
+    }
+}
+
+struct FailureHandler(Arc<FailurePlugin>);
+
+impl GrpcHandler for FailureHandler {
+    fn call(
+        &self,
+        method: &str,
+        _req: Bytes,
+    ) -> impl Future<Output = Result<Vec<u8>, Status>> + Send {
+        let p = Arc::clone(&self.0);
+        let known = method == GET_DEVICE_PLUGIN_OPTIONS;
+        async move {
+            if !known {
+                return Err(Status::new(Code::Unimplemented, "unknown"));
+            }
+            p.options_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(msg) = &p.options_error {
+                return Err(Status::new(Code::Unknown, msg.clone()));
+            }
+            Ok(DevicePluginOptions::default().encode_to_vec())
+        }
+    }
+
+    fn is_streaming(&self, method: &str) -> bool {
+        method == LIST_AND_WATCH
+    }
+
+    fn call_streaming(
+        &self,
+        _method: &str,
+        _req: Bytes,
+    ) -> impl Future<Output = Result<MessageStream, Status>> + Send {
+        let p = Arc::clone(&self.0);
+        async move {
+            p.list_and_watch_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(msg) = &p.fail_list_immediately {
+                return Err(Status::new(Code::Unknown, msg.clone()));
+            }
+            let (tx, rx) = mpsc::channel(4);
+            let mut devices = p.devices.subscribe();
+            let mut fail = p.fail_stream.subscribe();
+            tokio::spawn(async move {
+                loop {
+                    let err = fail.borrow_and_update().clone();
+                    if let Some(msg) = err {
+                        let _sent = tx.send(Err(Status::new(Code::Unknown, msg))).await;
+                        return;
+                    }
+                    let list = ListAndWatchResponse {
+                        devices: devices.borrow_and_update().clone(),
+                    };
+                    if tx.send(Ok(list.encode_to_vec())).await.is_err() {
+                        return;
+                    }
+                    tokio::select! {
+                        r = fail.changed() => {
+                            if r.is_err() {
+                                return;
+                            }
+                            let err = fail.borrow_and_update().clone();
+                            if let Some(msg) = err {
+                                let _sent = tx.send(Err(Status::new(Code::Unknown, msg))).await;
+                                return;
+                            }
+                        }
+                        r = devices.changed() => if r.is_err() { return },
+                        () = tx.closed() => return,
+                    }
+                }
+            });
+            Ok(rx)
+        }
+    }
+}
+
+async fn advance_paused(total: Duration) {
+    let step = Duration::from_secs(5);
+    let mut elapsed = Duration::ZERO;
+    while elapsed < total {
+        let dt = (total - elapsed).min(step);
+        tokio::time::advance(dt).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        elapsed += dt;
+    }
+}
+
+/// Upstream `device_plugin_failures_test.go`: when `GetDevicePluginOptions`
+/// fails, `Register` must return an error containing BOTH
+/// `"failed to get device plugin options"` AND the injected error text, must
+/// refuse registration before calling `ListAndWatch`, and must not send any
+/// further calls over the next 65s.
+#[tokio::test(flavor = "current_thread")]
+async fn options_failure_returns_upstream_error_and_skips_list_and_watch() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = DevicePluginManager::start(DevicePluginConfig::new(dir.path())).unwrap();
+    let mut ev = m.subscribe();
+    let p = Arc::new(FailurePlugin {
+        options_error: Some("injected GetDevicePluginOptions boom".into()),
+        fail_list_immediately: None,
+        devices: watch::channel(vec![dev("d0", true)]).0,
+        fail_stream: watch::channel(None).0,
+        options_calls: AtomicUsize::new(0),
+        list_and_watch_calls: AtomicUsize::new(0),
+    });
+    let _srv = serve_uds(
+        &dir.path().join("p.sock"),
+        Arc::new(FailureHandler(Arc::clone(&p))),
+    )
+    .unwrap();
+
+    let err = register(dir.path(), VERSION, "p.sock", RES)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::Unknown, "{err}");
+    assert!(
+        err.message()
+            .contains("failed to get device plugin options"),
+        "missing upstream error wrapper: {err}"
+    );
+    assert!(
+        err.message()
+            .contains("injected GetDevicePluginOptions boom"),
+        "missing injected error text: {err}"
+    );
+    assert!(
+        matches!(
+            next_event(&mut ev).await,
+            DevicePluginEvent::Rejected { .. }
+        ),
+        "expected Rejected event"
+    );
+    assert!(view(&m).is_none(), "resource must not be registered");
+    assert_eq!(p.options_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(p.list_and_watch_calls.load(Ordering::SeqCst), 0);
+
+    tokio::time::pause();
+    advance_paused(Duration::from_secs(65)).await;
+    assert_eq!(p.options_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(p.list_and_watch_calls.load(Ordering::SeqCst), 0);
+    assert!(view(&m).is_none());
+    m.shutdown().await;
+}
+
+/// Upstream `device_plugin_failures_test.go`: when `ListAndWatch` fails
+/// immediately, resource allocatable is 0 and kubelet neither retries
+/// `ListAndWatch` nor sends extra `GetDevicePluginOptions` probes over 65s
+/// (exact total call count = 2).
+#[tokio::test(flavor = "current_thread")]
+async fn list_and_watch_immediate_failure_does_not_retry_or_probe_for_65s() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = DevicePluginManager::start(DevicePluginConfig::new(dir.path())).unwrap();
+    let mut ev = m.subscribe();
+    let p = Arc::new(FailurePlugin {
+        options_error: None,
+        fail_list_immediately: Some("immediate ListAndWatch failure".into()),
+        devices: watch::channel(Vec::new()).0,
+        fail_stream: watch::channel(None).0,
+        options_calls: AtomicUsize::new(0),
+        list_and_watch_calls: AtomicUsize::new(0),
+    });
+    let _srv = serve_uds(
+        &dir.path().join("p.sock"),
+        Arc::new(FailureHandler(Arc::clone(&p))),
+    )
+    .unwrap();
+
+    register(dir.path(), VERSION, "p.sock", RES).await.unwrap();
+    assert!(matches!(
+        next_event(&mut ev).await,
+        DevicePluginEvent::Registered { .. }
+    ));
+    assert!(matches!(
+        next_event(&mut ev).await,
+        DevicePluginEvent::Disconnected { .. }
+    ));
+
+    let v = view(&m).unwrap();
+    assert!(
+        !v.connected && v.capacity() == 0 && v.allocatable() == 0,
+        "{v:?}"
+    );
+    assert_eq!(p.options_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(p.list_and_watch_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(p.total_calls(), 2);
+
+    tokio::time::pause();
+    advance_paused(Duration::from_secs(65)).await;
+    assert_eq!(
+        p.options_calls.load(Ordering::SeqCst),
+        1,
+        "must not send periodic GetDevicePluginOptions after ListAndWatch failed"
+    );
+    assert_eq!(
+        p.list_and_watch_calls.load(Ordering::SeqCst),
+        1,
+        "must not retry ListAndWatch"
+    );
+    assert_eq!(p.total_calls(), 2);
+    let v = view(&m).unwrap();
+    assert_eq!((v.connected, v.capacity(), v.allocatable()), (false, 0, 0));
+    m.shutdown().await;
+}
+
+/// Upstream `device_plugin_failures_test.go`: when `ListAndWatch` fails after
+/// provisioning 1 healthy device, allocatable drops to 0 (capacity stays 1
+/// during grace) and exact call counts remain 2 over the next 65s.
+#[tokio::test(flavor = "current_thread")]
+async fn list_and_watch_post_provisioning_failure_does_not_retry_or_probe_for_65s() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = DevicePluginManager::start(DevicePluginConfig::new(dir.path())).unwrap();
+    let mut ev = m.subscribe();
+    let mut changes = m.changes();
+    let p = FailurePlugin::new(vec![dev("d0", true)]);
+    let _srv = serve_uds(
+        &dir.path().join("p.sock"),
+        Arc::new(FailureHandler(Arc::clone(&p))),
+    )
+    .unwrap();
+
+    register(dir.path(), VERSION, "p.sock", RES).await.unwrap();
+    assert!(matches!(
+        next_event(&mut ev).await,
+        DevicePluginEvent::Registered { .. }
+    ));
+    while view(&m).is_none_or(|v| v.allocatable() != 1) {
+        changes.changed().await.unwrap();
+    }
+    let v = view(&m).unwrap();
+    assert_eq!((v.connected, v.capacity(), v.allocatable()), (true, 1, 1));
+    assert_eq!(p.total_calls(), 2);
+
+    // Fail ListAndWatch post-provisioning.
+    p.fail_stream
+        .send_replace(Some("post-provisioning stream error".into()));
+    assert!(matches!(
+        next_event(&mut ev).await,
+        DevicePluginEvent::Disconnected { .. }
+    ));
+    let v = view(&m).unwrap();
+    assert_eq!((v.connected, v.capacity(), v.allocatable()), (false, 1, 0));
+
+    tokio::time::pause();
+    advance_paused(Duration::from_secs(65)).await;
+    assert_eq!(
+        p.options_calls.load(Ordering::SeqCst),
+        1,
+        "must not send periodic GetDevicePluginOptions after ListAndWatch failed"
+    );
+    assert_eq!(
+        p.list_and_watch_calls.load(Ordering::SeqCst),
+        1,
+        "must not retry ListAndWatch"
+    );
+    assert_eq!(p.total_calls(), 2);
+    let v = view(&m).unwrap();
+    assert_eq!((v.connected, v.capacity(), v.allocatable()), (false, 1, 0));
+    m.shutdown().await;
+}
+
+/// Upstream `device_plugin_failures_test.go`: unhealthy -> healthy transitions
+/// keep capacity at 1 (and N for multiple devices) while allocatable drops to 0
+/// and recovers; stopping the plugin drops allocatable to 0 and removes the
+/// registry entry after the 5-minute grace period.
+#[tokio::test(flavor = "current_thread")]
+async fn unhealthy_healthy_transitions_and_plugin_stop_with_paused_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = DevicePluginManager::start(DevicePluginConfig::new(dir.path())).unwrap();
+    let mut ev = m.subscribe();
+    let mut changes = m.changes();
+    let p = FailurePlugin::new(vec![dev("d0", true)]);
+    let srv = serve_uds(
+        &dir.path().join("p.sock"),
+        Arc::new(FailureHandler(Arc::clone(&p))),
+    )
+    .unwrap();
+
+    register(dir.path(), VERSION, "p.sock", RES).await.unwrap();
+    assert!(matches!(
+        next_event(&mut ev).await,
+        DevicePluginEvent::Registered { .. }
+    ));
+    while view(&m).is_none_or(|v| v.allocatable() != 1) {
+        changes.changed().await.unwrap();
+    }
+    assert_eq!(
+        view(&m).map(|v| (v.capacity(), v.allocatable())),
+        Some((1, 1))
+    );
+
+    // Single device unhealthy: allocatable=0, capacity stays 1.
+    p.devices.send_replace(vec![dev("d0", false)]);
+    while view(&m).is_none_or(|v| v.allocatable() != 0) {
+        changes.changed().await.unwrap();
+    }
+    assert_eq!(
+        view(&m).map(|v| (v.connected, v.capacity(), v.allocatable())),
+        Some((true, 1, 0))
+    );
+
+    // Single device healthy again: allocatable recovers to 1, capacity stays 1.
+    p.devices.send_replace(vec![dev("d0", true)]);
+    while view(&m).is_none_or(|v| v.allocatable() != 1) {
+        changes.changed().await.unwrap();
+    }
+    assert_eq!(
+        view(&m).map(|v| (v.connected, v.capacity(), v.allocatable())),
+        Some((true, 1, 1))
+    );
+
+    // Stop the plugin: allocatable becomes 0 (capacity stays 1 during grace),
+    // and after grace expires (5 min) the registry entry is swept.
+    drop(srv);
+    assert!(matches!(
+        next_event(&mut ev).await,
+        DevicePluginEvent::Disconnected { .. }
+    ));
+    assert_eq!(
+        view(&m).map(|v| (v.connected, v.capacity(), v.allocatable())),
+        Some((false, 1, 0))
+    );
+
+    tokio::time::pause();
+    // 65s later (still inside 5-minute grace): disconnected, no retries, still (1, 0).
+    advance_paused(Duration::from_secs(65)).await;
+    assert_eq!(p.total_calls(), 2);
+    assert_eq!(
+        view(&m).map(|v| (v.connected, v.capacity(), v.allocatable())),
+        Some((false, 1, 0))
+    );
+
+    // Past the 5-minute grace: sweeper removes the disconnected resource.
+    advance_paused(Duration::from_secs(5 * 60)).await;
+    assert!(view(&m).is_none());
     m.shutdown().await;
 }

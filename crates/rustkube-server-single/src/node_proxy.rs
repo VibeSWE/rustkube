@@ -87,6 +87,7 @@ use tokio::net::TcpListener;
 use crate::authz::USER_APISERVER_KUBELET_CLIENT;
 use crate::config::ServerConfig;
 use crate::error::{ServerError, err_kubelet, err_server};
+use crate::kubelet_healthz::{self, KubeletHealthzHandle};
 use crate::node_metrics::{
     CGROUP_V2_ROOT, KubeletResourceStats, KubeletSummaryStats, SummaryLayout, UsageMode, usage_mode,
 };
@@ -197,6 +198,8 @@ pub(crate) fn backend_ca(
 pub(crate) struct KubeletEndpointSetup {
     /// The reserved socket (`None`: no endpoint, see [`reserve`]).
     listener: Option<TcpListener>,
+    /// Optional loopback-only (`127.0.0.1`) `/healthz` listener (`--healthz-port`).
+    healthz_listener: Option<TcpListener>,
     /// Serving certificate + client CA.
     tls: TlsMaterial,
     /// The server's live authenticator chain (mTLS X.509 + bound SA JWT tokens).
@@ -213,6 +216,7 @@ impl core::fmt::Debug for KubeletEndpointSetup {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("KubeletEndpointSetup")
             .field("listener", &self.listener)
+            .field("healthz_listener", &self.healthz_listener)
             .finish_non_exhaustive()
     }
 }
@@ -226,12 +230,14 @@ impl KubeletEndpointSetup {
         config: &ServerConfig,
         pki: &ClusterPki,
         listener: Option<TcpListener>,
+        healthz_listener: Option<TcpListener>,
         authn: Arc<dyn Authenticator>,
         authz: Arc<dyn Authorizer>,
     ) -> Result<Self, ServerError> {
         let serving = pki.issue_kubelet_serving_cert(&config.node_name, config.node_ip)?;
         Ok(Self {
             listener,
+            healthz_listener,
             tls: TlsMaterial {
                 cert_chain: vec![CertificateDer::from(serving.cert_der.clone())],
                 key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(serving.key_pkcs8_der.to_vec())),
@@ -256,6 +262,11 @@ impl KubeletEndpointSetup {
         reserved_port(self.listener.as_ref())
     }
 
+    /// The bound loopback `/healthz` port (`0` when disabled), published in `/configz`.
+    pub(crate) fn healthz_port(&self) -> u16 {
+        kubelet_healthz::reserved_port(self.healthz_listener.as_ref())
+    }
+
     /// Starts serving on the reserved socket, reaching containers through
     /// `runtime`, resolving pod/container log status via `pods`, and reading
     /// CRI logs under `log_root`. `/metrics/resource` (what a stock
@@ -274,8 +285,15 @@ impl KubeletEndpointSetup {
         pods: KubeletPodLookup,
         log_root: PathBuf,
     ) -> Result<KubeletEndpoint, ServerError> {
+        let healthz = self
+            .healthz_listener
+            .map(kubelet_healthz::serve_on)
+            .transpose()?;
         let Some(listener) = self.listener else {
-            return Ok(KubeletEndpoint(None));
+            return Ok(KubeletEndpoint {
+                streaming: None,
+                healthz,
+            });
         };
         let authn: Arc<dyn KubeletAuthenticator> = Arc::new(ClusterKubeletAuthn(self.authn));
         let authz: Arc<dyn KubeletAuthorizer> = Arc::new(NodeSubresourceAuthz(self.authz));
@@ -299,7 +317,10 @@ impl KubeletEndpointSetup {
         let handle = server
             .serve_on(listener)
             .map_err(|e| err_kubelet(format!("serve kubelet endpoint: {e}")))?;
-        Ok(KubeletEndpoint(Some(handle)))
+        Ok(KubeletEndpoint {
+            streaming: Some(handle),
+            healthz,
+        })
     }
 }
 
@@ -392,31 +413,47 @@ pub fn node_kubelet_server(
         .with_websockets_enabled(false))
 }
 
-/// The running kubelet endpoint (or none, see [`reserve`]).
+/// The running kubelet endpoint (or none, see [`reserve`]), plus the optional
+/// loopback-only `/healthz` HTTP listener (`--healthz-port`).
 #[derive(Debug)]
-pub(crate) struct KubeletEndpoint(Option<rk_kubelet_streaming::ServerHandle>);
+pub(crate) struct KubeletEndpoint {
+    streaming: Option<rk_kubelet_streaming::ServerHandle>,
+    healthz: Option<KubeletHealthzHandle>,
+}
 
 impl KubeletEndpoint {
-    /// Where it listens.
+    /// Where the HTTPS kubelet endpoint listens.
     pub(crate) fn local_addr(&self) -> Option<SocketAddr> {
-        self.0
+        self.streaming
             .as_ref()
             .map(rk_kubelet_streaming::ServerHandle::local_addr)
     }
 
+    /// Where the loopback HTTP `/healthz` listener listens (`None` when disabled).
+    pub(crate) fn healthz_addr(&self) -> Option<SocketAddr> {
+        self.healthz.as_ref().map(KubeletHealthzHandle::local_addr)
+    }
+
     /// Stops accepting and ends every stream (a log follow ends with EOF,
-    /// upgraded sessions are closed).
+    /// upgraded sessions are closed) and shuts down the loopback `/healthz`
+    /// listener if enabled.
     pub(crate) async fn shutdown(mut self) {
-        if let Some(handle) = self.0.take() {
+        if let Some(healthz) = self.healthz.take() {
+            healthz.shutdown().await;
+        }
+        if let Some(handle) = self.streaming.take() {
             handle.shutdown().await;
         }
     }
 }
 
 impl Drop for KubeletEndpoint {
-    /// A handle dropped on an error path still stops its listener.
+    /// A handle dropped on an error path still stops its listeners.
     fn drop(&mut self) {
-        if let (Some(handle), Ok(rt)) = (self.0.take(), tokio::runtime::Handle::try_current()) {
+        drop(self.healthz.take());
+        if let (Some(handle), Ok(rt)) =
+            (self.streaming.take(), tokio::runtime::Handle::try_current())
+        {
             drop(rt.spawn(handle.shutdown()));
         }
     }
