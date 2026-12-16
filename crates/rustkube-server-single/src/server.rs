@@ -352,9 +352,9 @@ where
 {
     let kcfg = build_kubelet_config(config, None);
     let volumes = HostVolumeManager::new(&kcfg.root_dir, true);
-    if matches!(local, LocalCsi::Disabled) {
-        return volumes;
-    }
+    // Even with the built-in local CSI driver disabled (or failed), the node
+    // still runs the external CSI plugin watcher / CSINode sync and the
+    // volume manager, so third-party CSI drivers work.
     let (host, _) =
         crate::csi::node_csi_host_synced(local, &kcfg.root_dir, &config.node_name, loopback);
     volumes.with_csi(host)
@@ -5038,6 +5038,12 @@ fn build_kubelet_config(config: &ServerConfig, kubelet_port: Option<u16>) -> Kub
     }
     kcfg.root_dir = config.data_dir.join("kubelet");
     kcfg.log_root = config.data_dir.join("logs");
+    if config.local_csi {
+        kcfg.labels.insert(
+            rk_csi_local::TOPOLOGY_KEY.to_owned(),
+            config.node_name.clone(),
+        );
+    }
     // `--lb-mode=l2`: the lease is the liveness signal layer-2 failover
     // waits on, so it renews faster than the 10 s default.
     if let Some(every) = config.lb.lease_renew_interval() {

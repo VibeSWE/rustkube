@@ -1212,8 +1212,9 @@ pub fn bootstrap_cluster_role() -> ClusterRole {
 /// narrowed to what [`crate::csi_provisioner`] does): PVs
 /// `get/list/watch/create/update/delete` (provision, finalizer, reclaim),
 /// PVCs and StorageClasses read-only, its node's `CSINode`
-/// `get/create/update`, Nodes `get` (the `CSINode` owner reference), and
-/// Events `create`. No Secrets, no Pods, no PVC writes, no `patch` (the
+/// `get/create/update`, Nodes `get/list` (the `CSINode` owner reference and
+/// immediate-binding topology selection), and Events `create`. No Secrets,
+/// no Pods, no PVC writes, no `patch` (the
 /// resizer's claim `/status` writes come from the additive
 /// [`local_csi_resizer_cluster_role`], V17).
 #[must_use]
@@ -1235,7 +1236,7 @@ pub fn local_csi_provisioner_cluster_role() -> ClusterRole {
                 &["persistentvolumes"],
             ),
             rule(&["get", "list", "watch"], "", &["persistentvolumeclaims"]),
-            rule(&["get"], "", &["nodes"]),
+            rule(&["get", "list"], "", &["nodes"]),
             rule(&["create"], "", &["events"]),
             rule(
                 &["get", "list", "watch"],
@@ -2984,6 +2985,22 @@ impl AgentJoinAuthorizer {
                     && matches!(verb, "create" | "update" | "patch")
             }
             ("", "nodes", "") => user.name == CSR_CONTROLLER_USER && verb == "get",
+            // A joined node runs its node-local CSI provisioner with its own
+            // node client certificate and impersonates exactly the in-process
+            // local CSI provisioner identity; the persisted least-privilege
+            // provisioner role then scopes every request. No other user may be
+            // impersonated by a node.
+            ("", "users", "")
+                if verb == "impersonate"
+                    && res.name == crate::csi_provisioner::USER_LOCAL_CSI_PROVISIONER
+                    && user.name.starts_with(NODE_USER_PREFIX)
+                    && user
+                        .groups
+                        .iter()
+                        .any(|g| g == rk_client_api::GROUP_SYSTEM_NODES) =>
+            {
+                true
+            }
             // Every joined node reads the published worker settings
             // (`crate::node_config`, F-124): `get` of that one object only.
             ("", "configmaps", "")
@@ -4997,6 +5014,45 @@ mod tests {
             mk(node, "get", "default", name),
             mk(not_node, "get", ns, name),
             mk(bootstrapper, "get", ns, name),
+        ] {
+            assert_eq!(
+                AgentJoinAuthorizer.decide(&denied),
+                RbacDecision::NoOpinion,
+                "unexpected allow for {denied:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_join_lets_nodes_impersonate_only_the_local_csi_provisioner() {
+        let nodes = vec!["system:nodes".to_owned(), "system:authenticated".to_owned()];
+        let authenticated = vec!["system:authenticated".to_owned()];
+        let node = UserInfo::new("system:node:w1", &nodes);
+        let not_node = UserInfo::new("system:node:w1", &authenticated);
+        let human = UserInfo::new("alice", &nodes);
+        fn mk<'a>(user: UserInfo<'a>, name: &'a str) -> Attributes<'a> {
+            Attributes::new(AuthzRequest {
+                user,
+                verb: "impersonate",
+                namespace: "",
+                target: Target::Resource(ResourceAttrs {
+                    group: "",
+                    resource: "users",
+                    subresource: "",
+                    name,
+                }),
+            })
+        }
+        let target = crate::csi_provisioner::USER_LOCAL_CSI_PROVISIONER;
+        assert_eq!(
+            AgentJoinAuthorizer.decide(&mk(node, target)),
+            RbacDecision::Allow
+        );
+        for denied in [
+            mk(node, "admin"),
+            mk(node, "system:serviceaccount:kube-system:default"),
+            mk(not_node, target),
+            mk(human, target),
         ] {
             assert_eq!(
                 AgentJoinAuthorizer.decide(&denied),

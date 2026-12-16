@@ -3886,6 +3886,11 @@ enum Prepared {
 ///   tmpfs between enumeration and unmount (`EBUSY`).
 #[derive(Debug)]
 pub struct HostVolumeManager {
+    /// Kubelet root directory (`<data-dir>/kubelet` in this server), used to
+    /// map the upstream `/var/lib/kubelet` hostPath namespace onto this
+    /// server's actual layout (`<root>/csi/{pods,plugins}`,
+    /// `<root>/plugins_registry`).
+    kubelet_root: PathBuf,
     pods_dir: PathBuf,
     /// The kubelet image store (`rustkube-oci`) whose layers `image`
     /// volumes stack ([`Self::with_image_store_root`]).
@@ -4362,6 +4367,7 @@ impl HostVolumeManager {
     #[must_use]
     pub fn new(root_dir: &Path, memory_backed: bool) -> Self {
         Self {
+            kubelet_root: root_dir.to_path_buf(),
             pods_dir: root_dir.join("pods"),
             // The rustkube data-dir layout: `<data>/kubelet` next to the
             // image store `<data>/images`.
@@ -4376,6 +4382,38 @@ impl HostVolumeManager {
             locks: core::array::from_fn(|_| Mutex::new(StripeState::default())),
             payload_writes: std::sync::atomic::AtomicU64::new(0),
             csi: None,
+        }
+    }
+
+    /// Maps an upstream `/var/lib/kubelet/...` hostPath to this server's
+    /// actual kubelet layout. External CSI driver manifests hard-code the
+    /// upstream root; RustKube keeps its kubelet state under `--data-dir`
+    /// (`<data-dir>/kubelet`) with CSI targets under `<root>/csi`. Paths
+    /// outside the legacy prefix are returned unchanged.
+    #[must_use]
+    fn host_path_for(&self, path: &str) -> PathBuf {
+        let raw = Path::new(path);
+        let Some(rest) = raw.strip_prefix("/var/lib/kubelet").ok() else {
+            return raw.to_path_buf();
+        };
+        if rest.as_os_str().is_empty() {
+            return self.kubelet_root.clone();
+        }
+        let rest = rest.strip_prefix("/").unwrap_or(rest);
+        let mut components = rest.components();
+        let first = components.next().map(std::path::Component::as_os_str);
+        let tail = components.as_path();
+        let base = match first {
+            Some(f) if f == "pods" => self.kubelet_root.join("csi").join("pods"),
+            Some(f) if f == "plugins" => self.kubelet_root.join("csi").join("plugins"),
+            Some(f) if f == "plugins_registry" => self.kubelet_root.join("plugins_registry"),
+            Some(f) if f == "csi" => self.kubelet_root.join("csi"),
+            _ => return self.kubelet_root.join(rest),
+        };
+        if tail.as_os_str().is_empty() {
+            base
+        } else {
+            base.join(tail)
         }
     }
 
@@ -4504,8 +4542,15 @@ impl HostVolumeManager {
                 })?;
                 // Keep the validated, type-checked fd: later binds go through
                 // it, never through the (swappable) path string.
+                let mapped = self.host_path_for(path);
+                let mapped = mapped.to_str().ok_or_else(|| {
+                    err(
+                        ErrorKind::Volume,
+                        format!("hostPath {path:?}: mapped path is not UTF-8"),
+                    )
+                })?;
                 let pinned =
-                    rk_projected::prepare_host_path(path, ty).map_err(|e| vol_err(name, &e))?;
+                    rk_projected::prepare_host_path(mapped, ty).map_err(|e| vol_err(name, &e))?;
                 return Ok(Prepared::Pinned(pinned.into_fd()));
             }
             VolumeKind::EmptyDir {
@@ -5306,7 +5351,7 @@ impl HostVolumeManager {
             .iter()
             .map(|p| {
                 let path = match &p.kind {
-                    VolumeKind::HostPath { path, .. } => PathBuf::from(path),
+                    VolumeKind::HostPath { path, .. } => self.host_path_for(path),
                     VolumeKind::Image(_) => image_dir.join(&p.name),
                     _ => dir.join(&p.name),
                 };
@@ -7491,5 +7536,36 @@ mod shutdown_release_tests {
             0,
             "watch aborted when refcount reaches 0"
         );
+    }
+}
+
+#[cfg(test)]
+mod legacy_kubelet_path_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_kubelet_host_paths_map_to_the_data_dir_layout() {
+        let mgr = HostVolumeManager::new(Path::new("/data/kubelet"), false);
+        assert_eq!(
+            mgr.host_path_for("/var/lib/kubelet/plugins_registry"),
+            Path::new("/data/kubelet/plugins_registry")
+        );
+        assert_eq!(
+            mgr.host_path_for("/var/lib/kubelet/plugins/csi-mock/csi.sock"),
+            Path::new("/data/kubelet/csi/plugins/csi-mock/csi.sock")
+        );
+        assert_eq!(
+            mgr.host_path_for("/var/lib/kubelet/plugins/kubernetes.io/csi"),
+            Path::new("/data/kubelet/csi/plugins/kubernetes.io/csi")
+        );
+        assert_eq!(
+            mgr.host_path_for("/var/lib/kubelet/pods/uid/volumes"),
+            Path::new("/data/kubelet/csi/pods/uid/volumes")
+        );
+        assert_eq!(
+            mgr.host_path_for("/data/kubelet/plugins/seaweedfs/csi.sock"),
+            Path::new("/data/kubelet/plugins/seaweedfs/csi.sock")
+        );
+        assert_eq!(mgr.host_path_for("/dev"), Path::new("/dev"));
     }
 }

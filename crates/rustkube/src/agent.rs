@@ -252,6 +252,12 @@ options:
                                   the part of it kept for critical pods (default: a third)
   --shutdown-grace-period-by-pod-priority <PRIO=SECS,...>
                                   per-priority budgets instead (e.g. 2000000000=10,0=20)
+  --no-local-csi                  do not run the built-in local.csi.rustkube.io node
+                                  driver (PVC-bound CSI volumes then fail their setup)
+  --adopt-k3s-local-path          serve K3s local-path volumes (Retain only) from an
+                                  existing /var/lib/rancher/k3s/storage on this node;
+                                  without it a host holding that root keeps CSI volumes
+                                  held (never set up some other way)
   --no-drain-on-sleep             keep pods running across a suspend / lid close
                                   (default: drain before the host sleeps, within the
                                   shutdown grace period, and rejoin on resume)
@@ -596,6 +602,15 @@ pub struct AgentConfig {
     /// The bridge prerequisite of [`AgentNetpol::Fake`] (tests; `None`:
     /// no bridge in use).
     pub netpol_bridge_probe: Option<NetpolBridgeProbe>,
+    /// RC16FA-09 / RC16FC-01: run the built-in `local.csi.rustkube.io`
+    /// node driver and the node CSI stack (`--no-local-csi` turns it off).
+    pub local_csi: bool,
+    /// Adopt an existing K3s local-path storage root
+    /// (`--adopt-k3s-local-path`; Retain only), as on the server.
+    pub adopt_k3s_local_path: bool,
+    /// The K3s local-path storage root guarded by [`Self::local_csi`]
+    /// ([`rustkube_server_single::csi::K3S_LOCAL_PATH_STORAGE_ROOT`]).
+    pub k3s_storage_root: PathBuf,
 }
 
 impl AgentConfig {
@@ -636,6 +651,11 @@ impl AgentConfig {
             drain_on_sleep: true,
             device_plugin_dir: Some(PathBuf::from(rk_kubelet::devices::DEFAULT_PLUGIN_DIR)),
             netpol_bridge_probe: None,
+            local_csi: true,
+            adopt_k3s_local_path: false,
+            k3s_storage_root: PathBuf::from(
+                rustkube_server_single::csi::K3S_LOCAL_PATH_STORAGE_ROOT,
+            ),
         }
     }
 
@@ -729,6 +749,19 @@ impl AgentConfig {
     }
 }
 
+/// A boolean switch with the server's semantics (`rustkube-server-single`'s
+/// `cli.rs`): `--flag` and `--flag=true` are on, `--flag=false` is off, any
+/// other inline value is a usage error.
+fn bool_switch(flag: &str, inline: Option<&str>) -> Result<bool, String> {
+    match inline {
+        None | Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        Some(v) => Err(format!(
+            "invalid value {v:?} for {flag} (expected `{flag}`, `{flag}=true` or `{flag}=false`)"
+        )),
+    }
+}
+
 /// Parsed `rustkube agent` command line.
 #[derive(Debug)]
 pub enum AgentCommand {
@@ -779,6 +812,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut shutdown: (Option<Duration>, Option<Duration>, Option<Vec<_>>) = (None, None, None);
     let mut drain_on_sleep = true;
     let mut device_plugin_dir = Some(PathBuf::from(rk_kubelet::devices::DEFAULT_PLUGIN_DIR));
+    let (mut local_csi, mut adopt_k3s_local_path) = (true, false);
     let mut i = 0;
     while let Some(arg) = args.get(i) {
         let (flag, inline) = match arg.split_once('=') {
@@ -799,6 +833,18 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             }
             "--no-drain-on-sleep" => {
                 drain_on_sleep = false;
+                i += 1;
+                continue;
+            }
+            // RC16FA-09-A: the server's strict booleans; an inline value
+            // other than true/false is an error, never "on".
+            "--no-local-csi" => {
+                local_csi = !bool_switch(flag, inline.as_deref())?;
+                i += 1;
+                continue;
+            }
+            "--adopt-k3s-local-path" => {
+                adopt_k3s_local_path = bool_switch(flag, inline.as_deref())?;
                 i += 1;
                 continue;
             }
@@ -988,6 +1034,8 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
         cfg.node_shutdown = node_shutdown;
         cfg.drain_on_sleep = drain_on_sleep;
         cfg.device_plugin_dir = device_plugin_dir;
+        cfg.local_csi = local_csi;
+        cfg.adopt_k3s_local_path = adopt_k3s_local_path;
         apply_common(
             &mut cfg,
             CommonFlags {
@@ -1046,6 +1094,8 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     cfg.node_shutdown = node_shutdown;
     cfg.drain_on_sleep = drain_on_sleep;
     cfg.device_plugin_dir = device_plugin_dir;
+    cfg.local_csi = local_csi;
+    cfg.adopt_k3s_local_path = adopt_k3s_local_path;
     if let Some(f) = fraction {
         cfg.rotation_fraction = f;
     }
@@ -2478,6 +2528,113 @@ fn install_agent_eviction_provider(
     eviction.set_provider(Arc::new(provider));
 }
 
+/// RC16FA-09-B: the server's read-only startup CSI preflight, before the
+/// runtime or kubelet starts, for every real worker: one whose built-in
+/// driver would open refuses to start while its `<data-dir>/csi-local/state`
+/// records a writable publication or stage of an adopted volume whose root
+/// this start would not enable (e.g. a restart without
+/// `--adopt-k3s-local-path`); one started with `--no-local-csi` (no driver,
+/// so every local root counts as disabled) refuses while the state records
+/// any publication or stage at all. Both name drain and recovery steps.
+/// Before, the worker started with the driver unavailable, reported no
+/// volumes in use and could finish teardown over live mounts.
+fn agent_csi_preflight(cfg: &AgentConfig) -> Result<(), AgentError> {
+    if !matches!(cfg.runtime, AgentRuntime::Rt { .. }) {
+        return Ok(());
+    }
+    let checked = if cfg.local_csi {
+        rustkube_server_single::csi::check_node_csi_preflight(
+            &cfg.data_dir,
+            &cfg.node_name,
+            cfg.adopt_k3s_local_path,
+            &cfg.k3s_storage_root,
+        )
+    } else {
+        rustkube_server_single::csi::check_no_driver_csi_preflight(
+            &cfg.data_dir,
+            "--no-local-csi is set",
+        )
+    };
+    checked.map_err(|why| agent_err(format!("rustkube agent: {why}")))
+}
+
+/// RC16FA-09 / RC16FC-01: the joined worker's volume manager, with the same
+/// CSI volume host the server's own kubelet gets: the node's built-in
+/// `local.csi.rustkube.io` driver (opened over `<data-dir>/csi-local` with
+/// the server's K3s storage-root guard and Retain-only adoption), external
+/// drivers through `<kubelet-root>/plugins_registry`, and their `CSINode`
+/// entries published through the agent's own node client. Before, the
+/// worker's manager had no CSI host at all: every PVC-bound CSI volume (and
+/// every adopted local-path PV, a CSI plan too) failed `Unsupported`.
+/// `--no-local-csi` keeps the bare manager, like the server's flag. Must run
+/// inside a Tokio runtime.
+///
+/// RC16FA-09-B: a CSI host that cannot start (driver failed, or the volume
+/// manager or plugin registry could not be set up) holds CSI volumes with
+/// the reason only on a node with no recorded publication or stage;
+/// otherwise the start fails with drain and recovery guidance
+/// ([`rustkube_server_single::csi::check_no_driver_csi_preflight`]).
+///
+/// # Errors
+/// The refusal above.
+#[cfg(test)]
+fn agent_volume_manager(
+    cfg: &AgentConfig,
+    kubelet_root: &Path,
+    client: &RemoteClient,
+) -> Result<HostVolumeManager, AgentError> {
+    Ok(agent_volume_manager_with_driver(cfg, kubelet_root, client)?.0)
+}
+
+/// [`agent_volume_manager`] also returning the built-in driver (when open)
+/// so the caller can run this node's local CSI provisioner.
+fn agent_volume_manager_with_driver(
+    cfg: &AgentConfig,
+    kubelet_root: &Path,
+    client: &RemoteClient,
+) -> Result<(HostVolumeManager, Option<rk_csi_local::LocalDriver>), AgentError> {
+    let volumes = HostVolumeManager::new(kubelet_root, true);
+    let local = if cfg.local_csi {
+        rustkube_server_single::csi::LocalCsi::open_node(
+            &cfg.data_dir,
+            &cfg.node_name,
+            cfg.adopt_k3s_local_path,
+            &cfg.k3s_storage_root,
+        )
+    } else {
+        rustkube_server_single::csi::LocalCsi::Disabled
+    };
+    let driver = local.driver().cloned();
+    let started = rustkube_server_single::csi::start_node_csi_node_client(
+        &local,
+        kubelet_root,
+        &cfg.node_name,
+        client.clone(),
+    );
+    let why = match started {
+        Ok(csi) => return Ok((volumes.with_csi(csi), driver)),
+        Err(why) => why,
+    };
+    rustkube_server_single::csi::check_no_driver_csi_preflight(
+        &cfg.data_dir,
+        &format!("the node CSI host failed to start ({why})"),
+    )
+    .map_err(|e| agent_err(format!("rustkube agent: {e}")))?;
+    rustkube_server_single::log::warn(
+        "agent",
+        "local_csi_unavailable",
+        format!(
+            "node={} csi_volumes=held reason={}",
+            rustkube_server_single::log::quote_value(&cfg.node_name),
+            rustkube_server_single::log::quote_value(&why)
+        ),
+    );
+    Ok((
+        volumes.with_csi(Arc::new(rustkube_server_single::csi::UnavailableCsi(why))),
+        driver,
+    ))
+}
+
 impl AgentKubelet {
     /// The kubelet, the runtime its endpoint reaches and its CNI `ADD` gate
     /// (F-158, for [`default_network::spawn`]). `kubelet_port` is
@@ -2487,7 +2644,15 @@ impl AgentKubelet {
         client: RemoteClient,
         kubelet_port: u16,
         net: Option<&default_network::NetworkPlan>,
-    ) -> Result<(Self, NodeRuntime, Option<CniAddGate>), AgentError> {
+    ) -> Result<
+        (
+            Self,
+            NodeRuntime,
+            Option<CniAddGate>,
+            Option<rk_csi_local::LocalDriver>,
+        ),
+        AgentError,
+    > {
         let mut kcfg = KubeletConfig::new(&cfg.node_name);
         kcfg.internal_ips = vec![cfg.node_ip.clone()];
         kcfg.kubelet_port = i32::from(kubelet_port);
@@ -2497,6 +2662,10 @@ impl AgentKubelet {
         kcfg.pod_cidr.clone_from(&cfg.pod_cidr);
         kcfg.taints.clone_from(&cfg.taints);
         kcfg.labels.clone_from(&cfg.labels);
+        if cfg.local_csi {
+            kcfg.labels
+                .insert(rk_csi_local::TOPOLOGY_KEY.to_owned(), cfg.node_name.clone());
+        }
         kcfg.cluster_dns.clone_from(&cfg.cluster_dns);
         kcfg.cluster_domain.clone_from(&cfg.cluster_domain);
         kcfg.resolv_conf_path.clone_from(&cfg.resolv_conf);
@@ -2505,12 +2674,11 @@ impl AgentKubelet {
             kcfg.lease_renew_interval = every;
         }
         let clock = Arc::new(SystemClock);
-        let client = Arc::new(NodeClient::Remote(client));
         match &cfg.runtime {
             AgentRuntime::Fake => {
                 let runtime = Arc::new(FakeRuntime::new(clock.clone()));
                 let deps = Deps::<UnifiedKubeletEnv> {
-                    client,
+                    client: Arc::new(NodeClient::Remote(client)),
                     runtime: Arc::new(NodePodRuntime::Fake(Arc::clone(&runtime))),
                     images: Arc::new(NodeImageService::Fake(Arc::new(FakeImages::default()))),
                     volumes: Arc::new(NodeVolumeManager::Fake(Arc::new(FakeVolumes::default()))),
@@ -2532,6 +2700,7 @@ impl AgentKubelet {
                     },
                     NodeRuntime::Fake(runtime),
                     None,
+                    None,
                 ))
             }
             AgentRuntime::Rt {
@@ -2550,7 +2719,9 @@ impl AgentKubelet {
                     OciImageService::new(cfg.data_dir.join("images"), cfg.registry_config()?)
                         .map_err(|e| agent_err(format!("init OCI image service: {e}")))?,
                 );
-                let volumes = Arc::new(HostVolumeManager::new(&kcfg.root_dir, true));
+                let (volumes, csi_driver) =
+                    agent_volume_manager_with_driver(cfg, &kcfg.root_dir, &client)?;
+                let volumes = Arc::new(volumes);
                 let (conf_dir, bin_dirs) = net.map_or_else(
                     || (cni_conf_dir.clone(), vec![cni_bin_dir.clone()]),
                     |p| (p.conf_dir.clone(), p.bin_dirs.clone()),
@@ -2569,7 +2740,7 @@ impl AgentKubelet {
                 }
                 let network = Arc::new(network);
                 let deps = Deps::<UnifiedKubeletEnv> {
-                    client,
+                    client: Arc::new(NodeClient::Remote(client)),
                     runtime: Arc::new(NodePodRuntime::Rt(Arc::clone(&runtime))),
                     images: Arc::new(NodeImageService::Oci(images)),
                     volumes: Arc::new(NodeVolumeManager::Host(volumes)),
@@ -2586,6 +2757,7 @@ impl AgentKubelet {
                     },
                     NodeRuntime::Rt(runtime),
                     add_gate,
+                    csi_driver,
                 ))
             }
         }
@@ -2800,6 +2972,9 @@ pub struct AgentHandle {
     /// The default pod network task ([`default_network`]; `None`: a user
     /// CNI config or the in-memory runtime).
     network: Option<JoinHandle<()>>,
+    /// This node's local CSI provisioner (present when the built-in driver
+    /// opened).
+    csi_provisioner: Option<JoinHandle<()>>,
     /// Graceful node shutdown (`None`: off, or the in-memory runtime).
     node_shutdown: Option<rk_kubelet::node_shutdown::NodeShutdownHandle>,
     /// The API server balancer every client goes through (dropped last).
@@ -2981,6 +3156,9 @@ impl AgentHandle {
         if let Some(network) = self.network {
             // Routes and the conflist stay: running pods keep their network.
             let _joined = network.await;
+        }
+        if let Some(provisioner) = self.csi_provisioner {
+            let _joined = provisioner.await;
         }
         self.kubelet.shutdown().await;
         proxy_error
@@ -4031,12 +4209,33 @@ fn spawn_lb_speaker(
 ) {
 }
 
+/// Spawns this node's local CSI provisioner under the node certificate,
+/// impersonating the least-privilege in-process provisioner identity.
+fn spawn_agent_csi_provisioner(
+    node_name: &str,
+    client: &RemoteClient,
+    driver: Option<rk_csi_local::LocalDriver>,
+    shutdown: ShutdownSignal,
+) -> Option<JoinHandle<()>> {
+    let driver = driver?;
+    Some(tokio::spawn(
+        rustkube_server_single::csi_provisioner::run_local_csi_provisioner_impersonating(
+            client.clone(),
+            driver,
+            node_name.to_owned(),
+            shutdown,
+        ),
+    ))
+}
+
 /// Bootstraps credentials (if needed) and starts the kubelet + rotator.
 ///
 /// # Errors
 /// Invalid configuration, bootstrap/CSR failure, or kubelet start failure.
+#[allow(clippy::too_many_lines)]
 pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError> {
     cfg.validate()?;
+    agent_csi_preflight(&cfg)?;
     let route = Box::pin(start_api_route(&cfg)).await?;
     // `renew_now`: `None` = static credential (no rotator).
     let (client, info, cert_path, renew_now) = match &cfg.bootstrap {
@@ -4086,13 +4285,15 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
         .map_or_else(
             || {
                 plan.as_ref()
-                    .map_or(kubelet_endpoint::DEFAULT_KUBELET_PORT, |&(_, port)| port)
+                    .map_or(kubelet_endpoint::DEFAULT_KUBELET_PORT, |&(_, p)| p)
             },
             |a| a.port(),
         );
-    let (kubelet, runtime, add_gate) =
+    let (kubelet, runtime, add_gate, csi_driver) =
         AgentKubelet::build(&cfg, client.clone(), published_port, net.as_ref())?;
     let bg = ShutdownController::new();
+    let csi_provisioner =
+        spawn_agent_csi_provisioner(&cfg.node_name, &client, csi_driver, bg.signal());
     // Before the kubelet starts any pod: the first NetworkPolicy sync (and
     // with it the fail-closed gate) is in place, or the agent does not start.
     let (netpol, bridge_watch) =
@@ -4160,6 +4361,7 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
         endpoint,
         endpoint_state,
         network,
+        csi_provisioner,
         node_shutdown,
         _route: route,
     })
@@ -6581,5 +6783,290 @@ mod tests {
         let e = finish_proxy_run(outcome(Some(a), failed)).unwrap_err();
         assert!(e.to_string().contains("refuse foreign"), "{e}");
         assert_eq!(backend.state_snapshot(), before, "foreign table untouched");
+    }
+
+    /// RC16FA-09 / RC16FC-01: the joined worker's real volume manager
+    /// ([`agent_volume_manager`], what [`AgentKubelet::build`] installs) has
+    /// the server's CSI volume host. A Retain `rancher.io/local-path`
+    /// hostPath PV with its ownership handoff (converted by the kubelet's own
+    /// `claim_source`) is published in place from the adopted K3s root (same
+    /// inode, data intact); without `--adopt-k3s-local-path` that root keeps
+    /// CSI volumes held with the reason, never set up as a host path;
+    /// `--no-local-csi` is the bare manager. A restart on the same data dir
+    /// that would abandon a live writable publication is refused before
+    /// start (RC16FA-09-B), by both routes on which no driver would serve
+    /// it: `--no-local-csi` (the preflight), and a CSI host that cannot
+    /// start (its plugin registry is a regular file: the volume manager
+    /// fails instead of holding volumes as `UnavailableCsi`); after teardown
+    /// both start. Before, every CSI plan on a worker failed "none is
+    /// configured", and a driverless restart forgot the publication.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::unreachable, clippy::too_many_lines)]
+    async fn joined_worker_volume_manager_publishes_adopted_local_path_volumes() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        use rk_kubelet::volumes::{ClaimSource, VolumeKind, VolumeManager, VolumePlan};
+
+        let tmp = tempfile::tempdir().expect("tmp");
+        let k3s = tmp.path().join("k3s-storage");
+        let vol = k3s.join("pvc-0a1b_default_data");
+        std::fs::create_dir_all(&vol).expect("k3s volume");
+        std::fs::write(vol.join("payload"), b"rc16fa09").expect("payload");
+        let client = RemoteClient::from_config(
+            RemoteClientConfig::new("https://127.0.0.1:9")
+                .expect("client config")
+                .with_insecure_skip_tls_verify(true),
+        )
+        .expect("client");
+        let cfg_for = |name: &str, adopt: bool, local_csi: bool| {
+            let mut cfg = AgentConfig::new(
+                BootstrapSource::NodeKubeconfig(PathBuf::from("/nonexistent")),
+                "worker-1",
+            );
+            cfg.data_dir = tmp.path().join(name);
+            cfg.k3s_storage_root.clone_from(&k3s);
+            cfg.adopt_k3s_local_path = adopt;
+            cfg.local_csi = local_csi;
+            cfg
+        };
+        let mut pv = rk_api_core::core_v1::PersistentVolume::default();
+        pv.metadata.name = "pvc-0a1b".to_owned();
+        pv.metadata.uid = "uid-pv-0a1b".to_owned();
+        pv.metadata.annotations = Some(BTreeMap::from([
+            (
+                "pv.kubernetes.io/provisioned-by".to_owned(),
+                "rancher.io/local-path".to_owned(),
+            ),
+            (
+                "local.csi.rustkube.io/ownership-handoff".to_owned(),
+                "true".to_owned(),
+            ),
+        ]));
+        pv.spec.storage_class_name = "local-path".to_owned();
+        pv.spec.persistent_volume_reclaim_policy = "Retain".to_owned();
+        pv.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+        pv.spec.persistent_volume_source.host_path =
+            Some(Box::new(rk_api_core::core_v1::HostPathVolumeSource {
+                path: vol.display().to_string(),
+                type_: Some("DirectoryOrCreate".to_owned()),
+            }));
+        let csi = match rk_kubelet::volumes::claim_source("pvc-0a1b", &pv) {
+            ClaimSource::Csi(c) => c,
+            other => unreachable!("not a CSI plan: {other:?}"),
+        };
+        let plan = vec![VolumePlan {
+            name: "data".to_owned(),
+            kind: VolumeKind::Csi(csi),
+        }];
+        let setup = |cfg: AgentConfig| {
+            let mgr = Arc::new(
+                agent_volume_manager(&cfg, &cfg.data_dir.join("kubelet"), &client)
+                    .expect("no recorded publication blocks this volume manager"),
+            );
+            let plan = plan.clone();
+            async move {
+                let has_csi = mgr.has_csi();
+                let m = Arc::clone(&mgr);
+                let res = tokio::task::spawn_blocking(move || m.setup("uid-1", &plan))
+                    .await
+                    .expect("join");
+                (has_csi, mgr, res)
+            }
+        };
+
+        // Adopted: published in place.
+        let (has_csi, mgr, res) = setup(cfg_for("adopt", true, true)).await;
+        assert!(has_csi);
+        let vols = res.expect("the adopted volume is published on the worker");
+        let path = vols.paths.get("data").cloned().expect("path");
+        let ino = |p: &Path| {
+            let m = std::fs::metadata(p).expect("stat");
+            (m.dev(), m.ino())
+        };
+        assert_eq!(ino(&path), ino(&vol), "same directory, no copy");
+        assert_eq!(
+            std::fs::read(path.join("payload")).expect("read"),
+            b"rc16fa09"
+        );
+
+        // RC16FA-09-B: restarting on the same data dir while that writable
+        // publication is live: without the adoption opt-in the worker would
+        // forget it (driver unavailable, nothing in use), so its start is
+        // refused before any runtime or kubelet, with drain and recovery
+        // steps; with the opt-in (the root stays enabled) it may start.
+        let restart = |adopt: bool, rt: bool| {
+            let mut cfg = cfg_for("adopt", adopt, true);
+            if rt {
+                cfg.runtime = AgentRuntime::Rt {
+                    socket: PathBuf::from("/nonexistent/rt.sock"),
+                    cni_conf_dir: PathBuf::from("/nonexistent/cni"),
+                    cni_bin_dir: PathBuf::from("/nonexistent/bin"),
+                    cgroup_parent: PathBuf::from("/nonexistent/cg"),
+                };
+            }
+            agent_csi_preflight(&cfg)
+        };
+        let blocked = restart(false, true)
+            .expect_err("a restart without the opt-in would abandon the publication")
+            .to_string();
+        for needle in [
+            "startup blocked",
+            "pvc-0a1b",
+            "drain",
+            "csi-clear-stale-publication",
+        ] {
+            assert!(blocked.contains(needle), "missing {needle:?}: {blocked}");
+        }
+        restart(true, true).expect("the adopted root stays enabled");
+        restart(false, false).expect("a fake runtime opens no driver");
+        // Route 1, `--no-local-csi`: no driver at all, so every local root
+        // counts as disabled.
+        let no_csi = || {
+            let mut cfg = cfg_for("adopt", true, false);
+            cfg.runtime = AgentRuntime::Rt {
+                socket: PathBuf::from("/nonexistent/rt.sock"),
+                cni_conf_dir: PathBuf::from("/nonexistent/cni"),
+                cni_bin_dir: PathBuf::from("/nonexistent/bin"),
+                cgroup_parent: PathBuf::from("/nonexistent/cg"),
+            };
+            agent_csi_preflight(&cfg)
+        };
+        let blocked = no_csi()
+            .expect_err("--no-local-csi would abandon the publication")
+            .to_string();
+        for needle in [
+            "startup blocked",
+            "--no-local-csi",
+            "pvc-0a1b",
+            "drain",
+            "csi-clear-stale-publication",
+        ] {
+            assert!(blocked.contains(needle), "missing {needle:?}: {blocked}");
+        }
+        // Route 2, the CSI host cannot start (plugins_registry is a regular
+        // file): the volume manager refuses instead of `UnavailableCsi`.
+        let broken = tmp.path().join("broken-kubelet");
+        std::fs::create_dir_all(&broken).expect("kubelet root");
+        std::fs::write(broken.join("plugins_registry"), b"not a dir").expect("file");
+        let unavailable = || agent_volume_manager(&cfg_for("adopt", true, true), &broken, &client);
+        let blocked = unavailable()
+            .map(drop)
+            .expect_err("an unavailable CSI host would abandon the publication")
+            .to_string();
+        for needle in [
+            "startup blocked",
+            "the node CSI host failed to start",
+            "plugins_registry",
+            "pvc-0a1b",
+            "csi-clear-stale-publication",
+        ] {
+            assert!(blocked.contains(needle), "missing {needle:?}: {blocked}");
+        }
+        let m = Arc::clone(&mgr);
+        tokio::task::spawn_blocking(move || m.teardown("uid-1"))
+            .await
+            .expect("join")
+            .expect("teardown");
+        restart(false, true).expect("nothing left to abandon after teardown");
+        no_csi().expect("--no-local-csi starts after teardown");
+        let held = unavailable().expect("CSI volumes held once nothing is recorded");
+        assert!(held.has_csi(), "an UnavailableCsi host holds CSI volumes");
+        assert_eq!(
+            std::fs::read(vol.join("payload")).expect("kept"),
+            b"rc16fa09"
+        );
+
+        // K3s root present with `--adopt-k3s-local-path=false` (RC16FA-09-A:
+        // parsed, not just defaulted): held with the reason, the root never
+        // scanned (no driver state was even created).
+        let parsed_cfg = |extra: &[&str]| {
+            let mut a = vec!["--kubeconfig", "/k", "--node-name", "worker-1"];
+            a.extend_from_slice(extra);
+            match parse_args(&args(&a)).expect("parse") {
+                AgentCommand::Run(cfg) => *cfg,
+                other => unreachable!("unexpected parse result: {other:?}"),
+            }
+        };
+        let mut held = parsed_cfg(&["--adopt-k3s-local-path=false"]);
+        held.data_dir = tmp.path().join("held");
+        held.k3s_storage_root.clone_from(&k3s);
+        let (has_csi, _, res) = setup(held).await;
+        assert!(has_csi);
+        let e = res.expect_err("published with --adopt-k3s-local-path=false");
+        assert!(
+            e.to_string().contains("K3s local-path storage exists"),
+            "{e}"
+        );
+        assert!(
+            !tmp.path().join("held").join("csi-local").exists(),
+            "the K3s root was never scanned"
+        );
+
+        // --no-local-csi: the external CSI stack still runs; the built-in
+        // driver itself refuses its volumes with the disabled reason.
+        let (has_csi, _, res) = setup(cfg_for("off", true, false)).await;
+        assert!(has_csi);
+        assert!(res.is_err());
+        assert_eq!(
+            std::fs::read(vol.join("payload")).expect("kept"),
+            b"rc16fa09"
+        );
+
+        assert!(USAGE.contains("--adopt-k3s-local-path") && USAGE.contains("--no-local-csi"));
+    }
+
+    /// RC16FA-09-A: `--no-local-csi` and `--adopt-k3s-local-path` take the
+    /// server's strict booleans on both bootstrap paths (static kubeconfig
+    /// and token enrolment): bare and `=true` are on, `=false` is off, and a
+    /// malformed value is a usage error. Before, any inline value (`=false`
+    /// included) turned the switch on.
+    #[test]
+    #[allow(clippy::unreachable)]
+    fn local_csi_switches_are_strict_booleans_on_both_bootstrap_paths() {
+        let bases: [&[&str]; 2] = [
+            &["--kubeconfig", "/k", "--node-name", "w"],
+            &[
+                "--server",
+                "https://127.0.0.1:6443",
+                "--ca-cert",
+                "/ca",
+                "--bootstrap-token",
+                "a.b",
+                "--node-name",
+                "w",
+            ],
+        ];
+        for base in bases {
+            let parsed = |extra: &[&str]| {
+                let mut a = base.to_vec();
+                a.extend_from_slice(extra);
+                parse_args(&args(&a)).map(|c| match c {
+                    AgentCommand::Run(cfg) => (cfg.local_csi, cfg.adopt_k3s_local_path),
+                    other => unreachable!("unexpected parse result: {other:?}"),
+                })
+            };
+            for (extra, want) in [
+                (&[][..], (true, false)),
+                (&["--no-local-csi"][..], (false, false)),
+                (&["--no-local-csi=true"][..], (false, false)),
+                (&["--no-local-csi=false"][..], (true, false)),
+                (&["--adopt-k3s-local-path"][..], (true, true)),
+                (&["--adopt-k3s-local-path=true"][..], (true, true)),
+                (&["--adopt-k3s-local-path=false"][..], (true, false)),
+            ] {
+                assert_eq!(parsed(extra), Ok(want), "{base:?} {extra:?}");
+            }
+            for bad in [
+                "--no-local-csi=yes",
+                "--adopt-k3s-local-path=1",
+                "--adopt-k3s-local-path=",
+            ] {
+                let e = parsed(&[bad]).expect_err(bad);
+                assert!(
+                    e.contains("invalid value") && e.contains("=false"),
+                    "{bad}: {e}"
+                );
+            }
+        }
     }
 }

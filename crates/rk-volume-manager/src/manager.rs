@@ -2249,6 +2249,27 @@ impl<B: VolumeBackend> VolumeManager<B> {
         out
     }
 
+    /// Whether the persistent CSI volume `(driver, volume_handle)` has a
+    /// live publication for a pod other than `pod` (upstream volume
+    /// manager `actualStateOfWorld.IsVolumeMountedElsewhere`). Used to
+    /// enforce `ReadWriteOncePod` on the same node before publishing.
+    #[must_use]
+    pub fn csi_volume_published_elsewhere(
+        &self,
+        driver: &str,
+        volume_handle: &str,
+        pod: &PodUid,
+    ) -> bool {
+        let st = self.shared.lock();
+        st.asw.iter().any(|(_, vol)| {
+            vol.plugin == VolumePlugin::Csi
+                && vol.csi.as_ref().is_some_and(|c| {
+                    !c.ephemeral && c.driver == driver && c.volume_handle == volume_handle
+                })
+                && vol.publications().any(|(owner, _)| owner != pod)
+        })
+    }
+
     /// Status of one actual volume.
     #[must_use]
     pub fn volume_status(&self, key: &UniqueVolumeName) -> Option<VolumeStatus> {
