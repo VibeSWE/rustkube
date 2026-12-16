@@ -51,6 +51,13 @@ jobs:
         uses: ./.github/actions/build-rustkube
         with:
           cache-key: upgrade-migration
+          s3-bucket: ${{ vars.FORGE_S3_BUCKET }}
+          s3-endpoint: ${{ vars.FORGE_S3_ENDPOINT }}
+          s3-region: ${{ vars.FORGE_S3_REGION || 'auto' }}
+          s3-prefix: ${{ vars.FORGE_S3_PREFIX || 'rustkube' }}
+          s3-path-style: ${{ vars.FORGE_S3_PATH_STYLE || 'true' }}
+          s3-access-key-id: ${{ secrets.FORGE_S3_ACCESS_KEY_ID }}
+          s3-secret-access-key: ${{ secrets.FORGE_S3_SECRET_ACCESS_KEY }}
 
       - name: Pack binaries (upload-artifact drops symlinks)
         run: tar -C stage -cJf rk-bin.tar.xz bin
