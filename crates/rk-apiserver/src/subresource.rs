@@ -1043,6 +1043,20 @@ impl<S: KvStore> ApiPipeline<S> {
                 "DisruptedPods map too big - too many evictions not confirmed by PDB controller",
             ));
         }
+        // A non-dry-run eviction whose target pod is already recorded in
+        // `status.disruptedPods` (e.g. a concurrent eviction of the same pod
+        // charged the budget before the pod gained a `deletionTimestamp`)
+        // must not decrement `disruptionsAllowed` a second time. Dry-run
+        // never reuses another request's charge.
+        if !dry_run
+            && pdb
+                .status
+                .disrupted_pods
+                .as_ref()
+                .is_some_and(|m| m.contains_key(&pod.metadata.name))
+        {
+            return Ok(true);
+        }
         if pdb.status.disruptions_allowed == 0 {
             return Err(ApiError::disruption_budget(&format!(
                 "The disruption budget {name} needs {} healthy pods and has {} currently",
