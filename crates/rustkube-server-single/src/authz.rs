@@ -3564,7 +3564,7 @@ impl RbacTraitAuthorizer for NodeConfigGuard {
 }
 
 /// Admission plugin name of [`NodeConfigCreateGuard`].
-const NODE_CONFIG_CREATE_GUARD: &str = "RustKubeNodeConfigGuard";
+pub(crate) const NODE_CONFIG_CREATE_GUARD: &str = "RustKubeNodeConfigGuard";
 
 /// F-157 (rc6): [`NodeConfigGuard`] on the decoded object, for the one write
 /// authorization cannot see: an HTTP collection `POST` is authorized on its
@@ -3593,6 +3593,10 @@ impl NodeConfigCreateGuard {
 }
 
 impl rk_apiserver::AdmissionPlugin for NodeConfigCreateGuard {
+    fn name(&self) -> Option<&str> {
+        Some(NODE_CONFIG_CREATE_GUARD)
+    }
+
     fn validate(
         &self,
         attrs: &rk_admission::AdmissionAttributes,

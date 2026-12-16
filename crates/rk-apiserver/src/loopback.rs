@@ -123,6 +123,25 @@ impl<S: KvStore> LoopbackClient<S> {
         }
     }
 
+    /// Like [`Self::with_authorizer_override`], also omitting the named
+    /// [`crate::AdmissionPlugin`] on the returned private loopback view.
+    #[must_use]
+    pub fn with_authorizer_override_without_admission_plugin(
+        &self,
+        authz: impl crate::auth::Authorizer + 'static,
+        plugin_name: &str,
+    ) -> Self {
+        Self {
+            pipeline: Arc::new(
+                self.pipeline
+                    .with_authorizer_override(authz)
+                    .without_admission_plugin(plugin_name),
+            ),
+            format: self.format,
+            bookmark_interval_ms: self.bookmark_interval_ms,
+        }
+    }
+
     fn wire(&self) -> WireFormat {
         if self.format == ContentFormat::Json {
             WireFormat::Json
