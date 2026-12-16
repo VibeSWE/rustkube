@@ -2753,7 +2753,7 @@ def _proc_gone(pid: int, wait_s: float = 3.0) -> bool:
     while True:
         try:
             raw = pathlib.Path(f"/proc/{pid}/stat").read_bytes()
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             return True
         if raw[raw.rfind(b")") + 2 :].split()[:1] in ([b"Z"], [b"X"]):
             return True
