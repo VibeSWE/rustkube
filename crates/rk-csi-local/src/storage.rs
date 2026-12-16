@@ -1833,4 +1833,106 @@ mod tests {
         let e = open_child_dir(sfd.as_fd(), c"dir", &st).unwrap_err();
         assert_eq!(e.code(), Code::Aborted, "{e}");
     }
+
+    /// [PR52-A2-09-R4-02] Exercises `clone_tree` directly to prove ordinary
+    /// byte-copy fallback (on non-reflink filesystems like ext4, where
+    /// `stats.copied == 1`) and empty/reflink paths preserve workload `user.*`
+    /// extended attributes while isolating all three driver root identity
+    /// stamps (`XATTR_VOLUME`, `XATTR_VOLUME_LEGACY`, `XATTR_PV_UID`).
+    #[test]
+    fn byte_copy_clone_preserves_user_xattrs_and_isolates_root_stamps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+        std::fs::create_dir(&src).unwrap();
+        std::fs::create_dir(&dst).unwrap();
+
+        let payload = vec![b'x'; 4096];
+        let data = src.join("data");
+        std::fs::write(&data, &payload).unwrap();
+        rfs::setxattr(&data, "user.app.revision", b"42", rfs::XattrFlags::empty())
+            .expect("test filesystem must support user.* extended attributes");
+
+        let empty = src.join("empty");
+        std::fs::write(&empty, b"").unwrap();
+        rfs::setxattr(&empty, "user.app.empty", b"", rfs::XattrFlags::empty()).unwrap();
+
+        let sub = src.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        rfs::setxattr(&sub, "user.app.dir", b"child-dir", rfs::XattrFlags::empty()).unwrap();
+        rfs::setxattr(
+            &src,
+            "user.app.root",
+            b"keep-root",
+            rfs::XattrFlags::empty(),
+        )
+        .unwrap();
+        rfs::setxattr(&src, XATTR_VOLUME, b"src-vol", rfs::XattrFlags::empty()).unwrap();
+        rfs::setxattr(
+            &src,
+            XATTR_VOLUME_LEGACY,
+            b"src-vol-legacy",
+            rfs::XattrFlags::empty(),
+        )
+        .unwrap();
+        rfs::setxattr(&src, XATTR_PV_UID, b"src-pv-uid", rfs::XattrFlags::empty()).unwrap();
+
+        // Probe whether the backing tempdir filesystem supports `FICLONE`.
+        let p_src = tmp.path().join("probe-src");
+        let p_dst = tmp.path().join("probe-dst");
+        std::fs::write(&p_src, b"1").unwrap();
+        let p_src_f = File::open(&p_src).unwrap();
+        let p_dst_f = File::create(&p_dst).unwrap();
+        let supports_reflink = rfs::ioctl_ficlone(&p_dst_f, &p_src_f).is_ok();
+
+        let stats = clone_tree(&src, &dst, true).unwrap();
+        assert_eq!(stats.files, 2);
+        assert_eq!(stats.copied + stats.reflinked, 2);
+        if supports_reflink {
+            assert_eq!(stats.reflinked, 2, "reflink-capable fs should reflink both");
+        } else {
+            assert_eq!(
+                stats.copied, 1,
+                "non-reflink fs must exercise ordinary byte-copy fallback"
+            );
+            assert_eq!(
+                stats.reflinked, 1,
+                "empty file should take the zero-length reflinked path"
+            );
+        }
+
+        let read_xattr = |p: &Path, name: &str| -> Result<Vec<u8>, rfs_errno> {
+            let fd = rfs::openat(
+                rfs::CWD,
+                p,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .unwrap();
+            let mut buf = [0u8; 64];
+            let n = rfs::fgetxattr(&fd, name, &mut buf)?;
+            Ok(buf.get(..n).unwrap().to_vec())
+        };
+
+        assert_eq!(std::fs::read(dst.join("data")).unwrap(), payload);
+        assert_eq!(
+            read_xattr(&dst.join("data"), "user.app.revision").unwrap(),
+            b"42"
+        );
+        assert_eq!(
+            read_xattr(&dst.join("empty"), "user.app.empty").unwrap(),
+            b""
+        );
+        assert_eq!(
+            read_xattr(&dst.join("sub"), "user.app.dir").unwrap(),
+            b"child-dir"
+        );
+        assert_eq!(read_xattr(&dst, "user.app.root").unwrap(), b"keep-root");
+        for stamp in [XATTR_VOLUME, XATTR_VOLUME_LEGACY, XATTR_PV_UID] {
+            assert_eq!(
+                read_xattr(&dst, stamp),
+                Err(rfs_errno::NODATA),
+                "driver root stamp {stamp} must not be copied onto destination root"
+            );
+        }
+    }
 }

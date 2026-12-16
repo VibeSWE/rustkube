@@ -1514,6 +1514,9 @@ fn portable_clone_preserves_fifo_and_cross_directory_hard_links() {
 /// extended attributes on regular files (both non-empty byte-copy/reflink and
 /// empty reflink fast path) and directories (including the cloned root) while
 /// keeping the driver's own `user.rustkube.*` root stamps destination-specific.
+///
+/// Explicitly requires `user.*` xattr support on the test filesystem (no
+/// conditional skip).
 #[test]
 fn portable_clone_preserves_user_xattrs_and_isolates_root_stamp() {
     use rk_mount::rustix::fs::{self as rfs, Mode, OFlags, XattrFlags};
@@ -1525,25 +1528,39 @@ fn portable_clone_preserves_user_xattrs_and_isolates_root_stamp() {
     let src = d.volume("src").unwrap().path;
     let probe = src.join("data");
     std::fs::write(&probe, b"payload").unwrap();
-    match rfs::setxattr(&probe, "user.app.revision", b"42", XattrFlags::empty()) {
-        Ok(()) => {}
-        Err(Errno::OPNOTSUPP | Errno::NOSYS) => {
-            // Filesystem backing tempdir lacks user xattrs; verify xattr-free
-            // cloning still succeeds cleanly.
-            let mut req = create_req("dst", MIB);
-            req.volume_content_source = Some(VolumeContentSource::volume("src"));
-            d.create_volume(&req).unwrap();
-            assert_eq!(
-                std::fs::read(d.volume("dst").unwrap().path.join("data")).unwrap(),
-                b"payload"
-            );
-            return;
-        }
-        Err(e) => panic!("unexpected setxattr failure on source: {e}"),
-    }
-    let mut check_buf = [0u8; 16];
+    rfs::setxattr(&probe, "user.app.revision", b"42", XattrFlags::empty())
+        .expect("test filesystem must support user.* extended attributes (no conditional skip)");
+    let mut check_buf = [0u8; 64];
     let n = rfs::getxattr(&probe, "user.app.revision", &mut check_buf).unwrap();
     assert_eq!(check_buf.get(..n), Some(b"42".as_slice()));
+
+    let read_xattr = |p: &Path, name: &str| -> Result<Vec<u8>, Errno> {
+        let fd = rfs::openat(
+            rfs::CWD,
+            p,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let mut buf = [0u8; 64];
+        let n = rfs::fgetxattr(&fd, name, &mut buf)?;
+        Ok(buf.get(..n).unwrap().to_vec())
+    };
+
+    // Confirm the source root carries its own driver identity stamp before
+    // cloning, and also plant a source PV-UID stamp that must stay isolated.
+    assert_eq!(
+        read_xattr(&src, "user.rustkube.csi-volume").unwrap(),
+        b"src",
+        "source root must carry its own user.rustkube.csi-volume stamp before clone"
+    );
+    rfs::setxattr(
+        &src,
+        "user.rustkube.csi.pv-uid",
+        b"pv-uid-src",
+        XattrFlags::empty(),
+    )
+    .unwrap();
 
     // Empty file exercises the `len == 0` reflinked branch; subdir and root
     // exercise directory xattr preservation + root stamp isolation.
@@ -1562,47 +1579,128 @@ fn portable_clone_preserves_user_xattrs_and_isolates_root_stamp() {
     d.create_volume(&req).unwrap();
     let dst = d.volume("dst").unwrap().path;
 
-    let read_xattr = |p: &Path, name: &str| -> Vec<u8> {
-        let fd = rfs::openat(
-            rfs::CWD,
-            p,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .unwrap();
-        let mut buf = [0u8; 64];
-        let n = rfs::fgetxattr(&fd, name, &mut buf).unwrap();
-        buf.get(..n).unwrap().to_vec()
-    };
-
     assert_eq!(
-        read_xattr(&dst.join("data"), "user.app.revision"),
+        read_xattr(&dst.join("data"), "user.app.revision").unwrap(),
         b"42",
         "non-empty file user.app.revision xattr must be preserved"
     );
     assert_eq!(
-        read_xattr(&dst.join("empty"), "user.app.empty"),
+        read_xattr(&dst.join("empty"), "user.app.empty").unwrap(),
         b"",
         "empty (reflinked) file user.app.empty xattr must be preserved"
     );
     assert_eq!(
-        read_xattr(&dst.join("sub"), "user.app.dir"),
+        read_xattr(&dst.join("sub"), "user.app.dir").unwrap(),
         b"child-dir",
         "child directory user.app.dir xattr must be preserved"
     );
     assert_eq!(
-        read_xattr(&dst, "user.app.root"),
+        read_xattr(&dst, "user.app.root").unwrap(),
         b"keep-root",
         "cloned root workload xattr must be preserved"
     );
     assert_eq!(
-        read_xattr(&dst, "user.rustkube.csi-volume"),
+        read_xattr(&dst, "user.rustkube.csi-volume").unwrap(),
         b"dst",
         "driver root identity stamp must remain destination-specific"
+    );
+    assert_eq!(
+        read_xattr(&dst, "user.rustkube.csi.pv-uid"),
+        Err(Errno::NODATA),
+        "source root PV-UID driver stamp must not leak onto cloned root"
     );
     assert_eq!(
         std::fs::read(dst.join("plain")).unwrap(),
         b"no-xattr",
         "xattr-free sibling file must still clone cleanly"
     );
+}
+
+/// [PR52-A2-08-R4-01] In a stage-disabled symlink configuration, a rejected
+/// `readonly=true` retry on an already-writable target must leave the
+/// persisted `publications.json` record writable (`readonly: false`), and a
+/// synthetic driver reopen/recovery on the same storage root must keep the
+/// writable publication intact and continue deferring portable clones until
+/// `NodeUnpublishVolume`.
+#[test]
+fn rejected_ro_retry_preserves_persisted_publications_and_reopen_recovery() {
+    use rk_csi_node::csi::NodeUnpublishVolumeRequest;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = portable_config(tmp.path());
+    cfg.stage_unstage = false;
+
+    let d = LocalDriver::open(cfg.clone()).unwrap();
+    create(&d, "src", MIB);
+
+    let target = tmp.path().join("pods/writer");
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    let mut rw_req = crate::common::publish_req("src", Path::new(""), &target, &BTreeMap::new());
+    rw_req.staging_target_path.clear();
+    d.node_publish_volume(&rw_req).unwrap();
+    std::fs::write(target.join("data"), b"live-data").unwrap();
+
+    // Conflicting read-only retry on the same writable target is refused in
+    // symlink mode and must leave persisted `publications.json` writable.
+    let mut ro_req = rw_req.clone();
+    ro_req.readonly = true;
+    let err = d.node_publish_volume(&ro_req).unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition, "{err}");
+
+    let state_dir = tmp.path().join("storage/state");
+    let raw_pubs = std::fs::read_to_string(state_dir.join("publications.json")).unwrap();
+    assert!(
+        raw_pubs.contains("\"readonly\": false") || raw_pubs.contains("\"readonly\":false"),
+        "persisted publications.json must retain readonly=false: {raw_pubs}"
+    );
+    let persisted = StateStore::open(&state_dir)
+        .unwrap()
+        .load_publications()
+        .unwrap();
+    assert_eq!(persisted.len(), 1, "expected one persisted publication");
+    let rec = persisted.first().unwrap();
+    assert_eq!(rec.volume_id, "src");
+    assert!(!rec.readonly, "persisted publication must remain writable");
+    assert!(rec.symlink, "synthetic symlink publication expected");
+
+    // Synthetic reopen / recovery on the same storage root (no real mounts):
+    // recovered publication must stay writable and block portable cloning.
+    drop(d);
+    let d2 = LocalDriver::open(cfg).unwrap();
+    let recovered = d2.publication_records();
+    assert_eq!(recovered.len(), 1, "expected one recovered publication");
+    let rec2 = recovered.first().unwrap();
+    assert_eq!(rec2.volume_id, "src");
+    assert!(
+        !rec2.readonly,
+        "recovered publication must stay writable after synthetic reopen"
+    );
+
+    let mut clone_req = create_req("dst", MIB);
+    clone_req.volume_content_source = Some(VolumeContentSource::volume("src"));
+    let clone_err = d2.create_volume(&clone_req).unwrap_err();
+    assert_eq!(clone_err.code(), Code::Aborted, "{clone_err}");
+    assert!(
+        clone_err.message().contains("active writable"),
+        "{clone_err}"
+    );
+    assert!(d2.volume("dst").is_none());
+
+    // Once unpublished, persisted publications clear and the clone succeeds.
+    d2.node_unpublish_volume(&NodeUnpublishVolumeRequest {
+        volume_id: "src".to_owned(),
+        target_path: target.to_string_lossy().into_owned(),
+    })
+    .unwrap();
+    assert!(d2.publication_records().is_empty());
+    assert!(
+        StateStore::open(&state_dir)
+            .unwrap()
+            .load_publications()
+            .unwrap()
+            .is_empty()
+    );
+    d2.create_volume(&clone_req).unwrap();
+    let dst = d2.volume("dst").unwrap().path;
+    assert_eq!(std::fs::read(dst.join("data")).unwrap(), b"live-data");
 }
