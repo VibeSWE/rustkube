@@ -9450,4 +9450,213 @@ mod recovery_tests {
         );
         assert_eq!(VolData::load(&dir).unwrap().unwrap().pv_uid, "uid-3");
     }
+
+    #[derive(Clone, Default)]
+    struct StageRecordBackend {
+        staged: Arc<Mutex<Vec<Option<String>>>>,
+    }
+
+    impl VolumeBackend for StageRecordBackend {
+        async fn node_capabilities(
+            &self,
+            _: &str,
+        ) -> std::result::Result<NodeCapabilities, rk_csi_node::Status> {
+            Ok(NodeCapabilities::STAGE_UNSTAGE_VOLUME)
+        }
+        async fn node_stage_volume(
+            &self,
+            _: &str,
+            req: NodeStageVolumeRequest,
+        ) -> std::result::Result<(), rk_csi_node::Status> {
+            self.staged
+                .lock()
+                .unwrap()
+                .push(req.secrets.get("stage").cloned());
+            std::fs::create_dir_all(&req.staging_target_path).unwrap();
+            Ok(())
+        }
+        async fn node_unstage_volume(
+            &self,
+            _: &str,
+            _: NodeUnstageVolumeRequest,
+        ) -> std::result::Result<(), rk_csi_node::Status> {
+            Ok(())
+        }
+        async fn node_publish_volume(
+            &self,
+            _: &str,
+            req: NodePublishVolumeRequest,
+        ) -> std::result::Result<(), rk_csi_node::Status> {
+            std::fs::create_dir_all(&req.target_path).unwrap();
+            Ok(())
+        }
+        async fn node_unpublish_volume(
+            &self,
+            _: &str,
+            _: NodeUnpublishVolumeRequest,
+        ) -> std::result::Result<(), rk_csi_node::Status> {
+            Ok(())
+        }
+    }
+
+    /// [REFRESH-MGR-19FC-01] Pausing first `NodeStageVolume` (`verify: false`)
+    /// after `begin()` inside `prepare_stage_record`: (1) applying a hold
+    /// cancels synchronously before `NodeStageVolume`, rolls back the
+    /// undispatched `Pending` journal, clears `stage_pv`, and charges zero
+    /// failures; (2) hold-then-release with fresh `v2` cancels stale `v1b` and
+    /// immediately stages `v2`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refresh_mgr_19fc_01_post_begin_stage_prepare_pause_rolls_back_and_resumes_fresh() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let backend = StageRecordBackend::default();
+        let mgr = VolumeManager::new(
+            VolumeManagerConfig::new(tmp.path(), "node"),
+            backend.clone(),
+            Arc::new(StubMounts),
+        )
+        .unwrap();
+        let p = PodUid::new("pod-stage-pause").unwrap();
+        let key = UniqueVolumeName::csi("d", "h-stage");
+        let gdir = mgr.paths().csi_global_dir("d", "h-stage");
+        let held: BTreeSet<String> = ["data".to_owned()].into_iter().collect();
+        let pod_with = |secret: &str| {
+            let mut spec = test_csi_spec("h-stage", "pv-h-stage", "uid-stage");
+            if let VolumeSpec::Csi(c) = &mut spec {
+                c.stage_secrets
+                    .insert("stage".to_owned(), secret.to_owned());
+            }
+            PodVolumes::new(p.clone(), "pod-stage-pause", "default").with_volume("data", spec)
+        };
+
+        // 1. Hold mid-prepare_stage_record: zero dispatch + clean rollback.
+        let (arrived, release) = mgr.durable_dirs().pause_once(gdir.clone());
+        mgr.add_pod(&pod_with("v1")).unwrap();
+        arrived
+            .recv_timeout(Duration::from_secs(5))
+            .expect("paused inside prepare_stage_record");
+        mgr.hold_pod_targets(&p, &held);
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let done = mgr
+                .shared
+                .lock()
+                .asw
+                .volume(&key)
+                .is_some_and(|v| v.global == GlobalMountState::NotStaged);
+            if done {
+                break;
+            }
+            assert!(Instant::now() < deadline, "stage rollback timed out");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(backend.staged.lock().unwrap().is_empty());
+        assert!(VolData::load(&gdir).unwrap().is_none());
+        {
+            let st = mgr.shared.lock();
+            let v = st.asw.volume(&key).unwrap();
+            assert!(!v.stage_dispatched);
+            assert!(v.stage_pv.is_empty());
+            assert_eq!(v.failures, 0);
+        }
+
+        // 2. Hold then release with fresh `v2` mid-prepare_stage_record:
+        // stale `v1b` never dispatches; `v2` immediately stages to `Staged`.
+        let (arrived2, release2) = mgr.durable_dirs().pause_once(gdir.clone());
+        mgr.add_pod_with_holds(&pod_with("v1b"), &BTreeSet::new())
+            .unwrap();
+        arrived2
+            .recv_timeout(Duration::from_secs(5))
+            .expect("paused inside v1b prepare_stage_record");
+        mgr.hold_pod_targets(&p, &held);
+        mgr.add_pod_with_holds(&pod_with("v2"), &BTreeSet::new())
+            .unwrap();
+        release2.send(()).unwrap();
+        let deadline2 = Instant::now() + Duration::from_secs(5);
+        loop {
+            let done = mgr
+                .shared
+                .lock()
+                .asw
+                .volume(&key)
+                .is_some_and(|v| v.global == GlobalMountState::Staged);
+            if done {
+                break;
+            }
+            assert!(Instant::now() < deadline2, "fresh v2 stage timed out");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(*backend.staged.lock().unwrap(), vec![Some("v2".to_owned())]);
+        assert!(
+            VolData::load(&gdir)
+                .unwrap()
+                .is_some_and(|j| j.state == JournalState::Complete)
+        );
+        mgr.shutdown();
+    }
+
+    // Pause just after the journal rename, replace the pending identity,
+    // then withdraw the operation before the driver call. Cancellation must
+    // not delete another intent at the same location.
+    async fn cancel_after_pending_replacement(stage: bool) {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let backend = StageRecordBackend::default();
+        let mgr = VolumeManager::new(
+            VolumeManagerConfig::new(tmp.path(), "node"),
+            backend.clone(),
+            Arc::new(StubMounts),
+        )
+        .unwrap();
+        let p = PodUid::new("withdrawn").unwrap();
+        let key = UniqueVolumeName::csi("d", "h");
+        let dir = if stage {
+            mgr.paths().csi_global_dir("d", "h")
+        } else {
+            mgr.paths().pod_volume_dir(&p, VolumePlugin::Csi, "pv")
+        };
+        let pod = PodVolumes::new(p.clone(), "withdrawn", "default")
+            .with_volume("data", test_csi_spec("h", "pv", "uid-original"));
+        let (arrived, release) = mgr.durable_dirs().pause_once(dir.clone());
+        mgr.add_pod(&pod).unwrap();
+        arrived
+            .recv_timeout(Duration::from_secs(5))
+            .expect("journal renamed");
+        let mut replacement = VolData::load(&dir).unwrap().expect("issued intent");
+        assert_eq!(replacement.state, JournalState::Pending);
+        assert_eq!(replacement.pv_uid, "uid-original");
+        replacement.pv_uid = "uid-replaced".into();
+        let d = dir.clone();
+        let j = replacement.clone();
+        tokio::task::spawn_blocking(move || j.store(&d))
+            .await
+            .unwrap()
+            .unwrap();
+        mgr.hold_pod_targets(&p, &BTreeSet::from(["data".to_owned()]));
+        assert!(mgr.shared.lock().exclusive.contains(&key));
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while mgr.shared.lock().exclusive.contains(&key) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cancellation settled");
+        assert_eq!(backend.staged.lock().unwrap().len(), usize::from(!stage));
+        assert_eq!(
+            VolData::load(&dir).unwrap(),
+            Some(replacement),
+            "cancelled operation removed a different pending identity"
+        );
+        mgr.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancellation_preserves_replaced_stage_intent() {
+        cancel_after_pending_replacement(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancellation_preserves_replaced_publication_intent() {
+        cancel_after_pending_replacement(false).await;
+    }
 }
