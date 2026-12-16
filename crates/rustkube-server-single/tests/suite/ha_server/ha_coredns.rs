@@ -318,3 +318,283 @@ async fn ha_no_coredns_opt_out_creates_nothing() {
         h.shutdown().await.unwrap();
     }
 }
+
+/// Wave 5 Issue 1: a clean 3-voter HA control plane with `--disable-agent
+/// --enable-agent-join --no-coredns --pod-network-backend host-gw` must
+/// publish `kube-system/rustkube-node-config` (all 8 keys) on startup and
+/// reconcile it after leader changes, while keeping external HTTPS writes
+/// (including impersonated `system:rk-bootstrap`) forbidden (HTTP 403).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ha_no_coredns_publishes_and_reconciles_node_config_with_external_guard() {
+    const NODE_CONFIG: &str = "/api/v1/namespaces/kube-system/configmaps/rustkube-node-config";
+    const KS_CMS: &str = "/api/v1/namespaces/kube-system/configmaps";
+
+    let root = TempDir::new().unwrap();
+    let pki_dir = root.path().join("pki");
+    let out = Command::new(BIN)
+        .args(["ha-pki", "--out"])
+        .arg(&pki_dir)
+        .args(["--voters", "1,2,3"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "ha-pki: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let raft: BTreeMap<u64, SocketAddr> = (1..=3).map(|id| (id, free_addr())).collect();
+    let make_cfg = |id: u64| {
+        let mut cfg = ServerConfig::for_tests(root.path().join(format!("node-{id}")));
+        cfg.node_name = format!("cp-{id}");
+        cfg.metrics_bind_addr = None;
+        cfg.disable_agent = true;
+        cfg.enable_controllers = true;
+        cfg.coredns = false;
+        cfg.agent_join = Some(rustkube_server_single::config::AgentJoin::default());
+        cfg.cluster_dns = Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 43, 0, 10)));
+        cfg.cluster_domain = "homelab.local".to_owned();
+        cfg.pod_cidr = "10.42.0.0/16".parse().unwrap();
+        cfg.node_cidr_mask_size = Some(24);
+        cfg.pod_overlay.backend = rustkube_server_single::pod_overlay::PodNetworkBackend::HostGw;
+        cfg.network_policy = rk_proxy::NetworkPolicyMode::Native;
+        cfg.audit_capacity = 1 << 18;
+        cfg.storage = StorageMode::Durable;
+        cfg.pki_dir = Some(pki_dir.clone());
+        cfg.wal = WalTuning {
+            segment_bytes: 4 << 20,
+            slots: 4,
+            sync: rustkube_server_single::WalSync::Fdatasync,
+            allow_volatile: true,
+        };
+        cfg.ha = Some(HaClusterConfig {
+            node_id: id,
+            initial_cluster: raft.clone(),
+            tick: Duration::from_millis(50),
+            lease_duration: Duration::from_secs(2),
+            renew_deadline: Duration::from_millis(1500),
+            retry_period: Duration::from_millis(400),
+            ..HaClusterConfig::default()
+        });
+        cfg
+    };
+    let (r1, r2, r3) = tokio::join!(
+        Box::pin(ControlPlaneServer::start(make_cfg(1))),
+        Box::pin(ControlPlaneServer::start(make_cfg(2))),
+        Box::pin(ControlPlaneServer::start(make_cfg(3))),
+    );
+    let hs = vec![r1.unwrap(), r2.unwrap(), r3.unwrap()];
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !hs.iter().all(Voter::is_ready) || leading(&hs).is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "HA cluster never ready + leading"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let check_eight_keys = |cm: &Value| {
+        let d = cm["data"].as_object().expect("ConfigMap data object");
+        assert_eq!(d.len(), 8, "expected 8 keys, got {d:?}");
+        assert_eq!(d["clusterDNS"], "10.43.0.10");
+        assert_eq!(d["clusterDomain"], "homelab.local");
+        assert_eq!(d["clusterCIDR"], "10.42.0.0/16");
+        assert_eq!(d["nodeCIDRMaskSize"], "24");
+        assert_eq!(d["networkPolicy"], "native");
+        assert_eq!(d["podNetworkBackend"], "host-gw");
+        assert_eq!(d["vxlanVNI"], "1");
+        assert_eq!(d["vxlanPort"], "8472");
+    };
+
+    // 1. First leader publishes kube-system/rustkube-node-config automatically.
+    let cm = until_served(&hs[1], NODE_CONFIG).await;
+    check_eight_keys(&cm);
+    let first_uid = cm["metadata"]["uid"].as_str().unwrap().to_owned();
+
+    // 2. External HTTPS caller impersonating `system:rk-bootstrap` is STILL
+    //    rejected with HTTP 403 on update, delete, deletecollection, and create.
+    let kc =
+        AdminKubeconfig::parse_yaml(&std::fs::read_to_string(hs[0].kubeconfig_path()).unwrap())
+            .unwrap();
+    let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let imp = [("Impersonate-User", "system:rk-bootstrap")];
+
+    let mut forged = cm.clone();
+    forged["data"]["clusterDomain"] = json!("evil.local");
+    let (code, _, body) = https_call_with(
+        hs[0].local_addr(),
+        "PUT",
+        NODE_CONFIG,
+        &kc.ca_cert_pem,
+        creds,
+        None,
+        Some(forged.to_string().as_bytes()),
+        &imp,
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 403, "impersonated update must be 403: {body}");
+
+    let (code, _, body) = https_call_with(
+        hs[0].local_addr(),
+        "DELETE",
+        NODE_CONFIG,
+        &kc.ca_cert_pem,
+        creds,
+        None,
+        None,
+        &imp,
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 403, "impersonated delete must be 403: {body}");
+
+    let (code, _, body) = https_call_with(
+        hs[0].local_addr(),
+        "DELETE",
+        KS_CMS,
+        &kc.ca_cert_pem,
+        creds,
+        None,
+        None,
+        &imp,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 403,
+        "impersonated deletecollection must be 403: {body}"
+    );
+
+    // 3. Break-glass (`system:masters`) deletes it; external impersonated
+    //    `system:rk-bootstrap` create is blocked (403), AND even a non-
+    //    `system:masters` user granted `cluster-admin` RBAC is blocked by
+    //    `NodeConfigCreateGuard` (HTTP 403), then a leader change re-creates
+    //    all 8 keys automatically.
+    let crb = json!({
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "ClusterRoleBinding",
+        "metadata": {"name": "ha-node-config-test-admin"},
+        "roleRef": {
+            "apiGroup": "rbac.authorization.k8s.io",
+            "kind": "ClusterRole",
+            "name": "cluster-admin"
+        },
+        "subjects": [{
+            "kind": "User",
+            "apiGroup": "rbac.authorization.k8s.io",
+            "name": "cluster-admin-impostor"
+        }]
+    });
+    let (code, _, body) = https_call(
+        hs[0].local_addr(),
+        "POST",
+        "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings",
+        &kc.ca_cert_pem,
+        creds,
+        None,
+        Some(crb.to_string().as_bytes()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 201, "create test cluster-admin binding: {body}");
+
+    let code = delete(&hs[0], NODE_CONFIG).await;
+    assert!(matches!(code, 200 | 202), "break-glass DELETE {code}");
+    let create_body = json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": "rustkube-node-config", "namespace": "kube-system"},
+        "data": {"clusterDomain": "evil.local"},
+    });
+    let (code, _, body) = https_call_with(
+        hs[0].local_addr(),
+        "POST",
+        KS_CMS,
+        &kc.ca_cert_pem,
+        creds,
+        None,
+        Some(create_body.to_string().as_bytes()),
+        &imp,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 403,
+        "impersonated system:rk-bootstrap create must be 403: {body}"
+    );
+
+    let imp_admin = [("Impersonate-User", "cluster-admin-impostor")];
+    let (code, _, body) = https_call_with(
+        hs[0].local_addr(),
+        "POST",
+        KS_CMS,
+        &kc.ca_cert_pem,
+        creds,
+        None,
+        Some(create_body.to_string().as_bytes()),
+        &imp_admin,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code, 403,
+        "cluster-admin non-masters create must be 403: {body}"
+    );
+    assert!(
+        body.contains("written only by the RustKube control plane"),
+        "{body}"
+    );
+
+    let first = leading(&hs).unwrap();
+    let second = (first + 1) % 3;
+    hand_over(&hs, second).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let recreated = loop {
+        let (code, body) = get(&hs[0], NODE_CONFIG).await;
+        if code == 200 && body["metadata"]["uid"] != first_uid.as_str() {
+            break body;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "new leader never re-created node-config"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    check_eight_keys(&recreated);
+
+    // 4. Break-glass mutates `clusterDomain`; a third leader reconciles it back.
+    let mut drifted = recreated.clone();
+    drifted["data"]["clusterDomain"] = json!("drifted.local");
+    let (code, _, body) = https_call(
+        hs[0].local_addr(),
+        "PUT",
+        NODE_CONFIG,
+        &kc.ca_cert_pem,
+        creds,
+        None,
+        Some(drifted.to_string().as_bytes()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 200, "break-glass PUT {body}");
+
+    let third = (second + 1) % 3;
+    hand_over(&hs, third).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let reconciled = loop {
+        let (code, body) = get(&hs[0], NODE_CONFIG).await;
+        if code == 200 && body["data"]["clusterDomain"] == "homelab.local" {
+            break body;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "third leader never reconciled drifted node-config"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    check_eight_keys(&reconciled);
+
+    for h in hs {
+        h.shutdown().await.unwrap();
+    }
+}

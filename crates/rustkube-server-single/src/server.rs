@@ -4638,7 +4638,11 @@ where
 /// add-on reconcile ([`crate::coredns::reconcile_for_term`]): authorized
 /// exclusively by [`CorednsAddonAuthorizer`] and never exposed to HTTPS or
 /// [`ServerHandle`] (callers additionally wrap it in a Lease-term fence).
-/// Shares the main [`ApiPipeline`]'s catalog, admission chain, and allocators.
+/// Shares the main [`ApiPipeline`]'s catalog, admission chain, and allocators,
+/// omitting ONLY [`crate::authz::NODE_CONFIG_CREATE_GUARD`] (the external-only
+/// create guard for `kube-system/rustkube-node-config`) so the HA publisher
+/// can create and reconcile worker settings on startup and leader changes
+/// while every external/HTTPS pipeline keeps the guard intact.
 pub(crate) fn coredns_addon_loopback<S>(
     loopback: &AuditingLoopback<S>,
     audit: &Arc<AuditSink>,
@@ -4650,10 +4654,10 @@ where
     AuditingLoopback::new(
         loopback
             .inner()
-            .with_authorizer_override(AuditingAuthorizer::new(
-                CorednsAddonAuthorizer,
-                Arc::clone(audit),
-            )),
+            .with_authorizer_override_without_admission_plugin(
+                AuditingAuthorizer::new(CorednsAddonAuthorizer, Arc::clone(audit)),
+                crate::authz::NODE_CONFIG_CREATE_GUARD,
+            ),
         Arc::clone(audit),
     )
 }
