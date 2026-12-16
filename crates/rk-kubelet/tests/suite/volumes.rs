@@ -7210,6 +7210,118 @@ async fn pr52_a2_04_r4_01_and_02_kubelet_emits_explicit_per_target_holds_and_rot
     h.kubelet.shutdown().await;
 }
 
+fn add_config_debug(h: &Harness, pod_name: &str, debug_name: &str) {
+    let mut p = h
+        .api
+        .get::<v1::Pod>(NS, pod_name)
+        .expect("update debug pod");
+    p.spec.ephemeral_containers.push(v1::EphemeralContainer {
+        ephemeral_container_common: v1::EphemeralContainerCommon {
+            name: debug_name.to_owned(),
+            image: "registry.local/debug:1".to_owned(),
+            env_from: vec![v1::EnvFromSource {
+                config_map_ref: Some(Box::new(v1::ConfigMapEnvSource {
+                    local_object_reference: v1::LocalObjectReference {
+                        name: "debug-config".to_owned(),
+                    },
+                    ..v1::ConfigMapEnvSource::default()
+                })),
+                ..v1::EnvFromSource::default()
+            }],
+            ..v1::EphemeralContainerCommon::default()
+        },
+        target_container_name: String::new(),
+    });
+    h.api.force_update(&p).expect("update debug pod");
+}
+
+/// A cache miss for an unrelated environment variable must not prevent an
+/// already published inline volume from pausing its independent retries.
+#[tokio::test(start_paused = true)]
+async fn pr52_a2_04_config_read_failure_still_pauses_inline_target() {
+    let mut cfg = crate::harness::config();
+    cfg.volume_refresh_interval = Duration::from_secs(3600);
+    let (h, uid) = published_inline(cfg).await;
+    h.api
+        .delete::<v1::Secret>(NS, "r4-inline-sec", None)
+        .unwrap();
+    for _ in 0..64 {
+        h.api.inject_fault(
+            FakeVerb::Get,
+            "configmaps",
+            rk_client_api::ClientError::transport("debug config unavailable"),
+        );
+    }
+    add_config_debug(&h, "a2-04-r4-kubelet-pod", "debug");
+    wait_until("configuration read failed", Duration::from_secs(20), || {
+        h.api.faults_taken(FakeVerb::Get, "configmaps") > 0
+    })
+    .await;
+    assert!(
+        h.vols
+            .csi_held_targets(&uid)
+            .iter()
+            .any(|set| set.contains("ephem")),
+        "a ConfigMap error prevented inline hold discovery"
+    );
+    assert!(h.has_event("FailedMount", "inline/ephem"));
+    h.kubelet.shutdown().await;
+}
+
+/// Re-reading a binding while building a container environment can park a
+/// mounted volume even though there is no regular republish deadline. Only
+/// a fresh setup with the resolved binding can remove the manager's hold.
+#[tokio::test(start_paused = true)]
+async fn pr52_a2_04_container_hold_retries_fresh_setup_before_periodic_tick() {
+    let mut cfg = crate::harness::config();
+    cfg.volume_refresh_interval = Duration::from_secs(3600);
+    let h = Harness::start_with(cfg).await;
+    let dir = tempfile::tempdir().unwrap();
+    bound_csi_claim_with(&h, "kept-data", None, "unused", "local", |pv| {
+        into_local_pv(pv, dir.path());
+        pv.spec.storage_class_name = "local-path".to_owned();
+        pv.spec.persistent_volume_reclaim_policy = "Retain".to_owned();
+        pv.spec.node_affinity = required_hostname(crate::harness::NODE);
+    });
+    let mut cm = v1::ConfigMap::default();
+    cm.metadata.name = "debug-config".to_owned();
+    cm.metadata.namespace = NS.to_owned();
+    cm.data = Some(BTreeMap::from([("MODE".to_owned(), "debug".to_owned())]));
+    h.api.create(&cm).unwrap();
+    let uid = h
+        .create_pod(&claim_pod("local-retry", "kept-data", false))
+        .metadata
+        .uid;
+    wait_until("local running", Duration::from_secs(60), || {
+        h.pod("local-retry")
+            .is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    let setups = h.vols.setup_count(&uid);
+    let reads = h.api.count(FakeVerb::Get, "persistentvolumeclaims");
+    h.api.inject_fault(
+        FakeVerb::Get,
+        "persistentvolumeclaims",
+        rk_client_api::ClientError::transport("temporary binding read failure"),
+    );
+    add_config_debug(&h, "local-retry", "debug");
+    wait_until("manager observed the hold", Duration::from_secs(20), || {
+        h.vols
+            .csi_held_targets(&uid)
+            .iter()
+            .any(|set| set.contains("data"))
+    })
+    .await;
+    wait_until("fresh setup releases the hold", Duration::from_secs(15), || {
+        h.vols.setup_count(&uid) > setups && h.vols.plans(&uid).is_some_and(|plans|
+            plans.iter().any(|p| p.name == "data" &&
+                matches!(&p.kind, rk_kubelet::volumes::VolumeKind::Csi(v) if v.adopted_local && !v.refresh_held)))
+    }).await;
+    assert!(h.api.count(FakeVerb::Get, "persistentvolumeclaims") >= reads + 2);
+    assert_eq!(h.pod("local-retry").unwrap().metadata.uid, uid);
+    h.kubelet.shutdown().await;
+}
+
 /// Container environment lookups can observe a missing inline dependency
 /// before the first periodic refresh or token rotation.
 #[tokio::test(start_paused = true)]
@@ -7226,25 +7338,7 @@ async fn pr52_a2_04_container_source_read_pauses_republish() {
         .delete::<v1::Secret>(NS, "r4-inline-sec", None)
         .unwrap();
     let reads = h.api.count(FakeVerb::Get, "secrets");
-    let mut p = h.api.get::<v1::Pod>(NS, "a2-04-r4-kubelet-pod").unwrap();
-    p.spec.ephemeral_containers.push(v1::EphemeralContainer {
-        ephemeral_container_common: v1::EphemeralContainerCommon {
-            name: "debug".to_owned(),
-            image: "registry.local/debug:1".to_owned(),
-            env_from: vec![v1::EnvFromSource {
-                config_map_ref: Some(Box::new(v1::ConfigMapEnvSource {
-                    local_object_reference: v1::LocalObjectReference {
-                        name: "debug-config".to_owned(),
-                    },
-                    ..v1::ConfigMapEnvSource::default()
-                })),
-                ..v1::EnvFromSource::default()
-            }],
-            ..v1::EphemeralContainerCommon::default()
-        },
-        target_container_name: String::new(),
-    });
-    h.api.force_update(&p).unwrap();
+    add_config_debug(&h, "a2-04-r4-kubelet-pod", "debug");
     wait_until("debug container started", Duration::from_secs(20), || {
         h.api
             .get::<v1::Pod>(NS, "a2-04-r4-kubelet-pod")
@@ -7301,6 +7395,10 @@ async fn pr52_a2_04_projected_token_failure_preserves_inline_hold() {
             .iter()
             .any(|set| set.contains("ephem")),
         "a failed projection discarded the CSI hold"
+    );
+    assert!(
+        h.has_event("FailedMount", "inline/ephem"),
+        "a failed projection hid the CSI error"
     );
     h.kubelet.shutdown().await;
 }

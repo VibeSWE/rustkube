@@ -3234,9 +3234,9 @@ pub async fn fetch_volume_sources_for_pod<C: RkClient>(
         }
     }
     let fetch = CsiFetchCtx::new(pod, prev, now, refresh_tokens, Some(established));
-    resolve_csi_sources(client, ctx, &fetch, tokens, out)
+    resolve_csi_sources(client, ctx, &fetch, out)
         .await
-        .finish(client, ctx, &fetch)
+        .finish(client, ctx, &fetch, tokens)
         .await
 }
 
@@ -3258,8 +3258,8 @@ pub async fn fetch_volume_sources_cached<C: RkClient + 'static>(
 ) -> Result<VolumeSources> {
     let fetch = CsiFetchCtx::new(pod, prev, now, refresh_tokens, None);
     fetch_cached_for_pod(client, ctx, &fetch, cache)
-        .await?
-        .finish(&**client, ctx, &fetch)
+        .await
+        .finish_cached(client, ctx, &fetch, cache)
         .await
 }
 
@@ -3270,16 +3270,13 @@ pub(crate) async fn fetch_cached_for_pod<C: RkClient + 'static>(
     ctx: &RequestContext,
     fetch: &CsiFetchCtx<'_>,
     cache: &VolumeSourceCache,
-) -> Result<PendingSources> {
+) -> PendingSources {
     let pod = fetch.pod;
     let prev = fetch.prev;
     let refresh_tokens = fetch.refresh_tokens;
-    let tracked = !pod.metadata.uid.is_empty();
-    if tracked {
+    if !pod.metadata.uid.is_empty() {
         cache.retain_pod(pod);
     }
-    let (cms, secrets, tokens) = referenced(pod);
-    let ns = pod.metadata.namespace.as_str();
     let mut out = VolumeSources::default();
     if let Some(p) = prev {
         out.images.clone_from(&p.images);
@@ -3289,33 +3286,19 @@ pub(crate) async fn fetch_cached_for_pod<C: RkClient + 'static>(
             p.csi_republish_generation
         };
     }
-    for name in cms {
-        let got = cache
-            .get_config_map_tracked(client, ctx, ns, &name, tracked)
-            .await?;
-        out.config_maps.insert(name, got);
-    }
-    for name in secrets {
-        let got = cache
-            .get_secret_tracked(client, ctx, ns, &name, tracked)
-            .await?;
-        out.secrets.insert(name, got);
-    }
-    Ok(resolve_csi_sources(&**client, ctx, fetch, tokens, out).await)
+    resolve_csi_sources(&**client, ctx, fetch, out).await
 }
 
 /// The worker can pause a CSI target as soon as resolution detects a missing
 /// dependency. A later projection read may fail, so it cannot own that pause.
 pub(crate) struct PendingSources {
     pub(crate) sources: VolumeSources,
-    tokens: BTreeSet<(String, i64)>,
 }
 
 async fn resolve_csi_sources<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
     fetch_ctx: &CsiFetchCtx<'_>,
-    tokens: BTreeSet<(String, i64)>,
     mut sources: VolumeSources,
 ) -> PendingSources {
     let out = &mut sources;
@@ -3325,19 +3308,54 @@ async fn resolve_csi_sources<C: RkClient>(
     let mut driver_cache: BTreeMap<String, Option<rk_api_storage::CSIDriver>> = BTreeMap::new();
     fetch_csi_claims(client, ctx, fetch_ctx, established, &mut driver_cache, out).await;
     fetch_inline_csi_volumes(client, ctx, fetch_ctx, established, &mut driver_cache, out).await;
-    PendingSources { sources, tokens }
+    PendingSources { sources }
 }
 
 impl PendingSources {
-    pub(crate) async fn finish<C: RkClient>(
+    /// Read unrelated payloads only after the caller has parked targets
+    /// whose CSI dependencies could not be resolved.
+    pub(crate) async fn finish_cached<C: RkClient + 'static>(
+        mut self,
+        client: &Arc<C>,
+        ctx: &RequestContext,
+        fetch: &CsiFetchCtx<'_>,
+        cache: &VolumeSourceCache,
+    ) -> Result<VolumeSources> {
+        let pod = fetch.pod;
+        let tracked = !pod.metadata.uid.is_empty();
+        let (cms, secrets, tokens) = referenced(pod);
+        let ns = pod.metadata.namespace.as_str();
+        for name in cms {
+            let got = cache
+                .get_config_map_tracked(client, ctx, ns, &name, tracked)
+                .await?;
+            self.sources.config_maps.insert(name, got);
+        }
+        for name in secrets {
+            // An inline volume may have read the same Secret directly. Keep
+            // one observation for both uses, including a confirmed absence.
+            if self.sources.secrets.contains_key(&name) {
+                continue;
+            }
+            let got = cache
+                .get_secret_tracked(client, ctx, ns, &name, tracked)
+                .await?;
+            self.sources.secrets.insert(name, got);
+        }
+
+        self.finish(&**client, ctx, fetch, tokens).await
+    }
+
+    async fn finish<C: RkClient>(
         mut self,
         client: &C,
         ctx: &RequestContext,
         fetch_ctx: &CsiFetchCtx<'_>,
+        tokens: BTreeSet<(String, i64)>,
     ) -> Result<VolumeSources> {
         let pod = fetch_ctx.pod;
         let out = &mut self.sources;
-        for (audience, exp) in self.tokens {
+        for (audience, exp) in tokens {
             ensure_token(client, ctx, fetch_ctx, &audience, exp, out).await?;
         }
         fetch_cluster_trust_bundles(client, ctx, pod, out).await?;
