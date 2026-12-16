@@ -433,6 +433,10 @@ impl VolumeManager for NodeVolumeManager {
         dispatch_vol!(self, v => v.refresh_csi(pod_uid, plans))
     }
 
+    fn hold_csi_targets(&self, pod_uid: &str, volumes: &BTreeSet<String>) {
+        dispatch_vol!(self, v => v.hold_csi_targets(pod_uid, volumes));
+    }
+
     fn recorded_image_volumes(&self, pod_uid: &str) -> Result<BTreeMap<String, ImageVolume>> {
         dispatch_vol!(self, v => v.recorded_image_volumes(pod_uid))
     }

@@ -78,10 +78,11 @@ use crate::volume_expansion::{
     expand_claim_volume,
 };
 use crate::volumes::{
-    CsiFetchCtx, CsiMaterialization, ImageVolume, PodVolumes, RuntimeUse, SourceKey, VolumeKind,
-    VolumeManager, VolumePlan, VolumeSources, container_mounts, fetch_cached_for_pod,
-    forced_read_only, plan_independent_volumes, plan_resolved_csi_volumes, plan_volumes,
-    pod_has_downward_api_volumes, pod_has_uncached_dynamic_volumes, waiting_claims,
+    ClaimSource, CsiFetchCtx, CsiMaterialization, ImageVolume, InlineCsiSource, PodVolumes,
+    RuntimeUse, SourceKey, VolumeKind, VolumeManager, VolumePlan, VolumeSources, container_mounts,
+    fetch_cached_for_pod, forced_read_only, held_csi_volume_names, plan_independent_volumes,
+    plan_resolved_csi_volumes, plan_volumes, pod_has_downward_api_volumes,
+    pod_has_uncached_dynamic_volumes, volume_claim, waiting_claims,
 };
 
 /// Finished pod UIDs remembered to ignore late informer events.
@@ -2125,36 +2126,120 @@ impl<E: KubeletEnv> Worker<E> {
     /// Which CSI volumes are already established on disk for this pod: only
     /// established publications may retain their prior resolved spec across a
     /// refresh failure (PR52-A2-04-R2-01).
+    ///
+    /// Unions `self.st.volumes` paths with host `csi_published` for any
+    /// resolved CSI volume missing from `self.st.volumes` so a partially
+    /// successful late setup (where one PVC published while a sibling timed
+    /// out) retains its binding guard (PR52-A2-05-R4-01).
     async fn csi_materialization(&self) -> CsiMaterialization {
-        if let Some(v) = &self.st.volumes {
-            return CsiMaterialization::Mounted(v.paths.keys().cloned().collect());
+        let mut mounted: BTreeSet<String> = self
+            .st
+            .volumes
+            .as_ref()
+            .map(|v| v.paths.keys().cloned().collect())
+            .unwrap_or_default();
+        if let Some(prev) = &self.st.sources {
+            if let Ok(plans) = plan_resolved_csi_volumes(&self.pod, prev, &self.facts()) {
+                let missing: Vec<VolumePlan> = plans
+                    .into_iter()
+                    .filter(|p| !mounted.contains(&p.name))
+                    .collect();
+                if !missing.is_empty() {
+                    let vols = Arc::clone(&self.sh.deps.volumes);
+                    let uid = self.uid.clone();
+                    let extra = tokio::task::spawn_blocking(move || {
+                        missing
+                            .into_iter()
+                            .filter_map(|p| match p.kind {
+                                VolumeKind::Csi(v) if vols.csi_published(&uid, &p.name, &v) => {
+                                    Some(p.name)
+                                }
+                                _ => None,
+                            })
+                            .collect::<Vec<String>>()
+                    })
+                    .await
+                    .unwrap_or_default();
+                    mounted.extend(extra);
+                }
+            }
         }
-        let Some(prev) = &self.st.sources else {
-            return CsiMaterialization::Unmounted;
-        };
-        let Ok(plans) = plan_resolved_csi_volumes(&self.pod, prev, &self.facts()) else {
-            return CsiMaterialization::Unmounted;
-        };
-        if plans.is_empty() {
-            return CsiMaterialization::Unmounted;
+        if mounted.is_empty() {
+            CsiMaterialization::Unmounted
+        } else {
+            CsiMaterialization::Mounted(mounted)
+        }
+    }
+
+    /// Propagates explicit per-target CSI holds from `sources` to the volume
+    /// manager even when no healthy sibling is being refreshed
+    /// (PR52-A2-04-R4-01, PR52-A2-04-R4-02).
+    async fn sync_csi_holds(&self, sources: &VolumeSources) -> Result<()> {
+        let held = held_csi_volume_names(&self.pod, sources);
+        if held.is_empty() {
+            return Ok(());
         }
         let vols = Arc::clone(&self.sh.deps.volumes);
         let uid = self.uid.clone();
-        let mounted = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || vols.hold_csi_targets(&uid, &held))
+            .await
+            .map_err(|e| err(ErrorKind::Volume, format!("CSI target hold task: {e}")))
+    }
+
+    /// Preserves host-confirmed CSI publication identities from a failed
+    /// aggregate setup (`setup_volumes`) without committing unmaterialized
+    /// token deadlines (PR52-A2-05-R4-01).
+    async fn retain_published_csi_identities(&mut self, pending: &VolumeSources) {
+        let Ok(plans) = plan_resolved_csi_volumes(&self.pod, pending, &self.facts()) else {
+            return;
+        };
+        if plans.is_empty() {
+            return;
+        }
+        let vols = Arc::clone(&self.sh.deps.volumes);
+        let uid = self.uid.clone();
+        let published: BTreeSet<String> = tokio::task::spawn_blocking(move || {
             plans
                 .into_iter()
                 .filter_map(|p| match p.kind {
                     VolumeKind::Csi(v) if vols.csi_published(&uid, &p.name, &v) => Some(p.name),
                     _ => None,
                 })
-                .collect::<BTreeSet<String>>()
+                .collect()
         })
         .await
         .unwrap_or_default();
-        if mounted.is_empty() {
-            CsiMaterialization::Unmounted
-        } else {
-            CsiMaterialization::Mounted(mounted)
+        if published.is_empty() {
+            return;
+        }
+        let mut next = self.st.sources.as_deref().cloned().unwrap_or_default();
+        let mut changed = false;
+        for vol in &self.pod.spec.volumes {
+            if !published.contains(&vol.name) {
+                continue;
+            }
+            if let Some((claim, _)) = volume_claim(&self.pod, vol) {
+                if let Some(ClaimSource::Csi(csi)) = pending.claims.get(&claim) {
+                    if !matches!(next.claims.get(&claim), Some(ClaimSource::Csi(_))) {
+                        next.claims.insert(claim, ClaimSource::Csi(csi.clone()));
+                        changed = true;
+                    }
+                }
+            } else if vol.volume_source.csi.is_some() {
+                if let Some(InlineCsiSource::Ready(csi)) = pending.inline_csi.get(&vol.name) {
+                    if !matches!(
+                        next.inline_csi.get(&vol.name),
+                        Some(InlineCsiSource::Ready(_))
+                    ) {
+                        next.inline_csi
+                            .insert(vol.name.clone(), InlineCsiSource::Ready(csi.clone()));
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.st.sources = Some(Arc::new(next));
         }
     }
 
@@ -2172,14 +2257,20 @@ impl<E: KubeletEnv> Worker<E> {
             refresh_tokens,
             Some(&established),
         );
-        fetch_cached_for_pod(
+        let pending = fetch_cached_for_pod(
             &self.sh.deps.client,
             &self.sh.ctx,
             &fetch,
             &self.sh.volume_cache,
         )
-        .await
-        .map(Arc::new)
+        .await?;
+        // Even a container environment read can discover a withheld target.
+        // Stop old retries before attempting unrelated projections.
+        self.sync_csi_holds(&pending.sources).await?;
+        pending
+            .finish(&*self.sh.deps.client, &self.sh.ctx, &fetch)
+            .await
+            .map(Arc::new)
     }
 
     // ------------------------------------------------------------------
@@ -2839,18 +2930,18 @@ impl<E: KubeletEnv> Worker<E> {
         if pod_has_uncached_dynamic_volumes(&self.pod) {
             return None;
         }
-        // CSI volumes with `CSIDriver.spec.requiresRepublish: true` must run
-        // periodic `refresh_volumes()` so `NodePublishVolume` is re-invoked.
+        // A driver can require periodic publication, and a held target
+        // needs a new resolution before it can resume.
         if self.st.sources.as_ref().is_some_and(|s| {
             s.claims.values().any(|c| {
                 matches!(
                     c,
-                    crate::volumes::ClaimSource::Csi(csi) if csi.requires_republish
+                    crate::volumes::ClaimSource::Csi(csi) if csi.requires_republish || csi.refresh_held
                 )
             }) || s.inline_csi.values().any(|c| {
                 matches!(
                     c,
-                    crate::volumes::InlineCsiSource::Ready(csi) if csi.requires_republish
+                    crate::volumes::InlineCsiSource::Ready(csi) if csi.requires_republish || csi.refresh_held
                 )
             })
         }) {
@@ -3183,16 +3274,19 @@ impl<E: KubeletEnv> Worker<E> {
 
     /// rc17 audit2 RC16FC-06-D: refreshes the pod's resolved CSI claims
     /// that already have a publication (set up by this worker, or found by
-    /// the CSI host, e.g. recovered after a restart) through
-    /// [`VolumeManager::refresh_csi`], which leaves every other volume of
-    /// the pod untouched and publishes nothing new.
+    /// the CSI host, e.g. recovered after a restart or partially published
+    /// during a late setup) through [`VolumeManager::refresh_csi`], while
+    /// propagating explicit per-target holds (even with no healthy sibling)
+    /// and excluding refresh-held entries (PR52-A2-04-R4-01,
+    /// PR52-A2-04-R4-02, PR52-A2-05-R4-01).
     async fn refresh_existing_csi(&mut self) -> Result<()> {
         let sources = self.st.sources.clone().unwrap_or_default();
+        let held = held_csi_volume_names(&self.pod, &sources);
         let plans = plan_resolved_csi_volumes(&self.pod, &sources, &self.facts())?;
-        if plans.is_empty() {
+        if plans.is_empty() && held.is_empty() {
             return Ok(());
         }
-        let known: Option<std::collections::BTreeSet<String>> = self
+        let known: Option<BTreeSet<String>> = self
             .st
             .volumes
             .as_ref()
@@ -3201,11 +3295,16 @@ impl<E: KubeletEnv> Worker<E> {
         let before_in_use = vols.volumes_in_use();
         let uid = self.uid.clone();
         let res = tokio::task::spawn_blocking(move || {
+            if !held.is_empty() {
+                vols.hold_csi_targets(&uid, &held);
+            }
             let mut existing: Vec<VolumePlan> = plans
                 .into_iter()
-                .filter(|p| match (&p.kind, &known) {
-                    (VolumeKind::Csi(_), Some(known)) => known.contains(&p.name),
-                    (VolumeKind::Csi(v), None) => vols.csi_published(&uid, &p.name, v),
+                .filter(|p| match &p.kind {
+                    VolumeKind::Csi(v) if !v.refresh_held => {
+                        known.as_ref().is_some_and(|k| k.contains(&p.name))
+                            || vols.csi_published(&uid, &p.name, v)
+                    }
                     _ => false,
                 })
                 .collect();
@@ -3448,7 +3547,11 @@ impl<E: KubeletEnv> Worker<E> {
         match res {
             Ok((v, resolv_file)) => {
                 self.st.volumes = Some(v);
-                self.st.volume_refresh_stamp = stamp_before_setup;
+                self.st.volume_refresh_stamp = if pending.csi_refresh_errors.is_empty() {
+                    stamp_before_setup
+                } else {
+                    None
+                };
                 self.st.waiting_projections = false;
                 self.st.resolv_conf = resolv_file;
                 // Materialised: commit the sources (and token deadlines).
@@ -3464,6 +3567,7 @@ impl<E: KubeletEnv> Worker<E> {
                 Ok(Box::pin(self.expand_on_mount()).await)
             }
             Err(e) => {
+                self.retain_published_csi_identities(&pending).await;
                 Box::pin(self.setup_failed(&e, running)).await;
                 Ok(false)
             }

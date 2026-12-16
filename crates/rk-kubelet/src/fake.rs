@@ -4755,6 +4755,8 @@ pub struct FakeVolumes {
     /// [`VolumeManager::refresh_csi`] calls per pod UID: the CSI plans of
     /// each call.
     csi_refreshes: Mutex<BTreeMap<String, Vec<Vec<VolumePlan>>>>,
+    /// [`VolumeManager::hold_csi_targets`] calls per pod UID (PR52-A2-04-R4-01/02).
+    csi_held_targets: Mutex<BTreeMap<String, Vec<BTreeSet<String>>>>,
     /// Every setup with a CSI plan fails (a held CSI publication) while set.
     fail_csi_setups: Mutex<bool>,
     /// Every setup with a `hostPath` plan fails (its source directory is
@@ -4889,6 +4891,23 @@ impl FakeVolumes {
     #[must_use]
     pub fn csi_refreshes(&self, pod_uid: &str) -> Vec<Vec<VolumePlan>> {
         lock(&self.csi_refreshes)
+            .get(pod_uid)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Marks `(pod_uid, volume_name)` as published on the CSI host (simulates
+    /// a partially completed CSI setup where one volume published before a
+    /// sibling failed or timed out).
+    pub fn mark_csi_published(&self, pod_uid: &str, volume_name: &str) {
+        lock(&self.csi_published).insert((pod_uid.to_owned(), volume_name.to_owned()));
+    }
+
+    /// Per-target CSI holds recorded via [`VolumeManager::hold_csi_targets`]
+    /// for `pod_uid`, in order.
+    #[must_use]
+    pub fn csi_held_targets(&self, pod_uid: &str) -> Vec<BTreeSet<String>> {
+        lock(&self.csi_held_targets)
             .get(pod_uid)
             .cloned()
             .unwrap_or_default()
@@ -5084,6 +5103,13 @@ impl VolumeManager for FakeVolumes {
             .or_default()
             .push(plans.to_vec());
         Ok(())
+    }
+
+    fn hold_csi_targets(&self, pod_uid: &str, volumes: &BTreeSet<String>) {
+        lock(&self.csi_held_targets)
+            .entry(pod_uid.to_owned())
+            .or_default()
+            .push(volumes.clone());
     }
 
     fn recorded_image_volumes(

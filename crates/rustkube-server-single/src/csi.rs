@@ -1892,6 +1892,11 @@ impl CsiVolumeHost for NodeCsi {
         }
         self.ensure_reconstructed()?;
         let pod = pod_volumes(&uid, pod_uid, volumes);
+        let held: BTreeSet<String> = volumes
+            .iter()
+            .filter(|(_, v)| v.refresh_held)
+            .map(|(name, _)| (*name).to_owned())
+            .collect();
         self.runtime
             .block_on(self.gate.reverify(Some(reverify_keys(volumes).as_slice())));
         // Serialize the admission and manager update with recovery, never
@@ -1901,7 +1906,7 @@ impl CsiVolumeHost for NodeCsi {
             .gate
             .register(pod_uid, volumes)
             .map_err(|e| vol_err("CSI volumes", e))?;
-        if let Err(e) = self.manager.add_pod(&pod) {
+        if let Err(e) = self.manager.add_pod_with_holds(&pod, &held) {
             self.gate.restore(pod_uid, previous);
             return Err(vol_err("CSI volumes", e));
         }
@@ -2046,10 +2051,19 @@ impl CsiVolumeHost for NodeCsi {
     fn refresh(&self, pod_uid: &str, volumes: &[(&str, &CsiVolume)]) -> Result<(), Error> {
         let uid = PodUid::new(pod_uid).map_err(|e| vol_err("pod uid", e))?;
         self.ensure_reconstructed()?;
-        // Existing publications only: nothing new is published here.
+        let held: BTreeSet<String> = volumes
+            .iter()
+            .filter(|(_, v)| v.refresh_held)
+            .map(|(name, _)| (*name).to_owned())
+            .collect();
+        if !held.is_empty() {
+            self.manager.hold_pod_targets(&uid, &held);
+        }
+        // Existing healthy publications only: nothing new is published here,
+        // and refresh-held targets stay pinned without republishing.
         let existing: Vec<(&str, &CsiVolume)> = volumes
             .iter()
-            .filter(|(name, v)| self.has_publication(pod_uid, name, v))
+            .filter(|(name, v)| !v.refresh_held && self.has_publication(pod_uid, name, v))
             .copied()
             .collect();
         if existing.is_empty() {
@@ -2061,7 +2075,7 @@ impl CsiVolumeHost for NodeCsi {
             .gate
             .register_more(pod_uid, &existing)
             .map_err(|e| vol_err("CSI volumes", e))?;
-        if let Err(e) = self.manager.update_pod_volumes(&pod) {
+        if let Err(e) = self.manager.update_pod_volumes_with_holds(&pod, &held) {
             self.gate.restore(pod_uid, previous);
             return Err(vol_err("CSI volumes", e));
         }
@@ -2070,6 +2084,16 @@ impl CsiVolumeHost for NodeCsi {
         // The republishes run in the background (a failure keeps the
         // mount and is retried per target); nothing else of the pod moved.
         Ok(())
+    }
+
+    fn hold_targets(&self, pod_uid: &str, volumes: &BTreeSet<String>) {
+        if volumes.is_empty() {
+            return;
+        }
+        let Ok(uid) = PodUid::new(pod_uid) else {
+            return;
+        };
+        self.manager.hold_pod_targets(&uid, volumes);
     }
 
     fn volumes_in_use(&self) -> Vec<String> {

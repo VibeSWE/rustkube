@@ -209,6 +209,16 @@ pub struct CsiVolume {
     /// Monotonic refresh generation propagated to `rk-volume-manager` when
     /// `requires_republish` is true.
     pub republish_generation: u64,
+    /// `true` when this established CSI volume was retained from the previous
+    /// resolved spec after a refresh error or identity mismatch
+    /// (PR52-A2-04-R4-01): the CSI host must hold its target without
+    /// republishing cached inputs while keeping its pinned mount intact.
+    pub refresh_held: bool,
+    /// `true` when this [`CsiVolume`] was synthesized from an adopted
+    /// `rancher.io/local-path` `hostPath` or `local` PV lacking `spec.csi`
+    /// (PR52-A2-05-R4-02): preserves non-CSI local semantics and does not
+    /// adopt native `CSIDriver.spec.requiresRepublish` policy.
+    pub adopted_local: bool,
 }
 
 impl core::fmt::Debug for CsiVolume {
@@ -253,6 +263,8 @@ impl core::fmt::Debug for CsiVolume {
             .field("fs_group_change_policy", &self.fs_group_change_policy)
             .field("requires_republish", &self.requires_republish)
             .field("republish_generation", &self.republish_generation)
+            .field("refresh_held", &self.refresh_held)
+            .field("adopted_local", &self.adopted_local)
             .field("runtime_use", &self.runtime_use)
             .finish()
     }
@@ -424,6 +436,10 @@ pub trait CsiVolumeHost: Send + Sync + 'static {
     fn refresh(&self, _pod_uid: &str, _volumes: &[(&str, &CsiVolume)]) -> Result<()> {
         Ok(())
     }
+    /// Records explicit per-target holds (`pod.spec.volumes[].name`) for
+    /// `pod_uid` without removing desired volumes, pins, or uncertain
+    /// publications (PR52-A2-04-R4-01, PR52-A2-04-R4-02). A no-op by default.
+    fn hold_targets(&self, _pod_uid: &str, _volumes: &BTreeSet<String>) {}
 }
 
 /// Non-retryable `NodeExpandVolume` failure classes (upstream
@@ -734,6 +750,8 @@ pub trait VolumeManager: Send + Sync + 'static {
     fn refresh_csi(&self, _pod_uid: &str, _plans: &[VolumePlan]) -> Result<()> {
         Ok(())
     }
+    /// [`CsiVolumeHost::hold_targets`]; a no-op without a CSI host.
+    fn hold_csi_targets(&self, _pod_uid: &str, _volumes: &BTreeSet<String>) {}
 }
 
 /// Lifetime facts of one bound service-account token.
@@ -1456,9 +1474,24 @@ fn check_claim_pv_identity(
             expected.pv_uid, pv.metadata.uid
         ));
     }
-    if !is_csi_pv {
+    let expected_native_csi = !expected.adopted_local;
+    if is_csi_pv != expected_native_csi {
         return Some(format!(
-            "PV {pv_name} (claim {ns}/{claim}) is no longer a CSI PV; refusing to retarget established CSI publication"
+            "PV {pv_name} (claim {ns}/{claim}) changed source kind (expected native CSI={expected_native_csi}, got {is_csi_pv}); refusing to retarget established CSI publication"
+        ));
+    }
+    // The handle of an adopted directory is just the PV name. Also pin the
+    // directory and its local versus hostPath ownership semantics. Capacity
+    // changes alone can be applied without changing the publication.
+    if expected.adopted_local
+        && (expected.fs_group_policy != csi.fs_group_policy
+            || expected.block != csi.block
+            || [CTX_LOCAL_PATH, OWNERSHIP_HANDOFF_ANNOTATION]
+                .iter()
+                .any(|key| expected.volume_attributes.get(*key) != csi.volume_attributes.get(*key)))
+    {
+        return Some(format!(
+            "PV {pv_name} (claim {ns}/{claim}) changed its adopted directory or ownership policy; refusing to retarget established CSI publication"
         ));
     }
     if csi.driver != expected.driver || csi.volume_handle != expected.volume_handle {
@@ -1878,6 +1911,7 @@ fn local_path_csi_volume(
             LOCAL_VOLUME_FS_GROUP_POLICY
         }
         .to_owned(),
+        adopted_local: true,
         ..CsiVolume::default()
     }))
 }
@@ -2906,8 +2940,9 @@ fn commit_claim(
         (ClaimSource::Pending(why) | ClaimSource::Unsupported(why), Some(kept)) => {
             out.csi_refresh_errors
                 .insert(format!("claim/{claim}"), why.clone());
-            out.claims
-                .insert(claim, ClaimSource::Csi(Box::new(kept.clone())));
+            let mut held = kept.clone();
+            held.refresh_held = true;
+            out.claims.insert(claim, ClaimSource::Csi(Box::new(held)));
         }
         _ => {
             out.claims.insert(claim, resolved);
@@ -2937,8 +2972,10 @@ fn commit_inline_csi(
         (InlineCsiSource::Pending(why), Some(kept)) => {
             out.csi_refresh_errors
                 .insert(format!("inline/{vol_name}"), why.clone());
+            let mut held = kept.clone();
+            held.refresh_held = true;
             out.inline_csi
-                .insert(vol_name, InlineCsiSource::Ready(Box::new(kept.clone())));
+                .insert(vol_name, InlineCsiSource::Ready(Box::new(held)));
         }
         _ => {
             out.inline_csi.insert(vol_name, resolved);
@@ -2948,7 +2985,8 @@ fn commit_inline_csi(
 
 /// Checks whether a live `CSIDriver` update turned `requiresRepublish` on for
 /// an established CSI volume that previously had `requires_republish == false`
-/// (PR52-A2-05). Driver lookup errors are isolated into `out.csi_refresh_errors`.
+/// (PR52-A2-05). Returns `(requires_republish, errored)`; driver lookup errors
+/// are isolated into `out.csi_refresh_errors`.
 async fn driver_now_requires_republish<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
@@ -2956,18 +2994,21 @@ async fn driver_now_requires_republish<C: RkClient>(
     err_key: String,
     driver_cache: &mut BTreeMap<String, Option<rk_api_storage::CSIDriver>>,
     out: &mut VolumeSources,
-) -> bool {
+) -> (bool, bool) {
     if driver_name.is_empty() {
-        return false;
+        return (false, false);
     }
     match get_csi_driver(client, ctx, driver_name, driver_cache).await {
-        Ok(driver) => driver
-            .and_then(|d| d.spec.requires_republish)
-            .unwrap_or(false),
+        Ok(driver) => (
+            driver
+                .and_then(|d| d.spec.requires_republish)
+                .unwrap_or(false),
+            false,
+        ),
         Err(e) => {
             out.csi_refresh_errors
                 .insert(err_key, e.detail().to_owned());
-            false
+            (false, true)
         }
     }
 }
@@ -2990,10 +3031,15 @@ async fn fetch_csi_claims<C: RkClient>(
             })
             .filter(|_| established.is_claim_established(fetch_ctx.pod, &claim));
         if let Some(prev_csi) = established_prev {
-            if !prev_csi.requires_republish {
-                let live_republish = fetch_ctx.refresh_tokens
-                    && fetch_ctx.established.is_some()
-                    && driver_now_requires_republish(
+            // Adopted local volumes need binding checks too, but the native
+            // driver's republish policy does not apply to a local directory.
+            // resolve_claim checks the binding, then returns before driver I/O.
+            if !prev_csi.adopted_local && !prev_csi.requires_republish {
+                let (live_republish, driver_err) = if (fetch_ctx.refresh_tokens
+                    && fetch_ctx.established.is_some())
+                    || prev_csi.refresh_held
+                {
+                    driver_now_requires_republish(
                         client,
                         ctx,
                         &prev_csi.driver,
@@ -3001,10 +3047,14 @@ async fn fetch_csi_claims<C: RkClient>(
                         driver_cache,
                         out,
                     )
-                    .await;
+                    .await
+                } else {
+                    (false, false)
+                };
                 if !live_republish {
-                    out.claims
-                        .insert(claim, ClaimSource::Csi(Box::new(prev_csi.clone())));
+                    let mut kept = prev_csi.clone();
+                    kept.refresh_held = driver_err;
+                    out.claims.insert(claim, ClaimSource::Csi(Box::new(kept)));
                     continue;
                 }
             }
@@ -3051,9 +3101,11 @@ async fn fetch_inline_csi_volumes<C: RkClient>(
             .filter(|_| established.is_volume_established(&vol.name));
         if let Some(prev_csi) = established_prev {
             if !prev_csi.requires_republish {
-                let live_republish = fetch_ctx.refresh_tokens
-                    && fetch_ctx.established.is_some()
-                    && driver_now_requires_republish(
+                let (live_republish, driver_err) = if (fetch_ctx.refresh_tokens
+                    && fetch_ctx.established.is_some())
+                    || prev_csi.refresh_held
+                {
+                    driver_now_requires_republish(
                         client,
                         ctx,
                         &prev_csi.driver,
@@ -3061,12 +3113,15 @@ async fn fetch_inline_csi_volumes<C: RkClient>(
                         driver_cache,
                         out,
                     )
-                    .await;
+                    .await
+                } else {
+                    (false, false)
+                };
                 if !live_republish {
-                    out.inline_csi.insert(
-                        vol.name.clone(),
-                        InlineCsiSource::Ready(Box::new(prev_csi.clone())),
-                    );
+                    let mut kept = prev_csi.clone();
+                    kept.refresh_held = driver_err;
+                    out.inline_csi
+                        .insert(vol.name.clone(), InlineCsiSource::Ready(Box::new(kept)));
                     continue;
                 }
             }
@@ -3179,8 +3234,10 @@ pub async fn fetch_volume_sources_for_pod<C: RkClient>(
         }
     }
     let fetch = CsiFetchCtx::new(pod, prev, now, refresh_tokens, Some(established));
-    fetch_claims_and_dynamic_sources(client, ctx, &fetch, tokens, &mut out).await?;
-    Ok(out)
+    resolve_csi_sources(client, ctx, &fetch, tokens, out)
+        .await
+        .finish(client, ctx, &fetch)
+        .await
 }
 
 /// [`fetch_volume_sources_with`] backed by a node-scoped shared
@@ -3200,7 +3257,10 @@ pub async fn fetch_volume_sources_cached<C: RkClient + 'static>(
     cache: &VolumeSourceCache,
 ) -> Result<VolumeSources> {
     let fetch = CsiFetchCtx::new(pod, prev, now, refresh_tokens, None);
-    fetch_cached_for_pod(client, ctx, &fetch, cache).await
+    fetch_cached_for_pod(client, ctx, &fetch, cache)
+        .await?
+        .finish(&**client, ctx, &fetch)
+        .await
 }
 
 /// The worker shares the source cache but tracks which CSI publications
@@ -3210,7 +3270,7 @@ pub(crate) async fn fetch_cached_for_pod<C: RkClient + 'static>(
     ctx: &RequestContext,
     fetch: &CsiFetchCtx<'_>,
     cache: &VolumeSourceCache,
-) -> Result<VolumeSources> {
+) -> Result<PendingSources> {
     let pod = fetch.pod;
     let prev = fetch.prev;
     let refresh_tokens = fetch.refresh_tokens;
@@ -3241,40 +3301,59 @@ pub(crate) async fn fetch_cached_for_pod<C: RkClient + 'static>(
             .await?;
         out.secrets.insert(name, got);
     }
-    fetch_claims_and_dynamic_sources(&**client, ctx, fetch, tokens, &mut out).await?;
-    Ok(out)
+    Ok(resolve_csi_sources(&**client, ctx, fetch, tokens, out).await)
 }
 
-async fn fetch_claims_and_dynamic_sources<C: RkClient>(
+/// The worker can pause a CSI target as soon as resolution detects a missing
+/// dependency. A later projection read may fail, so it cannot own that pause.
+pub(crate) struct PendingSources {
+    pub(crate) sources: VolumeSources,
+    tokens: BTreeSet<(String, i64)>,
+}
+
+async fn resolve_csi_sources<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
     fetch_ctx: &CsiFetchCtx<'_>,
     tokens: BTreeSet<(String, i64)>,
-    out: &mut VolumeSources,
-) -> Result<()> {
-    let pod = fetch_ctx.pod;
+    mut sources: VolumeSources,
+) -> PendingSources {
+    let out = &mut sources;
     let established = fetch_ctx
         .established
         .unwrap_or(&CsiMaterialization::AssumeEstablished);
     let mut driver_cache: BTreeMap<String, Option<rk_api_storage::CSIDriver>> = BTreeMap::new();
     fetch_csi_claims(client, ctx, fetch_ctx, established, &mut driver_cache, out).await;
     fetch_inline_csi_volumes(client, ctx, fetch_ctx, established, &mut driver_cache, out).await;
-    for (audience, exp) in tokens {
-        ensure_token(client, ctx, fetch_ctx, &audience, exp, out).await?;
+    PendingSources { sources, tokens }
+}
+
+impl PendingSources {
+    pub(crate) async fn finish<C: RkClient>(
+        mut self,
+        client: &C,
+        ctx: &RequestContext,
+        fetch_ctx: &CsiFetchCtx<'_>,
+    ) -> Result<VolumeSources> {
+        let pod = fetch_ctx.pod;
+        let out = &mut self.sources;
+        for (audience, exp) in self.tokens {
+            ensure_token(client, ctx, fetch_ctx, &audience, exp, out).await?;
+        }
+        fetch_cluster_trust_bundles(client, ctx, pod, out).await?;
+        fetch_pod_certificates(
+            client,
+            ctx,
+            pod,
+            fetch_ctx.sa,
+            fetch_ctx.prev,
+            fetch_ctx.now,
+            fetch_ctx.refresh_tokens,
+            out,
+        )
+        .await?;
+        Ok(self.sources)
     }
-    fetch_cluster_trust_bundles(client, ctx, pod, out).await?;
-    fetch_pod_certificates(
-        client,
-        ctx,
-        pod,
-        fetch_ctx.sa,
-        fetch_ctx.prev,
-        fetch_ctx.now,
-        fetch_ctx.refresh_tokens,
-        out,
-    )
-    .await?;
-    Ok(())
 }
 
 fn ctb_refs(pod: &v1::Pod) -> (BTreeSet<String>, bool) {
@@ -3966,6 +4045,41 @@ fn plan_projected(
     rk_projected::projected_payload(&srcs, default_mode(p.default_mode), fsu, fsg)
         .map(|pp| pp.payload)
         .map_err(|e| vol_err(name, &e))
+}
+
+/// Names of pod CSI volumes (`pod.spec.volumes[].name`) that must be held in
+/// the CSI volume manager because their resolution failed or is pending
+/// (PR52-A2-04-R4-01, PR52-A2-04-R4-02).
+#[must_use]
+pub fn held_csi_volume_names(pod: &v1::Pod, sources: &VolumeSources) -> BTreeSet<String> {
+    let mut held = BTreeSet::new();
+    for vol in &pod.spec.volumes {
+        if !volume_used(pod, &vol.name) {
+            continue;
+        }
+        if let Some((claim, _)) = volume_claim(pod, vol) {
+            match sources.claims.get(&claim) {
+                Some(ClaimSource::Csi(v)) if v.refresh_held => {
+                    held.insert(vol.name.clone());
+                }
+                Some(ClaimSource::Pending(_) | ClaimSource::Unsupported(_)) | None => {
+                    held.insert(vol.name.clone());
+                }
+                Some(ClaimSource::Csi(_) | ClaimSource::HostPath { .. }) => {}
+            }
+        } else if vol.volume_source.csi.is_some() {
+            match sources.inline_csi.get(&vol.name) {
+                Some(InlineCsiSource::Ready(v)) if v.refresh_held => {
+                    held.insert(vol.name.clone());
+                }
+                Some(InlineCsiSource::Pending(_)) | None => {
+                    held.insert(vol.name.clone());
+                }
+                Some(InlineCsiSource::Ready(_)) => {}
+            }
+        }
+    }
+    held
 }
 
 /// Claims and inline CSI volumes of `pod` that must wait (resolution pending
@@ -6165,6 +6279,12 @@ impl VolumeManager for HostVolumeManager {
             return Ok(());
         }
         host.refresh(pod_uid, &wanted)
+    }
+
+    fn hold_csi_targets(&self, pod_uid: &str, volumes: &BTreeSet<String>) {
+        if let Some(CsiHost(host)) = &self.csi {
+            host.hold_targets(pod_uid, volumes);
+        }
     }
 
     fn recorded_image_volumes(&self, pod_uid: &str) -> Result<BTreeMap<String, ImageVolume>> {
