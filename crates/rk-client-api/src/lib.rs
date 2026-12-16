@@ -34,6 +34,7 @@ pub mod identity;
 #[cfg(any(test, feature = "testutil"))]
 pub mod mock;
 pub mod options;
+pub mod publication;
 pub mod resource;
 mod status_codec;
 pub mod typed;

@@ -1230,6 +1230,7 @@ fn compile_crd_case(label: &str, case: &CrdCase) -> CompiledSchema {
     let opts = if case.kind == "ScaledObject" {
         CompileOptions {
             crd_root: true,
+            admission: Default::default(),
             scale: Some(ScaleSubresourceSpec {
                 spec_replicas_path: ".spec.minReplicaCount".to_owned(),
                 status_replicas_path: ".status.replicas".to_owned(),

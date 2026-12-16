@@ -2471,10 +2471,9 @@ pub fn bootstrap_cluster_roles() -> Vec<ClusterRole> {
 pub fn apiserver_kubelet_client_cluster_role_binding() -> ClusterRoleBinding {
     ClusterRoleBinding {
         type_meta: ClusterRoleBinding::type_meta(),
-        metadata: ObjectMeta {
-            name: BINDING_APISERVER_KUBELET_CLIENT.to_owned(),
-            ..ObjectMeta::default()
-        },
+        // ROLLBACK-RBAC-RESIDUE: labelled like every other control-plane
+        // grant, so a rollback export recognises it as RustKube's own.
+        metadata: rbac_meta(BINDING_APISERVER_KUBELET_CLIENT),
         subjects: vec![Subject {
             kind: "User".to_owned(),
             api_group: "rbac.authorization.k8s.io".to_owned(),

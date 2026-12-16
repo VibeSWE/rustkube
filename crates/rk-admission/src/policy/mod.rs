@@ -33,7 +33,7 @@ pub mod params;
 pub mod validating;
 pub mod webhook;
 
-pub use matching::{RequestAttrs, labels_of};
+pub use matching::{OperationOptions, RequestAttrs, labels_of};
 
 /// `failurePolicy` (`Fail` by default).
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]

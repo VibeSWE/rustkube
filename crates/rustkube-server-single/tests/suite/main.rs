@@ -13,6 +13,10 @@
 mod admission_n4_w5;
 mod compaction;
 mod conformance_controllers;
+// F-320: upstream VolumeSnapshot CRD (typed x-kubernetes-int-or-string).
+mod f320_int_or_string_crd;
+// F-320 r7: CRD defaults follow upstream pruning and ValidateDefaults.
+mod f320_r7_defaults;
 mod gc_propagation_dst;
 mod ha_server;
 mod ha_voter;
@@ -264,6 +268,11 @@ mod deferred_bootstrap;
 mod dra_device_taints;
 mod dra_pdb;
 mod exit_criteria;
+// F-333: CRD `format` validation and `unrecognized format` warnings over HTTPS.
+mod f333_crd_formats;
+mod f333_r2_formats;
+mod f333_r3_formats;
+mod f347_go_floats;
 mod https_issuer_coredns;
 // F-029: impersonation denials over real HTTPS (policy 21).
 mod impersonation_negative;
@@ -284,6 +293,7 @@ mod runtime_pins;
 // StorageVersionMigrations (KEP-4192) over HTTPS; uses the helpers below.
 mod storage_version_migrations;
 mod store_recovery;
+mod terminating_readiness;
 mod verb_safety;
 mod watch_semantics;
 

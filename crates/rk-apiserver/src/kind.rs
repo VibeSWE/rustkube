@@ -423,7 +423,11 @@ pub trait ApiKind:
         LifecycleDelete::Generic
     }
 
-    /// Applies [`LifecycleDelete::StartTerminating`] (`Namespace` only).
+    /// Applies [`LifecycleDelete::StartTerminating`] (`Namespace` and
+    /// `CustomResourceDefinition`): the first DELETE's update callback, which
+    /// a write conflict re-runs on the fresh object, so an existing
+    /// `deletionTimestamp` is kept (namespace `storage.go:189-192`, CRD
+    /// `etcd.go:137-141`).
     fn start_terminating(&mut self, _now: rk_api_meta::Time) {}
 
     /// The RBAC view of this object (RBAC kinds only).
@@ -1286,8 +1290,10 @@ api_kind!(Namespace, rk_api_core::NamespaceList, NAMESPACES {
     }
 
     fn start_terminating(&mut self, now: rk_api_meta::Time) {
-        self.metadata.deletion_timestamp = Some(now);
-        "Terminating".clone_into(&mut self.status.phase);
+        self.metadata.deletion_timestamp.get_or_insert(now);
+        if self.status.phase != "Terminating" {
+            "Terminating".clone_into(&mut self.status.phase);
+        }
     }
 });
 
@@ -4648,7 +4654,13 @@ api_kind!(
         rk_crd::validation::validate_crd,
         rk_crd::validation::validate_crd_update
     );
-    spec_eq!();
+
+    /// Strategy `PrepareForUpdate` (`strategy.go:91-107`) compares the
+    /// decoded internal spec, so a formatting-only edit of a schema's JSON
+    /// values (`default`, `example`, `enum`) keeps the generation.
+    fn spec_eq(&self, old: &Self) -> bool {
+        rk_crd::semantic::crd_specs_semantically_equal(&self.spec, &old.spec)
+    }
 
     /// The apiextensions `strategy` has no declarative validation.
     const DECLARATIVE_VALIDATION: bool = false;
@@ -4676,8 +4688,26 @@ api_kind!(
         self.status.clone_from(&new.status);
     }
 
+    /// CRD `statusStrategy` (`strategy.go:309-316`): `spec` comes from the
+    /// stored object, `metadata` from the request
+    /// (`ResetObjectMetaForStatus(&new, &new)` resets nothing), reset field
+    /// `spec`. The cleanup finalizer is removed this way (`crd_finalizer.go:172-173`),
+    /// so a definition whose stored defaults an update would refuse can
+    /// still be deleted (F-320 audit2 R5-3).
+    const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
+
     fn validate_status_update(&self, old: &Self) -> ErrorList {
         rk_crd::validation::validate_crd_status_update(self, old)
+    }
+
+    /// Strategy `WarningsOnCreate`: `unrecognized format` (F-333).
+    fn warnings_on_create(&self) -> Vec<String> {
+        rk_crd::warnings::warnings_on_create(self)
+    }
+
+    /// Strategy `WarningsOnUpdate`: newly introduced `unrecognized format`s.
+    fn warnings_on_update(&self, old: &Self) -> Vec<String> {
+        rk_crd::warnings::warnings_on_update(self, old)
     }
 
     /// CRD REST `Delete`: the first DELETE only marks the CRD for deletion
@@ -4692,8 +4722,10 @@ api_kind!(
     }
 
     fn start_terminating(&mut self, now: rk_api_meta::Time) {
-        self.metadata.deletion_timestamp = Some(now);
-        self.metadata.deletion_grace_period_seconds = Some(0);
+        if self.metadata.deletion_timestamp.is_none() {
+            self.metadata.deletion_timestamp = Some(now);
+            self.metadata.deletion_grace_period_seconds = Some(0);
+        }
         if !self
             .metadata
             .finalizers

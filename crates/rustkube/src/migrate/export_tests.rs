@@ -4,9 +4,9 @@
 use bytes::Bytes;
 use rk_api_certificates::{ClusterTrustBundle, ClusterTrustBundleSpec, certificates_v1beta1};
 use rk_api_core::{
-    CSIPersistentVolumeSource, ConfigMap, Event, NodeSelector, NodeSelectorRequirement,
-    NodeSelectorTerm, ObjectReference, PersistentVolume, PersistentVolumeSource,
-    PersistentVolumeSpec, Secret, VolumeNodeAffinity,
+    CSIPersistentVolumeSource, ConfigMap, Event, HostPathVolumeSource, NodeSelector,
+    NodeSelectorRequirement, NodeSelectorTerm, ObjectReference, PersistentVolume,
+    PersistentVolumeSource, PersistentVolumeSpec, Secret, VolumeNodeAffinity,
 };
 use rk_api_meta::{ObjectMeta, OwnerReference, TypeMeta};
 use rk_apiserver::ApiKind;
@@ -21,8 +21,8 @@ use rk_store_api::{INITIAL_REVISION, KvEntry, Revision};
 use super::*;
 use crate::migrate::export_bolt::SHA_TRAILER_LEN;
 use crate::migrate::export_convert::{
-    LOCAL_CSI_DRIVER, LOCAL_CSI_FINALIZER, LOCAL_CSI_ORIGIN_ATTR, LOCAL_CSI_PATH_ATTR,
-    LOCAL_PATH_PROVISIONER, PROVISIONED_BY_ANNOTATION, storage_opts,
+    LOCAL_CSI_DRIVER, LOCAL_CSI_FINALIZER, LOCAL_CSI_PATH_ATTR, LOCAL_PATH_PROVISIONER,
+    PROVISIONED_BY_ANNOTATION, storage_opts,
 };
 
 fn pb<K: ApiKind>(mut obj: K) -> Vec<u8> {
@@ -230,10 +230,16 @@ fn sample_rksnap() -> Vec<u8> {
                 csi: Some(Box::new(CSIPersistentVolumeSource {
                     driver: LOCAL_CSI_DRIVER.to_owned(),
                     volume_handle: "pvc-new-1".to_owned(),
-                    volume_attributes: Some(BTreeMap::from([(
-                        LOCAL_CSI_PATH_ATTR.to_owned(),
-                        "/var/lib/rustkube/volumes/pvc-new-1".to_owned(),
-                    )])),
+                    volume_attributes: Some(BTreeMap::from([
+                        (
+                            LOCAL_CSI_PATH_ATTR.to_owned(),
+                            "/var/lib/rustkube/csi-local/volumes/pvc-new-1".to_owned(),
+                        ),
+                        (
+                            "local.csi.rustkube.io/origin".to_owned(),
+                            "provisioned".to_owned(),
+                        ),
+                    ])),
                     ..CSIPersistentVolumeSource::default()
                 })),
                 ..PersistentVolumeSource::default()
@@ -251,34 +257,35 @@ fn sample_rksnap() -> Vec<u8> {
         },
         ..PersistentVolume::default()
     };
+    // An adopted K3s local-path PV as import keeps it (source form), with
+    // the adoption record import wrote for it.
     let pv_adopted = PersistentVolume {
         metadata: ObjectMeta {
             name: "pvc-old-1".to_owned(),
             uid: "uid-pv-old".to_owned(),
-            finalizers: vec![LOCAL_CSI_FINALIZER.to_owned()],
+            annotations: Some(BTreeMap::from([(
+                PROVISIONED_BY_ANNOTATION.to_owned(),
+                LOCAL_PATH_PROVISIONER.to_owned(),
+            )])),
             ..ObjectMeta::default()
         },
         spec: PersistentVolumeSpec {
             persistent_volume_source: PersistentVolumeSource {
-                csi: Some(Box::new(CSIPersistentVolumeSource {
-                    driver: LOCAL_CSI_DRIVER.to_owned(),
-                    volume_handle: "pvc-old-1".to_owned(),
-                    volume_attributes: Some(BTreeMap::from([
-                        (
-                            LOCAL_CSI_PATH_ATTR.to_owned(),
-                            "/opt/local-path-provisioner/pvc-old-1_default_old".to_owned(),
-                        ),
-                        (LOCAL_CSI_ORIGIN_ATTR.to_owned(), "local-path".to_owned()),
-                    ])),
-                    ..CSIPersistentVolumeSource::default()
+                host_path: Some(Box::new(HostPathVolumeSource {
+                    path: "/opt/local-path-provisioner/pvc-old-1_default_old".to_owned(),
+                    type_: Some("DirectoryOrCreate".to_owned()),
                 })),
                 ..PersistentVolumeSource::default()
             },
+            persistent_volume_reclaim_policy: "Retain".to_owned(),
+            storage_class_name: "local-path".to_owned(),
             node_affinity: node_aff,
             ..PersistentVolumeSpec::default()
         },
         ..PersistentVolume::default()
     };
+    let adopted_raw = pb(pv_adopted.clone());
+    let record = crate::migrate::adopted_pv::AdoptedPvRecord::new(&pv_adopted, &adopted_raw);
     let pv_seaweed = PersistentVolume {
         metadata: ObjectMeta {
             name: "pv-seaweed-1".to_owned(),
@@ -323,9 +330,10 @@ fn sample_rksnap() -> Vec<u8> {
             pb(pv_provisioned),
             r0 + 6,
         ),
+        kv("/registry/persistentvolumes/pvc-old-1", adopted_raw, r0 + 7),
         kv(
-            "/registry/persistentvolumes/pvc-old-1",
-            pb(pv_adopted),
+            core::str::from_utf8(&record.key()).unwrap(),
+            record.to_json(),
             r0 + 7,
         ),
         kv(
@@ -391,7 +399,7 @@ fn assert_f036_export_markers(pv_new: &PersistentVolume, pv_old: &PersistentVolu
         new_anns
             .get("rustkube.io/exported-local-pv")
             .map(String::as_str),
-        Some("node-a:/var/lib/rustkube/volumes/pvc-new-1")
+        Some("node-a:/var/lib/rustkube/csi-local/volumes/pvc-new-1")
     );
     assert_eq!(
         new_anns
@@ -422,7 +430,7 @@ fn exports_all_kinds_converts_ctb_hpa_local_pvs_remaps_crs_and_preserves_uids() 
     let mut policy = SecretPolicy::identity();
     let plan = plan_export(&src, &[], &mut policy);
     assert!(plan.report.rejects.is_empty(), "{:?}", plan.report.rejects);
-    assert_eq!(plan.report.skipped.len(), 3);
+    assert_eq!(plan.report.skipped.len(), 4, "incl. the adoption record");
     assert_eq!(plan.report.exported_keys, 10);
     assert_eq!(plan.report.leased_events, 1);
     assert_eq!(plan.report.converted_ctbs, vec!["example.com:root"]);
@@ -490,16 +498,14 @@ fn exports_all_kinds_converts_ctb_hpa_local_pvs_remaps_crs_and_preserves_uids() 
     assert_eq!(pv_new.metadata.uid, "uid-pv-new");
     assert!(pv_new.metadata.finalizers.is_empty());
     assert!(pv_new.spec.persistent_volume_source.csi.is_none());
-    assert_eq!(
-        pv_new
-            .spec
-            .persistent_volume_source
-            .local
-            .as_ref()
-            .unwrap()
-            .path,
-        "/var/lib/rustkube/volumes/pvc-new-1"
-    );
+    let hp = pv_new
+        .spec
+        .persistent_volume_source
+        .host_path
+        .as_ref()
+        .unwrap();
+    assert_eq!(hp.path, "/var/lib/rustkube/csi-local/volumes/pvc-new-1");
+    assert_eq!(hp.type_.as_deref(), Some("Directory"));
     assert_eq!(pv_new.spec.persistent_volume_reclaim_policy, "Retain");
     assert_eq!(pv_new.spec.claim_ref.as_ref().unwrap().uid, "uid-pvc-0");
 
@@ -510,15 +516,17 @@ fn exports_all_kinds_converts_ctb_hpa_local_pvs_remaps_crs_and_preserves_uids() 
         .unwrap();
     let pv_old = PersistentVolume::decode_from_storage(&pv_old_kv.value, &storage_opts()).unwrap();
     assert_eq!(pv_old.metadata.uid, "uid-pv-old");
+    let hp = pv_old
+        .spec
+        .persistent_volume_source
+        .host_path
+        .as_ref()
+        .unwrap();
+    assert_eq!(hp.path, "/opt/local-path-provisioner/pvc-old-1_default_old");
     assert_eq!(
-        pv_old
-            .spec
-            .persistent_volume_source
-            .host_path
-            .as_ref()
-            .unwrap()
-            .path,
-        "/opt/local-path-provisioner/pvc-old-1_default_old"
+        hp.type_.as_deref(),
+        Some("Directory"),
+        "never DirectoryOrCreate"
     );
     assert_eq!(
         pv_old

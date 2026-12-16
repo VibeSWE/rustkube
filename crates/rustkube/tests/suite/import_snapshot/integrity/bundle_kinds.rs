@@ -306,8 +306,8 @@ fn rejects(v: &Value) -> Vec<(String, bool)> {
 /// RC16FA-06-A: bundle keying and List classification share one resource set, which
 /// includes the opt-in APIService (outside `registry::ALL`): a single APIService and
 /// an `APIServiceList` are keyed (never rejected as unknown, never read as an object).
-/// On this build a remote registration is a MANDATORY reject (exit 6, also with
-/// --skip-rejects: never a silent skip); only the automanaged local one is skipped.
+/// A remote registration is imported (RC16FA-06: its uid, backend and `caBundle`),
+/// with or without --skip-rejects; only the automanaged local one is skipped.
 #[test]
 fn api_services_and_their_list_are_resources_of_the_bundle() {
     let root = test_dir("integrity-bundle-apiservice");
@@ -322,22 +322,21 @@ fn api_services_and_their_list_are_resources_of_the_bundle() {
     ];
     let p = bundle(&root, "apiservices", &docs);
     let key = |n: &str| format!("/registry/apiregistration.k8s.io/apiservices/{n}");
-    let want = vec![
-        (key("v1beta1.custom.metrics.k8s.io"), true),
-        (key("v1beta1.metrics.k8s.io"), true),
-    ];
     let mut fails = Vec::new();
-    for (label, args) in [
-        ("plain", &[][..]),
-        ("skip-rejects", &["--skip-rejects"][..]),
-        ("dry-run", &["--dry-run", "--skip-rejects"][..]),
+    for (label, args, writes) in [
+        ("plain", &[][..], true),
+        ("skip-rejects", &["--skip-rejects"][..], true),
+        ("dry-run", &["--dry-run", "--skip-rejects"][..], false),
     ] {
         let (code, v, err, same, created) = run(&root, label, &p, args);
-        if code != 6 || v["error"]["kind"] != "rejected" || !same || created {
-            fails.push(format!("{label}: mandatory reject (6): {code} {v} {err}"));
+        if code != 0 || !same || created != writes {
+            fails.push(format!("{label}: imported (0): {code} {v} {err}"));
         }
-        if rejects(&v) != want {
-            fails.push(format!("{label}: the two remote ones, mandatory: {v}"));
+        if !rejects(&v).is_empty() {
+            fails.push(format!("{label}: no rejects: {v}"));
+        }
+        if v["resources"]["apiservices.apiregistration.k8s.io"] != 2 {
+            fails.push(format!("{label}: the two remote ones imported: {v}"));
         }
         let local_skipped = v["skipped_keys"]
             .as_array()
@@ -470,11 +469,12 @@ fn untyped(mut o: Value, fields: &[&str]) -> Value {
 /// RC16FA-04-F: Kubernetes lets a typed list's items omit `apiVersion` and `kind`
 /// (both TypeMeta fields are optional). An item of a typed list the migration set
 /// resolves takes the list's type: remote APIServices with neither or only one field
-/// stay mandatory rejects (exit 6, with and without --skip-rejects, also in dry-run)
-/// and only the managed local one is skipped; an untyped ResourceClaimList item stays
-/// a mandatory DRA reject; untyped ConfigMapList items and CRD list items import next
-/// to a valid Namespace. A conflicting item type is refused (exit 3), and a generic
-/// `List` stays heterogeneous (its untyped item is an ordinary reject).
+/// are imported (RC16FA-06; exit 0, with and without --skip-rejects, also in dry-run
+/// and precheck) and only the managed local one is skipped; an untyped
+/// ResourceClaimList item stays a mandatory DRA reject; untyped ConfigMapList items
+/// and CRD list items import next to a valid Namespace. A conflicting item type is
+/// refused (exit 3), and a generic `List` stays heterogeneous (its untyped item is an
+/// ordinary reject).
 #[test]
 fn typed_list_items_take_the_list_type() {
     let root = test_dir("integrity-bundle-item-type");
@@ -487,24 +487,22 @@ fn typed_list_items_take_the_list_type() {
         untyped(api_service("v1beta1.c.metrics.k8s.io", "c.metrics.k8s.io", "33"), &["kind"]),
         untyped(local_api_service("34"), &["apiVersion", "kind"]),
     ]});
-    let want = vec![
-        (key("v1beta1.a.metrics.k8s.io"), true),
-        (key("v1beta1.b.metrics.k8s.io"), true),
-        (key("v1beta1.c.metrics.k8s.io"), true),
-    ];
     let p = bundle(&root, "services", &[ns_doc(), services]);
     let mut fails = Vec::new();
-    for (label, args) in [
-        ("plain", &[][..]),
-        ("skip-rejects", &["--skip-rejects"][..]),
-        ("dry-run", &["--dry-run", "--skip-rejects"][..]),
-        ("precheck", &["--precheck", "--skip-rejects"][..]),
+    for (label, args, writes) in [
+        ("plain", &[][..], true),
+        ("skip-rejects", &["--skip-rejects"][..], true),
+        ("dry-run", &["--dry-run", "--skip-rejects"][..], false),
+        ("precheck", &["--precheck", "--skip-rejects"][..], false),
     ] {
         let (code, v, err, same, created) = run(&root, &format!("services-{label}"), &p, args);
-        if code != 6 || !same || created || rejects(&v) != want {
+        if code != 0 || !same || created != writes || !rejects(&v).is_empty() {
             fails.push(format!(
-                "services {label}: three mandatory rejects (6): {code} {v} {err}"
+                "services {label}: the three remote ones imported (0): {code} {v} {err}"
             ));
+        }
+        if writes && v["resources"]["apiservices.apiregistration.k8s.io"] != 3 {
+            fails.push(format!("services {label}: three imported: {v}"));
         }
         let local_skipped = v["skipped_keys"]
             .as_array()

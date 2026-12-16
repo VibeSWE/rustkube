@@ -597,6 +597,12 @@ pub enum SandboxState {
     Ready = 1,
     /// Stopped (all containers exited).
     NotReady = 2,
+    /// F-340: the sandbox's state could not be established (a namespace
+    /// pin, its directory, its shared PID namespace or its user namespace
+    /// could not be checked: `EMFILE`, `EACCES`, …): neither adopt nor tear
+    /// it down; no container is launched into it; ask again. Sent only in
+    /// reply to [`Request::ListSandboxesV3`].
+    Unknown = 3,
 }
 
 /// Sandbox status.
@@ -825,6 +831,11 @@ pub enum Request {
     /// with [`Response::SandboxesV2`]; v1 [`Self::ListSandboxes`] stays wire-identical
     /// for mixed-version upgrades).
     ListSandboxesV2,
+    /// F-340: [`Self::ListSandboxesV2`] in which a sandbox whose state could
+    /// not be established is listed [`SandboxState::Unknown`] instead of
+    /// failing the whole list (answered with [`Response::SandboxesV2`]).
+    /// Sent only to an rt advertising [`CAP_SANDBOX_UNKNOWN`].
+    ListSandboxesV3,
     /// Extended snapshot carrying per-sandbox `user_ns` metadata (answered with
     /// [`Response::SnapshotChunkV2`] + [`Response::SnapshotEnd`]; v1
     /// [`Self::Snapshot`] stays wire-identical for mixed-version upgrades).
@@ -962,10 +973,11 @@ pub enum Response {
 }
 
 // [`Response::Capabilities`] bit table: mask values (single-bit powers of
-// two, one per feature, never reused); the next free one is 8.
+// two, one per feature, never reused); the next free one is 16.
 //   1 = CAP_APPARMOR_LOCALHOST (F-303)
 //   2 = CAP_DEVICE_CGROUP (F-301)
 //   4 = CAP_DEVICE_MAPPINGS (F-300)
+//   8 = CAP_SANDBOX_UNKNOWN (F-340)
 // A client treats an unknown bit as absent and an rt that predates the
 // request (connection dropped) as having none of them.
 
@@ -992,11 +1004,17 @@ pub const CAP_DEVICE_CGROUP: u64 = 2;
 /// container allocated devices is never created without them.
 pub const CAP_DEVICE_MAPPINGS: u64 = 4;
 
+/// [`Response::Capabilities`] bit: this rt answers
+/// [`Request::ListSandboxesV3`] (a per-sandbox [`SandboxState::Unknown`]
+/// instead of a failed list) (F-340).
+pub const CAP_SANDBOX_UNKNOWN: u64 = 8;
+
 /// Every assigned [`Response::Capabilities`] mask (add new ones here).
 const CAP_MASKS: &[u64] = &[
     CAP_APPARMOR_LOCALHOST,
     CAP_DEVICE_CGROUP,
     CAP_DEVICE_MAPPINGS,
+    CAP_SANDBOX_UNKNOWN,
 ];
 const _: () = {
     let mut i = 0;
@@ -1979,6 +1997,7 @@ fn enc_request(w: &mut Writer<'_>, r: &Request) {
             enc_pod(w, pod_uid);
         }
         Request::Capabilities => w.u8(27),
+        Request::ListSandboxesV3 => w.u8(28),
     }
 }
 
@@ -2689,6 +2708,7 @@ fn dec_sandbox_status_v1(r: &mut Reader<'_>) -> Result<SandboxStatus, DecodeErro
     let state = match r.u8()? {
         1 => SandboxState::Ready,
         2 => SandboxState::NotReady,
+        3 => SandboxState::Unknown,
         _ => return Err(DecodeError("sandbox state")),
     };
     Ok(SandboxStatus {
@@ -2850,6 +2870,7 @@ fn dec_request(r: &mut Reader<'_>) -> Result<Request, DecodeError> {
         },
         26 => Request::SandboxStatus(dec_pod(r)?),
         27 => Request::Capabilities,
+        28 => Request::ListSandboxesV3,
         _ => return Err(DecodeError("request op")),
     })
 }
@@ -3104,6 +3125,7 @@ pub(crate) mod strategies {
             Just(Request::ListSandboxes),
             Just(Request::ListSandboxesV2),
             pod().prop_map(Request::SandboxStatus),
+            Just(Request::ListSandboxesV3),
             Just(Request::Snapshot),
             Just(Request::SnapshotV2),
             Just(Request::Reexec),
@@ -3400,6 +3422,22 @@ mod tests {
     use super::strategies::*;
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn sandbox_request_tags_extend_the_unified_runtime() {
+        let uid = PodUid::new("one").unwrap();
+        for (tag, req) in [
+            (26, Request::SandboxStatus(uid)),
+            (27, Request::Capabilities),
+            (28, Request::ListSandboxesV3),
+        ] {
+            let frame = Frame::Request { req_id: 17, req };
+            let mut buf = Vec::new();
+            assert!(encode_frame(&mut buf, &frame));
+            assert_eq!(buf.get(HEADER_LEN), Some(&tag));
+            assert_eq!(decode_frame(&buf).unwrap(), frame);
+        }
+    }
 
     fn rt(frame: &Frame) -> Frame {
         let mut buf = Vec::new();

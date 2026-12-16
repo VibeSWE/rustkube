@@ -42,8 +42,8 @@ use crate::error::{ApiError, ApiResult};
 use crate::kind::ApiKind;
 use crate::patch::{self, PatchKind};
 use crate::pipeline::{
-    ApiPipeline, Clock, DeleteOutcome, ListParams, PatchRetry, UpdateMode, WriteOpts,
-    check_cluster_scope_def, qr, rv_string, scope_ns, scope_ns_def,
+    ApiPipeline, ClientOptions, Clock, DeleteOutcome, ListParams, PatchRetry, UpdateMode,
+    WriteOpts, check_cluster_scope_def, qr, rv_string, scope_ns, scope_ns_def,
     unconditional_update_invalid_def, validate_delete_options, validate_list_params,
 };
 use crate::registry::{self, ResourceDef, ResourceId};
@@ -1272,7 +1272,8 @@ pub(crate) fn delete_options(
             o.orphan_dependents = Some(od);
         }
         if q.dry_run() {
-            o.dry_run = vec!["All".to_owned()];
+            // Every repeated `dryRun=All` stays in the decoded list.
+            o.dry_run = vec!["All".to_owned(); usize::from(q.dry_run_count().max(1))];
         }
         if !q.uid.is_empty() || !q.resource_version.is_empty() {
             o.preconditions = Some(Box::new(Preconditions {
@@ -2570,6 +2571,7 @@ impl Call<'_, '_> {
             tracking: Tracking::Update(&self.manager),
             patch: self.verb == Verb::Patch,
             exact: false,
+            options: ClientOptions::write(&self.info.query),
         }
     }
 }
@@ -2824,48 +2826,23 @@ where
             &mut scratch,
         ) {
             Ok((info, query_err)) => {
-                if let Some(st) = &self.crds {
-                    // Two atomic loads on the hot path; the (boxed) reload
-                    // only runs until the first load succeeded or after a
-                    // failed reconcile — and a `dryRun` or failing request
-                    // only loads (it never runs the writing controllers).
-                    if st.needs_reconcile() {
-                        let dry_run = query_err.is_some() || request_dry_run(&info, req);
-                        Box::pin(self.ensure_crds_loaded_slow(dry_run)).await;
+                // `filters/request_deadline.go:69-79`: a malformed
+                // `timeout` stops the request before dispatch.
+                match crate::request_deadline::Bound::of(&info)
+                    .and_then(|b| b.start(info.query.timeout))
+                {
+                    Err(e) => Err(e),
+                    Ok(bound) => {
+                        self.serve_routed(
+                            &info,
+                            query_err,
+                            raw_method,
+                            req,
+                            (pre_auth, unchecked_pre_auth),
+                            bound,
+                        )
+                        .await
                     }
-                }
-                // A write admitted by the built-in chain may warn too
-                // (`PodSecurity` `warn`), even when `enforce` denies, so it
-                // also gets a warning sink.
-                let writes = !matches!(req.method, Method::Get | Method::Head);
-                if self.hooks.active() || (writes && self.cfg.admission.is_some()) {
-                    let (r, warnings) = Box::pin(crate::webhook::collect_warnings(self.dispatch(
-                        &info,
-                        query_err,
-                        raw_method,
-                        req,
-                        pre_auth,
-                        unchecked_pre_auth,
-                    )))
-                    .await;
-                    match r {
-                        Ok(reply) => with_warnings(Ok(reply), warnings),
-                        Err(e) => {
-                            let mut resp = error_response_for(req.accept, req.target, &e);
-                            resp.warnings.extend(warnings);
-                            Ok(RestReply::Response(resp))
-                        }
-                    }
-                } else {
-                    self.dispatch(
-                        &info,
-                        query_err,
-                        raw_method,
-                        req,
-                        pre_auth,
-                        unchecked_pre_auth,
-                    )
-                    .await
                 }
             }
             Err(e) => Err(ApiError::wire(&e)),
@@ -2882,6 +2859,75 @@ where
             }
         }
         reply
+    }
+
+    /// A parsed request, served under its request deadline (`bound`,
+    /// [`crate::request_deadline`]).
+    async fn serve_routed(
+        &self,
+        info: &RequestInfo<'_>,
+        query_err: Option<WireError>,
+        raw_method: &str,
+        req: &RestRequest<'_>,
+        authorization: (Option<&PreAuthToken>, bool),
+        bound: crate::request_deadline::Started,
+    ) -> ApiResult<RestReply> {
+        // A write admitted by the built-in chain may warn too
+        // (`PodSecurity` `warn`), even when `enforce` denies, so it
+        // also gets a warning sink.
+        let writes = !matches!(req.method, Method::Get | Method::Head);
+        if self.hooks.active() || (writes && self.cfg.admission.is_some()) {
+            let routed = bound
+                .run(|| self.dispatch_refreshed(info, query_err, raw_method, req, authorization));
+            let (r, warnings) = Box::pin(crate::webhook::collect_warnings(routed)).await;
+            match r {
+                Ok(reply) => with_warnings(Ok(reply), warnings),
+                Err(e) => {
+                    let mut resp = error_response_for(req.accept, req.target, &e);
+                    resp.warnings.extend(warnings);
+                    Ok(RestReply::Response(resp))
+                }
+            }
+        } else {
+            // Inline, as before the deadline: a warm read boxes no
+            // dispatch future (`tests/alloc.rs`).
+            bound
+                .run(|| self.dispatch_refreshed(info, query_err, raw_method, req, authorization))
+                .await
+        }
+    }
+
+    /// [`Self::dispatch`] after following persisted CRD changes when the
+    /// state is cold or has pending work, under the request deadline: the
+    /// refresh runs on the pipeline's own task ([`Self::crd_refresh`]), so
+    /// a request timing out while it waits never cancels it.
+    async fn dispatch_refreshed(
+        &self,
+        info: &RequestInfo<'_>,
+        query_err: Option<WireError>,
+        raw_method: &str,
+        req: &RestRequest<'_>,
+        authorization: (Option<&PreAuthToken>, bool),
+    ) -> ApiResult<RestReply> {
+        if let Some(st) = &self.crds {
+            // Three atomic loads on the hot path; the (boxed) reload
+            // only runs until the first load succeeded or while work is
+            // pending — and a `dryRun` or failing request only loads (it
+            // never runs the writing controllers).
+            if st.needs_reconcile() {
+                let dry_run = query_err.is_some() || request_dry_run(info, req);
+                Box::pin(self.ensure_crds_loaded_slow(dry_run)).await;
+            }
+        }
+        self.dispatch(
+            info,
+            query_err,
+            raw_method,
+            req,
+            authorization.0,
+            authorization.1,
+        )
+        .await
     }
 
     /// The served catalog exactly as a discovery request answered now would
@@ -3495,7 +3541,10 @@ where
     /// A failed reconcile is recorded ([`Self::crd_reconcile_error`]) and
     /// retried by the next request; the CRD write itself already committed.
     async fn after_crd_write(&self, out: ApiResult<RestReply>) -> ApiResult<RestReply> {
-        let _recorded = self.reconcile_crds().await;
+        // On the pipeline's own task: a request timing out meanwhile never
+        // cancels it ([`Self::crd_refresh`]).
+        self.request_crd_reconcile();
+        let _recorded = self.crd_refresh(false).await;
         // CRD group-versions get (or lose) their automanaged APIService.
         self.kick_aggregation();
         out
@@ -4369,7 +4418,8 @@ where
         let n = negotiate(c.req.accept, EndpointKind::Other)?;
         Self::validate_table_opts(c, n)?;
         let opts = delete_options(c.req, c.q())?;
-        let w = WriteOpts::new(c.req.identity, !opts.dry_run.is_empty());
+        let mut w = WriteOpts::new(c.req.identity, !opts.dry_run.is_empty());
+        w.options = ClientOptions::Delete(&opts);
         match self
             .delete_with_erased(ops, ns, c.name(), &opts, &w, true)
             .await?
@@ -4377,7 +4427,9 @@ where
             DeleteOutcome::Deleted(o) if !ops.def.return_deleted => {
                 status_reply(n, c.pretty(n), 200, &deleted_status_erased(ops.def, &*o))
             }
-            DeleteOutcome::Deleted(o) => self.object_reply_erased(ops, c, n, 200, &*o, Vec::new()),
+            DeleteOutcome::Deleted(o) | DeleteOutcome::Unfilled(o) => {
+                self.object_reply_erased(ops, c, n, 200, &*o, Vec::new())
+            }
             DeleteOutcome::Pending(o) => {
                 let code = if opts.orphan_dependents == Some(false) {
                     202
@@ -4400,7 +4452,8 @@ where
         let list = list_params(c.q());
         validate_list_params(&list)?;
         let opts = delete_options(c.req, c.q())?;
-        let w = WriteOpts::new(c.req.identity, !opts.dry_run.is_empty());
+        let mut w = WriteOpts::new(c.req.identity, !opts.dry_run.is_empty());
+        w.options = ClientOptions::DeleteCollection(&opts);
         let (meta, mut items) = self
             .delete_collection_erased(ops, ns, &list, &opts, &w)
             .await?;

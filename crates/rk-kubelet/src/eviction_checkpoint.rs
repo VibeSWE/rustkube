@@ -39,7 +39,7 @@ pub struct EvictionCheckpoint {
     entries: Mutex<BTreeMap<String, EvictionRequest>>,
 }
 
-fn escape_field(s: &str) -> String {
+pub(crate) fn escape_field(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
@@ -53,7 +53,7 @@ fn escape_field(s: &str) -> String {
     out
 }
 
-fn unescape_field(s: &str) -> Option<String> {
+pub(crate) fn unescape_field(s: &str) -> Option<String> {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
     while let Some(ch) = chars.next() {

@@ -918,11 +918,11 @@ pub(crate) async fn drain<E: KubeletEnv>(
         for (uid, _) in bucket {
             let cleaned = async {
                 let Some(generation) = generation else {
-                    sh.registry.wait_cleaned_up(uid).await;
+                    sh.registry.wait_resources_reclaimed(uid).await;
                     return true;
                 };
                 tokio::select! {
-                    () = sh.registry.wait_cleaned_up(uid) => true,
+                    () = sh.registry.wait_resources_reclaimed(uid) => true,
                     () = sh.node_shutdown.rejoined_since(generation) => false,
                 }
             };
