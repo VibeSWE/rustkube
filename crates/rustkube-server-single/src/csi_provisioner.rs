@@ -3343,6 +3343,62 @@ mod tests {
         );
     }
 
+    /// [PR52-A2-08-R4-01] In a stage-disabled driver configuration, repeating
+    /// `NodePublishVolume` at an already-writable target with `readonly=true`
+    /// fails in symlink mode and must NOT overwrite the persisted writable
+    /// publication record: cloning must remain deferred until unpublish.
+    #[tokio::test(start_paused = true)]
+    async fn portable_clone_conflicting_ro_retry_keeps_writer_deferred() {
+        use rk_csi_node::csi::{NodePublishVolumeRequest, NodeUnpublishVolumeRequest};
+        use std::io::Write;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut c = Box::pin(PortableClone::new(&tmp)).await;
+        std::fs::create_dir_all(tmp.path().join("kubelet/csi")).expect("target root");
+        let mount = tmp.path().join("kubelet/csi/pod");
+        let target_path = mount.to_string_lossy().into_owned();
+        c.p.driver
+            .node_publish_volume(&NodePublishVolumeRequest {
+                volume_id: c.source.id.clone(),
+                target_path: target_path.clone(),
+                volume_capability: Some(volume_capability(&c.target, &c.class)),
+                ..NodePublishVolumeRequest::default()
+            })
+            .expect("publish read-write");
+        let mut writer = std::fs::File::create(mount.join("data")).expect("open");
+        writer.write_all(b"first").expect("partial update");
+
+        // Conflicting read-only retry on the same writable target is refused
+        // in symlink mode and must leave the writable record intact.
+        let err =
+            c.p.driver
+                .node_publish_volume(&NodePublishVolumeRequest {
+                    volume_id: c.source.id.clone(),
+                    target_path: target_path.clone(),
+                    readonly: true,
+                    volume_capability: Some(volume_capability(&c.target, &c.class)),
+                    ..NodePublishVolumeRequest::default()
+                })
+                .expect_err("symlink mode must refuse readonly=true");
+        assert_eq!(err.code(), rk_csi_node::Code::FailedPrecondition);
+
+        c.reconcile().await;
+        c.assert_pending().await;
+        writer.write_all(b" second").expect("complete update");
+        drop(writer);
+        c.p.driver
+            .node_unpublish_volume(&NodeUnpublishVolumeRequest {
+                volume_id: c.source.id.clone(),
+                target_path,
+            })
+            .expect("unpublish");
+        let cloned = c.retry().await;
+        assert_eq!(
+            std::fs::read(cloned.join("data")).expect("read"),
+            b"first second"
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn portable_clone_rejects_socket_and_rolls_back() {
         let tmp = tempfile::tempdir().expect("tempdir");

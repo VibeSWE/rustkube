@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::btrfs::{BTRFS_SUPER_MAGIC, Btrfs, QgroupUsage};
 use crate::error;
+use crate::stamp::{XATTR_PV_UID, XATTR_VOLUME, XATTR_VOLUME_LEGACY};
 
 /// Which backend a driver instance runs on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -299,6 +300,27 @@ fn link_or_record_hardlink(
     Ok(false)
 }
 
+/// Finishes a completed directory frame in postorder: copies workload `user.*`
+/// xattrs, applies mode/owner/timestamps, verifies root attributes on the
+/// cloned volume root, and `fsync`s the directory fd.
+fn finish_dir_frame(done: Frame, is_root: bool) -> Result<(), Status> {
+    let Some(d) = done.dst else {
+        return Ok(());
+    };
+    if let Some(st) = done.attrs {
+        let sfd = done.dir.fd().map_err(|e| error::io("dirfd", &e.into()))?;
+        copy_user_xattrs_fd(sfd, d.as_fd(), is_root)?;
+        copy_attrs_fd(&d, &st)?;
+        // PR52-A2-09-R2-01: verify cloned root permissions and ownership
+        // before syncing so an inaccessible clone never becomes Ready.
+        if is_root {
+            verify_root_attrs(&d, &st)?;
+        }
+    }
+    // Postorder includes the staged root.
+    rfs::fsync(&d).map_err(|e| error::io("fsync clone directory", &e.into()))
+}
+
 /// Walks `src` (and, with `dst`, clones it). Every entry is reached with
 /// `*at` syscalls relative to its already-verified parent directory fd and
 /// opened with `O_NOFOLLOW`: a directory swapped for a symlink (or moved)
@@ -331,19 +353,7 @@ fn walk(
         };
         let Some(entry) = top.dir.read() else {
             if let Some(done) = stack.pop() {
-                if let Some(d) = done.dst {
-                    if let Some(st) = done.attrs {
-                        copy_attrs_fd(&d, &st)?;
-                        // PR52-A2-09-R2-01: verify cloned root permissions and
-                        // ownership before syncing so an inaccessible clone
-                        // never becomes Ready.
-                        if stack.is_empty() {
-                            verify_root_attrs(&d, &st)?;
-                        }
-                    }
-                    // Postorder includes the staged root.
-                    rfs::fsync(&d).map_err(|e| error::io("fsync clone directory", &e.into()))?;
-                }
+                finish_dir_frame(done, stack.is_empty())?;
             }
             continue;
         };
@@ -390,7 +400,13 @@ fn walk(
                 stack.push(Frame::open(child, dchild, plen, Some(st))?);
             }
             rfs::FileType::Symlink => {
-                if let Some(d) = ddir {
+                if let (Some(root), Some(d)) = (dst, ddir) {
+                    // PR52-A2-09-R4-01: preserve hard-linked symlink inodes
+                    // using no-follow `linkat` (`AtFlags::empty()`).
+                    let parent = path.get(1..top.plen).unwrap_or(b".");
+                    if link_or_record_hardlink(&mut links, root, d, parent, name, &st)? {
+                        continue;
+                    }
                     clone_symlink(sdir, d, name, &st)?;
                 }
             }
@@ -486,6 +502,7 @@ fn clone_file_at(
         Mode::from_raw_mode(0o600),
     )
     .map_err(|e| error::io("create clone", &e.into()))?;
+    let mut src = File::from(src);
     let mut dst = File::from(dst);
     let len = size_of_stat(&fst);
     stats.files += 1;
@@ -509,13 +526,127 @@ fn clone_file_at(
                     ),
                 ));
             } else {
-                io::copy(&mut File::from(src), &mut dst).map_err(|e| error::io("copy", &e))?;
+                io::copy(&mut src, &mut dst).map_err(|e| error::io("copy", &e))?;
                 stats.copied += 1;
             }
         }
     }
+    copy_user_xattrs_fd(src.as_fd(), dst.as_fd(), false)?;
     copy_attrs_fd(&dst, &fst)?;
     dst.sync_all().map_err(|e| error::io("fsync clone", &e))
+}
+
+/// Lists NUL-delimited xattr names on `src`, returning `Ok(None)` when the
+/// inode has none or the source filesystem does not support xattrs.
+fn list_xattr_names(src: BorrowedFd<'_>) -> Result<Option<Vec<u8>>, Status> {
+    let mut len = match rfs::flistxattr_query(src) {
+        Ok(0) | Err(rfs_errno::OPNOTSUPP | rfs_errno::NOSYS) => return Ok(None),
+        Ok(n) => n,
+        Err(e) => return Err(error::io("flistxattr clone source", &e.into())),
+    };
+    for _ in 0..4 {
+        let mut buf = vec![0u8; len];
+        match rfs::flistxattr(src, &mut buf) {
+            Ok(0) | Err(rfs_errno::OPNOTSUPP | rfs_errno::NOSYS) => return Ok(None),
+            Ok(n) => {
+                buf.truncate(n);
+                return Ok(Some(buf));
+            }
+            Err(rfs_errno::RANGE) => {
+                len = match rfs::flistxattr_query(src) {
+                    Ok(0) | Err(rfs_errno::OPNOTSUPP | rfs_errno::NOSYS) => return Ok(None),
+                    Ok(n) => n,
+                    Err(e) => return Err(error::io("flistxattr clone source", &e.into())),
+                };
+            }
+            Err(e) => return Err(error::io("flistxattr clone source", &e.into())),
+        }
+    }
+    Err(changed_during_walk("source tree"))
+}
+
+/// Reads a single extended attribute `name` from `src`.
+fn read_xattr_value(src: BorrowedFd<'_>, name: &CStr) -> Result<Vec<u8>, Status> {
+    let mut len = match rfs::fgetxattr_query(src, name) {
+        Ok(0) => return Ok(Vec::new()),
+        Ok(n) => n,
+        Err(rfs_errno::NODATA) => return Err(changed_during_walk("source tree")),
+        Err(e) => return Err(error::io("fgetxattr clone source", &e.into())),
+    };
+    for _ in 0..4 {
+        let mut buf = vec![0u8; len];
+        match rfs::fgetxattr(src, name, &mut buf) {
+            Ok(n) => {
+                buf.truncate(n);
+                return Ok(buf);
+            }
+            Err(rfs_errno::RANGE) => {
+                len = match rfs::fgetxattr_query(src, name) {
+                    Ok(0) => return Ok(Vec::new()),
+                    Ok(n) => n,
+                    Err(rfs_errno::NODATA) => return Err(changed_during_walk("source tree")),
+                    Err(e) => return Err(error::io("fgetxattr clone source", &e.into())),
+                };
+            }
+            Err(rfs_errno::NODATA) => return Err(changed_during_walk("source tree")),
+            Err(e) => return Err(error::io("fgetxattr clone source", &e.into())),
+        }
+    }
+    Err(changed_during_walk("source tree"))
+}
+
+/// Preserves workload `user.*` extended attributes from `src` to `dst` before
+/// `copy_attrs_fd` and `fsync` (PR52-A2-09-R4-02).
+///
+/// On the cloned volume root (`is_root == true`), the driver's own
+/// `user.rustkube.*` identity stamps are skipped so the destination keeps its
+/// own provisioning stamp. If `src` carries workload `user.*` attributes that
+/// cannot be set on `dst`, cloning fails with `FAILED_PRECONDITION` so the
+/// provisioner rolls back instead of silently dropping application data.
+fn copy_user_xattrs_fd(
+    src: BorrowedFd<'_>,
+    dst: BorrowedFd<'_>,
+    is_root: bool,
+) -> Result<(), Status> {
+    let Some(names) = list_xattr_names(src)? else {
+        return Ok(());
+    };
+    for raw_name in names.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        if !raw_name.starts_with(b"user.") {
+            continue;
+        }
+        if is_root
+            && (raw_name == XATTR_VOLUME.as_bytes()
+                || raw_name == XATTR_VOLUME_LEGACY.as_bytes()
+                || raw_name == XATTR_PV_UID.as_bytes())
+        {
+            continue;
+        }
+        let Ok(cname) = CString::new(raw_name) else {
+            return Err(error::status(
+                Code::FailedPrecondition,
+                "invalid extended attribute name on clone source",
+            ));
+        };
+        let val = read_xattr_value(src, cname.as_c_str())?;
+        rfs::fsetxattr(dst, cname.as_c_str(), &val, rfs::XattrFlags::empty()).map_err(
+            |e| match e {
+                rfs_errno::OPNOTSUPP
+                | rfs_errno::NOSYS
+                | rfs_errno::PERM
+                | rfs_errno::ACCESS
+                | rfs_errno::NOSPC => error::status(
+                    Code::FailedPrecondition,
+                    format!(
+                        "cannot preserve extended attribute {} on clone destination: {e}",
+                        cname.to_string_lossy()
+                    ),
+                ),
+                other => error::io("fsetxattr clone destination", &other.into()),
+            },
+        )?;
+    }
+    Ok(())
 }
 
 fn copy_attrs_fd(fd: impl AsFd, st: &rfs::Stat) -> Result<(), Status> {

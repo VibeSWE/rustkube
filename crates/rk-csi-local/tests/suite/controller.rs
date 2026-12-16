@@ -1431,6 +1431,22 @@ fn portable_clone_preserves_fifo_and_cross_directory_hard_links() {
     mkfifoat(CWD, &fifo, Mode::RUSR).unwrap();
     std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(0o622)).unwrap();
     std::fs::hard_link(&fifo, stage.join("dir/pipe2")).unwrap();
+    // PR52-A2-09-R4-01: hard-linked symbolic links (no-follow linkat) must
+    // preserve shared symlink inode, nlink == 2, and unchanged link target.
+    std::os::unix::fs::symlink("data", stage.join("s")).unwrap();
+    rk_mount::rustix::fs::linkat(
+        CWD,
+        stage.join("s"),
+        CWD,
+        stage.join("dir/s2"),
+        rk_mount::rustix::fs::AtFlags::empty(),
+    )
+    .unwrap();
+    assert_eq!(
+        stage.join("s").symlink_metadata().unwrap().ino(),
+        stage.join("dir/s2").symlink_metadata().unwrap().ino(),
+        "fixture source symlinks must share one inode"
+    );
     // PR52-A2-09-R2-01: explicit source root mode 0770 (distinct from default
     // umask 022) must be preserved on the cloned volume root.
     std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o770)).unwrap();
@@ -1468,10 +1484,125 @@ fn portable_clone_preserves_fifo_and_cross_directory_hard_links() {
         "hard-linked FIFO aliases must share one inode in the clone"
     );
     assert_eq!(pipe.nlink(), 2);
+    let sym = dst.join("s").symlink_metadata().unwrap();
+    let sym2 = dst.join("dir/s2").symlink_metadata().unwrap();
+    assert!(sym.file_type().is_symlink());
+    assert!(sym2.file_type().is_symlink());
+    assert_eq!(
+        sym.ino(),
+        sym2.ino(),
+        "hard-linked symlink aliases must share one inode in the clone"
+    );
+    assert_eq!(sym.nlink(), 2);
+    assert_eq!(
+        std::fs::read_link(dst.join("s")).unwrap(),
+        Path::new("data")
+    );
+    assert_eq!(
+        std::fs::read_link(dst.join("dir/s2")).unwrap(),
+        Path::new("data")
+    );
     for path in ["data", "dir", "pipe"] {
         assert_eq!(
             src.join(path).metadata().unwrap().modified().unwrap(),
             dst.join(path).metadata().unwrap().modified().unwrap()
         );
     }
+}
+
+/// [PR52-A2-09-R4-02] Portable clones must preserve application `user.*`
+/// extended attributes on regular files (both non-empty byte-copy/reflink and
+/// empty reflink fast path) and directories (including the cloned root) while
+/// keeping the driver's own `user.rustkube.*` root stamps destination-specific.
+#[test]
+fn portable_clone_preserves_user_xattrs_and_isolates_root_stamp() {
+    use rk_mount::rustix::fs::{self as rfs, Mode, OFlags, XattrFlags};
+    use rk_mount::rustix::io::Errno;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let d = portable(tmp.path());
+    create(&d, "src", MIB);
+    let src = d.volume("src").unwrap().path;
+    let probe = src.join("data");
+    std::fs::write(&probe, b"payload").unwrap();
+    match rfs::setxattr(&probe, "user.app.revision", b"42", XattrFlags::empty()) {
+        Ok(()) => {}
+        Err(Errno::OPNOTSUPP | Errno::NOSYS) => {
+            // Filesystem backing tempdir lacks user xattrs; verify xattr-free
+            // cloning still succeeds cleanly.
+            let mut req = create_req("dst", MIB);
+            req.volume_content_source = Some(VolumeContentSource::volume("src"));
+            d.create_volume(&req).unwrap();
+            assert_eq!(
+                std::fs::read(d.volume("dst").unwrap().path.join("data")).unwrap(),
+                b"payload"
+            );
+            return;
+        }
+        Err(e) => panic!("unexpected setxattr failure on source: {e}"),
+    }
+    let mut check_buf = [0u8; 16];
+    let n = rfs::getxattr(&probe, "user.app.revision", &mut check_buf).unwrap();
+    assert_eq!(check_buf.get(..n), Some(b"42".as_slice()));
+
+    // Empty file exercises the `len == 0` reflinked branch; subdir and root
+    // exercise directory xattr preservation + root stamp isolation.
+    let empty_file = src.join("empty");
+    std::fs::write(&empty_file, b"").unwrap();
+    rfs::setxattr(&empty_file, "user.app.empty", b"", XattrFlags::empty()).unwrap();
+    let plain_file = src.join("plain");
+    std::fs::write(&plain_file, b"no-xattr").unwrap();
+    let sub = src.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    rfs::setxattr(&sub, "user.app.dir", b"child-dir", XattrFlags::empty()).unwrap();
+    rfs::setxattr(&src, "user.app.root", b"keep-root", XattrFlags::empty()).unwrap();
+
+    let mut req = create_req("dst", MIB);
+    req.volume_content_source = Some(VolumeContentSource::volume("src"));
+    d.create_volume(&req).unwrap();
+    let dst = d.volume("dst").unwrap().path;
+
+    let read_xattr = |p: &Path, name: &str| -> Vec<u8> {
+        let fd = rfs::openat(
+            rfs::CWD,
+            p,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let mut buf = [0u8; 64];
+        let n = rfs::fgetxattr(&fd, name, &mut buf).unwrap();
+        buf.get(..n).unwrap().to_vec()
+    };
+
+    assert_eq!(
+        read_xattr(&dst.join("data"), "user.app.revision"),
+        b"42",
+        "non-empty file user.app.revision xattr must be preserved"
+    );
+    assert_eq!(
+        read_xattr(&dst.join("empty"), "user.app.empty"),
+        b"",
+        "empty (reflinked) file user.app.empty xattr must be preserved"
+    );
+    assert_eq!(
+        read_xattr(&dst.join("sub"), "user.app.dir"),
+        b"child-dir",
+        "child directory user.app.dir xattr must be preserved"
+    );
+    assert_eq!(
+        read_xattr(&dst, "user.app.root"),
+        b"keep-root",
+        "cloned root workload xattr must be preserved"
+    );
+    assert_eq!(
+        read_xattr(&dst, "user.rustkube.csi-volume"),
+        b"dst",
+        "driver root identity stamp must remain destination-specific"
+    );
+    assert_eq!(
+        std::fs::read(dst.join("plain")).unwrap(),
+        b"no-xattr",
+        "xattr-free sibling file must still clone cleanly"
+    );
 }
