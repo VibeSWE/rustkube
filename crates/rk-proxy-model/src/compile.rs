@@ -1567,4 +1567,95 @@ mod for_nodes_tests {
             vec![IpAddr::from([10, 0, 0, 1]), IpAddr::from([10, 0, 0, 2])]
         );
     }
+
+    #[test]
+    fn empty_for_nodes_disables_node_hint_routing() {
+        let mut svc = Service::default();
+        svc.metadata.namespace = "ns".to_owned();
+        svc.metadata.name = "web".to_owned();
+        svc.spec.cluster_ip = "10.96.0.11".to_owned();
+        svc.spec.cluster_ips = vec!["10.96.0.11".to_owned()];
+        svc.spec.ports = vec![ServicePort {
+            name: "http".to_owned(),
+            protocol: "TCP".to_owned(),
+            port: 80,
+            ..ServicePort::default()
+        }];
+
+        let ep_with_node_hint = Endpoint {
+            addresses: Some(vec!["10.0.0.1".to_owned()]),
+            conditions: EndpointConditions {
+                ready: Some(true),
+                serving: Some(true),
+                terminating: Some(false),
+            },
+            node_name: Some("node-a".to_owned()),
+            zone: Some("zone-1".to_owned()),
+            hints: Some(Box::new(EndpointHints {
+                for_nodes: vec![ForNode {
+                    name: "node-a".to_owned(),
+                }],
+                for_zones: vec![ForZone {
+                    name: "zone-1".to_owned(),
+                }],
+            })),
+            ..Endpoint::default()
+        };
+        let ep_zone_only_hint = Endpoint {
+            addresses: Some(vec!["10.0.0.2".to_owned()]),
+            conditions: EndpointConditions {
+                ready: Some(true),
+                serving: Some(true),
+                terminating: Some(false),
+            },
+            node_name: Some("node-b".to_owned()),
+            zone: Some("zone-1".to_owned()),
+            hints: Some(Box::new(EndpointHints {
+                for_nodes: Vec::new(),
+                for_zones: vec![ForZone {
+                    name: "zone-1".to_owned(),
+                }],
+            })),
+            ..Endpoint::default()
+        };
+
+        let mut slice = EndpointSlice::default();
+        slice.metadata.namespace = "ns".to_owned();
+        slice.metadata.name = "web-mixed".to_owned();
+        slice.metadata.labels = Some(BTreeMap::from([(
+            "kubernetes.io/service-name".to_owned(),
+            "web".to_owned(),
+        )]));
+        slice.address_type = "IPv4".to_owned();
+        slice.ports = Some(vec![EndpointPort {
+            name: Some("http".to_owned()),
+            protocol: Some("TCP".to_owned()),
+            port: Some(8080),
+            app_protocol: None,
+        }]);
+        slice.endpoints = Some(vec![ep_with_node_hint, ep_zone_only_hint]);
+
+        // Because the second endpoint has `Some(hints)` with empty `for_nodes`,
+        // not all primary endpoints carry node hints, so routing must fall back
+        // to `forZones` (returning both zone-1 endpoints) rather than narrowing to node-a.
+        let cfg_a = ProxyConfig {
+            node_name: "node-a".to_owned(),
+            node_zone: Some("zone-1".to_owned()),
+            ..ProxyConfig::default()
+        };
+        let st_a = ProxyState::from_snapshot_refs(&cfg_a, [&svc], [&slice]);
+        let eps_a: Vec<IpAddr> = st_a
+            .services
+            .values()
+            .next()
+            .unwrap()
+            .internal_endpoints
+            .iter()
+            .map(|e| e.ip)
+            .collect();
+        assert_eq!(
+            eps_a,
+            vec![IpAddr::from([10, 0, 0, 1]), IpAddr::from([10, 0, 0, 2])]
+        );
+    }
 }
