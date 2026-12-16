@@ -700,6 +700,7 @@ struct ParseState {
     kms_key_file: Option<PathBuf>,
     kms_socket: Option<PathBuf>,
     kms_config_file: Option<PathBuf>,
+    encryption_provider_config: Option<PathBuf>,
     kms_provider_name: Option<String>,
     kms_key_id: Option<String>,
     fake_runtime: bool,
@@ -741,6 +742,7 @@ impl ParseState {
             kms_key_file: None,
             kms_socket: None,
             kms_config_file: None,
+            encryption_provider_config: None,
             kms_provider_name: None,
             kms_key_id: None,
             fake_runtime: false,
@@ -1165,6 +1167,9 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
         "--kms-key-file" => state.kms_key_file = Some(PathBuf::from(value)),
         "--kms-socket" => state.kms_socket = Some(PathBuf::from(value)),
         "--kms-config" => state.kms_config_file = Some(PathBuf::from(value)),
+        "--encryption-provider-config" => {
+            state.encryption_provider_config = Some(PathBuf::from(value));
+        }
         "--kms-provider-name" => state.kms_provider_name = Some(value),
         "--kms-key-id" => state.kms_key_id = Some(value),
         "--bind-addr" => {
@@ -1662,13 +1667,14 @@ fn finalize_server_state(
         }
         state.cfg.ha = Some(state.ha_cfg.clone());
     }
-    // Resolve KMS encryption-at-rest flags (`--kms-key-file` / `--kms-socket` / `--kms-config`).
+    // Resolve KMS encryption-at-rest flags (`--kms-key-file` / `--kms-socket` / `--kms-config` / `--encryption-provider-config`).
     let kms_sources = usize::from(state.kms_key_file.is_some())
         + usize::from(state.kms_socket.is_some())
-        + usize::from(state.kms_config_file.is_some());
+        + usize::from(state.kms_config_file.is_some())
+        + usize::from(state.encryption_provider_config.is_some());
     if kms_sources > 1 {
         return Err(err_config(
-            "specify at most one of --kms-key-file, --kms-socket, or --kms-config",
+            "specify at most one of --kms-key-file, --kms-socket, --kms-config, or --encryption-provider-config",
         ));
     }
     if let Some(key_path) = state.kms_key_file.take() {
@@ -1711,6 +1717,13 @@ fn finalize_server_state(
             ));
         }
         state.cfg.kms = Some(parse_kms_config_file(&cfg_path)?);
+    } else if let Some(ep_path) = state.encryption_provider_config.take() {
+        if state.kms_provider_name.is_some() || state.kms_key_id.is_some() {
+            return Err(err_config(
+                "--kms-provider-name / --kms-key-id cannot be combined with --encryption-provider-config",
+            ));
+        }
+        state.cfg.kms = Some(KmsConfig::EncryptionProviderConfig { path: ep_path });
     } else if state.kms_provider_name.is_some() || state.kms_key_id.is_some() {
         return Err(err_config(
             "--kms-provider-name / --kms-key-id require --kms-key-file or --kms-socket",
