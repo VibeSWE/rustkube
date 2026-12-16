@@ -581,3 +581,218 @@ async fn deletion_without_readiness_probes_marks_unready_before_a_slow_runtime_l
     wait_removed(&h).await;
     h.kubelet.shutdown().await;
 }
+
+/// Upstream `[NodeConformance]`: "should execute readiness probe while in
+/// preStop, but not liveness" — on liveness failure restart, only liveness
+/// and startup probes for that exact container ID stop before `preStop`;
+/// readiness keeps probing and updating pod status during `preStop`, then
+/// stops and flips `ready = false` once `stop_container` confirms exit.
+#[tokio::test(start_paused = true)]
+async fn liveness_failure_keeps_readiness_probing_during_pre_stop_without_liveness() {
+    let h = Harness::start().await;
+    let (healthy, live) = flags();
+    let (ready_ok, live_ok) = (Arc::clone(&healthy), Arc::clone(&live));
+    h.rt.script(
+        "app",
+        ContainerScript::default().with_exec(move |argv| {
+            let ok = |b: &AtomicBool| i32::from(!b.load(Ordering::SeqCst));
+            match argv.first().map(String::as_str) {
+                Some("/bin/ready") => (Duration::ZERO, ok(&ready_ok), String::new()),
+                Some("/bin/live") => (Duration::ZERO, ok(&live_ok), String::new()),
+                _ => (Duration::from_secs(20), 0, String::new()),
+            }
+        }),
+    );
+
+    let mut c = container("app");
+    c.readiness_probe = Some(exec_probe(&["/bin/ready"], 1, 1));
+    c.liveness_probe = Some(exec_probe(&["/bin/live"], 1, 1));
+    c.lifecycle = Some(Box::new(v1::Lifecycle {
+        pre_stop: Some(Box::new(v1::LifecycleHandler {
+            exec: exec_handler(&["/bin/drain"]),
+            ..v1::LifecycleHandler::default()
+        })),
+        ..v1::Lifecycle::default()
+    }));
+    let mut p = pod("web", vec![c]);
+    p.spec.termination_grace_period_seconds = Some(30);
+    h.create_pod(&p);
+    wait_ready(&h, "True", "initial ready").await;
+
+    // Trigger liveness failure (readiness still healthy): preStop starts.
+    live.store(false, Ordering::SeqCst);
+    wait_until("preStop running", Duration::from_secs(15), || {
+        !h.ops_matching("exec app /bin/drain").is_empty()
+    })
+    .await;
+    let live_execs_at_pre_stop = h.ops_matching("exec app /bin/live").len();
+
+    // Readiness continues probing and updating pod status while in preStop.
+    healthy.store(false, Ordering::SeqCst);
+    wait_ready(&h, "False", "unready during liveness-triggered preStop").await;
+    assert!(
+        !status_of(&h.pod("web").expect("pod"), "app")
+            .expect("app")
+            .ready
+    );
+    assert!(
+        h.ops_matching("stop app#0").is_empty(),
+        "container must still be in preStop"
+    );
+
+    healthy.store(true, Ordering::SeqCst);
+    wait_ready(&h, "True", "ready again during liveness-triggered preStop").await;
+    assert!(
+        status_of(&h.pod("web").expect("pod"), "app")
+            .expect("app")
+            .ready
+    );
+    assert!(
+        h.ops_matching("stop app#0").is_empty(),
+        "container must still be in preStop"
+    );
+    assert_eq!(
+        h.ops_matching("exec app /bin/live").len(),
+        live_execs_at_pre_stop,
+        "liveness probe must NOT fire during preStop"
+    );
+
+    // Restore liveness before restart so attempt #1 comes up healthy.
+    live.store(true, Ordering::SeqCst);
+    wait_until("attempt #0 stopped", Duration::from_secs(30), || {
+        !h.ops_matching("stop app#0").is_empty()
+    })
+    .await;
+    wait_until(
+        "restarted attempt #1 ready",
+        Duration::from_secs(30),
+        || {
+            h.pod("web")
+                .and_then(|p| status_of(&p, "app").cloned())
+                .is_some_and(|s| s.restart_count == 1 && s.ready)
+        },
+    )
+    .await;
+    h.kubelet.shutdown().await;
+}
+
+/// Container-ID-scoped `stop_liveness_and_startup_for_id` halts only the
+/// targeted attempt's liveness/startup workers while keeping its readiness
+/// worker running, and never touches another attempt of the same
+/// `(pod_uid, container_name)`.
+#[tokio::test(start_paused = true)]
+async fn stop_liveness_and_startup_for_id_is_scoped_to_exact_container_id() {
+    use rk_kubelet::fake::{FakeImages, FakeRuntime};
+    use rk_kubelet::probes::{ProbeKind, ProbeManager, ProbeState, ProbeTarget};
+    use rk_kubelet::runtime::{ContainerConfig, PodRuntime, SandboxConfig, container_id};
+
+    let healthy = Arc::new(AtomicBool::new(true));
+    let clock: rk_kubelet::clock::SharedClock = Arc::new(rk_kubelet::clock::SystemClock);
+    let rt = Arc::new(FakeRuntime::new(clock));
+    {
+        let h = Arc::clone(&healthy);
+        rt.script(
+            "app",
+            ContainerScript::default().with_exec(move |_| {
+                let code = i32::from(!h.load(Ordering::SeqCst));
+                (Duration::ZERO, code, String::new())
+            }),
+        );
+    }
+    rt.create_sandbox(&SandboxConfig {
+        pod_uid: "uid-1".to_owned(),
+        name: "p".to_owned(),
+        namespace: "ns".to_owned(),
+        ..SandboxConfig::default()
+    })
+    .await
+    .expect("sandbox");
+    let id0 = rt.start_container_out_of_band("uid-1", "p", "ns", "app", "busybox");
+    let id1 = container_id("uid-1", "app", 1);
+    rt.create_container(&ContainerConfig {
+        pod_uid: "uid-1".to_owned(),
+        pod_name: "p".to_owned(),
+        pod_namespace: "ns".to_owned(),
+        name: "app".to_owned(),
+        attempt: 1,
+        id: id1.clone(),
+        image: FakeImages::image_ref("busybox"),
+        argv: vec!["/bin/entry".to_owned()],
+        working_dir: "/".to_owned(),
+        log_path: "/fake/logs/uid-1/app-1.log".to_owned(),
+        ..ContainerConfig::default()
+    })
+    .await
+    .expect("create attempt 1");
+    rt.start_container(&id1).await.expect("start attempt 1");
+    assert_ne!(id0, id1);
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+    let m = ProbeManager::new(tx);
+    let mut c = container("app");
+    c.liveness_probe = Some(exec_probe(&["live"], 1, 1));
+    c.readiness_probe = Some(exec_probe(&["ready"], 1, 1));
+    let mk_target = |id: &str| ProbeTarget {
+        pod_uid: "uid-1".to_owned(),
+        container_id: id.to_owned(),
+        container_name: Arc::from("app"),
+        host: "127.0.0.1".to_owned(),
+        running_for: Duration::ZERO,
+        seed_started: false,
+        seed_ready: false,
+    };
+    m.start(&rt, &c, mk_target(&id0));
+    m.start(&rt, &c, mk_target(&id1));
+    wait_until("both attempts healthy", Duration::from_secs(15), || {
+        m.state(&id0, ProbeKind::Readiness) == Some(ProbeState::Success)
+            && m.state(&id1, ProbeKind::Readiness) == Some(ProbeState::Success)
+            && m.state(&id0, ProbeKind::Liveness) == Some(ProbeState::Success)
+            && m.state(&id1, ProbeKind::Liveness) == Some(ProbeState::Success)
+    })
+    .await;
+
+    m.stop_liveness_and_startup_for_id(&id0);
+    m.stop_liveness_and_startup_for_id(&id0);
+    m.stop_liveness_and_startup_for_id("nonexistent-id");
+    assert_eq!(m.running_kinds(&id0), vec![ProbeKind::Readiness]);
+    let id1_kinds = m.running_kinds(&id1);
+    assert!(
+        id1_kinds.contains(&ProbeKind::Liveness) && id1_kinds.contains(&ProbeKind::Readiness),
+        "sibling attempt must remain untouched: {id1_kinds:?}"
+    );
+    while rx.try_recv().is_ok() {}
+
+    healthy.store(false, Ordering::SeqCst);
+    wait_until(
+        "id0 unready and id1 liveness failed",
+        Duration::from_secs(15),
+        || {
+            m.state(&id0, ProbeKind::Readiness) == Some(ProbeState::Failure)
+                && m.state(&id1, ProbeKind::Liveness) == Some(ProbeState::Failure)
+        },
+    )
+    .await;
+    assert_eq!(
+        m.state(&id0, ProbeKind::Liveness),
+        Some(ProbeState::Success)
+    );
+    assert_eq!(m.unhealthy(&id0), None);
+    assert_eq!(m.unhealthy(&id1), Some(ProbeKind::Liveness));
+    let mut id0_evs = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        if ev.container_id == id0 {
+            id0_evs.push(ev);
+        }
+    }
+    assert!(
+        !id0_evs.is_empty() && id0_evs.iter().all(|e| e.kind == ProbeKind::Readiness),
+        "only readiness events should fire for id0: {id0_evs:?}"
+    );
+
+    healthy.store(true, Ordering::SeqCst);
+    wait_until("id0 readiness recovers", Duration::from_secs(15), || {
+        m.state(&id0, ProbeKind::Readiness) == Some(ProbeState::Success)
+    })
+    .await;
+    m.stop_all();
+}

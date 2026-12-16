@@ -635,7 +635,10 @@ async fn hung_pre_stop_is_cut_at_the_grace_period_and_minimum_two_seconds_apply(
         h.pod("web").is_none()
     })
     .await;
-    assert!(h.has_event("FailedPreStopHook", "PreStopHook failed"));
+    assert!(
+        !h.has_event("FailedPreStopHook", ""),
+        "hung preStop still running at kill must not emit spurious FailedPreStopHook"
+    );
     let stop = h.ops_matching("stop app#0");
     assert_eq!(
         stop.first().map(|o| o.op.as_str()),
@@ -763,5 +766,390 @@ async fn completed_pod_still_cleaning_up_frees_its_pod_slot() {
         h.kubelet.allocation().allocated(&uid).is_none()
     })
     .await;
+    h.kubelet.shutdown().await;
+}
+
+/// Upstream `[NodeConformance]`: "should terminate sidecars simultaneously if
+/// prestop doesn't exit" — with 30 s grace and two sidecars whose `preStop`
+/// hooks never exit, both share one absolute pod termination deadline, both
+/// receive `stop ... grace=2s` at `t0 + 30 s`, both are SIGKILLed together at
+/// `t0 + 32 s`, each hook runs once (`claim_hook`), and no spurious
+/// `FailedPreStopHook` is emitted.
+#[tokio::test(start_paused = true)]
+async fn sidecars_with_hung_pre_stop_terminate_simultaneously_after_grace_plus_min() {
+    let h = Harness::start().await;
+    for name in ["s1", "s2"] {
+        h.rt.script(
+            name,
+            ContainerScript::default()
+                .ignoring_sigterm()
+                .with_exec(|_| (Duration::from_secs(600), 0, String::new())),
+        );
+    }
+    let sidecar = |name: &str| {
+        with_pre_stop(
+            v1::Container {
+                restart_policy: Some("Always".to_owned()),
+                ..container(name)
+            },
+            &["/bin/hang"],
+        )
+    };
+    let mut p = pod("web", vec![container("app")]);
+    p.spec.init_containers = vec![sidecar("s1"), sidecar("s2")];
+    p.spec.termination_grace_period_seconds = Some(30);
+    h.create_pod(&p);
+    running(&h, "web").await;
+
+    h.api
+        .delete::<v1::Pod>("default", "web", None)
+        .expect("delete");
+    wait_until("deleted", Duration::from_secs(120), || {
+        h.pod("web").is_none()
+    })
+    .await;
+
+    let app_stop = h.ops_matching("stop app#0");
+    let t0 = app_stop.first().expect("app stop").at;
+    let s1_exec = h.ops_matching("exec s1 /bin/hang");
+    let s2_exec = h.ops_matching("exec s2 /bin/hang");
+    assert_eq!(s1_exec.len(), 1, "s1 preStop ran once");
+    assert_eq!(s2_exec.len(), 1, "s2 preStop ran once");
+    assert_eq!(s1_exec[0].at, t0);
+    assert_eq!(s2_exec[0].at, t0);
+
+    let s1_stop = &h.ops_matching("stop s1#0 grace=2s")[0];
+    let s2_stop = &h.ops_matching("stop s2#0 grace=2s")[0];
+    assert_eq!(s1_stop.at.duration_since(t0), Duration::from_secs(30));
+    assert_eq!(s2_stop.at.duration_since(t0), Duration::from_secs(30));
+    assert_eq!(s1_stop.at, s2_stop.at, "shared deadline for both sidecars");
+
+    let sigkills = h.ops_matching("sigkill ");
+    assert_eq!(sigkills.len(), 2, "both sidecars SIGKILLed: {sigkills:?}");
+    assert_eq!(sigkills[0].at.duration_since(t0), Duration::from_secs(32));
+    assert_eq!(sigkills[1].at.duration_since(t0), Duration::from_secs(32));
+    assert_eq!(
+        sigkills[0].at, sigkills[1].at,
+        "both sidecars SIGKILLed simultaneously"
+    );
+    assert!(
+        !h.has_event("FailedPreStopHook", ""),
+        "no spurious FailedPreStopHook for hooks still running at SIGKILL"
+    );
+    h.kubelet.shutdown().await;
+}
+
+/// Upstream `[NodeConformance]`: "when initializing an init container after a
+/// restartable init container Should begin initializing the pod,
+/// restartPolicy=Never" — failing the regular init container triggers sidecar
+/// teardown without deadlock, publishes the failed init container status while
+/// retaining `Pending` until the sidecar confirms termination, and only then
+/// publishes `phase = Failed`.
+#[tokio::test(start_paused = true)]
+async fn init_failure_after_restartable_init_never_publishes_failed_until_sidecar_terminates() {
+    let h = Harness::start().await;
+    h.rt.script(
+        "sidecar",
+        ContainerScript {
+            sigterm_exit_after: Some(Duration::from_secs(5)),
+            ..ContainerScript::default()
+        },
+    );
+    h.rt.script(
+        "init-fail",
+        ContainerScript::exits_after(Duration::from_secs(1), 1),
+    );
+    let mut p = pod("web", vec![container("app")]);
+    p.spec.restart_policy = "Never".to_owned();
+    p.spec.init_containers = vec![
+        v1::Container {
+            restart_policy: Some("Always".to_owned()),
+            ..container("sidecar")
+        },
+        container("init-fail"),
+    ];
+    h.create_pod(&p);
+
+    wait_until(
+        "pod Failed after sidecar exit",
+        Duration::from_secs(60),
+        || h.pod("web").is_some_and(|p| p.status.phase == "Failed"),
+    )
+    .await;
+
+    assert!(
+        h.ops_matching("start app").is_empty(),
+        "regular app container must never start when init container fails"
+    );
+    let history = h.api.history::<v1::Pod>("default", "web");
+    fn init_st<'a>(pod: &'a v1::Pod, name: &str) -> Option<&'a v1::ContainerStatus> {
+        pod.status
+            .init_container_statuses
+            .iter()
+            .find(|s| s.name == name)
+    }
+    assert!(
+        history.iter().any(|snap| {
+            snap.status.phase == "Pending"
+                && init_st(snap, "init-fail")
+                    .and_then(|s| s.state.terminated.as_deref())
+                    .is_some_and(|t| t.exit_code == 1)
+                && init_st(snap, "sidecar").is_some_and(|s| s.state.running.is_some())
+        }),
+        "expected intermediate Pending snapshot with failed init and still-running sidecar"
+    );
+    for snap in history.iter().filter(|snap| snap.status.phase == "Failed") {
+        let sc = init_st(snap, "sidecar").expect("sidecar status");
+        assert!(
+            sc.state.terminated.is_some() && sc.state.running.is_none(),
+            "Failed phase published while sidecar was still running: {sc:?}"
+        );
+    }
+    let final_pod = h.pod("web").expect("final pod");
+    assert_eq!(final_pod.status.phase, "Failed");
+    assert!(
+        init_st(&final_pod, "sidecar")
+            .and_then(|s| s.state.terminated.as_deref())
+            .is_some()
+    );
+    assert_eq!(
+        init_st(&final_pod, "init-fail")
+            .and_then(|s| s.state.terminated.as_deref())
+            .map(|t| t.exit_code),
+        Some(1)
+    );
+    h.kubelet.shutdown().await;
+}
+
+/// Regression for Astra 6.3 P0 deadlock trap (`no_start_gate` / restart path):
+/// after a kubelet restart when a `restartPolicy: Never` pod already has a
+/// failed regular init container and a still-running restartable init sidecar
+/// (API still `Pending`), the worker must STILL initiate teardown (using the
+/// internal computed phase), never start the regular container, keep API phase
+/// non-terminal until the sidecar stops, and then publish `Failed`.
+#[tokio::test(start_paused = true)]
+async fn restart_with_failed_init_and_running_sidecar_terminates_without_deadlock() {
+    use rk_kubelet::Kubelet;
+    use rk_kubelet::runtime::PodRuntime;
+
+    let mut h = Harness::start().await;
+    h.rt.script(
+        "sidecar",
+        ContainerScript {
+            sigterm_exit_after: Some(Duration::from_secs(4)),
+            ..ContainerScript::default()
+        },
+    );
+    let mut p = pod("web", vec![container("app")]);
+    p.spec.restart_policy = "Never".to_owned();
+    p.spec.init_containers = vec![
+        v1::Container {
+            restart_policy: Some("Always".to_owned()),
+            ..container("sidecar")
+        },
+        container("init-fail"),
+    ];
+    let uid = h.create_pod(&p).metadata.uid;
+
+    wait_until("init-fail running", Duration::from_secs(30), || {
+        h.pod("web").is_some_and(|p| {
+            p.status
+                .init_container_statuses
+                .iter()
+                .any(|s| s.name == "init-fail" && s.state.running.is_some())
+        })
+    })
+    .await;
+
+    // Shut down kubelet while both sidecar and init-fail are running, then
+    // crash init-fail while kubelet is down (API still Pending, sidecar still
+    // running in runtime).
+    h.kubelet.shutdown().await;
+    let init_id =
+        h.rt.list_containers(Some(&uid))
+            .await
+            .expect("list")
+            .into_iter()
+            .find(|c| c.name == "init-fail")
+            .expect("init-fail")
+            .id;
+    h.rt.crash(&init_id, 1);
+    assert_eq!(h.pod("web").expect("pod").status.phase, "Pending");
+
+    // Restart kubelet: `admit_and_publish` / `no_start_gate` must initiate
+    // teardown (no deadlock) and only publish Failed after sidecar exits.
+    h.kubelet = Kubelet::new(h.deps(), h.config.clone()).expect("kubelet");
+    h.kubelet.start().await.expect("restart");
+
+    wait_until(
+        "pod Failed after restart teardown",
+        Duration::from_secs(60),
+        || h.pod("web").is_some_and(|p| p.status.phase == "Failed"),
+    )
+    .await;
+    assert!(
+        h.ops_matching("start app").is_empty(),
+        "app must never start on restart after init failure"
+    );
+    for snap in h
+        .api
+        .history::<v1::Pod>("default", "web")
+        .into_iter()
+        .filter(|snap| snap.status.phase == "Failed")
+    {
+        let sc = snap
+            .status
+            .init_container_statuses
+            .iter()
+            .find(|s| s.name == "sidecar")
+            .expect("sidecar");
+        assert!(
+            sc.state.terminated.is_some() && sc.state.running.is_none(),
+            "Failed published before sidecar terminated after restart: {sc:?}"
+        );
+    }
+    h.kubelet.shutdown().await;
+}
+
+/// Bounded `Unknown` handling: if a restartable init sidecar turns
+/// `CONTAINER_UNKNOWN` (never resolving to `Exited`) when the subsequent
+/// regular init container fails under `restartPolicy: Never`, teardown stops
+/// the `Unknown` sidecar and promptly publishes `Failed` without wedging.
+#[tokio::test(start_paused = true)]
+async fn unknown_sidecar_with_failed_init_terminates_without_wedging() {
+    use rk_kubelet::runtime::PodRuntime;
+
+    let h = Harness::start().await;
+    let mut p = pod("web", vec![container("app")]);
+    p.spec.restart_policy = "Never".to_owned();
+    p.spec.init_containers = vec![
+        v1::Container {
+            restart_policy: Some("Always".to_owned()),
+            ..container("sidecar")
+        },
+        container("init-fail"),
+    ];
+    let uid = h.create_pod(&p).metadata.uid;
+
+    wait_until("init-fail running", Duration::from_secs(30), || {
+        h.pod("web").is_some_and(|p| {
+            p.status
+                .init_container_statuses
+                .iter()
+                .any(|s| s.name == "init-fail" && s.state.running.is_some())
+        })
+    })
+    .await;
+
+    let list = h.rt.list_containers(Some(&uid)).await.expect("list");
+    let sidecar_id = list
+        .iter()
+        .find(|c| c.name == "sidecar")
+        .expect("sidecar")
+        .id
+        .clone();
+    let init_id = list
+        .iter()
+        .find(|c| c.name == "init-fail")
+        .expect("init-fail")
+        .id
+        .clone();
+    h.rt.set_unknown(&sidecar_id);
+    h.rt.crash(&init_id, 1);
+
+    wait_until(
+        "pod Failed without wedging",
+        Duration::from_secs(60),
+        || h.pod("web").is_some_and(|p| p.status.phase == "Failed"),
+    )
+    .await;
+    assert!(
+        !h.ops_matching("stop_unknown sidecar#0").is_empty(),
+        "unknown sidecar must be stopped before final Failed phase: {:?}",
+        h.rt.op_names()
+    );
+    assert!(h.ops_matching("start app").is_empty());
+    h.kubelet.shutdown().await;
+}
+
+/// Three-budget `preStop` contract end-to-end through the pod worker: a
+/// hanging HTTP `preStop` hook stays alive past `wait_budget` (5 s) through
+/// the entire `MIN_SIDECAR_GRACE` (2 s) `stop_container` window, is aborted
+/// promptly once `stop_container` confirms SIGKILL at `t = 7 s` (no leaked
+/// detached task), and emits no spurious `FailedPreStopHook`.
+#[tokio::test(start_paused = true)]
+async fn pre_stop_three_budgets_keeps_hook_alive_through_stop_window_and_aborts_on_exit() {
+    use tokio::io::AsyncReadExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = i32::from(listener.local_addr().expect("addr").port());
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.expect("accept");
+        let mut req = [0u8; 512];
+        let _ = sock.read(&mut req).await.expect("read req");
+        let accepted_at = tokio::time::Instant::now();
+        let mut drain = [0u8; 64];
+        loop {
+            match sock.read(&mut drain).await {
+                Ok(0) | Err(_) => return (accepted_at, tokio::time::Instant::now()),
+                Ok(_) => {}
+            }
+        }
+    });
+
+    let h = Harness::start().await;
+    h.rt.script("app", ContainerScript::default().ignoring_sigterm());
+    let mut c = container("app");
+    c.lifecycle = Some(Box::new(v1::Lifecycle {
+        pre_stop: Some(Box::new(v1::LifecycleHandler {
+            http_get: Some(Box::new(v1::HTTPGetAction {
+                path: "/drain".to_owned(),
+                port: rk_api_meta::IntOrString::from_int(port),
+                host: "127.0.0.1".to_owned(),
+                scheme: "HTTP".to_owned(),
+                ..v1::HTTPGetAction::default()
+            })),
+            ..v1::LifecycleHandler::default()
+        })),
+        ..v1::Lifecycle::default()
+    }));
+    let mut p = pod("web", vec![c]);
+    p.spec.termination_grace_period_seconds = Some(5);
+    h.create_pod(&p);
+    running(&h, "web").await;
+
+    h.api
+        .delete::<v1::Pod>("default", "web", None)
+        .expect("delete");
+    wait_until("deleted", Duration::from_secs(30), || {
+        h.pod("web").is_none()
+    })
+    .await;
+
+    let (accepted_at, eof_at) = server.await.expect("server");
+    let stop = h.ops_matching("stop app#0 grace=2s")[0].clone();
+    let sigkill = h.ops_matching("sigkill ")[0].clone();
+    assert_eq!(stop.at.duration_since(accepted_at), Duration::from_secs(5));
+    assert_eq!(
+        sigkill.at.duration_since(accepted_at),
+        Duration::from_secs(7)
+    );
+    assert!(
+        eof_at >= sigkill.at,
+        "preStop hook aborted early at {:?} before SIGKILL at {:?}",
+        eof_at.duration_since(accepted_at),
+        sigkill.at.duration_since(accepted_at)
+    );
+    assert!(
+        eof_at.duration_since(sigkill.at) < Duration::from_secs(1),
+        "preStop hook was not aborted promptly on confirmed stop: {:?}",
+        eof_at.duration_since(sigkill.at)
+    );
+    assert!(
+        !h.has_event("FailedPreStopHook", ""),
+        "unexpected FailedPreStopHook"
+    );
     h.kubelet.shutdown().await;
 }

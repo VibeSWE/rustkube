@@ -862,6 +862,62 @@ fn missing_container_status(
     st
 }
 
+fn apply_unknown_container_state(
+    st: &mut v1::ContainerStatus,
+    v: &ContainerView,
+    regular_init: bool,
+    prev: Previous<'_>,
+) {
+    let was_running = prev.old.filter(|o| o.state.running.is_some());
+    if let Some(old) = was_running {
+        let term = v1::ContainerState {
+            terminated: Some(Box::new(v1::ContainerStateTerminated {
+                exit_code: 137,
+                reason: REASON_STATUS_UNKNOWN.to_owned(),
+                message: MESSAGE_UNKNOWN_WAS_RUNNING.to_owned(),
+                ..v1::ContainerStateTerminated::default()
+            })),
+            ..v1::ContainerState::default()
+        };
+        st.restart_count = old.restart_count.saturating_add(1);
+        if let Some((r, m)) = &v.waiting {
+            st.last_state = term;
+            st.state = waiting_state(r, m);
+        } else {
+            st.state = term;
+        }
+    } else if let Some(old) = prev.old.filter(|o| {
+        o.state.terminated.is_some()
+            && (o.container_id.is_empty() || o.container_id == st.container_id)
+    }) {
+        // Preserve an already-recorded termination for this same incarnation
+        // (e.g. a prior Running -> ContainerStatusUnknown fold before teardown
+        // finished) so a follow-up status write never regresses to Waiting and
+        // fails `check_container_state_transition`.
+        st.restart_count = old.restart_count;
+        if let Some((r, m)) = &v.waiting {
+            st.last_state = old.state.clone();
+            st.state = waiting_state(r, m);
+        } else {
+            st.state = old.state.clone();
+            st.last_state = old.last_state.clone();
+            if regular_init
+                && st
+                    .state
+                    .terminated
+                    .as_ref()
+                    .is_some_and(|t| t.exit_code == 0)
+            {
+                st.ready = true;
+            }
+        }
+    } else {
+        let (r, m) = v.waiting.clone().unwrap_or_default();
+        st.state = waiting_state(&r, &m);
+    }
+    st.started = Some(false);
+}
+
 fn container_status_inner(
     v: &ContainerView,
     default_waiting: &str,
@@ -965,29 +1021,7 @@ fn container_status_inner(
                 // unknown state collapses to `waiting` (never a completed
                 // init container).
                 ContainerRunState::Unknown => {
-                    let was_running = prev.old.filter(|o| o.state.running.is_some());
-                    if let Some(old) = was_running {
-                        let term = v1::ContainerState {
-                            terminated: Some(Box::new(v1::ContainerStateTerminated {
-                                exit_code: 137,
-                                reason: REASON_STATUS_UNKNOWN.to_owned(),
-                                message: MESSAGE_UNKNOWN_WAS_RUNNING.to_owned(),
-                                ..v1::ContainerStateTerminated::default()
-                            })),
-                            ..v1::ContainerState::default()
-                        };
-                        st.restart_count = old.restart_count.saturating_add(1);
-                        if let Some((r, m)) = &v.waiting {
-                            st.last_state = term;
-                            st.state = waiting_state(r, m);
-                        } else {
-                            st.state = term;
-                        }
-                    } else {
-                        let (r, m) = v.waiting.clone().unwrap_or_default();
-                        st.state = waiting_state(&r, &m);
-                    }
-                    st.started = Some(false);
+                    apply_unknown_container_state(&mut st, v, regular_init, prev);
                 }
             }
         }
@@ -2115,6 +2149,47 @@ fn status_by_kubelet_equal(api: &v1::PodStatus, local: &v1::PodStatus, owns_dt: 
     !status_differs(&a, local)
 }
 
+/// Upstream `PodCouldHaveRunningContainers` (`status_manager.go:1452-1510`):
+/// `true` when any regular, init, or restartable-init container in `status`
+/// is still reported as `running`.
+#[must_use]
+pub(crate) fn pod_has_running_containers(status: &v1::PodStatus) -> bool {
+    status
+        .container_statuses
+        .iter()
+        .chain(&status.init_container_statuses)
+        .any(|s| s.state.running.is_some())
+}
+
+/// Upstream `status_manager.go:1452-1510` (`mergePodStatus` /
+/// `PodCouldHaveRunningContainers`): when transitioning from a non-terminal
+/// phase to a terminal phase (`Succeeded` / `Failed`) while any regular,
+/// init, or restartable-init container is still running or terminating (not
+/// yet confirmed terminated), retain the prior non-terminal `phase`,
+/// `reason`, and `message` while still publishing updated container statuses.
+/// Already-terminal API or local phases are never regressed.
+fn defer_terminal_phase(
+    old: &v1::PodStatus,
+    api: &v1::PodStatus,
+    working: &mut v1::PodStatus,
+    could_have_running: bool,
+) {
+    if !could_have_running
+        || !is_terminal_phase(&working.phase)
+        || is_terminal_phase(&old.phase)
+        || is_terminal_phase(&api.phase)
+    {
+        return;
+    }
+    if old.phase.is_empty() {
+        "Pending".clone_into(&mut working.phase);
+    } else {
+        working.phase.clone_from(&old.phase);
+    }
+    working.reason.clone_from(&old.reason);
+    working.message.clone_from(&old.message);
+}
+
 /// F-330 r4 (R3-4, R4-3): upstream `generateAPIPodStatus`
 /// (`kubelet_pods.go:1938-1950`) and `mergePodStatus`
 /// (`status/status_manager.go:1512-1523`): an authoritative terminal phase
@@ -2386,6 +2461,22 @@ impl<C: RkClient> StatusManager<C> {
         status: &v1::PodStatus,
         owns_disruption_target: bool,
     ) -> bool {
+        self.set_pod_status_gated(pod, status, owns_disruption_target, false)
+    }
+
+    /// Like [`Self::set_pod_status`], with an explicit `containers_unterminated`
+    /// hint from the pod worker (upstream `PodCouldHaveRunningContainers`,
+    /// `status_manager.go:1452-1510`) so a non-terminal → terminal phase
+    /// transition is held at the prior non-terminal `phase`/`reason`/`message`
+    /// while any regular, init, or restartable-init container is still running
+    /// or terminating (not yet confirmed terminated).
+    pub(crate) fn set_pod_status_gated(
+        &self,
+        pod: &Arc<PodObj>,
+        status: &v1::PodStatus,
+        owns_disruption_target: bool,
+        containers_unterminated: bool,
+    ) -> bool {
         let uid = pod.metadata.uid.as_str();
         let now = to_time(self.clock.0.now());
         let mut local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2393,6 +2484,9 @@ impl<C: RkClient> StatusManager<C> {
         if is_terminal_phase(&pod.status.phase) && !is_terminal_phase(&working.phase) {
             supersede_with_terminal(&mut working, &pod.status, now);
         }
+        let old = local.get(uid).map_or(&pod.status, |e| &e.status);
+        let could_have_running = containers_unterminated || pod_has_running_containers(&working);
+        defer_terminal_phase(old, &pod.status, &mut working, could_have_running);
         let foreign_snap = self
             .foreign
             .lock()
@@ -5878,3 +5972,7 @@ mod tests {
         assert!(check_container_state_transition(&swapped, &swapped, &sidecar).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "status_terminal_gate_tests.rs"]
+mod terminal_gate_tests;
