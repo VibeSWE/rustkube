@@ -1430,6 +1430,48 @@ mod tests {
     use super::*;
     use rk_projected::ConfigMapData;
 
+    #[test]
+    fn actual_exit_and_unknown_history_use_distinct_restart_decisions() {
+        let decide: fn(&v1::Container, &v1::PodSpec, i32) -> bool = container_should_restart;
+        let mut pod = v1::Pod::default();
+        pod.spec.restart_policy = "OnFailure".into();
+        for (action, operator, codes) in [
+            ("Restart", "In", vec![0, 255]),
+            ("RestartAllContainers", "NotIn", vec![1]),
+        ] {
+            let c = v1::Container {
+                name: "app".into(),
+                restart_policy: Some("Never".into()),
+                restart_policy_rules: vec![v1::ContainerRestartRule {
+                    action: action.into(),
+                    exit_codes: Some(Box::new(v1::ContainerRestartRuleOnExitCodes {
+                        operator: operator.into(),
+                        values: codes,
+                    })),
+                }],
+                ..v1::Container::default()
+            };
+            pod.spec.containers = Some(vec![c.clone()]);
+            pod.spec.init_containers = vec![v1::Container {
+                name: "init".into(),
+                ..c.clone()
+            }];
+            assert!(container_restartable(&c, &pod.spec));
+            assert!(!restarts_on_failure(&c, &pod.spec.restart_policy));
+            assert!(!completes_on_success(&c, &pod.spec.restart_policy));
+            for (code, expected) in [(0, true), (1, false), (255, true)] {
+                assert_eq!(decide(&c, &pod.spec, code), expected);
+                for name in ["app", "init"] {
+                    assert_eq!(pod_container_should_restart(&pod, name, code), expected);
+                }
+                assert_eq!(
+                    pod_container_should_restart(&pod, "absent", code),
+                    code != 0
+                );
+            }
+        }
+    }
+
     /// F-340: upstream `calcRestartCountByLogDir` — one past the highest
     /// `<n>.log` (rotated files count), `0` without logs.
     #[test]

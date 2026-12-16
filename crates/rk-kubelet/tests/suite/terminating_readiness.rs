@@ -491,3 +491,93 @@ async fn liveness_stops_without_a_runtime_listing() {
     assert_liveness_quiet_until_removed(&h, &live, &id, true).await;
     h.kubelet.shutdown().await;
 }
+
+/// A positive probe during preStop still reports actual serving health.
+/// The EndpointSlice controller derives ready=false from the deletion timestamp.
+#[tokio::test(start_paused = true)]
+async fn deletion_does_not_invent_a_readiness_failure_during_pre_stop() {
+    let h = Harness::start().await;
+    let (healthy, live) = flags();
+    script(&h, &healthy, &live);
+    h.create_pod(&draining_pod(false));
+    delete_once_ready(&h).await;
+    hold_ready(
+        &h,
+        "True",
+        Duration::from_secs(5),
+        "healthy probe lost during graceful deletion",
+    )
+    .await;
+    let pod = h.pod("web").expect("still draining");
+    assert_eq!(pod.status.phase, "Running");
+    assert!(pod.metadata.deletion_timestamp.is_some());
+    assert!(status_of(&pod, "app").unwrap().ready);
+    assert_eq!(condition(&pod, "ContainersReady").as_deref(), Some("True"));
+    healthy.store(false, Ordering::SeqCst);
+    wait_ready(&h, "False", "probe fails during drain").await;
+    healthy.store(true, Ordering::SeqCst);
+    wait_ready(&h, "True", "probe recovers during drain").await;
+    wait_removed(&h).await;
+    h.kubelet.shutdown().await;
+}
+
+/// Without a readiness probe, mark a gracefully deleting pod unready from
+/// its last observation. Do not wait for the kill's runtime inventory.
+#[tokio::test(start_paused = true)]
+async fn deletion_without_readiness_probes_marks_unready_before_a_slow_runtime_list() {
+    use rk_kubelet::fake::ListingStep;
+    let h = Harness::start().await;
+    let (healthy, live) = flags();
+    script(&h, &healthy, &live);
+    let mut p = draining_pod(false);
+    let app = p.spec.containers.as_mut().unwrap().first_mut().unwrap();
+    app.readiness_probe = None;
+    let uid = h.create_pod(&p).metadata.uid;
+    wait_ready(&h, "True", "initial ready").await;
+    let id = status_of(&h.pod("web").unwrap(), "app")
+        .unwrap()
+        .container_id
+        .clone();
+    h.rt.script_container_listing(&uid, &[ListingStep::Slow(Duration::from_secs(12))]);
+    h.api
+        .delete::<v1::Pod>("default", "web", None)
+        .expect("delete");
+    wait_until(
+        "unready before blocked inventory",
+        Duration::from_secs(3),
+        || ready(&h).as_deref() == Some("False"),
+    )
+    .await;
+    assert!(h.ops_matching("exec app /bin/drain").is_empty());
+    let pod = h.pod("web").expect("still draining");
+    assert_eq!(pod.status.phase, "Running");
+    let c = status_of(&pod, "app").unwrap();
+    assert_eq!(c.container_id, id);
+    assert!(c.state.running.is_some() && !c.ready);
+    for ty in ["Ready", "ContainersReady"] {
+        let cond = pod
+            .status
+            .conditions
+            .iter()
+            .find(|c| c.type_ == ty)
+            .unwrap();
+        assert_eq!(cond.status, "False");
+        assert_eq!(cond.reason, "PodTerminating");
+        assert_eq!(cond.observed_generation, pod.metadata.generation);
+    }
+    wait_until(
+        "hook starts after runtime list",
+        Duration::from_secs(20),
+        || !h.ops_matching("exec app /bin/drain").is_empty(),
+    )
+    .await;
+    hold_ready(
+        &h,
+        "False",
+        Duration::from_secs(3),
+        "no probe to restore readiness",
+    )
+    .await;
+    wait_removed(&h).await;
+    h.kubelet.shutdown().await;
+}
