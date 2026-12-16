@@ -387,6 +387,9 @@ pub struct LaunchSpec {
     pub pid_target: bool,
     /// Install the built-in `RuntimeDefault` seccomp BPF filter.
     pub seccomp_runtime_default: bool,
+    /// `--seccomp-localhost <rel-path>`: compile and install an OCI JSON
+    /// seccomp profile relative to [`crate::seccomp::seccomp_root`].
+    pub seccomp_localhost: Option<String>,
     /// `--apparmor-profile <name>` ([`crate::api::ContainerSpec::apparmor_profile`]):
     /// `init` and every exec session write `exec <name>` to their own
     /// `attr/apparmor/exec` before anything else ([`crate::apparmor::set_onexec`]),
@@ -800,6 +803,15 @@ impl LaunchSpec {
             }
             "--pid-target" => self.pid_target = true,
             "--seccomp-runtime-default" => self.seccomp_runtime_default = true,
+            "--seccomp-localhost" => {
+                let v = it.next().ok_or_else(|| bad("--seccomp-localhost"))?;
+                let rel = v
+                    .into_string()
+                    .map_err(|v| bad(&format!("bad --seccomp-localhost {v:?}")))?;
+                crate::seccomp::validate_localhost_path(&rel)
+                    .map_err(|_| bad("bad --seccomp-localhost"))?;
+                self.seccomp_localhost = Some(rel);
+            }
             "--apparmor-profile" => {
                 let v = it.next().ok_or_else(|| bad("--apparmor-profile"))?;
                 let name = v
@@ -867,37 +879,41 @@ impl LaunchSpec {
                 kv(k, v.as_ref());
             }
         }
-        if let Some(u) = self.uid {
-            kv("--uid", u.to_string().as_ref());
-        }
-        if let Some(g) = self.gid {
-            kv("--gid", g.to_string().as_ref());
+        for (flag, val) in [
+            ("--uid", self.uid.map(|u| u.to_string())),
+            ("--gid", self.gid.map(|g| g.to_string())),
+            ("--caps", self.caps.map(|c| format!("{c:x}"))),
+            ("--tty-size", self.tty_size.map(|(r, c)| format!("{r}x{c}"))),
+            (
+                "--volume-root-ident",
+                self.volume_root_ident.map(|(d, i)| format!("{d}:{i}")),
+            ),
+        ] {
+            if let Some(v) = val {
+                kv(flag, v.as_ref());
+            }
         }
         for g in &self.groups {
             kv("--group", g.to_string().as_ref());
         }
-        if let Some(c) = self.caps {
-            kv("--caps", format!("{c:x}").as_ref());
-        }
         for e in &self.env {
             kv("--env", e);
         }
-        if let Some(h) = &self.hostname {
-            kv("--hostname", h.as_ref());
-        }
-        if let Some((rows, cols)) = self.tty_size {
-            kv("--tty-size", format!("{rows}x{cols}").as_ref());
-        }
-        if let Some(p) = &self.apparmor_profile {
-            kv("--apparmor-profile", p.as_ref());
+        for (flag, val) in [
+            ("--hostname", &self.hostname),
+            ("--apparmor-profile", &self.apparmor_profile),
+            ("--seccomp-localhost", &self.seccomp_localhost),
+        ] {
+            if let Some(v) = val {
+                kv(flag, v.as_ref());
+            }
         }
         if let Some(v) = &self.volume_root {
-            a.push("--volume-root".into());
-            a.push(v.as_os_str().to_owned());
+            kv("--volume-root", v.as_os_str());
         }
-        if let Some((d, i)) = self.volume_root_ident {
-            a.push("--volume-root-ident".into());
-            a.push(format!("{d}:{i}").into());
+        if let Some(u) = self.userns {
+            kv("--userns-host-start", u.host_start.to_string().as_ref());
+            kv("--userns-length", u.length.to_string().as_ref());
         }
         for m in &self.mounts {
             a.push("--mount".into());
@@ -915,12 +931,6 @@ impl LaunchSpec {
             a.push("--device".into());
             a.push(d.node_arg().into());
             a.push(d.container_path.as_os_str().to_owned());
-        }
-        if let Some(u) = self.userns {
-            a.push("--userns-host-start".into());
-            a.push(u.host_start.to_string().into());
-            a.push("--userns-length".into());
-            a.push(u.length.to_string().into());
         }
         for (k, on) in [
             ("--readonly-rootfs", self.readonly_rootfs),
@@ -2735,7 +2745,7 @@ fn launch_payload(
         if spec.userns.is_some() {
             f |= applied::USER;
         }
-        if spec.seccomp_runtime_default {
+        if spec.seccomp_runtime_default || spec.seccomp_localhost.is_some() {
             f |= applied::SECCOMP;
         }
         if spec.apparmor_profile.is_some() {
@@ -6764,6 +6774,9 @@ pub struct IdentityPlan {
     last_cap: u32,
     no_new_privs: bool,
     seccomp_runtime_default: bool,
+    /// Pre-compiled OCI `Localhost` seccomp BPF filter (loaded & compiled in
+    /// the parent before `fork()` so [`Self::apply`] performs zero allocation).
+    seccomp_localhost_bpf: Vec<sys::SockFilter>,
 }
 
 /// `true` when `/proc/self/setgroups` says `deny` (unprivileged user namespace).
@@ -6923,6 +6936,13 @@ impl IdentityPlan {
             },
             no_new_privs: spec.no_new_privs,
             seccomp_runtime_default: spec.seccomp_runtime_default,
+            seccomp_localhost_bpf: match spec.seccomp_localhost.as_deref() {
+                Some(rel) => {
+                    let root = crate::seccomp::seccomp_root();
+                    crate::seccomp::load_localhost_profile(&root, rel)?
+                }
+                None => Vec::new(),
+            },
         })
     }
 
@@ -6945,8 +6965,15 @@ impl IdentityPlan {
                 }
             }
         }
-        if self.seccomp_runtime_default && !self.no_new_privs {
-            ck(ChildStage::Seccomp, sys::install_runtime_default_seccomp())?;
+        if !self.no_new_privs {
+            if !self.seccomp_localhost_bpf.is_empty() {
+                ck(
+                    ChildStage::Seccomp,
+                    sys::install_seccomp_bpf(&self.seccomp_localhost_bpf),
+                )?;
+            } else if self.seccomp_runtime_default {
+                ck(ChildStage::Seccomp, sys::install_runtime_default_seccomp())?;
+            }
         }
         if self.privileged {
             if self.switching {
@@ -7000,7 +7027,12 @@ impl IdentityPlan {
                 ChildStage::NoNewPrivs,
                 rustix::thread::set_no_new_privs(true),
             )?;
-            if self.seccomp_runtime_default {
+            if !self.seccomp_localhost_bpf.is_empty() {
+                ck(
+                    ChildStage::Seccomp,
+                    sys::install_seccomp_bpf(&self.seccomp_localhost_bpf),
+                )?;
+            } else if self.seccomp_runtime_default {
                 ck(ChildStage::Seccomp, sys::install_runtime_default_seccomp())?;
             }
         }

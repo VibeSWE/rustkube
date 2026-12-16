@@ -454,6 +454,14 @@ pub fn launch_spec(
                 spec.seccomp_profile,
                 crate::api::SeccompProfile::RuntimeDefault
             ),
+        seccomp_localhost: if full {
+            match &spec.seccomp_profile {
+                crate::api::SeccompProfile::Localhost(p) => Some(p.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        },
         // Only the launcher sets it, for `init` (F-298(a)).
         devcg_attached: false,
         devices: if full {

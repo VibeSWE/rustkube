@@ -1201,6 +1201,10 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
 
     fn supports_resource_update(&self) -> bool {
         self.default.supports_resource_update()
+            || self
+                .alternates
+                .iter()
+                .any(|(_, a)| a.supports_resource_update())
     }
 
     fn update_container_resources(
@@ -1291,10 +1295,18 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
 
     fn supports_seccomp_profile(&self, profile: &crate::runtime::SeccompProfile) -> bool {
         self.default.supports_seccomp_profile(profile)
+            || self
+                .alternates
+                .iter()
+                .any(|(_, a)| a.supports_seccomp_profile(profile))
     }
 
     fn supports_apparmor_profile(&self, profile: &crate::runtime::AppArmorProfile) -> bool {
         self.default.supports_apparmor_profile(profile)
+            || self
+                .alternates
+                .iter()
+                .any(|(_, a)| a.supports_apparmor_profile(profile))
     }
 
     /// F-301: the default backend's device cgroup.
@@ -1330,6 +1342,7 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
 
     fn supports_pid_target(&self) -> bool {
         self.default.supports_pid_target()
+            || self.alternates.iter().any(|(_, a)| a.supports_pid_target())
     }
 
     fn reclaim_rootfs_cache(&self) -> impl Future<Output = Result<usize>> + Send {

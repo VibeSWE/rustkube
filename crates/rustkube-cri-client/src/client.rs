@@ -28,16 +28,17 @@ use crate::proto::{
     AttachRequest, AttachResponse, AuthConfig, Container, ContainerFilter, ContainerStatus,
     ContainerStatusRequest, ContainerStatusResponse, CreateContainerRequest,
     CreateContainerResponse, ExecRequest, ExecResponse, ExecSyncRequest, ExecSyncResponse, Image,
-    ImageFilter, ImageSpec, ImageStatusRequest, ImageStatusResponse, ListContainersRequest,
-    ListContainersResponse, ListImagesRequest, ListImagesResponse, ListPodSandboxRequest,
-    ListPodSandboxResponse, PodSandbox, PodSandboxConfig, PodSandboxFilter,
+    ImageFilter, ImageSpec, ImageStatusRequest, ImageStatusResponse, LinuxContainerResources,
+    ListContainersRequest, ListContainersResponse, ListImagesRequest, ListImagesResponse,
+    ListPodSandboxRequest, ListPodSandboxResponse, PodSandbox, PodSandboxConfig, PodSandboxFilter,
     PodSandboxStatusRequest, PodSandboxStatusResponse, PortForwardRequest, PortForwardResponse,
     PullImageRequest, PullImageResponse, RemoveContainerRequest, RemoveContainerResponse,
     RemoveImageRequest, RemoveImageResponse, RemovePodSandboxRequest, RemovePodSandboxResponse,
     RunPodSandboxRequest, RunPodSandboxResponse, RuntimeConfigRequest, RuntimeConfigResponse,
     StartContainerRequest, StartContainerResponse, StatusRequest, StatusResponse,
     StopContainerRequest, StopContainerResponse, StopPodSandboxRequest, StopPodSandboxResponse,
-    VersionRequest, VersionResponse, image_service, runtime_service,
+    UpdateContainerResourcesRequest, UpdateContainerResourcesResponse, VersionRequest,
+    VersionResponse, image_service, runtime_service,
 };
 
 /// CRI API version this client speaks.
@@ -304,6 +305,25 @@ impl CriClient {
             verbose: false,
         };
         self.call(runtime_service::POD_SANDBOX_STATUS, req).await
+    }
+
+    /// `UpdateContainerResources`.
+    ///
+    /// # Errors
+    /// See [`Self::unary`].
+    pub async fn update_container_resources(
+        &self,
+        id: &str,
+        linux: LinuxContainerResources,
+    ) -> Result<(), CriError> {
+        let req = UpdateContainerResourcesRequest {
+            container_id: id.to_owned(),
+            linux: Some(linux),
+        };
+        let _: UpdateContainerResourcesResponse = self
+            .call(runtime_service::UPDATE_CONTAINER_RESOURCES, req)
+            .await?;
+        Ok(())
     }
 
     /// `ListPodSandbox`.

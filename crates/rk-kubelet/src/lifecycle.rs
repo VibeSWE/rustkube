@@ -1166,6 +1166,22 @@ pub fn security_config(
     c: &v1::Container,
     image: &ImageRef,
 ) -> Result<SecurityConfig> {
+    security_config_with_seccomp_default(pod, c, image, false)
+}
+
+/// Like [`security_config`], applying upstream `seccompDefault` when
+/// `seccomp_default` is `true` and neither the container nor pod specifies a
+/// `seccompProfile`.
+///
+/// # Errors
+/// [`ErrorKind::Config`] (`CreateContainerConfigError`) for a
+/// `runAsNonRoot` violation or an unresolvable image user / group.
+pub fn security_config_with_seccomp_default(
+    pod: &v1::Pod,
+    c: &v1::Container,
+    image: &ImageRef,
+    seccomp_default: bool,
+) -> Result<SecurityConfig> {
     let psc = pod.spec.security_context.as_deref();
     let csc = c.security_context.as_deref();
     let run_as_user = csc
@@ -1303,7 +1319,7 @@ pub fn security_config(
             }
         }
     }
-    let seccomp_profile = resolve_seccomp_profile(&c.name, privileged, psc, csc)?;
+    let seccomp_profile = resolve_seccomp_profile(&c.name, privileged, psc, csc, seccomp_default)?;
     let apparmor_profile = crate::apparmor::resolve(pod, &c.name, csc)
         .map_err(|e| err(ErrorKind::Config, format!("container {:?}: {e}", c.name)))?;
     Ok(SecurityConfig {
@@ -1358,6 +1374,7 @@ fn resolve_seccomp_profile(
     privileged: bool,
     psc: Option<&v1::PodSecurityContext>,
     csc: Option<&v1::SecurityContext>,
+    seccomp_default: bool,
 ) -> Result<SeccompProfile> {
     if privileged {
         return Ok(SeccompProfile::Unconfined);
@@ -1366,7 +1383,11 @@ fn resolve_seccomp_profile(
         .and_then(|s| s.seccomp_profile.as_deref())
         .or_else(|| psc.and_then(|s| s.seccomp_profile.as_deref()));
     let Some(sp) = effective else {
-        return Ok(SeccompProfile::Unconfined);
+        return Ok(if seccomp_default {
+            SeccompProfile::RuntimeDefault
+        } else {
+            SeccompProfile::Unconfined
+        });
     };
     match sp.type_.as_str() {
         "Unconfined" => Ok(SeccompProfile::Unconfined),

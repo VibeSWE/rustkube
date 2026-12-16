@@ -447,6 +447,7 @@ pub fn linux_resources(r: &ResourceLimits) -> LinuxContainerResources {
             0
         },
         cpu_quota: i64::from(r.cpu_quota_us),
+        cpu_shares: i64::try_from(r.cpu_shares).unwrap_or(i64::MAX),
         memory_limit_in_bytes: i64::try_from(r.memory_max).unwrap_or(i64::MAX),
         unified,
         ..LinuxContainerResources::default()
@@ -529,8 +530,27 @@ pub fn security_context(s: &SecurityConfig, ns: NamespaceOption) -> LinuxContain
         no_new_privs: s.no_new_privs,
         masked_paths,
         readonly_paths,
+        seccomp: Some(cri_seccomp(&s.seccomp_profile)),
         apparmor_profile: cri_apparmor_deprecated(&s.apparmor_profile),
         apparmor: cri_apparmor(&s.apparmor_profile),
+    }
+}
+
+fn cri_seccomp(p: &rk_kubelet::runtime::SeccompProfile) -> crate::proto::SecurityProfile {
+    use crate::proto::{ProfileType, SecurityProfile};
+    match p {
+        rk_kubelet::runtime::SeccompProfile::Unconfined => SecurityProfile {
+            profile_type: ProfileType::Unconfined as i32,
+            localhost_ref: String::new(),
+        },
+        rk_kubelet::runtime::SeccompProfile::RuntimeDefault => SecurityProfile {
+            profile_type: ProfileType::RuntimeDefault as i32,
+            localhost_ref: String::new(),
+        },
+        rk_kubelet::runtime::SeccompProfile::Localhost(path) => SecurityProfile {
+            profile_type: ProfileType::Localhost as i32,
+            localhost_ref: path.clone(),
+        },
     }
 }
 
@@ -2249,6 +2269,20 @@ impl CriPodRuntime {
         labels.insert(LABEL_POD_NAMESPACE.to_owned(), cfg.pod_namespace.clone());
         labels.insert(LABEL_CONTAINER_NAME.to_owned(), cfg.name.clone());
         labels.insert(LABEL_CONTAINER_ID.to_owned(), cfg.id.clone());
+        let mut ctr_ns = namespaces;
+        if let Some(target_id) = &cfg.pid_target {
+            ctr_ns.pid = crate::proto::NamespaceMode::Target as i32;
+            ctr_ns.target_id = target_id.clone();
+        }
+        let devices = cfg
+            .devices
+            .iter()
+            .map(|d| crate::proto::Device {
+                container_path: d.container_path.clone(),
+                host_path: d.host_path.clone(),
+                permissions: d.permissions.clone(),
+            })
+            .collect();
         let config = crate::proto::ContainerConfig {
             metadata: Some(ContainerMetadata {
                 name: cfg.name.clone(),
@@ -2275,6 +2309,7 @@ impl CriPodRuntime {
                 })
                 .collect(),
             mounts,
+            devices,
             labels,
             log_path,
             stdin: cfg.stdin,
@@ -2282,7 +2317,7 @@ impl CriPodRuntime {
             tty: cfg.tty,
             linux: Some(LinuxContainerConfig {
                 resources: Some(linux_resources(&cfg.resources)),
-                security_context: Some(security_context(&cfg.security, namespaces)),
+                security_context: Some(security_context(&cfg.security, ctr_ns)),
             }),
             ..crate::proto::ContainerConfig::default()
         };
@@ -2705,6 +2740,46 @@ impl PodRuntime for CriPodRuntime {
     /// (`LinuxContainerSecurityContext.apparmor`) and enforces it.
     fn supports_apparmor_profile(&self, _profile: &AppArmorProfile) -> bool {
         true
+    }
+
+    fn supports_seccomp_profile(&self, _profile: &rk_kubelet::runtime::SeccompProfile) -> bool {
+        true
+    }
+
+    fn supports_resource_update(&self) -> bool {
+        true
+    }
+
+    fn update_container_resources(
+        &self,
+        id: &str,
+        limits: &ResourceLimits,
+    ) -> impl core::future::Future<Output = Result<()>> + Send {
+        let id = id.to_owned();
+        let linux = linux_resources(limits);
+        Box::pin(async move {
+            let cri_id = self
+                .cri_id(&id)
+                .await?
+                .ok_or_else(|| kerr(ErrorKind::NotFound, format!("container {id} not found")))?;
+            self.client
+                .update_container_resources(&cri_id, linux)
+                .await
+                .map_err(|e| {
+                    kerr(
+                        ErrorKind::Runtime,
+                        format!("update_container_resources: {e}"),
+                    )
+                })
+        })
+    }
+
+    fn supports_pid_target(&self) -> bool {
+        true
+    }
+
+    async fn device_mappings_support(&self) -> Option<bool> {
+        Some(true)
     }
 
     fn create_sandbox(

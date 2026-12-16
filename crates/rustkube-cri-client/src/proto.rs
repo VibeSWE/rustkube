@@ -41,6 +41,9 @@ pub mod runtime_service {
     pub const LIST_CONTAINERS: &str = "/runtime.v1.RuntimeService/ListContainers";
     /// `ContainerStatus`.
     pub const CONTAINER_STATUS: &str = "/runtime.v1.RuntimeService/ContainerStatus";
+    /// `UpdateContainerResources`.
+    pub const UPDATE_CONTAINER_RESOURCES: &str =
+        "/runtime.v1.RuntimeService/UpdateContainerResources";
     /// `ExecSync`.
     pub const EXEC_SYNC: &str = "/runtime.v1.RuntimeService/ExecSync";
     /// `Exec`.
@@ -514,6 +517,9 @@ pub struct LinuxContainerSecurityContext {
     /// Paths mounted read-only inside the container.
     #[prost(string, repeated, tag = "14")]
     pub readonly_paths: Vec<String>,
+    /// Seccomp profile (`None` = unconfined/runtime default).
+    #[prost(message, optional, tag = "15")]
+    pub seccomp: Option<SecurityProfile>,
     /// `AppArmor` profile (`None` = the runtime's default).
     #[prost(message, optional, tag = "16")]
     pub apparmor: Option<SecurityProfile>,
@@ -551,6 +557,17 @@ pub struct LinuxContainerConfig {
     pub security_context: Option<LinuxContainerSecurityContext>,
 }
 
+/// CRI `Device` (`ContainerConfig.devices`).
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct Device {
+    #[prost(string, tag = "1")]
+    pub container_path: String,
+    #[prost(string, tag = "2")]
+    pub host_path: String,
+    #[prost(string, tag = "3")]
+    pub permissions: String,
+}
+
 /// `ContainerConfig`.
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct ContainerConfig {
@@ -568,6 +585,8 @@ pub struct ContainerConfig {
     pub envs: Vec<KeyValue>,
     #[prost(message, repeated, tag = "7")]
     pub mounts: Vec<Mount>,
+    #[prost(message, repeated, tag = "8")]
+    pub devices: Vec<Device>,
     #[prost(btree_map = "string, string", tag = "9")]
     pub labels: BTreeMap<String, String>,
     #[prost(btree_map = "string, string", tag = "10")]
@@ -612,6 +631,19 @@ pub struct StartContainerRequest {
 /// `StartContainerResponse`.
 #[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
 pub struct StartContainerResponse {}
+
+/// `UpdateContainerResourcesRequest`.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct UpdateContainerResourcesRequest {
+    #[prost(string, tag = "1")]
+    pub container_id: String,
+    #[prost(message, optional, tag = "2")]
+    pub linux: Option<LinuxContainerResources>,
+}
+
+/// `UpdateContainerResourcesResponse`.
+#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
+pub struct UpdateContainerResourcesResponse {}
 
 /// `StopContainerRequest` (`timeout` in seconds).
 #[derive(Clone, PartialEq, Eq, prost::Message)]

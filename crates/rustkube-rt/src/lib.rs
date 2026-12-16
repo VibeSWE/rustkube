@@ -114,6 +114,7 @@ pub mod journal;
 pub mod launch;
 pub mod pleg;
 pub mod rt;
+pub mod seccomp;
 pub mod server;
 pub mod supervise;
 pub mod sys;

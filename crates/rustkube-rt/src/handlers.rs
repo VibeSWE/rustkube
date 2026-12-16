@@ -213,10 +213,7 @@ pub fn validate_container_spec(s: &ContainerSpec, iso: Isolation) -> Result<(), 
         return bad("invalid apparmor profile name");
     }
     if let crate::api::SeccompProfile::Localhost(ref path) = s.seccomp_profile {
-        return Err(api_err(
-            ErrorCode::Unsupported,
-            format!("seccompProfile Localhost({path:?}) is not supported by rustkube-rt"),
-        ));
+        check_localhost_seccomp(path)?;
     }
     if !crate::journal::container_fits(s) {
         return bad(
@@ -224,6 +221,15 @@ pub fn validate_container_spec(s: &ContainerSpec, iso: Isolation) -> Result<(), 
         );
     }
     check_devices(s)
+}
+
+fn check_localhost_seccomp(path: &str) -> Result<(), ApiErr> {
+    crate::seccomp::validate_localhost_path(path)
+        .map_err(|e| api_err(ErrorCode::InvalidArgument, e.to_string()))?;
+    let root = crate::seccomp::seccomp_root();
+    crate::seccomp::load_localhost_profile(&root, path)
+        .map(|_| ())
+        .map_err(|e| api_err(ErrorCode::InvalidArgument, e.to_string()))
 }
 
 /// F-300: the device mappings of `s` ([`ContainerSpec::devices`]): at most

@@ -22,7 +22,11 @@
 
 pub mod api;
 pub mod manager;
+pub mod podresources;
 pub mod registry;
 
 pub use manager::{DevicePluginConfig, DevicePluginManager};
+pub use podresources::{
+    DEFAULT_POD_RESOURCES_DIR, POD_RESOURCES_SOCKET, PodResourcesServer, PodResourcesSnapshotFn,
+};
 pub use registry::{DevicePluginEvent, DeviceRegistry, DeviceState, ResourceView};

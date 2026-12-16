@@ -335,6 +335,83 @@ pub mod field {
         }
     }
 
+    /// `uint64`.
+    pub mod uint64 {
+        use super::{DecodeError, Decoder, WireType, encode_key, encode_varint, expect};
+
+        /// Encodes non-zero values.
+        pub fn encode(tag: u32, v: &u64, buf: &mut Vec<u8>) {
+            if *v != 0 {
+                encode_key(tag, WireType::Varint, buf);
+                encode_varint(*v, buf);
+            }
+        }
+
+        /// Decodes.
+        ///
+        /// # Errors
+        /// Wrong wire type.
+        pub fn merge(
+            v: &mut u64,
+            wire: WireType,
+            dec: &mut Decoder<'_>,
+        ) -> Result<(), DecodeError> {
+            expect(wire, WireType::Varint)?;
+            *v = dec.read_varint()?;
+            Ok(())
+        }
+    }
+
+    /// `repeated int64` (proto3 packed encoding; accepts both packed and unpacked on decode).
+    pub mod int64s {
+        use super::{DecodeError, Decoder, WireType, encode_key, encode_varint};
+
+        /// Encodes non-empty slices as a proto3 packed varint field.
+        pub fn encode(tag: u32, v: &[i64], buf: &mut Vec<u8>) {
+            if v.is_empty() {
+                return;
+            }
+            let mut packed = Vec::with_capacity(v.len() * 2);
+            for &item in v {
+                #[allow(clippy::cast_sign_loss)]
+                encode_varint(item as u64, &mut packed);
+            }
+            encode_key(tag, WireType::Len, buf);
+            encode_varint(packed.len() as u64, buf);
+            buf.extend_from_slice(&packed);
+        }
+
+        /// Decodes either packed (`Len`) or unpacked (`Varint`) elements.
+        ///
+        /// # Errors
+        /// Wrong wire type or truncated varint.
+        pub fn merge(
+            v: &mut Vec<i64>,
+            wire: WireType,
+            dec: &mut Decoder<'_>,
+        ) -> Result<(), DecodeError> {
+            match wire {
+                WireType::Varint => {
+                    #[allow(clippy::cast_possible_wrap)]
+                    v.push(dec.read_varint()? as i64);
+                    Ok(())
+                }
+                WireType::Len => {
+                    let bytes = dec.read_len_delimited()?;
+                    let mut inner = dec.nested(bytes)?;
+                    while !inner.is_empty() {
+                        #[allow(clippy::cast_possible_wrap)]
+                        v.push(inner.read_varint()? as i64);
+                    }
+                    Ok(())
+                }
+                WireType::Fixed64 | WireType::Fixed32 => {
+                    Err(DecodeError("unexpected wire type for field"))
+                }
+            }
+        }
+    }
+
     /// `int32` and enums.
     pub mod int32 {
         use super::{DecodeError, Decoder, WireType, encode_key, encode_varint, expect};

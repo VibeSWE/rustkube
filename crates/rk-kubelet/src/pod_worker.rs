@@ -60,7 +60,7 @@ use crate::lifecycle::{
     backoff_key, container_argv, has_privileged_container, kubernetes_service_env, log_path,
     log_rel_path, pod_grace, pod_resource_limits, pod_service_env, probe_kill_grace,
     pull_backoff_key, pull_policy, resolve_env_with_service_and_volumes, resolve_stop_signal,
-    resource_limits, restart_after_exit, restarts_on_failure, security_config,
+    resource_limits, restart_after_exit, restarts_on_failure, security_config_with_seccomp_default,
 };
 use crate::probes::{ProbeKind, ProbeTarget, run_hook};
 use crate::runtime::{
@@ -7615,6 +7615,35 @@ impl<E: KubeletEnv> Worker<E> {
         })
     }
 
+    fn build_container_security(
+        &self,
+        c: &v1::Container,
+        image: &ImageRef,
+    ) -> Result<crate::runtime::SecurityConfig> {
+        let sec = security_config_with_seccomp_default(
+            &self.pod,
+            c,
+            image,
+            self.sh.config.seccomp_default,
+        )?;
+        self.check_apparmor(c, &sec.apparmor_profile)?;
+        if !self
+            .sh
+            .deps
+            .runtime
+            .supports_seccomp_profile(&sec.seccomp_profile)
+        {
+            return Err(err(
+                ErrorKind::Unsupported,
+                format!(
+                    "container {:?}: seccomp profile {:?} is not supported by the container runtime",
+                    c.name, sec.seccomp_profile
+                ),
+            ));
+        }
+        Ok(sec)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build_config(
         &self,
@@ -7730,25 +7759,7 @@ impl<E: KubeletEnv> Worker<E> {
             env,
             mounts,
             devices: all_devices,
-            security: {
-                let sec = security_config(pod, c, image)?;
-                self.check_apparmor(c, &sec.apparmor_profile)?;
-                if !self
-                    .sh
-                    .deps
-                    .runtime
-                    .supports_seccomp_profile(&sec.seccomp_profile)
-                {
-                    return Err(err(
-                        ErrorKind::Unsupported,
-                        format!(
-                            "container {:?}: seccomp profile {:?} is not supported by the container runtime",
-                            c.name, sec.seccomp_profile
-                        ),
-                    ));
-                }
-                sec
-            },
+            security: self.build_container_security(c, image)?,
             resources: resource_limits(c)?,
             log_path: log_path(&self.sh.config.log_root, pod, &c.name, attempt),
             stdin: c.stdin,
