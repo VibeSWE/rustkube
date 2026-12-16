@@ -95,6 +95,9 @@ pub const ERR_REASON_PV_NOT_EXIST: &str =
     "node(s) unavailable due to one or more pvc(s) bound to non-existent pv(s)";
 /// Upstream `nodevolumelimits.ErrReasonMaxVolumeCountExceeded`.
 pub const ERR_REASON_MAX_VOLUME_COUNT: &str = "node(s) exceed max volume count";
+/// Upstream `volumerestrictions` conflict (`ReadWriteOncePod` PVC already mounted).
+pub const ERR_REASON_VOLUME_CONFLICT: &str =
+    "node(s) have volume that is already mounted by another pod";
 /// Upstream VolumeBinding PreFilter rejection for unbound Immediate claims.
 pub const ERR_UNBOUND_IMMEDIATE: &str = "pod has unbound immediate PersistentVolumeClaims";
 

@@ -93,6 +93,8 @@ pub const NFPROTO_IPV6: u8 = 10;
 
 /// Hook `NF_INET_PRE_ROUTING` (`0`).
 pub const NF_INET_PRE_ROUTING: u32 = 0;
+/// Hook `NF_INET_LOCAL_IN` (`1`).
+pub const NF_INET_LOCAL_IN: u32 = 1;
 /// Hook `NF_INET_FORWARD` (`2`).
 pub const NF_INET_FORWARD: u32 = 2;
 /// Hook `NF_INET_LOCAL_OUT` (`3`).

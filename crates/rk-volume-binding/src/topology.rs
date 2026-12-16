@@ -55,19 +55,62 @@ pub fn node_selector_matches(
         .any(|t| term_matches(t, labels, node_name))
 }
 
-/// `CheckNodeAffinity(pv, nodeLabels)`: no `nodeAffinity` (or no `required`)
-/// matches every node.
+const LABEL_TOPOLOGY_ZONE: &str = "topology.kubernetes.io/zone";
+const LABEL_BETA_ZONE: &str = "failure-domain.beta.kubernetes.io/zone";
+const LABEL_TOPOLOGY_REGION: &str = "topology.kubernetes.io/region";
+const LABEL_BETA_REGION: &str = "failure-domain.beta.kubernetes.io/region";
+
+/// Checks legacy PV zone/region labels (`VolumeZone` plugin) against node
+/// labels. Supports multi-zone PV label values separated by `"__"` (upstream
+/// `volumehelpers.LabelZonesToSet`).
+fn pv_legacy_zone_region_matches(
+    pv_labels: &BTreeMap<String, String>,
+    node_labels: &BTreeMap<String, String>,
+) -> bool {
+    for (ga, beta) in [
+        (LABEL_TOPOLOGY_ZONE, LABEL_BETA_ZONE),
+        (LABEL_TOPOLOGY_REGION, LABEL_BETA_REGION),
+    ] {
+        let pv_val = pv_labels.get(ga).or_else(|| pv_labels.get(beta));
+        let Some(pv_val) = pv_val else {
+            continue;
+        };
+        if pv_val.is_empty() {
+            continue;
+        }
+        let node_val = node_labels.get(ga).or_else(|| node_labels.get(beta));
+        let Some(node_val) = node_val else {
+            return false;
+        };
+        if !pv_val.split("__").any(|allowed| allowed == node_val) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `CheckNodeAffinity(pv, nodeLabels)` + legacy `VolumeZone` label check: no
+/// `nodeAffinity` (or no `required`) and no zone/region PV labels matches every
+/// node.
 #[must_use]
 pub fn pv_node_affinity_matches(
     pv: &PersistentVolume,
     labels: &BTreeMap<String, String>,
     node_name: &str,
 ) -> bool {
-    pv.spec
+    let affinity_ok = pv
+        .spec
         .node_affinity
         .as_deref()
         .and_then(|a| a.required.as_deref())
-        .is_none_or(|r| node_selector_matches(r, labels, node_name))
+        .is_none_or(|r| node_selector_matches(r, labels, node_name));
+    if !affinity_ok {
+        return false;
+    }
+    pv.metadata
+        .labels
+        .as_ref()
+        .is_none_or(|pv_labels| pv_legacy_zone_region_matches(pv_labels, labels))
 }
 
 /// `MatchTopologySelectorTerms`: no terms match everything; otherwise some

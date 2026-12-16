@@ -630,6 +630,128 @@ pub fn encode(snapshot: &ResourceSnapshot, out: &mut String) {
     });
 }
 
+/// Encode `snapshot` in cAdvisor-compatible Prometheus exposition format
+/// (`/metrics/cadvisor`).
+pub fn encode_cadvisor(snapshot: &ResourceSnapshot, out: &mut String) {
+    out.clear();
+    let mut encoder = MetricsEncoder::new();
+    let _encoded = encoder.encode_custom_to_fmt(out, |mw| {
+        mw.write_header(
+            "cadvisor_version_info",
+            "A metric with a constant '1' value labeled by kernel version, OS version, docker version, cadvisor version & cadvisor revision.",
+            MetricType::Gauge,
+        )?;
+        mw.write_gauge_sample(
+            "cadvisor_version_info",
+            &[("cadvisorVersion", "rustkube-native")],
+            1,
+        )?;
+        if snapshot.node_memory_working_set_bytes.is_some()
+            || snapshot
+                .containers
+                .iter()
+                .any(|c| c.memory_working_set_bytes.is_some())
+        {
+            mw.write_header(
+                "container_memory_working_set_bytes",
+                "Current working set in bytes.",
+                MetricType::Gauge,
+            )?;
+            if let Some(mem) = snapshot.node_memory_working_set_bytes {
+                mw.write_gauge_sample(
+                    "container_memory_working_set_bytes",
+                    &[("container", ""), ("id", "/"), ("namespace", ""), ("pod", "")],
+                    i64::try_from(mem).unwrap_or(i64::MAX),
+                )?;
+            }
+            for c in &snapshot.containers {
+                if let Some(cmem) = c.memory_working_set_bytes {
+                    let cid = format!("/kubepods/{}/{}/{}", c.namespace, c.pod, c.container);
+                    mw.write_gauge_sample(
+                        "container_memory_working_set_bytes",
+                        &[
+                            ("container", &c.container),
+                            ("id", &cid),
+                            ("namespace", &c.namespace),
+                            ("pod", &c.pod),
+                        ],
+                        i64::try_from(cmem).unwrap_or(i64::MAX),
+                    )?;
+                }
+            }
+        }
+        if snapshot.node_cpu_usage_seconds.is_some()
+            || snapshot
+                .containers
+                .iter()
+                .any(|c| c.cpu_usage_seconds.is_some())
+        {
+            mw.write_header(
+                "container_cpu_usage_seconds_total",
+                "Cumulative cpu time consumed in seconds.",
+                MetricType::Counter,
+            )?;
+            if let Some(cpu) = snapshot.node_cpu_usage_seconds {
+                mw.write_float_gauge_sample(
+                    "container_cpu_usage_seconds_total",
+                    &[("container", ""), ("id", "/"), ("namespace", ""), ("pod", "")],
+                    cpu,
+                )?;
+            }
+            for c in &snapshot.containers {
+                if let Some(cpu) = c.cpu_usage_seconds {
+                    let cid = format!("/kubepods/{}/{}/{}", c.namespace, c.pod, c.container);
+                    mw.write_float_gauge_sample(
+                        "container_cpu_usage_seconds_total",
+                        &[
+                            ("container", &c.container),
+                            ("id", &cid),
+                            ("namespace", &c.namespace),
+                            ("pod", &c.pod),
+                        ],
+                        cpu,
+                    )?;
+                }
+            }
+        }
+        if !snapshot.containers.is_empty() {
+            mw.write_header(
+                "container_start_time_seconds",
+                "Start time of the container since unix epoch in seconds.",
+                MetricType::Gauge,
+            )?;
+            for c in &snapshot.containers {
+                let cid = format!("/kubepods/{}/{}/{}", c.namespace, c.pod, c.container);
+                mw.write_float_gauge_sample(
+                    "container_start_time_seconds",
+                    &[
+                        ("container", &c.container),
+                        ("id", &cid),
+                        ("namespace", &c.namespace),
+                        ("pod", &c.pod),
+                    ],
+                    c.start_time_seconds,
+                )?;
+            }
+        }
+        Ok(())
+    });
+}
+
+/// Encode kubelet probe metrics (`/metrics/probes`).
+pub fn encode_probe_metrics(out: &mut String) {
+    out.clear();
+    let mut encoder = MetricsEncoder::new();
+    let _encoded = encoder.encode_custom_to_fmt(out, |mw| {
+        mw.write_header(
+            "prober_probe_total",
+            "Cumulative number of a liveness, readiness or startup probe for a container by result.",
+            MetricType::Counter,
+        )?;
+        Ok(())
+    });
+}
+
 fn encode_pods<S: rk_metrics::FlushSink>(
     mw: &mut rk_metrics::MetricWriter<'_, S>,
     pods: &[PodResourceStats],
