@@ -313,7 +313,7 @@ where
                 rk_wire::IncludeObject::Metadata => IncludeObject::Metadata,
                 rk_wire::IncludeObject::Object => IncludeObject::Object,
             },
-            pretty: n.pretty() || info.query.pretty(),
+            pretty: crate::rest::wants_pretty(n, &info.query, req.user_agent),
         };
         let sel = if verb == Verb::List {
             Selector::parse(info.query.label_selector, info.query.field_selector).map_err(|e| {

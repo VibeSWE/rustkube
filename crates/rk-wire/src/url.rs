@@ -312,6 +312,7 @@ const F_FIELD_VALIDATION_SET: u16 = 1 << 12;
 /// (`i64::MIN` included), so presence is not a sentinel value.
 const F_GRACE_SET: u16 = 1 << 13;
 const F_TIMEOUT_INVALID_UTF8: u16 = 1 << 14;
+const F_PRETTY_SET: u16 = 1 << 15;
 
 /// Structured query parameters (`metav1.ListOptions` + write/delete/table
 /// options). String values borrow from the query or its decode buffer; an
@@ -418,7 +419,15 @@ impl QueryOptions<'_> {
         self.flag(F_BOOKMARKS)
     }
 
-    /// `pretty`.
+    /// `pretty` query parameter (`None` when absent or empty, `Some(b)` when a
+    /// non-empty value was supplied and parsed with Go's `strconv.ParseBool`,
+    /// matching upstream `negotiation.isPrettyPrint`).
+    #[must_use]
+    pub const fn pretty_param(&self) -> Option<bool> {
+        self.tri(F_PRETTY_SET, F_PRETTY)
+    }
+
+    /// `pretty` (`false` when absent or empty).
     #[must_use]
     pub const fn pretty(&self) -> bool {
         self.flag(F_PRETTY)
@@ -1492,6 +1501,12 @@ fn parse_bool(s: &str) -> bool {
     !(s == "0" || s.eq_ignore_ascii_case("false"))
 }
 
+/// `strconv.ParseBool(s)` (ignoring syntax errors, returning `false`),
+/// matching upstream `negotiation.isPrettyPrint`.
+fn parse_go_bool(s: &str) -> bool {
+    matches!(s, "1" | "t" | "T" | "TRUE" | "true" | "True")
+}
+
 impl<'a> QueryOptions<'a> {
     /// `metadata.name` when `fieldSelector` requires an exact name match
     /// (`fields.ParseSelector` + `RequiresExactMatch("metadata.name")`
@@ -1554,7 +1569,11 @@ impl<'a> QueryOptions<'a> {
                 parse_field_selector(v)?;
                 self.field_selector = v;
             }
-            10 => self.set(0, F_PRETTY, parse_bool(v)),
+            10 => {
+                if !v.is_empty() {
+                    self.set(F_PRETTY_SET, F_PRETTY, parse_go_bool(v));
+                }
+            }
             12 => {
                 self.field_validation = parse_field_validation(v)?;
                 // `""` decodes to the empty `fieldValidation` of the Go
@@ -2747,5 +2766,36 @@ mod tests {
         assert_eq!(ri.resource, "configmaps");
         assert_eq!(&*ri.name, "c");
         assert_eq!(ri.path, "/api/v1/namespaces/../configmaps/c");
+    }
+
+    #[test]
+    fn pretty_param_tracks_explicit_go_parse_bool_and_empty_absent() {
+        let mut buf = Vec::new();
+        for (query, expected) in [
+            ("", None),
+            ("pretty", None),
+            ("pretty=", None),
+            ("pretty=&pretty=true", None),
+            ("pretty=1", Some(true)),
+            ("pretty=t", Some(true)),
+            ("pretty=T", Some(true)),
+            ("pretty=true", Some(true)),
+            ("pretty=TRUE", Some(true)),
+            ("pretty=True", Some(true)),
+            ("pretty=0", Some(false)),
+            ("pretty=f", Some(false)),
+            ("pretty=F", Some(false)),
+            ("pretty=false", Some(false)),
+            ("pretty=FALSE", Some(false)),
+            ("pretty=False", Some(false)),
+            ("pretty=bogus", Some(false)),
+            ("pretty=false&pretty=true", Some(false)),
+            ("pretty=true&pretty=false", Some(true)),
+        ] {
+            buf.clear();
+            let q = parse_query(query, &mut buf).unwrap();
+            assert_eq!(q.pretty_param(), expected, "query={query:?}");
+            assert_eq!(q.pretty(), expected.unwrap_or(false), "query={query:?}");
+        }
     }
 }

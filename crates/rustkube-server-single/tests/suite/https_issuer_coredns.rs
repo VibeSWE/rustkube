@@ -498,6 +498,106 @@ async fn auth_and_authz_review_endpoints_return_201_on_single_node_server() {
     );
 }
 
+/// Regression for upstream `test/cmd/authorization.sh` (`run_authorization_tests`):
+/// `curl -H "Content-Type:" .../apis/authorization.k8s.io/v1/subjectaccessreviews`
+/// checks `grep -q '"allowed": true'` on the HTTP response body. Over the real
+/// `SingleNodeServer` HTTPS endpoint, `curl` / `Wget` / `Mozilla/5.0` user agents
+/// receive pretty-printed JSON by default, `?pretty=false` overrides the UA
+/// heuristic, and programmatic user agents (`kubectl/...`) receive compact JSON.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sar_pretty_prints_for_curl_user_agent_on_single_node_server() {
+    let dir = TempDir::new().unwrap();
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), "sar-pretty-ua-node"))
+        .await
+        .unwrap();
+    let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let addr = handle.local_addr();
+
+    // Admin group `system:masters` is always allowed, mirroring the `allowed: true`
+    // outcome asserted by `run_authorization_tests`.
+    let sar_body = Bytes::from_static(
+        br#"{
+  "apiVersion": "authorization.k8s.io/v1",
+  "kind": "SubjectAccessReview",
+  "spec": {
+    "user": "kubernetes-admin",
+    "groups": ["system:masters"],
+    "resourceAttributes": {
+      "namespace": "ns",
+      "verb": "create",
+      "group": "autoscaling",
+      "resource": "horizontalpodautoscalers"
+    }
+  }
+}"#,
+    );
+
+    // 1. Exact `curl -H "Content-Type:"` request (no Content-Type header, Accept: */*).
+    let (code, _headers, body) = raw_https_exchange_body(
+        addr,
+        "POST",
+        "/apis/authorization.k8s.io/v1/subjectaccessreviews",
+        &kc.ca_cert_pem,
+        creds,
+        &[("accept", "*/*"), ("user-agent", "curl/8.5.0")],
+        sar_body.clone(),
+    )
+    .await
+    .unwrap();
+    let text = String::from_utf8(body.to_vec()).unwrap();
+    assert_eq!(code, 201, "{text}");
+    assert!(
+        text.contains("\"allowed\": true"),
+        "curl UA must receive pretty-printed JSON matching `grep '\"allowed\": true'`, got:\n{text}"
+    );
+
+    // 2. Explicit `?pretty=false` overrides the `curl` User-Agent heuristic.
+    let (code, _headers, body) = raw_https_exchange_body(
+        addr,
+        "POST",
+        "/apis/authorization.k8s.io/v1/subjectaccessreviews?pretty=false",
+        &kc.ca_cert_pem,
+        creds,
+        &[("accept", "*/*"), ("user-agent", "curl/8.5.0")],
+        sar_body.clone(),
+    )
+    .await
+    .unwrap();
+    let text = String::from_utf8(body.to_vec()).unwrap();
+    assert_eq!(code, 201, "{text}");
+    assert!(
+        text.contains("\"allowed\":true") && !text.contains("\"allowed\": true"),
+        "`?pretty=false` must override curl UA to compact JSON, got:\n{text}"
+    );
+
+    // 3. Non-human User-Agent (`kubectl`) gets compact JSON by default.
+    let (code, _headers, body) = raw_https_exchange_body(
+        addr,
+        "POST",
+        "/apis/authorization.k8s.io/v1/subjectaccessreviews",
+        &kc.ca_cert_pem,
+        creds,
+        &[
+            ("accept", "application/json"),
+            ("content-type", "application/json"),
+            ("user-agent", "kubectl/v1.37.3 (linux/amd64)"),
+        ],
+        sar_body,
+    )
+    .await
+    .unwrap();
+    let text = String::from_utf8(body.to_vec()).unwrap();
+    assert_eq!(code, 201, "{text}");
+    assert!(
+        text.contains("\"allowed\":true") && !text.contains("\"allowed\": true"),
+        "kubectl UA must receive compact JSON by default, got:\n{text}"
+    );
+
+    handle.shutdown().await.unwrap();
+}
+
 /// Fetches an `https://<host>:<port><path>` URL directly by connecting to the
 /// advertised `<host>:<port>` and verifying the server TLS certificate against
 /// `<host>` (IP or DNS SAN) and `ca_pem`.

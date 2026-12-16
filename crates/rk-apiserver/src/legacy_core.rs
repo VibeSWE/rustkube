@@ -35,7 +35,7 @@ use crate::kind::label_lookup;
 use crate::pipeline::{ApiPipeline, ClientOptions, WriteOpts};
 use crate::rest::{
     RestReply, RestRequest, RestResponse, created_status, decode_body, encode_msg, negotiate,
-    status_reply, with_warnings,
+    status_reply, wants_pretty, with_warnings,
 };
 use crate::selector::FieldSelector;
 use crate::ssa::{Tracking, check_write_options, manager_or_user_agent};
@@ -252,7 +252,12 @@ where
         )
         .await?;
         with_warnings(
-            status_reply(n, n.pretty() || info.query.pretty(), 201, &created_status()),
+            status_reply(
+                n,
+                wants_pretty(n, &info.query, req.user_agent),
+                201,
+                &created_status(),
+            ),
             warnings,
         )
     }
@@ -309,7 +314,7 @@ where
             }
         };
         let n = negotiate(req.accept, endpoint)?;
-        let pretty = n.pretty() || info.query.pretty();
+        let pretty = wants_pretty(n, &info.query, req.user_agent);
         let opts = TableOptions {
             include_object: if n.target == Target::Table {
                 info.query

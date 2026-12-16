@@ -481,16 +481,52 @@ pub(crate) fn negotiate(accept: &str, endpoint: EndpointKind) -> ApiResult<Negot
     .map_err(|e| ApiError::wire(&e))
 }
 
+/// Returns `true` when `User-Agent` matches upstream Kubernetes's human-client
+/// heuristic (`negotiation.isPrettyPrint`: `curl`, `Wget`, `Mozilla/5.0`).
+#[must_use]
+pub(crate) fn user_agent_wants_pretty(user_agent: &str) -> bool {
+    user_agent.starts_with("curl")
+        || user_agent.starts_with("Wget")
+        || user_agent.starts_with("Mozilla/5.0")
+}
+
+/// Upstream `negotiation.NegotiateOutputMediaType` pretty-print decision:
+/// `Accept: ...;pretty=1` wins unconditionally; otherwise a non-empty
+/// `?pretty=` query parameter (`strconv.ParseBool`) overrides the `User-Agent`
+/// heuristic (`curl` / `Wget` / `Mozilla/5.0`).
+#[must_use]
+pub(crate) fn wants_pretty(n: Negotiated, q: &QueryOptions<'_>, user_agent: &str) -> bool {
+    if n.pretty() {
+        return true;
+    }
+    match q.pretty_param() {
+        Some(v) => v,
+        None => user_agent_wants_pretty(user_agent),
+    }
+}
+
 /// Encodes `err` as a `Status` response honoring `Accept` (JSON fallback).
 #[must_use]
 pub fn error_response(accept: &str, err: &ApiError) -> RestResponse {
-    error_response_for(accept, "", err)
+    error_response_for_request(accept, "", "", err)
 }
 
 /// Encodes `err` as a `Status` response honoring both `Accept` and `?pretty=`
 /// on the request target (upstream `R2-EK14-pretty-print-errors`).
 #[must_use]
 pub fn error_response_for(accept: &str, target: &str, err: &ApiError) -> RestResponse {
+    error_response_for_request(accept, target, "", err)
+}
+
+/// Encodes `err` as a `Status` response honoring `Accept`, `?pretty=`, and the
+/// upstream `User-Agent` pretty-print heuristic (`curl` / `Wget` / `Mozilla/5.0`).
+#[must_use]
+pub fn error_response_for_request(
+    accept: &str,
+    target: &str,
+    user_agent: &str,
+    err: &ApiError,
+) -> RestResponse {
     let n = negotiate(accept, EndpointKind::Other).unwrap_or_default();
     let (format, ct) = if matches!(
         n.format,
@@ -500,7 +536,8 @@ pub fn error_response_for(accept: &str, target: &str, err: &ApiError) -> RestRes
     } else {
         (WireFormat::Json, "application/json")
     };
-    let pretty = n.pretty() || target_wants_pretty(target);
+    let pretty = n.pretty()
+        || target_pretty_param(target).unwrap_or_else(|| user_agent_wants_pretty(user_agent));
     let body = encode_msg(err.status(), format, pretty).unwrap_or_default();
     let mut headers = vec![("Cache-Control", "no-cache, private".to_owned())];
     if let Some(secs) = err
@@ -524,20 +561,24 @@ pub fn error_response_for(accept: &str, target: &str, err: &ApiError) -> RestRes
     }
 }
 
-/// Zero-alloc check for `?pretty=true` / `?pretty=1` / `?pretty` in a request target.
-fn target_wants_pretty(target: &str) -> bool {
-    let Some((_, q)) = target.split_once('?') else {
-        return false;
-    };
-    let mut wants = false;
+/// Zero-alloc extraction of the first `?pretty=` query parameter in a request
+/// target, matching upstream `negotiation.isPrettyPrint`: `None` when absent
+/// or empty, `Some(b)` (`strconv.ParseBool`) when a non-empty value is given.
+fn target_pretty_param(target: &str) -> Option<bool> {
+    let (_, q) = target.split_once('?')?;
+    let q = q.split_once('#').map_or(q, |(q, _)| q);
     for part in q.split('&') {
         if let Some(v) = part.strip_prefix("pretty=") {
-            wants = matches!(v, "" | "1" | "t" | "T" | "true" | "TRUE" | "True");
+            return if v.is_empty() {
+                None
+            } else {
+                Some(matches!(v, "1" | "t" | "T" | "true" | "TRUE" | "True"))
+            };
         } else if part == "pretty" {
-            wants = true;
+            return None;
         }
     }
-    wants
+    None
 }
 
 pub(crate) fn text(code: u16, body: impl Into<Vec<u8>>, ct: &'static str) -> RestReply {
@@ -2560,7 +2601,7 @@ impl Call<'_, '_> {
     }
 
     pub(crate) fn pretty(&self, n: Negotiated) -> bool {
-        n.pretty() || self.info.query.pretty()
+        wants_pretty(n, &self.info.query, self.req.user_agent)
     }
 
     /// Tracked write options (`managedFields` owned by [`Self::manager`]).
@@ -2848,7 +2889,12 @@ where
             Err(e) => Err(ApiError::wire(&e)),
         };
         let mut reply = res.unwrap_or_else(|e| {
-            RestReply::Response(error_response_for(req.accept, req.target, &e))
+            RestReply::Response(error_response_for_request(
+                req.accept,
+                req.target,
+                req.user_agent,
+                &e,
+            ))
         });
         if !req.raw_items {
             if let RestReply::Response(resp) = &mut reply {
@@ -2883,7 +2929,8 @@ where
             match r {
                 Ok(reply) => with_warnings(Ok(reply), warnings),
                 Err(e) => {
-                    let mut resp = error_response_for(req.accept, req.target, &e);
+                    let mut resp =
+                        error_response_for_request(req.accept, req.target, req.user_agent, &e);
                     resp.warnings.extend(warnings);
                     Ok(RestReply::Response(resp))
                 }
@@ -3255,7 +3302,7 @@ where
             },
             None => negotiate(req.accept, EndpointKind::Other)?,
         };
-        let pretty = n.pretty() || info.query.pretty();
+        let pretty = wants_pretty(n, &info.query, req.user_agent);
         let mut reply = if !pretty {
             self.cached_legacy_discovery(&snap, info, n)?
         } else {
