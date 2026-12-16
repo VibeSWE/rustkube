@@ -620,6 +620,7 @@ where
     R: RbacSnapshotSource,
     F: FnOnce(&St) -> R,
 {
+    install_process_sinks();
     let owns_runtime = config.tears_down_pods_on_stop();
     let disable_agent = config.disable_agent;
 
@@ -2229,6 +2230,15 @@ where
     }
 }
 
+/// Process-wide sinks shared by every server mode (single node and each HA
+/// voter, F-320 audit2 R5-4): the CRD controller's operational warnings (a
+/// stored CRD not served, a failed report Event) go to this process's log.
+fn install_process_sinks() {
+    rk_apiserver::set_warn_sink(|component, event, detail: String| {
+        crate::log::warn(component, event, detail);
+    });
+}
+
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 async fn start_ha_control_plane(
     config: ServerConfig,
@@ -2236,6 +2246,7 @@ async fn start_ha_control_plane(
     boot_started: Instant,
     mut shutdown: ShutdownSignal,
 ) -> Result<ServerHandle<ServerStore>, ServerError> {
+    install_process_sinks();
     // F-043: refuse a restored data dir before the init lock or any store is created.
     crate::restore_gate::refuse_restored_for_ha(&config.data_dir)?;
     // F-060: and a seeded one seeded for another cluster ID, voter set or voter (checked

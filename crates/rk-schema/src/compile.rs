@@ -94,72 +94,7 @@ impl SchemaType {
     }
 }
 
-/// Recognized OpenAPI v3 `format` values in `rk-schema`.
-///
-/// Aligns with upstream Kubernetes `apiextensions-apiserver` `supportedFormats`:
-/// string formats (`byte`, `date`, `date-time`, `uuid`, `ipv4`, `ipv6`, `cidr`, `uri`,
-/// `email`, `duration`, `password`) are validated when applicable, while numeric formats
-/// (`int32`, `int64`, `float`, `double`) are stripped/informational per upstream CRD admission.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
-pub enum FormatKind {
-    /// 32-bit signed integer hint (`int32`; informational per upstream CRD validation).
-    Int32,
-    /// 64-bit signed integer hint (`int64`; informational per upstream CRD validation).
-    Int64,
-    /// 32-bit IEEE-754 float hint (`float`; informational per upstream CRD validation).
-    Float,
-    /// 64-bit IEEE-754 float hint (`double`; informational per upstream CRD validation).
-    Double,
-    /// Standard RFC 4648 base64-encoded bytes (`byte`).
-    Byte,
-    /// RFC 3339 full-date `YYYY-MM-DD` (`date`).
-    Date,
-    /// RFC 3339 date-time with uppercase `T`/`Z` (`date-time`).
-    DateTime,
-    /// Informational password hint (`password`).
-    Password,
-    /// RFC 4122 UUID (`uuid`).
-    Uuid,
-    /// IPv4 address (`ipv4`).
-    Ipv4,
-    /// IPv6 address (`ipv6`).
-    Ipv6,
-    /// IPv4 or IPv6 CIDR block (`cidr`).
-    Cidr,
-    /// RFC 3986 URI (`uri`).
-    Uri,
-    /// Email address (`email`).
-    Email,
-    /// Go / ISO-8601 duration (`duration`).
-    Duration,
-    /// Unknown/custom format (accepted per OpenAPI v3 spec).
-    Other,
-}
-
-impl FormatKind {
-    /// Parses an OpenAPI v3 `format` string.
-    #[must_use]
-    pub fn parse(s: &str) -> Self {
-        match s {
-            "int32" => Self::Int32,
-            "int64" => Self::Int64,
-            "float" => Self::Float,
-            "double" => Self::Double,
-            "byte" => Self::Byte,
-            "date" => Self::Date,
-            "date-time" => Self::DateTime,
-            "password" => Self::Password,
-            "uuid" => Self::Uuid,
-            "ipv4" => Self::Ipv4,
-            "ipv6" => Self::Ipv6,
-            "cidr" => Self::Cidr,
-            "uri" => Self::Uri,
-            "email" => Self::Email,
-            "duration" => Self::Duration,
-            _ => Self::Other,
-        }
-    }
-}
+pub use crate::formats::FormatKind;
 
 /// Compiled `additionalProperties` mode.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -177,6 +112,11 @@ pub(crate) const FLAG_EMBEDDED_RESOURCE: u16 = 1 << 2;
 pub(crate) const FLAG_INT_OR_STRING: u16 = 1 << 3;
 pub(crate) const FLAG_UNIQUE_ITEMS: u16 = 1 << 4;
 pub(crate) const FLAG_VALUE_VALIDATION_ONLY: u16 = 1 << 5;
+/// The node or a schema below it (properties, items, additional
+/// properties, combinator arms) declares a string `format`
+/// ([`FormatKind::is_string_format`]): persisted validation omits a
+/// combinator whose outcome depends on it (F-333 audit2 R2-01).
+pub(crate) const FLAG_FORMAT_DEPENDENT: u16 = 1 << 6;
 
 /// Cold side-table record for numeric range/divisibility constraints.
 #[derive(Copy, Clone, Debug)]
@@ -211,6 +151,8 @@ pub(crate) struct SchemaProp {
 pub struct SchemaNode {
     pub(crate) schema_type: Option<SchemaType>,
     pub(crate) format: Option<FormatKind>,
+    /// The raw `format` string (index into the strings table).
+    pub(crate) format_name: Option<u32>,
     pub(crate) flags: u16,
     pub(crate) list_type: Option<ListType>,
     pub(crate) map_type: Option<MapType>,
@@ -292,16 +234,106 @@ impl SchemaNode {
 pub struct CompileOptions {
     /// Enforce root-level Kubernetes CRD structural rules (`type: object`, root `metadata` rules).
     pub crd_root: bool,
+    /// Which structural rule set applies: [`SchemaAdmission::Strict`] for a schema
+    /// being admitted, [`SchemaAdmission::Stored`] for one already persisted.
+    pub admission: SchemaAdmission,
     /// Optional CRD `subresources.scale` paths to pre-compile.
     pub scale: Option<ScaleSubresourceSpec>,
     /// Optional CRD `additionalPrinterColumns` to pre-compile.
     pub printer_columns: Vec<PrinterColumnSpec>,
 }
 
+/// Structural-rule ratcheting (F-320), like upstream's exemption of unchanged
+/// schemas: a stricter rule never hides a schema that is already persisted.
+///
+/// The rules on `x-kubernetes-int-or-string` are upstream v1.37.3's
+/// (`validateStructuralInvariants` / `validateExtensions`). Compared with
+/// RustKube rc16 they ADMIT `type` / `properties` / `items` next to
+/// int-or-string (external-snapshotter's VolumeSnapshot `restoreSize`), the
+/// `[{type: integer}, {type: string}]` pair without int-or-string, and an
+/// `allOf[0]` pair wrapper with sibling value validations. Upgrade/rollback
+/// boundary: CRDs using these newly admitted forms are not served by older
+/// RustKube releases (they drop such a CRD on load); downgrading below rc17 is
+/// unsupported for them.
+///
+/// They also REFUSE four forms rc16 admitted. [`Self::Strict`] refuses them;
+/// [`Self::Stored`] keeps admitting them so an upgraded store keeps serving:
+/// 1. the pair with its arms reversed (`[{type: string}, {type: integer}]`);
+/// 2. `title` / `description` on a pair arm;
+/// 3. a pure pair wrapper in `allOf[i > 0]` (all three under an int-or-string
+///    node, as rc16 required);
+/// 4. untyped int-or-string with `x-kubernetes-preserve-unknown-fields: true`.
+///
+/// [`Self::Stored`] also keeps rc16's acceptance of `title`, `description`,
+/// `x-kubernetes-validations` and `properties.metadata` inside ordinary
+/// `allOf` / `anyOf` / `oneOf` / `not` branches, which upstream
+/// (`validateNestedValueValidation`, `AllowNestedXValidations=false` for CRDs)
+/// and [`Self::Strict`] refuse. Value validation is identical in both modes,
+/// and the schema itself is never rewritten.
+///
+/// The exceptions cover only shapes rc16 or upstream could persist. The
+/// canonical `allOf[0]` pair wrapper is an rc16 shape only when pure (docs
+/// allowed) and a current shape only without docs, rules or
+/// `properties.metadata`. A wrapper with `x-kubernetes-validations` (or docs
+/// beside other validations) is neither, so it is refused in both modes, and
+/// such a CRD is not served. Any other non-pure wrapper is a current shape
+/// only, so [`Self::Stored`] checks its whole nested subtree as
+/// [`Self::Strict`] does (a rule one `allOf` deeper is refused too). Operator note: a CEL rule inside any junctor
+/// branch is never evaluated. Move it to the field's own
+/// `x-kubernetes-validations` (where `self` is the field's value, an integer
+/// or a string for int-or-string) and remove it from the branch.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum SchemaAdmission {
+    /// A CRD create, or an update that changes this version's schema.
+    #[default]
+    Strict,
+    /// An API update leaving this version's schema unchanged: the legacy
+    /// shapes above stay admitted, but its defaults are validated as on
+    /// create (F-320 audit2 R5-3: upstream's CRD strategy runs
+    /// `ValidateDefaults` on every structural version of an update,
+    /// unchanged ones too; only the per-expression CEL cost is skipped for
+    /// them, `validation.go:221-249,958-969`), by
+    /// [`CompiledSchema::validate_defaults`].
+    Unchanged,
+    /// A persisted schema being served or migrated: load, refresh, watch and
+    /// both migration directions. The legacy shapes are admitted and the
+    /// defaults are not validated (upstream never validates a stored CRD it
+    /// loads), so a default a later release reads differently (an integer
+    /// above `i64::MAX`, now the `float64` upstream decodes, R4-1) never
+    /// withdraws a served CRD; a custom resource that gets such a default is
+    /// refused by value validation, as upstream refuses it. Every default is
+    /// still served pruned ([`CompiledSchema::prune_defaults`], R5-2).
+    /// `format` checks on defaults follow the same rule (F-333 audit2
+    /// A2-01): a `hostname` default `"a b"` that rc16 admitted (it ignored
+    /// that format) keeps its CRD served. Rollback caveat: an `ipv4` default
+    /// `"01.02.03.004"` (Go's sloppy parser allows leading zeros) is
+    /// admitted here but fails rc16's load-time default check, so rc16 would
+    /// stop serving that CRD; fix such defaults before a downgrade.
+    Stored,
+}
+
+impl SchemaAdmission {
+    /// Whether rc16's legacy structural shapes are admitted.
+    #[must_use]
+    pub const fn legacy_shapes(self) -> bool {
+        !matches!(self, Self::Strict)
+    }
+
+    /// Whether the caller must validate the `default` values
+    /// ([`CompiledSchema::validate_defaults`], upstream `ValidateDefaults`).
+    /// Compilation itself never does: it is upstream's `NewStructural` +
+    /// `ValidateStructural`.
+    #[must_use]
+    pub const fn validates_defaults(self) -> bool {
+        !matches!(self, Self::Stored)
+    }
+}
+
 impl Default for CompileOptions {
     fn default() -> Self {
         Self {
             crd_root: true,
+            admission: SchemaAdmission::Strict,
             scale: None,
             printer_columns: Vec::new(),
         }
@@ -394,7 +426,7 @@ impl CompiledSchema {
                 printer_columns,
                 has_embedded_resources: false,
             },
-            default_checks: Vec::new(),
+            stored: options.admission.legacy_shapes(),
         };
 
         let root = builder.compile_node(
@@ -403,7 +435,7 @@ impl CompiledSchema {
             NodeContext {
                 is_root: options.crd_root,
                 in_value_validation: false,
-                parent_int_or_string: false,
+                int_or_string_pattern_branch: false,
                 allow_int_or_string_any_of: false,
                 depth: 0,
             },
@@ -414,15 +446,6 @@ impl CompiledSchema {
             .nodes
             .iter()
             .any(SchemaNode::is_embedded_resource);
-
-        // Validate every schema `default` against its own compiled subtree after arena assembly.
-        let checks = std::mem::take(&mut builder.default_checks);
-        for (node_id, default_idx, path) in checks {
-            builder
-                .schema
-                .validate_compiled_default(node_id, default_idx, &path)?;
-        }
-
         Ok(builder.schema)
     }
 
@@ -535,6 +558,13 @@ impl CompiledSchema {
         self.enum_values.get(start..end).unwrap_or(&[])
     }
 
+    /// Whether the subtree at `id` declares a string format
+    /// ([`FLAG_FORMAT_DEPENDENT`]).
+    pub(crate) fn is_format_dependent(&self, id: SchemaNodeId) -> bool {
+        self.node(id)
+            .is_some_and(|n| n.flags & FLAG_FORMAT_DEPENDENT != 0)
+    }
+
     pub(crate) fn child_slice(&self, span: SchemaSpan) -> &[SchemaNodeId] {
         let start = span.start as usize;
         let end = start.saturating_add(span.len as usize);
@@ -545,44 +575,9 @@ impl CompiledSchema {
         self.strings.get(idx as usize).map_or("", String::as_str)
     }
 
-    fn validate_compiled_default(
-        &self,
-        node_id: SchemaNodeId,
-        default_idx: u32,
-        path: &str,
-    ) -> Result<(), SchemaError> {
-        let Some(default_doc) = self.defaults.get(default_idx as usize) else {
-            return Ok(());
-        };
-        // Enforce upstream `requirePrunedDefaults` (`defaulting/validation.go`):
-        // reject any schema default containing unknown fields that Pass 1 would prune.
-        let pruned = self.prune_doc_at(node_id, false, default_doc)?;
-        if !pruned.subtree_eq(pruned.root(), default_doc, default_doc.root()) {
-            return Err(schema_err(
-                SchemaErrorKind::InvalidDefault,
-                format_child_path(path, "default"),
-                "default value contains unknown fields that would be pruned",
-            ));
-        }
-        // Apply nested structural defaults (without pruning non-nullable nulls) to a
-        // working copy before validating against the compiled subtree.
-        let mut working = default_doc.clone();
-        let working_root = working.root();
-        crate::defaulting::apply_defaults_at(self, node_id, &mut working, working_root, false)?;
-        let errs = crate::validate::validate_at(self, node_id, &working, working.root());
-        if !errs.is_empty() {
-            let summary = errs
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("; ");
-            return Err(schema_err(
-                SchemaErrorKind::InvalidDefault,
-                format_child_path(path, "default"),
-                format!("default value does not satisfy schema: {summary}"),
-            ));
-        }
-        Ok(())
+    /// The raw `format` string of `sn` (`""` without one).
+    pub(crate) fn format_name(&self, sn: &SchemaNode) -> &str {
+        sn.format_name.map_or("", |i| self.str_by_idx(i))
     }
 }
 
@@ -592,14 +587,15 @@ const MAX_SCHEMA_DEPTH: usize = 128;
 struct NodeContext {
     is_root: bool,
     in_value_validation: bool,
-    parent_int_or_string: bool,
+    int_or_string_pattern_branch: bool,
     allow_int_or_string_any_of: bool,
     depth: usize,
 }
 
 struct Compiler {
     schema: CompiledSchema,
-    default_checks: Vec<(SchemaNodeId, u32, String)>,
+    /// [`SchemaAdmission::Stored`]: keep rc16's legacy acceptance.
+    stored: bool,
 }
 
 impl Compiler {
@@ -617,7 +613,7 @@ impl Compiler {
             ));
         }
         let schema_type = parse_and_validate_type(props, path, ctx)?;
-        validate_structural_rules(props, schema_type, path, ctx)?;
+        validate_structural_rules(props, schema_type, path, ctx, self.stored)?;
 
         // Structural completeness (`schema/complete.go`): any `properties` / `items`
         // referenced inside combinators must also be declared outside the combinator.
@@ -629,6 +625,11 @@ impl Compiler {
         let node_id = self.push_placeholder_node(path)?;
 
         let format = props.format.as_deref().map(FormatKind::parse);
+        let format_name = props
+            .format
+            .as_deref()
+            .map(|f| self.intern_string(f, path))
+            .transpose()?;
         let flags = build_flags(props, ctx);
 
         let compiled_props = self.compile_properties(props, path, ctx)?;
@@ -641,7 +642,7 @@ impl Compiler {
                 NodeContext {
                     is_root: false,
                     in_value_validation: ctx.in_value_validation,
-                    parent_int_or_string: false,
+                    int_or_string_pattern_branch: false,
                     allow_int_or_string_any_of: false,
                     depth: ctx.depth + 1,
                 },
@@ -649,7 +650,7 @@ impl Compiler {
             None => None,
         };
 
-        let default_idx = self.compile_default(props, node_id, path)?;
+        let default_idx = self.compile_default(props, path)?;
         let enum_span = self.compile_enums(&props.enum_values, path)?;
         let pattern_idx = self.compile_pattern(props.pattern.as_deref(), path)?;
         let numeric_idx = self.compile_numeric_bounds(props, path)?;
@@ -663,10 +664,29 @@ impl Compiler {
 
         let validations = self.compile_validations(&props.x_kubernetes_validations, path)?;
 
+        let mut flags = flags;
+        let sc = &self.schema;
+        let dependent = |id: SchemaNodeId| sc.is_format_dependent(id);
+        if format.is_some_and(FormatKind::is_string_format)
+            || sc
+                .prop_slice(compiled_props)
+                .iter()
+                .any(|p| dependent(p.node))
+            || items.is_some_and(dependent)
+            || matches!(additional_props, AdditionalPropsCompiled::Schema(id) if dependent(id))
+            || [all_of, any_of, one_of]
+                .into_iter()
+                .any(|span| sc.child_slice(span).iter().any(|&id| dependent(id)))
+            || not.is_some_and(dependent)
+        {
+            flags |= FLAG_FORMAT_DEPENDENT;
+        }
+
         if let Some(slot) = self.schema.nodes.get_mut(node_id.as_usize()) {
             *slot = SchemaNode {
                 schema_type,
                 format,
+                format_name,
                 flags,
                 list_type: props.x_kubernetes_list_type,
                 map_type: props.x_kubernetes_map_type,
@@ -698,6 +718,7 @@ impl Compiler {
         self.schema.nodes.push(SchemaNode {
             schema_type: None,
             format: None,
+            format_name: None,
             flags: 0,
             list_type: None,
             map_type: None,
@@ -750,7 +771,7 @@ impl Compiler {
                 NodeContext {
                     is_root: false,
                     in_value_validation: ctx.in_value_validation,
-                    parent_int_or_string: false,
+                    int_or_string_pattern_branch: false,
                     allow_int_or_string_any_of: false,
                     depth: ctx.depth + 1,
                 },
@@ -788,7 +809,7 @@ impl Compiler {
                     NodeContext {
                         is_root: false,
                         in_value_validation: ctx.in_value_validation,
-                        parent_int_or_string: false,
+                        int_or_string_pattern_branch: false,
                         allow_int_or_string_any_of: false,
                         depth: ctx.depth + 1,
                     },
@@ -971,7 +992,6 @@ impl Compiler {
     fn compile_default(
         &mut self,
         props: &JsonSchemaProps,
-        node_id: SchemaNodeId,
         path: &str,
     ) -> Result<Option<u32>, SchemaError> {
         let Some(def) = effective_default(&props.default) else {
@@ -981,7 +1001,6 @@ impl Compiler {
             schema_err(SchemaErrorKind::ArenaOverflow, path, "defaults table > u32")
         })?;
         self.schema.defaults.push(def.clone());
-        self.default_checks.push((node_id, idx, path.to_owned()));
         Ok(Some(idx))
     }
 
@@ -991,17 +1010,34 @@ impl Compiler {
         path: &str,
         ctx: NodeContext,
     ) -> Result<(SchemaSpan, SchemaSpan, SchemaSpan, Option<SchemaNodeId>), SchemaError> {
+        // Upstream `validateStructuralInvariants` (`schema/validation.go`) skips
+        // the two int-or-string `anyOf` patterns on every structural node, with or
+        // without `x-kubernetes-int-or-string` and `type`: a direct `anyOf:
+        // [{type: integer}, {type: string}]`, and the same `anyOf` inside the
+        // FIRST `allOf` entry (which may carry further value validations).
+        let structural = !ctx.in_value_validation;
+        let skip_first_all_of_any_of = structural
+            && props
+                .all_of
+                .first()
+                .is_some_and(|first| is_int_or_string_any_of_pattern(&first.any_of));
+        // Stored schemas also keep rc16's wider pair (legacy forms 1-3 of
+        // [`SchemaAdmission`]): either arm order, docs on the arms, and a pure
+        // wrapper at any `allOf` index, all under an int-or-string node.
+        let legacy_parent = self.stored && structural && props.x_kubernetes_int_or_string;
         let all_of = self.compile_all_of(
             &props.all_of,
             path,
-            props.x_kubernetes_int_or_string && !ctx.in_value_validation,
+            skip_first_all_of_any_of,
+            legacy_parent,
             ctx.depth,
         )?;
-        let allow_ios_any_of = (props.x_kubernetes_int_or_string && !ctx.in_value_validation)
-            || ctx.allow_int_or_string_any_of;
-        let strict_ios_any_of = allow_ios_any_of && is_strict_int_or_string_any_of(&props.any_of);
+        let skip_any_of = ((structural || ctx.allow_int_or_string_any_of)
+            && is_int_or_string_any_of_pattern(&props.any_of))
+            || ((legacy_parent || (self.stored && ctx.allow_int_or_string_any_of))
+                && is_rc16_int_or_string_pair(&props.any_of));
         let any_of =
-            self.compile_combinator(&props.any_of, "anyOf", path, strict_ios_any_of, ctx.depth)?;
+            self.compile_combinator(&props.any_of, "anyOf", path, skip_any_of, ctx.depth)?;
         let one_of = self.compile_combinator(&props.one_of, "oneOf", path, false, ctx.depth)?;
         let not = match &props.not {
             Some(sub) => Some(self.compile_node(
@@ -1010,7 +1046,7 @@ impl Compiler {
                 NodeContext {
                     is_root: false,
                     in_value_validation: true,
-                    parent_int_or_string: false,
+                    int_or_string_pattern_branch: false,
                     allow_int_or_string_any_of: false,
                     depth: ctx.depth + 1,
                 },
@@ -1024,7 +1060,8 @@ impl Compiler {
         &mut self,
         subs: &[JsonSchemaProps],
         path: &str,
-        parent_int_or_string: bool,
+        skip_first_any_of: bool,
+        legacy_parent: bool,
         depth: usize,
     ) -> Result<SchemaSpan, SchemaError> {
         if subs.is_empty() {
@@ -1034,18 +1071,45 @@ impl Compiler {
         let base = format_child_path(path, "allOf");
         for (i, sub) in subs.iter().enumerate() {
             let p = format!("{base}[{i}]");
-            let allow_ios_any_of = parent_int_or_string && is_int_or_string_allof_wrapper(sub);
-            ids.push(self.compile_node(
+            if self.stored
+                && skip_first_any_of
+                && i == 0
+                && !is_rc16_pair_wrapper(sub)
+                && (sub.title.is_some()
+                    || sub.description.is_some()
+                    || !sub.x_kubernetes_validations.is_empty()
+                    || sub.properties.contains_key("metadata"))
+            {
+                // Neither an rc16 shape nor a current one (see [`SchemaAdmission`]).
+                return Err(schema_err(
+                    SchemaErrorKind::StructuralViolation,
+                    &p,
+                    "the int-or-string allOf[0] pair wrapper must not carry x-kubernetes-validations, \
+                     title, description or properties.metadata (a rule there is never evaluated; \
+                     move it to the field's own x-kubernetes-validations)",
+                ));
+            }
+            let allow_ios_any_of =
+                (skip_first_any_of && i == 0) || (legacy_parent && is_rc16_pair_wrapper(sub));
+            // A canonical wrapper that is not rc16's pure shape is a current
+            // shape only (rc16 never admitted one with siblings), so its whole
+            // subtree follows the current restrictions even when Stored.
+            let current_only = skip_first_any_of && i == 0 && !is_rc16_pair_wrapper(sub);
+            let stored = self.stored;
+            self.stored = stored && !current_only;
+            let id = self.compile_node(
                 sub,
                 &p,
                 NodeContext {
                     is_root: false,
                     in_value_validation: true,
-                    parent_int_or_string: false,
+                    int_or_string_pattern_branch: false,
                     allow_int_or_string_any_of: allow_ios_any_of,
                     depth: depth + 1,
                 },
-            )?);
+            );
+            self.stored = stored;
+            ids.push(id?);
         }
         let start = u32::try_from(self.schema.combinator_children.len()).map_err(|_err| {
             schema_err(SchemaErrorKind::ArenaOverflow, path, "combinators > u32")
@@ -1062,7 +1126,7 @@ impl Compiler {
         subs: &[JsonSchemaProps],
         name: &str,
         path: &str,
-        parent_int_or_string: bool,
+        int_or_string_pattern_branch: bool,
         depth: usize,
     ) -> Result<SchemaSpan, SchemaError> {
         if subs.is_empty() {
@@ -1078,7 +1142,7 @@ impl Compiler {
                 NodeContext {
                     is_root: false,
                     in_value_validation: true,
-                    parent_int_or_string,
+                    int_or_string_pattern_branch,
                     allow_int_or_string_any_of: false,
                     depth: depth + 1,
                 },
@@ -1144,84 +1208,60 @@ fn effective_default(default: &Option<DynDoc>) -> Option<&DynDoc> {
     default.as_ref().filter(|d| !d.root_ref().is_null())
 }
 
-fn is_pure_type_only(props: &JsonSchemaProps, expected: &str) -> bool {
-    props.schema_type.as_deref() == Some(expected)
-        && props.format.is_none()
-        && effective_default(&props.default).is_none()
-        && !props.nullable
-        && props.required.is_empty()
-        && props.properties.is_empty()
-        && props.additional_properties.is_none()
-        && props.items.is_none()
-        && props.enum_values.is_empty()
-        && props.minimum.is_none()
-        && props.maximum.is_none()
-        && !props.exclusive_minimum
-        && !props.exclusive_maximum
-        && props.multiple_of.is_none()
-        && props.min_length.is_none()
-        && props.max_length.is_none()
-        && props.pattern.is_none()
-        && props.min_items.is_none()
-        && props.max_items.is_none()
-        && !props.unique_items
-        && props.min_properties.is_none()
-        && props.max_properties.is_none()
-        && props.all_of.is_empty()
-        && props.any_of.is_empty()
-        && props.one_of.is_empty()
-        && props.not.is_none()
-        && props.x_kubernetes_preserve_unknown_fields.is_none()
-        && !props.x_kubernetes_embedded_resource
-        && !props.x_kubernetes_int_or_string
-        && props.x_kubernetes_list_type.is_none()
-        && props.x_kubernetes_list_map_keys.is_empty()
-        && props.x_kubernetes_map_type.is_none()
-        && props.x_kubernetes_validations.is_empty()
+/// `props` is `{type: <expected>}` and nothing else, except `title` /
+/// `description` when `docs_ok`. Upstream compares a pair arm with
+/// `reflect.DeepEqual` against `intOrStringAnyOf`, so for it any other keyword,
+/// docs included, breaks the pattern (`docs_ok = false`).
+fn is_pure_type_only(props: &JsonSchemaProps, expected: &str, docs_ok: bool) -> bool {
+    if props.schema_type.as_deref() != Some(expected) {
+        return false;
+    }
+    let mut rest = props.clone();
+    rest.schema_type = None;
+    strip_ignorable(&mut rest, docs_ok);
+    rest == JsonSchemaProps::default()
 }
 
-fn is_strict_int_or_string_any_of(any_of: &[JsonSchemaProps]) -> bool {
+/// Clears what an exact-shape comparison ignores: a `null` default, and the
+/// docs when `docs_ok`.
+fn strip_ignorable(props: &mut JsonSchemaProps, docs_ok: bool) {
+    if effective_default(&props.default).is_none() {
+        props.default = None;
+    }
+    if docs_ok {
+        props.title = None;
+        props.description = None;
+    }
+}
+
+/// rc16's pair (legacy forms 1-2 of [`SchemaAdmission`]): either arm order,
+/// `title` / `description` allowed on the arms.
+fn is_rc16_int_or_string_pair(any_of: &[JsonSchemaProps]) -> bool {
     let [a, b] = any_of else {
         return false;
     };
-    (is_pure_type_only(a, "integer") && is_pure_type_only(b, "string"))
-        || (is_pure_type_only(a, "string") && is_pure_type_only(b, "integer"))
+    (is_pure_type_only(a, "integer", true) && is_pure_type_only(b, "string", true))
+        || (is_pure_type_only(a, "string", true) && is_pure_type_only(b, "integer", true))
 }
 
-fn is_int_or_string_allof_wrapper(sub: &JsonSchemaProps) -> bool {
-    is_strict_int_or_string_any_of(&sub.any_of)
-        && sub.schema_type.is_none()
-        && sub.format.is_none()
-        && effective_default(&sub.default).is_none()
-        && !sub.nullable
-        && sub.required.is_empty()
-        && sub.properties.is_empty()
-        && sub.additional_properties.is_none()
-        && sub.items.is_none()
-        && sub.enum_values.is_empty()
-        && sub.minimum.is_none()
-        && sub.maximum.is_none()
-        && !sub.exclusive_minimum
-        && !sub.exclusive_maximum
-        && sub.multiple_of.is_none()
-        && sub.min_length.is_none()
-        && sub.max_length.is_none()
-        && sub.pattern.is_none()
-        && sub.min_items.is_none()
-        && sub.max_items.is_none()
-        && !sub.unique_items
-        && sub.min_properties.is_none()
-        && sub.max_properties.is_none()
-        && sub.all_of.is_empty()
-        && sub.one_of.is_empty()
-        && sub.not.is_none()
-        && sub.x_kubernetes_preserve_unknown_fields.is_none()
-        && !sub.x_kubernetes_embedded_resource
-        && !sub.x_kubernetes_int_or_string
-        && sub.x_kubernetes_list_type.is_none()
-        && sub.x_kubernetes_list_map_keys.is_empty()
-        && sub.x_kubernetes_map_type.is_none()
-        && sub.x_kubernetes_validations.is_empty()
+/// rc16's `allOf` wrapper (legacy form 3): only an rc16 pair, plus docs.
+fn is_rc16_pair_wrapper(sub: &JsonSchemaProps) -> bool {
+    if !is_rc16_int_or_string_pair(&sub.any_of) {
+        return false;
+    }
+    let mut rest = sub.clone();
+    rest.any_of.clear();
+    strip_ignorable(&mut rest, true);
+    rest == JsonSchemaProps::default()
+}
+
+/// Upstream `intOrStringAnyOf`: exactly `[{type: integer}, {type: string}]`,
+/// in that order (`isIntOrStringAnyOfPattern` / `isIntOrStringAllOfPattern`).
+fn is_int_or_string_any_of_pattern(any_of: &[JsonSchemaProps]) -> bool {
+    let [a, b] = any_of else {
+        return false;
+    };
+    is_pure_type_only(a, "integer", false) && is_pure_type_only(b, "string", false)
 }
 
 fn validate_node_combinators_complete(
@@ -1322,7 +1362,7 @@ fn parse_and_validate_type(
 
     if ctx.in_value_validation {
         if parsed.is_some()
-            && !(ctx.parent_int_or_string
+            && !(ctx.int_or_string_pattern_branch
                 && matches!(parsed, Some(SchemaType::Integer | SchemaType::String)))
         {
             return Err(schema_err(
@@ -1360,6 +1400,7 @@ fn validate_structural_rules(
     schema_type: Option<SchemaType>,
     path: &str,
     ctx: NodeContext,
+    stored: bool,
 ) -> Result<(), SchemaError> {
     if props.unique_items {
         return Err(schema_err(
@@ -1369,7 +1410,7 @@ fn validate_structural_rules(
         ));
     }
     if ctx.in_value_validation {
-        return validate_value_validation_branch(props, path);
+        return validate_value_validation_branch(props, path, stored);
     }
 
     if props.x_kubernetes_preserve_unknown_fields == Some(false) {
@@ -1403,19 +1444,24 @@ fn validate_structural_rules(
         ));
     }
 
+    // Upstream `validateExtensions`: these are the only structural rules on
+    // `x-kubernetes-int-or-string` (a `type`, `properties` or `items` next to it
+    // is allowed; object writes then accept integer or string, F-320).
     if props.x_kubernetes_int_or_string {
-        if schema_type.is_some() {
+        // Legacy form 4 of [`SchemaAdmission`]: rc16 admitted it untyped.
+        let legacy = stored && schema_type.is_none();
+        if props.x_kubernetes_preserve_unknown_fields == Some(true) && !legacy {
             return Err(schema_err(
                 SchemaErrorKind::StructuralViolation,
-                path,
-                "x-kubernetes-int-or-string must not also set `type`",
+                format_child_path(path, "x-kubernetes-preserve-unknown-fields"),
+                "x-kubernetes-preserve-unknown-fields must be false if x-kubernetes-int-or-string is true",
             ));
         }
-        if !props.properties.is_empty() || props.items.is_some() {
+        if props.x_kubernetes_embedded_resource {
             return Err(schema_err(
                 SchemaErrorKind::StructuralViolation,
-                path,
-                "x-kubernetes-int-or-string must not declare properties or items",
+                format_child_path(path, "x-kubernetes-embedded-resource"),
+                "x-kubernetes-embedded-resource must be false if x-kubernetes-int-or-string is true",
             ));
         }
     }
@@ -1462,7 +1508,38 @@ fn validate_structural_rules(
 fn validate_value_validation_branch(
     props: &JsonSchemaProps,
     path: &str,
+    stored: bool,
 ) -> Result<(), SchemaError> {
+    // Upstream `validateNestedValueValidation` (`schema/validation.go:362-369`):
+    // no docs and (CRDs: `AllowNestedXValidations=false`) no CEL rules under a
+    // junctor, since a nested rule would never be evaluated, and no
+    // `properties.metadata` at any nested node. Stored schemas keep rc16's
+    // acceptance.
+    if !stored {
+        if props.properties.contains_key("metadata") {
+            return Err(schema_err(
+                SchemaErrorKind::StructuralViolation,
+                format_child_path(&format_child_path(path, "properties"), "metadata"),
+                "properties.metadata must not be specified in a nested context (allOf/anyOf/oneOf/not)",
+            ));
+        }
+        for (set, key) in [
+            (props.title.is_some(), "title"),
+            (props.description.is_some(), "description"),
+            (
+                !props.x_kubernetes_validations.is_empty(),
+                "x-kubernetes-validations",
+            ),
+        ] {
+            if set {
+                return Err(schema_err(
+                    SchemaErrorKind::StructuralViolation,
+                    format_child_path(path, key),
+                    format!("{key} is forbidden inside allOf/anyOf/oneOf/not"),
+                ));
+            }
+        }
+    }
     if effective_default(&props.default).is_some() {
         return Err(schema_err(
             SchemaErrorKind::StructuralViolation,
@@ -1653,9 +1730,10 @@ fn validate_list_map_keys(props: &JsonSchemaProps, path: &str) -> Result<(), Sch
                 format!("list-map-key {key:?} must not be nullable"),
             ));
         }
+        // A declared `type` decides (upstream rejects an `object` / `array`
+        // key even with int-or-string, F-320); an untyped key must be int-or-string.
         let key_type = key_prop.schema_type.as_deref().and_then(SchemaType::parse);
-        let scalar_ok =
-            key_prop.x_kubernetes_int_or_string || key_type.is_some_and(SchemaType::is_scalar);
+        let scalar_ok = key_type.map_or(key_prop.x_kubernetes_int_or_string, SchemaType::is_scalar);
         if !scalar_ok {
             return Err(schema_err(
                 SchemaErrorKind::StructuralViolation,

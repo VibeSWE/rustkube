@@ -185,8 +185,55 @@ fn history(with_rejects: bool) -> Vec<Ev> {
                 None,
             ),
         ));
+        // F-320 audit2 R7-3 ruling: only the envelope rejects a custom
+        // resource (undecodable JSON, a wrong kind, a name that does not
+        // match its key, no uid); `bad` above only fails a value check.
         h.push(put(
             18,
+            "/registry/example.com/widgets/demo/bad-json",
+            b"{not json".to_vec(),
+        ));
+        h.push(put(
+            19,
+            "/registry/example.com/widgets/demo/bad-kind",
+            cr(
+                "example.com/v1",
+                "Gadget",
+                Some("demo"),
+                "bad-kind",
+                "b0000000-0000-4000-8000-000000000019",
+                json!({"size": 1}),
+                None,
+            ),
+        ));
+        h.push(put(
+            20,
+            "/registry/example.com/widgets/demo/bad-name",
+            cr(
+                "example.com/v1",
+                "Widget",
+                Some("demo"),
+                "other",
+                "b0000000-0000-4000-8000-000000000020",
+                json!({"size": 1}),
+                None,
+            ),
+        ));
+        h.push(put(
+            21,
+            "/registry/example.com/widgets/demo/bad-uid",
+            cr(
+                "example.com/v1",
+                "Widget",
+                Some("demo"),
+                "bad-uid",
+                "",
+                json!({"size": 1}),
+                None,
+            ),
+        ));
+        h.push(put(
+            22,
             "/registry/unknown.io/things/demo/x",
             b"{}".to_vec(),
         ));
@@ -656,7 +703,7 @@ fn import(args: &[&str]) -> (u8, Value, String) {
 }
 
 /// Opens `<data_dir>/store` exactly like `rustkube-server-single` (durable mode).
-fn open_imported(data_dir: &Path) -> RaftStore {
+pub(super) fn open_imported(data_dir: &Path) -> RaftStore {
     let store = data_dir.join("store");
     let cfg = LinuxStoreConfig {
         dir: store.join("wal"),
@@ -893,25 +940,68 @@ fn rejects_fail_closed_and_are_listed() {
         .iter()
         .map(|i| i["key"].as_str().unwrap())
         .collect();
+    // F-320 audit2 R7-3 (ruling, deliberate change): a value-check failure
+    // (`bad`: `size: "big"` against `type: integer`) no longer rejects; only
+    // the envelope does.
     assert_eq!(
         rejects,
         [
-            "/registry/example.com/widgets/demo/bad",
+            "/registry/example.com/widgets/demo/bad-json",
+            "/registry/example.com/widgets/demo/bad-kind",
+            "/registry/example.com/widgets/demo/bad-name",
+            "/registry/example.com/widgets/demo/bad-uid",
             "/registry/unknown.io/things/demo/x"
         ]
     );
-    assert!(
-        v["rejects"][0]["reason"]
-            .as_str()
-            .unwrap()
-            .contains("schema"),
-        "{v}"
-    );
+    let reasons: Vec<&str> = v["rejects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["reason"].as_str().unwrap())
+        .collect();
+    for (reason, want) in reasons.iter().zip([
+        "stored as JSON",
+        "kind `Gadget` is not `Widget`",
+        "does not match its key",
+        "missing metadata.uid",
+    ]) {
+        assert!(reason.contains(want), "{reason} lacks {want}: {v}");
+    }
     assert!(!dd.exists());
 
-    let (code, v, _) = import(&[s(&snap), "--data-dir", s(&dd), "--skip-rejects"]);
+    let (code, v, err) = import(&[s(&snap), "--data-dir", s(&dd), "--skip-rejects"]);
     assert_eq!(code, 0, "{v}");
-    assert_eq!(v["custom_resources"], 3);
+    assert_eq!(v["custom_resources"], 4);
+    assert_eq!(v["rejected"], 5, "{v}");
+    // `bad` is imported byte for byte and listed, without its value.
+    assert_eq!(v["value_findings_total"], 1, "{v}");
+    assert_eq!(
+        v["value_findings"],
+        json!([{"kind": "Widget", "resource": "widgets.example.com", "namespace": "demo", "name": "bad",
+            "field": "spec.size", "reason": "FieldValueTypeInvalid"}]),
+        "{v}"
+    );
+    assert!(
+        err.contains("1 value check finding(s)")
+            && err.contains("Widget widgets.example.com demo/bad spec.size: FieldValueTypeInvalid")
+            && !err.contains("big"),
+        "{err}"
+    );
+    let store = open_imported(&dd);
+    let (_, m) = entries(&store);
+    store.shutdown();
+    let (_, src) = history(true)
+        .into_iter()
+        .filter(|e| e.key == "/registry/example.com/widgets/demo/bad")
+        .find_map(|e| match e.op {
+            Op::Put(v) => Some((e.rev, v)),
+            Op::Del => None,
+        })
+        .unwrap();
+    let got = m
+        .get("/registry/crds/example.com/widgets/demo/bad")
+        .unwrap();
+    assert_eq!(&got.value[..], &src[..]);
 }
 
 #[test]
@@ -1266,6 +1356,109 @@ fn only_the_exact_health_probe_key_is_skipped() {
     );
     let skipped: Vec<&str> = p.report.skipped.iter().map(|i| i.key.as_str()).collect();
     assert_eq!(skipped, ["/registry/health"]);
+}
+
+/// F-320: an existing CRD whose `status.restoreSize` is `type: string` +
+/// `x-kubernetes-int-or-string` (external-snapshotter's VolumeSnapshot, which
+/// upstream accepts) imports, because the import compiles CRDs with the
+/// server's own `rk_crd::compile_crd`. Its objects then import with
+/// `restoreSize` as an integer and as a string, unchanged.
+#[test]
+fn f320_typed_int_or_string_crd_and_its_objects_import() {
+    let restore = json!({"type": "string", "x-kubernetes-int-or-string": true,
+        "pattern": "^(\\+|-)?(([0-9]+(\\.[0-9]*)?)|(\\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\\+|-)?(([0-9]+(\\.[0-9]*)?)|(\\.[0-9]+))))?$"});
+    let mut def: Value = serde_json::from_slice(&crd(
+        "snapshot.storage.k8s.io",
+        "volumesnapshots",
+        "VolumeSnapshot",
+        true,
+        &[("v1", true)],
+        "c0000000-0000-4000-8000-000000000320",
+    ))
+    .unwrap();
+    let ver = &mut def["spec"]["versions"][0];
+    ver["schema"]["openAPIV3Schema"]["properties"]["status"]["properties"]["restoreSize"] = restore;
+    ver["subresources"] = json!({"status": {}});
+    let group = "snapshot.storage.k8s.io";
+    let snap = |name: &str, uid: &str, size: Value| {
+        cr(
+            "snapshot.storage.k8s.io/v1",
+            "VolumeSnapshot",
+            Some("default"),
+            name,
+            uid,
+            json!({"size": 1}),
+            Some(json!({"phase": "Ready", "restoreSize": size})),
+        )
+    };
+    let as_bool = snap(
+        "as-bool",
+        "b0000000-0000-4000-8000-000000000323",
+        json!(true),
+    );
+    let p = plan::plan(&source(vec![
+        skv(
+            b"/registry/apiextensions.k8s.io/customresourcedefinitions/volumesnapshots.snapshot.storage.k8s.io",
+            2,
+            serde_json::to_vec(&def).unwrap(),
+        ),
+        skv(
+            b"/registry/snapshot.storage.k8s.io/volumesnapshots/default/as-int",
+            3,
+            snap("as-int", "b0000000-0000-4000-8000-000000000321", json!(1_073_741_824_i64)),
+        ),
+        skv(
+            b"/registry/snapshot.storage.k8s.io/volumesnapshots/default/as-string",
+            4,
+            snap("as-string", "b0000000-0000-4000-8000-000000000322", json!("10Gi")),
+        ),
+        skv(
+            b"/registry/snapshot.storage.k8s.io/volumesnapshots/default/as-bool",
+            5,
+            as_bool.clone(),
+        ),
+    ]));
+    // A boolean is neither: the server's schema refuses it on a write, but
+    // the import copies it unchanged and lists it (F-320 audit2 R7-3 ruling,
+    // deliberate change: upstream keeps serving such a stored object).
+    assert!(p.report.rejects.is_empty(), "{:?}", p.report.rejects);
+    assert_eq!((p.report.crds.len(), p.report.custom_resources), (1, 3));
+    let f = &p.report.value_findings;
+    let at = |v: &plan::ValueFinding| {
+        (
+            v.resource.clone(),
+            v.namespace.clone(),
+            v.name.clone(),
+            v.field.clone(),
+        )
+    };
+    let want = (
+        "volumesnapshots.snapshot.storage.k8s.io".to_owned(),
+        "default".to_owned(),
+        "as-bool".to_owned(),
+        "status.restoreSize".to_owned(),
+    );
+    assert!(
+        f.total >= 1
+            && f.total == u64::try_from(f.items.len()).unwrap()
+            && f.items
+                .iter()
+                .all(|v| v.kind == "VolumeSnapshot" && at(v) == want),
+        "{f:?}"
+    );
+    for (name, size) in [
+        ("as-int", json!(1_073_741_824_i64)),
+        ("as-string", json!("10Gi")),
+        ("as-bool", json!(true)),
+    ] {
+        let key = format!("/registry/crds/{group}/volumesnapshots/default/{name}");
+        let (bytes, _) = plan_value(&p, key.as_bytes()).unwrap_or_else(|| panic!("{key}"));
+        if name == "as-bool" {
+            assert_eq!(bytes, as_bool, "reporting must not rewrite the value");
+        }
+        let obj: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(obj["status"]["restoreSize"], size, "{name}");
+    }
 }
 
 #[test]

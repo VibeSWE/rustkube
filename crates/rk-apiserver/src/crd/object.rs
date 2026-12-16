@@ -61,30 +61,60 @@ pub(crate) fn decode_body(
     body: &[u8],
     fv: FieldValidation,
 ) -> ApiResult<(Value, Vec<String>)> {
+    decode_write(ver, body, fv, None)
+}
+
+fn strict_error(d: &[rk_schema::FieldDiagnostic]) -> ApiError {
+    let list: Vec<String> = d.iter().map(diagnostic).collect();
+    ApiError::bad_request(format!("strict decoding error: {}", list.join(", ")))
+}
+
+/// [`decode_body`] for a write to the stored object `old` (as version `ver`
+/// shows it; `None` for a new object). F-320 audit2 R7-1: the body is pruned
+/// as a request body, except that a value under a boolean
+/// `additionalProperties` that the request leaves equal to the stored one
+/// is kept whole, as rc16 stored and served it
+/// ([`rk_schema::CompiledSchema::ratchet_stored`]).
+pub(crate) fn decode_write(
+    ver: &CompiledVersion,
+    body: &[u8],
+    fv: FieldValidation,
+    old: Option<&Value>,
+) -> ApiResult<(Value, Vec<String>)> {
     if body.is_empty() {
         return Err(ApiError::bad_request("the request body must not be empty"));
     }
-    let r = ver
-        .schema
-        .decode_and_prune(body, schema_mode(fv))
-        .map_err(|e| {
-            if let Some(d) = e.strict_diagnostics() {
-                let list: Vec<String> = d.iter().map(diagnostic).collect();
-                return ApiError::bad_request(format!(
-                    "strict decoding error: {}",
-                    list.join(", ")
-                ));
-            }
-            ApiError::bad_request(e.to_string())
-        })?;
-    let mut doc = r.doc;
+    let old = match old {
+        Some(o) if ver.schema.has_stored_relaxation() => Some(value_doc(o)?),
+        _ => None,
+    };
+    let decoded = match old {
+        Some(_) => ver.schema.decode_and_prune_stored(body, schema_mode(fv)),
+        None => ver.schema.decode_and_prune(body, schema_mode(fv)),
+    };
+    let r = decoded.map_err(|e| match e.strict_diagnostics() {
+        Some(d) => strict_error(d),
+        None => ApiError::bad_request(e.to_string()),
+    })?;
+    let (mut doc, mut diags) = (r.doc, r.warnings);
+    if let Some(old) = old.as_ref() {
+        let kept = ver
+            .schema
+            .ratchet_stored(&doc, old, schema_mode(fv))
+            .map_err(|e| internal("pruning failed", e.message()))?;
+        if fv == FieldValidation::Strict && !kept.unknown.is_empty() {
+            return Err(strict_error(&kept.unknown));
+        }
+        doc = kept.doc;
+        diags.extend(kept.unknown);
+    }
     ver.schema
         .apply_defaults(&mut doc)
         .map_err(|e| internal("defaulting failed", e.message()))?;
     let mut warnings = if fv == FieldValidation::Ignore {
         Vec::new()
     } else {
-        r.warnings.iter().map(diagnostic).collect()
+        diags.iter().map(diagnostic).collect()
     };
     let mut v = doc_value(&doc)?;
     if !v.is_object() {
@@ -395,14 +425,39 @@ fn coerce(mut obj: Value, crd: &CompiledCrd, to: &CompiledVersion) -> ApiResult<
         o.insert("kind".to_owned(), Value::from(crd.names.kind.clone()));
     }
     let doc = value_doc(&obj)?;
+    // F-320 audit2 R7-1: stored data is never pruned harder than rc16 did.
     let mut doc = to
         .schema
-        .prune_doc(&doc)
+        .prune_stored(&doc)
         .map_err(|e| internal("pruning failed", e.message()))?;
     to.schema
         .apply_defaults(&mut doc)
         .map_err(|e| internal("defaulting failed", e.message()))?;
     doc_value(&doc)
+}
+
+/// Finish pruning a write candidate after a merge, a mutation or a
+/// change of schema. Conversion preserves stored data, but the candidate
+/// can also contain new fields. Only an unchanged value at the same path
+/// in this attempt's old object is entitled to stored pruning. As with
+/// other post-decode pruning, these are not client decoding diagnostics.
+pub(crate) fn ratchet_candidate(
+    obj: Value,
+    ver: &CompiledVersion,
+    old: Option<&Value>,
+) -> ApiResult<Value> {
+    if !ver.schema.has_stored_relaxation() {
+        return Ok(obj);
+    }
+    let old = match old {
+        Some(o) => value_doc(o)?,
+        None => DynDoc::null(),
+    };
+    let kept = ver
+        .schema
+        .ratchet_stored(&value_doc(&obj)?, &old, rk_schema::FieldValidation::Ignore)
+        .map_err(|e| internal("pruning failed", e.message()))?;
+    doc_value(&kept.doc)
 }
 
 /// Storage bytes of `obj` (converted to the storage version, no
@@ -413,7 +468,9 @@ pub(crate) fn encode_storage(obj: &Value, crd: &CompiledCrd) -> ApiResult<Vec<u8
         .ok_or_else(|| ApiError::internal("custom resource definition has no storage version"))?;
     let mut v = convert(obj.clone(), crd, storage)?;
     set_rv(&mut v, "");
-    serde_json::to_vec(&v).map_err(|e| internal("failed to encode object", e))
+    // F-347: stored bytes carry Go's float spelling (`1`, not `1.0`), as
+    // upstream's etcd values do; rc16 `1.0` still decodes to the same value.
+    rk_crd::gojson::to_vec(&v).map_err(|e| internal("failed to encode object", e))
 }
 
 /// The part of a request-version object a subresource write splices into
@@ -457,7 +514,7 @@ fn status_pruned(s: Option<&Value>, ver: &CompiledVersion) -> ApiResult<Option<V
     let doc = value_doc(&status_only(s))?;
     let doc = ver
         .schema
-        .prune_doc(&doc)
+        .prune_stored(&doc)
         .map_err(|e| internal("pruning failed", e.message()))?;
     Ok(doc_value(&doc)?.get("status").cloned())
 }
@@ -632,7 +689,7 @@ pub(crate) fn splice_storage(
     }
     let mut v = convert(stored, crd, storage)?;
     set_rv(&mut v, "");
-    serde_json::to_vec(&v).map_err(|e| internal("failed to encode object", e))
+    rk_crd::gojson::to_vec(&v).map_err(|e| internal("failed to encode object", e))
 }
 
 /// `new` (a client's object at some version) with every member of the
@@ -953,15 +1010,29 @@ pub(crate) fn put_status(obj: &mut Value, status: Option<Value>) {
     }
 }
 
+/// Which part of a custom resource a write validates against the schema.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Scope {
+    /// The main resource (create, update, `/scale`): the whole object.
+    Object,
+    /// A `/status` write: only `status`, from the status schema's own node
+    /// (`customresource/validator.go:111-113`): causes are
+    /// `status.<path>`, messages name the path below `status`, and nothing
+    /// else (such as an unchanged `metadata.name` a later schema rejects) is
+    /// revalidated (F-333 audit2 A2-03/A2-06).
+    Status,
+}
+
 /// Validation of a custom resource write: metadata (create or update),
-/// structural schema (with KEP-4008 ratcheting on update) and
-/// `x-kubernetes-validations` (with `oldSelf` correlation).
+/// structural schema (with KEP-4008 ratcheting on update; see [`Scope`])
+/// and `x-kubernetes-validations` (with `oldSelf` correlation).
 pub(crate) fn validate(
     crd: &CompiledCrd,
     ver: &CompiledVersion,
     obj: &Value,
     meta: &ObjectMeta,
     old: Option<(&Value, &ObjectMeta)>,
+    scope: Scope,
 ) -> ApiResult<()> {
     let mp = FieldPath::new("metadata");
     let mut errs = validate_generic_object_meta(meta, crd.namespaced, name_is_dns_subdomain, &mp);
@@ -977,9 +1048,12 @@ pub(crate) fn validate(
         Some((o, _)) => Some(value_doc(o)?),
         None => None,
     };
-    let schema_errs = match &old_doc {
-        Some(od) => ver.schema.validate_update(&doc, od),
-        None => ver.schema.validate(&doc),
+    let schema_errs = match (&old_doc, scope) {
+        (od, Scope::Status) => ver
+            .schema
+            .validate_update_property("status", &doc, od.as_ref()),
+        (Some(od), Scope::Object) => ver.schema.validate_update(&doc, od),
+        (None, Scope::Object) => ver.schema.validate(&doc),
     };
     causes.extend(
         schema_errs

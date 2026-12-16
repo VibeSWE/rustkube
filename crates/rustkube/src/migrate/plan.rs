@@ -5,7 +5,10 @@
 //!   server's own storage codec, defaulted, validated (`rk_crd::validation`) and
 //!   compiled (`rk_crd::compile`) before any custom resource is looked at; a custom
 //!   resource is only accepted for a CRD that compiled, under one of its declared
-//!   versions, and when it validates against that version's structural schema.
+//!   versions, with its kind, name, namespace and `uid` matching its key, and
+//!   when it decodes against that version's structural schema. Value checks
+//!   (type, enum, format, range) are report-only ([`ValueFinding`]): upstream
+//!   keeps serving such a stored object, so its bytes move unchanged.
 //! * **Built-ins** are decoded with the served kind's own `ApiKind` storage codec
 //!   (protobuf envelopes pass through byte-for-byte; JSON-stored objects —
 //!   `--storage-media-type=application/json` or a bundle — are transcoded to the
@@ -116,6 +119,61 @@ pub struct Item {
     pub mandatory: bool,
 }
 
+/// A field of a custom resource that fails the current value checks of its
+/// schema (type, enum, format, range, …). Report-only (F-320 audit2 R7-3,
+/// F-333-A2-R3-1, F-347-A2-1): both migration directions copy the bytes
+/// unchanged and never reject or skip the object for it, as upstream keeps
+/// serving such a stored object (it never validates on read, and a write
+/// that leaves the value unchanged ratchets it). Names no values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValueFinding {
+    /// The custom resource's kind.
+    pub kind: String,
+    /// `<plural>.<group>`.
+    pub resource: String,
+    /// Namespace (empty for a cluster-scoped resource).
+    pub namespace: String,
+    /// Name.
+    pub name: String,
+    /// The field path of the finding.
+    pub field: String,
+    /// The upstream reason (`FieldValueTypeInvalid`, …).
+    pub reason: String,
+}
+
+/// The report-only value findings of a migration ([`ValueFinding`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ValueFindings {
+    /// The findings of every affected custom resource.
+    pub items: Vec<ValueFinding>,
+    /// Number of findings.
+    pub total: u64,
+}
+
+impl ValueFindings {
+    /// Records the findings `errs` of the custom resource `namespace/name`
+    /// of `resource`.
+    pub(crate) fn note(
+        &mut self,
+        resource: &str,
+        kind: &str,
+        (namespace, name): (&str, &str),
+        errs: &rk_schema::ErrorList,
+    ) {
+        for e in errs.iter() {
+            self.total = self.total.saturating_add(1);
+            self.items.push(ValueFinding {
+                kind: kind.to_owned(),
+                resource: resource.to_owned(),
+                namespace: namespace.to_owned(),
+                name: name.to_owned(),
+                field: e.field.clone(),
+                reason: e.kind.as_k8s_reason().to_owned(),
+            });
+        }
+    }
+}
+
 /// One `ClusterTrustBundle` converted from `certificates.k8s.io/v1beta1` to
 /// `certificates.k8s.io/v1` during import planning.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -213,6 +271,9 @@ pub struct Report {
     pub skipped: Vec<Item>,
     /// Not importable faithfully (with reasons).
     pub rejects: Vec<Item>,
+    /// Custom resources imported unchanged that fail current value checks
+    /// (report-only).
+    pub value_findings: ValueFindings,
     /// PersistentVolumes failing the local-path adoption precheck guard
     /// (sorted by PV name).
     pub pv_adoption_issues: Vec<PvAdoptionIssue>,
@@ -996,7 +1057,8 @@ impl Planner {
             return Err(e);
         }
         rk_crd::validation::set_defaults(&mut crd);
-        let errs = rk_crd::validation::validate_crd(&crd);
+        // Persisted objects: F-320 ratcheting keeps CRDs an older release admitted.
+        let errs = rk_crd::validation::validate_stored_crd(&crd);
         if !errs.is_empty() {
             return Err(format!("invalid CustomResourceDefinition: {errs}"));
         }
@@ -1222,19 +1284,27 @@ impl Planner {
         if s("uid").is_empty() {
             return Err("missing metadata.uid".to_owned());
         }
-        let doc = version
+        let mut doc = version
             .schema
-            .decode_and_prune(&kv.value, rk_schema::FieldValidation::Ignore)
+            .decode_and_prune_stored(&kv.value, rk_schema::FieldValidation::Ignore)
             .map_err(|e| format!("does not decode against the `{ver}` schema: {e}"))?;
-        let errs = version.schema.validate(&doc.doc);
+        // Report-only (F-320 audit2 R7-3): the bytes are imported unchanged.
+        let resource = format!("{}.{}", crd.spec_plural, crd.group);
+        let errs = version.schema.validate_persisted(&doc.doc);
         if !errs.is_empty() {
             let detail: Vec<String> = errs.iter().map(ToString::to_string).collect();
             return Err(format!(
-                "fails `{}/{ver}` schema validation: {}",
-                crd.name,
+                "is not a stored custom resource: {}",
                 detail.join("; ")
             ));
         }
+        // Compare with schema enums in Go's number domain. Only this
+        // temporary view changes, never the transferred kv.value.
+        doc.doc.normalize_go_numbers();
+        let errs = version.schema.persisted_value_findings(&doc.doc);
+        self.report
+            .value_findings
+            .note(&resource, kind, (ns, name), &errs);
         let mut new_key = rk_crd::storage_prefix(&crd.group, &crd.spec_plural);
         new_key.push_str(tail);
         self.report.passthrough += 1;

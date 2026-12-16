@@ -46,13 +46,20 @@
 pub mod cel;
 pub mod compile;
 pub mod conversion;
+pub mod gojson;
+mod meta_coerce;
 pub mod registry;
 pub mod reserved;
+pub mod semantic;
 pub mod status;
 pub mod table;
 pub mod validation;
+pub mod warnings;
 
-pub use compile::{CompiledCrd, CompiledVersion, PrinterColumn, ScalePaths, compile_crd};
+pub use compile::{
+    CompiledCrd, CompiledVersion, PrinterColumn, ScalePaths, SchemaAdmission, compile_crd,
+    compile_version_as, compile_version_with, old_has_unpruned_defaults, spec_digest,
+};
 pub use conversion::{ConversionFuture, ConversionTransport, WebhookConverter};
 pub use registry::{CrdRegistry, TypeRegistry};
 pub use reserved::BuiltinNames;

@@ -48,8 +48,26 @@ impl Https {
         )
     }
 
+    // Boxed: keeps every caller's future under `clippy::large_futures`.
     async fn send(&self, method: &str, path: &str, body: Option<&Value>) -> Reply {
         let bytes = body.map_or_else(Bytes::new, |b| Bytes::from(b.to_string()));
+        Box::pin(self.send_bytes(method, path, "application/json", bytes)).await
+    }
+
+    /// Server-side apply of `body` (YAML or JSON) as
+    /// `application/apply-patch+yaml`, like `kubectl apply --server-side`.
+    pub(super) async fn apply_body(&self, path: &str, body: &str) -> Reply {
+        let bytes = Bytes::from(body.to_owned());
+        Box::pin(self.send_bytes("PATCH", path, "application/apply-patch+yaml", bytes)).await
+    }
+
+    async fn send_bytes(
+        &self,
+        method: &str,
+        path: &str,
+        content_type: &str,
+        bytes: Bytes,
+    ) -> Reply {
         let (code, headers, body) = raw_https_exchange_body(
             self.addr,
             method,
@@ -58,7 +76,7 @@ impl Https {
             Some((&self.cert, &self.key)),
             &[
                 ("accept", "application/json"),
-                ("content-type", "application/json"),
+                ("content-type", content_type),
             ],
             bytes,
         )
@@ -83,6 +101,26 @@ impl Https {
 
     pub(super) async fn post(&self, path: &str, body: &Value) -> Reply {
         self.send("POST", path, Some(body)).await
+    }
+
+    /// `method` with exactly the JSON bytes `body` (number spellings such
+    /// as `1e3` or `1.0` that a `Value` would rewrite).
+    pub(super) async fn send_raw(&self, method: &str, path: &str, body: &str) -> Reply {
+        let bytes = Bytes::from(body.to_owned());
+        Box::pin(self.send_bytes(method, path, "application/json", bytes)).await
+    }
+
+    /// `method` with exactly the bytes `body` as `content_type` (a merge
+    /// patch or JSON Patch).
+    pub(super) async fn send_typed(
+        &self,
+        method: &str,
+        path: &str,
+        content_type: &str,
+        body: &str,
+    ) -> Reply {
+        let bytes = Bytes::from(body.to_owned());
+        Box::pin(self.send_bytes(method, path, content_type, bytes)).await
     }
 
     /// Sends only an HTTP/1.1 POST header declaring `content_len` bytes and reads
@@ -132,7 +170,7 @@ impl Https {
 #[derive(Debug)]
 pub(super) struct Reply {
     pub(super) code: u16,
-    warnings: Vec<String>,
+    pub(super) warnings: Vec<String>,
     pub(super) json: Value,
     pub(super) text: String,
 }

@@ -728,7 +728,11 @@ impl<S: KvStore> ApiPipeline<S> {
         }
         let r = match self.hooks.client.tls_config(&w.ca_bundle) {
             Err(e) => Err(e),
-            Ok(_cached) => self.post_review(w, w.review_body(&request), deadline).await,
+            // F-347: webhooks decode with Go; send Go's float spelling.
+            Ok(_cached) => {
+                let body = rk_crd::gojson::to_vec(&w.review(&request)).unwrap_or_default();
+                self.post_review(w, body, deadline).await
+            }
         };
         let parsed = r.and_then(|body| w.parse_response(&body, &uid).map_err(CallError::Call));
         match parsed {

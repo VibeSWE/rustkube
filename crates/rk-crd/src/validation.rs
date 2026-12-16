@@ -3,6 +3,7 @@
 
 use rk_api_apiextensions::{
     CustomResourceConversion, CustomResourceDefinition, CustomResourceDefinitionNames,
+    CustomResourceDefinitionVersion,
 };
 use rk_api_meta::validation::{
     BadValue, ErrorList, FieldError, FieldPath, is_dns1035_label, is_dns1123_subdomain,
@@ -10,7 +11,7 @@ use rk_api_meta::validation::{
     validate_immutable_field,
 };
 
-use crate::compile::compile_version;
+use crate::compile::{SchemaAdmission, compile_version_with, old_has_unpruned_defaults};
 use crate::condition;
 
 /// `SetDefaults_CustomResourceDefinition` (+ `…Spec`): `names.singular` =
@@ -154,8 +155,63 @@ fn validate_names(names: &CustomResourceDefinitionNames, path: &FieldPath, errs:
     }
 }
 
+/// Which structural rule set each version's schema is admitted under (F-320
+/// ratcheting, like upstream's exemption of unchanged schemas).
+#[derive(Copy, Clone)]
+enum Ratchet<'a> {
+    /// A create: every schema is new, [`SchemaAdmission::Strict`].
+    Create,
+    /// An update: a version whose schema is semantically equal to the
+    /// same-named version of the old object
+    /// ([`crate::semantic::schemas_semantically_equal`]: decoded JSON values,
+    /// as upstream's `findVersionsWithUnchangedSchemas` compares them) is
+    /// [`SchemaAdmission::Unchanged`] (legacy shapes, defaults validated),
+    /// any other Strict.
+    Update(&'a CustomResourceDefinition),
+    /// A persisted object (migration import / export): all Stored.
+    Stored,
+}
+
+impl Ratchet<'_> {
+    fn admission(self, v: &CustomResourceDefinitionVersion) -> SchemaAdmission {
+        let unchanged = |old: &CustomResourceDefinition| {
+            old.spec
+                .versions
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(|o| {
+                    o.name == v.name
+                        && crate::semantic::schemas_semantically_equal(
+                            o.schema.as_deref(),
+                            v.schema.as_deref(),
+                        )
+                })
+        };
+        let ratcheted = match self {
+            Self::Create => false,
+            Self::Update(old) => unchanged(old),
+            Self::Stored => true,
+        };
+        match (self, ratcheted) {
+            (_, false) => SchemaAdmission::Strict,
+            (Self::Update(_), true) => SchemaAdmission::Unchanged,
+            (_, true) => SchemaAdmission::Stored,
+        }
+    }
+
+    /// Upstream `requirePrunedDefaults`: lifted on an update whose old
+    /// object already has an unpruned default.
+    fn require_pruned_defaults(self) -> bool {
+        match self {
+            Self::Update(old) => !old_has_unpruned_defaults(old),
+            Self::Create | Self::Stored => true,
+        }
+    }
+}
+
 /// `ValidateCustomResourceDefinitionSpec` (+ the per-version compile).
-fn validate_spec(crd: &CustomResourceDefinition, errs: &mut ErrorList) {
+fn validate_spec(crd: &CustomResourceDefinition, ratchet: Ratchet<'_>, errs: &mut ErrorList) {
     let spec = &crd.spec;
     let path = FieldPath::new("spec");
     validate_group(&spec.group, &path.child("group"), errs);
@@ -206,12 +262,17 @@ fn validate_spec(crd: &CustomResourceDefinition, errs: &mut ErrorList) {
             s => errs.push(FieldError::not_supported(&cp, s, &["None", "Webhook"])),
         }
     }
-    validate_versions(crd, &path.child("versions"), errs);
+    validate_versions(crd, &path.child("versions"), ratchet, errs);
 }
 
 /// `spec.versions`: storage / served counts, names and the per-version
 /// compile.
-fn validate_versions(crd: &CustomResourceDefinition, vp: &FieldPath, errs: &mut ErrorList) {
+fn validate_versions(
+    crd: &CustomResourceDefinition,
+    vp: &FieldPath,
+    ratchet: Ratchet<'_>,
+    errs: &mut ErrorList,
+) {
     let versions = crd.spec.versions.as_deref().unwrap_or_default();
     if versions.is_empty() {
         errs.push(FieldError::invalid(
@@ -236,6 +297,7 @@ fn validate_versions(crd: &CustomResourceDefinition, vp: &FieldPath, errs: &mut 
         ));
     }
     let mut seen = std::collections::BTreeSet::new();
+    let require_pruned = ratchet.require_pruned_defaults();
     for (i, v) in versions.iter().enumerate() {
         let p = vp.index(i);
         if v.name.is_empty() {
@@ -275,7 +337,7 @@ fn validate_versions(crd: &CustomResourceDefinition, vp: &FieldPath, errs: &mut 
                 ));
             }
         }
-        let _ = compile_version(v, &p, errs);
+        let _ = compile_version_with(v, &p, errs, ratchet.admission(v), require_pruned);
     }
 }
 
@@ -339,6 +401,19 @@ fn validate_metadata_name(crd: &CustomResourceDefinition, errs: &mut ErrorList) 
 /// `ValidateCustomResourceDefinition` (create).
 #[must_use]
 pub fn validate_crd(crd: &CustomResourceDefinition) -> ErrorList {
+    validate_crd_with(crd, Ratchet::Create)
+}
+
+/// [`validate_crd`] for an object that is already persisted (migration
+/// import / export): every version's schema compiles with
+/// [`SchemaAdmission::Stored`], so a CRD an older release admitted is kept.
+/// Every other create check still applies.
+#[must_use]
+pub fn validate_stored_crd(crd: &CustomResourceDefinition) -> ErrorList {
+    validate_crd_with(crd, Ratchet::Stored)
+}
+
+fn validate_crd_with(crd: &CustomResourceDefinition, ratchet: Ratchet<'_>) -> ErrorList {
     let mut errs = validate_generic_object_meta(
         &crd.metadata,
         false,
@@ -346,7 +421,7 @@ pub fn validate_crd(crd: &CustomResourceDefinition) -> ErrorList {
         &FieldPath::new("metadata"),
     );
     validate_metadata_name(crd, &mut errs);
-    validate_spec(crd, &mut errs);
+    validate_spec(crd, ratchet, &mut errs);
     validate_status(crd, &mut errs);
     validate_stored_versions(crd, &mut errs);
     errs
@@ -361,7 +436,9 @@ fn established(crd: &CustomResourceDefinition) -> bool {
         .any(|c| c.type_ == condition::ESTABLISHED && c.status == "True")
 }
 
-/// `ValidateCustomResourceDefinitionUpdate`.
+/// `ValidateCustomResourceDefinitionUpdate`. A version whose schema is
+/// unchanged (metadata-only updates, finalizer removal, edits to other
+/// versions) is compiled as persisted, [`SchemaAdmission::Stored`].
 #[must_use]
 pub fn validate_crd_update(
     new: &CustomResourceDefinition,
@@ -373,7 +450,7 @@ pub fn validate_crd_update(
         &FieldPath::new("metadata"),
     );
     validate_metadata_name(new, &mut errs);
-    validate_spec(new, &mut errs);
+    validate_spec(new, Ratchet::Update(old), &mut errs);
     let spec = FieldPath::new("spec");
     errs.append(validate_immutable_field(
         new.spec.group.as_str(),
@@ -545,7 +622,12 @@ mod tests {
             v.deprecation_warning = Some(w.to_owned());
             crd.spec.versions = Some(vec![v.clone()]);
             let mut errs = ErrorList::new();
-            validate_versions(&crd, &FieldPath::new("spec").child("versions"), &mut errs);
+            validate_versions(
+                &crd,
+                &FieldPath::new("spec").child("versions"),
+                Ratchet::Create,
+                &mut errs,
+            );
             let hit = errs
                 .iter()
                 .find(|e| e.field.ends_with("deprecationWarning"))
@@ -555,5 +637,348 @@ mod tests {
                 None => assert!(hit.is_none(), "{w:?}: {errs:?}"),
             }
         }
+    }
+
+    /// F-320 r2 (audit2 A2-1/A2-2): rc16's legacy int-or-string forms are
+    /// refused on create and on a changed schema, but a persisted CRD (load,
+    /// migration) and an update leaving the schema unchanged keep them.
+    #[test]
+    fn f320_legacy_int_or_string_schemas_ratchet() {
+        // rc16 admitted this (reversed arms), upstream and Strict refuse it.
+        let legacy = serde_json::json!({"type": "object", "properties": {"spec": {
+            "type": "object", "properties": {"port": {
+                "x-kubernetes-int-or-string": true,
+                "anyOf": [{"type": "string"}, {"type": "integer"}]}}}}});
+        let valid = serde_json::json!({"type": "object", "properties": {"spec": {
+            "type": "object", "properties": {"port": {"x-kubernetes-int-or-string": true}}}}});
+        let crd = |v1: &serde_json::Value, v2: &serde_json::Value| -> CustomResourceDefinition {
+            let j = serde_json::json!({
+                "apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+                "metadata": {"name": "legacies.f320.example.com", "uid": "u1", "generation": 1,
+                    "resourceVersion": "7"},
+                "spec": {"group": "f320.example.com", "scope": "Namespaced",
+                    "names": {"plural": "legacies", "singular": "legacy", "kind": "Legacy",
+                        "listKind": "LegacyList"},
+                    "conversion": {"strategy": "None"},
+                    "versions": [
+                        {"name": "v1", "served": true, "storage": true,
+                         "schema": {"openAPIV3Schema": v1}},
+                        {"name": "v1beta1", "served": false, "storage": false,
+                         "schema": {"openAPIV3Schema": v2}}]},
+                "status": {"storedVersions": ["v1"], "acceptedNames": {"plural": "legacies",
+                    "singular": "legacy", "kind": "Legacy", "listKind": "LegacyList"}}});
+            let raw = serde_json::to_vec(&j).unwrap();
+            let mut w = Vec::new();
+            rk_wire::decode_json(&raw, &rk_wire::DecodeOptions::default(), &mut w).unwrap()
+        };
+        let field = |errs: &ErrorList, f: &str| errs.iter().any(|e| e.field.starts_with(f));
+        // A legacy served version, and a legacy unserved one beside a valid served one.
+        for (old, at) in [
+            (crd(&legacy, &valid), "spec.versions[0]"),
+            (crd(&valid, &legacy), "spec.versions[1]"),
+        ] {
+            let errs = validate_crd(&old);
+            assert!(field(&errs, at), "create must be Strict: {errs:?}");
+            let stored = validate_stored_crd(&old);
+            assert!(stored.is_empty(), "migration keeps it: {stored:?}");
+            let compiled = crate::compile_crd(&old).expect("load keeps it");
+            assert!(compiled.served_version("v1").is_some());
+            // Metadata-only update (also the finalizer removal on delete).
+            let mut relabeled = old.clone();
+            relabeled.metadata.labels = Some([("k".to_owned(), "v".to_owned())].into());
+            relabeled.metadata.finalizers = Vec::new();
+            let errs = validate_crd_update(&relabeled, &old);
+            assert!(errs.is_empty(), "unchanged schema is ratcheted: {errs:?}");
+            // Changing the legacy version's schema (keeping the form) is Strict.
+            let mut changed = old.clone();
+            let i = usize::from(at.ends_with("[1]"));
+            let versions = changed.spec.versions.as_mut().unwrap();
+            let schema = versions[i].schema.as_mut().unwrap();
+            schema.open_api_v3_schema.as_mut().unwrap().description = "edited".to_owned();
+            let errs = validate_crd_update(&changed, &old);
+            assert!(field(&errs, at), "changed schema must be Strict: {errs:?}");
+        }
+        // Editing the OTHER version leaves the unchanged legacy one ratcheted.
+        let old = crd(&valid, &legacy);
+        let mut other = old.clone();
+        let versions = other.spec.versions.as_mut().unwrap();
+        let schema = versions[0].schema.as_mut().unwrap();
+        schema.open_api_v3_schema.as_mut().unwrap().description = "v1 edit".to_owned();
+        let errs = validate_crd_update(&other, &old);
+        assert!(errs.is_empty(), "{errs:?}");
+    }
+
+    /// F-320 audit2 R5-3: an API update validates the defaults of every
+    /// structural version, unchanged ones too (upstream's CRD strategy runs
+    /// `ValidateDefaults` on them; only CEL cost is skipped), while loading
+    /// and migration never do. `requirePrunedDefaults` is lifted when the old
+    /// object already has an unpruned default.
+    /// A stored one-version CRD whose `spec` has `spec_props`.
+    fn crd(spec_props: &serde_json::Value) -> CustomResourceDefinition {
+        let j = serde_json::json!({
+            "apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+            "metadata": {"name": "u64ints.f320.example.com", "uid": "u1", "generation": 1,
+                "resourceVersion": "7"},
+            "spec": {"group": "f320.example.com", "scope": "Namespaced",
+                "names": {"plural": "u64ints", "singular": "u64int", "kind": "U64Int",
+                    "listKind": "U64IntList"},
+                "conversion": {"strategy": "None"},
+                "versions": [{"name": "v1", "served": true, "storage": true,
+                    "schema": {"openAPIV3Schema": {"type": "object", "properties": {
+                        "spec": {"type": "object", "properties": spec_props}}}}}]},
+            "status": {"storedVersions": ["v1"], "acceptedNames": {"plural": "u64ints",
+                "singular": "u64int", "kind": "U64Int", "listKind": "U64IntList"}}});
+        let raw = serde_json::to_vec(&j).unwrap();
+        let mut w = Vec::new();
+        rk_wire::decode_json(&raw, &rk_wire::DecodeOptions::default(), &mut w).unwrap()
+    }
+
+    /// A metadata-only update of `old`.
+    fn relabel(old: &CustomResourceDefinition) -> ErrorList {
+        let mut new = old.clone();
+        new.metadata.labels = Some([("review".to_owned(), "one".to_owned())].into());
+        validate_crd_update(&new, old)
+    }
+
+    /// `(reason, field)` of every error.
+    fn causes(errs: &ErrorList) -> Vec<(&'static str, String)> {
+        errs.iter()
+            .map(|e| (e.type_.reason(), e.field.clone()))
+            .collect()
+    }
+
+    const SPEC: &str = "spec.versions[0].schema.openAPIV3Schema.properties[spec]";
+
+    #[test]
+    fn f320_r6_updates_validate_defaults_of_unchanged_versions() {
+        // An integer default Go decodes as float64 2^63: invalid, but stored.
+        let old = crd(&serde_json::json!({"p": {"type": "integer",
+            "default": 9_223_372_036_854_775_808_u64}}));
+        assert!(
+            crate::compile_crd(&old).is_ok(),
+            "a stored definition keeps serving"
+        );
+        assert!(validate_stored_crd(&old).is_empty(), "migration keeps it");
+        let errs = relabel(&old);
+        assert!(
+            errs.iter().any(|e| e
+                .field
+                .starts_with("spec.versions[0].schema.openAPIV3Schema")
+                && e.field.ends_with("properties[p].default")),
+            "a relabel validates the unchanged version's default: {errs:?}"
+        );
+        // An old unpruned default lifts requirePrunedDefaults (its value is
+        // still validated); a create requires pruned defaults.
+        let unpruned = crd(&serde_json::json!({"p": {"type": "object",
+            "properties": {"kept": {"type": "string"}},
+            "default": {"kept": "yes", "extra": "unexpected"}}}));
+        assert!(crate::old_has_unpruned_defaults(&unpruned));
+        assert!(relabel(&unpruned).is_empty(), "{:?}", relabel(&unpruned));
+        assert!(!validate_crd(&unpruned).is_empty());
+        let bad_value = crd(&serde_json::json!({"p": {"type": "object",
+            "properties": {"kept": {"type": "string"}},
+            "default": {"kept": 1, "extra": "unexpected"}}}));
+        assert!(
+            !relabel(&bad_value).is_empty(),
+            "values are validated without the prune check"
+        );
+    }
+
+    /// F-320 audit2 R6-2: an int-or-string node keeps its declared type for
+    /// its default, on a create and on a metadata-only update; the CR value
+    /// union still admits both forms without a default.
+    #[test]
+    fn f320_r7_typed_int_or_string_default_meets_its_declared_type() {
+        let typed = crd(&serde_json::json!({"p": {"type": "string",
+            "x-kubernetes-int-or-string": true, "default": 7}}));
+        let want = vec![(
+            "FieldValueTypeInvalid",
+            format!("{SPEC}.properties[p].default"),
+        )];
+        assert_eq!(causes(&validate_crd(&typed)), want);
+        assert_eq!(causes(&relabel(&typed)), want);
+        assert!(crate::compile_crd(&typed).is_ok(), "it stays loadable");
+        let plain = crd(&serde_json::json!({"p": {"type": "string",
+            "x-kubernetes-int-or-string": true}}));
+        assert!(validate_crd(&plain).is_empty());
+        let cv = crate::compile_crd(&plain).unwrap();
+        let schema = &cv.storage().unwrap().schema;
+        for body in [r#"{"spec":{"p":7}}"#, r#"{"spec":{"p":"7"}}"#] {
+            let doc = rk_dyndoc::DynDoc::parse_str(body).unwrap();
+            assert!(schema.validate(&doc).is_empty(), "{body}");
+        }
+    }
+
+    /// F-320 audit2 R6-3: a metadata-only update refuses a default that fails
+    /// its CEL rule or typed embedded metadata; both stay loadable.
+    #[test]
+    fn f320_r7_updates_check_default_cel_and_typed_metadata() {
+        let rule = crd(
+            &serde_json::json!({"p": {"type": "string", "default": "bad",
+            "x-kubernetes-validations": [{"rule": "self != 'bad'"}]}}),
+        );
+        assert_eq!(
+            causes(&relabel(&rule)),
+            vec![("FieldValueInvalid", format!("{SPEC}.properties[p].default"))]
+        );
+        assert!(crate::compile_crd(&rule).is_ok());
+        let meta = crd(&serde_json::json!({"e": {"type": "object",
+            "x-kubernetes-embedded-resource": true, "properties": {"s": {"type": "string"}},
+            "default": {"apiVersion": "v1", "kind": "K", "metadata": {"generation": "bad"}}}}));
+        assert_eq!(
+            causes(&relabel(&meta)),
+            vec![(
+                "FieldValueInvalid",
+                format!("{SPEC}.properties[e].default.metadata")
+            )]
+        );
+        assert!(crate::compile_crd(&meta).is_ok());
+        // A rule the default meets passes on create and update.
+        let good = crd(
+            &serde_json::json!({"p": {"type": "string", "default": "good",
+            "x-kubernetes-validations": [{"rule": "self != 'bad'"}]}}),
+        );
+        assert!(validate_crd(&good).is_empty());
+        assert!(relabel(&good).is_empty());
+    }
+
+    /// F-320 audit2 R6-4: the default is validated as supplied, before any
+    /// child default, in both directions.
+    #[test]
+    fn f320_r7_supplied_default_is_validated_before_child_defaults() {
+        let missing = crd(&serde_json::json!({"p": {"type": "object", "default": {},
+            "required": ["x"], "properties": {"x": {"type": "string", "default": "a"}}}}));
+        let want = vec![(
+            "FieldValueRequired",
+            format!("{SPEC}.properties[p].default.x"),
+        )];
+        assert_eq!(causes(&validate_crd(&missing)), want);
+        assert_eq!(causes(&relabel(&missing)), want);
+        let max = crd(
+            &serde_json::json!({"p": {"type": "object", "default": {"x": "a"},
+            "maxProperties": 1, "properties": {"x": {"type": "string"},
+                "y": {"type": "string", "default": "b"}}}}),
+        );
+        assert!(validate_crd(&max).is_empty(), "{:?}", validate_crd(&max));
+        assert!(relabel(&max).is_empty(), "{:?}", relabel(&max));
+    }
+
+    /// F-320 audit2 R6-5: defaults under `additionalProperties` are not
+    /// validated on their own.
+    #[test]
+    fn f320_r7_defaults_under_additional_properties_are_not_validated() {
+        let old = crd(
+            &serde_json::json!({"m": {"type": "object", "additionalProperties": {
+            "type": "object", "properties": {"x": {"type": "integer", "default": "legacy"}}}}}),
+        );
+        assert!(crate::compile_crd(&old).is_ok());
+        assert!(relabel(&old).is_empty(), "{:?}", relabel(&old));
+    }
+
+    /// F-320 audit2 R6-6: only a version that passes upstream's
+    /// `ValidateStructural` can lift `requirePrunedDefaults`; a legacy
+    /// nonstructural one never does, even when its defaults are unpruned.
+    #[test]
+    fn f320_r7_only_structural_versions_lift_required_pruning() {
+        let e = serde_json::json!({"type": "object", "x-kubernetes-embedded-resource": true,
+            "properties": {"s": {"type": "string"}},
+            "default": {"apiVersion": "v1", "kind": "K", "metadata": {"name": "n", "bogus": 1}}});
+        let replacement = crd(&serde_json::json!({"p": {"type": "object",
+            "properties": {"kept": {"type": "string"}}, "default": {"kept": "yes", "extra": "x"}}}));
+        let legacy = crd(
+            &serde_json::json!({"u": {"x-kubernetes-int-or-string": true,
+            "anyOf": [{"type": "string"}, {"type": "integer"}]}, "e": e}),
+        );
+        assert!(crate::compile_crd(&legacy).is_ok(), "the legacy CRD serves");
+        assert!(!crate::old_has_unpruned_defaults(&legacy));
+        assert_eq!(
+            causes(&validate_crd_update(&replacement, &legacy)),
+            vec![("FieldValueInvalid", format!("{SPEC}.properties[p].default"))]
+        );
+        // A structural old schema with an unpruned default does qualify.
+        let structural = crd(&serde_json::json!({"e": e}));
+        assert!(crate::old_has_unpruned_defaults(&structural));
+        let errs = validate_crd_update(&replacement, &structural);
+        assert!(errs.is_empty(), "{errs:?}");
+    }
+
+    /// F-320 audit2 R4-2: the JSON comparator of `semantic.rs` differs from
+    /// Go only for invalid UTF-8 inside a schema value (Go reads each bad
+    /// byte as U+FFFD). Its served callers, the update ratchet
+    /// (`Ratchet::admission`) and the generation check
+    /// (`crd_specs_semantically_equal`, rk-apiserver `kind.rs` `spec_eq`),
+    /// only act on CRDs that compile, and such a value (a JSON-wire body is
+    /// refused earlier; only `set_raw_bytes` on the protobuf wire can store
+    /// it) never compiles under any admission mode. So a create, an update
+    /// whichever mode the comparator picks, a load and a migration all refuse
+    /// it, and no answer of the comparator is ever used for it.
+    #[test]
+    fn f320_r4_2_invalid_utf8_schema_values_never_compile() {
+        let mut bad = crd(&serde_json::json!({"p": {"type": "string", "default": "x"}}));
+        let p = bad
+            .spec
+            .versions
+            .as_mut()
+            .and_then(|v| v.first_mut())
+            .and_then(|v| v.schema.as_mut())
+            .and_then(|s| s.open_api_v3_schema.as_mut())
+            .and_then(|s| s.properties.as_mut())
+            .and_then(|m| m.get_mut("spec"))
+            .and_then(|s| s.properties.as_mut())
+            .and_then(|m| m.get_mut("p"))
+            .unwrap();
+        p.default = Some(rk_api_meta::wellknown::Json::new(b"\"\xff\"".to_vec()));
+        let v = bad.spec.versions.as_ref().and_then(|v| v.first()).unwrap();
+        let path = FieldPath::new("spec").child("versions").index(0);
+        for admission in [
+            SchemaAdmission::Strict,
+            SchemaAdmission::Unchanged,
+            SchemaAdmission::Stored,
+        ] {
+            let mut errs = ErrorList::new();
+            let compiled = crate::compile_version_as(v, &path, &mut errs, admission);
+            assert!(compiled.is_none() && !errs.is_empty(), "{admission:?}");
+        }
+        assert!(
+            crate::compile_crd(&bad).is_err(),
+            "load, refresh, watch, migration"
+        );
+        assert!(!validate_crd(&bad).is_empty(), "create");
+        let good = crd(&serde_json::json!({"p": {"type": "string", "default": "\u{fffd}"}}));
+        assert!(!validate_crd_update(&bad, &good).is_empty(), "update");
+        assert!(
+            !validate_crd_update(&bad, &bad).is_empty(),
+            "unchanged update"
+        );
+    }
+
+    /// F-320 audit2 R7-2: an embedded resource without properties (and
+    /// without preserve-unknown-fields) fails upstream `ValidateStructural`
+    /// (`validation.go:190-192`), so its unpruned default lifts nothing;
+    /// nor does an embedded `kind` that is not a string (`:177-181`).
+    #[test]
+    fn f320_r7_2_nonstructural_embedded_resources_lift_no_pruning() {
+        let replacement = crd(&serde_json::json!({"p": {"type": "object",
+            "properties": {"kept": {"type": "string"}}, "default": {"kept": "yes", "extra": "x"}}}));
+        let default = serde_json::json!({"apiVersion": "v1", "kind": "K",
+            "metadata": {"name": "n", "bogus": 1}});
+        let bare = crd(&serde_json::json!({"e": {"type": "object",
+            "x-kubernetes-embedded-resource": true, "default": default}}));
+        assert!(crate::compile_crd(&bare).is_ok(), "the old CRD serves");
+        assert!(!crate::old_has_unpruned_defaults(&bare));
+        assert_eq!(
+            causes(&validate_crd_update(&replacement, &bare)),
+            vec![("FieldValueInvalid", format!("{SPEC}.properties[p].default"))]
+        );
+        let int_kind = crd(&serde_json::json!({"e": {"type": "object",
+            "x-kubernetes-embedded-resource": true,
+            "properties": {"kind": {"type": "integer"}, "s": {"type": "string"}},
+            "default": default}}));
+        assert!(!crate::old_has_unpruned_defaults(&int_kind));
+        // Preserving unknown fields, no properties are needed.
+        let preserving = crd(&serde_json::json!({"e": {"type": "object",
+            "x-kubernetes-embedded-resource": true, "x-kubernetes-preserve-unknown-fields": true,
+            "default": default}}));
+        assert!(crate::old_has_unpruned_defaults(&preserving));
     }
 }

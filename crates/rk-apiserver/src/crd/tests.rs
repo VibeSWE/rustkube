@@ -2022,3 +2022,463 @@ fn cr_watch_progress_bookmark_at_waits_for_snapshot_and_stops_when_closed() {
     assert!(wl_closed.progress_bookmark_at(future_p).is_none());
     assert!(wl_closed.progress_bookmark().is_none());
 }
+
+/// F-320 audit2 R4-1(b): a compiled CRD is reused for a newer revision only
+/// when the stored `spec` bytes are the ones it was compiled from, even when
+/// uid, generation and names did not move.
+#[test]
+fn f320_r4_refresh_reuses_a_compilation_only_for_the_same_spec_bytes() {
+    let at = |default: &str, rv: &str| -> CustomResourceDefinition {
+        let mut v = version("v1", true);
+        v["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]["size"]["default"] =
+            json!("__D__");
+        let mut c = crd(&[v]);
+        c["metadata"]["uid"] = json!("f320-r4");
+        c["metadata"]["generation"] = json!(1);
+        c["metadata"]["resourceVersion"] = json!(rv);
+        let text = c.to_string().replace(r#""__D__""#, default);
+        let mut w = Vec::new();
+        rk_wire::decode_json(text.as_bytes(), &rk_wire::DecodeOptions::default(), &mut w).unwrap()
+    };
+    let first = at("9223372036854775808", "10");
+    let compiled = rk_crd::compile_crd(&first).unwrap();
+    assert!(compiled.input_digest.is_some());
+    // Same spec bytes at a newer revision (a status write): reused.
+    let status_only = super::refresh_compiled(&compiled, &at("9223372036854775808", "11"), &[])
+        .expect("same spec bytes are reused");
+    assert_eq!(status_only.mod_rev, 11);
+    // Insignificant whitespace decodes to the same spec bytes: reused.
+    assert!(super::refresh_compiled(&compiled, &at(" 9223372036854775808", "12"), &[]).is_some());
+    // Other spec bytes at the same generation: recompiled.
+    for other in [
+        "9223372036854775809",
+        "9223372036854775808.0",
+        "9223372036854775808e0",
+    ] {
+        assert!(
+            super::refresh_compiled(&compiled, &at(other, "12"), &[]).is_none(),
+            "{other} must be recompiled"
+        );
+    }
+    // The two spellings upstream decodes alike compile to the same default.
+    let a = rk_crd::compile_crd(&first).unwrap();
+    let b = rk_crd::compile_crd(&at("9223372036854775809", "12")).unwrap();
+    let default_of = |c: &rk_crd::CompiledCrd| {
+        let v = c.version("v1").unwrap();
+        let mut doc = rk_dyndoc::DynDoc::parse(br#"{"spec":{}}"#).unwrap();
+        v.schema.apply_defaults(&mut doc).unwrap();
+        let mut out = Vec::new();
+        doc.encode_canonical(&mut out);
+        String::from_utf8(out).unwrap()
+    };
+    assert_eq!(default_of(&a), default_of(&b));
+    assert!(
+        default_of(&a).contains("9223372036854776000"),
+        "{}",
+        default_of(&a)
+    );
+}
+
+/// F-320 audit2 R5-5: a refusal report names each field and a fixed reason,
+/// never the bad value or the detail (here an uncompilable CEL rule holding
+/// a sentinel), and is bounded.
+#[test]
+fn f320_r6_refusal_diagnostic_is_bounded_and_value_free() {
+    use rk_api_meta::validation::{BadValue, ErrorList, FieldError, FieldErrorType, FieldPath};
+    let sentinel = "rk-sentinel-5f3c9";
+    let mut errs = ErrorList::new();
+    errs.push(FieldError::new(
+        FieldErrorType::Invalid,
+        &FieldPath::new("spec.versions[0].schema.openAPIV3Schema.properties.spec.x-kubernetes-validations[0].rule"),
+        BadValue::Str(format!("self.x == '{sentinel}' &&")),
+        format!("compilation failed: ERROR: <input>:1:22: Syntax error | self.x == '{sentinel}' &&"),
+    ));
+    errs.push(FieldError::new(
+        FieldErrorType::Invalid,
+        &FieldPath::new(
+            "spec.versions[0].schema.openAPIV3Schema.properties.spec.properties.p.allOf[0]",
+        ),
+        BadValue::Omitted,
+        format!("structural schema violation: the int-or-string allOf[0] pair wrapper {sentinel}"),
+    ));
+    for i in 0..7 {
+        errs.push(FieldError::new(
+            FieldErrorType::Forbidden,
+            &FieldPath::new(&format!("spec.f{i}")),
+            BadValue::Str(sentinel.to_owned()),
+            sentinel,
+        ));
+    }
+    let d = super::bounded_diagnostic(&errs, &["v1"]);
+    assert!(!d.contains(sentinel), "{d}");
+    assert!(
+        d.starts_with(
+            "spec.versions[0](v1).schema.openAPIV3Schema.properties.spec.x-kubernetes-validations[0].rule: \
+             Invalid value; spec.versions[0](v1).schema.openAPIV3Schema.properties.spec.properties.p.allOf[0]: \
+             Invalid value (structural schema violation); spec.f0: Forbidden"
+        ),
+        "{d}"
+    );
+    assert!(d.ends_with("; and 4 more"), "{d}");
+}
+
+/// F-320 audit2 R6-7: a refusal report names the version beside its index
+/// (bounded, label characters only), and a long field path keeps its final
+/// segment, cut on UTF-8 boundaries.
+#[test]
+fn f320_r7_refusal_diagnostic_names_versions_and_keeps_the_last_segment() {
+    use rk_api_meta::validation::{BadValue, ErrorList, FieldError, FieldErrorType, FieldPath};
+    let mut errs = ErrorList::new();
+    for i in 0..2 {
+        errs.push(FieldError::new(
+            FieldErrorType::TypeInvalid,
+            &FieldPath::new(&format!(
+                "spec.versions[{i}].schema.openAPIV3Schema.properties[spec].properties[p].default"
+            )),
+            BadValue::Str("integer".to_owned()),
+            "must be of type string",
+        ));
+    }
+    let deep = format!(
+        "spec.versions[1].schema.openAPIV3Schema{}.properties[ünïcödé].default",
+        ".properties[é]".repeat(40)
+    );
+    errs.push(FieldError::new(
+        FieldErrorType::Invalid,
+        &FieldPath::new(&deep),
+        BadValue::Omitted,
+        "x",
+    ));
+    let d = super::bounded_diagnostic(&errs, &["v1", "v1beta1"]);
+    let parts: Vec<&str> = d.split("; ").collect();
+    assert_eq!(parts.len(), 3, "{d}");
+    assert_eq!(
+        parts.first().copied(),
+        Some(
+            "spec.versions[0](v1).schema.openAPIV3Schema.properties[spec].properties[p].default: \
+             Invalid value"
+        ),
+        "{d}"
+    );
+    assert_eq!(
+        parts.get(1).copied(),
+        Some(
+            "spec.versions[1](v1beta1).schema.openAPIV3Schema.properties[spec].properties[p].default: \
+             Invalid value"
+        ),
+        "{d}"
+    );
+    let third = parts.get(2).copied().unwrap_or_default();
+    assert!(
+        third.starts_with("spec.versions[1](v1beta1).schema.openAPIV3Schema.properties[é]"),
+        "{d}"
+    );
+    assert!(third.ends_with("....default: Invalid value"), "{d}");
+    assert!(
+        third.len() <= 256 + "(v1beta1)".len() + ": Invalid value".len(),
+        "{d}"
+    );
+    // A stored version name is bounded to 63 bytes of label characters.
+    let weird = format!("v1 \u{1b}[31m{}", "x".repeat(80));
+    let mut one = ErrorList::new();
+    one.push(FieldError::new(
+        FieldErrorType::Invalid,
+        &FieldPath::new("spec.versions[0].schema"),
+        BadValue::Omitted,
+        "x",
+    ));
+    let d = super::bounded_diagnostic(&one, &[weird.as_str()]);
+    assert_eq!(
+        d,
+        format!(
+            "spec.versions[0](v1???31m{}...).schema: Invalid value",
+            "x".repeat(55)
+        )
+    );
+}
+
+/// Hold the route across a change to the admission schema, without
+/// relying on a timer or a race with a background reconciliation.
+fn retry_map_write(op: &str) {
+    let api = ApiPipeline::new(MvccCacher::new()).with_crds();
+    let mut v = version("v1", true);
+    v["subresources"] = json!({"status":{}});
+    let props = &mut v["schema"]["openAPIV3Schema"]["properties"];
+    for field in ["spec", "status"] {
+        props[field] = json!({"type":"object","properties":{"m":{
+            "type":"object","x-kubernetes-preserve-unknown-fields":true
+        }}});
+    }
+    let (code, out) = req(&api, Method::Post, CRDS, &crd(&[v]));
+    assert_eq!(code, 201, "{out}");
+    let mut obj = widget("example.com/v1", "race");
+    obj["spec"] = json!({"m":{"keep":{"count":7},"edit":{"count":1}}});
+    let path = format!("{ITEMS}/race");
+    if op != "create" {
+        let (code, created) = req(&api, Method::Post, ITEMS, &obj);
+        assert_eq!(code, 201, "{created}");
+        obj = created;
+        if op == "status" {
+            obj["status"] = obj["spec"].clone();
+            let (code, written) = req(&api, Method::Put, &format!("{path}/status"), &obj);
+            assert_eq!(code, 200, "{written}");
+            obj = written;
+        }
+    }
+    let stale = stale_ref(&api, "v1");
+    let (_, mut live) = req(&api, Method::Get, CRD, &Value::Null);
+    let props = &mut live["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"];
+    for field in ["spec", "status"] {
+        props[field]["properties"]["m"] = json!({"type":"object","additionalProperties":true});
+    }
+    let (code, out) = req(&api, Method::Put, CRD, &live);
+    assert_eq!(code, 200, "{out}");
+    let field = if op == "status" { "status" } else { "spec" };
+    obj[field]["m"]["edit"]["count"] = json!(8);
+    obj[field]["m"]["new"] = json!({"count":9});
+    let meta = stored_meta(&obj).unwrap();
+    let (out, want) = if op == "create" {
+        let mut fresh = obj.clone();
+        fresh["metadata"]["name"] = json!("fresh");
+        let (code, baseline) = req(&api, Method::Post, ITEMS, &fresh);
+        assert_eq!(code, 201, "{baseline}");
+        assert_eq!(baseline["spec"]["m"], json!({"keep":{},"edit":{},"new":{}}));
+        (
+            block_on(api.cr_create(&stale, "default", obj, meta, INTERNAL)).unwrap(),
+            baseline["spec"]["m"].clone(),
+        )
+    } else {
+        let sub = if op == "status" { "status" } else { "" };
+        (
+            block_on(api.cr_update(&stale, "default", "race", obj, meta, sub, INTERNAL)).unwrap(),
+            json!({"keep":{"count":7},"edit":{},"new":{}}),
+        )
+    };
+    let key = format!("{}default/race", stale.crd.prefix());
+    let entry = block_on(api.store.get(key.as_bytes(), None))
+        .unwrap()
+        .0
+        .unwrap();
+    let stored: Value = serde_json::from_slice(&entry.value).unwrap();
+    let (code, got) = req(&api, Method::Get, &path, &Value::Null);
+    assert_eq!(code, 200, "{got}");
+    for v in [out, stored, got] {
+        assert_eq!(v[field]["m"], want, "stale {op} wrote new map data: {v}");
+        if op == "status" {
+            assert_eq!(
+                v["spec"]["m"],
+                json!({"keep":{"count":7},"edit":{"count":1}})
+            );
+        }
+    }
+}
+
+#[test]
+fn f320_r8_2_retry_create_prunes_new_members() {
+    retry_map_write("create");
+}
+
+#[test]
+fn f320_r8_2_retry_update_keeps_only_unchanged_members() {
+    retry_map_write("update");
+}
+
+#[test]
+fn f320_r8_2_retry_status_preserves_spec_and_unchanged_members() {
+    retry_map_write("status");
+}
+
+fn patch_req(
+    api: &ApiPipeline<MvccCacher>,
+    target: &str,
+    content_type: &str,
+    body: &Value,
+) -> (u16, Value, Vec<String>) {
+    let id = Identity::new("system:admin").with_group("system:masters");
+    let raw = serde_json::to_vec(body).unwrap_or_default();
+    let reply = block_on(api.handle(&RestRequest {
+        method: Method::Patch,
+        target,
+        accept: "application/json",
+        content_type,
+        body: &raw,
+        identity: &id,
+        user_agent: "",
+        raw_items: false,
+        if_none_match: "",
+        accept_encoding: "",
+    }));
+    match reply {
+        RestReply::Response(r) => (
+            r.code,
+            serde_json::from_slice(&r.body).unwrap_or_default(),
+            r.warnings,
+        ),
+        _ => (0, Value::Null, Vec::new()),
+    }
+}
+
+fn seed_mixed_status_api() -> (ApiPipeline<MvccCacher>, String) {
+    let api = ApiPipeline::new(MvccCacher::new()).with_crds();
+    let map_bool = json!({"type":"object","additionalProperties":true});
+    let map_preserve = json!({"type":"object","x-kubernetes-preserve-unknown-fields":true});
+    let mut v1 = version("v1", true);
+    v1["subresources"] = json!({"status":{}});
+    v1["schema"]["openAPIV3Schema"]["properties"] = json!({
+        "spec": {"type":"object","properties":{"m": map_bool, "s": {"type":"string"}}},
+        "status": {"type":"object","properties":{"ready":{"type":"boolean"},"m": map_bool}}
+    });
+    let mut beta = v1.clone();
+    beta["name"] = json!("v1beta1");
+    beta["storage"] = json!(false);
+    beta["schema"]["openAPIV3Schema"]["properties"]["status"]["properties"]["m"] = map_preserve;
+    let (code, out) = req(&api, Method::Post, CRDS, &crd(&[v1, beta]));
+    assert_eq!(code, 201, "{out}");
+    let mut obj = widget("example.com/v1", "a");
+    obj["spec"] = json!({"m":{"k":{}},"s":"x"});
+    let (code, out) = req(&api, Method::Post, ITEMS, &obj);
+    assert_eq!(code, 201, "{out}");
+    let key = format!("{}default/a", stale_ref(&api, "v1").crd.prefix());
+    let entry = block_on(api.store.get(key.as_bytes(), None))
+        .unwrap()
+        .0
+        .unwrap();
+    let now = String::from_utf8(entry.value.to_vec()).unwrap();
+    let rc16 = now.replacen(r#""k":{}"#, r#""k":{"count":7}"#, 1);
+    assert_ne!(rc16, now, "{now}");
+    let rc16 = format!(
+        r#"{},"status":{{"m":{{"k":{{"count":7}}}}}}}}"#,
+        rc16.strip_suffix('}').unwrap()
+    );
+    block_on(api.store.txn(rk_store_api::TxnRequest::put(
+        key.clone(),
+        rc16.into_bytes(),
+    )))
+    .unwrap();
+    (api, key)
+}
+
+fn mixed_status_patch_body(
+    ver: &str,
+    edit_existing: bool,
+    json_patch: bool,
+) -> (&'static str, Value) {
+    let av = format!("example.com/{ver}");
+    if json_patch {
+        let mut ops = vec![
+            json!({"op":"replace","path":"/apiVersion","value":av}),
+            json!({"op":"add","path":"/status/ready","value":true}),
+        ];
+        if edit_existing {
+            ops.push(json!({"op":"replace","path":"/status/m/k/count","value":8}));
+        } else {
+            ops.push(json!({"op":"add","path":"/status/m/n","value":{"extra":9}}));
+        }
+        ("application/json-patch+json", Value::Array(ops))
+    } else {
+        let m = if edit_existing {
+            json!({"k":{"count":8}})
+        } else {
+            json!({"n":{"extra":9}})
+        };
+        (
+            "application/merge-patch+json",
+            json!({"apiVersion": av, "status": {"ready": true, "m": m}}),
+        )
+    }
+}
+
+fn assert_mixed_status_case(edit_existing: bool, json_patch: bool) {
+    let want_status_m = if edit_existing {
+        json!({"k": {}})
+    } else {
+        json!({"k": {"count": 7}, "n": {}})
+    };
+    let expected_warn = if edit_existing {
+        "status.m.k.count"
+    } else {
+        "status.m.n.extra"
+    };
+    let target = format!("{ITEMS}/a/status?fieldValidation=Warn");
+
+    // 1. Direct v1 submission (Warn mode).
+    let (api_v1, key_v1) = seed_mixed_status_api();
+    let (mime, body_v1) = mixed_status_patch_body("v1", edit_existing, json_patch);
+    let (code, resp_v1, warn_v1) = patch_req(&api_v1, &target, mime, &body_v1);
+    assert_eq!(code, 200, "{resp_v1}");
+    assert!(
+        warn_v1.iter().any(|w| w.contains(expected_warn)),
+        "direct v1 should warn on {expected_warn}: {warn_v1:?}"
+    );
+
+    // 2. Alternate-version (v1beta1) submission on the v1 URL (first attempt, no webhook/retry).
+    let (api_beta, key_beta) = seed_mixed_status_api();
+    let (mime, body_beta) = mixed_status_patch_body("v1beta1", edit_existing, json_patch);
+    let (code, resp_beta, warn_beta) = patch_req(&api_beta, &target, mime, &body_beta);
+    assert_eq!(code, 200, "{resp_beta}");
+    assert!(
+        !warn_beta.iter().any(|w| w.contains(expected_warn)),
+        "v1beta1 decode diagnostics must stay tied to submitted version: {warn_beta:?}"
+    );
+
+    // 3. Forced CRD refresh (no-op CRD revision bump with unchanged v1 schema) on stale ref.
+    let (api_retry, key_retry) = seed_mixed_status_api();
+    let stale = stale_ref(&api_retry, "v1");
+    let (_, mut live_crd) = req(&api_retry, Method::Get, CRD, &Value::Null);
+    live_crd["metadata"]["annotations"] = json!({"bump": "1"});
+    let (code, out) = req(&api_retry, Method::Put, CRD, &live_crd);
+    assert_eq!(code, 200, "{out}");
+    let (_, mut cand) = req(&api_retry, Method::Get, &format!("{ITEMS}/a"), &Value::Null);
+    cand["status"]["ready"] = json!(true);
+    if edit_existing {
+        cand["status"]["m"]["k"]["count"] = json!(8);
+    } else {
+        cand["status"]["m"]["n"] = json!({"extra": 9});
+    }
+    let meta = stored_meta(&cand).unwrap();
+    let resp_retry =
+        block_on(api_retry.cr_update(&stale, "default", "a", cand, meta, "status", INTERNAL))
+            .unwrap();
+
+    for (label, api, key, resp) in [
+        ("direct v1", &api_v1, &key_v1, &resp_v1),
+        ("v1beta1 first-attempt", &api_beta, &key_beta, &resp_beta),
+        ("forced CRD retry", &api_retry, &key_retry, &resp_retry),
+    ] {
+        let entry = block_on(api.store.get(key.as_bytes(), None))
+            .unwrap()
+            .0
+            .unwrap();
+        let stored: Value = serde_json::from_slice(&entry.value).unwrap();
+        let (code, got) = req(api, Method::Get, &format!("{ITEMS}/a"), &Value::Null);
+        assert_eq!(code, 200, "{label}: {got}");
+        for (stage, v) in [("resp", resp), ("stored", &stored), ("get", &got)] {
+            assert_eq!(
+                v["status"]["ready"], true,
+                "{label}/{stage} (edit={edit_existing}, json_patch={json_patch}): {v}"
+            );
+            assert_eq!(
+                v["spec"]["m"]["k"]["count"], 7,
+                "{label}/{stage} lost spec count: {v}"
+            );
+            assert_eq!(
+                v["status"]["m"], want_status_m,
+                "{label}/{stage} (edit={edit_existing}, json_patch={json_patch}): {v}"
+            );
+        }
+    }
+}
+
+/// F-320-A2-R9-1: when `v1beta1`'s `status.m` preserves unknown fields and
+/// `v1`'s `status.m` uses `additionalProperties: true`, a `/status` PATCH
+/// submitted to the `v1` URL with `apiVersion: example.com/v1beta1` must
+/// prune new or edited map children on the first attempt just like a direct
+/// `v1` write and a forced CRD refresh retry, while keeping unchanged rc16
+/// map payloads and keeping decode diagnostics tied to the submitted version.
+#[test]
+fn f320_r9_1_mixed_schema_status_patch_matches_direct_v1_and_crd_retry() {
+    for (edit_existing, json_patch) in [(false, false), (false, true), (true, false), (true, true)]
+    {
+        assert_mixed_status_case(edit_existing, json_patch);
+    }
+}

@@ -119,6 +119,7 @@ pub use compaction::{
     CompactionObserver, CompactionStats, CompactionTracker, DEFAULT_COMPACTION_INTERVAL,
     DEFAULT_COMPACTION_RETENTION, MAX_COMPACTION_DURATION, PeriodicCompactor, run_compaction_loop,
 };
+pub use crd::{REASON_NOT_SERVED, WarnSink, set_warn_sink};
 pub use discovery::KUBE_VERSION;
 pub use error::{ApiError, ApiResult};
 pub use fence::{FenceLiveness, StorageFence, current_storage_fence, with_storage_fence};

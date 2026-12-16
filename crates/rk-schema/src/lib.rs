@@ -42,15 +42,22 @@
 
 pub mod compile;
 pub mod defaulting;
+pub mod defaulting_validation;
 pub mod error;
+pub mod formats;
 pub mod jsonpath;
 pub mod props;
 pub mod prune;
+pub mod prune_defaults;
+pub mod pruning;
+pub mod stored_ratchet;
 pub mod validate;
 
 pub use compile::{
-    CompileOptions, CompiledSchema, FormatKind, SchemaNode, SchemaNodeId, SchemaType,
+    CompileOptions, CompiledSchema, FormatKind, SchemaAdmission, SchemaNode, SchemaNodeId,
+    SchemaType,
 };
+pub use defaulting_validation::{DefaultChecks, SchemaOnly, SchemaStep};
 pub use error::{
     DecodeError, DiagnosticKind, ErrorList, FieldDiagnostic, SchemaError, SchemaErrorKind,
     ValidationError, ValidationErrorKind,
@@ -61,6 +68,9 @@ pub use props::{
     ScaleSubresourceSpec, ValidationRule,
 };
 pub use prune::{DecodeResult, FieldValidation};
+pub use prune_defaults::MetaCoercer;
+pub use pruning::PruneMode;
+pub use stored_ratchet::Ratcheted;
 
 #[cfg(test)]
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
@@ -68,6 +78,7 @@ mod tests {
     use std::fmt::Write as _;
 
     use super::*;
+    use rk_api_meta::validation::FieldPath;
     use rk_dyndoc::DynDoc;
 
     #[test]
@@ -105,14 +116,16 @@ mod tests {
             SchemaErrorKind::InvalidRegex
         );
 
-        // Non-conforming default rejected at compile time.
+        // A non-conforming default compiles (upstream `ValidateStructural`) and
+        // is refused by `validate_defaults` (upstream `ValidateDefaults`).
         let bad5 =
             r#"{"type":"object","properties":{"spec":{"type":"integer","minimum":5,"default":2}}}"#;
+        let errs = CompiledSchema::from_json_str(bad5)
+            .expect("defaults are not validated by compile")
+            .validate_defaults(&FieldPath::new("s"), true, &mut SchemaOnly, 1_000_000);
         assert_eq!(
-            CompiledSchema::from_json_str(bad5)
-                .expect_err("must reject invalid default")
-                .kind(),
-            SchemaErrorKind::InvalidDefault
+            errs.iter().map(|e| e.field.as_str()).collect::<Vec<_>>(),
+            ["s.properties[spec].default"]
         );
     }
 
@@ -195,6 +208,7 @@ mod tests {
     fn scale_and_printer_jsonpaths() {
         let opts = CompileOptions {
             crd_root: true,
+            admission: SchemaAdmission::Strict,
             scale: Some(ScaleSubresourceSpec {
                 spec_replicas_path: ".spec.replicas".to_owned(),
                 status_replicas_path: ".status.replicas".to_owned(),
@@ -414,7 +428,7 @@ mod tests {
             DynDoc::parse_str(r#"{"keep":{"a":null},"m":{"b":{"x":null}},"spec":{}}"#).expect("p");
         assert_eq!(doc.to_canonical_json(), want.to_canonical_json());
 
-        // `requirePrunedDefaults`: default containing unknown fields MUST fail compile.
+        // `requirePrunedDefaults`: a default containing unknown fields is refused.
         let unpruned_default = r#"{
             "type": "object",
             "properties": {
@@ -425,11 +439,12 @@ mod tests {
                 }
             }
         }"#;
+        let errs = CompiledSchema::from_json_str(unpruned_default)
+            .expect("compile")
+            .validate_defaults(&FieldPath::new("s"), true, &mut SchemaOnly, 1_000_000);
         assert_eq!(
-            CompiledSchema::from_json_str(unpruned_default)
-                .expect_err("unpruned default must fail")
-                .kind(),
-            SchemaErrorKind::InvalidDefault
+            errs.iter().map(|e| e.detail.as_str()).collect::<Vec<_>>(),
+            ["must not have unknown fields"]
         );
     }
 
@@ -725,7 +740,7 @@ mod tests {
                         "required": ["reqField"],
                         "properties": {
                             "reqField": { "type": "string" },
-                            "bigInt": { "type": "integer", "format": "int32", "minimum": 0, "maximum": 9007199254740992 },
+                            "bigInt": { "type": "integer", "format": "int64", "minimum": 0, "maximum": 9007199254740992 },
                             "mult3": { "type": "number", "multipleOf": 3 },
                             "mult01": { "type": "number", "multipleOf": 0.1 },
                             "nullEnum": { "type": "string", "nullable": true, "enum": ["a", "b"] },
@@ -761,7 +776,9 @@ mod tests {
         )
         .expect("compile");
 
-        // 1. Numeric exactness: 9007199254740993 > 9007199254740992; -0.0 >= 0; 3000000000 passes int32; 1e300 fails integer.
+        // 1. Numeric exactness: 9007199254740993 > 9007199254740992; -0.0 >= 0; 3000000000 passes int64; 1e300 fails integer.
+        // `bigInt` is int64: as int32 its 2^53 maximum fails kube-openapi's range check on every value
+        // (F-333-R3-NUMRANGE; int32 values are covered by the formats::tests numrange tests).
         assert!(
             !schema
                 .validate(
@@ -906,11 +923,19 @@ mod tests {
             DynDoc::parse_str(r#"{"metadata":{"name":"BAD"},"spec":{"reqField":"b"}}"#).expect("p");
         let meta_errs = schema.validate_update(&new_meta, &old_meta);
         assert!(
+            meta_errs.is_empty(),
+            "an unchanged root metadata value ratchets like upstream (F-333 A2-03): {meta_errs:?}"
+        );
+        let renamed = DynDoc::parse_str(r#"{"metadata":{"name":"WORSE"},"spec":{"reqField":"b"}}"#)
+            .expect("p");
+        let meta_errs = schema.validate_update(&renamed, &old_meta);
+        assert!(
             meta_errs.iter().any(|e| e.field == "metadata.name"),
-            "root metadata error must NOT be suppressed when root changed: {meta_errs:?}"
+            "a changed root metadata value is validated: {meta_errs:?}"
         );
 
-        // 6. Extended string formats & strict uppercase RFC3339 date-time.
+        // 6. Extended string formats; upstream strfmt `IsDateTime` lower-cases
+        //    its input, so a lowercase `t`/`z` date-time is valid (F-333).
         let good_fmts = DynDoc::parse_str(
             r#"{"spec":{"reqField":"x","uuid":"550e8400-e29b-41d4-a716-446655440000","ipv4":"10.0.0.1","ipv6":"2001:db8::1","cidr":"10.0.0.0/24","uri":"https://example.com/a","email":"ops@example.com","dur":"1h30m","dt":"2026-01-15T10:30:00Z"}}"#,
         )
@@ -920,7 +945,7 @@ mod tests {
             r#"{"spec":{"reqField":"x","dt":"2026-01-15t10:30:00z","cidr":"10.0.0.0/33","uuid":"not-a-uuid"}}"#,
         )
         .expect("p");
-        assert_eq!(schema.validate(&bad_dt).len(), 3);
+        assert_eq!(schema.validate(&bad_dt).len(), 2);
 
         // 7. JSONPath: scale prefix validation, escaped dots, `&&`/`!=`, and `eval_first` fallback.
         assert!(
@@ -1172,5 +1197,316 @@ mod tests {
             detail_of(r#"{"spec":{"bars":[{"name":"n","feeling":"a\"b"}]}}"#).1,
             r#"Unsupported value: "a\"b": supported values: "Great", "Down""#
         );
+    }
+
+    /// F-320: `x-kubernetes-int-or-string` structural rules are exactly upstream
+    /// v1.37.3 `validateStructuralInvariants` / `validateExtensions`
+    /// (`pkg/apiserver/schema/validation.go`): `type`, `properties` and `items`
+    /// may sit next to it (external-snapshotter's VolumeSnapshot
+    /// `status.restoreSize` is `type: string` + int-or-string); the `anyOf`
+    /// pattern is `[{type: integer}, {type: string}]` in that order, directly or
+    /// in the first `allOf` entry only; writes accept integer or string.
+    #[test]
+    fn f320_int_or_string_structural_rules_match_upstream() {
+        fn wrap(p: &str) -> String {
+            format!(r#"{{"type":"object","properties":{{"p":{p}}}}}"#)
+        }
+        const INT: &str = r#"{"type":"integer"}"#;
+        const STR: &str = r#"{"type":"string"}"#;
+        let ios_pair = format!("[{INT},{STR}]");
+        let accept: Vec<(&str, String)> = vec![
+            (
+                "VolumeSnapshot restoreSize: type string + pattern",
+                r#"{"type":"string","pattern":"^[0-9]+([KMGTPE]i)?$","x-kubernetes-int-or-string":true}"#.to_owned(),
+            ),
+            ("type integer", r#"{"type":"integer","x-kubernetes-int-or-string":true}"#.to_owned()),
+            (
+                "type object with properties",
+                r#"{"type":"object","x-kubernetes-int-or-string":true,"properties":{"a":{"type":"string"}}}"#.to_owned(),
+            ),
+            (
+                "type array with items",
+                r#"{"type":"array","x-kubernetes-int-or-string":true,"items":{"type":"string"}}"#.to_owned(),
+            ),
+            ("nullable", r#"{"type":"string","nullable":true,"x-kubernetes-int-or-string":true}"#.to_owned()),
+            ("untyped anyOf pattern", format!(r#"{{"x-kubernetes-int-or-string":true,"anyOf":{ios_pair}}}"#)),
+            ("typed anyOf pattern", format!(r#"{{"type":"string","x-kubernetes-int-or-string":true,"anyOf":{ios_pair}}}"#)),
+            (
+                "allOf[0] pattern with more value validation",
+                format!(r#"{{"x-kubernetes-int-or-string":true,"allOf":[{{"anyOf":{ios_pair},"maxLength":5}},{{"minimum":1}}]}}"#),
+            ),
+            ("anyOf pattern without int-or-string", format!(r#"{{"type":"string","anyOf":{ios_pair}}}"#)),
+            (
+                "list-map key typed string with int-or-string",
+                r#"{"type":"array","x-kubernetes-list-type":"map","x-kubernetes-list-map-keys":["k"],"items":{"type":"object","required":["k"],"properties":{"k":{"type":"string","x-kubernetes-int-or-string":true}}}}"#.to_owned(),
+            ),
+        ];
+        for (label, p) in &accept {
+            if let Err(e) = CompiledSchema::from_json_str(&wrap(p)) {
+                panic!("upstream accepts {label:?}: {e}");
+            }
+        }
+        let reject: Vec<(&str, String)> = vec![
+            ("with preserve-unknown-fields", r#"{"x-kubernetes-int-or-string":true,"x-kubernetes-preserve-unknown-fields":true}"#.to_owned()),
+            ("typed, with preserve-unknown-fields", r#"{"type":"string","x-kubernetes-int-or-string":true,"x-kubernetes-preserve-unknown-fields":true}"#.to_owned()),
+            (
+                "with embedded-resource",
+                r#"{"type":"object","x-kubernetes-int-or-string":true,"x-kubernetes-embedded-resource":true,"x-kubernetes-preserve-unknown-fields":true}"#.to_owned(),
+            ),
+            ("anyOf string before integer", format!(r#"{{"x-kubernetes-int-or-string":true,"anyOf":[{STR},{INT}]}}"#)),
+            (
+                "anyOf branch with a description",
+                format!(r#"{{"x-kubernetes-int-or-string":true,"anyOf":[{{"type":"integer","description":"d"}},{STR}]}}"#),
+            ),
+            ("anyOf branch with a format", format!(r#"{{"x-kubernetes-int-or-string":true,"anyOf":[{{"type":"integer","format":"int32"}},{STR}]}}"#)),
+            ("pattern in allOf[1]", format!(r#"{{"x-kubernetes-int-or-string":true,"allOf":[{{"minimum":1}},{{"anyOf":{ios_pair}}}]}}"#)),
+            ("pattern nested in anyOf", format!(r#"{{"x-kubernetes-int-or-string":true,"anyOf":[{{"anyOf":{ios_pair}}}]}}"#)),
+            ("typed allOf branch", format!(r#"{{"x-kubernetes-int-or-string":true,"allOf":[{STR}]}}"#)),
+            ("int-or-string inside anyOf", r#"{"type":"string","anyOf":[{"x-kubernetes-int-or-string":true}]}"#.to_owned()),
+            ("type array without items", r#"{"type":"array","x-kubernetes-int-or-string":true}"#.to_owned()),
+            ("untyped, no int-or-string", r#"{"pattern":"^a"}"#.to_owned()),
+            (
+                "list-map key typed object with int-or-string",
+                r#"{"type":"array","x-kubernetes-list-type":"map","x-kubernetes-list-map-keys":["k"],"items":{"type":"object","required":["k"],"properties":{"k":{"type":"object","x-kubernetes-int-or-string":true}}}}"#.to_owned(),
+            ),
+        ];
+        for (label, p) in &reject {
+            let err = CompiledSchema::from_json_str(&wrap(p))
+                .expect_err(&format!("upstream rejects {label:?}"));
+            assert_eq!(
+                err.kind(),
+                SchemaErrorKind::StructuralViolation,
+                "{label}: {err}"
+            );
+        }
+
+        // Object writes: int-or-string wins over `type` (upstream
+        // `ConvertJSONSchemaPropsWithPostProcess` sets `type: [integer, string]`).
+        let restore = CompiledSchema::from_json_str(&wrap(&accept[0].1)).expect("compile");
+        let errs = |v: &str| {
+            restore.validate(&DynDoc::parse_str(&format!(r#"{{"p":{v}}}"#)).expect("doc"))
+        };
+        for ok in ["1073741824", r#""10Gi""#, r#""0""#] {
+            assert!(errs(ok).is_empty(), "{ok}: {:?}", errs(ok));
+        }
+        for bad in ["true", "1.5", "null", r#""10 GB""#, r#"{"a":"b"}"#, "[1]"] {
+            assert!(!errs(bad).is_empty(), "{bad} must be rejected");
+        }
+        let object = CompiledSchema::from_json_str(&wrap(&accept[2].1)).expect("compile");
+        let obj_errs = object.validate(&DynDoc::parse_str(r#"{"p":{"a":"x"}}"#).expect("doc"));
+        assert!(
+            !obj_errs.is_empty(),
+            "type object + int-or-string still rejects objects"
+        );
+        assert!(
+            object
+                .validate(&DynDoc::parse_str(r#"{"p":7}"#).expect("doc"))
+                .is_empty()
+        );
+    }
+
+    /// F-320 r2 (audit2 A2-1/A2-3/A2-4): ratcheting. [`SchemaAdmission::Strict`]
+    /// refuses rc16's four legacy forms and upstream's nested docs / CEL rules;
+    /// [`SchemaAdmission::Stored`] keeps admitting them, so an upgraded store
+    /// keeps serving, and validates values exactly like a strict compile.
+    #[test]
+    fn f320_stored_admission_keeps_rc16_forms_strict_refuses_them() {
+        fn wrap(p: &str) -> String {
+            format!(r#"{{"type":"object","properties":{{"p":{p}}}}}"#)
+        }
+        fn compile(p: &str, admission: SchemaAdmission) -> Result<CompiledSchema, SchemaError> {
+            let props = JsonSchemaProps::from_json_str(&wrap(p))?;
+            let opts = CompileOptions {
+                admission,
+                ..CompileOptions::default()
+            };
+            CompiledSchema::compile_with_options(&props, &opts)
+        }
+        fn valid(s: &CompiledSchema, v: &str) -> bool {
+            s.validate(&DynDoc::parse_str(&format!(r#"{{"p":{v}}}"#)).expect("doc"))
+                .is_empty()
+        }
+        const IOS: &str = r#""x-kubernetes-int-or-string":true"#;
+        const INT: &str = r#"{"type":"integer"}"#;
+        const STR: &str = r#"{"type":"string"}"#;
+        let legacy = [
+            (
+                "reversed arms",
+                format!(r#"{{{IOS},"anyOf":[{STR},{INT}]}}"#),
+            ),
+            (
+                "description on an arm",
+                format!(r#"{{{IOS},"anyOf":[{{"type":"integer","description":"d"}},{STR}]}}"#),
+            ),
+            (
+                "title on an arm",
+                format!(r#"{{{IOS},"anyOf":[{INT},{{"type":"string","title":"t"}}]}}"#),
+            ),
+            (
+                "pure wrapper after allOf[0]",
+                format!(r#"{{{IOS},"allOf":[{{"minimum":1}},{{"anyOf":[{INT},{STR}]}}]}}"#),
+            ),
+            (
+                "untyped with preserve-unknown-fields",
+                format!(r#"{{{IOS},"x-kubernetes-preserve-unknown-fields":true}}"#),
+            ),
+        ];
+        for (label, p) in &legacy {
+            let err = compile(p, SchemaAdmission::Strict).expect_err(label);
+            assert_eq!(err.kind(), SchemaErrorKind::StructuralViolation, "{label}");
+            let stored = compile(p, SchemaAdmission::Stored)
+                .unwrap_or_else(|e| panic!("stored {label:?} must compile: {e}"));
+            // Value validation still runs on the stored schema.
+            assert!(valid(&stored, "8") && valid(&stored, r#""8%""#), "{label}");
+            assert!(!valid(&stored, "true") && !valid(&stored, "[1]"), "{label}");
+        }
+        let wrapper_min = compile(&legacy[3].1, SchemaAdmission::Stored).expect("stored");
+        assert!(!valid(&wrapper_min, "0"), "allOf[0] minimum still applies");
+
+        // Upstream nested restrictions: Strict refuses, Stored keeps rc16's acceptance.
+        let nested = [
+            (
+                "title on a pure allOf[0] wrapper (an rc16 shape)",
+                format!(r#"{{{IOS},"allOf":[{{"anyOf":[{INT},{STR}],"title":"t"}}]}}"#),
+            ),
+            (
+                "description in a oneOf branch",
+                r#"{"type":"string","oneOf":[{"pattern":"^a","description":"d"}]}"#.to_owned(),
+            ),
+            (
+                "CEL rule in a not branch",
+                r#"{"type":"string","not":{"x-kubernetes-validations":[{"rule":"true"}]}}"#
+                    .to_owned(),
+            ),
+        ];
+        for (label, p) in &nested {
+            let err = compile(p, SchemaAdmission::Strict).expect_err(label);
+            assert_eq!(
+                err.kind(),
+                SchemaErrorKind::StructuralViolation,
+                "{label}: {err}"
+            );
+            assert!(
+                err.to_string().contains("forbidden inside"),
+                "{label}: {err}"
+            );
+            compile(p, SchemaAdmission::Stored).unwrap_or_else(|e| panic!("stored {label:?}: {e}"));
+        }
+        // R2-2: `properties.metadata` at any nested value-validation node
+        // (upstream `schema/validation.go:366-369`); Stored keeps rc16's acceptance.
+        for p in [
+            r#"{"type":"object","properties":{"metadata":{"type":"string"}},"anyOf":[{"properties":{"metadata":{"maxLength":1}}}]}"#,
+            r#"{"type":"object","properties":{"a":{"type":"object","properties":{"metadata":{"type":"string"}}}},"allOf":[{"properties":{"a":{"properties":{"metadata":{}}}}}]}"#,
+            r#"{"type":"object","properties":{"metadata":{"type":"string"}},"not":{"oneOf":[{"properties":{"metadata":{}}}]}}"#,
+        ] {
+            let err = compile(p, SchemaAdmission::Strict).expect_err(p);
+            assert!(err.to_string().contains("nested context"), "{p}: {err}");
+            compile(p, SchemaAdmission::Stored).unwrap_or_else(|e| panic!("stored {p}: {e}"));
+        }
+        // R2-2 / R2-3: the canonical allOf[0] pair wrapper with a rule, docs
+        // beside other validations, or properties.metadata is neither an rc16
+        // shape nor a current one: refused in both modes.
+        for (label, p) in [
+            (
+                "CEL rule on the allOf[0] wrapper",
+                format!(
+                    r#"{{{IOS},"allOf":[{{"anyOf":[{INT},{STR}],"x-kubernetes-validations":[{{"rule":"false"}}]}}]}}"#
+                ),
+            ),
+            (
+                "title beside maxLength on the allOf[0] wrapper",
+                format!(
+                    r#"{{{IOS},"allOf":[{{"anyOf":[{INT},{STR}],"maxLength":5,"title":"t"}}]}}"#
+                ),
+            ),
+            (
+                "properties.metadata in the allOf[0] wrapper",
+                format!(
+                    r#"{{{IOS},"properties":{{"metadata":{{"type":"string"}}}},"allOf":[{{"anyOf":[{INT},{STR}],"properties":{{"metadata":{{"maxLength":1}}}}}}]}}"#
+                ),
+            ),
+        ] {
+            for admission in [SchemaAdmission::Strict, SchemaAdmission::Stored] {
+                let err = compile(&p, admission).expect_err(label);
+                assert_eq!(err.kind(), SchemaErrorKind::StructuralViolation, "{label}");
+            }
+            let err = compile(&p, SchemaAdmission::Stored).expect_err(label);
+            assert!(err.to_string().contains("pair wrapper"), "{label}: {err}");
+        }
+        // R3-3: a non-pure canonical wrapper is a current shape only, so its
+        // whole subtree follows the current restrictions under Stored too.
+        for (label, p) in [
+            (
+                "CEL rule one allOf below the allOf[0] wrapper",
+                format!(
+                    r#"{{{IOS},"allOf":[{{"anyOf":[{INT},{STR}],"allOf":[{{"x-kubernetes-validations":[{{"rule":"false"}}]}}]}}]}}"#
+                ),
+            ),
+            (
+                "description in a not below the allOf[0] wrapper",
+                format!(
+                    r#"{{{IOS},"allOf":[{{"anyOf":[{INT},{STR}],"not":{{"description":"d"}}}}]}}"#
+                ),
+            ),
+            (
+                "properties.metadata two levels below the allOf[0] wrapper",
+                format!(
+                    r#"{{{IOS},"properties":{{"metadata":{{"type":"string"}}}},"allOf":[{{"anyOf":[{INT},{STR}],"oneOf":[{{"allOf":[{{"properties":{{"metadata":{{}}}}}}]}}]}}]}}"#
+                ),
+            ),
+        ] {
+            for admission in [SchemaAdmission::Strict, SchemaAdmission::Stored] {
+                let err = compile(&p, admission).expect_err(label);
+                assert_eq!(err.kind(), SchemaErrorKind::StructuralViolation, "{label}");
+            }
+        }
+        // ...while an ordinary rc16 branch beside the pure wrapper keeps rc16's
+        // acceptance.
+        let rc16 = format!(
+            r#"{{{IOS},"allOf":[{{"anyOf":[{INT},{STR}],"title":"t"}},{{"x-kubernetes-validations":[{{"rule":"true"}}]}}]}}"#
+        );
+        compile(&rc16, SchemaAdmission::Stored).expect("rc16 branches stay Stored");
+        assert!(compile(&rc16, SchemaAdmission::Strict).is_err());
+        // Sibling value validations on the wrapper stay legal in both modes.
+        let legal = format!(
+            r#"{{{IOS},"allOf":[{{"anyOf":[{INT},{STR}],"maxLength":5}},{{"minimum":1}}]}}"#
+        );
+        for admission in [SchemaAdmission::Strict, SchemaAdmission::Stored] {
+            let s = compile(&legal, admission).expect("legal wrapper");
+            assert!(valid(&s, "3") && valid(&s, r#""abc""#) && !valid(&s, r#""abcdef""#));
+            assert!(!valid(&s, "0"));
+        }
+        // Upstream also refuses these under Stored: not rc16 forms.
+        for p in [
+            format!(r#"{{"type":"string",{IOS},"x-kubernetes-preserve-unknown-fields":true}}"#),
+            format!(r#"{{{IOS},"anyOf":[{{"type":"integer","format":"int32"}},{STR}]}}"#),
+            format!(r#"{{{IOS},"allOf":[{{"anyOf":[{STR},{INT}],"minimum":1}},{STR}]}}"#),
+        ] {
+            assert!(compile(&p, SchemaAdmission::Stored).is_err(), "{p}");
+        }
+
+        // A2-4: a typed union handles string formats exactly like `type: string`.
+        for format in ["date-time", "uuid", "ipv4", "hostname", "byte", "custom-x"] {
+            let union = compile(
+                &format!(r#"{{"type":"string","format":"{format}",{IOS}}}"#),
+                SchemaAdmission::Strict,
+            )
+            .expect(format);
+            let plain = compile(
+                &format!(r#"{{"type":"string","format":"{format}"}}"#),
+                SchemaAdmission::Strict,
+            )
+            .expect(format);
+            for v in [
+                r#""bad host""#,
+                r#""2026-12-14T06:10:59Z""#,
+                r#""10.0.0.1""#,
+                r#""0b6b1a3e-1c3f-4d5e-8f9a-0123456789ab""#,
+                r#""aGk=""#,
+            ] {
+                assert_eq!(valid(&union, v), valid(&plain, v), "{format} {v}");
+            }
+            assert!(valid(&union, "7"), "{format}: integers carry no format");
+        }
     }
 }

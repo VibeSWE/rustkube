@@ -95,6 +95,174 @@ pub(crate) struct CrdState<W> {
     /// The `(group, version)` → custom resource names merged into the
     /// catalog.
     installed: Mutex<BTreeMap<(String, String), BTreeSet<String>>>,
+    /// Stored CRDs this server refused to compile, by name, at the
+    /// `mod_revision` already reported (logged + Event, once per revision).
+    refused: Mutex<BTreeMap<String, u64>>,
+}
+
+/// The version names of `crd`, in order.
+fn version_names(crd: &CustomResourceDefinition) -> Vec<&str> {
+    crd.spec
+        .versions
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|v| v.name.as_str())
+        .collect()
+}
+
+/// A stored CRD [`ApiPipeline::publish_crds`] could not compile, so it is
+/// not served.
+pub(crate) struct Refusal {
+    name: String,
+    uid: String,
+    mod_rev: u64,
+    message: String,
+}
+
+/// `s` cut to at most `max` bytes on a character boundary, from the start
+/// (`from_end`: the last bytes).
+fn cut_utf8(s: &str, max: usize, from_end: bool) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    if from_end {
+        let mut at = s.len() - max;
+        while !s.is_char_boundary(at) {
+            at += 1;
+        }
+        s.get(at..).unwrap_or_default()
+    } else {
+        let mut at = max;
+        while !s.is_char_boundary(at) {
+            at -= 1;
+        }
+        s.get(..at).unwrap_or_default()
+    }
+}
+
+/// A field path of at most [`MAX_FIELD`] bytes that keeps its final segment
+/// (F-320 audit2 R6-7): the head, `...`, then the last `.x` / `[x]` step.
+fn bounded_field(field: &str) -> String {
+    const MAX_FIELD: usize = 256;
+    const MAX_TAIL: usize = 96;
+    if field.len() <= MAX_FIELD {
+        return field.to_owned();
+    }
+    let tail_at = field.rfind(['.', '[']).unwrap_or(0);
+    let tail = cut_utf8(field.get(tail_at..).unwrap_or_default(), MAX_TAIL, true);
+    let head = cut_utf8(field, MAX_FIELD - 3 - tail.len(), false);
+    format!("{head}...{tail}")
+}
+
+/// `name` as a report may carry it: at most 63 bytes, and only DNS-label
+/// characters (anything else becomes `?`).
+fn bounded_version_name(name: &str) -> String {
+    let mut out: String = cut_utf8(name, 63, false)
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect();
+    if out.len() < name.len() {
+        out.push_str("...");
+    }
+    out
+}
+
+/// `field` with the name of the version its `spec.versions[i]` prefix
+/// points at inserted after the index (`spec.versions[1](v1beta1).schema..`):
+/// an index alone does not say which version once they are reordered.
+fn with_version_name(field: &str, versions: &[&str]) -> String {
+    let named = field
+        .strip_prefix("spec.versions[")
+        .and_then(|rest| rest.split_once(']'))
+        .and_then(|(i, rest)| Some((i, rest, versions.get(i.parse::<usize>().ok()?)?)));
+    match named {
+        Some((i, rest, name)) => {
+            format!("spec.versions[{i}]({}){rest}", bounded_version_name(name))
+        }
+        None => field.to_owned(),
+    }
+}
+
+/// The diagnostic a [`Refusal`] reports (F-320 audit2 R5-5, R6-7): each
+/// error's field path (with the version's name beside its index, and its
+/// final segment kept when cut) and fixed reason (`Invalid value`,
+/// `Forbidden`, ...), at most [`MAX_REPORTED_ERRORS`], never a bad value or
+/// detail text (those can quote schema literals or CEL source, and the Event
+/// lands in `default`). `versions`: the CRD's version names, in order.
+fn bounded_diagnostic(errs: &rk_api_meta::validation::ErrorList, versions: &[&str]) -> String {
+    let mut out = String::new();
+    for e in errs.iter().take(MAX_REPORTED_ERRORS) {
+        if !out.is_empty() {
+            out.push_str("; ");
+        }
+        out.push_str(&with_version_name(&bounded_field(&e.field), versions));
+        out.push_str(": ");
+        out.push_str(e.type_.as_str());
+        // A fixed schema-compiler category is safe to name; any other
+        // detail is dropped.
+        if let Some(kind) = SAFE_REASONS.iter().find(|k| {
+            e.detail
+                .strip_prefix(**k)
+                .is_some_and(|r| r.starts_with(':'))
+        }) {
+            out.push_str(" (");
+            out.push_str(kind);
+            out.push(')');
+        }
+    }
+    let more = errs.len().saturating_sub(MAX_REPORTED_ERRORS);
+    if more > 0 {
+        out.push_str("; and ");
+        out.push_str(&more.to_string());
+        out.push_str(" more");
+    }
+    out
+}
+
+/// The fixed `rk_schema::SchemaErrorKind` texts a compile error detail
+/// starts with (`kind: message`); only these are reported.
+const SAFE_REASONS: &[&str] = &[
+    "invalid schema JSON",
+    "structural schema violation",
+    "invalid regex pattern",
+    "invalid schema default",
+    "invalid JSONPath",
+    "schema arena overflow",
+    "nesting depth limit exceeded",
+];
+
+/// Attempts at a refusal's Event write when it is refused transiently
+/// (about 3 s of backoff in all).
+const REFUSAL_EVENT_ATTEMPTS: u32 = 5;
+
+/// At most this many errors per [`Refusal`] report.
+const MAX_REPORTED_ERRORS: usize = 5;
+
+/// The Event reason for [`Refusal`]s.
+pub const REASON_NOT_SERVED: &str = "CustomResourceDefinitionNotServed";
+
+/// Where rk-apiserver sends an operational `WARN` line (component, event,
+/// detail). The shipped server installs its log; unset, nothing is written.
+pub type WarnSink = fn(&'static str, &'static str, String);
+
+static WARN_SINK: std::sync::OnceLock<WarnSink> = std::sync::OnceLock::new();
+
+/// Installs the process-wide [`WarnSink`] (the first call wins).
+pub fn set_warn_sink(sink: WarnSink) {
+    let _first = WARN_SINK.set(sink).is_ok();
+}
+
+fn warn(event: &'static str, detail: String) {
+    if let Some(sink) = WARN_SINK.get() {
+        sink("crd-controller", event, detail);
+    }
 }
 
 impl<W> Default for CrdState<W> {
@@ -109,6 +277,7 @@ impl<W> Default for CrdState<W> {
             cursor: Mutex::new(None),
             last_error: Mutex::new(None),
             installed: Mutex::new(BTreeMap::new()),
+            refused: Mutex::new(BTreeMap::new()),
         }
     }
 }
@@ -291,8 +460,14 @@ pub(crate) fn crd_terminating(crd: &CustomResourceDefinition) -> bool {
 }
 
 /// `stale` re-pointed at the stored `crd` without recompiling when only
-/// its revision / lifecycle flags moved (same uid, generation and served
-/// names), `None` when it must be recompiled.
+/// its revision / lifecycle flags moved (same uid, generation, served names
+/// and compilation input), `None` when it must be recompiled.
+///
+/// The input check (F-320 audit2 R4-1(b)): at another revision the stored
+/// `spec` bytes must hash to [`CompiledCrd::input_digest`] too, so an update
+/// that keeps the generation (a change upstream's decoded comparison cannot
+/// see) never leaves a server on an older compilation than a cold load of
+/// the same revision would build. The same revision is the same bytes.
 pub(crate) fn refresh_compiled(
     stale: &CompiledCrd,
     crd: &CustomResourceDefinition,
@@ -300,7 +475,11 @@ pub(crate) fn refresh_compiled(
 ) -> Option<CompiledCrd> {
     let same = stale.uid == crd.metadata.uid
         && stale.generation == crd.metadata.generation
-        && &stale.names == served_names(crd);
+        && &stale.names == served_names(crd)
+        && ((stale.mod_rev != 0 && stale.mod_rev == crd_mod_rev(crd))
+            || stale
+                .input_digest
+                .is_some_and(|d| rk_crd::spec_digest(&crd.spec) == Some(d)));
     same.then(|| {
         let mut c = stale.clone();
         c.mod_rev = crd_mod_rev(crd);
@@ -655,7 +834,8 @@ where
                 None => return Ok(true),
             }
         }
-        self.publish_crds(st, &crds);
+        let refusals = self.publish_crds(st, &crds);
+        self.report_refusals(st, refusals).await;
         for crd in &crds {
             let finalizing = crd.metadata.deletion_timestamp.is_some()
                 && crd
@@ -690,13 +870,20 @@ where
     /// Compiles changed CRDs into the type registry (all changes in one
     /// swap) and re-publishes the catalog. Every entry carries the exact
     /// `mod_revision` of its CRD (the write fence); a CRD whose served
-    /// names are reserved by a built-in is never established.
-    pub(crate) fn publish_crds(&self, st: &CrdState<S::Watch>, crds: &[CustomResourceDefinition]) {
+    /// names are reserved by a built-in is never established. Returns the
+    /// stored CRDs that did not compile (not served; [`Self::report_refusals`]
+    /// says why).
+    pub(crate) fn publish_crds(
+        &self,
+        st: &CrdState<S::Watch>,
+        crds: &[CustomResourceDefinition],
+    ) -> Vec<Refusal> {
         let reserved = self.crd_reserved_names();
         let snap = st.registry.load();
         let mut seen = BTreeSet::new();
         let mut upserts = Vec::new();
         let mut removes = Vec::new();
+        let mut refusals = Vec::new();
         for crd in crds {
             seen.insert(crd.metadata.name.as_str());
             let cur = snap.get(&crd.metadata.name);
@@ -714,7 +901,15 @@ where
             match compile_served(crd, reserved) {
                 Ok(c) => upserts.push(c),
                 // A stored CRD this server cannot compile is not served.
-                Err(_) => removes.push(crd.metadata.name.clone()),
+                Err(e) => {
+                    removes.push(crd.metadata.name.clone());
+                    refusals.push(Refusal {
+                        name: crd.metadata.name.clone(),
+                        uid: crd.metadata.uid.clone(),
+                        mod_rev: crd_mod_rev(crd),
+                        message: bounded_diagnostic(&e, &version_names(crd)),
+                    });
+                }
             }
         }
         for c in snap.iter() {
@@ -724,6 +919,88 @@ where
         }
         st.registry.apply(upserts, &removes);
         self.sync_crd_catalog(st);
+        refusals
+    }
+
+    /// Reports each new [`Refusal`] once per CRD revision (F-320 audit2
+    /// R4-3): a `WARN` log line with the CRD name and compile error, and a
+    /// `Warning` Event on the CRD (a fixed name per revision, so a restart
+    /// or another server finds it: `409` is fine). The CRD itself is never
+    /// written. A failed Event write is only logged.
+    async fn report_refusals(&self, st: &CrdState<S::Watch>, refusals: Vec<Refusal>) {
+        let fresh: Vec<Refusal> = {
+            let mut g = st.refused.lock().unwrap_or_else(PoisonError::into_inner);
+            g.retain(|name, _| refusals.iter().any(|r| &r.name == name));
+            refusals
+                .into_iter()
+                .filter(|r| g.insert(r.name.clone(), r.mod_rev) != Some(r.mod_rev))
+                .collect()
+        };
+        for r in fresh {
+            warn(
+                "crd_not_served",
+                format!(
+                    "crd={} resourceVersion={} error={:?}",
+                    r.name, r.mod_rev, r.message
+                ),
+            );
+            let mut ev = rk_api_core::Event::default();
+            ev.metadata.name = format!("{}.rk-not-served-{}", r.name, r.mod_rev);
+            "default".clone_into(&mut ev.metadata.namespace);
+            ev.involved_object = rk_api_core::ObjectReference {
+                kind: "CustomResourceDefinition".to_owned(),
+                api_version: "apiextensions.k8s.io/v1".to_owned(),
+                name: r.name.clone(),
+                uid: r.uid.clone(),
+                resource_version: r.mod_rev.to_string(),
+                ..rk_api_core::ObjectReference::default()
+            };
+            REASON_NOT_SERVED.clone_into(&mut ev.reason);
+            ev.message = format!(
+                "the stored custom resource definition does not compile on this server and is \
+                 not served: {}",
+                r.message
+            );
+            "apiextensions-apiserver".clone_into(&mut ev.source.component);
+            "apiextensions-apiserver".clone_into(&mut ev.reporting_component);
+            let now = self.now();
+            ev.first_timestamp = now;
+            ev.last_timestamp = now;
+            ev.count = 1;
+            "Warning".clone_into(&mut ev.type_);
+            let id = controller_identity();
+            let w = WriteOpts::new(&id, false);
+            // `AlreadyExists`: another server (or this one before a
+            // restart) reported this revision. A transient refusal (a
+            // conflict such as a namespace that kept changing, `429`, a
+            // `5xx`) is retried briefly; anything else is only logged.
+            let mut attempt = 0_u32;
+            loop {
+                let res =
+                    Box::pin(self.create::<rk_api_core::Event>("default", ev.clone(), &w)).await;
+                let e = match res {
+                    Ok(_) => break,
+                    Err(e) if e.reason() == "AlreadyExists" => break,
+                    Err(e) => e,
+                };
+                let transient = matches!(e.code(), 409 | 429 | 500..=599);
+                attempt += 1;
+                if !transient || attempt >= REFUSAL_EVENT_ATTEMPTS {
+                    warn(
+                        "crd_not_served_event_failed",
+                        format!(
+                            "crd={} code={} reason={} error={:?}",
+                            r.name,
+                            e.code(),
+                            e.reason(),
+                            e.message()
+                        ),
+                    );
+                    break;
+                }
+                tokio::time::sleep(core::time::Duration::from_millis(100 << attempt)).await;
+            }
+        }
     }
 
     /// Merges the served custom resources of the current registry snapshot
@@ -902,7 +1179,9 @@ where
         crd.metadata
             .finalizers
             .retain(|f| f != rk_crd::CLEANUP_FINALIZER);
-        let _ = self.crd_write(crd, UpdateMode::Main).await?;
+        // Upstream `crd_finalizer.go:172-173`: `UpdateStatus`, so the
+        // spec (and its defaults) is never re-validated on the way out.
+        let _ = self.crd_write(crd, UpdateMode::Status).await?;
         Ok(true)
     }
 
