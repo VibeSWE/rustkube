@@ -280,10 +280,21 @@ impl Bridge {
     /// [`Self::start`], with `prepare` run on the data directory before the
     /// server (and its built-in driver) starts.
     async fn start_with(prepare: impl FnOnce(&Path)) -> Self {
+        Box::pin(Self::configured(prepare, false)).await
+    }
+
+    async fn with_worker() -> Self {
+        Box::pin(Self::configured(|_| {}, true)).await
+    }
+
+    async fn configured(prepare: impl FnOnce(&Path), joined: bool) -> Self {
         let dir = TempDir::new().unwrap();
         let data = dir.path().to_path_buf();
         prepare(&data);
         let mut cfg = ServerConfig::for_tests(&data);
+        if joined {
+            cfg.agent_join = Some(rustkube_server_single::AgentJoin::default());
+        }
         cfg.storage = StorageMode::Ephemeral;
         cfg.node_name = NODE.to_owned();
         cfg.enable_controllers = true;
@@ -5528,5 +5539,793 @@ async fn external_only_worker_reclaims_a_deleted_pod_without_another_setup() {
     assert_eq!(called(driver, "NodeUnpublishVolume", HANDLE), 1);
     assert!(called(driver, "NodeUnstageVolume", HANDLE) >= 2);
     host.shutdown();
+    b.stop().await;
+}
+
+struct R4Env;
+
+impl rk_kubelet::KubeletEnv for R4Env {
+    type Client = RemoteClient;
+    type Runtime = rk_kubelet::fake::FakeRuntime;
+    type Images = rk_kubelet::fake::FakeImages;
+    type Volumes = HostVolumeManager;
+    type Network = rk_kubelet::fake::FakeNetwork;
+}
+
+struct R4Host {
+    node_name: String,
+    data: PathBuf,
+    kubelet_root: PathBuf,
+    reg_dir: PathBuf,
+    mounts: MountMirror,
+    node_csi: Arc<NodeCsi>,
+    kubelet: Arc<rk_kubelet::Kubelet<R4Env>>,
+    runtime: Arc<rk_kubelet::fake::FakeRuntime>,
+    clock: rk_kubelet::ManualClock,
+}
+
+impl R4Host {
+    fn start<'a>(
+        b: &'a Bridge,
+        node_name: &'a str,
+        csi_timeout: Duration,
+    ) -> Pin<Box<impl Future<Output = Self> + 'a>> {
+        Box::pin(async move {
+            let data = b.data.join(node_name);
+            let kubelet_root = data.join("kubelet");
+            let reg_dir = plugins_registry_dir(&kubelet_root);
+            let mounts = MountMirror::new();
+            let mirror = mounts.clone();
+            let driver = b.node_csi.driver().expect("built-in driver").clone();
+            let node_csi = Arc::new(
+                NodeCsi::start_with_driver_synced_mounts(
+                    driver,
+                    &csi_root(&kubelet_root),
+                    &reg_dir,
+                    node_name,
+                    b.handle.loopback(),
+                    Some(Arc::new(move || {
+                        mirror.mount_points().into_iter().collect()
+                    })),
+                )
+                .expect("r4 node CSI")
+                .with_timeout(csi_timeout),
+            );
+            let host = Arc::clone(&node_csi) as Arc<dyn CsiVolumeHost>;
+            let volumes = Arc::new(HostVolumeManager::new(&kubelet_root, false).with_csi(host));
+            let runtime = Arc::new(rk_kubelet::fake::FakeRuntime::default());
+            let images = Arc::new(rk_kubelet::fake::FakeImages::default());
+            let network = Arc::new(rk_kubelet::fake::FakeNetwork::default());
+            let clock = rk_kubelet::ManualClock::new(std::time::SystemTime::now());
+            let client =
+                Arc::new(RemoteClient::from_kubeconfig_file(b.handle.kubeconfig_path()).unwrap());
+            let mut cfg = rk_kubelet::KubeletConfig::new(node_name);
+            cfg.volume_refresh_interval = Duration::from_millis(200);
+            cfg.pod_resync = Duration::from_millis(200);
+            cfg.eviction
+                .thresholds
+                .retain(|t| t.signal.pressure() != rk_kubelet::eviction::Pressure::Disk);
+            let kubelet = Arc::new(
+                rk_kubelet::Kubelet::<R4Env>::new(
+                    rk_kubelet::Deps {
+                        client,
+                        runtime: Arc::clone(&runtime),
+                        images,
+                        volumes,
+                        network,
+                        clock: Arc::new(clock.clone()),
+                    },
+                    cfg,
+                )
+                .expect("r4 kubelet"),
+            );
+            Box::pin(kubelet.start()).await.expect("start r4 kubelet");
+            Box::pin(eventually("joined test worker registered", || async {
+                b.remote
+                    .get_typed::<NodeObj>(
+                        &admin(),
+                        NamespaceScope::Cluster,
+                        node_name,
+                        &GetOptions::default(),
+                    )
+                    .await
+                    .ok()
+            }))
+            .await;
+            let sa = rk_kubelet::api::Typed(ServiceAccount {
+                type_meta: ServiceAccount::type_meta(),
+                metadata: ObjectMeta {
+                    name: "sa-r4".to_owned(),
+                    namespace: NS.to_owned(),
+                    ..ObjectMeta::default()
+                },
+                ..ServiceAccount::default()
+            });
+            Box::pin(
+                b.remote
+                    .create_typed(&admin(), &sa, &CreateOptions::default()),
+            )
+            .await
+            .expect("create the bridge test service account");
+            Self {
+                node_name: node_name.to_owned(),
+                data,
+                kubelet_root,
+                reg_dir,
+                mounts,
+                node_csi,
+                kubelet,
+                runtime,
+                clock,
+            }
+        })
+    }
+
+    fn install_driver<'a>(
+        &'a self,
+        name: &'a str,
+        caps: Vec<NodeRpcType>,
+    ) -> Pin<Box<impl Future<Output = Plugin> + 'a>> {
+        Box::pin(async move {
+            let dir = self.data.join("plugins").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let endpoint = dir.join("csi.sock");
+            let mut cfg = MockCsiConfig::new(name);
+            cfg.node_id.clone_from(&self.node_name);
+            cfg.capabilities = caps;
+            cfg.real_targets = true;
+            let mock = MockCsiDriver::new(cfg);
+            let mirror = self.mounts.clone();
+            mock.set_mount_hook(move |ev| {
+                match ev {
+                    MountEvent::Published { path, .. } => {
+                        let p = Path::new(path);
+                        let child = p.join("child");
+                        if !child.exists() {
+                            std::fs::create_dir_all(p).unwrap();
+                            std::fs::write(&child, b"data").unwrap();
+                        }
+                    }
+                    MountEvent::Unpublished { path, .. } => {
+                        let p = Path::new(path);
+                        std::fs::remove_file(p.join("child")).ok();
+                        std::fs::remove_dir(p).ok();
+                    }
+                    _ => {}
+                }
+                mirror.apply(ev);
+            });
+            let csi = mock.serve(&endpoint).unwrap();
+            let registrar = MockRegistrar::csi(name, &endpoint);
+            let reg = registrar
+                .serve(&self.reg_dir.join(format!("{name}-reg.sock")))
+                .unwrap();
+            let st = registrar
+                .wait_for_status(WAIT)
+                .await
+                .expect("NotifyRegistrationStatus");
+            assert!(st.plugin_registered, "{st:?}");
+            Plugin {
+                mock,
+                _csi: csi,
+                _reg: reg,
+            }
+        })
+    }
+
+    fn projected_token(&self, pod_uid: &str) -> Option<Vec<u8>> {
+        std::fs::read(
+            self.kubelet_root
+                .join("pods")
+                .join(pod_uid)
+                .join("volumes")
+                .join("proj-tok")
+                .join("token"),
+        )
+        .ok()
+    }
+
+    fn has_container(&self, pod_uid: &str, name: &str) -> bool {
+        self.runtime
+            .containers()
+            .into_iter()
+            .any(|c| c.pod_uid == pod_uid && c.name == name)
+    }
+
+    fn has_event<'a>(
+        &'a self,
+        b: &'a Bridge,
+        pod_name: &'a str,
+        reason: &'a str,
+        needle: &'a str,
+    ) -> Pin<Box<impl Future<Output = bool> + 'a>> {
+        Box::pin(async move {
+            let Ok(list) = Box::pin(b.remote.list_typed::<rk_kubelet::api::EventObj>(
+                &admin(),
+                NamespaceScope::namespaced(NS),
+                &ListOptions::default(),
+            ))
+            .await
+            else {
+                return false;
+            };
+            list.items.iter().any(|e| {
+                e.0.involved_object.name == pod_name
+                    && e.0.reason == reason
+                    && e.0.message.contains(needle)
+            })
+        })
+    }
+
+    fn append_ephemeral<'a>(
+        &'a self,
+        b: &'a Bridge,
+        pod_name: &'a str,
+        mounts: Vec<VolumeMount>,
+    ) -> Pin<Box<impl Future<Output = ()> + 'a>> {
+        Box::pin(async move {
+            let mut p = Box::pin(b.remote.get_typed::<PodObj>(
+                &admin(),
+                NamespaceScope::namespaced(NS),
+                pod_name,
+                &GetOptions::default(),
+            ))
+            .await
+            .expect("get pod");
+            p.0.spec
+                .ephemeral_containers
+                .push(rk_api_core::EphemeralContainer {
+                    ephemeral_container_common: rk_api_core::EphemeralContainerCommon {
+                        name: "debug".to_owned(),
+                        image: "registry.local/debug:1".to_owned(),
+                        image_pull_policy: "IfNotPresent".to_owned(),
+                        termination_message_path: "/dev/termination-log".to_owned(),
+                        termination_message_policy: "File".to_owned(),
+                        volume_mounts: mounts,
+                        ..rk_api_core::EphemeralContainerCommon::default()
+                    },
+                    target_container_name: String::new(),
+                });
+            let target = ObjectRef::new(PodObj::gvr(), NamespaceScope::namespaced(NS), pod_name);
+            Box::pin(b.remote.update_subresource_typed(
+                &admin(),
+                &target,
+                &Subresource::EphemeralContainers,
+                &p,
+                &UpdateOptions::default(),
+            ))
+            .await
+            .expect("append ephemeral container");
+        })
+    }
+
+    fn shutdown(self) -> Pin<Box<impl Future<Output = ()>>> {
+        Box::pin(async move {
+            Box::pin(self.kubelet.shutdown()).await;
+            self.node_csi.shutdown();
+        })
+    }
+}
+
+fn r4_projected_token_volume() -> Volume {
+    Volume {
+        name: "proj-tok".to_owned(),
+        volume_source: VolumeSource {
+            projected: Some(Box::new(rk_api_core::ProjectedVolumeSource {
+                sources: Some(vec![rk_api_core::VolumeProjection {
+                    service_account_token: Some(Box::new(
+                        rk_api_core::ServiceAccountTokenProjection {
+                            audience: "api".to_owned(),
+                            expiration_seconds: Some(600),
+                            path: "token".to_owned(),
+                            user: None,
+                        },
+                    )),
+                    ..rk_api_core::VolumeProjection::default()
+                }]),
+                ..rk_api_core::ProjectedVolumeSource::default()
+            })),
+            ..VolumeSource::default()
+        },
+    }
+}
+
+fn r4_inline_csi_volume(name: &str, driver: &str, secret_name: &str) -> Volume {
+    Volume {
+        name: name.to_owned(),
+        volume_source: VolumeSource {
+            csi: Some(Box::new(rk_api_core::CSIVolumeSource {
+                driver: driver.to_owned(),
+                node_publish_secret_ref: Some(Box::new(LocalObjectReference {
+                    name: secret_name.to_owned(),
+                })),
+                ..rk_api_core::CSIVolumeSource::default()
+            })),
+            ..VolumeSource::default()
+        },
+    }
+}
+
+fn r4_pvc_volume(name: &str, claim_name: &str) -> Volume {
+    Volume {
+        name: name.to_owned(),
+        volume_source: VolumeSource {
+            persistent_volume_claim: Some(Box::new(PersistentVolumeClaimVolumeSource {
+                claim_name: claim_name.to_owned(),
+                read_only: false,
+            })),
+            ..VolumeSource::default()
+        },
+    }
+}
+
+/// [PR52-A2-04-R4-01] Through the real host adapter (`HostVolumeManager` +
+/// `NodeCsi` + recording inline driver), deleting an established inline CSI
+/// volume's Secret holds republishing (zero stale v1 `NodePublishVolume` calls,
+/// zero unpublishes) while projected ServiceAccount tokens continue rotating,
+/// and restoring Secret v2 resumes publishing with v2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_pr52_a2_04_r4_01_held_inline_refresh_never_republishes_cached_secret() {
+    let b = Box::pin(Bridge::with_worker()).await;
+    let driver_name = "r4-01.csi.example.com";
+    let d = Kube::new(CSIDriver {
+        metadata: ObjectMeta {
+            name: driver_name.to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: CSIDriverSpec {
+            attach_required: Some(false),
+            requires_republish: Some(true),
+            volume_lifecycle_modes: vec!["Persistent".to_owned(), "Ephemeral".to_owned()],
+            ..CSIDriverSpec::default()
+        },
+        ..CSIDriver::default()
+    });
+    Box::pin(
+        b.remote
+            .create_typed(&admin(), &d, &CreateOptions::default()),
+    )
+    .await
+    .expect("create inline CSIDriver");
+    b.put_secret("r4-01-sec", &[("k", "v1")]).await;
+
+    let host = R4Host::start(&b, "r4-node-01", Duration::from_secs(10)).await;
+    let plugin = host.install_driver(driver_name, Vec::new()).await;
+
+    let mut p = sample_pod(NS, "r4-01-pod").0;
+    p.spec.node_name = "r4-node-01".to_owned();
+    p.spec.service_account_name = "sa-r4".to_owned();
+    p.spec.volumes = vec![
+        r4_inline_csi_volume("ephem", driver_name, "r4-01-sec"),
+        r4_projected_token_volume(),
+    ];
+    if let Some(cs) = p.spec.containers.as_mut() {
+        if let Some(c) = cs.first_mut() {
+            c.volume_mounts = vec![
+                VolumeMount {
+                    name: "ephem".to_owned(),
+                    mount_path: "/mnt/ephem".to_owned(),
+                    ..VolumeMount::default()
+                },
+                VolumeMount {
+                    name: "proj-tok".to_owned(),
+                    mount_path: "/var/run/token".to_owned(),
+                    ..VolumeMount::default()
+                },
+            ];
+        }
+    }
+    let created = b.create_pod(p).await;
+    let uid = created.metadata.uid.clone();
+
+    let tok1 = Box::pin(eventually("initial v1 publish and projected token", || {
+        let host = &host;
+        let plugin = &plugin;
+        let uid = &uid;
+        async move {
+            let reqs = plugin.mock.publish_requests();
+            let tok = host.projected_token(uid);
+            if reqs.len() == 1
+                && reqs
+                    .first()
+                    .and_then(|r| r.secrets.get("k"))
+                    .map(String::as_str)
+                    == Some("v1")
+            {
+                tok
+            } else {
+                None
+            }
+        }
+    }))
+    .await;
+    assert_eq!(plugin.mock.call_count(NODE_UNPUBLISH_VOLUME), 0);
+
+    // Delete Secret v1, advance wall clock past 80 % token TTL, and allow
+    // multiple refresh + retry cycles to run.
+    b.delete_secret("r4-01-sec").await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    host.clock.advance(Duration::from_secs(500));
+    Box::pin(eventually(
+        "projected token rotated while inline Secret missing",
+        || {
+            let host = &host;
+            let b = &b;
+            let uid = &uid;
+            let tok1 = &tok1;
+            async move {
+                let rotated = host.projected_token(uid).is_some_and(|t| t != *tok1);
+                let warned = host
+                    .has_event(b, "r4-01-pod", "FailedMount", "r4-01-sec")
+                    .await;
+                (rotated && warned).then_some(())
+            }
+        },
+    ))
+    .await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(
+        plugin.mock.publish_requests().len(),
+        1,
+        "held inline refresh must not republish cached v1: {:?}",
+        plugin.mock.publish_requests()
+    );
+    assert_eq!(plugin.mock.call_count(NODE_UNPUBLISH_VOLUME), 0);
+
+    // Restore Secret with v2: next publish must run once with v2.
+    b.put_secret("r4-01-sec", &[("k", "v2")]).await;
+    Box::pin(eventually("inline publish resumes with v2", || {
+        let plugin = &plugin;
+        async move {
+            let reqs = plugin.mock.publish_requests();
+            (reqs.len() >= 2
+                && reqs
+                    .last()
+                    .and_then(|r| r.secrets.get("k"))
+                    .map(String::as_str)
+                    == Some("v2"))
+            .then_some(())
+        }
+    }))
+    .await;
+    assert_eq!(plugin.mock.call_count(NODE_UNPUBLISH_VOLUME), 0);
+
+    host.shutdown().await;
+    b.stop().await;
+}
+
+/// [PR52-A2-04-R4-02] Through the real host adapter (`HostVolumeManager` +
+/// `NodeCsi` + recording inline driver), after a late debug container's first
+/// inline publish times out under `Unavailable`, deleting the Secret and
+/// letting the worker observe `Pending` holds the queued retry even after the
+/// driver recovers and backoff elapses; the projection keeps rotating, and the
+/// debug container starts only once Secret v2 is created.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_pr52_a2_04_r4_02_pending_first_publish_held_after_secret_deleted() {
+    let b = Box::pin(Bridge::with_worker()).await;
+    let driver_name = "r4-02.csi.example.com";
+    let d = Kube::new(CSIDriver {
+        metadata: ObjectMeta {
+            name: driver_name.to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: CSIDriverSpec {
+            attach_required: Some(false),
+            volume_lifecycle_modes: vec!["Persistent".to_owned(), "Ephemeral".to_owned()],
+            ..CSIDriverSpec::default()
+        },
+        ..CSIDriver::default()
+    });
+    Box::pin(
+        b.remote
+            .create_typed(&admin(), &d, &CreateOptions::default()),
+    )
+    .await
+    .expect("create inline CSIDriver");
+    b.put_secret("r4-02-sec", &[("k", "v1")]).await;
+
+    let host = R4Host::start(&b, "r4-node-02", Duration::from_millis(600)).await;
+    let plugin = host.install_driver(driver_name, Vec::new()).await;
+
+    let mut p = sample_pod(NS, "r4-02-pod").0;
+    p.spec.node_name = "r4-node-02".to_owned();
+    p.spec.service_account_name = "sa-r4".to_owned();
+    p.spec.volumes = vec![
+        r4_inline_csi_volume("dbg-csi", driver_name, "r4-02-sec"),
+        r4_projected_token_volume(),
+    ];
+    if let Some(cs) = p.spec.containers.as_mut() {
+        if let Some(c) = cs.first_mut() {
+            c.volume_mounts = vec![VolumeMount {
+                name: "proj-tok".to_owned(),
+                mount_path: "/var/run/token".to_owned(),
+                ..VolumeMount::default()
+            }];
+        }
+    }
+    let created = b.create_pod(p).await;
+    let uid = created.metadata.uid.clone();
+
+    let tok1 = Box::pin(eventually(
+        "initial pod running with projected token",
+        || {
+            let host = &host;
+            let uid = &uid;
+            async move { host.projected_token(uid) }
+        },
+    ))
+    .await;
+    assert!(plugin.mock.publish_requests().is_empty());
+
+    // Fail first inline publishes through the short host timeout, then append
+    // a debug container mounting dbg-csi.
+    plugin
+        .mock
+        .fail_next(NODE_PUBLISH_VOLUME, Code::Unavailable, "r4-02-down", 1000);
+    host.append_ephemeral(
+        &b,
+        "r4-02-pod",
+        vec![VolumeMount {
+            name: "dbg-csi".to_owned(),
+            mount_path: "/mnt/dbg".to_owned(),
+            ..VolumeMount::default()
+        }],
+    )
+    .await;
+
+    Box::pin(eventually(
+        "first v1 publish fails through host timeout",
+        || {
+            let host = &host;
+            let b = &b;
+            let plugin = &plugin;
+            async move {
+                let attempted = !plugin.mock.publish_requests().is_empty();
+                let timed_out = host
+                    .has_event(b, "r4-02-pod", "FailedMount", "timed out")
+                    .await;
+                (attempted && timed_out).then_some(())
+            }
+        },
+    ))
+    .await;
+
+    // Delete Secret v1, let worker observe Pending + rotate projected token,
+    // then unblock driver and wait well past initial target backoff (500 ms).
+    b.delete_secret("r4-02-sec").await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    host.clock.advance(Duration::from_secs(500));
+    let tok2 = Box::pin(eventually(
+        "worker observed Pending and rotated projection",
+        || {
+            let host = &host;
+            let uid = &uid;
+            let tok1 = &tok1;
+            async move { host.projected_token(uid).filter(|t| t != tok1) }
+        },
+    ))
+    .await;
+
+    plugin.mock.clear_faults();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(
+        plugin.mock.published().is_empty(),
+        "held pending first publish must not succeed with invalidated v1: {:?}",
+        plugin.mock.published()
+    );
+    assert!(
+        !host.has_container(&uid, "debug"),
+        "debug container must not start while Secret is missing"
+    );
+
+    // Projection continues rotating even while debug container stays held.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    host.clock.advance(Duration::from_secs(500));
+    Box::pin(eventually("projection rotates again while held", || {
+        let host = &host;
+        let uid = &uid;
+        let tok2 = &tok2;
+        async move { host.projected_token(uid).filter(|t| t != tok2) }
+    }))
+    .await;
+    assert!(plugin.mock.published().is_empty());
+
+    // Create Secret v2: first publish succeeds with v2 and debug container starts.
+    b.put_secret("r4-02-sec", &[("k", "v2")]).await;
+    Box::pin(eventually("debug container starts with v2", || {
+        let host = &host;
+        let plugin = &plugin;
+        let uid = &uid;
+        async move {
+            let ok_v2 = !plugin.mock.published().is_empty()
+                && plugin
+                    .mock
+                    .publish_requests()
+                    .last()
+                    .and_then(|r| r.secrets.get("k"))
+                    .map(String::as_str)
+                    == Some("v2");
+            (ok_v2 && host.has_container(uid, "debug")).then_some(())
+        }
+    }))
+    .await;
+
+    host.shutdown().await;
+    b.stop().await;
+}
+
+/// [PR52-A2-05-R4-01] Through the real host adapter (`HostVolumeManager` +
+/// `NodeCsi` + two recording drivers), when a running pod adds an ephemeral
+/// container mounting claims A and B and A publishes (`handle-orig`) while B
+/// times out, replacing claim A and enabling `requiresRepublish` +
+/// `tokenRequests` must not retarget A or issue replacement credentials;
+/// restoring B completes setup with A still pinned to `handle-orig`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_pr52_a2_05_r4_01_partial_late_setup_keeps_published_pvc_pinned() {
+    let b = Box::pin(Bridge::with_worker()).await;
+    let drv_a_name = "r4-05-a.csi.example.com";
+    let drv_b_name = "r4-05-b.csi.example.com";
+    Box::pin(create_csi_driver(&b, drv_a_name, false, false)).await;
+    Box::pin(create_csi_driver(&b, drv_b_name, false, false)).await;
+    b.bind("r4-claim-a", "r4-pv-a1", drv_a_name, "handle-orig", |_| {})
+        .await;
+    b.bind("r4-claim-b", "r4-pv-b1", drv_b_name, "handle-b", |_| {})
+        .await;
+
+    let host = R4Host::start(&b, "r4-node-03", Duration::from_millis(600)).await;
+    let drv_a = host.install_driver(drv_a_name, Vec::new()).await;
+    let drv_b = host.install_driver(drv_b_name, Vec::new()).await;
+
+    let mut p = sample_pod(NS, "r4-05-pod").0;
+    p.spec.node_name = "r4-node-03".to_owned();
+    p.spec.service_account_name = "sa-r4".to_owned();
+    p.spec.volumes = vec![
+        r4_projected_token_volume(),
+        r4_pvc_volume("vol-a", "r4-claim-a"),
+        r4_pvc_volume("vol-b", "r4-claim-b"),
+    ];
+    if let Some(cs) = p.spec.containers.as_mut() {
+        if let Some(c) = cs.first_mut() {
+            c.volume_mounts = vec![VolumeMount {
+                name: "proj-tok".to_owned(),
+                mount_path: "/var/run/token".to_owned(),
+                ..VolumeMount::default()
+            }];
+        }
+    }
+    let created = b.create_pod(p).await;
+    let uid = created.metadata.uid.clone();
+
+    Box::pin(eventually(
+        "initial pod running with projected token",
+        || {
+            let host = &host;
+            let uid = &uid;
+            async move { host.projected_token(uid) }
+        },
+    ))
+    .await;
+
+    // Fault driver B so aggregate late setup times out after driver A publishes
+    // handle-orig.
+    drv_b
+        .mock
+        .fail_next(NODE_PUBLISH_VOLUME, Code::Unavailable, "b-down", 1000);
+    host.append_ephemeral(
+        &b,
+        "r4-05-pod",
+        vec![
+            VolumeMount {
+                name: "vol-a".to_owned(),
+                mount_path: "/mnt/a".to_owned(),
+                ..VolumeMount::default()
+            },
+            VolumeMount {
+                name: "vol-b".to_owned(),
+                mount_path: "/mnt/b".to_owned(),
+                ..VolumeMount::default()
+            },
+        ],
+    )
+    .await;
+
+    Box::pin(eventually(
+        "claim A published while claim B timed out",
+        || {
+            let host = &host;
+            let b = &b;
+            let drv_a = &drv_a;
+            async move {
+                let a_ok = called(&drv_a.mock, "NodePublishVolume", "handle-orig") == 1;
+                let b_to = host
+                    .has_event(b, "r4-05-pod", "FailedMount", "timed out")
+                    .await;
+                (a_ok && b_to).then_some(())
+            }
+        },
+    ))
+    .await;
+
+    // Replace claim A + PV with a mutually bound new pair and enable
+    // requiresRepublish + unique token audience on driver A.
+    Box::pin(delete_pv_for_recreation(&b, "r4-claim-a", "r4-pv-a1")).await;
+    b.bind(
+        "r4-claim-a",
+        "r4-pv-a2",
+        drv_a_name,
+        "handle-replacement",
+        |_| {},
+    )
+    .await;
+    let mut updated_drv = Box::pin(b.remote.get_typed::<rk_kubelet::api::CsiDriverObj>(
+        &admin(),
+        NamespaceScope::Cluster,
+        drv_a_name,
+        &GetOptions::default(),
+    ))
+    .await
+    .expect("get CSIDriver A");
+    updated_drv.0.spec.requires_republish = Some(true);
+    updated_drv.0.spec.token_requests = vec![rk_api_storage::TokenRequest {
+        audience: "r4-05-replacement-aud".to_owned(),
+        expiration_seconds: Some(600),
+    }];
+    Box::pin(
+        b.remote
+            .update_typed(&admin(), &updated_drv, &UpdateOptions::default()),
+    )
+    .await
+    .expect("update CSIDriver A");
+
+    Box::pin(eventually(
+        "worker rejects replacement for partially published claim A",
+        || {
+            let host = &host;
+            let b = &b;
+            async move {
+                host.has_event(b, "r4-05-pod", "FailedMount", "refusing to retarget")
+                    .await
+                    .then_some(())
+            }
+        },
+    ))
+    .await;
+    assert_eq!(
+        called(&drv_a.mock, "NodePublishVolume", "handle-replacement"),
+        0
+    );
+    assert!(
+        !drv_a.mock.publish_requests().iter().any(|r| {
+            r.volume_context
+                .get("csi.storage.k8s.io/serviceAccount.tokens")
+                .is_some_and(|v| v.contains("r4-05-replacement-aud"))
+        }),
+        "must not deliver replacement tokens to driver A"
+    );
+
+    // Restore driver B: aggregate setup succeeds, debug container starts, and
+    // claim A stays pinned to handle-orig (never retargeted).
+    drv_b.mock.clear_faults();
+    Box::pin(eventually(
+        "claim B publishes and debug container starts",
+        || {
+            let host = &host;
+            let drv_b = &drv_b;
+            let uid = &uid;
+            async move {
+                (called(&drv_b.mock, "NodePublishVolume", "handle-b") >= 1
+                    && host.has_container(uid, "debug"))
+                .then_some(())
+            }
+        },
+    ))
+    .await;
+    assert_eq!(
+        called(&drv_a.mock, "NodePublishVolume", "handle-replacement"),
+        0
+    );
+    assert_eq!(called(&drv_a.mock, "NodePublishVolume", "handle-orig"), 1);
+
+    host.shutdown().await;
     b.stop().await;
 }
