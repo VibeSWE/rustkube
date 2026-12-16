@@ -113,22 +113,10 @@ pub struct ContainerView {
     /// resolves `volumeMounts[].recursiveReadOnly` of the status
     /// ([`volume_mount_statuses`]).
     pub supports_recursive_read_only: bool,
-    /// The runtime may still have this container but the worker has not
-    /// adopted it yet:
-    /// without an incarnation it reports the default `waiting` state, never
-    /// one derived from its previous API status (F-330: only a container
-    /// the runtime provably does not list is reported as gone).
-    pub unobserved: bool,
     /// The current attempt failed for good: a persisted CRI-unknown
     /// init decision or a lost run the worker will not restart. Its API
     /// lastState can still describe a different, earlier attempt.
     pub decided_failed: bool,
-}
-
-impl ContainerView {
-    fn succeeded(&self) -> bool {
-        self.current.as_ref().is_some_and(ContainerInfo::succeeded)
-    }
 }
 
 /// Inputs to [`compute_pod_status`].
@@ -218,43 +206,50 @@ pub fn compute_phase(pod: &v1::Pod, input: &PodStatusInput) -> &'static str {
     if input.init.iter().any(|v| v.decided_failed && !v.sidecar) {
         return "Failed";
     }
-    let init_done = input
+    // The same generated statuses as [`reconcile`], built straight into the
+    // `(sidecar, status)` pairs `get_phase` reads (one allocation).
+    let mut init: Vec<(bool, v1::ContainerStatus)> = input
         .init
         .iter()
-        .all(|v| if v.sidecar { v.started } else { v.succeeded() })
-        || any_regular_container_started(input);
+        .map(|v| {
+            (
+                v.sidecar,
+                init_container_status(v, "PodInitializing", Previous::init(pod, v)),
+            )
+        })
+        .collect();
+    infer_completed_init(input, init.iter_mut().map(|(_, st)| st));
+    let init_done = all_init_done(input, init.iter().map(|(_, st)| st), false);
     let app_default = if init_done {
         "ContainerCreating"
     } else {
         "PodInitializing"
     };
-    // A kubelet-initiated restart in progress counts as running.
-    let restarting = |v: &ContainerView, mut st: v1::ContainerStatus| {
-        if v.restart_pending && !input.terminating {
+    let restarting = |v: &ContainerView, st: &mut v1::ContainerStatus| {
+        // A runtime Unknown following Running has an API termination.
+        // SyncPod checks that phase before the runtime can select a
+        // replacement (kubelet_pods.go:2415-2435, kubelet.go:2121-2124).
+        let unknown_exit = st.state.terminated.is_some()
+            && v.current
+                .as_ref()
+                .is_some_and(|c| c.state == ContainerRunState::Unknown);
+        if v.restart_pending && !input.terminating && !unknown_exit {
             st.state = v1::ContainerState {
                 running: Some(Box::default()),
                 ..v1::ContainerState::default()
             };
         }
-        st
     };
-    let init: Vec<(bool, v1::ContainerStatus)> = input
-        .init
-        .iter()
-        .map(|v| {
-            let old = Previous::init(pod, v);
-            (
-                v.sidecar,
-                restarting(v, init_container_status(v, "PodInitializing", old)),
-            )
-        })
-        .collect();
-    let app: Vec<(bool, v1::ContainerStatus)> = input
+    for (v, (_, st)) in input.init.iter().zip(&mut init) {
+        restarting(v, st);
+    }
+    let app: Vec<_> = input
         .app
         .iter()
         .map(|v| {
-            let status = container_status(v, app_default, Previous::app(pod, v, input.terminating));
-            (v.decided_failed, restarting(v, status))
+            let mut st = container_status(v, app_default, Previous::app(pod, v, input.terminating));
+            restarting(v, &mut st);
+            (v.decided_failed, st)
         })
         .collect();
     let phase = get_phase(
@@ -270,6 +265,130 @@ pub fn compute_phase(pod: &v1::Pod, input: &PodStatusInput) -> &'static str {
         return "Failed";
     }
     phase
+}
+
+/// Upstream message of the regular-init completion inference
+/// (`kubelet_pods.go:2766-2768`).
+pub const MESSAGE_INIT_INFERRED_COMPLETE: &str = "Unable to get init container status from container runtime and pod has been initialized, treat it as exited normally";
+
+/// The API container statuses generated from the runtime observation and
+/// the previous API status (upstream `convertToAPIContainerStatuses` for the
+/// init and app lists), shared by the phase and the status so both always
+/// see the same statuses.
+struct Reconciled {
+    init: Vec<v1::ContainerStatus>,
+    app: Vec<v1::ContainerStatus>,
+    /// Every init container is done (or a regular container started):
+    /// app containers wait in `ContainerCreating`, not `PodInitializing`.
+    init_done: bool,
+}
+
+/// `true` when a container's generated status completed with exit 0
+/// (upstream `isInitContainerInitialized` for a regular init container).
+fn init_succeeded(st: &v1::ContainerStatus) -> bool {
+    st.state
+        .terminated
+        .as_ref()
+        .is_some_and(|t| t.exit_code == 0)
+}
+
+/// Builds [`Reconciled`]. `terminal`: the phase is already known terminal
+/// (a stopped sidecar then no longer holds initialization back).
+fn reconcile(pod: &v1::Pod, input: &PodStatusInput, terminal: bool) -> Reconciled {
+    let mut init: Vec<v1::ContainerStatus> = input
+        .init
+        .iter()
+        .map(|v| {
+            let prev = Previous {
+                terminating: input.terminating,
+                ..Previous::init(pod, v)
+            };
+            init_container_status(v, "PodInitializing", prev)
+        })
+        .collect();
+    infer_completed_init(input, init.iter_mut());
+    let init_done = all_init_done(input, init.iter(), terminal);
+    let app = app_statuses(pod, input, init_done);
+    Reconciled {
+        init,
+        app,
+        init_done,
+    }
+}
+
+/// F-330 (upstream `kubelet_pods.go:2763-2775`): a regular init container
+/// the runtime no longer has, while a regular container was created
+/// (upstream `HasAnyRegularContainerCreated`: a created, running or exited
+/// regular container), completed: never a failed or pending initialization
+/// (which would stop a healthy app under `restartPolicy: Never`). Upstream
+/// `prober_manager.UpdatePodStatus` then reports it ready. `init`: the
+/// generated init statuses, in spec order.
+fn infer_completed_init<'a>(
+    input: &PodStatusInput,
+    init: impl Iterator<Item = &'a mut v1::ContainerStatus>,
+) {
+    let app_created = input.app.iter().any(|v| {
+        v.current.as_ref().is_some_and(|c| {
+            matches!(
+                c.state,
+                ContainerRunState::Created | ContainerRunState::Running | ContainerRunState::Exited
+            )
+        })
+    });
+    if !app_created {
+        return;
+    }
+    for (v, st) in input.init.iter().zip(init) {
+        if !v.sidecar && !v.decided_failed && v.current.is_none() && st.state.waiting.is_some() {
+            st.state = v1::ContainerState {
+                terminated: Some(Box::new(v1::ContainerStateTerminated {
+                    exit_code: 0,
+                    reason: "Completed".to_owned(),
+                    message: MESSAGE_INIT_INFERRED_COMPLETE.to_owned(),
+                    ..v1::ContainerStateTerminated::default()
+                })),
+                ..v1::ContainerState::default()
+            };
+            st.ready = true;
+        }
+    }
+}
+
+/// Every init container is done by its generated status (a sidecar once
+/// started, or once the phase is `terminal`), or a regular container
+/// started: app containers then wait in `ContainerCreating`.
+fn all_init_done<'a>(
+    input: &PodStatusInput,
+    mut init: impl Iterator<Item = &'a v1::ContainerStatus>,
+    terminal: bool,
+) -> bool {
+    any_regular_container_started(input)
+        || input.init.iter().all(|v| {
+            let st = init.next();
+            if v.sidecar {
+                v.started || terminal
+            } else {
+                st.is_some_and(init_succeeded)
+            }
+        })
+}
+
+/// The generated app container statuses.
+fn app_statuses(
+    pod: &v1::Pod,
+    input: &PodStatusInput,
+    init_done: bool,
+) -> Vec<v1::ContainerStatus> {
+    let app_default = if init_done {
+        "ContainerCreating"
+    } else {
+        "PodInitializing"
+    };
+    input
+        .app
+        .iter()
+        .map(|v| container_status(v, app_default, Previous::app(pod, v, input.terminating)))
+        .collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -615,6 +734,7 @@ pub const MESSAGE_UNKNOWN_WAS_RUNNING: &str =
 struct Previous<'a> {
     old: Option<&'a v1::ContainerStatus>,
     deleting: bool,
+    /// The pod is terminating: no restart is owed any more (F-330 r3).
     terminating: bool,
 }
 
@@ -687,8 +807,7 @@ fn missing_container_status(
 ) -> v1::ContainerStatus {
     // Upstream `ShouldContainerBeRestarted`: never once deleted.
     let reason = v.waiting.clone().filter(|_| !prev.deleting);
-    let old = prev.old.filter(|_| !v.unobserved);
-    match old {
+    match prev.old {
         Some(old) if old.state.terminated.is_some() => {
             let mut kept = old.clone();
             if let Some((r, m)) = reason {
@@ -896,6 +1015,120 @@ pub fn qos_class(pod: &v1::Pod) -> &'static str {
 /// conditions per gate (`<= 4 x conditions`, no allocation).
 const LINEAR_READINESS_GATES: usize = 4;
 
+/// A condition type the kubelet computes itself (everything else is foreign:
+/// scheduler, readiness gates, controllers): the upstream ones, resize, and
+/// F-340's [`HISTORY_CONDITION`].
+pub(crate) fn kubelet_owned_condition(ty: &str) -> bool {
+    KUBELET_CONDITIONS.contains(&ty) || RESIZE_CONDITIONS.contains(&ty) || ty == HISTORY_CONDITION
+}
+
+/// `ContainersReady` and `Ready` of a non-terminal pod from the container
+/// readiness in `status` (upstream `GenerateContainersReadyCondition` /
+/// `GeneratePodReadyCondition`, `status/generate.go:124-160`), in the same
+/// shape [`pod_conditions`] generates them; `lastTransitionTime` is left
+/// to the caller. Readiness gates are read from `foreign` only (the
+/// authoritative foreign conditions): a missing gate is unsatisfied.
+fn readiness_conditions(
+    pod: &v1::Pod,
+    status: &v1::PodStatus,
+    foreign: &[v1::PodCondition],
+) -> [v1::PodCondition; 2] {
+    let ready =
+        |name: &str, list: &[v1::ContainerStatus]| list.iter().any(|s| s.name == name && s.ready);
+    let unready: Vec<&str> = pod
+        .spec
+        .containers
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter(|c| !ready(&c.name, &status.container_statuses))
+        .chain(
+            pod.spec
+                .init_containers
+                .iter()
+                .filter(|c| is_sidecar(c) && !ready(&c.name, &status.init_container_statuses)),
+        )
+        .map(|c| c.name.as_str())
+        .collect();
+    let initialized = status
+        .conditions
+        .iter()
+        .any(|c| c.type_ == "Initialized" && c.status == "True");
+    let containers_ready = unready.is_empty() && initialized;
+    let msg = format!("containers with unready status: [{}]", unready.join(" "));
+    let gate_true = |ty: &str| foreign.iter().any(|c| c.type_ == ty && c.status == "True");
+    let gates_ok = pod
+        .spec
+        .readiness_gates
+        .iter()
+        .all(|g| gate_true(&g.condition_type));
+    let generation = pod.metadata.generation;
+    let mut cr = condition(
+        "ContainersReady",
+        containers_ready,
+        "ContainersNotReady",
+        &msg,
+    );
+    let mut r = if containers_ready && !gates_ok {
+        condition(
+            "Ready",
+            false,
+            "ReadinessGatesNotReady",
+            "the status of pod readiness gate is not \"True\"",
+        )
+    } else {
+        condition("Ready", containers_ready, "ContainersNotReady", &msg)
+    };
+    cr.observed_generation = generation;
+    r.observed_generation = generation;
+    [cr, r]
+}
+
+/// `Ready` of a merged status whose containers are ready, re-evaluated
+/// against the readiness gates in its (merged) conditions: `True` when
+/// every gate is `True`, else `ReadinessGatesNotReady` (upstream
+/// `GeneratePodReadyCondition`). A pod whose containers are not ready, or
+/// without gates, is left as computed.
+fn reevaluate_ready_gates(spec: &v1::PodSpec, status: &mut v1::PodStatus, now: Time) {
+    if spec.readiness_gates.is_empty() || is_terminal_phase(&status.phase) {
+        return;
+    }
+    let is_true = |ty: &str| {
+        status
+            .conditions
+            .iter()
+            .any(|c| c.type_ == ty && c.status == "True")
+    };
+    if !is_true("ContainersReady") {
+        return;
+    }
+    let gates_ok = spec
+        .readiness_gates
+        .iter()
+        .all(|g| is_true(&g.condition_type));
+    let want = if gates_ok {
+        condition("Ready", true, "", "")
+    } else {
+        condition(
+            "Ready",
+            false,
+            "ReadinessGatesNotReady",
+            "the status of pod readiness gate is not \"True\"",
+        )
+    };
+    let Some(ready) = status.conditions.iter_mut().find(|c| c.type_ == "Ready") else {
+        return;
+    };
+    if ready.status != want.status || ready.reason != want.reason {
+        let generation = ready.observed_generation;
+        let changed = ready.status != want.status;
+        let since = ready.last_transition_time;
+        *ready = want;
+        ready.observed_generation = generation;
+        ready.last_transition_time = if changed { now } else { since };
+    }
+}
+
 /// Upstream readiness gates: every `spec.readinessGates[].conditionType` has
 /// a `True` condition of that type in `pod.status` (an empty list passes).
 /// O(gates + conditions): longer gate lists probe a set of the `True`
@@ -931,26 +1164,35 @@ fn readiness_gates_ok(pod: &v1::Pod) -> bool {
 fn pod_conditions(
     pod: &v1::Pod,
     input: &PodStatusInput,
+    (init_statuses, app_statuses): (&[v1::ContainerStatus], &[v1::ContainerStatus]),
     terminal: bool,
     init_done: bool,
     now: SystemTime,
     clock_read: &mut bool,
 ) -> Vec<v1::PodCondition> {
     // Upstream `GeneratePodInitializedCondition`: once any regular container
-    // started, a restarting sidecar never flips `Initialized` back.
-    let regular_started = any_regular_container_started(input);
+    // started (`HasAnyRegularContainerStarted` over the generated statuses),
+    // a restarting sidecar never flips `Initialized` back. F-330: a regular
+    // init container is complete by its generated status (also one the
+    // runtime collected), never only by the runtime view.
+    let regular_started = any_regular_container_started(input)
+        || app_statuses
+            .iter()
+            .any(|s| s.state.running.is_some() || s.state.terminated.is_some());
     let incomplete: Vec<&ContainerView> = input
         .init
         .iter()
-        .filter(|v| {
+        .zip(init_statuses)
+        .filter(|(v, st)| {
             if regular_started {
                 false
             } else if v.sidecar {
                 !v.started
             } else {
-                !v.succeeded()
+                !init_succeeded(st)
             }
         })
+        .map(|(v, _)| v)
         .collect();
     let unready: Vec<&ContainerView> = input
         .app
@@ -978,8 +1220,8 @@ fn pod_conditions(
         ));
         let pod_succeeded = init_done
             && input.failed.is_none()
-            && !input.app.is_empty()
-            && input.app.iter().all(ContainerView::succeeded);
+            && !app_statuses.is_empty()
+            && app_statuses.iter().all(init_succeeded);
         if pod_succeeded {
             conds.push(condition("ContainersReady", false, "PodCompleted", ""));
             conds.push(condition("Ready", false, "PodCompleted", ""));
@@ -1049,16 +1291,13 @@ fn pod_conditions(
             .map_or_else(&mut now_used, |o| o.last_transition_time);
     }
     // Keep conditions owned by others (scheduler, readiness gates, disruption).
-    // `owned_conditions` holds at most the kubelet's own resize /
-    // `DisruptionTarget` conditions (<= 3 in `write_status`), so the scans
+    // `owned_conditions` holds at most the kubelet's own resize, history and
+    // `DisruptionTarget` conditions (at most four), so the scans
     // over it below and its lookups are O(conditions) as well.
     for c in &pod.status.conditions {
         cond_scan_step();
         let ty = c.type_.as_str();
-        if !KUBELET_CONDITIONS.contains(&ty)
-            && !RESIZE_CONDITIONS.contains(&ty)
-            && !input.owned_conditions.iter().any(|o| o.type_ == ty)
-        {
+        if !kubelet_owned_condition(ty) && !input.owned_conditions.iter().any(|o| o.type_ == ty) {
             conds.push(c.clone());
         }
     }
@@ -1147,29 +1386,11 @@ fn compute_pod_status_tracked(
 ) -> (v1::PodStatus, bool) {
     let phase = compute_phase(pod, input);
     let terminal = is_terminal_phase(phase);
-    let init_statuses: Vec<v1::ContainerStatus> = input
-        .init
-        .iter()
-        .map(|v| init_container_status(v, "PodInitializing", Previous::init(pod, v)))
-        .collect();
-    let init_done = any_regular_container_started(input)
-        || input.init.iter().all(|v| {
-            if v.sidecar {
-                v.started || terminal
-            } else {
-                v.succeeded()
-            }
-        });
-    let app_default = if init_done {
-        "ContainerCreating"
-    } else {
-        "PodInitializing"
-    };
-    let app_statuses: Vec<v1::ContainerStatus> = input
-        .app
-        .iter()
-        .map(|v| container_status(v, app_default, Previous::app(pod, v, input.terminating)))
-        .collect();
+    let Reconciled {
+        init: init_statuses,
+        app: app_statuses,
+        init_done,
+    } = reconcile(pod, input, terminal);
 
     let ephemeral_statuses: Vec<v1::ContainerStatus> = input
         .ephemeral
@@ -1178,7 +1399,16 @@ fn compute_pod_status_tracked(
         .collect();
 
     let mut clock_read = false;
-    let conds = pod_conditions(pod, input, terminal, init_done, now, &mut clock_read);
+    let reconciled = (init_statuses.as_slice(), app_statuses.as_slice());
+    let conds = pod_conditions(
+        pod,
+        input,
+        reconciled,
+        terminal,
+        init_done,
+        now,
+        &mut clock_read,
+    );
 
     let (reason, message) = input
         .failed
@@ -1360,12 +1590,10 @@ fn same_view(a: &ContainerView, b: &ContainerView) -> bool {
         current_carried,
         last_state_carried,
         supports_recursive_read_only,
-        unobserved,
         decided_failed,
     } = a;
     *sidecar == b.sidecar
         && *supports_recursive_read_only == b.supports_recursive_read_only
-        && *unobserved == b.unobserved
         && *decided_failed == b.decided_failed
         && *started == b.started
         && *ready == b.ready
@@ -1433,6 +1661,15 @@ fn same_quantity(a: &rk_api_meta::Quantity, b: &rk_api_meta::Quantity) -> bool {
 /// status is never cloned just to zero the probe times).
 #[must_use]
 pub fn status_differs(a: &v1::PodStatus, b: &v1::PodStatus) -> bool {
+    status_differs_where(a, b, |_| true)
+}
+
+/// [`status_differs`] over the conditions `keep` selects only.
+fn status_differs_where(
+    a: &v1::PodStatus,
+    b: &v1::PodStatus,
+    keep: impl Fn(&v1::PodCondition) -> bool,
+) -> bool {
     // A new `PodStatus` field must be added to the comparison below: the
     // generated field count changing fails this build on purpose, and
     // `tests::status_differs_covers_every_generated_field` perturbs every
@@ -1461,15 +1698,23 @@ pub fn status_differs(a: &v1::PodStatus, b: &v1::PodStatus) -> bool {
         || a.resources != b.resources
         || a.node_allocatable_resource_claim_statuses != b.node_allocatable_resource_claim_statuses
         || a.volume_health != b.volume_health
-        || a.conditions.len() != b.conditions.len()
-        || a.conditions.iter().zip(&b.conditions).any(|(x, y)| {
-            x.type_ != y.type_
-                || x.observed_generation != y.observed_generation
-                || x.status != y.status
-                || x.last_transition_time != y.last_transition_time
-                || x.reason != y.reason
-                || x.message != y.message
-        })
+        || {
+            let mut xs = a.conditions.iter().filter(|c| keep(c));
+            let mut ys = b.conditions.iter().filter(|c| keep(c));
+            loop {
+                match (xs.next(), ys.next()) {
+                    (None, None) => break false,
+                    (Some(x), Some(y))
+                        if x.type_ == y.type_
+                            && x.observed_generation == y.observed_generation
+                            && x.status == y.status
+                            && x.last_transition_time == y.last_transition_time
+                            && x.reason == y.reason
+                            && x.message == y.message => {}
+                    _ => break true,
+                }
+            }
+        }
 }
 
 /// What [`StatusManager::sync`] did.
@@ -1623,7 +1868,320 @@ impl KubeletPodLookup {
     }
 }
 
-/// `pods/status` writer.
+/// Upstream `FindMatchingContainerRestartRule` + `ContainerShouldRestart`
+/// (`pkg/api/v1/pod/util.go:419-489`; `ContainerRestartRules` and
+/// `RestartAllContainersOnContainerExits` are on by default in v1.37):
+/// whether container `c` restarts after exiting with `code`.
+fn container_should_restart(c: &v1::Container, spec: &v1::PodSpec, code: i32) -> bool {
+    if let Some(policy) = c.restart_policy.as_deref() {
+        let rule = c.restart_policy_rules.iter().find(|r| {
+            r.exit_codes.as_ref().is_some_and(|e| {
+                let hit = e.values.contains(&code);
+                match e.operator.as_str() {
+                    "In" => hit,
+                    "NotIn" => !hit,
+                    _ => false,
+                }
+            })
+        });
+        if let Some(r) = rule {
+            if r.action == "Restart" || r.action == "RestartAllContainers" {
+                return true;
+            }
+        }
+        match policy {
+            "Always" => return true,
+            "OnFailure" => return code != 0,
+            "Never" => return false,
+            _ => {}
+        }
+    }
+    match spec.restart_policy.as_str() {
+        "OnFailure" => code != 0,
+        "Never" => false,
+        _ => true,
+    }
+}
+
+/// Upstream `AllContainersCouldRestart` (`pkg/api/v1/pod/util.go:494-513`).
+fn all_containers_could_restart(spec: &v1::PodSpec) -> bool {
+    spec.init_containers
+        .iter()
+        .chain(spec.containers.as_deref().unwrap_or_default())
+        .any(|c| {
+            c.restart_policy_rules
+                .iter()
+                .any(|r| r.action == "RestartAllContainers")
+        })
+}
+
+/// F-330 r4 (R3-6): upstream `checkContainerStateTransition`
+/// (`status/status_manager.go:850-927`, applied by `updateStatusInternal`
+/// `:933-956`): no container may leave `terminated` for a non-terminated
+/// state unless it may restart — `restartPolicy: Always`, a pod whose
+/// containers may all restart in place, a failed container under
+/// `OnFailure`, a container its own restart policy or rules restart, or a
+/// restartable init container (sidecar). `Err` names the offending
+/// container; the whole update is then refused, like upstream.
+fn check_container_state_transition(
+    old: &v1::PodStatus,
+    new: &v1::PodStatus,
+    spec: &v1::PodSpec,
+) -> std::result::Result<(), String> {
+    if matches!(spec.restart_policy.as_str(), "" | "Always") || all_containers_could_restart(spec) {
+        return Ok(());
+    }
+    let on_failure = spec.restart_policy == "OnFailure";
+    let exempt = |os: &v1::ContainerStatus, list: &[v1::Container]| {
+        let Some(t) = os.state.terminated.as_deref() else {
+            return true;
+        };
+        (t.exit_code != 0 && on_failure)
+            || list
+                .iter()
+                .any(|c| c.name == os.name && container_should_restart(c, spec, t.exit_code))
+    };
+    let apps = spec.containers.as_deref().unwrap_or_default();
+    for os in &old.container_statuses {
+        if exempt(os, apps) {
+            continue;
+        }
+        if new
+            .container_statuses
+            .iter()
+            .any(|ns| ns.name == os.name && ns.state.terminated.is_none())
+        {
+            return Err(format!(
+                "terminated container {} attempted illegal transition to non-terminated state",
+                os.name
+            ));
+        }
+    }
+    for (i, os) in old.init_container_statuses.iter().enumerate() {
+        // Upstream `GetContainerByIndex` (`kubelet/util/util.go:54-62`).
+        let Some(ic) = spec.init_containers.get(i).filter(|c| c.name == os.name) else {
+            return Err(format!(
+                "found mismatch between pod spec and status, container: {}",
+                os.name
+            ));
+        };
+        if is_sidecar(ic) || exempt(os, &spec.init_containers) {
+            continue;
+        }
+        if new
+            .init_container_statuses
+            .iter()
+            .any(|ns| ns.name == os.name && ns.state.terminated.is_none())
+        {
+            return Err(format!(
+                "terminated init container {} attempted illegal transition to non-terminated state",
+                os.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// F-330 r4 (R3-1): upstream `isPodStatusByKubeletEqual`
+/// (`status/status_manager.go:236-271`): `api` and `local` agree on every
+/// field the kubelet writes — the kubelet-owned conditions by type, status,
+/// reason and message (plus `DisruptionTarget` when the kubelet claims it),
+/// everything else but the foreign conditions and the claim statuses
+/// (owned by other writers) exactly ([`status_differs`]).
+fn status_by_kubelet_equal(api: &v1::PodStatus, local: &v1::PodStatus, owns_dt: bool) -> bool {
+    fn key(s: &v1::PodStatus, owns_dt: bool) -> Vec<(&str, &str, &str, &str)> {
+        let mut v: Vec<(&str, &str, &str, &str)> = s
+            .conditions
+            .iter()
+            .filter(|c| {
+                kubelet_owned_condition(&c.type_) || (owns_dt && c.type_ == "DisruptionTarget")
+            })
+            .map(|c| {
+                (
+                    c.type_.as_str(),
+                    c.status.as_str(),
+                    c.reason.as_str(),
+                    c.message.as_str(),
+                )
+            })
+            .collect();
+        v.sort_unstable();
+        v
+    }
+    if key(api, owns_dt) != key(local, owns_dt) {
+        return false;
+    }
+    let mut a = api.clone();
+    a.conditions.clone_from(&local.conditions);
+    a.nominated_node_name.clone_from(&local.nominated_node_name);
+    a.resource_claim_statuses
+        .clone_from(&local.resource_claim_statuses);
+    a.extended_resource_claim_status
+        .clone_from(&local.extended_resource_claim_status);
+    a.node_allocatable_resource_claim_statuses
+        .clone_from(&local.node_allocatable_resource_claim_statuses);
+    !status_differs(&a, local)
+}
+
+/// F-330 r4 (R3-4, R4-3): upstream `generateAPIPodStatus`
+/// (`kubelet_pods.go:1938-1950`) and `mergePodStatus`
+/// (`status/status_manager.go:1512-1523`): an authoritative terminal phase
+/// recorded in the API for the same UID supersedes a non-terminal `status` —
+/// phase, reason and message — with `ContainersReady` / `Ready` turned
+/// `False` (`PodCompleted` / `PodFailed`). `true` when `status` changed.
+fn supersede_with_terminal(status: &mut v1::PodStatus, api: &v1::PodStatus, now: Time) -> bool {
+    if !is_terminal_phase(&api.phase) || is_terminal_phase(&status.phase) {
+        return false;
+    }
+    status.phase.clone_from(&api.phase);
+    status.reason.clone_from(&api.reason);
+    status.message.clone_from(&api.message);
+    let why = if api.phase == "Succeeded" {
+        "PodCompleted"
+    } else {
+        "PodFailed"
+    };
+    for c in &mut status.conditions {
+        if (c.type_ == "Ready" || c.type_ == "ContainersReady") && c.status == "True" {
+            c.status = "False".to_owned();
+            why.clone_into(&mut c.reason);
+            c.message.clear();
+            c.last_transition_time = now;
+        }
+    }
+    true
+}
+
+/// `true` when resource version `a` is known to be older than `b` (both
+/// decimal; an opaque one is never ordered).
+fn rv_older(a: &str, b: &str) -> bool {
+    match (a.parse::<u64>(), b.parse::<u64>()) {
+        (Ok(a), Ok(b)) => a < b,
+        _ => false,
+    }
+}
+
+/// `true` when incoming `rv` is older than an already-recorded `known` RV
+/// (including an unversioned snapshot against a versioned one).
+fn rv_stale(rv: &str, known: &str) -> bool {
+    if known.is_empty() {
+        return false;
+    }
+    if rv.is_empty() {
+        return true;
+    }
+    rv_older(rv, known)
+}
+
+fn is_owned_condition(ty: &str, owns_disruption_target: bool) -> bool {
+    kubelet_owned_condition(ty) || (owns_disruption_target && ty == "DisruptionTarget")
+}
+
+fn foreign_conditions(status: &v1::PodStatus) -> Vec<v1::PodCondition> {
+    status
+        .conditions
+        .iter()
+        .filter(|c| !kubelet_owned_condition(&c.type_))
+        .cloned()
+        .collect()
+}
+
+/// Replaces the foreign conditions in `status` with `foreign` (preserving
+/// kubelet-owned conditions, kubelet-owned `DisruptionTarget` when `owns_dt`,
+/// and any kubelet-synthesized `PodScheduled` not overridden by `foreign` or
+/// readiness gates), then re-evaluates `Ready` against readiness gates.
+fn merge_foreign_conditions(
+    spec: &v1::PodSpec,
+    status: &mut v1::PodStatus,
+    foreign: &[v1::PodCondition],
+    owns_dt: bool,
+    now: Time,
+) {
+    let keep_scheduled = !foreign.iter().any(|c| c.type_ == "PodScheduled")
+        && !spec
+            .readiness_gates
+            .iter()
+            .any(|g| g.condition_type == "PodScheduled");
+    let scheduled = if keep_scheduled {
+        status
+            .conditions
+            .iter()
+            .find(|c| c.type_ == "PodScheduled")
+            .cloned()
+    } else {
+        None
+    };
+    status
+        .conditions
+        .retain(|c| is_owned_condition(&c.type_, owns_dt));
+    for c in foreign {
+        if !is_owned_condition(&c.type_, owns_dt) {
+            status.conditions.push(c.clone());
+        }
+    }
+    if let Some(c) = scheduled {
+        status.conditions.push(c);
+    }
+    reevaluate_ready_gates(spec, status, now);
+}
+
+#[derive(Clone, Debug)]
+struct ForeignSnapshot {
+    rv: String,
+    conditions: Vec<v1::PodCondition>,
+}
+
+/// F-330 r3: the kubelet-local status of one pod (upstream
+/// `versionedPodStatus`, `status_manager.go:1067-1073`): what every
+/// reconciliation decision reads, delivered to the API separately
+/// ([`StatusManager::run_publisher`]).
+#[derive(Debug)]
+struct LocalStatus {
+    /// The pod the status was generated for (namespace, name and UID of
+    /// the delivery; never its status).
+    pod: Arc<PodObj>,
+    status: v1::PodStatus,
+    /// Bumped on every accepted kubelet-owned change (triggers API delivery).
+    version: u64,
+    /// Bumped on every change to `status` (including foreign-only updates),
+    /// so `status_pod` cache invalidates even when `version` did not bump.
+    revision: u64,
+    /// The highest version known to be in the API.
+    synced: u64,
+    owns_disruption_target: bool,
+    /// The API no longer has this UID: nothing is delivered any more.
+    gone: bool,
+    /// Consecutive failed deliveries and when the next one is due.
+    failures: u32,
+    retry_at: Option<tokio::time::Instant>,
+    /// F-330 r4 (R3-1): the API status drifted from the local one at an
+    /// acknowledged version: deliver again (live GET and merge), bypassing
+    /// both unchanged shortcuts.
+    reconcile: bool,
+    /// `resourceVersion` of the last API pod checked for drift, and of the
+    /// object the last delivery wrote (its echo is no drift).
+    checked_rv: String,
+    written_rv: String,
+}
+
+/// Wall clock of [`StatusManager::set_container_readiness`] transitions.
+struct StatusClock(crate::clock::SharedClock);
+
+impl std::fmt::Debug for StatusClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StatusClock")
+    }
+}
+
+/// First retry delay of a failed status delivery (doubled per failure).
+const PUBLISH_RETRY_INITIAL: std::time::Duration = std::time::Duration::from_millis(500);
+/// Cap of the status delivery retry delay (upstream batch resync: 10 s).
+const PUBLISH_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The kubelet status manager: a local, versioned per-UID status cache
+/// ([`Self::set_pod_status`], upstream `SetPodStatus`) and the `pods/status`
+/// writer that delivers it ([`Self::publish`], [`Self::run_publisher`],
+/// upstream `syncPod` / `syncBatch`).
 #[derive(Debug)]
 pub struct StatusManager<C> {
     client: Arc<C>,
@@ -1631,6 +2189,20 @@ pub struct StatusManager<C> {
     last: Mutex<HashMap<String, v1::PodStatus>>,
     observed: Arc<Mutex<HashMap<String, v1::PodStatus>>>,
     writes: std::sync::atomic::AtomicU64,
+    local: Mutex<HashMap<String, LocalStatus>>,
+    publish_wake: tokio::sync::Notify,
+    /// Serializes deliveries (upstream: one status-manager goroutine
+    /// syncs), so an older version can never land after a newer one.
+    deliver: tokio::sync::Mutex<()>,
+    clock: StatusClock,
+    /// F-330 r4 (R3-7, R4-1): the foreign conditions (readiness gates,
+    /// scheduler, controllers) of the latest authoritative API observation
+    /// per UID (ordered by `resourceVersion`, removals included) — kept apart
+    /// from the write shortcut `last`.
+    ///
+    /// Lock order: `local` -> `foreign` -> `observed`; `last` is always locked
+    /// independently so no lock inversion or deadlock is possible.
+    foreign: Mutex<HashMap<String, ForeignSnapshot>>,
 }
 
 impl<C: RkClient> StatusManager<C> {
@@ -1643,6 +2215,626 @@ impl<C: RkClient> StatusManager<C> {
             last: Mutex::new(HashMap::new()),
             observed: Arc::new(Mutex::new(HashMap::new())),
             writes: std::sync::atomic::AtomicU64::new(0),
+            local: Mutex::new(HashMap::new()),
+            publish_wake: tokio::sync::Notify::new(),
+            deliver: tokio::sync::Mutex::new(()),
+            clock: StatusClock(Arc::new(crate::clock::SystemClock)),
+            foreign: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Uses `clock` for the condition transitions this manager sets itself
+    /// ([`Self::set_container_readiness`]).
+    #[must_use]
+    pub fn with_clock(mut self, clock: crate::clock::SharedClock) -> Self {
+        self.clock = StatusClock(clock);
+        self
+    }
+
+    fn write_observed(&self, uid: &str, status: &v1::PodStatus) {
+        let mut observed = self.observed.lock().unwrap_or_else(PoisonError::into_inner);
+        match observed.get_mut(uid) {
+            Some(prev) if *prev == *status => {}
+            Some(prev) => prev.clone_from(status),
+            None => {
+                observed.insert(uid.to_owned(), status.clone());
+            }
+        }
+    }
+
+    /// Upstream `SetPodStatus` (`status_manager.go:485-509`,
+    /// `updateStatusInternal` `:933-1092`): records `status` as the local
+    /// status of `pod` — what later reconciliation reads
+    /// ([`Self::local_status`]) — and queues its delivery to the API. Never
+    /// talks to the API itself, so a `pods/status` outage never blocks the
+    /// caller. Guards: the cache is keyed by UID; a cached terminal phase is
+    /// never replaced by a non-terminal one, and a terminal phase the API
+    /// recorded for this UID supersedes a non-terminal `status`
+    /// ([`supersede_with_terminal`], R3-4); no container leaves `terminated`
+    /// illegally, checked against the cached status or else the API's
+    /// ([`check_container_state_transition`], R3-6: the update is refused);
+    /// authoritative foreign conditions are merged before comparing so a stale
+    /// worker snapshot never regresses foreign conditions or `Ready` (R4-1);
+    /// an identical kubelet-owned status is not a new version.
+    /// `true` when a new version was recorded.
+    pub fn set_pod_status(
+        &self,
+        pod: &Arc<PodObj>,
+        status: &v1::PodStatus,
+        owns_disruption_target: bool,
+    ) -> bool {
+        let uid = pod.metadata.uid.as_str();
+        let now = to_time(self.clock.0.now());
+        let mut local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut working = status.clone();
+        if is_terminal_phase(&pod.status.phase) && !is_terminal_phase(&working.phase) {
+            supersede_with_terminal(&mut working, &pod.status, now);
+        }
+        let foreign_snap = self
+            .foreign
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(uid)
+            .cloned();
+        if let Some(snap) = &foreign_snap {
+            merge_foreign_conditions(
+                &pod.spec,
+                &mut working,
+                &snap.conditions,
+                owns_disruption_target,
+                now,
+            );
+        }
+        if let Some(prev) = local.get(uid) {
+            if let (Some(pr), Some(wr)) = (
+                prev.status.conditions.iter().find(|c| c.type_ == "Ready"),
+                working.conditions.iter_mut().find(|c| c.type_ == "Ready"),
+            ) {
+                if pr.status == wr.status {
+                    wr.last_transition_time = pr.last_transition_time;
+                }
+            }
+        }
+        let old = local.get(uid).map_or(&pod.status, |e| &e.status);
+        if check_container_state_transition(old, &working, &pod.spec).is_err() {
+            return false;
+        }
+        match local.get_mut(uid) {
+            Some(e) => {
+                if !Arc::ptr_eq(&e.pod, pod)
+                    && !rv_stale(
+                        &pod.metadata.resource_version,
+                        &e.pod.metadata.resource_version,
+                    )
+                {
+                    e.pod = Arc::clone(pod);
+                }
+                let regress =
+                    is_terminal_phase(&e.status.phase) && !is_terminal_phase(&working.phase);
+                // Upstream `updateStatusInternal` (`:1047-1051`): the same
+                // status by `isPodStatusByKubeletEqual` is no new version
+                // (foreign conditions come from the API, [`Self::adopt_foreign`]).
+                let same = e.owns_disruption_target == owns_disruption_target
+                    && !status_differs_where(&e.status, &working, |c| {
+                        is_owned_condition(&c.type_, owns_disruption_target)
+                    });
+                if e.gone || regress || same {
+                    return false;
+                }
+                e.status = working;
+                e.owns_disruption_target = owns_disruption_target;
+                e.version = e.version.saturating_add(1);
+                e.revision = e.revision.saturating_add(1);
+                e.failures = 0;
+                e.retry_at = None;
+                self.write_observed(uid, &e.status);
+            }
+            None => {
+                self.write_observed(uid, &working);
+                local.insert(
+                    uid.to_owned(),
+                    LocalStatus {
+                        pod: Arc::clone(pod),
+                        status: working,
+                        version: 1,
+                        revision: 1,
+                        synced: 0,
+                        owns_disruption_target,
+                        gone: false,
+                        failures: 0,
+                        retry_at: None,
+                        reconcile: false,
+                        checked_rv: String::new(),
+                        written_rv: String::new(),
+                    },
+                );
+            }
+        }
+        drop(local);
+        self.publish_wake.notify_one();
+        true
+    }
+
+    /// Revision of the local status of `uid` (`0` = none), bumped on every
+    /// mutation including foreign-only condition updates.
+    #[must_use]
+    pub(crate) fn local_revision(&self, uid: &str) -> u64 {
+        self.local
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(uid)
+            .map_or(0, |e| e.revision)
+    }
+
+    /// Returns the authoritative `(revision, PodStatus)` for status
+    /// generation of `pod` (R4-1): keeps the status manager's authoritative
+    /// foreign conditions when they are at least as recent as `pod`, only
+    /// folding in `pod`'s foreign conditions if `pod` carries a strictly
+    /// newer RV than the latest observed foreign snapshot.
+    #[must_use]
+    pub(crate) fn status_for_generation(&self, pod: &v1::Pod) -> Option<(u64, v1::PodStatus)> {
+        let uid = pod.metadata.uid.as_str();
+        let rv = pod.metadata.resource_version.as_str();
+        let now = to_time(self.clock.0.now());
+        let local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
+        let foreign = self.foreign.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(e) = local.get(uid) {
+            let mut st = e.status.clone();
+            let pod_newer = foreign.get(uid).is_none_or(|snap| {
+                !rv.is_empty() && (snap.rv.is_empty() || rv_older(&snap.rv, rv))
+            });
+            if pod_newer {
+                let pod_foreign = foreign_conditions(&pod.status);
+                merge_foreign_conditions(
+                    &pod.spec,
+                    &mut st,
+                    &pod_foreign,
+                    e.owns_disruption_target,
+                    now,
+                );
+            }
+            return Some((e.revision, st));
+        }
+        if let Some(snap) = foreign.get(uid) {
+            if rv_stale(rv, &snap.rv) {
+                let mut st = pod.status.clone();
+                merge_foreign_conditions(&pod.spec, &mut st, &snap.conditions, false, now);
+                return Some((0, st));
+            }
+        }
+        None
+    }
+
+    /// The local status of `uid` and its version (upstream
+    /// `GetPodStatus`), `None` before the first [`Self::set_pod_status`].
+    #[must_use]
+    pub fn local_status(&self, uid: &str) -> Option<(u64, v1::PodStatus)> {
+        self.local
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(uid)
+            .map(|e| (e.version, e.status.clone()))
+    }
+
+    /// Version of the local status of `uid` (`0` = none), without cloning
+    /// it.
+    #[must_use]
+    pub fn local_version(&self, uid: &str) -> u64 {
+        self.local
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(uid)
+            .map_or(0, |e| e.version)
+    }
+
+    /// `true` once a delivery found that the API no longer has `uid`.
+    #[must_use]
+    pub fn is_gone(&self, uid: &str) -> bool {
+        self.local
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(uid)
+            .is_some_and(|e| e.gone)
+    }
+
+    /// `true` when the latest local status of `uid` is in the API — or there
+    /// is nothing to deliver (no local status, or the API no longer has the
+    /// UID). What a deleting pod's final cleanup waits for (upstream
+    /// `canBeDeleted` / `PodResourcesAreReclaimed`: the status manager only
+    /// deletes a pod whose terminal status it synced), without ever awaiting
+    /// the delivery itself.
+    #[must_use]
+    pub fn delivered(&self, uid: &str) -> bool {
+        self.local
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(uid)
+            .is_none_or(|e| e.gone || (e.synced >= e.version && !e.reconcile))
+    }
+
+    /// F-330 r4: an API pod the kubelet observed (informer event) — upstream
+    /// `syncBatch` → `needsReconcile` (`status/status_manager.go:1212-1228,
+    /// 1353-1392`), checked whatever the local version:
+    ///
+    /// * R4-1: foreign conditions (readiness gates, removals included) are
+    ///   reconciled on every non-stale observation — even while a delivery is
+    ///   pending or kubelet-owned fields are equal — re-evaluating local
+    ///   `Ready` and refreshing the shared `observed` cache; `version` only
+    ///   bumps when a kubelet-owned field changes.
+    /// * R3-4 / R4-3: a terminal phase the API recorded for the same UID
+    ///   supersedes a non-terminal local status ([`supersede_with_terminal`];
+    ///   a new version, refreshing `observed`, so cleanup is acknowledged on
+    ///   its delivery).
+    /// * R3-1: at an acknowledged version, kubelet-owned fields that differ
+    ///   from both the local status and the last written one
+    ///   ([`status_by_kubelet_equal`]) are drift: the next delivery bypasses
+    ///   both unchanged shortcuts, reads the live object by UID and merges.
+    ///   Echo suppression: the echo of this kubelet's own write (its
+    ///   `resourceVersion`), a strictly older object, or one already checked
+    ///   is never drift.
+    pub fn observe_api(&self, pod: &v1::Pod) {
+        let uid = pod.metadata.uid.as_str();
+        let rv = pod.metadata.resource_version.as_str();
+        let now = to_time(self.clock.0.now());
+        let last = self
+            .last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(uid)
+            .cloned();
+        let mut clear_last = false;
+        let mut wake = false;
+        {
+            let mut local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
+            wake |= self.adopt_foreign_locked(&mut local, uid, &pod.status, rv, false, now);
+            let Some(e) = local.get_mut(uid) else {
+                return;
+            };
+            if e.gone {
+                return;
+            }
+            if supersede_with_terminal(&mut e.status, &pod.status, now) {
+                e.version = e.version.saturating_add(1);
+                e.revision = e.revision.saturating_add(1);
+                e.failures = 0;
+                e.retry_at = None;
+                self.write_observed(uid, &e.status);
+                wake = true;
+            } else if !rv.is_empty() && rv != e.written_rv && !rv_older(rv, &e.written_rv) {
+                let owns = e.owns_disruption_target;
+                if e.synced < e.version || e.reconcile {
+                    // Pending delivery: if the observed API object differs on
+                    // kubelet-owned fields, drop `last` so the delivery cannot
+                    // short-circuit on a stale write cache.
+                    if !status_by_kubelet_equal(&pod.status, &e.status, owns) {
+                        clear_last = true;
+                    }
+                } else if rv != e.checked_rv {
+                    rv.clone_into(&mut e.checked_rv);
+                    if !status_by_kubelet_equal(&pod.status, &e.status, owns)
+                        && !last
+                            .as_ref()
+                            .is_some_and(|l| status_by_kubelet_equal(&pod.status, l, owns))
+                    {
+                        e.reconcile = true;
+                        e.failures = 0;
+                        e.retry_at = None;
+                        clear_last = true;
+                        wake = true;
+                    }
+                }
+            }
+        }
+        if clear_last {
+            self.last
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(uid);
+        }
+        if wake {
+            self.publish_wake.notify_one();
+        }
+    }
+
+    /// R3-4 / R4-3: the live object of `uid` is terminal: the local status
+    /// takes its authoritative phase, reason and message (a new version)
+    /// unless it is terminal already, and refreshes `observed`.
+    fn supersede_local(&self, uid: &str, api: &v1::PodStatus) {
+        let now = to_time(self.clock.0.now());
+        let mut local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(e) = local.get_mut(uid) {
+            if supersede_with_terminal(&mut e.status, api, now) {
+                e.version = e.version.saturating_add(1);
+                e.revision = e.revision.saturating_add(1);
+                e.failures = 0;
+                e.retry_at = None;
+                self.write_observed(uid, &e.status);
+            }
+        }
+    }
+
+    /// Adopts foreign conditions at `rv` when `rv` is not older than the
+    /// latest adopted foreign snapshot for `uid`, merges them into `local`,
+    /// re-evaluates `Ready` against readiness gates, and refreshes `observed`.
+    /// Returns `true` when a kubelet-owned field changed (and thus delivery
+    /// should wake). Caller must hold `self.local`.
+    fn adopt_foreign_locked(
+        &self,
+        local: &mut HashMap<String, LocalStatus>,
+        uid: &str,
+        api: &v1::PodStatus,
+        rv: &str,
+        record_written: bool,
+        now: Time,
+    ) -> bool {
+        let foreign = foreign_conditions(api);
+        {
+            let mut fmap = self.foreign.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(prev) = fmap.get(uid) {
+                if rv_stale(rv, &prev.rv) {
+                    return false;
+                }
+            }
+            fmap.insert(
+                uid.to_owned(),
+                ForeignSnapshot {
+                    rv: rv.to_owned(),
+                    conditions: foreign.clone(),
+                },
+            );
+        }
+        let Some(e) = local.get_mut(uid) else {
+            return false;
+        };
+        if e.gone {
+            return false;
+        }
+        if record_written && !rv.is_empty() && !rv_stale(rv, &e.written_rv) {
+            rv.clone_into(&mut e.written_rv);
+            if !rv_stale(rv, &e.checked_rv) {
+                rv.clone_into(&mut e.checked_rv);
+            }
+        }
+        let mut next = e.status.clone();
+        merge_foreign_conditions(
+            &e.pod.spec,
+            &mut next,
+            &foreign,
+            e.owns_disruption_target,
+            now,
+        );
+        let owned_changed = !status_by_kubelet_equal(&next, &e.status, e.owns_disruption_target);
+        if owned_changed || next.conditions != e.status.conditions {
+            e.status = next;
+            e.revision = e.revision.saturating_add(1);
+            if owned_changed {
+                e.version = e.version.saturating_add(1);
+                e.failures = 0;
+                e.retry_at = None;
+            }
+            self.write_observed(uid, &e.status);
+        }
+        owned_changed
+    }
+
+    fn adopt_foreign_with_write(
+        &self,
+        uid: &str,
+        api: &v1::PodStatus,
+        rv: &str,
+        record_written: bool,
+    ) {
+        let now = to_time(self.clock.0.now());
+        let wake = {
+            let mut local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
+            self.adopt_foreign_locked(&mut local, uid, api, rv, record_written, now)
+        };
+        if wake {
+            self.publish_wake.notify_one();
+        }
+    }
+
+    /// R3-7 / R4-1: records the foreign conditions of an authoritative read
+    /// of `uid` (live GET or write response) and reconciles the local status
+    /// with them (subject to RV ordering): its foreign conditions are
+    /// replaced (removals included), `Ready` is re-evaluated against the
+    /// readiness gates ([`reevaluate_ready_gates`]), and `observed` is
+    /// refreshed — never rolling a newer container state back. A changed
+    /// kubelet-owned condition is a new version.
+    fn adopt_foreign(&self, uid: &str, api: &v1::PodStatus, rv: &str) {
+        self.adopt_foreign_with_write(uid, api, rv, true);
+    }
+
+    /// Upstream `SetContainerReadiness` (`status_manager.go:520-577`,
+    /// conditions `status/generate.go:124-160`): marks the container
+    /// `container_id` (runtime ID, with or without the `<runtime>://`
+    /// scheme) of pod `pod_uid` ready or not in the LOCAL status, recomputes
+    /// `ContainersReady` and `Ready` from it — readiness gates read from the
+    /// foreign conditions of the latest authoritative API read, removals
+    /// included (a missing gate is unsatisfied, `status/generate.go:135-160`;
+    /// R3-7), else from the local status's foreign conditions — and queues
+    /// delivery. Never talks to the API, so a
+    /// probe result is never held back by a `pods/status` outage. `false`
+    /// when nothing changed (no local status, unknown container, already in
+    /// that state, terminal or gone pod).
+    pub fn set_container_readiness(&self, pod_uid: &str, container_id: &str, ready: bool) -> bool {
+        let now = to_time(self.clock.0.now());
+        let mut local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(e) = local.get_mut(pod_uid) else {
+            return false;
+        };
+        let snapshot = self
+            .foreign
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(pod_uid)
+            .map(|s| s.conditions.clone());
+        let foreign: Vec<v1::PodCondition> = snapshot.unwrap_or_else(|| {
+            e.status
+                .conditions
+                .iter()
+                .filter(|c| !is_owned_condition(&c.type_, e.owns_disruption_target))
+                .cloned()
+                .collect()
+        });
+        if e.gone || is_terminal_phase(&e.status.phase) {
+            return false;
+        }
+        let is_it = |s: &v1::ContainerStatus| {
+            !s.container_id.is_empty()
+                && (s.container_id == container_id
+                    || s.container_id
+                        .split_once("://")
+                        .is_some_and(|(_, id)| id == container_id))
+        };
+        let st = &mut e.status;
+        let Some(cs) = st
+            .container_statuses
+            .iter_mut()
+            .chain(st.init_container_statuses.iter_mut())
+            .find(|s| is_it(s))
+        else {
+            return false;
+        };
+        // Never ready while not started (upstream `UpdatePodStatus`:
+        // `ready = started && readiness`).
+        let ready = ready && cs.started == Some(true);
+        if cs.ready == ready {
+            return false;
+        }
+        cs.ready = ready;
+        for mut c in readiness_conditions(&e.pod, &e.status, &foreign) {
+            match e.status.conditions.iter_mut().find(|o| o.type_ == c.type_) {
+                Some(o) => {
+                    c.last_transition_time = if o.status == c.status {
+                        o.last_transition_time
+                    } else {
+                        now
+                    };
+                    *o = c;
+                }
+                None => {
+                    c.last_transition_time = now;
+                    e.status.conditions.push(c);
+                }
+            }
+        }
+        e.version = e.version.saturating_add(1);
+        e.revision = e.revision.saturating_add(1);
+        e.failures = 0;
+        e.retry_at = None;
+        self.write_observed(pod_uid, &e.status);
+        drop(local);
+        self.publish_wake.notify_one();
+        true
+    }
+
+    /// Delivers the latest local status of `uid` to the API now (no-op when
+    /// that version is already there). Used by the background publisher and
+    /// by callers that must not proceed before delivery (a terminating pod's
+    /// final status, before its logs or the pod itself are removed).
+    ///
+    /// # Errors
+    /// The delivery failed; it stays queued and is retried with back-off.
+    pub async fn publish(&self, uid: &str) -> Result<StatusWrite> {
+        // Held across the read of the latest version and its write: a
+        // concurrent delivery finishes first, then this one sends what is
+        // latest by then.
+        let _serial = self.deliver.lock().await;
+        let (pod, status, version, owns) = {
+            let local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(e) = local.get(uid) else {
+                return Ok(StatusWrite::Unchanged);
+            };
+            if e.gone {
+                return Ok(StatusWrite::Gone);
+            }
+            if e.synced >= e.version && !e.reconcile {
+                return Ok(StatusWrite::Unchanged);
+            }
+            (
+                Arc::clone(&e.pod),
+                e.status.clone(),
+                e.version,
+                e.owns_disruption_target,
+            )
+        };
+        let out = Box::pin(self.sync_with_disruption_target(&pod, &status, owns)).await;
+        let last = self
+            .last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(uid)
+            .cloned();
+        let mut local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(e) = local.get_mut(uid) {
+            match &out {
+                Ok(StatusWrite::Gone) => e.gone = true,
+                Ok(_) => {
+                    let converged = last.as_ref().is_some_and(|l| {
+                        status_by_kubelet_equal(l, &e.status, e.owns_disruption_target)
+                    });
+                    e.synced = e.synced.max(if converged { e.version } else { version });
+                    e.failures = 0;
+                    e.retry_at = None;
+                    if e.synced >= e.version {
+                        e.reconcile = false;
+                    }
+                }
+                Err(_) => {
+                    let delay = PUBLISH_RETRY_INITIAL
+                        .saturating_mul(1u32 << e.failures.min(5))
+                        .min(PUBLISH_RETRY_MAX);
+                    e.failures = e.failures.saturating_add(1);
+                    e.retry_at = Some(tokio::time::Instant::now() + delay);
+                }
+            }
+        }
+        out
+    }
+
+    /// The asynchronous status publisher (upstream `statusManager.Start`
+    /// loop, `syncBatch` / `syncPod`, `status_manager.go:1168-1182`):
+    /// delivers every local status whose latest version is not in the API
+    /// yet, retrying failed deliveries with back-off. Runs until the task is
+    /// aborted (kubelet shutdown).
+    pub async fn run_publisher(&self) {
+        loop {
+            let wake = self.publish_wake.notified();
+            tokio::pin!(wake);
+            wake.as_mut().enable();
+            let now = tokio::time::Instant::now();
+            let (due, next): (Vec<String>, Option<tokio::time::Instant>) = {
+                let local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
+                let pending = local
+                    .iter()
+                    .filter(|(_, e)| !e.gone && (e.synced < e.version || e.reconcile));
+                let mut next = None::<tokio::time::Instant>;
+                let mut due = Vec::new();
+                for (uid, e) in pending {
+                    match e.retry_at {
+                        Some(at) if at > now => next = Some(next.map_or(at, |n| n.min(at))),
+                        _ => due.push(uid.clone()),
+                    }
+                }
+                (due, next)
+            };
+            for uid in &due {
+                let _delivered = self.publish(uid).await.is_ok();
+            }
+            if !due.is_empty() {
+                // Re-scan: new versions or retries may be due already.
+                continue;
+            }
+            match next {
+                Some(at) => {
+                    tokio::select! {
+                        () = wake => {}
+                        () = tokio::time::sleep_until(at) => {}
+                    }
+                }
+                None => wake.await,
+            }
         }
     }
 
@@ -1672,16 +2864,32 @@ impl<C: RkClient> StatusManager<C> {
     /// cloning that status.
     #[must_use]
     pub fn last_observed_generation(&self, uid: &str) -> Option<i64> {
-        self.last
+        // F-330 r3: the local status is what this kubelet last set (its
+        // delivery follows asynchronously).
+        let local = self
+            .local
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(uid)
-            .map(|s| s.observed_generation)
+            .map(|e| e.status.observed_generation);
+        local.or_else(|| {
+            self.last
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(uid)
+                .map(|s| s.observed_generation)
+        })
     }
 
     /// Forgets `uid` (worker removed).
     pub fn forget(&self, uid: &str) {
         self.last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(uid);
+        let mut local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
+        local.remove(uid);
+        self.foreign
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(uid);
@@ -1737,15 +2945,12 @@ impl<C: RkClient> StatusManager<C> {
     ) -> Result<StatusWrite> {
         let uid = pod.metadata.uid.as_str();
         // Publish the exact status (probe times included) without re-allocating
-        // its key or deep-copying it when the cache already holds it.
+        // its key or deep-copying it when the cache already holds it — only
+        // when `local` does not already own the authoritative view for `uid`.
         {
-            let mut observed = self.observed.lock().unwrap_or_else(PoisonError::into_inner);
-            match observed.get_mut(uid) {
-                Some(prev) if *prev == *status => {}
-                Some(prev) => *prev = status.clone(),
-                None => {
-                    observed.insert(uid.to_owned(), status.clone());
-                }
+            let local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
+            if !local.contains_key(uid) {
+                self.write_observed(uid, status);
             }
         }
         // Compare in place: never clone the last written status just to read it.
@@ -1768,7 +2973,22 @@ impl<C: RkClient> StatusManager<C> {
             if fresh.metadata.uid != uid {
                 return Ok(StatusWrite::Gone);
             }
+            // R3-7 / R4-1: the authoritative foreign conditions, removals
+            // included (ordered by RV; does not mark `written_rv` until write).
+            self.adopt_foreign_with_write(
+                uid,
+                &fresh.status,
+                &fresh.metadata.resource_version,
+                false,
+            );
             let mut next = status.clone();
+            // R3-4 (`kubelet_pods.go:1938-1950`): a terminal phase recorded
+            // for this UID by another writer supersedes a non-terminal
+            // delivery (the API refuses terminal -> non-terminal); also an
+            // older publication racing it re-reads here after its conflict.
+            if supersede_with_terminal(&mut next, &fresh.status, to_time(self.clock.0.now())) {
+                self.supersede_local(uid, &fresh.status);
+            }
             // Upstream `mergePodStatus`: conditions the kubelet owns come
             // from the computed status (absent = cleared); `DisruptionTarget`
             // is only claimed when the kubelet made an explicit local
@@ -1778,10 +2998,7 @@ impl<C: RkClient> StatusManager<C> {
             // too — taken from the computed status, never dropped for the
             // live object's (absent) copy.
             let owned = |ty: &str| {
-                KUBELET_CONDITIONS.contains(&ty)
-                    || RESIZE_CONDITIONS.contains(&ty)
-                    || ty == HISTORY_CONDITION
-                    || (owns_disruption_target && ty == "DisruptionTarget")
+                kubelet_owned_condition(ty) || (owns_disruption_target && ty == "DisruptionTarget")
             };
             next.conditions.retain(|c| owned(c.type_.as_str()));
             for c in &fresh.status.conditions {
@@ -1789,6 +3006,10 @@ impl<C: RkClient> StatusManager<C> {
                     next.conditions.push(c.clone());
                 }
             }
+            // A readiness gate the live merge (or a conflict retry) brought
+            // in decides `Ready` of what is written now, not only at the
+            // next pod sync.
+            reevaluate_ready_gates(&fresh.spec, &mut next, to_time(self.clock.0.now()));
             if !next.conditions.iter().any(|c| c.type_ == "PodScheduled") {
                 if let Some(c) = status.conditions.iter().find(|c| c.type_ == "PodScheduled") {
                     next.conditions.push(c.clone());
@@ -1807,6 +3028,7 @@ impl<C: RkClient> StatusManager<C> {
             next.node_allocatable_resource_claim_statuses
                 .clone_from(&fresh.status.node_allocatable_resource_claim_statuses);
             if !status_differs(&fresh.status, &next) {
+                self.adopt_foreign(uid, &fresh.status, &fresh.metadata.resource_version);
                 self.store(uid, next);
                 return Ok(StatusWrite::Unchanged);
             }
@@ -1820,12 +3042,30 @@ impl<C: RkClient> StatusManager<C> {
                 Ok(written) => {
                     self.writes
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.adopt_foreign(
+                        uid,
+                        &written.0.status,
+                        &written.0.metadata.resource_version,
+                    );
                     self.store(uid, written.0.status);
                     return Ok(StatusWrite::Updated);
                 }
                 Err(e) if e.is_conflict() => {}
                 Err(e) if e.is_not_found() => return Ok(StatusWrite::Gone),
-                Err(e) => return Err(Error::api("update pod status", e)),
+                Err(e) => {
+                    // Ambiguous (timeout, lost response): the write may or
+                    // may not have been applied, so the "last written"
+                    // shortcut is no longer trusted — the next delivery
+                    // always reads the live object (UID checked) and
+                    // reconciles (upstream `status_manager.go:1212-1228,
+                    // 1276-1300`), even when its status equals the last one
+                    // known to be written.
+                    self.last
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(uid);
+                    return Err(Error::api("update pod status", e));
+                }
             }
         }
         Err(err(
@@ -2053,11 +3293,13 @@ mod tests {
     #[test]
     fn pod_conditions_scan_steps_for_32_conditions() {
         let (pod, input) = pod_with_32_conditions();
+        let statuses = reconcile(&pod, &input, false);
         COND_SCAN_STEPS.with(|c| c.set(0));
         let mut clock_read = false;
         let conds = pod_conditions(
             &pod,
             &input,
+            (statuses.init.as_slice(), statuses.app.as_slice()),
             false,
             true,
             SystemTime::UNIX_EPOCH,
@@ -2330,7 +3572,7 @@ mod tests {
     /// One random change to a container view (numerically equal but
     /// textually different quantities included).
     fn mutate_view(rng: &mut Rng, v: &mut ContainerView) {
-        match rng.below(10) {
+        match rng.below(9) {
             0 => v.ready = !v.ready,
             1 => v.started = !v.started,
             2 => v.current = random_current(rng),
@@ -2352,8 +3594,7 @@ mod tests {
                     ..v1::ResourceRequirements::default()
                 });
             }
-            7 => v.unobserved = !v.unobserved,
-            8 => v.decided_failed = !v.decided_failed,
+            7 => v.decided_failed = !v.decided_failed,
             _ => v.restart_pending = !v.restart_pending,
         }
     }
@@ -3233,5 +4474,464 @@ mod tests {
         let sidecar0 = st.init_container_statuses.first().expect("sidecar0");
         assert!(sidecar0.ready);
         assert_eq!(sidecar0.started, Some(true));
+    }
+
+    fn cond<'a>(s: &'a v1::PodStatus, ty: &str) -> Option<&'a v1::PodCondition> {
+        s.conditions.iter().find(|c| c.type_ == ty)
+    }
+
+    fn set_live_gate(api: &crate::fake::FakeApiServer, status: &str) {
+        let mut live = api.get::<v1::Pod>("default", "gated").expect("pod");
+        live.status
+            .conditions
+            .retain(|c| c.type_ != "example.com/gate");
+        live.status.conditions.push(v1::PodCondition {
+            type_: "example.com/gate".to_owned(),
+            status: status.to_owned(),
+            ..v1::PodCondition::default()
+        });
+        api.force_update_status(&live)
+            .expect("controller writes the gate");
+    }
+
+    /// F-330 r3 / F-334 contract (1): `set_container_readiness` (upstream
+    /// `SetContainerReadiness`) flips the cached container readiness and
+    /// recomputes `ContainersReady` / `Ready` without any API call, with the
+    /// readiness gate read from the latest live merge; delivery follows.
+    #[tokio::test]
+    async fn set_container_readiness_recomputes_ready_with_live_readiness_gates() {
+        let clock: crate::clock::SharedClock = Arc::new(crate::clock::ManualClock::new(
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+        ));
+        let api = crate::fake::FakeApiServer::new(Arc::clone(&clock));
+        let mut pod = v1::Pod::default();
+        pod.metadata.name = "gated".to_owned();
+        pod.metadata.namespace = "default".to_owned();
+        pod.spec.node_name = "n1".to_owned();
+        pod.spec.containers = Some(vec![ctr("app")]);
+        pod.spec.readiness_gates = vec![v1::PodReadinessGate {
+            condition_type: "example.com/gate".to_owned(),
+        }];
+        let created = api.create(&pod).expect("create");
+        let uid = created.metadata.uid.clone();
+        let ctx = RequestContext::new(rk_client_api::Identity::node("n1").expect("identity"));
+        let sm = StatusManager::new(Arc::new(api.clone()), ctx).with_clock(clock);
+        let status = v1::PodStatus {
+            phase: "Running".to_owned(),
+            conditions: vec![
+                condition("Initialized", true, "", ""),
+                condition("ContainersReady", false, "ContainersNotReady", "x"),
+                condition("Ready", false, "ContainersNotReady", "x"),
+            ],
+            container_statuses: vec![v1::ContainerStatus {
+                name: "app".to_owned(),
+                container_id: "rustkube://k1-0".to_owned(),
+                started: Some(true),
+                ..v1::ContainerStatus::default()
+            }],
+            ..v1::PodStatus::default()
+        };
+        let obj = Arc::new(crate::api::Typed(created));
+        assert!(sm.set_pod_status(&obj, &status, false));
+        assert!(!sm.delivered(&uid));
+        set_live_gate(&api, "True");
+        Box::pin(sm.publish(&uid)).await.expect("publish");
+        assert!(sm.delivered(&uid));
+
+        assert!(sm.set_container_readiness(&uid, "k1-0", true));
+        let (_, local) = sm.local_status(&uid).expect("local");
+        assert_eq!(
+            cond(&local, "ContainersReady").map(|c| c.status.as_str()),
+            Some("True")
+        );
+        assert_eq!(
+            cond(&local, "Ready").map(|c| c.status.as_str()),
+            Some("True")
+        );
+        assert!(!sm.delivered(&uid), "queued, not written");
+        assert!(
+            !sm.set_container_readiness(&uid, "rustkube://k1-0", true),
+            "unchanged"
+        );
+        assert!(
+            !sm.set_container_readiness(&uid, "other", false),
+            "unknown container"
+        );
+        Box::pin(sm.publish(&uid)).await.expect("publish");
+        let live = api.get::<v1::Pod>("default", "gated").expect("pod");
+        assert_eq!(
+            cond(&live.status, "Ready").map(|c| c.status.as_str()),
+            Some("True")
+        );
+        assert_eq!(
+            cond(&live.status, "example.com/gate").map(|c| c.status.as_str()),
+            Some("True"),
+            "the foreign gate is kept"
+        );
+
+        // The gate turns False live: the next merge carries it, and Ready
+        // follows the gate once the containers are ready again.
+        set_live_gate(&api, "False");
+        assert!(sm.set_container_readiness(&uid, "k1-0", false));
+        Box::pin(sm.publish(&uid)).await.expect("publish");
+        assert!(sm.set_container_readiness(&uid, "k1-0", true));
+        let (_, local) = sm.local_status(&uid).expect("local");
+        assert_eq!(
+            cond(&local, "ContainersReady").map(|c| c.status.as_str()),
+            Some("True")
+        );
+        let ready = cond(&local, "Ready").expect("Ready");
+        assert_eq!(
+            (ready.status.as_str(), ready.reason.as_str()),
+            ("False", "ReadinessGatesNotReady")
+        );
+        // The gate turns True before that version is delivered: the live
+        // merge re-evaluates `Ready` of what is written.
+        set_live_gate(&api, "True");
+        Box::pin(sm.publish(&uid)).await.expect("publish");
+        let live = api.get::<v1::Pod>("default", "gated").expect("pod");
+        assert_eq!(
+            cond(&live.status, "Ready").map(|c| c.status.as_str()),
+            Some("True")
+        );
+    }
+
+    /// F-330 r4 (R3-7): a readiness gate seeded `True` in the local
+    /// conditions but absent from the live object (a controller removed
+    /// it) is unsatisfied: the live merge's foreign snapshot, removals
+    /// included, decides local `Ready` (`status/generate.go:135-160`).
+    #[tokio::test]
+    async fn removed_readiness_gate_never_satisfies_local_ready() {
+        let clock: crate::clock::SharedClock = Arc::new(crate::clock::ManualClock::new(
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+        ));
+        let api = crate::fake::FakeApiServer::new(Arc::clone(&clock));
+        let mut pod = v1::Pod::default();
+        pod.metadata.name = "gated".to_owned();
+        pod.metadata.namespace = "default".to_owned();
+        pod.spec.node_name = "n1".to_owned();
+        pod.spec.containers = Some(vec![ctr("app")]);
+        pod.spec.readiness_gates = vec![v1::PodReadinessGate {
+            condition_type: "example.com/gate".to_owned(),
+        }];
+        let created = api.create(&pod).expect("create");
+        let uid = created.metadata.uid.clone();
+        let ctx = RequestContext::new(rk_client_api::Identity::node("n1").expect("identity"));
+        let sm = StatusManager::new(Arc::new(api.clone()), ctx).with_clock(clock);
+        let status = v1::PodStatus {
+            phase: "Running".to_owned(),
+            conditions: vec![
+                condition("Initialized", true, "", ""),
+                condition("ContainersReady", false, "ContainersNotReady", "x"),
+                condition("Ready", false, "ContainersNotReady", "x"),
+                v1::PodCondition {
+                    type_: "example.com/gate".to_owned(),
+                    status: "True".to_owned(),
+                    ..v1::PodCondition::default()
+                },
+            ],
+            container_statuses: vec![v1::ContainerStatus {
+                name: "app".to_owned(),
+                container_id: "rustkube://k1-0".to_owned(),
+                started: Some(true),
+                ..v1::ContainerStatus::default()
+            }],
+            ..v1::PodStatus::default()
+        };
+        let obj = Arc::new(crate::api::Typed(created));
+        assert!(sm.set_pod_status(&obj, &status, false));
+        Box::pin(sm.publish(&uid)).await.expect("publish");
+        assert!(sm.set_container_readiness(&uid, "k1-0", true));
+        let (_, local) = sm.local_status(&uid).expect("local");
+        assert_eq!(
+            cond(&local, "ContainersReady").map(|c| c.status.as_str()),
+            Some("True")
+        );
+        let ready = cond(&local, "Ready").expect("Ready");
+        assert_eq!(
+            (ready.status.as_str(), ready.reason.as_str()),
+            ("False", "ReadinessGatesNotReady"),
+            "{local:?}"
+        );
+        assert!(
+            cond(&local, "example.com/gate").is_none(),
+            "the removal is the local view too: {local:?}"
+        );
+    }
+
+    const GATE: &str = "example.com/gate";
+    type TestManager = StatusManager<crate::fake::FakeApiServer>;
+
+    async fn gated_status() -> (TestManager, crate::fake::FakeApiServer, Arc<PodObj>) {
+        let clock: crate::clock::SharedClock = Arc::new(crate::clock::ManualClock::new(
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+        ));
+        let api = crate::fake::FakeApiServer::new(Arc::clone(&clock));
+        let mut p = v1::Pod::default();
+        p.metadata.name = "gated".to_owned();
+        p.metadata.namespace = "default".to_owned();
+        p.spec.node_name = "n1".to_owned();
+        p.spec.containers = Some(vec![ctr("app")]);
+        p.spec.readiness_gates = vec![v1::PodReadinessGate {
+            condition_type: GATE.to_owned(),
+        }];
+        p.status.conditions.push(condition(GATE, true, "", ""));
+        let obj = Arc::new(crate::api::Typed(api.create(&p).expect("create")));
+        let ctx = RequestContext::new(rk_client_api::Identity::node("n1").expect("node"));
+        let sm = StatusManager::new(Arc::new(api.clone()), ctx).with_clock(clock);
+        let mut status = obj.status.clone();
+        status.phase = "Running".to_owned();
+        status.conditions.extend([
+            condition("Initialized", true, "", ""),
+            condition("ContainersReady", false, "ContainersNotReady", "x"),
+            condition("Ready", false, "ContainersNotReady", "x"),
+        ]);
+        status.container_statuses.push(v1::ContainerStatus {
+            name: "app".to_owned(),
+            container_id: "rustkube://k1-0".to_owned(),
+            started: Some(true),
+            ..v1::ContainerStatus::default()
+        });
+        let uid = &obj.metadata.uid;
+        assert!(sm.set_pod_status(&obj, &status, false));
+        sm.publish(uid).await.expect("converged");
+        assert!(sm.delivered(uid));
+        (sm, api, obj)
+    }
+
+    fn check_observed(sm: &TestManager, uid: &str) -> v1::PodStatus {
+        let (_, local) = sm.local_status(uid).expect("local status");
+        let cache = sm.observed_cache();
+        let observed = cache.lock().expect("observed");
+        assert_eq!(
+            observed.get(uid),
+            Some(&local),
+            "lookup diverged from local"
+        );
+        local
+    }
+
+    fn remove_gate(api: &crate::fake::FakeApiServer) -> v1::Pod {
+        let mut p = api.get::<v1::Pod>("default", "gated").expect("pod");
+        p.status.conditions.retain(|c| c.type_ != GATE);
+        api.force_update_status(&p).expect("remove gate")
+    }
+
+    #[tokio::test]
+    async fn r4_gate_removal_after_convergence_precedes_readiness() {
+        let (sm, api, pod) = gated_status().await;
+        let uid = &pod.metadata.uid;
+        let version = sm.local_version(uid);
+        let removed = remove_gate(&api);
+        sm.observe_api(&removed);
+        assert_eq!(sm.local_version(uid), version, "foreign-only change");
+        assert!(sm.delivered(uid));
+        assert!(sm.set_container_readiness(uid, "k1-0", true));
+        let local = check_observed(&sm, uid);
+        assert_eq!(
+            cond(&local, "ContainersReady").expect("containers").status,
+            "True"
+        );
+        assert_eq!(
+            cond(&local, "Ready").expect("ready").reason,
+            "ReadinessGatesNotReady"
+        );
+        assert!(cond(&local, GATE).is_none());
+        sm.publish(uid).await.expect("publish");
+        assert!(sm.delivered(uid));
+    }
+
+    #[tokio::test]
+    async fn r4_gate_changes_coalesce_while_delivery_pending() {
+        let (sm, api, pod) = gated_status().await;
+        let uid = &pod.metadata.uid;
+        assert!(sm.set_container_readiness(uid, "k1-0", true));
+        let (version, stale) = sm.local_status(uid).expect("pending");
+        let removed = remove_gate(&api);
+        sm.observe_api(&removed);
+        assert_eq!(sm.local_version(uid), version + 1, "Ready changed");
+        assert!(cond(&check_observed(&sm, uid), GATE).is_none());
+        set_live_gate(&api, "False");
+        let no = api.get::<v1::Pod>("default", "gated").expect("false");
+        sm.observe_api(&no);
+        sm.observe_api(&removed);
+        sm.adopt_foreign(uid, &removed.status, &removed.metadata.resource_version);
+        assert_eq!(sm.local_version(uid), version + 1, "Ready unchanged");
+        assert!(!sm.set_pod_status(&pod, &stale, false), "stale generation");
+        let local = check_observed(&sm, uid);
+        assert_eq!(cond(&local, GATE).expect("newer gate").status, "False");
+        assert_eq!(cond(&local, "Ready").expect("ready").status, "False");
+        set_live_gate(&api, "True");
+        let yes = api.get::<v1::Pod>("default", "gated").expect("true");
+        sm.observe_api(&yes);
+        sm.observe_api(&yes);
+        sm.observe_api(&no);
+        assert_eq!(sm.local_version(uid), version + 2);
+        assert_eq!(
+            cond(&check_observed(&sm, uid), "Ready")
+                .expect("ready")
+                .status,
+            "True"
+        );
+        let writes = sm.writes();
+        sm.publish(uid).await.expect("publish latest");
+        assert!(sm.delivered(uid));
+        assert_eq!(sm.writes(), writes + 1);
+        let live = api.get::<v1::Pod>("default", "gated").expect("pod");
+        assert_eq!(cond(&live.status, "Ready").expect("ready").status, "True");
+    }
+
+    #[tokio::test]
+    async fn r4_live_gate_merge_updates_lookup_and_rejects_stale_echo() {
+        let (sm, api, pod) = gated_status().await;
+        let uid = &pod.metadata.uid;
+        let old = api.get::<v1::Pod>("default", "gated").expect("pod");
+        assert!(sm.set_container_readiness(uid, "k1-0", true));
+        remove_gate(&api);
+        sm.publish(uid).await.expect("merge live removal");
+        sm.observe_api(&old);
+        let local = check_observed(&sm, uid);
+        assert!(cond(&local, GATE).is_none());
+        assert_eq!(cond(&local, "Ready").expect("ready").status, "False");
+        // A publisher with the obsolete snapshot must not overwrite lookup.
+        Box::pin(sm.sync(&old, &old.status))
+            .await
+            .expect("older delivery");
+        check_observed(&sm, uid);
+    }
+
+    #[tokio::test]
+    async fn r4_terminal_reason_and_message_follow_authoritative_phase() {
+        for via_informer in [true, false] {
+            let (sm, api, pod) = gated_status().await;
+            let uid = &pod.metadata.uid;
+            let (_, mut local) = sm.local_status(uid).expect("local");
+            local.reason = "Starting".to_owned();
+            local.message = "old message".to_owned();
+            assert!(sm.set_pod_status(&pod, &local, false));
+            let mut terminal = api.get::<v1::Pod>("default", "gated").expect("pod");
+            terminal.status.phase = "Failed".to_owned();
+            terminal.status.reason = "Evicted".to_owned();
+            terminal.status.message = "external eviction".to_owned();
+            let terminal = api.force_update_status(&terminal).expect("evicted");
+            if via_informer {
+                sm.observe_api(&terminal);
+            } else {
+                sm.publish(uid).await.expect("live merge");
+            }
+            let (_, s) = sm.local_status(uid).expect("superseded");
+            assert_eq!(
+                (&s.phase, &s.reason, &s.message),
+                (
+                    &terminal.status.phase,
+                    &terminal.status.reason,
+                    &terminal.status.message
+                )
+            );
+            check_observed(&sm, uid);
+        }
+    }
+
+    fn never_spec(apps: &[&str], inits: &[&str]) -> v1::PodSpec {
+        v1::PodSpec {
+            restart_policy: "Never".to_owned(),
+            containers: Some(apps.iter().map(|n| ctr(n)).collect()),
+            init_containers: inits.iter().map(|n| ctr(n)).collect(),
+            ..v1::PodSpec::default()
+        }
+    }
+
+    fn cs(name: &str, state: &str, code: i32) -> v1::ContainerStatus {
+        let mut s = v1::ContainerStatus {
+            name: name.to_owned(),
+            ..v1::ContainerStatus::default()
+        };
+        match state {
+            "terminated" => {
+                s.state.terminated = Some(Box::new(v1::ContainerStateTerminated {
+                    exit_code: code,
+                    ..v1::ContainerStateTerminated::default()
+                }));
+            }
+            "running" => s.state.running = Some(Box::default()),
+            _ => s.state.waiting = Some(Box::default()),
+        }
+        s
+    }
+
+    /// F-330 r4 (R3-6): the port of upstream `checkContainerStateTransition`
+    /// (`status/status_manager.go:850-927`) and its restart exceptions.
+    #[test]
+    fn container_state_transition_matches_upstream() {
+        let st = |apps: Vec<v1::ContainerStatus>, inits: Vec<v1::ContainerStatus>| v1::PodStatus {
+            container_statuses: apps,
+            init_container_statuses: inits,
+            ..v1::PodStatus::default()
+        };
+        let spec = never_spec(&["a", "b"], &[]);
+        let old = st(
+            vec![cs("a", "terminated", 0), cs("b", "running", 0)],
+            vec![],
+        );
+        for next in ["waiting", "running"] {
+            let new = st(vec![cs("a", next, 0), cs("b", "running", 0)], vec![]);
+            assert!(
+                check_container_state_transition(&old, &new, &spec).is_err(),
+                "{next}"
+            );
+        }
+        let fine = st(
+            vec![cs("a", "terminated", 0), cs("b", "terminated", 1)],
+            vec![],
+        );
+        assert!(check_container_state_transition(&old, &fine, &spec).is_ok());
+        // Exceptions: Always (also the defaulted ""), OnFailure after a
+        // failure, a container-level policy or rule that restarts.
+        for policy in ["Always", ""] {
+            let mut sp = spec.clone();
+            policy.clone_into(&mut sp.restart_policy);
+            let new = st(vec![cs("a", "running", 0)], vec![]);
+            assert!(check_container_state_transition(&old, &new, &sp).is_ok());
+        }
+        let mut on_failure = spec.clone();
+        "OnFailure".clone_into(&mut on_failure.restart_policy);
+        let failed = st(vec![cs("a", "terminated", 2)], vec![]);
+        let again = st(vec![cs("a", "running", 0)], vec![]);
+        assert!(check_container_state_transition(&failed, &again, &on_failure).is_ok());
+        assert!(check_container_state_transition(&old, &again, &on_failure).is_err());
+        let mut own = spec.clone();
+        if let Some(c) = own.containers.as_mut().and_then(|c| c.first_mut()) {
+            c.restart_policy = Some("Never".to_owned());
+            c.restart_policy_rules = vec![v1::ContainerRestartRule {
+                action: "Restart".to_owned(),
+                exit_codes: Some(Box::new(v1::ContainerRestartRuleOnExitCodes {
+                    operator: "In".to_owned(),
+                    values: vec![0],
+                })),
+            }];
+        }
+        assert!(check_container_state_transition(&old, &again, &own).is_ok());
+        // Init containers: a regular one may not run again; a sidecar may;
+        // a status out of spec order is refused.
+        let mut sidecar = never_spec(&["a"], &["i", "s"]);
+        if let Some(s) = sidecar.init_containers.get_mut(1) {
+            s.restart_policy = Some("Always".to_owned());
+        }
+        let old = st(
+            vec![],
+            vec![cs("i", "terminated", 0), cs("s", "terminated", 0)],
+        );
+        let side = st(
+            vec![],
+            vec![cs("i", "terminated", 0), cs("s", "running", 0)],
+        );
+        assert!(check_container_state_transition(&old, &side, &sidecar).is_ok());
+        let init = st(vec![], vec![cs("i", "running", 0), cs("s", "running", 0)]);
+        assert!(check_container_state_transition(&old, &init, &sidecar).is_err());
+        let swapped = st(
+            vec![],
+            vec![cs("s", "terminated", 0), cs("i", "terminated", 0)],
+        );
+        assert!(check_container_state_transition(&swapped, &swapped, &sidecar).is_err());
     }
 }

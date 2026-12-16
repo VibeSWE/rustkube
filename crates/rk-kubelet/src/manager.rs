@@ -163,7 +163,11 @@ pub(crate) fn shutdown_pods<E: KubeletEnv>(sh: &Shared<E>) -> Vec<Arc<PodObj>> {
             match stage {
                 WorkerStage::Terminating => Some(pod),
                 WorkerStage::Gated | WorkerStage::Syncing if !terminal => Some(pod),
-                WorkerStage::Gated | WorkerStage::Syncing | WorkerStage::Terminated => None,
+                WorkerStage::Gated
+                | WorkerStage::Syncing
+                | WorkerStage::Stopped
+                | WorkerStage::Retained
+                | WorkerStage::Terminated => None,
             }
         })
         .collect()
@@ -335,8 +339,8 @@ where
 /// every monitoring interval evaluates thresholds over a fresh stats sample,
 /// runs node-level reclamation (dead containers + unused images) and
 /// re-samples before choosing a victim under disk pressure, and waits
-/// (bounded by [`POD_CLEANUP_TIMEOUT`]) for the victim's cleanup to reach
-/// [`WorkerStage::Terminated`] before sampling again.
+/// (bounded by [`POD_CLEANUP_TIMEOUT`]) for the victim's resources to be reclaimed
+/// before sampling again.
 async fn eviction_loop<E: KubeletEnv>(sh: Arc<Shared<E>>, health: Arc<NodeHealth>) {
     use crate::eviction::{POD_CLEANUP_TIMEOUT, Pressure};
     let mut shutdown = sh.shutdown.clone();
@@ -400,10 +404,10 @@ async fn eviction_loop<E: KubeletEnv>(sh: Arc<Shared<E>>, health: Arc<NodeHealth
             w.notify_one();
         }
         // Upstream `waitForPodsCleanup`: wait until the victim's worker has
-        // finished teardown (`Terminated` / removed) or the bounded timeout
+        // released its resources (logs may be retained) or the bounded timeout
         // elapses, never stopping early when the worker enters `Terminating`.
         tokio::select! {
-            () = sh.registry.wait_cleaned_up(&req.uid) => {}
+            () = sh.registry.wait_resources_reclaimed(&req.uid) => {}
             () = tokio::time::sleep(POD_CLEANUP_TIMEOUT) => {}
             _ = shutdown.changed() => return,
         }
@@ -414,6 +418,12 @@ fn upsert<E: KubeletEnv>(sh: &Arc<Shared<E>>, pod: &Arc<PodObj>, removed: bool) 
     let uid = pod.metadata.uid.clone();
     if uid.is_empty() {
         return;
+    }
+    if !removed {
+        // F-330 r4 (R3-1, R3-4): every API observation is checked against
+        // the local status (drift, an authoritative terminal phase), even
+        // while the pod's worker is busy.
+        sh.status.observe_api(pod);
     }
     let mut senders = lock(&sh.senders);
     if let Some(tx) = senders.get(&uid) {
@@ -503,7 +513,8 @@ impl<E: KubeletEnv> Kubelet<E> {
                 &config.node_name,
                 Arc::clone(&deps.clock),
             ),
-            status: StatusManager::new(Arc::clone(&deps.client), ctx.clone()),
+            status: StatusManager::new(Arc::clone(&deps.client), ctx.clone())
+                .with_clock(Arc::clone(&deps.clock)),
             probes: ProbeManager::new(probe_tx),
             backoff: Backoff::new(
                 config.backoff_initial,
@@ -806,6 +817,11 @@ impl<E: KubeletEnv> Kubelet<E> {
         if let Some(rx) = lock(&self.probe_rx).take() {
             self.spawn(probe_pump(Arc::clone(sh), rx));
         }
+        // F-330 r3: pod statuses are set locally by the pod workers and
+        // delivered to the API by this publisher (upstream status manager),
+        // started before any worker can exist.
+        let publisher = Arc::clone(sh);
+        self.spawn(async move { publisher.status.run_publisher().await });
         self.start_informer();
         self.informer
             .wait_for_sync()

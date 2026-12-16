@@ -280,16 +280,22 @@ async fn pod_os_pre_upgrade_running_container_stopped_before_terminated() {
     );
     assert_ne!(
         h.kubelet.stage(&uid),
+        Some(WorkerStage::Retained),
+        "worker must not reach Retained while container is still running"
+    );
+    assert_ne!(
+        h.kubelet.stage(&uid),
         Some(WorkerStage::Terminated),
         "worker must not reach Terminated while container is still running"
     );
 
     // Let the retry succeed and verify the container stops before the sandbox
-    // and the pod transitions to Failed/PodOSNotSupported.
+    // and the pod transitions to Failed/PodOSNotSupported (non-deleting pod
+    // retains its stopped sandbox and exited container record until deletion).
     wait_until(
-        "pre-upgrade win pod Terminated",
+        "pre-upgrade win pod Retained",
         Duration::from_secs(30),
-        || h.kubelet.stage(&uid) == Some(WorkerStage::Terminated),
+        || h.kubelet.stage(&uid) == Some(WorkerStage::Retained),
     )
     .await;
 
@@ -356,10 +362,19 @@ async fn pod_os_rejection_retries_status_while_deleting_with_finalizer() {
     win.status.phase = "Pending".to_owned();
     h.create_pod(&win);
 
+    // F-330 r4 (R3-8): the rejection is delivered by the status publisher
+    // (no FailedSync event from the worker): witness the failed write.
     wait_until(
         "first rejection status write failed",
         Duration::from_secs(10),
-        || h.has_event("FailedSync", "boom"),
+        || {
+            h.api
+                .calls()
+                .iter()
+                .filter(|c| c.verb == FakeVerb::UpdateStatus && c.resource == "pods")
+                .count()
+                >= 1
+        },
     )
     .await;
     assert_eq!(

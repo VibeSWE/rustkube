@@ -496,6 +496,24 @@ pub trait VolumeManager: Send + Sync + 'static {
     fn read_termination_source(&self, _pod_uid: &str, _file: &str) -> Result<Option<Vec<u8>>> {
         Ok(None)
     }
+    /// F-330 r3 (R2-6): the root of the already-materialised volume
+    /// `volume` of `pod_uid`, pinned `O_PATH` without setting anything up
+    /// or creating anything: the spec `host_path` of a `hostPath` volume,
+    /// otherwise the pod's existing volume directory. `Ok(None)` when it is
+    /// missing (or this backend cannot tell). Lets a recorded
+    /// termination-message source be read — with its recorded inode
+    /// identity — while (or although) a new volume setup is not done.
+    ///
+    /// # Errors
+    /// [`ErrorKind::Volume`].
+    fn existing_volume_root(
+        &self,
+        _pod_uid: &str,
+        _volume: &str,
+        _host_path: Option<&str>,
+    ) -> Result<Option<(PathBuf, VolumeHandle)>> {
+        Ok(None)
+    }
     /// Unique volume names (`kubernetes.io/csi/<driver>^<handle>`) currently
     /// active (mounted, staged, or mid-teardown) on this node, published in
     /// `Node.status.volumesInUse`.
@@ -4777,6 +4795,15 @@ impl VolumeManager for HostVolumeManager {
         })
     }
 
+    fn existing_volume_root(
+        &self,
+        pod_uid: &str,
+        volume: &str,
+        host_path: Option<&str>,
+    ) -> Result<Option<(PathBuf, VolumeHandle)>> {
+        open_existing_volume_root(self, pod_uid, volume, host_path)
+    }
+
     fn read_termination_source(&self, pod_uid: &str, file: &str) -> Result<Option<Vec<u8>>> {
         check_termination_file(file)?;
         let Some(dir) = self.termination_log_dir(pod_uid, false)? else {
@@ -4790,6 +4817,39 @@ impl VolumeManager for HostVolumeManager {
             )
         })
     }
+}
+
+/// [`VolumeManager::existing_volume_root`] of the host volume manager: a
+/// `hostPath` root is pinned through its (immutable) spec path, any other
+/// root only as the existing directory beneath the pod's pinned volumes
+/// directory (never through a symlink, never created).
+fn open_existing_volume_root(
+    mgr: &HostVolumeManager,
+    pod_uid: &str,
+    volume: &str,
+    host_path: Option<&str>,
+) -> Result<Option<(PathBuf, VolumeHandle)>> {
+    use rk_mount::rustix::fs::{CWD, Mode, OFlags, openat};
+    use rk_mount::rustix::io::Errno;
+    if let Some(path) = host_path {
+        return match openat(CWD, path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()) {
+            Ok(fd) => Ok(Some((PathBuf::from(path), VolumeHandle::new(fd)))),
+            Err(Errno::NOENT) => Ok(None),
+            Err(e) => Err(err(
+                ErrorKind::Volume,
+                format!("pin hostPath {path:?} of volume {volume:?}: {e}"),
+            )),
+        };
+    }
+    if !crate::runtime::is_component(volume) {
+        return Ok(None);
+    }
+    let path = mgr.volumes_dir(pod_uid)?.join(volume);
+    let dirs = mgr.existing_pod_dirs(pod_uid)?;
+    let Some(parent) = dirs.volumes.as_ref() else {
+        return Ok(None);
+    };
+    Ok(existing_dir(parent, volume).map(|fd| (path, VolumeHandle::new(fd))))
 }
 
 /// Refuses a termination-message file name [`crate::termination::file_name`]

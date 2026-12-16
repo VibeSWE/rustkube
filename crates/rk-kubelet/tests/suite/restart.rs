@@ -1194,8 +1194,12 @@ async fn a_deferred_pod_gets_its_final_decision_when_the_reconcile_window_closes
 /// `restartCount + 1`; like `calcRestartCountByLogDir` it promptly creates
 /// a new sandbox and restarts the container as that attempt (`0.log` →
 /// attempt 1, counted once), never reusing the old attempt's container id
-/// or log file. The new container has no older incarnation in the runtime,
-/// so (as upstream) its `lastState` is empty.
+/// or log file. The new container has no older incarnation in the runtime;
+/// its `lastState` is the lost attempt's 137 record carried from the
+/// previous status (F-330, upstream `convertContainerStatus` with
+/// `RestartAllContainersOnContainerExits`, Beta and on by default since 1.36,
+/// `kube_features.go:2077-2080`, `kubelet_pods.go:2339-2350`; the record is
+/// `:2668`'s).
 #[tokio::test(start_paused = true)]
 async fn ungraceful_reboot_with_a_wiped_runtime_restarts_with_bumped_count() {
     let mut cfg = config();
@@ -1277,7 +1281,12 @@ async fn ungraceful_reboot_with_a_wiped_runtime_restarts_with_bumped_count() {
         "a new container id, never attempt 0 again"
     );
     let last = st.last_state.terminated.clone();
-    assert_eq!(last, None, "no older incarnation: lastState is empty");
+    assert_eq!(
+        last.as_ref()
+            .map(|t| (t.exit_code, t.reason.as_str(), t.message.as_str())),
+        Some((137, "ContainerStatusUnknown", MESSAGE_MISSING_WAS_RUNNING)),
+        "lastState carries the lost attempt's record (kubelet_pods.go:2339-2350)"
+    );
     assert!(!app_started.is_zero(), "app was running before the cut");
     let ids: Vec<u32> = h
         .containers_named(&uid, "app")
@@ -1578,6 +1587,9 @@ async fn f340_power_cut_history_comes_from_the_published_status_not_logs() {
     for a in 0..=u32::try_from(crash_rc).expect("rc") {
         f340_seed_log(&h, "web", &uid, "crash", a);
     }
+    // Hold the replacement until the asynchronous publisher has sent
+    // the missing status. Otherwise it may coalesce it with Running.
+    h.vols.block_setups(true);
     let cut = h.clock.now();
     f340_power_cut(
         &mut h,
@@ -1593,6 +1605,20 @@ async fn f340_power_cut_history_comes_from_the_published_status_not_logs() {
         ],
     )
     .await;
+    wait_until(
+        "vanished app published before setup completes",
+        Duration::from_secs(60),
+        || {
+            h.vols.setups_blocked() > 0
+                && h.pod("web").is_some_and(|p| {
+                    status_of(&p, "app").is_some_and(|s| {
+                        s.state.waiting.is_some() && s.last_state.terminated.is_some()
+                    })
+                })
+        },
+    )
+    .await;
+    h.vols.block_setups(false);
     wait_until(
         "app restarted as attempt 1",
         Duration::from_secs(60),

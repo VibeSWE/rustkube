@@ -157,8 +157,8 @@ async fn job_with_sidecar_succeeds_and_sidecar_is_terminated() {
         h.pod("job").is_some_and(|p| p.status.phase == "Succeeded")
     })
     .await;
-    wait_until("Terminated", Duration::from_secs(30), || {
-        h.kubelet.stage(&uid) == Some(WorkerStage::Terminated)
+    wait_until("Retained", Duration::from_secs(30), || {
+        h.kubelet.stage(&uid) == Some(WorkerStage::Retained)
     })
     .await;
     let p = h
@@ -565,6 +565,12 @@ async fn completed_pod_retains_records_and_logs_until_deleted() {
     p.spec.restart_policy = "Never".to_owned();
     let created = h.create_pod(&p);
     let uid = created.metadata.uid.clone();
+    // Written once attempt 0 was created, like the runtime's own log (a
+    // log left from before continues the attempts, F-330 R2-7).
+    wait_until("app created", Duration::from_secs(30), || {
+        !h.containers_named(&uid, "app").is_empty()
+    })
+    .await;
 
     let pod_log_dir = base.join("logs").join(format!("default_done_{uid}"));
     let ctr_log_dir = pod_log_dir.join("app");
@@ -575,9 +581,9 @@ async fn completed_pod_retains_records_and_logs_until_deleted() {
     )
     .unwrap();
 
-    wait_until("Succeeded + Terminated", Duration::from_secs(30), || {
+    wait_until("Succeeded + Retained", Duration::from_secs(30), || {
         h.pod("done").is_some_and(|p| p.status.phase == "Succeeded")
-            && h.kubelet.stage(&uid) == Some(WorkerStage::Terminated)
+            && h.kubelet.stage(&uid) == Some(WorkerStage::Retained)
     })
     .await;
 

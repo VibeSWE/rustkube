@@ -11,7 +11,7 @@ use rk_kubelet::prior_checkpoint::PriorCheckpoint;
 use rk_kubelet::runtime::{ContainerRunState, PodRuntime, container_id};
 use rk_kubelet::status::phase_over_empty_runtime;
 
-use super::f340_r6::{on_store, running, start_kubelet, starts};
+use super::f340_r6::{block_status, on_store, running, start_kubelet, starts};
 use super::f340_r11::durable_entry;
 use crate::harness::{Harness, NS, container, pod, status_of, wait_until};
 
@@ -25,8 +25,20 @@ enum Mode {
     Late,
     Visible,
     Reopen,
+    ReopenRunning,
+    ReopenCompleted,
     Outage,
     Ambiguous,
+}
+
+impl Mode {
+    fn before_fold(self) -> bool {
+        matches!(self, Self::ReopenRunning | Self::ReopenCompleted)
+    }
+
+    fn reopens(self) -> bool {
+        self == Self::Reopen || self.before_fold()
+    }
 }
 
 struct Replay {
@@ -58,6 +70,20 @@ fn nudge(h: &Harness) {
     h.api.force_update(&p).expect("wake worker");
 }
 
+fn original_run(p: &v1::Pod, mode: Mode) -> bool {
+    status_of(p, "a").is_some_and(|s| {
+        s.last_state.terminated.is_none()
+            && if mode == Mode::ReopenCompleted {
+                s.state
+                    .terminated
+                    .as_ref()
+                    .is_some_and(|t| t.exit_code == 0)
+            } else {
+                s.state.running.is_some()
+            }
+    })
+}
+
 async fn prepare(mode: Mode) -> Replay {
     let old = Arc::new(CheckpointDir::in_memory_fresh());
     let mut h = on_store(&old).await;
@@ -74,10 +100,17 @@ async fn prepare(mode: Mode) -> Replay {
     .await;
     assert_eq!(starts(&h, "a"), ["start a#0"]);
     assert!(starts(&h, "b").is_empty());
+    if mode == Mode::ReopenCompleted {
+        h.rt.crash(&container_id(&uid, "a", 0), 0);
+        wait_until("a completed while b still awaits its image", LIMIT, || {
+            h.pod("job").is_some_and(|p| original_run(&p, mode))
+        })
+        .await;
+    }
     h.kubelet.shutdown().await;
     let p = h.pod("job").expect("job");
     assert!(p.metadata.deletion_timestamp.is_none());
-    assert!(status_of(&p, "a").is_some_and(|s| s.state.running.is_some()));
+    assert!(original_run(&p, mode));
     assert!(!matches!(p.status.phase.as_str(), "Succeeded" | "Failed"));
     assert_eq!(phase_over_empty_runtime(&p), "Pending");
     let before = h.api.history::<v1::Pod>(NS, "job").len();
@@ -105,7 +138,11 @@ async fn prepare(mode: Mode) -> Replay {
         }
         _ => refuse(&h),
     }
-    if mode != Mode::Reopen {
+    if mode.before_fold() {
+        // The intent can reach disk before the API sees the new status.
+        block_status(&h);
+    }
+    if !mode.reopens() {
         h.rt.script("b", ContainerScript::exits_after(Duration::from_secs(1), 0));
     }
     start_kubelet(&mut h).await;
@@ -145,17 +182,39 @@ async fn inside_gate(mode: Mode) -> Replay {
             })
         })
         .await;
+    }
+    if mode.reopens() {
         h.kubelet.shutdown().await;
         assert_eq!(h.rt.sandbox_ready(&r.uid), Some(true));
-        assert!(durable_entry(&r.store, &r.uid, "a").unstarted);
+        let a = durable_entry(&r.store, &r.uid, "a");
+        assert!(a.unstarted && a.current.phase == Phase::Intent);
+        if mode.before_fold() {
+            let p = h.pod("job").expect("job");
+            assert!(original_run(&p, mode));
+            assert!(status_of(&p, "b").is_some_and(|s| s.state.waiting.is_some()));
+            // The first observation on reopen must account for the sibling
+            // exit while only the pre-wipe status is published for a.
+            h.rt.crash(&container_id(&r.uid, "b", 0), 0);
+            h.api.clear_faults();
+        }
         // The new worker cannot rely on the old worker's in-memory wipe set.
         start_kubelet(h).await;
-        wait_until("reopened worker also refused", LIMIT, || {
-            h.ops_matching("create a#").len() == 2
+        wait_until("reopened worker decides the owed retry", LIMIT, || {
+            h.ops_matching("create a#").len() >= 2
+                || h.pod("job")
+                    .is_some_and(|p| matches!(p.status.phase.as_str(), "Succeeded" | "Failed"))
         })
         .await;
+        assert_eq!(
+            h.ops_matching("create a#").len(),
+            2,
+            "unissued retry abandoned on reopen {mode:?}, phase={}",
+            h.pod("job").expect("job").status.phase
+        );
         assert_eq!(h.ops_matching("create_sandbox ").len(), 1);
-        h.rt.crash(&container_id(&r.uid, "b", 0), 0);
+        if mode == Mode::Reopen {
+            h.rt.crash(&container_id(&r.uid, "b", 0), 0);
+        }
     }
     h.rt.script("a", ContainerScript::default());
     if mode == Mode::Outage {
@@ -180,7 +239,7 @@ async fn inside_gate(mode: Mode) -> Replay {
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(h.rt.start_requests(), [container_id(&r.uid, "b", 0)]);
     let creates = h.ops_matching("create a#");
-    assert_eq!(creates.len(), if mode == Mode::Reopen { 2 } else { 1 });
+    assert_eq!(creates.len(), if mode.reopens() { 2 } else { 1 });
     assert!(creates.last().expect("create").at.elapsed() < Duration::from_secs(10));
     if mode == Mode::Late {
         assert!(h.op_index("relist_pending a#0").is_some());
@@ -252,7 +311,7 @@ async fn eventual(mode: Mode) {
         h.rt.start_requests()
     );
     let created = h.ops_matching("create a#");
-    assert_eq!(created.len(), if mode == Mode::Reopen { 3 } else { 2 });
+    assert_eq!(created.len(), if mode.reopens() { 3 } else { 2 });
     let previous = &created[created.len() - 2];
     assert!(launched[0].at.duration_since(previous.at) >= Duration::from_secs(10));
     assert!(
@@ -265,7 +324,22 @@ async fn eventual(mode: Mode) {
     );
     assert_eq!(starts(h, "b"), ["start b#0"]);
     assert_eq!(h.rt.start_requests().len(), 2);
-    assert!(running(h, "job", "a"));
+    let old_exit = if mode == Mode::ReopenCompleted {
+        // A was already terminated in the API. Never cannot publish a
+        // nonterminal transition, even during an authorized wipe replay.
+        let history = h.api.history::<v1::Pod>(NS, "job");
+        let (before, after) = history.split_at(r.before);
+        let old = status_of(before.last().expect("pre-wipe pod"), "a")
+            .and_then(|s| s.state.terminated.as_ref())
+            .expect("original completion");
+        assert!(after.iter().all(|p| {
+            status_of(p, "a").is_some_and(|s| s.state.terminated.as_ref() == Some(old))
+        }));
+        Some(old.clone())
+    } else {
+        assert!(running(h, "job", "a"));
+        None
+    };
     assert_open(&r);
     if mode == Mode::Late || mode == Mode::Visible {
         assert!(h.op_index("relist_visible a#0").is_some());
@@ -284,6 +358,26 @@ async fn eventual(mode: Mode) {
         h.pod("job").is_some_and(|p| p.status.phase == "Succeeded")
     })
     .await;
+    if let Some(old) = old_exit {
+        let completed = h.pod("job").expect("final pod");
+        let a = status_of(&completed, "a").expect("replayed a");
+        let exit = a.state.terminated.as_ref().expect("replay completed");
+        assert_eq!(exit.reason, "Completed");
+        assert_eq!(exit.exit_code, 0);
+        assert!(exit.started_at > old.started_at, "{a:?}");
+        assert!(exit.container_id.ends_with(&id), "{a:?}");
+        // The refused create consumed attempt zero. Only the different
+        // container ID makes the original completion a previous state.
+        assert_ne!(exit.container_id, old.container_id);
+        assert_eq!(a.last_state.terminated.as_ref(), Some(&old));
+        assert!(
+            h.api
+                .history::<v1::Pod>(NS, "job")
+                .iter()
+                .skip(r.before)
+                .all(|p| { status_of(p, "a").is_some_and(|s| s.state.terminated.is_some()) })
+        );
+    }
     h.vols.fail_teardowns_of(&r.uid, false);
     tokio::time::sleep(LIMIT).await;
     assert_eq!(h.rt.start_requests().len(), 2);
@@ -308,6 +402,16 @@ async fn f340_r12_1_visible_created() {
 #[tokio::test(start_paused = true)]
 async fn f340_r12_1_reopened_ready_sandbox() {
     eventual(Mode::Reopen).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn f340_r13_reopen_before_fold_running() {
+    eventual(Mode::ReopenRunning).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn f340_r13_reopen_before_fold_completed() {
+    eventual(Mode::ReopenCompleted).await;
 }
 
 #[tokio::test(start_paused = true)]
