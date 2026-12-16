@@ -140,28 +140,39 @@ const DIR_PATH: OFlags = OFlags::PATH
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 
+fn io_err_path(op: &str, path: &Path, e: Errno) -> Status {
+    error::io(&format!("{op} {}", path.display()), &e.into())
+}
+
 fn io_err(op: &str, t: &Target, e: Errno) -> Status {
-    error::io(&format!("{op} {}", t.path.display()), &e.into())
+    io_err_path(op, &t.path, e)
+}
+
+fn open_child_at(parent: BorrowedFd<'_>, name: &str, path: &Path) -> Result<OwnedFd, Status> {
+    rfs::openat(parent, name, DIR_PATH, Mode::empty()).map_err(|e| io_err_path("open", path, e))
 }
 
 fn open_child(t: &Target) -> Result<OwnedFd, Status> {
-    rfs::openat(&t.parent, t.name.as_str(), DIR_PATH, Mode::empty())
-        .map_err(|e| io_err("open", t, e))
+    open_child_at(t.parent.as_fd(), t.name.as_str(), &t.path)
 }
 
-/// Whether `child` (the target opened beneath `t.parent`) is a mount root.
+/// Whether `child` (the target opened beneath `parent`) is a mount root.
 ///
 /// A failed check is an **error**, never "not a mount": teardown must not
 /// conclude a target is unmounted (and drop its deletion guard) when it
 /// could not tell, and publish must not stack a mount over one it could
 /// not see.
-fn is_mount_root(t: &Target, child: &OwnedFd) -> Result<bool, Status> {
+fn is_mount_root_at(parent: BorrowedFd<'_>, path: &Path, child: &OwnedFd) -> Result<bool, Status> {
     #[cfg(test)]
     if let Some(scripted) = fault::next_mount_root_check() {
-        return scripted.map_err(|e| io_err("mount-root check", t, e));
+        return scripted.map_err(|e| io_err_path("mount-root check", path, e));
     }
-    rk_mount::is_mount_root(&t.parent, child)
-        .map_err(|e| error::mount(&format!("mount-root check {}", t.path.display()), &e))
+    rk_mount::is_mount_root(parent, child)
+        .map_err(|e| error::mount(&format!("mount-root check {}", path.display()), &e))
+}
+
+fn is_mount_root(t: &Target, child: &OwnedFd) -> Result<bool, Status> {
+    is_mount_root_at(t.parent.as_fd(), &t.path, child)
 }
 
 /// Scripted mount-root checks for unit tests (per thread: the driver's
@@ -443,22 +454,35 @@ fn dir_is_empty(child: &OwnedFd) -> Result<bool, Status> {
 /// I/O failures, including any failure other than `ENOENT` to resolve a
 /// symlink at the target.
 pub fn inspect(t: &Target) -> Result<AtTarget, Status> {
-    let st = match rfs::statat(&t.parent, t.name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+    inspect_child(t.parent.as_fd(), t.name.as_str(), &t.path)
+}
+
+/// Inspects `name` beneath a pinned `parent` fd (for a replaced parent
+/// directory that cannot be wrapped in a proven [`Target`]).
+///
+/// # Errors
+/// As [`inspect`].
+pub(crate) fn inspect_child(
+    parent: BorrowedFd<'_>,
+    name: &str,
+    path: &Path,
+) -> Result<AtTarget, Status> {
+    let st = match rfs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(st) => st,
         Err(Errno::NOENT) => return Ok(AtTarget::Missing),
-        Err(e) => return Err(io_err("lstat", t, e)),
+        Err(e) => return Err(io_err_path("lstat", path, e)),
     };
     match FileType::from_raw_mode(st.st_mode) {
         FileType::Symlink => {
-            let link = rfs::readlinkat(&t.parent, t.name.as_str(), Vec::new())
-                .map_err(|e| io_err("readlink", t, e))?;
+            let link = rfs::readlinkat(parent, name, Vec::new())
+                .map_err(|e| io_err_path("readlink", path, e))?;
             // Only `ENOENT` proves a dangling symlink; `EACCES`, `EIO`, ...
             // are inconclusive and must never read as "points nowhere"
             // (which would drop a publication guard).
-            let identity = match follow_stat(t) {
+            let identity = match follow_stat_at(parent, name) {
                 Ok(s) => Some(identity_of_stat(&s)),
                 Err(Errno::NOENT) => None,
-                Err(e) => return Err(io_err("stat (following the symlink)", t, e)),
+                Err(e) => return Err(io_err_path("stat (following the symlink)", path, e)),
             };
             Ok(AtTarget::Symlink {
                 link: PathBuf::from(OsString::from_vec(link.into_bytes())),
@@ -466,10 +490,10 @@ pub fn inspect(t: &Target) -> Result<AtTarget, Status> {
             })
         }
         FileType::Directory => {
-            let child = open_child(t)?;
-            if is_mount_root(t, &child)? {
-                let fst = rfs::fstat(&child).map_err(|e| io_err("fstat", t, e))?;
-                let vfs = rfs::fstatvfs(&child).map_err(|e| io_err("fstatvfs", t, e))?;
+            let child = open_child_at(parent, name, path)?;
+            if is_mount_root_at(parent, path, &child)? {
+                let fst = rfs::fstat(&child).map_err(|e| io_err_path("fstat", path, e))?;
+                let vfs = rfs::fstatvfs(&child).map_err(|e| io_err_path("fstatvfs", path, e))?;
                 let identity = identity_of_stat(&fst);
                 #[cfg(test)]
                 let identity = fault::next_inspect_identity().unwrap_or(identity);
@@ -488,13 +512,28 @@ pub fn inspect(t: &Target) -> Result<AtTarget, Status> {
     }
 }
 
-/// `stat` of what the symlink at `t` resolves to.
-fn follow_stat(t: &Target) -> Result<rfs::Stat, Errno> {
+/// `stat` of what the symlink `name` beneath `parent` resolves to.
+fn follow_stat_at(parent: BorrowedFd<'_>, name: &str) -> Result<rfs::Stat, Errno> {
     #[cfg(test)]
     if let Some(e) = fault::next_follow_stat() {
         return Err(e);
     }
-    rfs::statat(&t.parent, t.name.as_str(), AtFlags::empty())
+    rfs::statat(parent, name, AtFlags::empty())
+}
+
+/// Whether `t` currently holds a live bind mount owned by `owned` (matching
+/// both volume inode and btrfs subvolume UUID).
+pub(crate) fn is_owned_mount(
+    t: &Target,
+    owned: Owned<'_>,
+    uuid_of: SubvolUuidOf<'_>,
+) -> Result<bool, Status> {
+    let child = match open_child(t) {
+        Ok(c) => c,
+        Err(e) if e.code() == Code::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    Ok(mount_state(t, &child, owned, uuid_of)? == TargetMountState::Ours)
 }
 
 /// [`TargetMountState`] of the confined target `t` (its parent pinned

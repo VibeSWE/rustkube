@@ -225,6 +225,14 @@ impl TargetRootIdentity {
             }
         }
     }
+
+    /// Whether `live` is a replaced directory (a different `(fs_id, ino)` or a
+    /// different containing btrfs subvolume) as opposed to the same directory
+    /// covered by a mount or carrying an unreadable/missing mount id.
+    #[must_use]
+    pub fn is_replaced_dir(&self, live: &Self) -> bool {
+        (self.fs_id, self.ino) != (live.fs_id, live.ino) || self.subvol_uuid != live.subvol_uuid
+    }
 }
 
 #[cold]

@@ -1298,7 +1298,7 @@ fn recover_snapshot(
 ///
 /// The target is never resolved by pathname: its parent is pinned beneath
 /// the allowed target root **without crossing a mount point**
-/// ([`Inner::recorded_target`]) and the final component inspected relative
+/// ([`Inner::teardown_target_of`]) and the final component inspected relative
 /// to that fd. A foreign mount covering the parent or any other ancestor
 /// (where a path lookup would see the target "missing" or as a plain
 /// directory of the covering filesystem while the original bind mount is
@@ -1317,12 +1317,14 @@ fn recover_snapshot(
 /// recorded parent identity: if the original parent was renamed away
 /// (with the bind mount still attached inside it) the path either no
 /// longer exists or names a fresh directory, and the target looks missing.
-/// So a missing parent (`ENOENT`), a different parent, a legacy record
-/// without a parent identity, or any other failure to resolve the target
-/// (an unreadable `/proc/self/fd` probe included) is inconclusive: the
-/// record is kept. Only a target whose final component, inspected inside
-/// the *proven* original parent, is missing or provably not a mount point
-/// ([`TargetMountState::NotMounted`]) is stale.
+/// For a complete bind-mount publication (`!symlink` and
+/// `requested_target_paths_complete`) whose target root is proven and whose
+/// parent is missing (`ENOENT`) or replaced by an empty/missing-target
+/// directory, `/proc/self/mountinfo` is checked: only when zero unaccounted
+/// mounts of the volume remain anywhere in the mount namespace is the record
+/// dropped as stale. A live mount anywhere (including in a renamed parent),
+/// a symlink publication, a legacy record, or any unreadable/malformed
+/// `mountinfo` stays inconclusive and keeps the record.
 ///
 /// Every **retained** record — in place, foreign-covered or inconclusive
 /// alike — is rewritten with its volume's start-up verified identity
@@ -1332,12 +1334,12 @@ fn recover_snapshot(
 fn recover_publications(inner: &Inner, report: &mut RecoveryReport) -> Result<(), Status> {
     let persisted = inner.store.load_publications()?;
     let mut changed = false;
-    for mut p in persisted {
+    for mut p in persisted.iter().cloned() {
         let vol = inner.tables().volumes.get(&p.volume_id).cloned();
         // The volume's current (start-up refreshed) inode; the recorded
         // one when the volume record is gone.
         let expected = vol.as_ref().map_or(p.identity, |v| v.identity);
-        let (state, root) = match publication_state(inner, &p, expected) {
+        let (state, root) = match publication_state(inner, &p, expected, &persisted) {
             Ok((state, root)) => (Ok(state), root),
             Err(why) => (Err(why), None),
         };
@@ -1398,25 +1400,40 @@ type ProvenTarget = (
 
 /// Classifies a recorded publication target (`Err`: inconclusive, why),
 /// with the live target-root and target-parent identities once both were
-/// proven to be the recorded ones. Only the final component inspected
-/// inside that proven parent can prove the publication gone; **every**
-/// failure to resolve the target — including a missing parent or ancestor
-/// (the original parent may have been renamed away with the bind mount
-/// still attached inside it) — is inconclusive.
+/// proven to be the recorded ones. When a complete bind-mount publication's
+/// parent is missing or replaced beneath a proven target root, consults
+/// `/proc/self/mountinfo` (fail-closed) before concluding
+/// [`TargetMountState::NotMounted`].
 fn publication_state(
     inner: &Inner,
     p: &crate::state::PublicationRecord,
     expected: crate::confine::InodeId,
+    persisted: &[crate::state::PublicationRecord],
 ) -> Result<(TargetMountState, Option<ProvenTarget>), String> {
     let Some(raw) = p.target.to_str() else {
         return Err(format!("{} is not UTF-8", p.target.display()));
     };
-    let t = inner
-        .recorded_target_of("publication target", raw, p)
-        .map_err(|e| e.message().to_owned())?;
-    crate::publish::target_state(&t, expected)
-        .map(|state| (state, Some((t.root_identity, t.parent_identity))))
-        .map_err(|e| e.message().to_owned())
+    match inner
+        .teardown_target_of("publication target", raw, p)
+        .map_err(|e| e.message().to_owned())?
+    {
+        crate::mountinfo::TeardownTarget::Proven(t) => crate::publish::target_state(&t, expected)
+            .map(|state| (state, Some((t.root_identity, t.parent_identity))))
+            .map_err(|e| e.message().to_owned()),
+        crate::mountinfo::TeardownTarget::UnprovenParent(u) => {
+            crate::mountinfo::verify_unproven_parent_detached_for_recovery(
+                inner,
+                "publication target",
+                raw,
+                &u,
+                p,
+                expected,
+                persisted,
+            )
+            .map(|()| (TargetMountState::NotMounted, None))
+            .map_err(|e| e.message().to_owned())
+        }
+    }
 }
 
 /// Carries the volume's verified identity and recorded subvolume UUID onto

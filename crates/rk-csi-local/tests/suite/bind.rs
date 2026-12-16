@@ -550,6 +550,10 @@ fn renamed_target_parent_keeps_the_record() {
             let e = unpublish(&d).unwrap_err();
             assert_eq!(e.code(), rk_csi_node::Code::FailedPrecondition, "{e}");
             assert!(e.message().contains(why), "{e}");
+            assert!(
+                e.message().contains(&*moved.join("a").to_string_lossy()),
+                "error must name the live renamed mount: {e}"
+            );
             assert_guarded(&d);
         }
         let e = d.node_publish_volume(&req).unwrap_err();
@@ -681,4 +685,178 @@ fn retargeted_symlinked_target_root_keeps_the_record() {
     assert!(!live.exists());
     assert!(d.publications().is_empty());
     delete(&d).unwrap();
+}
+
+/// Homelab Finding #3 (real bind mounts): when an operator follows the
+/// manual recovery hint — unmounting a pod CSI target by hand and deleting
+/// its parent directory (or recreating an empty parent directory with a fresh
+/// inode) — `NodeUnpublishVolume` and start-up recovery verify via
+/// `/proc/self/mountinfo` that no unaccounted mount of the volume remains
+/// (accounting for any provably intact `globalmount` stage peer) and cleanly
+/// clear the stale publication record, unblocking `NodeUnstageVolume` and
+/// `DeleteVolume`.
+#[test]
+fn unmounted_and_removed_parent_clears_stale_publication_even_while_staged() {
+    if !privileged("unmounted_and_removed_parent") {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let k = base.join("kubelet");
+    let stage_parent = k.join("plugins/pv1");
+    let staging = stage_parent.join("globalmount");
+    std::fs::create_dir_all(&staging).unwrap();
+    let mut c = portable_config(&base);
+    c.publish_mode = PublishMode::BindMount;
+    c.stage_unstage = true;
+    c.allowed_target_roots = vec![k.clone()];
+    let d = LocalDriver::open(c.clone()).unwrap();
+    create(&d, "v", MIB);
+    let ctx = BTreeMap::new();
+    d.node_stage_volume(&stage_req("v", &staging, &ctx))
+        .unwrap();
+    assert!(is_mount_root(&staging));
+
+    // Case 1: operator unmounts pod target and removes the pod CSI parent
+    // while `globalmount` stays live -> NodeUnpublishVolume succeeds.
+    let pod1_parent = k.join("pods/p1/volumes/kubernetes.io~csi/pv1");
+    let pod1_mount = pod1_parent.join("mount");
+    std::fs::create_dir_all(&pod1_parent).unwrap();
+    d.node_publish_volume(&publish_req("v", &staging, &pod1_mount, &ctx))
+        .unwrap();
+    assert!(is_mount_root(&pod1_mount));
+    lazy_unmount(&pod1_mount);
+    std::fs::remove_dir_all(&pod1_parent).unwrap();
+    d.node_unpublish_volume(&NodeUnpublishVolumeRequest {
+        volume_id: "v".into(),
+        target_path: pod1_mount.to_string_lossy().into_owned(),
+    })
+    .unwrap();
+    assert_eq!(d.publication_records().len(), 1);
+    assert_eq!(d.publication_records()[0].target, staging);
+
+    // Case 2: operator unmounts pod target, deletes parent, AND recreates an
+    // empty parent directory (new inode) -> NodeUnpublishVolume succeeds.
+    let pod2_parent = k.join("pods/p2/volumes/kubernetes.io~csi/pv1");
+    let pod2_mount = pod2_parent.join("mount");
+    std::fs::create_dir_all(&pod2_parent).unwrap();
+    d.node_publish_volume(&publish_req("v", &staging, &pod2_mount, &ctx))
+        .unwrap();
+    assert!(is_mount_root(&pod2_mount));
+    lazy_unmount(&pod2_mount);
+    std::fs::remove_dir_all(&pod2_parent).unwrap();
+    std::fs::create_dir_all(&pod2_parent).unwrap();
+    d.node_unpublish_volume(&NodeUnpublishVolumeRequest {
+        volume_id: "v".into(),
+        target_path: pod2_mount.to_string_lossy().into_owned(),
+    })
+    .unwrap();
+    assert_eq!(d.publication_records().len(), 1);
+    assert!(pod2_parent.is_dir());
+
+    // Case 3: operator unmounts pod target, deletes parent, and restarts the
+    // driver -> start-up recovery drops only the stale pod publication and
+    // keeps the intact `globalmount`.
+    let pod3_parent = k.join("pods/p3/volumes/kubernetes.io~csi/pv1");
+    let pod3_mount = pod3_parent.join("mount");
+    std::fs::create_dir_all(&pod3_parent).unwrap();
+    d.node_publish_volume(&publish_req("v", &staging, &pod3_mount, &ctx))
+        .unwrap();
+    assert!(is_mount_root(&pod3_mount));
+    lazy_unmount(&pod3_mount);
+    std::fs::remove_dir_all(&pod3_parent).unwrap();
+    drop(d);
+    let d = LocalDriver::open(c).unwrap();
+    assert_eq!(d.recovery_report().stale_publications, vec![pod3_mount]);
+    assert_eq!(d.recovery_report().publications, vec![staging.clone()]);
+    assert_eq!(d.publication_records().len(), 1);
+
+    // Finally operator unmounts `globalmount` and removes its parent ->
+    // NodeUnstageVolume and DeleteVolume both succeed.
+    lazy_unmount(&staging);
+    std::fs::remove_dir_all(&stage_parent).unwrap();
+    d.node_unstage_volume(&NodeUnstageVolumeRequest {
+        volume_id: "v".into(),
+        staging_target_path: staging.to_string_lossy().into_owned(),
+    })
+    .unwrap();
+    assert!(d.publication_records().is_empty());
+    d.delete_volume(&rk_csi_local::proto::DeleteVolumeRequest {
+        volume_id: "v".into(),
+        ..Default::default()
+    })
+    .unwrap();
+}
+
+/// Homelab Finding #3 (adversarial peer-spoofing guard, real bind mounts):
+/// if a volume has two publications (`stage/mount` and `pods/p1/mount`) and
+/// `stage/mount` is unmounted, `stage` removed, and `pods/p1` (with its bind
+/// mount STILL attached) renamed onto `stage`, then `/proc/self/mountinfo`
+/// shows a mount at `stage/mount` — but `stage`'s recorded
+/// `target_parent_identity` does NOT match the renamed directory, so the
+/// peer check rejects it and `NodeUnpublishVolume(pods/p1/mount)` MUST stay
+/// `FAILED_PRECONDITION` and keep both records!
+#[test]
+fn renamed_publish_moved_onto_unmounted_stage_fails_closed() {
+    if !privileged("renamed_publish_moved_onto_unmounted_stage") {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let k = base.join("kubelet");
+    let stage_parent = k.join("stage");
+    let staging = stage_parent.join("mount");
+    let pod_parent = k.join("pods/p1");
+    let pod_mount = pod_parent.join("mount");
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::create_dir_all(&pod_parent).unwrap();
+
+    let mut c = portable_config(&base);
+    c.publish_mode = PublishMode::BindMount;
+    c.stage_unstage = true;
+    c.allowed_target_roots = vec![k];
+    let d = LocalDriver::open(c).unwrap();
+    create(&d, "v", MIB);
+    let ctx = BTreeMap::new();
+    d.node_stage_volume(&stage_req("v", &staging, &ctx))
+        .unwrap();
+    d.node_publish_volume(&publish_req("v", &staging, &pod_mount, &ctx))
+        .unwrap();
+    assert!(is_mount_root(&staging) && is_mount_root(&pod_mount));
+
+    // Unmount `stage/mount`, remove `stage`, and rename `pods/p1` onto `stage`
+    // while `pods/p1/mount` is still mounted inside it.
+    lazy_unmount(&staging);
+    std::fs::remove_dir_all(&stage_parent).unwrap();
+    std::fs::rename(&pod_parent, &stage_parent).unwrap();
+    assert!(is_mount_root(&staging));
+
+    let e = d
+        .node_unpublish_volume(&NodeUnpublishVolumeRequest {
+            volume_id: "v".into(),
+            target_path: pod_mount.to_string_lossy().into_owned(),
+        })
+        .unwrap_err();
+    assert_eq!(e.code(), rk_csi_node::Code::FailedPrecondition, "{e}");
+    assert!(e.message().contains(&*staging.to_string_lossy()), "{e}");
+    assert_eq!(d.publication_records().len(), 2);
+
+    // Cleanup: move the directory back to `pods/p1`, unpublish, unstage.
+    std::fs::rename(&stage_parent, &pod_parent).unwrap();
+    d.node_unpublish_volume(&NodeUnpublishVolumeRequest {
+        volume_id: "v".into(),
+        target_path: pod_mount.to_string_lossy().into_owned(),
+    })
+    .unwrap();
+    d.node_unstage_volume(&NodeUnstageVolumeRequest {
+        volume_id: "v".into(),
+        staging_target_path: staging.to_string_lossy().into_owned(),
+    })
+    .unwrap();
+    assert!(d.publication_records().is_empty());
+    d.delete_volume(&rk_csi_local::proto::DeleteVolumeRequest {
+        volume_id: "v".into(),
+        ..Default::default()
+    })
+    .unwrap();
 }
