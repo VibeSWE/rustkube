@@ -342,10 +342,10 @@ fn options_and_body_validation() {
             .unwrap()
             .starts_with("CreateOptions.meta.k8s.io")
     );
-    // Anchors / aliases / tags fail closed.
+    // Unresolved aliases and unknown tags fail before typed decoding.
     for bad in [
-        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm\ndata: &d\n  a: b\nbinaryData: *d\n",
-        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: !!str cm\n",
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm\ndata: *missing\n",
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: !unknown cm\n",
     ] {
         let r = apply(&api, &format!("{CMS}/cm?fieldManager=m"), bad);
         assert_eq!(r.code, 400, "{}", r.body);
@@ -386,6 +386,36 @@ fn options_and_body_validation() {
         "application/apply-patch+cbor",
     );
     assert_eq!(r.code, 415, "{}", r.body);
+}
+
+#[test]
+fn apply_aliases_and_standard_tags_before_typed_validation() {
+    let api = ApiPipeline::new(MvccCacher::new());
+    let target = format!("{CMS}/cm?fieldManager=m");
+    // The aliased value is invalid base64. Expanding it explicitly must
+    // produce the same typed error, after YAML decoding has succeeded.
+    let invalid = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm\ndata: &d\n  a: b\nbinaryData: *d\n";
+    let alias = apply(&api, &target, invalid);
+    let explicit = apply(
+        &api,
+        &target,
+        &invalid.replace("&d", "").replace("*d", "\n  a: b"),
+    );
+    assert_eq!(alias.code, 400, "{}", alias.body);
+    assert_eq!(explicit.code, 400, "{}", explicit.body);
+    assert_eq!(alias.body["message"], explicit.body["message"]);
+    assert!(
+        !alias.body["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("error decoding YAML: ")
+    );
+
+    let valid = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: !!str cm\n  labels: &tags\n    version: !!str 42\ndata: *tags\n";
+    let applied = apply(&api, &target, valid);
+    assert_eq!(applied.code, 201, "{}", applied.body);
+    assert_eq!(applied.body["metadata"]["labels"]["version"], "42");
+    assert_eq!(applied.body["data"]["version"], "42");
 }
 
 #[test]
