@@ -3,6 +3,7 @@
 //!
 //! * `ClusterTrustBundle`: `certificates.k8s.io/v1` -> `certificates.k8s.io/v1beta1`
 //! * `HorizontalPodAutoscaler`: `autoscaling/v1` -> `autoscaling/v2`
+//! * `CSINode`: remove RustKube's local driver and just its field ownership
 //! * `PersistentVolume` (RC16FA-11, r11): every node-local volume is derived
 //!   from API state alone and goes back as a `Retain` `hostPath` of type
 //!   `Directory` pinned to exactly one node: an adopted `rancher.io/local-path`
@@ -15,10 +16,10 @@
 use std::collections::BTreeMap;
 
 use rk_api_certificates::{ClusterTrustBundle, certificates_v1beta1};
-use rk_api_meta::{ObjectMeta, TypeMeta};
+use rk_api_meta::{FieldsV1, ObjectMeta, TypeMeta};
 use rk_apiserver::ApiKind;
 use rk_apiserver::kind::types::{
-    HorizontalPodAutoscaler, HorizontalPodAutoscalerV2, PersistentVolume,
+    CSINode, HorizontalPodAutoscaler, HorizontalPodAutoscalerV2, PersistentVolume,
 };
 use rk_csi_local::local_path::{
     EXPORTED_LOCAL_PV_ANNOTATION, EXPORTED_LOCAL_PV_UID_ANNOTATION, exported_marker_value,
@@ -27,6 +28,7 @@ use rk_wire::{DecodeOptions, FieldValidation};
 use serde_json::{Map, Value};
 
 use super::adopted_pv::{AdoptedPvRecord, check_live, export_original, is_adopted_local_path};
+use super::bundle::Strict;
 use super::ctb;
 use super::plan::decode_typed;
 
@@ -134,6 +136,122 @@ pub(crate) fn export_hpa(raw: &[u8]) -> Result<(Vec<u8>, ObjectMeta, bool), Stri
     let back = HorizontalPodAutoscalerV2::decode_from_storage(&out, &opts)
         .map_err(|e| format!("converted autoscaling/v2 HPA self-check: {e}"))?;
     Ok((out, back.metadata, true))
+}
+
+/// ROLLBACK-RESIDUE-CSINODE. Keep the live object, including external drivers
+/// registered since import. The built-in driver has no K3s counterpart.
+/// Its field ownership can outlive the registration itself.
+pub(crate) fn export_csi_node(raw: &[u8]) -> Result<(Vec<u8>, ObjectMeta, bool), String> {
+    let (mut node, d) = decode_typed::<CSINode>(raw)?;
+    if d.transcoded {
+        // The typed JSON reader accepts repeated members, which could hide
+        // a registration or another manager's ownership.
+        serde_json::from_slice::<Strict>(raw).map_err(|e| format!("CSINode JSON: {e}"))?;
+    }
+    let mut changed = false;
+    if let Some(drivers) = &mut node.spec.drivers {
+        let before = drivers.len();
+        drivers.retain(|d| d.name != LOCAL_CSI_DRIVER);
+        if before - drivers.len() > 1 {
+            return Err(format!("CSINode spec.drivers repeats {LOCAL_CSI_DRIVER}"));
+        }
+        changed = before != drivers.len();
+        // K3s decodes an empty protobuf repeated field as a nil slice
+        // (`"drivers":null`). Keep the CSINode even when no drivers remain.
+        if changed && drivers.is_empty() {
+            node.spec.drivers = None;
+        }
+    }
+    for (i, mut entry) in core::mem::take(&mut node.metadata.managed_fields)
+        .into_iter()
+        .enumerate()
+    {
+        if let Some(fields) = &entry.fields_v1 {
+            let update = without_local_driver(fields)
+                .map_err(|e| format!("CSINode metadata.managedFields[{i}].fieldsV1: {e}"))?;
+            if let Some(remaining) = update {
+                changed = true;
+                if remaining.is_empty() {
+                    continue;
+                }
+                entry.fields_v1 = Some(FieldsV1::new(
+                    serde_json::to_vec(&remaining)
+                        .map_err(|e| format!("CSINode managedFields encode: {e}"))?,
+                ));
+            }
+        }
+        node.metadata.managed_fields.push(entry);
+    }
+    if !changed {
+        return Ok((d.value, d.meta, false));
+    }
+    let mut out = Vec::with_capacity(d.value.len());
+    node.encode_for_storage(&mut out)
+        .map_err(|e| format!("CSINode encode: {e}"))?;
+    let back = CSINode::decode_from_storage(&out, &storage_opts())
+        .map_err(|e| format!("converted CSINode self-check: {e}"))?;
+    if back != node {
+        return Err("converted CSINode changed during storage round-trip".to_owned());
+    }
+    Ok((out, back.metadata, true))
+}
+
+/// `None` means the original field set stays byte-for-byte. An empty result
+/// removes this manager only. An empty *pre-existing* object or a `.` sibling
+/// denotes ownership in its own right, so prune only newly emptied ancestors.
+fn without_local_driver(fields: &FieldsV1) -> Result<Option<Map<String, Value>>, String> {
+    let mut json = Vec::new();
+    fields.write_json(&mut json).map_err(|e| e.to_string())?;
+    let Strict(root) =
+        serde_json::from_slice(&json).map_err(|e| format!("invalid field set: {e}"))?;
+    let mut root = match root {
+        Value::Null => return Ok(None),
+        Value::Object(map) => map,
+        _ => return Err("expected a field set object".to_owned()),
+    };
+    let Some(spec) = root.get_mut("f:spec") else {
+        return Ok(None);
+    };
+    let spec = spec.as_object_mut().ok_or("f:spec is not an object")?;
+    let Some(drivers) = spec.get_mut("f:drivers") else {
+        return Ok(None);
+    };
+    let drivers = drivers
+        .as_object_mut()
+        .ok_or("f:drivers is not an object")?;
+    let mut target = None;
+    for (key, subtree) in drivers.iter() {
+        let Some(selector) = key.strip_prefix("k:") else {
+            continue;
+        };
+        // A list-map selector is itself JSON. Match exactly one key, even
+        // when the writer used different whitespace or escaping.
+        let Strict(selector) = serde_json::from_str(selector)
+            .map_err(|e| format!("invalid f:drivers selector: {e}"))?;
+        let selector = selector
+            .as_object()
+            .ok_or("f:drivers selector is not an object")?;
+        if selector.len() != 1
+            || selector.get("name").and_then(Value::as_str) != Some(LOCAL_CSI_DRIVER)
+        {
+            continue;
+        }
+        if !subtree.is_object() || target.is_some() {
+            return Err("invalid or repeated built-in driver ownership".to_owned());
+        }
+        target = Some(key.clone());
+    }
+    let Some(target) = target else {
+        return Ok(None);
+    };
+    drivers.remove(&target);
+    if drivers.is_empty() {
+        spec.remove("f:drivers");
+    }
+    if spec.is_empty() {
+        root.remove("f:spec");
+    }
+    Ok(Some(root))
 }
 
 /// Converts a PersistentVolume for K3s, deriving every node-local volume

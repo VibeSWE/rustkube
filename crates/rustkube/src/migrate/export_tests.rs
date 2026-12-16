@@ -87,6 +87,385 @@ fn kv(key: &str, value: Vec<u8>, rev: u64) -> KvEntry {
     }
 }
 
+/// ROLLBACK-RESIDUE-CSINODE. Exercise the planner, then decode the CSINode
+/// from the exported bbolt snapshot.
+mod csinode {
+    use rk_api_meta::FieldsV1;
+    use rk_apiserver::kind::types::CSINode;
+    use serde_json::json;
+
+    use super::*;
+    use crate::migrate::{export_cli, import_baseline};
+
+    const KEY: &str = "/registry/csinodes/node-a";
+    const LOCAL: &str = r#"k:{"name":"local.csi.rustkube.io"}"#;
+    const EXTERNAL: &str = r#"k:{"name":"other.example.org"}"#;
+
+    fn driver() -> Value {
+        json!({"name": LOCAL_CSI_DRIVER, "nodeID": "node-a", "topologyKeys": ["example.org/zone"]})
+    }
+
+    fn manager(name: &str, fields: Value) -> Value {
+        let mut entry = json!({
+            "manager": name, "operation": "Update", "apiVersion": "storage.k8s.io/v1",
+            "time": "2026-01-02T03:04:05Z", "fieldsType": "FieldsV1"
+        });
+        entry["fieldsV1"] = fields;
+        entry
+    }
+
+    fn local_manager() -> Value {
+        manager(
+            "local",
+            json!({"f:spec": {"f:drivers": {(LOCAL): {".": {}, "f:nodeID": {}}}}}),
+        )
+    }
+
+    fn node(drivers: Value, managers: Value) -> Value {
+        let mut obj = json!({
+            "apiVersion": "storage.k8s.io/v1", "kind": "CSINode",
+            "metadata": {
+                "name": "node-a", "uid": "uid-csinode", "generation": 7,
+                "ownerReferences": [{"apiVersion": "v1", "kind": "Node",
+                    "name": "node-a", "uid": "uid-node", "controller": true}],
+                "labels": {"example.org/keep": "yes"}, "finalizers": ["example.org/hold"]
+            },
+            "spec": {},
+            "status": {"storageHealth": [{"name": "other.example.org"}]}
+        });
+        obj["metadata"]["managedFields"] = managers;
+        obj["spec"]["drivers"] = drivers;
+        obj
+    }
+
+    fn typed(obj: &Value) -> CSINode {
+        decode_typed::<CSINode>(&serde_json::to_vec(obj).unwrap())
+            .unwrap()
+            .0
+    }
+
+    fn plan(raw: Vec<u8>) -> ExportPlan {
+        let rev = INITIAL_REVISION + 1;
+        let src = read_rksnap_bytes(&make_rksnap(vec![kv(KEY, raw, rev)], rev, 0)).unwrap();
+        plan_export(&src, &[], &mut SecretPolicy::NoTarget)
+    }
+
+    fn exported(raw: Vec<u8>) -> CSINode {
+        let exp = encode_and_verify(plan(raw), false).unwrap();
+        let back = bolt::read_etcd(&exp.bytes).unwrap();
+        assert_eq!(back.kvs.len(), 1);
+        let kv = &back.kvs[0];
+        assert_eq!(kv.key, KEY.as_bytes());
+        assert_eq!(
+            (kv.create_rev, kv.mod_rev, kv.version),
+            (INITIAL_REVISION + 1, INITIAL_REVISION + 1, 1)
+        );
+        CSINode::decode_from_storage(&kv.value, &storage_opts()).unwrap()
+    }
+
+    #[test]
+    fn mixed_drivers_and_managers_keep_every_other_field_and_owner() {
+        let a = json!({"name": "other.example.org", "nodeID": "external-id",
+            "topologyKeys": ["region", "rack"], "allocatable": {"count": 17}});
+        let b = json!({"name": "local.csi.rustkube.io.example.org", "nodeID": LOCAL_CSI_DRIVER});
+        let keep = json!({"f:metadata": {"f:labels": {"f:example.org/keep": {}}}});
+        let mut mixed = keep.clone();
+        mixed["f:spec"] = json!({"f:drivers": {
+            (LOCAL): {"f:nodeID": {}}, (EXTERNAL): {".": {}, "f:allocatable": {"f:count": {}}}
+        }});
+        let mut label = keep.clone();
+        label["f:spec"] = json!({"f:drivers": {(LOCAL): {}}});
+        let parent = json!({"f:spec": {"f:drivers": {".": {}, (LOCAL): {}}}});
+        let unrelated = manager(
+            "other",
+            json!({
+                "f:status": {"f:drivers": {(LOCAL): {}}},
+                "f:spec": {"f:drivers": {
+                    "k:{\"name\":\"local.csi.rustkube.io.example.org\"}": {},
+                    "k:{\"name\":\"local.csi.rustkube.io\",\"other\":true}": {}
+                }}
+            }),
+        );
+        let source = node(
+            json!([a, driver(), b]),
+            json!([
+                manager("mixed", mixed),
+                local_manager(),
+                manager("label", label),
+                manager("parent", parent),
+                manager("empty-before-export", json!({})),
+                unrelated
+            ]),
+        );
+        let expected = node(
+            json!([a, b]),
+            json!([
+                manager(
+                    "mixed",
+                    json!({
+                        "f:metadata": keep["f:metadata"],
+                        "f:spec": {"f:drivers": {(EXTERNAL): {".": {}, "f:allocatable": {"f:count": {}}}}}
+                    })
+                ),
+                manager("label", keep),
+                manager("parent", json!({"f:spec": {"f:drivers": {".": {}}}})),
+                manager("empty-before-export", json!({})),
+                unrelated
+            ]),
+        );
+        let got = exported(pb(typed(&source)));
+        let expected = typed(&expected);
+        assert_eq!(got.spec, expected.spec);
+        assert_eq!(got, expected);
+        let cleaned = pb(got);
+        let again = plan(cleaned.clone());
+        assert!(again.report.rejects.is_empty());
+        assert_eq!(again.kvs.len(), 1);
+        assert_eq!(again.kvs[0].value, cleaned);
+    }
+
+    #[test]
+    fn sole_driver_becomes_k3s_null_and_sole_manager_disappears() {
+        let raw = serde_json::to_vec(&node(json!([driver()]), json!([local_manager()]))).unwrap();
+        let got = exported(raw);
+        assert_eq!(got, typed(&node(Value::Null, json!([]))));
+        let mut bytes = Vec::new();
+        rk_wire::encode_json(&got, &mut bytes).unwrap();
+        let json: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["spec"].get("drivers"), Some(&Value::Null));
+        assert!(json["metadata"].get("managedFields").is_none());
+        assert!(!String::from_utf8(bytes).unwrap().contains(LOCAL_CSI_DRIVER));
+    }
+
+    #[test]
+    fn stale_ownership_is_cleaned_even_after_the_driver_has_gone() {
+        let drivers = json!([{"name": "other.example.org", "nodeID": "ext"}]);
+        let owner = manager("other", json!({"f:spec": {"f:drivers": {(EXTERNAL): {}}}}));
+        let stale = manager(
+            "old",
+            json!({"f:spec": {"f:drivers": {
+                "k:{ \"name\" : \"local.csi.rustkube.\\u0069o\" }": {}
+            }}}),
+        );
+        let raw = pb(typed(&node(drivers.clone(), json!([stale, owner]))));
+        assert_eq!(exported(raw), typed(&node(drivers, json!([owner]))));
+    }
+
+    #[test]
+    fn unrelated_nodes_and_existing_import_baseline_pass_through() {
+        check_external_node(TrustChange::OperatorOnly);
+        check_external_node(TrustChange::Unproven);
+        check_external_node(TrustChange::Published);
+    }
+
+    #[derive(Clone, Copy)]
+    enum TrustChange {
+        OperatorOnly,
+        Unproven,
+        Published,
+    }
+
+    fn check_external_node(change: TrustChange) {
+        use rk_apiserver::pipeline::publication;
+        let mut external = typed(&node(
+            json!([{"name": "other.example.org", "nodeID": LOCAL_CSI_DRIVER}]),
+            json!([manager("keep", json!({}))]),
+        ));
+        external.metadata.managed_fields[0].fields_v1 = Some(FieldsV1::new(
+            br#"{ "f:spec": { "f:drivers": {} } }"#.to_vec(),
+        ));
+        let node_raw = decode_typed::<rk_api_core::Node>(&serde_json::to_vec(&json!({
+            "apiVersion": "v1", "kind": "Node", "metadata": {"name": "node-a", "uid": "uid-node"},
+            "status": {"volumesInUse": [LOCAL_CSI_DRIVER]}
+        })).unwrap()).unwrap().1.value;
+        // The publisher owns client-ca-file. The operator's adjacent field
+        // must survive both an unchanged publisher and an approved reversal.
+        let cm = |source: &str, ca: &str| ConfigMap {
+            metadata: ObjectMeta {
+                name: "extension-apiserver-authentication".to_owned(),
+                namespace: "kube-system".to_owned(),
+                uid: "cm-uid".to_owned(),
+                ..ObjectMeta::default()
+            },
+            data: Some(BTreeMap::from([
+                ("source".to_owned(), source.to_owned()),
+                ("client-ca-file".to_owned(), ca.to_owned()),
+            ])),
+            ..ConfigMap::default()
+        };
+        let trust = import_baseline::EXTENSION_AUTH_KEY;
+        let base = cm("baseline", "imported");
+        let desired = cm("live", "imported");
+        let live = if matches!(change, TrustChange::OperatorOnly) {
+            desired.clone()
+        } else {
+            cm("live", "updated")
+        };
+        let rev = INITIAL_REVISION;
+        let mut entries = vec![
+            kv(KEY, pb(external.clone()), rev + 1),
+            kv("/registry/minions/node-a", node_raw.clone(), rev + 2),
+            kv(trust, pb(live.clone()), rev + 3),
+            kv(
+                &import_baseline::record_key(trust).unwrap(),
+                pb(base.clone()),
+                rev + 4,
+            ),
+            kv(
+                import_baseline::BASELINE_COMPLETE_KEY,
+                import_baseline::BASELINE_FORMAT.to_vec(),
+                rev + 5,
+            ),
+        ];
+        if matches!(change, TrustChange::Published) {
+            entries.push(kv(
+                &publication::key(&live),
+                publication::record(Some(&base), &live, None),
+                rev + 6,
+            ));
+        }
+        let src = read_rksnap_bytes(&make_rksnap(entries, rev + 6, 0)).unwrap();
+        let plan = plan_export(&src, &[], &mut SecretPolicy::NoTarget);
+        assert!(plan.report.import_baseline);
+        assert!(plan.report.rbac_restored.is_empty());
+        match change {
+            TrustChange::Unproven => {
+                assert_eq!(plan.report.rejects.len(), 1);
+                assert!(
+                    plan.report.rejects[0]
+                        .reason
+                        .contains("unproven extension authentication changes")
+                );
+                assert_eq!(
+                    encode_and_verify(plan, true).unwrap_err().kind(),
+                    ErrorKind::Rejected
+                );
+                return;
+            }
+            TrustChange::Published => assert_eq!(plan.report.configmaps_rewritten, [trust]),
+            TrustChange::OperatorOnly => assert!(plan.report.configmaps_rewritten.is_empty()),
+        }
+        assert!(plan.report.residue_dropped.is_empty());
+        let exp = encode_and_verify(plan, false).unwrap();
+        let back = bolt::read_etcd(&exp.bytes).unwrap();
+        assert_eq!(back.kvs.len(), 3);
+        let stored = |key: &str| {
+            &back
+                .kvs
+                .iter()
+                .find(|kv| kv.key == key.as_bytes())
+                .unwrap()
+                .value
+        };
+        assert_eq!(stored(KEY), &pb(external));
+        assert_eq!(stored("/registry/minions/node-a"), &node_raw);
+        assert_eq!(stored(trust), &pb(desired));
+    }
+
+    #[test]
+    fn reports_each_affected_csinode_once_in_json_and_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("export.rksnap");
+        let mut entries = Vec::new();
+        for (i, name) in ["node-c", "node-b", "node-a"].iter().enumerate() {
+            let mut obj = if *name == "node-b" {
+                node(Value::Null, json!([]))
+            } else {
+                node(json!([driver()]), json!([local_manager()]))
+            };
+            obj["metadata"]["name"] = json!(name);
+            obj["metadata"]["uid"] = json!(format!("uid-{name}"));
+            entries.push(kv(
+                &format!("/registry/csinodes/{name}"),
+                pb(typed(&obj)),
+                INITIAL_REVISION + 1 + i as u64,
+            ));
+        }
+        std::fs::write(&input, make_rksnap(entries, INITIAL_REVISION + 3, 0)).unwrap();
+        let run = |format: &str| {
+            let args = [
+                input.to_str().unwrap(),
+                "--fence-rev",
+                "1",
+                "--dry-run",
+                "-o",
+                format,
+            ]
+            .map(str::to_owned);
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            assert_eq!(
+                export_cli::run_export(&args, &mut out, &mut err),
+                0,
+                "{out:?} {err:?}"
+            );
+            assert!(err.is_empty());
+            String::from_utf8(out).unwrap()
+        };
+        let report: Value = serde_json::from_str(&run("json")).unwrap();
+        assert_eq!(
+            report["csinode_drivers_stripped"],
+            json!(["node-a", "node-c"])
+        );
+        assert_eq!(report["resources"]["csinodes.storage.k8s.io"], 3);
+        assert_eq!(report["skipped"], 0);
+        assert_eq!(report["residue_dropped"], json!([]));
+        let text = run("text");
+        for name in ["node-a", "node-c"] {
+            assert_eq!(
+                text.lines()
+                    .filter(|l| l.contains(name) && l.contains(LOCAL_CSI_DRIVER))
+                    .count(),
+                1
+            );
+        }
+        assert!(!text.contains("node-b"));
+    }
+
+    #[test]
+    fn malformed_ownership_cannot_silently_lose_a_csinode() {
+        for bad in [
+            "{",
+            r#"{"f:spec":{"f:drivers":[]}}"#,
+            r#"{"f:spec":{"f:drivers":{"k:{\"name\":\"local.csi.rustkube.io\"}":7}}}"#,
+            r#"{"f:spec":{},"f:spec":{"f:drivers":{}}}"#,
+            r#"{"f:spec":{"f:drivers":{"k:not-json":{}}}}"#,
+            r#"{"f:spec":{"f:drivers":{"k:{\"name\":\"other\",\"name\":\"local.csi.rustkube.io\"}":{}}}}"#,
+        ] {
+            let mut source = typed(&node(json!([driver()]), json!([local_manager()])));
+            source.metadata.managed_fields[0].fields_v1 =
+                Some(FieldsV1::new(bad.as_bytes().to_vec()));
+            let plan = plan(pb(source));
+            assert_eq!(plan.report.rejects.len(), 1, "{bad}");
+            assert!(plan.report.rejects[0].reason.contains("managedFields"));
+            assert_eq!(
+                encode_and_verify(plan, true).unwrap_err().kind(),
+                ErrorKind::Rejected
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_storage_identity_and_malformed_drivers_are_rejected() {
+        let mut bad_name = node(json!([driver()]), json!([]));
+        bad_name["metadata"]["name"] = json!("elsewhere");
+        let mut bad_uid = node(json!([driver()]), json!([]));
+        bad_uid["metadata"]["uid"] = json!("");
+        for invalid in [
+            bad_name,
+            bad_uid,
+            node(json!({}), json!([])),
+            node(json!([driver(), driver()]), json!([])),
+        ] {
+            let plan = plan(serde_json::to_vec(&invalid).unwrap());
+            assert_eq!(plan.report.rejects.len(), 1, "{invalid}");
+            assert_eq!(
+                encode_and_verify(plan, false).unwrap_err().kind(),
+                ErrorKind::Rejected
+            );
+        }
+    }
+}
+
 fn sample_crd_and_cr(r0: u64) -> (KvEntry, KvEntry) {
     let crd_json = serde_json::json!({
         "apiVersion": "apiextensions.k8s.io/v1",

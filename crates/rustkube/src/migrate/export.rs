@@ -31,7 +31,7 @@ use rk_raft_store_snapshot::{ErrorKind as SnapErrKind, SnapshotReader};
 use serde_json::Value;
 
 use super::export_bolt::{EtcdSnapshotStats, ExportKv, ExportLease, write_etcd_snapshot};
-use super::export_convert::{ConvertedLocalPv, export_ctb, export_hpa, export_pv};
+use super::export_convert::{ConvertedLocalPv, export_csi_node, export_ctb, export_hpa, export_pv};
 use super::export_manifest::{
     ExportManifest, MANIFEST_FORMAT_VERSION, corrupt_export, verify_export_bytes,
 };
@@ -195,6 +195,9 @@ pub struct ExportReport {
     /// ROLLBACK-RESIDUE-NODECONFIG: every object left out as RustKube's own
     /// residue (also in [`Self::skipped`]).
     pub residue_dropped: Vec<ResidueDrop>,
+    /// ROLLBACK-RESIDUE-CSINODE: each CSINode from which the export removed
+    /// `local.csi.rustkube.io` or its remaining field ownership, once per node.
+    pub csinode_drivers_stripped: Vec<String>,
     /// K3s `/bootstrap/...` keys copied from an optional pre-cutover snapshot.
     pub k3s_bootstrap_keys: u64,
     /// Secrets decrypted from RustKube KMS.
@@ -805,6 +808,25 @@ impl ExportPlanner<'_> {
                     return None;
                 }
             },
+            // ROLLBACK-RESIDUE-CSINODE: RustKube's built-in driver entry
+            // (registered by its agents) is removed; the object stays.
+            ResourceId::CsiNodes => match export_csi_node(&kv.value) {
+                Ok((val, meta, stripped)) => {
+                    if let Err(e) = check_meta(&meta, ns, name) {
+                        self.reject(key, e, true);
+                        return None;
+                    }
+                    if stripped {
+                        self.report.csinode_drivers_stripped.push(name.to_owned());
+                    }
+                    val
+                }
+                Err(e) => {
+                    // Skipping the whole CSINode would lose external drivers.
+                    self.reject(key, e, true);
+                    return None;
+                }
+            },
             // F-123: every other built-in, every StorageClass included, is
             // exported as stored. The built-in `local-csi` class is not left
             // out either once edited or held: bootstrap only creates it when
@@ -1072,6 +1094,7 @@ pub fn plan_export(
     p.report.rejects.sort_by(|a, b| a.key.cmp(&b.key));
     p.report.converted_ctbs.sort();
     p.report.converted_hpas.sort();
+    p.report.csinode_drivers_stripped.sort();
     p.report
         .converted_local_pvs
         .sort_by(|a, b| a.name.cmp(&b.name));

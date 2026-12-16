@@ -398,6 +398,14 @@ fn export_ok_json(
                     .finish()
             })),
         )
+        .raw(
+            "csinode_drivers_stripped",
+            &crate::json::array(
+                r.csinode_drivers_stripped
+                    .iter()
+                    .map(|n| crate::json::string(n)),
+            ),
+        )
         .num("head_rev", m.head_rev)
         .num("compacted_rev", m.compacted_rev)
         .num("snapshot_bytes", m.snapshot_bytes)
@@ -505,6 +513,12 @@ fn print_export_ok(
     )?;
     for d in &r.residue_dropped {
         writeln!(out, "  dropped {} {}: {}", d.kind, d.name, d.reason)?;
+    }
+    for n in &r.csinode_drivers_stripped {
+        writeln!(
+            out,
+            "  CSINode {n}: removed RustKube's local.csi.rustkube.io registration residue"
+        )?;
     }
     for k in &r.rbac_kept_unlabelled {
         writeln!(
