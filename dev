@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # RustKube development and local benchmarks. Use ./dev setup on a fresh host.
 #
-#   ./dev [cargo-command ...]   Forge v0.2.1 for local builds, checks and tests
+#   ./dev [cargo-command ...]   Forge v0.2.2 for local builds, checks and tests
 #   ./dev --print-dev-tool      show the builder selected for development tests
 #   ./dev release [z|mixed]     Forge native PGO multicall binary for local/VM benchmarks
 #   ./dev setup [--msrv] [--offline]
@@ -11,7 +11,7 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")" && pwd)
 cd "$root"
-forge_version=v0.2.1
+forge_version=v0.2.2
 # Rust toolchains with a bundled backend in this Forge release, preferred first.
 toolchains=(1.100.1 1.99.1)
 
@@ -120,23 +120,24 @@ elif [[ $setup == 0 ]]; then
     # Forge handles Rust benchmark harnesses as well as development builds.
     # Formatting, publishing and named profiles keep Cargo's usual behavior.
     case "$1" in
-        build|b|run|r|check|c|test|t|bench|clippy|nextest|doc|d|rustdoc|rustc|fix) ;;
+        store|doctor|du) ;;
+        build|b|run|r|check|c|test|t|bench|clippy|nextest|doc|d|rustdoc|rustc|fix)
+            for arg in "$@"; do
+                case "$arg" in
+                    --) break ;;
+                    --release|--profile|--profile=*|--cargo-profile|--cargo-profile=*)
+                        note "release and custom profiles use Cargo/LLVM. Use ./dev release for the Forge PGO binary."
+                        cargo_own "$@" ;;
+                    --offline|--frozen) export CARGO_NET_OFFLINE=true ;;
+                esac
+                # Cargo also accepts clustered short flags such as -qr and -rv.
+                if [[ $arg =~ ^-[qv]*r ]]; then
+                    note "release and custom profiles use Cargo/LLVM. Use ./dev release for the Forge PGO binary."
+                    cargo_own "$@"
+                fi
+            done ;;
         *) cargo_own "$@" ;;
     esac
-    for arg in "$@"; do
-        case "$arg" in
-            --) break ;;
-            --release|--profile|--profile=*|--cargo-profile|--cargo-profile=*)
-                note "release and custom profiles use Cargo/LLVM. Use ./dev release for the Forge PGO binary."
-                cargo_own "$@" ;;
-            --offline|--frozen) export CARGO_NET_OFFLINE=true ;;
-        esac
-        # Cargo also accepts clustered short flags such as -qr and -rv.
-        if [[ $arg =~ ^-[qv]*r ]]; then
-            note "release and custom profiles use Cargo/LLVM. Use ./dev release for the Forge PGO binary."
-            cargo_own "$@"
-        fi
-    done
 fi
 
 # Never let rustup proxies download a compiler just for probing the ABI.

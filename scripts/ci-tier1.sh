@@ -77,15 +77,20 @@ configure_fast_linker() {
     export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-fuse-ld=${ld_name}"
 }
 
+cargo_incremental_env=()
 configure_incremental_inner_loop() {
     # Ephemeral single-VM inner loops benefit more from Cargo incremental
     # compilation than a local-only sccache wrapper (which disables incremental).
+    # Scope CARGO_INCREMENTAL=1 to plain Cargo steps so Forge keeps cold-target
+    # store lookups and v0.2.2 incremental session packs active.
     local cargo_cfg="${CARGO_HOME:-${HOME:-}/.cargo}/config.toml"
     if [[ "${RUSTC_WRAPPER:-}" == *sccache* || "${CARGO_BUILD_RUSTC_WRAPPER:-}" == *sccache* ]] \
         || { [[ -r "$cargo_cfg" ]] && grep -Eq '^[^#]*rustc-wrapper[[:space:]]*=.*sccache' "$cargo_cfg" 2>/dev/null; }; then
         export RUSTC_WRAPPER=""
         export CARGO_BUILD_RUSTC_WRAPPER=""
-        export CARGO_INCREMENTAL=1
+        if [[ -z "${CARGO_INCREMENTAL+x}" ]]; then
+            cargo_incremental_env=(CARGO_INCREMENTAL=1)
+        fi
     fi
 }
 
@@ -134,14 +139,14 @@ ci_fast_args=(--locked xtask ci-fast --ledger conformance/ledger.toml)
 if [[ -n "${CI_BASE_REF:-}" ]]; then
     ci_fast_args+=(--base-ref "$CI_BASE_REF")
 fi
-run_step "xtask ci-fast (doc-lint + dep-lint + perf-lint + apigen --check + ledger-check + regen-surface --check + migration-ledger)" env CARGO_TARGET_DIR="$cargo_target_dir" cargo "${ci_fast_args[@]}"
+run_step "xtask ci-fast (doc-lint + dep-lint + perf-lint + apigen --check + ledger-check + regen-surface --check + migration-ledger)" env "${cargo_incremental_env[@]}" CARGO_TARGET_DIR="$cargo_target_dir" cargo "${ci_fast_args[@]}"
 
 if [[ -n "${CI_CONFORMANCE_REPORT:-}" ]]; then
     ratchet_args=(--locked xtask conformance-ratchet verify --ledger conformance/ledger.toml --report "$CI_CONFORMANCE_REPORT")
     if [[ "${CI_CONFORMANCE_SCOPED:-0}" == "1" ]]; then
         ratchet_args+=(--scoped)
     fi
-    run_step "conformance ratchet report verification" env CARGO_TARGET_DIR="$cargo_target_dir" cargo "${ratchet_args[@]}"
+    run_step "conformance ratchet report verification" env "${cargo_incremental_env[@]}" CARGO_TARGET_DIR="$cargo_target_dir" cargo "${ratchet_args[@]}"
 fi
 fi
 
@@ -225,7 +230,7 @@ discover_doctest_pkg_flags() {
 
 
 if want lint; then
-    run_step "clippy (--locked --workspace --all-targets -D warnings)" env CARGO_TARGET_DIR="$cargo_target_dir" cargo clippy --locked --workspace "${workspace_excludes[@]}" --all-targets -- -D warnings
+    run_step "clippy (--locked --workspace --all-targets -D warnings)" env "${cargo_incremental_env[@]}" CARGO_TARGET_DIR="$cargo_target_dir" cargo clippy --locked --workspace "${workspace_excludes[@]}" --all-targets -- -D warnings
 fi
 if [[ "$tier1_part" == test-* && "$tier1_part" != test-rest ]]; then
     # Time the build separately. Both phases still count towards the same

@@ -6,11 +6,11 @@ cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 bin=$work/bin
-home=$work/cache/rustkube/forge/v0.2.1/x86_64-unknown-linux-gnu
+home=$work/cache/rustkube/forge/v0.2.2/x86_64-unknown-linux-gnu
 plugin=librustc_codegen_forge.so
 mkdir -p "$bin" "$home/bin" "$home/backend/1.99.1"
 touch "$home/backend/$plugin" "$home/backend/1.99.1/$plugin"
-echo v0.2.1 > "$home/.rustkube-forge"
+echo v0.2.2 > "$home/.rustkube-forge"
 
 # $STATE lists "<toolchain> <binary>" lines for what is installed; $LOG records every rustup call.
 cat > "$bin/rustup" <<'EOF'
@@ -80,7 +80,7 @@ ok DEFAULT=1.92.0 ./dev setup
 logged 'rustup toolchain install 1.100.1 --profile minimal --no-self-update --component clippy,rustfmt'
 never '^rustup (default|override|set|self) '
 [[ $(tail -1 "$work/out") == 'rustc 1.100.1 (fake)' ]] || fail 'setup names the toolchain last'
-grep -Fq 'ready: Forge v0.2.1' "$work/err" || fail 'setup reports readiness'
+grep -Fq 'ready: Forge v0.2.2' "$work/err" || fail 'setup reports readiness'
 ok DEFAULT=1.92.0 ./dev check
 [[ $(cat "$work/out") == 'forge[1.100.1] check' ]] || fail 'Forge after setup'
 ok DEFAULT=1.92.0 ./dev fmt --all -- --check
@@ -130,6 +130,6 @@ never 'install|component'
 # A missing Forge download is refused offline after the toolchain is ready.
 reset "$(full 1.100.1)"
 rm "$home/.rustkube-forge"
-refuse 'Forge v0.2.1 is not cached and offline' ./dev setup --offline
+refuse 'Forge v0.2.2 is not cached and offline' ./dev setup --offline
 never 'install|component'
 echo 'Development setup passed'
