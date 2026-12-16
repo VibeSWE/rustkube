@@ -2607,15 +2607,19 @@ mod tests {
         tokio::task::spawn_blocking(f).await.expect("blocking task")
     }
 
+    // The driver drops its in-memory publication while NodeUnstageVolume
+    // still owns the volume operation. Wait until the manager has observed
+    // its completion before issuing DeleteVolume or starting another setup.
     async fn wait_until_unpublished(csi: &NodeCsi) {
         let driver = csi.driver().expect("built-in driver");
         for _ in 0..400 {
-            if driver.publications().is_empty() {
+            if driver.publications().is_empty() && csi.manager.csi_volumes_in_use().is_empty() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(driver.publications().is_empty());
+        assert!(csi.manager.csi_volumes_in_use().is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
