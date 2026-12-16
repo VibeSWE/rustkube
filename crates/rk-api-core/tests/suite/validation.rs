@@ -2,9 +2,7 @@
 //! exact upstream field path and error type, the 422 `Status` is
 //! upstream-shaped, and no input panics.
 
-#![allow(clippy::expect_used)]
-#[path = "support/fixtures.rs"]
-mod fixtures;
+use crate::fixtures;
 
 use proptest::prelude::*;
 use rk_api_core::core_v1::{
@@ -1110,7 +1108,6 @@ fn node_provider_id_and_binding_target_name() {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
 
     /// Arbitrary strings and numbers in the validated fields never panic,
     /// and every error names a field.

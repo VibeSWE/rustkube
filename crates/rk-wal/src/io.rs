@@ -66,6 +66,22 @@ pub trait BlockStore {
     /// Writes `data` at `offset` of `slot` and returns only once it is durable.
     fn write_durable(&mut self, slot: u32, offset: u64, data: &[u8]) -> Result<()>;
 
+    /// Writes `data` at `offset` of `slot` without waiting for a durability barrier
+    /// yet. Callers MUST follow staged writes to `slot` with [`Self::sync_slot`]
+    /// before treating them as durable (and before activating any newer segment).
+    ///
+    /// Default implementation falls back to [`Self::write_durable`].
+    fn write_staged(&mut self, slot: u32, offset: u64, data: &[u8]) -> Result<()> {
+        self.write_durable(slot, offset, data)
+    }
+
+    /// Flushes all prior [`Self::write_staged`] writes to `slot` to durable media.
+    ///
+    /// Default is a no-op (matching the default [`Self::write_staged`]).
+    fn sync_slot(&mut self, _slot: u32) -> Result<()> {
+        Ok(())
+    }
+
     /// One-time transition from the read-only recovery phase to the write phase.
     fn prepare_for_writes(&mut self) -> Result<()> {
         Ok(())
@@ -85,6 +101,14 @@ impl<S: BlockStore + ?Sized> BlockStore for &mut S {
 
     fn write_durable(&mut self, slot: u32, offset: u64, data: &[u8]) -> Result<()> {
         (**self).write_durable(slot, offset, data)
+    }
+
+    fn write_staged(&mut self, slot: u32, offset: u64, data: &[u8]) -> Result<()> {
+        (**self).write_staged(slot, offset, data)
+    }
+
+    fn sync_slot(&mut self, slot: u32) -> Result<()> {
+        (**self).sync_slot(slot)
     }
 
     fn prepare_for_writes(&mut self) -> Result<()> {

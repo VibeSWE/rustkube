@@ -1352,18 +1352,29 @@ impl<S: BlockStore> WalEngine<S> {
             .unwrap_or(u64::MAX)
     }
 
-    /// Writes the planned frames. Returns `(frames, activations)`.
+    /// Writes the planned frames, batching consecutive frames within the same
+    /// segment behind a single durability barrier per touched segment. Returns
+    /// `(frames, activations)`.
     fn write_batch(&mut self, payload: &[u8], count: u32) -> Result<(u32, u32)> {
         let mut rest = payload;
         let mut left = count;
         let (mut frames, mut activations) = (0u32, 0u32);
+        let mut dirty_slot: Option<u32> = None;
         while !rest.is_empty() {
             let (bytes, n) = self.split(rest, left)?;
             let (chunk, tail) = rest.split_at(bytes);
-            activations = activations.saturating_add(self.write_frame(chunk, n)?);
+            let is_last = tail.is_empty();
+            activations =
+                activations.saturating_add(self.write_frame(chunk, n, is_last, &mut dirty_slot)?);
             left -= n;
             frames = frames.saturating_add(1);
             rest = tail;
+        }
+        if let Some(slot) = dirty_slot.take() {
+            if let Err(e) = self.store.sync_slot(slot) {
+                self.poisoned = true;
+                return Err(e);
+            }
         }
         if left != 0 {
             return Err(err(
@@ -1381,9 +1392,19 @@ impl<S: BlockStore> WalEngine<S> {
             .ok_or_else(|| err(WalErrorKind::InvalidConfig, "malformed batch payload"))
     }
 
-    /// Writes one frame durably, activating the next slot first when it does not fit.
+    /// Writes one frame, activating the next slot first when it does not fit.
+    /// When `is_last && dirty_slot.is_none()`, uses [`BlockStore::write_durable`]
+    /// directly (preserving the zero-extra-syscall single-frame fast path);
+    /// otherwise stages frames on the active segment and flushes via
+    /// [`BlockStore::sync_slot`] before any segment rollover and at batch end.
     /// Returns the number of activations (0 or 1).
-    fn write_frame(&mut self, chunk: &[u8], n: u32) -> Result<u32> {
+    fn write_frame(
+        &mut self,
+        chunk: &[u8],
+        n: u32,
+        is_last: bool,
+        dirty_slot: &mut Option<u32>,
+    ) -> Result<u32> {
         let flen = frame_len_for(chunk.len())
             .ok_or_else(|| err(WalErrorKind::RecordTooLarge, "frame length overflow"))?;
         let mut activated = 0;
@@ -1394,6 +1415,14 @@ impl<S: BlockStore> WalEngine<S> {
         };
         let large = self.active && self.active_large;
         let off = if Self::must_activate(off, flen, large, self.geo.segment_len) {
+            // Flush staged frames on the prior segment before activating a newer epoch
+            // so the new segment header can never become durable ahead of prior frames.
+            if let Some(prev) = dirty_slot.take() {
+                if let Err(e) = self.store.sync_slot(prev) {
+                    self.poisoned = true;
+                    return Err(e);
+                }
+            }
             self.activate_next(needs_large_segment(flen))?;
             activated = 1;
             BLOCK_U64
@@ -1412,7 +1441,16 @@ impl<S: BlockStore> WalEngine<S> {
         )
         .ok_or_else(|| err(WalErrorKind::RecordTooLarge, "frame over the cap"))?;
         let frame = self.buf.as_slice().get(..len).unwrap_or_default();
-        if let Err(e) = self.store.write_durable(slot, off, frame) {
+        let io_res = if is_last && dirty_slot.is_none() {
+            self.store.write_durable(slot, off, frame)
+        } else {
+            let r = self.store.write_staged(slot, off, frame);
+            if r.is_ok() {
+                *dirty_slot = Some(slot);
+            }
+            r
+        };
+        if let Err(e) = io_res {
             self.poisoned = true;
             return Err(e);
         }

@@ -1802,6 +1802,7 @@ pub fn render_full_baseline(
          //! or a non-generated production file exceeds its line ceiling.\n\
          \n\
          /// `(hot crate, perf-lint rule id, max allowed WARN findings)`.\n\
+         #[rustfmt::skip]\n\
          pub const HOT_WARN_BASELINE: &[(&str, &str, usize)] = &[\n",
     );
     // `fmt::Write` on `String` is infallible.
@@ -1813,6 +1814,7 @@ pub fn render_full_baseline(
         out.push_str(
             "];\n\n\
              /// `(crate, max allowed top-level tests/*.rs binaries > 2)`.\n\
+             #[rustfmt::skip]\n\
              pub const INTEGRATION_TEST_BINARY_BASELINE: &[(&str, usize)] = &[\n",
         );
         for (krate, n) in test_binaries {
@@ -1821,6 +1823,7 @@ pub fn render_full_baseline(
         out.push_str(
             "];\n\n\
              /// `(workspace-relative src file, max allowed line ceiling > 2000)`.\n\
+             #[rustfmt::skip]\n\
              pub const SOURCE_FILE_LINE_BASELINE: &[(&str, usize)] = &[\n",
         );
         for (file, ceil) in file_ceilings {

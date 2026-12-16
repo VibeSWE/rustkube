@@ -883,6 +883,24 @@ impl DurableFile {
         }
     }
 
+    /// Writes `buf` at `offset` without issuing an immediate per-frame barrier
+    /// (for multi-frame commits flushed once by [`Self::sync_data`]). Under
+    /// [`SyncMode::DirectODsync`] the fd itself carries `O_DSYNC`, so each write
+    /// is already synchronous.
+    pub fn write_staged(&self, buf: &[u8], offset: u64) -> Result<()> {
+        self.pwrite_all(buf, offset, ReadWriteFlags::empty())
+    }
+
+    /// Flushes prior [`Self::write_staged`] writes on this segment file.
+    pub fn sync_data(&self) -> Result<()> {
+        match self.mode {
+            SyncMode::DirectODsync => Ok(()),
+            SyncMode::DirectRwfDsync | SyncMode::DirectFdatasync | SyncMode::BufferedFdatasync => {
+                retry_intr(|| rustix::fs::fdatasync(&self.fd))
+            }
+        }
+    }
+
     fn pwrite_all(&self, mut buf: &[u8], mut offset: u64, flags: ReadWriteFlags) -> Result<()> {
         self.debug_assert_aligned(buf, offset);
         while !buf.is_empty() {
@@ -1192,6 +1210,32 @@ impl BlockStore for LinuxDirectStore {
                 )
             })?
             .write_durable(data, offset)
+    }
+
+    fn write_staged(&mut self, slot: u32, offset: u64, data: &[u8]) -> Result<()> {
+        let s = Self::slot_index(slot)?;
+        self.files
+            .get(s)
+            .ok_or_else(|| {
+                err(
+                    WalErrorKind::InvalidConfig,
+                    "write before prepare_for_writes",
+                )
+            })?
+            .write_staged(data, offset)
+    }
+
+    fn sync_slot(&mut self, slot: u32) -> Result<()> {
+        let s = Self::slot_index(slot)?;
+        self.files
+            .get(s)
+            .ok_or_else(|| {
+                err(
+                    WalErrorKind::InvalidConfig,
+                    "sync before prepare_for_writes",
+                )
+            })?
+            .sync_data()
     }
 
     fn prepare_for_writes(&mut self) -> Result<()> {

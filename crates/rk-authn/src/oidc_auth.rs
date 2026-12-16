@@ -1319,9 +1319,7 @@ mod tests {
     #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
     fn oidc_authenticator_claims_boundaries_and_chain_fallback() {
         let (kp, jwk) = make_es256_key();
-        let jwks = OidcJwksDocument {
-            keys: vec![jwk],
-        };
+        let jwks = OidcJwksDocument { keys: vec![jwk] };
         let keys = jwks.to_verification_keys();
         let now = 1_750_000_000;
         let clock = FixedClock::new(now);

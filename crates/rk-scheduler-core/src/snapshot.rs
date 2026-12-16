@@ -519,11 +519,15 @@ impl ClusterSnapshot {
 
     /// Adds or replaces a bound, pre-compiled pod on `info.node_name` (and
     /// drops any nomination of the same UID: a bound pod is no longer a
-    /// nominee).
+    /// nominee). Ignores unbound pods (`info.node_name.is_empty()`) rather than
+    /// creating a phantom `""` node slot.
     pub fn add_bound_pod(&mut self, info: Arc<PodInfo>) {
         self.remove_nominated(&info.uid);
         if let Some(&old) = self.pod_index.get(info.key.as_ref()) {
             self.release_pod_slot(old);
+        }
+        if info.node_name.is_empty() {
+            return;
         }
         let node = self.ensure_node_slot(info.node_name);
         self.insert_pod_slot(info, node, false);
@@ -654,6 +658,25 @@ impl ClusterSnapshot {
         }
         self.insert_pod_slot(info, node.0, true);
         Ok(())
+    }
+
+    /// Like [`Self::assume_pod`], but verifies that `node`'s current slot
+    /// generation still matches `expected_generation` (obtained via
+    /// [`Self::node_generation`]), preventing a stale [`NodeId`] handle from
+    /// silently binding to a recycled slot.
+    pub fn assume_pod_for_generation(
+        &mut self,
+        info: Arc<PodInfo>,
+        node: NodeId,
+        expected_generation: u64,
+    ) -> Result<(), Error> {
+        if self.node_generation(node) != Some(expected_generation) {
+            return Err(err_cold(
+                ErrorKind::NodeNotFound,
+                "assume_pod_for_generation: stale or unknown node handle",
+            ));
+        }
+        self.assume_pod(info, node)
     }
 
     /// Rolls back an assumed pod (bind failure). Confirmed pods are refused.
@@ -1864,5 +1887,36 @@ mod tests {
         snap.compact_interner();
         assert!(snap.pods_by_ns.is_empty());
         snap.verify_indexes().unwrap();
+    }
+
+    #[test]
+    fn add_bound_pod_ignores_empty_node_and_assume_checks_generation() {
+        let mut snap = ClusterSnapshot::new();
+        let n1 = snap
+            .upsert_node(&NodeInput::new("node-a", 1000, 1024, 10))
+            .unwrap();
+        let gen1 = snap.node_generation(n1).unwrap();
+        let unbound = snap
+            .compile_pod(&PodInput::new("default", "unbound-p"))
+            .unwrap();
+        snap.add_bound_pod(Arc::clone(&unbound));
+        assert!(
+            snap.node_id("").is_none(),
+            "must not create phantom \"\" node"
+        );
+        assert_eq!(snap.num_pods(), 0);
+
+        // Remove and recycle slot with a new node; stale generation must be rejected.
+        assert!(snap.remove_node("node-a"));
+        let n2 = snap
+            .upsert_node(&NodeInput::new("node-b", 1000, 1024, 10))
+            .unwrap();
+        let gen2 = snap.node_generation(n2).unwrap();
+        assert_ne!(gen1, gen2);
+        assert!(
+            snap.assume_pod_for_generation(Arc::clone(&unbound), n1, gen1)
+                .is_err()
+        );
+        snap.assume_pod_for_generation(unbound, n2, gen2).unwrap();
     }
 }

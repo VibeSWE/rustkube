@@ -318,22 +318,22 @@ impl VolData {
         }
     }
 
-    /// Updates only the state (pod journals: an absent journal is left
-    /// absent), durably ([`Self::commit`]).
+    /// Updates only the state of an existing pod journal, durably ([`Self::commit`]).
     ///
     /// # Errors
-    /// I/O failures, a failed directory `fsync` included.
+    /// I/O failures (a failed directory `fsync` included) or an absent journal.
     pub fn set_state(
         dir: &Path,
         state: JournalState,
         root: &Path,
         dirs: &DurableDirs,
     ) -> Result<()> {
-        if let Some(mut d) = Self::load(dir)? {
-            let changed = d.state != state;
-            d.state = state;
-            d.commit(changed, dir, root, dirs)?;
-        }
+        let Some(mut d) = Self::load(dir)? else {
+            return Err(absent_pod_journal(dir));
+        };
+        let changed = d.state != state;
+        d.state = state;
+        d.commit(changed, dir, root, dirs)?;
         Ok(())
     }
 
@@ -716,8 +716,20 @@ impl DurableDirs {
     /// and then every ancestor of it up to and including `root`, always.
     ///
     /// # Errors
-    /// The first failed `fsync` (the next call syncs the whole chain again).
+    /// Returns [`crate::error::ErrorKind::InvalidSpec`] if `dir` is not inside
+    /// `root` (never silently no-ops), or the first failed `fsync` (the next
+    /// call syncs the whole chain again).
     pub fn sync_chain(&self, dir: &Path, root: &Path) -> Result<()> {
+        if !dir.starts_with(root) {
+            return Err(crate::error::Error::new(
+                crate::error::ErrorKind::InvalidSpec,
+                format!(
+                    "sync_chain: `{}` is outside root `{}`",
+                    dir.display(),
+                    root.display()
+                ),
+            ));
+        }
         for a in dir.ancestors().take_while(|a| a.starts_with(root)) {
             self.fsync(a)?;
         }
@@ -934,5 +946,16 @@ mod tests {
         dirs.inject_failure(empty.path(), 1);
         assert!(VolData::set_unstaging(empty.path(), &d, root, &dirs).is_err());
         assert_eq!(dirs.pending_failures(), 0);
+    }
+
+    #[test]
+    fn set_state_rejects_absent_journal_and_sync_chain_rejects_outside_root() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let dirs = DurableDirs::default();
+        assert!(
+            VolData::set_state(root.path(), JournalState::Complete, root.path(), &dirs).is_err()
+        );
+        assert!(dirs.sync_chain(outside.path(), root.path()).is_err());
     }
 }

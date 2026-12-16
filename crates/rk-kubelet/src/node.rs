@@ -1194,30 +1194,29 @@ impl NodeStatusReporter {
         let mut last_err = None;
         for attempt in 0..5 {
             let optimistic = allow_cached && attempt == 0 && self.last.is_some();
-            let (prior_rv, existing_conditions, stored_volumes) = if let Some(last) =
-                self.last.as_ref().filter(|_| optimistic)
-            {
-                (
-                    last.resource_version.clone(),
-                    last.status.conditions.clone(),
-                    last.status.volumes_in_use.clone(),
-                )
-            } else {
-                let node: NodeObj = client
-                    .get_typed(
-                        ctx,
-                        NamespaceScope::Cluster,
-                        &cfg.node_name,
-                        &GetOptions::default(),
+            let (prior_rv, existing_conditions, stored_volumes) =
+                if let Some(last) = self.last.as_ref().filter(|_| optimistic) {
+                    (
+                        last.resource_version.clone(),
+                        last.status.conditions.clone(),
+                        last.status.volumes_in_use.clone(),
                     )
-                    .await
-                    .map_err(|e| Error::api("get node", e))?;
-                (
-                    node.0.metadata.resource_version,
-                    node.0.status.conditions,
-                    node.0.status.volumes_in_use,
-                )
-            };
+                } else {
+                    let node: NodeObj = client
+                        .get_typed(
+                            ctx,
+                            NamespaceScope::Cluster,
+                            &cfg.node_name,
+                            &GetOptions::default(),
+                        )
+                        .await
+                        .map_err(|e| Error::api("get node", e))?;
+                    (
+                        node.0.metadata.resource_version,
+                        node.0.status.conditions,
+                        node.0.status.volumes_in_use,
+                    )
+                };
             let in_use = merge_volumes_in_use(volumes_in_use, &stored_volumes, &retain);
             let inputs = LocalNodeInputs::capture(
                 cfg,

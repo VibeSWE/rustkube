@@ -2692,11 +2692,7 @@ fn cli_export_adopted_pv_as_its_recorded_original() {
         .iter()
         .find(|k| k.key == b"/registry/persistentvolumes/pvc-o")
         .unwrap();
-    assert_eq!(
-        kv.value,
-        pb(original),
-        "the recorded original, verbatim"
-    );
+    assert_eq!(kv.value, pb(original), "the recorded original, verbatim");
     let back = PersistentVolume::decode_from_storage(&kv.value, &storage_opts()).unwrap();
     let hp = back.spec.persistent_volume_source.host_path.unwrap();
     assert_eq!(hp.type_.as_deref(), Some("Directory"));
@@ -2756,12 +2752,7 @@ fn cli_export_refuses_a_recreated_or_changed_adopted_pv() {
             vec![reclaimed_record],
             "spec.persistentVolumeReclaimPolicy",
         ),
-        (
-            "no-record",
-            original,
-            Vec::new(),
-            "has no adoption record",
-        ),
+        ("no-record", original, Vec::new(), "has no adoption record"),
     ];
     for (tag, live, records, why) in cases {
         for (i, extra) in [&["-o", "json"][..], &["--skip-rejects", "-o", "json"][..]]

@@ -896,12 +896,87 @@ pub static GROUPS: [(&str, &str); 18] = [
     ("", "v1"),
 ];
 
-/// Looks up `group/version/resource`.
+/// Looks up `group/version/resource` in O(1) via static dispatch.
 #[must_use]
 pub fn lookup(group: &str, version: &str, resource: &str) -> Option<&'static ResourceDef> {
-    ALL.iter()
-        .copied()
-        .find(|d| d.resource == resource && d.group == group && d.version == version)
+    match (group, version, resource) {
+        ("", "v1", "pods") => Some(&PODS),
+        ("", "v1", "services") => Some(&SERVICES),
+        ("", "v1", "endpoints") => Some(&ENDPOINTS),
+        ("", "v1", "configmaps") => Some(&CONFIGMAPS),
+        ("", "v1", "secrets") => Some(&SECRETS),
+        ("", "v1", "serviceaccounts") => Some(&SERVICEACCOUNTS),
+        ("", "v1", "namespaces") => Some(&NAMESPACES),
+        ("", "v1", "nodes") => Some(&NODES),
+        ("", "v1", "persistentvolumes") => Some(&PERSISTENTVOLUMES),
+        ("", "v1", "persistentvolumeclaims") => Some(&PERSISTENTVOLUMECLAIMS),
+        ("", "v1", "events") => Some(&EVENTS),
+        ("", "v1", "limitranges") => Some(&LIMITRANGES),
+        ("", "v1", "resourcequotas") => Some(&RESOURCEQUOTAS),
+        ("", "v1", "replicationcontrollers") => Some(&REPLICATIONCONTROLLERS),
+        ("", "v1", "podtemplates") => Some(&PODTEMPLATES),
+        ("apps", "v1", "deployments") => Some(&DEPLOYMENTS),
+        ("apps", "v1", "replicasets") => Some(&REPLICASETS),
+        ("apps", "v1", "daemonsets") => Some(&DAEMONSETS),
+        ("apps", "v1", "statefulsets") => Some(&STATEFULSETS),
+        ("apps", "v1", "controllerrevisions") => Some(&CONTROLLERREVISIONS),
+        ("coordination.k8s.io", "v1", "leases") => Some(&LEASES),
+        ("discovery.k8s.io", "v1", "endpointslices") => Some(&ENDPOINTSLICES),
+        ("events.k8s.io", "v1", "events") => Some(&EVENTS_V1),
+        ("rbac.authorization.k8s.io", "v1", "roles") => Some(&ROLES),
+        ("rbac.authorization.k8s.io", "v1", "rolebindings") => Some(&ROLEBINDINGS),
+        ("rbac.authorization.k8s.io", "v1", "clusterroles") => Some(&CLUSTERROLES),
+        ("rbac.authorization.k8s.io", "v1", "clusterrolebindings") => Some(&CLUSTERROLEBINDINGS),
+        ("networking.k8s.io", "v1", "ingresses") => Some(&INGRESSES),
+        ("networking.k8s.io", "v1", "networkpolicies") => Some(&NETWORKPOLICIES),
+        ("networking.k8s.io", "v1", "ingressclasses") => Some(&INGRESSCLASSES),
+        ("networking.k8s.io", "v1", "ipaddresses") => Some(&IPADDRESSES),
+        ("networking.k8s.io", "v1", "servicecidrs") => Some(&SERVICECIDRS),
+        ("policy", "v1", "poddisruptionbudgets") => Some(&PODDISRUPTIONBUDGETS),
+        ("autoscaling", "v1", "horizontalpodautoscalers") => Some(&HORIZONTALPODAUTOSCALERS),
+        ("scheduling.k8s.io", "v1", "priorityclasses") => Some(&PRIORITYCLASSES),
+        ("certificates.k8s.io", "v1", "certificatesigningrequests") => {
+            Some(&CERTIFICATESIGNINGREQUESTS)
+        }
+        ("certificates.k8s.io", "v1", "clustertrustbundles") => Some(&CLUSTERTRUSTBUNDLES),
+        ("certificates.k8s.io", "v1", "podcertificaterequests") => Some(&PODCERTIFICATEREQUESTS),
+        ("batch", "v1", "jobs") => Some(&JOBS),
+        ("storage.k8s.io", "v1", "storageclasses") => Some(&STORAGECLASSES),
+        ("storage.k8s.io", "v1", "csidrivers") => Some(&CSIDRIVERS),
+        ("storage.k8s.io", "v1", "csinodes") => Some(&CSINODES),
+        ("storage.k8s.io", "v1", "csistoragecapacities") => Some(&CSISTORAGECAPACITIES),
+        ("storage.k8s.io", "v1", "volumeattachments") => Some(&VOLUMEATTACHMENTS),
+        ("storage.k8s.io", "v1", "volumeattributesclasses") => Some(&VOLUMEATTRIBUTESCLASSES),
+        ("node.k8s.io", "v1", "runtimeclasses") => Some(&RUNTIMECLASSES),
+        ("admissionregistration.k8s.io", "v1", "mutatingadmissionpolicies") => {
+            Some(&MUTATINGADMISSIONPOLICIES)
+        }
+        ("admissionregistration.k8s.io", "v1", "mutatingadmissionpolicybindings") => {
+            Some(&MUTATINGADMISSIONPOLICYBINDINGS)
+        }
+        ("admissionregistration.k8s.io", "v1", "mutatingwebhookconfigurations") => {
+            Some(&MUTATINGWEBHOOKCONFIGURATIONS)
+        }
+        ("admissionregistration.k8s.io", "v1", "validatingadmissionpolicies") => {
+            Some(&VALIDATINGADMISSIONPOLICIES)
+        }
+        ("admissionregistration.k8s.io", "v1", "validatingadmissionpolicybindings") => {
+            Some(&VALIDATINGADMISSIONPOLICYBINDINGS)
+        }
+        ("admissionregistration.k8s.io", "v1", "validatingwebhookconfigurations") => {
+            Some(&VALIDATINGWEBHOOKCONFIGURATIONS)
+        }
+        ("flowcontrol.apiserver.k8s.io", "v1", "flowschemas") => Some(&FLOWSCHEMAS),
+        ("flowcontrol.apiserver.k8s.io", "v1", "prioritylevelconfigurations") => {
+            Some(&PRIORITYLEVELCONFIGURATIONS)
+        }
+        ("batch", "v1", "cronjobs") => Some(&CRONJOBS),
+        ("autoscaling", "v2", "horizontalpodautoscalers") => Some(&HORIZONTALPODAUTOSCALERS_V2),
+        ("storagemigration.k8s.io", "v1", "storageversionmigrations") => {
+            Some(&STORAGEVERSIONMIGRATIONS)
+        }
+        _ => None,
+    }
 }
 
 /// [`lookup`] plus the opt-in [`CUSTOMRESOURCEDEFINITIONS`] when `crds`.
@@ -1484,5 +1559,20 @@ mod tests {
                 d.resource
             );
         }
+    }
+
+    #[test]
+    fn lookup_matches_every_entry_in_all() {
+        for &d in &ALL {
+            let found = lookup(d.group, d.version, d.resource);
+            assert!(
+                found.is_some_and(|f| core::ptr::eq(f, d)),
+                "lookup({:?}, {:?}, {:?}) did not return ALL entry",
+                d.group,
+                d.version,
+                d.resource
+            );
+        }
+        assert!(lookup("nonexistent.io", "v1", "widgets").is_none());
     }
 }

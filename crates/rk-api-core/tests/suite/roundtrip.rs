@@ -1,11 +1,8 @@
 //! JSON + protobuf round trips of core kinds through the descriptor tables
 //! (`support/wire.rs`), plus exact Go-JSON shape checks.
 
-#![allow(clippy::expect_used)]
-#[path = "support/fixtures.rs"]
-mod fixtures;
-#[path = "support/wire.rs"]
-mod wire;
+use crate::fixtures;
+use crate::wire;
 
 use std::fmt::Debug;
 
@@ -105,7 +102,6 @@ fn service_json_keeps_go_struct_fields() {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(64))]
 
     /// Arbitrary metadata strings (escapes, unicode) survive both encodings.
     #[test]

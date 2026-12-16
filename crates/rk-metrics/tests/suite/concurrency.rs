@@ -2,10 +2,6 @@
 //! (`_bucket` prefix sums non-decreasing and `le="+Inf" == _count`) during concurrent
 //! writes and scrapes, plus exact totals and duplicate-free concurrent registration.
 
-#![allow(clippy::expect_used)]
-#![forbid(unsafe_code)]
-#![allow(clippy::too_many_lines)]
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;

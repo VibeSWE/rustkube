@@ -6,6 +6,7 @@
 //! or a non-generated production file exceeds its line ceiling.
 
 /// `(hot crate, perf-lint rule id, max allowed WARN findings)`.
+#[rustfmt::skip]
 pub const HOT_WARN_BASELINE: &[(&str, &str, usize)] = &[
     ("rk-authz-eval", "missing-size-assert", 10),
     ("rk-cel", "large-generic-fn", 1),
@@ -28,7 +29,6 @@ pub const HOT_WARN_BASELINE: &[(&str, &str, usize)] = &[
     ("rk-meta-soa", "self-field-aliasing-loop", 1),
     ("rk-metrics", "alloc-under-lock", 2),
     ("rk-metrics", "inline-misuse", 1),
-    ("rk-metrics", "integration-test-binary-budget", 1),
     ("rk-metrics", "large-generic-fn", 7),
     ("rk-metrics", "missing-size-assert", 29),
     ("rk-metrics", "source-file-line-budget", 1),
@@ -66,13 +66,13 @@ pub const HOT_WARN_BASELINE: &[(&str, &str, usize)] = &[
 ];
 
 /// `(crate, max allowed top-level tests/*.rs binaries > 2)`.
+#[rustfmt::skip]
 pub const INTEGRATION_TEST_BINARY_BASELINE: &[(&str, usize)] = &[
-    ("rk-api-core", 3),
-    ("rk-metrics", 4),
     ("rustkube-rt", 3),
 ];
 
 /// `(workspace-relative src file, max allowed line ceiling > 2000)`.
+#[rustfmt::skip]
 pub const SOURCE_FILE_LINE_BASELINE: &[(&str, usize)] = &[
     ("crates/rk-admission/src/policy/jsonpatch.rs", 2800),
     ("crates/rk-apf/src/fqsr.rs", 3200),
@@ -186,7 +186,7 @@ pub const SOURCE_FILE_LINE_BASELINE: &[(&str, usize)] = &[
     ("crates/rustkube-server-podnet/src/forward_accept.rs", 3400),
     ("crates/rustkube-server-single/src/apiserver_leases.rs", 3200),
     ("crates/rustkube-server-single/src/audit.rs", 3000),
-    ("crates/rustkube-server-single/src/authz.rs", 6400),
+    ("crates/rustkube-server-single/src/authz.rs", 6600),
     ("crates/rustkube-server-single/src/bootstrap.rs", 5400),
     ("crates/rustkube-server-single/src/cli.rs", 4600),
     ("crates/rustkube-server-single/src/config.rs", 2600),
