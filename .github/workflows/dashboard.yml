@@ -27,6 +27,7 @@ on:
       - Fuzz
       - Load test
       - Coverage
+      - Benchmark (Cargo vs Forge)
     types: [completed]
   schedule:
     - cron: "*/30 * * * *"
@@ -64,6 +65,11 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 tools/dashboard/collect.py --repo "$GITHUB_REPOSITORY" --out dashboard/data.json
+
+      - name: Publish latest Cargo vs Forge benchmark report
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 tools/dashboard/fetch_bench_report.py --repo "$GITHUB_REPOSITORY" --out-dir dashboard/bench
 
       - name: Render docs
         run: python3 tools/dashboard/render_docs.py --root dashboard/docs

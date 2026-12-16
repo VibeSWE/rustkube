@@ -387,6 +387,7 @@ fi # want lint
 
 if want harness; then
 run_step "operator docs and links" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest tools/dashboard/test_render_docs.py
+run_step "dashboard collector and bench publisher tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest tools/dashboard/test_collect.py tools/dashboard/test_fetch_bench_report.py
 run_step "snapshot recovery syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/quickstart-gate/recovery.py
 run_step "isolated CI phase and budget tests" bash scripts/test-ci-tier1.sh
 run_step "load-test unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -s tools/load-test -p test_load_test.py
