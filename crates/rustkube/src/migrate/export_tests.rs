@@ -1204,6 +1204,259 @@ fn exports_user_api_services_and_skips_only_automanaged_local_ones() {
     assert_eq!(get("v1.local.example.com").metadata.uid, "uid-local-user");
 }
 
+/// K3s cutover round-trip fields: `v1beta1.metrics.k8s.io` (`insecureSkipTLSVerify: true`,
+/// no `caBundle`) and KEDA `v1beta1.external.metrics.k8s.io` (`caBundle`, custom port 6443,
+/// Helm labels/annotations, priorities) export verbatim while local automanaged registrations
+/// (`v1.`, `v1.apps`, `v1.keda.sh`) are skipped.
+#[test]
+fn exports_k3s_metrics_and_keda_external_apiservices_with_all_fields() {
+    let r0 = INITIAL_REVISION;
+    let p = "/registry/apiregistration.k8s.io/apiservices/";
+    let metrics = serde_json::to_vec(&serde_json::json!({
+        "apiVersion": "apiregistration.k8s.io/v1",
+        "kind": "APIService",
+        "metadata": {
+            "name": "v1beta1.metrics.k8s.io",
+            "uid": "uid-k3s-metrics",
+            "labels": { "k8s-app": "metrics-server" },
+            "annotations": { "meta.helm.sh/release-name": "k3s-metrics-server" }
+        },
+        "spec": {
+            "group": "metrics.k8s.io",
+            "version": "v1beta1",
+            "service": { "namespace": "kube-system", "name": "metrics-server", "port": 443 },
+            "insecureSkipTLSVerify": true,
+            "groupPriorityMinimum": 100,
+            "versionPriority": 100
+        }
+    }))
+    .unwrap();
+    let keda = serde_json::to_vec(&serde_json::json!({
+        "apiVersion": "apiregistration.k8s.io/v1",
+        "kind": "APIService",
+        "metadata": {
+            "name": "v1beta1.external.metrics.k8s.io",
+            "uid": "uid-keda-ext",
+            "labels": {
+                "app.kubernetes.io/managed-by": "Helm",
+                "app.kubernetes.io/name": "v1beta1.external.metrics.k8s.io"
+            },
+            "annotations": { "meta.helm.sh/release-namespace": "keda" }
+        },
+        "spec": {
+            "group": "external.metrics.k8s.io",
+            "version": "v1beta1",
+            "service": {
+                "namespace": "keda",
+                "name": "keda-operator-metrics-apiserver",
+                "port": 6443
+            },
+            "caBundle": "S0VEQS1DQS1CVU5ETEU=",
+            "insecureSkipTLSVerify": false,
+            "groupPriorityMinimum": 100,
+            "versionPriority": 100
+        }
+    }))
+    .unwrap();
+    let entries = vec![
+        kv(
+            &format!("{p}v1."),
+            api_service_json("v1.", "uid-core", Some("onstart"), false),
+            r0 + 1,
+        ),
+        kv(
+            &format!("{p}v1.apps"),
+            api_service_json("v1.apps", "uid-apps", Some("onstart"), false),
+            r0 + 2,
+        ),
+        kv(
+            &format!("{p}v1.keda.sh"),
+            api_service_json("v1.keda.sh", "uid-keda-crd", Some("true"), false),
+            r0 + 3,
+        ),
+        kv(&format!("{p}v1beta1.metrics.k8s.io"), metrics, r0 + 4),
+        kv(&format!("{p}v1beta1.external.metrics.k8s.io"), keda, r0 + 5),
+    ];
+    let src = read_rksnap_bytes(&make_rksnap(entries, r0 + 5, 0)).unwrap();
+    let plan = plan_export(&src, &[], &mut SecretPolicy::NoTarget);
+    assert!(plan.report.rejects.is_empty(), "{:?}", plan.report.rejects);
+    assert_eq!(
+        plan.report
+            .resources
+            .get("apiservices.apiregistration.k8s.io")
+            .copied(),
+        Some(2)
+    );
+    let skipped: Vec<&str> = plan.report.skipped.iter().map(|i| i.key.as_str()).collect();
+    assert_eq!(
+        skipped,
+        vec![
+            "/registry/apiregistration.k8s.io/apiservices/v1.",
+            "/registry/apiregistration.k8s.io/apiservices/v1.apps",
+            "/registry/apiregistration.k8s.io/apiservices/v1.keda.sh",
+        ]
+    );
+    let exported = encode_and_verify(plan, false).unwrap();
+    let back = bolt::read_etcd(&exported.bytes).unwrap();
+    assert_eq!(back.kvs.len(), 2);
+    let get = |name: &str| {
+        let k = format!("{p}{name}");
+        let e = back.kvs.iter().find(|e| e.key == k.as_bytes()).unwrap();
+        (
+            e.mod_rev,
+            APIService::decode_from_storage(&e.value, &storage_opts()).unwrap(),
+        )
+    };
+    let (m_rev, m) = get("v1beta1.metrics.k8s.io");
+    assert_eq!(m_rev, r0 + 4);
+    assert_eq!(m.metadata.uid, "uid-k3s-metrics");
+    assert_eq!(
+        m.metadata
+            .labels
+            .as_ref()
+            .and_then(|l| l.get("k8s-app"))
+            .map(String::as_str),
+        Some("metrics-server")
+    );
+    assert_eq!(
+        m.metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get("meta.helm.sh/release-name"))
+            .map(String::as_str),
+        Some("k3s-metrics-server")
+    );
+    let m_svc = m.spec.service.as_ref().unwrap();
+    assert_eq!(
+        (m_svc.namespace.as_str(), m_svc.name.as_str(), m_svc.port),
+        ("kube-system", "metrics-server", Some(443))
+    );
+    assert!(m.spec.insecure_skip_tls_verify);
+    assert!(m.spec.ca_bundle.as_deref().unwrap_or_default().is_empty());
+    assert_eq!(
+        (m.spec.group_priority_minimum, m.spec.version_priority),
+        (100, 100)
+    );
+
+    let (k_rev, k) = get("v1beta1.external.metrics.k8s.io");
+    assert_eq!(k_rev, r0 + 5);
+    assert_eq!(k.metadata.uid, "uid-keda-ext");
+    assert_eq!(
+        k.metadata
+            .labels
+            .as_ref()
+            .and_then(|l| l.get("app.kubernetes.io/managed-by"))
+            .map(String::as_str),
+        Some("Helm")
+    );
+    assert_eq!(
+        k.metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get("meta.helm.sh/release-namespace"))
+            .map(String::as_str),
+        Some("keda")
+    );
+    let k_svc = k.spec.service.as_ref().unwrap();
+    assert_eq!(
+        (k_svc.namespace.as_str(), k_svc.name.as_str(), k_svc.port),
+        ("keda", "keda-operator-metrics-apiserver", Some(6443))
+    );
+    assert!(!k.spec.insecure_skip_tls_verify);
+    assert_eq!(k.spec.ca_bundle.as_deref(), Some(&b"KEDA-CA-BUNDLE"[..]));
+    assert_eq!(
+        (k.spec.group_priority_minimum, k.spec.version_priority),
+        (100, 100)
+    );
+}
+
+/// Fail-closed symmetry with import (RC16FA-06): malformed, non-UTF-8, undecodable,
+/// metadata-mismatched, and invalid-registration `apiregistration.k8s.io` keys are
+/// mandatory export rejects — never skipped, and never bypassed by `--skip-rejects`.
+#[test]
+fn export_apiservice_malformed_and_corrupt_records_are_mandatory_rejects() {
+    let r0 = INITIAL_REVISION;
+    let p = "/registry/apiregistration.k8s.io/apiservices/";
+    let mut bad_utf8 = format!("{p}bad").into_bytes();
+    bad_utf8.push(0xff);
+    let missing_uid = serde_json::to_vec(&serde_json::json!({
+        "apiVersion": "apiregistration.k8s.io/v1",
+        "kind": "APIService",
+        "metadata": { "name": "v1beta1.metrics.k8s.io" },
+        "spec": {
+            "group": "metrics.k8s.io",
+            "version": "v1beta1",
+            "service": { "namespace": "kube-system", "name": "metrics-server", "port": 443 },
+            "groupPriorityMinimum": 100,
+            "versionPriority": 100
+        }
+    }))
+    .unwrap();
+    let cases: Vec<(&str, Vec<u8>, Vec<u8>)> = vec![
+        ("non-utf8", bad_utf8, b"{}".to_vec()),
+        (
+            "other-in-group",
+            b"/registry/apiregistration.k8s.io/other".to_vec(),
+            b"{}".to_vec(),
+        ),
+        ("empty-name", p.as_bytes().to_vec(), b"{}".to_vec()),
+        (
+            "nested-name",
+            format!("{p}a/b").into_bytes(),
+            api_service_json("v1beta1.metrics.k8s.io", "uid-1", None, true),
+        ),
+        (
+            "undecodable",
+            format!("{p}v1beta1.metrics.k8s.io").into_bytes(),
+            b"not an object".to_vec(),
+        ),
+        (
+            "name-mismatch",
+            format!("{p}v1.apps").into_bytes(),
+            api_service_json("v1.batch", "uid-2", Some("onstart"), false),
+        ),
+        (
+            "missing-uid",
+            format!("{p}v1beta1.metrics.k8s.io").into_bytes(),
+            missing_uid,
+        ),
+        (
+            "invalid-registration",
+            format!("{p}v1.apps%2Fextra").into_bytes(),
+            api_service_json("v1.apps%2Fextra", "uid-3", Some("onstart"), false),
+        ),
+    ];
+    for (label, key, value) in cases {
+        let entry = KvEntry {
+            key: Bytes::from(key),
+            value: Bytes::from(value),
+            create_rev: Revision(r0 + 1),
+            mod_rev: Revision(r0 + 1),
+            version: 1,
+        };
+        let src = read_rksnap_bytes(&make_rksnap(vec![entry], r0 + 1, 0)).unwrap();
+        let plan = plan_export(&src, &[], &mut SecretPolicy::NoTarget);
+        assert!(
+            plan.report.skipped.is_empty(),
+            "{label}: must not skip: {:?}",
+            plan.report.skipped
+        );
+        assert_eq!(
+            plan.report.rejects.len(),
+            1,
+            "{label}: expected 1 reject: {:?}",
+            plan.report.rejects
+        );
+        assert!(
+            plan.report.rejects[0].mandatory,
+            "{label}: reject must be mandatory: {:?}",
+            plan.report.rejects[0]
+        );
+        let err = encode_and_verify(plan, true).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Rejected, "{label}: {err}");
+    }
+}
+
 /// F-047 (Astra rc1 #7): a TTL-bound key that is not an Event (or an Event
 /// with a zero TTL) stays fail-closed as a mandatory reject.
 #[test]

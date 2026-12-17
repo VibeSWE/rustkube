@@ -4685,6 +4685,808 @@ async fn remote_api_service_survives_import_and_is_served() {
     Box::pin(server.shutdown()).await.unwrap();
 }
 
+/// Live K3s cutover E2E + round-trip for external `APIService` objects
+/// (`v1beta1.metrics.k8s.io` -> `kube-system/metrics-server` with
+/// `insecureSkipTLSVerify: true`, and KEDA's `v1beta1.external.metrics.k8s.io`
+/// -> `keda/keda-operator-metrics-apiserver:6443` with `caBundle`), alongside
+/// automanaged local registrations (`v1.`, `v1.apps`, `v1.batch`).
+///
+/// Proves:
+/// 1. `import-snapshot` imports both external `APIService`s with zero rejects
+///    and skips the automanaged local ones.
+/// 2. After `SingleNodeServer` starts with both aggregation and built-in
+///    `rk-metrics-api` enabled, both imported external `APIService`s stay
+///    intact (built-in `rk-metrics-api` yields to the imported external
+///    `v1beta1.metrics.k8s.io`), become `Available=True/Passed`, appear in
+///    `/apis` discovery, and proxy live HTTPS requests to their respective
+///    extension backends.
+/// 3. `ctl snapshot save` -> `export-snapshot` -> `verify-export` faithfully
+///    round-trips both external `APIService`s (UID, labels, annotations,
+///    `spec.service` namespace/name/port, `caBundle`, `insecureSkipTLSVerify`,
+///    and priority fields) while skipping all automanaged local ones.
+/// 4. Deleting the external `v1beta1.metrics.k8s.io` cleanly restores built-in
+///    `rk-metrics-api` (`Available=True/Local`) while KEDA's
+///    `v1beta1.external.metrics.k8s.io` continues serving unaffected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_metrics_and_keda_apiservices_import_serve_and_roundtrip_export() {
+    use std::net::SocketAddr;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use rk_apiserver::kind::types::APIService;
+    use rk_authn::{CaBootstrapConfig, ClusterCa, LeafCertSpec, SystemClock};
+    use rk_client_api::{DeleteOptions, GroupVersionResource, ObjectRef, RequestContext, RkClient};
+    use rk_client_remote::{RemoteClient, RemoteClientConfig, WirePreference};
+    use rk_wire::{DecodeOptions, FieldValidation};
+    use rustkube::migrate::bolt;
+    use rustkube_server_single::{ServerConfig, SingleNodeServer};
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::SAVE_FLAGS;
+
+    fn b64(data: &[u8]) -> String {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+        for c in data.chunks(3) {
+            let b = [
+                c.first().copied().unwrap_or(0),
+                c.get(1).copied().unwrap_or(0),
+                c.get(2).copied().unwrap_or(0),
+            ];
+            let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+            for (i, shift) in [18u32, 12, 6, 0].into_iter().enumerate() {
+                if i <= c.len() {
+                    out.push(char::from(T[((n >> shift) & 63) as usize]));
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+
+    struct MockExt {
+        addr: SocketAddr,
+        ca_pem: String,
+        seen: Arc<Mutex<Vec<(String, String)>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+    impl Drop for MockExt {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn start_ext(svc_ns: &str, svc_name: &str, reply: fn(&str) -> (u16, String)) -> MockExt {
+        let ca = ClusterCa::generate(
+            &CaBootstrapConfig {
+                common_name: format!("{svc_name}-ca"),
+                organization: None,
+                ..CaBootstrapConfig::default()
+            },
+            &SystemClock,
+        )
+        .unwrap();
+        let leaf = ca
+            .sign_leaf(
+                &LeafCertSpec::server(
+                    svc_name,
+                    vec![format!("{svc_name}.{svc_ns}.svc")],
+                    Vec::new(),
+                ),
+                &SystemClock,
+            )
+            .unwrap();
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(leaf.cert_der.clone())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.key_pkcs8_der.to_vec())),
+            )
+            .unwrap();
+        tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_cfg));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                let log = Arc::clone(&log);
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let mut buf = Vec::with_capacity(2048);
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        let Ok(n) = tls.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 16384 {
+                            break;
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .split('?')
+                        .next()
+                        .unwrap_or("/")
+                        .to_owned();
+                    let user = req
+                        .lines()
+                        .skip(1)
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("x-remote-user")
+                                .then(|| v.trim().to_owned())
+                        })
+                        .unwrap_or_default();
+                    log.lock().unwrap().push((user, path.clone()));
+                    let (code, body) = reply(&path);
+                    let reason = if code == 200 { "OK" } else { "Not Found" };
+                    let resp = format!(
+                        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    if tls.write_all(resp.as_bytes()).await.is_ok() {
+                        let _closed = tls.shutdown().await;
+                    }
+                });
+            }
+        });
+        MockExt {
+            addr,
+            ca_pem: ca.cert_pem().to_owned(),
+            seen,
+            task,
+        }
+    }
+
+    fn metrics_reply(path: &str) -> (u16, String) {
+        match path {
+            "/apis/metrics.k8s.io/v1beta1" => (
+                200,
+                json!({
+                    "kind": "APIResourceList",
+                    "apiVersion": "v1",
+                    "groupVersion": "metrics.k8s.io/v1beta1",
+                    "resources": [
+                        {"name": "nodes", "singularName": "", "namespaced": false, "kind": "NodeMetrics", "verbs": ["get", "list"]},
+                        {"name": "pods", "singularName": "", "namespaced": true, "kind": "PodMetrics", "verbs": ["get", "list"]}
+                    ]
+                })
+                .to_string(),
+            ),
+            "/apis/metrics.k8s.io/v1beta1/nodes" => (
+                200,
+                json!({
+                    "kind": "NodeMetricsList",
+                    "apiVersion": "metrics.k8s.io/v1beta1",
+                    "metadata": {},
+                    "items": [{
+                        "metadata": {"name": "imported-ext-metrics-node"},
+                        "timestamp": "2026-01-02T03:04:05Z",
+                        "window": "15s",
+                        "usage": {"cpu": "250m", "memory": "128Mi"}
+                    }]
+                })
+                .to_string(),
+            ),
+            _ => (404, "{}".to_owned()),
+        }
+    }
+
+    fn keda_reply(path: &str) -> (u16, String) {
+        match path {
+            "/apis/external.metrics.k8s.io/v1beta1" => (
+                200,
+                json!({
+                    "kind": "APIResourceList",
+                    "apiVersion": "v1",
+                    "groupVersion": "external.metrics.k8s.io/v1beta1",
+                    "resources": [
+                        {"name": "externalmetrics", "singularName": "", "namespaced": true, "kind": "ExternalMetricValueList", "verbs": ["get", "list"]}
+                    ]
+                })
+                .to_string(),
+            ),
+            "/apis/external.metrics.k8s.io/v1beta1/namespaces/default/queue_depth" => (
+                200,
+                json!({
+                    "kind": "ExternalMetricValueList",
+                    "apiVersion": "external.metrics.k8s.io/v1beta1",
+                    "metadata": {},
+                    "items": [{
+                        "metricName": "queue_depth",
+                        "metricLabels": {"queue": "jobs"},
+                        "timestamp": "2026-01-02T03:04:05Z",
+                        "value": "42"
+                    }]
+                })
+                .to_string(),
+            ),
+            _ => (404, "{}".to_owned()),
+        }
+    }
+
+    let metrics_ext = start_ext("kube-system", "metrics-server", metrics_reply).await;
+    let keda_ext = start_ext("keda", "keda-operator-metrics-apiserver", keda_reply).await;
+    let keda_ca_b64 = b64(keda_ext.ca_pem.as_bytes());
+
+    const P: &str = "/registry/apiregistration.k8s.io/apiservices/";
+    const METRICS_UID: &str = "73000000-0000-4000-8000-000000000001";
+    const KEDA_UID: &str = "73000000-0000-4000-8000-000000000002";
+
+    let ns_json = |name: &str, uid: &str| {
+        serde_json::to_vec(&json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {"name": name, "uid": uid, "creationTimestamp": "2026-01-02T03:04:05Z"}
+        }))
+        .unwrap()
+    };
+    let svc_json = |ns: &str, name: &str, uid: &str, ip: &str, port: i32| {
+        serde_json::to_vec(&json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {"name": name, "namespace": ns, "uid": uid, "creationTimestamp": "2026-01-02T03:04:05Z"},
+            "spec": {"clusterIP": ip, "ports": [{"name": "https", "port": port, "targetPort": port}]}
+        }))
+        .unwrap()
+    };
+    let local_as = |name: &str, group: &str, version: &str, uid: &str| {
+        serde_json::to_vec(&json!({
+            "apiVersion": "apiregistration.k8s.io/v1",
+            "kind": "APIService",
+            "metadata": {
+                "name": name,
+                "uid": uid,
+                "labels": {"kube-aggregator.kubernetes.io/automanaged": "onstart"}
+            },
+            "spec": {
+                "group": group,
+                "version": version,
+                "groupPriorityMinimum": 17800,
+                "versionPriority": 15
+            }
+        }))
+        .unwrap()
+    };
+    let metrics_as = serde_json::to_vec(&json!({
+        "apiVersion": "apiregistration.k8s.io/v1",
+        "kind": "APIService",
+        "metadata": {
+            "name": "v1beta1.metrics.k8s.io",
+            "uid": METRICS_UID,
+            "creationTimestamp": "2026-01-02T03:04:05Z",
+            "labels": {"k8s-app": "metrics-server"},
+            "annotations": {"meta.helm.sh/release-name": "k3s-metrics-server"}
+        },
+        "spec": {
+            "group": "metrics.k8s.io",
+            "version": "v1beta1",
+            "service": {"namespace": "kube-system", "name": "metrics-server", "port": 443},
+            "insecureSkipTLSVerify": true,
+            "groupPriorityMinimum": 100,
+            "versionPriority": 100
+        },
+        "status": {
+            "conditions": [{
+                "type": "Available",
+                "status": "True",
+                "lastTransitionTime": "2026-01-02T03:04:05Z",
+                "reason": "Passed",
+                "message": "all checks passed"
+            }]
+        }
+    }))
+    .unwrap();
+    let keda_as = serde_json::to_vec(&json!({
+        "apiVersion": "apiregistration.k8s.io/v1",
+        "kind": "APIService",
+        "metadata": {
+            "name": "v1beta1.external.metrics.k8s.io",
+            "uid": KEDA_UID,
+            "creationTimestamp": "2026-01-02T03:04:05Z",
+            "labels": {
+                "app.kubernetes.io/managed-by": "Helm",
+                "app.kubernetes.io/name": "v1beta1.external.metrics.k8s.io"
+            },
+            "annotations": {"meta.helm.sh/release-namespace": "keda"}
+        },
+        "spec": {
+            "group": "external.metrics.k8s.io",
+            "version": "v1beta1",
+            "service": {
+                "namespace": "keda",
+                "name": "keda-operator-metrics-apiserver",
+                "port": 6443
+            },
+            "caBundle": keda_ca_b64,
+            "groupPriorityMinimum": 100,
+            "versionPriority": 100
+        },
+        "status": {
+            "conditions": [{
+                "type": "Available",
+                "status": "True",
+                "lastTransitionTime": "2026-01-02T03:04:05Z",
+                "reason": "Passed",
+                "message": "all checks passed"
+            }]
+        }
+    }))
+    .unwrap();
+
+    let root = test_dir("import-k3s-metrics-keda-roundtrip");
+    let snap = write_fixture(
+        &root,
+        "k3s.db",
+        &etcd_snapshot(&[
+            put(
+                5,
+                "/registry/namespaces/kube-system",
+                ns_json("kube-system", "73000000-0000-4000-8000-000000000010"),
+            ),
+            put(
+                6,
+                "/registry/namespaces/keda",
+                ns_json("keda", "73000000-0000-4000-8000-000000000011"),
+            ),
+            put(
+                7,
+                "/registry/services/specs/kube-system/metrics-server",
+                svc_json(
+                    "kube-system",
+                    "metrics-server",
+                    "73000000-0000-4000-8000-000000000012",
+                    "10.96.0.10",
+                    443,
+                ),
+            ),
+            put(
+                8,
+                "/registry/services/specs/keda/keda-operator-metrics-apiserver",
+                svc_json(
+                    "keda",
+                    "keda-operator-metrics-apiserver",
+                    "73000000-0000-4000-8000-000000000013",
+                    "10.96.0.11",
+                    6443,
+                ),
+            ),
+            put(
+                9,
+                &format!("{P}v1."),
+                local_as("v1.", "", "v1", "73000000-0000-4000-8000-000000000020"),
+            ),
+            put(
+                10,
+                &format!("{P}v1.apps"),
+                local_as(
+                    "v1.apps",
+                    "apps",
+                    "v1",
+                    "73000000-0000-4000-8000-000000000021",
+                ),
+            ),
+            put(
+                11,
+                &format!("{P}v1.batch"),
+                local_as(
+                    "v1.batch",
+                    "batch",
+                    "v1",
+                    "73000000-0000-4000-8000-000000000022",
+                ),
+            ),
+            put(12, &format!("{P}v1beta1.metrics.k8s.io"), metrics_as),
+            put(13, &format!("{P}v1beta1.external.metrics.k8s.io"), keda_as),
+        ]),
+    );
+
+    // 1. Import: zero rejects, 2 external APIServices imported, 3 local ones skipped.
+    let dd = root.join("dd");
+    let (code, v, err) = import(&[s(&snap), "--data-dir", s(&dd)]);
+    assert_eq!(code, 0, "{v}\n{err}");
+    assert_eq!(v["rejected"], 0, "{v}");
+    assert_eq!(
+        v["resources"]["apiservices.apiregistration.k8s.io"], 2,
+        "{v}"
+    );
+    let skipped: Vec<&str> = v["skipped_keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        skipped,
+        [
+            format!("{P}v1."),
+            format!("{P}v1.apps"),
+            format!("{P}v1.batch"),
+        ],
+        "{v}"
+    );
+
+    // 2. Boot live server with BOTH built-in rk-metrics-api AND aggregation active.
+    let make_cfg = |dir: PathBuf| {
+        let mut cfg = ServerConfig::for_tests(dir);
+        cfg.enable_aggregation = true;
+        cfg.enable_metrics_api = true;
+        cfg.allow_insecure_apiservice_tls = true;
+        cfg.aggregation_resolver = Some(Arc::new(
+            rk_apiserver::StaticResolver::new()
+                .with(
+                    "kube-system",
+                    "metrics-server",
+                    rk_apiserver::Target {
+                        host: "127.0.0.1".to_owned(),
+                        port: metrics_ext.addr.port(),
+                    },
+                )
+                .with(
+                    "keda",
+                    "keda-operator-metrics-apiserver",
+                    rk_apiserver::Target {
+                        host: "127.0.0.1".to_owned(),
+                        port: keda_ext.addr.port(),
+                    },
+                ),
+        ));
+        cfg
+    };
+
+    let server = Box::pin(SingleNodeServer::start(make_cfg(dd.clone())))
+        .await
+        .unwrap();
+    let cfg = RemoteClientConfig::from_kubeconfig_file(server.kubeconfig_path())
+        .unwrap()
+        .with_wire_format(WirePreference::JsonOnly);
+    let admin = RemoteClient::from_config(cfg).unwrap();
+    let ctx = RequestContext::default();
+
+    // Both imported external APIServices must become Available=True/Passed and
+    // preserve their exact specs, UIDs, labels, annotations, and priorities.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    for (name, uid) in [
+        ("v1beta1.metrics.k8s.io", METRICS_UID),
+        ("v1beta1.external.metrics.k8s.io", KEDA_UID),
+    ] {
+        let path = format!("/apis/apiregistration.k8s.io/v1/apiservices/{name}");
+        let got = loop {
+            let (_, body) = admin.get_path(&ctx, &path).await.unwrap();
+            let v: Value = serde_json::from_slice(&body).unwrap();
+            let passed = v["status"]["conditions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|c| {
+                    c["type"] == "Available" && c["status"] == "True" && c["reason"] == "Passed"
+                });
+            if passed {
+                break v;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{name} never reached Available=True/Passed: {v}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        assert_eq!(got["metadata"]["uid"], uid, "{got}");
+        assert_eq!(got["spec"]["groupPriorityMinimum"], 100, "{got}");
+        assert_eq!(got["spec"]["versionPriority"], 100, "{got}");
+    }
+
+    // Wait until /apis discovery includes both imported groups.
+    let apis = loop {
+        let (_, body) = admin.get_path(&ctx, "/apis").await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let groups = v["groups"].as_array().unwrap();
+        let has_metrics = groups.iter().any(|g| g["name"] == "metrics.k8s.io");
+        let has_ext = groups
+            .iter()
+            .any(|g| g["name"] == "external.metrics.k8s.io");
+        if has_metrics && has_ext {
+            break v;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "/apis missing imported external groups: {v}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert!(
+        apis["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["name"] == "external.metrics.k8s.io"),
+        "{apis}"
+    );
+
+    // Live proxy through aggregation for KEDA external metrics:
+    let (_, keda_body) = admin
+        .get_path(
+            &ctx,
+            "/apis/external.metrics.k8s.io/v1beta1/namespaces/default/queue_depth",
+        )
+        .await
+        .unwrap();
+    let keda_val: Value = serde_json::from_slice(&keda_body).unwrap();
+    assert_eq!(
+        keda_val["items"][0]["metricName"], "queue_depth",
+        "{keda_val}"
+    );
+    assert_eq!(keda_val["items"][0]["value"], "42", "{keda_val}");
+    assert!(
+        keda_ext
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(u, p)| !u.is_empty()
+                && p == "/apis/external.metrics.k8s.io/v1beta1/namespaces/default/queue_depth"),
+        "KEDA extension did not receive proxied request with X-Remote-User: {:?}",
+        keda_ext.seen.lock().unwrap()
+    );
+
+    // Live proxy for v1beta1.metrics.k8s.io: built-in rk-metrics-api must yield
+    // to the imported external metrics-server!
+    let (_, metrics_body) = admin
+        .get_path(&ctx, "/apis/metrics.k8s.io/v1beta1/nodes")
+        .await
+        .unwrap();
+    let metrics_val: Value = serde_json::from_slice(&metrics_body).unwrap();
+    assert_eq!(
+        metrics_val["items"][0]["metadata"]["name"], "imported-ext-metrics-node",
+        "built-in rk-metrics-api must yield to imported external metrics-server: {metrics_val}"
+    );
+
+    drop(admin);
+    Box::pin(server.shutdown()).await.unwrap();
+
+    // 3. Round-trip export: ctl snapshot save -> export-snapshot -> verify-export.
+    let rksnap = root.join("live.rksnap");
+    let save_out = cli(&[
+        "ctl",
+        "snapshot",
+        "save",
+        s(&rksnap),
+        "--data-dir",
+        s(&dd),
+        SAVE_FLAGS[0],
+        SAVE_FLAGS[1],
+        SAVE_FLAGS[2],
+    ]);
+    assert_eq!(
+        save_out.code, 0,
+        "save failed: {} {}",
+        save_out.stdout, save_out.stderr
+    );
+
+    let exported_db = root.join("exported-k3s.db");
+    let exp = cli(&[
+        "migrate",
+        "export-snapshot",
+        "--fence-rev",
+        "1",
+        s(&rksnap),
+        "--out",
+        s(&exported_db),
+        "--target-provider",
+        "identity",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(exp.code, 0, "export failed: {} {}", exp.stdout, exp.stderr);
+    let ver = cli(&["migrate", "verify-export", s(&exported_db), "-o", "json"]);
+    assert_eq!(
+        ver.code, 0,
+        "verify-export failed: {} {}",
+        ver.stdout, ver.stderr
+    );
+
+    let etcd = bolt::read_etcd(&fs::read(&exported_db).unwrap()).unwrap();
+    let decode_opts = DecodeOptions {
+        validation: FieldValidation::Ignore,
+        max_len: usize::MAX,
+        ..DecodeOptions::default()
+    };
+    let exported_apiservices: Vec<APIService> = etcd
+        .kvs
+        .iter()
+        .filter(|kv| kv.key.starts_with(P.as_bytes()))
+        .map(|kv| APIService::decode_from_storage(&kv.value, &decode_opts).unwrap())
+        .collect();
+    assert_eq!(
+        exported_apiservices.len(),
+        2,
+        "only the 2 external APIServices must be exported, got: {:?}",
+        exported_apiservices
+            .iter()
+            .map(|a| &a.metadata.name)
+            .collect::<Vec<_>>()
+    );
+    let find_as = |name: &str| {
+        exported_apiservices
+            .iter()
+            .find(|a| a.metadata.name == name)
+            .unwrap_or_else(|| panic!("missing exported APIService {name}"))
+    };
+    let exp_metrics = find_as("v1beta1.metrics.k8s.io");
+    assert_eq!(exp_metrics.metadata.uid, METRICS_UID);
+    assert_eq!(
+        exp_metrics
+            .metadata
+            .labels
+            .as_ref()
+            .and_then(|l| l.get("k8s-app"))
+            .map(String::as_str),
+        Some("metrics-server")
+    );
+    assert_eq!(
+        exp_metrics
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get("meta.helm.sh/release-name"))
+            .map(String::as_str),
+        Some("k3s-metrics-server")
+    );
+    let exp_m_svc = exp_metrics.spec.service.as_ref().unwrap();
+    assert_eq!(
+        (
+            exp_m_svc.namespace.as_str(),
+            exp_m_svc.name.as_str(),
+            exp_m_svc.port
+        ),
+        ("kube-system", "metrics-server", Some(443))
+    );
+    assert!(exp_metrics.spec.insecure_skip_tls_verify);
+    assert_eq!(
+        (
+            exp_metrics.spec.group_priority_minimum,
+            exp_metrics.spec.version_priority
+        ),
+        (100, 100)
+    );
+
+    let exp_keda = find_as("v1beta1.external.metrics.k8s.io");
+    assert_eq!(exp_keda.metadata.uid, KEDA_UID);
+    assert_eq!(
+        exp_keda
+            .metadata
+            .labels
+            .as_ref()
+            .and_then(|l| l.get("app.kubernetes.io/managed-by"))
+            .map(String::as_str),
+        Some("Helm")
+    );
+    assert_eq!(
+        exp_keda
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get("meta.helm.sh/release-namespace"))
+            .map(String::as_str),
+        Some("keda")
+    );
+    let exp_k_svc = exp_keda.spec.service.as_ref().unwrap();
+    assert_eq!(
+        (
+            exp_k_svc.namespace.as_str(),
+            exp_k_svc.name.as_str(),
+            exp_k_svc.port
+        ),
+        ("keda", "keda-operator-metrics-apiserver", Some(6443))
+    );
+    assert!(!exp_keda.spec.insecure_skip_tls_verify);
+    assert_eq!(
+        exp_keda.spec.ca_bundle.as_deref(),
+        Some(keda_ext.ca_pem.as_bytes())
+    );
+    assert_eq!(
+        (
+            exp_keda.spec.group_priority_minimum,
+            exp_keda.spec.version_priority
+        ),
+        (100, 100)
+    );
+
+    // 4. Fallback contract: deleting external v1beta1.metrics.k8s.io hands
+    //    metrics.k8s.io/v1beta1 cleanly back to built-in rk-metrics-api
+    //    (Available=True/Local) while KEDA keeps serving unaffected.
+    let server = Box::pin(SingleNodeServer::start(make_cfg(dd)))
+        .await
+        .unwrap();
+    let cfg = RemoteClientConfig::from_kubeconfig_file(server.kubeconfig_path())
+        .unwrap()
+        .with_wire_format(WirePreference::JsonOnly);
+    let admin = RemoteClient::from_config(cfg).unwrap();
+    let apiservices_gvr = GroupVersionResource::new("apiregistration.k8s.io", "v1", "apiservices");
+    admin
+        .delete(
+            &ctx,
+            &ObjectRef::cluster(apiservices_gvr, "v1beta1.metrics.k8s.io"),
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    let fallback_deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Ok((_, body)) = admin
+            .get_path(
+                &ctx,
+                "/apis/apiregistration.k8s.io/v1/apiservices/v1beta1.metrics.k8s.io",
+            )
+            .await
+        {
+            let v: Value = serde_json::from_slice(&body).unwrap();
+            let local_ready = v["spec"]["service"].is_null()
+                && v["status"]["conditions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|c| {
+                        c["type"] == "Available" && c["status"] == "True" && c["reason"] == "Local"
+                    });
+            if local_ready {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < fallback_deadline,
+            "built-in rk-metrics-api never reclaimed v1beta1.metrics.k8s.io as Available=True/Local"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let (_, local_metrics) = admin
+        .get_path(&ctx, "/apis/metrics.k8s.io/v1beta1/nodes")
+        .await
+        .unwrap();
+    let local_val: Value = serde_json::from_slice(&local_metrics).unwrap();
+    assert_eq!(local_val["kind"], "NodeMetricsList", "{local_val}");
+    assert!(
+        local_val["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .all(|i| i["metadata"]["name"] != "imported-ext-metrics-node"),
+        "expected built-in rk-metrics-api response after deleting external metrics-server: {local_val}"
+    );
+    // KEDA still serves cleanly after metrics fallback!
+    let (_, keda_still) = admin
+        .get_path(
+            &ctx,
+            "/apis/external.metrics.k8s.io/v1beta1/namespaces/default/queue_depth",
+        )
+        .await
+        .unwrap();
+    let keda_still: Value = serde_json::from_slice(&keda_still).unwrap();
+    assert_eq!(keda_still["items"][0]["value"], "42", "{keda_still}");
+
+    drop(admin);
+    Box::pin(server.shutdown()).await.unwrap();
+}
+
 /// RC16FA-06-A: remote `APIService`s import from a JSON bundle whatever form
 /// they come in (a single object, a generic `List`, and an upstream-shaped
 /// `APIServiceList` whose items carry no `apiVersion`/`kind`), with and
