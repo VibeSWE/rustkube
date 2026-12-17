@@ -1392,7 +1392,11 @@ struct DecisionCacheKey {
 
 #[derive(Debug, Default)]
 struct ExpiringDecisionCache {
-    map: HashMap<Arc<DecisionCacheKey>, (ImpersonationOutcome, Instant, u64), crate::rest::Fnv1aBuildHasher>,
+    map: HashMap<
+        Arc<DecisionCacheKey>,
+        (ImpersonationOutcome, Instant, u64),
+        crate::rest::Fnv1aBuildHasher,
+    >,
     order: VecDeque<(Instant, u64, Arc<DecisionCacheKey>)>,
     next_gen: u64,
 }

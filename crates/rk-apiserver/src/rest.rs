@@ -424,7 +424,11 @@ fn finish_partial_bytes(format: WireFormat, out: Vec<u8>) -> ApiResult<Vec<u8>> 
 /// malformed PATCH on a missing resource returns `400 Bad Request` before
 /// hitting storage (`404 NotFound`), without building a throwaway DOM.
 #[inline(never)]
-fn finish_rest_reply(req: &RestRequest<'_>, res: ApiResult<RestReply>, zero_copy_body: bool) -> RestReply {
+fn finish_rest_reply(
+    req: &RestRequest<'_>,
+    res: ApiResult<RestReply>,
+    zero_copy_body: bool,
+) -> RestReply {
     let mut reply = res.unwrap_or_else(|e| {
         RestReply::Response(error_response_for_request(
             req.accept,

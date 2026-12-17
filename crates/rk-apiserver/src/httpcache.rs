@@ -330,7 +330,9 @@ pub(crate) enum ZstdDecompressError {
     Invalid(String),
 }
 
-fn new_zstd_decoder(max_window_log: u32) -> Result<zstd::stream::raw::Decoder<'static>, ZstdDecompressError> {
+fn new_zstd_decoder(
+    max_window_log: u32,
+) -> Result<zstd::stream::raw::Decoder<'static>, ZstdDecompressError> {
     let mut dec = zstd::stream::raw::Decoder::new()
         .map_err(|e| ZstdDecompressError::Invalid(e.to_string()))?;
     dec.set_parameter(zstd::stream::raw::DParameter::WindowLogMax(max_window_log))

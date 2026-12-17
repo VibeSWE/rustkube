@@ -262,7 +262,9 @@ fn empty_value_ops(ops: &crate::erased::KindOps) -> ApiResult<Arc<Value>> {
 /// Parses `json` into a [`rk_dyndoc::DynDoc`] using the thread-local
 /// `SSA_PARSE_SCRATCH` so PATCH avoids allocating a fresh parser scratch stack
 /// per request.
-pub(crate) fn parse_dyndoc_with_scratch(json: &[u8]) -> Result<rk_dyndoc::DynDoc, rk_dyndoc::Error> {
+pub(crate) fn parse_dyndoc_with_scratch(
+    json: &[u8],
+) -> Result<rk_dyndoc::DynDoc, rk_dyndoc::Error> {
     let limits = rk_dyndoc::ParseLimits {
         max_bytes: usize::MAX,
         max_depth: 512,
@@ -400,19 +402,15 @@ pub(crate) fn track_with_live_doc_erased(
     };
     // Check `skipNonApplied` / invalid-`managedFields` early exits BEFORE
     // serializing or converting `live` and `new` into `smd::Value`.
-    let base = match smd::prepare_track_update(
-        sub,
-        live_managed,
-        live_uid,
-        &new.meta().managed_fields,
-    ) {
-        smd::TrackBase::Track(m) => m,
-        smd::TrackBase::Done(Tracked::Managed(m)) => {
-            new.meta_mut().managed_fields = m;
-            return;
-        }
-        smd::TrackBase::Done(Tracked::Untouched) => return,
-    };
+    let base =
+        match smd::prepare_track_update(sub, live_managed, live_uid, &new.meta().managed_fields) {
+            smd::TrackBase::Track(m) => m,
+            smd::TrackBase::Done(Tracked::Managed(m)) => {
+                new.meta_mut().managed_fields = m;
+                return;
+            }
+            smd::TrackBase::Done(Tracked::Untouched) => return,
+        };
     let cached;
     let lv: Cow<'_, Value> = match live {
         Some(l) => match live_doc {
@@ -805,35 +803,31 @@ pub(crate) fn track_scale_at(
 ) -> Option<Vec<ManagedFieldsEntry>> {
     let descriptor = crate::patch::descriptor::<Scale>()?;
     let scale_managed = smd::scale_to_subresource_versions(parent_managed, parent_paths).ok()?;
-    let updated_scale_managed = match smd::prepare_track_update(
-        "scale",
-        &scale_managed,
-        &old_scale.metadata.uid,
-        &[],
-    ) {
-        smd::TrackBase::Done(Tracked::Managed(m)) => m,
-        smd::TrackBase::Done(Tracked::Untouched) => return None,
-        smd::TrackBase::Track(base) => {
-            let (Ok(lv), Ok(nv)) = (to_value(old_scale), to_value(new_scale)) else {
-                return None;
-            };
-            let t = Target {
-                descriptor,
-                api_version: smd::SCALE_API_VERSION,
-                kind: "Scale",
-                manager,
-                subresource: "scale",
-                scope: FieldScope::All,
-                now,
-                empty: None,
-                registry: None,
-            };
-            match smd::track_update_with_base(&t, base, &lv, &nv) {
-                Tracked::Managed(m) => m,
-                Tracked::Untouched => return None,
+    let updated_scale_managed =
+        match smd::prepare_track_update("scale", &scale_managed, &old_scale.metadata.uid, &[]) {
+            smd::TrackBase::Done(Tracked::Managed(m)) => m,
+            smd::TrackBase::Done(Tracked::Untouched) => return None,
+            smd::TrackBase::Track(base) => {
+                let (Ok(lv), Ok(nv)) = (to_value(old_scale), to_value(new_scale)) else {
+                    return None;
+                };
+                let t = Target {
+                    descriptor,
+                    api_version: smd::SCALE_API_VERSION,
+                    kind: "Scale",
+                    manager,
+                    subresource: "scale",
+                    scope: FieldScope::All,
+                    now,
+                    empty: None,
+                    registry: None,
+                };
+                match smd::track_update_with_base(&t, base, &lv, &nv) {
+                    Tracked::Managed(m) => m,
+                    Tracked::Untouched => return None,
+                }
             }
-        }
-    };
+        };
     smd::scale_from_subresource_versions(
         parent_managed,
         &updated_scale_managed,

@@ -1223,8 +1223,12 @@ where
         .path_and_query()
         .map_or("/", http::uri::PathAndQuery::as_str);
     let mut url_scratch = rk_wire::UrlScratch::new();
-    let parsed_url =
-        rk_wire::parse_request_with_body_allow_dots_lenient(method, target, false, &mut url_scratch);
+    let parsed_url = rk_wire::parse_request_with_body_allow_dots_lenient(
+        method,
+        target,
+        false,
+        &mut url_scratch,
+    );
     let received = crate::Received::from_parsed(parsed_url.as_ref());
     let is_head_verb = rk_wire::non_resource_verb(raw_method) == "head";
     let obs_capture = shared.observer.is_some().then(|| {
@@ -1361,8 +1365,12 @@ where
         .path_and_query()
         .map_or("/", http::uri::PathAndQuery::as_str);
     let mut url_scratch = rk_wire::UrlScratch::new();
-    let parsed =
-        rk_wire::parse_request_with_body_allow_dots_lenient(method, target, false, &mut url_scratch);
+    let parsed = rk_wire::parse_request_with_body_allow_dots_lenient(
+        method,
+        target,
+        false,
+        &mut url_scratch,
+    );
     handle_request_parsed(shared, peer, parts, body, parsed).await
 }
 

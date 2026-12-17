@@ -905,17 +905,26 @@ fn steady_state_domain2_perf_and_allocs() {
     assert_eq!(req_with(Method::Get, pods_url, pb, pb, "", &[]), 200);
     assert_eq!(req_with(Method::Get, pods_url, pb, pb, "zstd", &[]), 200);
     assert_eq!(req_with(Method::Get, pods_url, json, json, "", &[]), 200);
-    assert_eq!(req_with(Method::Get, pods_url, json, json, "zstd", &[]), 200);
+    assert_eq!(
+        req_with(Method::Get, pods_url, json, json, "zstd", &[]),
+        200
+    );
 
     // Measure GET (JSON & Protobuf)
     for (label, accept) in [("pipe_get_json", json), ("pipe_get_pb", pb)] {
         let (allocs, largest) = profile(|| {
-            assert_eq!(req_with(Method::Get, pod0_url, accept, accept, "", &[]), 200);
+            assert_eq!(
+                req_with(Method::Get, pod0_url, accept, accept, "", &[]),
+                200
+            );
         });
         let iters = 500usize;
         let t0 = Instant::now();
         for _ in 0..iters {
-            assert_eq!(req_with(Method::Get, pod0_url, accept, accept, "", &[]), 200);
+            assert_eq!(
+                req_with(Method::Get, pod0_url, accept, accept, "", &[]),
+                200
+            );
         }
         let us = t0.elapsed().as_secs_f64() * 1e6 / (iters as f64);
         eprintln!("METRIC {label}: us_per_op={us:.2} allocs={allocs} largest_b={largest}");
@@ -929,11 +938,17 @@ fn steady_state_domain2_perf_and_allocs() {
         ("pipe_list200_json_zstd", json, "zstd", 50usize),
     ] {
         let (allocs, largest) = profile(|| {
-            assert_eq!(req_with(Method::Get, pods_url, accept, accept, ae, &[]), 200);
+            assert_eq!(
+                req_with(Method::Get, pods_url, accept, accept, ae, &[]),
+                200
+            );
         });
         let t0 = Instant::now();
         for _ in 0..iters {
-            assert_eq!(req_with(Method::Get, pods_url, accept, accept, ae, &[]), 200);
+            assert_eq!(
+                req_with(Method::Get, pods_url, accept, accept, ae, &[]),
+                200
+            );
         }
         let us = t0.elapsed().as_secs_f64() * 1e6 / (iters as f64);
         eprintln!("METRIC {label}: us_per_op={us:.2} allocs={allocs} largest_b={largest}");
@@ -1031,9 +1046,8 @@ fn steady_state_domain2_perf_and_allocs() {
         let rv0 = api.store().current_revision().get();
         let target = format!("{pods_url}?watch=true&resourceVersion={rv0}");
         let fan = 16usize;
-        let mut watchers: Vec<WatchResponse> = (0..fan)
-            .map(|_| open_watch(&api, &id, &target))
-            .collect();
+        let mut watchers: Vec<WatchResponse> =
+            (0..fan).map(|_| open_watch(&api, &id, &target)).collect();
         // Warm up
         commit(
             &api,
@@ -1085,9 +1099,7 @@ fn steady_state_domain2_perf_and_allocs() {
         let miss_us = miss_dur.as_secs_f64() * 1e6 / (rounds as f64);
         let hit_us = hit_dur.as_secs_f64() * 1e6 / ((rounds * (fan - 1)) as f64);
         let hit_allocs_per = hit_allocs as f64 / ((fan - 1) as f64);
-        eprintln!(
-            "METRIC watch_poll_miss: us_per_op={miss_us:.2} allocs={miss_allocs}"
-        );
+        eprintln!("METRIC watch_poll_miss: us_per_op={miss_us:.2} allocs={miss_allocs}");
         eprintln!(
             "METRIC watch_poll_hit: us_per_op={hit_us:.2} allocs_per_poll={hit_allocs_per:.2}"
         );
