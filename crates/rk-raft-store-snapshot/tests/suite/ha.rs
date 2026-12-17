@@ -412,6 +412,6 @@ fn bench_online_snapshot_stream() {
             wire_bytes,
             wire_bytes as f64 / (1024.0 * 1024.0),
         );
-        let _ = std::fs::remove_file(&dest);
+        drop(std::fs::remove_file(&dest));
     }
 }

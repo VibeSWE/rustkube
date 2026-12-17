@@ -44,6 +44,10 @@ const FIRST_CHUNK_BYTES: usize = 16 * 1024;
 /// Hard upper bound on every chunk emitted on the stream channel.
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
+/// Maximum items/bytes encoded between deadline/disconnect checks while running
+/// continuously inside a single blocking step.
+const STEP_CHECK_BYTES: usize = 256 * 1024;
+
 /// Bounded queue depth between the async pump and hyper (~1 MiB cap at steady
 /// state since every emitted slice is at most [`STREAM_CHUNK_BYTES`]).
 const STREAM_CHANNEL_CAP: usize = 16;
@@ -87,7 +91,7 @@ impl StreamBody {
 
     /// Receives the next chunk asynchronously.
     #[cfg(test)]
-    async fn recv(&mut self) -> Option<Result<Bytes, io::Error>> {
+    pub(crate) async fn recv(&mut self) -> Option<Result<Bytes, io::Error>> {
         let item = self.rx.recv().await;
         if matches!(item, None | Some(Err(_))) {
             self.guard = None;
@@ -241,9 +245,9 @@ fn estimate_json_items_len(
     let mut scratch = Vec::with_capacity(4096);
     let mut sampled_bytes = 0usize;
     let mut sampled = 0usize;
-    items.for_each_item(&mut |i, item| {
+    items.for_each_item_from(0, &mut |i, item| {
         if i >= sample_n {
-            return Ok(());
+            return Ok(false);
         }
         scratch.clear();
         let r = if is_partial {
@@ -254,7 +258,7 @@ fn estimate_json_items_len(
         r.map_err(|e| ApiError::wire(&e))?;
         sampled_bytes = sampled_bytes.saturating_add(scratch.len() + usize::from(i > 0));
         sampled += 1;
-        Ok(())
+        Ok(sampled < sample_n)
     })?;
     let avg = sampled_bytes.checked_div(sampled).unwrap_or(0);
     Ok(envelope_len.saturating_add(avg.saturating_mul(items.len())))
@@ -531,6 +535,64 @@ pub(crate) fn try_stream_partial_metas(
     })))
 }
 
+/// Attempts to stream a large built-in `<Kind>List` directly from validated
+/// raw protobuf `k8s\0` envelopes (splicing `resourceVersion` per item without
+/// deserializing).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_stream_raw_proto(
+    ops: &'static KindOps,
+    meta: ListMeta,
+    meta_len: usize,
+    body_len: usize,
+    items: Vec<crate::raw_proto::RawProtoItem>,
+    n: Negotiated,
+    accept_encoding: &str,
+    accept: &str,
+    is_head: bool,
+) -> ApiResult<StreamOrFallback<(ListMeta, Vec<crate::raw_proto::RawProtoItem>)>> {
+    if items.len() <= STREAM_LIST_MIN_ITEMS {
+        return Ok(StreamOrFallback::Fallback((meta, items)));
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return Ok(StreamOrFallback::Fallback((meta, items)));
+    };
+    let estimated_len = body_len.saturating_add(64);
+    if estimated_len < FIRST_CHUNK_BYTES {
+        return Ok(StreamOrFallback::Fallback((meta, items)));
+    }
+    let Some(enc) = httpcache::negotiate_encoding(accept_encoding, estimated_len, true) else {
+        return Ok(StreamOrFallback::Reply(RestReply::Response(
+            not_acceptable_encoding(accept),
+        )));
+    };
+    if is_head {
+        return Ok(StreamOrFallback::Reply(RestReply::Stream(StreamResponse {
+            code: 200,
+            content_type: n.content_type(),
+            headers: stream_headers(enc),
+            warnings: Vec::new(),
+            body: StreamBody::empty(),
+        })));
+    }
+    let sink = BufCompressSink::new(enc)?;
+    let source = StreamSource::RawProtoItems {
+        ops,
+        meta,
+        meta_len,
+        body_len,
+        items,
+    };
+    let deadline = crate::request_deadline::deadline();
+    let rx = spawn_stream_pump(&handle, source, sink, deadline);
+    Ok(StreamOrFallback::Reply(RestReply::Stream(StreamResponse {
+        code: 200,
+        content_type: n.content_type(),
+        headers: stream_headers(enc),
+        warnings: Vec::new(),
+        body: rx,
+    })))
+}
+
 enum StreamSource {
     JsonItems {
         items: ErasedVec,
@@ -546,6 +608,13 @@ enum StreamSource {
         body_len: usize,
         items: ErasedVec,
         item_lens: Vec<usize>,
+    },
+    RawProtoItems {
+        ops: &'static KindOps,
+        meta: ListMeta,
+        meta_len: usize,
+        body_len: usize,
+        items: Vec<crate::raw_proto::RawProtoItem>,
     },
     ProtoPartialItems {
         meta: ListMeta,
@@ -574,10 +643,119 @@ enum StreamSource {
     },
 }
 
+static ZSTD_ENCODER_POOL: LazyLock<std::sync::Mutex<Vec<zstd::stream::raw::Encoder<'static>>>> =
+    LazyLock::new(|| std::sync::Mutex::new(Vec::with_capacity(MAX_ACTIVE_ENCODE_STEPS)));
+
+struct PooledZstdSink {
+    enc: Option<zstd::stream::raw::Encoder<'static>>,
+    out: Vec<u8>,
+}
+
+impl PooledZstdSink {
+    fn new() -> ApiResult<Self> {
+        use zstd::stream::raw::Operation as _;
+        let cached = ZSTD_ENCODER_POOL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop();
+        let mut enc = match cached {
+            Some(mut e) => {
+                if e.reinit().is_ok() {
+                    e
+                } else {
+                    zstd::stream::raw::Encoder::new(httpcache::ZSTD_LEVEL)
+                        .map_err(|err| ApiError::internal(format!("zstd list init: {err}")))?
+                }
+            }
+            None => zstd::stream::raw::Encoder::new(httpcache::ZSTD_LEVEL)
+                .map_err(|err| ApiError::internal(format!("zstd list init: {err}")))?,
+        };
+        enc.set_pledged_src_size(None)
+            .map_err(|err| ApiError::internal(format!("zstd list init: {err}")))?;
+        Ok(Self {
+            enc: Some(enc),
+            out: Vec::with_capacity(FIRST_CHUNK_BYTES),
+        })
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        use zstd::stream::raw::{InBuffer, Operation as _, OutBuffer};
+        let Some(enc) = self.enc.as_mut() else {
+            return Err(io::Error::other("zstd list encoder missing"));
+        };
+        let mut input = InBuffer::around(bytes);
+        while input.pos < bytes.len() {
+            if self.out.len() == self.out.capacity() {
+                self.out.reserve(16 * 1024);
+            }
+            let pos = self.out.len();
+            let mut obuf = OutBuffer::around_pos(&mut self.out, pos);
+            enc.run(&mut input, &mut obuf)?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        use zstd::stream::raw::{Operation as _, OutBuffer};
+        let Some(enc) = self.enc.as_mut() else {
+            return Err(io::Error::other("zstd list encoder missing"));
+        };
+        loop {
+            if self.out.len() == self.out.capacity() {
+                self.out.reserve(4096);
+            }
+            let pos = self.out.len();
+            let mut obuf = OutBuffer::around_pos(&mut self.out, pos);
+            if enc.flush(&mut obuf)? == 0 {
+                return Ok(());
+            }
+        }
+    }
+
+    fn finish(mut self) -> io::Result<Vec<u8>> {
+        use zstd::stream::raw::{Operation as _, OutBuffer};
+        let Some(mut enc) = self.enc.take() else {
+            return Err(io::Error::other("zstd list encoder missing"));
+        };
+        let res = loop {
+            if self.out.len() == self.out.capacity() {
+                self.out.reserve(4096);
+            }
+            let pos = self.out.len();
+            let mut obuf = OutBuffer::around_pos(&mut self.out, pos);
+            match enc.finish(&mut obuf, true) {
+                Ok(0) => break Ok(()),
+                Ok(_) => {}
+                Err(e) => break Err(e),
+            }
+        };
+        Self::return_to_pool(enc);
+        res?;
+        Ok(core::mem::take(&mut self.out))
+    }
+
+    fn return_to_pool(enc: zstd::stream::raw::Encoder<'static>) {
+        let mut pool = ZSTD_ENCODER_POOL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pool.len() < pool.capacity() {
+            pool.push(enc);
+        }
+    }
+}
+
+impl Drop for PooledZstdSink {
+    fn drop(&mut self) {
+        if let Some(enc) = self.enc.take() {
+            Self::return_to_pool(enc);
+        }
+    }
+}
+
 enum BufCompressSink {
     Identity(Vec<u8>),
     Gzip(flate2::write::GzEncoder<Vec<u8>>),
-    Zstd(zstd::stream::write::Encoder<'static, Vec<u8>>),
+    Zstd(PooledZstdSink),
 }
 
 impl BufCompressSink {
@@ -588,12 +766,7 @@ impl BufCompressSink {
                 Vec::with_capacity(FIRST_CHUNK_BYTES),
                 flate2::Compression::fast(),
             ))),
-            ContentEncoding::Zstd => zstd::stream::write::Encoder::new(
-                Vec::with_capacity(FIRST_CHUNK_BYTES),
-                httpcache::ZSTD_LEVEL,
-            )
-            .map(Self::Zstd)
-            .map_err(|e| ApiError::internal(format!("zstd list init: {e}"))),
+            ContentEncoding::Zstd => PooledZstdSink::new().map(Self::Zstd),
         }
     }
 
@@ -612,7 +785,7 @@ impl BufCompressSink {
         match self {
             Self::Identity(buf) => buf.len(),
             Self::Gzip(enc) => enc.get_ref().len(),
-            Self::Zstd(enc) => enc.get_ref().len(),
+            Self::Zstd(enc) => enc.out.len(),
         }
     }
 
@@ -629,10 +802,13 @@ impl BufCompressSink {
                 if flush_codec {
                     enc.flush()?;
                 }
-                enc.get_mut()
+                &mut enc.out
             }
         };
-        Ok(core::mem::take(buf))
+        Ok(core::mem::replace(
+            buf,
+            Vec::with_capacity(if flush_codec { STREAM_CHUNK_BYTES } else { 0 }),
+        ))
     }
 
     fn finish(self) -> io::Result<Vec<u8>> {
@@ -651,7 +827,6 @@ struct PumpState {
     index: usize,
     header_written: bool,
     first_chunk: bool,
-    pending_uncompressed: usize,
 }
 
 fn push_bounded(out: &mut Vec<Bytes>, raw: Vec<u8>) {
@@ -715,19 +890,26 @@ impl PumpState {
         let Some(sink) = self.sink.as_mut() else {
             return Ok((Vec::new(), true));
         };
-        let target = if self.first_chunk {
-            FIRST_CHUNK_BYTES
+        let (output_target, input_budget) = if self.first_chunk {
+            (FIRST_CHUNK_BYTES, FIRST_CHUNK_BYTES)
         } else {
-            STREAM_CHUNK_BYTES
+            (STREAM_CHUNK_BYTES, STEP_CHECK_BYTES)
         };
+        let mut step_uncompressed = 0usize;
         if !self.header_written {
             match &self.source {
                 StreamSource::JsonItems { prefix, .. } | StreamSource::JsonMetas { prefix, .. } => {
                     sink.write_all(prefix)?;
-                    self.pending_uncompressed =
-                        self.pending_uncompressed.saturating_add(prefix.len());
+                    step_uncompressed = step_uncompressed.saturating_add(prefix.len());
                 }
                 StreamSource::ProtoItems {
+                    ops,
+                    meta,
+                    meta_len,
+                    body_len,
+                    ..
+                }
+                | StreamSource::RawProtoItems {
                     ops,
                     meta,
                     meta_len,
@@ -745,8 +927,7 @@ impl PumpState {
                     rk_wire::encode_protobuf_body_with_len(meta, *meta_len, &mut self.staged)
                         .map_err(|e| io::Error::other(e.to_string()))?;
                     sink.write_all(&self.staged)?;
-                    self.pending_uncompressed =
-                        self.pending_uncompressed.saturating_add(self.staged.len());
+                    step_uncompressed = step_uncompressed.saturating_add(self.staged.len());
                 }
                 StreamSource::ProtoPartialItems {
                     meta,
@@ -776,8 +957,7 @@ impl PumpState {
                         *meta_len,
                         *body_len,
                     )?;
-                    self.pending_uncompressed =
-                        self.pending_uncompressed.saturating_add(self.staged.len());
+                    step_uncompressed = step_uncompressed.saturating_add(self.staged.len());
                 }
             }
             self.header_written = true;
@@ -785,12 +965,12 @@ impl PumpState {
 
         let start_idx = self.index;
         let mut next_idx = start_idx;
-        let mut stop = false;
         let mut encode_err: Option<io::Error> = None;
         let total_len = match &self.source {
             StreamSource::JsonItems { items, .. }
             | StreamSource::ProtoItems { items, .. }
             | StreamSource::ProtoPartialItems { items, .. } => items.len(),
+            StreamSource::RawProtoItems { items, .. } => items.len(),
             StreamSource::JsonMetas { metas, .. } | StreamSource::ProtoMetas { metas, .. } => {
                 metas.len()
             }
@@ -805,10 +985,7 @@ impl PumpState {
             } => {
                 let is_partial = *is_partial;
                 let meta_version = *meta_version;
-                drop(items.for_each_item(&mut |i, item| {
-                    if i < start_idx || stop {
-                        return Ok(());
-                    }
+                drop(items.for_each_item_from(start_idx, &mut |i, item| {
                     self.staged.clear();
                     if i > 0 {
                         self.staged.push(b',');
@@ -820,60 +997,59 @@ impl PumpState {
                     };
                     if let Err(e) = r {
                         encode_err = Some(io::Error::other(e.to_string()));
-                        stop = true;
-                        return Err(ApiError::wire(&e));
+                        return Ok(false);
                     }
                     if let Err(e) = sink.write_all(&self.staged) {
                         encode_err = Some(e);
-                        stop = true;
-                        return Err(ApiError::internal("encode"));
+                        return Ok(false);
                     }
-                    self.pending_uncompressed =
-                        self.pending_uncompressed.saturating_add(self.staged.len());
+                    step_uncompressed = step_uncompressed.saturating_add(self.staged.len());
                     next_idx = i + 1;
-                    if sink.buffered_len() >= target
-                        || (self.first_chunk && self.pending_uncompressed >= FIRST_CHUNK_BYTES)
-                        || self.pending_uncompressed >= STREAM_CHUNK_BYTES * 4
-                    {
-                        stop = true;
-                    }
-                    Ok(())
+                    Ok(sink.buffered_len() < output_target && step_uncompressed < input_budget)
                 }));
             }
             StreamSource::ProtoItems {
                 items, item_lens, ..
             } => {
-                drop(items.for_each_item(&mut |i, item| {
-                    if i < start_idx || stop {
-                        return Ok(());
-                    }
+                drop(items.for_each_item_from(start_idx, &mut |i, item| {
                     let Some(&ilen) = item_lens.get(i) else {
                         next_idx = i + 1;
-                        return Ok(());
+                        return Ok(true);
                     };
                     self.staged.clear();
                     rk_wire::write_protobuf_len_field_prefix(&mut self.staged, 2, ilen);
                     if let Err(e) = item.encode_protobuf_body_with_len(ilen, &mut self.staged) {
                         encode_err = Some(io::Error::other(e.to_string()));
-                        stop = true;
-                        return Err(ApiError::wire(&e));
+                        return Ok(false);
                     }
                     if let Err(e) = sink.write_all(&self.staged) {
                         encode_err = Some(e);
-                        stop = true;
-                        return Err(ApiError::internal("encode"));
+                        return Ok(false);
                     }
-                    self.pending_uncompressed =
-                        self.pending_uncompressed.saturating_add(self.staged.len());
+                    step_uncompressed = step_uncompressed.saturating_add(self.staged.len());
                     next_idx = i + 1;
-                    if sink.buffered_len() >= target
-                        || (self.first_chunk && self.pending_uncompressed >= FIRST_CHUNK_BYTES)
-                        || self.pending_uncompressed >= STREAM_CHUNK_BYTES * 4
-                    {
-                        stop = true;
-                    }
-                    Ok(())
+                    Ok(sink.buffered_len() < output_target && step_uncompressed < input_budget)
                 }));
+            }
+            StreamSource::RawProtoItems { items, .. } => {
+                for (offset, item) in items
+                    .get(start_idx..)
+                    .unwrap_or_default()
+                    .iter()
+                    .enumerate()
+                {
+                    let i = start_idx + offset;
+                    self.staged.clear();
+                    rk_wire::write_protobuf_len_field_prefix(&mut self.staged, 2, item.body_len);
+                    item.span
+                        .write_body_spliced(&item.value, &item.rv, &mut self.staged);
+                    sink.write_all(&self.staged)?;
+                    step_uncompressed = step_uncompressed.saturating_add(self.staged.len());
+                    next_idx = i + 1;
+                    if sink.buffered_len() >= output_target || step_uncompressed >= input_budget {
+                        break;
+                    }
+                }
             }
             StreamSource::ProtoPartialItems {
                 items,
@@ -896,14 +1072,10 @@ impl PumpState {
                         rk_wire::encode_protobuf_body(om, &mut self.staged)
                             .map_err(|e| io::Error::other(e.to_string()))?;
                         sink.write_all(&self.staged)?;
-                        self.pending_uncompressed =
-                            self.pending_uncompressed.saturating_add(self.staged.len());
+                        step_uncompressed = step_uncompressed.saturating_add(self.staged.len());
                     }
                     next_idx = i + 1;
-                    if sink.buffered_len() >= target
-                        || (self.first_chunk && self.pending_uncompressed >= FIRST_CHUNK_BYTES)
-                        || self.pending_uncompressed >= STREAM_CHUNK_BYTES * 4
-                    {
+                    if sink.buffered_len() >= output_target || step_uncompressed >= input_budget {
                         break;
                     }
                 }
@@ -934,13 +1106,9 @@ impl PumpState {
                         .map_err(|e| io::Error::other(e.to_string()))?;
                     self.staged.push(b'}');
                     sink.write_all(&self.staged)?;
-                    self.pending_uncompressed =
-                        self.pending_uncompressed.saturating_add(self.staged.len());
+                    step_uncompressed = step_uncompressed.saturating_add(self.staged.len());
                     next_idx = i + 1;
-                    if sink.buffered_len() >= target
-                        || (self.first_chunk && self.pending_uncompressed >= FIRST_CHUNK_BYTES)
-                        || self.pending_uncompressed >= STREAM_CHUNK_BYTES * 4
-                    {
+                    if sink.buffered_len() >= output_target || step_uncompressed >= input_budget {
                         break;
                     }
                 }
@@ -966,14 +1134,10 @@ impl PumpState {
                         rk_wire::encode_protobuf_body(om, &mut self.staged)
                             .map_err(|e| io::Error::other(e.to_string()))?;
                         sink.write_all(&self.staged)?;
-                        self.pending_uncompressed =
-                            self.pending_uncompressed.saturating_add(self.staged.len());
+                        step_uncompressed = step_uncompressed.saturating_add(self.staged.len());
                     }
                     next_idx = i + 1;
-                    if sink.buffered_len() >= target
-                        || (self.first_chunk && self.pending_uncompressed >= FIRST_CHUNK_BYTES)
-                        || self.pending_uncompressed >= STREAM_CHUNK_BYTES * 4
-                    {
+                    if sink.buffered_len() >= output_target || step_uncompressed >= input_budget {
                         break;
                     }
                 }
@@ -993,7 +1157,7 @@ impl PumpState {
             match &self.source {
                 StreamSource::JsonItems { suffix, .. } => sink.write_all(suffix)?,
                 StreamSource::JsonMetas { .. } => sink.write_all(b"]}")?,
-                StreamSource::ProtoItems { .. } => {
+                StreamSource::ProtoItems { .. } | StreamSource::RawProtoItems { .. } => {
                     self.staged.clear();
                     rk_wire::write_protobuf_envelope_trailer(&mut self.staged);
                     sink.write_all(&self.staged)?;
@@ -1028,15 +1192,14 @@ impl PumpState {
             return Ok((out, true));
         }
 
-        let flush_codec = self.first_chunk && self.pending_uncompressed >= FIRST_CHUNK_BYTES;
-        if flush_codec || sink.buffered_len() >= target {
+        let flush_codec = self.first_chunk;
+        if flush_codec || sink.buffered_len() >= STREAM_CHUNK_BYTES {
             let raw = sink.take_buffered(flush_codec)?;
             if !raw.is_empty() {
-                self.first_chunk = false;
-                self.pending_uncompressed = 0;
                 push_bounded(&mut out, raw);
             }
         }
+        self.first_chunk = false;
         Ok((out, false))
     }
 }
@@ -1045,6 +1208,55 @@ async fn with_deadline<T>(deadline: Option<Instant>, fut: impl Future<Output = T
     match deadline {
         Some(dl) => tokio::time::timeout_at(dl, fut).await.ok(),
         None => Some(fut.await),
+    }
+}
+
+enum StepOutcome {
+    Done,
+    Closed,
+    TimedOut,
+    Failed(io::Error),
+    Backpressure {
+        pending: std::collections::VecDeque<Bytes>,
+        done: bool,
+    },
+}
+
+fn drive_until_backpressure(
+    state: &mut PumpState,
+    tx: &mpsc::Sender<Result<Bytes, io::Error>>,
+    deadline: Option<Instant>,
+) -> StepOutcome {
+    loop {
+        if tx.is_closed() {
+            return StepOutcome::Closed;
+        }
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return StepOutcome::TimedOut;
+        }
+        let (chunks, done) = match state.step() {
+            Ok(pair) => pair,
+            Err(err) => return StepOutcome::Failed(err),
+        };
+        let mut iter = chunks.into_iter();
+        while let Some(chunk) = iter.next() {
+            match tx.try_send(Ok(chunk)) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Closed(_)) => return StepOutcome::Closed,
+                Err(mpsc::error::TrySendError::Full(unsent)) => {
+                    let mut pending = std::collections::VecDeque::with_capacity(iter.len() + 1);
+                    let Ok(bytes) = unsent else {
+                        return StepOutcome::Closed;
+                    };
+                    pending.push_back(bytes);
+                    pending.extend(iter);
+                    return StepOutcome::Backpressure { pending, done };
+                }
+            }
+        }
+        if done {
+            return StepOutcome::Done;
+        }
     }
 }
 
@@ -1062,7 +1274,6 @@ fn spawn_stream_pump(
         index: 0,
         header_written: false,
         first_chunk: true,
-        pending_uncompressed: 0,
     };
     let spawn_handle = handle.clone();
     handle.spawn(async move {
@@ -1082,16 +1293,17 @@ fn spawn_stream_pump(
                         return;
                     }
                 };
+            let tx_step = tx.clone();
             let step_res = with_deadline(
                 deadline,
                 spawn_handle.spawn_blocking(move || {
-                    let res = state.step();
-                    (state, res)
+                    let outcome = drive_until_backpressure(&mut state, &tx_step, deadline);
+                    (state, outcome)
                 }),
             )
             .await;
             drop(permit);
-            let (next_state, res) = match step_res {
+            let (next_state, outcome) = match step_res {
                 Some(Ok(pair)) => pair,
                 Some(Err(join_err)) => {
                     drop(tx.try_send(Err(io::Error::other(format!(
@@ -1108,28 +1320,37 @@ fn spawn_stream_pump(
                 }
             };
             state = next_state;
-            let (chunks, done) = match res {
-                Ok(pair) => pair,
-                Err(err) => {
+            match outcome {
+                StepOutcome::Done | StepOutcome::Closed => return,
+                StepOutcome::TimedOut => {
+                    drop(tx.try_send(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "list stream request deadline exceeded",
+                    ))));
+                    return;
+                }
+                StepOutcome::Failed(err) => {
                     drop(with_deadline(deadline, tx.send(Err(err))).await);
                     return;
                 }
-            };
-            for chunk in chunks {
-                match with_deadline(deadline, tx.send(Ok(chunk))).await {
-                    Some(Ok(())) => {}
-                    Some(Err(_closed)) => return,
-                    None => {
-                        drop(tx.try_send(Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "list stream request deadline exceeded",
-                        ))));
+                StepOutcome::Backpressure { pending, done } => {
+                    for chunk in pending {
+                        match with_deadline(deadline, tx.send(Ok(chunk))).await {
+                            Some(Ok(())) => {}
+                            Some(Err(_closed)) => return,
+                            None => {
+                                drop(tx.try_send(Err(io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    "list stream request deadline exceeded",
+                                ))));
+                                return;
+                            }
+                        }
+                    }
+                    if done {
                         return;
                     }
                 }
-            }
-            if done {
-                return;
             }
         }
     });
@@ -1387,5 +1608,58 @@ mod tests {
         };
         assert!(head_sr.body.recv().await.is_none());
         assert_eq!(head_sr.headers, sr.headers);
+    }
+
+    #[test]
+    fn zstd_pump_completes_in_bounded_steps_and_visits_each_item_once() {
+        let items = ErasedVec::from_typed(sample_configmaps(500, 4096));
+        let mut visited = 0usize;
+        items
+            .for_each_item_from(495, &mut |i, _| {
+                assert_eq!(i, 495 + visited);
+                visited += 1;
+                Ok(visited < 3)
+            })
+            .unwrap();
+        assert_eq!(visited, 3);
+
+        let ops = crate::erased::kind_ops_of::<rk_api_core::ConfigMap>();
+        let n = negotiate("application/json", EndpointKind::List).unwrap();
+        let (prefix, suffix) = json_list_envelope(ops, &ListMeta::default(), n)
+            .unwrap()
+            .unwrap();
+        let mut state = PumpState {
+            source: StreamSource::JsonItems {
+                items,
+                is_partial: false,
+                meta_version: n.meta_version,
+                prefix,
+                suffix,
+            },
+            sink: Some(BufCompressSink::new(ContentEncoding::Zstd).unwrap()),
+            staged: Vec::with_capacity(4096),
+            index: 0,
+            header_written: false,
+            first_chunk: true,
+        };
+        let mut steps = 0usize;
+        loop {
+            steps += 1;
+            let (chunks, done) = state.step().unwrap();
+            if steps == 1 {
+                assert!(
+                    !chunks.is_empty(),
+                    "first step must flush promptly for TTFB"
+                );
+            }
+            if done {
+                break;
+            }
+            assert!(steps <= 16, "pump spun on compressed stream: {steps} steps");
+        }
+        assert!(
+            steps <= 16,
+            "expected <= 16 steps for 2 MiB zstd, got {steps}"
+        );
     }
 }

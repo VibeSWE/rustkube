@@ -20,8 +20,9 @@ use crate::proto::etcdserverpb::{
     HashRequest, HashResponse, LeaseGrantRequest, LeaseGrantResponse, LeaseKeepAliveRequest,
     LeaseKeepAliveResponse, LeaseLeasesRequest, LeaseLeasesResponse, LeaseRevokeRequest,
     LeaseRevokeResponse, LeaseTimeToLiveRequest, LeaseTimeToLiveResponse, MemberListRequest,
-    MemberListResponse, PutRequest, PutResponse, RangeRequest, RangeResponse, StatusRequest,
-    StatusResponse, TxnRequest, TxnResponse, WatchRequest, WatchResponse,
+    MemberListResponse, PutRequest, PutResponse, RangeRequest, RangeResponse, SnapshotRequest,
+    SnapshotResponse, StatusRequest, StatusResponse, TxnRequest, TxnResponse, WatchRequest,
+    WatchResponse,
 };
 use crate::proto::grpc_health_v1::{HealthCheckRequest, HealthCheckResponse};
 
@@ -301,6 +302,25 @@ impl EtcdClient {
         self.unary("/etcdserverpb.Maintenance/HashKV", req)
             .await
             .map(Response::into_inner)
+    }
+
+    /// `/etcdserverpb.Maintenance/Snapshot` (server-streaming raw bbolt DB chunks).
+    pub async fn snapshot(
+        &mut self,
+        req: SnapshotRequest,
+    ) -> ShimResult<Streaming<SnapshotResponse>> {
+        self.inner.ready().await.map_err(|e| {
+            Box::new(Status::unavailable(format!(
+                "client channel not ready: {e}"
+            )))
+        })?;
+        let codec = ProstCodec::<SnapshotRequest, SnapshotResponse>::default();
+        let path = PathAndQuery::from_static("/etcdserverpb.Maintenance/Snapshot");
+        self.inner
+            .server_streaming(Request::new(req), path, codec)
+            .await
+            .map(Response::into_inner)
+            .map_err(Box::new)
     }
 
     /// `/etcdserverpb.Cluster/MemberList`

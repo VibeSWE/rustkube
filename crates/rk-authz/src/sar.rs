@@ -414,15 +414,16 @@ fn rbac_rules_for(snapshot: &RbacSnapshot, user: &Subject<'_>, namespace: &str) 
 
 impl Authorizer for RbacAuthorizer {
     fn decide(&self, attrs: &Attributes<'_>) -> Decision {
-        rbac_decide(&self.store.load(), attrs)
+        self.store.with_current(|s| rbac_decide(s, attrs))
     }
 
     fn explain(&self, attrs: &Attributes<'_>) -> AuthorizerResult {
-        rbac_explain(&self.store.load(), attrs)
+        self.store.with_current(|s| rbac_explain(s, attrs))
     }
 
     fn rules_for(&self, user: &Subject<'_>, namespace: &str) -> RuleResolution {
-        rbac_rules_for(&self.store.load(), user, namespace)
+        self.store
+            .with_current(|s| rbac_rules_for(s, user, namespace))
     }
 }
 

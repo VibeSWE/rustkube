@@ -26,7 +26,9 @@
 //! the validated remote OpenAPI documents are merged.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
+
+use arc_swap::ArcSwap;
 
 use bytes::Bytes;
 use rk_wire::WireFormat;
@@ -684,7 +686,7 @@ impl CatalogSnapshot {
 /// The live, swappable catalog (see the module docs).
 #[derive(Clone, Debug)]
 pub struct ApiCatalog {
-    current: Arc<RwLock<Arc<CatalogSnapshot>>>,
+    current: Arc<ArcSwap<CatalogSnapshot>>,
 }
 
 impl Default for ApiCatalog {
@@ -698,20 +700,20 @@ impl ApiCatalog {
     #[must_use]
     pub fn builtin() -> Self {
         Self {
-            current: Arc::new(RwLock::new(Arc::new(CatalogSnapshot::new(
+            current: Arc::new(ArcSwap::from_pointee(CatalogSnapshot::new(
                 1,
                 State {
                     groups: builtin_groups(),
                     ..State::default()
                 },
-            )))),
+            ))),
         }
     }
 
     /// The current snapshot.
     #[must_use]
     pub fn snapshot(&self) -> Arc<CatalogSnapshot> {
-        Arc::clone(&self.current.read().unwrap_or_else(PoisonError::into_inner))
+        self.current.load_full()
     }
 
     /// The current generation.
@@ -1040,11 +1042,8 @@ impl ApiCatalog {
             }
             normalize(&mut st.groups);
             let next = Arc::new(CatalogSnapshot::new(cur.generation + 1, st));
-            let mut w = self.current.write().unwrap_or_else(PoisonError::into_inner);
-            if Arc::ptr_eq(&w, &cur) {
-                let old = core::mem::replace(&mut *w, next);
-                drop(w);
-                drop(old);
+            let prev = self.current.compare_and_swap(&cur, next);
+            if Arc::ptr_eq(&prev, &cur) {
                 return true;
             }
         }

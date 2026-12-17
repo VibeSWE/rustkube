@@ -5,6 +5,7 @@
     "": {
       "name": "rustkube-console",
       "dependencies": {
+        "@tanstack/preact-hotkeys": "^1.0.0",
         "@tanstack/query-core": "5.108.7",
         "preact": "11.3.0",
       },
@@ -115,6 +116,10 @@
     "@rolldown/pluginutils": ["@rolldown/pluginutils@1.1.2", "", {}, "sha512-9r1cDtD0TxNBF9lVoW3Xj29xy+K+6581w4SN++wpqCDp+PG7i6hL1iU6H3pxy0ULkApALahn4s8uvN/AsKAIWA=="],
 
     "@rollup/pluginutils": ["@rollup/pluginutils@5.6.1", "", { "dependencies": { "@types/estree": "^1.0.0", "estree-walker": "^2.0.2", "picomatch": "^4.0.4" }, "peerDependencies": { "rollup": "^1.20.0||^2.0.0||^3.0.0||^4.0.0||^5.0.0" }, "optionalPeers": ["rollup"] }, "sha512-UlITTvTz384lAedpWucinI8jncqZ8tTf4CqupMVwu5NAoLYkugx4qQuw6WhST2gYKjg5UKiklmg32imWF2bX8Q=="],
+
+    "@tanstack/hotkeys": ["@tanstack/hotkeys@1.0.0", "", {}, "sha512-EiIszTYLfrJOTLAE0TbN/W3a+1nnB/va8HaobUQbNYZy9oxh/cJ7lzC8JT98QPJFzoskWLpNOIjTb3pJvYGCrw=="],
+
+    "@tanstack/preact-hotkeys": ["@tanstack/preact-hotkeys@1.0.0", "", { "dependencies": { "@tanstack/hotkeys": "1.0.0" }, "peerDependencies": { "preact": ">=10.5.2" } }, "sha512-WuvtZ1e9KwZXfIVZ+CL6b+3Ziw+aFec4l22hBarzah36XS5kMHCLsb/85uvYY1ZukVOhnMDIVs/7JuHmOTDT5w=="],
 
     "@tanstack/query-core": ["@tanstack/query-core@5.108.7", "", {}, "sha512-xtKF9iDnfshAv9PCytGLAjt7CmZASPhDLa+7CacrrvvAo4ZEMyIlYxM0hcXHsWjoMzbLuPlqcgungQibpaDsyA=="],
 

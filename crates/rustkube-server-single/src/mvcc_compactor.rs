@@ -10,6 +10,24 @@ use rk_raft_store::OpenReport;
 use rk_wal::{CacheMiss, CacheOutcome, CacheWrite, CheckFailure, ProbeOutcome, SyncMode};
 use tokio::task::JoinHandle;
 
+/// Parses `--compaction-interval` and `--compaction-retention`.
+pub(crate) fn apply(
+    cfg: &mut crate::config::ServerConfig,
+    flag: &str,
+    value: &str,
+) -> Option<Result<(), crate::error::ServerError>> {
+    let cfg = &mut cfg.compaction;
+    match flag {
+        "--compaction-interval" => {
+            Some(crate::cli::parse_duration(flag, value).map(|d| cfg.interval = d))
+        }
+        "--compaction-retention" => {
+            Some(crate::cli::parse_duration(flag, value).map(|d| cfg.retention = d))
+        }
+        _ => None,
+    }
+}
+
 /// Spawns the periodic time-based MVCC compactor over `store` (generic over any
 /// [`rk_store_api::KvStore`]; planning follows its durable/replicated floor),
 /// recording latency into `etcd_request_duration_seconds{operation="compact"}`

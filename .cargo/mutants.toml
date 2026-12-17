@@ -14,6 +14,9 @@ exclude_globs = [
   "**/benches/**",
   "**/examples/**",
   "crates/*-spike/**",
+  # Verbatim relocation from crates/rustkube/src/migrate/export_bolt.rs (outside
+  # baseline.json); its bbolt round-trip tests live in rustkube and rk-etcd-shim.
+  "crates/rk-raft-store-snapshot/src/etcd_bolt.rs",
 ]
 
 # Mutants whose survival says nothing about a decision. Matched against the

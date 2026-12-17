@@ -15,6 +15,7 @@ path = "src/main.rs"
 rk-store-api.workspace = true
 rk-mvcc-cacher.workspace = true
 rk-raft-store.workspace = true
+rk-raft-store-snapshot.workspace = true
 rk-wal.workspace = true
 bytes.workspace = true
 prost = "0.13"

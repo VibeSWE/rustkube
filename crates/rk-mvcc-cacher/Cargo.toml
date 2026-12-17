@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 rk-store-api.workspace = true
 rk-meta-soa.workspace = true
+arc-swap.workspace = true
 bytes.workspace = true
 
 [dev-dependencies]

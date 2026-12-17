@@ -1,21 +1,15 @@
 #!/usr/bin/env python3
 """Fetch the latest Cargo vs Forge HTML benchmark artifact for GitHub Pages.
 
-Invoked by `.github/workflows/dashboard.yml` right before `upload-pages-artifact`
-so the latest `cargo-vs-forge-report` HTML report is served directly at
-`/bench/` without needing to download and unzip an Actions artifact.
+The Astro benchmark page uses meta.json to display the self-contained report
+or a fallback if an artifact is unavailable. Keep index.html owned by Astro.
 
-    fetch_bench_report.py --repo OWNER/NAME --out-dir dashboard/bench [--token TOKEN]
-
-Failures (missing token, no successful run yet, expired artifacts, or transient
-API errors) write a clean placeholder `index.html` and exit 0 so the rest of
-the GitHub Pages dashboard deploy is never blocked.
+    fetch_bench_report.py --repo OWNER/NAME --out-dir dashboard/public/bench [--token TOKEN]
 """
 from __future__ import annotations
 
 import argparse
 import datetime as _dt
-import html as _html
 import io
 import json
 import os
@@ -109,39 +103,6 @@ def _extract_allowlisted(archive_bytes: bytes) -> dict[str, bytes]:
     return extracted
 
 
-def _render_placeholder(repo: str, reason: str) -> str:
-    actions_url = f"https://github.com/{repo}/actions/workflows/{WORKFLOW_FILE}"
-    return f"""<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>RustKube — Cargo vs Forge Benchmark</title>
-  <link rel="stylesheet" href="../style.css">
-</head>
-<body>
-  <header class="top">
-    <div>
-      <h1>Cargo vs Forge Benchmark</h1>
-      <p class="sub">No published benchmark report available yet.</p>
-    </div>
-    <div class="actions">
-      <a class="button" href="../">Dashboard</a>
-      <a class="button" href="{_html.escape(actions_url, quote=True)}" rel="noreferrer">Actions Workflow</a>
-    </div>
-  </header>
-  <main>
-    <section class="panel">
-      <h2>Report not yet published</h2>
-      <p class="empty">{_html.escape(reason)}</p>
-      <p class="meta">Trigger <strong>Benchmark (Cargo vs Forge)</strong> from GitHub Actions; once it completes, this page updates automatically.</p>
-    </section>
-  </main>
-</body>
-</html>
-"""
-
-
 def _write_atomic(path: pathlib.Path, content: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
@@ -193,7 +154,6 @@ def publish_latest_bench_report(
 
         if chosen_run is None or chosen_artifact is None:
             meta["reason"] = f"No non-expired '{ARTIFACT_NAME}' artifact found in recent successful runs."
-            _write_atomic(out_dir / "index.html", _render_placeholder(repo, meta["reason"]).encode("utf-8"))
             _write_atomic(out_dir / "meta.json", (json.dumps(meta, indent=2, sort_keys=True) + "\n").encode("utf-8"))
             return meta
 
@@ -202,13 +162,11 @@ def publish_latest_bench_report(
         html_bytes = extracted.get("cargo-vs-forge-report.html")
         if not html_bytes:
             meta["reason"] = f"Artifact '{ARTIFACT_NAME}' on run #{chosen_run.get('run_number')} did not contain cargo-vs-forge-report.html."
-            _write_atomic(out_dir / "index.html", _render_placeholder(repo, meta["reason"]).encode("utf-8"))
             _write_atomic(out_dir / "meta.json", (json.dumps(meta, indent=2, sort_keys=True) + "\n").encode("utf-8"))
             return meta
 
         for name, data in extracted.items():
             _write_atomic(out_dir / name, data)
-        _write_atomic(out_dir / "index.html", html_bytes)
 
         meta.update({
             "published": True,
@@ -225,7 +183,6 @@ def publish_latest_bench_report(
         return meta
     except Exception as exc:  # noqa: BLE001 - never block dashboard Pages deploy
         meta["reason"] = f"Failed to fetch latest benchmark artifact: {exc}"
-        _write_atomic(out_dir / "index.html", _render_placeholder(repo, meta["reason"]).encode("utf-8"))
         _write_atomic(out_dir / "meta.json", (json.dumps(meta, indent=2, sort_keys=True) + "\n").encode("utf-8"))
         return meta
 
@@ -233,7 +190,7 @@ def publish_latest_bench_report(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--repo", default=REPO_DEFAULT)
-    parser.add_argument("--out-dir", type=pathlib.Path, default=pathlib.Path("dashboard/bench"))
+    parser.add_argument("--out-dir", type=pathlib.Path, default=pathlib.Path("dashboard/public/bench"))
     parser.add_argument("--token", default=os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN"))
     parser.add_argument("--branch", default="main")
     args = parser.parse_args(argv)
@@ -241,11 +198,11 @@ def main(argv: list[str] | None = None) -> int:
     meta = publish_latest_bench_report(args.repo, args.out_dir, args.token, preferred_branch=args.branch)
     if meta["published"]:
         print(
-            f"published {args.out_dir / 'index.html'} from run #{meta['run_number']} "
+            f"downloaded {args.out_dir / 'cargo-vs-forge-report.html'} from run #{meta['run_number']} "
             f"({meta['head_branch']}@{str(meta.get('head_sha') or '')[:7]})"
         )
     else:
-        print(f"wrote placeholder {args.out_dir / 'index.html'}: {meta['reason']}")
+        print(f"report unavailable, wrote {args.out_dir / 'meta.json'}: {meta['reason']}")
     return 0
 
 

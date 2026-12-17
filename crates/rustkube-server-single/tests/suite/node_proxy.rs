@@ -73,7 +73,7 @@ impl Cluster {
         }
         tweak(&mut cfg, dir.path());
         let node_ip = cfg.node_ip;
-        let handle = SingleNodeServer::start(cfg).await.unwrap();
+        let handle = Box::pin(SingleNodeServer::start(cfg)).await.unwrap();
         let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
         let kc_yaml = std::fs::read_to_string(handle.kubeconfig_path()).unwrap();
         let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();

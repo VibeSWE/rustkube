@@ -75,7 +75,7 @@ fn parse_query(query: Option<&str>) -> Result<SnapshotQuery, String> {
                 };
             }
             "minRevision" => {
-                let n = v.parse::<u64>().map_err(|_| {
+                let n = v.parse::<u64>().map_err(|_err| {
                     format!("invalid minRevision {v:?}: expected an unsigned integer")
                 })?;
                 min_revision = Some(Revision(n));
@@ -147,10 +147,10 @@ impl ChannelWriter {
                 "snapshot client disconnected",
             )),
             Err(_) => {
-                let _ = self.tx.try_send(Err(io::Error::new(
+                drop(self.tx.try_send(Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "snapshot client stalled",
-                )));
+                ))));
                 Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "snapshot client stalled",
@@ -218,7 +218,7 @@ fn spawn_stream(
                 })
             });
         if let Err(e) = res {
-            let _ = tx_err.try_send(Err(io::Error::other(e.to_string())));
+            drop(tx_err.try_send(Err(io::Error::other(e.to_string()))));
             let _ = (&caller, head_rev);
         }
         drop(cw);
@@ -244,7 +244,7 @@ fn spawn_stream(
 }
 
 /// Handles `POST /raft/snapshot` on the authenticated API listener.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) async fn handle_raft_snapshot(
     ha_store: Option<&Arc<HaRaftStore>>,
     single_store: Option<&RaftStore>,
@@ -429,7 +429,13 @@ pub(super) async fn handle_raft_snapshot(
         };
         (captured, meta, SourceIdentity::default(), true)
     } else {
-        unreachable!("checked above");
+        return status_err(
+            accept,
+            501,
+            "NotImplemented",
+            "online snapshots are not supported by this storage backend".to_owned(),
+            None,
+        );
     };
 
     if let Some(min_rev) = parsed.min_revision {

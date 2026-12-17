@@ -1,0 +1,23 @@
+---
+import StarlightPage from '@astrojs/starlight/components/StarlightPage.astro'
+
+const base = import.meta.env.BASE_URL
+const url = new URL(base + '404.html', Astro.site).href
+---
+
+<StarlightPage frontmatter={{
+  title: 'Page not found',
+  template: 'splash',
+  pagefind: false,
+  head: [
+    { tag: 'meta', attrs: { name: 'robots', content: 'noindex' } },
+    { tag: 'link', attrs: { rel: 'canonical', href: url } },
+    { tag: 'meta', attrs: { property: 'og:url', content: url } },
+  ],
+}}>
+  <p>
+    Search the guides or start from the <a href={base + 'docs/'}>documentation overview</a>.
+    For test results, visit the <a href={base}>CI dashboard</a> or the
+    <a href={base + 'bench/'}>benchmark report</a>.
+  </p>
+</StarlightPage>

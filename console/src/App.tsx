@@ -260,7 +260,7 @@ function ConsoleApp() {
           <EventsView namespace={namespace} search={search} onInspect={setDrawerTarget} />
         )}
         {route.page === 'topology' && (
-          <TopologyView namespace={namespace} onInspect={setDrawerTarget} />
+          <TopologyView namespace={namespace} search={search} onInspect={setDrawerTarget} />
         )}
         {route.page === 'explore' && <ExploreCatalogView search={search} />}
         {route.page === 'explore-list' && (

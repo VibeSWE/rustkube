@@ -286,6 +286,30 @@ fn self_subject_rules_review_lists_effective_rules() {
 }
 
 #[test]
+fn rbac_authorizer_rules_for_tracks_current_snapshot() {
+    let snap = realistic_cache().compile();
+    let expected = snap.clone();
+    let store = Arc::new(SnapshotStore::new(snap));
+    let rbac = RbacAuthorizer::new(Arc::clone(&store));
+    let me = identity(
+        "system:serviceaccount:ml:app",
+        &["system:serviceaccounts", "system:authenticated"],
+    );
+    let subject = rk_authz::Subject::from_identity(&me);
+
+    let got = rbac.rules_for(&subject, "ml");
+    assert_eq!(got, Authorizer::rules_for(&expected, &subject, "ml"));
+    assert!(!got.resource_rules.is_empty());
+    assert!(!got.non_resource_rules.is_empty());
+
+    store.store(rk_authz::RbacObjectCache::default().compile());
+    assert_eq!(
+        rbac.rules_for(&subject, "ml"),
+        rk_authz::RuleResolution::default()
+    );
+}
+
+#[test]
 fn authorizer_chain_is_default_deny_first_decision_wins() {
     let store = Arc::new(SnapshotStore::new(realistic_cache().compile()));
     let rbac: Arc<dyn Authorizer> = Arc::new(RbacAuthorizer::new(Arc::clone(&store)));

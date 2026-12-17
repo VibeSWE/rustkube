@@ -114,6 +114,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
+name = "arc-swap"
+version = "1.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1557,6 +1566,7 @@ dependencies = [
 name = "rk-apf"
 version = "0.0.1"
 dependencies = [
+ "arc-swap",
  "http",
  "proptest",
  "rk-api-flowcontrol",
@@ -1778,6 +1788,7 @@ dependencies = [
 name = "rk-apiserver"
 version = "0.0.1"
 dependencies = [
+ "arc-swap",
  "base64",
  "bytes",
  "flate2",
@@ -1924,6 +1935,7 @@ dependencies = [
 name = "rk-authz"
 version = "0.0.1"
 dependencies = [
+ "arc-swap",
  "proptest",
  "rk-api-authorization",
  "rk-api-core",
@@ -2192,6 +2204,7 @@ dependencies = [
  "rk-dst",
  "rk-mvcc-cacher",
  "rk-raft-store",
+ "rk-raft-store-snapshot",
  "rk-store-api",
  "rk-wal",
  "rustix 1.1.6",
@@ -2336,6 +2349,7 @@ dependencies = [
 name = "rk-mvcc-cacher"
 version = "0.0.1"
 dependencies = [
+ "arc-swap",
  "bytes",
  "proptest",
  "rk-dst",

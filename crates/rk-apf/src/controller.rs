@@ -4,7 +4,9 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use arc_swap::ArcSwap;
 
 use rk_api_flowcontrol::{
     FlowSchema, FlowSchemaStatus, PriorityLevelConfiguration, PriorityLevelConfigurationStatus,
@@ -67,18 +69,16 @@ impl ApfSnapshot {
     }
 }
 
-/// Atomic publication store for [`ApfSnapshot`] (zero-new-dependency `ArcSwap`
-/// idiom matching `rk-authz::SnapshotStore`).
+/// Atomic publication store for [`ApfSnapshot`] backed by [`ArcSwap`].
 ///
-/// [`Self::load`] clones a single `Arc` under a read lock held only for the
-/// pointer copy. The per-request path ([`ApfController::acquire`]) instead
-/// classifies under the read lock via `with_current` (no `Arc` refcount
-/// traffic, no snapshot pinned while queued) and releases it before any
-/// `.await`. Replaced snapshots are dropped outside the write lock while
-/// in-flight requests safely finish on the persistent [`QueueSetPool`].
+/// The per-request path ([`ApfController::acquire`]) classifies via
+/// `with_current` (`ArcSwap::load` guard: wait-free, zero `Arc` refcount
+/// traffic, no snapshot pinned while queued). Replaced snapshots are returned
+/// to the caller and dropped outside any lock while in-flight requests safely
+/// finish on the persistent [`QueueSetPool`].
 #[derive(Debug)]
 pub struct SnapshotStore {
-    current: RwLock<Arc<ApfSnapshot>>,
+    current: ArcSwap<ApfSnapshot>,
 }
 
 impl SnapshotStore {
@@ -86,7 +86,7 @@ impl SnapshotStore {
     #[must_use]
     pub fn new(initial: Arc<ApfSnapshot>) -> Self {
         Self {
-            current: RwLock::new(initial),
+            current: ArcSwap::new(initial),
         }
     }
 
@@ -94,24 +94,21 @@ impl SnapshotStore {
     #[inline]
     #[must_use]
     pub fn load(&self) -> Arc<ApfSnapshot> {
-        let guard = self.current.read().unwrap_or_else(PoisonError::into_inner);
-        Arc::clone(&guard)
+        self.current.load_full()
     }
 
-    /// Runs `f` on the current [`ApfSnapshot`] under the read lock without
+    /// Runs `f` on the current [`ApfSnapshot`] using a wait-free guard without
     /// cloning its `Arc`. `f` must be short and synchronous (it can never
     /// `.await`: the guard is confined to this call).
     #[inline]
     fn with_current<R>(&self, f: impl FnOnce(&ApfSnapshot) -> R) -> R {
-        let guard = self.current.read().unwrap_or_else(PoisonError::into_inner);
+        let guard = self.current.load();
         f(&guard)
     }
 
-    /// Atomically swaps the published snapshot and drops the previous `Arc`
-    /// outside the write lock.
+    /// Atomically swaps the published snapshot and returns the previous `Arc`.
     pub fn swap(&self, next: Arc<ApfSnapshot>) -> Arc<ApfSnapshot> {
-        let mut guard = self.current.write().unwrap_or_else(PoisonError::into_inner);
-        core::mem::replace(&mut *guard, next)
+        self.current.swap(next)
     }
 }
 

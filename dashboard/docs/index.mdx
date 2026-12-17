@@ -1,0 +1,86 @@
+---
+title: RustKube documentation
+description: Get started with the RustKube API, run a Linux node and operate a highly available cluster.
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components'
+
+RustKube packages a Kubernetes-compatible control plane, node agent and container
+runtime in one Rust binary. Use standard `kubectl` and Helm on a single Linux
+host or a cluster with three control plane voters.
+
+## Get started
+
+<Tabs>
+  <TabItem label="Try the API" icon="laptop">
+
+    [Build the binary](quickstart/#build-the-binary) and start a local API server as your regular user.
+    The fake runtime simulates pod status without running containers.
+
+    ```sh
+    ./target/release/rustkube server --fake-runtime \
+      --data-dir "$HOME/.local/share/rustkube-demo" \
+      --bind-addr 127.0.0.1:17643 --no-metrics
+    ```
+
+    [Connect with kubectl and check readiness](quickstart/#try-the-api-without-root)
+
+  </TabItem>
+  <TabItem label="Run a node" icon="server">
+
+    Use a dedicated Linux host with cgroup v2. Check the [host and port requirements](requirements/)
+    and [install RustKube and the CNI plugins](quickstart/#run-a-real-node) before starting the server.
+
+    ```sh
+    sudo rustkube server
+    ```
+
+    [Deploy and verify your first workload](quickstart/#run-a-real-node)
+
+  </TabItem>
+</Tabs>
+
+## Operate a cluster
+
+- [Check cluster health](operations/#establish-a-baseline) and [diagnose a failed request](operations/#troubleshooting).
+- [Back up a running cluster](recovery/#online-backup-single-node-and-ha) or [recover from a cold backup](recovery/#ha-cold-backup-and-reseeding-disaster-recovery).
+- [Rehearse a restore](recovery/#rehearse-a-single-node-restore) before [upgrading a node](operations/#upgrade-a-single-node).
+- [Maintain quorum during an HA upgrade](operations/#maintain-ha-quorum).
+
+## Why another Kubernetes?
+
+- **Compatibility.** Use stock Kubernetes clients, CNI and CSI plugins, and
+  native `application/vnd.kubernetes.protobuf` on the wire.
+- **Small footprint.** There is no Go garbage collector or per-pod shim process.
+  The watch cache shares immutable objects between watchers.
+- **Fewer moving parts.** Embedded Raft replaces etcd. The scheduler,
+  controllers, kubelet and proxy can all run in one process.
+
+## Architecture at a glance
+
+RustKube implements its own storage engine, wire codec and scheduler.
+
+| Concern | Implementation |
+|---|---|
+| API server | `rk-apiserver` handles REST, watch, SSA, CRDs, admission, RBAC and APF |
+| Durable state | `rk-wal`, `rk-raft-store` and `rk-mvcc-cacher` |
+| Consensus and HA | Multi-voter Raft with ReadIndex and TLS 1.3 |
+| Scheduling | `rk-scheduler-core` and event-driven `rk-scheduler` |
+| Controllers | `rk-controller-manager` |
+| Node agent | `rk-kubelet`, `rustkube-anchor`, `rustkube-rt`, `rustkube-oci` |
+| Networking | `rk-cni`, `rk-proxy` (nftables/eBPF), `rk-dns-wire` |
+| Storage | CSI node plugin, volume manager and built-in local CSI driver |
+
+Read the [architecture RFCs](https://github.com/VibeSWE/rustkube/tree/main/docs/architecture)
+for the design of each subsystem.
+
+## Conformance
+
+The Linux amd64 GNU package in prerelease
+[v0.0.1-rc.1](https://github.com/VibeSWE/rustkube/releases/tag/v0.0.1-rc.1)
+passed all 462 Kubernetes v1.37.3 conformance tests twice on fresh two-node
+clusters. The [release proof](https://github.com/VibeSWE/rustkube/releases/download/v0.0.1-rc.1/rustkube-v0.0.1-rc.1-conformance.zip)
+includes both serial reports and the tested package. CNCF certification is a separate process.
+
+See the [CI dashboard](../) for ongoing conformance runs and the
+[benchmark report](../bench/) for Cargo and Forge results.

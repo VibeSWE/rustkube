@@ -3135,8 +3135,10 @@ async fn ha_online_snapshot_from_follower_kms_rbac_and_quorum_loss() {
     // 5. Pull a linearizable snapshot from the FOLLOWER via RemoteClient::post_path_stream.
     let follower_kc = cluster.data_dirs[&follower].join("admin.kubeconfig");
     let client = RemoteClient::from_kubeconfig_file(&follower_kc).unwrap();
-    let mut ctx = RequestContext::default();
-    ctx.timeout = Some(Duration::from_secs(30));
+    let ctx = RequestContext {
+        timeout: Some(Duration::from_secs(30)),
+        ..Default::default()
+    };
     let mut stream = client
         .post_path_stream(
             &ctx,

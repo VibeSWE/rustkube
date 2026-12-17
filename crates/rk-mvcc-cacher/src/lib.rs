@@ -32,6 +32,7 @@ mod index;
 mod ring;
 mod watch;
 
+use arc_swap::ArcSwap;
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -715,7 +716,7 @@ pub(crate) struct Core {
     cfg: MvccConfig,
     /// Serializes commits, compaction and watcher registration.
     writer: Mutex<WriterState>,
-    current: RwLock<Arc<Snapshot>>,
+    current: ArcSwap<Snapshot>,
     pub(crate) ring: RwLock<DeltaRing>,
     pub(crate) hub: Mutex<watch::Registry>,
     pins: Mutex<PinTable>,
@@ -942,7 +943,7 @@ impl MvccCacherBuilder {
             core: Arc::new(Core {
                 cfg,
                 writer: Mutex::new(WriterState::default()),
-                current: RwLock::new(head),
+                current: ArcSwap::new(head),
                 ring: RwLock::new(DeltaRing::with_limits(rev, cfg.ring_limits())),
                 hub: Mutex::new(watch::Registry::with_budget(
                     cfg.watch_buffer_max_bytes,
@@ -1082,10 +1083,9 @@ impl MvccCacher {
         self.core.cfg
     }
 
-    /// The latest published snapshot (wait-free for practical purposes: one
-    /// uncontended read lock around an `Arc` clone).
+    /// The latest published snapshot (wait-free load via `ArcSwap`).
     pub fn snapshot(&self) -> Arc<Snapshot> {
-        read(&self.core.current).clone()
+        self.core.current.load_full()
     }
 
     fn now(&self) -> u64 {
@@ -1124,7 +1124,7 @@ impl MvccCacher {
 
     /// Counters.
     pub fn stats(&self) -> MvccStats {
-        let snap = self.snapshot();
+        let snap = self.core.current.load();
         let (ring_events, ring_bytes, ring_forced_evictions) = {
             let r = read(&self.core.ring);
             (r.len(), r.charged_bytes(), r.forced_evictions())
@@ -1177,7 +1177,7 @@ impl MvccCacher {
         }
         let core = &*self.core;
         let mut w = lock(&core.writer);
-        let snap = read(&core.current).clone();
+        let snap = core.current.load_full();
         let prev = snap.tree.get(&req.key).cloned();
         let ok = match req.expect {
             ExpectRev::Any => true,
@@ -1246,9 +1246,9 @@ impl MvccCacher {
                 let mut ix = write(ix);
                 let slice = has_labels.then_some(w.label_tmp.as_slice());
                 ix.apply_slice(delta.key(), delta.cur.as_deref(), slice);
-                *write(&core.current) = next;
+                core.current.store(next);
             }
-            None => *write(&core.current) = next,
+            None => core.current.store(next),
         }
         w.reset_label_scratch();
         #[cfg(test)]
@@ -1285,7 +1285,7 @@ impl MvccCacher {
     pub fn batch_txn_sync(&self, req: BatchTxnRequest) -> Result<BatchTxnResponse, StoreError> {
         let core = &*self.core;
         let mut w = lock(&core.writer);
-        let snap = read(&core.current).clone();
+        let snap = core.current.load_full();
 
         // Whole-store head fence first: the caller's reads were taken at exactly
         // `expect_head` (nothing commits in between under the writer lock).
@@ -1370,9 +1370,9 @@ impl MvccCacher {
                     let slice = range.and_then(|(lo, hi)| w.label_flat.get(lo..hi));
                     ix.apply_slice(delta.key(), delta.cur.as_deref(), slice);
                 }
-                *write(&core.current) = next;
+                core.current.store(next);
             }
-            None => *write(&core.current) = next,
+            None => core.current.store(next),
         }
         w.reset_label_scratch();
 
@@ -1431,7 +1431,7 @@ impl MvccCacher {
         }
         let core = &*self.core;
         let mut w = lock(&core.writer);
-        let snap = read(&core.current).clone();
+        let snap = core.current.load_full();
         let mut rev_u64 = snap.rev;
         let mut tree = snap.tree.clone();
         let mut staged = std::mem::take(&mut w.staged_revs);
@@ -1662,9 +1662,9 @@ impl MvccCacher {
                             }
                         }
                     }
-                    *write(&core.current) = next;
+                    core.current.store(next);
                 }
-                None => *write(&core.current) = next,
+                None => core.current.store(next),
             }
             let prev_floor = core.floor.swap(floor, Ordering::AcqRel);
             (floor, prev_floor, forced, evicted)
@@ -1880,7 +1880,7 @@ impl MvccCacher {
         key: &[u8],
         at: Option<Revision>,
     ) -> Result<(Option<KvEntry>, Revision), StoreError> {
-        let snap = self.snapshot();
+        let snap = self.core.current.load();
         let at = self.resolve_at(&snap, at)?;
         let cur = snap.tree.get(key);
         // Fast paths: the head itself, or a key untouched since `at`.
@@ -1960,7 +1960,7 @@ impl MvccCacher {
         prefix: &[u8],
         opts: ListPageOpts<'_>,
     ) -> Result<CountedPage, StoreError> {
-        let head = self.snapshot();
+        let head = self.core.current.load();
         let fresh_head = opts.at.is_none();
         let continuation = opts.require_lease && opts.at.is_some();
         let at = match (self.resolve_at(&head, opts.at), opts.at) {
@@ -2003,26 +2003,19 @@ impl MvccCacher {
             Some(l) => (Some(l.generation), l.snap, l.overlay),
             None => (None, None, None),
         };
-        let base = match pinned {
-            Some(pinned) => {
-                self.core.pin_hits.fetch_add(1, Ordering::Relaxed);
-                Some(pinned)
-            }
-            None if at == head.rev => Some(head.clone()),
-            None => None,
-        };
-        let (entries, more, remaining, overlay) = match &base {
-            Some(snap) => {
-                let (entries, more, remaining) = counted_page(&snap.tree, None, prefix, lo, limit);
-                (entries, more, remaining, None)
-            }
-            None => {
-                self.core.overlay_reads.fetch_add(1, Ordering::Relaxed);
-                let ov = self.historical_overlay(prefix, at, head.rev, cached)?;
-                let (entries, more, remaining) =
-                    counted_page(&head.tree, Some(&ov.map), prefix, lo, limit);
-                (entries, more, remaining, Some(ov))
-            }
+        let (entries, more, remaining, overlay) = if let Some(ref snap) = pinned {
+            self.core.pin_hits.fetch_add(1, Ordering::Relaxed);
+            let (entries, more, remaining) = counted_page(&snap.tree, None, prefix, lo, limit);
+            (entries, more, remaining, None)
+        } else if at == head.rev {
+            let (entries, more, remaining) = counted_page(&head.tree, None, prefix, lo, limit);
+            (entries, more, remaining, None)
+        } else {
+            self.core.overlay_reads.fetch_add(1, Ordering::Relaxed);
+            let ov = self.historical_overlay(prefix, at, head.rev, cached)?;
+            let (entries, more, remaining) =
+                counted_page(&head.tree, Some(&ov.map), prefix, lo, limit);
+            (entries, more, remaining, Some(ov))
         };
         // The overlay is cached only on a lease that serves a further page; the
         // last page drops it.
@@ -2048,6 +2041,7 @@ impl MvccCacher {
                     // A concurrent compaction may have raced this read: never
                     // lease below it.
                     if at >= self.core.floor.load(Ordering::Acquire) {
+                        let base = pinned.or_else(|| (at == head.rev).then(|| Arc::clone(&head)));
                         pins.insert(at, base, now, cfg.pin_ttl_ns, cfg.pin_capacity);
                         pins.stash_overlay(overlay, cfg.ring_max_events);
                     }
@@ -2089,7 +2083,7 @@ impl MvccCacher {
     ) -> Option<Selected> {
         let ix = read(self.core.index.as_ref()?);
         // Publication happens under the index write lock: this pair is consistent.
-        let snap = self.snapshot();
+        let snap = self.core.current.load();
         let entries = ix.select(&snap.tree, resource_prefix, namespace, sel)?;
         Some(Selected {
             entries,
@@ -2139,7 +2133,7 @@ impl MvccCacher {
         if self.core.watches_closed.load(Ordering::Acquire) {
             return Err(StoreError::Transient("watch closed: store shut down"));
         }
-        let head = read(&self.core.current).rev;
+        let head = self.core.current.load().rev;
         if from_rev.get() > head {
             return Err(StoreError::Transient("requested revision is in the future"));
         }
@@ -2163,7 +2157,7 @@ impl MvccCacher {
         if self.core.watches_closed.load(Ordering::Acquire) {
             return Err(StoreError::Transient("watch closed: store shut down"));
         }
-        let head = read(&self.core.current).rev;
+        let head = self.core.current.load().rev;
         MvccWatch::subscribe_locked(&self.core, head, prefixes, from_rev.get(), opts)
     }
 
@@ -2196,7 +2190,7 @@ impl MvccCacher {
         if self.core.watches_closed.load(Ordering::Acquire) {
             return Err(StoreError::Transient("watch closed: store shut down"));
         }
-        let snap = read(&self.core.current).clone();
+        let snap = self.core.current.load_full();
         MvccWatch::watch_list_locked(&self.core, &snap, prefixes, opts)
     }
 
@@ -2484,7 +2478,7 @@ impl KvStore for MvccCacher {
         // The published head snapshot: exactly what a latest `get` / `list_page`
         // reads, so `current_revision()` never regresses below a revision a latest
         // read already returned (read-your-writes / `read_index` coherence).
-        Revision(read(&self.core.current).rev)
+        Revision(self.core.current.load().rev)
     }
 
     fn watch_progress_revision(&self) -> Revision {

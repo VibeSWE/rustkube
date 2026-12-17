@@ -656,6 +656,9 @@ pub struct ServerConfig {
     /// interval and `5m` retention; setting `interval = 0` disables periodic
     /// compaction.
     pub compaction: rk_apiserver::CompactionConfig,
+    /// Periodic online `RKSNAP` snapshot schedule (`--snapshot-interval`,
+    /// `--snapshot-dir`, `--snapshot-retention`). Disabled by default (`interval = 0`).
+    pub snapshot_schedule: crate::snapshot_scheduler::SnapshotScheduleConfig,
     /// MVCC history budget (`--history-*`, F-075), shared by the single-node store
     /// and every HA replica.
     pub history: crate::history::HistoryBudget,
@@ -1198,6 +1201,7 @@ impl ServerConfig {
             allow_insecure_apiservice_tls: false,
             allow_loopback_kubelet_metrics: false,
             compaction: rk_apiserver::CompactionConfig::default(),
+            snapshot_schedule: crate::snapshot_scheduler::SnapshotScheduleConfig::default(),
             history: crate::history::HistoryBudget::default(),
             event_ttl: DEFAULT_EVENT_TTL,
             enable_aggregation: true,
@@ -1608,6 +1612,11 @@ impl ServerConfig {
         crate::lb::validate(self)?;
         self.validate_service_account_urls()?;
         self.validate_compaction()?;
+        if self.snapshot_schedule.is_enabled() && self.snapshot_schedule.retention == 0 {
+            return Err(err_config(
+                "--snapshot-retention must be at least 1 when --snapshot-interval is enabled",
+            ));
+        }
         self.history.validate()?;
         if self.admission_webhook_client_cert.is_some()
             != self.admission_webhook_client_key.is_some()

@@ -1,0 +1,95 @@
+---
+import StarlightPage from '@astrojs/starlight/components/StarlightPage.astro'
+import { publicDir } from 'astro:config/server'
+import { existsSync, readFileSync } from 'node:fs'
+
+const metadata = new URL('bench/meta.json', publicDir)
+const report = existsSync(metadata) ? JSON.parse(readFileSync(metadata, 'utf8')) : undefined
+const file = 'cargo-vs-forge-report.html'
+---
+
+<StarlightPage frontmatter={{
+  title: 'Cargo vs Forge',
+  description: 'Compare RustKube build time, binary size, throughput, latency and memory usage.',
+  template: 'splash',
+  pagefind: false,
+}}>
+  {report?.published ? (
+    <div class="report not-content">
+      <nav aria-label="Benchmark files">
+        <a href={file}>Open standalone report</a>
+        {report.files.includes('benchmark-results.json') &&
+          <a href="benchmark-results.json" download>Download JSON</a>}
+      </nav>
+      <iframe title="Interactive Cargo vs Forge benchmark report" src={file} allow="clipboard-write" />
+    </div>
+  ) : (
+    <>
+      <h2>Report not yet published</h2>
+      <p>{report?.reason || 'This build does not include a benchmark report.'}</p>
+      <p>
+        Check the <a href="https://github.com/VibeSWE/rustkube/actions/workflows/bench-cargo-vs-forge.yml">
+          benchmark workflow
+        </a> for results or return to the <a href="../">CI dashboard</a>.
+      </p>
+    </>
+  )}
+</StarlightPage>
+
+<script>
+  // Start the standalone report in the site's theme. Its own toggle still works.
+  const frame = document.querySelector<HTMLIFrameElement>('.report iframe')
+  if (frame) {
+    const root = document.documentElement
+    const syncTheme = () => {
+      const report = frame.contentDocument?.documentElement
+      if (report && root.dataset.theme) report.dataset.theme = root.dataset.theme
+    }
+    frame.addEventListener('load', syncTheme)
+    new MutationObserver(syncTheme).observe(root, { attributeFilter: ['data-theme'] })
+    syncTheme()
+  }
+</script>
+
+<style>
+  /* Keep the generated report's styles, interactive graphs and controls isolated. */
+  :global(main:has(.report)) {
+    --sl-content-width: 100%;
+    padding: 0;
+  }
+  :global(main:has(.report) .content-panel) {
+    padding: 0;
+  }
+  :global(main:has(.report) footer) {
+    display: none;
+  }
+  :global(main:has(.report) .content-panel:first-child) {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+  }
+  .report {
+    height: calc(100dvh - var(--sl-nav-height));
+    display: flex;
+    flex-direction: column;
+  }
+  nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--sp-4);
+    justify-content: center;
+    padding: var(--sp-2);
+    font-size: var(--text-sm);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  a {
+    color: var(--accent-text);
+  }
+  iframe {
+    width: 100%;
+    flex: 1;
+    border: 0;
+  }
+</style>

@@ -460,6 +460,16 @@ impl ErasedVec {
     ) -> ApiResult<()> {
         (self.ops.vec_for_each)(&*self.inner, f)
     }
+
+    /// Visits items starting at `start` in O(1), stopping early when `f`
+    /// returns `Ok(false)`.
+    pub(crate) fn for_each_item_from(
+        &self,
+        start: usize,
+        f: &mut dyn FnMut(usize, &dyn DynApiObj) -> ApiResult<bool>,
+    ) -> ApiResult<()> {
+        (self.ops.vec_for_each_from)(&*self.inner, start, f)
+    }
 }
 
 /// Static metadata and function-pointer table for one [`ApiKind`].
@@ -475,6 +485,7 @@ pub(crate) struct KindOps {
     pub supports_alternate_json: bool,
     pub noop_name_generator: bool,
     pub metadata_only_proto_decode: bool,
+    pub raw_proto_passthrough: bool,
 
     pub type_id: fn() -> TypeId,
     pub default_obj: fn() -> ErasedObj,
@@ -532,6 +543,11 @@ pub(crate) struct KindOps {
         fn(Box<dyn Any + Send + Sync>, ListMeta, WireFormat, MetaVersion) -> ApiResult<Vec<u8>>,
     pub vec_for_each:
         fn(&dyn Any, &mut dyn FnMut(usize, &dyn DynApiObj) -> ApiResult<()>) -> ApiResult<()>,
+    pub vec_for_each_from: fn(
+        &dyn Any,
+        usize,
+        &mut dyn FnMut(usize, &dyn DynApiObj) -> ApiResult<bool>,
+    ) -> ApiResult<()>,
 }
 
 impl KindOps {
@@ -556,6 +572,7 @@ pub(crate) const fn kind_ops_of<K: ApiKind>() -> &'static KindOps {
             supports_alternate_json: K::SUPPORTS_ALTERNATE_JSON,
             noop_name_generator: K::NOOP_NAME_GENERATOR,
             metadata_only_proto_decode: K::METADATA_ONLY_PROTO_DECODE,
+            raw_proto_passthrough: K::RAW_PROTO_PASSTHROUGH,
 
             type_id: TypeId::of::<K>,
             default_obj: || ErasedObj::new(K::default()),
@@ -721,6 +738,20 @@ pub(crate) const fn kind_ops_of<K: ApiKind>() -> &'static KindOps {
                 };
                 for (i, item) in items.iter().enumerate() {
                     f(i, item)?;
+                }
+                Ok(())
+            },
+            vec_for_each_from: |any, start, f| {
+                let Some(items) = any.downcast_ref::<Vec<K>>() else {
+                    return Ok(());
+                };
+                let Some(slice) = items.get(start..) else {
+                    return Ok(());
+                };
+                for (offset, item) in slice.iter().enumerate() {
+                    if !f(start + offset, item)? {
+                        break;
+                    }
                 }
                 Ok(())
             },

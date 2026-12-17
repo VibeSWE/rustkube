@@ -1,4 +1,7 @@
-# Quick start
+---
+title: Quick start
+description: Build RustKube, try the API without root or deploy a workload on a real Linux node.
+---
 
 Use the fake runtime to try the API without root. Use a dedicated host that meets the [node requirements](../requirements/) to run containers.
 
@@ -46,7 +49,7 @@ sudo apt-get install -y containernetworking-plugins
 sudo rustkube server
 ```
 
-Use `cni-plugins` on Arch or `containernetworking-plugins` on Fedora. The default real node listens on all interfaces on TCP 6443. Review [network ports](../requirements/) before exposing the host.
+Use `cni-plugins` on Arch or `containernetworking-plugins` on Fedora. The default real node listens on all interfaces on TCP 6443. Review [network ports](../requirements/#ports) before exposing the host.
 
 Wait for the printed `next:` line. In another shell that can read the generated admin kubeconfig, run that line and confirm the node is Ready before deploying a workload.
 
@@ -58,4 +61,4 @@ kubectl logs deployment/nginx
 kubectl delete deployment nginx
 ```
 
-The workload needs registry access. If it stalls, inspect [health and events](../operations/) before retrying. The default root data directory is `/var/lib/rustkube`.
+The workload needs registry access. If it stalls, inspect [health and events](../operations/#establish-a-baseline) before retrying. The default root data directory is `/var/lib/rustkube`.

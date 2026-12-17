@@ -386,6 +386,10 @@ rk-volume-manager = { path = "crates/rk-volume-manager" }
 rk-csi-local = { path = "crates/rk-csi-local" }
 rustkube-cri-client = { path = "crates/rustkube-cri-client" }
 # External crates — keep this list short. Every addition needs a reason.
+# Wait-free snapshot reads (`ArcSwap::load`) for read-mostly MVCC, RBAC, APF,
+# and catalog state (eliminates shared RwLock reader-count cache-line bouncing
+# while keeping `#![forbid(unsafe_code)]` across all shipped crates).
+arc-swap = { version = "1.9", default-features = false }
 bytes = "1.11"
 # Safe Linux syscall bindings (openat2, open_tree/move_mount/fsmount, fchownat, netlink, netns)
 # so node crates keep `#![forbid(unsafe_code)]` (Track 08/09: rk-cni, rk-mount, rk-projected).

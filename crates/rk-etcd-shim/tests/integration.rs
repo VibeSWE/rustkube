@@ -5506,3 +5506,96 @@ async fn raft_ha_replicated_leases_and_real_health_probes() {
         }
     }
 }
+
+#[tokio::test]
+async fn maintenance_snapshot_streams_valid_bbolt_with_remaining_bytes() {
+    use rk_etcd_shim::proto::etcdserverpb::SnapshotRequest;
+
+    let (mut client, handle) = start_default_server().await;
+
+    // Grant a lease and attach one key, plus 120 keys including a 40 KiB overflow value.
+    let lease = client
+        .lease_grant(LeaseGrantRequest { id: 0, ttl: 120 })
+        .await
+        .expect("lease_grant");
+    assert!(lease.id > 0);
+    client
+        .put(PutRequest {
+            key: b"/registry/events/default/ev-1".to_vec(),
+            value: b"event-payload".to_vec(),
+            lease: lease.id,
+            ..Default::default()
+        })
+        .await
+        .expect("put leased");
+
+    let mut last_rev = 0i64;
+    for i in 0..120u32 {
+        let value = if i == 17 {
+            vec![b'Z'; 40 * 1024 + 13]
+        } else {
+            format!("val-{i:04}").into_bytes()
+        };
+        let resp = client
+            .put(PutRequest {
+                key: format!("/registry/configmaps/default/cm-{i:04}").into_bytes(),
+                value,
+                ..Default::default()
+            })
+            .await
+            .expect("put");
+        last_rev = resp.header.unwrap().revision;
+    }
+
+    let mut stream = client
+        .snapshot(SnapshotRequest {})
+        .await
+        .expect("snapshot rpc");
+    let mut db = Vec::new();
+    let mut chunks = 0usize;
+    let mut first_rev = None;
+    let mut prev_remaining: Option<u64> = None;
+    let mut last_remaining = u64::MAX;
+    while let Some(msg) = stream.message().await.expect("snapshot chunk") {
+        if chunks == 0 {
+            let hdr = msg.header.expect("first chunk must carry header");
+            first_rev = Some(hdr.revision);
+        }
+        if let Some(prev) = prev_remaining {
+            assert_eq!(
+                prev,
+                msg.remaining_bytes + msg.blob.len() as u64,
+                "remaining_bytes must decrease by exact blob length"
+            );
+        }
+        prev_remaining = Some(msg.remaining_bytes);
+        last_remaining = msg.remaining_bytes;
+        db.extend_from_slice(&msg.blob);
+        chunks += 1;
+    }
+
+    assert_eq!(first_rev, Some(last_rev));
+    assert_eq!(
+        last_remaining, 0,
+        "final chunk must report remaining_bytes=0"
+    );
+    assert!(chunks >= 2, "expected multi-chunk stream, got {chunks}");
+    assert!(!db.is_empty());
+    assert_eq!(
+        db.len() % 4096,
+        0,
+        "Maintenance/Snapshot must stream raw bbolt pages without the 32-byte trailer"
+    );
+
+    // Check bbolt meta page 0 and page 1 headers (magic=0xED0CDAED, version=2, pageSize=4096).
+    for page_off in [0usize, 4096] {
+        let magic = u32::from_le_bytes(db[page_off + 16..page_off + 20].try_into().unwrap());
+        let version = u32::from_le_bytes(db[page_off + 20..page_off + 24].try_into().unwrap());
+        let page_size = u32::from_le_bytes(db[page_off + 24..page_off + 28].try_into().unwrap());
+        assert_eq!(magic, 0xED0C_DAED, "bad bbolt magic at page {page_off}");
+        assert_eq!(version, 2);
+        assert_eq!(page_size, 4096);
+    }
+
+    handle.shutdown().await;
+}

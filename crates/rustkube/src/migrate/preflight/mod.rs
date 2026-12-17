@@ -1,0 +1,1377 @@
+//! `rustkube migrate preflight`: strictly read-only, offline-capable preflight
+//! for a K3s to bare-metal RustKube cutover.
+//!
+//! Reuses `migrate import-snapshot`'s source reader ([`super::source`]),
+//! planner ([`super::plan`]), KMS validator ([`super::import_kms`]), read-only
+//! target layout check ([`super::write::check_target`]), plus
+//! `rustkube_server_single`'s CNI config decision (`default_cni`), CSI
+//! preflight (`csi`), and optional local host preflight (`diagnose`).
+//!
+//! **Offline & read-only guarantees:**
+//! - Never creates, modifies, locks, or deletes files or directories.
+//! - Never inspects host paths (`/etc/cni/net.d`, `/opt/cni/bin`,
+//!   `/var/lib/rancher/k3s/storage`, `/etc/rancher/k3s/registries.yaml`) unless
+//!   explicitly passed by flag (or `--check-local-host`).
+//! - Never follows untrusted hosts from snapshots or `registries.yaml`; the
+//!   only network activity is an explicit opt-in `--probe-registry` against a
+//!   loopback HTTP `host:port` (read-only `GET /v2/`, no credentials, no
+//!   redirects, status line only).
+//! - Never outputs Secret data, token values, `registries.yaml` credentials, or
+//!   the contents of backup/key/token files; free-text fields pass through
+//!   `rustkube_server_single::redact`.
+//! - Never claims a backup has been restored by checking its presence
+//!   (`restore_verified: false` everywhere, plus explicit `offline_limits`).
+//! - Never advises applying `local.csi.rustkube.io/ownership-handoff=true`
+//!   unless the operator explicitly attests `--old-writers-stopped`.
+
+mod backup;
+mod cni;
+mod registry;
+mod storage;
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+
+use rustkube_server_single::config::{DEFAULT_DATA_DIR, DEFAULT_NODE_NAME, ServerConfig};
+use rustkube_server_single::csi::{
+    K3S_LOCAL_PATH_ROOT, check_no_driver_csi_preflight, run_node_csi_preflight,
+};
+use rustkube_server_single::diagnose::{self, HostFacts, Severity};
+use rustkube_server_single::redact::{redact_text, redact_value};
+use rustkube_server_single::store::KmsConfig;
+use serde_json::{Value, json};
+
+use crate::{help, usage_or_json, wants_json};
+
+use super::import_kms::{self, KmsFlags};
+use super::plan::{self, Plan};
+use super::source::{self, Source};
+use super::{FLAG_NETWORK_POLICY, NetworkPolicyTarget, network_policy_count, write};
+
+/// Stable JSON schema version for `rustkube migrate preflight -o json`.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// Exit code when one or more blocker checks fail (matches `import-snapshot --precheck`).
+pub const EXIT_BLOCKED: u8 = 6;
+
+/// `rustkube migrate preflight --help`.
+pub const USAGE: &str = "\
+usage: rustkube migrate preflight [SOURCE] [flags]
+
+  Strictly read-only, offline-capable preflight for a K3s to bare-metal
+  RustKube cutover. Writes nothing, never touches live host paths unless
+  explicitly passed (or --check-local-host), and never probes registries
+  automatically.
+
+  SOURCE (optional) is an etcd v3 snapshot, K3s/kine state.db, or JSON bundle.
+  Omitted inputs are reported as `unverified` rather than silently passing.
+
+  Snapshot & target:
+      --format F                  auto (default) | etcd | sqlite | bundle
+      --data-dir DIR              target RustKube data dir (must be absent/empty
+                                  unless --force finishes an interrupted import)
+      --force                     allow an interrupted import's leftovers in --data-dir
+      --node-name NODE            target node name (for PV affinity & path checks)
+      --network-policy M          native (default) | external | off
+      --skip-rejects              treat non-mandatory snapshot rejects as warnings
+      --reissue-legacy-sa-tokens  plan clearing mutable legacy SA tokens (note:
+                                  rollback via export-snapshot stays BLOCKED)
+      --kms-key-file PATH         target server KMS key file (never printed)
+      --kms-config PATH           target server KMS config JSON
+      --kms-socket PATH           target server KMS v2 Unix socket
+      --kms-provider-name NAME    KMS provider name (with --kms-key-file/--kms-socket)
+      --kms-key-id ID             KMS key ID (with --kms-key-file)
+      --no-local-csi              target disables built-in local.csi.rustkube.io
+      --disable-agent             target is control-plane-only (no kubelet/CSI)
+      --check-local-host          opt in to running server diagnose::preflight on
+                                  this host (and defaulting CNI dirs if omitted)
+
+  CNI:
+      --cni-conf-dir DIR          CNI config dir to inspect (e.g. /etc/cni/net.d)
+      --cni-bin-dir DIR           CNI plugin dir to inspect (repeatable)
+      --no-default-cni            target disables RustKube's default 10-rustkube.conflist
+
+  Image registries:
+      --registries-config PATH    K3s registries.yaml (metadata only; no creds printed)
+      --insecure-registry H:P     loopback HTTP registry configured on target (repeatable)
+      --probe-registry H:P        explicit safe read-only GET /v2/ probe against a
+                                  loopback HTTP host:port (repeatable; never follows
+                                  untrusted hosts from snapshots or registries.yaml)
+
+  Local-path PVs & fencing:
+      --adopt-k3s-local-path      target starts with --adopt-k3s-local-path
+      --k3s-storage-root DIR      K3s local-path storage root to inspect on disk
+      --local-path-root DIR       additional local-path root to allow (repeatable)
+      --old-writers-stopped       operator attestation that K3s/k3s-agent, containerd,
+                                  and all old pod writers are stopped and fenced
+                                  (ownership-handoff advice is withheld without this)
+
+  Backups & restore prerequisites (presence/checksums only; NEVER claims restored):
+      --backup-snapshot PATH      control-plane backup snapshot (repeatable)
+      --pv-backup PV=PATH         separate PV data backup file/dir (repeatable)
+      --k3s-token-file PATH       K3s server token backup (existence only; unread)
+      --k3s-tls-backup PATH       K3s server TLS/PKI backup (existence only; unread)
+      --k3s-encryption-config P   K3s encryption config backup (existence only; unread)
+
+  Output:
+  -o, --output text|json          output format (default text)
+  -h, --help                      print this help and exit 0
+
+exit codes:
+  0  no blockers (inspect verdict/counts to distinguish pass, warn, and unverified)
+  1  I/O failure writing output
+  2  usage error
+  6  blocked (one or more blocker checks failed)
+";
+
+/// Outcome status of a single preflight check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Status {
+    /// Check passed with no issues.
+    Pass,
+    /// Non-blocking warning requiring operator attention.
+    Warn,
+    /// Could not be verified (missing input or offline-only limit).
+    Unverified,
+    /// Blocking issue that must be resolved before cutover.
+    Block,
+}
+
+impl Status {
+    /// Stable lowercase JSON name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Warn => "warn",
+            Self::Unverified => "unverified",
+            Self::Block => "block",
+        }
+    }
+
+    /// Short uppercase tag for human-readable output.
+    #[must_use]
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::Warn => "WARN",
+            Self::Unverified => "UNVERIFIED",
+            Self::Block => "BLOCK",
+        }
+    }
+}
+
+/// One structured, deterministic preflight check result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Check {
+    /// Stable dotted check identifier (e.g. `cni.plugins`).
+    pub id: &'static str,
+    /// Logical category (`snapshot`, `target`, `cni`, `registry`, `storage`, `workloads`, `secrets`, `backup`).
+    pub category: &'static str,
+    /// Check outcome status.
+    pub status: Status,
+    /// Concise, redacted summary message.
+    pub message: String,
+    /// Actionable, redacted remediation (empty when none is needed).
+    pub remediation: String,
+    /// Structured, deterministic, secret-free details.
+    pub details: Value,
+}
+
+impl Check {
+    pub(super) fn new(
+        status: Status,
+        id: &'static str,
+        category: &'static str,
+        message: impl Into<String>,
+        remediation: impl Into<String>,
+        details: Value,
+    ) -> Self {
+        let msg = message.into();
+        let rem = remediation.into();
+        Self {
+            id,
+            category,
+            status,
+            message: redact_text(&msg).into_owned(),
+            remediation: redact_text(&rem).into_owned(),
+            details,
+        }
+    }
+
+    pub(super) fn block(
+        id: &'static str,
+        category: &'static str,
+        message: impl Into<String>,
+        remediation: impl Into<String>,
+        details: Value,
+    ) -> Self {
+        Self::new(Status::Block, id, category, message, remediation, details)
+    }
+
+    pub(super) fn unverified(
+        id: &'static str,
+        category: &'static str,
+        message: impl Into<String>,
+        remediation: impl Into<String>,
+        details: Value,
+    ) -> Self {
+        Self::new(
+            Status::Unverified,
+            id,
+            category,
+            message,
+            remediation,
+            details,
+        )
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "category": self.category,
+            "status": self.status.as_str(),
+            "message": self.message,
+            "remediation": self.remediation,
+            "details": self.details,
+        })
+    }
+}
+
+/// Per-status counts across a [`Report`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    /// Checks with [`Status::Pass`].
+    pub pass: u64,
+    /// Checks with [`Status::Warn`].
+    pub warn: u64,
+    /// Checks with [`Status::Unverified`].
+    pub unverified: u64,
+    /// Checks with [`Status::Block`].
+    pub block: u64,
+}
+
+impl Counts {
+    /// Total number of checks.
+    #[must_use]
+    pub const fn total(self) -> u64 {
+        self.pass + self.warn + self.unverified + self.block
+    }
+}
+
+/// Complete preflight report.
+#[derive(Clone, Debug)]
+pub struct Report {
+    /// Ordered, deterministic list of check results.
+    pub checks: Vec<Check>,
+    /// Summary counts by status.
+    pub counts: Counts,
+    /// Overall verdict: `"blocked"`, `"unverified"`, `"warn"`, or `"pass"`.
+    pub verdict: &'static str,
+    /// `true` when every input-driven check was verified (only offline-only
+    /// limits remain `unverified`).
+    pub all_inputs_verified: bool,
+    /// `true` when `counts.block == 0`.
+    pub ok: bool,
+    /// Process exit code (`0` or [`EXIT_BLOCKED`]).
+    pub exit_code: u8,
+}
+
+impl Report {
+    fn from_checks(checks: Vec<Check>) -> Self {
+        let mut counts = Counts::default();
+        let mut input_unverified = false;
+        for c in &checks {
+            match c.status {
+                Status::Pass => counts.pass += 1,
+                Status::Warn => counts.warn += 1,
+                Status::Unverified => {
+                    counts.unverified += 1;
+                    if c.id != "backup.offline_evidence" {
+                        input_unverified = true;
+                    }
+                }
+                Status::Block => counts.block += 1,
+            }
+        }
+        let verdict = if counts.block > 0 {
+            "blocked"
+        } else if counts.unverified > 0 {
+            "unverified"
+        } else if counts.warn > 0 {
+            "warn"
+        } else {
+            "pass"
+        };
+        let ok = counts.block == 0;
+        Self {
+            checks,
+            counts,
+            verdict,
+            all_inputs_verified: !input_unverified,
+            ok,
+            exit_code: if ok { 0 } else { EXIT_BLOCKED },
+        }
+    }
+
+    /// Encodes the report as a single deterministic JSON object.
+    #[must_use]
+    pub fn to_json_value(&self) -> Value {
+        let checks: Vec<Value> = self.checks.iter().map(Check::to_json).collect();
+        let mut obj = serde_json::Map::new();
+        obj.insert("schema_version".to_owned(), json!(SCHEMA_VERSION));
+        obj.insert("ok".to_owned(), json!(self.ok));
+        obj.insert("command".to_owned(), json!("preflight"));
+        obj.insert("exit_code".to_owned(), json!(self.exit_code));
+        obj.insert("verdict".to_owned(), json!(self.verdict));
+        obj.insert("has_blockers".to_owned(), json!(self.counts.block > 0));
+        obj.insert("has_warnings".to_owned(), json!(self.counts.warn > 0));
+        obj.insert(
+            "has_unverified".to_owned(),
+            json!(self.counts.unverified > 0),
+        );
+        obj.insert(
+            "all_inputs_verified".to_owned(),
+            json!(self.all_inputs_verified),
+        );
+        obj.insert("restore_verified".to_owned(), json!(false));
+        obj.insert(
+            "counts".to_owned(),
+            json!({
+                "total": self.counts.total(),
+                "pass": self.counts.pass,
+                "warn": self.counts.warn,
+                "unverified": self.counts.unverified,
+                "block": self.counts.block,
+            }),
+        );
+        obj.insert("offline_limits".to_owned(), json!(backup::OFFLINE_LIMITS));
+        obj.insert("checks".to_owned(), Value::Array(checks));
+        if !self.ok {
+            obj.insert(
+                "error".to_owned(),
+                json!({
+                    "kind": "blocked",
+                    "exit_code": self.exit_code,
+                    "message": format!(
+                        "preflight blocked by {} check(s); resolve blockers before cutover",
+                        self.counts.block
+                    ),
+                }),
+            );
+        }
+        Value::Object(obj)
+    }
+}
+
+/// Parsed options for `rustkube migrate preflight`.
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    /// Optional K3s snapshot source path.
+    pub source: Option<PathBuf>,
+    /// Optional forced source format.
+    pub format: Option<source::Format>,
+    /// Optional target RustKube data dir.
+    pub data_dir: Option<PathBuf>,
+    /// Allow interrupted import leftovers in `data_dir`.
+    pub force: bool,
+    /// Optional target node name.
+    pub node_name: Option<String>,
+    /// Who enforces NetworkPolicies on the target.
+    pub network_policy: NetworkPolicyTarget,
+    /// Treat non-mandatory snapshot rejects as warnings.
+    pub skip_rejects: bool,
+    /// Plan clearing mutable legacy SA tokens (rollback remains blocked).
+    pub reissue_legacy_sa_tokens: bool,
+    /// Optional target KMS configuration.
+    pub kms: Option<KmsConfig>,
+    /// Target disables built-in `local.csi.rustkube.io`.
+    pub no_local_csi: bool,
+    /// Target is control-plane-only.
+    pub disable_agent: bool,
+    /// Opt in to running local `diagnose::preflight`.
+    pub check_local_host: bool,
+    /// Optional CNI config directory.
+    pub cni_conf_dir: Option<PathBuf>,
+    /// Repeatable CNI plugin directories.
+    pub cni_bin_dirs: Vec<PathBuf>,
+    /// Target disables RustKube's default CNI config.
+    pub no_default_cni: bool,
+    /// Optional K3s `registries.yaml` path.
+    pub registries_config: Option<PathBuf>,
+    /// Repeatable loopback HTTP insecure registries.
+    pub insecure_registries: Vec<String>,
+    /// Repeatable explicit opt-in loopback HTTP `/v2/` probe targets.
+    pub probe_registries: Vec<String>,
+    /// Target enables `--adopt-k3s-local-path`.
+    pub adopt_k3s_local_path: bool,
+    /// Optional K3s local-path storage root to inspect.
+    pub k3s_storage_root: Option<PathBuf>,
+    /// Repeatable additional local-path roots.
+    pub local_path_roots: Vec<PathBuf>,
+    /// Operator attestation that old writers are stopped and fenced.
+    pub old_writers_stopped: bool,
+    /// Repeatable control-plane backup snapshot paths.
+    pub backup_snapshots: Vec<PathBuf>,
+    /// Separate PV data backup paths keyed by PV name.
+    pub pv_backups: BTreeMap<String, PathBuf>,
+    /// Optional K3s token file backup path.
+    pub k3s_token_file: Option<PathBuf>,
+    /// Optional K3s TLS/PKI backup path.
+    pub k3s_tls_backup: Option<PathBuf>,
+    /// Optional K3s encryption config backup path.
+    pub k3s_encryption_config: Option<PathBuf>,
+    /// Emit JSON on stdout.
+    pub json: bool,
+}
+
+/// Runs `rustkube migrate preflight <args>`.
+pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
+    let as_json = wants_json(args);
+    let opts = match parse_args(args) {
+        Ok(Some(o)) => o,
+        Ok(None) => return help(out, USAGE),
+        Err(msg) => {
+            let safe = redact_text(&msg);
+            return usage_or_json(
+                out,
+                err,
+                as_json,
+                "preflight",
+                &format!("migrate preflight: {safe}"),
+                USAGE,
+            );
+        }
+    };
+    let report = evaluate(&opts);
+    let write_res = if opts.json {
+        writeln!(out, "{}", report.to_json_value())
+    } else {
+        write_human(out, &report)
+    };
+    match write_res {
+        Ok(()) => report.exit_code,
+        Err(e) => {
+            if !opts.json {
+                drop(writeln!(
+                    err,
+                    "rustkube migrate preflight: write failed: {e}"
+                ));
+            }
+            1
+        }
+    }
+}
+
+/// Evaluates all preflight checks for `opts` without mutating any state.
+#[must_use]
+pub fn evaluate(opts: &Options) -> Report {
+    let mut checks = Vec::new();
+
+    let loaded = evaluate_snapshot(opts, &mut checks);
+    checks.push(evaluate_target_data_dir(opts));
+    checks.push(evaluate_target_csi_state(opts));
+    checks.push(evaluate_target_host_preflight(opts));
+
+    checks.extend(cni::evaluate(&cni::CniInput {
+        conf_dir: opts.cni_conf_dir.as_deref(),
+        bin_dirs: &opts.cni_bin_dirs,
+        no_default_cni: opts.no_default_cni,
+        data_dir: opts.data_dir.as_deref(),
+        check_local_host: opts.check_local_host,
+    }));
+
+    let inv_ref = loaded.as_ref().map(|(_, inv)| inv);
+    checks.extend(registry::evaluate(&registry::RegistryInput {
+        images: inv_ref.map(|i| i.images.as_slice()),
+        node_name: opts.node_name.as_deref(),
+        registries_config: opts.registries_config.as_deref(),
+        insecure_registries: &opts.insecure_registries,
+        probe_targets: &opts.probe_registries,
+    }));
+
+    if let Some((plan, inv)) = loaded.as_ref() {
+        checks.extend(storage::evaluate(&storage::StorageInput {
+            plan,
+            inv,
+            node_name: opts.node_name.as_deref(),
+            data_dir: opts.data_dir.as_deref(),
+            adopt_k3s_local_path: opts.adopt_k3s_local_path,
+            k3s_storage_root: opts.k3s_storage_root.as_deref(),
+            local_path_roots: &opts.local_path_roots,
+            no_local_csi: opts.no_local_csi,
+            old_writers_stopped: opts.old_writers_stopped,
+            reissue_legacy_sa_tokens: opts.reissue_legacy_sa_tokens,
+            check_local_host: opts.check_local_host,
+        }));
+    } else {
+        checks.extend(storage::unverified_without_snapshot());
+    }
+
+    checks.extend(backup::evaluate(&backup::BackupInput {
+        source: opts.source.as_deref(),
+        data_dir: opts.data_dir.as_deref(),
+        k3s_storage_root: opts.k3s_storage_root.as_deref(),
+        inv: inv_ref,
+        backup_snapshots: &opts.backup_snapshots,
+        pv_backups: &opts.pv_backups,
+        k3s_token_file: opts.k3s_token_file.as_deref(),
+        k3s_tls_backup: opts.k3s_tls_backup.as_deref(),
+        k3s_encryption_config: opts.k3s_encryption_config.as_deref(),
+        has_target_kms: opts.kms.is_some(),
+    }));
+
+    Report::from_checks(checks)
+}
+
+fn evaluate_snapshot(
+    opts: &Options,
+    checks: &mut Vec<Check>,
+) -> Option<(Plan, storage::SnapshotInventory)> {
+    let Some(src_path) = opts.source.as_deref() else {
+        checks.push(Check::unverified(
+            "snapshot.source",
+            "snapshot",
+            "no source snapshot supplied; snapshot compatibility and cluster objects were not checked",
+            "pass a K3s etcd snapshot, kine state.db, or JSON bundle as <SOURCE>",
+            json!({ "supplied": false }),
+        ));
+        checks.push(Check::unverified(
+            "snapshot.plan",
+            "snapshot",
+            "source snapshot not supplied; import compatibility plan was not run",
+            "pass <SOURCE> to validate every object with RustKube's storage codecs",
+            json!({ "supplied": false }),
+        ));
+        return None;
+    };
+
+    let src = match source::read(src_path, opts.format) {
+        Ok(s) => s,
+        Err(e) => {
+            let safe = redact_text(&e.to_string()).into_owned();
+            checks.push(Check::block(
+                "snapshot.source",
+                "snapshot",
+                format!(
+                    "failed to read source snapshot `{}`: {safe}",
+                    src_path.display()
+                ),
+                "verify the snapshot path, permissions, format (--format), and integrity \
+                 (for SQLite, stop K3s, copy state.db with state.db-wal, and checkpoint the copy)",
+                json!({
+                    "source": src_path.display().to_string(),
+                    "error_kind": e.kind().name(),
+                    "error_exit_code": e.kind().exit_code(),
+                }),
+            ));
+            checks.push(Check::unverified(
+                "snapshot.plan",
+                "snapshot",
+                "import compatibility plan skipped because the source snapshot could not be read",
+                "resolve the snapshot.source blocker first",
+                json!({ "source_loaded": false }),
+            ));
+            return None;
+        }
+    };
+
+    checks.push(build_source_ok_check(src_path, &src));
+
+    let mut plan = plan::plan_with(
+        &src,
+        opts.node_name.as_deref(),
+        opts.reissue_legacy_sa_tokens,
+    );
+    let inv = storage::extract_inventory(&src, &plan);
+    evaluate_snapshot_plan(opts, &mut plan, checks);
+    Some((plan, inv))
+}
+
+fn build_source_ok_check(src_path: &Path, src: &Source) -> Check {
+    let notes: Vec<String> = src
+        .notes
+        .iter()
+        .map(|n| redact_text(n).into_owned())
+        .collect();
+    Check::new(
+        Status::Pass,
+        "snapshot.source",
+        "snapshot",
+        format!(
+            "read {} source `{}` ({} live key(s), head_rev={})",
+            src.format.name(),
+            src_path.display(),
+            src.kvs.len(),
+            src.head_rev
+        ),
+        "",
+        json!({
+            "source": src_path.display().to_string(),
+            "format": src.format.name(),
+            "live_keys": src.kvs.len(),
+            "head_rev": src.head_rev,
+            "compacted_rev": src.compacted_rev,
+            "reader_rejects": src.rejects.len(),
+            "notes": notes,
+        }),
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn evaluate_snapshot_plan(opts: &Options, plan: &mut Plan, checks: &mut Vec<Check>) {
+    let (sealed_mode, encode_bytes, kms_or_encode_err) = seal_and_encode_check(opts, plan);
+    let r = &plan.report;
+    let mandatory_rejects: Vec<Value> = r
+        .rejects
+        .iter()
+        .filter(|i| i.mandatory)
+        .map(|i| json!({ "key": i.key, "reason": redact_text(&i.reason), "mandatory": true }))
+        .collect();
+    let other_rejects: Vec<Value> = r
+        .rejects
+        .iter()
+        .filter(|i| !i.mandatory)
+        .map(|i| json!({ "key": i.key, "reason": redact_text(&i.reason), "mandatory": false }))
+        .collect();
+    let netpol_count = network_policy_count(r);
+    let netpol_blocked = netpol_count > 0 && opts.network_policy == NetworkPolicyTarget::Off;
+
+    let details = json!({
+        "source_keys": r.source_keys,
+        "builtin_objects": r.builtin_objects,
+        "custom_resources": r.custom_resources,
+        "crds": r.crds.len(),
+        "reservations": r.reservations,
+        "skipped": r.skipped.len(),
+        "rejected": r.rejects.len(),
+        "mandatory_rejects": mandatory_rejects,
+        "other_rejects": other_rejects,
+        "converted_crds": r.converted_crds,
+        "network_policies": netpol_count,
+        "network_policy_target": opts.network_policy.name(),
+        "head_rev": plan.head_rev,
+        "compacted_rev": plan.compacted_rev,
+        "revision_offset": r.revision_offset,
+        "bootstrap_marker": r.bootstrap_marker,
+        "secrets_encryption": sealed_mode,
+        "checkpoint_bytes": encode_bytes,
+        "resources": r.resources,
+    });
+
+    if let Some(err) = kms_or_encode_err {
+        checks.push(Check::block(
+            "snapshot.plan",
+            "snapshot",
+            format!("checkpoint sealing/encoding failed: {err}"),
+            "fix the --kms-* configuration or reduce snapshot size below max_checkpoint_bytes",
+            details,
+        ));
+    } else if !mandatory_rejects.is_empty() {
+        checks.push(Check::block(
+            "snapshot.plan",
+            "snapshot",
+            format!(
+                "{} mandatory snapshot reject(s) cannot be overridden by --skip-rejects",
+                mandatory_rejects.len()
+            ),
+            "resolve every mandatory reject listed in details (e.g. decrypt k8s:enc: values, \
+             remove unsupported DRA objects, fix legacy SA tokens or invalid CRDs/APIServices)",
+            details,
+        ));
+    } else if !other_rejects.is_empty() && !opts.skip_rejects {
+        checks.push(Check::block(
+            "snapshot.plan",
+            "snapshot",
+            format!(
+                "{} key(s) rejected by RustKube import planner",
+                other_rejects.len()
+            ),
+            "fix the rejected objects in the source snapshot, or pass --skip-rejects if skipping \
+             non-mandatory keys is acceptable",
+            details,
+        ));
+    } else if netpol_blocked {
+        checks.push(Check::block(
+            "snapshot.plan",
+            "snapshot",
+            format!(
+                "{netpol_count} NetworkPolicy object(s) would be served unenforced with \
+                 {FLAG_NETWORK_POLICY}=off (isolated pods would fail open)"
+            ),
+            "use --network-policy=native (RustKube's enforcer) or --network-policy=external \
+             (with an enforcing CNI)",
+            details,
+        ));
+    } else if !other_rejects.is_empty() {
+        checks.push(Check::new(
+            Status::Warn,
+            "snapshot.plan",
+            "snapshot",
+            format!(
+                "{} non-mandatory key(s) will be skipped under --skip-rejects",
+                other_rejects.len()
+            ),
+            "review the skipped non-mandatory rejects before cutover",
+            details,
+        ));
+    } else if netpol_count > 0 && opts.network_policy == NetworkPolicyTarget::External {
+        checks.push(Check::new(
+            Status::Warn,
+            "snapshot.plan",
+            "snapshot",
+            format!(
+                "import plan passed ({} built-ins, {} CRs, {} skipped); {netpol_count} \
+                 NetworkPolicy object(s) rely on an external enforcing CNI",
+                r.builtin_objects,
+                r.custom_resources,
+                r.skipped.len()
+            ),
+            "confirm your chosen CNI enforces Kubernetes NetworkPolicy on the target cluster",
+            details,
+        ));
+    } else {
+        checks.push(Check::new(
+            Status::Pass,
+            "snapshot.plan",
+            "snapshot",
+            format!(
+                "import plan passed ({} built-ins, {} CRs, {} CRDs, {} skipped, 0 rejected)",
+                r.builtin_objects,
+                r.custom_resources,
+                r.crds.len(),
+                r.skipped.len()
+            ),
+            "",
+            details,
+        ));
+    }
+
+    if r.value_findings.total > 0 {
+        checks.push(Check::new(
+            Status::Warn,
+            "snapshot.value_findings",
+            "snapshot",
+            format!(
+                "{} report-only custom resource value finding(s) (copied unchanged; future \
+                 mutations to those fields will be validated)",
+                r.value_findings.total
+            ),
+            "review value findings via `rustkube migrate import-snapshot --precheck`",
+            json!({ "total": r.value_findings.total }),
+        ));
+    }
+
+    let secret_count = r.resources.get("secrets").copied().unwrap_or(0);
+    if secret_count > 0 && opts.kms.is_none() {
+        checks.push(Check::new(
+            Status::Warn,
+            "snapshot.secrets_encryption",
+            "secrets",
+            format!(
+                "{secret_count} Secret(s) would be imported in plaintext (no --kms-* flags supplied)"
+            ),
+            "pass the target server's --kms-key-file, --kms-config, or --kms-socket if the \
+             target cluster encrypts Secrets at rest",
+            json!({ "secret_count": secret_count, "mode": "plaintext" }),
+        ));
+    }
+}
+
+fn seal_and_encode_check(opts: &Options, plan: &mut Plan) -> (String, Option<u64>, Option<String>) {
+    let enc = match import_kms::build(opts.kms.as_ref()) {
+        Ok(e) => e,
+        Err(e) => {
+            return (
+                "error".to_owned(),
+                None,
+                Some(redact_text(&e.to_string()).into_owned()),
+            );
+        }
+    };
+    let sealed = match import_kms::seal(plan, enc.as_ref()) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                "error".to_owned(),
+                None,
+                Some(redact_text(&e.to_string()).into_owned()),
+            );
+        }
+    };
+    match write::encode(plan) {
+        Ok(encoded) => (
+            sealed.mode().to_owned(),
+            Some(u64::try_from(encoded.bytes.len()).unwrap_or(u64::MAX)),
+            None,
+        ),
+        Err(e) => (
+            sealed.mode().to_owned(),
+            None,
+            Some(redact_text(&e.to_string()).into_owned()),
+        ),
+    }
+}
+
+fn evaluate_target_data_dir(opts: &Options) -> Check {
+    let Some(dir) = opts.data_dir.as_deref() else {
+        return Check::unverified(
+            "target.data_dir",
+            "target",
+            "no --data-dir supplied; target data directory readiness was not checked",
+            "pass --data-dir DIR (e.g. /var/lib/rustkube) to verify it is absent/empty and writable",
+            json!({ "supplied": false }),
+        );
+    };
+    let dir_str = dir.display().to_string();
+    match write::check_target(dir, opts.force) {
+        Err(e) => Check::block(
+            "target.data_dir",
+            "target",
+            format!("target data dir `{dir_str}` is not ready: {e}"),
+            "move the existing directory aside or pass a fresh --data-dir (pass --force only to \
+             finish an interrupted import)",
+            json!({ "data_dir": dir_str, "force": opts.force, "exists": dir.exists() }),
+        ),
+        Ok(leftovers) => {
+            if let Some(blocked) = unwritable_ancestor(dir) {
+                return Check::block(
+                    "target.data_dir",
+                    "target",
+                    format!(
+                        "target data dir `{dir_str}` is not writable (ancestor `{}` lacks write access)",
+                        blocked.display()
+                    ),
+                    "fix directory ownership/permissions or choose a writable --data-dir",
+                    json!({
+                        "data_dir": dir_str,
+                        "unwritable_ancestor": blocked.display().to_string(),
+                    }),
+                );
+            }
+            if leftovers.marker || leftovers.manifest || !leftovers.staging.is_empty() {
+                Check::new(
+                    Status::Warn,
+                    "target.data_dir",
+                    "target",
+                    format!(
+                        "target data dir `{dir_str}` holds interrupted-import leftovers \
+                         (accepted because --force is set)"
+                    ),
+                    "inspect and remove leftover .rk-import-* staging directories after import completes",
+                    json!({
+                        "data_dir": dir_str,
+                        "force": opts.force,
+                        "has_pending_marker": leftovers.marker,
+                        "has_manifest": leftovers.manifest,
+                        "leftover_staging": leftovers.staging,
+                    }),
+                )
+            } else {
+                Check::new(
+                    Status::Pass,
+                    "target.data_dir",
+                    "target",
+                    format!(
+                        "target data dir `{dir_str}` is {} and writable",
+                        if dir.exists() { "empty" } else { "absent" }
+                    ),
+                    "",
+                    json!({
+                        "data_dir": dir_str,
+                        "exists": dir.exists(),
+                        "force": opts.force,
+                    }),
+                )
+            }
+        }
+    }
+}
+
+fn evaluate_target_csi_state(opts: &Options) -> Check {
+    if opts.disable_agent {
+        return Check::new(
+            Status::Pass,
+            "target.csi_state",
+            "target",
+            "--disable-agent is set; no local CSI driver state applies",
+            "",
+            json!({ "disable_agent": true }),
+        );
+    }
+    let Some(dir) = opts.data_dir.as_deref() else {
+        return Check::unverified(
+            "target.csi_state",
+            "target",
+            "no --data-dir supplied; existing local CSI publication state was not checked",
+            "pass --data-dir DIR to check for outstanding adopted local-path CSI publications",
+            json!({ "supplied": false }),
+        );
+    };
+    if opts.no_local_csi {
+        return match check_no_driver_csi_preflight(dir, "--no-local-csi is set") {
+            Ok(()) => Check::new(
+                Status::Pass,
+                "target.csi_state",
+                "target",
+                "no outstanding local CSI publications recorded under --data-dir",
+                "",
+                json!({ "data_dir": dir.display().to_string(), "no_local_csi": true }),
+            ),
+            Err(msg) => Check::block(
+                "target.csi_state",
+                "target",
+                msg,
+                "drain recorded CSI consumers or clear stale publications only after verifying \
+                 all consumers are stopped",
+                json!({ "data_dir": dir.display().to_string(), "no_local_csi": true }),
+            ),
+        };
+    }
+    let abs = match clean_abs(dir) {
+        Ok(p) => p,
+        Err(e) => {
+            return Check::block(
+                "target.csi_state",
+                "target",
+                format!("cannot resolve --data-dir `{}`: {e}", dir.display()),
+                "pass an absolute --data-dir path",
+                json!({ "data_dir": dir.display().to_string() }),
+            );
+        }
+    };
+    let node = opts.node_name.as_deref().unwrap_or(DEFAULT_NODE_NAME);
+    let k3s_root = opts
+        .k3s_storage_root
+        .as_deref()
+        .unwrap_or_else(|| Path::new(K3S_LOCAL_PATH_ROOT));
+    match run_node_csi_preflight(&abs, node, opts.adopt_k3s_local_path, k3s_root) {
+        Ok(active) if active.is_empty() => Check::new(
+            Status::Pass,
+            "target.csi_state",
+            "target",
+            "no outstanding adopted local-path publications outside enabled roots",
+            "",
+            json!({ "data_dir": abs.display().to_string(), "active_count": 0 }),
+        ),
+        Ok(active) => {
+            let msg = rk_csi_local::format_adopted_publications_refusal(&active, Some(&abs));
+            Check::block(
+                "target.csi_state",
+                "target",
+                msg,
+                "drain active workloads before changing --adopt-k3s-local-path, or clear stale \
+                 publications offline only after confirming every consumer is stopped",
+                json!({
+                    "data_dir": abs.display().to_string(),
+                    "active_count": active.len(),
+                }),
+            )
+        }
+        Err(msg) => Check::block(
+            "target.csi_state",
+            "target",
+            format!("failed to read local CSI state: {msg}"),
+            "verify <data-dir>/csi-local/state is a readable, non-symlink directory",
+            json!({ "data_dir": abs.display().to_string() }),
+        ),
+    }
+}
+
+fn evaluate_target_host_preflight(opts: &Options) -> Check {
+    if !opts.check_local_host {
+        return Check::unverified(
+            "target.host_preflight",
+            "target",
+            "local host kernel/capability/port checks skipped (offline mode)",
+            "run on the target node with --check-local-host to execute server diagnose::preflight",
+            json!({ "checked": false }),
+        );
+    }
+    let data_dir = opts
+        .data_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_DIR));
+    let mut cfg = ServerConfig::new(data_dir);
+    cfg.disable_agent = opts.disable_agent;
+    cfg.local_csi = !opts.no_local_csi;
+    cfg.adopt_k3s_local_path = opts.adopt_k3s_local_path;
+    if let Some(n) = &opts.node_name {
+        cfg.node_name.clone_from(n);
+    }
+    if let Some(c) = &opts.cni_conf_dir {
+        cfg.cni.conf_dir.clone_from(c);
+    }
+    if !opts.cni_bin_dirs.is_empty() {
+        cfg.cni.bin_dirs.clone_from(&opts.cni_bin_dirs);
+    }
+    cfg.cni.default_config = !opts.no_default_cni;
+    if let Some(k) = &opts.k3s_storage_root {
+        cfg.k3s_storage_root.clone_from(k);
+    }
+
+    let facts = HostFacts::probe();
+    let findings = diagnose::preflight(&cfg, facts);
+    let mut fatal = 0usize;
+    let mut warn = 0usize;
+    let items: Vec<Value> = findings
+        .iter()
+        .map(|d| {
+            let sev = match d.severity {
+                Severity::Fatal => {
+                    fatal += 1;
+                    "fatal"
+                }
+                Severity::Warning => {
+                    warn += 1;
+                    "warning"
+                }
+            };
+            json!({
+                "code": d.code,
+                "severity": sev,
+                "message": redact_text(&d.message),
+                "cause": d.cause.as_deref().map(redact_text),
+                "fix": d.fix.as_deref().map(redact_text),
+            })
+        })
+        .collect();
+    let details = json!({
+        "checked": true,
+        "fatal": fatal,
+        "warning": warn,
+        "findings": items,
+    });
+    if fatal > 0 {
+        Check::block(
+            "target.host_preflight",
+            "target",
+            format!("local host preflight reported {fatal} fatal issue(s) and {warn} warning(s)"),
+            "resolve every fatal finding listed in details (e.g. stop K3s holding port 6443, \
+             enable cgroup v2 cpu controller, run with CAP_NET_ADMIN)",
+            details,
+        )
+    } else if warn > 0 {
+        Check::new(
+            Status::Warn,
+            "target.host_preflight",
+            "target",
+            format!("local host preflight reported {warn} warning(s)"),
+            "review each warning in details before starting RustKube",
+            details,
+        )
+    } else {
+        Check::new(
+            Status::Pass,
+            "target.host_preflight",
+            "target",
+            "local host preflight passed with no findings",
+            "",
+            details,
+        )
+    }
+}
+
+fn clean_abs(dir: &Path) -> std::io::Result<PathBuf> {
+    let joined = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(dir)
+    };
+    let mut clean = PathBuf::new();
+    for c in joined.components() {
+        if !matches!(c, Component::CurDir) {
+            clean.push(c.as_os_str());
+        }
+    }
+    Ok(clean)
+}
+
+fn unwritable_ancestor(dir: &Path) -> Option<PathBuf> {
+    let abs = clean_abs(dir).ok()?;
+    let existing = abs.ancestors().find(|p| p.exists())?;
+    if is_writable(existing) {
+        None
+    } else {
+        Some(existing.to_path_buf())
+    }
+}
+
+#[cfg(unix)]
+fn is_writable(p: &Path) -> bool {
+    rustix::fs::access(p, rustix::fs::Access::WRITE_OK).is_ok()
+}
+
+#[cfg(not(unix))]
+fn is_writable(_p: &Path) -> bool {
+    true
+}
+
+fn write_human(out: &mut dyn Write, r: &Report) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "rustkube migrate preflight: verdict={} (pass={}, warn={}, unverified={}, block={}, \
+         all_inputs_verified={}, restore_verified=false)",
+        r.verdict,
+        r.counts.pass,
+        r.counts.warn,
+        r.counts.unverified,
+        r.counts.block,
+        r.all_inputs_verified
+    )?;
+    for c in &r.checks {
+        writeln!(out, "  [{:<10}] {:<34} {}", c.status.tag(), c.id, c.message)?;
+        if !c.remediation.is_empty() {
+            writeln!(out, "               fix: {}", c.remediation)?;
+        }
+    }
+    writeln!(out, "  offline limits (cannot be established offline):")?;
+    for limit in backup::OFFLINE_LIMITS {
+        writeln!(out, "    - {limit}")?;
+    }
+    Ok(())
+}
+
+/// Parses `rustkube migrate preflight` CLI arguments. Returns `Ok(None)` for `--help`.
+#[allow(clippy::too_many_lines)]
+fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
+    let mut opts = Options::default();
+    let mut singles: BTreeMap<&'static str, String> = BTreeMap::new();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if arg == "-h" || arg == "--help" {
+            return Ok(None);
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            if opts.source.is_some() {
+                return Err(format!("unexpected extra argument `{}`", redact_value(arg)));
+            }
+            opts.source = Some(PathBuf::from(arg));
+            continue;
+        }
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) => (f, Some(v.to_owned())),
+            None => (arg.as_str(), None),
+        };
+        let mut take_val = |name: &str| -> Result<String, String> {
+            match inline.as_ref() {
+                Some(v) => Ok(v.clone()),
+                None => match it.next() {
+                    Some(v) if v.starts_with('-') && v != "-" => Err(format!(
+                        "`{name}` needs a value (got the option `{}`; use `{name}={}` if meant literally)",
+                        redact_value(v),
+                        redact_value(v)
+                    )),
+                    Some(v) => Ok(v.clone()),
+                    None => Err(format!("`{name}` needs a value")),
+                },
+            }
+        };
+        let reject_inline = |name: &str| -> Result<(), String> {
+            if inline.is_some() {
+                return Err(format!("`{name}` does not take a value"));
+            }
+            Ok(())
+        };
+        match flag {
+            "-o" | "--output" => {
+                let v = take_val(flag)?;
+                match v.as_str() {
+                    "json" => opts.json = true,
+                    "text" => opts.json = false,
+                    _ => {
+                        return Err(format!(
+                            "unknown output format `{}` (text|json)",
+                            redact_value(&v)
+                        ));
+                    }
+                }
+            }
+            "--skip-rejects" => {
+                reject_inline(flag)?;
+                opts.skip_rejects = true;
+            }
+            "--reissue-legacy-sa-tokens" => {
+                reject_inline(flag)?;
+                opts.reissue_legacy_sa_tokens = true;
+            }
+            "--force" => {
+                reject_inline(flag)?;
+                opts.force = true;
+            }
+            "--no-default-cni" => {
+                reject_inline(flag)?;
+                opts.no_default_cni = true;
+            }
+            "--no-local-csi" => {
+                reject_inline(flag)?;
+                opts.no_local_csi = true;
+            }
+            "--disable-agent" => {
+                reject_inline(flag)?;
+                opts.disable_agent = true;
+            }
+            "--adopt-k3s-local-path" => {
+                reject_inline(flag)?;
+                opts.adopt_k3s_local_path = true;
+            }
+            "--old-writers-stopped" => {
+                reject_inline(flag)?;
+                opts.old_writers_stopped = true;
+            }
+            "--check-local-host" => {
+                reject_inline(flag)?;
+                opts.check_local_host = true;
+            }
+            "--cni-bin-dir" => opts
+                .cni_bin_dirs
+                .push(PathBuf::from(non_empty(flag, take_val(flag)?)?)),
+            "--local-path-root" => opts
+                .local_path_roots
+                .push(PathBuf::from(non_empty(flag, take_val(flag)?)?)),
+            "--backup-snapshot" => opts
+                .backup_snapshots
+                .push(PathBuf::from(non_empty(flag, take_val(flag)?)?)),
+            "--insecure-registry" => {
+                let v = non_empty(flag, take_val(flag)?)?;
+                rustkube_oci::RegistryConfig::for_loopback_http(core::slice::from_ref(&v))
+                    .map_err(|_err| {
+                        format!(
+                            "--insecure-registry `{}` must be a bare loopback `host:port`",
+                            redact_value(&v)
+                        )
+                    })?;
+                let norm = v.to_ascii_lowercase();
+                if !opts.insecure_registries.contains(&norm) {
+                    opts.insecure_registries.push(norm);
+                }
+            }
+            "--probe-registry" => {
+                let v = take_val(flag)?;
+                let norm = registry::validate_probe_target(&v)?;
+                if !opts.probe_registries.contains(&norm) {
+                    opts.probe_registries.push(norm);
+                }
+            }
+            "--pv-backup" => {
+                let v = take_val(flag)?;
+                let Some((pv, path)) = v.split_once('=') else {
+                    return Err("--pv-backup must be `PV_NAME=PATH`".to_owned());
+                };
+                if pv.trim().is_empty() || path.trim().is_empty() {
+                    return Err(
+                        "--pv-backup must be `PV_NAME=PATH` with non-empty name and path"
+                            .to_owned(),
+                    );
+                }
+                if opts
+                    .pv_backups
+                    .insert(pv.to_owned(), PathBuf::from(path))
+                    .is_some()
+                {
+                    return Err(format!("duplicate --pv-backup for PV `{pv}`"));
+                }
+            }
+            _ => {
+                let Some(canon) = single_value_flag(flag) else {
+                    return Err(format!("unknown flag `{}`", redact_value(flag)));
+                };
+                let v = take_val(flag)?;
+                if singles.insert(canon, v).is_some() {
+                    return Err(format!("duplicate flag `{canon}`"));
+                }
+            }
+        }
+    }
+    apply_single_flags(&singles, &mut opts)?;
+    opts.cni_bin_dirs.sort();
+    opts.cni_bin_dirs.dedup();
+    opts.local_path_roots.sort();
+    opts.local_path_roots.dedup();
+    opts.insecure_registries.sort();
+    opts.probe_registries.sort();
+    Ok(Some(opts))
+}
+
+fn single_value_flag(flag: &str) -> Option<&'static str> {
+    match flag {
+        "--format" => Some("--format"),
+        "--data-dir" => Some("--data-dir"),
+        "--node-name" => Some("--node-name"),
+        FLAG_NETWORK_POLICY => Some(FLAG_NETWORK_POLICY),
+        "--cni-conf-dir" => Some("--cni-conf-dir"),
+        "--k3s-storage-root" => Some("--k3s-storage-root"),
+        "--registries-config" => Some("--registries-config"),
+        "--k3s-token-file" => Some("--k3s-token-file"),
+        "--k3s-tls-backup" => Some("--k3s-tls-backup"),
+        "--k3s-encryption-config" => Some("--k3s-encryption-config"),
+        "--kms-key-file" => Some("--kms-key-file"),
+        "--kms-config" => Some("--kms-config"),
+        "--kms-socket" => Some("--kms-socket"),
+        "--kms-provider-name" => Some("--kms-provider-name"),
+        "--kms-key-id" => Some("--kms-key-id"),
+        _ => None,
+    }
+}
+
+fn non_empty(flag: &str, v: String) -> Result<String, String> {
+    if v.is_empty() {
+        return Err(format!("{flag} must not be empty"));
+    }
+    Ok(v)
+}
+
+fn apply_single_flags(
+    singles: &BTreeMap<&'static str, String>,
+    opts: &mut Options,
+) -> Result<(), String> {
+    let get = |k: &str| singles.get(k).map(String::as_str);
+    if let Some(f) = get("--format") {
+        opts.format = source::Format::parse(f)?;
+    }
+    if let Some(d) = get("--data-dir") {
+        opts.data_dir = Some(PathBuf::from(non_empty("--data-dir", d.to_owned())?));
+    }
+    if let Some(n) = get("--node-name") {
+        opts.node_name = Some(non_empty("--node-name", n.to_owned())?);
+    }
+    if let Some(np) = get(FLAG_NETWORK_POLICY) {
+        opts.network_policy = NetworkPolicyTarget::parse(np)?;
+    }
+    if let Some(c) = get("--cni-conf-dir") {
+        opts.cni_conf_dir = Some(PathBuf::from(non_empty("--cni-conf-dir", c.to_owned())?));
+    }
+    if let Some(k) = get("--k3s-storage-root") {
+        opts.k3s_storage_root = Some(PathBuf::from(non_empty(
+            "--k3s-storage-root",
+            k.to_owned(),
+        )?));
+    }
+    if let Some(r) = get("--registries-config") {
+        opts.registries_config = Some(PathBuf::from(non_empty(
+            "--registries-config",
+            r.to_owned(),
+        )?));
+    }
+    if let Some(t) = get("--k3s-token-file") {
+        opts.k3s_token_file = Some(PathBuf::from(non_empty("--k3s-token-file", t.to_owned())?));
+    }
+    if let Some(t) = get("--k3s-tls-backup") {
+        opts.k3s_tls_backup = Some(PathBuf::from(non_empty("--k3s-tls-backup", t.to_owned())?));
+    }
+    if let Some(e) = get("--k3s-encryption-config") {
+        opts.k3s_encryption_config = Some(PathBuf::from(non_empty(
+            "--k3s-encryption-config",
+            e.to_owned(),
+        )?));
+    }
+    opts.kms = import_kms::kms_config_from_flags(KmsFlags {
+        key_file: get("--kms-key-file"),
+        config: get("--kms-config"),
+        socket: get("--kms-socket"),
+        provider_name: get("--kms-provider-name"),
+        key_id: get("--kms-key-id"),
+    })?;
+    Ok(())
+}

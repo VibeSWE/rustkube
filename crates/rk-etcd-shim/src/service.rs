@@ -31,7 +31,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 use tonic::body::BoxBody;
 use tonic::codec::ProstCodec;
-use tonic::server::{Grpc, NamedService, StreamingService, UnaryService};
+use tonic::server::{Grpc, NamedService, ServerStreamingService, StreamingService, UnaryService};
 use tonic::service::Routes;
 use tonic::{Request, Response, Status, Streaming};
 use tower_service::Service;
@@ -44,8 +44,9 @@ use crate::proto::etcdserverpb::{
     HashRequest, HashResponse, LeaseGrantRequest, LeaseGrantResponse, LeaseKeepAliveRequest,
     LeaseKeepAliveResponse, LeaseLeasesRequest, LeaseLeasesResponse, LeaseRevokeRequest,
     LeaseRevokeResponse, LeaseTimeToLiveRequest, LeaseTimeToLiveResponse, MemberListRequest,
-    MemberListResponse, PutRequest, PutResponse, RangeRequest, RangeResponse, StatusRequest,
-    StatusResponse, TxnRequest, TxnResponse, WatchRequest, WatchResponse,
+    MemberListResponse, PutRequest, PutResponse, RangeRequest, RangeResponse, SnapshotRequest,
+    SnapshotResponse, StatusRequest, StatusResponse, TxnRequest, TxnResponse, WatchRequest,
+    WatchResponse,
 };
 use crate::proto::grpc_health_v1::{
     HealthCheckRequest, HealthCheckResponse, health_check_response::ServingStatus,
@@ -440,6 +441,28 @@ unary_svc!(
 unary_svc!(HashSvc, HashRequest, HashResponse, hash);
 unary_svc!(HashKvSvc, HashKvRequest, HashKvResponse, hash_kv);
 
+struct SnapshotSvc<S: KvStore>(Arc<EtcdBackend<S>>);
+impl<S: KvStore> ServerStreamingService<SnapshotRequest> for SnapshotSvc<S> {
+    type Response = SnapshotResponse;
+    type ResponseStream = crate::snapshot::SnapshotResponseStream;
+    type Future = BoxFuture<Result<Response<Self::ResponseStream>, Status>>;
+
+    fn call(&mut self, _request: Request<SnapshotRequest>) -> Self::Future {
+        let backend = Arc::clone(&self.0);
+        Box::pin(async move {
+            let (header, data) = crate::snapshot::capture_snapshot_db(&backend)
+                .await
+                .map_err(|e| *e)?;
+            let stream = crate::snapshot::SnapshotResponseStream::new(
+                header,
+                data,
+                backend.shutdown_receiver(),
+            );
+            Ok(Response::new(stream))
+        })
+    }
+}
+
 impl<S: KvStore> Service<HttpRequest<BoxBody>> for MaintenanceGrpcService<S> {
     type Response = HttpResponse<BoxBody>;
     type Error = Infallible;
@@ -472,6 +495,10 @@ impl<S: KvStore> Service<HttpRequest<BoxBody>> for MaintenanceGrpcService<S> {
             "/etcdserverpb.Maintenance/HashKV" => Box::pin(async move {
                 let mut grpc = new_grpc::<HashKvResponse, HashKvRequest>(max_bytes);
                 Ok(grpc.unary(HashKvSvc(backend), req).await)
+            }),
+            "/etcdserverpb.Maintenance/Snapshot" => Box::pin(async move {
+                let mut grpc = new_grpc::<SnapshotResponse, SnapshotRequest>(max_bytes);
+                Ok(grpc.server_streaming(SnapshotSvc(backend), req).await)
             }),
             _ => Box::pin(async { Ok(unimplemented_grpc()) }),
         }
