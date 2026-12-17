@@ -1472,7 +1472,14 @@ fn parse_create(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, K
             continue;
         }
         if let Some(inline) = match_long(arg, "--output").or_else(|| match_short_value(arg, "-o")) {
-            let _ = take_value(rest, &mut idx, inline, "--output")?;
+            let value = take_value(rest, &mut idx, inline, "--output")?;
+            args.output = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--selector").or_else(|| match_short_value(arg, "-l"))
+        {
+            let value = take_value(rest, &mut idx, inline, "--selector")?;
+            args.selector = Some(value.to_owned());
             continue;
         }
         if let Some(inline) = match_long(arg, "--validate") {
@@ -2313,6 +2320,16 @@ fn parse_explain(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, 
             args.recursive = take_bool(&mut idx, inline, "--recursive")?;
             continue;
         }
+        if let Some(inline) = match_long(arg, "--max-depth") {
+            let value = take_value(rest, &mut idx, inline, "--max-depth")?;
+            let parsed = parse_i64_flag(value, "--max-depth")?;
+            args.max_depth = if parsed <= 0 {
+                None
+            } else {
+                usize::try_from(parsed).ok()
+            };
+            continue;
+        }
         if arg.starts_with('-') {
             return Err(err_cold(2, format!("unknown flag `{arg}` for `explain`")));
         }
@@ -2428,6 +2445,26 @@ fn parse_scale(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kc
             args.resource_version = Some(value.to_owned());
             continue;
         }
+        if let Some(inline) = match_long(arg, "--dry-run") {
+            args.dry_run = take_dry_run(rest, &mut idx, inline)?;
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--output").or_else(|| match_short_value(arg, "-o")) {
+            let value = take_value(rest, &mut idx, inline, "--output")?;
+            args.output = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--filename").or_else(|| match_short_value(arg, "-f"))
+        {
+            let value = take_value(rest, &mut idx, inline, "--filename")?;
+            push_filename(&mut args.filename, &mut args.extra_filenames, value);
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--recursive").or_else(|| match_short_bool(arg, "-R"))
+        {
+            args.filename_recursive = take_bool(&mut idx, inline, "--recursive")?;
+            continue;
+        }
         if arg.starts_with('-') {
             return Err(err_cold(2, format!("unknown flag `{arg}` for `scale`")));
         }
@@ -2437,9 +2474,11 @@ fn parse_scale(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kc
     let Some(replicas) = replicas else {
         return Err(err_cold(2, "scale requires --replicas"));
     };
-    let (resource, name) = parse_type_name(&positionals, "scale")?;
-    args.resource = resource;
-    args.name = name;
+    if args.filename.is_none() || !positionals.is_empty() {
+        let (resource, name) = parse_type_name(&positionals, "scale")?;
+        args.resource = resource;
+        args.name = name;
+    }
     args.replicas = replicas;
     Ok(InvocationKind::Scale {
         flags: globals,
@@ -3726,6 +3765,29 @@ fn parse_cp(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlE
     })
 }
 
+fn try_parse_debug_keep_flag(
+    arg: &str,
+    idx: &mut usize,
+    args: &mut DebugArgs,
+) -> Result<bool, KctlError> {
+    if let Some(inline) = match_long(arg, "--keep-labels") {
+        args.keep_labels = take_bool(idx, inline, "--keep-labels")?;
+    } else if let Some(inline) = match_long(arg, "--keep-annotations") {
+        args.keep_annotations = take_bool(idx, inline, "--keep-annotations")?;
+    } else if let Some(inline) = match_long(arg, "--keep-liveness") {
+        args.keep_liveness = take_bool(idx, inline, "--keep-liveness")?;
+    } else if let Some(inline) = match_long(arg, "--keep-readiness") {
+        args.keep_readiness = take_bool(idx, inline, "--keep-readiness")?;
+    } else if let Some(inline) = match_long(arg, "--keep-startup") {
+        args.keep_startup = take_bool(idx, inline, "--keep-startup")?;
+    } else if let Some(inline) = match_long(arg, "--keep-init-containers") {
+        args.keep_init_containers = take_bool(idx, inline, "--keep-init-containers")?;
+    } else {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 #[allow(clippy::too_many_lines)]
 fn parse_debug(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, KctlError> {
     let mut args = DebugArgs {
@@ -3817,6 +3879,9 @@ fn parse_debug(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kc
         }
         if let Some(inline) = match_long(arg, "--replace") {
             args.replace = take_bool(&mut idx, inline, "--replace")?;
+            continue;
+        }
+        if try_parse_debug_keep_flag(arg, &mut idx, &mut args)? {
             continue;
         }
         if arg.starts_with('-') {

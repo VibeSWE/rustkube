@@ -18,6 +18,7 @@ export PATH="${HARNESS_BIN_DIR}:${PATH}"
 export KUBE_OUTPUT_HOSTBIN="${KUBE_OUTPUT_HOSTBIN:-${HARNESS_BIN_DIR}}"
 export KUBE_OUTPUT_BINPATH="${KUBE_OUTPUT_BINPATH:-${HARNESS_BIN_DIR}}"
 export PROXY_HOST="${PROXY_HOST:-127.0.0.1}"
+export SED="${SED:-sed}"
 
 # Upstream test-cmd.sh sources hack/lib/init.sh then hack/lib/test.sh.
 # init.sh recomputes KUBE_ROOT from its own location and resets
@@ -68,6 +69,7 @@ export KUBE_MASTER_URL="${KUBE_MASTER_URL:-https://127.0.0.1:${SECURE_API_PORT}}
 export ADMIN_TOKEN="${ADMIN_TOKEN:-admin-token}"
 export CONTEXT="test"
 export PROXY_HOST="${PROXY_HOST:-127.0.0.1}"
+export SED="${SED:-sed}"
 clusterroles="clusterroles"
 configmaps="configmaps"
 csr="csr"

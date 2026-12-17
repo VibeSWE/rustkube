@@ -20,9 +20,9 @@ const DEFAULT_DEBUG_CONTAINER: &str = "debugger";
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum DebugProfile {
     /// Legacy behavior compatible with historical `kubectl debug`.
-    #[default]
     Legacy,
     /// Minimal security context with host namespaces for node debugging.
+    #[default]
     General,
     /// Pod Security Standards baseline compliant.
     Baseline,
@@ -68,6 +68,7 @@ impl DebugProfile {
 }
 
 /// Arguments for the `debug` command.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug)]
 pub struct DebugArgs {
     /// Target pod (`pod/<name>` or bare pod) or node (`node/<name>`).
@@ -106,6 +107,18 @@ pub struct DebugArgs {
     pub quiet: bool,
     /// Path to a JSON/YAML partial container spec to customize the profile (`--custom`).
     pub custom_profile: Option<PathBuf>,
+    /// Preserve the source pod's labels on a copied pod (`--keep-labels`).
+    pub keep_labels: bool,
+    /// Preserve the source pod's annotations on a copied pod (`--keep-annotations`).
+    pub keep_annotations: bool,
+    /// Preserve the source containers' liveness probes on a copied pod (`--keep-liveness`).
+    pub keep_liveness: bool,
+    /// Preserve the source containers' readiness probes on a copied pod (`--keep-readiness`).
+    pub keep_readiness: bool,
+    /// Preserve the source containers' startup probes on a copied pod (`--keep-startup`).
+    pub keep_startup: bool,
+    /// Preserve the source pod's init containers on a copied pod (`--keep-init-containers`).
+    pub keep_init_containers: bool,
 }
 
 impl Default for DebugArgs {
@@ -129,6 +142,12 @@ impl Default for DebugArgs {
             attach: false,
             quiet: false,
             custom_profile: None,
+            keep_labels: false,
+            keep_annotations: false,
+            keep_liveness: false,
+            keep_readiness: false,
+            keep_startup: false,
+            keep_init_containers: true,
         }
     }
 }
@@ -211,7 +230,7 @@ async fn debug_pod_ephemeral(
     {
         return debug_pod_copy(client, args, &namespace, pod, copy_to, spec, out).await;
     }
-    let mut container = build_container_doc(args, container_name, image, false, spec)?;
+    let mut container = build_container_doc(args, container_name, image, false, true, spec)?;
     if let Some(target) = args
         .target_container
         .as_deref()
@@ -226,18 +245,19 @@ async fn debug_pod_ephemeral(
         percent_encode_path_segment(&namespace),
         percent_encode_path_segment(pod)
     );
-    let has_existing_ephemeral = match client.raw_get(&pod_path, MIME_JSON, None).await {
-        Ok(resp) => resp
-            .json_doc()
-            .ok()
-            .and_then(|doc| {
-                let spec = doc.get_field(doc.root(), "spec")?;
-                let list = doc.get_field(spec, "ephemeralContainers")?;
-                Some(doc.array(list).is_some())
-            })
-            .unwrap_or(false),
+    let source_pod = match client.raw_get(&pod_path, MIME_JSON, None).await {
+        Ok(resp) => resp.json_doc().ok(),
         Err(error) => return Err(CmdError::from(error)),
     };
+    let has_existing_ephemeral = source_pod.as_ref().is_some_and(|doc| {
+        doc.get_field(doc.root(), "spec")
+            .and_then(|spec| doc.get_field(spec, "ephemeralContainers"))
+            .and_then(|list| doc.array(list))
+            .is_some()
+    });
+    if let Some(source) = source_pod.as_ref() {
+        warn_if_non_root_pod(source, spec.profile, Some(&container));
+    }
     let patch = wrap_ephemeral_json_patch(&container, has_existing_ephemeral)?;
     let path = format!("{pod_path}/ephemeralcontainers");
     let response = send_raw_http(
@@ -307,17 +327,21 @@ async fn debug_pod_copy(
             container_name,
             image,
             false,
+            true,
             spec,
         )?)
     };
-    let copied = build_copied_pod(
-        &source,
+    warn_if_non_root_pod(&source, spec.profile, debug_container.as_ref());
+    let request = CopyPodRequest {
         copy_to,
-        debug_container.as_ref(),
-        args.same_node,
-        args.share_processes,
-        &set_images,
-    )?;
+        debug_container: debug_container.as_ref(),
+        same_node: args.same_node,
+        share_processes: args.share_processes,
+        set_images: &set_images,
+        profile: spec.profile,
+        args,
+    };
+    let copied = build_copied_pod(&source, &request)?;
     let body = kctl_cmd_core::manifest::doc_to_json_bytes(&copied)?;
     let options = CreateOptions {
         content_type: Some(MIME_JSON.to_owned()),
@@ -433,9 +457,61 @@ fn debug_container_uses_tty(args: &DebugArgs) -> bool {
     args.tty || args.attach
 }
 
-fn push_security_context(body: &mut String, profile: DebugProfile) {
+const NON_ROOT_WARNING: &str = "Warning: Non-root user is configured for the entire target Pod, and some capabilities granted by debug profile may not work. Please consider using \"--custom\" with a custom profile that specifies \"securityContext.runAsUser: 0\".";
+
+#[allow(clippy::print_stderr)]
+fn warn_if_non_root_pod(source: &DynDoc, profile: DebugProfile, debug_container: Option<&DynDoc>) {
+    if should_warn_non_root(source, profile, debug_container) {
+        eprintln!("{NON_ROOT_WARNING}");
+    }
+}
+
+fn should_warn_non_root(
+    source: &DynDoc,
+    profile: DebugProfile,
+    debug_container: Option<&DynDoc>,
+) -> bool {
+    if !matches!(
+        profile,
+        DebugProfile::General | DebugProfile::Netadmin | DebugProfile::Sysadmin
+    ) {
+        return false;
+    }
+    let Some(spec_id) = source.get_field(source.root(), "spec") else {
+        return false;
+    };
+    let Some(security_id) = source.get_field(spec_id, "securityContext") else {
+        return false;
+    };
+    let run_as_non_root = source
+        .get_field(security_id, "runAsNonRoot")
+        .and_then(|id| source.as_bool(id))
+        .unwrap_or(false);
+    let positive_run_as_user = source
+        .get_field(security_id, "runAsUser")
+        .and_then(|id| source.as_i64(id))
+        .is_some_and(|uid| uid > 0);
+    if !run_as_non_root && !positive_run_as_user {
+        return false;
+    }
+    let debug_root = match debug_container {
+        Some(container) => container
+            .get_field(container.root(), "securityContext")
+            .and_then(|security| container.get_field(security, "runAsUser"))
+            .and_then(|id| container.as_i64(id)),
+        None => None,
+    };
+    debug_root != Some(0)
+}
+
+fn push_security_context(body: &mut String, profile: DebugProfile, pod_target: bool) {
     match profile {
-        DebugProfile::Legacy | DebugProfile::General | DebugProfile::Baseline => {}
+        DebugProfile::Legacy | DebugProfile::Baseline => {}
+        DebugProfile::General => {
+            if pod_target {
+                body.push_str(",\"securityContext\":{\"capabilities\":{\"add\":[\"SYS_PTRACE\"]}}");
+            }
+        }
         DebugProfile::Netadmin => {
             body.push_str(
                 ",\"securityContext\":{\"capabilities\":{\"add\":[\"NET_ADMIN\",\"NET_RAW\"]}}",
@@ -459,6 +535,7 @@ fn build_container_doc(
     container_name: &str,
     image: &str,
     mount_host: bool,
+    pod_target: bool,
     spec: &DebugProfileSpec<'_>,
 ) -> Result<DynDoc, CmdError> {
     let mut body = String::from("{");
@@ -476,7 +553,7 @@ fn build_container_doc(
         push_string_array(&mut body, "command", &args.command);
     }
     push_env(&mut body, &args.env);
-    push_security_context(&mut body, spec.profile);
+    push_security_context(&mut body, spec.profile, pod_target);
     if mount_host {
         body.push_str(",\"volumeMounts\":[{\"name\":\"host-root\",\"mountPath\":\"/host\"}]");
     }
@@ -531,6 +608,7 @@ async fn debug_node(
         container_name,
         image,
         node_mounts_host_root(spec.profile),
+        false,
         spec,
     )?;
     let manifest = build_node_debug_pod_doc(&namespace, &pod_name, node, &container, spec.profile)?;
@@ -640,14 +718,39 @@ fn build_node_debug_pod_doc(
     Ok(out)
 }
 
-fn build_copied_pod(
-    source: &DynDoc,
-    copy_to: &str,
-    debug_container: Option<&DynDoc>,
+struct CopyPodRequest<'a> {
+    copy_to: &'a str,
+    debug_container: Option<&'a DynDoc>,
     same_node: bool,
     share_processes: bool,
-    set_images: &[(String, String)],
-) -> Result<DynDoc, CmdError> {
+    set_images: &'a [(String, String)],
+    profile: DebugProfile,
+    args: &'a DebugArgs,
+}
+
+impl CopyPodRequest<'_> {
+    fn strip_labels(&self) -> bool {
+        self.profile == DebugProfile::Legacy || !self.args.keep_labels
+    }
+
+    fn strip_annotations(&self) -> bool {
+        self.profile != DebugProfile::Legacy && !self.args.keep_annotations
+    }
+
+    fn strip_probe(&self, field: &str) -> bool {
+        if self.profile == DebugProfile::Legacy {
+            return false;
+        }
+        match field {
+            "livenessProbe" => !self.args.keep_liveness,
+            "readinessProbe" => !self.args.keep_readiness,
+            "startupProbe" => !self.args.keep_startup,
+            _ => false,
+        }
+    }
+}
+
+fn build_copied_pod(source: &DynDoc, request: &CopyPodRequest<'_>) -> Result<DynDoc, CmdError> {
     let mut out = DynDoc::new_null();
     {
         let mut builder = out.builder();
@@ -662,20 +765,12 @@ fn build_copied_pod(
                     "status" => {}
                     "metadata" => {
                         saw_metadata = true;
-                        let meta = build_copy_metadata(&mut builder, source, entry.val, copy_to)?;
+                        let meta = build_copy_metadata(&mut builder, source, entry.val, request)?;
                         root_entries.push((key, meta));
                     }
                     "spec" => {
                         saw_spec = true;
-                        let spec = build_copy_spec(
-                            &mut builder,
-                            source,
-                            entry.val,
-                            debug_container,
-                            same_node,
-                            share_processes,
-                            set_images,
-                        )?;
+                        let spec = build_copy_spec(&mut builder, source, entry.val, request)?;
                         root_entries.push((key, spec));
                     }
                     _ => root_entries.push((key, builder.copy_subtree(source, entry.val))),
@@ -683,12 +778,12 @@ fn build_copied_pod(
             }
         }
         if !saw_metadata {
-            let name_id = builder.push_str(copy_to);
+            let name_id = builder.push_str(request.copy_to);
             let metadata = builder.push_object(&[("name", name_id)])?;
             root_entries.push(("metadata", metadata));
         }
         if !saw_spec {
-            if let Some(debug_container) = debug_container {
+            if let Some(debug_container) = request.debug_container {
                 let container_id = builder.copy_subtree(debug_container, debug_container.root());
                 let containers = builder.push_array(&[container_id]);
                 let spec = builder.push_object(&[("containers", containers)])?;
@@ -705,7 +800,7 @@ fn build_copy_metadata(
     builder: &mut DocBuilder<'_>,
     source: &DynDoc,
     meta_id: NodeId,
-    copy_to: &str,
+    request: &CopyPodRequest<'_>,
 ) -> Result<NodeId, CmdError> {
     let mut entries: Vec<(&str, NodeId)> = Vec::new();
     if let Some(meta_entries) = source.object(meta_id) {
@@ -720,13 +815,20 @@ fn build_copy_metadata(
                     | "selfLink"
                     | "generation"
                     | "name"
+                    | "ownerReferences"
             ) {
+                continue;
+            }
+            if key == "labels" && request.strip_labels() {
+                continue;
+            }
+            if key == "annotations" && request.strip_annotations() {
                 continue;
             }
             entries.push((key, builder.copy_subtree(source, entry.val)));
         }
     }
-    let name_id = builder.push_str(copy_to);
+    let name_id = builder.push_str(request.copy_to);
     entries.push(("name", name_id));
     builder.push_object(&entries).map_err(CmdError::from)
 }
@@ -735,10 +837,7 @@ fn build_copy_spec(
     builder: &mut DocBuilder<'_>,
     source: &DynDoc,
     spec_id: NodeId,
-    debug_container: Option<&DynDoc>,
-    same_node: bool,
-    share_processes: bool,
-    set_images: &[(String, String)],
+    request: &CopyPodRequest<'_>,
 ) -> Result<NodeId, CmdError> {
     let mut entries: Vec<(&str, NodeId)> = Vec::new();
     let mut saw_containers = false;
@@ -747,11 +846,18 @@ fn build_copy_spec(
         for entry in spec_entries {
             let key = source.entry_key(entry);
             match key {
-                "nodeName" if !same_node => {}
+                "nodeName" if !request.same_node => {}
                 "ephemeralContainers" => {}
+                "initContainers" => {
+                    if request.profile != DebugProfile::Legacy && !request.args.keep_init_containers
+                    {
+                        continue;
+                    }
+                    entries.push((key, builder.copy_subtree(source, entry.val)));
+                }
                 "shareProcessNamespace" => {
                     saw_share_processes = true;
-                    let value = if share_processes {
+                    let value = if request.share_processes {
                         builder.push_bool(true)
                     } else {
                         builder.copy_subtree(source, entry.val)
@@ -763,18 +869,19 @@ fn build_copy_spec(
                     let mut items: Vec<NodeId> = Vec::new();
                     if let Some(existing) = source.array(entry.val) {
                         for &item in existing {
-                            if let Some(name) = container_name(source, item) {
-                                if let Some(image) = image_override_for(name, set_images) {
-                                    let updated =
-                                        copy_container_with_image(builder, source, item, image)?;
-                                    items.push(updated);
-                                    continue;
-                                }
-                            }
-                            items.push(builder.copy_subtree(source, item));
+                            let image_override = container_name(source, item)
+                                .and_then(|name| image_override_for(name, request.set_images));
+                            let copied = copy_container_for_copy(
+                                builder,
+                                source,
+                                item,
+                                image_override,
+                                request,
+                            )?;
+                            items.push(copied);
                         }
                     }
-                    if let Some(debug_container) = debug_container {
+                    if let Some(debug_container) = request.debug_container {
                         items.push(builder.copy_subtree(debug_container, debug_container.root()));
                     }
                     let containers = builder.push_array(&items);
@@ -785,13 +892,13 @@ fn build_copy_spec(
         }
     }
     if !saw_containers {
-        if let Some(debug_container) = debug_container {
+        if let Some(debug_container) = request.debug_container {
             let container_id = builder.copy_subtree(debug_container, debug_container.root());
             let containers = builder.push_array(&[container_id]);
             entries.push(("containers", containers));
         }
     }
-    if share_processes && !saw_share_processes {
+    if request.share_processes && !saw_share_processes {
         entries.push(("shareProcessNamespace", builder.push_bool(true)));
     }
     builder.push_object(&entries).map_err(CmdError::from)
@@ -837,11 +944,12 @@ fn container_name(source: &DynDoc, container_id: NodeId) -> Option<&str> {
         .and_then(|id| source.as_str(id))
 }
 
-fn copy_container_with_image(
+fn copy_container_for_copy(
     builder: &mut DocBuilder<'_>,
     source: &DynDoc,
     container_id: NodeId,
-    image: &str,
+    image_override: Option<&str>,
+    request: &CopyPodRequest<'_>,
 ) -> Result<NodeId, CmdError> {
     let Some(entries) = source.object(container_id) else {
         return Ok(builder.copy_subtree(source, container_id));
@@ -850,15 +958,19 @@ fn copy_container_with_image(
     let mut saw_image = false;
     for entry in entries {
         let key = source.entry_key(entry);
-        if key == "image" {
-            saw_image = true;
-            out_entries.push((key, builder.push_str(image)));
-        } else {
-            out_entries.push((key, builder.copy_subtree(source, entry.val)));
+        match (key, image_override) {
+            ("image", Some(image)) => {
+                saw_image = true;
+                out_entries.push((key, builder.push_str(image)));
+            }
+            _ if request.strip_probe(key) => {}
+            _ => out_entries.push((key, builder.copy_subtree(source, entry.val))),
         }
     }
     if !saw_image {
-        out_entries.push(("image", builder.push_str(image)));
+        if let Some(image) = image_override {
+            out_entries.push(("image", builder.push_str(image)));
+        }
     }
     builder.push_object(&out_entries).map_err(CmdError::from)
 }
@@ -982,4 +1094,74 @@ fn push_string_array(out: &mut String, field: &str, values: &[String]) {
         push_json_string(out, value);
     }
     out.push(']');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn json_doc(raw: &str) -> DynDoc {
+        parse_json(raw.as_bytes(), ParseLimits::default()).expect("valid json")
+    }
+
+    #[test]
+    fn non_root_warning_triggers_for_capability_profiles() {
+        let non_root = json_doc(r#"{"spec":{"securityContext":{"runAsNonRoot":true}}}"#);
+        let uid_pod = json_doc(r#"{"spec":{"securityContext":{"runAsUser":1000}}}"#);
+        let general = json_doc(r#"{"securityContext":{"capabilities":{"add":["SYS_PTRACE"]}}}"#);
+        for profile in [
+            DebugProfile::General,
+            DebugProfile::Netadmin,
+            DebugProfile::Sysadmin,
+        ] {
+            assert!(
+                should_warn_non_root(&non_root, profile, Some(&general)),
+                "{profile:?} should warn for runAsNonRoot"
+            );
+            assert!(
+                should_warn_non_root(&uid_pod, profile, Some(&general)),
+                "{profile:?} should warn for positive runAsUser"
+            );
+        }
+    }
+
+    #[test]
+    fn non_root_warning_suppressed_by_profile_root_user_and_absent_config() {
+        let non_root = json_doc(r#"{"spec":{"securityContext":{"runAsNonRoot":true}}}"#);
+        let general = json_doc(r#"{"securityContext":{"capabilities":{"add":["SYS_PTRACE"]}}}"#);
+        for profile in [
+            DebugProfile::Legacy,
+            DebugProfile::Baseline,
+            DebugProfile::Restricted,
+        ] {
+            assert!(
+                !should_warn_non_root(&non_root, profile, Some(&general)),
+                "{profile:?} must not warn"
+            );
+        }
+        let root_user = json_doc(r#"{"spec":{"securityContext":{"runAsUser":0}}}"#);
+        assert!(!should_warn_non_root(
+            &root_user,
+            DebugProfile::General,
+            Some(&general)
+        ));
+        let no_security = json_doc(r#"{"spec":{"containers":[]}}"#);
+        assert!(!should_warn_non_root(
+            &no_security,
+            DebugProfile::General,
+            Some(&general)
+        ));
+        let non_root_container = json_doc(r#"{"securityContext":{"runAsUser":1000}}"#);
+        assert!(should_warn_non_root(
+            &non_root,
+            DebugProfile::General,
+            Some(&non_root_container)
+        ));
+        let root_container = json_doc(r#"{"securityContext":{"runAsUser":0}}"#);
+        assert!(!should_warn_non_root(
+            &non_root,
+            DebugProfile::General,
+            Some(&root_container)
+        ));
+    }
 }

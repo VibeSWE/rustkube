@@ -15,9 +15,11 @@ use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
 use crate::manifest::{
     CHANGE_CAUSE_ANNOTATION, DryRunMode, collect_all_source_docs, doc_namespace, is_crd_resource,
-    namespace_for, normalize_field_validation, require_doc_name, resolve_doc_resource_async,
-    set_annotation, set_metadata_string, singular_name, write_status_line,
+    namespace_for, normalize_field_validation, qualified_singular_name, require_doc_name,
+    resolve_doc_resource_async, set_annotation, set_metadata_string, singular_name,
+    write_status_line,
 };
+use crate::output::{OutputFormat, OutputOptions, render_output};
 use crate::value::Value;
 
 /// Imperative generator specification for `kctl create`.
@@ -216,8 +218,12 @@ pub struct CreateArgs {
     pub groups: Vec<String>,
     /// Explicit namespace override.
     pub namespace: Option<String>,
+    /// Label selector used to filter manifests supplied via `-f`/`-k`.
+    pub selector: Option<String>,
     /// Dry-run execution mode.
     pub dry_run: DryRunMode,
+    /// Output format override (`-o`/`--output`).
+    pub output: Option<String>,
     /// Stamp `kubectl.kubernetes.io/last-applied-configuration` before creating.
     pub save_config: bool,
     /// Server-side field validation mode (`--validate`).
@@ -293,6 +299,255 @@ fn parse_optional_file_key(raw: &str) -> (Option<String>, PathBuf) {
         Some((key, path)) if !key.is_empty() => (Some(key.to_owned()), PathBuf::from(path)),
         _ => (None, PathBuf::from(raw)),
     }
+}
+
+enum LabelSelectorOp {
+    Exists,
+    NotExists,
+    Equal(String),
+    NotEqual(String),
+    In(Vec<String>),
+    NotIn(Vec<String>),
+}
+
+struct LabelRequirement {
+    key: String,
+    op: LabelSelectorOp,
+}
+
+fn malformed_selector(term: &str) -> CmdError {
+    err_cold(
+        CmdErrorKind::Usage,
+        format!(
+            "invalid label selector term `{term}`; expected k=v, k==v, k!=v, k, !k, k in (a,b), or k notin (a,b)"
+        ),
+    )
+}
+
+fn is_label_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/'))
+}
+
+fn is_label_value(value: &str) -> bool {
+    value
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+}
+
+fn strip_selector_keyword<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
+    let rest = text.strip_prefix(keyword)?;
+    let first = rest.chars().next()?;
+    if first.is_whitespace() || first == '(' {
+        Some(rest.trim_start())
+    } else {
+        None
+    }
+}
+
+fn parse_selector_set(term: &str, after: &str, negated: bool) -> Result<LabelSelectorOp, CmdError> {
+    let Some(inner) = after
+        .strip_prefix('(')
+        .and_then(|rest| rest.strip_suffix(')'))
+    else {
+        return Err(malformed_selector(term));
+    };
+    if inner.contains('(') || inner.contains(')') {
+        return Err(malformed_selector(term));
+    }
+    let mut values = Vec::new();
+    for part in inner.split(',') {
+        let value = part.trim();
+        if value.is_empty() || !is_label_value(value) {
+            return Err(malformed_selector(term));
+        }
+        values.push(value.to_owned());
+    }
+    if values.is_empty() {
+        return Err(malformed_selector(term));
+    }
+    if negated {
+        Ok(LabelSelectorOp::NotIn(values))
+    } else {
+        Ok(LabelSelectorOp::In(values))
+    }
+}
+
+fn parse_label_requirement(term: &str) -> Result<LabelRequirement, CmdError> {
+    let text = term.trim();
+    if let Some(rest) = text.strip_prefix('!') {
+        let key = rest.trim();
+        if !is_label_key(key) {
+            return Err(malformed_selector(term));
+        }
+        return Ok(LabelRequirement {
+            key: key.to_owned(),
+            op: LabelSelectorOp::NotExists,
+        });
+    }
+    let key_end = text
+        .char_indices()
+        .find(|(_, ch)| ch.is_whitespace() || matches!(ch, '=' | '!' | '(' | ')'))
+        .map_or(text.len(), |(index, _)| index);
+    let Some(key) = text.get(..key_end) else {
+        return Err(malformed_selector(term));
+    };
+    if !is_label_key(key) {
+        return Err(malformed_selector(term));
+    }
+    let rest = text.get(key_end..).unwrap_or("").trim();
+    if rest.is_empty() {
+        return Ok(LabelRequirement {
+            key: key.to_owned(),
+            op: LabelSelectorOp::Exists,
+        });
+    }
+    if let Some(value) = rest.strip_prefix("==") {
+        let value = value.trim();
+        if !is_label_value(value) {
+            return Err(malformed_selector(term));
+        }
+        return Ok(LabelRequirement {
+            key: key.to_owned(),
+            op: LabelSelectorOp::Equal(value.to_owned()),
+        });
+    }
+    if let Some(value) = rest.strip_prefix("!=") {
+        let value = value.trim();
+        if !is_label_value(value) {
+            return Err(malformed_selector(term));
+        }
+        return Ok(LabelRequirement {
+            key: key.to_owned(),
+            op: LabelSelectorOp::NotEqual(value.to_owned()),
+        });
+    }
+    if let Some(value) = rest.strip_prefix('=') {
+        let value = value.trim();
+        if !is_label_value(value) {
+            return Err(malformed_selector(term));
+        }
+        return Ok(LabelRequirement {
+            key: key.to_owned(),
+            op: LabelSelectorOp::Equal(value.to_owned()),
+        });
+    }
+    if let Some(after) = strip_selector_keyword(rest, "notin") {
+        let op = parse_selector_set(term, after, true)?;
+        return Ok(LabelRequirement {
+            key: key.to_owned(),
+            op,
+        });
+    }
+    if let Some(after) = strip_selector_keyword(rest, "in") {
+        let op = parse_selector_set(term, after, false)?;
+        return Ok(LabelRequirement {
+            key: key.to_owned(),
+            op,
+        });
+    }
+    Err(malformed_selector(term))
+}
+
+fn parse_label_selector(raw: &str) -> Result<Vec<LabelRequirement>, CmdError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut terms: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0usize;
+    for ch in trimmed.chars() {
+        match ch {
+            '(' => {
+                depth = depth.saturating_add(1);
+                current.push(ch);
+            }
+            ')' => {
+                if depth == 0 {
+                    return Err(malformed_selector(trimmed));
+                }
+                depth = depth.saturating_sub(1);
+                current.push(ch);
+            }
+            ',' if depth == 0 => {
+                let term = current.trim();
+                if term.is_empty() {
+                    return Err(malformed_selector(trimmed));
+                }
+                terms.push(term.to_owned());
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+    if depth != 0 {
+        return Err(malformed_selector(trimmed));
+    }
+    let final_term = current.trim();
+    if final_term.is_empty() {
+        return Err(malformed_selector(trimmed));
+    }
+    terms.push(final_term.to_owned());
+    let mut requirements = Vec::with_capacity(terms.len());
+    for term in &terms {
+        requirements.push(parse_label_requirement(term)?);
+    }
+    Ok(requirements)
+}
+
+fn doc_label_map(doc: &DynDoc) -> BTreeMap<String, String> {
+    let mut labels = BTreeMap::new();
+    let root = doc.root();
+    let Some(metadata) = doc.get_field(root, "metadata") else {
+        return labels;
+    };
+    let Some(labels_id) = doc.get_field(metadata, "labels") else {
+        return labels;
+    };
+    let Some(entries) = doc.object(labels_id) else {
+        return labels;
+    };
+    for entry in entries {
+        if let Some(value) = doc.as_str(entry.val) {
+            labels.insert(doc.entry_key(entry).to_owned(), value.to_owned());
+        }
+    }
+    labels
+}
+
+fn label_requirement_matches(
+    labels: &BTreeMap<String, String>,
+    requirement: &LabelRequirement,
+) -> bool {
+    match &requirement.op {
+        LabelSelectorOp::Exists => labels.contains_key(&requirement.key),
+        LabelSelectorOp::NotExists => !labels.contains_key(&requirement.key),
+        LabelSelectorOp::Equal(value) => labels
+            .get(&requirement.key)
+            .is_some_and(|actual| actual == value),
+        LabelSelectorOp::NotEqual(value) => labels
+            .get(&requirement.key)
+            .is_none_or(|actual| actual != value),
+        LabelSelectorOp::In(values) => labels
+            .get(&requirement.key)
+            .is_some_and(|actual| values.iter().any(|value| value == actual)),
+        LabelSelectorOp::NotIn(values) => labels
+            .get(&requirement.key)
+            .is_none_or(|actual| !values.iter().any(|value| value == actual)),
+    }
+}
+
+fn manifest_matches_selector(doc: &DynDoc, requirements: &[LabelRequirement]) -> bool {
+    if requirements.is_empty() {
+        return true;
+    }
+    let labels = doc_label_map(doc);
+    requirements
+        .iter()
+        .all(|requirement| label_requirement_matches(&labels, requirement))
 }
 
 fn insert_configmap_bytes(
@@ -526,6 +781,16 @@ fn body_with_optional_save_config(doc: &DynDoc, save_config: bool) -> Result<Vec
     }
 }
 
+fn copy_doc(doc: &DynDoc) -> DynDoc {
+    let mut out = DynDoc::new_null();
+    {
+        let mut builder = out.builder();
+        let root = builder.copy_subtree(doc, doc.root());
+        builder.set_root(root);
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn create_doc(
     ctx: &CommandContext,
@@ -537,8 +802,13 @@ async fn create_doc(
     args: &CreateArgs,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
+    let output_format = match args.output.as_deref() {
+        Some(raw) => Some(OutputFormat::parse(raw)?),
+        None => None,
+    };
     let suffix = args.dry_run.status_suffix();
     let field_validation = normalize_field_validation(args.field_validation.as_deref())?;
+    let mut created_doc: Option<DynDoc> = None;
     if args.dry_run != DryRunMode::Client {
         let recorded = if args.record {
             Some(set_annotation(
@@ -557,12 +827,34 @@ async fn create_doc(
             accept: Some(MIME_JSON.to_owned()),
             ..CreateOptions::default()
         };
-        let _response = client
+        let response = client
             .create(&resource.gvr(), namespace, &body, &options)
             .await?;
+        if output_format.is_some() {
+            created_doc = Some(response.json_doc()?);
+        }
         if is_crd_resource(resource) {
             ctx.invalidate_discovery_cache();
         }
+    }
+    if let Some(format) = output_format {
+        let rendered_doc = match created_doc {
+            Some(doc) => doc,
+            None => copy_doc(doc),
+        };
+        let options = OutputOptions {
+            format,
+            ..OutputOptions::default()
+        };
+        render_output(
+            &[rendered_doc],
+            None,
+            &qualified_singular_name(resource),
+            false,
+            &options,
+            out,
+        )?;
+        return Ok(());
     }
     let line = format!("{}/{name} created{suffix}", singular_name(resource));
     write_status_line(out, &line)
@@ -958,8 +1250,14 @@ async fn build_job_from_cronjob_doc(
         accept: Some(MIME_JSON.to_owned()),
         ..GetOptions::default()
     };
+    let lookup_namespace = ctx.effective_namespace(namespace);
     let response = client
-        .get(&resource.gvr(), namespace, source_name, &get_options)
+        .get(
+            &resource.gvr(),
+            Some(lookup_namespace.as_str()),
+            source_name,
+            &get_options,
+        )
         .await?;
     let live = response.json_doc()?;
     let root = Value::from_doc(&live);
@@ -1454,6 +1752,14 @@ async fn run_subcommand(
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let effective_namespace = ctx.effective_namespace(args.namespace.as_deref());
+    let namespaced_doc_namespace = if args.dry_run == DryRunMode::Client {
+        args.namespace
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    } else {
+        Some(effective_namespace.clone())
+    };
     match subcommand {
         CreateSubcommand::Deployment {
             name,
@@ -1462,7 +1768,7 @@ async fn run_subcommand(
             port,
             command,
         } => {
-            let namespace = Some(effective_namespace);
+            let namespace = namespaced_doc_namespace.clone();
             let doc =
                 build_deployment_doc(name, namespace.as_deref(), image, *replicas, *port, command)?;
             let resource = ctx.resolve_resource("deployment").await?;
@@ -1486,7 +1792,7 @@ async fn run_subcommand(
             node_port,
             external_name,
         } => {
-            let namespace = Some(effective_namespace);
+            let namespace = namespaced_doc_namespace.clone();
             let doc = build_service_doc(
                 service_type,
                 name,
@@ -1515,7 +1821,7 @@ async fn run_subcommand(
             from,
             command,
         } => {
-            let namespace = Some(effective_namespace);
+            let namespace = namespaced_doc_namespace.clone();
             let from = from
                 .as_deref()
                 .map(str::trim)
@@ -1569,7 +1875,7 @@ async fn run_subcommand(
             restart,
             command,
         } => {
-            let namespace = Some(effective_namespace);
+            let namespace = namespaced_doc_namespace.clone();
             let doc = build_cronjob_doc(
                 name,
                 namespace.as_deref(),
@@ -1592,7 +1898,7 @@ async fn run_subcommand(
             .await
         }
         CreateSubcommand::ServiceAccount { name } => {
-            let namespace = Some(effective_namespace);
+            let namespace = namespaced_doc_namespace.clone();
             let doc = build_service_account_doc(name, namespace.as_deref())?;
             let resource = ctx.resolve_resource("serviceaccount").await?;
             create_doc(
@@ -1613,7 +1919,7 @@ async fn run_subcommand(
             rules,
             default_backend,
         } => {
-            let namespace = Some(effective_namespace);
+            let namespace = namespaced_doc_namespace.clone();
             let doc = build_ingress_doc(
                 name,
                 namespace.as_deref(),
@@ -1650,7 +1956,7 @@ async fn run_subcommand(
             let namespace = if cluster {
                 None
             } else {
-                Some(effective_namespace)
+                namespaced_doc_namespace.clone()
             };
             let kind = if cluster { "ClusterRole" } else { "Role" };
             let doc = build_role_doc(
@@ -1695,7 +2001,7 @@ async fn run_subcommand(
             let namespace = if cluster {
                 None
             } else {
-                Some(effective_namespace.clone())
+                namespaced_doc_namespace.clone()
             };
             let kind = if cluster {
                 "ClusterRoleBinding"
@@ -1862,7 +2168,7 @@ fn build_subcommand_from_args(
 ///
 /// # Errors
 /// Returns a command error for argument, manifest, generator, API, or I/O failures.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 pub async fn run_create(
     ctx: &CommandContext,
     args: &CreateArgs,
@@ -1880,7 +2186,16 @@ pub async fn run_create(
             None,
             None,
         )?;
+        let requirements = match args.selector.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => Some(parse_label_selector(raw)?),
+            _ => None,
+        };
         for doc in docs {
+            if let Some(requirements) = requirements.as_ref() {
+                if !manifest_matches_selector(&doc, requirements) {
+                    continue;
+                }
+            }
             let resource = resolve_doc_resource_async(ctx, &doc).await?;
             let name = require_doc_name(&doc)?;
             let namespace = namespace_for(
@@ -1947,7 +2262,14 @@ pub async fn run_create(
         }
         "configmap" | "configmaps" | "cm" => {
             let resource = ctx.resolve_resource("configmap").await?;
-            let namespace = Some(ctx.effective_namespace(args.namespace.as_deref()));
+            let namespace = if args.dry_run == DryRunMode::Client {
+                args.namespace
+                    .as_deref()
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+            } else {
+                Some(ctx.effective_namespace(args.namespace.as_deref()))
+            };
             let mut data = BTreeMap::new();
             let mut binary_data = BTreeMap::new();
             for literal in &args.literals {
@@ -1986,7 +2308,14 @@ pub async fn run_create(
         }
         "secret" => {
             let resource = ctx.resolve_resource("secret").await?;
-            let namespace = Some(ctx.effective_namespace(args.namespace.as_deref()));
+            let namespace = if args.dry_run == DryRunMode::Client {
+                args.namespace
+                    .as_deref()
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+            } else {
+                Some(ctx.effective_namespace(args.namespace.as_deref()))
+            };
             let mut data = BTreeMap::new();
             for literal in &args.literals {
                 let (key, value) = parse_literal(literal)?;

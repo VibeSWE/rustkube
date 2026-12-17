@@ -476,7 +476,7 @@ fn handle_request(mock: &MockServer, req: &TestRequest) -> MockResponse {
     match req.method.as_str() {
         "GET" => handle_get(mock, &route, &params),
         "POST" => handle_post(mock, req, &route),
-        "PATCH" => handle_patch(mock, req, &route, raw_path),
+        "PATCH" => handle_patch(mock, req, &route, &params),
         "PUT" => handle_put(mock, req, &route),
         "DELETE" => handle_delete(mock, &route),
         _ => status_error(405, "MethodNotAllowed", "method not allowed"),
@@ -650,7 +650,7 @@ fn handle_patch(
     mock: &MockServer,
     req: &TestRequest,
     route: &Route,
-    _raw_path: &str,
+    params: &BTreeMap<String, String>,
 ) -> MockResponse {
     let Some(name) = route.name.as_deref() else {
         return status_error(400, "BadRequest", "patch requires an object name");
@@ -693,7 +693,9 @@ fn handle_patch(
         merged
     };
     let text = doc_json(&merged);
-    state.store.insert(key, text.clone());
+    if params.get("dryRun").map(String::as_str) != Some("All") {
+        state.store.insert(key, text.clone());
+    }
     MockResponse::json(200, text)
 }
 
@@ -1053,6 +1055,7 @@ async fn explain_deployment_spec_template() {
             resource: "deployment.spec.template".to_owned(),
             api_version: None,
             recursive: false,
+            max_depth: None,
         },
         &mut out,
     )
@@ -1064,6 +1067,63 @@ async fn explain_deployment_spec_template() {
     assert!(text.contains("FIELD:    spec.template"), "{text}");
     assert!(text.contains("DESCRIPTION:"), "{text}");
     assert!(text.contains("FIELDS:"), "{text}");
+}
+
+#[tokio::test]
+async fn explain_respects_max_depth() {
+    let (_server, _mock, ctx) = harness().await;
+    let mut out = Vec::new();
+    run_explain_async(
+        &ctx,
+        &ExplainArgs {
+            resource: "deployment".to_owned(),
+            api_version: None,
+            recursive: true,
+            max_depth: Some(1),
+        },
+        &mut out,
+    )
+    .await
+    .expect("explain depth 1");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("metadata\t<Object>"), "{text}");
+    assert!(text.contains("spec\t<Object>"), "{text}");
+    assert!(!text.contains("annotations\t"), "{text}");
+    assert!(!text.contains("replicas\t"), "{text}");
+
+    let mut out = Vec::new();
+    run_explain_async(
+        &ctx,
+        &ExplainArgs {
+            resource: "deployment".to_owned(),
+            api_version: None,
+            recursive: true,
+            max_depth: Some(2),
+        },
+        &mut out,
+    )
+    .await
+    .expect("explain depth 2");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("annotations\t<string>"), "{text}");
+    assert!(text.contains("replicas\t<integer>"), "{text}");
+    assert!(!text.contains("containers\t<[]Object>"), "{text}");
+
+    let mut out = Vec::new();
+    run_explain_async(
+        &ctx,
+        &ExplainArgs {
+            resource: "deployment".to_owned(),
+            api_version: None,
+            recursive: true,
+            max_depth: Some(0),
+        },
+        &mut out,
+    )
+    .await
+    .expect("explain unlimited");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("containers\t<[]Object>"), "{text}");
 }
 
 const POD_OPENAPI_DOC: &str = r##"{
@@ -1117,6 +1177,7 @@ async fn explain_fetches_live_openapi_v3_and_falls_back_on_404() {
             resource: "pod.status.message".to_owned(),
             api_version: None,
             recursive: false,
+            max_depth: None,
         },
         &mut out,
     )
@@ -1152,6 +1213,7 @@ async fn explain_fetches_live_openapi_v3_and_falls_back_on_404() {
             resource: "deployment.spec.template".to_owned(),
             api_version: None,
             recursive: false,
+            max_depth: None,
         },
         &mut out,
     )
@@ -1340,6 +1402,7 @@ async fn scale_and_autoscale() {
             current_replicas: Some(2),
             resource_version: Some("42".to_owned()),
             namespace: None,
+            ..ScaleArgs::default()
         },
         &mut out,
     )
@@ -1397,6 +1460,151 @@ async fn scale_and_autoscale() {
             .and_then(|id| hpa.as_i64(id)),
         Some(80)
     );
+}
+
+#[tokio::test]
+async fn scale_dry_run_output_and_filename() {
+    let (server, mock, ctx) = harness().await;
+    mock.seed(
+        "apps",
+        "deployments",
+        Some("default"),
+        r#"{
+          "apiVersion":"apps/v1","kind":"Deployment",
+          "metadata":{"name":"test-scale-deploy","namespace":"default","resourceVersion":"42"},
+          "spec":{"replicas":3,"selector":{"matchLabels":{"app":"scale"}},"template":{"metadata":{"labels":{"app":"scale"}},"spec":{"containers":[{"name":"web","image":"nginx"}]}}}
+        }"#,
+    );
+
+    // `--dry-run=client -o yaml` computes the scaled object locally and never sends a PATCH.
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    run_scale(
+        &ctx,
+        &ScaleArgs {
+            resource: "deployment".to_owned(),
+            name: "test-scale-deploy".to_owned(),
+            replicas: 2,
+            dry_run: kctl_cmd_core::DryRunMode::Client,
+            output: Some("yaml".to_owned()),
+            ..ScaleArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("scale client dry run");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("replicas: 2"), "{text}");
+    assert!(text.contains("name: test-scale-deploy"), "{text}");
+    let after = server.requests();
+    assert!(
+        after[before..]
+            .iter()
+            .all(|request| request.method == Method::GET),
+        "client dry run must not send PATCH: {:?}",
+        &after[before..]
+    );
+    let live = mock.stored_doc("apps", "deployments", Some("default"), "test-scale-deploy");
+    assert_eq!(jint(&live, &["spec", "replicas"]), Some(3));
+
+    // `--dry-run=server -o yaml` sends PATCH with dryRun=All and leaves live state untouched.
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    run_scale(
+        &ctx,
+        &ScaleArgs {
+            resource: "deployment".to_owned(),
+            name: "test-scale-deploy".to_owned(),
+            replicas: 4,
+            dry_run: kctl_cmd_core::DryRunMode::Server,
+            output: Some("yaml".to_owned()),
+            ..ScaleArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("scale server dry run");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("replicas: 4"), "{text}");
+    let after = server.requests();
+    let dry_run_patches: Vec<&TestRequest> = after[before..]
+        .iter()
+        .filter(|request| request.method == Method::PATCH)
+        .collect();
+    assert_eq!(dry_run_patches.len(), 1, "{dry_run_patches:?}");
+    assert!(
+        dry_run_patches[0].uri.contains("dryRun=All"),
+        "expected dryRun=All, got {}",
+        dry_run_patches[0].uri
+    );
+    let live = mock.stored_doc("apps", "deployments", Some("default"), "test-scale-deploy");
+    assert_eq!(jint(&live, &["spec", "replicas"]), Some(3));
+
+    // `-o yaml` on a live scale patches the object and prints the server response.
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    run_scale(
+        &ctx,
+        &ScaleArgs {
+            resource: "deployment".to_owned(),
+            name: "test-scale-deploy".to_owned(),
+            replicas: 5,
+            output: Some("yaml".to_owned()),
+            ..ScaleArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("scale live output");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("replicas: 5"), "{text}");
+    let after = server.requests();
+    let patches: Vec<&TestRequest> = after[before..]
+        .iter()
+        .filter(|request| request.method == Method::PATCH)
+        .collect();
+    assert_eq!(patches.len(), 1, "{patches:?}");
+    assert!(
+        !patches[0].uri.contains("dryRun="),
+        "live scale must not set dryRun: {}",
+        patches[0].uri
+    );
+    let live = mock.stored_doc("apps", "deployments", Some("default"), "test-scale-deploy");
+    assert_eq!(jint(&live, &["spec", "replicas"]), Some(5));
+
+    // `-f <manifest> --replicas=2 -o yaml` targets the manifest's object.
+    mock.seed(
+        "apps",
+        "replicasets",
+        Some("default"),
+        r#"{
+          "apiVersion":"apps/v1","kind":"ReplicaSet",
+          "metadata":{"name":"frontend","namespace":"default","resourceVersion":"7"},
+          "spec":{"replicas":3,"selector":{"matchLabels":{"tier":"frontend"}},"template":{"metadata":{"labels":{"tier":"frontend"}},"spec":{"containers":[{"name":"php","image":"nginx"}]}}}
+        }"#,
+    );
+    let manifest = write_manifest(
+        "frontend-replicaset.yaml",
+        "apiVersion: apps/v1\nkind: ReplicaSet\nmetadata:\n  name: frontend\n  namespace: default\nspec:\n  replicas: 3\n",
+    );
+    let mut out = Vec::new();
+    run_scale(
+        &ctx,
+        &ScaleArgs {
+            replicas: 2,
+            output: Some("yaml".to_owned()),
+            filename: Some(manifest.clone()),
+            ..ScaleArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("scale from filename");
+    if let Err(_error) = fs::remove_file(&manifest) {}
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("replicas: 2"), "{text}");
+    let live = mock.stored_doc("apps", "replicasets", Some("default"), "frontend");
+    assert_eq!(jint(&live, &["spec", "replicas"]), Some(2));
 }
 
 #[tokio::test]
@@ -2810,6 +3018,7 @@ async fn explain_handles_live_allof_fields_and_batch_cronjob() {
             resource: "po.status.message".to_owned(),
             api_version: None,
             recursive: false,
+            max_depth: None,
         },
         &mut out,
     )
@@ -2831,6 +3040,7 @@ async fn explain_handles_live_allof_fields_and_batch_cronjob() {
             resource: "cronjob".to_owned(),
             api_version: None,
             recursive: false,
+            max_depth: None,
         },
         &mut out,
     )
@@ -2849,6 +3059,7 @@ async fn explain_handles_live_allof_fields_and_batch_cronjob() {
             resource: "cronjob.spec.schedule".to_owned(),
             api_version: None,
             recursive: false,
+            max_depth: None,
         },
         &mut out,
     )

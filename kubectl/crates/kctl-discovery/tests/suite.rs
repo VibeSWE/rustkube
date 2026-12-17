@@ -1153,3 +1153,98 @@ async fn load_or_fetch_serves_fresh_cache_and_revalidates_stale_cache() {
         2
     );
 }
+
+fn test_resource(
+    group: &str,
+    version: &str,
+    resource: &str,
+    singular: &str,
+    kind: &str,
+    short_names: &[&str],
+    preferred: bool,
+) -> ApiResource {
+    ApiResource {
+        group: group.to_owned(),
+        version: version.to_owned(),
+        resource: resource.to_owned(),
+        singular_name: singular.to_owned(),
+        kind: kind.to_owned(),
+        scope: ResourceScope::Namespaced,
+        short_names: short_names
+            .iter()
+            .map(|value| (*value).to_owned())
+            .collect(),
+        categories: Vec::new(),
+        verbs: Vec::new(),
+        subresources: Vec::new(),
+        preferred,
+    }
+}
+
+#[test]
+fn resolve_with_warnings_reports_ambiguous_short_names() {
+    let mapper = RestMapper::from_resources(vec![
+        test_resource(
+            "test.com",
+            "v1",
+            "examples",
+            "example",
+            "Example",
+            &["exmp"],
+            true,
+        ),
+        test_resource("bar.com", "v1", "foos", "foo", "Foo", &["exmp"], true),
+    ]);
+    let (resource, warnings) = mapper
+        .resolve_with_warnings("exmp")
+        .expect("ambiguous shortname");
+    assert_eq!(resource.group, "bar.com");
+    assert_eq!(resource.resource, "foos");
+    assert_eq!(
+        warnings,
+        vec![
+            "short name \"exmp\" could also match lower priority resource examples.test.com"
+                .to_owned()
+        ]
+    );
+    assert_eq!(mapper.resolve("exmp").expect("resolve").resource, "foos");
+
+    let (plural, warnings) = mapper
+        .resolve_with_warnings("examples")
+        .expect("exact plural");
+    assert_eq!(plural.resource, "examples");
+    assert!(warnings.is_empty());
+}
+
+#[test]
+fn resolve_with_warnings_prefers_core_group_and_preferred_version() {
+    let mapper = RestMapper::from_resources(vec![
+        test_resource("", "v1", "widgets", "widget", "Widget", &["wdg"], true),
+        test_resource(
+            "example.com",
+            "v1",
+            "widgets",
+            "widget",
+            "Widget",
+            &["wdg"],
+            true,
+        ),
+        test_resource("apps", "v1beta1", "foos", "foo", "Foo", &["f"], false),
+        test_resource("apps", "v1", "foos", "foo", "Foo", &["f"], true),
+    ]);
+    let (resource, warnings) = mapper.resolve_with_warnings("wdg").expect("core wins");
+    assert_eq!(resource.group, "");
+    assert_eq!(resource.resource, "widgets");
+    assert_eq!(
+        warnings,
+        vec![
+            "short name \"wdg\" could also match lower priority resource widgets.example.com"
+                .to_owned()
+        ]
+    );
+
+    let (foo, warnings) = mapper.resolve_with_warnings("f").expect("dedup versions");
+    assert_eq!(foo.group, "apps");
+    assert_eq!(foo.version, "v1");
+    assert!(warnings.is_empty());
+}

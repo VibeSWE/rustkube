@@ -79,9 +79,9 @@ fn render_field<'a>(
     out: &mut ScratchBuf,
     node: &'a SchemaNode,
     indent: usize,
-    recursive: bool,
     visited: &mut Vec<&'a str>,
-    depth: usize,
+    level: usize,
+    max_depth: usize,
 ) {
     push_spaces(out, indent);
     out.push_str(&node.descriptor.name);
@@ -93,8 +93,16 @@ fn render_field<'a>(
     if !description.is_empty() {
         push_description(out, description, indent + 2);
     }
-    if recursive && depth < MAX_EXPLAIN_DEPTH {
-        render_node_children(registry, out, node, indent + 3, visited, depth + 1);
+    if level < max_depth {
+        render_node_children(
+            registry,
+            out,
+            node,
+            indent + 3,
+            visited,
+            level + 1,
+            max_depth,
+        );
     }
 }
 
@@ -117,9 +125,10 @@ fn render_node_children<'a>(
     node: &'a SchemaNode,
     indent: usize,
     visited: &mut Vec<&'a str>,
-    depth: usize,
+    level: usize,
+    max_depth: usize,
 ) {
-    if depth >= MAX_EXPLAIN_DEPTH {
+    if level > max_depth || level > MAX_EXPLAIN_DEPTH {
         return;
     }
     let Some(node) = unwrap_array(registry, node) else {
@@ -167,7 +176,7 @@ fn render_node_children<'a>(
         visited.push(*name);
     }
     for field in fields {
-        render_field(registry, out, field, indent, true, visited, depth);
+        render_field(registry, out, field, indent, visited, level, max_depth);
     }
     for _ in 0..names.len() {
         visited.pop();
@@ -187,7 +196,36 @@ impl SchemaRegistry {
         recursive: bool,
         out: &mut ScratchBuf,
     ) -> Result<(), OpenApiError> {
+        self.explain_with_depth(gvk, field_path, recursive, None, out)
+    }
+
+    /// Renders upstream-style explain text with an optional recursion depth limit.
+    ///
+    /// The depth counts field levels below the resolved target node: a limit of `1`
+    /// renders only the target's direct fields, `2` also renders their immediate
+    /// children, and so on. `None` (or `Some(0)`) means unlimited recursion, capped
+    /// at the internal safety limit.
+    ///
+    /// # Errors
+    /// Returns [`OpenApiErrorKind::UnknownGvk`] for an unregistered GVK and
+    /// [`OpenApiErrorKind::UnknownFieldPath`] when the path cannot be resolved.
+    pub fn explain_with_depth(
+        &self,
+        gvk: GvkRef<'_>,
+        field_path: &[&str],
+        recursive: bool,
+        max_depth: Option<usize>,
+        out: &mut ScratchBuf,
+    ) -> Result<(), OpenApiError> {
         out.reset();
+        let depth_limit = if !recursive {
+            1
+        } else {
+            match max_depth {
+                Some(depth) if depth > 0 => depth.min(MAX_EXPLAIN_DEPTH),
+                _ => MAX_EXPLAIN_DEPTH,
+            }
+        };
         let entry = self.require_entry(gvk)?;
         let segments = normalize_segments_for_lookup(field_path);
         let target = if segments.is_empty() {
@@ -229,7 +267,7 @@ impl SchemaRegistry {
             out.push_str("FIELDS:\n");
             let mut visited = Vec::new();
             for child in children {
-                render_field(self, out, child, 3, recursive, &mut visited, 0);
+                render_field(self, out, child, 3, &mut visited, 1, depth_limit);
             }
         }
         Ok(())

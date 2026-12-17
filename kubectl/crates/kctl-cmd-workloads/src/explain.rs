@@ -20,6 +20,8 @@ pub struct ExplainArgs {
     pub api_version: Option<String>,
     /// Recursively render nested fields.
     pub recursive: bool,
+    /// Optional maximum field depth when recursing; `None` or `Some(0)` is unlimited.
+    pub max_depth: Option<usize>,
 }
 
 /// Executes `explain` and writes upstream-style schema documentation to `out`.
@@ -39,19 +41,26 @@ pub async fn run_explain_async(
     let (resource_token, fields) = parse_explain_args(&args.resource)?;
     let resource = ctx.resolve_resource(resource_token).await?;
     let gvk = gvk_for(&resource, args.api_version.as_deref());
+    let max_depth = args.max_depth.filter(|depth| *depth > 0);
     if let Some(client) = ctx.client() {
         let path = openapi_path(&gvk.group, &gvk.version);
         if let Ok(response) = client.raw_get(&path, MIME_JSON, None).await {
             if let Some(registry) = load_live_registry(ctx.schema(), response.body()) {
                 if let Ok(buffer) =
-                    explain_to_buffer(&registry, gvk.as_ref(), &fields, args.recursive)
+                    explain_to_buffer(&registry, gvk.as_ref(), &fields, args.recursive, max_depth)
                 {
                     return write_text(out, buffer.as_str());
                 }
             }
         }
     }
-    let buffer = explain_to_buffer(ctx.schema(), gvk.as_ref(), &fields, args.recursive)?;
+    let buffer = explain_to_buffer(
+        ctx.schema(),
+        gvk.as_ref(),
+        &fields,
+        args.recursive,
+        max_depth,
+    )?;
     write_text(out, buffer.as_str())
 }
 
@@ -95,9 +104,10 @@ fn explain_to_buffer(
     gvk: GvkRef<'_>,
     fields: &[&str],
     recursive: bool,
+    max_depth: Option<usize>,
 ) -> Result<ScratchBuf, CmdError> {
     let mut buffer = ScratchBuf::new();
-    registry.explain(gvk, fields, recursive, &mut buffer)?;
+    registry.explain_with_depth(gvk, fields, recursive, max_depth, &mut buffer)?;
     Ok(buffer)
 }
 

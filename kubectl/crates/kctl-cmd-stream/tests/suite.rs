@@ -35,7 +35,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use kctl_client::{ClientOptions, KubeClient, ResolvedClientConfig};
 use kctl_cmd_core::CommandContext;
 use kctl_cmd_stream::{
-    AttachArgs, CpArgs, DebugArgs, ExecArgs, LogsArgs, PortForwardArgs, ProxyArgs,
+    AttachArgs, CpArgs, DebugArgs, DebugProfile, ExecArgs, LogsArgs, PortForwardArgs, ProxyArgs,
     parse_port_mapping, run_attach, run_cp, run_debug, run_exec, run_exec_with_resize, run_logs,
     run_port_forward, run_proxy,
 };
@@ -307,6 +307,30 @@ async fn handle_request(
             return json_response(
                 200,
                 "{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"copy-plain\",\"namespace\":\"default\",\"uid\":\"uid-plain\",\"resourceVersion\":\"7\",\"creationTimestamp\":\"2024-01-01T00:00:00Z\",\"labels\":{\"app\":\"plain\"}},\"spec\":{\"nodeName\":\"node-a\",\"containers\":[{\"name\":\"app\",\"image\":\"nginx\"},{\"name\":\"sidecar\",\"image\":\"busybox:1.35\"}]},\"status\":{\"phase\":\"Running\"}}",
+            );
+        }
+        if pod == "copy-rich" {
+            return json_response(
+                200,
+                "{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"copy-rich\",\"namespace\":\"default\",\"uid\":\"uid-rich\",\"resourceVersion\":\"11\",\"creationTimestamp\":\"2024-01-01T00:00:00Z\",\"generation\":2,\"labels\":{\"app\":\"rich\"},\"annotations\":{\"note\":\"keep\"},\"ownerReferences\":[{\"kind\":\"ReplicaSet\",\"name\":\"rich-rs\"}]},\"spec\":{\"nodeName\":\"node-a\",\"shareProcessNamespace\":false,\"initContainers\":[{\"name\":\"init\",\"image\":\"busybox:1.36\"}],\"containers\":[{\"name\":\"app\",\"image\":\"nginx\",\"livenessProbe\":{\"httpGet\":{\"path\":\"/live\",\"port\":8080}},\"readinessProbe\":{\"httpGet\":{\"path\":\"/ready\",\"port\":8080}},\"startupProbe\":{\"httpGet\":{\"path\":\"/start\",\"port\":8080}}}]},\"status\":{\"phase\":\"Running\"}}",
+            );
+        }
+        if pod == "copy-nonroot" {
+            return json_response(
+                200,
+                "{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"copy-nonroot\"},\"spec\":{\"securityContext\":{\"runAsNonRoot\":true},\"containers\":[{\"name\":\"app\",\"image\":\"nginx\"}]},\"status\":{\"phase\":\"Running\"}}",
+            );
+        }
+        if pod == "copy-uid" {
+            return json_response(
+                200,
+                "{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"copy-uid\"},\"spec\":{\"securityContext\":{\"runAsUser\":1000},\"containers\":[{\"name\":\"app\",\"image\":\"nginx\"}]},\"status\":{\"phase\":\"Running\"}}",
+            );
+        }
+        if pod == "copy-root" {
+            return json_response(
+                200,
+                "{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"copy-root\"},\"spec\":{\"securityContext\":{\"runAsUser\":0},\"containers\":[{\"name\":\"app\",\"image\":\"nginx\"}]},\"status\":{\"phase\":\"Running\"}}",
             );
         }
         let body = format!(
@@ -1496,6 +1520,47 @@ fn created_pod_doc(raw: &str) -> DynDoc {
     parse_json(raw.as_bytes(), ParseLimits::default()).expect("created pod json")
 }
 
+fn pod_container_named(doc: &DynDoc, name: &str) -> Option<DynDoc> {
+    let spec = doc.get_field(doc.root(), "spec")?;
+    let containers = doc
+        .get_field(spec, "containers")
+        .and_then(|id| doc.array(id))?;
+    for &container_id in containers {
+        if doc
+            .get_field(container_id, "name")
+            .and_then(|id| doc.as_str(id))
+            == Some(name)
+        {
+            let mut container = DynDoc::new_null();
+            {
+                let mut builder = container.builder();
+                let copied = builder.copy_subtree(doc, container_id);
+                builder.set_root(copied);
+            }
+            return Some(container);
+        }
+    }
+    None
+}
+
+fn container_has_capability(container: &DynDoc, capability: &str) -> bool {
+    let Some(security) = container.get_field(container.root(), "securityContext") else {
+        return false;
+    };
+    let Some(caps) = container.get_field(security, "capabilities") else {
+        return false;
+    };
+    let Some(add) = container
+        .get_field(caps, "add")
+        .and_then(|id| container.array(id))
+    else {
+        return false;
+    };
+    add.iter()
+        .filter_map(|id| container.as_str(*id))
+        .any(|name| name == capability)
+}
+
 fn created_pod_container(doc: &DynDoc) -> DynDoc {
     let spec = doc.get_field(doc.root(), "spec").expect("spec");
     let containers = doc
@@ -1578,10 +1643,25 @@ async fn debug_profiles_apply_to_ephemeral_containers() {
         );
         let security = container.get_field(container.root(), "securityContext");
         match profile {
-            "legacy" | "general" | "baseline" => {
+            "legacy" | "baseline" => {
                 assert!(
                     security.is_none(),
                     "{profile} adds no securityContext on ephemeral containers"
+                );
+            }
+            "general" => {
+                let security = security.expect("general securityContext");
+                let caps = container
+                    .get_field(security, "capabilities")
+                    .expect("capabilities");
+                let add = container
+                    .get_field(caps, "add")
+                    .and_then(|id| container.array(id))
+                    .expect("add caps");
+                let names: Vec<&str> = add.iter().filter_map(|id| container.as_str(*id)).collect();
+                assert!(
+                    names.contains(&"SYS_PTRACE"),
+                    "general adds SYS_PTRACE, got {names:?}"
                 );
             }
             "netadmin" => {
@@ -1808,11 +1888,9 @@ async fn debug_copy_to_clones_pod_with_debug_container() {
             .and_then(|id| doc.as_str(id)),
         Some("copied-pod")
     );
-    assert_eq!(
-        doc.get_field(metadata, "labels")
-            .and_then(|labels| doc.get_field(labels, "app"))
-            .and_then(|id| doc.as_str(id)),
-        Some("demo")
+    assert!(
+        doc.get_field(metadata, "labels").is_none(),
+        "restricted copy-to strips metadata labels by default"
     );
     for transient in [
         "uid",
@@ -1905,9 +1983,242 @@ async fn debug_copy_to_clones_pod_with_debug_container() {
 #[test]
 fn debug_args_default_share_processes_enabled() {
     let args = DebugArgs::default();
+    assert_eq!(DebugProfile::default(), DebugProfile::General);
     assert!(args.share_processes);
     assert!(args.set_image.is_empty());
     assert!(!args.replace);
+    assert!(!args.keep_labels);
+    assert!(!args.keep_annotations);
+    assert!(!args.keep_liveness);
+    assert!(!args.keep_readiness);
+    assert!(!args.keep_startup);
+    assert!(args.keep_init_containers);
+}
+
+async fn run_copy_rich(
+    ctx: &CommandContext,
+    server: &MockServer,
+    name: &str,
+    profile: &str,
+    configure: impl FnOnce(&mut DebugArgs),
+) -> DynDoc {
+    let mut args = DebugArgs {
+        target: "pod/copy-rich".to_owned(),
+        copy_to: Some(name.to_owned()),
+        profile: Some(profile.to_owned()),
+        image: Some("busybox:1.36".to_owned()),
+        ..DebugArgs::default()
+    };
+    configure(&mut args);
+    let mut out = Vec::new();
+    run_debug(ctx, &args, &mut out)
+        .await
+        .expect("debug copy-rich");
+    last_created_pod(server)
+}
+
+#[tokio::test]
+async fn debug_default_general_adds_sys_ptrace_and_legacy_does_not() {
+    let (server, url) = MockServer::start().await;
+    let ctx = test_context(&url);
+    let mut out = Vec::new();
+
+    let default_ephemeral = DebugArgs {
+        target: "pod/demo".to_owned(),
+        ..DebugArgs::default()
+    };
+    run_debug(&ctx, &default_ephemeral, &mut out)
+        .await
+        .expect("default ephemeral debug");
+    let container = first_ephemeral_from_server(&server);
+    assert!(
+        container_has_capability(&container, "SYS_PTRACE"),
+        "default General ephemeral container must add SYS_PTRACE"
+    );
+
+    let mut legacy_out = Vec::new();
+    let legacy_ephemeral = DebugArgs {
+        target: "pod/demo".to_owned(),
+        profile: Some("legacy".to_owned()),
+        ..DebugArgs::default()
+    };
+    run_debug(&ctx, &legacy_ephemeral, &mut legacy_out)
+        .await
+        .expect("legacy ephemeral debug");
+    let legacy_container = first_ephemeral_from_server(&server);
+    assert!(
+        legacy_container
+            .get_field(legacy_container.root(), "securityContext")
+            .is_none(),
+        "legacy ephemeral container must not add SYS_PTRACE"
+    );
+
+    let default_copy = DebugArgs {
+        target: "pod/copy-src".to_owned(),
+        copy_to: Some("copy-general-caps".to_owned()),
+        ..DebugArgs::default()
+    };
+    run_debug(&ctx, &default_copy, &mut out)
+        .await
+        .expect("default copy-to debug");
+    let copied = last_created_pod(&server);
+    let debug = pod_container_named(&copied, "debugger").expect("debug container");
+    assert!(
+        container_has_capability(&debug, "SYS_PTRACE"),
+        "default General copy-to debug container must add SYS_PTRACE"
+    );
+
+    let legacy_copy = DebugArgs {
+        target: "pod/copy-src".to_owned(),
+        copy_to: Some("copy-legacy-caps".to_owned()),
+        profile: Some("legacy".to_owned()),
+        ..DebugArgs::default()
+    };
+    run_debug(&ctx, &legacy_copy, &mut legacy_out)
+        .await
+        .expect("legacy copy-to debug");
+    let legacy_copied = last_created_pod(&server);
+    let legacy_debug = pod_container_named(&legacy_copied, "debugger").expect("debug container");
+    assert!(
+        legacy_debug
+            .get_field(legacy_debug.root(), "securityContext")
+            .is_none(),
+        "legacy copy-to debug container must not add SYS_PTRACE"
+    );
+}
+
+#[tokio::test]
+async fn debug_copy_to_general_strips_metadata_and_probes_but_keeps_init_containers() {
+    let (server, url) = MockServer::start().await;
+    let ctx = test_context(&url);
+    let doc = run_copy_rich(&ctx, &server, "copy-general-default", "general", |_| {}).await;
+    let metadata = doc.get_field(doc.root(), "metadata").expect("metadata");
+    assert!(
+        doc.get_field(metadata, "labels").is_none(),
+        "general copy-to strips labels by default"
+    );
+    assert!(
+        doc.get_field(metadata, "annotations").is_none(),
+        "general copy-to strips annotations by default"
+    );
+    assert!(
+        doc.get_field(metadata, "ownerReferences").is_none(),
+        "copy-to strips ownerReferences"
+    );
+    let spec = doc.get_field(doc.root(), "spec").expect("spec");
+    let init_containers = doc
+        .get_field(spec, "initContainers")
+        .and_then(|id| doc.array(id))
+        .expect("initContainers kept by default");
+    assert_eq!(init_containers.len(), 1);
+    let app = pod_container_named(&doc, "app").expect("app container");
+    for probe in ["livenessProbe", "readinessProbe", "startupProbe"] {
+        assert!(
+            app.get_field(app.root(), probe).is_none(),
+            "general copy-to strips {probe} by default"
+        );
+    }
+    let debug = pod_container_named(&doc, "debugger").expect("debug container");
+    assert!(container_has_capability(&debug, "SYS_PTRACE"));
+}
+
+#[tokio::test]
+async fn debug_copy_to_keep_flags_apply_in_general_and_are_ignored_in_legacy() {
+    let (server, url) = MockServer::start().await;
+    let ctx = test_context(&url);
+    let probes = |doc: &DynDoc| {
+        let app = pod_container_named(doc, "app").expect("app container");
+        [
+            app.get_field(app.root(), "livenessProbe").is_some(),
+            app.get_field(app.root(), "readinessProbe").is_some(),
+            app.get_field(app.root(), "startupProbe").is_some(),
+        ]
+    };
+
+    let doc = run_copy_rich(&ctx, &server, "keep-labels", "general", |args| {
+        args.keep_labels = true;
+    })
+    .await;
+    let metadata = doc.get_field(doc.root(), "metadata").expect("metadata");
+    assert_eq!(
+        doc.get_field(metadata, "labels")
+            .and_then(|labels| doc.get_field(labels, "app"))
+            .and_then(|id| doc.as_str(id)),
+        Some("rich")
+    );
+    assert!(doc.get_field(metadata, "annotations").is_none());
+    assert_eq!(probes(&doc), [false, false, false]);
+
+    let doc = run_copy_rich(&ctx, &server, "keep-annotations", "general", |args| {
+        args.keep_annotations = true;
+    })
+    .await;
+    let metadata = doc.get_field(doc.root(), "metadata").expect("metadata");
+    assert!(doc.get_field(metadata, "labels").is_none());
+    assert_eq!(
+        doc.get_field(metadata, "annotations")
+            .and_then(|annotations| doc.get_field(annotations, "note"))
+            .and_then(|id| doc.as_str(id)),
+        Some("keep")
+    );
+    assert_eq!(probes(&doc), [false, false, false]);
+
+    let doc = run_copy_rich(&ctx, &server, "keep-liveness", "general", |args| {
+        args.keep_liveness = true;
+    })
+    .await;
+    assert_eq!(probes(&doc), [true, false, false]);
+
+    let doc = run_copy_rich(&ctx, &server, "keep-readiness", "general", |args| {
+        args.keep_readiness = true;
+    })
+    .await;
+    assert_eq!(probes(&doc), [false, true, false]);
+
+    let doc = run_copy_rich(&ctx, &server, "keep-startup", "general", |args| {
+        args.keep_startup = true;
+    })
+    .await;
+    assert_eq!(probes(&doc), [false, false, true]);
+
+    let doc = run_copy_rich(&ctx, &server, "drop-init", "general", |args| {
+        args.keep_init_containers = false;
+    })
+    .await;
+    let spec = doc.get_field(doc.root(), "spec").expect("spec");
+    assert!(doc.get_field(spec, "initContainers").is_none());
+    let metadata = doc.get_field(doc.root(), "metadata").expect("metadata");
+    assert!(doc.get_field(metadata, "labels").is_none());
+    assert!(doc.get_field(metadata, "annotations").is_none());
+    assert_eq!(probes(&doc), [false, false, false]);
+
+    let doc = run_copy_rich(&ctx, &server, "legacy-keeps", "legacy", |args| {
+        args.keep_labels = true;
+        args.keep_annotations = true;
+        args.keep_liveness = true;
+        args.keep_readiness = true;
+        args.keep_startup = true;
+        args.keep_init_containers = false;
+    })
+    .await;
+    let metadata = doc.get_field(doc.root(), "metadata").expect("metadata");
+    assert!(
+        doc.get_field(metadata, "labels").is_none(),
+        "legacy always strips labels"
+    );
+    assert_eq!(
+        doc.get_field(metadata, "annotations")
+            .and_then(|annotations| doc.get_field(annotations, "note"))
+            .and_then(|id| doc.as_str(id)),
+        Some("keep"),
+        "legacy keeps annotations"
+    );
+    assert_eq!(probes(&doc), [true, true, true], "legacy keeps probes");
+    let spec = doc.get_field(doc.root(), "spec").expect("spec");
+    assert!(
+        doc.get_field(spec, "initContainers").is_some(),
+        "legacy keeps initContainers regardless of keep flags"
+    );
 }
 
 #[tokio::test]

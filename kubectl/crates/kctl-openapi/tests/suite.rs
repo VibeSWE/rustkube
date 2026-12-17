@@ -964,6 +964,94 @@ fn nested_refs_resolve_for_lookup_explain_and_validation() {
 }
 
 #[test]
+fn explain_with_depth_limits_deployment_recursion() {
+    let registry = SchemaRegistry::builtin();
+    let deployment = gvk("apps", "v1", "Deployment");
+    let mut out = ScratchBuf::new();
+
+    assert!(
+        registry
+            .explain_with_depth(deployment, &[], true, Some(1), &mut out)
+            .is_ok()
+    );
+    let text = out.as_str();
+    assert!(text.contains("   metadata\t<Object>"), "{text}");
+    assert!(text.contains("   spec\t<Object>"), "{text}");
+    assert!(!text.contains("annotations\t"), "{text}");
+    assert!(!text.contains("replicas\t"), "{text}");
+
+    assert!(
+        registry
+            .explain_with_depth(deployment, &[], true, Some(2), &mut out)
+            .is_ok()
+    );
+    let text = out.as_str();
+    assert!(text.contains("annotations\t<string>"), "{text}");
+    assert!(text.contains("replicas\t<integer>"), "{text}");
+    assert!(text.contains("template\t<Object>"), "{text}");
+    assert!(!text.contains("containers\t<[]Object>"), "{text}");
+
+    assert!(
+        registry
+            .explain_with_depth(deployment, &[], true, None, &mut out)
+            .is_ok()
+    );
+    let text = out.as_str();
+    assert!(text.contains("containers\t<[]Object>"), "{text}");
+    assert!(text.contains("containerPort\t<integer>"), "{text}");
+}
+
+#[test]
+fn explain_with_depth_limits_crd_recursion() {
+    let mut registry = SchemaRegistry::builtin();
+    assert_eq!(
+        registry.load_openapi_v3_json(NESTED_OPENAPI_JSON).ok(),
+        Some(3)
+    );
+    let thing = gvk("example.com", "v1", "Thing");
+    let mut out = ScratchBuf::new();
+
+    assert!(
+        registry
+            .explain_with_depth(thing, &[], true, Some(1), &mut out)
+            .is_ok()
+    );
+    let text = out.as_str();
+    assert!(text.contains("   spec\t<Object>"), "{text}");
+    assert!(!text.contains("nested\t<Object>"), "{text}");
+    assert!(!text.contains("configs\t"), "{text}");
+
+    assert!(
+        registry
+            .explain_with_depth(thing, &[], true, Some(2), &mut out)
+            .is_ok()
+    );
+    let text = out.as_str();
+    assert!(text.contains("nested\t<Object>"), "{text}");
+    assert!(text.contains("labels\t<map[string]string>"), "{text}");
+    assert!(text.contains("configs\t<map[string]Object>"), "{text}");
+    assert!(!text.contains("message\t<string>"), "{text}");
+
+    assert!(
+        registry
+            .explain_with_depth(thing, &[], true, None, &mut out)
+            .is_ok()
+    );
+    let text = out.as_str();
+    assert!(text.contains("message\t<string>"), "{text}");
+    assert!(text.contains("Nested message text."), "{text}");
+
+    assert!(
+        registry
+            .explain_with_depth(thing, &["spec"], true, Some(2), &mut out)
+            .is_ok()
+    );
+    let text = out.as_str();
+    assert!(text.contains("message\t<string>"), "{text}");
+    assert!(text.contains("Thing name."), "{text}");
+}
+
+#[test]
 fn cyclic_refs_terminate_during_recursive_explain() {
     let mut registry = SchemaRegistry::builtin();
     assert_eq!(

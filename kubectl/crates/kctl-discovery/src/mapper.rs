@@ -98,6 +98,27 @@ impl RestMapper {
     /// # Errors
     /// Returns [`DiscoveryErrorKind::UnknownResource`] when no resource matches.
     pub fn resolve(&self, token: &str) -> Result<&ApiResource, DiscoveryError> {
+        self.resolve_internal(token).map(|(resource, _)| resource)
+    }
+
+    /// Resolves a kubectl resource token and reports lower-priority ambiguous shortname matches.
+    ///
+    /// When `token` is resolved via shortnames and matches multiple distinct
+    /// `(group, resource)` pairs, the preferred candidate is returned first (core group first,
+    /// then lexicographical by group and resource name) and one warning is produced for every
+    /// remaining candidate.
+    ///
+    /// # Errors
+    /// Returns [`DiscoveryErrorKind::UnknownResource`] when no resource matches.
+    pub fn resolve_with_warnings(
+        &self,
+        token: &str,
+    ) -> Result<(ApiResource, Vec<String>), DiscoveryError> {
+        let (resource, warnings) = self.resolve_internal(token)?;
+        Ok((resource.clone(), warnings))
+    }
+
+    fn resolve_internal(&self, token: &str) -> Result<(&ApiResource, Vec<String>), DiscoveryError> {
         let trimmed = token.trim();
         if trimmed.is_empty() {
             return Err(err_cold(
@@ -106,20 +127,68 @@ impl RestMapper {
             ));
         }
         let parsed = parse_token(trimmed);
-        for kind in [
-            MatchKind::Resource,
-            MatchKind::Singular,
-            MatchKind::Kind,
-            MatchKind::ShortName,
-        ] {
+        for kind in [MatchKind::Resource, MatchKind::Singular, MatchKind::Kind] {
             if let Some(resource) = self.find_matching(&parsed, kind) {
-                return Ok(resource);
+                return Ok((resource, Vec::new()));
             }
+        }
+        let candidates = self.short_name_candidates(&parsed);
+        if let Some(&first) = candidates.first() {
+            let mut warnings = Vec::with_capacity(candidates.len().saturating_sub(1));
+            for candidate in candidates.iter().skip(1) {
+                let warning = if candidate.group.is_empty() {
+                    format!(
+                        "short name \"{trimmed}\" could also match lower priority resource {}",
+                        candidate.resource
+                    )
+                } else {
+                    format!(
+                        "short name \"{trimmed}\" could also match lower priority resource {}.{}",
+                        candidate.resource, candidate.group
+                    )
+                };
+                warnings.push(warning);
+            }
+            return Ok((first, warnings));
         }
         Err(err_cold(
             DiscoveryErrorKind::UnknownResource,
             format!("the server doesn't have a resource type \"{trimmed}\""),
         ))
+    }
+
+    fn short_name_candidates(&self, token: &ParsedToken<'_>) -> Vec<&ApiResource> {
+        let mut candidates: Vec<&ApiResource> = Vec::new();
+        for &index in &self.order {
+            let Some(resource) = self.resources.get(index) else {
+                continue;
+            };
+            if !token_matches(resource, token, MatchKind::ShortName) {
+                continue;
+            }
+            if let Some(position) = candidates.iter().position(|existing| {
+                existing.group.eq_ignore_ascii_case(&resource.group)
+                    && existing.resource.eq_ignore_ascii_case(&resource.resource)
+            }) {
+                let existing_preferred = candidates
+                    .get(position)
+                    .is_some_and(|existing| existing.preferred);
+                if resource.preferred && !existing_preferred {
+                    if let Some(slot) = candidates.get_mut(position) {
+                        *slot = resource;
+                    }
+                }
+                continue;
+            }
+            candidates.push(resource);
+        }
+        candidates.sort_by(|left, right| {
+            u8::from(!left.group.is_empty())
+                .cmp(&u8::from(!right.group.is_empty()))
+                .then_with(|| left.group.cmp(&right.group))
+                .then_with(|| left.resource.cmp(&right.resource))
+        });
+        candidates
     }
 
     fn find_matching(&self, token: &ParsedToken<'_>, kind: MatchKind) -> Option<&ApiResource> {

@@ -194,7 +194,7 @@ suite = "create"
 
 [[tests]]
 id = "upstream-cmd/create/run_kubectl_create_filter_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "create"
 
@@ -236,7 +236,7 @@ suite = "debug"
 
 [[tests]]
 id = "upstream-cmd/debug/run_kubectl_debug_legacy_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "debug"
 
@@ -278,7 +278,7 @@ suite = "debug"
 
 [[tests]]
 id = "upstream-cmd/debug/run_kubectl_debug_warning_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "debug"
 
@@ -530,7 +530,7 @@ suite = "save-config"
 
 [[tests]]
 id = "upstream-cmd/scale/run_kubectl_scale_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "scale"
 

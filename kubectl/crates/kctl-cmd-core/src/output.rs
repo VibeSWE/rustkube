@@ -44,6 +44,53 @@ pub enum OutputFormat {
     GoTemplateFile(PathBuf),
 }
 
+impl OutputFormat {
+    /// Parses an output format flag value (`json`, `yaml`, `jsonpath=<expr>`, ...).
+    ///
+    /// # Errors
+    /// Returns a usage error for unsupported output formats.
+    pub fn parse(raw: &str) -> Result<Self, CmdError> {
+        let value = raw.trim();
+        match value {
+            "" | "table" | "default" => Ok(Self::Default),
+            "wide" => Ok(Self::Wide),
+            "name" => Ok(Self::Name),
+            "json" => Ok(Self::Json),
+            "yaml" | "yml" => Ok(Self::Yaml),
+            other => {
+                if let Some(expr) = other.strip_prefix("jsonpath=") {
+                    Ok(Self::JsonPath(expr.to_owned()))
+                } else if let Some(expr) = other.strip_prefix("jsonpath-as-json=") {
+                    Ok(Self::JsonPathAsJson(expr.to_owned()))
+                } else if other == "jsonpath-as-json" {
+                    Ok(Self::JsonPathAsJson(String::new()))
+                } else if let Some(spec) = other.strip_prefix("custom-columns=") {
+                    Ok(Self::CustomColumns(spec.to_owned()))
+                } else if let Some(path) = other.strip_prefix("custom-columns-file=") {
+                    Ok(Self::CustomColumnsFile(PathBuf::from(path)))
+                } else if let Some(source) = other
+                    .strip_prefix("go-template=")
+                    .or_else(|| other.strip_prefix("template="))
+                {
+                    Ok(Self::GoTemplate(source.to_owned()))
+                } else if let Some(path) = other
+                    .strip_prefix("go-template-file=")
+                    .or_else(|| other.strip_prefix("templatefile="))
+                {
+                    Ok(Self::GoTemplateFile(PathBuf::from(path)))
+                } else {
+                    Err(err_cold(
+                        CmdErrorKind::Usage,
+                        format!(
+                            "unsupported output format `{other}`; expected table, wide, name, json, yaml, jsonpath=, jsonpath-as-json=, custom-columns=, go-template=, or a *-file variant"
+                        ),
+                    ))
+                }
+            }
+        }
+    }
+}
+
 /// Rendering options shared by commands that produce structured output.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OutputOptions {

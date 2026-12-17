@@ -175,13 +175,17 @@ impl CommandContext {
     /// # Errors
     /// Returns the original discovery error when the token is still unknown after one refresh.
     pub async fn resolve_resource(&self, token: &str) -> Result<ApiResource, CmdError> {
-        let miss = match self.mapper().resolve(token) {
-            Ok(resource) => return Ok(resource.clone()),
+        let miss = match self.mapper().resolve_with_warnings(token) {
+            Ok((resource, warnings)) => {
+                emit_resolve_warnings(&warnings);
+                return Ok(resource);
+            }
             Err(error) => error,
         };
         if self.refresh_discovery().await {
-            if let Ok(resource) = self.mapper().resolve(token) {
-                return Ok(resource.clone());
+            if let Ok((resource, warnings)) = self.mapper().resolve_with_warnings(token) {
+                emit_resolve_warnings(&warnings);
+                return Ok(resource);
             }
         }
         Err(CmdError::from(miss))
@@ -282,6 +286,13 @@ impl CommandContext {
         explicit
             .filter(|value| !value.is_empty())
             .map_or_else(|| self.default_namespace.clone(), str::to_owned)
+    }
+}
+
+#[allow(clippy::print_stderr)]
+fn emit_resolve_warnings(warnings: &[String]) {
+    for warning in warnings {
+        eprintln!("Warning: {warning}");
     }
 }
 

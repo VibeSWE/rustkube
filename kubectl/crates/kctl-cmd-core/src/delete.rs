@@ -10,7 +10,8 @@ use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
 use crate::manifest::{
     DryRunMode, collect_all_source_docs, doc_name, doc_namespace, is_crd_resource, namespace_for,
-    require_doc_name, resolve_doc_resource_async, singular_name, write_status_line,
+    qualified_singular_name, require_doc_name, resolve_doc_resource_async, singular_name,
+    write_status_line,
 };
 
 /// Arguments for the `delete` command.
@@ -308,7 +309,7 @@ async fn delete_resource(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::print_stderr)]
 async fn delete_one(
     ctx: &CommandContext,
     client: &KubeClient,
@@ -319,6 +320,11 @@ async fn delete_one(
     args: &DeleteArgs,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
+    if !resource.is_namespaced() && args.namespace.is_some() {
+        eprintln!(
+            "Warning: deleting cluster-scoped resources, not scoped to the provided namespace"
+        );
+    }
     let suffix = args.dry_run.status_suffix();
     if args.dry_run != DryRunMode::Client {
         match client
@@ -352,7 +358,10 @@ async fn delete_one(
             wait_until_deleted(client, resource, namespace, name, max_wait).await?;
         }
     }
-    let line = format!("{} \"{name}\" deleted{suffix}", singular_name(resource));
+    let line = format!(
+        "{} \"{name}\" deleted{suffix}",
+        qualified_singular_name(resource)
+    );
     write_status_line(out, &line)
 }
 

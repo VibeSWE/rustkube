@@ -1,13 +1,22 @@
 //! `kctl scale` and `kctl autoscale` commands.
 
-use kctl_client::{CreateOptions, Gvr, PatchType};
+use std::path::PathBuf;
+
+use kctl_client::{CreateOptions, Gvr, PatchOptions, PatchType};
 use kctl_cmd_core::context::CommandContext;
 use kctl_cmd_core::error::CmdError;
+use kctl_cmd_core::manifest::{
+    DryRunMode, collect_all_source_docs, doc_namespace, namespace_for, qualified_singular_name,
+    require_doc_name, resolve_doc_resource_async,
+};
+use kctl_cmd_core::output::{OutputFormat, OutputOptions, render_output};
+use kctl_discovery::ApiResource;
+use kctl_dyndoc::DynDoc;
+use kctl_patch::apply_merge_patch;
 use kctl_wire::MIME_JSON;
 
 use crate::util::{
-    J, doc_json_bytes, get_json, j_doc, object_namespace, patch_object, singular, usage_error,
-    write_line,
+    J, doc_json_bytes, get_json, j_doc, object_namespace, singular, usage_error, write_line,
 };
 
 /// Arguments for the `scale` command.
@@ -25,6 +34,94 @@ pub struct ScaleArgs {
     pub resource_version: Option<String>,
     /// Explicit namespace override.
     pub namespace: Option<String>,
+    /// Dry-run execution mode.
+    pub dry_run: DryRunMode,
+    /// Optional output format for scaled object documents.
+    pub output: Option<String>,
+    /// Optional manifest file (`-f`/`--filename`) targeting objects to scale.
+    pub filename: Option<PathBuf>,
+    /// Additional manifest files targeting objects to scale.
+    pub extra_filenames: Vec<PathBuf>,
+    /// Recurse into directories supplied via filenames.
+    pub filename_recursive: bool,
+}
+
+struct ScaleTarget {
+    resource: ApiResource,
+    namespace: Option<String>,
+    name: String,
+}
+
+fn parse_output_format(raw: Option<&str>) -> Result<Option<OutputFormat>, CmdError> {
+    let Some(value) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let format = match value {
+        "table" | "default" => OutputFormat::Default,
+        "wide" => OutputFormat::Wide,
+        "name" => OutputFormat::Name,
+        "json" => OutputFormat::Json,
+        "yaml" | "yml" => OutputFormat::Yaml,
+        other => {
+            if let Some(expr) = other.strip_prefix("jsonpath=") {
+                OutputFormat::JsonPath(expr.to_owned())
+            } else if let Some(expr) = other.strip_prefix("jsonpath-as-json=") {
+                OutputFormat::JsonPathAsJson(expr.to_owned())
+            } else if other == "jsonpath-as-json" {
+                OutputFormat::JsonPathAsJson(String::new())
+            } else if let Some(spec) = other.strip_prefix("custom-columns=") {
+                OutputFormat::CustomColumns(spec.to_owned())
+            } else if let Some(path) = other.strip_prefix("custom-columns-file=") {
+                OutputFormat::CustomColumnsFile(PathBuf::from(path))
+            } else if let Some(source) = other
+                .strip_prefix("go-template=")
+                .or_else(|| other.strip_prefix("template="))
+            {
+                OutputFormat::GoTemplate(source.to_owned())
+            } else if let Some(path) = other
+                .strip_prefix("go-template-file=")
+                .or_else(|| other.strip_prefix("templatefile="))
+            {
+                OutputFormat::GoTemplateFile(PathBuf::from(path))
+            } else {
+                return Err(usage_error(format!(
+                    "unsupported output format `{other}`; expected table, wide, name, json, yaml, jsonpath=, jsonpath-as-json=, custom-columns=, go-template=, or a *-file variant"
+                )));
+            }
+        }
+    };
+    Ok(Some(format))
+}
+
+fn render_scale_output(
+    resource: &ApiResource,
+    doc: &DynDoc,
+    format: OutputFormat,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    let name = qualified_singular_name(resource);
+    let options = OutputOptions {
+        format,
+        ..OutputOptions::default()
+    };
+    render_output(std::slice::from_ref(doc), None, &name, false, &options, out)
+}
+
+fn write_scale_status(
+    out: &mut impl std::io::Write,
+    resource: &ApiResource,
+    name: &str,
+    dry_run: DryRunMode,
+) -> Result<(), CmdError> {
+    write_line(
+        out,
+        &format!(
+            "{}/{} scaled{}",
+            singular(resource),
+            name,
+            dry_run.status_suffix()
+        ),
+    )
 }
 
 /// Arguments for the `autoscale` command.
@@ -46,6 +143,73 @@ pub struct AutoscaleArgs {
     pub hpa_name: Option<String>,
 }
 
+async fn resolve_scale_targets(
+    ctx: &CommandContext,
+    args: &ScaleArgs,
+) -> Result<Vec<ScaleTarget>, CmdError> {
+    let has_sources = args.filename.is_some() || !args.extra_filenames.is_empty();
+    if has_sources {
+        let docs = collect_all_source_docs(
+            args.filename.as_deref(),
+            &args.extra_filenames,
+            args.filename_recursive,
+            None,
+            None,
+        )?;
+        let mut targets = Vec::with_capacity(docs.len());
+        for doc in &docs {
+            let resource = resolve_doc_resource_async(ctx, doc).await?;
+            let name = require_doc_name(doc)?;
+            let namespace = namespace_for(
+                &resource,
+                args.namespace.as_deref(),
+                false,
+                ctx.default_namespace(),
+                doc_namespace(doc),
+            );
+            targets.push(ScaleTarget {
+                resource,
+                namespace,
+                name,
+            });
+        }
+        return Ok(targets);
+    }
+    if args.resource.is_empty() || args.name.is_empty() {
+        return Err(usage_error(
+            "scale requires a resource type and object name",
+        ));
+    }
+    let resource = ctx.resolve_resource(&args.resource).await?;
+    let namespace = object_namespace(ctx, &resource, args.namespace.as_deref());
+    Ok(vec![ScaleTarget {
+        resource,
+        namespace,
+        name: args.name.clone(),
+    }])
+}
+
+fn check_scale_preconditions(live_doc: &DynDoc, args: &ScaleArgs) -> Result<(), CmdError> {
+    if let Some(expected) = args.current_replicas {
+        let current = crate::util::path_i64(live_doc, &["spec", "replicas"]).unwrap_or(0);
+        if current != expected {
+            return Err(usage_error(format!(
+                "current replica count is {current}, expected {expected}"
+            )));
+        }
+    }
+    if let Some(expected_rv) = args.resource_version.as_deref() {
+        let current_rv =
+            crate::util::path_str(live_doc, &["metadata", "resourceVersion"]).unwrap_or("");
+        if current_rv != expected_rv {
+            return Err(usage_error(format!(
+                "resourceVersion mismatch: object is at {current_rv}, expected {expected_rv}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Executes `scale` and patches `spec.replicas` on the target object.
 ///
 /// # Errors
@@ -56,55 +220,72 @@ pub async fn run_scale(
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let client = ctx.require_client()?;
-    if args.resource.is_empty() || args.name.is_empty() {
-        return Err(usage_error(
-            "scale requires a resource type and object name",
-        ));
-    }
     if args.replicas < 0 {
         return Err(usage_error("replica count cannot be negative"));
     }
-    let resource = ctx.resolve_resource(&args.resource).await?;
-    let namespace = object_namespace(ctx, &resource, args.namespace.as_deref());
-    let gvr = resource.gvr();
-    if args.current_replicas.is_some() || args.resource_version.is_some() {
-        let live = get_json(client, &gvr, namespace.as_deref(), &args.name).await?;
-        if let Some(expected) = args.current_replicas {
-            let current = crate::util::path_i64(&live, &["spec", "replicas"]).unwrap_or(0);
-            if current != expected {
-                return Err(usage_error(format!(
-                    "current replica count is {current}, expected {expected}"
-                )));
-            }
-        }
-        if let Some(expected_rv) = args.resource_version.as_deref() {
-            let current_rv =
-                crate::util::path_str(&live, &["metadata", "resourceVersion"]).unwrap_or("");
-            if current_rv != expected_rv {
-                return Err(usage_error(format!(
-                    "resourceVersion mismatch: object is at {current_rv}, expected {expected_rv}"
-                )));
-            }
-        }
-    }
+    let targets = resolve_scale_targets(ctx, args).await?;
+    let output = parse_output_format(args.output.as_deref())?;
     let patch = j_doc(&J::obj(vec![(
         "spec",
         J::obj(vec![("replicas", J::Int(args.replicas))]),
     )]))?;
-    patch_object(
-        client,
-        &gvr,
-        namespace.as_deref(),
-        &args.name,
-        &patch,
-        PatchType::Merge,
-        None,
-    )
-    .await?;
-    write_line(
-        out,
-        &format!("{}/{} scaled", singular(&resource), args.name),
-    )
+    let patch_body = doc_json_bytes(&patch)?;
+    let needs_live = args.current_replicas.is_some()
+        || args.resource_version.is_some()
+        || args.dry_run == DryRunMode::Client
+        || output.is_some();
+    for target in &targets {
+        let gvr = target.resource.gvr();
+        let live = if needs_live {
+            Some(get_json(client, &gvr, target.namespace.as_deref(), &target.name).await?)
+        } else {
+            None
+        };
+        if let Some(live_doc) = live.as_ref() {
+            check_scale_preconditions(live_doc, args)?;
+        }
+        match args.dry_run {
+            DryRunMode::Client => {
+                let Some(live_doc) = live.as_ref() else {
+                    return Err(usage_error("scale client dry-run requires a live object"));
+                };
+                let updated = apply_merge_patch(live_doc, &patch)?;
+                if let Some(format) = output.clone() {
+                    render_scale_output(&target.resource, &updated, format, out)?;
+                } else {
+                    write_scale_status(out, &target.resource, &target.name, args.dry_run)?;
+                }
+            }
+            DryRunMode::Server | DryRunMode::None => {
+                let options = PatchOptions {
+                    patch_type: PatchType::Merge,
+                    dry_run: if args.dry_run == DryRunMode::Server {
+                        Some("All".to_owned())
+                    } else {
+                        None
+                    },
+                    accept: Some(MIME_JSON.to_owned()),
+                    ..PatchOptions::default()
+                };
+                let response = client
+                    .patch(
+                        &gvr,
+                        target.namespace.as_deref(),
+                        &target.name,
+                        &patch_body,
+                        &options,
+                    )
+                    .await?;
+                let returned = response.json_doc()?;
+                if let Some(format) = output.clone() {
+                    render_scale_output(&target.resource, &returned, format, out)?;
+                } else {
+                    write_scale_status(out, &target.resource, &target.name, args.dry_run)?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Executes `autoscale` and creates an `autoscaling/v2` HorizontalPodAutoscaler.

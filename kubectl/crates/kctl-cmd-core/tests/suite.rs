@@ -5205,3 +5205,251 @@ async fn create_configmap_from_directory_routes_text_binary_and_skips_hidden_and
         Some(kctl_kubeconfig::encode_base64(&binary_bytes).as_str())
     );
 }
+
+#[tokio::test]
+async fn create_manifest_selector_filters_documents() {
+    let env = setup_env().await;
+    let tmp = TempDir::new("create-selector");
+    let manifest = tmp.path().join("multi.yaml");
+    fs::write(
+        &manifest,
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm-match\n  labels:\n    unique-label: bingbang\n    tier: frontend\ndata:\n  A: one\n---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm-other\n  labels:\n    unique-label: nope\ndata:\n  B: two\n",
+    )
+    .unwrap();
+
+    let mut out = Vec::new();
+    run_create(
+        &env.ctx,
+        &CreateArgs {
+            filename: Some(manifest.clone()),
+            selector: Some("unique-label=bingbang".to_owned()),
+            ..CreateArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("create with selector");
+    assert_eq!(text_of(&out), "configmap/cm-match created\n");
+    assert!(env.server.stored_json("configmaps", "cm-match").is_some());
+    assert!(env.server.stored_json("configmaps", "cm-other").is_none());
+
+    let mut combined_out = Vec::new();
+    run_create(
+        &env.ctx,
+        &CreateArgs {
+            filename: Some(manifest.clone()),
+            selector: Some("unique-label in (bingbang,nope),tier!=backend,tier".to_owned()),
+            dry_run: DryRunMode::Client,
+            ..CreateArgs::default()
+        },
+        &mut combined_out,
+    )
+    .await
+    .expect("create with combined selector on dry-run");
+    assert_eq!(
+        text_of(&combined_out),
+        "configmap/cm-match created (dry run)\n"
+    );
+
+    let mut malformed_out = Vec::new();
+    let error = run_create(
+        &env.ctx,
+        &CreateArgs {
+            filename: Some(manifest),
+            selector: Some("unique-label in (bingbang".to_owned()),
+            ..CreateArgs::default()
+        },
+        &mut malformed_out,
+    )
+    .await
+    .expect_err("malformed selector");
+    assert_eq!(error.kind(), CmdErrorKind::Usage);
+}
+
+#[tokio::test]
+async fn create_secret_client_dry_run_output_respects_explicit_namespace() {
+    let env = setup_env().await;
+
+    let mut default_namespace_out = Vec::new();
+    run_create(
+        &env.ctx,
+        &CreateArgs {
+            generator: Some("secret".to_owned()),
+            name: Some("mysecret".to_owned()),
+            literals: vec!["token=abc".to_owned()],
+            dry_run: DryRunMode::Client,
+            output: Some("jsonpath={.metadata.namespace}".to_owned()),
+            ..CreateArgs::default()
+        },
+        &mut default_namespace_out,
+    )
+    .await
+    .expect("create secret dry-run without namespace");
+    assert_eq!(text_of(&default_namespace_out), "");
+
+    let mut explicit_namespace_out = Vec::new();
+    run_create(
+        &env.ctx,
+        &CreateArgs {
+            generator: Some("secret".to_owned()),
+            name: Some("mysecret".to_owned()),
+            literals: vec!["token=abc".to_owned()],
+            namespace: Some("user-specified".to_owned()),
+            dry_run: DryRunMode::Client,
+            output: Some("jsonpath={.metadata.namespace}".to_owned()),
+            ..CreateArgs::default()
+        },
+        &mut explicit_namespace_out,
+    )
+    .await
+    .expect("create secret dry-run with namespace");
+    assert_eq!(text_of(&explicit_namespace_out), "user-specified");
+
+    let mut json_out = Vec::new();
+    run_create(
+        &env.ctx,
+        &CreateArgs {
+            generator: Some("secret".to_owned()),
+            name: Some("mysecret".to_owned()),
+            literals: vec!["token=abc".to_owned()],
+            namespace: Some("user-specified".to_owned()),
+            dry_run: DryRunMode::Client,
+            output: Some("json".to_owned()),
+            ..CreateArgs::default()
+        },
+        &mut json_out,
+    )
+    .await
+    .expect("create secret dry-run json");
+    let doc = parse_json(&json_out, ParseLimits::default()).expect("parse dry-run json");
+    assert_eq!(
+        str_at(&doc, &["metadata", "namespace"]).as_deref(),
+        Some("user-specified")
+    );
+    assert_eq!(str_at(&doc, &["kind"]).as_deref(), Some("Secret"));
+    assert!(env.server.stored_json("secrets", "mysecret").is_none());
+
+    let mut live_out = Vec::new();
+    run_create(
+        &env.ctx,
+        &CreateArgs {
+            generator: Some("configmap".to_owned()),
+            name: Some("cfg-output".to_owned()),
+            literals: vec!["A=1".to_owned()],
+            output: Some("json".to_owned()),
+            ..CreateArgs::default()
+        },
+        &mut live_out,
+    )
+    .await
+    .expect("create configmap json output");
+    let live_doc = parse_json(&live_out, ParseLimits::default()).expect("parse live json");
+    assert_eq!(str_at(&live_doc, &["kind"]).as_deref(), Some("ConfigMap"));
+    assert_eq!(
+        str_at(&live_doc, &["metadata", "name"]).as_deref(),
+        Some("cfg-output")
+    );
+    assert!(str_at(&live_doc, &["metadata", "resourceVersion"]).is_some());
+    assert!(env.server.stored_json("configmaps", "cfg-output").is_some());
+}
+
+#[tokio::test]
+async fn delete_cluster_scoped_resource_prints_qualified_name() {
+    let env = setup_env().await;
+    env.server.seed_object(
+        "rbac.authorization.k8s.io",
+        "v1",
+        "clusterroles",
+        None,
+        "pod-admin",
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole","metadata":{"name":"pod-admin"}}"#,
+    );
+
+    let mut out = Vec::new();
+    run_delete(
+        &env.ctx,
+        &DeleteArgs {
+            resources: vec!["clusterrole".to_owned()],
+            names: vec!["pod-admin".to_owned()],
+            ..DeleteArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("delete clusterrole");
+    assert_eq!(
+        text_of(&out),
+        "clusterrole.rbac.authorization.k8s.io \"pod-admin\" deleted\n"
+    );
+    assert!(
+        env.server
+            .stored_json("clusterroles", "pod-admin")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn wait_unbraced_jsonpath_parses_and_missing_fields_keep_polling() {
+    assert_eq!(
+        WaitCondition::parse("jsonpath=.status.readyReplicas=1").expect("parse readyReplicas"),
+        WaitCondition::JsonPath {
+            expr: ".status.readyReplicas".to_owned(),
+            expected: "1".to_owned(),
+        }
+    );
+    assert_eq!(
+        WaitCondition::parse("jsonpath=.status.unavailableReplicas=1")
+            .expect("parse unavailableReplicas"),
+        WaitCondition::JsonPath {
+            expr: ".status.unavailableReplicas".to_owned(),
+            expected: "1".to_owned(),
+        }
+    );
+    let compiled = kctl_query::JsonPath::compile(".status.readyReplicas").expect("compile path");
+    let doc = parse_json(
+        br#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"ready"},"status":{"readyReplicas":1}}"#,
+        ParseLimits::default(),
+    )
+    .expect("parse doc");
+    let mut scratch = kctl_query::QueryScratch::new();
+    let mut buffer = ScratchBuf::new();
+    compiled
+        .eval(&doc, &mut scratch, &mut buffer)
+        .expect("eval unbraced jsonpath");
+    assert_eq!(buffer.as_str(), "1");
+
+    let env = setup_env().await;
+    let fresh = r#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"fresh","namespace":"default"},"spec":{"replicas":1}}"#;
+    env.server
+        .seed_object("apps", "v1", "deployments", Some("default"), "fresh", fresh);
+
+    let mut out = Vec::new();
+    let error = run_wait(
+        &env.ctx,
+        &WaitArgs {
+            resources: vec!["deployment/fresh".to_owned()],
+            condition: "jsonpath=.status.readyReplicas=1".to_owned(),
+            timeout: Some(Duration::from_millis(80)),
+            poll_interval: Some(Duration::from_millis(10)),
+            ..WaitArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("missing jsonpath field must keep polling until timeout");
+    assert_eq!(error.kind(), CmdErrorKind::Timeout);
+    assert!(text_of(&out).is_empty());
+    let gets = env
+        .server
+        .request_log()
+        .iter()
+        .filter(|(method, target)| {
+            method == "GET"
+                && target.starts_with("/apis/apps/v1/namespaces/default/deployments/fresh")
+        })
+        .count();
+    assert!(
+        gets >= 2,
+        "expected wait to keep polling when jsonpath field is absent: {gets}"
+    );
+}
