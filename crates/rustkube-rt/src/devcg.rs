@@ -285,7 +285,7 @@ pub fn probe_attach(cgroup_parent: &std::path::Path) -> io::Result<()> {
         _ => {}
     }
     let r = crate::cgroup::open_cgroup_dir(&leaf).and_then(|d| attach_default_deny(&d, &[]));
-    let _ = std::fs::remove_dir(&leaf);
+    drop(std::fs::remove_dir(&leaf));
     r
 }
 
@@ -390,7 +390,7 @@ mod tests {
             let (code, dst, src) = (b[0], usize::from(b[1] & 0xf), usize::from(b[1] >> 4));
             let off = i16::from_ne_bytes([b[2], b[3]]);
             let imm = i32::from_ne_bytes([b[4], b[5], b[6], b[7]]);
-            let imm64 = i64::from(imm) as u64;
+            let imm64 = i64::from(imm).cast_unsigned();
             pc += 1;
             match code {
                 LDX_MEM_W => {

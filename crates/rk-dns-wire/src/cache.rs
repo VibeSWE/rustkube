@@ -23,8 +23,10 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::hash_map::{Entry, RandomState};
 use std::collections::{HashMap, VecDeque};
-use std::sync::RwLock;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::catalog::OUTCOME_FLAG_NODATA;
@@ -122,9 +124,102 @@ struct CacheEntry {
     entry_bytes: usize,
 }
 
+/// FxHash multiplier (`rustc-hash` 1.x).
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+
+/// Seeded word-oriented FxHash hasher with an `fmix64` finalizer for
+/// [`UpstreamCache`] lookups and insertions (zero external deps, per-cache
+/// random seed for HashDoS resistance).
+#[derive(Copy, Clone, Debug)]
+struct CacheFxHasher {
+    h: u64,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct CacheBuildHasher {
+    seed: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<CacheFxHasher>() == 8);
+const _: () = assert!(core::mem::size_of::<CacheBuildHasher>() == 8);
+
+impl CacheBuildHasher {
+    fn new() -> Self {
+        let seed = RandomState::new().hash_one(0x9e37_79b9_7f4a_7c15u64);
+        Self { seed }
+    }
+}
+
+impl BuildHasher for CacheBuildHasher {
+    type Hasher = CacheFxHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        CacheFxHasher { h: self.seed }
+    }
+}
+
+#[inline]
+const fn fmix64(mut h: u64) -> u64 {
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    h ^ (h >> 33)
+}
+
+impl CacheFxHasher {
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.h = (self.h.rotate_left(5) ^ word).wrapping_mul(FX_K);
+    }
+}
+
+impl Hasher for CacheFxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        fmix64(self.h)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            if let Ok(arr) = <[u8; 8]>::try_from(chunk) {
+                self.add(u64::from_le_bytes(arr));
+            }
+        }
+        let mut rem = chunks.remainder();
+        if rem.len() >= 4 {
+            if let Some((head, tail)) = rem.split_at_checked(4) {
+                if let Ok(arr) = <[u8; 4]>::try_from(head) {
+                    self.add(u64::from(u32::from_le_bytes(arr)));
+                }
+                rem = tail;
+            }
+        }
+        if rem.len() >= 2 {
+            if let Some((head, tail)) = rem.split_at_checked(2) {
+                if let Ok(arr) = <[u8; 2]>::try_from(head) {
+                    self.add(u64::from(u16::from_le_bytes(arr)));
+                }
+                rem = tail;
+            }
+        }
+        if let Some(&b) = rem.first() {
+            self.add(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(u64::try_from(i).unwrap_or(u64::MAX));
+    }
+}
+
 struct CacheState {
-    entries: HashMap<Box<[u8]>, CacheEntry>,
-    order: VecDeque<(u64, Box<[u8]>)>,
+    entries: HashMap<Arc<[u8]>, CacheEntry, CacheBuildHasher>,
+    order: VecDeque<(u64, Arc<[u8]>)>,
     total_bytes: usize,
     next_gen: u64,
 }
@@ -143,7 +238,7 @@ impl UpstreamCache {
         Self {
             config,
             state: RwLock::new(CacheState {
-                entries: HashMap::new(),
+                entries: HashMap::with_hasher(CacheBuildHasher::new()),
                 order: VecDeque::new(),
                 total_bytes: 0,
                 next_gen: 1,
@@ -271,9 +366,11 @@ impl UpstreamCache {
             return false;
         }
 
-        // Allocate owned key + wire buffers OUTSIDE the write lock (`perf-lint`: alloc-under-lock).
-        let owned_key: Box<[u8]> = Box::from(key_slice);
-        let order_key: Box<[u8]> = Box::from(key_slice);
+        // Allocate shared `Arc<[u8]>` key + owned wire buffer OUTSIDE the write lock
+        // (`perf-lint`: alloc-under-lock); sharing the key with `order` avoids a redundant
+        // heap clone on every insert.
+        let owned_key: Arc<[u8]> = Arc::from(key_slice);
+        let order_key = Arc::clone(&owned_key);
         let mut owned_wire: Box<[u8]> = Box::from(reply);
         if meta.is_negative && !normalize_authority_soa_ttls(&mut owned_wire, meta.ttl_secs) {
             return false;
@@ -290,19 +387,16 @@ impl UpstreamCache {
             guard.total_bytes = guard.total_bytes.saturating_sub(prev.entry_bytes);
         }
 
-        // Evict oldest / stale entries in O(1) until within both caps.
+        // Evict oldest / stale entries in O(1) until within both caps (single lookup via Entry).
         while guard.entries.len() >= max_entries
             || guard.total_bytes.saturating_add(entry_bytes) > max_bytes
         {
             let Some((evict_gen, evict_key)) = guard.order.pop_front() else {
                 break;
             };
-            let matches_live = guard
-                .entries
-                .get(evict_key.as_ref())
-                .is_some_and(|e| e.generation == evict_gen);
-            if matches_live {
-                if let Some(removed) = guard.entries.remove(evict_key.as_ref()) {
+            if let Entry::Occupied(occ) = guard.entries.entry(evict_key) {
+                if occ.get().generation == evict_gen {
+                    let removed = occ.remove();
                     guard.total_bytes = guard.total_bytes.saturating_sub(removed.entry_bytes);
                 }
             }
@@ -321,12 +415,10 @@ impl UpstreamCache {
                 break;
             }
             if let Some((evict_gen, evict_key)) = guard.order.pop_front() {
-                let is_expired_live = guard
-                    .entries
-                    .get(evict_key.as_ref())
-                    .is_some_and(|e| e.generation == evict_gen && now >= e.expires_at);
-                if is_expired_live {
-                    if let Some(removed) = guard.entries.remove(evict_key.as_ref()) {
+                if let Entry::Occupied(occ) = guard.entries.entry(evict_key) {
+                    let e = occ.get();
+                    if e.generation == evict_gen && now >= e.expires_at {
+                        let removed = occ.remove();
                         guard.total_bytes = guard.total_bytes.saturating_sub(removed.entry_bytes);
                     }
                 }

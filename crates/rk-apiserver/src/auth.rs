@@ -47,7 +47,7 @@ use crate::error::{ApiError, ApiResult, gr};
 use crate::pipeline::ApiPipeline;
 
 /// Credentials presented by one HTTP request.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Default)]
 pub struct Credentials<'a> {
     /// DER client certificate chain (leaf first) from the TLS handshake.
     pub client_cert_chain: &'a [&'a [u8]],
@@ -56,6 +56,16 @@ pub struct Credentials<'a> {
     /// The serving connection's X.509 memo ([`ConnPeer::x509_cache`]);
     /// `None` = verify the client certificate from scratch.
     pub x509_cache: Option<&'a X509ConnCache>,
+}
+
+impl core::fmt::Debug for Credentials<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Credentials")
+            .field("client_cert_chain_len", &self.client_cert_chain.len())
+            .field("authorization", &self.authorization.map(|_| "[REDACTED]"))
+            .field("x509_cache_present", &self.x509_cache.is_some())
+            .finish()
+    }
 }
 
 /// One TLS connection's peer: the DER client chain captured once at the
@@ -1377,7 +1387,7 @@ pub(crate) struct ImpersonationModeCache {
 
 #[derive(Debug, Default)]
 struct ModeCacheInner {
-    map: HashMap<u128, usize>,
+    map: HashMap<u128, usize, crate::rest::Fnv1aBuildHasher>,
     order: VecDeque<u128>,
 }
 
@@ -1392,7 +1402,11 @@ struct DecisionCacheKey {
 
 #[derive(Debug, Default)]
 struct ExpiringDecisionCache {
-    map: HashMap<Arc<DecisionCacheKey>, (ImpersonationOutcome, Instant, u64)>,
+    map: HashMap<
+        Arc<DecisionCacheKey>,
+        (ImpersonationOutcome, Instant, u64),
+        crate::rest::Fnv1aBuildHasher,
+    >,
     order: VecDeque<(Instant, u64, Arc<DecisionCacheKey>)>,
     next_gen: u64,
 }
@@ -4839,5 +4853,18 @@ mod tests {
             inc.user, "",
             "empty first Impersonate-User must not be overwritten"
         );
+    }
+
+    #[test]
+    fn credentials_debug_redacts_authorization_header() {
+        let tok = "Bearer eyJhbGciOiJFUzI1NiJ9.super-secret-payload.sig";
+        let creds = Credentials {
+            client_cert_chain: &[],
+            authorization: Some(tok),
+            x509_cache: None,
+        };
+        let dbg = format!("{creds:?}");
+        assert!(!dbg.contains("super-secret-payload"), "{dbg}");
+        assert!(dbg.contains("[REDACTED]"), "{dbg}");
     }
 }

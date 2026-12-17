@@ -8053,6 +8053,14 @@ impl<B: VolumeBackend> VolumeManager<B> {
             .collect()
     }
 
+    /// Counts volumes in DSW and ASW by full qualified plugin name
+    /// (`kubernetes.io/csi:<driver>` for CSI, [`VolumePlugin::name`] for built-ins).
+    #[must_use]
+    pub fn volume_plugin_counts(&self) -> crate::state::VolumePluginCounts {
+        let st = self.shared.lock();
+        crate::state::VolumePluginCounts::from_worlds(&st.dsw, &st.asw)
+    }
+
     /// CSI unique volume names (`kubernetes.io/csi/<driver>^<handle>`) in
     /// use on this node, sorted and deduplicated (rc17 audit2 r10 (A),
     /// upstream `GetVolumesInUse`, `volume_manager.go`: desired attachable

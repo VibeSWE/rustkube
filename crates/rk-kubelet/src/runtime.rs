@@ -1801,6 +1801,15 @@ pub struct RegistryAuth {
     pub registry_token: String,
 }
 
+impl Drop for RegistryAuth {
+    fn drop(&mut self) {
+        rk_authn::Zeroize::zeroize(&mut self.password);
+        rk_authn::Zeroize::zeroize(&mut self.auth);
+        rk_authn::Zeroize::zeroize(&mut self.identity_token);
+        rk_authn::Zeroize::zeroize(&mut self.registry_token);
+    }
+}
+
 impl core::fmt::Debug for RegistryAuth {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let redact = |s: &str| if s.is_empty() { "" } else { "<redacted>" };
@@ -2893,9 +2902,9 @@ mod tests {
             username: "user".to_owned(),
             password: "pass".to_owned(),
             auth: "QUxMOlNFQ1JFVA==".to_owned(),
+            server_address: String::new(),
             identity_token: "id-tok-123".to_owned(),
             registry_token: "reg.tok.456".to_owned(),
-            ..RegistryAuth::default()
         };
         let msg = "pull failed: password pass, auth QUxMOlNFQ1JFVA==, identity id-tok-123, \
                    token reg.tok.456, header Authorization: Basic dXNlcjpwYXNz; \

@@ -13,7 +13,7 @@ fn scratch(tag: &str) -> PathBuf {
         std::process::id(),
         N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
-    let _ = std::fs::remove_dir_all(&d);
+    drop(std::fs::remove_dir_all(&d));
     std::fs::create_dir_all(&d).expect("mkdir scratch");
     d
 }
@@ -291,7 +291,7 @@ impl Drop for Detach {
         if self.1 && rustix::mount::unmount(&self.0, UnmountFlags::DETACH).is_err() {
             return;
         }
-        let _ = std::fs::remove_dir_all(&self.0);
+        drop(std::fs::remove_dir_all(&self.0));
     }
 }
 

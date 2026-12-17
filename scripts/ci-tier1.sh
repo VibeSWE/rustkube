@@ -275,6 +275,8 @@ discover_doctest_pkg_flags() {
 if want lint; then
     run_step "clippy (--locked --workspace --all-targets -D warnings)" \
         run_rust_tool clippy --locked --workspace "${workspace_excludes[@]}" --all-targets -- -D warnings
+    run_step "clippy (--locked -p rustkube-server-single --features console --all-targets -D warnings)" \
+        run_rust_tool clippy --locked -p rustkube-server-single --features console --all-targets -- -D warnings
 fi
 
 if [[ "$tier1_part" == test-* && "$tier1_part" != test-rest ]]; then

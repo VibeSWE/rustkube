@@ -177,17 +177,18 @@ impl AllocationManager {
     /// resize immediately retries other pending resizes that may now fit.
     pub fn resize(&self, pod: &Arc<PodObj>, supported: bool) -> ResizeDecision {
         let (decision, accepted) = {
-            let mut st = self.lock();
-            self.resize_locked(&mut st, pod, supported)
+            let _io = self.io_lock();
+            let st = self.lock();
+            self.resize_locked(st, pod, supported)
         };
         self.notify_resized(&accepted);
         decision
     }
 
     #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
-    fn resize_locked(
-        &self,
-        st: &mut State,
+    fn resize_locked<'a>(
+        &'a self,
+        mut st: std::sync::MutexGuard<'a, State>,
         pod: &Arc<PodObj>,
         supported: bool,
     ) -> (ResizeDecision, Vec<String>) {
@@ -204,7 +205,8 @@ impl AllocationManager {
         {
             st.pending_resizes.remove(uid);
             if st.allocated_dirty {
-                if let Err(e) = self.persist(st, true) {
+                let (_st, res) = self.persist_guard(st, true);
+                if let Err(e) = res {
                     return (ResizeDecision::Error(e.to_string()), Vec::new());
                 }
             }
@@ -243,9 +245,9 @@ impl AllocationManager {
                 );
             }
         };
-        if let Err(r) = self.fits(st, uid, cpu, mem, false) {
+        if let Err(r) = self.fits(&st, uid, cpu, mem, false) {
             Self::record_pending(
-                st,
+                &mut st,
                 uid,
                 pod,
                 is_non_increasing(pod, &cur_alloc, cur_pod.as_ref(), (cpu, mem)),
@@ -265,7 +267,9 @@ impl AllocationManager {
         };
         let old_admitted = st.admitted.insert(uid.to_owned(), (cpu, mem));
         let was_dirty = st.allocated_dirty;
-        if let Err(e) = self.persist(st, true) {
+        let (next_st, res) = self.persist_guard(st, true);
+        st = next_st;
+        if let Err(e) = res {
             if let Some(old) = old_alloc {
                 st.allocated.insert(uid.to_owned(), old);
             }
@@ -287,7 +291,7 @@ impl AllocationManager {
             }
             st.allocated_dirty = was_dirty;
             Self::record_pending(
-                st,
+                &mut st,
                 uid,
                 pod,
                 is_non_increasing(pod, &cur_alloc, cur_pod.as_ref(), (cpu, mem)),
@@ -330,15 +334,19 @@ impl AllocationManager {
     /// callback after the state lock is dropped.
     pub fn retry_pending_resizes(&self) -> usize {
         let accepted = {
-            let mut st = self.lock();
-            self.retry_pending_resizes_locked(&mut st)
+            let _io = self.io_lock();
+            let st = self.lock();
+            self.retry_pending_resizes_locked(st)
         };
         let n = accepted.len();
         self.notify_resized(&accepted);
         n
     }
 
-    fn retry_pending_resizes_locked(&self, st: &mut State) -> Vec<String> {
+    fn retry_pending_resizes_locked<'a>(
+        &'a self,
+        mut st: std::sync::MutexGuard<'a, State>,
+    ) -> Vec<String> {
         if st.pending_resizes.is_empty() {
             return Vec::new();
         }
@@ -363,7 +371,7 @@ impl AllocationManager {
                 continue;
             }
             if self
-                .fits(st, &uid, entry.requests.0, entry.requests.1, false)
+                .fits(&st, &uid, entry.requests.0, entry.requests.1, false)
                 .is_err()
             {
                 continue;
@@ -375,7 +383,9 @@ impl AllocationManager {
             };
             let old_admitted = st.admitted.insert(uid.clone(), entry.requests);
             let was_dirty = st.allocated_dirty;
-            if self.persist(st, true).is_err() {
+            let (next_st, res) = self.persist_guard(st, true);
+            st = next_st;
+            if res.is_err() {
                 if let Some(old) = old_alloc {
                     st.allocated.insert(uid.clone(), old);
                 }
@@ -389,7 +399,7 @@ impl AllocationManager {
                 }
                 match old_admitted {
                     Some(old) => {
-                        st.admitted.insert(uid.clone(), old);
+                        st.admitted.insert(uid, old);
                     }
                     None => {
                         st.admitted.remove(&uid);

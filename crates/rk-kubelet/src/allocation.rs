@@ -709,6 +709,8 @@ pub struct AllocationManager {
     memory_bytes: i64,
     max_pods: usize,
     store: Arc<CheckpointDir>,
+    /// Serialises checkpoint writers so `state` is never held across blocking `fsync`.
+    io_lock: Mutex<()>,
     state: Mutex<State>,
     persist_failures: AtomicU64,
     /// F-307: admissions answered [`AdmitError::Deferred`] since start.
@@ -917,6 +919,7 @@ impl AllocationManager {
             memory_bytes: (resources.memory_bytes - resources.reserved_memory_bytes).max(0),
             max_pods: usize::try_from(resources.pods).unwrap_or(usize::MAX),
             store,
+            io_lock: Mutex::new(()),
             state: Mutex::new(state),
             persist_failures: AtomicU64::new(0),
             deferred_admissions: AtomicU64::new(0),
@@ -943,6 +946,10 @@ impl AllocationManager {
 
     pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn io_lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.io_lock.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Checkpoint loads / writes that failed since start.
@@ -1013,7 +1020,17 @@ impl AllocationManager {
         pods(&st.allocated) + pods(&st.actuated) + admitted + ports + uid_sets
     }
 
-    pub(crate) fn persist(&self, st: &mut State, allocated: bool) -> Result<()> {
+    /// Encodes the allocation or actuation checkpoint while holding `st`, drops
+    /// `st` across the blocking `fsync` write so concurrent readers never block
+    /// on disk latency, then re-acquires `st` to update dirty flags.
+    ///
+    /// Callers MUST hold [`Self::io_lock`] across the call so writers remain
+    /// strictly serialized.
+    pub(crate) fn persist_guard<'a>(
+        &'a self,
+        st: std::sync::MutexGuard<'a, State>,
+        allocated: bool,
+    ) -> (std::sync::MutexGuard<'a, State>, Result<()>) {
         let mut out = String::from("v1\n");
         let name = if allocated {
             for (uid, (cpu, mem)) in &st.admitted {
@@ -1044,14 +1061,17 @@ impl AllocationManager {
             }
             ACTUATED_FILE
         };
-        match self.store.store(name, out.as_bytes()) {
+        drop(st);
+        let res = self.store.store_synced(name, out.as_bytes());
+        let mut st = self.lock();
+        match res {
             Ok(()) => {
                 if allocated {
                     st.allocated_dirty = false;
                 } else {
                     st.actuated_dirty = false;
                 }
-                Ok(())
+                (st, Ok(()))
             }
             Err(e) => {
                 self.persist_failures.fetch_add(1, Ordering::Relaxed);
@@ -1060,22 +1080,28 @@ impl AllocationManager {
                 } else {
                     st.actuated_dirty = true;
                 }
-                Err(e)
+                (st, Err(e))
             }
         }
     }
 
-    fn persist_host_network(&self, st: &mut State) -> Result<()> {
+    fn persist_host_network_guard<'a>(
+        &'a self,
+        st: std::sync::MutexGuard<'a, State>,
+    ) -> (std::sync::MutexGuard<'a, State>, Result<()>) {
         let out = encode_host_network(&st.host_network);
-        match self.store.store(HOST_NETWORK_FILE, out.as_bytes()) {
+        drop(st);
+        let res = self.store.store_synced(HOST_NETWORK_FILE, out.as_bytes());
+        let mut st = self.lock();
+        match res {
             Ok(()) => {
                 st.host_network_dirty = false;
-                Ok(())
+                (st, Ok(()))
             }
             Err(e) => {
                 self.persist_failures.fetch_add(1, Ordering::Relaxed);
                 st.host_network_dirty = true;
-                Err(e)
+                (st, Err(e))
             }
         }
     }
@@ -1170,6 +1196,7 @@ impl AllocationManager {
         devices: Option<&crate::devices::DeviceManager>,
     ) -> std::result::Result<PodAlloc, AdmitError> {
         let uid = pod.metadata.uid.as_str();
+        let _io = self.io_lock();
         let mut st = self.lock();
         // A slow initial LIST must not consume the window before any pod
         // can reconcile. Retries and later arrivals never extend it.
@@ -1201,7 +1228,9 @@ impl AllocationManager {
             if pod.spec.host_network && (!st.host_network.contains(uid) || st.host_network_dirty) {
                 let inserted = st.host_network.insert(uid.to_owned());
                 let was_hn_dirty = st.host_network_dirty;
-                if let Err(e) = self.persist_host_network(&mut st) {
+                let (next_st, res) = self.persist_host_network_guard(st);
+                st = next_st;
+                if let Err(e) = res {
                     if inserted {
                         st.host_network.remove(uid);
                     }
@@ -1212,7 +1241,9 @@ impl AllocationManager {
             if prev != Some((cpu, mem)) || st.allocated_dirty {
                 let was_dirty = st.allocated_dirty;
                 st.admitted.insert(uid.to_owned(), (cpu, mem));
-                if let Err(e) = self.persist(&mut st, true) {
+                let (next_st, res) = self.persist_guard(st, true);
+                st = next_st;
+                if let Err(e) = res {
                     match prev {
                         Some(old) => {
                             st.admitted.insert(uid.to_owned(), old);
@@ -1259,7 +1290,9 @@ impl AllocationManager {
         if pod.spec.host_network {
             let was_hn_dirty = st.host_network_dirty;
             st.host_network.insert(uid.to_owned());
-            if let Err(e) = self.persist_host_network(&mut st) {
+            let (next_st, res) = self.persist_host_network_guard(st);
+            st = next_st;
+            if let Err(e) = res {
                 st.host_network.remove(uid);
                 st.host_network_dirty = was_hn_dirty;
                 return Err(AdmitError::Persist(e.to_string()));
@@ -1271,14 +1304,16 @@ impl AllocationManager {
             st.pod_allocated.insert(uid.to_owned(), pa);
         }
         st.admitted.insert(uid.to_owned(), (cpu, mem));
-        if let Err(e) = self.persist(&mut st, true) {
+        let (next_st, res) = self.persist_guard(st, true);
+        st = next_st;
+        if let Err(e) = res {
             st.allocated.remove(uid);
             st.pod_allocated.remove(uid);
             st.admitted.remove(uid);
             st.allocated_dirty = was_dirty;
             if pod.spec.host_network {
                 st.host_network.remove(uid);
-                drop(self.persist_host_network(&mut st));
+                let (_st, _res) = self.persist_host_network_guard(st);
             }
             return Err(AdmitError::Persist(e.to_string()));
         }
@@ -1363,6 +1398,7 @@ impl AllocationManager {
     /// # Errors
     /// Checkpoint write failed (the dirty flag stays armed for retry).
     pub fn set_actuated(&self, uid: &str, name: &str, a: ContainerAlloc) -> Result<()> {
+        let _io = self.io_lock();
         let mut st = self.lock();
         let dirty_ctr = st
             .actuation_dirty
@@ -1386,7 +1422,8 @@ impl AllocationManager {
                 st.actuation_dirty.remove(uid);
             }
         }
-        self.persist(&mut st, false)
+        let (_st, res) = self.persist_guard(st, false);
+        res
     }
 
     /// Marks container `name`'s cgroup actuation state dirty after a runtime
@@ -1398,6 +1435,7 @@ impl AllocationManager {
     /// Checkpoint write failed (in-memory invalidation still stays active and
     /// `actuated_dirty` stays armed for retry).
     pub fn invalidate_actuated(&self, uid: &str, name: &str, clear_value: bool) -> Result<()> {
+        let _io = self.io_lock();
         let mut st = self.lock();
         if clear_value {
             if let Some(pod) = st.actuated.get_mut(uid) {
@@ -1411,7 +1449,8 @@ impl AllocationManager {
             .entry(uid.to_owned())
             .or_default()
             .insert(name.to_owned());
-        self.persist(&mut st, false)
+        let (_st, res) = self.persist_guard(st, false);
+        res
     }
 
     /// Records confirmed pod-level parent-cgroup actuation and checkpoints it.
@@ -1419,6 +1458,7 @@ impl AllocationManager {
     /// # Errors
     /// Checkpoint write failed.
     pub fn set_pod_level_actuated(&self, uid: &str, a: ContainerAlloc) -> Result<()> {
+        let _io = self.io_lock();
         let mut st = self.lock();
         let dirty = st.pod_actuation_dirty.contains(uid);
         let unchanged = st.pod_actuated.get(uid).is_some_and(|old| *old == a);
@@ -1427,7 +1467,8 @@ impl AllocationManager {
         }
         st.pod_actuated.insert(uid.to_owned(), a);
         st.pod_actuation_dirty.remove(uid);
-        self.persist(&mut st, false)
+        let (_st, res) = self.persist_guard(st, false);
+        res
     }
 
     /// Marks pod `uid`'s parent-cgroup actuation dirty (and optionally clears
@@ -1436,12 +1477,14 @@ impl AllocationManager {
     /// # Errors
     /// Checkpoint write failed.
     pub fn invalidate_pod_actuated(&self, uid: &str, clear_value: bool) -> Result<()> {
+        let _io = self.io_lock();
         let mut st = self.lock();
         if clear_value {
             st.pod_actuated.remove(uid);
         }
         st.pod_actuation_dirty.insert(uid.to_owned());
-        self.persist(&mut st, false)
+        let (_st, res) = self.persist_guard(st, false);
+        res
     }
 
     /// Forgets pod `uid`'s confirmed pod-level parent-cgroup actuation (and
@@ -1454,6 +1497,7 @@ impl AllocationManager {
     /// Checkpoint write failed (in-memory state is rolled back, so the caller
     /// must not create the replacement sandbox yet).
     pub fn reset_pod_level_actuation(&self, uid: &str) -> Result<()> {
+        let _io = self.io_lock();
         let mut st = self.lock();
         let old = st.pod_actuated.remove(uid);
         let old_dirty = st.pod_actuation_dirty.remove(uid);
@@ -1461,7 +1505,8 @@ impl AllocationManager {
             return Ok(());
         }
         let was_dirty = st.actuated_dirty;
-        if let Err(e) = self.persist(&mut st, false) {
+        let (mut st, res) = self.persist_guard(st, false);
+        if let Err(e) = res {
             if let Some(v) = old {
                 st.pod_actuated.insert(uid.to_owned(), v);
             }
@@ -1482,6 +1527,7 @@ impl AllocationManager {
     /// # Errors
     /// Checkpoint write failed (in-memory state is rolled back).
     pub fn record_resize_restart(&self, uid: &str, name: &str, old_id: &str) -> Result<()> {
+        let _io = self.io_lock();
         let mut st = self.lock();
         let prev = st
             .resize_restart
@@ -1496,7 +1542,8 @@ impl AllocationManager {
             .entry(uid.to_owned())
             .or_default()
             .insert(name.to_owned(), old_id.to_owned());
-        if let Err(e) = self.persist(&mut st, false) {
+        let (mut st, res) = self.persist_guard(st, false);
+        if let Err(e) = res {
             match prev {
                 Some(old) => {
                     st.resize_restart
@@ -1525,6 +1572,7 @@ impl AllocationManager {
     /// # Errors
     /// Checkpoint write failed (`actuated_dirty` stays armed for retry).
     pub fn clear_resize_restart(&self, uid: &str, name: &str) -> Result<()> {
+        let _io = self.io_lock();
         let mut st = self.lock();
         let (removed, empty) = match st.resize_restart.get_mut(uid) {
             Some(m) => {
@@ -1539,7 +1587,8 @@ impl AllocationManager {
         if !removed && !st.actuated_dirty {
             return Ok(());
         }
-        self.persist(&mut st, false)
+        let (_st, res) = self.persist_guard(st, false);
+        res
     }
 
     /// The old container ID that still owes a `RestartContainer` resize restart.
@@ -1571,6 +1620,7 @@ impl AllocationManager {
     /// # Errors
     /// Either checkpoint could not be persisted.
     pub fn remove_pod(&self, uid: &str) -> Result<()> {
+        let io = self.io_lock();
         let mut st = self.lock();
         let old_alloc = st.allocated.remove(uid);
         let old_pod_alloc = st.pod_allocated.remove(uid);
@@ -1579,7 +1629,9 @@ impl AllocationManager {
             old_alloc.is_some() || old_pod_alloc.is_some() || old_admitted.is_some();
         if alloc_changed || st.allocated_dirty {
             let was_dirty = st.allocated_dirty;
-            if let Err(e) = self.persist(&mut st, true) {
+            let (next_st, res) = self.persist_guard(st, true);
+            st = next_st;
+            if let Err(e) = res {
                 if let Some(v) = old_alloc {
                     st.allocated.insert(uid.to_owned(), v);
                 }
@@ -1609,7 +1661,9 @@ impl AllocationManager {
             || old_restart.is_some();
         if act_changed || st.actuated_dirty {
             let was_dirty = st.actuated_dirty;
-            if let Err(e) = self.persist(&mut st, false) {
+            let (next_st, res) = self.persist_guard(st, false);
+            st = next_st;
+            if let Err(e) = res {
                 if let Some(v) = old_act {
                     st.actuated.insert(uid.to_owned(), v);
                 }
@@ -1635,7 +1689,9 @@ impl AllocationManager {
         let old_host_network = st.host_network.remove(uid);
         if old_host_network || st.host_network_dirty {
             let was_hn_dirty = st.host_network_dirty;
-            if let Err(e) = self.persist_host_network(&mut st) {
+            let (next_st, res) = self.persist_host_network_guard(st);
+            st = next_st;
+            if let Err(e) = res {
                 if old_host_network {
                     st.host_network.insert(uid.to_owned());
                 }
@@ -1644,6 +1700,7 @@ impl AllocationManager {
             }
         }
         drop(st);
+        drop(io);
         let _ = self.retry_pending_resizes();
         Ok(())
     }
@@ -1656,6 +1713,7 @@ impl AllocationManager {
     /// # Errors
     /// Checkpoint persistence failed.
     pub fn retain(&self, known: &HashSet<String>) -> Result<()> {
+        let io = self.io_lock();
         let mut st = self.lock();
         let alloc_changed = st.allocated.keys().any(|u| !known.contains(u))
             || st.pod_allocated.keys().any(|u| !known.contains(u))
@@ -1668,7 +1726,9 @@ impl AllocationManager {
             st.allocated.retain(|u, _| known.contains(u));
             st.pod_allocated.retain(|u, _| known.contains(u));
             st.admitted.retain(|u, _| known.contains(u));
-            if let Err(e) = self.persist(&mut st, true) {
+            let (next_st, res) = self.persist_guard(st, true);
+            st = next_st;
+            if let Err(e) = res {
                 st.allocated = snap_alloc;
                 st.pod_allocated = snap_pod;
                 st.admitted = snap_adm;
@@ -1697,7 +1757,9 @@ impl AllocationManager {
             st.actuation_dirty.retain(|u, _| known.contains(u));
             st.pod_actuation_dirty.retain(|u| known.contains(u));
             st.resize_restart.retain(|u, _| known.contains(u));
-            if let Err(e) = self.persist(&mut st, false) {
+            let (next_st, res) = self.persist_guard(st, false);
+            st = next_st;
+            if let Err(e) = res {
                 st.actuated = snap_act;
                 st.pod_actuated = snap_pod_act;
                 st.actuation_dirty = snap_dirty;
@@ -1712,13 +1774,16 @@ impl AllocationManager {
             let snap_hn = st.host_network.clone();
             let was_hn_dirty = st.host_network_dirty;
             st.host_network.retain(|u| known.contains(u));
-            if let Err(e) = self.persist_host_network(&mut st) {
+            let (next_st, res) = self.persist_host_network_guard(st);
+            st = next_st;
+            if let Err(e) = res {
                 st.host_network = snap_hn;
                 st.host_network_dirty = was_hn_dirty || hn_changed;
                 return Err(e);
             }
         }
         drop(st);
+        drop(io);
         let _ = self.retry_pending_resizes();
         Ok(())
     }
@@ -1757,6 +1822,7 @@ impl AllocationManager {
     /// ports are immutable, so the spec's ports are the admitted ones.
     pub fn reclaim_host_ports(&self, pod: &Arc<PodObj>) {
         let uid = pod.metadata.uid.as_str();
+        let _io = self.io_lock();
         let mut st = self.lock();
         if st.allocated.contains_key(uid) && !st.host_ports.contains_key(uid) {
             register_host_ports(&mut st, uid, host_ports(pod));

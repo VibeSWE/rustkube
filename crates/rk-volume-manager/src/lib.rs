@@ -69,7 +69,8 @@ pub use paths::{
 pub use reconstruct::{ReconstructionReport, RecoveredVolume};
 pub use state::{
     ActualPodMount, ActualStateOfWorld, ActualVolume, CsiIdentity, DesiredMount,
-    DesiredStateOfWorld, DesiredVolume, GlobalMountState, PodMountState, VolumeStatus,
+    DesiredStateOfWorld, DesiredVolume, GlobalMountState, PodMountState, VolumePluginCounts,
+    VolumeStatus,
 };
 pub use types::{
     CoreVolume, CsiVolumeSpec, FsGroupChangePolicy, FsGroupPolicy, MountState, NodeExpansion,

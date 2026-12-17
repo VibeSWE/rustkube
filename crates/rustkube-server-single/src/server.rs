@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use rk_admission::{AdmissionChain, AdmissionConfig, PodSecurityExemptions};
 use rk_apf::{ApfConfig, ApfController};
 use rk_apiserver::{
-    ApiPipeline, ChainAuthenticator, CompactionConfig, CompactionEvent, CompactionMetrics,
-    CompactionStats, LoopbackClient, PeriodicCompactor, PipelineConfig, StorageCommit,
+    ApiPipeline, ChainAuthenticator, CompactionMetrics, CompactionStats, LoopbackClient,
+    PipelineConfig, StorageCommit,
 };
 use rk_client_api::{
     GetOptions, Identity, NamespaceScope, RequestContext, RkClient,
@@ -34,16 +34,17 @@ use rk_kubelet::fake::{FakeImages, FakeNetwork, FakeRuntime, FakeVolumes};
 use rk_kubelet::runtime::DEFAULT_RUN_DIR;
 use rk_kubelet::volumes::HostVolumeManager;
 use rk_kubelet::{Deps, Kubelet, KubeletConfig, KubeletEnv};
+#[cfg(test)]
+use rk_raft_store::OpenReport;
 use rk_raft_store::ha::HaRaftStore;
-use rk_raft_store::{MemCheckpointStore, OpenReport, RaftConfig, RaftStore};
+use rk_raft_store::{MemCheckpointStore, RaftConfig, RaftStore};
 use rk_scheduler::{
     DraOptions, PreemptionOptions, Scheduler, SchedulerOptions, VolumeBindingOptions,
 };
 use rk_store_api::KvStore;
-use rk_wal::{
-    CacheMiss, CacheOutcome, CacheWrite, CheckFailure, Geometry, LinuxStoreConfig, MemStore,
-    ProbeConfig, ProbeOutcome, SyncChoice, SyncMode,
-};
+#[cfg(test)]
+use rk_wal::{CacheMiss, CacheOutcome, CacheWrite, CheckFailure, ProbeOutcome};
+use rk_wal::{Geometry, LinuxStoreConfig, MemStore, ProbeConfig, SyncChoice, SyncMode};
 use rustkube_kubelet_rt::{RtPodRuntime, RtRuntimeConfig};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -64,6 +65,10 @@ use crate::authz::{
 use crate::bootstrap::{
     BootstrapOutcome, bootstrap_cluster_with_outcome, run_default_service_cidr_reconciler,
     run_kubernetes_endpoint_slice_reconciler,
+};
+use crate::component_metrics::{
+    ComponentMetricsContext, cleanup_bg_and_listeners, cleanup_listeners, ensure_control_plane,
+    reserve_listeners, serve_component_listeners, shutdown_component_listeners,
 };
 use crate::config::{RuntimeMode, ServerConfig, StorageMode, WalSync};
 use crate::controllers::{
@@ -86,12 +91,14 @@ use crate::kubelet_env::{
     NodeImageService, NodeKubeletEnv, NodePodNetwork, NodePodRuntime, NodeVolumeManager,
 };
 use crate::log;
+use crate::mvcc_compactor::{spawn_compactor, wal_open_detail};
 use crate::node_graph::run_node_graph_feeder;
 use crate::node_ipam::SharedIpam;
 use crate::node_proxy::{KubeletEndpoint, KubeletEndpointSetup};
 use crate::node_stream::NodeRuntime;
 use crate::pki::{ClusterPki, acquire_init_lock_cancellable, ensure_private_dir};
 use crate::store::{ControlPlaneStore, ServerStore, build_encryption_config};
+use crate::volume_controllers::StorageSnapshotSlot;
 use rk_controller_manager::csr::run_csr_controller;
 use rk_controller_manager::endpointslice::{
     endpointslice_controller_identity, run_endpointslice_controller,
@@ -439,6 +446,10 @@ where
     scheduler_leading: Arc<AtomicBool>,
     api_https: HttpsHandle,
     metrics_https: Option<HttpsHandle>,
+    /// Loopback HTTPS controller-manager `/metrics` listener (`--controller-manager-port`).
+    controller_manager_https: Option<HttpsHandle>,
+    /// Loopback HTTPS scheduler `/metrics` listener (`--scheduler-port`).
+    scheduler_https: Option<HttpsHandle>,
     kubelet: Option<Arc<KubeletInstance<S>>>,
     /// The node's kubelet HTTPS endpoint (logs, exec, attach, port-forward,
     /// `nodes/proxy`), dialed by the API server's node proxy (`None` under
@@ -976,6 +987,14 @@ where
         },
         None => None,
     };
+    let storage_snapshot = StorageSnapshotSlot::new();
+    let (controller_manager_listener, scheduler_listener) = match reserve_listeners(&config).await {
+        Ok(v) => v,
+        Err(e) => {
+            shutdown_store(store).await;
+            return Err(e);
+        }
+    };
     // The kubelet endpoint's socket too: its port is published with the Node
     // (skipped when `--disable-agent` is set).
     let kubelet_listeners = if disable_agent {
@@ -1212,6 +1231,7 @@ where
         ListenerKind::api(&config),
         Some(node_proxy),
         Some(Arc::clone(&apf)),
+        None,
     ) {
         Ok(h) => {
             log::info("apiserver", "started", format!("addr={actual_addr}"));
@@ -1244,6 +1264,7 @@ where
             None,
             Arc::clone(&admission_syncer_healthy),
             ListenerKind::Metrics,
+            None,
             None,
             None,
         ) {
@@ -1333,6 +1354,7 @@ where
         &pipeline,
         (!disable_agent).then(|| local_node_metrics_source(&config, &pipeline)),
         &pki,
+        config.allow_loopback_kubelet_metrics,
         bg_shutdown.signal(),
     ));
     let node_graph_sig = bg_shutdown.signal();
@@ -1479,7 +1501,7 @@ where
             // existing default CNI config is reused, none is written, and
             // ADD stays gated).
             Some(setup) => {
-                match build_kubelet(
+                match Box::pin(build_kubelet(
                     &config,
                     loopback.clone(),
                     setup,
@@ -1487,7 +1509,9 @@ where
                     None,
                     None,
                     add_gate.as_ref(),
-                ) {
+                ))
+                .await
+                {
                     Ok((k, endpoint)) => (Some(Arc::new(k)), Some(endpoint)),
                     Err(e) => {
                         cleanup_bg_and_listeners(
@@ -1523,6 +1547,7 @@ where
             local_csi.clone(),
             pki.ca_cert_pem().to_owned(),
             hpa_metrics,
+            storage_snapshot.clone(),
             kubelet.clone(),
             add_gate,
             Arc::clone(&pipeline),
@@ -1535,6 +1560,34 @@ where
         let (node_shutdown, host_shutdown) = kubelet.as_ref().map_or((None, None), |k| {
             k.arm_node_shutdown(config.managed_runtime.is_none())
         });
+        let component_ctx = ComponentMetricsContext {
+            pki: &pki,
+            extra_client_cas: &extra_client_cas,
+            pipeline: &pipeline,
+            authn: &authn,
+            authz: &metrics_authz,
+            audit: &audit,
+            rbac_authoritative: &rbac_authoritative,
+            rbac_syncer_healthy: &rbac_syncer_healthy,
+            admission_syncer_healthy: &admission_syncer_healthy,
+            storage_snapshot: &storage_snapshot,
+        };
+        let (controller_manager_https, scheduler_https) = match serve_component_listeners(
+            &component_ctx,
+            controller_manager_listener,
+            scheduler_listener,
+            None,
+            None,
+            None,
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err(e) => {
+                cleanup_listeners(api_https, metrics_https, store).await;
+                return Err(e);
+            }
+        };
         return Ok(ServerHandle {
             data_dir: config.data_dir,
             kubeconfig_path,
@@ -1557,6 +1610,8 @@ where
             scheduler_leading,
             api_https,
             metrics_https,
+            controller_manager_https,
+            scheduler_https,
             kubelet,
             kubelet_endpoint,
             owns_runtime,
@@ -1710,6 +1765,7 @@ where
         &loopback,
         pki.ca_cert_pem(),
         hpa_metrics,
+        storage_snapshot.clone(),
         &mut shutdown,
         init_deadline,
     ))
@@ -1888,7 +1944,7 @@ where
             // F-158: ADD waits for the embedded network watcher's first
             // authoritative pass (and closes whenever a pass quiesces).
             let add_gate = embedded_add_gate(&config);
-            let (kubelet, kubelet_endpoint) = match build_kubelet(
+            let (kubelet, kubelet_endpoint) = match Box::pin(build_kubelet(
                 &config,
                 loopback.clone(),
                 setup,
@@ -1896,7 +1952,9 @@ where
                 local_pod_cidr.as_deref(),
                 shared_svc_for_kubelet,
                 add_gate.as_ref(),
-            ) {
+            ))
+            .await
+            {
                 Ok(v) => v,
                 Err(e) => {
                     log::error(
@@ -2048,6 +2106,36 @@ where
     drop(bootstrap_loopback);
     pipeline.mark_ready();
 
+    ensure_control_plane(&St::wrap_runtime_client(loopback.clone()), &config).await;
+    let component_ctx = ComponentMetricsContext {
+        pki: &pki,
+        extra_client_cas: &extra_client_cas,
+        pipeline: &pipeline,
+        authn: &authn,
+        authz: &metrics_authz,
+        audit: &audit,
+        rbac_authoritative: &rbac_authoritative,
+        rbac_syncer_healthy: &rbac_syncer_healthy,
+        admission_syncer_healthy: &admission_syncer_healthy,
+        storage_snapshot: &storage_snapshot,
+    };
+    let (controller_manager_https, scheduler_https) = match serve_component_listeners(
+        &component_ctx,
+        controller_manager_listener,
+        scheduler_listener,
+        None,
+        None,
+        None,
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(e) => {
+            cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store).await;
+            return Err(e);
+        }
+    };
+
     let boot_duration = boot_started.elapsed();
     let (node_shutdown, host_shutdown) = kubelet.as_ref().map_or((None, None), |k| {
         k.arm_node_shutdown(config.managed_runtime.is_none())
@@ -2074,6 +2162,8 @@ where
         scheduler_leading,
         api_https,
         metrics_https,
+        controller_manager_https,
+        scheduler_https,
         kubelet,
         kubelet_endpoint,
         owns_runtime,
@@ -2148,6 +2238,20 @@ where
     #[must_use]
     pub fn metrics_addr(&self) -> Option<SocketAddr> {
         self.metrics_https.as_ref().map(HttpsHandle::local_addr)
+    }
+
+    /// Bound loopback controller-manager `/metrics` listener address, if enabled.
+    #[must_use]
+    pub fn controller_manager_addr(&self) -> Option<SocketAddr> {
+        self.controller_manager_https
+            .as_ref()
+            .map(HttpsHandle::local_addr)
+    }
+
+    /// Bound loopback scheduler `/metrics` listener address, if enabled.
+    #[must_use]
+    pub fn scheduler_addr(&self) -> Option<SocketAddr> {
+        self.scheduler_https.as_ref().map(HttpsHandle::local_addr)
     }
 
     /// Bound Raft peer mTLS address when running in HA control-plane mode.
@@ -2376,6 +2480,7 @@ where
         Box::pin(self.shutdown_inner()).await
     }
 
+    #[allow(clippy::cognitive_complexity)]
     async fn shutdown_inner(mut self) -> Result<(), ServerError> {
         self.pipeline.begin_shutdown();
 
@@ -2467,6 +2572,11 @@ where
         }
 
         // 4. Stop the HTTPS listeners (every relayed stream ends).
+        shutdown_component_listeners(
+            &mut self.controller_manager_https,
+            &mut self.scheduler_https,
+        )
+        .await;
         if let Some(m) = self.metrics_https {
             m.shutdown().await;
         }
@@ -2806,6 +2916,14 @@ async fn start_ha_control_plane(
         },
         None => None,
     };
+    let storage_snapshot = StorageSnapshotSlot::new();
+    let (controller_manager_listener, scheduler_listener) = match reserve_listeners(&config).await {
+        Ok(v) => v,
+        Err(e) => {
+            shutdown_store(store).await;
+            return Err(e);
+        }
+    };
     let server_url = format!("https://{}", config.server_authority(actual_addr.port()));
     let kubeconfig_path = config.kubeconfig_path();
     if let Err(e) = pki.write_admin_kubeconfig(&kubeconfig_path, &server_url) {
@@ -2887,6 +3005,7 @@ async fn start_ha_control_plane(
         ListenerKind::api(&config),
         Some(node_proxy),
         Some(Arc::clone(&apf)),
+        None,
     ) {
         Ok(h) => h,
         Err(e) => {
@@ -2909,10 +3028,11 @@ async fn start_ha_control_plane(
             // F-072: a `/metrics` scrape is an RBAC-authorized read like any other —
             // it passes the same linearizable RBAC freshness barrier (health probes
             // stay open), so a lagging voter never serves it on a revoked grant.
-            Some(rbac_fresh),
+            Some(Arc::clone(&rbac_fresh)),
             Some(Arc::clone(&startup_status)),
             Arc::clone(&admission_syncer_healthy),
             ListenerKind::Metrics,
+            None,
             None,
             None,
         ) {
@@ -2963,6 +3083,7 @@ async fn start_ha_control_plane(
         &pipeline,
         None,
         &pki,
+        config.allow_loopback_kubelet_metrics,
         bg_shutdown.signal(),
     ));
     if config.enable_aggregation {
@@ -2985,7 +3106,7 @@ async fn start_ha_control_plane(
             rbac_syncer_healthy: Arc::clone(&rbac_syncer_healthy),
             admission_syncer_healthy: Arc::clone(&admission_syncer_healthy),
             bootstrap_reconciled: Arc::clone(&bootstrap_reconciled),
-            startup_status,
+            startup_status: Arc::clone(&startup_status),
             admission_installed,
             controllers_leading: Arc::clone(&controllers_leading),
             scheduler_leading: Arc::clone(&scheduler_leading),
@@ -2994,9 +3115,40 @@ async fn start_ha_control_plane(
             csr_ca,
             apiserver_port: actual_addr.port(),
             electors,
+            storage_snapshot: storage_snapshot.clone(),
             bg_signal: bg_shutdown.signal(),
         },
     )))));
+
+    ensure_control_plane(&loopback, &config).await;
+    let component_ctx = ComponentMetricsContext {
+        pki: &pki,
+        extra_client_cas: &extra_client_cas,
+        pipeline: &pipeline,
+        authn: &authn,
+        authz: &metrics_authz,
+        audit: &audit,
+        rbac_authoritative: &rbac_authoritative,
+        rbac_syncer_healthy: &rbac_syncer_healthy,
+        admission_syncer_healthy: &admission_syncer_healthy,
+        storage_snapshot: &storage_snapshot,
+    };
+    let (controller_manager_https, scheduler_https) = match serve_component_listeners(
+        &component_ctx,
+        controller_manager_listener,
+        scheduler_listener,
+        store.ha_store().cloned(),
+        Some(rbac_fresh),
+        Some(startup_status),
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(e) => {
+            cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store).await;
+            return Err(e);
+        }
+    };
 
     Ok(ServerHandle {
         data_dir: config.data_dir,
@@ -3020,6 +3172,8 @@ async fn start_ha_control_plane(
         scheduler_leading,
         api_https,
         metrics_https,
+        controller_manager_https,
+        scheduler_https,
         kubelet: None,
         kubelet_endpoint: None,
         owns_runtime,
@@ -3366,191 +3520,6 @@ fn open_storage_inner(
     }
 }
 
-/// `key=value` detail of the `storage wal_opened` log line: the WAL filesystem, the
-/// durability mode in force and whether the start-up probe chose it (`source=probe`, with
-/// each probed mode's single-writer p50/p99 in microseconds), the pick persisted for this
-/// storage identity was reused after this start's coherency check passed (`source=cache`,
-/// `cache=hit`), or it was fixed by `--wal-fdatasync` (`source=fixed`); on a probe, why the
-/// cache was not used (`cache=miss:<reason>`) and whether the new pick was persisted; plus
-/// NOCOW state and what recovery replayed.
-fn wal_open_detail(report: &OpenReport) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(256);
-    if let Some(ws) = &report.wal_store {
-        let mode = ws.mode.map_or("none", SyncMode::label);
-        let source = match (&ws.probe, ws.cache) {
-            (Some(_), _) => "probe",
-            (None, CacheOutcome::Hit { .. }) => "cache",
-            (None, _) => "fixed",
-        };
-        let _ignored = write!(
-            out,
-            "fs={} mode={mode} source={source} nocow={} segments_nocow={} created_slots={} ",
-            ws.fs.label(),
-            ws.nocow.label(),
-            ws.segments_nocow.label(),
-            ws.created_slots,
-        );
-        if let Some(probe) = &ws.probe {
-            out.push_str("probe=");
-            for (i, (m, outcome)) in probe.results.iter().enumerate() {
-                if i > 0 {
-                    out.push(';');
-                }
-                let _ignored = match outcome {
-                    ProbeOutcome::Durable(st) => write!(
-                        out,
-                        "{}:p50_us={},p99_us={}",
-                        m.label(),
-                        st.p50 / 1_000,
-                        st.p99 / 1_000
-                    ),
-                    ProbeOutcome::OpenRejected(errno) => {
-                        write!(out, "{}:open_rejected(errno={errno})", m.label())
-                    }
-                    ProbeOutcome::WriteRejected(errno) => {
-                        write!(out, "{}:write_rejected(errno={errno})", m.label())
-                    }
-                    ProbeOutcome::VerifyFailed => write!(out, "{}:verify_failed", m.label()),
-                };
-            }
-            out.push(' ');
-        }
-        wal_cache_detail(&mut out, ws.cache, ws.cache_write);
-    }
-    let checkpoint = report
-        .checkpoint_index
-        .map_or_else(|| "none".to_owned(), |i| i.to_string());
-    let _ignored = write!(
-        out,
-        "checkpoint={checkpoint} replayed={} last_index={} term={}",
-        report.replayed_entries, report.last_replayed_index, report.term
-    );
-    out
-}
-
-/// `cache=…` fields of [`wal_open_detail`] (nothing when the cache was not consulted).
-fn wal_cache_detail(out: &mut String, cache: CacheOutcome, write: CacheWrite) {
-    use std::fmt::Write as _;
-    let _ignored = match cache {
-        CacheOutcome::NotUsed => return,
-        CacheOutcome::Hit {
-            cached_p50,
-            check_p50,
-        } => write!(
-            out,
-            "cache=hit cached_p50_us={} check_p50_us={} ",
-            cached_p50 / 1_000,
-            check_p50 / 1_000
-        ),
-        CacheOutcome::Miss(miss) => {
-            let _ignored = write!(out, "cache=miss:{}", miss.label());
-            let _ignored = match miss {
-                CacheMiss::Stale(field) => write!(out, ":{}", field.label()),
-                CacheMiss::Unreadable(errno) => write!(out, "(errno={errno})"),
-                CacheMiss::CheckFailed(CheckFailure::OpenRejected(errno)) => {
-                    write!(out, ":open_rejected(errno={errno})")
-                }
-                CacheMiss::CheckFailed(CheckFailure::WriteRejected(errno)) => {
-                    write!(out, ":write_rejected(errno={errno})")
-                }
-                CacheMiss::CheckFailed(CheckFailure::VerifyFailed) => write!(out, ":verify_failed"),
-                CacheMiss::Absent | CacheMiss::Corrupt | CacheMiss::Refresh => Ok(()),
-            };
-            match write {
-                CacheWrite::Stored => write!(out, " cache_write=stored "),
-                CacheWrite::Failed(errno) => write!(out, " cache_write=failed(errno={errno}) "),
-                CacheWrite::NotAttempted => write!(out, " "),
-            }
-        }
-    };
-}
-
-async fn cleanup_listeners<S>(api_https: HttpsHandle, metrics_https: Option<HttpsHandle>, store: S)
-where
-    S: ControlPlaneStore,
-    S::Watch: 'static,
-{
-    api_https.shutdown().await;
-    if let Some(m) = metrics_https {
-        m.shutdown().await;
-    }
-    shutdown_store(store).await;
-}
-
-async fn cleanup_bg_and_listeners<S>(
-    bg_shutdown: ShutdownController,
-    bg_tasks: Vec<JoinHandle<()>>,
-    api_https: HttpsHandle,
-    metrics_https: Option<HttpsHandle>,
-    store: S,
-) where
-    S: ControlPlaneStore,
-    S::Watch: 'static,
-{
-    bg_shutdown.shutdown();
-    for t in bg_tasks {
-        let _joined = t.await;
-    }
-    cleanup_listeners(api_https, metrics_https, store).await;
-}
-
-/// Spawns the periodic time-based MVCC compactor over `store` (generic over any
-/// [`rk_store_api::KvStore`]; planning follows its durable/replicated floor),
-/// recording latency into `etcd_request_duration_seconds{operation="compact"}`
-/// and logging completed/failed runs to stderr. The task stops on `shutdown` and
-/// is joined with the other background tasks before the store closes.
-fn spawn_compactor<S: rk_store_api::KvStore>(
-    store: S,
-    config: CompactionConfig,
-    metrics: Arc<CompactionMetrics>,
-    mut shutdown: ShutdownSignal,
-) -> JoinHandle<()> {
-    let compactor = PeriodicCompactor::new(store, config)
-        .with_metrics(metrics)
-        .with_observer(|event| match event {
-            CompactionEvent::Compacted {
-                target,
-                floor,
-                duration,
-            } => {
-                rk_metrics::global().etcd().observe_request(
-                    rk_metrics::EtcdOp::Compact,
-                    "",
-                    "",
-                    *duration,
-                );
-                let mut stderr = io::stderr().lock();
-                let _ignored = writeln!(
-                    stderr,
-                    "info: mvcc compaction completed: target={target} floor={floor} elapsed_ms={}",
-                    duration.as_millis()
-                );
-            }
-            CompactionEvent::Failed {
-                target,
-                error,
-                duration,
-            } => {
-                rk_metrics::global().etcd().observe_request(
-                    rk_metrics::EtcdOp::Compact,
-                    "",
-                    "",
-                    *duration,
-                );
-                let mut stderr = io::stderr().lock();
-                let _ignored = writeln!(
-                    stderr,
-                    "warning: mvcc compaction failed: target={target} err={error} elapsed_ms={}",
-                    duration.as_millis()
-                );
-            }
-        });
-    tokio::spawn(async move {
-        let _stats = Box::pin(compactor.run_until(shutdown.cancelled())).await;
-    })
-}
-
 /// Spawns the node-lifecycle controller, reporting its initial
 /// abandoned-node reconciliation on `node_init_tx` (it exits after reporting
 /// `false`, so a failed attempt may simply be respawned).
@@ -3875,6 +3844,7 @@ async fn degraded_bringup<S>(
     local_csi: LocalCsi,
     root_ca_pem: String,
     hpa_metrics: Option<rk_controller_manager::podautoscaler::metrics::MetricsFetch>,
+    storage_snapshot: StorageSnapshotSlot,
     kubelet: Option<Arc<KubeletInstance<S>>>,
     add_gate: Option<CniAddGate>,
     pipeline: Arc<ApiPipeline<S>>,
@@ -3978,6 +3948,7 @@ where
             &loopback,
             &root_ca_pem,
             hpa_metrics.clone(),
+            storage_snapshot.clone(),
             &mut cancel,
             deadline,
         ))
@@ -3994,6 +3965,7 @@ where
     if config.enable_controllers {
         component_health.attach_controller_manager(addons.controller_liveness());
     }
+    ensure_control_plane(&S::wrap_runtime_client(loopback.clone()), &config).await;
 
     // Stage 3b: start in-process DNS if configured (`--dns-mode=in-process`)
     // before marking the node ready so degraded recovery never skips DNS.
@@ -4210,6 +4182,17 @@ fn decode_metrics_list_response(api: &str, bytes: &[u8]) -> Result<Vec<serde_jso
     }
 }
 
+/// RAII guard that aborts a spawned background driver task on drop (e.g.
+/// hyper HTTP connection driver), preventing detached task leaks on early `?`
+/// errors or caller timeouts.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 async fn https_get_json_mtls(
     connector: tokio_rustls::TlsConnector,
     connect_addr: SocketAddr,
@@ -4230,9 +4213,9 @@ async fn https_get_json_mtls(
         hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tls))
             .await
             .map_err(|e| format!("HTTP handshake metrics API: {e}"))?;
-    let driver = tokio::spawn(async move {
+    let _driver = AbortOnDrop(tokio::spawn(async move {
         let _res = conn.await;
-    });
+    }));
     let req = http::Request::builder()
         .method(http::Method::GET)
         .uri(uri)
@@ -4250,7 +4233,7 @@ async fn https_get_json_mtls(
         .await
         .map_err(|e| format!("read metrics response: {e}"))?
         .to_bytes();
-    driver.abort();
+    drop(_driver);
     if !status.is_success() {
         let detail = serde_json::from_slice::<serde_json::Value>(&bytes)
             .ok()
@@ -4541,6 +4524,7 @@ fn spawn_metrics_node_sources<S: KvStore + 'static>(
     pipeline: &Arc<ApiPipeline<S>>,
     local: Option<Arc<dyn rk_metrics_api::MetricsSource>>,
     pki: &ClusterPki,
+    allow_loopback: bool,
     signal: ShutdownSignal,
 ) -> Option<JoinHandle<()>> {
     use crate::node_metrics::remote::{kubelet_scrape_tls, spawn_node_sources};
@@ -4551,6 +4535,7 @@ fn spawn_metrics_node_sources<S: KvStore + 'static>(
             Arc::downgrade(pipeline),
             local,
             tls,
+            allow_loopback,
             signal,
         )),
         Err(e) => {
@@ -5365,7 +5350,7 @@ fn ensure_kubelet_dirs(root_dir: &Path) -> Result<(), ServerError> {
 
 /// Builds the `RuntimeMode::Rt` kubelet and its HTTPS endpoint.
 #[allow(clippy::too_many_arguments)]
-fn build_rt_kubelet<S>(
+async fn build_rt_kubelet<S>(
     config: &ServerConfig,
     socket: &Path,
     mut kcfg: KubeletConfig,
@@ -5429,25 +5414,34 @@ where
         loopback.clone(),
     )?);
     // `--cni-conf-dir`, or the server-written default (`crate::default_cni`)
-    // over the Node's claimed podCIDR.
-    let cni = crate::default_cni::effective(config, kcfg.pod_cidr.as_deref())?;
-    // Its pods' egress masquerade (`ipMasq: false`), before any pod starts.
-    let masq = if matches!(
-        crate::default_cni::plan(config),
-        crate::default_cni::Plan::Write(_)
-    ) {
-        let overlay = &config.pod_overlay;
-        let overlay_device = overlay
-            .backend
-            .uses_overlay()
-            .then_some(overlay.vxlan.device.as_str());
-        let masq = crate::pod_masq::ensure(&[config.pod_cidr], overlay_device);
-        // Same-node pod -> pod is forwarded: a Docker/ufw FORWARD DROP would eat it.
-        crate::forward_accept::ensure_logged(&[config.pod_cidr]);
-        masq
-    } else {
-        Ok(())
-    };
+    // over the Node's claimed podCIDR. Offloaded via `spawn_blocking` because
+    // default CNI writes `fsync` and `pod_masq`/`forward_accept` invoke
+    // `iptables` with blocking retries (`std::thread::sleep`).
+    let net_config = config.clone();
+    let net_pod_cidr = kcfg.pod_cidr.clone();
+    let (cni, masq) = tokio::task::spawn_blocking(move || {
+        let cni = crate::default_cni::effective(&net_config, net_pod_cidr.as_deref())?;
+        // Its pods' egress masquerade (`ipMasq: false`), before any pod starts.
+        let masq = if matches!(
+            crate::default_cni::plan(&net_config),
+            crate::default_cni::Plan::Write(_)
+        ) {
+            let overlay = &net_config.pod_overlay;
+            let overlay_device = overlay
+                .backend
+                .uses_overlay()
+                .then_some(overlay.vxlan.device.as_str());
+            let masq = crate::pod_masq::ensure(&[net_config.pod_cidr], overlay_device);
+            // Same-node pod -> pod is forwarded: a Docker/ufw FORWARD DROP would eat it.
+            crate::forward_accept::ensure_logged(&[net_config.pod_cidr]);
+            masq
+        } else {
+            Ok(())
+        };
+        Ok::<_, ServerError>((cni, masq))
+    })
+    .await
+    .map_err(|e| err_kubelet(format!("node network setup join: {e}")))??;
     if let Err(e) = masq {
         log::warn(
             "node-network",
@@ -5765,7 +5759,7 @@ fn configz_runtime(mode: &RuntimeMode) -> crate::kubelet_configz::ConfigzRuntime
 /// runtime the kubelet drives).
 /// `pod_cidr`: the local Node's claimed `spec.podCIDR` (registered by the
 /// kubelet and used by the default CNI config, [`crate::default_cni`]).
-fn build_kubelet<S>(
+async fn build_kubelet<S>(
     config: &ServerConfig,
     loopback: AuditingLoopback<S>,
     endpoint: KubeletEndpointSetup,
@@ -5838,9 +5832,10 @@ where
             ))
         }
         RuntimeMode::Rt { socket } => {
-            let (instance, ep) = build_rt_kubelet(
+            let (instance, ep) = Box::pin(build_rt_kubelet(
                 config, socket, kcfg, loopback, endpoint, local_csi, clock, add_gate,
-            )?;
+            ))
+            .await?;
             if let Some(inf) = service_informer {
                 instance.kubelet.set_service_informer(inf);
             }
@@ -6933,3 +6928,7 @@ mod local_claim_quiesce_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "server_durability_tests.rs"]
+mod server_durability_tests;

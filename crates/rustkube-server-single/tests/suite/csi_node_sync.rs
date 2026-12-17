@@ -274,7 +274,7 @@ async fn external_csi_drivers_sync_into_csinode_next_to_the_builtin_driver() {
         .clone();
     let kubelet_root = data.join("node-csi-kubelet");
     let reg_dir = plugins_registry_dir(&kubelet_root);
-    let plugins = data.join("plugins");
+    let plugins = kubelet_root.join("plugins");
     let start = || {
         NodeCsi::start_with_driver_synced(
             driver.clone(),
@@ -473,7 +473,7 @@ async fn r8b_failed_reregistration_ack_deregisters_the_name_outright() {
         .clone();
     let kubelet_root = data.join("node-csi-kubelet");
     let reg_dir = plugins_registry_dir(&kubelet_root);
-    let plugins = data.join("plugins");
+    let plugins = kubelet_root.join("plugins");
     let csi = NodeCsi::start_with_driver_synced(
         driver,
         &csi_root(&kubelet_root),
@@ -545,7 +545,8 @@ async fn node_stack(data: &Path) -> (ServerHandle, RemoteClient, PathBuf, PathBu
     let (handle, remote, _builtin) = Box::pin(start_server(data)).await;
     let kubelet_root = data.join("node-csi-kubelet");
     let reg_dir = plugins_registry_dir(&kubelet_root);
-    (handle, remote, kubelet_root, reg_dir, data.join("plugins"))
+    let plugins = kubelet_root.join("plugins");
+    (handle, remote, kubelet_root, reg_dir, plugins)
 }
 
 fn start_stack(handle: &ServerHandle, kubelet_root: &Path, reg_dir: &Path) -> NodeCsi {
@@ -833,7 +834,6 @@ async fn external_csi_drivers_publish_without_the_builtin_driver() {
     let data = dir.path().to_path_buf();
     let (handle, remote) = Box::pin(boot_server(&data, true, false)).await;
     let r = &remote;
-    let plugins = data.join("plugins");
 
     // 1. The server's kubelet with --no-local-csi, after a ready boot that
     //    advertised the built-in driver (RC16FC-01-B-R3-1).
@@ -844,7 +844,14 @@ async fn external_csi_drivers_publish_without_the_builtin_driver() {
     let csi = csi.expect("the node CSI stack runs without the built-in driver");
     assert!(csi.syncs_csi_node());
     let reg_dir = plugins_registry_dir(&kubelet_root);
-    let mut p = install_plugin(&plugins.join("srv"), &reg_dir, DRV, NODE, 0, &[(KEY, NODE)]);
+    let mut p = install_plugin(
+        &kubelet_root.join("plugins").join("srv"),
+        &reg_dir,
+        DRV,
+        NODE,
+        0,
+        &[(KEY, NODE)],
+    );
     let st = p.status().await;
     assert!(st.plugin_registered, "{st:?}");
     eventually(
@@ -880,7 +887,7 @@ async fn external_csi_drivers_publish_without_the_builtin_driver() {
         assert!(csi.syncs_csi_node(), "{worker}");
         let reg_dir = plugins_registry_dir(&agent_root);
         let mut p = install_plugin(
-            &plugins.join(worker),
+            &agent_root.join("plugins").join(worker),
             &reg_dir,
             DRV,
             worker,
@@ -970,7 +977,7 @@ async fn joined_worker_publishes_and_heals_its_builtin_driver_entry() {
     );
 
     let mut p = install_plugin(
-        &data.join("plugins"),
+        &agent_data.join("kubelet").join("plugins"),
         &plugins_registry_dir(&agent_data.join("kubelet")),
         DRV,
         AGENT_NODE,
@@ -1055,7 +1062,7 @@ async fn worker_reconciles_its_builtin_entry_across_restarts() {
     // initial scan).
     let reg_dir = plugins_registry_dir(&kubelet_root);
     std::fs::create_dir_all(&reg_dir).unwrap();
-    let _plugin = install_plugin(&data.join("plugins"), &reg_dir, DRV, WORKER, 0, &[]);
+    let _plugin = install_plugin(&kubelet_root.join("plugins"), &reg_dir, DRV, WORKER, 0, &[]);
     let boots = [
         ready.clone(),
         LocalCsi::Disabled,

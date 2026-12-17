@@ -36,6 +36,8 @@ pub const EVICTION_FILE: &str = "evicted_pods_state";
 #[derive(Debug)]
 pub struct EvictionCheckpoint {
     store: Arc<CheckpointDir>,
+    /// Serialises checkpoint writers so `entries` is never held across blocking `fsync`.
+    io_lock: Mutex<()>,
     entries: Mutex<BTreeMap<String, EvictionRequest>>,
 }
 
@@ -141,34 +143,29 @@ impl EvictionCheckpoint {
         };
         Ok(Self {
             store,
+            io_lock: Mutex::new(()),
             entries: Mutex::new(entries),
         })
-    }
-
-    fn persist(&self, entries: &BTreeMap<String, EvictionRequest>) -> Result<()> {
-        let body = encode(entries);
-        self.store.store(EVICTION_FILE, body.as_bytes())
     }
 
     /// Persists `req` durably before destructive pod teardown starts.
     ///
     /// # Errors
-    /// Storage error; on failure the in-memory state is rolled back so memory
+    /// Storage error; on failure the in-memory state is unchanged so memory
     /// and disk never diverge.
     pub fn record(&self, req: &EvictionRequest) -> Result<()> {
-        let mut g = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        let prev = g.insert(req.uid.clone(), req.clone());
-        if let Err(e) = self.persist(&g) {
-            match prev {
-                Some(old) => {
-                    g.insert(req.uid.clone(), old);
-                }
-                None => {
-                    g.remove(&req.uid);
-                }
-            }
-            return Err(e);
-        }
+        let _io = self.io_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let body = {
+            let g = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut next = g.clone();
+            next.insert(req.uid.clone(), req.clone());
+            encode(&next)
+        };
+        self.store.store_synced(EVICTION_FILE, body.as_bytes())?;
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(req.uid.clone(), req.clone());
         Ok(())
     }
 
@@ -189,14 +186,21 @@ impl EvictionCheckpoint {
     /// # Errors
     /// Storage error; on failure the entry stays recorded (fail-safe).
     pub fn release(&self, uid: &str) -> Result<()> {
-        let mut g = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(old) = g.remove(uid) else {
-            return Ok(());
+        let _io = self.io_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let body = {
+            let g = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            if !g.contains_key(uid) {
+                return Ok(());
+            }
+            let mut next = g.clone();
+            next.remove(uid);
+            encode(&next)
         };
-        if let Err(e) = self.persist(&g) {
-            g.insert(uid.to_owned(), old);
-            return Err(e);
-        }
+        self.store.store_synced(EVICTION_FILE, body.as_bytes())?;
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(uid);
         Ok(())
     }
 }

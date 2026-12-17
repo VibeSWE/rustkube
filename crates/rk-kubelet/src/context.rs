@@ -590,6 +590,13 @@ pub(crate) struct Shared<E: KubeletEnv> {
     /// Signalled whenever active CSI volumes change (wakes `node_status_loop`
     /// so `Node.status.volumesInUse` is published promptly).
     pub(crate) volumes_changed: Notify,
+    /// Signalled whenever a pod cancellation/termination may free capacity for
+    /// deferred in-place resizes (wakes `pending_resize_retry_loop` without
+    /// running blocking checkpoint `fsync` on the informer callback thread).
+    pub(crate) resize_retry_notify: Notify,
+    /// `true` when checkpoints are backed by an on-disk directory descriptor
+    /// and therefore require `spawn_blocking` offloading off Tokio workers.
+    pub(crate) disk_backed_checkpoints: bool,
     /// Held for the whole of every orphan sweep: sweeps never overlap, so a
     /// pass can never clear the `pending` flag a failed sibling just set.
     pub(crate) sweep_lock: tokio::sync::Mutex<()>,
@@ -626,6 +633,8 @@ pub(crate) struct Shared<E: KubeletEnv> {
     /// Trusted `static_uid <-> mirror_uid` registry shared across status
     /// projection, pod lookup, and the static pod controller.
     pub(crate) mirrors: Arc<crate::mirror_pod::MirrorUidMap>,
+    /// Resolved per-pod volume metadata for kubelet volume metrics.
+    pub(crate) volume_metrics: Arc<crate::volume_metrics::VolumeMetricsState>,
     /// Mirror pod API informer events channel (set when `--pod-manifest-path`
     /// is configured).
     pub(crate) mirror_events:
@@ -633,6 +642,24 @@ pub(crate) struct Shared<E: KubeletEnv> {
 }
 
 impl<E: KubeletEnv> Shared<E> {
+    /// Runs a blocking checkpoint operation against `self` on Tokio's blocking
+    /// thread pool whenever checkpoints are disk-backed so Tokio worker threads
+    /// never stall under disk latency. In-memory test stores execute inline to
+    /// preserve deterministic paused-time scheduling.
+    pub(crate) async fn blocking<F, R>(self: &Arc<Self>, f: F) -> R
+    where
+        F: FnOnce(&Self) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        if !self.disk_backed_checkpoints {
+            return f(self);
+        }
+        let sh = Arc::clone(self);
+        tokio::task::spawn_blocking(move || f(&sh))
+            .await
+            .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+    }
+
     /// Forgets `uid`'s device allocations (`true` when there are none left
     /// to forget or the checkpoint write succeeded).
     pub(crate) fn release_devices(&self, uid: &str) -> bool {

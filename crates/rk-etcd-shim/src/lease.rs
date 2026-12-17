@@ -215,7 +215,8 @@ impl LeaseManager {
             .deadline
             .saturating_duration_since(now)
             .as_secs()
-            .min(i64::MAX as u64) as i64;
+            .min(i64::MAX as u64)
+            .cast_signed();
         let keys = if include_keys {
             rec.keys.iter().map(|k| k.to_vec()).collect()
         } else {

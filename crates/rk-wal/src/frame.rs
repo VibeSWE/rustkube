@@ -432,6 +432,45 @@ impl BatchBuf {
         true
     }
 
+    /// Encodes one record directly into the batch buffer via `encode`, avoiding an
+    /// intermediate scratch copy. Returns `Ok(false)` (rolling back any bytes
+    /// written by `encode`) when the encoded record exceeds `max_record_len`, does
+    /// not fit the 24-bit length field, or the batch already holds `u32::MAX` records.
+    pub fn push_with<E>(
+        &mut self,
+        kind: WalRecordKind,
+        max_record_len: usize,
+        encode: impl FnOnce(&mut Vec<u8>) -> core::result::Result<(), E>,
+    ) -> core::result::Result<bool, E> {
+        let Some(n) = self.records.checked_add(1) else {
+            return Ok(false);
+        };
+        let start = self.bytes.len();
+        self.bytes.extend_from_slice(&[0u8; RECORD_PREFIX_LEN]);
+        if let Err(e) = encode(&mut self.bytes) {
+            self.bytes.truncate(start);
+            return Err(e);
+        }
+        let data_len = self
+            .bytes
+            .len()
+            .saturating_sub(start.saturating_add(RECORD_PREFIX_LEN));
+        let Some(prefix) = (data_len <= max_record_len)
+            .then(|| record_prefix(kind, data_len))
+            .flatten()
+        else {
+            self.bytes.truncate(start);
+            return Ok(false);
+        };
+        let Some(slot) = self.bytes.get_mut(start..start + RECORD_PREFIX_LEN) else {
+            self.bytes.truncate(start);
+            return Ok(false);
+        };
+        slot.copy_from_slice(&prefix);
+        self.records = n;
+        Ok(true)
+    }
+
     /// Encoded payload bytes.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {

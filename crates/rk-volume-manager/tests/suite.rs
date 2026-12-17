@@ -356,6 +356,53 @@ async fn csi_lifecycle_with_staging_over_uds() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn volume_plugin_counts_report_csi_and_builtins_in_dsw_and_asw() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mounts = FakeMounts::default();
+    let d = driver("counts.csi", false, &mounts);
+    let root = tmp.path().join("kubelet");
+    let mgr = manager(&root, in_process(&[&d]), &mounts);
+    let p = uid("pod-counts");
+    let pod_vols = pod("pod-counts")
+        .with_volume("data", pv("counts.csi", "vol-1"))
+        .with_volume(
+            "scratch",
+            VolumeSpec::EmptyDir {
+                medium: EmptyDirMedium::Disk,
+            },
+        );
+    mgr.add_pod(&pod_vols).unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    let counts = mgr.volume_plugin_counts();
+    assert_eq!(
+        counts
+            .desired_state_of_world
+            .get("kubernetes.io/csi:counts.csi"),
+        Some(&1)
+    );
+    assert_eq!(
+        counts.desired_state_of_world.get("kubernetes.io/empty-dir"),
+        Some(&1)
+    );
+    assert_eq!(
+        counts
+            .actual_state_of_world
+            .get("kubernetes.io/csi:counts.csi"),
+        Some(&1)
+    );
+    assert_eq!(
+        counts.actual_state_of_world.get("kubernetes.io/empty-dir"),
+        Some(&1)
+    );
+
+    mgr.remove_pod(&p);
+    assert!(mgr.wait_for_pod_volumes_torn_down(&p, T).await);
+    let counts = mgr.volume_plugin_counts();
+    assert!(counts.desired_state_of_world.is_empty(), "{counts:?}");
+    assert!(counts.actual_state_of_world.is_empty(), "{counts:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn csi_lifecycle_without_stage_capability() {
     let tmp = tempfile::tempdir().unwrap();
     let mounts = FakeMounts::default();
@@ -678,7 +725,9 @@ async fn driver_registration_after_pod_admission_is_awaited() {
     let mut wc = PluginWatcherConfig::new(&reg_dir);
     wc.fallback_poll_interval = Duration::from_millis(50);
     let _w = PluginWatcher::new(wc, registry.clone()).spawn();
-    let csi = tmp.path().join("late.sock");
+    let plugins_dir = tmp.path().join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+    let csi = plugins_dir.join("late.sock");
     let _s = d.serve(&csi).unwrap();
     let _r = MockRegistrar::csi("late.csi", &csi)
         .serve(&reg_dir.join("late-reg.sock"))
@@ -5816,6 +5865,10 @@ async fn retries_of_every_volume_share_one_budget() {
     let attempts = faults.total_attempts();
     let window = start.elapsed().as_secs_f64();
     // First attempts are free; 40 burst + 20/s.
+    #[allow(
+        clippy::cast_sign_loss,
+        reason = "elapsed Duration::as_secs_f64 is non-negative"
+    )]
     let bound = N + 40 + (20.0 * window).ceil() as usize + 10;
     assert!(
         attempts <= bound,
@@ -7075,6 +7128,10 @@ async fn r8_a_resync_never_spends_a_reserved_retry_early() {
     }
     let n = faults.total_attempts() - before;
     let window = start.elapsed().as_secs_f64();
+    #[allow(
+        clippy::cast_sign_loss,
+        reason = "elapsed Duration::as_secs_f64 is non-negative"
+    )]
     let bound = window.ceil() as usize + 2;
     assert!(
         n <= bound,

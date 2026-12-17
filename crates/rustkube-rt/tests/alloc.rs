@@ -230,10 +230,15 @@ fn control_role() -> ExitCode {
     cmd.args(["-c", "echo payload"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped());
-    let mut child = rustkube_rt::sys::spawn_forked(&mut cmd, || {
-        drop(std::hint::black_box(vec![1u8; 64]));
-        Ok(())
-    })
+    #[allow(unsafe_code)]
+    // SAFETY: Single-threaded control subprocess deliberately testing the
+    // child-allocation abort guard in `spawn_forked`.
+    let mut child = unsafe {
+        rustkube_rt::sys::spawn_forked(&mut cmd, || {
+            drop(std::hint::black_box(vec![1u8; 64]));
+            Ok(())
+        })
+    }
     .unwrap();
     let mut s = String::new();
     child.stdout.take().unwrap().read_to_string(&mut s).unwrap();

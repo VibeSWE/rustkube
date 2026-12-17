@@ -86,7 +86,9 @@ use crate::server::{
 };
 use crate::storage_protection::{StorageProtectionHandle, start_storage_protection_controllers};
 use crate::store::{EncryptionMarkerCheck, ServerStore, check_ha_encryption_marker};
-use crate::volume_controllers::{VolumeControllersHandle, start_volume_controllers};
+use crate::volume_controllers::{
+    StorageSnapshotSlot, VolumeControllersHandle, start_volume_controllers,
+};
 
 /// Shared diagnostic detail reported by `/readyz` while `!pipeline.is_ready()`.
 ///
@@ -505,6 +507,7 @@ pub(crate) struct HaBringupArgs {
     pub(crate) csr_ca: Option<Arc<ClusterCa>>,
     pub(crate) apiserver_port: u16,
     pub(crate) electors: HaElectors,
+    pub(crate) storage_snapshot: StorageSnapshotSlot,
     pub(crate) bg_signal: ShutdownSignal,
 }
 
@@ -535,6 +538,7 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
         csr_ca,
         apiserver_port,
         electors,
+        storage_snapshot,
         mut bg_signal,
     } = *args;
 
@@ -919,6 +923,7 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
     // followers serve linearizable ReadIndex reads and watches).
     startup_status.clear();
     pipeline.mark_ready();
+    crate::component_metrics::ensure_control_plane(&loopback, &config).await;
 
     // Every voter with a reachable address renews its own apiserver lease
     // and keeps `default/kubernetes` listing every live voter (upstream
@@ -961,6 +966,7 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
         csr_ca,
         apiserver_port,
         leading_flag: Arc::clone(&controllers_leading),
+        storage_snapshot,
     });
     let cm_sig = bg_signal.clone();
     let cm_raft = Arc::clone(&ha_store);
@@ -1078,6 +1084,7 @@ struct ControllerTermArgs {
     csr_ca: Option<Arc<ClusterCa>>,
     apiserver_port: u16,
     leading_flag: Arc<AtomicBool>,
+    storage_snapshot: StorageSnapshotSlot,
 }
 
 /// Re-publishes `Service/default/kubernetes` for this voter's listener at the
@@ -1236,6 +1243,7 @@ struct TermControllers {
     core_mgr: Option<rk_controller_manager::ManagerHandle>,
     storage_protection: Option<StorageProtectionHandle<HaFencedClient>>,
     volume_controllers: Option<VolumeControllersHandle<HaFencedClient>>,
+    storage_snapshot: StorageSnapshotSlot,
 }
 
 impl TermControllers {
@@ -1271,14 +1279,17 @@ impl TermControllers {
             sp.liveness(),
             vc.liveness(),
         ]);
+        args.storage_snapshot.set(vc.metric_source());
         Self {
             core_mgr: Some(mgr),
             storage_protection: Some(sp),
             volume_controllers: Some(vc),
+            storage_snapshot: args.storage_snapshot.clone(),
         }
     }
 
     async fn shutdown(self) {
+        self.storage_snapshot.clear();
         if let Some(vc) = self.volume_controllers {
             Box::pin(vc.shutdown()).await;
         }

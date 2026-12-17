@@ -1238,7 +1238,8 @@ impl Client {
         if let Err(e) = self.call_ok(Request::ExecAck {
             exec_req_id: req_id,
         }) {
-            let _ = rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL);
+            let _ignored =
+                rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL);
             return Err(io::Error::new(
                 e.kind(),
                 format!("exec handoff not acknowledged (process killed): {e}"),

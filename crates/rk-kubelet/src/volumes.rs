@@ -873,6 +873,18 @@ pub struct PendingPodCert {
     pub key_pem: String,
 }
 
+impl Drop for PodCertState {
+    fn drop(&mut self) {
+        rk_authn::Zeroize::zeroize(&mut self.key_pem);
+    }
+}
+
+impl Drop for PendingPodCert {
+    fn drop(&mut self) {
+        rk_authn::Zeroize::zeroize(&mut self.key_pem);
+    }
+}
+
 impl core::fmt::Debug for PodCertState {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("PodCertState")
@@ -907,6 +919,8 @@ pub struct VolumeSources {
     pub token_lifetimes: BTreeMap<(String, i64), TokenLifetime>,
     /// `persistentVolumeClaim` resolutions by claim name.
     pub claims: BTreeMap<String, ClaimSource>,
+    /// Resolved PV / PVC capacity in bytes by claim name (for volume stats).
+    pub claim_capacity: BTreeMap<String, u64>,
     /// Inline `csi` ephemeral volume resolutions by volume name.
     pub inline_csi: BTreeMap<String, InlineCsiSource>,
     /// Monotonic refresh generation incremented on each refresh fetch so
@@ -981,6 +995,7 @@ impl core::fmt::Debug for VolumeSources {
             .field("tokens_len", &self.tokens.len())
             .field("token_lifetimes", &self.token_lifetimes)
             .field("claims", &self.claims)
+            .field("claim_capacity", &self.claim_capacity)
             .field("inline_csi", &self.inline_csi)
             .field("csi_republish_generation", &self.csi_republish_generation)
             .field(
@@ -1621,6 +1636,7 @@ async fn resolve_claim<C: RkClient>(
     if let Some(why) = binding_mismatch(&pvc, &pv_name, &pv) {
         return Ok(ClaimSource::Pending(why));
     }
+    crate::volume_metrics::record_claim_capacity(&mut out.claim_capacity, claim, &pv, &pvc);
     let is_csi_pv = pv.spec.persistent_volume_source.csi.is_some();
     let mut csi = match claim_source(&pv_name, &pv) {
         ClaimSource::Csi(c) => *c,
@@ -3724,28 +3740,29 @@ async fn fetch_pod_certificates<C: RkClient>(
         };
         if st.certificate_chain.is_none() {
             // First issuance still in flight.
-            st = match poll_pcr(client, ctx, ns, &st.pcr_name, now).await? {
-                PcrPoll::Issued(chain, refresh_at) => PodCertState {
-                    certificate_chain: Some(chain),
-                    refresh_at,
-                    pending: None,
-                    ..st
-                },
-                PcrPoll::Pending => st,
-                PcrPoll::Retry => Box::pin(binding.create(client, ctx, pc, now)).await?,
-            };
+            match poll_pcr(client, ctx, ns, &st.pcr_name, now).await? {
+                PcrPoll::Issued(chain, refresh_at) => {
+                    st.certificate_chain = Some(chain);
+                    st.refresh_at = refresh_at;
+                    st.pending = None;
+                }
+                PcrPoll::Pending => {}
+                PcrPoll::Retry => {
+                    st = Box::pin(binding.create(client, ctx, pc, now)).await?;
+                }
+            }
             out.pod_certificates.insert(key, st);
             continue;
         }
-        if let Some(p) = st.pending.take() {
+        if let Some(mut p) = st.pending.take() {
             match poll_pcr(client, ctx, ns, &p.pcr_name, now).await? {
                 PcrPoll::Issued(chain, refresh_at) => {
                     // Swap in the rotated key and chain together.
                     out.pod_certificates.insert(
                         key,
                         PodCertState {
-                            pcr_name: p.pcr_name,
-                            key_pem: p.key_pem,
+                            pcr_name: core::mem::take(&mut p.pcr_name),
+                            key_pem: core::mem::take(&mut p.key_pem),
                             certificate_chain: Some(chain),
                             refresh_at,
                             pending: None,
@@ -3764,19 +3781,16 @@ async fn fetch_pod_certificates<C: RkClient>(
             }
         }
         if refresh_tokens && st.refresh_at.is_some_and(|r| now >= r) {
-            let fresh = Box::pin(binding.create(client, ctx, pc, now)).await?;
-            st = if fresh.certificate_chain.is_some() {
-                fresh
+            let mut fresh = Box::pin(binding.create(client, ctx, pc, now)).await?;
+            if fresh.certificate_chain.is_some() {
+                st = fresh;
             } else {
-                PodCertState {
-                    pending: Some(PendingPodCert {
-                        pcr_name: fresh.pcr_name,
-                        key_pem: fresh.key_pem,
-                    }),
-                    refresh_at: Some(now + PCR_ROTATION_POLL),
-                    ..st
-                }
-            };
+                st.pending = Some(PendingPodCert {
+                    pcr_name: core::mem::take(&mut fresh.pcr_name),
+                    key_pem: core::mem::take(&mut fresh.key_pem),
+                });
+                st.refresh_at = Some(now + PCR_ROTATION_POLL);
+            }
         }
         out.pod_certificates.insert(key, st);
     }

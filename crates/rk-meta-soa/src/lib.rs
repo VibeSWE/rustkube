@@ -9,6 +9,7 @@
 //!
 //! Zero I/O, zero dependencies, zero `unsafe`.
 
+#![forbid(unsafe_code)]
 #![warn(missing_docs)]
 #![deny(clippy::indexing_slicing)]
 #![deny(clippy::redundant_clone)]

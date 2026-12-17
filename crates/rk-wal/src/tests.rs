@@ -2545,3 +2545,67 @@ fn multi_frame_batch_uses_staged_writes_and_single_sync_per_segment() {
         vec![(1, 3), (2, payload_len), (3, payload_len), (4, payload_len)]
     );
 }
+
+#[test]
+fn batch_buf_push_with_encodes_checks_limit_and_rolls_back() {
+    let mut batch = BatchBuf::new();
+    // Exact limit boundary (`data_len == max_record_len`) succeeds.
+    assert_eq!(
+        batch.push_with::<()>(WalRecordKind::Entry, 5, |buf| {
+            buf.extend_from_slice(b"alpha");
+            Ok(())
+        }),
+        Ok(true)
+    );
+    assert_eq!(batch.records(), 1);
+    let after_first = batch.as_bytes().len();
+
+    // Exceeding `max_record_len` returns `Ok(false)` and rolls back `bytes`.
+    assert_eq!(
+        batch.push_with::<()>(WalRecordKind::Entry, 5, |buf| {
+            buf.extend_from_slice(b"beta12");
+            Ok(())
+        }),
+        Ok(false)
+    );
+    assert_eq!(batch.records(), 1);
+    assert_eq!(batch.as_bytes().len(), after_first);
+
+    // Second record starts at non-zero offset (`start > 0`), exercising `start + RECORD_PREFIX_LEN`.
+    assert_eq!(
+        batch.push_with::<()>(WalRecordKind::Entry, 16, |buf| {
+            buf.extend_from_slice(b"beta");
+            Ok(())
+        }),
+        Ok(true)
+    );
+    assert_eq!(batch.records(), 2);
+    let after_second = batch.as_bytes().len();
+
+    // Encoder error rolls back partial payload bytes and preserves `records`.
+    assert_eq!(
+        batch.push_with(WalRecordKind::Entry, 16, |buf| {
+            buf.extend_from_slice(b"partial");
+            Err("encode failed")
+        }),
+        Err("encode failed")
+    );
+    assert_eq!(batch.records(), 2);
+    assert_eq!(batch.as_bytes().len(), after_second);
+
+    // Output matches `BatchBuf::push` byte-for-byte and decodes cleanly.
+    let mut expected = BatchBuf::new();
+    assert!(expected.push(WalRecordKind::Entry, b"alpha"));
+    assert!(expected.push(WalRecordKind::Entry, b"beta"));
+    assert_eq!(batch.as_bytes(), expected.as_bytes());
+    let decoded: Vec<(WalRecordKind, Vec<u8>)> = crate::frame::Records::new(batch.as_bytes(), 1)
+        .map(|r| (r.kind, r.data.to_vec()))
+        .collect();
+    assert_eq!(
+        decoded,
+        vec![
+            (WalRecordKind::Entry, b"alpha".to_vec()),
+            (WalRecordKind::Entry, b"beta".to_vec()),
+        ]
+    );
+}

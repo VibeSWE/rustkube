@@ -71,6 +71,7 @@ impl LocalResizeCommand {
             Self::BtrfsResize { mount_point } => vec![
                 "filesystem".to_owned(),
                 "resize".to_owned(),
+                "--".to_owned(),
                 "max".to_owned(),
                 mount_point.clone(),
             ],
@@ -140,6 +141,118 @@ fn is_block_device(_ft: std::fs::FileType) -> bool {
     false
 }
 
+/// Default upper bound on filesystem resize/probe subprocess execution
+/// (`resize2fs`, `xfs_growfs`, `blkid`).
+pub const DEFAULT_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+impl SystemResizeRunner {
+    /// Runs `program` with `args`, killing and reaping it if it does not exit
+    /// within `timeout`.
+    ///
+    /// # Errors
+    /// Returns an error if spawning, waiting, or running `program` fails, or if
+    /// `timeout` elapses before the subprocess exits.
+    pub fn run_command_with_timeout(
+        program: &str,
+        args: &[String],
+        timeout: std::time::Duration,
+    ) -> Result<String, String> {
+        use std::io::Read as _;
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("run {program}: {e}"))?;
+
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let drain = |name: &str, pipe: Option<Box<dyn std::io::Read + Send>>| {
+            std::thread::Builder::new()
+                .name(name.to_owned())
+                .stack_size(256 * 1024)
+                .spawn(move || {
+                    let mut buf = Vec::new();
+                    if let Some(mut r) = pipe {
+                        drop(r.read_to_end(&mut buf));
+                    }
+                    buf
+                })
+        };
+        let stdout_reader = match drain(
+            "resize-stdout",
+            stdout_pipe.map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                drop(child.kill());
+                drop(child.wait());
+                return Err(format!("spawn stdout reader for {program}: {e}"));
+            }
+        };
+        let stderr_reader = match drain(
+            "resize-stderr",
+            stderr_pipe.map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                drop(child.kill());
+                drop(child.wait());
+                drop(stdout_reader.join());
+                return Err(format!("spawn stderr reader for {program}: {e}"));
+            }
+        };
+
+        let deadline = Instant::now() + timeout;
+        let mut poll_delay = Duration::from_millis(1);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        drop(child.kill());
+                        drop(child.wait());
+                        // Do not block on pipe reader joins: a grandchild may still hold
+                        // inherited stdout/stderr descriptors open past the timeout.
+                        drop(stdout_reader);
+                        drop(stderr_reader);
+                        return Err(format!(
+                            "{program} timed out after {}ms",
+                            timeout.as_millis()
+                        ));
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    std::thread::sleep(poll_delay.min(remaining));
+                    poll_delay = (poll_delay * 2).min(Duration::from_millis(25));
+                }
+                Err(e) => {
+                    drop(child.kill());
+                    drop(child.wait());
+                    drop(stdout_reader.join());
+                    drop(stderr_reader.join());
+                    return Err(format!("wait {program}: {e}"));
+                }
+            }
+        };
+
+        let stdout = stdout_reader.join().unwrap_or_default();
+        let stderr = stderr_reader.join().unwrap_or_default();
+        if status.success() {
+            Ok(String::from_utf8_lossy(&stdout).into_owned())
+        } else {
+            Err(format!(
+                "{program} failed ({status}): {}",
+                String::from_utf8_lossy(&stderr).trim()
+            ))
+        }
+    }
+}
+
 impl LocalResizeRunner for SystemResizeRunner {
     fn path_kind(&self, path: &str) -> Result<LocalPathKind, String> {
         metadata_kind(path)
@@ -157,19 +270,7 @@ impl LocalResizeRunner for SystemResizeRunner {
     }
 
     fn run_command(&self, program: &str, args: &[String]) -> Result<String, String> {
-        let output = Command::new(program)
-            .args(args)
-            .output()
-            .map_err(|e| format!("run {program}: {e}"))?;
-        if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-        } else {
-            Err(format!(
-                "{program} failed ({}): {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
-            ))
-        }
+        Self::run_command_with_timeout(program, args, DEFAULT_COMMAND_TIMEOUT)
     }
 }
 
@@ -311,13 +412,21 @@ fn execute(
     Ok(LocalResizeOutcome::Resized { command })
 }
 
+fn resolve_canonical_path(path: &str, runner: &dyn LocalResizeRunner) -> Result<String, String> {
+    let canonical = runner.canonical_path(path)?;
+    if !canonical.starts_with('/') || canonical.contains('\0') {
+        return Err(format!(
+            "local volume canonical path {canonical:?} must be an absolute path starting with '/'"
+        ));
+    }
+    Ok(canonical)
+}
+
 fn expand_directory(
     path: &str,
     runner: &dyn LocalResizeRunner,
 ) -> Result<LocalResizeOutcome, String> {
-    let canonical = runner
-        .canonical_path(path)
-        .unwrap_or_else(|_| path.to_owned());
+    let canonical = resolve_canonical_path(path, runner)?;
     let entries = parse_mountinfo(&runner.read_mountinfo()?);
     let Some(entry) =
         find_mountpoint(&entries, &canonical).or_else(|| find_mountpoint(&entries, path))
@@ -325,6 +434,12 @@ fn expand_directory(
         // Upstream: directory-based local volumes are a no-op.
         return Ok(LocalResizeOutcome::Noop);
     };
+    if !entry.mount_point.starts_with('/') || entry.mount_point.contains('\0') {
+        return Err(format!(
+            "local volume mount point {:?} must start with '/'",
+            entry.mount_point
+        ));
+    }
     let Some(command) = command_for_mounted(entry)? else {
         return Ok(LocalResizeOutcome::Noop);
     };
@@ -335,11 +450,15 @@ fn expand_block_device(
     path: &str,
     runner: &dyn LocalResizeRunner,
 ) -> Result<LocalResizeOutcome, String> {
-    let canonical = runner
-        .canonical_path(path)
-        .unwrap_or_else(|_| path.to_owned());
+    let canonical = resolve_canonical_path(path, runner)?;
     let entries = parse_mountinfo(&runner.read_mountinfo()?);
     if let Some(entry) = find_device(&entries, &canonical).or_else(|| find_device(&entries, path)) {
+        if !entry.mount_point.starts_with('/') || entry.mount_point.contains('\0') {
+            return Err(format!(
+                "local volume mount point {:?} must start with '/'",
+                entry.mount_point
+            ));
+        }
         let command = command_for_fs(&entry.fs_type, &canonical, Some(&entry.mount_point))?;
         return execute(command, runner);
     }
@@ -349,6 +468,7 @@ fn expand_block_device(
         "TYPE".to_owned(),
         "-o".to_owned(),
         "value".to_owned(),
+        "--".to_owned(),
         canonical.clone(),
     ];
     let output = runner.run_command("blkid", &args)?;
@@ -368,11 +488,11 @@ fn expand_block_device(
 pub fn local_path_has_online_resize(path: &str) -> bool {
     let runner = SystemResizeRunner;
     match runner.path_kind(path) {
-        Ok(LocalPathKind::BlockDevice) => true,
+        Ok(LocalPathKind::BlockDevice) => resolve_canonical_path(path, &runner).is_ok(),
         Ok(LocalPathKind::Directory) => {
-            let canonical = runner
-                .canonical_path(path)
-                .unwrap_or_else(|_| path.to_owned());
+            let Ok(canonical) = resolve_canonical_path(path, &runner) else {
+                return false;
+            };
             runner.read_mountinfo().ok().is_some_and(|text| {
                 let entries = parse_mountinfo(&text);
                 find_mountpoint(&entries, &canonical)
@@ -505,7 +625,7 @@ mod tests {
             (
                 "btrfs",
                 "btrfs",
-                vec!["filesystem", "resize", "max", "/data/vol"],
+                vec!["filesystem", "resize", "--", "max", "/data/vol"],
             ),
         ] {
             let runner = FakeRunner::new(
@@ -653,5 +773,73 @@ mod tests {
         assert!(!local_path_has_online_resize(
             "/definitely/missing/local-path"
         ));
+    }
+
+    #[test]
+    fn exploit_local_resize_fails_closed_on_canonicalize_failure_and_uses_end_of_options() {
+        struct BadCanonRunner;
+        impl LocalResizeRunner for BadCanonRunner {
+            fn path_kind(&self, _path: &str) -> Result<LocalPathKind, String> {
+                Ok(LocalPathKind::BlockDevice)
+            }
+            fn canonical_path(&self, _path: &str) -> Result<String, String> {
+                Err("ENOENT".to_owned())
+            }
+            fn read_mountinfo(&self) -> Result<String, String> {
+                Ok(String::new())
+            }
+            fn run_command(&self, _program: &str, _args: &[String]) -> Result<String, String> {
+                Ok("ext4\n".to_owned())
+            }
+        }
+        assert!(
+            expand_local_path_with("-f", &BadCanonRunner).is_err(),
+            "canonicalize failure must fail closed instead of falling back to raw path"
+        );
+        let mut rel_runner = FakeRunner::new(LocalPathKind::BlockDevice, "");
+        rel_runner.canonical = "-o-evil".to_owned();
+        rel_runner.blkid = "ext4\n".to_owned();
+        assert!(
+            expand_local_path_with("-o-evil", &rel_runner).is_err(),
+            "canonical path not starting with '/' must fail closed"
+        );
+        // Verify blkid uses `--` end-of-options separator before the device path.
+        let mut ok_runner = FakeRunner::new(LocalPathKind::BlockDevice, "");
+        ok_runner.canonical = "/dev/loop0".to_owned();
+        ok_runner.blkid = "ext4\n".to_owned();
+        let _ = expand_local_path_with("/dev/loop0", &ok_runner).expect("blkid ext4");
+        let calls = ok_runner.calls();
+        assert_eq!(
+            calls.first().map(|c| c.args.as_slice()),
+            Some(
+                &[
+                    "-p".to_owned(),
+                    "-s".to_owned(),
+                    "TYPE".to_owned(),
+                    "-o".to_owned(),
+                    "value".to_owned(),
+                    "--".to_owned(),
+                    "/dev/loop0".to_owned(),
+                ][..]
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_with_timeout_kills_hung_subprocess() {
+        let start = std::time::Instant::now();
+        let err = SystemResizeRunner::run_command_with_timeout(
+            "/bin/sh",
+            &["-c".to_owned(), "sleep 10".to_owned()],
+            std::time::Duration::from_millis(100),
+        )
+        .expect_err("hung resize subprocess must time out");
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(3),
+            "timeout must kill hung child promptly, took {:?}",
+            start.elapsed()
+        );
     }
 }

@@ -416,7 +416,7 @@ impl HookAttacher for LinuxAttacher<'_, '_> {
 /// Live socket-LB maps + attached programs.
 #[derive(Debug)]
 pub struct LinuxSocketLb {
-    maps: Vec<OwnedFd>,
+    maps: Vec<sys::BpfMapFd>,
     /// Forward `connect{4,6}` programs + links (closed by `detach`).
     forward_progs: Vec<OwnedFd>,
     forward_links: Vec<OwnedFd>,
@@ -481,7 +481,11 @@ impl LinuxSocketLb {
     /// R2 P1-4: reuses a compatible pinned `rk_sk_revnat` (so sockets
     /// rewritten by a previous instance keep their records), otherwise
     /// creates and pins a fresh one.
-    fn open_revnat(&mut self, spec: &MapSpec, pins: Option<&PinSet>) -> Result<OwnedFd, EbpfError> {
+    fn open_revnat(
+        &mut self,
+        spec: &MapSpec,
+        pins: Option<&PinSet>,
+    ) -> Result<sys::BpfMapFd, EbpfError> {
         let Some(pins) = pins else {
             return create_map(spec);
         };
@@ -491,9 +495,11 @@ impl LinuxSocketLb {
                 .and_then(|b| PinnedMapInfo::parse(&b))
                 .is_some_and(|info| info.matches(spec));
             if compatible {
-                self.reused_revnat = true;
-                self.pinned_revnat = true;
-                return Ok(fd);
+                if let Ok(map_fd) = sys::BpfMapFd::from_pinned_fd(fd) {
+                    self.reused_revnat = true;
+                    self.pinned_revnat = true;
+                    return Ok(map_fd);
+                }
             }
             pins.unpin(spec.name);
         }
@@ -659,15 +665,14 @@ impl LinuxSocketLb {
         self.reused_reverse_links
     }
 
-    fn map_fd(&self, map: MapKind) -> Result<std::os::fd::BorrowedFd<'_>, EbpfError> {
+    fn map(&self, map: MapKind) -> Result<&sys::BpfMapFd, EbpfError> {
         self.maps
             .get(map as usize)
-            .map(AsFd::as_fd)
             .ok_or_else(|| EbpfError::new(EbpfErrorKind::Encoding, 0, "map fd missing"))
     }
 }
 
-fn create_map(spec: &MapSpec) -> Result<OwnedFd, EbpfError> {
+fn create_map(spec: &MapSpec) -> Result<sys::BpfMapFd, EbpfError> {
     if spec.map_type == BPF_MAP_TYPE_SK_STORAGE {
         let btf_blob = build_sk_revnat_btf(spec.value_size);
         let btf_fd = sys::btf_load(&btf_blob).map_err(|e| {
@@ -795,18 +800,22 @@ fn map_err(map: MapKind, op: &str, e: &io::Error) -> EbpfError {
 impl BpfMapBackend for LinuxSocketLb {
     fn update(&mut self, map: MapKind, key: &[u8], value: &[u8]) -> Result<(), EbpfError> {
         check_len(map, key, Some(value.len()))?;
-        sys::map_update(self.map_fd(map)?, key, value)
+        self.map(map)?
+            .update(key, value)
             .map_err(|e| map_err(map, "BPF_MAP_UPDATE_ELEM", &e))
     }
 
     fn delete(&mut self, map: MapKind, key: &[u8]) -> Result<bool, EbpfError> {
         check_len(map, key, None)?;
-        sys::map_delete(self.map_fd(map)?, key).map_err(|e| map_err(map, "BPF_MAP_DELETE_ELEM", &e))
+        self.map(map)?
+            .delete(key)
+            .map_err(|e| map_err(map, "BPF_MAP_DELETE_ELEM", &e))
     }
 
     fn lookup(&self, map: MapKind, key: &[u8], value: &mut [u8]) -> Result<bool, EbpfError> {
         check_len(map, key, Some(value.len()))?;
-        sys::map_lookup(self.map_fd(map)?, key, value)
+        self.map(map)?
+            .lookup(key, value)
             .map_err(|e| map_err(map, "BPF_MAP_LOOKUP_ELEM", &e))
     }
 
@@ -814,18 +823,20 @@ impl BpfMapBackend for LinuxSocketLb {
         if map.spec().map_type == BPF_MAP_TYPE_SK_STORAGE {
             return Ok(Vec::new());
         }
-        let fd = self.map_fd(map)?;
+        let handle = self.map(map)?;
         let size = map.spec().key_size as usize;
         let cap = map.spec().max_entries as usize;
         let mut out: Vec<Vec<u8>> = Vec::new();
         let mut next = vec![0u8; size];
-        let mut more = sys::map_next_key(fd, None, &mut next)
+        let mut more = handle
+            .next_key(None, &mut next)
             .map_err(|e| map_err(map, "BPF_MAP_GET_NEXT_KEY", &e))?;
         // Bounded walk: a concurrently mutated LRU map can restart the
         // iteration, so never loop past `max_entries` keys.
         while more && out.len() < cap {
             out.push(next.clone());
-            more = sys::map_next_key(fd, out.last().map(Vec::as_slice), &mut next)
+            more = handle
+                .next_key(out.last().map(Vec::as_slice), &mut next)
                 .map_err(|e| map_err(map, "BPF_MAP_GET_NEXT_KEY", &e))?;
         }
         out.sort_unstable();

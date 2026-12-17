@@ -1043,7 +1043,14 @@ impl JunitXmlState {
             .get("time")
             .and_then(|t| t.trim().parse::<f64>().ok())
             .filter(|secs| secs.is_finite() && *secs >= 0.0)
-            .map_or(0, |secs| (secs * 1000.0).round() as u64);
+            .map_or(0, |secs| {
+                #[allow(
+                    clippy::cast_sign_loss,
+                    reason = "filtered finite and >= 0.0 immediately above"
+                )]
+                let ms = (secs * 1000.0).round() as u64;
+                ms
+            });
 
         let initial_outcome = match attrs.get("status").map(String::as_str) {
             Some("failed" | "error" | "panicked" | "timedout") => ObservedOutcome::Failed,
@@ -2996,11 +3003,11 @@ fn split_utc_components(unix_secs: u64) -> (i64, u32, u32, u32, u32, u32) {
     let mm = (secs_of_day % 3600) / 60;
     let ss = secs_of_day % 60;
 
-    let z = (unix_secs / 86_400) as i64 + 719_468;
+    let z = i64::try_from(unix_secs / 86_400).unwrap_or(i64::MAX - 719_468) + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
+    let doe = u64::try_from(z - era * 146_097).unwrap_or(0);
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let mut y = yoe as i64 + era * 400;
+    let mut y = i64::try_from(yoe).unwrap_or(0) + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32;

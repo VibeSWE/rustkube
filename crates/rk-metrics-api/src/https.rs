@@ -56,13 +56,31 @@ enum ResponseEncoding {
     Zstd,
 }
 
+/// Bearer token wrapper that overwrites its heap buffer with zeroes on drop.
+struct ZeroizingToken(String);
+
+impl ZeroizingToken {
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for ZeroizingToken {
+    fn drop(&mut self) {
+        let mut bytes = core::mem::take(&mut self.0).into_bytes();
+        bytes.fill(0);
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        core::hint::black_box(&bytes);
+    }
+}
+
 /// A remote kubelet's resource metrics over HTTPS / mTLS.
 pub struct KubeletHttpsSource {
     node: String,
     addr: SocketAddr,
     server_name: ServerName<'static>,
     connector: tokio_rustls::TlsConnector,
-    bearer: Option<String>,
+    bearer: Option<ZeroizingToken>,
     path: String,
     limits: ParseLimits,
     timeout: Duration,
@@ -107,7 +125,7 @@ impl KubeletHttpsSource {
     /// Sends `Authorization: Bearer <token>`.
     #[must_use]
     pub fn with_bearer_token(mut self, token: impl Into<String>) -> Self {
-        self.bearer = Some(token.into());
+        self.bearer = Some(ZeroizingToken(token.into()));
         self
     }
 
@@ -141,7 +159,7 @@ impl KubeletHttpsSource {
             .body(Empty::<Bytes>::new())
             .map_err(|e| scrape(format!("request: {e}")))?;
         if let Some(t) = &self.bearer {
-            let v = http::HeaderValue::from_str(&format!("Bearer {t}"))
+            let v = http::HeaderValue::from_str(&format!("Bearer {}", t.as_str()))
                 .map_err(|_e| scrape("invalid bearer token".to_owned()))?;
             req.headers_mut().insert(AUTHORIZATION, v);
         }
@@ -421,6 +439,7 @@ mod tests {
     #[test]
     fn decompress_roundtrip_and_zip_bomb_cap() {
         let payload = b"node_cpu_usage_seconds_total 42.5\n".repeat(128);
+        #[allow(clippy::disallowed_methods, reason = "test fixture")]
         let zstd_wire = Bytes::from(zstd::bulk::compress(&payload, 3).unwrap());
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         gz.write_all(&payload).unwrap();

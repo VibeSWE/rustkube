@@ -467,7 +467,7 @@ impl<S: KvStore> EtcdBackend<S> {
         ResponseHeader {
             cluster_id: self.config.cluster_id,
             member_id: self.config.member_id,
-            revision: revision as i64,
+            revision: revision.cast_signed(),
             raft_term: self.raft_term(),
         }
     }
@@ -492,9 +492,9 @@ impl<S: KvStore> EtcdBackend<S> {
             .lease_for_key_rev(&entry.key, entry.mod_rev.get());
         KeyValue {
             key: entry.key.clone(),
-            create_revision: entry.create_rev.get() as i64,
-            mod_revision: entry.mod_rev.get() as i64,
-            version: entry.version as i64,
+            create_revision: entry.create_rev.get().cast_signed(),
+            mod_revision: entry.mod_rev.get().cast_signed(),
+            version: entry.version.cast_signed(),
             value: if keys_only {
                 Bytes::new()
             } else {
@@ -589,7 +589,7 @@ impl<S: KvStore> EtcdBackend<S> {
             pinned_at.map_or_else(|| self.store.current_revision().get(), Revision::get);
         let compacted_rev = self.effective_compact_rev();
         let at = if req.revision > 0 {
-            let rev = req.revision as u64;
+            let rev = req.revision.cast_unsigned();
             if rev > current_rev {
                 return Err(error::future_rev());
             }
@@ -755,11 +755,13 @@ impl<S: KvStore> EtcdBackend<S> {
                     .await
                     .map_err(error::map_store_error)?;
                 if opts.count_only {
-                    let total = page
-                        .entries
-                        .iter()
-                        .filter(|e| range.matches(&e.key))
-                        .count() as i64;
+                    let total = i64::try_from(
+                        page.entries
+                            .iter()
+                            .filter(|e| range.matches(&e.key))
+                            .count(),
+                    )
+                    .unwrap_or(i64::MAX);
                     Ok((Vec::new(), total, page.rev.get()))
                 } else if opts.truncate_early && opts.limit < usize::MAX {
                     let mut total = 0i64;
@@ -782,7 +784,7 @@ impl<S: KvStore> EtcdBackend<S> {
                             v.push(self.entry_to_kv_opts(e, opts.materialize_keys_only));
                         }
                     }
-                    let total = v.len() as i64;
+                    let total = i64::try_from(v.len()).unwrap_or(i64::MAX);
                     Ok((v, total, page.rev.get()))
                 }
             }
@@ -1158,7 +1160,8 @@ impl<S: KvStore> EtcdBackend<S> {
             };
 
             let rev = resp.rev.get();
-            let deleted = resp.results.iter().filter(|r| r.mutated).count() as i64;
+            let deleted = i64::try_from(resp.results.iter().filter(|r| r.mutated).count())
+                .unwrap_or(i64::MAX);
             if resp.mutated {
                 self.leases.record_deletes(&keys, rev);
             }
@@ -1447,9 +1450,9 @@ impl<S: KvStore> EtcdBackend<S> {
             key: key_bytes.clone(),
             create_revision: existing
                 .as_ref()
-                .map_or(next_rev as i64, |e| e.create_rev.get() as i64),
-            mod_revision: next_rev as i64,
-            version: existing.as_ref().map_or(1, |e| e.version as i64 + 1),
+                .map_or(next_rev.cast_signed(), |e| e.create_rev.get().cast_signed()),
+            mod_revision: next_rev.cast_signed(),
+            version: existing.as_ref().map_or(1, |e| e.version.cast_signed() + 1),
             value: value.clone(),
             lease: lease_id,
         };
@@ -1685,7 +1688,7 @@ impl<S: KvStore> EtcdBackend<S> {
         if req.revision <= 0 {
             return Err(LocalWriteErr::Status(error::compacted()));
         }
-        let target = req.revision as u64;
+        let target = req.revision.cast_unsigned();
         let head = if self.cluster.is_some() {
             self.store
                 .read_index()
@@ -1769,9 +1772,9 @@ impl<S: KvStore> EtcdBackend<S> {
             req.id
         } else {
             let rev = self.store.current_revision().get().saturating_add(1);
-            let raw = (self.config.member_id << 32) ^ (now_unix_ms() as u64) ^ rev;
+            let raw = (self.config.member_id << 32) ^ now_unix_ms().cast_unsigned() ^ rev;
             let positive = (raw & (i64::MAX as u64)).max(1);
-            positive as i64
+            positive.cast_signed()
         };
         let expires_ms = now_unix_ms().saturating_add(ttl.saturating_mul(1000));
         let meta_key = Bytes::from(ha_lease_meta_key(id));
@@ -2194,7 +2197,7 @@ impl<S: KvStore> EtcdBackend<S> {
         let data_bytes: i64 = page
             .entries
             .iter()
-            .map(|e| (e.key.len() + e.value.len() + 64) as i64)
+            .map(|e| i64::try_from(e.key.len() + e.value.len() + 64).unwrap_or(i64::MAX))
             .sum();
         let db_size_in_use = data_bytes.max(4096);
         let db_size = db_size_in_use.max(16_384);
@@ -2274,7 +2277,7 @@ impl<S: KvStore> EtcdBackend<S> {
         let current_rev = self.store.current_revision().get();
         let floor = self.effective_compact_rev();
         let target = if req.revision > 0 {
-            let target = req.revision as u64;
+            let target = req.revision.cast_unsigned();
             if target > current_rev {
                 return Err(error::future_rev());
             }
@@ -2291,8 +2294,8 @@ impl<S: KvStore> EtcdBackend<S> {
         Ok(HashKvResponse {
             header: Some(self.header(header_rev)),
             hash,
-            compact_revision: base as i64,
-            hash_revision: target as i64,
+            compact_revision: base.cast_signed(),
+            hash_revision: target.cast_signed(),
         })
     }
 
@@ -2430,7 +2433,7 @@ fn merge_staged_overlay(
         }
     }
     out.extend(base);
-    let total = out.len() as i64;
+    let total = i64::try_from(out.len()).unwrap_or(i64::MAX);
     if opts.count_only {
         return (Vec::new(), total);
     }
@@ -2819,7 +2822,7 @@ mod tests {
                 }
             }
         }
-        let total = merged.len() as i64;
+        let total = i64::try_from(merged.len()).unwrap_or(i64::MAX);
         if opts.count_only {
             return (Vec::new(), total);
         }

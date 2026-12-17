@@ -91,6 +91,7 @@ pub mod ssa;
 pub mod subresource;
 pub(crate) use rk_apiserver_presentation::table;
 pub mod watch;
+pub(crate) mod watch_cache;
 pub mod webhook;
 pub(crate) mod yaml_wire;
 

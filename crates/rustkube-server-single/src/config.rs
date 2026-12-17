@@ -586,6 +586,15 @@ pub struct ServerConfig {
     /// `/metrics/cadvisor`, `/metrics/resource`, `/healthz`, and
     /// `/stats/summary`; all other paths return `404`.
     pub read_only_port: u16,
+    /// Loopback-only (`127.0.0.1`) HTTPS controller-manager `/metrics` port
+    /// (`--controller-manager-port`; `0` disables, upstream uses `10257`).
+    /// Serves the cluster-TLS authenticated/authorized `/metrics` endpoint with
+    /// storage controller histograms and scrape-time PV/AD snapshots.
+    pub controller_manager_port: u16,
+    /// Loopback-only (`127.0.0.1`) HTTPS scheduler `/metrics` port
+    /// (`--scheduler-port`; `0` disables, upstream uses `10259`). Serves the
+    /// cluster-TLS authenticated/authorized `/metrics` endpoint.
+    pub scheduler_port: u16,
     /// Extra PEM CA bundle (`--proxy-backend-ca`) that `https:` non-kubelet
     /// node-port backends reached through `nodes/proxy` may chain to, in
     /// addition to the cluster CA (always trusted). Those certificates are
@@ -615,6 +624,13 @@ pub struct ServerConfig {
     /// Upstream `kube-aggregator` dials it (metrics-server's stock manifest
     /// relies on that): set this to accept that risk.
     pub allow_insecure_apiservice_tls: bool,
+    /// Allow the built-in `metrics.k8s.io` kubelet scraper to dial loopback
+    /// `Node.status.addresses` (`127.0.0.0/8`, `::1`; default `false`).
+    /// Production always refuses non-global-unicast kubelet addresses to
+    /// prevent SSRF; co-hosted loopback test harnesses opt in here while
+    /// link-local, unspecified, multicast, broadcast, and IPv4-mapped IPv6
+    /// addresses remain refused.
+    pub allow_loopback_kubelet_metrics: bool,
     /// Periodic time-based MVCC history compaction policy
     /// (`--compaction-interval`, `--compaction-retention`). Defaults to `5m`
     /// interval and `5m` retention; setting `interval = 0` disables periodic
@@ -1154,10 +1170,13 @@ impl ServerConfig {
             kubelet_port: 0,
             healthz_port: 0,
             read_only_port: 0,
+            controller_manager_port: 0,
+            scheduler_port: 0,
             proxy_backend_ca: None,
             service_account_issuers: Vec::new(),
             service_account_jwks_uri: None,
             allow_insecure_apiservice_tls: false,
+            allow_loopback_kubelet_metrics: false,
             compaction: rk_apiserver::CompactionConfig::default(),
             history: crate::history::HistoryBudget::default(),
             event_ttl: DEFAULT_EVENT_TTL,

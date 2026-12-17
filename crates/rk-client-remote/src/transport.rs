@@ -624,6 +624,10 @@ impl RemoteClient {
             headers.insert(CONTENT_TYPE, HeaderValue::from_static(ct));
         }
         let body = if self.inner.request_zstd && body.len() >= REQUEST_ZSTD_MIN_BYTES {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "pre-existing outbound request body zstd compression pending reusable CCtx migration"
+            )]
             match zstd::bulk::compress(&body, 1) {
                 Ok(compressed) if compressed.len() < body.len() => {
                     headers.insert(CONTENT_ENCODING, HeaderValue::from_static("zstd"));

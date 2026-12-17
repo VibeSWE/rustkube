@@ -55,12 +55,17 @@
 //! * **Credentials** are issued from the cluster CA at start-up and live in
 //!   memory only: the endpoint's serving certificate (SANs: node name and node
 //!   IP) and the API server's unprivileged client certificate.
-//! * **Never insecure.** The kubelet client trusts exactly the cluster CA; a
-//!   kubelet presenting any other certificate (self-signed, another CA, wrong
-//!   SAN) fails the handshake and the request is a `502` before a byte of it is
-//!   sent ([`rk_apiserver::node_proxy::tls`]). `https:` pod / service / node
-//!   backends of `*/proxy` are verified the same way against the cluster CA plus
-//!   the optional `--proxy-backend-ca` bundle ([`backend_ca`]).
+//! * **Kubelet & backend TLS verification.** The kubelet client always verifies
+//!   kubelets against the cluster CA (chain, IP/DNS SAN, and node identity); a
+//!   kubelet presenting any other certificate fails the handshake (`502`)
+//!   before a byte of the request is sent ([`rk_apiserver::node_proxy::tls`]).
+//!   Non-kubelet `https:` node-port backends of `nodes/proxy` are verified the
+//!   same way against the cluster CA plus the optional `--proxy-backend-ca`
+//!   bundle ([`backend_ca`]). `https:` pod and service backends of
+//!   `pods|services/proxy` default to upstream `CreateProxyTransport`
+//!   ([`rk_apiserver::EndpointTls::Unverified`]: handshake signature verified,
+//!   no client certificate ever presented, non-global-unicast destinations
+//!   still refused) unless [`rk_apiserver::EndpointTls::Verified`] is configured.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -127,8 +132,10 @@ pub(crate) fn reserved_port(listener: Option<&TcpListener>) -> Option<u16> {
 
 /// The API server's kubelet client: verifies kubelets against the cluster CA
 /// and presents an unprivileged [`USER_APISERVER_KUBELET_CLIENT`] certificate
-/// (no `system:masters` group, authorized through RBAC). `https:` backends of
-/// `pods|services|nodes/proxy` are verified against [`backend_ca`].
+/// (no `system:masters` group, authorized through RBAC). Non-kubelet `https:`
+/// node-port backends (and pod/service backends when `EndpointTls::Verified` is
+/// configured) are verified against [`backend_ca`]; `https:` pod/service
+/// endpoints default to upstream `EndpointTls::Unverified` (no client cert).
 ///
 /// # Errors
 /// Certificate issuance, an unreadable / invalid `--proxy-backend-ca`, or TLS
@@ -163,11 +170,10 @@ pub(crate) fn build_node_proxy(
     Ok(Arc::new(proxy))
 }
 
-/// Trust anchors of `https:` proxy backends (pods, services, non-kubelet node
-/// ports): the cluster CA — which signs in-cluster serving certificates — plus
-/// every certificate of the optional PEM bundle at `extra`
-/// (`--proxy-backend-ca`). Backend certificates are always verified (chain and
-/// the dialed IP / DNS name), never skipped.
+/// Trust anchors of verified `https:` proxy backends (non-kubelet node ports,
+/// plus pod/service backends when `EndpointTls::Verified` is configured): the
+/// cluster CA — which signs in-cluster serving certificates — plus every
+/// certificate of the optional PEM bundle at `extra` (`--proxy-backend-ca`).
 ///
 /// # Errors
 /// `extra` unreadable, holding no certificate, or holding an invalid one.
@@ -303,7 +309,7 @@ impl KubeletEndpointSetup {
             .map(kubelet_healthz::serve_on)
             .transpose()?;
         let usage = usage_mode(config);
-        let (stats, cadvisor, summary) = build_node_metric_sources(
+        let (stats, cadvisor, summary, volume_metrics) = build_node_metric_sources(
             &config.node_name,
             &config.data_dir,
             &usage,
@@ -340,6 +346,7 @@ impl KubeletEndpointSetup {
             .with_stats(stats)
             .with_cadvisor(cadvisor)
             .with_summary(summary)
+            .with_volume_metrics(volume_metrics)
             .with_websockets_enabled(false);
         let server = match self.configz {
             Some(document) => server.with_configz(document),
@@ -386,19 +393,22 @@ impl core::fmt::Debug for NodeKubeletSources<'_> {
     }
 }
 
-/// Builds the shared `/metrics/resource`, `/metrics/cadvisor`, and
-/// `/stats/summary` sources for a node.
+type NodeMetricSources = (
+    Arc<dyn ResourceStatsSource>,
+    Arc<dyn CadvisorStatsSource>,
+    Arc<dyn SummarySource>,
+    Arc<dyn rk_kubelet_streaming::volume_metrics::VolumeMetricsSource>,
+);
+
+/// Builds the shared `/metrics/resource`, `/metrics/cadvisor`, `/stats/summary`,
+/// and kubelet volume metrics sources for a node.
 fn build_node_metric_sources(
     node_name: &str,
     data_dir: &std::path::Path,
     usage: &UsageMode,
     pods: &KubeletPodLookup,
     log_root: &std::path::Path,
-) -> (
-    Arc<dyn ResourceStatsSource>,
-    Arc<dyn CadvisorStatsSource>,
-    Arc<dyn SummarySource>,
-) {
+) -> NodeMetricSources {
     let stats: Arc<dyn ResourceStatsSource> = {
         let pods = pods.clone();
         Arc::new(KubeletResourceStats::new(
@@ -432,7 +442,9 @@ fn build_node_metric_sources(
             },
         ))
     };
-    (stats, cadvisor, summary)
+    let volume_metrics =
+        crate::kubelet_volume_metrics::node_volume_metrics_source(data_dir, pods.clone());
+    (stats, cadvisor, summary, volume_metrics)
 }
 
 /// The kubelet endpoint of a node, built identically for the embedded node of
@@ -462,7 +474,7 @@ pub fn node_kubelet_server(
         pods,
         log_root,
     } = sources;
-    let (stats, cadvisor, summary) =
+    let (stats, cadvisor, summary, volume_metrics) =
         build_node_metric_sources(node_name, data_dir, &usage, &pods, &log_root);
     let backend: Arc<dyn StreamingBackend> =
         Arc::new(NodeStreamingBackend::with_pods(runtime, pods, log_root));
@@ -471,6 +483,7 @@ pub fn node_kubelet_server(
         .with_stats(stats)
         .with_cadvisor(cadvisor)
         .with_summary(summary)
+        .with_volume_metrics(volume_metrics)
         .with_websockets_enabled(false))
 }
 

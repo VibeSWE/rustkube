@@ -998,6 +998,7 @@ impl<S: BlockStore> WalEngine<S> {
         let end = self.geo.segment_len;
         let mut start = BLOCK_U64;
         let mut step = BLOCK_U64;
+        // PERF-ALLOW(durable-write-in-loop): crash-consistency head-first zeroing protocol (block 1 must land durably before tail chunks; bounded by scratch `self.buf`).
         while start < end {
             let stop = start.saturating_add(step).min(end);
             let len = usize::try_from(stop - start).unwrap_or(0);

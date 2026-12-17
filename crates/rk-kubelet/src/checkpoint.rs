@@ -569,12 +569,14 @@ impl CheckpointDir {
         fs::fsync(dir).map_err(io)
     }
 
-    /// Atomically replaces checkpoint `name` with `body`.
+    /// Atomically replaces checkpoint `name` with `body` and durably `fsync`s
+    /// the parent directory (propagating any `fsync` error).
     ///
     /// # Errors
-    /// I/O failures (the previous content is then still in place).
+    /// I/O failures (the previous content is then still in place, or on
+    /// directory `fsync` failure the rename is not known durable).
     pub fn store(&self, name: &str, body: &[u8]) -> Result<()> {
-        self.store_inner(name, body, false)
+        self.store_inner(name, body, true)
     }
 
     /// [`Self::store`], and the directory `fsync` that makes the rename
@@ -587,6 +589,32 @@ impl CheckpointDir {
     /// may then already be in place, but is not known durable).
     pub fn store_synced(&self, name: &str, body: &[u8]) -> Result<()> {
         self.store_inner(name, body, true)
+    }
+
+    /// `true` when backed by a real directory descriptor on disk (`false` for
+    /// in-memory test doubles that perform no blocking syscalls).
+    #[must_use]
+    pub const fn is_disk_backed(&self) -> bool {
+        self.dir.is_some()
+    }
+
+    /// [`Self::store_synced`] offloaded onto Tokio's blocking thread pool so
+    /// async callers never run `fsync` on Tokio worker threads.
+    ///
+    /// # Errors
+    /// As [`Self::store_synced`], or if the blocking task panics.
+    pub async fn store_synced_async(
+        self: &std::sync::Arc<Self>,
+        name: &'static str,
+        body: Vec<u8>,
+    ) -> Result<()> {
+        if !self.is_disk_backed() {
+            return self.store_synced(name, &body);
+        }
+        let store = std::sync::Arc::clone(self);
+        tokio::task::spawn_blocking(move || store.store_synced(name, &body))
+            .await
+            .map_err(|e| err(ErrorKind::Volume, format!("checkpoint {name} task: {e}")))?
     }
 
     fn store_inner(&self, name: &str, body: &[u8], strict: bool) -> Result<()> {
@@ -634,11 +662,9 @@ impl CheckpointDir {
             .map_err(io)?;
         f.sync_all().map_err(io)?;
         fs::renameat(dir, tmp.as_str(), dir, name).map_err(|e| io(e.into()))?;
-        // Make the rename itself durable (best effort unless `strict`).
-        match fs::fsync(dir) {
-            Err(e) if strict => Err(io(e.into())),
-            _ => Ok(()),
-        }
+        // Make the rename itself durable and propagate directory `fsync` errors.
+        fs::fsync(dir).map_err(|e| io(e.into()))?;
+        Ok(())
     }
 }
 
@@ -758,5 +784,15 @@ mod tests {
         assert_eq!(c.load("a").unwrap(), None);
         c.store("a", b"1").unwrap();
         assert_eq!(c.load("a").unwrap().as_deref(), Some(&b"1"[..]));
+    }
+
+    #[test]
+    fn store_propagates_strict_dir_sync_failure() {
+        let c = CheckpointDir::in_memory();
+        c.fail_after_install("state", 0);
+        let err = c
+            .store("state", b"payload")
+            .expect_err("store() must enforce strict dir fsync error propagation");
+        assert!(err.to_string().contains("sync failure"), "{err}");
     }
 }

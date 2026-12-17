@@ -1344,11 +1344,13 @@ fn mtls_zstd_rejects_corrupt_truncated_oversized_and_zipbomb_streams_and_recover
     let mut bad_frame = framed(&hb(CLUSTER, 2, 1));
     let last = bad_frame.len() - 1;
     bad_frame[last] ^= 0xFF;
+    #[allow(clippy::disallowed_methods, reason = "test fixture")]
     let z_bad_crc = zstd::bulk::compress(&bad_frame, 1).unwrap();
     send_raw_zstd_payload(&z_bad_crc);
 
     // 3. Truncated zstd stream (first 10 bytes of a real compressed Append frame, then EOF).
     let valid_framed = framed(&k8s_append_frame(2, 1, 1, 0));
+    #[allow(clippy::disallowed_methods, reason = "test fixture")]
     let z_valid = zstd::bulk::compress(&valid_framed, 1).unwrap();
     assert!(z_valid.len() > 12);
     send_raw_zstd_payload(&z_valid[..10]);
@@ -1356,6 +1358,7 @@ fn mtls_zstd_rejects_corrupt_truncated_oversized_and_zipbomb_streams_and_recover
     // 4. Oversized frame length header (MAX_MESSAGE_BYTES + 1) inside a tiny zstd stream.
     let mut oversized_raw = ((MAX_MESSAGE_BYTES + 1) as u32).to_le_bytes().to_vec();
     oversized_raw.resize(4 + 128 * 1024, 0u8);
+    #[allow(clippy::disallowed_methods, reason = "test fixture")]
     let z_oversized = zstd::bulk::compress(&oversized_raw, 1).unwrap();
     send_raw_zstd_payload(&z_oversized);
 

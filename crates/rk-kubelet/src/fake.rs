@@ -4657,7 +4657,10 @@ impl ImageService for FakeImages {
         pull_secrets.last().map(|s| RegistryAuth {
             username: Self::credential_id(s),
             password: String::from_utf8_lossy(s).into_owned(),
-            ..RegistryAuth::default()
+            auth: String::new(),
+            server_address: String::new(),
+            identity_token: String::new(),
+            registry_token: String::new(),
         })
     }
 

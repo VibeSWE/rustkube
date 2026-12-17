@@ -161,8 +161,10 @@ mod tests {
         let auth = rk_kubelet::runtime::RegistryAuth {
             username: "robot".to_owned(),
             password: "hunter2-pw".to_owned(),
+            auth: String::new(),
+            server_address: String::new(),
+            identity_token: String::new(),
             registry_token: "rt.tok.en".to_owned(),
-            ..rk_kubelet::runtime::RegistryAuth::default()
         };
         let e = CriError::new(
             Code::Unauthenticated,

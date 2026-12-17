@@ -1380,7 +1380,6 @@ impl ApiserverMetrics {
     /// Observes one request with latency tracking. Call independently of
     /// `record_request` so an uninstrumented request never becomes SLI data.
     /// `excluded` is the measured APF queue wait plus admission webhook time.
-    #[inline]
     pub fn observe_request_sli(
         &self,
         labels: ApiRequestLabels<'_>,
@@ -2705,6 +2704,7 @@ pub struct MetricsRegistry {
     kubelet: OnceLock<Box<KubeletMetrics>>,
     proxy: OnceLock<Box<ProxyMetrics>>,
     rustkube: OnceLock<Box<RustKubeMetrics>>,
+    pub(crate) storage: OnceLock<Box<crate::storage::StorageMetrics>>,
 }
 
 impl MetricsRegistry {
@@ -2719,6 +2719,7 @@ impl MetricsRegistry {
             kubelet: OnceLock::new(),
             proxy: OnceLock::new(),
             rustkube: OnceLock::new(),
+            storage: OnceLock::new(),
         }
     }
 
@@ -2794,6 +2795,14 @@ impl MetricsRegistry {
             .get_or_init(|| Box::new(RustKubeMetrics::new()))
     }
 
+    /// Accesses (lazily initializing) the storage controller metrics group.
+    #[inline]
+    #[must_use]
+    pub fn storage(&self) -> &crate::storage::StorageMetrics {
+        self.storage
+            .get_or_init(|| Box::new(crate::storage::StorageMetrics::new()))
+    }
+
     /// Resets all resettable counters, histograms, and labeled gauge vectors
     /// across already-initialized subsystems without allocating or forcing lazy
     /// initialization of unused subsystems (upstream
@@ -2823,6 +2832,9 @@ impl MetricsRegistry {
         if let Some(r) = self.rustkube.get() {
             r.reset();
         }
+        if let Some(s) = self.storage.get() {
+            s.reset();
+        }
     }
 
     /// Returns total cardinality-capped registration drops across all active subsystems.
@@ -2843,6 +2855,9 @@ impl MetricsRegistry {
         }
         if let Some(k) = self.kubelet.get() {
             total += k.dropped_count();
+        }
+        if let Some(s) = self.storage.get() {
+            total += crate::storage::dropped_count(s);
         }
         total
     }
@@ -2870,6 +2885,9 @@ impl MetricsRegistry {
         if let Some(rk) = self.rustkube.get() {
             rk.encode(w)?;
         }
+        if let Some(s) = self.storage.get() {
+            s.encode(w)?;
+        }
         let dropped = self.total_cardinality_dropped();
         if dropped > 0 || self.rustkube.get().is_some() {
             w.write_header(
@@ -2896,6 +2914,10 @@ mod tests {
             let parsed: f64 = spec.le_labels[i]
                 .parse()
                 .expect("le label must parse as f64");
+            #[allow(
+                clippy::cast_sign_loss,
+                reason = "histogram le labels are positive finite seconds"
+            )]
             let expected_ns = (parsed * 1_000_000_000.0).round() as u64;
             assert_eq!(
                 spec.bounds[i], expected_ns,

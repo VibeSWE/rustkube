@@ -16,7 +16,7 @@ use crate::classifier::CompiledClassifier;
 use crate::error::{ApfError, RejectReason};
 use crate::fqsr::{ApfConfig, LevelAtomics, Permit, PriorityLevelStats, QueueSetPool};
 use crate::metrics::{ApfMetrics, ApfMetricsSnapshot};
-use crate::request::{Classification, RequestInfo, WorkEstimate};
+use crate::request::{Classification, RequestInfo, RequestInfoRef, WorkEstimate};
 
 /// Immutable compiled APF snapshot combining the [`CompiledClassifier`],
 /// persistent priority-level [`LevelAtomics`] handles, and snapshot generation
@@ -248,8 +248,14 @@ impl ApfController {
     /// Classifies `req` against the current snapshot without acquiring seats.
     #[must_use]
     pub fn classify(&self, req: &RequestInfo) -> Classification {
+        self.classify_ref(req.as_ref())
+    }
+
+    /// Zero-allocation borrowed counterpart of [`Self::classify`].
+    #[must_use]
+    pub fn classify_ref(&self, req: RequestInfoRef<'_>) -> Classification {
         self.store
-            .with_current(|snap| snap.classifier.classify(req))
+            .with_current(|snap| snap.classifier.classify_ref(req))
     }
 
     /// Returns computed `FlowSchemaStatus` (`Dangling` condition) for every
@@ -295,27 +301,44 @@ impl ApfController {
     /// Returns [`ApfError`] when rejected by concurrency limit, full queue, or
     /// wait timeout.
     pub async fn acquire(&self, req: &RequestInfo, work: WorkEstimate) -> Result<Permit, ApfError> {
+        self.acquire_ref(req.as_ref(), work).await
+    }
+
+    /// Borrowed counterpart of [`Self::acquire`]: classifies `req` synchronously
+    /// before awaiting seat acquisition so callers never clone identity strings
+    /// or hold borrowed request slices across `.await`.
+    ///
+    /// # Errors
+    /// Returns [`ApfError`] when rejected by concurrency limit, full queue, or
+    /// wait timeout.
+    pub fn acquire_ref<'a>(
+        &'a self,
+        req: RequestInfoRef<'_>,
+        work: WorkEstimate,
+    ) -> impl Future<Output = Result<Permit, ApfError>> + Send + use<'a> {
         // Classify and resolve the level handle under the snapshot read lock
-        // (released before the `.await` below) instead of cloning the
+        // (released before the async block below) instead of cloning the
         // `Arc<ApfSnapshot>`; every snapshot shares `self.pool`.
         let (classification, level) = self.store.with_current(|snap| {
-            let classification = snap.classifier.classify(req);
+            let classification = snap.classifier.classify_ref(req);
             let level = snap
                 .level_handles
                 .get(classification.uid_headers.priority_level_index)
                 .cloned();
             (classification, level)
         });
-        let Some(level) = level else {
-            self.metrics.record_rejected(RejectReason::ConcurrencyLimit);
-            return Err(ApfError::rejected(
-                RejectReason::ConcurrencyLimit,
-                self.config.default_retry_after_secs,
-                classification,
-                "priority level handle missing in snapshot",
-            ));
-        };
-        self.pool.acquire(level, classification, work).await
+        async move {
+            let Some(level) = level else {
+                self.metrics.record_rejected(RejectReason::ConcurrencyLimit);
+                return Err(ApfError::rejected(
+                    RejectReason::ConcurrencyLimit,
+                    self.config.default_retry_after_secs,
+                    classification,
+                    "priority level handle missing in snapshot",
+                ));
+            };
+            self.pool.acquire(level, classification, work).await
+        }
     }
 
     /// Clean HTTP integration helper mapping an incoming [`http::Request`] +

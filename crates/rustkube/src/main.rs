@@ -1,6 +1,8 @@
 //! `rustkube` multicall binary entry point; see [`rustkube::multicall`] and
 //! [`rustkube::run`].
 
+#![forbid(unsafe_code)]
+
 use std::process::ExitCode;
 
 #[cfg(feature = "mimalloc")]

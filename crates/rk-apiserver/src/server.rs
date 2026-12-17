@@ -64,7 +64,7 @@ use rk_wire::{EventType, Method, WireFormat};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -81,6 +81,10 @@ use crate::rest::{
 
 /// Maximum request body (`3 MiB`, upstream `MaxRequestBodyBytes`).
 pub const MAX_BODY_BYTES: usize = 3 * 1024 * 1024;
+/// Maximum simultaneous TCP connections accepted by [`ApiServer`] and the
+/// single-binary HTTPS listeners (matching the bounded-accept pattern of
+/// `rk-kubelet-streaming` and `rk-csi-node`).
+pub const MAX_CONNECTIONS: usize = 4096;
 /// Upstream's default `minRequestTimeout` (30 m). Built-in and custom
 /// resource watches with `timeoutSeconds` unset or `0` live a random
 /// `[30m, 60m)` derived from it (`rest::watch_timeout`); a stream
@@ -369,6 +373,7 @@ pub struct ApiServer<S: KvStore> {
     observer: Option<RequestObserver>,
     body_read_timeout: Duration,
     compaction: Option<CompactionConfig>,
+    max_connections: usize,
 }
 
 impl<S: KvStore> core::fmt::Debug for ApiServer<S> {
@@ -447,6 +452,7 @@ where
             observer: None,
             body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
             compaction: None,
+            max_connections: MAX_CONNECTIONS,
         }
     }
 
@@ -520,6 +526,14 @@ where
         self
     }
 
+    /// Maximum simultaneous TCP connections accepted (clamped to `>= 1`;
+    /// defaults to [`MAX_CONNECTIONS`]).
+    #[must_use]
+    pub const fn with_max_connections(mut self, max: usize) -> Self {
+        self.max_connections = max;
+        self
+    }
+
     /// Binds `addr` and serves. With the aggregation layer, the stored
     /// `APIService` routes are published before the listener accepts (a
     /// failure is retried before the first request is routed).
@@ -577,6 +591,7 @@ where
             shared,
             shutdown_rx,
             stop_tx,
+            self.max_connections.max(1),
         ));
         Ok(ServerHandle {
             addr,
@@ -593,10 +608,12 @@ async fn accept_loop<S>(
     shared: Arc<Shared<S>>,
     mut shutdown: oneshot::Receiver<()>,
     stop_tx: watch::Sender<Option<Instant>>,
+    max_connections: usize,
 ) where
     S: KvStore + 'static,
     S::Watch: 'static,
 {
+    let conn_permits = Arc::new(Semaphore::new(max_connections.max(1)));
     let mut conns: Vec<JoinHandle<()>> = Vec::new();
     loop {
         tokio::select! {
@@ -608,12 +625,20 @@ async fn accept_loop<S>(
                     tokio::time::sleep(Duration::from_millis(5)).await;
                     continue;
                 };
-                drop(stream.set_nodelay(true));
                 conns.retain(|h| !h.is_finished());
+                if conns.capacity() > 64 && conns.len() * 4 < conns.capacity() {
+                    conns.shrink_to(conns.len().max(16));
+                }
+                let Ok(permit) = Arc::clone(&conn_permits).try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
+                drop(stream.set_nodelay(true));
                 let shared = Arc::clone(&shared);
                 let acceptor = acceptor.clone();
-                // PERF-ALLOW(spawn-in-loop): one task per accepted connection
+                // PERF-ALLOW(spawn-in-loop): one task per accepted connection (bounded by conn_permits)
                 conns.push(tokio::spawn(async move {
+                    let _permit = permit;
                     match acceptor {
                         None => {
                             Box::pin(serve_conn(
@@ -884,29 +909,34 @@ fn decompress_request_body(
     let cap = u64::try_from(max_bytes)
         .unwrap_or(u64::MAX)
         .saturating_add(1);
-    let mut out = Vec::with_capacity(raw.len().min(max_bytes));
     match encoding {
-        ContentEncoding::Identity => return Ok(raw),
+        ContentEncoding::Identity => Ok(raw),
         ContentEncoding::Zstd => {
-            let mut dec = zstd::stream::read::Decoder::new(raw.as_ref())
-                .map_err(|e| ApiError::bad_request(format!("invalid zstd request body: {e}")))?;
-            dec.window_log_max(MAX_REQUEST_ZSTD_WINDOW_LOG)
-                .map_err(|e| ApiError::bad_request(format!("invalid zstd request body: {e}")))?;
-            dec.take(cap)
-                .read_to_end(&mut out)
-                .map_err(|e| ApiError::bad_request(format!("invalid zstd request body: {e}")))?;
+            let out = crate::httpcache::zstd_decompress_bounded(
+                raw.as_ref(),
+                max_bytes,
+                MAX_REQUEST_ZSTD_WINDOW_LOG,
+            )
+            .map_err(|e| match e {
+                crate::httpcache::ZstdDecompressError::TooLarge => too_large(),
+                crate::httpcache::ZstdDecompressError::Invalid(msg) => {
+                    ApiError::bad_request(format!("invalid zstd request body: {msg}"))
+                }
+            })?;
+            Ok(Bytes::from(out))
         }
         ContentEncoding::Gzip => {
+            let mut out = Vec::with_capacity(raw.len().min(max_bytes));
             let dec = flate2::read::MultiGzDecoder::new(raw.as_ref());
             dec.take(cap)
                 .read_to_end(&mut out)
                 .map_err(|e| ApiError::bad_request(format!("invalid gzip request body: {e}")))?;
+            if out.len() > max_bytes {
+                return Err(too_large());
+            }
+            Ok(Bytes::from(out))
         }
     }
-    if out.len() > max_bytes {
-        return Err(too_large());
-    }
-    Ok(Bytes::from(out))
 }
 
 async fn read_body(
@@ -1061,9 +1091,10 @@ struct RequestMeta<'a> {
     accept: &'a str,
 }
 
-/// Serve under the deadline measured at receipt. A bounded handler owns
-/// its request so a pending write can settle after the timeout response.
-/// The response only needs the URI, the Accept header and the HEAD flag.
+/// Serve under the deadline measured at receipt. Non-mutating bounded requests
+/// run pinned in place (no `Box::pin`, single URL parse threaded into APF and
+/// REST); mutating requests run via `serve_detached` so a pending write can
+/// settle after the timeout response.
 async fn serve_received<S>(
     shared: &Arc<Shared<S>>,
     peer: &Arc<ConnPeer>,
@@ -1071,32 +1102,28 @@ async fn serve_received<S>(
     body: Incoming,
     head: bool,
     received: crate::request_deadline::Received,
+    parsed: Result<(rk_wire::RequestInfo<'_>, Option<rk_wire::WireError>), rk_wire::WireError>,
 ) -> (Response<ResBody>, bool)
 where
     S: KvStore + 'static,
     S::Watch: 'static,
 {
     if !received.is_bounded() {
-        return handle_request(shared, peer, parts, body).await;
+        return handle_request_parsed(shared, peer, parts, body, parsed).await;
     }
-    let uri = parts.uri.clone();
-    let accept = header_list_cow(&parts.headers, &http::header::ACCEPT).into_owned();
-    let user_agent = header_from(&parts.headers, http::header::USER_AGENT).to_owned();
+    let meta = crate::request_deadline::TimeoutMeta::from_parts(&parts);
+    if !received.is_mutating() {
+        return received
+            .serve(
+                handle_request_parsed(shared, peer, parts, body, parsed),
+                |e| (build(meta.error_response(&e), head), false),
+            )
+            .await;
+    }
     let (shared, peer) = (Arc::clone(shared), Arc::clone(peer));
     let handler = async move { handle_request(&shared, &peer, parts, body).await };
     received
-        .serve_detached(handler, |e| {
-            let target = uri
-                .path_and_query()
-                .map_or("/", http::uri::PathAndQuery::as_str);
-            (
-                build(
-                    error_response_for_request(&accept, target, &user_agent, &e),
-                    head,
-                ),
-                false,
-            )
-        })
+        .serve_detached(handler, |e| (build(meta.error_response(&e), head), false))
         .await
 }
 
@@ -1143,11 +1170,20 @@ where
     let raw_method = parts.method.as_str();
     let method = Method::parse(raw_method);
     let head = method == Method::Head;
-    let target = parts
-        .uri
+    // Clone the `Bytes`-backed `Uri` (zero heap allocation) so `target` and
+    // `parsed_url` can borrow from it while `parts` moves into `serve_received`.
+    let uri = parts.uri.clone();
+    let target = uri
         .path_and_query()
         .map_or("/", http::uri::PathAndQuery::as_str);
-    let received = crate::Received::at(method, target);
+    let mut url_scratch = rk_wire::UrlScratch::new();
+    let parsed_url = rk_wire::parse_request_with_body_allow_dots_lenient(
+        method,
+        target,
+        false,
+        &mut url_scratch,
+    );
+    let received = crate::Received::from_parsed(parsed_url.as_ref());
     let is_head_verb = rk_wire::non_resource_verb(raw_method) == "head";
     let obs_capture = shared.observer.is_some().then(|| {
         let accept = header_list_cow(&parts.headers, &http::header::ACCEPT);
@@ -1187,7 +1223,7 @@ where
     });
     let ((mut resp, dry_run), authn_warnings) = match received {
         Ok(start) => {
-            let served = serve_received(&shared, &peer, parts, body, head, start);
+            let served = serve_received(&shared, &peer, parts, body, head, start, parsed_url);
             crate::webhook::scope_request_warnings(served).await
         }
         Err(e) => {
@@ -1267,14 +1303,40 @@ pub fn extract_authorization_header(headers: &http::HeaderMap) -> Option<String>
     extract_authorization_header_borrowed(headers).map(str::to_owned)
 }
 
-// One linear request flow (authn → impersonation → proxies → APF → body →
-// pipeline); splitting it would only thread its locals through helpers.
-#[allow(clippy::too_many_lines)]
 async fn handle_request<S>(
     shared: &Arc<Shared<S>>,
     peer: &ConnPeer,
     parts: http::request::Parts,
     body: Incoming,
+) -> (Response<ResBody>, bool)
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    let method = Method::parse(parts.method.as_str());
+    let uri = parts.uri.clone();
+    let target = uri
+        .path_and_query()
+        .map_or("/", http::uri::PathAndQuery::as_str);
+    let mut url_scratch = rk_wire::UrlScratch::new();
+    let parsed = rk_wire::parse_request_with_body_allow_dots_lenient(
+        method,
+        target,
+        false,
+        &mut url_scratch,
+    );
+    handle_request_parsed(shared, peer, parts, body, parsed).await
+}
+
+// One linear request flow (authn → impersonation → proxies → APF → body →
+// pipeline); splitting it would only thread its locals through helpers.
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+async fn handle_request_parsed<S>(
+    shared: &Arc<Shared<S>>,
+    peer: &ConnPeer,
+    parts: http::request::Parts,
+    body: Incoming,
+    parsed: Result<(rk_wire::RequestInfo<'_>, Option<rk_wire::WireError>), rk_wire::WireError>,
 ) -> (Response<ResBody>, bool)
 where
     S: KvStore + 'static,
@@ -1404,8 +1466,14 @@ where
             return (resp, false);
         }
     }
-    let apf_req = crate::rest::apf_request_info(raw_method, method, target, &parts.uri, &identity);
-    let permit = match shared.apf.acquire(&apf_req, WorkEstimate::single()).await {
+    let apf_fut = crate::rest::with_apf_request_info_parsed(
+        raw_method,
+        target,
+        parsed.as_ref(),
+        &identity,
+        |apf_req| shared.apf.acquire_ref(apf_req, WorkEstimate::single()),
+    );
+    let permit = match apf_fut.await {
         Ok(p) => p,
         Err(err) => return (apf_rejected_response(&err, head), false),
     };
@@ -1435,11 +1503,22 @@ where
         if_none_match: if_none_match.as_ref(),
         accept_encoding: accept_encoding.as_ref(),
     };
-    let resp = match shared
-        .pipeline
-        .handle_with_method_shared(raw_method, &rest)
-        .await
-    {
+    let reply = if method == Method::Delete && !body.is_empty() {
+        shared
+            .pipeline
+            .handle_with_method_shared(raw_method, &rest)
+            .await
+    } else {
+        let parsed_ref = match parsed {
+            Ok((ref info, query_err)) => Ok((info, query_err)),
+            Err(ref e) => Err(e),
+        };
+        shared
+            .pipeline
+            .handle_parsed_with_method_shared(raw_method, &rest, parsed_ref)
+            .await
+    };
+    let resp = match reply {
         RestReply::Response(r) => {
             let mut resp = build(r, head);
             permit.write_http_headers(resp.headers_mut());
@@ -2222,5 +2301,69 @@ mod bookmark_schedule_tests {
             };
             assert_eq!(decoded, raw_expected);
         }
+    }
+
+    #[tokio::test]
+    async fn accept_loop_enforces_max_connections_cap() {
+        use super::{ApiPipeline, ApiServer, Arc, Duration};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpStream;
+
+        let pipe = Arc::new(ApiPipeline::new(rk_mvcc_cacher::MvccCacher::new()));
+        let srv = ApiServer::new(pipe)
+            .with_max_connections(2)
+            .bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let addr = srv.local_addr();
+
+        // Hold both permits with two live TCP connections.
+        let mut c1 = TcpStream::connect(addr).await.unwrap();
+        let mut c2 = TcpStream::connect(addr).await.unwrap();
+        // Send partial HTTP request headers so both connections are accepted and active.
+        c1.write_all(b"GET /livez HTTP/1.1\r\nHost: localhost\r\n")
+            .await
+            .unwrap();
+        c2.write_all(b"GET /livez HTTP/1.1\r\nHost: localhost\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Third connection exceeds max_connections=2 and must be closed immediately.
+        let mut c3 = TcpStream::connect(addr).await.unwrap();
+        drop(
+            c3.write_all(b"GET /livez HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await,
+        );
+        let mut buf = [0u8; 64];
+        let n = tokio::time::timeout(Duration::from_secs(2), c3.read(&mut buf))
+            .await
+            .expect("capped connection must close promptly");
+        match n {
+            Ok(0) | Err(_) => {}
+            Ok(k) => panic!(
+                "expected capped 3rd connection to be rejected, got {:?}",
+                String::from_utf8_lossy(&buf[..k])
+            ),
+        }
+
+        // Dropping one held connection releases its permit; a new request succeeds.
+        drop(c1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let mut c4 = TcpStream::connect(addr).await.unwrap();
+        c4.write_all(b"GET /livez HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), c4.read_to_end(&mut resp))
+            .await
+            .expect("permitted request must complete")
+            .unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.starts_with("HTTP/1.1 200"), "unexpected reply: {text}");
+
+        drop(c2);
+        srv.shutdown().await;
     }
 }

@@ -69,7 +69,53 @@ pub struct RequestInfo {
     pub path: String,
 }
 
+/// Borrowed counterpart of [`RequestInfo`] for zero-allocation APF
+/// classification and seat acquisition on the HTTP hot path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequestInfoRef<'a> {
+    /// Authenticated username.
+    pub user: &'a str,
+    /// Authenticated group memberships.
+    pub groups: &'a [String],
+    /// Kubernetes verb (`get`, `list`, `watch`, `create`, `update`, `patch`,
+    /// `delete`, `deletecollection`, or lowercase HTTP method for non-resource URLs).
+    pub verb: &'a str,
+    /// API group (`""` for core `v1`, `"apps"`, `"coordination.k8s.io"`, etc.).
+    pub api_group: &'a str,
+    /// Plural resource name (`"pods"`, `"leases"`, `"nodes"`, etc.).
+    pub resource: &'a str,
+    /// Optional subresource (`"status"`, `"log"`, `"scale"`, etc.), empty if none.
+    pub subresource: &'a str,
+    /// Request namespace, empty for cluster-scoped or non-resource requests.
+    pub namespace: &'a str,
+    /// Optional object name, empty for collection/create/non-resource requests.
+    pub name: &'a str,
+    /// `true` for Kubernetes API resource requests (`/api/...`, `/apis/...`),
+    /// `false` for non-resource URL requests (`/healthz`, `/readyz`, `/metrics`, etc.).
+    pub is_resource_request: bool,
+    /// Raw URL path (e.g. `"/healthz"`, `"/api/v1/namespaces/default/pods"`).
+    pub path: &'a str,
+}
+
 impl RequestInfo {
+    /// Borrows this owned [`RequestInfo`] as a [`RequestInfoRef`].
+    #[inline]
+    #[must_use]
+    pub fn as_ref(&self) -> RequestInfoRef<'_> {
+        RequestInfoRef {
+            user: &self.user,
+            groups: &self.groups,
+            verb: &self.verb,
+            api_group: &self.api_group,
+            resource: &self.resource,
+            subresource: &self.subresource,
+            namespace: &self.namespace,
+            name: &self.name,
+            is_resource_request: self.is_resource_request,
+            path: &self.path,
+        }
+    }
+
     /// Creates a resource request (`is_resource_request = true`).
     #[must_use]
     pub fn resource(

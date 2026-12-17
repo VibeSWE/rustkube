@@ -7394,7 +7394,7 @@ mod tests {
             let mgr = agent_volume_manager(&cfg, &kubelet_root, &client)
                 .unwrap_or_else(|e| unreachable!("{tag}: nothing recorded blocks it: {e}"));
             let reg_dir = rustkube_server_single::csi::plugins_registry_dir(&kubelet_root);
-            let drv_dir = tmp.path().join(format!("drv-{key}"));
+            let drv_dir = kubelet_root.join("plugins").join(format!("drv-{key}"));
             async move {
                 std::fs::create_dir_all(&reg_dir).expect("registry dir");
                 std::fs::create_dir_all(&drv_dir).expect("driver dir");

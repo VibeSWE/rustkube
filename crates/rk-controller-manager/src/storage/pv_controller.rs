@@ -37,7 +37,7 @@
 //!   quorum `GET` first.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use rk_api_core::{PersistentVolume, PersistentVolumeClaim};
@@ -45,7 +45,7 @@ use rk_api_storage::StorageClass;
 use rk_client_api::{GetOptions, NamespaceScope, RkClient, UpdateOptions};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
-    WriteSink,
+    RuntimeInstant, WriteSink,
 };
 use rk_informer::{IndexDef, InformerEvent, Lister, ObjectKey, SharedIndexInformer};
 use rk_volume_binding::{
@@ -205,6 +205,9 @@ pub struct PersistentVolumeController<C, S> {
     pvs: Lister<PvObj>,
     pvcs: Lister<PvcObj>,
     classes: Lister<ClassObj>,
+    /// claim key (`namespace/name`) -> (provisioner, start instant) for
+    /// `volume_operation_total_seconds{operation_name="provision"}`.
+    provisioning_started: Mutex<HashMap<String, (String, RuntimeInstant)>>,
 }
 
 impl<C, S> core::fmt::Debug for PersistentVolumeController<C, S> {
@@ -340,6 +343,37 @@ where
             pvs: pvs.lister(),
             pvcs: pvcs.lister(),
             classes: classes.lister(),
+            provisioning_started: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn claim_metric_key(pvc: &PersistentVolumeClaim) -> String {
+        format!("{}/{}", pvc.metadata.namespace, pvc.metadata.name)
+    }
+
+    fn record_provision_start(&self, pvc: &PersistentVolumeClaim, provisioner: &str) {
+        let key = Self::claim_metric_key(pvc);
+        self.provisioning_started
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(key)
+            .or_insert_with(|| (provisioner.to_owned(), self.ctx.clock.now_monotonic()));
+    }
+
+    fn record_provision_complete(&self, pvc: &PersistentVolumeClaim) {
+        let key = Self::claim_metric_key(pvc);
+        let started = self
+            .provisioning_started
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&key);
+        if let Some((provisioner, start)) = started {
+            let duration = self
+                .ctx
+                .clock
+                .now_monotonic()
+                .saturating_duration_since(start);
+            super::observe_volume_operation(&provisioner, "provision", duration);
         }
     }
 
@@ -628,6 +662,7 @@ where
             return Ok(ReconcileAction::RequeueAfter(PENDING_CLAIM_RESYNC));
         };
         // `provisionClaim` → external provisioner hand-off.
+        self.record_provision_start(pvc, provisioner);
         let current = annotation(&pvc.metadata, ANN_STORAGE_PROVISIONER);
         let pvc = if current == Some(provisioner)
             && annotation(&pvc.metadata, ANN_BETA_STORAGE_PROVISIONER) == Some(provisioner)
@@ -653,6 +688,10 @@ where
         &self,
         pvc: &PersistentVolumeClaim,
     ) -> Result<ReconcileAction, ControllerError> {
+        // A claim already bound when this controller first sees it (for
+        // example one completed by a provisioner or a previous process) still
+        // closes its provisioning timer.
+        self.record_provision_complete(pvc);
         if pvc.spec.volume_name.is_empty() {
             self.set_claim_phase(pvc, CLAIM_LOST).await?;
             return Ok(ReconcileAction::Done);
@@ -755,6 +794,7 @@ where
                 .0;
         }
         self.set_claim_bound(&new_pvc, &new_pv).await?;
+        self.record_provision_complete(pvc);
         Ok(BindOutcome::Bound)
     }
 

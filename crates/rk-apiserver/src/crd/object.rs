@@ -205,8 +205,6 @@ fn coerce_embedded_metadata(
             if node.is_embedded_resource() && !path.is_empty() {
                 if let Some(meta_val) = map.get_mut("metadata") {
                     if meta_val.is_object() {
-                        let bytes = serde_json::to_vec(meta_val)
-                            .map_err(|e| internal("failed to encode embedded metadata", e))?;
                         // Use Warn when Ignore is requested so we detect if unknown
                         // fields were stripped and re-encode the coerced ObjectMeta
                         // without emitting client warnings.
@@ -217,32 +215,40 @@ fn coerce_embedded_metadata(
                             }
                         };
                         let mut w = Vec::new();
-                        let prefix_unknown = format!("unknown field \"{path}.metadata.");
-                        let prefix_dup = format!("duplicate field \"{path}.metadata.");
-                        let meta: ObjectMeta = rk_wire::decode_json(
-                            &bytes,
-                            &DecodeOptions::with_validation(decode_fv),
-                            &mut w,
-                        )
-                        .map_err(|e| {
-                            let msg = e
-                                .to_string()
-                                .replace("unknown field \"", &prefix_unknown)
-                                .replace("duplicate field \"", &prefix_dup);
-                            ApiError::bad_request(msg)
+                        let meta: ObjectMeta = crate::rest::with_stage_buf(|buf| {
+                            serde_json::to_writer(&mut *buf, meta_val)
+                                .map_err(|e| internal("failed to encode embedded metadata", e))?;
+                            rk_wire::decode_json(
+                                buf,
+                                &DecodeOptions::with_validation(decode_fv),
+                                &mut w,
+                            )
+                            .map_err(|e| {
+                                let prefix_unknown = format!("unknown field \"{path}.metadata.");
+                                let prefix_dup = format!("duplicate field \"{path}.metadata.");
+                                let msg = e
+                                    .to_string()
+                                    .replace("unknown field \"", &prefix_unknown)
+                                    .replace("duplicate field \"", &prefix_dup);
+                                ApiError::bad_request(msg)
+                            })
                         })?;
                         if !w.is_empty() {
                             if fv == FieldValidation::Warn {
+                                let prefix_unknown = format!("unknown field \"{path}.metadata.");
+                                let prefix_dup = format!("duplicate field \"{path}.metadata.");
                                 warnings.extend(w.into_iter().map(|s| {
                                     s.replace("unknown field \"", &prefix_unknown)
                                         .replace("duplicate field \"", &prefix_dup)
                                 }));
                             }
-                            let mut out = Vec::with_capacity(256);
-                            rk_wire::encode_json(&meta, &mut out)
-                                .map_err(|e| internal("failed to encode embedded metadata", e))?;
-                            *meta_val = serde_json::from_slice(&out)
-                                .map_err(|e| internal("failed to encode embedded metadata", e))?;
+                            *meta_val = crate::rest::with_stage_buf(|out| {
+                                rk_wire::encode_json(&meta, out).map_err(|e| {
+                                    internal("failed to encode embedded metadata", e)
+                                })?;
+                                serde_json::from_slice(out)
+                                    .map_err(|e| internal("failed to encode embedded metadata", e))
+                            })?;
                         }
                     }
                 }

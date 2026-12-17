@@ -544,41 +544,57 @@ impl<T, const K: usize> LabeledTable<T, K> {
         values: &[&str; K],
         make_entry: impl FnOnce() -> ([Cow<'static, str>; K], T),
     ) -> Option<SeriesId> {
-        let _guard = self
-            .reg_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Under the lock every registered series is reachable from its bucket.
-        if let Some((id, _)) = self.lookup(values) {
-            return Some(id);
-        }
-        let cur_n = self.len.load(Ordering::Acquire);
-        if cur_n >= self.capacity {
-            self.note_drop();
-            return None;
-        }
-        let ix = self.index.get_or_init(|| Index::new(self.capacity));
-        let chunk = ix
-            .chunks
-            .get(cur_n / CHUNK)?
-            .get_or_init(|| Box::new(core::array::from_fn(|_| OnceLock::new())));
-        let slot = chunk.get(cur_n % CHUNK)?;
         let hash = labels_hash(values);
-        let bucket = ix.bucket(hash)?;
-        let (values, metric) = make_entry();
-        let entry = Box::new(LabeledEntry {
-            values,
+        let ix = self.index.get_or_init(|| Index::new(self.capacity));
+        let (owned_values, metric) = make_entry();
+        let mut entry = Box::new(LabeledEntry {
+            values: owned_values,
             metric,
             hash,
-            next: bucket.load(Ordering::Relaxed),
+            next: 0,
         });
-        // Slots are filled once, in order, under the lock.
-        let Ok(()) = slot.set(entry) else {
-            return None;
-        };
-        bucket.store(cur_n + 1, Ordering::Release);
-        self.len.store(cur_n + 1, Ordering::Release);
-        Some(SeriesId(cur_n))
+        // Ensure the target chunk is allocated OUTSIDE `reg_lock` (`perf-lint`: alloc-under-lock).
+        let mut prepared_chunk = self.len.load(Ordering::Acquire) / CHUNK;
+        if let Some(chunk_cell) = ix.chunks.get(prepared_chunk) {
+            let _ = chunk_cell.get_or_init(|| Box::new(core::array::from_fn(|_| OnceLock::new())));
+        }
+        loop {
+            let guard = self
+                .reg_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Under the lock every registered series is reachable from its bucket.
+            if let Some((id, _)) = self.lookup(values) {
+                return Some(id);
+            }
+            let cur_n = self.len.load(Ordering::Acquire);
+            if cur_n >= self.capacity {
+                self.note_drop();
+                return None;
+            }
+            let chunk_idx = cur_n / CHUNK;
+            let chunk_cell = ix.chunks.get(chunk_idx)?;
+            let Some(chunk) = chunk_cell.get() else {
+                drop(guard);
+                prepared_chunk = chunk_idx;
+                let _ = ix
+                    .chunks
+                    .get(prepared_chunk)?
+                    // PERF-ALLOW(hot-loop-alloc): cold-path one-time chunk initialization outside reg_lock at CHUNK boundary
+                    .get_or_init(|| Box::new(core::array::from_fn(|_| OnceLock::new())));
+                continue;
+            };
+            let slot = chunk.get(cur_n % CHUNK)?;
+            let bucket = ix.bucket(hash)?;
+            entry.next = bucket.load(Ordering::Relaxed);
+            // Slots are filled once, in order, under the lock.
+            let Ok(()) = slot.set(entry) else {
+                return None;
+            };
+            bucket.store(cur_n + 1, Ordering::Release);
+            self.len.store(cur_n + 1, Ordering::Release);
+            return Some(SeriesId(cur_n));
+        }
     }
 }
 

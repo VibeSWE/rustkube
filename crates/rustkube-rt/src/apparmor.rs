@@ -302,11 +302,25 @@ pub fn load_default_profile_with(
     parse(&generate(&load_data(name, Path::new(APPARMOR_D)))).map_err(wrap)
 }
 
+/// Upper bound on `apparmor_parser -Kr` execution so a hung parser cannot pin
+/// runtime workers indefinitely.
+const PARSER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// `apparmor_parser -Kr` with `text` on stdin; containerd's `parser
 /// error(%q)` on failure.
 fn run_parser(parser: &Path, text: &str) -> Result<(), String> {
-    use std::io::Write as _;
+    run_parser_with_timeout(parser, text, PARSER_TIMEOUT)
+}
+
+fn run_parser_with_timeout(
+    parser: &Path,
+    text: &str,
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    use std::io::{Read as _, Write as _};
     use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
     let mut child = Command::new(parser)
         .arg("-Kr")
         .stdin(Stdio::piped())
@@ -314,16 +328,107 @@ fn run_parser(parser: &Path, text: &str) -> Result<(), String> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("run {}: {e}", parser.display()))?;
-    let wrote = child.stdin.take().map(|mut i| i.write_all(text.as_bytes()));
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("wait {}: {e}", parser.display()))?;
-    let mut msg = String::from_utf8_lossy(&out.stdout).into_owned();
-    msg.push_str(&String::from_utf8_lossy(&out.stderr));
-    if out.status.success() && !matches!(wrote, Some(Err(_))) {
+
+    let stdin_pipe = child.stdin.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let payload = text.as_bytes().to_vec();
+
+    let stdin_writer = match std::thread::Builder::new()
+        .name("apparmor-stdin".to_owned())
+        .stack_size(256 * 1024)
+        .spawn(move || stdin_pipe.map(|mut i| i.write_all(&payload)))
+    {
+        Ok(h) => h,
+        Err(e) => {
+            drop(child.kill());
+            drop(child.wait());
+            return Err(format!("spawn stdin writer for {}: {e}", parser.display()));
+        }
+    };
+    let stdout_reader = match std::thread::Builder::new()
+        .name("apparmor-stdout".to_owned())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut r) = stdout_pipe {
+                drop(r.read_to_end(&mut buf));
+            }
+            buf
+        }) {
+        Ok(h) => h,
+        Err(e) => {
+            drop(child.kill());
+            drop(child.wait());
+            drop(stdin_writer.join());
+            return Err(format!("spawn stdout reader for {}: {e}", parser.display()));
+        }
+    };
+    let stderr_reader = match std::thread::Builder::new()
+        .name("apparmor-stderr".to_owned())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut r) = stderr_pipe {
+                drop(r.read_to_end(&mut buf));
+            }
+            buf
+        }) {
+        Ok(h) => h,
+        Err(e) => {
+            drop(child.kill());
+            drop(child.wait());
+            drop(stdin_writer.join());
+            drop(stdout_reader.join());
+            return Err(format!("spawn stderr reader for {}: {e}", parser.display()));
+        }
+    };
+
+    let deadline = Instant::now() + timeout;
+    let mut poll_delay = Duration::from_millis(1);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    drop(child.kill());
+                    drop(child.wait());
+                    // Do not block on pipe helper joins: a grandchild may still hold
+                    // inherited stdio descriptors open past the timeout.
+                    drop(stdin_writer);
+                    drop(stdout_reader);
+                    drop(stderr_reader);
+                    return Err(format!(
+                        "parser timeout after {}ms running {}",
+                        timeout.as_millis(),
+                        parser.display()
+                    ));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(poll_delay.min(remaining));
+                poll_delay = (poll_delay * 2).min(Duration::from_millis(25));
+            }
+            Err(e) => {
+                drop(child.kill());
+                drop(child.wait());
+                drop(stdin_writer.join());
+                drop(stdout_reader.join());
+                drop(stderr_reader.join());
+                return Err(format!("wait {}: {e}", parser.display()));
+            }
+        }
+    };
+
+    let wrote = stdin_writer.join().ok().flatten();
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    let mut msg = String::from_utf8_lossy(&stdout).into_owned();
+    msg.push_str(&String::from_utf8_lossy(&stderr));
+    if status.success() && !matches!(wrote, Some(Err(_))) {
         return Ok(());
     }
-    Err(format!("parser error({:?}): {}", msg.trim(), out.status))
+    Err(format!("parser error({:?}): {status}", msg.trim()))
 }
 
 /// `true` when `list` (the [`PROFILES_LIST`] text) names a loaded profile
@@ -672,5 +777,34 @@ mod tests {
         for bad in ["", " p", "a\nb"] {
             assert!(onexec_command(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_parser_with_timeout_kills_hung_parser() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir =
+            std::env::temp_dir().join(format!("rk-rt-apparmor-timeout-{}", std::process::id()));
+        drop(std::fs::create_dir_all(&dir));
+        let script = dir.join("hung-parser.sh");
+        std::fs::write(&script, "#!/bin/sh\nsleep 10\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let start = std::time::Instant::now();
+        let err = run_parser_with_timeout(
+            &script,
+            "profile test {}\n",
+            std::time::Duration::from_millis(100),
+        )
+        .expect_err("hung apparmor_parser must time out");
+        drop(std::fs::remove_dir_all(&dir));
+
+        assert!(err.contains("parser timeout"), "{err}");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(3),
+            "timeout must kill hung parser promptly, took {:?}",
+            start.elapsed()
+        );
     }
 }

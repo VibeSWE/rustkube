@@ -57,6 +57,7 @@ mod plugins;
 mod switch;
 pub use options::{
     DeviceRunOptions, MAX_DEVICES_PER_CONTAINER, PluginMount, with_plugin_env, with_plugin_mounts,
+    with_plugin_mounts_async,
 };
 pub use switch::{DevicePluginHost, PluginSwitch, SwitchChange};
 
@@ -220,21 +221,20 @@ impl State {
 
     // Resource names cannot contain tabs or newlines. Keep ownership
     // separate from allocations so one corrupt file cannot erase both.
-    fn save_names(&mut self, store: &CheckpointDir) -> Result<()> {
-        if self.names_dirty {
-            let mut data = String::from("v1\n");
-            for (tag, names) in [('R', &self.registered), ('Q', &self.uncertain)] {
-                for name in names {
-                    data.push(tag);
-                    data.push('\t');
-                    data.push_str(name);
-                    data.push('\n');
-                }
-            }
-            store.store_synced(RESOURCE_FILE, data.as_bytes())?;
-            self.names_dirty = false;
+    fn encode_names(&self) -> Option<String> {
+        if !self.names_dirty {
+            return None;
         }
-        Ok(())
+        let mut data = String::from("v1\n");
+        for (tag, names) in [('R', &self.registered), ('Q', &self.uncertain)] {
+            for name in names {
+                data.push(tag);
+                data.push('\t');
+                data.push_str(name);
+                data.push('\n');
+            }
+        }
+        Some(data)
     }
 
     fn in_use(&self, resource: &str) -> BTreeSet<String> {
@@ -305,7 +305,9 @@ fn load_names(store: &CheckpointDir) -> Option<(BTreeSet<String>, BTreeSet<Strin
 pub struct DeviceManager {
     plugins: Arc<dyn DevicePlugins>,
     store: Arc<CheckpointDir>,
-    state: Mutex<State>,
+    /// Serialises checkpoint writers so `state` is never held across blocking `fsync`.
+    io_lock: Arc<Mutex<()>>,
+    state: Arc<Mutex<State>>,
     /// Serialises admissions (upstream `ManagerImpl.mutex` around `Allocate`).
     admit: tokio::sync::Mutex<()>,
     load_error: Option<String>,
@@ -362,10 +364,39 @@ impl DeviceManager {
         Self {
             plugins,
             store,
-            state: Mutex::new(st),
+            io_lock: Arc::new(Mutex::new(())),
+            state: Arc::new(Mutex::new(st)),
             admit: tokio::sync::Mutex::new(()),
             load_error,
         }
+    }
+
+    fn save_names_unlocked(store: &CheckpointDir, state: &Mutex<State>) -> Result<()> {
+        let data = state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .encode_names();
+        if let Some(data) = data {
+            store.store_synced(RESOURCE_FILE, data.as_bytes())?;
+            state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .names_dirty = false;
+        }
+        Ok(())
+    }
+
+    fn persist_unlocked(store: &CheckpointDir, state: &Mutex<State>) -> Result<()> {
+        Self::save_names_unlocked(store, state)?;
+        let encoded = {
+            let st = state.lock().unwrap_or_else(PoisonError::into_inner);
+            encode(&st.pods, &st.registered)
+        };
+        store.store_synced(CHECKPOINT_FILE, encoded.as_bytes())?;
+        let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.removal_pending = false;
+        st.unpublished.clear();
+        Ok(())
     }
 
     /// Called on the adopted Node before the pod informer can start workers.
@@ -373,41 +404,44 @@ impl DeviceManager {
     /// it across restarts until the plugin registers or an administrator
     /// identifies it. Never override a durable device name this way.
     pub(crate) fn adopt_node_resources(&self, node: &v1::Node) {
-        let mut st = self.lock();
-        if st.migrate_names {
-            for (name, value) in node
-                .status
-                .allocatable
-                .iter()
-                .flatten()
-                .chain(node.status.capacity.iter().flatten())
-            {
-                if is_extended_resource_name(name)
-                    && !st.registered.contains(name)
-                    && value.as_milli_i64() != Some(0)
-                {
-                    st.uncertain.insert(name.clone());
-                }
-            }
-            st.migrate_names = false;
-            st.names_dirty = true;
-        }
-        st.admin_resources.clear();
-        if let Some(admin) = node
-            .metadata
-            .annotations
-            .as_ref()
-            .and_then(|a| a.get(ADMIN_RESOURCES))
+        let _io = self.io_lock.lock().unwrap_or_else(PoisonError::into_inner);
         {
-            for name in admin.split(',').map(str::trim) {
-                if is_extended_resource_name(name) && !st.registered.contains(name) {
-                    st.names_dirty |= st.uncertain.remove(name);
-                    st.admin_resources.insert(name.to_owned());
+            let mut st = self.lock();
+            if st.migrate_names {
+                for (name, value) in node
+                    .status
+                    .allocatable
+                    .iter()
+                    .flatten()
+                    .chain(node.status.capacity.iter().flatten())
+                {
+                    if is_extended_resource_name(name)
+                        && !st.registered.contains(name)
+                        && value.as_milli_i64() != Some(0)
+                    {
+                        st.uncertain.insert(name.clone());
+                    }
+                }
+                st.migrate_names = false;
+                st.names_dirty = true;
+            }
+            st.admin_resources.clear();
+            if let Some(admin) = node
+                .metadata
+                .annotations
+                .as_ref()
+                .and_then(|a| a.get(ADMIN_RESOURCES))
+            {
+                for name in admin.split(',').map(str::trim) {
+                    if is_extended_resource_name(name) && !st.registered.contains(name) {
+                        st.names_dirty |= st.uncertain.remove(name);
+                        st.admin_resources.insert(name.to_owned());
+                    }
                 }
             }
         }
         // On failure keep the conservative view and retry on status sync.
-        let _retry = st.save_names(&self.store).is_err();
+        let _retry = Self::save_names_unlocked(&self.store, &self.state).is_err();
     }
 
     /// With device plugins off: every resource this node served before
@@ -574,15 +608,48 @@ impl DeviceManager {
     /// write is retried with the next change).
     pub fn sync_registered(&self) -> Result<()> {
         let names = self.plugins.resource_names();
-        let mut st = self.lock();
-        for n in names {
-            st.observe(&n);
-        }
-        st.save_names(&self.store)?;
-        if (st.unpublished.is_empty() && !st.removal_pending) || st.suspects.is_some() {
+        Self::sync_registered_inner(&self.io_lock, &self.store, &self.state, names)
+    }
+
+    fn sync_registered_inner(
+        io_lock: &Mutex<()>,
+        store: &CheckpointDir,
+        state: &Mutex<State>,
+        names: Vec<String>,
+    ) -> Result<()> {
+        let _io = io_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let needs_persist = {
+            let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
+            for n in names {
+                st.observe(&n);
+            }
+            (!st.unpublished.is_empty() || st.removal_pending) && st.suspects.is_none()
+        };
+        Self::save_names_unlocked(store, state)?;
+        if !needs_persist {
             return Ok(());
         }
-        self.persist(&mut st)
+        Self::persist_unlocked(store, state)
+    }
+
+    async fn sync_registered_async(&self) -> Result<()> {
+        let names = self.plugins.resource_names();
+        if !self.store.is_disk_backed() {
+            return Self::sync_registered_inner(&self.io_lock, &self.store, &self.state, names);
+        }
+        let io_lock = Arc::clone(&self.io_lock);
+        let store = Arc::clone(&self.store);
+        let state = Arc::clone(&self.state);
+        tokio::task::spawn_blocking(move || {
+            Self::sync_registered_inner(&io_lock, &store, &state, names)
+        })
+        .await
+        .map_err(|e| {
+            err(
+                ErrorKind::Volume,
+                format!("device sync_registered task: {e}"),
+            )
+        })?
     }
 
     fn wanted<'p>(&self, st: &State, pod: &'p v1::Pod) -> Vec<Wanted<'p>> {
@@ -636,19 +703,40 @@ impl DeviceManager {
         pod: &v1::Pod,
     ) -> std::result::Result<(), DeviceAdmitError> {
         let uid = pod.metadata.uid.as_str();
-        let _retried_later = self.sync_registered().is_err();
-        let wanted = {
+        let _retried_later = self.sync_registered_async().await.is_err();
+        let (wanted, reopened) = {
             let mut st = self.lock();
             // A restored pod with only administrator resources cannot be
             // holding a device. Include init containers, and let a known
             // or returning plugin override an administrator declaration.
-            if st.suspects.is_some()
+            let reopened = if st.suspects.is_some()
                 && extended_limits(pod).all(|(name, _)| !self.is_device_resource(&st, name))
             {
-                self.reopen_if(st.forget_suspect(uid), &mut st);
-            }
-            self.wanted(&st, pod)
+                st.forget_suspect(uid)
+            } else {
+                false
+            };
+            (self.wanted(&st, pod), reopened)
         };
+        if reopened {
+            let io_lock = Arc::clone(&self.io_lock);
+            let store = Arc::clone(&self.store);
+            let state = Arc::clone(&self.state);
+            let reopen_job = move || {
+                let _io = io_lock.lock().unwrap_or_else(PoisonError::into_inner);
+                {
+                    let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.pods.clear();
+                    st.removal_pending = true;
+                }
+                Self::persist_unlocked(&store, &state)
+            };
+            if self.store.is_disk_backed() {
+                drop(tokio::task::spawn_blocking(reopen_job).await);
+            } else {
+                drop(reopen_job());
+            }
+        }
         if wanted.is_empty() {
             return Ok(());
         }
@@ -676,24 +764,41 @@ impl DeviceManager {
         if fresh.is_empty() {
             return Ok(());
         }
-        let mut st = self.lock();
-        let before = st.pods.get(uid).cloned();
-        // A plugin may have appeared between sync_registered and pick.
-        for (_, name, _) in &fresh {
-            st.observe(name);
-        }
-        let pod_devs = st.pods.entry(uid.to_owned()).or_default();
-        for (c, r, e) in fresh {
-            pod_devs.entry(c).or_default().insert(r, e);
-        }
-        if let Err(e) = self.persist(&mut st) {
-            match before {
-                Some(b) => st.pods.insert(uid.to_owned(), b),
-                None => st.pods.remove(uid),
+        let uid_owned = uid.to_owned();
+        let io_lock = Arc::clone(&self.io_lock);
+        let store = Arc::clone(&self.store);
+        let state = Arc::clone(&self.state);
+        let commit_job = move || {
+            let _io = io_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let before = {
+                let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
+                let before = st.pods.get(&uid_owned).cloned();
+                // A plugin may have appeared between sync_registered and pick.
+                for (_, name, _) in &fresh {
+                    st.observe(name);
+                }
+                let pod_devs = st.pods.entry(uid_owned.clone()).or_default();
+                for (c, r, e) in fresh {
+                    pod_devs.entry(c).or_default().insert(r, e);
+                }
+                before
             };
-            return Err(DeviceAdmitError::Persist(e.to_string()));
+            if let Err(e) = Self::persist_unlocked(&store, &state) {
+                let mut st = state.lock().unwrap_or_else(PoisonError::into_inner);
+                match before {
+                    Some(b) => st.pods.insert(uid_owned, b),
+                    None => st.pods.remove(&uid_owned),
+                };
+                return Err(DeviceAdmitError::Persist(e.to_string()));
+            }
+            Ok(())
+        };
+        if !self.store.is_disk_backed() {
+            return commit_job();
         }
-        Ok(())
+        tokio::task::spawn_blocking(commit_job)
+            .await
+            .map_err(|e| DeviceAdmitError::Persist(format!("device persist task: {e}")))?
     }
 
     async fn allocate_containers(
@@ -818,31 +923,24 @@ impl DeviceManager {
         Ok(chosen)
     }
 
-    fn reopen_if(&self, reopened: bool, st: &mut State) {
-        if reopened {
-            st.pods.clear();
-            st.removal_pending = true;
-            let _stale = self.persist(st).is_err();
-        }
-    }
-
-    fn persist(&self, st: &mut State) -> Result<()> {
-        st.save_names(&self.store)?;
-        self.store
-            .store_synced(CHECKPOINT_FILE, encode(&st.pods, &st.registered).as_bytes())?;
-        st.removal_pending = false;
-        st.unpublished.clear();
-        Ok(())
-    }
-
     /// The pod's containers are all stopped: its devices are free for other
     /// pods (upstream counts only active pods). Kept until [`Self::remove_pod`].
     pub fn deactivate(&self, uid: &str) {
-        let mut st = self.lock();
-        st.restored.remove(uid);
-        st.inactive.insert(uid.to_owned());
-        let reopened = st.forget_suspect(uid);
-        self.reopen_if(reopened, &mut st);
+        let _io = self.io_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let reopened = {
+            let mut st = self.lock();
+            st.restored.remove(uid);
+            st.inactive.insert(uid.to_owned());
+            let reopened = st.forget_suspect(uid);
+            if reopened {
+                st.pods.clear();
+                st.removal_pending = true;
+            }
+            reopened
+        };
+        if reopened {
+            let _stale = Self::persist_unlocked(&self.store, &self.state).is_err();
+        }
     }
 
     /// Forgets `uid`'s allocations (pod cleaned up).
@@ -863,30 +961,34 @@ impl DeviceManager {
     }
 
     fn retain_where(&self, keep: impl Fn(&str) -> bool) -> Result<()> {
-        let mut st = self.lock();
-        let before = st.pods.len();
-        st.pods.retain(|u, _| keep(u));
-        st.restored.retain(|u| keep(u));
-        st.inactive.retain(|u| keep(u));
-        let gone: Vec<String> = st
-            .suspects
-            .iter()
-            .flatten()
-            .filter(|u| !keep(u))
-            .cloned()
-            .collect();
-        let mut reopened = false;
-        for u in &gone {
-            reopened |= st.forget_suspect(u);
-        }
-        if reopened {
-            st.pods.clear();
-        }
-        st.removal_pending |= st.pods.len() != before || reopened;
-        if !st.removal_pending {
+        let _io = self.io_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let needs_persist = {
+            let mut st = self.lock();
+            let before = st.pods.len();
+            st.pods.retain(|u, _| keep(u));
+            st.restored.retain(|u| keep(u));
+            st.inactive.retain(|u| keep(u));
+            let gone: Vec<String> = st
+                .suspects
+                .iter()
+                .flatten()
+                .filter(|u| !keep(u))
+                .cloned()
+                .collect();
+            let mut reopened = false;
+            for u in &gone {
+                reopened |= st.forget_suspect(u);
+            }
+            if reopened {
+                st.pods.clear();
+            }
+            st.removal_pending |= st.pods.len() != before || reopened;
+            st.removal_pending
+        };
+        if !needs_persist {
             return Ok(());
         }
-        self.persist(&mut st)
+        Self::persist_unlocked(&self.store, &self.state)
     }
 }
 

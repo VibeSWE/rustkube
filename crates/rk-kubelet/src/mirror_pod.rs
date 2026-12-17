@@ -34,6 +34,40 @@ pub const CONFIG_MIRROR_ANNOTATION_KEY: &str = "kubernetes.io/config.mirror";
 /// Upstream `pkg/kubelet/types.FileSource`.
 pub const FILE_SOURCE: &str = "file";
 
+/// Annotation marking a synthetic control-plane metrics pod maintained by the
+/// server (never a workload pod; ignored by the kubelet pod worker/eviction).
+pub const CONTROL_PLANE_METRICS_ANNOTATION_KEY: &str = "rustkube.io/control-plane-metrics";
+
+/// Returns `true` for the server-maintained synthetic control-plane pods
+/// (`kube-system/kube-controller-manager-<node>` and
+/// `kube-system/kube-scheduler-<node>`): `hostNetwork`, labeled by component,
+/// carrying [`CONTROL_PLANE_METRICS_ANNOTATION_KEY`].
+#[must_use]
+pub fn is_synthetic_control_plane_pod(pod: &v1::Pod) -> bool {
+    if pod.metadata.namespace != "kube-system" {
+        return false;
+    }
+    let is_cm = pod.metadata.name.starts_with("kube-controller-manager-");
+    let is_sched = pod.metadata.name.starts_with("kube-scheduler-");
+    if !(is_cm || is_sched) {
+        return false;
+    }
+    let annotated = pod
+        .metadata
+        .annotations
+        .as_ref()
+        .is_some_and(|a| a.contains_key(CONTROL_PLANE_METRICS_ANNOTATION_KEY));
+    let labeled = pod.metadata.labels.as_ref().is_some_and(|l| {
+        l.get("component").map(String::as_str)
+            == Some(if is_cm {
+                "kube-controller-manager"
+            } else {
+                "kube-scheduler"
+            })
+    });
+    annotated && labeled && pod.spec.host_network
+}
+
 /// Returns `true` when `pod` carries the `kubernetes.io/config.mirror` annotation.
 #[must_use]
 pub fn has_mirror_annotation(pod: &v1::Pod) -> bool {

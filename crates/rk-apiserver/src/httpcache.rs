@@ -309,10 +309,148 @@ pub fn negotiate_watch_encoding(header: &str) -> Option<ContentEncoding> {
     negotiate_encoding(header, usize::MAX, true)
 }
 
-/// zstd (level [`ZSTD_LEVEL`]) of `data`.
+thread_local! {
+    /// Reusable per-thread zstd bulk compressor (`~128 KiB` `ZSTD_CCtx`
+    /// allocated once per worker thread instead of once per compressed reply).
+    static ZSTD_COMPRESSOR: core::cell::RefCell<Option<zstd::bulk::Compressor<'static>>> =
+        const { core::cell::RefCell::new(None) };
+
+    /// Reusable per-thread zstd stream decoder configured with
+    /// [`ZSTD_REQUEST_WINDOW_LOG_MAX`] so zstd request bodies avoid allocating
+    /// a fresh `ZSTD_DCtx` per request.
+    static ZSTD_DECODER: core::cell::RefCell<Option<(u32, zstd::stream::raw::Decoder<'static>)>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+/// Failure modes of [`zstd_decompress_bounded`].
+pub(crate) enum ZstdDecompressError {
+    /// Input exceeded `max_bytes` once decompressed.
+    TooLarge,
+    /// Malformed or truncated zstd payload, or window log exceeded limit.
+    Invalid(String),
+}
+
+fn new_zstd_decoder(
+    max_window_log: u32,
+) -> Result<zstd::stream::raw::Decoder<'static>, ZstdDecompressError> {
+    let mut dec = zstd::stream::raw::Decoder::new()
+        .map_err(|e| ZstdDecompressError::Invalid(e.to_string()))?;
+    dec.set_parameter(zstd::stream::raw::DParameter::WindowLogMax(max_window_log))
+        .map_err(|e| ZstdDecompressError::Invalid(e.to_string()))?;
+    Ok(dec)
+}
+
+fn decompress_zstd_with(
+    dec: &mut zstd::stream::raw::Decoder<'static>,
+    raw: &[u8],
+    max_bytes: usize,
+) -> Result<Vec<u8>, ZstdDecompressError> {
+    use zstd::stream::raw::{InBuffer, Operation as _, OutBuffer};
+
+    dec.reinit()
+        .map_err(|e| ZstdDecompressError::Invalid(e.to_string()))?;
+    let limit = max_bytes.saturating_add(1);
+    let mut out = Vec::with_capacity(raw.len().min(max_bytes).max(256));
+    let mut input = InBuffer::around(raw);
+    loop {
+        if out.len() == out.capacity() {
+            let rem = limit.saturating_sub(out.len());
+            if rem == 0 {
+                return Err(ZstdDecompressError::TooLarge);
+            }
+            let grow = out.capacity().max(4096).min(rem);
+            out.reserve_exact(grow);
+        }
+        let prev_in = input.pos;
+        let prev_out = out.len();
+        let hint = if out.capacity() <= limit {
+            let mut obuf = OutBuffer::around_pos(&mut out, prev_out);
+            dec.run(&mut input, &mut obuf)
+                .map_err(|e| ZstdDecompressError::Invalid(e.to_string()))?
+        } else {
+            let rem = limit.saturating_sub(prev_out);
+            if rem == 0 {
+                return Err(ZstdDecompressError::TooLarge);
+            }
+            let mut chunk = [0u8; 4096];
+            let take = rem.min(chunk.len());
+            let Some(cap_slice) = chunk.get_mut(..take) else {
+                return Err(ZstdDecompressError::TooLarge);
+            };
+            let mut obuf = OutBuffer::around(cap_slice);
+            let h = dec
+                .run(&mut input, &mut obuf)
+                .map_err(|e| ZstdDecompressError::Invalid(e.to_string()))?;
+            out.extend_from_slice(obuf.as_slice());
+            h
+        };
+        if out.len() > max_bytes {
+            return Err(ZstdDecompressError::TooLarge);
+        }
+        if input.pos == raw.len() {
+            if hint == 0 {
+                return Ok(out);
+            }
+            if input.pos == prev_in && out.len() == prev_out {
+                return Err(ZstdDecompressError::Invalid("incomplete frame".to_owned()));
+            }
+        }
+    }
+}
+
+/// Bounded zstd decompression reusing a thread-local `ZSTD_DCtx` configured
+/// with `max_window_log`.
+pub(crate) fn zstd_decompress_bounded(
+    raw: &[u8],
+    max_bytes: usize,
+    max_window_log: u32,
+) -> Result<Vec<u8>, ZstdDecompressError> {
+    use zstd::stream::raw::Operation as _;
+    ZSTD_DECODER.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            let needs_init = guard.as_ref().is_none_or(|(w, _)| *w != max_window_log);
+            if needs_init {
+                *guard = Some((max_window_log, new_zstd_decoder(max_window_log)?));
+            }
+            if let Some((_, dec)) = guard.as_mut() {
+                let res = decompress_zstd_with(dec, raw, max_bytes);
+                if res.is_err() && dec.reinit().is_err() {
+                    *guard = None;
+                }
+                return res;
+            }
+        }
+        let mut dec = new_zstd_decoder(max_window_log)?;
+        decompress_zstd_with(&mut dec, raw, max_bytes)
+    })
+}
+
+/// zstd (level [`ZSTD_LEVEL`]) of `data`, reusing a thread-local
+/// [`zstd::bulk::Compressor`] context so each response avoids allocating and
+/// initializing a fresh `ZSTD_CCtx`.
 #[must_use]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "pre-existing one-shot zstd helper pending Domain 2 streaming/reusable CCtx replacement"
+)]
 pub fn zstd_compress(data: &[u8]) -> Vec<u8> {
-    zstd::bulk::compress(data, ZSTD_LEVEL).unwrap_or_default()
+    ZSTD_COMPRESSOR.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            let comp = match guard.as_mut() {
+                Some(c) => c,
+                None => match zstd::bulk::Compressor::new(ZSTD_LEVEL) {
+                    Ok(c) => guard.insert(c),
+                    Err(_) => return zstd::bulk::compress(data, ZSTD_LEVEL).unwrap_or_default(),
+                },
+            };
+            if let Ok(out) = comp.compress(data) {
+                return out;
+            }
+            // Context error: drop poisoned context and fall back cleanly.
+            *guard = None;
+        }
+        zstd::bulk::compress(data, ZSTD_LEVEL).unwrap_or_default()
+    })
 }
 
 /// gzip (default level 6) of `data`: for bodies compressed once and cached
@@ -1014,6 +1152,7 @@ mod tests {
         let mut out = Vec::new();
         std::io::Read::read_to_end(&mut d, &mut out).unwrap();
         assert_eq!(out, a.body().as_ref());
+        #[allow(clippy::disallowed_methods, reason = "test fixture")]
         let zout = zstd::bulk::decompress(a.zstd_compressed(), 64).unwrap();
         assert_eq!(zout, a.body().as_ref());
 
@@ -1026,10 +1165,9 @@ mod tests {
         assert_eq!(ca.body().as_ref(), big.as_slice());
         assert_eq!(ca.body_bytes().as_ref(), big.as_slice());
         assert_eq!(gunzip(&ca.gzipped_bytes(), big.len()), big);
-        assert_eq!(
-            zstd::bulk::decompress(&ca.zstd_bytes(), big.len() + 64).unwrap(),
-            big
-        );
+        #[allow(clippy::disallowed_methods, reason = "test fixture")]
+        let zout_big = zstd::bulk::decompress(&ca.zstd_bytes(), big.len() + 64).unwrap();
+        assert_eq!(zout_big, big);
     }
 
     #[test]
@@ -1126,10 +1264,9 @@ mod tests {
             .1
             .clone();
         assert!(zetag.ends_with("-zstd\""), "{zetag}");
-        assert_eq!(
-            zstd::bulk::decompress(zresp.body_bytes(), 4096).unwrap(),
-            art.body().as_ref()
-        );
+        #[allow(clippy::disallowed_methods, reason = "test fixture")]
+        let zdecoded = zstd::bulk::decompress(zresp.body_bytes(), 4096).unwrap();
+        assert_eq!(zdecoded, art.body().as_ref());
         // Matching `-zstd` ETag returns 304; identity ETag does NOT match zstd representation.
         assert_eq!(
             serve(

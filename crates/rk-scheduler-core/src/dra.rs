@@ -1077,7 +1077,7 @@ struct PersistedWrite {
 #[derive(Clone, Debug)]
 struct InvDevice {
     key: DeviceKey,
-    slice: Arc<ResourceSliceInput>,
+    slice_idx: u32,
     dev_idx: usize,
     pool: u32,
     /// Range of [`Inventory::dev_counters`] this device consumes.
@@ -1089,6 +1089,9 @@ struct InvDevice {
 
 #[derive(Clone, Debug, Default)]
 struct Inventory {
+    /// Active slices owned once and referenced by `slice_idx` from [`InvDevice`]
+    /// and `incomplete_slices`, avoiding per-device `Arc::clone` refcount churn.
+    slices: Vec<Arc<ResourceSliceInput>>,
     devices: Vec<InvDevice>,
     index: BTreeMap<DeviceKey, u32>,
     /// Per pool: complete and valid (unique device names, unique counter
@@ -1101,16 +1104,23 @@ struct Inventory {
     /// `(counter index, amount)` consumed per device (`None` on conversion overflow),
     /// resolved once per rebuild ([`InvDevice::counters_start`]).
     dev_counters: Vec<(u32, Option<i128>)>,
-    /// Latest-generation slices belonging to incomplete pools (so `All` defers
-    /// whenever a potentially affected node sees an incomplete pool, even if
-    /// the missing slice is the one that would contain matching devices).
-    incomplete_slices: Vec<Arc<ResourceSliceInput>>,
+    /// Indices into [`Self::slices`] for latest-generation slices belonging to
+    /// incomplete pools (so `All` defers whenever a potentially affected node
+    /// sees an incomplete pool, even if the missing slice is the one that would
+    /// contain matching devices).
+    incomplete_slices: Vec<u32>,
 }
 
 impl Inventory {
+    #[inline]
+    fn slice_of(&self, slice_idx: u32) -> Option<&ResourceSliceInput> {
+        self.slices.get(slice_idx as usize).map(Arc::as_ref)
+    }
+
     fn device(&self, inv: u32) -> Option<(&InvDevice, &DraDeviceInput)> {
         let d = self.devices.get(inv as usize)?;
-        Some((d, d.slice.devices.get(d.dev_idx)?))
+        let slice = self.slice_of(d.slice_idx)?;
+        Some((d, slice.devices.get(d.dev_idx)?))
     }
 
     fn lookup(&self, driver: &str, pool: &str, device: &str) -> Option<u32> {
@@ -1160,11 +1170,11 @@ impl Inventory {
                 *e = s.pool_generation;
             }
         }
-        // (slices at max gen, expected count, consistent)
-        let mut pools: BTreeMap<PoolKey, (Vec<&Arc<ResourceSliceInput>>, i64, bool)> =
-            BTreeMap::new();
+        let all_slices: Vec<Arc<ResourceSliceInput>> = slices.values().cloned().collect();
+        // (slice indices at max gen, expected count, consistent)
+        let mut pools: BTreeMap<PoolKey, (Vec<u32>, i64, bool)> = BTreeMap::new();
         // PERF-ALLOW(hot-loop-alloc): cold ResourceSlice informer inventory rebuild (off hot solve_node path).
-        for s in slices.values() {
+        for (raw_idx, s) in all_slices.iter().enumerate() {
             let pk = PoolKey {
                 driver: s.driver.clone(),
                 pool: s.pool_name.clone(),
@@ -1178,22 +1188,32 @@ impl Inventory {
             if e.1 != s.resource_slice_count {
                 e.2 = false;
             }
-            e.0.push(s);
+            e.0.push(u32::try_from(raw_idx).unwrap_or(u32::MAX));
         }
         let mut inv = Self::default();
+        let mut member_refs: Vec<&Arc<ResourceSliceInput>> = Vec::new();
         for (pool_idx, (pk, (members, expected, consistent))) in pools.into_iter().enumerate() {
+            member_refs.clear();
+            for &si in &members {
+                if let Some(s) = all_slices.get(si as usize) {
+                    member_refs.push(s);
+                }
+            }
             let mut names: BTreeSet<&str> = BTreeSet::new();
             let mut dup = false;
-            for s in &members {
+            for s in &member_refs {
                 for d in &s.devices {
                     if !names.insert(d.name.as_str()) {
                         dup = true;
                     }
                 }
             }
-            let (counter_index, mut invalid) = inv.index_pool_counters(&members, counter_sets);
+            let (counter_index, mut invalid) = inv.index_pool_counters(&member_refs, counter_sets);
             let pool = u32::try_from(pool_idx).unwrap_or(u32::MAX);
-            for s in &members {
+            for &slice_idx in &members {
+                let Some(s) = all_slices.get(slice_idx as usize) else {
+                    continue;
+                };
                 let slice_binding = s.devices.iter().any(|d| !d.binding_conditions.is_empty());
                 for (dev_idx, d) in s.devices.iter().enumerate() {
                     let (counters_start, counters_len, dev_invalid) =
@@ -1205,7 +1225,7 @@ impl Inventory {
                             pool: pk.pool.clone(),
                             device: d.name.clone(),
                         },
-                        slice: Arc::clone(s),
+                        slice_idx,
                         dev_idx,
                         pool,
                         counters_start,
@@ -1218,11 +1238,10 @@ impl Inventory {
             let complete = consistent && !dup && !invalid && members.len() == expected;
             inv.pool_complete.push(complete);
             if !complete {
-                for s in &members {
-                    inv.incomplete_slices.push(Arc::clone(s));
-                }
+                inv.incomplete_slices.extend(members);
             }
         }
+        inv.slices = all_slices;
         inv.devices.sort_by(|a, b| a.key.cmp(&b.key));
         for (i, d) in inv.devices.iter().enumerate() {
             inv.index
@@ -1567,8 +1586,10 @@ impl DraState {
     pub fn active_slices(&self) -> Vec<&ResourceSliceInput> {
         let mut out: Vec<&ResourceSliceInput> = Vec::new();
         for d in &self.inventory.devices {
-            if !out.iter().any(|s| core::ptr::eq(*s, &*d.slice)) {
-                out.push(&d.slice);
+            if let Some(slice) = self.inventory.slice_of(d.slice_idx) {
+                if !out.iter().any(|s| core::ptr::eq(*s, slice)) {
+                    out.push(slice);
+                }
             }
         }
         out
@@ -2013,10 +2034,13 @@ impl DraState {
         // Node-visible inventory devices (complete and incomplete pools).
         scratch.visible.clear();
         for (i, d) in self.inventory.devices.iter().enumerate() {
-            let Some(dev) = d.slice.devices.get(d.dev_idx) else {
+            let Some(slice) = self.inventory.slice_of(d.slice_idx) else {
                 continue;
             };
-            if device_visible(&d.slice, dev, node, node_name, interner) {
+            let Some(dev) = slice.devices.get(d.dev_idx) else {
+                continue;
+            };
+            if device_visible(slice, dev, node, node_name, interner) {
                 scratch.visible.push(u32::try_from(i).unwrap_or(u32::MAX));
                 // Upstream `poolHasBindingConditions`: over the pool's
                 // slices relevant for this node.
@@ -2029,10 +2053,12 @@ impl DraState {
         }
         scratch.cand_state.fill(CAND_NONE);
         let mut has_incomplete_visible = false;
-        for s in &self.inventory.incomplete_slices {
-            if slice_may_affect_node(s, node, node_name, interner) {
-                has_incomplete_visible = true;
-                break;
+        for &si in &self.inventory.incomplete_slices {
+            if let Some(s) = self.inventory.slice_of(si) {
+                if slice_may_affect_node(s, node, node_name, interner) {
+                    has_incomplete_visible = true;
+                    break;
+                }
             }
         }
         let mut solver = Solver {
@@ -2183,8 +2209,11 @@ impl DraState {
                             .map(|c| (c.name.clone(), amt))
                     })
                     .collect();
+                let Some(slice) = self.inventory.slice_of(d.slice_idx) else {
+                    return Err(FailReason::DraNodeMismatch.into());
+                };
                 selections.push(
-                    device_selection(&d.slice, dev, node, node_name, interner)
+                    device_selection(slice, dev, node, node_name, interner)
                         .ok_or(FailReason::DraNodeMismatch)?,
                 );
                 results.push(DraAllocatedDevice {
@@ -2289,8 +2318,11 @@ impl DraState {
                         .map(|c| (c.name.clone(), amt))
                 })
                 .collect();
+            let Some(slice) = self.inventory.slice_of(d.slice_idx) else {
+                return Err(FailReason::DraNodeMismatch.into());
+            };
             selections.push(
-                device_selection(&d.slice, dev, node, node_name, interner)
+                device_selection(slice, dev, node, node_name, interner)
                     .ok_or(FailReason::DraNodeMismatch)?,
             );
             results.push(DraAllocatedDevice {
@@ -2474,6 +2506,7 @@ impl DraState {
             )
             .chain(plan.existing_claims.iter().map(|k| (k, None)));
         // PERF-ALLOW(hot-loop-alloc): winning-node-only claim reservation entry insertion.
+        // PERF-ALLOW(arc-clone-in-loop): winning-node-only claim reservation; shared `Arc<str>` avoids per-claim `String` allocs.
         for (key, alloc) in entries {
             let claim_uid = self.current_uid(key).unwrap_or_default().to_owned();
             self.assumed
@@ -3269,32 +3302,32 @@ impl<'a, E: DeviceSelectorEval> Solver<'a, E> {
     }
 
     fn undo_to(&mut self, mark: usize) {
-        while self.s.picks.len() > mark {
-            let Some(p) = self.s.picks.pop() else {
+        let Self { state, s, .. } = self;
+        let inv = &state.inventory;
+        while s.picks.len() > mark {
+            let Some(p) = s.picks.pop() else {
                 break;
             };
             let i = p.inv as usize;
             if p.counters {
-                let state: &'a DraState = self.state;
-                let inv = &state.inventory;
                 if let Some(d) = inv.devices.get(i) {
-                    Self::release_counters(inv, &mut self.s.counters_used, d);
+                    Self::release_counters(inv, &mut s.counters_used, d);
                 }
             }
             if p.exclusive {
-                if let Some(e) = self.s.local_excl.get_mut(i) {
+                if let Some(e) = s.local_excl.get_mut(i) {
                     *e = e.saturating_sub(1);
                 }
             }
             if p.shared {
-                if let Some(e) = self.s.local_shared.get_mut(i) {
+                if let Some(e) = s.local_shared.get_mut(i) {
                     *e = e.saturating_sub(1);
                 }
             }
-            if let Some(c) = self.s.claim_counts.get_mut(p.claim as usize) {
+            if let Some(c) = s.claim_counts.get_mut(p.claim as usize) {
                 *c = c.saturating_sub(1);
             }
-            self.s.consumed.truncate(p.consumed_start as usize);
+            s.consumed.truncate(p.consumed_start as usize);
         }
     }
 
@@ -3655,6 +3688,7 @@ fn allocation_node_selector(
         acc = Some(match acc {
             None => terms.clone(),
             Some(prev) => {
+                // PERF-ALLOW(hot-loop-alloc): Cartesian merge of DRA node selector terms builds returned Vec
                 let mut out = Vec::with_capacity(prev.len().saturating_mul(terms.len()));
                 for a in &prev {
                     for b in terms {

@@ -2035,6 +2035,7 @@ dependencies = [
  "rk-informer",
  "rk-lb",
  "rk-meta-soa",
+ "rk-metrics",
  "rk-scheduler",
  "rk-ssa",
  "rk-volume-binding",

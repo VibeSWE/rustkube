@@ -3871,7 +3871,10 @@ async fn private_pulls_present_the_pod_credentials() {
     let auth = |pw: &str| RegistryAuth {
         username: "robot".to_owned(),
         password: pw.to_owned(),
-        ..RegistryAuth::default()
+        auth: String::new(),
+        server_address: String::new(),
+        identity_token: String::new(),
+        registry_token: String::new(),
     };
 
     // Anonymous or wrong credential: denied, nothing created.
@@ -3922,9 +3925,9 @@ async fn pull_errors_never_carry_the_pod_credential() {
         username: "robot".to_owned(),
         password: "Wr0ng-s3cret-pw".to_owned(),
         auth: "cm9ib3Q6V3IwbmctczNjcmV0LXB3".to_owned(),
+        server_address: String::new(),
         identity_token: "idt-0123456789".to_owned(),
         registry_token: "reg.tok.987654".to_owned(),
-        ..RegistryAuth::default()
     });
     let e = rt.create_container(&c).await.expect_err("denied");
     let shown = format!("{e} / {e:?} / {}", e.detail());
