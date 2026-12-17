@@ -1613,12 +1613,17 @@ impl Journal {
     }
 
     /// Rewrites the journal as `header + one snapshot record per object + replay ring`
-    /// via tmp + `fsync` + `rename`.
+    /// via tmp + `fsync` + `rename` + directory `fsync`.
     ///
     /// # Errors
     /// * `InvalidData` — an object or ring event does not encode exactly within
     ///   [`MAX_RECORD`] (or a ring frame does not decode): nothing is replaced.
-    /// * I/O failure (the old journal stays intact).
+    /// * I/O failure — a failure before `renameat` leaves the old journal and live
+    ///   descriptor/size intact. Once `renameat` succeeds, the journal immediately
+    ///   adopts the renamed descriptor and size (and clears any poisoned state) so
+    ///   later appends target the visible file rather than the unlinked old inode;
+    ///   if the subsequent directory `fsync` fails, that error is returned and
+    ///   [`Self::compactions`] is not incremented.
     pub fn compact(&mut self) -> io::Result<()> {
         self.compact_with_dir_sync(|dir| rustix::fs::fsync(dir).map_err(io::Error::from))
     }
@@ -1671,10 +1676,15 @@ impl Journal {
                 return Err(e);
             }
         };
-        dir_sync(self.dir_fd.as_fd())?;
+        // `renameat` already replaced `JOURNAL_FILE` with `f`'s inode, so adopt
+        // it before syncing the directory: if `dir_sync` fails, later appends
+        // (and any rollback `set_len`) must target the visible journal rather
+        // than the now-unlinked old file. `compactions` still counts only
+        // compactions whose directory sync completed.
         self.file = f; // already open on the renamed inode: no reopen can fail
         self.size = written;
         self.poisoned = false;
+        dir_sync(self.dir_fd.as_fd())?;
         self.compactions += 1;
         Ok(())
     }
@@ -1803,6 +1813,10 @@ impl Journal {
 mod f293_tests;
 
 #[cfg(test)]
+#[path = "journal_compact_tests.rs"]
+mod compact_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::api::strategies;
@@ -1830,7 +1844,7 @@ mod tests {
         ]
     }
 
-    fn tmpdir(tag: &str) -> PathBuf {
+    pub(super) fn tmpdir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(
             "rk-journal-{tag}-{}-{}",
             std::process::id(),
@@ -2307,7 +2321,7 @@ mod tests {
         drop(std::fs::remove_dir_all(&dir));
     }
 
-    fn cid(s: &str) -> ContainerId {
+    pub(super) fn cid(s: &str) -> ContainerId {
         ContainerId::new(s).unwrap()
     }
 
@@ -2337,7 +2351,7 @@ mod tests {
         }
     }
 
-    fn lifecycle(j: &mut Journal, id: &str) {
+    pub(super) fn lifecycle(j: &mut Journal, id: &str) {
         j.append(EventKind::ContainerCreated(Box::new(cspec(id))), 1)
             .unwrap();
         j.append(
@@ -3241,46 +3255,6 @@ mod tests {
             assert_eq!(&*reopened.entry(seq).unwrap().frame, want.as_slice());
         }
         drop(reopened);
-        drop(std::fs::remove_dir_all(&dir));
-    }
-
-    #[test]
-    fn compact_propagates_dir_fsync_error_and_preserves_live_state() {
-        let dir = tmpdir("compact-dir-fsync-err");
-        let limits = JournalLimits::default();
-        let (mut j, _) = Journal::open(&dir, limits).unwrap();
-        let pod = PodUid::new("pod-dir-sync").unwrap();
-        let sb = SandboxSpec {
-            pod_uid: pod,
-            name: "dir-sync".into(),
-            namespace: "default".into(),
-            hostname: "dir-sync".into(),
-            share_pid: false,
-            host_network: true,
-            host_pid: false,
-            host_ipc: false,
-            user_ns: None,
-        };
-        j.append(EventKind::SandboxCreated(Box::new(sb)), 10)
-            .unwrap();
-        let compactions_before = j.compactions;
-        let size_before = j.size;
-        let err = j
-            .compact_with_dir_sync(|_| Err(io::Error::other("injected dir fsync EIO")))
-            .expect_err("dir fsync error must propagate");
-        assert!(err.to_string().contains("injected dir fsync EIO"), "{err}");
-        assert_eq!(
-            j.compactions, compactions_before,
-            "compactions must not increment when dir fsync fails"
-        );
-        assert_eq!(
-            j.size, size_before,
-            "live journal size must not swap when dir fsync fails"
-        );
-        // A subsequent real compaction still succeeds cleanly.
-        j.compact().unwrap();
-        assert_eq!(j.compactions, compactions_before + 1);
-        drop(j);
         drop(std::fs::remove_dir_all(&dir));
     }
 }
