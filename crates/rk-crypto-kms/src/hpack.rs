@@ -347,4 +347,18 @@ mod tests {
         // Header-list cap.
         assert!(d.decode(&block, 64, |_, _| Ok(())).is_err());
     }
+
+    #[test]
+    fn put_int_exact_prefix_max_emits_zero_continuation() {
+        // RFC 7541 §5.1: values equal to 2^N - 1 must set all prefix bits and append a 0x00 byte.
+        let mut out = Vec::new();
+        put_int(&mut out, 7, 0x80, 127);
+        assert_eq!(out, [0xff, 0x00]);
+        out.clear();
+        put_int(&mut out, 4, 0x00, 15);
+        assert_eq!(out, [0x0f, 0x00]);
+        out.clear();
+        put_int(&mut out, 7, 0x80, 126);
+        assert_eq!(out, [0xfe]);
+    }
 }

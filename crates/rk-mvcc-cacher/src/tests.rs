@@ -4315,3 +4315,12 @@ fn apply_committed_batch_staged_revs_scratch_retention_boundary() {
         .unwrap();
     assert_eq!(lock(&s.core.writer).staged_revs.capacity(), 0);
 }
+
+#[test]
+fn std_clock_now_wall_ns_returns_epoch_nanos() {
+    let wall_ns = StdClock(Instant::now()).now_wall_ns();
+    assert!(
+        wall_ns > 1_000_000_000,
+        "wall clock should be past 1970-01-01T00:00:01Z: {wall_ns}"
+    );
+}
