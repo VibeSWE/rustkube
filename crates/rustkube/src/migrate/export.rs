@@ -507,6 +507,71 @@ impl ExportPlanner<'_> {
         self.report.leased_events += 1;
     }
 
+    /// F-044 / RC16FA-06: every key under `/registry/apiregistration.k8s.io/`
+    /// is handled explicitly and fails closed (`mandatory = true`) on malformed
+    /// keys, decode errors, metadata mismatches, or invalid registration names
+    /// — symmetric with [`super::plan::Planner::api_service`]. Only individually
+    /// identified automanaged local registrations are skipped; every remote or
+    /// user-owned `APIService` is exported verbatim.
+    fn process_api_service(&mut self, kv: &ExportKv, key: &str) {
+        let Some(name) = key
+            .strip_prefix(APISERVICES.prefix)
+            .filter(|n| !n.is_empty() && !n.contains('/'))
+        else {
+            self.reject(
+                key,
+                "malformed APIService key (not /registry/apiregistration.k8s.io/apiservices/<name>): a registration is never dropped",
+                true,
+            );
+            return;
+        };
+        let (svc, d) = match decode_typed::<APIService>(&kv.value) {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.reject(key, format!("APIService: {e}"), true);
+                return;
+            }
+        };
+        if let Err(e) = check_meta(&d.meta, "", name) {
+            self.reject(key, format!("APIService: {e}"), true);
+            return;
+        }
+        if let Some(why) = super::plan::invalid_registration(&svc) {
+            self.reject(
+                key,
+                format!(
+                    "APIService `{name}` has an invalid name, group or version ({why}): a \
+                     registration is never dropped"
+                ),
+                true,
+            );
+            return;
+        }
+        if let Some(reason) = server_managed_api_service(&svc) {
+            self.skip(key, reason);
+            return;
+        }
+        let Some(out_value) = self.encode(
+            key,
+            (APISERVICES.group, APISERVICES.resource),
+            &kv.key,
+            APISERVICES.prefix.to_owned(),
+            d.value,
+        ) else {
+            return;
+        };
+        self.kvs.push(ExportKv {
+            key: kv.key.clone(),
+            value: out_value,
+            create_rev: kv.create_rev,
+            mod_rev: kv.mod_rev,
+            version: kv.version,
+            lease: 0,
+        });
+        self.report.builtin_objects += 1;
+        self.count(format!("{}.{}", APISERVICES.resource, APISERVICES.group));
+    }
+
     fn process_crd(&mut self, kv: &ExportKv, key: &str) {
         let name = key.strip_prefix(rk_crd::CRD_PREFIX).unwrap_or_default();
         let (plural, group) = name.split_once('.').unwrap_or((name, ""));
@@ -794,7 +859,18 @@ impl ExportPlanner<'_> {
             ResourceId::ApiServices => match decode_typed::<APIService>(&kv.value) {
                 Ok((svc, d)) => {
                     if let Err(e) = check_meta(&d.meta, ns, name) {
-                        self.reject(key, e, false);
+                        self.reject(key, format!("APIService: {e}"), true);
+                        return None;
+                    }
+                    if let Some(why) = super::plan::invalid_registration(&svc) {
+                        self.reject(
+                            key,
+                            format!(
+                                "APIService `{name}` has an invalid name, group or version ({why}): \
+                                 a registration is never dropped"
+                            ),
+                            true,
+                        );
                         return None;
                     }
                     if let Some(reason) = server_managed_api_service(&svc) {
@@ -804,7 +880,7 @@ impl ExportPlanner<'_> {
                     d.value
                 }
                 Err(e) => {
-                    self.reject(key, e, false);
+                    self.reject(key, format!("APIService: {e}"), true);
                     return None;
                 }
             },
@@ -1040,9 +1116,15 @@ pub fn plan_export(
     let mut rest: Vec<(&ExportKv, &str)> = Vec::with_capacity(src.kvs.len());
     for kv in &src.kvs {
         let Ok(key) = core::str::from_utf8(&kv.key) else {
-            // F-329: a CRD key with a malformed name is mandatory, as on import.
-            let crd = kv.key.starts_with(rk_crd::CRD_PREFIX.as_bytes());
-            p.reject(&String::from_utf8_lossy(&kv.key), "key is not UTF-8", crd);
+            // F-329 / RC16FA-06: a CRD or APIService key with a malformed name is
+            // mandatory, as on import.
+            let mandatory = kv.key.starts_with(rk_crd::CRD_PREFIX.as_bytes())
+                || kv.key.starts_with(super::plan::APIREGISTRATION_PREFIX);
+            p.reject(
+                &String::from_utf8_lossy(&kv.key),
+                "key is not UTF-8",
+                mandatory,
+            );
             continue;
         };
         if let Some(reason) = export_static_skip(key) {
@@ -1051,6 +1133,8 @@ pub fn plan_export(
             p.process_leased(kv, key, ttl);
         } else if !key.starts_with("/registry/") {
             p.skip(key, "not under /registry/");
+        } else if kv.key.starts_with(super::plan::APIREGISTRATION_PREFIX) {
+            p.process_api_service(kv, key);
         } else if key.starts_with(rk_crd::CRD_PREFIX) {
             p.process_crd(kv, key);
         } else {

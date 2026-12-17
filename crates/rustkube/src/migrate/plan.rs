@@ -343,7 +343,7 @@ fn storage_opts() -> DecodeOptions {
 /// kube-aggregator's) — a path-segment name, a DNS-1123 subdomain group (empty only
 /// for the legacy core `v1.`) and a DNS-1035 label version. A registration with such
 /// a name is never skipped as server-managed: the server could not re-create it.
-fn invalid_registration(a: &APIService) -> Option<String> {
+pub(super) fn invalid_registration(a: &APIService) -> Option<String> {
     use rk_api_meta::validation::{
         is_dns1035_label, is_dns1123_subdomain, validate_path_segment_name,
     };
@@ -360,7 +360,7 @@ fn invalid_registration(a: &APIService) -> Option<String> {
 }
 
 /// Every `apiregistration.k8s.io` storage key ([`Planner::api_service`]).
-const APIREGISTRATION_PREFIX: &[u8] = b"/registry/apiregistration.k8s.io/";
+pub(super) const APIREGISTRATION_PREFIX: &[u8] = b"/registry/apiregistration.k8s.io/";
 
 /// Why `key` is not portable, if it is not.
 fn static_skip(key: &str) -> Option<&'static str> {
