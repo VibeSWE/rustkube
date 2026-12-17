@@ -13,9 +13,8 @@
 //! objects.
 
 use core::task::{Context, Poll};
-use std::collections::{HashMap, VecDeque};
 use std::io::Write as _;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -425,6 +424,26 @@ fn finish_partial_bytes(format: WireFormat, out: Vec<u8>) -> ApiResult<Vec<u8>> 
 /// malformed PATCH on a missing resource returns `400 Bad Request` before
 /// hitting storage (`404 NotFound`), without building a throwaway DOM.
 #[inline(never)]
+fn finish_rest_reply(req: &RestRequest<'_>, res: ApiResult<RestReply>, zero_copy_body: bool) -> RestReply {
+    let mut reply = res.unwrap_or_else(|e| {
+        RestReply::Response(error_response_for_request(
+            req.accept,
+            req.target,
+            req.user_agent,
+            &e,
+        ))
+    });
+    if !req.raw_items {
+        if let RestReply::Response(resp) = &mut reply {
+            maybe_compress_response(resp, req.accept_encoding, req.accept);
+            if !zero_copy_body {
+                resp.materialize_body();
+            }
+        }
+    }
+    reply
+}
+
 pub(crate) fn validate_json_patch_syntax(body: &[u8]) -> ApiResult<()> {
     if core::str::from_utf8(body).is_err() {
         return Err(ApiError::bad_request("invalid JSON patch: invalid UTF-8"));
@@ -817,6 +836,95 @@ fn mark_managed_fields_reset_doc_erased(obj: &mut dyn DynApiObj, doc: &rk_dyndoc
     {
         obj.meta_mut().managed_fields = rk_ssa::smd::reset_marker();
     }
+}
+
+/// Kinds whose `convert_incoming` / `default_incoming` hooks may mutate fields
+/// after decoding, preventing direct reuse of the pre-decode `patched_doc` for
+/// SSA tracking.
+const fn kind_mutates_incoming(id: ResourceId) -> bool {
+    matches!(
+        id,
+        ResourceId::Secrets
+            | ResourceId::DaemonSets
+            | ResourceId::HorizontalPodAutoscalers
+            | ResourceId::DeviceTaintRules
+            | ResourceId::ResourceClaims
+            | ResourceId::ResourceClaimTemplates
+            | ResourceId::ResourceSlices
+    )
+}
+
+/// Returns `true` when `patched_doc` is provably canonical and identical to
+/// `to_value_erased(&new)` (modulo `metadata.managedFields` and
+/// `metadata.resourceVersion`), so SSA tracking can reuse `patched_doc` without
+/// re-encoding and re-parsing `new`.
+fn can_reuse_patched_doc(
+    ops: &KindOps,
+    kind: PatchKind,
+    mode: UpdateMode,
+    fv: FieldValidation,
+    decode_had_warnings: bool,
+    patch_body: &[u8],
+    patched_doc: &rk_dyndoc::DynDoc,
+) -> bool {
+    if mode != UpdateMode::Main
+        || fv == FieldValidation::Ignore
+        || decode_had_warnings
+        || !matches!(kind, PatchKind::Strategic | PatchKind::Merge)
+        || kind_mutates_incoming(ops.def.id)
+    {
+        return false;
+    }
+    let Ok(patch_doc) = crate::ssa::parse_dyndoc_with_scratch(patch_body) else {
+        return false;
+    };
+    let root = patch_doc.root_ref();
+    if !matches!(root.raw(), rk_dyndoc::DynNode::Object(_)) {
+        return false;
+    }
+    let mut saw_meta = false;
+    for (k, v) in root.object_entries() {
+        if k != "metadata" || !matches!(v.raw(), rk_dyndoc::DynNode::Object(_)) {
+            return false;
+        }
+        saw_meta = true;
+        for (mk, mv) in v.object_entries() {
+            if (mk != "labels" && mk != "annotations")
+                || !matches!(mv.raw(), rk_dyndoc::DynNode::Object(_))
+            {
+                return false;
+            }
+            for (_, val) in mv.object_entries() {
+                if !matches!(
+                    val.raw(),
+                    rk_dyndoc::DynNode::String(_) | rk_dyndoc::DynNode::Null
+                ) {
+                    return false;
+                }
+            }
+        }
+    }
+    if !saw_meta {
+        return false;
+    }
+    // `encode_json` omits empty `{}` maps under `omitempty`, so only reuse
+    // `patched_doc` when `metadata.labels` / `metadata.annotations` are absent
+    // or non-empty maps.
+    if let Some(meta) = patched_doc.root_ref().field("metadata") {
+        for field in ["labels", "annotations"] {
+            if let Some(m) = meta.field(field) {
+                match m.raw() {
+                    rk_dyndoc::DynNode::Object(_) => {
+                        if m.object_entries().next().is_none() {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+        }
+    }
+    true
 }
 
 fn check_type_meta(tm: &TypeMeta, def: &ResourceDef) -> ApiResult<()> {
@@ -1547,279 +1655,10 @@ pub(crate) fn encode_partial_list<M: Message>(
     .map_err(|e| ApiError::wire(&e))
 }
 
-/// Number of independent shards in [`WatchFrameCache`].
-const WATCH_FRAME_CACHE_SHARDS: usize = 16;
-/// Maximum entries per shard in [`WatchFrameCache`] (`16 * 256 = 4,096` total),
-/// sized so a 1,000-pod WatchList does not evict every other resource.
-const WATCH_FRAME_CACHE_SHARD_CAPACITY: usize = 256;
-
-/// One pre-framed watch event cached for O(1) zero-copy fanout across
-/// concurrent watchers.
-#[derive(Clone, Debug)]
-pub(crate) struct CachedFrame {
-    pub(crate) framed: Bytes,
-    body_start: u32,
-    body_end: u32,
-}
-
-impl CachedFrame {
-    pub(crate) fn into_watch_out(
-        self,
-        event: EventType,
-        resource_version: String,
-        initial_events_end: bool,
-    ) -> WatchOut {
-        let body = self
-            .framed
-            .slice(self.body_start as usize..self.body_end as usize);
-        WatchOut {
-            event,
-            body,
-            framed: self.framed,
-            resource_version,
-            initial_events_end,
-        }
-    }
-
-    fn from_parts(framed: Bytes, body_start: usize, body_end: usize) -> Option<Self> {
-        Some(Self {
-            framed,
-            body_start: u32::try_from(body_start).ok()?,
-            body_end: u32::try_from(body_end).ok()?,
-        })
-    }
-}
-
-/// Copies a short ASCII identifier (`uid` / version) into a fixed stack array
-/// so watch-cache lookups allocate nothing.
-pub(crate) fn copy_short<const N: usize>(s: &str) -> Option<([u8; N], u8)> {
-    let b = s.as_bytes();
-    if b.is_empty() || b.len() > N {
-        return None;
-    }
-    let mut buf = [0u8; N];
-    buf.get_mut(..b.len())?.copy_from_slice(b);
-    Some((buf, u8::try_from(b.len()).ok()?))
-}
-
-/// Target discriminator for [`WatchCacheKey`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum WatchCacheTarget {
-    Object,
-    Partial(rk_wire::MetaVersion),
-    Table {
-        meta_version: rk_wire::MetaVersion,
-        include_object: IncludeObject,
-        no_headers: bool,
-        now_unix: i64,
-    },
-}
-
-/// Resource + object identity discriminator for [`WatchCacheKey`].
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum WatchCacheSubject {
-    Builtin {
-        resource: ResourceId,
-        uid: [u8; 40],
-        uid_len: u8,
-        mod_rev: u64,
-    },
-    /// Pre-decode key for built-in objects (`sel.is_everything()`): keyed on
-    /// `(resource, storage_key, entry_mod_rev, event_rev, service_ip_mode)` so
-    /// `(N-1)/N` concurrent watchers hit the cached frame BEFORE calling
-    /// `decode_stored::<K>`.
-    BuiltinRaw {
-        resource: ResourceId,
-        key: Bytes,
-        entry_mod_rev: u64,
-        event_rev: u64,
-        service_ip_mode: u8,
-    },
-    BuiltinBookmark {
-        resource: ResourceId,
-        rev: u64,
-        initial_events_end: bool,
-    },
-    Crd {
-        crd_uid: [u8; 40],
-        crd_uid_len: u8,
-        crd_mod_rev: u64,
-        ver: [u8; 24],
-        ver_len: u8,
-        obj_uid: [u8; 40],
-        obj_uid_len: u8,
-        mod_rev: u64,
-    },
-    /// Pre-decode key for custom resources (`sel.is_everything()`): includes
-    /// `crd_mod_rev` so any CRD schema/printer/conversion edit invalidates
-    /// cached frames automatically.
-    CrdRaw {
-        crd_uid: [u8; 40],
-        crd_uid_len: u8,
-        crd_mod_rev: u64,
-        ver: [u8; 24],
-        ver_len: u8,
-        key: Bytes,
-        entry_mod_rev: u64,
-        event_rev: u64,
-    },
-    CrdBookmark {
-        crd_uid: [u8; 40],
-        crd_uid_len: u8,
-        crd_mod_rev: u64,
-        ver: [u8; 24],
-        ver_len: u8,
-        rev: u64,
-        initial_events_end: bool,
-    },
-}
-
-/// Exact, collision-free cache key for a serialized watch event frame.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct WatchCacheKey {
-    pub(crate) subject: WatchCacheSubject,
-    pub(crate) event: EventType,
-    pub(crate) format: WireFormat,
-    pub(crate) target: WatchCacheTarget,
-}
-
-#[derive(Debug, Default)]
-struct WatchFrameCacheInner {
-    map: HashMap<WatchCacheKey, CachedFrame>,
-    order: VecDeque<WatchCacheKey>,
-}
-
-struct Fnv1aHasher(u64);
-
-impl core::hash::Hasher for Fnv1aHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 ^= u64::from(b);
-            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01B3);
-        }
-    }
-}
-
-/// Sharded, bounded shared serialization cache per `(resource, object/rev,
-/// event, format, target)` so `N` concurrent watchers receiving the same event
-/// clone one shared [`Bytes`] frame in O(1) with zero re-encoding and low lock
-/// contention.
-#[derive(Debug)]
-pub(crate) struct WatchFrameCache {
-    shards: [Mutex<WatchFrameCacheInner>; WATCH_FRAME_CACHE_SHARDS],
-}
-
-impl Default for WatchFrameCache {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl WatchFrameCache {
-    #[must_use]
-    pub(crate) fn new() -> Self {
-        Self {
-            shards: core::array::from_fn(|_| Mutex::new(WatchFrameCacheInner::default())),
-        }
-    }
-
-    #[inline]
-    fn shard_for(&self, key: &WatchCacheKey) -> &Mutex<WatchFrameCacheInner> {
-        use core::hash::{Hash as _, Hasher as _};
-        let mut h = Fnv1aHasher(0xcbf2_9ce4_8422_2325);
-        // Shard by revision-independent object identity so consecutive updates
-        // to the same object reuse one warm shard while 1,000-pod WatchLists
-        // spread uniformly across all 16 shards.
-        match &key.subject {
-            WatchCacheSubject::Builtin {
-                resource,
-                uid,
-                uid_len,
-                ..
-            } => {
-                resource.hash(&mut h);
-                h.write(uid.get(..usize::from(*uid_len)).unwrap_or_default());
-            }
-            WatchCacheSubject::BuiltinRaw {
-                resource,
-                key: storage_key,
-                ..
-            } => {
-                resource.hash(&mut h);
-                h.write(storage_key);
-            }
-            WatchCacheSubject::BuiltinBookmark { resource, .. } => {
-                resource.hash(&mut h);
-            }
-            WatchCacheSubject::Crd {
-                crd_uid,
-                crd_uid_len,
-                obj_uid,
-                obj_uid_len,
-                ..
-            } => {
-                h.write(crd_uid.get(..usize::from(*crd_uid_len)).unwrap_or_default());
-                h.write(obj_uid.get(..usize::from(*obj_uid_len)).unwrap_or_default());
-            }
-            WatchCacheSubject::CrdRaw {
-                crd_uid,
-                crd_uid_len,
-                key: storage_key,
-                ..
-            } => {
-                h.write(crd_uid.get(..usize::from(*crd_uid_len)).unwrap_or_default());
-                h.write(storage_key);
-            }
-            WatchCacheSubject::CrdBookmark {
-                crd_uid,
-                crd_uid_len,
-                ..
-            } => {
-                h.write(crd_uid.get(..usize::from(*crd_uid_len)).unwrap_or_default());
-            }
-        }
-        let idx = usize::try_from(h.finish()).unwrap_or(0) & (WATCH_FRAME_CACHE_SHARDS - 1);
-        let [first, ..] = &self.shards;
-        self.shards.get(idx).unwrap_or(first)
-    }
-
-    pub(crate) fn get(&self, key: &WatchCacheKey) -> Option<CachedFrame> {
-        self.shard_for(key)
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .map
-            .get(key)
-            .cloned()
-    }
-
-    pub(crate) fn insert(&self, key: WatchCacheKey, frame: CachedFrame) {
-        let mut inner = self
-            .shard_for(&key)
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(slot) = inner.map.get_mut(&key) {
-            *slot = frame;
-            return;
-        }
-        if inner.order.capacity() == 0 {
-            inner.map.reserve(WATCH_FRAME_CACHE_SHARD_CAPACITY);
-            inner.order.reserve(WATCH_FRAME_CACHE_SHARD_CAPACITY);
-        }
-        while inner.map.len() >= WATCH_FRAME_CACHE_SHARD_CAPACITY {
-            let Some(oldest) = inner.order.pop_front() else {
-                break;
-            };
-            inner.map.remove(&oldest);
-        }
-        inner.order.push_back(key.clone());
-        inner.map.insert(key, frame);
-    }
-}
+pub(crate) use crate::watch_cache::{
+    CachedFrame, Fnv1aBuildHasher, WatchCacheKey, WatchCacheSubject, WatchCacheTarget,
+    WatchFrameCache, copy_short,
+};
 
 fn push_varint_stack(buf: &mut [u8; 32], n: &mut usize, mut v: u64) -> Option<()> {
     loop {
@@ -2301,8 +2140,8 @@ impl<K: ApiKind, W: WatchCursor> ErasedWatch<K, W> {
         let target = self.target;
         let format = self.format;
         let table = self.table;
-        let clock = Arc::clone(&self.clock);
-        let cache = Arc::clone(&self.cache);
+        let clock = &self.clock;
+        let cache = &self.cache;
         let mut table_hit = false;
         let polled = self.inner.poll_item_with_probe(cx, |event, rm| {
             let now_unix = if target == Target::Table {
@@ -2580,6 +2419,79 @@ pub(crate) fn apf_request_info(
     }
 }
 
+/// Zero-allocation APF classification from an already-parsed URL result,
+/// handing a borrowed [`rk_apf::RequestInfoRef`] to `f` without cloning
+/// `identity.username`, `identity.groups`, or target strings.
+pub(crate) fn with_apf_request_info_parsed<R>(
+    raw_method: &str,
+    target: &str,
+    parsed: Result<&(RequestInfo<'_>, Option<WireError>), &WireError>,
+    identity: &Identity,
+    f: impl FnOnce(rk_apf::RequestInfoRef<'_>) -> R,
+) -> R {
+    match parsed {
+        Ok((info, query_err)) => {
+            let mut verb = info.authz_verb(raw_method);
+            if info.is_resource_request() {
+                if query_err.is_some()
+                    && info.subresource.is_empty()
+                    && info.name.is_empty()
+                    && matches!(info.verb, Verb::Get | Verb::List)
+                    && target
+                        .split_once('#')
+                        .map_or(target, |(t, _)| t)
+                        .split_once('?')
+                        .is_some_and(|(_, raw_q)| query_routes_watch(raw_q))
+                {
+                    verb = std::borrow::Cow::Borrowed(Verb::Watch.as_str());
+                }
+                f(rk_apf::RequestInfoRef {
+                    user: &identity.username,
+                    groups: &identity.groups,
+                    verb: verb.as_ref(),
+                    api_group: info.api_group,
+                    resource: info.resource,
+                    subresource: info.subresource,
+                    namespace: info.namespace,
+                    name: &info.name,
+                    is_resource_request: true,
+                    path: info.path,
+                })
+            } else {
+                f(rk_apf::RequestInfoRef {
+                    user: &identity.username,
+                    groups: &identity.groups,
+                    verb: verb.as_ref(),
+                    api_group: "",
+                    resource: "",
+                    subresource: "",
+                    namespace: "",
+                    name: "",
+                    is_resource_request: false,
+                    path: info.path,
+                })
+            }
+        }
+        Err(_) => {
+            let no_frag = target.split_once('#').map_or(target, |(t, _)| t);
+            let raw_path = no_frag.split_once('?').map_or(no_frag, |(p, _)| p);
+            let verb = rk_wire::non_resource_verb(raw_method);
+            f(rk_apf::RequestInfoRef {
+                user: &identity.username,
+                groups: &identity.groups,
+                verb: verb.as_ref(),
+                api_group: "",
+                resource: "",
+                subresource: "",
+                namespace: "",
+                name: "",
+                is_resource_request: false,
+                path: raw_path,
+            })
+        }
+    }
+}
+
 /// Per-request context passed through the typed handlers.
 pub(crate) struct Call<'r, 'a> {
     pub(crate) info: &'r RequestInfo<'a>,
@@ -2851,6 +2763,29 @@ where
             .await
     }
 
+    /// Like [`Self::handle_with_method_shared`], reusing an already-parsed URL
+    /// result so HTTP ingress parses the request target only once.
+    pub(crate) async fn handle_parsed_with_method_shared(
+        &self,
+        raw_method: &str,
+        req: &RestRequest<'_>,
+        parsed: Result<(&RequestInfo<'_>, Option<WireError>), &WireError>,
+    ) -> RestReply {
+        let res = match parsed {
+            Ok((info, query_err)) => match crate::request_deadline::Bound::of(info)
+                .and_then(|b| b.start(info.query.timeout))
+            {
+                Err(e) => Err(e),
+                Ok(bound) => {
+                    self.serve_routed(info, query_err, raw_method, req, (None, false), bound)
+                        .await
+                }
+            },
+            Err(e) => Err(ApiError::wire(e)),
+        };
+        finish_rest_reply(req, res, true)
+    }
+
     async fn handle_with_method_inner(
         &self,
         raw_method: &str,
@@ -2888,23 +2823,7 @@ where
             }
             Err(e) => Err(ApiError::wire(&e)),
         };
-        let mut reply = res.unwrap_or_else(|e| {
-            RestReply::Response(error_response_for_request(
-                req.accept,
-                req.target,
-                req.user_agent,
-                &e,
-            ))
-        });
-        if !req.raw_items {
-            if let RestReply::Response(resp) = &mut reply {
-                maybe_compress_response(resp, req.accept_encoding, req.accept);
-                if !zero_copy_body {
-                    resp.materialize_body();
-                }
-            }
-        }
-        reply
+        finish_rest_reply(req, res, zero_copy_body)
     }
 
     /// A parsed request, served under its request deadline (`bound`,
@@ -4294,14 +4213,19 @@ where
             cur.stamp_type_meta();
             let read_rev = entry.mod_rev;
             let cur_doc = with_stage_json_erased(&*cur, |cur_json| {
-                rk_dyndoc::DynDoc::parse(cur_json).map_err(|e| {
+                crate::ssa::parse_dyndoc_with_scratch(cur_json).map_err(|e| {
                     ApiError::internal(format!("failed to decode current object: {e}"))
                 })
             })?;
-            let (patched_doc, raw, mut warnings) =
-                patch::apply_doc_by_id(ops.msg_id, kind, &cur_doc, c.req.body, fv)?;
-            let mut new =
-                decode_patched_kind_erased(ops, kind, &raw, c.req.body, &opts, &mut warnings)?;
+            let (patched_doc, mut warnings) =
+                patch::apply_doc_only_by_id(ops.msg_id, kind, &cur_doc, c.req.body, fv)?;
+            let warnings_before_decode = warnings.len();
+            let mut new = with_stage_buf(|raw| {
+                raw.reserve(c.req.body.len().saturating_add(256));
+                patched_doc.encode_canonical(raw);
+                decode_patched_kind_erased(ops, kind, raw, c.req.body, &opts, &mut warnings)
+            })?;
+            let decode_had_warnings = warnings.len() > warnings_before_decode;
             new.apply_defaults();
             if let Err(e) = new.check_incoming() {
                 return Err(match kind {
@@ -4316,6 +4240,16 @@ where
                 return Err(unconditional_update_invalid_def(ops.def, c.name()));
             }
             new.meta_mut().resource_version = rv_string(read_rev);
+            let reusable_new_doc = can_reuse_patched_doc(
+                ops,
+                kind,
+                mode,
+                fv,
+                decode_had_warnings,
+                c.req.body,
+                &patched_doc,
+            )
+            .then_some(&patched_doc);
             match self
                 .update_with_warnings_live_erased(
                     ops,
@@ -4324,7 +4258,11 @@ where
                     new,
                     mode,
                     &c.write_opts(),
-                    Some((&cur_doc, read_rev)),
+                    Some(crate::pipeline::PatchDocs {
+                        live: &cur_doc,
+                        new: reusable_new_doc,
+                        rev: read_rev,
+                    }),
                 )
                 .await
             {
@@ -4560,27 +4498,100 @@ fn unacceptable_encoding_response(accept_encoding: &str, accept: &str) -> Option
         .then(|| not_acceptable_encoding(accept))
 }
 
-/// Applies RFC 9110 §12.5.3 `Accept-Encoding` negotiation to non-cached
-/// responses:
-/// * When none of `identity`, `zstd`, or `gzip` are acceptable (`identity;q=0`
-///   or `*;q=0` without an accepted coding), replaces the response with
-///   `406 Not Acceptable` and `Vary: Accept-Encoding`.
-/// * When `zstd` is negotiated and either the body is `>= 1 KiB`
-///   ([`crate::httpcache::ZSTD_MIN_BYTES`]) or `identity` is rejected,
-///   compresses with `Content-Encoding: zstd` and adds `Vary: Accept-Encoding`.
-/// * When `gzip` is negotiated and either the body is `>= 128 KiB` (upstream
-///   `defaultGzipThresholdBytes`) or `identity` is rejected, compresses with
-///   `Content-Encoding: gzip` and adds `Vary: Accept-Encoding`.
-/// * When a large (`>= 128 KiB`) response is served with `identity`, still
-///   adds `Vary: Accept-Encoding` so caches distinguish compressed and identity
-///   variants.
-///
-/// Discovery / OpenAPI responses served via [`crate::httpcache::serve`]
-/// already carry `ETag` and handle their own compression + `Vary` + ETag
-/// suffix, so they are left untouched here.
-/// Threshold-buffered streaming compression sink for large JSON LIST responses:
-/// buffers up to the negotiated coding threshold (`ZSTD_MIN_BYTES` or
-/// `GZIP_MIN_BYTES`) when identity is acceptable, and switches transparently
+thread_local! {
+    /// Reusable per-thread zstd streaming encoder for compressed LIST bodies
+    /// (avoids allocating a fresh `~128 KiB` `ZSTD_CCtx` per large LIST).
+    static ZSTD_LIST_ENCODER: core::cell::Cell<Option<zstd::stream::raw::Encoder<'static>>> =
+        const { core::cell::Cell::new(None) };
+}
+
+struct ReusableZstdSink {
+    enc: Option<zstd::stream::raw::Encoder<'static>>,
+    out: Vec<u8>,
+}
+
+impl ReusableZstdSink {
+    fn new() -> ApiResult<Self> {
+        use zstd::stream::raw::Operation as _;
+        let mut enc = match ZSTD_LIST_ENCODER.with(core::cell::Cell::take) {
+            Some(mut e) => {
+                if e.reinit().is_ok() {
+                    e
+                } else {
+                    zstd::stream::raw::Encoder::new(crate::httpcache::ZSTD_LEVEL)
+                        .map_err(|err| ApiError::internal(format!("zstd list init: {err}")))?
+                }
+            }
+            None => zstd::stream::raw::Encoder::new(crate::httpcache::ZSTD_LEVEL)
+                .map_err(|err| ApiError::internal(format!("zstd list init: {err}")))?,
+        };
+        enc.set_pledged_src_size(None)
+            .map_err(|err| ApiError::internal(format!("zstd list init: {err}")))?;
+        Ok(Self {
+            enc: Some(enc),
+            out: Vec::with_capacity(32 * 1024),
+        })
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> ApiResult<()> {
+        use zstd::stream::raw::{InBuffer, Operation as _, OutBuffer};
+        let Some(enc) = self.enc.as_mut() else {
+            return Err(ApiError::internal("zstd list encoder missing"));
+        };
+        let mut input = InBuffer::around(bytes);
+        while input.pos < bytes.len() {
+            if self.out.len() == self.out.capacity() {
+                self.out.reserve(16 * 1024);
+            }
+            let pos = self.out.len();
+            let mut obuf = OutBuffer::around_pos(&mut self.out, pos);
+            enc.run(&mut input, &mut obuf)
+                .map_err(|e| ApiError::internal(format!("zstd list: {e}")))?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> ApiResult<Vec<u8>> {
+        use zstd::stream::raw::{Operation as _, OutBuffer};
+        let Some(mut enc) = self.enc.take() else {
+            return Err(ApiError::internal("zstd list encoder missing"));
+        };
+        loop {
+            if self.out.len() == self.out.capacity() {
+                self.out.reserve(4096);
+            }
+            let pos = self.out.len();
+            let mut obuf = OutBuffer::around_pos(&mut self.out, pos);
+            let rem = enc
+                .finish(&mut obuf, true)
+                .map_err(|e| ApiError::internal(format!("zstd list finish: {e}")))?;
+            if rem == 0 {
+                break;
+            }
+        }
+        let out = core::mem::take(&mut self.out);
+        ZSTD_LIST_ENCODER.with(|cell| {
+            let prev = cell.take();
+            cell.set(prev.or(Some(enc)));
+        });
+        Ok(out)
+    }
+}
+
+impl Drop for ReusableZstdSink {
+    fn drop(&mut self) {
+        if let Some(enc) = self.enc.take() {
+            ZSTD_LIST_ENCODER.with(|cell| {
+                let prev = cell.take();
+                cell.set(prev.or(Some(enc)));
+            });
+        }
+    }
+}
+
+/// Threshold-buffered streaming compression sink for large JSON/Protobuf LIST
+/// responses: buffers up to the negotiated coding threshold (`ZSTD_MIN_BYTES`
+/// or `GZIP_MIN_BYTES`) when identity is acceptable, and switches transparently
 /// to a streaming compressor once the threshold is crossed (or immediately
 /// when `!can_identity`) so a multi-MB LIST never materializes a giant
 /// uncompressed `Vec<u8>`.
@@ -4591,7 +4602,7 @@ enum ListCompressSink {
         threshold: usize,
     },
     Gzip(flate2::write::GzEncoder<Vec<u8>>),
-    Zstd(Box<zstd::stream::write::Encoder<'static, Vec<u8>>>),
+    Zstd(ReusableZstdSink),
 }
 
 impl ListCompressSink {
@@ -4619,14 +4630,7 @@ impl ListCompressSink {
                     flate2::Compression::default(),
                 )))
             }
-            crate::httpcache::ContentEncoding::Zstd => {
-                let enc = zstd::stream::write::Encoder::new(
-                    Vec::with_capacity(32 * 1024),
-                    crate::httpcache::ZSTD_LEVEL,
-                )
-                .map_err(|e| ApiError::internal(format!("zstd list init: {e}")))?;
-                Ok(Self::Zstd(Box::new(enc)))
-            }
+            crate::httpcache::ContentEncoding::Zstd => Ok(Self::Zstd(ReusableZstdSink::new()?)),
             crate::httpcache::ContentEncoding::Identity => Ok(Self::Plain {
                 buf: Vec::with_capacity(16 * 1024),
                 target,
@@ -4657,8 +4661,7 @@ impl ListCompressSink {
                     .map_err(|e| ApiError::internal(format!("gzip list: {e}")))?;
             }
             Self::Zstd(zs) => {
-                zs.write_all(bytes)
-                    .map_err(|e| ApiError::internal(format!("zstd list: {e}")))?;
+                zs.write(bytes)?;
             }
         }
         Ok(())
@@ -4673,8 +4676,7 @@ impl ListCompressSink {
                 .map_err(|e| ApiError::internal(format!("gzip list finish: {e}"))),
             Self::Zstd(zs) => zs
                 .finish()
-                .map(|b| (b, crate::httpcache::ContentEncoding::Zstd))
-                .map_err(|e| ApiError::internal(format!("zstd list finish: {e}"))),
+                .map(|b| (b, crate::httpcache::ContentEncoding::Zstd)),
         }
     }
 }
@@ -4814,7 +4816,7 @@ fn stream_protobuf_list_compressed_erased(
                 body_len,
             );
             rk_wire::write_protobuf_len_field_prefix(&mut staged, 1, meta_len);
-            if let Err(e) = rk_wire::encode_protobuf_body(meta, &mut staged) {
+            if let Err(e) = rk_wire::encode_protobuf_body_with_len(meta, meta_len, &mut staged) {
                 restage(staged);
                 return Err(ApiError::wire(&e));
             }
@@ -4828,7 +4830,7 @@ fn stream_protobuf_list_compressed_erased(
                 };
                 staged.clear();
                 rk_wire::write_protobuf_len_field_prefix(&mut staged, 2, ilen);
-                item.encode_protobuf_body(&mut staged)
+                item.encode_protobuf_body_with_len(ilen, &mut staged)
                     .map_err(|e| ApiError::wire(&e))?;
                 sink.write(&staged)
             });

@@ -57,7 +57,8 @@ pub use partial::{
 pub use protobuf::{
     Unknown, decode_protobuf, decode_protobuf_body, decode_protobuf_metadata,
     decode_protobuf_metadata_tag, encode_protobuf, encode_protobuf_as, encode_protobuf_body,
-    encode_protobuf_body_len, encode_protobuf_len, extract_protobuf_nested_str, parse_unknown,
+    encode_protobuf_body_len, encode_protobuf_body_with_len, encode_protobuf_len,
+    extract_protobuf_nested_str, parse_unknown,
     protobuf_len_field_size, write_protobuf_envelope_header, write_protobuf_envelope_trailer,
     write_protobuf_len_field_prefix,
 };

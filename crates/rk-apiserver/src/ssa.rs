@@ -34,9 +34,7 @@ use rk_api_autoscaling::Scale;
 use rk_api_meta::schema::Message;
 use rk_api_meta::validation::{ErrorList, FieldError, FieldPath};
 use rk_api_meta::{ManagedFieldsEntry, Time};
-use rk_ssa::smd::{
-    self, FIELD_MANAGER_MAX_LENGTH, FieldScope, Target, Tracked, UpdateInput, Value,
-};
+use rk_ssa::smd::{self, FIELD_MANAGER_MAX_LENGTH, FieldScope, Target, Tracked, Value};
 use rk_ssa::yaml::{self, YamlLimits};
 use rk_wire::{DecodeOptions, FieldValidation};
 
@@ -261,6 +259,24 @@ fn empty_value_ops(ops: &crate::erased::KindOps) -> ApiResult<Arc<Value>> {
     let mut map = cache.write().unwrap_or_else(PoisonError::into_inner);
     Ok(Arc::clone(map.entry(key).or_insert(v)))
 }
+/// Parses `json` into a [`rk_dyndoc::DynDoc`] using the thread-local
+/// `SSA_PARSE_SCRATCH` so PATCH avoids allocating a fresh parser scratch stack
+/// per request.
+pub(crate) fn parse_dyndoc_with_scratch(json: &[u8]) -> Result<rk_dyndoc::DynDoc, rk_dyndoc::Error> {
+    let limits = rk_dyndoc::ParseLimits {
+        max_bytes: usize::MAX,
+        max_depth: 512,
+        max_nodes: usize::MAX,
+    };
+    SSA_PARSE_SCRATCH.with(|cell| {
+        let mut fallback = rk_dyndoc::ParseScratch::new();
+        let mut guard = cell.try_borrow_mut();
+        let scratch = guard.as_deref_mut().unwrap_or(&mut fallback);
+        let mut guide = rk_dyndoc::KeepAllGuide;
+        rk_dyndoc::DynDoc::parse_with_scratch(json, limits, scratch, &mut guide)
+    })
+}
+
 fn value_of(json: &[u8]) -> ApiResult<Value> {
     let limits = rk_ssa::ParseLimits {
         max_bytes: usize::MAX,
@@ -304,7 +320,6 @@ fn target_ops<'a>(
 struct Side<'a> {
     value: Cow<'a, Value>,
     managed: &'a [ManagedFieldsEntry],
-    uid: &'a str,
 }
 
 /// Converts a [`serde_json::Value`] directly into [`rk_ssa::smd::Value`]
@@ -361,11 +376,15 @@ pub(crate) fn from_dyndoc(doc: &rk_dyndoc::DynDoc) -> Value {
 }
 
 /// Tracks SSA managed fields for a create/update/patch over a type-erased
-/// built-in object, reusing a pre-parsed live `DynDoc` when available.
+/// built-in object, checking the `skipNonApplied` early-exit before converting
+/// `live`/`new` into [`Value`] trees and reusing pre-parsed `DynDoc`s when
+/// available.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn track_with_live_doc_erased(
     ops: &crate::erased::KindOps,
     live: Option<&dyn crate::erased::DynApiObj>,
     live_doc: Option<&rk_dyndoc::DynDoc>,
+    new_doc: Option<&rk_dyndoc::DynDoc>,
     new: &mut dyn crate::erased::DynApiObj,
     manager: &str,
     sub: &str,
@@ -374,58 +393,53 @@ pub(crate) fn track_with_live_doc_erased(
     let Some(descriptor) = crate::patch::descriptor_by_id(ops.msg_id) else {
         return;
     };
-    let cached;
     let empty_managed: &[ManagedFieldsEntry] = &[];
-    let (lv, live_managed, live_uid): (Cow<'_, Value>, &[ManagedFieldsEntry], &str) = match live {
+    let (live_managed, live_uid) = match live {
+        Some(l) => (l.meta().managed_fields.as_slice(), l.meta().uid.as_str()),
+        None => (empty_managed, ""),
+    };
+    // Check `skipNonApplied` / invalid-`managedFields` early exits BEFORE
+    // serializing or converting `live` and `new` into `smd::Value`.
+    let base = match smd::prepare_track_update(
+        sub,
+        live_managed,
+        live_uid,
+        &new.meta().managed_fields,
+    ) {
+        smd::TrackBase::Track(m) => m,
+        smd::TrackBase::Done(Tracked::Managed(m)) => {
+            new.meta_mut().managed_fields = m;
+            return;
+        }
+        smd::TrackBase::Done(Tracked::Untouched) => return,
+    };
+    let cached;
+    let lv: Cow<'_, Value> = match live {
         Some(l) => match live_doc {
-            Some(doc) => (
-                Cow::Owned(from_dyndoc(doc)),
-                &l.meta().managed_fields,
-                &l.meta().uid,
-            ),
+            Some(doc) => Cow::Owned(from_dyndoc(doc)),
             None => match to_value_erased(l) {
-                Ok(v) => (Cow::Owned(v), &l.meta().managed_fields, &l.meta().uid),
+                Ok(v) => Cow::Owned(v),
                 Err(_) => return,
             },
         },
         None => match empty_value_ops(ops) {
             Ok(v) => {
                 cached = v;
-                (Cow::Borrowed(&*cached), empty_managed, "")
+                Cow::Borrowed(&*cached)
             }
             Err(_) => return,
         },
     };
-    let Ok(nv) = to_value_erased(new) else {
-        return;
+    let nv = match new_doc {
+        Some(doc) => from_dyndoc(doc),
+        None => match to_value_erased(new) {
+            Ok(v) => v,
+            Err(_) => return,
+        },
     };
     let t = target_ops(ops, descriptor, manager, sub, now, None);
-    let l = Side {
-        value: lv,
-        managed: live_managed,
-        uid: live_uid,
-    };
-    if let Some(m) = tracked(&t, &l, &nv, &new.meta().managed_fields) {
+    if let Tracked::Managed(m) = smd::track_update_with_base(&t, base, &lv, &nv) {
         new.meta_mut().managed_fields = m;
-    }
-}
-
-fn tracked(
-    t: &Target<'_>,
-    live: &Side<'_>,
-    new: &Value,
-    new_managed: &[ManagedFieldsEntry],
-) -> Option<Vec<ManagedFieldsEntry>> {
-    let input = UpdateInput {
-        live: &live.value,
-        live_managed: live.managed,
-        live_uid: live.uid,
-        new,
-        new_managed,
-    };
-    match smd::track_update(t, &input) {
-        Tracked::Managed(m) => Some(m),
-        Tracked::Untouched => None,
     }
 }
 
@@ -581,19 +595,11 @@ pub(crate) fn apply_erased(
         Some(&*empty_value),
     );
     let empty_managed: &[ManagedFieldsEntry] = &[];
-    let (value, managed, uid): (Cow<'_, Value>, &[ManagedFieldsEntry], &str) = match live {
-        Some(l) => (
-            Cow::Owned(to_value_erased(l)?),
-            &l.meta().managed_fields,
-            &l.meta().uid,
-        ),
-        None => (Cow::Borrowed(&*empty_value), empty_managed, ""),
+    let (value, managed): (Cow<'_, Value>, &[ManagedFieldsEntry]) = match live {
+        Some(l) => (Cow::Owned(to_value_erased(l)?), &l.meta().managed_fields),
+        None => (Cow::Borrowed(&*empty_value), empty_managed),
     };
-    let side = Side {
-        value,
-        managed,
-        uid,
-    };
+    let side = Side { value, managed };
     let out = apply_values(&t, &side, req)?;
     let opts = DecodeOptions {
         validation: FieldValidation::Ignore,
@@ -675,17 +681,24 @@ pub(crate) fn cr_track(
     now: Time,
 ) -> Option<Vec<ManagedFieldsEntry>> {
     let t = cr_target(c, manager, sub, now)?;
-    let (lv, managed, uid) = match live {
-        Some(l) => (from_serde_json(l.obj), l.managed, l.uid),
-        None => (Value::Map(std::collections::BTreeMap::new()), &[][..], ""),
+    let (managed, uid) = match live {
+        Some(l) => (l.managed, l.uid),
+        None => (&[][..], ""),
+    };
+    let base = match smd::prepare_track_update(sub, managed, uid, new_managed) {
+        smd::TrackBase::Track(m) => m,
+        smd::TrackBase::Done(Tracked::Managed(m)) => return Some(m),
+        smd::TrackBase::Done(Tracked::Untouched) => return None,
+    };
+    let lv = match live {
+        Some(l) => from_serde_json(l.obj),
+        None => Value::Map(std::collections::BTreeMap::new()),
     };
     let nv = from_serde_json(new);
-    let side = Side {
-        value: Cow::Owned(lv),
-        managed,
-        uid,
-    };
-    tracked(&t, &side, &nv, new_managed)
+    match smd::track_update_with_base(&t, base, &lv, &nv) {
+        Tracked::Managed(m) => Some(m),
+        Tracked::Untouched => None,
+    }
 }
 
 /// A custom resource server-side apply result.
@@ -714,12 +727,10 @@ pub(crate) fn cr_apply(
         Some(l) => Side {
             value: Cow::Owned(from_serde_json(l.obj)),
             managed: l.managed,
-            uid: l.uid,
         },
         None => Side {
             value: Cow::Owned(Value::Map(std::collections::BTreeMap::new())),
             managed: &[],
-            uid: "",
         },
     };
     let out = apply_values(&t, &side, req)?;
@@ -794,30 +805,34 @@ pub(crate) fn track_scale_at(
 ) -> Option<Vec<ManagedFieldsEntry>> {
     let descriptor = crate::patch::descriptor::<Scale>()?;
     let scale_managed = smd::scale_to_subresource_versions(parent_managed, parent_paths).ok()?;
-    let (Ok(lv), Ok(nv)) = (to_value(old_scale), to_value(new_scale)) else {
-        return None;
-    };
-    let t = Target {
-        descriptor,
-        api_version: smd::SCALE_API_VERSION,
-        kind: "Scale",
-        manager,
-        subresource: "scale",
-        scope: FieldScope::All,
-        now,
-        empty: None,
-        registry: None,
-    };
-    let input = UpdateInput {
-        live: &lv,
-        live_managed: &scale_managed,
-        live_uid: &old_scale.metadata.uid,
-        new: &nv,
-        new_managed: &[],
-    };
-    let updated_scale_managed = match smd::track_update(&t, &input) {
-        Tracked::Managed(m) => m,
-        Tracked::Untouched => return None,
+    let updated_scale_managed = match smd::prepare_track_update(
+        "scale",
+        &scale_managed,
+        &old_scale.metadata.uid,
+        &[],
+    ) {
+        smd::TrackBase::Done(Tracked::Managed(m)) => m,
+        smd::TrackBase::Done(Tracked::Untouched) => return None,
+        smd::TrackBase::Track(base) => {
+            let (Ok(lv), Ok(nv)) = (to_value(old_scale), to_value(new_scale)) else {
+                return None;
+            };
+            let t = Target {
+                descriptor,
+                api_version: smd::SCALE_API_VERSION,
+                kind: "Scale",
+                manager,
+                subresource: "scale",
+                scope: FieldScope::All,
+                now,
+                empty: None,
+                registry: None,
+            };
+            match smd::track_update_with_base(&t, base, &lv, &nv) {
+                Tracked::Managed(m) => m,
+                Tracked::Untouched => return None,
+            }
+        }
     };
     smd::scale_from_subresource_versions(
         parent_managed,

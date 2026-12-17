@@ -884,29 +884,34 @@ fn decompress_request_body(
     let cap = u64::try_from(max_bytes)
         .unwrap_or(u64::MAX)
         .saturating_add(1);
-    let mut out = Vec::with_capacity(raw.len().min(max_bytes));
     match encoding {
-        ContentEncoding::Identity => return Ok(raw),
+        ContentEncoding::Identity => Ok(raw),
         ContentEncoding::Zstd => {
-            let mut dec = zstd::stream::read::Decoder::new(raw.as_ref())
-                .map_err(|e| ApiError::bad_request(format!("invalid zstd request body: {e}")))?;
-            dec.window_log_max(MAX_REQUEST_ZSTD_WINDOW_LOG)
-                .map_err(|e| ApiError::bad_request(format!("invalid zstd request body: {e}")))?;
-            dec.take(cap)
-                .read_to_end(&mut out)
-                .map_err(|e| ApiError::bad_request(format!("invalid zstd request body: {e}")))?;
+            let out = crate::httpcache::zstd_decompress_bounded(
+                raw.as_ref(),
+                max_bytes,
+                MAX_REQUEST_ZSTD_WINDOW_LOG,
+            )
+            .map_err(|e| match e {
+                crate::httpcache::ZstdDecompressError::TooLarge => too_large(),
+                crate::httpcache::ZstdDecompressError::Invalid(msg) => {
+                    ApiError::bad_request(format!("invalid zstd request body: {msg}"))
+                }
+            })?;
+            Ok(Bytes::from(out))
         }
         ContentEncoding::Gzip => {
+            let mut out = Vec::with_capacity(raw.len().min(max_bytes));
             let dec = flate2::read::MultiGzDecoder::new(raw.as_ref());
             dec.take(cap)
                 .read_to_end(&mut out)
                 .map_err(|e| ApiError::bad_request(format!("invalid gzip request body: {e}")))?;
+            if out.len() > max_bytes {
+                return Err(too_large());
+            }
+            Ok(Bytes::from(out))
         }
     }
-    if out.len() > max_bytes {
-        return Err(too_large());
-    }
-    Ok(Bytes::from(out))
 }
 
 async fn read_body(
@@ -1061,9 +1066,81 @@ struct RequestMeta<'a> {
     accept: &'a str,
 }
 
-/// Serve under the deadline measured at receipt. A bounded handler owns
-/// its request so a pending write can settle after the timeout response.
-/// The response only needs the URI, the Accept header and the HEAD flag.
+/// Zero-allocation header snapshot for timeout error formatting (`HeaderValue`
+/// clones are `Bytes`-backed atomic refcounts; only multi-header `Accept`
+/// allocates a comma-joined `String`).
+enum TimeoutHeader {
+    Empty,
+    Single(http::HeaderValue),
+    Multi(String),
+}
+
+impl TimeoutHeader {
+    fn from_single(headers: &http::HeaderMap, name: http::header::HeaderName) -> Self {
+        headers.get(name).cloned().map_or(Self::Empty, Self::Single)
+    }
+
+    fn from_list(headers: &http::HeaderMap, name: &http::header::HeaderName) -> Self {
+        let mut iter = headers.get_all(name).iter();
+        let Some(first) = iter.next() else {
+            return Self::Empty;
+        };
+        if iter.next().is_none() {
+            return Self::Single(first.clone());
+        }
+        Self::Multi(header_list_cow(headers, name).into_owned())
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Empty => "",
+            Self::Single(v) => v.to_str().unwrap_or(""),
+            Self::Multi(s) => s.as_str(),
+        }
+    }
+}
+
+struct TimeoutMeta {
+    uri: http::Uri,
+    accept: TimeoutHeader,
+    user_agent: TimeoutHeader,
+}
+
+impl TimeoutMeta {
+    fn from_parts(parts: &http::request::Parts) -> Self {
+        Self {
+            uri: parts.uri.clone(),
+            accept: TimeoutHeader::from_list(&parts.headers, &http::header::ACCEPT),
+            user_agent: TimeoutHeader::from_single(&parts.headers, http::header::USER_AGENT),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn timeout_response(&self, head: bool, e: &ApiError) -> (Response<ResBody>, bool) {
+        let target = self
+            .uri
+            .path_and_query()
+            .map_or("/", http::uri::PathAndQuery::as_str);
+        (
+            build(
+                error_response_for_request(
+                    self.accept.as_str(),
+                    target,
+                    self.user_agent.as_str(),
+                    e,
+                ),
+                head,
+            ),
+            false,
+        )
+    }
+}
+
+/// Serve under the deadline measured at receipt. Non-mutating bounded requests
+/// run pinned in place (no `Box::pin`, single URL parse threaded into APF and
+/// REST); mutating requests run via `serve_detached` so a pending write can
+/// settle after the timeout response.
 async fn serve_received<S>(
     shared: &Arc<Shared<S>>,
     peer: &Arc<ConnPeer>,
@@ -1071,32 +1148,28 @@ async fn serve_received<S>(
     body: Incoming,
     head: bool,
     received: crate::request_deadline::Received,
+    parsed: Result<(rk_wire::RequestInfo<'_>, Option<rk_wire::WireError>), rk_wire::WireError>,
 ) -> (Response<ResBody>, bool)
 where
     S: KvStore + 'static,
     S::Watch: 'static,
 {
     if !received.is_bounded() {
-        return handle_request(shared, peer, parts, body).await;
+        return handle_request_parsed(shared, peer, parts, body, parsed).await;
     }
-    let uri = parts.uri.clone();
-    let accept = header_list_cow(&parts.headers, &http::header::ACCEPT).into_owned();
-    let user_agent = header_from(&parts.headers, http::header::USER_AGENT).to_owned();
+    let meta = TimeoutMeta::from_parts(&parts);
+    if !received.is_mutating() {
+        return received
+            .serve(
+                handle_request_parsed(shared, peer, parts, body, parsed),
+                |e| meta.timeout_response(head, &e),
+            )
+            .await;
+    }
     let (shared, peer) = (Arc::clone(shared), Arc::clone(peer));
     let handler = async move { handle_request(&shared, &peer, parts, body).await };
     received
-        .serve_detached(handler, |e| {
-            let target = uri
-                .path_and_query()
-                .map_or("/", http::uri::PathAndQuery::as_str);
-            (
-                build(
-                    error_response_for_request(&accept, target, &user_agent, &e),
-                    head,
-                ),
-                false,
-            )
-        })
+        .serve_detached(handler, |e| meta.timeout_response(head, &e))
         .await
 }
 
@@ -1143,11 +1216,16 @@ where
     let raw_method = parts.method.as_str();
     let method = Method::parse(raw_method);
     let head = method == Method::Head;
-    let target = parts
-        .uri
+    // Clone the `Bytes`-backed `Uri` (zero heap allocation) so `target` and
+    // `parsed_url` can borrow from it while `parts` moves into `serve_received`.
+    let uri = parts.uri.clone();
+    let target = uri
         .path_and_query()
         .map_or("/", http::uri::PathAndQuery::as_str);
-    let received = crate::Received::at(method, target);
+    let mut url_scratch = rk_wire::UrlScratch::new();
+    let parsed_url =
+        rk_wire::parse_request_with_body_allow_dots_lenient(method, target, false, &mut url_scratch);
+    let received = crate::Received::from_parsed(parsed_url.as_ref());
     let is_head_verb = rk_wire::non_resource_verb(raw_method) == "head";
     let obs_capture = shared.observer.is_some().then(|| {
         let accept = header_list_cow(&parts.headers, &http::header::ACCEPT);
@@ -1187,7 +1265,7 @@ where
     });
     let ((mut resp, dry_run), authn_warnings) = match received {
         Ok(start) => {
-            let served = serve_received(&shared, &peer, parts, body, head, start);
+            let served = serve_received(&shared, &peer, parts, body, head, start, parsed_url);
             crate::webhook::scope_request_warnings(served).await
         }
         Err(e) => {
@@ -1267,14 +1345,36 @@ pub fn extract_authorization_header(headers: &http::HeaderMap) -> Option<String>
     extract_authorization_header_borrowed(headers).map(str::to_owned)
 }
 
-// One linear request flow (authn → impersonation → proxies → APF → body →
-// pipeline); splitting it would only thread its locals through helpers.
-#[allow(clippy::too_many_lines)]
 async fn handle_request<S>(
     shared: &Arc<Shared<S>>,
     peer: &ConnPeer,
     parts: http::request::Parts,
     body: Incoming,
+) -> (Response<ResBody>, bool)
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    let method = Method::parse(parts.method.as_str());
+    let uri = parts.uri.clone();
+    let target = uri
+        .path_and_query()
+        .map_or("/", http::uri::PathAndQuery::as_str);
+    let mut url_scratch = rk_wire::UrlScratch::new();
+    let parsed =
+        rk_wire::parse_request_with_body_allow_dots_lenient(method, target, false, &mut url_scratch);
+    handle_request_parsed(shared, peer, parts, body, parsed).await
+}
+
+// One linear request flow (authn → impersonation → proxies → APF → body →
+// pipeline); splitting it would only thread its locals through helpers.
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+async fn handle_request_parsed<S>(
+    shared: &Arc<Shared<S>>,
+    peer: &ConnPeer,
+    parts: http::request::Parts,
+    body: Incoming,
+    parsed: Result<(rk_wire::RequestInfo<'_>, Option<rk_wire::WireError>), rk_wire::WireError>,
 ) -> (Response<ResBody>, bool)
 where
     S: KvStore + 'static,
@@ -1404,8 +1504,14 @@ where
             return (resp, false);
         }
     }
-    let apf_req = crate::rest::apf_request_info(raw_method, method, target, &parts.uri, &identity);
-    let permit = match shared.apf.acquire(&apf_req, WorkEstimate::single()).await {
+    let apf_fut = crate::rest::with_apf_request_info_parsed(
+        raw_method,
+        target,
+        parsed.as_ref(),
+        &identity,
+        |apf_req| shared.apf.acquire_ref(apf_req, WorkEstimate::single()),
+    );
+    let permit = match apf_fut.await {
         Ok(p) => p,
         Err(err) => return (apf_rejected_response(&err, head), false),
     };
@@ -1435,11 +1541,22 @@ where
         if_none_match: if_none_match.as_ref(),
         accept_encoding: accept_encoding.as_ref(),
     };
-    let resp = match shared
-        .pipeline
-        .handle_with_method_shared(raw_method, &rest)
-        .await
-    {
+    let reply = if method == Method::Delete && !body.is_empty() {
+        shared
+            .pipeline
+            .handle_with_method_shared(raw_method, &rest)
+            .await
+    } else {
+        let parsed_ref = match parsed {
+            Ok((ref info, query_err)) => Ok((info, query_err)),
+            Err(ref e) => Err(e),
+        };
+        shared
+            .pipeline
+            .handle_parsed_with_method_shared(raw_method, &rest, parsed_ref)
+            .await
+    };
+    let resp = match reply {
         RestReply::Response(r) => {
             let mut resp = build(r, head);
             permit.write_http_headers(resp.headers_mut());

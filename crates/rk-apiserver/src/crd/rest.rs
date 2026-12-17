@@ -779,10 +779,9 @@ async fn collect_cr_list_page(
                 ApiError::internal(format!("failed to decode stored object: {err}"))
             })?;
             drop(e.value);
-            last_key = Some(key.clone());
             let mut obj = convert(stored, &r.crd, &r.ver)?;
             set_rv(&mut obj, &rv_string(mod_rev));
-            if sel.matches(&r.ver, &obj) {
+            let hit_limit = if sel.matches(&r.ver, &obj) {
                 items.push(obj);
                 if limit > 0 && items.len() >= limit {
                     if i + 1 < n || continue_after.is_some() {
@@ -790,8 +789,16 @@ async fn collect_cr_list_page(
                         *remaining = remaining_item_count
                             .map(|rem| rem.saturating_add(n.saturating_sub(i + 1) as u64));
                     }
-                    break;
+                    true
+                } else {
+                    false
                 }
+            } else {
+                false
+            };
+            last_key = Some(key);
+            if hit_limit {
+                break;
             }
         }
         return Ok((continue_after, last_key));

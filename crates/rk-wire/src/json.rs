@@ -357,6 +357,7 @@ trait DynJsonMsg {
     fn msg_schema(&self) -> Option<Schema>;
     fn field_count(&self) -> u8;
     fn visit_read(&self, idx: u8, op: &mut JsonReadOp<'_, '_>);
+    fn visit_all_read(&self, op: &mut JsonReadOp<'_, '_>);
     fn visit_write(&mut self, idx: u8, op: &mut JsonWriteOp<'_, '_, '_>);
     fn decode_union_top(
         &mut self,
@@ -432,6 +433,10 @@ impl<M: Message> DynJsonMsg for M {
 
     fn visit_read(&self, idx: u8, op: &mut JsonReadOp<'_, '_>) {
         self.visit_field(idx, op);
+    }
+
+    fn visit_all_read(&self, op: &mut JsonReadOp<'_, '_>) {
+        self.visit_fields(op);
     }
 
     fn visit_write(&mut self, idx: u8, op: &mut JsonWriteOp<'_, '_, '_>) {
@@ -514,10 +519,7 @@ fn write_message_dyn(w: &mut JsonWriter<'_>, m: &dyn DynJsonMsg) {
         schema,
         first: &mut first,
     });
-    let count = m.field_count();
-    for idx in 0..count {
-        m.visit_read(idx, &mut op);
-    }
+    m.visit_all_read(&mut op);
     w.out.push(b'}');
 }
 
@@ -571,10 +573,7 @@ fn write_fields_dyn(w: &mut JsonWriter<'_>, m: &dyn DynJsonMsg, first: &mut bool
         return;
     };
     let mut op = JsonReadOp::Field(FieldWriter { w, schema, first });
-    let count = m.field_count();
-    for idx in 0..count {
-        m.visit_read(idx, &mut op);
-    }
+    m.visit_all_read(&mut op);
 }
 
 /// Writes `,"name":` (comma unless first).

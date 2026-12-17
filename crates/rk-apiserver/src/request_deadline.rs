@@ -207,8 +207,19 @@ impl Received {
             false,
             &mut scratch,
         );
+        Self::from_parsed(parsed.as_ref())
+    }
+
+    /// Like [`Self::at`], reusing an already-parsed URL result so the HTTP
+    /// ingress parses the request target once across deadline, APF, and REST.
+    ///
+    /// # Errors
+    /// `400` for a malformed, nonempty `timeout` query parameter.
+    pub(crate) fn from_parsed(
+        parsed: Result<&(RequestInfo<'_>, Option<rk_wire::WireError>), &rk_wire::WireError>,
+    ) -> ApiResult<Self> {
         let (bound, timeout) = match parsed {
-            Ok((info, _)) => (Bound::of(&info)?, info.query.timeout),
+            Ok((info, _)) => (Bound::of(info)?, info.query.timeout),
             // An unroutable target is refused by the handler: bounded like
             // any ordinary request meanwhile.
             Err(_) => (
@@ -232,6 +243,15 @@ impl Received {
     #[must_use]
     pub const fn is_bounded(&self) -> bool {
         self.deadline.is_some()
+    }
+
+    /// Whether the request is a mutating verb (`create` / `update` / `patch` /
+    /// `delete` / `deletecollection`) that may leave storage commits or owed
+    /// quota work in flight past its deadline and therefore requires detached
+    /// settling ([`Self::serve_detached`]).
+    #[must_use]
+    pub(crate) const fn is_mutating(&self) -> bool {
+        matches!(self.deadline, Some((_, true, _)))
     }
 
     /// Enters the local handler after routing and queueing, before reading
