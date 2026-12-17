@@ -94,18 +94,19 @@ pub fn scan(layout: &Layout) -> (Scan, Vec<String>) {
 
 pub use crate::service::systemd_booted;
 
+const SCAN_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 fn unit_active(unit: &str) -> bool {
-    Command::new("systemctl")
-        .args(["is-active", unit])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .is_ok_and(|o| {
-            matches!(
-                String::from_utf8_lossy(&o.stdout).trim(),
-                "active" | "activating" | "deactivating" | "reloading" | "refreshing"
-            )
-        })
+    let mut cmd = Command::new("systemctl");
+    cmd.args(["is-active", unit])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    crate::service::command_output_with_timeout(&mut cmd, None, SCAN_CMD_TIMEOUT).is_ok_and(|o| {
+        matches!(
+            String::from_utf8_lossy(&o.stdout).trim(),
+            "active" | "activating" | "deactivating" | "reloading" | "refreshing"
+        )
+    })
 }
 
 /// PIDs (other than this process) whose executable is `bin` and that do not
@@ -275,11 +276,9 @@ const IPTABLES_FAMILIES: [(&str, [&str; 2]); 2] = [
 /// a legacy table module), or `None` when the tool is missing or fails.
 #[must_use]
 pub fn iptables_save(tool: &str) -> Option<String> {
-    let o = Command::new(format!("{tool}-save"))
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let mut cmd = Command::new(format!("{tool}-save"));
+    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+    let o = crate::service::command_output_with_timeout(&mut cmd, None, SCAN_CMD_TIMEOUT).ok()?;
     o.status
         .success()
         .then(|| String::from_utf8_lossy(&o.stdout).into_owned())
@@ -384,11 +383,11 @@ fn nft_tables(
     unprobed: &mut Vec<(String, String)>,
     warnings: &mut Vec<String>,
 ) -> Vec<(String, String)> {
-    let cli = Command::new("nft")
-        .args(["list", "tables"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
+    let mut cmd = Command::new("nft");
+    cmd.args(["list", "tables"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let cli = crate::service::command_output_with_timeout(&mut cmd, None, SCAN_CMD_TIMEOUT);
     if let Ok(o) = &cli {
         if o.status.success() {
             return parse_nft_tables(&String::from_utf8_lossy(&o.stdout));

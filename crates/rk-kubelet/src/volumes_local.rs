@@ -391,8 +391,12 @@ fn write_marker_file(dir: &File, name: &str, marker: &Marker) -> Result<()> {
     let mut file = File::from(fd);
     file.write_all(&marker.encode())
         .map_err(|e| local_err(format!("write local marker {name:?}: {e}")))?;
+    file.sync_all()
+        .map_err(|e| local_err(format!("fsync local marker {name:?}: {e}")))?;
     renameat(dir, tmp.as_str(), dir, name)
         .map_err(|e| local_err(format!("rename local marker {name:?}: {e}")))?;
+    dir.sync_all()
+        .map_err(|e| local_err(format!("fsync local marker dir for {name:?}: {e}")))?;
     Ok(())
 }
 
@@ -493,10 +497,85 @@ pub(crate) fn select_block_fs(existing: Option<&str>, configured: &str) -> (Stri
     }
 }
 
+const PROBE_FS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const MKFS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+fn command_output_with_timeout(
+    cmd: &mut Command,
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read as _;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_reader = std::thread::Builder::new()
+        .name("local-vol-stdout".to_owned())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut r) = stdout_pipe {
+                drop(r.read_to_end(&mut buf));
+            }
+            buf
+        });
+    let stderr_reader = std::thread::Builder::new()
+        .name("local-vol-stderr".to_owned())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut r) = stderr_pipe {
+                drop(r.read_to_end(&mut buf));
+            }
+            buf
+        });
+    let deadline = Instant::now() + timeout;
+    let mut poll_delay = Duration::from_millis(1);
+    let status = loop {
+        match child.try_wait()? {
+            Some(st) => break st,
+            None => {
+                let now = Instant::now();
+                if now >= deadline {
+                    drop(child.kill());
+                    drop(child.wait());
+                    drop(stdout_reader);
+                    drop(stderr_reader);
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("command timed out after {}s", timeout.as_secs()),
+                    ));
+                }
+                std::thread::sleep(poll_delay.min(deadline.saturating_duration_since(now)));
+                poll_delay = (poll_delay * 2).min(Duration::from_millis(25));
+            }
+        }
+    };
+    let stdout = stdout_reader
+        .ok()
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_reader
+        .ok()
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 pub(crate) fn probe_block_fs(device: &str) -> Result<Option<String>> {
-    let output = Command::new("blkid")
-        .args(["-p", "-o", "value", "-s", "TYPE", device])
-        .output()
+    let mut cmd = Command::new("blkid");
+    cmd.args(["-p", "-o", "value", "-s", "TYPE", device]);
+    let output = command_output_with_timeout(&mut cmd, PROBE_FS_TIMEOUT)
         .map_err(|e| local_err(format!("probe filesystem {device}: run blkid: {e}")))?;
     if !output.status.success() {
         return Ok(None);
@@ -506,9 +585,9 @@ pub(crate) fn probe_block_fs(device: &str) -> Result<Option<String>> {
 }
 
 pub(crate) fn format_block_device(device: &str, fs_type: &str) -> Result<()> {
-    let output = Command::new("mkfs")
-        .args(["-t", fs_type, device])
-        .output()
+    let mut cmd = Command::new("mkfs");
+    cmd.args(["-t", fs_type, device]);
+    let output = command_output_with_timeout(&mut cmd, MKFS_TIMEOUT)
         .map_err(|e| local_err(format!("format block device {device}: run mkfs: {e}")))?;
     if !output.status.success() {
         return Err(local_err(format!(

@@ -731,7 +731,11 @@ fn write_and_rename(tmp: &Path, path: &Path, body: &str) -> std::io::Result<()> 
     f.write_all(body.as_bytes())?;
     f.write_all(b"\n")?;
     f.sync_all()?;
-    std::fs::rename(tmp, path)
+    std::fs::rename(tmp, path)?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
 }
 
 /// One stderr log line for `ev` (`None` when not logged).

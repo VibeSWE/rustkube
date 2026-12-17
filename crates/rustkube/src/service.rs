@@ -456,7 +456,13 @@ fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
         .and_then(|()| f.write_all(bytes))
         .and_then(|()| f.sync_all())
         .map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("rename to {}: {e}", path.display()))
+    std::fs::rename(&tmp, path).map_err(|e| format!("rename to {}: {e}", path.display()))?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::File::open(parent)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| format!("fsync {}: {e}", parent.display()))?;
+    }
+    Ok(())
 }
 
 /// `true` when systemd is PID 1 (`sd_booted`).
@@ -465,11 +471,98 @@ pub fn systemd_booted() -> bool {
     Path::new("/run/systemd/system").is_dir()
 }
 
+const SYSTEMCTL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Runs `cmd` with optional `stdin_data`, killing and reaping it if it does not
+/// exit within `timeout`.
+pub(crate) fn command_output_with_timeout(
+    cmd: &mut Command,
+    stdin_data: Option<Vec<u8>>,
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::{Read as _, Write as _};
+    use std::time::{Duration, Instant};
+
+    if stdin_data.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    let mut child = cmd.spawn()?;
+    let stdin_writer = match (child.stdin.take(), stdin_data) {
+        (Some(mut pipe), Some(data)) => Some(
+            std::thread::Builder::new()
+                .name("cmd-stdin".to_owned())
+                .stack_size(256 * 1024)
+                .spawn(move || drop(pipe.write_all(&data))),
+        ),
+        _ => None,
+    };
+    let stdout_reader = child.stdout.take().map(|mut pipe| {
+        std::thread::Builder::new()
+            .name("cmd-stdout".to_owned())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let mut buf = Vec::new();
+                drop(pipe.read_to_end(&mut buf));
+                buf
+            })
+    });
+    let stderr_reader = child.stderr.take().map(|mut pipe| {
+        std::thread::Builder::new()
+            .name("cmd-stderr".to_owned())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let mut buf = Vec::new();
+                drop(pipe.read_to_end(&mut buf));
+                buf
+            })
+    });
+    let deadline = Instant::now() + timeout;
+    let mut poll_delay = Duration::from_millis(1);
+    let status = loop {
+        match child.try_wait()? {
+            Some(st) => break st,
+            None => {
+                let now = Instant::now();
+                if now >= deadline {
+                    drop(child.kill());
+                    drop(child.wait());
+                    drop(stdin_writer);
+                    drop(stdout_reader);
+                    drop(stderr_reader);
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("command timed out after {}s", timeout.as_secs()),
+                    ));
+                }
+                std::thread::sleep(poll_delay.min(deadline.saturating_duration_since(now)));
+                poll_delay = (poll_delay * 2).min(Duration::from_millis(25));
+            }
+        }
+    };
+    if let Some(Ok(h)) = stdin_writer {
+        drop(h.join());
+    }
+    let stdout = stdout_reader
+        .and_then(Result::ok)
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_reader
+        .and_then(Result::ok)
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 fn systemctl(args: &[&str]) -> Result<(), String> {
-    let o = Command::new("systemctl")
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
+    let mut cmd = Command::new("systemctl");
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let o = command_output_with_timeout(&mut cmd, None, SYSTEMCTL_TIMEOUT)
         .map_err(|e| format!("systemctl: {e}"))?;
     if o.status.success() {
         Ok(())

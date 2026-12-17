@@ -3643,12 +3643,17 @@ impl PodRuntime for FakeRuntime {
                 let inner = Arc::clone(&self.inner);
                 let uid = pod_uid.to_owned();
                 let (tx, rx) = tokio::sync::oneshot::channel();
-                std::thread::spawn(move || {
-                    std::thread::sleep(d);
-                    let r = Self::remove_sandbox_now(&inner, &uid);
-                    drop(hold);
-                    drop(tx.send(r));
-                });
+                drop(
+                    std::thread::Builder::new()
+                        .name("fake-rm-sandbox".to_owned())
+                        .stack_size(512 * 1024)
+                        .spawn(move || {
+                            std::thread::sleep(d);
+                            let r = Self::remove_sandbox_now(&inner, &uid);
+                            drop(hold);
+                            drop(tx.send(r));
+                        }),
+                );
                 (None, Some(rx))
             }
         };

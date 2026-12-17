@@ -901,24 +901,29 @@ fn wait_exit(s: &ExecSession) -> Option<i32> {
 }
 
 fn spawn_reader(kind: StreamKind, fd: OwnedFd, tx: mpsc::SyncSender<(StreamKind, Vec<u8>)>) {
-    drop(std::thread::spawn(move || {
-        let mut f = File::from(fd);
-        let mut buf = vec![0u8; 16 * 1024];
-        loop {
-            match f.read(&mut buf) {
-                Ok(0) => return,
-                Ok(n) => {
-                    let chunk = buf.get(..n).unwrap_or_default().to_vec();
-                    if tx.send((kind, chunk)).is_err() {
-                        return;
+    drop(
+        std::thread::Builder::new()
+            .name("exec-reader".to_owned())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                let mut f = File::from(fd);
+                let mut buf = vec![0u8; 16 * 1024];
+                loop {
+                    match f.read(&mut buf) {
+                        Ok(0) => return,
+                        Ok(n) => {
+                            let chunk = buf.get(..n).unwrap_or_default().to_vec();
+                            if tx.send((kind, chunk)).is_err() {
+                                return;
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        // EIO on a pty master once the slave side closed: end of output.
+                        Err(_) => return,
                     }
                 }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                // EIO on a pty master once the slave side closed: end of output.
-                Err(_) => return,
-            }
-        }
-    }));
+            }),
+    );
 }
 
 /// Copies the session's output to `out` / `err` until both streams hit EOF (or
@@ -951,7 +956,12 @@ fn pump_exec(
     };
     match stdin_w {
         Some(w) if forward_stdin => {
-            drop(std::thread::spawn(move || copy_stdin(w, tty)));
+            drop(
+                std::thread::Builder::new()
+                    .name("exec-stdin".to_owned())
+                    .stack_size(512 * 1024)
+                    .spawn(move || copy_stdin(w, tty)),
+            );
         }
         // Not forwarded: closing our end is EOF for the command.
         other => drop(other),
