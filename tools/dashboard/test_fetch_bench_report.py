@@ -27,7 +27,7 @@ def make_zip(files: dict[str, bytes]) -> bytes:
 
 
 class FetchBenchReportTests(unittest.TestCase):
-    def test_publishes_latest_successful_main_artifact_and_skips_unsafe_entries(self) -> None:
+    def test_publishes_latest_successful_artifact_and_skips_unsafe_entries(self) -> None:
         runs = {
             "workflow_runs": [
                 {"id": 103, "run_number": 5, "conclusion": "failure", "head_branch": "main", "head_sha": "c" * 40, "html_url": "https://example.invalid/103"},
@@ -77,9 +77,10 @@ class FetchBenchReportTests(unittest.TestCase):
                 "o/r", out_dir, "tok", fetch=fake_fetch, download=fake_download
             )
             self.assertTrue(meta["published"])
-            self.assertEqual(meta["run_id"], 101)
-            self.assertEqual(meta["run_number"], 3)
-            self.assertEqual(downloaded_urls, ["https://api.github.com/good"])
+            self.assertEqual(meta["run_id"], 102)
+            self.assertEqual(meta["run_number"], 4)
+            self.assertEqual(meta["head_branch"], "feature")
+            self.assertEqual(downloaded_urls, ["https://api.github.com/feature"])
             self.assertFalse((out_dir / "index.html").exists(), "Astro owns the benchmark page")
             self.assertEqual((out_dir / "cargo-vs-forge-report.html").read_bytes(), b"<!doctype html><html><body>bench ok</body></html>")
             self.assertTrue((out_dir / "benchmark-results.json").is_file())
@@ -88,6 +89,43 @@ class FetchBenchReportTests(unittest.TestCase):
             self.assertFalse((out_dir / "unexpected.txt").exists())
             saved_meta = json.loads((out_dir / "meta.json").read_text(encoding="utf-8"))
             self.assertTrue(saved_meta["published"])
+
+    def test_optional_preferred_branch_selects_older_main_run(self) -> None:
+        runs = {
+            "workflow_runs": [
+                {"id": 202, "run_number": 6, "conclusion": "success", "head_branch": "feature", "html_url": "https://example.invalid/202"},
+                {"id": 201, "run_number": 5, "conclusion": "success", "head_branch": "main", "html_url": "https://example.invalid/201"},
+            ]
+        }
+        artifacts = {
+            201: {"artifacts": [{"id": 1, "name": "cargo-vs-forge-report", "expired": False, "archive_download_url": "https://api.github.com/main"}]},
+            202: {"artifacts": [{"id": 2, "name": "cargo-vs-forge-report", "expired": False, "archive_download_url": "https://api.github.com/feature"}]},
+        }
+
+        def fake_fetch(url: str, token: str | None) -> dict:
+            if "/runs?" in url:
+                return runs
+            for rid, payload in artifacts.items():
+                if f"/runs/{rid}/artifacts" in url:
+                    return payload
+            raise AssertionError(f"unexpected url: {url}")
+
+        downloaded_urls: list[str] = []
+
+        def fake_download(url: str, token: str | None) -> bytes:
+            downloaded_urls.append(url)
+            return make_zip({
+                "cargo-vs-forge-report.html": b"<!doctype html><html><body>main ok</body></html>",
+            })
+
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = fetch_bench.publish_latest_bench_report(
+                "o/r", pathlib.Path(tmp) / "bench", "tok", preferred_branch="main",
+                fetch=fake_fetch, download=fake_download,
+            )
+            self.assertTrue(meta["published"])
+            self.assertEqual(meta["run_id"], 201)
+            self.assertEqual(downloaded_urls, ["https://api.github.com/main"])
 
     def test_fallback_metadata_on_no_artifacts_or_api_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

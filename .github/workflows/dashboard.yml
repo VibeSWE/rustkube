@@ -25,7 +25,6 @@ on:
       - Load test
       - Coverage
       - Benchmark (Cargo vs Forge)
-    branches: [main]
     types: [completed]
   schedule:
     - cron: "*/30 * * * *"
@@ -49,6 +48,13 @@ concurrency:
 jobs:
   build:
     name: Build and check Pages
+    # Other workflow_run triggers stay main-only; a successful Cargo vs Forge
+    # benchmark on any branch should publish its report to Pages.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      github.event.workflow_run.head_branch == 'main' ||
+      (github.event.workflow_run.name == 'Benchmark (Cargo vs Forge)' &&
+       github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
