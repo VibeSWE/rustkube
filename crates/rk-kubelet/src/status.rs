@@ -144,10 +144,6 @@ pub struct PodStatusInput {
     /// The pod is being terminated (deletion or terminal phase reached):
     /// containers will not be restarted.
     pub terminating: bool,
-    /// During graceful deletion the phase remains non-terminal. Unprobed
-    /// pods become unready immediately. A live readiness probe continues
-    /// reporting serving health independently of EndpointSlice readiness.
-    pub deleting: bool,
     /// Pod-level failure (e.g. `activeDeadlineSeconds` exceeded): `(reason, message)`.
     pub failed: Option<(String, String)>,
     /// Message for `status.message` / `reason` when not failed.
@@ -1034,49 +1030,28 @@ fn names(vs: &[&ContainerView]) -> String {
     format!("[{}]", n.join(" "))
 }
 
-/// Only app and restartable init containers can supply continuing serving
-/// health. EndpointSlice already removes terminating pods from ordinary
-/// routing via the deletion timestamp, even when a probe is still healthy.
-fn has_readiness_probe(pod: &v1::Pod) -> bool {
-    pod.spec
-        .containers
-        .as_deref()
-        .unwrap_or_default()
-        .iter()
-        .chain(pod.spec.init_containers.iter().filter(|c| is_sidecar(c)))
-        .any(|c| c.readiness_probe.is_some())
-}
-
-/// Mark graceful deletion from the latest local observation. A fresh
-/// runtime listing belongs to the kill path. Do not regenerate phase,
-/// attempt history, IPs or unrelated conditions while it is pending.
-pub(crate) fn graceful_deletion_status(pod: &v1::Pod, now: Time) -> Option<v1::PodStatus> {
-    if has_readiness_probe(pod)
-        || pod.status.phase.is_empty()
+/// Advance `observedGeneration` on graceful deletion from the latest local
+/// observation without waiting for the kill path's runtime listing.
+///
+/// Upstream `SyncTerminatingPod` (`pkg/kubelet/kubelet.go:2362-2366`) never
+/// forces `Ready` / `ContainersReady` / `containerStatuses[].ready` to `false`
+/// on `deletionTimestamp` — running containers keep their serving readiness
+/// (whether probed or unprobed) so the `EndpointSlice` controller emits
+/// `{ready: false, serving: true, terminating: true}` for KEP-1669 fallback
+/// routing until a probe fails or the container actually stops.
+pub(crate) fn graceful_deletion_status(pod: &v1::Pod) -> Option<v1::PodStatus> {
+    if pod.status.phase.is_empty()
         || is_terminal_phase(&pod.status.phase)
+        || pod.metadata.generation == 0
+        || pod.status.observed_generation == pod.metadata.generation
     {
         return None;
     }
     let mut status = pod.status.clone();
-    for c in status
-        .container_statuses
-        .iter_mut()
-        .chain(&mut status.init_container_statuses)
-        .chain(&mut status.ephemeral_container_statuses)
-    {
-        c.ready = false;
-    }
-    for ty in ["ContainersReady", "Ready"] {
-        let mut new = condition(ty, false, "PodTerminating", "Pod is terminating");
-        new.observed_generation = pod.metadata.generation;
-        new.last_transition_time = now;
-        if let Some(old) = status.conditions.iter_mut().find(|c| c.type_ == ty) {
-            if old.status == new.status {
-                new.last_transition_time = old.last_transition_time;
-            }
-            *old = new;
-        } else {
-            status.conditions.push(new);
+    status.observed_generation = pod.metadata.generation;
+    for c in &mut status.conditions {
+        if kubelet_owned_condition(&c.type_) || c.type_ == "PodScheduled" {
+            c.observed_generation = pod.metadata.generation;
         }
     }
     Some(status)
@@ -1331,18 +1306,12 @@ fn pod_conditions(
             &init_msg,
         ));
         let msg = format!("containers with unready status: {}", names(&unready));
-        let deleting = input.deleting && !has_readiness_probe(pod);
-        let containers_ready = unready.is_empty() && init_done && !deleting;
-        let reason = if deleting {
-            "PodTerminating"
-        } else {
-            "ContainersNotReady"
-        };
+        let containers_ready = unready.is_empty() && init_done;
         conds.push(condition(
             "ContainersReady",
             containers_ready,
-            reason,
-            if deleting { "Pod is terminating" } else { &msg },
+            "ContainersNotReady",
+            &msg,
         ));
         // `readiness_gates_ok` is pure: evaluating it only when it decides
         // the outcome yields the same condition.
@@ -1357,8 +1326,8 @@ fn pod_conditions(
             conds.push(condition(
                 "Ready",
                 containers_ready,
-                reason,
-                if deleting { "Pod is terminating" } else { &msg },
+                "ContainersNotReady",
+                &msg,
             ));
         }
     }
@@ -1485,25 +1454,16 @@ fn compute_pod_status_tracked(
     let phase = compute_phase(pod, input);
     let terminal = is_terminal_phase(phase);
     let Reconciled {
-        init: mut init_statuses,
-        app: mut app_statuses,
+        init: init_statuses,
+        app: app_statuses,
         init_done,
     } = reconcile(pod, input, terminal);
 
-    let mut ephemeral_statuses: Vec<v1::ContainerStatus> = input
+    let ephemeral_statuses: Vec<v1::ContainerStatus> = input
         .ephemeral
         .iter()
         .map(|v| container_status(v, "PodInitializing", Previous::ephemeral(pod, v)))
         .collect();
-    if input.deleting && !has_readiness_probe(pod) {
-        for s in init_statuses
-            .iter_mut()
-            .chain(&mut app_statuses)
-            .chain(&mut ephemeral_statuses)
-        {
-            s.ready = false;
-        }
-    }
 
     let mut clock_read = false;
     let reconciled = (init_statuses.as_slice(), app_statuses.as_slice());
@@ -1656,7 +1616,6 @@ fn same_input(a: &PodStatusInput, b: &PodStatusInput) -> bool {
         pod_ips,
         start_time,
         terminating,
-        deleting,
         failed,
         message,
         ephemeral,
@@ -1664,7 +1623,6 @@ fn same_input(a: &PodStatusInput, b: &PodStatusInput) -> bool {
     } = a;
     *sandbox_ready == b.sandbox_ready
         && *terminating == b.terminating
-        && *deleting == b.deleting
         && *start_time == b.start_time
         && *host_ip == b.host_ip
         && *pod_ips == b.pod_ips
@@ -4118,7 +4076,7 @@ mod tests {
 
     /// One random change to the status input (or none).
     fn mutate_input(rng: &mut Rng, input: &mut PodStatusInput) {
-        match rng.below(11) {
+        match rng.below(10) {
             0..=2 => {
                 let i = rng.below(2);
                 mutate_view(rng, &mut input.app[i]);
@@ -4131,7 +4089,6 @@ mod tests {
                 };
             }
             5 => input.terminating = !input.terminating,
-            9 => input.deleting = !input.deleting,
             6 => {
                 input.failed = match input.failed {
                     Some(_) => None,
@@ -5861,6 +5818,74 @@ mod tests {
             vec![cs("s", "terminated", 0), cs("i", "terminated", 0)],
         );
         assert!(check_container_state_transition(&swapped, &swapped, &sidecar).is_err());
+    }
+
+    /// KEP-1669: graceful deletion never flips `Ready` / `ContainersReady` /
+    /// `containerStatuses[].ready` to `false` on a running pod (probed or
+    /// unprobed); it only advances `observedGeneration` when `generation`
+    /// moved ahead of `status.observedGeneration`.
+    #[test]
+    fn graceful_deletion_status_preserves_serving_readiness() {
+        let mut pod = v1::Pod::default();
+        pod.metadata.generation = 2;
+        pod.metadata.deletion_timestamp = Some(Time::from_unix(1_700_000_100, 0));
+        pod.status.phase = "Running".to_owned();
+        pod.status.observed_generation = 1;
+        pod.status.container_statuses.push(v1::ContainerStatus {
+            name: "app".to_owned(),
+            ready: true,
+            started: Some(true),
+            state: v1::ContainerState {
+                running: Some(Box::new(v1::ContainerStateRunning::default())),
+                ..v1::ContainerState::default()
+            },
+            ..v1::ContainerStatus::default()
+        });
+        pod.status.conditions = vec![
+            v1::PodCondition {
+                type_: "Ready".to_owned(),
+                status: "True".to_owned(),
+                observed_generation: 1,
+                ..v1::PodCondition::default()
+            },
+            v1::PodCondition {
+                type_: "ContainersReady".to_owned(),
+                status: "True".to_owned(),
+                observed_generation: 1,
+                ..v1::PodCondition::default()
+            },
+            v1::PodCondition {
+                type_: "PodScheduled".to_owned(),
+                status: "True".to_owned(),
+                observed_generation: 1,
+                ..v1::PodCondition::default()
+            },
+            v1::PodCondition {
+                type_: "example.com/custom-gate".to_owned(),
+                status: "True".to_owned(),
+                observed_generation: 1,
+                ..v1::PodCondition::default()
+            },
+        ];
+
+        let next = graceful_deletion_status(&pod).expect("observedGeneration update");
+        assert_eq!(next.observed_generation, 2);
+        assert!(next.container_statuses[0].ready);
+        for ty in ["Ready", "ContainersReady", "PodScheduled"] {
+            let c = next.conditions.iter().find(|c| c.type_ == ty).unwrap();
+            assert_eq!(c.status, "True", "{ty} must stay True while running");
+            assert_eq!(c.observed_generation, 2, "{ty} observedGeneration");
+        }
+        let custom = next
+            .conditions
+            .iter()
+            .find(|c| c.type_ == "example.com/custom-gate")
+            .unwrap();
+        assert_eq!(custom.observed_generation, 1);
+
+        // Once observedGeneration catches up, no extra write is emitted.
+        pod.status = next;
+        assert!(graceful_deletion_status(&pod).is_none());
     }
 }
 

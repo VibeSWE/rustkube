@@ -2483,3 +2483,236 @@ fn load_balancer_source_ranges_presence_flag_tracks_spec() {
         }
     }
 }
+
+/// KEP-1669: end-to-end two-node matrix covering all 5 upstream `sig-network`
+/// terminating-endpoints cases (`internalTrafficPolicy`/`externalTrafficPolicy`
+/// x `Cluster`/`Local`, plus `healthCheckNodePort` dropping to 0 on incremental
+/// transition from ready -> terminating-only while routing continues to the
+/// local terminating endpoint).
+#[test]
+fn kep1669_two_node_terminating_fallback_all_policies_and_healthcheck() {
+    let ep_ip = IpAddr::V4(Ipv4Addr::new(10, 244, 0, 5));
+    let expected = [BackendEndpoint::new(ep_ip, 80)];
+
+    let slice_with = |svc_name: &str, ready: bool, serving: bool, terminating: bool| {
+        make_slice(
+            "default",
+            &format!("{svc_name}-eps"),
+            svc_name,
+            "IPv4",
+            vec![EndpointPort {
+                name: Some("http".to_owned()),
+                protocol: Some("TCP".to_owned()),
+                port: Some(80),
+                app_protocol: None,
+            }],
+            vec![Endpoint {
+                addresses: Some(vec!["10.244.0.5".to_owned()]),
+                conditions: EndpointConditions {
+                    ready: Some(ready),
+                    serving: Some(serving),
+                    terminating: Some(terminating),
+                },
+                node_name: Some("node-0".to_owned()),
+                ..Endpoint::default()
+            }],
+        )
+    };
+
+    let cfg_n0 = ProxyConfig::for_node("node-0");
+    let cfg_n1 = ProxyConfig::for_node("node-1");
+
+    // 1. internalTrafficPolicy=Cluster: both local (node-0) and remote (node-1) fall back.
+    let svc_int_cluster = make_service(
+        "default",
+        "int-cluster",
+        ServiceSpec {
+            type_: "ClusterIP".to_owned(),
+            cluster_ip: "10.96.60.1".to_owned(),
+            internal_traffic_policy: Some("Cluster".to_owned()),
+            ports: vec![ServicePort {
+                name: "http".to_owned(),
+                protocol: "TCP".to_owned(),
+                port: 80,
+                target_port: IntOrString::from_int(80),
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+    );
+    let sl = slice_with("int-cluster", false, true, true);
+    let r0 = ProxyState::from_snapshots(
+        &cfg_n0,
+        std::slice::from_ref(&svc_int_cluster),
+        std::slice::from_ref(&sl),
+    );
+    let r1 = ProxyState::from_snapshots(&cfg_n1, &[svc_int_cluster], &[sl]);
+    assert_eq!(
+        &*r0.services.values().next().unwrap().internal_endpoints,
+        &expected
+    );
+    assert_eq!(
+        &*r1.services.values().next().unwrap().internal_endpoints,
+        &expected
+    );
+
+    // 2. internalTrafficPolicy=Local: node-0 falls back to local terminating; node-1 has 0.
+    let svc_int_local = make_service(
+        "default",
+        "int-local",
+        ServiceSpec {
+            type_: "ClusterIP".to_owned(),
+            cluster_ip: "10.96.60.2".to_owned(),
+            internal_traffic_policy: Some("Local".to_owned()),
+            ports: vec![ServicePort {
+                name: "http".to_owned(),
+                protocol: "TCP".to_owned(),
+                port: 80,
+                target_port: IntOrString::from_int(80),
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+    );
+    let sl = slice_with("int-local", false, true, true);
+    let r0 = ProxyState::from_snapshots(
+        &cfg_n0,
+        std::slice::from_ref(&svc_int_local),
+        std::slice::from_ref(&sl),
+    );
+    let r1 = ProxyState::from_snapshots(&cfg_n1, &[svc_int_local], &[sl]);
+    assert_eq!(
+        &*r0.services.values().next().unwrap().internal_endpoints,
+        &expected
+    );
+    assert!(
+        r1.services
+            .values()
+            .next()
+            .unwrap()
+            .internal_endpoints
+            .is_empty()
+    );
+
+    // 3. externalTrafficPolicy=Cluster (NodePort): both node-0 and node-1 fall back.
+    let svc_ext_cluster = make_service(
+        "default",
+        "ext-cluster",
+        ServiceSpec {
+            type_: "NodePort".to_owned(),
+            cluster_ip: "10.96.60.3".to_owned(),
+            external_traffic_policy: "Cluster".to_owned(),
+            ports: vec![ServicePort {
+                name: "http".to_owned(),
+                protocol: "TCP".to_owned(),
+                port: 80,
+                target_port: IntOrString::from_int(80),
+                node_port: 30_180,
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+    );
+    let sl = slice_with("ext-cluster", false, true, true);
+    let r0 = ProxyState::from_snapshots(
+        &cfg_n0,
+        std::slice::from_ref(&svc_ext_cluster),
+        std::slice::from_ref(&sl),
+    );
+    let r1 = ProxyState::from_snapshots(&cfg_n1, &[svc_ext_cluster], &[sl]);
+    assert_eq!(
+        &*r0.services.values().next().unwrap().external_endpoints,
+        &expected
+    );
+    assert_eq!(
+        &*r1.services.values().next().unwrap().external_endpoints,
+        &expected
+    );
+
+    // 4. externalTrafficPolicy=Local (NodePort): node-0 falls back locally; node-1 has 0 external.
+    let svc_ext_local = make_service(
+        "default",
+        "ext-local",
+        ServiceSpec {
+            type_: "NodePort".to_owned(),
+            cluster_ip: "10.96.60.4".to_owned(),
+            external_traffic_policy: "Local".to_owned(),
+            ports: vec![ServicePort {
+                name: "http".to_owned(),
+                protocol: "TCP".to_owned(),
+                port: 80,
+                target_port: IntOrString::from_int(80),
+                node_port: 30_181,
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+    );
+    let sl = slice_with("ext-local", false, true, true);
+    let r0 = ProxyState::from_snapshots(
+        &cfg_n0,
+        std::slice::from_ref(&svc_ext_local),
+        std::slice::from_ref(&sl),
+    );
+    let r1 = ProxyState::from_snapshots(&cfg_n1, &[svc_ext_local], &[sl]);
+    assert_eq!(
+        &*r0.services.values().next().unwrap().external_endpoints,
+        &expected
+    );
+    assert!(
+        r1.services
+            .values()
+            .next()
+            .unwrap()
+            .external_endpoints
+            .is_empty()
+    );
+
+    // 5. LoadBalancer + externalTrafficPolicy=Local + healthCheckNodePort:
+    //    incremental ready -> terminating-only transition MUST emit a non-empty diff
+    //    so HealthCheckServerManager flips 200 -> 503 while external_endpoints keeps
+    //    routing to the local terminating endpoint!
+    let svc_hc = make_service(
+        "default",
+        "lb-hc",
+        ServiceSpec {
+            type_: "LoadBalancer".to_owned(),
+            cluster_ip: "10.96.60.5".to_owned(),
+            external_traffic_policy: "Local".to_owned(),
+            health_check_node_port: 31_669,
+            ports: vec![ServicePort {
+                name: "http".to_owned(),
+                protocol: "TCP".to_owned(),
+                port: 80,
+                target_port: IntOrString::from_int(80),
+                node_port: 30_182,
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+    );
+    let sl_ready = slice_with("lb-hc", true, true, false);
+    let sl_term = slice_with("lb-hc", false, true, true);
+    let mut state = ProxyState::from_snapshots(&cfg_n0, std::slice::from_ref(&svc_hc), &[sl_ready]);
+    {
+        let rule = state.services.values().next().unwrap();
+        assert_eq!(rule.local_endpoint_count, 1);
+        assert_eq!(rule.local_ready_ips.len(), 1);
+        assert_eq!(&*rule.external_endpoints, &expected);
+    }
+    let (delta, _undo) = state.apply_dirty_services(&[rk_proxy_model::DirtyServiceInput {
+        namespace: "default",
+        name: "lb-hc",
+        service: Some(&svc_hc),
+        slices: &[&sl_term],
+    }]);
+    assert!(
+        !delta.is_empty(),
+        "ready -> terminating-only must produce a non-empty diff so healthCheckNodePort updates to 503"
+    );
+    let rule = state.services.values().next().unwrap();
+    assert_eq!(rule.local_endpoint_count, 0);
+    assert!(rule.local_ready_ips.is_empty());
+    assert_eq!(&*rule.external_endpoints, &expected);
+    assert_eq!(&*rule.cluster_endpoints, &expected);
+}

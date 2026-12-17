@@ -1426,4 +1426,37 @@ mod tests {
         assert_eq!(hints_z.for_zones.len(), 1);
         assert_eq!(hints_z.for_zones[0].name, "zone-1");
     }
+
+    #[test]
+    fn kep1669_terminating_pod_conditions_track_ready_serving_terminating() {
+        let mut s = svc(&[("app", "web")]);
+        let mut p = pod("web-0", "10.0.0.2", true, Some(8080)).0.clone();
+
+        // Running + Ready + not deleting -> ready=true, serving=true, terminating=false.
+        let ep_ready = pod_to_endpoint(&p, &s, None, "IPv4");
+        assert_eq!(ep_ready.conditions.ready, Some(true));
+        assert_eq!(ep_ready.conditions.serving, Some(true));
+        assert_eq!(ep_ready.conditions.terminating, Some(false));
+
+        // Running + Ready + deleting -> ready=false, serving=true, terminating=true (KEP-1669 fallback).
+        p.metadata.deletion_timestamp = Some(rk_api_meta::Time::from_unix_seconds(1_700_000_100));
+        let ep_term_serving = pod_to_endpoint(&p, &s, None, "IPv4");
+        assert_eq!(ep_term_serving.conditions.ready, Some(false));
+        assert_eq!(ep_term_serving.conditions.serving, Some(true));
+        assert_eq!(ep_term_serving.conditions.terminating, Some(true));
+
+        // Running + NotReady + deleting -> ready=false, serving=false, terminating=true.
+        p.status.conditions.clear();
+        let ep_term_unready = pod_to_endpoint(&p, &s, None, "IPv4");
+        assert_eq!(ep_term_unready.conditions.ready, Some(false));
+        assert_eq!(ep_term_unready.conditions.serving, Some(false));
+        assert_eq!(ep_term_unready.conditions.terminating, Some(true));
+
+        // publishNotReadyAddresses forces ready=true while keeping serving=false, terminating=true.
+        s.spec.publish_not_ready_addresses = true;
+        let ep_publish = pod_to_endpoint(&p, &s, None, "IPv4");
+        assert_eq!(ep_publish.conditions.ready, Some(true));
+        assert_eq!(ep_publish.conditions.serving, Some(false));
+        assert_eq!(ep_publish.conditions.terminating, Some(true));
+    }
 }
