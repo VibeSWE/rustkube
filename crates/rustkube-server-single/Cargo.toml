@@ -24,7 +24,11 @@ path = "src/main.rs"
 # `--cri-endpoint <socket>` (`RuntimeMode::Cri`). Never a default feature:
 # the default `rustkube-server-single` build does not contain it.
 [features]
-default = []
+default = ["mimalloc"]
+# Use `mimalloc` as the process global allocator (default). Disable via
+# `--no-default-features` to fall back to the system allocator (glibc +
+# adaptive `malloc_trim(0)`).
+mimalloc = ["dep:mimalloc"]
 # Embed the prebuilt web console. Serving it also requires --enable-console.
 console = []
 cri = [
@@ -45,6 +49,7 @@ http-body = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }
+mimalloc = { workspace = true, optional = true }
 rk-admission.workspace = true
 rk-apf.workspace = true
 rk-api-apps.workspace = true
