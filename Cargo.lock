@@ -2204,6 +2204,7 @@ dependencies = [
  "rk-dst",
  "rk-mvcc-cacher",
  "rk-raft-store",
+ "rk-raft-store-snapshot",
  "rk-store-api",
  "rk-wal",
  "rustix 1.1.6",

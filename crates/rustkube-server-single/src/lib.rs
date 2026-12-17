@@ -96,6 +96,7 @@ pub mod node_metrics;
 pub mod node_network;
 mod node_proxy;
 pub mod node_role;
+mod snapshot_scheduler;
 // Split into its own crate so it compiles in parallel with rk-apiserver;
 // `crate::node_stream::…` paths stay valid.
 use rustkube_server_node_stream as node_stream;
@@ -120,6 +121,7 @@ mod vap_schema;
 pub mod volume_controllers;
 pub mod webhook_auth;
 
+pub use crate::snapshot_scheduler::{DEFAULT_SNAPSHOT_RETENTION, SnapshotScheduleConfig};
 #[cfg(target_os = "linux")]
 pub use addons::{describe_socket_lb_wiring, proxy_controller_config};
 pub use audit::{
