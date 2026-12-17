@@ -1341,7 +1341,7 @@ fn pa7_cr_scale_keeps_declared_noscale_version_and_drops_retired_version() {
 
 #[test]
 fn apply_crd_with_polymorphic_openapi_schema_fields() {
-    let api = ApiPipeline::new(MvccCacher::new());
+    let api = crate::crd::api();
     let target = "/apis/apiextensions.k8s.io/v1/customresourcedefinitions/widgets.keda.sh?fieldManager=keda-installer&force=true";
     let crd_yaml = r#"apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
@@ -1384,26 +1384,13 @@ spec:
                 type: array
                 items:
                   type: string
-              tuple:
-                type: array
-                items:
-                - type: string
-                - type: integer
               labels:
                 type: object
                 additionalProperties:
                   type: string
-              strictObj:
+              strictMap:
                 type: object
                 additionalProperties: false
-                properties:
-                  a:
-                    type: string
-                  b:
-                    type: string
-                dependencies:
-                  a:
-                  - b
 "#;
 
     let created = apply(&api, target, crd_yaml);
@@ -1414,20 +1401,66 @@ spec:
     assert_eq!(spec_props["retries"]["default"], json!(3));
     assert_eq!(spec_props["enabled"]["default"], json!(true));
     assert_eq!(spec_props["tags"]["items"]["type"], json!("string"));
-    assert_eq!(spec_props["tuple"]["items"][1]["type"], json!("integer"));
     assert_eq!(
         spec_props["labels"]["additionalProperties"]["type"],
         json!("string")
     );
     assert_eq!(
-        spec_props["strictObj"]["additionalProperties"],
+        spec_props["strictMap"]["additionalProperties"],
         json!(false)
     );
-    assert_eq!(spec_props["strictObj"]["dependencies"]["a"], json!(["b"]));
 
     // Re-applying the same CRD must succeed idempotently.
     let again = apply(&api, target, crd_yaml);
     assert_eq!(again.code, 200, "SSA re-apply CRD: {}", again.body);
+
+    // Non-structural polymorphic branches (`items` array form, `dependencies` string array)
+    // must pass SSA schema decoding and reach CRD structural validation (422 Invalid),
+    // never fail earlier in SSA with a 400 type/field error.
+    let non_structural_target = "/apis/apiextensions.k8s.io/v1/customresourcedefinitions/nonstruct.keda.sh?fieldManager=keda-installer&force=true";
+    let non_structural_yaml = r#"apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: nonstruct.keda.sh
+spec:
+  group: keda.sh
+  scope: Namespaced
+  names:
+    plural: nonstruct
+    singular: nonstruct
+    kind: NonStruct
+  versions:
+  - name: v1alpha1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        properties:
+          spec:
+            type: object
+            properties:
+              tuple:
+                type: array
+                items:
+                - type: string
+                - type: integer
+            dependencies:
+              tuple:
+              - tuple
+"#;
+    let non_structural = apply(&api, non_structural_target, non_structural_yaml);
+    assert_eq!(
+        non_structural.code, 422,
+        "expected structural CRD validation 422 (not 400 SSA schema rejection): {}",
+        non_structural.body
+    );
+    assert_eq!(non_structural.body["reason"], json!("Invalid"));
+    let msg = non_structural.body["message"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains("forbidden in Kubernetes structural schemas"),
+        "expected structural validation error, got: {msg}"
+    );
 
     // Both OpenAPI v2 and v3 must publish untyped schemas (no "type" or "properties")
     // for apiextensions.v1 JSON and polymorphic union types, matching upstream Kubernetes.
