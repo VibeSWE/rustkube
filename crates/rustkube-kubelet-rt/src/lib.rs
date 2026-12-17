@@ -844,9 +844,9 @@ pub struct RtRuntimeConfig {
     /// killed or removed.
     pub pod_cgroup_root: Option<PinnedDir>,
     /// Reserved for future per-handler runtime dispatch. `rustkube-rt`
-    /// currently implements only the native sandbox handlers (`""`, `"runc"`),
-    /// so every other runtime handler is unconditionally rejected regardless of
-    /// entries in this set.
+    /// currently implements only the native sandbox handlers (`""`, `"runc"`,
+    /// `"test-handler"`), so every other runtime handler is unconditionally
+    /// rejected regardless of entries in this set.
     pub supported_runtime_handlers: std::collections::BTreeSet<String>,
     /// `rustkube-rt` runs containers in cgroup leaves it can rewrite
     /// (`--isolation full`): in-place pod resize is offered to the kubelet
@@ -1390,11 +1390,11 @@ pub fn grace_ms(grace: Duration) -> u32 {
 }
 
 /// `RuntimeClass` handlers served by `rustkube-rt` itself: the empty
-/// default handler and `runc` (the handler upstream conformance
-/// `RuntimeClass` fixtures name). Any other handler is rejected by
+/// default handler, `runc`, and `test-handler` (the handlers upstream
+/// conformance `RuntimeClass` fixtures name). Any other handler is rejected by
 /// [`sandbox_spec`] — the shipped kubelet never runs a pod that asked for
 /// another runtime (e.g. `kata`) on the native one.
-pub const NATIVE_RUNTIME_HANDLERS: [&str; 2] = ["", "runc"];
+pub const NATIVE_RUNTIME_HANDLERS: [&str; 3] = ["", "runc", "test-handler"];
 
 /// `true` if `handler` is one of [`NATIVE_RUNTIME_HANDLERS`].
 #[must_use]
@@ -7152,7 +7152,7 @@ mod tests {
 
     #[test]
     fn sandbox_spec_serves_only_native_runtime_handlers() {
-        for h in ["", "runc"] {
+        for h in ["", "runc", "test-handler"] {
             let sb = SandboxConfig {
                 pod_uid: "uid-1".to_owned(),
                 runtime_handler: h.to_owned(),
@@ -7199,7 +7199,7 @@ mod tests {
             e.detail()
         );
         // Native handlers pass validation and reach the (absent) runtime.
-        for h in ["", "runc"] {
+        for h in ["", "runc", "test-handler"] {
             let native = SandboxConfig {
                 runtime_handler: h.to_owned(),
                 ..kata.clone()
@@ -7222,6 +7222,7 @@ mod tests {
         assert!(e.detail().contains("hostUsers: false"), "{}", e.detail());
         assert!(rt.runtime_handler_matches("", "runc"));
         assert!(rt.runtime_handler_matches("runc", ""));
+        assert!(rt.runtime_handler_matches("test-handler", "runc"));
         assert!(!rt.runtime_handler_matches("", "kata"));
         drop(rt);
         std::fs::remove_dir_all(&dir).ok();

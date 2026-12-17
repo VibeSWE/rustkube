@@ -983,6 +983,7 @@ impl core::fmt::Debug for AgentJoin {
 impl ServerConfig {
     pub(crate) fn registry_config(&self) -> Result<rustkube_oci::RegistryConfig, ServerError> {
         rustkube_oci::RegistryConfig::for_loopback_http(&self.insecure_registries)
+            .map(rustkube_oci::RegistryConfig::with_loopback_http_by_default)
             .map_err(|e| err_config(e.to_string()))
     }
 

@@ -344,6 +344,61 @@ fn quota_pod_count_is_enforced_and_released() {
     );
 }
 
+/// `count/resourceclaims.resource.k8s.io` must recount DRA's opt-in
+/// `resourceclaims` storage (not fall through to the CRD prefix, which counts
+/// 0 and would let a second claim pass after the replenishing recount).
+#[test]
+fn quota_count_resourceclaims_recounts_opt_in_dra_storage() {
+    let cfg = AdmissionConfig::none()
+        .with_plugin(BuiltinPlugin::BuiltinDefaulting, true)
+        .with_plugin(BuiltinPlugin::NamespaceLifecycle, true)
+        .with_plugin(BuiltinPlugin::ResourceQuota, true);
+    let a = ApiPipeline::new(MvccCacher::new())
+        .with_dynamic_resources()
+        .with_config(PipelineConfig {
+            elide_noop_updates: true,
+            admission: Some(AdmissionChain::with_config(cfg)),
+        });
+    namespace(&a, "dra-quota", &json!({}));
+    quota(
+        &a,
+        "dra-quota",
+        "object-count",
+        &json!({"count/resourceclaims.resource.k8s.io": "1"}),
+    );
+    let claims = "/apis/resource.k8s.io/v1/namespaces/dra-quota/resourceclaims";
+    let claim = |name: &str| {
+        json!({
+            "apiVersion": "resource.k8s.io/v1",
+            "kind": "ResourceClaim",
+            "metadata": {"name": name, "namespace": "dra-quota"},
+            "spec": {"devices": {"requests": [{
+                "name": "req-0",
+                "exactly": {"deviceClassName": "dra.example.com"}
+            }]}}
+        })
+    };
+    let (c, b) = req(&a, Method::Post, claims, &claim("claim-0"));
+    assert_eq!(c, 201, "{b}");
+    assert_eq!(
+        quota_status(&a, "dra-quota", "object-count")["used"]["count/resourceclaims.resource.k8s.io"],
+        "1"
+    );
+    let (c, b) = req(&a, Method::Post, claims, &claim("claim-1"));
+    assert_eq!(c, 403, "{b}");
+    assert_eq!(
+        b["message"],
+        "resourceclaims.resource.k8s.io \"claim-1\" is forbidden: exceeded quota: object-count, \
+         requested: count/resourceclaims.resource.k8s.io=1, \
+         used: count/resourceclaims.resource.k8s.io=1, \
+         limited: count/resourceclaims.resource.k8s.io=1"
+    );
+    assert_eq!(
+        quota_status(&a, "dra-quota", "object-count")["used"]["count/resourceclaims.resource.k8s.io"],
+        "1"
+    );
+}
+
 #[test]
 fn quota_compute_resources_with_limit_range_defaults() {
     let a = api();

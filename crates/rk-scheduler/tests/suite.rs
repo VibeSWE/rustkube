@@ -7283,10 +7283,10 @@ mod preemption_dra_integration {
             custom_claim,
         ))));
         core.on_pod_event(&added(PodObject(p_slot.clone())));
-        let CycleOutcome::Unschedulable(rep_slot) = core.schedule_one().unwrap() else {
-            panic!("slot `gpu` must NOT resolve `p-slot-gpu-fast-abc`");
-        };
-        assert!(rep_slot.plugins.contains(Plugin::DynamicResources));
+        assert!(
+            matches!(core.schedule_one(), Some(CycleOutcome::Skipped(_))),
+            "slot `gpu` must NOT resolve `p-slot-gpu-fast-abc` and must wait silently"
+        );
         assert_eq!(
             core.queue().location("ns/p-slot"),
             Some(QueueLocation::Unschedulable)
@@ -7319,6 +7319,60 @@ mod preemption_dra_integration {
             panic!("pod must requeue and bind once status.resourceClaimStatuses populates");
         };
         assert_eq!(req.key.as_ref(), "ns/p-slot");
+        assert_eq!(req.node, "n1");
+    }
+
+    /// Upstream `DynamicResources.PreEnqueue`: a pod with a template claim and
+    /// no generated `ResourceClaim` yet must wait silently (`Skipped`, no
+    /// `PodScheduled=False` / `FailedScheduling` report) until a status update
+    /// waives the claim (`resourceClaimName: None`), which requeues it to bind.
+    #[test]
+    fn dra_pre_enqueue_missing_template_waits_silently_then_binds_when_waived() {
+        let clock = FakeClock::new();
+        let mut core = SchedulerCore::new(&opts_preempt_dra(), Arc::clone(&clock));
+        core.on_node_event(&added(NodeObject(node("n1", "4", "8Gi"))));
+        let mut p = pod("ns", "p-waited", "500m", "512Mi");
+        p.spec.resource_claims = vec![PodResourceClaim {
+            name: "gpu".to_owned(),
+            resource_claim_name: None,
+            resource_claim_template_name: Some("missing-template".to_owned()),
+        }];
+        core.on_pod_event(&added(PodObject(p.clone())));
+
+        assert!(
+            matches!(core.schedule_one(), Some(CycleOutcome::Skipped(_))),
+            "unresolved template claim must be skipped without an unschedulable report"
+        );
+        assert_eq!(
+            core.queue().location("ns/p-waited"),
+            Some(QueueLocation::Unschedulable)
+        );
+        assert_eq!(
+            core.queue().attempts("ns/p-waited"),
+            Some(0),
+            "pre-enqueue wait must not count a scheduling attempt"
+        );
+
+        // The waiver update (`resourceClaimName: None`) wakes and requeues it.
+        clock.advance(Duration::from_secs(2));
+        let mut waived = p.clone();
+        waived.metadata.resource_version = next_rv();
+        waived.status.resource_claim_statuses = vec![PodResourceClaimStatus {
+            name: "gpu".to_owned(),
+            resource_claim_name: None,
+        }];
+        core.on_pod_event(&InformerEvent::Modified {
+            old: Arc::new(PodObject(p)),
+            new: Arc::new(PodObject(waived)),
+        });
+        assert_eq!(
+            core.queue().location("ns/p-waited"),
+            Some(QueueLocation::Active)
+        );
+        let CycleOutcome::Bind(req) = core.schedule_one().unwrap() else {
+            panic!("waived pod must schedule and bind");
+        };
+        assert_eq!(req.key.as_ref(), "ns/p-waited");
         assert_eq!(req.node, "n1");
     }
 
@@ -13528,18 +13582,13 @@ mod preemption_dra_integration {
                 }
                 core.on_pod_event(&added(PodObject(p.clone())));
 
-                let rep = match core.schedule_one() {
-                    Some(CycleOutcome::Unschedulable(rep)) => rep,
+                match core.schedule_one() {
+                    Some(CycleOutcome::Skipped(_)) => {}
                     other => panic!(
-                        "an unpublished template slot must not be guessed from the pod's claims: \
-                         {other:?}"
+                        "an unpublished template slot must wait silently without guessing from \
+                         the pod's claims: {other:?}"
                     ),
-                };
-                assert_eq!(
-                    rep.message,
-                    "0/1 nodes are available: pod \"ns/p-tpl\": ResourceClaim not created yet."
-                );
-                assert!(rep.plugins.contains(Plugin::DynamicResources));
+                }
                 assert_eq!(
                     core.queue().location("ns/p-tpl"),
                     Some(QueueLocation::Unschedulable)
@@ -15061,8 +15110,12 @@ mod preemption_dra_integration {
                 }];
                 core.on_pod_event(&added(PodObject(p_empty)));
                 assert!(
-                    matches!(core.schedule_one(), Some(CycleOutcome::Unschedulable(_))),
+                    matches!(core.schedule_one(), Some(CycleOutcome::Skipped(_))),
                     "explicitly empty resourceClaimName must NOT waive the template slot"
+                );
+                assert_eq!(
+                    core.queue().location("ns/p-empty-claim"),
+                    Some(QueueLocation::Unschedulable)
                 );
 
                 // Case 2: Invalid DNS-1123 subdomain name `Some("INVALID_CLAIM")`.
@@ -15078,8 +15131,12 @@ mod preemption_dra_integration {
                 }];
                 core.on_pod_event(&added(PodObject(p_bad)));
                 assert!(
-                    matches!(core.schedule_one(), Some(CycleOutcome::Unschedulable(_))),
+                    matches!(core.schedule_one(), Some(CycleOutcome::Skipped(_))),
                     "invalid resourceClaimName in pod status must be rejected"
+                );
+                assert_eq!(
+                    core.queue().location("ns/p-bad-claim"),
+                    Some(QueueLocation::Unschedulable)
                 );
             }
 

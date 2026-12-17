@@ -891,6 +891,19 @@ impl DraControllerState {
         self.prefilter_pod_at(pod, SystemTime::now())
     }
 
+    /// Upstream `DynamicResources.PreEnqueue`: rejects pods whose
+    /// `spec.resourceClaims` cannot be resolved yet (a missing
+    /// `status.resourceClaimStatuses` slot for a template claim returns
+    /// [`FailReason::DraClaimNotCreated`]) before a scheduling cycle reports
+    /// them as unschedulable.
+    ///
+    /// # Errors
+    ///
+    /// The [`FailReason`] explaining why the claim references are unresolved.
+    pub fn pre_enqueue_check(&self, pod: &Pod) -> Result<(), FailReason> {
+        self.claim_refs(pod).map(|_refs| ())
+    }
+
     /// [`Self::prefilter_pod`] with an explicit wall-clock `now` for the
     /// `bindingConditions` timeout.
     ///

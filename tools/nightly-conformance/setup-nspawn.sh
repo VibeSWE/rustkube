@@ -100,6 +100,11 @@ for M in rkA rkB; do
   mkdir -p "$R/etc/systemd/network"
   mkdir -p "$R/etc/systemd/system/system.slice.d"
   printf '[Slice]\nCPUWeight=100\n' > "$R/etc/systemd/system/system.slice.d/10-rk-cpu.conf"
+  # Minimal containerd config so upstream NodeSupportsPreconfiguredRuntimeClassHandler
+  # detects the `test-handler` RuntimeClass fixture instead of skipping it.
+  mkdir -p "$R/etc/containerd"
+  printf '[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.test-handler]\n' \
+    > "$R/etc/containerd/config.toml"
   printf '[Match]\nName=host0\n\n[Network]\nAddress=%s/24\nGateway=%s.1\nDNS=%s\n' "$IP" "$NET" "$DNS" > "$R/etc/systemd/network/10-host0.network"
   ssh-keygen -q -t ed25519 -N '' -f "$R/etc/ssh/ssh_host_ed25519_key" -C "$M"
   RKH=$(chroot "$R" getent passwd rk | cut -d: -f6)/.ssh   # the node user's ssh dir, inside the node root

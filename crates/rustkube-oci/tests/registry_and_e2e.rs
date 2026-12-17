@@ -2643,6 +2643,46 @@ async fn more_specific_node_credential_wins_over_broader_pod_secret() {
     assert!(authed.load(Ordering::SeqCst) >= 1);
 }
 
+/// Kubelet/agent enable loopback HTTP by default: a private registry on
+/// `localhost:<port>` challenges with 401 Basic and the pull succeeds with
+/// the configured credentials without listing the authority in
+/// `insecure_registries`.
+#[tokio::test]
+async fn private_pull_over_loopback_http_by_default_retries_with_basic_auth() {
+    let (addr, authed) =
+        start_basic_auth_registry("org/app:v1", vec![basic_header("user", "pass")]).await;
+    let registry = format!("localhost:{}", addr.port());
+    let creds = RegistryCredentials::basic("user", "pass");
+    let mut store = AuthStore::new();
+    store.insert(&registry, creds.clone());
+    let cfg = RegistryConfig::default()
+        .with_auth_store(store)
+        .with_loopback_http_by_default();
+    assert!(
+        cfg.insecure_registries.is_empty(),
+        "loopback HTTP is enabled without an explicit insecure registry"
+    );
+    let tmp_root = make_temp_dir("loopback-http-default");
+    let puller = ImagePuller::new(
+        RegistryClient::new(cfg).unwrap(),
+        ImageStore::open(&tmp_root).unwrap(),
+    );
+    let (pulled, outcome) = puller
+        .pull_for_platform_with_auth_outcome(
+            &format!("{registry}/org/app:v1"),
+            &Platform::linux_amd64(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pulled.layer_dirs.len(), 1);
+    assert_eq!(
+        outcome,
+        PullAuthOutcome::NodeAuth(creds.cache_fingerprint())
+    );
+    assert!(authed.load(Ordering::SeqCst) >= 1);
+    drop(std::fs::remove_dir_all(&tmp_root));
+}
+
 #[tokio::test]
 async fn node_only_private_pull_is_node_auth_never_anonymous() {
     let (addr, _) =
