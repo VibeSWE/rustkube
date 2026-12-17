@@ -63,6 +63,11 @@ Commands:
       Check that every RBAC migration marker is reserved in
       migrations/ledger.toml and lands in ledger order.
 
+  harness-check [--part <lint|harness|all>] [--jobs <N>] [--root <dir>]
+      Run all Tier-1 Python/shell/JSON harness checks in parallel across CPU
+      cores (native serde_json checks, single batched py_compile, parallel
+      bash -n and unittest/self-test worker pool).
+
   conformance-ratchet <sync|run|verify|apply-report> [options]
   conformance-ratchet --from-e2e-dry-run <path> [options]
       Populate conformance/ledger.toml from upstream e2e.test, run unmodified
@@ -148,6 +153,7 @@ fn main() -> ExitCode {
         "ci-fast" => run_ci_fast(&rest),
         "regen-surface" => run_regen_surface(&rest),
         "migration-ledger" => run_migration_ledger(&rest),
+        "harness-check" => run_harness_check(&rest),
         "conformance-ratchet" => run_conformance_ratchet(&rest),
         "-h" | "--help" | "help" => {
             print!("{USAGE}");
@@ -163,6 +169,14 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+type GateResult = (&'static str, Result<(), String>, u128);
+
+fn timed_gate(name: &'static str, f: impl FnOnce() -> Result<(), String>) -> GateResult {
+    let start = Instant::now();
+    let res = f();
+    (name, res, start.elapsed().as_millis())
 }
 
 fn run_ci_fast(args: &[String]) -> Result<(), String> {
@@ -196,47 +210,64 @@ fn run_ci_fast(args: &[String]) -> Result<(), String> {
     }
 
     let total_start = Instant::now();
-    let mut failures = Vec::new();
-
-    run_ci_fast_gate("doc-lint", || run_doc_lint_cmd(&doc_args), &mut failures);
-    run_ci_fast_gate("dep-lint", || run_dep_lint(&dep_args), &mut failures);
-    run_ci_fast_gate("perf-lint", || run_perf_lint_cmd(&perf_args), &mut failures);
-    run_ci_fast_gate(
-        "apigen --check",
-        || {
-            xtask::apigen::parse_args(&apigen_args)
-                .and_then(|o| xtask::apigen::run(&o))
-                .map(|report| print!("{report}"))
-        },
-        &mut failures,
-    );
-    run_ci_fast_gate(
-        "ledger-check",
-        || run_ledger_check(&ledger_args),
-        &mut failures,
-    );
     let root = opts.root.unwrap_or_else(|| PathBuf::from("."));
-    run_ci_fast_gate(
-        "regen-surface --check",
-        || {
-            let o = xtask::served_surface::Options {
-                root: Some(root.clone()),
-                check: true,
-                ..xtask::served_surface::Options::default()
-            };
-            xtask::served_surface::run(&o).map(|r| println!("{r}"))
-        },
-        &mut failures,
-    );
-    run_ci_fast_gate(
-        "migration-ledger",
-        || xtask::migration_ledger::check(&root).map(|r| println!("{r}")),
-        &mut failures,
-    );
+
+    // All 7 ci-fast gates are read-only checks; run them concurrently across
+    // OS threads and emit results in deterministic gate order.
+    let mut gate_results: [Option<GateResult>; 7] = [None, None, None, None, None, None, None];
+
+    std::thread::scope(|scope| {
+        let handles = [
+            scope.spawn(|| timed_gate("doc-lint", || run_doc_lint_cmd(&doc_args))),
+            scope.spawn(|| timed_gate("dep-lint", || run_dep_lint(&dep_args))),
+            scope.spawn(|| timed_gate("perf-lint", || run_perf_lint_cmd(&perf_args))),
+            scope.spawn(|| {
+                timed_gate("apigen --check", || {
+                    xtask::apigen::parse_args(&apigen_args)
+                        .and_then(|o| xtask::apigen::run(&o))
+                        .map(|report| print!("{report}"))
+                })
+            }),
+            scope.spawn(|| timed_gate("ledger-check", || run_ledger_check(&ledger_args))),
+            scope.spawn(|| {
+                timed_gate("regen-surface --check", || {
+                    let o = xtask::served_surface::Options {
+                        root: Some(root.clone()),
+                        check: true,
+                        ..xtask::served_surface::Options::default()
+                    };
+                    xtask::served_surface::run(&o).map(|r| println!("{r}"))
+                })
+            }),
+            scope.spawn(|| {
+                timed_gate("migration-ledger", || {
+                    xtask::migration_ledger::check(&root).map(|r| println!("{r}"))
+                })
+            }),
+        ];
+        for (slot, handle) in gate_results.iter_mut().zip(handles) {
+            *slot = Some(handle.join().unwrap_or((
+                "ci-fast gate",
+                Err("gate thread panicked".to_owned()),
+                0,
+            )));
+        }
+    });
+
+    let mut failures = Vec::new();
+    for (name, res, ms) in gate_results.into_iter().flatten() {
+        match res {
+            Ok(()) => println!("    [ci-fast] {name} OK ({ms} ms)"),
+            Err(err) => {
+                eprintln!("    [ci-fast] {name} FAILED ({ms} ms): {err}");
+                failures.push(format!("{name}: {err}"));
+            }
+        }
+    }
 
     let total_ms = total_start.elapsed().as_millis();
     if failures.is_empty() {
-        println!("ci-fast OK: 7/7 gates passed ({total_ms} ms)");
+        println!("ci-fast OK: 7/7 gates passed ({total_ms} ms, parallel)");
         Ok(())
     } else {
         let failed = failures.len();
@@ -297,28 +328,12 @@ fn parse_ci_fast_options(args: &[String]) -> Result<Option<CiFastOptions>, Strin
     Ok(Some(opts))
 }
 
-fn run_ci_fast_gate(
-    name: &str,
-    f: impl FnOnce() -> Result<(), String>,
-    failures: &mut Vec<String>,
-) {
-    println!("==> [ci-fast] {name}");
-    let start = Instant::now();
-    match f() {
-        Ok(()) => {
-            println!(
-                "    [ci-fast] {name} OK ({} ms)",
-                start.elapsed().as_millis()
-            );
-        }
-        Err(err) => {
-            eprintln!(
-                "    [ci-fast] {name} FAILED ({} ms): {err}",
-                start.elapsed().as_millis()
-            );
-            failures.push(format!("{name}: {err}"));
-        }
-    }
+fn run_harness_check(args: &[String]) -> Result<(), String> {
+    let Some(opts) = xtask::harness_runner::parse_args(args)? else {
+        print!("{}", xtask::harness_runner::USAGE);
+        return Ok(());
+    };
+    xtask::harness_runner::run(&opts).map(|report| println!("{report}"))
 }
 
 fn run_regen_surface(args: &[String]) -> Result<(), String> {

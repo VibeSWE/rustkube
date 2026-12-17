@@ -89,7 +89,7 @@
 //!   sync (held targets back off per target, bounded).
 
 use super::*;
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::path::Path;
 use std::pin::Pin;
 
@@ -863,7 +863,25 @@ async fn csi_bridge_holds_a_pv_whose_node_affinity_rejects_this_node() {
     b.stop().await;
 }
 
-/// RC16FC-03: raw block claims never become filesystem requests.
+/// Creates a block device node at `path` (requires CAP_MKNOD).
+fn try_make_block_node(path: &Path) -> bool {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    std::fs::remove_dir_all(path).ok();
+    std::fs::remove_file(path).ok();
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        path,
+        rustix::fs::FileType::BlockDevice,
+        rustix::fs::Mode::from_raw_mode(0o600),
+        rustix::fs::makedev(7, 0),
+    )
+    .is_ok()
+}
+
+/// RC16FC-03: raw block claims publish a Block capability and support raw
+/// `volumeDevices`; mismatched usage is refused before any node RPC.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn csi_bridge_refuses_block_claims_and_never_sends_a_filesystem_capability() {
     let b = Box::pin(Bridge::start()).await;
@@ -873,17 +891,17 @@ async fn csi_bridge_refuses_block_claims_and_never_sends_a_filesystem_capability
     .await;
     let dev = b.create_pod(pod("raw-dev", NODE, "raw", true)).await;
     let sources = b.sources(&dev).await;
-    let csi = match sources.claims.get("raw") {
-        Some(ClaimSource::Csi(c)) => c.clone(),
+    let block = match sources.claims.get("raw") {
+        Some(ClaimSource::Csi(c)) => c.block,
         other => panic!("block CSI claim resolves: {other:?}"),
     };
-    assert!(csi.block);
-    let refused = plan_volumes(&dev, &sources, &PodRuntimeFacts::default())
-        .expect_err("raw block claims are refused before any node RPC");
-    assert!(
-        refused.to_string().contains("volumeMode Block"),
-        "{refused}"
-    );
+    assert!(block);
+    let plans = plan_volumes(&dev, &sources, &PodRuntimeFacts::default())
+        .expect("raw block claim plans for volumeDevices");
+    assert!(matches!(
+        plans.first().map(|p| &p.kind),
+        Some(rk_kubelet::volumes::VolumeKind::Csi(v)) if v.block
+    ));
     let mounted = pod("raw-mount", NODE, "raw", false);
     let refused = plan_volumes(
         &mounted,
@@ -891,6 +909,10 @@ async fn csi_bridge_refuses_block_claims_and_never_sends_a_filesystem_capability
         &PodRuntimeFacts::default(),
     )
     .expect_err("a Block PV in volumeMounts is refused");
+    assert!(
+        refused.to_string().contains("volumeMode Block"),
+        "{refused}"
+    );
     assert!(
         refused.to_string().contains("specified in volumeMounts"),
         "{refused}"
@@ -907,39 +929,78 @@ async fn csi_bridge_refuses_block_claims_and_never_sends_a_filesystem_capability
     )
     .expect_err("a Filesystem PV in volumeDevices is refused");
     assert!(
+        refused.to_string().contains("volumeMode Filesystem"),
+        "{refused}"
+    );
+    assert!(
         refused.to_string().contains("specified in volumeDevices"),
         "{refused}"
     );
 
-    // Defence in depth: a block spec that does reach the production host is
-    // staged and published with a Block capability, never a Mount.
-    let uid = dev.metadata.uid.clone();
-    Bridge::publish_direct(&b.node_csi, &uid, &csi)
-        .await
-        .expect("block publication");
-    Bridge::unpublish_direct(&b.node_csi, &uid).await;
-    let stages: Vec<_> = b
-        .rec
-        .mock
-        .stage_requests()
-        .into_iter()
-        .filter(|r| r.volume_id == "h-raw")
-        .collect();
-    let publishes: Vec<_> = b
-        .rec
-        .mock
-        .publish_requests()
-        .into_iter()
-        .filter(|r| r.volume_id == "h-raw")
-        .collect();
-    assert!(!stages.is_empty() && !publishes.is_empty());
-    for cap in stages
-        .iter()
-        .map(|r| r.volume_capability.as_ref())
-        .chain(publishes.iter().map(|r| r.volume_capability.as_ref()))
-    {
-        let cap = cap.expect("capability");
-        assert!(cap.is_block() && cap.as_mount().is_none(), "{cap:?}");
+    // Full kubelet -> NodeCsi path for a raw block target: only possible
+    // when a block device node can be materialized (CAP_MKNOD).
+    let probe = TempDir::new().unwrap();
+    if try_make_block_node(&probe.path().join("blk")) {
+        let mirror = b.mounts.clone();
+        b.rec.mock.set_mount_hook(move |ev| {
+            match ev {
+                MountEvent::Staged { volume_id, path }
+                | MountEvent::Published { volume_id, path }
+                    if volume_id == "h-raw" =>
+                {
+                    let _ = try_make_block_node(Path::new(path));
+                }
+                _ => {}
+            }
+            mirror.apply(ev);
+        });
+        let uid = dev.metadata.uid.clone();
+        let vols = b.setup(&uid, plans).await;
+        let root = vols.paths.get("data").cloned().expect("block target path");
+        assert!(
+            std::fs::symlink_metadata(&root)
+                .expect("block target")
+                .file_type()
+                .is_block_device(),
+            "block target is a block device: {}",
+            root.display()
+        );
+        let c = &dev.spec.containers.as_ref().unwrap()[0];
+        let mappings = rk_kubelet::volumes::container_volume_devices(
+            c,
+            &vols,
+            &std::collections::BTreeSet::new(),
+        )
+        .expect("volumeDevices mappings");
+        assert_eq!(mappings.len(), 1);
+        assert_eq!(mappings[0].host_path, root.to_string_lossy());
+        assert_eq!(mappings[0].container_path, "/dev/xvda");
+        assert_eq!(mappings[0].permissions, "rwm");
+        b.teardown(&uid).await;
+        assert!(!root.exists(), "raw block target removed on unpublish");
+        let stages: Vec<_> = b
+            .rec
+            .mock
+            .stage_requests()
+            .into_iter()
+            .filter(|r| r.volume_id == "h-raw")
+            .collect();
+        let publishes: Vec<_> = b
+            .rec
+            .mock
+            .publish_requests()
+            .into_iter()
+            .filter(|r| r.volume_id == "h-raw")
+            .collect();
+        assert!(!stages.is_empty() && !publishes.is_empty());
+        for cap in stages
+            .iter()
+            .map(|r| r.volume_capability.as_ref())
+            .chain(publishes.iter().map(|r| r.volume_capability.as_ref()))
+        {
+            let cap = cap.expect("capability");
+            assert!(cap.is_block() && cap.as_mount().is_none(), "{cap:?}");
+        }
     }
     b.stop().await;
 }
@@ -1018,6 +1079,47 @@ async fn csi_bridge_applies_fs_group_locally_or_through_the_driver() {
         assert_eq!(m.volume_mount_group, group, "{cap:?}");
     }
     assert!(!publish.is_empty());
+    b.teardown(&p.metadata.uid).await;
+    b.stop().await;
+}
+
+/// `VOLUME_MOUNT_GROUP` still delegates fsGroup to the driver when
+/// `CSIDriver.spec.fsGroupPolicy` is `None`; the kubelet never walks locally.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_volume_mount_group_works_with_fs_group_policy_none() {
+    let b = Box::pin(Bridge::start()).await;
+    set_fs_group_policy(&b, VMG, "None").await;
+    let gid = rustix::process::getegid().as_raw().wrapping_add(1);
+    b.bind("vmg-none", "pv-vmg-none", VMG, "h-vmg-none", |_| {})
+        .await;
+    let p = b
+        .create_pod(with_fs_group(
+            pod("vmg-none-writer", NODE, "vmg-none", false),
+            gid,
+            None,
+        ))
+        .await;
+    let plans = plan_volumes(&p, &b.sources(&p).await, &PodRuntimeFacts::default()).unwrap();
+    let vols = b.setup(&p.metadata.uid, plans).await;
+    let root = vols.paths.get("data").cloned().expect("published");
+    assert_ne!(
+        std::fs::metadata(&root).unwrap().gid(),
+        gid,
+        "fsGroupPolicy None must not walk locally"
+    );
+    assert_eq!(mode(&root.join("child")), 0o600, "driver owns fsGroup");
+    let group = gid.to_string();
+    let stage = b.vmg.mock.stage_requests();
+    let publish = b.vmg.mock.publish_requests();
+    assert!(!stage.is_empty() && !publish.is_empty());
+    for cap in stage
+        .iter()
+        .map(|r| r.volume_capability.as_ref())
+        .chain(publish.iter().map(|r| r.volume_capability.as_ref()))
+    {
+        let m = cap.and_then(|c| c.as_mount()).expect("mount capability");
+        assert_eq!(m.volume_mount_group, group, "{cap:?}");
+    }
     b.teardown(&p.metadata.uid).await;
     b.stop().await;
 }

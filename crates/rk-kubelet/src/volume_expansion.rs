@@ -552,8 +552,15 @@ pub fn claim_volumes(pod: &v1::Pod, sources: &VolumeSources) -> Vec<ClaimVolume>
             let (claim, read_only) = crate::volumes::volume_claim(pod, v)?;
             let source = match sources.claims.get(&claim)? {
                 ClaimSource::Csi(csi) => ExpansionSource::Csi((**csi).clone()),
-                ClaimSource::HostPath { path, .. } => ExpansionSource::Local { path: path.clone() },
-                ClaimSource::Pending(_) | ClaimSource::Unsupported(_) => return None,
+                ClaimSource::Local {
+                    path, block: false, ..
+                }
+                | ClaimSource::HostPath { path, .. } => {
+                    ExpansionSource::Local { path: path.clone() }
+                }
+                ClaimSource::Local { block: true, .. }
+                | ClaimSource::Pending(_)
+                | ClaimSource::Unsupported(_) => return None,
             };
             Some(ClaimVolume {
                 namespace: pod.metadata.namespace.clone(),
@@ -800,7 +807,7 @@ impl<C: RkClient> Job<'_, C> {
                         c.driver, c.volume_handle, csi.driver, csi.volume_handle
                     )),
                     ClaimSource::Pending(why) | ClaimSource::Unsupported(why) => Err(why),
-                    ClaimSource::HostPath { .. } => Err(format!(
+                    ClaimSource::HostPath { .. } | ClaimSource::Local { .. } => Err(format!(
                         "persistentvolume {pv_name} is a hostPath / local volume: not expanded on the node"
                     )),
                 }
@@ -818,8 +825,18 @@ impl<C: RkClient> Job<'_, C> {
                     ));
                 }
                 match claim_source(pv_name, pv) {
-                    ClaimSource::HostPath { path: cur, .. } if cur == *path => Ok(()),
-                    ClaimSource::HostPath { path: cur, .. } => Err(format!(
+                    ClaimSource::Local { block: true, .. } => Err(format!(
+                        "persistentvolume {pv_name} is a raw block volume: only filesystem \
+                         volumes are expanded on this node"
+                    )),
+                    ClaimSource::Local { path: cur, .. }
+                    | ClaimSource::HostPath { path: cur, .. }
+                        if cur == *path =>
+                    {
+                        Ok(())
+                    }
+                    ClaimSource::Local { path: cur, .. }
+                    | ClaimSource::HostPath { path: cur, .. } => Err(format!(
                         "persistentvolume {pv_name} local path changed from {path:?} to {cur:?}"
                     )),
                     ClaimSource::Pending(why) | ClaimSource::Unsupported(why) => Err(why),

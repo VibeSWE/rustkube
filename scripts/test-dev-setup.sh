@@ -117,12 +117,12 @@ refuse 'Run ./dev setup --msrv' ./scripts/verify-crate.sh rk-wire --msrv
 ok ./dev setup --msrv
 logged 'rustup toolchain install 1.87.0 --profile minimal --no-self-update'
 
-# Offline, CI and Cargo selections: nothing is installed.
+# Offline, release-pipeline and Cargo selections: nothing is installed.
 reset "$(full 1.92.0)"
 refuse 'offline mode was requested' DEFAULT=1.92.0 ./dev setup --offline
 refuse 'offline mode was requested' DEFAULT=1.92.0 CARGO_NET_OFFLINE=true ./dev setup
 refuse 'offline mode was requested' DEFAULT=1.92.0 FORGE_OFFLINE=1 ./dev setup
-ok DEFAULT=1.92.0 CI=true ./dev setup
+ok DEFAULT=1.92.0 RUSTKUBE_RELEASE_PIPELINE=1 ./dev setup
 ok DEFAULT=1.92.0 RUSTKUBE_DEV_TOOL=cargo ./dev setup
 grep -q 'nothing to set up' "$work/err" || fail 'Cargo selection is a no-op'
 refuse 'usage: ./dev setup' DEFAULT=1.92.0 ./dev setup --bogus

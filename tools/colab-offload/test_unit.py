@@ -427,7 +427,9 @@ record() {
                 stdout, calls = self._run_dev_mode("verify-crate", ["rk-wire", "--msrv"], forge=True,
                                                    requested="cargo", fail=failure, real_verify=True)
                 actual = [line for line in calls.splitlines() if line.startswith(("cargo ", "rustup run "))]
-                self.assertEqual(actual, commands[:count])
+                # Phase 1 runs rustfmt and xtask ci-fast concurrently; remaining steps are sequential.
+                self.assertEqual(set(actual[:2]), set(commands[:2]))
+                self.assertEqual(actual[2:], commands[2:count])
                 self.assertIn("test builder dev_tool=cargo", stdout)
                 if failure:
                     self.assertNotIn("ALL CHECKS PASSED", stdout)

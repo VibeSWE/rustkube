@@ -24,6 +24,8 @@
 //!   driver, `--check`).
 //! * [`migration_ledger`]: `migration-ledger` — reserved, collision-free IDs
 //!   of numbered durable migrations (`migrations/ledger.toml`).
+//! * [`harness_runner`]: `harness-check` — parallel native-Rust runner for
+//!   Tier-1 Python/shell/JSON syntax, unit, and self-test suites.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -32,6 +34,7 @@ pub mod apigen;
 pub mod conformance_ratchet;
 pub mod dep_lint;
 pub mod doc_lint;
+pub mod harness_runner;
 pub mod ledger;
 pub mod migration_ledger;
 pub mod perf_lint;

@@ -4929,6 +4929,7 @@ impl FakeVolumes {
 }
 
 impl VolumeManager for FakeVolumes {
+    #[allow(clippy::too_many_lines)]
     fn setup(&self, pod_uid: &str, plans: &[VolumePlan]) -> Result<PodVolumes> {
         {
             let mut g = lock(&self.setup_gate);
@@ -4958,7 +4959,7 @@ impl VolumeManager for FakeVolumes {
         if *lock(&self.fail_host_path_setups)
             && plans
                 .iter()
-                .any(|p| matches!(p.kind, VolumeKind::HostPath { .. }))
+                .any(|p| matches!(p.kind, VolumeKind::HostPath { .. } | VolumeKind::Local(_)))
         {
             return Err(err(
                 ErrorKind::Volume,
@@ -5011,7 +5012,10 @@ impl VolumeManager for FakeVolumes {
                 .collect(),
             kubelet_managed: plans
                 .iter()
-                .filter(|p| !matches!(p.kind, VolumeKind::HostPath { .. } | VolumeKind::Image(_)))
+                .filter(|p| {
+                    !matches!(p.kind, VolumeKind::HostPath { .. } | VolumeKind::Image(_))
+                        && !matches!(&p.kind, VolumeKind::Local(lv) if lv.block)
+                })
                 .map(|p| p.name.clone())
                 .collect(),
             host_paths: plans
@@ -5033,7 +5037,7 @@ impl VolumeManager for FakeVolumes {
                             read_only: true,
                             ..
                         }
-                    )
+                    ) || matches!(&p.kind, VolumeKind::Local(lv) if lv.read_only)
                 })
                 .map(|p| p.name.clone())
                 .collect(),
@@ -5042,6 +5046,9 @@ impl VolumeManager for FakeVolumes {
                 .map(|p| {
                     let path = match &p.kind {
                         crate::volumes::VolumeKind::HostPath { path, .. } => PathBuf::from(path),
+                        crate::volumes::VolumeKind::Local(lv) if lv.block => {
+                            PathBuf::from(&lv.path)
+                        }
                         _ => PathBuf::from(format!("/fake/pods/{pod_uid}/volumes/{}", p.name)),
                     };
                     (p.name.clone(), path)
