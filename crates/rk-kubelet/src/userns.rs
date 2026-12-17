@@ -40,6 +40,8 @@ pub const FIRST_ID: u32 = 65_536;
 pub struct UserNsManager {
     max_pods: u32,
     store: Arc<CheckpointDir>,
+    /// Serialises checkpoint writers so `used` is never held across blocking `fsync`.
+    io_lock: Mutex<()>,
     /// Pod UID → slot.
     used: Mutex<BTreeMap<String, u32>>,
 }
@@ -83,6 +85,7 @@ impl UserNsManager {
         Ok(Self {
             max_pods,
             store,
+            io_lock: Mutex::new(()),
             used: Mutex::new(used),
         })
     }
@@ -104,15 +107,13 @@ impl UserNsManager {
         })
     }
 
-    fn persist(&self, used: &BTreeMap<String, u32>) -> Result<()> {
+    fn encode(used: &BTreeMap<String, u32>) -> String {
         let mut out = String::from("v1\n");
         for (uid, slot) in used {
-            {
-                let piece = format!("{uid}\t{slot}\n");
-                out.push_str(&piece);
-            }
+            let piece = format!("{uid}\t{slot}\n");
+            out.push_str(&piece);
         }
-        self.store.store(USERNS_FILE, out.as_bytes())
+        out
     }
 
     /// Upstream `GetOrCreateUserNamespaceMappings`: the pod's range,
@@ -122,25 +123,32 @@ impl UserNsManager {
     /// No free range (`max_pods` user-namespaced pods already exist) or the
     /// checkpoint could not be written (the allocation is then not made).
     pub fn get_or_create(&self, uid: &str) -> Result<UserNsMapping> {
-        let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(slot) = used.get(uid) {
-            return Self::mapping(*slot);
-        }
-        let taken: BTreeSet<u32> = used.values().copied().collect();
-        let slot = (0..self.max_pods)
-            .find(|s| !taken.contains(s))
-            .ok_or_else(|| {
-                err(
-                    ErrorKind::Runtime,
-                    "could not find an empty slot to allocate a user namespace",
-                )
-            })?;
-        let mapping = Self::mapping(slot)?;
-        used.insert(uid.to_owned(), slot);
-        if let Err(e) = self.persist(&used) {
-            used.remove(uid);
-            return Err(e);
-        }
+        let _io = self.io_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let (slot, mapping, encoded) = {
+            let used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(slot) = used.get(uid) {
+                return Self::mapping(*slot);
+            }
+            let taken: BTreeSet<u32> = used.values().copied().collect();
+            let slot = (0..self.max_pods)
+                .find(|s| !taken.contains(s))
+                .ok_or_else(|| {
+                    err(
+                        ErrorKind::Runtime,
+                        "could not find an empty slot to allocate a user namespace",
+                    )
+                })?;
+            let mapping = Self::mapping(slot)?;
+            let mut next = used.clone();
+            next.insert(uid.to_owned(), slot);
+            (slot, mapping, Self::encode(&next))
+        };
+        // Persist without holding `used` so concurrent readers never block on `fsync`.
+        self.store.store_synced(USERNS_FILE, encoded.as_bytes())?;
+        self.used
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(uid.to_owned(), slot);
         Ok(mapping)
     }
 
@@ -159,26 +167,45 @@ impl UserNsManager {
     /// # Errors
     /// The checkpoint could not be written (the range then stays allocated).
     pub fn release(&self, uid: &str) -> Result<()> {
-        let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(slot) = used.remove(uid) else {
-            return Ok(());
+        let _io = self.io_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let encoded = {
+            let used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
+            if !used.contains_key(uid) {
+                return Ok(());
+            }
+            let mut next = used.clone();
+            next.remove(uid);
+            Self::encode(&next)
         };
-        if let Err(e) = self.persist(&used) {
-            used.insert(uid.to_owned(), slot);
-            return Err(e);
-        }
+        self.store.store_synced(USERNS_FILE, encoded.as_bytes())?;
+        self.used
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(uid);
         Ok(())
     }
 
     /// Upstream `CleanupOrphanedPodUsernsAllocations`: releases the ranges
     /// of pods that are neither in `known` nor still present on the node.
     pub fn retain(&self, known: &HashSet<String>) {
-        let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
-        let before = used.len();
-        let mut kept = used.clone();
-        kept.retain(|uid, _| known.contains(uid));
-        if kept.len() != before && self.persist(&kept).is_ok() {
-            *used = kept;
+        let _io = self.io_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let (kept, encoded) = {
+            let used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
+            let before = used.len();
+            let mut kept = used.clone();
+            kept.retain(|uid, _| known.contains(uid));
+            if kept.len() == before {
+                return;
+            }
+            let encoded = Self::encode(&kept);
+            (kept, encoded)
+        };
+        if self
+            .store
+            .store_synced(USERNS_FILE, encoded.as_bytes())
+            .is_ok()
+        {
+            *self.used.lock().unwrap_or_else(PoisonError::into_inner) = kept;
         }
     }
 

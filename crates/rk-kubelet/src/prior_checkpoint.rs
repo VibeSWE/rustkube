@@ -190,6 +190,8 @@ struct Inner {
 #[derive(Debug)]
 pub struct PriorCheckpoint {
     store: Arc<CheckpointDir>,
+    /// Serialises checkpoint writers so `inner` is never held across blocking `fsync`.
+    io_lock: Mutex<()>,
     inner: Mutex<Inner>,
     /// [`Self::fresh_inventory`].
     fresh: bool,
@@ -503,6 +505,7 @@ impl PriorCheckpoint {
         }
         Self {
             store,
+            io_lock: Mutex::new(()),
             inner: Mutex::new(inner),
             fresh: inventory == Inventory::Fresh,
         }
@@ -573,26 +576,43 @@ impl PriorCheckpoint {
     /// # Errors
     /// Setting the file aside or writing the marker failed (retry).
     pub fn complete_recovery(&self, bound: impl IntoIterator<Item = String>) -> Result<()> {
-        let mut g = self.lock();
-        if g.state == FileState::Unreadable {
-            self.reread(&mut g)?;
-        }
-        if g.state != FileState::NeedsRecovery {
-            return Ok(());
-        }
+        let _io = self.io_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let (uncertain, encoded, aside_name) = {
+            let mut g = self.lock();
+            if g.state == FileState::Unreadable {
+                self.reread(&mut g)?;
+            }
+            if g.state != FileState::NeedsRecovery {
+                return Ok(());
+            }
+            let mut uncertain = g.uncertain.clone();
+            uncertain.extend(bound.into_iter().filter(|u| !u.is_empty()));
+            let encoded = encode_marker(&uncertain);
+            let aside_name = g
+                .aside_pending
+                .then(|| g.damaged.clone().unwrap_or_else(damaged_name));
+            (uncertain, encoded, aside_name)
+        };
         // The marker is durable BEFORE the damaged file moves: a crash in
         // between finds the damaged file (or the marker) again, never
-        // neither.
-        let mut uncertain = g.uncertain.clone();
-        uncertain.extend(bound.into_iter().filter(|u| !u.is_empty()));
-        self.store
-            .store_synced(RECOVERY_FILE, encode_marker(&uncertain).as_bytes())?;
+        // neither. Performed without holding `inner` across `fsync`.
+        self.store.store_synced(RECOVERY_FILE, encoded.as_bytes())?;
+        let aside_done = match &aside_name {
+            Some(aside) => self.store.set_aside(PRIOR_FILE, aside).is_ok(),
+            None => true,
+        };
+        let mut g = self.lock();
         g.uncertain = uncertain;
-        if g.aside_pending && !set_aside(&self.store, &mut g) {
-            return Err(err(
-                ErrorKind::Volume,
-                format!("{PRIOR_FILE}: the damaged file could not be set aside"),
-            ));
+        if let Some(aside) = aside_name {
+            g.entries.clear();
+            g.aside_pending = !aside_done;
+            g.damaged = Some(aside);
+            if !aside_done {
+                return Err(err(
+                    ErrorKind::Volume,
+                    format!("{PRIOR_FILE}: the damaged file could not be set aside"),
+                ));
+            }
         }
         g.state = FileState::Ready;
         Ok(())
@@ -604,15 +624,19 @@ impl PriorCheckpoint {
     /// # Errors
     /// The marker write failed (`uid` stays uncertain; retry).
     pub fn resolve_uncertain(&self, uid: &str) -> Result<()> {
-        let mut g = self.lock();
-        if g.state != FileState::Ready || !g.uncertain.contains(uid) {
-            return Ok(());
-        }
-        let mut next = g.uncertain.clone();
-        next.remove(uid);
-        self.store
-            .store_synced(RECOVERY_FILE, encode_marker(&next).as_bytes())?;
-        g.uncertain = next;
+        let _io = self.io_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let (next, encoded) = {
+            let g = self.lock();
+            if g.state != FileState::Ready || !g.uncertain.contains(uid) {
+                return Ok(());
+            }
+            let mut next = g.uncertain.clone();
+            next.remove(uid);
+            let encoded = encode_marker(&next);
+            (next, encoded)
+        };
+        self.store.store_synced(RECOVERY_FILE, encoded.as_bytes())?;
+        self.lock().uncertain = next;
         Ok(())
     }
 
@@ -759,74 +783,70 @@ impl PriorCheckpoint {
     }
 
     fn update(&self, uid: &str, f: impl FnOnce(&mut Sections)) -> Result<()> {
-        let mut g = self.lock();
-        if g.state == FileState::Unreadable {
-            self.reread(&mut g)?;
-        }
-        if g.state == FileState::NeedsRecovery {
-            return Err(err(
-                ErrorKind::Volume,
-                format!(
-                    "{PRIOR_FILE} was damaged and set aside: nothing is written until the bound \
-                     pods are marked uncertain"
-                ),
-            ));
-        }
-        let mut sections = g.entries.get(uid).cloned().unwrap_or_default();
-        f(&mut sections);
-        if !g.rewrite_required
-            && g.entries
-                .get(uid)
-                .map_or(sections.is_empty(), |old| *old == sections)
-        {
-            return Ok(());
-        }
-        let mut next = g.entries.clone();
-        if sections.is_empty() {
-            next.remove(uid);
-        } else {
-            next.insert(uid.to_owned(), sections);
-        }
-        let charged = charged_bytes(&next);
-        if charged > MAX_FILE {
-            return Err(err(
-                ErrorKind::Invalid,
-                format!("{PRIOR_FILE}: its non-history rows would be {charged} bytes"),
-            ));
-        }
-        let body = encode(&next);
-        if g.marker_absent {
+        let _io = self.io_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let (next, body, write_marker) = {
+            let mut g = self.lock();
+            if g.state == FileState::Unreadable {
+                self.reread(&mut g)?;
+            }
+            if g.state == FileState::NeedsRecovery {
+                return Err(err(
+                    ErrorKind::Volume,
+                    format!(
+                        "{PRIOR_FILE} was damaged and set aside: nothing is written until the bound \
+                         pods are marked uncertain"
+                    ),
+                ));
+            }
+            let mut sections = g.entries.get(uid).cloned().unwrap_or_default();
+            f(&mut sections);
+            if !g.rewrite_required
+                && g.entries
+                    .get(uid)
+                    .map_or(sections.is_empty(), |old| *old == sections)
+            {
+                return Ok(());
+            }
+            let mut next = g.entries.clone();
+            if sections.is_empty() {
+                next.remove(uid);
+            } else {
+                next.insert(uid.to_owned(), sections);
+            }
+            let charged = charged_bytes(&next);
+            if charged > MAX_FILE {
+                return Err(err(
+                    ErrorKind::Invalid,
+                    format!("{PRIOR_FILE}: its non-history rows would be {charged} bytes"),
+                ));
+            }
+            let body = encode(&next);
+            let write_marker = g.marker_absent;
+            // The error cannot distinguish a failure before rename from one
+            // after it. Never authorize cleanup from cached equality alone.
+            g.rewrite_required = true;
+            (next, body, write_marker)
+        };
+        let marker_written = if write_marker {
             // Records only that this kubelet adopted a directory without a
             // marker; `origin=upgrade` is as conservative as no marker, so
             // a failed write is retried on the next write, never fatal.
             let marker = inventory_marker("upgrade");
-            if self
-                .store
+            self.store
                 .store_synced(INVENTORY_FILE, marker.as_bytes())
                 .is_ok()
-            {
-                g.marker_absent = false;
-            }
+        } else {
+            false
+        };
+        if marker_written {
+            self.lock().marker_absent = false;
         }
-        // The error cannot distinguish a failure before rename from one
-        // after it. Never authorize cleanup from cached equality alone.
-        g.rewrite_required = true;
         self.store.store_synced(PRIOR_FILE, body.as_bytes())?;
+        let mut g = self.lock();
         g.entries = next;
         g.rewrite_required = false;
         Ok(())
     }
-}
-
-/// Sets the damaged [`PRIOR_FILE`] aside (`true` once done); the history
-/// starts empty.
-fn set_aside(store: &CheckpointDir, g: &mut Inner) -> bool {
-    let aside = g.damaged.clone().unwrap_or_else(damaged_name);
-    g.entries.clear();
-    let done = store.set_aside(PRIOR_FILE, &aside).is_ok();
-    g.aside_pending = !done;
-    g.damaged = Some(aside);
-    done
 }
 
 #[cfg(test)]
