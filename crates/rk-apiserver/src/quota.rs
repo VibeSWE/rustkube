@@ -874,10 +874,7 @@ impl<S: KvStore> ApiPipeline<S> {
         resource: &str,
         at: Option<Revision>,
     ) -> ApiResult<(u64, Option<Revision>)> {
-        if let Some(def) = registry::ALL
-            .iter()
-            .find(|d| d.group == group && d.resource == resource && d.namespaced)
-        {
+        if let Some(def) = registry::served_namespaced_def(group, resource) {
             let mut keys: BTreeSet<Bytes> = BTreeSet::new();
             let primary = def.collection_prefix(ns);
             let (entries, rev) = self

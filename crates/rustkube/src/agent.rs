@@ -694,6 +694,7 @@ impl AgentConfig {
 
     fn registry_config(&self) -> Result<RegistryConfig, AgentError> {
         RegistryConfig::for_loopback_http(&self.insecure_registries)
+            .map(RegistryConfig::with_loopback_http_by_default)
             .map_err(|e| agent_err(e.to_string()))
     }
 
@@ -5495,7 +5496,9 @@ mod tests {
     #[test]
     fn insecure_registry_is_explicit_and_repeatable_in_both_worker_modes() {
         for mode in ["--kubeconfig", "--bootstrap-kubeconfig"] {
-            assert!(worker_registry(mode, &[]).insecure_registries.is_empty());
+            let default = worker_registry(mode, &[]);
+            assert!(default.insecure_registries.is_empty());
+            assert!(default.allow_loopback_http_by_default);
             let cfg = worker_registry(
                 mode,
                 &[
@@ -5549,7 +5552,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn insecure_registry_fetches_http_only_on_the_exact_worker_authority() {
+    async fn insecure_registry_fetches_http_for_loopback_worker_authorities() {
         use rustkube_oci::{ImageReference, MEDIA_TYPE_OCI_MANIFEST_V1, RegistryClient};
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         use tokio::net::TcpListener;
@@ -5569,9 +5572,9 @@ mod tests {
             "layers": []
         }"#;
         for (authority, selection, http) in [
-            (&localhost, None, false),
-            (&localhost, Some(&ip), false),
-            (&localhost, Some(&other_port), false),
+            (&localhost, None, true),
+            (&localhost, Some(&ip), true),
+            (&localhost, Some(&other_port), true),
             (&localhost, Some(&localhost), true),
             (&ip, Some(&ip), true),
         ] {

@@ -152,6 +152,7 @@ fn mount_spec_rejects_non_recursive_read_only_on_writable_mount() {
 #[test]
 fn native_handler_reports_recursive_read_only_support() {
     assert!(is_native_handler(""));
+    assert!(is_native_handler("test-handler"));
     assert!(!is_native_handler("kata"));
     // Compile-time check that `RtPodRuntime` implements the trait method.
     let _check: fn(&RtPodRuntime, &str) -> bool =

@@ -126,6 +126,11 @@ pub struct RegistryConfig {
     /// (for private LAN registries such as `10.0.0.5:5000` or
     /// `registry.internal:5000`). Defaults to `false` (loopback-only).
     pub allow_non_loopback_insecure: bool,
+    /// Treat loopback registry authorities (`localhost`, `127.0.0.0/8`,
+    /// `[::1]`, with or without an explicit port) as plaintext HTTP without
+    /// listing them in [`Self::insecure_registries`]. Defaults to `false`;
+    /// kubelet/agent configurations enable it to match upstream CRI behavior.
+    pub allow_loopback_http_by_default: bool,
     /// Load host-trusted CA certificates from standard OS PEM bundles (e.g.
     /// `/etc/ssl/certs/ca-certificates.crt`, `SSL_CERT_FILE`) in addition to
     /// Mozilla `webpki-roots` and [`Self::extra_root_certs_der`]. Defaults to `true`.
@@ -166,6 +171,7 @@ impl Default for RegistryConfig {
             pod_auth: AuthStore::new(),
             insecure_registries: Vec::new(),
             allow_non_loopback_insecure: false,
+            allow_loopback_http_by_default: false,
             load_host_root_certs: true,
             trusted_auth_realms: Vec::new(),
             extra_root_certs_der: Vec::new(),
@@ -212,6 +218,43 @@ fn loopback_addresses(authority: &str) -> Result<Vec<SocketAddr>> {
         .filter(Ipv4Addr::is_loopback)
         .ok_or_else(invalid)?;
     Ok(vec![(ip, port).into()])
+}
+
+/// `true` when `authority` names a loopback host (`localhost`, an IPv4
+/// address in `127.0.0.0/8` or `[::1]`), with an optional numeric port.
+fn is_loopback_authority(authority: &str) -> bool {
+    let lower = authority.to_ascii_lowercase();
+    let host = if let Some(rest) = lower.strip_prefix('[') {
+        let Some((inner, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if !after.is_empty() {
+            let Some(port) = after.strip_prefix(':') else {
+                return false;
+            };
+            if port.is_empty()
+                || port.starts_with('0')
+                || !port.bytes().all(|b| b.is_ascii_digit())
+                || port.parse::<u16>().ok().is_none_or(|p| p == 0)
+            {
+                return false;
+            }
+        }
+        return inner == "::1";
+    } else if let Some((host, port)) = lower.rsplit_once(':') {
+        if host.contains(':')
+            || port.is_empty()
+            || port.starts_with('0')
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().ok().is_none_or(|p| p == 0)
+        {
+            return false;
+        }
+        host
+    } else {
+        lower.as_str()
+    };
+    host == "localhost" || host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Validates an explicit `HOST:PORT` authority for an opt-in non-loopback
@@ -356,6 +399,13 @@ impl RegistryConfig {
         self
     }
 
+    /// Enables plaintext HTTP for loopback registry authorities by default.
+    #[must_use]
+    pub const fn with_loopback_http_by_default(mut self) -> Self {
+        self.allow_loopback_http_by_default = true;
+        self
+    }
+
     /// Explicitly allowlists a token-server `host` or `host:port` to receive
     /// registry credentials during Bearer token exchange.
     #[must_use]
@@ -411,6 +461,7 @@ impl RegistryConfig {
         self.insecure_registries
             .iter()
             .any(|r| r.eq_ignore_ascii_case(registry))
+            || (self.allow_loopback_http_by_default && is_loopback_authority(registry))
     }
 
     fn is_explicitly_trusted_realm(&self, realm: &ParsedUrl) -> bool {
@@ -1388,7 +1439,11 @@ impl RegistryClient {
         let addresses = if target.is_https {
             None
         } else {
-            if !target.explicit_port || !self.config.is_insecure(&connect_addr) {
+            let loopback_default =
+                self.config.allow_loopback_http_by_default && is_loopback_authority(&connect_addr);
+            if (!target.explicit_port && !loopback_default)
+                || !self.config.is_insecure(&connect_addr)
+            {
                 return Err(SendAttemptErr::Fatal(Error::http(
                     "registry request",
                     "HTTP destination is not explicitly allowed by --insecure-registry",
@@ -2031,6 +2086,39 @@ mod tests {
                 RegistryClient::new(RegistryConfig::default().with_insecure_registry(bad)).is_err()
             );
         }
+    }
+
+    #[test]
+    fn loopback_http_default_recognizes_only_loopback_authorities() {
+        for ok in [
+            "localhost",
+            "localhost:5000",
+            "127.0.0.1",
+            "127.1.2.3:1234",
+            "[::1]",
+            "[::1]:65535",
+        ] {
+            assert!(is_loopback_authority(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "registry.example:80",
+            "10.0.0.1:5000",
+            "localhost:",
+            "localhost:0",
+            "localhost:00080",
+            "[::]:80",
+            "[::1]:",
+        ] {
+            assert!(!is_loopback_authority(bad), "{bad}");
+        }
+        assert!(!RegistryConfig::default().is_insecure("localhost:5000"));
+        let cfg = RegistryConfig::default().with_loopback_http_by_default();
+        assert!(RegistryClient::new(cfg.clone()).is_ok());
+        assert!(cfg.is_insecure("localhost:5000"));
+        assert!(cfg.is_insecure("[::1]:5000"));
+        assert!(cfg.is_insecure("127.0.0.1:5000"));
+        assert!(!cfg.is_insecure("registry.example:5000"));
     }
 
     #[test]

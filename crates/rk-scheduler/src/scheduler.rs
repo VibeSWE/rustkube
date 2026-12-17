@@ -2458,14 +2458,14 @@ impl<K: Clock> SchedulerCore<K> {
             self.queue.delete(&popped.key);
             return Some(CycleOutcome::Skipped(popped.key));
         };
-        // DRA start-up fencing: a pod that needs a new allocation waits —
-        // silently, it did not fail — until every claim a previous
-        // scheduler instance may still be writing is fenced; the settling
-        // recovery (or the claim watch) wakes it.
+        // DRA start-up fencing and PreEnqueue gate: a pod awaiting claim
+        // fencing or an unresolved template slot waits silently (Skipped, no
+        // `PodScheduled=False` / `FailedScheduling`) until the settling recovery
+        // or pod status/claim event wakes it.
         if self
             .dra
             .as_ref()
-            .is_some_and(|d| d.awaits_startup_fence(&obj.0))
+            .is_some_and(|d| d.awaits_startup_fence(&obj.0) || d.pre_enqueue_check(&obj.0).is_err())
         {
             self.queue
                 .done_waiting(&popped.key, PluginSet::of(&[Plugin::DynamicResources]));

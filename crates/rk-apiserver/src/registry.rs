@@ -990,6 +990,16 @@ pub fn lookup_with(
     lookup_opt(group, version, resource, crds, false)
 }
 
+/// Opt-in `resource.k8s.io/v1` resource definitions served when dynamic
+/// resource allocation is enabled (never in [`ALL`]).
+const DRA_DEFS: [&ResourceDef; 5] = [
+    &DEVICECLASSES,
+    &RESOURCECLAIMS,
+    &RESOURCECLAIMTEMPLATES,
+    &RESOURCESLICES,
+    &DEVICETAINTRULES,
+];
+
 /// [`lookup_opt`] plus the opt-in `resource.k8s.io/v1` kinds when
 /// `dynamic_resources`.
 #[must_use]
@@ -1005,16 +1015,20 @@ pub fn lookup_served(
         if !dynamic_resources {
             return None;
         }
-        const DRA: [&ResourceDef; 5] = [
-            &DEVICECLASSES,
-            &RESOURCECLAIMS,
-            &RESOURCECLAIMTEMPLATES,
-            &RESOURCESLICES,
-            &DEVICETAINTRULES,
-        ];
-        DRA.into_iter()
+        DRA_DEFS
+            .into_iter()
             .find(|d| d.group == group && d.version == version && d.resource == resource)
     })
+}
+
+/// Namespaced resource definition for `(group, resource)` across [`ALL`] and
+/// the opt-in DRA kinds (for storage recounts that do not know the version).
+#[must_use]
+pub fn served_namespaced_def(group: &str, resource: &str) -> Option<&'static ResourceDef> {
+    ALL.iter()
+        .copied()
+        .chain(DRA_DEFS)
+        .find(|d| d.group == group && d.resource == resource && d.namespaced)
 }
 
 /// [`lookup`] plus the opt-in [`CUSTOMRESOURCEDEFINITIONS`] when `crds` and
