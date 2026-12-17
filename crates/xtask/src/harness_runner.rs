@@ -716,8 +716,14 @@ fn discover_unittest_classes(test_file: &Path, split_mutations: bool) -> (Vec<St
 
 /// Discover top-level `unittest.TestCase` subclasses in `<dir>/test_unit.py`
 /// and shard them into `num_shards` parallel `python3 -m unittest` jobs so
-/// multi-minute serial Python suites run across all CPU cores.
-fn push_sharded_unittest_jobs(jobs: &mut Vec<JobSpec>, root: &Path, suite: &ShardedSuite<'_>) {
+/// multi-minute serial Python suites run across all CPU cores without
+/// over-sharding low-core CI runners.
+fn push_sharded_unittest_jobs(
+    jobs: &mut Vec<JobSpec>,
+    root: &Path,
+    suite: &ShardedSuite<'_>,
+    max_workers: usize,
+) {
     let ShardedSuite {
         label_prefix,
         rel_dir,
@@ -726,6 +732,13 @@ fn push_sharded_unittest_jobs(jobs: &mut Vec<JobSpec>, root: &Path, suite: &Shar
         mutation_shards,
         weight,
     } = *suite;
+    let shard_cap = (max_workers / 2).max(1);
+    let num_shards = num_shards.min(shard_cap);
+    let mutation_shards = if mutation_shards > 1 {
+        mutation_shards.min(shard_cap.max(2))
+    } else {
+        mutation_shards
+    };
     let suite_dir = root.join(rel_dir);
     let (classes, has_test_mutations) =
         discover_unittest_classes(&suite_dir.join("test_unit.py"), mutation_shards > 1);
@@ -1233,7 +1246,7 @@ const SHARDED_HARNESS_SUITES: &[ShardedSuite<'static>] = &[
     },
 ];
 
-fn harness_jobs(root: &Path) -> Vec<JobSpec> {
+fn harness_jobs(root: &Path, max_workers: usize) -> Vec<JobSpec> {
     let mut jobs = vec![
         JobSpec {
             label: "harness JSON manifests (native serde_json)".to_owned(),
@@ -1287,7 +1300,7 @@ fn harness_jobs(root: &Path) -> Vec<JobSpec> {
     }
 
     for suite in SHARDED_HARNESS_SUITES {
-        push_sharded_unittest_jobs(&mut jobs, root, suite);
+        push_sharded_unittest_jobs(&mut jobs, root, suite, max_workers);
     }
 
     for (label, prog, args, envs, use_pycache, weight) in HARNESS_UNIT_CMDS {
@@ -1405,10 +1418,10 @@ pub fn run(opts: &Options) -> Result<String, String> {
     let mut jobs = Vec::new();
     match opts.part {
         HarnessPart::Lint => jobs.extend(lint_jobs()),
-        HarnessPart::Harness => jobs.extend(harness_jobs(&root)),
+        HarnessPart::Harness => jobs.extend(harness_jobs(&root, opts.jobs)),
         HarnessPart::All => {
             jobs.extend(lint_jobs());
-            jobs.extend(harness_jobs(&root));
+            jobs.extend(harness_jobs(&root, opts.jobs));
         }
     }
 

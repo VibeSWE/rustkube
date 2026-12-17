@@ -755,7 +755,7 @@ def prepare(root: pathlib.Path, name: str, old: str | None, new: str | None,
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Mutation checks for qualify_artifact.py + package_rc.py")
     ap.add_argument("--json", action="store_true", help="print a JSON summary on stdout")
-    ap.add_argument("--jobs", type=int, default=min(12, os.cpu_count() or 1))
+    ap.add_argument("--jobs", type=int, default=min(6, os.cpu_count() or 1))
     ap.add_argument("-O", dest="opt", action="count", default=0, help="run tests with python -O / -OO")
     ns = ap.parse_args(argv)
     py_flags = ["-" + "O" * ns.opt] if ns.opt else []
