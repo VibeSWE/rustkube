@@ -125,6 +125,7 @@ impl ExecStreams {
             ..Self::default()
         };
         while !streams.complete(opts, protocol) {
+            // PERF-ALLOW(unbounded-accept-loop): accepts <= 5 fixed SPDY exec channels on one already-accepted Session until complete() or ConnectionClosed.
             let stream = session.accept().await.ok_or(Error::ConnectionClosed)?;
             let channel = stream
                 .headers()

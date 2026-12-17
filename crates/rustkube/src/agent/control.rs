@@ -276,7 +276,9 @@ impl ControlServer {
     /// Serves until the task is aborted. `default` is the drain grace when
     /// a request does not set one.
     pub async fn serve<O: LeaveOps>(self, ops: Arc<O>, default: NodeShutdownConfig) {
+        const MAX_CONTROL_CONNS: usize = 64;
         let state = Arc::new(ServerState::default());
+        let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONTROL_CONNS));
         loop {
             let Ok((stream, _addr)) = self.listener.accept().await else {
                 // e.g. `EMFILE`: back off instead of spinning.
@@ -290,11 +292,17 @@ impl ControlServer {
                 drop(stream);
                 continue;
             }
+            let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+                drop(stream);
+                continue;
+            };
             let ops = Arc::clone(&ops);
             let state = Arc::clone(&state);
             let default = default.clone();
+            // PERF-ALLOW(spawn-in-loop): Unix socket accept loop bounded by MAX_CONTROL_CONNS Semaphore.
             drop(tokio::spawn(async move {
                 Box::pin(handle_conn(stream, ops, state, default)).await;
+                drop(permit);
             }));
         }
     }

@@ -2199,6 +2199,7 @@ async fn lead_term(entries: &[Entry], term: LeaseTerm, grace: Duration) -> RunRe
         let handle = set.spawn(async move {
             let run_ctl = ShutdownController::new();
             for hook in [post, kick].into_iter().flatten() {
+                // PERF-ALLOW(spawn-in-loop): statically bounded 2-element array [post, kick].
                 tokio::spawn(after_activation(Arc::clone(&ctrl), hook, run_ctl.signal()));
             }
             let mut fut = Arc::clone(&ctrl).run(run_ctl.signal());
