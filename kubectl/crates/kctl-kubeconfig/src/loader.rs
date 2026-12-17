@@ -550,6 +550,27 @@ fn read_token_file(path: Option<&str>) -> Result<Option<SecretString>, Kubeconfi
     }
 }
 
+fn apply_impersonation_overrides(user: &mut UserConfig, overrides: &Overrides) {
+    if let Some(impersonate) = overrides
+        .impersonate
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        user.impersonate = Some(impersonate.to_owned());
+    }
+    if let Some(impersonate_uid) = overrides
+        .impersonate_uid
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        user.impersonate_uid = Some(impersonate_uid.to_owned());
+    }
+    if !overrides.impersonate_groups.is_empty() {
+        user.impersonate_groups
+            .clone_from(&overrides.impersonate_groups);
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn resolve_context_inner(
     config: &KubeConfig,
@@ -700,17 +721,7 @@ fn resolve_context_inner(
     if let Some(token) = &overrides.token {
         user.token = Some(token.clone());
     }
-    if let Some(impersonate) = overrides
-        .impersonate
-        .as_deref()
-        .filter(|value| !value.is_empty())
-    {
-        user.impersonate = Some(impersonate.to_owned());
-    }
-    if !overrides.impersonate_groups.is_empty() {
-        user.impersonate_groups
-            .clone_from(&overrides.impersonate_groups);
-    }
+    apply_impersonation_overrides(&mut user, overrides);
 
     let server = cluster.server.trim();
     if server.is_empty() {

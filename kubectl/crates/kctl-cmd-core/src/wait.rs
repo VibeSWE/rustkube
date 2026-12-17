@@ -10,7 +10,7 @@ use kctl_wire::MIME_JSON;
 
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
-use crate::manifest::singular_name;
+use crate::manifest::{qualified_singular_name, singular_name, write_status_line};
 
 /// Parsed `--for` wait condition.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -24,13 +24,49 @@ pub enum WaitCondition {
     },
     /// Wait for the object to be deleted (GET returns 404).
     Delete,
+    /// Wait for the object to be created (GET returns 2xx).
+    Create,
     /// Wait until a Kubernetes jsonpath expression renders `expected`.
     JsonPath {
         /// Compiled-on-demand jsonpath expression.
         expr: String,
-        /// Expected rendered value.
+        /// Expected rendered value; empty requires a non-empty rendered value.
         expected: String,
     },
+}
+
+fn matching_brace_end(text: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (index, ch) in text.char_indices() {
+        if let Some(open) = quote {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == open {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '{' => depth = depth.saturating_add(1),
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 impl WaitCondition {
@@ -42,6 +78,9 @@ impl WaitCondition {
         let text = raw.trim();
         if text == "delete" {
             return Ok(Self::Delete);
+        }
+        if text == "create" {
+            return Ok(Self::Create);
         }
         if let Some(rest) = text.strip_prefix("condition=") {
             let (name, value) = match rest.split_once('=') {
@@ -60,11 +99,42 @@ impl WaitCondition {
             });
         }
         if let Some(rest) = text.strip_prefix("jsonpath=") {
-            let Some((expr, expected)) = rest.split_once('=') else {
-                return Err(err_cold(
-                    CmdErrorKind::Usage,
-                    "jsonpath wait condition must be jsonpath=<expr>=<value>",
-                ));
+            let trimmed = rest.trim();
+            let (expr, expected) = if trimmed.starts_with('{') {
+                let Some(end) = matching_brace_end(trimmed) else {
+                    return Err(err_cold(
+                        CmdErrorKind::Usage,
+                        "jsonpath wait condition has an unclosed expression",
+                    ));
+                };
+                let Some(expr) = trimmed.get(..=end) else {
+                    return Err(err_cold(
+                        CmdErrorKind::Usage,
+                        "jsonpath wait condition has an invalid expression",
+                    ));
+                };
+                let Some(after) = trimmed.get(end + 1..) else {
+                    return Err(err_cold(
+                        CmdErrorKind::Usage,
+                        "jsonpath wait condition has an invalid suffix",
+                    ));
+                };
+                let after = after.trim_start();
+                if after.is_empty() {
+                    (expr, None)
+                } else if let Some(expected) = after.strip_prefix('=') {
+                    (expr, Some(expected))
+                } else {
+                    return Err(err_cold(
+                        CmdErrorKind::Usage,
+                        "jsonpath wait condition expected `=<value>` after the expression",
+                    ));
+                }
+            } else {
+                match trimmed.split_once('=') {
+                    Some((expr, expected)) => (expr.trim(), Some(expected)),
+                    None => (trimmed, None),
+                }
             };
             if expr.trim().is_empty() {
                 return Err(err_cold(
@@ -74,13 +144,13 @@ impl WaitCondition {
             }
             return Ok(Self::JsonPath {
                 expr: expr.trim().to_owned(),
-                expected: expected.to_owned(),
+                expected: expected.unwrap_or_default().to_owned(),
             });
         }
         Err(err_cold(
             CmdErrorKind::Usage,
             format!(
-                "invalid --for condition `{raw}`; expected condition=<Name>[=<Value>], delete, or jsonpath=<expr>=<value>"
+                "invalid --for condition `{raw}`; expected condition=<Name>[=<Value>], create, delete, or jsonpath=<expr>[=<value>]"
             ),
         ))
     }
@@ -199,7 +269,6 @@ pub async fn run_wait(
     args: &WaitArgs,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
-    let _ = out;
     let client = ctx.require_client()?;
     let condition = WaitCondition::parse(&args.condition)?;
     let targets = parse_targets(ctx, args).await?;
@@ -222,6 +291,17 @@ pub async fn run_wait(
             }
         }
         if all_ready {
+            for target in &targets {
+                let resource = qualified_singular_name(&target.resource);
+                let status = match &condition {
+                    WaitCondition::Condition { .. } | WaitCondition::JsonPath { .. } => {
+                        "condition met"
+                    }
+                    WaitCondition::Delete => "deleted",
+                    WaitCondition::Create => "created",
+                };
+                write_status_line(out, &format!("{resource}/{} {status}", target.name))?;
+            }
             return Ok(());
         }
         if let Some(timeout) = args.timeout {
@@ -266,6 +346,9 @@ async fn target_satisfied(
         .await
     {
         Ok(response) => {
+            if matches!(condition, WaitCondition::Create) {
+                return Ok(true);
+            }
             let doc = response.json_doc()?;
             evaluate_condition(&doc, condition, compiled_jsonpath)
         }
@@ -282,7 +365,7 @@ fn evaluate_condition(
     compiled_jsonpath: Option<&JsonPath>,
 ) -> Result<bool, CmdError> {
     match condition {
-        WaitCondition::Delete => Ok(false),
+        WaitCondition::Delete | WaitCondition::Create => Ok(false),
         WaitCondition::Condition { name, value } => Ok(condition_matches(doc, name, value)),
         WaitCondition::JsonPath { expected, .. } => {
             let Some(path) = compiled_jsonpath else {
@@ -294,7 +377,11 @@ fn evaluate_condition(
             let mut query_scratch = QueryScratch::new();
             let mut buffer = ScratchBuf::new();
             path.eval(doc, &mut query_scratch, &mut buffer)?;
-            Ok(buffer.as_str() == expected.as_str())
+            if expected.is_empty() {
+                Ok(!buffer.as_str().trim().is_empty())
+            } else {
+                Ok(buffer.as_str() == expected.as_str())
+            }
         }
     }
 }

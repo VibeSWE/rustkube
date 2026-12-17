@@ -55,27 +55,6 @@ pub async fn run_explain_async(
     write_text(out, buffer.as_str())
 }
 
-/// Executes `explain` synchronously against the built-in offline schema registry.
-///
-/// Kept temporarily for sync compatibility until callers migrate to [`run_explain_async`],
-/// which performs refresh-aware resource resolution and live OpenAPI fetches on the caller's
-/// runtime without spawning a worker thread.
-///
-/// # Errors
-/// Returns a command error when the resource token or field path cannot be resolved or output
-/// cannot be written.
-pub fn run_explain(
-    ctx: &CommandContext,
-    args: &ExplainArgs,
-    out: &mut impl std::io::Write,
-) -> Result<(), CmdError> {
-    let (resource_token, fields) = parse_explain_args(&args.resource)?;
-    let resource = ctx.mapper().resolve(resource_token)?.clone();
-    let gvk = gvk_for(&resource, args.api_version.as_deref());
-    let buffer = explain_to_buffer(ctx.schema(), gvk.as_ref(), &fields, args.recursive)?;
-    write_text(out, buffer.as_str())
-}
-
 fn parse_explain_args(raw: &str) -> Result<(&str, Vec<&str>), CmdError> {
     let raw = raw.trim();
     if raw.is_empty() {

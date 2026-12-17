@@ -161,6 +161,57 @@ fn golden_merge_matches_expected_json() {
 }
 
 #[test]
+fn overrides_impersonate_uid_replaces_user_uid() {
+    let mut config = KubeConfig::default();
+    config.clusters.insert(
+        "c".to_owned(),
+        ClusterConfig {
+            server: "https://example.invalid:6443".to_owned(),
+            ..Default::default()
+        },
+    );
+    config.users.insert(
+        "u".to_owned(),
+        UserConfig {
+            impersonate_uid: Some("uid-old".to_owned()),
+            ..Default::default()
+        },
+    );
+    config.contexts.insert(
+        "ctx".to_owned(),
+        ContextConfig {
+            cluster: "c".to_owned(),
+            user: "u".to_owned(),
+            namespace: None,
+        },
+    );
+    config.current_context = Some("ctx".to_owned());
+
+    let resolved = resolve_context(
+        &config,
+        &Overrides {
+            impersonate_uid: Some("uid-42".to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(resolved.impersonate_uid.as_deref(), Some("uid-42"));
+
+    let unresolved_override = resolve_context(
+        &config,
+        &Overrides {
+            impersonate_uid: Some(String::new()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        unresolved_override.impersonate_uid.as_deref(),
+        Some("uid-old")
+    );
+}
+
+#[test]
 fn relative_path_resolution_and_base64_decoding() {
     let tmp = TempDir::new("relative");
     fs::write(tmp.path().join("ca.crt"), b"FAKE-CA").unwrap();

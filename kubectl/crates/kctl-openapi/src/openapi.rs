@@ -26,6 +26,25 @@ fn normalize_ref(reference: &str) -> String {
         .map_or_else(|| reference.to_owned(), str::to_owned)
 }
 
+fn extract_schema_ref(doc: &DynDoc, node: NodeId) -> Option<String> {
+    if let Some(reference) = field_str(doc, node, "$ref") {
+        return Some(normalize_ref(reference));
+    }
+    // Kubernetes OpenAPI v3 wraps `$ref` with a sibling description in
+    // `allOf: [{"$ref": "..."}]`. Keep the outer node's description and patch
+    // metadata while following the referenced schema.
+    let all_of_entries = doc.array(doc.get_field(node, "allOf")?)?;
+    for &entry in all_of_entries {
+        if doc.object(entry).is_none() {
+            continue;
+        }
+        if let Some(reference) = field_str(doc, entry, "$ref") {
+            return Some(normalize_ref(reference));
+        }
+    }
+    None
+}
+
 fn is_required(doc: &DynDoc, required_node: Option<NodeId>, field_name: &str) -> bool {
     let Some(required_id) = required_node else {
         return false;
@@ -44,6 +63,7 @@ fn infer_field_type(doc: &DynDoc, node: NodeId) -> String {
     } else if doc.get_field(node, "items").is_some() {
         "array".to_owned()
     } else if doc.get_field(node, "$ref").is_some()
+        || doc.get_field(node, "allOf").is_some()
         || doc.get_field(node, "additionalProperties").is_some()
     {
         "object".to_owned()
@@ -77,7 +97,7 @@ fn parse_schema_node(
     let patch_strategy =
         field_str(doc, node, "x-kubernetes-patch-strategy").and_then(PatchStrategy::parse_wire);
     let patch_merge_key = field_str(doc, node, "x-kubernetes-patch-merge-key").map(str::to_owned);
-    let target_schema = field_str(doc, node, "$ref").map(normalize_ref);
+    let target_schema = extract_schema_ref(doc, node);
     let descriptor = FieldDescriptor {
         name: name.to_owned(),
         field_type,

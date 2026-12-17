@@ -41,6 +41,8 @@ pub struct GlobalFlags {
     pub cache_dir: Option<PathBuf>,
     /// Impersonated group names (`--as-group`, repeatable).
     pub as_groups: Vec<String>,
+    /// Impersonated user name (`--as`).
+    pub as_user: Option<String>,
     /// Impersonated user UID (`--as-uid`).
     pub as_uid: Option<String>,
 }
@@ -93,6 +95,8 @@ impl CommandContext {
             server: flags.server.clone(),
             token: flags.token.as_deref().map(SecretString::new),
             insecure_skip_tls_verify: flags.insecure_skip_tls_verify.then_some(true),
+            impersonate: flags.as_user.clone(),
+            impersonate_uid: flags.as_uid.clone(),
             impersonate_groups: flags.as_groups.clone(),
             ..Overrides::default()
         };

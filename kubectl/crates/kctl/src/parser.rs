@@ -429,6 +429,7 @@ fn is_global_flag_token(token: &str) -> bool {
             | "--insecure-skip-tls-verify"
             | "--request-timeout"
             | "--cache-dir"
+            | "--as"
             | "--as-group"
             | "--as-uid"
     ) || (token.starts_with("-n")
@@ -526,6 +527,11 @@ fn parse_globals<'a>(args: &'a [&'a str]) -> Result<ParsedGlobals<'a>, KctlError
         if let Some(inline) = match_long(arg, "--cache-dir") {
             let value = take_value(args, &mut idx, inline, "--cache-dir")?;
             flags.cache_dir = Some(PathBuf::from(value));
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--as") {
+            let value = take_value(args, &mut idx, inline, "--as")?;
+            flags.as_user = Some(value.to_owned());
             continue;
         }
         if let Some(inline) = match_long(arg, "--as-group") {
@@ -2795,8 +2801,10 @@ fn parse_auth(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kct
     };
     match subcommand {
         "can-i" => {
+            let mut globals = globals;
             let mut args = AuthCanIArgs {
                 namespace: globals.namespace.clone(),
+                as_user: globals.as_user.take(),
                 ..AuthCanIArgs::default()
             };
             let mut positionals: Vec<&str> = Vec::new();
@@ -2849,7 +2857,10 @@ fn parse_auth(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kct
             })
         }
         "whoami" => {
-            let mut args = AuthWhoamiArgs::default();
+            let mut args = AuthWhoamiArgs {
+                as_user: globals.as_user.clone(),
+                ..AuthWhoamiArgs::default()
+            };
             let mut idx = 1usize;
             while let Some(&arg) = rest.get(idx) {
                 if let Some(inline) =

@@ -1043,3 +1043,205 @@ fn binary_cache_round_trip_preserves_ref_lookup_and_additional_properties() {
     decoded.encode_cache(&mut reencoded);
     assert_eq!(reencoded.as_slice(), bytes);
 }
+
+const ALLOF_OPENAPI_JSON: &[u8] = br##"{
+  "openapi": "3.0.0",
+  "info": {"title": "Kubernetes OpenAPI v3", "version": "v1"},
+  "components": {
+    "schemas": {
+      "io.k8s.api.core.v1.Pod": {
+        "type": "object",
+        "description": "Pod is a collection of containers that can run on a host.",
+        "x-kubernetes-group-version-kind": [
+          {"group": "", "version": "v1", "kind": "Pod"}
+        ],
+        "properties": {
+          "apiVersion": {"type": "string"},
+          "kind": {"type": "string"},
+          "metadata": {"type": "object"},
+          "spec": {
+            "description": "Specification of the desired behavior of the pod.",
+            "default": {},
+            "allOf": [{"$ref": "#/components/schemas/io.k8s.api.core.v1.PodSpec"}]
+          },
+          "status": {
+            "description": "Most recently observed status of the pod.",
+            "default": {},
+            "x-kubernetes-patch-strategy": "merge",
+            "x-kubernetes-patch-merge-key": "name",
+            "allOf": [{"$ref": "#/components/schemas/io.k8s.api.core.v1.PodStatus"}]
+          }
+        }
+      },
+      "io.k8s.api.core.v1.PodSpec": {
+        "type": "object",
+        "description": "PodSpec is a description of a pod.",
+        "properties": {
+          "containers": {
+            "type": "array",
+            "description": "List of containers belonging to the pod.",
+            "x-kubernetes-patch-strategy": "merge",
+            "x-kubernetes-patch-merge-key": "name",
+            "items": {"$ref": "#/components/schemas/io.k8s.api.core.v1.Container"}
+          }
+        }
+      },
+      "io.k8s.api.core.v1.Container": {
+        "type": "object",
+        "properties": {
+          "name": {"type": "string", "description": "Name of the container."},
+          "image": {"type": "string", "description": "Container image name."}
+        }
+      },
+      "io.k8s.api.core.v1.PodStatus": {
+        "type": "object",
+        "properties": {
+          "message": {
+            "type": "string",
+            "description": "A human-readable message indicating details about why the pod is in this state."
+          },
+          "conditions": {
+            "type": "array",
+            "items": {
+              "default": {},
+              "allOf": [{"$ref": "#/components/schemas/io.k8s.api.core.v1.PodCondition"}]
+            }
+          }
+        }
+      },
+      "io.k8s.api.core.v1.PodCondition": {
+        "type": "object",
+        "properties": {
+          "type": {"type": "string", "description": "Condition type."}
+        }
+      },
+      "io.k8s.api.batch.v1.CronJob": {
+        "type": "object",
+        "description": "CronJob represents the configuration of a single cron job.",
+        "x-kubernetes-group-version-kind": [
+          {"group": "batch", "version": "v1", "kind": "CronJob"}
+        ],
+        "properties": {
+          "apiVersion": {"type": "string"},
+          "kind": {"type": "string"},
+          "metadata": {"type": "object"},
+          "spec": {
+            "description": "Specification of the desired behavior of a cron job.",
+            "allOf": [{"$ref": "#/components/schemas/io.k8s.api.batch.v1.CronJobSpec"}]
+          }
+        }
+      },
+      "io.k8s.api.batch.v1.CronJobSpec": {
+        "type": "object",
+        "properties": {
+          "schedule": {
+            "type": "string",
+            "description": "The schedule in Cron format."
+          }
+        }
+      }
+    }
+  }
+}"##;
+
+#[test]
+fn live_openapi_v3_allof_and_array_item_refs_resolve_for_explain() {
+    let mut registry = SchemaRegistry::builtin();
+    assert_eq!(
+        registry.load_openapi_v3_json(ALLOF_OPENAPI_JSON).ok(),
+        Some(2)
+    );
+    let pod = gvk("", "v1", "Pod");
+
+    let status = registry.field(pod, "status");
+    assert_eq!(
+        status.map(|field| (
+            field.field_type.as_str(),
+            field.description.as_str(),
+            field.target_schema.as_deref()
+        )),
+        Some((
+            "object",
+            "Most recently observed status of the pod.",
+            Some("io.k8s.api.core.v1.PodStatus")
+        ))
+    );
+    assert_eq!(
+        registry
+            .field(pod, "status.message")
+            .map(|field| (field.field_type.as_str(), field.description.as_str())),
+        Some((
+            "string",
+            "A human-readable message indicating details about why the pod is in this state."
+        ))
+    );
+    assert_eq!(
+        registry
+            .field(pod, "spec.containers.image")
+            .map(|field| (field.field_type.as_str(), field.description.as_str())),
+        Some(("string", "Container image name."))
+    );
+    assert_eq!(
+        registry
+            .field(pod, "status.conditions.type")
+            .map(|field| field.description.as_str()),
+        Some("Condition type.")
+    );
+    assert_smp(
+        &registry,
+        pod,
+        "spec.containers",
+        PatchStrategy::Merge,
+        Some("name"),
+    );
+    assert_smp(&registry, pod, "status", PatchStrategy::Merge, Some("name"));
+
+    let mut out = ScratchBuf::new();
+    assert!(
+        registry
+            .explain(pod, &["status", "message"], false, &mut out)
+            .is_ok()
+    );
+    let text = out.as_str();
+    assert!(text.contains("FIELD:    status.message <string>"), "{text}");
+    assert!(
+        text.contains(
+            "A human-readable message indicating details about why the pod is in this state."
+        ),
+        "{text}"
+    );
+    assert!(registry.explain(pod, &["status"], false, &mut out).is_ok());
+    assert!(
+        out.as_str()
+            .contains("Most recently observed status of the pod."),
+        "{}",
+        out.as_str()
+    );
+    assert!(
+        registry
+            .explain(pod, &["spec", "containers"], true, &mut out)
+            .is_ok()
+    );
+    let text = out.as_str();
+    assert!(
+        text.contains("FIELD:    spec.containers <[]Object>"),
+        "{text}"
+    );
+    assert!(text.contains("image\t<string>"), "{text}");
+
+    let cronjob = gvk("batch", "v1", "CronJob");
+    assert_eq!(
+        registry
+            .field(cronjob, "spec.schedule")
+            .map(|field| (field.field_type.as_str(), field.description.as_str())),
+        Some(("string", "The schedule in Cron format."))
+    );
+    assert!(registry.explain(cronjob, &[], false, &mut out).is_ok());
+    let text = out.as_str();
+    assert!(text.contains("KIND:     CronJob"), "{text}");
+    assert!(text.contains("VERSION:  batch/v1"), "{text}");
+    assert!(
+        text.contains("CronJob represents the configuration of a single cron job."),
+        "{text}"
+    );
+}

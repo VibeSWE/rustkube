@@ -669,7 +669,10 @@ fn cli_apply_get_diff_completions_against_mock_apiserver() {
     assert!(version.status.success());
     assert_eq!(
         stdout_of(&version),
-        format!("Client Version: v{}\n", env!("CARGO_PKG_VERSION"))
+        format!(
+            "Client Version: v{}\nKustomize Version: v5.8.1\n",
+            env!("CARGO_PKG_VERSION")
+        )
     );
 
     let help = run_cli(&["--help"], temp.path(), None);

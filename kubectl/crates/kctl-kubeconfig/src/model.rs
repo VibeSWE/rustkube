@@ -170,6 +170,8 @@ pub struct Overrides {
     pub client_key: Option<String>,
     /// Impersonated user name override.
     pub impersonate: Option<String>,
+    /// Impersonated user UID override.
+    pub impersonate_uid: Option<String>,
     /// Impersonated group names override.
     pub impersonate_groups: Vec<String>,
 }

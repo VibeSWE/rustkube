@@ -214,6 +214,9 @@ pub fn run_api_versions(
     write_output(out, &text)
 }
 
+/// Embedded Kustomize version reported by `kctl version`.
+pub const KUSTOMIZE_VERSION: &str = "v5.8.1";
+
 fn build_version_doc(server_version: Option<&DynDoc>) -> Result<DynDoc, CmdError> {
     let version = env!("CARGO_PKG_VERSION");
     let mut parts = version.split('.');
@@ -238,14 +241,19 @@ fn build_version_doc(server_version: Option<&DynDoc>) -> Result<DynDoc, CmdError
             ("compiler", compiler_id),
             ("platform", platform_id),
         ])?;
+        let kustomize_id = builder.push_str(KUSTOMIZE_VERSION);
         let root = if let Some(server) = server_version {
             let server_id = builder.copy_subtree(server, server.root());
             builder.push_object(&[
                 ("clientVersion", client_version),
+                ("kustomizeVersion", kustomize_id),
                 ("serverVersion", server_id),
             ])?
         } else {
-            builder.push_object(&[("clientVersion", client_version)])?
+            builder.push_object(&[
+                ("clientVersion", client_version),
+                ("kustomizeVersion", kustomize_id),
+            ])?
         };
         builder.set_root(root);
     }
@@ -293,7 +301,10 @@ pub async fn run_version(
         }
         return write_output(out, buffer.as_str());
     }
-    let mut text = format!("Client Version: v{}\n", env!("CARGO_PKG_VERSION"));
+    let mut text = format!(
+        "Client Version: v{}\nKustomize Version: {KUSTOMIZE_VERSION}\n",
+        env!("CARGO_PKG_VERSION")
+    );
     if !args.client_only {
         let doc = fetch_server_version_doc(ctx).await?;
         let root = doc.root();

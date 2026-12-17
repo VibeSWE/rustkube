@@ -247,8 +247,11 @@ fn run_api_versions<W: Write>(flags: &GlobalFlags, out: &mut W) -> Result<(), Kc
 
 fn write_client_version_text<W: Write>(output: Option<&str>, out: &mut W) -> Result<(), KctlError> {
     match output.map(str::trim) {
-        None | Some("") => writeln!(out, "Client Version: v{CLIENT_VERSION}")
-            .map_err(|error| err_cold(1, format!("write failed: {error}"))),
+        None | Some("") => writeln!(
+            out,
+            "Client Version: v{CLIENT_VERSION}\nKustomize Version: v5.8.1"
+        )
+        .map_err(|error| err_cold(1, format!("write failed: {error}"))),
         Some("json") => writeln!(
             out,
             "{{\"clientVersion\":{{\"gitVersion\":\"v{CLIENT_VERSION}\",\"compiler\":\"kctl\"}}}}"

@@ -524,6 +524,17 @@ pub fn singular_name(resource: &ApiResource) -> &str {
     }
 }
 
+/// Returns the group-qualified singular resource name (`pod`, `deployment.apps`).
+#[must_use]
+pub fn qualified_singular_name(resource: &ApiResource) -> String {
+    let singular = singular_name(resource);
+    if resource.group.is_empty() {
+        singular.to_owned()
+    } else {
+        format!("{singular}.{}", resource.group)
+    }
+}
+
 /// Extracts the REST [`Gvr`] for a resource.
 #[must_use]
 pub fn resource_gvr(resource: &ApiResource) -> Gvr {

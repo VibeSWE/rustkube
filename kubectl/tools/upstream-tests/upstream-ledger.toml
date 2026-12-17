@@ -344,7 +344,7 @@ suite = "discovery"
 
 [[tests]]
 id = "upstream-cmd/discovery/run_kubectl_explain_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "discovery"
 
@@ -560,7 +560,7 @@ suite = "template-output"
 
 [[tests]]
 id = "upstream-cmd/version/run_kubectl_version_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "version"
 

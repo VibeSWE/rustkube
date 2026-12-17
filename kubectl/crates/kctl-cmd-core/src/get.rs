@@ -12,8 +12,9 @@ use kctl_wire::{MIME_JSON, Table};
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
 use crate::manifest::{
-    collect_source_docs, doc_name, doc_namespace, namespace_for, require_doc_name,
-    resolve_doc_resource_async, singular_name, split_list_items, write_status_line,
+    collect_source_docs, doc_name, doc_namespace, namespace_for, qualified_singular_name,
+    require_doc_name, resolve_doc_resource_async, singular_name, split_list_items,
+    write_status_line,
 };
 use crate::output::{OutputFormat, OutputOptions, render_output_list};
 
@@ -134,15 +135,6 @@ impl<W: std::io::Write> std::io::Write for OutputSink<'_, W> {
     }
 }
 
-fn qualified_resource_name(resource: &ApiResource) -> String {
-    let singular = singular_name(resource);
-    if resource.group.is_empty() {
-        singular.to_owned()
-    } else {
-        format!("{singular}.{}", resource.group)
-    }
-}
-
 /// Executes `get` against the connected API server and writes rendered output to `out`.
 ///
 /// # Errors
@@ -188,6 +180,7 @@ pub async fn run_get(
     let mut printed_table = false;
     for request in requests {
         let resource = &request.resource;
+        let name_resource = qualified_singular_name(resource);
         let gvr = resource.gvr();
         let namespace = if resource.is_namespaced() {
             if args.all_namespaces {
@@ -201,7 +194,7 @@ pub async fn run_get(
         let mut request_output = output.clone();
         if multiple {
             request_output.show_kind = true;
-            request_output.kind_prefix = Some(qualified_resource_name(resource));
+            request_output.kind_prefix = Some(name_resource.clone());
         }
         let buffer_table = multiple && request_output.is_table() && !args.watch;
         let mut sink = if buffer_table {
@@ -228,7 +221,7 @@ pub async fn run_get(
                     render_output_list(
                         &docs,
                         table.as_ref(),
-                        &resource.resource,
+                        &name_resource,
                         args.all_namespaces,
                         true,
                         &request_output,
@@ -251,7 +244,7 @@ pub async fn run_get(
                         render_output_list(
                             &docs,
                             table.as_ref(),
-                            &resource.resource,
+                            &name_resource,
                             args.all_namespaces,
                             true,
                             &request_output,
@@ -271,7 +264,7 @@ pub async fn run_get(
                     render_output_list(
                         &docs,
                         table.as_ref(),
-                        &resource.resource,
+                        &name_resource,
                         args.all_namespaces,
                         true,
                         &request_output,
@@ -291,7 +284,7 @@ pub async fn run_get(
                 render_output_list(
                     &docs,
                     table.as_ref(),
-                    &resource.resource,
+                    &name_resource,
                     args.all_namespaces,
                     true,
                     &request_output,
@@ -310,7 +303,7 @@ pub async fn run_get(
                 render_output_list(
                     &docs,
                     table.as_ref(),
-                    &resource.resource,
+                    &name_resource,
                     args.all_namespaces,
                     true,
                     &request_output,
@@ -345,7 +338,7 @@ pub async fn run_get(
             render_output_list(
                 &docs,
                 table.as_ref(),
-                &resource.resource,
+                &name_resource,
                 args.all_namespaces,
                 false,
                 &request_output,
@@ -442,7 +435,7 @@ async fn run_get_from_sources(
         let mut request_output = output.clone();
         if multiple {
             request_output.show_kind = true;
-            request_output.kind_prefix = Some(qualified_resource_name(&group.resource));
+            request_output.kind_prefix = Some(qualified_singular_name(&group.resource));
         }
         let buffer_table = multiple && request_output.is_table();
         let mut sink = if buffer_table {
@@ -478,11 +471,11 @@ async fn run_get_from_sources(
                 docs.push(doc);
             }
         }
-        let name_resource = singular_name(&group.resource);
+        let name_resource = qualified_singular_name(&group.resource);
         render_output_list(
             &docs,
             table.as_ref(),
-            name_resource,
+            &name_resource,
             args.all_namespaces,
             false,
             &request_output,
@@ -695,6 +688,7 @@ async fn watch_resource(
     output: &OutputOptions,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
+    let name_resource = qualified_singular_name(resource);
     let opts = WatchOptions {
         label_selector: args.selector.clone(),
         field_selector: args.field_selector.clone(),
@@ -727,7 +721,7 @@ async fn watch_resource(
             render_output_list(
                 std::slice::from_ref(&doc),
                 None,
-                &resource.resource,
+                &name_resource,
                 args.all_namespaces,
                 false,
                 output,

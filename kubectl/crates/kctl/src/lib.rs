@@ -445,8 +445,11 @@ fn execute_io_inner<W: Write, E: Write>(
 ) -> Result<(), KctlError> {
     match cmd {
         Command::Help => write_static(out, HELP_TEXT),
-        Command::VersionClient => writeln!(out, "Client Version: v{CLIENT_VERSION}")
-            .map_err(|e| err_cold(1, format!("write failed: {e}"))),
+        Command::VersionClient => writeln!(
+            out,
+            "Client Version: v{CLIENT_VERSION}\nKustomize Version: v5.8.1"
+        )
+        .map_err(|e| err_cold(1, format!("write failed: {e}"))),
         Command::Kustomize {
             dir,
             load_restrictions,

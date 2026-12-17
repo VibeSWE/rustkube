@@ -2727,3 +2727,149 @@ async fn rollout_history_revision_renders_controller_revision_pod_template() {
     assert!(text.contains("MODE"), "{text}");
     assert!(text.contains("/etc/cfg"), "{text}");
 }
+
+const ALLOF_POD_OPENAPI_DOC: &str = r##"{
+  "openapi": "3.0.0",
+  "info": {"title": "Kubernetes", "version": "v1"},
+  "components": {
+    "schemas": {
+      "io.k8s.api.core.v1.Pod": {
+        "type": "object",
+        "description": "Pod is a collection of containers that can run on a host.",
+        "x-kubernetes-group-version-kind": [
+          {"group": "", "version": "v1", "kind": "Pod"}
+        ],
+        "properties": {
+          "apiVersion": {"type": "string"},
+          "kind": {"type": "string"},
+          "metadata": {"type": "object"},
+          "status": {
+            "description": "Most recently observed status of the pod.",
+            "default": {},
+            "allOf": [{"$ref": "#/components/schemas/io.k8s.api.core.v1.PodStatus"}]
+          }
+        }
+      },
+      "io.k8s.api.core.v1.PodStatus": {
+        "type": "object",
+        "properties": {
+          "message": {
+            "type": "string",
+            "description": "Live allOf message describing why the pod is in this state."
+          }
+        }
+      }
+    }
+  }
+}"##;
+
+const CRONJOB_OPENAPI_DOC: &str = r##"{
+  "openapi": "3.0.0",
+  "info": {"title": "Kubernetes", "version": "v1"},
+  "components": {
+    "schemas": {
+      "io.k8s.api.batch.v1.CronJob": {
+        "type": "object",
+        "description": "Live CronJob schema description.",
+        "x-kubernetes-group-version-kind": [
+          {"group": "batch", "version": "v1", "kind": "CronJob"}
+        ],
+        "properties": {
+          "apiVersion": {"type": "string"},
+          "kind": {"type": "string"},
+          "metadata": {"type": "object"},
+          "spec": {
+            "description": "Specification of the desired behavior of a cron job.",
+            "allOf": [{"$ref": "#/components/schemas/io.k8s.api.batch.v1.CronJobSpec"}]
+          }
+        }
+      },
+      "io.k8s.api.batch.v1.CronJobSpec": {
+        "type": "object",
+        "properties": {
+          "schedule": {
+            "type": "string",
+            "description": "The schedule in Cron format."
+          }
+        }
+      }
+    }
+  }
+}"##;
+
+#[tokio::test]
+async fn explain_handles_live_allof_fields_and_batch_cronjob() {
+    let (server, mock, ctx) = harness().await;
+    mock.serve_openapi("/openapi/v3/api/v1", ALLOF_POD_OPENAPI_DOC);
+    mock.serve_openapi("/openapi/v3/apis/batch/v1", CRONJOB_OPENAPI_DOC);
+
+    let mut out = Vec::new();
+    run_explain_async(
+        &ctx,
+        &ExplainArgs {
+            resource: "po.status.message".to_owned(),
+            api_version: None,
+            recursive: false,
+        },
+        &mut out,
+    )
+    .await
+    .expect("allOf explain");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("KIND:     Pod"), "{text}");
+    assert!(text.contains("VERSION:  v1"), "{text}");
+    assert!(text.contains("FIELD:    status.message <string>"), "{text}");
+    assert!(
+        text.contains("Live allOf message describing why the pod is in this state."),
+        "{text}"
+    );
+
+    let mut out = Vec::new();
+    run_explain_async(
+        &ctx,
+        &ExplainArgs {
+            resource: "cronjob".to_owned(),
+            api_version: None,
+            recursive: false,
+        },
+        &mut out,
+    )
+    .await
+    .expect("cronjob explain");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("KIND:     CronJob"), "{text}");
+    assert!(text.contains("VERSION:  batch/v1"), "{text}");
+    assert!(text.contains("Live CronJob schema description."), "{text}");
+    assert!(text.contains("spec\t<Object>"), "{text}");
+
+    let mut out = Vec::new();
+    run_explain_async(
+        &ctx,
+        &ExplainArgs {
+            resource: "cronjob.spec.schedule".to_owned(),
+            api_version: None,
+            recursive: false,
+        },
+        &mut out,
+    )
+    .await
+    .expect("cronjob field explain");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("FIELD:    spec.schedule <string>"), "{text}");
+    assert!(text.contains("The schedule in Cron format."), "{text}");
+
+    let requests = server.requests();
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.method == Method::GET && request.uri == "/openapi/v3/api/v1"),
+        "expected pod OpenAPI v3 fetch, got {requests:?}"
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.method == Method::GET
+                && request.uri == "/openapi/v3/apis/batch/v1"),
+        "expected batch OpenAPI v3 fetch, got {requests:?}"
+    );
+}

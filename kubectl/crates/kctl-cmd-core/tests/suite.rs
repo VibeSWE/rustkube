@@ -1506,8 +1506,32 @@ async fn get_formats_sorting_selectors_and_watch() {
     .await
     .expect("get name");
     let name_text = text_of(&name_out);
-    assert!(name_text.contains("pods/pod-a"));
-    assert!(name_text.contains("pods/pod-b"));
+    assert!(name_text.contains("pod/pod-a"));
+    assert!(name_text.contains("pod/pod-b"));
+    env.server.seed_object(
+        "apps",
+        "v1",
+        "deployments",
+        Some("default"),
+        "demo-app",
+        r#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"demo-app","namespace":"default"}}"#,
+    );
+    let mut deployment_name_out = Vec::new();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            resources: vec!["deployments".to_owned()],
+            output: OutputOptions {
+                format: OutputFormat::Name,
+                ..OutputOptions::default()
+            },
+            ..GetArgs::default()
+        },
+        &mut deployment_name_out,
+    )
+    .await
+    .expect("get deployments name");
+    assert_eq!(text_of(&deployment_name_out), "deployment.apps/demo-app\n");
 
     let mut json_out = Vec::new();
     run_get(
@@ -1633,8 +1657,8 @@ async fn get_formats_sorting_selectors_and_watch() {
     .await
     .expect("get field selector");
     let field_text = text_of(&field_out);
-    assert!(field_text.contains("pods/pod-a"));
-    assert!(!field_text.contains("pods/pod-b"));
+    assert!(field_text.contains("pod/pod-a"));
+    assert!(!field_text.contains("pod/pod-b"));
 
     let mut label_out = Vec::new();
     run_get(
@@ -1653,8 +1677,8 @@ async fn get_formats_sorting_selectors_and_watch() {
     .await
     .expect("get label selector");
     let label_text = text_of(&label_out);
-    assert!(label_text.contains("pods/pod-b"));
-    assert!(!label_text.contains("pods/pod-a"));
+    assert!(label_text.contains("pod/pod-b"));
+    assert!(!label_text.contains("pod/pod-a"));
 
     let watch_pod = pod_json("pod-watch", "web", "Running", "node-3", 0, true);
     env.server
@@ -1680,7 +1704,7 @@ async fn get_formats_sorting_selectors_and_watch() {
     .await
     .expect("get watch");
     let watch_text = text_of(&watch_out);
-    let occurrences = watch_text.matches("pods/pod-watch").count();
+    let occurrences = watch_text.matches("pod/pod-watch").count();
     assert!(
         occurrences >= 3,
         "expected streaming watch events in output:\n{watch_text}"
@@ -2089,7 +2113,9 @@ async fn patch_label_annotate_create_replace_delete_and_wait() {
     )
     .await
     .expect("wait condition Ready");
+    assert_eq!(text_of(&wait_out), "pod/pod-a condition met\n");
 
+    let mut jsonpath_wait_out = Vec::new();
     run_wait(
         &env.ctx,
         &WaitArgs {
@@ -2100,10 +2126,11 @@ async fn patch_label_annotate_create_replace_delete_and_wait() {
             poll_interval: Some(Duration::from_millis(20)),
             ..WaitArgs::default()
         },
-        &mut Vec::new(),
+        &mut jsonpath_wait_out,
     )
     .await
     .expect("wait jsonpath");
+    assert_eq!(text_of(&jsonpath_wait_out), "pod/pod-a condition met\n");
 
     env.server.seed_object(
         "",
@@ -2134,6 +2161,7 @@ async fn patch_label_annotate_create_replace_delete_and_wait() {
         tokio::time::sleep(Duration::from_millis(100)).await;
         deleter_server.remove_stored("pods", "pod-a");
     });
+    let mut delete_wait_out = Vec::new();
     run_wait(
         &env.ctx,
         &WaitArgs {
@@ -2143,11 +2171,12 @@ async fn patch_label_annotate_create_replace_delete_and_wait() {
             poll_interval: Some(Duration::from_millis(20)),
             ..WaitArgs::default()
         },
-        &mut Vec::new(),
+        &mut delete_wait_out,
     )
     .await
     .expect("wait delete");
     assert!(env.server.stored_json("pods", "pod-a").is_none());
+    assert_eq!(text_of(&delete_wait_out), "pod/pod-a deleted\n");
 
     // create generators: namespace, configmap, secret
     let mut ns_out = Vec::new();
@@ -3701,6 +3730,7 @@ async fn info_api_resources_api_versions_and_version() {
     .expect("version client");
     let client_text = text_of(&client_version);
     assert!(client_text.contains("Client Version: v"));
+    assert!(client_text.contains("Kustomize Version: v5.8.1"));
     assert!(!client_text.contains("Server Version"));
 
     let mut server_version = Vec::new();
@@ -3716,6 +3746,7 @@ async fn info_api_resources_api_versions_and_version() {
     .expect("version server");
     let server_text = text_of(&server_version);
     assert!(server_text.contains("Client Version: v"));
+    assert!(server_text.contains("Kustomize Version: v5.8.1"));
     assert!(server_text.contains("Server Version: v1.30.0"));
 
     let offline = CommandContext::offline("default");
@@ -4290,6 +4321,132 @@ async fn get_from_manifest_honors_output_formats_and_subresource() {
 }
 
 #[tokio::test]
+async fn wait_prints_status_lines_create_delete_and_filtered_jsonpath() {
+    assert_eq!(
+        WaitCondition::parse(r#"jsonpath={.items[?(@.k=="v")].name}=ok"#).expect("parse filter"),
+        WaitCondition::JsonPath {
+            expr: r#"{.items[?(@.k=="v")].name}"#.to_owned(),
+            expected: "ok".to_owned(),
+        }
+    );
+    assert_eq!(
+        WaitCondition::parse(r#"jsonpath={.status.conditions[?(@.type=='Ready')].status}=True"#)
+            .expect("parse single-quoted filter"),
+        WaitCondition::JsonPath {
+            expr: r#"{.status.conditions[?(@.type=='Ready')].status}"#.to_owned(),
+            expected: "True".to_owned(),
+        }
+    );
+    assert_eq!(
+        WaitCondition::parse(r#"jsonpath={.status.phase}"#).expect("parse non-empty jsonpath"),
+        WaitCondition::JsonPath {
+            expr: "{.status.phase}".to_owned(),
+            expected: String::new(),
+        }
+    );
+    assert_eq!(
+        WaitCondition::parse("create").expect("parse create"),
+        WaitCondition::Create
+    );
+
+    let env = setup_env().await;
+    let web = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"web","namespace":"default"},"spec":{"containers":[{"name":"web","image":"nginx:1.27"}]},"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]},"items":[{"k":"v","name":"ok"}]}"#;
+    env.server
+        .seed_object("", "v1", "pods", Some("default"), "web", web);
+
+    let mut condition_out = Vec::new();
+    run_wait(
+        &env.ctx,
+        &WaitArgs {
+            resources: vec!["pod/web".to_owned()],
+            condition: "condition=Ready".to_owned(),
+            timeout: Some(Duration::from_secs(1)),
+            poll_interval: Some(Duration::from_millis(10)),
+            ..WaitArgs::default()
+        },
+        &mut condition_out,
+    )
+    .await
+    .expect("wait condition");
+    assert_eq!(text_of(&condition_out), "pod/web condition met\n");
+
+    let mut jsonpath_out = Vec::new();
+    run_wait(
+        &env.ctx,
+        &WaitArgs {
+            resources: vec!["pod/web".to_owned()],
+            condition: r#"jsonpath={.items[?(@.k=="v")].name}=ok"#.to_owned(),
+            timeout: Some(Duration::from_secs(1)),
+            poll_interval: Some(Duration::from_millis(10)),
+            ..WaitArgs::default()
+        },
+        &mut jsonpath_out,
+    )
+    .await
+    .expect("wait filtered jsonpath");
+    assert_eq!(text_of(&jsonpath_out), "pod/web condition met\n");
+
+    env.server.remove_stored("pods", "web");
+    env.server.clear_log();
+    let creator_server = env.server.clone();
+    let created_json = web.to_owned();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        creator_server.seed_object("", "v1", "pods", Some("default"), "web", &created_json);
+    });
+    let mut create_out = Vec::new();
+    run_wait(
+        &env.ctx,
+        &WaitArgs {
+            resources: vec!["pod".to_owned()],
+            names: vec!["web".to_owned()],
+            condition: "create".to_owned(),
+            timeout: Some(Duration::from_secs(3)),
+            poll_interval: Some(Duration::from_millis(20)),
+            ..WaitArgs::default()
+        },
+        &mut create_out,
+    )
+    .await
+    .expect("wait create");
+    assert_eq!(text_of(&create_out), "pod/web created\n");
+    let create_gets = env
+        .server
+        .request_log()
+        .iter()
+        .filter(|(method, target)| {
+            method == "GET" && target.starts_with("/api/v1/namespaces/default/pods/web")
+        })
+        .count();
+    assert!(
+        create_gets >= 2,
+        "expected create wait to poll through 404 before succeeding: {create_gets}"
+    );
+
+    let deleter_server = env.server.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        deleter_server.remove_stored("pods", "web");
+    });
+    let mut delete_out = Vec::new();
+    run_wait(
+        &env.ctx,
+        &WaitArgs {
+            resources: vec!["pod/web".to_owned()],
+            condition: "delete".to_owned(),
+            timeout: Some(Duration::from_secs(3)),
+            poll_interval: Some(Duration::from_millis(20)),
+            ..WaitArgs::default()
+        },
+        &mut delete_out,
+    )
+    .await
+    .expect("wait delete");
+    assert_eq!(text_of(&delete_out), "pod/web deleted\n");
+    assert!(env.server.stored_json("pods", "web").is_none());
+}
+
+#[tokio::test]
 async fn version_structured_output_json_and_yaml() {
     let env = setup_env().await;
     let mut json_out = Vec::new();
@@ -4332,6 +4489,10 @@ async fn version_structured_output_json_and_yaml() {
         str_at(&json_doc, &["serverVersion", "major"]).as_deref(),
         Some("1")
     );
+    assert_eq!(
+        str_at(&json_doc, &["kustomizeVersion"]).as_deref(),
+        Some("v5.8.1")
+    );
 
     let mut client_json_out = Vec::new();
     run_version(
@@ -4357,6 +4518,10 @@ async fn version_structured_output_json_and_yaml() {
             .is_none(),
         "--client -o json must omit serverVersion"
     );
+    assert_eq!(
+        str_at(&client_doc, &["kustomizeVersion"]).as_deref(),
+        Some("v5.8.1")
+    );
 
     let mut yaml_out = Vec::new();
     run_version(
@@ -4372,6 +4537,8 @@ async fn version_structured_output_json_and_yaml() {
     let yaml_text = text_of(&yaml_out);
     assert!(yaml_text.contains("clientVersion:"));
     assert!(yaml_text.contains("serverVersion:"));
+    assert!(yaml_text.contains("kustomizeVersion:"));
+    assert!(yaml_text.contains("v5.8.1"));
     assert!(yaml_text.contains("v1.30.0"));
     assert!(yaml_text.ends_with('\n'));
 
@@ -4388,6 +4555,8 @@ async fn version_structured_output_json_and_yaml() {
     .expect("version --client -o yaml");
     let client_yaml = text_of(&client_yaml_out);
     assert!(client_yaml.contains("clientVersion:"));
+    assert!(client_yaml.contains("kustomizeVersion:"));
+    assert!(client_yaml.contains("v5.8.1"));
     assert!(!client_yaml.contains("serverVersion:"));
 
     let invalid = run_version(
