@@ -5,7 +5,7 @@
 #   tools/ha-dr-rehearsal/run.sh --self-test
 #   tools/ha-dr-rehearsal/run.sh [--bin-dir <dir>] [--k3s-bin <path>]
 #                                [--require-k3s | --allow-without-k3s]
-#                                [--k3s-secrets-mode identity|aescbc|secretbox]
+#                                [--k3s-secrets-mode identity]
 #                                [--work-dir <dir>] [--report-out <json>]
 #                                [--keep-work] [--timeout-scale <float>]
 #

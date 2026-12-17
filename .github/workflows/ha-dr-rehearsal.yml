@@ -4,7 +4,7 @@
 #   - `rehearsal-live-k3s` (default when `with_k3s=true`): downloads the SHA-256-verified
 #     pinned K3s binary (`v1.37.2+k3s1`), sets `DISPOSABLE_K3S_VM=1`, and runs the full
 #     rehearsal including actual K3s `--cluster-reset --cluster-reset-restore-path` boot,
-#     API verification, SA token authentication, and retained volume verification
+#     API verification, SA token authentication, and a Pod reading the restored PVC
 #     (`counts_for_full_proof: true` on pass).
 #   - `rehearsal-export-precheck` (`with_k3s=false`): runs unprivileged on loopback and
 #     validates export-snapshot + verify-export + offline bbolt inspection without booting
@@ -27,8 +27,6 @@ on:
         description: "Pinned K3s release tag (SHA-256 verified via venue.py k3s-fetch)"
         type: string
         default: "v1.37.2+k3s1"
-  schedule:
-    - cron: "0 11 * * 3"   # Wednesday 11:00 UTC
 
 permissions:
   contents: read

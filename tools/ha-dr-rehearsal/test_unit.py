@@ -7,10 +7,12 @@ Must pass identically under `PYTHONOPTIMIZE=0`, `1`, and `2`.
 from __future__ import annotations
 
 import base64
+import io
 import json
 import os
 import stat
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -58,6 +60,9 @@ class TestSafetyGuards(unittest.TestCase):
             "KUBECONTEXT": "homelab",
             "K3S_KUBECONFIG_OUTPUT": "/etc/rancher/k3s/k3s.yaml",
             "K3S_DATA_DIR": "/var/lib/rancher/k3s",
+            "K3S_URL": "https://example.invalid:6443",
+            "K3S_CONFIG_FILE": "/etc/rancher/k3s/config.yaml",
+            "KUBERNETES_SERVICE_HOST": "example.invalid",
             "HOME": "/home/user",
         }
         cleaned = h.clean_subprocess_env(base, extra={"CUSTOM": "1"})
@@ -165,6 +170,41 @@ class TestVolumeBackup(unittest.TestCase):
                 h.backup_volume_dir(src, root / "a.tar", root / "m.json")
 
 
+class TestMountedReader(unittest.TestCase):
+    def test_offline_image_references_its_layer(self) -> None:
+        raw = h.make_reader_image(b"test executable", "x86_64")
+        with tarfile.open(fileobj=io.BytesIO(raw)) as image:
+            manifest, = json.load(image.extractfile("manifest.json"))
+            self.assertEqual(manifest["RepoTags"], [h.READER_IMAGE])
+            config = image.extractfile(manifest["Config"]).read()
+            self.assertEqual(manifest["Config"], h.sha256_bytes(config) + ".json")
+            layer = image.extractfile(manifest["Layers"][0]).read()
+            self.assertEqual(json.loads(config)["rootfs"]["diff_ids"], ["sha256:" + h.sha256_bytes(layer)])
+        with tarfile.open(fileobj=io.BytesIO(layer)) as root:
+            self.assertTrue(root.getmember("busybox").mode & 0o111)
+            self.assertEqual(root.extractfile("busybox").read(), b"test executable")
+
+    def test_pod_must_read_expected_bytes_on_storage_node(self) -> None:
+        digest = h.sha256_bytes("recovered bytes")
+        result = {"exitCode": 0, "message": f"{digest}  /data/records.txt\n"}
+        pod = {
+            "spec": {"nodeName": h.PV_NODE},
+            "status": {"phase": "Succeeded", "containerStatuses": [
+                {"name": "reader", "state": {"terminated": result}},
+            ]},
+        }
+        h.verify_reader_pod(pod, digest)
+        with self.assertRaises(h.RehearsalError):
+            h.verify_reader_pod(pod, h.sha256_bytes("other data"))
+        result["exitCode"] = 1
+        with self.assertRaises(h.RehearsalError):
+            h.verify_reader_pod(pod, digest)
+        result["exitCode"] = 0
+        pod["spec"]["nodeName"] = "other-node"
+        with self.assertRaises(h.RehearsalError):
+            h.verify_reader_pod(pod, digest)
+
+
 class TestRedactionAndDigests(unittest.TestCase):
     def test_redact_secrets_strips_raw_and_b64(self) -> None:
         secret = "super-secret-value-12345"
@@ -227,7 +267,7 @@ class TestReportEvaluation(unittest.TestCase):
             checks=checks,
             k3s_rollback_mode=h.K3S_MODE_LIVE,
             k3s_boot_executed=True,
-            volume_read_mode="direct-host-file",
+            volume_read_mode=h.K3S_POD_READ,
             shutdown_issues=[],
             allow_without_k3s=False,
         )
@@ -235,6 +275,19 @@ class TestReportEvaluation(unittest.TestCase):
         self.assertTrue(rep["counts_for_full_proof"])
         self.assertEqual(rep["outcome"], "pass")
         self.assertEqual(rep["pending_steps"], [])
+
+    def test_live_boot_with_only_a_host_read_fails(self) -> None:
+        rep, rc = h.evaluate_report(
+            checks=[h.CheckRecord("host-digest", True)],
+            k3s_rollback_mode=h.K3S_MODE_LIVE,
+            k3s_boot_executed=True,
+            volume_read_mode="direct-host-file",
+            shutdown_issues=[],
+            allow_without_k3s=True,
+        )
+        self.assertEqual(rc, h.EXIT_FAIL)
+        self.assertFalse(rep["counts_for_full_proof"])
+        self.assertEqual(rep["pending_steps"], ["k3s-volume-read-verify"])
 
     def test_precheck_only_never_counts_for_full_proof(self) -> None:
         checks = [h.CheckRecord("c1", True, "ok")]

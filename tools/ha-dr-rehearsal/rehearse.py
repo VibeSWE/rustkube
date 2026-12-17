@@ -332,18 +332,25 @@ class DisposableK3s:
         self.timeout_scale = timeout_scale
         self.proc: subprocess.Popen[bytes] | None = None
         self.log_file: Any = None
+        self.shutdown_issues: list[str] = []
 
     def _enc_args(self) -> list[str]:
         if self.secrets_mode == "identity":
             return []
         return ["--secrets-encryption", "--secrets-encryption-provider", self.secrets_mode]
 
-    def _base_server_args(self) -> list[str]:
+    def _base_server_args(self, *, agent: bool = False) -> list[str]:
+        node_args = [
+            "--node-name", h.PV_NODE,
+            "--node-taint", "rustkube.io/dr-reader=only:NoSchedule",
+            "--pause-image", h.READER_IMAGE,
+            f"--kubelet-arg=root-dir={self.data_dir / 'kubelet'}",
+        ] if agent else ["--disable-agent"]
         return [
             str(self.k3s_bin), "server",
             "--data-dir", str(self.data_dir),
             "--https-listen-port", str(self.port),
-            "--disable-agent",
+            *node_args,
             "--disable", "traefik,servicelb,metrics-server,coredns,local-storage",
             *self._enc_args(),
         ]
@@ -357,7 +364,13 @@ class DisposableK3s:
         )
 
     def start(self, runner: Runner, *, init: bool = False, extra_args: list[str] | None = None) -> None:
-        argv = self._base_server_args() + ["--write-kubeconfig", str(self.kubeconfig)]
+        if not init:
+            # Load both the Pod sandbox and the application offline on the restored node.
+            busybox = self.data_dir / "data/current/bin/busybox"
+            h.check(busybox.is_file(), "K3s did not unpack its static BusyBox")
+            image = h.make_reader_image(busybox.read_bytes(), os.uname().machine)
+            h.write_private(self.data_dir / "agent/images/dr-reader.tar", image)
+        argv = self._base_server_args(agent=not init) + ["--write-kubeconfig", str(self.kubeconfig)]
         if init:
             argv.append("--cluster-init")
         if extra_args:
@@ -385,6 +398,42 @@ class DisposableK3s:
         tail = "\n".join(self.log_path.read_text(errors="replace").splitlines()[-30:])
         raise h.RehearsalError(f"disposable K3s did not become ready: {tail}")
 
+    def verify_mounted_volume(self, runner: Runner, digest: str) -> None:
+        """Schedule a real Pod through the restored claim and compare its checksum."""
+        pod = {
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "dr-reader", "namespace": h.NS},
+            "spec": {
+                "restartPolicy": "Never", "automountServiceAccountToken": False,
+                "terminationGracePeriodSeconds": 1,
+                "tolerations": [{"key": "rustkube.io/dr-reader", "value": "only", "effect": "NoSchedule"}],
+                "containers": [{
+                    "name": "reader", "image": h.READER_IMAGE, "imagePullPolicy": "Never",
+                    "command": ["/busybox", "sh", "-c", "/busybox sha256sum /data/records.txt > /dev/termination-log"],
+                    "securityContext": {"allowPrivilegeEscalation": False, "capabilities": {"drop": ["ALL"]}},
+                    "volumeMounts": [{"name": "records", "mountPath": "/data", "readOnly": True}],
+                }],
+                "volumes": [{"name": "records", "persistentVolumeClaim": {"claimName": h.PVC_NAME, "readOnly": True}}],
+            },
+        }
+        target = ("pod", "dr-reader", "-n", h.NS)
+        self.kubectl(runner, "create", "-f", "-", stdin=json.dumps(pod))
+        try:
+            deadline = time.monotonic() + K3S_TIMEOUT_S * self.timeout_scale
+            while time.monotonic() < deadline:
+                state = json.loads(self.kubectl(runner, "get", *target, "-o", "json").stdout)
+                if state.get("status", {}).get("phase") in ("Succeeded", "Failed"):
+                    h.verify_reader_pod(state, digest)
+                    return
+                time.sleep(1)
+            reasons = self.kubectl(
+                runner, "get", "events", "-n", h.NS, "--field-selector=involvedObject.name=dr-reader",
+                "-o", "jsonpath={.items[*].reason}", expected=None,
+            ).stdout
+            raise h.RehearsalError(f"PVC reader timed out, events: {reasons[-300:]}")
+        finally:
+            self.kubectl(runner, "delete", *target, "--ignore-not-found", "--timeout=30s")
+
     def cluster_reset_restore(self, runner: Runner, export_db: Path) -> None:
         argv = self._base_server_args() + [
             "--cluster-reset",
@@ -410,7 +459,19 @@ class DisposableK3s:
 
     def stop(self) -> None:
         if self.proc is not None:
-            ha.terminate_pgroup(self.proc, grace=SIGTERM_GRACE_S)
+            # Let the supervisor stop its agent and containerd. Signalling its
+            # entire group first can interrupt iptables during a policy sync.
+            if self.proc.poll() is not None:
+                self.shutdown_issues.append(f"K3s exited early: {self.proc.returncode}")
+            else:
+                self.proc.terminate()
+                try:
+                    rc = self.proc.wait(timeout=SIGTERM_GRACE_S)
+                    if rc not in (0, -signal.SIGTERM):
+                        self.shutdown_issues.append(f"K3s exited {rc} on SIGTERM")
+                except subprocess.TimeoutExpired:
+                    self.shutdown_issues.append("K3s timed out on SIGTERM")
+                    ha.kill_pgroup_sigkill(self.proc)
             self.proc = None
         if self.log_file is not None:
             try:
@@ -477,11 +538,13 @@ class BackgroundWriter:
                 if len(self.writes) >= count:
                     return
             time.sleep(0.05)
+        raise h.RehearsalError(f"concurrent writer did not acknowledge {count} writes before timeout")
 
     def stop(self) -> list[h.ConcurrentWrite]:
         self.stop_event.set()
         if self.thread is not None:
             self.thread.join(timeout=15.0)
+            h.check(not self.thread.is_alive(), "concurrent writer did not stop")
         with self.lock:
             return list(self.writes)
 
@@ -495,14 +558,14 @@ def _unmount_under(work_root: Path) -> None:
     """Lazily unmounts only mounts strictly inside `work_root` (when running as root)."""
     if os.geteuid() != 0:
         return
-    try:
-        res = subprocess.run(["findmnt", "-rn", "-o", "TARGET"], capture_output=True, text=True, check=False, timeout=10)
-    except OSError:
-        return
-    prefix = str(work_root.resolve()).rstrip("/") + "/"
-    targets = sorted((line.strip() for line in res.stdout.splitlines() if line.strip().startswith(prefix)), reverse=True)
-    for t in targets:
-        subprocess.run(["umount", "-l", t], capture_output=True, check=False, timeout=10)
+    res = subprocess.run(
+        ["findmnt", "--json", "--list", "-o", "TARGET"], capture_output=True, text=True, check=True, timeout=10,
+    )
+    root = work_root.resolve()
+    targets = [Path(entry["target"]) for entry in json.loads(res.stdout)["filesystems"]]
+    for target in sorted(targets, key=lambda p: len(p.parts), reverse=True):
+        if root in target.parents:
+            subprocess.run(["umount", "-l", "--", str(target)], capture_output=True, check=True, timeout=10)
 
 
 def _crd_manifest() -> dict[str, Any]:
@@ -794,10 +857,9 @@ def run_rehearsal(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             "--unsafe-allow-volatile",
             "-o", "json",
         ]
-        if k3s_mode == h.K3S_MODE_LIVE:
-            imp_args.append("--skip-rejects")
         imp_res = runner.run(imp_args, label="import-snapshot")
         imp_report = json.loads(imp_res.stdout)
+        h.check(imp_report.get("rejected") == 0, "K3s import rejected objects")
         reissued_list = imp_report.get("reissued_legacy_sa_tokens") or []
         h.check(f"{h.NS}/{h.LEGACY_SECRET}" in reissued_list, f"legacy token not in reissued list: {reissued_list}")
         record("import-snapshot-with-reissue", True, f"reissued={reissued_list}")
@@ -1108,11 +1170,18 @@ def run_rehearsal(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                 ],
                 label="online follower snapshot during writes",
             )
+            # A fast snapshot can complete between writes. Keep the writer going
+            # until we have a distinct acknowledged revision beyond the cut.
+            with writer.lock:
+                after_snapshot = len(writer.writes) + 1
+            writer.wait_some_writes(count=after_snapshot, timeout=10.0)
         finally:
             concurrent_writes = writer.stop()
 
+        h.check(not writer.errors, f"concurrent writes failed: {len(writer.errors)}")
         online_info = json.loads(snap_res.stdout)
         online_head_rev = int(online_info["header"]["head_rev"])
+        h.check(any((w.resource_version or 0) > online_head_rev for w in concurrent_writes), "no writer revision after the snapshot")
         h.check(online_info.get("ok") is True, "online snapshot ok != true")
         h.check(online_info["header"]["source"] == "live", f"expected source=live, got {online_info['header']['source']}")
         h.check(online_head_rev >= fence_cut, f"head_rev {online_head_rev} < fence_cut {fence_cut}")
@@ -1380,8 +1449,9 @@ def run_rehearsal(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             h.check(pv_k3s["spec"].get("persistentVolumeReclaimPolicy") == "Retain", "K3s PV reclaim policy not Retain")
             h.check((pv_k3s["spec"].get("hostPath") or {}).get("path") == str(vol_dir), "K3s PV hostPath mismatch")
             h.check((pv_k3s["spec"].get("hostPath") or {}).get("type") == "Directory", "K3s PV hostPath type not Directory")
-            h.check(k3s.kubectl(runner, "get", "cm", "post-cut-only", "-n", h.NS, expected=None).returncode != 0, "post-cut-only appeared on K3s")
-            h.check(k3s.kubectl(runner, "get", "secret", h.LEGACY_SECRET, "-n", h.NS, expected=None).returncode != 0, "legacy token appeared on K3s")
+            for kind, name in (("cm", "post-cut-only"), ("secret", h.LEGACY_SECRET)):
+                result = k3s.kubectl(runner, "get", kind, name, "-n", h.NS, "--ignore-not-found", "-o", "name")
+                h.check(not result.stdout.strip(), f"{kind}/{name} appeared on K3s")
 
             # Verify RustKube-minted SA token on K3s
             who = runner.run(
@@ -1398,6 +1468,9 @@ def run_rehearsal(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
 
             # Verify retained application volume data at exported path
             h.verify_volume_dir(Path(pv_k3s["spec"]["hostPath"]["path"]), vol_manifest)
+            k3s.verify_mounted_volume(runner, vol_manifest["files"]["records.txt"])
+            volume_read_mode = h.K3S_POD_READ
+            record("k3s-pod-read-restored-pvc", True, f"node={h.PV_NODE} claim={h.PVC_NAME}")
             rto_s = round(time.monotonic() - fence_start, 3)
             record("k3s-live-rollback-verified", True, f"version={ver.get('gitVersion')} rto_s={rto_s} read_mode={volume_read_mode}")
             evidence["k3s_version"] = ver.get("gitVersion")
@@ -1430,14 +1503,20 @@ def run_rehearsal(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             shutdown_issues.extend(c.stop())
         if k3s is not None:
             k3s.stop()
+            shutdown_issues.extend(k3s.shutdown_issues)
         signal.signal(signal.SIGTERM, prev_sigterm)
         signal.signal(signal.SIGINT, prev_sigint)
-        _unmount_under(work)
-        if args.keep_work:
+        try:
+            if k3s is not None:
+                _unmount_under(work)
+            if not args.keep_work:
+                shutil.rmtree(work)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            # Never walk a tree whose mounts could not be detached.
+            shutdown_issues.append(f"work directory cleanup failed: {runner.redact(str(exc))}")
+        if work.exists():
             log(f"preserving work dir: {work}")
             evidence["work_dir"] = str(work)
-        else:
-            shutil.rmtree(work, ignore_errors=True)
 
     return h.evaluate_report(
         checks=checks,

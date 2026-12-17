@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -31,6 +32,8 @@ EXIT_PARTIAL_NO_K3S = 3
 
 K3S_MODE_LIVE = "live-k3s"
 K3S_MODE_PRECHECK = "export-precheck-only"
+K3S_POD_READ = "k3s-pod-pvc"
+READER_IMAGE = "registry.invalid/rustkube/dr-reader:v1"
 DEFAULT_K3S_VERSION = "v1.37.2+k3s1"
 
 NS = "team-dr"
@@ -185,7 +188,8 @@ def clean_subprocess_env(base_env: Mapping[str, str] | None = None, *, extra: Ma
     env = {
         k: v
         for k, v in src.items()
-        if k not in ("KUBECONFIG", "KUBERNETES_MASTER", "KUBECONTEXT", "K3S_KUBECONFIG_OUTPUT", "K3S_DATA_DIR")
+        if k not in ("KUBECONFIG", "KUBERNETES_MASTER", "KUBECONTEXT")
+        and not k.startswith(("K3S_", "KUBERNETES_SERVICE_"))
     }
     if extra:
         env.update(extra)
@@ -449,6 +453,48 @@ def verify_volume_dir(vol_dir: Path, manifest: Mapping[str, Any]) -> None:
     check(not missing and not extra and not mismatched, f"volume digest mismatch: missing={missing} extra={extra} mismatched={mismatched}")
 
 
+def make_reader_image(busybox: bytes, machine: str) -> bytes:
+    """Build a Docker archive from K3s's static BusyBox, with no registry dependency.
+
+    K3s imports this archive before starting the kubelet. The sandbox runs sleep
+    by default and the reader Pod overrides the entrypoint to hash its PVC.
+    """
+    arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(machine)
+    check(arch and busybox, f"missing BusyBox or unsupported guest architecture: {machine}")
+
+    def archive(files: Mapping[str, bytes]) -> bytes:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tar:
+            for name, data in files.items():
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                info.mode = 0o755 if name == "busybox" else 0o644
+                tar.addfile(info, io.BytesIO(data))
+        return buf.getvalue()
+
+    layer = archive({"busybox": busybox})
+    config = json.dumps({
+        "architecture": arch, "os": "linux",
+        "config": {"Entrypoint": ["/busybox", "sleep", "3600"]},
+        "rootfs": {"type": "layers", "diff_ids": [f"sha256:{sha256_bytes(layer)}"]},
+    }).encode()
+    name = f"{sha256_bytes(config)}.json"
+    manifest = [{"Config": name, "RepoTags": [READER_IMAGE], "Layers": ["layer.tar"]}]
+    return archive({"manifest.json": json.dumps(manifest).encode(), name: config, "layer.tar": layer})
+
+
+def verify_reader_pod(pod: Mapping[str, Any], digest: str) -> None:
+    """Only a successful container on the storage node can attest to the PVC bytes."""
+    status = pod.get("status") or {}
+    check(status.get("phase") == "Succeeded", "PVC reader Pod did not succeed")
+    check((pod.get("spec") or {}).get("nodeName") == PV_NODE, "PVC reader ran on the wrong node")
+    readers = [c for c in status.get("containerStatuses", []) if c["name"] == "reader"]
+    check(len(readers) == 1, "missing PVC reader container status")
+    result = readers[0].get("state", {}).get("terminated", {})
+    check(result.get("exitCode") == 0, "PVC reader did not exit successfully")
+    check(result.get("message", "").split() == [digest, "/data/records.txt"], "mounted PVC digest mismatch")
+
+
 # ---------------------------------------------------------------------------
 # Concurrent-write cut integrity classifier
 # ---------------------------------------------------------------------------
@@ -549,7 +595,11 @@ def evaluate_report(
     pending_steps: list[str] = []
     if k3s_rollback_mode != K3S_MODE_LIVE or not k3s_boot_executed:
         pending_steps.extend(PENDING_K3S_STEPS)
-        disqualifications.append("k3s rollback boot not executed (export-precheck-only)")
+        disqualifications.append("K3s rollback boot not executed")
+    elif volume_read_mode != K3S_POD_READ:
+        pending_steps.append("k3s-volume-read-verify")
+        disqualifications.append("no successful Pod read from the restored PVC")
+        all_executed_passed = False
     if error is not None:
         disqualifications.append(f"error: {error}")
     if failed_checks:
