@@ -1734,6 +1734,7 @@ mod extension {
         reason: FailReason,
         bonus: &'static str,
         filtered: Vec<String>,
+        detail: Option<String>,
     }
 
     impl NodeExtension for Ext {
@@ -1752,6 +1753,10 @@ mod extension {
 
         fn score(&mut self, _node: NodeId, name: &str) -> i64 {
             if name == self.bonus { 1_000 } else { 0 }
+        }
+
+        fn take_failure_detail(&mut self, _node: NodeId, _name: &str) -> Option<String> {
+            self.detail.take()
         }
     }
 
@@ -1775,6 +1780,7 @@ mod extension {
             reason: FailReason::VolumeNodeConflict,
             bonus: "b",
             filtered: Vec::new(),
+            detail: None,
         };
         let r = with_ext(&mut snap, &pod(), &mut ext);
         assert_eq!(chosen(&snap, &r).as_deref(), Some("b"));
@@ -1789,6 +1795,7 @@ mod extension {
             reason: FailReason::MaxVolumeCountExceeded,
             bonus: "",
             filtered: Vec::new(),
+            detail: None,
         };
         let mut snap = snap_with(&[node("b")]);
         let r = with_ext(&mut snap, &pod(), &mut ext);
@@ -1812,6 +1819,34 @@ mod extension {
             ]
         );
         assert!(!v.is_pass() && ExtVerdict::PASS.is_pass());
+
+        // Failure-only dynamic reason (e.g. CSI driver missing from node):
+        // the diagnosis message carries the driver-prefixed text and does
+        // not duplicate the static fallback.
+        let detail = "csi.example.com CSI driver is not installed on the node";
+        let mut ext = Ext {
+            deny: "b",
+            reason: FailReason::CsiDriverNotInstalled,
+            bonus: "",
+            filtered: Vec::new(),
+            detail: Some(detail.to_owned()),
+        };
+        let mut snap = snap_with(&[node("b")]);
+        let r = with_ext(&mut snap, &pod(), &mut ext);
+        assert_eq!(
+            message(&snap, &r),
+            format!("0/1 nodes are available: 1 {detail}.")
+        );
+        assert_eq!(
+            r.scratch
+                .diagnosis()
+                .count(FailReason::CsiDriverNotInstalled),
+            1
+        );
+        assert_eq!(
+            r.scratch.diagnosis().failed_plugins(),
+            PluginSet::of(&[Plugin::NodeVolumeLimits])
+        );
     }
 }
 

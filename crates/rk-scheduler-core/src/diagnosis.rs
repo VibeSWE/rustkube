@@ -193,9 +193,13 @@ pub enum FailReason {
     DraClaimNotCreated = 25,
     /// `volumerestrictions`: `ReadWriteOncePod` PVC already used by another pod.
     VolumeConflict = 26,
+    /// `nodevolumelimits/csi.go`: a CSI driver with
+    /// `preventPodSchedulingIfMissing` is not installed on the node (the
+    /// dynamic detail is `<driver> CSI driver is not installed on the node`).
+    CsiDriverNotInstalled = 27,
 }
 
-const REASON_COUNT: usize = 27;
+const REASON_COUNT: usize = 28;
 
 impl FailReason {
     /// All reasons.
@@ -227,6 +231,7 @@ impl FailReason {
         Self::DraClaimWriteUnsettled,
         Self::DraClaimNotCreated,
         Self::VolumeConflict,
+        Self::CsiDriverNotInstalled,
     ];
 
     /// Upstream status reason string.
@@ -270,6 +275,7 @@ impl FailReason {
             }
             Self::DraClaimNotCreated => "ResourceClaim not created yet",
             Self::VolumeConflict => "node(s) have volume that is already mounted by another pod",
+            Self::CsiDriverNotInstalled => "CSI driver is not installed on the node",
         }
     }
 
@@ -295,7 +301,7 @@ impl FailReason {
             | Self::VolumeNotEnoughSpace
             | Self::VolumePvNotExist
             | Self::VolumeConflict => Plugin::VolumeBinding,
-            Self::MaxVolumeCountExceeded => Plugin::NodeVolumeLimits,
+            Self::MaxVolumeCountExceeded | Self::CsiDriverNotInstalled => Plugin::NodeVolumeLimits,
             Self::DraClaimNotFound
             | Self::DraNodeMismatch
             | Self::DraCannotAllocate
@@ -319,6 +325,10 @@ pub const ERR_REASON_NODE_AFFINITY_CONFLICT: &str = "pod affinity terms conflict
 pub struct Diagnosis {
     counts: [u32; REASON_COUNT],
     scalar_counts: Vec<(Sym, u32)>,
+    /// Failure-only dynamic reasons (e.g. `<driver> CSI driver is not
+    /// installed on the node`), with per-reason node counts. Never touched
+    /// on the feasible hot path (zero allocations).
+    dynamic_reasons: Vec<(String, u32)>,
     failed: PluginSet,
     num_all_nodes: u32,
     prefilter_msg: Option<&'static str>,
@@ -333,6 +343,12 @@ impl Diagnosis {
             self.scalar_counts = Vec::new();
         }
         self.scalar_counts.clear();
+        if self.dynamic_reasons.capacity() * core::mem::size_of::<(String, u32)>()
+            > crate::cycle::SCRATCH_RETAIN_BYTES
+        {
+            self.dynamic_reasons = Vec::new();
+        }
+        self.dynamic_reasons.clear();
         self.failed = PluginSet::EMPTY;
         self.num_all_nodes = num_all_nodes;
         self.prefilter_msg = None;
@@ -365,6 +381,25 @@ impl Diagnosis {
     pub(crate) fn record_verdict(&mut self, verdict: crate::extension::ExtVerdict) {
         for r in verdict.reasons() {
             self.record(r);
+        }
+    }
+
+    /// Records every reason of an extension verdict and, on a failure, its
+    /// optional dynamic detail (one entry per distinct message).
+    #[inline]
+    pub(crate) fn record_verdict_detail(
+        &mut self,
+        verdict: crate::extension::ExtVerdict,
+        detail: Option<String>,
+    ) {
+        self.record_verdict(verdict);
+        if let Some(msg) = detail {
+            if let Some(e) = self.dynamic_reasons.iter_mut().find(|(m, _)| *m == msg) {
+                e.1 += 1;
+            } else {
+                // PERF-ALLOW(hot-loop-alloc): failure-only dynamic reason text.
+                self.dynamic_reasons.push((msg, 1));
+            }
         }
     }
 
@@ -408,13 +443,18 @@ impl Diagnosis {
     /// `(reason, node count)` histogram (cold, allocating).
     #[must_use]
     pub fn reasons(&self, interner: &Interner) -> Vec<(String, u32)> {
+        let dynamic_csi = !self.dynamic_reasons.is_empty();
         let mut out: Vec<(String, u32)> = FailReason::ALL
             .iter()
             .filter_map(|&r| {
                 let c = self.count(r);
-                (c > 0).then(|| (r.message().to_owned(), c))
+                if c == 0 || (r == FailReason::CsiDriverNotInstalled && dynamic_csi) {
+                    return None;
+                }
+                Some((r.message().to_owned(), c))
             })
             .collect();
+        out.extend(self.dynamic_reasons.iter().cloned());
         out.extend(
             self.scalar_counts
                 .iter()

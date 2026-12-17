@@ -935,6 +935,8 @@ pub struct NodeCsi {
     /// The `CSINode` convergence loop, when started with a client (taken
     /// by [`Self::shutdown`]).
     csi_node_sync: Mutex<Option<AbortOnDrop>>,
+    /// Immediate `NodeGetInfo` refresh trigger into `csi_node_sync`.
+    allocatable_refresh: Mutex<Option<crate::csi_node_sync::allocatable::AllocatableRefresh>>,
     plugins_dir: PathBuf,
     runtime: tokio::runtime::Handle,
     root: PathBuf,
@@ -1535,6 +1537,7 @@ impl NodeCsi {
         } else {
             BuiltinDriverState::Unavailable
         });
+        let refresh = sync.allocatable_refresh();
         let csi = Self::start_inner(
             local,
             csi_root,
@@ -1546,6 +1549,9 @@ impl NodeCsi {
                 ..wiring
             },
         )?;
+        *csi.allocatable_refresh
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(refresh);
         let task = csi.runtime.spawn(sync.run());
         *csi.csi_node_sync
             .lock()
@@ -1623,6 +1629,7 @@ impl NodeCsi {
             registry,
             watcher: Mutex::new(Some(watcher)),
             csi_node_sync: Mutex::new(None),
+            allocatable_refresh: Mutex::new(None),
             plugins_dir: plugins_dir.to_path_buf(),
             runtime,
             known: Mutex::new(BTreeSet::new()),
@@ -1919,6 +1926,17 @@ fn remove_empty_pod_dirs(pod_dir: &Path) {
 }
 
 impl CsiVolumeHost for NodeCsi {
+    fn request_allocatable_refresh(&self, driver: Option<&str>) {
+        if let Some(refresh) = self
+            .allocatable_refresh
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            refresh.request(driver);
+        }
+    }
+
     fn publish(
         &self,
         pod_uid: &str,

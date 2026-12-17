@@ -188,6 +188,55 @@ pub async fn node_secrets<C: RkClient>(
     Ok(Ok(CsiSecrets(out)))
 }
 
+/// CSI/gRPC `RESOURCE_EXHAUSTED` error code written into
+/// `VolumeAttachment.status.attachError.errorCode`.
+pub(crate) const RESOURCE_EXHAUSTED_ERROR_CODE: i32 = 8;
+
+/// Whether `status` is a `VolumeAttachment` rejected for
+/// `RESOURCE_EXHAUSTED` on a driver whose `CSIDriver` opts into periodic
+/// allocatable refresh (`nodeAllocatableUpdatePeriodSeconds >= 10`). The pod
+/// is then rejected (`VolumeAttachmentLimitExceeded`) instead of waiting.
+#[must_use]
+pub(crate) fn attach_limit_exceeded_message(
+    status: &rk_api_storage::VolumeAttachmentStatus,
+    driver: Option<&CSIDriver>,
+    va_name: &str,
+    pv_name: &str,
+) -> Option<String> {
+    if status.attached {
+        return None;
+    }
+    let err = status.attach_error.as_deref()?;
+    if err.error_code != Some(RESOURCE_EXHAUSTED_ERROR_CODE) {
+        return None;
+    }
+    let period = driver.and_then(|d| d.spec.node_allocatable_update_period_seconds)?;
+    if period < 10 {
+        return None;
+    }
+    let base = format!(
+        "Node has reached its volume attachment limit, rejecting pod: volumeattachment {va_name} \
+         for persistentvolume {pv_name}"
+    );
+    if err.message.is_empty() {
+        Some(base)
+    } else {
+        Some(format!("{base}: {}", err.message))
+    }
+}
+
+/// The first claim of `sources` rejected for exceeding the node's volume
+/// attachment limit, as `(claim, message)`.
+#[must_use]
+pub(crate) fn claim_attach_limit_exceeded(
+    sources: &crate::volumes::VolumeSources,
+) -> Option<(String, String)> {
+    sources.claims.iter().find_map(|(claim, src)| match src {
+        crate::volumes::ClaimSource::AttachLimitExceeded(msg) => Some((claim.clone(), msg.clone())),
+        _ => None,
+    })
+}
+
 /// `CSIDriver.spec.fsGroupPolicy` (empty when the driver object or the
 /// field is missing: upstream defaults both to `ReadWriteOnceWithFSType`).
 #[must_use]
@@ -216,7 +265,8 @@ pub async fn operation_csi_volume<C: RkClient>(
     let mut csi = match crate::volumes::claim_source(pv_name, pv) {
         crate::volumes::ClaimSource::Csi(c) => *c,
         crate::volumes::ClaimSource::Pending(why)
-        | crate::volumes::ClaimSource::Unsupported(why) => return Ok(Err(why)),
+        | crate::volumes::ClaimSource::Unsupported(why)
+        | crate::volumes::ClaimSource::AttachLimitExceeded(why) => return Ok(Err(why)),
         crate::volumes::ClaimSource::HostPath { .. }
         | crate::volumes::ClaimSource::Local { .. } => {
             return Ok(Err(format!(
@@ -310,6 +360,86 @@ pub(crate) fn check_claim_volume_mode(
         ));
     }
     Ok(())
+}
+
+/// Names of pod CSI volumes (`pod.spec.volumes[].name`) that must be held in
+/// the CSI volume manager because their resolution failed or is pending
+/// (PR52-A2-04-R4-01, PR52-A2-04-R4-02).
+#[must_use]
+pub fn held_csi_volume_names(
+    pod: &v1::Pod,
+    sources: &crate::volumes::VolumeSources,
+) -> std::collections::BTreeSet<String> {
+    use crate::volumes::{ClaimSource, InlineCsiSource, volume_claim};
+    let mut held = std::collections::BTreeSet::new();
+    for vol in &pod.spec.volumes {
+        if !volume_used(pod, &vol.name) {
+            continue;
+        }
+        if let Some((claim, _)) = volume_claim(pod, vol) {
+            let ready = matches!(
+                sources.claims.get(&claim),
+                Some(ClaimSource::Csi(v)) if !v.refresh_held
+            ) || matches!(
+                sources.claims.get(&claim),
+                Some(ClaimSource::HostPath { .. } | ClaimSource::Local { .. })
+            );
+            if !ready {
+                held.insert(vol.name.clone());
+            }
+        } else if vol.volume_source.csi.is_some()
+            && !matches!(
+                sources.inline_csi.get(&vol.name),
+                Some(InlineCsiSource::Ready(v)) if !v.refresh_held
+            )
+        {
+            held.insert(vol.name.clone());
+        }
+    }
+    held
+}
+
+/// Claims and inline CSI volumes of `pod` that must wait (resolution pending
+/// or unsupported), as `(volume name, why)`: `plan_volumes` refuses the pod
+/// while any is left.
+#[must_use]
+pub fn waiting_claims(
+    pod: &v1::Pod,
+    sources: &crate::volumes::VolumeSources,
+) -> Vec<(String, String)> {
+    use crate::volumes::{ClaimSource, InlineCsiSource, volume_claim};
+    pod.spec
+        .volumes
+        .iter()
+        .filter(|vol| volume_used(pod, &vol.name))
+        .filter_map(|vol| {
+            if let Some((claim, _)) = volume_claim(pod, vol) {
+                return match sources.claims.get(&claim) {
+                    Some(
+                        ClaimSource::Pending(why)
+                        | ClaimSource::Unsupported(why)
+                        | ClaimSource::AttachLimitExceeded(why),
+                    ) => Some((vol.name.clone(), why.clone())),
+                    None => Some((
+                        vol.name.clone(),
+                        format!("persistentvolumeclaim {claim} not resolved yet"),
+                    )),
+                    Some(_) => None,
+                };
+            }
+            if vol.volume_source.csi.is_some() {
+                return match sources.inline_csi.get(&vol.name) {
+                    Some(InlineCsiSource::Pending(why)) => Some((vol.name.clone(), why.clone())),
+                    None => Some((
+                        vol.name.clone(),
+                        format!("inline CSI volume {} not resolved yet", vol.name),
+                    )),
+                    Some(InlineCsiSource::Ready(_)) => None,
+                };
+            }
+            None
+        })
+        .collect()
 }
 
 #[cfg(test)]

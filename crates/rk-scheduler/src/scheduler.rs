@@ -915,6 +915,12 @@ impl NodeExtension for CombinedExtension<'_> {
         let dra = self.dra.as_mut().map_or(0, |d| d.score(node, name));
         vol.saturating_add(dra)
     }
+
+    fn take_failure_detail(&mut self, node: NodeId, name: &str) -> Option<String> {
+        self.volume
+            .as_mut()
+            .and_then(|v| v.take_failure_detail(node, name))
+    }
 }
 
 /// Compact change-detection digest of a node's scheduling inputs
