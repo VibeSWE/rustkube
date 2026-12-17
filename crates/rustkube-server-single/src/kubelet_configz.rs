@@ -95,6 +95,9 @@ pub fn kubelet_configuration(kubelet: &KubeletConfig, serving: &ConfigzServing<'
     if kubelet.healthz_port != 0 {
         put("healthzBindAddress", json!("127.0.0.1"));
     }
+    if kubelet.read_only_port != 0 {
+        put("readOnlyPort", json!(kubelet.read_only_port));
+    }
     put(
         "authentication",
         json!({
@@ -510,8 +513,10 @@ mod tests {
         assert!(c.get("healthzBindAddress").is_none());
 
         k.healthz_port = rk_kubelet::config::defaults::HEALTHZ_PORT;
+        k.read_only_port = rk_kubelet::config::defaults::READ_ONLY_PORT;
         let with_healthz = kubelet_configuration(&k, &serving(ConfigzRuntime::Native));
         assert_eq!(with_healthz["healthzPort"], 10248);
         assert_eq!(with_healthz["healthzBindAddress"], "127.0.0.1");
+        assert_eq!(with_healthz["readOnlyPort"], 10255);
     }
 }

@@ -127,6 +127,9 @@ Options:
   --healthz-port <PORT>        Loopback-only (127.0.0.1) kubelet HTTP /healthz port
                                serving GET/HEAD /healthz (default: 0 = disabled;
                                upstream uses 10248)
+  --read-only-port <PORT>      Loopback-only (127.0.0.1) restricted kubelet read-only HTTP port
+                               serving /metrics/cadvisor, /metrics/resource, /healthz,
+                               /stats/summary (default: 0 = disabled; upstream uses 10255)
   --proxy-backend-ca <PATH>    PEM CA bundle that https node-port backends of nodes/proxy
                                may chain to, besides the cluster CA (always verified; https
                                pod/service backends are not verified, as upstream)
@@ -1205,6 +1208,11 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
             state.cfg.healthz_port = value
                 .parse::<u16>()
                 .map_err(|e| err_config(format!("invalid --healthz-port {value:?}: {e}")))?;
+        }
+        "--read-only-port" => {
+            state.cfg.read_only_port = value
+                .parse::<u16>()
+                .map_err(|e| err_config(format!("invalid --read-only-port {value:?}: {e}")))?;
         }
         "--proxy-backend-ca" => state.cfg.proxy_backend_ca = Some(PathBuf::from(value)),
         "--service-cidr" | "--service-cluster-ip-range" => {

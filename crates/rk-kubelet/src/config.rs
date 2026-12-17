@@ -46,6 +46,8 @@ pub mod defaults {
     pub const KUBELET_PORT: i32 = 10250;
     /// Default kubelet loopback HTTP `/healthz` port (upstream `healthzPort`).
     pub const HEALTHZ_PORT: u16 = 10248;
+    /// Default kubelet loopback HTTP read-only port (upstream `readOnlyPort`).
+    pub const READ_ONLY_PORT: u16 = 10255;
     /// Max pods.
     pub const MAX_PODS: u32 = 110;
 }
@@ -133,6 +135,8 @@ pub struct KubeletConfig {
     pub kubelet_port: i32,
     /// Loopback-only (`127.0.0.1`) HTTP `/healthz` port (`0` disables).
     pub healthz_port: u16,
+    /// Loopback-only (`127.0.0.1`) restricted HTTP read-only port (`0` disables).
+    pub read_only_port: u16,
     /// Root dir (`/var/lib/rustkube/kubelet`): pod volume dirs live under `pods/<uid>`.
     pub root_dir: PathBuf,
     /// CRI log root (`/var/log/pods`).
@@ -229,6 +233,7 @@ impl KubeletConfig {
             },
             kubelet_port: defaults::KUBELET_PORT,
             healthz_port: 0,
+            read_only_port: 0,
             root_dir: PathBuf::from("/var/lib/rustkube/kubelet"),
             log_root: PathBuf::from(crate::log_layout::DEFAULT_POD_LOGS_DIR),
             container_logs_dir: None,

@@ -55,6 +55,8 @@ async fn configz_served_through_the_node_proxy_and_authorized_as_nodes_configz()
     assert_eq!(c["port"], kubelet_addr.port(), "{body}");
     assert_eq!(c["healthzPort"], 0, "{body}");
     assert!(handle.kubelet_healthz_addr().is_none());
+    assert!(handle.kubelet_read_only_addr().is_none());
+    assert!(c.get("readOnlyPort").is_none(), "{body}");
     assert_eq!(c["clusterDomain"], cluster_domain.as_str(), "{body}");
     assert_eq!(c["authentication"]["anonymous"]["enabled"], false, "{body}");
     assert_eq!(c["cgroupsPerQOS"], false, "{body}");
@@ -306,5 +308,192 @@ async fn loopback_healthz_listener_exposes_only_healthz_and_publishes_port_in_co
     assert!(
         tokio::net::TcpStream::connect(healthz_addr).await.is_err(),
         "loopback healthz port must close on server shutdown"
+    );
+}
+
+async fn mint_kubelet_reader_token(
+    handle: &rustkube_server_single::ServerHandle,
+    ca: &str,
+    admin: (&str, &str),
+    role_name: &str,
+    subresources: &[&str],
+) -> String {
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let ctx = RequestContext::new(Identity::default());
+    let tr_body = r#"{"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{"expirationSeconds":600}}"#;
+    let (tr_code, tr_resp) = raw_https_post_json(
+        handle.local_addr(),
+        "/api/v1/namespaces/default/serviceaccounts/default/token",
+        ca,
+        Some(admin),
+        tr_body,
+    )
+    .await;
+    assert_eq!(tr_code, 201, "mint default SA token: {tr_resp}");
+    let sa_token = serde_json::from_str::<Value>(&tr_resp).unwrap()["status"]["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let cr = CrObj(ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: ObjectMeta {
+            name: role_name.to_owned(),
+            ..ObjectMeta::default()
+        },
+        rules: Some(vec![rule(&["get"], "", subresources, &[])]),
+        aggregation_rule: None,
+    });
+    remote
+        .create_typed(&ctx, &cr, &CreateOptions::default())
+        .await
+        .unwrap();
+    remote
+        .create_typed(
+            &ctx,
+            &user_binding(
+                &format!("{role_name}-sa"),
+                "system:serviceaccount:default:default",
+                role_name,
+            ),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    sa_token
+}
+
+/// Negative security + end-to-end test for the restricted loopback read-only
+/// listener (`--read-only-port`): serves `/metrics/cadvisor` (and authenticated
+/// `:10250/metrics/cadvisor`) with full cAdvisor metrics, publishes `readOnlyPort`
+/// in `/configz`, rejects sensitive kubelet routes with `404`, and closes cleanly
+/// when the server shuts down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn loopback_readonly_listener_serves_cadvisor_rejects_sensitive_routes_and_publishes_configz()
+{
+    let free_port = {
+        let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        sock.local_addr().unwrap().port()
+    };
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.node_name = NODE.to_owned();
+    cfg.read_only_port = free_port;
+
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let ro_addr = handle
+        .kubelet_read_only_addr()
+        .expect("loopback read-only listener");
+    assert_eq!(
+        ro_addr,
+        std::net::SocketAddr::from(([127, 0, 0, 1], free_port))
+    );
+    assert!(handle.kubelet_healthz_addr().is_none());
+
+    let ca = handle.pki().ca_cert_pem().to_owned();
+    let kc = handle.pki().admin_kubeconfig(handle.server_url());
+    let admin = (kc.client_cert_pem.as_str(), kc.client_key_pem.as_str());
+    let pod_json = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": "stats-busybox-0", "namespace": "default"},
+        "spec": {
+            "nodeName": NODE,
+            "automountServiceAccountToken": false,
+            "containers": [{
+                "name": "busybox-container",
+                "image": "busybox:1.36",
+                "resources": {"limits": {"memory": "80M"}}
+            }]
+        }
+    })
+    .to_string();
+    let (pcode, presp) = raw_https_post_json(
+        handle.local_addr(),
+        "/api/v1/namespaces/default/pods",
+        &ca,
+        Some(admin),
+        &pod_json,
+    )
+    .await;
+    assert_eq!(pcode, 201, "create metrics pod: {presp}");
+
+    wait_until("running pod appears in /metrics/cadvisor", || async {
+        let (code, body) =
+            loopback_http(ro_addr, http::Method::GET, "/metrics/cadvisor", None).await;
+        code == 200 && body.contains("pod=\"stats-busybox-0\"")
+    })
+    .await;
+
+    let (code, body) = loopback_http(ro_addr, http::Method::GET, "/metrics/cadvisor", None).await;
+    assert_eq!(code, 200, "GET /metrics/cadvisor: {body}");
+    for expected in [
+        "cadvisor_version_info",
+        "container_spec_cpu_period{",
+        "} 100000\n",
+        "container_spec_cpu_shares{",
+        "} 2\n",
+        "container_spec_memory_limit_bytes{",
+        "} 79998976\n",
+        "container_file_descriptors{",
+        "container_sockets{",
+        "container_processes{",
+        "container_threads{",
+        "container_ulimits_soft{",
+    ] {
+        assert!(body.contains(expected), "missing {expected:?} in {body}");
+    }
+
+    for path in [
+        "/configz",
+        "/pods",
+        "/runningpods",
+        "/exec",
+        "/exec/default/stats-busybox-0/busybox-container",
+        "/attach",
+        "/containerLogs",
+        "/containerLogs/default/stats-busybox-0/busybox-container",
+        "/portForward",
+        "/metrics",
+    ] {
+        let (code, body) = loopback_http(ro_addr, http::Method::GET, path, None).await;
+        assert_eq!(code, 404, "GET {path} on read-only port: {body}");
+        let (code, body) = loopback_http(ro_addr, http::Method::HEAD, path, None).await;
+        assert_eq!(code, 404, "HEAD {path} on read-only port: {body}");
+    }
+
+    let kubelet_addr = handle.kubelet_addr().expect("kubelet endpoint");
+    let sa_token = mint_kubelet_reader_token(
+        &handle,
+        &ca,
+        admin,
+        "rk-readonly-cadvisor-test",
+        &["nodes/configz", "nodes/metrics"],
+    )
+    .await;
+    wait_until("nodes/configz grant reaches kubelet", || async {
+        kubelet_get(kubelet_addr, &ca, "/configz", Some(&sa_token))
+            .await
+            .0
+            == 200
+    })
+    .await;
+    let (code, raw) = kubelet_get(kubelet_addr, &ca, "/configz", Some(&sa_token)).await;
+    assert_eq!(code, 200);
+    let doc: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(doc["kubeletconfig"]["readOnlyPort"], free_port, "{raw}");
+
+    let (code, auth_cadvisor) =
+        kubelet_get(kubelet_addr, &ca, "/metrics/cadvisor", Some(&sa_token)).await;
+    assert_eq!(
+        code, 200,
+        "authenticated /metrics/cadvisor: {auth_cadvisor}"
+    );
+    assert!(auth_cadvisor.contains("container_spec_cpu_period{"));
+    assert!(auth_cadvisor.contains("pod=\"stats-busybox-0\""));
+
+    handle.shutdown().await.unwrap();
+    assert!(
+        tokio::net::TcpStream::connect(ro_addr).await.is_err(),
+        "loopback read-only port must close on server shutdown"
     );
 }
