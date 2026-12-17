@@ -1403,6 +1403,12 @@ impl RbacFreshness {
         self.ensure_rbac_fresh().await
     }
 
+    /// Underlying HA Raft store that backs this freshness barrier.
+    #[must_use]
+    pub(crate) fn ha(&self) -> &Arc<HaRaftStore> {
+        &self.ha
+    }
+
     /// The RBAC half of [`Self::ensure_fresh`] (no admission gate): the barrier every
     /// RBAC-authorized read, new watch and impersonated read passes (F-042). `Ok`
     /// when the published snapshot already covers the read index (the fast path:
@@ -1410,6 +1416,14 @@ impl RbacFreshness {
     /// waiting for the (possibly lagging) RBAC syncer; `Err` (answer `503`) when
     /// that cannot be established in [`RBAC_FRESH_TIMEOUT`].
     pub(crate) async fn ensure_rbac_fresh(&self) -> Result<(), &'static str> {
+        self.ensure_rbac_fresh_rev().await.map(|_| ())
+    }
+
+    /// Like [`Self::ensure_rbac_fresh`], returning the linearizable [`Revision`]
+    /// already confirmed by quorum and applied locally so a read-only request
+    /// can serve its MVCC read/list/watch at that barrier without issuing a
+    /// second sequential Raft `ReadIndex` round trip.
+    pub(crate) async fn ensure_rbac_fresh_rev(&self) -> Result<Revision, &'static str> {
         // Leader and follower alike: a quorum-backed ReadIndex, never an unverified
         // local leadership hint (a partitioned ex-leader must not admit stale policy).
         tokio::time::timeout(RBAC_FRESH_TIMEOUT, self.barrier())
@@ -1417,16 +1431,17 @@ impl RbacFreshness {
             .unwrap_or(Err("RBAC freshness barrier timed out"))
     }
 
-    async fn barrier(&self) -> Result<(), &'static str> {
+    async fn barrier(&self) -> Result<Revision, &'static str> {
         let need = self
             .ha
             .read_index()
             .await
             .map_err(|_err| "RBAC freshness barrier: no linearizable read (raft quorum)")?;
         if self.fresh_for(need) {
-            return Ok(());
+            return Ok(need);
         }
-        self.refresh(need).await
+        self.refresh(need).await?;
+        Ok(need)
     }
 
     /// Makes the published snapshot current through `need` (applied locally):

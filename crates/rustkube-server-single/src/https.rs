@@ -1239,6 +1239,10 @@ where
         Err(e) => (ImpersonationRequest::default(), Some(e)),
     };
     let mut repair_only = false;
+    let mut ha_read_barrier: Option<(
+        &Arc<rk_raft_store::ha::HaRaftStore>,
+        rk_store_api::Revision,
+    )> = None;
     let identity: Arc<Identity> = match shared.authn.authenticate_arc(peer, authorization).await {
         Ok(caller) => {
             crate::audit::capture_caller(&caller);
@@ -1267,7 +1271,9 @@ where
                 let gated =
                     match policy_gate(method, path, &parts.headers, &caller, !imp.is_empty()) {
                         PolicyGate::Open => Ok(()),
-                        PolicyGate::ReadFresh => Box::pin(fresh.ensure_rbac_fresh()).await,
+                        PolicyGate::ReadFresh => Box::pin(fresh.ensure_rbac_fresh_rev())
+                            .await
+                            .map(|rev| ha_read_barrier = Some((fresh.ha(), rev))),
                         PolicyGate::AdmissionOnly => fresh.admission_ready(),
                         // Before admission is installed only a break-glass delete of an
                         // entry that really fails to decode is served (checked once the
@@ -1385,8 +1391,14 @@ where
             }
             // An exempt master is served untracked (no placeholder PF UIDs stamped).
             if !exempt {
+                let before_apf = Instant::now();
                 match apf.acquire(&info, WorkEstimate::single()).await {
-                    Ok(p) => permit = Some(p),
+                    Ok(p) => {
+                        permit = Some(p);
+                        if before_apf.elapsed() >= Duration::from_millis(1) {
+                            ha_read_barrier = None;
+                        }
+                    }
                     Err(err) => return apf_rejected(&err, identity),
                 }
             }
@@ -1403,6 +1415,7 @@ where
         identity,
         &mut permit,
         repair_only,
+        ha_read_barrier,
     ))
     .await;
     if let Some(p) = permit {
@@ -1764,6 +1777,7 @@ async fn handle_admitted<S>(
     identity: Arc<Identity>,
     permit: &mut Option<Permit>,
     repair_only: bool,
+    ha_read_barrier: Option<(&Arc<rk_raft_store::ha::HaRaftStore>, rk_store_api::Revision)>,
 ) -> HandleOutcome
 where
     S: KvStore + 'static,
@@ -1972,10 +1986,14 @@ where
     // collection, fall back to full dispatch-time authorization so
     // `HealthGatedRbacAuthorizer` fails closed.
     let reply = if shared.rbac_syncer_healthy.load(Ordering::Acquire) {
-        shared
-            .pipeline
-            .handle_with_preauth_shared(raw_method, &rest, &pre_auth)
-            .await
+        crate::read_barrier::handle_preauth_with_barrier(
+            &shared.pipeline,
+            raw_method,
+            &rest,
+            &pre_auth,
+            ha_read_barrier,
+        )
+        .await
     } else {
         shared
             .pipeline

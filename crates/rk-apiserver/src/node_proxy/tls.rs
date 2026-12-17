@@ -206,23 +206,38 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(p)
 }
 
-/// Per-dial kubelet TLS connector factory: shares the pre-validated cluster CA
-/// verifier and client-cert resolver while binding each handshake's
-/// `ServerCertVerifier` to the requested Kubernetes node name, so an impostor
-/// kubelet certificate (valid for another node on the same cluster CA) is
-/// rejected **during** the TLS handshake before the API server presents its
-/// mTLS client certificate or completes `Finished`.
+/// Maximum distinct node names whose [`KubeletNodeCertVerifier`] TLS connector
+/// is cached (still with session resumption disabled so every handshake runs
+/// `verify_server_cert`).
+const MAX_CACHED_KUBELET_CONNECTORS: usize = 512;
+
+/// Per-node kubelet TLS connector cache: shares the pre-validated cluster CA
+/// verifier and client-cert resolver while binding each node's
+/// `ServerCertVerifier` to its Kubernetes node name, so an impostor kubelet
+/// certificate (valid for another node on the same cluster CA) is rejected
+/// **during** the TLS handshake before the API server presents its mTLS client
+/// certificate or completes `Finished`.
 pub(crate) struct KubeletTls {
     provider: Arc<rustls::crypto::CryptoProvider>,
     verifier: Arc<rustls::client::WebPkiServerVerifier>,
     client_auth: Arc<dyn rustls::client::ResolvesClientCert>,
+    connectors: std::sync::Mutex<std::collections::HashMap<String, tokio_rustls::TlsConnector>>,
 }
 
 impl KubeletTls {
-    /// Builds a `TlsConnector` whose server-certificate verifier requires the
-    /// peer leaf to chain to the cluster CA, match the dialed IP/DNS SAN, AND
-    /// identify `node`.
+    /// Returns a cached `TlsConnector` (building on first use for `node`) whose
+    /// server-certificate verifier requires the peer leaf to chain to the
+    /// cluster CA, match the dialed IP/DNS SAN, AND identify `node`.
     pub(crate) fn connector_for(&self, node: &str) -> Result<tokio_rustls::TlsConnector, ApiError> {
+        if let Some(cached) = self
+            .connectors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(node)
+            .cloned()
+        {
+            return Ok(cached);
+        }
         let mut c = rustls::ClientConfig::builder_with_provider(Arc::clone(&self.provider))
             .with_safe_default_protocol_versions()
             .map_err(|e| tls_err("kubelet tls", &e))?
@@ -233,10 +248,19 @@ impl KubeletTls {
             }))
             .with_client_cert_resolver(Arc::clone(&self.client_auth));
         c.alpn_protocols = vec![b"http/1.1".to_vec()];
-        // One-shot per-dial config: skip allocating an unused session cache and
-        // never bypass `verify_server_cert` via session resumption.
+        // Security invariant: never bypass `verify_server_cert` via TLS session
+        // resumption on kubelet dials.
         c.resumption = rustls::client::Resumption::disabled();
-        Ok(tokio_rustls::TlsConnector::from(Arc::new(c)))
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(c));
+        let key = node.to_owned();
+        let mut map = self
+            .connectors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.len() >= MAX_CACHED_KUBELET_CONNECTORS && !map.contains_key(&key) {
+            map.clear();
+        }
+        Ok(map.entry(key).or_insert(connector).clone())
     }
 }
 
@@ -355,6 +379,7 @@ pub(crate) fn kubelet_client(cfg: KubeletClientConfig) -> Result<KubeletTls, Api
         provider: p,
         verifier,
         client_auth: base.client_auth_cert_resolver,
+        connectors: std::sync::Mutex::new(std::collections::HashMap::new()),
     })
 }
 

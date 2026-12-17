@@ -216,6 +216,13 @@ struct IdleH2 {
     last_used: std::time::Instant,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DialKey {
+    addrs: Vec<SocketAddr>,
+    server_name: String,
+    bundle: [u8; 32],
+}
+
 /// The pooled webhook client (HTTP/2 multiplexed + HTTP/1.1 keep-alive).
 pub struct WebhookClient {
     identity: Option<ClientIdentity>,
@@ -223,6 +230,12 @@ pub struct WebhookClient {
     configs: Mutex<HashMap<[u8; 32], Arc<rustls::ClientConfig>>>,
     idle: Mutex<HashMap<PoolKey, Vec<IdleSender>>>,
     idle_h2: Mutex<HashMap<PoolKey, IdleH2>>,
+    /// Per-destination cold-dial singleflight semaphores so concurrent
+    /// validating webhooks coalesce onto one multiplexed HTTP/2 handshake.
+    dial_locks: Mutex<HashMap<DialKey, Arc<tokio::sync::Semaphore>>>,
+    /// Endpoints recently observed negotiating HTTP/1.1 only; concurrent cold
+    /// dials bypass singleflight serialization so H1 callers dial in parallel.
+    known_h1: Mutex<HashMap<DialKey, std::time::Instant>>,
 }
 
 impl core::fmt::Debug for WebhookClient {
@@ -619,6 +632,8 @@ impl WebhookClient {
             configs: Mutex::new(HashMap::new()),
             idle: Mutex::new(HashMap::new()),
             idle_h2: Mutex::new(HashMap::new()),
+            dial_locks: Mutex::new(HashMap::new()),
+            known_h1: Mutex::new(HashMap::new()),
         }
     }
 
@@ -863,6 +878,66 @@ impl WebhookClient {
         }
     }
 
+    fn make_dial_key(addrs: &[SocketAddr], key: &PoolKey) -> DialKey {
+        let mut sorted = addrs.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        DialKey {
+            addrs: sorted,
+            server_name: key.server_name.clone(),
+            bundle: key.bundle,
+        }
+    }
+
+    fn is_known_h1(&self, dk: &DialKey) -> bool {
+        let now = std::time::Instant::now();
+        let mut map = self.known_h1.lock().unwrap_or_else(PoisonError::into_inner);
+        match map.get(dk) {
+            Some(&seen) if now.saturating_duration_since(seen) <= IDLE_CONN_TTL => true,
+            Some(_) => {
+                map.remove(dk);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn mark_protocol(&self, dk: DialKey, is_h2: bool) {
+        let now = std::time::Instant::now();
+        let mut map = self.known_h1.lock().unwrap_or_else(PoisonError::into_inner);
+        if is_h2 {
+            map.remove(&dk);
+        } else {
+            map.retain(|_, &mut seen| now.saturating_duration_since(seen) <= IDLE_CONN_TTL);
+            if map.len() >= MAX_IDLE_ENDPOINTS && !map.contains_key(&dk) {
+                map.clear();
+            }
+            map.insert(dk, now);
+        }
+    }
+
+    fn dial_semaphore(&self, dk: &DialKey) -> Arc<tokio::sync::Semaphore> {
+        if let Some(sem) = self
+            .dial_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(dk)
+            .cloned()
+        {
+            return sem;
+        }
+        let fresh = Arc::new(tokio::sync::Semaphore::new(1));
+        let key_owned = dk.clone();
+        let mut map = self
+            .dial_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if map.len() >= MAX_IDLE_ENDPOINTS && !map.contains_key(&key_owned) {
+            map.clear();
+        }
+        Arc::clone(map.entry(key_owned).or_insert(fresh))
+    }
+
     /// Acquires a ready HTTP/2 or HTTP/1.1 sender from the pool or dials a
     /// fresh connection under `deadline`. If a reused pooled sender fails its
     /// pre-send `ready()` check (stale idle connection closed by the peer),
@@ -886,15 +961,54 @@ impl WebhookClient {
                     .remove(key);
             }
         }
-        let (addr, mut fresh) = Self::connect(cfg, addrs, name, deadline).await?;
+        let dk = Self::make_dial_key(addrs, key);
+        let permit = if self.is_known_h1(&dk) {
+            None
+        } else {
+            let sem = self.dial_semaphore(&dk);
+            let acquired = match deadline {
+                Some(dl) => tokio::time::timeout_at(dl, sem.acquire_owned())
+                    .await
+                    .map_err(|_elapsed| call("webhook timed out waiting for connection dial"))?
+                    .map_err(|_closed| call("webhook dial semaphore closed"))?,
+                None => sem
+                    .acquire_owned()
+                    .await
+                    .map_err(|_closed| call("webhook dial semaphore closed"))?,
+            };
+            if let Some(mut pooled) = self.take_idle_any(addrs, key) {
+                if pooled.ready().await.is_ok() {
+                    drop(acquired);
+                    return Ok(pooled);
+                }
+                if pooled.is_h2() {
+                    self.idle_h2
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(key);
+                }
+            }
+            Some(acquired)
+        };
+        let connected = Self::connect(cfg, addrs, name, deadline).await;
+        let (addr, mut fresh) = match connected {
+            Ok(pair) => pair,
+            Err(e) => {
+                drop(permit);
+                return Err(e);
+            }
+        };
         key.addr = addr;
-        fresh
-            .ready()
-            .await
-            .map_err(|e| call(format!("connection closed: {e}")))?;
+        if let Err(e) = fresh.ready().await {
+            drop(permit);
+            return Err(call(format!("connection closed: {e}")));
+        }
+        let is_h2 = fresh.is_h2();
         if let Sender::H2(ref h2) = fresh {
             self.put_idle_h2(key.clone(), h2.clone());
         }
+        self.mark_protocol(dk, is_h2);
+        drop(permit);
         Ok(fresh)
     }
 

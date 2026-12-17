@@ -4,7 +4,7 @@
 //! `(registry, credential-fingerprint, challenge)`-scoped token caching.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -890,14 +890,18 @@ impl TokenResponse {
 }
 
 #[derive(Clone, Eq, PartialEq, Hash)]
-struct TokenCacheKey {
+pub(crate) struct TokenCacheKey {
     registry: String,
     cred_fingerprint: Option<Digest>,
-    challenge: BearerChallenge,
+    pub(crate) challenge: BearerChallenge,
 }
 
 impl TokenCacheKey {
-    fn new(registry: &str, cred_fingerprint: Option<Digest>, challenge: BearerChallenge) -> Self {
+    pub(crate) fn new(
+        registry: &str,
+        cred_fingerprint: Option<Digest>,
+        challenge: BearerChallenge,
+    ) -> Self {
         let norm_reg = normalize_auth_registry_key(registry)
             .unwrap_or_else(|| registry.trim().to_ascii_lowercase());
         Self {
@@ -908,15 +912,55 @@ impl TokenCacheKey {
     }
 }
 
-#[derive(Clone)]
-struct CachedToken {
-    token: String,
+pub(crate) struct CachedToken {
+    key: Arc<TokenCacheKey>,
+    pub(crate) token: String,
     expires_at: Instant,
+}
+
+impl CachedToken {
+    pub(crate) fn new(key: Arc<TokenCacheKey>, token: String, ttl: Duration) -> Arc<Self> {
+        let now = Instant::now();
+        let clamped = ttl.min(MAX_TOKEN_TTL);
+        let margin = Duration::from_secs(TOKEN_EXPIRY_SAFETY_MARGIN_SECS);
+        let effective = if clamped > margin.saturating_mul(2) {
+            clamped.saturating_sub(margin)
+        } else {
+            clamped / 2
+        };
+        Arc::new(Self {
+            key,
+            token,
+            expires_at: now.checked_add(effective).unwrap_or(now),
+        })
+    }
 }
 
 impl Drop for CachedToken {
     fn drop(&mut self) {
         zeroize_string(&mut self.token);
+    }
+}
+
+/// Only successful challenges may seed a repository's first request. The
+/// index points into the TTL cache and never retains another copy of a token.
+#[derive(Eq, Hash, PartialEq)]
+struct RepositoryKey {
+    registry: String,
+    repository: String,
+    cred_fingerprint: Option<Digest>,
+}
+
+struct TokenEntries {
+    tokens: HashMap<Arc<TokenCacheKey>, Arc<CachedToken>>,
+    repositories: HashMap<Arc<RepositoryKey>, Arc<TokenCacheKey>>,
+}
+
+impl TokenEntries {
+    fn remove(&mut self, key: &TokenCacheKey) {
+        if self.tokens.remove(key).is_some() {
+            self.repositories.retain(|_, value| value.as_ref() != key);
+        }
     }
 }
 
@@ -927,9 +971,19 @@ impl Drop for CachedToken {
 /// selected repository credential (`None` for anonymous), and the challenge
 /// prevents both distinct registries AND distinct repositories with different
 /// credentials returning an identical challenge from ever sharing cached tokens.
-#[derive(Default)]
 pub struct TokenCache {
-    entries: Mutex<HashMap<TokenCacheKey, CachedToken>>,
+    entries: Mutex<TokenEntries>,
+}
+
+impl Default for TokenCache {
+    fn default() -> Self {
+        Self {
+            entries: Mutex::new(TokenEntries {
+                tokens: HashMap::with_capacity(MAX_CACHED_TOKENS),
+                repositories: HashMap::with_capacity(MAX_CACHED_TOKENS),
+            }),
+        }
+    }
 }
 
 impl core::fmt::Debug for TokenCache {
@@ -955,18 +1009,70 @@ impl TokenCache {
         challenge: &BearerChallenge,
     ) -> Option<String> {
         let key = TokenCacheKey::new(registry, cred_fingerprint, challenge.clone());
-        let now = Instant::now();
-        let mut guard = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(entry) = guard.get(&key) {
-            if entry.expires_at > now {
-                return Some(entry.token.clone());
-            }
-            guard.remove(&key);
+        self.lookup(&key).map(|entry| entry.token.clone())
+    }
+
+    pub(crate) fn lookup(&self, key: &TokenCacheKey) -> Option<Arc<CachedToken>> {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let token = entries.tokens.get(key)?;
+        if token.expires_at > Instant::now() {
+            return Some(Arc::clone(token));
         }
+        entries.remove(key);
         None
+    }
+
+    pub(crate) fn preemptive(
+        &self,
+        registry: &str,
+        repository: &str,
+        cred_fingerprint: Option<Digest>,
+    ) -> Option<Arc<CachedToken>> {
+        let scope = RepositoryKey {
+            registry: registry.to_owned(),
+            repository: repository.to_owned(),
+            cred_fingerprint,
+        };
+        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = entries.repositories.get(&scope)?;
+        let token = entries.tokens.get(key)?;
+        (token.expires_at > Instant::now()).then(|| Arc::clone(token))
+    }
+
+    pub(crate) fn remember(&self, repository: &str, token: &Arc<CachedToken>) {
+        let scope = Arc::new(RepositoryKey {
+            registry: token.key.registry.clone(),
+            repository: repository.to_owned(),
+            cred_fingerprint: token.key.cred_fingerprint,
+        });
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if !entries
+            .tokens
+            .get(&token.key)
+            .is_some_and(|current| Arc::ptr_eq(current, token))
+        {
+            return;
+        }
+        if entries.repositories.len() >= MAX_CACHED_TOKENS
+            && !entries.repositories.contains_key(&scope)
+        {
+            if let Some(victim) = entries.repositories.keys().next().cloned() {
+                entries.repositories.remove(&victim);
+            }
+        }
+        entries.repositories.insert(scope, Arc::clone(&token.key));
+    }
+
+    /// A late 401 must never evict a concurrent worker's refreshed token.
+    pub(crate) fn reject(&self, token: &Arc<CachedToken>) {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if entries
+            .tokens
+            .get(&token.key)
+            .is_some_and(|current| Arc::ptr_eq(current, token))
+        {
+            entries.remove(&token.key);
+        }
     }
 
     /// Inserts a token for `(registry, cred_fingerprint, challenge)` with
@@ -981,40 +1087,28 @@ impl TokenCache {
         token: String,
         ttl: Duration,
     ) {
-        let now = Instant::now();
-        let clamped_ttl = ttl.min(MAX_TOKEN_TTL);
-        let margin = Duration::from_secs(TOKEN_EXPIRY_SAFETY_MARGIN_SECS);
-        let effective_ttl = if clamped_ttl > margin.saturating_mul(2) {
-            clamped_ttl.saturating_sub(margin)
-        } else {
-            clamped_ttl / 2
-        };
-        if effective_ttl.is_zero() {
+        let key = Arc::new(TokenCacheKey::new(registry, cred_fingerprint, challenge));
+        self.store(CachedToken::new(key, token, ttl));
+    }
+
+    pub(crate) fn store(&self, token: Arc<CachedToken>) {
+        if token.expires_at <= Instant::now() {
             return;
         }
-        let Some(expires_at) = now.checked_add(effective_ttl) else {
-            return;
-        };
-        let key = TokenCacheKey::new(registry, cred_fingerprint, challenge);
-        let cached = CachedToken { token, expires_at };
-
-        let mut guard = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.len() >= MAX_CACHED_TOKENS {
-            guard.retain(|_, v| v.expires_at > now);
-            if guard.len() >= MAX_CACHED_TOKENS {
-                if let Some(oldest_key) = guard
-                    .iter()
-                    .min_by_key(|(_, v)| v.expires_at)
-                    .map(|(k, _)| k.clone())
-                {
-                    guard.remove(&oldest_key);
-                }
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        // Do not let a new token inherit an older token's successful hints.
+        entries.remove(&token.key);
+        if entries.tokens.len() >= MAX_CACHED_TOKENS {
+            if let Some(oldest) = entries
+                .tokens
+                .values()
+                .min_by_key(|v| v.expires_at)
+                .map(|v| Arc::clone(&v.key))
+            {
+                entries.remove(&oldest);
             }
         }
-        guard.insert(key, cached);
+        entries.tokens.insert(Arc::clone(&token.key), token);
     }
 
     /// Removes a cached token for `(registry, cred_fingerprint, challenge)`
@@ -1026,11 +1120,10 @@ impl TokenCache {
         challenge: &BearerChallenge,
     ) {
         let key = TokenCacheKey::new(registry, cred_fingerprint, challenge.clone());
-        let mut guard = self
-            .entries
+        self.entries
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.remove(&key);
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&key);
     }
 }
 
@@ -1052,8 +1145,48 @@ fn percent_encode_query_value(value: &str, out: &mut String) {
 }
 
 #[cfg(test)]
-mod debug_redaction_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn repository_hints_obey_expiry_and_ignore_late_rejections() {
+        let cache = TokenCache::new();
+        let registry = "registry.example";
+        let fp = Some(Digest::sha256(b"credential"));
+        let key = Arc::new(TokenCacheKey::new(
+            registry,
+            fp,
+            BearerChallenge {
+                realm: "https://registry.example/token".to_owned(),
+                service: None,
+                scope: None,
+            },
+        ));
+        let old = CachedToken::new(Arc::clone(&key), "old".to_owned(), MAX_TOKEN_TTL);
+        cache.store(Arc::clone(&old));
+        assert!(cache.preemptive(registry, "app", fp).is_none());
+        cache.remember("app", &old);
+        assert!(cache.preemptive(registry, "other", fp).is_none());
+        assert!(cache.preemptive("other.example", "app", fp).is_none());
+        assert!(cache.preemptive(registry, "app", None).is_none());
+        let new = CachedToken::new(Arc::clone(&key), "new".to_owned(), MAX_TOKEN_TTL);
+        cache.store(Arc::clone(&new));
+        cache.remember("app", &new);
+        cache.reject(&old);
+        assert!(Arc::ptr_eq(
+            &cache.preemptive(registry, "app", fp).unwrap(),
+            &new
+        ));
+        let expired = CachedToken::new(Arc::clone(&key), "expired".to_owned(), Duration::ZERO);
+        cache
+            .entries
+            .lock()
+            .unwrap()
+            .tokens
+            .insert(Arc::clone(&key), expired);
+        assert!(cache.preemptive(registry, "app", fp).is_none());
+        assert!(cache.lookup(&key).is_none());
+    }
 
     #[test]
     fn token_response_debug_redacts_tokens() {

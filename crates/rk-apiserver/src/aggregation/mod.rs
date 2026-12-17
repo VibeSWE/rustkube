@@ -1951,17 +1951,21 @@ where
             // The last good resource list is kept (marked stale).
             Err(_) => docs.stale = true,
         }
-        if let Ok((200..=299, b)) = Box::pin(remote::fetch(&cx, "/openapi/v2")).await {
+        let (v2_res, v3_idx_res) = tokio::join!(
+            Box::pin(remote::fetch_pooled(&cx, "/openapi/v2")),
+            Box::pin(remote::fetch_pooled(&cx, "/openapi/v3")),
+        );
+        if let Ok((200..=299, b)) = v2_res {
             if let Ok(c) = remote::v2_contribution(&b, g, v) {
                 docs.v2 = Some(Arc::new(c));
             }
         }
-        let v3_path = match Box::pin(remote::fetch(&cx, "/openapi/v3")).await {
+        let v3_path = match v3_idx_res {
             Ok((200..=299, b)) => remote::v3_index_url(&b, g, v),
             _ => None,
         }
         .unwrap_or_else(|| format!("/openapi/v3/apis/{g}/{v}"));
-        if let Ok((200..=299, b)) = Box::pin(remote::fetch(&cx, &v3_path)).await {
+        if let Ok((200..=299, b)) = Box::pin(remote::fetch_pooled(&cx, &v3_path)).await {
             if let Ok(d) = remote::v3_document(&b, g, v) {
                 docs.v3 = Some(Arc::new(d));
             }

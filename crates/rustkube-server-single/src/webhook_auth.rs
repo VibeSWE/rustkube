@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt as _, Full, Limited};
-use hyper::client::conn::http1;
-use hyper_util::rt::TokioIo;
+use hyper::client::conn::{http1, http2};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use ring::rand::SecureRandom as _;
 use rk_authn::AuthenticationConfiguration;
 use rk_authz::{Attributes, Authorizer, AuthorizerResult, Decision, Target};
@@ -30,6 +30,10 @@ const MAX_AUTH_CONFIG_BYTES: usize = 256 * 1024;
 const MAX_WEBHOOK_RESPONSE_BYTES: usize = 1024 * 1024;
 /// Maximum cached decisions per webhook authorizer/authenticator.
 const MAX_WEBHOOK_CACHE_ENTRIES: usize = 4096;
+/// Maximum idle HTTP/1.1 keep-alive connections pooled per webhook endpoint.
+const MAX_IDLE_H1_PER_ENDPOINT: usize = 4;
+/// Maximum idle duration before a pooled webhook connection is evicted.
+const WEBHOOK_IDLE_TTL: Duration = Duration::from_secs(90);
 /// Default webhook request timeout.
 pub const DEFAULT_WEBHOOK_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default authorized decision cache TTL (upstream 5m).
@@ -110,6 +114,12 @@ pub struct WebhookEndpoint {
     pub insecure_skip_tls_verify: bool,
     /// Pre-built TLS connector cached for HTTPS endpoints (avoids per-request PEM decode).
     tls_connector: Option<tokio_rustls::TlsConnector>,
+    /// Trust fingerprint (`ca_pem` + `insecure_skip_tls_verify`) that
+    /// `tls_connector` was built for; recomputed on use so mutating trust roots
+    /// on a cloned endpoint never reuses an old connector or pooled connection.
+    cached_trust_digest: [u8; 32],
+    /// Persistent HTTP/2 + HTTP/1.1 connection pool scoped to this endpoint.
+    pool: Arc<WebhookConnPool>,
 }
 
 impl core::fmt::Debug for WebhookEndpoint {
@@ -156,7 +166,10 @@ impl WebhookEndpoint {
             ca_pem,
             insecure_skip_tls_verify,
             tls_connector: None,
+            cached_trust_digest: [0u8; 32],
+            pool: Arc::new(WebhookConnPool::new()),
         };
+        ep.cached_trust_digest = ep.trust_digest();
         if !ep.server.starts_with("http://") {
             let cfg = build_webhook_tls_config(&ep).map_err(err_config)?;
             ep.tls_connector = Some(tokio_rustls::TlsConnector::from(Arc::new(cfg)));
@@ -164,10 +177,27 @@ impl WebhookEndpoint {
         Ok(ep)
     }
 
-    /// Returns the cached `TlsConnector`, or builds one on demand if absent.
+    fn trust_digest(&self) -> [u8; 32] {
+        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+        ctx.update(&[u8::from(self.insecure_skip_tls_verify)]);
+        if let Some(pem) = &self.ca_pem {
+            ctx.update(&[1]);
+            ctx.update(pem.as_bytes());
+        } else {
+            ctx.update(&[0]);
+        }
+        let mut out = [0u8; 32];
+        out.copy_from_slice(ctx.finish().as_ref());
+        out
+    }
+
+    /// Returns the cached `TlsConnector` when trust settings match construction,
+    /// or rebuilds one on demand if `ca_pem` / `insecure_skip_tls_verify` changed.
     fn tls_connector(&self) -> Result<tokio_rustls::TlsConnector, String> {
         if let Some(conn) = &self.tls_connector {
-            return Ok(conn.clone());
+            if self.trust_digest() == self.cached_trust_digest {
+                return Ok(conn.clone());
+            }
         }
         let cfg = build_webhook_tls_config(self)?;
         Ok(tokio_rustls::TlsConnector::from(Arc::new(cfg)))
@@ -1039,12 +1069,332 @@ fn is_loopback_host(host: &str) -> bool {
     stripped.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+enum WebhookSender {
+    H1(http1::SendRequest<Full<Bytes>>),
+    H2(http2::SendRequest<Full<Bytes>>),
+}
 
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
+impl WebhookSender {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::H1(s) => s.is_closed(),
+            Self::H2(s) => s.is_closed(),
+        }
     }
+
+    fn is_ready(&self) -> bool {
+        match self {
+            Self::H1(s) => s.is_ready(),
+            Self::H2(s) => s.is_ready(),
+        }
+    }
+
+    fn is_h2(&self) -> bool {
+        matches!(self, Self::H2(_))
+    }
+
+    async fn ready(&mut self) -> Result<(), hyper::Error> {
+        match self {
+            Self::H1(s) => s.ready().await,
+            Self::H2(s) => s.ready().await,
+        }
+    }
+
+    async fn try_send_request(
+        &mut self,
+        req: http::Request<Full<Bytes>>,
+    ) -> Result<http::Response<hyper::body::Incoming>, (hyper::Error, bool)> {
+        let res = match self {
+            Self::H1(s) => s.try_send_request(req).await,
+            Self::H2(s) => s.try_send_request(req).await,
+        };
+        res.map_err(|e| {
+            let unsent = e.message().is_some();
+            (e.into_error(), unsent)
+        })
+    }
+}
+
+struct PooledH2 {
+    scheme: &'static str,
+    host: String,
+    port: u16,
+    trust: [u8; 32],
+    sender: http2::SendRequest<Full<Bytes>>,
+    last_used: Instant,
+}
+
+struct PooledH1 {
+    scheme: &'static str,
+    host: String,
+    port: u16,
+    trust: [u8; 32],
+    sender: http1::SendRequest<Full<Bytes>>,
+    last_used: Instant,
+}
+
+struct WebhookConnPool {
+    h2: Mutex<Option<PooledH2>>,
+    h1: Mutex<Vec<PooledH1>>,
+    /// Serializes cold HTTPS dials so concurrent cache-miss authn/authz calls
+    /// coalesce onto one multiplexed HTTP/2 connection instead of stampeding.
+    dial_https: tokio::sync::Semaphore,
+}
+
+impl WebhookConnPool {
+    fn new() -> Self {
+        Self {
+            h2: Mutex::new(None),
+            h1: Mutex::new(Vec::new()),
+            dial_https: tokio::sync::Semaphore::new(1),
+        }
+    }
+
+    fn take_h2(
+        &self,
+        scheme: &'static str,
+        host: &str,
+        port: u16,
+        trust: [u8; 32],
+    ) -> Option<WebhookSender> {
+        let now = Instant::now();
+        let mut slot = self.h2.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = slot.as_mut()?;
+        if entry.scheme == scheme
+            && entry.host == host
+            && entry.port == port
+            && entry.trust == trust
+            && !entry.sender.is_closed()
+            && now.saturating_duration_since(entry.last_used) <= WEBHOOK_IDLE_TTL
+        {
+            entry.last_used = now;
+            return Some(WebhookSender::H2(entry.sender.clone()));
+        }
+        if entry.sender.is_closed()
+            || now.saturating_duration_since(entry.last_used) > WEBHOOK_IDLE_TTL
+        {
+            *slot = None;
+        }
+        None
+    }
+
+    fn evict_h2(&self, scheme: &'static str, host: &str, port: u16, trust: [u8; 32]) {
+        let mut slot = self.h2.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.as_ref().is_some_and(|e| {
+            e.scheme == scheme && e.host == host && e.port == port && e.trust == trust
+        }) {
+            *slot = None;
+        }
+    }
+
+    fn take_h1(
+        &self,
+        scheme: &'static str,
+        host: &str,
+        port: u16,
+        trust: [u8; 32],
+    ) -> Option<WebhookSender> {
+        let now = Instant::now();
+        let mut list = self.h1.lock().unwrap_or_else(PoisonError::into_inner);
+        list.retain(|e| {
+            !e.sender.is_closed() && now.saturating_duration_since(e.last_used) <= WEBHOOK_IDLE_TTL
+        });
+        let pos = list.iter().rposition(|e| {
+            e.scheme == scheme && e.host == host && e.port == port && e.trust == trust
+        })?;
+        Some(WebhookSender::H1(list.swap_remove(pos).sender))
+    }
+
+    fn put_idle(
+        &self,
+        scheme: &'static str,
+        host: &str,
+        port: u16,
+        trust: [u8; 32],
+        sender: WebhookSender,
+    ) {
+        if sender.is_closed() {
+            return;
+        }
+        let now = Instant::now();
+        match sender {
+            WebhookSender::H2(h2) => {
+                let entry = PooledH2 {
+                    scheme,
+                    host: host.to_owned(),
+                    port,
+                    trust,
+                    sender: h2,
+                    last_used: now,
+                };
+                *self.h2.lock().unwrap_or_else(PoisonError::into_inner) = Some(entry);
+            }
+            WebhookSender::H1(h1) => {
+                let entry = PooledH1 {
+                    scheme,
+                    host: host.to_owned(),
+                    port,
+                    trust,
+                    sender: h1,
+                    last_used: now,
+                };
+                let mut list = self.h1.lock().unwrap_or_else(PoisonError::into_inner);
+                list.retain(|e| {
+                    !e.sender.is_closed()
+                        && now.saturating_duration_since(e.last_used) <= WEBHOOK_IDLE_TTL
+                });
+                if list.len() < MAX_IDLE_H1_PER_ENDPOINT {
+                    list.push(entry);
+                }
+            }
+        }
+    }
+}
+
+async fn dial_webhook_sender(
+    endpoint: &WebhookEndpoint,
+    scheme: &'static str,
+    host: &str,
+    port: u16,
+) -> Result<WebhookSender, String> {
+    let tcp = TcpStream::connect((host, port))
+        .await
+        .map_err(|e| format!("connect {host}:{port}: {e}"))?;
+    drop(tcp.set_nodelay(true));
+    if scheme == "http" {
+        let (sender, conn) = http1::Builder::new()
+            .max_buf_size(64 * 1024)
+            .handshake::<_, Full<Bytes>>(TokioIo::new(tcp))
+            .await
+            .map_err(|e| format!("http1 handshake: {e}"))?;
+        tokio::spawn(async move {
+            let _ignored = conn.await;
+        });
+        return Ok(WebhookSender::H1(sender));
+    }
+    let connector = endpoint.tls_connector()?;
+    let server_name = rustls_pki_types::ServerName::try_from(host.to_owned())
+        .map_err(|e| format!("invalid TLS server name {host:?}: {e}"))?;
+    let tls = connector
+        .connect(server_name, tcp)
+        .await
+        .map_err(|e| format!("TLS connect {host}:{port}: {e}"))?;
+    let negotiated_h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
+    if negotiated_h2 {
+        let (sender, conn) = Box::pin(
+            http2::Builder::new(TokioExecutor::new())
+                .timer(TokioTimer::new())
+                .max_send_buf_size(64 * 1024)
+                .initial_stream_window_size(1024 * 1024)
+                .initial_connection_window_size(2 * 1024 * 1024)
+                .keep_alive_interval(Some(Duration::from_secs(30)))
+                .keep_alive_timeout(Duration::from_secs(20))
+                .handshake::<_, Full<Bytes>>(TokioIo::new(tls)),
+        )
+        .await
+        .map_err(|e| format!("https2 handshake: {e}"))?;
+        tokio::spawn(async move {
+            let _ignored = conn.await;
+        });
+        Ok(WebhookSender::H2(sender))
+    } else {
+        let (sender, conn) = http1::Builder::new()
+            .max_buf_size(64 * 1024)
+            .handshake::<_, Full<Bytes>>(TokioIo::new(tls))
+            .await
+            .map_err(|e| format!("https1 handshake: {e}"))?;
+        tokio::spawn(async move {
+            let _ignored = conn.await;
+        });
+        Ok(WebhookSender::H1(sender))
+    }
+}
+
+async fn acquire_webhook_sender(
+    endpoint: &WebhookEndpoint,
+    scheme: &'static str,
+    host: &str,
+    port: u16,
+    trust: [u8; 32],
+) -> Result<(WebhookSender, bool), String> {
+    if let Some(mut s) = endpoint.pool.take_h2(scheme, host, port, trust) {
+        if s.ready().await.is_ok() {
+            return Ok((s, true));
+        }
+        endpoint.pool.evict_h2(scheme, host, port, trust);
+    }
+    if let Some(mut s) = endpoint.pool.take_h1(scheme, host, port, trust) {
+        if s.ready().await.is_ok() {
+            return Ok((s, true));
+        }
+    }
+    if scheme == "https" {
+        let permit = endpoint
+            .pool
+            .dial_https
+            .acquire()
+            .await
+            .map_err(|_closed| "webhook dial semaphore closed".to_owned())?;
+        if let Some(mut s) = endpoint.pool.take_h2(scheme, host, port, trust) {
+            if s.ready().await.is_ok() {
+                drop(permit);
+                return Ok((s, true));
+            }
+            endpoint.pool.evict_h2(scheme, host, port, trust);
+        }
+        let dialed = dial_webhook_sender(endpoint, scheme, host, port).await;
+        drop(permit);
+        let mut sender = dialed?;
+        sender
+            .ready()
+            .await
+            .map_err(|e| format!("webhook connection closed: {e}"))?;
+        if let WebhookSender::H2(ref h2) = sender {
+            endpoint
+                .pool
+                .put_idle(scheme, host, port, trust, WebhookSender::H2(h2.clone()));
+        }
+        return Ok((sender, false));
+    }
+    let mut sender = dial_webhook_sender(endpoint, scheme, host, port).await?;
+    sender
+        .ready()
+        .await
+        .map_err(|e| format!("webhook connection closed: {e}"))?;
+    Ok((sender, false))
+}
+
+fn build_webhook_request(
+    endpoint: &WebhookEndpoint,
+    host: &str,
+    port: u16,
+    path_and_query: &str,
+    body: Bytes,
+    is_h2: bool,
+) -> Result<http::Request<Full<Bytes>>, String> {
+    let mut req_builder = http::Request::builder()
+        .method(http::Method::POST)
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .header(http::header::ACCEPT, "application/json");
+    if is_h2 {
+        req_builder = req_builder
+            .version(http::Version::HTTP_2)
+            .uri(format!("https://{host}:{port}{path_and_query}"));
+    } else {
+        req_builder = req_builder
+            .version(http::Version::HTTP_11)
+            .uri(path_and_query)
+            .header(http::header::HOST, format!("{host}:{port}"));
+    }
+    if let Some(tok) = &endpoint.bearer_token {
+        req_builder = req_builder.header(
+            http::header::AUTHORIZATION,
+            format!("Bearer {}", tok.as_str()),
+        );
+    }
+    req_builder
+        .body(Full::new(body))
+        .map_err(|e| format!("build webhook request: {e}"))
 }
 
 async fn post_webhook_json(
@@ -1056,10 +1406,11 @@ async fn post_webhook_json(
         .server
         .parse()
         .map_err(|e| format!("invalid webhook URL: {e}"))?;
-    let scheme = uri.scheme_str().unwrap_or("https");
-    if scheme != "http" && scheme != "https" {
-        return Err(format!("unsupported webhook URL scheme {scheme:?}"));
-    }
+    let scheme: &'static str = match uri.scheme_str().unwrap_or("https") {
+        "http" => "http",
+        "https" => "https",
+        other => return Err(format!("unsupported webhook URL scheme {other:?}")),
+    };
     let host = uri
         .host()
         .ok_or_else(|| "webhook URL missing host".to_owned())?;
@@ -1075,68 +1426,71 @@ async fn post_webhook_json(
     let path_and_query = uri
         .path_and_query()
         .map_or("/", http::uri::PathAndQuery::as_str);
-
-    let mut req_builder = http::Request::builder()
-        .method(http::Method::POST)
-        .uri(path_and_query)
-        .header(http::header::HOST, format!("{host}:{port}"))
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .header(http::header::ACCEPT, "application/json");
-    if let Some(tok) = &endpoint.bearer_token {
-        req_builder = req_builder.header(
-            http::header::AUTHORIZATION,
-            format!("Bearer {}", tok.as_str()),
-        );
-    }
-    let request = req_builder
-        .body(Full::new(Bytes::from(json_body.to_owned())))
-        .map_err(|e| format!("build webhook request: {e}"))?;
+    let payload = Bytes::from(json_body.to_owned());
+    let trust = endpoint.trust_digest();
 
     tokio::time::timeout(timeout, async move {
-        let tcp = TcpStream::connect((host, port))
-            .await
-            .map_err(|e| format!("connect {host}:{port}: {e}"))?;
-        drop(tcp.set_nodelay(true));
-        let (_conn_guard, resp) = if scheme == "http" {
-            let (mut sender, conn) = http1::handshake(TokioIo::new(tcp))
-                .await
-                .map_err(|e| format!("http1 handshake: {e}"))?;
-            let guard = AbortOnDrop(tokio::spawn(async move {
-                let _ignored = conn.await;
-            }));
-            let resp = sender
-                .send_request(request)
-                .await
-                .map_err(|e| format!("send webhook request: {e}"))?;
-            (guard, resp)
-        } else {
-            let connector = endpoint.tls_connector()?;
-            let server_name = rustls_pki_types::ServerName::try_from(host.to_owned())
-                .map_err(|e| format!("invalid TLS server name {host:?}: {e}"))?;
-            let tls = connector
-                .connect(server_name, tcp)
-                .await
-                .map_err(|e| format!("TLS connect {host}:{port}: {e}"))?;
-            let (mut sender, conn) = http1::handshake(TokioIo::new(tls))
-                .await
-                .map_err(|e| format!("https1 handshake: {e}"))?;
-            let guard = AbortOnDrop(tokio::spawn(async move {
-                let _ignored = conn.await;
-            }));
-            let resp = sender
-                .send_request(request)
-                .await
-                .map_err(|e| format!("send https webhook request: {e}"))?;
-            (guard, resp)
+        let (mut sender, reused) =
+            acquire_webhook_sender(endpoint, scheme, host, port, trust).await?;
+        let req = build_webhook_request(
+            endpoint,
+            host,
+            port,
+            path_and_query,
+            payload.clone(),
+            sender.is_h2(),
+        )?;
+        let resp = match sender.try_send_request(req).await {
+            Ok(resp) => resp,
+            Err((_, true)) if reused => {
+                // Only retry when Hyper guarantees the request was never written
+                // onto the stale pooled connection (`unsent == true`).
+                if sender.is_h2() {
+                    endpoint.pool.evict_h2(scheme, host, port, trust);
+                }
+                let mut fresh = dial_webhook_sender(endpoint, scheme, host, port).await?;
+                fresh
+                    .ready()
+                    .await
+                    .map_err(|e| format!("webhook redial closed: {e}"))?;
+                if let WebhookSender::H2(ref h2) = fresh {
+                    endpoint.pool.put_idle(
+                        scheme,
+                        host,
+                        port,
+                        trust,
+                        WebhookSender::H2(h2.clone()),
+                    );
+                }
+                let retry_req = build_webhook_request(
+                    endpoint,
+                    host,
+                    port,
+                    path_and_query,
+                    payload,
+                    fresh.is_h2(),
+                )?;
+                sender = fresh;
+                sender
+                    .try_send_request(retry_req)
+                    .await
+                    .map_err(|(e, _)| format!("send webhook request: {e}"))?
+            }
+            Err((e, _)) => return Err(format!("send webhook request: {e}")),
         };
-        if !resp.status().is_success() {
-            return Err(format!("webhook returned HTTP {}", resp.status().as_u16()));
-        }
+        let status = resp.status();
         let collected = Limited::new(resp.into_body(), MAX_WEBHOOK_RESPONSE_BYTES)
             .collect()
             .await
             .map_err(|e| format!("read webhook response: {e}"))?
             .to_bytes();
+        if !status.is_success() {
+            if sender.is_h2() || sender.is_ready() {
+                endpoint.pool.put_idle(scheme, host, port, trust, sender);
+            }
+            return Err(format!("webhook returned HTTP {}", status.as_u16()));
+        }
+        endpoint.pool.put_idle(scheme, host, port, trust, sender);
         serde_json::from_slice(&collected).map_err(|e| format!("parse webhook JSON response: {e}"))
     })
     .await
@@ -1156,11 +1510,12 @@ fn build_webhook_tls_config(endpoint: &WebhookEndpoint) -> Result<rustls::Client
     }
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let cfg = rustls::ClientConfig::builder_with_provider(provider)
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("TLS protocol versions: {e}"))?
         .with_root_certificates(roots)
         .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(cfg)
 }
 
@@ -1533,5 +1888,102 @@ authorizers:
             "WEBHOOK_TLS_SETUP_AFTER: iters={iters} total_ms={:.3} us_per_op={us_per_op:.3}",
             elapsed.as_secs_f64() * 1e3
         );
+    }
+
+    #[tokio::test]
+    async fn webhook_endpoint_reuses_multiplexed_h2_and_keepalive_h1_connections() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use std::net::Ipv4Addr;
+
+        use rk_authn::{CaBootstrapConfig, ClusterCa, LeafCertSpec, SystemClock};
+        use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+        // 1. HTTPS + HTTP/2: 6 concurrent calls coalesce onto 1 TCP+TLS connection.
+        let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
+        let leaf = ca
+            .sign_leaf(
+                &LeafCertSpec::server(
+                    "localhost",
+                    vec!["localhost".into()],
+                    vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                ),
+                &SystemClock,
+            )
+            .unwrap();
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut srv_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(leaf.cert_der)],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.key_pkcs8_der.to_vec())),
+            )
+            .unwrap();
+        srv_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(srv_cfg));
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let conns = Arc::new(AtomicUsize::new(0));
+        let conns_srv = Arc::clone(&conns);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                conns_srv.fetch_add(1, Ordering::SeqCst);
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let svc = hyper::service::service_fn(
+                        |req: http::Request<hyper::body::Incoming>| async move {
+                            drop(req.into_body().collect().await);
+                            Ok::<_, core::convert::Infallible>(
+                                http::Response::builder()
+                                    .status(200)
+                                    .body(Full::new(Bytes::from_static(b"{\"ok\":true}")))
+                                    .unwrap(),
+                            )
+                        },
+                    );
+                    drop(
+                        hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                            .serve_connection(TokioIo::new(tls), svc)
+                            .await,
+                    );
+                });
+            }
+        });
+
+        let ep = WebhookEndpoint::new(
+            format!("https://localhost:{}/review", addr.port()),
+            None,
+            Some(ca.cert_pem().to_owned()),
+            false,
+        )
+        .unwrap();
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..6 {
+            let ep = ep.clone();
+            tasks.spawn(async move {
+                post_webhook_json(&ep, "{}", Duration::from_secs(5))
+                    .await
+                    .unwrap()
+            });
+        }
+        while let Some(res) = tasks.join_next().await {
+            assert_eq!(res.unwrap()["ok"], true);
+        }
+        assert_eq!(
+            conns.load(Ordering::SeqCst),
+            1,
+            "concurrent HTTPS/H2 webhook calls must coalesce onto one multiplexed connection"
+        );
+        srv.abort();
     }
 }

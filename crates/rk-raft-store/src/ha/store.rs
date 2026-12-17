@@ -961,6 +961,21 @@ impl HaRaftStore {
         self.submit(Request::Read, map_read)
     }
 
+    /// Configured default [`ReadConsistency`] for [`KvStore`] reads on this handle.
+    #[must_use]
+    pub fn read_consistency(&self) -> ReadConsistency {
+        self.shared.read_consistency
+    }
+
+    /// Checks whether this replica is still open and unpoisoned (the same fence
+    /// enforced before every [`KvStore`] operation).
+    ///
+    /// # Errors
+    /// [`StoreError::Transient`] once the replica is closed or poisoned.
+    pub fn check_fence(&self) -> core::result::Result<(), StoreError> {
+        self.shared.fence()
+    }
+
     /// Registers (or re-addresses) peer `id` in the transport — e.g. a learner about to
     /// be added. An address change drops the old connection immediately.
     pub fn set_peer_addr(

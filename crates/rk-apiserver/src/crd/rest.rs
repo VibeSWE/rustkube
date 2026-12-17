@@ -1197,6 +1197,7 @@ where
         req: &RestRequest<'_>,
         c: CrRef,
         pre_authorized: bool,
+        confirmed_read_index: Option<Revision>,
     ) -> ApiResult<RestReply> {
         let sub_ok = match info.subresource {
             "" => true,
@@ -1295,6 +1296,7 @@ where
             ns,
             verb,
             manager: manager_or_user_agent(info.query.field_manager, req.user_agent),
+            confirmed_read_index,
         };
         let out = Box::pin(self.cr_dispatch(&call, &c)).await;
         let mutating = matches!(
@@ -1320,7 +1322,8 @@ where
             (Verb::Get, "" | "status") => {
                 let n = negotiate(c.req.accept, EndpointKind::Get)?;
                 Self::validate_table_opts(c, n)?;
-                self.read_barrier(c.q().resource_version).await?;
+                self.read_barrier_with_confirmed(c.q().resource_version, c.confirmed_read_index)
+                    .await?;
                 let (_, obj) = self.cr_fetch(r, ns, c.name()).await?;
                 self.cr_object_reply(c, r, n, 200, &obj, Vec::new())
             }
@@ -2247,12 +2250,19 @@ where
         // with or without `sendInitialEvents` — so a restarted replica never
         // serves initial events below what the cluster already served.
         let linear_rev = if watch_needs_read_index(&p) {
-            Some(
-                self.store
-                    .read_index()
-                    .await
-                    .map_err(|e| ApiError::store(r.gr(), "", &e))?,
-            )
+            if let Some(rev) = c
+                .confirmed_read_index
+                .filter(|&r| self.store.current_revision() >= r)
+            {
+                Some(self.store.current_revision().max(rev))
+            } else {
+                Some(
+                    self.store
+                        .read_index()
+                        .await
+                        .map_err(|e| ApiError::store(r.gr(), "", &e))?,
+                )
+            }
         } else {
             None
         };

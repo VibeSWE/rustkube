@@ -2509,6 +2509,9 @@ pub(crate) struct Call<'r, 'a> {
     pub(crate) verb: Verb,
     /// `managerOrUserAgent(fieldManager, User-Agent)`.
     pub(crate) manager: String,
+    /// Linearizable `Revision` already established by the listener for this
+    /// read-only request (e.g. HA `RbacFreshness` barrier), when eligible.
+    pub(crate) confirmed_read_index: Option<Revision>,
 }
 
 impl Call<'_, '_> {
@@ -2564,6 +2567,7 @@ pub struct PreAuthToken {
     raw_method: String,
     target: String,
     identity: Identity,
+    confirmed_read_index: Option<Revision>,
 }
 
 impl PreAuthToken {
@@ -2573,6 +2577,17 @@ impl PreAuthToken {
     #[must_use]
     pub const fn decision(&self) -> PreBodyDecision {
         self.decision
+    }
+
+    /// Attaches a quorum-confirmed linearizable [`Revision`] already
+    /// established for this read-only request (after arrival, with no queued
+    /// APF wait) so `GET` / `WATCH` read barriers do not issue a second
+    /// sequential Raft `ReadIndex` round trip.
+    #[inline]
+    #[must_use]
+    pub const fn with_confirmed_read_index(mut self, rev: Revision) -> Self {
+        self.confirmed_read_index = Some(rev);
+        self
     }
 }
 
@@ -2692,6 +2707,7 @@ where
             raw_method: raw_method.to_owned(),
             target: target.to_owned(),
             identity: identity.clone(),
+            confirmed_read_index: None,
         })
     }
 
@@ -3007,8 +3023,21 @@ where
                         }
                     }
                 }
-                self.resource(info, query_err, raw_method, req, pre_authorized)
-                    .await
+                let confirmed_read_index =
+                    if matches!(req.method, Method::Get | Method::Head) && !self.rbac_is_dirty() {
+                        pre_auth.and_then(|tok| tok.confirmed_read_index)
+                    } else {
+                        None
+                    };
+                self.resource(
+                    info,
+                    query_err,
+                    raw_method,
+                    req,
+                    pre_authorized,
+                    confirmed_read_index,
+                )
+                .await
             }
         }
     }
@@ -3365,6 +3394,7 @@ where
         raw_method: &str,
         req: &RestRequest<'_>,
         pre_authorized: bool,
+        confirmed_read_index: Option<Revision>,
     ) -> ApiResult<RestReply> {
         if matches!(
             info.api_group,
@@ -3401,7 +3431,14 @@ where
             }
             if self.crds.is_some() {
                 // Cold: only requests no built-in serves reach the CRD path.
-                return Box::pin(self.cr_route(info, query_err, req, pre_authorized)).await;
+                return Box::pin(self.cr_route(
+                    info,
+                    query_err,
+                    req,
+                    pre_authorized,
+                    confirmed_read_index,
+                ))
+                .await;
             }
             if let Some(reply) = self.try_empty_crd_list(info, query_err.as_ref(), req)? {
                 return Ok(reply);
@@ -3457,6 +3494,7 @@ where
             ns: if def.namespaced { info.namespace } else { "" },
             verb,
             manager,
+            confirmed_read_index,
         };
         let is_api_service_write = def.id == ResourceId::ApiServices
             && !matches!(verb, Verb::Get | Verb::List | Verb::Watch)
@@ -3533,6 +3571,7 @@ where
         query_err: Option<WireError>,
         req: &RestRequest<'_>,
         pre_authorized: bool,
+        confirmed_read_index: Option<Revision>,
     ) -> ApiResult<RestReply> {
         self.crd_ready(query_err.is_some() || request_dry_run(info, req))
             .await?;
@@ -3550,6 +3589,7 @@ where
             req,
             crate::crd::rest::CrRef { crd, ver },
             pre_authorized,
+            confirmed_read_index,
         )
         .await
     }
@@ -3620,6 +3660,18 @@ where
         }
     }
 
+    pub(crate) async fn read_barrier_with_confirmed(
+        &self,
+        rv: &str,
+        confirmed_read_index: Option<Revision>,
+    ) -> ApiResult<()> {
+        if rv.is_empty() && confirmed_read_index.is_some_and(|r| self.store.current_revision() >= r)
+        {
+            return Ok(());
+        }
+        self.read_barrier(rv).await
+    }
+
     async fn get_reply_erased(
         &self,
         ops: &'static KindOps,
@@ -3628,9 +3680,11 @@ where
     ) -> ApiResult<RestReply> {
         let n = negotiate(c.req.accept, EndpointKind::Get)?;
         Self::validate_table_opts(c, n)?;
-        let o = self
-            .get_erased(ops, ns, c.name(), c.q().resource_version)
+        crate::pipeline::check_item_scope_def(ops.def, ns)?;
+        self.read_barrier_with_confirmed(c.q().resource_version, c.confirmed_read_index)
             .await?;
+        let (_, mut o) = self.fetch_obj_erased(ops, ns, c.name()).await?;
+        o.stamp_type_meta();
         self.object_reply_erased(ops, c, n, 200, &*o, Vec::new())
     }
 
@@ -4072,12 +4126,19 @@ where
             ApiError::validate_storage_key(&ops.def.collection_prefix(ns))?;
         }
         let linear_rev = if crate::watch::watch_needs_read_index(&p) {
-            Some(
-                self.store
-                    .read_index()
-                    .await
-                    .map_err(|e| ApiError::store(ops.qr(), "", &e))?,
-            )
+            if let Some(rev) = c
+                .confirmed_read_index
+                .filter(|&r| self.store.current_revision() >= r)
+            {
+                Some(self.store.current_revision().max(rev))
+            } else {
+                Some(
+                    self.store
+                        .read_index()
+                        .await
+                        .map_err(|e| ApiError::store(ops.qr(), "", &e))?,
+                )
+            }
         } else {
             None
         };

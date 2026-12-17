@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use http::header::{
     ACCEPT, AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION, RETRY_AFTER,
-    USER_AGENT, WWW_AUTHENTICATE,
+    USER_AGENT,
 };
 use http::{Method, Request, StatusCode, Uri, Version};
 use http_body_util::{BodyExt as _, Full};
@@ -51,15 +51,16 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_rustls::TlsConnector;
 
-use crate::auth::{
-    AuthChallenge, AuthStore, CredentialSource, PullAuthOutcome, RegistryCredentials, TokenCache,
-    TokenResponse, select_www_authenticate_challenge,
-};
+use crate::auth::{AuthStore, CredentialSource, PullAuthOutcome, RegistryCredentials, TokenCache};
 use crate::digest::{Digest, Sha256Hasher};
 use crate::error::{Error, Result};
 use crate::manifest::{MANIFEST_ACCEPT_HEADER, ManifestDocument, parse_manifest_document};
-use crate::reference::{DOCKER_HUB_REGISTRY, ImageReference};
+use crate::pull::Singleflight;
+use crate::reference::ImageReference;
 use crate::store::{ImageStore, TempFileGuard};
+
+mod authentication;
+use authentication::TokenFlight;
 
 /// Default maximum manifest JSON size (4 MiB).
 pub const DEFAULT_MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
@@ -101,11 +102,6 @@ const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 static RETRY_JITTER_SEQ: AtomicU64 = AtomicU64::new(1);
 /// HTTP User-Agent string sent to OCI registries.
 const OCI_USER_AGENT: &str = "rustkube-oci/0.1";
-/// OAuth2 client identifier for Docker Registry Token Auth v2 `refresh_token` grants.
-const OAUTH_CLIENT_ID: &str = "rustkube-oci";
-/// Well-known Docker Hub Bearer token realm host.
-const DOCKER_HUB_AUTH_HOST: &str = "auth.docker.io";
-
 /// Configuration for [`RegistryClient`].
 #[derive(Clone, Debug)]
 pub struct RegistryConfig {
@@ -490,9 +486,6 @@ pub struct FetchedManifest {
     pub auth: PullAuthOutcome,
 }
 
-/// A credential selected for a request, with the store it came from.
-type SelectedCreds<'a> = Option<(&'a RegistryCredentials, CredentialSource)>;
-
 /// Origin key `(is_https, host, port)` for per-origin HTTP/1.1 keep-alive pooling.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 struct PoolKey {
@@ -640,6 +633,7 @@ type ReturnConn = (PoolKey, http1::SendRequest<Full<Bytes>>);
 struct PooledResponse {
     response: http::Response<Incoming>,
     return_conn: Option<ReturnConn>,
+    request_deadline: Instant,
 }
 
 impl PooledResponse {
@@ -647,13 +641,45 @@ impl PooledResponse {
         (self.response, self.return_conn)
     }
 
-    fn recycle_if_drained(self, pool: &ConnPool) {
-        let drained = self.response.body().is_end_stream();
-        drop(self.response);
-        if drained {
-            if let Some((key, sender)) = self.return_conn {
-                pool.put(key, sender);
+    /// Best effort only. Never let a redirect or challenge body extend the
+    /// header deadline, consume a large payload, or stall a retry indefinitely.
+    async fn drain_and_recycle(mut self, pool: &ConnPool) {
+        const MAX_DRAIN_BYTES: u64 = 16 * 1024;
+        let mut remaining = MAX_DRAIN_BYTES;
+        let body = self.response.body_mut();
+        if self.return_conn.is_none() || body.size_hint().lower() > remaining {
+            return;
+        }
+        let deadline = self
+            .request_deadline
+            .min(safe_deadline(Instant::now(), Duration::from_secs(1)));
+        while !body.is_end_stream() {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                return;
             }
+            match tokio::time::timeout(wait, body.frame()).await {
+                Ok(Some(Ok(frame))) => {
+                    if let Some(data) = frame.data_ref() {
+                        let Some(left) = remaining.checked_sub(data.len() as u64) else {
+                            return;
+                        };
+                        remaining = left;
+                    }
+                }
+                Ok(None) => break,
+                _ => return,
+            }
+        }
+        // Chunked bodies can report is_end_stream() == false even after
+        // frame() returned None, which also proves the stream is drained.
+        self.recycle(pool);
+    }
+
+    fn recycle(self, pool: &ConnPool) {
+        drop(self.response);
+        if let Some((key, sender)) = self.return_conn {
+            pool.put(key, sender);
         }
     }
 }
@@ -682,6 +708,7 @@ pub struct RegistryClient {
     config: Arc<RegistryConfig>,
     tls_config: Arc<ClientConfig>,
     token_cache: Arc<TokenCache>,
+    token_flight: Arc<TokenFlight>,
     conn_pool: Arc<ConnPool>,
 }
 
@@ -721,8 +748,19 @@ impl RegistryClient {
             config: Arc::new(config),
             tls_config: Arc::new(tls_cfg),
             token_cache: Arc::new(TokenCache::new()),
+            token_flight: Arc::new(Singleflight::new()),
             conn_pool: Arc::new(ConnPool::default()),
         })
+    }
+
+    /// Overrides only the pod Secret store, sharing TLS sessions, idle sockets
+    /// and credential-fingerprinted Bearer state with this client.
+    #[must_use]
+    pub fn with_pod_auth(&self, auth: AuthStore) -> Self {
+        Self {
+            config: Arc::new(self.config.as_ref().clone().with_pod_auth(auth)),
+            ..self.clone()
+        }
     }
 
     fn recycle_conn(&self, conn: Option<ReturnConn>) {
@@ -827,7 +865,7 @@ impl RegistryClient {
     /// client **without downloading it**: sends an OCI Distribution `HEAD`
     /// request (falling back to `GET` only on `405 Method Not Allowed` /
     /// `501 Not Implemented`), authenticated identically to a real blob fetch
-    /// (anonymous first, then the selected credential on a challenge).
+    /// (a previously accepted Bearer token or normal challenge-response).
     ///
     /// Used for blobs a pull satisfied from the local content store: a warm
     /// cache is no evidence that the registry allows anonymous access to
@@ -881,7 +919,9 @@ impl RegistryClient {
                         None,
                     )
                     .await?;
-                pooled.recycle_if_drained(&self.conn_pool);
+                if pooled.response.body().is_end_stream() {
+                    pooled.recycle(&self.conn_pool);
+                }
                 Ok(auth)
             }
             Err(err) => Err(err),
@@ -1012,287 +1052,6 @@ impl RegistryClient {
         format!("{scheme}://{registry}{path}")
     }
 
-    fn is_trusted_auth_realm(&self, registry: &str, realm: &ParsedUrl) -> bool {
-        let registry_origin_url = self.registry_url(registry, "/");
-        if let Ok(reg_origin) = ParsedUrl::parse(&registry_origin_url) {
-            if realm.same_origin(&reg_origin) {
-                return true;
-            }
-        }
-        // Docker Hub (`registry-1.docker.io`) delegates token auth to `https://auth.docker.io`.
-        if registry.eq_ignore_ascii_case(DOCKER_HUB_REGISTRY)
-            && realm.is_https
-            && realm.host == DOCKER_HUB_AUTH_HOST
-            && realm.port == 443
-        {
-            return true;
-        }
-        self.config.is_explicitly_trusted_realm(realm)
-    }
-
-    async fn request_with_auth_and_redirects(
-        &self,
-        method: Method,
-        url: &str,
-        registry: &str,
-        repository: &str,
-        accept: Option<&str>,
-    ) -> Result<(PooledResponse, PullAuthOutcome)> {
-        let err_timeout = safe_timeout_duration(self.config.request_timeout);
-
-        // Attempt 1: send without auth (or challenge-response on 401).
-        let first = self
-            .send_following_redirects_with_retry(method.clone(), url, accept, None)
-            .await?;
-
-        if first.pooled.response.status().is_success() {
-            // Served without any credential being sent.
-            return Ok((first.pooled, PullAuthOutcome::Anonymous));
-        }
-        if first.pooled.response.status() != StatusCode::UNAUTHORIZED {
-            return Err(response_status_error(first.pooled.response, url, err_timeout).await);
-        }
-
-        let www_auth_headers: Vec<String> = first
-            .pooled
-            .response
-            .headers()
-            .get_all(WWW_AUTHENTICATE)
-            .iter()
-            .filter_map(|v| v.to_str().ok().map(ToOwned::to_owned))
-            .collect();
-        if www_auth_headers.is_empty() {
-            return Err(response_status_error(first.pooled.response, url, err_timeout).await);
-        }
-        let crossed_origin = first.crossed_origin;
-        first.pooled.recycle_if_drained(&self.conn_pool);
-
-        let challenge =
-            select_www_authenticate_challenge(www_auth_headers.iter().map(String::as_str))?;
-
-        // SECURITY INVARIANT: Never send original registry credentials in response
-        // to a 401 returned after a cross-origin redirect!
-        let allow_credentials = !crossed_origin;
-
-        let (auth_header, used_bearer_cache, outcome) = match &challenge {
-            AuthChallenge::Bearer(bearer) => {
-                // Select the repository credential FIRST and include its SHA-256
-                // fingerprint in the TokenCache key so two repositories with
-                // different credentials receiving an identical Bearer challenge
-                // NEVER share a cached Bearer token.
-                let (realm_parsed, selected, cred_fp) =
-                    self.resolve_bearer_creds(bearer, registry, repository, allow_credentials)?;
-                // No credential selected ⇒ an anonymous Bearer token.
-                let outcome = PullAuthOutcome::from_selected(selected);
-                let selected_creds = selected.map(|(c, _)| c);
-                if allow_credentials {
-                    if let Some(cached) = self.token_cache.get(registry, cred_fp, bearer) {
-                        (
-                            format!("Bearer {cached}"),
-                            Some((bearer.clone(), cred_fp)),
-                            outcome,
-                        )
-                    } else {
-                        let token = self
-                            .fetch_bearer_token(
-                                bearer,
-                                &realm_parsed,
-                                registry,
-                                selected_creds,
-                                cred_fp,
-                                true,
-                            )
-                            .await?;
-                        (format!("Bearer {token}"), None, outcome)
-                    }
-                } else {
-                    let token = self
-                        .fetch_bearer_token(bearer, &realm_parsed, registry, None, None, false)
-                        .await?;
-                    (format!("Bearer {token}"), None, PullAuthOutcome::Anonymous)
-                }
-            }
-            AuthChallenge::Basic { .. } => {
-                let (basic, outcome) =
-                    self.basic_challenge_header(registry, repository, allow_credentials)?;
-                (basic, None, outcome)
-            }
-        };
-
-        let second = self
-            .send_following_redirects_with_retry(method.clone(), url, accept, Some(&auth_header))
-            .await?;
-        if second.pooled.response.status().is_success() {
-            return Ok((second.pooled, outcome));
-        }
-
-        // If a cached Bearer token was rejected with 401, invalidate and refresh once.
-        if second.pooled.response.status() == StatusCode::UNAUTHORIZED {
-            if let Some((bearer, cred_fp)) = used_bearer_cache {
-                second.pooled.recycle_if_drained(&self.conn_pool);
-                self.token_cache.invalidate(registry, cred_fp, &bearer);
-                let (realm_parsed, selected, _) =
-                    self.resolve_bearer_creds(&bearer, registry, repository, allow_credentials)?;
-                let selected_creds = selected.map(|(c, _)| c);
-                let fresh = self
-                    .fetch_bearer_token(
-                        &bearer,
-                        &realm_parsed,
-                        registry,
-                        selected_creds,
-                        cred_fp,
-                        allow_credentials,
-                    )
-                    .await?;
-                let retry_auth = format!("Bearer {fresh}");
-                let third = self
-                    .send_following_redirects_with_retry(method, url, accept, Some(&retry_auth))
-                    .await?;
-                if third.pooled.response.status().is_success() {
-                    return Ok((third.pooled, outcome));
-                }
-                return Err(response_status_error(third.pooled.response, url, err_timeout).await);
-            }
-        }
-
-        Err(response_status_error(second.pooled.response, url, err_timeout).await)
-    }
-
-    /// `Authorization: Basic …` for a Basic challenge, with the outcome
-    /// crediting the selected credential.
-    fn basic_challenge_header(
-        &self,
-        registry: &str,
-        repository: &str,
-        allow_credentials: bool,
-    ) -> Result<(String, PullAuthOutcome)> {
-        if !allow_credentials {
-            return Err(Error::invalid_auth(
-                "refusing to send registry Basic credentials to cross-origin redirect target",
-            ));
-        }
-        let (creds, source) = self
-            .config
-            .select_credentials(registry, repository)
-            .ok_or_else(|| {
-                Error::invalid_auth(format!(
-                    "registry `{registry}` requires Basic auth, but no credentials configured"
-                ))
-            })?;
-        let basic = creds.try_basic_authorization_header().ok_or_else(|| {
-            Error::invalid_auth(format!(
-                "registry `{registry}` requires Basic auth, but configured credentials only contain an identitytoken"
-            ))
-        })?;
-        Ok((basic, PullAuthOutcome::from_selected(Some((creds, source)))))
-    }
-
-    fn resolve_bearer_creds<'a>(
-        &'a self,
-        bearer: &crate::auth::BearerChallenge,
-        registry: &str,
-        repository: &str,
-        allow_credentials: bool,
-    ) -> Result<(ParsedUrl, SelectedCreds<'a>, Option<Digest>)> {
-        let realm_parsed = ParsedUrl::parse(&bearer.realm)?;
-        let registry_is_insecure = self.config.is_insecure(registry);
-        if !realm_parsed.is_https && !registry_is_insecure {
-            return Err(Error::invalid_auth(format!(
-                "refusing insecure http:// Bearer token realm `{}` for HTTPS registry `{registry}`",
-                bearer.realm
-            )));
-        }
-        let realm_trusted_for_creds = allow_credentials
-            && (realm_parsed.is_https || registry_is_insecure)
-            && self.is_trusted_auth_realm(registry, &realm_parsed);
-        let selected = if realm_trusted_for_creds {
-            self.config.select_credentials(registry, repository)
-        } else {
-            None
-        };
-        let cred_fp = selected.map(|(c, _)| c.cache_fingerprint());
-        Ok((realm_parsed, selected, cred_fp))
-    }
-
-    async fn fetch_bearer_token(
-        &self,
-        challenge: &crate::auth::BearerChallenge,
-        realm_parsed: &ParsedUrl,
-        registry: &str,
-        creds: Option<&RegistryCredentials>,
-        cred_fp: Option<Digest>,
-        cache_result: bool,
-    ) -> Result<String> {
-        let req_timeout = safe_timeout_duration(self.config.request_timeout);
-        let token_url = challenge.token_url();
-
-        let pooled = if let Some(creds) = creds {
-            if let Some(basic_auth) = creds.try_basic_authorization_header() {
-                self.send_following_redirects_with_retry(
-                    Method::GET,
-                    &token_url,
-                    Some("application/json"),
-                    Some(&basic_auth),
-                )
-                .await?
-                .pooled
-            } else if let Some(refresh_tok) = creds.non_empty_identity_token() {
-                // OAuth2 `refresh_token` POST exchange (Docker Registry Token Auth v2).
-                let form_body = challenge.oauth_refresh_form_body(OAUTH_CLIENT_ID, refresh_tok);
-                self.send_single_request_pooled(
-                    Method::POST,
-                    realm_parsed,
-                    Some("application/json"),
-                    None,
-                    Some(("application/x-www-form-urlencoded", Bytes::from(form_body))),
-                )
-                .await
-                .map_err(SendAttemptErr::into_error)?
-            } else {
-                self.send_following_redirects_with_retry(
-                    Method::GET,
-                    &token_url,
-                    Some("application/json"),
-                    None,
-                )
-                .await?
-                .pooled
-            }
-        } else {
-            self.send_following_redirects_with_retry(
-                Method::GET,
-                &token_url,
-                Some("application/json"),
-                None,
-            )
-            .await?
-            .pooled
-        };
-
-        let (resp, return_conn) = pooled.into_parts();
-        if !resp.status().is_success() {
-            return Err(response_status_error(resp, &token_url, req_timeout).await);
-        }
-        let body = read_bounded_body(
-            resp.into_body(),
-            1024 * 1024,
-            "registry token response",
-            req_timeout,
-            req_timeout,
-        )
-        .await?;
-        self.recycle_conn(return_conn);
-        let parsed: TokenResponse = serde_json::from_slice(&body).map_err(|err| {
-            Error::invalid_auth(format!("failed to parse token server JSON: {err}"))
-        })?;
-        let (token, ttl) = parsed.into_token_and_ttl()?;
-        if cache_result {
-            self.token_cache
-                .insert(registry, cred_fp, challenge.clone(), token.clone(), ttl);
-        }
-        Ok(token)
-    }
-
     async fn send_following_redirects_with_retry(
         &self,
         method: Method,
@@ -1378,7 +1137,7 @@ impl RegistryClient {
                         "redirect response missing valid `Location` header",
                     )));
                 };
-                pooled.recycle_if_drained(&self.conn_pool);
+                pooled.drain_and_recycle(&self.conn_pool).await;
 
                 let next_url = resolve_redirect_url(&current_parsed, &loc_raw)
                     .map_err(SendAttemptErr::Fatal)?;
@@ -1480,6 +1239,7 @@ impl RegistryClient {
                     body_payload.as_ref().map(|(ct, b)| (*ct, b.clone())),
                 )
                 .map_err(SendAttemptErr::Fatal)?;
+                let request_deadline = safe_deadline(Instant::now(), request_timeout);
                 match tokio::time::timeout(request_timeout, sender.send_request(req)).await {
                     Ok(Ok(response)) => {
                         let return_conn =
@@ -1487,6 +1247,7 @@ impl RegistryClient {
                         return Ok(PooledResponse {
                             response,
                             return_conn,
+                            request_deadline,
                         });
                     }
                     // Stale keep-alive connection closed mid-write: redial a fresh socket.
@@ -1511,6 +1272,7 @@ impl RegistryClient {
             request_timeout,
         ))
         .await?;
+        let request_deadline = safe_deadline(Instant::now(), request_timeout);
         let response = tokio::time::timeout(request_timeout, sender.send_request(req))
             .await
             .map_err(|elapsed| {
@@ -1524,6 +1286,7 @@ impl RegistryClient {
         Ok(PooledResponse {
             response,
             return_conn,
+            request_deadline,
         })
     }
 
@@ -2058,6 +1821,26 @@ pub(crate) fn resolve_redirect_url(base: &ParsedUrl, location: &str) -> Result<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pod_credentials_replace_only_the_private_store() {
+        let client = RegistryClient::new(RegistryConfig::default()).unwrap();
+        let mut secrets = AuthStore::new();
+        secrets.insert("registry.example", RegistryCredentials::basic("pod", "pw"));
+        let pod = client.with_pod_auth(secrets);
+        assert!(Arc::ptr_eq(&client.tls_config, &pod.tls_config));
+        assert!(Arc::ptr_eq(&client.conn_pool, &pod.conn_pool));
+        assert!(Arc::ptr_eq(&client.token_cache, &pod.token_cache));
+        assert!(Arc::ptr_eq(&client.token_flight, &pod.token_flight));
+        assert!(client.config().pod_auth.is_empty());
+        assert!(!pod.config().pod_auth.is_empty());
+        assert!(
+            pod.with_pod_auth(AuthStore::new())
+                .config()
+                .pod_auth
+                .is_empty()
+        );
+    }
 
     #[test]
     fn plaintext_registry_targets_are_numeric_loopback_only() {

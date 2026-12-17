@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 
-use crate::auth::PullAuthOutcome;
+use crate::auth::{AuthStore, PullAuthOutcome};
 use crate::digest::Digest;
 use crate::error::{Error, Result};
 use crate::manifest::{
@@ -32,9 +32,18 @@ pub const DEFAULT_MAX_CONCURRENT_LAYERS: usize = 4;
 /// Upper bound on per-pull layer concurrency to keep socket and blocking-pool usage bounded.
 const MAX_CONCURRENT_LAYERS_CAP: usize = 16;
 
-type BlobFlight = Singleflight<(Digest, Option<u64>, u64), (PathBuf, PullAuthOutcome)>;
-type LayerFlight = Singleflight<(VerifiedLayerDescriptor, u64), (PathBuf, u64)>;
+type BlobFlight =
+    Singleflight<(Digest, Option<u64>, u64, Option<Digest>), (PathBuf, PullAuthOutcome)>;
+type LayerFlight = Singleflight<LayerFlightKey, (PathBuf, u64)>;
 type LayerResult = (PathBuf, u64, Option<PullAuthOutcome>);
+
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+struct LayerFlightKey {
+    desc: VerifiedLayerDescriptor,
+    unpack_cap: u64,
+    max_deferred_dirs: usize,
+    require_privileged: bool,
+}
 
 type SharedOutcome<V> = core::result::Result<V, Arc<String>>;
 type SlotTx<V> = watch::Sender<Option<SharedOutcome<V>>>;
@@ -123,18 +132,28 @@ where
     }
 
     fn enter_slot(&self, key: &K) -> (Option<SlotTx<V>>, SlotRx<V>) {
+        if let Some(existing) = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+        {
+            return (None, existing.rx.clone());
+        }
+        // Prepare a candidate without holding the map lock, then recheck
+        // for a leader elected in the meantime.
+        let (tx, rx) = watch::channel(None);
+        let slot = Arc::new(InFlightSlot { rx: rx.clone() });
+        let owned_key = key.clone();
         let mut guard = self
             .in_flight
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(existing) = guard.get(key) {
-            (None, existing.rx.clone())
-        } else {
-            let (tx, rx) = watch::channel(None);
-            let slot = Arc::new(InFlightSlot { rx: rx.clone() });
-            guard.insert(key.clone(), slot);
-            (Some(tx), rx)
+            return (None, existing.rx.clone());
         }
+        guard.insert(owned_key, slot);
+        (Some(tx), rx)
     }
 }
 
@@ -207,17 +226,13 @@ pub struct ImagePuller {
     unpack_options: UnpackOptions,
     max_concurrent_layers: usize,
     pull_flight: Singleflight<String, (PulledImage, PullAuthOutcome)>,
-    /// Keyed by `(digest, expected_size, max_bytes)`: a pull declaring a
+    /// Keyed by `(digest, expected_size, max_bytes, credential fingerprint)`:
+    /// isolates credential-specific registry failures. A pull declaring a
     /// different `size` (or limit) never shares — nor inherits the error
     /// of — another descriptor's download (followers still re-validate).
     blob_flight: Arc<BlobFlight>,
-    /// Keyed by the full [`VerifiedLayerDescriptor`] `(blob digest, diff_id,
-    /// compression, compressed size)` plus the caller's effective unpacked
-    /// byte cap (`min(max_unpacked_bytes, remaining image budget)`): a
-    /// follower whose manifest differs in ANY of these must never inherit
-    /// another descriptor's verification, and a pull with a large remaining
-    /// budget never shares (nor inherits the `SizeLimitExceeded` of) a
-    /// flight capped by another pull's smaller budget.
+    /// Shared only for identical descriptors, effective limits and privilege
+    /// requirements. A strict follower must never inherit a degraded unpack.
     layer_flight: Arc<LayerFlight>,
 }
 
@@ -253,6 +268,22 @@ impl ImagePuller {
             pull_flight: Singleflight::new(),
             blob_flight: Arc::new(Singleflight::new()),
             layer_flight: Arc::new(Singleflight::new()),
+        }
+    }
+
+    /// Creates a pod-scoped puller without reopening the store or rebuilding TLS.
+    /// Whole-image outcomes are private to this puller. Shared blob followers
+    /// still prove access independently in `settle_provenance`.
+    #[must_use]
+    pub fn with_pod_auth(&self, auth: AuthStore) -> Self {
+        Self {
+            client: self.client.with_pod_auth(auth),
+            store: self.store.clone(),
+            unpack_options: self.unpack_options.clone(),
+            max_concurrent_layers: self.max_concurrent_layers,
+            pull_flight: Singleflight::new(),
+            blob_flight: Arc::clone(&self.blob_flight),
+            layer_flight: Arc::clone(&self.layer_flight),
         }
     }
 
@@ -829,10 +860,15 @@ impl LayerWorkerCtx {
             return Ok((path, None));
         }
 
+        let fingerprint = self
+            .client
+            .config()
+            .select_credentials(reference.registry(), reference.repository())
+            .map(|(credential, _)| credential.cache_fingerprint());
         let led = AtomicBool::new(false);
         let (path, auth) = self
             .blob_flight
-            .do_work((digest, expected_size, max_bytes), || {
+            .do_work((digest, expected_size, max_bytes, fingerprint), || {
                 led.store(true, Ordering::Relaxed);
                 async {
                     self.client
@@ -882,6 +918,20 @@ impl LayerWorkerCtx {
         Ok((dir, bytes, blob_auth))
     }
 
+    fn layer_flight_key(
+        &self,
+        desc: VerifiedLayerDescriptor,
+        remaining_image_budget: u64,
+    ) -> LayerFlightKey {
+        let opts = &self.unpack_options;
+        LayerFlightKey {
+            desc,
+            unpack_cap: opts.max_unpacked_bytes.min(remaining_image_budget),
+            max_deferred_dirs: opts.max_deferred_dirs,
+            require_privileged: opts.privilege_mode == UnpackPrivilegeMode::StrictPrivileged,
+        }
+    }
+
     async fn unpack_verified_layer(
         &self,
         desc: VerifiedLayerDescriptor,
@@ -889,8 +939,8 @@ impl LayerWorkerCtx {
         max_bytes: u64,
         remaining_image_budget: u64,
     ) -> Result<(PathBuf, u64)> {
-        let require_privileged =
-            self.unpack_options.privilege_mode == UnpackPrivilegeMode::StrictPrivileged;
+        let key = self.layer_flight_key(desc, remaining_image_budget);
+        let require_privileged = key.require_privileged;
         let VerifiedLayerDescriptor {
             blob_digest,
             diff_id,
@@ -898,16 +948,11 @@ impl LayerWorkerCtx {
             compressed_size,
         } = desc;
 
-        // The unpack cap is caller-specific: it is part of the flight key.
-        let unpack_cap = self
-            .unpack_options
-            .max_unpacked_bytes
-            .min(remaining_image_budget);
         self.layer_flight
-            .do_work((desc, unpack_cap), || async {
+            .do_work(key, || async {
                 let store_unpack = self.store.clone();
                 let mut opts = self.unpack_options.clone();
-                opts.max_unpacked_bytes = unpack_cap;
+                opts.max_unpacked_bytes = key.unpack_cap;
                 let blob_path_owned = blob_path.clone();
                 tokio::task::spawn_blocking(move || {
                     if let Some((dir, meta)) =
@@ -1050,6 +1095,45 @@ pub fn platform_record_key(reference: &ImageReference, platform: &Platform) -> S
         platform.architecture,
         platform.variant.as_deref().unwrap_or("")
     )
+}
+
+#[test]
+fn pod_layer_flights_isolate_strict_unpack_from_auto() {
+    let root = std::env::temp_dir().join(format!(
+        "rk-oci-layer-flight-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let base = ImagePuller::new(
+        RegistryClient::new(crate::registry::RegistryConfig::default()).expect("client"),
+        ImageStore::open(&root).expect("store"),
+    );
+    let auto = base.with_pod_auth(AuthStore::new()).worker_ctx();
+    let strict = base
+        .with_pod_auth(AuthStore::new())
+        .with_unpack_options(UnpackOptions {
+            privilege_mode: UnpackPrivilegeMode::StrictPrivileged,
+            ..UnpackOptions::default()
+        })
+        .worker_ctx();
+    assert!(Arc::ptr_eq(&auto.layer_flight, &strict.layer_flight));
+    let desc = VerifiedLayerDescriptor {
+        blob_digest: Digest::sha256(b"blob"),
+        diff_id: Digest::sha256(b"layer"),
+        compression: crate::manifest::LayerCompression::Gzip,
+        compressed_size: 4,
+    };
+    // Hold the Auto slot open without relying on filesystem capabilities or timing.
+    let key = auto.layer_flight_key(desc, 1024);
+    let (leader, _) = auto.layer_flight.enter_slot(&key);
+    assert!(leader.is_some());
+    assert!(auto.layer_flight.enter_slot(&key).0.is_none());
+    let strict_key = strict.layer_flight_key(desc, 1024);
+    assert!(strict.layer_flight.enter_slot(&strict_key).0.is_some());
+    std::fs::remove_dir_all(root).expect("remove store");
 }
 
 #[cfg(test)]

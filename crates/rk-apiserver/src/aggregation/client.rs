@@ -326,7 +326,7 @@ async fn connect_any_inner(
         let budget = endpoint_budget(rem, attempts - i);
         match Box::pin(connect(t, server_name.clone(), Arc::clone(tls), budget)).await {
             Ok(up) => {
-                if use_pool && allows_h2 {
+                if allows_h2 {
                     if let Sender::H2(ref s) = up.sender {
                         put_pooled_h2(
                             t,

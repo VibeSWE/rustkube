@@ -68,6 +68,7 @@ pub mod ha_voter;
 pub mod heap_trim;
 pub mod history;
 pub mod host_shutdown;
+mod hpa_metrics;
 mod https;
 pub mod kube_proxy_urls;
 pub mod kubelet_configz;
@@ -78,6 +79,7 @@ pub mod kubelet_volume_metrics;
 pub mod lb;
 mod lease_fence;
 pub use rustkube_server_base::log;
+mod read_barrier;
 // Split into its own crate (compiles in parallel with rk-apiserver);
 // `crate::managed_rt::…` paths stay valid.
 #[cfg(unix)]
