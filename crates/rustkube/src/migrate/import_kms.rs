@@ -45,26 +45,50 @@ pub const SECRETS_PREFIX: &[u8] = b"/registry/secrets/";
 /// Every at-rest envelope (`rk_crypto_kms::frame::ENC_PREFIX_ROOT`).
 pub const ENC_PREFIX: &[u8] = b"k8s:enc:";
 
+/// Raw `--kms-*` CLI flag values.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct KmsFlags<'a> {
+    pub(crate) key_file: Option<&'a str>,
+    pub(crate) config: Option<&'a str>,
+    pub(crate) socket: Option<&'a str>,
+    pub(crate) provider_name: Option<&'a str>,
+    pub(crate) key_id: Option<&'a str>,
+}
+
 /// The target's KMS configuration from the import flags, built like the
 /// server's own `--kms-*` flags (same defaults, same exclusivity rules).
 ///
 /// # Errors
 /// A usage message.
 pub(crate) fn kms_config(p: &Parsed) -> Result<Option<KmsConfig>, String> {
-    let given = ["--kms-key-file", "--kms-config", "--kms-socket"]
+    kms_config_from_flags(KmsFlags {
+        key_file: p.get("--kms-key-file"),
+        config: p.get("--kms-config"),
+        socket: p.get("--kms-socket"),
+        provider_name: p.get("--kms-provider-name"),
+        key_id: p.get("--kms-key-id"),
+    })
+}
+
+/// Builds a [`KmsConfig`] from parsed `--kms-*` flag values.
+///
+/// # Errors
+/// A usage message.
+pub(crate) fn kms_config_from_flags(f: KmsFlags<'_>) -> Result<Option<KmsConfig>, String> {
+    let given = [f.key_file, f.config, f.socket]
         .into_iter()
-        .filter(|f| p.has(f))
+        .filter(Option::is_some)
         .count();
     if given > 1 {
         return Err("pass at most one of --kms-key-file, --kms-config or --kms-socket".to_owned());
     }
-    let name = p.get("--kms-provider-name").map(str::to_owned);
-    let key_id = p.get("--kms-key-id").map(str::to_owned);
-    let path = |f: &str| match p.get(f) {
-        Some("") => Err(format!("{f} must not be empty")),
+    let name = f.provider_name.map(str::to_owned);
+    let key_id = f.key_id.map(str::to_owned);
+    let path = |flag: &str, val: Option<&str>| match val {
+        Some("") => Err(format!("{flag} must not be empty")),
         v => Ok(v.map(PathBuf::from)),
     };
-    if let Some(path) = path("--kms-key-file")? {
+    if let Some(path) = path("--kms-key-file", f.key_file)? {
         return Ok(Some(KmsConfig::KeyFile {
             path,
             provider_name: name.unwrap_or_else(|| DEFAULT_LOCAL_KMS_PROVIDER.to_owned()),
@@ -72,7 +96,7 @@ pub(crate) fn kms_config(p: &Parsed) -> Result<Option<KmsConfig>, String> {
             previous_keys: Vec::new(),
         }));
     }
-    if let Some(socket) = path("--kms-socket")? {
+    if let Some(socket) = path("--kms-socket", f.socket)? {
         if key_id.is_some() {
             return Err("--kms-key-id only applies to --kms-key-file".to_owned());
         }
@@ -82,7 +106,7 @@ pub(crate) fn kms_config(p: &Parsed) -> Result<Option<KmsConfig>, String> {
         }
         return Ok(Some(cfg));
     }
-    if let Some(cfg) = path("--kms-config")? {
+    if let Some(cfg) = path("--kms-config", f.config)? {
         if name.is_some() || key_id.is_some() {
             return Err(
                 "--kms-provider-name / --kms-key-id cannot be combined with --kms-config"

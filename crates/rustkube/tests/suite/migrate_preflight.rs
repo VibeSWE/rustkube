@@ -1,0 +1,1349 @@
+//! Integration tests for `rustkube migrate preflight` using strictly synthetic,
+//! disposable fixtures under `CARGO_TARGET_TMPDIR`. Never reads live host paths,
+//! live clusters, real backups, or real credentials.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{Read as _, Write as _};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::SystemTime;
+
+use serde_json::{Value, json};
+
+use super::{Gated as _, SAVE_FLAGS, cli, s, source, test_dir};
+
+fn write_bundle(path: &Path, items: Vec<Value>) {
+    let list = json!({
+        "apiVersion": "v1",
+        "kind": "List",
+        "items": Value::Array(items),
+    });
+    fs::write(path, serde_json::to_vec_pretty(&list).unwrap()).unwrap();
+}
+
+fn make_exec(path: &Path) {
+    fs::write(path, b"#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+fn make_default_cni_bins(bin_dir: &Path) {
+    fs::create_dir_all(bin_dir).unwrap();
+    for p in ["ptp", "host-local", "portmap"] {
+        make_exec(&bin_dir.join(p));
+    }
+}
+
+fn parse_json(stdout: &str) -> Value {
+    assert_eq!(
+        stdout.lines().count(),
+        1,
+        "expected exactly one JSON line on stdout, got:\n{stdout}"
+    );
+    serde_json::from_str(stdout).unwrap_or_else(|e| panic!("invalid JSON: {e}\n{stdout}"))
+}
+
+fn find_check<'a>(v: &'a Value, id: &str) -> &'a Value {
+    v["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"].as_str() == Some(id))
+        .unwrap_or_else(|| panic!("missing check `{id}` in:\n{v}"))
+}
+
+fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, (bool, bool, u64, Option<SystemTime>, u32)> {
+    let mut out = BTreeMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(meta) = fs::symlink_metadata(&cur) else {
+            continue;
+        };
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::MetadataExt as _;
+            meta.mode()
+        };
+        #[cfg(not(unix))]
+        let mode = 0;
+        let rel = cur.strip_prefix(root).unwrap().to_path_buf();
+        let is_symlink = meta.file_type().is_symlink();
+        let is_dir = meta.is_dir();
+        out.insert(
+            rel,
+            (is_dir, is_symlink, meta.len(), meta.modified().ok(), mode),
+        );
+        if is_dir && !is_symlink {
+            for entry in fs::read_dir(&cur).unwrap().flatten() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    out
+}
+
+fn sample_cm(name: &str, uid: &str) -> Value {
+    json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": { "name": name, "namespace": "default", "uid": uid },
+        "data": { "k": "v" }
+    })
+}
+
+fn sample_local_path_pv(
+    name: &str,
+    uid: &str,
+    path: &str,
+    reclaim: &str,
+    node: Option<&str>,
+    handoff: bool,
+) -> Value {
+    let mut anns = serde_json::Map::new();
+    anns.insert(
+        "pv.kubernetes.io/provisioned-by".to_owned(),
+        json!("rancher.io/local-path"),
+    );
+    if handoff {
+        anns.insert(
+            "local.csi.rustkube.io/ownership-handoff".to_owned(),
+            json!("true"),
+        );
+    }
+    let mut spec = json!({
+        "capacity": { "storage": "1Gi" },
+        "accessModes": ["ReadWriteOnce"],
+        "persistentVolumeReclaimPolicy": reclaim,
+        "storageClassName": "local-path",
+        "hostPath": { "path": path, "type": "DirectoryOrCreate" },
+    });
+    if let Some(n) = node {
+        spec["nodeAffinity"] = json!({
+            "required": {
+                "nodeSelectorTerms": [{
+                    "matchExpressions": [{
+                        "key": "kubernetes.io/hostname",
+                        "operator": "In",
+                        "values": [n]
+                    }]
+                }]
+            }
+        });
+    }
+    json!({
+        "apiVersion": "v1",
+        "kind": "PersistentVolume",
+        "metadata": {
+            "name": name,
+            "uid": uid,
+            "annotations": Value::Object(anns),
+        },
+        "spec": spec,
+    })
+}
+
+fn spawn_single_http_server(
+    response: &'static [u8],
+) -> (u16, Arc<AtomicUsize>, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_c = Arc::clone(&hits);
+    let handle = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            hits_c.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 1024];
+            drop(stream.read(&mut buf));
+            drop(stream.write_all(response));
+            drop(stream.flush());
+        }
+    });
+    (port, hits, handle)
+}
+
+#[test]
+fn clean_cutover_deterministic_and_strictly_read_only() {
+    let root = test_dir("preflight-clean");
+    let snap = root.join("source.json");
+    write_bundle(
+        &snap,
+        vec![
+            sample_cm("app-cfg", "uid-cm-1"),
+            json!({
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": { "name": "web", "namespace": "default", "uid": "uid-dep-1" },
+                "spec": {
+                    "replicas": 1,
+                    "selector": { "matchLabels": { "app": "web" } },
+                    "template": {
+                        "metadata": { "labels": { "app": "web" } },
+                        "spec": {
+                            "containers": [{ "name": "web", "image": "nginx:1.25" }]
+                        }
+                    }
+                }
+            }),
+        ],
+    );
+    let (src_dir, _) = source(&root);
+    let backup = root.join("backup.rksnap");
+    let mut save_args = vec![
+        "ctl",
+        "snapshot",
+        "save",
+        s(&backup),
+        "--data-dir",
+        s(&src_dir),
+    ];
+    save_args.extend(SAVE_FLAGS);
+    assert_eq!(cli(&save_args).code, 0);
+
+    let net_d = root.join("net.d");
+    fs::create_dir_all(&net_d).unwrap();
+    let bin_dir = root.join("cni-bin");
+    make_default_cni_bins(&bin_dir);
+    let reg_cfg = root.join("registries.yaml");
+    fs::write(&reg_cfg, b"# empty registries\n").unwrap();
+    let tok = root.join("token");
+    fs::write(&tok, b"TOKEN_FILE_CANARY_9911").unwrap();
+    let tls = root.join("tls-backup");
+    fs::create_dir_all(&tls).unwrap();
+    fs::write(tls.join("ca.crt"), b"TLS_CANARY_9922").unwrap();
+    let enc = root.join("enc.json");
+    fs::write(&enc, b"{\"secret\":\"ENC_CANARY_9933\"}").unwrap();
+    let data_dir = root.join("fresh-data-dir");
+
+    let before = snapshot_tree(&root);
+    let args = [
+        "migrate",
+        "preflight",
+        s(&snap),
+        "--data-dir",
+        s(&data_dir),
+        "--node-name",
+        "node-1",
+        "--cni-conf-dir",
+        s(&net_d),
+        "--cni-bin-dir",
+        s(&bin_dir),
+        "--registries-config",
+        s(&reg_cfg),
+        "--backup-snapshot",
+        s(&backup),
+        "--k3s-token-file",
+        s(&tok),
+        "--k3s-tls-backup",
+        s(&tls),
+        "--k3s-encryption-config",
+        s(&enc),
+        "-o",
+        "json",
+    ];
+    let o1 = cli(&args);
+    let o2 = cli(&args);
+    assert_eq!(o1.code, 0, "stdout={} stderr={}", o1.stdout, o1.stderr);
+    assert!(o1.stderr.is_empty());
+    assert_eq!(o1.stdout, o2.stdout, "JSON output must be deterministic");
+    assert!(!data_dir.exists(), "preflight must never create --data-dir");
+
+    let after = snapshot_tree(&root);
+    assert_eq!(before, after, "preflight must not mutate any fixture files");
+
+    let v = parse_json(&o1.stdout);
+    assert_eq!(v["schema_version"], 1);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["command"], "preflight");
+    assert_eq!(v["counts"]["block"], 0);
+    assert_eq!(v["counts"]["warn"], 0);
+    assert_eq!(v["restore_verified"], false);
+    assert_eq!(find_check(&v, "cni.config")["status"], "pass");
+    assert_eq!(find_check(&v, "cni.plugins")["status"], "pass");
+    assert_eq!(find_check(&v, "backup.control_plane")["status"], "pass");
+    assert_eq!(
+        find_check(&v, "backup.control_plane")["details"]["restore_verified"],
+        false
+    );
+    assert_eq!(
+        find_check(&v, "backup.restore_prerequisites")["status"],
+        "pass"
+    );
+    assert_eq!(
+        find_check(&v, "backup.offline_evidence")["status"],
+        "unverified"
+    );
+    assert_eq!(
+        find_check(&v, "target.host_preflight")["status"],
+        "unverified"
+    );
+    assert!(!v["offline_limits"].as_array().unwrap().is_empty());
+
+    // Text output is also deterministic and contains no prerequisite file canaries.
+    let mut text_args = args.to_vec();
+    text_args.truncate(text_args.len() - 2);
+    let t1 = cli(&text_args);
+    let t2 = cli(&text_args);
+    assert_eq!(t1.code, 0);
+    assert_eq!(t1.stdout, t2.stdout, "text output must be deterministic");
+    for canary in [
+        "TOKEN_FILE_CANARY_9911",
+        "TLS_CANARY_9922",
+        "ENC_CANARY_9933",
+    ] {
+        assert!(!o1.stdout.contains(canary));
+        assert!(!t1.stdout.contains(canary));
+    }
+}
+
+#[test]
+fn missing_inputs_usage_errors_redaction_and_real_binary_exit_codes() {
+    let root = test_dir("preflight-usage");
+    // 1. No source or optional flags: all input checks unverified, exit 0.
+    let o = cli(&["migrate", "preflight", "-o", "json"]);
+    assert_eq!(o.code, 0, "{}", o.stdout);
+    let v = parse_json(&o.stdout);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["verdict"], "unverified");
+    assert_eq!(v["all_inputs_verified"], false);
+    for id in [
+        "snapshot.source",
+        "snapshot.plan",
+        "target.data_dir",
+        "cni.config",
+        "cni.plugins",
+        "pv.adoption_guard",
+        "backup.control_plane",
+        "backup.offline_evidence",
+    ] {
+        assert_eq!(find_check(&v, id)["status"], "unverified", "{id}");
+    }
+
+    // 2. Non-existent source blocks (exit 6), but CNI check still runs.
+    let net_d = root.join("net.d");
+    fs::create_dir_all(&net_d).unwrap();
+    let o = cli(&[
+        "migrate",
+        "preflight",
+        s(&root.join("missing.db")),
+        "--cni-conf-dir",
+        s(&net_d),
+        "-o",
+        "json",
+    ]);
+    assert_eq!(o.code, 6, "{}", o.stdout);
+    let v = parse_json(&o.stdout);
+    assert_eq!(v["ok"], false);
+    assert_eq!(find_check(&v, "snapshot.source")["status"], "block");
+    assert_eq!(find_check(&v, "snapshot.plan")["status"], "unverified");
+    assert_eq!(find_check(&v, "cni.config")["status"], "pass");
+
+    // 3. Corrupt source blocks (exit 6).
+    let junk = root.join("junk.db");
+    fs::write(&junk, b"not a snapshot").unwrap();
+    let o = cli(&["migrate", "preflight", s(&junk), "-o", "json"]);
+    assert_eq!(o.code, 6);
+    assert_eq!(
+        find_check(&parse_json(&o.stdout), "snapshot.source")["status"],
+        "block"
+    );
+
+    // 4. Usage errors return exit 2, single JSON line, empty stderr, redacted secrets.
+    for bad in [
+        &["migrate", "preflight", "--bogus", "-o", "json"][..],
+        &[
+            "migrate",
+            "preflight",
+            "--data-dir",
+            "--force",
+            "-o",
+            "json",
+        ],
+        &["migrate", "preflight", "--format", "bogus", "-o", "json"],
+        &[
+            "migrate",
+            "preflight",
+            "--network-policy",
+            "bogus",
+            "-o",
+            "json",
+        ],
+        &[
+            "migrate",
+            "preflight",
+            "--pv-backup",
+            "no-equals",
+            "-o",
+            "json",
+        ],
+        &["migrate", "preflight", "--pv-backup", "a=", "-o", "json"],
+        &[
+            "migrate",
+            "preflight",
+            "--pv-backup",
+            "a=/x",
+            "--pv-backup",
+            "a=/y",
+            "-o",
+            "json",
+        ],
+        &[
+            "migrate",
+            "preflight",
+            "--probe-registry",
+            "example.com:5000",
+            "-o",
+            "json",
+        ],
+        &[
+            "migrate",
+            "preflight",
+            "--probe-registry",
+            "169.254.169.254:80",
+            "-o",
+            "json",
+        ],
+        &[
+            "migrate",
+            "preflight",
+            "--probe-registry",
+            "https://127.0.0.1:5000",
+            "-o",
+            "json",
+        ],
+        &[
+            "migrate",
+            "preflight",
+            "--probe-registry",
+            "http://u:CANARY_PROBE_PW@127.0.0.1:5000",
+            "-o",
+            "json",
+        ],
+        &[
+            "migrate",
+            "preflight",
+            "--insecure-registry",
+            "http://u:CANARY_INSEC_PW@127.0.0.1:5000",
+            "-o",
+            "json",
+        ],
+        &["migrate", "preflight", "a", "b", "-o", "json"],
+    ] {
+        let o = cli(bad);
+        assert_eq!(o.code, 2, "{bad:?}: {} {}", o.stdout, o.stderr);
+        assert!(o.stderr.is_empty(), "{bad:?}: {}", o.stderr);
+        let v = parse_json(&o.stdout);
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"]["kind"], "usage");
+        assert!(
+            !o.stdout.contains("CANARY_PROBE_PW"),
+            "{bad:?}: {}",
+            o.stdout
+        );
+        assert!(
+            !o.stdout.contains("CANARY_INSEC_PW"),
+            "{bad:?}: {}",
+            o.stdout
+        );
+    }
+
+    // 5. Help texts mention preflight.
+    for h in [
+        &["--help"][..],
+        &["migrate", "--help"],
+        &["migrate", "preflight", "--help"],
+    ] {
+        let o = cli(h);
+        assert_eq!(o.code, 0, "{h:?}");
+        assert!(o.stdout.contains("preflight"), "{h:?}: {}", o.stdout);
+    }
+
+    // 6. Real binary exit codes (0, 2, 6).
+    let bin = env!("CARGO_BIN_EXE_rustkube");
+    assert_eq!(
+        Command::new(bin)
+            .args(["migrate", "preflight"])
+            .gated_output()
+            .unwrap()
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        Command::new(bin)
+            .args(["migrate", "preflight", "--bogus"])
+            .gated_output()
+            .unwrap()
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        Command::new(bin)
+            .args(["migrate", "preflight", s(&root.join("missing.db"))])
+            .gated_output()
+            .unwrap()
+            .status
+            .code(),
+        Some(6)
+    );
+}
+
+#[test]
+fn cni_plugins_and_conflicting_configs() {
+    let root = test_dir("preflight-cni");
+    let net_d = root.join("net.d");
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&net_d).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+
+    // Missing plugins for default CNI -> block.
+    make_exec(&bin_dir.join("ptp"));
+    make_exec(&bin_dir.join("host-local"));
+    let o = cli(&[
+        "migrate",
+        "preflight",
+        "--cni-conf-dir",
+        s(&net_d),
+        "--cni-bin-dir",
+        s(&bin_dir),
+        "-o",
+        "json",
+    ]);
+    assert_eq!(o.code, 6);
+    assert_eq!(
+        find_check(&parse_json(&o.stdout), "cni.plugins")["status"],
+        "block"
+    );
+
+    // Non-executable portmap -> block.
+    fs::write(bin_dir.join("portmap"), b"not exec").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(bin_dir.join("portmap"), fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let o = cli(&[
+        "migrate",
+        "preflight",
+        "--cni-conf-dir",
+        s(&net_d),
+        "--cni-bin-dir",
+        s(&bin_dir),
+        "-o",
+        "json",
+    ]);
+    assert_eq!(o.code, 6);
+    assert_eq!(
+        find_check(&parse_json(&o.stdout), "cni.plugins")["status"],
+        "block"
+    );
+    make_exec(&bin_dir.join("portmap"));
+
+    // Podman + loopback only -> ignored, default CNI used (pass).
+    fs::write(
+        net_d.join("87-podman-bridge.conflist"),
+        r#"{"cniVersion":"1.0.0","name":"podman","plugins":[{"type":"bridge","bridge":"cni-podman0"}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        net_d.join("200-loopback.conf"),
+        r#"{"cniVersion":"1.0.0","name":"lo","type":"loopback"}"#,
+    )
+    .unwrap();
+    let o = cli(&[
+        "migrate",
+        "preflight",
+        "--cni-conf-dir",
+        s(&net_d),
+        "--cni-bin-dir",
+        s(&bin_dir),
+        "-o",
+        "json",
+    ]);
+    assert_eq!(o.code, 0, "{}", o.stdout);
+    let v = parse_json(&o.stdout);
+    assert_eq!(find_check(&v, "cni.config")["status"], "pass");
+    assert_eq!(find_check(&v, "cni.plugins")["status"], "pass");
+
+    // Leftover K3s flannel + missing flannel/bridge plugins -> warn config, block plugins.
+    fs::write(
+        net_d.join("10-flannel.conflist"),
+        r#"{"cniVersion":"1.0.0","name":"cbr0","plugins":[{"type":"flannel"},{"type":"portmap"}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        net_d.join("20-calico.conflist"),
+        r#"{"cniVersion":"1.0.0","name":"k8s-pod-network","plugins":[{"type":"calico"}]}"#,
+    )
+    .unwrap();
+    let o = cli(&[
+        "migrate",
+        "preflight",
+        "--cni-conf-dir",
+        s(&net_d),
+        "--cni-bin-dir",
+        s(&bin_dir),
+        "-o",
+        "json",
+    ]);
+    assert_eq!(o.code, 6);
+    let v = parse_json(&o.stdout);
+    let cfg = find_check(&v, "cni.config");
+    assert_eq!(cfg["status"], "warn");
+    assert_eq!(cfg["details"]["k3s_flannel_detected"], true);
+    assert_eq!(
+        cfg["details"]["shadowed_files"],
+        json!(["20-calico.conflist"])
+    );
+    assert_eq!(find_check(&v, "cni.plugins")["status"], "block");
+
+    // Install flannel + bridge -> plugins pass.
+    make_exec(&bin_dir.join("flannel"));
+    make_exec(&bin_dir.join("bridge"));
+    let o = cli(&[
+        "migrate",
+        "preflight",
+        "--cni-conf-dir",
+        s(&net_d),
+        "--cni-bin-dir",
+        s(&bin_dir),
+        "-o",
+        "json",
+    ]);
+    assert_eq!(o.code, 0, "{}", o.stdout);
+
+    // Loopback sorting BEFORE flannel -> block (kubelet picks loopback!).
+    fs::write(
+        net_d.join("05-loopback.conf"),
+        r#"{"cniVersion":"1.0.0","name":"lo","type":"loopback"}"#,
+    )
+    .unwrap();
+    let o = cli(&[
+        "migrate",
+        "preflight",
+        "--cni-conf-dir",
+        s(&net_d),
+        "--cni-bin-dir",
+        s(&bin_dir),
+        "-o",
+        "json",
+    ]);
+    assert_eq!(o.code, 6);
+    assert_eq!(
+        find_check(&parse_json(&o.stdout), "cni.config")["status"],
+        "block"
+    );
+    fs::remove_file(net_d.join("05-loopback.conf")).unwrap();
+
+    // Corrupt config sorting before valid config -> warn.
+    fs::write(net_d.join("01-corrupt.conf"), b"{not json").unwrap();
+    let o = cli(&[
+        "migrate",
+        "preflight",
+        "--cni-conf-dir",
+        s(&net_d),
+        "--cni-bin-dir",
+        s(&bin_dir),
+        "-o",
+        "json",
+    ]);
+    assert_eq!(o.code, 0);
+    let v = parse_json(&o.stdout);
+    let cfg = find_check(&v, "cni.config");
+    assert_eq!(cfg["status"], "warn");
+    assert!(cfg["details"]["strict_first_file_error"].is_string());
+
+    // Empty dir with --no-default-cni -> block.
+    let empty = root.join("empty-net.d");
+    fs::create_dir_all(&empty).unwrap();
+    let o = cli(&[
+        "migrate",
+        "preflight",
+        "--cni-conf-dir",
+        s(&empty),
+        "--no-default-cni",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(o.code, 6);
+    assert_eq!(
+        find_check(&parse_json(&o.stdout), "cni.config")["status"],
+        "block"
+    );
+}
+
+#[test]
+fn registry_dependencies_no_auto_probe_and_explicit_probe() {
+    let root = test_dir("preflight-registry");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let unused_port = listener.local_addr().unwrap().port();
+
+    let snap = root.join("snap.json");
+    write_bundle(
+        &snap,
+        vec![json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "p1", "namespace": "default", "uid": "uid-p1" },
+            "spec": {
+                "containers": [
+                    { "name": "a", "image": format!("127.0.0.1:{unused_port}/app:v1") },
+                    { "name": "b", "image": "registry.local:5000/svc:v2" }
+                ]
+            }
+        })],
+    );
+    let reg_cfg = root.join("registries.yaml");
+    fs::write(
+        &reg_cfg,
+        "\
+mirrors:
+  docker.io:
+    endpoint:
+      - \"https://user:REG_CANARY_EP_PW@mirror.local:5000?token=REG_CANARY_EP_TOK\"
+configs:
+  \"registry.local:5000\":
+    auth:
+      username: \"alice\"
+      password: \"REG_CANARY_AUTH_PW\"
+      identitytoken: \"REG_CANARY_IDTOK\"
+",
+    )
+    .unwrap();
+
+    // Without --probe-registry: MUST NOT connect to the listener.
+    let o = cli(&[
+        "migrate",
+        "preflight",
+        s(&snap),
+        "--registries-config",
+        s(&reg_cfg),
+        "-o",
+        "json",
+    ]);
+    assert_eq!(o.code, 0, "{}", o.stdout);
+    assert!(
+        listener.accept().is_err(),
+        "preflight must never auto-probe registries from snapshot or registries.yaml"
+    );
+    let v = parse_json(&o.stdout);
+    assert_eq!(find_check(&v, "registry.dependencies")["status"], "warn");
+    assert_eq!(
+        find_check(&v, "registry.availability")["status"],
+        "unverified"
+    );
+    assert_eq!(
+        find_check(&v, "registry.dependencies")["details"]["registries_config"]["configs"]["registry.local:5000"]
+            ["has_auth"],
+        true
+    );
+    for canary in [
+        "REG_CANARY_EP_PW",
+        "REG_CANARY_EP_TOK",
+        "REG_CANARY_AUTH_PW",
+        "REG_CANARY_IDTOK",
+    ] {
+        assert!(!o.stdout.contains(canary), "leaked {canary}: {}", o.stdout);
+    }
+
+    // Explicit --probe-registry returning 200 OK.
+    let (p200, hits200, h200) =
+        spawn_single_http_server(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+    let o = cli(&[
+        "migrate",
+        "preflight",
+        "--probe-registry",
+        &format!("127.0.0.1:{p200}"),
+        "-o",
+        "json",
+    ]);
+    h200.join().unwrap();
+    assert_eq!(hits200.load(Ordering::SeqCst), 1);
+    assert_eq!(o.code, 0, "{}", o.stdout);
+    let v = parse_json(&o.stdout);
+    let avail = find_check(&v, "registry.availability");
+    assert_eq!(avail["status"], "pass");
+    assert_eq!(avail["details"]["explicit_probes"][0]["http_status"], 200);
+
+    // Explicit --probe-registry returning 401 with secret header/body -> reachable, auth_required, no leak.
+    let (p401, hits401, h401) = spawn_single_http_server(
+        b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"x\",token=\"HDR_CANARY\"\r\n\r\nBODY_CANARY",
+    );
+    let o = cli(&[
+        "migrate",
+        "preflight",
+        "--probe-registry",
+        &format!("http://127.0.0.1:{p401}"),
+        "-o",
+        "json",
+    ]);
+    h401.join().unwrap();
+    assert_eq!(hits401.load(Ordering::SeqCst), 1);
+    assert_eq!(o.code, 0);
+    assert!(!o.stdout.contains("HDR_CANARY"));
+    assert!(!o.stdout.contains("BODY_CANARY"));
+    let v = parse_json(&o.stdout);
+    let avail = find_check(&v, "registry.availability");
+    assert_eq!(
+        avail["details"]["explicit_probes"][0]["auth_required"],
+        true
+    );
+
+    // Explicit --probe-registry returning 500 -> block.
+    let (p500, _, h500) = spawn_single_http_server(b"HTTP/1.1 500 Internal Server Error\r\n\r\n");
+    let o = cli(&[
+        "migrate",
+        "preflight",
+        "--probe-registry",
+        &format!("127.0.0.1:{p500}"),
+        "-o",
+        "json",
+    ]);
+    h500.join().unwrap();
+    assert_eq!(o.code, 6);
+    assert_eq!(
+        find_check(&parse_json(&o.stdout), "registry.availability")["status"],
+        "block"
+    );
+}
+
+#[test]
+fn pv_adoption_affinity_paths_and_ownership_handoff_fencing() {
+    let root = test_dir("preflight-pv");
+    let k3s_root = root.join("k3s-storage");
+    fs::create_dir_all(&k3s_root).unwrap();
+    let pv_dir = k3s_root.join("pvc-1_default_data");
+    let snap = root.join("snap.json");
+
+    // 1. Delete reclaim policy -> block.
+    write_bundle(
+        &snap,
+        vec![sample_local_path_pv(
+            "pvc-1",
+            "uid-pv-1",
+            s(&pv_dir),
+            "Delete",
+            Some("node-1"),
+            false,
+        )],
+    );
+    let o = cli(&["migrate", "preflight", s(&snap), "-o", "json"]);
+    assert_eq!(o.code, 6);
+    assert_eq!(
+        find_check(&parse_json(&o.stdout), "pv.adoption_guard")["status"],
+        "block"
+    );
+
+    // 2. Retain, missing node affinity -> block.
+    write_bundle(
+        &snap,
+        vec![sample_local_path_pv(
+            "pvc-1",
+            "uid-pv-1",
+            s(&pv_dir),
+            "Retain",
+            None,
+            false,
+        )],
+    );
+    let o = cli(&["migrate", "preflight", s(&snap), "-o", "json"]);
+    assert_eq!(o.code, 6);
+    assert_eq!(
+        find_check(&parse_json(&o.stdout), "pv.node_affinity")["status"],
+        "block"
+    );
+
+    // 3. Retain, valid affinity, without --adopt-k3s-local-path -> block;
+    //    without --old-writers-stopped -> unverified, NO `kubectl annotate pv` advice.
+    write_bundle(
+        &snap,
+        vec![sample_local_path_pv(
+            "pvc-1",
+            "uid-pv-1",
+            s(&pv_dir),
+            "Retain",
+            Some("node-1"),
+            false,
+        )],
+    );
+    let o = cli(&[
+        "migrate",
+        "preflight",
+        s(&snap),
+        "--k3s-storage-root",
+        s(&k3s_root),
+        "--node-name",
+        "node-1",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(o.code, 6);
+    let v = parse_json(&o.stdout);
+    assert_eq!(find_check(&v, "pv.adoption_opt_in")["status"], "block");
+    assert_eq!(find_check(&v, "pv.paths")["status"], "block");
+    let ho = find_check(&v, "pv.ownership_handoff");
+    assert_eq!(ho["status"], "unverified");
+    assert!(
+        !ho["remediation"]
+            .as_str()
+            .unwrap()
+            .contains("kubectl annotate"),
+        "must NOT advise annotating ownership-handoff before old writers are stopped: {ho}"
+    );
+
+    // 4. Symlink PV directory -> block.
+    #[cfg(unix)]
+    {
+        let decoy = root.join("decoy");
+        fs::create_dir_all(&decoy).unwrap();
+        std::os::unix::fs::symlink(&decoy, &pv_dir).unwrap();
+        let o = cli(&[
+            "migrate",
+            "preflight",
+            s(&snap),
+            "--k3s-storage-root",
+            s(&k3s_root),
+            "--adopt-k3s-local-path",
+            "--node-name",
+            "node-1",
+            "-o",
+            "json",
+        ]);
+        assert_eq!(o.code, 6);
+        assert_eq!(
+            find_check(&parse_json(&o.stdout), "pv.paths")["status"],
+            "block"
+        );
+        fs::remove_file(&pv_dir).unwrap();
+    }
+
+    // 5. Real PV directory + --adopt-k3s-local-path + --old-writers-stopped -> paths pass, handoff advises annotate.
+    fs::create_dir_all(&pv_dir).unwrap();
+    let o = cli(&[
+        "migrate",
+        "preflight",
+        s(&snap),
+        "--k3s-storage-root",
+        s(&k3s_root),
+        "--adopt-k3s-local-path",
+        "--old-writers-stopped",
+        "--node-name",
+        "node-1",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(o.code, 0, "{}", o.stdout);
+    let v = parse_json(&o.stdout);
+    assert_eq!(find_check(&v, "pv.paths")["status"], "pass");
+    assert_eq!(find_check(&v, "pv.adoption_opt_in")["status"], "pass");
+    let ho = find_check(&v, "pv.ownership_handoff");
+    assert_eq!(ho["status"], "warn");
+    assert!(
+        ho["remediation"]
+            .as_str()
+            .unwrap()
+            .contains("kubectl annotate pv pvc-1 local.csi.rustkube.io/ownership-handoff=true")
+    );
+
+    // 6. Already annotated ownership-handoff=true WITHOUT --old-writers-stopped -> block!
+    write_bundle(
+        &snap,
+        vec![sample_local_path_pv(
+            "pvc-1",
+            "uid-pv-1",
+            s(&pv_dir),
+            "Retain",
+            Some("node-1"),
+            true,
+        )],
+    );
+    let o = cli(&[
+        "migrate",
+        "preflight",
+        s(&snap),
+        "--k3s-storage-root",
+        s(&k3s_root),
+        "--adopt-k3s-local-path",
+        "--node-name",
+        "node-1",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(o.code, 6);
+    assert_eq!(
+        find_check(&parse_json(&o.stdout), "pv.ownership_handoff")["status"],
+        "block"
+    );
+
+    // 7. --no-local-csi with local-path PV -> block.
+    let o = cli(&[
+        "migrate",
+        "preflight",
+        s(&snap),
+        "--no-local-csi",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(o.code, 6);
+    assert_eq!(
+        find_check(&parse_json(&o.stdout), "pv.adoption_opt_in")["status"],
+        "block"
+    );
+}
+
+#[test]
+fn host_path_helm_charts_and_duplicate_provisioner() {
+    let root = test_dir("preflight-workloads");
+    let snap = root.join("snap.json");
+    write_bundle(
+        &snap,
+        vec![
+            json!({
+                "apiVersion": "apps/v1",
+                "kind": "DaemonSet",
+                "metadata": { "name": "agent", "namespace": "kube-system", "uid": "uid-ds-1" },
+                "spec": {
+                    "selector": { "matchLabels": { "app": "agent" } },
+                    "template": {
+                        "metadata": { "labels": { "app": "agent" } },
+                        "spec": {
+                            "containers": [{
+                                "name": "c",
+                                "image": "nginx:1.25",
+                                "volumeMounts": [
+                                    { "name": "sock", "mountPath": "/run/c.sock", "readOnly": true },
+                                    { "name": "logs", "mountPath": "/var/log/app", "readOnly": false }
+                                ]
+                            }],
+                            "volumes": [
+                                { "name": "sock", "hostPath": { "path": "/run/k3s/containerd/containerd.sock", "type": "Socket" } },
+                                { "name": "logs", "hostPath": { "path": "/var/log/app", "type": "DirectoryOrCreate" } }
+                            ]
+                        }
+                    }
+                }
+            }),
+            json!({
+                "apiVersion": "apiextensions.k8s.io/v1",
+                "kind": "CustomResourceDefinition",
+                "metadata": {
+                    "name": "helmcharts.helm.cattle.io",
+                    "uid": "f0000000-0000-4000-8000-000000000099",
+                    "generation": 1,
+                    "creationTimestamp": "2026-01-02T03:04:05Z"
+                },
+                "spec": {
+                    "group": "helm.cattle.io",
+                    "scope": "Namespaced",
+                    "names": { "plural": "helmcharts", "singular": "helmchart", "kind": "HelmChart", "listKind": "HelmChartList" },
+                    "conversion": { "strategy": "None" },
+                    "versions": [{
+                        "name": "v1",
+                        "served": true,
+                        "storage": true,
+                        "schema": {
+                            "openAPIV3Schema": {
+                                "type": "object",
+                                "properties": {
+                                    "spec": {
+                                        "type": "object",
+                                        "properties": {
+                                            "chart": { "type": "string" },
+                                            "version": { "type": "string" },
+                                            "repo": { "type": "string" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }]
+                },
+                "status": {
+                    "acceptedNames": { "plural": "helmcharts", "singular": "helmchart", "kind": "HelmChart", "listKind": "HelmChartList" },
+                    "storedVersions": ["v1"]
+                }
+            }),
+            json!({
+                "apiVersion": "helm.cattle.io/v1",
+                "kind": "HelmChart",
+                "metadata": { "name": "traefik", "namespace": "kube-system", "uid": "uid-hc-1" },
+                "spec": {
+                    "chart": "traefik",
+                    "version": "1.0.0",
+                    "repo": "https://u:HELM_CANARY_PW@charts.example.com?k=HELM_CANARY_TOK"
+                }
+            }),
+            json!({
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": { "name": "local-path-provisioner", "namespace": "kube-system", "uid": "uid-lpp" },
+                "spec": {
+                    "replicas": 1,
+                    "selector": { "matchLabels": { "app": "local-path-provisioner" } },
+                    "template": {
+                        "metadata": { "labels": { "app": "local-path-provisioner" } },
+                        "spec": {
+                            "containers": [{ "name": "lpp", "image": "rancher/local-path-provisioner:v0.0.28" }]
+                        }
+                    }
+                }
+            }),
+        ],
+    );
+
+    let o = cli(&["migrate", "preflight", s(&snap), "-o", "json"]);
+    assert_eq!(o.code, 6, "{}", o.stdout);
+    assert!(!o.stdout.contains("HELM_CANARY_PW"));
+    assert!(!o.stdout.contains("HELM_CANARY_TOK"));
+    let v = parse_json(&o.stdout);
+    let hp = find_check(&v, "workloads.host_path");
+    assert_eq!(hp["status"], "warn");
+    assert_eq!(hp["details"]["k3s_managed_path_count"], 1);
+    assert_eq!(hp["details"]["workload_non_local_path_count"], 2);
+    let hc = find_check(&v, "workloads.helm_charts");
+    assert_eq!(hc["status"], "warn");
+    assert_eq!(hc["details"]["helm_chart_count"], 1);
+    assert_eq!(find_check(&v, "storage.provisioners")["status"], "block");
+
+    // With --no-local-csi, duplicate provisioner becomes warn.
+    let o = cli(&[
+        "migrate",
+        "preflight",
+        s(&snap),
+        "--no-local-csi",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(o.code, 0, "{}", o.stdout);
+    assert_eq!(
+        find_check(&parse_json(&o.stdout), "storage.provisioners")["status"],
+        "warn"
+    );
+}
+
+#[test]
+fn legacy_sa_tokens_block_rollback_even_with_reissue_and_redact_values() {
+    let root = test_dir("preflight-sa-tokens");
+    let snap = root.join("snap.json");
+    // base64("SECRET_DATA_CANARY") = "U0VDUkVUX0RBVEFfQ0FOQVJZ"
+    // base64("SA_JWT_CANARY_DATA") = "U0FfSldUX0NBTkFSWV9EQVRB"
+    write_bundle(
+        &snap,
+        vec![
+            json!({
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": { "name": "app-secret", "namespace": "default", "uid": "uid-s-1" },
+                "type": "Opaque",
+                "data": { "password": "U0VDUkVUX0RBVEFfQ0FOQVJZ" }
+            }),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": { "name": "legacy-tok-1", "namespace": "default", "uid": "uid-s-2" },
+                "type": "kubernetes.io/service-account-token",
+                "data": { "token": "U0FfSldUX0NBTkFSWV9EQVRB" }
+            }),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": { "name": "legacy-tok-2", "namespace": "default", "uid": "uid-s-3" },
+                "type": "kubernetes.io/service-account-token",
+                "stringData": { "token": "SA_JWT_CANARY_STR" }
+            }),
+        ],
+    );
+
+    // Without --reissue-legacy-sa-tokens -> block import & rollback.
+    let o1 = cli(&["migrate", "preflight", s(&snap), "-o", "json"]);
+    assert_eq!(o1.code, 6);
+    let v1 = parse_json(&o1.stdout);
+    let c1 = find_check(&v1, "secrets.legacy_sa_tokens");
+    assert_eq!(c1["status"], "block");
+    assert_eq!(c1["details"]["blocks_import"], true);
+    assert_eq!(c1["details"]["blocks_rollback"], true);
+
+    // With --reissue-legacy-sa-tokens -> STILL exit 6 because rollback is blocked!
+    let o2 = cli(&[
+        "migrate",
+        "preflight",
+        s(&snap),
+        "--reissue-legacy-sa-tokens",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(o2.code, 6, "{}", o2.stdout);
+    let v2 = parse_json(&o2.stdout);
+    assert_eq!(
+        find_check(&v2, "secrets.legacy_sa_tokens")["status"],
+        "warn"
+    );
+    let rb = find_check(&v2, "secrets.legacy_sa_tokens_rollback");
+    assert_eq!(rb["status"], "block");
+    assert_eq!(rb["details"]["blocks_import"], false);
+    assert_eq!(rb["details"]["blocks_rollback"], true);
+    assert_eq!(
+        find_check(&v2, "snapshot.secrets_encryption")["status"],
+        "warn"
+    );
+
+    let t2 = cli(&[
+        "migrate",
+        "preflight",
+        s(&snap),
+        "--reissue-legacy-sa-tokens",
+    ]);
+    for out in [
+        &o1.stdout, &o1.stderr, &o2.stdout, &o2.stderr, &t2.stdout, &t2.stderr,
+    ] {
+        for canary in [
+            "SECRET_DATA_CANARY",
+            "U0VDUkVUX0RBVEFfQ0FOQVJZ",
+            "SA_JWT_CANARY_DATA",
+            "U0FfSldUX0NBTkFSWV9EQVRB",
+            "SA_JWT_CANARY_STR",
+        ] {
+            assert!(!out.contains(canary), "leaked secret canary {canary}");
+        }
+    }
+}
+
+#[test]
+fn backup_coverage_pv_data_data_dir_and_network_policy() {
+    let root = test_dir("preflight-backup");
+    let k3s_root = root.join("k3s");
+    let pv_a_dir = k3s_root.join("pv-a_default_a");
+    let pv_b_dir = k3s_root.join("pv-b_default_b");
+    fs::create_dir_all(&pv_a_dir).unwrap();
+    fs::create_dir_all(&pv_b_dir).unwrap();
+
+    let snap = root.join("snap.json");
+    write_bundle(
+        &snap,
+        vec![
+            sample_local_path_pv("pv-a", "uid-a", s(&pv_a_dir), "Retain", Some("n1"), false),
+            sample_local_path_pv("pv-b", "uid-b", s(&pv_b_dir), "Retain", Some("n1"), false),
+            json!({
+                "apiVersion": "networking.k8s.io/v1",
+                "kind": "NetworkPolicy",
+                "metadata": { "name": "deny", "namespace": "default", "uid": "uid-np-1" },
+                "spec": { "podSelector": {} }
+            }),
+        ],
+    );
+
+    // Same file as source -> warn; 0-byte backup -> block; partial PV backup -> block.
+    let empty_file = root.join("empty.snap");
+    fs::write(&empty_file, b"").unwrap();
+    let bk_a = root.join("bk-a.tar");
+    fs::write(&bk_a, b"PV_BACKUP_BYTES").unwrap();
+    let bk_b = root.join("bk-b-dir");
+    fs::create_dir_all(&bk_b).unwrap();
+    fs::write(bk_b.join("data"), b"ok").unwrap();
+
+    let o = cli(&[
+        "migrate",
+        "preflight",
+        s(&snap),
+        "--k3s-storage-root",
+        s(&k3s_root),
+        "--adopt-k3s-local-path",
+        "--node-name",
+        "n1",
+        "--backup-snapshot",
+        s(&snap),
+        "--pv-backup",
+        &format!("pv-a={}", s(&bk_a)),
+        "-o",
+        "json",
+    ]);
+    assert_eq!(o.code, 6);
+    let v = parse_json(&o.stdout);
+    assert_eq!(find_check(&v, "backup.control_plane")["status"], "warn");
+    assert_eq!(find_check(&v, "backup.pv_data")["status"], "block");
+
+    // Overlapping PV backup (inside pv-a dir) -> block.
+    let overlap = pv_a_dir.join("inside.tar");
+    fs::write(&overlap, b"x").unwrap();
+    let o = cli(&[
+        "migrate",
+        "preflight",
+        s(&snap),
+        "--k3s-storage-root",
+        s(&k3s_root),
+        "--adopt-k3s-local-path",
+        "--node-name",
+        "n1",
+        "--pv-backup",
+        &format!("pv-a={}", s(&overlap)),
+        "--pv-backup",
+        &format!("pv-b={}", s(&bk_b)),
+        "-o",
+        "json",
+    ]);
+    assert_eq!(o.code, 6);
+    assert_eq!(
+        find_check(&parse_json(&o.stdout), "backup.pv_data")["status"],
+        "block"
+    );
+
+    // Both PVs covered separately -> pass (restore_verified: false).
+    let o = cli(&[
+        "migrate",
+        "preflight",
+        s(&snap),
+        "--k3s-storage-root",
+        s(&k3s_root),
+        "--adopt-k3s-local-path",
+        "--node-name",
+        "n1",
+        "--pv-backup",
+        &format!("pv-a={}", s(&bk_a)),
+        "--pv-backup",
+        &format!("pv-b={}", s(&bk_b)),
+        "-o",
+        "json",
+    ]);
+    assert_eq!(o.code, 0, "{}", o.stdout);
+    let v = parse_json(&o.stdout);
+    let pvb = find_check(&v, "backup.pv_data");
+    assert_eq!(pvb["status"], "pass");
+    assert_eq!(pvb["details"]["restore_verified"], false);
+
+    // Non-empty data dir + empty backup + empty token file + network-policy=off -> all block.
+    let used_dir = root.join("used-data");
+    fs::create_dir_all(used_dir.join("store")).unwrap();
+    let o = cli(&[
+        "migrate",
+        "preflight",
+        s(&snap),
+        "--data-dir",
+        s(&used_dir),
+        "--backup-snapshot",
+        s(&empty_file),
+        "--k3s-token-file",
+        s(&empty_file),
+        "--network-policy",
+        "off",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(o.code, 6);
+    let v = parse_json(&o.stdout);
+    assert_eq!(find_check(&v, "target.data_dir")["status"], "block");
+    assert_eq!(find_check(&v, "backup.control_plane")["status"], "block");
+    assert_eq!(
+        find_check(&v, "backup.restore_prerequisites")["status"],
+        "block"
+    );
+    assert_eq!(find_check(&v, "snapshot.plan")["status"], "block");
+}

@@ -41,6 +41,7 @@ mod ha_fixture;
 mod ha_save;
 mod ha_seed;
 mod import_snapshot;
+mod migrate_preflight;
 mod native_ctl;
 mod persisted_roundtrip;
 
