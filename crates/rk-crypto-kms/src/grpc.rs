@@ -109,6 +109,10 @@ struct CachedConn {
     since: Instant,
 }
 
+fn cached_is_fresh(age: Duration, stream: u32) -> bool {
+    age < IDLE_TTL && stream < LAST_STREAM
+}
+
 impl std::fmt::Debug for UnixSocketTransport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UnixSocketTransport")
@@ -169,8 +173,7 @@ impl KmsTransport for UnixSocketTransport {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        let mut cached =
-            cached.filter(|c| c.since.elapsed() < IDLE_TTL && c.conn.stream < LAST_STREAM);
+        let mut cached = cached.filter(|c| cached_is_fresh(c.since.elapsed(), c.conn.stream));
         loop {
             let reused = cached.is_some();
             let mut conn = if let Some(mut entry) = cached.take() {
