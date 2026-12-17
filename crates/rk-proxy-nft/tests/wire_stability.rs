@@ -261,18 +261,18 @@ fn build_batch() -> NftBatch {
             )
             .unwrap();
     }
-    let elems: Vec<SetElem> = (0..64)
+    let elems: Vec<SetElem> = (0u8..64)
         .map(|i| SetElem {
-            key: SmallKey::from([10, 0, 0, i as u8, 6, 0, 0, 0, 0x1f, 0x90, 0, 0]),
-            data: SetElemData::Value(vec![10, 1, 0, i as u8, 0x1f, 0x90, 0, 0]),
+            key: SmallKey::from([10, 0, 0, i, 6, 0, 0, 0, 0x1f, 0x90, 0, 0]),
+            data: SetElemData::Value(vec![10, 1, 0, i, 0x1f, 0x90, 0, 0]),
         })
         .collect();
     batch
         .add_set_elems(NFPROTO_INET, "rustkube_proxy", "svc_vmap_v4_0", &elems)
         .unwrap();
-    let verdicts: Vec<SetElem> = (0..16)
+    let verdicts: Vec<SetElem> = (0u8..16)
         .map(|i| SetElem {
-            key: SmallKey::from([10, 0, 0, i as u8, 6, 0, 0, 0, 0x1f, 0x90, 0, 0]),
+            key: SmallKey::from([10, 0, 0, i, 6, 0, 0, 0, 0x1f, 0x90, 0, 0]),
             data: SetElemData::Verdict {
                 code: 0xffff_fffd,
                 chain: Some(format!("svc_chain_{}", i % 8)),
@@ -398,7 +398,7 @@ fn value_elems(n: usize, tag: u8) -> Vec<SetElem> {
 /// plus empty element lists (dropped), a single-chunk list, and plain ops.
 fn chunked_txn() -> NftTransaction {
     let table: Arc<str> = Arc::from("rustkube_proxy");
-    let verdicts: Vec<SetElem> = (0..300)
+    let verdicts: Vec<SetElem> = (0u16..300)
         .map(|i| SetElem {
             key: SmallKey::from([
                 10,

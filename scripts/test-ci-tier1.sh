@@ -38,6 +38,7 @@ case "$*" in
   'run --locked --package xtask -- ci-fast '*) exit 0 ;;
   'run --locked --package xtask -- harness-check '*) exit 0 ;;
   'clippy --locked --workspace '*) exit 0 ;;
+  'clippy --locked -p rustkube-server-single --features console '*) exit 0 ;;
   *) exit 99 ;;
 esac
 FORGE
@@ -99,6 +100,7 @@ grep -q 'workspace doctests (.*crates) passed' "$tmp/summary"
 check_shard 0 CI_TIER1_PART=lint
 grep -q -- 'forge run --locked --package xtask -- ci-fast --ledger conformance/ledger.toml' "$tmp/calls"
 grep -q -- 'forge clippy --locked --workspace ' "$tmp/calls"
+grep -q -- 'forge clippy --locked -p rustkube-server-single --features console ' "$tmp/calls"
 grep -q -- 'forge run --locked --package xtask -- harness-check --part lint' "$tmp/calls"
 
 # A new checkout makes every input look newer than the cache. Restore only

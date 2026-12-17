@@ -23,12 +23,12 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use serde::Deserialize;
 
-pub use crate::perf_lint::parse_hot_crates_from_cargo_toml;
+pub use crate::perf_lint::{PHASE0_SPIKE_ALLOWLIST, parse_hot_crates_from_cargo_toml};
 
 /// Architectural tier of a workspace crate in the RustKube 4-tier DAG.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -95,8 +95,12 @@ pub enum RuleId {
     /// Three-way hot-crate list drift across root `Cargo.toml` (`opt-level = 3`),
     /// [`DESIGNATED_HOT_KERNEL_CRATES`], and root `AGENTS.md` §2.
     HotCrateParityDrift,
-    /// Non-allowlisted workspace crate enabling `unsafe_code` in production `src/`.
+    /// Non-allowlisted workspace crate enabling `unsafe_code` in production `src/` or `build.rs`.
     UnsafeCodeNotAllowlisted,
+    /// Designated hot kernel crate missing `#![deny(clippy::indexing_slicing)]` in crate root.
+    HotCrateMissingIndexingDeny,
+    /// Non-allowlisted shipped crate missing `#![forbid(unsafe_code)]` in crate root.
+    ShippedCrateMissingForbidUnsafe,
 }
 
 impl fmt::Display for RuleId {
@@ -117,6 +121,8 @@ impl fmt::Display for RuleId {
             Self::LintMirrorDrift => "lint-mirror-drift",
             Self::HotCrateParityDrift => "hot-crate-parity-drift",
             Self::UnsafeCodeNotAllowlisted => "unsafe-code-not-allowlisted",
+            Self::HotCrateMissingIndexingDeny => "hot-crate-missing-indexing-deny",
+            Self::ShippedCrateMissingForbidUnsafe => "shipped-crate-missing-forbid-unsafe",
         };
         f.write_str(s)
     }
@@ -346,51 +352,66 @@ pub const DESIGNATED_HOT_KERNEL_CRATES: &[&str] = &[
     "rk-store-api",
 ];
 
-/// Workspace crates explicitly allowlisted to use `#[allow(unsafe_code)]` /
-/// `#![allow(unsafe_code)]` in production `src/` (FFI / Linux syscalls).
+/// Exact `(crate, crate-relative file, justification)` allowlist for
+/// `#[allow(unsafe_code)]` / `#![allow(unsafe_code)]` in production `src/` or `build.rs`.
 ///
 /// Every other workspace crate inherits `unsafe_code = "deny"` from
-/// `[workspace.lints.rust]` and may only allow `unsafe_code` inside `tests/`
-/// (e.g., `CountingAlloc` `unsafe impl GlobalAlloc`) or `#[cfg(test)]`.
-pub const UNSAFE_CODE_SRC_ALLOWLIST: &[(&str, &str)] = &[
+/// `[workspace.lints.rust]` and non-allowlisted shipped crates must also declare
+/// `#![forbid(unsafe_code)]` in every crate root (`src/lib.rs`, `src/main.rs`, `src/bin/*.rs`).
+pub const UNSAFE_CODE_SRC_ALLOWLIST: &[(&str, &str, &str)] = &[
     (
         "rk-csi-local",
-        "Linux btrfs ioctl syscalls (src/btrfs_ioctl.rs)",
+        "src/btrfs_ioctl.rs",
+        "Linux btrfs ioctl syscalls",
     ),
     (
         "rk-dns-wire",
-        "Linux recvmmsg/sendmmsg socket batching (src/mmsg.rs)",
+        "src/mmsg.rs",
+        "Linux recvmmsg/sendmmsg socket batching",
     ),
     (
         "rk-kubelet-streaming",
-        "Linux PTY/termios syscalls (src/sys.rs)",
+        "src/sys.rs",
+        "Linux PTY/termios syscalls",
     ),
     (
         "rk-lb",
-        "Linux raw socket / ARP / NDP syscalls (src/sys.rs)",
+        "src/sys.rs",
+        "Linux raw socket / ARP / NDP syscalls",
     ),
-    ("rk-mount", "Linux openat2 / mount syscalls (src/mkdir.rs)"),
-    ("rk-proxy-ebpf", "Linux bpf(2) syscalls (src/sys.rs)"),
+    ("rk-mount", "src/mkdir.rs", "Linux openat2 / mount syscalls"),
+    ("rk-proxy-ebpf", "src/sys.rs", "Linux bpf(2) syscalls"),
     (
         "rk-runtime-spike",
-        "Linux container-runtime spike syscalls (src/sys.rs)",
+        "src/sys.rs",
+        "Linux container-runtime spike syscalls",
     ),
     (
         "rustkube-rt",
-        "Linux container/namespace syscalls (src/sys.rs)",
+        "src/sys.rs",
+        "Linux container/namespace syscalls",
     ),
     (
         "rustkube-server-single",
-        "glibc malloc_trim FFI (src/heap_trim.rs)",
+        "src/heap_trim.rs",
+        "glibc malloc_trim FFI",
     ),
 ];
 
-/// Returns `true` if `name` is allowlisted for `allow(unsafe_code)` in `src/`.
+/// Returns `true` if `name` has any exact-file entry in [`UNSAFE_CODE_SRC_ALLOWLIST`].
 #[must_use]
 pub fn is_unsafe_code_src_allowlisted(name: &str) -> bool {
     UNSAFE_CODE_SRC_ALLOWLIST
         .iter()
-        .any(|&(krate, _reason)| krate == name)
+        .any(|&(krate, _file, _reason)| krate == name)
+}
+
+/// Returns `true` if `(name, rel_path)` is explicitly allowlisted for `allow(unsafe_code)`.
+#[must_use]
+pub fn is_unsafe_code_file_allowlisted(name: &str, rel_path: &str) -> bool {
+    UNSAFE_CODE_SRC_ALLOWLIST
+        .iter()
+        .any(|&(krate, file, _reason)| krate == name && file == rel_path)
 }
 
 /// Heavy/cold dependencies forbidden in normal dependencies of hot `opt-level = 3`
@@ -544,12 +565,12 @@ pub fn is_allowed_store_edge(root: &str, dep: &str) -> bool {
 
 /// Returns `true` if `name` is a shipped/core crate subject to ADR-020
 /// dependency hygiene (excludes `xtask*` build tooling, `rk-dst*` test tooling,
-/// and Phase-0 measurement/spike crates ending in `-spike`).
+/// and explicitly allowlisted Phase-0 spike crates in [`PHASE0_SPIKE_ALLOWLIST`]).
 pub fn is_shipped_crate(name: &str, tier: CrateTier) -> bool {
     if tier == CrateTier::TestTooling {
         return false;
     }
-    if name == "xtask" || name.starts_with("xtask-") || name.ends_with("-spike") {
+    if name == "xtask" || name.starts_with("xtask-") || crate::perf_lint::is_phase0_spike(name) {
         return false;
     }
     true
@@ -914,33 +935,12 @@ fn check_member_lints_and_unsafe(
     let Some(crate_dir) = Path::new(path).parent() else {
         return Ok(());
     };
-    let src_dir = crate_dir.join("src");
-    if !src_dir.is_dir() {
-        return Ok(());
-    }
-    let unsafe_hits = find_src_unsafe_allows(&src_dir)?;
-    if !unsafe_hits.is_empty() && !is_unsafe_code_src_allowlisted(&pkg.name) {
-        report.violations.push(Violation {
-            rule: RuleId::UnsafeCodeNotAllowlisted,
-            crate_name: pkg.name.clone(),
-            message: format!(
-                "production `src/` enables `unsafe_code` at {} without being listed in `dep_lint::UNSAFE_CODE_SRC_ALLOWLIST`",
-                unsafe_hits.join(", ")
-            ),
-            path: Vec::new(),
-        });
-    } else if unsafe_hits.is_empty() && is_unsafe_code_src_allowlisted(&pkg.name) {
-        report.violations.push(Violation {
-            rule: RuleId::UnsafeCodeNotAllowlisted,
-            crate_name: pkg.name.clone(),
-            message: format!(
-                "crate `{}` is in `dep_lint::UNSAFE_CODE_SRC_ALLOWLIST` but no longer allows `unsafe_code` in `src/`; remove the stale allowlist entry",
-                pkg.name
-            ),
-            path: Vec::new(),
-        });
-    }
-    Ok(())
+    crate::dep_lint_attrs::check_crate_unsafe_and_root_attrs(
+        pkg,
+        crate_dir,
+        !ws_lints.is_empty(),
+        &mut report.violations,
+    )
 }
 
 /// Extracts the backticked crate names on the `Hot \`opt-level = 3\` kernels (...)`
@@ -966,38 +966,6 @@ pub fn parse_agents_md_hot_crates(agents_md: &str) -> Option<BTreeSet<String>> {
         rest = &tail[end + 1..];
     }
     Some(out)
-}
-
-fn find_src_unsafe_allows(src_dir: &Path) -> Result<Vec<String>, String> {
-    let mut files = Vec::new();
-    collect_rs_files_recursive(src_dir, &mut files)?;
-    files.sort();
-    let mut hits = Vec::new();
-    for file in files {
-        let raw = fs::read_to_string(&file)
-            .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
-        for line_no in find_unsafe_allow_lines_in_source(&raw) {
-            let rel = file.strip_prefix(src_dir).unwrap_or(&file);
-            hits.push(format!("src/{}:{line_no}", rel.display()));
-        }
-    }
-    Ok(hits)
-}
-
-fn collect_rs_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let entries = fs::read_dir(dir)
-        .map_err(|err| format!("failed to read directory `{}`: {err}", dir.display()))?;
-    for entry in entries {
-        let entry =
-            entry.map_err(|err| format!("failed to read entry in `{}`: {err}", dir.display()))?;
-        let path = entry.path();
-        if path.is_dir() {
-            collect_rs_files_recursive(&path, out)?;
-        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-            out.push(path);
-        }
-    }
-    Ok(())
 }
 
 /// Returns 1-based line numbers of `#[allow(unsafe_code)]` / `#![allow(unsafe_code)]`
@@ -1080,22 +1048,8 @@ pub fn inherits_workspace_lints(cargo_toml: &str) -> bool {
 /// (ratchet: a NEW missing lint still fails, and an entry whose lint is now present
 /// fails as stale, so this list can only shrink).
 ///
-/// - `rustkube-rt`: about 177 `let _ =` and 23 `map_err(|_| ..)` sites predate these
-///   workspace lints; enabling them is a dedicated cleanup, not a perf change.
-/// - `rk-runtime-spike`: throwaway spike; `disallowed_methods` was never mirrored.
-pub const LINT_MIRROR_EXEMPT: &[(&str, &[&str])] = &[
-    (
-        "rustkube-rt",
-        &[
-            "clippy.cast_lossless",
-            "clippy.checked_conversions",
-            "clippy.let_underscore_future",
-            "clippy.let_underscore_must_use",
-            "clippy.map_err_ignore",
-        ],
-    ),
-    ("rk-runtime-spike", &["clippy.disallowed_methods"]),
-];
+/// Currently empty: every workspace member inherits `[lints] workspace = true`.
+pub const LINT_MIRROR_EXEMPT: &[(&str, &[&str])] = &[];
 
 /// The [`LINT_MIRROR_EXEMPT`] entries for `crate_name` (empty when none).
 #[must_use]
@@ -1314,12 +1268,12 @@ fn check_hot_crate_boundaries(
         }
     }
 
-    // Rule B: Every hot `opt-level = 3` (or designated hot) Tier-0/1 kernel
-    // crate MUST NOT transitively depend in normal deps on heavy/cold deps.
-    let is_hot_tier01 = matches!(root_tier, CrateTier::Tier0 | CrateTier::Tier1)
-        && (is_designated_hot_kernel_crate(root_name)
-            || hot_crates.is_some_and(|set| set.contains(root_name)));
-    if !is_hot_tier01 {
+    // Rule B: Every hot `opt-level = 3` (or designated hot) kernel crate —
+    // regardless of architectural tier (e.g. Tier-2 `rk-scheduler-core`) —
+    // MUST NOT transitively depend in normal deps on heavy/cold deps.
+    let is_hot_kernel = is_designated_hot_kernel_crate(root_name)
+        || hot_crates.is_some_and(|set| set.contains(root_name));
+    if !is_hot_kernel {
         return;
     }
 
@@ -1703,10 +1657,8 @@ mod tests {
         let stale = lint_mirror_drift(&ws, &exact, &["clippy.todo"]);
         assert_eq!(stale.len(), 1);
         assert!(stale[0].contains("stale `LINT_MIRROR_EXEMPT` entry"));
-        assert_eq!(
-            lint_mirror_exemptions("rk-runtime-spike"),
-            ["clippy.disallowed_methods"]
-        );
+        assert!(lint_mirror_exemptions("rustkube-rt").is_empty());
+        assert!(lint_mirror_exemptions("rk-runtime-spike").is_empty());
         assert!(lint_mirror_exemptions("rk-wal").is_empty());
     }
 

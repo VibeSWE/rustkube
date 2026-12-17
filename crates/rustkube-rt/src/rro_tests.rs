@@ -253,7 +253,7 @@ fn legacy_journal_fixtures_decode_to_recursive_read_only_and_new_flag_survives_c
         std::process::id(),
         N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     let (mut j, _) = Journal::open(&dir, JournalLimits::default()).expect("open journal");
     let spec = base_spec(
         "c-j",
@@ -284,7 +284,7 @@ fn legacy_journal_fixtures_decode_to_recursive_read_only_and_new_flag_survives_c
         .get(&ContainerId::new("c-j").unwrap())
         .expect("compacted container");
     assert_eq!(c2.spec.mounts, spec.mounts);
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }
 
 #[test]

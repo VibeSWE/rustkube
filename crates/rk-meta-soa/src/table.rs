@@ -1231,7 +1231,7 @@ mod tests {
     fn seeded_table() -> (SymbolTable, HotMetaTable) {
         let mut syms = SymbolTable::new();
         let mut t = HotMetaTable::new();
-        for i in 0..16 {
+        for i in 0u64..16 {
             let name = format!("pod-{i}");
             let app = if i % 2 == 0 { "web" } else { "db" };
             t.upsert(
@@ -1241,7 +1241,7 @@ mod tests {
                     namespace: "default",
                     name: &name,
                     labels: &[("app", app), ("env", "prod")],
-                    mod_rev: i as u64,
+                    mod_rev: i,
                     ..Default::default()
                 },
             );
@@ -1333,7 +1333,7 @@ mod tests {
         let mut syms = SymbolTable::new();
         let mut t = HotMetaTable::new();
         // Create and delete >1024 unique label pairs to cross compaction threshold.
-        for i in 0..600 {
+        for i in 0u64..600 {
             let k1 = format!("k{i}");
             let v1 = format!("v{i}");
             let k2 = format!("m{i}");
@@ -1346,7 +1346,7 @@ mod tests {
                     namespace: "default",
                     name: &name,
                     labels: &[(&k1, &v1), (&k2, &v2)],
-                    mod_rev: i as u64,
+                    mod_rev: i,
                     ..Default::default()
                 },
             );

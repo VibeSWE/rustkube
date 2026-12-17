@@ -10,6 +10,7 @@
 //! Isolated outside the core RustKube daemon so ADR-020's `tonic`/`prost` ban on
 //! core crates remains intact (`cargo xtask dep-lint`).
 
+#![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 pub mod backend;

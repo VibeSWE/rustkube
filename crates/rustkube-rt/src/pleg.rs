@@ -136,7 +136,7 @@ impl CgroupWatcher {
         if let Some(wds) = self.by_id.remove(id) {
             for wd in wds.into_iter().flatten() {
                 self.by_wd.remove(&wd);
-                let _ = inotify::remove_watch(&self.fd, wd);
+                let _ignored = inotify::remove_watch(&self.fd, wd);
             }
         }
     }
@@ -325,7 +325,7 @@ mod tests {
     #[test]
     fn single_fd_maps_watches() {
         let d = std::env::temp_dir().join(format!("rk-pleg-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
+        drop(std::fs::remove_dir_all(&d));
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("memory.events.local"), "oom_kill 0\n").unwrap();
         std::fs::write(d.join("cgroup.events"), "populated 1\n").unwrap();
@@ -344,7 +344,7 @@ mod tests {
             "{hits:?}"
         );
         assert!(!w.is_watched(&id("c1")));
-        let _ = std::fs::remove_dir_all(&d);
+        drop(std::fs::remove_dir_all(&d));
     }
 
     /// `IN_IGNORED` (the kernel dropped a watch: leaf removed) clears both maps, so a
@@ -352,7 +352,7 @@ mod tests {
     #[test]
     fn in_ignored_forgets_the_watch() {
         let d = std::env::temp_dir().join(format!("rk-pleg-ign-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
+        drop(std::fs::remove_dir_all(&d));
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("memory.events.local"), "oom_kill 0\n").unwrap();
         std::fs::write(d.join("cgroup.events"), "populated 1\n").unwrap();
@@ -366,6 +366,6 @@ mod tests {
         std::fs::remove_file(d.join("cgroup.events")).unwrap();
         w.drain(&mut hits);
         assert!(!w.is_watched(&id("c2")) && w.by_wd.is_empty());
-        let _ = std::fs::remove_dir_all(&d);
+        drop(std::fs::remove_dir_all(&d));
     }
 }

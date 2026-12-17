@@ -613,6 +613,7 @@ impl PodInput {
                         let req = RequirementInput {
                             key: key.clone(),
                             operator: op.clone(),
+                            // PERF-ALLOW(hot-loop-alloc): cold PodInput construction merges matchLabelKeys into owned RequirementInput
                             values: vec![v.clone()],
                         };
                         if !sel.match_expressions.contains(&req) {

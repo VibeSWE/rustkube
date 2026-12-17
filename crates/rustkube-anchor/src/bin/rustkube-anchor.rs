@@ -2,6 +2,8 @@
 //! [--max-slots N] [--client-sndbuf BYTES] -- RT_ARGV...`; see
 //! [`rustkube_anchor::cli`].
 
+#![forbid(unsafe_code)]
+
 use std::process::ExitCode;
 
 fn main() -> ExitCode {

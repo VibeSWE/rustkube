@@ -507,7 +507,7 @@ fn plan_watch_subscription(
     if start_revision == 0 {
         return Ok((Revision(head), head.saturating_add(1)));
     }
-    let sr = start_revision as u64;
+    let sr = start_revision.cast_unsigned();
     if sr < floor {
         Err(floor)
     } else if sr <= ETCD_INITIAL_REVISION {
@@ -1120,7 +1120,7 @@ fn convert_watch_event<S: KvStore>(
                 kv: Some(KeyValue {
                     key: prev.key.clone(),
                     create_revision: 0,
-                    mod_revision: del_rev.get() as i64,
+                    mod_revision: del_rev.get().cast_signed(),
                     version: 0,
                     value: bytes::Bytes::new(),
                     lease: 0,
@@ -1351,7 +1351,7 @@ async fn send_compacted<S: KvStore>(
         watch_id,
         created: false,
         canceled: true,
-        compact_revision: compact_rev as i64,
+        compact_revision: compact_rev.cast_signed(),
         cancel_reason: error::MSG_COMPACTED.to_owned(),
         fragment: false,
         events: Vec::new(),
@@ -1469,7 +1469,8 @@ mod tests {
             .unwrap()
             .header
             .unwrap()
-            .revision as u64;
+            .revision
+            .cast_unsigned();
         let r2 = backend
             .put(PutRequest {
                 key: b"/k".to_vec(),
@@ -1481,7 +1482,8 @@ mod tests {
             .unwrap()
             .header
             .unwrap()
-            .revision as u64;
+            .revision
+            .cast_unsigned();
         let r3 = backend
             .put(PutRequest {
                 key: b"/other".to_vec(),
@@ -1492,12 +1494,13 @@ mod tests {
             .unwrap()
             .header
             .unwrap()
-            .revision as u64;
+            .revision
+            .cast_unsigned();
 
         // Compact to r3 BEFORE draining the watcher cursor!
         backend
             .compact(CompactionRequest {
-                revision: r3 as i64,
+                revision: r3.cast_signed(),
                 physical: true,
             })
             .await
@@ -1531,9 +1534,15 @@ mod tests {
 
         let resp = rx.try_recv().unwrap().0.unwrap();
         assert_eq!(resp.events.len(), 2);
-        assert_eq!(resp.events[0].kv.as_ref().unwrap().mod_revision, r1 as i64);
+        assert_eq!(
+            resp.events[0].kv.as_ref().unwrap().mod_revision,
+            r1.cast_signed()
+        );
         assert_eq!(resp.events[0].kv.as_ref().unwrap().lease, 77);
-        assert_eq!(resp.events[1].kv.as_ref().unwrap().mod_revision, r2 as i64);
+        assert_eq!(
+            resp.events[1].kv.as_ref().unwrap().mod_revision,
+            r2.cast_signed()
+        );
         assert_eq!(resp.events[1].kv.as_ref().unwrap().lease, 0);
         assert_eq!(resp.events[1].prev_kv.as_ref().unwrap().lease, 77);
 
@@ -1599,7 +1608,8 @@ mod tests {
             .unwrap()
             .header
             .unwrap()
-            .revision as u64;
+            .revision
+            .cast_unsigned();
 
         // Consume the 1st event of the 65-put revision, leaving 64 queued.
         let first = cursor.try_next().unwrap().unwrap();
@@ -1612,7 +1622,8 @@ mod tests {
             .unwrap()
             .header
             .unwrap()
-            .revision as u64;
+            .revision
+            .cast_unsigned();
 
         let (tx, mut rx) = mpsc::channel(16);
         let (_progress_tx, progress_rx) = mpsc::channel(4);
@@ -1680,7 +1691,8 @@ mod tests {
             .unwrap()
             .header
             .unwrap()
-            .revision as u64;
+            .revision
+            .cast_unsigned();
         let first = cursor.try_next().unwrap().unwrap();
         assert_eq!(first.rev().get(), txn_rev);
 
@@ -1690,7 +1702,8 @@ mod tests {
             .unwrap()
             .header
             .unwrap()
-            .revision as u64;
+            .revision
+            .cast_unsigned();
 
         let (tx, mut rx) = mpsc::channel(16);
         let (_cancel_tx, mut cancel_rx) = oneshot::channel();
@@ -1754,14 +1767,16 @@ mod tests {
             .unwrap()
             .header
             .unwrap()
-            .revision as u64;
+            .revision
+            .cast_unsigned();
         let r2 = backend
             .txn(make_65_put_txn("/m/"))
             .await
             .unwrap()
             .header
             .unwrap()
-            .revision as u64;
+            .revision
+            .cast_unsigned();
 
         // Consume r1 and the 1st event of r2 (leaving 64 of 66 slots used), then
         // overflow with a 3-put write (64 + 3 > 66).
@@ -1824,7 +1839,8 @@ mod tests {
             .unwrap()
             .header
             .unwrap()
-            .revision as u64;
+            .revision
+            .cast_unsigned();
 
         let (tx, mut rx) = mpsc::channel(16);
         let sink = OutboundSink::new(tx);
@@ -1876,7 +1892,8 @@ mod tests {
             .unwrap()
             .header
             .unwrap()
-            .revision as u64;
+            .revision
+            .cast_unsigned();
         assert_eq!(r1, r + 1);
 
         let (flushed_tx, flushed_rx) = oneshot::channel();
@@ -1906,7 +1923,7 @@ mod tests {
         let mut seen = Vec::new();
         while seen.len() < 3 {
             let resp = rx.recv().await.unwrap().0.unwrap();
-            let rev = resp.header.as_ref().unwrap().revision as u64;
+            let rev = resp.header.as_ref().unwrap().revision.cast_unsigned();
             seen.push((resp.watch_id, rev, resp.events.len()));
         }
         assert_eq!(
@@ -2086,7 +2103,8 @@ mod tests {
             .unwrap()
             .header
             .unwrap()
-            .revision as u64;
+            .revision
+            .cast_unsigned();
         let first = rx.recv().await.unwrap().0.unwrap();
         assert_eq!((first.watch_id, first.events.len()), (1, 1));
         assert_eq!(backend.read_barrier_revision().await, r - 1);
@@ -2098,7 +2116,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
             while let Ok((resp, _)) = rx.try_recv() {
                 let resp = resp.unwrap();
-                seen.push((resp.watch_id, resp.header.unwrap().revision as u64));
+                seen.push((resp.watch_id, resp.header.unwrap().revision.cast_unsigned()));
             }
             assert!(
                 seen.is_empty(),
@@ -2110,7 +2128,7 @@ mod tests {
         assert!(keep);
         while seen.len() < 2 {
             let resp = rx.recv().await.unwrap().0.unwrap();
-            seen.push((resp.watch_id, resp.header.unwrap().revision as u64));
+            seen.push((resp.watch_id, resp.header.unwrap().revision.cast_unsigned()));
         }
         assert_eq!(seen, vec![(2, r), (-1, r)]);
         for (_, w) in watchers {
@@ -2280,7 +2298,8 @@ mod tests {
             .unwrap()
             .header
             .unwrap()
-            .revision as u64;
+            .revision
+            .cast_unsigned();
         let (tx, mut rx) = mpsc::channel(64);
         let sink = OutboundSink::new(tx);
         let mut watchers = BTreeMap::new();
@@ -2319,7 +2338,7 @@ mod tests {
         let mut seen = Vec::new();
         while let Some((item, _permit)) = rx.recv().await {
             seen.push(
-                item.map(|r| (r.watch_id, r.header.unwrap().revision as u64))
+                item.map(|r| (r.watch_id, r.header.unwrap().revision.cast_unsigned()))
                     .map_err(|st| st.code()),
             );
         }

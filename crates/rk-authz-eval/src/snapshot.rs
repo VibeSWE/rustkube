@@ -1298,6 +1298,7 @@ impl RbacSnapshot {
             }
             match &b.target {
                 Ok(set) => out.rules.extend(self.set_rules(*set)),
+                // PERF-ALLOW(hot-loop-alloc): cold SelfSubjectRulesReview error aggregation path
                 Err(e) => out.errors.push(String::from(&**e)),
             }
         }
@@ -1383,6 +1384,7 @@ impl RbacSnapshot {
                         };
                     }
                 }
+                // PERF-ALLOW(hot-loop-alloc): cold explain() error aggregation path
                 Err(e) => errors.push(String::from(&**e)),
             }
         }

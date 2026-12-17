@@ -429,6 +429,10 @@ pub(crate) fn zstd_decompress_bounded(
 /// [`zstd::bulk::Compressor`] context so each response avoids allocating and
 /// initializing a fresh `ZSTD_CCtx`.
 #[must_use]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "pre-existing one-shot zstd helper pending Domain 2 streaming/reusable CCtx replacement"
+)]
 pub fn zstd_compress(data: &[u8]) -> Vec<u8> {
     ZSTD_COMPRESSOR.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut() {
@@ -1148,6 +1152,7 @@ mod tests {
         let mut out = Vec::new();
         std::io::Read::read_to_end(&mut d, &mut out).unwrap();
         assert_eq!(out, a.body().as_ref());
+        #[allow(clippy::disallowed_methods, reason = "test fixture")]
         let zout = zstd::bulk::decompress(a.zstd_compressed(), 64).unwrap();
         assert_eq!(zout, a.body().as_ref());
 
@@ -1160,10 +1165,9 @@ mod tests {
         assert_eq!(ca.body().as_ref(), big.as_slice());
         assert_eq!(ca.body_bytes().as_ref(), big.as_slice());
         assert_eq!(gunzip(&ca.gzipped_bytes(), big.len()), big);
-        assert_eq!(
-            zstd::bulk::decompress(&ca.zstd_bytes(), big.len() + 64).unwrap(),
-            big
-        );
+        #[allow(clippy::disallowed_methods, reason = "test fixture")]
+        let zout_big = zstd::bulk::decompress(&ca.zstd_bytes(), big.len() + 64).unwrap();
+        assert_eq!(zout_big, big);
     }
 
     #[test]
@@ -1260,10 +1264,9 @@ mod tests {
             .1
             .clone();
         assert!(zetag.ends_with("-zstd\""), "{zetag}");
-        assert_eq!(
-            zstd::bulk::decompress(zresp.body_bytes(), 4096).unwrap(),
-            art.body().as_ref()
-        );
+        #[allow(clippy::disallowed_methods, reason = "test fixture")]
+        let zdecoded = zstd::bulk::decompress(zresp.body_bytes(), 4096).unwrap();
+        assert_eq!(zdecoded, art.body().as_ref());
         // Matching `-zstd` ETag returns 304; identity ETag does NOT match zstd representation.
         assert_eq!(
             serve(

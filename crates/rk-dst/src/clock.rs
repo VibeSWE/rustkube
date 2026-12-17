@@ -29,7 +29,11 @@ impl SimClock {
         SimClock {
             state: Arc::new(ClockState {
                 mono_ns: AtomicU64::new(mono_start_ns),
-                wall_offset_ns: AtomicI64::new(wall_start_ns as i64 - mono_start_ns as i64),
+                wall_offset_ns: AtomicI64::new(
+                    wall_start_ns
+                        .cast_signed()
+                        .wrapping_sub(mono_start_ns.cast_signed()),
+                ),
                 drift_ppm: AtomicI64::new(0),
             }),
         }
@@ -69,8 +73,8 @@ impl Clock for SimClock {
     }
 
     fn now_wall_ns(&self) -> u64 {
-        let mono = self.state.mono_ns.load(Ordering::SeqCst) as i64;
-        (mono + self.state.wall_offset_ns.load(Ordering::SeqCst)).max(0) as u64
+        let mono = self.state.mono_ns.load(Ordering::SeqCst).cast_signed();
+        u64::try_from(mono + self.state.wall_offset_ns.load(Ordering::SeqCst)).unwrap_or(0)
     }
 }
 

@@ -279,7 +279,7 @@ fn zero_alloc_hot_path_sparse_init_and_scrapes_gate() {
             counter.inc();
             counter.inc_by(2);
             sharded.inc(i as usize);
-            gauge.set(i as i64);
+            gauge.set(i64::try_from(i).unwrap());
             {
                 let _g = gauge.track_inflight();
             }

@@ -831,10 +831,13 @@ fn r3a_p1_5_approval_and_status_stamp_missing_last_update_time() {
     let api = api();
     let (csr, _) = new_csr(&api, "stamp-times");
 
-    let before_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64
+    let before_unix = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .unwrap()
         - 2;
 
     // 1. PUT /approval with omitted lastUpdateTime & lastTransitionTime.
@@ -846,10 +849,13 @@ fn r3a_p1_5_approval_and_status_stamp_missing_last_update_time() {
     );
     assert_eq!(code, 200, "{approved_resp}");
 
-    let after_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64
+    let after_unix = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .unwrap()
         + 2;
 
     // Verify both the PUT response and a fresh GET carry stamped non-zero times.

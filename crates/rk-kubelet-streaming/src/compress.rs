@@ -144,6 +144,10 @@ pub(crate) fn negotiate(headers: &http::HeaderMap) -> Negotiation {
 }
 
 /// Compress `raw` in one shot using `encoding`.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "pre-existing one-shot zstd compression pending reusable CCtx migration"
+)]
 pub(crate) fn compress_bytes(raw: &[u8], encoding: ContentEncoding) -> io::Result<Vec<u8>> {
     match encoding {
         ContentEncoding::Zstd => zstd::bulk::compress(raw, ZSTD_LEVEL),
