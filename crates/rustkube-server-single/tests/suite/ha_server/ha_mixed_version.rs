@@ -1,19 +1,21 @@
 //! Mixed-version HA rolling upgrade across an RBAC migration bump:
 //!
 //! 1. An upgraded follower joins a 3-voter Raft quorum whose leader is still on
-//!    an older binary (does not apply `v20-resourcequota-controller`).
+//!    an older binary (does not apply `v20-resourcequota-controller` /
+//!    `v21-pvc-protection-unused-status`).
 //! 2. While waiting, the follower stays healthy in Raft (`/livez` `200`,
 //!    `/raft/status` `role=follower`, `poisoned=false`, `applied` caught up) and
 //!    deliberately holds `/readyz` at `503`, reporting `[+]raft-ha ok` plus
 //!    `[-]startup failed: waiting for leader (node <id>) to apply pending RBAC
-//!    migrations: v20-resourcequota-controller` on `/readyz?verbose`, and emits
-//!    one rate-limited `WARN` (`component=ha-bringup event=rbac_migrations_waiting`).
+//!    migrations: v20-resourcequota-controller,
+//!    v21-pvc-protection-unused-status` on `/readyz?verbose`, and emits one
+//!    rate-limited `WARN` (`component=ha-bringup event=rbac_migrations_waiting`).
 //! 3. Once leadership transfers to the upgraded voter, it applies the pending
-//!    migration and flips `/readyz?verbose` to `200` (`readyz check passed`).
+//!    migrations and flips `/readyz?verbose` to `200` (`readyz check passed`).
 
 use rk_store_api::{KvStore as _, TxnRequest};
 use rustkube_server_single::authz::{
-    KEY_RBAC_MIGRATION_MARKER, MIGRATION_V19_VAP_STATUS, MIGRATION_V20_RESOURCEQUOTA_CONTROLLER,
+    KEY_RBAC_MIGRATION_MARKER, MIGRATION_V19_VAP_STATUS, MIGRATION_V21_PVC_UNUSED_STATUS,
     read_rbac_migration_marker,
 };
 use rustkube_server_single::log::{LogLevel, cursor as log_cursor, entries_since};
@@ -145,7 +147,7 @@ async fn ha_mixed_version_follower_reports_pending_rbac_migrations_until_leader_
     let addr3 = node3.local_addr();
 
     let expected_reason = format!(
-        "[-]startup failed: waiting for leader (node {old_leader}) to apply pending RBAC migrations: v20-resourcequota-controller"
+        "[-]startup failed: waiting for leader (node {old_leader}) to apply pending RBAC migrations: v20-resourcequota-controller, v21-pvc-protection-unused-status"
     );
     let diag_deadline = Instant::now() + Duration::from_secs(15);
     let readyz_body = loop {
@@ -220,7 +222,8 @@ async fn ha_mixed_version_follower_reports_pending_rbac_migrations_until_leader_
     };
     assert!(
         warn.detail.contains(&format!("leader={old_leader}"))
-            && warn.detail.contains("v20-resourcequota-controller"),
+            && warn.detail.contains("v20-resourcequota-controller")
+            && warn.detail.contains("v21-pvc-protection-unused-status"),
         "warn detail missing leader/migration: {warn:?}"
     );
     assert!(!node3.is_ready());
@@ -265,7 +268,7 @@ async fn ha_mixed_version_follower_reports_pending_rbac_migrations_until_leader_
     let applied_marker = read_rbac_migration_marker(node3.store()).await.unwrap();
     assert_eq!(
         applied_marker.as_deref(),
-        Some(MIGRATION_V20_RESOURCEQUOTA_CONTROLLER)
+        Some(MIGRATION_V21_PVC_UNUSED_STATUS)
     );
     assert!(
         entries_since(mark).iter().any(|e| {

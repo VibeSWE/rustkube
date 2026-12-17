@@ -315,7 +315,7 @@ fn cases() -> Vec<Case> {
     const V8: &[u8] = b"v8-workload-controllers";
     const V9: &[u8] = b"v9-volume-controllers";
     const V10: &[u8] = b"v10-device-taint-eviction";
-    const LATEST: &[u8] = b"v20-resourcequota-controller";
+    const LATEST: &[u8] = b"v21-pvc-protection-unused-status";
     const FUTURE: &[u8] = b"v99-written-by-a-newer-server";
     let r1 = fixture_rules("controller-manager-role.127db85.json");
     let v4 = fixture_rules("controller-manager-role.381ebd1.json");
@@ -1327,6 +1327,81 @@ async fn v9_volume_controllers_binding_revocation_stops_binding_until_restored()
         RoleState::Rules(volume_controllers_cluster_role().rules.unwrap())
     );
     handle.shutdown().await.unwrap();
+}
+
+/// V21: an existing store at the v20 marker with the old storage-protection
+/// role gains `update` on `persistentvolumeclaims/status` rule-wise, keeping
+/// an operator-added rule; the restart after the upgrade boot is a no-op.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v20_store_gains_pvc_status_update_on_storage_protection_role() {
+    const V20: &[u8] = b"v20-resourcequota-controller";
+    let dir = TempDir::new().unwrap();
+    let durable = || {
+        let mut cfg = ServerConfig::for_tests(dir.path());
+        cfg.storage = StorageMode::Durable;
+        cfg
+    };
+    let template = storage_protection_cluster_role();
+    let current = template.rules.clone().unwrap();
+    let status_rule = current
+        .iter()
+        .find(|r| {
+            r.resources
+                .iter()
+                .any(|res| res == "persistentvolumeclaims/status")
+        })
+        .cloned()
+        .expect("current default carries the status rule");
+    let mut old: Vec<PolicyRule> = current
+        .iter()
+        .filter(|r| {
+            !r.resources
+                .iter()
+                .any(|res| res == "persistentvolumeclaims/status")
+        })
+        .cloned()
+        .collect();
+    assert_eq!(old.len(), current.len() - 1);
+    old.push(rule(&["get"], &["example.com"], &["widgets"]));
+    let mut expected = old.clone();
+    expected.push(status_rule);
+
+    let h = SingleNodeServer::start(durable()).await.unwrap();
+    {
+        let remote = RemoteClient::from_kubeconfig_file(h.kubeconfig_path()).unwrap();
+        let mut role = template.clone();
+        role.rules = Some(old.clone());
+        Box::pin(set_object(
+            &remote,
+            ROLE_STORAGE_PROTECTION,
+            Some(CrObj(role)),
+        ))
+        .await;
+        h.store()
+            .txn(TxnRequest::put(KEY_RBAC_MIGRATION_MARKER, V20.to_vec()))
+            .await
+            .unwrap();
+    }
+    h.shutdown().await.unwrap();
+
+    for boot in ["upgrade boot", "restart after it"] {
+        let cur = SingleNodeServer::start(durable()).await.unwrap();
+        let remote = RemoteClient::from_kubeconfig_file(cur.kubeconfig_path()).unwrap();
+        assert_eq!(
+            role_state(&remote, ROLE_STORAGE_PROTECTION).await,
+            RoleState::Rules(expected.clone()),
+            "storage-protection role ({boot})"
+        );
+        assert_eq!(
+            bootstrap_and_migration_markers(cur.store()).await,
+            (
+                Some(MARKER_V3_COMPLETE.to_vec()),
+                Some(latest_marker().to_vec())
+            ),
+            "markers ({boot})"
+        );
+        cur.shutdown().await.unwrap();
+    }
 }
 
 /// ROLLBACK-RBAC-RESIDUE: every RBAC object a fresh server writes is on the

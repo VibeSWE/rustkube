@@ -2668,7 +2668,7 @@ async fn csi_local_expands_a_grown_claim_in_the_server() {
     create(r, &claim("c-grow", "imm-grow")).await;
     create(r, &claim("c-fixed", "imm-fixed")).await;
     let c = bound(r, "c-grow").await;
-    let fixed = bound(r, "c-fixed").await;
+    let _ = bound(r, "c-fixed").await;
     let pv_name = c.0.spec.volume_name.clone();
     eventually("claim status capacity 16Mi", move || async move {
         get::<PvcObj>(r, "c-grow").await.filter(|c| {
@@ -2688,6 +2688,14 @@ async fn csi_local_expands_a_grown_claim_in_the_server() {
         )]));
         claim
     };
+    // Wait for the PVC protection controller's `Unused` condition write so the
+    // admin update starts from the latest `resourceVersion`.
+    let fixed = eventually("c-fixed Unused condition", move || async move {
+        get::<PvcObj>(r, "c-fixed")
+            .await
+            .filter(|c| c.0.status.conditions.iter().any(|x| x.type_ == "Unused"))
+    })
+    .await;
     let refused = remote
         .update_typed(
             &admin(),
@@ -2727,8 +2735,21 @@ async fn csi_local_expands_a_grown_claim_in_the_server() {
             .and_then(rk_api_meta::Quantity::as_bytes_i64),
         Some(32 << 20)
     );
+    // No resize state is left behind; the only condition is the PVC
+    // protection controller's `Unused=True` for this unreferenced claim.
+    assert_eq!(
+        done.0.status.conditions.len(),
+        1,
+        "{:?}",
+        done.0.status.conditions
+    );
     assert!(
-        done.0.status.conditions.is_empty(),
+        done.0.status.conditions.iter().all(|c| {
+            c.type_ == "Unused"
+                && c.status == "True"
+                && c.reason == "NoPodsUsingPVC"
+                && c.message == "No pods are currently referencing this PVC"
+        }),
         "{:?}",
         done.0.status.conditions
     );
