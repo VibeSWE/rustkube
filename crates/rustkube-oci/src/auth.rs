@@ -30,6 +30,15 @@ const TOKEN_EXPIRY_SAFETY_MARGIN_SECS: u64 = 15;
 /// Maximum cached tokens kept in memory (bounds RSS under many scopes).
 const MAX_CACHED_TOKENS: usize = 256;
 
+/// Zeroizes a heap `String`'s backing bytes before freeing them (compiler
+/// fence + opaque barrier prevent dead-store elimination under `forbid(unsafe_code)`).
+fn zeroize_string(s: &mut String) {
+    let mut bytes = core::mem::take(s).into_bytes();
+    bytes.fill(0);
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    core::hint::black_box(&bytes);
+}
+
 /// Registry credentials resolved from `.dockerconfigjson` / `.dockercfg` or explicit config.
 #[derive(Clone, Eq, PartialEq)]
 pub struct RegistryCredentials {
@@ -39,6 +48,15 @@ pub struct RegistryCredentials {
     pub password: String,
     /// Optional OAuth identity/refresh token (`identitytoken`).
     pub identity_token: Option<String>,
+}
+
+impl Drop for RegistryCredentials {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.password);
+        if let Some(tok) = self.identity_token.as_mut() {
+            zeroize_string(tok);
+        }
+    }
 }
 
 impl core::fmt::Debug for RegistryCredentials {
@@ -812,7 +830,7 @@ fn parse_auth_param_value(input: &str, i: &mut usize) -> Result<String> {
 }
 
 /// JSON payload returned by a Docker/OCI Bearer token server.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct TokenResponse {
     /// Preferred token field (`token`).
     #[serde(default)]
@@ -826,14 +844,39 @@ pub struct TokenResponse {
     pub expires_in: Option<u64>,
 }
 
+impl core::fmt::Debug for TokenResponse {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TokenResponse")
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("expires_in", &self.expires_in)
+            .finish()
+    }
+}
+
+impl Drop for TokenResponse {
+    fn drop(&mut self) {
+        if let Some(t) = self.token.as_mut() {
+            zeroize_string(t);
+        }
+        if let Some(t) = self.access_token.as_mut() {
+            zeroize_string(t);
+        }
+    }
+}
+
 impl TokenResponse {
     /// Extracts the bearer token string and effective TTL duration (clamped to
     /// [`MAX_TOKEN_TTL`]).
-    pub fn into_token_and_ttl(self) -> Result<(String, Duration)> {
+    pub fn into_token_and_ttl(mut self) -> Result<(String, Duration)> {
         let token = self
             .token
+            .take()
             .filter(|t| !t.is_empty())
-            .or_else(|| self.access_token.filter(|t| !t.is_empty()))
+            .or_else(|| self.access_token.take().filter(|t| !t.is_empty()))
             .ok_or_else(|| {
                 Error::invalid_auth("token server JSON missing non-empty `token` or `access_token`")
             })?;
@@ -869,6 +912,12 @@ impl TokenCacheKey {
 struct CachedToken {
     token: String,
     expires_at: Instant,
+}
+
+impl Drop for CachedToken {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.token);
+    }
 }
 
 /// Thread-safe, bounded `(registry, cred_fingerprint, BearerChallenge)`-scoped
@@ -995,5 +1044,23 @@ fn percent_encode_query_value(value: &str, out: &mut String) {
             out.push(char::from(HEX[usize::from(b >> 4)]));
             out.push(char::from(HEX[usize::from(b & 0x0f)]));
         }
+    }
+}
+
+#[cfg(test)]
+mod debug_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn token_response_debug_redacts_tokens() {
+        let resp = TokenResponse {
+            token: Some("tok-secret-123".to_owned()),
+            access_token: Some("access-secret-456".to_owned()),
+            expires_in: Some(300),
+        };
+        let dbg = format!("{resp:?}");
+        assert!(!dbg.contains("tok-secret-123"), "{dbg}");
+        assert!(!dbg.contains("access-secret-456"), "{dbg}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
     }
 }

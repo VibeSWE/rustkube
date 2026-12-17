@@ -7183,17 +7183,21 @@ fn spawn_confined_pid_target_payload(
     let status_raw = std::os::fd::AsRawFd::as_raw_fd(&st);
     // `init` stays in the host PID namespace under the target's procfs: the
     // single-thread check reads the trusted task handle, never `/proc/self`.
-    let mut child = sys::spawn_forked_at(&mut cmd, proc_task, move || {
-        sys::close_raw_fd_in_child(status_raw);
-        if tty {
-            // Raw syscalls only (async-signal-safe, zero allocation).
-            rustix::process::setsid()
-                .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))?;
-            rustix::process::ioctl_tiocsctty(rustix::stdio::stdin())
-                .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))?;
-        }
-        check_nondumpable(ChildStage::BeforeExec).map_err(|e| io::Error::from_raw_os_error(e.errno))
-    })?;
+    // SAFETY: single-threaded (checked via `proc_task`), raw syscalls only, `status_raw` unused in child.
+    #[allow(unsafe_code)]
+    let mut child = unsafe {
+        sys::spawn_forked_at(&mut cmd, proc_task, move || {
+            sys::close_raw_fd_in_child(status_raw);
+            if tty {
+                rustix::process::setsid()
+                    .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))?;
+                rustix::process::ioctl_tiocsctty(rustix::stdio::stdin())
+                    .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))?;
+            }
+            check_nondumpable(ChildStage::BeforeExec)
+                .map_err(|e| io::Error::from_raw_os_error(e.errno))
+        })
+    }?;
     let pid = Pid::from_child(&child);
     let raw_pid = pid.as_raw_nonzero().get();
     let pidfd = match rustix::process::pidfd_open(pid, PidfdFlags::empty()) {
@@ -7969,7 +7973,9 @@ fn exec_session(
         identity,
         report: report_w,
     };
-    let spawned = crate::sys::spawn_forked(&mut cmd, move || child_plan.hook());
+    // SAFETY: single-threaded launcher; `ExecChild::hook` is async-signal-safe, zero-alloc.
+    #[allow(unsafe_code)]
+    let spawned = unsafe { crate::sys::spawn_forked(&mut cmd, move || child_plan.hook()) };
     drop(cmd); // closes the child's stdio ends, the report write end and the mnt-ns fd
     let mut child = spawned.map_err(|e| exec_spawn_error(&report_r, e))?;
     drop(report_r);
@@ -8753,16 +8759,19 @@ fn spawn_reaper_in_userns(user: OwnedFd, control: OwnedFd) -> io::Result<Reaper>
         .stdin(Stdio::from(control))
         .stdout(Stdio::from(report_theirs))
         .stderr(Stdio::null());
-    let mut stage = sys::spawn_forked(&mut cmd, move || {
-        // Raw syscalls only (async-signal-safe, zero allocation).
-        let os = |e: rustix::io::Errno| io::Error::from_raw_os_error(e.raw_os_error());
-        rustix::thread::move_into_link_name_space(user.as_fd(), Some(LinkNameSpaceType::User))
-            .map_err(os)?;
-        rustix::thread::set_thread_groups(&[]).map_err(os)?;
-        rustix::thread::set_thread_gid(rustix::process::Gid::ROOT).map_err(os)?;
-        rustix::thread::set_thread_uid(rustix::process::Uid::ROOT).map_err(os)?;
-        sys::unshare_namespaces(UnshareFlags::NEWNS | UnshareFlags::NEWPID)
-    })?;
+    // SAFETY: single-threaded launcher; hook uses raw async-signal-safe syscalls only.
+    #[allow(unsafe_code)]
+    let mut stage = unsafe {
+        sys::spawn_forked(&mut cmd, move || {
+            let os = |e: rustix::io::Errno| io::Error::from_raw_os_error(e.raw_os_error());
+            rustix::thread::move_into_link_name_space(user.as_fd(), Some(LinkNameSpaceType::User))
+                .map_err(os)?;
+            rustix::thread::set_thread_groups(&[]).map_err(os)?;
+            rustix::thread::set_thread_gid(rustix::process::Gid::ROOT).map_err(os)?;
+            rustix::thread::set_thread_uid(rustix::process::Uid::ROOT).map_err(os)?;
+            sys::unshare_namespaces(UnshareFlags::NEWNS | UnshareFlags::NEWPID)
+        })
+    }?;
     drop(cmd);
     if !wait_readable(Some(report.as_fd()), INIT_STATUS_TIMEOUT_SECS * 1000) {
         return Err(kill_child(

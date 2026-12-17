@@ -3150,7 +3150,7 @@ mod tests {
 
         // A third-party driver installs itself on the node: its CSI socket
         // plus a `node-driver-registrar` socket in plugins_registry.
-        let ext_dir = tmp.path().join("plugins").join(EXT);
+        let ext_dir = kubelet.join("plugins").join(EXT);
         std::fs::create_dir_all(&ext_dir).expect("plugin dir");
         let endpoint = ext_dir.join("csi.sock");
         let driver = MockCsiDriver::new(real_targets(EXT));
@@ -3266,7 +3266,7 @@ mod tests {
         let kubelet = data.join("kubelet");
         let mirror = rk_csi_node::mock::MountMirror::new();
         let (host, csi) = node_csi_host_mirrored(&data, &kubelet, "node-a", &mirror);
-        let ext_dir = tmp.path().join("plugins").join(EXT);
+        let ext_dir = kubelet.join("plugins").join(EXT);
         std::fs::create_dir_all(&ext_dir).expect("plugin dir");
         let endpoint = ext_dir.join("csi.sock");
         let driver = MockCsiDriver::new(real_targets(EXT));
@@ -3470,7 +3470,7 @@ mod tests {
         let (host, csi) = node_csi_host_mirrored(&data, &kubelet, "node-a", &mirror);
         let reg_dir = plugins_registry_dir(&kubelet);
 
-        let ext_dir = tmp.path().join("plugins").join(EXT);
+        let ext_dir = kubelet.join("plugins").join(EXT);
         std::fs::create_dir_all(&ext_dir).expect("plugin dir");
         let endpoint = ext_dir.join("csi.sock");
         let driver = MockCsiDriver::new(real_targets(EXT));
@@ -3592,7 +3592,7 @@ mod tests {
         let kubelet = data.join("kubelet");
         let mirror = rk_csi_node::mock::MountMirror::new();
         let (host, csi) = node_csi_host_mirrored(&data, &kubelet, "node-a", &mirror);
-        let ext_dir = tmp.path().join("plugins").join(EXT);
+        let ext_dir = kubelet.join("plugins").join(EXT);
         std::fs::create_dir_all(&ext_dir).expect("plugin dir");
         let endpoint = ext_dir.join("csi.sock");
         // Stock capabilities: STAGE_UNSTAGE_VOLUME + GET_VOLUME_STATS +

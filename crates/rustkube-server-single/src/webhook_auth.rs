@@ -4,24 +4,30 @@
 //! `AuthenticationConfiguration` YAML/JSON file loader.
 
 use std::collections::HashMap;
+use std::io::Read as _;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http_body_util::{BodyExt as _, Full};
+use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
+use ring::rand::SecureRandom as _;
 use rk_authn::AuthenticationConfiguration;
 use rk_authz::{Attributes, Authorizer, AuthorizerResult, Decision, Target};
 use rk_client_api::{GROUP_SYSTEM_AUTHENTICATED, Identity};
 use tokio::net::TcpStream;
+use zeroize::Zeroizing;
 
 use crate::audit_policy::parse_yaml_or_json;
 use crate::error::{ServerError, err_config};
 
 /// Maximum config file size (256 KiB).
 const MAX_AUTH_CONFIG_BYTES: usize = 256 * 1024;
+/// Maximum webhook HTTP response body size (1 MiB).
+const MAX_WEBHOOK_RESPONSE_BYTES: usize = 1024 * 1024;
 /// Maximum cached decisions per webhook authorizer/authenticator.
 const MAX_WEBHOOK_CACHE_ENTRIES: usize = 4096;
 /// Default webhook request timeout.
@@ -52,40 +58,134 @@ pub enum AuthorizerType {
     Webhook,
 }
 
+/// Reads a bounded regular config file (`fstat` + `Read::take`), failing closed
+/// before allocating unbounded memory on oversized or special files.
+fn read_bounded_config_file(path: &Path, label: &str) -> Result<String, ServerError> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| err_config(format!("read {label} {}: {e}", path.display())))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| err_config(format!("stat {label} {}: {e}", path.display())))?;
+    let max_u64 = u64::try_from(MAX_AUTH_CONFIG_BYTES).unwrap_or(u64::MAX);
+    if !meta.is_file() {
+        return Err(err_config(format!(
+            "{label} {} is not a regular file",
+            path.display()
+        )));
+    }
+    if meta.len() > max_u64 {
+        return Err(err_config(format!(
+            "{label} {} exceeds {MAX_AUTH_CONFIG_BYTES} bytes",
+            path.display()
+        )));
+    }
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(max_u64.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| err_config(format!("read {label} {}: {e}", path.display())))?;
+    if buf.len() > MAX_AUTH_CONFIG_BYTES {
+        return Err(err_config(format!(
+            "{label} {} exceeds {MAX_AUTH_CONFIG_BYTES} bytes",
+            path.display()
+        )));
+    }
+    String::from_utf8(buf).map_err(|e| {
+        err_config(format!(
+            "{label} {} is not valid UTF-8: {e}",
+            path.display()
+        ))
+    })
+}
+
 /// Connection details for an external authn/authz webhook (parsed from kubeconfig).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone)]
 pub struct WebhookEndpoint {
-    /// Target HTTP or HTTPS URL (e.g. `http://127.0.0.1:8080/authorize`).
+    /// Target HTTP or HTTPS URL (e.g. `https://127.0.0.1:8443/authorize`).
     pub server: String,
-    /// Optional static bearer token from kubeconfig `users[].user.token`.
-    pub bearer_token: Option<String>,
+    /// Optional static bearer token from kubeconfig `users[].user.token` (zeroized on drop).
+    pub bearer_token: Option<Zeroizing<String>>,
     /// Optional CA PEM from kubeconfig `certificate-authority-data` or file.
     pub ca_pem: Option<String>,
     /// Whether TLS certificate verification is skipped (`insecure-skip-tls-verify`).
     pub insecure_skip_tls_verify: bool,
+    /// Pre-built TLS connector cached for HTTPS endpoints (avoids per-request PEM decode).
+    tls_connector: Option<tokio_rustls::TlsConnector>,
 }
 
+impl core::fmt::Debug for WebhookEndpoint {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WebhookEndpoint")
+            .field("server", &self.server)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("ca_pem_present", &self.ca_pem.is_some())
+            .field("insecure_skip_tls_verify", &self.insecure_skip_tls_verify)
+            .field("tls_connector_cached", &self.tls_connector.is_some())
+            .finish()
+    }
+}
+
+impl PartialEq for WebhookEndpoint {
+    fn eq(&self, other: &Self) -> bool {
+        self.server == other.server
+            && self.bearer_token == other.bearer_token
+            && self.ca_pem == other.ca_pem
+            && self.insecure_skip_tls_verify == other.insecure_skip_tls_verify
+    }
+}
+
+impl Eq for WebhookEndpoint {}
+
 impl WebhookEndpoint {
+    /// Constructs a [`WebhookEndpoint`] and pre-builds its cached `TlsConnector`
+    /// for non-`http://` endpoints.
+    ///
+    /// # Errors
+    /// [`ServerError`] if `ca_pem` or TLS configuration is invalid.
+    pub fn new(
+        server: String,
+        bearer_token: Option<String>,
+        ca_pem: Option<String>,
+        insecure_skip_tls_verify: bool,
+    ) -> Result<Self, ServerError> {
+        let mut ep = Self {
+            server,
+            bearer_token: bearer_token.map(Zeroizing::new),
+            ca_pem,
+            insecure_skip_tls_verify,
+            tls_connector: None,
+        };
+        if !ep.server.starts_with("http://") {
+            let cfg = build_webhook_tls_config(&ep).map_err(err_config)?;
+            ep.tls_connector = Some(tokio_rustls::TlsConnector::from(Arc::new(cfg)));
+        }
+        Ok(ep)
+    }
+
+    /// Returns the cached `TlsConnector`, or builds one on demand if absent.
+    fn tls_connector(&self) -> Result<tokio_rustls::TlsConnector, String> {
+        if let Some(conn) = &self.tls_connector {
+            return Ok(conn.clone());
+        }
+        let cfg = build_webhook_tls_config(self)?;
+        Ok(tokio_rustls::TlsConnector::from(Arc::new(cfg)))
+    }
+
     /// Parses a Kubernetes webhook kubeconfig file (YAML or JSON).
     ///
     /// # Errors
     /// [`ServerError`] on missing server URL or malformed kubeconfig.
     pub fn from_kubeconfig_file(path: &Path) -> Result<Self, ServerError> {
-        let raw = std::fs::read_to_string(path)
-            .map_err(|e| err_config(format!("read webhook kubeconfig {}: {e}", path.display())))?;
-        if raw.len() > MAX_AUTH_CONFIG_BYTES {
-            return Err(err_config(format!(
-                "webhook kubeconfig {} exceeds {MAX_AUTH_CONFIG_BYTES} bytes",
-                path.display()
-            )));
-        }
+        let raw = read_bounded_config_file(path, "webhook kubeconfig")?;
         Self::parse_kubeconfig(&raw)
     }
 
     /// Parses a Kubernetes webhook kubeconfig string (YAML or JSON).
     ///
     /// # Errors
-    /// [`ServerError`] on missing `clusters[0].cluster.server`.
+    /// [`ServerError`] on missing `clusters[0].cluster.server` or invalid CA PEM.
     pub fn parse_kubeconfig(raw: &str) -> Result<Self, ServerError> {
         let val = parse_yaml_or_json(raw)?;
         let cluster = val
@@ -117,12 +217,7 @@ impl WebhookEndpoint {
             .and_then(|u| u.get("token"))
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
-        Ok(Self {
-            server,
-            bearer_token,
-            ca_pem,
-            insecure_skip_tls_verify,
-        })
+        Self::new(server, bearer_token, ca_pem, insecure_skip_tls_verify)
     }
 }
 
@@ -169,18 +264,7 @@ impl AuthorizationConfiguration {
     /// # Errors
     /// [`ServerError`] on read or validation failure.
     pub fn from_file(path: &Path) -> Result<Self, ServerError> {
-        let raw = std::fs::read_to_string(path).map_err(|e| {
-            err_config(format!(
-                "read --authorization-config {}: {e}",
-                path.display()
-            ))
-        })?;
-        if raw.len() > MAX_AUTH_CONFIG_BYTES {
-            return Err(err_config(format!(
-                "--authorization-config {} exceeds {MAX_AUTH_CONFIG_BYTES} bytes",
-                path.display()
-            )));
-        }
+        let raw = read_bounded_config_file(path, "--authorization-config")?;
         Self::parse_str(&raw)
     }
 
@@ -276,9 +360,18 @@ fn parse_authorizer_entry(val: &serde_json::Value) -> Result<AuthorizerConfigEnt
                 .and_then(serde_json::Value::as_array)
             {
                 for c in conds {
-                    if let Some(expr) = c.get("expression").and_then(serde_json::Value::as_str) {
-                        match_conditions.push(expr.to_owned());
-                    }
+                    let expr = c
+                        .get("expression")
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(|| {
+                            err_config(
+                                "Webhook authorizer matchConditions[] entry missing `expression`",
+                            )
+                        })?;
+                    let _ = parse_webhook_match_condition(expr).map_err(|e| {
+                        err_config(format!("unsupported webhook matchCondition {expr:?}: {e}"))
+                    })?;
+                    match_conditions.push(expr.to_owned());
                 }
             }
             Ok(AuthorizerConfigEntry {
@@ -309,18 +402,7 @@ fn parse_authorizer_entry(val: &serde_json::Value) -> Result<AuthorizerConfigEnt
 pub fn load_authentication_config_file(
     path: &Path,
 ) -> Result<AuthenticationConfiguration, ServerError> {
-    let raw = std::fs::read_to_string(path).map_err(|e| {
-        err_config(format!(
-            "read --authentication-config {}: {e}",
-            path.display()
-        ))
-    })?;
-    if raw.len() > MAX_AUTH_CONFIG_BYTES {
-        return Err(err_config(format!(
-            "--authentication-config {} exceeds {MAX_AUTH_CONFIG_BYTES} bytes",
-            path.display()
-        )));
-    }
+    let raw = read_bounded_config_file(path, "--authentication-config")?;
     let val = parse_yaml_or_json(&raw)?;
     let json = serde_json::to_string(&val)
         .map_err(|e| err_config(format!("convert AuthenticationConfiguration: {e}")))?;
@@ -339,6 +421,28 @@ struct CachedDecision {
     expires_at: Instant,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+enum SarCacheTarget {
+    Resource {
+        group: String,
+        resource: String,
+        subresource: String,
+        name: String,
+    },
+    NonResource {
+        path: String,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct SarCacheKey {
+    user: String,
+    groups: Vec<String>,
+    verb: String,
+    namespace: String,
+    target: SarCacheTarget,
+}
+
 /// External `authorization.k8s.io/v1` `SubjectAccessReview` webhook authorizer
 /// with bounded TTL caching, `failurePolicy`, and `matchConditions`.
 #[derive(Debug)]
@@ -350,7 +454,7 @@ pub struct WebhookAuthorizer {
     authorized_ttl: Duration,
     unauthorized_ttl: Duration,
     match_conditions: Vec<String>,
-    cache: Mutex<HashMap<String, CachedDecision>>,
+    cache: Mutex<HashMap<SarCacheKey, CachedDecision>>,
 }
 
 impl WebhookAuthorizer {
@@ -377,8 +481,14 @@ impl WebhookAuthorizer {
     /// Loads a [`WebhookAuthorizer`] from a [`WebhookAuthorizerConfig`].
     ///
     /// # Errors
-    /// [`ServerError`] if the referenced kubeconfig cannot be read or parsed.
+    /// [`ServerError`] if the referenced kubeconfig cannot be read/parsed or
+    /// any `matchConditions` expression is unsupported.
     pub fn from_config(cfg: &WebhookAuthorizerConfig) -> Result<Self, ServerError> {
+        for expr in &cfg.match_conditions {
+            let _ = parse_webhook_match_condition(expr).map_err(|e| {
+                err_config(format!("unsupported webhook matchCondition {expr:?}: {e}"))
+            })?;
+        }
         let endpoint = WebhookEndpoint::from_kubeconfig_file(&cfg.kubeconfig_file)?;
         Ok(Self {
             name: cfg.name.clone(),
@@ -413,12 +523,23 @@ impl WebhookAuthorizer {
 
     /// Evaluates authorization asynchronously against the remote webhook.
     pub async fn authorize_async(&self, attrs: &Attributes<'_>) -> AuthorizerResult {
-        if !self.matches_conditions(attrs) {
-            return AuthorizerResult {
-                decision: Decision::NoOpinion,
-                reason: String::new(),
-                error: String::new(),
-            };
+        match self.matches_conditions(attrs) {
+            Ok(false) => {
+                return AuthorizerResult {
+                    decision: Decision::NoOpinion,
+                    reason: String::new(),
+                    error: String::new(),
+                };
+            }
+            Ok(true) => {}
+            Err(err) => {
+                let (decision, reason) = self.on_error(&err);
+                return AuthorizerResult {
+                    decision,
+                    reason,
+                    error: String::new(),
+                };
+            }
         }
         let cache_key = sar_cache_key(attrs);
         let now = Instant::now();
@@ -435,27 +556,32 @@ impl WebhookAuthorizer {
             }
         }
         let body = build_sar_payload(attrs);
-        let outcome = match post_webhook_json(&self.endpoint, &body, self.timeout).await {
-            Ok(resp) => parse_sar_response(&resp),
-            Err(err) => self.on_error(&err),
+        let (outcome, cacheable) = match post_webhook_json(&self.endpoint, &body, self.timeout)
+            .await
+            .and_then(|resp| parse_sar_response(&resp))
+        {
+            Ok(ok) => (ok, true),
+            Err(err) => (self.on_error(&err), false),
         };
-        let ttl = match outcome.0 {
-            Decision::Allow => self.authorized_ttl,
-            Decision::Deny | Decision::NoOpinion => self.unauthorized_ttl,
-        };
-        if !ttl.is_zero() {
-            let mut guard = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-            if guard.len() >= MAX_WEBHOOK_CACHE_ENTRIES {
-                guard.clear();
+        if cacheable {
+            let ttl = match outcome.0 {
+                Decision::Allow => self.authorized_ttl,
+                Decision::Deny | Decision::NoOpinion => self.unauthorized_ttl,
+            };
+            if !ttl.is_zero() {
+                let mut guard = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+                if guard.len() >= MAX_WEBHOOK_CACHE_ENTRIES {
+                    guard.clear();
+                }
+                guard.insert(
+                    cache_key,
+                    CachedDecision {
+                        decision: outcome.0,
+                        reason: outcome.1.clone(),
+                        expires_at: Instant::now() + ttl,
+                    },
+                );
             }
-            guard.insert(
-                cache_key,
-                CachedDecision {
-                    decision: outcome.0,
-                    reason: outcome.1.clone(),
-                    expires_at: Instant::now() + ttl,
-                },
-            );
         }
         AuthorizerResult {
             decision: outcome.0,
@@ -477,10 +603,15 @@ impl WebhookAuthorizer {
         }
     }
 
-    fn matches_conditions(&self, attrs: &Attributes<'_>) -> bool {
-        self.match_conditions
-            .iter()
-            .all(|expr| eval_webhook_match_condition(expr, attrs))
+    fn matches_conditions(&self, attrs: &Attributes<'_>) -> Result<bool, String> {
+        for expr in &self.match_conditions {
+            let parsed = parse_webhook_match_condition(expr)
+                .map_err(|e| format!("unsupported matchCondition {expr:?}: {e}"))?;
+            if !eval_parsed_match_condition(parsed, attrs) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -515,24 +646,68 @@ struct CachedTokenAuth {
 
 /// External `authentication.k8s.io/v1` `TokenReview` webhook authenticator
 /// (`--authentication-token-webhook-config-file`).
-#[derive(Debug)]
 pub struct WebhookTokenAuthenticator {
     endpoint: WebhookEndpoint,
     timeout: Duration,
     cache_ttl: Duration,
-    cache: Mutex<HashMap<String, CachedTokenAuth>>,
+    salt: [u8; 32],
+    cache: Mutex<HashMap<[u8; 32], CachedTokenAuth>>,
+}
+
+impl core::fmt::Debug for WebhookTokenAuthenticator {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let entries = self
+            .cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        f.debug_struct("WebhookTokenAuthenticator")
+            .field("endpoint", &self.endpoint)
+            .field("timeout", &self.timeout)
+            .field("cache_ttl", &self.cache_ttl)
+            .field("cache_entries", &entries)
+            .finish_non_exhaustive()
+    }
 }
 
 impl WebhookTokenAuthenticator {
     /// Creates a [`WebhookTokenAuthenticator`] for `endpoint`.
     #[must_use]
     pub fn new(endpoint: WebhookEndpoint, timeout: Duration, cache_ttl: Duration) -> Self {
+        let mut salt = [0u8; 32];
+        if ring::rand::SystemRandom::new().fill(&mut salt).is_err() {
+            // Fallback domain-separated entropy if OS RNG is unavailable.
+            let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+            ctx.update(b"rustkube-webhook-token-cache-fallback-v1");
+            ctx.update(endpoint.server.as_bytes());
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            ctx.update(&now.as_nanos().to_le_bytes());
+            salt.copy_from_slice(ctx.finish().as_ref());
+        }
         Self {
             endpoint,
             timeout,
             cache_ttl,
+            salt,
             cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn token_cache_key(&self, token: &str, audiences: &[&str]) -> [u8; 32] {
+        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+        ctx.update(&self.salt);
+        ctx.update(&(token.len() as u64).to_le_bytes());
+        ctx.update(token.as_bytes());
+        ctx.update(&(audiences.len() as u64).to_le_bytes());
+        for aud in audiences {
+            ctx.update(&(aud.len() as u64).to_le_bytes());
+            ctx.update(aud.as_bytes());
+        }
+        let mut key = [0u8; 32];
+        key.copy_from_slice(ctx.finish().as_ref());
+        key
     }
 
     /// Loads a [`WebhookTokenAuthenticator`] from a kubeconfig file.
@@ -555,7 +730,7 @@ impl WebhookTokenAuthenticator {
         audiences: &[&str],
     ) -> Result<Option<Identity>, ServerError> {
         let now = Instant::now();
-        let key = format!("{token}|{}", audiences.join(","));
+        let key = self.token_cache_key(token, audiences);
         {
             let guard = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(hit) = guard.get(&key) {
@@ -598,20 +773,26 @@ impl WebhookTokenAuthenticator {
 // Wire helpers (`SubjectAccessReview`, `TokenReview`, HTTP POST, base64, durations)
 // ============================================================================
 
-fn sar_cache_key(attrs: &Attributes<'_>) -> String {
+fn sar_cache_key(attrs: &Attributes<'_>) -> SarCacheKey {
     let req = &attrs.request;
     let target = match req.target {
-        Target::Resource(r) => format!("R:{}:{}:{}:{}", r.group, r.resource, r.subresource, r.name),
-        Target::NonResource { path } => format!("N:{path}"),
+        Target::Resource(r) => SarCacheTarget::Resource {
+            group: r.group.to_owned(),
+            resource: r.resource.to_owned(),
+            subresource: r.subresource.to_owned(),
+            name: r.name.to_owned(),
+        },
+        Target::NonResource { path } => SarCacheTarget::NonResource {
+            path: path.to_owned(),
+        },
     };
-    format!(
-        "{}|{}|{}|{}|{}",
-        req.user.name,
-        req.user.groups.join(","),
-        req.verb,
-        req.namespace,
-        target
-    )
+    SarCacheKey {
+        user: req.user.name.to_owned(),
+        groups: req.user.groups.to_vec(),
+        verb: req.verb.to_owned(),
+        namespace: req.namespace.to_owned(),
+        target,
+    }
 }
 
 fn build_sar_payload(attrs: &Attributes<'_>) -> String {
@@ -654,12 +835,9 @@ fn build_sar_payload(attrs: &Attributes<'_>) -> String {
     .to_string()
 }
 
-fn parse_sar_response(resp: &serde_json::Value) -> (Decision, String) {
+fn parse_sar_response(resp: &serde_json::Value) -> Result<(Decision, String), String> {
     let Some(status) = resp.get("status").and_then(serde_json::Value::as_object) else {
-        return (
-            Decision::NoOpinion,
-            "webhook SubjectAccessReview missing status".to_owned(),
-        );
+        return Err("webhook SubjectAccessReview missing status".to_owned());
     };
     let reason = status
         .get("reason")
@@ -675,11 +853,11 @@ fn parse_sar_response(resp: &serde_json::Value) -> (Decision, String) {
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     if allowed && !denied {
-        (Decision::Allow, reason)
+        Ok((Decision::Allow, reason))
     } else if denied {
-        (Decision::Deny, reason)
+        Ok((Decision::Deny, reason))
     } else {
-        (Decision::NoOpinion, reason)
+        Ok((Decision::NoOpinion, reason))
     }
 }
 
@@ -738,51 +916,135 @@ fn parse_token_review_response(resp: &serde_json::Value) -> Option<Identity> {
     })
 }
 
-fn eval_webhook_match_condition(expr: &str, attrs: &Attributes<'_>) -> bool {
-    let e = expr.trim();
-    if let Some((lhs, rhs)) = e.split_once("==") {
-        return eval_attr_value(lhs.trim(), attrs)
-            .is_some_and(|v| strip_quotes(rhs.trim()).is_some_and(|w| v == w));
-    }
-    if let Some((lhs, rhs)) = e.split_once("!=") {
-        return eval_attr_value(lhs.trim(), attrs)
-            .is_none_or(|v| strip_quotes(rhs.trim()).is_some_and(|w| v != w));
-    }
-    if let Some(arg) = e
-        .strip_prefix("request.groups.exists(g, g == ")
-        .and_then(|s| s.strip_suffix(')'))
-        .and_then(|s| strip_quotes(s.trim()))
-    {
-        return attrs.request.user.groups.iter().any(|g| g == arg);
-    }
-    true
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MatchField {
+    User,
+    Verb,
+    Namespace,
+    Group,
+    Resource,
+    NonResourcePath,
 }
 
-fn eval_attr_value<'a>(field: &str, attrs: &'a Attributes<'a>) -> Option<&'a str> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ParsedMatchCondition<'a> {
+    Eq { field: MatchField, want: &'a str },
+    Neq { field: MatchField, bad: &'a str },
+    GroupExists { negated: bool, want: &'a str },
+}
+
+fn parse_match_field(field: &str) -> Option<MatchField> {
     match field {
-        "request.user" => Some(attrs.request.user.name),
-        "request.resourceAttributes.verb" => Some(attrs.request.verb),
-        "request.resourceAttributes.namespace" => Some(attrs.request.namespace),
-        "request.resourceAttributes.group" => match attrs.request.target {
-            Target::Resource(r) => Some(r.group),
-            Target::NonResource { .. } => None,
-        },
-        "request.resourceAttributes.resource" => match attrs.request.target {
-            Target::Resource(r) => Some(r.resource),
-            Target::NonResource { .. } => None,
-        },
-        "request.nonResourceAttributes.path" => match attrs.request.target {
-            Target::NonResource { path } => Some(path),
-            Target::Resource(_) => None,
-        },
+        "request.user" => Some(MatchField::User),
+        "request.resourceAttributes.verb" => Some(MatchField::Verb),
+        "request.resourceAttributes.namespace" => Some(MatchField::Namespace),
+        "request.resourceAttributes.group" => Some(MatchField::Group),
+        "request.resourceAttributes.resource" => Some(MatchField::Resource),
+        "request.nonResourceAttributes.path" => Some(MatchField::NonResourcePath),
         _ => None,
     }
 }
 
+fn parse_webhook_match_condition(expr: &str) -> Result<ParsedMatchCondition<'_>, &'static str> {
+    let e = expr.trim();
+    if let Some((lhs, rhs)) = e.split_once("==") {
+        let field = parse_match_field(lhs.trim())
+            .ok_or("unsupported request field on left-hand side of `==`")?;
+        let want = strip_quotes(rhs.trim())
+            .ok_or("expected single quoted string literal on right-hand side of `==`")?;
+        return Ok(ParsedMatchCondition::Eq { field, want });
+    }
+    if let Some((lhs, rhs)) = e.split_once("!=") {
+        let field = parse_match_field(lhs.trim())
+            .ok_or("unsupported request field on left-hand side of `!=`")?;
+        let bad = strip_quotes(rhs.trim())
+            .ok_or("expected single quoted string literal on right-hand side of `!=`")?;
+        return Ok(ParsedMatchCondition::Neq { field, bad });
+    }
+    let (negated, inner) = match e.strip_prefix('!') {
+        Some(rest) => (true, rest.trim()),
+        None => (false, e),
+    };
+    if let Some(want) = inner
+        .strip_prefix("request.groups.exists(g, g == ")
+        .and_then(|s| s.strip_suffix(')'))
+        .and_then(|s| strip_quotes(s.trim()))
+    {
+        return Ok(ParsedMatchCondition::GroupExists { negated, want });
+    }
+    Err(
+        "expected `<field> == <lit>`, `<field> != <lit>`, or `[!]request.groups.exists(g, g == <lit>)`",
+    )
+}
+
+fn eval_parsed_match_condition(cond: ParsedMatchCondition<'_>, attrs: &Attributes<'_>) -> bool {
+    match cond {
+        ParsedMatchCondition::Eq { field, want } => {
+            eval_attr_field(field, attrs).is_some_and(|v| v == want)
+        }
+        ParsedMatchCondition::Neq { field, bad } => {
+            eval_attr_field(field, attrs).is_none_or(|v| v != bad)
+        }
+        ParsedMatchCondition::GroupExists { negated, want } => {
+            let exists = attrs.request.user.groups.iter().any(|g| g == want);
+            if negated { !exists } else { exists }
+        }
+    }
+}
+
+#[cfg(test)]
+fn eval_webhook_match_condition(expr: &str, attrs: &Attributes<'_>) -> bool {
+    parse_webhook_match_condition(expr)
+        .is_ok_and(|parsed| eval_parsed_match_condition(parsed, attrs))
+}
+
+fn eval_attr_field<'a>(field: MatchField, attrs: &'a Attributes<'a>) -> Option<&'a str> {
+    match field {
+        MatchField::User => Some(attrs.request.user.name),
+        MatchField::Verb => Some(attrs.request.verb),
+        MatchField::Namespace => Some(attrs.request.namespace),
+        MatchField::Group => match attrs.request.target {
+            Target::Resource(r) => Some(r.group),
+            Target::NonResource { .. } => None,
+        },
+        MatchField::Resource => match attrs.request.target {
+            Target::Resource(r) => Some(r.resource),
+            Target::NonResource { .. } => None,
+        },
+        MatchField::NonResourcePath => match attrs.request.target {
+            Target::NonResource { path } => Some(path),
+            Target::Resource(_) => None,
+        },
+    }
+}
+
 fn strip_quotes(s: &str) -> Option<&str> {
-    s.strip_prefix('\'')
-        .and_then(|r| r.strip_suffix('\''))
-        .or_else(|| s.strip_prefix('"').and_then(|r| r.strip_suffix('"')))
+    if let Some(inner) = s.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')) {
+        return (!inner.contains('\'')).then_some(inner);
+    }
+    if let Some(inner) = s.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
+        return (!inner.contains('"')).then_some(inner);
+    }
+    None
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let stripped = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    stripped.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 async fn post_webhook_json(
@@ -795,9 +1057,18 @@ async fn post_webhook_json(
         .parse()
         .map_err(|e| format!("invalid webhook URL: {e}"))?;
     let scheme = uri.scheme_str().unwrap_or("https");
+    if scheme != "http" && scheme != "https" {
+        return Err(format!("unsupported webhook URL scheme {scheme:?}"));
+    }
     let host = uri
         .host()
         .ok_or_else(|| "webhook URL missing host".to_owned())?;
+    if scheme == "http" && endpoint.bearer_token.is_some() && !is_loopback_host(host) {
+        return Err(
+            "refusing to send webhook Authorization: Bearer token over plaintext non-loopback http://"
+                .to_owned(),
+        );
+    }
     let port = uri
         .port_u16()
         .unwrap_or(if scheme == "http" { 80 } else { 443 });
@@ -812,7 +1083,10 @@ async fn post_webhook_json(
         .header(http::header::CONTENT_TYPE, "application/json")
         .header(http::header::ACCEPT, "application/json");
     if let Some(tok) = &endpoint.bearer_token {
-        req_builder = req_builder.header(http::header::AUTHORIZATION, format!("Bearer {tok}"));
+        req_builder = req_builder.header(
+            http::header::AUTHORIZATION,
+            format!("Bearer {}", tok.as_str()),
+        );
     }
     let request = req_builder
         .body(Full::new(Bytes::from(json_body.to_owned())))
@@ -822,20 +1096,20 @@ async fn post_webhook_json(
         let tcp = TcpStream::connect((host, port))
             .await
             .map_err(|e| format!("connect {host}:{port}: {e}"))?;
-        let resp = if scheme == "http" {
+        let (_conn_guard, resp) = if scheme == "http" {
             let (mut sender, conn) = http1::handshake(TokioIo::new(tcp))
                 .await
                 .map_err(|e| format!("http1 handshake: {e}"))?;
-            tokio::spawn(async move {
+            let guard = AbortOnDrop(tokio::spawn(async move {
                 let _ignored = conn.await;
-            });
-            sender
+            }));
+            let resp = sender
                 .send_request(request)
                 .await
-                .map_err(|e| format!("send webhook request: {e}"))?
+                .map_err(|e| format!("send webhook request: {e}"))?;
+            (guard, resp)
         } else {
-            let tls_cfg = build_webhook_tls_config(endpoint)?;
-            let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+            let connector = endpoint.tls_connector()?;
             let server_name = rustls_pki_types::ServerName::try_from(host.to_owned())
                 .map_err(|e| format!("invalid TLS server name {host:?}: {e}"))?;
             let tls = connector
@@ -845,19 +1119,19 @@ async fn post_webhook_json(
             let (mut sender, conn) = http1::handshake(TokioIo::new(tls))
                 .await
                 .map_err(|e| format!("https1 handshake: {e}"))?;
-            tokio::spawn(async move {
+            let guard = AbortOnDrop(tokio::spawn(async move {
                 let _ignored = conn.await;
-            });
-            sender
+            }));
+            let resp = sender
                 .send_request(request)
                 .await
-                .map_err(|e| format!("send https webhook request: {e}"))?
+                .map_err(|e| format!("send https webhook request: {e}"))?;
+            (guard, resp)
         };
         if !resp.status().is_success() {
             return Err(format!("webhook returned HTTP {}", resp.status().as_u16()));
         }
-        let collected = resp
-            .into_body()
+        let collected = Limited::new(resp.into_body(), MAX_WEBHOOK_RESPONSE_BYTES)
             .collect()
             .await
             .map_err(|e| format!("read webhook response: {e}"))?
@@ -1027,12 +1301,7 @@ authorizers:
         let (url, hits, srv) = spawn_mock_webhook(sar_allow.to_owned()).await;
         let authz = WebhookAuthorizer::new(
             "opa",
-            WebhookEndpoint {
-                server: url,
-                bearer_token: None,
-                ca_pem: None,
-                insecure_skip_tls_verify: false,
-            },
+            WebhookEndpoint::new(url, None, None, false).unwrap(),
             Duration::from_secs(2),
             WebhookFailurePolicy::Deny,
         )
@@ -1077,12 +1346,7 @@ authorizers:
         let tr_ok = r#"{"apiVersion":"authentication.k8s.io/v1","kind":"TokenReview","status":{"authenticated":true,"user":{"username":"ext-alice","uid":"u-9","groups":["ops"]}}}"#;
         let (url, hits, srv) = spawn_mock_webhook(tr_ok.to_owned()).await;
         let authn = WebhookTokenAuthenticator::new(
-            WebhookEndpoint {
-                server: url,
-                bearer_token: None,
-                ca_pem: None,
-                insecure_skip_tls_verify: false,
-            },
+            WebhookEndpoint::new(url, None, None, false).unwrap(),
             Duration::from_secs(2),
             Duration::from_secs(60),
         );
@@ -1105,5 +1369,168 @@ authorizers:
             .unwrap();
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn exploit_webhook_auth_fail_open_and_leak_proofs() {
+        // 1. Unrecognized matchCondition must fail closed (false), and config load must reject it.
+        let groups = vec!["devs".to_owned()];
+        let req = AuthzRequest::resource(
+            UserInfo::new("alice", &groups),
+            "get",
+            "prod",
+            ResourceAttrs::new("", "pods"),
+        );
+        let attrs = Attributes::new(req);
+        assert!(
+            !eval_webhook_match_condition("request.resourceAttributes.verb in ['get']", &attrs),
+            "unrecognized matchCondition must fail closed (false)"
+        );
+        let bad_yaml = r#"
+apiVersion: apiserver.config.k8s.io/v1
+kind: AuthorizationConfiguration
+authorizers:
+  - type: Webhook
+    name: opa
+    webhook:
+      failurePolicy: Deny
+      connectionInfo:
+        kubeConfigFile: /etc/kubernetes/opa.kubeconfig
+      matchConditions:
+        - expression: "request.resourceAttributes.verb in ['get']"
+"#;
+        assert!(
+            AuthorizationConfiguration::parse_str(bad_yaml).is_err(),
+            "AuthorizationConfiguration::parse_str must reject unsupported matchConditions"
+        );
+
+        // 2. Malformed SAR missing "status" must invoke failurePolicy: Deny.
+        let (url, _hits, srv) =
+            spawn_mock_webhook(r#"{"apiVersion":"authorization.k8s.io/v1"}"#.to_owned()).await;
+        let ep = WebhookEndpoint::new(url, None, None, false).unwrap();
+        let authz = WebhookAuthorizer::new(
+            "opa",
+            ep,
+            Duration::from_secs(2),
+            WebhookFailurePolicy::Deny,
+        );
+        let res = authz.authorize_async(&attrs).await;
+        srv.abort();
+        assert_eq!(
+            res.decision,
+            Decision::Deny,
+            "malformed SAR missing status must apply WebhookFailurePolicy::Deny"
+        );
+
+        // 3. Bearer token must not be sent over non-loopback plaintext http://, and Debug must redact it.
+        let secret_tok = "super-secret-webhook-bearer-token-999";
+        let plain_ep = WebhookEndpoint::new(
+            "http://198.51.100.10:8080/authorize".to_owned(),
+            Some(secret_tok.to_owned()),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(
+            !format!("{plain_ep:?}").contains(secret_tok),
+            "WebhookEndpoint Debug must redact bearer_token"
+        );
+        let tok_authn = WebhookTokenAuthenticator::new(
+            plain_ep.clone(),
+            Duration::from_secs(2),
+            Duration::from_secs(60),
+        );
+        assert!(
+            !format!("{tok_authn:?}").contains(secret_tok),
+            "WebhookTokenAuthenticator Debug must redact bearer_token and cache internals"
+        );
+        let send_err = post_webhook_json(&plain_ep, "{}", Duration::from_millis(200))
+            .await
+            .unwrap_err();
+        assert!(
+            send_err.contains("http")
+                || send_err.contains("plaintext")
+                || send_err.contains("loopback"),
+            "expected plaintext http bearer refusal, got: {send_err}"
+        );
+
+        // 4. Structured SarCacheKey must not suffer delimiter collision.
+        let g1 = vec!["c".to_owned()];
+        let g2 = vec!["b|c".to_owned()];
+        let a1 = Attributes::new(AuthzRequest::resource(
+            UserInfo::new("a|b", &g1),
+            "get",
+            "ns",
+            ResourceAttrs::new("", "pods"),
+        ));
+        let a2 = Attributes::new(AuthzRequest::resource(
+            UserInfo::new("a", &g2),
+            "get",
+            "ns",
+            ResourceAttrs::new("", "pods"),
+        ));
+        assert_ne!(
+            sar_cache_key(&a1),
+            sar_cache_key(&a2),
+            "SAR cache keys must not collide across user/group delimiters"
+        );
+
+        // 5. Oversized webhook response body (> MAX_WEBHOOK_RESPONSE_BYTES) must fail closed.
+        let oversized = "x".repeat(MAX_WEBHOOK_RESPONSE_BYTES + 64);
+        let (big_url, _hits2, big_srv) = spawn_mock_webhook(oversized).await;
+        let big_ep = WebhookEndpoint::new(big_url, None, None, false).unwrap();
+        let big_err = post_webhook_json(&big_ep, "{}", Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        big_srv.abort();
+        assert!(
+            big_err.contains("read webhook response"),
+            "oversized webhook response must be rejected by Limited, got: {big_err}"
+        );
+
+        // 6. Oversized config file rejected via fstat/bounded read before loading into memory.
+        let tmp = tempfile::tempdir().unwrap();
+        let big_cfg = tmp.path().join("huge.yaml");
+        let f = std::fs::File::create(&big_cfg).unwrap();
+        f.set_len((MAX_AUTH_CONFIG_BYTES as u64) + 16).unwrap();
+        drop(f);
+        assert!(WebhookEndpoint::from_kubeconfig_file(&big_cfg).is_err());
+        assert!(AuthorizationConfiguration::from_file(&big_cfg).is_err());
+        assert!(load_authentication_config_file(&big_cfg).is_err());
+    }
+
+    #[test]
+    fn measure_webhook_tls_setup_latency_after() {
+        let ca = rk_authn::ClusterCa::generate(
+            &rk_authn::CaBootstrapConfig::default(),
+            &rk_authn::SystemClock,
+        )
+        .unwrap();
+        let ep = WebhookEndpoint::new(
+            "https://127.0.0.1:8443/review".to_owned(),
+            None,
+            Some(ca.cert_pem().to_owned()),
+            false,
+        )
+        .unwrap();
+        assert!(
+            ep.tls_connector.is_some(),
+            "HTTPS endpoint must pre-cache TlsConnector"
+        );
+        // Warmup
+        for _ in 0..50 {
+            let _conn = std::hint::black_box(ep.tls_connector().unwrap());
+        }
+        let iters = 2_000u32;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let _conn = std::hint::black_box(ep.tls_connector().unwrap());
+        }
+        let elapsed = t0.elapsed();
+        let us_per_op = elapsed.as_secs_f64() * 1e6 / f64::from(iters);
+        eprintln!(
+            "WEBHOOK_TLS_SETUP_AFTER: iters={iters} total_ms={:.3} us_per_op={us_per_op:.3}",
+            elapsed.as_secs_f64() * 1e3
+        );
     }
 }

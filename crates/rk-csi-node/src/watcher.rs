@@ -862,10 +862,12 @@ impl PluginWatcher {
         let (endpoint, legacy_kubelet_paths) = if info.endpoint.is_empty() {
             (socket.to_owned(), false)
         } else {
-            translate_registration_endpoint(
+            let (ep, legacy) = translate_registration_endpoint(
                 &self.config.dir,
                 info.endpoint.trim_start_matches("unix://"),
-            )
+            )?;
+            verify_endpoint_on_disk_confinement(&self.config.dir, &ep)?;
+            (ep, legacy)
         };
         let client = CsiNodeClient::new(endpoint.clone(), self.config.rpc_timeout);
         let node = client.node_get_info().await.map_err(|e| {
@@ -911,8 +913,48 @@ impl PluginWatcher {
     }
 }
 
-/// Maps a driver's legacy `/var/lib/kubelet/...` endpoint into this node's
-/// actual layout. The watched directory is `<kubelet_root>/plugins_registry`.
+fn allowed_endpoint_roots(plugins_dir: &Path) -> [PathBuf; 3] {
+    let kubelet_root = plugins_dir
+        .parent()
+        .unwrap_or_else(|| Path::new("/var/lib/kubelet"));
+    [
+        plugins_dir.to_path_buf(),
+        kubelet_root.join("plugins"),
+        kubelet_root.join("csi"),
+    ]
+}
+
+fn is_strictly_beneath(path: &Path, root: &Path) -> bool {
+    path.strip_prefix(root)
+        .is_ok_and(|rem| !rem.as_os_str().is_empty())
+}
+
+fn verify_endpoint_on_disk_confinement(plugins_dir: &Path, endpoint: &Path) -> Result<(), Status> {
+    let Ok(canon_ep) = std::fs::canonicalize(endpoint) else {
+        return Ok(());
+    };
+    let roots = allowed_endpoint_roots(plugins_dir);
+    let confined = roots.iter().any(|root| {
+        std::fs::canonicalize(root)
+            .is_ok_and(|canon_root| is_strictly_beneath(&canon_ep, &canon_root))
+    });
+    if !confined {
+        return Err(Status::new(
+            Code::InvalidArgument,
+            format!(
+                "CSI registration endpoint {} resolves outside allowed kubelet plugin directories",
+                endpoint.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Maps and confines a driver's announced CSI endpoint into this node's actual
+/// layout. The watched directory is `<kubelet_root>/plugins_registry`.
+///
+/// Rejects NUL bytes, relative paths, `.` / `..` traversal components, and any
+/// path outside `<kubelet_root>/{plugins_registry,plugins,csi}`.
 ///
 /// External CSI driver manifests bind their hostPaths under the upstream
 /// `/var/lib/kubelet` prefix; the kubelet maps those sources to
@@ -920,28 +962,74 @@ impl PluginWatcher {
 /// so a registrar reporting `/var/lib/kubelet/plugins/<driver>/csi.sock`
 /// means `<kubelet_root>/csi/plugins/<driver>/csi.sock` on this host. Returns
 /// whether the legacy layout was detected.
-fn translate_registration_endpoint(plugins_dir: &Path, raw: &str) -> (PathBuf, bool) {
+fn translate_registration_endpoint(
+    plugins_dir: &Path,
+    raw: &str,
+) -> Result<(PathBuf, bool), Status> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(Status::new(
+            Code::InvalidArgument,
+            "CSI registration endpoint is empty or contains NUL",
+        ));
+    }
     let path = Path::new(raw);
-    let Some(rest) = path.strip_prefix("/var/lib/kubelet").ok() else {
-        return (path.to_path_buf(), false);
-    };
+    if !path.is_absolute() {
+        return Err(Status::new(
+            Code::InvalidArgument,
+            format!("CSI registration endpoint {raw:?} must be an absolute path"),
+        ));
+    }
+    if path.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    }) {
+        return Err(Status::new(
+            Code::InvalidArgument,
+            format!("CSI registration endpoint {raw:?} contains disallowed traversal segment"),
+        ));
+    }
     let kubelet_root = plugins_dir
         .parent()
         .unwrap_or_else(|| Path::new("/var/lib/kubelet"));
-    if rest.as_os_str().is_empty() {
-        return (kubelet_root.to_path_buf(), true);
-    }
-    let first = rest
-        .components()
-        .next()
-        .map(std::path::Component::as_os_str);
-    let mapped =
-        if first == Some(OsStr::new("plugins_registry")) || first == Some(OsStr::new("csi")) {
+    let (mapped, legacy) = if let Ok(rest) = path.strip_prefix("/var/lib/kubelet") {
+        let first = rest
+            .components()
+            .next()
+            .map(std::path::Component::as_os_str);
+        if rest.as_os_str().is_empty() {
+            return Err(Status::new(
+                Code::InvalidArgument,
+                "CSI registration endpoint cannot be /var/lib/kubelet itself",
+            ));
+        }
+        let mapped = if first == Some(OsStr::new("plugins_registry"))
+            || first == Some(OsStr::new("csi"))
+        {
             kubelet_root.join(rest)
-        } else {
+        } else if first == Some(OsStr::new("plugins")) {
             kubelet_root.join("csi").join(rest)
+        } else {
+            return Err(Status::new(
+                Code::InvalidArgument,
+                format!(
+                    "legacy CSI registration endpoint {raw:?} must be under plugins/, plugins_registry/, or csi/"
+                ),
+            ));
         };
-    (mapped, true)
+        (mapped, true)
+    } else {
+        (path.to_path_buf(), false)
+    };
+    let roots = allowed_endpoint_roots(plugins_dir);
+    if !roots.iter().any(|root| is_strictly_beneath(&mapped, root)) {
+        return Err(Status::new(
+            Code::InvalidArgument,
+            format!("CSI registration endpoint {raw:?} escapes allowed kubelet plugin directories"),
+        ));
+    }
+    Ok((mapped, legacy))
 }
 
 async fn next_batch(notify: Option<&AsyncFd<OwnedFd>>, dir: &Path) -> InotifyBatch {
@@ -999,16 +1087,38 @@ mod tests {
     fn legacy_kubelet_endpoints_map_to_the_actual_csi_layout() {
         let reg = Path::new("/data/kubelet/plugins_registry");
         let (p, legacy) =
-            translate_registration_endpoint(reg, "/var/lib/kubelet/plugins/csi-mock/csi.sock");
+            translate_registration_endpoint(reg, "/var/lib/kubelet/plugins/csi-mock/csi.sock")
+                .expect("valid legacy plugins endpoint");
         assert!(legacy);
         assert_eq!(p, Path::new("/data/kubelet/csi/plugins/csi-mock/csi.sock"));
         let (p, legacy) =
-            translate_registration_endpoint(reg, "/var/lib/kubelet/plugins_registry/x.sock");
+            translate_registration_endpoint(reg, "/var/lib/kubelet/plugins_registry/x.sock")
+                .expect("valid legacy registry endpoint");
         assert!(legacy);
         assert_eq!(p, Path::new("/data/kubelet/plugins_registry/x.sock"));
         let actual = "/data/kubelet/plugins/seaweedfs/csi.sock";
-        let (p, legacy) = translate_registration_endpoint(reg, actual);
+        let (p, legacy) =
+            translate_registration_endpoint(reg, actual).expect("valid direct plugins endpoint");
         assert!(!legacy);
         assert_eq!(p, Path::new(actual));
+    }
+
+    #[test]
+    fn exploit_csi_endpoint_traversal_and_outside_root_rejected() {
+        let reg = Path::new("/data/kubelet/plugins_registry");
+        for bad in [
+            "/var/run/docker.sock",
+            "/run/containerd/containerd.sock",
+            "/var/lib/kubelet/plugins/../../../var/run/docker.sock",
+            "/data/kubelet/plugins/../other/evil.sock",
+            "/data/kubelet/plugins/a\0b.sock",
+            "relative/csi.sock",
+            "/var/lib/kubelet/pods/uid/evil.sock",
+            "/data/kubelet/plugins",
+            "/var/lib/kubelet",
+        ] {
+            let err = translate_registration_endpoint(reg, bad).expect_err(bad);
+            assert_eq!(err.code(), Code::InvalidArgument, "bad endpoint {bad:?}");
+        }
     }
 }

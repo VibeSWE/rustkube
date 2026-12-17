@@ -161,21 +161,35 @@ fn parse_threads(s: &str) -> io::Result<u32> {
 ///
 /// Refuses (`EPERM`-like `Other` error) unless the caller is single-threaded.
 ///
+/// # Safety
+/// `hook` runs in the forked child between `fork(2)` and `execve(2)` (via
+/// `CommandExt::pre_exec`): the caller must ensure `hook` only performs
+/// async-signal-safe operations (no heap allocation, no Rust/libc locks) and
+/// does not violate memory or I/O safety invariants of the child process.
+///
 /// # Errors
 /// Multi-threaded caller, `fork`/`execve` failure, or the hook's error.
-pub fn spawn_forked<F>(cmd: &mut std::process::Command, hook: F) -> io::Result<std::process::Child>
+pub unsafe fn spawn_forked<F>(
+    cmd: &mut std::process::Command,
+    hook: F,
+) -> io::Result<std::process::Child>
 where
     F: FnMut() -> io::Result<()> + Send + Sync + 'static,
 {
-    spawn_forked_checked(cmd, hook, thread_count()?)
+    // SAFETY: Caller upholds the `pre_exec` async-signal-safety contract of `hook`.
+    unsafe { spawn_forked_checked(cmd, hook, thread_count()?) }
 }
 
 /// [`spawn_forked`] whose single-thread check reads `status` through the
 /// trusted procfs task handle `proc_task` (see [`thread_count_at`]).
 ///
+/// # Safety
+/// Same as [`spawn_forked`]: `hook` must be strictly async-signal-safe in the
+/// forked child between `fork(2)` and `execve(2)`.
+///
 /// # Errors
 /// As [`spawn_forked`].
-pub fn spawn_forked_at<F>(
+pub unsafe fn spawn_forked_at<F>(
     cmd: &mut std::process::Command,
     proc_task: std::os::fd::BorrowedFd<'_>,
     hook: F,
@@ -183,10 +197,11 @@ pub fn spawn_forked_at<F>(
 where
     F: FnMut() -> io::Result<()> + Send + Sync + 'static,
 {
-    spawn_forked_checked(cmd, hook, thread_count_at(proc_task)?)
+    // SAFETY: Caller upholds the `pre_exec` async-signal-safety contract of `hook`.
+    unsafe { spawn_forked_checked(cmd, hook, thread_count_at(proc_task)?) }
 }
 
-fn spawn_forked_checked<F>(
+unsafe fn spawn_forked_checked<F>(
     cmd: &mut std::process::Command,
     hook: F,
     threads: u32,
@@ -199,16 +214,9 @@ where
             "spawn_forked requires a single-threaded process",
         ));
     }
-    // SAFETY: `pre_exec` is `unsafe` because the hook runs in the forked child, where
-    // in a *multi-threaded* parent another thread may have held a lock (malloc, stdio)
-    // at `fork` time, so only async-signal-safe code is sound. Belt and braces:
-    // `rustkube-launch` is strictly single-threaded (checked right above: `Threads:
-    // 1`), **and** its hook (`launch::ExecChild`) is async-signal-safe on its own — every
-    // `CString`, slice and value it uses is built before `fork`, it issues raw
-    // syscalls only, never allocates or frees heap memory (pinned by
-    // `tests/alloc.rs`), and reports failures as a fixed-size record plus a raw
-    // `errno`. It only touches the child's own copies of fds/memory; nothing it does is
-    // observable by the parent except through std's error pipe and its report pipe.
+    // SAFETY: Caller vouches that `hook` is async-signal-safe and does not
+    // violate child-process memory/fd invariants; in addition, we verify above
+    // that the process is single-threaded (`Threads: 1`).
     unsafe {
         cmd.pre_exec(hook);
     }
@@ -307,14 +315,16 @@ pub fn ignore_sigchld() -> io::Result<()> {
 /// Closes a raw file descriptor inside a freshly forked `pre_exec` child hook
 /// (async-signal-safe, zero allocation).
 ///
-/// The caller must ensure `fd` is an inherited descriptor that is no longer
-/// referenced in the child process before `execve`.
-pub fn close_raw_fd_in_child(fd: i32) {
+/// # Safety
+/// Closing an arbitrary raw file descriptor violates Rust's I/O safety if any
+/// `OwnedFd` or `BorrowedFd` still relies on it. The caller must invoke this
+/// only inside a forked child right before `execve` on an inherited parent-only
+/// descriptor that is never accessed again in the child process.
+pub unsafe fn close_raw_fd_in_child(fd: i32) {
     if fd >= 0 {
-        // SAFETY: `close(2)` is async-signal-safe and takes an integer fd;
-        // called exclusively inside a forked child `pre_exec` hook right
-        // before `execve` to drop an inherited parent-only control descriptor
-        // that the child never touches again.
+        // SAFETY: Caller guarantees `fd` is an unreferenced inherited
+        // descriptor in a forked child right before `execve`; `close(2)` is
+        // async-signal-safe.
         unsafe {
             let _ = close(fd);
         }
@@ -365,7 +375,7 @@ const CURRENT_AUDIT_ARCH: u32 = 0xC000_00B7; // AUDIT_ARCH_AARCH64
 /// `execve`, `clone`/`fork`, `pidfd_open`, `sendmsg`/`recvmsg`, `setuid`,
 /// `setgid`, `setgroups`, `capset`, `prctl`, and `ptrace` (subject to caps).
 #[cfg(target_arch = "x86_64")]
-const RUNTIME_DEFAULT_DENIED_SYSCALLS: [u32; 60] = [
+pub(crate) const RUNTIME_DEFAULT_DENIED_SYSCALLS: [u32; 60] = [
     103, // syslog
     134, // uselib
     135, // personality
@@ -429,7 +439,7 @@ const RUNTIME_DEFAULT_DENIED_SYSCALLS: [u32; 60] = [
 ];
 
 #[cfg(target_arch = "aarch64")]
-const RUNTIME_DEFAULT_DENIED_SYSCALLS: [u32; 50] = [
+pub(crate) const RUNTIME_DEFAULT_DENIED_SYSCALLS: [u32; 50] = [
     18,  // lookup_dcookie
     39,  // umount2
     40,  // mount
@@ -1271,7 +1281,9 @@ mod tests {
     fn spawn_forked_refuses_multithreaded_callers() {
         let keep = std::thread::spawn(|| std::thread::sleep(std::time::Duration::from_secs(2)));
         let mut cmd = std::process::Command::new("/bin/true");
-        let e = spawn_forked(&mut cmd, || Ok(())).unwrap_err();
+        // SAFETY: The trivial `Ok(())` hook is async-signal-safe; this test
+        // also expects `spawn_forked` to fail before forking when multi-threaded.
+        let e = unsafe { spawn_forked(&mut cmd, || Ok(())) }.unwrap_err();
         assert!(e.to_string().contains("single-threaded"), "{e}");
         keep.join().unwrap();
     }

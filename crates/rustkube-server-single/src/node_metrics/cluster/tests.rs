@@ -202,3 +202,28 @@ fn a_failing_node_is_reported_once_per_state_change() {
     assert_eq!(h.observe(&other, all).len(), 1);
     assert!(h.observe(&BTreeMap::new(), |n: &str| n != "w").is_empty());
 }
+
+#[test]
+fn exploit_kubelet_target_rejects_ssrf_non_global_unicast_ips() {
+    for bad_ip in [
+        "127.0.0.1",
+        "127.0.0.53",
+        "::1",
+        "169.254.169.254",
+        "fe80::1",
+        "0.0.0.0",
+        "::",
+        "224.0.0.1",
+        "ff02::1",
+        "255.255.255.255",
+        "::ffff:127.0.0.1",
+        "::ffff:169.254.169.254",
+    ] {
+        let n = node("evil", &[("InternalIP", bad_ip)], 10250);
+        assert_eq!(
+            kubelet_target(&n, &PREFERRED),
+            None,
+            "kubelet_target must reject SSRF / non-global-unicast IP {bad_ip}"
+        );
+    }
+}

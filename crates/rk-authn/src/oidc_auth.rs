@@ -256,6 +256,41 @@ impl JwtAuthenticatorConfig {
                 "OIDC claimMappings.username must specify claim or expression",
             ));
         }
+        for rule in &self.claim_validation_rules {
+            match (&rule.claim, &rule.expression) {
+                (None, None) => {
+                    return Err(AuthError::invalid_argument(
+                        "OIDC claimValidationRule must specify claim or expression",
+                    ));
+                }
+                (Some(c), _) if c.is_empty() => {
+                    return Err(AuthError::invalid_argument(
+                        "OIDC claimValidationRule claim must be non-empty",
+                    ));
+                }
+                (Some(_), Some(_)) => {
+                    return Err(AuthError::invalid_argument(
+                        "OIDC claimValidationRule must not specify both claim and expression",
+                    ));
+                }
+                (None, Some(expr)) => {
+                    let _ = parse_claim_predicate(expr).map_err(|e| {
+                        AuthError::invalid_argument(format!(
+                            "unsupported OIDC claimValidationRule expression {expr:?}: {e}"
+                        ))
+                    })?;
+                }
+                (Some(_), None) => {}
+            }
+        }
+        for rule in &self.user_validation_rules {
+            let _ = parse_user_predicate(&rule.expression).map_err(|e| {
+                AuthError::invalid_argument(format!(
+                    "unsupported OIDC userValidationRule expression {:?}: {e}",
+                    rule.expression
+                ))
+            })?;
+        }
         Ok(())
     }
 }
@@ -940,69 +975,162 @@ fn eval_claim_list(
         .collect()
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ParsedClaimPredicate<'a> {
+    EqBool { key: &'a str, expected: bool },
+    NeqBool { key: &'a str, forbidden: bool },
+    EqStr { key: &'a str, expected: &'a str },
+    NeqStr { key: &'a str, forbidden: &'a str },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ParsedUserInner<'a> {
+    UsernameStartsWith(&'a str),
+    GroupEquals(&'a str),
+    GroupStartsWith(&'a str),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ParsedUserPredicate<'a> {
+    negated: bool,
+    inner: ParsedUserInner<'a>,
+}
+
+fn is_valid_claim_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b':'))
+}
+
+fn parse_claim_predicate(expr: &str) -> Result<ParsedClaimPredicate<'_>, &'static str> {
+    let e = expr.trim();
+    if let Some((lhs, rhs)) = e.split_once("==") {
+        let key = lhs
+            .trim()
+            .strip_prefix("claims.")
+            .filter(|k| is_valid_claim_key(k))
+            .ok_or("expected `claims.<key>` on left-hand side of `==`")?;
+        let r = rhs.trim();
+        return match r {
+            "true" => Ok(ParsedClaimPredicate::EqBool {
+                key,
+                expected: true,
+            }),
+            "false" => Ok(ParsedClaimPredicate::EqBool {
+                key,
+                expected: false,
+            }),
+            _ => strip_quotes(r)
+                .map(|expected| ParsedClaimPredicate::EqStr { key, expected })
+                .ok_or(
+                    "expected boolean or single quoted string literal on right-hand side of `==`",
+                ),
+        };
+    }
+    if let Some((lhs, rhs)) = e.split_once("!=") {
+        let key = lhs
+            .trim()
+            .strip_prefix("claims.")
+            .filter(|k| is_valid_claim_key(k))
+            .ok_or("expected `claims.<key>` on left-hand side of `!=`")?;
+        let r = rhs.trim();
+        return match r {
+            "true" => Ok(ParsedClaimPredicate::NeqBool {
+                key,
+                forbidden: true,
+            }),
+            "false" => Ok(ParsedClaimPredicate::NeqBool {
+                key,
+                forbidden: false,
+            }),
+            _ => strip_quotes(r)
+                .map(|forbidden| ParsedClaimPredicate::NeqStr { key, forbidden })
+                .ok_or(
+                    "expected boolean or single quoted string literal on right-hand side of `!=`",
+                ),
+        };
+    }
+    Err("expected `claims.<key> == <lit>` or `claims.<key> != <lit>`")
+}
+
 fn eval_simple_claim_predicate(
     expr: &str,
     claims: &serde_json::Map<String, serde_json::Value>,
 ) -> bool {
-    let e = expr.trim();
-    if let Some((lhs, rhs)) = e.split_once("==") {
-        let l = lhs.trim();
-        let r = rhs.trim();
-        if let Some(key) = l.strip_prefix("claims.") {
-            return match (claims.get(key), r) {
-                (Some(serde_json::Value::Bool(b)), "true") => *b,
-                (Some(serde_json::Value::Bool(b)), "false") => !*b,
-                (Some(serde_json::Value::String(s)), rhs_lit) => {
-                    strip_quotes(rhs_lit).is_some_and(|want| s == want)
-                }
-                _ => false,
-            };
+    let Ok(pred) = parse_claim_predicate(expr) else {
+        return false;
+    };
+    match pred {
+        ParsedClaimPredicate::EqBool { key, expected } => {
+            matches!(claims.get(key), Some(serde_json::Value::Bool(b)) if *b == expected)
         }
-    }
-    if let Some((lhs, rhs)) = e.split_once("!=") {
-        let l = lhs.trim();
-        let r = rhs.trim();
-        if let Some(key) = l.strip_prefix("claims.") {
-            return match (claims.get(key), r) {
-                (Some(serde_json::Value::String(s)), rhs_lit) => {
-                    strip_quotes(rhs_lit).is_some_and(|bad| s != bad)
-                }
-                (None, _) => true,
-                _ => false,
-            };
+        ParsedClaimPredicate::NeqBool { key, forbidden } => {
+            matches!(claims.get(key), Some(serde_json::Value::Bool(b)) if *b != forbidden)
         }
+        ParsedClaimPredicate::EqStr { key, expected } => {
+            matches!(claims.get(key), Some(serde_json::Value::String(s)) if s == expected)
+        }
+        ParsedClaimPredicate::NeqStr { key, forbidden } => match claims.get(key) {
+            Some(serde_json::Value::String(s)) => s != forbidden,
+            None => true,
+            _ => false,
+        },
     }
-    false
 }
 
-fn eval_simple_user_predicate(expr: &str, identity: &Identity) -> bool {
+fn parse_user_predicate(expr: &str) -> Result<ParsedUserPredicate<'_>, &'static str> {
     let e = expr.trim();
-    let (negated, inner) = match e.strip_prefix('!') {
+    let (negated, inner_raw) = match e.strip_prefix('!') {
         Some(rest) => (true, rest.trim()),
         None => (false, e),
     };
-    let result = if let Some(arg) = inner
+    let inner = if let Some(arg) = inner_raw
         .strip_prefix("user.username.startsWith(")
         .and_then(|s| s.strip_suffix(')'))
         .and_then(|s| strip_quotes(s.trim()))
     {
-        identity.username.starts_with(arg)
-    } else if let Some(arg) = inner
+        ParsedUserInner::UsernameStartsWith(arg)
+    } else if let Some(arg) = inner_raw
         .strip_prefix("user.groups.exists(g, g == ")
         .and_then(|s| s.strip_suffix(')'))
         .and_then(|s| strip_quotes(s.trim()))
     {
-        identity.groups.iter().any(|g| g == arg)
+        ParsedUserInner::GroupEquals(arg)
+    } else if let Some(arg) = inner_raw
+        .strip_prefix("user.groups.exists(g, g.startsWith(")
+        .and_then(|s| s.strip_suffix("))"))
+        .and_then(|s| strip_quotes(s.trim()))
+    {
+        ParsedUserInner::GroupStartsWith(arg)
     } else {
-        false
+        return Err(
+            "expected `[!]user.username.startsWith(<lit>)`, `[!]user.groups.exists(g, g == <lit>)`, or `[!]user.groups.exists(g, g.startsWith(<lit>))`",
+        );
     };
-    if negated { !result } else { result }
+    Ok(ParsedUserPredicate { negated, inner })
+}
+
+fn eval_simple_user_predicate(expr: &str, identity: &Identity) -> bool {
+    let Ok(pred) = parse_user_predicate(expr) else {
+        return false;
+    };
+    let matched = match pred.inner {
+        ParsedUserInner::UsernameStartsWith(arg) => identity.username.starts_with(arg),
+        ParsedUserInner::GroupEquals(arg) => identity.groups.iter().any(|g| g == arg),
+        ParsedUserInner::GroupStartsWith(arg) => identity.groups.iter().any(|g| g.starts_with(arg)),
+    };
+    if pred.negated { !matched } else { matched }
 }
 
 fn strip_quotes(s: &str) -> Option<&str> {
-    s.strip_prefix('\'')
-        .and_then(|r| r.strip_suffix('\''))
-        .or_else(|| s.strip_prefix('"').and_then(|r| r.strip_suffix('"')))
+    if let Some(inner) = s.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')) {
+        return (!inner.contains('\'')).then_some(inner);
+    }
+    if let Some(inner) = s.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
+        return (!inner.contains('"')).then_some(inner);
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1632,5 +1760,57 @@ mod tests {
             .unwrap();
         assert_eq!(out.method, crate::chain::AuthMethod::OidcJwt);
         assert_eq!(out.identity.username, "https://dex.example.com#u-1");
+    }
+
+    #[test]
+    fn exploit_oidc_negated_unknown_user_rule_and_malformed_claim_neq_fail_closed() {
+        let evil = Identity {
+            username: "alice".to_owned(),
+            uid: "u-1".to_owned(),
+            groups: vec!["system:masters".to_owned()],
+            extra: BTreeMap::new(),
+        };
+        assert!(
+            !eval_simple_user_predicate("!user.groups.exists(g, g.startsWith('system:'))", &evil),
+            "system:masters user must NOT bypass !user.groups.exists(g, g.startsWith('system:'))"
+        );
+        assert!(
+            !eval_simple_user_predicate("!user.groups.exists(g, g.endsWith('masters'))", &evil),
+            "negated unsupported user predicate must fail closed (false), never flip to true"
+        );
+        let empty_claims = serde_json::Map::new();
+        assert!(
+            !eval_simple_claim_predicate(
+                "claims.role != 'admin' && claims.active == true",
+                &empty_claims
+            ),
+            "compound/malformed != claim predicate must fail closed when claim is absent"
+        );
+        let cfg = JwtAuthenticatorConfig {
+            issuer: OidcIssuerConfig {
+                url: "https://idp.example.com".to_owned(),
+                audiences: vec!["api".to_owned()],
+                ..OidcIssuerConfig::default()
+            },
+            claim_mappings: ClaimMappings {
+                username: PrefixedClaimOrExpression {
+                    claim: Some("sub".to_owned()),
+                    ..PrefixedClaimOrExpression::default()
+                },
+                ..ClaimMappings::default()
+            },
+            claim_validation_rules: vec![ClaimValidationRule {
+                expression: Some("claims.role != 'admin' && claims.active == true".to_owned()),
+                ..ClaimValidationRule::default()
+            }],
+            user_validation_rules: vec![UserValidationRule {
+                expression: "!user.groups.exists(g, g.endsWith('masters'))".to_owned(),
+                message: None,
+            }],
+        };
+        assert!(
+            cfg.validate().is_err(),
+            "JwtAuthenticatorConfig::validate must reject unsupported claim/user rules"
+        );
     }
 }

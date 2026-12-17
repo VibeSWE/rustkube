@@ -9,9 +9,9 @@ use rk_apiserver::httpcache;
 use super::ResBody;
 
 static INDEX: &[u8] = include_bytes!("../../../../console/dist/index.html");
-static ETAG: LazyLock<(String, HeaderValue)> = LazyLock::new(|| {
+static ETAG: LazyLock<(String, Option<HeaderValue>)> = LazyLock::new(|| {
     let hash = httpcache::sha512_hex(INDEX);
-    let quoted = HeaderValue::from_str(&httpcache::quoted(&hash)).expect("quoted hex is ASCII");
+    let quoted = HeaderValue::from_str(&httpcache::quoted(&hash)).ok();
     (hash, quoted)
 });
 
@@ -38,7 +38,9 @@ pub(super) fn response<B>(req: &Request<B>) -> Response<ResBody> {
 
     let (hash, etag) = &*ETAG;
     let headers = resp.headers_mut();
-    headers.insert(header::ETAG, etag.clone());
+    if let Some(etag) = etag {
+        headers.insert(header::ETAG, etag.clone());
+    }
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
