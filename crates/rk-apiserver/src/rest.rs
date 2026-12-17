@@ -4158,10 +4158,10 @@ where
         let n = negotiate(c.req.accept, EndpointKind::List)?;
         Self::validate_table_opts(c, n)?;
         let lp = list_params(c.q());
-        if crate::raw_proto::can_raw_proto_list(ops, n, c.pretty(n), c.req.raw_items, &lp)
-            && let Some(reply) = self.try_list_raw_proto(ops, c, n, ns, &lp).await?
-        {
-            return Ok(reply);
+        if crate::raw_proto::can_raw_proto_list(ops, n, c.pretty(n), c.req.raw_items, &lp) {
+            if let Some(reply) = self.try_list_raw_proto(ops, c, n, ns, &lp).await? {
+                return Ok(reply);
+            }
         }
         if n.target == Target::PartialObjectMetadataList && !c.req.raw_items {
             let (meta, metas) = self.list_metadata_erased(ops, ns, &lp).await?;
