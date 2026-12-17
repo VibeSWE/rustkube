@@ -2993,3 +2993,107 @@ fn r4_p1_4_metrics_window_field_strictly_matches_api_version() {
         assert_eq!(obj_val, 100);
     }
 }
+
+/// Regression: after a transient external-metrics timeout (`FailedGetExternalMetric`),
+/// the next HPA reconcile against KEDA's `ExternalMetricValueList` payload
+/// (`metricLabels: null`, integer string `value`) must recover to
+/// `ScalingActive=True` and scale `1 -> 2`.
+#[test]
+fn external_metric_recovers_after_transient_timeout_with_keda_payload() {
+    use super::metrics::{MetricsFetch, MetricsQuery, RestMetricsClient};
+    use crate::registry::ResourceRegistry;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let scenario = Scenario {
+        min_replicas: 1,
+        max_replicas: 5,
+        spec_replicas: 1,
+        status_replicas: 1,
+        metrics_target: vec![external_metric("s0-cron-utc-0000-2359", None, Some(1000))],
+        ..Scenario::default()
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&calls);
+    let fetch = MetricsFetch::new(move |_: MetricsQuery| {
+        let attempt = calls_cb.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            if attempt == 0 {
+                Err("context deadline exceeded".to_owned())
+            } else {
+                Ok(vec![serde_json::json!({
+                    "metricName": "s0-cron-utc-0000-2359",
+                    "metricLabels": null,
+                    "timestamp": "2026-01-01T00:00:15Z",
+                    "value": "2"
+                })])
+            }
+        })
+    });
+
+    let pods = scenario.pods();
+    let calc = ReplicaCalculator {
+        metrics: RestMetricsClient::new(fetch, ResourceRegistry::builtin()),
+        pods: Arc::new(move |_, _| pods.clone()),
+        cpu_initialization_period: Duration::from_secs(2 * 60),
+        delay_of_initial_readiness_status: Duration::from_secs(10),
+    };
+    let core = Horizontal::new(calc);
+    core.track("test-namespace", "test-hpa");
+    core.state()
+        .recommendations
+        .insert(KEY.to_owned(), Vec::new());
+    let control = scenario.control();
+    let hpa = scenario.hpa();
+
+    // Sync #1: transient timeout holds replicas at 1 and sets FailedGetExternalMetric.
+    let mut events_1 = Vec::new();
+    let res_1 = block_on(core.reconcile_autoscaler(&control, &hpa, NOW, &mut events_1));
+    assert!(res_1.is_err(), "sync #1 must report timeout error");
+    assert!(
+        control.scale_updates.lock().unwrap().is_empty(),
+        "sync #1 must not scale on timeout"
+    );
+    let hpa_after_1 = control
+        .status_updates
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .expect("sync #1 must persist status");
+    assert!(
+        hpa_after_1.status.conditions.iter().any(|c| {
+            c.type_ == "ScalingActive"
+                && c.status == "False"
+                && c.reason == "FailedGetExternalMetric"
+        }),
+        "expected ScalingActive=False/FailedGetExternalMetric, got {:?}",
+        hpa_after_1.status.conditions
+    );
+
+    // Sync #2: external metrics API recovers with KEDA payload (`metricLabels: null`, `value: "2"`).
+    let mut events_2 = Vec::new();
+    let t2 = NOW + 15 * 1_000_000_000;
+    let res_2 = block_on(core.reconcile_autoscaler(&control, &hpa_after_1, t2, &mut events_2));
+    assert_eq!(res_2, Ok(()), "sync #2 must recover cleanly");
+    assert_eq!(
+        *control.scale_updates.lock().unwrap(),
+        vec![2],
+        "sync #2 must scale 1 -> 2"
+    );
+    let hpa_after_2 = control
+        .status_updates
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .expect("sync #2 must persist status");
+    assert_eq!(hpa_after_2.status.desired_replicas, 2);
+    assert!(
+        hpa_after_2.status.conditions.iter().any(|c| {
+            c.type_ == "ScalingActive" && c.status == "True" && c.reason == "ValidMetricFound"
+        }),
+        "expected ScalingActive=True/ValidMetricFound, got {:?}",
+        hpa_after_2.status.conditions
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}

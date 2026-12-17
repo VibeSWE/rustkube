@@ -246,6 +246,7 @@ pub fn csi_driver_object() -> CSIDriver {
             pod_info_on_mount: Some(false),
             volume_lifecycle_modes: vec!["Persistent".to_owned()],
             storage_capacity: Some(false),
+            fs_group_policy: Some("File".to_owned()),
             ..CSIDriverSpec::default()
         },
     }
@@ -2856,6 +2857,7 @@ mod tests {
         let d = csi_driver_object();
         assert_eq!(d.metadata.name, DRIVER_NAME);
         assert_eq!(d.spec.attach_required, Some(false));
+        assert_eq!(d.spec.fs_group_policy.as_deref(), Some("File"));
     }
 
     #[test]
