@@ -38,6 +38,7 @@
 //!   the healthy-quorum requirement needs explicit `force`.
 
 pub mod backup;
+pub mod capture;
 pub mod conf;
 pub mod driver;
 // Durability ledger + watermark-batching safety argument (docs + ignored crash tests).
@@ -58,6 +59,7 @@ pub mod store;
 pub mod tls;
 pub(crate) mod wire;
 
+pub use crate::ha::capture::HaCapture;
 pub use crate::ha::conf::{ConfChange, Membership, NodeId};
 pub use crate::ha::driver::{DriverOutput, HaDriver, MonotonicClock, RaftClock, RaftTransport};
 pub use crate::ha::msg::{Message, MsgBody};
@@ -67,6 +69,6 @@ pub use crate::ha::observe::{
 };
 pub use crate::ha::replica::{HaConfig, Replica, Request, Response, SeedFence, TRANSFER_TO_BEST};
 pub use crate::ha::store::{
-    HaCapture, HaFuture, HaRaftStore, HaReadFuture, HaStatus, HaStoreConfig, ReadConsistency,
+    HaFuture, HaRaftStore, HaReadFuture, HaStatus, HaStoreConfig, ReadConsistency,
 };
 pub use crate::ha::tls::{TlsIdentity, TlsTransport, TlsTransportConfig};

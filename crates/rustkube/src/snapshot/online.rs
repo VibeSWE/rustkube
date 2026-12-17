@@ -41,7 +41,9 @@ pub(super) fn save_online(p: &Parsed, file: &Path) -> Result<SaveReport, Failure
     let kubeconfig = match p.get("--kubeconfig") {
         Some(k) => k.to_owned(),
         None => std::env::var("KUBECONFIG").map_err(|_| {
-            Failure::Usage("--endpoint requires --kubeconfig (or KUBECONFIG) for TLS/auth".to_owned())
+            Failure::Usage(
+                "--endpoint requires --kubeconfig (or KUBECONFIG) for TLS/auth".to_owned(),
+            )
         })?,
     };
     if kubeconfig.is_empty() {
@@ -59,7 +61,9 @@ pub(super) fn save_online(p: &Parsed, file: &Path) -> Result<SaveReport, Failure
     let fence_rev = num(p, "--fence-rev")?.map(Revision);
     let timeout_secs = num(p, "--timeout")?.unwrap_or(DEFAULT_TIMEOUT_SECS);
     if timeout_secs == 0 {
-        return Err(Failure::Usage("--timeout must be at least 1 second".to_owned()));
+        return Err(Failure::Usage(
+            "--timeout must be at least 1 second".to_owned(),
+        ));
     }
     let timeout = Duration::from_secs(timeout_secs);
 
@@ -78,12 +82,8 @@ pub(super) fn save_online(p: &Parsed, file: &Path) -> Result<SaveReport, Failure
     cfg.timeouts.request_timeout = timeout;
     cfg.timeouts.watch_idle_timeout = Some(timeout);
 
-    let client = RemoteClient::from_config(cfg).map_err(|e| {
-        Failure::Lib(Error::new(
-            ErrorKind::Io,
-            format!("build API client: {e}"),
-        ))
-    })?;
+    let client = RemoteClient::from_config(cfg)
+        .map_err(|e| Failure::Lib(Error::new(ErrorKind::Io, format!("build API client: {e}"))))?;
 
     let fence_str = fence_rev.map(|r| r.get().to_string());
     let mut query: Vec<(&str, &str)> = Vec::with_capacity(2);

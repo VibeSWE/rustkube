@@ -1882,37 +1882,11 @@ impl Replica {
         self.compacted_rev
     }
 
-    /// Captures the replica's local applied MVCC state, compaction floor, active TTLs,
-    /// and Raft provenance `(cluster_id, lineage_id, node_id, term, applied_index,
-    /// membership)` atomically in one event-loop turn.
-    ///
-    /// Fails closed if the replica is poisoned or its applied log term is unavailable.
-    pub(crate) fn capture_applied(&self) -> core::result::Result<super::store::HaCapture, StoreError> {
-        if self.poisoned {
-            return Err(StoreError::Transient("replica is poisoned"));
-        }
-        let term = if self.applied == 0 {
-            0
-        } else {
-            self.node.log().term(self.applied).ok_or(StoreError::Transient(
-                "applied log index missing from Raft log",
-            ))?
-        };
-        let capture = crate::StoreCapture {
-            snapshot: self.mvcc.snapshot(),
-            compacted_rev: self.compacted_rev,
-            ttls: self.ttls.snapshot_ttls(),
-        };
-        Ok(super::store::HaCapture {
-            capture,
-            cluster_id: self.cfg.node.cluster_id,
-            lineage_id: self.node.lineage_id(),
-            node_id: self.node.id(),
-            term,
-            applied_index: self.applied,
-            membership: self.node.membership_at(self.applied),
-            linearizable: false,
-        })
+    /// Atomic single-turn capture of the local applied state and Raft provenance.
+    pub(crate) fn capture_applied(
+        &self,
+    ) -> core::result::Result<super::capture::HaCapture, StoreError> {
+        super::capture::capture_replica(self, self.cfg.node.cluster_id, self.ttls.snapshot_ttls())
     }
 
     /// Lightweight metadata of the newest snapshot (published or installed). The

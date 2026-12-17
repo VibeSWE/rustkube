@@ -19,9 +19,9 @@ use rk_apiserver::rest::error_response;
 use rk_apiserver::{ApiError, Authorizer, AuthzAttributes, Decision};
 use rk_client_api::Identity;
 use rk_raft_store::RaftStore;
-use rk_raft_store::ha::{HaRaftStore, ReadConsistency};
+use rk_raft_store::ha::{HaRaftStore, ReadConsistency, Role};
 use rk_raft_store_snapshot::{CaptureMeta, SourceIdentity, SourceKind, write_mvcc_snapshot};
-use rk_store_api::Revision;
+use rk_store_api::{KvStore as _, Revision};
 use rk_wire::Method;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
@@ -137,10 +137,10 @@ impl ChannelWriter {
     }
 
     fn send_chunk(&mut self, chunk: Bytes) -> io::Result<()> {
-        match self
-            .handle
-            .block_on(tokio::time::timeout(self.stall_timeout, self.tx.send(Ok(chunk))))
-        {
+        match self.handle.block_on(tokio::time::timeout(
+            self.stall_timeout,
+            self.tx.send(Ok(chunk)),
+        )) {
             Ok(Ok(())) => Ok(()),
             Ok(Err(_)) => Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -208,14 +208,15 @@ fn spawn_stream(
         let _permit = permit;
         let tx_err = tx.clone();
         let mut cw = ChannelWriter::new(tx, handle, SNAPSHOT_WRITE_STALL_TIMEOUT);
-        let res = write_mvcc_snapshot(&mut cw, &capture, &meta, &identity, created).and_then(|_| {
-            cw.flush().map_err(|e| {
-                rk_raft_store_snapshot::Error::new(
-                    rk_raft_store_snapshot::ErrorKind::Io,
-                    format!("flush snapshot stream: {e}"),
-                )
-            })
-        });
+        let res =
+            write_mvcc_snapshot(&mut cw, &capture, &meta, &identity, created).and_then(|_| {
+                cw.flush().map_err(|e| {
+                    rk_raft_store_snapshot::Error::new(
+                        rk_raft_store_snapshot::ErrorKind::Io,
+                        format!("flush snapshot stream: {e}"),
+                    )
+                })
+            });
         if let Err(e) = res {
             let _ = tx_err.try_send(Err(io::Error::other(e.to_string())));
             let _ = (&caller, head_rev);
@@ -225,7 +226,10 @@ fn spawn_stream(
     });
     let mut builder = Response::builder()
         .status(StatusCode::OK)
-        .header(CONTENT_TYPE, HeaderValue::from_static(SNAPSHOT_CONTENT_TYPE))
+        .header(
+            CONTENT_TYPE,
+            HeaderValue::from_static(SNAPSHOT_CONTENT_TYPE),
+        )
         .header(CACHE_CONTROL, HeaderValue::from_static("no-store"))
         .header(
             "x-rustkube-snapshot-consistency",
@@ -234,9 +238,9 @@ fn spawn_stream(
     if let Ok(rev_val) = HeaderValue::from_str(&head_rev.to_string()) {
         builder = builder.header("x-rustkube-snapshot-revision", rev_val);
     }
-    builder.body(ResBody::FallibleChannel(rx)).unwrap_or_else(|_| {
-        Response::new(ResBody::Full(Some(Bytes::new())))
-    })
+    builder
+        .body(ResBody::FallibleChannel(rx))
+        .unwrap_or_else(|_| Response::new(ResBody::Full(Some(Bytes::new()))))
 }
 
 /// Handles `POST /raft/snapshot` on the authenticated API listener.
@@ -452,5 +456,95 @@ pub(super) async fn handle_raft_snapshot(
         linearizable,
         identity.username.clone(),
     );
+    (resp, 200, String::new())
+}
+
+/// Handles `GET /raft/status` on the authenticated API listener.
+pub(super) async fn handle_raft_status(
+    ha: &Arc<HaRaftStore>,
+    authz: &dyn Authorizer,
+    identity: &Identity,
+    method: Method,
+    accept: &str,
+) -> (Response<ResBody>, u16, String) {
+    if method != Method::Get {
+        let msg = "only GET is allowed on /raft/status".to_owned();
+        let resp = full(error_response(
+            accept,
+            &ApiError::from_status(rk_api_meta::Status::failure(
+                405,
+                "MethodNotAllowed",
+                msg.clone(),
+            )),
+        ));
+        return (resp, 405, msg);
+    }
+    let attrs = AuthzAttributes {
+        identity,
+        verb: "get",
+        resource_request: false,
+        api_group: "",
+        api_version: "",
+        resource: "",
+        subresource: "",
+        namespace: "",
+        name: "",
+        path: "/raft/status",
+        field_selector: "",
+        label_selector: "",
+    };
+    if let Decision::Deny(reason) = authz.authorize(&attrs) {
+        let msg = if reason.is_empty() {
+            format!(
+                "forbidden: User {:?} cannot get path \"/raft/status\"",
+                identity.username
+            )
+        } else {
+            format!(
+                "forbidden: User {:?} cannot get path \"/raft/status\": {reason}",
+                identity.username
+            )
+        };
+        let resp = full(error_response(
+            accept,
+            &ApiError::from_status(rk_api_meta::Status::failure(403, "Forbidden", msg.clone())),
+        ));
+        return (resp, 403, msg);
+    }
+    let store = Arc::clone(ha);
+    let sampled = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || store.status()),
+    )
+    .await;
+    let st = match sampled {
+        Ok(Ok(Ok(st))) => Some(st),
+        _ => None,
+    };
+    let (commit, applied) = ha.raft_indices();
+    let role = st.as_ref().map_or("unknown", |s| match s.role {
+        Role::Follower => "follower",
+        Role::PreCandidate => "pre-candidate",
+        Role::Candidate => "candidate",
+        Role::Leader => "leader",
+    });
+    let payload = serde_json::json!({
+        "id": ha.id(),
+        "role": role,
+        "term": st.as_ref().map_or_else(|| ha.term_hint(), |s| s.term),
+        "leader": st.as_ref().map_or_else(|| ha.leader_hint(), |s| s.leader),
+        "commit": st.as_ref().map_or(commit, |s| s.commit),
+        "applied": st.as_ref().map_or(applied, |s| s.applied),
+        "revision": ha.current_revision().get(),
+        "poisoned": st.as_ref().is_some_and(|s| s.poisoned) || ha.is_closed(),
+        "poison_reason": ha.poison_reason(),
+        "wal_v3_missing": st.as_ref().map_or_else(Vec::new, |s| s.wal_v3_missing.clone()),
+    });
+    let resp = full(rk_apiserver::RestResponse {
+        code: 200,
+        content_type: "application/json",
+        body: payload.to_string().into_bytes(),
+        ..rk_apiserver::RestResponse::default()
+    });
     (resp, 200, String::new())
 }

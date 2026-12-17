@@ -1449,13 +1449,15 @@ fn ha_capture_linearizable_from_follower_and_serializable_on_quorum_loss() {
     assert!(rev2 > rev);
 
     // Linearizable capture from the follower MUST include `rev2`.
-    let cap = wait_for("linearizable follower capture", Duration::from_secs(10), || {
-        match block_on(stores[&follower].capture_with(ReadConsistency::Linearizable)) {
+    let cap = wait_for(
+        "linearizable follower capture",
+        Duration::from_secs(10),
+        || match block_on(stores[&follower].capture_with(ReadConsistency::Linearizable)) {
             Ok(c) => Some(c),
             Err(StoreError::Transient(_)) => None,
             Err(e) => panic!("follower capture: {e:?}"),
-        }
-    });
+        },
+    );
     assert!(cap.linearizable);
     assert_eq!(cap.node_id, follower);
     assert_eq!(cap.cluster_id, CLUSTER);
@@ -1475,13 +1477,15 @@ fn ha_capture_linearizable_from_follower_and_serializable_on_quorum_loss() {
     );
 
     // Leader capture is also linearizable and monotonic.
-    let lcap = wait_for("linearizable leader capture", Duration::from_secs(10), || {
-        match block_on(stores[&leader].capture_with(ReadConsistency::Linearizable)) {
+    let lcap = wait_for(
+        "linearizable leader capture",
+        Duration::from_secs(10),
+        || match block_on(stores[&leader].capture_with(ReadConsistency::Linearizable)) {
             Ok(c) => Some(c),
             Err(StoreError::Transient(_)) => None,
             Err(e) => panic!("leader capture: {e:?}"),
-        }
-    });
+        },
+    );
     assert!(lcap.linearizable);
     assert!(lcap.capture.snapshot.revision() >= cap.capture.snapshot.revision());
 
@@ -1544,13 +1548,29 @@ fn bench_ha_capture_latency() {
     let leader = wait_leader(&stores);
     let follower = (1..=3).find(|&id| id != leader).unwrap();
     for i in 0..200 {
-        write(&stores[&leader], &format!("/registry/bench/{i:04}"), "payload-value");
+        write(
+            &stores[&leader],
+            &format!("/registry/bench/{i:04}"),
+            "payload-value",
+        );
     }
 
     for (label, node, consistency) in [
-        ("leader   linearizable", leader, ReadConsistency::Linearizable),
-        ("follower linearizable", follower, ReadConsistency::Linearizable),
-        ("follower serializable", follower, ReadConsistency::Serializable),
+        (
+            "leader   linearizable",
+            leader,
+            ReadConsistency::Linearizable,
+        ),
+        (
+            "follower linearizable",
+            follower,
+            ReadConsistency::Linearizable,
+        ),
+        (
+            "follower serializable",
+            follower,
+            ReadConsistency::Serializable,
+        ),
     ] {
         // Warmup
         for _ in 0..5 {

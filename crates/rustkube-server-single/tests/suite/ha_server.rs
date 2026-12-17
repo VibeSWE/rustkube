@@ -3078,7 +3078,10 @@ async fn ha_online_snapshot_from_follower_kms_rbac_and_quorum_loss() {
     .await
     .unwrap();
     assert_eq!(code, 405, "GET must be 405: {body}");
-    assert_eq!(hdrs.get("allow").and_then(|v| v.to_str().ok()), Some("POST"));
+    assert_eq!(
+        hdrs.get("allow").and_then(|v| v.to_str().ok()),
+        Some("POST")
+    );
 
     // 2. Invalid consistency -> 400.
     let (code, _, body) = https_call(
@@ -3106,7 +3109,13 @@ async fn ha_online_snapshot_from_follower_kms_rbac_and_quorum_loss() {
     )
     .await
     .unwrap();
-    assert_eq!(code, 409, "minRevision too high (body len {}): {:?}", body.len(), body.get(..120));
+    assert_eq!(
+        code,
+        409,
+        "minRevision too high (body len {}): {:?}",
+        body.len(),
+        body.get(..120)
+    );
 
     // 4. Unprivileged impersonated user -> 403 Forbidden.
     let (code, _, body) = https_call_with(
@@ -3225,13 +3234,29 @@ fn base64_encode(input: &[u8]) -> String {
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = u32::from(chunk[0]);
-        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
-        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
         let n = (b0 << 16) | (b1 << 8) | b2;
         out.push(TABLE[((n >> 18) & 63) as usize] as char);
         out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
     }
     out
 }

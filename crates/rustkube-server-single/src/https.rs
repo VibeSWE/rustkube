@@ -50,7 +50,7 @@ use rk_apiserver::{
     RestResponse, TlsConfig,
 };
 use rk_client_api::Identity;
-use rk_raft_store::ha::{HaRaftStore, Role};
+use rk_raft_store::ha::HaRaftStore;
 use rk_store_api::{KvStore, Revision};
 use rk_wire::{EventType, Method, WireFormat};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -1005,95 +1005,6 @@ async fn handle_metrics(
     (full(r), code, reason)
 }
 
-async fn handle_raft_status(
-    ha: &Arc<HaRaftStore>,
-    authz: &dyn Authorizer,
-    identity: &Identity,
-    method: Method,
-    accept: &str,
-) -> (Response<ResBody>, u16, String) {
-    if method != Method::Get {
-        let msg = "only GET is allowed on /raft/status".to_owned();
-        let resp = full(error_response(
-            accept,
-            &ApiError::from_status(rk_api_meta::Status::failure(
-                405,
-                "MethodNotAllowed",
-                msg.clone(),
-            )),
-        ));
-        return (resp, 405, msg);
-    }
-    let attrs = AuthzAttributes {
-        identity,
-        verb: "get",
-        resource_request: false,
-        api_group: "",
-        api_version: "",
-        resource: "",
-        subresource: "",
-        namespace: "",
-        name: "",
-        path: "/raft/status",
-        field_selector: "",
-        label_selector: "",
-    };
-    if let Decision::Deny(reason) = authz.authorize(&attrs) {
-        let msg = if reason.is_empty() {
-            format!(
-                "forbidden: User {:?} cannot get path \"/raft/status\"",
-                identity.username
-            )
-        } else {
-            format!(
-                "forbidden: User {:?} cannot get path \"/raft/status\": {reason}",
-                identity.username
-            )
-        };
-        let resp = full(error_response(
-            accept,
-            &ApiError::from_status(rk_api_meta::Status::failure(403, "Forbidden", msg.clone())),
-        ));
-        return (resp, 403, msg);
-    }
-    let store = Arc::clone(ha);
-    let sampled = tokio::time::timeout(
-        Duration::from_secs(2),
-        tokio::task::spawn_blocking(move || store.status()),
-    )
-    .await;
-    let st = match sampled {
-        Ok(Ok(Ok(st))) => Some(st),
-        _ => None,
-    };
-    let (commit, applied) = ha.raft_indices();
-    let role = st.as_ref().map_or("unknown", |s| match s.role {
-        Role::Follower => "follower",
-        Role::PreCandidate => "pre-candidate",
-        Role::Candidate => "candidate",
-        Role::Leader => "leader",
-    });
-    let payload = serde_json::json!({
-        "id": ha.id(),
-        "role": role,
-        "term": st.as_ref().map_or_else(|| ha.term_hint(), |s| s.term),
-        "leader": st.as_ref().map_or_else(|| ha.leader_hint(), |s| s.leader),
-        "commit": st.as_ref().map_or(commit, |s| s.commit),
-        "applied": st.as_ref().map_or(applied, |s| s.applied),
-        "revision": ha.current_revision().get(),
-        "poisoned": st.as_ref().is_some_and(|s| s.poisoned) || ha.is_closed(),
-        "poison_reason": ha.poison_reason(),
-        "wal_v3_missing": st.as_ref().map_or_else(Vec::new, |s| s.wal_v3_missing.clone()),
-    });
-    let resp = full(RestResponse {
-        code: 200,
-        content_type: "application/json",
-        body: payload.to_string().into_bytes(),
-        ..RestResponse::default()
-    });
-    (resp, 200, String::new())
-}
-
 fn readyz_degraded_reason<S: KvStore>(
     shared: &Shared<S>,
 ) -> Option<std::borrow::Cow<'static, str>> {
@@ -1800,7 +1711,7 @@ where
     if decoded_path == "/raft/status" && shared.kind != ListenerKind::Metrics {
         if let Some(ha) = &shared.ha_store {
             let accept = header_list_cow(&parts.headers, &http::header::ACCEPT);
-            let (response, status_code, reason) = Box::pin(handle_raft_status(
+            let (response, status_code, reason) = Box::pin(snapshot::handle_raft_status(
                 ha,
                 &*shared.authz,
                 &identity,

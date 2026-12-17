@@ -39,14 +39,14 @@ use crate::error::{ErrorKind, Result, err};
 use crate::ha::conf::{ConfChange, Membership, NodeId};
 use crate::ha::driver::{HaDriver, MonotonicClock, RaftTransport};
 use crate::ha::msg::Message;
-use crate::ha::node::{PersistJob, Role};
+use crate::ha::node::PersistJob;
 use crate::ha::observe::{
     FOREIGN_PEER_REPORT_MS, ForeignMismatch, READ_FAILURE_REPORT_MS, RaftObservation, RaftObserver,
     SLOW_PERSIST_MS, TransitionLog, millis,
 };
 use crate::ha::persist::{PersistDone, PersistFailure, WalWriter, superseded_jobs};
 use crate::ha::replica::{
-    HaConfig, MvccSlot, Replica, ReplicaStats, ReqId, Request, Response, SnapshotInstallResult,
+    HaConfig, MvccSlot, Replica, ReqId, Request, Response, SnapshotInstallResult,
     SnapshotInstallTask, SnapshotLoadResult, SnapshotLoadTask,
 };
 use crate::ha::snapshot::{RunOutcome, SnapshotRun, SnapshotTask};
@@ -118,56 +118,7 @@ impl HaStoreConfig {
     }
 }
 
-/// A point-in-time view of the replica.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HaStatus {
-    /// This replica.
-    pub id: NodeId,
-    /// Role.
-    pub role: Role,
-    /// Current term.
-    pub term: u64,
-    /// Known leader (`0`: none).
-    pub leader: NodeId,
-    /// Commit index.
-    pub commit: u64,
-    /// Applied index.
-    pub applied: u64,
-    /// Membership in effect.
-    pub membership: Membership,
-    /// Stopped after a fatal error.
-    pub poisoned: bool,
-    /// Why it stopped (`None` while it runs).
-    pub poison_reason: Option<String>,
-    /// Configured members that have not advertised WAL v3 support: log entries over
-    /// [`crate::ha::replica::LEGACY_WAL_ENTRY_BYTES`] are refused while non-empty (F-022).
-    pub wal_v3_missing: Vec<NodeId>,
-    /// Counters.
-    pub stats: ReplicaStats,
-}
-
-/// Atomic point-in-time capture of an HA replica's applied state and Raft provenance,
-/// taken within one event-loop turn so `capture.snapshot`, `compacted_rev`, `ttls`,
-/// `applied_index`, `term`, and `membership` all refer to the exact same applied state.
-#[derive(Clone, Debug)]
-pub struct HaCapture {
-    /// Applied MVCC snapshot, replicated compaction floor, and active TTL table.
-    pub capture: crate::StoreCapture,
-    /// Cluster ID configured on the replica.
-    pub cluster_id: u64,
-    /// Cluster lineage ID (`0` only before an established lineage).
-    pub lineage_id: u64,
-    /// Producing replica's node ID.
-    pub node_id: NodeId,
-    /// Raft term of `applied_index` (`0` when `applied_index == 0`).
-    pub term: u64,
-    /// Last Raft log index applied to `capture.snapshot`.
-    pub applied_index: u64,
-    /// Membership in effect at `applied_index`.
-    pub membership: Membership,
-    /// `true` when a linearizable `ReadIndex` barrier completed before this capture.
-    pub linearizable: bool,
-}
+pub use super::capture::HaStatus;
 
 type Shot = Arc<OneShot<Response>>;
 
@@ -179,7 +130,7 @@ enum Cmd {
     SnapLoaded(SnapshotLoadResult),
     SnapInstalled(SnapshotInstallResult),
     Status(Arc<OneShot<Option<HaStatus>>>),
-    Capture(Arc<OneShot<Option<core::result::Result<HaCapture, StoreError>>>>),
+    Capture(Arc<OneShot<Option<core::result::Result<super::capture::HaCapture, StoreError>>>>),
     Snapshot,
     SetPeer(NodeId, Option<SocketAddr>),
 }
@@ -985,41 +936,23 @@ impl HaRaftStore {
         self.submit(Request::Read, map_read)
     }
 
-    /// Atomically captures the replica's applied state, compaction floor, active TTLs,
-    /// and Raft provenance (`term`, `applied_index`, `membership`, `cluster_id`) without
-    /// writing to disk or touching `CheckpointStore`.
-    ///
-    /// With [`ReadConsistency::Linearizable`], first completes a `ReadIndex` barrier
-    /// (forwarded to the leader when called on a follower) so every write acknowledged
-    /// before this call started is included. With [`ReadConsistency::Serializable`],
-    /// captures the local applied state directly (useful for emergency rescue when quorum
-    /// is lost).
+    /// Atomically captures applied state and Raft provenance (`ReadIndex` or local).
     pub async fn capture_with(
         &self,
-        consistency: ReadConsistency,
-    ) -> core::result::Result<HaCapture, StoreError> {
-        self.shared.fence()?;
-        let barrier_rev = match consistency {
-            ReadConsistency::Linearizable => Some(self.read_barrier().await?),
-            ReadConsistency::Serializable => None,
-        };
-        self.shared.fence()?;
+        c: ReadConsistency,
+    ) -> core::result::Result<super::capture::HaCapture, StoreError> {
+        super::capture::capture_store(self, c).await
+    }
+    pub(crate) async fn capture_local_async(
+        &self,
+    ) -> core::result::Result<super::capture::HaCapture, StoreError> {
         let shot = OneShot::new();
         if !self.shared.offer(Cmd::Capture(Arc::clone(&shot))) {
             return Err(if self.is_closed() { SHUT_DOWN } else { BUSY });
         }
-        let mut cap = core::future::poll_fn(|cx| shot.poll(cx))
+        core::future::poll_fn(|cx| shot.poll(cx))
             .await
-            .ok_or(SHUT_DOWN)??;
-        if let Some(min_rev) = barrier_rev {
-            if cap.capture.snapshot.revision() < min_rev {
-                return Err(StoreError::Transient(
-                    "captured snapshot revision fell behind read barrier",
-                ));
-            }
-            cap.linearizable = true;
-        }
-        Ok(cap)
+            .ok_or(SHUT_DOWN)?
     }
 
     /// Configured default [`ReadConsistency`] for [`KvStore`] reads on this handle.

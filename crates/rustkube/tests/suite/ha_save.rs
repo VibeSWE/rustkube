@@ -168,7 +168,10 @@ fn the_real_binary_saves_online_snapshot_via_kubeconfig_and_enforces_fences() {
     let kc = data_dir.join("admin.kubeconfig");
     let deadline = Instant::now() + Duration::from_secs(30);
     while !kc.exists() {
-        assert!(Instant::now() < deadline, "server did not write admin.kubeconfig");
+        assert!(
+            Instant::now() < deadline,
+            "server did not write admin.kubeconfig"
+        );
         if let Some(st) = srv.try_wait().unwrap() {
             panic!("server exited early: {st}");
         }
@@ -222,7 +225,14 @@ fn the_real_binary_saves_online_snapshot_via_kubeconfig_and_enforces_fences() {
 
     // Without --force, existing file is refused (exit 4).
     let dup = Command::new(env!("CARGO_BIN_EXE_rustkube"))
-        .args(["ctl", "snapshot", "save", s(&out_file), "--kubeconfig", s(&kc)])
+        .args([
+            "ctl",
+            "snapshot",
+            "save",
+            s(&out_file),
+            "--kubeconfig",
+            s(&kc),
+        ])
         .gated_output()
         .unwrap();
     assert_eq!(dup.status.code(), Some(4), "{dup:?}");
