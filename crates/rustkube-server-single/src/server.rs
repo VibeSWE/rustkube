@@ -1333,6 +1333,7 @@ where
         &pipeline,
         (!disable_agent).then(|| local_node_metrics_source(&config, &pipeline)),
         &pki,
+        config.allow_loopback_kubelet_metrics,
         bg_shutdown.signal(),
     ));
     let node_graph_sig = bg_shutdown.signal();
@@ -2967,6 +2968,7 @@ async fn start_ha_control_plane(
         &pipeline,
         None,
         &pki,
+        config.allow_loopback_kubelet_metrics,
         bg_shutdown.signal(),
     ));
     if config.enable_aggregation {
@@ -4556,6 +4558,7 @@ fn spawn_metrics_node_sources<S: KvStore + 'static>(
     pipeline: &Arc<ApiPipeline<S>>,
     local: Option<Arc<dyn rk_metrics_api::MetricsSource>>,
     pki: &ClusterPki,
+    allow_loopback: bool,
     signal: ShutdownSignal,
 ) -> Option<JoinHandle<()>> {
     use crate::node_metrics::remote::{kubelet_scrape_tls, spawn_node_sources};
@@ -4566,6 +4569,7 @@ fn spawn_metrics_node_sources<S: KvStore + 'static>(
             Arc::downgrade(pipeline),
             local,
             tls,
+            allow_loopback,
             signal,
         )),
         Err(e) => {

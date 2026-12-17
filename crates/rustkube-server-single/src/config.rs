@@ -615,6 +615,13 @@ pub struct ServerConfig {
     /// Upstream `kube-aggregator` dials it (metrics-server's stock manifest
     /// relies on that): set this to accept that risk.
     pub allow_insecure_apiservice_tls: bool,
+    /// Allow the built-in `metrics.k8s.io` kubelet scraper to dial loopback
+    /// `Node.status.addresses` (`127.0.0.0/8`, `::1`; default `false`).
+    /// Production always refuses non-global-unicast kubelet addresses to
+    /// prevent SSRF; co-hosted loopback test harnesses opt in here while
+    /// link-local, unspecified, multicast, broadcast, and IPv4-mapped IPv6
+    /// addresses remain refused.
+    pub allow_loopback_kubelet_metrics: bool,
     /// Periodic time-based MVCC history compaction policy
     /// (`--compaction-interval`, `--compaction-retention`). Defaults to `5m`
     /// interval and `5m` retention; setting `interval = 0` disables periodic
@@ -1158,6 +1165,7 @@ impl ServerConfig {
             service_account_issuers: Vec::new(),
             service_account_jwks_uri: None,
             allow_insecure_apiservice_tls: false,
+            allow_loopback_kubelet_metrics: false,
             compaction: rk_apiserver::CompactionConfig::default(),
             history: crate::history::HistoryBudget::default(),
             event_ttl: DEFAULT_EVENT_TTL,

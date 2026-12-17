@@ -25,7 +25,9 @@ use rk_store_api::KvStore;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use tokio::task::JoinHandle;
 
-use super::cluster::{HealthChange, KubeletTarget, ScrapeHealth, SourceSet, plan_targets};
+use super::cluster::{
+    HealthChange, KubeletTarget, ScrapeHealth, SourceSet, plan_targets_with_loopback,
+};
 use crate::authz::USER_APISERVER_KUBELET_CLIENT;
 use crate::error::{ServerError, err_server};
 use crate::log;
@@ -248,6 +250,7 @@ pub fn spawn_node_sources<S: KvStore + 'static>(
     pipeline: Weak<ApiPipeline<S>>,
     local: Option<Arc<dyn MetricsSource>>,
     tls: Arc<KubeletScrapeTls>,
+    allow_loopback: bool,
     mut signal: ShutdownSignal,
 ) -> JoinHandle<()> {
     let local_name = local.as_ref().map(|s| s.node_name().to_owned());
@@ -267,7 +270,12 @@ pub fn spawn_node_sources<S: KvStore + 'static>(
             match listed {
                 Ok((_, nodes)) => {
                     list_failing = false;
-                    let plan = plan_targets(&nodes, local_name.as_deref(), &KUBELET_ADDRESS_TYPES);
+                    let plan = plan_targets_with_loopback(
+                        &nodes,
+                        local_name.as_deref(),
+                        &KUBELET_ADDRESS_TYPES,
+                        allow_loopback,
+                    );
                     let mut built: Vec<(KubeletTarget, Arc<dyn MetricsSource>)> =
                         Vec::with_capacity(plan.len());
                     for t in plan {
