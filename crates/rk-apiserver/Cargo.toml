@@ -65,6 +65,7 @@ rk-stream.workspace = true
 rk-metrics-api.workspace = true
 rk-apiserver-openapi.workspace = true
 rk-apiserver-presentation.workspace = true
+arc-swap.workspace = true
 bytes.workspace = true
 base64 = "0.22"
 # `openapi.gz` bundles (bounded decompression) + gzip/zstd content-coding.
