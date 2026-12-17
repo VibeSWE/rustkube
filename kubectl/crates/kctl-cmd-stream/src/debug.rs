@@ -221,12 +221,25 @@ async fn debug_pod_ephemeral(
         let target_patch = string_field_doc("targetContainerName", target)?;
         container = merge_docs(&container, &target_patch)?;
     }
-    let patch = wrap_ephemeral_patch(&container)?;
-    let path = format!(
-        "/api/v1/namespaces/{}/pods/{}/ephemeralcontainers",
+    let pod_path = format!(
+        "/api/v1/namespaces/{}/pods/{}",
         percent_encode_path_segment(&namespace),
         percent_encode_path_segment(pod)
     );
+    let has_existing_ephemeral = match client.raw_get(&pod_path, MIME_JSON, None).await {
+        Ok(resp) => resp
+            .json_doc()
+            .ok()
+            .and_then(|doc| {
+                let spec = doc.get_field(doc.root(), "spec")?;
+                let list = doc.get_field(spec, "ephemeralContainers")?;
+                Some(doc.array(list).is_some())
+            })
+            .unwrap_or(false),
+        Err(error) => return Err(CmdError::from(error)),
+    };
+    let patch = wrap_ephemeral_json_patch(&container, has_existing_ephemeral)?;
+    let path = format!("{pod_path}/ephemeralcontainers");
     let response = send_raw_http(
         client,
         RawHttpRequest {
@@ -235,7 +248,7 @@ async fn debug_pod_ephemeral(
             headers: vec![
                 (
                     "content-type".to_owned(),
-                    "application/strategic-merge-patch+json".to_owned(),
+                    "application/json-patch+json".to_owned(),
                 ),
                 ("accept".to_owned(), MIME_JSON.to_owned()),
             ],
@@ -477,14 +490,25 @@ fn build_container_doc(
     merge_docs(&container, &name_patch)
 }
 
-fn wrap_ephemeral_patch(container: &DynDoc) -> Result<Vec<u8>, CmdError> {
+fn wrap_ephemeral_json_patch(container: &DynDoc, append: bool) -> Result<Vec<u8>, CmdError> {
     let mut out = DynDoc::new_null();
     {
         let mut builder = out.builder();
+        let op = builder.push_str("add");
         let container_id = builder.copy_subtree(container, container.root());
-        let containers = builder.push_array(&[container_id]);
-        let spec = builder.push_object(&[("ephemeralContainers", containers)])?;
-        let root = builder.push_object(&[("spec", spec)])?;
+        let (path, value) = if append {
+            (
+                builder.push_str("/spec/ephemeralContainers/-"),
+                container_id,
+            )
+        } else {
+            (
+                builder.push_str("/spec/ephemeralContainers"),
+                builder.push_array(&[container_id]),
+            )
+        };
+        let entry = builder.push_object(&[("op", op), ("path", path), ("value", value)])?;
+        let root = builder.push_array(&[entry]);
         builder.set_root(root);
     }
     kctl_cmd_core::manifest::doc_to_json_bytes(&out)

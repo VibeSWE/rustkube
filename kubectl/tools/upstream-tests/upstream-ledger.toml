@@ -224,7 +224,7 @@ suite = "debug"
 
 [[tests]]
 id = "upstream-cmd/debug/run_kubectl_debug_custom_profile_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "debug"
 
@@ -266,7 +266,7 @@ suite = "debug"
 
 [[tests]]
 id = "upstream-cmd/debug/run_kubectl_debug_restricted_tests"
-status = "pending"
+status = "pass"
 track = "upstream-cmd"
 suite = "debug"
 

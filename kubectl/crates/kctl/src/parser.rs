@@ -1155,6 +1155,10 @@ fn parse_delete(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, K
             args.timeout = Some(value.to_owned());
             continue;
         }
+        if let Some(inline) = match_long(arg, "--wait") {
+            args.wait = take_bool(&mut idx, inline, "--wait")?;
+            continue;
+        }
         if let Some(inline) = match_long(arg, "--cascade") {
             let value = take_value(rest, &mut idx, inline, "--cascade")?;
             args.cascade = Some(value.to_owned());

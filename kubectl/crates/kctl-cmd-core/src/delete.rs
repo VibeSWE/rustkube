@@ -1,8 +1,9 @@
 //! `kctl delete` command for named resources, selectors, `--all`, and manifest sources.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
-use kctl_client::{DeleteOptions, KubeClient, ListOptions};
+use kctl_client::{DeleteOptions, GetOptions, KubeClient, ListOptions};
 use kctl_discovery::ApiResource;
 
 use crate::context::CommandContext;
@@ -13,7 +14,8 @@ use crate::manifest::{
 };
 
 /// Arguments for the `delete` command.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct DeleteArgs {
     /// Resource type tokens (comma-separated, `resource/name` syntax supported).
     pub resources: Vec<String>,
@@ -49,6 +51,33 @@ pub struct DeleteArgs {
     pub all_namespaces: bool,
     /// Optional Go-style delete timeout (`30s`, `1m`, `500ms`, `0s`).
     pub timeout: Option<String>,
+    /// When `true` (upstream default), wait for deleted objects to be gone before returning.
+    pub wait: bool,
+}
+
+impl Default for DeleteArgs {
+    fn default() -> Self {
+        Self {
+            resources: Vec::new(),
+            names: Vec::new(),
+            filename: None,
+            extra_filenames: Vec::new(),
+            filename_recursive: false,
+            kustomize: None,
+            load_restrictor: None,
+            selector: None,
+            all: false,
+            ignore_not_found: false,
+            grace_period: None,
+            force: false,
+            cascade: None,
+            dry_run: DryRunMode::None,
+            namespace: None,
+            all_namespaces: false,
+            timeout: None,
+            wait: true,
+        }
+    }
 }
 
 fn parse_cascade(value: Option<&str>) -> Result<Option<String>, CmdError> {
@@ -308,7 +337,57 @@ async fn delete_one(
         if is_crd_resource(resource) {
             ctx.invalidate_discovery_cache();
         }
+        if args.wait && args.dry_run == DryRunMode::None {
+            let max_wait = match args.timeout.as_deref() {
+                Some(raw) => {
+                    let parsed = crate::wait::parse_duration(raw)?;
+                    if parsed.is_zero() {
+                        Duration::from_secs(60)
+                    } else {
+                        parsed
+                    }
+                }
+                None => Duration::from_secs(60),
+            };
+            wait_until_deleted(client, resource, namespace, name, max_wait).await?;
+        }
     }
     let line = format!("{} \"{name}\" deleted{suffix}", singular_name(resource));
     write_status_line(out, &line)
+}
+
+async fn wait_until_deleted(
+    client: &KubeClient,
+    resource: &ApiResource,
+    namespace: Option<&str>,
+    name: &str,
+    timeout: Duration,
+) -> Result<(), CmdError> {
+    let deadline = Instant::now() + timeout;
+    let gvr = resource.gvr();
+    let opts = GetOptions {
+        accept: Some(kctl_wire::MIME_JSON.to_owned()),
+        ..GetOptions::default()
+    };
+    loop {
+        match client.get(&gvr, namespace, name, &opts).await {
+            Ok(_) => {}
+            Err(error) if error.kind() == kctl_client::ClientErrorKind::NotFound => {
+                return Ok(());
+            }
+            Err(error) => return Err(CmdError::from(error)),
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(err_cold(
+                CmdErrorKind::Timeout,
+                format!(
+                    "timed out waiting for deletion of {}/{name}",
+                    singular_name(resource)
+                ),
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        tokio::time::sleep(remaining.min(Duration::from_millis(50))).await;
+    }
 }

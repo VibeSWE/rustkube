@@ -1465,13 +1465,22 @@ async fn debug_ephemeral_container_and_node_pod() {
 
 fn first_ephemeral_container(patch: &str) -> DynDoc {
     let doc: DynDoc = parse_json(patch.as_bytes(), ParseLimits::default()).expect("patch json");
-    let spec = doc.get_field(doc.root(), "spec").expect("spec");
-    let containers = doc
-        .get_field(spec, "ephemeralContainers")
-        .and_then(|id| doc.array(id))
-        .expect("ephemeralContainers");
-    assert_eq!(containers.len(), 1);
-    let container_id = containers[0];
+    let ops = doc.array(doc.root()).expect("json patch array");
+    assert_eq!(ops.len(), 1);
+    let op = ops[0];
+    let path = doc
+        .get_field(op, "path")
+        .and_then(|id| doc.as_str(id))
+        .expect("patch path");
+    let value = doc.get_field(op, "value").expect("patch value");
+    let container_id = if path == "/spec/ephemeralContainers/-" {
+        value
+    } else {
+        assert_eq!(path, "/spec/ephemeralContainers");
+        let containers = doc.array(value).expect("ephemeralContainers array");
+        assert_eq!(containers.len(), 1);
+        containers[0]
+    };
     let mut container = DynDoc::new_null();
     let root = {
         let mut builder = container.builder();
