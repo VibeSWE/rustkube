@@ -831,6 +831,29 @@ pub mod etcdserverpb {
         pub hash: u32,
     }
 
+    /// Request to stream a full bbolt snapshot (`/etcdserverpb.Maintenance/Snapshot`).
+    #[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
+    pub struct SnapshotRequest {}
+
+    /// One chunk of a streamed bbolt snapshot (`/etcdserverpb.Maintenance/Snapshot`).
+    ///
+    /// Wire-compatible with upstream `etcdserverpb.SnapshotResponse`: `blob` carries
+    /// raw bbolt pages (`0..pgid`, without the 32-byte SHA-256 trailer, which
+    /// `etcdctl snapshot save` computes and appends itself), and `remaining_bytes`
+    /// reaches `0` on the final message.
+    #[derive(Clone, PartialEq, Eq, prost::Message)]
+    pub struct SnapshotResponse {
+        /// Response header (populated on the first chunk; optional thereafter).
+        #[prost(message, optional, tag = "1")]
+        pub header: Option<ResponseHeader>,
+        /// Number of snapshot bytes remaining after this chunk (`0` on the final chunk).
+        #[prost(uint64, tag = "2")]
+        pub remaining_bytes: u64,
+        /// Next contiguous chunk of raw bbolt database bytes.
+        #[prost(bytes = "bytes", tag = "3")]
+        pub blob: bytes::Bytes,
+    }
+
     /// Request to hash the MVCC key-value store at `revision`.
     #[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
     pub struct HashKvRequest {

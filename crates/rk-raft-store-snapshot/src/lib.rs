@@ -139,6 +139,7 @@
 )]
 
 pub mod error;
+pub mod etcd_bolt;
 pub mod format;
 pub(crate) mod fsx;
 pub(crate) mod guard;

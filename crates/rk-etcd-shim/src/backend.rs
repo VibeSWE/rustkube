@@ -369,6 +369,39 @@ impl<S: KvStore> EtcdBackend<S> {
         &self.store
     }
 
+    pub(crate) fn cluster_hook(&self) -> Option<&Arc<HaClusterHook>> {
+        self.cluster.as_ref()
+    }
+
+    pub(crate) fn shutdown_receiver(&self) -> watch::Receiver<bool> {
+        self.shutdown.subscribe()
+    }
+
+    pub(crate) async fn snapshot_export_entries(
+        &self,
+    ) -> ShimResult<(
+        Vec<rk_raft_store_snapshot::etcd_bolt::ExportKv>,
+        Vec<rk_raft_store_snapshot::etcd_bolt::ExportLease>,
+        u64,
+        u64,
+    )> {
+        let (page, leases, valid, entry_leases, compact) = {
+            let _guard = self.rw_lock.read().await;
+            let page = self
+                .store
+                .list_page(b"", None, 0, None)
+                .await
+                .map_err(error::map_store_error)?;
+            let (leases, valid) = crate::snapshot::collect_leases(&self.leases);
+            let entry_leases = crate::snapshot::collect_entry_leases(&self.leases, &page.entries);
+            let compact = self.effective_compact_rev();
+            (page, leases, valid, entry_leases, compact)
+        };
+        let head = page.rev.get().max(1);
+        let kvs = crate::snapshot::entries_from_page(&page.entries, &entry_leases, &valid, head);
+        Ok((kvs, leases, head, compact.min(head)))
+    }
+
     /// The wrapped [`KvStore`] with its native (RustKube) revision numbering.
     pub fn raw_store(&self) -> &Arc<S> {
         self.store.inner()

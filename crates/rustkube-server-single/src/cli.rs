@@ -270,6 +270,9 @@ Options:
   --wal-fdatasync              Use buffered fdatasync instead of WAL startup probe
   --compaction-interval <DUR>  Periodic MVCC compaction interval, 0 disables (default: 5m)
   --compaction-retention <DUR> MVCC history retention before compaction, >= interval (default: 5m)
+  --snapshot-interval <DUR>    Periodic online RKSNAP backup interval, 0 disables (default: 0)
+  --snapshot-dir <PATH>        Directory for scheduled snapshots (default: <data-dir>/snapshots)
+  --snapshot-retention <N>     Number of scheduled snapshots to retain after each save (default: 5)
   --event-ttl <DUR>            Amount of time to retain Events, 0 disables (default: 1h)
   --history-min-age <DUR>      Keep MVCC history this young past the soft caps, so watches
                                and list continues from it never get 410 (default: 75s,
@@ -884,15 +887,9 @@ fn apply_extra_flag(
             cfg.service_account_jwks_uri = (!value.is_empty()).then(|| value.to_owned());
             Some(Ok(()))
         }
-        "--compaction-interval" => Some(parse_duration(flag, value).map(|d| {
-            cfg.compaction.interval = d;
-        })),
-        "--compaction-retention" => Some(parse_duration(flag, value).map(|d| {
-            cfg.compaction.retention = d;
-        })),
-        "--event-ttl" => Some(parse_duration(flag, value).map(|d| {
-            cfg.event_ttl = d;
-        })),
+        f if f.starts_with("--compaction-") => crate::mvcc_compactor::apply(cfg, f, value),
+        f if f.starts_with("--snapshot-") => crate::snapshot_scheduler::apply(cfg, f, value),
+        "--event-ttl" => Some(parse_duration(flag, value).map(|d| cfg.event_ttl = d)),
         "--dns-mode" => Some(crate::dns::DnsMode::parse(value).map(|m| cfg.dns_mode = m)),
         "--in-process-dns-bind" => Some(
             value

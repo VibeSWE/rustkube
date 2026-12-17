@@ -24,6 +24,7 @@ pub mod proto;
 pub mod range;
 pub mod revision;
 pub mod service;
+pub mod snapshot;
 pub mod watch;
 
 use std::net::SocketAddr;

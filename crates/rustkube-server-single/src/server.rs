@@ -1372,6 +1372,12 @@ where
             bg_shutdown.signal(),
         ));
     }
+    bg_tasks.extend(crate::snapshot_scheduler::spawn_snapshot_scheduler(
+        store.clone(),
+        &config.snapshot_schedule,
+        &config.data_dir,
+        bg_shutdown.signal(),
+    ));
     bg_tasks.extend(crate::mvcc_stats::spawn_if_enabled(
         &store,
         bg_shutdown.signal(),
@@ -3073,6 +3079,12 @@ async fn start_ha_control_plane(
             bg_shutdown.signal(),
         ));
     }
+    bg_tasks.extend(crate::snapshot_scheduler::spawn_snapshot_scheduler(
+        store.clone(),
+        &config.snapshot_schedule,
+        &config.data_dir,
+        bg_shutdown.signal(),
+    ));
     bg_tasks.extend(crate::mvcc_stats::spawn_if_enabled(
         &store,
         bg_shutdown.signal(),
