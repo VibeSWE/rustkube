@@ -609,7 +609,7 @@ pub(crate) fn decode_builtin(id: ResourceId, raw: &[u8]) -> Result<Decoded, Stri
     }
 }
 
-fn valid_clean_abs_pv_path(raw: &str) -> bool {
+pub(super) fn valid_clean_abs_pv_path(raw: &str) -> bool {
     if raw.is_empty() || raw.contains('\0') {
         return false;
     }
@@ -1468,7 +1468,7 @@ consumer to the replacement, then take the snapshot again";
 /// RC16FA-07-A: folds `stringData` into `data` with the API server's
 /// precedence (a `stringData` key wins, as on every write and read: upstream
 /// `core/v1` conversion) and drops it. Returns whether `sec` changed.
-fn normalize_secret(sec: &mut Secret) -> bool {
+pub(super) fn normalize_secret(sec: &mut Secret) -> bool {
     let Some(strings) = sec.string_data.take() else {
         return false;
     };

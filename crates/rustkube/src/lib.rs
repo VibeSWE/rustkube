@@ -14,6 +14,7 @@
 //! rustkube ctl ps   [--runtime-socket PATH] [-a|--all] [--pod UID] [-o json] [-q]
 //! rustkube ctl logs [--runtime-socket PATH] [--tail N] [-t|--timestamps] <CONTAINER-ID>
 //! rustkube ctl exec [--runtime-socket PATH] [-i] [-t] <CONTAINER-ID> [--] <CMD> [ARG…]
+//! rustkube migrate preflight [SOURCE] [flags] [-o json]
 //! rustkube migrate import-snapshot <SOURCE> --data-dir DIR [--format F] [--dry-run] [--force] [-o json]
 //! rustkube server --single-node [OPTIONS]     (also: rustkube --single-node [OPTIONS])
 //! rustkube agent --server URL --ca-cert PEM --bootstrap-token ID.SECRET --node-name NAME [OPTIONS]
@@ -109,6 +110,7 @@ commands:
   ctl snapshot save|restore|verify|status   portable, checksummed store snapshots
   ctl pods|ps|logs|exec                     inspect the native rustkube-rt runtime (no CRI facade)
                                             over --runtime-socket (default /run/rustkube/rt.sock)
+  migrate preflight [SOURCE]                read-only K3s-to-RustKube cutover preflight check
   migrate import-snapshot <SOURCE>          import an etcd / K3s state.db / JSON snapshot
   migrate export-snapshot <RKSNAP>          export a verified RKSNAP to a K3s etcd v3 snapshot
   migrate verify-export   <SNAPSHOT>        verify an exported K3s etcd snapshot + manifest

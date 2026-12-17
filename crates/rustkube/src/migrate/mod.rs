@@ -48,13 +48,23 @@ pub mod hpa;
 pub mod import_baseline;
 pub mod import_kms;
 pub mod plan;
+pub mod preflight;
 pub mod source;
 pub mod sqlite;
 pub mod write;
 
 /// `rustkube migrate --help`.
 pub const USAGE: &str = "\
-usage: rustkube migrate import-snapshot <SOURCE> [--data-dir DIR] [flags]
+usage:
+  rustkube migrate preflight       [SOURCE] [flags]
+  rustkube migrate import-snapshot <SOURCE> [--data-dir DIR] [flags]
+  rustkube migrate export-snapshot <RKSNAP> [--out FILE] [flags]
+  rustkube migrate verify-export   <SNAPSHOT> [--manifest FILE] [flags]
+
+  `preflight` runs a strictly read-only, offline-capable cutover readiness check
+  (CNI, registries, local-path PVs, ownership handoff, hostPath inventory, legacy
+  SA tokens, K3s HelmCharts, duplicate provisioners, and backup coverage). Run
+  `rustkube migrate preflight --help` for details.
 
   Imports a cluster snapshot into a fresh rustkube-server-single data dir
   (<DIR>/store plus a sealed <DIR>/rk-cluster.manifest binding its checkpoint), then
@@ -455,6 +465,9 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
             USAGE,
         );
     };
+    if cmd == "preflight" {
+        return preflight::run(rest, out, err);
+    }
     if cmd == "export-snapshot" {
         return export_cli::run_export(rest, out, err);
     }
@@ -466,7 +479,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     }
     if cmd != "import-snapshot" {
         let msg = format!(
-            "unknown migrate command `{cmd}` (expected `import-snapshot`, `export-snapshot`, or `verify-export`)"
+            "unknown migrate command `{cmd}` (expected `preflight`, `import-snapshot`, `export-snapshot`, or `verify-export`)"
         );
         return usage_or_json(out, err, as_json, "migrate", &msg, USAGE);
     }

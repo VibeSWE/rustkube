@@ -272,14 +272,14 @@ fn is_import_manifest(m: &ClusterManifest) -> bool {
 
 /// What an interrupted import left in the target, as [`check_target`] found it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct Leftovers {
+pub(super) struct Leftovers {
     /// A verified [`IMPORT_PENDING_FILE`] marker.
-    marker: bool,
+    pub(super) marker: bool,
     /// An import manifest (only ever accepted together with the marker).
-    manifest: bool,
+    pub(super) manifest: bool,
     /// Staging directories of interrupted attempts (RC16FA-02-E): accepted only with
     /// `--force`, never read, moved or removed.
-    staging: Vec<String>,
+    pub(super) staging: Vec<String>,
 }
 
 /// Whether `name` is a staging directory name this import makes ([`nonce`]).
@@ -323,7 +323,7 @@ fn target_entries(dir: &Path) -> Result<Option<Vec<String>>, Error> {
 /// RC16FA-08 / RC16FA-02-A / RC16FA-08-C: refuses every target except an absent or
 /// empty data dir and, with `force`, one holding only an interrupted import's
 /// leftovers (see the module docs); returns those leftovers.
-fn check_target(data_dir: &Path, force: bool) -> Result<Leftovers, Error> {
+pub(super) fn check_target(data_dir: &Path, force: bool) -> Result<Leftovers, Error> {
     let refuse = |why: String| {
         Error::new(
             ErrorKind::Refused,
