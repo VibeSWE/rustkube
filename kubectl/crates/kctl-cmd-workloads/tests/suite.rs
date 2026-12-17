@@ -2517,7 +2517,10 @@ async fn edit_subresource_status_hits_status_path() {
         requests
             .iter()
             .any(|request| request.method == Method::PATCH
-                && request.uri == "/api/v1/namespaces/default/pods/sub-edit/status"),
+                && request
+                    .uri
+                    .starts_with("/api/v1/namespaces/default/pods/sub-edit/status")
+                && request.uri.contains("fieldManager=kubectl-edit")),
         "expected PATCH on status subresource, got {requests:?}"
     );
     if let Err(_error) = fs::remove_file(&script) {}
@@ -4434,4 +4437,172 @@ async fn certificate_approve_from_filename_resolves_csr_name() {
     let first = csr.array(conditions).unwrap()[0];
     assert_eq!(jstr_pod(&csr, first, "type"), Some("Approved"));
     assert_eq!(jstr_pod(&csr, first, "reason"), Some("KubectlApprove"));
+}
+
+#[tokio::test]
+async fn run_validates_image_reference() {
+    let (_server, _mock, ctx) = harness().await;
+    let mut out = Vec::new();
+    let error = run_run(
+        &ctx,
+        &RunArgs {
+            name: "invalid-image".to_owned(),
+            image: "InvalidImageName".to_owned(),
+            ..RunArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect_err("invalid image name must fail");
+    assert_eq!(
+        error.detail(),
+        "invalid image name \"InvalidImageName\": invalid reference format"
+    );
+    for (index, image) in [
+        "validname",
+        "registry.k8s.io/nginx:1.7.9",
+        "localhost:5000/my/app:V1",
+        "localhost:5000/my-app/web:v1.2_rc-1@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut out = Vec::new();
+        run_run(
+            &ctx,
+            &RunArgs {
+                name: format!("valid-image-{index}"),
+                image: image.to_owned(),
+                ..RunArgs::default()
+            },
+            &mut out,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("valid image `{image}` rejected: {error}"));
+    }
+}
+
+#[tokio::test]
+async fn describe_without_names_lists_with_chunk_size_limit() {
+    let (server, mock, ctx) = harness().await;
+    mock.seed(
+        "",
+        "configmaps",
+        Some("default"),
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm-one","namespace":"default"},"data":{"key":"value"}}"#,
+    );
+    mock.seed(
+        "apps",
+        "daemonsets",
+        Some("default"),
+        r#"{"apiVersion":"apps/v1","kind":"DaemonSet","metadata":{"name":"ds-one","namespace":"default"},"spec":{"selector":{"matchLabels":{"app":"ds"}},"template":{"metadata":{"labels":{"app":"ds"}},"spec":{"containers":[{"name":"agent","image":"agent:1"}]}}}}"#,
+    );
+    mock.seed(
+        "apps",
+        "statefulsets",
+        Some("default"),
+        r#"{"apiVersion":"apps/v1","kind":"StatefulSet","metadata":{"name":"sts-one","namespace":"default"},"spec":{"serviceName":"svc","selector":{"matchLabels":{"app":"sts"}},"template":{"metadata":{"labels":{"app":"sts"}},"spec":{"containers":[{"name":"web","image":"nginx:1"}]}}}}"#,
+    );
+    mock.seed(
+        "rbac.authorization.k8s.io",
+        "clusterrolebindings",
+        None,
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding","metadata":{"name":"crb-one"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"view"},"subjects":[]}"#,
+    );
+    mock.seed(
+        "",
+        "events",
+        Some("default"),
+        r#"{"apiVersion":"v1","kind":"Event","metadata":{"name":"cm-one.1","namespace":"default"},"involvedObject":{"kind":"ConfigMap","name":"cm-one"},"type":"Normal","reason":"Synced","message":"sync","lastTimestamp":"2026-12-17T09:00:00Z","source":{"component":"test"}}"#,
+    );
+
+    let mut out = Vec::new();
+    let before = server.requests().len();
+    run_describe(
+        &ctx,
+        &DescribeArgs {
+            resources: vec!["configmaps".to_owned()],
+            ..DescribeArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("describe configmaps");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("cm-one"), "{text}");
+    let requests: Vec<String> = server.requests()[before..]
+        .iter()
+        .map(|request| percent_decode(&request.uri))
+        .collect();
+    assert!(
+        requests
+            .iter()
+            .any(|uri| uri.contains("/configmaps") && uri.contains("limit=500")),
+        "{requests:?}"
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|uri| uri.contains("/events") && uri.contains("limit=500")),
+        "{requests:?}"
+    );
+
+    for (resource, target_path) in [
+        ("daemonsets", "/daemonsets"),
+        ("statefulsets", "/statefulsets"),
+    ] {
+        let mut out = Vec::new();
+        let before = server.requests().len();
+        run_describe(
+            &ctx,
+            &DescribeArgs {
+                resources: vec![resource.to_owned()],
+                ..DescribeArgs::default()
+            },
+            &mut out,
+        )
+        .await
+        .expect("describe workload");
+        let requests: Vec<String> = server.requests()[before..]
+            .iter()
+            .map(|request| percent_decode(&request.uri))
+            .collect();
+        for path in [target_path, "/pods", "/events"] {
+            assert!(
+                requests
+                    .iter()
+                    .any(|uri| uri.contains(path) && uri.contains("limit=500")),
+                "missing limit=500 on {path} for {resource}: {requests:?}"
+            );
+        }
+    }
+
+    let mut out = Vec::new();
+    let before = server.requests().len();
+    run_describe(
+        &ctx,
+        &DescribeArgs {
+            resources: vec!["clusterrolebindings".to_owned()],
+            ..DescribeArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("describe clusterrolebindings");
+    let requests: Vec<String> = server.requests()[before..]
+        .iter()
+        .map(|request| percent_decode(&request.uri))
+        .collect();
+    assert!(
+        requests
+            .iter()
+            .any(|uri| uri.contains("/clusterrolebindings") && uri.contains("limit=500")),
+        "{requests:?}"
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|uri| uri.contains("/events") && uri.contains("limit=500")),
+        "{requests:?}"
+    );
 }

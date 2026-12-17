@@ -4,9 +4,10 @@ use std::path::PathBuf;
 
 use kctl_cmd_core::output::OutputFormat;
 use kctl_cmd_core::{
-    ApiResourcesArgs, ApiResourcesFormat, ApplyArgs, ConfigAction, ConfigArgs, CreateArgs,
-    DeleteArgs, DiffArgs, DryRunMode, GetArgs, GlobalFlags, KustomizeArgs, MetaArgs, PatchArgs,
-    PatchKind, ReplaceArgs, VersionArgs, WaitArgs, parse_duration, parse_load_restrictor,
+    ApiResourcesArgs, ApiResourcesFormat, ApplyArgs, ApplySubcommand, ConfigAction, ConfigArgs,
+    CreateArgs, DeleteArgs, DiffArgs, DryRunMode, GetArgs, GlobalFlags, KustomizeArgs, MetaArgs,
+    PatchArgs, PatchKind, ReplaceArgs, VersionArgs, WaitArgs, parse_duration,
+    parse_load_restrictor,
 };
 use kctl_cmd_stream::{
     AttachArgs, CpArgs, DebugArgs, ExecArgs, LogsArgs, PortForwardArgs, ProxyArgs,
@@ -1049,6 +1050,19 @@ fn parse_apply(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kc
         ..ApplyArgs::default()
     };
     let mut idx = 0usize;
+    if let Some(&first) = rest.first() {
+        match first {
+            "set-last-applied" => {
+                args.subcommand = Some(ApplySubcommand::SetLastApplied);
+                idx = 1;
+            }
+            "view-last-applied" => {
+                args.subcommand = Some(ApplySubcommand::ViewLastApplied);
+                idx = 1;
+            }
+            _ => {}
+        }
+    }
     while let Some(&arg) = rest.get(idx) {
         if let Some(inline) = match_long(arg, "--filename").or_else(|| match_short_value(arg, "-f"))
         {
@@ -1131,6 +1145,15 @@ fn parse_apply(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kc
         if let Some(inline) = match_long(arg, "--template") {
             let value = take_value(rest, &mut idx, inline, "--template")?;
             apply_template_flag(&mut args.output, value);
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--subresource") {
+            let value = take_value(rest, &mut idx, inline, "--subresource")?;
+            args.subresource = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--create-annotation") {
+            args.create_annotation = take_bool(&mut idx, inline, "--create-annotation")?;
             continue;
         }
         return Err(err_cold(2, format!("unknown argument `{arg}` for `apply`")));

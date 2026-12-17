@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use kctl_client::{CreateOptions, Gvr, PatchOptions, PatchType};
+use kctl_client::{CreateOptions, Gvr, PatchType};
 use kctl_cmd_core::context::CommandContext;
 use kctl_cmd_core::error::CmdError;
 use kctl_cmd_core::manifest::{
@@ -16,8 +16,8 @@ use kctl_patch::apply_merge_patch;
 use kctl_wire::MIME_JSON;
 
 use crate::util::{
-    J, doc_json_bytes, get_json, j_doc, object_namespace, render_doc_output, singular,
-    stamp_last_applied, usage_error, write_line,
+    J, doc_json_bytes, get_json, j_doc, object_namespace, patch_object_with_options,
+    render_doc_output, singular, stamp_last_applied, usage_error, write_line,
 };
 
 /// Arguments for the `scale` command.
@@ -253,7 +253,6 @@ pub async fn run_scale(
         "spec",
         J::obj(vec![("replicas", J::Int(args.replicas))]),
     )]))?;
-    let patch_body = doc_json_bytes(&patch)?;
     let needs_live = args.current_replicas.is_some()
         || args.resource_version.is_some()
         || args.dry_run == DryRunMode::Client
@@ -281,25 +280,23 @@ pub async fn run_scale(
                 }
             }
             DryRunMode::Server | DryRunMode::None => {
-                let options = PatchOptions {
-                    patch_type: PatchType::Merge,
-                    dry_run: if args.dry_run == DryRunMode::Server {
-                        Some("All".to_owned())
-                    } else {
-                        None
-                    },
-                    accept: Some(MIME_JSON.to_owned()),
-                    ..PatchOptions::default()
+                let dry_run = if args.dry_run == DryRunMode::Server {
+                    Some("All")
+                } else {
+                    None
                 };
-                let response = client
-                    .patch(
-                        &gvr,
-                        target.namespace.as_deref(),
-                        &target.name,
-                        &patch_body,
-                        &options,
-                    )
-                    .await?;
+                let response = patch_object_with_options(
+                    client,
+                    &gvr,
+                    target.namespace.as_deref(),
+                    &target.name,
+                    &patch,
+                    PatchType::Merge,
+                    dry_run,
+                    None,
+                    Some("kubectl-scale"),
+                )
+                .await?;
                 let returned = response.json_doc()?;
                 if let Some(format) = output.clone() {
                     render_scale_output(&target.resource, &returned, format, out)?;
@@ -428,6 +425,7 @@ pub async fn run_autoscale(
                     &body,
                     &CreateOptions {
                         dry_run: args.dry_run.api_value().map(str::to_owned),
+                        field_manager: Some("kubectl-autoscale".to_owned()),
                         accept: Some(MIME_JSON.to_owned()),
                         ..CreateOptions::default()
                     },

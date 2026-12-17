@@ -808,6 +808,7 @@ pub async fn run_expose(
                     &body,
                     &CreateOptions {
                         dry_run: args.dry_run.api_value().map(str::to_owned),
+                        field_manager: Some("kubectl-expose".to_owned()),
                         accept: Some(MIME_JSON.to_owned()),
                         ..CreateOptions::default()
                     },
@@ -869,10 +870,94 @@ fn run_label_pairs(args: &RunArgs) -> Result<Vec<(String, J)>, CmdError> {
     Ok(label_pairs)
 }
 
+fn valid_image_digest(digest: &str) -> bool {
+    let Some((algorithm, encoded)) = digest.split_once(':') else {
+        return false;
+    };
+    if algorithm.is_empty() || encoded.is_empty() {
+        return false;
+    }
+    let algorithm_ok = algorithm
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-' | b'+'));
+    algorithm_ok && encoded.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn valid_image_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= 128
+        && tag
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+}
+
+fn valid_image_component(component: &str) -> bool {
+    let bytes = component.as_bytes();
+    let (Some(&first), Some(&last)) = (bytes.first(), bytes.last()) else {
+        return false;
+    };
+    let edge_ok = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    edge_ok(first)
+        && edge_ok(last)
+        && bytes.iter().all(|&byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'.' | b'-')
+        })
+}
+
+fn valid_image_reference(raw: &str) -> bool {
+    let image = raw.trim();
+    if image.is_empty() || image.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let (name_and_tag, digest) = match image.split_once('@') {
+        Some((before, digest)) => (before, Some(digest)),
+        None => (image, None),
+    };
+    if let Some(digest) = digest {
+        if !valid_image_digest(digest) {
+            return false;
+        }
+    }
+    if name_and_tag.is_empty() {
+        return false;
+    }
+    let after_last_slash = name_and_tag.rfind('/').map_or(0, |position| position + 1);
+    let mut name_part = name_and_tag;
+    if let Some((head, tag)) = name_and_tag.rsplit_once(':') {
+        if head.len() >= after_last_slash {
+            if !valid_image_tag(tag) {
+                return false;
+            }
+            name_part = head;
+        }
+    }
+    if name_part.is_empty() {
+        return false;
+    }
+    let mut repository = name_part;
+    if let Some((first, rest)) = name_part.split_once('/') {
+        let is_registry = first.contains('.') || first.contains(':') || first == "localhost";
+        if is_registry {
+            if first.is_empty() || rest.is_empty() {
+                return false;
+            }
+            let host_ok = first.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b':' | b'-' | b'_')
+            });
+            if !host_ok {
+                return false;
+            }
+            repository = rest;
+        }
+    }
+    repository.split('/').all(valid_image_component)
+}
+
 /// Executes `run` by creating a Pod.
 ///
 /// # Errors
 /// Returns a command error for argument, API, or output failures.
+#[allow(clippy::too_many_lines)]
 pub async fn run_run(
     ctx: &CommandContext,
     args: &RunArgs,
@@ -881,6 +966,12 @@ pub async fn run_run(
     let client = ctx.require_client()?;
     if args.name.trim().is_empty() || args.image.trim().is_empty() {
         return Err(usage_error("run requires a name and an image"));
+    }
+    if !valid_image_reference(&args.image) {
+        return Err(CmdError::plain(format!(
+            "invalid image name \"{}\": invalid reference format",
+            args.image
+        )));
     }
     let restart = args
         .restart
@@ -967,6 +1058,7 @@ pub async fn run_run(
     if args.dry_run != DryRunMode::Client {
         let options = CreateOptions {
             dry_run: args.dry_run.api_value().map(str::to_owned),
+            field_manager: Some("kubectl-run".to_owned()),
             accept: Some(MIME_JSON.to_owned()),
             ..CreateOptions::default()
         };

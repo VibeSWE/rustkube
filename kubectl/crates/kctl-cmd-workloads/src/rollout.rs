@@ -11,8 +11,8 @@ use kctl_wire::MIME_JSON;
 
 use crate::util::{
     J, field, field_i64, field_str, get_json, j_doc, map_pairs, node_j, now_rfc3339,
-    object_namespace, patch_object, path_node, path_str, singular, usage_error, write_line,
-    write_text,
+    object_namespace, patch_object_with_options, path_node, path_str, singular, usage_error,
+    write_line, write_text,
 };
 
 /// Revision annotation set on Deployment ReplicaSets.
@@ -138,7 +138,7 @@ async fn run_rollout_one(
                 )]),
             )]))?;
             if args.dry_run != DryRunMode::Client {
-                patch_object(
+                patch_object_with_options(
                     client,
                     &gvr,
                     namespace,
@@ -146,6 +146,8 @@ async fn run_rollout_one(
                     &patch,
                     PatchType::Merge,
                     args.dry_run.api_value(),
+                    None,
+                    Some("kubectl-rollout"),
                 )
                 .await?;
             }
@@ -166,7 +168,7 @@ async fn run_rollout_one(
                 J::obj(vec![("paused", J::b(paused))]),
             )]))?;
             if args.dry_run != DryRunMode::Client {
-                patch_object(
+                patch_object_with_options(
                     client,
                     &gvr,
                     namespace,
@@ -174,6 +176,8 @@ async fn run_rollout_one(
                     &patch,
                     PatchType::Merge,
                     args.dry_run.api_value(),
+                    None,
+                    Some("kubectl-rollout"),
                 )
                 .await?;
             }
@@ -660,7 +664,7 @@ async fn undo_rollout(
     if args.dry_run == DryRunMode::Client {
         return Ok(());
     }
-    patch_object(
+    patch_object_with_options(
         client,
         &resource.gvr(),
         namespace,
@@ -668,6 +672,8 @@ async fn undo_rollout(
         &patch,
         PatchType::Merge,
         args.dry_run.api_value(),
+        None,
+        Some("kubectl-rollout"),
     )
     .await?;
     Ok(())

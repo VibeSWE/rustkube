@@ -518,7 +518,9 @@ pub async fn run_get(
                 .await?;
                 if !rendered {
                     if table_result_is_empty(&docs, table.as_ref()) {
-                        emit_no_resources_found(namespace.as_deref());
+                        if !args.ignore_not_found {
+                            emit_no_resources_found(namespace.as_deref());
+                        }
                     } else {
                         render_output_list(
                             &docs,
@@ -593,7 +595,9 @@ pub async fn run_get(
                 )
                 .await?;
                 if table_result_is_empty(&docs, table.as_ref()) {
-                    emit_no_resources_found(namespace.as_deref());
+                    if !args.ignore_not_found {
+                        emit_no_resources_found(namespace.as_deref());
+                    }
                 } else {
                     render_output_list(
                         &docs,
@@ -870,7 +874,9 @@ async fn try_render_table_fast(
                 .and_then(|id| doc.array(id))
                 .is_none_or(<[_]>::is_empty);
             if rows_empty {
-                emit_no_resources_found(namespace);
+                if !args.ignore_not_found {
+                    emit_no_resources_found(namespace);
+                }
                 return Ok(true);
             }
             let table_opts = TableFormatOptions {

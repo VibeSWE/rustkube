@@ -168,6 +168,7 @@ pub async fn run_patch(
         subresource: args.subresource.clone(),
         patch_type: args.patch_type.as_client_patch_type(),
         dry_run: args.dry_run.api_value().map(str::to_owned),
+        field_manager: Some("kubectl-patch".to_owned()),
         field_validation,
         accept: Some(MIME_JSON.to_owned()),
         ..PatchOptions::default()

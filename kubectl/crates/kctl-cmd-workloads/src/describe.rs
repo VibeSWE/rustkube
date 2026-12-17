@@ -1,6 +1,6 @@
 //! `kctl describe` command with resource-specific upstream-style section printers.
 
-use kctl_client::{Gvr, ListOptions};
+use kctl_client::{Gvr, KubeClient, ListOptions};
 use kctl_cmd_core::context::CommandContext;
 use kctl_cmd_core::error::CmdError;
 use kctl_dyndoc::{DynDoc, NodeId};
@@ -54,7 +54,7 @@ struct Extras {
 ///
 /// # Errors
 /// Returns a command error for argument, resource-resolution, API, decode, or output failures.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 pub async fn run_describe(
     ctx: &CommandContext,
     args: &DescribeArgs,
@@ -83,26 +83,46 @@ pub async fn run_describe(
                 _ => (token, None),
             };
             let resource = ctx.resolve_resource(resource_token).await?;
-            let names: Vec<String> = match inline_name {
-                Some(name) => vec![name],
-                None => args.names.clone(),
-            };
-            if names.is_empty() {
-                return Err(usage_error(format!(
-                    "describe requires an object name for resource type `{resource_token}`"
-                )));
-            }
             let namespace = if resource.is_namespaced() {
-                Some(ctx.effective_namespace(args.namespace.as_deref()))
+                if args.all_namespaces {
+                    None
+                } else {
+                    Some(ctx.effective_namespace(args.namespace.as_deref()))
+                }
             } else {
                 None
             };
-            for name in names {
+            let targets: Vec<(String, DynDoc)> = if let Some(name) = inline_name {
+                let doc = get_json(client, &resource.gvr(), namespace.as_deref(), &name).await?;
+                vec![(name, doc)]
+            } else if args.names.is_empty() {
+                let options = ListOptions {
+                    limit,
+                    accept: Some(MIME_JSON.to_owned()),
+                    ..ListOptions::default()
+                };
+                client
+                    .list_all_pages(&resource.gvr(), namespace.as_deref(), &options)
+                    .await?
+                    .into_iter()
+                    .map(|doc| {
+                        let name = doc_name(&doc).unwrap_or("").to_owned();
+                        (name, doc)
+                    })
+                    .collect()
+            } else {
+                let mut targets = Vec::with_capacity(args.names.len());
+                for name in &args.names {
+                    let doc = get_json(client, &resource.gvr(), namespace.as_deref(), name).await?;
+                    targets.push((name.clone(), doc));
+                }
+                targets
+            };
+            for (name, doc) in targets {
                 if printed > 0 {
                     write_line(out, "")?;
                 }
                 printed += 1;
-                let doc = get_json(client, &resource.gvr(), namespace.as_deref(), &name).await?;
                 let kind = doc_kind(&doc).unwrap_or(resource.kind.as_str()).to_owned();
                 let uid = doc_uid(&doc).map(str::to_owned);
                 let events = if args.show_events {
@@ -140,12 +160,79 @@ pub async fn run_describe(
                         .list_all_pages(&Gvr::core("pods"), None, &options)
                         .await
                         .unwrap_or_default();
+                } else if matches!(
+                    kind.as_str(),
+                    "DaemonSet"
+                        | "StatefulSet"
+                        | "Deployment"
+                        | "ReplicaSet"
+                        | "ReplicationController"
+                        | "Job"
+                ) {
+                    extras.pods = fetch_workload_pods(
+                        client,
+                        &doc,
+                        &kind,
+                        namespace.as_deref(),
+                        &name,
+                        limit,
+                    )
+                    .await;
                 }
                 print_description(&doc, &extras, out)?;
             }
         }
     }
     Ok(())
+}
+
+fn workload_pod_selector(doc: &DynDoc, kind: &str, name: &str) -> Option<String> {
+    let map_selector = |node: NodeId| -> Option<String> {
+        let pairs = map_pairs(doc, node);
+        if pairs.is_empty() {
+            return None;
+        }
+        Some(
+            pairs
+                .into_iter()
+                .map(|(key, value)| format!("{key}={value}"))
+                .collect::<Vec<_>>()
+                .join(","),
+        )
+    };
+    match kind {
+        "ReplicationController" => path_node(doc, &["spec", "selector"]).and_then(&map_selector),
+        "Job" => path_node(doc, &["spec", "selector", "matchLabels"])
+            .and_then(&map_selector)
+            .or_else(|| {
+                if name.is_empty() {
+                    None
+                } else {
+                    Some(format!("job-name={name}"))
+                }
+            }),
+        _ => path_node(doc, &["spec", "selector", "matchLabels"]).and_then(&map_selector),
+    }
+}
+
+async fn fetch_workload_pods(
+    client: &KubeClient,
+    doc: &DynDoc,
+    kind: &str,
+    namespace: Option<&str>,
+    name: &str,
+    limit: Option<u32>,
+) -> Vec<DynDoc> {
+    let options = ListOptions {
+        label_selector: workload_pod_selector(doc, kind, name),
+        limit,
+        accept: Some(MIME_JSON.to_owned()),
+        ..ListOptions::default()
+    };
+    client
+        .list_all_pages(&Gvr::core("pods"), namespace, &options)
+        .await
+        .unwrap_or_default()
 }
 
 fn spaces(count: usize) -> String {

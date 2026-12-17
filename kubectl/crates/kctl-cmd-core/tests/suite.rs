@@ -6283,3 +6283,351 @@ users:
     let doc = parse_json(&json_view, ParseLimits::default()).expect("parse config view json");
     assert_eq!(str_at(&doc, &["kind"]).as_deref(), Some("Config"));
 }
+
+fn target_has_query_param(target: &str, expected: &str) -> bool {
+    target
+        .split_once('?')
+        .is_some_and(|(_path, query)| query.split('&').any(|param| param == expected))
+}
+
+#[tokio::test]
+async fn apply_field_manager_defaults_and_subresource_status() {
+    let env = setup_env().await;
+    let tmp = TempDir::new("apply-field-manager");
+    let csa_manifest = tmp.path().join("csa.yaml");
+    fs::write(
+        &csa_manifest,
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm-csa-fm\n  namespace: default\ndata:\n  A: one\n",
+    )
+    .unwrap();
+    env.server.clear_log();
+    run_apply(
+        &env.ctx,
+        &ApplyArgs {
+            filename: Some(csa_manifest.clone()),
+            ..ApplyArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect("client-side apply default field manager");
+    let log = env.server.request_log();
+    assert!(
+        log.iter().any(|(method, target)| {
+            method == "POST"
+                && target.contains("/configmaps")
+                && target_has_query_param(target, "fieldManager=kubectl-client-side-apply")
+        }),
+        "missing CSA fieldManager on create: {log:?}"
+    );
+
+    fs::write(
+        &csa_manifest,
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm-csa-fm\n  namespace: default\ndata:\n  A: two\n",
+    )
+    .unwrap();
+    env.server.clear_log();
+    run_apply(
+        &env.ctx,
+        &ApplyArgs {
+            filename: Some(csa_manifest),
+            ..ApplyArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect("client-side apply patch default field manager");
+    let log = env.server.request_log();
+    assert!(
+        log.iter().any(|(method, target)| {
+            method == "PATCH"
+                && target.contains("/configmaps/cm-csa-fm")
+                && target_has_query_param(target, "fieldManager=kubectl-client-side-apply")
+        }),
+        "missing CSA fieldManager on patch: {log:?}"
+    );
+
+    let ssa_manifest = tmp.path().join("ssa.yaml");
+    fs::write(
+        &ssa_manifest,
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm-ssa-fm\n  namespace: default\ndata:\n  A: one\n",
+    )
+    .unwrap();
+    env.server.clear_log();
+    run_apply(
+        &env.ctx,
+        &ApplyArgs {
+            filename: Some(ssa_manifest),
+            server_side: true,
+            ..ApplyArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect("server-side apply default field manager");
+    let log = env.server.request_log();
+    assert!(
+        log.iter().any(|(method, target)| {
+            method == "PATCH"
+                && target.contains("/configmaps/cm-ssa-fm")
+                && target_has_query_param(target, "fieldManager=kubectl")
+        }),
+        "missing SSA fieldManager: {log:?}"
+    );
+
+    let create_manifest = tmp.path().join("create.yaml");
+    fs::write(
+        &create_manifest,
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm-create-fm\n  namespace: default\ndata:\n  A: one\n",
+    )
+    .unwrap();
+    env.server.clear_log();
+    run_create(
+        &env.ctx,
+        &CreateArgs {
+            filename: Some(create_manifest),
+            ..CreateArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect("create default field manager");
+    let log = env.server.request_log();
+    assert!(
+        log.iter().any(|(method, target)| {
+            method == "POST"
+                && target.contains("/configmaps")
+                && target_has_query_param(target, "fieldManager=kubectl-create")
+        }),
+        "missing create fieldManager: {log:?}"
+    );
+
+    let pod = r#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"pod-status","namespace":"default"},"spec":{"containers":[{"name":"web","image":"nginx:1.27"}]},"status":{"phase":"Pending"}}"#;
+    env.server
+        .seed_object("", "v1", "pods", Some("default"), "pod-status", pod);
+    let status_manifest = tmp.path().join("pod-status.yaml");
+    fs::write(
+        &status_manifest,
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: pod-status\n  namespace: default\nstatus:\n  phase: Running\n",
+    )
+    .unwrap();
+    env.server.clear_log();
+    run_apply(
+        &env.ctx,
+        &ApplyArgs {
+            filename: Some(status_manifest),
+            server_side: true,
+            subresource: Some("status".to_owned()),
+            ..ApplyArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect("server-side apply status subresource");
+    let log = env.server.request_log();
+    assert!(
+        log.iter().any(|(method, target)| {
+            method == "PATCH"
+                && target.starts_with("/api/v1/namespaces/default/pods/pod-status/status")
+        }),
+        "missing subresource PATCH request: {log:?}"
+    );
+}
+
+#[tokio::test]
+async fn apply_last_applied_subcommands_and_dry_run_modes() {
+    let env = setup_env().await;
+    let tmp = TempDir::new("apply-last-applied");
+    let manifest = tmp.path().join("cm.yaml");
+    fs::write(
+        &manifest,
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm-last\n  namespace: default\ndata:\n  A: applied\n",
+    )
+    .unwrap();
+    env.server.seed_object(
+        "",
+        "v1",
+        "configmaps",
+        Some("default"),
+        "cm-last",
+        r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm-last","namespace":"default"},"data":{"A":"live"}}"#,
+    );
+
+    let error = run_apply(
+        &env.ctx,
+        &ApplyArgs {
+            filename: Some(manifest.clone()),
+            subcommand: Some(ApplySubcommand::SetLastApplied),
+            ..ApplyArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect_err("missing annotation requires --create-annotation");
+    assert_eq!(error.kind(), CmdErrorKind::Usage);
+    assert!(
+        error
+            .to_string()
+            .contains("no last-applied-configuration annotation found on resource: cm-last"),
+        "{error}"
+    );
+
+    env.server.clear_log();
+    let mut client_dry_out = Vec::new();
+    run_apply(
+        &env.ctx,
+        &ApplyArgs {
+            filename: Some(manifest.clone()),
+            subcommand: Some(ApplySubcommand::SetLastApplied),
+            create_annotation: true,
+            dry_run: DryRunMode::Client,
+            ..ApplyArgs::default()
+        },
+        &mut client_dry_out,
+    )
+    .await
+    .expect("set-last-applied client dry-run");
+    assert_eq!(
+        text_of(&client_dry_out),
+        "configmap/cm-last configured (dry run)\n"
+    );
+    let log = env.server.request_log();
+    assert!(
+        !log.iter().any(|(method, _target)| method == "PATCH"),
+        "client dry-run must not PATCH: {log:?}"
+    );
+
+    env.server.clear_log();
+    let mut server_dry_out = Vec::new();
+    run_apply(
+        &env.ctx,
+        &ApplyArgs {
+            filename: Some(manifest.clone()),
+            subcommand: Some(ApplySubcommand::SetLastApplied),
+            create_annotation: true,
+            dry_run: DryRunMode::Server,
+            ..ApplyArgs::default()
+        },
+        &mut server_dry_out,
+    )
+    .await
+    .expect("set-last-applied server dry-run");
+    assert_eq!(
+        text_of(&server_dry_out),
+        "configmap/cm-last configured (server dry run)\n"
+    );
+    let log = env.server.request_log();
+    assert!(
+        log.iter().any(|(method, target)| {
+            method == "PATCH"
+                && target.contains("/configmaps/cm-last")
+                && target.contains("dryRun=All")
+        }),
+        "server dry-run must PATCH with dryRun=All: {log:?}"
+    );
+    let live = stored_doc(&env.server, "configmaps", "cm-last");
+    assert!(
+        live.get_field(live.root(), "metadata")
+            .and_then(|metadata| live.get_field(metadata, "annotations"))
+            .is_none(),
+        "server dry-run must not persist the annotation"
+    );
+
+    env.server.clear_log();
+    let mut live_out = Vec::new();
+    run_apply(
+        &env.ctx,
+        &ApplyArgs {
+            filename: Some(manifest.clone()),
+            subcommand: Some(ApplySubcommand::SetLastApplied),
+            create_annotation: true,
+            ..ApplyArgs::default()
+        },
+        &mut live_out,
+    )
+    .await
+    .expect("set-last-applied live patch");
+    assert_eq!(text_of(&live_out), "configmap/cm-last configured\n");
+    let live = stored_doc(&env.server, "configmaps", "cm-last");
+    let annotation = str_at(
+        &live,
+        &[
+            "metadata",
+            "annotations",
+            "kubectl.kubernetes.io/last-applied-configuration",
+        ],
+    )
+    .expect("last-applied annotation stored");
+    assert!(annotation.contains("\"name\":\"cm-last\""), "{annotation}");
+    assert!(annotation.contains("\"A\":\"applied\""), "{annotation}");
+    assert!(
+        !annotation.contains("kubectl.kubernetes.io/last-applied-configuration"),
+        "last-applied annotation must not embed itself: {annotation}"
+    );
+
+    let mut view_yaml = Vec::new();
+    run_apply(
+        &env.ctx,
+        &ApplyArgs {
+            filename: Some(manifest.clone()),
+            subcommand: Some(ApplySubcommand::ViewLastApplied),
+            ..ApplyArgs::default()
+        },
+        &mut view_yaml,
+    )
+    .await
+    .expect("view-last-applied yaml");
+    let yaml_text = text_of(&view_yaml);
+    assert!(yaml_text.contains("name: cm-last"), "{yaml_text}");
+    assert!(yaml_text.contains("A: applied"), "{yaml_text}");
+
+    let mut view_json = Vec::new();
+    run_apply(
+        &env.ctx,
+        &ApplyArgs {
+            filename: Some(manifest),
+            subcommand: Some(ApplySubcommand::ViewLastApplied),
+            output: Some("json".to_owned()),
+            ..ApplyArgs::default()
+        },
+        &mut view_json,
+    )
+    .await
+    .expect("view-last-applied json");
+    let viewed = parse_json(&view_json, ParseLimits::default()).expect("parse view-last-applied");
+    assert_eq!(
+        str_at(&viewed, &["metadata", "name"]).as_deref(),
+        Some("cm-last")
+    );
+    assert_eq!(str_at(&viewed, &["data", "A"]).as_deref(), Some("applied"));
+}
+
+#[tokio::test]
+async fn get_ignore_not_found_suppresses_empty_list_message_and_plain_error() {
+    let env = setup_env().await;
+    let mut out = Vec::new();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            resources: vec!["pods".to_owned()],
+            ignore_not_found: true,
+            ..GetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("get --ignore-not-found on empty list");
+    assert!(
+        out.is_empty(),
+        "expected quiet output, got: {:?}",
+        text_of(&out)
+    );
+
+    let error =
+        CmdError::plain("invalid image name \"InvalidImageName\": invalid reference format");
+    assert_eq!(error.kind(), CmdErrorKind::Plain);
+    assert_eq!(
+        error.to_string(),
+        "invalid image name \"InvalidImageName\": invalid reference format"
+    );
+}

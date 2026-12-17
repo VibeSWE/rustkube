@@ -44,6 +44,8 @@ pub enum CmdErrorKind {
     Unsupported,
     /// `diff` found differences between live and desired state.
     DiffFound,
+    /// Preformatted error message rendered without a category prefix.
+    Plain,
     /// Any other command failure.
     Other,
 }
@@ -63,7 +65,7 @@ impl CmdErrorKind {
             Self::Kustomize => "kustomize error",
             Self::Transform => "transform error",
             Self::Unsupported => "unsupported operation",
-            Self::DiffFound => "",
+            Self::DiffFound | Self::Plain => "",
             Self::Other => "error",
         }
     }
@@ -100,6 +102,12 @@ impl CmdError {
         err_cold(CmdErrorKind::Usage, detail)
     }
 
+    /// Constructs a preformatted error rendered without a category prefix.
+    #[must_use]
+    pub fn plain(detail: impl Into<String>) -> Self {
+        err_cold(CmdErrorKind::Plain, detail)
+    }
+
     /// Returns the broad error category.
     #[must_use]
     pub fn kind(&self) -> CmdErrorKind {
@@ -128,7 +136,9 @@ impl CmdError {
 
 impl fmt::Display for CmdError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.0.detail.is_empty() {
+        if self.0.kind.message().is_empty() {
+            formatter.write_str(&self.0.detail)
+        } else if self.0.detail.is_empty() {
             formatter.write_str(self.0.kind.message())
         } else if self.0.detail.starts_with("Error from server") {
             formatter.write_str(&self.0.detail)

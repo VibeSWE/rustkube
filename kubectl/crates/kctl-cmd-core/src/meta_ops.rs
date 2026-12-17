@@ -127,6 +127,11 @@ async fn run_meta_op(
         None
     };
     let resource_name = qualified_singular_name(&resource);
+    let field_manager = if map_field == "labels" {
+        "kubectl-label"
+    } else {
+        "kubectl-annotate"
+    };
     for name in &args.names {
         if !args.overwrite {
             check_conflicts(
@@ -144,6 +149,7 @@ async fn run_meta_op(
             let options = PatchOptions {
                 patch_type: PatchType::Merge,
                 dry_run: args.dry_run.api_value().map(str::to_owned),
+                field_manager: Some(field_manager.to_owned()),
                 accept: Some(MIME_JSON.to_owned()),
                 ..PatchOptions::default()
             };

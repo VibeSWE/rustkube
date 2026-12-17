@@ -22,7 +22,7 @@ pub mod patch;
 mod value;
 pub mod wait;
 
-pub use apply::{ApplyArgs, run_apply};
+pub use apply::{ApplyArgs, ApplySubcommand, run_apply};
 pub use config_cmd::{ConfigAction, ConfigArgs, run_config};
 pub use context::{CommandContext, GlobalFlags};
 pub use delete::{DeleteArgs, run_delete};

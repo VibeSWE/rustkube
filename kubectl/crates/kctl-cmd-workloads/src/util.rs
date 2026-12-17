@@ -481,32 +481,6 @@ pub(crate) async fn patch_object(
     .await
 }
 
-/// Sends a patch request for an object or subresource, returning the raw API response.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn patch_object_with_subresource(
-    client: &KubeClient,
-    gvr: &Gvr,
-    namespace: Option<&str>,
-    name: &str,
-    patch: &DynDoc,
-    patch_type: PatchType,
-    dry_run: Option<&str>,
-    subresource: Option<&str>,
-) -> Result<kctl_client::RawResponse, CmdError> {
-    patch_object_with_options(
-        client,
-        gvr,
-        namespace,
-        name,
-        patch,
-        patch_type,
-        dry_run,
-        subresource,
-        None,
-    )
-    .await
-}
-
 /// Sends a patch request with explicit subresource and field-manager options.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn patch_object_with_options(

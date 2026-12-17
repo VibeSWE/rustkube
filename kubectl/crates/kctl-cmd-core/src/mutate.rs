@@ -846,6 +846,7 @@ async fn create_doc(
         let body = body_with_optional_save_config(doc, args.save_config)?;
         let options = CreateOptions {
             dry_run: args.dry_run.api_value().map(str::to_owned),
+            field_manager: Some("kubectl-create".to_owned()),
             field_validation,
             accept: Some(MIME_JSON.to_owned()),
             ..CreateOptions::default()
@@ -2670,6 +2671,7 @@ pub async fn run_replace(
                 let body = body_with_optional_save_config(&desired, args.save_config)?;
                 let create_options = CreateOptions {
                     dry_run: args.dry_run.api_value().map(str::to_owned),
+                    field_manager: Some("kubectl-replace".to_owned()),
                     field_validation: field_validation.clone(),
                     accept: Some(MIME_JSON.to_owned()),
                     ..CreateOptions::default()
@@ -2708,6 +2710,7 @@ pub async fn run_replace(
             let update_options = UpdateOptions {
                 subresource: args.subresource.clone(),
                 dry_run: args.dry_run.api_value().map(str::to_owned),
+                field_manager: Some("kubectl-replace".to_owned()),
                 field_validation: field_validation.clone(),
                 accept: Some(MIME_JSON.to_owned()),
                 ..UpdateOptions::default()

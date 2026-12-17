@@ -13,8 +13,7 @@ use kctl_dyndoc::{DynDoc, NodeId};
 
 use crate::util::{
     J, doc_yaml, get_json_with_subresource, j_doc, node_j, object_namespace, parse_yaml_doc,
-    patch_object_with_subresource, singular, stamp_last_applied, usage_error, write_line,
-    write_text,
+    patch_object_with_options, singular, stamp_last_applied, usage_error, write_line, write_text,
 };
 
 /// Arguments for `edit`.
@@ -188,7 +187,7 @@ pub async fn run_edit(
         return write_line(out, "Edit cancelled, no changes made.");
     };
     let patch = j_doc(&patch_value)?;
-    patch_object_with_subresource(
+    patch_object_with_options(
         client,
         &gvr,
         namespace.as_deref(),
@@ -197,6 +196,7 @@ pub async fn run_edit(
         PatchType::Merge,
         None,
         subresource,
+        Some("kubectl-edit"),
     )
     .await?;
     drop(temp);

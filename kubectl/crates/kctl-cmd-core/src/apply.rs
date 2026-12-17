@@ -23,7 +23,8 @@ use crate::manifest::{
     doc_api_version, doc_kind, doc_name, doc_namespace, doc_to_json_bytes, doc_to_json_string,
     empty_object_doc, is_crd_resource, is_empty_object, namespace_for, normalize_field_validation,
     qualified_singular_name, require_doc_name, resolve_doc_resource_async, set_annotation,
-    set_metadata_string, singular_name, split_api_version, write_status_line,
+    set_metadata_map_value, set_metadata_string, singular_name, split_api_version,
+    write_status_line,
 };
 use crate::output::{OutputFormat, render_doc_output};
 
@@ -47,9 +48,24 @@ const DEFAULT_PRUNE_TARGETS: &[(&str, &str, &str)] = &[
     ("batch", "v1", "CronJob"),
 ];
 
+/// Optional `apply` subcommand.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum ApplySubcommand {
+    /// Write the `kubectl.kubernetes.io/last-applied-configuration` annotation.
+    SetLastApplied,
+    /// Print the `kubectl.kubernetes.io/last-applied-configuration` annotation.
+    ViewLastApplied,
+}
+
 /// Arguments for the `apply` command.
 #[derive(Clone, Debug, Default)]
 pub struct ApplyArgs {
+    /// Optional `apply` subcommand (`set-last-applied` or `view-last-applied`).
+    pub subcommand: Option<ApplySubcommand>,
+    /// Create the last-applied annotation when missing (`--create-annotation`).
+    pub create_annotation: bool,
+    /// Optional subresource segment (`status`, `scale`, ...) for apply patches.
+    pub subresource: Option<String>,
     /// Manifest file, directory, or `-` for stdin.
     pub filename: Option<PathBuf>,
     /// Additional manifest source files passed via repeated `-f`.
@@ -188,6 +204,10 @@ pub async fn run_apply(
         Some(raw) => Some(OutputFormat::parse(raw)?),
         None => None,
     };
+    if let Some(subcommand) = args.subcommand {
+        return run_apply_subcommand(ctx, client, args, subcommand, output_format.as_ref(), out)
+            .await;
+    }
     let field_validation = normalize_field_validation(args.field_validation.as_deref())?;
     let selector = args
         .selector
@@ -272,8 +292,9 @@ async fn run_server_side_apply(
         let field_manager = args
             .field_manager
             .clone()
-            .unwrap_or_else(|| "kctl".to_owned());
+            .unwrap_or_else(|| "kubectl".to_owned());
         let patch = PatchOptions {
+            subresource: args.subresource.clone(),
             patch_type: PatchType::Apply,
             field_manager: Some(field_manager),
             field_validation: field_validation.map(str::to_owned),
@@ -282,14 +303,31 @@ async fn run_server_side_apply(
             accept: Some(MIME_JSON.to_owned()),
             ..PatchOptions::default()
         };
-        let batch_options = ApplyBatchOptions {
-            patch,
-            concurrency: DEFAULT_BATCH_CONCURRENCY,
-        };
-        let responses = client.apply_batch(&objects, &batch_options).await?;
-        if output_format.is_some() {
-            for response in &responses {
-                response_docs.push(response.json_doc()?);
+        if args.subresource.is_some() {
+            for object in &objects {
+                let response = client
+                    .patch(
+                        &object.gvr,
+                        object.namespace.as_deref(),
+                        &object.name,
+                        &object.body,
+                        &patch,
+                    )
+                    .await?;
+                if output_format.is_some() {
+                    response_docs.push(response.json_doc()?);
+                }
+            }
+        } else {
+            let batch_options = ApplyBatchOptions {
+                patch,
+                concurrency: DEFAULT_BATCH_CONCURRENCY,
+            };
+            let responses = client.apply_batch(&objects, &batch_options).await?;
+            if output_format.is_some() {
+                for response in &responses {
+                    response_docs.push(response.json_doc()?);
+                }
             }
         }
     } else if output_format.is_some() {
@@ -419,6 +457,7 @@ async fn run_client_side_apply(
             if args.dry_run != DryRunMode::Client {
                 let body = doc_to_json_bytes(&delta)?;
                 let opts = PatchOptions {
+                    subresource: args.subresource.clone(),
                     patch_type: PatchType::StrategicMerge,
                     dry_run: args.dry_run.api_value().map(str::to_owned),
                     field_manager: Some(field_manager.clone()),
@@ -454,6 +493,182 @@ async fn run_client_side_apply(
             item.name
         );
         write_status_line(out, &line)?;
+    }
+    Ok(())
+}
+
+async fn run_apply_subcommand(
+    ctx: &CommandContext,
+    client: &KubeClient,
+    args: &ApplyArgs,
+    subcommand: ApplySubcommand,
+    output_format: Option<&OutputFormat>,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    let docs = collect_all_source_docs(
+        args.filename.as_deref(),
+        &args.extra_filenames,
+        args.filename_recursive,
+        args.kustomize.as_deref(),
+        args.load_restrictor.as_deref(),
+    )?;
+    let prepared = prepare_docs(ctx, docs, args.namespace.as_deref()).await?;
+    match subcommand {
+        ApplySubcommand::SetLastApplied => {
+            set_last_applied(client, &prepared, args, output_format, out).await
+        }
+        ApplySubcommand::ViewLastApplied => {
+            view_last_applied(client, &prepared, output_format, out).await
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn set_last_applied(
+    client: &KubeClient,
+    prepared: &[Prepared],
+    args: &ApplyArgs,
+    output_format: Option<&OutputFormat>,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    let suffix = args.dry_run.status_suffix();
+    let get_options = GetOptions {
+        accept: Some(MIME_JSON.to_owned()),
+        ..GetOptions::default()
+    };
+    let field_manager = args
+        .field_manager
+        .clone()
+        .unwrap_or_else(|| "kubectl-client-side-apply".to_owned());
+    for item in prepared {
+        let response = client
+            .get(
+                &item.resource.gvr(),
+                item.namespace.as_deref(),
+                &item.name,
+                &get_options,
+            )
+            .await?;
+        let live = response.json_doc()?;
+        if doc_annotation(&live, LAST_APPLIED_ANNOTATION).is_none() && !args.create_annotation {
+            return Err(err_cold(
+                CmdErrorKind::Usage,
+                format!(
+                    "no last-applied-configuration annotation found on resource: {}; to create it, specify --create-annotation=true",
+                    item.name
+                ),
+            ));
+        }
+        let mut stripped = copy_doc(&item.desired)?;
+        if doc_annotation(&stripped, LAST_APPLIED_ANNOTATION).is_some() {
+            stripped =
+                set_metadata_map_value(&stripped, "annotations", LAST_APPLIED_ANNOTATION, None)?;
+        }
+        let last_applied_json = doc_to_json_string(&stripped)?;
+        let patch_doc = set_annotation(
+            &empty_object_doc(),
+            LAST_APPLIED_ANNOTATION,
+            &last_applied_json,
+        )?;
+        let body = doc_to_json_bytes(&patch_doc)?;
+        let mut rendered_doc: Option<DynDoc> = None;
+        if args.dry_run != DryRunMode::Client {
+            let options = PatchOptions {
+                subresource: args.subresource.clone(),
+                patch_type: PatchType::Merge,
+                dry_run: args.dry_run.api_value().map(str::to_owned),
+                field_manager: Some(field_manager.clone()),
+                accept: Some(MIME_JSON.to_owned()),
+                ..PatchOptions::default()
+            };
+            let response = client
+                .patch(
+                    &item.resource.gvr(),
+                    item.namespace.as_deref(),
+                    &item.name,
+                    &body,
+                    &options,
+                )
+                .await?;
+            if output_format.is_some() {
+                rendered_doc = Some(response.json_doc()?);
+            }
+        } else if output_format.is_some() {
+            rendered_doc = Some(set_annotation(
+                &stripped,
+                LAST_APPLIED_ANNOTATION,
+                &last_applied_json,
+            )?);
+        }
+        if let Some(format) = output_format {
+            if let Some(doc) = rendered_doc {
+                render_doc_output(
+                    &doc,
+                    &qualified_singular_name(&item.resource),
+                    format.clone(),
+                    out,
+                )?;
+            }
+            continue;
+        }
+        let line = format!(
+            "{}/{} configured{suffix}",
+            qualified_singular_name(&item.resource),
+            item.name
+        );
+        write_status_line(out, &line)?;
+    }
+    Ok(())
+}
+
+async fn view_last_applied(
+    client: &KubeClient,
+    prepared: &[Prepared],
+    output_format: Option<&OutputFormat>,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    let get_options = GetOptions {
+        accept: Some(MIME_JSON.to_owned()),
+        ..GetOptions::default()
+    };
+    let format = output_format.cloned().unwrap_or(OutputFormat::Yaml);
+    for (index, item) in prepared.iter().enumerate() {
+        let response = client
+            .get(
+                &item.resource.gvr(),
+                item.namespace.as_deref(),
+                &item.name,
+                &get_options,
+            )
+            .await?;
+        let live = response.json_doc()?;
+        let Some(annotation) = doc_annotation(&live, LAST_APPLIED_ANNOTATION) else {
+            return Err(err_cold(
+                CmdErrorKind::Usage,
+                format!(
+                    "no last-applied-configuration annotation found on resource: {}",
+                    item.name
+                ),
+            ));
+        };
+        let applied =
+            parse_json(annotation.as_bytes(), ParseLimits::default()).map_err(|error| {
+                err_cold(
+                    CmdErrorKind::Decode,
+                    format!("invalid last-applied-configuration annotation: {error}"),
+                )
+            })?;
+        if index > 0 && matches!(&format, OutputFormat::Yaml) {
+            out.write_all(b"---\n").map_err(|error| {
+                err_cold(CmdErrorKind::Io, format!("failed to write output: {error}"))
+            })?;
+        }
+        render_doc_output(
+            &applied,
+            &qualified_singular_name(&item.resource),
+            format.clone(),
+            out,
+        )?;
     }
     Ok(())
 }
