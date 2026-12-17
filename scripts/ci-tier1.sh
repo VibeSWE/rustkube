@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
 # RustKube Tier-1 PR gate. CI sets the per-shard budget with CI_TIER1_MAX_SECS.
 #
-# Runs:
+# Runs (Forge-first everywhere; Cargo only as explicit last-resort fallback via
+# RUSTKUBE_DEV_TOOL=cargo or RUSTKUBE_RELEASE_PIPELINE=1):
 #   1. Optional rustfmt check (`CI_CHECK_FMT=1`)
-#   2. Single-process xtask Tier-1 guardrails (`cargo --locked xtask ci-fast`:
+#   2. Single-process parallel xtask Tier-1 guardrails (`xtask ci-fast`:
 #      doc-lint, dep-lint, perf-lint, apigen --check, ledger-check,
 #      regen-surface --check, migration-ledger)
 #   3. Optional conformance report ratchet gate (`CI_CONFORMANCE_REPORT=<path>`)
-#   4. Strict workspace clippy (`cargo clippy --locked --workspace --exclude <quarantined/spikes> --all-targets -- -D warnings`)
-#   5. Workspace unit, property, guardrail, and scoped doc tests (Forge for build/test,
-#      scoped `forge test --doc`; see https://github.com/0xtlt/forge)
-#   6. Python & shell harness checks (baseline-harness unittest, record-golden/verify-crate syntax)
+#   4. Strict workspace clippy (`forge clippy --locked --workspace --exclude <quarantined/spikes> --all-targets -- -D warnings`)
+#   5. Workspace unit, property, guardrail, and scoped doc tests (`forge build --bins`,
+#      `forge test --fast`, scoped `forge test --doc`; see https://github.com/0xtlt/forge)
+#   6. Parallel Python & shell harness checks (native Rust `xtask harness-check`
+#      when Forge/Rust is available, or bounded multi-core bash pool when Rust-free)
 #   7. Binary size budget check (<= 48 MiB full server, <= 25 MiB agent; user decision 2026-12-08)
 set -euo pipefail
 
@@ -22,8 +24,8 @@ cd "$repo_root"
 #   lint     fmt, xtask, conformance ratchet, clippy, lightweight tools, size budget
 #   test     workspace binaries + unit/integration/doc tests
 #   test-rest and test-<package> split that work across hosted runners
-#   harness  slower offline Python and shell suites, starting with sonobuoy
-#   all      every check in the historical order (default for local runs)
+#   harness  slower offline Python and shell suites, run in parallel
+#   all      every check in the local/sandbox pre-commit gate
 tier1_part=${CI_TIER1_PART:-all}
 isolated_test_pkgs=(rk-apiserver rk-dst rustkube-server-single)
 case "$tier1_part" in
@@ -41,8 +43,18 @@ if ! [[ "$max_secs" =~ ^[0-9]+$ ]]; then
     echo "ERROR: CI_TIER1_MAX_SECS must be a non-negative integer (got '$max_secs')" >&2
     exit 1
 fi
+
+tier1_tool=${RUSTKUBE_DEV_TOOL:-forge}
+if [[ "${RUSTKUBE_RELEASE_PIPELINE:-0}" != "0" && "${RUSTKUBE_RELEASE_PIPELINE:-false}" != "false" ]]; then
+    tier1_tool=cargo
+fi
+case "$tier1_tool" in
+    forge|cargo) ;;
+    *) echo "ERROR: RUSTKUBE_DEV_TOOL must be forge or cargo (got '$tier1_tool')" >&2; exit 2 ;;
+esac
+
 gate_start=$(date +%s)
-echo "==> [tier1] part=$tier1_part dev_tool=cargo"
+echo "==> [tier1] part=$tier1_part dev_tool=$tier1_tool"
 
 configure_fast_linker() {
     # Use clang + mold (or lld) for fast dev/test linking on Linux x86_64,
@@ -88,7 +100,7 @@ configure_incremental_inner_loop() {
         || { [[ -r "$cargo_cfg" ]] && grep -Eq '^[^#]*rustc-wrapper[[:space:]]*=.*sccache' "$cargo_cfg" 2>/dev/null; }; then
         export RUSTC_WRAPPER=""
         export CARGO_BUILD_RUSTC_WRAPPER=""
-        if [[ -z "${CARGO_INCREMENTAL+x}" ]]; then
+        if [[ "$tier1_tool" == "cargo" && -z "${CARGO_INCREMENTAL+x}" ]]; then
             cargo_incremental_env=(CARGO_INCREMENTAL=1)
         fi
     fi
@@ -97,19 +109,47 @@ configure_incremental_inner_loop() {
 configure_fast_linker
 configure_incremental_inner_loop
 
-# Plain cargo (xtask, ratchet, clippy) and Forge must not share target/ (Forge
-# docs, issue #1202): each would invalidate the other's units. The CI matrix
-# runs lint and test on separate runners, so only a combined local run needs a
-# sibling target dir; the split parts keep the cache-friendly normal one.
+# Forge is the default builder for all Tier-1 checks (xtask, clippy, build, test,
+# doctest) so every step shares one target dir and the Forge build store.
+# When explicitly forced onto Cargo (`RUSTKUBE_DEV_TOOL=cargo`), keep a sibling
+# target dir on combined runs so Cargo never invalidates Forge units.
 cargo_target_dir="${CARGO_TARGET_DIR:-target}"
-if [[ "$tier1_part" == "all" ]]; then
+if [[ "$tier1_tool" == "cargo" && "$tier1_part" == "all" ]]; then
     cargo_target_dir="${cargo_target_dir}-cargo"
 fi
 
-require_forge() {
-    if ! command -v forge >/dev/null 2>&1; then
-        echo "ERROR: forge not found: run scripts/install-forge.sh and add ~/.forge/bin to PATH" >&2
+# Resolve the Forge driver: prefer `forge` on PATH (CI runners & hermetic tests),
+# otherwise fall back to `./dev` (which locates the pinned Forge v0.2.2 cache).
+forge_cmd=()
+resolve_forge_cmd() {
+    if (( ${#forge_cmd[@]} > 0 )); then
+        return 0
+    fi
+    if command -v forge >/dev/null 2>&1; then
+        forge_cmd=(forge)
+    elif [[ -x "$repo_root/dev" ]]; then
+        forge_cmd=("$repo_root/dev")
+    else
+        echo "ERROR: forge not found: run ./dev setup or scripts/install-forge.sh and add ~/.forge/bin to PATH" >&2
         exit 1
+    fi
+}
+
+run_rust_tool() {
+    if [[ "$tier1_tool" == "forge" ]]; then
+        resolve_forge_cmd
+        "${forge_cmd[@]}" "$@"
+    else
+        env "${cargo_incremental_env[@]}" CARGO_TARGET_DIR="$cargo_target_dir" cargo "$@"
+    fi
+}
+
+run_xtask() {
+    if [[ "$tier1_tool" == "forge" ]]; then
+        resolve_forge_cmd
+        "${forge_cmd[@]}" run --locked --package xtask -- "$@"
+    else
+        env "${cargo_incremental_env[@]}" CARGO_TARGET_DIR="$cargo_target_dir" cargo --locked xtask "$@"
     fi
 }
 
@@ -131,24 +171,28 @@ run_step() {
 }
 
 if want lint && [[ "${CI_CHECK_FMT:-0}" == "1" ]]; then
-    run_step "rustfmt check" cargo fmt --all -- --check
+    if [[ -x "$repo_root/dev" ]]; then
+        run_step "rustfmt check" "$repo_root/dev" fmt --all -- --check
+    else
+        run_step "rustfmt check" cargo fmt --all -- --check
+    fi
 fi
 
 if want lint; then
-ci_fast_args=(--locked xtask ci-fast --ledger conformance/ledger.toml)
+ci_fast_args=(ci-fast --ledger conformance/ledger.toml)
 if [[ -n "${CI_BASE_REF:-}" ]]; then
     ci_fast_args+=(--base-ref "$CI_BASE_REF")
 fi
-run_step "xtask ci-fast (doc-lint + dep-lint + perf-lint + apigen --check + ledger-check + regen-surface --check + migration-ledger)" env "${cargo_incremental_env[@]}" CARGO_TARGET_DIR="$cargo_target_dir" cargo "${ci_fast_args[@]}"
+run_step "xtask ci-fast (parallel 7-gate lint: doc/dep/perf/apigen/ledger/surface/migrations)" run_xtask "${ci_fast_args[@]}"
 
 if [[ -n "${CI_CONFORMANCE_REPORT:-}" ]]; then
-    ratchet_args=(--locked xtask conformance-ratchet verify --ledger conformance/ledger.toml --report "$CI_CONFORMANCE_REPORT")
+    ratchet_args=(conformance-ratchet verify --ledger conformance/ledger.toml --report "$CI_CONFORMANCE_REPORT")
     if [[ "${CI_CONFORMANCE_SCOPED:-0}" == "1" ]]; then
         ratchet_args+=(--scoped)
     fi
-    run_step "conformance ratchet report verification" env "${cargo_incremental_env[@]}" CARGO_TARGET_DIR="$cargo_target_dir" cargo "${ratchet_args[@]}"
+    run_step "conformance ratchet report verification" run_xtask "${ratchet_args[@]}"
 fi
-fi
+fi # want lint
 
 workspace_exclude_pkgs=(
     rk-etcd-shim
@@ -190,7 +234,7 @@ fi
 
 discover_doctest_pkg_flags() {
     # Dynamically find non-excluded workspace library crates containing doc-test
-    # code fences (`/// ``` ` or `//! ``` `) so `cargo test --doc` skips empty
+    # code fences (`/// ``` ` or `//! ``` `) so `forge test --doc` skips empty
     # crates (and generated `rk-api-*` crates with no doctests) while picking up
     # any newly added doctest automatically.
     doctest_pkg_flags=()
@@ -218,7 +262,7 @@ discover_doctest_pkg_flags() {
             fi
         done
         (( skip == 0 )) || continue
-        # `cargo test --doc -p <pkg>` errors if the package has no library target.
+        # `test --doc -p <pkg>` errors if the package has no library target.
         if [[ ! -f "$crate_dir/src/lib.rs" ]] && ! grep -Eq '^[[:space:]]*\[lib\]([[:space:]]*(#.*)?)?$' "$manifest"; then
             continue
         fi
@@ -228,263 +272,231 @@ discover_doctest_pkg_flags() {
     done
 }
 
-
 if want lint; then
-    run_step "clippy (--locked --workspace --all-targets -D warnings)" env "${cargo_incremental_env[@]}" CARGO_TARGET_DIR="$cargo_target_dir" cargo clippy --locked --workspace "${workspace_excludes[@]}" --all-targets -- -D warnings
-    run_step "clippy (--locked -p rustkube-server-single --features console --all-targets -D warnings)" env "${cargo_incremental_env[@]}" CARGO_TARGET_DIR="$cargo_target_dir" cargo clippy --locked -p rustkube-server-single --features console --all-targets -- -D warnings
+    run_step "clippy (--locked --workspace --all-targets -D warnings)" \
+        run_rust_tool clippy --locked --workspace "${workspace_excludes[@]}" --all-targets -- -D warnings
+    run_step "clippy (--locked -p rustkube-server-single --features console --all-targets -D warnings)" \
+        run_rust_tool clippy --locked -p rustkube-server-single --features console --all-targets -- -D warnings
 fi
+
 if [[ "$tier1_part" == test-* && "$tier1_part" != test-rest ]]; then
     # Time the build separately. Both phases still count towards the same
     # budget. Forge builds and runs the package's tests bounded by RUST_TEST_THREADS.
     pkg=${tier1_part#test-}
-    require_forge
-    run_step "compile $pkg tests" forge test --fast --locked -p "$pkg" --no-run
-    run_step "run $pkg tests (forge test --fast)" forge test --fast --locked -p "$pkg" -j "${RUST_TEST_THREADS:-2}"
-    run_step "run $pkg doctests" forge test --doc --locked -p "$pkg"
+    resolve_forge_cmd
+    run_step "compile $pkg tests" "${forge_cmd[@]}" test --fast --locked -p "$pkg" --no-run
+    run_step "run $pkg tests (forge test --fast)" "${forge_cmd[@]}" test --fast --locked -p "$pkg" -j "${RUST_TEST_THREADS:-2}"
+    run_step "run $pkg doctests" "${forge_cmd[@]}" test --doc --locked -p "$pkg"
 elif want test || [[ "$tier1_part" == test-rest ]]; then
-if [[ "$tier1_part" == test-rest ]]; then
-    # Exclude isolated packages from both --bins and tests: no test-rest suite
-    # invokes isolated binaries (rustkube-server-single, rk-linearizability).
-    workspace_exclude_pkgs+=("${isolated_test_pkgs[@]}")
-    for pkg in "${isolated_test_pkgs[@]}"; do
-        workspace_excludes+=(--exclude "$pkg")
-    done
-fi
-# Prune stale snapshot binaries and rebuild workspace bins (e.g. rustkube-anchor, rustkube-launch)
-# before running integration tests so warm snapshots never leak pre-rename binaries.
-rm -f target/debug/rustkube-anchor target/debug/rustkube-launch
-require_forge
-run_step "workspace binaries (--locked --workspace --bins)" forge build --locked --workspace "${workspace_excludes[@]}" --bins
-if (( ${#shard_pkg_flags[@]} > 0 )); then
-    test_selection=("${shard_pkg_flags[@]}")
-else
-    test_selection=(--workspace "${workspace_excludes[@]}")
-fi
-run_step "workspace tests (forge test --fast)" forge test --fast --locked "${test_selection[@]}"
-discover_doctest_pkg_flags
-if (( ${#shard_pkgs[@]} > 0 )); then
-    # Keep only the doctest packages of this shard (pairs of -p <pkg>).
-    sharded_doctest_flags=()
-    for ((i = 0; i < ${#doctest_pkg_flags[@]}; i += 2)); do
-        pkg=${doctest_pkg_flags[i + 1]}
-        if [[ " ${shard_pkgs[*]} " == *" $pkg "* ]]; then
-            sharded_doctest_flags+=("${doctest_pkg_flags[i]}" "$pkg")
-        fi
-    done
-    doctest_pkg_flags=("${sharded_doctest_flags[@]}")
-fi
-if (( ${#doctest_pkg_flags[@]} > 0 )); then
-    run_step "workspace doctests ($(( ${#doctest_pkg_flags[@]} / 2 )) crates)" forge test --doc --locked "${doctest_pkg_flags[@]}"
-else
-    echo "==> [tier1] workspace doctests (no library crates with doc fences; skipped)"
-fi
+    if [[ "$tier1_part" == test-rest ]]; then
+        # Exclude isolated packages from both --bins and tests: no test-rest suite
+        # invokes isolated binaries (rustkube-server-single, rk-linearizability).
+        workspace_exclude_pkgs+=("${isolated_test_pkgs[@]}")
+        for pkg in "${isolated_test_pkgs[@]}"; do
+            workspace_excludes+=(--exclude "$pkg")
+        done
+    fi
+    # Prune stale snapshot binaries and rebuild workspace bins (e.g. rustkube-anchor, rustkube-launch)
+    # before running integration tests so warm snapshots never leak pre-rename binaries.
+    rm -f target/debug/rustkube-anchor target/debug/rustkube-launch \
+          target/forge/debug/rustkube-anchor target/forge/debug/rustkube-launch
+    resolve_forge_cmd
+    run_step "workspace binaries (--locked --workspace --bins)" "${forge_cmd[@]}" build --locked --workspace "${workspace_excludes[@]}" --bins
+    if (( ${#shard_pkg_flags[@]} > 0 )); then
+        test_selection=("${shard_pkg_flags[@]}")
+    else
+        test_selection=(--workspace "${workspace_excludes[@]}")
+    fi
+    run_step "workspace tests (forge test --fast)" "${forge_cmd[@]}" test --fast --locked "${test_selection[@]}"
+    discover_doctest_pkg_flags
+    if (( ${#shard_pkgs[@]} > 0 )); then
+        # Keep only the doctest packages of this shard (pairs of -p <pkg>).
+        sharded_doctest_flags=()
+        for ((i = 0; i < ${#doctest_pkg_flags[@]}; i += 2)); do
+            pkg=${doctest_pkg_flags[i + 1]}
+            if [[ " ${shard_pkgs[*]} " == *" $pkg "* ]]; then
+                sharded_doctest_flags+=("${doctest_pkg_flags[i]}" "$pkg")
+            fi
+        done
+        doctest_pkg_flags=("${sharded_doctest_flags[@]}")
+    fi
+    if (( ${#doctest_pkg_flags[@]} > 0 )); then
+        run_step "workspace doctests ($(( ${#doctest_pkg_flags[@]} / 2 )) crates)" "${forge_cmd[@]}" test --doc --locked "${doctest_pkg_flags[@]}"
+    else
+        echo "==> [tier1] workspace doctests (no library crates with doc fences; skipped)"
+    fi
 fi # want test
 
-if want lint || want harness; then
-py_cache_dir=$(mktemp -d)
-trap 'rm -rf "$py_cache_dir"' EXIT
-fi
-if want lint; then
-run_step "baseline-harness unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/baseline-harness/test_measure.py
-run_step "quickstart-gate unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest tools/quickstart-gate/test_unit.py
-run_step "e2e-extended unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest tools/e2e-extended/test_unit.py
-run_step "e2e-extended run-upstream-kind.sh syntax check" bash -n tools/e2e-extended/run-upstream-kind.sh
-run_step "e2e-node unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest tools/e2e-node/test_unit.py
-run_step "F-300 device-plugin fixture offline tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest tools/f300-device-plugin-e2e/test_unit.py
-run_step "mutants ratchet unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest tools/mutants/test_unit.py
-run_step "build-rk helper unit tests (fake cargo)" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/lib/test_build_rk.py
-run_step "build-rk.sh syntax check" bash -n tools/lib/build-rk.sh
-run_step "record-golden.py syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile scripts/record-golden.py
-run_step "record-golden.sh syntax check" bash -n scripts/record-golden.sh
-run_step "kubectl-discovery syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-discovery/test_discovery.py
-run_step "kubectl-discovery run.sh syntax check" bash -n tools/kubectl-discovery/run.sh
-run_step "kubectl-crud syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-crud/test_crud.py
-run_step "kubectl-crud run.sh syntax check" bash -n tools/kubectl-crud/run.sh
-run_step "kubectl-patch-edit syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-patch-edit/test_patch_edit.py
-run_step "kubectl-patch-edit run.sh syntax check" bash -n tools/kubectl-patch-edit/run.sh
-run_step "kubectl-watch syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-watch/test_watch.py
-run_step "kubectl-watch run.sh syntax check" bash -n tools/kubectl-watch/run.sh
-run_step "kubectl-apply-client syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-apply-client/test_apply_client.py
-run_step "kubectl-apply-client run.sh syntax check" bash -n tools/kubectl-apply-client/run.sh
-run_step "kubectl-apply-ssa syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-apply-ssa/test_apply_ssa.py
-run_step "kubectl-apply-ssa run.sh syntax check" bash -n tools/kubectl-apply-ssa/run.sh
-run_step "kubectl-auth syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-auth/test_auth.py
-run_step "kubectl-auth run.sh syntax check" bash -n tools/kubectl-auth/run.sh
-run_step "kubectl-table-and-negotiation syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-table-and-negotiation/test_table_negotiation.py
-run_step "kubectl-table-and-negotiation run.sh syntax check" bash -n tools/kubectl-table-and-negotiation/run.sh
-run_step "kubectl-logs syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-logs/test_logs.py
-run_step "kubectl-logs run.sh syntax check" bash -n tools/kubectl-logs/run.sh
-run_step "kubectl-krew-plugins syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-krew-plugins/test_krew_plugins.py
-run_step "kubectl-krew-plugins run.sh syntax check" bash -n tools/kubectl-krew-plugins/run.sh
-run_step "kubectl-krew-plugins pins.json check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -c 'import json; json.load(open("tools/kubectl-krew-plugins/pins.json"))'
-run_step "kubectl-krew-plugins self-test" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/kubectl-krew-plugins/test_krew_plugins.py --self-test
-run_step "kubectl-krew-plugins self-test (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/kubectl-krew-plugins/test_krew_plugins.py --self-test
-run_step "kubectl-port-forward-proxy syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-port-forward-proxy/test_port_forward_proxy.py
-run_step "kubectl-port-forward-proxy run.sh syntax check" bash -n tools/kubectl-port-forward-proxy/run.sh
-run_step "kubectl-rollout-scale-events syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-rollout-scale-events/test_rollout_scale_events.py
-run_step "kubectl-rollout-scale-events run.sh syntax check" bash -n tools/kubectl-rollout-scale-events/run.sh
-run_step "kubectl-exec-attach-cp syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-exec-attach-cp/test_exec_attach_cp.py
-run_step "kubectl-exec-attach-cp run.sh syntax check" bash -n tools/kubectl-exec-attach-cp/run.sh
-run_step "kubectl-core-green unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/kubectl-core-green/test_core_green.py
-run_step "kubectl-core-green unit tests (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/kubectl-core-green/test_core_green.py
-run_step "kubectl-core-green run_core_green.py syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-core-green/run_core_green.py
-run_step "kubectl-core-green run.sh syntax check" bash -n tools/kubectl-core-green/run.sh
-run_step "kubectl-crd syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-crd/test_crd.py
-run_step "kubectl-crd run.sh syntax check" bash -n tools/kubectl-crd/run.sh
-run_step "kubectl-top syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-top/test_top.py
+# Parallel Python/shell/JSON harness execution:
+# - When Rust/Forge is available (lint, all, or local harness), use the compiled
+#   multi-threaded Rust runner (`xtask harness-check`) for native JSON parsing,
+#   single batched py_compile, and LPT multi-core scheduling.
+# - When running Rust-free (GitHub Actions `CI_TIER1_PART=harness`), use a
+#   bounded multi-core parallel bash pool with batched py_compile.
+run_parallel_harness_shell_fallback() {
+    local py_cache_dir max_jobs
+    py_cache_dir=$(mktemp -d)
+    max_jobs=${CI_HARNESS_JOBS:-$(nproc 2>/dev/null || echo 4)}
+    if (( max_jobs > 16 )); then max_jobs=16; fi
+    if (( max_jobs < 1 )); then max_jobs=1; fi
 
-run_step "kubectl-drain-cordon syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-drain-cordon/test_kubectl_drain_cordon.py tools/kubectl-drain-cordon/test_unit.py
-run_step "kubectl-drain-cordon unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/kubectl-drain-cordon/test_unit.py
-run_step "kubectl-drain-cordon unit tests (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/kubectl-drain-cordon/test_unit.py
-run_step "kubectl-top run.sh syntax check" bash -n tools/kubectl-top/run.sh
-run_step "kubectl-top release stage syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-top/test_release_server.py tools/kubectl-top/test_release_unit.py
-run_step "kubectl-top release unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/kubectl-top/test_release_unit.py
-run_step "kubectl-top release unit tests (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/kubectl-top/test_release_unit.py
-run_step "kubectl-top release unit tests (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/kubectl-top/test_release_unit.py
-run_step "kubectl-debug syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-debug/test_kubectl_debug.py tools/kubectl-debug/test_unit.py
-run_step "kubectl-debug run.sh syntax check" bash -n tools/kubectl-debug/run.sh
-run_step "kubectl-debug unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/kubectl-debug/test_unit.py
-run_step "kubectl-debug unit tests (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/kubectl-debug/test_unit.py
-run_step "served-surface unit tests (fixture + comparison)" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/served-surface/test_unit.py
-run_step "served-surface syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/served-surface/test_served_surface.py tools/served-surface/record_upstream.py
-run_step "served-surface run.sh syntax check" bash -n tools/served-surface/run.sh
-run_step "controllers-workloads self-test" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/controllers-workloads/test_controllers_workloads.py --self-test
-run_step "controllers-workloads self-test (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/controllers-workloads/test_controllers_workloads.py --self-test
-run_step "controllers-workloads run.sh syntax check" bash -n tools/controllers-workloads/run.sh
-run_step "metrics-server-apiservice run.sh syntax check" bash -n tools/metrics-server-apiservice/run.sh
-run_step "metrics-server-apiservice syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/metrics-server-apiservice/test_metrics_server_apiservice.py tools/metrics-server-apiservice/test_unit.py tools/metrics-server-apiservice/mutation_check.py
-run_step "metrics-server-apiservice unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -v -s tools/metrics-server-apiservice -p test_unit.py
-run_step "metrics-server-apiservice unit tests (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -v -s tools/metrics-server-apiservice -p test_unit.py
-run_step "metrics-server-apiservice mutation check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/metrics-server-apiservice/mutation_check.py
-run_step "admission-psa-quota self-test" env PYTHONPYCACHEPREFIX="$py_cache_dir" tools/admission-psa-quota/run.sh --self-test
-run_step "admission-psa-quota self-test (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" tools/admission-psa-quota/run.sh --self-test
-run_step "admission-psa-quota run.sh syntax check" bash -n tools/admission-psa-quota/run.sh
-run_step "dra-device-taints self-test" env PYTHONPYCACHEPREFIX="$py_cache_dir" tools/dra-device-taints/run.sh --self-test
-run_step "dra-device-taints self-test (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" tools/dra-device-taints/run.sh --self-test
-run_step "dra-device-taints run.sh syntax check" bash -n tools/dra-device-taints/run.sh
-run_step "first-pod-single-node run.sh syntax check" bash -n tools/first-pod-single-node/run.sh
-run_step "first-pod-single-node oci_registry.py syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/first-pod-single-node/oci_registry.py
-run_step "single-node-crash-recovery run.sh syntax check" bash -n tools/single-node-crash-recovery/run.sh
-run_step "single-node-crash-recovery syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/single-node-crash-recovery/harness.py tools/single-node-crash-recovery/node_agent.py tools/single-node-crash-recovery/test_harness.py
-run_step "single-node-crash-recovery unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/single-node-crash-recovery/test_harness.py
-run_step "coredns-stock run.sh syntax check" bash -n tools/coredns-stock/run.sh
-run_step "coredns-stock syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/coredns-stock/test_coredns_stock.py tools/coredns-stock/test_unit.py
-run_step "coredns-stock unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/coredns-stock/test_unit.py
-run_step "coredns-stock unit tests (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/coredns-stock/test_unit.py
-run_step "helm-chart-installs run.sh syntax check" bash -n tools/helm-chart-installs/run.sh
-run_step "helm-chart-installs syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/helm-chart-installs/test_helm_chart_installs.py tools/helm-chart-installs/test_unit.py
-run_step "helm-chart-installs unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/helm-chart-installs/test_unit.py
-run_step "helm-chart-installs unit tests (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/helm-chart-installs/test_unit.py
-run_step "kube-state-metrics run.sh syntax check" bash -n tools/kube-state-metrics/run.sh
-run_step "kube-state-metrics syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kube-state-metrics/test_kube_state_metrics.py tools/kube-state-metrics/test_unit.py
-run_step "kube-state-metrics unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -s tools/kube-state-metrics -p 'test_unit.py' -v
-run_step "kube-state-metrics unit tests (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -s tools/kube-state-metrics -p 'test_unit.py' -v
-run_step "apiserver-aggregation run.sh syntax check" bash -n tools/apiserver-aggregation/run.sh
-run_step "apiserver-aggregation syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/apiserver-aggregation/test_apiserver_aggregation.py
-run_step "apiserver-aggregation self-test" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/apiserver-aggregation/test_apiserver_aggregation.py --self-test
-run_step "apiserver-aggregation self-test (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/apiserver-aggregation/test_apiserver_aggregation.py --self-test
-run_step "apiserver-aggregation self-test (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/apiserver-aggregation/test_apiserver_aggregation.py --self-test
-fi # want lint
+    local -a job_pids=() job_labels=() job_logs=()
+    local job_seq=0
 
-if want harness; then
-run_step "operator docs and links" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest tools/dashboard/test_render_docs.py
-run_step "dashboard collector and bench publisher tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest tools/dashboard/test_collect.py tools/dashboard/test_fetch_bench_report.py
-run_step "snapshot recovery syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/quickstart-gate/recovery.py
-run_step "isolated CI phase and budget tests" bash scripts/test-ci-tier1.sh
-run_step "load-test unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -s tools/load-test -p test_load_test.py
-run_step "forge-pgo syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/forge-pgo/forge_pgo.py tools/forge-pgo/test_unit.py
-run_step "forge-pgo unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -s tools/forge-pgo -p test_unit.py
-run_step "bench-cargo-vs-forge syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/bench-cargo-vs-forge/bench.py tools/bench-cargo-vs-forge/report.py tools/bench-cargo-vs-forge/test_unit.py
-run_step "bench-cargo-vs-forge unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -s tools/bench-cargo-vs-forge -p test_unit.py
-run_step "Colab job routing and result tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -s tools/colab-offload -p test_unit.py
-run_step "ClusterLoader2 unit tests" python3 -IB tools/clusterloader2/test_unit.py
-for script in tools/clusterloader2/*.sh; do
-    run_step "$script syntax check" bash -n "$script"
-done
-run_step "sonobuoy-quick run.sh syntax check" bash -n tools/sonobuoy-quick/run.sh
-run_step "conformance candidate build syntax" bash -n tools/certify/build.sh
-run_step "conformance release snapshot syntax" bash -n tools/certify/freeze.sh
-run_step "serial conformance runner syntax" bash -n tools/certify/certify-2n.sh
-run_step "serial conformance evidence and release gates" python3 -IB tools/certify/test_unit.py
-run_step "serial conformance evidence under -OO" python3 -IBOO tools/certify/test_unit.py
-run_step "sonobuoy-quick syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/sonobuoy-quick/test_sonobuoy_quick.py tools/sonobuoy-quick/test_unit.py
-run_step "seaweedfs-csi run.sh syntax check" bash -n tools/seaweedfs-csi/run.sh
-run_step "seaweedfs-csi syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/seaweedfs-csi/test_seaweedfs_csi.py tools/seaweedfs-csi/test_unit.py
-# Sonobuoy and SeaweedFS spend most of their time waiting for private
-# subprocesses. Overlap their four independent suites with the shorter
-# checks. Keep logs in launch order and collect every exit code.
-harness_pids=()
-start_suite() {
-    local label=$1 mode=$2 dir=$3
-    local index=${#harness_pids[@]}
-    run_step "$label (PYTHONOPTIMIZE=$mode)" env PYTHONOPTIMIZE="$mode" \
-        PYTHONPYCACHEPREFIX="$py_cache_dir/cache-$index" \
-        python3 -m unittest discover -v -s "$dir" -p test_unit.py \
-        > "$py_cache_dir/suite-$index.log" 2>&1 &
-    harness_pids+=("$!")
-}
-finish_suites() {
-    local i rc=0
-    for i in "${!harness_pids[@]}"; do
-        wait "${harness_pids[$i]}" || rc=$?
-        cat "$py_cache_dir/suite-$i.log"
+    cleanup_fallback() {
+        local pid
+        for pid in "${job_pids[@]}"; do
+            kill "$pid" 2>/dev/null || true
+        done
+        rm -rf "$py_cache_dir"
+    }
+    trap cleanup_fallback EXIT
+
+    # Wait until fewer than max_jobs background workers are running.
+    wait_slot() {
+        while (( $(jobs -pr | wc -l) >= max_jobs )); do
+            wait -n 2>/dev/null || true
+        done
+    }
+
+    spawn_job() {
+        local label=$1
+        shift
+        wait_slot
+        local idx=$job_seq
+        job_seq=$((job_seq + 1))
+        local log="$py_cache_dir/job-${idx}.log"
+        local pcache="$py_cache_dir/pyc-${idx}"
+        job_labels+=("$label")
+        job_logs+=("$log")
+        (
+            local s e d rc=0
+            s=$(date +%s)
+            env PYTHONPYCACHEPREFIX="$pcache" "$@" > "$log" 2>&1 || rc=$?
+            e=$(date +%s)
+            d=$((e - s))
+            if (( rc != 0 )); then
+                printf 'FAIL [harness] %s (exit %d, %ds)\n' "$label" "$rc" "$d" >> "$log"
+            fi
+            exit "$rc"
+        ) &
+        job_pids+=("$!")
+    }
+
+    # Schedule longest suites first (LPT) to minimize wall-clock tail.
+    spawn_job "release-artifact-qualify unit tests" env RK_QUALIFY_SKIP_MUTATION=1 python3 -m unittest discover -s tools/release-artifact-qualify -p test_unit.py -v
+    spawn_job "sonobuoy-quick unit tests (PYTHONOPTIMIZE=0)" env PYTHONOPTIMIZE=0 python3 -m unittest discover -v -s tools/sonobuoy-quick -p test_unit.py
+    spawn_job "sonobuoy-quick unit tests (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 python3 -m unittest discover -v -s tools/sonobuoy-quick -p test_unit.py
+    spawn_job "seaweedfs-csi unit + mutation tests (PYTHONOPTIMIZE=0)" env PYTHONOPTIMIZE=0 python3 -m unittest discover -v -s tools/seaweedfs-csi -p test_unit.py
+    spawn_job "seaweedfs-csi unit + mutation tests (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 python3 -m unittest discover -v -s tools/seaweedfs-csi -p test_unit.py
+
+    # Single batched py_compile (1 interpreter startup instead of 26).
+    spawn_job "harness python syntax batch (26 files)" python3 -m py_compile \
+        tools/quickstart-gate/recovery.py \
+        tools/forge-pgo/forge_pgo.py tools/forge-pgo/test_unit.py \
+        tools/bench-cargo-vs-forge/bench.py tools/bench-cargo-vs-forge/report.py tools/bench-cargo-vs-forge/test_unit.py \
+        tools/sonobuoy-quick/test_sonobuoy_quick.py tools/sonobuoy-quick/test_unit.py \
+        tools/seaweedfs-csi/test_seaweedfs_csi.py tools/seaweedfs-csi/test_unit.py \
+        tools/ha-chaos/test_ha_chaos.py tools/ha-chaos/test_unit.py \
+        tools/server-ha/test_server_ha.py \
+        tools/csi-local/test_csi_local.py tools/csi-local/test_unit.py \
+        tools/kubelet-advanced/test_kubelet_advanced.py tools/kubelet-advanced/test_unit.py \
+        tools/upgrade-rollback-format/test_upgrade_rollback.py tools/upgrade-rollback-format/format_inspect.py tools/upgrade-rollback-format/test_unit.py \
+        tools/apf/test_apf.py \
+        tools/apiserver-node-proxy/test_apiserver_node_proxy.py \
+        tools/release-artifact-qualify/qualify_artifact.py tools/release-artifact-qualify/test_unit.py tools/release-artifact-qualify/fake_server_single.py tools/release-artifact-qualify/mutation_check.py
+
+    spawn_job "harness JSON manifest check" python3 -c 'import json; json.load(open("tools/etcd-robustness-k8s/versions.json")); json.load(open("tools/etcd-robustness-k8s/failpoints_manifest.json"))'
+
+    # Batch all bash -n checks into one fast subshell.
+    spawn_job "harness bash syntax batch" bash -c '
+        set -euo pipefail
+        for s in \
+            tools/clusterloader2/*.sh \
+            tools/sonobuoy-quick/run.sh \
+            tools/certify/build.sh \
+            tools/certify/freeze.sh \
+            tools/certify/certify-2n.sh \
+            tools/seaweedfs-csi/run.sh \
+            tools/ha-chaos/run.sh \
+            tools/server-ha/run.sh \
+            tools/csi-local/run.sh \
+            tools/kubelet-advanced/run.sh \
+            tools/upgrade-rollback-format/run.sh \
+            tools/apf/run.sh \
+            tools/k3s-corpus-roundtrip/run.sh \
+            tools/k3s-crd-corpus-offline/run.sh \
+            tools/etcd-robustness-k8s/run.sh \
+            tools/controller-runtime-operator/run.sh \
+            tools/apiserver-node-proxy/run.sh \
+            scripts/verify-crate.sh \
+            tools/release-artifact-qualify/run.sh; do
+            bash -n "$s"
+        done
+    '
+
+    spawn_job "isolated CI phase and budget tests" bash scripts/test-ci-tier1.sh
+    spawn_job "development and release tool routing" bash scripts/test-dev.sh
+    spawn_job "development toolchain setup" bash scripts/test-dev-setup.sh
+    spawn_job "operator docs and links" python3 -m unittest tools/dashboard/test_render_docs.py
+    spawn_job "dashboard collector and bench publisher tests" python3 -m unittest tools/dashboard/test_collect.py tools/dashboard/test_fetch_bench_report.py
+    spawn_job "load-test unit tests" python3 -m unittest discover -s tools/load-test -p test_load_test.py
+    spawn_job "forge-pgo unit tests" python3 -m unittest discover -s tools/forge-pgo -p test_unit.py
+    spawn_job "bench-cargo-vs-forge unit tests" python3 -m unittest discover -s tools/bench-cargo-vs-forge -p test_unit.py
+    spawn_job "Colab job routing and result tests" python3 -m unittest discover -s tools/colab-offload -p test_unit.py
+    spawn_job "ClusterLoader2 unit tests" python3 -IB tools/clusterloader2/test_unit.py
+    spawn_job "serial conformance evidence and release gates" python3 -IB tools/certify/test_unit.py
+    spawn_job "serial conformance evidence under -OO" python3 -IBOO tools/certify/test_unit.py
+    spawn_job "ha-chaos unit tests" python3 -m unittest -v tools/ha-chaos/test_unit.py
+    spawn_job "ha-chaos unit tests (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 python3 -m unittest -v tools/ha-chaos/test_unit.py
+    spawn_job "server-ha self-test" python3 tools/server-ha/test_server_ha.py --self-test
+    spawn_job "server-ha self-test (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 python3 tools/server-ha/test_server_ha.py --self-test
+    spawn_job "csi-local unit tests" python3 -m unittest -v tools/csi-local/test_unit.py
+    spawn_job "csi-local unit tests (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 python3 -m unittest -v tools/csi-local/test_unit.py
+    spawn_job "csi-local unit tests (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 python3 -m unittest -v tools/csi-local/test_unit.py
+    spawn_job "kubelet-advanced unit tests" python3 -m unittest -v tools/kubelet-advanced/test_unit.py
+    spawn_job "kubelet-advanced unit tests (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 python3 -m unittest -v tools/kubelet-advanced/test_unit.py
+    spawn_job "import-snapshot self-test" tools/import-snapshot/run.sh --self-test
+    spawn_job "upgrade-rollback-format unit tests" python3 -m unittest -v tools/upgrade-rollback-format/test_unit.py
+    spawn_job "upgrade-rollback-format unit tests (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 python3 -m unittest -v tools/upgrade-rollback-format/test_unit.py
+    spawn_job "upgrade-rollback-format unit tests (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 python3 -m unittest -v tools/upgrade-rollback-format/test_unit.py
+    spawn_job "apf gate self-test" python3 tools/apf/test_apf.py --self-test
+    spawn_job "apf gate self-test (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 python3 tools/apf/test_apf.py --self-test
+    spawn_job "apiserver-node-proxy self-test" python3 tools/apiserver-node-proxy/test_apiserver_node_proxy.py --self-test
+    spawn_job "apiserver-node-proxy self-test (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 python3 tools/apiserver-node-proxy/test_apiserver_node_proxy.py --self-test
+    spawn_job "apiserver-node-proxy self-test (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 python3 tools/apiserver-node-proxy/test_apiserver_node_proxy.py --self-test
+
+    local i rc=0 any_fail=0 failed_count=0
+    for i in "${!job_pids[@]}"; do
+        rc=0
+        wait "${job_pids[$i]}" || rc=$?
+        if (( rc != 0 )); then
+            any_fail=1
+            failed_count=$((failed_count + 1))
+            cat "${job_logs[$i]}" >&2
+        fi
     done
-    harness_pids=()
-    return "$rc"
+    rm -rf "$py_cache_dir"
+    trap - EXIT
+    if (( any_fail != 0 )); then
+        echo "ERROR: ${failed_count}/${#job_pids[@]} parallel harness suite(s) failed" >&2
+        return 1
+    fi
+    echo "    [tier1] parallel harness pool OK: ${#job_pids[@]}/${#job_pids[@]} suites passed (${max_jobs} workers)"
 }
-# Also reap workers if a foreground check exits early.
-trap 'finish_suites || true; rm -rf "$py_cache_dir"' EXIT
-start_suite "sonobuoy-quick unit tests" 0 tools/sonobuoy-quick
-start_suite "sonobuoy-quick unit tests" 1 tools/sonobuoy-quick
-start_suite "seaweedfs-csi unit + mutation tests" 0 tools/seaweedfs-csi
-start_suite "seaweedfs-csi unit + mutation tests" 2 tools/seaweedfs-csi
-run_step "ha-chaos run.sh syntax check" bash -n tools/ha-chaos/run.sh
-run_step "ha-chaos syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/ha-chaos/test_ha_chaos.py tools/ha-chaos/test_unit.py
-run_step "ha-chaos unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/ha-chaos/test_unit.py
-run_step "ha-chaos unit tests (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/ha-chaos/test_unit.py
-run_step "server-ha run.sh syntax check" bash -n tools/server-ha/run.sh
-run_step "server-ha syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/server-ha/test_server_ha.py
-run_step "server-ha self-test" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/server-ha/test_server_ha.py --self-test
-run_step "server-ha self-test (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/server-ha/test_server_ha.py --self-test
-run_step "csi-local run.sh syntax check" bash -n tools/csi-local/run.sh
-run_step "csi-local syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/csi-local/test_csi_local.py tools/csi-local/test_unit.py
-run_step "csi-local unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/csi-local/test_unit.py
-run_step "csi-local unit tests (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/csi-local/test_unit.py
-run_step "csi-local unit tests (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/csi-local/test_unit.py
-run_step "kubelet-advanced run.sh syntax check" bash -n tools/kubelet-advanced/run.sh
-run_step "kubelet-advanced syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubelet-advanced/test_kubelet_advanced.py tools/kubelet-advanced/test_unit.py
-run_step "kubelet-advanced unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/kubelet-advanced/test_unit.py
-run_step "kubelet-advanced unit tests (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/kubelet-advanced/test_unit.py
-run_step "import-snapshot self-test" env PYTHONPYCACHEPREFIX="$py_cache_dir" tools/import-snapshot/run.sh --self-test
-run_step "upgrade-rollback-format run.sh syntax check" bash -n tools/upgrade-rollback-format/run.sh
-run_step "upgrade-rollback-format syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/upgrade-rollback-format/test_upgrade_rollback.py tools/upgrade-rollback-format/format_inspect.py tools/upgrade-rollback-format/test_unit.py
-run_step "upgrade-rollback-format unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/upgrade-rollback-format/test_unit.py
-run_step "upgrade-rollback-format unit tests (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/upgrade-rollback-format/test_unit.py
-run_step "upgrade-rollback-format unit tests (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/upgrade-rollback-format/test_unit.py
 
-# rk-apf release gate (`tools/apf`): syntax + offline self-test (normal and PYTHONOPTIMIZE=1).
-run_step "apf gate syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/apf/test_apf.py
-run_step "apf gate run.sh syntax check" bash -n tools/apf/run.sh
-run_step "apf gate self-test" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/apf/test_apf.py --self-test
-run_step "apf gate self-test (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/apf/test_apf.py --self-test
-run_step "k3s-corpus-roundtrip run.sh syntax check" bash -n tools/k3s-corpus-roundtrip/run.sh
-run_step "k3s-crd-corpus-offline run.sh syntax check" bash -n tools/k3s-crd-corpus-offline/run.sh
-run_step "etcd-robustness-k8s run.sh syntax check" bash -n tools/etcd-robustness-k8s/run.sh
-run_step "controller-runtime-operator run.sh syntax check" bash -n tools/controller-runtime-operator/run.sh
-run_step "etcd-robustness-k8s JSON manifest check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -c 'import json; json.load(open("tools/etcd-robustness-k8s/versions.json")); json.load(open("tools/etcd-robustness-k8s/failpoints_manifest.json"))'
-run_step "apiserver-node-proxy run.sh syntax check" bash -n tools/apiserver-node-proxy/run.sh
-run_step "apiserver-node-proxy self-test" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/apiserver-node-proxy/test_apiserver_node_proxy.py --self-test
-run_step "apiserver-node-proxy self-test (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/apiserver-node-proxy/test_apiserver_node_proxy.py --self-test
-run_step "apiserver-node-proxy self-test (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/apiserver-node-proxy/test_apiserver_node_proxy.py --self-test
-run_step "verify-crate.sh syntax check" bash -n scripts/verify-crate.sh
-run_step "development and release tool routing" bash scripts/test-dev.sh
-run_step "development toolchain setup" bash scripts/test-dev-setup.sh
-run_step "release-artifact-qualify run.sh syntax check" bash -n tools/release-artifact-qualify/run.sh
-run_step "release-artifact-qualify syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/release-artifact-qualify/qualify_artifact.py tools/release-artifact-qualify/test_unit.py tools/release-artifact-qualify/fake_server_single.py tools/release-artifact-qualify/mutation_check.py
-run_step "release-artifact-qualify unit tests" env RK_QUALIFY_SKIP_MUTATION=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -s tools/release-artifact-qualify -p test_unit.py -v
-
-finish_suites
-fi # want harness
+if [[ "$tier1_part" == "all" ]]; then
+    run_step "parallel harness-check (lint + harness via Rust xtask)" run_xtask harness-check --part all
+elif want lint; then
+    run_step "parallel harness-check (lint via Rust xtask)" run_xtask harness-check --part lint
+elif want harness; then
+    if [[ "${CI_TIER1_NO_RUST_HARNESS:-0}" != "1" ]] \
+        && { command -v forge >/dev/null 2>&1 || { [[ -x "$repo_root/dev" ]] && "$repo_root/dev" --print-dev-tool >/dev/null 2>&1 && command -v rustc >/dev/null 2>&1; }; }; then
+        run_step "parallel harness-check (harness via Rust xtask)" run_xtask harness-check --part harness
+    else
+        run_step "parallel harness pool (Rust-free multi-core fallback)" run_parallel_harness_shell_fallback
+    fi
+fi
 
 if want lint; then
 # Binary size budget check (ADR-016 / ADR-020): active once Phase 1+ release
@@ -526,7 +538,7 @@ fi # want lint
 gate_end=$(date +%s)
 total_elapsed=$((gate_end - gate_start))
 if (( total_elapsed >= max_secs )); then
-    message="Tier-1 $tier1_part checks passed but took ${total_elapsed}s (budget <${max_secs}s) dev_tool=cargo"
+    message="Tier-1 $tier1_part checks passed but took ${total_elapsed}s (budget <${max_secs}s) dev_tool=$tier1_tool"
     if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
         echo "- $message" >> "$GITHUB_STEP_SUMMARY"
     fi
@@ -536,5 +548,5 @@ if (( total_elapsed >= max_secs )); then
     fi
     echo "WARNING: $message" >&2
 else
-    echo "==> [tier1] ALL CHECKS PASSED in ${total_elapsed}s (budget: <${max_secs}s) dev_tool=cargo"
+    echo "==> [tier1] ALL CHECKS PASSED in ${total_elapsed}s (budget: <${max_secs}s) dev_tool=$tier1_tool"
 fi

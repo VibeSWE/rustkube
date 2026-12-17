@@ -2229,7 +2229,7 @@ fn warn_shared_fs_group_conflicts(
         let Some(want) = v.fs_group else {
             continue;
         };
-        if v.fs_group_policy != LOCAL_VOLUME_FS_GROUP_POLICY || v.read_only {
+        if v.fs_group_policy != LOCAL_VOLUME_FS_GROUP_POLICY || v.read_only || v.block {
             continue;
         }
         let Some(have) = paths

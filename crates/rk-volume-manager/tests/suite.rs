@@ -5816,7 +5816,10 @@ async fn retries_of_every_volume_share_one_budget() {
     let attempts = faults.total_attempts();
     let window = start.elapsed().as_secs_f64();
     // First attempts are free; 40 burst + 20/s.
-    #[allow(clippy::cast_sign_loss, reason = "elapsed Duration::as_secs_f64 is non-negative")]
+    #[allow(
+        clippy::cast_sign_loss,
+        reason = "elapsed Duration::as_secs_f64 is non-negative"
+    )]
     let bound = N + 40 + (20.0 * window).ceil() as usize + 10;
     assert!(
         attempts <= bound,
@@ -7076,7 +7079,10 @@ async fn r8_a_resync_never_spends_a_reserved_retry_early() {
     }
     let n = faults.total_attempts() - before;
     let window = start.elapsed().as_secs_f64();
-    #[allow(clippy::cast_sign_loss, reason = "elapsed Duration::as_secs_f64 is non-negative")]
+    #[allow(
+        clippy::cast_sign_loss,
+        reason = "elapsed Duration::as_secs_f64 is non-negative"
+    )]
     let bound = window.ceil() as usize + 2;
     assert!(
         n <= bound,

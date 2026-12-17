@@ -127,15 +127,22 @@ invoke ./scripts/verify-crate.sh rk-wire >"$work/scoped"
 grep -Fxq 'cargo fmt -p rk-wire -- --check' "$work/scoped"
 grep -Fxq 'forge run --locked --package xtask -- ci-fast --ledger conformance/ledger.toml' "$work/scoped"
 grep -Fxq 'forge clippy --locked -p rk-wire --no-deps --all-targets -- -D warnings' "$work/scoped"
-grep -Fxq 'forge --color=auto test --no-run --locked -p rk-wire' "$work/scoped"
+grep -Fxq 'forge test --fast --locked -p rk-wire' "$work/scoped"
 grep -Fxq 'forge test --doc --locked -p rk-wire' "$work/scoped"
+tail -1 "$work/scoped" | grep -q 'ALL CHECKS PASSED .*dev_tool=forge$'
+# Explicit opt-in to cargo-nextest on Forge still works when requested.
+invoke VERIFY_CRATE_USE_NEXTEST=1 ./scripts/verify-crate.sh rk-wire >"$work/scoped"
+grep -Fxq 'forge --color=auto test --no-run --locked -p rk-wire' "$work/scoped"
+# CI=true stays on Forge; Cargo is reserved for RUSTKUBE_DEV_TOOL=cargo or release pipelines.
+invoke CI=true ./scripts/verify-crate.sh rk-wire >"$work/scoped"
+grep -Fxq 'forge test --fast --locked -p rk-wire' "$work/scoped"
 tail -1 "$work/scoped" | grep -q 'ALL CHECKS PASSED .*dev_tool=forge$'
 # An sccache config must not export CARGO_INCREMENTAL=1 onto Forge (which disables v0.2.2 incremental packs).
 printf '[build]\nrustc-wrapper = "sccache"\n' > "$work/.cargo/config.toml"
 invoke EXPECT_NO_CARGO_INCREMENTAL=1 ./scripts/verify-crate.sh rk-wire >"$work/scoped"
 tail -1 "$work/scoped" | grep -q 'ALL CHECKS PASSED .*dev_tool=forge$'
 rm "$work/.cargo/config.toml"
-for override in RUSTKUBE_DEV_TOOL=cargo CI=true; do
+for override in RUSTKUBE_DEV_TOOL=cargo RUSTKUBE_RELEASE_PIPELINE=1; do
     invoke "$override" ./scripts/verify-crate.sh rk-wire >"$work/scoped"
     grep -Fxq 'cargo nextest run --locked -p rk-wire' "$work/scoped"
     tail -1 "$work/scoped" | grep -q 'ALL CHECKS PASSED .*dev_tool=cargo$'
@@ -166,7 +173,7 @@ for cmd in bash dirname git date grep sed uname; do
 done
 scoped_failure 42 PATH="$bin" RUSTKUBE_DEV_TOOL=cargo PROBE_EXIT=0 NEXTEST_EXIT=42 ./scripts/verify-crate.sh rk-wire
 grep -Fxq 'cargo nextest run --locked -p rk-wire' "$work/scoped"
-scoped_failure 2 PATH="$bin" PROBE_EXIT=0 ./scripts/verify-crate.sh rk-wire
+scoped_failure 2 PATH="$bin" VERIFY_CRATE_USE_NEXTEST=1 PROBE_EXIT=0 ./scripts/verify-crate.sh rk-wire
 grep -q 'Forge needs a cargo-nextest executable' "$work/stderr"
 invoke PATH="$bin" RUSTKUBE_DEV_TOOL=forge PROBE_EXIT=1 ./scripts/verify-crate.sh rk-wire >"$work/scoped"
 grep -Fxq 'forge test --fast --locked -p rk-wire' "$work/scoped"
@@ -175,11 +182,13 @@ invoke PATH="$bin" RUSTKUBE_DEV_TOOL=cargo PROBE_EXIT=1 ./scripts/verify-crate.s
 grep -Fxq 'cargo test --locked -p rk-wire' "$work/scoped"
 mv "$work/nextest" "$work/.cargo/bin/cargo-nextest"
 
-# Cargo stays the tool for formatting, explicit toolchains, CI and releases.
+# Forge is used in dev and PR CI; Cargo stays the tool for formatting, explicit toolchains,
+# explicit RUSTKUBE_DEV_TOOL=cargo, and CI/CD release artifact pipelines.
 expect 'cargo check' RUSTKUBE_DEV_TOOL=cargo ./dev check
 expect 'cargo fmt --all -- --check' ./dev fmt --all -- --check
 expect 'cargo +1.87.0 check' ./dev +1.87.0 check
-expect 'cargo test' CI=true ./dev test
+expect 'forge test' CI=true ./dev test
+expect 'cargo test' RUSTKUBE_RELEASE_PIPELINE=1 ./dev test
 expect 'cargo build -r' ./dev build -r
 expect 'cargo build -qr' ./dev build -qr
 expect 'cargo build --release' ./dev build --release
@@ -189,14 +198,15 @@ expect 'cargo build --profile=release-pgo' ./dev build --profile=release-pgo
 expect 'cargo nextest run --cargo-profile release' ./dev nextest run --cargo-profile release
 expect 'forge bench' ./dev bench
 expect 'cargo bench' RUSTKUBE_DEV_TOOL=cargo ./dev bench
-expect 'cargo bench' CI=true ./dev bench
+expect 'forge bench' CI=true ./dev bench
+expect 'cargo bench' RUSTKUBE_RELEASE_PIPELINE=1 ./dev bench
 expect 'cargo publish --dry-run' ./dev publish --dry-run
 [[ $(invoke ./scripts/build-release.sh) == 'cargo build --locked --workspace '*'--profile release' ]]
 
 # Benchmark binaries: Forge PGO by default, with an explicit Cargo/LLVM control.
 expect "python3 -B $PWD/tools/forge-pgo/forge_pgo.py --forge $home/bin/forge mixed" PATH="$pybin:$bin:/usr/bin:/bin" RUSTKUBE_FORGE_VERSION=v0.2.1 ./dev release mixed
 expect 'cargo build --release --locked -p rustkube --bin rustkube' RUSTKUBE_DEV_TOOL=cargo ./dev release
-expect 'cargo build --release --locked -p rustkube --bin rustkube' CI=1 ./dev release
+expect 'cargo build --release --locked -p rustkube --bin rustkube' RUSTKUBE_RELEASE_PIPELINE=1 ./dev release
 refuse 'takes no options' RUSTKUBE_DEV_TOOL=cargo ./dev release mixed
 load_path="$pybin:$bin:/usr/bin:/bin"
 load="python3 $PWD/tools/load-test/load_test.py"

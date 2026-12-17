@@ -32,10 +32,7 @@
 //!   `CSIDriver`).
 //! * [`check_claim_volume_mode`]: a claim used through `volumeMounts` must
 //!   be `Filesystem`, one used through `volumeDevices` must be `Block`
-//!   (upstream `desiredStateOfWorldPopulator`). Raw block volumes are
-//!   refused before any node RPC: this kubelet does not map
-//!   `volumeDevices` into containers, so a `Block` PV is never staged or
-//!   published (in particular never as a filesystem).
+//!   (upstream `desiredStateOfWorldPopulator`).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -220,7 +217,8 @@ pub async fn operation_csi_volume<C: RkClient>(
         crate::volumes::ClaimSource::Csi(c) => *c,
         crate::volumes::ClaimSource::Pending(why)
         | crate::volumes::ClaimSource::Unsupported(why) => return Ok(Err(why)),
-        crate::volumes::ClaimSource::HostPath { .. } => {
+        crate::volumes::ClaimSource::HostPath { .. }
+        | crate::volumes::ClaimSource::Local { .. } => {
             return Ok(Err(format!(
                 "persistentvolume {pv_name} is no longer a CSI or adopted local-path volume"
             )));
@@ -280,14 +278,12 @@ fn volume_uses(pod: &v1::Pod, name: &str) -> (bool, bool) {
 }
 
 /// Upstream `desiredStateOfWorldPopulator` volume-mode check for the claim
-/// volume `name` resolved (through `source`: the bound PV, or the claim for
-/// a host-path PV) to `volumeMode: Block` (`block`) or `Filesystem`, plus
-/// this kubelet's refusal of raw block publication.
+/// volume `name` resolved to `volumeMode: Block` (`block`) or `Filesystem`:
+/// a `Block` claim must be used through `volumeDevices` and only through
+/// them; a `Filesystem` claim may not be listed in `volumeDevices`.
 ///
 /// # Errors
-/// [`ErrorKind::Unsupported`] for any `Block` claim (raw block mapping is
-/// not available; nothing is staged or published) and for a `Filesystem`
-/// claim listed in `volumeDevices`.
+/// [`ErrorKind::Unsupported`] for mismatched usage.
 pub(crate) fn check_claim_volume_mode(
     pod: &v1::Pod,
     name: &str,
@@ -295,22 +291,16 @@ pub(crate) fn check_claim_volume_mode(
     block: bool,
 ) -> Result<()> {
     let (mounts, devices) = volume_uses(pod, name);
-    if block {
-        let usage = if mounts {
-            ", but is specified in volumeMounts"
-        } else {
-            ""
-        };
+    if block && mounts {
         return Err(err(
             ErrorKind::Unsupported,
             format!(
-                "volume {name:?} ({source}) has volumeMode Block{usage}: \
-                 raw block CSI volumes are not supported (volumeDevices are not mapped), \
-                 nothing was staged or published"
+                "volume {name:?} ({source}) has volumeMode Block, but is specified in \
+                 volumeMounts"
             ),
         ));
     }
-    if devices {
+    if !block && devices {
         return Err(err(
             ErrorKind::Unsupported,
             format!(
@@ -362,20 +352,22 @@ mod tests {
     }
 
     #[test]
-    fn volume_mode_matches_usage_and_block_is_refused() {
+    fn volume_mode_matches_usage() {
         let fs = pod_using(&["data"], &[]);
         check_claim_volume_mode(&fs, "data", "persistentvolume pv", false)
             .expect("filesystem mount");
         let e = check_claim_volume_mode(&fs, "data", "persistentvolume pv", true)
             .expect_err("block mount");
         assert_eq!(e.kind(), ErrorKind::Unsupported);
+        assert!(e.detail().contains("volumeMode Block"), "{e}");
         assert!(e.detail().contains("specified in volumeMounts"), "{e}");
         let dev = pod_using(&[], &["data"]);
-        let e = check_claim_volume_mode(&dev, "data", "persistentvolume pv", true)
-            .expect_err("block device");
-        assert!(e.detail().contains("volumeMode Block"), "{e}");
+        check_claim_volume_mode(&dev, "data", "persistentvolume pv", true)
+            .expect("block volumeDevices");
         let e = check_claim_volume_mode(&dev, "data", "persistentvolume pv", false)
             .expect_err("fs device");
+        assert_eq!(e.kind(), ErrorKind::Unsupported);
+        assert!(e.detail().contains("volumeMode Filesystem"), "{e}");
         assert!(e.detail().contains("specified in volumeDevices"), "{e}");
     }
 }

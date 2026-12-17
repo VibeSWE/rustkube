@@ -2896,7 +2896,10 @@ mod tests {
             let parsed: f64 = spec.le_labels[i]
                 .parse()
                 .expect("le label must parse as f64");
-            #[allow(clippy::cast_sign_loss, reason = "histogram le labels are positive finite seconds")]
+            #[allow(
+                clippy::cast_sign_loss,
+                reason = "histogram le labels are positive finite seconds"
+            )]
             let expected_ns = (parsed * 1_000_000_000.0).round() as u64;
             assert_eq!(
                 spec.bounds[i], expected_ns,

@@ -1,9 +1,12 @@
 import { useMemo, useState } from 'preact/hooks'
 import type { DrawerTarget } from '../components/DetailDrawer'
+import { IconMinus, IconPlus, IconRotate } from '../components/Icons'
 import { EmptyState, ErrorBanner, MetricGauge, SectionCard, StatusBadge } from '../components/Primitives'
+import type { ToastTone } from '../components/Toast'
+import { K8sApiError, restartWorkload, scaleWorkload } from '../lib/api'
 import { formatAge, podStatusSummary } from '../lib/format'
 import type { CronJob, DaemonSet, Deployment, Job, Pod, StatefulSet } from '../lib/k8s-types'
-import { useK8sList } from '../lib/query'
+import { invalidateAllK8sQueries, useK8sList } from '../lib/query'
 
 const MAX_ROWS = 150
 
@@ -11,13 +14,45 @@ export function WorkloadsView({
   namespace,
   search,
   onInspect,
+  onNotify,
 }: {
   namespace: string
   search: string
   onInspect: (target: DrawerTarget) => void
+  onNotify?: (tone: ToastTone, title: string, detail?: string) => void
 }) {
   const [phaseFilter, setPhaseFilter] = useState<'all' | 'Running' | 'Pending' | 'Failed' | 'Succeeded'>('all')
   const [showAllPods, setShowAllPods] = useState(false)
+  const [busyKey, setBusyKey] = useState<string | null>(null)
+
+  const handleScaleDeploy = async (d: Deployment, delta: number) => {
+    const key = `${d.metadata.namespace}/${d.metadata.name}`
+    const next = Math.max(0, (d.spec?.replicas ?? 1) + delta)
+    setBusyKey(key)
+    try {
+      await scaleWorkload('Deployment', d.metadata.namespace || 'default', d.metadata.name, next)
+      invalidateAllK8sQueries()
+      onNotify?.('ok', `Scaled ${d.metadata.name} to ${next} replica${next === 1 ? '' : 's'}`)
+    } catch (err) {
+      onNotify?.('err', `Scale failed`, err instanceof K8sApiError ? err.message : String(err))
+    } finally {
+      setBusyKey(null)
+    }
+  }
+
+  const handleRestartDeploy = async (d: Deployment) => {
+    const key = `${d.metadata.namespace}/${d.metadata.name}`
+    setBusyKey(key)
+    try {
+      await restartWorkload('Deployment', d.metadata.namespace || 'default', d.metadata.name)
+      invalidateAllK8sQueries()
+      onNotify?.('ok', `Restarted Deployment/${d.metadata.name}`)
+    } catch (err) {
+      onNotify?.('err', 'Restart failed', err instanceof K8sApiError ? err.message : String(err))
+    } finally {
+      setBusyKey(null)
+    }
+  }
 
   const podsQ = useK8sList<Pod>({ group: '', version: 'v1', resource: 'pods', namespace })
   const deploysQ = useK8sList<Deployment>({ group: 'apps', version: 'v1', resource: 'deployments', namespace })
@@ -82,7 +117,7 @@ export function WorkloadsView({
         <div>
           <h1 className="page-title">Workloads</h1>
           <p className="page-subtitle">
-            Pods, Deployments, StatefulSets, DaemonSets, Jobs, and CronJobs (read-only)
+            Pods, Deployments, StatefulSets, DaemonSets, Jobs, and CronJobs · Live scale &amp; rollout controls
           </p>
         </div>
         <div className="filter-bar">
@@ -217,6 +252,38 @@ export function WorkloadsView({
                     <StatusBadge tone={tone} label={ready >= desired ? 'Available' : 'Progressing'} />
                   </div>
                   <MetricGauge label={`Available ${avail}`} valueText={`${ready}/${desired} ready`} percent={pct} tone={tone} />
+                  <div className="card-inline-actions">
+                    <div className="scale-pill" role="group" aria-label={`Scale ${d.metadata.name}`}>
+                      <button
+                        type="button"
+                        className="btn btn-icon btn-sm"
+                        aria-label={`Scale ${d.metadata.name} down`}
+                        disabled={busyKey === `${d.metadata.namespace}/${d.metadata.name}` || desired <= 0}
+                        onClick={() => void handleScaleDeploy(d, -1)}
+                      >
+                        <IconMinus size={12} />
+                      </button>
+                      <span className="scale-count num">{desired}</span>
+                      <button
+                        type="button"
+                        className="btn btn-icon btn-sm"
+                        aria-label={`Scale ${d.metadata.name} up`}
+                        disabled={busyKey === `${d.metadata.namespace}/${d.metadata.name}`}
+                        onClick={() => void handleScaleDeploy(d, 1)}
+                      >
+                        <IconPlus size={12} />
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={busyKey === `${d.metadata.namespace}/${d.metadata.name}`}
+                      onClick={() => void handleRestartDeploy(d)}
+                    >
+                      <IconRotate size={12} />
+                      <span>Restart</span>
+                    </button>
+                  </div>
                 </div>
               )
             })}

@@ -35,6 +35,10 @@ case "$*" in
   'test --doc --locked '*) exit "${DOC_RC:-0}" ;;
   'build --locked --workspace '*--bins) exit "${BUILD_RC:-0}" ;;
   'test --fast --locked --workspace '*) exit "${RUN_RC:-0}" ;;
+  'run --locked --package xtask -- ci-fast '*) exit 0 ;;
+  'run --locked --package xtask -- harness-check '*) exit 0 ;;
+  'clippy --locked --workspace '*) exit 0 ;;
+  'clippy --locked -p rustkube-server-single --features console '*) exit 0 ;;
   *) exit 99 ;;
 esac
 FORGE
@@ -50,6 +54,7 @@ check_shard() {
     : > "$tmp/summary"
     env PATH="$tmp" CALLS="$tmp/calls" GITHUB_STEP_SUMMARY="$tmp/summary" \
         CI_TIER1_PART=test-rk-dst CI_TIER1_MAX_SECS=900 CI_ENFORCE_BUDGET=1 \
+        CI_CHECK_FMT=0 CI_BASE_REF= CI_CONFORMANCE_REPORT= \
         BUILD_RC=0 RUN_RC=0 "$@" bash "$tmp/checkout/scripts/ci-tier1.sh" > "$tmp/log" 2>&1 || rc=$?
     if (( rc != expected )); then cat "$tmp/log" >&2; exit 1; fi
     if (( rc != 0 )) && grep -q 'ALL CHECKS PASSED' "$tmp/log"; then exit 1; fi
@@ -90,6 +95,13 @@ grep -q -- 'forge test --fast --locked --workspace .*--exclude rustkube-server-s
 grep -q 'workspace binaries (.*--bins) passed' "$tmp/summary"
 grep -q 'workspace tests (forge test --fast) passed' "$tmp/summary"
 grep -q 'workspace doctests (.*crates) passed' "$tmp/summary"
+
+# lint part uses Forge by default for xtask ci-fast, clippy, and parallel harness-check.
+check_shard 0 CI_TIER1_PART=lint
+grep -q -- 'forge run --locked --package xtask -- ci-fast --ledger conformance/ledger.toml' "$tmp/calls"
+grep -q -- 'forge clippy --locked --workspace ' "$tmp/calls"
+grep -q -- 'forge clippy --locked -p rustkube-server-single --features console ' "$tmp/calls"
+grep -q -- 'forge run --locked --package xtask -- harness-check --part lint' "$tmp/calls"
 
 # A new checkout makes every input look newer than the cache. Restore only
 # identical files, including fixtures with spaces, and leave symlinks alone.

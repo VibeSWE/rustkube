@@ -6298,7 +6298,7 @@ async fn r12_adoption_survives_pv_metadata_updates() {
         let updated = admin.update_typed(&ctx, &native, &opts).await.unwrap();
         assert!(matches!(
             claim_source(name, &updated.0),
-            ClaimSource::HostPath { .. }
+            ClaimSource::HostPath { .. } | ClaimSource::Local { .. }
         ));
     }
     Box::pin(server.shutdown()).await.unwrap();

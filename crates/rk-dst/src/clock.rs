@@ -30,7 +30,9 @@ impl SimClock {
             state: Arc::new(ClockState {
                 mono_ns: AtomicU64::new(mono_start_ns),
                 wall_offset_ns: AtomicI64::new(
-                    wall_start_ns.cast_signed().wrapping_sub(mono_start_ns.cast_signed()),
+                    wall_start_ns
+                        .cast_signed()
+                        .wrapping_sub(mono_start_ns.cast_signed()),
                 ),
                 drift_ppm: AtomicI64::new(0),
             }),

@@ -44,6 +44,7 @@
 )]
 
 mod backend;
+mod csi_block;
 mod error;
 mod fsops;
 mod journal;
