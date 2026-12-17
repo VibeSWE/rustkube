@@ -86,7 +86,8 @@ use crate::authz::{
     MIGRATION_V13_STORAGE_VERSION_MIGRATOR, MIGRATION_V14_CONTROLLER_SERVICE_ACCOUNTS,
     MIGRATION_V15_EPHEMERAL_VOLUME_CONTROLLER, MIGRATION_V16_CLUSTERROLE_AGGREGATION,
     MIGRATION_V17_LOCAL_CSI_RESIZER, MIGRATION_V18_SERVICE_LB_CONTROLLER, MIGRATION_V19_VAP_STATUS,
-    MIGRATION_V20_RESOURCEQUOTA_CONTROLLER, ROLE_CONTROLLER_MANAGER,
+    MIGRATION_V20_RESOURCEQUOTA_CONTROLLER, MIGRATION_V21_PVC_UNUSED_STATUS,
+    ROLE_CONTROLLER_MANAGER, ROLE_STORAGE_PROTECTION,
     clusterrole_aggregation_controller_cluster_role,
     clusterrole_aggregation_controller_cluster_role_binding, controller_manager_cluster_role,
     controller_manager_cluster_role_binding, controller_manager_cluster_role_r1,
@@ -105,7 +106,7 @@ use crate::authz::{
     sa_controller_cluster_role, sa_controller_cluster_role_binding,
     service_lb_controller_cluster_role, service_lb_controller_cluster_role_binding,
     storage_protection_cluster_role, storage_protection_cluster_role_binding,
-    storage_version_migrator_controller_cluster_role,
+    storage_protection_pvc_status_rule, storage_version_migrator_controller_cluster_role,
     storage_version_migrator_controller_cluster_role_binding, vap_status_controller_cluster_role,
     vap_status_controller_cluster_role_binding, volume_controllers_cluster_role,
     volume_controllers_cluster_role_binding, write_rbac_migration_marker,
@@ -425,7 +426,42 @@ pub const MIGRATIONS: &[Row] = &[
             binding: resourcequota_controller_cluster_role_binding,
         }],
     },
+    // The PVC protection controller maintains the `Unused` condition on
+    // Bound claims (`PersistentVolumeClaimUnusedSinceTime`), adding
+    // `update` on `persistentvolumeclaims/status` to its existing role
+    // rule-wise while preserving every other (operator) rule.
+    Row {
+        marker: MIGRATION_V21_PVC_UNUSED_STATUS,
+        steps: &[Step::Edit {
+            role: ROLE_STORAGE_PROTECTION,
+            edit: add_storage_protection_pvc_status,
+        }],
+    },
 ];
+
+/// Adds `update` on `persistentvolumeclaims/status` to the storage protection
+/// role unless an equivalent grant already exists; idempotent.
+fn add_storage_protection_pvc_status(rules: &mut Vec<PolicyRule>) -> bool {
+    let allowed = rules.iter().any(|r| {
+        let verb = r
+            .verbs
+            .as_ref()
+            .is_some_and(|vs| vs.iter().any(|v| v == "update" || v == "*"));
+        let group = r.api_groups.iter().any(|g| g.is_empty() || g == "*");
+        let resource = r.resources.iter().any(|res| {
+            res == "persistentvolumeclaims/status"
+                || res == "persistentvolumeclaims/*"
+                || res == "*/status"
+                || res == "*"
+        });
+        verb && group && resource
+    });
+    if allowed {
+        return false;
+    }
+    rules.push(storage_protection_pvc_status_rule());
+    true
+}
 
 /// Marker of the last row of [`MIGRATIONS`]: what a migrated store records.
 #[must_use]
@@ -1012,52 +1048,57 @@ mod tests {
                 b"v18-service-lb-controller",
                 b"v19-validatingadmissionpolicy-status-controller",
                 b"v20-resourcequota-controller",
+                b"v21-pvc-protection-unused-status",
             ]
         );
-        assert_eq!(latest_marker(), b"v20-resourcequota-controller");
+        assert_eq!(latest_marker(), b"v21-pvc-protection-unused-status");
         assert_eq!(
-            position(Some(b"v19-validatingadmissionpolicy-status-controller")),
+            position(Some(b"v20-resourcequota-controller")),
             Position::Next(MIGRATIONS.len() - 1)
         );
         assert_eq!(
-            position(Some(b"v18-service-lb-controller")),
+            position(Some(b"v19-validatingadmissionpolicy-status-controller")),
             Position::Next(MIGRATIONS.len() - 2)
         );
         assert_eq!(
-            position(Some(b"v17-local-csi-resizer")),
+            position(Some(b"v18-service-lb-controller")),
             Position::Next(MIGRATIONS.len() - 3)
         );
         assert_eq!(
-            position(Some(b"v16-clusterrole-aggregation-controller")),
+            position(Some(b"v17-local-csi-resizer")),
             Position::Next(MIGRATIONS.len() - 4)
         );
         assert_eq!(
-            position(Some(b"v15-ephemeral-volume-controller")),
+            position(Some(b"v16-clusterrole-aggregation-controller")),
             Position::Next(MIGRATIONS.len() - 5)
         );
         assert_eq!(
-            position(Some(b"v14-controller-service-accounts")),
+            position(Some(b"v15-ephemeral-volume-controller")),
             Position::Next(MIGRATIONS.len() - 6)
         );
         assert_eq!(
-            position(Some(b"v13-storage-version-migrator")),
+            position(Some(b"v14-controller-service-accounts")),
             Position::Next(MIGRATIONS.len() - 7)
         );
         assert_eq!(
-            position(Some(b"v12-csr-autoapprove")),
+            position(Some(b"v13-storage-version-migrator")),
             Position::Next(MIGRATIONS.len() - 8)
         );
         assert_eq!(
-            position(Some(b"v11-controllers-rest")),
+            position(Some(b"v12-csr-autoapprove")),
             Position::Next(MIGRATIONS.len() - 9)
         );
         assert_eq!(
-            position(Some(b"v10-device-taint-eviction")),
+            position(Some(b"v11-controllers-rest")),
             Position::Next(MIGRATIONS.len() - 10)
         );
         assert_eq!(
-            position(Some(b"v9-volume-controllers")),
+            position(Some(b"v10-device-taint-eviction")),
             Position::Next(MIGRATIONS.len() - 11)
+        );
+        assert_eq!(
+            position(Some(b"v9-volume-controllers")),
+            Position::Next(MIGRATIONS.len() - 12)
         );
         assert_eq!(position(None), Position::Next(0));
         assert_eq!(position(Some(b"v3-controller-manager")), Position::Next(1));
@@ -1115,13 +1156,17 @@ mod tests {
         assert_eq!(pending_markers(None).len(), MIGRATIONS.len());
         assert_eq!(
             pending_markers(Some(b"v19-validatingadmissionpolicy-status-controller")),
-            vec!["v20-resourcequota-controller"]
+            vec![
+                "v20-resourcequota-controller",
+                "v21-pvc-protection-unused-status",
+            ]
         );
         assert_eq!(
             pending_markers(Some(b"v18-service-lb-controller")),
             vec![
                 "v19-validatingadmissionpolicy-status-controller",
                 "v20-resourcequota-controller",
+                "v21-pvc-protection-unused-status",
             ]
         );
         assert!(pending_markers(Some(latest_marker())).is_empty());
@@ -1558,7 +1603,7 @@ mod tests {
         );
     }
 
-    /// V20 (the last row) reconciles upstream's
+    /// V20 reconciles upstream's
     /// `system:controller:resourcequota-controller` role bound to its
     /// `kube-system` ServiceAccount: `list`/`watch` on every resource,
     /// `update` on `resourcequotas/status`, and events.
@@ -1567,8 +1612,10 @@ mod tests {
         use crate::authz::{
             KUBE_SYSTEM_SA_NAMESPACE, ROLE_RESOURCEQUOTA_CONTROLLER, SA_RESOURCEQUOTA_CONTROLLER,
         };
-        assert_eq!(latest_marker(), MIGRATION_V20_RESOURCEQUOTA_CONTROLLER);
-        let row = MIGRATIONS.last().unwrap();
+        let row = MIGRATIONS
+            .iter()
+            .find(|r| r.marker == MIGRATION_V20_RESOURCEQUOTA_CONTROLLER)
+            .unwrap();
         let [Step::Reconcile { role, binding }] = row.steps else {
             panic!("V20 must be a single Reconcile step");
         };
@@ -1610,6 +1657,59 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// V21 edits the existing storage-protection role to add `update` on
+    /// `persistentvolumeclaims/status`: the current default already carries
+    /// it, the edit is idempotent, and other (operator) rules survive.
+    #[test]
+    fn v21_adds_pvc_status_update_to_storage_protection_role() {
+        use crate::authz::storage_protection_cluster_role;
+        assert_eq!(latest_marker(), MIGRATION_V21_PVC_UNUSED_STATUS);
+        let row = MIGRATIONS.last().unwrap();
+        let [Step::Edit { role, edit }] = row.steps else {
+            panic!("V21 must be a single Edit step");
+        };
+        assert_eq!(*role, ROLE_STORAGE_PROTECTION);
+        let allows_status = |r: &PolicyRule| {
+            r.verbs
+                .as_ref()
+                .is_some_and(|vs| vs.iter().any(|v| v == "update"))
+                && r.api_groups.iter().any(String::is_empty)
+                && r.resources
+                    .iter()
+                    .any(|res| res == "persistentvolumeclaims/status")
+        };
+        let mut fresh = storage_protection_cluster_role().rules.unwrap();
+        assert_eq!(
+            fresh.iter().filter(|r| allows_status(r)).count(),
+            1,
+            "default role has the status update grant"
+        );
+        assert!(!edit(&mut fresh), "current default is unchanged");
+        // Old V7/V20 role (without the status rule) plus an operator rule.
+        let mut old: Vec<PolicyRule> = fresh
+            .iter()
+            .filter(|r| !allows_status(r))
+            .cloned()
+            .collect();
+        assert_eq!(old.len(), fresh.len() - 1);
+        old.push(PolicyRule {
+            verbs: Some(vec!["get".to_owned()]),
+            api_groups: vec!["example.com".to_owned()],
+            resources: vec!["widgets".to_owned()],
+            resource_names: Vec::new(),
+            non_resource_urls: Vec::new(),
+        });
+        let mut migrated = old.clone();
+        assert!(edit(&mut migrated), "old role gains the status grant");
+        assert_eq!(migrated.len(), old.len() + 1);
+        assert!(
+            old.iter().all(|r| migrated.contains(r)),
+            "other rules survive"
+        );
+        assert_eq!(migrated.iter().filter(|r| allows_status(r)).count(), 1);
+        assert!(!edit(&mut migrated), "second edit is a no-op");
     }
 
     /// V13 reconciles upstream's

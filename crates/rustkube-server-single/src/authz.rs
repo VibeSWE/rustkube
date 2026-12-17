@@ -357,7 +357,7 @@ pub const MIGRATION_V18_SERVICE_LB_CONTROLLER: &[u8] = b"v18-service-lb-controll
 /// ([`vap_status_controller_cluster_role`]) via upstream additive
 /// reconciliation; every earlier role stays as it was.
 pub const MIGRATION_V19_VAP_STATUS: &[u8] = b"v19-validatingadmissionpolicy-status-controller";
-/// Migration marker (current): on top of [`MIGRATION_V19_VAP_STATUS`], the
+/// Migration marker: on top of [`MIGRATION_V19_VAP_STATUS`], the
 /// ResourceQuota controller ([`rk_controller_manager::resourcequota`]) is
 /// granted upstream's `system:controller:resourcequota-controller` role and
 /// its `kube-system` ServiceAccount binding
@@ -366,6 +366,13 @@ pub const MIGRATION_V19_VAP_STATUS: &[u8] = b"v19-validatingadmissionpolicy-stat
 /// `resource.k8s.io/v1` `ResourceClaim`s and CRDs) and update
 /// `resourcequotas/status`; every earlier role stays as it was.
 pub const MIGRATION_V20_RESOURCEQUOTA_CONTROLLER: &[u8] = b"v20-resourcequota-controller";
+/// Migration marker (current): on top of
+/// [`MIGRATION_V20_RESOURCEQUOTA_CONTROLLER`],
+/// [`storage_protection_cluster_role`] gains `update` on
+/// `persistentvolumeclaims/status` so the PVC protection controller can
+/// maintain the `Unused` condition (`PersistentVolumeClaimUnusedSinceTime`);
+/// all other (operator) rules are preserved.
+pub const MIGRATION_V21_PVC_UNUSED_STATUS: &[u8] = b"v21-pvc-protection-unused-status";
 /// Server-private key recording the one-time kubelet-client RBAC binding
 /// migration (`ClusterRoleBinding/kubeadm:apiserver-kubelet-client` ->
 /// `ClusterRole/system:kubelet-api-admin`, outside all Kubernetes API prefixes).
@@ -1927,6 +1934,12 @@ pub fn namespace_controller_cluster_role_binding() -> ClusterRoleBinding {
 }
 
 /// Narrowly scoped, revocable `ClusterRole` for the in-process
+/// `update` on `persistentvolumeclaims/status` for the PVC protection
+/// controller's `Unused` condition.
+pub(crate) fn storage_protection_pvc_status_rule() -> PolicyRule {
+    wildcard_rule(&["update"], &[""], &["persistentvolumeclaims/status"])
+}
+
 /// storage-object-in-use protection controllers (`pvc-protection`,
 /// `pv-protection`, `volumeattributesclass-protection`): grants ONLY the verbs
 /// required by upstream's storage protection controllers.
@@ -1942,6 +1955,7 @@ pub fn storage_protection_cluster_role() -> ClusterRole {
                 &[""],
                 &["persistentvolumeclaims", "persistentvolumes"],
             ),
+            storage_protection_pvc_status_rule(),
             wildcard_rule(
                 &["get", "list", "watch", "update"],
                 &["storage.k8s.io"],

@@ -12,11 +12,15 @@
 //!   (`Succeeded` / `Failed`) until the pod is deleted, whereas generic
 //!   ephemeral volumes owned by the pod are released once the pod is shut
 //!   down (`deletionTimestamp != nil && deletionGracePeriodSeconds == 0`).
+//!   For live `Bound` claims it also tracks the `Unused` status condition
+//!   (upstream `PersistentVolumeClaimUnusedSinceTime`): `Unused=False`
+//!   (`PodUsingPVC`) while any non-terminated pod references the claim,
+//!   otherwise `Unused=True` (`NoPodsUsingPVC`).
 //! * [`PvProtectionController`]: adds `kubernetes.io/pv-protection` to
 //!   every live volume and removes it once a deleted volume is no longer
 //!   `Bound`.
 
-use rk_api_core::{PersistentVolumeClaim, Pod};
+use rk_api_core::{PersistentVolumeClaim, PersistentVolumeClaimCondition, Pod};
 use rk_api_meta::ObjectMeta;
 use rk_client_api::{ListOptions, NamespaceScope, RkClient, UpdateOptions};
 use rk_controller_runtime::{
@@ -68,11 +72,53 @@ async fn write<S: WriteSink, T: ApiKind>(
     }
 }
 
+/// Condition type set on live `Bound` claims that no running pod uses.
+pub const PVC_UNUSED_CONDITION: &str = "Unused";
+/// `Unused=False` reason: a non-terminated pod references the claim.
+pub const PVC_UNUSED_REASON_POD_USING: &str = "PodUsingPVC";
+/// `Unused=False` message.
+pub const PVC_UNUSED_MESSAGE_POD_USING: &str = "A pod is currently referencing this PVC";
+/// `Unused=True` reason: no non-terminated pod references the claim.
+pub const PVC_UNUSED_REASON_NO_PODS: &str = "NoPodsUsingPVC";
+/// `Unused=True` message.
+pub const PVC_UNUSED_MESSAGE_NO_PODS: &str = "No pods are currently referencing this PVC";
+
 /// Upstream `podIsShutDown` (`pvc_protection_controller.go:490`): `true` when
 /// kubelet finished tearing the pod down (or it was force-deleted).
 fn pod_is_shut_down(pod: &Pod) -> bool {
     pod.metadata.deletion_timestamp.is_some()
         && pod.metadata.deletion_grace_period_seconds == Some(0)
+}
+
+/// Upstream `volumeutil.IsPodTerminated`: a pod is terminal when its phase is
+/// `Succeeded` / `Failed`, or once it is being deleted and no init, regular
+/// or ephemeral container is still running.
+fn pod_is_terminated(pod: &Pod) -> bool {
+    if pod.status.phase == "Succeeded" || pod.status.phase == "Failed" {
+        return true;
+    }
+    if pod.metadata.deletion_timestamp.is_none() {
+        return false;
+    }
+    let any_running = |statuses: &[rk_api_core::ContainerStatus]| {
+        statuses.iter().any(|c| c.state.running.is_some())
+    };
+    !(any_running(&pod.status.init_container_statuses)
+        || any_running(&pod.status.container_statuses)
+        || any_running(&pod.status.ephemeral_container_statuses))
+}
+
+/// Upstream `podUsesPVCForUnusedSince`: a non-terminated pod in the claim's
+/// namespace references the claim directly or through a generic ephemeral
+/// volume owned by the pod. Unlike [`pod_uses_claim`], an unscheduled
+/// `Pending` pod still counts as using the claim.
+fn pod_uses_claim_for_unused(pod: &Pod, pvc: &PersistentVolumeClaim) -> bool {
+    if pod.metadata.namespace != pvc.metadata.namespace || pod_is_terminated(pod) {
+        return false;
+    }
+    pod_claim_names(pod)
+        .iter()
+        .any(|c| c.claim == pvc.metadata.name && (!c.ephemeral || claim_is_for_pod(pod, pvc)))
 }
 
 /// Upstream `podUsesPVCForDeletion` (`pvc_protection_controller.go:457`):
@@ -123,14 +169,13 @@ where
     }
 
     /// Builds the informer-wired [`Controller`]: claim events, plus pod
-    /// events for every terminating claim the pod references.
+    /// events for every claim the pod references.
     pub fn into_controller(
         self,
         config: ControllerConfig,
         pvcs: &SharedIndexInformer<PvcObj>,
         pods: &SharedIndexInformer<PodObj>,
     ) -> Result<Controller<ObjectKey, Self>, ControllerError> {
-        let claims = self.pvcs.clone();
         let ctrl = Controller::new(self, config)?;
         ctrl.watch_informer(pvcs, |ev: &InformerEvent<PvcObj>| {
             let m = &ev.object().metadata;
@@ -141,11 +186,6 @@ where
             let ns = &pod.metadata.namespace;
             pod_claim_names(pod)
                 .into_iter()
-                .filter(|c| {
-                    claims
-                        .get(ns, &c.claim)
-                        .is_some_and(|p| p.metadata.deletion_timestamp.is_some())
-                })
                 .map(|c| ObjectKey::namespaced(ns, &c.claim))
                 .collect::<Vec<_>>()
         });
@@ -153,13 +193,17 @@ where
     }
 
     /// Cache first (cheap, usually decisive), then a live quorum `LIST`.
-    async fn in_use(&self, pvc: &PersistentVolumeClaim) -> Result<bool, ControllerError> {
+    async fn is_being_used_with(
+        &self,
+        pvc: &PersistentVolumeClaim,
+        pod_usage: fn(&Pod, &PersistentVolumeClaim) -> bool,
+    ) -> Result<bool, ControllerError> {
         let ns = &pvc.metadata.namespace;
         if self
             .pods
             .list_namespace(ns)
             .iter()
-            .any(|p| pod_uses_claim(p, pvc))
+            .any(|p| pod_usage(p, pvc))
         {
             return Ok(true);
         }
@@ -173,19 +217,105 @@ where
             )
             .await
             .map_err(client_err)?;
-        Ok(live.items.iter().any(|p| pod_uses_claim(p, pvc)))
+        Ok(live.items.iter().any(|p| pod_usage(p, pvc)))
+    }
+
+    /// Updates the `Unused` condition on a live `Bound` claim. Returns `true`
+    /// when a write was issued (a no-op resync never writes, so the existing
+    /// `lastTransitionTime` stays stable).
+    async fn update_unused_condition(
+        &self,
+        pvc: &PersistentVolumeClaim,
+        is_used: bool,
+    ) -> Result<bool, ControllerError> {
+        let (status, reason, message) = if is_used {
+            (
+                "False",
+                PVC_UNUSED_REASON_POD_USING,
+                PVC_UNUSED_MESSAGE_POD_USING,
+            )
+        } else {
+            (
+                "True",
+                PVC_UNUSED_REASON_NO_PODS,
+                PVC_UNUSED_MESSAGE_NO_PODS,
+            )
+        };
+        let unchanged = pvc.status.conditions.iter().any(|c| {
+            c.type_ == PVC_UNUSED_CONDITION
+                && c.status == status
+                && c.reason == reason
+                && c.message == message
+        });
+        if unchanged {
+            return Ok(false);
+        }
+        let mut out = pvc.clone();
+        if let Some(cond) = out
+            .status
+            .conditions
+            .iter_mut()
+            .find(|c| c.type_ == PVC_UNUSED_CONDITION)
+        {
+            if cond.status == status {
+                // Same status: keep `lastTransitionTime`, refresh only
+                // reason/message.
+                reason.clone_into(&mut cond.reason);
+                message.clone_into(&mut cond.message);
+            } else {
+                *cond = PersistentVolumeClaimCondition {
+                    type_: PVC_UNUSED_CONDITION.to_owned(),
+                    status: status.to_owned(),
+                    last_transition_time: self.ctx.now(),
+                    reason: reason.to_owned(),
+                    message: message.to_owned(),
+                    ..PersistentVolumeClaimCondition::default()
+                };
+            }
+        } else {
+            out.status.conditions.push(PersistentVolumeClaimCondition {
+                type_: PVC_UNUSED_CONDITION.to_owned(),
+                status: status.to_owned(),
+                last_transition_time: self.ctx.now(),
+                reason: reason.to_owned(),
+                message: message.to_owned(),
+                ..PersistentVolumeClaimCondition::default()
+            });
+        }
+        match self
+            .ctx
+            .sink
+            .update_status(
+                &self.ctx.request,
+                &Kube::new(out),
+                &UpdateOptions::default(),
+            )
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(e) if is_not_found(&e) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     async fn sync(&self, ns: &str, name: &str) -> Result<ReconcileAction, ControllerError> {
         let Some(pvc) = self.pvcs.get(ns, name) else {
             return Ok(ReconcileAction::Done);
         };
+        if pvc.metadata.deletion_timestamp.is_none() && pvc.status.phase == "Bound" {
+            let is_used = self
+                .is_being_used_with(&pvc, pod_uses_claim_for_unused)
+                .await?;
+            if self.update_unused_condition(&pvc, is_used).await? {
+                return Ok(ReconcileAction::Done);
+            }
+        }
         let (add, remove) = finalizer_action(&pvc.metadata, PVC_PROTECTION_FINALIZER);
         if add {
             let c = with_finalizer(&pvc.0, PVC_PROTECTION_FINALIZER, true);
             return write(&self.ctx.sink, &self.ctx.request, c).await;
         }
-        if !remove || self.in_use(&pvc).await? {
+        if !remove || self.is_being_used_with(&pvc, pod_uses_claim).await? {
             return Ok(ReconcileAction::Done);
         }
         let c = with_finalizer(&pvc.0, PVC_PROTECTION_FINALIZER, false);
@@ -283,7 +413,8 @@ where
 mod tests {
     use super::*;
     use rk_api_core::{
-        EphemeralVolumeSource, PersistentVolumeClaimSpec, PersistentVolumeClaimTemplate,
+        ContainerState, ContainerStateRunning, ContainerStatus, EphemeralVolumeSource,
+        PersistentVolumeClaimSpec, PersistentVolumeClaimTemplate,
         PersistentVolumeClaimVolumeSource, Volume, VolumeSource,
     };
     use rk_api_meta::{OwnerReference, Time};
@@ -390,5 +521,61 @@ mod tests {
         // Unscheduled ephemeral pod never holds the PVC.
         let (eph_unsched, eph_claim2) = ephemeral_pair("ep2", "scratch", "");
         assert!(!pod_uses_claim(&eph_unsched, &eph_claim2));
+    }
+
+    /// Upstream `podUsesPVCForUnusedSince` / `volumeutil.IsPodTerminated`.
+    #[test]
+    fn unused_condition_predicates_cover_termination_and_ephemeral_ownership() {
+        let claim = pvc("data");
+
+        // Unscheduled Pending pods still count as using the claim.
+        let pending = direct_pod("pend", "data", "", "Pending");
+        assert!(!pod_is_terminated(&pending));
+        assert!(pod_uses_claim_for_unused(&pending, &claim));
+
+        // Succeeded / Failed pods are terminated.
+        for phase in ["Succeeded", "Failed"] {
+            let terminal = direct_pod(phase, "data", "node-a", phase);
+            assert!(pod_is_terminated(&terminal));
+            assert!(!pod_uses_claim_for_unused(&terminal, &claim));
+        }
+
+        // Deleting pod with no running container is terminated; any running
+        // init, regular or ephemeral container keeps it non-terminated.
+        let mut deleting = direct_pod("del", "data", "node-a", "Running");
+        deleting.metadata.deletion_timestamp = Some(Time::from_unix_seconds(1_700_000_000));
+        assert!(pod_is_terminated(&deleting));
+        assert!(!pod_uses_claim_for_unused(&deleting, &claim));
+        let running = ContainerStatus {
+            state: ContainerState {
+                running: Some(Box::new(ContainerStateRunning::default())),
+                ..ContainerState::default()
+            },
+            ..ContainerStatus::default()
+        };
+        deleting.status.container_statuses.push(running.clone());
+        assert!(!pod_is_terminated(&deleting));
+        assert!(pod_uses_claim_for_unused(&deleting, &claim));
+        deleting.status.container_statuses.clear();
+        deleting
+            .status
+            .init_container_statuses
+            .push(running.clone());
+        assert!(!pod_is_terminated(&deleting));
+        deleting.status.init_container_statuses.clear();
+        deleting.status.ephemeral_container_statuses.push(running);
+        assert!(!pod_is_terminated(&deleting));
+
+        // Generic ephemeral volume counts only when the claim is owned by
+        // the pod.
+        let (eph_pod, eph_claim) = ephemeral_pair("ep", "scratch", "");
+        assert!(pod_uses_claim_for_unused(&eph_pod, &eph_claim));
+        let mut foreign = eph_claim;
+        foreign.metadata.owner_references[0].uid = "other-pod-uid".to_owned();
+        assert!(!pod_uses_claim_for_unused(&eph_pod, &foreign));
+        // Different namespace never matches.
+        let mut other_ns = pending;
+        other_ns.metadata.namespace = "other".to_owned();
+        assert!(!pod_uses_claim_for_unused(&other_ns, &claim));
     }
 }
