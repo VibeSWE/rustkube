@@ -439,6 +439,7 @@ mod tests {
     #[test]
     fn decompress_roundtrip_and_zip_bomb_cap() {
         let payload = b"node_cpu_usage_seconds_total 42.5\n".repeat(128);
+        #[allow(clippy::disallowed_methods, reason = "test fixture")]
         let zstd_wire = Bytes::from(zstd::bulk::compress(&payload, 3).unwrap());
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         gz.write_all(&payload).unwrap();

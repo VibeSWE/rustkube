@@ -515,11 +515,17 @@ fn run_perf_lint_cmd(args: &[String]) -> Result<(), String> {
     let report = perf_lint::run_perf_lint(&opts)?;
     if write_baseline {
         let counts = perf_lint::hot_warn_counts(&report.findings, &report.hot_crates);
+        let cold_counts = xtask::perf_lint_security::cold_warn_counts(
+            &report.findings,
+            &report.crates,
+            &report.hot_crates,
+        );
         let test_bins = perf_lint::integration_test_binary_counts(&report.findings);
         let file_ceils = perf_lint::source_file_line_ceilings(&report.findings);
         let path = opts.root.join(perf_lint::HOT_WARN_BASELINE_PATH);
         let tmp = path.with_extension("rs.tmp");
-        let rendered = perf_lint::render_full_baseline(&counts, &test_bins, &file_ceils);
+        let rendered =
+            perf_lint::render_full_baseline(&counts, &cold_counts, &test_bins, &file_ceils);
         fs::write(&tmp, rendered)
             .map_err(|e| format!("failed to write `{}`: {e}", tmp.display()))?;
         // PERF-ALLOW(unfsynced-dir-rename): developer-run checked-in baseline regenerator; git tracks final file
@@ -531,8 +537,9 @@ fn run_perf_lint_cmd(args: &[String]) -> Result<(), String> {
             )
         })?;
         println!(
-            "perf-lint: wrote {} hot-crate, {} test-binary, and {} source-file ratchet entries to {}",
+            "perf-lint: wrote {} hot-crate, {} cold-crate, {} test-binary, and {} source-file ratchet entries to {}",
             counts.len(),
+            cold_counts.len(),
             test_bins.len(),
             file_ceils.len(),
             path.display()

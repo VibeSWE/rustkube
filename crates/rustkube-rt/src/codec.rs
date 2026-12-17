@@ -153,7 +153,7 @@ impl<'a> Reader<'a> {
     fn arr<const N: usize>(&mut self) -> Result<[u8; N], DecodeError> {
         self.take(N)?
             .try_into()
-            .map_err(|_| DecodeError("truncated"))
+            .map_err(|_err| DecodeError("truncated"))
     }
 
     /// One byte.
@@ -213,7 +213,7 @@ impl<'a> Reader<'a> {
     /// # Errors
     /// Truncated input or an over-long length.
     pub fn bytes(&mut self) -> Result<&'a [u8], DecodeError> {
-        let n = usize::try_from(self.u32()?).map_err(|_| DecodeError("len"))?;
+        let n = usize::try_from(self.u32()?).map_err(|_err| DecodeError("len"))?;
         if n > MAX_STR {
             return Err(DecodeError("string too long"));
         }
@@ -225,7 +225,7 @@ impl<'a> Reader<'a> {
     /// # Errors
     /// Truncated input, over-long length or invalid UTF-8.
     pub fn str(&mut self) -> Result<&'a str, DecodeError> {
-        std::str::from_utf8(self.bytes()?).map_err(|_| DecodeError("utf8"))
+        std::str::from_utf8(self.bytes()?).map_err(|_err| DecodeError("utf8"))
     }
 
     /// Owned string.
@@ -242,7 +242,7 @@ impl<'a> Reader<'a> {
     /// # Errors
     /// Truncated input or an impossible length.
     pub fn len(&mut self, min_item: usize) -> Result<usize, DecodeError> {
-        let n = usize::try_from(self.u32()?).map_err(|_| DecodeError("len"))?;
+        let n = usize::try_from(self.u32()?).map_err(|_err| DecodeError("len"))?;
         if n > MAX_LIST || n.saturating_mul(min_item.max(1)) > self.remaining() {
             return Err(DecodeError("list too long"));
         }

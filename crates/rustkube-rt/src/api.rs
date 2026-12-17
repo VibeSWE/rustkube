@@ -2423,7 +2423,7 @@ pub fn dec_spec_tail(tail: &[u8]) -> Result<SpecTail, DecodeError> {
                         mounts,
                         ..SpecTail::default()
                     })
-                    .map_err(|_| {
+                    .map_err(|_err| {
                         if tail.first() == Some(&SPEC_TAIL_WIRE_V2) {
                             v2_err
                         } else {
@@ -4094,7 +4094,7 @@ mod tests {
             encode_frame(&mut buf, &Frame::Event(ev));
             let i = idx % buf.len();
             buf[i] = val;
-            let _ = decode_frame(&buf);
+            drop(decode_frame(&buf));
         }
     }
 

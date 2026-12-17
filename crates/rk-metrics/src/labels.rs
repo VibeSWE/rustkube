@@ -580,6 +580,7 @@ impl<T, const K: usize> LabeledTable<T, K> {
                 let _ = ix
                     .chunks
                     .get(prepared_chunk)?
+                    // PERF-ALLOW(hot-loop-alloc): cold-path one-time chunk initialization outside reg_lock at CHUNK boundary
                     .get_or_init(|| Box::new(core::array::from_fn(|_| OnceLock::new())));
                 continue;
             };

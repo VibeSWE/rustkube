@@ -4277,6 +4277,7 @@ async fn unary_zstd_and_gzip_success_error_and_zip_bomb_rejection() {
                     (StatusCode::OK, body)
                 };
                 let compressed = if enc_owned == "zstd" {
+                    #[allow(clippy::disallowed_methods, reason = "test fixture")]
                     zstd::bulk::compress(raw.as_slice(), 3).unwrap()
                 } else {
                     let mut g =
@@ -4495,6 +4496,7 @@ async fn streaming_watch_zstd_and_gzip_incremental_flush_split_chunks_and_bounds
             let payload = if truncated {
                 // Valid start of compressed stream, abruptly truncated before epilogue/trailer.
                 if enc_bomb == "zstd" {
+                    #[allow(clippy::disallowed_methods, reason = "test fixture")]
                     let full =
                         zstd::bulk::compress(b"{\"type\":\"ADDED\",\"object\":{}}\n", 1).unwrap();
                     full[..full.len().saturating_sub(3)].to_vec()
@@ -4511,6 +4513,7 @@ async fn streaming_watch_zstd_and_gzip_incremental_flush_split_chunks_and_bounds
                 let mut huge = b"{\"type\":\"ADDED\",\"object\":{\"data\":\"".to_vec();
                 huge.extend(std::iter::repeat_n(b'Z', 512 * 1024));
                 if enc_bomb == "zstd" {
+                    #[allow(clippy::disallowed_methods, reason = "test fixture")]
                     zstd::bulk::compress(&huge, 3).unwrap()
                 } else {
                     let mut g =

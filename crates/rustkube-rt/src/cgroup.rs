@@ -632,8 +632,8 @@ pub fn apply_limits_at(dir: &std::fs::File, l: &LeafLimits) -> io::Result<u32> {
     let mut f = 0;
     if l.memory_max > 0 {
         write_at(dir, "memory.max", &l.memory_max.to_string())?;
-        let _ = write_at(dir, "memory.swap.max", "0");
-        let _ = write_at(dir, "memory.oom.group", "1");
+        drop(write_at(dir, "memory.swap.max", "0"));
+        drop(write_at(dir, "memory.oom.group", "1"));
         f |= applied::MEMORY_MAX;
     }
     if l.pids_max > 0 {
@@ -730,7 +730,7 @@ pub fn update_limits(leaf: &Path, l: &LeafLimits, unset: UnsetShares) -> io::Res
         let usage = read_at(&dir, "memory.current")?
             .trim()
             .parse::<u64>()
-            .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+            .map_err(|_err| io::Error::from(io::ErrorKind::InvalidData))?;
         if usage > l.memory_max {
             return Err(below_usage(l.memory_max, usage));
         }
@@ -846,7 +846,7 @@ pub fn try_remove(dir: &Path) -> io::Result<Removal> {
         Ok(()) => Ok(Removal::Removed),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Removal::Absent),
         Err(e) if e.kind() == io::ErrorKind::ResourceBusy => {
-            let _ = kill_all(dir);
+            drop(kill_all(dir));
             Ok(Removal::Busy)
         }
         Err(e) => Err(e),
@@ -906,7 +906,7 @@ fn try_remove_pinned_in(
         Ok(()) => Ok(Removal::Removed),
         Err(rustix::io::Errno::NOENT) => Ok(Removal::Absent),
         Err(rustix::io::Errno::BUSY) => {
-            let _ = kill_all_at(dir);
+            drop(kill_all_at(dir));
             Ok(Removal::Busy)
         }
         Err(e) => Err(e.into()),
@@ -1332,7 +1332,7 @@ mod tests {
 
     impl Drop for ScratchDir {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            drop(std::fs::remove_dir_all(&self.0));
         }
     }
 
@@ -1790,8 +1790,8 @@ mod tests {
         /// The parsers never panic and agree with the counters they were given.
         #[test]
         fn parsers_total(junk in "\\PC{0,64}", oom_kill in any::<u64>(), pop in any::<bool>()) {
-            let _ = parse_memory_events(&junk);
-            let _ = parse_cgroup_events(&junk);
+            let _ignored = parse_memory_events(&junk);
+            let _ignored = parse_cgroup_events(&junk);
             let s = format!("{junk}\noom_kill {oom_kill}\n");
             prop_assert_eq!(parse_memory_events(&s).oom_kill, oom_kill);
             let e = format!("{junk}\npopulated {}\n", u8::from(pop));

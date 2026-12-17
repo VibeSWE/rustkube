@@ -31,6 +31,7 @@
 //!   inbound uses a 32 KiB `miniz_oxide` window seeded with the SPDY dictionary (ADR-021).
 //! * `#![forbid(unsafe_code)]` (workspace lint).
 
+#![forbid(unsafe_code)]
 #![warn(missing_docs)]
 #![deny(clippy::indexing_slicing)]
 #![cfg_attr(

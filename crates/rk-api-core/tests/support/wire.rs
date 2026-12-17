@@ -805,10 +805,10 @@ impl ValueVisitor for ProtoValueWriter<'_> {
         self.u64(u64::from(v));
     }
     fn i32(&mut self, v: i32) {
-        self.u64(i64::from(v) as u64);
+        self.u64(i64::from(v).cast_unsigned());
     }
     fn i64(&mut self, v: i64) {
-        self.u64(v as u64);
+        self.u64(v.cast_unsigned());
     }
     fn u32(&mut self, v: u32) {
         self.u64(u64::from(v));
@@ -1059,7 +1059,7 @@ impl ValueVisitorMut for ProtoValueReader<'_> {
         *v = self.varint() as i32;
     }
     fn i64(&mut self, v: &mut i64) {
-        *v = self.varint() as i64;
+        *v = self.varint().cast_signed();
     }
     fn u32(&mut self, v: &mut u32) {
         *v = self.varint() as u32;

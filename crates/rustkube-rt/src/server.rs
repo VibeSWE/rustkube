@@ -57,7 +57,8 @@ impl ExecGuard {
 impl Drop for ExecGuard {
     fn drop(&mut self) {
         if let Some(pidfd) = self.pidfd.take() {
-            let _ = rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL);
+            let _ignored =
+                rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL);
         }
     }
 }
@@ -500,7 +501,7 @@ mod tests {
 
     fn journal(tag: &str, ring: usize) -> Journal {
         let d = std::env::temp_dir().join(format!("rk-srv-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
+        drop(std::fs::remove_dir_all(&d));
         let limits = JournalLimits {
             ring_events: ring,
             ..JournalLimits::default()
@@ -734,8 +735,8 @@ mod tests {
         assert!(c.next_exec_ack_deadline().is_none());
         drop(c);
         assert!(child.try_wait().unwrap().is_none());
-        let _ = child.kill();
-        let _ = child.wait();
+        drop(child.kill());
+        drop(child.wait());
     }
 
     /// R3 P1-2: right before `Reexec`, every exec still owned by a connection
@@ -822,8 +823,8 @@ mod tests {
         assert!(conns.next_exec_ack_deadline().is_none());
         assert_eq!(conns.abort_exec_handoffs(), 0, "idempotent");
         assert!(acked.try_wait().unwrap().is_none(), "acked exec survives");
-        let _ = acked.kill();
-        let _ = acked.wait();
+        drop(acked.kill());
+        drop(acked.wait());
         drop(peers);
     }
 

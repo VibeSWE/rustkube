@@ -5277,6 +5277,7 @@ mod tests {
         );
 
         let payload = br#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm-comp"}}"#;
+        #[allow(clippy::disallowed_methods, reason = "test fixture")]
         let zstd_bytes = Bytes::from(zstd::bulk::compress(payload, 3).expect("compress zstd"));
         let mut gz_enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         gz_enc.write_all(payload).expect("write gzip");
@@ -5297,6 +5298,7 @@ mod tests {
 
         // Zip-bomb DoS guard: tiny compressed buffer expanding past cap must return 413.
         let bomb = vec![0_u8; 256 * 1024];
+        #[allow(clippy::disallowed_methods, reason = "test fixture")]
         let zstd_bomb = Bytes::from(zstd::bulk::compress(&bomb, 3).expect("zstd bomb"));
         assert!(zstd_bomb.len() < 1024);
         let err = decompress_request_body(zstd_bomb, ContentEncoding::Zstd, 4096)

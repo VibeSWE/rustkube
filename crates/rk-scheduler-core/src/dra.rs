@@ -3688,6 +3688,7 @@ fn allocation_node_selector(
         acc = Some(match acc {
             None => terms.clone(),
             Some(prev) => {
+                // PERF-ALLOW(hot-loop-alloc): Cartesian merge of DRA node selector terms builds returned Vec
                 let mut out = Vec::with_capacity(prev.len().saturating_mul(terms.len()));
                 for a in &prev {
                     for b in terms {

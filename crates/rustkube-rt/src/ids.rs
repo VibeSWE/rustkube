@@ -294,7 +294,7 @@ mod tests {
             pod_dir.join("ctr-ctr-c1"),
             "never another container's current leaf"
         );
-        let _ = std::fs::remove_dir_all(&tmp);
+        drop(std::fs::remove_dir_all(&tmp));
         assert_eq!(
             sandbox_dir(Path::new("/run/rk"), &pod).unwrap(),
             Path::new("/run/rk/sandboxes/p1")

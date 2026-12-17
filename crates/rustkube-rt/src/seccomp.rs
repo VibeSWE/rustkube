@@ -448,8 +448,8 @@ impl<'a> JsonParser<'a> {
             }
         }
         let s = std::str::from_utf8(self.bytes.get(start..self.pos).unwrap_or_default())
-            .map_err(|_| bad_data("invalid number"))?;
-        s.parse::<i64>().map_err(|_| bad_data("invalid integer"))
+            .map_err(|_err| bad_data("invalid number"))?;
+        s.parse::<i64>().map_err(|_err| bad_data("invalid integer"))
     }
 
     fn parse_arr(&mut self) -> io::Result<JsonVal> {

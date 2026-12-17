@@ -26,6 +26,7 @@
 //! form the upstream Kubernetes integration framework uses). Revisions are
 //! etcd-native (an empty store is revision `1`); see [`rk_etcd_shim::revision`].
 
+#![forbid(unsafe_code)]
 #![warn(missing_docs)]
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 

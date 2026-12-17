@@ -2210,7 +2210,7 @@ async fn watch_at_effective_implicit_floor_is_served_and_below_reports_exact_flo
         revs.push(r);
     }
 
-    let floor = backend.effective_compact_rev() as i64;
+    let floor = backend.effective_compact_rev().cast_signed();
     assert_eq!(floor, revs[2], "earliest retained revision is revs[2]");
 
     // 1. Watch starting at the effective implicit floor MUST be served!
@@ -2460,7 +2460,10 @@ async fn watch_when_ring_evicts_head_advertises_next_rev_and_retry_succeeds() {
         .revision;
 
     let expected_floor = head + 1;
-    assert_eq!(backend.effective_compact_rev() as i64, expected_floor);
+    assert_eq!(
+        backend.effective_compact_rev().cast_signed(),
+        expected_floor
+    );
 
     // Range at latest (`revision = 0`) and at `head` still read the live snapshot.
     assert_eq!(
@@ -4318,7 +4321,7 @@ async fn hash_kv_reports_the_effective_compaction_floor() {
     for i in 0..4 {
         revs.push(put_rev(&mut client, &format!("/imp/{i}"), "v").await);
     }
-    let floor = backend.effective_compact_rev() as i64;
+    let floor = backend.effective_compact_rev().cast_signed();
     assert_eq!(floor, revs[2]);
     let (_, reported, at) = hash_at(&mut client, 0).await;
     assert_eq!(

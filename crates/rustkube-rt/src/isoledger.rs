@@ -97,7 +97,7 @@ impl IsolationLedger {
         let ledger = Self { dir, modes };
         if ledger.modes.len() != before {
             // Best effort: a stale entry is harmless (it never matches).
-            let _ = ledger.persist();
+            drop(ledger.persist());
         }
         Ok(ledger)
     }
@@ -140,7 +140,7 @@ impl IsolationLedger {
     /// on disk is pruned at the next load and never matches a re-create.
     pub fn forget(&mut self, id: &ContainerId) {
         if self.modes.remove(id).is_some() {
-            let _ = self.persist();
+            drop(self.persist());
         }
     }
 
@@ -164,7 +164,7 @@ impl IsolationLedger {
     /// existing inode at the temp name (a planted hard link to another file
     /// is unlinked, never truncated or written through).
     fn persist(&self) -> io::Result<()> {
-        let _ = rustix::fs::unlinkat(&self.dir, LEDGER_TMP, AtFlags::empty());
+        let _ignored = rustix::fs::unlinkat(&self.dir, LEDGER_TMP, AtFlags::empty());
         let fd = rustix::fs::openat(
             &self.dir,
             LEDGER_TMP,
@@ -180,7 +180,7 @@ impl IsolationLedger {
                     .map_err(io::Error::from)
             });
         if let Err(e) = res {
-            let _ = rustix::fs::unlinkat(&self.dir, LEDGER_TMP, AtFlags::empty());
+            let _ignored = rustix::fs::unlinkat(&self.dir, LEDGER_TMP, AtFlags::empty());
             return Err(e);
         }
         // R6 P1-4: the rename is durable only once the directory is synced;

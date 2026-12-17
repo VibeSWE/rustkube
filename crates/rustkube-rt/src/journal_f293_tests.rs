@@ -180,7 +180,7 @@ fn future_tag_in_container_created_quarantines_only_that_container() {
     assert_eq!(fut.state, ContainerState::Exited);
     assert_eq!(fut.exit.map(|x| x.reason), Some(ExitReason::Unknown));
     assert_eq!(j.state().containers[&cid("keep")].pid, 42);
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }
 
 /// Known tags out of their canonical order (cpu_shares after the last
@@ -201,7 +201,7 @@ fn out_of_order_or_duplicate_tags_quarantine_the_container() {
         assert!(st.container_unreadable(&cid("future")).is_some(), "{tag}");
         assert!(!st.containers[&cid("future")].spec.privileged, "{tag}");
         assert_eq!(st.container_unreadable(&cid("keep")), None, "{tag}");
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
     }
 }
 
@@ -261,7 +261,7 @@ fn future_tag_in_container_snapshot_record_quarantines_it() {
     assert!(j.state().container_unreadable(&cid("future")).is_some());
     assert_eq!(fut.spec.pod_uid, Some(pod("p1")));
     assert_eq!(j.state().containers[&cid("keep")].pid, 42);
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }
 
 /// An event this rt cannot read about a known container (a newer exit
@@ -295,7 +295,7 @@ fn unreadable_event_about_a_container_quarantines_it() {
     let a = &j.state().containers[&cid("a")];
     assert_eq!((a.state, a.as_of), (ContainerState::Running, 3));
     assert!(j.state().container_unreadable(&cid("a")).is_some());
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }
 
 /// An unknown GLOBAL event kind (`128..`), record type or snapshot version
@@ -335,7 +335,7 @@ fn unknown_event_kind_record_type_and_snapshot_version_are_skipped() {
     assert_eq!((a.state, a.pid), (ContainerState::Running, 9));
     assert!(a.spec.privileged);
     assert!(j.state().unreadable_containers.is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }
 
 /// A sandbox flag bit a newer rt defined: the sandbox is quarantined with
@@ -362,7 +362,7 @@ fn future_sandbox_flag_quarantines_the_sandbox() {
     j.compact().unwrap();
     j.append(EventKind::SandboxRemoved(pod("p1")), 6).unwrap();
     assert!(j.state().unreadable_sandboxes.is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }
 
 /// A container re-created under the same id (a fully readable spec) is no
@@ -380,7 +380,7 @@ fn recreated_container_leaves_quarantine() {
         .unwrap();
     assert_eq!(j.state().container_unreadable(&cid("future")), None);
     assert!(j.state().containers[&cid("future")].spec.privileged);
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
 }
 
 /// The F-293 forward contract: an unknown container-scoped kind (`9..=63`)
@@ -433,6 +433,6 @@ fn unknown_scoped_event_kinds_quarantine_their_object() {
             ContainerState::Running,
             "kind {k}"
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
     }
 }

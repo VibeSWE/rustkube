@@ -1676,6 +1676,7 @@ fn parse_url_query<'a>(raw_query: &str) -> CelValue<'a> {
         if let Some((_, list)) = grouped.iter_mut().find(|(ek, _)| ek == &key) {
             list.push(val);
         } else {
+            // PERF-ALLOW(hot-loop-alloc): distinct query parameter bucket owns its Vec in returned CelValue::Map
             grouped.push((key, vec![val]));
         }
     }
@@ -2277,6 +2278,7 @@ fn flatten_into<'a>(
                         Some(CelType::List(ls)) => Some(&ls.elem),
                         _ => None,
                     };
+                    // PERF-ALLOW(hot-loop-alloc): recursive flatten_into requires materialized child list for DocRef array
                     let mut sub: Vec<CelValue<'a>> = Vec::with_capacity(d.len());
                     for elem in d.array_iter() {
                         sub.push(CelValue::from_doc_typed_scratch(

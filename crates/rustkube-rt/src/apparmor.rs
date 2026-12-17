@@ -392,8 +392,8 @@ fn run_parser_with_timeout(
             Ok(None) => {
                 let now = Instant::now();
                 if now >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    drop(child.kill());
+                    drop(child.wait());
                     // Do not block on pipe helper joins: a grandchild may still hold
                     // inherited stdio descriptors open past the timeout.
                     drop(stdin_writer);
@@ -410,8 +410,8 @@ fn run_parser_with_timeout(
                 poll_delay = (poll_delay * 2).min(Duration::from_millis(25));
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                drop(child.kill());
+                drop(child.wait());
                 drop(stdin_writer.join());
                 drop(stdout_reader.join());
                 drop(stderr_reader.join());

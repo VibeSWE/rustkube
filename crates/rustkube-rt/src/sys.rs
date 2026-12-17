@@ -779,7 +779,7 @@ fn mount_setattr_idmap_flags<M: AsFd, U: AsFd>(
 ) -> io::Result<()> {
     use std::os::fd::AsRawFd as _;
     let ufd = u64::try_from(userns_fd.as_fd().as_raw_fd())
-        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        .map_err(|_err| io::Error::from(io::ErrorKind::InvalidInput))?;
     let attr = MountAttrRaw {
         attr_set: MOUNT_ATTR_IDMAP | extra_set,
         attr_clr: 0,
@@ -1110,7 +1110,7 @@ pub fn bpf_load_cgroup_device(
     use std::os::fd::FromRawFd as _;
     const LICENSE: &[u8] = b"Apache-2.0\0";
     let n = u32::try_from(insns.len())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "BPF program too long"))?;
+        .map_err(|_err| io::Error::new(io::ErrorKind::InvalidInput, "BPF program too long"))?;
     let mut a = BpfAttr::new();
     a.put_u32(0, bpf_abi::BPF_PROG_TYPE_CGROUP_DEVICE);
     a.put_u32(4, n);

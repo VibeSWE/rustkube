@@ -657,7 +657,7 @@ impl LaunchMount {
         let source_root = PathBuf::from(next("--mount source_root")?);
         let sub_path = next("--mount sub_path")?
             .into_string()
-            .map_err(|_| bad("bad --mount sub_path"))?;
+            .map_err(|_err| bad("bad --mount sub_path"))?;
         let container_path = PathBuf::from(next("--mount container_path")?);
         let ident = next("--mount identity")?;
         let root_identity = match ident.to_str() {
@@ -778,7 +778,7 @@ impl LaunchSpec {
             "--caps" => {
                 let v = it.next().ok_or_else(|| bad("--caps"))?;
                 let hex = v.to_str().unwrap_or("").trim_start_matches("0x");
-                self.caps = Some(u64::from_str_radix(hex, 16).map_err(|_| bad("bad --caps"))?);
+                self.caps = Some(u64::from_str_radix(hex, 16).map_err(|_err| bad("bad --caps"))?);
             }
             "--env" => self.env.push(it.next().ok_or_else(|| bad("--env"))?),
             "--volume-root" => self.volume_root = Some(path(it.next())?),
@@ -794,7 +794,7 @@ impl LaunchSpec {
             "--device" => self.devices.push(LaunchDevice::parse_args(it)?),
             "--hostname" => {
                 let v = it.next().ok_or_else(|| bad("--hostname"))?;
-                self.hostname = Some(v.into_string().map_err(|_| bad("bad --hostname"))?);
+                self.hostname = Some(v.into_string().map_err(|_err| bad("bad --hostname"))?);
             }
             "--readonly-rootfs" => self.readonly_rootfs = true,
             "--no-new-privs" => self.no_new_privs = true,
@@ -822,7 +822,7 @@ impl LaunchSpec {
                     .into_string()
                     .map_err(|v| bad(&format!("bad --seccomp-localhost {v:?}")))?;
                 crate::seccomp::validate_localhost_path(&rel)
-                    .map_err(|_| bad("bad --seccomp-localhost"))?;
+                    .map_err(|_err| bad("bad --seccomp-localhost"))?;
                 self.seccomp_localhost = Some(rel);
             }
             "--apparmor-profile" => {
@@ -1076,7 +1076,7 @@ impl LeafGuard {
     #[cold]
     #[inline(never)]
     fn warn_device_cgroup(e: &io::Error) {
-        let _ = writeln!(io::stderr(), "{}", Self::device_cgroup_warning(e));
+        drop(writeln!(io::stderr(), "{}", Self::device_cgroup_warning(e)));
     }
 
     /// The log line of [`Self::warn_device_cgroup`].
@@ -1103,16 +1103,16 @@ impl LeafGuard {
         // Astra R3 #4: back to the original cgroup through a pinned dirfd
         // (`O_DIRECTORY | O_NOFOLLOW`) and a non-creating `O_NOFOLLOW` write.
         if let Some(orig) = &self.original {
-            let _ = cgroup::open_cgroup_dir(orig).and_then(|d| cgroup::join_procs(&d));
+            drop(cgroup::open_cgroup_dir(orig).and_then(|d| cgroup::join_procs(&d)));
         }
         // Astra R2 #4: never a path-based `cgroup.kill`. Without a pin the
         // launcher never joined the leaf, so it holds no process of ours:
         // one plain `rmdir` (refused by the kernel unless empty) is all.
         let Some(dir) = &self.dir else {
-            let _ = std::fs::remove_dir(&self.leaf);
+            drop(std::fs::remove_dir(&self.leaf));
             return;
         };
-        let _ = cgroup::kill_all_at(dir);
+        drop(cgroup::kill_all_at(dir));
         for _ in 0..200 {
             match cgroup::try_remove_pinned(&self.leaf, dir) {
                 Ok(cgroup::Removal::Busy) => {}
@@ -1269,7 +1269,7 @@ fn wait_readable(fd: Option<BorrowedFd<'_>>, ms: i64) -> bool {
             rustix::event::poll(&mut p, Some(&ts)).is_ok_and(|n| n > 0)
         }
         None => {
-            let _ = rustix::event::poll(&mut [], Some(&ts));
+            let _ignored = rustix::event::poll(&mut [], Some(&ts));
             false
         }
     }
@@ -1521,7 +1521,7 @@ pub fn receive_mount_source_fds(
                 format!("no passed mount source fd handed over for mount {idx}"),
             ));
         }
-        let expected_aux = u32::try_from(idx).map_err(|_| bad("mount index overflow"))?;
+        let expected_aux = u32::try_from(idx).map_err(|_err| bad("mount index overflow"))?;
         let fd = match wire::recv(sock)? {
             Some((msg, mut fds))
                 if msg.op == MOUNT_SOURCE_HANDOFF
@@ -1588,7 +1588,7 @@ pub fn encode_launch_error(err: &str) -> Vec<u8> {
 
 /// Best-effort: sends `err` as a [`LAUNCH_ERROR_MAGIC`] datagram on `sock`.
 fn report_launch_error(sock: BorrowedFd<'_>, err: &io::Error) {
-    let _ = rustix::net::send(
+    let _ignored = rustix::net::send(
         sock,
         &encode_launch_error(&err.to_string()),
         rustix::net::SendFlags::NOSIGNAL | rustix::net::SendFlags::DONTWAIT,
@@ -2245,7 +2245,7 @@ pub fn verify_pod_pid_ns(dir: &Path, leaf: Option<&Path>) -> io::Result<()> {
         };
         let pid: u32 = pid
             .parse()
-            .map_err(|_| bad("shared pid: malformed reaper leaf cgroup.procs"))?;
+            .map_err(|_err| bad("shared pid: malformed reaper leaf cgroup.procs"))?;
         let pdir = rustix::fs::open(
             format!("/proc/{pid}"),
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -2583,7 +2583,7 @@ fn send_mount_source_fds(
         let Some(fd) = fd_opt else {
             continue;
         };
-        let aux = u32::try_from(idx).map_err(|_| bad("mount index overflow"))?;
+        let aux = u32::try_from(idx).map_err(|_err| bad("mount index overflow"))?;
         let handoff = Msg {
             aux,
             ..Msg::for_id(MOUNT_SOURCE_HANDOFF, id, 0)
@@ -2888,8 +2888,8 @@ fn launch_payload(
 #[cold]
 #[inline(never)]
 fn kill_child(child: &mut Child, err: io::Error) -> io::Error {
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(child.kill());
+    drop(child.wait());
     err
 }
 
@@ -2944,7 +2944,7 @@ impl MappedFsIdGuard {
         let prev_uid = sys::set_fsuid(m.host_start);
         let prev_gid = sys::set_fsgid(m.host_start);
         if let Some(caps) = saved_caps {
-            let _ = rustix::thread::set_capabilities(None, caps);
+            let _ignored = rustix::thread::set_capabilities(None, caps);
         }
         Some(Self {
             prev_uid,
@@ -2956,10 +2956,10 @@ impl MappedFsIdGuard {
 
 impl Drop for MappedFsIdGuard {
     fn drop(&mut self) {
-        let _ = sys::set_fsgid(self.prev_gid);
-        let _ = sys::set_fsuid(self.prev_uid);
+        let _ignored = sys::set_fsgid(self.prev_gid);
+        let _ignored = sys::set_fsuid(self.prev_uid);
         if let Some(caps) = self.saved_caps {
-            let _ = rustix::thread::set_capabilities(None, caps);
+            let _ignored = rustix::thread::set_capabilities(None, caps);
         }
     }
 }
@@ -3285,7 +3285,7 @@ fn setup_dev(
             "mode=755,size=65536k,uid={},gid={}",
             u.host_start, u.host_start
         ))
-        .map_err(|_| bad("dev tmpfs opts"))?,
+        .map_err(|_err| bad("dev tmpfs opts"))?,
         None => std::ffi::CString::from(c"mode=755,size=65536k"),
     };
     let shm_opts = match userns {
@@ -3293,7 +3293,7 @@ fn setup_dev(
             "mode=1777,size=65536k,uid={},gid={}",
             u.host_start, u.host_start
         ))
-        .map_err(|_| bad("shm tmpfs opts"))?,
+        .map_err(|_err| bad("shm tmpfs opts"))?,
         None => std::ffi::CString::from(c"mode=1777,size=65536k"),
     };
     // `nodev`: a node `mknod`ed onto this tmpfs cannot be opened. The six standard
@@ -3352,7 +3352,7 @@ fn setup_dev(
         ("stdout", "/proc/self/fd/1"),
         ("stderr", "/proc/self/fd/2"),
     ] {
-        let _ = rustix::fs::symlinkat(target, &dev, name);
+        let _ignored = rustix::fs::symlinkat(target, &dev, name);
     }
     Ok(())
 }
@@ -3418,11 +3418,11 @@ fn host_device_nodes(root: &Path, max: usize) -> (Vec<PathBuf>, usize) {
 /// nodes than [`MAX_HOST_DEVICES`]: the rest are not passed through.
 #[cold]
 fn warn_host_devices_capped(over: usize) {
-    let _ = writeln!(
+    drop(writeln!(
         io::stderr(),
         "rustkube-launch: WARN privileged container: host /dev has {over} device \
          node(s) past the {MAX_HOST_DEVICES} passed through; they are not in the container"
-    );
+    ));
 }
 
 /// F-298(b): a privileged container sees the host's devices in its `/dev`, as
@@ -3570,7 +3570,7 @@ fn bind_allocated_devices(
         let rel = d
             .container_path
             .strip_prefix("/")
-            .map_err(|_| bad("device container_path is not absolute"))?;
+            .map_err(|_err| bad("device container_path is not absolute"))?;
         let comps: Vec<&std::ffi::OsStr> = rel.iter().collect();
         let Some((leaf, parents)) = comps.split_last() else {
             return Err(bad("device container_path is the root"));
@@ -3822,7 +3822,7 @@ pub fn open_mount_source(vroot: &PinnedVolumeRoot, m: &LaunchMount) -> io::Resul
     let rel = m
         .source_root
         .strip_prefix(volume_root)
-        .map_err(|_| bad("mount source_root is not strictly below --volume-root"))?;
+        .map_err(|_err| bad("mount source_root is not strictly below --volume-root"))?;
     let rel = path_str(rel, "mount source_root")?;
     if !crate::handlers::is_strict_relative(rel) || rel.is_empty() {
         return Err(bad(
@@ -3979,7 +3979,7 @@ pub fn resolved_dest_components(rootfs: BorrowedFd<'_>, dst: &Path) -> io::Resul
                 let link = fd_link(fd.as_fd())?;
                 let inner = link
                     .strip_prefix(&root_link)
-                    .map_err(|_| bad("mount destination resolved outside the rootfs"))?;
+                    .map_err(|_err| bad("mount destination resolved outside the rootfs"))?;
                 let mut out: Vec<String> = inner
                     .components()
                     .map(|c| c.as_os_str().to_string_lossy().into_owned())
@@ -4643,7 +4643,8 @@ impl DetachedTreeFd {
             proc_fd_path(self.0.as_fd()),
             propagation_flags(propagation),
         ) {
-            let _ = rustix::mount::unmount(proc_fd_path(self.0.as_fd()), UnmountFlags::DETACH);
+            let _ignored =
+                rustix::mount::unmount(proc_fd_path(self.0.as_fd()), UnmountFlags::DETACH);
             return Err(io::Error::new(
                 io::Error::from(e).kind(),
                 format!("set attached bind propagation ({propagation:?}): {e}"),
@@ -5735,7 +5736,7 @@ fn mask_path_beneath(
             "fsopen masked tmpfs",
             rustix::mount::fsopen("tmpfs", FsOpenFlags::FSOPEN_CLOEXEC),
         )?;
-        let _ = rustix::mount::fsconfig_set_string(&fs, "mode", "0555");
+        let _ignored = rustix::mount::fsconfig_set_string(&fs, "mode", "0555");
         step(
             "fsconfig create masked tmpfs",
             rustix::mount::fsconfig_create(&fs),
@@ -7065,7 +7066,8 @@ impl IdentityPlan {
                     for bit in 0..=self.last_cap {
                         let cap = CapabilitySet::from_bits_retain(1u64 << bit);
                         if keep.contains(cap) {
-                            let _ = rustix::thread::configure_capability_in_ambient_set(cap, true);
+                            let _ignored =
+                                rustix::thread::configure_capability_in_ambient_set(cap, true);
                         }
                     }
                 }
@@ -7126,9 +7128,9 @@ fn payload_command(spec: &LaunchSpec) -> io::Result<Command> {
 /// Writes `msg` to the status fd (if any) and returns the setup-failure exit code.
 fn report(status: Option<&OwnedFd>, msg: &str) {
     if let Some(fd) = status {
-        let _ = rustix::io::write(fd, msg.as_bytes());
+        let _ignored = rustix::io::write(fd, msg.as_bytes());
     } else {
-        let _ = writeln!(io::stderr(), "rustkube-launch: {msg}");
+        drop(writeln!(io::stderr(), "rustkube-launch: {msg}"));
     }
 }
 
@@ -7638,7 +7640,7 @@ impl ExecChild {
     /// and hands std the raw `errno` (`io::Error::from_raw_os_error`: no allocation).
     fn hook(&mut self) -> io::Result<()> {
         self.run().map_err(|e| {
-            let _ = rustix::io::write(&self.report, &e.to_bytes());
+            let _ignored = rustix::io::write(&self.report, &e.to_bytes());
             let errno = if e.errno == 0 {
                 rustix::io::Errno::IO.raw_os_error()
             } else {
@@ -7812,10 +7814,10 @@ impl CgroupHome {
 /// the launcher's stderr.
 #[cold]
 fn warn_relay_cgroup(e: &io::Error) {
-    let _ = writeln!(
+    drop(writeln!(
         io::stderr(),
         "rustkube-launch: exec relay stays in the container cgroup: {e}"
-    );
+    ));
 }
 
 /// Sends the relayed session's raw `wait(2)` status as one
@@ -7879,7 +7881,7 @@ fn exec_session(
     let workdir = match &spec.workdir {
         Some(w) => Some(
             std::ffi::CString::new(w.as_os_str().as_encoded_bytes())
-                .map_err(|_| bad("working dir contains NUL"))?,
+                .map_err(|_err| bad("working dir contains NUL"))?,
         ),
         None => None,
     };
@@ -8367,8 +8369,8 @@ fn run_sandbox_with_userns(
         Ok(())
     })();
     if let Err(e) = res {
-        let _ = child.kill();
-        let _ = child.wait();
+        drop(child.kill());
+        drop(child.wait());
         unpin_sandbox_at(sb);
         return Err(e);
     }
@@ -8413,7 +8415,7 @@ fn run_sandbox_userns_child(sock: BorrowedFd<'_>, hostname: &str) -> io::Result<
     })();
     if let Err(e) = &inner {
         let msg = e.to_string();
-        let _ = rustix::io::write(
+        let _ignored = rustix::io::write(
             sock,
             msg.as_bytes().get(..msg.len().min(500)).unwrap_or_default(),
         );
@@ -8692,13 +8694,14 @@ impl Reaper {
     /// is our child, reaps it (a still-waiting stage reaps it instead: EOF
     /// on its `report` socket); returns `err`.
     fn kill(mut self, err: io::Error) -> io::Error {
-        let _ = rustix::process::pidfd_send_signal(&self.pidfd, rustix::process::Signal::KILL);
+        let _ignored =
+            rustix::process::pidfd_send_signal(&self.pidfd, rustix::process::Signal::KILL);
         if let Some(c) = self.child.as_mut() {
-            let _ = c.wait();
+            drop(c.wait());
         }
         if let Some(mut st) = self.stage.take() {
             drop(st.report);
-            let _ = st.child.wait();
+            drop(st.child.wait());
         }
         err
     }
@@ -9021,7 +9024,7 @@ pub fn run_pidns_init(sock: BorrowedFd<'_>) -> io::Result<()> {
     if rustix::process::getpid().as_raw_nonzero().get() != 1 {
         return Err(bad("pidns-init must be PID 1 of a fresh PID namespace"));
     }
-    let _ = rustix::process::setsid();
+    let _ignored = rustix::process::setsid();
     let fs = step(
         "fsopen(proc)",
         rustix::mount::fsopen("proc", FsOpenFlags::FSOPEN_CLOEXEC),
@@ -9049,14 +9052,14 @@ pub fn run_pidns_init(sock: BorrowedFd<'_>) -> io::Result<()> {
     confine_pidns_init()?;
     let _ = rustix::io::write(sock, b"R")?;
     // The control socket (fd 0) is the last fd to the parent: drop it.
-    let _ = rustix::stdio::dup2_stdin(&devnull);
-    let _ = rustix::stdio::dup2_stdout(&devnull);
-    let _ = rustix::stdio::dup2_stderr(&devnull);
+    let _ignored = rustix::stdio::dup2_stdin(&devnull);
+    let _ignored = rustix::stdio::dup2_stdout(&devnull);
+    let _ignored = rustix::stdio::dup2_stderr(&devnull);
     drop(devnull);
     loop {
         // No fds, no timeout: only `SIGKILL` ends this. `SIGCHLD` is
         // ignored (auto-reap), so nothing else ever interrupts it.
-        let _ = rustix::event::poll(&mut [], None);
+        let _ignored = rustix::event::poll(&mut [], None);
     }
 }
 
@@ -9250,7 +9253,7 @@ pub fn unpin_sandbox(dir: &Path) -> usize {
     if rustix::mount::unmount(&proc_dir, UnmountFlags::DETACH | UnmountFlags::NOFOLLOW).is_ok() {
         n += 1;
     }
-    let _ = std::fs::remove_dir(&proc_dir);
+    drop(std::fs::remove_dir(&proc_dir));
     for name in [
         PID_PIN_NAME,
         "net",
@@ -9262,10 +9265,12 @@ pub fn unpin_sandbox(dir: &Path) -> usize {
         if rustix::mount::unmount(&p, UnmountFlags::DETACH | UnmountFlags::NOFOLLOW).is_ok() {
             n += 1;
         }
-        let _ = std::fs::remove_file(&p);
+        drop(std::fs::remove_file(&p));
     }
-    let _ = std::fs::remove_file(dir.join(crate::userns::USERNS_MAP_FILE));
-    let _ = std::fs::remove_file(dir.join(".userns.map.tmp"));
+    drop(std::fs::remove_file(
+        dir.join(crate::userns::USERNS_MAP_FILE),
+    ));
+    drop(std::fs::remove_file(dir.join(".userns.map.tmp")));
     n
 }
 
@@ -9317,15 +9322,15 @@ pub fn main_with_args(mut args: impl Iterator<Item = OsString>) -> u8 {
     let mode = args.next().unwrap_or_default();
     let spec = match LaunchSpec::parse(args) {
         Ok(s) if s.devcg_attached && mode.to_str() != Some("init") => {
-            let _ = writeln!(
+            drop(writeln!(
                 io::stderr(),
                 "rustkube-launch: --devcg-attached is set by the launcher for init only"
-            );
+            ));
             return 2;
         }
         Ok(s) => s,
         Err(e) => {
-            let _ = writeln!(io::stderr(), "rustkube-launch: {e}");
+            drop(writeln!(io::stderr(), "rustkube-launch: {e}"));
             return 2;
         }
     };
@@ -9364,7 +9369,7 @@ pub fn main_with_args(mut args: impl Iterator<Item = OsString>) -> u8 {
             ) {
                 report_launch_error(io::stdin().as_fd(), &e);
             }
-            let _ = writeln!(io::stderr(), "rustkube-launch: {e}");
+            drop(writeln!(io::stderr(), "rustkube-launch: {e}"));
             1
         }
     }
@@ -10176,7 +10181,7 @@ mod tests {
                 if self.1 && rustix::mount::unmount(&self.0, UnmountFlags::DETACH).is_err() {
                     return; // never recurse into a still-mounted tree
                 }
-                let _ = std::fs::remove_dir_all(&self.0);
+                drop(std::fs::remove_dir_all(&self.0));
             }
         }
         if !rustix::process::geteuid().is_root() {
@@ -10279,7 +10284,7 @@ mod tests {
                 if self.1 && rustix::mount::unmount(&self.0, UnmountFlags::DETACH).is_err() {
                     return; // never recurse into a still-mounted tree
                 }
-                let _ = std::fs::remove_dir_all(&self.0);
+                drop(std::fs::remove_dir_all(&self.0));
             }
         }
         if !rustix::process::geteuid().is_root() {
@@ -10419,7 +10424,7 @@ mod tests {
                 if self.1 && rustix::mount::unmount(&self.0, UnmountFlags::DETACH).is_err() {
                     return; // never recurse into a still-mounted tree
                 }
-                let _ = std::fs::remove_dir_all(&self.0);
+                drop(std::fs::remove_dir_all(&self.0));
             }
         }
         if !rustix::process::geteuid().is_root() {
@@ -10497,8 +10502,8 @@ mod tests {
     pub(super) struct Reap(std::process::Child);
     impl Drop for Reap {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            drop(self.0.kill());
+            drop(self.0.wait());
         }
     }
 
@@ -10556,7 +10561,7 @@ mod tests {
                 if self.1 && rustix::mount::unmount(&self.0, UnmountFlags::DETACH).is_err() {
                     return; // never recurse into a still-mounted tree
                 }
-                let _ = std::fs::remove_dir_all(&self.0);
+                drop(std::fs::remove_dir_all(&self.0));
             }
         }
         if !rustix::process::geteuid().is_root() {
@@ -10979,7 +10984,7 @@ mod tests {
                 if self.1 && rustix::mount::unmount(&self.0, UnmountFlags::DETACH).is_err() {
                     return; // never recurse into a still-mounted tree
                 }
-                let _ = std::fs::remove_dir_all(&self.0);
+                drop(std::fs::remove_dir_all(&self.0));
             }
         }
         if !rustix::process::geteuid().is_root() {
@@ -11276,7 +11281,7 @@ mod tests {
             ("proc", PathBuf::from("/nonexistent-dangling")),
             ("sys", PathBuf::from("/proc")),
         ] {
-            let _ = std::fs::remove_file(root.join(name));
+            drop(std::fs::remove_file(root.join(name)));
             symlink(&target, root.join(name)).unwrap();
             let e = pin_rootfs_dir(rootfd.as_fd(), name).unwrap_err();
             assert!(
@@ -12028,7 +12033,7 @@ mod tests {
         assert!(hn.join("ipc").exists() && hn.join("uts").exists());
         loopback_roundtrip().expect("host-network sandbox keeps a working lo");
         assert_eq!(unpin_sandbox(&hn), 2, "only ipc/uts were pinned");
-        let _ = std::fs::remove_dir_all(&hn);
+        drop(std::fs::remove_dir_all(&hn));
 
         // `hostIPC` (+ `hostNetwork`): neither net nor ipc is created or
         // pinned; only `uts` is fresh.
@@ -12053,7 +12058,7 @@ mod tests {
         assert!(!hi.join("net").exists() && !hi.join("ipc").exists());
         assert!(hi.join("uts").exists());
         assert_eq!(unpin_sandbox(&hi), 1, "only uts was pinned");
-        let _ = std::fs::remove_dir_all(&hi);
+        drop(std::fs::remove_dir_all(&hi));
         // `hostIPC` with a user namespace is refused before anything happens.
         let m = crate::api::UserNsMapping {
             host_start: 65_536,
@@ -12069,7 +12074,7 @@ mod tests {
         assert_eq!(e.raw_os_error(), Some(101), "ENETUNREACH expected: {e}");
         set_loopback_up().unwrap();
         loopback_roundtrip().unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     /// `run_sandbox` leaves `lo` UP in the network namespace it creates (real
@@ -12476,7 +12481,7 @@ mod tests {
                 if self.1 && rustix::mount::unmount(&self.0, UnmountFlags::DETACH).is_err() {
                     return;
                 }
-                let _ = std::fs::remove_dir_all(&self.0);
+                drop(std::fs::remove_dir_all(&self.0));
             }
         }
         let mut base = Detach(scratch("mem-emptydir-prop"), false);
@@ -12724,7 +12729,7 @@ mod tests {
                 if self.1 && rustix::mount::unmount(&self.0, UnmountFlags::DETACH).is_err() {
                     return;
                 }
-                let _ = std::fs::remove_dir_all(&self.0);
+                drop(std::fs::remove_dir_all(&self.0));
             }
         }
         let mut base = Detach(scratch("proc-sys-ro"), false);
@@ -13049,7 +13054,7 @@ mod tests {
                 if self.1 && rustix::mount::unmount(&self.0, UnmountFlags::DETACH).is_err() {
                     return;
                 }
-                let _ = std::fs::remove_dir_all(&self.0);
+                drop(std::fs::remove_dir_all(&self.0));
             }
         }
         let mut base = Detach(scratch("host-root-devtmpfs"), false);
@@ -13227,7 +13232,7 @@ mod tests {
                 if self.1 && rustix::mount::unmount(&self.0, UnmountFlags::DETACH).is_err() {
                     return;
                 }
-                let _ = std::fs::remove_dir_all(&self.0);
+                drop(std::fs::remove_dir_all(&self.0));
             }
         }
         let mut base = Detach(scratch("priv-host-dev"), false);
@@ -13846,7 +13851,7 @@ mod tests {
         .unwrap();
         let e = run_pidns_init(a.as_fd()).unwrap_err();
         assert!(e.to_string().contains("PID 1"), "{e}");
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     /// Astra R1 P1-2 / P1-4: the PID-namespace owner check accepts only the
@@ -13893,7 +13898,7 @@ mod tests {
         assert!(e.to_string().contains("not an nsfs"), "{e}");
         assert!(verify_pod_pid_ns(&dir, Some(&dir.join("no-leaf"))).is_err());
         assert_eq!(unpin_sandbox(&dir), 0);
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     /// Astra R2 P1-3 / P1-4 / P1-5: the reaper identity (`NSpid` innermost
@@ -13932,7 +13937,7 @@ mod tests {
             check_reaper_mount_ns(root.as_fd()).is_err(),
             "missing: fail closed"
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
 
         let src = include_str!("launch.rs");
         let src = src.split("#[cfg(test)]").next().unwrap();
@@ -13993,7 +13998,7 @@ mod tests {
         std::fs::remove_dir(dir.join("net").join("x")).unwrap();
         std::fs::remove_dir(dir.join("net")).unwrap();
         assert_eq!(unpin_sandbox_at_checked(fd.as_fd()), Ok(0));
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     /// Astra R1 P1-6: `--share-pid` without `--isolation full` is refused
@@ -14028,7 +14033,7 @@ mod tests {
         let src = include_str!("launch.rs");
         let main = fn_body(src, "pub fn main_with_args(");
         assert!(main.contains("Some(d) => run_sandbox_mode(d, &spec),"));
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     /// Bug 3 (`kubectl debug -it --target`: exit 129, empty attach + logs):
@@ -14595,8 +14600,8 @@ mod tests {
             assert!(e.to_string().contains("shared mount"), "{e}");
 
             drop((rootfd, applied, mi, src_fd));
-            let _ = rustix::mount::unmount(&base, UnmountFlags::DETACH);
-            let _ = std::fs::remove_dir_all(&base);
+            let _ignored = rustix::mount::unmount(&base, UnmountFlags::DETACH);
+            drop(std::fs::remove_dir_all(&base));
             return;
         }
 

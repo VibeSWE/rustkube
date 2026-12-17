@@ -1292,6 +1292,7 @@ fn zstd_rejects_empty_and_mislabelled_layers_as_invalid_tar() {
 fn zstd_bomb_is_stopped_by_the_unpacked_byte_cap() {
     let mut tb = TarBuilder::new();
     tb.add_file("zeros.bin", 0o644, &vec![0u8; 4 << 20]);
+    #[allow(clippy::disallowed_methods, reason = "test fixture")]
     let blob = zstd::bulk::compress(&tb.finish(), 3).unwrap();
     assert!(
         blob.len() < 64 * 1024,
@@ -1333,6 +1334,7 @@ proptest! {
         cuts.dedup();
         let mut blob = Vec::new();
         for w in cuts.windows(2) {
+            #[allow(clippy::disallowed_methods, reason = "test fixture")]
             blob.extend_from_slice(&zstd::bulk::compress(&raw[w[0]..w[1]], level).unwrap());
             blob.extend_from_slice(&encode_zstd_skippable_frame(b"toc"));
         }

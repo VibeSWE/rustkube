@@ -272,7 +272,7 @@ fn make_rootfs_with(dir: &Path, name: &str, preload: Option<&str>) -> Rootfs {
 
 fn read_all(fd: std::os::fd::OwnedFd) -> String {
     let mut s = String::new();
-    let _ = std::fs::File::from(fd).read_to_string(&mut s);
+    drop(std::fs::File::from(fd).read_to_string(&mut s));
     s
 }
 
@@ -610,9 +610,11 @@ impl LoopDetach {
 
 impl Drop for LoopDetach {
     fn drop(&mut self) {
-        let _ = std::process::Command::new("losetup")
-            .args(["-d", &self.0])
-            .status();
+        drop(
+            std::process::Command::new("losetup")
+                .args(["-d", &self.0])
+                .status(),
+        );
     }
 }
 
@@ -793,7 +795,7 @@ fn devcg_probe(leaf: Option<&Path>, phase: &str) -> Vec<(String, bool, bool)> {
         text.replace('\n', " ; ")
     );
     assert!(out.status.success(), "{phase}: helper failed: {out:?}");
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(std::fs::remove_dir_all(&dir));
     let rows: Vec<(String, bool, bool)> = text
         .lines()
         .filter_map(|l| l.strip_prefix("N "))
@@ -2024,7 +2026,7 @@ fn volume_bind_mounts() {
         assert_eq!(e.code, 0);
         check_volume_log(&text, readonly);
         assert!(!root.join("x/marker-b").exists());
-        let _ = std::fs::remove_file(root.join("rootprobe"));
+        drop(std::fs::remove_file(root.join("rootprobe")));
         assert_eq!(
             std::fs::read_to_string(ro_vol.join("Corefile")).unwrap(),
             ".:53 {}\n"
@@ -3044,7 +3046,7 @@ fn exec_mount_ns_confinement() {
         .unwrap();
     let out = read_all(x.stdio.remove(1));
     assert_eq!(x.wait(Duration::from_secs(5)), Some(0));
-    let _ = std::fs::remove_file("/usr/.rk-exec-probe");
+    drop(std::fs::remove_file("/usr/.rk-exec-probe"));
     println!("RK e2e exec_ns out:\n{out}");
     for want in [
         "uid=65534\n",
@@ -3115,7 +3117,7 @@ fn log_incomplete_survives_restart() {
     c.remove_container(id).unwrap();
     c.stop_sandbox(&pod, 0).unwrap();
     c.remove_sandbox(&pod).unwrap();
-    let _ = rustix::mount::unmount(&tiny, rustix::mount::UnmountFlags::DETACH);
+    let _ignored = rustix::mount::unmount(&tiny, rustix::mount::UnmountFlags::DETACH);
     println!("RK e2e log_incomplete ok");
 }
 
@@ -3384,7 +3386,7 @@ fn orphan_pod_cgroup_and_legacy_leaf() {
         let moved = wait_until(Duration::from_secs(5), || {
             let procs = std::fs::read_to_string(cur.join("cgroup.procs")).unwrap_or_default();
             for p in procs.split_whitespace() {
-                let _ = std::fs::write(old.join("cgroup.procs"), p);
+                drop(std::fs::write(old.join("cgroup.procs"), p));
             }
             std::fs::remove_dir(&cur).is_ok()
         });
@@ -4177,7 +4179,7 @@ fn userns_idmapped_rootfs_and_volume() {
         "sandbox directory with userns pin was not removed: {}",
         sb_dir.display()
     );
-    let _ = std::fs::remove_dir_all(&scratch);
+    drop(std::fs::remove_dir_all(&scratch));
     println!("RK e2e userns_idmapped_rootfs_and_volume ok");
 }
 
