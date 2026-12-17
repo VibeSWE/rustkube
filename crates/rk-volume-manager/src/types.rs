@@ -802,6 +802,12 @@ mod tests {
         assert_eq!(ro.local_fs_group(Some(7), false), None, "readonly skipped");
         let block = CsiVolumeSpec { block: true, ..rwo };
         assert_eq!(block.local_fs_group(Some(7), false), None);
+        assert_eq!(none.local_fs_group(Some(7), true), None);
+        let cap = none.capability(Some(7));
+        assert_eq!(
+            cap.as_mount().map(|m| m.volume_mount_group.as_str()),
+            Some("7")
+        );
     }
 
     /// RC16FC-05-C: `ReadWriteOnceWithFSType` eligibility follows the PV's

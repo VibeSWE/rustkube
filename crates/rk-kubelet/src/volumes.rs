@@ -58,6 +58,8 @@ use crate::downward::{PodRuntimeFacts, field_ref_value, resource_field_value};
 use crate::error::{Error, ErrorKind, Result, err};
 pub use crate::image_volume::ImageVolume;
 use crate::runtime::{Mount, PrivateDir, VolumeHandle};
+pub use crate::volumes_local::LocalVolume;
+use crate::volumes_local::{LOCAL_MARKERS_DIR, LocalVolumes};
 
 /// What to materialise for one pod volume.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,6 +106,9 @@ pub enum VolumeKind {
     /// `image` (KEP-4639): the resolved image's layers, mounted read-only
     /// ([`crate::image_volume::mount_image_volume`]).
     Image(Box<ImageVolume>),
+    /// `persistentVolumeClaim` bound to a `local` PV (`spec.local`): staged
+    /// by the kubelet's local-volume support ([`crate::volumes_local`]).
+    Local(Box<LocalVolume>),
 }
 
 /// Whether a pod's containers may be using its volumes, as the pod worker
@@ -298,9 +303,20 @@ pub enum ClaimSource {
     HostPath {
         /// The PV's host path.
         path: String,
-        /// The `hostPath` PV's `type`; `Directory` for a `local` PV (its path
-        /// must already exist, upstream `local` never creates it).
+        /// The `hostPath` PV's `type`.
         type_: String,
+    },
+    /// Bound to a `local` PV (`spec.local`, not an adopted local-path
+    /// volume): directory, block-device filesystem or raw block.
+    Local {
+        /// PV name.
+        pv_name: String,
+        /// `spec.local.path`.
+        path: String,
+        /// `spec.local.fsType` (empty: probe/default).
+        fs_type: String,
+        /// `spec.volumeMode == "Block"`.
+        block: bool,
     },
 }
 
@@ -342,9 +358,7 @@ pub trait CsiVolumeHost: Send + Sync + 'static {
             .map(|(name, path)| {
                 let fd = rk_mount::rustix::fs::open(
                     &path,
-                    rk_mount::rustix::fs::OFlags::PATH
-                        | rk_mount::rustix::fs::OFlags::DIRECTORY
-                        | rk_mount::rustix::fs::OFlags::CLOEXEC,
+                    rk_mount::rustix::fs::OFlags::PATH | rk_mount::rustix::fs::OFlags::CLOEXEC,
                     rk_mount::rustix::fs::Mode::empty(),
                 )
                 .map_err(|e| {
@@ -498,10 +512,11 @@ impl VolumePlan {
     /// publications.
     #[must_use]
     pub fn kubelet_managed(&self) -> bool {
-        matches!(
-            self.kind,
-            VolumeKind::EmptyDir { .. } | VolumeKind::Payload { .. }
-        )
+        match &self.kind {
+            VolumeKind::EmptyDir { .. } | VolumeKind::Payload { .. } => true,
+            VolumeKind::Local(lv) => !lv.block,
+            _ => false,
+        }
     }
 }
 
@@ -1601,7 +1616,7 @@ async fn resolve_claim<C: RkClient>(
         // CSI claims: the CSI host checks nodeAffinity inside every new
         // stage / publish (upstream `checkNodeAffinity` is part of the mount
         // operation), never in planning, so drift never stalls a running pod.
-        host @ ClaimSource::HostPath { .. } => {
+        host @ (ClaimSource::HostPath { .. } | ClaimSource::Local { .. }) => {
             if expected_identity.is_some() {
                 return Ok(ClaimSource::Pending(format!(
                     "PV {pv_name} (claim {ns}/{claim}) changed source kind from CSI to hostPath; refusing to retarget established CSI publication"
@@ -1987,31 +2002,8 @@ pub fn claim_source(pv_name: &str, pv: &v1::PersistentVolume) -> ClaimSource {
         Ok(None) if is_local_path_pv(pv) => ClaimSource::Unsupported(format!(
             "persistentvolume {pv_name} is a local-path volume that cannot be adopted"
         )),
-        Ok(None) => host_path_claim(pv_name, pv),
+        Ok(None) => crate::volumes_local::host_path_claim(pv_name, pv),
     }
-}
-
-/// A `hostPath` or `local` PV that is not an adopted `rancher.io/local-path`
-/// volume: [`ClaimSource::HostPath`]. Raw block (`volumeMode: Block`) and
-/// every other in-tree source stay [`ClaimSource::Unsupported`].
-fn host_path_claim(pv_name: &str, pv: &v1::PersistentVolume) -> ClaimSource {
-    let src = &pv.spec.persistent_volume_source;
-    let (path, type_) = if let Some(hp) = src.host_path.as_deref() {
-        (hp.path.clone(), hp.type_.clone().unwrap_or_default())
-    } else if let Some(local) = src.local.as_deref() {
-        (local.path.clone(), "Directory".to_owned())
-    } else {
-        return ClaimSource::Unsupported(format!(
-            "persistentvolume {pv_name} is not a CSI, hostPath, local or local-path volume"
-        ));
-    };
-    if pv.spec.volume_mode.as_deref() == Some("Block") {
-        return ClaimSource::Unsupported(format!(
-            "persistentvolume {pv_name}: raw block (volumeMode: Block) hostPath / local \
-             volumes are not supported"
-        ));
-    }
-    ClaimSource::HostPath { path, type_ }
 }
 
 /// Converts an API ConfigMap into `rk-projected` data, moving its maps
@@ -4097,7 +4089,9 @@ pub fn held_csi_volume_names(pod: &v1::Pod, sources: &VolumeSources) -> BTreeSet
                 Some(ClaimSource::Pending(_) | ClaimSource::Unsupported(_)) | None => {
                     held.insert(vol.name.clone());
                 }
-                Some(ClaimSource::Csi(_) | ClaimSource::HostPath { .. }) => {}
+                Some(
+                    ClaimSource::Csi(_) | ClaimSource::HostPath { .. } | ClaimSource::Local { .. },
+                ) => {}
             }
         } else if vol.volume_source.csi.is_some() {
             match sources.inline_csi.get(&vol.name) {
@@ -4325,6 +4319,22 @@ pub fn plan_volumes(
                         read_only,
                     }
                 }
+                Some(ClaimSource::Local {
+                    pv_name,
+                    path,
+                    fs_type,
+                    block,
+                }) => crate::volumes_local::plan_claim(
+                    pod,
+                    name,
+                    pv_name,
+                    path,
+                    fs_type,
+                    *block,
+                    read_only,
+                    fsg,
+                    fs_group_change_policy(pod),
+                )?,
                 Some(ClaimSource::Unsupported(why)) => {
                     return Err(err(
                         ErrorKind::Unsupported,
@@ -4683,6 +4693,7 @@ enum Prepared {
         /// Handle on the already existing volume directory, if any.
         existing: Option<std::os::fd::OwnedFd>,
     },
+    Local(crate::volumes_local::LocalPrepared),
 }
 
 /// Production [`VolumeManager`] over `rk-projected` / `rk-mount`:
@@ -4725,6 +4736,7 @@ pub struct HostVolumeManager {
     memory_backed: bool,
     locks: [Mutex<StripeState>; VOLUME_LOCK_STRIPES],
     payload_writes: std::sync::atomic::AtomicU64,
+    local: LocalVolumes,
     csi: Option<CsiHost>,
 }
 
@@ -4819,6 +4831,8 @@ const EMPTY_DIR_READY_DIR: &str = "emptydir-ready";
 struct KindMarkers<'a> {
     /// [`PAYLOAD_MARKERS_DIR`].
     payload: Option<&'a std::fs::File>,
+    /// [`LOCAL_MARKERS_DIR`].
+    local: Option<&'a std::fs::File>,
     /// [`EMPTY_DIR_MARKERS_DIR`].
     empty_dir: Option<&'a std::fs::File>,
     /// [`EMPTY_DIR_READY_DIR`] (setup only).
@@ -5134,6 +5148,7 @@ struct PodDirs {
     volumes: Option<std::fs::File>,
     payload: Option<std::fs::File>,
     empty_dir: Option<std::fs::File>,
+    local: Option<std::fs::File>,
     image_records: Option<std::fs::File>,
 }
 
@@ -5202,6 +5217,7 @@ impl HostVolumeManager {
             memory_backed,
             locks: core::array::from_fn(|_| Mutex::new(StripeState::default())),
             payload_writes: std::sync::atomic::AtomicU64::new(0),
+            local: LocalVolumes::default(),
             csi: None,
         }
     }
@@ -5214,29 +5230,7 @@ impl HostVolumeManager {
     /// private data dir. Paths outside the legacy prefix are unchanged too.
     #[must_use]
     fn host_path_for(&self, path: &str) -> PathBuf {
-        let raw = Path::new(path);
-        let Some(rest) = raw.strip_prefix("/var/lib/kubelet").ok() else {
-            return raw.to_path_buf();
-        };
-        if rest.as_os_str().is_empty() {
-            return self.kubelet_root.clone();
-        }
-        let rest = rest.strip_prefix("/").unwrap_or(rest);
-        let mut components = rest.components();
-        let first = components.next().map(std::path::Component::as_os_str);
-        let tail = components.as_path();
-        let base = match first {
-            Some(f) if f == "pods" => self.kubelet_root.join("csi").join("pods"),
-            Some(f) if f == "plugins" => self.kubelet_root.join("csi").join("plugins"),
-            Some(f) if f == "plugins_registry" => self.kubelet_root.join("plugins_registry"),
-            Some(f) if f == "csi" => self.kubelet_root.join("csi"),
-            _ => return raw.to_path_buf(),
-        };
-        if tail.as_os_str().is_empty() {
-            base
-        } else {
-            base.join(tail)
-        }
+        crate::volumes_local::host_path_for(&self.kubelet_root, path)
     }
 
     /// The image store root `image` volume layers must live in (default:
@@ -5437,6 +5431,11 @@ impl HostVolumeManager {
                 }
                 Some(validated)
             }
+            VolumeKind::Local(lv) => {
+                return Ok(Prepared::Local(crate::volumes_local::prepare(
+                    pod_uid, name, lv,
+                )?));
+            }
             VolumeKind::Csi(_) => {
                 return Err(err(
                     ErrorKind::Volume,
@@ -5504,7 +5503,10 @@ impl HostVolumeManager {
                 let disk = medium == rk_projected::EmptyDirMedium::Disk;
                 if ready && disk {
                     if let Some(fd) = existing_dir(parent, name) {
-                        if fs_group_root_ok(std::os::fd::AsFd::as_fd(&fd), *fs_group) {
+                        if crate::volumes_local::fs_group_root_ok(
+                            std::os::fd::AsFd::as_fd(&fd),
+                            *fs_group,
+                        ) {
                             return Ok(fd);
                         }
                     }
@@ -5515,14 +5517,17 @@ impl HostVolumeManager {
                 // "ready" behind. A memory volume is only known to be
                 // adopted once set up: its marker goes right after.
                 if disk {
-                    unmark_volume(markers.empty_dir_ready, name)?;
+                    crate::volumes_local::unmark_volume(markers.empty_dir_ready, name)?;
                 }
                 let vol = rk_projected::setup_empty_dir(parent, name, medium)
                     .map_err(|e| vol_err(name, &e))?;
-                if ready && vol.adopted() && fs_group_root_ok(vol.dir(), *fs_group) {
+                if ready
+                    && vol.adopted()
+                    && crate::volumes_local::fs_group_root_ok(vol.dir(), *fs_group)
+                {
                     return pin_child(parent, name);
                 }
-                unmark_volume(markers.empty_dir_ready, name)?;
+                crate::volumes_local::unmark_volume(markers.empty_dir_ready, name)?;
                 if let Some(gid) = *fs_group {
                     rk_mount::apply_fs_group(vol.dir(), &rk_mount::FsGroupOptions::new(gid))
                         .map_err(|e| {
@@ -5600,18 +5605,36 @@ impl HostVolumeManager {
 
     /// Under the stripe: reuse unchanged volumes, (re)materialise the rest.
     /// `fds` has capacity for every plan (no growth).
+    #[allow(clippy::too_many_arguments)]
     fn setup_locked(
         &self,
         parent: &std::fs::File,
         markers: KindMarkers<'_>,
+        pod_uid: &str,
         plans: &[VolumePlan],
         prepared: Vec<Prepared>,
         state: &mut StripeState,
-        fds: &mut Vec<std::os::fd::OwnedFd>,
+        fds: &mut Vec<Option<std::os::fd::OwnedFd>>,
     ) -> Result<()> {
         for (plan, prep) in plans.iter().zip(prepared) {
             let fd = match prep {
-                Prepared::Pinned(fd) => fd,
+                Prepared::Pinned(fd) => Some(fd),
+                Prepared::Local(prep) => match &plan.kind {
+                    VolumeKind::Local(lv) => crate::volumes_local::setup_locked(
+                        crate::volumes_local::SetupCtx {
+                            registry: &self.local,
+                            pods_dir: &self.pods_dir,
+                            kubelet_root: &self.kubelet_root,
+                            parent,
+                            marker_dir: markers.local,
+                            pod_uid,
+                            name: &plan.name,
+                        },
+                        lv,
+                        prep,
+                    )?,
+                    _ => None,
+                },
                 Prepared::Owned {
                     key,
                     fingerprint,
@@ -5647,7 +5670,7 @@ impl HostVolumeManager {
                                 })
                         });
                     match existing {
-                        Some(fd) if current => fd,
+                        Some(fd) if current => Some(fd),
                         _ => {
                             state.written.remove(&key);
                             let fd = self.materialize(parent, markers, plan, payload.as_ref())?;
@@ -5673,7 +5696,7 @@ impl HostVolumeManager {
                                     },
                                 );
                             }
-                            fd
+                            Some(fd)
                         }
                     }
                 }
@@ -5715,6 +5738,7 @@ impl HostVolumeManager {
         pod_uid: &str,
         pod_dir: &Path,
         state: &mut StripeState,
+        local: Option<&crate::volumes_local::LocalTeardown<'_>>,
     ) -> Result<(usize, usize)> {
         use rk_mount::rustix::fs::{Mode, OFlags, RawDir, openat};
         let mut seen = 0usize;
@@ -5775,6 +5799,9 @@ impl HostVolumeManager {
         if let Some(e) = lookup_failed {
             return Err(e);
         }
+        if let Some(t) = local {
+            crate::volumes_local::release_pod(t, markers.local, pod_uid)?;
+        }
         if let Some(root) = root {
             if pod_dir.exists() {
                 rk_mount::remove_tree_at(root, pod_uid)
@@ -5826,6 +5853,7 @@ impl HostVolumeManager {
         let markers = KindMarkers {
             payload: dirs.payload.as_ref(),
             empty_dir: dirs.empty_dir.as_ref(),
+            local: dirs.local.as_ref(),
             ..KindMarkers::default()
         };
         let out = Self::teardown_locked(
@@ -5840,6 +5868,7 @@ impl HostVolumeManager {
             pod_uid,
             &pod_dir,
             &mut state,
+            None,
         )
         .map(|(_, detached)| detached);
         drop(state);
@@ -5894,7 +5923,15 @@ impl HostVolumeManager {
             }
         };
         // Pod deletion detaches every other mount (no kind metadata needed).
-        let markers = KindMarkers::default();
+        let markers = KindMarkers {
+            local: dirs.local.as_ref(),
+            ..KindMarkers::default()
+        };
+        let teardown = crate::volumes_local::LocalTeardown {
+            registry: &self.local,
+            pods_dir: &self.pods_dir,
+            kubelet_root: &self.kubelet_root,
+        };
         let out = Self::teardown_locked(
             mounts,
             dirs.volumes.as_ref(),
@@ -5907,6 +5944,7 @@ impl HostVolumeManager {
             pod_uid,
             &pod_dir,
             &mut state,
+            Some(&teardown),
         );
         drop(state);
         out.map(|(seen, detached)| (seen, detached.saturating_add(images)))
@@ -5918,35 +5956,6 @@ fn pin_child(parent: &std::fs::File, name: &str) -> Result<std::os::fd::OwnedFd>
     rk_mount::resolve_subpath_beneath(parent, name)
         .map(rk_mount::Resolved::into_fd)
         .map_err(|e| err(ErrorKind::Volume, format!("pin volume {name:?}: {e}")))
-}
-
-/// Whether a volume root already carries `fs_group` as it was applied: the
-/// group and `setgid` (always `true` without fsGroup). An `fstat` failure
-/// answers `false` (the volume is set up again).
-fn fs_group_root_ok(root: std::os::fd::BorrowedFd<'_>, fs_group: Option<u32>) -> bool {
-    const SETGID: u32 = 0o2000;
-    let Some(gid) = fs_group else {
-        return true;
-    };
-    rk_mount::rustix::fs::fstat(root).is_ok_and(|st| st.st_gid == gid && st.st_mode & SETGID != 0)
-}
-
-/// Removes `name` from the kind-marker directory `markers` (idempotent:
-/// an absent marker or directory is fine; never follows a symlink).
-fn unmark_volume(markers: Option<&std::fs::File>, name: &str) -> Result<()> {
-    use rk_mount::rustix::fs::{AtFlags, unlinkat};
-    use rk_mount::rustix::io::Errno;
-    let Some(markers) = markers else {
-        return Ok(());
-    };
-    match unlinkat(markers, name, AtFlags::empty()) {
-        Ok(()) => Ok(()),
-        Err(e) if e == Errno::NOENT => Ok(()),
-        Err(e) => Err(err(
-            ErrorKind::Volume,
-            format!("unmark volume {name:?}: {e}"),
-        )),
-    }
 }
 
 /// The existing volume directory `name` beneath `parent` (never through a
@@ -5983,6 +5992,7 @@ impl HostVolumeManager {
         out.volumes = child_dir(&pod, "volumes", None)?;
         out.payload = child_dir(&pod, PAYLOAD_MARKERS_DIR, None)?;
         out.empty_dir = child_dir(&pod, EMPTY_DIR_MARKERS_DIR, None)?;
+        out.local = child_dir(&pod, LOCAL_MARKERS_DIR, None)?;
         out.image_records = child_dir(&pod, crate::image_volume::IMAGE_VOLUME_RECORDS_DIR, None)?;
         Ok(out)
     }
@@ -6135,6 +6145,7 @@ impl HostVolumeManager {
     }
 
     /// Setup of the locally materialised kinds (everything but CSI).
+    #[allow(clippy::too_many_lines)]
     fn setup_local(&self, pod_uid: &str, plans: &[VolumePlan]) -> Result<PodVolumes> {
         // Everything that allocates — paths, names, map keys, output slots,
         // payload validation, fingerprints, host-path and existing-volume
@@ -6168,6 +6179,13 @@ impl HostVolumeManager {
                 .iter()
                 .any(|p| matches!(p.kind, VolumeKind::EmptyDir { .. })),
         )?;
+        let local_markers = marker_dir(
+            &pod,
+            LOCAL_MARKERS_DIR,
+            plans
+                .iter()
+                .any(|p| matches!(&p.kind, VolumeKind::Local(lv) if !lv.block)),
+        )?;
         // `image` volumes: the pod's empty base layer, its kubelet-private
         // mount records and the pinned image store.
         let (image_base, image_records, image_store, image_mounts) =
@@ -6199,6 +6217,7 @@ impl HostVolumeManager {
         let markers = KindMarkers {
             payload: payload_markers.as_ref(),
             empty_dir: empty_dir_markers.as_ref(),
+            local: local_markers.as_ref(),
             empty_dir_ready: empty_dir_ready.as_ref(),
             image_base: image_base.as_ref(),
             image_records: image_records.as_ref(),
@@ -6212,6 +6231,7 @@ impl HostVolumeManager {
                 let path = match &p.kind {
                     VolumeKind::HostPath { path, .. } => self.host_path_for(path),
                     VolumeKind::Image(_) => image_dir.join(&p.name),
+                    VolumeKind::Local(lv) if lv.block => PathBuf::from(&lv.path),
                     _ => dir.join(&p.name),
                 };
                 (p.name.clone(), path)
@@ -6221,9 +6241,11 @@ impl HostVolumeManager {
         for plan in plans {
             prepared.push(self.prepare(&parent, pod_uid, plan)?);
         }
-        let mut fds = Vec::with_capacity(plans.len());
+        let mut fds: Vec<Option<std::os::fd::OwnedFd>> = Vec::with_capacity(plans.len());
         let mut state = self.stripe(pod_uid);
-        let res = self.setup_locked(&parent, markers, plans, prepared, &mut state, &mut fds);
+        let res = self.setup_locked(
+            &parent, markers, pod_uid, plans, prepared, &mut state, &mut fds,
+        );
         drop(state);
         res?;
         let mut out = PodVolumes {
@@ -6244,19 +6266,25 @@ impl HostVolumeManager {
                     read_only: true,
                     ..
                 }
-            ) {
+            ) || matches!(&plan.kind, VolumeKind::Local(lv) if lv.read_only)
+            {
                 out.read_only.insert(name.clone());
             }
             if matches!(plan.kind, VolumeKind::Image(_)) {
                 out.images.insert(name.clone());
             }
-            out.handles.insert(name.clone(), VolumeHandle::new(fd));
+            if let Some(fd) = fd {
+                out.handles.insert(name.clone(), VolumeHandle::new(fd));
+            }
             out.paths.insert(name, path);
         }
         // Never an image volume: nothing is ever created beneath one.
         out.kubelet_managed = plans
             .iter()
-            .filter(|p| !matches!(p.kind, VolumeKind::HostPath { .. } | VolumeKind::Image(_)))
+            .filter(|p| {
+                !matches!(p.kind, VolumeKind::HostPath { .. } | VolumeKind::Image(_))
+                    && !matches!(&p.kind, VolumeKind::Local(lv) if lv.block)
+            })
             .map(|p| p.name.clone())
             .collect();
         Ok(out)

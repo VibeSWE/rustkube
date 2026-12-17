@@ -96,6 +96,196 @@ export async function fetchResourceList<T extends K8sResource = K8sResource>(
   return data
 }
 
+const KNOWN_KIND_SPEC: Record<string, { group: string; version: string; resource: string; namespaced: boolean }> = {
+  Pod: { group: '', version: 'v1', resource: 'pods', namespaced: true },
+  Service: { group: '', version: 'v1', resource: 'services', namespaced: true },
+  Endpoints: { group: '', version: 'v1', resource: 'endpoints', namespaced: true },
+  ConfigMap: { group: '', version: 'v1', resource: 'configmaps', namespaced: true },
+  Secret: { group: '', version: 'v1', resource: 'secrets', namespaced: true },
+  ServiceAccount: { group: '', version: 'v1', resource: 'serviceaccounts', namespaced: true },
+  PersistentVolumeClaim: { group: '', version: 'v1', resource: 'persistentvolumeclaims', namespaced: true },
+  PersistentVolume: { group: '', version: 'v1', resource: 'persistentvolumes', namespaced: false },
+  Node: { group: '', version: 'v1', resource: 'nodes', namespaced: false },
+  Namespace: { group: '', version: 'v1', resource: 'namespaces', namespaced: false },
+  Event: { group: '', version: 'v1', resource: 'events', namespaced: true },
+  ResourceQuota: { group: '', version: 'v1', resource: 'resourcequotas', namespaced: true },
+  LimitRange: { group: '', version: 'v1', resource: 'limitranges', namespaced: true },
+  Deployment: { group: 'apps', version: 'v1', resource: 'deployments', namespaced: true },
+  StatefulSet: { group: 'apps', version: 'v1', resource: 'statefulsets', namespaced: true },
+  DaemonSet: { group: 'apps', version: 'v1', resource: 'daemonsets', namespaced: true },
+  ReplicaSet: { group: 'apps', version: 'v1', resource: 'replicasets', namespaced: true },
+  Job: { group: 'batch', version: 'v1', resource: 'jobs', namespaced: true },
+  CronJob: { group: 'batch', version: 'v1', resource: 'cronjobs', namespaced: true },
+  Ingress: { group: 'networking.k8s.io', version: 'v1', resource: 'ingresses', namespaced: true },
+  NetworkPolicy: { group: 'networking.k8s.io', version: 'v1', resource: 'networkpolicies', namespaced: true },
+  EndpointSlice: { group: 'discovery.k8s.io', version: 'v1', resource: 'endpointslices', namespaced: true },
+  StorageClass: { group: 'storage.k8s.io', version: 'v1', resource: 'storageclasses', namespaced: false },
+  Role: { group: 'rbac.authorization.k8s.io', version: 'v1', resource: 'roles', namespaced: true },
+  RoleBinding: { group: 'rbac.authorization.k8s.io', version: 'v1', resource: 'rolebindings', namespaced: true },
+  ClusterRole: { group: 'rbac.authorization.k8s.io', version: 'v1', resource: 'clusterroles', namespaced: false },
+  ClusterRoleBinding: { group: 'rbac.authorization.k8s.io', version: 'v1', resource: 'clusterrolebindings', namespaced: false },
+  HorizontalPodAutoscaler: { group: 'autoscaling', version: 'v2', resource: 'horizontalpodautoscalers', namespaced: true },
+  PodDisruptionBudget: { group: 'policy', version: 'v1', resource: 'poddisruptionbudgets', namespaced: true },
+  CustomResourceDefinition: { group: 'apiextensions.k8s.io', version: 'v1', resource: 'customresourcedefinitions', namespaced: false },
+}
+
+function pluralizeKind(kind: string): string {
+  const lower = kind.toLowerCase()
+  if (lower.endsWith('s')) return lower
+  if (lower.endsWith('y') && !/[aeiou]y$/.test(lower)) return `${lower.slice(0, -1)}ies`
+  return `${lower}s`
+}
+
+export function resolveResourceSpec(
+  resource: K8sResource,
+  kindOverride?: string,
+  includeName = true,
+): ResourcePathSpec {
+  const kind = kindOverride || resource.kind || ''
+  const known = KNOWN_KIND_SPEC[kind]
+  const apiVersion = resource.apiVersion ?? ''
+  let group = known?.group ?? ''
+  let version = known?.version ?? 'v1'
+
+  if (apiVersion) {
+    const slash = apiVersion.indexOf('/')
+    if (slash !== -1) {
+      group = apiVersion.slice(0, slash)
+      version = apiVersion.slice(slash + 1)
+    } else {
+      group = ''
+      version = apiVersion
+    }
+  }
+
+  const namespaced = known ? known.namespaced : Boolean(resource.metadata?.namespace)
+  return {
+    group,
+    version,
+    resource: known?.resource ?? pluralizeKind(kind || 'resources'),
+    namespaced,
+    namespace: namespaced ? resource.metadata?.namespace || 'default' : undefined,
+    name: includeName ? resource.metadata?.name : undefined,
+  }
+}
+
+export async function createResource<T extends K8sResource = K8sResource>(
+  body: T,
+  specOverride?: ResourcePathSpec,
+): Promise<T> {
+  const spec = specOverride ?? resolveResourceSpec(body, body.kind, false)
+  const url = buildResourceUrl({ ...spec, name: undefined })
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      ...buildAuthHeaders('application/json'),
+      'Content-Type': 'application/json',
+    },
+    credentials: 'same-origin',
+    body: JSON.stringify(body),
+  })
+  if (!res.ok) {
+    throw await parseError(res)
+  }
+  return (await res.json()) as T
+}
+
+export async function updateResource<T extends K8sResource = K8sResource>(
+  body: T,
+  kindOverride?: string,
+): Promise<T> {
+  const spec = resolveResourceSpec(body, kindOverride, true)
+  const url = buildResourceUrl(spec)
+  const res = await fetch(url, {
+    method: 'PUT',
+    headers: {
+      ...buildAuthHeaders('application/json'),
+      'Content-Type': 'application/json',
+    },
+    credentials: 'same-origin',
+    body: JSON.stringify(body),
+  })
+  if (!res.ok) {
+    throw await parseError(res)
+  }
+  return (await res.json()) as T
+}
+
+export async function patchResource<T extends K8sResource = K8sResource>(
+  spec: ResourcePathSpec,
+  patch: Record<string, unknown>,
+  contentType: 'application/merge-patch+json' | 'application/strategic-merge-patch+json' = 'application/merge-patch+json',
+): Promise<T> {
+  const url = buildResourceUrl(spec)
+  const res = await fetch(url, {
+    method: 'PATCH',
+    headers: {
+      ...buildAuthHeaders('application/json'),
+      'Content-Type': contentType,
+    },
+    credentials: 'same-origin',
+    body: JSON.stringify(patch),
+  })
+  if (!res.ok) {
+    throw await parseError(res)
+  }
+  return (await res.json()) as T
+}
+
+export async function deleteResource(spec: ResourcePathSpec): Promise<void> {
+  const url = buildResourceUrl(spec)
+  const res = await fetch(url, {
+    method: 'DELETE',
+    headers: buildAuthHeaders('application/json'),
+    credentials: 'same-origin',
+  })
+  if (!res.ok) {
+    throw await parseError(res)
+  }
+}
+
+export async function scaleWorkload(
+  kind: 'Deployment' | 'StatefulSet' | 'ReplicaSet',
+  namespace: string,
+  name: string,
+  replicas: number,
+): Promise<K8sResource> {
+  const resource = kind === 'Deployment' ? 'deployments' : kind === 'StatefulSet' ? 'statefulsets' : 'replicasets'
+  return patchResource(
+    { group: 'apps', version: 'v1', resource, namespaced: true, namespace, name },
+    { spec: { replicas: Math.max(0, Math.floor(replicas)) } },
+  )
+}
+
+export async function restartWorkload(
+  kind: 'Deployment' | 'StatefulSet' | 'DaemonSet',
+  namespace: string,
+  name: string,
+): Promise<K8sResource> {
+  const resource = kind === 'Deployment' ? 'deployments' : kind === 'StatefulSet' ? 'statefulsets' : 'daemonsets'
+  return patchResource(
+    { group: 'apps', version: 'v1', resource, namespaced: true, namespace, name },
+    {
+      spec: {
+        template: {
+          metadata: {
+            annotations: {
+              'kubectl.kubernetes.io/restartedAt': new Date().toISOString(),
+            },
+          },
+        },
+      },
+    },
+  )
+}
+
+export async function setNodeUnschedulable(name: string, unschedulable: boolean): Promise<K8sResource> {
+  return patchResource(
+    { group: '', version: 'v1', resource: 'nodes', namespaced: false, name },
+    { spec: { unschedulable } },
+  )
+}
+
 export async function fetchPodLogs(
   namespace: string,
   podName: string,

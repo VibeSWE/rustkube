@@ -1,19 +1,23 @@
-import type { ComponentChildren, JSX } from 'preact'
+import type { ComponentChildren, JSX, RefObject } from 'preact'
 import { useEffect, useState } from 'preact/hooks'
 import type { WatchConnectionState } from '../lib/api'
+import type { AppHotkeyId } from '../lib/hotkeys'
 import { navigate, routeHref, type Route } from '../lib/router'
 import {
   BrandMark,
+  IconCommand,
   IconConfig,
   IconEvents,
   IconExplore,
   IconKey,
+  IconKeyboard,
   IconMenu,
   IconMonitor,
   IconMoon,
   IconNetwork,
   IconNodes,
   IconOverview,
+  IconPlus,
   IconRbac,
   IconRefresh,
   IconStorage,
@@ -21,6 +25,7 @@ import {
   IconTopology,
   IconWorkloads,
 } from './Icons'
+import { Kbd } from './Kbd'
 
 export type ThemeMode = 'system' | 'light' | 'dark'
 
@@ -28,6 +33,7 @@ interface NavItem {
   id: Route['page']
   path: string
   label: string
+  hotkeyId: AppHotkeyId
   icon: (p: { size?: number }) => JSX.Element
 }
 
@@ -35,25 +41,25 @@ const NAV_SECTIONS: Array<{ title: string; items: NavItem[] }> = [
   {
     title: 'Cluster',
     items: [
-      { id: 'overview', path: '/', label: 'Overview', icon: IconOverview },
-      { id: 'topology', path: '/topology', label: 'Topology', icon: IconTopology },
-      { id: 'nodes', path: '/nodes', label: 'Nodes', icon: IconNodes },
-      { id: 'events', path: '/events', label: 'Events', icon: IconEvents },
+      { id: 'overview', path: '/', label: 'Overview', hotkeyId: 'nav.overview', icon: IconOverview },
+      { id: 'topology', path: '/topology', label: 'Topology', hotkeyId: 'nav.topology', icon: IconTopology },
+      { id: 'nodes', path: '/nodes', label: 'Nodes', hotkeyId: 'nav.nodes', icon: IconNodes },
+      { id: 'events', path: '/events', label: 'Events', hotkeyId: 'nav.events', icon: IconEvents },
     ],
   },
   {
     title: 'Resources',
     items: [
-      { id: 'workloads', path: '/workloads', label: 'Workloads', icon: IconWorkloads },
-      { id: 'networking', path: '/networking', label: 'Networking', icon: IconNetwork },
-      { id: 'storage', path: '/storage', label: 'Storage', icon: IconStorage },
-      { id: 'config', path: '/config', label: 'Config', icon: IconConfig },
-      { id: 'rbac', path: '/rbac', label: 'Access / RBAC', icon: IconRbac },
+      { id: 'workloads', path: '/workloads', label: 'Workloads', hotkeyId: 'nav.workloads', icon: IconWorkloads },
+      { id: 'networking', path: '/networking', label: 'Networking', hotkeyId: 'nav.networking', icon: IconNetwork },
+      { id: 'storage', path: '/storage', label: 'Storage', hotkeyId: 'nav.storage', icon: IconStorage },
+      { id: 'config', path: '/config', label: 'Config', hotkeyId: 'nav.config', icon: IconConfig },
+      { id: 'rbac', path: '/rbac', label: 'Access / RBAC', hotkeyId: 'nav.rbac', icon: IconRbac },
     ],
   },
   {
     title: 'Discovery',
-    items: [{ id: 'explore', path: '/explore', label: 'Explore All', icon: IconExplore }],
+    items: [{ id: 'explore', path: '/explore', label: 'Explore All', hotkeyId: 'nav.explore', icon: IconExplore }],
   },
 ]
 
@@ -72,12 +78,17 @@ export function Shell({
   onNamespaceChange,
   search,
   onSearchChange,
+  searchInputRef,
+  namespaceSelectRef,
   theme,
   onThemeCycle,
   connectionState,
   onRefresh,
   hasToken,
   onOpenAuth,
+  onOpenPalette,
+  onOpenCreate,
+  onOpenShortcuts,
   liveMessage,
   children,
 }: {
@@ -87,12 +98,17 @@ export function Shell({
   onNamespaceChange: (ns: string) => void
   search: string
   onSearchChange: (q: string) => void
+  searchInputRef?: RefObject<HTMLInputElement | null>
+  namespaceSelectRef?: RefObject<HTMLSelectElement | null>
   theme: ThemeMode
   onThemeCycle: () => void
   connectionState: WatchConnectionState
   onRefresh: () => void
   hasToken: boolean
   onOpenAuth: () => void
+  onOpenPalette: () => void
+  onOpenCreate: () => void
+  onOpenShortcuts: () => void
   liveMessage: string
   children: ComponentChildren
 }) {
@@ -135,7 +151,7 @@ export function Shell({
             <BrandMark size={16} />
           </span>
           <span className="brand-title">RustKube</span>
-          <span className="brand-tag">Read-Only</span>
+          <span className="brand-tag">Live Ops</span>
         </div>
 
         <nav className="sidebar-nav">
@@ -160,6 +176,9 @@ export function Shell({
                       >
                         <Icon size={15} />
                         <span>{item.label}</span>
+                        <span className="nav-kbd">
+                          <Kbd id={item.hotkeyId} />
+                        </span>
                       </a>
                     </li>
                   )
@@ -170,8 +189,17 @@ export function Shell({
         </nav>
 
         <div className="sidebar-footer">
-          <span>RustKube Console</span>
-          <span className="mono">v0.1</span>
+          <button
+            type="button"
+            className="sidebar-shortcuts-btn"
+            onClick={onOpenShortcuts}
+            title="View & customize keyboard shortcuts (?)"
+          >
+            <IconKeyboard size={14} />
+            <span>Shortcuts</span>
+            <Kbd id="shortcuts.open" />
+          </button>
+          <span className="mono">v0.2</span>
         </div>
       </aside>
 
@@ -202,6 +230,16 @@ export function Shell({
             >
               <IconRefresh size={14} />
             </button>
+            <button
+              type="button"
+              className="btn btn-sm palette-trigger"
+              onClick={onOpenPalette}
+              title="Open Command Palette"
+            >
+              <IconCommand size={13} />
+              <span>Commands</span>
+              <Kbd id="palette.open" />
+            </button>
           </div>
 
           <div className="topbar-controls">
@@ -210,6 +248,7 @@ export function Shell({
                 <IconExplore size={14} />
               </span>
               <input
+                ref={searchInputRef}
                 type="search"
                 className="input input-search"
                 aria-label="Filter resources"
@@ -217,9 +256,15 @@ export function Shell({
                 value={search}
                 onInput={(e) => onSearchChange((e.target as HTMLInputElement).value)}
               />
+              {!search && (
+                <span className="input-kbd">
+                  <Kbd id="search.focus" />
+                </span>
+              )}
             </div>
 
             <select
+              ref={namespaceSelectRef}
               className="select"
               aria-label="Namespace filter"
               value={namespace}
@@ -235,6 +280,17 @@ export function Shell({
 
             <button
               type="button"
+              className="btn btn-sm btn-primary"
+              onClick={onOpenCreate}
+              title="Create Kubernetes resource (C)"
+            >
+              <IconPlus size={13} />
+              <span>Create</span>
+              <Kbd id="resource.create" className="kbd-on-accent" />
+            </button>
+
+            <button
+              type="button"
               className={`btn btn-sm ${hasToken ? 'btn-active' : ''}`}
               onClick={onOpenAuth}
               title={hasToken ? 'Bearer token configured in sessionStorage' : 'Configure API bearer token'}
@@ -246,8 +302,18 @@ export function Shell({
             <button
               type="button"
               className="btn btn-icon"
+              aria-label="Keyboard shortcuts"
+              title="Keyboard shortcuts (?)"
+              onClick={onOpenShortcuts}
+            >
+              <IconKeyboard size={15} />
+            </button>
+
+            <button
+              type="button"
+              className="btn btn-icon"
               aria-label={themeLabel}
-              title={themeLabel}
+              title={`${themeLabel} (T)`}
               onClick={onThemeCycle}
             >
               <ThemeIcon size={15} />
