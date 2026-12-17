@@ -100,6 +100,10 @@ pub const ERR_REASON_PV_NOT_EXIST: &str =
     "node(s) unavailable due to one or more pvc(s) bound to non-existent pv(s)";
 /// Upstream `nodevolumelimits.ErrReasonMaxVolumeCountExceeded`.
 pub const ERR_REASON_MAX_VOLUME_COUNT: &str = "node(s) exceed max volume count";
+/// Upstream `nodevolumelimits/csi.go`: a CSI driver with
+/// `preventPodSchedulingIfMissing` is not installed on the node. The actual
+/// status message is prefixed with the driver name.
+pub const ERR_REASON_CSI_DRIVER_NOT_INSTALLED: &str = "CSI driver is not installed on the node";
 /// Upstream `volumerestrictions` conflict (`ReadWriteOncePod` PVC already mounted).
 pub const ERR_REASON_VOLUME_CONFLICT: &str =
     "node(s) have volume that is already mounted by another pod";

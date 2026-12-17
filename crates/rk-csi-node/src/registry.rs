@@ -144,6 +144,9 @@ pub enum RegistryEvent {
     Registered(String),
     /// A driver was removed.
     Deregistered(String),
+    /// A registered driver's mutable metadata (its `max_volumes_per_node`)
+    /// was refreshed in place.
+    Updated(String),
 }
 
 #[derive(Debug)]
@@ -291,6 +294,36 @@ impl CsiPluginRegistry {
             self.emit(RegistryEvent::Deregistered(name.to_owned()));
         }
         removed
+    }
+
+    /// Refreshes `driver`'s `NodeGetInfo.max_volumes_per_node` in place,
+    /// bumping the generation and announcing [`RegistryEvent::Updated`] so
+    /// consumers republish `CSINode.spec.drivers[].allocatable.count`.
+    /// Returns `false` when `driver` is not registered.
+    pub fn update_max_volumes_per_node(
+        &self,
+        driver: &str,
+        max_volumes_per_node: Option<i64>,
+    ) -> bool {
+        {
+            let mut map = self
+                .inner
+                .drivers
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            let Some(current) = map.get(driver).cloned() else {
+                return false;
+            };
+            if current.max_volumes_per_node == max_volumes_per_node {
+                return false;
+            }
+            let mut next = (*current).clone();
+            next.max_volumes_per_node = max_volumes_per_node;
+            map.insert(driver.to_owned(), Arc::new(next));
+            self.bump_locked();
+        }
+        self.emit(RegistryEvent::Updated(driver.to_owned()));
+        true
     }
 
     /// Looks up a driver.
@@ -532,6 +565,39 @@ mod tests {
         assert!(reg.deregister("a.csi", Some(Path::new("/r/a.sock"))));
         assert!(!reg.deregister("a.csi", None));
         assert_eq!(reg.len(), 1);
+    }
+
+    #[test]
+    fn update_max_volumes_swaps_entry_bumps_generation_and_emits_updated() {
+        let reg = CsiPluginRegistry::new();
+        let mut events = reg.subscribe();
+        assert!(!reg.update_max_volumes_per_node("missing.csi", Some(8)));
+        reg.register(driver("a.csi", "/r/a.sock"));
+        assert!(events.try_recv().is_ok());
+        let g = reg.generation();
+        assert!(reg.update_max_volumes_per_node("a.csi", Some(8)));
+        assert_eq!(reg.generation(), g + 1);
+        assert_eq!(reg.get("a.csi").unwrap().max_volumes_per_node, Some(8));
+        assert_eq!(
+            reg.csi_node_drivers()[0]
+                .allocatable
+                .as_ref()
+                .and_then(|a| a.count),
+            Some(8)
+        );
+        assert_eq!(
+            events.try_recv().unwrap(),
+            RegistryEvent::Updated("a.csi".into())
+        );
+        // Setting the same value is a no-op.
+        assert!(!reg.update_max_volumes_per_node("a.csi", Some(8)));
+        assert_eq!(reg.generation(), g + 1);
+        // Zero / negative is published as unlimited (`None`).
+        assert!(reg.update_max_volumes_per_node("a.csi", None));
+        assert_eq!(reg.get("a.csi").unwrap().max_volumes_per_node, None);
+        assert!(reg.csi_node_drivers()[0].allocatable.is_none());
+        assert!(reg.deregister("a.csi", None));
+        assert!(!reg.update_max_volumes_per_node("a.csi", Some(1)));
     }
 
     /// F-321 r9 (D4): before the initial scan the registry records every

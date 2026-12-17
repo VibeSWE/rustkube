@@ -296,6 +296,11 @@ pub enum ClaimSource {
     Pending(String),
     /// Bound to a PV type this kubelet cannot publish.
     Unsupported(String),
+    /// The node's volume attachment limit was exceeded while attaching the
+    /// volume (`attachError.errorCode == RESOURCE_EXHAUSTED`): the pod is
+    /// rejected with reason `VolumeAttachmentLimitExceeded` (upstream
+    /// `MutableCSINodeAllocatableCount`).
+    AttachLimitExceeded(String),
     /// Bound to a `hostPath` PV or a filesystem-mode `local` PV (that is not
     /// an adopted `rancher.io/local-path` volume): a host directory bound
     /// into the pod like an inline `hostPath` volume (upstream
@@ -340,6 +345,9 @@ pub trait CsiVolumeHost: Send + Sync + 'static {
     /// [`ErrorKind::Volume`]: the pod's volume directory is kept and the
     /// teardown retried.
     fn unpublish(&self, pod_uid: &str) -> Result<()>;
+    /// Requests an immediate refresh of CSI node allocatable counts (the
+    /// kubelet saw `RESOURCE_EXHAUSTED` on a `VolumeAttachment`).
+    fn request_allocatable_refresh(&self, _driver: Option<&str>) {}
     /// [`Self::publish`], returning each volume's host path with an
     /// `O_PATH` descriptor of its publication root that the host verified
     /// (rc17 audit2 RC16FC-05-J): the kubelet pins that descriptor and
@@ -579,6 +587,9 @@ pub trait VolumeManager: Send + Sync + 'static {
     /// [`crate::Kubelet::teardown_all_pods_for_shutdown`], which still calls
     /// [`Self::list_pods`] and [`Self::release_memory_volumes`].
     fn shutdown(&self) {}
+    /// Requests an immediate refresh of CSI node allocatable counts (the
+    /// kubelet saw `RESOURCE_EXHAUSTED` on a `VolumeAttachment`).
+    fn request_csi_allocatable_refresh(&self, _driver: Option<&str>) {}
     /// Node-owned-runtime shutdown (`Kubelet::teardown_all_pods_for_shutdown`,
     /// after every pod's containers were stopped): detaches every
     /// tmpfs-backed PAYLOAD volume of `pod_uid` — Secret, ConfigMap,
@@ -1716,6 +1727,14 @@ async fn resolve_csi_attachment<C: RkClient>(
             Err(e) => return Err(Error::api("get volumeattachment", e)),
         };
         if !va.0.status.attached {
+            if let Some(msg) = crate::csi_claim::attach_limit_exceeded_message(
+                &va.0.status,
+                driver,
+                &va_name,
+                &csi.pv_name,
+            ) {
+                return Ok(ClaimSource::AttachLimitExceeded(msg));
+            }
             let detail =
                 va.0.status
                     .attach_error
@@ -4071,79 +4090,7 @@ fn plan_projected(
         .map_err(|e| vol_err(name, &e))
 }
 
-/// Names of pod CSI volumes (`pod.spec.volumes[].name`) that must be held in
-/// the CSI volume manager because their resolution failed or is pending
-/// (PR52-A2-04-R4-01, PR52-A2-04-R4-02).
-#[must_use]
-pub fn held_csi_volume_names(pod: &v1::Pod, sources: &VolumeSources) -> BTreeSet<String> {
-    let mut held = BTreeSet::new();
-    for vol in &pod.spec.volumes {
-        if !volume_used(pod, &vol.name) {
-            continue;
-        }
-        if let Some((claim, _)) = volume_claim(pod, vol) {
-            match sources.claims.get(&claim) {
-                Some(ClaimSource::Csi(v)) if v.refresh_held => {
-                    held.insert(vol.name.clone());
-                }
-                Some(ClaimSource::Pending(_) | ClaimSource::Unsupported(_)) | None => {
-                    held.insert(vol.name.clone());
-                }
-                Some(
-                    ClaimSource::Csi(_) | ClaimSource::HostPath { .. } | ClaimSource::Local { .. },
-                ) => {}
-            }
-        } else if vol.volume_source.csi.is_some() {
-            match sources.inline_csi.get(&vol.name) {
-                Some(InlineCsiSource::Ready(v)) if v.refresh_held => {
-                    held.insert(vol.name.clone());
-                }
-                Some(InlineCsiSource::Pending(_)) | None => {
-                    held.insert(vol.name.clone());
-                }
-                Some(InlineCsiSource::Ready(_)) => {}
-            }
-        }
-    }
-    held
-}
-
-/// Claims and inline CSI volumes of `pod` that must wait (resolution pending
-/// or unsupported), as `(volume name, why)`: [`plan_volumes`] refuses the pod
-/// while any is left.
-#[must_use]
-pub fn waiting_claims(pod: &v1::Pod, sources: &VolumeSources) -> Vec<(String, String)> {
-    pod.spec
-        .volumes
-        .iter()
-        .filter(|vol| volume_used(pod, &vol.name))
-        .filter_map(|vol| {
-            if let Some((claim, _)) = volume_claim(pod, vol) {
-                return match sources.claims.get(&claim) {
-                    Some(ClaimSource::Pending(why) | ClaimSource::Unsupported(why)) => {
-                        Some((vol.name.clone(), why.clone()))
-                    }
-                    None => Some((
-                        vol.name.clone(),
-                        format!("persistentvolumeclaim {claim} not resolved yet"),
-                    )),
-                    Some(_) => None,
-                };
-            }
-            if vol.volume_source.csi.is_some() {
-                return match sources.inline_csi.get(&vol.name) {
-                    Some(InlineCsiSource::Pending(why)) => Some((vol.name.clone(), why.clone())),
-                    None => Some((
-                        vol.name.clone(),
-                        format!("inline CSI volume {} not resolved yet", vol.name),
-                    )),
-                    Some(InlineCsiSource::Ready(_)) => None,
-                };
-            }
-            None
-        })
-        .collect()
-}
+pub use crate::csi_claim::{held_csi_volume_names, waiting_claims};
 
 /// The independent projections of `pod` alone (`configMap`, `secret`,
 /// `downwardAPI`, `projected`: service-account tokens and the rest), for a
@@ -4341,7 +4288,7 @@ pub fn plan_volumes(
                         format!("volume {name:?}: {why}"),
                     ));
                 }
-                Some(ClaimSource::Pending(why)) => {
+                Some(ClaimSource::Pending(why) | ClaimSource::AttachLimitExceeded(why)) => {
                     return Err(err(ErrorKind::Volume, format!("volume {name:?}: {why}")));
                 }
                 None => {
@@ -6305,6 +6252,12 @@ impl VolumeManager for HostVolumeManager {
         trusted_memory_empty_dirs: &BTreeSet<String>,
     ) -> Result<usize> {
         self.release_memory_counted(pod_uid, trusted_memory_empty_dirs)
+    }
+
+    fn request_csi_allocatable_refresh(&self, driver: Option<&str>) {
+        if let Some(CsiHost(host)) = &self.csi {
+            host.request_allocatable_refresh(driver);
+        }
     }
 
     fn teardown(&self, pod_uid: &str) -> Result<()> {

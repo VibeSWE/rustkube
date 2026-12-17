@@ -315,6 +315,9 @@ struct DriverInner {
     config: MockCsiConfig,
     state: Mutex<DriverState>,
     hook: Mutex<Option<MountHook>>,
+    /// Live `NodeGetInfo.max_volumes_per_node`, initialized from
+    /// `config.max_volumes_per_node` and adjustable by tests.
+    max_volumes_per_node: std::sync::atomic::AtomicI64,
 }
 
 /// Mock CSI v1 driver. Cheap to clone (shared state).
@@ -353,11 +356,21 @@ impl MockCsiDriver {
     pub fn new(config: MockCsiConfig) -> Self {
         Self {
             inner: Arc::new(DriverInner {
+                max_volumes_per_node: std::sync::atomic::AtomicI64::new(
+                    config.max_volumes_per_node,
+                ),
                 config,
                 state: Mutex::new(DriverState::default()),
                 hook: Mutex::new(None),
             }),
         }
+    }
+
+    /// Changes the `NodeGetInfo.max_volumes_per_node` this mock reports.
+    pub fn set_max_volumes_per_node(&self, max_volumes_per_node: i64) {
+        self.inner
+            .max_volumes_per_node
+            .store(max_volumes_per_node, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, DriverState> {
@@ -806,7 +819,10 @@ impl MockCsiDriver {
                 self.identity_op(method).await?;
                 Ok(NodeGetInfoResponse {
                     node_id: cfg.node_id.clone(),
-                    max_volumes_per_node: cfg.max_volumes_per_node,
+                    max_volumes_per_node: self
+                        .inner
+                        .max_volumes_per_node
+                        .load(std::sync::atomic::Ordering::SeqCst),
                     accessible_topology: (!cfg.topology.is_empty()).then(|| Topology {
                         segments: cfg.topology.clone(),
                     }),
