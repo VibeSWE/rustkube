@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# RustKube development and local benchmarks. Use ./dev setup on a fresh host.
+# RustKube development and PR CI builder. Use ./dev setup on a fresh host.
 #
-#   ./dev [cargo-command ...]   Forge v0.2.2 for local builds, checks and tests
+#   ./dev [cargo-command ...]   Forge v0.2.2 for dev, clippy, xtask, checks and tests
 #   ./dev --print-dev-tool      show the builder selected for development tests
 #   ./dev release [z|mixed]     Forge native PGO multicall binary for local/VM benchmarks
 #   ./dev setup [--msrv] [--offline]
 #                               prepare Rust, Clippy, rustfmt and Forge on a host or VM
 #
-# RUSTKUBE_DEV_TOOL=cargo selects Cargo/LLVM. If Forge cannot run, ./dev stops.
+# Forge is the default everywhere (local, sandboxes, PR CI). Cargo/LLVM is a last resort
+# reserved for CI/CD release artifact pipelines (RUSTKUBE_RELEASE_PIPELINE=1 or
+# RUSTKUBE_DEV_TOOL=cargo) and explicit --release/--profile builds. If Forge cannot run, ./dev stops.
 set -euo pipefail
 root=$(cd "$(dirname "$0")" && pwd)
 cd "$root"
@@ -43,7 +45,7 @@ case "$tool" in
     cargo|forge) ;;
     *) die "RUSTKUBE_DEV_TOOL must be forge or cargo" ;;
 esac
-if [[ ${CI:-false} != false && ${CI:-} != 0 ]]; then
+if [[ ${RUSTKUBE_RELEASE_PIPELINE:-0} != 0 && ${RUSTKUBE_RELEASE_PIPELINE:-false} != false ]]; then
     tool=cargo
 fi
 if [[ $1 == --print-dev-tool ]]; then
@@ -63,7 +65,7 @@ if [[ $1 == setup ]]; then
         esac
     done
     if [[ $tool == cargo ]]; then
-        note "Cargo/LLVM is selected (RUSTKUBE_DEV_TOOL=cargo or CI): nothing to set up"
+        note "Cargo/LLVM is selected (RUSTKUBE_DEV_TOOL=cargo or RUSTKUBE_RELEASE_PIPELINE=1): nothing to set up"
         exit 0
     fi
     setup=1

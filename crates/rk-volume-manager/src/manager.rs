@@ -86,6 +86,7 @@ use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
 use crate::backend::{CsiOperation, VolumeBackend};
+use crate::csi_block;
 use crate::error::{Error, ErrorKind, Result};
 use crate::fsops::{self, MemoryBacking, MemoryPolicy};
 use crate::journal::{DurableDirs, JournalState, VolData};
@@ -935,7 +936,8 @@ fn stage_op(
             d.pods
                 .iter()
                 .filter(|(p, dm)| !st.is_target_held(p, &dm.spec_name))
-                .find_map(|(_, m)| m.fs_group)
+                .filter_map(|(_, m)| m.fs_group)
+                .min()
         } else {
             None
         },
@@ -1166,6 +1168,7 @@ fn begin_stage(
     let v = st
         .asw
         .entry(key, VolumePlugin::Csi, Some(csi_identity(spec)));
+    v.block = spec.block;
     // A stage verify keeps the stage `Staged`: siblings keep publishing through it.
     if !verify {
         v.global = GlobalMountState::Staging;
@@ -1236,6 +1239,7 @@ fn begin(st: &mut State, key: &UniqueVolumeName, op: &Op) -> BeginGuard {
             let v = st
                 .asw
                 .entry(key, spec.plugin(), spec.as_csi().map(csi_identity));
+            v.block = spec.as_csi().is_some_and(|c| c.block);
             guard = capture_publish_guard(epoch, spec, v.pods.get(pod));
             let m = v.pods.entry(pod.clone()).or_insert_with(|| ActualPodMount {
                 journal_pv: spec.as_csi().map(|c| c.pv_name.clone().unwrap_or_default()),
@@ -1790,6 +1794,7 @@ impl<B: VolumeBackend> Shared<B> {
             pv_uid: spec.pv_uid.clone().unwrap_or_default(),
             volume_lifecycle_mode: "Persistent".to_owned(),
             state: JournalState::Pending,
+            block: spec.block,
             ..VolData::default()
         }
     }
@@ -2519,7 +2524,7 @@ fn hold_op<B: VolumeBackend>(
 /// `STAGE_UNSTAGE_VOLUME`) is not observed; never inferred from an absent
 /// mount.
 async fn observe_stage<B: VolumeBackend>(shared: &Arc<Shared<B>>, key: &UniqueVolumeName) -> Seen {
-    let (staging, root) = {
+    let (staging, root, block) = {
         let st = shared.lock();
         let Some(v) = st.asw.volume(key) else {
             return Seen::NotApplicable;
@@ -2542,18 +2547,29 @@ async fn observe_stage<B: VolumeBackend>(shared: &Arc<Shared<B>>, key: &UniqueVo
                 .paths
                 .csi_staging_path(&csi.driver, &csi.volume_handle),
             v.stage_root.clone(),
+            v.block,
         )
     };
     let s = Arc::clone(shared);
     let seen = blocking(move || {
-        let mounted = s.mounts.snapshot().map(|t| t.is_mount_point(&staging));
+        let mounted = s.mounts.snapshot().map(|t| {
+            if block {
+                observe::is_block_path(&staging)
+            } else {
+                t.is_mount_point(&staging)
+            }
+        });
         let now_mounted = matches!(mounted, Ok(true));
         let seen = observe::observe(&staging, root.as_ref(), mounted);
         // rc17 audit2 r10 (E), RC16FC-05-R9-11: a loss with a mount still
         // there is a conflicting root, not a missing one: its generation is
         // kept as rejected evidence for every later re-stage.
         let rejected = (matches!(seen, Observed::Lost(_)) && now_mounted)
-            .then(|| observe::capture(&staging).ok().map(|r| r.generation()))
+            .then(|| {
+                csi_block::capture_stage(&staging, block)
+                    .ok()
+                    .map(|r| r.generation())
+            })
             .flatten();
         Ok((seen, rejected))
     })
@@ -2702,13 +2718,14 @@ fn adopt_unrecorded<B>(shared: &Shared<B>, st: &mut State, key: &UniqueVolumeNam
     let staging = shared
         .paths
         .csi_staging_path(&csi.driver, &csi.volume_handle);
-    let Ok(root) = observe::capture(&staging) else {
+    let Ok(root) = csi_block::capture_stage(&staging, csi.block) else {
         return;
     };
     let identity = csi_identity(csi);
     let pv_name = csi.pv_name.clone().unwrap_or_default();
     let pv_uid = csi.pv_uid.clone().unwrap_or_default();
     let v = st.asw.entry(key, VolumePlugin::Csi, Some(identity));
+    v.block = csi.block;
     v.global = GlobalMountState::Staged;
     v.stage_required = Some(true);
     v.reconstructed = true;
@@ -3198,6 +3215,7 @@ fn proven_record<B>(
     pv_uid: &str,
     root: Option<&Root>,
     state: JournalState,
+    block: bool,
 ) -> VolData {
     VolData {
         driver_name: csi.driver.clone(),
@@ -3210,6 +3228,7 @@ fn proven_record<B>(
         stage_mounted: true,
         stage_mount_required: true,
         stage_generation: root.map(Root::generation),
+        block,
         ..VolData::default()
     }
 }
@@ -3504,7 +3523,8 @@ fn stage_dispatch_still_current(
         d.pods
             .iter()
             .filter(|(p, dm)| !st.is_target_held(p, &dm.spec_name))
-            .find_map(|(_, m)| m.fs_group)
+            .filter_map(|(_, m)| m.fs_group)
+            .min()
     } else {
         None
     };
@@ -3579,6 +3599,7 @@ fn cancelled_stage(intent: CancelledIntent, guard: &BeginGuard) -> Outcome {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn stage<B: VolumeBackend>(
     shared: &Arc<Shared<B>>,
     key: &UniqueVolumeName,
@@ -3663,13 +3684,22 @@ async fn stage<B: VolumeBackend>(
         spec.pv_uid.as_deref().unwrap_or(""),
     );
     let s = Arc::clone(shared);
+    let block = spec.block;
     let (mounted, root, uid_durable) = blocking(move || {
-        let mounted = s.snapshot_mounts()?.is_mount_point(&staging);
-        let root = if mounted {
-            Some(capture_stage(&s, &dir, &staging, &want)?)
+        let root = if block {
+            match csi_block::entry_exists(&staging) {
+                Ok(true) => Some(capture_stage(&s, &dir, &staging, &want, true)?),
+                Ok(false) => None,
+                Err(e) => {
+                    return Err(record_held(&dir, &format!("cannot stat stage path: {e}")));
+                }
+            }
+        } else if s.snapshot_mounts()?.is_mount_point(&staging) {
+            Some(capture_stage(&s, &dir, &staging, &want, false)?)
         } else {
             None
         };
+        let mounted = root.is_some();
         // ... nor adopted because `NodeStageVolume` returned OK over it.
         if rejected.is_some_and(|g| root.as_ref().is_some_and(|r| r.generation() == g)) {
             return Err(rejected_root_held(&staging, true));
@@ -3717,12 +3747,13 @@ fn capture_stage<B: VolumeBackend>(
     dir: &Path,
     staging: &Path,
     want: &VolData,
+    block: bool,
 ) -> Result<Root> {
     let key = UniqueVolumeName::csi(&want.driver_name, &want.volume_handle);
     if let Some(v) = s.lock().asw.volume_mut(&key) {
         v.mount_proven = true;
     }
-    match observe::capture(staging) {
+    match csi_block::capture_stage(staging, block) {
         Ok(root) => Ok(root),
         Err(e) => {
             if let Some(mut j) = VolData::load(dir)? {
@@ -3908,23 +3939,36 @@ fn check_stage_root<B: VolumeBackend>(
     teardown: bool,
 ) -> Result<()> {
     let key = UniqueVolumeName::csi(driver, handle);
-    let (trusted, conflict) = shared.lock().asw.volume(&key).map_or((None, false), |v| {
-        (
-            v.stage_root.as_ref().map(Root::generation),
-            v.foreign_root.is_some() || (teardown && v.mount_proven && v.stage_root.is_none()),
-        )
-    });
+    let (trusted, conflict, live_block) =
+        shared
+            .lock()
+            .asw
+            .volume(&key)
+            .map_or((None, false, false), |v| {
+                (
+                    v.stage_root.as_ref().map(Root::generation),
+                    v.foreign_root.is_some()
+                        || (teardown && v.mount_proven && v.stage_root.is_none()),
+                    v.block,
+                )
+            });
     let record = VolData::load(dir)?;
+    let block = live_block || record.as_ref().is_some_and(|j| j.block);
     let stamp = record.as_ref().and_then(|j| j.stage_generation);
     let mountless = record.is_some_and(|j| j.completed_once() && !j.mount_required());
     if !conflict && trusted.is_none() && stamp.is_none() && !mountless {
         return Ok(());
     }
     let at = shared.paths.csi_staging_path(driver, handle);
-    if !shared.snapshot_mounts()?.is_mount_point(&at) {
+    let present = if block {
+        observe::is_block_path(&at)
+    } else {
+        shared.snapshot_mounts()?.is_mount_point(&at)
+    };
+    if !present {
         return Ok(());
     }
-    let root = observe::capture(&at).map_err(|cause| {
+    let root = csi_block::capture_stage(&at, block).map_err(|cause| {
         record_held(dir, &format!("cannot verify mounted stage root ({cause})"))
     })?;
     let current = root.generation();
@@ -5083,7 +5127,10 @@ async fn settle_record<B: VolumeBackend>(
                     }
                     p
                 }
-                None => proven_record(shared, csi, pv, pv_uid, root.as_ref(), state),
+                None => {
+                    let block = shared.lock().asw.volume(key).is_some_and(|v| v.block);
+                    proven_record(shared, csi, pv, pv_uid, root.as_ref(), state, block)
+                }
             };
             let s = Arc::clone(shared);
             blocking(move || {
@@ -5300,6 +5347,7 @@ fn pending_journal(
         stage_mounted: false,
         stage_mount_required: false,
         stage_generation: None,
+        block: spec.block,
     }
 }
 
@@ -5384,10 +5432,13 @@ async fn prepare_publish_journal<B: VolumeBackend>(
         at.dir_name.to_owned(),
         at.target.to_path_buf(),
     );
+    let block = at.spec.block;
     let prepared = blocking(move || {
         // r9 R9-6: a target already showing a publication without a
         // journal is never a first-ever completion.
-        let live = s.snapshot_mounts()?.is_mount_point(&target) || fsops::is_symlink(&target);
+        let live = s.snapshot_mounts()?.is_mount_point(&target)
+            || fsops::is_symlink(&target)
+            || (block && csi_block::node_present(&target));
         fsops::prepare_publish(&s.root, &s.paths, &s.durable, &owner, &name, fresh, live)
     })
     .await;
@@ -5727,12 +5778,17 @@ async fn capture_publication<B: VolumeBackend>(
 ) -> Result<(Root, OwnedFd)> {
     let s = Arc::clone(shared);
     let t = target.to_path_buf();
-    let (driver, volume) = (spec.driver.clone(), spec.volume_handle.clone());
+    let (driver, volume, block) = (spec.driver.clone(), spec.volume_handle.clone(), spec.block);
     blocking(move || {
-        let mount_id = s.snapshot_mounts()?.mount_id_at(&t);
-        let link = s.backend.publication_link(&driver, &volume, &t);
-        let allow_dir = s.backend.allows_directory_publication(&driver);
-        observe::capture_publication(&t, mount_id, link.as_deref(), allow_dir).map_err(|why| {
+        let captured = if block {
+            csi_block::capture_publication(&t)
+        } else {
+            let mount_id = s.snapshot_mounts()?.mount_id_at(&t);
+            let link = s.backend.publication_link(&driver, &volume, &t);
+            let allow_dir = s.backend.allows_directory_publication(&driver);
+            observe::capture_publication(&t, mount_id, link.as_deref(), allow_dir)
+        };
+        captured.map_err(|why| {
             Error::new(
                 ErrorKind::NotPublished,
                 format!("{} after NodePublishVolume: {why}", t.display()),
@@ -6336,10 +6392,13 @@ async fn unpublish_csi<B: VolumeBackend>(
         settle_record(shared, &key, csi, pv, pv_uid, false).await?;
     }
     let s = Arc::clone(shared);
-    let (pod, name) = (pod.clone(), dir_name.to_owned());
+    let (pod, name, target) = (pod.clone(), dir_name.to_owned(), target.clone());
     blocking(move || {
         let mounts = s.snapshot_mounts()?;
         fsops::check_unpublish(&dir, &want, orphan, None)?;
+        if VolData::load(&dir)?.is_some_and(|j| j.block) {
+            csi_block::remove_published_target(&target, &mounts)?;
+        }
         fsops::cleanup_pod_volume(&s.root, &s.paths, &mounts, &pod, VolumePlugin::Csi, &name)
     })
     .await
@@ -8193,6 +8252,46 @@ impl<B: VolumeBackend> VolumeManager<B> {
 impl<B: VolumeBackend> Drop for VolumeManager<B> {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod mount_group_tests {
+    use super::*;
+
+    #[test]
+    fn stage_op_mount_group_is_deterministic_for_shared_consumers() {
+        let c = CsiVolumeSpec {
+            driver: "d".into(),
+            volume_handle: "h".into(),
+            pv_name: Some("pv".into()),
+            ..CsiVolumeSpec::default()
+        };
+        let dm = |gid: u32| DesiredMount {
+            spec_name: "data".into(),
+            dir_name: "pv".into(),
+            spec: Arc::new(VolumeSpec::Csi(Box::new(c.clone()))),
+            payload_digest: None,
+            fs_group: Some(gid),
+            fs_group_change_policy: crate::types::FsGroupChangePolicy::Always,
+            pod_name: String::new(),
+            pod_namespace: String::new(),
+            runtime_use: RuntimeUse::Unknown,
+        };
+        for (a_gid, b_gid, want) in [(1001, 1002, 1001), (1002, 1001, 1001), (7, 7, 7)] {
+            let d = DesiredVolume {
+                spec: Arc::new(VolumeSpec::Csi(Box::new(c.clone()))),
+                pods: BTreeMap::from([
+                    (PodUid::new("a").unwrap(), dm(a_gid)),
+                    (PodUid::new("b").unwrap(), dm(b_gid)),
+                ]),
+            };
+            let Op::Stage { mount_group, .. } = stage_op(&State::default(), &d, &c, true, false)
+            else {
+                panic!("expected a stage op");
+            };
+            assert_eq!(mount_group, Some(want));
+        }
     }
 }
 

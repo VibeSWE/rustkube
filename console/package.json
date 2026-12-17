@@ -4,12 +4,13 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "typecheck": "tsc --noEmit -p .",
-    "build": "vite build && node scripts/inline-dist.mjs",
-    "preview": "vite preview"
+    "dev": "bunx --bun vite",
+    "typecheck": "bunx tsc --noEmit -p .",
+    "build": "bunx --bun vite build && bun scripts/inline-dist.mjs",
+    "preview": "bunx --bun vite preview"
   },
   "dependencies": {
+    "@tanstack/preact-hotkeys": "^1.0.0",
     "@tanstack/query-core": "5.108.7",
     "preact": "11.3.0"
   },

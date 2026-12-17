@@ -122,6 +122,15 @@ pub trait NodeExtension {
     fn score(&mut self, _node: NodeId, _name: &str) -> i64 {
         0
     }
+
+    /// Takes the dynamic failure detail of the most recent failed Filter
+    /// verdict on `node` (e.g. `<driver> CSI driver is not installed on the
+    /// node`). Called only after a rejecting verdict, so a feasible node's
+    /// hot path never invokes it and stays allocation-free.
+    #[inline]
+    fn take_failure_detail(&mut self, _node: NodeId, _name: &str) -> Option<String> {
+        None
+    }
 }
 
 /// The empty extension (plain kernel cycle).

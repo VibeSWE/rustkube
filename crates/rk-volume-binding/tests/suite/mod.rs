@@ -19,7 +19,7 @@ use rk_api_storage::{
 use rk_volume_binding::{
     ANN_BIND_COMPLETED, ANN_BOUND_BY_CONTROLLER, ANN_SELECTED_NODE, AssumeCache, AssumeOwner,
     BindingCheck, ConflictReasons, MatchNode, NodeView, PodVolumes, PreFilterError, VolumeBinder,
-    annotation, attach_required, bind_claim_to_volume, bind_volume_to_claim,
+    VolumeLimitViolation, annotation, attach_required, bind_claim_to_volume, bind_volume_to_claim,
     check_provisioned_claim, check_static_binding, csi_unique_volume_name,
     find_best_match_for_claim, find_matching_volume, is_claim_fully_bound, node_selector_matches,
     pv_node_affinity_matches, topology_terms_match, volume_attachment_name,
@@ -926,6 +926,10 @@ fn csi_limits_count_attachments_reservations_and_static_pv_driver() {
         !b.volume_limits_ok(&p, n, &vols),
         "the static no-provisioner claim is charged to the PV's CSI driver"
     );
+    assert_eq!(
+        b.volume_limits_check(&p, n, &vols),
+        Err(VolumeLimitViolation::MaxVolumeCount)
+    );
     // Deleting the attachment frees the slot.
     b.set_attachment("csi-old", None);
     assert!(b.volume_limits_ok(&p, n, &vols));
@@ -1439,11 +1443,17 @@ fn prevent_pod_scheduling_if_missing_controls_bound_and_dynamic_csi_claims() {
         "bound CSI claim allowed when preventPodSchedulingIfMissing=false and driver missing"
     );
 
-    // No CSINode + preventPodSchedulingIfMissing=true -> rejected.
+    // No CSINode + preventPodSchedulingIfMissing=true -> rejected with the
+    // driver-specific violation (upstream `<driver> CSI driver is not
+    // installed on the node`).
     b.set_csi_driver(drv, Some(Arc::new(csi_driver_obj(drv, Some(true)))));
     assert!(
         !b.volume_limits_ok(&p_bound, n, &PodVolumes::default()),
         "bound CSI claim rejected when preventPodSchedulingIfMissing=true and CSINode absent"
+    );
+    assert_eq!(
+        b.volume_limits_check(&p_bound, n, &PodVolumes::default()),
+        Err(VolumeLimitViolation::DriverNotInstalled(drv.to_owned()))
     );
 
     // CSINode exists for another driver only -> still rejected when true.
@@ -1489,6 +1499,10 @@ fn prevent_pod_scheduling_if_missing_controls_bound_and_dynamic_csi_claims() {
         "dynamic WFFC rejected when preventPodSchedulingIfMissing=true and driver missing"
     );
     assert!(!b_dyn.volume_limits_ok(&p_dyn, n, &vols));
+    assert_eq!(
+        b_dyn.volume_limits_check(&p_dyn, n, &vols),
+        Err(VolumeLimitViolation::DriverNotInstalled(drv.to_owned()))
+    );
 
     // Driver registered on CSINode -> dynamic WFFC admitted.
     b_dyn.set_csi_node("n1", Some(Arc::new(csi_node("n1", drv, 2))));

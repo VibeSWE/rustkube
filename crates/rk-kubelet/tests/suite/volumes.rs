@@ -852,7 +852,7 @@ fn sub_paths_resolve_beneath_the_pinned_volume_root_only() {
 fn local_and_host_path_pvs_are_bound_as_host_paths_honouring_claim_read_only() {
     use rk_kubelet::ErrorKind;
     use rk_kubelet::volumes::{
-        ClaimSource, VolumeKind, VolumeSources, claim_source, container_mounts,
+        ClaimSource, LocalVolume, VolumeKind, VolumeSources, claim_source, container_mounts,
     };
 
     let root = scratch("local-pv");
@@ -871,17 +871,24 @@ fn local_and_host_path_pvs_are_bound_as_host_paths_honouring_claim_read_only() {
     let src = claim_source("local-pv", &pv);
     assert_eq!(
         src,
-        ClaimSource::HostPath {
+        ClaimSource::Local {
+            pv_name: "local-pv".to_owned(),
             path: disk_s.clone(),
-            type_: "Directory".to_owned(),
+            fs_type: String::new(),
+            block: false,
         }
     );
     let mut block = pv;
     block.spec.volume_mode = Some("Block".to_owned());
-    assert!(matches!(
+    assert_eq!(
         claim_source("local-pv", &block),
-        ClaimSource::Unsupported(_)
-    ));
+        ClaimSource::Local {
+            pv_name: "local-pv".to_owned(),
+            path: disk_s.clone(),
+            fs_type: String::new(),
+            block: true,
+        }
+    );
     let mut nfs = v1::PersistentVolume::default();
     nfs.spec.persistent_volume_source.nfs = Some(Box::new(v1::NFSVolumeSource {
         server: "10.0.0.1".to_owned(),
@@ -911,96 +918,109 @@ fn local_and_host_path_pvs_are_bound_as_host_paths_honouring_claim_read_only() {
     sources.claims.insert("ro-pvc".to_owned(), src.clone());
     sources.claims.insert("rw-pvc".to_owned(), src);
     let plans = plan_volumes(&p, &sources, &PodRuntimeFacts::default()).expect("plans");
+    let local = |ro: bool| {
+        VolumeKind::Local(Box::new(LocalVolume {
+            pv_name: "local-pv".to_owned(),
+            path: disk_s.clone(),
+            fs_type: String::new(),
+            block: false,
+            read_only: ro,
+            fs_group: None,
+            fs_group_change_policy: String::new(),
+        }))
+    };
     let kinds: Vec<_> = plans
         .iter()
-        .map(|pl| (pl.name.as_str(), &pl.kind))
+        .map(|pl| (pl.name.as_str(), pl.kind.clone()))
         .collect();
-    assert_eq!(
-        kinds,
-        [
-            (
-                "ro",
-                &VolumeKind::HostPath {
-                    path: disk_s.clone(),
-                    type_: "Directory".to_owned(),
-                    read_only: true,
-                }
-            ),
-            (
-                "rw",
-                &VolumeKind::HostPath {
-                    path: disk_s,
-                    type_: "Directory".to_owned(),
-                    read_only: false,
-                }
-            ),
-        ]
-    );
+    assert_eq!(kinds, vec![("ro", local(true)), ("rw", local(false))]);
 
     let mgr = HostVolumeManager::new(&root.join("kubelet"), false);
-    let vols = mgr.setup("uid-local-pv", &plans).expect("setup");
-    assert!(vols.host_paths.contains("ro") && vols.host_paths.contains("rw"));
-    assert!(vols.read_only.contains("ro") && !vols.read_only.contains("rw"));
-    // Every volumeMount of the read-only claim is read-only — a second plain
-    // mount, a `subPath` and a `subPathExpr` one, none of which sets
-    // `readOnly` itself — and no mount of the read-write claim is.
-    let mut c = container("app");
-    let vm = |name: &str, path: &str, sub: &str, expr: &str| v1::VolumeMount {
-        name: name.to_owned(),
-        mount_path: path.to_owned(),
-        sub_path: sub.to_owned(),
-        sub_path_expr: expr.to_owned(),
-        ..v1::VolumeMount::default()
-    };
-    c.volume_mounts = vec![
-        vm("ro", "/ro", "", ""),
-        vm("ro", "/ro-again", "", ""),
-        vm("ro", "/ro-sub", "data", ""),
-        vm("ro", "/ro-expr", "", "data"),
-        vm("rw", "/rw", "", ""),
-        vm("rw", "/rw-sub", "data", ""),
-    ];
-    let mounts = container_mounts(
-        &c,
-        &vols,
-        &std::collections::BTreeSet::new(),
-        false,
-        true,
-        &str::to_owned,
-    )
-    .expect("mounts");
-    assert_eq!(mounts.len(), 6, "one mount per volumeMount");
-    let by_path = |p: &str| {
-        mounts
-            .iter()
-            .find(|m| m.container_path == p)
-            .expect("mount")
-    };
-    for p in ["/ro", "/ro-again", "/ro-sub", "/ro-expr"] {
-        let ro = by_path(p);
-        assert!(
-            ro.read_only,
-            "{p}: the claim's readOnly makes this mount read-only"
+    let can_mount = std::fs::File::open(&disk)
+        .ok()
+        .is_some_and(|f| rk_mount::clone_tree(&f, false).is_ok());
+    if can_mount {
+        let vols = mgr.setup("uid-local-pv", &plans).expect("setup");
+        assert!(!vols.host_paths.contains("ro") && !vols.host_paths.contains("rw"));
+        assert!(vols.kubelet_managed.contains("ro") && vols.kubelet_managed.contains("rw"));
+        assert!(vols.managed.contains("ro") && vols.managed.contains("rw"));
+        assert!(vols.read_only.contains("ro") && !vols.read_only.contains("rw"));
+        let mut c = container("app");
+        let vm = |name: &str, path: &str, sub: &str, expr: &str| v1::VolumeMount {
+            name: name.to_owned(),
+            mount_path: path.to_owned(),
+            sub_path: sub.to_owned(),
+            sub_path_expr: expr.to_owned(),
+            ..v1::VolumeMount::default()
+        };
+        c.volume_mounts = vec![
+            vm("ro", "/ro", "", ""),
+            vm("ro", "/ro-again", "", ""),
+            vm("ro", "/ro-sub", "data", ""),
+            vm("ro", "/ro-expr", "", "data"),
+            vm("rw", "/rw", "", ""),
+            vm("rw", "/rw-sub", "data", ""),
+        ];
+        let mounts = container_mounts(
+            &c,
+            &vols,
+            &std::collections::BTreeSet::new(),
+            false,
+            true,
+            &str::to_owned,
+        )
+        .expect("mounts");
+        assert_eq!(mounts.len(), 6, "one mount per volumeMount");
+        let by_path = |p: &str| {
+            mounts
+                .iter()
+                .find(|m| m.container_path == p)
+                .expect("mount")
+        };
+        for p in ["/ro", "/ro-again", "/ro-sub", "/ro-expr"] {
+            let ro = by_path(p);
+            assert!(
+                ro.read_only,
+                "{p}: claim readOnly makes the mount read-only"
+            );
+            assert!(
+                !ro.atomic_writer && !ro.is_host_path && ro.kubelet_managed,
+                "{p}"
+            );
+            assert_eq!(
+                ro.host_path, vols.paths["ro"],
+                "{p}: binds the staging path"
+            );
+            assert_ne!(ro.host_path, disk, "{p}: never the host source");
+        }
+        assert_eq!(by_path("/ro-sub").sub_path, "data");
+        assert_eq!(by_path("/ro-expr").sub_path, "data");
+        for p in ["/rw", "/rw-sub"] {
+            let rw = by_path(p);
+            assert!(
+                !rw.read_only && !rw.atomic_writer && !rw.is_host_path && rw.kubelet_managed,
+                "{p}"
+            );
+        }
+        assert_eq!(
+            std::fs::read(vols.paths["rw"].join("data")).unwrap(),
+            b"local"
         );
-        assert!(!ro.atomic_writer && ro.is_host_path, "{p}");
-        assert_eq!(ro.host_path, disk, "{p}");
-    }
-    assert_eq!(by_path("/ro-sub").sub_path, "data");
-    assert_eq!(by_path("/ro-expr").sub_path, "data");
-    for p in ["/rw", "/rw-sub"] {
-        let rw = by_path(p);
-        assert!(!rw.read_only && !rw.atomic_writer && rw.is_host_path, "{p}");
     }
 
-    // The `local` path must exist: a missing one fails setup (never created).
+    // A `local` PV path must exist: a missing one fails setup (never created).
     let gone = root.join("gone");
     let missing = vec![rk_kubelet::volumes::VolumePlan {
         name: "gone".to_owned(),
-        kind: VolumeKind::HostPath {
+        kind: VolumeKind::Local(Box::new(LocalVolume {
+            pv_name: "local-gone".to_owned(),
             path: gone.to_str().expect("utf-8").to_owned(),
-            type_: "Directory".to_owned(),
+            fs_type: String::new(),
+            block: false,
             read_only: false,
-        },
+            fs_group: None,
+            fs_group_change_policy: String::new(),
+        })),
     }];
     let e = mgr
         .setup("uid-local-pv-2", &missing)
@@ -2387,6 +2407,227 @@ async fn csi_claim_waits_for_volume_attachment_and_forwards_attachment_metadata(
     ));
 }
 
+/// `MutableCSINodeAllocatableCount`: a `VolumeAttachment` rejected with
+/// `RESOURCE_EXHAUSTED` (`attachError.errorCode == 8`) on a driver whose
+/// `CSIDriver` sets `nodeAllocatableUpdatePeriodSeconds` resolves to
+/// [`ClaimSource::AttachLimitExceeded`]; without the period or for another
+/// error code the claim stays pending/retrying.
+#[tokio::test]
+async fn csi_claim_attach_limit_exceeded_requires_period_and_resource_exhausted_code() {
+    use rk_api_storage::{
+        CSIDriver, CSIDriverSpec, VolumeAttachment, VolumeAttachmentSource, VolumeAttachmentSpec,
+        VolumeAttachmentStatus, VolumeError,
+    };
+    use rk_kubelet::volumes::ClaimSource;
+
+    let api = FakeApiServer::new(Arc::new(SystemClock));
+    let ctx = RequestContext::new(Identity::node("n1").expect("node identity"));
+    let driver = "limits.csi.example.com";
+    let handle = "vol-limits-1";
+
+    let mut pvc = v1::PersistentVolumeClaim::default();
+    pvc.metadata.namespace = "default".to_owned();
+    pvc.metadata.name = "data".to_owned();
+    pvc.spec.volume_name = "pv-limits".to_owned();
+    let mut pvc = api.create(&pvc).expect("create pvc");
+    pvc.status.phase = "Bound".to_owned();
+    let pvc = api.force_update_status(&pvc).expect("bind pvc");
+    let mut pv = v1::PersistentVolume::default();
+    pv.metadata.name = "pv-limits".to_owned();
+    pv.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+    pv.spec.claim_ref = Some(Box::new(v1::ObjectReference {
+        namespace: "default".to_owned(),
+        name: "data".to_owned(),
+        uid: pvc.metadata.uid.clone(),
+        ..v1::ObjectReference::default()
+    }));
+    pv.spec.persistent_volume_source.csi = Some(Box::new(v1::CSIPersistentVolumeSource {
+        driver: driver.to_owned(),
+        volume_handle: handle.to_owned(),
+        ..v1::CSIPersistentVolumeSource::default()
+    }));
+    api.create(&pv).expect("create pv");
+    let mut p = pod("app", vec![container("c")]);
+    p.spec.node_name = "n1".to_owned();
+    p.spec.volumes = vec![vol(
+        "data",
+        v1::VolumeSource {
+            persistent_volume_claim: Some(Box::new(v1::PersistentVolumeClaimVolumeSource {
+                claim_name: "data".to_owned(),
+                read_only: false,
+            })),
+            ..v1::VolumeSource::default()
+        },
+    )];
+    mount_all(&mut p);
+    let va_name = rk_volume_binding::volume_attachment_name(handle, driver, "n1");
+    let va = VolumeAttachment {
+        metadata: rk_api_meta::ObjectMeta {
+            name: va_name.clone(),
+            ..rk_api_meta::ObjectMeta::default()
+        },
+        spec: VolumeAttachmentSpec {
+            attacher: driver.to_owned(),
+            node_name: "n1".to_owned(),
+            source: VolumeAttachmentSource {
+                persistent_volume_name: Some("pv-limits".to_owned()),
+                inline_volume_spec: None,
+            },
+        },
+        status: VolumeAttachmentStatus {
+            attached: false,
+            attach_error: Some(Box::new(VolumeError {
+                message: "max volumes reached".to_owned(),
+                error_code: Some(8),
+                ..VolumeError::default()
+            })),
+            ..VolumeAttachmentStatus::default()
+        },
+        ..VolumeAttachment::default()
+    };
+    let mut va = api.create(&va).expect("create va");
+
+    // No CSIDriver period: stays pending (retried).
+    let src = fetch_volume_sources(&api, &ctx, &p, None, std::time::SystemTime::now())
+        .await
+        .expect("fetch without driver");
+    assert!(matches!(
+        src.claims.get("data"),
+        Some(ClaimSource::Pending(_))
+    ));
+
+    // Period configured: RESOURCE_EXHAUSTED rejects with AttachLimitExceeded.
+    let mut drv = CSIDriver {
+        metadata: rk_api_meta::ObjectMeta {
+            name: driver.to_owned(),
+            ..rk_api_meta::ObjectMeta::default()
+        },
+        spec: CSIDriverSpec {
+            attach_required: Some(true),
+            node_allocatable_update_period_seconds: Some(10),
+            ..CSIDriverSpec::default()
+        },
+        ..CSIDriver::default()
+    };
+    drv = api.create(&drv).expect("create csidriver");
+    let src = fetch_volume_sources(&api, &ctx, &p, None, std::time::SystemTime::now())
+        .await
+        .expect("fetch period");
+    match src.claims.get("data") {
+        Some(ClaimSource::AttachLimitExceeded(msg)) => {
+            assert!(
+                msg.contains("Node has reached its volume attachment limit"),
+                "{msg}"
+            );
+            assert!(msg.contains(&va_name), "{msg}");
+        }
+        other => panic!("expected AttachLimitExceeded, got {other:?}"),
+    }
+
+    // Another error code stays pending.
+    va.status.attach_error = Some(Box::new(VolumeError {
+        message: "transient".to_owned(),
+        error_code: Some(16),
+        ..VolumeError::default()
+    }));
+    let mut va = api.force_update_status(&va).expect("update va code");
+    let src = fetch_volume_sources(&api, &ctx, &p, None, std::time::SystemTime::now())
+        .await
+        .expect("fetch other code");
+    assert!(matches!(
+        src.claims.get("data"),
+        Some(ClaimSource::Pending(_))
+    ));
+
+    // Clearing the period stops the rejection as well.
+    va.status.attach_error = Some(Box::new(VolumeError {
+        message: "max volumes reached".to_owned(),
+        error_code: Some(8),
+        ..VolumeError::default()
+    }));
+    api.force_update_status(&va).expect("restore code 8");
+    drv.spec.node_allocatable_update_period_seconds = None;
+    api.force_update(&drv).expect("clear period");
+    let src = fetch_volume_sources(&api, &ctx, &p, None, std::time::SystemTime::now())
+        .await
+        .expect("fetch cleared period");
+    assert!(matches!(
+        src.claims.get("data"),
+        Some(ClaimSource::Pending(_))
+    ));
+}
+
+/// `MutableCSINodeAllocatableCount`: a pod whose CSI volume attachment hit
+/// the node limit (`attachError.errorCode == 8`) transitions to `Failed`
+/// with reason `VolumeAttachmentLimitExceeded` when the driver opts into
+/// periodic allocatable refresh.
+#[tokio::test]
+async fn csi_attach_limit_exceeded_rejects_pod_as_failed() {
+    use rk_api_storage::{
+        CSIDriver, CSIDriverSpec, VolumeAttachment, VolumeAttachmentSource, VolumeAttachmentSpec,
+        VolumeAttachmentStatus, VolumeError,
+    };
+
+    let h = Harness::start().await;
+    let driver = "limit-pod.csi.example.com";
+    h.api
+        .create(&CSIDriver {
+            metadata: rk_api_meta::ObjectMeta {
+                name: driver.to_owned(),
+                ..rk_api_meta::ObjectMeta::default()
+            },
+            spec: CSIDriverSpec {
+                attach_required: Some(true),
+                node_allocatable_update_period_seconds: Some(10),
+                ..CSIDriverSpec::default()
+            },
+            ..CSIDriver::default()
+        })
+        .expect("create csidriver");
+    let handle = "limit-handle-1";
+    bound_csi_claim(&h, "limited", None, driver, handle);
+    let va_name = rk_volume_binding::volume_attachment_name(handle, driver, crate::harness::NODE);
+    h.api
+        .create(&VolumeAttachment {
+            metadata: rk_api_meta::ObjectMeta {
+                name: va_name,
+                ..rk_api_meta::ObjectMeta::default()
+            },
+            spec: VolumeAttachmentSpec {
+                attacher: driver.to_owned(),
+                node_name: crate::harness::NODE.to_owned(),
+                source: VolumeAttachmentSource {
+                    persistent_volume_name: Some("pv-limited".to_owned()),
+                    inline_volume_spec: None,
+                },
+            },
+            status: VolumeAttachmentStatus {
+                attached: false,
+                attach_error: Some(Box::new(VolumeError {
+                    message: "max volumes reached".to_owned(),
+                    error_code: Some(8),
+                    ..VolumeError::default()
+                })),
+                ..VolumeAttachmentStatus::default()
+            },
+            ..VolumeAttachment::default()
+        })
+        .expect("create va");
+    h.create_pod(&claim_pod("limited-pod", "limited", false));
+    wait_until("pod rejected as Failed", Duration::from_secs(60), || {
+        h.pod("limited-pod").is_some_and(|p| {
+            p.status.phase == "Failed" && p.status.reason == "VolumeAttachmentLimitExceeded"
+        })
+    })
+    .await;
+    assert!(
+        h.vols
+            .plans(&h.pod("limited-pod").unwrap().metadata.uid)
+            .is_none()
+    );
+    h.kubelet.shutdown().await;
+}
+
 #[test]
 fn plan_projected_cluster_trust_bundle_and_pod_certificate_semantics() {
     use rk_api_core::core_v1 as v1;
@@ -3038,11 +3279,13 @@ fn claim_source_refuses_non_retain_local_path_pv_and_migrated_csi_pv() {
     }));
     assert_eq!(
         claim_source("pv-classless", &classless_local),
-        ClaimSource::HostPath {
+        ClaimSource::Local {
+            pv_name: "pv-classless".to_owned(),
             path: "/mnt/nvme/static-1".to_owned(),
-            type_: "Directory".to_owned(),
+            fs_type: String::new(),
+            block: false,
         },
-        "classless spec.local PV is a host-path bind, never a CSI adoption"
+        "classless spec.local PV is a local volume, never a CSI adoption"
     );
 }
 
@@ -4891,10 +5134,12 @@ async fn pv_node_affinity_drift_still_refreshes_projections_across_a_restart() {
     h.kubelet.shutdown().await;
 }
 
-/// rc16 RC16FC-03 through the pod worker: a raw block claim is refused
-/// before any volume setup, so no device is ever published as a filesystem.
+/// rc16 RC16FC-03 through the pod worker: a raw block CSI claim used
+/// through `volumeDevices` is planned and published as a block volume.
 #[tokio::test(start_paused = true)]
-async fn raw_block_claims_are_refused_before_volume_setup() {
+async fn raw_block_claims_publish_for_volume_devices() {
+    use rk_kubelet::volumes::VolumeKind;
+
     let h = Harness::start().await;
     let driver = "blk.csi.example.com";
     no_attach_driver(&h, driver);
@@ -4902,12 +5147,18 @@ async fn raw_block_claims_are_refused_before_volume_setup() {
         pv.spec.volume_mode = Some("Block".to_owned());
     });
     let uid = h.create_pod(&claim_pod("raw", "raw", true)).metadata.uid;
-    wait_until("FailedMount (Block)", Duration::from_secs(60), || {
-        h.has_event("FailedMount", "has volumeMode Block")
+    wait_until("raw block pod running", Duration::from_secs(60), || {
+        h.pod("raw").is_some_and(|p| p.status.phase == "Running")
     })
     .await;
-    tokio::time::sleep(Duration::from_secs(30)).await;
-    assert_held(&h, "raw", &uid);
+    let plans = h.vols.plans(&uid).expect("raw block plans");
+    assert!(
+        plans
+            .iter()
+            .any(|p| p.name == "data" && matches!(&p.kind, VolumeKind::Csi(v) if v.block)),
+        "{plans:?}"
+    );
+    assert!(!h.has_event("FailedMount", "volumeMode Block"));
     h.kubelet.shutdown().await;
 }
 
