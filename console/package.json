@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "bunx --bun vite",
     "typecheck": "bunx tsc --noEmit -p .",
+    "test": "bun test",
     "build": "bunx --bun vite build && bun scripts/inline-dist.mjs",
     "preview": "bunx --bun vite preview"
   },
