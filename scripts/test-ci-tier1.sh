@@ -53,6 +53,7 @@ check_shard() {
     : > "$tmp/summary"
     env PATH="$tmp" CALLS="$tmp/calls" GITHUB_STEP_SUMMARY="$tmp/summary" \
         CI_TIER1_PART=test-rk-dst CI_TIER1_MAX_SECS=900 CI_ENFORCE_BUDGET=1 \
+        CI_CHECK_FMT=0 CI_BASE_REF= CI_CONFORMANCE_REPORT= \
         BUILD_RC=0 RUN_RC=0 "$@" bash "$tmp/checkout/scripts/ci-tier1.sh" > "$tmp/log" 2>&1 || rc=$?
     if (( rc != expected )); then cat "$tmp/log" >&2; exit 1; fi
     if (( rc != 0 )) && grep -q 'ALL CHECKS PASSED' "$tmp/log"; then exit 1; fi
