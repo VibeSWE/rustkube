@@ -573,7 +573,8 @@ pub(crate) fn filter_node_code<E: NodeExtension>(
             | FailReason::DraCannotAllocate
             | FailReason::DraReservedForFull
             | FailReason::DraClaimNotAvailable
-            | FailReason::DraClaimWriteUnsettled => true,
+            | FailReason::DraClaimWriteUnsettled
+            | FailReason::CsiDriverNotInstalled => true,
             FailReason::InsufficientCpu => req.milli_cpu > alloc.milli_cpu,
             FailReason::InsufficientMemory => req.memory > alloc.memory,
             FailReason::InsufficientEphemeralStorage => {
@@ -628,9 +629,11 @@ fn filter_rest<E: NodeExtension>(
         // `NodeVolumeLimits` / `VolumeBinding` (upstream default-profile
         // position: after `NodeResourcesFit`, before `PodTopologySpread`).
         let id = NodeId(slot_idx);
-        let verdict = ext.filter(id, cy.snap.node_name(id).unwrap_or(""));
+        let name = cy.snap.node_name(id).unwrap_or("");
+        let verdict = ext.filter(id, name);
         if !verdict.is_pass() {
-            diag.record_verdict(verdict);
+            let detail = ext.take_failure_detail(id, name);
+            diag.record_verdict_detail(verdict, detail);
             return false;
         }
     }
@@ -643,9 +646,11 @@ fn filter_rest<E: NodeExtension>(
         // `DynamicResources` (upstream default-profile position: after
         // `PodTopologySpread` and `InterPodAffinity`, before `DefaultPreemption`).
         let id = NodeId(slot_idx);
-        let verdict = ext.filter_late(id, cy.snap.node_name(id).unwrap_or(""));
+        let name = cy.snap.node_name(id).unwrap_or("");
+        let verdict = ext.filter_late(id, name);
         if !verdict.is_pass() {
-            diag.record_verdict(verdict);
+            let detail = ext.take_failure_detail(id, name);
+            diag.record_verdict_detail(verdict, detail);
             return false;
         }
     }
@@ -750,27 +755,27 @@ fn filter_simulated_pass<E: NodeExtension>(
     if !sim_fit_ok(cy, slot, node, removed, nom, ext) {
         return false;
     }
-    if ext.active() {
-        let id = NodeId(slot_idx);
-        let verdict =
-            ext.filter_without_pods(id, cy.snap.node_name(id).unwrap_or(""), removed_uids);
-        if !verdict.is_pass() {
-            return false;
-        }
-    }
-    if !sim_spread_ok(cy, pre, node, removed, nom) {
+    let id = NodeId(slot_idx);
+    let name = if ext.active() {
+        cy.snap.node_name(id).unwrap_or("")
+    } else {
+        ""
+    };
+    if ext.active() && !ext.filter_without_pods(id, name, removed_uids).is_pass() {
+        let _ = ext.take_failure_detail(id, name);
         return false;
     }
-    if !sim_interpod_ok(cy, pre, node, removed, nom) {
+    if !sim_spread_ok(cy, pre, node, removed, nom) || !sim_interpod_ok(cy, pre, node, removed, nom)
+    {
         return false;
     }
-    if ext.active() {
-        let id = NodeId(slot_idx);
-        let verdict =
-            ext.filter_late_without_pods(id, cy.snap.node_name(id).unwrap_or(""), removed_uids);
-        if !verdict.is_pass() {
-            return false;
-        }
+    if ext.active()
+        && !ext
+            .filter_late_without_pods(id, name, removed_uids)
+            .is_pass()
+    {
+        let _ = ext.take_failure_detail(id, name);
+        return false;
     }
     true
 }

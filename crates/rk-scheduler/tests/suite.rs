@@ -3887,13 +3887,13 @@ mod volume_binding {
         PersistentVolumeClaimVolumeSource, Volume, VolumeNodeAffinity,
     };
     use rk_api_storage::{
-        CSINode, CSINodeDriver, CSINodeSpec, StorageClass, VolumeAttachment,
-        VolumeAttachmentSource, VolumeAttachmentSpec, VolumeNodeResources,
+        CSIDriver, CSIDriverSpec, CSINode, CSINodeDriver, CSINodeSpec, StorageClass,
+        VolumeAttachment, VolumeAttachmentSource, VolumeAttachmentSpec, VolumeNodeResources,
     };
     use rk_scheduler::{
-        BindRequest, CsiNodeObject, PREBIND_CANCELLED, PREBIND_TIMEOUT, PvObject, PvcObject,
-        StorageClassObject, VolumeAttachmentObject, VolumeBindingOptions, VolumeEvent, VolumeKind,
-        bind_pod_volumes, prebind_and_bind,
+        BindRequest, CsiDriverObject, CsiNodeObject, PREBIND_CANCELLED, PREBIND_TIMEOUT, PvObject,
+        PvcObject, StorageClassObject, VolumeAttachmentObject, VolumeBindingOptions, VolumeEvent,
+        VolumeKind, bind_pod_volumes, prebind_and_bind,
     };
     use rk_volume_binding::{
         ANN_BIND_COMPLETED, ANN_SELECTED_NODE, AssumeOwner, BindPlan, BoundClaim, PlannedBinding,
@@ -4295,6 +4295,87 @@ mod volume_binding {
         let msg = unschedulable_message(&mut c);
         assert!(msg.contains("node(s) exceed max volume count"), "{msg}");
         assert!(msg.contains("volume node affinity conflict"), "{msg}");
+    }
+
+    /// `VolumeLimitScaling`: a node missing a CSI driver whose `CSIDriver`
+    /// sets `preventPodSchedulingIfMissing` reports the driver-specific
+    /// upstream message (on both bound and dynamic WFFC paths), while a
+    /// numeric `allocatable.count` overflow still reports the generic
+    /// `exceed max volume count` reason.
+    #[test]
+    fn missing_csi_driver_reports_driver_not_installed_and_numeric_limit_reports_max_count() {
+        let mut c = vcore();
+        zoned(&mut c);
+        c.on_volume_event(&VolumeEvent::CsiDriver(added(CsiDriverObject(CSIDriver {
+            metadata: rk_api_meta::ObjectMeta {
+                name: DRIVER.to_owned(),
+                resource_version: next_rv(),
+                ..rk_api_meta::ObjectMeta::default()
+            },
+            spec: CSIDriverSpec {
+                prevent_pod_scheduling_if_missing: Some(true),
+                ..CSIDriverSpec::default()
+            },
+            ..CSIDriver::default()
+        }))));
+        let mut v1 = pv("drv-v", "1Gi", "wffc", "a");
+        let c1 = bound(pvc("drv-b", "1Gi", "wffc"), &mut v1);
+        add_pv(&mut c, v1);
+        add_pvc(&mut c, c1);
+        add_pod(
+            &mut c,
+            with_claims(pod("ns", "drv-bound", "100m", "64Mi"), &["drv-b"]),
+        );
+        let msg = unschedulable_message(&mut c);
+        assert!(
+            msg.contains(&format!("{DRIVER} CSI driver is not installed on the node")),
+            "{msg}"
+        );
+        assert!(!msg.contains("exceed max volume count"), "{msg}");
+
+        add_class(&mut c, class("drv-dyn", "WaitForFirstConsumer", DRIVER));
+        add_pvc(&mut c, pvc("drv-pvc", "1Gi", "drv-dyn"));
+        add_pod(
+            &mut c,
+            with_claims(pod("ns", "drv-wffc", "100m", "64Mi"), &["drv-pvc"]),
+        );
+        let msg = unschedulable_message(&mut c);
+        assert!(
+            msg.contains(&format!("{DRIVER} CSI driver is not installed on the node")),
+            "WFFC path must report the driver reason over a bind conflict: {msg}"
+        );
+
+        // Driver installed on a1 with a single slot already occupied: the
+        // new bound claim overflows the numeric limit.
+        c.on_volume_event(&VolumeEvent::CsiNode(added(CsiNodeObject(CSINode {
+            metadata: rk_api_meta::ObjectMeta {
+                name: "a1".to_owned(),
+                resource_version: next_rv(),
+                ..rk_api_meta::ObjectMeta::default()
+            },
+            spec: CSINodeSpec {
+                drivers: Some(vec![CSINodeDriver {
+                    name: DRIVER.to_owned(),
+                    node_id: "a1".to_owned(),
+                    allocatable: Some(Box::new(VolumeNodeResources { count: Some(1) })),
+                    ..CSINodeDriver::default()
+                }]),
+            },
+            ..CSINode::default()
+        }))));
+        c.on_volume_event(&VolumeEvent::Attachment(added(VolumeAttachmentObject(
+            attachment("csi-occupied", "missing-old", "a1"),
+        ))));
+        let mut v2 = pv("drv-v2", "1Gi", "wffc", "a");
+        let c2 = bound(pvc("drv-b2", "1Gi", "wffc"), &mut v2);
+        add_pv(&mut c, v2);
+        add_pvc(&mut c, c2);
+        add_pod(
+            &mut c,
+            with_claims(pod("ns", "drv-bound-2", "100m", "64Mi"), &["drv-b2"]),
+        );
+        let msg = unschedulable_message(&mut c);
+        assert!(msg.contains("node(s) exceed max volume count"), "{msg}");
     }
 
     fn expect_bind(c: &mut Core) -> rk_scheduler::BindRequest {

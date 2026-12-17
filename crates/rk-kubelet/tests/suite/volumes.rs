@@ -2407,6 +2407,227 @@ async fn csi_claim_waits_for_volume_attachment_and_forwards_attachment_metadata(
     ));
 }
 
+/// `MutableCSINodeAllocatableCount`: a `VolumeAttachment` rejected with
+/// `RESOURCE_EXHAUSTED` (`attachError.errorCode == 8`) on a driver whose
+/// `CSIDriver` sets `nodeAllocatableUpdatePeriodSeconds` resolves to
+/// [`ClaimSource::AttachLimitExceeded`]; without the period or for another
+/// error code the claim stays pending/retrying.
+#[tokio::test]
+async fn csi_claim_attach_limit_exceeded_requires_period_and_resource_exhausted_code() {
+    use rk_api_storage::{
+        CSIDriver, CSIDriverSpec, VolumeAttachment, VolumeAttachmentSource, VolumeAttachmentSpec,
+        VolumeAttachmentStatus, VolumeError,
+    };
+    use rk_kubelet::volumes::ClaimSource;
+
+    let api = FakeApiServer::new(Arc::new(SystemClock));
+    let ctx = RequestContext::new(Identity::node("n1").expect("node identity"));
+    let driver = "limits.csi.example.com";
+    let handle = "vol-limits-1";
+
+    let mut pvc = v1::PersistentVolumeClaim::default();
+    pvc.metadata.namespace = "default".to_owned();
+    pvc.metadata.name = "data".to_owned();
+    pvc.spec.volume_name = "pv-limits".to_owned();
+    let mut pvc = api.create(&pvc).expect("create pvc");
+    pvc.status.phase = "Bound".to_owned();
+    let pvc = api.force_update_status(&pvc).expect("bind pvc");
+    let mut pv = v1::PersistentVolume::default();
+    pv.metadata.name = "pv-limits".to_owned();
+    pv.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+    pv.spec.claim_ref = Some(Box::new(v1::ObjectReference {
+        namespace: "default".to_owned(),
+        name: "data".to_owned(),
+        uid: pvc.metadata.uid.clone(),
+        ..v1::ObjectReference::default()
+    }));
+    pv.spec.persistent_volume_source.csi = Some(Box::new(v1::CSIPersistentVolumeSource {
+        driver: driver.to_owned(),
+        volume_handle: handle.to_owned(),
+        ..v1::CSIPersistentVolumeSource::default()
+    }));
+    api.create(&pv).expect("create pv");
+    let mut p = pod("app", vec![container("c")]);
+    p.spec.node_name = "n1".to_owned();
+    p.spec.volumes = vec![vol(
+        "data",
+        v1::VolumeSource {
+            persistent_volume_claim: Some(Box::new(v1::PersistentVolumeClaimVolumeSource {
+                claim_name: "data".to_owned(),
+                read_only: false,
+            })),
+            ..v1::VolumeSource::default()
+        },
+    )];
+    mount_all(&mut p);
+    let va_name = rk_volume_binding::volume_attachment_name(handle, driver, "n1");
+    let va = VolumeAttachment {
+        metadata: rk_api_meta::ObjectMeta {
+            name: va_name.clone(),
+            ..rk_api_meta::ObjectMeta::default()
+        },
+        spec: VolumeAttachmentSpec {
+            attacher: driver.to_owned(),
+            node_name: "n1".to_owned(),
+            source: VolumeAttachmentSource {
+                persistent_volume_name: Some("pv-limits".to_owned()),
+                inline_volume_spec: None,
+            },
+        },
+        status: VolumeAttachmentStatus {
+            attached: false,
+            attach_error: Some(Box::new(VolumeError {
+                message: "max volumes reached".to_owned(),
+                error_code: Some(8),
+                ..VolumeError::default()
+            })),
+            ..VolumeAttachmentStatus::default()
+        },
+        ..VolumeAttachment::default()
+    };
+    let mut va = api.create(&va).expect("create va");
+
+    // No CSIDriver period: stays pending (retried).
+    let src = fetch_volume_sources(&api, &ctx, &p, None, std::time::SystemTime::now())
+        .await
+        .expect("fetch without driver");
+    assert!(matches!(
+        src.claims.get("data"),
+        Some(ClaimSource::Pending(_))
+    ));
+
+    // Period configured: RESOURCE_EXHAUSTED rejects with AttachLimitExceeded.
+    let mut drv = CSIDriver {
+        metadata: rk_api_meta::ObjectMeta {
+            name: driver.to_owned(),
+            ..rk_api_meta::ObjectMeta::default()
+        },
+        spec: CSIDriverSpec {
+            attach_required: Some(true),
+            node_allocatable_update_period_seconds: Some(10),
+            ..CSIDriverSpec::default()
+        },
+        ..CSIDriver::default()
+    };
+    drv = api.create(&drv).expect("create csidriver");
+    let src = fetch_volume_sources(&api, &ctx, &p, None, std::time::SystemTime::now())
+        .await
+        .expect("fetch period");
+    match src.claims.get("data") {
+        Some(ClaimSource::AttachLimitExceeded(msg)) => {
+            assert!(
+                msg.contains("Node has reached its volume attachment limit"),
+                "{msg}"
+            );
+            assert!(msg.contains(&va_name), "{msg}");
+        }
+        other => panic!("expected AttachLimitExceeded, got {other:?}"),
+    }
+
+    // Another error code stays pending.
+    va.status.attach_error = Some(Box::new(VolumeError {
+        message: "transient".to_owned(),
+        error_code: Some(16),
+        ..VolumeError::default()
+    }));
+    let mut va = api.force_update_status(&va).expect("update va code");
+    let src = fetch_volume_sources(&api, &ctx, &p, None, std::time::SystemTime::now())
+        .await
+        .expect("fetch other code");
+    assert!(matches!(
+        src.claims.get("data"),
+        Some(ClaimSource::Pending(_))
+    ));
+
+    // Clearing the period stops the rejection as well.
+    va.status.attach_error = Some(Box::new(VolumeError {
+        message: "max volumes reached".to_owned(),
+        error_code: Some(8),
+        ..VolumeError::default()
+    }));
+    api.force_update_status(&va).expect("restore code 8");
+    drv.spec.node_allocatable_update_period_seconds = None;
+    api.force_update(&drv).expect("clear period");
+    let src = fetch_volume_sources(&api, &ctx, &p, None, std::time::SystemTime::now())
+        .await
+        .expect("fetch cleared period");
+    assert!(matches!(
+        src.claims.get("data"),
+        Some(ClaimSource::Pending(_))
+    ));
+}
+
+/// `MutableCSINodeAllocatableCount`: a pod whose CSI volume attachment hit
+/// the node limit (`attachError.errorCode == 8`) transitions to `Failed`
+/// with reason `VolumeAttachmentLimitExceeded` when the driver opts into
+/// periodic allocatable refresh.
+#[tokio::test]
+async fn csi_attach_limit_exceeded_rejects_pod_as_failed() {
+    use rk_api_storage::{
+        CSIDriver, CSIDriverSpec, VolumeAttachment, VolumeAttachmentSource, VolumeAttachmentSpec,
+        VolumeAttachmentStatus, VolumeError,
+    };
+
+    let h = Harness::start().await;
+    let driver = "limit-pod.csi.example.com";
+    h.api
+        .create(&CSIDriver {
+            metadata: rk_api_meta::ObjectMeta {
+                name: driver.to_owned(),
+                ..rk_api_meta::ObjectMeta::default()
+            },
+            spec: CSIDriverSpec {
+                attach_required: Some(true),
+                node_allocatable_update_period_seconds: Some(10),
+                ..CSIDriverSpec::default()
+            },
+            ..CSIDriver::default()
+        })
+        .expect("create csidriver");
+    let handle = "limit-handle-1";
+    bound_csi_claim(&h, "limited", None, driver, handle);
+    let va_name = rk_volume_binding::volume_attachment_name(handle, driver, crate::harness::NODE);
+    h.api
+        .create(&VolumeAttachment {
+            metadata: rk_api_meta::ObjectMeta {
+                name: va_name,
+                ..rk_api_meta::ObjectMeta::default()
+            },
+            spec: VolumeAttachmentSpec {
+                attacher: driver.to_owned(),
+                node_name: crate::harness::NODE.to_owned(),
+                source: VolumeAttachmentSource {
+                    persistent_volume_name: Some("pv-limited".to_owned()),
+                    inline_volume_spec: None,
+                },
+            },
+            status: VolumeAttachmentStatus {
+                attached: false,
+                attach_error: Some(Box::new(VolumeError {
+                    message: "max volumes reached".to_owned(),
+                    error_code: Some(8),
+                    ..VolumeError::default()
+                })),
+                ..VolumeAttachmentStatus::default()
+            },
+            ..VolumeAttachment::default()
+        })
+        .expect("create va");
+    h.create_pod(&claim_pod("limited-pod", "limited", false));
+    wait_until("pod rejected as Failed", Duration::from_secs(60), || {
+        h.pod("limited-pod").is_some_and(|p| {
+            p.status.phase == "Failed" && p.status.reason == "VolumeAttachmentLimitExceeded"
+        })
+    })
+    .await;
+    assert!(
+        h.vols
+            .plans(&h.pod("limited-pod").unwrap().metadata.uid)
+            .is_none()
+    );
+    h.kubelet.shutdown().await;
+}
+
 #[test]
 fn plan_projected_cluster_trust_bundle_and_pod_certificate_semantics() {
     use rk_api_core::core_v1 as v1;

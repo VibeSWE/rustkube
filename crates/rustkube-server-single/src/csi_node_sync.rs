@@ -909,7 +909,11 @@ fn new_csi_node(node: &Node, drivers: Vec<CSINodeDriver>) -> CSINode {
     }
 }
 
+pub(crate) mod allocatable;
 pub mod reconcile;
+
+#[cfg(test)]
+mod allocatable_tests;
 
 #[cfg(test)]
 mod server_tests;

@@ -44,10 +44,11 @@ use crate::claims::{
 };
 use crate::consts::{
     ANN_BOUND_BY_CONTROLLER, ANN_DYNAMICALLY_PROVISIONED, ANN_SELECTED_NODE, CLAIM_BOUND,
-    CLAIM_LOST, ERR_REASON_BIND_CONFLICT, ERR_REASON_MAX_VOLUME_COUNT, ERR_REASON_NODE_CONFLICT,
-    ERR_REASON_NOT_ENOUGH_SPACE, ERR_REASON_PV_NOT_EXIST, ERR_REASON_VOLUME_CONFLICT,
-    ERR_UNBOUND_IMMEDIATE, LOCAL_CSI_DRIVER, LOCAL_PATH_PROVISIONER, NOT_SUPPORTED_PROVISIONER,
-    RESOURCE_STORAGE, RWOP, VOLUME_AVAILABLE, VOLUME_BOUND,
+    CLAIM_LOST, ERR_REASON_BIND_CONFLICT, ERR_REASON_CSI_DRIVER_NOT_INSTALLED,
+    ERR_REASON_MAX_VOLUME_COUNT, ERR_REASON_NODE_CONFLICT, ERR_REASON_NOT_ENOUGH_SPACE,
+    ERR_REASON_PV_NOT_EXIST, ERR_REASON_VOLUME_CONFLICT, ERR_UNBOUND_IMMEDIATE, LOCAL_CSI_DRIVER,
+    LOCAL_PATH_PROVISIONER, NOT_SUPPORTED_PROVISIONER, RESOURCE_STORAGE, RWOP, VOLUME_AVAILABLE,
+    VOLUME_BOUND,
 };
 use crate::matching::{MatchNode, find_matching_volume};
 use crate::topology::{pv_node_affinity_matches, topology_terms_match};
@@ -87,14 +88,21 @@ impl ConflictReasons {
     pub const MAX_VOLUME_COUNT: Self = Self(1 << 4);
     /// [`ERR_REASON_VOLUME_CONFLICT`] (`VolumeRestrictions` / `ReadWriteOncePod`).
     pub const VOLUME_CONFLICT: Self = Self(1 << 5);
+    /// [`ERR_REASON_CSI_DRIVER_NOT_INSTALLED`] (`NodeVolumeLimits`; the
+    /// dynamic status message carries the driver name).
+    pub const CSI_DRIVER_NOT_INSTALLED: Self = Self(1 << 6);
 
-    const ALL: [(Self, &'static str); 6] = [
+    const ALL: [(Self, &'static str); 7] = [
         (Self::NODE_CONFLICT, ERR_REASON_NODE_CONFLICT),
         (Self::BIND_CONFLICT, ERR_REASON_BIND_CONFLICT),
         (Self::NOT_ENOUGH_SPACE, ERR_REASON_NOT_ENOUGH_SPACE),
         (Self::PV_NOT_EXIST, ERR_REASON_PV_NOT_EXIST),
         (Self::MAX_VOLUME_COUNT, ERR_REASON_MAX_VOLUME_COUNT),
         (Self::VOLUME_CONFLICT, ERR_REASON_VOLUME_CONFLICT),
+        (
+            Self::CSI_DRIVER_NOT_INSTALLED,
+            ERR_REASON_CSI_DRIVER_NOT_INSTALLED,
+        ),
     ];
 
     /// `true` when no reason is set (the node passes).
@@ -130,6 +138,16 @@ impl ConflictReasons {
 }
 
 const _: () = assert!(core::mem::size_of::<ConflictReasons>() == 1);
+
+/// Why `NodeVolumeLimits` rejected a node.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum VolumeLimitViolation {
+    /// Missing driver with `preventPodSchedulingIfMissing = true`.
+    DriverNotInstalled(String),
+    /// The node's `CSINode` `allocatable.count` for a driver would be
+    /// exceeded (`node(s) exceed max volume count`).
+    MaxVolumeCount,
+}
 
 /// VolumeBinding PreFilter rejection (`UnschedulableAndUnresolvable`).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1272,27 +1290,42 @@ impl VolumeBinder {
     /// otherwise enforcing `CSINode.spec.drivers[].allocatable.count`.
     #[must_use]
     pub fn volume_limits_ok(&self, pod: &Pod, node: NodeView<'_>, vols: &PodVolumes) -> bool {
-        self.volume_limits_ok_without(pod, node, vols, &[])
+        self.volume_limits_check(pod, node, vols).is_ok()
     }
 
-    /// [`Self::volume_limits_ok`] with the pods in `removed_uids`
-    /// hypothetically removed from the node (preemption simulation): their
-    /// pod-referenced volumes stop counting, live `VolumeAttachment`s keep
-    /// counting.
-    #[must_use]
-    pub fn volume_limits_ok_without(
+    /// [`Self::volume_limits_ok`] with the concrete violation.
+    ///
+    /// # Errors
+    /// [`VolumeLimitViolation::DriverNotInstalled`] when a driver with
+    /// `preventPodSchedulingIfMissing` is missing from the node's `CSINode`,
+    /// else [`VolumeLimitViolation::MaxVolumeCount`] when the numeric count
+    /// would be exceeded.
+    pub fn volume_limits_check(
+        &self,
+        pod: &Pod,
+        node: NodeView<'_>,
+        vols: &PodVolumes,
+    ) -> Result<(), VolumeLimitViolation> {
+        self.volume_limits_check_without(pod, node, vols, &[])
+    }
+
+    /// [`Self::volume_limits_ok_without`] with the concrete violation.
+    ///
+    /// # Errors
+    /// As [`Self::volume_limits_check`].
+    pub fn volume_limits_check_without(
         &self,
         pod: &Pod,
         node: NodeView<'_>,
         vols: &PodVolumes,
         removed_uids: &[&str],
-    ) -> bool {
+    ) -> Result<(), VolumeLimitViolation> {
         let mut mine = PodRefs::of(pod);
         mine.planned = self.planned_volumes(&pod.metadata.namespace, vols);
         let mut new_vols = BTreeSet::new();
         self.pod_csi_volumes(&mine, &mut new_vols);
         if new_vols.is_empty() {
-            return true;
+            return Ok(());
         }
         let drivers = self
             .csi_nodes
@@ -1307,7 +1340,7 @@ impl VolumeBinder {
             }
             let Some(node_driver) = drivers.iter().find(|d| d.name == *driver) else {
                 if self.prevent_pod_scheduling_if_missing(driver) {
-                    return false;
+                    return Err(VolumeLimitViolation::DriverNotInstalled(driver.clone()));
                 }
                 continue;
             };
@@ -1324,10 +1357,26 @@ impl VolumeBinder {
                 .filter(|v| v.0 == *driver && !attached.contains(*v))
                 .count();
             if add > 0 && have + add > limit {
-                return false;
+                return Err(VolumeLimitViolation::MaxVolumeCount);
             }
         }
-        true
+        Ok(())
+    }
+
+    /// [`Self::volume_limits_ok`] with the pods in `removed_uids`
+    /// hypothetically removed from the node (preemption simulation): their
+    /// pod-referenced volumes stop counting, live `VolumeAttachment`s keep
+    /// counting.
+    #[must_use]
+    pub fn volume_limits_ok_without(
+        &self,
+        pod: &Pod,
+        node: NodeView<'_>,
+        vols: &PodVolumes,
+        removed_uids: &[&str],
+    ) -> bool {
+        self.volume_limits_check_without(pod, node, vols, removed_uids)
+            .is_ok()
     }
 
     /// Score (`VolumeBinding` static-binding utilization, `0..=100`): the

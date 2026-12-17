@@ -26,6 +26,7 @@ use rk_csi_node::{CsiPluginRegistry, HookFuture, RegisteredCsiDriver, Registrati
 use rk_store_api::KvStore;
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
 
+use super::allocatable::{self, AllocatableRefresh};
 use super::{
     BuiltinDriverState, CsiNodeOwner, Desired, NodeInfoChange, SyncError, api_err, csi_node_owner,
     ensure_node_owner, is_builtin_driver, new_csi_node, node_id_map, plan_csi_drivers,
@@ -164,6 +165,9 @@ struct Timing {
     call: Duration,
     resync: Duration,
     budget: Duration,
+    /// Test-only replacement for `nodeAllocatableUpdatePeriodSeconds` (the
+    /// production loop always honors the `CSIDriver` period, >= 10 s).
+    allocatable_tick: Option<Duration>,
 }
 
 /// A candidate a registration published, counted as registered until the
@@ -245,6 +249,7 @@ struct SyncInner<C> {
     restore_backoff: Mutex<BTreeMap<String, RestoreBackoff>>,
     wake: tokio::sync::Notify,
     timing: Timing,
+    allocatable: AllocatableRefresh,
 }
 
 /// Synchronizes a [`CsiPluginRegistry`] into this node's `Node` and
@@ -355,10 +360,12 @@ where
                 pending: Mutex::new(BTreeMap::new()),
                 restore_backoff: Mutex::new(BTreeMap::new()),
                 wake: tokio::sync::Notify::new(),
+                allocatable: AllocatableRefresh::new(),
                 timing: Timing {
                     call: CALL_TIMEOUT,
                     resync: RESYNC,
                     budget: REGISTRATION_BUDGET,
+                    allocatable_tick: None,
                 },
             }),
         })
@@ -374,13 +381,38 @@ where
         budget: Duration,
     ) -> Self {
         if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            let tick = inner.timing.allocatable_tick;
             inner.timing = Timing {
                 call,
                 resync,
                 budget,
+                allocatable_tick: tick,
             };
         }
         self
+    }
+
+    /// Test-only override for the allocatable update period (so tests do
+    /// not wait the API-enforced 10 s minimum). Call before cloning.
+    #[cfg(test)]
+    pub(crate) fn with_allocatable_tick(mut self, tick: Duration) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.timing.allocatable_tick = Some(tick);
+        }
+        self
+    }
+
+    /// Handle for requesting an immediate `NodeGetInfo` allocatable refresh
+    /// (wired to the kubelet's `VolumeAttachmentLimitExceeded` path).
+    #[must_use]
+    pub fn allocatable_refresh(&self) -> AllocatableRefresh {
+        self.inner.allocatable.clone()
+    }
+
+    /// Requests an immediate `NodeGetInfo` refresh of `driver` (or every
+    /// driver with a configured update period when `None`).
+    pub fn request_allocatable_refresh(&self, driver: Option<&str>) {
+        self.inner.allocatable.request(driver);
     }
 
     /// RC16FC-01-B: every pass also reconciles the built-in driver's
@@ -1095,6 +1127,19 @@ where
     pub async fn run(self) {
         let mut events = self.inner.registry.subscribe();
         let _watch = AbortOnDrop(tokio::spawn(self.clone().watch_node()));
+        let _drivers = AbortOnDrop(tokio::spawn(allocatable::watch_csi_drivers(
+            self.inner.client.clone(),
+            self.inner.ctx.clone(),
+            self.inner.allocatable.clone(),
+            self.inner.timing.call,
+            self.inner.timing.resync,
+        )));
+        let _refresh = AbortOnDrop(tokio::spawn(allocatable::refresh_loop(
+            self.inner.registry.clone(),
+            self.inner.allocatable.clone(),
+            self.inner.timing.call,
+            self.inner.timing.allocatable_tick,
+        )));
         let mut reported: BTreeMap<String, String> = BTreeMap::new();
         let resync = self.inner.timing.resync;
         let mut backoff = PASS_RETRY_INITIAL.min(resync);

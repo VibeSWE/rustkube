@@ -117,6 +117,10 @@ pub mod reason {
     /// Pod admission rejected because `spec.os.name` does not match node OS
     /// (upstream `pkg/kubelet/lifecycle/predicate.go:48`).
     pub const POD_OS_NOT_SUPPORTED: &str = "PodOSNotSupported";
+    /// Pod rejected because the node's CSI volume attachment limit was
+    /// exceeded (`VolumeAttachment.status.attachError.errorCode ==
+    /// RESOURCE_EXHAUSTED`, upstream `MutableCSINodeAllocatableCount`).
+    pub const VOLUME_ATTACHMENT_LIMIT_EXCEEDED: &str = "VolumeAttachmentLimitExceeded";
 }
 
 /// `Normal` / `Warning`.

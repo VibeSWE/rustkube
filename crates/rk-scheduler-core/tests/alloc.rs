@@ -26,8 +26,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use rk_scheduler_core::{
-    ClusterSnapshot, GenericScheduler, LabelSelectorInput, NodeId, NodeInput,
-    NodeSelectorTermInput, PodAffinityTermInput, PodInfo, PodInput, ScheduleOutcome,
+    ClusterSnapshot, ExtVerdict, GenericScheduler, LabelSelectorInput, NodeExtension, NodeId,
+    NodeInput, NodeSelectorTermInput, PodAffinityTermInput, PodInfo, PodInput, ScheduleOutcome,
     ScheduleScratch, SchedulerConfig, units,
 };
 
@@ -734,5 +734,52 @@ fn soft_hostname_spread_over_4096_matching_pods_zero_allocs() {
         (calls, bytes),
         (0, 0),
         "soft hostname spread over 5,000 matching pods must not allocate in steady state"
+    );
+}
+
+#[test]
+fn feasible_extension_path_with_dynamic_failure_detail_is_allocation_free() {
+    struct Ext(usize);
+    impl NodeExtension for Ext {
+        fn active(&self) -> bool {
+            true
+        }
+        fn filter(&mut self, _node: NodeId, _name: &str) -> ExtVerdict {
+            ExtVerdict::PASS
+        }
+        fn take_failure_detail(&mut self, _node: NodeId, _name: &str) -> Option<String> {
+            self.0 += 1;
+            None
+        }
+    }
+    let mut snap = ClusterSnapshot::new();
+    snap.upsert_node(&NodeInput::new("n1", 4000, 8 * GI, 110))
+        .unwrap();
+    let pod = snap
+        .compile_pod(&PodInput::new("ns", "p").request(100, GI / 4))
+        .unwrap();
+    let mut scratch = ScheduleScratch::new();
+    let mut sched = GenericScheduler::new(SchedulerConfig::default());
+    let mut ext = Ext(0);
+    assert!(matches!(
+        sched.schedule_pod_with(&snap, &pod, &mut scratch, &mut ext),
+        ScheduleOutcome::Scheduled(_)
+    ));
+    let (outcome, calls, bytes) = measure_allocs(|| {
+        let mut last = ScheduleOutcome::Unschedulable;
+        for _ in 0..20 {
+            last = black_box(sched.schedule_pod_with(&snap, &pod, &mut scratch, &mut ext));
+        }
+        last
+    });
+    assert!(matches!(outcome, ScheduleOutcome::Scheduled(_)));
+    assert_eq!(
+        ext.0, 0,
+        "failure detail hook must not run for a feasible node"
+    );
+    assert_eq!(
+        (calls, bytes),
+        (0, 0),
+        "feasible extension path with diagnosis detail storage must stay allocation-free"
     );
 }
