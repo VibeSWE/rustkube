@@ -6,12 +6,13 @@ use std::path::{Path, PathBuf};
 use kctl_dyndoc::ScratchBuf;
 use kctl_kubeconfig::{
     ClusterConfig, ContextConfig, KubeConfig, SecretString, UserConfig, delete_cluster,
-    delete_context, delete_user, load_with_explicit, serialize_kubeconfig_yaml, set_cluster,
-    set_context, set_credentials, use_context,
+    delete_context, delete_user, encode_base64, load_with_explicit, serialize_kubeconfig_yaml,
+    set_cluster, set_context, set_credentials, use_context,
 };
-use kctl_yaml::encode_yaml;
+use kctl_yaml::{YamlLimits, encode_yaml, parse_yaml};
 
 use crate::error::{CmdError, CmdErrorKind, err_cold};
+use crate::output::{OutputFormat, OutputOptions, render_output};
 use crate::value::Value;
 
 /// Action dispatched by `kctl config`.
@@ -122,6 +123,10 @@ pub struct ConfigArgs {
     pub kubeconfig: Option<PathBuf>,
     /// Config subcommand action.
     pub action: ConfigAction,
+    /// Output format override for `config view` (`-o`/`--output`).
+    pub output: Option<String>,
+    /// Base64-encode values set via `config set` (`--set-raw-bytes`).
+    pub set_raw_bytes: bool,
 }
 
 fn target_kubeconfig_path(explicit: Option<&Path>) -> Result<PathBuf, CmdError> {
@@ -268,7 +273,24 @@ pub fn run_config(args: &ConfigArgs, out: &mut impl std::io::Write) -> Result<()
             } else {
                 config
             };
-            let mut yaml = serialize_kubeconfig_yaml(&view, !*raw)?;
+            let yaml = serialize_kubeconfig_yaml(&view, !*raw)?;
+            if let Some(raw_format) = args.output.as_deref() {
+                let format = OutputFormat::parse(raw_format)?;
+                let doc = parse_yaml(&yaml, YamlLimits::default())?;
+                let options = OutputOptions {
+                    format,
+                    ..OutputOptions::default()
+                };
+                return render_output(
+                    std::slice::from_ref(&doc),
+                    None,
+                    "config",
+                    false,
+                    &options,
+                    out,
+                );
+            }
+            let mut yaml = yaml;
             if !yaml.ends_with('\n') {
                 yaml.push('\n');
             }
@@ -383,7 +405,12 @@ pub fn run_config(args: &ConfigArgs, out: &mut impl std::io::Write) -> Result<()
         ConfigAction::Set { property, value } => {
             let doc = config.to_dyn_doc(false)?;
             let mut root = Value::from_doc(&doc);
-            mutate_config_set(&mut root, property, value)?;
+            if args.set_raw_bytes {
+                let encoded = encode_base64(value.as_bytes());
+                mutate_config_set(&mut root, property, &encoded)?;
+            } else {
+                mutate_config_set(&mut root, property, value)?;
+            }
             let target = target_kubeconfig_path(args.kubeconfig.as_deref())?;
             write_value_kubeconfig(&target, &root)
         }

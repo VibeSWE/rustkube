@@ -16,10 +16,10 @@ use kctl_yaml::{YamlLimits, parse_yaml};
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
 use crate::manifest::{
-    CHANGE_CAUSE_ANNOTATION, DryRunMode, collect_all_source_docs, doc_namespace, is_crd_resource,
-    namespace_for, normalize_field_validation, qualified_singular_name, require_doc_name,
-    resolve_doc_resource_async, set_annotation, set_metadata_string, singular_name,
-    write_status_line,
+    CHANGE_CAUSE_ANNOTATION, DryRunMode, collect_all_source_docs, doc_name, doc_namespace,
+    is_crd_resource, namespace_for, normalize_field_validation, qualified_singular_name,
+    require_doc_name, resolve_doc_resource_async, set_annotation, set_metadata_string,
+    singular_name, write_status_line,
 };
 use crate::output::{OutputFormat, OutputOptions, render_output};
 use crate::value::Value;
@@ -244,6 +244,12 @@ pub struct CreateArgs {
     pub record_command: Option<String>,
     /// Raw API path and query string (`--raw`); bypasses manifest rendering.
     pub raw: Option<String>,
+    /// Kustomize directory to build and create resources from (`-k`).
+    pub kustomize: Option<PathBuf>,
+    /// Optional `--load-restrictor` value for `-k`.
+    pub load_restrictor: Option<String>,
+    /// Edit the object before creating it (`--edit`).
+    pub edit: bool,
 }
 
 /// Arguments for the `replace` command.
@@ -825,6 +831,7 @@ async fn create_doc(
     let suffix = args.dry_run.status_suffix();
     let field_validation = normalize_field_validation(args.field_validation.as_deref())?;
     let mut created_doc: Option<DynDoc> = None;
+    let mut server_name: Option<String> = None;
     if args.dry_run != DryRunMode::Client {
         let recorded = if args.record {
             Some(set_annotation(
@@ -846,8 +853,14 @@ async fn create_doc(
         let response = client
             .create(&resource.gvr(), namespace, &body, &options)
             .await?;
-        if output_format.is_some() {
-            created_doc = Some(response.json_doc()?);
+        if name.is_empty() || output_format.is_some() {
+            let response_doc = response.json_doc()?;
+            if name.is_empty() {
+                server_name = doc_name(&response_doc).map(str::to_owned);
+            }
+            if output_format.is_some() {
+                created_doc = Some(response_doc);
+            }
         }
         if is_crd_resource(resource) {
             ctx.invalidate_discovery_cache();
@@ -872,7 +885,15 @@ async fn create_doc(
         )?;
         return Ok(());
     }
-    let line = format!("{}/{name} created{suffix}", singular_name(resource));
+    let display_name = if name.is_empty() {
+        server_name.as_deref().unwrap_or("")
+    } else {
+        name
+    };
+    let line = format!(
+        "{}/{display_name} created{suffix}",
+        qualified_singular_name(resource)
+    );
     write_status_line(out, &line)
 }
 
@@ -2342,6 +2363,47 @@ async fn run_raw_replace(
     Ok(())
 }
 
+async fn create_manifest_doc(
+    ctx: &CommandContext,
+    client: &KubeClient,
+    doc: DynDoc,
+    args: &CreateArgs,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    if crate::manifest::doc_kind(&doc).is_none() {
+        return Err(err_cold(
+            CmdErrorKind::Decode,
+            "error validating data: kind not set",
+        ));
+    }
+    let resource = resolve_doc_resource_async(ctx, &doc).await?;
+    let name = doc_name(&doc).unwrap_or("").to_owned();
+    let namespace = namespace_for(
+        &resource,
+        args.namespace.as_deref(),
+        false,
+        ctx.default_namespace(),
+        doc_namespace(&doc),
+    );
+    let mut desired = doc;
+    if let Some(ns) = namespace.as_deref() {
+        if doc_namespace(&desired) != Some(ns) {
+            desired = set_metadata_string(&desired, "namespace", ns)?;
+        }
+    }
+    create_doc(
+        ctx,
+        client,
+        &resource,
+        namespace.as_deref(),
+        &name,
+        &desired,
+        args,
+        out,
+    )
+    .await
+}
+
 /// Executes `create` from manifests or a built-in generator.
 ///
 /// # Errors
@@ -2352,6 +2414,12 @@ pub async fn run_create(
     args: &CreateArgs,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
+    if args.raw.is_some() && args.edit {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            "raw and --edit are mutually exclusive",
+        ));
+    }
     let client = ctx.require_client()?;
     if let Some(raw) = args.raw.as_deref() {
         return Box::pin(run_raw_create(client, raw, args, out)).await;
@@ -2359,50 +2427,33 @@ pub async fn run_create(
     if let Some(subcommand) = &args.subcommand {
         return run_subcommand(ctx, client, subcommand, args, out).await;
     }
-    if args.filename.is_some() || !args.extra_filenames.is_empty() {
+    if args.filename.is_some() || !args.extra_filenames.is_empty() || args.kustomize.is_some() {
         let docs = collect_all_source_docs(
             args.filename.as_deref(),
             &args.extra_filenames,
             args.filename_recursive,
-            None,
-            None,
+            args.kustomize.as_deref(),
+            args.load_restrictor.as_deref(),
         )?;
         let requirements = match args.selector.as_deref() {
             Some(raw) if !raw.trim().is_empty() => Some(parse_label_selector(raw)?),
             _ => None,
         };
+        let mut first_error: Option<CmdError> = None;
         for doc in docs {
             if let Some(requirements) = requirements.as_ref() {
                 if !manifest_matches_selector(&doc, requirements) {
                     continue;
                 }
             }
-            let resource = resolve_doc_resource_async(ctx, &doc).await?;
-            let name = require_doc_name(&doc)?;
-            let namespace = namespace_for(
-                &resource,
-                args.namespace.as_deref(),
-                false,
-                ctx.default_namespace(),
-                doc_namespace(&doc),
-            );
-            let mut desired = doc;
-            if let Some(ns) = namespace.as_deref() {
-                if doc_namespace(&desired) != Some(ns) {
-                    desired = set_metadata_string(&desired, "namespace", ns)?;
+            if let Err(error) = create_manifest_doc(ctx, client, doc, args, out).await {
+                if first_error.is_none() {
+                    first_error = Some(error);
                 }
             }
-            create_doc(
-                ctx,
-                client,
-                &resource,
-                namespace.as_deref(),
-                &name,
-                &desired,
-                args,
-                out,
-            )
-            .await?;
+        }
+        if let Some(error) = first_error {
+            return Err(error);
         }
         return Ok(());
     }

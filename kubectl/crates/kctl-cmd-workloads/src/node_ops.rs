@@ -6,11 +6,12 @@ use kctl_client::{ClientErrorKind, CreateOptions, DeleteOptions, Gvr, ListOption
 use kctl_cmd_core::context::CommandContext;
 use kctl_cmd_core::error::CmdError;
 use kctl_cmd_core::manifest::DryRunMode;
+use kctl_patch::apply_merge_patch;
 use kctl_wire::MIME_JSON;
 
 use crate::util::{
     J, array_nodes, doc_json_bytes, doc_name, doc_namespace, field, field_str, get_json, j_doc,
-    patch_object, path_str, usage_error, write_line,
+    patch_object, path_str, render_doc_output, usage_error, write_line,
 };
 
 /// Arguments for `cordon`.
@@ -42,6 +43,8 @@ pub struct TaintArgs {
     pub overwrite: bool,
     /// Dry-run execution mode.
     pub dry_run: DryRunMode,
+    /// Optional output format for the updated Node.
+    pub output: Option<String>,
 }
 
 /// Arguments for `drain <node>`.
@@ -286,13 +289,20 @@ pub async fn run_taint(
             }),
         }
     }
-    if args.dry_run != DryRunMode::Client {
-        let taints = entries.iter().map(TaintEntry::to_j).collect();
-        let patch = j_doc(&J::obj(vec![(
-            "spec",
-            J::obj(vec![("taints", J::arr(taints))]),
-        )]))?;
-        patch_object(
+    let taints = entries.iter().map(TaintEntry::to_j).collect();
+    let patch = j_doc(&J::obj(vec![(
+        "spec",
+        J::obj(vec![("taints", J::arr(taints))]),
+    )]))?;
+    if args.dry_run == DryRunMode::Client {
+        if args.output.is_some() {
+            let updated = apply_merge_patch(&live, &patch)?;
+            if render_doc_output("node", &updated, args.output.as_deref(), out)? {
+                return Ok(());
+            }
+        }
+    } else {
+        let response = patch_object(
             client,
             &node_resource.gvr(),
             None,
@@ -302,6 +312,16 @@ pub async fn run_taint(
             args.dry_run.api_value(),
         )
         .await?;
+        if args.output.is_some() {
+            let updated = if response.body().is_empty() {
+                apply_merge_patch(&live, &patch)?
+            } else {
+                response.json_doc()?
+            };
+            if render_doc_output("node", &updated, args.output.as_deref(), out)? {
+                return Ok(());
+            }
+        }
     }
     let verb = if any_added { "tainted" } else { "untainted" };
     write_line(

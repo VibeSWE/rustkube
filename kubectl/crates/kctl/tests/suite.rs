@@ -1254,7 +1254,7 @@ fn cli_wave1_create_subcommands_and_aliases_against_mock_apiserver() {
                 "--port=8080",
                 "--dry-run=client",
             ],
-            "deployment/web created (dry run)",
+            "deployment.apps/web created (dry run)",
         ),
         (
             &[
@@ -1268,7 +1268,7 @@ fn cli_wave1_create_subcommands_and_aliases_against_mock_apiserver() {
                 "-c",
                 "echo hi",
             ],
-            "deployment/worker created (dry run)",
+            "deployment.apps/worker created (dry run)",
         ),
         (
             &[
@@ -1328,7 +1328,7 @@ fn cli_wave1_create_subcommands_and_aliases_against_mock_apiserver() {
                 "-e",
                 "print 1",
             ],
-            "job/pi created (dry run)",
+            "job.batch/pi created (dry run)",
         ),
         (
             &[
@@ -1338,7 +1338,7 @@ fn cli_wave1_create_subcommands_and_aliases_against_mock_apiserver() {
                 "--from=cronjob/source",
                 "--dry-run=client",
             ],
-            "job/from-cron created (dry run)",
+            "job.batch/from-cron created (dry run)",
         ),
         (
             &[
@@ -1352,7 +1352,7 @@ fn cli_wave1_create_subcommands_and_aliases_against_mock_apiserver() {
                 "--",
                 "date",
             ],
-            "cronjob/tick created (dry run)",
+            "cronjob.batch/tick created (dry run)",
         ),
         (
             &["create", "sa", "bot", "--dry-run=client"],
@@ -1368,7 +1368,7 @@ fn cli_wave1_create_subcommands_and_aliases_against_mock_apiserver() {
                 "--default-backend=default:80",
                 "--dry-run=client",
             ],
-            "ingress/web created (dry run)",
+            "ingress.networking.k8s.io/web created (dry run)",
         ),
         (
             &[
@@ -1380,7 +1380,7 @@ fn cli_wave1_create_subcommands_and_aliases_against_mock_apiserver() {
                 "--resource-name=foo",
                 "--dry-run=client",
             ],
-            "role/reader created (dry run)",
+            "role.rbac.authorization.k8s.io/reader created (dry run)",
         ),
         (
             &[
@@ -1391,7 +1391,7 @@ fn cli_wave1_create_subcommands_and_aliases_against_mock_apiserver() {
                 "--resource=nodes",
                 "--dry-run=client",
             ],
-            "clusterrole/node-reader created (dry run)",
+            "clusterrole.rbac.authorization.k8s.io/node-reader created (dry run)",
         ),
         (
             &[
@@ -1404,7 +1404,7 @@ fn cli_wave1_create_subcommands_and_aliases_against_mock_apiserver() {
                 "--group=devs",
                 "--dry-run=client",
             ],
-            "rolebinding/rb created (dry run)",
+            "rolebinding.rbac.authorization.k8s.io/rb created (dry run)",
         ),
         (
             &[
@@ -1415,7 +1415,7 @@ fn cli_wave1_create_subcommands_and_aliases_against_mock_apiserver() {
                 "--user=alice",
                 "--dry-run=client",
             ],
-            "clusterrolebinding/crb created (dry run)",
+            "clusterrolebinding.rbac.authorization.k8s.io/crb created (dry run)",
         ),
     ];
 

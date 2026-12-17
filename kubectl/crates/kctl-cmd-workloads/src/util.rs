@@ -335,6 +335,35 @@ pub(crate) fn write_line(out: &mut impl std::io::Write, line: &str) -> Result<()
     write_text(out, &text)
 }
 
+/// Renders a single document when an output format was requested.
+///
+/// Returns `Ok(false)` when `output` is absent or blank, so callers can fall back to
+/// their default status line.
+pub(crate) fn render_doc_output(
+    resource: &str,
+    doc: &DynDoc,
+    output: Option<&str>,
+    out: &mut impl std::io::Write,
+) -> Result<bool, CmdError> {
+    let Some(raw) = output.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(false);
+    };
+    let format = kctl_cmd_core::output::OutputFormat::parse(raw)?;
+    let options = kctl_cmd_core::output::OutputOptions {
+        format,
+        ..kctl_cmd_core::output::OutputOptions::default()
+    };
+    kctl_cmd_core::output::render_output(
+        std::slice::from_ref(doc),
+        None,
+        resource,
+        false,
+        &options,
+        out,
+    )?;
+    Ok(true)
+}
+
 /// Writes an aligned table with the given headers and rows.
 pub(crate) fn write_table(
     out: &mut impl std::io::Write,
@@ -436,7 +465,7 @@ pub(crate) async fn get_json_with_subresource(
     Ok(response.json_doc()?)
 }
 
-/// Sends a patch request for an object.
+/// Sends a patch request for an object, returning the raw API response.
 pub(crate) async fn patch_object(
     client: &KubeClient,
     gvr: &Gvr,
@@ -445,14 +474,14 @@ pub(crate) async fn patch_object(
     patch: &DynDoc,
     patch_type: PatchType,
     dry_run: Option<&str>,
-) -> Result<(), CmdError> {
+) -> Result<kctl_client::RawResponse, CmdError> {
     patch_object_with_subresource(
         client, gvr, namespace, name, patch, patch_type, dry_run, None,
     )
     .await
 }
 
-/// Sends a patch request for an object or subresource.
+/// Sends a patch request for an object or subresource, returning the raw API response.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn patch_object_with_subresource(
     client: &KubeClient,
@@ -463,7 +492,7 @@ pub(crate) async fn patch_object_with_subresource(
     patch_type: PatchType,
     dry_run: Option<&str>,
     subresource: Option<&str>,
-) -> Result<(), CmdError> {
+) -> Result<kctl_client::RawResponse, CmdError> {
     let mut buffer = ScratchBuf::new();
     kctl_dyndoc::encode_json(patch, &mut buffer)?;
     let body = buffer.as_slice().to_vec();
@@ -476,8 +505,7 @@ pub(crate) async fn patch_object_with_subresource(
         accept: Some(MIME_JSON.to_owned()),
         ..PatchOptions::default()
     };
-    client.patch(gvr, namespace, name, &body, &options).await?;
-    Ok(())
+    Ok(client.patch(gvr, namespace, name, &body, &options).await?)
 }
 
 /// Parses a single YAML document.

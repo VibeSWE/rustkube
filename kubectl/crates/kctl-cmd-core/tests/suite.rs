@@ -62,6 +62,11 @@ const API_GROUPS_JSON: &str = r#"{
       "name":"rbac.authorization.k8s.io",
       "versions":[{"groupVersion":"rbac.authorization.k8s.io/v1","version":"v1"}],
       "preferredVersion":{"groupVersion":"rbac.authorization.k8s.io/v1","version":"v1"}
+    },
+    {
+      "name":"authorization.k8s.io",
+      "versions":[{"groupVersion":"authorization.k8s.io/v1","version":"v1"}],
+      "preferredVersion":{"groupVersion":"authorization.k8s.io/v1","version":"v1"}
     }
   ]
 }"#;
@@ -71,6 +76,7 @@ const CORE_API_RESOURCES_JSON: &str = r#"{
   "groupVersion":"v1",
   "resources":[
     {"name":"pods","singularName":"pod","namespaced":true,"kind":"Pod","verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["po"],"categories":["all"]},
+    {"name":"nodes","singularName":"node","namespaced":false,"kind":"Node","verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["no"]},
     {"name":"pods/status","singularName":"","namespaced":true,"kind":"Pod","verbs":["get","patch","update"]},
     {"name":"pods/log","singularName":"","namespaced":true,"kind":"Pod","verbs":["get"]},
     {"name":"namespaces","singularName":"namespace","namespaced":false,"kind":"Namespace","verbs":["get","list","watch","create","update","patch","delete"],"shortNames":["ns"]},
@@ -114,6 +120,16 @@ const RBAC_API_RESOURCES_JSON: &str = r#"{
     {"name":"rolebindings","singularName":"rolebinding","namespaced":true,"kind":"RoleBinding","verbs":["get","list","watch","create","update","patch","delete"]},
     {"name":"clusterroles","singularName":"clusterrole","namespaced":false,"kind":"ClusterRole","verbs":["get","list","watch","create","update","patch","delete"]},
     {"name":"clusterrolebindings","singularName":"clusterrolebinding","namespaced":false,"kind":"ClusterRoleBinding","verbs":["get","list","watch","create","update","patch","delete"]}
+  ]
+}"#;
+const AUTHZ_API_RESOURCES_JSON: &str = r#"{
+  "kind":"APIResourceList",
+  "apiVersion":"v1",
+  "groupVersion":"authorization.k8s.io/v1",
+  "resources":[
+    {"name":"subjectaccessreviews","singularName":"subjectaccessreview","namespaced":false,"kind":"SubjectAccessReview","verbs":["create"]},
+    {"name":"selfsubjectaccessreviews","singularName":"selfsubjectaccessreview","namespaced":false,"kind":"SelfSubjectAccessReview","verbs":["create"]},
+    {"name":"tokenreviews","singularName":"tokenreview","namespaced":false,"kind":"TokenReview","verbs":["create"]}
   ]
 }"#;
 const VERSION_JSON: &str = r#"{
@@ -869,6 +885,7 @@ async fn handle_request(
         "/apis/foo.example.com/v1" if foo_discovery => {
             json_response(200, FOO_API_RESOURCES_JSON.to_owned())
         }
+        "/apis/authorization.k8s.io/v1" => json_response(200, AUTHZ_API_RESOURCES_JSON.to_owned()),
         "/version" => json_response(200, VERSION_JSON.to_owned()),
         _ => match parse_owned_resource(&path) {
             ResourceRoute::NotFound => status_error(404, "NotFound", "not found"),
@@ -975,6 +992,16 @@ fn handle_resource(
                 .unwrap_or("")
                 .to_owned();
             if name.is_empty() {
+                if matches!(
+                    route.resource.as_str(),
+                    "subjectaccessreviews"
+                        | "selfsubjectaccessreviews"
+                        | "tokenreviews"
+                        | "selfsubjectrulesreviews"
+                ) {
+                    let json = doc_to_json_string(&doc).expect("encode creation-only object");
+                    return json_response(201, json);
+                }
                 return status_error(422, "Invalid", "metadata.name is required");
             }
             let key = ObjKey {
@@ -2486,6 +2513,9 @@ users:
         &ConfigArgs {
             kubeconfig: Some(kubeconfig.clone()),
             action: ConfigAction::GetContexts,
+
+            output: None,
+            set_raw_bytes: false,
         },
         &mut contexts_out,
     )
@@ -2501,6 +2531,9 @@ users:
         &ConfigArgs {
             kubeconfig: Some(kubeconfig.clone()),
             action: ConfigAction::CurrentContext,
+
+            output: None,
+            set_raw_bytes: false,
         },
         &mut current_out,
     )
@@ -2513,6 +2546,9 @@ users:
             action: ConfigAction::UseContext {
                 name: "ctx-b".to_owned(),
             },
+
+            output: None,
+            set_raw_bytes: false,
         },
         &mut Vec::new(),
     )
@@ -2529,6 +2565,9 @@ users:
                 user: Some("u-b".to_owned()),
                 namespace: Some("ns-c".to_owned()),
             },
+
+            output: None,
+            set_raw_bytes: false,
         },
         &mut Vec::new(),
     )
@@ -2542,6 +2581,9 @@ users:
                 certificate_authority: Some("/tmp/ca.crt".to_owned()),
                 insecure_skip_tls_verify: Some(true),
             },
+
+            output: None,
+            set_raw_bytes: false,
         },
         &mut Vec::new(),
     )
@@ -2557,6 +2599,9 @@ users:
                 client_certificate: Some("/tmp/client.crt".to_owned()),
                 client_key: Some("/tmp/client.key".to_owned()),
             },
+
+            output: None,
+            set_raw_bytes: false,
         },
         &mut Vec::new(),
     )
@@ -2587,6 +2632,9 @@ users:
                 minify: true,
                 raw: false,
             },
+
+            output: None,
+            set_raw_bytes: false,
         },
         &mut view_out,
     )
@@ -2605,6 +2653,9 @@ users:
                 minify: false,
                 raw: true,
             },
+
+            output: None,
+            set_raw_bytes: false,
         },
         &mut raw_view,
     )
@@ -2729,7 +2780,7 @@ async fn create_imperative_generators_and_dry_run_modes() {
     )
     .await
     .expect("create deployment");
-    assert_eq!(text_of(&out), "deployment/web created\n");
+    assert_eq!(text_of(&out), "deployment.apps/web created\n");
     let deploy = stored_doc(&env.server, "deployments", "web");
     assert_eq!(str_at(&deploy, &["apiVersion"]).as_deref(), Some("apps/v1"));
     assert_eq!(str_at(&deploy, &["kind"]).as_deref(), Some("Deployment"));
@@ -3226,7 +3277,7 @@ async fn create_imperative_generators_and_dry_run_modes() {
     )
     .await
     .expect("dry-run server create");
-    assert!(text_of(&server_dry_out).contains("deployment/srv-dry created (server dry run)"));
+    assert!(text_of(&server_dry_out).contains("deployment.apps/srv-dry created (server dry run)"));
     assert!(env.server.stored_json("deployments", "srv-dry").is_none());
     let log = env.server.request_log();
     assert!(
@@ -3283,6 +3334,9 @@ users:
                 old_name: "ctx-a".to_owned(),
                 new_name: "ctx-z".to_owned(),
             },
+
+            output: None,
+            set_raw_bytes: false,
         },
         &mut Vec::new(),
     )
@@ -3299,6 +3353,9 @@ users:
                 property: "clusters.cl-b.server".to_owned(),
                 value: "https://new.invalid".to_owned(),
             },
+
+            output: None,
+            set_raw_bytes: false,
         },
         &mut Vec::new(),
     )
@@ -3319,6 +3376,9 @@ users:
                 property: "preferences.colors".to_owned(),
                 value: "true".to_owned(),
             },
+
+            output: None,
+            set_raw_bytes: false,
         },
         &mut Vec::new(),
     )
@@ -3333,6 +3393,9 @@ users:
                 property: "users.u-a.token".to_owned(),
                 value: "new-token".to_owned(),
             },
+
+            output: None,
+            set_raw_bytes: false,
         },
         &mut Vec::new(),
     )
@@ -3353,6 +3416,9 @@ users:
             action: ConfigAction::Unset {
                 property: "current-context".to_owned(),
             },
+
+            output: None,
+            set_raw_bytes: false,
         },
         &mut Vec::new(),
     )
@@ -3366,6 +3432,9 @@ users:
             action: ConfigAction::Unset {
                 property: "contexts.ctx-b.namespace".to_owned(),
             },
+
+            output: None,
+            set_raw_bytes: false,
         },
         &mut Vec::new(),
     )
@@ -3385,6 +3454,9 @@ users:
             action: ConfigAction::UseContext {
                 name: "ctx-z".to_owned(),
             },
+
+            output: None,
+            set_raw_bytes: false,
         },
         &mut Vec::new(),
     )
@@ -3397,6 +3469,9 @@ users:
                 user: None,
                 namespace: Some("ns-current".to_owned()),
             },
+
+            output: None,
+            set_raw_bytes: false,
         },
         &mut Vec::new(),
     )
@@ -3417,6 +3492,9 @@ users:
             action: ConfigAction::DeleteContext {
                 name: "ctx-b".to_owned(),
             },
+
+            output: None,
+            set_raw_bytes: false,
         },
         &mut Vec::new(),
     )
@@ -3427,6 +3505,9 @@ users:
             action: ConfigAction::DeleteCluster {
                 name: "cl-a".to_owned(),
             },
+
+            output: None,
+            set_raw_bytes: false,
         },
         &mut Vec::new(),
     )
@@ -3437,6 +3518,9 @@ users:
             action: ConfigAction::DeleteUser {
                 name: "u-b".to_owned(),
             },
+
+            output: None,
+            set_raw_bytes: false,
         },
         &mut Vec::new(),
     )
@@ -3451,6 +3535,9 @@ users:
             action: ConfigAction::DeleteCluster {
                 name: "cl-a".to_owned(),
             },
+
+            output: None,
+            set_raw_bytes: false,
         },
         &mut Vec::new(),
     )
@@ -5817,4 +5904,294 @@ async fn wait_unbraced_jsonpath_parses_and_missing_fields_keep_polling() {
         gets >= 2,
         "expected wait to keep polling when jsonpath field is absent: {gets}"
     );
+}
+
+#[tokio::test]
+async fn create_raw_rejects_edit_and_create_manifest_without_name_succeeds() {
+    let env = setup_env().await;
+    let raw_edit = run_create(
+        &env.ctx,
+        &CreateArgs {
+            raw: Some("/api/v1/namespaces".to_owned()),
+            edit: true,
+            ..CreateArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect_err("create --raw --edit must fail");
+    assert_eq!(raw_edit.kind(), CmdErrorKind::Usage);
+    assert!(
+        raw_edit
+            .detail()
+            .contains("raw and --edit are mutually exclusive"),
+        "{}",
+        raw_edit.detail()
+    );
+
+    let tmp = TempDir::new("sar");
+    let manifest = tmp.path().join("sar-v1.json");
+    fs::write(
+        &manifest,
+        r#"{
+  "apiVersion": "authorization.k8s.io/v1",
+  "kind": "SubjectAccessReview",
+  "spec": {
+    "user": "bob",
+    "groups": ["the-group"],
+    "resourceAttributes": {
+      "namespace": "ns",
+      "verb": "create",
+      "group": "autoscaling",
+      "resource": "horizontalpodautoscalers"
+    }
+  }
+}
+"#,
+    )
+    .unwrap();
+    env.server.clear_log();
+    let mut out = Vec::new();
+    run_create(
+        &env.ctx,
+        &CreateArgs {
+            filename: Some(manifest),
+            ..CreateArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("create nameless SubjectAccessReview");
+    let log = env.server.request_log();
+    assert!(
+        log.iter().any(|(method, target)| {
+            method == "POST"
+                && target.starts_with("/apis/authorization.k8s.io/v1/subjectaccessreviews")
+        }),
+        "missing SubjectAccessReview POST: {log:?}"
+    );
+}
+
+#[tokio::test]
+async fn create_kustomize_applies_generated_resources() {
+    let env = setup_env().await;
+    let overlay = golden_kustomize_03().join("input/overlays/prod");
+    let mut out = Vec::new();
+    run_create(
+        &env.ctx,
+        &CreateArgs {
+            kustomize: Some(overlay),
+            ..CreateArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("create -k");
+    let text = text_of(&out);
+    assert!(
+        text.contains("configmap/app-config-772thmfk8t created"),
+        "{text}"
+    );
+    assert!(
+        text.contains("secret/app-secret-mtbbb5ct57 created"),
+        "{text}"
+    );
+    assert!(text.contains("deployment.apps/app created"), "{text}");
+    assert!(
+        env.server
+            .stored_json("configmaps", "app-config-772thmfk8t")
+            .is_some()
+    );
+    assert!(
+        env.server
+            .stored_json("secrets", "app-secret-mtbbb5ct57")
+            .is_some()
+    );
+    assert!(env.server.stored_json("deployments", "app").is_some());
+}
+
+#[tokio::test]
+async fn create_recursive_manifest_continues_past_missing_kind_error() {
+    let env = setup_env().await;
+    let tmp = TempDir::new("recursive-kind");
+    let dir = tmp.path().join("manifests");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("01-missing-kind.yaml"),
+        "apiVersion: v1\nmetadata:\n  name: nameless-kind\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("02-configmap.yaml"),
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm-still-created\ndata:\n  A: one\n",
+    )
+    .unwrap();
+    let error = run_create(
+        &env.ctx,
+        &CreateArgs {
+            filename: Some(dir),
+            filename_recursive: true,
+            ..CreateArgs::default()
+        },
+        &mut Vec::new(),
+    )
+    .await
+    .expect_err("missing kind must report error");
+    assert!(
+        error
+            .detail()
+            .contains("error validating data: kind not set"),
+        "{}",
+        error.detail()
+    );
+    assert!(
+        env.server
+            .stored_json("configmaps", "cm-still-created")
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn get_multiple_named_resources_wraps_structured_output_in_list() {
+    let env = setup_env().await;
+    env.server.seed_object(
+        "",
+        "v1",
+        "nodes",
+        None,
+        "127.0.0.1",
+        r#"{"apiVersion":"v1","kind":"Node","metadata":{"name":"127.0.0.1"}}"#,
+    );
+    env.server.seed_object(
+        "",
+        "v1",
+        "services",
+        Some("default"),
+        "kubernetes",
+        r#"{"apiVersion":"v1","kind":"Service","metadata":{"name":"kubernetes","namespace":"default"},"spec":{"clusterIP":"10.0.0.1"}}"#,
+    );
+
+    let mut template_out = Vec::new();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            resources: vec![
+                "nodes/127.0.0.1".to_owned(),
+                "service/kubernetes".to_owned(),
+            ],
+            output: OutputOptions {
+                format: OutputFormat::GoTemplate(
+                    "{{range.items}}{{.metadata.name}}:{{end}}".to_owned(),
+                ),
+                ..OutputOptions::default()
+            },
+            ..GetArgs::default()
+        },
+        &mut template_out,
+    )
+    .await
+    .expect("get multiple named with go-template");
+    assert_eq!(text_of(&template_out), "127.0.0.1:kubernetes:");
+
+    let mut json_out = Vec::new();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            resources: vec![
+                "nodes/127.0.0.1".to_owned(),
+                "service/kubernetes".to_owned(),
+            ],
+            output: OutputOptions {
+                format: OutputFormat::Json,
+                ..OutputOptions::default()
+            },
+            ..GetArgs::default()
+        },
+        &mut json_out,
+    )
+    .await
+    .expect("get multiple named with json");
+    let list = parse_json(&json_out, ParseLimits::default()).expect("parse json list");
+    assert_eq!(str_at(&list, &["kind"]).as_deref(), Some("List"));
+    assert_eq!(str_at(&list, &["apiVersion"]).as_deref(), Some("v1"));
+    let items = array_at(&list, &["items"]);
+    assert_eq!(items.len(), 2);
+}
+
+#[tokio::test]
+async fn config_set_raw_bytes_and_view_output_formats() {
+    let tmp = TempDir::new("config-raw-bytes");
+    let kubeconfig = tmp.path().join("config");
+    fs::write(
+        &kubeconfig,
+        r#"apiVersion: v1
+kind: Config
+current-context: test-context
+clusters:
+- name: test-cluster
+  cluster:
+    server: https://example.invalid
+contexts:
+- name: test-context
+  context:
+    cluster: test-cluster
+    user: test-user
+users:
+- name: test-user
+  user:
+    token: test-token
+"#,
+    )
+    .unwrap();
+    let raw_value = "raw-certificate-bytes";
+    run_config(
+        &ConfigArgs {
+            kubeconfig: Some(kubeconfig.clone()),
+            action: ConfigAction::Set {
+                property: "clusters.test-cluster.certificate-authority-data".to_owned(),
+                value: raw_value.to_owned(),
+            },
+            output: None,
+            set_raw_bytes: true,
+        },
+        &mut Vec::new(),
+    )
+    .expect("config set --set-raw-bytes");
+    let encoded = kctl_kubeconfig::encode_base64(raw_value.as_bytes());
+
+    let mut view_out = Vec::new();
+    run_config(
+        &ConfigArgs {
+            kubeconfig: Some(kubeconfig.clone()),
+            action: ConfigAction::View {
+                minify: false,
+                raw: true,
+            },
+            output: Some(
+                r#"jsonpath={.clusters[?(@.name == "test-cluster")].cluster.certificate-authority-data}"#
+                    .to_owned(),
+            ),
+            set_raw_bytes: false,
+        },
+        &mut view_out,
+    )
+    .expect("config view -o jsonpath");
+    assert_eq!(text_of(&view_out), encoded);
+
+    let mut json_view = Vec::new();
+    run_config(
+        &ConfigArgs {
+            kubeconfig: Some(kubeconfig),
+            action: ConfigAction::View {
+                minify: false,
+                raw: true,
+            },
+            output: Some("json".to_owned()),
+            set_raw_bytes: false,
+        },
+        &mut json_view,
+    )
+    .expect("config view -o json");
+    let doc = parse_json(&json_view, ParseLimits::default()).expect("parse config view json");
+    assert_eq!(str_at(&doc, &["kind"]).as_deref(), Some("Config"));
 }

@@ -1772,6 +1772,7 @@ async fn set_image_env_resources_expose_and_run() {
             service_type: Some("NodePort".to_owned()),
             service_name: Some("gen-svc".to_owned()),
             save_config: false,
+            ..ExposeArgs::default()
         },
         &mut out,
     )
@@ -1812,6 +1813,7 @@ async fn set_image_env_resources_expose_and_run() {
             namespace: None,
             command_args: vec!["echo".to_owned(), "hi".to_owned()],
             save_config: false,
+            ..RunArgs::default()
         },
         &mut out,
     )
@@ -2088,6 +2090,7 @@ async fn auth_can_i_whoami_certificate_and_cluster_info() {
             csr_name: "csr-1".to_owned(),
             reason: None,
             dry_run: kctl_cmd_core::DryRunMode::None,
+            ..CertificateArgs::default()
         },
         &mut out,
     )
@@ -3896,4 +3899,188 @@ async fn describe_chunk_size_and_show_events_control_list_requests() {
         event_requests.iter().all(|uri| !uri.contains("limit=")),
         "{event_requests:?}"
     );
+}
+
+#[tokio::test]
+async fn autoscale_dry_run_client_template_output_without_post() {
+    let (server, _mock, ctx) = harness().await;
+    let manifest = write_manifest(
+        "scale-deploy-1.yaml",
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: scale-1\n  namespace: default\nspec:\n  replicas: 1\n  selector:\n    matchLabels:\n      app: scale-1\n  template:\n    metadata:\n      labels:\n        app: scale-1\n    spec:\n      containers:\n      - name: web\n        image: nginx:1.25\n",
+    );
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    run_autoscale(
+        &ctx,
+        &AutoscaleArgs {
+            max: 2,
+            filename: Some(manifest.clone()),
+            dry_run: kctl_cmd_core::DryRunMode::Client,
+            output: Some("go-template={{ .metadata.name }}:".to_owned()),
+            ..AutoscaleArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("autoscale dry run");
+    fs::remove_file(&manifest).expect("remove autoscale manifest");
+    let text = String::from_utf8(out).expect("utf8");
+    assert_eq!(text, "scale-1:");
+    let after = server.requests();
+    assert!(
+        after[before..]
+            .iter()
+            .all(|request| request.method != Method::POST),
+        "autoscale client dry run must not POST: {:?}",
+        &after[before..]
+    );
+}
+
+#[tokio::test]
+async fn expose_dry_run_client_template_output_without_requests() {
+    let (server, _mock, ctx) = harness().await;
+    let manifest = write_manifest(
+        "redis-slave-replicaset.yaml",
+        "apiVersion: apps/v1\nkind: ReplicaSet\nmetadata:\n  name: redis-slave\n  namespace: default\nspec:\n  replicas: 2\n  selector:\n    matchLabels:\n      app: redis-slave\n  template:\n    metadata:\n      labels:\n        app: redis-slave\n    spec:\n      containers:\n      - name: redis-slave\n        image: redis\n",
+    );
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    run_expose(
+        &ctx,
+        &ExposeArgs {
+            port: 80,
+            target_port: Some("8000".to_owned()),
+            filename: Some(manifest.clone()),
+            dry_run: kctl_cmd_core::DryRunMode::Client,
+            output: Some("go-template={{ .metadata.name }}:".to_owned()),
+            ..ExposeArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("expose dry run");
+    fs::remove_file(&manifest).expect("remove expose manifest");
+    let text = String::from_utf8(out).expect("utf8");
+    assert_eq!(text, "redis-slave:");
+    let after = server.requests();
+    assert!(
+        after[before..]
+            .iter()
+            .all(|request| { request.method != Method::GET && request.method != Method::POST }),
+        "expose client dry run must not GET or POST: {:?}",
+        &after[before..]
+    );
+}
+
+#[tokio::test]
+async fn run_dry_run_client_template_output_without_post() {
+    let (server, _mock, ctx) = harness().await;
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    run_run(
+        &ctx,
+        &RunArgs {
+            name: "pi".to_owned(),
+            image: "perl".to_owned(),
+            restart: Some("OnFailure".to_owned()),
+            dry_run: kctl_cmd_core::DryRunMode::Client,
+            command_args: vec!["perl".to_owned(), "-e".to_owned(), "print 1".to_owned()],
+            output: Some("go-template={{ .metadata.name }}:".to_owned()),
+            ..RunArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("run dry run");
+    let text = String::from_utf8(out).expect("utf8");
+    assert_eq!(text, "pi:");
+    let after = server.requests();
+    assert!(
+        after[before..]
+            .iter()
+            .all(|request| request.method != Method::POST),
+        "run client dry run must not POST: {:?}",
+        &after[before..]
+    );
+}
+
+#[tokio::test]
+async fn taint_dry_run_client_template_output_without_patch() {
+    let (server, mock, ctx) = harness().await;
+    mock.seed(
+        "",
+        "nodes",
+        None,
+        r#"{"apiVersion":"v1","kind":"Node","metadata":{"name":"127.0.0.1"},"spec":{"unschedulable":false}}"#,
+    );
+    let before = server.requests().len();
+    let mut out = Vec::new();
+    run_taint(
+        &ctx,
+        &TaintArgs {
+            node: "127.0.0.1".to_owned(),
+            taints: vec!["dedicated=foo:PreferNoSchedule".to_owned()],
+            dry_run: kctl_cmd_core::DryRunMode::Client,
+            output: Some("go-template={{ .metadata.name }}:".to_owned()),
+            ..TaintArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("taint dry run");
+    let text = String::from_utf8(out).expect("utf8");
+    assert_eq!(text, "127.0.0.1:");
+    let after = server.requests();
+    assert!(
+        after[before..]
+            .iter()
+            .all(|request| request.method != Method::PATCH),
+        "taint client dry run must not PATCH: {:?}",
+        &after[before..]
+    );
+    let node = mock.stored_doc("", "nodes", None, "127.0.0.1");
+    assert!(jnode(&node, &["spec", "taints"]).is_none());
+}
+
+#[tokio::test]
+async fn certificate_approve_from_filename_resolves_csr_name() {
+    let (_server, mock, ctx) = harness().await;
+    mock.seed(
+        "certificates.k8s.io",
+        "certificatesigningrequests",
+        None,
+        r#"{"apiVersion":"certificates.k8s.io/v1","kind":"CertificateSigningRequest","metadata":{"name":"csr-file"},"status":{"conditions":[]}}"#,
+    );
+    let manifest = write_manifest(
+        "csr.yaml",
+        "apiVersion: certificates.k8s.io/v1\nkind: CertificateSigningRequest\nmetadata:\n  name: csr-file\nspec:\n  request: Zm9v\n  signerName: kubernetes.io/kube-apiserver-client\n",
+    );
+    let mut out = Vec::new();
+    run_certificate(
+        &ctx,
+        &CertificateArgs {
+            decision: Some(CertificateDecision::Approve),
+            filename: Some(manifest.clone()),
+            ..CertificateArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("certificate approve from filename");
+    fs::remove_file(&manifest).expect("remove csr manifest");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(
+        text.contains("certificatesigningrequest/csr-file approved"),
+        "{text}"
+    );
+    let csr = mock.stored_doc(
+        "certificates.k8s.io",
+        "certificatesigningrequests",
+        None,
+        "csr-file",
+    );
+    let conditions = jnode(&csr, &["status", "conditions"]).unwrap();
+    let first = csr.array(conditions).unwrap()[0];
+    assert_eq!(jstr_pod(&csr, first, "type"), Some("Approved"));
+    assert_eq!(jstr_pod(&csr, first, "reason"), Some("KubectlApprove"));
 }

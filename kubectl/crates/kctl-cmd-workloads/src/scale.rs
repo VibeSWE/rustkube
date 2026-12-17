@@ -16,8 +16,8 @@ use kctl_patch::apply_merge_patch;
 use kctl_wire::MIME_JSON;
 
 use crate::util::{
-    J, doc_json_bytes, get_json, j_doc, object_namespace, singular, stamp_last_applied,
-    usage_error, write_line,
+    J, doc_json_bytes, get_json, j_doc, object_namespace, render_doc_output, singular,
+    stamp_last_applied, usage_error, write_line,
 };
 
 /// Arguments for the `scale` command.
@@ -142,6 +142,10 @@ pub struct AutoscaleArgs {
     pub namespace: Option<String>,
     /// Optional generated HorizontalPodAutoscaler name override.
     pub hpa_name: Option<String>,
+    /// Dry-run execution mode.
+    pub dry_run: DryRunMode,
+    /// Optional output format for the generated HorizontalPodAutoscaler.
+    pub output: Option<String>,
     /// Optional manifest file (`-f`/`--filename`) targeting objects to autoscale.
     pub filename: Option<PathBuf>,
     /// Additional manifest files targeting objects to autoscale.
@@ -312,6 +316,7 @@ pub async fn run_scale(
 ///
 /// # Errors
 /// Returns a command error for argument, API, or output failures.
+#[allow(clippy::too_many_lines)]
 pub async fn run_autoscale(
     ctx: &CommandContext,
     args: &AutoscaleArgs,
@@ -353,6 +358,18 @@ pub async fn run_autoscale(
         }]
     };
     let min_replicas = if args.min <= 0 { 1 } else { args.min };
+    let resource = match ctx.resolve_resource("horizontalpodautoscaler").await {
+        Ok(resource) => Some(resource),
+        Err(_) => ctx.resolve_resource("hpa").await.ok(),
+    };
+    let singular_name = resource
+        .as_ref()
+        .map_or("horizontalpodautoscaler", |value| singular(value));
+    let render_resource = resource.as_ref().map_or_else(
+        || "horizontalpodautoscaler".to_owned(),
+        qualified_singular_name,
+    );
+    let gvr = Gvr::new("autoscaling", "v2", "horizontalpodautoscalers");
     for target in &targets {
         let hpa_name = args
             .hpa_name
@@ -402,27 +419,42 @@ pub async fn run_autoscale(
         if args.save_config {
             doc = stamp_last_applied(&doc, false)?;
         }
-        let body = doc_json_bytes(&doc)?;
-        let gvr = Gvr::new("autoscaling", "v2", "horizontalpodautoscalers");
-        client
-            .create(
-                &gvr,
-                target.namespace.as_deref(),
-                &body,
-                &CreateOptions {
-                    accept: Some(MIME_JSON.to_owned()),
-                    ..CreateOptions::default()
-                },
-            )
-            .await?;
-        let resource = match ctx.resolve_resource("horizontalpodautoscaler").await {
-            Ok(resource) => Some(resource),
-            Err(_) => ctx.resolve_resource("hpa").await.ok(),
-        };
-        let singular_name = resource
-            .as_ref()
-            .map_or("horizontalpodautoscaler", |value| singular(value));
-        write_line(out, &format!("{singular_name}/{hpa_name} autoscaled"))?;
+        if args.dry_run != DryRunMode::Client {
+            let body = doc_json_bytes(&doc)?;
+            let response = client
+                .create(
+                    &gvr,
+                    target.namespace.as_deref(),
+                    &body,
+                    &CreateOptions {
+                        dry_run: args.dry_run.api_value().map(str::to_owned),
+                        accept: Some(MIME_JSON.to_owned()),
+                        ..CreateOptions::default()
+                    },
+                )
+                .await?;
+            if args.output.is_some() {
+                let returned = if response.body().is_empty() {
+                    doc
+                } else {
+                    response.json_doc()?
+                };
+                if render_doc_output(&render_resource, &returned, args.output.as_deref(), out)? {
+                    continue;
+                }
+            }
+        } else if args.output.is_some()
+            && render_doc_output(&render_resource, &doc, args.output.as_deref(), out)?
+        {
+            continue;
+        }
+        write_line(
+            out,
+            &format!(
+                "{singular_name}/{hpa_name} autoscaled{}",
+                args.dry_run.status_suffix()
+            ),
+        )?;
     }
     Ok(())
 }

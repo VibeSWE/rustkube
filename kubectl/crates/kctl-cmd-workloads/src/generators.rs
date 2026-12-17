@@ -1,14 +1,20 @@
 //! `set`, `expose`, and `run` generator commands.
 
+use std::path::PathBuf;
+
 use kctl_client::{CreateOptions, ListOptions, PatchType};
 use kctl_cmd_core::context::CommandContext;
 use kctl_cmd_core::error::CmdError;
-use kctl_cmd_core::manifest::DryRunMode;
+use kctl_cmd_core::manifest::{
+    DryRunMode, collect_all_source_docs, namespace_for, qualified_singular_name, require_doc_name,
+    resolve_doc_resource_async,
+};
 use kctl_wire::MIME_JSON;
 
 use crate::util::{
-    J, array_nodes, doc_json_bytes, field_str, get_json, j_doc, node_j, object_namespace,
-    patch_object, path_node, path_str, singular, stamp_last_applied, usage_error, write_line,
+    J, array_nodes, doc_json_bytes, doc_namespace, field_str, get_json, j_doc, node_j,
+    object_namespace, patch_object, path_node, path_str, render_doc_output, singular,
+    stamp_last_applied, usage_error, write_line,
 };
 
 /// Action performed by `set`.
@@ -90,6 +96,16 @@ pub struct ExposeArgs {
     pub service_name: Option<String>,
     /// Stamp `kubectl.kubernetes.io/last-applied-configuration` on the created Service.
     pub save_config: bool,
+    /// Dry-run execution mode.
+    pub dry_run: DryRunMode,
+    /// Optional output format for the exposed Service.
+    pub output: Option<String>,
+    /// Optional manifest file (`-f`/`--filename`) targeting objects to expose.
+    pub filename: Option<PathBuf>,
+    /// Additional manifest files targeting objects to expose.
+    pub extra_filenames: Vec<PathBuf>,
+    /// Recurse into directories supplied via filenames.
+    pub filename_recursive: bool,
 }
 
 /// Arguments for `run`.
@@ -115,6 +131,8 @@ pub struct RunArgs {
     pub command_args: Vec<String>,
     /// Stamp `kubectl.kubernetes.io/last-applied-configuration` on the created Pod.
     pub save_config: bool,
+    /// Optional output format for the created Pod.
+    pub output: Option<String>,
 }
 
 fn pod_spec_path(kind: &str) -> Option<Vec<&'static str>> {
@@ -620,21 +638,72 @@ fn selector_from_target(doc: &kctl_dyndoc::DynDoc, kind: &str) -> Option<J> {
     Some(node_j(doc, labels_node))
 }
 
+struct ExposeTarget {
+    resource: kctl_discovery::ApiResource,
+    namespace: Option<String>,
+    name: String,
+    manifest_doc: Option<kctl_dyndoc::DynDoc>,
+}
+
+async fn resolve_expose_targets(
+    ctx: &CommandContext,
+    args: &ExposeArgs,
+) -> Result<Vec<ExposeTarget>, CmdError> {
+    let has_sources = args.filename.is_some() || !args.extra_filenames.is_empty();
+    if !has_sources {
+        if args.resource.is_empty() || args.name.is_empty() {
+            return Err(usage_error(
+                "expose requires a resource type and object name",
+            ));
+        }
+        let target = ctx.resolve_resource(&args.resource).await?;
+        let namespace = object_namespace(ctx, &target, args.namespace.as_deref());
+        return Ok(vec![ExposeTarget {
+            resource: target,
+            namespace,
+            name: args.name.clone(),
+            manifest_doc: None,
+        }]);
+    }
+    let docs = collect_all_source_docs(
+        args.filename.as_deref(),
+        &args.extra_filenames,
+        args.filename_recursive,
+        None,
+        None,
+    )?;
+    let mut targets = Vec::with_capacity(docs.len());
+    for doc in docs {
+        let resource = resolve_doc_resource_async(ctx, &doc).await?;
+        let name = require_doc_name(&doc)?;
+        let namespace = namespace_for(
+            &resource,
+            args.namespace.as_deref(),
+            false,
+            ctx.default_namespace(),
+            doc_namespace(&doc),
+        );
+        targets.push(ExposeTarget {
+            resource,
+            namespace,
+            name,
+            manifest_doc: Some(doc),
+        });
+    }
+    Ok(targets)
+}
+
 /// Executes `expose` by creating a Service targeting a workload or pod.
 ///
 /// # Errors
 /// Returns a command error for argument, API, decode, or output failures.
+#[allow(clippy::too_many_lines)]
 pub async fn run_expose(
     ctx: &CommandContext,
     args: &ExposeArgs,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     let client = ctx.require_client()?;
-    if args.resource.is_empty() || args.name.is_empty() {
-        return Err(usage_error(
-            "expose requires a resource type and object name",
-        ));
-    }
     if args.port <= 0 {
         return Err(usage_error("expose requires a positive --port"));
     }
@@ -649,82 +718,123 @@ pub async fn run_expose(
             "invalid service type `{service_type}`; expected ClusterIP, NodePort, or LoadBalancer"
         )));
     }
-    let target = ctx.resolve_resource(&args.resource).await?;
-    let namespace = object_namespace(ctx, &target, args.namespace.as_deref());
-    let live = get_json(client, &target.gvr(), namespace.as_deref(), &args.name).await?;
-    let selector = selector_from_target(&live, &target.kind).ok_or_else(|| {
-        usage_error(format!(
-            "{}/{} has no selector labels to expose",
-            singular(&target),
-            args.name
-        ))
-    })?;
-    let service_name = args
-        .service_name
-        .as_deref()
-        .filter(|value| !value.is_empty())
-        .unwrap_or(&args.name)
-        .to_owned();
-    let mut metadata = vec![("name".to_owned(), J::s(service_name.as_str()))];
-    if let Some(ns) = namespace.as_deref() {
-        metadata.push(("namespace".to_owned(), J::s(ns)));
-    }
-    let target_port_value = match args.target_port.as_deref().map(str::trim) {
-        Some(raw) if !raw.is_empty() => match raw.parse::<i64>() {
-            Ok(port) => J::Int(port),
-            Err(_) => J::s(raw),
-        },
-        _ => J::Int(args.port),
-    };
-    let mut port_pairs = vec![
-        ("port".to_owned(), J::Int(args.port)),
-        ("targetPort".to_owned(), target_port_value),
-        (
-            "protocol".to_owned(),
-            J::s(
-                args.protocol
-                    .as_deref()
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or("TCP"),
-            ),
-        ),
-    ];
-    if let Some(port_name) = args.port_name.as_deref().filter(|value| !value.is_empty()) {
-        port_pairs.push(("name".to_owned(), J::s(port_name)));
-    }
-    let service = J::obj(vec![
-        ("apiVersion", J::s("v1")),
-        ("kind", J::s("Service")),
-        ("metadata", J::obj_s(metadata)),
-        (
-            "spec",
-            J::obj(vec![
-                ("selector", selector),
-                ("type", J::s(service_type)),
-                ("ports", J::arr(vec![J::obj_s(port_pairs)])),
-            ]),
-        ),
-    ]);
-    let service_doc = j_doc(&service)?;
-    let service_doc = if args.save_config {
-        stamp_last_applied(&service_doc, false)?
-    } else {
-        service_doc
-    };
-    let body = doc_json_bytes(&service_doc)?;
+    let targets = resolve_expose_targets(ctx, args).await?;
     let service_resource = ctx.resolve_resource("service").await?;
-    client
-        .create(
-            &service_resource.gvr(),
-            namespace.as_deref(),
-            &body,
-            &CreateOptions {
-                accept: Some(MIME_JSON.to_owned()),
-                ..CreateOptions::default()
+    let render_resource = qualified_singular_name(&service_resource);
+    for target in &targets {
+        let live_owned = if target.manifest_doc.is_none() {
+            Some(
+                get_json(
+                    client,
+                    &target.resource.gvr(),
+                    target.namespace.as_deref(),
+                    &target.name,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        let Some(live) = target.manifest_doc.as_ref().or(live_owned.as_ref()) else {
+            return Err(usage_error("expose target manifest is unavailable"));
+        };
+        let selector = selector_from_target(live, &target.resource.kind).ok_or_else(|| {
+            usage_error(format!(
+                "{}/{} has no selector labels to expose",
+                singular(&target.resource),
+                target.name
+            ))
+        })?;
+        let service_name = args
+            .service_name
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .unwrap_or(&target.name)
+            .to_owned();
+        let mut metadata = vec![("name".to_owned(), J::s(service_name.as_str()))];
+        if let Some(ns) = target.namespace.as_deref() {
+            metadata.push(("namespace".to_owned(), J::s(ns)));
+        }
+        let target_port_value = match args.target_port.as_deref().map(str::trim) {
+            Some(raw) if !raw.is_empty() => match raw.parse::<i64>() {
+                Ok(port) => J::Int(port),
+                Err(_) => J::s(raw),
             },
-        )
-        .await?;
-    write_line(out, &format!("service/{service_name} exposed"))
+            _ => J::Int(args.port),
+        };
+        let mut port_pairs = vec![
+            ("port".to_owned(), J::Int(args.port)),
+            ("targetPort".to_owned(), target_port_value),
+            (
+                "protocol".to_owned(),
+                J::s(
+                    args.protocol
+                        .as_deref()
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or("TCP"),
+                ),
+            ),
+        ];
+        if let Some(port_name) = args.port_name.as_deref().filter(|value| !value.is_empty()) {
+            port_pairs.push(("name".to_owned(), J::s(port_name)));
+        }
+        let service = J::obj(vec![
+            ("apiVersion", J::s("v1")),
+            ("kind", J::s("Service")),
+            ("metadata", J::obj_s(metadata)),
+            (
+                "spec",
+                J::obj(vec![
+                    ("selector", selector),
+                    ("type", J::s(service_type)),
+                    ("ports", J::arr(vec![J::obj_s(port_pairs)])),
+                ]),
+            ),
+        ]);
+        let service_doc = j_doc(&service)?;
+        let service_doc = if args.save_config {
+            stamp_last_applied(&service_doc, false)?
+        } else {
+            service_doc
+        };
+        if args.dry_run != DryRunMode::Client {
+            let body = doc_json_bytes(&service_doc)?;
+            let response = client
+                .create(
+                    &service_resource.gvr(),
+                    target.namespace.as_deref(),
+                    &body,
+                    &CreateOptions {
+                        dry_run: args.dry_run.api_value().map(str::to_owned),
+                        accept: Some(MIME_JSON.to_owned()),
+                        ..CreateOptions::default()
+                    },
+                )
+                .await?;
+            if args.output.is_some() {
+                let returned = if response.body().is_empty() {
+                    service_doc
+                } else {
+                    response.json_doc()?
+                };
+                if render_doc_output(&render_resource, &returned, args.output.as_deref(), out)? {
+                    continue;
+                }
+            }
+        } else if args.output.is_some()
+            && render_doc_output(&render_resource, &service_doc, args.output.as_deref(), out)?
+        {
+            continue;
+        }
+        write_line(
+            out,
+            &format!(
+                "service/{service_name} exposed{}",
+                args.dry_run.status_suffix()
+            ),
+        )?;
+    }
+    Ok(())
 }
 
 fn run_label_pairs(args: &RunArgs) -> Result<Vec<(String, J)>, CmdError> {
@@ -851,15 +961,30 @@ pub async fn run_run(
     };
     let body = doc_json_bytes(&pod_doc)?;
     let pods = ctx.resolve_resource("pod").await?;
+    let render_resource = qualified_singular_name(&pods);
     if args.dry_run != DryRunMode::Client {
         let options = CreateOptions {
             dry_run: args.dry_run.api_value().map(str::to_owned),
             accept: Some(MIME_JSON.to_owned()),
             ..CreateOptions::default()
         };
-        client
+        let response = client
             .create(&pods.gvr(), Some(namespace.as_str()), &body, &options)
             .await?;
+        if args.output.is_some() {
+            let returned = if response.body().is_empty() {
+                pod_doc
+            } else {
+                response.json_doc()?
+            };
+            if render_doc_output(&render_resource, &returned, args.output.as_deref(), out)? {
+                return Ok(());
+            }
+        }
+    } else if args.output.is_some()
+        && render_doc_output(&render_resource, &pod_doc, args.output.as_deref(), out)?
+    {
+        return Ok(());
     }
     write_line(
         out,

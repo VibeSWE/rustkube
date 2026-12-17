@@ -765,6 +765,7 @@ def build_base_env(
             "KUBE_OUTPUT_HOSTBIN": str(bin_dir),
             "KUBE_OUTPUT_BINPATH": str(bin_dir),
             "KUBE_TEMP": str(workdir / "tmp"),
+            "TMPDIR": str(workdir / "tmp"),
             "HARNESS_BIN_DIR": str(bin_dir),
             "PATH": f"{bin_dir}:{env.get('PATH', '')}",
             "SUPPORTED_RESOURCES": "*",
@@ -952,6 +953,9 @@ def cmd_run(args: argparse.Namespace) -> int:
             (workdir / subdir).mkdir(parents=True, exist_ok=True)
         _link_kubectl(bin_dir, kctl_abs)
         cluster.start()
+        apiserver_crt = workdir / "certs" / "apiserver.crt"
+        if apiserver_crt.is_file():
+            shutil.copy2(apiserver_crt, workdir / "tmp" / "apiserver.crt")
         if not args.skip_cluster:
             cluster.bootstrap_node(compare_go if compare_go else kctl_abs)
         base_env = build_base_env(

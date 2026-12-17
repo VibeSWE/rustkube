@@ -8,7 +8,7 @@ use kctl_client::{CreateOptions, Gvr, ListOptions, PatchType, UpdateOptions};
 use kctl_cmd_core::context::CommandContext;
 use kctl_cmd_core::error::CmdError;
 use kctl_cmd_core::manifest::{
-    DryRunMode, collect_source_docs, require_doc_name, set_metadata_string,
+    DryRunMode, collect_all_source_docs, collect_source_docs, require_doc_name, set_metadata_string,
 };
 use kctl_dyndoc::ScratchBuf;
 use kctl_wire::MIME_JSON;
@@ -81,6 +81,12 @@ pub struct CertificateArgs {
     pub reason: Option<String>,
     /// Dry-run execution mode.
     pub dry_run: DryRunMode,
+    /// Optional manifest file (`-f`/`--filename`) containing CertificateSigningRequests.
+    pub filename: Option<PathBuf>,
+    /// Additional manifest files containing CertificateSigningRequests.
+    pub extra_filenames: Vec<PathBuf>,
+    /// Recurse into directories supplied via filenames.
+    pub filename_recursive: bool,
 }
 
 /// Executes `auth can-i` and writes `yes`/`no` (or a rules table for `--list`).
@@ -569,13 +575,27 @@ pub async fn run_certificate(
 ) -> Result<(), CmdError> {
     let client = ctx.require_client()?;
     let decision = args.decision.unwrap_or(CertificateDecision::Approve);
-    if args.csr_name.trim().is_empty() {
-        return Err(crate::util::usage_error(
-            "certificate requires a CertificateSigningRequest name",
-        ));
-    }
+    let has_sources = args.filename.is_some() || !args.extra_filenames.is_empty();
+    let names: Vec<String> = if has_sources {
+        let docs = collect_all_source_docs(
+            args.filename.as_deref(),
+            &args.extra_filenames,
+            args.filename_recursive,
+            None,
+            None,
+        )?;
+        docs.iter()
+            .map(require_doc_name)
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        if args.csr_name.trim().is_empty() {
+            return Err(crate::util::usage_error(
+                "certificate requires a CertificateSigningRequest name",
+            ));
+        }
+        vec![args.csr_name.clone()]
+    };
     let gvr = Gvr::new("certificates.k8s.io", "v1", "certificatesigningrequests");
-    let live = get_json(client, &gvr, None, &args.csr_name).await?;
     let (condition_type, default_reason) = match decision {
         CertificateDecision::Approve => ("Approved", "KubectlApprove"),
         CertificateDecision::Deny => ("Denied", "KubectlDeny"),
@@ -585,52 +605,55 @@ pub async fn run_certificate(
         .as_deref()
         .filter(|value| !value.is_empty())
         .unwrap_or(default_reason);
-    let mut conditions: Vec<J> = live
-        .get_field(live.root(), "status")
-        .and_then(|status| live.get_field(status, "conditions"))
-        .map(|conditions| {
-            array_nodes(&live, conditions)
-                .into_iter()
-                .map(|node| node_j(&live, node))
-                .collect()
-        })
-        .unwrap_or_default();
-    conditions.push(J::obj(vec![
-        ("type", J::s(condition_type)),
-        ("status", J::s("True")),
-        ("reason", J::s(reason)),
-        (
-            "message",
-            J::s(format!("This CSR was {condition_type} by kctl")),
-        ),
-        ("lastUpdateTime", J::s(crate::util::now_rfc3339())),
-    ]));
-    let patch = j_doc(&J::obj(vec![(
-        "status",
-        J::obj(vec![("conditions", J::arr(conditions))]),
-    )]))?;
-    patch_object(
-        client,
-        &gvr,
-        None,
-        &args.csr_name,
-        &patch,
-        PatchType::Merge,
-        args.dry_run.api_value(),
-    )
-    .await?;
     let verb = match decision {
         CertificateDecision::Approve => "approved",
         CertificateDecision::Deny => "denied",
     };
-    write_line(
-        out,
-        &format!(
-            "certificatesigningrequest/{}{} {verb}",
-            args.csr_name,
-            args.dry_run.status_suffix()
-        ),
-    )
+    for csr_name in &names {
+        let live = get_json(client, &gvr, None, csr_name).await?;
+        let mut conditions: Vec<J> = live
+            .get_field(live.root(), "status")
+            .and_then(|status| live.get_field(status, "conditions"))
+            .map(|conditions| {
+                array_nodes(&live, conditions)
+                    .into_iter()
+                    .map(|node| node_j(&live, node))
+                    .collect()
+            })
+            .unwrap_or_default();
+        conditions.push(J::obj(vec![
+            ("type", J::s(condition_type)),
+            ("status", J::s("True")),
+            ("reason", J::s(reason)),
+            (
+                "message",
+                J::s(format!("This CSR was {condition_type} by kctl")),
+            ),
+            ("lastUpdateTime", J::s(crate::util::now_rfc3339())),
+        ]));
+        let patch = j_doc(&J::obj(vec![(
+            "status",
+            J::obj(vec![("conditions", J::arr(conditions))]),
+        )]))?;
+        patch_object(
+            client,
+            &gvr,
+            None,
+            csr_name,
+            &patch,
+            PatchType::Merge,
+            args.dry_run.api_value(),
+        )
+        .await?;
+        write_line(
+            out,
+            &format!(
+                "certificatesigningrequest/{csr_name}{} {verb}",
+                args.dry_run.status_suffix()
+            ),
+        )?;
+    }
+    Ok(())
 }
 
 /// Executes `cluster-info` and prints the control plane URL and CoreDNS/metrics services.

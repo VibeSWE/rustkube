@@ -125,6 +125,20 @@ fn table_result_is_empty(docs: &[DynDoc], table: Option<&Table>) -> bool {
     table.is_none_or(|table| table.rows.is_empty())
 }
 
+fn is_structured_output(format: &OutputFormat) -> bool {
+    matches!(
+        format,
+        OutputFormat::Json
+            | OutputFormat::Yaml
+            | OutputFormat::JsonPath(_)
+            | OutputFormat::JsonPathAsJson(_)
+            | OutputFormat::GoTemplate(_)
+            | OutputFormat::GoTemplateFile(_)
+            | OutputFormat::CustomColumns(_)
+            | OutputFormat::CustomColumnsFile(_)
+    )
+}
+
 #[allow(clippy::print_stderr)]
 fn emit_no_resources_found(namespace: Option<&str>) {
     match namespace {
@@ -196,6 +210,55 @@ pub async fn run_get(
         output.sort_by = args.sort_by.clone();
     }
     let multiple = requests.len() > 1;
+    if multiple && !args.watch && is_structured_output(&output.format) {
+        let mut docs: Vec<DynDoc> = Vec::new();
+        for request in requests {
+            let resource = &request.resource;
+            let gvr = resource.gvr();
+            let namespace = if resource.is_namespaced() {
+                if args.all_namespaces {
+                    None
+                } else {
+                    Some(ctx.effective_namespace(args.namespace.as_deref()))
+                }
+            } else {
+                None
+            };
+            if request.names.is_empty() {
+                let opts = ListOptions {
+                    label_selector: args.selector.clone(),
+                    field_selector: args.field_selector.clone(),
+                    chunk_size: args.chunk_size,
+                    ..ListOptions::default()
+                };
+                let mut listed = client
+                    .list_all_pages(&gvr, namespace.as_deref(), &opts)
+                    .await?;
+                docs.append(&mut listed);
+            } else {
+                for name in &request.names {
+                    let opts = GetOptions {
+                        subresource: args.subresource.clone(),
+                        as_table: false,
+                        accept: Some(MIME_JSON.to_owned()),
+                        ..GetOptions::default()
+                    };
+                    let response = match client.get(&gvr, namespace.as_deref(), name, &opts).await {
+                        Ok(response) => response,
+                        Err(error)
+                            if args.ignore_not_found
+                                && error.kind() == kctl_client::ClientErrorKind::NotFound =>
+                        {
+                            continue;
+                        }
+                        Err(error) => return Err(CmdError::from(error)),
+                    };
+                    docs.push(response.json_doc()?);
+                }
+            }
+        }
+        return render_output_list(&docs, None, "", args.all_namespaces, true, &output, out);
+    }
     let mut printed_table = false;
     for request in requests {
         let resource = &request.resource;

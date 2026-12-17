@@ -669,5 +669,6 @@ async fn undo_rollout(
         PatchType::Merge,
         args.dry_run.api_value(),
     )
-    .await
+    .await?;
+    Ok(())
 }
