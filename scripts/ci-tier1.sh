@@ -325,9 +325,11 @@ elif want test || [[ "$tier1_part" == test-rest ]]; then
         done
     fi
     # Prune stale snapshot binaries before building runtime helpers so warm
-    # snapshots never leak pre-rename binaries.
+    # snapshots never leak pre-rename binaries. Also ensure CARGO_TARGET_TMPDIR
+    # exists when warm `target/debug` caches are restored without `target/tmp`.
     rm -f target/debug/rustkube-anchor target/debug/rustkube-launch \
           target/forge/debug/rustkube-anchor target/forge/debug/rustkube-launch
+    mkdir -p "${cargo_target_dir}/tmp" target/forge/tmp
     resolve_forge_cmd
     if [[ -n "${CI_TIER1_SHARD:-}" ]]; then
         # Sharded CI: each package's own CARGO_BIN_EXE_* binaries are built
