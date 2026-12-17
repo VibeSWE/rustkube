@@ -559,6 +559,19 @@ class Rendering(unittest.TestCase):
         self.assertIn("StandardOutput=append:/w/s.log\n", txt)
         self.assertIn("Environment=RUST_LOG=info\n", txt)
         self.assertIn("Environment=RK_MVCC_STATS_SECS=10\n", txt)
+        txt_argv0 = t.unit_file_text(
+            ["/opt/b/rustkube-server-single", "server", "--spawn-runtime"],
+            "/w/s.log",
+            "/w",
+            "rk two-node abc server",
+            None,
+            "control-group",
+            argv0="kubelet",
+        )
+        self.assertIn("ExecStart=@/opt/b/rustkube-server-single kubelet server --spawn-runtime\n", txt_argv0)
+        for bad_argv0 in ("", "a b", "kubelet;rm", "../kubelet"):
+            with self.assertRaises(t.HarnessError):
+                t.unit_file_text(["/x", "server"], "/l", "/w", "d", None, "control-group", argv0=bad_argv0)
         for bad_argv in (["/x", "a b"], ["/x", "%n"], ["/x", "$HOME"], ["/x", "a;b"], ["/x", 'a"b']):
             with self.assertRaises(t.HarnessError):
                 t.unit_file_text(bad_argv, "/l", "/w", "d", None, "process")
@@ -579,6 +592,10 @@ class Rendering(unittest.TestCase):
                 t._start_unit(u, argv, "/w/l", "/w", "desc")
                 self.assertEqual(calls[-1][0], "systemd-run")  # default argv: transient, unchanged
                 self.assertFalse(os.path.exists(os.path.join(d, u)))
+                u_conf = "rk2n-abcd1234-agent-agent.service"
+                t._start_unit(u_conf, t.agent_argv(plan()), "/w/l", "/w", "desc", argv0="kubelet")
+                self.assertEqual(calls[-1], ["systemctl", "start", u_conf])
+                self.assertIn("ExecStart=@/opt/rk/bin/rustkube kubelet agent ", open(os.path.join(d, u_conf)).read())
                 t._start_unit(u, [a for a in argv if a != "--stop-runtime-on-exit"], "/w/l", "/w", "desc")
                 self.assertEqual(calls[-1], ["systemctl", "start", u])
                 self.assertIn("KillMode=process\n", open(os.path.join(d, u)).read())

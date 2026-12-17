@@ -13,8 +13,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rk_metrics::{MetricType, MetricsEncoder};
-
 use crate::stats::{
     parse_kv_u64, read_cgroup_v2_cpu, read_cgroup_v2_memory,
     read_cgroup_v2_root_memory_stat_working_set, read_proc_meminfo_working_set,
@@ -215,6 +213,85 @@ pub struct CadvisorContainerStats {
     pub fs_usage_bytes: u64,
 }
 
+/// Node-level filesystem capacity, inode, and block-I/O stats emitted on `id="/"`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CadvisorFsDeviceStats {
+    /// Block device label (e.g. `"/dev/sda1"`, `"/dev/nvme0n1p1"`).
+    pub device: String,
+    /// Total filesystem capacity in bytes (`statvfs` `f_blocks * f_frsize`).
+    pub limit_bytes: u64,
+    /// Used filesystem bytes (`statvfs` `(f_blocks - f_bfree) * f_frsize`).
+    pub usage_bytes: u64,
+    /// Total inodes (`statvfs` `f_files`).
+    pub inodes_total: u64,
+    /// Free inodes (`statvfs` `f_ffree`).
+    pub inodes_free: u64,
+    /// Cumulative completed reads (`/proc/diskstats` field 1).
+    pub reads_total: u64,
+    /// Cumulative merged reads (`/proc/diskstats` field 2).
+    pub reads_merged_total: u64,
+    /// Cumulative sectors read (`/proc/diskstats` field 3).
+    pub sector_reads_total: u64,
+    /// Cumulative seconds spent reading (`/proc/diskstats` field 4 / 1000.0).
+    pub read_seconds_total: f64,
+    /// Cumulative completed writes (`/proc/diskstats` field 5).
+    pub writes_total: u64,
+    /// Cumulative merged writes (`/proc/diskstats` field 6).
+    pub writes_merged_total: u64,
+    /// Cumulative sectors written (`/proc/diskstats` field 7).
+    pub sector_writes_total: u64,
+    /// Cumulative seconds spent writing (`/proc/diskstats` field 8 / 1000.0).
+    pub write_seconds_total: f64,
+    /// I/Os currently in progress (`/proc/diskstats` field 9).
+    pub io_current: u64,
+    /// Cumulative seconds spent doing I/Os (`/proc/diskstats` field 10 / 1000.0).
+    pub io_time_seconds_total: f64,
+    /// Cumulative weighted seconds spent doing I/Os (`/proc/diskstats` field 11 / 1000.0).
+    pub io_time_weighted_seconds_total: f64,
+}
+
+/// Network interface statistics parsed from `/proc/net/dev` or `/proc/<pid>/net/dev`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CadvisorNetInterfaceStats {
+    /// Network interface name (e.g. `"eth0"`, `"ens5"`).
+    pub interface: String,
+    /// Cumulative received bytes (`rx_bytes`).
+    pub receive_bytes_total: u64,
+    /// Cumulative received packets (`rx_packets`).
+    pub receive_packets_total: u64,
+    /// Cumulative receive errors (`rx_errs`).
+    pub receive_errors_total: u64,
+    /// Cumulative dropped receive packets (`rx_drop`).
+    pub receive_packets_dropped_total: u64,
+    /// Cumulative transmitted bytes (`tx_bytes`).
+    pub transmit_bytes_total: u64,
+    /// Cumulative transmitted packets (`tx_packets`).
+    pub transmit_packets_total: u64,
+    /// Cumulative transmit errors (`tx_errs`).
+    pub transmit_errors_total: u64,
+    /// Cumulative dropped transmit packets (`tx_drop`).
+    pub transmit_packets_dropped_total: u64,
+}
+
+/// Per-pod sandbox (`container="POD"`) network statistics from `/proc/<pid>/net/dev`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CadvisorPodNetworkStats {
+    /// Canonical pod cgroup path with leading `/` (e.g. `"/rustkube/pod-<uid>"`).
+    pub id: String,
+    /// Pod runtime / sandbox name (`name` label).
+    pub name: String,
+    /// Sandbox image (`image` label).
+    pub image: String,
+    /// Pod namespace (`namespace` label).
+    pub namespace: String,
+    /// Pod name (`pod` label).
+    pub pod: String,
+    /// Container label (upstream cAdvisor uses `"POD"` for pod-level network metrics).
+    pub container: String,
+    /// Non-loopback network interfaces inside the pod network namespace.
+    pub interfaces: Vec<CadvisorNetInterfaceStats>,
+}
+
 /// Complete `/metrics/cadvisor` snapshot collected on demand.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CadvisorSnapshot {
@@ -222,6 +299,12 @@ pub struct CadvisorSnapshot {
     pub node_cpu_usage_seconds: Option<f64>,
     /// Node-level working set in bytes (emitted with `id="/"`).
     pub node_memory_working_set_bytes: Option<u64>,
+    /// Node-level filesystem capacity, inode, and block-I/O stats (emitted with `id="/"`).
+    pub node_fs: Vec<CadvisorFsDeviceStats>,
+    /// Node-level network interface stats (emitted with `id="/"`).
+    pub node_network: Vec<CadvisorNetInterfaceStats>,
+    /// Per-pod sandbox (`container="POD"`) network interface stats.
+    pub pod_network: Vec<CadvisorPodNetworkStats>,
     /// Per-container cAdvisor stats (deterministically ordered).
     pub containers: Vec<CadvisorContainerStats>,
 }
@@ -746,6 +829,351 @@ pub fn collect_container_cgroup(
     }
 }
 
+/// Parsed Linux `/proc/diskstats` line.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProcDiskStatEntry {
+    /// Block device major number.
+    pub major: u64,
+    /// Block device minor number.
+    pub minor: u64,
+    /// Kernel block device name (e.g. `"sda1"`, `"nvme0n1p1"`).
+    pub name: String,
+    /// Completed reads (field 1).
+    pub reads_total: u64,
+    /// Merged reads (field 2).
+    pub reads_merged_total: u64,
+    /// Sectors read (field 3).
+    pub sector_reads_total: u64,
+    /// Milliseconds spent reading (field 4).
+    pub read_time_ms: u64,
+    /// Completed writes (field 5).
+    pub writes_total: u64,
+    /// Merged writes (field 6).
+    pub writes_merged_total: u64,
+    /// Sectors written (field 7).
+    pub sector_writes_total: u64,
+    /// Milliseconds spent writing (field 8).
+    pub write_time_ms: u64,
+    /// I/Os currently in progress (field 9).
+    pub io_current: u64,
+    /// Milliseconds spent doing I/Os (field 10).
+    pub io_time_ms: u64,
+    /// Weighted milliseconds spent doing I/Os (field 11).
+    pub io_time_weighted_ms: u64,
+}
+
+fn ms_to_seconds(ms: u64) -> f64 {
+    #[allow(clippy::cast_precision_loss)]
+    {
+        (ms as f64) / 1_000.0
+    }
+}
+
+/// Parse `/proc/net/dev` or `/proc/<pid>/net/dev` text into sorted interface stats.
+///
+/// Loopback (`"lo"`) is skipped unless `include_loopback` is `true`, matching
+/// upstream cAdvisor's container/pod network collector.
+#[must_use]
+pub fn parse_proc_net_dev(text: &str, include_loopback: bool) -> Vec<CadvisorNetInterfaceStats> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Some((iface_raw, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let iface = iface_raw.trim();
+        if iface.is_empty()
+            || iface.contains(' ')
+            || iface.contains('|')
+            || (!include_loopback && iface == "lo")
+        {
+            continue;
+        }
+        let mut fields = [0u64; 12];
+        let mut count = 0usize;
+        let mut ok = true;
+        for tok in rest.split_whitespace().take(12) {
+            let Ok(v) = tok.parse::<u64>() else {
+                ok = false;
+                break;
+            };
+            if let Some(slot) = fields.get_mut(count) {
+                *slot = v;
+            }
+            count += 1;
+        }
+        if !ok || count < 12 {
+            continue;
+        }
+        let [
+            receive_bytes_total,
+            receive_packets_total,
+            receive_errors_total,
+            receive_packets_dropped_total,
+            _,
+            _,
+            _,
+            _,
+            transmit_bytes_total,
+            transmit_packets_total,
+            transmit_errors_total,
+            transmit_packets_dropped_total,
+        ] = fields;
+        out.push(CadvisorNetInterfaceStats {
+            interface: iface.to_owned(),
+            receive_bytes_total,
+            receive_packets_total,
+            receive_errors_total,
+            receive_packets_dropped_total,
+            transmit_bytes_total,
+            transmit_packets_total,
+            transmit_errors_total,
+            transmit_packets_dropped_total,
+        });
+    }
+    out.sort_by(|a, b| a.interface.cmp(&b.interface));
+    out
+}
+
+/// Read network interface statistics from `net_dev_path` (`/proc/net/dev`).
+///
+/// Excludes `"lo"` when any non-loopback interface exists; falls back to
+/// including `"lo"` only when `fallback_loopback` is `true` and no non-loopback
+/// interfaces are present.
+#[must_use]
+pub fn read_proc_net_dev(
+    net_dev_path: &Path,
+    fallback_loopback: bool,
+) -> Vec<CadvisorNetInterfaceStats> {
+    read_small_text_with(net_dev_path, |text| {
+        let mut ifaces = parse_proc_net_dev(text, false);
+        if ifaces.is_empty() && fallback_loopback {
+            ifaces = parse_proc_net_dev(text, true);
+        }
+        Ok(ifaces)
+    })
+    .unwrap_or_default()
+}
+
+/// Read non-loopback network interface stats for a pod from `/proc/<pid>/net/dev`.
+#[must_use]
+pub fn read_proc_pid_net_dev(proc_root: &Path, pid: u32) -> Vec<CadvisorNetInterfaceStats> {
+    let path = proc_root.join(pid.to_string()).join("net/dev");
+    read_proc_net_dev(&path, false)
+}
+
+/// Return the first positive PID listed in `<cgroup_dir>/cgroup.procs`, if any.
+#[must_use]
+pub fn read_cgroup_first_pid(cgroup_dir: &Path) -> Option<u32> {
+    read_small_text_with(&cgroup_dir.join("cgroup.procs"), |text| {
+        for line in text.lines() {
+            if let Ok(pid) = line.trim().parse::<u32>() {
+                if pid > 0 {
+                    return Ok(Some(pid));
+                }
+            }
+        }
+        Ok(None)
+    })
+    .ok()
+    .flatten()
+}
+
+/// Parse Linux `/proc/diskstats` text.
+#[must_use]
+pub fn parse_proc_diskstats(text: &str) -> Vec<ProcDiskStatEntry> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(maj_s), Some(min_s), Some(name)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let (Ok(major), Ok(minor)) = (maj_s.parse::<u64>(), min_s.parse::<u64>()) else {
+            continue;
+        };
+        let mut nums = [0u64; 11];
+        let mut count = 0usize;
+        let mut ok = true;
+        for tok in parts.take(11) {
+            let Ok(v) = tok.parse::<u64>() else {
+                ok = false;
+                break;
+            };
+            if let Some(slot) = nums.get_mut(count) {
+                *slot = v;
+            }
+            count += 1;
+        }
+        if !ok || count < 11 {
+            continue;
+        }
+        let [
+            reads_total,
+            reads_merged_total,
+            sector_reads_total,
+            read_time_ms,
+            writes_total,
+            writes_merged_total,
+            sector_writes_total,
+            write_time_ms,
+            io_current,
+            io_time_ms,
+            io_time_weighted_ms,
+        ] = nums;
+        out.push(ProcDiskStatEntry {
+            major,
+            minor,
+            name: name.to_owned(),
+            reads_total,
+            reads_merged_total,
+            sector_reads_total,
+            read_time_ms,
+            writes_total,
+            writes_merged_total,
+            sector_writes_total,
+            write_time_ms,
+            io_current,
+            io_time_ms,
+            io_time_weighted_ms,
+        });
+    }
+    out
+}
+
+/// Extract the block device path (e.g. `"/dev/nvme0n1p1"`) mounted at `"/"`
+/// from `/proc/mounts` text.
+#[must_use]
+pub fn parse_root_mount_device(mounts_text: &str) -> Option<String> {
+    let mut found = None;
+    for line in mounts_text.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(src), Some(target)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if target == "/" && src.starts_with("/dev/") {
+            found = Some(src.to_owned());
+        }
+    }
+    found
+}
+
+fn match_diskstat<'a>(
+    entries: &'a [ProcDiskStatEntry],
+    dev_maj_min: Option<(u64, u64)>,
+    mount_device: Option<&str>,
+) -> Option<&'a ProcDiskStatEntry> {
+    if let Some((maj, min)) = dev_maj_min {
+        if let Some(e) = entries.iter().find(|e| e.major == maj && e.minor == min) {
+            return Some(e);
+        }
+    }
+    if let Some(dev_path) = mount_device {
+        let candidates = [
+            std::fs::read_link(dev_path).ok(),
+            Some(PathBuf::from(dev_path)),
+        ];
+        for cand in candidates.into_iter().flatten() {
+            if let Some(name) = cand.file_name().and_then(|s| s.to_str()) {
+                if let Some(e) = entries.iter().find(|e| e.name == name) {
+                    return Some(e);
+                }
+            }
+        }
+    }
+    entries
+        .iter()
+        .find(|e| !e.name.starts_with("loop") && !e.name.starts_with("ram"))
+        .or_else(|| entries.first())
+}
+
+/// Read node-level root filesystem capacity, inode counts, and `/proc/diskstats`
+/// I/O counters for `fs_path` (normally `"/"`).
+#[must_use]
+pub fn read_node_fs_stats(proc_root: &Path, fs_path: &Path) -> Option<CadvisorFsDeviceStats> {
+    let vfs = rustix::fs::statvfs(fs_path).ok()?;
+    let unit = if vfs.f_frsize == 0 {
+        vfs.f_bsize
+    } else {
+        vfs.f_frsize
+    };
+    let limit_bytes = vfs.f_blocks.saturating_mul(unit);
+    let usage_bytes = vfs
+        .f_blocks
+        .saturating_sub(vfs.f_bfree)
+        .saturating_mul(unit);
+    let inodes_total = vfs.f_files;
+    let inodes_free = vfs.f_ffree;
+
+    let dev_maj_min = rustix::fs::stat(fs_path).ok().map(|st| {
+        (
+            u64::from(rustix::fs::major(st.st_dev)),
+            u64::from(rustix::fs::minor(st.st_dev)),
+        )
+    });
+    let mount_device = read_small_text_with(&proc_root.join("mounts"), |s| {
+        Ok(parse_root_mount_device(s))
+    })
+    .ok()
+    .flatten();
+    let diskstats = read_small_text_with(&proc_root.join("diskstats"), |s| {
+        Ok(parse_proc_diskstats(s))
+    })
+    .unwrap_or_default();
+
+    let matched = match_diskstat(&diskstats, dev_maj_min, mount_device.as_deref());
+    let device = matched
+        .map(|d| format!("/dev/{}", d.name))
+        .or(mount_device)
+        .unwrap_or_else(|| "/dev/root".to_owned());
+
+    let (
+        reads_total,
+        reads_merged_total,
+        sector_reads_total,
+        read_seconds_total,
+        writes_total,
+        writes_merged_total,
+        sector_writes_total,
+        write_seconds_total,
+        io_current,
+        io_time_seconds_total,
+        io_time_weighted_seconds_total,
+    ) = matched.map_or((0, 0, 0, 0.0, 0, 0, 0, 0.0, 0, 0.0, 0.0), |d| {
+        (
+            d.reads_total,
+            d.reads_merged_total,
+            d.sector_reads_total,
+            ms_to_seconds(d.read_time_ms),
+            d.writes_total,
+            d.writes_merged_total,
+            d.sector_writes_total,
+            ms_to_seconds(d.write_time_ms),
+            d.io_current,
+            ms_to_seconds(d.io_time_ms),
+            ms_to_seconds(d.io_time_weighted_ms),
+        )
+    });
+
+    Some(CadvisorFsDeviceStats {
+        device,
+        limit_bytes,
+        usage_bytes,
+        inodes_total,
+        inodes_free,
+        reads_total,
+        reads_merged_total,
+        sector_reads_total,
+        read_seconds_total,
+        writes_total,
+        writes_merged_total,
+        sector_writes_total,
+        write_seconds_total,
+        io_current,
+        io_time_seconds_total,
+        io_time_weighted_seconds_total,
+    })
+}
+
 /// Read root node CPU seconds and memory working set for the cAdvisor `/` series.
 #[must_use]
 pub fn read_node_root_stats(
@@ -772,1112 +1200,8 @@ pub fn read_node_root_stats(
     (cpu, mem)
 }
 
-/// Encode a full [`CadvisorSnapshot`] into Prometheus text exposition format
-/// 0.0.4 (`/metrics/cadvisor`).
-pub fn encode(snapshot: &CadvisorSnapshot, out: &mut String) {
-    out.clear();
-    let mut encoder = MetricsEncoder::new();
-    let _encoded = encoder.encode_custom_to_fmt(out, |mw| {
-        mw.write_header(
-            "cadvisor_version_info",
-            "A metric with a constant '1' value labeled by kernel version, OS version, docker version, cadvisor version & cadvisor revision.",
-            MetricType::Gauge,
-        )?;
-        mw.write_gauge_sample(
-            "cadvisor_version_info",
-            &[("cadvisorVersion", "rustkube-native")],
-            1,
-        )?;
-
-        encode_blkio_and_fs(mw, &snapshot.containers)?;
-        encode_cpu(mw, snapshot)?;
-        encode_lifecycle_and_procs(mw, &snapshot.containers)?;
-        encode_memory(mw, snapshot)?;
-        encode_spec(mw, &snapshot.containers)?;
-        Ok(())
-    });
-}
-
-fn base_labels(c: &CadvisorContainerStats) -> [(&'static str, &str); 6] {
-    [
-        ("container", c.container.as_str()),
-        ("id", c.id.as_str()),
-        ("image", c.image.as_str()),
-        ("name", c.name.as_str()),
-        ("namespace", c.namespace.as_str()),
-        ("pod", c.pod.as_str()),
-    ]
-}
-
-fn as_i64(v: u64) -> i64 {
-    i64::try_from(v).unwrap_or(i64::MAX)
-}
-
-fn encode_blkio_and_fs<S: rk_metrics::FlushSink>(
-    mw: &mut rk_metrics::MetricWriter<'_, S>,
-    containers: &[CadvisorContainerStats],
-) -> Result<(), S::Error> {
-    if containers.is_empty() {
-        return Ok(());
-    }
-
-    mw.write_header(
-        "container_blkio_device_usage_total",
-        "Blkio Device bytes usage",
-        MetricType::Counter,
-    )?;
-    for c in containers {
-        if c.blkio.is_empty() {
-            mw.write_counter_sample(
-                "container_blkio_device_usage_total",
-                &[
-                    ("container", &c.container),
-                    ("device", ""),
-                    ("id", &c.id),
-                    ("image", &c.image),
-                    ("major", "0"),
-                    ("minor", "0"),
-                    ("name", &c.name),
-                    ("namespace", &c.namespace),
-                    ("operation", "Total"),
-                    ("pod", &c.pod),
-                ],
-                0,
-            )?;
-        } else {
-            for dev in &c.blkio {
-                let maj = dev.major.to_string();
-                let min = dev.minor.to_string();
-                let total = dev.read_bytes.saturating_add(dev.write_bytes);
-                for (op, val) in [
-                    ("Read", dev.read_bytes),
-                    ("Total", total),
-                    ("Write", dev.write_bytes),
-                ] {
-                    mw.write_counter_sample(
-                        "container_blkio_device_usage_total",
-                        &[
-                            ("container", &c.container),
-                            ("device", &dev.device),
-                            ("id", &c.id),
-                            ("image", &c.image),
-                            ("major", &maj),
-                            ("minor", &min),
-                            ("name", &c.name),
-                            ("namespace", &c.namespace),
-                            ("operation", op),
-                            ("pod", &c.pod),
-                        ],
-                        val,
-                    )?;
-                }
-            }
-        }
-    }
-
-    encode_fs_counter(
-        mw,
-        containers,
-        "container_fs_reads_bytes_total",
-        "Cumulative count of bytes read",
-        |d| d.read_bytes,
-    )?;
-    encode_fs_counter(
-        mw,
-        containers,
-        "container_fs_reads_total",
-        "Cumulative count of reads completed",
-        |d| d.read_ops,
-    )?;
-
-    mw.write_header(
-        "container_fs_usage_bytes",
-        "Number of bytes that are consumed by the container on this filesystem.",
-        MetricType::Gauge,
-    )?;
-    for c in containers {
-        let dev = c.blkio.first().map_or("", |d| d.device.as_str());
-        mw.write_gauge_sample(
-            "container_fs_usage_bytes",
-            &[
-                ("container", &c.container),
-                ("device", dev),
-                ("id", &c.id),
-                ("image", &c.image),
-                ("name", &c.name),
-                ("namespace", &c.namespace),
-                ("pod", &c.pod),
-            ],
-            as_i64(c.fs_usage_bytes),
-        )?;
-    }
-
-    encode_fs_counter(
-        mw,
-        containers,
-        "container_fs_writes_bytes_total",
-        "Cumulative count of bytes written",
-        |d| d.write_bytes,
-    )?;
-    encode_fs_counter(
-        mw,
-        containers,
-        "container_fs_writes_total",
-        "Cumulative count of writes completed",
-        |d| d.write_ops,
-    )?;
-    Ok(())
-}
-
-fn encode_fs_counter<S: rk_metrics::FlushSink>(
-    mw: &mut rk_metrics::MetricWriter<'_, S>,
-    containers: &[CadvisorContainerStats],
-    name: &str,
-    help: &str,
-    field: impl Fn(&CadvisorBlkioDevice) -> u64,
-) -> Result<(), S::Error> {
-    mw.write_header(name, help, MetricType::Counter)?;
-    for c in containers {
-        if c.blkio.is_empty() {
-            mw.write_counter_sample(
-                name,
-                &[
-                    ("container", &c.container),
-                    ("device", ""),
-                    ("id", &c.id),
-                    ("image", &c.image),
-                    ("name", &c.name),
-                    ("namespace", &c.namespace),
-                    ("pod", &c.pod),
-                ],
-                0,
-            )?;
-        } else {
-            for dev in &c.blkio {
-                mw.write_counter_sample(
-                    name,
-                    &[
-                        ("container", &c.container),
-                        ("device", &dev.device),
-                        ("id", &c.id),
-                        ("image", &c.image),
-                        ("name", &c.name),
-                        ("namespace", &c.namespace),
-                        ("pod", &c.pod),
-                    ],
-                    field(dev),
-                )?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn encode_cpu<S: rk_metrics::FlushSink>(
-    mw: &mut rk_metrics::MetricWriter<'_, S>,
-    snapshot: &CadvisorSnapshot,
-) -> Result<(), S::Error> {
-    let containers = &snapshot.containers;
-
-    if containers.iter().any(|c| c.cpu_cfs_periods_total.is_some()) {
-        mw.write_header(
-            "container_cpu_cfs_periods_total",
-            "Number of elapsed enforcement period intervals.",
-            MetricType::Counter,
-        )?;
-        for c in containers {
-            if let Some(v) = c.cpu_cfs_periods_total {
-                mw.write_counter_sample("container_cpu_cfs_periods_total", &base_labels(c), v)?;
-            }
-        }
-    }
-    if containers
-        .iter()
-        .any(|c| c.cpu_cfs_throttled_periods_total.is_some())
-    {
-        mw.write_header(
-            "container_cpu_cfs_throttled_periods_total",
-            "Number of throttled period intervals.",
-            MetricType::Counter,
-        )?;
-        for c in containers {
-            if let Some(v) = c.cpu_cfs_throttled_periods_total {
-                mw.write_counter_sample(
-                    "container_cpu_cfs_throttled_periods_total",
-                    &base_labels(c),
-                    v,
-                )?;
-            }
-        }
-    }
-    if containers
-        .iter()
-        .any(|c| c.cpu_cfs_throttled_seconds_total.is_some())
-    {
-        mw.write_header(
-            "container_cpu_cfs_throttled_seconds_total",
-            "Total time duration the container has been throttled.",
-            MetricType::Counter,
-        )?;
-        for c in containers {
-            if let Some(v) = c.cpu_cfs_throttled_seconds_total {
-                mw.write_float_gauge_sample(
-                    "container_cpu_cfs_throttled_seconds_total",
-                    &base_labels(c),
-                    v,
-                )?;
-            }
-        }
-    }
-
-    if !containers.is_empty() {
-        mw.write_header(
-            "container_cpu_system_seconds_total",
-            "Cumulative system cpu time consumed in seconds.",
-            MetricType::Counter,
-        )?;
-        for c in containers {
-            mw.write_float_gauge_sample(
-                "container_cpu_system_seconds_total",
-                &base_labels(c),
-                c.cpu_system_seconds_total,
-            )?;
-        }
-    }
-
-    if snapshot.node_cpu_usage_seconds.is_some() || !containers.is_empty() {
-        mw.write_header(
-            "container_cpu_usage_seconds_total",
-            "Cumulative cpu time consumed in seconds.",
-            MetricType::Counter,
-        )?;
-        if let Some(cpu) = snapshot.node_cpu_usage_seconds {
-            mw.write_float_gauge_sample(
-                "container_cpu_usage_seconds_total",
-                &[
-                    ("container", ""),
-                    ("id", "/"),
-                    ("image", ""),
-                    ("name", ""),
-                    ("namespace", ""),
-                    ("pod", ""),
-                ],
-                cpu,
-            )?;
-        }
-        for c in containers {
-            mw.write_float_gauge_sample(
-                "container_cpu_usage_seconds_total",
-                &base_labels(c),
-                c.cpu_usage_seconds_total,
-            )?;
-        }
-    }
-
-    if !containers.is_empty() {
-        mw.write_header(
-            "container_cpu_user_seconds_total",
-            "Cumulative user cpu time consumed in seconds.",
-            MetricType::Counter,
-        )?;
-        for c in containers {
-            mw.write_float_gauge_sample(
-                "container_cpu_user_seconds_total",
-                &base_labels(c),
-                c.cpu_user_seconds_total,
-            )?;
-        }
-    }
-    Ok(())
-}
-
-fn encode_lifecycle_and_procs<S: rk_metrics::FlushSink>(
-    mw: &mut rk_metrics::MetricWriter<'_, S>,
-    containers: &[CadvisorContainerStats],
-) -> Result<(), S::Error> {
-    if containers.is_empty() {
-        return Ok(());
-    }
-
-    mw.write_header(
-        "container_file_descriptors",
-        "Number of open file descriptors for the container.",
-        MetricType::Gauge,
-    )?;
-    for c in containers {
-        mw.write_gauge_sample(
-            "container_file_descriptors",
-            &base_labels(c),
-            as_i64(c.file_descriptors),
-        )?;
-    }
-
-    mw.write_header(
-        "container_last_seen",
-        "Last time a container was seen by the exporter",
-        MetricType::Gauge,
-    )?;
-    for c in containers {
-        mw.write_float_gauge_sample("container_last_seen", &base_labels(c), c.last_seen_seconds)?;
-    }
-
-    mw.write_header(
-        "container_processes",
-        "Number of processes running inside the container.",
-        MetricType::Gauge,
-    )?;
-    for c in containers {
-        mw.write_gauge_sample("container_processes", &base_labels(c), as_i64(c.processes))?;
-    }
-
-    mw.write_header(
-        "container_sockets",
-        "Number of open sockets for the container.",
-        MetricType::Gauge,
-    )?;
-    for c in containers {
-        mw.write_gauge_sample("container_sockets", &base_labels(c), as_i64(c.sockets))?;
-    }
-
-    mw.write_header(
-        "container_start_time_seconds",
-        "Start time of the container since unix epoch in seconds.",
-        MetricType::Gauge,
-    )?;
-    for c in containers {
-        mw.write_float_gauge_sample(
-            "container_start_time_seconds",
-            &base_labels(c),
-            c.start_time_seconds,
-        )?;
-    }
-
-    mw.write_header(
-        "container_threads",
-        "Number of threads running inside the container",
-        MetricType::Gauge,
-    )?;
-    for c in containers {
-        mw.write_gauge_sample("container_threads", &base_labels(c), as_i64(c.threads))?;
-    }
-
-    mw.write_header(
-        "container_threads_max",
-        "Maximum number of threads allowed inside the container, infinity if value is zero",
-        MetricType::Gauge,
-    )?;
-    for c in containers {
-        mw.write_gauge_sample(
-            "container_threads_max",
-            &base_labels(c),
-            as_i64(c.threads_max),
-        )?;
-    }
-
-    mw.write_header(
-        "container_ulimits_soft",
-        "Soft ulimit values for the container root process. Unlimited if -1, except priority and nice",
-        MetricType::Gauge,
-    )?;
-    for c in containers {
-        mw.write_gauge_sample(
-            "container_ulimits_soft",
-            &[
-                ("container", &c.container),
-                ("id", &c.id),
-                ("image", &c.image),
-                ("name", &c.name),
-                ("namespace", &c.namespace),
-                ("pod", &c.pod),
-                ("ulimit", "max_open_files"),
-            ],
-            as_i64(c.ulimit_max_open_files_soft),
-        )?;
-    }
-    Ok(())
-}
-
-fn encode_memory<S: rk_metrics::FlushSink>(
-    mw: &mut rk_metrics::MetricWriter<'_, S>,
-    snapshot: &CadvisorSnapshot,
-) -> Result<(), S::Error> {
-    if !snapshot.containers.is_empty() {
-        encode_memory_events_and_failures(mw, &snapshot.containers)?;
-        encode_memory_sizes(mw, &snapshot.containers)?;
-    }
-    encode_memory_working_set_and_oom(mw, snapshot)
-}
-
-fn encode_memory_events_and_failures<S: rk_metrics::FlushSink>(
-    mw: &mut rk_metrics::MetricWriter<'_, S>,
-    containers: &[CadvisorContainerStats],
-) -> Result<(), S::Error> {
-    mw.write_header(
-        "container_memory_cache",
-        "Number of bytes of page cache memory.",
-        MetricType::Gauge,
-    )?;
-    for c in containers {
-        mw.write_gauge_sample(
-            "container_memory_cache",
-            &base_labels(c),
-            as_i64(c.memory_cache_bytes),
-        )?;
-    }
-
-    mw.write_header(
-        "container_memory_events_high_total",
-        "Number of times the container memory usage exceeded the high threshold",
-        MetricType::Counter,
-    )?;
-    for c in containers {
-        mw.write_counter_sample(
-            "container_memory_events_high_total",
-            &base_labels(c),
-            c.memory_events_high_total,
-        )?;
-    }
-
-    mw.write_header(
-        "container_memory_events_max_total",
-        "Number of times the container memory usage exceeded the max threshold",
-        MetricType::Counter,
-    )?;
-    for c in containers {
-        mw.write_counter_sample(
-            "container_memory_events_max_total",
-            &base_labels(c),
-            c.memory_events_max_total,
-        )?;
-    }
-
-    mw.write_header(
-        "container_memory_failcnt",
-        "Number of memory usage hits limits",
-        MetricType::Counter,
-    )?;
-    for c in containers {
-        mw.write_counter_sample(
-            "container_memory_failcnt",
-            &base_labels(c),
-            c.memory_failcnt,
-        )?;
-    }
-
-    mw.write_header(
-        "container_memory_failures_total",
-        "Cumulative count of memory allocation failures.",
-        MetricType::Counter,
-    )?;
-    for c in containers {
-        for (failure_type, val) in [("pgfault", c.pgfault), ("pgmajfault", c.pgmajfault)] {
-            for scope in ["container", "hierarchy"] {
-                mw.write_counter_sample(
-                    "container_memory_failures_total",
-                    &[
-                        ("container", &c.container),
-                        ("failure_type", failure_type),
-                        ("id", &c.id),
-                        ("image", &c.image),
-                        ("name", &c.name),
-                        ("namespace", &c.namespace),
-                        ("pod", &c.pod),
-                        ("scope", scope),
-                    ],
-                    val,
-                )?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn encode_memory_sizes<S: rk_metrics::FlushSink>(
-    mw: &mut rk_metrics::MetricWriter<'_, S>,
-    containers: &[CadvisorContainerStats],
-) -> Result<(), S::Error> {
-    mw.write_header(
-        "container_memory_mapped_file",
-        "Size of memory mapped files in bytes.",
-        MetricType::Gauge,
-    )?;
-    for c in containers {
-        mw.write_gauge_sample(
-            "container_memory_mapped_file",
-            &base_labels(c),
-            as_i64(c.memory_mapped_file_bytes),
-        )?;
-    }
-
-    mw.write_header(
-        "container_memory_max_usage_bytes",
-        "Maximum memory usage recorded in bytes",
-        MetricType::Gauge,
-    )?;
-    for c in containers {
-        mw.write_gauge_sample(
-            "container_memory_max_usage_bytes",
-            &base_labels(c),
-            as_i64(c.memory_max_usage_bytes),
-        )?;
-    }
-
-    mw.write_header(
-        "container_memory_rss",
-        "Size of RSS in bytes.",
-        MetricType::Gauge,
-    )?;
-    for c in containers {
-        mw.write_gauge_sample(
-            "container_memory_rss",
-            &base_labels(c),
-            as_i64(c.memory_rss_bytes),
-        )?;
-    }
-
-    mw.write_header(
-        "container_memory_swap",
-        "Container swap usage in bytes.",
-        MetricType::Gauge,
-    )?;
-    for c in containers {
-        mw.write_gauge_sample(
-            "container_memory_swap",
-            &base_labels(c),
-            as_i64(c.memory_swap_bytes),
-        )?;
-    }
-
-    mw.write_header(
-        "container_memory_usage_bytes",
-        "Current memory usage in bytes, including all memory regardless of when it was accessed",
-        MetricType::Gauge,
-    )?;
-    for c in containers {
-        mw.write_gauge_sample(
-            "container_memory_usage_bytes",
-            &base_labels(c),
-            as_i64(c.memory_usage_bytes),
-        )?;
-    }
-    Ok(())
-}
-
-fn encode_memory_working_set_and_oom<S: rk_metrics::FlushSink>(
-    mw: &mut rk_metrics::MetricWriter<'_, S>,
-    snapshot: &CadvisorSnapshot,
-) -> Result<(), S::Error> {
-    let containers = &snapshot.containers;
-    if snapshot.node_memory_working_set_bytes.is_some() || !containers.is_empty() {
-        mw.write_header(
-            "container_memory_working_set_bytes",
-            "Current working set in bytes.",
-            MetricType::Gauge,
-        )?;
-        if let Some(mem) = snapshot.node_memory_working_set_bytes {
-            mw.write_gauge_sample(
-                "container_memory_working_set_bytes",
-                &[
-                    ("container", ""),
-                    ("id", "/"),
-                    ("image", ""),
-                    ("name", ""),
-                    ("namespace", ""),
-                    ("pod", ""),
-                ],
-                as_i64(mem),
-            )?;
-        }
-        for c in containers {
-            mw.write_gauge_sample(
-                "container_memory_working_set_bytes",
-                &base_labels(c),
-                as_i64(c.memory_working_set_bytes),
-            )?;
-        }
-    }
-
-    if !containers.is_empty() {
-        mw.write_header(
-            "container_oom_events_total",
-            "Count of out of memory events observed for the container",
-            MetricType::Counter,
-        )?;
-        for c in containers {
-            mw.write_counter_sample(
-                "container_oom_events_total",
-                &base_labels(c),
-                c.oom_events_total,
-            )?;
-        }
-    }
-    Ok(())
-}
-
-fn encode_spec<S: rk_metrics::FlushSink>(
-    mw: &mut rk_metrics::MetricWriter<'_, S>,
-    containers: &[CadvisorContainerStats],
-) -> Result<(), S::Error> {
-    if containers.is_empty() {
-        return Ok(());
-    }
-
-    mw.write_header(
-        "container_spec_cpu_period",
-        "CPU period of the container.",
-        MetricType::Gauge,
-    )?;
-    for c in containers {
-        mw.write_gauge_sample(
-            "container_spec_cpu_period",
-            &base_labels(c),
-            as_i64(c.spec_cpu_period),
-        )?;
-    }
-
-    if containers.iter().any(|c| c.spec_cpu_quota.is_some()) {
-        mw.write_header(
-            "container_spec_cpu_quota",
-            "CPU quota of the container.",
-            MetricType::Gauge,
-        )?;
-        for c in containers {
-            if let Some(q) = c.spec_cpu_quota {
-                mw.write_gauge_sample("container_spec_cpu_quota", &base_labels(c), as_i64(q))?;
-            }
-        }
-    }
-
-    mw.write_header(
-        "container_spec_cpu_shares",
-        "CPU share of the container.",
-        MetricType::Gauge,
-    )?;
-    for c in containers {
-        mw.write_gauge_sample(
-            "container_spec_cpu_shares",
-            &base_labels(c),
-            as_i64(c.spec_cpu_shares),
-        )?;
-    }
-
-    mw.write_header(
-        "container_spec_memory_limit_bytes",
-        "Memory limit for the container.",
-        MetricType::Gauge,
-    )?;
-    for c in containers {
-        mw.write_gauge_sample(
-            "container_spec_memory_limit_bytes",
-            &base_labels(c),
-            as_i64(c.spec_memory_limit_bytes),
-        )?;
-    }
-
-    mw.write_header(
-        "container_spec_memory_reservation_limit_bytes",
-        "Memory reservation limit for the container.",
-        MetricType::Gauge,
-    )?;
-    for c in containers {
-        mw.write_gauge_sample(
-            "container_spec_memory_reservation_limit_bytes",
-            &base_labels(c),
-            as_i64(c.spec_memory_reservation_limit_bytes),
-        )?;
-    }
-
-    mw.write_header(
-        "container_spec_memory_swap_limit_bytes",
-        "Memory swap limit for the container.",
-        MetricType::Gauge,
-    )?;
-    for c in containers {
-        mw.write_gauge_sample(
-            "container_spec_memory_swap_limit_bytes",
-            &base_labels(c),
-            as_i64(c.spec_memory_swap_limit_bytes),
-        )?;
-    }
-    Ok(())
-}
+mod encode;
+pub use encode::encode;
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
-    use std::collections::BTreeMap;
-
-    use super::*;
-
-    /// Minimal Prometheus text exposition parser for validating every sample,
-    /// label set, and numeric value against upstream `container_metrics_test.go`.
-    #[derive(Debug)]
-    struct ParsedSample {
-        labels: BTreeMap<String, String>,
-        value: f64,
-    }
-
-    fn parse_prometheus(text: &str) -> BTreeMap<String, Vec<ParsedSample>> {
-        let mut out: BTreeMap<String, Vec<ParsedSample>> = BTreeMap::new();
-        for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let (metric_part, val_str) = if let Some(brace_end) = line.rfind('}') {
-                let (m, rest) = line.split_at(brace_end + 1);
-                (m, rest.trim())
-            } else {
-                let mut sp = line.split_whitespace();
-                (sp.next().unwrap(), sp.next().unwrap())
-            };
-            let value = val_str
-                .parse::<f64>()
-                .unwrap_or_else(|e| panic!("invalid float {val_str:?} on line {line:?}: {e}"));
-            assert!(!value.is_nan(), "NaN sample on line {line:?}");
-            let (name, labels) = if let Some((n, raw_labels)) = metric_part.split_once('{') {
-                let raw_labels = raw_labels.trim_end_matches('}');
-                let mut map = BTreeMap::new();
-                for pair in raw_labels.split(',') {
-                    if pair.is_empty() {
-                        continue;
-                    }
-                    let (k, v) = pair.split_once('=').unwrap();
-                    let unquoted = v.trim_matches('"').to_owned();
-                    map.insert(k.to_owned(), unquoted);
-                }
-                (n.to_owned(), map)
-            } else {
-                (metric_part.to_owned(), BTreeMap::new())
-            };
-            out.entry(name)
-                .or_default()
-                .push(ParsedSample { labels, value });
-        }
-        out
-    }
-
-    #[test]
-    fn cpu_weight_and_page_rounding_invariants() {
-        assert_eq!(cpu_weight_to_shares(0), 2);
-        assert_eq!(cpu_weight_to_shares(1), 2);
-        assert_eq!(cpu_weight_to_shares(100), 1024);
-        assert_eq!(cpu_weight_to_shares(10_000), 262_144);
-        assert_eq!(cpu_weight_to_shares(99_999), 262_144);
-        assert_eq!(milli_cpu_to_shares(0), 2);
-        assert_eq!(milli_cpu_to_shares(1), 2);
-        assert_eq!(milli_cpu_to_shares(1000), 1024);
-
-        // 80M rounded down to 4K page boundary matches upstream container_metrics_test.go:84
-        assert_eq!(round_down_to_page_size(80_000_000, 4096), 79_998_976);
-        assert_eq!(round_down_to_page_size(80_000_000, 65536), 79_953_920);
-        assert_eq!(round_down_to_page_size(0, 4096), 0);
-    }
-
-    #[test]
-    fn collects_real_proc_self_fd_socket_threads_and_ulimits() {
-        // Create an open UDP socket so /proc/self/fd has at least one `socket:[...]` target.
-        let _sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let pid = std::process::id();
-        let agg = collect_proc_pids(Path::new("/proc"), &[pid]);
-        assert_eq!(agg.processes, 1);
-        assert!(
-            agg.file_descriptors >= 4,
-            "expected >=4 fds for self, got {}",
-            agg.file_descriptors
-        );
-        assert!(
-            agg.sockets >= 1,
-            "expected >=1 open socket for self, got {}",
-            agg.sockets
-        );
-        assert!(
-            agg.threads.unwrap_or(0) >= 1,
-            "expected >=1 thread for self, got {:?}",
-            agg.threads
-        );
-        let soft = agg
-            .ulimit_max_open_files_soft
-            .expect("Max open files soft limit");
-        assert!(
-            soft <= 1_073_741_816,
-            "ulimit soft {soft} out of Linux bounds"
-        );
-    }
-
-    struct FixtureSpec<'a> {
-        ns: &'a str,
-        pod: &'a str,
-        pid: u32,
-        now: f64,
-        cpu_us: u64,
-        rbytes: u64,
-        wbytes: u64,
-    }
-
-    fn write_container_fixture(
-        cg_root: &Path,
-        proc_root: &Path,
-        spec: &FixtureSpec<'_>,
-    ) -> CadvisorContainerTarget {
-        let &FixtureSpec {
-            ns,
-            pod,
-            pid,
-            now,
-            cpu_us,
-            rbytes,
-            wbytes,
-        } = spec;
-        let rel = PathBuf::from(format!("rustkube/pod-{pod}/ctr-busybox-{pid}"));
-        let cdir = cg_root.join(&rel);
-        std::fs::create_dir_all(&cdir).unwrap();
-        std::fs::write(
-            cdir.join("cpu.stat"),
-            format!(
-                "usage_usec {cpu_us}\nuser_usec {}\nsystem_usec {}\nnr_periods 10\nnr_throttled 0\nthrottled_usec 0\n",
-                cpu_us * 3 / 4,
-                cpu_us / 4,
-            ),
-        )
-        .unwrap();
-        std::fs::write(cdir.join("cpu.max"), "max 100000\n").unwrap();
-        std::fs::write(cdir.join("cpu.weight"), "1\n").unwrap();
-        std::fs::write(cdir.join("memory.current"), "2097152\n").unwrap();
-        std::fs::write(
-            cdir.join("memory.stat"),
-            "anon 1048576\nfile 524288\nfile_mapped 65536\ninactive_file 131072\npgfault 420\npgmajfault 2\n",
-        )
-        .unwrap();
-        std::fs::write(cdir.join("memory.peak"), "3145728\n").unwrap();
-        std::fs::write(
-            cdir.join("memory.events"),
-            "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\n",
-        )
-        .unwrap();
-        std::fs::write(cdir.join("memory.max"), "80000000\n").unwrap();
-        std::fs::write(cdir.join("memory.low"), "0\n").unwrap();
-        std::fs::write(cdir.join("memory.swap.current"), "0\n").unwrap();
-        std::fs::write(cdir.join("memory.swap.max"), "0\n").unwrap();
-        std::fs::write(
-            cdir.join("io.stat"),
-            format!("8:0 rbytes={rbytes} wbytes={wbytes} rios=2 wios=3 dbytes=0 dios=0\n"),
-        )
-        .unwrap();
-        std::fs::write(cdir.join("pids.current"), "2\n").unwrap();
-        std::fs::write(cdir.join("pids.max"), "max\n").unwrap();
-        std::fs::write(cdir.join("cgroup.procs"), format!("{pid}\n")).unwrap();
-
-        let pdir = proc_root.join(pid.to_string());
-        std::fs::create_dir_all(pdir.join("fd")).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::symlink;
-            symlink("/dev/null", pdir.join("fd/0")).unwrap();
-            symlink("pipe:[111]", pdir.join("fd/1")).unwrap();
-            symlink("socket:[222]", pdir.join("fd/3")).unwrap();
-        }
-        std::fs::write(pdir.join("status"), "Name:\tsh\nThreads:\t2\n").unwrap();
-        std::fs::write(
-            pdir.join("limits"),
-            "Limit                     Soft Limit           Hard Limit           Units     \n\
-             Max open files            1048576              1048576              files     \n",
-        )
-        .unwrap();
-
-        CadvisorContainerTarget {
-            namespace: ns.to_owned(),
-            pod: pod.to_owned(),
-            container: "busybox-container".to_owned(),
-            runtime_id: format!("busybox-{pid}"),
-            image: "registry.k8s.io/e2e-test-images/busybox:1.36.1-1".to_owned(),
-            cgroup_rel_path: rel,
-            start_time_seconds: Some(now - 5.0),
-            spec_cpu_request_milli: 0,
-            spec_memory_limit_bytes: 80_000_000,
-            fs_usage_bytes: 16_384,
-        }
-    }
-
-    fn assert_upstream_bounds(parsed: &BTreeMap<String, Vec<ParsedSample>>, ns: &str, now: f64) {
-        const KB: f64 = 1024.0;
-        const MB: f64 = 1024.0 * 1024.0;
-        let required_bounds: &[(&str, f64, f64)] = &[
-            ("container_blkio_device_usage_total", 0.0, 10_000_000.0),
-            ("container_cpu_system_seconds_total", 0.0, 100.0),
-            ("container_cpu_usage_seconds_total", 0.0, 100.0),
-            ("container_cpu_user_seconds_total", 0.0, 100.0),
-            ("container_file_descriptors", 0.0, 100.0),
-            ("container_fs_reads_bytes_total", 0.0, 10_000_000.0),
-            ("container_fs_reads_total", 0.0, 100.0),
-            ("container_fs_usage_bytes", 0.0, 1_000_000.0),
-            ("container_fs_writes_bytes_total", 0.0, 1_000_000.0),
-            ("container_fs_writes_total", 0.0, 200.0),
-            ("container_last_seen", now - 60.0, now + 120.0),
-            ("container_memory_cache", 0.0, 10.0 * MB),
-            ("container_memory_events_high_total", 0.0, 100.0),
-            ("container_memory_events_max_total", 0.0, 100.0),
-            ("container_memory_failcnt", 0.0, 0.0),
-            ("container_memory_failures_total", 0.0, 1_000_000.0),
-            ("container_memory_mapped_file", 0.0, 10_000_000.0),
-            ("container_memory_max_usage_bytes", 0.0, 80.0 * MB),
-            ("container_memory_rss", 10.0 * KB, 80.0 * MB),
-            ("container_memory_swap", 0.0, 0.0),
-            ("container_memory_usage_bytes", 10.0 * KB, 80.0 * MB),
-            ("container_memory_working_set_bytes", 10.0 * KB, 80.0 * MB),
-            ("container_oom_events_total", 0.0, 0.0),
-            ("container_processes", 0.0, 10.0),
-            ("container_sockets", 0.0, 10.0),
-            ("container_spec_cpu_period", 100_000.0, 100_000.0),
-            ("container_spec_cpu_shares", 2.0, 2.0),
-            (
-                "container_spec_memory_limit_bytes",
-                79_953_920.0,
-                79_998_976.0,
-            ),
-            ("container_spec_memory_reservation_limit_bytes", 0.0, 0.0),
-            ("container_spec_memory_swap_limit_bytes", 0.0, 80.0 * MB),
-            ("container_start_time_seconds", now - 60.0, now + 120.0),
-            ("container_threads", 0.0, 10.0),
-            ("container_threads_max", 0.0, 100_000.0),
-            ("container_ulimits_soft", 0.0, 1_073_741_816.0),
-        ];
-
-        for &(metric, lo, hi) in required_bounds {
-            let samples = parsed
-                .get(metric)
-                .unwrap_or_else(|| panic!("missing required cAdvisor metric {metric}"));
-            for pod in ["stats-busybox-0", "stats-busybox-1"] {
-                let matching: Vec<&ParsedSample> = samples
-                    .iter()
-                    .filter(|s| {
-                        s.labels.get("namespace").map(String::as_str) == Some(ns)
-                            && s.labels.get("pod").map(String::as_str) == Some(pod)
-                            && s.labels.get("container").map(String::as_str)
-                                == Some("busybox-container")
-                    })
-                    .collect();
-                assert!(
-                    !matching.is_empty(),
-                    "metric {metric} missing sample for {ns}::{pod}::busybox-container"
-                );
-                for s in matching {
-                    assert!(
-                        s.value >= lo && s.value <= hi,
-                        "metric {metric} for {pod} = {} outside [{lo}, {hi}]",
-                        s.value
-                    );
-                    for req_label in ["id", "image", "name", "namespace", "pod", "container"] {
-                        assert!(
-                            s.labels.contains_key(req_label),
-                            "metric {metric} missing label {req_label}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    /// Validates EVERY single metric name, label set, and numeric bound from
-    /// upstream `test/e2e_node/container_metrics_test.go:53-137`, including
-    /// repeated monotonic scrapes.
-    #[test]
-    fn encodes_all_upstream_container_metrics_within_exact_bounds_and_monotonic() {
-        let dir = tempfile::tempdir().unwrap();
-        let cg_root = dir.path().join("cgroup");
-        let proc_root = dir.path().join("proc");
-        std::fs::create_dir_all(&cg_root).unwrap();
-        std::fs::write(cg_root.join("cpu.stat"), "usage_usec 5000000\n").unwrap();
-        std::fs::write(cg_root.join("memory.current"), "104857600\n").unwrap();
-        std::fs::write(cg_root.join("memory.stat"), "inactive_file 4194304\n").unwrap();
-
-        let ns = "container-metrics-1234";
-        let now = unix_now_seconds();
-        let t0 = write_container_fixture(
-            &cg_root,
-            &proc_root,
-            &FixtureSpec {
-                ns,
-                pod: "stats-busybox-0",
-                pid: 1001,
-                now,
-                cpu_us: 250_000,
-                rbytes: 8192,
-                wbytes: 8192,
-            },
-        );
-        let t1 = write_container_fixture(
-            &cg_root,
-            &proc_root,
-            &FixtureSpec {
-                ns,
-                pod: "stats-busybox-1",
-                pid: 1002,
-                now,
-                cpu_us: 300_000,
-                rbytes: 4096,
-                wbytes: 8192,
-            },
-        );
-
-        let scrape = |targets: &[CadvisorContainerTarget], ts: f64| {
-            let (node_cpu, node_mem) = read_node_root_stats(&cg_root, Path::new("/proc/meminfo"));
-            let snap = CadvisorSnapshot {
-                node_cpu_usage_seconds: node_cpu,
-                node_memory_working_set_bytes: node_mem,
-                containers: targets
-                    .iter()
-                    .map(|t| collect_container_cgroup(&cg_root, &proc_root, t, ts))
-                    .collect(),
-            };
-            let mut text = String::new();
-            encode(&snap, &mut text);
-            parse_prometheus(&text)
-        };
-
-        let first = scrape(&[t0.clone(), t1.clone()], now);
-        assert_upstream_bounds(&first, ns, now);
-
-        let c0 = cg_root.join(&t0.cgroup_rel_path);
-        std::fs::write(
-            c0.join("cpu.stat"),
-            "usage_usec 400000\nuser_usec 300000\nsystem_usec 100000\nnr_periods 12\nnr_throttled 1\nthrottled_usec 5000\n",
-        )
-        .unwrap();
-        std::fs::write(
-            c0.join("io.stat"),
-            "8:0 rbytes=16384 wbytes=16384 rios=4 wios=5 dbytes=0 dios=0\n",
-        )
-        .unwrap();
-        let second = scrape(&[t0, t1], now + 15.0);
-        assert_upstream_bounds(&second, ns, now);
-
-        let val_of = |m: &BTreeMap<String, Vec<ParsedSample>>, metric: &str, pod: &str| -> f64 {
-            m[metric]
-                .iter()
-                .find(|s| s.labels.get("pod").map(String::as_str) == Some(pod))
-                .unwrap()
-                .value
-        };
-        for counter in [
-            "container_cpu_usage_seconds_total",
-            "container_cpu_user_seconds_total",
-            "container_cpu_system_seconds_total",
-            "container_fs_reads_bytes_total",
-            "container_fs_writes_bytes_total",
-            "container_fs_reads_total",
-            "container_fs_writes_total",
-        ] {
-            let v1 = val_of(&first, counter, "stats-busybox-0");
-            let v2 = val_of(&second, counter, "stats-busybox-0");
-            assert!(
-                v2 >= v1,
-                "counter {counter} regressed across scrapes: {v1} -> {v2}"
-            );
-        }
-        assert!(
-            val_of(&second, "container_last_seen", "stats-busybox-0")
-                > val_of(&first, "container_last_seen", "stats-busybox-0")
-        );
-    }
-}
+mod tests;

@@ -1314,22 +1314,40 @@ def server_kill_mode(argv: list[str]) -> str:
     return "process" if "--spawn-runtime" in argv and "--stop-runtime-on-exit" not in argv else "control-group"
 
 
-def unit_file_text(argv: list[str], log_path: str, workdir: str, description: str, env: dict[str, str] | None, kill_mode: str) -> str:
+def unit_file_text(
+    argv: list[str],
+    log_path: str,
+    workdir: str,
+    description: str,
+    env: dict[str, str] | None,
+    kill_mode: str,
+    argv0: str | None = None,
+) -> str:
     """A persistent unit equivalent to systemd_run_argv's transient one, with KillMode `kill_mode`.
     A transient unit whose stop leaves processes behind (KillMode=process) stays loaded and cannot be
-    started again under the same name; a unit file can, as the installed service is."""
+    started again under the same name; a unit file can, as the installed service is. When `argv0`
+    is set (e.g. `"kubelet"` under `--cni-profile conformance`), `ExecStart=@<exe> <argv0> ...`
+    preserves the executable path while letting upstream `pidof kubelet` checks find the node's
+    kubelet mount namespace."""
     expect(kill_mode in ("process", "control-group"), f"bad KillMode {kill_mode!r}")
+    expect(len(argv) >= 1, "unit ExecStart requires at least an executable path")
     safe = re.compile(r"[A-Za-z0-9_.,:=/@+-]+")
     for a in [*argv, log_path, workdir]:
         expect(safe.fullmatch(a) is not None, f"refusing unit-file argument {a!r}")
+    if argv0 is not None:
+        expect(re.fullmatch(r"[A-Za-z0-9._-]{1,64}", argv0) is not None, f"refusing unit argv0 {argv0!r}")
     expect(re.fullmatch(r"[A-Za-z0-9 _.:/()-]{1,200}", description) is not None, f"refusing unit description {description!r}")
     envs = ["RUST_LOG=info"]
     for k, val in sorted((env or {}).items()):
         expect(re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", k) is not None and re.fullmatch(r"[A-Za-z0-9_.,:=/-]{0,256}", val) is not None, f"refusing unit env {k!r}")
         envs.append(f"{k}={val}")
+    if argv0 is not None:
+        exec_tokens = [f"@{argv[0]}", argv0, *argv[1:]]
+    else:
+        exec_tokens = argv
     return "".join([
         "[Unit]\n", f"Description={description}\n", "\n[Service]\n", "Type=simple\n",
-        f"ExecStart={' '.join(argv)}\n", f"KillMode={kill_mode}\n", "TimeoutStopSec=60\n",
+        f"ExecStart={' '.join(exec_tokens)}\n", f"KillMode={kill_mode}\n", "TimeoutStopSec=60\n",
         f"WorkingDirectory={workdir}\n", f"StandardOutput=append:{log_path}\n", f"StandardError=append:{log_path}\n",
         *[f"Environment={e}\n" for e in envs],
     ])
@@ -1340,18 +1358,26 @@ def _unit_file(unit: str) -> str:
     return os.path.join(UNIT_FILE_DIR, unit)
 
 
-def _start_unit(unit: str, argv: list[str], log_path: str, workdir: str, desc: str, env: dict[str, str] | None = None) -> None:
+def _start_unit(
+    unit: str,
+    argv: list[str],
+    log_path: str,
+    workdir: str,
+    desc: str,
+    env: dict[str, str] | None = None,
+    argv0: str | None = None,
+) -> None:
     """Start `unit`: a transient systemd-run unit (KillMode=control-group), except a server whose
-    stop detaches its managed runtime (server_kill_mode == process) or whose unit file a previous
-    such start already wrote, which runs from a unit file so it can stop and start again with the
-    detached runtime still in its cgroup (the default harness argv keeps the transient path)."""
+    stop detaches its managed runtime (server_kill_mode == process), a unit needing a custom
+    `ExecStart=@` `argv0`, or whose unit file a previous start already wrote, which runs from a
+    unit file (the default isolated harness argv keeps the transient path)."""
     kill = server_kill_mode(argv)
     path = _unit_file(unit)
-    if kill == "process" or os.path.exists(path):
+    if kill == "process" or argv0 is not None or os.path.exists(path):
         tmp = path + ".tmp"
         if os.path.lexists(tmp):
             os.unlink(tmp)
-        write_private(tmp, unit_file_text(argv, log_path, workdir, desc, env, kill), 0o644)
+        write_private(tmp, unit_file_text(argv, log_path, workdir, desc, env, kill, argv0=argv0), 0o644)
         os.replace(tmp, path)
         rc, out, err = sh(["systemctl", "daemon-reload"], timeout=60)
         expect(rc == 0, f"systemctl daemon-reload failed: {(out + err).strip()[-400:]}")
@@ -1418,7 +1444,19 @@ def node_up_server(plan: Plan, token: str) -> dict:
         _write_state(paths["state"], state)
     write_private(paths["token_file"], token + "\n")
     _mkdirs(paths["e2e_report"])
-    _start_unit(plan.unit("server", "server"), server_argv(plan), paths["log"], paths["workdir"], f"rk two-node {plan.run_id} server", server_env(plan))
+    # Under `--cni-profile conformance`, expose argv[0]=kubelet so upstream
+    # `e2e/node/mount_propagation.go` (`pidof kubelet` + `nsenter -t <pid> -m`)
+    # resolves this node's kubelet/runtime mount namespace.
+    kubelet_argv0 = "kubelet" if plan.cni_profile == "conformance" else None
+    _start_unit(
+        plan.unit("server", "server"),
+        server_argv(plan),
+        paths["log"],
+        paths["workdir"],
+        f"rk two-node {plan.run_id} server",
+        server_env(plan),
+        argv0=kubelet_argv0,
+    )
     env = {"HOME": paths["kubectl_home"], "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
     deadline = time.monotonic() + 180
     while True:
@@ -1459,7 +1497,15 @@ def node_up_agent(plan: Plan, token: str, ca_pem: bytes) -> dict:
         expect(active in ("active", "activating"), f"runtime unit {active}: {_tail(paths['rt_log'])}")
         expect(time.monotonic() < deadline, f"rustkube-rt socket not ready in 60s: {_tail(paths['rt_log'])}")
         time.sleep(0.2)
-    _start_unit(plan.unit("agent", "agent"), agent_argv(plan), paths["log"], paths["workdir"], f"rk two-node {plan.run_id} agent")
+    kubelet_argv0 = "kubelet" if plan.cni_profile == "conformance" else None
+    _start_unit(
+        plan.unit("agent", "agent"),
+        agent_argv(plan),
+        paths["log"],
+        paths["workdir"],
+        f"rk two-node {plan.run_id} agent",
+        argv0=kubelet_argv0,
+    )
     time.sleep(2)
     _, active = unit_state(plan.unit("agent", "agent"))
     expect(active in ("active", "activating"), f"agent unit {active}: {_tail(paths['log'])}")

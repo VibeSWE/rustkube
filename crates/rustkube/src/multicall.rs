@@ -315,6 +315,12 @@ mod tests {
         assert_eq!(role(&os(&["rustkube", "agent", "--server", "x"])), None);
         assert_eq!(role(&os(&["rustkube-ctl", "server"])), None);
         assert_eq!(role(&os(&["rustkube"])), None);
+        // Conformance units may pass argv[0]=kubelet (for `pidof kubelet`).
+        assert_eq!(
+            role(&os(&["kubelet", "server", "--single-node"])),
+            Some((Role::Server { legacy: false }, 1))
+        );
+        assert_eq!(role(&os(&["kubelet", "agent", "--node-name", "n1"])), None);
     }
 
     #[test]
