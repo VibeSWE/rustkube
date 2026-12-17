@@ -45,6 +45,7 @@ rk-informer.workspace = true
 rk-lb.workspace = true
 # HPA: the scale target's string label selector (`labels.Parse`).
 rk-meta-soa.workspace = true
+rk-metrics.workspace = true
 rk-volume-binding.workspace = true
 rk-wire.workspace = true
 # Node-identity claim recovery records (`issuedRecoveries` JSON map).

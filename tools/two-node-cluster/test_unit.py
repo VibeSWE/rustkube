@@ -295,6 +295,8 @@ class Rendering(unittest.TestCase):
         self.assertEqual(kv["--bind-addr"], "192.0.2.10:16443")
         self.assertEqual(kv["--advertise-host"], "192.0.2.10")
         self.assertEqual(kv["--metrics-bind-addr"], "127.0.0.1:16260")
+        self.assertEqual(kv["--controller-manager-port"], "10257")
+        self.assertEqual(kv["--scheduler-port"], "10259")
         self.assertEqual(kv["--kubelet-port"], "20250")
         self.assertEqual(kv["--pod-cidr"], "10.247.0.0/24")
         self.assertEqual(kv["--service-cidr"], "10.248.0.0/16")

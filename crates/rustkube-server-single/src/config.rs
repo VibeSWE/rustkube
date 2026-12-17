@@ -586,6 +586,15 @@ pub struct ServerConfig {
     /// `/metrics/cadvisor`, `/metrics/resource`, `/healthz`, and
     /// `/stats/summary`; all other paths return `404`.
     pub read_only_port: u16,
+    /// Loopback-only (`127.0.0.1`) HTTPS controller-manager `/metrics` port
+    /// (`--controller-manager-port`; `0` disables, upstream uses `10257`).
+    /// Serves the cluster-TLS authenticated/authorized `/metrics` endpoint with
+    /// storage controller histograms and scrape-time PV/AD snapshots.
+    pub controller_manager_port: u16,
+    /// Loopback-only (`127.0.0.1`) HTTPS scheduler `/metrics` port
+    /// (`--scheduler-port`; `0` disables, upstream uses `10259`). Serves the
+    /// cluster-TLS authenticated/authorized `/metrics` endpoint.
+    pub scheduler_port: u16,
     /// Extra PEM CA bundle (`--proxy-backend-ca`) that `https:` non-kubelet
     /// node-port backends reached through `nodes/proxy` may chain to, in
     /// addition to the cluster CA (always trusted). Those certificates are
@@ -1161,6 +1170,8 @@ impl ServerConfig {
             kubelet_port: 0,
             healthz_port: 0,
             read_only_port: 0,
+            controller_manager_port: 0,
+            scheduler_port: 0,
             proxy_backend_ca: None,
             service_account_issuers: Vec::new(),
             service_account_jwks_uri: None,

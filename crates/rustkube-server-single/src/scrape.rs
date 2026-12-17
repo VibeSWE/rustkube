@@ -1,9 +1,18 @@
 //! Scrape-only collectors for the HTTPS metrics endpoint. Host I/O never
 //! runs in the request counter or in the synchronous metrics kernel.
 
+use std::sync::Arc;
+
+use rk_apiserver::RestResponse;
 use rk_apiserver::registry::{ALL, ResourceDef};
-use rk_metrics::{Counter, FlushSink, Format, MetricType, MetricWriter, MetricsEncoder};
+use rk_metrics::{
+    Counter, FlushSink, Format, MetricType, MetricWriter, MetricsEncoder, PROMETHEUS_CONTENT_TYPE,
+};
 use rk_mvcc_cacher::{Snapshot, WatchActivity};
+
+/// Producer of scrape-time storage controller gauges (controller-manager listener).
+pub(crate) type MetricsSnapshotProvider =
+    Arc<dyn Fn() -> Option<rk_metrics::StorageSnapshot> + Send + Sync>;
 
 struct CacheCounters {
     initial: Counter,
@@ -60,10 +69,64 @@ pub(crate) fn encode(format: Format, snapshot: &Snapshot) -> Vec<u8> {
 
 /// [`Self::encode`] plus live API Priority and Fairness per-priority-level
 /// concurrency gauges.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn encode_with_apf(
     format: Format,
     snapshot: &Snapshot,
     apf: Option<&rk_apf::ApfController>,
+) -> Vec<u8> {
+    encode_with_apf_and_storage(format, snapshot, apf, None)
+}
+
+/// Builds the HTTP `/metrics` response payload for an authorized request.
+pub(crate) fn metrics_rest_response(
+    snapshot: impl FnOnce() -> Arc<Snapshot>,
+    apf: Option<&rk_apf::ApfController>,
+    storage_controller: Option<&rk_metrics::StorageSnapshot>,
+    raw_method: &str,
+    verb: &str,
+    accept: &str,
+) -> RestResponse {
+    if verb == "delete" {
+        rk_metrics::global().reset();
+        reset_watch_metrics();
+        return RestResponse {
+            code: 200,
+            content_type: "text/plain; charset=utf-8",
+            body: b"metrics reset\n".to_vec(),
+            ..RestResponse::default()
+        };
+    }
+    let format = if accept.contains("application/openmetrics-text") {
+        Format::OpenMetrics100
+    } else {
+        Format::PrometheusText004
+    };
+    let content_type = if format == Format::OpenMetrics100 {
+        rk_metrics::OPENMETRICS_CONTENT_TYPE
+    } else {
+        PROMETHEUS_CONTENT_TYPE
+    };
+    let body = if verb == "head" && raw_method != "HEAD" {
+        Vec::new()
+    } else {
+        encode_with_apf_and_storage(format, &snapshot(), apf, storage_controller)
+    };
+    RestResponse {
+        code: 200,
+        content_type,
+        body,
+        ..RestResponse::default()
+    }
+}
+
+/// [`Self::encode_with_apf`] plus optional storage-controller scrape-time gauges
+/// (used by the controller-manager metrics listener).
+pub(crate) fn encode_with_apf_and_storage(
+    format: Format,
+    snapshot: &Snapshot,
+    apf: Option<&rk_apf::ApfController>,
+    storage_controller: Option<&rk_metrics::StorageSnapshot>,
 ) -> Vec<u8> {
     let mut body = Vec::new();
     let mut encoder = MetricsEncoder::new().with_format(format);
@@ -71,6 +134,9 @@ pub(crate) fn encode_with_apf(
     encoder
         .encode_custom_to_io(&mut body, |w| {
             rk_metrics::global().encode(w)?;
+            if let Some(storage_controller) = storage_controller {
+                rk_metrics::encode_storage_snapshot(w, storage_controller)?;
+            }
             storage_gauges(w, snapshot)?;
             flowcontrol_gauges(w, apf)?;
             let version = rk_apiserver::KUBE_VERSION;

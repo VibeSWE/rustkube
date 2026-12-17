@@ -356,6 +356,53 @@ async fn csi_lifecycle_with_staging_over_uds() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn volume_plugin_counts_report_csi_and_builtins_in_dsw_and_asw() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mounts = FakeMounts::default();
+    let d = driver("counts.csi", false, &mounts);
+    let root = tmp.path().join("kubelet");
+    let mgr = manager(&root, in_process(&[&d]), &mounts);
+    let p = uid("pod-counts");
+    let pod_vols = pod("pod-counts")
+        .with_volume("data", pv("counts.csi", "vol-1"))
+        .with_volume(
+            "scratch",
+            VolumeSpec::EmptyDir {
+                medium: EmptyDirMedium::Disk,
+            },
+        );
+    mgr.add_pod(&pod_vols).unwrap();
+    mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+    let counts = mgr.volume_plugin_counts();
+    assert_eq!(
+        counts
+            .desired_state_of_world
+            .get("kubernetes.io/csi:counts.csi"),
+        Some(&1)
+    );
+    assert_eq!(
+        counts.desired_state_of_world.get("kubernetes.io/empty-dir"),
+        Some(&1)
+    );
+    assert_eq!(
+        counts
+            .actual_state_of_world
+            .get("kubernetes.io/csi:counts.csi"),
+        Some(&1)
+    );
+    assert_eq!(
+        counts.actual_state_of_world.get("kubernetes.io/empty-dir"),
+        Some(&1)
+    );
+
+    mgr.remove_pod(&p);
+    assert!(mgr.wait_for_pod_volumes_torn_down(&p, T).await);
+    let counts = mgr.volume_plugin_counts();
+    assert!(counts.desired_state_of_world.is_empty(), "{counts:?}");
+    assert!(counts.actual_state_of_world.is_empty(), "{counts:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn csi_lifecycle_without_stage_capability() {
     let tmp = tempfile::tempdir().unwrap();
     let mounts = FakeMounts::default();

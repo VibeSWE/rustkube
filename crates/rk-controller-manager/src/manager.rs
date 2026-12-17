@@ -906,7 +906,9 @@ where
 }
 
 fn controller_config(name: ControllerName, workers: usize) -> ControllerConfig {
-    ControllerConfig::new(name.as_str()).with_max_concurrent_reconciles(workers)
+    ControllerConfig::new(name.as_str())
+        .with_max_concurrent_reconciles(workers)
+        .with_metrics(rk_controller_runtime::rk_workqueue::QueueMetricsSink::global(name.as_str()))
 }
 
 struct Informers {

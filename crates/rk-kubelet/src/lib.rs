@@ -93,6 +93,7 @@ pub mod termination;
 pub(crate) mod termination_order;
 pub mod userns;
 pub mod volume_expansion;
+pub mod volume_metrics;
 pub mod volumes;
 pub(crate) mod volumes_local;
 pub(crate) mod volumes_rro;

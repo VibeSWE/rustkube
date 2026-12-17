@@ -508,16 +508,21 @@ def default_cache_dir() -> pathlib.Path:
 
 
 def _kill_group(proc: subprocess.Popen[Any]) -> None:
-    for sig in (signal.SIGTERM, signal.SIGKILL):
+    pgid = proc.pid
+    for sig, drain_s in ((signal.SIGTERM, 1.0), (signal.SIGKILL, 5.0)):
         try:
-            os.killpg(proc.pid, sig)
+            os.killpg(pgid, sig)
         except (ProcessLookupError, PermissionError):
             return
         try:
             proc.wait(timeout=5.0)
-            return
         except subprocess.TimeoutExpired:
             continue
+        deadline = time.monotonic() + drain_s
+        while process_group_alive(pgid) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        if not process_group_alive(pgid):
+            return
 
 
 def _reap(proc: subprocess.Popen[Any]) -> None:

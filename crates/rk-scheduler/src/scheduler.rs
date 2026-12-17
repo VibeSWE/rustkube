@@ -4715,6 +4715,10 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Scheduler<C> {
     /// [`InvalidConfig`] when `options` fail [`SchedulerOptions::validate`].
     pub fn new(client: C, options: SchedulerOptions) -> Result<Self, InvalidConfig> {
         options.validate()?;
+        // Register the scheduler metrics group at startup so `/metrics`
+        // exposes the baseline scheduler series (pending-pod gauges at 0)
+        // before the first scheduling attempt.
+        let _metrics = rk_metrics::global().scheduler();
         Ok(Self {
             client,
             ctx: RequestContext::new(rk_client_api::Identity::kube_scheduler())

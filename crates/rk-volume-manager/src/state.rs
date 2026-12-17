@@ -716,6 +716,57 @@ impl ActualStateOfWorld {
     }
 }
 
+/// Counts of volumes in the desired and actual states of world, keyed by the
+/// full plugin label (`kubernetes.io/csi:<driver>` for CSI, `VolumePlugin::name()`
+/// for built-in plugins).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VolumePluginCounts {
+    /// Desired-state-of-world volume counts per plugin label.
+    pub desired_state_of_world: BTreeMap<String, u64>,
+    /// Actual-state-of-world volume counts per plugin label.
+    pub actual_state_of_world: BTreeMap<String, u64>,
+}
+
+impl VolumePluginCounts {
+    /// Aggregates DSW and ASW volume counts by full qualified plugin label.
+    #[must_use]
+    pub fn from_worlds(dsw: &DesiredStateOfWorld, asw: &ActualStateOfWorld) -> Self {
+        fn csi_label(driver: &str) -> String {
+            format!("kubernetes.io/csi:{driver}")
+        }
+        fn plugin_label(spec: &VolumeSpec) -> String {
+            match spec.as_csi() {
+                Some(csi) => csi_label(&csi.driver),
+                None => spec.plugin().name().to_owned(),
+            }
+        }
+        fn key_csi_driver(key: &UniqueVolumeName) -> Option<&str> {
+            key.as_str()
+                .strip_prefix("kubernetes.io/csi/")?
+                .split_once('^')
+                .map(|(driver, _)| driver)
+        }
+        let mut out = Self::default();
+        for key in dsw.volume_keys() {
+            let Some(desired) = dsw.volume(key) else {
+                continue;
+            };
+            let label = plugin_label(&desired.spec);
+            *out.desired_state_of_world.entry(label).or_insert(0) += 1;
+        }
+        for (key, actual) in asw.iter() {
+            let label = match &actual.csi {
+                Some(identity) => csi_label(&identity.driver),
+                None if actual.plugin == VolumePlugin::Csi => key_csi_driver(key)
+                    .map_or_else(|| VolumePlugin::Csi.name().to_owned(), csi_label),
+                None => actual.plugin.name().to_owned(),
+            };
+            *out.actual_state_of_world.entry(label).or_insert(0) += 1;
+        }
+        out
+    }
+}
+
 /// Read-only snapshot of one actual volume (public status API).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VolumeStatus {

@@ -11,6 +11,8 @@
 //! The storage-object-in-use protection controllers keep their own identity
 //! and role ([`crate::storage_protection`]).
 
+use std::sync::{Arc, RwLock};
+
 use rk_client_api::{GROUP_SYSTEM_AUTHENTICATED, Identity, RequestContext, RkClient};
 use rk_controller_manager::storage::{
     VolumeControllersConfig, VolumeControllersHandle as ManagerVolumeHandle,
@@ -19,6 +21,52 @@ use rk_controller_manager::storage::{
 
 use crate::error::{ServerError, err_server};
 use crate::server::ControlPlaneLoopback;
+
+/// Scrape-time storage controller gauge producer installed by the running
+/// volume controllers (`None` before they start or after they stop).
+pub(crate) type StorageSnapshotFn =
+    Arc<dyn Fn() -> rk_metrics::StorageSnapshot + Send + Sync + 'static>;
+
+/// Per-server slot threading the volume-controller snapshot into the
+/// controller-manager metrics listener without global mutable state.
+#[derive(Clone, Default)]
+pub(crate) struct StorageSnapshotSlot {
+    source: Arc<RwLock<Option<StorageSnapshotFn>>>,
+}
+
+impl StorageSnapshotSlot {
+    /// Creates an empty slot.
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Installs the running volume controllers' snapshot producer.
+    pub(crate) fn set(&self, source: StorageSnapshotFn) {
+        *self
+            .source
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(source);
+    }
+
+    /// Clears the producer (controller shutdown).
+    pub(crate) fn clear(&self) {
+        *self
+            .source
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Returns the current scrape-time snapshot, if controllers are running.
+    #[must_use]
+    pub(crate) fn snapshot(&self) -> Option<rk_metrics::StorageSnapshot> {
+        self.source
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|source| source())
+    }
+}
 
 /// Username of the in-process PV binder and attach-detach controllers.
 pub const VOLUME_CONTROLLERS_USER: &str = "system:rk-volume-controllers";

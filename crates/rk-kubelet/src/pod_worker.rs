@@ -1412,6 +1412,7 @@ pub(crate) async fn run_worker<E: KubeletEnv>(
         source,
     };
     Box::pin(w.run()).await;
+    w.sh.volume_metrics.remove_pod(&w.uid);
 }
 
 impl<E: KubeletEnv> Worker<E> {
@@ -2185,6 +2186,12 @@ impl<E: KubeletEnv> Worker<E> {
         Ok(s)
     }
 
+    fn sync_volume_metrics(&self, sources: Option<&VolumeSources>) {
+        self.sh
+            .volume_metrics
+            .update_pod(&self.uid, &self.pod, sources);
+    }
+
     /// Which CSI volumes are already established on disk for this pod: only
     /// established publications may retain their prior resolved spec across a
     /// refresh failure (PR52-A2-04-R2-01).
@@ -2374,7 +2381,13 @@ impl<E: KubeletEnv> Worker<E> {
                 self.set_wake(at.saturating_duration_since(Instant::now()));
             }
         }
-        result.map(Arc::new)
+        let result = result.map(Arc::new);
+        if let Ok(sources) = &result {
+            self.sh
+                .volume_metrics
+                .update_pod(&self.uid, &self.pod, Some(sources));
+        }
+        result
     }
 
     // ------------------------------------------------------------------
@@ -2476,6 +2489,7 @@ impl<E: KubeletEnv> Worker<E> {
     }
 
     async fn sync_pod(&mut self) -> Result<Outcome> {
+        self.sync_volume_metrics(self.st.sources.as_deref());
         if self.start_time_and_deadline().await {
             return Ok(Outcome::Terminate);
         }
@@ -3368,6 +3382,7 @@ impl<E: KubeletEnv> Worker<E> {
                 overlay_volumes(cur, fresh);
             }
         }
+        self.sync_volume_metrics(Some(&pending));
         self.st.sources = Some(pending);
         self.st.sources_stale = false;
         if self.shutting_down() {

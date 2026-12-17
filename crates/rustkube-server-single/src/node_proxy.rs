@@ -309,7 +309,7 @@ impl KubeletEndpointSetup {
             .map(kubelet_healthz::serve_on)
             .transpose()?;
         let usage = usage_mode(config);
-        let (stats, cadvisor, summary) = build_node_metric_sources(
+        let (stats, cadvisor, summary, volume_metrics) = build_node_metric_sources(
             &config.node_name,
             &config.data_dir,
             &usage,
@@ -346,6 +346,7 @@ impl KubeletEndpointSetup {
             .with_stats(stats)
             .with_cadvisor(cadvisor)
             .with_summary(summary)
+            .with_volume_metrics(volume_metrics)
             .with_websockets_enabled(false);
         let server = match self.configz {
             Some(document) => server.with_configz(document),
@@ -392,19 +393,22 @@ impl core::fmt::Debug for NodeKubeletSources<'_> {
     }
 }
 
-/// Builds the shared `/metrics/resource`, `/metrics/cadvisor`, and
-/// `/stats/summary` sources for a node.
+type NodeMetricSources = (
+    Arc<dyn ResourceStatsSource>,
+    Arc<dyn CadvisorStatsSource>,
+    Arc<dyn SummarySource>,
+    Arc<dyn rk_kubelet_streaming::volume_metrics::VolumeMetricsSource>,
+);
+
+/// Builds the shared `/metrics/resource`, `/metrics/cadvisor`, `/stats/summary`,
+/// and kubelet volume metrics sources for a node.
 fn build_node_metric_sources(
     node_name: &str,
     data_dir: &std::path::Path,
     usage: &UsageMode,
     pods: &KubeletPodLookup,
     log_root: &std::path::Path,
-) -> (
-    Arc<dyn ResourceStatsSource>,
-    Arc<dyn CadvisorStatsSource>,
-    Arc<dyn SummarySource>,
-) {
+) -> NodeMetricSources {
     let stats: Arc<dyn ResourceStatsSource> = {
         let pods = pods.clone();
         Arc::new(KubeletResourceStats::new(
@@ -438,7 +442,9 @@ fn build_node_metric_sources(
             },
         ))
     };
-    (stats, cadvisor, summary)
+    let volume_metrics =
+        crate::kubelet_volume_metrics::node_volume_metrics_source(data_dir, pods.clone());
+    (stats, cadvisor, summary, volume_metrics)
 }
 
 /// The kubelet endpoint of a node, built identically for the embedded node of
@@ -468,7 +474,7 @@ pub fn node_kubelet_server(
         pods,
         log_root,
     } = sources;
-    let (stats, cadvisor, summary) =
+    let (stats, cadvisor, summary, volume_metrics) =
         build_node_metric_sources(node_name, data_dir, &usage, &pods, &log_root);
     let backend: Arc<dyn StreamingBackend> =
         Arc::new(NodeStreamingBackend::with_pods(runtime, pods, log_root));
@@ -477,6 +483,7 @@ pub fn node_kubelet_server(
         .with_stats(stats)
         .with_cadvisor(cadvisor)
         .with_summary(summary)
+        .with_volume_metrics(volume_metrics)
         .with_websockets_enabled(false))
 }
 

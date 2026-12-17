@@ -346,6 +346,11 @@ impl NodeStreamingBackend {
         target: &ContainerRef,
         previous: bool,
     ) -> Result<ConfinedLogTarget, BackendError> {
+        if !previous {
+            if let Some(uid) = self.synthetic_control_plane_pod(&target.pod) {
+                return Box::pin(self.synthetic_log_target(target, &uid)).await;
+            }
+        }
         let (sb, c) = if let Some(pods) = &self.pods {
             let pod_ref = &target.pod;
             let Some((pod, pod_status)) = pods.pod_and_status(&pod_ref.namespace, &pod_ref.name)
@@ -757,6 +762,16 @@ impl NodeStreamingBackend {
         pod: &PodRef,
         expected_sandbox: Option<&str>,
     ) -> Result<(String, PinnedSandboxId, Option<PathBuf>), BackendError> {
+        if let Some(uid) = self.synthetic_control_plane_pod(pod) {
+            return Ok((
+                uid,
+                PinnedSandboxId {
+                    created_ns: 0,
+                    netns_dev_ino: None,
+                },
+                None,
+            ));
+        }
         let expected = match expected_sandbox {
             Some(raw) => Some(PinnedSandboxId::parse(raw).ok_or_else(|| {
                 BackendError::internal(format!("invalid pinned sandbox id {raw:?}"))
@@ -847,6 +862,16 @@ impl NodeStreamingBackend {
         expected_sandbox: Option<&str>,
         port: u16,
     ) -> Result<OwnedFd, BackendError> {
+        if self.synthetic_control_plane_pod(pod).is_some() {
+            let addr = std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+            let stream = TcpStream::connect(addr)
+                .await
+                .map_err(|e| io_error("connect synthetic control-plane metrics", &e))?;
+            let std = stream
+                .into_std()
+                .map_err(|e| io_error("synthetic control-plane socket", &e))?;
+            return Ok(OwnedFd::from(std));
+        }
         let (_uid, pinned, netns) = self
             .resolve_port_forward_sandbox(pod, expected_sandbox)
             .await?;
@@ -991,6 +1016,16 @@ impl StreamingBackend for NodeStreamingBackend {
         pod: &'a PodRef,
     ) -> BoxFuture<'a, Result<PortForwardTarget, BackendError>> {
         Box::pin(async move {
+            if let Some(uid) = self.synthetic_control_plane_pod(pod) {
+                return Ok(PortForwardTarget {
+                    pod: PodRef {
+                        namespace: pod.namespace.clone(),
+                        name: pod.name.clone(),
+                        uid: Some(uid),
+                    },
+                    sandbox_id: Some("synthetic".to_owned()),
+                });
+            }
             let (uid, pinned, _netns) = self.resolve_port_forward_sandbox(pod, None).await?;
             Ok(PortForwardTarget {
                 pod: PodRef {
@@ -2013,6 +2048,8 @@ fn ensure_fake_log(path: &Path, line: &[u8]) -> io::Result<()> {
         Err(e) => Err(e),
     }
 }
+
+mod synthetic_control_plane;
 
 #[cfg(test)]
 mod mirror_log_tests;
