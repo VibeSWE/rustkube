@@ -59,6 +59,7 @@ pub mod server;
 pub mod stats;
 pub mod summary;
 mod sys;
+pub mod volume_metrics;
 
 pub use backend::{
     AttemptState, ConfinedLogTarget, ContainerLogStatus, ContainerRef, ExitFuture, PodRef,

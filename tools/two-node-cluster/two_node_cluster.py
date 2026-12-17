@@ -115,6 +115,11 @@ DEFAULT_IMAGE = "docker.io/library/alpine:3.21"
 DEFAULT_API_PORT = 16443
 DEFAULT_METRICS_PORT = 16260
 DEFAULT_KUBELET_PORT = 20250
+# Upstream fixed control-plane metrics ports, loopback-only on the server node
+# (MetricsGrabber discovers the synthetic control-plane pods and port-forwards
+# to these).
+DEFAULT_CONTROLLER_MANAGER_PORT = 10257
+DEFAULT_SCHEDULER_PORT = 10259
 # `rustkube agent --kubelet-port` on node B (its own kubelet API, published
 # in the Node's status.daemonEndpoints; never K3s's 10250).
 DEFAULT_AGENT_KUBELET_PORT = 20251
@@ -686,6 +691,10 @@ def server_argv(p: Plan) -> list[str]:
         str(p.server_ip),
         "--metrics-bind-addr",
         f"127.0.0.1:{p.metrics_port}",
+        "--controller-manager-port",
+        str(DEFAULT_CONTROLLER_MANAGER_PORT),
+        "--scheduler-port",
+        str(DEFAULT_SCHEDULER_PORT),
         "--node-name",
         p.node_name("server"),
         "--node-ip",

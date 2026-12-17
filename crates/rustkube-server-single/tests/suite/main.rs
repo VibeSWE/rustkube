@@ -1001,6 +1001,7 @@ async fn raw_https_method_body(
 
 /// Build-graph node `rk-apiserver-node-proxy` through the shipped server.
 mod node_proxy;
+mod volume_metrics;
 
 /// Standard base64 (RFC 4648, padded) for an `APIService` `caBundle`.
 fn base64_std(data: &[u8]) -> String {

@@ -29,6 +29,7 @@ pub struct KubeletPodLookup {
     observed: Arc<Mutex<HashMap<String, Arc<v1::PodStatus>>>>,
     frozen: Arc<Mutex<FrozenPodMap>>,
     mirrors: Arc<MirrorUidMap>,
+    volume_metrics: Arc<crate::volume_metrics::VolumeMetricsState>,
 }
 
 impl KubeletPodLookup {
@@ -43,7 +44,28 @@ impl KubeletPodLookup {
             observed,
             frozen: Arc::new(Mutex::new(HashMap::new())),
             mirrors: Arc::new(MirrorUidMap::new()),
+            volume_metrics: Arc::new(crate::volume_metrics::VolumeMetricsState::new()),
         }
+    }
+
+    /// Attaches the kubelet's shared resolved-volume metrics state.
+    #[must_use]
+    pub fn with_volume_metrics(
+        mut self,
+        volume_metrics: Arc<crate::volume_metrics::VolumeMetricsState>,
+    ) -> Self {
+        self.volume_metrics = volume_metrics;
+        self
+    }
+
+    /// Resolved volume metadata of the pod with API UID `api_uid`.
+    #[must_use]
+    pub fn resolved_volumes(
+        &self,
+        api_uid: &str,
+    ) -> Vec<crate::volume_metrics::ResolvedVolumeMetric> {
+        let runtime_uid = self.mirrors.runtime_uid_for_api(api_uid);
+        self.volume_metrics.pod_volumes(runtime_uid.as_ref())
     }
 
     /// Attaches the kubelet's trusted `static_uid <-> mirror_uid` registry.
@@ -77,6 +99,7 @@ impl KubeletPodLookup {
             observed: Arc::new(Mutex::new(observed)),
             frozen: Arc::new(Mutex::new(HashMap::new())),
             mirrors: Arc::new(MirrorUidMap::new()),
+            volume_metrics: Arc::new(crate::volume_metrics::VolumeMetricsState::new()),
         }
     }
 

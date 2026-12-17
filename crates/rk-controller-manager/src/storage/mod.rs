@@ -61,3 +61,48 @@ pub(crate) type DriverObj = Kube<CSIDriver>;
 pub(crate) type CsiNodeObj = Kube<CSINode>;
 pub(crate) type VaObj = Kube<VolumeAttachment>;
 pub(crate) type VacObj = Kube<VolumeAttributesClass>;
+
+/// Full qualified plugin label for storage metrics
+/// (`kubernetes.io/csi:<driver>` for CSI, the plugin name otherwise).
+#[must_use]
+pub fn qualified_plugin_name(plugin: &str, driver: Option<&str>) -> String {
+    match driver {
+        Some(driver) if !driver.is_empty() => format!("{plugin}:{driver}"),
+        _ => plugin.to_owned(),
+    }
+}
+
+/// Records one `storage_operation_duration_seconds` observation into the
+/// process registry.
+pub fn observe_storage_operation(
+    volume_plugin: &str,
+    operation_name: &str,
+    success: bool,
+    duration: std::time::Duration,
+) {
+    let status = if success { "success" } else { "fail-unknown" };
+    rk_metrics::global().storage().observe_storage_operation(
+        rk_metrics::StorageOperationLabels {
+            volume_plugin,
+            operation_name,
+            status,
+            migrated: "false",
+        },
+        duration,
+    );
+}
+
+/// Records one end-to-end `volume_operation_total_seconds` observation.
+pub fn observe_volume_operation(
+    plugin_name: &str,
+    operation_name: &str,
+    duration: std::time::Duration,
+) {
+    rk_metrics::global().storage().observe_volume_operation(
+        rk_metrics::VolumeOperationLabels {
+            plugin_name,
+            operation_name,
+        },
+        duration,
+    );
+}

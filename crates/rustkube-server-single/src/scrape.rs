@@ -60,10 +60,22 @@ pub(crate) fn encode(format: Format, snapshot: &Snapshot) -> Vec<u8> {
 
 /// [`Self::encode`] plus live API Priority and Fairness per-priority-level
 /// concurrency gauges.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn encode_with_apf(
     format: Format,
     snapshot: &Snapshot,
     apf: Option<&rk_apf::ApfController>,
+) -> Vec<u8> {
+    encode_with_apf_and_storage(format, snapshot, apf, None)
+}
+
+/// [`Self::encode_with_apf`] plus optional storage-controller scrape-time gauges
+/// (used by the controller-manager metrics listener).
+pub(crate) fn encode_with_apf_and_storage(
+    format: Format,
+    snapshot: &Snapshot,
+    apf: Option<&rk_apf::ApfController>,
+    storage_controller: Option<&rk_metrics::StorageSnapshot>,
 ) -> Vec<u8> {
     let mut body = Vec::new();
     let mut encoder = MetricsEncoder::new().with_format(format);
@@ -71,6 +83,9 @@ pub(crate) fn encode_with_apf(
     encoder
         .encode_custom_to_io(&mut body, |w| {
             rk_metrics::global().encode(w)?;
+            if let Some(storage_controller) = storage_controller {
+                rk_metrics::encode_storage_snapshot(w, storage_controller)?;
+            }
             storage_gauges(w, snapshot)?;
             flowcontrol_gauges(w, apf)?;
             let version = rk_apiserver::KUBE_VERSION;

@@ -31,6 +31,7 @@ pub mod encode;
 pub mod k8s;
 pub mod labels;
 pub mod primitives;
+pub mod storage;
 
 pub use encode::{
     BufferTooSmall, DEFAULT_BUFFER_CAPACITY, FlushSink, FmtSink, Format, IoSink, MetricType,
@@ -55,6 +56,11 @@ pub use primitives::{
     BucketSpec, Counter, FastHistogram, FixedScale, FloatGauge, Gauge, Histogram, Histogram64,
     Histogram64Timer, HistogramSnapshot, HistogramTimer, InflightGuard, ShardedCounter,
     SparseHistogram,
+};
+pub use storage::{
+    AttachDetachVolumeCount, PvcCount, STORAGE_OPERATION_DURATION_BUCKETS, StorageClassPvCount,
+    StorageMetrics, StorageOperationLabels, StorageSnapshot, TotalPvCount,
+    VOLUME_OPERATION_TOTAL_SECONDS_BUCKETS, VolumeOperationLabels, encode_storage_snapshot,
 };
 
 /// Returns the process-wide global [`MetricsRegistry`].

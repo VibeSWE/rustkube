@@ -633,6 +633,8 @@ pub(crate) struct Shared<E: KubeletEnv> {
     /// Trusted `static_uid <-> mirror_uid` registry shared across status
     /// projection, pod lookup, and the static pod controller.
     pub(crate) mirrors: Arc<crate::mirror_pod::MirrorUidMap>,
+    /// Resolved per-pod volume metadata for kubelet volume metrics.
+    pub(crate) volume_metrics: Arc<crate::volume_metrics::VolumeMetricsState>,
     /// Mirror pod API informer events channel (set when `--pod-manifest-path`
     /// is configured).
     pub(crate) mirror_events:

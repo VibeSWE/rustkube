@@ -131,9 +131,15 @@ impl ListenerKind {
     }
 }
 
+/// Producer of scrape-time storage controller gauges (controller-manager listener).
+pub(crate) type MetricsSnapshotProvider =
+    Arc<dyn Fn() -> Option<rk_metrics::StorageSnapshot> + Send + Sync>;
+
 struct Shared<S: KvStore> {
     /// Local applied view for authorized scrapes, including encrypted stores.
     storage_snapshot: fn(&S) -> Arc<rk_mvcc_cacher::Snapshot>,
+    /// Optional storage controller gauge snapshot producer.
+    metrics_snapshot: Option<MetricsSnapshotProvider>,
     pipeline: Arc<ApiPipeline<S>>,
     authn: Arc<dyn Authenticator>,
     authz: Arc<dyn Authorizer>,
@@ -388,6 +394,7 @@ pub(crate) fn serve_https<S>(
     kind: ListenerKind,
     node_proxy: Option<Arc<NodeProxy>>,
     apf: Option<Arc<ApfController>>,
+    metrics_snapshot: Option<MetricsSnapshotProvider>,
 ) -> Result<HttpsHandle, ServerError>
 where
     S: ControlPlaneStore,
@@ -400,6 +407,7 @@ where
     let (stop_tx, stop_rx) = watch::channel(None);
     let shared = Arc::new(Shared {
         storage_snapshot: S::mvcc_snapshot,
+        metrics_snapshot,
         pipeline,
         authn,
         authz,
@@ -987,6 +995,7 @@ fn authorize_non_resource(
 fn handle_metrics(
     snapshot: impl FnOnce() -> Arc<rk_mvcc_cacher::Snapshot>,
     apf: Option<&ApfController>,
+    storage_controller: Option<&rk_metrics::StorageSnapshot>,
     authz: &dyn Authorizer,
     identity: &Identity,
     raw_method: &str,
@@ -1041,7 +1050,12 @@ fn handle_metrics(
     let resp = full(RestResponse {
         code: 200,
         content_type: ct,
-        body: crate::scrape::encode_with_apf(format, &snapshot(), apf),
+        body: crate::scrape::encode_with_apf_and_storage(
+            format,
+            &snapshot(),
+            apf,
+            storage_controller,
+        ),
         ..RestResponse::default()
     });
     (resp, 200, String::new())
@@ -1794,9 +1808,14 @@ where
 
     if decoded_path == "/metrics" {
         let accept = header_list_cow(&parts.headers, &http::header::ACCEPT);
+        let storage_controller = shared
+            .metrics_snapshot
+            .as_ref()
+            .and_then(|provider| provider());
         let (response, status_code, reason) = handle_metrics(
             || (shared.storage_snapshot)(shared.pipeline.store()),
             shared.apf.as_deref(),
+            storage_controller.as_ref(),
             &*shared.authz,
             &identity,
             raw_method,
@@ -3837,6 +3856,7 @@ mod tests {
         let (stop_tx, stop_rx) = watch::channel(None);
         let shared = Arc::new(Shared {
             storage_snapshot: ControlPlaneStore::mvcc_snapshot,
+            metrics_snapshot: None,
             pipeline,
             authn: Arc::new(FixedTokenAuthn),
             authz: Arc::new(rk_apiserver::AlwaysAllow),
@@ -4701,6 +4721,7 @@ mod tests {
         // (F-072) the voter's `RbacFreshness`.
         let shared = Arc::new(Shared {
             storage_snapshot: ControlPlaneStore::mvcc_snapshot,
+            metrics_snapshot: None,
             pipeline,
             authn: Arc::new(FixedTokenAuthn),
             authz: Arc::new(rk_apiserver::AlwaysAllow),
@@ -4941,6 +4962,7 @@ mod tests {
         for kind in [ListenerKind::Api, ListenerKind::Metrics] {
             let shared = Arc::new(Shared {
                 storage_snapshot: |store: &FailListStore| store.inner.mvcc_snapshot(),
+                metrics_snapshot: None,
                 pipeline: Arc::clone(&pipeline),
                 authn: Arc::new(FixedTokenAuthn),
                 authz: Arc::clone(&authz),

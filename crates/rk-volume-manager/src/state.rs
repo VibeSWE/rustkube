@@ -716,6 +716,17 @@ impl ActualStateOfWorld {
     }
 }
 
+/// Counts of volumes in the desired and actual states of world, keyed by the
+/// full plugin label (`kubernetes.io/csi:<driver>` for CSI, `VolumePlugin::name()`
+/// for built-in plugins).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VolumePluginCounts {
+    /// Desired-state-of-world volume counts per plugin label.
+    pub desired_state_of_world: BTreeMap<String, u64>,
+    /// Actual-state-of-world volume counts per plugin label.
+    pub actual_state_of_world: BTreeMap<String, u64>,
+}
+
 /// Read-only snapshot of one actual volume (public status API).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VolumeStatus {

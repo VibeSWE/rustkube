@@ -21,7 +21,8 @@ use rk_metrics::{
     DEFAULT_SCHEDULER_PROFILE, EtcdMetrics, EtcdOp, FastHistogram, FloatGauge, Format, Gauge,
     Histogram, Histogram64, HttpCode, KubeletMetrics, LabeledTable, MetricType, MetricsEncoder,
     MetricsRegistry, ProxyMetrics, RequestKind, RequestScope, ScheduleResult, SchedulerMetrics,
-    ShardedCounter, SparseHistogram, Subsystem, WorkqueueMetrics,
+    ShardedCounter, SparseHistogram, StorageOperationLabels, StorageSnapshot, Subsystem,
+    VolumeOperationLabels, WorkqueueMetrics,
 };
 
 struct CountingAlloc;
@@ -245,6 +246,61 @@ fn zero_alloc_hot_path_sparse_init_and_scrapes_gate() {
         .register_attempt_duration(ScheduleResult::Scheduled, DEFAULT_SCHEDULER_PROFILE)
         .expect("sched_dur_id");
 
+    let storage_op = StorageOperationLabels {
+        volume_plugin: "kubernetes.io/csi:local.csi.rustkube.io",
+        operation_name: "volume_attach",
+        status: "success",
+        migrated: "false",
+    };
+    let storage_op_id = reg
+        .storage()
+        .register_storage_operation(storage_op)
+        .expect("storage op id");
+    let volume_op = VolumeOperationLabels {
+        plugin_name: "local.csi.rustkube.io",
+        operation_name: "provision",
+    };
+    let volume_op_id = reg
+        .storage()
+        .register_volume_operation(volume_op)
+        .expect("volume op id");
+    reg.storage()
+        .observe_storage_operation_by_id(storage_op_id, Duration::from_millis(3));
+    reg.storage()
+        .observe_volume_operation(volume_op, Duration::from_millis(5));
+    let storage_snapshot = StorageSnapshot {
+        attachdetach_total_volumes: vec![rk_metrics::AttachDetachVolumeCount {
+            plugin_name: "kubernetes.io/csi:local.csi.rustkube.io".to_owned(),
+            state: "desired_state_of_world",
+            count: 1,
+        }],
+        total_pv_count: vec![rk_metrics::TotalPvCount {
+            plugin_name: "kubernetes.io/csi:local.csi.rustkube.io".to_owned(),
+            volume_mode: "Filesystem".to_owned(),
+            count: 1,
+        }],
+        bound_pv_count: vec![rk_metrics::StorageClassPvCount {
+            storage_class: "local-csi".to_owned(),
+            count: 1,
+        }],
+        unbound_pv_count: vec![rk_metrics::StorageClassPvCount {
+            storage_class: "local-csi".to_owned(),
+            count: 0,
+        }],
+        bound_pvc_count: vec![rk_metrics::PvcCount {
+            namespace: "default".to_owned(),
+            storage_class: "local-csi".to_owned(),
+            volume_attributes_class: String::new(),
+            count: 1,
+        }],
+        unbound_pvc_count: vec![rk_metrics::PvcCount {
+            namespace: "default".to_owned(),
+            storage_class: "local-csi".to_owned(),
+            volume_attributes_class: String::new(),
+            count: 0,
+        }],
+    };
+
     let wq = reg
         .workqueue()
         .register_queue("deployment")
@@ -331,6 +387,12 @@ fn zero_alloc_hot_path_sparse_init_and_scrapes_gate() {
             reg.kubelet().observe_pod_start(d);
             reg.proxy().observe_sync_rules(d);
             reg.proxy().observe_network_programming(d);
+            reg.storage().observe_storage_operation(storage_op, d);
+            reg.storage()
+                .observe_storage_operation_by_id(storage_op_id, d);
+            reg.storage().observe_volume_operation(volume_op, d);
+            reg.storage()
+                .observe_volume_operation_by_id(volume_op_id, d);
 
             // Full-table drop must also perform 0 allocations.
             assert!(
@@ -388,6 +450,19 @@ fn zero_alloc_hot_path_sparse_init_and_scrapes_gate() {
             let s = om_enc.encode_to_string(&reg, &mut fmt_buf);
             assert_eq!(s.len(), n_slice);
             assert!(s.ends_with("# EOF\n"));
+        }
+    });
+
+    // 5b. Storage snapshot gauge encoding: strictly 0 heap allocations.
+    assert_zero_allocs("storage snapshot gauge scrape", || {
+        for _ in 0..20 {
+            io_buf.clear();
+            let n = prom_enc
+                .encode_custom_to_io(&mut io_buf, |w| {
+                    rk_metrics::encode_storage_snapshot(w, &storage_snapshot)
+                })
+                .expect("storage snapshot encode");
+            assert!(n > 0);
         }
     });
 

@@ -16,7 +16,11 @@ use rk_api_meta::{ObjectMeta, Quantity};
 use rk_api_storage::{
     CSIDriver, CSINode, CSINodeDriver, StorageClass, VolumeAttachment, VolumeNodeResources,
 };
+use rk_client_api::{Identity, RequestContext};
 use rk_controller_manager::storage::attach_detach::DEFAULT_AMBIGUOUS_CREATE_FENCE;
+use rk_controller_manager::storage::{
+    VolumeControllersConfig, start_volume_controllers as start_storage_controllers,
+};
 use rk_controller_manager::{ControllerManagerConfig, ControllerName};
 use rk_controller_runtime::{ManualRuntimeClock, RuntimeClock};
 use rk_informer::ShutdownController;
@@ -3523,4 +3527,256 @@ async fn omitted_class_wffc_pvc_schedules_once_default_class_persisted() {
     stop_sched.shutdown();
     sched_task.await.unwrap().unwrap();
     stop(h).await;
+}
+
+/// Wave 7C: scrape-time PV/PVC collector gauges + A/D controller totals and
+/// controller storage histograms from the real volume controllers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn storage_volume_metrics_snapshot_and_histograms() {
+    let server = FakeServer::new();
+    make_ns(&server, "metrics").await;
+    put_node(&server, FAKE_NODE, "z1", true);
+
+    // Bound PV/PVC pair (status Bound in both directions).
+    let claim = server.create_now(pvc("metrics", "bound", "1Gi", "std"));
+    let mut bound_pv = pv("pv-bound", "1Gi", "std", None);
+    bound_pv.spec.claim_ref = Some(Box::new(ObjectReference {
+        namespace: "metrics".to_owned(),
+        name: "bound".to_owned(),
+        uid: claim.metadata.uid.clone(),
+        ..ObjectReference::default()
+    }));
+    let mut bound_pv = server.create_now(bound_pv);
+    "Bound".clone_into(&mut bound_pv.status.phase);
+    server.update_status_now(bound_pv);
+    let mut bound_claim = claim;
+    "pv-bound".clone_into(&mut bound_claim.spec.volume_name);
+    bound_claim.spec.storage_class_name = Some("std".to_owned());
+    "Bound".clone_into(&mut bound_claim.status.phase);
+    server.update_status_now(bound_claim);
+
+    // Unbound PV in another class and an unbound PVC in `metrics`.
+    let mut free_pv = pv("pv-free", "1Gi", "other", None);
+    free_pv
+        .spec
+        .persistent_volume_source
+        .csi
+        .as_deref_mut()
+        .unwrap()
+        .driver = "metrics-csi.example.com".to_owned();
+    let mut free_pv = server.create_now(free_pv);
+    "Available".clone_into(&mut free_pv.status.phase);
+    server.update_status_now(free_pv);
+    server.create_now(pvc("metrics", "pending", "1Gi", "empty-class"));
+
+    let handle = start_storage_controllers(
+        server.clone(),
+        RequestContext::new(Identity::default()),
+        VolumeControllersConfig::default(),
+    )
+    .unwrap();
+
+    let mut snapshot = None;
+    for _ in 0..400 {
+        let snap = handle.metric_snapshot();
+        let has_pv = snap
+            .bound_pv_count
+            .iter()
+            .any(|r| r.storage_class == "std" && r.count == 1);
+        let has_unbound_pv = snap
+            .unbound_pv_count
+            .iter()
+            .any(|r| r.storage_class == "other" && r.count == 1);
+        let has_bound_pvc = snap
+            .bound_pvc_count
+            .iter()
+            .any(|r| r.namespace == "metrics" && r.storage_class == "std" && r.count == 1);
+        let has_unbound_pvc = snap
+            .unbound_pvc_count
+            .iter()
+            .any(|r| r.namespace == "metrics" && r.storage_class == "empty-class" && r.count == 1);
+        let has_total = snap.total_pv_count.iter().any(|r| {
+            r.plugin_name == "kubernetes.io/csi:metrics-csi.example.com"
+                && r.volume_mode == "Filesystem"
+                && r.count == 1
+        });
+        if has_pv && has_unbound_pv && has_bound_pvc && has_unbound_pvc && has_total {
+            snapshot = Some(snap);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let snapshot = snapshot.expect("PV/PVC collector snapshot");
+    assert!(
+        snapshot
+            .total_pv_count
+            .iter()
+            .any(|r| r.plugin_name == format!("kubernetes.io/csi:{DRIVER}")
+                && r.volume_mode == "Filesystem"
+                && r.count == 1)
+    );
+
+    // A/D controller totals + attach metric.
+    let pod = pod_with_claims("metrics", "app", &["bound"]);
+    let _ = pod;
+    // Ensure the PVC is fully bound before creating the consuming pod.
+    let bound_pvc = pvc_of(&server, "metrics", "bound").expect("bound pvc");
+    assert_eq!(bound_pvc.status.phase, "Bound");
+    server.create_now(pod);
+    let va = va_name("pv-bound", DRIVER, FAKE_NODE);
+    eventually(&server, "metrics", "attachment created", || {
+        attachments(&server).iter().any(|v| v.metadata.name == va)
+    })
+    .await;
+    let attach_labels = [
+        format!("kubernetes.io/csi:{DRIVER}"),
+        "volume_attach".to_owned(),
+        "success".to_owned(),
+        "false".to_owned(),
+    ];
+    let attach_labels_ref: [&str; 4] = [
+        &attach_labels[0],
+        &attach_labels[1],
+        &attach_labels[2],
+        &attach_labels[3],
+    ];
+    let attach_hist = rk_metrics::global()
+        .storage()
+        .storage_operation_duration_seconds
+        .get_by_labels(attach_labels_ref);
+    assert!(
+        attach_hist.is_some_and(|h| !h.is_empty()),
+        "volume_attach storage_operation_duration_seconds recorded"
+    );
+
+    mark_attached(&server, &va);
+    let mut ad_snapshot = None;
+    for _ in 0..400 {
+        let snap = handle.metric_snapshot();
+        let plugin = format!("kubernetes.io/csi:{DRIVER}");
+        let desired = snap.attachdetach_total_volumes.iter().any(|r| {
+            r.plugin_name == plugin && r.state == "desired_state_of_world" && r.count >= 1
+        });
+        let actual = snap
+            .attachdetach_total_volumes
+            .iter()
+            .any(|r| r.plugin_name == plugin && r.state == "actual_state_of_world" && r.count >= 1);
+        if desired && actual {
+            ad_snapshot = Some(snap);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        ad_snapshot.is_some(),
+        "A/D controller total volumes snapshot"
+    );
+
+    // Detach metric after unmount + pod deletion.
+    set_in_use(&server, FAKE_NODE, &[]);
+    server.delete_now::<Pod>("metrics", "app");
+    eventually(&server, "metrics", "attachment detached", || {
+        attachments(&server).is_empty()
+    })
+    .await;
+    let detach_labels = [
+        format!("kubernetes.io/csi:{DRIVER}"),
+        "volume_detach".to_owned(),
+        "success".to_owned(),
+        "false".to_owned(),
+    ];
+    let detach_hist = rk_metrics::global()
+        .storage()
+        .storage_operation_duration_seconds
+        .get_by_labels([
+            &detach_labels[0],
+            &detach_labels[1],
+            &detach_labels[2],
+            &detach_labels[3],
+        ]);
+    assert!(
+        detach_hist.is_some_and(|h| !h.is_empty()),
+        "volume_detach storage_operation_duration_seconds recorded"
+    );
+    handle.shutdown().await;
+}
+
+/// Wave 7C: PV controller records provisioning start on external hand-off and
+/// observes `volume_operation_total_seconds{operation_name="provision"}` on bind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pv_controller_records_provision_operation_duration() {
+    let server = FakeServer::new();
+    make_ns(&server, "dynmetrics").await;
+    put_node(&server, FAKE_NODE, "z1", true);
+    let provisioner = "metrics-prov.example.com";
+    let class_name = "metrics-dyn";
+    server.create_now(class(class_name, "Immediate", provisioner));
+    let pvc_obj = pvc("dynmetrics", "dyn", "1Gi", class_name);
+    server.create_now(pvc_obj);
+    let handle = start_storage_controllers(
+        server.clone(),
+        RequestContext::new(Identity::default()),
+        VolumeControllersConfig::default(),
+    )
+    .unwrap();
+    // Wait for the external hand-off annotation.
+    eventually(
+        &server,
+        "dynmetrics",
+        "PVC handed to external provisioner",
+        || {
+            pvc_of(&server, "dynmetrics", "dyn").is_some_and(|c| {
+                c.metadata
+                    .annotations
+                    .as_ref()
+                    .and_then(|a| a.get(ANN_STORAGE_PROVISIONER))
+                    .map(String::as_str)
+                    == Some(provisioner)
+            })
+        },
+    )
+    .await;
+    // Simulate the external provisioner creating a pre-bound PV and naming it
+    // on the claim; the binder completes bind() and observes the duration.
+    let live_claim = pvc_of(&server, "dynmetrics", "dyn").unwrap();
+    let mut new_pv = pv("dyn-pv", "1Gi", class_name, None);
+    "Delete".clone_into(&mut new_pv.spec.persistent_volume_reclaim_policy);
+    new_pv.spec.claim_ref = Some(Box::new(ObjectReference {
+        namespace: "dynmetrics".to_owned(),
+        name: "dyn".to_owned(),
+        uid: live_claim.metadata.uid.clone(),
+        ..ObjectReference::default()
+    }));
+    let mut new_pv = server.create_now(new_pv);
+    "Bound".clone_into(&mut new_pv.status.phase);
+    server.update_status_now(new_pv);
+    let mut claimed = live_claim;
+    "dyn-pv".clone_into(&mut claimed.spec.volume_name);
+    claimed.metadata.annotations = Some(BTreeMap::from([(
+        ANN_BIND_COMPLETED.to_owned(),
+        "yes".to_owned(),
+    )]));
+    let claimed = server.update_now(claimed);
+    let mut claimed = claimed;
+    "Bound".clone_into(&mut claimed.status.phase);
+    server.update_status_now(claimed);
+    let mut recorded = false;
+    for _ in 0..400 {
+        if let Some(hist) = rk_metrics::global()
+            .storage()
+            .volume_operation_total_seconds
+            .get_by_labels([provisioner, "provision"])
+        {
+            if !hist.is_empty() {
+                recorded = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        recorded,
+        "volume_operation_total_seconds{{plugin_name={provisioner},operation_name=provision}} recorded"
+    );
+    handle.shutdown().await;
 }

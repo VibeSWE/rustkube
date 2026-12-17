@@ -204,6 +204,7 @@ fn listener<S: rk_store_api::KvStore>(
     Arc::new(Shared {
         pipeline,
         storage_snapshot,
+        metrics_snapshot: None,
         authn,
         authz: Arc::new(rk_apiserver::AlwaysAllow),
         audit,

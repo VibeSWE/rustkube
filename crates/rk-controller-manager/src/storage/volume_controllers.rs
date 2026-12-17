@@ -9,14 +9,23 @@
 //! identity they run as needs no grant beyond the controllers' own — the
 //! same shape as [`super::vac_protection::start_storage_protection`].
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use rk_api_core::PersistentVolume;
 use rk_client_api::{RequestContext, RkClient};
-use rk_controller_runtime::{ControllerConfig, ControllerError, LiveWriteSink, RuntimeClock};
+use rk_controller_runtime::{
+    ControllerConfig, ControllerError, LiveWriteSink, RuntimeClock, rk_workqueue::QueueMetricsSink,
+};
 use rk_informer::{
-    FactoryHandle, InformerConfig, SharedIndexInformer, SharedInformerFactory, ShutdownController,
+    FactoryHandle, InformerConfig, Lister, SharedIndexInformer, SharedInformerFactory,
+    ShutdownController,
+};
+use rk_volume_binding::{
+    attach_required, claim_class, claim_is_for_pod, csi_unique_volume_name, pod_claim_names,
+    pod_is_terminal,
 };
 use tokio::task::JoinHandle;
 
@@ -55,6 +64,12 @@ pub struct VolumeControllersHandle<C: RkClient + Clone + 'static> {
     informers: FactoryHandle,
     _factory: SharedInformerFactory<C>,
     alive: Arc<AtomicBool>,
+    pvs: Lister<PvObj>,
+    pvcs: Lister<PvcObj>,
+    pods: Lister<PodObj>,
+    drivers: Lister<DriverObj>,
+    nodes: Lister<NodeObj>,
+    attachments: Lister<VaObj>,
 }
 
 struct AliveGuard(Arc<AtomicBool>);
@@ -78,6 +93,35 @@ impl<C: RkClient + Clone + 'static> VolumeControllersHandle<C> {
     #[must_use]
     pub fn liveness(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.alive)
+    }
+
+    /// Computes the scrape-time storage controller gauge snapshot from the
+    /// controllers' informer listers (no locks on controller state).
+    #[must_use]
+    pub fn metric_snapshot(&self) -> rk_metrics::StorageSnapshot {
+        storage_snapshot(
+            &self.pvs,
+            &self.pvcs,
+            &self.pods,
+            &self.drivers,
+            &self.nodes,
+            &self.attachments,
+        )
+    }
+
+    /// Returns a cloneable scrape-time snapshot producer capturing the informer
+    /// listers (for the controller-manager `/metrics` listener).
+    #[must_use]
+    pub fn metric_source(
+        &self,
+    ) -> Arc<dyn Fn() -> rk_metrics::StorageSnapshot + Send + Sync + 'static> {
+        let pvs = self.pvs.clone();
+        let pvcs = self.pvcs.clone();
+        let pods = self.pods.clone();
+        let drivers = self.drivers.clone();
+        let nodes = self.nodes.clone();
+        let attachments = self.attachments.clone();
+        Arc::new(move || storage_snapshot(&pvs, &pvcs, &pods, &drivers, &nodes, &attachments))
     }
 
     /// Stops both controllers and drains their informers.
@@ -125,7 +169,9 @@ pub fn start_volume_controllers<C: RkClient + Clone + 'static>(
 
     let binder = PersistentVolumeController::new(ctx.clone(), &pvs, &pvcs, &classes)
         .into_controller(
-            ControllerConfig::new(ControllerName::PersistentVolumeBinder.as_str()),
+            ControllerConfig::new(ControllerName::PersistentVolumeBinder.as_str()).with_metrics(
+                QueueMetricsSink::global(ControllerName::PersistentVolumeBinder.as_str()),
+            ),
             &pvs,
             &pvcs,
             &classes,
@@ -134,9 +180,19 @@ pub fn start_volume_controllers<C: RkClient + Clone + 'static>(
         .with_max_wait_for_unmount(cfg.max_wait_for_unmount)
         .with_ambiguous_create_fence(cfg.ambiguous_create_fence)
         .into_controller(
-            ControllerConfig::new(ControllerName::AttachDetach.as_str()),
+            ControllerConfig::new(ControllerName::AttachDetach.as_str()).with_metrics(
+                QueueMetricsSink::global(ControllerName::AttachDetach.as_str()),
+            ),
             &attach,
         )?;
+    let snapshot_listers = (
+        pvs.lister(),
+        pvcs.lister(),
+        attach.pods.lister(),
+        attach.drivers.lister(),
+        attach.nodes.lister(),
+        attach.attachments.lister(),
+    );
 
     let informers = factory.start()?;
     let stop = ShutdownController::new();
@@ -159,5 +215,235 @@ pub fn start_volume_controllers<C: RkClient + Clone + 'static>(
         informers,
         _factory: factory,
         alive,
+        pvs: snapshot_listers.0,
+        pvcs: snapshot_listers.1,
+        pods: snapshot_listers.2,
+        drivers: snapshot_listers.3,
+        nodes: snapshot_listers.4,
+        attachments: snapshot_listers.5,
     })
+}
+
+fn pv_plugin_name(pv: &PersistentVolume) -> String {
+    if let Some(csi) = pv.spec.persistent_volume_source.csi.as_deref() {
+        super::qualified_plugin_name("kubernetes.io/csi", Some(&csi.driver))
+    } else if pv.spec.persistent_volume_source.host_path.is_some() {
+        "kubernetes.io/host-path".to_owned()
+    } else if pv.spec.persistent_volume_source.local.is_some() {
+        "kubernetes.io/local".to_owned()
+    } else if pv.spec.persistent_volume_source.nfs.is_some() {
+        "kubernetes.io/nfs".to_owned()
+    } else {
+        "N/A".to_owned()
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn storage_snapshot(
+    pvs: &Lister<PvObj>,
+    pvcs: &Lister<PvcObj>,
+    pods: &Lister<PodObj>,
+    drivers: &Lister<DriverObj>,
+    nodes: &Lister<NodeObj>,
+    attachments: &Lister<VaObj>,
+) -> rk_metrics::StorageSnapshot {
+    let mut snapshot = rk_metrics::StorageSnapshot::default();
+
+    // ---- PV collector metrics ----
+    let mut total_pv: BTreeMap<(String, String), u64> = BTreeMap::new();
+    let mut bound_pv: BTreeMap<String, u64> = BTreeMap::new();
+    let mut unbound_pv: BTreeMap<String, u64> = BTreeMap::new();
+    for pv in pvs.list_all() {
+        let pv = &pv.0;
+        let plugin = pv_plugin_name(pv);
+        let mode = pv
+            .spec
+            .volume_mode
+            .clone()
+            .unwrap_or_else(|| "Filesystem".to_owned());
+        *total_pv.entry((plugin, mode)).or_insert(0) += 1;
+        let class = pv.spec.storage_class_name.clone();
+        if pv.status.phase == "Bound" {
+            *bound_pv.entry(class).or_insert(0) += 1;
+        } else {
+            *unbound_pv.entry(class).or_insert(0) += 1;
+        }
+    }
+    snapshot.total_pv_count = total_pv
+        .into_iter()
+        .map(
+            |((plugin_name, volume_mode), count)| rk_metrics::TotalPvCount {
+                plugin_name,
+                volume_mode,
+                count,
+            },
+        )
+        .collect();
+    snapshot.bound_pv_count = bound_pv
+        .into_iter()
+        .map(|(storage_class, count)| rk_metrics::StorageClassPvCount {
+            storage_class,
+            count,
+        })
+        .collect();
+    snapshot.unbound_pv_count = unbound_pv
+        .into_iter()
+        .map(|(storage_class, count)| rk_metrics::StorageClassPvCount {
+            storage_class,
+            count,
+        })
+        .collect();
+
+    let mut bound_pvc: BTreeMap<(String, String, String), u64> = BTreeMap::new();
+    let mut unbound_pvc: BTreeMap<(String, String, String), u64> = BTreeMap::new();
+    for pvc in pvcs.list_all() {
+        let pvc = &pvc.0;
+        let key = (
+            pvc.metadata.namespace.clone(),
+            claim_class(pvc).to_owned(),
+            pvc.spec
+                .volume_attributes_class_name
+                .clone()
+                .unwrap_or_default(),
+        );
+        if pvc.status.phase == "Bound" {
+            *bound_pvc.entry(key).or_insert(0) += 1;
+        } else {
+            *unbound_pvc.entry(key).or_insert(0) += 1;
+        }
+    }
+    snapshot.bound_pvc_count = bound_pvc
+        .into_iter()
+        .map(
+            |((namespace, storage_class, volume_attributes_class), count)| rk_metrics::PvcCount {
+                namespace,
+                storage_class,
+                volume_attributes_class,
+                count,
+            },
+        )
+        .collect();
+    snapshot.unbound_pvc_count = unbound_pvc
+        .into_iter()
+        .map(
+            |((namespace, storage_class, volume_attributes_class), count)| rk_metrics::PvcCount {
+                namespace,
+                storage_class,
+                volume_attributes_class,
+                count,
+            },
+        )
+        .collect();
+
+    // ---- Attach/Detach controller total volumes ----
+    // Volume key: unique CSI volume name (`kubernetes.io/csi/<driver>^<handle>`).
+    let mut desired: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut running_keys: BTreeSet<String> = BTreeSet::new();
+    for pod in pods.list_all() {
+        let pod = &pod.0;
+        if pod_is_terminal(pod) {
+            continue;
+        }
+        let node = pod.spec.node_name.as_str();
+        if node.is_empty() {
+            continue;
+        }
+        let ns = pod.metadata.namespace.as_str();
+        for c in pod_claim_names(pod) {
+            let Some(pvc) = pvcs.get(ns, &c.claim) else {
+                continue;
+            };
+            if (c.ephemeral && !claim_is_for_pod(pod, &pvc)) || pvc.spec.volume_name.is_empty() {
+                continue;
+            }
+            let Some(pv) = pvs.get_cluster(&pvc.spec.volume_name) else {
+                continue;
+            };
+            let both_bound = pvc.status.phase == "Bound"
+                && !pvc.metadata.uid.is_empty()
+                && pvc.spec.volume_name == pv.metadata.name
+                && pv.spec.claim_ref.as_deref().is_some_and(|r| {
+                    r.namespace == pvc.metadata.namespace
+                        && r.name == pvc.metadata.name
+                        && r.uid == pvc.metadata.uid
+                });
+            if !both_bound {
+                continue;
+            }
+            let Some(csi) = pv.spec.persistent_volume_source.csi.as_deref() else {
+                continue;
+            };
+            let plugin = super::qualified_plugin_name("kubernetes.io/csi", Some(&csi.driver));
+            let key = csi_unique_volume_name(&csi.driver, &csi.volume_handle);
+            desired.entry(plugin).or_default().insert(key.clone());
+            let driver_obj = drivers.get_cluster(&csi.driver);
+            if !attach_required(driver_obj.as_deref().map(|d| &d.0)) {
+                running_keys.insert(key);
+            }
+        }
+    }
+    let mut actual: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    // Observed attached volumes from `VolumeAttachment.status.attached`.
+    for va in attachments.list_all() {
+        let va = &va.0;
+        if !va.status.attached || va.metadata.deletion_timestamp.is_some() {
+            continue;
+        }
+        let Some(pv_name) = va.spec.source.persistent_volume_name.as_deref() else {
+            continue;
+        };
+        let Some(pv) = pvs.get_cluster(pv_name) else {
+            continue;
+        };
+        let Some(csi) = pv.spec.persistent_volume_source.csi.as_deref() else {
+            continue;
+        };
+        let plugin = super::qualified_plugin_name("kubernetes.io/csi", Some(&csi.driver));
+        actual
+            .entry(plugin)
+            .or_default()
+            .insert(csi_unique_volume_name(&csi.driver, &csi.volume_handle));
+    }
+    // Observed attached volumes reported by Nodes.
+    for node in nodes.list_all() {
+        for v in &node.status.volumes_attached {
+            if let Some(rest) = v.name.strip_prefix("kubernetes.io/csi/") {
+                if let Some((driver, _handle)) = rest.split_once('^') {
+                    let plugin = super::qualified_plugin_name("kubernetes.io/csi", Some(driver));
+                    actual.entry(plugin).or_default().insert(v.name.clone());
+                }
+            }
+        }
+    }
+    // Non-attachable CSI drivers (attachRequired=false) report actual state once
+    // their consuming pod is running (the volume manager publishes directly).
+    for (plugin, keys) in &desired {
+        for key in keys {
+            if running_keys.contains(key) {
+                actual
+                    .entry(plugin.clone())
+                    .or_default()
+                    .insert(key.clone());
+            }
+        }
+    }
+    for (plugin, keys) in &desired {
+        snapshot
+            .attachdetach_total_volumes
+            .push(rk_metrics::AttachDetachVolumeCount {
+                plugin_name: plugin.clone(),
+                state: "desired_state_of_world",
+                count: keys.len() as u64,
+            });
+    }
+    for (plugin, keys) in &actual {
+        snapshot
+            .attachdetach_total_volumes
+            .push(rk_metrics::AttachDetachVolumeCount {
+                plugin_name: plugin.clone(),
+                state: "actual_state_of_world",
+                count: keys.len() as u64,
+            });
+    }
+    snapshot
 }
