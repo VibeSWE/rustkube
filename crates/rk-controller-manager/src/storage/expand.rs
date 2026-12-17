@@ -39,6 +39,7 @@ use rk_controller_runtime::{
     WriteSink,
 };
 use rk_informer::{InformerEvent, Lister, ObjectKey, SharedIndexInformer};
+use rk_volume_binding::{ANN_PRE_RESIZE_CAPACITY, annotation, remove_annotation};
 
 use super::{PvObj, PvcObj};
 use crate::resource::Kube;
@@ -98,6 +99,24 @@ fn capacity(pvc: &PersistentVolumeClaim) -> Quantity {
         .and_then(|c| c.get(STORAGE))
         .cloned()
         .unwrap_or_default()
+}
+
+fn pv_capacity(pv: &PersistentVolume) -> Quantity {
+    pv.spec
+        .capacity
+        .as_ref()
+        .and_then(|c| c.get(STORAGE))
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Upstream `isNodeExpandComplete` (csi-resizer) plus the request check: the
+/// claim's recorded `status.capacity.storage` is at least both its own
+/// request and the PV's capacity, so no node filesystem resize remains due.
+#[must_use]
+pub fn is_node_expand_complete(pvc: &PersistentVolumeClaim, pv: &PersistentVolume) -> bool {
+    let pvc_cap = capacity(pvc);
+    pvc_cap.cmp(&request(pvc)) != Ordering::Less && pvc_cap.cmp(&pv_capacity(pv)) != Ordering::Less
 }
 
 /// Upstream `UpdateFunc`: a `Bound` claim whose storage request or status
@@ -208,6 +227,11 @@ where
                 "persistent Volume is not bound to PVC being updated : {ns}/{name}"
             )));
         }
+        if is_node_expand_complete(&pvc, &pv)
+            && annotation(&pv.metadata, ANN_PRE_RESIZE_CAPACITY).is_some()
+        {
+            self.clear_pre_resize_annotation(&pv, ns, name).await?;
+        }
         if !wants_expansion(&pvc) {
             return Ok(ReconcileAction::Done);
         }
@@ -232,6 +256,69 @@ where
             ),
         );
         self.set_resizer(&pvc.0, driver).await
+    }
+
+    /// Removes [`ANN_PRE_RESIZE_CAPACITY`] from `pv` once node expansion is
+    /// complete (upstream csi-resizer `deletePreResizeCapAnnotation`).
+    /// Re-reads the live PV and retries on a resourceVersion conflict.
+    async fn clear_pre_resize_annotation(
+        &self,
+        pv: &PersistentVolume,
+        ns: &str,
+        name: &str,
+    ) -> Result<(), ControllerError> {
+        const MAX_ATTEMPTS: usize = 4;
+        let pv_name = pv.metadata.name.as_str();
+        let mut current = pv.clone();
+        for _ in 0..MAX_ATTEMPTS {
+            if annotation(&current.metadata, ANN_PRE_RESIZE_CAPACITY).is_none() {
+                return Ok(());
+            }
+            let mut next = current.clone();
+            remove_annotation(&mut next.metadata, ANN_PRE_RESIZE_CAPACITY);
+            match self
+                .ctx
+                .sink
+                .update_typed(
+                    &self.ctx.request,
+                    &Kube::new(next),
+                    &UpdateOptions::default(),
+                )
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(e) if is_not_found(&e) => return Ok(()),
+                Err(e) if is_conflict(&e) => {
+                    match self
+                        .ctx
+                        .client
+                        .get_typed::<PvObj>(
+                            &self.ctx.request,
+                            NamespaceScope::Cluster,
+                            pv_name,
+                            &GetOptions::default(),
+                        )
+                        .await
+                    {
+                        Ok(live) => current = live.0,
+                        Err(get_err) if get_err.is_not_found() => return Ok(()),
+                        Err(get_err) => {
+                            return Err(ControllerError::reconcile(format!(
+                                "get persistentvolume {pv_name} while removing {ANN_PRE_RESIZE_CAPACITY} of claim {ns}/{name}: {get_err}"
+                            )));
+                        }
+                    }
+                }
+                Err(e) => {
+                    return Err(ControllerError::reconcile(format!(
+                        "remove {ANN_PRE_RESIZE_CAPACITY} from persistentvolume {pv_name} of claim {ns}/{name}: {e}"
+                    )));
+                }
+            }
+        }
+        Err(ControllerError::reconcile(format!(
+            "removing {ANN_PRE_RESIZE_CAPACITY} from persistentvolume {pv_name} of claim {ns}/{name} kept conflicting after {MAX_ATTEMPTS} attempts"
+        )))
     }
 
     /// Upstream `util.SetClaimResizer`: no write when already set.
@@ -382,6 +469,40 @@ mod tests {
         assert!(!pv_bound_to(&pv, &pvc), "namespace");
         pv.spec.claim_ref = r("ns", "recreated-uid");
         assert!(!pv_bound_to(&pv, &pvc), "uid");
+    }
+
+    #[test]
+    fn node_expand_is_complete_against_both_request_and_pv_capacity() {
+        let pv = |cap: &str| {
+            let mut pv = PersistentVolume::default();
+            pv.spec.capacity = Some(BTreeMap::from([(
+                STORAGE.to_owned(),
+                Quantity::parse(cap).unwrap(),
+            )]));
+            pv
+        };
+        let pv_2g = pv("2Gi");
+        let pv_3g = pv("3Gi");
+        for (pvc, pv, want) in [
+            (claim("Bound", "2Gi", Some("2Gi")), &pv_2g, true),
+            (claim("Bound", "2Gi", Some("3Gi")), &pv_2g, true),
+            (claim("Bound", "3Gi", Some("2Gi")), &pv_2g, false),
+            (claim("Bound", "2Gi", Some("1Gi")), &pv_2g, false),
+            (claim("Bound", "2Gi", Some("3Gi")), &pv_3g, true),
+            (claim("Bound", "2Gi", Some("2Gi")), &pv_3g, false),
+            (claim("Bound", "2Gi", None), &pv_2g, false),
+        ] {
+            assert_eq!(
+                is_node_expand_complete(&pvc, pv),
+                want,
+                "req/cap vs pv {}",
+                pv.spec
+                    .capacity
+                    .as_ref()
+                    .and_then(|c| c.get(STORAGE))
+                    .map_or("none", Quantity::as_str)
+            );
+        }
     }
 
     #[test]

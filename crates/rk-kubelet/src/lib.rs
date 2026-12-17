@@ -67,6 +67,7 @@ pub mod fake;
 pub mod image_volume;
 pub mod lease;
 pub mod lifecycle;
+pub mod local_volume_resize;
 pub mod log_layout;
 #[cfg(target_os = "linux")]
 pub mod logind;

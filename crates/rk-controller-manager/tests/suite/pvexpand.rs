@@ -15,6 +15,7 @@ use rk_controller_manager::ControllerName;
 use rk_controller_manager::storage::expand::{
     ANN_STORAGE_RESIZER, MSG_WAITING_EXTERNAL, REASON_EXTERNAL_EXPANDING,
 };
+use rk_volume_binding::ANN_PRE_RESIZE_CAPACITY;
 
 use crate::fake::FakeServer;
 use crate::{base_config, consistently, eventually, make_ns, start, stop};
@@ -187,6 +188,64 @@ async fn migrated_in_tree_claim_is_handed_to_its_csi_resizer() {
     consistently("others untouched", Duration::from_millis(500), || {
         resizer(&server, "same").is_none() && resizer(&server, "rebound").is_none()
     })
+    .await;
+    stop(h).await;
+}
+
+/// Once node expansion is complete (`status.capacity >= requests` and
+/// `>= PV capacity`), the expand controller removes
+/// `volume.alpha.kubernetes.io/pre-resize-capacity` from the PV even when
+/// the claim no longer wants expansion; an incomplete claim leaves it in
+/// place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pre_resize_annotation_is_removed_once_node_expand_completes() {
+    let server = FakeServer::new();
+    make_ns(&server, NS).await;
+
+    let done_claim = server
+        .create_obj(claim("done", "pv-done", "2Gi", "2Gi"))
+        .await;
+    let mut done_pv = volume("pv-done", &done_claim, csi());
+    done_pv.spec.capacity = size("2Gi");
+    done_pv.metadata.annotations = Some(BTreeMap::from([(
+        ANN_PRE_RESIZE_CAPACITY.to_owned(),
+        "1Gi".to_owned(),
+    )]));
+    server.create_obj(done_pv).await;
+
+    let pending_claim = server
+        .create_obj(claim("pending", "pv-pending", "2Gi", "1Gi"))
+        .await;
+    let mut pending_pv = volume("pv-pending", &pending_claim, csi());
+    pending_pv.spec.capacity = size("2Gi");
+    pending_pv.metadata.annotations = Some(BTreeMap::from([(
+        ANN_PRE_RESIZE_CAPACITY.to_owned(),
+        "1Gi".to_owned(),
+    )]));
+    server.create_obj(pending_pv).await;
+
+    let h = start(
+        &server,
+        base_config(&[ControllerName::PersistentVolumeExpander]),
+    )
+    .await;
+    eventually(&server, NS, "annotation removed on complete claim", || {
+        server
+            .get::<PersistentVolume>("", "pv-done")
+            .and_then(|pv| pv.metadata.annotations)
+            .is_none_or(|a| !a.contains_key(ANN_PRE_RESIZE_CAPACITY))
+    })
+    .await;
+    consistently(
+        "incomplete claim keeps the annotation",
+        Duration::from_millis(400),
+        || {
+            server
+                .get::<PersistentVolume>("", "pv-pending")
+                .and_then(|pv| pv.metadata.annotations)
+                .is_some_and(|a| a.get(ANN_PRE_RESIZE_CAPACITY).map(String::as_str) == Some("1Gi"))
+        },
+    )
     .await;
     stop(h).await;
 }

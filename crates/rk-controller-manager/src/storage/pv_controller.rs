@@ -50,14 +50,14 @@ use rk_controller_runtime::{
 use rk_informer::{IndexDef, InformerEvent, Lister, ObjectKey, SharedIndexInformer};
 use rk_volume_binding::{
     ANN_BETA_STORAGE_PROVISIONER, ANN_BIND_COMPLETED, ANN_BOUND_BY_CONTROLLER,
-    ANN_DYNAMICALLY_PROVISIONED, ANN_SELECTED_NODE, ANN_STORAGE_PROVISIONER, BINDING_IMMEDIATE,
-    BINDING_WAIT_FOR_FIRST_CONSUMER, CLAIM_BOUND, CLAIM_LOST, CLAIM_PENDING,
-    NOT_SUPPORTED_PROVISIONER, RECLAIM_DELETE, RECLAIM_RECYCLE, VOLUME_AVAILABLE, VOLUME_BOUND,
-    VOLUME_FAILED, VOLUME_RELEASED, access_modes_satisfied, annotation, attributes_class_matches,
-    bind_claim_to_volume, bind_volume_to_claim, claim_class, claim_request_nanos,
-    claim_wants_default_class, default_storage_class, find_best_match_for_claim, has_annotation,
-    is_delay_binding_mode, is_volume_bound_to_claim, pv_capacity_nanos, pv_class,
-    remove_annotation, set_annotation, volume_mode_mismatch,
+    ANN_DYNAMICALLY_PROVISIONED, ANN_PRE_RESIZE_CAPACITY, ANN_SELECTED_NODE,
+    ANN_STORAGE_PROVISIONER, BINDING_IMMEDIATE, BINDING_WAIT_FOR_FIRST_CONSUMER, CLAIM_BOUND,
+    CLAIM_LOST, CLAIM_PENDING, NOT_SUPPORTED_PROVISIONER, RECLAIM_DELETE, RECLAIM_RECYCLE,
+    VOLUME_AVAILABLE, VOLUME_BOUND, VOLUME_FAILED, VOLUME_RELEASED, access_modes_satisfied,
+    annotation, attributes_class_matches, bind_claim_to_volume, bind_volume_to_claim, claim_class,
+    claim_request_nanos, claim_wants_default_class, default_storage_class,
+    find_best_match_for_claim, has_annotation, is_delay_binding_mode, is_volume_bound_to_claim,
+    pv_capacity_nanos, pv_class, remove_annotation, set_annotation, volume_mode_mismatch,
 };
 
 use super::{ClassObj, PvObj, PvcObj};
@@ -939,6 +939,7 @@ where
     /// `volumeAttributesClassName` becomes
     /// `status.currentVolumeAttributesClassName` (upstream
     /// `updateClaimStatus`; afterwards only the external resizer updates it).
+    #[allow(clippy::print_stderr)] // Upstream logs a warning here; this controller has no logger.
     async fn set_claim_bound(
         &self,
         pvc: &PersistentVolumeClaim,
@@ -957,6 +958,22 @@ where
         c.status.access_modes.clone_from(&pv.spec.access_modes);
         if to_bound {
             c.status.capacity.clone_from(&pv.spec.capacity);
+            if let Some(pre) = annotation(&pv.metadata, ANN_PRE_RESIZE_CAPACITY) {
+                match rk_api_meta::Quantity::parse(pre) {
+                    Ok(pre_qty) => {
+                        c.status
+                            .capacity
+                            .get_or_insert_with(std::collections::BTreeMap::new)
+                            .insert("storage".to_owned(), pre_qty);
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "warning: parsing {ANN_PRE_RESIZE_CAPACITY} {:?} from persistentvolume {:?} failed: {e}; falling back to spec.capacity",
+                            pre, pv.metadata.name
+                        );
+                    }
+                }
+            }
         }
         if set_current_vac {
             c.status

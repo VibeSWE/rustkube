@@ -1653,14 +1653,100 @@ pub fn validate_pvc_update(new: &PersistentVolumeClaim, old: &PersistentVolumeCl
     let old_size = storage_request(old.spec.resources.requests.as_ref());
     if let (Some(n), Some(o)) = (new_size, old_size) {
         if n.cmp(o).is_lt() {
-            let cap = storage_request(old.status.capacity.as_ref());
-            if cap.is_none_or(|c| !n.cmp(c).is_gt()) {
+            // Missing `old.status.capacity.storage` is the zero quantity in
+            // upstream Go (a zero `resource.Quantity`), not a forbidden shrink.
+            let cap = storage_request(old.status.capacity.as_ref())
+                .cloned()
+                .unwrap_or_default();
+            if !n.cmp(&cap).is_gt() {
                 errs.push(FieldError::forbidden(
                     &FieldPath::new("spec")
                         .child("resources")
                         .child("requests")
                         .child("storage"),
                     "field can not be less than status.capacity",
+                ));
+            }
+        }
+    }
+    errs
+}
+
+/// `ClaimResourceStatus` values accepted in
+/// `status.allocatedResourceStatuses` (upstream `resizeStatusSet`, sorted).
+const PVC_RESIZE_STATUSES: [&str; 5] = [
+    "ControllerResizeInfeasible",
+    "ControllerResizeInProgress",
+    "NodeResizeInfeasible",
+    "NodeResizeInProgress",
+    "NodeResizePending",
+];
+
+/// `helper.IsNativeResource`: unqualified names and `kubernetes.io/...`.
+fn is_native_pvc_resource(name: &str) -> bool {
+    !name.contains('/') || name.contains("kubernetes.io/")
+}
+
+/// Upstream `validatePersistentVolumeClaimResourceKey`: a qualified name and,
+/// for native resources, only `storage`.
+fn validate_pvc_resource_key(value: &str, path: &FieldPath, errs: &mut ErrorList) {
+    let msgs = is_qualified_name(value);
+    if !msgs.is_empty() {
+        for m in msgs {
+            errs.push(FieldError::invalid(path, value, m));
+        }
+        return;
+    }
+    if is_native_pvc_resource(value) && value != "storage" {
+        errs.push(FieldError::not_supported(path, value, &["storage"]));
+    }
+}
+
+/// Upstream `ValidatePersistentVolumeClaimStatusUpdate`
+/// (`RecoverVolumeExpansionFailure` is GA): metadata update, non-negative
+/// capacity, and `allocatedResourceStatuses` values / `allocatedResources`
+/// resource keys and non-negative quantities.
+#[must_use]
+pub fn validate_pvc_status_update(
+    new: &PersistentVolumeClaim,
+    old: &PersistentVolumeClaim,
+) -> ErrorList {
+    let mut errs =
+        validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
+    let sp = FieldPath::new("status");
+    validate_non_negative_resources(
+        new.status.capacity.as_ref(),
+        &sp.child("capacity"),
+        &mut errs,
+    );
+    if let Some(statuses) = new.status.allocated_resource_statuses.as_ref() {
+        let path = sp.child("allocatedResourceStatuses");
+        for (key, value) in statuses {
+            validate_pvc_resource_key(key, &path, &mut errs);
+            if !PVC_RESIZE_STATUSES.contains(&value.as_str()) {
+                errs.push(FieldError::not_supported(
+                    &path,
+                    key.as_str(),
+                    &PVC_RESIZE_STATUSES,
+                ));
+            }
+        }
+    }
+    if let Some(resources) = new.status.allocated_resources.as_ref() {
+        let path = sp.child("allocatedResources");
+        let zero = Quantity::default();
+        for (key, q) in resources {
+            let mut key_errs = ErrorList::new();
+            validate_pvc_resource_key(key, &path, &mut key_errs);
+            if !key_errs.is_empty() {
+                errs.append(key_errs);
+                continue;
+            }
+            if *q < zero {
+                errs.push(FieldError::invalid(
+                    &path.key(key),
+                    q.as_str(),
+                    "must be greater than or equal to 0",
                 ));
             }
         }
@@ -1686,20 +1772,7 @@ api_kind!(PersistentVolumeClaim, rk_api_core::PersistentVolumeClaimList, PERSIST
     }
 
     fn validate_status_update(&self, old: &Self) -> ErrorList {
-        let mut errs =
-            validate_object_meta_update(&self.metadata, &old.metadata, &FieldPath::new("metadata"));
-        let sp = FieldPath::new("status");
-        validate_non_negative_resources(
-            self.status.allocated_resources.as_ref(),
-            &sp.child("allocatedResources"),
-            &mut errs,
-        );
-        validate_non_negative_resources(
-            self.status.capacity.as_ref(),
-            &sp.child("capacity"),
-            &mut errs,
-        );
-        errs
+        validate_pvc_status_update(self, old)
     }
 
     fn prepare_for_create(&mut self) {
