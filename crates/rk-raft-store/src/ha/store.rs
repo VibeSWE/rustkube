@@ -296,6 +296,46 @@ impl CmdQueue {
         false
     }
 
+    /// Stops accepting external traffic and drains queued external commands, keeping
+    /// internal completions queued for the graceful-shutdown commit-hint flush.
+    fn drain_external(&self) -> VecDeque<Cmd> {
+        let mut st = lock(&self.state);
+        st.shutdown = true;
+        st.external_len = 0;
+        let mut drained = VecDeque::new();
+        let items = core::mem::take(&mut st.items);
+        for (cmd, is_ext) in items {
+            if is_ext {
+                drained.push_back(cmd);
+            } else {
+                st.items.push_back((cmd, false));
+            }
+        }
+        drained
+    }
+
+    /// Waits up to `wait` for an internal completion (`Duration::ZERO` polls once).
+    fn recv_internal_timeout(&self, wait: Duration) -> Option<Cmd> {
+        let deadline = Instant::now() + wait;
+        let mut st = lock(&self.state);
+        loop {
+            if let Some(pos) = st.items.iter().position(|(_, is_ext)| !is_ext) {
+                let cmd = st.items.remove(pos).map(|(cmd, _)| cmd)?;
+                Self::maybe_shrink(&mut st.items);
+                return Some(cmd);
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return None;
+            }
+            st = self
+                .cv
+                .wait_timeout(st, rem)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
     /// Marks the event loop exited and returns every remaining queued command so pending
     /// callers still receive `SHUT_DOWN`.
     fn close_and_drain(&self) -> VecDeque<Cmd> {
@@ -1366,12 +1406,6 @@ impl<T: RaftTransport, C: CheckpointStore> EventLoop<T, C> {
             }
             self.poll();
         }
-        if let Some(job) = self.driver.replica_mut().flush_commit_hint() {
-            drop(self.wal_tx.send(WalCmd {
-                floor: None,
-                jobs: vec![job],
-            }));
-        }
         self.shared.closed.store(true, Ordering::Release);
         for (_, (shot, write)) in core::mem::take(&mut self.pending) {
             shot.set(if write {
@@ -1380,18 +1414,142 @@ impl<T: RaftTransport, C: CheckpointStore> EventLoop<T, C> {
                 Response::Read(Err(SHUT_DOWN))
             });
         }
-        // Queued commands (requests, status probes) still get answered.
+        // Refuse new external traffic and answer what is already queued; internal
+        // completions stay queued for the commit-hint flush below.
+        for cmd in self.queue.drain_external() {
+            Self::answer_shutdown_cmd(cmd);
+        }
+        self.flush_commit_hint();
+        // Any commands queued in the meantime (or internal leftovers) still get answered.
         for cmd in self.queue.close_and_drain() {
+            Self::answer_shutdown_cmd(cmd);
+        }
+        self.driver.replica().mvcc_internal().close_watches();
+    }
+
+    fn answer_shutdown_cmd(cmd: Cmd) {
+        match cmd {
+            Cmd::Submit(req, shot) => shot.set(match req {
+                Request::Propose(_) => Response::Proposal(Err(SHUT_DOWN)),
+                _ => Response::Read(Err(SHUT_DOWN)),
+            }),
+            Cmd::Status(s) => s.set(None),
+            _ => {}
+        }
+    }
+
+    /// Flushes the final `HardState::commit` hint durably before exiting, freeing a full
+    /// WAL ring with a snapshot/floor release as needed (bounded so broken checkpoints
+    /// never hang shutdown).
+    fn flush_commit_hint(&mut self) {
+        while let Some(cmd) = self.queue.recv_internal_timeout(Duration::ZERO) {
             match cmd {
-                Cmd::Submit(req, shot) => shot.set(match req {
-                    Request::Propose(_) => Response::Proposal(Err(SHUT_DOWN)),
-                    _ => Response::Read(Err(SHUT_DOWN)),
-                }),
-                Cmd::Status(s) => s.set(None),
+                Cmd::Persisted(r) => self.driver.on_persisted(r),
+                Cmd::SnapDone(r) => self.driver.on_snapshot_done(r),
+                Cmd::SnapLoaded(r) => self.driver.on_snapshot_loaded(r),
+                Cmd::SnapInstalled(r) => self.driver.on_snapshot_installed(r),
                 _ => {}
             }
         }
-        self.driver.replica().mvcc_internal().close_watches();
+        let Some(job) = self.driver.replica_mut().flush_commit_hint() else {
+            self.publish_shared_state();
+            return;
+        };
+        let mut target_seq = job.seq;
+        let floor = self.driver.replica_mut().take_wal_floor();
+        if self
+            .wal_tx
+            .send(WalCmd {
+                floor,
+                jobs: vec![job],
+            })
+            .is_err()
+        {
+            self.publish_shared_state();
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let Some(cmd) = self.queue.recv_internal_timeout(Duration::from_millis(50)) else {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                continue;
+            };
+            match cmd {
+                Cmd::Persisted(Ok(done)) => {
+                    let seq = done.seq;
+                    self.driver.on_persisted(Ok(done));
+                    if seq >= target_seq {
+                        break;
+                    }
+                }
+                Cmd::Persisted(Err(PersistFailure::Fatal(e))) => {
+                    self.driver.on_persisted(Err(PersistFailure::Fatal(e)));
+                    break;
+                }
+                Cmd::Persisted(Err(PersistFailure::RingFull)) => {
+                    self.driver.on_persisted(Err(PersistFailure::RingFull));
+                    if !self.shutdown_ring_step(&mut target_seq) {
+                        break;
+                    }
+                }
+                Cmd::SnapDone(res) => {
+                    let failed = res.is_err();
+                    self.driver.on_snapshot_done(res);
+                    if (failed && self.driver.replica().is_ring_full())
+                        || self.driver.replica().is_poisoned()
+                        || !self.forward_shutdown_floor_or_ring_step(&mut target_seq)
+                    {
+                        break;
+                    }
+                }
+                Cmd::SnapInstalled(res) => {
+                    self.driver.on_snapshot_installed(res);
+                    if self.driver.replica().is_poisoned()
+                        || !self.forward_shutdown_floor_or_ring_step(&mut target_seq)
+                    {
+                        break;
+                    }
+                }
+                Cmd::SnapLoaded(res) => self.driver.on_snapshot_loaded(res),
+                _ => {}
+            }
+        }
+        self.publish_shared_state();
+    }
+
+    fn shutdown_ring_step(&mut self, target_seq: &mut u64) -> bool {
+        let (floor, jobs, snapshot, in_progress) = {
+            let mut ck = LazyCkpts::new(&self.ckpts);
+            self.driver.replica_mut().shutdown_ring_step(&mut ck)
+        };
+        if let Some(last) = jobs.last() {
+            *target_seq = (*target_seq).max(last.seq);
+        }
+        let progress = floor.is_some() || !jobs.is_empty() || snapshot.is_some() || in_progress;
+        if (floor.is_some() || !jobs.is_empty())
+            && self.wal_tx.send(WalCmd { floor, jobs }).is_err()
+        {
+            return false;
+        }
+        if let Some(task) = snapshot {
+            if self.snap_tx.send(task).is_err() {
+                return false;
+            }
+        }
+        progress && !self.driver.replica().is_poisoned()
+    }
+
+    fn forward_shutdown_floor_or_ring_step(&mut self, target_seq: &mut u64) -> bool {
+        if let Some(floor) = self.driver.replica_mut().take_wal_floor() {
+            let cmd = WalCmd {
+                floor: Some(floor),
+                jobs: Vec::new(),
+            };
+            return self.wal_tx.send(cmd).is_ok();
+        }
+        !self.driver.replica().is_ring_full() || self.shutdown_ring_step(target_seq)
     }
 
     /// A write queued for forwarding whose client went away (its future dropped: this
@@ -1491,6 +1649,10 @@ impl<T: RaftTransport, C: CheckpointStore> EventLoop<T, C> {
                 shot.set(resp);
             }
         }
+        self.publish_shared_state();
+    }
+
+    fn publish_shared_state(&mut self) {
         let r = self.driver.replica();
         self.shared
             .leader

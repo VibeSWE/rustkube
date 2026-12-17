@@ -7,8 +7,9 @@
 //! rejected caller and nothing else: no buffer is dropped or regrown and the released index is
 //! reused.
 //!
-//! One `#[test]` only: the counter is process-global, so a second concurrently running test
-//! would pollute it.
+//! The allocation counter is thread-local, so libtest's harness thread (and any other
+//! concurrently running test) cannot pollute measurements. `rk-wal` has no background worker
+//! thread, so measuring allocations on the calling thread covers the full API.
 
 #![allow(
     clippy::unwrap_used,
@@ -18,8 +19,8 @@
 )]
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rk_wal::device::{SegmentName, parse_segment_name};
 use rk_wal::frame::{Expect, Records, decode_frame, encode_frame, split_frame_payload};
@@ -28,28 +29,42 @@ use rk_wal::{
     WalRecordKind, crc32c, crc32c_append,
 };
 
+thread_local! {
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+    static ALLOCS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// `CountingAlloc`, counted per thread (libtest's harness thread and any other thread never
+/// pollute the measurement).
 struct CountingAlloc;
 
-static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+#[inline]
+fn record() {
+    if let Ok(()) = COUNTING.try_with(|on| {
+        if on.get() {
+            if let Ok(()) = ALLOCS.try_with(|c| c.set(c.get().saturating_add(1))) {}
+        }
+    }) {}
+}
 
 #[allow(unsafe_code)]
 // SAFETY: forwards every call unchanged to `System`, which upholds the `GlobalAlloc` contract;
-// the only extra work is a relaxed atomic increment.
+// the only extra work is a re-entrancy-safe per-thread TLS increment.
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        ALLOCS.fetch_add(1, Ordering::Relaxed);
+        record();
         // SAFETY: same `layout` contract as the caller's.
         unsafe { System.alloc(l) }
     }
 
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
-        ALLOCS.fetch_add(1, Ordering::Relaxed);
+        record();
         // SAFETY: same `layout` contract as the caller's.
         unsafe { System.alloc_zeroed(l) }
     }
 
     unsafe fn realloc(&self, p: *mut u8, l: Layout, new_size: usize) -> *mut u8 {
-        ALLOCS.fetch_add(1, Ordering::Relaxed);
+        record();
         // SAFETY: `p` was allocated by `System` (through this allocator) with layout `l`.
         unsafe { System.realloc(p, l, new_size) }
     }
@@ -63,22 +78,44 @@ unsafe impl GlobalAlloc for CountingAlloc {
 #[global_allocator]
 static A: CountingAlloc = CountingAlloc;
 
-fn assert_zero_allocs<R>(what: &str, f: impl FnOnce() -> R) -> R {
-    let before = ALLOCS.load(Ordering::SeqCst);
+struct CountingGuard;
+
+impl CountingGuard {
+    fn start() -> Self {
+        ALLOCS.with(|c| c.set(0));
+        COUNTING.with(|on| on.set(true));
+        Self
+    }
+}
+
+impl Drop for CountingGuard {
+    fn drop(&mut self) {
+        COUNTING.with(|on| on.set(false));
+    }
+}
+
+fn allocs_during<R>(f: impl FnOnce() -> R) -> (usize, R) {
+    let guard = CountingGuard::start();
     let r = f();
-    let n = ALLOCS.load(Ordering::SeqCst) - before;
+    let n = ALLOCS.with(Cell::get);
+    drop(guard);
+    (n, r)
+}
+
+fn assert_zero_allocs<R>(what: &str, f: impl FnOnce() -> R) -> R {
+    let (n, r) = allocs_during(f);
     assert_eq!(n, 0, "{what}: {n} heap allocations in the steady state");
     r
 }
 
-fn allocs_during<R>(f: impl FnOnce() -> R) -> (usize, R) {
-    let before = ALLOCS.load(Ordering::SeqCst);
-    let r = f();
-    (ALLOCS.load(Ordering::SeqCst) - before, r)
-}
-
 #[test]
 fn steady_state_hot_paths_do_not_allocate() {
+    let (probe, v) = allocs_during(|| vec![1u8; 64]);
+    std::hint::black_box(v);
+    assert!(
+        probe >= 1,
+        "CountingAlloc must observe heap allocations on the current thread (saw {probe})"
+    );
     codec_and_engine_steady_state();
     wal_public_api_steady_state();
 }

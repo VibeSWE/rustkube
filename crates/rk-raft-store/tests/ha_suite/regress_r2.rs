@@ -661,6 +661,18 @@ impl CheckpointStore for SharedCkpts {
     fn remove(&mut self, index: u64) -> std::io::Result<()> {
         self.0.lock().unwrap().remove(index)
     }
+    fn supports_mark_slots(&self) -> bool {
+        self.0.lock().unwrap().supports_mark_slots()
+    }
+    fn read_mark_slots(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+        self.0.lock().unwrap().read_mark_slots()
+    }
+    fn write_mark_slot(&mut self, slot: u8, bytes: &[u8]) -> std::io::Result<()> {
+        self.0.lock().unwrap().write_mark_slot(slot, bytes)
+    }
+    fn mark_writer(&self) -> Option<Arc<dyn rk_raft_store::checkpoint::MarkSlotWriter>> {
+        self.0.lock().unwrap().mark_writer()
+    }
 }
 
 #[derive(Debug)]
@@ -758,6 +770,7 @@ fn p1_4_marks_production_wal_writer_never_stalls_on_ring_full() {
     ha.retain_snapshots = 2;
     ha.log_retain_entries = 4;
     ha.proposal_timeout_ticks = 100_000;
+    ha.mark_slots_from_start = true;
     let mut cfg = HaStoreConfig::new(ha);
     cfg.tick = Duration::from_millis(5);
     let disk = Disk::new(64 << 10, 4);
@@ -792,6 +805,10 @@ fn p1_4_marks_production_wal_writer_never_stalls_on_ring_full() {
     drop(store);
     // ~1.6 MiB went through the 240 KiB ring, and it recovers everything.
     let mut ck = ck;
+    assert!(
+        ck.read_mark_slots().unwrap().is_some(),
+        "mark slots must be exercised"
+    );
     let (r, w) = Replica::open(ha, disk, &mut ck).unwrap();
     assert!(w.wal().compacted_index() > 0 && w.wal().first_index() > 1);
     assert_eq!(r.applied(), st.applied);
@@ -800,6 +817,115 @@ fn p1_4_marks_production_wal_writer_never_stalls_on_ring_full() {
         .get_sync(format!("/burst/{}", n - 1).as_bytes(), None)
         .unwrap();
     assert_eq!(e.unwrap().value, noisy(n - 1, 8 << 10));
+}
+
+/// Graceful shutdown with a full 4-slot WAL ring and a pending `HardState::commit` hint:
+/// the final commit-hint flush frees the ring with a snapshot (or fenced reset marker)
+/// and waits until the hint is durable, so a clean reopen recovers every acknowledged
+/// entry immediately.
+#[test]
+fn p1_4_shutdown_flushes_commit_hint_when_ring_is_full() {
+    let mut ha = HaConfig::new(CLUSTER, 1, &[1]);
+    ha.max_entry_bytes = 16 << 10;
+    ha.checkpoint_every_entries = 0;
+    ha.retain_snapshots = 2;
+    ha.log_retain_entries = 4;
+    ha.proposal_timeout_ticks = 100_000;
+    ha.mark_slots_from_start = true;
+    let mut cfg = HaStoreConfig::new(ha);
+    cfg.tick = Duration::from_millis(5);
+    let disk = Disk::new(64 << 10, 4);
+    let ck = SharedCkpts::default();
+    ck.0.lock().unwrap().marks = true;
+    let ha = cfg.ha.clone();
+    let store = HaRaftStore::open(cfg, disk.clone(), ck.clone(), |_inbound| Ok(NoPeers)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while store.status().unwrap().role != Role::Leader {
+        assert!(Instant::now() < deadline, "no leader");
+        thread::sleep(Duration::from_millis(5));
+    }
+    // The leader's 1-block term-start Noop plus 19 sequential 8 KiB writes (3-block
+    // frames: 4 in the first slot, then 5 per slot) fill all 4 slots cleanly without any
+    // snapshot; the last commit advances `commit` with no new job, leaving a pending
+    // commit hint right at shutdown.
+    let n = 19u64;
+    for i in 0..n {
+        let w = store.txn(TxnRequest::put(format!("/full/{i}"), noisy(i, 8 << 10)));
+        match block_on_until(w, deadline) {
+            Some(Ok(_)) => {}
+            Some(Err(e)) => panic!("write {i}: {e:?}"),
+            None => panic!(
+                "write {i} stalled: {:?}",
+                store.status().map(|s| (s.commit, s.applied, s.stats))
+            ),
+        }
+    }
+    let st = store.status().unwrap();
+    assert!(!st.poisoned);
+    assert_eq!(
+        st.stats.snapshots_published, 0,
+        "ring should fill without snapshot"
+    );
+    store.shutdown();
+    drop(store);
+    let mut ck = ck;
+    assert!(
+        ck.read_mark_slots().unwrap().is_some(),
+        "mark slots must be exercised"
+    );
+    let (r, w) = Replica::open(ha, disk, &mut ck).unwrap();
+    assert!(
+        w.wal().compacted_index() > 0,
+        "shutdown flush never freed the full ring"
+    );
+    assert_eq!(r.applied(), st.applied);
+    let (e, _) = r
+        .mvcc()
+        .get_sync(format!("/full/{}", n - 1).as_bytes(), None)
+        .unwrap();
+    assert_eq!(e.unwrap().value, noisy(n - 1, 8 << 10));
+}
+
+/// A shutdown with a broken (failing-publish) checkpoint store while the ring is full
+/// completes promptly instead of hanging in snapshot retry/backoff.
+#[test]
+fn p1_4_shutdown_with_broken_ckpts_on_full_ring_does_not_hang() {
+    let mut ha = HaConfig::new(CLUSTER, 1, &[1]);
+    ha.max_entry_bytes = 16 << 10;
+    ha.checkpoint_every_entries = 0;
+    ha.retain_snapshots = 2;
+    ha.log_retain_entries = 4;
+    ha.proposal_timeout_ticks = 100_000;
+    ha.mark_slots_from_start = true;
+    let mut cfg = HaStoreConfig::new(ha);
+    cfg.tick = Duration::from_millis(5);
+    let disk = Disk::new(64 << 10, 4);
+    let ck = SharedCkpts::default();
+    ck.0.lock().unwrap().marks = true;
+    let store = HaRaftStore::open(cfg, disk, ck.clone(), |_inbound| Ok(NoPeers)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while store.status().unwrap().role != Role::Leader {
+        assert!(Instant::now() < deadline, "no leader");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let n = 19u64;
+    for i in 0..n {
+        let w = store.txn(TxnRequest::put(format!("/full/{i}"), noisy(i, 8 << 10)));
+        match block_on_until(w, deadline) {
+            Some(Ok(_)) => {}
+            Some(Err(e)) => panic!("write {i}: {e:?}"),
+            None => panic!("write {i} stalled: {:?}", store.status()),
+        }
+    }
+    assert_eq!(store.status().unwrap().stats.snapshots_published, 0);
+    ck.0.lock().unwrap().fail_publish = true;
+    let started = Instant::now();
+    store.shutdown();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "shutdown hung with failing checkpoints: {:?}",
+        started.elapsed()
+    );
 }
 
 // ---------------------------------------------------------------------- P1-5
