@@ -859,6 +859,8 @@ fn steady_state_domain2_perf_and_allocs() {
             image: "busybox:1.36".into(),
             ..Default::default()
         }]);
+        pod.apply_defaults();
+        pod.stamp_type_meta();
         let mut buf = Vec::new();
         pod.encode_for_storage(&mut buf).unwrap();
         commit(

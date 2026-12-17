@@ -7304,3 +7304,193 @@ fn decode_protobuf_metadata_and_extract_nested_str() {
     rk_wire::write_protobuf_envelope_trailer(&mut streamed);
     assert_eq!(streamed, expected);
 }
+
+#[test]
+fn protobuf_rv_splice_parity_and_rejections() {
+    use rk_wire::{
+        ProtoRvSpan, encode_protobuf, encode_protobuf_body, locate_protobuf_rv,
+        protobuf_envelope_len, write_protobuf_len_field_prefix,
+    };
+
+    let make_cm = |name: &str, rv: &str, data_len: usize| -> ConfigMap {
+        let mut data = BTreeMap::new();
+        if data_len > 0 {
+            data.insert("k".into(), "x".repeat(data_len));
+        }
+        ConfigMap {
+            type_meta: ConfigMap::type_meta(),
+            metadata: ObjectMeta {
+                name: name.into(),
+                namespace: "default".into(),
+                uid: "11111111-2222-3333-4444-555555555555".into(),
+                resource_version: rv.into(),
+                ..ObjectMeta::default()
+            },
+            data: Some(data),
+            ..ConfigMap::default()
+        }
+    };
+
+    let check_case = |cm_stored: &ConfigMap, new_rv: &str| {
+        let mut stored = Vec::new();
+        encode_protobuf(cm_stored, &mut stored).unwrap();
+
+        let mut cm_expected = cm_stored.clone();
+        cm_expected.metadata.resource_version = new_rv.into();
+        let mut expected_env = Vec::new();
+        encode_protobuf(&cm_expected, &mut expected_env).unwrap();
+        let mut expected_body = Vec::new();
+        encode_protobuf_body(&cm_expected, &mut expected_body).unwrap();
+
+        let span: ProtoRvSpan = locate_protobuf_rv(&stored, "v1", "ConfigMap")
+            .expect("canonical ConfigMap must locate RV");
+        assert_eq!(
+            span.rv_matches(&stored, new_rv.as_bytes()),
+            cm_stored.metadata.resource_version == new_rv
+        );
+        assert_eq!(span.new_body_len(new_rv.len()), expected_body.len());
+        assert_eq!(
+            protobuf_envelope_len("v1", "ConfigMap", span.new_body_len(new_rv.len())),
+            expected_env.len()
+        );
+
+        let mut spliced_body = Vec::new();
+        span.write_body_spliced(&stored, new_rv.as_bytes(), &mut spliced_body);
+        assert_eq!(spliced_body, expected_body);
+
+        let mut spliced_env = Vec::new();
+        span.write_envelope_spliced(
+            &stored,
+            "v1",
+            "ConfigMap",
+            new_rv.as_bytes(),
+            &mut spliced_env,
+        );
+        assert_eq!(spliced_env, expected_env);
+    };
+
+    // Empty RV -> 13-digit RV, same-width RV -> new RV, exact match (0-copy).
+    let cm_empty = make_cm("cm-a", "", 16);
+    check_case(&cm_empty, "1000000000001");
+    let cm_rv = make_cm("cm-a", "1000000000001", 16);
+    check_case(&cm_rv, "1000000000042");
+    check_case(&cm_rv, "1000000000001");
+    // Shrink RV back to empty.
+    check_case(&cm_rv, "");
+
+    // Cross the 128-byte ObjectMeta varint boundary (1-byte -> 2-byte length prefix).
+    for pad in 50..85 {
+        let mut cm = make_cm("boundary", "", 8);
+        cm.metadata.annotations = Some([("pad".into(), "a".repeat(pad))].into());
+        check_case(&cm, "1000000000099");
+    }
+
+    // Cross the 16384-byte ObjectMeta varint boundary (2-byte -> 3-byte length prefix).
+    {
+        let mut cm = make_cm("big-meta", "", 4);
+        cm.metadata.annotations = Some([("pad".into(), "b".repeat(16_290))].into());
+        check_case(&cm, "1000000000777");
+    }
+
+    // Cross the 128-byte raw-body varint boundary.
+    for data_len in 50..90 {
+        let cm = make_cm("raw-b", "", data_len);
+        check_case(&cm, "1000000000123");
+    }
+
+    // Realistic Pod parity.
+    let mut pod = Pod {
+        type_meta: Pod::type_meta(),
+        metadata: ObjectMeta {
+            name: "web-0".into(),
+            namespace: "prod".into(),
+            uid: "uid-0".into(),
+            resource_version: "1000000000010".into(),
+            ..ObjectMeta::default()
+        },
+        spec: PodSpec {
+            containers: Some(vec![Container {
+                name: "app".into(),
+                image: "nginx:1.27".into(),
+                ..Container::default()
+            }]),
+            ..PodSpec::default()
+        },
+        ..Pod::default()
+    };
+    let mut stored_pod = Vec::new();
+    encode_protobuf(&pod, &mut stored_pod).unwrap();
+    let span = locate_protobuf_rv(&stored_pod, "v1", "Pod").unwrap();
+    pod.metadata.resource_version = "1000000009999".into();
+    let mut exp_pod = Vec::new();
+    encode_protobuf(&pod, &mut exp_pod).unwrap();
+    let mut got_pod = Vec::new();
+    span.write_envelope_spliced(&stored_pod, "v1", "Pod", b"1000000009999", &mut got_pod);
+    assert_eq!(got_pod, exp_pod);
+
+    // Rejections.
+    let mut canonical = Vec::new();
+    encode_protobuf(&cm_empty, &mut canonical).unwrap();
+    // 1. Invalid magic
+    let mut bad_magic = canonical.clone();
+    bad_magic[0] = b'x';
+    assert!(locate_protobuf_rv(&bad_magic, "v1", "ConfigMap").is_none());
+    // 2. Wrong apiVersion / kind
+    assert!(locate_protobuf_rv(&canonical, "apps/v1", "ConfigMap").is_none());
+    assert!(locate_protobuf_rv(&canonical, "v1", "Secret").is_none());
+    // 3. Missing trailer (drop `22 00`)
+    assert!(locate_protobuf_rv(&canonical[..canonical.len() - 2], "v1", "ConfigMap").is_none());
+    // 4. Non-empty contentEncoding (replace `1a 00` with `1a 01 61`)
+    let mut non_empty_enc = canonical[..canonical.len() - 4].to_vec();
+    non_empty_enc.extend_from_slice(&[0x1a, 0x01, b'a', 0x22, 0x00]);
+    assert!(locate_protobuf_rv(&non_empty_enc, "v1", "ConfigMap").is_none());
+    // 5. Non-empty contentType
+    let mut non_empty_ct = canonical[..canonical.len() - 2].to_vec();
+    non_empty_ct.extend_from_slice(&[0x22, 0x01, b'a']);
+    assert!(locate_protobuf_rv(&non_empty_ct, "v1", "ConfigMap").is_none());
+    // 6. Out-of-order envelope tags (1, 3, 2, 4)
+    let wrap_raw = |raw: &[u8], out_of_order: bool| -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"k8s\0");
+        let mut tm = Vec::new();
+        write_protobuf_len_field_prefix(&mut tm, 1, 2);
+        tm.extend_from_slice(b"v1");
+        write_protobuf_len_field_prefix(&mut tm, 2, 9);
+        tm.extend_from_slice(b"ConfigMap");
+        write_protobuf_len_field_prefix(&mut out, 1, tm.len());
+        out.extend_from_slice(&tm);
+        if out_of_order {
+            out.extend_from_slice(&[0x1a, 0x00]);
+            write_protobuf_len_field_prefix(&mut out, 2, raw.len());
+            out.extend_from_slice(raw);
+            out.extend_from_slice(&[0x22, 0x00]);
+        } else {
+            write_protobuf_len_field_prefix(&mut out, 2, raw.len());
+            out.extend_from_slice(raw);
+            out.extend_from_slice(&[0x1a, 0x00, 0x22, 0x00]);
+        }
+        out
+    };
+    let good_raw = [0x0a, 0x02, 0x32, 0x00]; // ObjectMeta { resourceVersion: "" }
+    assert!(locate_protobuf_rv(&wrap_raw(&good_raw, false), "v1", "ConfigMap").is_some());
+    assert!(locate_protobuf_rv(&wrap_raw(&good_raw, true), "v1", "ConfigMap").is_none());
+    // 7. Missing tag 6 inside ObjectMeta
+    let no_rv = [0x0a, 0x03, 0x0a, 0x01, b'a'];
+    assert!(locate_protobuf_rv(&wrap_raw(&no_rv, false), "v1", "ConfigMap").is_none());
+    // 8. Duplicate tag 6 inside ObjectMeta
+    let dup_rv = [0x0a, 0x04, 0x32, 0x00, 0x32, 0x00];
+    assert!(locate_protobuf_rv(&wrap_raw(&dup_rv, false), "v1", "ConfigMap").is_none());
+    // 9. Duplicate tag 1 (ObjectMeta)
+    let dup_meta = [0x0a, 0x02, 0x32, 0x00, 0x0a, 0x02, 0x32, 0x00];
+    assert!(locate_protobuf_rv(&wrap_raw(&dup_meta, false), "v1", "ConfigMap").is_none());
+    // 10. Wrong wire type for tag 1 (varint 0x08 instead of LEN 0x0a)
+    let bad_wt_meta = [0x08, 0x01];
+    assert!(locate_protobuf_rv(&wrap_raw(&bad_wt_meta, false), "v1", "ConfigMap").is_none());
+    // 11. Wrong wire type for tag 6 (varint 0x30 instead of LEN 0x32)
+    let bad_wt_rv = [0x0a, 0x02, 0x30, 0x01];
+    assert!(locate_protobuf_rv(&wrap_raw(&bad_wt_rv, false), "v1", "ConfigMap").is_none());
+    // 12. Truncated framing
+    let trunc_raw = [0x0a, 0x05, 0x32, 0x00];
+    assert!(locate_protobuf_rv(&wrap_raw(&trunc_raw, false), "v1", "ConfigMap").is_none());
+    assert!(locate_protobuf_rv(&canonical[..10], "v1", "ConfigMap").is_none());
+}

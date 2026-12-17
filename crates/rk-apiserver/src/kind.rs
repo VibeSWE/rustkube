@@ -210,6 +210,12 @@ pub trait ApiKind:
     /// conversions mutate `metadata.labels` or `metadata.annotations`).
     const METADATA_ONLY_PROTO_DECODE: bool = true;
 
+    /// Whether a canonical stored `k8s\0` protobuf envelope can be returned on
+    /// `GET`/`LIST` after splicing `metadata.resourceVersion` without full
+    /// typed decoding (`false` for kinds with read-side conversions,
+    /// `normalize_stored`, or read decoration such as `Service`).
+    const RAW_PROTO_PASSTHROUGH: bool = Self::METADATA_ONLY_PROTO_DECODE;
+
     /// Metadata view passed to `validate_common_fields` / status-update
     /// metadata checks. Defaults to [`Self::meta`]; `DaemonSet` strips
     /// `deprecated.daemonset.template.generation` to match upstream's internal
@@ -1099,6 +1105,7 @@ api_kind!(Pod, rk_api_core::PodList, PODS {
 });
 
 api_kind!(Service, rk_api_core::ServiceList, SERVICES {
+    const RAW_PROTO_PASSTHROUGH: bool = false;
     defaults!(rk_api_core::defaults::apply_defaults_service);
     validators!(
         rk_api_core::validation::validate_service,
@@ -1210,6 +1217,8 @@ api_kind!(Secret, rk_api_core::SecretList, SECRETS {
     fn normalize_stored(&mut self) {
         merge_secret_string_data(self);
     }
+
+    const RAW_PROTO_PASSTHROUGH: bool = false;
 
     fn field(&self, label: &str) -> Option<Cow<'_, str>> {
         (label == "type").then_some(Cow::Borrowed(self.type_.as_str()))
@@ -1784,6 +1793,7 @@ api_kind!(PersistentVolumeClaim, rk_api_core::PersistentVolumeClaimList, PERSIST
 });
 
 api_kind!(Event, rk_api_core::EventList, EVENTS {
+    const RAW_PROTO_PASSTHROUGH: bool = false;
     /// `eventStrategy.DefaultGarbageCollectionPolicy`
     /// (`pkg/registry/core/event/strategy.go:47-49`): `rest.Unsupported`.
     const GC_POLICY: GarbageCollectionPolicy = GarbageCollectionPolicy::Unsupported;
@@ -3758,6 +3768,7 @@ fn core_to_event_v1(core: Event) -> EventV1 {
 }
 
 api_kind!(EventV1, rk_api_events::EventList, EVENTS_V1 {
+    const RAW_PROTO_PASSTHROUGH: bool = false;
     /// `eventStrategy.DefaultGarbageCollectionPolicy`
     /// (`pkg/registry/core/event/strategy.go:47-49`): `rest.Unsupported`.
     const GC_POLICY: GarbageCollectionPolicy = GarbageCollectionPolicy::Unsupported;

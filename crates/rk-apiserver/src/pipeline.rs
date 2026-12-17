@@ -5634,7 +5634,7 @@ impl<S: KvStore> ApiPipeline<S> {
         Ok((meta, items))
     }
 
-    fn finish_list_meta(
+    pub(crate) fn finish_list_meta(
         &self,
         pinned: Option<Revision>,
         cont: Option<String>,
@@ -6137,7 +6137,7 @@ pub(crate) fn grow_list_fetch_limit(fetch_limit: usize) -> usize {
     }
 }
 
-fn list_opts(
+pub(crate) fn list_opts(
     cursor: Option<&[u8]>,
     limit: usize,
     at: Option<Revision>,
@@ -6151,13 +6151,13 @@ fn list_opts(
     }
 }
 
-fn advance_cursor(key: &[u8]) -> Vec<u8> {
+pub(crate) fn advance_cursor(key: &[u8]) -> Vec<u8> {
     let mut next = key.to_vec();
     next.push(0);
     next
 }
 
-fn list_page_error_def(
+pub(crate) fn list_page_error_def(
     def: &ResourceDef,
     e: &StoreError,
     is_continuation: bool,

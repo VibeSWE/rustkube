@@ -1629,3 +1629,32 @@ fn public_decoders_are_alloc_gated() {
         "decode(Protobuf, Status) allocated {calls2} times"
     );
 }
+
+#[test]
+fn protobuf_rv_splice_is_zero_alloc() {
+    let p = pod(0);
+    let mut stored = Vec::new();
+    encode_protobuf(&p, &mut stored).unwrap();
+    let new_rv = b"1000000000042";
+    let mut buf = ScratchBuf::new();
+
+    assert_steady_state_zero_allocs("locate_protobuf_rv + write_body_spliced", || {
+        buf.reset();
+        let span = rk_wire::locate_protobuf_rv(&stored, "v1", "Pod").unwrap();
+        let _ = black_box(span.new_body_len(new_rv.len()));
+        span.write_body_spliced(&stored, new_rv, buf.as_mut_vec());
+        black_box(buf.as_slice());
+    });
+
+    assert_steady_state_zero_allocs("locate_protobuf_rv + write_envelope_spliced", || {
+        buf.reset();
+        let span = rk_wire::locate_protobuf_rv(&stored, "v1", "Pod").unwrap();
+        let _ = black_box(rk_wire::protobuf_envelope_len(
+            "v1",
+            "Pod",
+            span.new_body_len(new_rv.len()),
+        ));
+        span.write_envelope_spliced(&stored, "v1", "Pod", new_rv, buf.as_mut_vec());
+        black_box(buf.as_slice());
+    });
+}

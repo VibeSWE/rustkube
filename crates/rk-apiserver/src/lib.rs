@@ -67,6 +67,7 @@ pub(crate) mod erased;
 pub mod error;
 pub mod fence;
 pub mod flowcontrol;
+mod raw_proto;
 pub(crate) use rk_apiserver_presentation::hpa;
 pub mod httpcache;
 pub mod kind;

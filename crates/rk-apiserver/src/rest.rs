@@ -470,9 +470,14 @@ pub(crate) fn validate_json_patch_syntax(body: &[u8]) -> ApiResult<()> {
     Ok(())
 }
 
+/// Takes this thread's reusable staging buffer (possibly empty).
+pub(crate) fn take_stage() -> Vec<u8> {
+    STAGE.with(core::cell::Cell::take)
+}
+
 /// Returns the (emptied) staging buffer to this thread, dropping it once its
 /// capacity exceeds [`STAGE_KEEP_BYTES`].
-fn restage(mut staged: Vec<u8>) {
+pub(crate) fn restage(mut staged: Vec<u8>) {
     staged.clear();
     if staged.capacity() > STAGE_KEEP_BYTES {
         staged = Vec::new();
@@ -3707,6 +3712,9 @@ where
         crate::pipeline::check_item_scope_def(ops.def, ns)?;
         self.read_barrier_with_confirmed(c.q().resource_version, c.confirmed_read_index)
             .await?;
+        if crate::raw_proto::can_raw_proto_get(ops, n, c.pretty(n)) {
+            return self.get_reply_raw_proto(ops, c, n, ns).await;
+        }
         let (_, mut o) = self.fetch_obj_erased(ops, ns, c.name()).await?;
         o.stamp_type_meta();
         self.object_reply_erased(ops, c, n, 200, &*o, Vec::new())
@@ -3888,7 +3896,7 @@ where
         })
     }
 
-    fn object_reply_erased(
+    pub(crate) fn object_reply_erased(
         &self,
         ops: &KindOps,
         c: &Call<'_, '_>,
@@ -4150,6 +4158,11 @@ where
         let n = negotiate(c.req.accept, EndpointKind::List)?;
         Self::validate_table_opts(c, n)?;
         let lp = list_params(c.q());
+        if crate::raw_proto::can_raw_proto_list(ops, n, c.pretty(n), c.req.raw_items, &lp) {
+            if let Some(reply) = self.try_list_raw_proto(ops, c, n, ns, &lp).await? {
+                return Ok(reply);
+            }
+        }
         if n.target == Target::PartialObjectMetadataList && !c.req.raw_items {
             let (meta, metas) = self.list_metadata_erased(ops, ns, &lp).await?;
             return self.partial_metas_reply(c, n, meta, metas);
@@ -4629,7 +4642,7 @@ thread_local! {
         const { core::cell::Cell::new(None) };
 }
 
-struct ReusableZstdSink {
+pub(crate) struct ReusableZstdSink {
     enc: Option<zstd::stream::raw::Encoder<'static>>,
     out: Vec<u8>,
 }
@@ -4719,7 +4732,7 @@ impl Drop for ReusableZstdSink {
 /// to a streaming compressor once the threshold is crossed (or immediately
 /// when `!can_identity`) so a multi-MB LIST never materializes a giant
 /// uncompressed `Vec<u8>`.
-enum ListCompressSink {
+pub(crate) enum ListCompressSink {
     Plain {
         buf: Vec<u8>,
         target: crate::httpcache::ContentEncoding,
@@ -4730,7 +4743,10 @@ enum ListCompressSink {
 }
 
 impl ListCompressSink {
-    fn new(target: crate::httpcache::ContentEncoding, can_identity: bool) -> ApiResult<Self> {
+    pub(crate) fn new(
+        target: crate::httpcache::ContentEncoding,
+        can_identity: bool,
+    ) -> ApiResult<Self> {
         let threshold = match target {
             crate::httpcache::ContentEncoding::Zstd => crate::httpcache::ZSTD_MIN_BYTES,
             crate::httpcache::ContentEncoding::Gzip => crate::httpcache::GZIP_MIN_BYTES,
@@ -4763,7 +4779,7 @@ impl ListCompressSink {
         }
     }
 
-    fn write(&mut self, bytes: &[u8]) -> ApiResult<()> {
+    pub(crate) fn write(&mut self, bytes: &[u8]) -> ApiResult<()> {
         match self {
             Self::Plain {
                 buf,
@@ -4791,7 +4807,7 @@ impl ListCompressSink {
         Ok(())
     }
 
-    fn finish(self) -> ApiResult<(Vec<u8>, crate::httpcache::ContentEncoding)> {
+    pub(crate) fn finish(self) -> ApiResult<(Vec<u8>, crate::httpcache::ContentEncoding)> {
         match self {
             Self::Plain { buf, .. } => Ok((buf, crate::httpcache::ContentEncoding::Identity)),
             Self::Gzip(gz) => gz
