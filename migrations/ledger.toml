@@ -29,3 +29,4 @@
 18 = "v18-service-lb-controller"
 19 = "v19-validatingadmissionpolicy-status-controller"
 20 = "v20-resourcequota-controller"
+21 = "v21-pvc-protection-unused-status"
