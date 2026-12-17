@@ -482,7 +482,7 @@ mod fs_watch {
     }
 
     impl InotifyWatcher {
-        pub(super) fn try_new(path: &Path) -> io::Result<Self> {
+        fn open_raw(path: &Path) -> io::Result<OwnedFd> {
             let fd = inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC)?;
             let flags = inotify::WatchFlags::CREATE
                 | inotify::WatchFlags::CLOSE_WRITE
@@ -493,6 +493,13 @@ mod fs_watch {
                 | inotify::WatchFlags::DELETE_SELF
                 | inotify::WatchFlags::MOVE_SELF;
             inotify::add_watch(&fd, path, flags)?;
+            Ok(fd)
+        }
+
+        pub(super) async fn try_new(path: std::path::PathBuf) -> io::Result<Self> {
+            let fd = tokio::task::spawn_blocking(move || Self::open_raw(&path))
+                .await
+                .map_err(|e| io::Error::other(format!("inotify init join: {e}")))??;
             // `AsyncFd::new` is deprecated in favour of the `unsafe` `register`.
             // Here `OwnedFd` is moved into `AsyncFd` and never exposed, so the
             // I/O-safety precondition holds while keeping `#![forbid(unsafe_code)]`.
@@ -587,7 +594,8 @@ enum SlotState {
 struct Controller<E: KubeletEnv> {
     sh: Arc<Shared<E>>,
     lister: Lister<PodObj>,
-    scanner: DirScanner,
+    manifest_path: PathBuf,
+    scanner: Option<DirScanner>,
     slots: BTreeMap<(String, String), SlotState>,
     uid_to_key: BTreeMap<String, (String, String)>,
     pending_mirror_deletes: BTreeMap<(String, String), String>,
@@ -596,6 +604,33 @@ struct Controller<E: KubeletEnv> {
 }
 
 impl<E: KubeletEnv> Controller<E> {
+    async fn scan_blocking(
+        &mut self,
+        deleted_names: HashSet<OsString>,
+        inotify_active: bool,
+    ) -> (BTreeMap<(String, String), DesiredStaticPod>, bool) {
+        let mut scanner = self.scanner.take().unwrap_or_else(|| {
+            DirScanner::new(self.manifest_path.clone(), self.sh.config.node_name.clone())
+        });
+        match tokio::task::spawn_blocking(move || {
+            let out = scanner.scan(&deleted_names, inotify_active);
+            (scanner, out)
+        })
+        .await
+        {
+            Ok((scanner, out)) => {
+                self.scanner = Some(scanner);
+                out
+            }
+            Err(_) => {
+                self.scanner = Some(DirScanner::new(
+                    self.manifest_path.clone(),
+                    self.sh.config.node_name.clone(),
+                ));
+                (BTreeMap::new(), true)
+            }
+        }
+    }
     fn alloc_static_uid(config_hash: &str) -> String {
         let seq = STATIC_GEN_SEQ.fetch_add(1, Ordering::Relaxed);
         format!("{config_hash}-g{seq}")
@@ -1172,7 +1207,11 @@ pub(crate) async fn run_controller<E: KubeletEnv>(
     let mut stop = sh.shutdown.clone();
     let (worker_done_tx, mut worker_done_rx) = mpsc::channel(256);
     let mut ctrl = Controller {
-        scanner: DirScanner::new(manifest_path.clone(), sh.config.node_name.clone()),
+        manifest_path: manifest_path.clone(),
+        scanner: Some(DirScanner::new(
+            manifest_path.clone(),
+            sh.config.node_name.clone(),
+        )),
         sh,
         lister,
         slots: BTreeMap::new(),
@@ -1184,14 +1223,18 @@ pub(crate) async fn run_controller<E: KubeletEnv>(
 
     let mut deleted_names: HashSet<OsString> = HashSet::new();
     #[cfg(target_os = "linux")]
-    let mut watcher = fs_watch::InotifyWatcher::try_new(&manifest_path).ok();
+    let mut watcher = fs_watch::InotifyWatcher::try_new(manifest_path.clone())
+        .await
+        .ok();
 
     // Perform an immediate initial scan before entering the select loop.
     #[cfg(target_os = "linux")]
     let inotify_active = watcher.is_some();
     #[cfg(not(target_os = "linux"))]
     let inotify_active = false;
-    let (desired, mut fast_retry) = ctrl.scanner.scan(&deleted_names, inotify_active);
+    let (desired, mut fast_retry) = ctrl
+        .scan_blocking(std::mem::take(&mut deleted_names), inotify_active)
+        .await;
     ctrl.initial_scan_done = true;
     ctrl.apply_desired(desired).await;
     if !ctrl.reconcile_mirrors().await {
@@ -1224,7 +1267,9 @@ pub(crate) async fn run_controller<E: KubeletEnv>(
             ControllerStep::Scan { reopen_watch } => {
                 #[cfg(target_os = "linux")]
                 if reopen_watch {
-                    watcher = fs_watch::InotifyWatcher::try_new(&manifest_path).ok();
+                    watcher = fs_watch::InotifyWatcher::try_new(manifest_path.clone())
+                        .await
+                        .ok();
                 }
                 #[cfg(not(target_os = "linux"))]
                 let _ = reopen_watch;
@@ -1232,8 +1277,9 @@ pub(crate) async fn run_controller<E: KubeletEnv>(
                 let active = watcher.is_some();
                 #[cfg(not(target_os = "linux"))]
                 let active = false;
-                let (desired, transient) = ctrl.scanner.scan(&deleted_names, active);
-                deleted_names.clear();
+                let (desired, transient) = ctrl
+                    .scan_blocking(std::mem::take(&mut deleted_names), active)
+                    .await;
                 ctrl.apply_desired(desired).await;
                 let mirrors_ok = ctrl.reconcile_mirrors().await;
                 fast_retry = transient || !mirrors_ok;

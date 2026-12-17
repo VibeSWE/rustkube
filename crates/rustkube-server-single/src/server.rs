@@ -1479,7 +1479,7 @@ where
             // existing default CNI config is reused, none is written, and
             // ADD stays gated).
             Some(setup) => {
-                match build_kubelet(
+                match Box::pin(build_kubelet(
                     &config,
                     loopback.clone(),
                     setup,
@@ -1487,7 +1487,9 @@ where
                     None,
                     None,
                     add_gate.as_ref(),
-                ) {
+                ))
+                .await
+                {
                     Ok((k, endpoint)) => (Some(Arc::new(k)), Some(endpoint)),
                     Err(e) => {
                         cleanup_bg_and_listeners(
@@ -1888,7 +1890,7 @@ where
             // F-158: ADD waits for the embedded network watcher's first
             // authoritative pass (and closes whenever a pass quiesces).
             let add_gate = embedded_add_gate(&config);
-            let (kubelet, kubelet_endpoint) = match build_kubelet(
+            let (kubelet, kubelet_endpoint) = match Box::pin(build_kubelet(
                 &config,
                 loopback.clone(),
                 setup,
@@ -1896,7 +1898,9 @@ where
                 local_pod_cidr.as_deref(),
                 shared_svc_for_kubelet,
                 add_gate.as_ref(),
-            ) {
+            ))
+            .await
+            {
                 Ok(v) => v,
                 Err(e) => {
                     log::error(
@@ -4210,6 +4214,17 @@ fn decode_metrics_list_response(api: &str, bytes: &[u8]) -> Result<Vec<serde_jso
     }
 }
 
+/// RAII guard that aborts a spawned background driver task on drop (e.g.
+/// hyper HTTP connection driver), preventing detached task leaks on early `?`
+/// errors or caller timeouts.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 async fn https_get_json_mtls(
     connector: tokio_rustls::TlsConnector,
     connect_addr: SocketAddr,
@@ -4230,9 +4245,9 @@ async fn https_get_json_mtls(
         hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tls))
             .await
             .map_err(|e| format!("HTTP handshake metrics API: {e}"))?;
-    let driver = tokio::spawn(async move {
+    let _driver = AbortOnDrop(tokio::spawn(async move {
         let _res = conn.await;
-    });
+    }));
     let req = http::Request::builder()
         .method(http::Method::GET)
         .uri(uri)
@@ -4250,7 +4265,7 @@ async fn https_get_json_mtls(
         .await
         .map_err(|e| format!("read metrics response: {e}"))?
         .to_bytes();
-    driver.abort();
+    drop(_driver);
     if !status.is_success() {
         let detail = serde_json::from_slice::<serde_json::Value>(&bytes)
             .ok()
@@ -5365,7 +5380,7 @@ fn ensure_kubelet_dirs(root_dir: &Path) -> Result<(), ServerError> {
 
 /// Builds the `RuntimeMode::Rt` kubelet and its HTTPS endpoint.
 #[allow(clippy::too_many_arguments)]
-fn build_rt_kubelet<S>(
+async fn build_rt_kubelet<S>(
     config: &ServerConfig,
     socket: &Path,
     mut kcfg: KubeletConfig,
@@ -5429,25 +5444,34 @@ where
         loopback.clone(),
     )?);
     // `--cni-conf-dir`, or the server-written default (`crate::default_cni`)
-    // over the Node's claimed podCIDR.
-    let cni = crate::default_cni::effective(config, kcfg.pod_cidr.as_deref())?;
-    // Its pods' egress masquerade (`ipMasq: false`), before any pod starts.
-    let masq = if matches!(
-        crate::default_cni::plan(config),
-        crate::default_cni::Plan::Write(_)
-    ) {
-        let overlay = &config.pod_overlay;
-        let overlay_device = overlay
-            .backend
-            .uses_overlay()
-            .then_some(overlay.vxlan.device.as_str());
-        let masq = crate::pod_masq::ensure(&[config.pod_cidr], overlay_device);
-        // Same-node pod -> pod is forwarded: a Docker/ufw FORWARD DROP would eat it.
-        crate::forward_accept::ensure_logged(&[config.pod_cidr]);
-        masq
-    } else {
-        Ok(())
-    };
+    // over the Node's claimed podCIDR. Offloaded via `spawn_blocking` because
+    // default CNI writes `fsync` and `pod_masq`/`forward_accept` invoke
+    // `iptables` with blocking retries (`std::thread::sleep`).
+    let net_config = config.clone();
+    let net_pod_cidr = kcfg.pod_cidr.clone();
+    let (cni, masq) = tokio::task::spawn_blocking(move || {
+        let cni = crate::default_cni::effective(&net_config, net_pod_cidr.as_deref())?;
+        // Its pods' egress masquerade (`ipMasq: false`), before any pod starts.
+        let masq = if matches!(
+            crate::default_cni::plan(&net_config),
+            crate::default_cni::Plan::Write(_)
+        ) {
+            let overlay = &net_config.pod_overlay;
+            let overlay_device = overlay
+                .backend
+                .uses_overlay()
+                .then_some(overlay.vxlan.device.as_str());
+            let masq = crate::pod_masq::ensure(&[net_config.pod_cidr], overlay_device);
+            // Same-node pod -> pod is forwarded: a Docker/ufw FORWARD DROP would eat it.
+            crate::forward_accept::ensure_logged(&[net_config.pod_cidr]);
+            masq
+        } else {
+            Ok(())
+        };
+        Ok::<_, ServerError>((cni, masq))
+    })
+    .await
+    .map_err(|e| err_kubelet(format!("node network setup join: {e}")))??;
     if let Err(e) = masq {
         log::warn(
             "node-network",
@@ -5765,7 +5789,7 @@ fn configz_runtime(mode: &RuntimeMode) -> crate::kubelet_configz::ConfigzRuntime
 /// runtime the kubelet drives).
 /// `pod_cidr`: the local Node's claimed `spec.podCIDR` (registered by the
 /// kubelet and used by the default CNI config, [`crate::default_cni`]).
-fn build_kubelet<S>(
+async fn build_kubelet<S>(
     config: &ServerConfig,
     loopback: AuditingLoopback<S>,
     endpoint: KubeletEndpointSetup,
@@ -5838,9 +5862,10 @@ where
             ))
         }
         RuntimeMode::Rt { socket } => {
-            let (instance, ep) = build_rt_kubelet(
+            let (instance, ep) = Box::pin(build_rt_kubelet(
                 config, socket, kcfg, loopback, endpoint, local_csi, clock, add_gate,
-            )?;
+            ))
+            .await?;
             if let Some(inf) = service_informer {
                 instance.kubelet.set_service_informer(inf);
             }
@@ -6933,3 +6958,7 @@ mod local_claim_quiesce_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "server_durability_tests.rs"]
+mod server_durability_tests;

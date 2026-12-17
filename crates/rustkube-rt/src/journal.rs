@@ -1620,6 +1620,14 @@ impl Journal {
     ///   [`MAX_RECORD`] (or a ring frame does not decode): nothing is replaced.
     /// * I/O failure (the old journal stays intact).
     pub fn compact(&mut self) -> io::Result<()> {
+        self.compact_with_dir_sync(|dir| rustix::fs::fsync(dir).map_err(io::Error::from))
+    }
+
+    fn compact_with_dir_sync(
+        &mut self,
+        dir_sync: impl FnOnce(std::os::fd::BorrowedFd<'_>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        use std::os::fd::AsFd as _;
         if let Some(why) = self.state.quarantine_pending() {
             return Err(snapshot_err(&why));
         }
@@ -1662,7 +1670,7 @@ impl Journal {
                 return Err(e);
             }
         };
-        let _ = rustix::fs::fsync(&self.dir_fd);
+        dir_sync(self.dir_fd.as_fd())?;
         self.file = f; // already open on the renamed inode: no reopen can fail
         self.size = written;
         self.poisoned = false;
@@ -2205,7 +2213,7 @@ mod tests {
                 .all(crate::api::MountSpec::is_legacy_unpinned)
         }));
         drop(j);
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     /// P1-5: a replayed event that cannot re-encode exactly into one API
@@ -2266,7 +2274,7 @@ mod tests {
             .expect("inventory kept");
         assert_eq!(ctr.spec.mounts, vec![fx::v127_mount()]);
         drop(j);
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     #[test]
@@ -2295,7 +2303,7 @@ mod tests {
             .expect("container rebuilt from a pre-upgrade journal");
         assert_eq!(ctr.spec, fx::spec());
         drop(j);
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     fn cid(s: &str) -> ContainerId {
@@ -3103,7 +3111,7 @@ mod tests {
         assert!(got.stdin_once);
         assert_eq!(*got, sp);
         drop(j);
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     /// R3 P1-5: `tty` (alone, or with `stdin`) survives replay and compaction
@@ -3139,7 +3147,7 @@ mod tests {
             tty_in
         );
         drop(j);
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     #[test]
@@ -3233,5 +3241,45 @@ mod tests {
         }
         drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_propagates_dir_fsync_error_and_preserves_live_state() {
+        let dir = tmpdir("compact-dir-fsync-err");
+        let limits = JournalLimits::default();
+        let (mut j, _) = Journal::open(&dir, limits).unwrap();
+        let pod = PodUid::new("pod-dir-sync").unwrap();
+        let sb = SandboxSpec {
+            pod_uid: pod,
+            name: "dir-sync".into(),
+            namespace: "default".into(),
+            hostname: "dir-sync".into(),
+            share_pid: false,
+            host_network: true,
+            host_pid: false,
+            host_ipc: false,
+            user_ns: None,
+        };
+        j.append(EventKind::SandboxCreated(Box::new(sb)), 10)
+            .unwrap();
+        let compactions_before = j.compactions;
+        let size_before = j.size;
+        let err = j
+            .compact_with_dir_sync(|_| Err(io::Error::other("injected dir fsync EIO")))
+            .expect_err("dir fsync error must propagate");
+        assert!(err.to_string().contains("injected dir fsync EIO"), "{err}");
+        assert_eq!(
+            j.compactions, compactions_before,
+            "compactions must not increment when dir fsync fails"
+        );
+        assert_eq!(
+            j.size, size_before,
+            "live journal size must not swap when dir fsync fails"
+        );
+        // A subsequent real compaction still succeeds cleanly.
+        j.compact().unwrap();
+        assert_eq!(j.compactions, compactions_before + 1);
+        drop(j);
+        drop(std::fs::remove_dir_all(&dir));
     }
 }

@@ -385,12 +385,13 @@ async fn pending_resize_retry_loop<E: KubeletEnv>(sh: Arc<Shared<E>>) {
     loop {
         tokio::select! {
             () = tokio::time::sleep(crate::allocation_retry::PENDING_RESIZE_RETRY_INTERVAL) => {}
+            () = sh.resize_retry_notify.notified() => {}
             _ = stop.changed() => return,
         }
         if *stop.borrow() {
             return;
         }
-        let _ = sh.alloc.retry_pending_resizes();
+        let _ = sh.blocking(|sh| sh.alloc.retry_pending_resizes()).await;
     }
 }
 
@@ -513,7 +514,7 @@ fn upsert<E: KubeletEnv>(sh: &Arc<Shared<E>>, pod: &Arc<PodObj>, removed: bool) 
     if terminating {
         let _ = sh.alloc.cancel_pending_resize(&uid);
         if sh.alloc.pending_resize_count() > 0 {
-            let _ = sh.alloc.retry_pending_resizes();
+            sh.resize_retry_notify.notify_one();
         }
     }
     if !removed {
@@ -636,6 +637,8 @@ impl<E: KubeletEnv> Kubelet<E> {
             reaping: Mutex::new(HashSet::new()),
             reaped: tokio::sync::Notify::new(),
             volumes_changed: tokio::sync::Notify::new(),
+            resize_retry_notify: tokio::sync::Notify::new(),
+            disk_backed_checkpoints: checkpoints.is_disk_backed(),
             sweep_lock: tokio::sync::Mutex::new(()),
             image_gc_gate: tokio::sync::RwLock::new(()),
             apparmor_host: config
@@ -922,8 +925,14 @@ impl<E: KubeletEnv> Kubelet<E> {
             sh.deps.clock.now(),
         )
         .await?;
-        if let Some(dm) = &sh.devices {
-            dm.adopt_node_resources(&node);
+        if sh.devices.is_some() {
+            let node_for_devices = node.clone();
+            sh.blocking(move |sh| {
+                if let Some(dm) = &sh.devices {
+                    dm.adopt_node_resources(&node_for_devices);
+                }
+            })
+            .await;
         }
         self.lease.set_node_uid(&node.metadata.uid);
         sh.mirrors.set_node_uid(&node.metadata.uid);
@@ -999,7 +1008,7 @@ impl<E: KubeletEnv> Kubelet<E> {
                 mirror_rx,
             ));
         }
-        if !complete_history_recovery(sh, &self.informer) {
+        if !complete_history_recovery(sh, &self.informer).await {
             self.orphans_pending.store(true, Ordering::Release);
         }
         // A failed startup sweep (or a single failed orphan teardown) never
@@ -1630,10 +1639,17 @@ async fn sweep_orphans<E: KubeletEnv>(
                 // still holding the reap claim, so no concurrent worker can
                 // race the release.
                 // Free devices before ending this orphan's admission deferral.
-                let alloc_ok = sh.release_devices(uid) && sh.alloc.remove_pod(uid).is_ok();
-                let userns_ok = sh.userns.release(uid).is_ok();
-                let ev_ok = sh.eviction_ckpt.release(uid).is_ok();
-                let prior_ok = sh.prior_ckpt.release(uid).is_ok();
+                let uid_owned = uid.clone();
+                let (alloc_ok, userns_ok, ev_ok, prior_ok) = sh
+                    .blocking(move |sh| {
+                        let alloc_ok =
+                            sh.release_devices(&uid_owned) && sh.alloc.remove_pod(&uid_owned).is_ok();
+                        let userns_ok = sh.userns.release(&uid_owned).is_ok();
+                        let ev_ok = sh.eviction_ckpt.release(&uid_owned).is_ok();
+                        let prior_ok = sh.prior_ckpt.release(&uid_owned).is_ok();
+                        (alloc_ok, userns_ok, ev_ok, prior_ok)
+                    })
+                    .await;
                 drop(claim);
                 released_any = true;
                 if alloc_ok && userns_ok && ev_ok && prior_ok {
@@ -1810,8 +1826,8 @@ async fn claim_orphan<E: KubeletEnv>(
 /// history file ([`crate::prior_checkpoint`]) records every pod bound to the
 /// node now as uncertain; until then no history is written (so no container
 /// starts and no stale sandbox is torn down). `false` while it still fails.
-fn complete_history_recovery<E: KubeletEnv>(
-    sh: &Shared<E>,
+async fn complete_history_recovery<E: KubeletEnv>(
+    sh: &Arc<Shared<E>>,
     informer: &SharedIndexInformer<PodObj>,
 ) -> bool {
     if !sh.prior_ckpt.blocked() {
@@ -1823,7 +1839,8 @@ fn complete_history_recovery<E: KubeletEnv>(
         .iter()
         .map(|p| p.metadata.uid.clone())
         .collect();
-    sh.prior_ckpt.complete_recovery(bound).is_ok()
+    sh.blocking(move |sh| sh.prior_ckpt.complete_recovery(bound).is_ok())
+        .await
 }
 
 async fn orphan_retry_loop<E: KubeletEnv>(
@@ -1845,7 +1862,7 @@ async fn orphan_retry_loop<E: KubeletEnv>(
             () = tokio::time::sleep(wait) => {}
             _ = stop.changed() => return,
         }
-        if !complete_history_recovery(&sh, &informer) {
+        if !complete_history_recovery(&sh, &informer).await {
             pending.store(true, Ordering::Release);
         }
         if !pending.load(Ordering::Acquire) {
@@ -2233,10 +2250,17 @@ async fn node_status_loop<E: KubeletEnv>(
         }
         holds = snap.pod_network_holds;
         reporter.set_runtime_handlers(crate::node::runtime_handlers(&*sh.deps.runtime));
-        reporter.set_device_resources(sh.devices.as_ref().map_or_else(
-            || sh.former_devices.clone(),
-            crate::devices::DeviceManager::node_resources,
-        ));
+        let device_resources = if sh.devices.is_some() {
+            sh.blocking(|sh| {
+                sh.devices
+                    .as_ref()
+                    .map_or_else(|| sh.former_devices.clone(), crate::devices::DeviceManager::node_resources)
+            })
+            .await
+        } else {
+            sh.former_devices.clone()
+        };
+        reporter.set_device_resources(device_resources);
         // rc17 audit2 r10 (A), RC16FC-05-R9-01/-02: the stored
         // `volumesInUse` is kept until the volume state synced, and what the
         // stored Node then reports in use releases waiting stages.

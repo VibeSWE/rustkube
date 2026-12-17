@@ -445,8 +445,15 @@ pub enum WriteOutcome {
     Withheld,
 }
 
+fn sync_dir(dir: &Path) -> Result<(), ServerError> {
+    std::fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| write_err(dir, &e))
+}
+
 /// Writes `contents` to `dir/`[`FILE_NAME`] unless an identical file or a
-/// file without [`MARKER_KEY`] is already there (atomic temp + rename).
+/// file without [`MARKER_KEY`] is already there (atomic temp + `fsync` +
+/// rename + parent dir `fsync`).
 ///
 /// # Errors
 /// [`ServerError`] on I/O failure.
@@ -464,8 +471,20 @@ pub fn write_owned(dir: &Path, contents: &str) -> Result<WriteOutcome, ServerErr
     }
     std::fs::create_dir_all(dir).map_err(|e| write_err(dir, &e))?;
     let tmp = dir.join(format!(".{FILE_NAME}.tmp"));
-    std::fs::write(&tmp, contents).map_err(|e| write_err(&tmp, &e))?;
-    std::fs::rename(&tmp, &path).map_err(|e| write_err(&path, &e))?;
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        std::io::Write::write_all(&mut f, contents.as_bytes())?;
+        f.sync_all()
+    })();
+    if let Err(e) = write_res {
+        drop(std::fs::remove_file(&tmp));
+        return Err(write_err(&tmp, &e));
+    }
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        drop(std::fs::remove_file(&tmp));
+        return Err(write_err(&path, &e));
+    }
+    sync_dir(dir)?;
     Ok(WriteOutcome::Written)
 }
 
@@ -486,7 +505,10 @@ pub fn remove_owned(dir: &Path) -> Result<bool, ServerError> {
         Err(e) => return Err(write_err(&path, &e)),
     }
     match std::fs::remove_file(&path) {
-        Ok(()) => Ok(true),
+        Ok(()) => {
+            sync_dir(dir)?;
+            Ok(true)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(write_err(&path, &e)),
     }
@@ -1061,6 +1083,42 @@ mod tests {
         assert!(
             detail.contains(r#"ignored="" shadowed="""#) && !detail.contains("not used"),
             "{detail}"
+        );
+    }
+
+    #[test]
+    fn write_owned_and_remove_owned_durable_without_temp_leftovers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("data");
+        let conf_dir = dir.path().join("cni.d");
+        let rendered = render(&data_dir, "10.42.0.0/24", None);
+
+        assert_eq!(
+            write_owned(&conf_dir, &rendered).expect("write owned"),
+            WriteOutcome::Written
+        );
+        assert!(
+            !conf_dir.join(format!(".{FILE_NAME}.tmp")).exists(),
+            "temp file must not remain after durable rename"
+        );
+        let on_disk = std::fs::read_to_string(conf_dir.join(FILE_NAME)).expect("read conflist");
+        assert_eq!(on_disk, rendered);
+        assert!(is_owned(&on_disk), "written conflist must carry ownership marker");
+        assert_eq!(
+            write_owned(&conf_dir, &rendered).expect("idempotent write"),
+            WriteOutcome::Unchanged
+        );
+
+        assert!(remove_owned(&conf_dir).expect("remove owned"));
+        assert!(!conf_dir.join(FILE_NAME).exists());
+        assert!(!remove_owned(&conf_dir).expect("second remove is no-op"));
+
+        // A 0-byte foreign file is never overwritten, underscoring why durable
+        // fsync before rename is required to prevent 0-byte crash leftovers.
+        std::fs::write(conf_dir.join(FILE_NAME), b"").expect("write empty foreign file");
+        assert_eq!(
+            write_owned(&conf_dir, &rendered).expect("foreign check"),
+            WriteOutcome::Foreign
         );
     }
 }

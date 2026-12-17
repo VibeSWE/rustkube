@@ -96,6 +96,24 @@ enum DataLink {
     Foreign { aliased: Option<String> },
 }
 
+/// `statfs(2)` `f_type` of `tmpfs`.
+const TMPFS_MAGIC: i64 = 0x0102_1994;
+/// `statfs(2)` `f_type` of `ramfs`.
+const RAMFS_MAGIC: i64 = 0x8584_58f6;
+
+/// Returns `true` when `dir` is backed by persistent storage (not `tmpfs` /
+/// `ramfs`), or conservatively when `fstatfs` fails.
+fn is_disk_backed(dir: BorrowedFd<'_>) -> bool {
+    match fs::fstatfs(dir) {
+        Ok(st) => {
+            #[allow(clippy::unnecessary_cast)]
+            let magic = st.f_type as i64;
+            magic != TMPFS_MAGIC && magic != RAMFS_MAGIC
+        }
+        Err(_) => true,
+    }
+}
+
 /// Atomic, fd-only writer for one projected/secret/configMap volume
 /// directory. Single owner (`&mut self`): the per-volume actor serializes
 /// writes.
@@ -103,6 +121,9 @@ enum DataLink {
 pub struct AtomicWriter {
     dir: OwnedFd,
     fs_group: Option<FsGroupOptions>,
+    /// `true` for disk-backed volumes (issues `sync_all()` on payload files
+    /// and directory `fsync` after atomic symlink swaps / directory updates).
+    durable: bool,
 }
 
 /// `fsGroup` permission bits added to regular files (upstream
@@ -234,10 +255,19 @@ impl AtomicWriter {
             Mode::empty(),
         )
         .map_err(Error::sys("openat(volume dir)"))?;
+        let durable = is_disk_backed(dir.as_fd());
         Ok(Self {
             dir,
             fs_group: None,
+            durable,
         })
+    }
+
+    /// `true` when the volume directory is disk-backed (not `tmpfs`/`ramfs`)
+    /// and writes are `fsync`ed before and after atomic symlink swaps.
+    #[must_use]
+    pub const fn is_durable(&self) -> bool {
+        self.durable
     }
 
     /// Applies `fsGroup` ownership/permissions (via [`rk_mount::apply_fs_group`],
@@ -540,12 +570,15 @@ impl AtomicWriter {
         let gen_fd = open_dir_nofollow(self.dir.as_fd(), gen_name)
             .map_err(Error::sys("openat(generation)"))?;
         for (path, file) in payload {
-            write_file(gen_fd.as_fd(), path, file)?;
+            write_file(gen_fd.as_fd(), path, file, self.durable)?;
         }
         if let Some(opts) = &self.fs_group {
             apply_fs_group(&gen_fd, opts)?;
         }
         on_staged(gen_fd.as_fd())?;
+        if self.durable {
+            fs::fsync(&gen_fd).map_err(Error::sys("fsync(generation)"))?;
+        }
         self.swap_data_link(gen_name)
     }
 
@@ -630,7 +663,8 @@ impl AtomicWriter {
         Err(Error::sys("mkdirat(generation)")(Errno::EXIST))
     }
 
-    /// `symlinkat(gen, dir, "..data_tmp")` + `renameat("..data_tmp", "..data")`.
+    /// `symlinkat(gen, dir, "..data_tmp")` + `renameat("..data_tmp", "..data")`,
+    /// followed by a parent directory `fsync` on disk-backed volumes.
     fn swap_data_link(&self, gen_name: &str) -> Result<()> {
         match fs::unlinkat(&self.dir, NEW_DATA_DIR_NAME, AtFlags::empty()) {
             Ok(()) | Err(Errno::NOENT) => {}
@@ -639,7 +673,11 @@ impl AtomicWriter {
         fs::symlinkat(gen_name, &self.dir, NEW_DATA_DIR_NAME)
             .map_err(Error::sys("symlinkat(..data_tmp)"))?;
         fs::renameat(&self.dir, NEW_DATA_DIR_NAME, &self.dir, DATA_DIR_NAME)
-            .map_err(Error::sys("renameat(..data_tmp, ..data)"))
+            .map_err(Error::sys("renameat(..data_tmp, ..data)"))?;
+        if self.durable {
+            fs::fsync(&self.dir).map_err(Error::sys("fsync(..data)"))?;
+        }
+        Ok(())
     }
 
     fn ensure_visible_link(&self, top: &str) -> Result<()> {
@@ -656,10 +694,18 @@ impl AtomicWriter {
                 fs::symlinkat(want.as_str(), &self.dir, tmp.as_str())
                     .map_err(Error::sys("symlinkat"))?;
                 fs::renameat(&self.dir, tmp.as_str(), &self.dir, top)
-                    .map_err(Error::sys("renameat"))
+                    .map_err(Error::sys("renameat"))?;
+                if self.durable {
+                    fs::fsync(&self.dir).map_err(Error::sys("fsync(visible_link)"))?;
+                }
+                Ok(())
             }
             Err(Errno::NOENT) => {
-                fs::symlinkat(want.as_str(), &self.dir, top).map_err(Error::sys("symlinkat"))
+                fs::symlinkat(want.as_str(), &self.dir, top).map_err(Error::sys("symlinkat"))?;
+                if self.durable {
+                    fs::fsync(&self.dir).map_err(Error::sys("fsync(visible_link)"))?;
+                }
+                Ok(())
             }
             Err(Errno::INVAL) => Err(Error::InvalidState(format!(
                 "user-visible path {top:?} exists and is not a symlink"
@@ -713,6 +759,9 @@ impl AtomicWriter {
                 Err(errno) => return Err(Error::sys("unlinkat")(errno)),
             }
         }
+        if self.durable && !removed.is_empty() {
+            fs::fsync(&self.dir).map_err(Error::sys("fsync(retire_visible)"))?;
+        }
         Ok(removed)
     }
 
@@ -721,6 +770,9 @@ impl AtomicWriter {
         match fs::readlinkat(&self.dir, top, Vec::new()) {
             Ok(have) if have.as_bytes() == want.as_bytes() => {
                 fs::unlinkat(&self.dir, top, AtFlags::empty()).map_err(Error::sys("unlinkat"))?;
+                if self.durable {
+                    fs::fsync(&self.dir).map_err(Error::sys("fsync(remove_visible)"))?;
+                }
                 Ok(true)
             }
             Ok(_) | Err(Errno::NOENT | Errno::INVAL) => Ok(false),
@@ -735,8 +787,15 @@ fn io_err(op: &'static str, e: &std::io::Error) -> Error {
 
 /// Writes one payload file beneath a fresh generation dir: parents created
 /// with `mkdirat` + `O_NOFOLLOW` opens, the file with `O_CREAT | O_EXCL |
-/// O_NOFOLLOW`, then `fchmod` (umask-proof) and optional `fchown`.
-fn write_file(gen_fd: BorrowedFd<'_>, path: &str, file: &FileProjection) -> Result<()> {
+/// O_NOFOLLOW`, then `fchmod` (umask-proof) and optional `fchown`. On
+/// disk-backed volumes (`durable == true`), syncs the file and any parent
+/// directory created beneath `gen_fd`.
+fn write_file(
+    gen_fd: BorrowedFd<'_>,
+    path: &str,
+    file: &FileProjection,
+    durable: bool,
+) -> Result<()> {
     let (parents, base) = path.rsplit_once('/').map_or(("", path), |(p, b)| (p, b));
     let mut cur = fs::openat(
         gen_fd,
@@ -745,6 +804,7 @@ fn write_file(gen_fd: BorrowedFd<'_>, path: &str, file: &FileProjection) -> Resu
         Mode::empty(),
     )
     .map_err(Error::sys("openat(.)"))?;
+    let mut created_parent = false;
     for comp in parents.split('/').filter(|c| !c.is_empty()) {
         let created = match fs::mkdirat(&cur, comp, Mode::from_raw_mode(0o755)) {
             Ok(()) => true,
@@ -754,6 +814,10 @@ fn write_file(gen_fd: BorrowedFd<'_>, path: &str, file: &FileProjection) -> Resu
         let next = open_dir_nofollow(cur.as_fd(), comp).map_err(Error::sys("openat(dir)"))?;
         if created {
             fs::fchmod(&next, Mode::from_raw_mode(0o755)).map_err(Error::sys("fchmod"))?;
+            if durable {
+                fs::fsync(&cur).map_err(Error::sys("fsync(parent)"))?;
+            }
+            created_parent = true;
         }
         cur = next;
     }
@@ -770,5 +834,66 @@ fn write_file(gen_fd: BorrowedFd<'_>, path: &str, file: &FileProjection) -> Resu
     }
     let mut f = std::fs::File::from(fd);
     f.write_all(&file.data).map_err(|e| io_err("write", &e))?;
+    if durable {
+        f.sync_all().map_err(|e| io_err("fsync", &e))?;
+        if created_parent || !parents.is_empty() {
+            fs::fsync(&cur).map_err(Error::sys("fsync(dir)"))?;
+        }
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod durability_tests {
+    use super::*;
+    use crate::payload::{FileProjection, Payload};
+
+    #[test]
+    fn disk_backed_writer_syncs_and_swaps_atomically() {
+        let base = if std::path::Path::new("/var/tmp").is_dir() {
+            std::path::PathBuf::from("/var/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let dir = base.join(format!(
+            "rk-projected-durable-test-{}",
+            std::process::id()
+        ));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fd = std::fs::File::open(&dir).unwrap();
+        let mut writer = AtomicWriter::new(&fd).unwrap();
+
+        let mut payload = Payload::new();
+        payload.insert(
+            "nested/token".to_owned(),
+            FileProjection {
+                data: b"secret-token-v1".to_vec(),
+                mode: 0o600,
+                fs_user: None,
+            },
+        );
+        let out = writer.write(&payload).unwrap();
+        assert!(out.written);
+        assert!(
+            !dir.join(NEW_DATA_DIR_NAME).exists(),
+            "..data_tmp must not remain after durable swap"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("nested/token")).unwrap(),
+            b"secret-token-v1"
+        );
+
+        // If /var/tmp is on persistent storage (non-tmpfs), durable mode must be active.
+        if let Ok(st) = fs::fstatfs(&fd) {
+            #[allow(clippy::unnecessary_cast)]
+            let magic = st.f_type as i64;
+            let expect_durable = magic != TMPFS_MAGIC && magic != RAMFS_MAGIC;
+            assert_eq!(writer.is_durable(), expect_durable);
+        }
+
+        drop(writer);
+        drop(fd);
+        drop(std::fs::remove_dir_all(&dir));
+    }
 }
