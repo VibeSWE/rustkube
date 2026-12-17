@@ -625,6 +625,7 @@ fn create_batch(
         files.push(f);
     }
     let mut ids = Vec::with_capacity(files.len());
+    // PERF-ALLOW(durable-write-in-loop): one-time ring bootstrap; each distinct new segment file must be fsynced before atomic rename into place.
     for f in &files {
         f.sync_all()?;
         ids.push(inode_id(&rustix::fs::fstat(f)?));

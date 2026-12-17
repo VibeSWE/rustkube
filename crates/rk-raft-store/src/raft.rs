@@ -69,7 +69,7 @@ use crate::checkpoint::{
 };
 use crate::codec::{BatchMutation, EntryKind, LogEntry, PutEntry};
 use crate::error::{Error, ErrorKind, Result, codec_err, err, io_err, wal_err};
-use crate::ttl::{MAX_TTL_EXPIRE_BATCH, TtlIndex};
+use crate::ttl::{MAX_TTL_EXPIRE_BATCH, TtlIndex, TtlUpdate, into_committed_entry};
 
 /// Store tuning knobs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -617,8 +617,11 @@ pub struct RaftCore<S: BlockStore> {
     now_ms: u64,
     clock_initialized: bool,
     batch: BatchBuf,
-    scratch: Vec<u8>,
     staged: Vec<Staged>,
+    /// Reusable per-round scratch for [`Self::apply_round`] (avoids per-round `Vec` allocs).
+    apply_entries: Vec<CommittedEntry>,
+    apply_meta: Vec<(usize, TtlUpdate)>,
+    apply_outcomes: Vec<CommittedOutcome>,
 }
 
 #[derive(Debug)]
@@ -796,8 +799,10 @@ impl<S: BlockStore> RaftCore<S> {
             now_ms: 0,
             clock_initialized: false,
             batch: BatchBuf::new(),
-            scratch: Vec::new(),
             staged: Vec::new(),
+            apply_entries: Vec::new(),
+            apply_meta: Vec::new(),
+            apply_outcomes: Vec::new(),
         };
         let replayed = core.replay(base.index)?;
         // Only now that the WAL accepted (its exclusive lock is held) and replayed is
@@ -877,16 +882,17 @@ impl<S: BlockStore> RaftCore<S> {
     fn append_noop(&mut self, ckpts: &mut dyn CheckpointStore) -> Result<()> {
         for _ in 0..3 {
             self.batch.clear();
-            self.scratch.clear();
             let entry = LogEntry {
                 term: self.term,
                 index: self.wal.next_index(),
                 kind: EntryKind::Noop,
             };
-            entry
-                .encode_into(&mut self.scratch)
+            let max_len = usize::try_from(self.wal.max_record_len()).unwrap_or(usize::MAX);
+            let pushed = self
+                .batch
+                .push_with(WalRecordKind::Entry, max_len, |buf| entry.encode_into(buf))
                 .map_err(|e| codec_err(ErrorKind::EntryCorrupt, "encode noop", e))?;
-            if !self.batch.push(WalRecordKind::Entry, &self.scratch) {
+            if !pushed {
                 return Err(err(ErrorKind::EntryCorrupt, "noop over the record limit"));
             }
             match self.wal.commit(&self.batch) {
@@ -1223,7 +1229,7 @@ impl<S: BlockStore> RaftCore<S> {
         None
     }
 
-    /// Encodes `kind` at the next tentative index into the round's WAL batch.
+    /// Encodes `kind` at the next tentative index directly into the round's WAL batch.
     fn push_entry(
         &mut self,
         t: &mut Tentative,
@@ -1234,16 +1240,15 @@ impl<S: BlockStore> RaftCore<S> {
             index: t.next_index,
             kind,
         };
-        self.scratch.clear();
         // Over the WAL record limit: deterministic, never applied, never retryable (`413`).
         let too_large = StoreError::EntityTooLarge;
-        if entry.encode_into(&mut self.scratch).is_err() {
-            return Err(too_large);
-        }
-        let len = u64::try_from(self.scratch.len()).unwrap_or(u64::MAX);
-        if len > self.wal.max_record_len() || !self.batch.push(WalRecordKind::Entry, &self.scratch)
+        let max_len = usize::try_from(self.wal.max_record_len()).unwrap_or(usize::MAX);
+        match self
+            .batch
+            .push_with(WalRecordKind::Entry, max_len, |buf| entry.encode_into(buf))
         {
-            return Err(too_large);
+            Ok(true) => {}
+            Ok(false) | Err(_) => return Err(too_large),
         }
         t.next_index += 1;
         t.dirty = true;
@@ -1284,10 +1289,15 @@ impl<S: BlockStore> RaftCore<S> {
     }
 
     fn apply_round(&mut self, slots: &mut [Slot], last_index: u64) {
-        let staged = core::mem::take(&mut self.staged);
+        let mut staged = core::mem::take(&mut self.staged);
+        let mut batch_entries = core::mem::take(&mut self.apply_entries);
+        let mut batch_meta = core::mem::take(&mut self.apply_meta);
+        let mut batch_outcomes = core::mem::take(&mut self.apply_outcomes);
+        batch_entries.clear();
+        batch_meta.clear();
+        batch_outcomes.clear();
         let mut count = 0u64;
-        let mut batch_entries: Vec<CommittedEntry> = Vec::new();
-        let mut batch_meta: Vec<(usize, EntryKind)> = Vec::new();
+        let mut track_ttl = !self.ttls.is_empty();
 
         let flush_batch = |mvcc: &MvccCacher,
                            ttls: &mut TtlIndex,
@@ -1295,16 +1305,17 @@ impl<S: BlockStore> RaftCore<S> {
                            poisoned: &mut bool,
                            slots: &mut [Slot],
                            batch_entries: &mut Vec<CommittedEntry>,
-                           batch_meta: &mut Vec<(usize, EntryKind)>| {
+                           batch_meta: &mut Vec<(usize, TtlUpdate)>,
+                           batch_outcomes: &mut Vec<CommittedOutcome>| {
             if batch_entries.is_empty() {
                 return;
             }
-            let entries = core::mem::take(batch_entries);
-            let meta = core::mem::take(batch_meta);
-            match mvcc.apply_committed_batch(entries) {
-                Ok(outcomes) => {
-                    for ((slot, kind), outcome) in meta.into_iter().zip(outcomes) {
-                        ttls.apply_kind(&kind, now_ms);
+            match mvcc.apply_committed_batch_into(batch_entries, batch_outcomes) {
+                Ok(()) => {
+                    for ((slot, ttl_upd), outcome) in
+                        batch_meta.drain(..).zip(batch_outcomes.drain(..))
+                    {
+                        ttls.apply_update(ttl_upd, now_ms);
                         let res = outcome_to_proposal_result(outcome);
                         if let Some(s) = slots.get_mut(slot) {
                             s.outcome = Some(align_check_results(&s.proposal, Ok(res)));
@@ -1313,7 +1324,9 @@ impl<S: BlockStore> RaftCore<S> {
                 }
                 Err(_diverged) => {
                     *poisoned = true;
-                    for (slot, _) in meta {
+                    batch_entries.clear();
+                    batch_outcomes.clear();
+                    for (slot, _) in batch_meta.drain(..) {
                         if let Some(s) = slots.get_mut(slot) {
                             s.outcome = Some(Err(StoreError::UncertainWrite));
                         }
@@ -1322,7 +1335,7 @@ impl<S: BlockStore> RaftCore<S> {
             }
         };
 
-        for Staged { slot, plan } in staged {
+        for Staged { slot, plan } in staged.drain(..) {
             match plan {
                 Plan::Deferred(o) => {
                     if let Some(s) = slots.get_mut(slot) {
@@ -1331,41 +1344,46 @@ impl<S: BlockStore> RaftCore<S> {
                 }
                 Plan::Apply(kind, flags) => {
                     count += 1;
-                    if let Some(ce) = to_committed_entry(&kind, flags) {
-                        batch_entries.push(ce);
-                        batch_meta.push((slot, kind));
-                    } else {
-                        flush_batch(
-                            &self.mvcc,
-                            &mut self.ttls,
-                            self.now_ms,
-                            &mut self.poisoned,
-                            slots,
-                            &mut batch_entries,
-                            &mut batch_meta,
-                        );
-                        let outcome = if self.poisoned {
-                            Err(StoreError::UncertainWrite)
-                        } else {
-                            match apply_entry(&self.mvcc, &kind, flags) {
-                                Ok(Applied::Result(r)) => {
-                                    self.ttls.apply_kind(&kind, self.now_ms);
-                                    if let EntryKind::Compact { compacted_rev } = kind {
-                                        self.set_replicated_compacted(
-                                            self.replicated_compacted_rev.max(compacted_rev),
-                                        );
+                    match into_committed_entry(kind, flags, track_ttl) {
+                        Ok((ce, ttl_upd, sets_ttl)) => {
+                            track_ttl |= sets_ttl;
+                            batch_entries.push(ce);
+                            batch_meta.push((slot, ttl_upd));
+                        }
+                        Err(kind) => {
+                            flush_batch(
+                                &self.mvcc,
+                                &mut self.ttls,
+                                self.now_ms,
+                                &mut self.poisoned,
+                                slots,
+                                &mut batch_entries,
+                                &mut batch_meta,
+                                &mut batch_outcomes,
+                            );
+                            let outcome = if self.poisoned {
+                                Err(StoreError::UncertainWrite)
+                            } else {
+                                match apply_entry(&self.mvcc, &kind, flags) {
+                                    Ok(Applied::Result(r)) => {
+                                        self.ttls.apply_kind(&kind, self.now_ms);
+                                        if let EntryKind::Compact { compacted_rev } = kind {
+                                            self.set_replicated_compacted(
+                                                self.replicated_compacted_rev.max(compacted_rev),
+                                            );
+                                        }
+                                        Ok(r)
                                     }
-                                    Ok(r)
+                                    Ok(Applied::Noop) => Err(StoreError::UncertainWrite),
+                                    Err(_diverged) => {
+                                        self.poisoned = true;
+                                        Err(StoreError::UncertainWrite)
+                                    }
                                 }
-                                Ok(Applied::Noop) => Err(StoreError::UncertainWrite),
-                                Err(_diverged) => {
-                                    self.poisoned = true;
-                                    Err(StoreError::UncertainWrite)
-                                }
+                            };
+                            if let Some(s) = slots.get_mut(slot) {
+                                s.outcome = Some(align_check_results(&s.proposal, outcome));
                             }
-                        };
-                        if let Some(s) = slots.get_mut(slot) {
-                            s.outcome = Some(align_check_results(&s.proposal, outcome));
                         }
                     }
                 }
@@ -1379,22 +1397,47 @@ impl<S: BlockStore> RaftCore<S> {
             slots,
             &mut batch_entries,
             &mut batch_meta,
+            &mut batch_outcomes,
         );
+        self.staged = staged;
+        self.apply_entries = batch_entries;
+        self.apply_meta = batch_meta;
+        self.apply_outcomes = batch_outcomes;
         self.applied_index = last_index;
         self.since_checkpoint = self.since_checkpoint.saturating_add(count);
         self.clear_round_buffers();
     }
 
-    /// Clears the round's WAL batch, dropping the batch / entry scratch an oversized
-    /// (`> 1 MiB`, large-frame) entry grew, so an idle store never keeps a copy of a
-    /// 1.5 MiB object (template 4). Rounds of `<= 1 MiB` keep their capacity as before.
+    /// Clears the round's WAL batch and apply scratch buffers, dropping oversized
+    /// capacity (`> 1 MiB` for WAL batch, `> 64 KiB` for apply scratch `Vec`s)
+    /// so an idle store never retains burst allocations (template 4).
     fn clear_round_buffers(&mut self) {
+        const APPLY_SCRATCH_MAX_BYTES: usize = 64 * 1024;
         self.batch.clear();
         if self.batch.capacity() > rk_wal::LEGACY_MAX_FRAME_BYTES {
             self.batch = BatchBuf::new();
         }
-        if self.scratch.capacity() > rk_wal::LEGACY_MAX_FRAME_BYTES {
-            self.scratch = Vec::new();
+        self.staged.clear();
+        if self.staged.capacity() * core::mem::size_of::<Staged>() > APPLY_SCRATCH_MAX_BYTES {
+            self.staged = Vec::new();
+        }
+        self.apply_entries.clear();
+        if self.apply_entries.capacity() * core::mem::size_of::<CommittedEntry>()
+            > APPLY_SCRATCH_MAX_BYTES
+        {
+            self.apply_entries = Vec::new();
+        }
+        self.apply_meta.clear();
+        if self.apply_meta.capacity() * core::mem::size_of::<(usize, TtlUpdate)>()
+            > APPLY_SCRATCH_MAX_BYTES
+        {
+            self.apply_meta = Vec::new();
+        }
+        self.apply_outcomes.clear();
+        if self.apply_outcomes.capacity() * core::mem::size_of::<CommittedOutcome>()
+            > APPLY_SCRATCH_MAX_BYTES
+        {
+            self.apply_outcomes = Vec::new();
         }
     }
 

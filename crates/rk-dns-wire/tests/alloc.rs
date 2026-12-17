@@ -685,3 +685,41 @@ fn probe_response_builder_new_allocs_deep_qname() {
         "RESPONSE_BUILDER_NEW_ALLOCS measured {calls}"
     );
 }
+
+#[test]
+fn wire_name_decode_from_packet_is_zero_alloc() {
+    let wn = WireName::from_dotted("api.default.svc.cluster.local").expect("valid name");
+    let mut pkt = [0u8; 512];
+    let n = encode_query(
+        0x4242,
+        &wn,
+        RecordType::A,
+        DnsClass::IN,
+        Some(1232),
+        &mut pkt,
+    )
+    .expect("encode query");
+    let slice = pkt.get(..n).expect("encoded bounds");
+    // Warm up and verify 0 steady-state heap allocations on `WireName::decode_from_packet`.
+    let (decoded, next_off) = WireName::decode_from_packet(slice, 12).expect("warmup decode");
+    assert_eq!(decoded, wn);
+    assert!(next_off > 12);
+    let (res, calls, reallocs) = measure_allocs(|| {
+        let mut total = 0usize;
+        for _ in 0..64 {
+            let (name, off) =
+                WireName::decode_from_packet(black_box(slice), 12).expect("decode_from_packet");
+            total = total.wrapping_add(off + name.wire_bytes().len());
+        }
+        total
+    });
+    assert!(res > 0);
+    assert_eq!(
+        calls, 0,
+        "WireName::decode_from_packet allocated {calls} times"
+    );
+    assert_eq!(
+        reallocs, 0,
+        "WireName::decode_from_packet reallocated {reallocs} times"
+    );
+}
