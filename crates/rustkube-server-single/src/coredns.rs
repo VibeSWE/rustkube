@@ -1830,12 +1830,20 @@ mod tests {
         use rk_client_api::Identity;
         use rk_informer::ShutdownController;
 
-        let mut cfg = ServerConfig::new("/var/lib/rustkube");
-        cfg.ha = Some(crate::config::HaClusterConfig::default());
-        cfg.disable_agent = true;
-        domain.clone_into(&mut cfg.cluster_domain);
+        fn start_term(
+            scoped: rk_apiserver::LoopbackClient<rk_raft_store::RaftStore>,
+            domain: &str,
+            signal: rk_informer::ShutdownSignal,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> {
+            let mut cfg = ServerConfig::new("/var/lib/rustkube");
+            cfg.ha = Some(crate::config::HaClusterConfig::default());
+            cfg.disable_agent = true;
+            domain.clone_into(&mut cfg.cluster_domain);
+            Box::pin(reconcile_for_term(scoped, cfg, signal))
+        }
+
         let ctl = ShutdownController::new();
-        assert!(Box::pin(reconcile_for_term(scoped.clone(), cfg, ctl.signal())).await);
+        assert!(start_term(scoped.clone(), domain, ctl.signal()).await);
         let got = admin
             .get_typed::<Kube<ConfigMap>>(
                 &RequestContext::new(Identity::apiserver()),
