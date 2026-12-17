@@ -1,0 +1,172 @@
+# Isolated end-to-end disaster recovery rehearsal: 3 RustKube HA voters + K3s rollback.
+#
+# Runs on a disposable GitHub-hosted runner (never a workstation or live cluster):
+#   - `rehearsal-live-k3s` (default when `with_k3s=true`): downloads the SHA-256-verified
+#     pinned K3s binary (`v1.37.2+k3s1`), sets `DISPOSABLE_K3S_VM=1`, and runs the full
+#     rehearsal including actual K3s `--cluster-reset --cluster-reset-restore-path` boot,
+#     API verification, SA token authentication, and retained volume verification
+#     (`counts_for_full_proof: true` on pass).
+#   - `rehearsal-export-precheck` (`with_k3s=false`): runs unprivileged on loopback and
+#     validates export-snapshot + verify-export + offline bbolt inspection without booting
+#     K3s (`k3s_rollback_mode: "export-precheck-only"`, `counts_for_full_proof: false`).
+name: HA DR rehearsal
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "Cargo profile for the rustkube binary"
+        type: choice
+        options: [gate, release]
+        default: gate
+      with_k3s:
+        description: "Run live isolated K3s boot + rollback proof (required for counts_for_full_proof=true)"
+        type: boolean
+        default: true
+      k3s_version:
+        description: "Pinned K3s release tag (SHA-256 verified via venue.py k3s-fetch)"
+        type: string
+        default: "v1.37.2+k3s1"
+  schedule:
+    - cron: "0 11 * * 3"   # Wednesday 11:00 UTC
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ha-dr-rehearsal-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build rustkube (${{ inputs.profile || 'gate' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build rustkube
+        uses: ./.github/actions/build-rustkube
+        with:
+          profile: ${{ inputs.profile || 'gate' }}
+          cache-key: ha-dr-rehearsal
+          s3-bucket: ${{ vars.FORGE_S3_BUCKET }}
+          s3-endpoint: ${{ vars.FORGE_S3_ENDPOINT }}
+          s3-region: ${{ vars.FORGE_S3_REGION || 'auto' }}
+          s3-prefix: ${{ vars.FORGE_S3_PREFIX || 'rustkube' }}
+          s3-path-style: ${{ vars.FORGE_S3_PATH_STYLE || 'true' }}
+          s3-access-key-id: ${{ secrets.FORGE_S3_ACCESS_KEY_ID }}
+          s3-secret-access-key: ${{ secrets.FORGE_S3_SECRET_ACCESS_KEY }}
+
+      - name: Pack binaries (upload-artifact drops symlinks)
+        run: tar -C stage -cJf rk-bin.tar.xz bin
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: rk-ha-dr-bin-${{ github.sha }}
+          path: rk-bin.tar.xz
+          retention-days: 7
+
+  rehearsal:
+    name: ${{ inputs.with_k3s == false && 'export-precheck-only' || 'live-k3s' }}
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Offline unit self-test
+        run: |
+          PYTHONOPTIMIZE=0 tools/ha-dr-rehearsal/run.sh --self-test
+          PYTHONOPTIMIZE=2 tools/ha-dr-rehearsal/run.sh --self-test
+
+      - name: Download binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: rk-ha-dr-bin-${{ github.sha }}
+
+      - name: Unpack binaries
+        run: |
+          mkdir -p "$RUNNER_TEMP/rk"
+          tar -C "$RUNNER_TEMP/rk" -xJf rk-bin.tar.xz
+          cd "$RUNNER_TEMP/rk/bin" && sha256sum -c --quiet SHA256SUMS && ls -l
+
+      - name: Fetch pinned K3s binary (SHA-256 verified)
+        if: ${{ inputs.with_k3s != false }}
+        env:
+          K3S_VERSION: ${{ inputs.k3s_version || 'v1.37.2+k3s1' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/k3s"
+          python3 -B tools/bench-vs-k3s-baseline/venue/venue.py k3s-fetch \
+            --version "$K3S_VERSION" \
+            --dest "$RUNNER_TEMP/k3s/k3s" \
+            --out "$RUNNER_TEMP/k3s/verify.json"
+          chmod 0755 "$RUNNER_TEMP/k3s/k3s"
+
+      - name: Run HA DR rehearsal
+        env:
+          WITH_K3S: ${{ inputs.with_k3s != false && '1' || '0' }}
+        run: |
+          set -uo pipefail
+          B="$RUNNER_TEMP/rk/bin"
+          R="$RUNNER_TEMP/report.json"
+          W="$RUNNER_TEMP/dr-work"
+          mkdir -p "$W" && chmod 0700 "$W"
+          if [[ "$WITH_K3S" == "1" ]]; then
+            sudo -n env DISPOSABLE_K3S_VM=1 \
+              tools/ha-dr-rehearsal/run.sh \
+              --bin-dir "$B" \
+              --k3s-bin "$RUNNER_TEMP/k3s/k3s" \
+              --require-k3s \
+              --work-dir "$W" \
+              --report-out "$R"
+          else
+            tools/ha-dr-rehearsal/run.sh \
+              --bin-dir "$B" \
+              --allow-without-k3s \
+              --work-dir "$W" \
+              --report-out "$R"
+          fi
+          rc=$?
+          sudo -n chown "$(id -u):$(id -g)" "$R" 2>/dev/null || true
+          echo "ha-dr-rehearsal exit $rc"
+          exit $rc
+
+      - name: Summarize report
+        if: always()
+        run: |
+          set -u
+          R="$RUNNER_TEMP/report.json"
+          { echo "### HA DR rehearsal"
+            if [ -s "$R" ]; then
+              python3 -I - "$R" <<'PY'
+          import json, sys
+          r = json.load(open(sys.argv[1]))
+          for k in ("outcome", "all_executed_passed", "counts_for_full_proof", "k3s_rollback_mode", "k3s_boot_executed", "volume_read_mode", "checks_passed", "checks_failed", "checks_total", "pending_steps", "disqualifications", "error"):
+              if k in r and r[k] not in (None, [], {}, ""):
+                  print(f"- {k}: `{json.dumps(r[k])[:500]}`")
+          ev = r.get("evidence") or {}
+          for k in ("k3s_version", "rto_seconds"):
+              if k in ev:
+                  print(f"- {k}: `{ev[k]}`")
+          PY
+            else
+              echo "- no report written (see the job log)"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ha-dr-rehearsal-report-${{ github.sha }}
+          path: ${{ runner.temp }}/report.json
+          if-no-files-found: warn
+          retention-days: 30
