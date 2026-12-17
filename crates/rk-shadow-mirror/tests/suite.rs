@@ -1299,6 +1299,14 @@ async fn proxy_request(
         .unwrap_or_default()
         .to_owned();
     lock(&state.accept_log).push((format!("{method} {pq}"), accept));
+    // This proxy injects discovery faults and resource overrides at the
+    // individual version URLs. Serve legacy roots so those URLs are exercised.
+    if matches!(path.as_str(), "/api" | "/apis") {
+        req.headers_mut().insert(
+            http::header::ACCEPT,
+            http::HeaderValue::from_static("application/json"),
+        );
+    }
 
     if state.tripwire && method != Method::GET {
         state.non_get_violations.fetch_add(1, Ordering::SeqCst);

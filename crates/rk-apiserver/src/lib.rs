@@ -72,6 +72,7 @@ pub mod httpcache;
 pub mod kind;
 pub mod legacy_core;
 pub mod legacy_token_tracking;
+pub mod list_stream;
 pub mod loopback;
 pub mod metrics_api;
 pub mod node_proxy;
@@ -143,7 +144,7 @@ pub use registry::{ResourceDef, ResourceId};
 pub use request_deadline::Received;
 pub use rest::{
     PreAuthToken, PreBodyDecision, RawItem, RawList, RestReply, RestRequest, RestResponse,
-    RestWatch, WatchOut,
+    RestWatch, StreamResponse, WatchOut,
 };
 pub use server::{
     ApiServer, ObservedImpersonation, ObservedRequest, ObservedUpgrade, RequestObserver,

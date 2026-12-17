@@ -5721,19 +5721,18 @@ impl StreamingBackend for NoBackend {
     }
 }
 
-/// One `GET /healthz` as `client`; returns the status and the leaf the
-/// server presented in that handshake.
-async fn healthz_with_peer(
-    pki: &TestPki,
+/// One `GET /healthz` over an existing `connector`; returns the HTTP status,
+/// server leaf certificate presented/cached, and whether TLS resumed.
+async fn healthz_with_connector(
+    connector: &tokio_rustls::TlsConnector,
     addr: SocketAddr,
-    client: &SignedCertificate,
-) -> (StatusCode, Vec<u8>) {
+) -> (StatusCode, Vec<u8>, bool) {
     let tcp = TcpStream::connect(addr).await.unwrap();
-    let tls = pki
-        .tls_connector(Some(client))
+    let tls = connector
         .connect(ServerName::try_from("localhost").unwrap(), tcp)
         .await
         .unwrap();
+    let resumed = tls.get_ref().1.handshake_kind() == Some(rustls::HandshakeKind::Resumed);
     let leaf = tls
         .get_ref()
         .1
@@ -5750,11 +5749,60 @@ async fn healthz_with_peer(
         .uri("/healthz")
         .body(Empty::<Bytes>::new())
         .unwrap();
-    let status = sender.send_request(req).await.unwrap().status();
+    let resp = sender.send_request(req).await.unwrap();
+    let status = resp.status();
+    let _body = resp.into_body().collect().await.unwrap();
+    (status, leaf, resumed)
+}
+
+/// One `GET /healthz` as `client`; returns the status and the leaf the
+/// server presented in that handshake.
+async fn healthz_with_peer(
+    pki: &TestPki,
+    addr: SocketAddr,
+    client: &SignedCertificate,
+) -> (StatusCode, Vec<u8>) {
+    let connector = pki.tls_connector(Some(client));
+    let (status, leaf, _resumed) = healthz_with_connector(&connector, addr).await;
     (status, leaf)
 }
 
-/// New handshakes present the CURRENT pair of a [`ReloadableServingCert`]
+#[tokio::test]
+async fn reloadable_serving_cert_resumes_mtls_without_server_session_storage() {
+    let pki = TestPki::new();
+    let pair = pki.tls_material();
+    let mut cfg = pki.tls_material().into_rustls().unwrap();
+    cfg.cert_resolver = Arc::new(ReloadableServingCert::new(pair.cert_chain, pair.key).unwrap());
+    cfg.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+    let connector = pki.tls_connector(Some(&pki.admin_client));
+    for resumed in [false, true] {
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let name = ServerName::try_from("localhost").unwrap();
+        let (mut server, mut client) = tokio::try_join!(
+            Box::pin(acceptor.accept(a)),
+            Box::pin(connector.connect(name, b)),
+        )
+        .unwrap();
+        let session = server.get_ref().1;
+        assert_eq!(
+            session.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+        assert_eq!(
+            session.handshake_kind() == Some(rustls::HandshakeKind::Resumed),
+            resumed
+        );
+        let leaf = session.peer_certificates().unwrap().first().unwrap();
+        assert_eq!(leaf.as_ref(), pki.admin_client.cert_der.as_slice());
+        // Read through the post-handshake tickets before reconnecting.
+        server.write_u8(1).await.unwrap();
+        server.flush().await.unwrap();
+        assert_eq!(client.read_u8().await.unwrap(), 1);
+    }
+}
+
+/// Full handshakes present the CURRENT pair of a [`ReloadableServingCert`]
 /// (an established connection keeps its own); a pair whose key does not
 /// match its leaf is refused and the working pair is kept; client-CA
 /// verification and authn/authz are unchanged.
@@ -5794,9 +5842,20 @@ async fn reloadable_serving_cert_rotates_for_new_handshakes() {
     .unwrap();
     let addr = handle.local_addr();
 
-    let (status, leaf) = healthz_with_peer(&pki, addr, &pki.admin_client).await;
+    // Reuse one client connector across rotation: steady-state reconnects
+    // resume via stateless tickets, and rotating the serving cert must rotate
+    // the ticket key so the reused connector performs a full handshake and sees
+    // the new leaf instead of resuming the old serving identity.
+    let reused = pki.tls_connector(Some(&pki.admin_client));
+    let (status, leaf, resumed) = healthz_with_connector(&reused, addr).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(leaf, pki.server.cert_der);
+    assert!(!resumed, "first handshake must be full");
+
+    let (status, leaf, resumed) = healthz_with_connector(&reused, addr).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(leaf, pki.server.cert_der);
+    assert!(resumed, "second handshake before rotation must resume");
 
     let (chain, key) = pair(&next);
     serving.replace(chain, key).unwrap();
@@ -5804,12 +5863,24 @@ async fn reloadable_serving_cert_rotates_for_new_handshakes() {
         serving.current_leaf().map(|c| c.to_vec()),
         Some(next.cert_der.clone())
     );
-    let (status, leaf) = healthz_with_peer(&pki, addr, &pki.admin_client).await;
+    let (status, leaf, resumed) = healthz_with_connector(&reused, addr).await;
     assert_eq!(status, StatusCode::OK);
+    assert!(
+        !resumed,
+        "rotation must invalidate prior TLS tickets for reused clients"
+    );
     assert_eq!(
         leaf, next.cert_der,
-        "new handshake must present the rotated leaf"
+        "reused connector must observe the rotated leaf after replacement"
     );
+
+    let (status, leaf, resumed) = healthz_with_connector(&reused, addr).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        resumed,
+        "subsequent handshake must resume under rotated key"
+    );
+    assert_eq!(leaf, next.cert_der);
 
     // Mismatched key (the old pair's key with the new leaf): refused, kept.
     let (chain, _) = pair(&next);
@@ -6482,8 +6553,23 @@ async fn http_compression_and_keep_alive_across_endpoints() {
         100.0 * (1.0 - (gzip_summary.len() as f64) / (raw_summary.len() as f64)),
     );
 
+    for coding in ["gzip", "zstd"] {
+        let (status, headers, wire) = send(
+            &mut sender,
+            Method::GET,
+            "/metrics",
+            Some(&format!("{coding}, identity;q=0")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers.get(CONTENT_ENCODING).unwrap(), coding);
+        assert_eq!(headers.get(VARY).unwrap(), "Accept-Encoding");
+        assert!(!decode(coding, &wire).is_empty());
+    }
+
     // 3. RFC 9110 `q=0` rejections -> 406 Not Acceptable + Vary: Accept-Encoding.
     for path in [
+        "/metrics",
         "/metrics/resource",
         "/stats/summary",
         "/containerLogs/default/tiny/app",

@@ -1533,6 +1533,14 @@ where
     F: Fn(Request<Incoming>) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = Response<Full<Bytes>>> + Send + 'static,
 {
+    start_counted_https_server(handler, Arc::new(AtomicUsize::new(0))).await
+}
+
+async fn start_counted_https_server<F, Fut>(handler: F, connections: Arc<AtomicUsize>) -> SocketAddr
+where
+    F: Fn(Request<Incoming>) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Response<Full<Bytes>>> + Send + 'static,
+{
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let cert = rustls::pki_types::CertificateDer::from(TEST_TLS_CERT_DER.to_vec());
@@ -1552,6 +1560,7 @@ where
     let handler = Arc::new(handler);
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
+            connections.fetch_add(1, Ordering::SeqCst);
             let acceptor = acceptor.clone();
             let h = Arc::clone(&handler);
             tokio::spawn(async move {
@@ -1571,6 +1580,54 @@ where
         }
     });
     addr
+}
+
+#[tokio::test]
+async fn tls_reuses_one_connection_for_bounded_challenge_and_redirect_bodies() {
+    let connections = Arc::new(AtomicUsize::new(0));
+    let (_, _, manifest, _) = make_oci_config_and_manifest("amd64", &[]);
+    let manifest = Bytes::from(manifest);
+    let addr = start_counted_https_server(
+        move |req| {
+            let manifest = manifest.clone();
+            async move {
+                if !req.headers().contains_key(AUTHORIZATION) {
+                    return Response::builder()
+                        .status(StatusCode::UNAUTHORIZED)
+                        .header(WWW_AUTHENTICATE, r#"Basic realm="registry""#)
+                        .body(Full::new(Bytes::from_static(b"credentials required")))
+                        .unwrap();
+                }
+                if req.uri().path() == "/manifest" {
+                    return Response::builder()
+                        .header(CONTENT_TYPE, MEDIA_TYPE_OCI_MANIFEST_V1)
+                        .body(Full::new(manifest))
+                        .unwrap();
+                }
+                let len = 16 * 1024 + usize::from(req.uri().path().ends_with("/large"));
+                Response::builder()
+                    .status(StatusCode::TEMPORARY_REDIRECT)
+                    .header(LOCATION, "/manifest")
+                    .body(Full::new(Bytes::from(vec![0; len])))
+                    .unwrap()
+            }
+        },
+        Arc::clone(&connections),
+    )
+    .await;
+    let mut cfg = RegistryConfig::default();
+    cfg.extra_root_certs_der.push(TEST_TLS_CA_DER.to_vec());
+    let client = RegistryClient::new(cfg).unwrap();
+    for (tag, expected) in [("small", 1), ("large", 2)] {
+        let pod = client.with_pod_auth(pod_secret(&addr.to_string(), tag, "pw"));
+        let image = ImageReference::parse(&format!("{addr}/org/app:{tag}")).unwrap();
+        let fetched = pod.fetch_manifest(&image, None).await.unwrap();
+        assert_eq!(
+            fetched.auth,
+            PullAuthOutcome::PodSecret(RegistryCredentials::basic(tag, "pw").cache_fingerprint())
+        );
+        assert_eq!(connections.load(Ordering::SeqCst), expected);
+    }
 }
 
 /// The initial registry and the forbidden final path share the exact opted-in
@@ -2596,6 +2653,322 @@ fn pod_secret(scope: &str, user: &str, pass: &str) -> AuthStore {
     .unwrap()
 }
 
+fn bearer_challenge(req: &Request<Incoming>, scope: &str) -> Response<Full<Bytes>> {
+    let host = req.headers().get("host").unwrap().to_str().unwrap();
+    Response::builder()
+        .status(StatusCode::UNAUTHORIZED)
+        .header(
+            WWW_AUTHENTICATE,
+            format!(r#"Bearer realm="http://{host}/token",service="test",scope="{scope}""#),
+        )
+        .body(Full::new(Bytes::from_static(b"challenge")))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn preemptive_bearer_is_pod_scoped_and_refreshes_on_rejection() {
+    let tokens = Arc::new(AtomicUsize::new(0));
+    let challenges = Arc::new(AtomicUsize::new(0));
+    let stale = Arc::new(AtomicBool::new(false));
+    let hits = Arc::clone(&tokens);
+    let denied = Arc::clone(&challenges);
+    let rotated = Arc::clone(&stale);
+    let addr = start_http_server(move |req| {
+        let hits = Arc::clone(&hits);
+        let denied = Arc::clone(&denied);
+        let rotated = Arc::clone(&rotated);
+        async move {
+            let auth = req
+                .headers()
+                .get(AUTHORIZATION)
+                .and_then(|v| v.to_str().ok());
+            let generation = if rotated.load(Ordering::SeqCst) {
+                "new"
+            } else {
+                "old"
+            };
+            if req.uri().path() == "/token" {
+                hits.fetch_add(1, Ordering::SeqCst);
+                if auth != Some(basic_header("alice", "pw").as_str()) {
+                    return Response::builder()
+                        .status(StatusCode::UNAUTHORIZED)
+                        .body(Full::new(Bytes::new()))
+                        .unwrap();
+                }
+                return Response::new(Full::new(Bytes::from(format!(
+                    r#"{{"token":"{generation}","expires_in":300}}"#
+                ))));
+            }
+            if auth == Some(format!("Bearer {generation}").as_str()) {
+                return Response::new(Full::new(Bytes::new()));
+            }
+            denied.fetch_add(1, Ordering::SeqCst);
+            bearer_challenge(&req, "repository:org/app:pull")
+        }
+    })
+    .await;
+    let registry = addr.to_string();
+    let base =
+        RegistryClient::new(RegistryConfig::default().with_insecure_registry(&registry)).unwrap();
+    let image = ImageReference::parse(&format!("{addr}/org/app:v1")).unwrap();
+    let digest = Digest::sha256(b"layer");
+    let expected =
+        PullAuthOutcome::PodSecret(RegistryCredentials::basic("alice", "pw").cache_fingerprint());
+    for _ in 0..2 {
+        let pod = base.with_pod_auth(pod_secret(&registry, "alice", "pw"));
+        assert_eq!(
+            pod.verify_blob_access(&image, digest).await.unwrap(),
+            expected
+        );
+    }
+    assert_eq!(
+        challenges.load(Ordering::SeqCst),
+        1,
+        "second pull must skip 401"
+    );
+    assert_eq!(tokens.load(Ordering::SeqCst), 1);
+    stale.store(true, Ordering::SeqCst);
+    let alice = base.with_pod_auth(pod_secret(&registry, "alice", "pw"));
+    for _ in 0..2 {
+        assert_eq!(
+            alice.verify_blob_access(&image, digest).await.unwrap(),
+            expected
+        );
+    }
+    assert_eq!(challenges.load(Ordering::SeqCst), 2);
+    assert_eq!(tokens.load(Ordering::SeqCst), 2);
+    let bob = alice.with_pod_auth(pod_secret(&registry, "bob", "wrong"));
+    assert!(bob.verify_blob_access(&image, digest).await.is_err());
+    assert!(base.verify_blob_access(&image, digest).await.is_err());
+    assert_eq!(
+        alice.verify_blob_access(&image, digest).await.unwrap(),
+        expected
+    );
+    assert_eq!(challenges.load(Ordering::SeqCst), 4);
+    assert_eq!(tokens.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn forbidden_preemptive_bearer_is_evicted_without_retry() {
+    check_preemptive_bearer_rejection(StatusCode::FORBIDDEN).await;
+}
+
+#[tokio::test]
+async fn challenge_less_preemptive_401_rediscovers_bearer_once() {
+    check_preemptive_bearer_rejection(StatusCode::UNAUTHORIZED).await;
+}
+
+async fn check_preemptive_bearer_rejection(rejection: StatusCode) {
+    const MANIFEST: &str = "/v2/org/app/manifests/v1";
+    let (_, _, manifest, _) = make_oci_config_and_manifest("amd64", &[]);
+    let manifest = Bytes::from(manifest);
+    let requests = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&requests);
+    let addr = start_http_server(move |req| {
+        let step = seen.fetch_add(1, Ordering::SeqCst);
+        let manifest = manifest.clone();
+        async move {
+            let auth = req
+                .headers()
+                .get(AUTHORIZATION)
+                .map(|v| v.to_str().unwrap());
+            match (step, req.uri().path(), auth) {
+                (0 | 4, MANIFEST, None) => bearer_challenge(&req, "repository:org/app:pull"),
+                (1 | 5, "/token", None) => {
+                    let token = if step == 1 { "old" } else { "new" };
+                    Response::new(Full::new(Bytes::from(format!(
+                        r#"{{"token":"{token}","expires_in":300}}"#
+                    ))))
+                }
+                (3, MANIFEST, Some("Bearer old")) => Response::builder()
+                    .status(rejection)
+                    .body(Full::new(Bytes::from_static(b"rejected")))
+                    .unwrap(),
+                (2, MANIFEST, Some("Bearer old")) | (6 | 7, MANIFEST, Some("Bearer new")) => {
+                    Response::builder()
+                        .header(CONTENT_TYPE, MEDIA_TYPE_OCI_MANIFEST_V1)
+                        .body(Full::new(manifest))
+                        .unwrap()
+                }
+                unexpected => Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .body(Full::new(Bytes::from(format!(
+                        "unexpected request: {unexpected:?}"
+                    ))))
+                    .unwrap(),
+            }
+        }
+    })
+    .await;
+    let client =
+        RegistryClient::new(RegistryConfig::default().with_insecure_registry(addr.to_string()))
+            .unwrap();
+    let image = ImageReference::parse(&format!("{addr}/org/app:v1")).unwrap();
+    client.fetch_manifest(&image, None).await.unwrap();
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
+
+    // A 403 must reach the caller. Only a 401 may rediscover in the same call.
+    if rejection == StatusCode::FORBIDDEN {
+        let err = client.fetch_manifest(&image, None).await.unwrap_err();
+        assert!(matches!(
+            err.kind(),
+            ErrorKind::RegistryStatus { status: 403, .. }
+        ));
+        assert_eq!(requests.load(Ordering::SeqCst), 4);
+    }
+    client.fetch_manifest(&image, None).await.unwrap();
+    assert_eq!(requests.load(Ordering::SeqCst), 7);
+    // The refreshed token must have replaced the stale hint.
+    client.fetch_manifest(&image, None).await.unwrap();
+    assert_eq!(requests.load(Ordering::SeqCst), 8);
+}
+
+#[tokio::test]
+async fn preemptive_manifest_token_obeys_blob_scope_and_cross_origin_401() {
+    let leaked = Arc::new(AtomicBool::new(false));
+    let observed = Arc::clone(&leaked);
+    let cdn = start_http_server(move |req| {
+        let observed = Arc::clone(&observed);
+        async move {
+            if req.headers().contains_key(AUTHORIZATION) {
+                observed.store(true, Ordering::SeqCst);
+            }
+            Response::builder()
+                .status(StatusCode::UNAUTHORIZED)
+                .header(WWW_AUTHENTICATE, r#"Basic realm="cdn""#)
+                .body(Full::new(Bytes::new()))
+                .unwrap()
+        }
+    })
+    .await;
+    let (_, _, manifest, _) = make_oci_config_and_manifest("amd64", &[]);
+    let manifest = Bytes::from(manifest);
+    let blob_tokens = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::clone(&blob_tokens);
+    let redirect = Arc::new(AtomicBool::new(false));
+    let redirect_now = Arc::clone(&redirect);
+    let addr = start_http_server(move |req| {
+        let manifest = manifest.clone();
+        let hits = Arc::clone(&hits);
+        let redirect_now = Arc::clone(&redirect_now);
+        async move {
+            let auth = req
+                .headers()
+                .get(AUTHORIZATION)
+                .and_then(|h| h.to_str().ok());
+            if req.uri().path() == "/token" {
+                assert_eq!(auth, Some(basic_header("node", "pw").as_str()));
+                if req.uri().query().unwrap().contains("scope=blob") {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    return Response::new(Full::new(Bytes::from_static(br#"{"token":"blob"}"#)));
+                }
+                return Response::new(Full::new(Bytes::from_static(br#"{"token":"manifest"}"#)));
+            }
+            if req.uri().path().contains("/manifests/") {
+                if auth != Some("Bearer manifest") {
+                    return bearer_challenge(&req, "manifest");
+                }
+                return Response::builder()
+                    .header(CONTENT_TYPE, MEDIA_TYPE_OCI_MANIFEST_V1)
+                    .body(Full::new(manifest))
+                    .unwrap();
+            }
+            if auth != Some("Bearer blob") {
+                assert_eq!(auth, Some("Bearer manifest"));
+                return bearer_challenge(&req, "blob");
+            }
+            if redirect_now.load(Ordering::SeqCst) {
+                return Response::builder()
+                    .status(StatusCode::TEMPORARY_REDIRECT)
+                    .header(LOCATION, format!("http://{cdn}/private"))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap();
+            }
+            Response::new(Full::new(Bytes::new()))
+        }
+    })
+    .await;
+    let cfg = RegistryConfig::default()
+        .with_insecure_registry(addr.to_string())
+        .with_insecure_registry(cdn.to_string())
+        .with_auth_store(pod_secret(&addr.to_string(), "node", "pw"));
+    let client = RegistryClient::new(cfg).unwrap();
+    let image = ImageReference::parse(&format!("{addr}/org/app:v1")).unwrap();
+    let digest = Digest::sha256(b"layer");
+    let fp = RegistryCredentials::basic("node", "pw").cache_fingerprint();
+    assert_eq!(
+        client.fetch_manifest(&image, None).await.unwrap().auth,
+        PullAuthOutcome::NodeAuth(fp)
+    );
+    let pod = client.with_pod_auth(pod_secret(&addr.to_string(), "node", "pw"));
+    assert_eq!(
+        pod.verify_blob_access(&image, digest).await.unwrap(),
+        PullAuthOutcome::PodSecret(fp)
+    );
+    assert_eq!(blob_tokens.load(Ordering::SeqCst), 1);
+    redirect.store(true, Ordering::SeqCst);
+    let err = pod.verify_blob_access(&image, digest).await.unwrap_err();
+    assert!(err.to_string().contains("cross-origin"), "{err}");
+    assert!(!leaked.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn concurrent_anonymous_bearer_challenges_share_one_token_exchange() {
+    const WORKERS: usize = 8;
+    let tokens = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::clone(&tokens);
+    let barrier = Arc::new(tokio::sync::Barrier::new(WORKERS));
+    let addr = start_http_server(move |req| {
+        let hits = Arc::clone(&hits);
+        let barrier = Arc::clone(&barrier);
+        async move {
+            if req.uri().path() == "/token" {
+                hits.fetch_add(1, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                return Response::new(Full::new(Bytes::from_static(br#"{"token":"public"}"#)));
+            }
+            if req
+                .headers()
+                .get(AUTHORIZATION)
+                .is_some_and(|v| v == "Bearer public")
+            {
+                return Response::new(Full::new(Bytes::new()));
+            }
+            barrier.wait().await;
+            bearer_challenge(&req, "repository:org/app:pull")
+        }
+    })
+    .await;
+    let base =
+        RegistryClient::new(RegistryConfig::default().with_insecure_registry(addr.to_string()))
+            .unwrap();
+    let image = ImageReference::parse(&format!("{addr}/org/app:v1")).unwrap();
+    let mut workers = JoinSet::new();
+    for i in 0..WORKERS {
+        let client = base.with_pod_auth(AuthStore::new());
+        let image = image.clone();
+        workers.spawn(async move {
+            client
+                .verify_blob_access(&image, Digest::sha256(&i.to_le_bytes()))
+                .await
+        });
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(result) = workers.join_next().await {
+            assert_eq!(result.unwrap().unwrap(), PullAuthOutcome::Anonymous);
+        }
+        assert_eq!(
+            base.verify_blob_access(&image, Digest::sha256(b"warm"))
+                .await
+                .unwrap(),
+            PullAuthOutcome::Anonymous
+        );
+    })
+    .await
+    .unwrap();
+    assert_eq!(tokens.load(Ordering::SeqCst), 1);
+}
+
 async fn pull_outcome(addr: SocketAddr, cfg: RegistryConfig, label: &str) -> PullAuthOutcome {
     let tmp_root = make_temp_dir(label);
     let puller = ImagePuller::new(
@@ -2993,6 +3366,41 @@ async fn warm_cache_of_a_public_image_is_verified_and_stays_anonymous() {
 // R5 P1-2: cached blobs are verified for the REQUESTING client even when the
 // manifest was fetched with a credential
 // ============================================================================
+
+#[tokio::test]
+async fn shared_puller_rechecks_private_cached_blobs_for_each_pod() {
+    let (addr, anonymous, _) =
+        start_blob_auth_registry("org/app:v1", vec![basic_header("reader", "pw")]).await;
+    let root = make_temp_dir("pod-shared-blobs");
+    let cfg = RegistryConfig::default().with_insecure_registry(addr.to_string());
+    let base = ImagePuller::new(
+        RegistryClient::new(cfg).unwrap(),
+        ImageStore::open(&root).unwrap(),
+    );
+    let reader = base.with_pod_auth(pod_secret(&addr.to_string(), "reader", "pw"));
+    let wrong = base.with_pod_auth(pod_secret(&addr.to_string(), "reader", "wrong"));
+    let image = format!("{addr}/org/app:v1");
+    let platform = Platform::linux_amd64();
+    let (_, auth) = reader
+        .pull_for_platform_with_auth_outcome(&image, &platform)
+        .await
+        .unwrap();
+    assert_eq!(
+        auth,
+        PullAuthOutcome::PodSecret(RegistryCredentials::basic("reader", "pw").cache_fingerprint())
+    );
+    for puller in [&wrong, &base] {
+        let before = anonymous.load(Ordering::SeqCst);
+        assert!(
+            puller
+                .pull_for_platform_with_auth_outcome(&image, &platform)
+                .await
+                .is_err()
+        );
+        assert!(anonymous.load(Ordering::SeqCst) > before);
+    }
+    drop(std::fs::remove_dir_all(&root));
+}
 
 #[tokio::test]
 async fn layer_warmed_by_pod_secret_is_reverified_for_a_credentialed_node_pull() {

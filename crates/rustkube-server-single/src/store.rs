@@ -1217,7 +1217,12 @@ impl KvStore for HaStoreHandle {
         key: &[u8],
         at: Option<Revision>,
     ) -> impl Future<Output = Result<(Option<KvEntry>, Revision), StoreError>> + Send {
-        self.0.get(key, at)
+        let consistency = if crate::read_barrier::active_for_data_key(&self.0, key) {
+            rk_raft_store::ha::ReadConsistency::Serializable
+        } else {
+            self.0.read_consistency()
+        };
+        self.0.get_with(key, at, consistency)
     }
 
     fn list_page(
@@ -1227,7 +1232,13 @@ impl KvStore for HaStoreHandle {
         limit: usize,
         at: Option<Revision>,
     ) -> impl Future<Output = Result<ListPage, StoreError>> + Send {
-        self.0.list_page(prefix, start_after, limit, at)
+        let consistency = if crate::read_barrier::active_for_data_key(&self.0, prefix) {
+            rk_raft_store::ha::ReadConsistency::Serializable
+        } else {
+            self.0.read_consistency()
+        };
+        self.0
+            .list_page_with(prefix, start_after, limit, at, consistency)
     }
 
     fn list_page_opts(
@@ -1235,7 +1246,12 @@ impl KvStore for HaStoreHandle {
         prefix: &[u8],
         opts: ListPageOpts<'_>,
     ) -> impl Future<Output = Result<ListPage, StoreError>> + Send {
-        self.0.list_page_opts(prefix, opts)
+        let consistency = if crate::read_barrier::active_for_data_key(&self.0, prefix) {
+            rk_raft_store::ha::ReadConsistency::Serializable
+        } else {
+            self.0.read_consistency()
+        };
+        self.0.list_page_opts_with(prefix, opts, consistency)
     }
 
     fn txn(&self, req: TxnRequest) -> impl Future<Output = Result<TxnOutcome, StoreError>> + Send {

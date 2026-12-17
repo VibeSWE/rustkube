@@ -1069,7 +1069,6 @@ pub const PULL_RECORDS_FILE: &str = "kubelet-pull-records";
 /// [`ImageAccess::Unknown`] and never served from the cache without a pull.
 pub struct OciImageService {
     puller: ImagePuller,
-    base_config: RegistryConfig,
     store_root: PathBuf,
     pulled: Mutex<HashMap<String, ImageRef>>,
     journal: Arc<PullJournal>,
@@ -1376,11 +1375,9 @@ impl OciImageService {
         }
         let store_root = store_root.into();
         let store = ImageStore::open(store_root.clone()).map_err(|e| oci_err("open store", &e))?;
-        let client =
-            RegistryClient::new(config.clone()).map_err(|e| oci_err("registry client", &e))?;
+        let client = RegistryClient::new(config).map_err(|e| oci_err("registry client", &e))?;
         Ok(Self {
             puller: ImagePuller::new(client, store),
-            base_config: config,
             journal: Arc::new(PullJournal::load(store_root.clone())),
             store_root,
             pulled: Mutex::new(HashMap::new()),
@@ -1680,11 +1677,8 @@ impl ImageService for OciImageService {
                     .map_err(|e| oci_err("imagePullSecrets", &e))?;
                 auth.merge(one);
             }
-            let cfg = self.base_config.clone().with_pod_auth(auth);
-            let client = RegistryClient::new(cfg).map_err(|e| oci_err("registry client", &e))?;
-            let store =
-                ImageStore::open(self.store_root.clone()).map_err(|e| oci_err("open store", &e))?;
-            Box::pin(ImagePuller::new(client, store).pull_with_auth_outcome(image))
+            let puller = self.puller.with_pod_auth(auth);
+            Box::pin(puller.pull_with_auth_outcome(image))
                 .await
                 .map_err(|e| oci_err("pull", &e))?
         };
@@ -1707,11 +1701,11 @@ impl ImageService for OciImageService {
     }
 
     fn credential_ids(&self, image: &str, pull_secrets: &[Vec<u8>]) -> Vec<String> {
-        oci_credential_ids(&self.base_config.auth, image, pull_secrets)
+        oci_credential_ids(&self.puller.client().config().auth, image, pull_secrets)
     }
 
     fn registry_auth(&self, image: &str, pull_secrets: &[Vec<u8>]) -> Option<RegistryAuth> {
-        oci_registry_auth(&self.base_config.auth, image, pull_secrets)
+        oci_registry_auth(&self.puller.client().config().auth, image, pull_secrets)
     }
 
     async fn reclaim_unused(&self, in_use: &std::collections::HashSet<String>) -> Result<usize> {
@@ -2682,7 +2676,6 @@ exit 0
             RegistryConfig::default().with_auth_store(node),
         )
         .expect("node-only config");
-        assert!(svc.base_config.pod_auth.is_empty());
         assert!(svc.puller.client().config().pod_auth.is_empty());
         assert!(!svc.puller.client().config().auth.is_empty());
         // A pull without Secrets presents only the node credential.

@@ -332,6 +332,7 @@ async fn probe_addr(
         .await
         .map_err(|_elapsed| ProbeError::Unreachable("connect timeout".to_owned()))?
         .map_err(|e| ProbeError::Unreachable(format!("connect: {e}")))?;
+    drop(tcp.set_nodelay(true));
     let mut tls_stream = tokio::time::timeout(PROBE_TIMEOUT, tls.connect(name.clone(), tcp))
         .await
         .map_err(|_elapsed| ProbeError::Unreachable("tls handshake timeout".to_owned()))?
@@ -560,6 +561,7 @@ async fn run_acceptor(listener: TcpListener, shared: Arc<Shared>) {
                     drop(inbound);
                     continue;
                 };
+                drop(inbound.set_nodelay(true));
                 let shared = Arc::clone(&shared);
                 // PERF-ALLOW(spawn-in-loop): TCP accept loop bounded by MAX_RELAY_CONNS Semaphore.
                 tokio::spawn(async move {

@@ -79,6 +79,10 @@ pub(crate) fn encode_with_apf(
 }
 
 /// Builds the HTTP `/metrics` response payload for an authorized request.
+///
+/// On `delete`, resets the metrics registry and returns `"metrics reset\n"`.
+/// Any other authorized method serves the Prometheus/OpenMetrics scrape
+/// (non-canonical `head` spellings skip encoding altogether).
 pub(crate) fn metrics_rest_response(
     snapshot: impl FnOnce() -> Arc<Snapshot>,
     apf: Option<&rk_apf::ApfController>,
@@ -117,6 +121,105 @@ pub(crate) fn metrics_rest_response(
         content_type,
         body,
         ..RestResponse::default()
+    }
+}
+
+/// Asynchronous `/metrics` builder that offloads Prometheus/OpenMetrics
+/// exposition and `Accept-Encoding` (`zstd` / `gzip`) compression onto Tokio's
+/// blocking pool so large scrapes never stall the async runtime worker.
+pub(crate) async fn metrics_rest_response_async(
+    snapshot: impl FnOnce() -> Arc<Snapshot>,
+    apf: Option<Arc<rk_apf::ApfController>>,
+    storage_controller: Option<rk_metrics::StorageSnapshot>,
+    raw_method: &str,
+    verb: &str,
+    accept: &str,
+    accept_encoding: &str,
+) -> RestResponse {
+    if verb == "delete"
+        && rk_apiserver::httpcache::negotiate_encoding(
+            accept_encoding,
+            b"metrics reset\n".len(),
+            true,
+        )
+        .is_none()
+    {
+        return not_acceptable_metrics(accept);
+    }
+    if verb == "delete" || (verb == "head" && raw_method != "HEAD") {
+        let mut resp = metrics_rest_response(
+            snapshot,
+            apf.as_deref(),
+            storage_controller.as_ref(),
+            raw_method,
+            verb,
+            accept,
+        );
+        apply_metrics_encoding(&mut resp, accept_encoding, accept);
+        return resp;
+    }
+    let snap = snapshot();
+    let raw_method = raw_method.to_owned();
+    let verb = verb.to_owned();
+    let accept_owned = accept.to_owned();
+    let ae_owned = accept_encoding.to_owned();
+    match tokio::task::spawn_blocking(move || {
+        let mut resp = metrics_rest_response(
+            || snap,
+            apf.as_deref(),
+            storage_controller.as_ref(),
+            &raw_method,
+            &verb,
+            &accept_owned,
+        );
+        apply_metrics_encoding(&mut resp, &ae_owned, &accept_owned);
+        resp
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(e) => rk_apiserver::rest::error_response(
+            accept,
+            &rk_apiserver::ApiError::internal(format!("metrics scrape task failed: {e}")),
+        ),
+    }
+}
+
+fn not_acceptable_metrics(accept: &str) -> RestResponse {
+    let mut err = rk_apiserver::rest::error_response(
+        accept,
+        &rk_apiserver::ApiError::from_status(rk_api_meta::Status::failure(
+            406,
+            "NotAcceptable",
+            "none of the requested content-codings are supported",
+        )),
+    );
+    err.headers.push(("Vary", "Accept-Encoding".to_owned()));
+    err
+}
+
+fn apply_metrics_encoding(resp: &mut RestResponse, accept_encoding: &str, accept: &str) {
+    use rk_apiserver::httpcache::{self, ContentEncoding};
+    let Some(enc) = httpcache::negotiate_encoding(accept_encoding, resp.body.len(), true) else {
+        *resp = not_acceptable_metrics(accept);
+        return;
+    };
+    match enc {
+        ContentEncoding::Zstd => {
+            resp.body = httpcache::zstd_compress(&resp.body);
+            resp.headers.push(("Content-Encoding", "zstd".to_owned()));
+            resp.headers.push(("Vary", "Accept-Encoding".to_owned()));
+        }
+        ContentEncoding::Gzip => {
+            resp.body = httpcache::gzip_fast(&resp.body);
+            resp.headers.push(("Content-Encoding", "gzip".to_owned()));
+            resp.headers.push(("Vary", "Accept-Encoding".to_owned()));
+        }
+        ContentEncoding::Identity => {
+            if resp.body.len() >= httpcache::GZIP_MIN_BYTES {
+                resp.headers.push(("Vary", "Accept-Encoding".to_owned()));
+            }
+        }
     }
 }
 
@@ -428,5 +531,100 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn metrics_async_negotiates_encoding() {
+        let snap = rk_mvcc_cacher::MvccCacher::new().snapshot();
+        let plain = metrics_rest_response_async(
+            || Arc::clone(&snap),
+            None,
+            None,
+            "GET",
+            "get",
+            "text/plain",
+            "identity",
+        )
+        .await;
+        assert_eq!(plain.code, 200);
+        assert!(
+            !plain
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("Content-Encoding"))
+        );
+
+        let gz = metrics_rest_response_async(
+            || Arc::clone(&snap),
+            None,
+            None,
+            "GET",
+            "get",
+            "text/plain",
+            "gzip, identity;q=0",
+        )
+        .await;
+        assert_eq!(gz.code, 200);
+        assert!(
+            gz.headers
+                .iter()
+                .any(|(k, v)| *k == "Content-Encoding" && v == "gzip")
+        );
+        assert!(
+            gz.headers
+                .iter()
+                .any(|(k, v)| *k == "Vary" && v == "Accept-Encoding")
+        );
+        let stable_lines = |raw: &[u8]| -> Vec<String> {
+            String::from_utf8(raw.to_vec())
+                .unwrap()
+                .lines()
+                .filter(|l| {
+                    !l.starts_with("process_cpu_seconds_total ")
+                        && !l.starts_with("process_resident_memory_bytes ")
+                })
+                .map(str::to_owned)
+                .collect()
+        };
+        assert_eq!(
+            stable_lines(&rk_apiserver::httpcache::gunzip(&gz.body, 4 * 1024 * 1024)),
+            stable_lines(&plain.body)
+        );
+
+        let rejected = metrics_rest_response_async(
+            || Arc::clone(&snap),
+            None,
+            None,
+            "GET",
+            "get",
+            "text/plain",
+            "identity;q=0",
+        )
+        .await;
+        assert_eq!(rejected.code, 406);
+        assert!(
+            rejected
+                .headers
+                .iter()
+                .any(|(k, v)| *k == "Vary" && v == "Accept-Encoding")
+        );
+
+        let before = WATCH[0].initial.get();
+        WATCH[0].initial.inc_by(5);
+        let del_rejected = metrics_rest_response_async(
+            || Arc::clone(&snap),
+            None,
+            None,
+            "DELETE",
+            "delete",
+            "text/plain",
+            "identity;q=0",
+        )
+        .await;
+        assert_eq!(del_rejected.code, 406);
+        assert!(
+            WATCH[0].initial.get() >= before + 5,
+            "406 DELETE /metrics must not reset counters"
+        );
     }
 }

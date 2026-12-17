@@ -284,6 +284,10 @@ struct Counters {
 struct QueuedFrame {
     body: Vec<u8>,
     fwd: bool,
+    /// `true` for `MsgBody::Append` carrying at least one WAL-v3-sized entry
+    /// (`> LEGACY_WAL_ENTRY_BYTES`), which must never be sent to a peer whose
+    /// negotiated ALPN lacks WAL v3 support.
+    needs_wal_v3: bool,
     /// `true` for already zstd-compressed payloads (`MsgBody::Snapshot`) that bypass
     /// streaming re-compression via RFC 8878 `Raw_Block` frames.
     precompressed: bool,
@@ -293,8 +297,9 @@ struct QueuedFrame {
 struct PeerQueue {
     /// Address and its generation (bumped on every change).
     addr: Mutex<(SocketAddr, u64)>,
-    /// Encoded frames queued for the peer sender thread.
-    frames: Mutex<VecDeque<QueuedFrame>>,
+    /// Outbound Raft messages queued for the peer sender thread (encoded off
+    /// `rk-raft-ha-loop` on the per-peer sender thread).
+    frames: Mutex<VecDeque<Message>>,
     ready: Condvar,
     removed: AtomicBool,
     /// Generation of `addr` (read lock-free by the sender between batches).
@@ -600,28 +605,24 @@ impl RaftTransport for TlsTransport {
         self.inner.wal_v3_gen.load(Ordering::Acquire)
     }
 
-    fn send(&self, msg: Message) {
+    fn send(&self, mut msg: Message) {
         let c = &self.inner.counters;
         let Some(q) = lock(&self.inner.peers).get(&msg.to).cloned() else {
             c.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        let fwd = is_forwarding(&msg.body);
-        let precompressed = matches!(msg.body, MsgBody::Snapshot(_));
-        let Ok(body) = msg.encode() else {
-            c.dropped.fetch_add(1, Ordering::Relaxed);
-            return;
-        };
+        // Detach snapshot chunk slices from their backing `SnapshotBlob` (up to
+        // 1 GiB) before queueing so a stalled peer cannot pin obsolete snapshot
+        // generations in memory.
+        if let MsgBody::Snapshot(ref mut chunk) = msg.body {
+            chunk.data = bytes::Bytes::copy_from_slice(&chunk.data);
+        }
         let mut frames = lock(&q.frames);
         if frames.len() >= self.inner.cfg.queue_capacity.max(1) {
             frames.pop_front();
             c.dropped.fetch_add(1, Ordering::Relaxed);
         }
-        frames.push_back(QueuedFrame {
-            body,
-            fwd,
-            precompressed,
-        });
+        frames.push_back(msg);
         drop(frames);
         q.ready.notify_one();
     }
@@ -634,10 +635,16 @@ type ClientStream = StreamOwned<ClientConnection, TcpStream>;
 struct Dialed {
     stream: ClientStream,
     fwd: bool,
+    wal_v3: bool,
     zstd: Option<zstd::stream::raw::Encoder<'static>>,
     /// `true` once at least one batch has been pushed into `zstd`, so clean shutdown
     /// emits the 3-byte `Last_Block` trailer before TLS `close_notify`.
     zstd_started: bool,
+    /// When this TLS session finished handshaking.
+    connected_at: Instant,
+    /// `true` once we have run a non-blocking read to pull post-handshake TLS 1.3
+    /// `NewSessionTicket` messages into `rustls`'s client resumption cache.
+    tickets_drained: bool,
 }
 
 fn new_zstd_encoder(
@@ -795,8 +802,11 @@ fn connect(inner: &Inner, to: NodeId, addr: SocketAddr) -> io::Result<(Dialed, N
         Dialed {
             stream: s,
             fwd: cap.fwd,
+            wal_v3: cap.wal_v3,
             zstd,
             zstd_started: false,
+            connected_at: Instant::now(),
+            tickets_drained: false,
         },
         cap,
     ))
@@ -806,6 +816,9 @@ fn connect(inner: &Inner, to: NodeId, addr: SocketAddr) -> io::Result<(Dialed, N
 /// next batch is written ([`peer_closed`]). Busy replication streams skip the probe; idle
 /// ones (follower to follower: only election traffic) always pay it.
 const STALE_PROBE_IDLE: Duration = Duration::from_millis(100);
+/// Wait briefly after handshake before draining post-handshake TLS 1.3
+/// `NewSessionTicket` messages once on a busy write-only outbound link.
+const TICKET_DRAIN_DELAY: Duration = Duration::from_millis(5);
 
 /// `true` when the peer closed or reset a dialed connection (F-053).
 ///
@@ -871,14 +884,25 @@ fn clear_peer_caps(inner: &Inner, q: &PeerQueue) {
     }
 }
 
+/// Returns `true` if `f` cannot be sent on a peer connection with `(fwd_ok, wal_v3_ok)`.
+#[inline]
+const fn frame_withheld(f: &QueuedFrame, fwd_ok: bool, wal_v3_ok: bool) -> bool {
+    (f.fwd && !fwd_ok) || (f.needs_wal_v3 && !wal_v3_ok)
+}
+
 /// Frames every sendable message in `batch` into `out` (`u32 len | Message`), returning
-/// `(written_frames, withheld_forwarding_frames)`.
-fn frame_batch(batch: &[QueuedFrame], fwd_ok: bool, out: &mut Vec<u8>) -> (u64, u64) {
+/// `(written_frames, withheld_frames)`.
+fn frame_batch(
+    batch: &[QueuedFrame],
+    fwd_ok: bool,
+    wal_v3_ok: bool,
+    out: &mut Vec<u8>,
+) -> (u64, u64) {
     out.clear();
     let mut written = 0u64;
     let mut withheld = 0u64;
     for f in batch {
-        if f.fwd && !fwd_ok {
+        if frame_withheld(f, fwd_ok, wal_v3_ok) {
             withheld += 1;
             continue;
         }
@@ -904,8 +928,13 @@ fn write_queued_batch(
     wire: &mut Vec<u8>,
 ) -> io::Result<(u64, u64, u64, u64)> {
     let fwd_ok = d.fwd;
-    if d.zstd.is_none() || !batch.iter().any(|f| f.precompressed && (!f.fwd || fwd_ok)) {
-        let (written, withheld) = frame_batch(batch, fwd_ok, out);
+    let wal_v3_ok = d.wal_v3;
+    if d.zstd.is_none()
+        || !batch
+            .iter()
+            .any(|f| f.precompressed && !frame_withheld(f, fwd_ok, wal_v3_ok))
+    {
+        let (written, withheld) = frame_batch(batch, fwd_ok, wal_v3_ok, out);
         if written == 0 {
             return Ok((0, withheld, 0, 0));
         }
@@ -923,7 +952,7 @@ fn write_queued_batch(
         let Some(first) = batch.get(idx) else {
             break;
         };
-        if first.fwd && !fwd_ok {
+        if frame_withheld(first, fwd_ok, wal_v3_ok) {
             withheld += 1;
             idx += 1;
             continue;
@@ -931,7 +960,7 @@ fn write_queued_batch(
         let precomp = first.precompressed;
         out.clear();
         while let Some(f) = batch.get(idx) {
-            if f.fwd && !fwd_ok {
+            if frame_withheld(f, fwd_ok, wal_v3_ok) {
                 withheld += 1;
                 idx += 1;
                 continue;
@@ -990,6 +1019,80 @@ fn write_batch(d: &mut Dialed, out: &[u8], wire: &mut Vec<u8>) -> io::Result<(u6
     }
 }
 
+fn dial_peer(
+    inner: &Inner,
+    to: NodeId,
+    q: &PeerQueue,
+    conn_gen: &mut u64,
+    backoff: &mut Duration,
+    retry_at: &mut Instant,
+) -> Option<Dialed> {
+    let cfg = &inner.cfg;
+    let (addr, generation) = *lock(&q.addr);
+    *conn_gen = generation;
+    match connect(inner, to, addr) {
+        Ok((d, cap)) => {
+            inner.counters.connects.fetch_add(1, Ordering::Relaxed);
+            *backoff = cfg.backoff_min;
+            // Hold `q.addr` across generation validation and capability
+            // publication so a concurrent `set_peer` (which also holds
+            // `q.addr` while incrementing the generation and clearing
+            // capabilities) can never interleave and have stale
+            // capabilities published onto the replacement endpoint.
+            let accepted = {
+                let a = lock(&q.addr);
+                if a.1 == generation {
+                    let prev = q.wal_v3.swap(cap.wal_v3, Ordering::Release);
+                    q.zstd.store(cap.zstd, Ordering::Release);
+                    if prev != cap.wal_v3 {
+                        inner.wal_v3_gen.fetch_add(1, Ordering::Release);
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            if accepted {
+                Some(d)
+            } else {
+                close_dialed(d);
+                None
+            }
+        }
+        Err(_unreachable) => {
+            *retry_at = Instant::now() + *backoff;
+            *backoff = (*backoff * 2).min(cfg.backoff_max);
+            None
+        }
+    }
+}
+
+fn encode_messages(inner: &Inner, raw_batch: &mut Vec<Message>, batch: &mut Vec<QueuedFrame>) {
+    batch.clear();
+    for msg in raw_batch.drain(..) {
+        let fwd = is_forwarding(&msg.body);
+        let needs_wal_v3 = matches!(
+            &msg.body,
+            MsgBody::Append { entries, .. }
+                if entries
+                    .iter()
+                    .any(|e| e.raw.len() > crate::ha::replica::LEGACY_WAL_ENTRY_BYTES)
+        );
+        let precompressed = matches!(msg.body, MsgBody::Snapshot(_));
+        match msg.encode() {
+            Ok(body) => batch.push(QueuedFrame {
+                body,
+                fwd,
+                needs_wal_v3,
+                precompressed,
+            }),
+            Err(_) => {
+                inner.counters.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn sender_loop(inner: &Inner, to: NodeId, q: &PeerQueue) {
     let cfg = &inner.cfg;
@@ -1000,6 +1103,7 @@ fn sender_loop(inner: &Inner, to: NodeId, q: &PeerQueue) {
     let mut last_write = Instant::now();
     let mut out = Vec::new();
     let mut wire = Vec::new();
+    let mut raw_batch: Vec<Message> = Vec::new();
     let mut batch: Vec<QueuedFrame> = Vec::new();
     loop {
         {
@@ -1014,8 +1118,8 @@ fn sender_loop(inner: &Inner, to: NodeId, q: &PeerQueue) {
                     .wait_timeout(frames, Duration::from_millis(500))
                     .map_or_else(|p| p.into_inner().0, |(g, _)| g);
             }
-            batch.clear();
-            batch.extend(frames.drain(..));
+            raw_batch.clear();
+            raw_batch.extend(frames.drain(..));
             if frames.is_empty() && frames.capacity() > 64 {
                 frames.shrink_to(64);
             }
@@ -1034,109 +1138,114 @@ fn sender_loop(inner: &Inner, to: NodeId, q: &PeerQueue) {
             backoff = cfg.backoff_min;
             retry_at = Instant::now();
         }
-        if batch.is_empty() {
+        if raw_batch.is_empty() {
             continue;
         }
-        if last_write.elapsed() >= STALE_PROBE_IDLE
-            && conn.as_mut().is_some_and(|c| peer_closed(&mut c.stream))
-        {
-            // The peer went away since our last frame (e.g. it restarted): redial now
-            // instead of losing this batch in the dead socket.
-            clear_peer_caps(inner, q);
-            conn = None;
+        if let Some(c) = conn.as_mut() {
+            let idle_probe = last_write.elapsed() >= STALE_PROBE_IDLE;
+            let ticket_probe = !c.tickets_drained && c.connected_at.elapsed() >= TICKET_DRAIN_DELAY;
+            if idle_probe || ticket_probe {
+                if peer_closed(&mut c.stream) {
+                    // The peer went away since our last frame (e.g. it restarted): redial now
+                    // instead of losing this batch in the dead socket.
+                    clear_peer_caps(inner, q);
+                    conn = None;
+                } else if ticket_probe {
+                    c.tickets_drained = true;
+                }
+            }
         }
+        let mut freshly_connected = false;
         if conn.is_none() {
             if Instant::now() < retry_at {
                 inner
                     .counters
                     .dropped
-                    .fetch_add(batch.len() as u64, Ordering::Relaxed);
+                    .fetch_add(raw_batch.len() as u64, Ordering::Relaxed);
+                raw_batch.clear();
                 continue;
             }
-            let (addr, generation) = *lock(&q.addr);
-            conn_gen = generation;
-            match connect(inner, to, addr) {
-                Ok((d, cap)) => {
-                    inner.counters.connects.fetch_add(1, Ordering::Relaxed);
-                    backoff = cfg.backoff_min;
-                    // Hold `q.addr` across generation validation and capability
-                    // publication so a concurrent `set_peer` (which also holds
-                    // `q.addr` while incrementing the generation and clearing
-                    // capabilities) can never interleave and have stale
-                    // capabilities published onto the replacement endpoint.
-                    let accepted = {
-                        let a = lock(&q.addr);
-                        if a.1 == generation {
-                            let prev = q.wal_v3.swap(cap.wal_v3, Ordering::Release);
-                            q.zstd.store(cap.zstd, Ordering::Release);
-                            if prev != cap.wal_v3 {
-                                inner.wal_v3_gen.fetch_add(1, Ordering::Release);
-                            }
-                            true
-                        } else {
-                            false
-                        }
-                    };
-                    if accepted {
-                        conn = Some(d);
-                    } else {
-                        close_dialed(d);
+            conn = dial_peer(inner, to, q, &mut conn_gen, &mut backoff, &mut retry_at);
+            if conn.is_none() {
+                inner
+                    .counters
+                    .dropped
+                    .fetch_add(raw_batch.len() as u64, Ordering::Relaxed);
+                raw_batch.clear();
+                continue;
+            }
+            freshly_connected = true;
+        }
+        encode_messages(inner, &mut raw_batch, &mut batch);
+        if batch.is_empty() {
+            continue;
+        }
+        while let Some(d) = conn.as_mut() {
+            let res = write_queued_batch(d, &batch, &mut out, &mut wire);
+            last_write = Instant::now();
+            match res {
+                Ok((written, withheld, raw_bytes, wire_bytes)) => {
+                    inner
+                        .counters
+                        .dropped
+                        .fetch_add(withheld, Ordering::Relaxed);
+                    if written > 0 {
+                        inner.counters.sent.fetch_add(written, Ordering::Relaxed);
+                        inner
+                            .counters
+                            .bytes_raw_sent
+                            .fetch_add(raw_bytes, Ordering::Relaxed);
+                        inner
+                            .counters
+                            .bytes_wire_sent
+                            .fetch_add(wire_bytes, Ordering::Relaxed);
                     }
+                    break;
                 }
-                Err(_unreachable) => {
-                    retry_at = Instant::now() + backoff;
-                    backoff = (backoff * 2).min(cfg.backoff_max);
+                Err(_) => {
+                    clear_peer_caps(inner, q);
+                    conn = None;
+                    // On a pre-existing connection (e.g. peer restarted during active
+                    // traffic, bypassing `STALE_PROBE_IDLE`), try one immediate redial
+                    // before dropping this batch and entering backoff.
+                    if !freshly_connected
+                        && !inner.stop.load(Ordering::Acquire)
+                        && !q.removed.load(Ordering::Acquire)
+                        && q.addr_gen.load(Ordering::Acquire) == conn_gen
+                    {
+                        freshly_connected = true;
+                        conn = dial_peer(inner, to, q, &mut conn_gen, &mut backoff, &mut retry_at);
+                        if conn.is_some() {
+                            continue;
+                        }
+                    } else {
+                        retry_at = Instant::now() + cfg.backoff_min;
+                    }
                     inner
                         .counters
                         .dropped
                         .fetch_add(batch.len() as u64, Ordering::Relaxed);
-                    continue;
+                    break;
                 }
             }
         }
-        let Some(d) = conn.as_mut() else {
-            continue;
-        };
-        let res = write_queued_batch(d, &batch, &mut out, &mut wire);
-        last_write = Instant::now();
-        match res {
-            Ok((written, withheld, raw_bytes, wire_bytes)) => {
-                inner
-                    .counters
-                    .dropped
-                    .fetch_add(withheld, Ordering::Relaxed);
-                if written > 0 {
-                    inner.counters.sent.fetch_add(written, Ordering::Relaxed);
-                    inner
-                        .counters
-                        .bytes_raw_sent
-                        .fetch_add(raw_bytes, Ordering::Relaxed);
-                    inner
-                        .counters
-                        .bytes_wire_sent
-                        .fetch_add(wire_bytes, Ordering::Relaxed);
-                }
-            }
-            Err(_) => {
-                let sendable = batch.iter().filter(|f| !f.fwd || d.fwd).count() as u64;
-                let withheld = (batch.len() as u64).saturating_sub(sendable);
-                inner
-                    .counters
-                    .dropped
-                    .fetch_add(sendable + withheld, Ordering::Relaxed);
-                clear_peer_caps(inner, q);
-                conn = None;
-                retry_at = Instant::now() + cfg.backoff_min;
-            }
-        }
-        shrink_sender_scratch(&mut batch, &mut out, &mut wire);
+        shrink_sender_scratch(&mut raw_batch, &mut batch, &mut out, &mut wire);
     }
     if let Some(c) = conn {
         close_dialed(c);
     }
 }
 
-fn shrink_sender_scratch(batch: &mut Vec<QueuedFrame>, out: &mut Vec<u8>, wire: &mut Vec<u8>) {
+fn shrink_sender_scratch(
+    raw_batch: &mut Vec<Message>,
+    batch: &mut Vec<QueuedFrame>,
+    out: &mut Vec<u8>,
+    wire: &mut Vec<u8>,
+) {
+    raw_batch.clear();
+    if raw_batch.capacity() > 64 {
+        raw_batch.shrink_to(64);
+    }
     batch.clear();
     if batch.capacity() > 64 {
         batch.shrink_to(64);

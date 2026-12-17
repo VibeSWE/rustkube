@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
 
 use crate::backend::{
     ConfinedLogDir, ConfinedLogTarget, ContainerLogStatus, ContainerRef, LeafStat,
@@ -1663,24 +1663,28 @@ impl LogFollower {
         }
         let root_fd = open_root_dir_fd(&target.root)?;
         let dir = ConfinedLogDir::open(root_fd.as_fd(), &target.dirs)?;
-        // Snapshot rotated generations already on disk BEFORE opening `<attempt>.log`:
-        // everything already rotated before open is strictly older than the generation
-        // we are about to open, so recording `(name, (dev, ino))` suppresses pre-existing
-        // leftovers while still allowing fresh same-stamp files or inode reuse.
-        // Propagate directory listing errors and `scan_truncated` explicitly!
-        let listing =
-            dir.rotated_generations(&target.file_name, MAX_ROTATED_GENERATIONS, max_scan)?;
-        if listing.scan_truncated {
-            return Err(io::Error::other("log directory scan truncated at entry limit").into());
-        }
-        let mut pre_existing = Vec::with_capacity(listing.rotated.len());
-        for (_, name) in &listing.rotated {
-            match dir.open_file(name) {
+        // Only Live and Final look up successors. Plain reads (including tail)
+        // stay on the selected attempt's file until EOF.
+        let rotated = if opts.follow {
+            // Snapshot BEFORE opening the log to suppress pre-existing generations
+            // while still allowing same-stamp replacements and inode reuse.
+            let listing =
+                dir.rotated_generations(&target.file_name, MAX_ROTATED_GENERATIONS, max_scan)?;
+            if listing.scan_truncated {
+                return Err(io::Error::other("log directory scan truncated at entry limit").into());
+            }
+            listing.rotated
+        } else {
+            Vec::new()
+        };
+        let mut pre_existing = Vec::with_capacity(rotated.len());
+        for (_, name) in rotated {
+            match dir.open_file(&name) {
                 Ok(f) => {
                     let meta = f.metadata()?;
                     let head = read_head_fingerprint(&f)?;
                     pre_existing.push((
-                        name.clone(),
+                        name,
                         RotatedIdentity {
                             id: (meta.dev(), meta.ino()),
                             len: meta.len(),
@@ -2181,8 +2185,7 @@ impl LogFollower {
         self.poll_budget = BATCH_BYTES;
         self.poll_probed = false;
         if !self.opts.follow {
-            // Opened non-follow (`follow=false`, `previous=true`, or an attempt already
-            // terminated at open): a snapshot of the opened file ends at its EOF.
+            // Plain reads end at EOF, including attempts already drained at open.
             return self.poll_plain(chunks);
         }
         if self.finishing && self.final_chain.is_none() {
@@ -3178,6 +3181,15 @@ async fn open_bound_to_attempt(
     }
 }
 
+/// Only send a complete first batch through the one-shot response path if
+/// it is already small. Stop counting as soon as the limit is crossed.
+fn small_batch(done: bool, chunks: &[Bytes]) -> bool {
+    done && chunks
+        .iter()
+        .try_fold(8192usize, |left, chunk| left.checked_sub(chunk.len()))
+        .is_some()
+}
+
 /// Prepare a bounded log stream and its driver future (for tracked server spawning).
 ///
 /// The confined target lookup and initial `openat(O_NOFOLLOW)` happen *before* returning
@@ -3195,6 +3207,7 @@ pub(crate) async fn prepare_log_stream(
 ) -> Result<
     (
         mpsc::Receiver<io::Result<Bytes>>,
+        oneshot::Receiver<bool>,
         Pin<Box<dyn Future<Output = ()> + Send>>,
     ),
     BackendError,
@@ -3203,9 +3216,18 @@ pub(crate) async fn prepare_log_stream(
     let (follower, initial_chunks) =
         open_bound_to_attempt(&backend, &target, &opts, now, max_tail_bytes).await?;
 
+    // Publish EOF knowledge before sending the first line. The compressor can
+    // keep a known-complete batch without waiting for another filesystem poll.
+    let (first, complete) = oneshot::channel();
     let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAP);
     let driver: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
         let _permit = permit;
+        let mut first = if initial_chunks.is_empty() && !follower.done {
+            Some(first)
+        } else {
+            let _sent = first.send(small_batch(follower.done, &initial_chunks));
+            None
+        };
         if !send_chunks(&tx, initial_chunks).await {
             return;
         }
@@ -3242,6 +3264,9 @@ pub(crate) async fn prepare_log_stream(
                     break;
                 }
             };
+            if let Some(first) = first.take() {
+                let _sent = first.send(small_batch(batch.done, &batch.chunks));
+            }
             if !send_chunks(&tx, batch.chunks).await || batch.done {
                 break;
             }
@@ -3273,7 +3298,7 @@ pub(crate) async fn prepare_log_stream(
             }
         }
     });
-    Ok((rx, driver))
+    Ok((rx, complete, driver))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3365,7 +3390,7 @@ pub async fn stream_logs(
     shutdown: watch::Receiver<bool>,
     permit: Option<OwnedSemaphorePermit>,
 ) -> Result<mpsc::Receiver<io::Result<Bytes>>, BackendError> {
-    let (rx, driver) = prepare_log_stream(
+    let (rx, _complete, driver) = prepare_log_stream(
         backend,
         target,
         opts,
@@ -6625,6 +6650,41 @@ mod tests {
         follower.stop_following();
         let (rest, _) = drain_to_done(&mut follower);
         assert_eq!(rest, "");
+    }
+
+    #[test]
+    fn plain_reads_skip_rotation_scan_even_for_previous_and_tail() {
+        let pod = "default_plain_4344";
+        let (_dir, root, cdir) = final_drain_fixture(pod, &line("selected"));
+        std::fs::write(rt_stamped(&cdir, 1), line("rotated")).unwrap();
+        let target =
+            ConfinedLogTarget::cri(root, pod.into(), "app".into(), "0.log".into()).unwrap();
+        for (target, opts) in [
+            (target.clone(), LogOptions::default()),
+            (
+                target.with_attempt_state(crate::backend::AttemptState::Terminated),
+                LogOptions {
+                    previous: true,
+                    follow: true,
+                    tail_lines: Some(1),
+                    since_time: Timestamp::parse_rfc3339("2026-01-01T00:00:02Z"),
+                    ..LogOptions::default()
+                },
+            ),
+        ] {
+            // A scan of even one entry would fail with this limit.
+            let (mut follower, initial) = LogFollower::open_attempt_file_with_scan_limit(
+                target,
+                opts,
+                Timestamp::now(),
+                DEFAULT_MAX_TAIL_BYTES,
+                0,
+            )
+            .unwrap();
+            let mut bytes = initial.concat();
+            bytes.extend_from_slice(drain_to_done(&mut follower).0.as_bytes());
+            assert_eq!(bytes, b"selected\n");
+        }
     }
 
     /// R8 finding 9 (P2): `scan_truncated` propagates as an explicit error across initial

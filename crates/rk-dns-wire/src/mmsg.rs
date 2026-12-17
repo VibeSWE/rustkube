@@ -710,7 +710,7 @@ fn poll_connect_completion(
     }
 }
 
-/// Connects a TCP stream to `addr` before `deadline` while checking `shutdown`
+/// Returns a non-blocking TCP stream connected to `addr` before `deadline` while checking `shutdown`
 /// every `poll_slice` via single-socket non-blocking `connect(2)` + `poll(POLLOUT)`
 /// across all Unix targets.
 ///
@@ -752,9 +752,7 @@ pub(crate) fn connect_tcp_cancellable(
         poll_connect_completion(owned_fd.as_raw_fd(), deadline, shutdown, poll_slice)?;
     }
 
-    let stream = TcpStream::from(owned_fd);
-    stream.set_nonblocking(false)?;
-    Ok(stream)
+    Ok(TcpStream::from(owned_fd))
 }
 
 /// Non-blocking self-pipe for instant zero-latency wakeup of a `poll(2)` loop
@@ -876,7 +874,7 @@ impl WakePipe {
 }
 
 /// Reusable `poll(2)` descriptor set for zero-allocation single-threaded
-/// multiplexed UDP forwarding while keeping `server.rs` `#![forbid(unsafe_code)]`.
+/// multiplexed UDP and TCP I/O while keeping `server.rs` `#![forbid(unsafe_code)]`.
 #[cfg(unix)]
 #[allow(unsafe_code)]
 pub(crate) struct PollSet {
@@ -923,6 +921,21 @@ impl PollSet {
             events: libc::POLLIN,
             revents: 0,
         });
+    }
+
+    /// Registers a partially written TCP frame for writable readiness.
+    pub(crate) fn push_write(&mut self, fd: std::os::fd::RawFd) {
+        self.fds.push(libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        });
+    }
+
+    pub(crate) fn is_writable(&self, idx: usize) -> bool {
+        self.fds
+            .get(idx)
+            .is_some_and(|p| (p.revents & libc::POLLOUT) != 0)
     }
 
     /// Waits for readiness on registered descriptors for up to `timeout_ms`

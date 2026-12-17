@@ -8,9 +8,8 @@
 //!   headers/data/trailers responses.
 //! * Per-call deadline: the whole exchange (dial, handshake, request,
 //!   response body) is bounded by `timeout`, surfacing `DEADLINE_EXCEEDED`.
-//! * Cancellation safety: dropping a call future at any `.await` only resets
-//!   its HTTP/2 stream; no lock is held across awaits, so the shared
-//!   connection stays usable for concurrent and later calls.
+//! * Cancellation releases the async dial lock or resets only the call's
+//!   HTTP/2 stream. Established calls never hold the cache lock across awaits.
 //! * Server streaming ([`UdsChannel::server_streaming`], e.g. the device
 //!   plugin `ListAndWatch`): only opening the stream is bounded; messages
 //!   are decoded as their frames arrive (a message may span several DATA
@@ -222,7 +221,8 @@ type Sender = SendRequest<Full<Bytes>>;
 #[derive(Debug)]
 pub struct UdsChannel {
     path: PathBuf,
-    sender: Mutex<Option<Sender>>,
+    sender: Mutex<Option<Arc<Sender>>>,
+    dial: tokio::sync::Semaphore,
 }
 
 impl UdsChannel {
@@ -232,6 +232,7 @@ impl UdsChannel {
         Arc::new(Self {
             path: path.into(),
             sender: Mutex::new(None),
+            dial: tokio::sync::Semaphore::new(1),
         })
     }
 
@@ -241,41 +242,64 @@ impl UdsChannel {
         &self.path
     }
 
-    fn cached(&self) -> Option<Sender> {
+    fn cached(&self) -> Option<Arc<Sender>> {
         let guard = self.sender.lock().unwrap_or_else(PoisonError::into_inner);
         guard.as_ref().filter(|s| !s.is_closed()).cloned()
     }
 
-    fn invalidate(&self) {
-        *self.sender.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    fn invalidate(&self, failed: &Arc<Sender>) {
+        // A late error on an old connection must not evict its replacement.
+        let mut guard = self.sender.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.as_ref().is_some_and(|s| Arc::ptr_eq(s, failed)) {
+            *guard = None;
+        }
     }
 
-    async fn sender(&self) -> Result<Sender, Status> {
+    async fn sender(&self) -> Result<Arc<Sender>, Status> {
         if let Some(s) = self.cached() {
             return Ok(s);
         }
-        let stream = connect_uds(&self.path).await.map_err(|e| {
-            Status::new(
-                Code::Unavailable,
-                format!("dial unix {}: {e}", self.path.display()),
-            )
-        })?;
-        let (sender, conn) =
-            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
-                .await
-                .map_err(|e| {
-                    Status::new(
-                        Code::Unavailable,
-                        format!("HTTP/2 handshake with {}: {e}", self.path.display()),
-                    )
-                })?;
+        // Serialize only cold dials. Cancellation releases the permit for the next waiter.
+        let Ok(permit) = self.dial.acquire().await else {
+            return Err(Status::new(Code::Unavailable, "UDS channel closed"));
+        };
+        if let Some(s) = self.cached() {
+            return Ok(s);
+        }
+        let stream = match connect_uds(&self.path).await {
+            Ok(stream) => stream,
+            Err(e) => {
+                drop(permit);
+                return Err(Status::new(
+                    Code::Unavailable,
+                    format!("dial unix {}: {e}", self.path.display()),
+                ));
+            }
+        };
+        let (sender, conn) = match hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+            .initial_stream_window_size(1024 * 1024)
+            .initial_connection_window_size(2 * 1024 * 1024)
+            .handshake(TokioIo::new(stream))
+            .await
+        {
+            Ok(pair) => pair,
+            Err(e) => {
+                drop(permit);
+                return Err(Status::new(
+                    Code::Unavailable,
+                    format!("HTTP/2 handshake with {}: {e}", self.path.display()),
+                ));
+            }
+        };
         // The connection task ends when the peer goes away; `is_closed()`
         // then forces a re-dial on the next call.
         // Connection-level errors surface to the in-flight calls themselves.
         drop(tokio::spawn(async move {
             let _outcome = conn.await;
         }));
-        *self.sender.lock().unwrap_or_else(PoisonError::into_inner) = Some(sender.clone());
+        let sender = Arc::new(sender);
+        *self.sender.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&sender));
+        drop(permit);
         Ok(sender)
     }
 
@@ -377,13 +401,15 @@ impl UdsChannel {
         body: Bytes,
         timeout: Option<Duration>,
     ) -> Result<(bool, Incoming), Status> {
-        let mut sender = self.sender().await?;
+        let mut connection = self.sender().await?;
+        let mut sender = connection.as_ref().clone();
         if sender.ready().await.is_err() {
             // Stale connection (peer restarted between calls): re-dial once.
-            self.invalidate();
-            sender = self.sender().await?;
+            self.invalidate(&connection);
+            connection = self.sender().await?;
+            sender = connection.as_ref().clone();
             sender.ready().await.map_err(|e| {
-                self.invalidate();
+                self.invalidate(&connection);
                 Status::new(Code::Unavailable, format!("connection not ready: {e}"))
             })?;
         }
@@ -407,7 +433,7 @@ impl UdsChannel {
             .body(Full::new(body))
             .map_err(|e| Status::new(Code::Internal, format!("build request: {e}")))?;
         let response = sender.send_request(request).await.map_err(|e| {
-            self.invalidate();
+            self.invalidate(&connection);
             Status::new(Code::Unavailable, format!("{method}: transport error: {e}"))
         })?;
         let (parts, incoming) = response.into_parts();
@@ -568,6 +594,35 @@ impl<M: Message> Streaming<M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn concurrent_senders_share_one_dial_and_reconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let channel = UdsChannel::new(dir.path().join("csi.sock"));
+        let listener = std::os::unix::net::UnixListener::bind(channel.path()).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let connect = || async {
+            // The client writes the HTTP/2 preface without waiting for peer SETTINGS.
+            let (a, b, c) = tokio::try_join!(
+                Box::pin(channel.sender()),
+                Box::pin(channel.sender()),
+                Box::pin(channel.sender()),
+            )
+            .unwrap();
+            assert!(Arc::ptr_eq(&a, &b) && Arc::ptr_eq(&a, &c));
+            let (peer, _) = listener.accept().unwrap();
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            (a, peer)
+        };
+        let (old, _first_peer) = connect().await;
+        channel.invalidate(&old);
+        let (new, _second_peer) = connect().await;
+        channel.invalidate(&old);
+        assert!(Arc::ptr_eq(&new, &channel.sender().await.unwrap()));
+    }
 
     #[test]
     fn frame_roundtrip_and_rejections() {

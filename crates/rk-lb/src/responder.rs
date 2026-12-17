@@ -1,7 +1,7 @@
 //! The speaker's packet loop on one interface (Linux): two OS threads, one
 //! per family, answer ARP requests and neighbour solicitations for the
-//! announced addresses ([`crate::wire::respond`]) and send each newly
-//! announced address's announcement three times, one second apart
+//! announced addresses ([`crate::wire::respond`]). [`Responder::set`] sends
+//! the first announcement immediately and the workers repeat it twice, one second apart
 //! (MetalLB sends gratuitous ARP on takeover the same way), so clients and
 //! switches learn the new location at once instead of after their caches
 //! expire.
@@ -54,6 +54,7 @@ struct Inner {
     announcements: AtomicU64,
     errors: AtomicU64,
     last_error: Mutex<Option<String>>,
+    arp: PacketSocket,
     ndp: PacketSocket,
 }
 
@@ -79,28 +80,46 @@ impl Inner {
     /// Sends the due announcements of `v4` / IPv6 addresses.
     fn flush_due(&self, sock: &PacketSocket, v4: bool) {
         let now = Instant::now();
-        let due: Vec<IpAddr> = {
+        let mut errs = Vec::new();
+        {
+            // Keep nonblocking sends serialized with `Responder::set` so a
+            // withdrawn/re-added address cannot have an older repeat overtake
+            // its fresh immediate announcement.
             let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-            let mut due = Vec::new();
+            let announced = self.snapshot();
             pending.retain_mut(|(ip, at, left)| {
+                if !announced.contains(ip) {
+                    return false;
+                }
                 if ip.is_ipv4() != v4 || *at > now {
                     return true;
                 }
-                due.push(*ip);
-                *left = left.saturating_sub(1);
-                *at = now + ANNOUNCE_INTERVAL;
-                *left > 0
-            });
-            due
-        };
-        let announced = self.snapshot();
-        for ip in due.into_iter().filter(|ip| announced.contains(ip)) {
-            match sock.send(&wire::announcement(self.mac, ip)) {
-                Ok(()) => {
-                    self.announcements.fetch_add(1, Ordering::Relaxed);
+                match sock.try_send(&wire::announcement(self.mac, *ip)) {
+                    Ok(()) => {
+                        self.announcements.fetch_add(1, Ordering::Relaxed);
+                        *left = left.saturating_sub(1);
+                        *at = now + ANNOUNCE_INTERVAL;
+                        *left > 0
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        true
+                    }
+                    Err(e) => {
+                        errs.push(e);
+                        *left = left.saturating_sub(1);
+                        *at = now + ANNOUNCE_INTERVAL;
+                        *left > 0
+                    }
                 }
-                Err(e) => self.fail("announce", &e),
-            }
+            });
+        }
+        for e in errs {
+            self.fail("announce", &e);
         }
     }
 }
@@ -131,6 +150,23 @@ impl Responder {
         let ndp = PacketSocket::open(ifname, ETHERTYPE_IPV6)?;
         arp.set_read_timeout(POLL)?;
         ndp.set_read_timeout(POLL)?;
+        let mut responder = Self::from_sockets(ifname, mac, arp, ndp);
+        let i4 = Arc::clone(&responder.inner);
+        responder.threads.push(
+            std::thread::Builder::new()
+                .name(format!("rk-lb-arp-{ifname}"))
+                .spawn(move || run(&i4, &i4.arp, true))?,
+        );
+        let i6 = Arc::clone(&responder.inner);
+        responder.threads.push(
+            std::thread::Builder::new()
+                .name(format!("rk-lb-ndp-{ifname}"))
+                .spawn(move || run(&i6, &i6.ndp, false))?,
+        );
+        Ok(responder)
+    }
+
+    fn from_sockets(ifname: &str, mac: Mac, arp: PacketSocket, ndp: PacketSocket) -> Self {
         let inner = Arc::new(Inner {
             ifname: ifname.to_owned(),
             mac,
@@ -141,22 +177,13 @@ impl Responder {
             announcements: AtomicU64::new(0),
             errors: AtomicU64::new(0),
             last_error: Mutex::new(None),
+            arp,
             ndp,
         });
-        let mut threads = Vec::new();
-        let i4 = Arc::clone(&inner);
-        threads.push(
-            std::thread::Builder::new()
-                .name(format!("rk-lb-arp-{ifname}"))
-                .spawn(move || run(&i4, &arp, true))?,
-        );
-        let i6 = Arc::clone(&inner);
-        threads.push(
-            std::thread::Builder::new()
-                .name(format!("rk-lb-ndp-{ifname}"))
-                .spawn(move || run(&i6, &i6.ndp, false))?,
-        );
-        Ok(Self { inner, threads })
+        Self {
+            inner,
+            threads: Vec::new(),
+        }
     }
 
     /// The interface.
@@ -182,6 +209,12 @@ impl Responder {
     /// announcements). IPv6 solicited-node groups are joined and left to
     /// match.
     pub fn set(&self, ips: BTreeSet<IpAddr>) -> Vec<IpAddr> {
+        // Serialize updates with each other and with scheduling the next repeat.
+        let mut pending = self
+            .inner
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let old = self.inner.snapshot();
         let added: Vec<IpAddr> = ips.difference(&old).copied().collect();
         let groups = |set: &BTreeSet<IpAddr>| -> BTreeSet<Mac> {
@@ -193,6 +226,7 @@ impl Responder {
                 .collect()
         };
         let (before, after) = (groups(&old), groups(&ips));
+        pending.retain(|(ip, _, _)| ips.contains(ip));
         for mac in after.difference(&before) {
             if let Err(e) = self.inner.ndp.multicast(*mac, true) {
                 self.inner.fail("join solicited-node group", &e);
@@ -208,15 +242,34 @@ impl Responder {
                 self.inner.fail("leave solicited-node group", &e);
             }
         }
-        let now = Instant::now();
-        {
-            let mut pending = self
-                .inner
-                .pending
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            pending.retain(|(ip, _, _)| !added.contains(ip));
-            pending.extend(added.iter().map(|ip| (*ip, now, ANNOUNCE_REPEATS)));
+        let mut errs = Vec::new();
+        for &ip in &added {
+            let sock = if ip.is_ipv4() {
+                &self.inner.arp
+            } else {
+                &self.inner.ndp
+            };
+            match sock.try_send(&wire::announcement(self.inner.mac, ip)) {
+                Ok(()) => {
+                    self.inner.announcements.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    // Let the worker send all three if the caller would have to wait.
+                    pending.push((ip, Instant::now(), ANNOUNCE_REPEATS));
+                    continue;
+                }
+                Err(e) => errs.push(e),
+            }
+            pending.push((ip, Instant::now() + ANNOUNCE_INTERVAL, ANNOUNCE_REPEATS - 1));
+        }
+        drop(pending);
+        for e in errs {
+            self.inner.fail("announce", &e);
         }
         added
     }
@@ -283,5 +336,46 @@ fn run(inner: &Inner, sock: &PacketSocket, v4: bool) {
                 Err(e) => inner.fail("reply", &e),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_sends_first_arp_and_na_before_workers_poll() {
+        let (arp, arp_peer) = PacketSocket::test_pair().unwrap();
+        let (ndp, ndp_peer) = PacketSocket::test_pair().unwrap();
+        let mac = [2, 0, 0, 0, 0, 1];
+        // No worker threads or timers. Use an existing solicited-node group so
+        // the test datagram socket needs no packet multicast membership.
+        let responder = Responder::from_sockets("test", mac, arp, ndp);
+        let existing: IpAddr = "fd00::1".parse().unwrap();
+        *responder.inner.announced.write().unwrap() = Arc::new(BTreeSet::from([existing]));
+        let v4: IpAddr = "192.0.2.1".parse().unwrap();
+        let v6: IpAddr = "fd01::1".parse().unwrap();
+        let ips = BTreeSet::from([existing, v4, v6]);
+        let before = Instant::now();
+        assert_eq!(responder.set(ips.clone()), [v4, v6]);
+        assert!(responder.set(ips).is_empty());
+        for (ip, peer) in [(v4, arp_peer), (v6, ndp_peer)] {
+            let mut buf = [0; 128];
+            let n = peer.recv(&mut buf).unwrap();
+            assert_eq!(buf.get(..n).unwrap(), wire::announcement(mac, ip));
+            assert_eq!(
+                peer.recv(&mut buf).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+        assert_eq!(responder.stats().announcements, 2);
+        assert_eq!(responder.stats().errors, 0);
+        let pending = responder.inner.pending.lock().unwrap();
+        assert_eq!(pending.len(), 2);
+        assert!(
+            pending
+                .iter()
+                .all(|(_, at, left)| *at >= before + ANNOUNCE_INTERVAL && *left == 2)
+        );
     }
 }

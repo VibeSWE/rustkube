@@ -400,37 +400,25 @@ impl TargetClient {
         filter: &DiscoveryFilter,
     ) -> Result<BTreeSet<GroupVersionResource>, MirrorError> {
         let mut out = BTreeSet::new();
-        let api_root = self.get_discovery_json("/api").await?;
-        if let Some(versions) = api_root.get("versions").and_then(Value::as_array) {
-            for v in versions.iter().filter_map(Value::as_str) {
-                if let Ok(doc) = self.get_discovery_json(&format!("/api/{v}")).await {
-                    collect_served_gvrs("", v, &doc, filter, &mut out);
-                }
-            }
-        }
-        let apis_root = self.get_discovery_json("/apis").await?;
-        if let Some(groups) = apis_root.get("groups").and_then(Value::as_array) {
-            for g in groups {
-                let Some(group_name) = g.get("name").and_then(Value::as_str) else {
-                    continue;
-                };
-                let Some(versions) = g.get("versions").and_then(Value::as_array) else {
-                    continue;
-                };
-                for ver in versions {
-                    let Some(v) = ver.get("version").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    if let Ok(doc) = self
-                        .get_discovery_json(&format!("/apis/{group_name}/{v}"))
-                        .await
-                    {
-                        collect_served_gvrs(group_name, v, &doc, filter, &mut out);
-                    }
-                }
+        let batch = crate::discovery::fetch::Client::Target(self.clone())
+            .load(None)
+            .await?;
+        for (group, version, result) in batch.docs {
+            if let Ok(doc) = result {
+                collect_served_gvrs(&group, &version, &doc, filter, &mut out);
             }
         }
         Ok(out)
+    }
+
+    pub(crate) async fn aggregated_root(
+        &self,
+        path: &str,
+    ) -> Result<rk_client_remote::ConditionalResponse, MirrorError> {
+        self.gate
+            .aggregated_root(path)
+            .await
+            .map_err(|e| MirrorError::target_api(&format!("GET {path}"), e))
     }
 
     /// Fetches a JSON discovery document from the target API server.

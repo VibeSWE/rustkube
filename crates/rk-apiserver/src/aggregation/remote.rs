@@ -54,19 +54,45 @@ pub(crate) struct FetchCtx<'a> {
     pub(crate) limit: usize,
 }
 
-/// `GET path` (front-proxy client certificate, aggregator identity in the
-/// configured identity headers), body capped at `limit` bytes, all within
+/// `GET path` over a fresh connection (used by the availability/discovery
+/// liveness probe so a stopped listener cannot appear healthy via a stale
+/// pooled HTTP/2 connection), body capped at `limit` bytes, all within
 /// `timeout`.
 pub(crate) async fn fetch(cx: &FetchCtx<'_>, path: &str) -> Result<(u16, Bytes), String> {
+    fetch_inner(cx, path, false).await
+}
+
+/// Like [`fetch`], reusing the multiplexed HTTP/2 pool when available (used
+/// for OpenAPI v2/v3 document fetches after liveness has been proved).
+pub(crate) async fn fetch_pooled(cx: &FetchCtx<'_>, path: &str) -> Result<(u16, Bytes), String> {
+    fetch_inner(cx, path, true).await
+}
+
+async fn fetch_inner(
+    cx: &FetchCtx<'_>,
+    path: &str,
+    use_pool: bool,
+) -> Result<(u16, Bytes), String> {
     let fut = async {
-        let mut up = Box::pin(client::connect_any_fresh(
-            cx.targets,
-            cx.start,
-            cx.server_name,
-            cx.tls,
-            cx.timeout,
-        ))
-        .await?;
+        let mut up = if use_pool {
+            Box::pin(client::connect_any(
+                cx.targets,
+                cx.start,
+                cx.server_name,
+                cx.tls,
+                cx.timeout,
+            ))
+            .await?
+        } else {
+            Box::pin(client::connect_any_fresh(
+                cx.targets,
+                cx.start,
+                cx.server_name,
+                cx.tls,
+                cx.timeout,
+            ))
+            .await?
+        };
         let mut req = Request::get(path)
             .body(empty_body())
             .map_err(|e| e.to_string())?;
@@ -75,18 +101,51 @@ pub(crate) async fn fetch(cx: &FetchCtx<'_>, path: &str) -> Result<(u16, Bytes),
             http::header::ACCEPT,
             HeaderValue::from_static("application/json"),
         );
+        h.insert(
+            http::header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip"),
+        );
         let mut id = rk_client_api::Identity::new(AGGREGATOR_USER);
         id.groups.push("system:masters".to_owned());
         cx.headers.stamp(h, &id);
         let resp = up.send(req).await?;
         let code = resp.status().as_u16();
-        let body = client::read_limited(resp.into_body(), cx.limit).await?;
+        let is_gzip = resp
+            .headers()
+            .get(http::header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("gzip"));
+        let raw = client::read_limited(resp.into_body(), cx.limit).await?;
         drop(up);
+        let body = if is_gzip {
+            let limit = cx.limit;
+            tokio::task::spawn_blocking(move || gunzip_bounded(&raw, limit))
+                .await
+                .map_err(|e| format!("gunzip task failed: {e}"))??
+        } else {
+            raw
+        };
         Ok((code, body))
     };
     tokio::time::timeout(cx.timeout, Box::pin(fut))
         .await
         .map_err(|_elapsed| "timeout".to_owned())?
+}
+
+fn gunzip_bounded(raw: &[u8], limit: usize) -> Result<Bytes, String> {
+    use std::io::Read as _;
+
+    let dec = flate2::read::MultiGzDecoder::new(raw);
+    let mut out = Vec::new();
+    dec.take(limit.saturating_add(1) as u64)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("gunzip extension document: {e}"))?;
+    if out.len() > limit {
+        return Err(format!(
+            "decompressed extension document exceeds {limit} bytes"
+        ));
+    }
+    Ok(Bytes::from(out))
 }
 
 fn strs(v: &Value, key: &str) -> Vec<String> {

@@ -310,6 +310,7 @@ fn open_watch(api: &ApiPipeline<MvccCacher>, id: &Identity, target: &str) -> Wat
             String::from_utf8_lossy(&r.body)
         ),
         RestReply::List(_) => panic!("{target}: not a watch: raw list"),
+        RestReply::Stream(_) => panic!("{target}: not a watch: stream"),
     }
 }
 

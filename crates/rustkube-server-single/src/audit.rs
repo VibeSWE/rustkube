@@ -2061,7 +2061,7 @@ where
                 let reason = err.to_string();
                 (code, reason, Err(err))
             }
-            RestReply::List(_) | RestReply::Watch(_) => {
+            RestReply::List(_) | RestReply::Watch(_) | RestReply::Stream(_) => {
                 let err = ClientError::codec("unexpected stream reply");
                 let reason = err.to_string();
                 (500, reason, Err(err))
@@ -2191,7 +2191,7 @@ where
                 let reason = err.to_string();
                 (code, reason, Err(err))
             }
-            RestReply::List(_) | RestReply::Watch(_) => {
+            RestReply::List(_) | RestReply::Watch(_) | RestReply::Stream(_) => {
                 let err = ClientError::codec("unexpected stream reply");
                 let reason = err.to_string();
                 (500, reason, Err(err))

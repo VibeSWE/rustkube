@@ -5,6 +5,10 @@
 
 #![forbid(unsafe_code)]
 
+mod tcp;
+mod udp;
+use udp::run_udp_forward_mux;
+
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
@@ -54,27 +58,21 @@ const MAX_TCP_QUERIES_PER_CONN: usize = 64;
 /// non-blocking `poll(2)` forwarder thread (`rk-dns-fwd`).
 pub const UDP_FORWARD_MAX_INFLIGHT: usize = 256;
 
-/// Number of pre-allocated fixed-size packet slots (`32 × 1,232 B = 39,424 B`)
+/// Number of pre-allocated fixed-size packet slots (`128 × 1,232 B = 157,696 B`)
 /// in [`UdpForwardPool`] for zero-allocation UDP upstream offloading.
-pub const UDP_FORWARD_SLOTS: usize = 32;
+pub const UDP_FORWARD_SLOTS: usize = 128;
 
 /// Receive buffer size for upstream UDP responses (`4096 B`) so replies larger
 /// than the client's downstream UDP budget (`512..=1232 B`) are detected cleanly
 /// and answered with a well-formed `TC = 1` response instead of clipped bytes.
 const UPSTREAM_UDP_RX_BUF_LEN: usize = 4096;
 
-/// Bounded TCP worker pool size for concurrent TCP DNS connections.
-const TCP_WORKER_COUNT: usize = 4;
-
-/// Steady-state per-buffer heap retention threshold (`4 KiB`) for TCP workers.
+/// Steady-state per-buffer heap retention threshold (`4 KiB`) for TCP clients.
 ///
 /// Covers >99.9% of TCP DNS queries/responses with zero reallocation while
 /// immediately releasing transient >4 KiB allocations (up to `65,535 B`) right
-/// after each frame so aggregate server buffers stay far below `< 0.65 MiB`.
+/// after each frame to bound idle connection memory.
 pub const TCP_RETAIN_BYTES: usize = 4 * 1024;
-
-/// Bounded pending TCP connection queue depth.
-const TCP_CONN_QUEUE_CAP: usize = 32;
 
 /// Wait-free steady-state handle for atomic [`DnsCatalog`] snapshot swaps.
 ///
@@ -332,8 +330,8 @@ struct ServerRuntime {
     fwd_pool: Option<Arc<UdpForwardPool>>,
     fwd_wake: Option<Arc<WakePipe>>,
     fwd_thread: Option<JoinHandle<()>>,
-    tcp_accept_thread: Option<JoinHandle<()>>,
-    tcp_queue: Option<Arc<BoundedQueue<TcpStream>>>,
+    tcp_thread: Option<JoinHandle<()>>,
+    tcp_io: Option<Arc<tcp::TcpIo>>,
     tcp_workers: Vec<JoinHandle<()>>,
 }
 
@@ -344,8 +342,8 @@ impl ServerRuntime {
             fwd_pool: None,
             fwd_wake: None,
             fwd_thread: None,
-            tcp_accept_thread: None,
-            tcp_queue: None,
+            tcp_thread: None,
+            tcp_io: None,
             tcp_workers: Vec::new(),
         }
     }
@@ -455,30 +453,8 @@ impl DnsServer {
             .map_err(|e| DnsError::io("spawn rk-dns-udp thread", e))?;
         server.runtime.udp_thread = Some(udp_thread);
 
-        // 3. Optional bounded-concurrency TCP worker pool + accept thread.
         if let Some(listener) = tcp_listener {
-            let tcp_queue = Arc::new(BoundedQueue::new(TCP_CONN_QUEUE_CAP));
-            server.runtime.tcp_queue = Some(Arc::clone(&tcp_queue));
-
-            for idx in 0..TCP_WORKER_COUNT {
-                let worker_queue = Arc::clone(&tcp_queue);
-                let worker_ctx = Arc::clone(&ctx);
-                let handle = thread::Builder::new()
-                    .name(format!("rk-dns-tcp-{idx}"))
-                    .stack_size(WORKER_THREAD_STACK_BYTES)
-                    .spawn(move || run_tcp_pool_worker(&worker_queue, &worker_ctx))
-                    .map_err(|e| DnsError::io("spawn rk-dns-tcp worker thread", e))?;
-                server.runtime.tcp_workers.push(handle);
-            }
-
-            let accept_ctx = Arc::clone(&ctx);
-            let accept_queue = Arc::clone(&tcp_queue);
-            let accept_thread = thread::Builder::new()
-                .name("rk-dns-tcp".to_owned())
-                .stack_size(WORKER_THREAD_STACK_BYTES)
-                .spawn(move || run_tcp_accept_worker(&listener, &accept_queue, &accept_ctx))
-                .map_err(|e| DnsError::io("spawn rk-dns-tcp accept thread", e))?;
-            server.runtime.tcp_accept_thread = Some(accept_thread);
+            tcp::start(listener, &ctx, &mut server.runtime)?;
         }
 
         Ok(server)
@@ -519,8 +495,7 @@ impl DnsServer {
     }
 
     /// Returns total currently retained packet/scratch buffer capacity in bytes
-    /// across all active server pools (UDP slab, UDP forwarder slot pool +
-    /// workers, and TCP workers).
+    /// across the UDP slab, UDP forwarder slots and active I/O loops.
     #[inline]
     #[must_use]
     pub fn retained_pool_bytes(&self) -> usize {
@@ -545,18 +520,15 @@ impl DnsServer {
             if let Some(wake) = &self.runtime.fwd_wake {
                 wake.wake();
             }
-            if let Some(q) = &self.runtime.tcp_queue {
-                q.close();
+            if let Some(io) = &self.runtime.tcp_io {
+                io.close();
             }
             wake_udp_socket(self.udp_addr);
-            if let Some(tcp) = self.tcp_addr {
-                wake_tcp_listener(tcp);
-            }
         }
         if let Some(handle) = self.runtime.udp_thread.take() {
             drop(handle.join());
         }
-        if let Some(handle) = self.runtime.tcp_accept_thread.take() {
+        if let Some(handle) = self.runtime.tcp_thread.take() {
             drop(handle.join());
         }
         if let Some(handle) = self.runtime.fwd_thread.take() {
@@ -626,7 +598,7 @@ impl Drop for PoolBytesGuard<'_> {
 }
 
 // ============================================================================
-// Bounded Condvar FIFO Queue (shared by UDP forwarder pool & TCP worker pool)
+// Bounded FIFO for upstream TCP jobs and completions
 // ============================================================================
 
 struct QueueState<T> {
@@ -685,6 +657,14 @@ impl<T> BoundedQueue<T> {
         }
     }
 
+    fn try_pop(&self) -> Option<T> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .items
+            .pop_front()
+    }
+
     fn close(&self) {
         let mut guard = self
             .state
@@ -698,14 +678,21 @@ impl<T> BoundedQueue<T> {
 }
 
 // ============================================================================
-// Pre-Allocated Zero-Alloc UDP Forward Slot Pool (32 × 1,232 B = 39,424 B)
+// Pre-Allocated Zero-Alloc UDP Forward Slot Pool (128 × 1,232 B = 157,696 B)
 // ============================================================================
+
+struct QueuedPacket {
+    bytes: [u8; MAX_EDNS_UDP_PAYLOAD],
+    parsed: Option<ParsedQuery>,
+}
+
+const _: () = assert!(core::mem::size_of::<QueuedPacket>() <= 1792);
 
 struct UdpForwardSlot {
     peer: SocketAddr,
     len: u16,
     chase_cname: u8,
-    buf: Box<[u8]>,
+    packet: Box<QueuedPacket>,
 }
 
 struct ForwardPoolState {
@@ -761,7 +748,10 @@ impl UdpForwardLease<'_> {
         let Some(slot) = self.slot.as_ref() else {
             return &[];
         };
-        slot.buf.get(..usize::from(slot.len)).unwrap_or(&[])
+        slot.packet
+            .bytes
+            .get(..usize::from(slot.len))
+            .unwrap_or(&[])
     }
 
     /// Returns `true` when this slot is an out-of-zone `ExternalName` CNAME chase.
@@ -792,7 +782,10 @@ impl UdpForwardPool {
                 peer: placeholder_peer,
                 len: 0,
                 chase_cname: 0,
-                buf: vec![0u8; MAX_EDNS_UDP_PAYLOAD].into_boxed_slice(),
+                packet: Box::new(QueuedPacket {
+                    bytes: [0; MAX_EDNS_UDP_PAYLOAD],
+                    parsed: None,
+                }),
             });
         }
         Self {
@@ -827,14 +820,16 @@ impl UdpForwardPool {
     /// Returns `false` (without allocating) if the pool is closed, saturated,
     /// or `query.len() > MAX_EDNS_UDP_PAYLOAD`.
     pub fn try_enqueue(&self, peer: SocketAddr, query: &[u8]) -> bool {
-        self.try_enqueue_flagged(peer, query, 0)
+        self.try_enqueue_flagged(peer, query, None, 0)
     }
 
-    fn try_enqueue_cname_chase(&self, peer: SocketAddr, query: &[u8]) -> bool {
-        self.try_enqueue_flagged(peer, query, 1)
-    }
-
-    fn try_enqueue_flagged(&self, peer: SocketAddr, query: &[u8], chase_cname: u8) -> bool {
+    fn try_enqueue_flagged(
+        &self,
+        peer: SocketAddr,
+        query: &[u8],
+        parsed: Option<&ParsedQuery>,
+        chase_cname: u8,
+    ) -> bool {
         let Ok(len_u16) = u16::try_from(query.len()) else {
             return false;
         };
@@ -851,11 +846,12 @@ impl UdpForwardPool {
         let Some(mut slot) = guard.free.pop_front() else {
             return false;
         };
-        let Some(dst) = slot.buf.get_mut(..query.len()) else {
+        let Some(dst) = slot.packet.bytes.get_mut(..query.len()) else {
             guard.free.push_back(slot);
             return false;
         };
         dst.copy_from_slice(query);
+        slot.packet.parsed = parsed.copied();
         slot.peer = peer;
         slot.len = len_u16;
         slot.chase_cname = chase_cname;
@@ -1025,115 +1021,6 @@ impl TxidRng {
     }
 }
 
-enum ForwardOutcome {
-    Reply(usize),
-    Failed,
-    Aborted,
-}
-
-struct UpstreamForwarder {
-    tx_scratch: ScratchBuf,
-    rx_scratch: ScratchBuf,
-    rng: TxidRng,
-}
-
-impl UpstreamForwarder {
-    const fn new_tcp() -> Self {
-        Self {
-            tx_scratch: ScratchBuf::new(),
-            rx_scratch: ScratchBuf::new(),
-            rng: TxidRng::new(),
-        }
-    }
-
-    #[inline]
-    fn retained_bytes(&self) -> usize {
-        self.tx_scratch.capacity() + self.rx_scratch.capacity()
-    }
-
-    #[inline]
-    fn reset_capped(&mut self, max_retained: usize) {
-        self.tx_scratch.reset_capped(max_retained);
-        self.rx_scratch.reset_capped(max_retained);
-    }
-
-    fn forward_tcp(
-        &mut self,
-        query: &[u8],
-        ctx: &WorkerCtx,
-        out_buf: &mut ScratchBuf,
-    ) -> ForwardOutcome {
-        let ParseOutcome::Query(parsed_q) = parse_query(query) else {
-            return ForwardOutcome::Failed;
-        };
-
-        self.tx_scratch.resize_zeroed(query.len());
-        self.tx_scratch.as_mut_slice().copy_from_slice(query);
-
-        for &upstream in &ctx.upstreams {
-            if ctx.shutdown.load(Ordering::Acquire) {
-                return ForwardOutcome::Aborted;
-            }
-            let Ok(remapped_id) = self.rng.next_txid(parsed_q.header.id) else {
-                return ForwardOutcome::Failed;
-            };
-            let deadline = Instant::now() + ctx.upstream_timeout;
-            let Ok(mut stream) =
-                connect_tcp_cancellable(upstream, deadline, &ctx.shutdown, SHUTDOWN_POLL_SLICE)
-            else {
-                if ctx.shutdown.load(Ordering::Acquire) {
-                    return ForwardOutcome::Aborted;
-                }
-                continue;
-            };
-            if ctx.shutdown.load(Ordering::Acquire) {
-                return ForwardOutcome::Aborted;
-            }
-            drop(stream.set_nodelay(true));
-
-            write_u16_be(self.tx_scratch.as_mut_slice(), 0, remapped_id);
-
-            if !write_framed_deadline(
-                &mut stream,
-                self.tx_scratch.as_slice(),
-                deadline,
-                &ctx.shutdown,
-            ) {
-                if ctx.shutdown.load(Ordering::Acquire) {
-                    return ForwardOutcome::Aborted;
-                }
-                continue;
-            }
-
-            let mut resp_len_hdr = [0u8; 2];
-            if !read_exact_deadline(&mut stream, &mut resp_len_hdr, deadline, &ctx.shutdown) {
-                if ctx.shutdown.load(Ordering::Acquire) {
-                    return ForwardOutcome::Aborted;
-                }
-                continue;
-            }
-            let resp_len = usize::from(u16::from_be_bytes(resp_len_hdr));
-            if !(DNS_HEADER_LEN..=MAX_TCP_MESSAGE_LEN).contains(&resp_len) {
-                continue;
-            }
-            out_buf.resize_zeroed(resp_len);
-            let resp_dst = out_buf.as_mut_slice();
-            if !read_exact_deadline(&mut stream, resp_dst, deadline, &ctx.shutdown) {
-                if ctx.shutdown.load(Ordering::Acquire) {
-                    return ForwardOutcome::Aborted;
-                }
-                continue;
-            }
-            if validate_upstream_reply(resp_dst, remapped_id, &parsed_q).is_none() {
-                continue;
-            }
-            write_u16_be(resp_dst, 0, parsed_q.header.id);
-            return ForwardOutcome::Reply(resp_len);
-        }
-        ForwardOutcome::Failed
-    }
-}
-
 /// Maximum queued queries admitted per mux loop iteration before servicing
 /// ready responses and deadlines (prevents admission starvation under floods).
 const UDP_MUX_MAX_ADMIT_PER_TICK: usize = 32;
@@ -1149,570 +1036,82 @@ struct CnameChaseCtx {
     cname_resp: Box<[u8]>,
 }
 
-/// One active non-blocking upstream UDP query tracked by [`UdpMuxForwarder`].
-struct InflightUdpQuery {
-    sock: UdpSocket,
-    client_peer: SocketAddr,
-    upstream: SocketAddr,
-    parsed_q: ParsedQuery,
-    raw_query: Box<[u8]>,
-    deadline: Instant,
-    effective_budget: u16,
-    remapped_id: u16,
-    upstream_idx: usize,
-    cacheable: u8,
-    cname_chase: Option<Box<CnameChaseCtx>>,
+const _: () = assert!(core::mem::size_of::<CnameChaseCtx>() <= 512);
+
+fn poll_timeout(deadline: Option<Instant>, now: Instant) -> i32 {
+    let Some(deadline) = deadline else { return -1 };
+    if deadline <= now {
+        return 0;
+    }
+    i32::try_from((deadline - now).as_millis().max(1)).unwrap_or(i32::MAX)
 }
 
-/// Single-threaded non-blocking `poll(2)` multiplexed upstream UDP forwarder
-/// supporting up to [`UDP_FORWARD_MAX_INFLIGHT`] (256) simultaneous external
-/// queries with per-query ephemeral UDP sockets and CSPRNG TXIDs (RFC 5452).
-struct UdpMuxForwarder {
-    inflight: Vec<InflightUdpQuery>,
-    poll_set: PollSet,
-    tx_scratch: ScratchBuf,
-    rx_scratch: ScratchBuf,
-    reply_buf: Box<[u8]>,
-    rng: TxidRng,
+fn udp_budget(q: &ParsedQuery, cap: u16) -> usize {
+    if q.has_edns() {
+        q.edns.effective_udp_payload(cap)
+    } else {
+        MAX_UDP_PAYLOAD_LEGACY
+    }
 }
 
-impl UdpMuxForwarder {
-    fn new() -> Self {
-        Self::with_rng(TxidRng::new())
+fn udp_error(q: &ParsedQuery, code: Rcode, out: &mut [u8], ctx: &WorkerCtx) -> Option<usize> {
+    let mut rb = ResponseBuilder::new(
+        out,
+        q,
+        Transport::Udp,
+        ctx.edns_cap,
+        false,
+        !ctx.upstreams.is_empty(),
+    )?;
+    rb.set_rcode(code);
+    ctx.stats.record_outcome(code, 0);
+    Some(rb.finish())
+}
+
+fn echo_question(reply: &mut [u8], q: &ParsedQuery) {
+    write_u16_be(reply, 0, q.header.id);
+    let name = q.qname.wire_bytes();
+    if let Some(dst) = reply.get_mut(DNS_HEADER_LEN..DNS_HEADER_LEN + name.len()) {
+        dst.copy_from_slice(name);
     }
+}
 
-    fn with_rng(rng: TxidRng) -> Self {
-        Self {
-            inflight: Vec::with_capacity(16),
-            poll_set: PollSet::with_capacity(17),
-            tx_scratch: ScratchBuf::with_capacity(1280),
-            rx_scratch: ScratchBuf::with_capacity(UPSTREAM_UDP_RX_BUF_LEN),
-            reply_buf: vec![0u8; MAX_EDNS_UDP_PAYLOAD].into_boxed_slice(),
-            rng,
-        }
+/// Build the synthetic target once, preserving the client's DNSSEC flags.
+fn chase_query<'a>(
+    orig: &ParsedQuery,
+    chain: &[u8],
+    cap: u16,
+    out: &'a mut [u8],
+) -> Option<(&'a [u8], ParsedQuery)> {
+    if !orig.header.rd() {
+        return None;
     }
-
-    #[inline]
-    fn retained_bytes(&self) -> usize {
-        let inflight_queries: usize = self.inflight.iter().map(|q| q.raw_query.len()).sum();
-        let inflight_vec = self
-            .inflight
-            .capacity()
-            .saturating_mul(core::mem::size_of::<InflightUdpQuery>());
-        self.reply_buf.len()
-            + self.tx_scratch.capacity()
-            + self.rx_scratch.capacity()
-            + self.poll_set.retained_bytes()
-            + inflight_vec
-            + inflight_queries
+    let target = extract_terminal_cname_target(chain)?;
+    let n = encode_query(
+        orig.header.id,
+        &target,
+        orig.qtype,
+        orig.qclass,
+        orig.has_edns().then_some(cap),
+        out,
+    )
+    .ok()?;
+    let packet = out.get_mut(..n)?;
+    let mut q = *orig;
+    q.qname = target;
+    q.header.flags &= 0x0130; // RD, AD, CD
+    q.header.ancount = 0;
+    q.header.nscount = 0;
+    q.header.arcount = u16::from(q.edns_present);
+    if !q.header.write_to(packet) {
+        return None;
     }
-
-    #[inline]
-    fn shrink_if_idle(&mut self) {
-        if self.inflight.is_empty() {
-            if self.inflight.capacity() > 32 {
-                self.inflight.shrink_to(16);
-            }
-            self.poll_set.shrink_if_idle();
-        }
+    if q.has_edns() {
+        q.edns.udp_payload_size = cap;
+        q.edns.ext_rcode = 0;
+        write_u16_be(packet, n - 4, q.edns.flags);
     }
-
-    /// Starts sending `query` to the first reachable upstream starting at
-    /// `start_idx`, returning `Some(InflightUdpQuery)` on success or `None` if
-    /// CSPRNG/parse/all upstreams failed.
-    fn dispatch_upstream(
-        &mut self,
-        query: &[u8],
-        parsed_q: &ParsedQuery,
-        effective_budget: u16,
-        start_idx: usize,
-        ctx: &WorkerCtx,
-    ) -> Option<(UdpSocket, SocketAddr, u16, usize, Instant)> {
-        self.tx_scratch.resize_zeroed(query.len());
-        self.tx_scratch.as_mut_slice().copy_from_slice(query);
-        if parsed_q.has_edns() {
-            clamp_query_edns_udp_size(self.tx_scratch.as_mut_slice(), effective_budget);
-        }
-
-        let upstreams_tail = ctx.upstreams.get(start_idx..)?;
-        for (rel_idx, &upstream) in upstreams_tail.iter().enumerate() {
-            if ctx.shutdown.load(Ordering::Acquire) {
-                return None;
-            }
-            let Ok(remapped_id) = self.rng.next_txid(parsed_q.header.id) else {
-                return None;
-            };
-            write_u16_be(self.tx_scratch.as_mut_slice(), 0, remapped_id);
-
-            // RFC 5452 §9.2: bind a fresh ephemeral non-blocking UDP socket per
-            // forwarded query so the kernel randomizes source ports per query.
-            let bind_addr = match upstream.ip() {
-                IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-                IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
-            };
-            let Ok(sock) = UdpSocket::bind(bind_addr) else {
-                continue;
-            };
-            if sock.set_nonblocking(true).is_err() {
-                continue;
-            }
-            if sock.send_to(self.tx_scratch.as_slice(), upstream).is_err() {
-                continue;
-            }
-            let deadline = Instant::now() + ctx.upstream_timeout;
-            return Some((sock, upstream, remapped_id, start_idx + rel_idx, deadline));
-        }
-        None
-    }
-
-    /// Admits one queued UDP query into the multiplexed in-flight table (or
-    /// answers directly from the cache / emits immediate `SERVFAIL` on saturation
-    /// or dispatch failure).
-    #[allow(clippy::too_many_lines)]
-    fn admit_query(
-        &mut self,
-        reply_socket: &UdpSocket,
-        client_peer: SocketAddr,
-        query: &[u8],
-        is_cname_chase: bool,
-        ctx: &WorkerCtx,
-    ) -> bool {
-        let mut chase_query_buf = [0u8; MAX_EDNS_UDP_PAYLOAD];
-        let mut cname_chase: Option<Box<CnameChaseCtx>> = None;
-        let effective_query: &[u8] = if is_cname_chase {
-            let ParseOutcome::Query(orig_parsed) = parse_query(query) else {
-                return false;
-            };
-            let catalog = ctx.catalog.load();
-            let mut cname_buf = [0u8; MAX_EDNS_UDP_PAYLOAD];
-            let outcome =
-                catalog.resolve_packet(query, Transport::Udp, ctx.edns_cap, true, &mut cname_buf);
-            drop(catalog);
-            let ResolveOutcome::Responded { len, .. } = outcome else {
-                return false;
-            };
-            let Some(cname_slice) = cname_buf.get(..len) else {
-                return false;
-            };
-            let Some(target) = extract_terminal_cname_target(cname_slice) else {
-                crate::mmsg::send_udp_nonblocking(reply_socket, cname_slice, client_peer);
-                return false;
-            };
-            let edns = orig_parsed.has_edns().then_some(ctx.edns_cap);
-            let Ok(chase_len) = encode_query(
-                orig_parsed.header.id,
-                &target,
-                orig_parsed.qtype,
-                orig_parsed.qclass,
-                edns,
-                &mut chase_query_buf,
-            ) else {
-                crate::mmsg::send_udp_nonblocking(reply_socket, cname_slice, client_peer);
-                return false;
-            };
-            let Some(chase_slice) = chase_query_buf.get(..chase_len) else {
-                crate::mmsg::send_udp_nonblocking(reply_socket, cname_slice, client_peer);
-                return false;
-            };
-            cname_chase = Some(Box::new(CnameChaseCtx {
-                orig_parsed,
-                cname_resp: Box::from(cname_slice),
-            }));
-            chase_slice
-        } else {
-            query
-        };
-
-        let ParseOutcome::Query(parsed_q) = parse_query(effective_query) else {
-            ctx.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
-            self.send_servfail(reply_socket, client_peer, query, ctx);
-            return false;
-        };
-
-        let downstream_budget = if parsed_q.has_edns() {
-            parsed_q.edns.effective_udp_payload(ctx.edns_cap)
-        } else {
-            MAX_UDP_PAYLOAD_LEGACY
-        };
-        let effective_budget = downstream_budget.min(self.reply_buf.len());
-        let budget_u16 = u16::try_from(effective_budget).unwrap_or(MAX_UDP_PAYLOAD_LEGACY_U16);
-
-        // Coalesce duplicate burst misses if an earlier in-flight query populated the cache.
-        if ctx.upstream_cache.is_enabled() {
-            if let Some(chase) = cname_chase.as_deref() {
-                let mut cached_upstream = [0u8; MAX_EDNS_UDP_PAYLOAD];
-                if let Some(hit) = ctx.upstream_cache.lookup(
-                    effective_query,
-                    &parsed_q,
-                    effective_budget,
-                    &mut cached_upstream,
-                    Instant::now(),
-                ) {
-                    ctx.stats
-                        .upstream_cache_hits
-                        .fetch_add(1, Ordering::Relaxed);
-                    let stitched = cached_upstream.get(..hit.len).and_then(|up| {
-                        stitch_cname_and_upstream(
-                            &chase.orig_parsed,
-                            &chase.cname_resp,
-                            up,
-                            Transport::Udp,
-                            ctx.edns_cap,
-                            &mut self.reply_buf,
-                        )
-                    });
-                    if let Some((out_len, rcode, truncated)) = stitched {
-                        if truncated {
-                            ctx.stats.truncated.fetch_add(1, Ordering::Relaxed);
-                        }
-                        ctx.stats.record_outcome(rcode, 0);
-                        if let Some(payload) = self.reply_buf.get(..out_len) {
-                            crate::mmsg::send_udp_nonblocking(reply_socket, payload, client_peer);
-                        }
-                    } else {
-                        ctx.stats.record_outcome(Rcode::NOERROR, 0);
-                        crate::mmsg::send_udp_nonblocking(
-                            reply_socket,
-                            &chase.cname_resp,
-                            client_peer,
-                        );
-                    }
-                    return true;
-                }
-            } else if let Some(hit) = ctx.upstream_cache.lookup(
-                effective_query,
-                &parsed_q,
-                effective_budget,
-                &mut self.reply_buf,
-                Instant::now(),
-            ) {
-                ctx.stats
-                    .upstream_cache_hits
-                    .fetch_add(1, Ordering::Relaxed);
-                ctx.stats.record_outcome(hit.rcode, hit.outcome_flags);
-                if let Some(payload) = self.reply_buf.get(..hit.len) {
-                    crate::mmsg::send_udp_nonblocking(reply_socket, payload, client_peer);
-                }
-                return true;
-            }
-        }
-
-        if self.inflight.len() >= UDP_FORWARD_MAX_INFLIGHT {
-            ctx.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
-            if let Some(chase) = cname_chase {
-                crate::mmsg::send_udp_nonblocking(reply_socket, &chase.cname_resp, client_peer);
-            } else {
-                self.send_servfail(reply_socket, client_peer, query, ctx);
-            }
-            return false;
-        }
-
-        ctx.stats.upstream_forwarded.fetch_add(1, Ordering::Relaxed);
-
-        let Some((sock, upstream, remapped_id, used_idx, deadline)) =
-            self.dispatch_upstream(effective_query, &parsed_q, budget_u16, 0, ctx)
-        else {
-            if !ctx.shutdown.load(Ordering::Acquire) {
-                ctx.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
-                if let Some(chase) = cname_chase {
-                    crate::mmsg::send_udp_nonblocking(reply_socket, &chase.cname_resp, client_peer);
-                } else {
-                    self.send_servfail(reply_socket, client_peer, query, ctx);
-                }
-            }
-            return false;
-        };
-
-        let cacheable = u8::from(
-            ctx.upstream_cache.is_enabled() && query_is_cacheable(effective_query, &parsed_q),
-        );
-        self.inflight.push(InflightUdpQuery {
-            sock,
-            client_peer,
-            upstream,
-            parsed_q,
-            raw_query: Box::from(effective_query),
-            deadline,
-            effective_budget: budget_u16,
-            remapped_id,
-            upstream_idx: used_idx,
-            cacheable,
-            cname_chase,
-        });
-        true
-    }
-
-    fn send_servfail(
-        &mut self,
-        reply_socket: &UdpSocket,
-        client_peer: SocketAddr,
-        query: &[u8],
-        ctx: &WorkerCtx,
-    ) {
-        if let Some(len) = build_fallback_rcode(
-            query,
-            Transport::Udp,
-            ctx.edns_cap,
-            true,
-            Rcode::SERVFAIL,
-            &mut self.reply_buf,
-            &ctx.stats,
-        ) {
-            if let Some(payload) = self.reply_buf.get(..len) {
-                crate::mmsg::send_udp_nonblocking(reply_socket, payload, client_peer);
-            }
-        }
-    }
-
-    /// Retries slot `idx` on the next configured upstream, or emits `SERVFAIL`
-    /// and removes the slot if all upstreams are exhausted.
-    fn fail_or_advance_slot(&mut self, idx: usize, reply_socket: &UdpSocket, ctx: &WorkerCtx) {
-        let Some(slot) = self.inflight.get(idx) else {
-            return;
-        };
-        let next_idx = slot.upstream_idx.saturating_add(1);
-        if next_idx < ctx.upstreams.len() {
-            let parsed_q = slot.parsed_q;
-            let budget_u16 = slot.effective_budget;
-            let raw_copy = slot.raw_query.clone();
-            if let Some((sock, upstream, remapped_id, used_idx, deadline)) =
-                self.dispatch_upstream(&raw_copy, &parsed_q, budget_u16, next_idx, ctx)
-            {
-                if let Some(mut_slot) = self.inflight.get_mut(idx) {
-                    mut_slot.sock = sock;
-                    mut_slot.upstream = upstream;
-                    mut_slot.remapped_id = remapped_id;
-                    mut_slot.upstream_idx = used_idx;
-                    mut_slot.deadline = deadline;
-                    return;
-                }
-            }
-        }
-
-        let removed = self.inflight.swap_remove(idx);
-        if !ctx.shutdown.load(Ordering::Acquire) {
-            ctx.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
-            if let Some(chase) = removed.cname_chase {
-                crate::mmsg::send_udp_nonblocking(
-                    reply_socket,
-                    &chase.cname_resp,
-                    removed.client_peer,
-                );
-            } else {
-                self.send_servfail(reply_socket, removed.client_peer, &removed.raw_query, ctx);
-            }
-        }
-    }
-
-    /// Expires any in-flight queries whose deadline has elapsed at `now`.
-    fn expire_deadlines(&mut self, now: Instant, reply_socket: &UdpSocket, ctx: &WorkerCtx) {
-        let mut idx = self.inflight.len();
-        while idx > 0 {
-            idx -= 1;
-            let expired = self.inflight.get(idx).is_some_and(|s| now >= s.deadline);
-            if expired {
-                self.fail_or_advance_slot(idx, reply_socket, ctx);
-            }
-        }
-    }
-
-    /// Drains up to [`UDP_MUX_MAX_RECV_PER_SLOT`] readable datagrams on
-    /// in-flight slot `idx`, returning `true` if deferred work remains on the
-    /// socket so the caller polls with zero timeout.
-    #[allow(clippy::too_many_lines)]
-    fn handle_ready_slot(&mut self, idx: usize, reply_socket: &UdpSocket, ctx: &WorkerCtx) -> bool {
-        enum SlotAction {
-            Continue {
-                budget_hit: bool,
-            },
-            Done,
-            Completed {
-                reply_len: usize,
-                cache_insert: bool,
-            },
-            FailAdvance,
-        }
-
-        self.rx_scratch.resize_zeroed(UPSTREAM_UDP_RX_BUF_LEN);
-        let action = {
-            let Self {
-                inflight,
-                rx_scratch,
-                reply_buf,
-                ..
-            } = self;
-            let mut processed = 0usize;
-            loop {
-                if ctx.shutdown.load(Ordering::Acquire) {
-                    break SlotAction::Done;
-                }
-                if processed >= UDP_MUX_MAX_RECV_PER_SLOT {
-                    break SlotAction::Continue { budget_hit: true };
-                }
-                let Some(slot) = inflight.get(idx) else {
-                    break SlotAction::Done;
-                };
-                if Instant::now() >= slot.deadline {
-                    break SlotAction::FailAdvance;
-                }
-                processed += 1;
-                match slot.sock.recv_from(rx_scratch.as_mut_slice()) {
-                    Ok((n, peer)) => {
-                        if peer != slot.upstream {
-                            continue;
-                        }
-                        let Some(reply) = rx_scratch.as_slice().get(..n) else {
-                            continue;
-                        };
-                        let Some(resp_hdr) =
-                            validate_upstream_reply(reply, slot.remapped_id, &slot.parsed_q)
-                        else {
-                            continue;
-                        };
-
-                        let effective_budget =
-                            usize::from(slot.effective_budget).min(reply_buf.len());
-                        if let Some(chase) = slot.cname_chase.as_deref() {
-                            if let Some((out_len, rcode, truncated)) = stitch_cname_and_upstream(
-                                &chase.orig_parsed,
-                                &chase.cname_resp,
-                                reply,
-                                Transport::Udp,
-                                ctx.edns_cap,
-                                reply_buf,
-                            ) {
-                                if truncated || resp_hdr.tc() {
-                                    ctx.stats.truncated.fetch_add(1, Ordering::Relaxed);
-                                }
-                                ctx.stats.record_outcome(rcode, 0);
-                                if let Some(payload) = reply_buf.get(..out_len) {
-                                    crate::mmsg::send_udp_nonblocking(
-                                        reply_socket,
-                                        payload,
-                                        slot.client_peer,
-                                    );
-                                }
-                                break SlotAction::Completed {
-                                    reply_len: n,
-                                    cache_insert: slot.cacheable != 0 && !resp_hdr.tc(),
-                                };
-                            }
-                            ctx.stats.record_outcome(Rcode::NOERROR, 0);
-                            crate::mmsg::send_udp_nonblocking(
-                                reply_socket,
-                                &chase.cname_resp,
-                                slot.client_peer,
-                            );
-                            break SlotAction::Completed {
-                                reply_len: 0,
-                                cache_insert: false,
-                            };
-                        }
-                        if n <= effective_budget {
-                            if let Some(dst) = reply_buf.get_mut(..n) {
-                                dst.copy_from_slice(reply);
-                                write_u16_be(dst, 0, slot.parsed_q.header.id);
-                                if resp_hdr.tc() {
-                                    ctx.stats.truncated.fetch_add(1, Ordering::Relaxed);
-                                }
-                                crate::mmsg::send_udp_nonblocking(
-                                    reply_socket,
-                                    dst,
-                                    slot.client_peer,
-                                );
-                                break SlotAction::Completed {
-                                    reply_len: n,
-                                    cache_insert: slot.cacheable != 0 && !resp_hdr.tc(),
-                                };
-                            }
-                            break SlotAction::Completed {
-                                reply_len: 0,
-                                cache_insert: false,
-                            };
-                        }
-
-                        // Upstream answer exceeded downstream UDP budget: emit well-formed TC=1.
-                        if let Some(mut rb) = ResponseBuilder::new(
-                            reply_buf,
-                            &slot.parsed_q,
-                            Transport::Udp,
-                            ctx.edns_cap,
-                            false,
-                            true,
-                        ) {
-                            rb.set_rcode(resp_hdr.rcode_low4());
-                            rb.set_truncated();
-                            let len = rb.finish();
-                            ctx.stats.truncated.fetch_add(1, Ordering::Relaxed);
-                            if let Some(payload) = reply_buf.get(..len) {
-                                crate::mmsg::send_udp_nonblocking(
-                                    reply_socket,
-                                    payload,
-                                    slot.client_peer,
-                                );
-                            }
-                        }
-                        break SlotAction::Completed {
-                            reply_len: 0,
-                            cache_insert: false,
-                        };
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        break SlotAction::Continue { budget_hit: false };
-                    }
-                    Err(_) => break SlotAction::FailAdvance,
-                }
-            }
-        };
-
-        match action {
-            SlotAction::Continue { budget_hit } => budget_hit,
-            SlotAction::Done => false,
-            SlotAction::Completed {
-                reply_len,
-                cache_insert,
-            } => {
-                let removed = self.inflight.swap_remove(idx);
-                if cache_insert {
-                    let cache_src = if removed.cname_chase.is_some() {
-                        self.rx_scratch.as_slice().get(..reply_len)
-                    } else {
-                        self.reply_buf.get(..reply_len)
-                    };
-                    if let Some(payload) = cache_src {
-                        ctx.upstream_cache.insert(
-                            &removed.raw_query,
-                            &removed.parsed_q,
-                            payload,
-                            Instant::now(),
-                        );
-                    }
-                }
-                false
-            }
-            SlotAction::FailAdvance => {
-                self.fail_or_advance_slot(idx, reply_socket, ctx);
-                false
-            }
-        }
-    }
-
-    /// Computes the `poll(2)` timeout in milliseconds (`-1` when idle so the
-    /// thread sleeps with zero CPU wakeups until `wake_pipe` fires).
-    fn next_poll_timeout_ms(&self, now: Instant) -> i32 {
-        let Some(earliest) = self.inflight.iter().map(|s| s.deadline).min() else {
-            return -1;
-        };
-        let Some(remaining) = earliest.checked_duration_since(now) else {
-            return 0;
-        };
-        if remaining.is_zero() {
-            return 0;
-        }
-        let max_i32 = u128::try_from(i32::MAX).unwrap_or(2_147_483_647);
-        i32::try_from(remaining.as_millis().max(1).min(max_i32)).unwrap_or(50)
-    }
+    Some((packet, q))
 }
 
 /// Validates an upstream DNS reply per RFC 5452 §§9.1–9.2:
@@ -1733,7 +1132,11 @@ fn validate_upstream_reply(
     if qtype_raw != expected_query.qtype.code() || qclass_raw != expected_query.qclass.code() {
         return None;
     }
-    if !resp_qname.eq_wire_ignore_ascii_case(expected_query.qname.wire_bytes()) {
+    // A first question cannot legally point backwards into another name.
+    // Require an uncompressed span before any in-place case echo.
+    if after_name != DNS_HEADER_LEN + expected_query.qname.wire_bytes().len()
+        || !resp_qname.eq_wire_ignore_ascii_case(expected_query.qname.wire_bytes())
+    {
         return None;
     }
     Some(hdr)
@@ -1813,7 +1216,7 @@ fn run_udp_worker(
             }
             ctx.stats.udp_queries.fetch_add(1, Ordering::Relaxed);
 
-            let outcome = resolve_slab_slot(
+            let (outcome, parsed) = resolve_slab_slot(
                 catalog,
                 &mut slab,
                 rx_idx,
@@ -1824,14 +1227,17 @@ fn run_udp_worker(
             match outcome {
                 ResolveOutcome::Responded { len, rcode, flags } => {
                     if recursion_available && (flags & OUTCOME_FLAG_CHASE_CNAME) != 0 {
+                        let Some(orig) = parsed.as_ref() else {
+                            continue;
+                        };
                         if let Some(stitched_len) =
-                            try_serve_cached_cname_udp(&mut slab, rx_idx, tx_count, len, ctx)
+                            try_serve_cached_cname_udp(&mut slab, rx_idx, tx_count, len, orig, ctx)
                         {
                             slab.commit_tx(tx_count, rx_idx, stitched_len);
                             tx_count += 1;
                             continue;
                         }
-                        if try_enqueue_cname_chase_udp(&mut slab, rx_idx, fwd_pool) {
+                        if try_enqueue_cname_chase_udp(&mut slab, rx_idx, orig, fwd_pool) {
                             enqueued_upstream = true;
                             continue;
                         }
@@ -1841,12 +1247,13 @@ fn run_udp_worker(
                     tx_count += 1;
                 }
                 ResolveOutcome::Upstream => {
-                    if let Some(len) = try_serve_cached_udp(&mut slab, rx_idx, tx_count, ctx) {
+                    let Some(q) = parsed.as_ref() else { continue };
+                    if let Some(len) = try_serve_cached_udp(&mut slab, rx_idx, tx_count, q, ctx) {
                         slab.commit_tx(tx_count, rx_idx, len);
                         tx_count += 1;
-                    } else if let Some(len) =
-                        enqueue_or_fallback_upstream_udp(&mut slab, rx_idx, tx_count, ctx, fwd_pool)
-                    {
+                    } else if let Some(len) = enqueue_or_fallback_upstream_udp(
+                        &mut slab, rx_idx, tx_count, q, ctx, fwd_pool,
+                    ) {
                         slab.commit_tx(tx_count, rx_idx, len);
                         tx_count += 1;
                     } else {
@@ -1875,23 +1282,17 @@ fn try_serve_cached_udp(
     slab: &mut UdpBatchSlab,
     rx_idx: usize,
     tx_idx: usize,
+    parsed_q: &ParsedQuery,
     ctx: &WorkerCtx,
 ) -> Option<usize> {
     if ctx.upstreams.is_empty() || !ctx.upstream_cache.is_enabled() {
         return None;
     }
     let (rx, tx_buf) = slab.split_rx_tx_mut(rx_idx, tx_idx);
-    let ParseOutcome::Query(parsed_q) = parse_query(rx) else {
-        return None;
-    };
-    let budget = if parsed_q.has_edns() {
-        parsed_q.edns.effective_udp_payload(ctx.edns_cap)
-    } else {
-        MAX_UDP_PAYLOAD_LEGACY
-    };
+    let budget = udp_budget(parsed_q, ctx.edns_cap);
     let hit = ctx
         .upstream_cache
-        .lookup(rx, &parsed_q, budget, tx_buf, Instant::now())?;
+        .lookup(rx, parsed_q, budget, tx_buf, Instant::now())?;
     ctx.stats
         .upstream_cache_hits
         .fetch_add(1, Ordering::Relaxed);
@@ -1906,121 +1307,40 @@ fn resolve_slab_slot(
     tx_idx: usize,
     edns_cap: u16,
     recursion_available: bool,
-) -> ResolveOutcome {
+) -> (ResolveOutcome, Option<ParsedQuery>) {
     let (rx, tx) = slab.split_rx_tx_mut(rx_idx, tx_idx);
-    catalog.resolve_packet(rx, Transport::Udp, edns_cap, recursion_available, tx)
+    let parsed = parse_query(rx);
+    let outcome =
+        catalog.resolve_parsed(&parsed, Transport::Udp, edns_cap, recursion_available, tx);
+    let query = match parsed {
+        ParseOutcome::Query(q) => Some(q),
+        _ => None,
+    };
+    (outcome, query)
 }
 
 fn enqueue_or_fallback_upstream_udp(
     slab: &mut UdpBatchSlab,
     rx_idx: usize,
     tx_idx: usize,
+    q: &ParsedQuery,
     ctx: &WorkerCtx,
     fwd_pool: Option<&UdpForwardPool>,
 ) -> Option<usize> {
-    let Some(pool) = fwd_pool else {
-        let (rx, tx_buf) = slab.split_rx_tx_mut(rx_idx, tx_idx);
-        return build_fallback_rcode(
-            rx,
-            Transport::Udp,
-            ctx.edns_cap,
-            false,
-            ctx.no_upstream_rcode,
-            tx_buf,
-            &ctx.stats,
-        );
+    let rcode = if let Some(pool) = fwd_pool {
+        if slab
+            .rx_peer_addr(rx_idx)
+            .is_some_and(|peer| pool.try_enqueue_flagged(peer, slab.rx_packet(rx_idx), Some(q), 0))
+        {
+            return None;
+        }
+        ctx.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
+        Rcode::SERVFAIL
+    } else {
+        ctx.no_upstream_rcode
     };
-
-    let peer = slab.rx_peer_addr(rx_idx);
-    let (rx, tx_buf) = slab.split_rx_tx_mut(rx_idx, tx_idx);
-    pool.enqueue_or_servfail(peer, rx, ctx.edns_cap, tx_buf, &ctx.stats)
-}
-
-fn run_udp_forward_mux(
-    reply_socket: &UdpSocket,
-    pool: &UdpForwardPool,
-    wake_pipe: &WakePipe,
-    ctx: &WorkerCtx,
-) {
-    let mut mux = UdpMuxForwarder::new();
-    let mut mem_guard = PoolBytesGuard::new(&ctx.retained_pool_bytes, mux.retained_bytes());
-
-    let mut deferred_work = false;
-    while !ctx.shutdown.load(Ordering::Acquire) {
-        // 1. Admit a bounded batch of newly queued queries so sustained traffic
-        //    cannot starve ready upstream responses or deadline expiration.
-        let mut admitted = 0usize;
-        let mut admit_budget_hit = false;
-        while let Some(lease) = pool.try_pop() {
-            if ctx.shutdown.load(Ordering::Acquire) {
-                return;
-            }
-            mux.admit_query(
-                reply_socket,
-                lease.peer(),
-                lease.query(),
-                lease.is_cname_chase(),
-                ctx,
-            );
-            admitted += 1;
-            if admitted >= UDP_MUX_MAX_ADMIT_PER_TICK {
-                admit_budget_hit = true;
-                break;
-            }
-        }
-
-        // 2. Expire any in-flight queries that have hit their per-upstream timeout.
-        let now = Instant::now();
-        mux.expire_deadlines(now, reply_socket, ctx);
-        mux.shrink_if_idle();
-        mem_guard.update(mux.retained_bytes());
-
-        if ctx.shutdown.load(Ordering::Acquire) {
-            break;
-        }
-
-        // 3. Register wake pipe + all active in-flight UDP sockets in `poll(2)`.
-        mux.poll_set.clear();
-        mux.poll_set.push_read(wake_pipe.read_raw_fd());
-        for entry in &mux.inflight {
-            mux.poll_set.push_read(entry.sock.as_raw_fd());
-        }
-        let timeout_ms = if admit_budget_hit || deferred_work {
-            0
-        } else {
-            mux.next_poll_timeout_ms(Instant::now())
-        };
-        deferred_work = false;
-        if mux.poll_set.poll(timeout_ms).is_err() {
-            if ctx.shutdown.load(Ordering::Acquire) {
-                break;
-            }
-            continue;
-        }
-
-        if ctx.shutdown.load(Ordering::Acquire) {
-            break;
-        }
-
-        if mux.poll_set.is_readable(0) {
-            wake_pipe.drain();
-        }
-
-        // 4. Process ready in-flight sockets in reverse order so `swap_remove(idx)`
-        //    never invalidates indices `< idx` still pending inspection in `poll_set`.
-        let mut idx = mux.inflight.len();
-        while idx > 0 {
-            idx -= 1;
-            let poll_idx = idx + 1;
-            if (mux.poll_set.is_readable(poll_idx) || mux.poll_set.has_error(poll_idx))
-                && mux.handle_ready_slot(idx, reply_socket, ctx)
-            {
-                deferred_work = true;
-            }
-        }
-        mux.shrink_if_idle();
-        mem_guard.update(mux.retained_bytes());
-    }
+    let (_, tx) = slab.split_rx_tx_mut(rx_idx, tx_idx);
+    udp_error(q, rcode, tx, ctx)
 }
 
 fn build_fallback_rcode(
@@ -2051,179 +1371,6 @@ fn build_fallback_rcode(
             (len > 0).then_some(len)
         }
         ParseOutcome::Drop => None,
-    }
-}
-
-// ============================================================================
-// Bounded-Concurrency TCP Accept & Pooled Connection Workers (RFC 1035 / 5625)
-// ============================================================================
-
-fn run_tcp_accept_worker(listener: &TcpListener, queue: &BoundedQueue<TcpStream>, ctx: &WorkerCtx) {
-    for incoming in listener.incoming() {
-        if ctx.shutdown.load(Ordering::Acquire) {
-            break;
-        }
-        let Ok(stream) = incoming else {
-            if ctx.shutdown.load(Ordering::Acquire) {
-                break;
-            }
-            continue;
-        };
-        if ctx.shutdown.load(Ordering::Acquire) {
-            break;
-        }
-        // Bounded concurrency cap: drop excess connections cleanly if saturated.
-        drop(queue.try_push(stream));
-    }
-}
-
-fn reset_tcp_worker_buffers(
-    rx_buf: &mut ScratchBuf,
-    tx_buf: &mut ScratchBuf,
-    forwarder: &mut UpstreamForwarder,
-    mem_guard: &mut PoolBytesGuard<'_>,
-) {
-    rx_buf.reset_capped(TCP_RETAIN_BYTES);
-    tx_buf.reset_capped(TCP_RETAIN_BYTES);
-    forwarder.reset_capped(TCP_RETAIN_BYTES);
-    mem_guard.update(rx_buf.capacity() + tx_buf.capacity() + forwarder.retained_bytes());
-}
-
-fn run_tcp_pool_worker(queue: &BoundedQueue<TcpStream>, ctx: &WorkerCtx) {
-    let mut forwarder = UpstreamForwarder::new_tcp();
-    let mut rx_buf = ScratchBuf::with_capacity(2048);
-    let mut tx_buf = ScratchBuf::with_capacity(TCP_RETAIN_BYTES);
-    let mut mem_guard = PoolBytesGuard::new(
-        &ctx.retained_pool_bytes,
-        rx_buf.capacity() + tx_buf.capacity() + forwarder.retained_bytes(),
-    );
-
-    while let Some(mut stream) = queue.pop() {
-        if ctx.shutdown.load(Ordering::Acquire) {
-            break;
-        }
-        drop(stream.set_nodelay(true));
-        serve_tcp_connection(
-            &mut stream,
-            ctx,
-            &mut forwarder,
-            &mut rx_buf,
-            &mut tx_buf,
-            &mut mem_guard,
-        );
-        reset_tcp_worker_buffers(&mut rx_buf, &mut tx_buf, &mut forwarder, &mut mem_guard);
-    }
-}
-
-fn serve_tcp_connection(
-    stream: &mut TcpStream,
-    ctx: &WorkerCtx,
-    forwarder: &mut UpstreamForwarder,
-    rx_buf: &mut ScratchBuf,
-    tx_buf: &mut ScratchBuf,
-    mem_guard: &mut PoolBytesGuard<'_>,
-) {
-    let recursion_available = !ctx.upstreams.is_empty();
-    let mut len_hdr = [0u8; 2];
-
-    for _ in 0..MAX_TCP_QUERIES_PER_CONN {
-        if ctx.shutdown.load(Ordering::Acquire) {
-            return;
-        }
-        let frame_deadline = Instant::now() + ctx.upstream_timeout;
-        if !read_exact_deadline(stream, &mut len_hdr, frame_deadline, &ctx.shutdown) {
-            return;
-        }
-        let msg_len = usize::from(u16::from_be_bytes(len_hdr));
-        if msg_len == 0 {
-            return;
-        }
-        rx_buf.resize_zeroed(msg_len);
-        if !read_exact_deadline(stream, rx_buf.as_mut_slice(), frame_deadline, &ctx.shutdown) {
-            reset_tcp_worker_buffers(rx_buf, tx_buf, forwarder, mem_guard);
-            return;
-        }
-        ctx.stats.tcp_queries.fetch_add(1, Ordering::Relaxed);
-
-        // Load the live catalog per framed TCP request and drop the `Arc` right
-        // after resolution so neither idle TCP pool workers nor idle persistent
-        // connections pin stale `Arc<DnsCatalog>` snapshots across swaps.
-        let catalog = ctx.catalog.load();
-
-        // Start in the steady-state 4 KiB buffer (covers >99.9% of TCP DNS
-        // replies with zero reallocation); only grow transiently to 65,535 B
-        // when an authoritative reply truncates or an upstream frame is larger.
-        tx_buf.resize_zeroed(TCP_RETAIN_BYTES);
-        let initial_outcome = catalog.resolve_packet(
-            rx_buf.as_slice(),
-            Transport::Tcp,
-            ctx.edns_cap,
-            recursion_available,
-            tx_buf.as_mut_slice(),
-        );
-        let outcome = match initial_outcome {
-            ResolveOutcome::Responded { flags, .. } if (flags & OUTCOME_FLAG_TRUNCATED) != 0 => {
-                tx_buf.resize_zeroed(MAX_TCP_MESSAGE_LEN);
-                catalog.resolve_packet(
-                    rx_buf.as_slice(),
-                    Transport::Tcp,
-                    ctx.edns_cap,
-                    recursion_available,
-                    tx_buf.as_mut_slice(),
-                )
-            }
-            other => other,
-        };
-        drop(catalog);
-
-        let resp_len = match outcome {
-            ResolveOutcome::Responded { len, rcode, flags } => {
-                if recursion_available && (flags & OUTCOME_FLAG_CHASE_CNAME) != 0 {
-                    match chase_cname_tcp(rx_buf.as_slice(), len, ctx, forwarder, tx_buf) {
-                        ForwardOutcome::Reply(n) => Some(n),
-                        ForwardOutcome::Aborted => {
-                            reset_tcp_worker_buffers(rx_buf, tx_buf, forwarder, mem_guard);
-                            return;
-                        }
-                        ForwardOutcome::Failed => {
-                            ctx.stats.record_outcome(rcode, flags);
-                            Some(len)
-                        }
-                    }
-                } else {
-                    ctx.stats.record_outcome(rcode, flags);
-                    Some(len)
-                }
-            }
-            ResolveOutcome::Upstream => {
-                match handle_tcp_upstream(rx_buf.as_slice(), ctx, forwarder, tx_buf) {
-                    ForwardOutcome::Reply(n) => Some(n),
-                    ForwardOutcome::Aborted => {
-                        reset_tcp_worker_buffers(rx_buf, tx_buf, forwarder, mem_guard);
-                        return;
-                    }
-                    ForwardOutcome::Failed => None,
-                }
-            }
-            ResolveOutcome::Drop => {
-                reset_tcp_worker_buffers(rx_buf, tx_buf, forwarder, mem_guard);
-                return;
-            }
-        };
-
-        let write_ok = resp_len.is_some_and(|len| {
-            tx_buf.as_slice().get(..len).is_some_and(|payload| {
-                let write_deadline = Instant::now() + ctx.upstream_timeout;
-                write_framed_deadline(stream, payload, write_deadline, &ctx.shutdown)
-            })
-        });
-
-        // Release any transient >4 KiB buffers right after the frame completes.
-        reset_tcp_worker_buffers(rx_buf, tx_buf, forwarder, mem_guard);
-
-        if !write_ok {
-            return;
-        }
     }
 }
 
@@ -2401,40 +1548,20 @@ fn try_serve_cached_cname_udp(
     rx_idx: usize,
     tx_idx: usize,
     cname_len: usize,
+    orig_q: &ParsedQuery,
     ctx: &WorkerCtx,
 ) -> Option<usize> {
     if ctx.upstreams.is_empty() || !ctx.upstream_cache.is_enabled() {
         return None;
     }
     let (rx, tx_buf) = slab.split_rx_tx_mut(rx_idx, tx_idx);
-    let ParseOutcome::Query(orig_q) = parse_query(rx) else {
-        return None;
-    };
-    if !orig_q.header.rd() {
+    if !query_is_cacheable(rx, orig_q) {
         return None;
     }
     let cname_slice = tx_buf.get(..cname_len)?;
-    let target = extract_terminal_cname_target(cname_slice)?;
     let mut chase_q_buf = [0u8; MAX_EDNS_UDP_PAYLOAD];
-    let edns = orig_q.has_edns().then_some(ctx.edns_cap);
-    let chase_len = encode_query(
-        orig_q.header.id,
-        &target,
-        orig_q.qtype,
-        orig_q.qclass,
-        edns,
-        &mut chase_q_buf,
-    )
-    .ok()?;
-    let chase_q = chase_q_buf.get(..chase_len)?;
-    let ParseOutcome::Query(parsed_chase) = parse_query(chase_q) else {
-        return None;
-    };
-    let budget = if parsed_chase.has_edns() {
-        parsed_chase.edns.effective_udp_payload(ctx.edns_cap)
-    } else {
-        MAX_UDP_PAYLOAD_LEGACY
-    };
+    let (chase_q, parsed_chase) = chase_query(orig_q, cname_slice, ctx.edns_cap, &mut chase_q_buf)?;
+    let budget = udp_budget(&parsed_chase, ctx.edns_cap);
     let mut up_buf = [0u8; MAX_EDNS_UDP_PAYLOAD];
     let hit =
         ctx.upstream_cache
@@ -2445,7 +1572,7 @@ fn try_serve_cached_cname_udp(
         .get_mut(..cname_len)?
         .copy_from_slice(cname_slice);
     let (out_len, rcode, truncated) = stitch_cname_and_upstream(
-        &orig_q,
+        orig_q,
         cname_copy.get(..cname_len)?,
         up_slice,
         Transport::Udp,
@@ -2465,6 +1592,7 @@ fn try_serve_cached_cname_udp(
 fn try_enqueue_cname_chase_udp(
     slab: &mut UdpBatchSlab,
     rx_idx: usize,
+    orig_q: &ParsedQuery,
     fwd_pool: Option<&UdpForwardPool>,
 ) -> bool {
     let Some(pool) = fwd_pool else {
@@ -2474,250 +1602,10 @@ fn try_enqueue_cname_chase_udp(
         return false;
     };
     let rx = slab.rx_packet(rx_idx);
-    let ParseOutcome::Query(orig_q) = parse_query(rx) else {
-        return false;
-    };
     if !orig_q.header.rd() {
         return false;
     }
-    pool.try_enqueue_cname_chase(peer, rx)
-}
-
-fn chase_cname_tcp(
-    orig_query: &[u8],
-    cname_len: usize,
-    ctx: &WorkerCtx,
-    forwarder: &mut UpstreamForwarder,
-    tx_buf: &mut ScratchBuf,
-) -> ForwardOutcome {
-    let ParseOutcome::Query(orig_q) = parse_query(orig_query) else {
-        return ForwardOutcome::Failed;
-    };
-    if !orig_q.header.rd() {
-        return ForwardOutcome::Failed;
-    }
-    let Some(cname_slice) = tx_buf.as_slice().get(..cname_len) else {
-        return ForwardOutcome::Failed;
-    };
-    let Some(target) = extract_terminal_cname_target(cname_slice) else {
-        return ForwardOutcome::Failed;
-    };
-    let cname_copy: Box<[u8]> = Box::from(cname_slice);
-    let mut chase_q_buf = [0u8; MAX_EDNS_UDP_PAYLOAD];
-    let edns = orig_q.has_edns().then_some(ctx.edns_cap);
-    let Ok(chase_len) = encode_query(
-        orig_q.header.id,
-        &target,
-        orig_q.qtype,
-        orig_q.qclass,
-        edns,
-        &mut chase_q_buf,
-    ) else {
-        return ForwardOutcome::Failed;
-    };
-    let Some(chase_q) = chase_q_buf.get(..chase_len) else {
-        return ForwardOutcome::Failed;
-    };
-
-    ctx.stats.upstream_forwarded.fetch_add(1, Ordering::Relaxed);
-    let up_len = match forwarder.forward_tcp(chase_q, ctx, tx_buf) {
-        ForwardOutcome::Reply(n) => n,
-        ForwardOutcome::Aborted => return ForwardOutcome::Aborted,
-        ForwardOutcome::Failed => {
-            ctx.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
-            // Restore CNAME-only reply in `tx_buf` on upstream failure.
-            tx_buf.resize_zeroed(cname_copy.len());
-            tx_buf.as_mut_slice().copy_from_slice(&cname_copy);
-            return ForwardOutcome::Failed;
-        }
-    };
-    let Some(up_slice) = tx_buf.as_slice().get(..up_len) else {
-        return ForwardOutcome::Failed;
-    };
-    let up_copy: Box<[u8]> = Box::from(up_slice);
-    let stitch_cap = (cname_copy.len() + up_copy.len() + 256).min(MAX_TCP_MESSAGE_LEN);
-    tx_buf.resize_zeroed(stitch_cap.max(TCP_RETAIN_BYTES));
-    let Some((out_len, rcode, _truncated)) = stitch_cname_and_upstream(
-        &orig_q,
-        &cname_copy,
-        &up_copy,
-        Transport::Tcp,
-        ctx.edns_cap,
-        tx_buf.as_mut_slice(),
-    ) else {
-        tx_buf.resize_zeroed(cname_copy.len());
-        tx_buf.as_mut_slice().copy_from_slice(&cname_copy);
-        return ForwardOutcome::Failed;
-    };
-    ctx.stats.record_outcome(rcode, 0);
-    ForwardOutcome::Reply(out_len)
-}
-
-fn handle_tcp_upstream(
-    query: &[u8],
-    ctx: &WorkerCtx,
-    forwarder: &mut UpstreamForwarder,
-    tx_buf: &mut ScratchBuf,
-) -> ForwardOutcome {
-    if ctx.upstreams.is_empty() {
-        tx_buf.resize_zeroed(TCP_RETAIN_BYTES);
-        return build_fallback_rcode(
-            query,
-            Transport::Tcp,
-            ctx.edns_cap,
-            false,
-            ctx.no_upstream_rcode,
-            tx_buf.as_mut_slice(),
-            &ctx.stats,
-        )
-        .map_or(ForwardOutcome::Failed, ForwardOutcome::Reply);
-    }
-
-    // RFC 5625 §4.4.1: forward downstream TCP queries over upstream TCP!
-    ctx.stats.upstream_forwarded.fetch_add(1, Ordering::Relaxed);
-    match forwarder.forward_tcp(query, ctx, tx_buf) {
-        ForwardOutcome::Reply(n) => ForwardOutcome::Reply(n),
-        ForwardOutcome::Aborted => ForwardOutcome::Aborted,
-        ForwardOutcome::Failed => {
-            ctx.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
-            tx_buf.resize_zeroed(TCP_RETAIN_BYTES);
-            build_fallback_rcode(
-                query,
-                Transport::Tcp,
-                ctx.edns_cap,
-                true,
-                Rcode::SERVFAIL,
-                tx_buf.as_mut_slice(),
-                &ctx.stats,
-            )
-            .map_or(ForwardOutcome::Failed, ForwardOutcome::Reply)
-        }
-    }
-}
-
-/// Updates `stream`'s read timeout only when the effective slice changed
-/// (avoids a `setsockopt` syscall on every partial read while `remaining >= SHUTDOWN_POLL_SLICE`).
-fn sync_read_timeout(stream: &TcpStream, cur: &mut Option<Duration>, next: Duration) -> bool {
-    if *cur == Some(next) {
-        return true;
-    }
-    if stream.set_read_timeout(Some(next)).is_err() {
-        return false;
-    }
-    *cur = Some(next);
-    true
-}
-
-/// Updates `stream`'s write timeout only when the effective slice changed.
-fn sync_write_timeout(stream: &TcpStream, cur: &mut Option<Duration>, next: Duration) -> bool {
-    if *cur == Some(next) {
-        return true;
-    }
-    if stream.set_write_timeout(Some(next)).is_err() {
-        return false;
-    }
-    *cur = Some(next);
-    true
-}
-
-/// Reads exactly `dst.len()` bytes before an absolute `deadline`, polling in
-/// short timeout slices so server `shutdown` interrupts idle/slow peers promptly.
-fn read_exact_deadline(
-    stream: &mut TcpStream,
-    mut dst: &mut [u8],
-    deadline: Instant,
-    shutdown: &AtomicBool,
-) -> bool {
-    let mut applied_timeout = None;
-    while !dst.is_empty() {
-        if shutdown.load(Ordering::Acquire) {
-            return false;
-        }
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return false;
-        };
-        if remaining.is_zero() {
-            return false;
-        }
-        let slice_timeout = remaining.min(SHUTDOWN_POLL_SLICE);
-        if !sync_read_timeout(stream, &mut applied_timeout, slice_timeout) {
-            return false;
-        }
-        match stream.read(dst) {
-            Ok(0) => return false,
-            Ok(n) => {
-                let Some(rest) = dst.get_mut(n..) else {
-                    return false;
-                };
-                dst = rest;
-            }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock
-                        | io::ErrorKind::TimedOut
-                        | io::ErrorKind::Interrupted
-                ) => {}
-            Err(_) => return false,
-        }
-    }
-    true
-}
-
-/// Writes a 2-byte big-endian length prefix followed by `payload` before an
-/// absolute `deadline` using vectored I/O (keeping the prefix out of `ScratchBuf`).
-fn write_framed_deadline(
-    stream: &mut TcpStream,
-    payload: &[u8],
-    deadline: Instant,
-    shutdown: &AtomicBool,
-) -> bool {
-    let Ok(len_u16) = u16::try_from(payload.len()) else {
-        return false;
-    };
-    let len_hdr = len_u16.to_be_bytes();
-    let total = 2 + payload.len();
-    let mut written: usize = 0;
-    let mut applied_timeout = None;
-
-    while written < total {
-        if shutdown.load(Ordering::Acquire) {
-            return false;
-        }
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return false;
-        };
-        if remaining.is_zero() {
-            return false;
-        }
-        let slice_timeout = remaining.min(SHUTDOWN_POLL_SLICE);
-        if !sync_write_timeout(stream, &mut applied_timeout, slice_timeout) {
-            return false;
-        }
-
-        let res = if written < 2 {
-            let hdr_rem = len_hdr.get(written..).unwrap_or(&[]);
-            let bufs = [IoSlice::new(hdr_rem), IoSlice::new(payload)];
-            stream.write_vectored(&bufs)
-        } else {
-            let body_rem = payload.get(written - 2..).unwrap_or(&[]);
-            stream.write(body_rem)
-        };
-
-        match res {
-            Ok(0) => return false,
-            Ok(n) => written += n,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock
-                        | io::ErrorKind::TimedOut
-                        | io::ErrorKind::Interrupted
-                ) => {}
-            Err(_) => return false,
-        }
-    }
-    true
+    pool.try_enqueue_flagged(peer, rx, Some(orig_q), 1)
 }
 
 fn wake_target(addr: SocketAddr) -> SocketAddr {
@@ -2741,14 +1629,6 @@ fn wake_udp_socket(addr: SocketAddr) {
     if let Ok(sock) = UdpSocket::bind(SocketAddr::new(bind_ip, 0)) {
         drop(sock.send_to(&[0u8], target));
     }
-}
-
-fn wake_tcp_listener(addr: SocketAddr) {
-    let target = wake_target(addr);
-    drop(TcpStream::connect_timeout(
-        &target,
-        Duration::from_millis(100),
-    ));
 }
 
 #[cfg(test)]
@@ -2805,18 +1685,22 @@ mod tests {
 
         let ctx = test_worker_ctx();
 
+        let ParseOutcome::Query(parsed) = parse_query(query_bytes) else {
+            panic!("valid query")
+        };
         // Multiplexed UDP forwarder fails closed on CSPRNG failure -> emits SERVFAIL.
         let client_sock = UdpSocket::bind("127.0.0.1:0").expect("bind client sock");
         client_sock
             .set_read_timeout(Some(Duration::from_secs(1)))
             .expect("set timeout");
         let reply_sock = UdpSocket::bind("127.0.0.1:0").expect("bind reply sock");
-        let mut udp_mux = UdpMuxForwarder::with_rng(TxidRng::with_filler(failing_csprng));
+        let mut udp_mux = udp::UdpMuxForwarder::with_rng(TxidRng::with_filler(failing_csprng));
         assert!(
             !udp_mux.admit_query(
                 &reply_sock,
                 client_sock.local_addr().expect("client addr"),
                 query_bytes,
+                &parsed,
                 false,
                 &ctx
             ),
@@ -2832,24 +1716,7 @@ mod tests {
         assert_eq!(ctx.stats.upstream_errors.load(Ordering::Relaxed), 1);
 
         // TCP upstream handler directly fails closed to SERVFAIL without connecting.
-        let mut tcp_fwd = UpstreamForwarder {
-            tx_scratch: ScratchBuf::new(),
-            rx_scratch: ScratchBuf::new(),
-            rng: TxidRng::with_filler(failing_csprng),
-        };
-        let mut tcp_out = ScratchBuf::with_capacity(TCP_RETAIN_BYTES);
-        let tcp_sf_len = match handle_tcp_upstream(query_bytes, &ctx, &mut tcp_fwd, &mut tcp_out) {
-            ForwardOutcome::Reply(n) => Some(n),
-            ForwardOutcome::Failed | ForwardOutcome::Aborted => None,
-        }
-        .expect("handle_tcp_upstream must return SERVFAIL Reply on CSPRNG failure");
-        let tcp_hdr = DnsHeader::parse(
-            tcp_out
-                .as_slice()
-                .get(..tcp_sf_len)
-                .expect("tcp servfail slice"),
-        )
-        .expect("valid tcp servfail header");
+        let tcp_hdr = tcp::test_failed_forward(query_bytes, &ctx, failing_csprng);
         assert_eq!(tcp_hdr.id, 0x4A4B);
         assert!(tcp_hdr.is_response());
         assert_eq!(tcp_hdr.rcode_low4(), Rcode::SERVFAIL);
@@ -2933,7 +1800,7 @@ mod tests {
         let udp_hdr = DnsHeader::parse(udp_resp.get(..n).expect("udp slice")).expect("udp header");
         assert_eq!(udp_hdr.rcode_low4(), Rcode::NOERROR);
 
-        // Warm up a TCP pool worker (short-lived) and keep a persistent TCP
+        // Warm up the TCP mux with a short-lived client and keep a persistent TCP
         // connection open and idle across the upcoming catalog swap.
         let tcp_addr = server.tcp_local_addr().expect("tcp enabled");
         {
@@ -2944,7 +1811,7 @@ mod tests {
         send_tcp_frame_and_check_noerror(&mut idle_persistent_tcp, &q1);
 
         // Swap cat1 -> cat2 with zero subsequent queries; all idle workers
-        // (4 TCP workers + 1 idle persistent TCP conn + 1 idle UDP worker) must
+        // (the TCP mux and the UDP worker) must
         // drop every strong reference to cat1 within a couple poll timeouts.
         let cat2 = build_single_svc_catalog("svc-v2", Ipv4Addr::new(10, 96, 2, 2));
         let weak2 = Arc::downgrade(&cat2);
@@ -3277,9 +2144,258 @@ mod tests {
         assert_eq!(hdr.rcode_low4(), Rcode::NOERROR);
         assert_eq!(hdr.ancount, 1);
 
+        // A different cold name must bypass the failed primary. Inspect the
+        // socket directly, without relying on a timing threshold.
+        dead_upstream.set_nonblocking(true).unwrap();
+        let mut packet = [0; MAX_EDNS_UDP_PAYLOAD];
+        dead_upstream
+            .recv_from(&mut packet)
+            .expect("one initial primary attempt");
+        let next = encode_a_query(0x999a, "second.ext.svc.example");
+        let reply = udp_query_roundtrip(server.udp_local_addr(), &next);
+        assert_eq!(DnsHeader::parse(&reply).unwrap().ancount, 1);
+        assert_eq!(
+            dead_upstream.recv_from(&mut packet).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
         drop(dead_upstream);
         server.shutdown();
         stop_mock.store(true, Ordering::Release);
         drop(mock_thread.join());
+    }
+    fn read_frame(stream: &mut TcpStream) -> Vec<u8> {
+        let mut prefix = [0; 2];
+        stream.read_exact(&mut prefix).unwrap();
+        let mut msg = vec![0; usize::from(u16::from_be_bytes(prefix))];
+        stream.read_exact(&mut msg).unwrap();
+        msg
+    }
+
+    fn write_frame(stream: &mut TcpStream, packet: &[u8]) {
+        stream
+            .write_all(&u16::try_from(packet.len()).unwrap().to_be_bytes())
+            .unwrap();
+        stream.write_all(packet).unwrap();
+    }
+
+    fn a_reply(query: &[u8], count: u16, tc: bool) -> Vec<u8> {
+        let ParseOutcome::Query(q) = parse_query(query) else {
+            panic!("valid query")
+        };
+        let mut out = vec![0; 8192];
+        let mut rb = ResponseBuilder::new(&mut out, &q, Transport::Tcp, 1232, false, true).unwrap();
+        for i in 0..count {
+            assert_eq!(
+                rb.add_answer_a(60, Ipv4Addr::from(u32::from(i) + 1)),
+                AppendOutcome::Added
+            );
+        }
+        if tc {
+            rb.set_truncated();
+        }
+        let len = rb.finish();
+        out.truncate(len);
+        out
+    }
+
+    fn tcp_client(server: &DnsServer) -> TcpStream {
+        let stream = TcpStream::connect(server.tcp_local_addr().unwrap()).unwrap();
+        stream.set_nodelay(true).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        stream
+    }
+
+    fn assert_echo(reply: &[u8], id: u16, name: &str) -> DnsHeader {
+        let hdr = DnsHeader::parse(reply).unwrap();
+        assert_eq!(hdr.id, id);
+        assert_eq!(hdr.rcode_low4(), Rcode::NOERROR);
+        let (echoed, _) = WireName::decode_from_packet(reply, DNS_HEADER_LEN).unwrap();
+        assert_eq!(
+            echoed.wire_bytes(),
+            WireName::from_dotted(name).unwrap().wire_bytes()
+        );
+        hdr
+    }
+
+    #[test]
+    fn tcp_idle_clients_and_stalled_upstream_leave_authoritative_queries_ready() {
+        let stalled = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut cfg = DnsServerConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
+        cfg.tcp_bind = Some(cfg.udp_bind);
+        cfg.upstreams.push(stalled.local_addr().unwrap());
+        cfg.upstream_timeout = Duration::from_secs(4);
+        let server =
+            DnsServer::start(cfg, build_single_svc_catalog("fast", Ipv4Addr::LOCALHOST)).unwrap();
+        let name = "fast.default.svc.cluster.local";
+        let mut idle = Vec::new();
+        for id in 10..18 {
+            let mut stream = tcp_client(&server);
+            send_tcp_frame_and_check_noerror(&mut stream, &encode_a_query(id, name));
+            if id == 17 {
+                stream.write_all(&[0]).unwrap();
+            }
+            idle.push(stream);
+        }
+        let mut slow = tcp_client(&server);
+        write_frame(&mut slow, &encode_a_query(1, "blackhole.ext.example"));
+        let mut fast = tcp_client(&server);
+        // Pipelined frames must remain ordered even with partial peer frames.
+        for id in 2..=3 {
+            write_frame(&mut fast, &encode_a_query(id, name));
+        }
+        for id in 2..=3 {
+            assert_eq!(assert_echo(&read_frame(&mut fast), id, name).ancount, 1);
+        }
+        server.shutdown();
+        drop(idle);
+    }
+
+    #[test]
+    fn tcp_reuses_stream_redials_after_eof_and_caches_only_full_answers() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut cfg = DnsServerConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
+        cfg.tcp_bind = Some(cfg.udp_bind);
+        cfg.upstreams.push(listener.local_addr().unwrap());
+        let mut catalog = crate::CatalogBuilder::new();
+        catalog.add_service(crate::ServiceRecord::external_name(
+            "default",
+            "alias",
+            "target.ext.example",
+        ));
+        let server = DnsServer::start(cfg, Arc::new(catalog.build().unwrap())).unwrap();
+        let mock = thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            first
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            for (count, tc) in [(1, true), (300, false)] {
+                let q = read_frame(&mut first);
+                let answer = a_reply(&q, count, tc);
+                write_frame(&mut first, &answer);
+            }
+            // The next miss must recover from EOF on the pooled stream.
+            drop(first);
+            let (mut second, _) = listener.accept().unwrap();
+            second
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let target = read_frame(&mut second);
+            let (name, _) = WireName::decode_from_packet(&target, DNS_HEADER_LEN).unwrap();
+            assert_eq!(
+                name.wire_bytes(),
+                WireName::from_dotted("target.ext.example")
+                    .unwrap()
+                    .wire_bytes()
+            );
+            write_frame(&mut second, &a_reply(&target, 1, false));
+        });
+        let mut client = tcp_client(&server);
+        let name = "large.ext.example";
+        write_frame(&mut client, &encode_a_query(1, name));
+        assert!(assert_echo(&read_frame(&mut client), 1, name).tc());
+        for (id, spelling) in [(2, name), (3, "LaRGE.Ext.Example")] {
+            write_frame(&mut client, &encode_a_query(id, spelling));
+            let reply = read_frame(&mut client);
+            assert!(reply.len() > TCP_RETAIN_BYTES);
+            let hdr = assert_echo(&reply, id, spelling);
+            assert_eq!(hdr.ancount, 300);
+            assert!(!hdr.tc());
+        }
+        for (id, spelling) in [
+            (4, "alias.default.svc.cluster.local"),
+            (5, "Alias.default.svc.cluster.local"),
+        ] {
+            write_frame(&mut client, &encode_a_query(id, spelling));
+            let hdr = assert_echo(&read_frame(&mut client), id, spelling);
+            assert_eq!(hdr.ancount, 2);
+            assert!(!hdr.tc());
+        }
+        mock.join().unwrap();
+        let stats = server.stats().snapshot();
+        assert_eq!(stats.upstream_cache_hits, 2);
+        assert_eq!(stats.upstream_forwarded, 3);
+        assert_eq!(stats.upstream_errors, 0);
+        server.shutdown();
+    }
+
+    #[test]
+    fn udp_singleflight_echoes_fifty_ids_cases_and_individual_edns_budgets() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").unwrap();
+        upstream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let mut cfg = DnsServerConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
+        cfg.upstreams.push(upstream.local_addr().unwrap());
+        cfg.upstream_cache = UpstreamCacheConfig::disabled();
+        let server = DnsServer::start(cfg, Arc::new(DnsCatalog::empty())).unwrap();
+        let mut clients = Vec::with_capacity(50);
+        let spelling = |id: u16| {
+            if id.is_multiple_of(2) {
+                "BuRst.ext.example"
+            } else {
+                "burst.EXT.example"
+            }
+        };
+        for id in 0..50 {
+            let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            let mut q = encode_a_query(id, spelling(id));
+            if id.is_multiple_of(3) {
+                let offset = q.len() - crate::wire::EDNS_OPT_RR_LEN + 3;
+                write_u16_be(&mut q, offset, 512);
+            }
+            client.send_to(&q, server.udp_local_addr()).unwrap();
+            clients.push((id, client));
+        }
+        // The distinct marker traverses the same queue after the burst, so
+        // the mock can release the answer after all waiters have joined.
+        let marker_client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        marker_client
+            .send_to(
+                &encode_a_query(99, "marker.ext.example"),
+                server.udp_local_addr(),
+            )
+            .unwrap();
+        let mut buf = [0; MAX_EDNS_UDP_PAYLOAD];
+        let (n, peer) = upstream.recv_from(&mut buf).unwrap();
+        let packet = buf.get(..n).unwrap();
+        let ParseOutcome::Query(q) = parse_query(packet) else {
+            panic!("valid query")
+        };
+        assert_eq!(q.edns.udp_payload_size, MAX_EDNS_UDP_PAYLOAD_U16);
+        let answer = a_reply(packet, 40, false);
+        let (n, marker_peer) = upstream.recv_from(&mut buf).unwrap();
+        let marker = buf.get(..n).unwrap();
+        let (name, _) = WireName::decode_from_packet(marker, DNS_HEADER_LEN).unwrap();
+        assert_eq!(
+            name.wire_bytes(),
+            WireName::from_dotted("marker.ext.example")
+                .unwrap()
+                .wire_bytes()
+        );
+        upstream.send_to(&answer, peer).unwrap();
+        upstream
+            .send_to(&a_reply(marker, 1, false), marker_peer)
+            .unwrap();
+        for (id, client) in clients {
+            let (n, _) = client.recv_from(&mut buf).unwrap();
+            let packet = buf.get(..n).unwrap();
+            let hdr = assert_echo(packet, id, spelling(id));
+            assert_eq!(hdr.tc(), id.is_multiple_of(3));
+            if hdr.tc() {
+                assert!(n <= 512);
+                assert_eq!(hdr.ancount, 0);
+            } else {
+                assert!(n > 512);
+                assert_eq!(hdr.ancount, 40);
+            }
+        }
+        assert_eq!(server.stats().snapshot().upstream_forwarded, 2);
+        server.shutdown();
     }
 }

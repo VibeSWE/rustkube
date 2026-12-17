@@ -40,7 +40,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::client::conn::{http1, http2};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 
@@ -73,6 +73,13 @@ impl Sender {
         match self {
             Self::H1(s) => s.is_closed(),
             Self::H2(s) => s.is_closed(),
+        }
+    }
+
+    fn is_ready(&self) -> bool {
+        match self {
+            Self::H1(s) => s.is_ready(),
+            Self::H2(s) => s.is_ready(),
         }
     }
 
@@ -209,6 +216,13 @@ struct IdleH2 {
     last_used: std::time::Instant,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DialKey {
+    addrs: Vec<SocketAddr>,
+    server_name: String,
+    bundle: [u8; 32],
+}
+
 /// The pooled webhook client (HTTP/2 multiplexed + HTTP/1.1 keep-alive).
 pub struct WebhookClient {
     identity: Option<ClientIdentity>,
@@ -216,6 +230,12 @@ pub struct WebhookClient {
     configs: Mutex<HashMap<[u8; 32], Arc<rustls::ClientConfig>>>,
     idle: Mutex<HashMap<PoolKey, Vec<IdleSender>>>,
     idle_h2: Mutex<HashMap<PoolKey, IdleH2>>,
+    /// Per-destination cold-dial singleflight semaphores so concurrent
+    /// validating webhooks coalesce onto one multiplexed HTTP/2 handshake.
+    dial_locks: Mutex<HashMap<DialKey, Arc<tokio::sync::Semaphore>>>,
+    /// Endpoints recently observed negotiating HTTP/1.1 only; concurrent cold
+    /// dials bypass singleflight serialization so H1 callers dial in parallel.
+    known_h1: Mutex<HashMap<DialKey, std::time::Instant>>,
 }
 
 impl core::fmt::Debug for WebhookClient {
@@ -612,6 +632,8 @@ impl WebhookClient {
             configs: Mutex::new(HashMap::new()),
             idle: Mutex::new(HashMap::new()),
             idle_h2: Mutex::new(HashMap::new()),
+            dial_locks: Mutex::new(HashMap::new()),
+            known_h1: Mutex::new(HashMap::new()),
         }
     }
 
@@ -829,9 +851,12 @@ impl WebhookClient {
         if negotiated_h2 {
             let (sender, conn) = Box::pin(
                 http2::Builder::new(TokioExecutor::new())
+                    .timer(TokioTimer::new())
                     .max_send_buf_size(64 * 1024)
-                    .initial_stream_window_size(256 * 1024)
-                    .initial_connection_window_size(1024 * 1024)
+                    .initial_stream_window_size(1024 * 1024)
+                    .initial_connection_window_size(2 * 1024 * 1024)
+                    .keep_alive_interval(Some(Duration::from_secs(30)))
+                    .keep_alive_timeout(Duration::from_secs(20))
                     .handshake::<_, Full<Bytes>>(TokioIo::new(tls)),
             )
             .await
@@ -851,6 +876,66 @@ impl WebhookClient {
             });
             Ok((addr, Sender::H1(sender)))
         }
+    }
+
+    fn make_dial_key(addrs: &[SocketAddr], key: &PoolKey) -> DialKey {
+        let mut sorted = addrs.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        DialKey {
+            addrs: sorted,
+            server_name: key.server_name.clone(),
+            bundle: key.bundle,
+        }
+    }
+
+    fn is_known_h1(&self, dk: &DialKey) -> bool {
+        let now = std::time::Instant::now();
+        let mut map = self.known_h1.lock().unwrap_or_else(PoisonError::into_inner);
+        match map.get(dk) {
+            Some(&seen) if now.saturating_duration_since(seen) <= IDLE_CONN_TTL => true,
+            Some(_) => {
+                map.remove(dk);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn mark_protocol(&self, dk: DialKey, is_h2: bool) {
+        let now = std::time::Instant::now();
+        let mut map = self.known_h1.lock().unwrap_or_else(PoisonError::into_inner);
+        if is_h2 {
+            map.remove(&dk);
+        } else {
+            map.retain(|_, &mut seen| now.saturating_duration_since(seen) <= IDLE_CONN_TTL);
+            if map.len() >= MAX_IDLE_ENDPOINTS && !map.contains_key(&dk) {
+                map.clear();
+            }
+            map.insert(dk, now);
+        }
+    }
+
+    fn dial_semaphore(&self, dk: &DialKey) -> Arc<tokio::sync::Semaphore> {
+        if let Some(sem) = self
+            .dial_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(dk)
+            .cloned()
+        {
+            return sem;
+        }
+        let fresh = Arc::new(tokio::sync::Semaphore::new(1));
+        let key_owned = dk.clone();
+        let mut map = self
+            .dial_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if map.len() >= MAX_IDLE_ENDPOINTS && !map.contains_key(&key_owned) {
+            map.clear();
+        }
+        Arc::clone(map.entry(key_owned).or_insert(fresh))
     }
 
     /// Acquires a ready HTTP/2 or HTTP/1.1 sender from the pool or dials a
@@ -876,15 +961,54 @@ impl WebhookClient {
                     .remove(key);
             }
         }
-        let (addr, mut fresh) = Self::connect(cfg, addrs, name, deadline).await?;
+        let dk = Self::make_dial_key(addrs, key);
+        let permit = if self.is_known_h1(&dk) {
+            None
+        } else {
+            let sem = self.dial_semaphore(&dk);
+            let acquired = match deadline {
+                Some(dl) => tokio::time::timeout_at(dl, sem.acquire_owned())
+                    .await
+                    .map_err(|_elapsed| call("webhook timed out waiting for connection dial"))?
+                    .map_err(|_closed| call("webhook dial semaphore closed"))?,
+                None => sem
+                    .acquire_owned()
+                    .await
+                    .map_err(|_closed| call("webhook dial semaphore closed"))?,
+            };
+            if let Some(mut pooled) = self.take_idle_any(addrs, key) {
+                if pooled.ready().await.is_ok() {
+                    drop(acquired);
+                    return Ok(pooled);
+                }
+                if pooled.is_h2() {
+                    self.idle_h2
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(key);
+                }
+            }
+            Some(acquired)
+        };
+        let connected = Self::connect(cfg, addrs, name, deadline).await;
+        let (addr, mut fresh) = match connected {
+            Ok(pair) => pair,
+            Err(e) => {
+                drop(permit);
+                return Err(e);
+            }
+        };
         key.addr = addr;
-        fresh
-            .ready()
-            .await
-            .map_err(|e| call(format!("connection closed: {e}")))?;
+        if let Err(e) = fresh.ready().await {
+            drop(permit);
+            return Err(call(format!("connection closed: {e}")));
+        }
+        let is_h2 = fresh.is_h2();
         if let Sender::H2(ref h2) = fresh {
             self.put_idle_h2(key.clone(), h2.clone());
         }
+        self.mark_protocol(dk, is_h2);
+        drop(permit);
         Ok(fresh)
     }
 
@@ -1020,6 +1144,11 @@ impl WebhookClient {
             .map_err(|e| call(format!("reading webhook response: {e}")))?
             .to_bytes();
         if !status.is_success() {
+            // An early HTTP/1.1 error response can finish draining before the
+            // server consumes our request body; only recycle H1 if already ready.
+            if sender.is_h2() || sender.is_ready() {
+                self.put_idle(key, sender);
+            }
             let snippet: String = String::from_utf8_lossy(&collected)
                 .chars()
                 .take(256)
@@ -1504,11 +1633,27 @@ mod tests {
                                     .unwrap_or("")
                                     .to_owned();
                                 hosts.lock().unwrap().push(host);
+                                let path = req.uri().path().to_owned();
+                                if path == "/early-reject" {
+                                    // Reply without reading the request body, simulating an
+                                    // early HTTP/1.1 413/400 rejection while upload is pending.
+                                    return Ok::<_, core::convert::Infallible>(
+                                        hyper::Response::builder()
+                                            .status(413)
+                                            .body(Full::new(Bytes::from_static(b"too large")))
+                                            .unwrap(),
+                                    );
+                                }
                                 let _body = req.into_body().collect().await.unwrap();
+                                let (status, payload): (u16, &'static [u8]) = if path == "/fail" {
+                                    (500, b"boom")
+                                } else {
+                                    (200, b"{\"ok\":true}")
+                                };
                                 Ok::<_, core::convert::Infallible>(
                                     hyper::Response::builder()
-                                        .status(200)
-                                        .body(Full::new(Bytes::from_static(b"{\"ok\":true}")))
+                                        .status(status)
+                                        .body(Full::new(Bytes::from_static(payload)))
                                         .unwrap(),
                                 )
                             }
@@ -1617,5 +1762,47 @@ mod tests {
             seen_hosts.lock().unwrap().last().map(String::as_str),
             Some("hooks.webhooks.svc:8443")
         );
+
+        // A drained non-2xx response returns an error while recycling the
+        // healthy HTTP/1.1 keep-alive connection so the next call avoids redialing.
+        let ep_fail = Endpoint {
+            addrs: &addrs,
+            port: 443,
+            server_name: "hooks.webhooks.svc",
+            path: "/fail",
+            ca_bundle: ca_pem,
+        };
+        let err = client
+            .post(&ep_fail, b"{}".to_vec(), Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("500"), "{err}");
+        assert!(client.has_idle(server_addr, "hooks.webhooks.svc", ca_pem));
+        let resp4 = client
+            .post(&ep, b"{}".to_vec(), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(resp4, b"{\"ok\":true}");
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+
+        // An early HTTP/1.1 rejection that leaves a large request body unread
+        // must not poison the idle pool for the next request.
+        let ep_early = Endpoint {
+            addrs: &addrs,
+            port: 443,
+            server_name: "hooks.webhooks.svc",
+            path: "/early-reject",
+            ca_bundle: ca_pem,
+        };
+        let err_early = client
+            .post(&ep_early, vec![b'x'; 256 * 1024], Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(err_early.to_string().contains("413"), "{err_early}");
+        let resp5 = client
+            .post(&ep, b"{}".to_vec(), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(resp5, b"{\"ok\":true}");
     }
 }

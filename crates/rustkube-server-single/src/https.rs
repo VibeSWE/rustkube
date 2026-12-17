@@ -75,6 +75,7 @@ const MAX_REQUEST_ZSTD_WINDOW_LOG: u32 = 23;
 enum ResBody {
     Full(Option<Bytes>),
     Stream(mpsc::Receiver<Bytes>),
+    FallibleStream(rk_apiserver::list_stream::StreamBody),
     Proxied(ProxiedBody),
 }
 
@@ -89,6 +90,9 @@ impl Body for ResBody {
         match self.get_mut() {
             Self::Full(b) => Poll::Ready(b.take().map(|b| Ok(Frame::data(b)))),
             Self::Stream(rx) => rx.poll_recv(cx).map(|o| o.map(|b| Ok(Frame::data(b)))),
+            Self::FallibleStream(rx) => rx
+                .poll_recv(cx)
+                .map(|o| o.map(|r| r.map(Frame::data).map_err(BodyError::from))),
             Self::Proxied(b) => Pin::new(b).poll_frame(cx),
         }
     }
@@ -96,7 +100,7 @@ impl Body for ResBody {
     fn is_end_stream(&self) -> bool {
         match self {
             Self::Full(b) => b.is_none(),
-            Self::Stream(_) => false,
+            Self::Stream(_) | Self::FallibleStream(_) => false,
             Self::Proxied(b) => b.is_end_stream(),
         }
     }
@@ -105,7 +109,7 @@ impl Body for ResBody {
         match self {
             Self::Full(Some(b)) => SizeHint::with_exact(u64::try_from(b.len()).unwrap_or(u64::MAX)),
             Self::Full(None) => SizeHint::with_exact(0),
-            Self::Stream(_) => SizeHint::default(),
+            Self::Stream(_) | Self::FallibleStream(_) => SizeHint::default(),
             Self::Proxied(b) => b.size_hint(),
         }
     }
@@ -368,6 +372,8 @@ fn build_rustls_server_config(tls: TlsConfig) -> Result<rustls::ServerConfig, Se
     let mut cfg = builder
         .with_single_cert(tls.cert_chain, tls.key)
         .map_err(|e| err_server(format!("build rustls ServerConfig: {e}")))?;
+    cfg.ticketer = rustls::crypto::ring::Ticketer::new()
+        .map_err(|e| err_server(format!("build rustls Ticketer: {e}")))?;
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(cfg)
 }
@@ -641,20 +647,7 @@ fn method_cow(m: &http::Method) -> Cow<'static, str> {
 }
 
 fn warning_value(msg: &str) -> Option<HeaderValue> {
-    let mut v = String::with_capacity(msg.len() + 10);
-    v.push_str("299 - \"");
-    for c in msg.chars() {
-        match c {
-            '"' | '\\' => {
-                v.push('\\');
-                v.push(c);
-            }
-            c if c.is_control() => v.push(' '),
-            c => v.push(c),
-        }
-    }
-    v.push('"');
-    HeaderValue::from_str(&v).ok()
+    rk_apiserver::list_stream::warning_header_value(msg)
 }
 
 /// Adds request-scope warnings (recorded outside dispatch, e.g. by
@@ -701,24 +694,14 @@ fn full(r: RestResponse) -> Response<ResBody> {
         ResBody::Full(Some(r.take_bytes()))
     };
     let mut resp = Response::new(body);
-    *resp.status_mut() = StatusCode::from_u16(r.code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let h = resp.headers_mut();
-    if !r.content_type.is_empty() && !not_modified {
-        h.insert(CONTENT_TYPE, HeaderValue::from_static(r.content_type));
-    }
-    for (name, value) in &r.headers {
-        if let (Ok(n), Ok(v)) = (
-            http::header::HeaderName::from_bytes(name.as_bytes()),
-            HeaderValue::from_str(value),
-        ) {
-            h.append(n, v);
-        }
-    }
-    for w in r.warnings.iter().take(rk_wire::json::MAX_FIELD_DIAGNOSTICS) {
-        if let Some(v) = warning_value(w) {
-            h.append(http::header::WARNING, v);
-        }
-    }
+    rk_apiserver::list_stream::apply_response_headers(
+        &mut resp,
+        r.code,
+        r.content_type,
+        &r.headers,
+        &r.warnings,
+        !not_modified,
+    );
     resp
 }
 
@@ -744,7 +727,7 @@ fn strip_head_body(
     // ever emit body bytes on the wire for a `head`-classified request.
     let (len, dropped_stream) = match core::mem::replace(resp.body_mut(), ResBody::Full(None)) {
         ResBody::Full(body) => (body.map(|b| b.len()), false),
-        ResBody::Stream(_) | ResBody::Proxied(_) => (None, true),
+        ResBody::Stream(_) | ResBody::FallibleStream(_) | ResBody::Proxied(_) => (None, true),
     };
     if dropped_stream {
         resp.headers_mut().remove(http::header::TRANSFER_ENCODING);
@@ -787,24 +770,8 @@ fn parse_request_content_encoding_headers(
 }
 
 fn parse_request_content_encoding(raw: &str) -> Result<ContentEncoding, ApiError> {
-    let mut coding: Option<ContentEncoding> = None;
-    for part in raw.split(',') {
-        let tok = part.trim();
-        if tok.is_empty() || tok.eq_ignore_ascii_case("identity") {
-            continue;
-        }
-        if coding.is_some() {
-            return Err(unsupported_content_encoding(raw));
-        }
-        if tok.eq_ignore_ascii_case("zstd") {
-            coding = Some(ContentEncoding::Zstd);
-        } else if tok.eq_ignore_ascii_case("gzip") || tok.eq_ignore_ascii_case("x-gzip") {
-            coding = Some(ContentEncoding::Gzip);
-        } else {
-            return Err(unsupported_content_encoding(tok));
-        }
-    }
-    Ok(coding.unwrap_or(ContentEncoding::Identity))
+    rk_apiserver::httpcache::parse_request_content_encoding(raw)
+        .map_err(unsupported_content_encoding)
 }
 
 fn decompress_request_body(
@@ -989,40 +956,38 @@ fn authorize_non_resource(
     None
 }
 
-fn handle_metrics(
+#[allow(clippy::too_many_arguments)]
+async fn handle_metrics(
     snapshot: impl FnOnce() -> Arc<rk_mvcc_cacher::Snapshot>,
-    apf: Option<&ApfController>,
-    storage_controller: Option<&rk_metrics::StorageSnapshot>,
+    apf: Option<Arc<ApfController>>,
+    storage_controller: Option<rk_metrics::StorageSnapshot>,
     authz: &dyn Authorizer,
     identity: &Identity,
     raw_method: &str,
     accept: &str,
+    accept_encoding: &str,
 ) -> (Response<ResBody>, u16, String) {
-    // Upstream `filters/authorization.go:70` + `apiserver/pkg/server/config.go:1138`
-    // + `component-base/metrics/http.go:79-85`: authorize the lowercased raw
-    // HTTP method token first (`delete`, `propfind`, `post`, `get`, `head`, …),
-    // returning 403 when denied. Dispatch on the EXACT same normalized verb
-    // (`rk_wire::non_resource_verb`) that authorization evaluated, so a
-    // `delete`-only identity can never receive the scrape via a case variant
-    // (`delete`, `Delete`, …). On `delete` (profiling is enabled by default
-    // upstream and `rustkube-server-single` has no `--profiling` flag to
-    // disable it), reset the metrics registry and return `"metrics reset\n"`.
-    // Any other authorized method serves the Prometheus/OpenMetrics scrape
-    // (any `head`-classified method's body is stripped by `strip_head_body` in
-    // `handle`; non-canonical `head` spellings skip encoding altogether).
     let verb = rk_wire::non_resource_verb(raw_method);
     if let Some(denied) = authorize_non_resource(authz, identity, raw_method, "/metrics", accept) {
         return *denied;
     }
-    let resp = full(crate::scrape::metrics_rest_response(
+    let r = crate::scrape::metrics_rest_response_async(
         snapshot,
         apf,
         storage_controller,
         raw_method,
         &verb,
         accept,
-    ));
-    (resp, 200, String::new())
+        accept_encoding,
+    )
+    .await;
+    let code = r.code;
+    let reason = if code >= 400 && r.is_status {
+        extract_status_message(&r)
+    } else {
+        String::new()
+    };
+    (full(r), code, reason)
 }
 
 async fn handle_raft_status(
@@ -1196,7 +1161,11 @@ fn handle_readyz_not_ready(
     (resp, 503, reason_detail.to_owned())
 }
 
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    clippy::cognitive_complexity
+)]
 async fn handle_inner<S>(
     shared: &Arc<Shared<S>>,
     peer: &ConnPeer,
@@ -1237,6 +1206,10 @@ where
         Err(e) => (ImpersonationRequest::default(), Some(e)),
     };
     let mut repair_only = false;
+    let mut ha_read_barrier: Option<(
+        &Arc<rk_raft_store::ha::HaRaftStore>,
+        rk_store_api::Revision,
+    )> = None;
     let identity: Arc<Identity> = match shared.authn.authenticate_arc(peer, authorization).await {
         Ok(caller) => {
             crate::audit::capture_caller(&caller);
@@ -1265,7 +1238,9 @@ where
                 let gated =
                     match policy_gate(method, path, &parts.headers, &caller, !imp.is_empty()) {
                         PolicyGate::Open => Ok(()),
-                        PolicyGate::ReadFresh => Box::pin(fresh.ensure_rbac_fresh()).await,
+                        PolicyGate::ReadFresh => Box::pin(fresh.ensure_rbac_fresh_rev())
+                            .await
+                            .map(|rev| ha_read_barrier = Some((fresh.ha(), rev))),
                         PolicyGate::AdmissionOnly => fresh.admission_ready(),
                         // Before admission is installed only a break-glass delete of an
                         // entry that really fails to decode is served (checked once the
@@ -1383,8 +1358,14 @@ where
             }
             // An exempt master is served untracked (no placeholder PF UIDs stamped).
             if !exempt {
+                let before_apf = Instant::now();
                 match apf.acquire(&info, WorkEstimate::single()).await {
-                    Ok(p) => permit = Some(p),
+                    Ok(p) => {
+                        permit = Some(p);
+                        if before_apf.elapsed() >= Duration::from_millis(1) {
+                            ha_read_barrier = None;
+                        }
+                    }
                     Err(err) => return apf_rejected(&err, identity),
                 }
             }
@@ -1401,6 +1382,7 @@ where
         identity,
         &mut permit,
         repair_only,
+        ha_read_barrier,
     ))
     .await;
     if let Some(p) = permit {
@@ -1750,7 +1732,11 @@ fn rbac_not_fresh(accept: &str, identity: Arc<Identity>, why: &'static str) -> H
 /// Everything after APF admission. A watch takes `permit` (its seats are
 /// held until the initial events are sent); otherwise the caller stamps
 /// the PF headers and releases it.
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    clippy::cognitive_complexity
+)]
 async fn handle_admitted<S>(
     shared: &Arc<Shared<S>>,
     parts: http::request::Parts,
@@ -1762,6 +1748,7 @@ async fn handle_admitted<S>(
     identity: Arc<Identity>,
     permit: &mut Option<Permit>,
     repair_only: bool,
+    ha_read_barrier: Option<(&Arc<rk_raft_store::ha::HaRaftStore>, rk_store_api::Revision)>,
 ) -> HandleOutcome
 where
     S: KvStore + 'static,
@@ -1772,19 +1759,22 @@ where
 
     if decoded_path == "/metrics" {
         let accept = header_list_cow(&parts.headers, &http::header::ACCEPT);
+        let accept_encoding = header_list_cow(&parts.headers, &http::header::ACCEPT_ENCODING);
         let storage_controller = shared
             .metrics_snapshot
             .as_ref()
             .and_then(|provider| provider());
         let (response, status_code, reason) = handle_metrics(
             || (shared.storage_snapshot)(shared.pipeline.store()),
-            shared.apf.as_deref(),
-            storage_controller.as_ref(),
+            shared.apf.clone(),
+            storage_controller,
             &*shared.authz,
             &identity,
             raw_method,
             accept.as_ref(),
-        );
+            accept_encoding.as_ref(),
+        )
+        .await;
         return HandleOutcome {
             response,
             identity: Some(identity),
@@ -1970,10 +1960,14 @@ where
     // collection, fall back to full dispatch-time authorization so
     // `HealthGatedRbacAuthorizer` fails closed.
     let reply = if shared.rbac_syncer_healthy.load(Ordering::Acquire) {
-        shared
-            .pipeline
-            .handle_with_preauth_shared(raw_method, &rest, &pre_auth)
-            .await
+        crate::read_barrier::handle_preauth_with_barrier(
+            &shared.pipeline,
+            raw_method,
+            &rest,
+            &pre_auth,
+            ha_read_barrier,
+        )
+        .await
     } else {
         shared
             .pipeline
@@ -1995,6 +1989,12 @@ where
                 reason,
             }
         }
+        RestReply::Stream(s) => stream_outcome(
+            s,
+            identity,
+            permit.take(),
+            rk_wire::non_resource_verb(raw_method) == "head",
+        ),
         RestReply::List(_) => {
             let err = ApiError::internal("unexpected raw list");
             let code = err.code();
@@ -2523,6 +2523,38 @@ where
 
 #[cold]
 #[inline(never)]
+fn stream_outcome(
+    mut s: rk_apiserver::StreamResponse,
+    identity: Arc<Identity>,
+    permit: Option<Permit>,
+    is_head: bool,
+) -> HandleOutcome {
+    let mut response = Response::new(ResBody::Full(None));
+    rk_apiserver::list_stream::apply_response_headers(
+        &mut response,
+        s.code,
+        s.content_type,
+        &s.headers,
+        &s.warnings,
+        true,
+    );
+    if let Some(p) = permit {
+        p.write_http_headers(response.headers_mut());
+        if !is_head {
+            s.body.attach_guard(p);
+        }
+    }
+    if !is_head {
+        *response.body_mut() = ResBody::FallibleStream(s.body);
+    }
+    HandleOutcome {
+        response,
+        identity: Some(identity),
+        status_code: s.code,
+        reason: String::new(),
+    }
+}
+
 fn watch_not_acceptable(accept: &str) -> Response<ResBody> {
     let mut r = error_response(
         accept,

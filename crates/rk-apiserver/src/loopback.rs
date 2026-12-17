@@ -369,7 +369,7 @@ where
                 resource_version: r.resource_version,
             }),
             RestReply::Response(r) => Err(self.status_error(&r)),
-            RestReply::List(_) | RestReply::Watch(_) => {
+            RestReply::List(_) | RestReply::Watch(_) | RestReply::Stream(_) => {
                 Err(ClientError::codec("unexpected stream reply"))
             }
         }
@@ -395,7 +395,7 @@ where
                 ))
             }
             RestReply::Response(r) if r.code >= 300 => Err(self.status_error(&r)),
-            RestReply::Response(_) | RestReply::Watch(_) => {
+            RestReply::Response(_) | RestReply::Watch(_) | RestReply::Stream(_) => {
                 Ok(ListResult::new(ListMeta::default(), Vec::new()))
             }
         }
@@ -415,7 +415,9 @@ where
                     )),
                 }
             }
-            RestReply::Watch(_) => Err(ClientError::codec("unexpected watch reply for list")),
+            RestReply::Watch(_) | RestReply::Stream(_) => {
+                Err(ClientError::codec("unexpected watch reply for list"))
+            }
         }
     }
 
@@ -456,7 +458,7 @@ where
                 ))
             }
             RestReply::Response(r) if r.code >= 300 => Err(self.status_error(&r)),
-            RestReply::Response(_) | RestReply::List(_) => {
+            RestReply::Response(_) | RestReply::List(_) | RestReply::Stream(_) => {
                 Err(ClientError::codec("watch did not stream"))
             }
         }
