@@ -560,7 +560,8 @@ pub fn claim_volumes(pod: &v1::Pod, sources: &VolumeSources) -> Vec<ClaimVolume>
                 }
                 ClaimSource::Local { block: true, .. }
                 | ClaimSource::Pending(_)
-                | ClaimSource::Unsupported(_) => return None,
+                | ClaimSource::Unsupported(_)
+                | ClaimSource::AttachLimitExceeded(_) => return None,
             };
             Some(ClaimVolume {
                 namespace: pod.metadata.namespace.clone(),
@@ -806,7 +807,9 @@ impl<C: RkClient> Job<'_, C> {
                         "persistentvolume {pv_name} is {}^{}, not the published {}^{}",
                         c.driver, c.volume_handle, csi.driver, csi.volume_handle
                     )),
-                    ClaimSource::Pending(why) | ClaimSource::Unsupported(why) => Err(why),
+                    ClaimSource::Pending(why)
+                    | ClaimSource::Unsupported(why)
+                    | ClaimSource::AttachLimitExceeded(why) => Err(why),
                     ClaimSource::HostPath { .. } | ClaimSource::Local { .. } => Err(format!(
                         "persistentvolume {pv_name} is a hostPath / local volume: not expanded on the node"
                     )),
@@ -839,7 +842,9 @@ impl<C: RkClient> Job<'_, C> {
                     | ClaimSource::HostPath { path: cur, .. } => Err(format!(
                         "persistentvolume {pv_name} local path changed from {path:?} to {cur:?}"
                     )),
-                    ClaimSource::Pending(why) | ClaimSource::Unsupported(why) => Err(why),
+                    ClaimSource::Pending(why)
+                    | ClaimSource::Unsupported(why)
+                    | ClaimSource::AttachLimitExceeded(why) => Err(why),
                     ClaimSource::Csi(_) => Err(format!(
                         "persistentvolume {pv_name} is no longer an in-tree local volume"
                     )),

@@ -39,9 +39,9 @@ use rk_informer::InformerEvent;
 use rk_scheduler_core::{ExtVerdict, FailReason, NodeExtension, NodeId};
 use rk_volume_binding::{
     ANN_BOUND_BY_CONTROLLER, ANN_SELECTED_NODE, BindPlan, BindingCheck, ConflictReasons, NodeView,
-    PodClaims, PodVolumes, ProvisionLatch, VolumeBinder, annotation, check_bound_claim,
-    check_provisioned_claim, check_static_binding, claim_class, claim_wants_default_class,
-    pv_class,
+    PodClaims, PodVolumes, ProvisionLatch, VolumeBinder, VolumeLimitViolation, annotation,
+    check_bound_claim, check_provisioned_claim, check_static_binding, claim_class,
+    claim_wants_default_class, pv_class,
 };
 
 use crate::objects::{
@@ -362,7 +362,7 @@ impl VolumeState {
 /// Maps binder reasons onto kernel [`FailReason`]s.
 #[must_use]
 pub fn verdict_of(reasons: ConflictReasons) -> ExtVerdict {
-    const MAP: [(ConflictReasons, FailReason); 6] = [
+    const MAP: [(ConflictReasons, FailReason); 7] = [
         (
             ConflictReasons::NODE_CONFLICT,
             FailReason::VolumeNodeConflict,
@@ -381,10 +381,24 @@ pub fn verdict_of(reasons: ConflictReasons) -> ExtVerdict {
             FailReason::MaxVolumeCountExceeded,
         ),
         (ConflictReasons::VOLUME_CONFLICT, FailReason::VolumeConflict),
+        (
+            ConflictReasons::CSI_DRIVER_NOT_INSTALLED,
+            FailReason::CsiDriverNotInstalled,
+        ),
     ];
     MAP.iter()
         .filter(|(c, _)| reasons.contains(*c))
         .fold(ExtVerdict::PASS, |v, (_, r)| v.with(*r))
+}
+
+/// Memoized per-node Filter result.
+#[derive(Debug)]
+struct NodeEval {
+    reasons: ConflictReasons,
+    vols: PodVolumes,
+    /// Failure-only dynamic status message (`<driver> CSI driver is not
+    /// installed on the node`); never set on a feasible node.
+    detail: Option<String>,
 }
 
 /// The per-cycle kernel extension for one pod with PVCs.
@@ -393,8 +407,11 @@ pub struct VolumeFilter<'a> {
     state: &'a VolumeState,
     pod: &'a Pod,
     claims: &'a PodClaims,
-    /// slot -> (reasons, volumes) memo (also feeds Reserve).
-    memo: BTreeMap<u32, (ConflictReasons, PodVolumes)>,
+    /// slot -> evaluation memo (also feeds Reserve).
+    memo: BTreeMap<u32, NodeEval>,
+    /// Detail of the last failed Filter verdict, taken by the kernel right
+    /// after the rejecting call (failure path only).
+    last_detail: Option<String>,
 }
 
 impl<'a> VolumeFilter<'a> {
@@ -406,10 +423,11 @@ impl<'a> VolumeFilter<'a> {
             pod,
             claims,
             memo: BTreeMap::new(),
+            last_detail: None,
         }
     }
 
-    fn evaluate(&mut self, node: NodeId, name: &str) -> &(ConflictReasons, PodVolumes) {
+    fn evaluate(&mut self, node: NodeId, name: &str) -> &NodeEval {
         let state = self.state;
         let (pod, claims) = (self.pod, self.claims);
         self.memo.entry(node.index()).or_insert_with(|| {
@@ -419,15 +437,37 @@ impl<'a> VolumeFilter<'a> {
                 labels: &labels,
             };
             if state.binder.has_rwop_conflict(pod, claims, &[]) {
-                return (ConflictReasons::VOLUME_CONFLICT, PodVolumes::default());
+                return NodeEval {
+                    reasons: ConflictReasons::VOLUME_CONFLICT,
+                    vols: PodVolumes::default(),
+                    detail: None,
+                };
             }
             // The node's static / dynamic plan first, so `NodeVolumeLimits`
             // charges a statically matched PV's own CSI driver.
             let (reasons, vols) = state.binder.find_pod_volumes(claims, view);
-            if !state.binder.volume_limits_ok(pod, view, &vols) {
-                return (ConflictReasons::MAX_VOLUME_COUNT, PodVolumes::default());
+            match state.binder.volume_limits_check(pod, view, &vols) {
+                Ok(()) => NodeEval {
+                    reasons,
+                    vols,
+                    detail: None,
+                },
+                Err(VolumeLimitViolation::DriverNotInstalled(driver)) => NodeEval {
+                    // Driver presence outranks a generic bind conflict, as
+                    // upstream `NodeVolumeLimits` reports its own message.
+                    reasons: ConflictReasons::CSI_DRIVER_NOT_INSTALLED,
+                    vols: PodVolumes::default(),
+                    detail: Some(format!(
+                        "{driver} {}",
+                        rk_volume_binding::ERR_REASON_CSI_DRIVER_NOT_INSTALLED
+                    )),
+                },
+                Err(VolumeLimitViolation::MaxVolumeCount) => NodeEval {
+                    reasons: ConflictReasons::MAX_VOLUME_COUNT,
+                    vols: PodVolumes::default(),
+                    detail: None,
+                },
             }
-            (reasons, vols)
         })
     }
 
@@ -436,7 +476,7 @@ impl<'a> VolumeFilter<'a> {
     pub fn take_volumes(mut self, node: NodeId) -> PodVolumes {
         self.memo
             .remove(&node.index())
-            .map(|(_, v)| v)
+            .map(|e| e.vols)
             .unwrap_or_default()
     }
 }
@@ -447,7 +487,12 @@ impl NodeExtension for VolumeFilter<'_> {
     }
 
     fn filter(&mut self, node: NodeId, name: &str) -> ExtVerdict {
-        verdict_of(self.evaluate(node, name).0)
+        let (verdict, detail) = {
+            let eval = self.evaluate(node, name);
+            (verdict_of(eval.reasons), eval.detail.clone())
+        };
+        self.last_detail = if verdict.is_pass() { None } else { detail };
+        verdict
     }
 
     /// Preemption simulation: `NodeVolumeLimits` stops charging the volumes
@@ -468,6 +513,7 @@ impl NodeExtension for VolumeFilter<'_> {
             .binder
             .has_rwop_conflict(self.pod, self.claims, removed_pod_uids)
         {
+            self.last_detail = None;
             return verdict_of(ConflictReasons::VOLUME_CONFLICT);
         }
         let labels = state.node_labels(name);
@@ -476,13 +522,29 @@ impl NodeExtension for VolumeFilter<'_> {
             labels: &labels,
         };
         let (reasons, vols) = state.binder.find_pod_volumes(self.claims, view);
-        if !state
-            .binder
-            .volume_limits_ok_without(self.pod, view, &vols, removed_pod_uids)
-        {
-            return verdict_of(ConflictReasons::MAX_VOLUME_COUNT);
-        }
-        verdict_of(reasons)
+        let (verdict, detail) =
+            match state
+                .binder
+                .volume_limits_check_without(self.pod, view, &vols, removed_pod_uids)
+            {
+                Ok(()) => (verdict_of(reasons), None),
+                Err(VolumeLimitViolation::DriverNotInstalled(driver)) => (
+                    ExtVerdict::fail(FailReason::CsiDriverNotInstalled),
+                    Some(format!(
+                        "{driver} {}",
+                        rk_volume_binding::ERR_REASON_CSI_DRIVER_NOT_INSTALLED
+                    )),
+                ),
+                Err(VolumeLimitViolation::MaxVolumeCount) => {
+                    (verdict_of(ConflictReasons::MAX_VOLUME_COUNT), None)
+                }
+            };
+        self.last_detail = if verdict.is_pass() { None } else { detail };
+        verdict
+    }
+
+    fn take_failure_detail(&mut self, _node: NodeId, _name: &str) -> Option<String> {
+        self.last_detail.take()
     }
 
     fn score(&mut self, node: NodeId, name: &str) -> i64 {
@@ -491,7 +553,7 @@ impl NodeExtension for VolumeFilter<'_> {
             return 0;
         }
         let state = self.state;
-        let vols = &self.evaluate(node, name).1;
+        let vols = &self.evaluate(node, name).vols;
         state.binder.score(vols).saturating_mul(weight)
     }
 }

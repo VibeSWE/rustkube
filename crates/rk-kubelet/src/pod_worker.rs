@@ -3577,6 +3577,14 @@ impl<E: KubeletEnv> Worker<E> {
         };
         let watch_seq_before = self.sh.volume_cache.watch_update_seq();
         let pending = self.fetch_sources(true).await?;
+        if let Some((claim, msg)) = crate::csi_claim::claim_attach_limit_exceeded(&pending) {
+            self.sh.deps.volumes.request_csi_allocatable_refresh(None);
+            let msg = format!("volume persistentvolumeclaim {claim}: {msg}");
+            let reason = reason::VOLUME_ATTACHMENT_LIMIT_EXCEEDED;
+            let _ = Box::pin(self.reject_pod(reason, &msg)).await;
+            self.st.failed = Some((reason.to_owned(), format!("Pod was rejected: {msg}")));
+            return Ok(false);
+        }
         let stamp_before_setup = self.current_volume_refresh_stamp_if_unchanged(watch_seq_before);
         let pending = if images.is_empty() {
             pending
